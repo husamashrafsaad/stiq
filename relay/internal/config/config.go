@@ -4,6 +4,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 
@@ -20,6 +21,34 @@ type Config struct {
 	Listen         string   `json:"listen"`
 	AllowedPubkeys []string `json:"allowed_pubkeys"`
 	AllowedKinds   []int    `json:"allowed_kinds"`
+	// DataDir, when set, enables persistent storage (badger) at that path. Empty means
+	// in-memory only (events are lost on restart).
+	DataDir string `json:"data_dir"`
+}
+
+// LoopbackOnly returns an error unless listen binds a loopback interface. The relay must
+// be reachable ONLY through the Tor hidden service (PLAN.md §3.1): it binds localhost and
+// Tor forwards onion traffic to it locally. Binding a public interface would expose the
+// relay to clearnet, so the process refuses to start in that case (fail closed).
+func LoopbackOnly(listen string) error {
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil {
+		return fmt.Errorf("invalid listen address %q: %w", listen, err)
+	}
+	if host == "" {
+		return fmt.Errorf("listen address %q must specify a loopback host", listen)
+	}
+	if host == "localhost" {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return fmt.Errorf("listen host %q is not an IP address", host)
+	}
+	if !ip.IsLoopback() {
+		return fmt.Errorf("listen host %q is not loopback; the relay must be reachable only via Tor", host)
+	}
+	return nil
 }
 
 // Load reads and normalizes the config file. Any npub entries are decoded to hex so the

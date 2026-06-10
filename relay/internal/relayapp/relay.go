@@ -2,6 +2,10 @@
 package relayapp
 
 import (
+	"io"
+	"log"
+
+	"github.com/fiatjaf/eventstore/badger"
 	"github.com/fiatjaf/eventstore/slicestore"
 	"github.com/fiatjaf/khatru"
 
@@ -9,22 +13,40 @@ import (
 	"github.com/stiq/relay/internal/policy"
 )
 
-// New builds a khatru relay with the signature + whitelist policies wired in.
+// New builds a khatru relay with the signature + whitelist policies and storage wired in.
 //
-// Storage is in-memory (slicestore) at this stage. A persistent backend and the Tor v3
-// hidden-service fronting (with zero logging) land in PLAN.md Step 3.
-func New(cfg config.Config) (*khatru.Relay, *slicestore.SliceStore, error) {
+// Storage is persistent (badger) when cfg.DataDir is set, otherwise in-memory.
+// The returned close function releases the storage backend.
+//
+// Zero logging (PLAN.md §3.2): the relay logger is discarded by default so no connection
+// or address information is ever written. Set STIQ_RELAY_DEBUG_LOG=1 (handled in main) to
+// route logs to stderr during development only.
+func New(cfg config.Config) (*khatru.Relay, func(), error) {
 	relay := khatru.NewRelay()
 	relay.Info.Name = "stiq-relay"
 	relay.Info.Description = "Whitelisted Nostr relay (PLAN.md Steps 2-3)"
+	relay.Log = log.New(io.Discard, "", 0)
 
-	db := &slicestore.SliceStore{}
-	if err := db.Init(); err != nil {
-		return nil, nil, err
+	var closeFn func()
+	if cfg.DataDir != "" {
+		db := &badger.BadgerBackend{Path: cfg.DataDir}
+		if err := db.Init(); err != nil {
+			return nil, nil, err
+		}
+		relay.StoreEvent = append(relay.StoreEvent, db.SaveEvent)
+		relay.QueryEvents = append(relay.QueryEvents, db.QueryEvents)
+		relay.DeleteEvent = append(relay.DeleteEvent, db.DeleteEvent)
+		closeFn = func() { db.Close() }
+	} else {
+		db := &slicestore.SliceStore{}
+		if err := db.Init(); err != nil {
+			return nil, nil, err
+		}
+		relay.StoreEvent = append(relay.StoreEvent, db.SaveEvent)
+		relay.QueryEvents = append(relay.QueryEvents, db.QueryEvents)
+		relay.DeleteEvent = append(relay.DeleteEvent, db.DeleteEvent)
+		closeFn = func() { db.Close() }
 	}
-	relay.StoreEvent = append(relay.StoreEvent, db.SaveEvent)
-	relay.QueryEvents = append(relay.QueryEvents, db.QueryEvents)
-	relay.DeleteEvent = append(relay.DeleteEvent, db.DeleteEvent)
 
 	wl := policy.New(cfg.AllowedPubkeys, cfg.AllowedKinds)
 	// Order matters: verify the signature first, then enforce the allow list, so a
@@ -34,5 +56,5 @@ func New(cfg config.Config) (*khatru.Relay, *slicestore.SliceStore, error) {
 		wl.RejectEvent,
 	)
 
-	return relay, db, nil
+	return relay, closeFn, nil
 }

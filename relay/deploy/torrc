@@ -1,0 +1,40 @@
+# stiq relay — Tor v3 hidden service config (PLAN.md §3.1, Step 3)
+#
+# Fronts the local relay (127.0.0.1:3334) as a v3 .onion. The relay binds loopback only;
+# Tor forwards onion traffic to it locally. There is NO clearnet exposure.
+
+DataDirectory /var/lib/tor
+
+# --- Zero logging (PLAN.md §3.2) -------------------------------------------------------
+# Discard logs entirely. Do NOT add a 'Log notice ...' line: we never want access logs,
+# connection logs, or IP addresses written anywhere. SafeLogging scrubs any sensitive
+# strings should a log line ever be emitted.
+Log err file /dev/null
+SafeLogging 1
+
+# --- Hidden service v3 -----------------------------------------------------------------
+HiddenServiceDir /var/lib/tor/stiq-relay/
+HiddenServiceVersion 3
+# onion:80  ->  local relay WebSocket. Clients connect to ws://<onion>/ (default port 80).
+HiddenServicePort 80 127.0.0.1:3334
+
+# Intro-point denial-of-service defenses for the hidden service. These raise the cost of
+# flooding the service without identifying any client (defense in depth on top of the
+# app-layer allow list).
+HiddenServiceEnableIntroDoSDefense 1
+HiddenServiceEnableIntroDoSRatePerSec 25
+HiddenServiceEnableIntroDoSBurstPerSec 200
+
+# Optional, strongest gate: v3 client authorization. With this enabled, only clients
+# holding an authorized key can even resolve/reach the onion — useful against "a
+# government actor who discovers the .onion address". It complicates onboarding (each
+# user needs an auth keypair distributed out of band), so it is left commented until the
+# onboarding flow (Step 6) decides whether to adopt it.
+#   ClientOnionAuthDir is set on the CLIENT; on the service side you place authorized
+#   public keys in /var/lib/tor/stiq-relay/authorized_clients/*.auth
+# See: https://community.torproject.org/onion-services/advanced/client-auth/
+
+# --- This is a service-only node, not a relay/exit/SOCKS proxy -------------------------
+SocksPort 0
+ExitRelay 0
+ExitPolicy reject *:*

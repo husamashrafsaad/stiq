@@ -31,15 +31,27 @@ Permitted kinds today: `1` (posts), `7` (votes), `1111` (NIP-22 comments),
 `1984` (NIP-56 reports). Kind `1059` (NIP-17 DM gift wrap) is **excluded** pending the
 whitelist-vs-NIP-17 decision (PLAN.md §4.1, implemented in Step 16).
 
-The relay **fails closed**: it refuses to start if `allowed_pubkeys` is empty, so a
-misconfiguration can never silently expose an open relay.
+The relay **fails closed** in two ways: it refuses to start if `allowed_pubkeys` is empty,
+and it refuses to bind a non-loopback interface (`config.LoopbackOnly`), so a
+misconfiguration can never silently expose an open or clearnet-reachable relay. The relay
+is meant to be reachable **only** through the Tor hidden service in `deploy/`.
 
 ## Run
 
 ```sh
-cp config.example.json config.json   # then edit allowed_pubkeys
-go run .                             # serves ws://127.0.0.1:3334
+cp config.example.json config.json   # then edit allowed_pubkeys (+ optional data_dir)
+go run .                             # serves ws://127.0.0.1:3334 (loopback only)
 ```
+
+- Set `"data_dir"` in the config for persistent (badger) storage; empty means in-memory.
+- The relay writes **no logs** by default (zero-logging, PLAN.md §3.2). Set
+  `STIQ_RELAY_DEBUG_LOG=1` for startup diagnostics during development only.
+
+## Deploy as a Tor hidden service
+
+See [`deploy/`](deploy/) for the `torrc`, hardened systemd unit, firewall rules, and the
+on-box verification checklist (`.onion`-only reachability, external port scan, no-logs
+audit, persistence).
 
 ## Test
 
@@ -54,8 +66,6 @@ go test ./...
 
 ## Deferred to later steps
 
-- **Step 3** — Tor v3 `.onion` fronting; deny all clearnet; disable all access logging
-  (no IPs, not even Tor exit nodes); swap in a persistent storage backend.
 - **Step 16** — kind `1059` handling for NIP-17 DMs, with NIP-13 proof-of-work
   (recommended) to keep spam cost high without identifying senders.
 

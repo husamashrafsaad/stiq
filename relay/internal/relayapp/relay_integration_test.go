@@ -40,10 +40,11 @@ func newTestRelay(t *testing.T, allowed []string) string {
 		AllowedPubkeys: allowed,
 		AllowedKinds:   config.DefaultAllowedKinds,
 	}
-	relay, _, err := New(cfg)
+	relay, closeStore, err := New(cfg)
 	if err != nil {
 		t.Fatalf("build relay: %v", err)
 	}
+	t.Cleanup(closeStore)
 	srv := httptest.NewServer(relay)
 	t.Cleanup(srv.Close)
 	return "ws" + strings.TrimPrefix(srv.URL, "http")

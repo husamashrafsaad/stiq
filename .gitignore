@@ -18,6 +18,8 @@ relay/target/
 relay/config.json
 relay/stiq-relay
 relay/stiq-relay.exe
+relay/data/
+relay/deploy/*.onion
 
 # Logs / coverage
 *.log

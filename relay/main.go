@@ -1,8 +1,11 @@
 // Command stiq-relay is a whitelisted Nostr relay (PLAN.md Steps 2-3).
 //
-// At this stage it binds to localhost only and speaks plain WebSocket. The Tor v3
-// hidden-service fronting and zero-logging hardening are added in Step 3; the relay
-// itself never needs to know about Tor.
+// The relay binds to a loopback interface only and speaks plain WebSocket. It is meant to
+// be fronted by a Tor v3 hidden service that forwards onion traffic to this local port
+// (see deploy/). The relay process never needs to know about Tor.
+//
+// Zero logging (PLAN.md §3.2): by default the relay writes no connection/address logs.
+// Set STIQ_RELAY_DEBUG_LOG=1 to surface startup diagnostics on stderr during development.
 package main
 
 import (
@@ -28,14 +31,29 @@ func main() {
 	if len(cfg.AllowedPubkeys) == 0 {
 		log.Fatal("config: allowed_pubkeys is empty; refusing to start an open relay")
 	}
+	// Fail closed: never bind a public interface. The relay is reachable only via Tor.
+	if os.Getenv("STIQ_RELAY_ALLOW_PUBLIC_BIND") != "1" {
+		if err := config.LoopbackOnly(cfg.Listen); err != nil {
+			log.Fatalf("config: %v (set STIQ_RELAY_ALLOW_PUBLIC_BIND=1 only for isolated testing)", err)
+		}
+	}
 
-	relay, _, err := relayapp.New(cfg)
+	relay, closeStore, err := relayapp.New(cfg)
 	if err != nil {
 		log.Fatalf("relay: %v", err)
 	}
+	defer closeStore()
 
-	log.Printf("stiq-relay listening on %s (localhost only; Tor fronting added in Step 3)", cfg.Listen)
-	log.Printf("allow list: %d pubkey(s); permitted kinds %v", len(cfg.AllowedPubkeys), cfg.AllowedKinds)
+	if os.Getenv("STIQ_RELAY_DEBUG_LOG") == "1" {
+		storage := "in-memory (ephemeral)"
+		if cfg.DataDir != "" {
+			storage = cfg.DataDir
+		}
+		log.Printf("stiq-relay listening on %s (loopback only; front with Tor)", cfg.Listen)
+		log.Printf("allow list: %d pubkey(s); kinds %v; storage: %s",
+			len(cfg.AllowedPubkeys), cfg.AllowedKinds, storage)
+	}
+
 	if err := http.ListenAndServe(cfg.Listen, relay); err != nil {
 		log.Fatal(err)
 	}
