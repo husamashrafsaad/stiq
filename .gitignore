@@ -1,0 +1,44 @@
+# Dependencies
+node_modules/
+client/node_modules/
+
+# Build output
+client/android/app/build/
+client/android/build/
+client/android/.gradle/
+client/ios/build/
+client/ios/Pods/
+client/ios/*.xcworkspace
+*.tsbuildinfo
+dist/
+build/
+
+# Rust relay
+relay/target/
+
+# Logs / coverage
+*.log
+coverage/
+client/coverage/
+
+# Metro / RN
+.metro-health-check*
+client/.metro/
+
+# Secrets and key material — NEVER commit
+*.nsec
+*.key
+*.pem
+hostname
+hs_ed25519_secret_key
+hs_ed25519_public_key
+.env
+.env.*
+secrets/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

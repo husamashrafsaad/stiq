@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  client:
+    name: Client (lint + typecheck + test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test -- --ci
+
+  # No-telemetry guard (PLAN.md §3.2): fail if a known analytics/crash SDK is added.
+  no-telemetry:
+    name: No telemetry guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan for banned analytics/telemetry packages
+        run: |
+          BANNED='sentry|firebase-analytics|@amplitude|segment|mixpanel|bugsnag|datadog|appcenter|google-analytics|posthog'
+          if grep -REn "$BANNED" client/package.json 2>/dev/null; then
+            echo "::error::Banned telemetry/analytics dependency detected (PLAN.md §3.2)"; exit 1
+          fi
+          echo "No banned telemetry packages found."
+
+  relay:
+    name: Relay (build placeholder)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Placeholder
+        run: echo "Relay fork lands in PLAN.md Step 2; build wired then."
