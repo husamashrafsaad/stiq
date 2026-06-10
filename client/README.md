@@ -3,9 +3,10 @@
 React Native (TypeScript) mobile app. See [ADR 0001](../docs/adr/0001-frontend-framework.md)
 for the framework decision and [PLAN.md](../PLAN.md) for the full plan.
 
-## What exists today (Steps 1, 4)
+## What exists today (Steps 1, 4, 5)
 
-An offline-gated shell plus the full Tor transport layer (TS side):
+An offline-gated shell, the full Tor transport layer, and the Nostr relay/cache layer
+(all TS side):
 
 - `App.tsx` — bootstraps Tor on launch and renders its live connection state; never
   attempts clearnet (PLAN.md §3.2).
@@ -20,11 +21,20 @@ An offline-gated shell plus the full Tor transport layer (TS side):
   - `backend.ts` / `nativeBackend.ts` — the native module contract (`StiqTor`).
   - `backend.fake.ts` — scripted/unavailable backends for tests and the
     no-native-module case.
+- `src/nostr/` — the relay/cache layer:
+  - `RelayClient.ts` — subscribes over Tor, validates signatures, dedupes, caches, and
+    serves the feed from cache (renders offline). Pipeline: kind filter → verify → dedupe
+    → store → notify.
+  - `protocol.ts` — NIP-01 REQ/EVENT/EOSE/OK framing (pure, tested).
+  - `store.ts` — `EventStore` interface + in-memory cache; `sqliteStore.ts` is the
+    persistent (native) implementation of the same interface.
+  - `torSocket.ts` — the one place a relay connection is made; gated on
+    `requireTorTransport` and refuses non-`.onion` URLs (native socket seam).
 - `native/` — iOS/Android native module scaffolding to complete on a machine with the
   platform toolchains (see `native/README.md`).
 
-Everything else (feed, tags, votes, comments, moderation, DMs, key storage, duress wipe)
-arrives in later steps.
+Everything else (feed UI, tags, votes, comments, moderation, DMs, key storage, duress
+wipe) arrives in later steps.
 
 ## Commands
 

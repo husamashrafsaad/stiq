@@ -1,0 +1,68 @@
+/**
+ * NIP-01 client/relay wire framing. Pure functions — no transport, no crypto — so the
+ * message handling is fully unit-testable.
+ */
+import type {Event} from 'nostr-tools/pure';
+
+export interface ReqFilter {
+  ids?: string[];
+  authors?: string[];
+  kinds?: number[];
+  since?: number;
+  until?: number;
+  limit?: number;
+  // Tag filters, e.g. "#t": ["announcements"] or "#e": [<eventId>].
+  [tag: `#${string}`]: string[] | undefined;
+}
+
+export function reqMessage(subId: string, filters: ReqFilter[]): string {
+  return JSON.stringify(['REQ', subId, ...filters]);
+}
+
+export function closeMessage(subId: string): string {
+  return JSON.stringify(['CLOSE', subId]);
+}
+
+export function eventMessage(event: Event): string {
+  return JSON.stringify(['EVENT', event]);
+}
+
+export type RelayMessage =
+  | {type: 'EVENT'; subId: string; event: Event}
+  | {type: 'EOSE'; subId: string}
+  | {type: 'OK'; id: string; accepted: boolean; message: string}
+  | {type: 'NOTICE'; message: string}
+  | {type: 'CLOSED'; subId: string; message: string}
+  | {type: 'UNKNOWN'; raw: unknown};
+
+/** Parse a raw relay frame into a typed message. Never throws. */
+export function parseRelayMessage(raw: string): RelayMessage {
+  let arr: unknown;
+  try {
+    arr = JSON.parse(raw);
+  } catch {
+    return {type: 'UNKNOWN', raw};
+  }
+  if (!Array.isArray(arr) || arr.length === 0) {
+    return {type: 'UNKNOWN', raw: arr};
+  }
+  switch (arr[0]) {
+    case 'EVENT':
+      return {type: 'EVENT', subId: String(arr[1]), event: arr[2] as Event};
+    case 'EOSE':
+      return {type: 'EOSE', subId: String(arr[1])};
+    case 'OK':
+      return {
+        type: 'OK',
+        id: String(arr[1]),
+        accepted: Boolean(arr[2]),
+        message: String(arr[3] ?? ''),
+      };
+    case 'NOTICE':
+      return {type: 'NOTICE', message: String(arr[1] ?? '')};
+    case 'CLOSED':
+      return {type: 'CLOSED', subId: String(arr[1]), message: String(arr[2] ?? '')};
+    default:
+      return {type: 'UNKNOWN', raw: arr};
+  }
+}
