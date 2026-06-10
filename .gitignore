@@ -13,8 +13,11 @@ client/ios/*.xcworkspace
 dist/
 build/
 
-# Rust relay
+# Relay
 relay/target/
+relay/config.json
+relay/stiq-relay
+relay/stiq-relay.exe
 
 # Logs / coverage
 *.log

@@ -1,6 +1,6 @@
 # PLAN.md — Encrypted, Anonymous, Append-Only Community Platform
 
-> **Status:** Step 1 complete (framework + scaffold). Steps 2–17 pending.
+> **Status:** Steps 1–2 complete (scaffold; relay whitelist). Steps 3–17 pending.
 > **Last updated:** 2026-06-10
 > **Purpose:** Single source of truth for the build. Every step is scoped so a fresh
 > session (cold context) can pick it up and finish it inside **≤ 50% of one 5-hour

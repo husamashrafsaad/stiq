@@ -1,0 +1,8 @@
+{
+  "listen": "127.0.0.1:3334",
+  "allowed_pubkeys": [
+    "npub1examplereplacewitharealnpubfromtheofflineadmindevice00000000",
+    "0000000000000000000000000000000000000000000000000000000000000000"
+  ],
+  "allowed_kinds": [1, 7, 1111, 1984]
+}
