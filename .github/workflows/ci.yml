@@ -38,9 +38,17 @@ jobs:
           echo "No banned telemetry packages found."
 
   relay:
-    name: Relay (build placeholder)
+    name: Relay (build + vet + test)
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: relay
     steps:
       - uses: actions/checkout@v4
-      - name: Placeholder
-        run: echo "Relay fork lands in PLAN.md Step 2; build wired then."
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: relay/go.sum
+      - run: go build ./...
+      - run: go vet ./...
+      - run: go test ./... -count=1
