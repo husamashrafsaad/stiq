@@ -10,6 +10,7 @@
  */
 import {NativeModules} from 'react-native';
 import {requireTorTransport, type TorManager} from '../tor';
+import {isOnionWsUrl} from '../util/onion';
 import type {RelaySocket} from './socket';
 import type {SocksProxy} from '../tor/types';
 
@@ -28,7 +29,7 @@ function getNativeSocketModule(): StiqSocketNativeModule | undefined {
  */
 export function createTorRelaySocket(manager: TorManager, onionUrl: string): RelaySocket {
   const socks = requireTorTransport(manager); // throws when offline — Tor-only guarantee
-  if (!/^wss?:\/\/[a-z2-7]{56}\.onion(?:[:/].*)?$/i.test(onionUrl)) {
+  if (!isOnionWsUrl(onionUrl)) {
     throw new Error(`refusing non-onion relay URL: ${onionUrl}`);
   }
   const native = getNativeSocketModule();

@@ -3,10 +3,10 @@
 React Native (TypeScript) mobile app. See [ADR 0001](../docs/adr/0001-frontend-framework.md)
 for the framework decision and [PLAN.md](../PLAN.md) for the full plan.
 
-## What exists today (Steps 1, 4, 5)
+## What exists today (Steps 1, 4, 5, 6)
 
-An offline-gated shell, the full Tor transport layer, and the Nostr relay/cache layer
-(all TS side):
+An offline-gated shell, the Tor transport layer, the Nostr relay/cache layer, and invite
+onboarding (all TS side):
 
 - `App.tsx` — bootstraps Tor on launch and renders its live connection state; never
   attempts clearnet (PLAN.md §3.2).
@@ -30,11 +30,19 @@ An offline-gated shell, the full Tor transport layer, and the Nostr relay/cache 
     persistent (native) implementation of the same interface.
   - `torSocket.ts` — the one place a relay connection is made; gated on
     `requireTorTransport` and refuses non-`.onion` URLs (native socket seam).
+- `src/onboarding/` — invite QR onboarding:
+  - `invite.ts` — `stiq:invite:1;<nsec>;<onion>` encode/parse.
+  - `session.ts` — `importInvite` (validates onion + nsec) → in-memory `Session`;
+    `SessionManager` holds it and `clear()` scrubs it (Step 11 duress hook).
+  - `admin.ts` — `createInvite(onion)` generates the keypair + payload + npub for the
+    relay allow list. See `onboarding/README.md`.
+- `src/util/onion.ts` — shared Tor v3 onion-URL validation (used by the socket + invite).
 - `native/` — iOS/Android native module scaffolding to complete on a machine with the
   platform toolchains (see `native/README.md`).
 
 Everything else (feed UI, tags, votes, comments, moderation, DMs, key storage, duress
-wipe) arrives in later steps.
+wipe) arrives in later steps. Key storage (Step 7) will move the session key off-memory
+into the hardware keystore.
 
 ## Commands
 
