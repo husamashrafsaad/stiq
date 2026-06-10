@@ -3,17 +3,28 @@
 React Native (TypeScript) mobile app. See [ADR 0001](../docs/adr/0001-frontend-framework.md)
 for the framework decision and [PLAN.md](../PLAN.md) for the full plan.
 
-## What exists today (Step 1)
+## What exists today (Steps 1, 4)
 
-An offline-gated shell only:
+An offline-gated shell plus the full Tor transport layer (TS side):
 
-- `App.tsx` — renders a Tor connection state; never attempts clearnet (PLAN.md §3.2).
-- `src/connection.ts` — the Tor connection state machine the UI renders against.
+- `App.tsx` — bootstraps Tor on launch and renders its live connection state; never
+  attempts clearnet (PLAN.md §3.2).
+- `src/connection.ts` — the connection state machine the UI renders against.
 - `src/config.ts` — static config and hard invariants (`ALLOW_CLEARNET_FALLBACK = false`,
   60s auto-lock, moderator-npub slot).
+- `src/tor/` — the transport layer:
+  - `TorManager.ts` — single transport authority; bootstraps Tor over a bridge, tracks
+    state, exposes the SOCKS proxy only while connected, and **never falls back to
+    clearnet** (`requireTorTransport` is the one chokepoint). Force-fail → offline.
+  - `bridges.ts` — obfs4 default + Snowflake toggle; builds the torrc `Bridge` lines.
+  - `backend.ts` / `nativeBackend.ts` — the native module contract (`StiqTor`).
+  - `backend.fake.ts` — scripted/unavailable backends for tests and the
+    no-native-module case.
+- `native/` — iOS/Android native module scaffolding to complete on a machine with the
+  platform toolchains (see `native/README.md`).
 
-Everything functional (bundled Tor, feed, tags, votes, comments, moderation, DMs,
-duress wipe) arrives in later steps.
+Everything else (feed, tags, votes, comments, moderation, DMs, key storage, duress wipe)
+arrives in later steps.
 
 ## Commands
 

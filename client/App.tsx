@@ -1,11 +1,13 @@
 /**
- * Root component — Step 1 scaffold.
+ * Root component.
  *
- * Renders an offline-gated shell. Until a Tor circuit is live (PLAN.md Steps 4–5),
- * the app shows a connection state and never attempts a clearnet connection.
+ * Renders an offline-gated shell driven by the Tor manager (PLAN.md §3.2). The app
+ * bootstraps the bundled Tor daemon over a bridge on launch and reflects its state; it
+ * never attempts a clearnet connection. When no native Tor module is present (e.g. before
+ * the native build) it correctly settles on the offline state.
  * The feed, tags, votes, comments, moderation, and DMs arrive in later steps.
  */
-import React from 'react';
+import React, {useEffect, useState} from 'react';
 import {
   SafeAreaView,
   StatusBar,
@@ -16,12 +18,21 @@ import {
 } from 'react-native';
 import {APP_NAME} from './src/config';
 import {describeConnection, isOnline, type ConnectionState} from './src/connection';
+import {createTorManager} from './src/tor';
 
 function App(): React.JSX.Element {
   const isDark = useColorScheme() === 'dark';
+  const [connection, setConnection] = useState<ConnectionState>('disconnected');
 
-  // Hardcoded for the scaffold; driven by the Tor manager in Step 4.
-  const connection: ConnectionState = 'disconnected';
+  useEffect(() => {
+    const manager = createTorManager();
+    const unsubscribe = manager.onChange(setConnection);
+    void manager.connect();
+    return () => {
+      unsubscribe();
+      void manager.disconnect();
+    };
+  }, []);
 
   return (
     <SafeAreaView style={[styles.root, isDark ? styles.dark : styles.light]}>
