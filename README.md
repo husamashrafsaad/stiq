@@ -45,4 +45,10 @@ npm run android     # or: npm run ios   (needs platform toolchain)
 
 ## Status
 
-Step 1 (framework decision + scaffold) in progress. Nothing is production-ready yet.
+All **17 plan steps implemented and tested** at the TS (client) and Go (relay) layers —
+client 126 jest tests + strict typecheck + 0 lint errors; relay `go build`/`vet`/`test` green.
+The native modules (bundled Tor, Tor-routed socket, hardware keystore, SQLite, QR scan,
+blind-RSA) are scaffolded behind tested interfaces and remain to be built/run on a device.
+
+See **[docs/HANDOFF.md](docs/HANDOFF.md)** for native seams, deferred items, and the open
+decisions, and [PLAN.md](PLAN.md) for per-step detail.
