@@ -1,0 +1,78 @@
+/**
+ * MainScreen — the enrolled, unlocked app (PLAN.md §2, §3.4). Two tabs (Feed / Moderation
+ * Log), the composer on the feed tab, and a connection banner (the feed reads from cache,
+ * so it shows even while offline).
+ */
+import React, {useState} from 'react';
+import {Pressable, SafeAreaView, StyleSheet, Text, View} from 'react-native';
+import {describeConnection, isOnline, type ConnectionState} from '../../connection';
+import type {Feed} from '../../feed/feed';
+import {FeedList} from '../../feed/components/FeedList';
+import {Composer} from '../../feed/components/Composer';
+import {ModerationLogList} from './ModerationLogList';
+
+type Tab = 'feed' | 'log';
+
+export interface MainScreenProps {
+  feed: Feed;
+  connection: ConnectionState;
+  onSubmit: (content: string, tags: string[]) => void;
+}
+
+export function MainScreen({feed, connection, onSubmit}: MainScreenProps): React.JSX.Element {
+  const [tab, setTab] = useState<Tab>('feed');
+
+  return (
+    <SafeAreaView style={styles.root}>
+      <View style={[styles.banner, isOnline(connection) ? styles.bannerOn : styles.bannerOff]}>
+        <Text style={styles.bannerText}>{describeConnection(connection)}</Text>
+      </View>
+      <View style={styles.tabs}>
+        <TabButton label="Feed" active={tab === 'feed'} onPress={() => setTab('feed')} />
+        <TabButton
+          label="Moderation Log"
+          active={tab === 'log'}
+          onPress={() => setTab('log')}
+        />
+      </View>
+      {tab === 'feed' ? (
+        <View style={styles.flex}>
+          <Composer onSubmit={onSubmit} />
+          <FeedList items={feed.items} />
+        </View>
+      ) : (
+        <ModerationLogList log={feed.log} />
+      )}
+    </SafeAreaView>
+  );
+}
+
+function TabButton({
+  label,
+  active,
+  onPress,
+}: {
+  label: string;
+  active: boolean;
+  onPress: () => void;
+}): React.JSX.Element {
+  return (
+    <Pressable style={[styles.tab, active && styles.tabActive]} onPress={onPress}>
+      <Text style={[styles.tabText, active && styles.tabTextActive]}>{label}</Text>
+    </Pressable>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: {flex: 1, backgroundColor: '#0b0b0b'},
+  flex: {flex: 1},
+  banner: {paddingVertical: 4, alignItems: 'center'},
+  bannerOn: {backgroundColor: '#14361f'},
+  bannerOff: {backgroundColor: '#3a1f1f'},
+  bannerText: {fontSize: 11, color: '#cfcfcf'},
+  tabs: {flexDirection: 'row', borderBottomColor: '#222', borderBottomWidth: 1},
+  tab: {flex: 1, paddingVertical: 12, alignItems: 'center'},
+  tabActive: {borderBottomColor: '#2b5fac', borderBottomWidth: 2},
+  tabText: {color: '#8a8a8a', fontSize: 14},
+  tabTextActive: {color: '#f2f2f2', fontWeight: '600'},
+});

@@ -4,6 +4,12 @@
 export {normalizeTag, normalizeTags, postTags} from './tags';
 export {buildPost, publishPost, type Signer} from './compose';
 export {
+  createPostPublisher,
+  type PostPublisher,
+  type PostResult,
+  type RelayPublisher,
+} from './publisher';
+export {
   buildFeed,
   toFeedItem,
   itemsWithTag,

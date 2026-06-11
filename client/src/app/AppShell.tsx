@@ -1,0 +1,35 @@
+/**
+ * AppShell — the composition root that renders the right screen for the current app state
+ * (PLAN.md §3.3, §3.5). Keeps screen selection in one place; the screens themselves are
+ * dumb. State (enrollment, lock, connection, feed) is supplied by App.tsx.
+ */
+import React from 'react';
+import type {ConnectionState} from '../connection';
+import type {LockState} from '../lock/autolock';
+import type {Feed} from '../feed/feed';
+import {resolveScreen} from './route';
+import {OnboardingScreen} from './screens/OnboardingScreen';
+import {LockScreen} from './screens/LockScreen';
+import {MainScreen} from './screens/MainScreen';
+
+export interface AppShellProps {
+  enrolled: boolean;
+  lock: LockState;
+  connection: ConnectionState;
+  feed: Feed;
+  onSubmit: (content: string, tags: string[]) => void;
+}
+
+export function AppShell(props: AppShellProps): React.JSX.Element {
+  const screen = resolveScreen({enrolled: props.enrolled, lock: props.lock});
+  switch (screen) {
+    case 'onboarding':
+      return <OnboardingScreen />;
+    case 'lock':
+      return <LockScreen />;
+    case 'feed':
+      return (
+        <MainScreen feed={props.feed} connection={props.connection} onSubmit={props.onSubmit} />
+      );
+  }
+}

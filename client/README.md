@@ -49,9 +49,11 @@ auto-lock + dual PIN + duress wipe, and the Reddit-style feed + tagged composer:
   `MODERATOR_NPUBS` + `isModerator`); `report.ts` (`removePost` signs a NIP-56 kind-1984
   report via the keystore); `filter.ts` (`buildModeratedFeed` splits the cache into the
   visible feed and the Moderation Log with attribution). Tabbed UI lands with the feed (Step 12).
+- `src/app/` — navigation shell: `route.ts` (screen selection), `AppShell.tsx`, and screens
+  (`OnboardingScreen`, `LockScreen`, `MainScreen` with Feed/Moderation-Log tabs + composer).
 - `src/feed/` — Reddit-style feed (PLAN.md §2): `tags.ts`/`compose.ts` (build + sign tagged
-  kind-1 posts), `feed.ts` (`buildFeed` view-model applying the moderation filter), and RN
-  `components/` (`PostCard`, `FeedList`, `Composer`).
+  kind-1 posts), `feed.ts` (`buildFeed` view-model), `publisher.ts` (sign → publish over the
+  relay), and RN `components/` (`PostCard`, `FeedList`, `Composer`).
 - `src/lock/` — app lock (PLAN.md §3.5): `autolock.ts` (60s inactivity lock); `pin.ts`
   (dual-PIN vault); `duress.ts` (`performDuressWipe` irrecoverably clears key/credential/
   PINs/cache/session); `controller.ts` (routes PIN entry; duress unlock is indistinguishable

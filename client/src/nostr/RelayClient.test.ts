@@ -89,4 +89,37 @@ describe('RelayClient', () => {
     const cached = client.cachedPosts();
     expect(cached.map(e => e.content)).toEqual(['newer', 'older']);
   });
+
+  it('publishes an event and resolves with the OK frame, caching on accept', async () => {
+    const socket = new FakeRelaySocket();
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(socket, store, {publishTimeoutMs: 1000});
+    socket.simulateOpen();
+
+    const event = makePost('publish me', 5000);
+    const pending = client.publish(event);
+    socket.emit(JSON.stringify(['OK', event.id, true, 'stored']));
+
+    const result = await pending;
+    expect(result.accepted).toBe(true);
+    expect(store.has(event.id)).toBe(true); // optimistic local cache
+    // The EVENT frame was actually sent.
+    expect(socket.sent.some(s => s.startsWith('["EVENT"'))).toBe(true);
+  });
+
+  it('reports a rejected publish and does not cache it', async () => {
+    const socket = new FakeRelaySocket();
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(socket, store, {publishTimeoutMs: 1000});
+    socket.simulateOpen();
+
+    const event = makePost('blocked', 5000);
+    const pending = client.publish(event);
+    socket.emit(JSON.stringify(['OK', event.id, false, 'blocked: not a member']));
+
+    const result = await pending;
+    expect(result.accepted).toBe(false);
+    expect(result.message).toMatch(/not a member/);
+    expect(store.has(event.id)).toBe(false);
+  });
 });

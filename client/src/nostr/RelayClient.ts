@@ -9,7 +9,13 @@
  */
 import {verifyEvent, type Event} from 'nostr-tools/pure';
 import {SUBSCRIBED_KINDS} from './events';
-import {parseRelayMessage, reqMessage, closeMessage, type ReqFilter} from './protocol';
+import {
+  parseRelayMessage,
+  reqMessage,
+  closeMessage,
+  eventMessage,
+  type ReqFilter,
+} from './protocol';
 import type {RelaySocket} from './socket';
 import type {EventStore} from './store';
 
@@ -19,7 +25,17 @@ export interface RelayClientOptions {
   /** Override for tests; defaults to real NIP-01 signature verification. */
   verify?: (event: Event) => boolean;
   limit?: number;
+  /** Publish acknowledgement timeout (ms). */
+  publishTimeoutMs?: number;
 }
+
+/** Relay response to a published event (the OK frame). */
+export interface PublishResult {
+  accepted: boolean;
+  message: string;
+}
+
+const DEFAULT_PUBLISH_TIMEOUT_MS = 15_000;
 
 export class RelayClient {
   private readonly subId: string;
@@ -28,6 +44,8 @@ export class RelayClient {
   private readonly limit?: number;
   private readonly eventListeners = new Set<(event: Event) => void>();
   private readonly syncListeners = new Set<() => void>();
+  private readonly pendingPublishes = new Map<string, (result: PublishResult) => void>();
+  private readonly publishTimeoutMs: number;
   private synced = false;
 
   constructor(
@@ -39,8 +57,33 @@ export class RelayClient {
     this.kinds = options.kinds ?? SUBSCRIBED_KINDS;
     this.verify = options.verify ?? verifyEvent;
     this.limit = options.limit;
+    this.publishTimeoutMs = options.publishTimeoutMs ?? DEFAULT_PUBLISH_TIMEOUT_MS;
     this.socket.onOpen(() => this.sendSubscribe());
     this.socket.onMessage(data => this.handleMessage(data));
+  }
+
+  /**
+   * Publish an event to the relay and resolve with its OK frame. Goes through the same
+   * injected socket as everything else — in production that socket is Tor-routed
+   * (torSocket.ts), so posts are published over Tor. On acceptance the event is also
+   * cached locally so the feed updates immediately.
+   */
+  publish(event: Event): Promise<PublishResult> {
+    return new Promise<PublishResult>(resolve => {
+      const timer = setTimeout(() => {
+        this.pendingPublishes.delete(event.id);
+        resolve({accepted: false, message: 'timeout'});
+      }, this.publishTimeoutMs);
+
+      this.pendingPublishes.set(event.id, result => {
+        clearTimeout(timer);
+        if (result.accepted) {
+          this.ingest(event); // optimistic local cache update
+        }
+        resolve(result);
+      });
+      this.socket.send(eventMessage(event));
+    });
   }
 
   private sendSubscribe(): void {
@@ -59,6 +102,12 @@ export class RelayClient {
       this.synced = true;
       for (const listener of this.syncListeners) {
         listener();
+      }
+    } else if (msg.type === 'OK') {
+      const pending = this.pendingPublishes.get(msg.id);
+      if (pending) {
+        this.pendingPublishes.delete(msg.id);
+        pending({accepted: msg.accepted, message: msg.message});
       }
     }
   }
