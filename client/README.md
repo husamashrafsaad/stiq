@@ -3,11 +3,11 @@
 React Native (TypeScript) mobile app. See [ADR 0001](../docs/adr/0001-frontend-framework.md)
 for the framework decision and [PLAN.md](../PLAN.md) for the full plan.
 
-## What exists today (Steps 1, 4, 5, 6, 7, 8)
+## What exists today (Steps 1, 4, 5, 6, 7, 8, 9, 10)
 
 An offline-gated shell, the Tor transport layer, the Nostr relay/cache layer, unlinkable
-membership onboarding, hardware-backed key/credential storage, and moderation events
-(all TS side):
+membership onboarding, hardware-backed key/credential storage, moderation (events + filter),
+and auto-lock + dual PIN (all TS side):
 
 - `App.tsx` — bootstraps Tor on launch and renders its live connection state; never
   attempts clearnet (PLAN.md §3.2).
@@ -49,6 +49,9 @@ membership onboarding, hardware-backed key/credential storage, and moderation ev
   `MODERATOR_NPUBS` + `isModerator`); `report.ts` (`removePost` signs a NIP-56 kind-1984
   report via the keystore); `filter.ts` (`buildModeratedFeed` splits the cache into the
   visible feed and the Moderation Log with attribution). Tabbed UI lands with the feed (Step 12).
+- `src/lock/` — app lock (PLAN.md §3.5): `autolock.ts` (60s inactivity lock); `pin.ts`
+  (dual-PIN vault classifying standard/duress, no destructive action yet — Step 11 wires the
+  duress wipe).
 - `src/util/onion.ts`, `src/util/hex.ts`, `src/util/base64.ts`, `src/util/random.ts` —
   shared helpers.
 - `native/` — iOS/Android native module scaffolding to complete on a machine with the

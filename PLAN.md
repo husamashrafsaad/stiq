@@ -1,6 +1,6 @@
 # PLAN.md — Encrypted, Anonymous, Append-Only Community Platform
 
-> **Status:** Steps 1–9 complete (scaffold; relay membership; Tor fronting; client Tor transport; Nostr relay/cache; unlinkable onboarding; key+credential storage; moderation events; moderation filter + log). Steps 10–17 pending. Steps 2/6/7 reworked for unlinkable membership (§4.3, done).
+> **Status:** Steps 1–10 complete (scaffold; relay membership; Tor fronting; client Tor transport; Nostr relay/cache; unlinkable onboarding; key+credential storage; moderation events + filter; auto-lock + dual PIN). Steps 11–17 pending. Steps 2/6/7 reworked for unlinkable membership (§4.3, done).
 > **Plan change (2026-06-11) — DONE:** onboarding redesigned for **anonymous, unlinkable membership** (member's key generated on-device; organizers cannot link a member to their account, §3.3). Reworked relay (RFC 9474 blind credentials via circl, real-tested), client onboarding (on-device key + two-way blind exchange), and key storage (credential). Native/integration seams pending on-device build: Tor daemon (`client/native/`), Tor-routed socket (`StiqSocket`), SQLite store, QR render/scan, secure keystore (`StiqKeystore`), client blind-RSA (`@cloudflare/blindrsa-ts`).
 > **Last updated:** 2026-06-11
 > **Purpose:** Single source of truth for the build. Every step is scoped so a fresh
