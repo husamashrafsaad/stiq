@@ -72,6 +72,8 @@ func New(cfg config.Config) (*khatru.Relay, func(), error) {
 		policy.RequireValidSignature,
 		m.RejectEvent,
 	)
+	// Anti-enumeration: discovery (profile/channel) queries must be scoped (§3.8).
+	relay.RejectFilter = append(relay.RejectFilter, policy.RequireScopedDiscovery)
 
 	return relay, closeFn, nil
 }

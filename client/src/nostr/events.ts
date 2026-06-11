@@ -6,8 +6,16 @@ import type {Event} from 'nostr-tools/pure';
 export type {Event};
 
 export const Kind = {
+  /** Profile metadata (NIP-01 kind 0). */
+  Metadata: 0,
   /** Post — single-community feed item (NIP-01), carries `t` tags (NIP-12). */
   Post: 1,
+  /** Channel create (NIP-28). Owned by the creator npub (§3.7). */
+  ChannelCreate: 40,
+  /** Channel metadata update (NIP-28). */
+  ChannelMeta: 41,
+  /** Channel message — owner broadcast (NIP-28). */
+  ChannelMessage: 42,
   /** Reaction — up/down vote (NIP-25). */
   Reaction: 7,
   /** Comment — threaded reply (NIP-22). */

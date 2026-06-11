@@ -1,0 +1,23 @@
+import 'react-native';
+import React from 'react';
+import renderer, {act} from 'react-test-renderer';
+import {ProfileScreen} from './ProfileScreen';
+import type {Profile} from '../profile';
+
+const profile: Profile = {
+  pubkey: 'a'.repeat(64),
+  npub: 'npub1example',
+  name: 'Ada',
+  about: 'builder',
+  channels: [{id: 'c1', name: 'Ada News'}],
+};
+
+it('renders a profile with its channels', () => {
+  let tree: renderer.ReactTestRenderer | undefined;
+  act(() => {
+    tree = renderer.create(<ProfileScreen profile={profile} onOpenChannel={() => undefined} />);
+  });
+  const text = JSON.stringify(tree!.toJSON());
+  expect(text).toContain('Ada');
+  expect(text).toContain('Ada News');
+});

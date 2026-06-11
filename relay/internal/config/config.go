@@ -12,10 +12,10 @@ import (
 )
 
 // DefaultAllowedKinds are the event kinds the relay accepts from bound members:
-// kind 1 (posts), 7 (reactions/votes), 1111 (NIP-22 comments), 1984 (NIP-56 reports).
-// kind 1059 (NIP-17 DM gift wrap) is deliberately excluded pending PLAN.md §4.1 / Step 16.
-// The membership-binding kind is handled by the policy, not this list.
-var DefaultAllowedKinds = []int{1, 7, 1111, 1984}
+// kind 0 (profile), 1 (posts), 7 (votes), 40/41/42 (channels, §3.7), 1111 (comments),
+// 1984 (reports). kind 1059 (DM gift wrap) and ephemeral 1111 (anonymous comments) go
+// through the PoW path, not this list. The membership-binding kind is handled separately.
+var DefaultAllowedKinds = []int{0, 1, 7, 40, 41, 42, 1111, 1984}
 
 // Config is the on-disk relay configuration.
 type Config struct {

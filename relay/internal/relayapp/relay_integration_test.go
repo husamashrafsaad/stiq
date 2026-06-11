@@ -152,6 +152,73 @@ func publish(t *testing.T, wsURL string, ev *nostr.Event) (accepted bool, msg st
 	}
 }
 
+// reqResult sends one REQ and reports whether the relay CLOSED it (filter rejected) or
+// reached EOSE (accepted).
+func reqResult(t *testing.T, wsURL string, filter map[string]any) (rejected bool, msg string) {
+	t.Helper()
+	c, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c.Close()
+
+	payload, err := json.Marshal([]any{"REQ", "sub1", filter})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if err := c.WriteMessage(websocket.TextMessage, payload); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for {
+		_, data, err := c.ReadMessage()
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		var frame []json.RawMessage
+		if err := json.Unmarshal(data, &frame); err != nil || len(frame) < 2 {
+			continue
+		}
+		var typ string
+		_ = json.Unmarshal(frame[0], &typ)
+		switch typ {
+		case "CLOSED":
+			if len(frame) > 2 {
+				_ = json.Unmarshal(frame[2], &msg)
+			}
+			return true, msg
+		case "EOSE", "EVENT":
+			return false, ""
+		}
+	}
+}
+
+func TestRelayRejectsUnscopedDiscovery(t *testing.T) {
+	_, issuerPEM := issuerKeyPEM(t)
+	ws := newTestRelay(t, issuerPEM)
+
+	rejected, msg := reqResult(t, ws, map[string]any{"kinds": []int{40}})
+	if !rejected {
+		t.Fatal("expected an unscoped channel query to be rejected (§3.8)")
+	}
+	if !strings.Contains(msg, "discovery") {
+		t.Fatalf("expected a discovery message, got %q", msg)
+	}
+}
+
+func TestRelayAllowsScopedDiscovery(t *testing.T) {
+	_, issuerPEM := issuerKeyPEM(t)
+	ws := newTestRelay(t, issuerPEM)
+	_, pk := keypair(t)
+
+	rejected, _ := reqResult(t, ws, map[string]any{"kinds": []int{40}, "authors": []string{pk}})
+	if rejected {
+		t.Fatal("expected a scoped (author) channel query to be allowed")
+	}
+}
+
 func TestRelayBindsThenAcceptsMemberPosts(t *testing.T) {
 	issuerSK, issuerPEM := issuerKeyPEM(t)
 	ws := newTestRelay(t, issuerPEM)
