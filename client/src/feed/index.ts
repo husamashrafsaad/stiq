@@ -28,7 +28,20 @@ export {
   type VoteDirection,
   type Score,
 } from './voting';
+export {
+  buildComment,
+  publishComment,
+  commentParentId,
+  commentRootId,
+  refOf,
+  type EventRef,
+} from './comments';
+export {buildThread, countComments, flattenThread, type CommentNode} from './thread';
+export {visibleNodes, ThreadCollapse} from './collapse';
 export {PostCard} from './components/PostCard';
 export {FeedList} from './components/FeedList';
 export {Composer, type ComposerProps} from './components/Composer';
 export {VoteBar, type VoteBarProps} from './components/VoteBar';
+export {CommentItem, type CommentItemProps} from './components/CommentItem';
+export {ThreadView, type ThreadViewProps} from './components/ThreadView';
+export {CommentComposer, type CommentComposerProps} from './components/CommentComposer';

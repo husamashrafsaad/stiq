@@ -21,6 +21,7 @@ import type {EventStore} from '../nostr/store';
 import {buildFeed, type Feed} from '../feed/feed';
 import {publishPost} from '../feed/compose';
 import {castVote, type VoteDirection} from '../feed/voting';
+import {publishComment, type EventRef} from '../feed/comments';
 import {MODERATOR_NPUBS} from '../moderation/moderators';
 import {SessionManager} from '../onboarding/session';
 import type {Session} from '../onboarding/enrollment';
@@ -147,6 +148,16 @@ export class AppRuntime {
       return;
     }
     const event = await castVote(this.identity, postId, authorPubkey, direction);
+    await this.deps.publish?.(event);
+    this.deps.store.save(event);
+    this.emit();
+  }
+
+  async comment(content: string, root: EventRef, parent: EventRef): Promise<void> {
+    if (!this.identity) {
+      return;
+    }
+    const event = await publishComment(this.identity, content, root, parent);
     await this.deps.publish?.(event);
     this.deps.store.save(event);
     this.emit();

@@ -1,0 +1,71 @@
+/**
+ * Thread builder (PLAN.md §2 / Step 14, sub-step 2).
+ *
+ * Reconstructs a nested comment tree for a post from cached kind-1111 comments (NIP-22).
+ * Reads from the cache, so threads render offline. Cycle-guarded against malformed parents.
+ */
+import type {Event} from 'nostr-tools/pure';
+import {Kind} from '../nostr/events';
+import type {EventStore} from '../nostr/store';
+import {commentParentId, commentRootId} from './comments';
+
+export interface CommentNode {
+  event: Event;
+  depth: number;
+  children: CommentNode[];
+}
+
+/** Build the comment tree under a post (top-level comments, each with nested replies). */
+export function buildThread(store: EventStore, rootPostId: string): CommentNode[] {
+  const comments = store
+    .query({kinds: [Kind.Comment]})
+    .filter(comment => commentRootId(comment) === rootPostId);
+
+  const byParent = new Map<string, Event[]>();
+  for (const comment of comments) {
+    const parent = commentParentId(comment) ?? rootPostId;
+    const bucket = byParent.get(parent);
+    if (bucket) {
+      bucket.push(comment);
+    } else {
+      byParent.set(parent, [comment]);
+    }
+  }
+
+  const visited = new Set<string>();
+  const build = (parentId: string, depth: number): CommentNode[] => {
+    const children = (byParent.get(parentId) ?? [])
+      .slice()
+      .sort((a, b) => a.created_at - b.created_at);
+    const nodes: CommentNode[] = [];
+    for (const event of children) {
+      if (visited.has(event.id)) {
+        continue; // cycle / duplicate guard
+      }
+      visited.add(event.id);
+      nodes.push({event, depth, children: build(event.id, depth + 1)});
+    }
+    return nodes;
+  };
+
+  return build(rootPostId, 0);
+}
+
+/** Total number of comments in a thread. */
+export function countComments(nodes: CommentNode[]): number {
+  let total = 0;
+  for (const node of nodes) {
+    total += 1 + countComments(node.children);
+  }
+  return total;
+}
+
+/** Pre-order flatten (parent before children), for list rendering. */
+export function flattenThread(nodes: CommentNode[]): CommentNode[] {
+  const out: CommentNode[] = [];
+  for (const node of nodes) {
+    out.push(node);
+    out.push(...flattenThread(node.children));
+  }
+  return out;
+}
