@@ -1,0 +1,124 @@
+/**
+ * Voting (PLAN.md §2 / Step 13). Up/down votes are NIP-25 reactions (kind 7) with `+` / `-`
+ * content, referencing the post via an `e` tag. Score is aggregated client-side from cached
+ * reactions — so it survives restarts (the reactions live in the SQLite cache). One vote per
+ * pubkey counts: the latest reaction wins.
+ */
+import type {Event} from 'nostr-tools/pure';
+import {Kind} from '../nostr/events';
+import type {EventStore} from '../nostr/store';
+import type {UnsignedEvent} from '../keys/keystore';
+import type {Signer} from './compose';
+
+export type VoteDirection = 'up' | 'down';
+
+export interface Score {
+  up: number;
+  down: number;
+  score: number;
+}
+
+/** Build an unsigned kind-7 reaction for a post. */
+export function buildReaction(
+  postId: string,
+  authorPubkey: string,
+  direction: VoteDirection,
+): UnsignedEvent {
+  return {
+    kind: Kind.Reaction,
+    created_at: Math.floor(Date.now() / 1000),
+    tags: [
+      ['e', postId],
+      ['p', authorPubkey],
+    ],
+    content: direction === 'up' ? '+' : '-',
+  };
+}
+
+/** Sign a vote via the keystore. */
+export function castVote(
+  signer: Signer,
+  postId: string,
+  authorPubkey: string,
+  direction: VoteDirection,
+): Promise<Event> {
+  return signer.sign(buildReaction(postId, authorPubkey, direction));
+}
+
+/** +1 for an upvote, -1 for a downvote, 0 for a non-vote reaction (custom emoji). */
+export function reactionValue(event: Event): number {
+  if (event.kind !== Kind.Reaction) {
+    return 0;
+  }
+  const content = event.content.trim();
+  if (content === '-') {
+    return -1;
+  }
+  if (content === '+' || content === '') {
+    return 1; // NIP-25: empty content means a like
+  }
+  return 0;
+}
+
+/** The post a reaction targets (its first `e` tag), or null. */
+export function reactionTarget(event: Event): string | null {
+  if (event.kind !== Kind.Reaction) {
+    return null;
+  }
+  for (const tag of event.tags) {
+    if (tag[0] === 'e' && tag[1]) {
+      return tag[1];
+    }
+  }
+  return null;
+}
+
+/** Aggregate a score, counting one (latest) vote per pubkey. */
+export function scoreReactions(reactions: Event[]): Score {
+  const latest = new Map<string, Event>();
+  for (const reaction of reactions) {
+    if (reaction.kind !== Kind.Reaction) {
+      continue;
+    }
+    const existing = latest.get(reaction.pubkey);
+    if (!existing || reaction.created_at > existing.created_at) {
+      latest.set(reaction.pubkey, reaction);
+    }
+  }
+  let up = 0;
+  let down = 0;
+  for (const reaction of latest.values()) {
+    const value = reactionValue(reaction);
+    if (value > 0) {
+      up += 1;
+    } else if (value < 0) {
+      down += 1;
+    }
+  }
+  return {up, down, score: up - down};
+}
+
+/** This viewer's current vote on a post, from cached reactions. */
+export function myVote(reactions: Event[], viewerPubkey: string): VoteDirection | null {
+  let latest: Event | undefined;
+  for (const reaction of reactions) {
+    if (reaction.kind === Kind.Reaction && reaction.pubkey === viewerPubkey) {
+      if (!latest || reaction.created_at > latest.created_at) {
+        latest = reaction;
+      }
+    }
+  }
+  if (!latest) {
+    return null;
+  }
+  const value = reactionValue(latest);
+  return value < 0 ? 'down' : 'up';
+}
+
+/** Score a single post from the cache. */
+export function scoreForPost(store: EventStore, postId: string): Score {
+  const reactions = store
+    .query({kinds: [Kind.Reaction]})
+    .filter(reaction => reactionTarget(reaction) === postId);
+  return scoreReactions(reactions);
+}
