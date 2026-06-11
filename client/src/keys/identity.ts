@@ -1,15 +1,22 @@
 /**
  * Identity — the enrolled user, backed by the secure key store (PLAN.md Step 7).
  *
- * Wraps KeyStore and also remembers the bound relay (non-secret) so the app can reconnect
- * after a restart without re-scanning the invite. reset() is the duress/logout hook
- * (Step 11) — it removes the key and the relay binding.
+ * Stores the on-device key, the bound relay, and the membership credential. reset() is the
+ * duress/logout hook (Step 11) — it removes all three.
  */
 import {nip19} from 'nostr-tools';
 import type {Event} from 'nostr-tools/pure';
+import {bytesToBase64, base64ToBytes} from '../util/base64';
 import {KeyStore, type SecureKeyStore, type SecureStorage, type UnsignedEvent} from './keystore';
 
 const RELAY_ITEM = 'stiq.identity.relay';
+const CRED_TOKEN_ITEM = 'stiq.identity.cred.token';
+const CRED_SIG_ITEM = 'stiq.identity.cred.sig';
+
+export interface Credential {
+  token: Uint8Array;
+  signature: Uint8Array;
+}
 
 export interface IdentityInfo {
   pubkey: string;
@@ -24,10 +31,16 @@ export class Identity {
     this.store = new KeyStore(storage);
   }
 
-  /** Persist the key in the secure store and bind the relay. Returns the public identity. */
-  async enroll(secretKey: Uint8Array, relayUrl: string): Promise<IdentityInfo> {
+  /** Persist the on-device key, bound relay, and membership credential. */
+  async enroll(
+    secretKey: Uint8Array,
+    relayUrl: string,
+    credential: Credential,
+  ): Promise<IdentityInfo> {
     await this.store.enroll(secretKey);
     await this.storage.setItem(RELAY_ITEM, relayUrl);
+    await this.storage.setItem(CRED_TOKEN_ITEM, bytesToBase64(credential.token));
+    await this.storage.setItem(CRED_SIG_ITEM, bytesToBase64(credential.signature));
     return this.info();
   }
 
@@ -41,6 +54,16 @@ export class Identity {
     return {pubkey, npub: nip19.npubEncode(pubkey), relayUrl};
   }
 
+  /** The stored membership credential, used to (re)publish the binding event if needed. */
+  async credential(): Promise<Credential | null> {
+    const token = await this.storage.getItem(CRED_TOKEN_ITEM);
+    const sig = await this.storage.getItem(CRED_SIG_ITEM);
+    if (!token || !sig) {
+      return null;
+    }
+    return {token: base64ToBytes(token), signature: base64ToBytes(sig)};
+  }
+
   sign(unsigned: UnsignedEvent): Promise<Event> {
     return this.store.sign(unsigned);
   }
@@ -48,5 +71,7 @@ export class Identity {
   async reset(): Promise<void> {
     await this.store.reset();
     await this.storage.removeItem(RELAY_ITEM);
+    await this.storage.removeItem(CRED_TOKEN_ITEM);
+    await this.storage.removeItem(CRED_SIG_ITEM);
   }
 }

@@ -30,17 +30,18 @@ onboarding, and hardware-backed key storage (all TS side):
     persistent (native) implementation of the same interface.
   - `torSocket.ts` — the one place a relay connection is made; gated on
     `requireTorTransport` and refuses non-`.onion` URLs (native socket seam).
-- `src/onboarding/` — invite QR onboarding:
-  - `invite.ts` — `stiq:invite:1;<nsec>;<onion>` encode/parse.
-  - `session.ts` — `importInvite` (validates onion + nsec) → in-memory `Session`;
-    `SessionManager` holds it and `clear()` scrubs it (Step 11 duress hook).
-  - `admin.ts` — `createInvite(onion)` generates the keypair + payload + npub for the
-    relay allow list. See `onboarding/README.md`.
+- `src/onboarding/` — anonymous, unlinkable membership (PLAN.md §3.3):
+  - `community.ts` — parse the non-secret bootstrap QR (`onion` + issuer key).
+  - `enrollment.ts` — generates the key **on-device**, runs the two-way blind-credential
+    exchange, and builds the kind-9011 binding event. Organizers never see the npub.
+  - `blindrsa.ts` — `BlindRsaClient` seam (`@cloudflare/blindrsa-ts` in prod; mock in tests).
+  - `session.ts` — `SessionManager` holds the result; `clear()` scrubs it (Step 11 duress).
+  See `onboarding/README.md`.
 - `src/keys/` — hardware-backed key storage:
   - `keystore.ts` — `SecureKeyStore`/`KeyStore` over a `SecureStorage`; signs and exposes
     the public key but has **no export path**; scrubs the in-memory key after each sign.
-  - `identity.ts` — `Identity` wraps the keystore + bound relay; `reset()` is the duress
-    hook (Step 11).
+  - `identity.ts` — `Identity` wraps the keystore + bound relay + membership credential;
+    `reset()` is the duress hook (Step 11).
   - `nativeKeystore.ts` — `createSecureStorage()` returns the native hardware store or
     **fails closed**. See `keys/README.md` for the secp256k1-vs-Secure-Enclave design.
 - `src/util/onion.ts`, `src/util/hex.ts` — shared helpers (onion-URL validation; hex).

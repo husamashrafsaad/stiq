@@ -1,52 +1,53 @@
-# src/onboarding — invite QR onboarding (PLAN.md Step 6)
+# src/onboarding — anonymous, unlinkable membership (PLAN.md §3.3 / Step 6)
 
-Out-of-band onboarding: users do not register. An admin pre-authorizes them and hands over
-a QR invite. This module is the tested, pure-TS core; the QR *rendering* and camera
-*scanning* are thin native/RN pieces (see "Native seam" below).
+Members are not handed a key. Their app **generates its own key on-device**, and the
+organizer issues an *unlinkable* membership credential via a two-way scan. Organizers never
+learn which account a member posts under — even if they also run the relay.
 
 ## Flow
 
 ```
-ADMIN (offline device)                         USER (blank app)
-─────────────────────                          ────────────────
-createInvite(relayOnionUrl)                     tap "Scan Invite"
-  → generates a fresh keypair                   scan QR  → text
-  → returns { invite, npub, nsec }              SessionManager.acceptInvite(text)
-add npub to relay allow list  ───────────────▶    → importInvite() validates:
-render `invite` as a QR code                          • prefix + version
-hand QR to the user                                   • relay is an .onion (no clearnet)
-                                                      • nsec decodes to a 32-byte key
-                                                  → in-memory Session {sk, npub, relayUrl}
+MEMBER (blank app)                         ORGANIZER (offline issuer)
+──────────────────                         ─────────────────────────
+scan community QR  (relay + issuer key)
+Enrollment.begin()
+  → generate key ON-DEVICE
+  → blind a random token
+  → show requestQR (blinded token)  ──────▶ scan it; blind-sign (cmd/issuer)
+                                            (never sees the token or npub)
+                                   ◀──────── show responseQR (blind signature)
+Enrollment.complete(responseQR)
+  → unblind → credential (token, sig)
+  → build kind-9011 binding event (signed on-device)
+→ Session {key, relay, credential, bindingEvent}
 ```
 
-The admin must add the returned `npub` to the relay's `allowed_pubkeys` (relay Step 2/3)
-**before** the user connects, or the relay will reject their events.
+On first connect the app publishes `bindingEvent`; the relay verifies the credential, marks
+the token spent, and binds the npub (relay `internal/membership`). After that the member
+posts normally.
 
-## Wire format
+## Wire formats
 
-```
-stiq:invite:1;<nsec>;<relay-onion-ws-url>
-```
-
-Single QR-friendly line, no base64 (cross-platform). `;` is a safe delimiter — a bech32
-`nsec` and a ws onion URL never contain it.
-
-## Security notes
-
-- `importInvite` **refuses a clearnet relay** — the invite relay must be an `.onion`.
-- The secret key lives **in memory only** at this step. Step 7 moves it into the
-  hardware-backed keystore (Android Keystore / iOS Secure Enclave); the session then keeps
-  only a handle. `SessionManager.clear()` scrubs and drops it (used by the Step 11 duress
-  wipe).
-- The QR contains a private key: treat it as a secret. Generate on an offline device; do
-  not log or screenshot it.
-
-## Native seam (complete during the native build)
-
-| Side | Piece | Suggested library |
+| QR | Format | Direction |
 |---|---|---|
-| Admin | Render `invite` string as a QR | `react-native-qrcode-svg` |
-| User | Scan QR → text → `acceptInvite` | `react-native-vision-camera` (code scanner) |
+| Community bootstrap | `stiq:community:1;<onion>;<issuerPubB64>` | (non-secret) → member |
+| Issuance request | `stiq:cred-req:1;<blindedTokenB64>` | member → organizer |
+| Issuance response | `stiq:cred-resp:1;<blindSigB64>` | organizer → member |
 
-These are presentation only; all validation lives in `invite.ts` / `session.ts` and is
-covered by `onboarding.test.ts`.
+## Pieces
+
+| File | Role |
+|---|---|
+| `community.ts` | Parse the non-secret bootstrap QR (onion + issuer key). |
+| `blindrsa.ts` | `BlindRsaClient` interface + `MockBlindRsa` (tests). |
+| `enrollment.ts` | On-device key gen, two-way exchange, binding-event construction. |
+| `session.ts` | `SessionManager` holds the result until Step 7 stores it; `clear()` = duress. |
+
+## Native / integration seam
+
+`blindrsa.ts` is wired in production to **`@cloudflare/blindrsa-ts`** (RFC 9474,
+SHA384-PSS-Deterministic — matching the relay's circl verifier). It uses WebCrypto, which on
+RN needs a SubtleCrypto polyfill, so the *real* blind-RSA + the TS↔Go interop is validated
+on-device against the relay. The relay-side verification (the security-critical half) is
+already real-tested in Go (`relay/internal/membership`). The enrollment orchestration,
+payload formats, and binding-event construction are tested here with `MockBlindRsa`.

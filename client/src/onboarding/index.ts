@@ -1,18 +1,26 @@
 /**
- * Onboarding public API (PLAN.md Step 6).
+ * Onboarding public API — anonymous, unlinkable membership (PLAN.md §3.3 / Step 6).
  */
 export {
-  encodeInvite,
-  parseInvite,
-  INVITE_PREFIX,
-  INVITE_VERSION,
-  type Invite,
-  type ParseResult,
-} from './invite';
+  encodeCommunity,
+  parseCommunity,
+  COMMUNITY_PREFIX,
+  COMMUNITY_VERSION,
+  type Community,
+  type CommunityResult,
+} from './community';
 export {
-  importInvite,
-  SessionManager,
+  type BlindRsaClient,
+  type BlindResult,
+  MockBlindRsa,
+} from './blindrsa';
+export {
+  Enrollment,
+  encodeIssuanceResponse,
+  KIND_MEMBERSHIP_BINDING,
+  TOKEN_BYTES,
+  type Credential,
   type Session,
-  type ImportResult,
-} from './session';
-export {createInvite, type CreateInviteResult} from './admin';
+  type CompleteResult,
+} from './enrollment';
+export {SessionManager} from './session';

@@ -1,7 +1,7 @@
 # PLAN.md — Encrypted, Anonymous, Append-Only Community Platform
 
 > **Status:** Steps 1–7 complete (scaffold; relay admission; Tor fronting; client Tor transport; Nostr relay/cache; onboarding; hardware-backed key storage). Steps 8–17 pending.
-> **⚠ Plan change (2026-06-11):** onboarding is being redesigned for **anonymous, unlinkable membership** — the member's key is generated on-device and organizers cannot link a member to their account (§3.3). This **reworks** the shipped Steps 2, 6, 7 (see §4.3). Native seams scaffolded pending an on-device build: Tor daemon (`client/native/`), Tor-routed socket (`StiqSocket`), SQLite store, QR render/scan, secure keystore (`StiqKeystore`).
+> **Plan change (2026-06-11) — DONE:** onboarding redesigned for **anonymous, unlinkable membership** (member's key generated on-device; organizers cannot link a member to their account, §3.3). Reworked relay (RFC 9474 blind credentials via circl, real-tested), client onboarding (on-device key + two-way blind exchange), and key storage (credential). Native/integration seams pending on-device build: Tor daemon (`client/native/`), Tor-routed socket (`StiqSocket`), SQLite store, QR render/scan, secure keystore (`StiqKeystore`), client blind-RSA (`@cloudflare/blindrsa-ts`).
 > **Last updated:** 2026-06-11
 > **Purpose:** Single source of truth for the build. Every step is scoped so a fresh
 > session (cold context) can pick it up and finish it inside **≤ 50% of one 5-hour

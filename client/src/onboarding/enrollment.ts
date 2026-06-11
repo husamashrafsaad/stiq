@@ -1,0 +1,114 @@
+/**
+ * Enrollment — the member's two-way blind-credential sign-up (PLAN.md §3.3).
+ *
+ * 1. begin(): generate the key ON-DEVICE, blind a random token, and produce the request QR
+ *    the member shows the organizer.
+ * 2. organizer scans it, blind-signs (issuer tool / cmd/issuer), and shows a response QR.
+ * 3. complete(): unblind into a credential and build the one-time binding event (kind 9011)
+ *    signed by the on-device key. Organizers never see the npub or the token.
+ */
+import {finalizeEvent, generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
+import {nip19} from 'nostr-tools';
+import {randomBytes} from '../util/random';
+import {bytesToBase64, base64ToBytes} from '../util/base64';
+import type {BlindRsaClient} from './blindrsa';
+import type {Community} from './community';
+
+export const KIND_MEMBERSHIP_BINDING = 9011;
+export const TOKEN_BYTES = 32;
+
+const REQ_PREFIX = 'stiq:cred-req:1;';
+const RESP_PREFIX = 'stiq:cred-resp:1;';
+
+export interface Credential {
+  token: Uint8Array;
+  signature: Uint8Array;
+}
+
+export interface Session {
+  /** On-device secret key (in memory during enrollment; Step 7 stores it hardware-wrapped). */
+  secretKey: Uint8Array;
+  pubkey: string;
+  npub: string;
+  relayUrl: string;
+  issuerPublicKey: string;
+  credential: Credential;
+  /** Kind-9011 event to publish on first connect to bind this npub. */
+  bindingEvent: Event;
+}
+
+export type CompleteResult =
+  | {ok: true; session: Session}
+  | {ok: false; error: string};
+
+/** Build the response QR the issuer hands back (used by the issuer tool / tests). */
+export function encodeIssuanceResponse(blindSignature: Uint8Array): string {
+  return RESP_PREFIX + bytesToBase64(blindSignature);
+}
+
+export class Enrollment {
+  private constructor(
+    private readonly community: Community,
+    private readonly blindRsa: BlindRsaClient,
+    private readonly secretKey: Uint8Array,
+    private readonly pubkey: string,
+    private readonly prepared: Uint8Array,
+    private readonly state: unknown,
+  ) {}
+
+  /** Start enrollment: generate the on-device key and the blinded membership request. */
+  static async begin(
+    community: Community,
+    blindRsa: BlindRsaClient,
+  ): Promise<{enrollment: Enrollment; requestQr: string}> {
+    const secretKey = generateSecretKey();
+    const pubkey = getPublicKey(secretKey);
+    const token = randomBytes(TOKEN_BYTES);
+    const {prepared, blinded, state} = await blindRsa.blind(community.issuerPublicKey, token);
+    const enrollment = new Enrollment(community, blindRsa, secretKey, pubkey, prepared, state);
+    return {enrollment, requestQr: REQ_PREFIX + bytesToBase64(blinded)};
+  }
+
+  /** Finish with the organizer's response QR: unblind, then build the binding event. */
+  async complete(responseQr: string): Promise<CompleteResult> {
+    const trimmed = responseQr.trim();
+    if (!trimmed.startsWith(RESP_PREFIX)) {
+      return {ok: false, error: 'not a membership response code'};
+    }
+    let blindSignature: Uint8Array;
+    try {
+      blindSignature = base64ToBytes(trimmed.slice(RESP_PREFIX.length));
+    } catch {
+      return {ok: false, error: 'malformed response code'};
+    }
+
+    const signature = await this.blindRsa.finalize(this.state, blindSignature);
+    const credential: Credential = {token: this.prepared, signature};
+
+    const bindingEvent = finalizeEvent(
+      {
+        kind: KIND_MEMBERSHIP_BINDING,
+        created_at: Math.floor(Date.now() / 1000),
+        tags: [
+          ['stiq_token', bytesToBase64(credential.token)],
+          ['stiq_sig', bytesToBase64(credential.signature)],
+        ],
+        content: '',
+      },
+      this.secretKey,
+    );
+
+    return {
+      ok: true,
+      session: {
+        secretKey: this.secretKey,
+        pubkey: this.pubkey,
+        npub: nip19.npubEncode(this.pubkey),
+        relayUrl: this.community.relayUrl,
+        issuerPublicKey: this.community.issuerPublicKey,
+        credential,
+        bindingEvent,
+      },
+    };
+  }
+}
