@@ -3,10 +3,11 @@
 React Native (TypeScript) mobile app. See [ADR 0001](../docs/adr/0001-frontend-framework.md)
 for the framework decision and [PLAN.md](../PLAN.md) for the full plan.
 
-## What exists today (Steps 1, 4, 5, 6, 7)
+## What exists today (Steps 1, 4, 5, 6, 7, 8)
 
-An offline-gated shell, the Tor transport layer, the Nostr relay/cache layer, invite
-onboarding, and hardware-backed key storage (all TS side):
+An offline-gated shell, the Tor transport layer, the Nostr relay/cache layer, unlinkable
+membership onboarding, hardware-backed key/credential storage, and moderation events
+(all TS side):
 
 - `App.tsx` — bootstraps Tor on launch and renders its live connection state; never
   attempts clearnet (PLAN.md §3.2).
@@ -44,7 +45,11 @@ onboarding, and hardware-backed key storage (all TS side):
     `reset()` is the duress hook (Step 11).
   - `nativeKeystore.ts` — `createSecureStorage()` returns the native hardware store or
     **fails closed**. See `keys/README.md` for the secp256k1-vs-Secure-Enclave design.
-- `src/util/onion.ts`, `src/util/hex.ts` — shared helpers (onion-URL validation; hex).
+- `src/moderation/` — moderation events (PLAN.md §3.4): `moderators.ts` (hardcoded
+  `MODERATOR_NPUBS` + `isModerator`); `report.ts` (`removePost` signs a NIP-56 kind-1984
+  report via the keystore). Client-side filtering + Moderation Log tab are Step 9.
+- `src/util/onion.ts`, `src/util/hex.ts`, `src/util/base64.ts`, `src/util/random.ts` —
+  shared helpers.
 - `native/` — iOS/Android native module scaffolding to complete on a machine with the
   platform toolchains (see `native/README.md`).
 
