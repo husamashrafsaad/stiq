@@ -1,7 +1,8 @@
 # PLAN.md — Encrypted, Anonymous, Append-Only Community Platform
 
-> **Status:** Steps 1–7 complete (scaffold; relay whitelist; Tor fronting; client Tor transport; Nostr relay/cache; invite onboarding; hardware-backed key storage). Steps 8–17 pending. Native seams scaffolded pending an on-device build: Tor daemon (`client/native/`), Tor-routed socket (`StiqSocket`), SQLite store, QR render/scan, secure keystore (`StiqKeystore`).
-> **Last updated:** 2026-06-10
+> **Status:** Steps 1–7 complete (scaffold; relay admission; Tor fronting; client Tor transport; Nostr relay/cache; onboarding; hardware-backed key storage). Steps 8–17 pending.
+> **⚠ Plan change (2026-06-11):** onboarding is being redesigned for **anonymous, unlinkable membership** — the member's key is generated on-device and organizers cannot link a member to their account (§3.3). This **reworks** the shipped Steps 2, 6, 7 (see §4.3). Native seams scaffolded pending an on-device build: Tor daemon (`client/native/`), Tor-routed socket (`StiqSocket`), SQLite store, QR render/scan, secure keystore (`StiqKeystore`).
+> **Last updated:** 2026-06-11
 > **Purpose:** Single source of truth for the build. Every step is scoped so a fresh
 > session (cold context) can pick it up and finish it inside **≤ 50% of one 5-hour
 > Fable-low credit session** — targeted at ~30–45% each for headroom.
@@ -23,6 +24,7 @@ or routing is invented; everything maps to vetted open standards.
 | Network model | **Nostr relay model** (decentralized, relay-mediated) | Works over Tor + mobile; supports offline sync. Not true device-to-device P2P. |
 | Community structure | **Single community + tags** | One shared feed with flair-style tag filtering instead of multiple subreddits. |
 | Private messaging | **Yes — NIP-17 encrypted DMs** | Sealed, gift-wrapped, metadata-resistant. Deferrable after the public feed works. |
+| Membership | **Anonymous & unlinkable** — on-device key + blind-signed credential (RFC 9474), two-way sign-up | Organizers authorize members without learning their account, even if they run the relay (§3.3). Planned for either relay-operator model. |
 
 ---
 
@@ -62,9 +64,11 @@ strictly on these vetted, open-source standards:
   incoming clearnet traffic. No public IPv4/IPv6 exposure.
 - **Zero-logging:** all HTTP/TCP logging disabled. Never log incoming IPs — not even
   Tor exit nodes. Prefer removing any reverse proxy entirely over configuring it quiet.
-- **Whitelist enforcement:** modified to include an `allowed_pubkeys` list. Any event
-  signed by a pubkey not on the list is dropped **before storage**. Prevents spam,
-  DDoS, and unauthorized access by actors who discover the `.onion` address.
+- **Membership enforcement:** the relay accepts events only from `npub`s that have bound a
+  valid, unspent membership credential (§3.3); everything else is dropped **before
+  storage**. Prevents spam, DDoS, and unauthorized access by actors who discover the
+  `.onion` address — *without* the operator learning who any member is. (The shipped v1
+  uses a static `allowed_pubkeys` list; see §4.3 for the credential rework.)
 
 ### 3.2 Client (frontend) — interface, key manager, Tor proxy
 
@@ -77,15 +81,53 @@ strictly on these vetted, open-source standards:
 - **No fallback:** if Tor fails, show an offline state. **Never** attempt a clearnet
   connection to the relay.
 
-### 3.3 Identity & onboarding — pre-authorized, out-of-band
+### 3.3 Identity & onboarding — anonymous, unlinkable membership
 
-- **Key format:** `nsec` (private) / `npub` (public).
-- **Flow:** (1) admin generates a key pair on an offline device → (2) admin adds the
-  new `npub` to the relay whitelist → (3) admin generates a QR containing the `nsec`
-  and the relay `.onion` URL → (4) user installs the blank app, taps "Scan Invite,"
-  scans the QR.
-- **Hardware security:** `nsec` stored in the device's hardware-backed Keystore
-  (Android) or Secure Enclave (iOS). Never written to SQLite or logs; non-exportable.
+**Goal: authorizing a member must not reveal which account they post under.** Organizers
+can let someone in, but they must not be able to tie that person to their posts — even if
+the organizers also run the relay. To achieve this, the **member's app generates its own
+key on the device**, the organizers never see it, and authorization is carried by a
+separate, *unlinkable* membership credential.
+
+- **Key format:** `nsec` (private) / `npub` (public). The keypair is generated **on the
+  member's device** and never leaves it. Organizers never see the `npub`.
+- **Membership credential (blind signatures, RFC 9474):** the organizer ("issuer") holds
+  an RSA issuer keypair; its public key is bundled in the app and known to the relay. At
+  sign-up the issuer signs a token the member chose **without seeing it** (blind
+  signature), so the issuer cannot later recognize it. The member ends up with a valid
+  credential `(token, signature)` that proves "a real organizer authorized me" but is
+  **not** linkable to the sign-up session or to the member's identity.
+- **Binding (first connect):** the member's app publishes a one-time binding event signed
+  by their own `npub` that carries `(token, signature)`. The relay verifies the issuer
+  signature, checks the token is unspent, marks it spent, and accepts that `npub` from
+  then on. Because the token was blinded at issuance, the organizer cannot link
+  `npub ↔ person`, even as the relay operator.
+- **One credential = one account:** a token can be bound only once (the relay keeps a
+  spent-token set), so credentials can't be shared to mint many accounts. A new member, a
+  lost device, or a re-enroll needs a fresh credential from an organizer.
+- **Hardware security:** the on-device `nsec` **and** the membership credential are stored
+  in the device's hardware-backed Keystore (Android) / Secure Enclave (iOS). Never written
+  to SQLite or logs; non-exportable.
+- **Moderation is unaffected:** moderators still act on the posting `npub` (§3.4) — they
+  just never learn the real-world identity behind it.
+
+#### What sign-up looks like for a community member (friendly view)
+
+> You don't make an account or a password, and you never type anything in. When you meet an
+> organizer in person:
+>
+> 1. **Install the app.** It quietly creates your private identity *on your phone*. Nobody
+>    else — not even the organizers — can see it or copy it off your device.
+> 2. **Show your code.** The app shows a QR code. This code does **not** reveal your
+>    identity; it's a sealed request for membership.
+> 3. **The organizer scans it and shows you one back.** Their app stamps your request as
+>    "approved" without being able to see what's inside it, then shows you a QR to scan.
+> 4. **Scan their code. Done.** You're now a member and can read and post.
+>
+> The result: the organizer knows *they let someone in*, but has **no way to tell which
+> account is yours** or which posts you wrote. Your membership and your identity are kept
+> separate on purpose. Keep your phone locked — your membership lives only on this device,
+> so look after it (and see the duress-PIN protection in §3.5).
 
 ### 3.4 Moderation — append-only, client-side filtered
 
@@ -111,17 +153,37 @@ strictly on these vetted, open-source standards:
 
 ## 4. Cross-Cutting Design Flags
 
-### 4.1 Whitelist vs NIP-17 DMs (must resolve before Step 16)
+### 4.1 Accepted-npub set vs NIP-17 DMs (must resolve before Step 16)
 
-The relay whitelist (Step 2) rejects events from non-whitelisted pubkeys, but NIP-17
-gift-wraps each DM under an **ephemeral random pubkey** to hide the sender — so a strict
-pubkey whitelist would reject **every** DM. Pick one:
+The relay accepts events only from a bound `npub` (one that redeemed a membership
+credential, §3.3), but NIP-17 gift-wraps each DM under an **ephemeral random pubkey** to
+hide the sender — so it will never be in the accepted set. Pick one:
 
-- **(a)** Exempt kind `1059` from the whitelist — simple, but reopens the spam/DDoS
-  vector the whitelist exists to close.
+- **(a)** Exempt kind `1059` from the accepted-set check — simple, but reopens the
+  spam/DDoS vector membership control exists to close.
 - **(b) [Recommended]** Require proof-of-work (NIP-13) on gift wraps — keeps spam cost
   high without identifying senders.
 - **(c)** Rate-limit gift wraps per Tor circuit.
+
+### 4.3 Unlinkable membership — rework of Steps 2, 6, 7 (added after Step 7)
+
+The anonymous-membership requirement (§3.3) changes work already shipped. These steps are
+functionally complete but must be **revised** before the unlinkable model is real:
+
+- **Step 2/3 (relay):** replace the static `allowed_pubkeys` list with (i) bundled issuer
+  RSA public key(s), (ii) a persistent **spent-token set**, (iii) a persistent
+  **bound-npub set**. Admission: accept a binding event carrying a valid, unspent
+  credential (then bind its `npub`); accept normal events from bound `npub`s; drop the
+  rest. Still fails closed. Blind-RSA verify via a vetted lib (e.g. `cloudflare/circl`).
+- **Step 6 (onboarding):** the QR no longer carries an `nsec`. The app generates the key
+  on-device and runs the **two-way** blind-credential exchange (member shows a blinded
+  token; issuer blind-signs; member unblinds). A separate non-secret community QR (relay
+  `.onion` + issuer public key) bootstraps the app. Use a vetted RFC 9474 lib (e.g.
+  `@cloudflare/blindrsa-ts`).
+- **Step 7 (key storage):** additionally store the membership credential `(token,
+  signature)` in the hardware keystore alongside the on-device key.
+- **Issuer tool:** a small offline "issuer" app/CLI for organizers that holds the RSA
+  issuer key and blind-signs members' tokens (scan QR → sign → show QR). New sub-task.
 
 ### 4.2 Budget discipline
 
@@ -149,12 +211,16 @@ dependency on an unfinished step.
 
 ### Phase 1 — Relay (backend)
 
-**Step 2 — Fork relay + whitelist middleware** — ~40% — *deps: 1* — *(parallel-safe)*
-- Fork `nostr-rs-relay` (Rust) or `strfry` (Go). Add `allowed_pubkeys` config + a
-  rejection hook dropping any event whose signer isn't whitelisted, **before** storage.
-  Whitelist must pass kinds 1, 7, comments, 1984 (and later the 1059 exemption per §4.1).
-- **Exit:** unit test — whitelisted pubkey accepted, non-whitelisted rejected — passes
-  over plain WebSocket (no Tor yet).
+**Step 2 — Fork relay + admission middleware** — ~40% — *deps: 1* — *(parallel-safe)*
+- Fork `nostr-rs-relay` (Rust) or `strfry` (Go). Add a rejection hook dropping any
+  unauthorized event **before** storage. Permitted kinds 1, 7, comments, 1984 (and later
+  the 1059 exemption per §4.1).
+- **Exit:** unit test — authorized pubkey accepted, unauthorized rejected — passes over
+  plain WebSocket (no Tor yet).
+- **REVISION (§4.3):** the shipped version uses a static `allowed_pubkeys` list. For
+  unlinkable membership, replace it with issuer-RSA-public-key verification + a
+  spent-token set + a bound-`npub` set (accept a valid credential binding, then accept
+  that `npub`). Still fails closed.
 
 **Step 3 — Tor hidden service + zero-logging hardening** — ~35% — *deps: 2*
 - Deploy relay as Tor v3 `.onion`. Bind to localhost only; firewall/deny all clearnet
@@ -180,15 +246,25 @@ dependency on an unfinished step.
 
 ### Phase 3 — Identity
 
-**Step 6 — Onboarding: QR generate + scan + import** — ~40% — *deps: none*
-- Admin-side QR generator (encodes `nsec` + relay `.onion`); client "Scan Invite" flow
-  parses and validates both fields. Build before key storage — it's the most fragile UX.
-- **Exit:** scanning a generated QR populates an in-memory session bound to the relay.
+**Step 6 — Onboarding: on-device key + two-way blind-credential exchange** — ~45% — *deps: none*
+- The app generates the keypair **on-device**; organizers never see the `npub`. A
+  non-secret community QR (relay `.onion` + issuer RSA public key) bootstraps the app. The
+  member runs the **two-way** sign-up: show a blinded membership token → issuer blind-signs
+  it → member unblinds into a credential `(token, signature)` (RFC 9474, §3.3).
+  Most fragile UX — build first.
+- **Exit:** a member-generated identity holds a valid issuer-signed credential whose token
+  is unlinkable to the issuance session (verified by the issuer public key in tests).
+- *Shipped v1 (`4d0ec76`) encoded an admin-supplied `nsec` in a one-way QR. That is being
+  replaced by this unlinkable model (§4.3). Includes a small offline **issuer** tool for
+  organizers (hold RSA key; scan → blind-sign → show QR).*
+- *Dense — split if needed: 6a (on-device key + credential storage) / 6b (two-way exchange
+  + issuer tool).*
 
-**Step 7 — Hardware-backed key storage** — ~30% — *deps: 6*
-- Persist `nsec` into Android Keystore / iOS Secure Enclave; never to SQLite or logs.
-  Signing pulls from the secure store.
-- **Exit:** key survives restart, is non-exportable, signs an event.
+**Step 7 — Hardware-backed key + credential storage** — ~30% — *deps: 6*
+- Persist the on-device `nsec` **and** the membership credential into Android Keystore /
+  iOS Secure Enclave; never to SQLite or logs. Signing pulls from the secure store.
+- **Exit:** key + credential survive restart, are non-exportable; the key signs an event
+  and the credential is retrievable for the relay binding.
 
 ### Phase 4 — Moderation
 
@@ -276,11 +352,13 @@ Step 10 ───────────┴─> Step 11
 
 - [ ] Relay reachable **only** via `.onion`; clearnet port scan returns nothing; no IPs
       in any log.
-- [ ] Non-whitelisted pubkeys rejected; DM spam mitigation (§4.1) in place.
+- [ ] Only members with a valid, unspent credential are accepted; organizers cannot link
+      `npub` ↔ person (§3.3); DM spam mitigation (§4.1) in place.
 - [ ] App bundles Tor, defaults to obfs4 bridges, never falls back to clearnet.
 - [ ] No telemetry/analytics SDK linked (enforced in CI).
-- [ ] QR onboarding imports a key into the hardware-backed secure store; key
-      non-exportable and survives restart.
+- [ ] Member key is generated on-device (organizers never see the `npub`); key + unlinkable
+      membership credential live in the hardware-backed store, non-exportable, surviving
+      restart.
 - [ ] Single-community feed: post, tag, vote, comment, sort by Hot/New/Top.
 - [ ] Moderation hides posts in the main feed and surfaces them in the Moderation Log
       with admin attribution.
@@ -296,3 +374,10 @@ Step 10 ───────────┴─> Step 11
 2. **DM spam mitigation** — pick (a)/(b)/(c) from §4.1 — needed for Step 16.
 3. **DM cache at rest** — encrypted-at-rest vs Secure-Enclave-gated — needed for Step 16.
 4. **Snowflake** — ship in v1 or stub behind obfs4 — touched in Step 4.
+5. **Issuer key management** — where the RSA issuer key lives, how organizers share signing
+   duty, and rotation cadence — needed for the Step 6 revision (§4.3).
+6. **Member revocation** — post-binding, organizers can ban a posting `npub`; revoking a
+   credential *before* binding needs issuer-key rotation (mass re-issue). Confirm this is
+   acceptable, or design epoch/short-lived credentials. Needed for Step 6 revision.
+7. **Community bootstrap QR** — how the non-secret relay `.onion` + issuer public key reach
+   a new member's blank app (printed QR, link, bundled). Needed for Step 6 revision.
