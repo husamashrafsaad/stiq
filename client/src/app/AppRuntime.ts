@@ -21,10 +21,11 @@ import type {EventStore} from '../nostr/store';
 import {buildFeed, type Feed} from '../feed/feed';
 import {publishPost} from '../feed/compose';
 import {castVote, type VoteDirection} from '../feed/voting';
-import {publishComment, type EventRef} from '../feed/comments';
+import {type EventRef} from '../feed/comments';
+import {createAnonymousComment} from '../anoncomment/comment';
 import {Kind} from '../nostr/events';
 import {buildConversations, type Conversation} from '../dm/conversations';
-import {MODERATOR_NPUBS} from '../moderation/moderators';
+import {MODERATOR_NPUBS, moderatorPubkeySet} from '../moderation/moderators';
 import {SessionManager} from '../onboarding/session';
 import type {Session} from '../onboarding/enrollment';
 
@@ -38,6 +39,8 @@ export interface AppRuntimeDeps {
   hash?: HashFn;
   autoLockMs?: number;
   moderators?: readonly string[];
+  /** NIP-13 difficulty mined into anonymous comments (§3.6). */
+  commentPoW?: number;
   /** Relay publish (Tor-routed on device). Absent → compose-only. */
   publish?: (event: Event) => Promise<{accepted: boolean; message: string}>;
 }
@@ -182,11 +185,20 @@ export class AppRuntime {
     this.emit();
   }
 
+  /** Post an ANONYMOUS comment (§3.6): ephemeral-signed, attribution encrypted to mods. */
   async comment(content: string, root: EventRef, parent: EventRef): Promise<void> {
     if (!this.identity) {
       return;
     }
-    const event = await publishComment(this.identity, content, root, parent);
+    const mods = [...moderatorPubkeySet(this.deps.moderators ?? MODERATOR_NPUBS)];
+    const event = await createAnonymousComment(
+      this.identity,
+      content,
+      root,
+      parent,
+      mods,
+      this.deps.commentPoW ?? 8,
+    );
     await this.deps.publish?.(event);
     this.deps.store.save(event);
     this.emit();

@@ -19,13 +19,22 @@ export interface CommentItemProps {
   collapsed: boolean;
   onToggle: () => void;
   onReply: () => void;
+  /** Moderator-only: the decrypted author (§3.6). Shown when present; "Anonymous" otherwise. */
+  revealedAuthor?: string | null;
 }
 
-export function CommentItem({node, collapsed, onToggle, onReply}: CommentItemProps): React.JSX.Element {
+export function CommentItem({
+  node,
+  collapsed,
+  onToggle,
+  onReply,
+  revealedAuthor,
+}: CommentItemProps): React.JSX.Element {
   const replyCount = node.children.length;
+  const label = revealedAuthor ? `${shortNpub(revealedAuthor)} (revealed)` : 'Anonymous';
   return (
     <View style={[styles.row, {marginLeft: 12 + node.depth * 16}]}>
-      <Text style={styles.author}>{shortNpub(node.event.pubkey)}</Text>
+      <Text style={styles.author}>{label}</Text>
       <Text style={styles.content}>{node.event.content}</Text>
       <View style={styles.actions}>
         <Pressable accessibilityLabel="reply" onPress={onReply}>

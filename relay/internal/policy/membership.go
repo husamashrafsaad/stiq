@@ -22,6 +22,10 @@ const KindMembershipBinding = 9011
 // ephemeral key, so membership can't gate it; NIP-13 proof-of-work does instead.
 const KindGiftWrap = 1059
 
+// KindComment is a NIP-22 comment. Anonymous comments (PLAN.md §3.6) are signed by an
+// ephemeral key (not a bound member), so they are admitted via PoW like gift wraps.
+const KindComment = 1111
+
 const (
 	tagToken = "stiq_token"
 	tagSig   = "stiq_sig"
@@ -56,24 +60,29 @@ func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (rejec
 	if event.Kind == KindMembershipBinding {
 		return m.handleBinding(event)
 	}
+	// Gift wraps are always ephemeral-signed — admit via PoW regardless of membership.
 	if event.Kind == KindGiftWrap {
-		return m.handleGiftWrap(event)
+		return m.handlePoW(event)
 	}
-	if !m.store.IsBound(event.PubKey) {
-		return true, "blocked: not a member (no bound credential)"
+	if m.store.IsBound(event.PubKey) {
+		if _, ok := m.kinds[event.Kind]; !ok {
+			return true, fmt.Sprintf("blocked: event kind %d not permitted", event.Kind)
+		}
+		return false, ""
 	}
-	if _, ok := m.kinds[event.Kind]; !ok {
-		return true, fmt.Sprintf("blocked: event kind %d not permitted", event.Kind)
+	// Not a bound member: only an anonymous comment (ephemeral) is admissible, via PoW.
+	if event.Kind == KindComment {
+		return m.handlePoW(event)
 	}
-	return false, ""
+	return true, "blocked: not a member (no bound credential)"
 }
 
-// handleGiftWrap admits a NIP-17 DM envelope if it carries enough NIP-13 proof-of-work.
-// The committed target (3rd element of the nonce tag) must also meet the minimum, so a
-// sender can't get lucky with a low-effort id (NIP-13 anti-grinding).
-func (m *Membership) handleGiftWrap(event *nostr.Event) (reject bool, msg string) {
+// handlePoW admits an ephemeral-signed event (DM gift wrap or anonymous comment) if it
+// carries enough NIP-13 proof-of-work. The committed target (3rd element of the nonce tag)
+// must also meet the minimum, so a sender can't get lucky with a low-effort id.
+func (m *Membership) handlePoW(event *nostr.Event) (reject bool, msg string) {
 	if m.minPoW <= 0 {
-		return true, "blocked: direct messages are disabled"
+		return true, "blocked: proof-of-work content is disabled"
 	}
 	if committedDifficulty(event) < m.minPoW {
 		return true, "blocked: insufficient committed proof-of-work"

@@ -240,17 +240,17 @@ func TestRelayRejectsDisallowedKindFromMember(t *testing.T) {
 	}
 }
 
-// minedGiftWrap produces a kind-1059 event (ephemeral signer) with NIP-13 PoW at the given
-// difficulty and a matching committed target in the nonce tag.
-func minedGiftWrap(t *testing.T, difficulty int) *nostr.Event {
+// minedPoWEvent produces an ephemeral-signed event of the given kind with NIP-13 PoW at the
+// given difficulty and a matching committed target in the nonce tag.
+func minedPoWEvent(t *testing.T, kind, difficulty int) *nostr.Event {
 	t.Helper()
 	sk := nostr.GeneratePrivateKey()
 	for nonce := 0; ; nonce++ {
 		ev := &nostr.Event{
-			Kind:      1059,
+			Kind:      kind,
 			CreatedAt: nostr.Now(),
 			Tags:      nostr.Tags{{"nonce", strconv.Itoa(nonce), strconv.Itoa(difficulty)}},
-			Content:   "sealed gift wrap",
+			Content:   "ephemeral pow content",
 		}
 		if err := ev.Sign(sk); err != nil {
 			t.Fatalf("Sign: %v", err)
@@ -261,6 +261,10 @@ func minedGiftWrap(t *testing.T, difficulty int) *nostr.Event {
 	}
 }
 
+func minedGiftWrap(t *testing.T, difficulty int) *nostr.Event {
+	return minedPoWEvent(t, 1059, difficulty)
+}
+
 func TestRelayAcceptsGiftWrapWithPoW(t *testing.T) {
 	_, issuerPEM := issuerKeyPEM(t)
 	ws := newTestRelayWithPoW(t, issuerPEM, 8)
@@ -268,6 +272,40 @@ func TestRelayAcceptsGiftWrapWithPoW(t *testing.T) {
 	accepted, msg := publish(t, ws, minedGiftWrap(t, 8))
 	if !accepted {
 		t.Fatalf("expected gift wrap with PoW accepted, relay said: %q", msg)
+	}
+}
+
+func TestRelayAcceptsAnonCommentWithPoW(t *testing.T) {
+	_, issuerPEM := issuerKeyPEM(t)
+	ws := newTestRelayWithPoW(t, issuerPEM, 8)
+
+	// An anonymous comment (kind 1111) from an ephemeral, non-member key, gated by PoW.
+	accepted, msg := publish(t, ws, minedPoWEvent(t, 1111, 8))
+	if !accepted {
+		t.Fatalf("expected anonymous comment with PoW accepted, relay said: %q", msg)
+	}
+}
+
+func TestRelayRejectsAnonCommentWithoutPoW(t *testing.T) {
+	_, issuerPEM := issuerKeyPEM(t)
+	ws := newTestRelayWithPoW(t, issuerPEM, 8)
+
+	sk := nostr.GeneratePrivateKey()
+	ev := &nostr.Event{
+		Kind:      1111,
+		CreatedAt: nostr.Now(),
+		Tags:      nostr.Tags{{"nonce", "0", "0"}},
+		Content:   "no pow comment",
+	}
+	if err := ev.Sign(sk); err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	accepted, msg := publish(t, ws, ev)
+	if accepted {
+		t.Fatal("expected reject for an anonymous comment without PoW")
+	}
+	if !strings.Contains(msg, "proof-of-work") {
+		t.Fatalf("expected a proof-of-work message, got %q", msg)
 	}
 }
 
