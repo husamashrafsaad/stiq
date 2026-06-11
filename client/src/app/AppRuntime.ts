@@ -1,0 +1,165 @@
+/**
+ * AppRuntime — the live wiring behind App.tsx (PLAN.md §3.3, §3.5, §2).
+ *
+ * It derives the app's screen state reactively from the real pieces instead of hardcoding
+ * it: enrollment from the keystore (Identity), lock state from AutoLock/LockController (with
+ * the duress wipe wired in), and the feed from the cache. Everything is injected, so this is
+ * unit-tested end-to-end with in-memory implementations; on device the same code runs
+ * against the native secure store, Tor socket, and SQLite cache.
+ *
+ * When no secure storage is available (e.g. before the native build), there is no Identity,
+ * so the app correctly resolves to onboarding.
+ */
+import type {Event} from 'nostr-tools/pure';
+import {AutoLock, type LockState} from '../lock/autolock';
+import {PinVault, type HashFn} from '../lock/pin';
+import {LockController, type UnlockOutcome} from '../lock/controller';
+import {performDuressWipe} from '../lock/duress';
+import {Identity} from '../keys/identity';
+import type {SecureStorage} from '../keys/keystore';
+import type {EventStore} from '../nostr/store';
+import {buildFeed, type Feed} from '../feed/feed';
+import {publishPost} from '../feed/compose';
+import {castVote, type VoteDirection} from '../feed/voting';
+import {MODERATOR_NPUBS} from '../moderation/moderators';
+import {SessionManager} from '../onboarding/session';
+import type {Session} from '../onboarding/enrollment';
+
+const EMPTY_FEED: Feed = {items: [], log: []};
+
+export interface AppRuntimeDeps {
+  /** Hardware-backed secure storage, or null when unavailable (→ onboarding). */
+  secureStorage: SecureStorage | null;
+  /** Event cache (Tor-synced on device). */
+  store: EventStore;
+  hash?: HashFn;
+  autoLockMs?: number;
+  moderators?: readonly string[];
+  /** Relay publish (Tor-routed on device). Absent → compose-only. */
+  publish?: (event: Event) => Promise<{accepted: boolean; message: string}>;
+}
+
+export interface AppSnapshot {
+  enrolled: boolean;
+  lock: LockState;
+  feed: Feed;
+}
+
+export class AppRuntime {
+  private readonly identity: Identity | null;
+  private readonly pins: PinVault | null;
+  private readonly autolock: AutoLock;
+  private readonly lockController: LockController | null;
+  private readonly sessions = new SessionManager();
+  private readonly listeners = new Set<(snapshot: AppSnapshot) => void>();
+  private enrolled = false;
+
+  constructor(private readonly deps: AppRuntimeDeps) {
+    this.autolock = new AutoLock(deps.autoLockMs);
+    this.autolock.onChange(() => this.emit());
+
+    if (deps.secureStorage) {
+      this.identity = new Identity(deps.secureStorage);
+      this.pins = new PinVault(deps.secureStorage, deps.hash);
+      this.lockController = new LockController(this.pins, this.autolock, () =>
+        performDuressWipe({
+          identity: this.identity!,
+          pins: this.pins!,
+          cache: this.deps.store,
+          session: this.sessions,
+        }),
+      );
+    } else {
+      this.identity = null;
+      this.pins = null;
+      this.lockController = null;
+    }
+  }
+
+  /** Read persisted state (enrollment) and publish the first snapshot. */
+  async init(): Promise<void> {
+    this.enrolled = this.identity ? await this.identity.isEnrolled() : false;
+    this.emit();
+  }
+
+  getSnapshot(): AppSnapshot {
+    return {
+      enrolled: this.enrolled,
+      lock: this.autolock.getState(),
+      feed: this.enrolled
+        ? buildFeed(this.deps.store, this.deps.moderators ?? MODERATOR_NPUBS)
+        : EMPTY_FEED,
+    };
+  }
+
+  subscribe(listener: (snapshot: AppSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    listener(this.getSnapshot());
+    return () => this.listeners.delete(listener);
+  }
+
+  /** Finish onboarding: store key + credential, set PINs, and lock for first entry. */
+  async completeEnrollment(
+    session: Session,
+    standardPin: string,
+    duressPin: string,
+  ): Promise<void> {
+    if (!this.identity || !this.pins) {
+      throw new Error('secure storage unavailable; cannot enroll on this build');
+    }
+    await this.identity.enroll(session.secretKey, session.relayUrl, session.credential);
+    await this.pins.setPins(standardPin, duressPin);
+    this.sessions.clear();
+    this.enrolled = true;
+    this.autolock.lock();
+    this.emit();
+  }
+
+  async submitPin(pin: string): Promise<UnlockOutcome> {
+    if (!this.lockController) {
+      return 'rejected';
+    }
+    const outcome = await this.lockController.submitPin(pin);
+    if (outcome === 'wiped' && this.identity) {
+      this.enrolled = await this.identity.isEnrolled(); // duress cleared it
+    }
+    this.emit();
+    return outcome;
+  }
+
+  /** Call when the cache changes (e.g. RelayClient.onEvent) to refresh the feed. */
+  notifyStoreChanged(): void {
+    this.emit();
+  }
+
+  async post(content: string, tags: string[] = []): Promise<void> {
+    if (!this.identity) {
+      return;
+    }
+    const event = await publishPost(this.identity, content, tags);
+    await this.deps.publish?.(event);
+    this.deps.store.save(event); // optimistic; dedupes if the relay echoes it back
+    this.emit();
+  }
+
+  async vote(postId: string, authorPubkey: string, direction: VoteDirection): Promise<void> {
+    if (!this.identity) {
+      return;
+    }
+    const event = await castVote(this.identity, postId, authorPubkey, direction);
+    await this.deps.publish?.(event);
+    this.deps.store.save(event);
+    this.emit();
+  }
+
+  dispose(): void {
+    this.autolock.dispose();
+  }
+
+  private emit(): void {
+    const snapshot = this.getSnapshot();
+    for (const listener of this.listeners) {
+      listener(snapshot);
+    }
+  }
+}

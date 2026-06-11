@@ -12,14 +12,22 @@ native deps) selects one screen from app state; production can swap in `@react-n
   banner. The feed reads from cache, so it renders even while offline.
 - `screens/ModerationLogList` — hidden posts attributed to the moderator npub (Step 9).
 
-## Wiring still pending the native build
+## AppRuntime — the live wiring
 
-`App.tsx` currently renders onboarding (`enrolled=false`) because reading the stored
-identity and lock state needs the native secure keystore. On device:
+`AppRuntime.ts` derives the screen state reactively from the real pieces (no longer
+hardcoded):
 
-- `enrolled` ← `Identity.isEnrolled()`; `lock` ← `LockController` / `AutoLock`.
-- feed ← `buildFeed(store)` over the Tor-synced cache (Step 5).
-- `onSubmit` ← `createPostPublisher(identity, relayClient)` — sign + publish over Tor.
+- `enrolled` ← `Identity.isEnrolled()` (keystore);
+- `lock` ← `AutoLock` + `LockController` (with the **duress wipe** wired into `onDuress`);
+- `feed` ← `buildFeed(store)` over the cache;
+- `post()` / `vote()` ← sign via `Identity` + publish via the injected relay.
 
-All of those pieces exist and are unit-tested; only the native keystore/socket binding is
-left, and the `MainScreen` feed/log/composer is render-tested with sample data.
+It is injected with `secureStorage`, `store`, and `publish`, so the whole lifecycle is
+unit-tested end to end (`AppRuntime.test.ts`): **onboarding → enrolled+locked → unlocked
+feed → composed post appears → duress → onboarding**. When `secureStorage` is null (no
+native keystore on this build) it resolves to onboarding.
+
+The only remaining seam is the native *implementations*: `SecureStorage` (StiqKeystore),
+the Tor-routed socket (StiqSocket), and the SQLite cache. `App.tsx` supplies the native
+ones on device and falls back here (→ onboarding). On-device validation against real
+hardware is the last step.

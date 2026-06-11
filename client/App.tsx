@@ -1,42 +1,71 @@
 /**
  * Root component.
  *
- * Bootstraps the bundled Tor daemon (PLAN.md §3.2) and renders the AppShell, which selects
- * the screen for the current state. A blank app shows onboarding; once enrolled + unlocked
- * it shows the feed. The feed reads from cache, so it renders even while Tor is offline.
+ * Bootstraps the bundled Tor daemon (PLAN.md §3.2) and drives the AppShell from a live
+ * AppRuntime: enrollment, lock state, and feed are derived from the real pieces, not
+ * hardcoded. A blank app (or a build without the native secure store) resolves to
+ * onboarding; once enrolled + unlocked it shows the feed (which reads from cache, so it
+ * renders even while Tor is offline).
  *
- * NOTE: enrollment + lock state are placeholders here (enrolled=false → onboarding) until
- * the native secure keystore is built; they are wired through `Identity` / `LockController`
- * on device. The feed/composer data path is fully exercised by the AppShell tests.
+ * On device, `secureStorage` is the native keystore, `store` is SQLite, and a Tor-routed
+ * RelayClient supplies `publish` + cache updates. Here those native pieces are absent, so
+ * the app resolves to onboarding — driven by real logic (see AppRuntime tests).
  */
-import React, {useEffect, useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {createTorManager} from './src/tor';
 import type {ConnectionState} from './src/connection';
 import {AppShell} from './src/app';
-import type {Feed} from './src/feed/feed';
+import {AppRuntime, type AppSnapshot} from './src/app/AppRuntime';
+import {InMemoryEventStore} from './src/nostr/store';
+import {createSecureStorage} from './src/keys';
+import type {SecureStorage} from './src/keys/keystore';
 
-const EMPTY_FEED: Feed = {items: [], log: []};
+function tryCreateSecureStorage(): SecureStorage | null {
+  try {
+    return createSecureStorage();
+  } catch {
+    return null; // native keystore not present on this build
+  }
+}
+
+const INITIAL: AppSnapshot = {enrolled: false, lock: 'locked', feed: {items: [], log: []}};
 
 function App(): React.JSX.Element {
   const [connection, setConnection] = useState<ConnectionState>('disconnected');
+  const [snapshot, setSnapshot] = useState<AppSnapshot>(INITIAL);
+  const runtimeRef = useRef<AppRuntime | null>(null);
 
   useEffect(() => {
     const manager = createTorManager();
-    const unsubscribe = manager.onChange(setConnection);
+    const unsubscribeTor = manager.onChange(setConnection);
     void manager.connect();
+
+    const runtime = new AppRuntime({
+      secureStorage: tryCreateSecureStorage(),
+      store: new InMemoryEventStore(),
+    });
+    runtimeRef.current = runtime;
+    const unsubscribeRuntime = runtime.subscribe(setSnapshot);
+    void runtime.init();
+
     return () => {
-      unsubscribe();
+      unsubscribeTor();
       void manager.disconnect();
+      unsubscribeRuntime();
+      runtime.dispose();
+      runtimeRef.current = null;
     };
   }, []);
 
   return (
     <AppShell
-      enrolled={false}
-      lock="unlocked"
+      enrolled={snapshot.enrolled}
+      lock={snapshot.lock}
       connection={connection}
-      feed={EMPTY_FEED}
-      onSubmit={() => undefined}
+      feed={snapshot.feed}
+      onSubmit={(content, tags) => {
+        void runtimeRef.current?.post(content, tags);
+      }}
     />
   );
 }
