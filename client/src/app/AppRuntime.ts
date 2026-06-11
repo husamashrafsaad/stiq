@@ -23,6 +23,11 @@ import {publishPost} from '../feed/compose';
 import {castVote, type VoteDirection} from '../feed/voting';
 import {type EventRef} from '../feed/comments';
 import {createAnonymousComment} from '../anoncomment/comment';
+import {
+  createChannel as signChannelCreate,
+  broadcastToChannel as signChannelMessage,
+  type ChannelMetadata,
+} from '../channels/channels';
 import {Kind} from '../nostr/events';
 import {buildConversations, type Conversation} from '../dm/conversations';
 import {MODERATOR_NPUBS, moderatorPubkeySet} from '../moderation/moderators';
@@ -99,6 +104,28 @@ export class AppRuntime {
         : EMPTY_FEED,
       inbox: this.enrolled ? this.inbox : [],
     };
+  }
+
+  /** Create a channel owned by this account (§3.7), publish it, and cache it. */
+  async createChannel(meta: ChannelMetadata): Promise<void> {
+    if (!this.identity) {
+      return;
+    }
+    const event = await signChannelCreate(this.identity, meta);
+    await this.deps.publish?.(event);
+    this.deps.store.save(event);
+    this.emit();
+  }
+
+  /** Broadcast a message into a channel you own. */
+  async postToChannel(channelId: string, content: string): Promise<void> {
+    if (!this.identity) {
+      return;
+    }
+    const event = await signChannelMessage(this.identity, channelId, content);
+    await this.deps.publish?.(event);
+    this.deps.store.save(event);
+    this.emit();
   }
 
   /** Decrypt cached gift wraps into conversations (plaintext stays in memory). */
