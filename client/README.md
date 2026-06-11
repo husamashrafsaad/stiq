@@ -3,11 +3,11 @@
 React Native (TypeScript) mobile app. See [ADR 0001](../docs/adr/0001-frontend-framework.md)
 for the framework decision and [PLAN.md](../PLAN.md) for the full plan.
 
-## What exists today (Steps 1, 4, 5, 6, 7, 8, 9, 10, 11)
+## What exists today (Steps 1, 4–12)
 
 An offline-gated shell, the Tor transport layer, the Nostr relay/cache layer, unlinkable
 membership onboarding, hardware-backed key/credential storage, moderation (events + filter),
-auto-lock + dual PIN, and the duress wipe (all TS side):
+auto-lock + dual PIN + duress wipe, and the Reddit-style feed + tagged composer:
 
 - `App.tsx` — bootstraps Tor on launch and renders its live connection state; never
   attempts clearnet (PLAN.md §3.2).
@@ -49,6 +49,9 @@ auto-lock + dual PIN, and the duress wipe (all TS side):
   `MODERATOR_NPUBS` + `isModerator`); `report.ts` (`removePost` signs a NIP-56 kind-1984
   report via the keystore); `filter.ts` (`buildModeratedFeed` splits the cache into the
   visible feed and the Moderation Log with attribution). Tabbed UI lands with the feed (Step 12).
+- `src/feed/` — Reddit-style feed (PLAN.md §2): `tags.ts`/`compose.ts` (build + sign tagged
+  kind-1 posts), `feed.ts` (`buildFeed` view-model applying the moderation filter), and RN
+  `components/` (`PostCard`, `FeedList`, `Composer`).
 - `src/lock/` — app lock (PLAN.md §3.5): `autolock.ts` (60s inactivity lock); `pin.ts`
   (dual-PIN vault); `duress.ts` (`performDuressWipe` irrecoverably clears key/credential/
   PINs/cache/session); `controller.ts` (routes PIN entry; duress unlock is indistinguishable
