@@ -27,9 +27,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("config: %v", err)
 	}
-	// Fail closed: never start an open relay by accident.
-	if len(cfg.AllowedPubkeys) == 0 {
-		log.Fatal("config: allowed_pubkeys is empty; refusing to start an open relay")
+	// Fail closed: without an issuer key the relay cannot verify membership, so it would
+	// be open. Refuse to start.
+	if len(cfg.IssuerPublicKeys) == 0 {
+		log.Fatal("config: issuer_public_keys is empty; refusing to start an unverifiable relay")
 	}
 	// Fail closed: never bind a public interface. The relay is reachable only via Tor.
 	if os.Getenv("STIQ_RELAY_ALLOW_PUBLIC_BIND") != "1" {
@@ -50,8 +51,8 @@ func main() {
 			storage = cfg.DataDir
 		}
 		log.Printf("stiq-relay listening on %s (loopback only; front with Tor)", cfg.Listen)
-		log.Printf("allow list: %d pubkey(s); kinds %v; storage: %s",
-			len(cfg.AllowedPubkeys), cfg.AllowedKinds, storage)
+		log.Printf("issuer keys: %d; kinds %v; storage: %s",
+			len(cfg.IssuerPublicKeys), cfg.AllowedKinds, storage)
 	}
 
 	if err := http.ListenAndServe(cfg.Listen, relay); err != nil {

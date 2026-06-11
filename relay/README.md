@@ -1,45 +1,60 @@
 # relay/
 
-Whitelisted Nostr relay — a "dumb" message broker that only verifies signatures and
-stores text from pre-authorized keys (PLAN.md §3.1).
+Membership-gated Nostr relay — a "dumb" message broker that verifies signatures and
+anonymous membership, then stores text (PLAN.md §3.1, §3.3).
 
 ## Decision (resolves PLAN.md Step 2 open question)
 
 **Go + [khatru](https://github.com/fiatjaf/khatru)** (fiatjaf's relay framework) rather
 than forking and patching `nostr-rs-relay`'s internals. khatru exposes `RejectEvent`
-policy hooks, so the `allowed_pubkeys` whitelist is a first-class policy function — the
-"middleware" the plan calls for — instead of an invasive fork. Storage uses the
-`eventstore` family (in-memory `slicestore` for now).
+policy hooks, so admission control is a first-class policy function. Storage uses the
+`eventstore` family (in-memory `slicestore`, or badger when `data_dir` is set).
+
+## Anonymous membership (PLAN.md §3.3)
+
+Instead of a static `allowed_pubkeys` list (which would let organizers link a member to
+their account), the relay verifies **unlinkable membership credentials**:
+
+- Members generate their key **on-device**; organizers never see the `npub`.
+- A credential is an RFC 9474 RSA **blind signature** over a random token — the organizer
+  ("issuer") signs it without seeing it. The relay holds only the issuer **public** key(s).
+- A new member publishes a one-time **binding event** (kind `9011`) carrying the
+  credential. The relay verifies it, marks the token spent, and binds that `npub`.
+- One credential binds exactly one account (spent-token set), so credentials can't be
+  shared to mint many accounts.
 
 ## Layout
 
 | Path | Purpose |
 |---|---|
 | `main.go` | Loads config, builds the relay, serves plain WebSocket (localhost only). |
-| `internal/policy/whitelist.go` | The two admission rules: signature check + allow list / kind filter. |
-| `internal/config/config.go` | Loads `config.json`; accepts `npub…` or hex pubkeys. |
+| `internal/membership/` | RFC 9474 blind credentials (circl): verify, issue, spent/bound store. |
+| `internal/policy/signature.go` | Signature-check admission hook. |
+| `internal/policy/membership.go` | Binding + bound-npub admission hook. |
+| `internal/config/config.go` | Loads `config.json` (issuer PEM keys, kinds, paths). |
 | `internal/relayapp/relay.go` | Wires khatru + policies + storage together. |
-| `config.example.json` | Copy to `config.json` and fill in the allow list. |
 
 ## Admission rules (applied before storage, in order)
 
 1. **`RequireValidSignature`** — reject any event with a missing/forged signature.
-2. **`Whitelist.RejectEvent`** — reject any event whose signer is not on
-   `allowed_pubkeys`, or whose kind is not in `allowed_kinds`.
+2. **`Membership.RejectEvent`** —
+   - a binding event (kind `9011`): accept iff it carries a valid, unspent credential
+     (then bind the signer's `npub`);
+   - any other event: accept iff the signer is a bound member and the kind is permitted.
 
-Permitted kinds today: `1` (posts), `7` (votes), `1111` (NIP-22 comments),
+Permitted member kinds: `1` (posts), `7` (votes), `1111` (NIP-22 comments),
 `1984` (NIP-56 reports). Kind `1059` (NIP-17 DM gift wrap) is **excluded** pending the
-whitelist-vs-NIP-17 decision (PLAN.md §4.1, implemented in Step 16).
+accepted-set-vs-NIP-17 decision (PLAN.md §4.1, implemented in Step 16).
 
-The relay **fails closed** in two ways: it refuses to start if `allowed_pubkeys` is empty,
-and it refuses to bind a non-loopback interface (`config.LoopbackOnly`), so a
-misconfiguration can never silently expose an open or clearnet-reachable relay. The relay
-is meant to be reachable **only** through the Tor hidden service in `deploy/`.
+The relay **fails closed** in two ways: it refuses to start if `issuer_public_keys` is
+empty (it could not verify membership), and it refuses to bind a non-loopback interface
+(`config.LoopbackOnly`). It is meant to be reachable **only** through the Tor hidden
+service in `deploy/`.
 
 ## Run
 
 ```sh
-cp config.example.json config.json   # then edit allowed_pubkeys (+ optional data_dir)
+cp config.example.json config.json   # then set issuer_public_keys (+ optional paths)
 go run .                             # serves ws://127.0.0.1:3334 (loopback only)
 ```
 
@@ -59,10 +74,11 @@ audit, persistence).
 go test ./...
 ```
 
-- `internal/policy` — unit tests: whitelisted accept, non-whitelisted reject, kind
-  filtering, forged-signature reject.
-- `internal/relayapp` — integration test: publishes signed events over a **real
-  WebSocket** and asserts the OK/blocked responses (the Step 2 exit criterion).
+- `internal/membership` — real RFC 9474 blind round trip (issuer never sees the token),
+  wrong-issuer rejection, one-shot binding, persistence across reload.
+- `internal/relayapp` — integration test over a **real WebSocket**: bind a member with a
+  real credential then post (accepted), non-member rejected, reused/foreign credential
+  rejected, disallowed kind rejected.
 
 ## Deferred to later steps
 

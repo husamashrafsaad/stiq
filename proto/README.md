@@ -12,6 +12,7 @@ platform uses. No proprietary extensions — every behavior maps to a published 
 | `1111` / reply `1` | Threaded comment | NIP-22 / NIP-10 | Client | Replies reference parent via `e` tags. |
 | `1984` | Moderation report ("remove") | NIP-56 | Moderator client | References offending post `id`; filtered client-side. |
 | `1059` | Gift wrap (sealed DM envelope) | NIP-17 | Client | Outer signer is an **ephemeral** key — see whitelist note. |
+| `9011` | Membership binding | stiq (§3.3) | Client (once) | Binds a member's on-device npub to a blind credential. Tags: `stiq_token`, `stiq_sig` (base64). Not subscribed to / not shown in feeds. |
 | `13` / `14` | Seal / chat (inside the gift wrap) | NIP-17 / NIP-44 | Client | NIP-44 encryption; never leaves the device decrypted. |
 
 ## Tags

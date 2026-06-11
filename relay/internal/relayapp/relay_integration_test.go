@@ -1,7 +1,12 @@
 package relayapp
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -11,6 +16,8 @@ import (
 	"github.com/nbd-wtf/go-nostr"
 
 	"github.com/stiq/relay/internal/config"
+	"github.com/stiq/relay/internal/membership"
+	"github.com/stiq/relay/internal/policy"
 )
 
 func keypair(t *testing.T) (sk, pk string) {
@@ -32,13 +39,61 @@ func signed(t *testing.T, sk string, kind int, content string) *nostr.Event {
 	return ev
 }
 
-// newTestRelay starts the relay over a real (loopback) HTTP/WebSocket server.
-func newTestRelay(t *testing.T, allowed []string) string {
+// issuerKeyPEM generates an RSA issuer keypair and returns the private key plus its public
+// key in PEM (what the relay config holds).
+func issuerKeyPEM(t *testing.T) (*rsa.PrivateKey, string) {
+	t.Helper()
+	sk, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("gen issuer key: %v", err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&sk.PublicKey)
+	if err != nil {
+		t.Fatalf("marshal issuer pub: %v", err)
+	}
+	pemStr := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+	return sk, pemStr
+}
+
+// makeCredential runs the real RFC 9474 blind flow against the given issuer.
+func makeCredential(t *testing.T, issuerSK *rsa.PrivateKey) membership.Credential {
+	t.Helper()
+	token := make([]byte, 32)
+	if _, err := rand.Read(token); err != nil {
+		t.Fatalf("rand token: %v", err)
+	}
+	issuer := membership.NewIssuer(issuerSK)
+	cred, err := membership.RequestCredential(&issuerSK.PublicKey, token, issuer.BlindSign)
+	if err != nil {
+		t.Fatalf("RequestCredential: %v", err)
+	}
+	return cred
+}
+
+// bindingEvent builds a membership-binding event carrying the credential, signed by member.
+func bindingEvent(t *testing.T, memberSK string, cred membership.Credential) *nostr.Event {
+	t.Helper()
+	ev := &nostr.Event{
+		Kind:      policy.KindMembershipBinding,
+		CreatedAt: nostr.Now(),
+		Tags: nostr.Tags{
+			{"stiq_token", base64.StdEncoding.EncodeToString(cred.Token)},
+			{"stiq_sig", base64.StdEncoding.EncodeToString(cred.Signature)},
+		},
+		Content: "",
+	}
+	if err := ev.Sign(memberSK); err != nil {
+		t.Fatalf("Sign binding: %v", err)
+	}
+	return ev
+}
+
+func newTestRelay(t *testing.T, issuerPEM string) string {
 	t.Helper()
 	cfg := config.Config{
-		Listen:         "127.0.0.1:0",
-		AllowedPubkeys: allowed,
-		AllowedKinds:   config.DefaultAllowedKinds,
+		Listen:           "127.0.0.1:0",
+		IssuerPublicKeys: []string{issuerPEM},
+		AllowedKinds:     config.DefaultAllowedKinds,
 	}
 	relay, closeStore, err := New(cfg)
 	if err != nil {
@@ -50,8 +105,7 @@ func newTestRelay(t *testing.T, allowed []string) string {
 	return "ws" + strings.TrimPrefix(srv.URL, "http")
 }
 
-// publish sends one EVENT over a raw WebSocket and returns the relay's OK frame:
-// ["OK", <id>, <accepted bool>, <message>].
+// publish sends one EVENT over a raw WebSocket and returns the relay's OK frame.
 func publish(t *testing.T, wsURL string, ev *nostr.Event) (accepted bool, msg string) {
 	t.Helper()
 	c, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
@@ -82,7 +136,7 @@ func publish(t *testing.T, wsURL string, ev *nostr.Event) (accepted bool, msg st
 		var typ string
 		_ = json.Unmarshal(frame[0], &typ)
 		if typ != "OK" {
-			continue // skip NOTICE / EOSE / AUTH frames
+			continue
 		}
 		_ = json.Unmarshal(frame[2], &accepted)
 		if len(frame) > 3 {
@@ -92,36 +146,85 @@ func publish(t *testing.T, wsURL string, ev *nostr.Event) (accepted bool, msg st
 	}
 }
 
-func TestRelayAcceptsWhitelistedEvent(t *testing.T) {
-	skA, pkA := keypair(t)
-	ws := newTestRelay(t, []string{pkA})
+func TestRelayBindsThenAcceptsMemberPosts(t *testing.T) {
+	issuerSK, issuerPEM := issuerKeyPEM(t)
+	ws := newTestRelay(t, issuerPEM)
+	memberSK, _ := keypair(t)
 
-	accepted, msg := publish(t, ws, signed(t, skA, 1, "hello from whitelisted key"))
-	if !accepted {
-		t.Fatalf("expected accept over WebSocket, relay said: %q", msg)
+	// Bind a fresh on-device identity with a real blind credential.
+	bindAccepted, bindMsg := publish(t, ws, bindingEvent(t, memberSK, makeCredential(t, issuerSK)))
+	if !bindAccepted {
+		t.Fatalf("expected binding accepted, relay said: %q", bindMsg)
+	}
+
+	// The now-bound member can post.
+	postAccepted, postMsg := publish(t, ws, signed(t, memberSK, 1, "hello from a member"))
+	if !postAccepted {
+		t.Fatalf("expected member post accepted, relay said: %q", postMsg)
 	}
 }
 
-func TestRelayRejectsNonWhitelistedEvent(t *testing.T) {
-	_, pkA := keypair(t)
-	skB, _ := keypair(t) // signer NOT on the allow list
-	ws := newTestRelay(t, []string{pkA})
+func TestRelayRejectsNonMemberPosts(t *testing.T) {
+	_, issuerPEM := issuerKeyPEM(t)
+	ws := newTestRelay(t, issuerPEM)
+	strangerSK, _ := keypair(t) // never bound
 
-	accepted, msg := publish(t, ws, signed(t, skB, 1, "hello from a stranger"))
+	accepted, msg := publish(t, ws, signed(t, strangerSK, 1, "hello"))
 	if accepted {
-		t.Fatal("expected reject for non-whitelisted pubkey, relay accepted")
+		t.Fatal("expected reject for a non-member, relay accepted")
 	}
-	if !strings.Contains(msg, "allow list") {
-		t.Fatalf("expected an allow-list rejection message, got %q", msg)
+	if !strings.Contains(msg, "not a member") {
+		t.Fatalf("expected a not-a-member message, got %q", msg)
 	}
 }
 
-func TestRelayRejectsDisallowedKind(t *testing.T) {
-	skA, pkA := keypair(t)
-	ws := newTestRelay(t, []string{pkA})
+func TestRelayRejectsReusedCredential(t *testing.T) {
+	issuerSK, issuerPEM := issuerKeyPEM(t)
+	ws := newTestRelay(t, issuerPEM)
+	cred := makeCredential(t, issuerSK)
+
+	memberA, _ := keypair(t)
+	if accepted, msg := publish(t, ws, bindingEvent(t, memberA, cred)); !accepted {
+		t.Fatalf("first bind should succeed: %q", msg)
+	}
+
+	memberB, _ := keypair(t)
+	accepted, msg := publish(t, ws, bindingEvent(t, memberB, cred)) // same credential
+	if accepted {
+		t.Fatal("expected reject when reusing a spent credential")
+	}
+	if !strings.Contains(msg, "already used") {
+		t.Fatalf("expected an already-used message, got %q", msg)
+	}
+}
+
+func TestRelayRejectsForeignCredential(t *testing.T) {
+	_, issuerPEM := issuerKeyPEM(t) // relay trusts this issuer
+	otherIssuerSK, _ := issuerKeyPEM(t)
+	ws := newTestRelay(t, issuerPEM)
+	memberSK, _ := keypair(t)
+
+	// Credential signed by an issuer the relay does NOT trust.
+	accepted, msg := publish(t, ws, bindingEvent(t, memberSK, makeCredential(t, otherIssuerSK)))
+	if accepted {
+		t.Fatal("expected reject for a credential from an untrusted issuer")
+	}
+	if !strings.Contains(msg, "invalid membership credential") {
+		t.Fatalf("expected an invalid-credential message, got %q", msg)
+	}
+}
+
+func TestRelayRejectsDisallowedKindFromMember(t *testing.T) {
+	issuerSK, issuerPEM := issuerKeyPEM(t)
+	ws := newTestRelay(t, issuerPEM)
+	memberSK, _ := keypair(t)
+
+	if accepted, msg := publish(t, ws, bindingEvent(t, memberSK, makeCredential(t, issuerSK))); !accepted {
+		t.Fatalf("bind should succeed: %q", msg)
+	}
 
 	// kind 1059 (NIP-17 DM) is not permitted yet (PLAN.md §4.1 / Step 16).
-	accepted, _ := publish(t, ws, signed(t, skA, 1059, "dm"))
+	accepted, _ := publish(t, ws, signed(t, memberSK, 1059, "dm"))
 	if accepted {
 		t.Fatal("expected reject for disallowed kind 1059")
 	}

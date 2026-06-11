@@ -1,8 +1,9 @@
 {
   "listen": "127.0.0.1:3334",
-  "allowed_pubkeys": [
-    "npub1examplereplacewitharealnpubfromtheofflineadmindevice00000000",
-    "0000000000000000000000000000000000000000000000000000000000000000"
+  "issuer_public_keys": [
+    "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOC...REPLACE_WITH_REAL_ISSUER_RSA_PUBLIC_KEY...\n-----END PUBLIC KEY-----"
   ],
-  "allowed_kinds": [1, 7, 1111, 1984]
+  "allowed_kinds": [1, 7, 1111, 1984],
+  "data_dir": "/var/lib/stiq-relay/data",
+  "membership_file": "/var/lib/stiq-relay/membership.json"
 }

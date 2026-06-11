@@ -10,21 +10,22 @@ import (
 	"github.com/fiatjaf/khatru"
 
 	"github.com/stiq/relay/internal/config"
+	"github.com/stiq/relay/internal/membership"
 	"github.com/stiq/relay/internal/policy"
 )
 
-// New builds a khatru relay with the signature + whitelist policies and storage wired in.
+// New builds a khatru relay with the signature + membership policies and storage wired in.
 //
-// Storage is persistent (badger) when cfg.DataDir is set, otherwise in-memory.
-// The returned close function releases the storage backend.
+// Admission (PLAN.md §3.3): verify the Nostr signature, then enforce membership — accept a
+// one-time binding event carrying a valid credential, and accept normal events only from
+// bound npubs. The relay never learns who a member is.
 //
-// Zero logging (PLAN.md §3.2): the relay logger is discarded by default so no connection
-// or address information is ever written. Set STIQ_RELAY_DEBUG_LOG=1 (handled in main) to
-// route logs to stderr during development only.
+// Event storage is persistent (badger) when cfg.DataDir is set, otherwise in-memory. The
+// returned close function releases the storage backend.
 func New(cfg config.Config) (*khatru.Relay, func(), error) {
 	relay := khatru.NewRelay()
 	relay.Info.Name = "stiq-relay"
-	relay.Info.Description = "Whitelisted Nostr relay (PLAN.md Steps 2-3)"
+	relay.Info.Description = "Membership-gated Nostr relay (PLAN.md §3.3)"
 	relay.Log = log.New(io.Discard, "", 0)
 
 	var closeFn func()
@@ -48,12 +49,28 @@ func New(cfg config.Config) (*khatru.Relay, func(), error) {
 		closeFn = func() { db.Close() }
 	}
 
-	wl := policy.New(cfg.AllowedPubkeys, cfg.AllowedKinds)
-	// Order matters: verify the signature first, then enforce the allow list, so a
-	// forged event can never impersonate an authorized key.
+	issuers, err := config.ParseIssuerKeys(cfg.IssuerPublicKeys)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var memStore membership.Store
+	if cfg.MembershipFile != "" {
+		ms, err := membership.LoadMemStore(cfg.MembershipFile)
+		if err != nil {
+			return nil, nil, err
+		}
+		memStore = ms
+	} else {
+		memStore = membership.NewMemStore()
+	}
+
+	m := policy.NewMembership(issuers, memStore, cfg.AllowedKinds)
+	// Order matters: verify the signature first (so a binding event's npub is authentic),
+	// then enforce membership.
 	relay.RejectEvent = append(relay.RejectEvent,
 		policy.RequireValidSignature,
-		wl.RejectEvent,
+		m.RejectEvent,
 	)
 
 	return relay, closeFn, nil

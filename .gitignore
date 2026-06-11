@@ -20,6 +20,11 @@ relay/stiq-relay
 relay/stiq-relay.exe
 relay/data/
 relay/deploy/*.onion
+relay/membership.json
+
+# Issuer key material — NEVER commit
+issuer_private.pem
+*issuer_private*
 
 # Logs / coverage
 *.log
