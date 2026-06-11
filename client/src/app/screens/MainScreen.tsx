@@ -7,8 +7,11 @@ import React, {useState} from 'react';
 import {Pressable, SafeAreaView, StyleSheet, Text, View} from 'react-native';
 import {describeConnection, isOnline, type ConnectionState} from '../../connection';
 import type {Feed} from '../../feed/feed';
+import {arrangeFeed, feedTags, type SortMode} from '../../feed/sort';
 import {FeedList} from '../../feed/components/FeedList';
 import {Composer} from '../../feed/components/Composer';
+import {SortTabs} from '../../feed/components/SortTabs';
+import {TagBar} from '../../feed/components/TagBar';
 import {ModerationLogList} from './ModerationLogList';
 
 type Tab = 'feed' | 'log';
@@ -21,6 +24,11 @@ export interface MainScreenProps {
 
 export function MainScreen({feed, connection, onSubmit}: MainScreenProps): React.JSX.Element {
   const [tab, setTab] = useState<Tab>('feed');
+  const [sort, setSort] = useState<SortMode>('hot');
+  const [tag, setTag] = useState<string | null>(null);
+
+  const tags = feedTags(feed.items);
+  const arranged = arrangeFeed(feed.items, {tag, sort});
 
   return (
     <SafeAreaView style={styles.root}>
@@ -38,7 +46,9 @@ export function MainScreen({feed, connection, onSubmit}: MainScreenProps): React
       {tab === 'feed' ? (
         <View style={styles.flex}>
           <Composer onSubmit={onSubmit} />
-          <FeedList items={feed.items} />
+          <SortTabs sort={sort} onSort={setSort} />
+          <TagBar tags={tags} selected={tag} onSelect={setTag} />
+          <FeedList items={arranged} />
         </View>
       ) : (
         <ModerationLogList log={feed.log} />

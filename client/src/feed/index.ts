@@ -45,3 +45,13 @@ export {VoteBar, type VoteBarProps} from './components/VoteBar';
 export {CommentItem, type CommentItemProps} from './components/CommentItem';
 export {ThreadView, type ThreadViewProps} from './components/ThreadView';
 export {CommentComposer, type CommentComposerProps} from './components/CommentComposer';
+export {
+  sortFeed,
+  arrangeFeed,
+  feedTags,
+  type SortMode,
+  type FeedView,
+  type TagCount,
+} from './sort';
+export {SortTabs, type SortTabsProps} from './components/SortTabs';
+export {TagBar, type TagBarProps} from './components/TagBar';
