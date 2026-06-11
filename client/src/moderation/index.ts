@@ -11,3 +11,10 @@ export {
   type RemoveOptions,
   type Signer,
 } from './report';
+export {
+  filterFeed,
+  buildModeratedFeed,
+  moderatorReportsByPost,
+  type ModeratedFeed,
+  type ModerationEntry,
+} from './filter';

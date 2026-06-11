@@ -45,9 +45,10 @@ membership onboarding, hardware-backed key/credential storage, and moderation ev
     `reset()` is the duress hook (Step 11).
   - `nativeKeystore.ts` — `createSecureStorage()` returns the native hardware store or
     **fails closed**. See `keys/README.md` for the secp256k1-vs-Secure-Enclave design.
-- `src/moderation/` — moderation events (PLAN.md §3.4): `moderators.ts` (hardcoded
+- `src/moderation/` — moderation (PLAN.md §3.4): `moderators.ts` (hardcoded
   `MODERATOR_NPUBS` + `isModerator`); `report.ts` (`removePost` signs a NIP-56 kind-1984
-  report via the keystore). Client-side filtering + Moderation Log tab are Step 9.
+  report via the keystore); `filter.ts` (`buildModeratedFeed` splits the cache into the
+  visible feed and the Moderation Log with attribution). Tabbed UI lands with the feed (Step 12).
 - `src/util/onion.ts`, `src/util/hex.ts`, `src/util/base64.ts`, `src/util/random.ts` —
   shared helpers.
 - `native/` — iOS/Android native module scaffolding to complete on a machine with the
