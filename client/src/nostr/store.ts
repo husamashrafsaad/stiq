@@ -22,6 +22,8 @@ export interface EventStore {
   /** Convenience: feed posts (kind 1), newest first. */
   getPosts(limit?: number): Event[];
   size(): number;
+  /** Remove every cached event (used by the duress wipe, Step 11). */
+  clear(): void;
 }
 
 export class InMemoryEventStore implements EventStore {
@@ -64,5 +66,9 @@ export class InMemoryEventStore implements EventStore {
 
   size(): number {
     return this.byId.size;
+  }
+
+  clear(): void {
+    this.byId.clear();
   }
 }

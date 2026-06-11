@@ -1,4 +1,4 @@
-# src/lock — auto-lock + dual PIN (PLAN.md §3.5 / Step 10)
+# src/lock — auto-lock, dual PIN, duress wipe (PLAN.md §3.5 / Steps 10–11)
 
 Protects the app at rest. The biometric prompt and the lock/PIN screens are native; this is
 the state + verification logic behind them.
@@ -8,8 +8,15 @@ the state + verification logic behind them.
   `lock()` is immediate (timeout / backgrounding). Holds lock **state** only — never touches
   keys or data.
 - `pin.ts` — `PinVault` registers two PIN slots (standard + duress) salted-and-hashed in the
-  hardware-backed `SecureStorage`. `verify(pin)` returns `'standard' | 'duress' | 'invalid'`
-  and performs **no destructive action** — Step 11 wires the `'duress'` result to the wipe.
+  hardware-backed `SecureStorage`. `verify(pin)` returns `'standard' | 'duress' | 'invalid'`.
+- `duress.ts` (Step 11) — `performDuressWipe` irrecoverably clears the key + credential
+  (`Identity.reset`), both PINs (`PinVault.clear`), the cache incl. DMs (`EventStore.clear`),
+  and the in-memory session. Each step is best-effort and independent, so a partial failure
+  still leaves the device as clean as possible.
+- `controller.ts` (Step 11) — `LockController.submitPin` routes: standard → unlock; duress →
+  wipe then unlock to a now-blank app (**indistinguishable** from a normal unlock); invalid →
+  stay locked. The `'wiped'` outcome is internal/test-only; the UI renders it identically to
+  `'unlocked'`.
 
 ## Notes
 

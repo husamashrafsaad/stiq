@@ -101,4 +101,8 @@ export class SqliteEventStore implements EventStore {
     const row = this.db.execute('SELECT COUNT(*) AS n FROM events;').rows._array[0] as {n: number};
     return row.n;
   }
+
+  clear(): void {
+    this.db.execute('DELETE FROM events;');
+  }
 }
