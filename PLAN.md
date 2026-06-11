@@ -1,6 +1,6 @@
 # PLAN.md — Encrypted, Anonymous, Append-Only Community Platform
 
-> **Status:** Steps 1–6 complete (scaffold; relay whitelist; Tor fronting; client Tor transport; Nostr relay/cache; invite onboarding). Steps 7–17 pending. Native seams scaffolded pending an on-device build: Tor daemon (`client/native/`), Tor-routed socket (`StiqSocket`), SQLite store, QR render/scan.
+> **Status:** Steps 1–7 complete (scaffold; relay whitelist; Tor fronting; client Tor transport; Nostr relay/cache; invite onboarding; hardware-backed key storage). Steps 8–17 pending. Native seams scaffolded pending an on-device build: Tor daemon (`client/native/`), Tor-routed socket (`StiqSocket`), SQLite store, QR render/scan, secure keystore (`StiqKeystore`).
 > **Last updated:** 2026-06-10
 > **Purpose:** Single source of truth for the build. Every step is scoped so a fresh
 > session (cold context) can pick it up and finish it inside **≤ 50% of one 5-hour

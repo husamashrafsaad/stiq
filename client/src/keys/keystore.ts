@@ -1,0 +1,100 @@
+/**
+ * Secure key storage (PLAN.md §3.3 / Step 7).
+ *
+ * The secret key is held by a SecureKeyStore and never leaves it: callers can sign and
+ * read the public key, but there is intentionally NO method to retrieve the private key.
+ *
+ * Real-world nuance: secp256k1 schnorr (Nostr's signature) is not a hardware primitive —
+ * iOS Secure Enclave / Android Keystore cannot perform it. So the key is hardware-WRAPPED
+ * at rest (encrypted by a Keystore/Secure-Enclave key, biometric-gated) via SecureStorage,
+ * and decrypted into memory only for the moment of signing, then scrubbed. See README.
+ */
+import {finalizeEvent, getPublicKey, type Event} from 'nostr-tools/pure';
+import {bytesToHex, hexToBytes} from '../util/hex';
+
+export interface UnsignedEvent {
+  kind: number;
+  created_at: number;
+  tags: string[][];
+  content: string;
+}
+
+/**
+ * Hardware-backed key/value storage. The native implementation encrypts values with a
+ * non-exportable Keystore/Secure-Enclave key. Values never reach SQLite or logs.
+ */
+export interface SecureStorage {
+  setItem(key: string, value: string): Promise<void>;
+  getItem(key: string): Promise<string | null>;
+  removeItem(key: string): Promise<void>;
+}
+
+export interface SecureKeyStore {
+  enroll(secretKey: Uint8Array): Promise<void>;
+  isEnrolled(): Promise<boolean>;
+  publicKey(): Promise<string>;
+  sign(unsigned: UnsignedEvent): Promise<Event>;
+  reset(): Promise<void>;
+}
+
+const SK_ITEM = 'stiq.identity.sk';
+
+export class KeyStore implements SecureKeyStore {
+  constructor(private readonly storage: SecureStorage) {}
+
+  async enroll(secretKey: Uint8Array): Promise<void> {
+    await this.storage.setItem(SK_ITEM, bytesToHex(secretKey));
+  }
+
+  async isEnrolled(): Promise<boolean> {
+    return (await this.storage.getItem(SK_ITEM)) !== null;
+  }
+
+  async publicKey(): Promise<string> {
+    const sk = await this.read();
+    try {
+      return getPublicKey(sk);
+    } finally {
+      sk.fill(0);
+    }
+  }
+
+  async sign(unsigned: UnsignedEvent): Promise<Event> {
+    const sk = await this.read();
+    try {
+      return finalizeEvent(unsigned, sk);
+    } finally {
+      sk.fill(0); // scrub the in-memory copy immediately after signing
+    }
+  }
+
+  async reset(): Promise<void> {
+    await this.storage.removeItem(SK_ITEM);
+  }
+
+  private async read(): Promise<Uint8Array> {
+    const hex = await this.storage.getItem(SK_ITEM);
+    if (!hex) {
+      throw new Error('no key enrolled');
+    }
+    return hexToBytes(hex);
+  }
+}
+
+/**
+ * In-memory secure storage — TEST/DEV ONLY. Not hardware-backed; never ship this as the
+ * production store (see nativeKeystore.createSecureStorage, which fails closed instead).
+ */
+export class InMemorySecureStorage implements SecureStorage {
+  private readonly map = new Map<string, string>();
+
+  async setItem(key: string, value: string): Promise<void> {
+    this.map.set(key, value);
+  }
+  async getItem(key: string): Promise<string | null> {
+    return this.map.get(key) ?? null;
+  }
+  async removeItem(key: string): Promise<void> {
+    this.map.delete(key);
+  }
+}

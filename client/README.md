@@ -3,10 +3,10 @@
 React Native (TypeScript) mobile app. See [ADR 0001](../docs/adr/0001-frontend-framework.md)
 for the framework decision and [PLAN.md](../PLAN.md) for the full plan.
 
-## What exists today (Steps 1, 4, 5, 6)
+## What exists today (Steps 1, 4, 5, 6, 7)
 
-An offline-gated shell, the Tor transport layer, the Nostr relay/cache layer, and invite
-onboarding (all TS side):
+An offline-gated shell, the Tor transport layer, the Nostr relay/cache layer, invite
+onboarding, and hardware-backed key storage (all TS side):
 
 - `App.tsx` — bootstraps Tor on launch and renders its live connection state; never
   attempts clearnet (PLAN.md §3.2).
@@ -36,13 +36,19 @@ onboarding (all TS side):
     `SessionManager` holds it and `clear()` scrubs it (Step 11 duress hook).
   - `admin.ts` — `createInvite(onion)` generates the keypair + payload + npub for the
     relay allow list. See `onboarding/README.md`.
-- `src/util/onion.ts` — shared Tor v3 onion-URL validation (used by the socket + invite).
+- `src/keys/` — hardware-backed key storage:
+  - `keystore.ts` — `SecureKeyStore`/`KeyStore` over a `SecureStorage`; signs and exposes
+    the public key but has **no export path**; scrubs the in-memory key after each sign.
+  - `identity.ts` — `Identity` wraps the keystore + bound relay; `reset()` is the duress
+    hook (Step 11).
+  - `nativeKeystore.ts` — `createSecureStorage()` returns the native hardware store or
+    **fails closed**. See `keys/README.md` for the secp256k1-vs-Secure-Enclave design.
+- `src/util/onion.ts`, `src/util/hex.ts` — shared helpers (onion-URL validation; hex).
 - `native/` — iOS/Android native module scaffolding to complete on a machine with the
   platform toolchains (see `native/README.md`).
 
-Everything else (feed UI, tags, votes, comments, moderation, DMs, key storage, duress
-wipe) arrives in later steps. Key storage (Step 7) will move the session key off-memory
-into the hardware keystore.
+Everything else (feed UI, tags, votes, comments, moderation, DMs, duress wipe) arrives in
+later steps.
 
 ## Commands
 
