@@ -28,6 +28,9 @@ type Config struct {
 	DataDir string `json:"data_dir"`
 	// MembershipFile persists the spent-token and bound-npub sets. Empty = in-memory only.
 	MembershipFile string `json:"membership_file"`
+	// PoWDifficulty is the NIP-13 leading-zero-bit difficulty required on kind-1059 gift
+	// wraps (NIP-17 DMs). 0 disables DMs (PLAN.md §4.1).
+	PoWDifficulty int `json:"pow_difficulty"`
 }
 
 func Load(path string) (Config, error) {

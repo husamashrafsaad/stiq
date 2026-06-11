@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -89,11 +90,16 @@ func bindingEvent(t *testing.T, memberSK string, cred membership.Credential) *no
 }
 
 func newTestRelay(t *testing.T, issuerPEM string) string {
+	return newTestRelayWithPoW(t, issuerPEM, 0)
+}
+
+func newTestRelayWithPoW(t *testing.T, issuerPEM string, pow int) string {
 	t.Helper()
 	cfg := config.Config{
 		Listen:           "127.0.0.1:0",
 		IssuerPublicKeys: []string{issuerPEM},
 		AllowedKinds:     config.DefaultAllowedKinds,
+		PoWDifficulty:    pow,
 	}
 	relay, closeStore, err := New(cfg)
 	if err != nil {
@@ -223,9 +229,68 @@ func TestRelayRejectsDisallowedKindFromMember(t *testing.T) {
 		t.Fatalf("bind should succeed: %q", msg)
 	}
 
-	// kind 1059 (NIP-17 DM) is not permitted yet (PLAN.md §4.1 / Step 16).
-	accepted, _ := publish(t, ws, signed(t, memberSK, 1059, "dm"))
+	// kind 1059 is handled by the PoW path, not the member-kind path. With PoW disabled
+	// (this relay), a DM is rejected as disabled.
+	accepted, msg := publish(t, ws, signed(t, memberSK, 1059, "dm"))
 	if accepted {
-		t.Fatal("expected reject for disallowed kind 1059")
+		t.Fatal("expected reject for kind 1059 with DMs disabled")
+	}
+	if !strings.Contains(msg, "disabled") {
+		t.Fatalf("expected a DMs-disabled message, got %q", msg)
+	}
+}
+
+// minedGiftWrap produces a kind-1059 event (ephemeral signer) with NIP-13 PoW at the given
+// difficulty and a matching committed target in the nonce tag.
+func minedGiftWrap(t *testing.T, difficulty int) *nostr.Event {
+	t.Helper()
+	sk := nostr.GeneratePrivateKey()
+	for nonce := 0; ; nonce++ {
+		ev := &nostr.Event{
+			Kind:      1059,
+			CreatedAt: nostr.Now(),
+			Tags:      nostr.Tags{{"nonce", strconv.Itoa(nonce), strconv.Itoa(difficulty)}},
+			Content:   "sealed gift wrap",
+		}
+		if err := ev.Sign(sk); err != nil {
+			t.Fatalf("Sign: %v", err)
+		}
+		if membership.LeadingZeroBits(ev.ID) >= difficulty {
+			return ev
+		}
+	}
+}
+
+func TestRelayAcceptsGiftWrapWithPoW(t *testing.T) {
+	_, issuerPEM := issuerKeyPEM(t)
+	ws := newTestRelayWithPoW(t, issuerPEM, 8)
+
+	accepted, msg := publish(t, ws, minedGiftWrap(t, 8))
+	if !accepted {
+		t.Fatalf("expected gift wrap with PoW accepted, relay said: %q", msg)
+	}
+}
+
+func TestRelayRejectsGiftWrapWithoutPoW(t *testing.T) {
+	_, issuerPEM := issuerKeyPEM(t)
+	ws := newTestRelayWithPoW(t, issuerPEM, 8)
+
+	// A 1059 committing to difficulty 0 — rejected deterministically by the committed check.
+	sk := nostr.GeneratePrivateKey()
+	ev := &nostr.Event{
+		Kind:      1059,
+		CreatedAt: nostr.Now(),
+		Tags:      nostr.Tags{{"nonce", "0", "0"}},
+		Content:   "no pow",
+	}
+	if err := ev.Sign(sk); err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	accepted, msg := publish(t, ws, ev)
+	if accepted {
+		t.Fatal("expected reject for a gift wrap without committed PoW")
+	}
+	if !strings.Contains(msg, "proof-of-work") {
+		t.Fatalf("expected a proof-of-work message, got %q", msg)
 	}
 }

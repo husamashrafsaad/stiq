@@ -65,7 +65,7 @@ func New(cfg config.Config) (*khatru.Relay, func(), error) {
 		memStore = membership.NewMemStore()
 	}
 
-	m := policy.NewMembership(issuers, memStore, cfg.AllowedKinds)
+	m := policy.NewMembership(issuers, memStore, cfg.AllowedKinds, cfg.PoWDifficulty)
 	// Order matters: verify the signature first (so a binding event's npub is authentic),
 	// then enforce membership.
 	relay.RejectEvent = append(relay.RejectEvent,

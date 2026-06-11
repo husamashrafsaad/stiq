@@ -5,6 +5,7 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"fmt"
+	"strconv"
 
 	"github.com/nbd-wtf/go-nostr"
 
@@ -17,9 +18,14 @@ import (
 // successful bind. Clients never subscribe to it, so it does not appear in any feed.
 const KindMembershipBinding = 9011
 
+// KindGiftWrap is the NIP-17 sealed-DM envelope (PLAN.md §4.1). Its outer signer is an
+// ephemeral key, so membership can't gate it; NIP-13 proof-of-work does instead.
+const KindGiftWrap = 1059
+
 const (
 	tagToken = "stiq_token"
 	tagSig   = "stiq_sig"
+	tagNonce = "nonce"
 )
 
 // Membership replaces the static allow list: a pubkey is accepted only after it binds a
@@ -28,10 +34,16 @@ type Membership struct {
 	issuers []*rsa.PublicKey
 	store   membership.Store
 	kinds   map[int]struct{}
+	minPoW  int // NIP-13 difficulty required on gift wraps; 0 disables DMs
 }
 
-func NewMembership(issuers []*rsa.PublicKey, store membership.Store, kinds []int) *Membership {
-	m := &Membership{issuers: issuers, store: store, kinds: make(map[int]struct{}, len(kinds))}
+func NewMembership(issuers []*rsa.PublicKey, store membership.Store, kinds []int, minPoW int) *Membership {
+	m := &Membership{
+		issuers: issuers,
+		store:   store,
+		kinds:   make(map[int]struct{}, len(kinds)),
+		minPoW:  minPoW,
+	}
 	for _, k := range kinds {
 		m.kinds[k] = struct{}{}
 	}
@@ -44,6 +56,9 @@ func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (rejec
 	if event.Kind == KindMembershipBinding {
 		return m.handleBinding(event)
 	}
+	if event.Kind == KindGiftWrap {
+		return m.handleGiftWrap(event)
+	}
 	if !m.store.IsBound(event.PubKey) {
 		return true, "blocked: not a member (no bound credential)"
 	}
@@ -51,6 +66,34 @@ func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (rejec
 		return true, fmt.Sprintf("blocked: event kind %d not permitted", event.Kind)
 	}
 	return false, ""
+}
+
+// handleGiftWrap admits a NIP-17 DM envelope if it carries enough NIP-13 proof-of-work.
+// The committed target (3rd element of the nonce tag) must also meet the minimum, so a
+// sender can't get lucky with a low-effort id (NIP-13 anti-grinding).
+func (m *Membership) handleGiftWrap(event *nostr.Event) (reject bool, msg string) {
+	if m.minPoW <= 0 {
+		return true, "blocked: direct messages are disabled"
+	}
+	if committedDifficulty(event) < m.minPoW {
+		return true, "blocked: insufficient committed proof-of-work"
+	}
+	if membership.LeadingZeroBits(event.ID) < m.minPoW {
+		return true, "blocked: insufficient proof-of-work"
+	}
+	return false, ""
+}
+
+// committedDifficulty reads the target from the nonce tag: ["nonce", "<n>", "<target>"].
+func committedDifficulty(event *nostr.Event) int {
+	for _, tag := range event.Tags {
+		if len(tag) >= 3 && tag[0] == tagNonce {
+			if target, err := strconv.Atoi(tag[2]); err == nil {
+				return target
+			}
+		}
+	}
+	return 0
 }
 
 func (m *Membership) handleBinding(event *nostr.Event) (reject bool, msg string) {

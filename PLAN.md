@@ -1,6 +1,6 @@
 # PLAN.md — Encrypted, Anonymous, Append-Only Community Platform
 
-> **Status:** Steps 1–15 complete (scaffold; relay membership; Tor fronting; client Tor transport; Nostr relay/cache + publish; unlinkable onboarding; key+credential storage; moderation events + filter; auto-lock + dual PIN; duress wipe; feed + tagged composer; navigation shell + reactive AppRuntime; voting; threaded comments; tag bar + Hot/New/Top sort). Steps 16–17 (DMs) pending. Steps 2/6/7 reworked for unlinkable membership (§4.3, done).
+> **Status:** Steps 1–16 complete (… feed; voting; comments; sort; NIP-17 DM plumbing). Step 17 (DM inbox UI) pending. §4.1 resolved (relay gates kind-1059 with NIP-13 PoW). Steps 2/6/7 reworked for unlinkable membership (§4.3, done). **Open follow-up:** wire NIP-13 PoW into the gift wrap (nostr-tools wrapEvent doesn't expose the nonce) — see client/src/dm/README.md.
 > **Plan change (2026-06-11) — DONE:** onboarding redesigned for **anonymous, unlinkable membership** (member's key generated on-device; organizers cannot link a member to their account, §3.3). Reworked relay (RFC 9474 blind credentials via circl, real-tested), client onboarding (on-device key + two-way blind exchange), and key storage (credential). Native/integration seams pending on-device build: Tor daemon (`client/native/`), Tor-routed socket (`StiqSocket`), SQLite store, QR render/scan, secure keystore (`StiqKeystore`), client blind-RSA (`@cloudflare/blindrsa-ts`).
 > **Last updated:** 2026-06-11
 > **Purpose:** Single source of truth for the build. Every step is scoped so a fresh
