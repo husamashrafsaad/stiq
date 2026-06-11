@@ -1,6 +1,6 @@
 # PLAN.md — Encrypted, Anonymous, Append-Only Community Platform
 
-> **Status: all 17 steps complete** (TS/Go layers built + tested; native modules are scaffolded seams pending an on-device build). §4.1 resolved (relay gates kind-1059 with NIP-13 PoW). Steps 2/6/7 reworked for unlinkable membership (§4.3). **Open follow-ups:** (1) wire NIP-13 PoW into the gift wrap (nostr-tools wrapEvent doesn't expose the nonce) — client/src/dm/README.md; (2) on-device build of the native seams (Tor daemon+socket, SQLite, secure keystore, QR scan, blind-RSA) and end-to-end validation; (3) §8 open decisions (issuer key custody, revocation, bootstrap QR, Snowflake, DM cache-at-rest).
+> **Status: Steps 1–17 complete** (TS/Go layers built + tested; native modules are scaffolded seams pending an on-device build). **Steps 18–21 newly added and pending** (2026-06-11): anonymous comments (§3.6), profiles + discovery guard (§3.8), and account-owned Telegram-like channels (§3.7). §4.1 resolved (relay gates kind-1059 with NIP-13 PoW). Steps 2/6/7 reworked for unlinkable membership (§4.3); Step 14 to be reworked for anonymous comments (§4.4). **Open follow-ups:** (1) wire NIP-13 PoW into the gift wrap; (2) on-device build of the native seams + end-to-end validation; (3) §8 open decisions.
 > **Plan change (2026-06-11) — DONE:** onboarding redesigned for **anonymous, unlinkable membership** (member's key generated on-device; organizers cannot link a member to their account, §3.3). Reworked relay (RFC 9474 blind credentials via circl, real-tested), client onboarding (on-device key + two-way blind exchange), and key storage (credential). Native/integration seams pending on-device build: Tor daemon (`client/native/`), Tor-routed socket (`StiqSocket`), SQLite store, QR render/scan, secure keystore (`StiqKeystore`), client blind-RSA (`@cloudflare/blindrsa-ts`).
 > **Last updated:** 2026-06-11
 > **Purpose:** Single source of truth for the build. Every step is scoped so a fresh
@@ -53,6 +53,9 @@ strictly on these vetted, open-source standards:
 | Hot / New / Top sorting | client-side, computed over cached events |
 | Moderation ("remove") | kind 1984 reports (NIP-56) |
 | Private DMs | sealed gift wraps, kind 1059 (NIP-17) |
+| Anonymous comments | kind 1111 signed by a per-comment **ephemeral** key + mod-encrypted attribution (§3.6) |
+| User channels (Telegram-like) | channel create kind 40 + broadcast kind 42 (NIP-28), owned by the creator npub (§3.7) |
+| Profiles & discovery | kind 0 metadata; channels found only via a post author's profile (§3.8) |
 
 ---
 
@@ -149,6 +152,55 @@ separate, *unlinkable* membership credential.
     Enclave/Keystore, wipes the SQLite cache (including DMs), and opens a blank,
     unconfigured state, indistinguishable from a fresh install.
 
+### 3.6 Anonymous comments — public-anonymous, moderator-attributable
+
+Comments must be **anonymous to the public but attributable to moderators**. Posts stay
+pseudonymous under the author's `npub` (so a profile can be reached, §3.8); comments do not
+reveal the author to the public, yet moderators can still see who commented and act on it.
+
+- **Public anonymity (cryptographic, not UI-only):** each comment (kind 1111) is signed by
+  a **fresh per-comment ephemeral key**, never the author's `npub`. The public — and anyone
+  reading raw relay events — cannot link a comment to its author. (UI-only hiding is
+  insufficient for this threat model, since the relay stores the events.)
+- **Moderator attribution:** the comment carries an `attribution` tag = the author's `npub`
+  plus a self-signature, **encrypted (NIP-44) to each hardcoded moderator** (§3.4). Only a
+  moderator can decrypt it; they see exactly who commented. Non-moderators see an anonymous
+  comment.
+- **Relay admission:** the ephemeral signer is not a bound member, so (like NIP-17 DMs,
+  §4.1) anonymous comments are admitted via **NIP-13 proof-of-work** rather than membership.
+  A lower difficulty than DMs is acceptable.
+- **Moderation:** "Remove" still works — a kind-1984 report references the comment id, and
+  clients hide it (§3.4). Moderators additionally learn the underlying `npub` for
+  out-of-band accountability. *Relay-level banning of an anonymous author's future comments
+  is a known limitation (ephemeral keys) — see §4.4 / §8.*
+
+### 3.7 Channels — Telegram-like, owned by an account
+
+Users can create **channels**: an owner broadcasts; others read (and may react / comment
+anonymously per §3.6). Built on **NIP-28**.
+
+- **Create:** a `kind 40` channel-creation event, **signed by the owner's `npub`** — the
+  channel is *attached to that account*. Metadata (name/about/picture) via `kind 41`.
+- **Broadcast:** the owner posts `kind 42` messages tagged with the channel id. By default a
+  channel is **owner-broadcast** (only the creator posts); reactions/comments by others
+  follow the normal (anonymous-comment) rules.
+- **Membership-gated:** the owner is a bound member; the relay accepts `kind 40/41/42` from
+  bound npubs (added to the permitted kinds).
+- **No global directory:** channels are **not** listed or searchable (§3.8).
+
+### 3.8 Profiles & discovery — reachable only from a post
+
+There is **no channel directory and no user search**. Discovery is organic and profile-bound:
+
+- A **post** is pseudonymous under the author's `npub`. Seeing a post (e.g. liking it) lets
+  a reader open that author's **profile** (`kind 0` metadata + the channels they created).
+- A **channel is discoverable only through its owner's profile** — which is only reachable
+  from one of the owner's posts. Comments (anonymous, §3.6) never expose an author, so they
+  are not a discovery path.
+- **Enforced at the relay:** a subscription for `kind 0/40/41/42` **must** include an
+  `authors` or channel-`#e` filter — the relay rejects unbounded "give me all channels /
+  all profiles" queries, so the channel/profile set cannot be enumerated.
+
 ---
 
 ## 4. Cross-Cutting Design Flags
@@ -185,6 +237,20 @@ functionally complete but must be **revised** before the unlinkable model is rea
 - **Issuer tool:** a small offline "issuer" app/CLI for organizers that holds the RSA
   issuer key and blind-signs members' tokens (scan QR → sign → show QR). New sub-task.
 
+### 4.4 Anonymous comments — rework of Step 14 (added after Step 17)
+
+The anonymous-comment requirement (§3.6) changes the shipped comment model, which signs
+kind-1111 with the author's `npub` (publicly visible). Rework (Step 18):
+
+- **Client:** sign comments with a per-comment ephemeral key; attach the author's `npub` +
+  self-signature **encrypted (NIP-44) to each moderator**; mine NIP-13 PoW for relay
+  admission; on the moderator build, decrypt the attribution to show the author.
+- **Relay:** admit ephemeral-signed kind-1111 via PoW (like 1059), not membership.
+- **Thread builder (Step 14):** unchanged — it keys on event ids, not author.
+- **Known limitation:** moderators can hide a comment and learn its author, but cannot make
+  the relay block that author's *future* (ephemeral) comments without a nullifier/revocation
+  scheme — see §8.
+
 ### 4.2 Budget discipline
 
 - A few smaller steps beat one borderline step. If a step trends toward ~45%, **stop,
@@ -195,7 +261,7 @@ functionally complete but must be **revised** before the unlinkable model is rea
 
 ---
 
-## 5. Step Plan (17 steps)
+## 5. Step Plan (21 steps)
 
 Budgets are fractions of one 5-hour Fable-low session. **(parallel-safe)** = no
 dependency on an unfinished step.
@@ -327,6 +393,37 @@ dependency on an unfinished step.
   cleared too.
 - **Exit:** full DM round-trip in UI; duress wipe leaves no DM trace.
 
+### Phase 8 — Anonymous comments, profiles & channels
+
+**Step 18 — Anonymous comments rework** — ~45% — *deps: 14, 8, 16* — *(reworks Step 14, §4.4)*
+- Client: sign comments with a per-comment ephemeral key; attach the author `npub` +
+  self-signature **NIP-44-encrypted to each moderator**; mine NIP-13 PoW. Moderator build
+  decrypts the attribution. Relay: admit ephemeral kind-1111 via PoW (reuse the §4.1 path).
+- **Exit:** a comment carries no public author; a moderator key recovers the author; a
+  non-moderator cannot; the relay accepts it via PoW. *Dense — split 18a (crypto) / 18b
+  (relay PoW + mod-side reveal UI).*
+
+**Step 19 — Profiles + discovery guard** — ~35% — *deps: 5, 12*
+- Client: a profile screen for a post author's `npub` (kind-0 metadata + their channels),
+  reachable by tapping a post author; **no user search / no channel directory**. Relay:
+  reject unbounded `kind 0/40/41/42` subscriptions (require an `authors` or channel-`#e`
+  filter) so the set can't be enumerated (§3.8).
+- **Exit:** a channel/profile is reachable from a post author but not by any "browse all"
+  query (relay rejects it); tested over the WebSocket.
+
+**Step 20 — Channels: create + broadcast (NIP-28)** — ~40% — *deps: 5, 7, 19*
+- Client: create a channel (kind 40, signed by the owner npub; metadata kind 41) and
+  broadcast posts (kind 42) into it; subscribe/read a channel by id. Relay: accept kind
+  40/41/42 from bound members. Channels are attached to the creator's account (§3.7).
+- **Exit:** an owner creates a channel and broadcasts; a reader who has the channel id (from
+  the owner's profile) syncs its messages over Tor.
+
+**Step 21 — Channel + profile UI** — ~35% — *deps: 19, 20*
+- Channel view (owner broadcast + anonymous comments/reactions), "create channel" + owner
+  composer, and the channels list on a profile. Wire into navigation and the duress wipe.
+- **Exit:** create → broadcast → read a channel in the UI; channels appear on the owner's
+  profile and nowhere else.
+
 ---
 
 ## 6. Sequencing & Parallelism
@@ -339,6 +436,8 @@ Step 1 ─┬─> Step 2 ──> Step 3                 (relay track)
         │                      └─> Step 16 ──> Step 17      (DMs)
 Step 6 ──> Step 7 ─┐
 Step 10 ───────────┴─> Step 11
+        Step 14 + 16 ──> Step 18 (anonymous comments)
+        Step 12 ──> Step 19 ──> Step 20 ──> Step 21 (profiles + channels)
 (Step 16 also needs Step 7; Step 17 also needs Step 11)
 ```
 
@@ -365,6 +464,11 @@ Step 10 ───────────┴─> Step 11
 - [ ] Auto-lock after 1 min; standard PIN opens normally.
 - [ ] Duress PIN irrecoverably wipes key + SQLite cache (incl. DMs) to a blank state.
 - [ ] NIP-17 DMs send/receive with sender metadata hidden; duress wipe clears DM history.
+- [ ] Comments are anonymous to the public (ephemeral-signed) but a moderator key recovers
+      the author (§3.6).
+- [ ] Users create account-owned channels (NIP-28); owner broadcasts, others read.
+- [ ] Channels/profiles are reachable only from a post author's profile; the relay rejects
+      unbounded enumeration queries (§3.8).
 
 ---
 
@@ -381,3 +485,12 @@ Step 10 ───────────┴─> Step 11
    acceptable, or design epoch/short-lived credentials. Needed for Step 6 revision.
 7. **Community bootstrap QR** — how the non-secret relay `.onion` + issuer public key reach
    a new member's blank app (printed QR, link, bundled). Needed for Step 6 revision.
+8. **Anonymous-comment author banning** — moderators learn an anonymous commenter's `npub`
+   but can't make the relay block their future ephemeral-signed comments. Accept (hide +
+   out-of-band only), or add a nullifier/revocation scheme? Needed for Step 18 (§3.6, §4.4).
+9. **Anonymous-comment PoW difficulty** — comments are more frequent than DMs; pick a
+   difficulty that deters spam without hurting battery/UX. Needed for Step 18.
+10. **Channel posting model** — owner-broadcast only (default), or allow designated
+    co-posters / open membership channels? Needed for Step 20.
+11. **Channel spam/abuse** — anyone bound can create channels (kind 40); cap per account or
+    rely on no-directory obscurity + moderation? Needed for Step 20.
