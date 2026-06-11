@@ -29,6 +29,10 @@ during a signature.
 | `identity.ts` | `Identity` — wraps `KeyStore`, also remembers the bound relay; `reset()` is the duress/logout hook. |
 | `nativeKeystore.ts` | `createSecureStorage()` — returns the native hardware store or **throws** (fail closed). |
 
+`useSecretKey(fn)` gives transient in-memory access to the key for NIP-44/NIP-17 DM
+encryption/decryption (`Identity.sealDM` / `Identity.readInbox`), scrubbing it afterwards —
+the same transient-use model as `sign()`. There is still no *persistent* export.
+
 ## Onboarding handoff (Steps 6 → 7)
 
 After `SessionManager.acceptInvite` (Step 6) yields an in-memory `Session`:

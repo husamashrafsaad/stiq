@@ -28,7 +28,12 @@ function tryCreateSecureStorage(): SecureStorage | null {
   }
 }
 
-const INITIAL: AppSnapshot = {enrolled: false, lock: 'locked', feed: {items: [], log: []}};
+const INITIAL: AppSnapshot = {
+  enrolled: false,
+  lock: 'locked',
+  feed: {items: [], log: []},
+  inbox: [],
+};
 
 function App(): React.JSX.Element {
   const [connection, setConnection] = useState<ConnectionState>('disconnected');
@@ -63,8 +68,12 @@ function App(): React.JSX.Element {
       lock={snapshot.lock}
       connection={connection}
       feed={snapshot.feed}
+      inbox={snapshot.inbox}
       onSubmit={(content, tags) => {
         void runtimeRef.current?.post(content, tags);
+      }}
+      onSendDm={(peer, text) => {
+        void runtimeRef.current?.sendDM(peer, text);
       }}
     />
   );

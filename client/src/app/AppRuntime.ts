@@ -22,6 +22,8 @@ import {buildFeed, type Feed} from '../feed/feed';
 import {publishPost} from '../feed/compose';
 import {castVote, type VoteDirection} from '../feed/voting';
 import {publishComment, type EventRef} from '../feed/comments';
+import {Kind} from '../nostr/events';
+import {buildConversations, type Conversation} from '../dm/conversations';
 import {MODERATOR_NPUBS} from '../moderation/moderators';
 import {SessionManager} from '../onboarding/session';
 import type {Session} from '../onboarding/enrollment';
@@ -44,6 +46,7 @@ export interface AppSnapshot {
   enrolled: boolean;
   lock: LockState;
   feed: Feed;
+  inbox: Conversation[];
 }
 
 export class AppRuntime {
@@ -54,6 +57,7 @@ export class AppRuntime {
   private readonly sessions = new SessionManager();
   private readonly listeners = new Set<(snapshot: AppSnapshot) => void>();
   private enrolled = false;
+  private inbox: Conversation[] = [];
 
   constructor(private readonly deps: AppRuntimeDeps) {
     this.autolock = new AutoLock(deps.autoLockMs);
@@ -90,7 +94,31 @@ export class AppRuntime {
       feed: this.enrolled
         ? buildFeed(this.deps.store, this.deps.moderators ?? MODERATOR_NPUBS)
         : EMPTY_FEED,
+      inbox: this.enrolled ? this.inbox : [],
     };
+  }
+
+  /** Decrypt cached gift wraps into conversations (plaintext stays in memory). */
+  async refreshInbox(): Promise<void> {
+    if (!this.identity || !this.enrolled) {
+      this.inbox = [];
+      return;
+    }
+    const wraps = this.deps.store.query({kinds: [Kind.GiftWrap]});
+    const messages = await this.identity.readInbox(wraps);
+    this.inbox = buildConversations(messages);
+    this.emit();
+  }
+
+  /** Seal a DM to a peer, publish it, cache the wrap, and refresh the inbox. */
+  async sendDM(peerPubkey: string, text: string): Promise<void> {
+    if (!this.identity) {
+      return;
+    }
+    const wrap = await this.identity.sealDM(peerPubkey, text);
+    await this.deps.publish?.(wrap);
+    this.deps.store.save(wrap);
+    await this.refreshInbox();
   }
 
   subscribe(listener: (snapshot: AppSnapshot) => void): () => void {
@@ -123,6 +151,7 @@ export class AppRuntime {
     const outcome = await this.lockController.submitPin(pin);
     if (outcome === 'wiped' && this.identity) {
       this.enrolled = await this.identity.isEnrolled(); // duress cleared it
+      this.inbox = []; // DM wraps are wiped with the cache
     }
     this.emit();
     return outcome;

@@ -26,7 +26,9 @@ describe('AppShell', () => {
         lock="unlocked"
         connection="connected"
         feed={emptyFeed}
+        inbox={[]}
         onSubmit={noop}
+        onSendDm={noop}
       />,
     );
     expect(text).toContain('Join the community');
@@ -39,7 +41,9 @@ describe('AppShell', () => {
         lock="locked"
         connection="connected"
         feed={emptyFeed}
+        inbox={[]}
         onSubmit={noop}
+        onSendDm={noop}
       />,
     );
     expect(text).toContain('Locked');
@@ -59,7 +63,9 @@ describe('AppShell', () => {
         lock="unlocked"
         connection="connected"
         feed={{items: [item], log: []}}
+        inbox={[]}
         onSubmit={noop}
+        onSendDm={noop}
       />,
     );
     expect(text).toContain('hello feed');

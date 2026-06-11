@@ -54,6 +54,9 @@ auto-lock + dual PIN + duress wipe, and the Reddit-style feed + tagged composer:
 - `src/feed/` — Reddit-style feed (PLAN.md §2): `tags.ts`/`compose.ts` (build + sign tagged
   kind-1 posts), `feed.ts` (`buildFeed` view-model), `publisher.ts` (sign → publish over the
   relay), and RN `components/` (`PostCard`, `FeedList`, `Composer`).
+- `src/dm/` — encrypted DMs (PLAN.md §3): `dm.ts` (NIP-17 seal/open, metadata hidden),
+  `nip13.ts` (PoW miner for the relay gate), `conversations.ts` (inbox grouping), and
+  `components/` (`InboxList`, `ConversationView`). See `dm/README.md`.
 - `src/lock/` — app lock (PLAN.md §3.5): `autolock.ts` (60s inactivity lock); `pin.ts`
   (dual-PIN vault); `duress.ts` (`performDuressWipe` irrecoverably clears key/credential/
   PINs/cache/session); `controller.ts` (routes PIN entry; duress unlock is indistinguishable

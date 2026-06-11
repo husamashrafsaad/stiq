@@ -7,6 +7,7 @@ import React from 'react';
 import type {ConnectionState} from '../connection';
 import type {LockState} from '../lock/autolock';
 import type {Feed} from '../feed/feed';
+import type {Conversation} from '../dm/conversations';
 import {resolveScreen} from './route';
 import {OnboardingScreen} from './screens/OnboardingScreen';
 import {LockScreen} from './screens/LockScreen';
@@ -17,7 +18,9 @@ export interface AppShellProps {
   lock: LockState;
   connection: ConnectionState;
   feed: Feed;
+  inbox: Conversation[];
   onSubmit: (content: string, tags: string[]) => void;
+  onSendDm: (peer: string, text: string) => void;
 }
 
 export function AppShell(props: AppShellProps): React.JSX.Element {
@@ -29,7 +32,13 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
       return <LockScreen />;
     case 'feed':
       return (
-        <MainScreen feed={props.feed} connection={props.connection} onSubmit={props.onSubmit} />
+        <MainScreen
+          feed={props.feed}
+          inbox={props.inbox}
+          connection={props.connection}
+          onSubmit={props.onSubmit}
+          onSendDm={props.onSendDm}
+        />
       );
   }
 }

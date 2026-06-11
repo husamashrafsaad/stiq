@@ -8,6 +8,7 @@ import {nip19} from 'nostr-tools';
 import type {Event} from 'nostr-tools/pure';
 import {bytesToBase64, base64ToBytes} from '../util/base64';
 import {KeyStore, type SecureKeyStore, type SecureStorage, type UnsignedEvent} from './keystore';
+import {sealDM, readInbox, type DirectMessage} from '../dm/dm';
 
 const RELAY_ITEM = 'stiq.identity.relay';
 const CRED_TOKEN_ITEM = 'stiq.identity.cred.token';
@@ -66,6 +67,16 @@ export class Identity {
 
   sign(unsigned: UnsignedEvent): Promise<Event> {
     return this.store.sign(unsigned);
+  }
+
+  /** Seal a DM to a peer (NIP-17). The key is used transiently and scrubbed. */
+  sealDM(peerPubkey: string, text: string): Promise<Event> {
+    return this.store.useSecretKey(sk => sealDM(sk, peerPubkey, text));
+  }
+
+  /** Decrypt the gift wraps addressed to us into messages. Plaintext stays in memory. */
+  readInbox(wraps: Event[]): Promise<DirectMessage[]> {
+    return this.store.useSecretKey(sk => readInbox(wraps, sk));
   }
 
   async reset(): Promise<void> {

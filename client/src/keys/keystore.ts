@@ -35,6 +35,13 @@ export interface SecureKeyStore {
   publicKey(): Promise<string>;
   sign(unsigned: UnsignedEvent): Promise<Event>;
   reset(): Promise<void>;
+  /**
+   * Run a function with transient access to the secret key (scrubbed afterwards). Used for
+   * NIP-44/NIP-17 DM encryption/decryption, which — like signing — needs the key in memory
+   * for the operation. There is still no PERSISTENT export: the key never leaves the secure
+   * store except transiently in RAM, exactly as for sign().
+   */
+  useSecretKey<T>(fn: (secretKey: Uint8Array) => T | Promise<T>): Promise<T>;
 }
 
 const SK_ITEM = 'stiq.identity.sk';
@@ -70,6 +77,15 @@ export class KeyStore implements SecureKeyStore {
 
   async reset(): Promise<void> {
     await this.storage.removeItem(SK_ITEM);
+  }
+
+  async useSecretKey<T>(fn: (secretKey: Uint8Array) => T | Promise<T>): Promise<T> {
+    const sk = await this.read();
+    try {
+      return await fn(sk);
+    } finally {
+      sk.fill(0);
+    }
   }
 
   private async read(): Promise<Uint8Array> {

@@ -22,7 +22,14 @@ key. Both halves work and are tested independently (sealing + PoW mining); only 
 left. Options: (a) build the custom wrap, or (b) switch the relay's DM gate to per-circuit
 rate-limiting (§4.1 option c) instead of PoW. **Flagging for a decision.**
 
+## Inbox (Step 17)
+
+- `conversations.ts` — `buildConversations(messages)` groups decrypted DMs by peer (newest
+  conversation first). `Identity.readInbox(wraps)` does the decryption via the keystore's
+  transient `useSecretKey`, so plaintext never persists. `AppRuntime.sendDM`/`refreshInbox`
+  wire it in; the duress wipe clears the gift wraps with the cache (tested).
+- `components/InboxList`, `components/ConversationView` — the Messages tab UI.
+
 ## Native / on-device
 
 - WebCrypto/randomness for sealing needs the RN polyfill (same as elsewhere).
-- The inbox/thread UI is Step 17.

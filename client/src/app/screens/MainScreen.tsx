@@ -12,23 +12,36 @@ import {FeedList} from '../../feed/components/FeedList';
 import {Composer} from '../../feed/components/Composer';
 import {SortTabs} from '../../feed/components/SortTabs';
 import {TagBar} from '../../feed/components/TagBar';
+import type {Conversation} from '../../dm/conversations';
+import {InboxList} from '../../dm/components/InboxList';
+import {ConversationView} from '../../dm/components/ConversationView';
 import {ModerationLogList} from './ModerationLogList';
 
-type Tab = 'feed' | 'log';
+type Tab = 'feed' | 'log' | 'messages';
 
 export interface MainScreenProps {
   feed: Feed;
+  inbox: Conversation[];
   connection: ConnectionState;
   onSubmit: (content: string, tags: string[]) => void;
+  onSendDm: (peer: string, text: string) => void;
 }
 
-export function MainScreen({feed, connection, onSubmit}: MainScreenProps): React.JSX.Element {
+export function MainScreen({
+  feed,
+  inbox,
+  connection,
+  onSubmit,
+  onSendDm,
+}: MainScreenProps): React.JSX.Element {
   const [tab, setTab] = useState<Tab>('feed');
   const [sort, setSort] = useState<SortMode>('hot');
   const [tag, setTag] = useState<string | null>(null);
+  const [openPeer, setOpenPeer] = useState<string | null>(null);
 
   const tags = feedTags(feed.items);
   const arranged = arrangeFeed(feed.items, {tag, sort});
+  const openConversation = inbox.find(c => c.peer === openPeer) ?? null;
 
   return (
     <SafeAreaView style={styles.root}>
@@ -37,22 +50,32 @@ export function MainScreen({feed, connection, onSubmit}: MainScreenProps): React
       </View>
       <View style={styles.tabs}>
         <TabButton label="Feed" active={tab === 'feed'} onPress={() => setTab('feed')} />
+        <TabButton label="Messages" active={tab === 'messages'} onPress={() => setTab('messages')} />
         <TabButton
           label="Moderation Log"
           active={tab === 'log'}
           onPress={() => setTab('log')}
         />
       </View>
-      {tab === 'feed' ? (
+      {tab === 'feed' && (
         <View style={styles.flex}>
           <Composer onSubmit={onSubmit} />
           <SortTabs sort={sort} onSort={setSort} />
           <TagBar tags={tags} selected={tag} onSelect={setTag} />
           <FeedList items={arranged} />
         </View>
-      ) : (
-        <ModerationLogList log={feed.log} />
       )}
+      {tab === 'log' && <ModerationLogList log={feed.log} />}
+      {tab === 'messages' &&
+        (openConversation ? (
+          <ConversationView
+            conversation={openConversation}
+            selfPubkey=""
+            onSend={text => onSendDm(openConversation.peer, text)}
+          />
+        ) : (
+          <InboxList conversations={inbox} onOpen={setOpenPeer} />
+        ))}
     </SafeAreaView>
   );
 }

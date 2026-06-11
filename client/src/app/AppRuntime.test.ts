@@ -1,8 +1,10 @@
+import {generateSecretKey, getPublicKey} from 'nostr-tools/pure';
 import {AppRuntime} from './AppRuntime';
 import {InMemorySecureStorage} from '../keys/keystore';
 import {InMemoryEventStore} from '../nostr/store';
 import {Enrollment} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
+import {sealDM} from '../dm/dm';
 import {resolveScreen} from './route';
 import type {Session} from '../onboarding/enrollment';
 
@@ -64,6 +66,36 @@ describe('AppRuntime lifecycle', () => {
     await runtime.init();
     expect(resolveScreen(runtime.getSnapshot())).toBe('onboarding');
     expect(await runtime.submitPin('1234')).toBe('rejected');
+    runtime.dispose();
+  });
+
+  it('decrypts a received DM into the inbox and the duress wipe clears it', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    const session = await makeSession();
+    await runtime.completeEnrollment(session, '1234', '9999');
+    await runtime.submitPin('1234');
+
+    // Someone seals a DM to our pubkey; it lands in our cache.
+    const senderSK = generateSecretKey();
+    store.save(sealDM(senderSK, session.pubkey, 'hello there'));
+    await runtime.refreshInbox();
+
+    const inbox = runtime.getSnapshot().inbox;
+    expect(inbox).toHaveLength(1);
+    expect(inbox[0]!.messages[0]!.text).toBe('hello there');
+    expect(inbox[0]!.peer).toBe(getPublicKey(senderSK));
+
+    // Duress wipes the gift wraps with the cache.
+    await runtime.submitPin('9999');
+    expect(runtime.getSnapshot().inbox).toEqual([]);
+    expect(store.size()).toBe(0);
     runtime.dispose();
   });
 
