@@ -13,16 +13,17 @@ export type {TorBackend} from './backend';
 
 import {TorManager, type TorManagerOptions} from './TorManager';
 import type {TorBackend} from './backend';
-import {UnavailableTorBackend} from './backend.fake';
 import {NativeTorBackend, getNativeTorModule} from './nativeBackend';
+import {OrbotBackend} from './backend.orbot';
 
 /**
- * Pick the real native backend if it is present, otherwise a backend that reports offline.
- * There is deliberately no clearnet backend to fall back to.
+ * Pick the real native backend if present, otherwise the Orbot backend.
+ * Orbot VPN mode routes all device traffic through Tor transparently — no bundled
+ * daemon needed. There is deliberately no clearnet backend to fall back to.
  */
 export function createTorBackend(): TorBackend {
   const native = getNativeTorModule();
-  return native ? new NativeTorBackend(native) : new UnavailableTorBackend();
+  return native ? new NativeTorBackend(native) : new OrbotBackend();
 }
 
 export function createTorManager(options?: TorManagerOptions): TorManager {
