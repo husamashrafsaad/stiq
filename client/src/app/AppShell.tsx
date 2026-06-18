@@ -29,7 +29,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   const screen = resolveScreen({enrolled: props.enrolled, lock: props.lock});
   switch (screen) {
     case 'onboarding':
-      return <OnboardingScreen onEnroll={props.onEnroll} />;
+      return <OnboardingScreen connection={props.connection} onEnroll={props.onEnroll} />;
     case 'lock':
       return <LockScreen />;
     case 'feed':

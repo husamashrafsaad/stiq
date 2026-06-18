@@ -24,6 +24,8 @@ import {
 import {Enrollment} from '../../onboarding/enrollment';
 import {MockBlindRsa} from '../../onboarding/blindrsa';
 import type {Session} from '../../onboarding/enrollment';
+import type {ConnectionState} from '../../connection';
+import {describeConnection} from '../../connection';
 import {RELAY_ONION_WS, ISSUER_PUBLIC_KEY_B64} from '../../config';
 
 const COMMUNITY = {relayUrl: RELAY_ONION_WS, issuerPublicKey: ISSUER_PUBLIC_KEY_B64};
@@ -35,10 +37,11 @@ type Step =
   | {kind: 'done'};
 
 export interface OnboardingScreenProps {
+  connection?: ConnectionState;
   onEnroll?: (session: Session, pin: string, duressPin: string) => Promise<void>;
 }
 
-export function OnboardingScreen({onEnroll}: OnboardingScreenProps): React.JSX.Element {
+export function OnboardingScreen({connection = 'disconnected', onEnroll}: OnboardingScreenProps): React.JSX.Element {
   const [step, setStep] = useState<Step>({kind: 'invite'});
   const [inviteCode, setInviteCode] = useState('');
   const [responseCode, setResponseCode] = useState('');
@@ -125,8 +128,27 @@ export function OnboardingScreen({onEnroll}: OnboardingScreenProps): React.JSX.E
     }
   }
 
+  const torColor =
+    connection === 'connected'
+      ? '#1d3a25'
+      : connection === 'starting-tor' || connection === 'connecting-bridge'
+        ? '#2a2010'
+        : '#1e1414';
+  const torDot =
+    connection === 'connected'
+      ? '#4caf80'
+      : connection === 'starting-tor' || connection === 'connecting-bridge'
+        ? '#c9a227'
+        : '#d45';
+
   return (
     <SafeAreaView style={s.root}>
+      {/* Tor status bar */}
+      <View style={[s.torBar, {backgroundColor: torColor}]}>
+        <View style={[s.torDot, {backgroundColor: torDot}]} />
+        <Text style={s.torText}>{describeConnection(connection)}</Text>
+      </View>
+
       <ScrollView contentContainerStyle={s.scroll} keyboardShouldPersistTaps="handled">
         <StepIndicator current={stepIndex(step)} />
 
@@ -137,6 +159,26 @@ export function OnboardingScreen({onEnroll}: OnboardingScreenProps): React.JSX.E
               Enter the invite code your organizer gave you. Your identity is created
               privately on this device — no one else can see it.
             </Text>
+
+            <View style={s.permBox}>
+              <Text style={s.permTitle}>Permissions this app needs</Text>
+              <Text style={s.permItem}>
+                {'• '}
+                <Text style={s.permBold}>Network access</Text>
+                {' — granted automatically. All traffic goes through Tor; no clearnet connections are ever made.'}
+              </Text>
+              <Text style={s.permItem}>
+                {'• '}
+                <Text style={s.permBold}>Run in background</Text>
+                {' — if Android asks, allow it. The Tor daemon must stay alive while the app is open.'}
+              </Text>
+              <Text style={s.permItem}>
+                {'• '}
+                <Text style={s.permBold}>Notifications</Text>
+                {' — optional. Only used to alert you to new messages while the app is backgrounded.'}
+              </Text>
+            </View>
+
             <TextInput
               style={s.input}
               placeholder="e.g. STIQ-ABCD-1234"
@@ -301,7 +343,15 @@ function Btn({
 
 const s = StyleSheet.create({
   root: {flex: 1, backgroundColor: '#0b0b0b'},
+  torBar: {flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14, paddingVertical: 7, gap: 7},
+  torDot: {width: 7, height: 7, borderRadius: 4},
+  torText: {fontSize: 11, color: '#cfcfcf'},
   scroll: {flexGrow: 1, padding: 20},
+
+  permBox: {borderWidth: 1, borderColor: '#1e1e1e', borderRadius: 8, backgroundColor: '#0f0f0f', padding: 14, marginBottom: 20, gap: 8},
+  permTitle: {fontSize: 11, color: '#555', fontWeight: '600', letterSpacing: .6, marginBottom: 2},
+  permItem: {fontSize: 12, color: '#777', lineHeight: 18},
+  permBold: {color: '#aaa', fontWeight: '600'},
 
   steps: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', marginBottom: 32, marginTop: 8},
   stepItem: {alignItems: 'center'},
