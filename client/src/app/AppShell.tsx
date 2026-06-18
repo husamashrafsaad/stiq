@@ -12,6 +12,7 @@ import {resolveScreen} from './route';
 import {OnboardingScreen} from './screens/OnboardingScreen';
 import {LockScreen} from './screens/LockScreen';
 import {MainScreen} from './screens/MainScreen';
+import type {Session} from '../onboarding/enrollment';
 
 export interface AppShellProps {
   enrolled: boolean;
@@ -19,6 +20,7 @@ export interface AppShellProps {
   connection: ConnectionState;
   feed: Feed;
   inbox: Conversation[];
+  onEnroll?: (session: Session, pin: string, duressPin: string) => Promise<void>;
   onSubmit: (content: string, tags: string[]) => void;
   onSendDm: (peer: string, text: string) => void;
 }
@@ -27,7 +29,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   const screen = resolveScreen({enrolled: props.enrolled, lock: props.lock});
   switch (screen) {
     case 'onboarding':
-      return <OnboardingScreen />;
+      return <OnboardingScreen onEnroll={props.onEnroll} />;
     case 'lock':
       return <LockScreen />;
     case 'feed':

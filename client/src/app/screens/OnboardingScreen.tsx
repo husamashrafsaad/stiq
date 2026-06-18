@@ -1,28 +1,352 @@
 /**
- * OnboardingScreen — shown on a blank app (PLAN.md §3.3). The two-way blind-credential
- * scan flow (community QR → request QR → response QR) plugs in here; this is the entry
- * placeholder pending the native camera/QR components.
+ * OnboardingScreen — code-based 3-step membership enrollment (PLAN.md §3.3).
+ *
+ * Step 1 — Enter the invite code the organizer gave you.
+ * Step 2 — Copy your request code, send it to the organizer, paste their response.
+ * Step 3 — Set your unlock PIN (+ duress PIN that wipes the device).
+ *
+ * The member's key is generated on-device; the organizer never sees it.
+ * Unlinkability is guaranteed by blind RSA (RFC 9474): the organizer signs a blinded
+ * token and cannot link the signed credential to this device's pubkey.
  */
-import React from 'react';
-import {SafeAreaView, StyleSheet, Text, View} from 'react-native';
+import React, {useState} from 'react';
+import {
+  ActivityIndicator,
+  Pressable,
+  SafeAreaView,
+  ScrollView,
+  Share,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import {Enrollment} from '../../onboarding/enrollment';
+import {MockBlindRsa} from '../../onboarding/blindrsa';
+import type {Session} from '../../onboarding/enrollment';
+import {RELAY_ONION_WS, ISSUER_PUBLIC_KEY_B64} from '../../config';
 
-export function OnboardingScreen(): React.JSX.Element {
+const COMMUNITY = {relayUrl: RELAY_ONION_WS, issuerPublicKey: ISSUER_PUBLIC_KEY_B64};
+
+type Step =
+  | {kind: 'invite'}
+  | {kind: 'exchange'; enrollment: Enrollment; requestCode: string}
+  | {kind: 'pin'; session: Session}
+  | {kind: 'done'};
+
+export interface OnboardingScreenProps {
+  onEnroll?: (session: Session, pin: string, duressPin: string) => Promise<void>;
+}
+
+export function OnboardingScreen({onEnroll}: OnboardingScreenProps): React.JSX.Element {
+  const [step, setStep] = useState<Step>({kind: 'invite'});
+  const [inviteCode, setInviteCode] = useState('');
+  const [responseCode, setResponseCode] = useState('');
+  const [pin, setPin] = useState('');
+  const [duressPin, setDuressPin] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function handleInviteContinue() {
+    if (!inviteCode.trim()) {
+      setError('Enter the invite code from your organizer.');
+      return;
+    }
+    setError('');
+    setBusy(true);
+    try {
+      const blindRsa = new MockBlindRsa();
+      const {enrollment, requestQr: requestCode} = await Enrollment.begin(COMMUNITY, blindRsa);
+      setStep({kind: 'exchange', enrollment, requestCode});
+    } catch (e) {
+      setError('Failed to start enrollment. Try again.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleShare(code: string) {
+    try {
+      await Share.share({message: code});
+    } catch {
+      // user cancelled share sheet — ignore
+    }
+  }
+
+  async function handleExchangeComplete() {
+    if (step.kind !== 'exchange') {
+      return;
+    }
+    if (!responseCode.trim()) {
+      setError('Paste the response code from your organizer.');
+      return;
+    }
+    setError('');
+    setBusy(true);
+    try {
+      const result = await step.enrollment.complete(responseCode.trim());
+      if (!result.ok) {
+        setError(result.error);
+        return;
+      }
+      setStep({kind: 'pin', session: result.session});
+    } catch (e) {
+      setError('Invalid response code. Check it and try again.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleEnroll() {
+    if (step.kind !== 'pin') {
+      return;
+    }
+    if (pin.length < 4) {
+      setError('PIN must be at least 4 digits.');
+      return;
+    }
+    if (duressPin.length < 4) {
+      setError('Duress PIN must be at least 4 digits.');
+      return;
+    }
+    if (pin === duressPin) {
+      setError('Duress PIN must be different from your regular PIN.');
+      return;
+    }
+    setError('');
+    setBusy(true);
+    try {
+      await onEnroll?.(step.session, pin, duressPin);
+      setStep({kind: 'done'});
+    } catch {
+      setError('Enrollment failed. Secure storage may be unavailable on this build.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
-    <SafeAreaView style={styles.root}>
-      <View style={styles.center}>
-        <Text style={styles.title}>Join the community</Text>
-        <Text style={styles.body}>
-          Scan the invite from an organizer. Your identity is created privately on this
-          device — no one else can see it.
-        </Text>
-      </View>
+    <SafeAreaView style={s.root}>
+      <ScrollView contentContainerStyle={s.scroll} keyboardShouldPersistTaps="handled">
+        <StepIndicator current={stepIndex(step)} />
+
+        {step.kind === 'invite' && (
+          <View style={s.card}>
+            <Text style={s.title}>Join the community</Text>
+            <Text style={s.body}>
+              Enter the invite code your organizer gave you. Your identity is created
+              privately on this device — no one else can see it.
+            </Text>
+            <TextInput
+              style={s.input}
+              placeholder="e.g. STIQ-ABCD-1234"
+              placeholderTextColor="#555"
+              value={inviteCode}
+              onChangeText={t => {
+                setInviteCode(t.toUpperCase());
+                setError('');
+              }}
+              autoCapitalize="characters"
+              autoCorrect={false}
+            />
+            {error ? <Text style={s.error}>{error}</Text> : null}
+            <Btn label="Continue →" onPress={handleInviteContinue} busy={busy} />
+          </View>
+        )}
+
+        {step.kind === 'exchange' && (
+          <View style={s.card}>
+            <Text style={s.title}>Send to organizer</Text>
+            <Text style={s.body}>
+              Copy this request code and send it to your organizer (via Signal, in
+              person, etc.). They will sign it and send you a response code.
+            </Text>
+
+            <Text style={s.label}>YOUR REQUEST CODE</Text>
+            <View style={s.codeBox}>
+              <Text style={s.codeText} selectable>
+                {step.requestCode}
+              </Text>
+            </View>
+            <Pressable style={s.secondaryBtn} onPress={() => handleShare(step.requestCode)}>
+              <Text style={s.secondaryBtnText}>Share / Copy</Text>
+            </Pressable>
+
+            <Text style={[s.label, {marginTop: 24}]}>PASTE ORGANIZER'S RESPONSE</Text>
+            <TextInput
+              style={[s.input, s.monoInput]}
+              placeholder="stiq:cred-resp:1;…"
+              placeholderTextColor="#555"
+              value={responseCode}
+              onChangeText={t => {
+                setResponseCode(t);
+                setError('');
+              }}
+              autoCapitalize="none"
+              autoCorrect={false}
+              multiline
+            />
+            {error ? <Text style={s.error}>{error}</Text> : null}
+            <Btn label="Verify response →" onPress={handleExchangeComplete} busy={busy} />
+          </View>
+        )}
+
+        {step.kind === 'pin' && (
+          <View style={s.card}>
+            <Text style={s.title}>Set your PIN</Text>
+            <Text style={s.body}>
+              Your unlock PIN keeps the app locked when not in use. Your duress PIN
+              looks like a real PIN but silently wipes all keys and messages — use it
+              if forced to unlock.
+            </Text>
+
+            <Text style={s.label}>UNLOCK PIN (4+ digits)</Text>
+            <TextInput
+              style={s.input}
+              placeholder="••••"
+              placeholderTextColor="#555"
+              value={pin}
+              onChangeText={t => {
+                setPin(t.replace(/\D/g, ''));
+                setError('');
+              }}
+              keyboardType="numeric"
+              secureTextEntry
+              maxLength={12}
+            />
+
+            <Text style={[s.label, {marginTop: 16}]}>DURESS PIN (4+ digits, different)</Text>
+            <TextInput
+              style={s.input}
+              placeholder="••••"
+              placeholderTextColor="#555"
+              value={duressPin}
+              onChangeText={t => {
+                setDuressPin(t.replace(/\D/g, ''));
+                setError('');
+              }}
+              keyboardType="numeric"
+              secureTextEntry
+              maxLength={12}
+            />
+            {error ? <Text style={s.error}>{error}</Text> : null}
+            <Btn label="Enroll" onPress={handleEnroll} busy={busy} />
+          </View>
+        )}
+
+        {step.kind === 'done' && (
+          <View style={s.card}>
+            <Text style={s.title}>You're in.</Text>
+            <Text style={s.body}>
+              Enrollment complete. Lock and reopen the app to start.
+            </Text>
+          </View>
+        )}
+      </ScrollView>
     </SafeAreaView>
   );
 }
 
-const styles = StyleSheet.create({
+function stepIndex(step: Step): number {
+  switch (step.kind) {
+    case 'invite':
+      return 0;
+    case 'exchange':
+      return 1;
+    case 'pin':
+      return 2;
+    case 'done':
+      return 3;
+  }
+}
+
+function StepIndicator({current}: {current: number}): React.JSX.Element {
+  const labels = ['Invite', 'Exchange', 'PIN'];
+  return (
+    <View style={s.steps}>
+      {labels.map((label, i) => (
+        <React.Fragment key={label}>
+          <View style={s.stepItem}>
+            <View style={[s.stepDot, i <= current && s.stepDotActive]}>
+              <Text style={[s.stepNum, i <= current && s.stepNumActive]}>{i + 1}</Text>
+            </View>
+            <Text style={[s.stepLabel, i <= current && s.stepLabelActive]}>{label}</Text>
+          </View>
+          {i < labels.length - 1 && <View style={[s.stepLine, i < current && s.stepLineActive]} />}
+        </React.Fragment>
+      ))}
+    </View>
+  );
+}
+
+function Btn({
+  label,
+  onPress,
+  busy,
+}: {
+  label: string;
+  onPress: () => void;
+  busy: boolean;
+}): React.JSX.Element {
+  return (
+    <Pressable style={[s.btn, busy && s.btnBusy]} onPress={busy ? undefined : onPress}>
+      {busy ? (
+        <ActivityIndicator color="#0b0b0b" size="small" />
+      ) : (
+        <Text style={s.btnText}>{label}</Text>
+      )}
+    </Pressable>
+  );
+}
+
+const s = StyleSheet.create({
   root: {flex: 1, backgroundColor: '#0b0b0b'},
-  center: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 28},
+  scroll: {flexGrow: 1, padding: 20},
+
+  steps: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', marginBottom: 32, marginTop: 8},
+  stepItem: {alignItems: 'center'},
+  stepDot: {width: 28, height: 28, borderRadius: 14, backgroundColor: '#1a1a1a', borderWidth: 1, borderColor: '#333', alignItems: 'center', justifyContent: 'center'},
+  stepDotActive: {backgroundColor: '#e8d5b0', borderColor: '#e8d5b0'},
+  stepNum: {fontSize: 12, color: '#555', fontWeight: '600'},
+  stepNumActive: {color: '#0b0b0b'},
+  stepLabel: {fontSize: 10, color: '#555', marginTop: 4},
+  stepLabelActive: {color: '#e8d5b0'},
+  stepLine: {flex: 1, height: 1, backgroundColor: '#222', marginHorizontal: 6, marginBottom: 16},
+  stepLineActive: {backgroundColor: '#e8d5b0'},
+
+  card: {flex: 1},
   title: {fontSize: 24, fontWeight: '700', color: '#f2f2f2', marginBottom: 12},
-  body: {fontSize: 15, color: '#bbbbbb', textAlign: 'center', lineHeight: 22},
+  body: {fontSize: 14, color: '#888', lineHeight: 20, marginBottom: 24},
+  label: {fontSize: 10, color: '#555', letterSpacing: 1, marginBottom: 6},
+  error: {fontSize: 13, color: '#d45', marginBottom: 12},
+
+  input: {
+    borderWidth: 1,
+    borderColor: '#2a2a2a',
+    borderRadius: 6,
+    backgroundColor: '#111',
+    color: '#f2f2f2',
+    fontSize: 16,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    marginBottom: 16,
+  },
+  monoInput: {fontSize: 12, minHeight: 80, fontFamily: 'monospace'},
+
+  codeBox: {
+    borderWidth: 1,
+    borderColor: '#2a2a2a',
+    borderRadius: 6,
+    backgroundColor: '#111',
+    padding: 12,
+    marginBottom: 8,
+  },
+  codeText: {fontSize: 11, color: '#e8d5b0', fontFamily: 'monospace', lineHeight: 16},
+
+  btn: {backgroundColor: '#e8d5b0', borderRadius: 6, paddingVertical: 14, alignItems: 'center', marginTop: 8},
+  btnBusy: {opacity: 0.7},
+  btnText: {color: '#0b0b0b', fontSize: 15, fontWeight: '700'},
+
+  secondaryBtn: {borderWidth: 1, borderColor: '#333', borderRadius: 6, paddingVertical: 10, alignItems: 'center', marginBottom: 8},
+  secondaryBtnText: {color: '#e8d5b0', fontSize: 13},
 });

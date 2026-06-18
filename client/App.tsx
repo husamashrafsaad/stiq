@@ -69,6 +69,9 @@ function App(): React.JSX.Element {
       connection={connection}
       feed={snapshot.feed}
       inbox={snapshot.inbox}
+      onEnroll={async (session, pin, duressPin) => {
+        await runtimeRef.current?.completeEnrollment(session, pin, duressPin);
+      }}
       onSubmit={(content, tags) => {
         void runtimeRef.current?.post(content, tags);
       }}
