@@ -12,6 +12,7 @@
  * the app resolves to onboarding — driven by real logic (see AppRuntime tests).
  */
 import React, {useEffect, useRef, useState} from 'react';
+import {ErrorBoundary} from './src/app/ErrorBoundary';
 import {createTorManager} from './src/tor';
 import type {ConnectionState} from './src/connection';
 import {AppShell} from './src/app';
@@ -82,4 +83,12 @@ function App(): React.JSX.Element {
   );
 }
 
-export default App;
+function AppWithBoundary(): React.JSX.Element {
+  return (
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>
+  );
+}
+
+export default AppWithBoundary;

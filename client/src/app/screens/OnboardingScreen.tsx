@@ -9,7 +9,7 @@
  * Unlinkability is guaranteed by blind RSA (RFC 9474): the organizer signs a blinded
  * token and cannot link the signed credential to this device's pubkey.
  */
-import React, {useState} from 'react';
+import React, {useRef, useState} from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -21,6 +21,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import type {TextInput as TextInputType} from 'react-native';
 import {Enrollment} from '../../onboarding/enrollment';
 import {MockBlindRsa} from '../../onboarding/blindrsa';
 import type {Session} from '../../onboarding/enrollment';
@@ -44,7 +45,8 @@ export interface OnboardingScreenProps {
 export function OnboardingScreen({connection = 'disconnected', onEnroll}: OnboardingScreenProps): React.JSX.Element {
   const [step, setStep] = useState<Step>({kind: 'invite'});
   const [inviteCode, setInviteCode] = useState('');
-  const [responseCode, setResponseCode] = useState('');
+  const responseCodeRef = useRef('');
+  const responseInputRef = useRef<TextInputType>(null);
   const [pin, setPin] = useState('');
   const [duressPin, setDuressPin] = useState('');
   const [error, setError] = useState('');
@@ -80,6 +82,7 @@ export function OnboardingScreen({connection = 'disconnected', onEnroll}: Onboar
     if (step.kind !== 'exchange') {
       return;
     }
+    const responseCode = responseCodeRef.current;
     if (!responseCode.trim()) {
       setError('Paste the response code from your organizer.');
       return;
@@ -216,17 +219,21 @@ export function OnboardingScreen({connection = 'disconnected', onEnroll}: Onboar
 
             <Text style={[s.label, {marginTop: 24}]}>PASTE ORGANIZER'S RESPONSE</Text>
             <TextInput
+              ref={responseInputRef}
               style={[s.input, s.monoInput]}
               placeholder="stiq:cred-resp:1;…"
               placeholderTextColor="#555"
-              value={responseCode}
+              defaultValue=""
               onChangeText={t => {
-                setResponseCode(t);
+                responseCodeRef.current = t;
                 setError('');
               }}
               autoCapitalize="none"
               autoCorrect={false}
-              multiline
+              autoComplete="off"
+              spellCheck={false}
+              multiline={false}
+              numberOfLines={1}
             />
             {error ? <Text style={s.error}>{error}</Text> : null}
             <Btn label="Verify response →" onPress={handleExchangeComplete} busy={busy} />
