@@ -4,7 +4,9 @@
  * so it shows even while offline).
  */
 import React, {useState} from 'react';
-import {Pressable, SafeAreaView, StyleSheet, Text, View} from 'react-native';
+import {Image, Pressable, SafeAreaView, StyleSheet, Text, View} from 'react-native';
+// @ts-ignore — PNG asset, no type declaration needed
+import RamLogo from '../../../assets/ram.png';
 import {describeConnection, isOnline, type ConnectionState} from '../../connection';
 import type {Feed} from '../../feed/feed';
 import {arrangeFeed, feedTags, type SortMode} from '../../feed/sort';
@@ -45,6 +47,9 @@ export function MainScreen({
 
   return (
     <SafeAreaView style={styles.root}>
+      <View style={styles.header}>
+        <Image source={RamLogo} style={styles.logo} resizeMode="contain" />
+      </View>
       <View style={[styles.banner, isOnline(connection) ? styles.bannerOn : styles.bannerOff]}>
         <Text style={styles.bannerText}>{describeConnection(connection)}</Text>
       </View>
@@ -98,6 +103,8 @@ function TabButton({
 
 const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: '#0b0b0b'},
+  header: {paddingHorizontal: 14, paddingVertical: 8, flexDirection: 'row', alignItems: 'center'},
+  logo: {height: 32, width: 53},
   flex: {flex: 1},
   banner: {paddingVertical: 4, alignItems: 'center'},
   bannerOn: {backgroundColor: '#14361f'},
