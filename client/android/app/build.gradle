@@ -1,4 +1,4 @@
-﻿apply plugin: "com.android.application"
+apply plugin: "com.android.application"
 apply plugin: "org.jetbrains.kotlin.android"
 apply plugin: "com.facebook.react"
 
@@ -107,6 +107,14 @@ android {
     }
 }
 
+configurations.all {
+    resolutionStrategy {
+        force "org.jetbrains.kotlin:kotlin-stdlib:1.9.24"
+        force "org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.9.24"
+        force "org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.9.24"
+    }
+}
+
 dependencies {
     // The version of react-native is set by the React Native Gradle Plugin
     implementation("com.facebook.react:react-android")
@@ -117,12 +125,12 @@ dependencies {
         implementation jscFlavor
     }
 
-    // Bundled Tor daemon (PLAN.md §3.2, Step 4)
-    implementation("org.torproject.jni:tor-android:0.4.8.11")
+    // Bundled Tor daemon — info.guardianproject:tor-android from gpmaven (PLAN.md §3.2)
+    implementation("info.guardianproject:tor-android:0.4.8.22")
 
-    // Pluggable transports: obfs4 + Snowflake (no exec binary — socks5 proxy mode)
-    implementation("IPtProxy:IPtProxy:4.1.1")
+    // Pluggable transports: obfs4 + Snowflake via Controller API (Maven Central, no exec binary)
+    implementation("com.netzarchitekten:IPtProxy:5.5.0")
 
-    // LocalBroadcastManager (used to receive TorService bootstrap events)
-    implementation("androidx.localbroadcastmanager:local-broadcast-manager:1.1.0")
+    // LocalBroadcastManager for TorService bootstrap events
+    implementation("androidx.localbroadcastmanager:localbroadcastmanager:1.1.0")
 }

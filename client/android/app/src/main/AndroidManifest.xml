@@ -1,6 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- TorService requires FOREGROUND_SERVICE to keep the Tor daemon alive -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
 
     <application
       android:name=".MainApplication"
@@ -22,5 +24,9 @@
             <category android:name="android.intent.category.LAUNCHER" />
         </intent-filter>
       </activity>
+      <!-- TorService from tor-android: bundled Tor daemon -->
+      <service
+        android:name="org.torproject.jni.TorService"
+        android:exported="false" />
     </application>
 </manifest>
