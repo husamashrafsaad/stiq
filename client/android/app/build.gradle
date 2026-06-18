@@ -116,4 +116,13 @@ dependencies {
     } else {
         implementation jscFlavor
     }
+
+    // Bundled Tor daemon (PLAN.md §3.2, Step 4)
+    implementation("org.torproject.jni:tor-android:0.4.8.11")
+
+    // Pluggable transports: obfs4 + Snowflake (no exec binary — socks5 proxy mode)
+    implementation("IPtProxy:IPtProxy:4.1.1")
+
+    // LocalBroadcastManager (used to receive TorService bootstrap events)
+    implementation("androidx.localbroadcastmanager:local-broadcast-manager:1.1.0")
 }

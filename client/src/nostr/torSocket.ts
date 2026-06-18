@@ -1,14 +1,12 @@
 /**
  * Tor-routed relay socket (PLAN.md Step 5).
  *
- * Gated on a live Tor circuit so there is no clearnet fallback. Two modes:
+ * Requires the StiqTor native module to be linked (bundled Tor daemon). When the
+ * daemon is connected, `requireTorTransport` returns a live SOCKS5 proxy, and
+ * StiqSocket.open() tunnels the WebSocket through that proxy to the .onion relay.
  *
- *   1. StiqSocket native module present (bundled Tor daemon, future): explicit SOCKS5
- *      proxying via the native module — full control over the circuit.
- *
- *   2. StiqSocket absent (Orbot VPN mode, current): Orbot routes ALL device traffic
- *      through Tor at the OS level, so a standard WebSocket to a .onion address works
- *      without any explicit SOCKS5 config in JS.
+ * If the native StiqSocket module is absent (e.g. a plain Metro JS-only run), the
+ * socket throws so the app surfaces an offline state rather than silently bypassing Tor.
  *
  * Tests never call this; they inject a FakeRelaySocket.
  */
@@ -26,28 +24,9 @@ function getNativeSocketModule(): StiqSocketNativeModule | undefined {
   return (NativeModules as {StiqSocket?: StiqSocketNativeModule}).StiqSocket;
 }
 
-/** Wraps the standard RN WebSocket to match the RelaySocket interface (Orbot path). */
-function wrapWebSocket(url: string): RelaySocket {
-  const ws = new WebSocket(url);
-  return {
-    send: (data: string) => ws.send(data),
-    onMessage: (cb: (data: string) => void) => {
-      ws.onmessage = (e) => cb(typeof e.data === 'string' ? e.data : String(e.data));
-    },
-    onOpen: (cb: () => void) => {
-      ws.onopen = () => cb();
-    },
-    onClose: (cb: () => void) => {
-      ws.onclose = () => cb();
-    },
-    close: () => ws.close(),
-  };
-}
-
 /**
- * Build a relay socket routed through Tor. Throws if Tor is not connected.
- * Uses the StiqSocket native module when available; falls back to a standard
- * WebSocket when Orbot VPN mode is handling routing at the OS level.
+ * Build a relay socket routed through Tor. Throws if Tor is not connected or if
+ * the StiqSocket native module is not linked.
  */
 export function createTorRelaySocket(manager: TorManager, onionUrl: string): RelaySocket {
   const socks = requireTorTransport(manager); // throws when offline — Tor-only guarantee
@@ -55,9 +34,10 @@ export function createTorRelaySocket(manager: TorManager, onionUrl: string): Rel
     throw new Error(`refusing non-onion relay URL: ${onionUrl}`);
   }
   const native = getNativeSocketModule();
-  if (native) {
-    return native.open(onionUrl, socks);
+  if (!native) {
+    throw new Error(
+      'StiqSocket native module not linked — build the Android project to connect to the relay',
+    );
   }
-  // Orbot VPN mode: OS-level Tor routing — standard WebSocket reaches .onion addresses.
-  return wrapWebSocket(onionUrl);
+  return native.open(onionUrl, socks);
 }
