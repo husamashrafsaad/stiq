@@ -25,6 +25,7 @@ import {RelayClient} from './src/nostr/RelayClient';
 import {createTorRelaySocket} from './src/nostr/torSocket';
 import {RELAY_ONION_WS} from './src/config';
 import {fetchFreshBridges} from './src/tor/bridgeFetch';
+import {DEFAULT_OBFS4_BRIDGES, pickRandom} from './src/tor/bridges';
 
 function tryCreateSecureStorage(): SecureStorage | null {
   try {
@@ -86,9 +87,11 @@ function App(): React.JSX.Element {
     const manager = createTorManager({transport: 'webtunnel', bootstrapTimeoutMs: 5 * 60 * 1000});
 
     // Connect with the best available transport. WebTunnel is preferred — it hides Tor as
-    // ordinary HTTPS traffic and is obfs4-fast — but its bridges rotate and aren't bundled,
-    // so they're fetched live from the moat API. If no WebTunnel bridges can be fetched
-    // (moat blocked), fall back to obfs4 with the bundled bridge set (no network needed).
+    // ordinary HTTPS traffic — but its bridges rotate and aren't bundled, so they're fetched
+    // live from the moat API. If moat is blocked, fetchFreshBridges('obfs4') falls through
+    // to a GitHub-hosted bridge collector as a third source. If that also fails, a random
+    // 8-bridge subset of the bundled 34-bridge pool is used so each client presents a
+    // different fingerprint and dead bridges rotate out without a full app update.
     const connectBest = async (): Promise<void> => {
       let webtunnel = freshBridgesRef.current;
       if (webtunnel.length === 0) {
@@ -101,7 +104,11 @@ function App(): React.JSX.Element {
         await manager.connect({transport: 'webtunnel', bridgeLines: webtunnel});
         return;
       }
-      await manager.connect({transport: 'obfs4'});
+      // moat blocked — try fetching fresh obfs4 bridges (moat → CDN77 → GitHub collector)
+      const freshObfs4 = await fetchFreshBridges('obfs4');
+      const obfs4Bridges =
+        freshObfs4.length > 0 ? freshObfs4 : pickRandom(DEFAULT_OBFS4_BRIDGES, 8);
+      await manager.connect({transport: 'obfs4', bridgeLines: obfs4Bridges});
     };
 
     const runtime = new AppRuntime({

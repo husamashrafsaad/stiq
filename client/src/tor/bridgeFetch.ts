@@ -2,11 +2,16 @@
  * Bridge fetcher — queries the Tor Project moat/circumvention API for fresh bridge lines
  * (WebTunnel or obfs4) when the bundled bridges are absent or fail to connect.
  *
- * Tries two endpoints in order:
+ * Tries three sources in order:
  *   1. Direct HTTPS to bridges.torproject.org (works on uncensored networks)
  *   2. Domain-fronted via the CDN77 edge (same CDN front used by Snowflake) — the TCP
  *      connection goes to cdn77.com but the Host header routes the request to the Tor
  *      Project's moat service, bypassing DNS/SNI-level blocking.
+ *   3. GitHub raw bridge-collector (scriptzteam/Tor-Bridges-Collector) — a community repo
+ *      that polls the official Tor distribution hourly and commits fresh bridge lines.
+ *      raw.githubusercontent.com is a CDN-served static file, reachable on most ISPs
+ *      even when bridges.torproject.org is fully blocked. Returns a random 10-line subset
+ *      so different clients present different bridge sets.
  *
  * This is a clearnet HTTPS call made BEFORE Tor is up — it fetches bridge addresses only,
  * never touches the relay or exposes user content. This is the same bootstrap pattern Tor
@@ -17,6 +22,8 @@ import type {TransportType} from './types';
 const MOAT_PATH = '/moat/circumvention/settings';
 const MOAT_DIRECT = `https://bridges.torproject.org${MOAT_PATH}`;
 const MOAT_FRONTED = `https://1098762253.rsc.cdn77.org${MOAT_PATH}`;
+const GITHUB_OBFS4_URL =
+  'https://raw.githubusercontent.com/scriptzteam/Tor-Bridges-Collector/main/bridges-obfs4';
 
 const CONTENT_TYPE = 'application/vnd.api+json';
 
@@ -50,12 +57,39 @@ async function moatPost(
   return lines;
 }
 
+function shuffleSlice(arr: string[], n: number): string[] {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy.slice(0, Math.min(n, copy.length));
+}
+
+async function fetchGithubObfs4Bridges(timeoutMs: number): Promise<string[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(GITHUB_OBFS4_URL, {signal: controller.signal});
+    if (!resp.ok) throw new Error(`github HTTP ${resp.status}`);
+    const text = await resp.text();
+    const lines = text
+      .split('\n')
+      .map(l => l.trim())
+      .filter(l => l.startsWith('obfs4 '));
+    if (lines.length === 0) throw new Error('github: empty bridge list');
+    return shuffleSlice(lines, 10);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
- * Fetch fresh bridge lines for the given transport from the Tor Project moat API.
+ * Fetch fresh bridge lines for the given transport from the Tor Project moat API,
+ * falling back to a GitHub-hosted bridge collector when moat is blocked.
  * Defaults to WebTunnel — the preferred transport, whose bridges rotate and are not shipped
- * in the binary. Returns an empty array if both endpoints fail (caller falls back to a
- * bundled transport). Times out after 15 s per attempt so a slow network doesn't block the
- * retry cycle.
+ * in the binary. Returns an empty array if all sources fail (caller falls back to the
+ * bundled bridge set). Times out per attempt so a slow network doesn't block the retry cycle.
  */
 export async function fetchFreshBridges(
   transport: TransportType = 'webtunnel',
@@ -80,7 +114,17 @@ export async function fetchFreshBridges(
       timeout(15_000),
     ]);
   } catch {
-    // both endpoints failed
+    // both moat endpoints failed
+  }
+
+  // 3. GitHub bridge collector — only for obfs4 (WebTunnel lines in that repo use
+  //    RFC 3849 anonymised IPs and cannot be used directly)
+  if (transport === 'obfs4') {
+    try {
+      return await fetchGithubObfs4Bridges(10_000);
+    } catch {
+      // github also unreachable — caller will use bundled bridges
+    }
   }
 
   return [];

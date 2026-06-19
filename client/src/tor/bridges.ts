@@ -27,19 +27,47 @@ export const DEFAULT_TRANSPORT: TransportType = 'obfs4';
 export const DEFAULT_SOCKS_PORT = 0;
 
 /**
- * PLACEHOLDER obfs4 bridge lines. These MUST be replaced with real bridges provisioned
- * out of band (e.g. from BridgeDB or a private bridge) before shipping — bundling a tiny,
- * public, well-known set risks them being blocked. Format:
- *   obfs4 <ip:port> <fingerprint> cert=<base64> iat-mode=0
+ * Fresh obfs4 bridge lines sourced from the Tor bridge collector (scriptzteam/
+ * Tor-Bridges-Collector, June 2026). All use port 443 or 80 (highest firewall
+ * pass-through). At runtime, pickRandom() draws 8 of these per connection so each
+ * user presents a different subset — harder to enumerate, and dead bridges rotate out.
+ * Refresh from bridges-obfs4 in the collector when updating the app.
  */
 export const DEFAULT_OBFS4_BRIDGES: readonly string[] = [
-  'obfs4 51.222.13.177:80 5EDAC3B810E12B01F6FD8050D2FD3E277B289A08 cert=2uplIpLQ0q9+0qMFrK5pkaYRDOe460LL9WHBvatgkuRr/SL31wBOEupaMMJ6koRE6Ld0ew iat-mode=0',
-  'obfs4 212.83.43.74:443 39562501228A4D5E27FCA4C0C81A01EE23AE3EE4 cert=PBwr+S8JTVZo6MPdHnkTwXJPILWADLqfMGoVvhZClMq/Urndyd42BwX9YFJHZnBB3H0XCw iat-mode=1',
-  'obfs4 146.57.248.225:22 10A6CD36A537FCE513A322361547444B393989F0 cert=K1gDtDAIcUfeLqbstggjIw2rtgIKqdIhUlHp82XRqNSq/mtAjp1BIC9vHKJ2FAEpGssTPw iat-mode=0',
-  'obfs4 209.148.46.65:443 74FAD13168806246602538555B5521A0383A1875 cert=ssH+9rP8dG2NLDN2XuFw63hIO/9MNNinLmxQDpVa+7kTOa9/m+tGWT1SmSYpQ9uTBGa6Hw iat-mode=0',
-  'obfs4 212.83.43.95:443 BFE712113A72899AD685764B211FACD30FF52C31 cert=ayq0XzCwhpdysn5o0EyDUbmSOx3X/oTEbzDMvczHOdBJKlvIdHHLJGkZARtT4dcBFArPPg iat-mode=1',
-  'obfs4 37.218.245.14:38224 D9A82D2F9C2F65A18407B1D2B764F130847F8B5D cert=bjRaMrr1BRiAW8IE9U5z27fQaYgOhX1UCmOpg2pFpoMvo6ZgQMzLsaTzzQNTlm7hNcb+Sg iat-mode=0',
-  'obfs4 45.145.95.6:27015 C5B7CD6946FF10C5B3E89691A7D3F2C122D2117C cert=TD7PbUO0/0k6xYHMPW3vJxICfkMZNdkRrb63Zhl5j9dW3iRGiCx0A7mPhe5T2EDzQ35+Zw iat-mode=0',
+  'obfs4 23.129.64.94:443 21F6BA217C1A9390600D62A6DA6D4D9C9F790259 cert=id1W2fU+DRDy4I+uHZW94QkW7JhEQhW0ZsG5LkFc4804Cj8kuP6oyWZjzH33rlmhSu7JTQ iat-mode=0',
+  'obfs4 31.171.250.46:80 F512F63404FB824912C4E65E09EAAA0857922E31 cert=BtB/ImZly0PO+pBoIaTc+NsMHLqXxdiLamfj02hZzErcYk7mvorTpteYbjq7LscCkGwuBA iat-mode=0',
+  'obfs4 5.161.69.230:443 1C9149C3BBE256360BAB6A7E44CC18AF01EFEDA3 cert=q602dyj5h+SXVTXjgbwxvwkU/UWUQNKALiD1xX6LnVULg5mzBkvX/rkLW0Bx5Z2iMRm9EA iat-mode=0',
+  'obfs4 8.25.228.205:443 72B55DEF94398E24053293B635D1CC9D1EBDF33A cert=rIFUuTHmvd4QZszlhUXRqVgluvN6vg/CrJHHp5OrOQBT0rURbriWPOryHIkrSHxZgmlvAg iat-mode=0',
+  'obfs4 23.129.64.98:443 9ED6BDE66619D0CA320AFEBA52C24470CDF64A04 cert=cIZdfn9ZNqFqBQtLLi8N1p5sNh7Zmn6te8Dq730ogiaQiWgYZY9s6RFMO7oei1eU9ynlAA iat-mode=0',
+  'obfs4 35.228.161.144:80 3DAD1ED9F9925F7DF30F10DA5CAF94C9591A6B22 cert=fXOfSSMsjv/upmCwiApZjkfy59F0Fwz254l9sH25qCv2eM1rO+e0bBMemnvXgElCchYdcA iat-mode=0',
+  'obfs4 5.188.108.24:443 487E5C3BBD6FB1374C93027AFCFFE49A822AB76E cert=ZkF5U+VMv9v6v5lH1Hbqd0JZfytBLVEoJ/2PIvTK9gbmsXfT+38lPyhfC0aP5E38iP16Ow iat-mode=0',
+  'obfs4 31.171.155.9:443 4EB24590EE4731BD366E5C2446BDC1FF836FBE69 cert=CWIAYYveoSo8wHLmpyxQ4RiZbckkVyuGmzQHUV1w9LA+8ZjWotDFvJQ3nO9SqmzAhkP8FA iat-mode=0',
+  'obfs4 31.171.241.104:443 9FDB72FB538B7976598CC479EE8B971542BA623C cert=6OvqdsPvPGuyassgGtwAnCMJDA2BvCN6d4gjJ80B/xCvt4MXqzgTuNLz1AybdwKZsnY5eA iat-mode=0',
+  'obfs4 23.129.64.91:443 711E83753F1CDD3F28319CDA8833012F1275355A cert=LREbzThqRTC2GHtYLa33+cnRv/DwQT22QYb1iySrGjyh7aIUXwzEWMQSowkLrDgMFdNXeA iat-mode=0',
+  'obfs4 5.2.73.218:443 C6F2C5ACF8AD409C6BF624DD6033CD33FEE26BF5 cert=Edm5DLOJhImfzPenR47+ojiuwYctdaluL4tW+HzXhnHWg75NttWrIn7Ew/oQhRjjPvw7Ag iat-mode=0',
+  'obfs4 5.161.96.26:443 E10932B200D6B40BEE4A1657157270FC55478E52 cert=5I4q5bamAmqE+WgLOsmDqQbHEGowZFPx/k4nyP8dIE38/OylE2Ib48NE0sMkkMTW0kWAEg iat-mode=0',
+  'obfs4 45.12.139.49:443 5832EF5DB63B5EAD555F3DC11D5E9B4199CCB51E cert=g7xEAnuQKnWwemHKgSZJT5Npio+JE4j36C0KApGZnqT4TMbbpGhKVDy1R91XRVn2HKF1bg iat-mode=0',
+  'obfs4 20.213.236.250:443 4556C37DE0E85068789CBA33992CD56FCAADD306 cert=6tr6/nso3EZfuV2AG1Vn0di4z11EKVvnOORPJC5REviLpbToSkpqVeeDsuZ76UZAgD9nAA iat-mode=0',
+  'obfs4 31.171.241.229:80 B39C11CFA14F2F44B2E12621C1A42F479763BD2E cert=CVI1m7c0793YMvqercb/e68C5oYYQktmeKsZ/Xp5w6eLw8lsxaOkZMxpvz/dGiwkahYiWA iat-mode=0',
+  'obfs4 5.161.56.74:443 CF7C84294A07EEA972A999662D5C786DF96C7265 cert=IAwBU8e3yM7p8HUSabfngvSPrJoIlNxslMokzKkPYMc+IXxWIhdpIasACKEQ+4Q+wn+4dQ iat-mode=0',
+  'obfs4 38.229.1.78:80 C8CBDB2464FC9804A69531437BCF2BE31FDD2EE4 cert=Hmyfd2ev46gGY7NoVxA9ngrPF2zCZtzskRTzoWXbxNkzeVnGFPWmrTtILRyqCTjHR+s9dg iat-mode=1',
+  'obfs4 5.255.103.141:443 FC20BC796DCACF3F39413F5316F55D3DF4416FCD cert=F5JMei9agrZMB/QlIBdbY3RMZ0fioRyUOdTI7sBKucs7z73+1uh3gM4fKsYev2a48MOFLA iat-mode=0',
+  'obfs4 8.25.228.205:80 5DE71AE5C8247CF7CF4A820489EFD013670ABA5E cert=srDN7PQHMGpoz6aVruW36C6ZPi/dIZBrtc9+iu72rE5Lg6flDROWPoiPp+3eW9Aq0zqEOQ iat-mode=0',
+  'obfs4 24.211.116.166:443 1BACA82C3AC9752B01E149FD6E125DCB230F9B18 cert=NpDBe/K3F/r0Gh8zSH759+5E4XQ02PZ9BVWi+xmiyH7HSFmxsZ1ZYTyNzDQsm3AgWbRGRA iat-mode=0',
+  'obfs4 14.201.215.82:443 7AE3A45F5A83B9AB91D5CF9B531104C6A3412611 cert=ztCfqQg1TKtEw96tdfr1ksniXtQV3r5JXNhyyAllS6wa/FDBl5zX+JMA7k/c1ZcuJjexKQ iat-mode=0',
+  'obfs4 23.95.120.222:80 83F701FCF1454C248808D509F050F46B859AF615 cert=REQQPHuIfbiI13qDTDZJUY5QIJEEvDo2EhVuGYb4UNshy9P4jvlWPSXMnNWr57JKOl8YLA iat-mode=0',
+  'obfs4 20.166.4.180:443 DE1B243F60524193CFEBC3B8FE6371DB849D3C95 cert=Akfq7/iWna9OVABEgIvsgc6pnWdv84JaCHKaYGvjHszMdeiDgoc98nwTFTU6uPTC6qdYLQ iat-mode=0',
+  'obfs4 38.229.33.83:80 0BAC39417268B96B9F514E7F63FA6FBA1A788955 cert=VwEFpk9F/UN9JED7XpG1XOjm/O8ZCXK80oPecgWnNDZDv5pdkhq1OpbAH0wNqOT6H6BmRQ iat-mode=1',
+  'obfs4 5.249.146.133:443 B96859D7A6DDE2F3E84BD27CAF6A2D127F4938DF cert=0Q8/DepkkPz0uy1U9oK1PvuHCmOBaYEl+WsOk5g/5+cT6M+aSsOrlOSugafGh5Yu0hzhaw iat-mode=0',
+  'obfs4 45.14.112.56:80 0025551A19519A03E890D145F0A538481ED94192 cert=9hRY97T1Kx0RuE9aKjVKcOLn6QIjroBwgz35Im69HZnzkf3sARqHMf4zagmBWt7x3IVbFA iat-mode=0',
+  'obfs4 23.129.64.95:443 069ACAC5ACA9B1575293B7840212875A70895366 cert=xRKDw2Ac6a1ngucPlIT3fszgeoBu1qzghe1G1bUAhFf3YBxK2Kfu5yc0sUX9Wc5YI6JUVw iat-mode=0',
+  'obfs4 23.153.248.71:443 A21312A02C060D616877874B05F931A8EE5D8542 cert=Q2ffDjyHzdhBqKbCl9S6zY2mPepetLiinAK7mqdewLMZ/ZbufgJHhyizR586Y1jgPt8YJA iat-mode=0',
+  'obfs4 38.186.106.55:443 A179CA6D23B2846DD287EF77D03A8698D5347409 cert=tpQGupPEp5Srscium13u174pzLrAuOLEKSOIUEsbwSvNiWHw8MuaBaRJwzV5W1yIaU9ZQA iat-mode=2',
+  'obfs4 23.129.64.90:443 0DBE48B7218883A05E57237E756B622C1BCC1F7F cert=V33cEVShHItMHiT3a6AEGvYey7Jg7nc412XHzfdRX3j8lBUN94n2oFGSZ9hmM3r0jocTIA iat-mode=0',
+  'obfs4 32.215.212.214:80 929DF026F1A9EE4149A649875F98A28B2D8115C3 cert=juxhRKvWW5KyT7wUAKZtCJFwcwwzQd8ERJNIWdBTgqVN/UpyXKMjJl5XXmaSaCgavaOvQg iat-mode=0',
+  'obfs4 5.188.191.199:443 63A795C1B046C6DB85D8E4C09089AB2E39E26AB8 cert=6WblEDb7kwAhfzW3XLc9flbeWUGP1/vbVh9v3efiuZc0MiZf2zMfdFKPSEMnss+cKY8cJw iat-mode=0',
+  'obfs4 31.25.239.133:443 AB1F924F90723494D7BFBEEB16B171F1436DD6F3 cert=ev13D685CfUEQXrhpxGqxYDV9u36UAKbRidWEls5G5jAhffVpDGQ4BmBpO2IGDfTxrYzXQ iat-mode=0',
+  'obfs4 5.78.75.182:443 2C56F1C0B9022EFDE1EBEED61A8F97233004F42F cert=wd6cKO7/b5HSU4y1shwRwPiXZvhzbIYqOwFYxFuc4BbX1RoC92ctpAgf9UfqXNs4am+rGg iat-mode=0',
 ];
 
 /**
@@ -78,6 +106,20 @@ export const DEFAULT_SNOWFLAKE_BRIDGES: readonly string[] = [
  *   webtunnel <ip>:443 <FINGERPRINT> url=https://<domain>/<path> ver=0.0.2
  */
 export const DEFAULT_WEBTUNNEL_BRIDGES: readonly string[] = [];
+
+/**
+ * Fisher-Yates shuffle returning a random n-element subset of arr.
+ * Pass the full bridge list; Tor receives a random 8-bridge subset per connect
+ * so each user looks different and dead bridges rotate out naturally.
+ */
+export function pickRandom<T>(arr: readonly T[], n: number): T[] {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy.slice(0, Math.min(n, copy.length));
+}
 
 /** The default bridge lines for a transport. */
 export function defaultBridgeLines(transport: TransportType): string[] {
