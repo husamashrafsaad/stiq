@@ -20,6 +20,7 @@ class MainApplication : Application(), ReactApplication {
             PackageList(this).packages.apply {
               add(StiqTorPackage())
               add(StiqSocketPackage())
+              add(StiqKeystorePackage())
             }
 
         override fun getJSMainModuleName(): String = "index"
