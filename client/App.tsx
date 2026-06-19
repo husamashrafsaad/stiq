@@ -24,6 +24,7 @@ import type {SecureStorage} from './src/keys/keystore';
 import {RelayClient} from './src/nostr/RelayClient';
 import {createTorRelaySocket} from './src/nostr/torSocket';
 import {RELAY_ONION_WS} from './src/config';
+import {fetchFreshBridges} from './src/tor/bridgeFetch';
 
 function tryCreateSecureStorage(): SecureStorage | null {
   try {
@@ -59,6 +60,8 @@ function App(): React.JSX.Element {
   const [snapshot, setSnapshot] = useState<AppSnapshot>(INITIAL);
   const [incomingResponseCode, setIncomingResponseCode] = useState<string | null>(null);
   const runtimeRef = useRef<AppRuntime | null>(null);
+  // Bridges fetched at runtime from the moat API; empty = use bundled bridges.
+  const freshBridgesRef = useRef<string[]>([]);
 
   // Deep-link handler: organizer sends stiq://cred-resp?data=<b64> as a QR code.
   // Scanning it with the phone camera launches the app and fires this handler.
@@ -112,10 +115,22 @@ function App(): React.JSX.Element {
       if (state === 'offline' || state === 'disconnected') {
         relay?.close();
         relay = null;
-        // Auto-retry: stop cleanly first, then reconnect after a pause.
+        // Auto-retry: stop cleanly, fetch fresh bridges from the moat API if the
+        // bundled ones keep failing, then reconnect with the best available bridges.
         if (state === 'offline') {
           setTimeout(() => {
-            void manager.disconnect().then(() => manager.connect());
+            void (async () => {
+              const fresh = await fetchFreshBridges();
+              if (fresh.length > 0) {
+                freshBridgesRef.current = fresh;
+              }
+              await manager.disconnect();
+              void manager.connect(
+                freshBridgesRef.current.length > 0
+                  ? freshBridgesRef.current
+                  : undefined,
+              );
+            })();
           }, 30_000);
         }
       }

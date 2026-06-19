@@ -73,12 +73,18 @@ export class TorManager {
   /**
    * Start Tor and resolve once a terminal state is reached: `connected` on success,
    * `offline` on any error or bootstrap timeout. Never resolves to a clearnet path.
+   * Pass `bridgeLineOverrides` to use fresh bridges fetched at runtime instead of the
+   * ones baked into `options` at construction time.
    */
-  async connect(): Promise<ConnectionState> {
+  async connect(bridgeLineOverrides?: string[]): Promise<ConnectionState> {
     if (this.state === 'connected') {
       return this.state;
     }
-    const config = buildStartConfig(this.options);
+    const config = buildStartConfig(
+      bridgeLineOverrides && bridgeLineOverrides.length > 0
+        ? {...this.options, bridgeLines: bridgeLineOverrides}
+        : this.options,
+    );
 
     return new Promise<ConnectionState>(resolve => {
       let settled = false;
