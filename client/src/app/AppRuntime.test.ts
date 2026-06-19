@@ -12,7 +12,7 @@ const identityHash = async (d: Uint8Array) => d;
 const community = {relayUrl: `ws://${'a'.repeat(56)}.onion`, issuerPublicKey: 'aXNz'};
 
 async function makeSession(): Promise<Session> {
-  const {enrollment} = await Enrollment.begin(community, new MockBlindRsa());
+  const {enrollment} = await Enrollment.begin(community, new MockBlindRsa(), 'STIQ-TEST-0001');
   const result = await enrollment.complete('stiq:cred-resp:1;AQIDBA==');
   if (!result.ok) {
     throw new Error('enrollment failed in setup');
@@ -39,8 +39,13 @@ describe('AppRuntime lifecycle', () => {
     await runtime.init();
     expect(resolveScreen(runtime.getSnapshot())).toBe('onboarding');
 
-    // Finish onboarding (key on-device + credential) and set PINs.
+    // Finish onboarding: stores key + credential; waits for user to connect.
     await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    expect(runtime.getSnapshot().pendingApproval).toBe(true);
+    expect(resolveScreen(runtime.getSnapshot())).toBe('pending');
+
+    // User taps "Connect" → binding event published → enrolled.
+    await runtime.publishBinding();
     expect(runtime.getSnapshot().enrolled).toBe(true);
     expect(resolveScreen(runtime.getSnapshot())).toBe('lock');
 
@@ -80,6 +85,7 @@ describe('AppRuntime lifecycle', () => {
     });
     const session = await makeSession();
     await runtime.completeEnrollment(session, '1234', '9999');
+    await runtime.publishBinding();
     await runtime.submitPin('1234');
 
     // Someone seals a DM to our pubkey; it lands in our cache.
@@ -105,6 +111,7 @@ describe('AppRuntime lifecycle', () => {
     runtime.subscribe(s => seen.push(s.enrolled));
     await runtime.init();
     await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.publishBinding();
     expect(seen).toContain(true);
     runtime.dispose();
   });

@@ -12,16 +12,16 @@ const community: Community = {
 
 describe('Enrollment (two-way blind credential)', () => {
   it('generates the key on-device and a blinded request that hides the token', async () => {
-    const {requestQr} = await Enrollment.begin(community, new MockBlindRsa());
-    expect(requestQr.startsWith('stiq:cred-req:1;')).toBe(true);
+    const {requestQr} = await Enrollment.begin(community, new MockBlindRsa(), 'STIQ-TEST-0001');
+    expect(requestQr.startsWith('stiq:cred-req:1;STIQ-TEST-0001;')).toBe(true);
     // The request carries the blinded message, not a raw 32-byte token.
-    const blinded = base64ToBytes(requestQr.slice('stiq:cred-req:1;'.length));
+    const blinded = base64ToBytes(requestQr.slice('stiq:cred-req:1;STIQ-TEST-0001;'.length));
     expect(blinded.length).not.toBe(32);
   });
 
   it('completes into a session with a signed kind-9011 binding event', async () => {
     const blindRsa = new MockBlindRsa();
-    const {enrollment} = await Enrollment.begin(community, blindRsa);
+    const {enrollment} = await Enrollment.begin(community, blindRsa, 'STIQ-TEST-0001');
 
     // Organizer side (mock): blind-sign and return the response QR.
     const response = encodeIssuanceResponse(new Uint8Array([1, 2, 3, 4]));
@@ -50,7 +50,7 @@ describe('Enrollment (two-way blind credential)', () => {
   });
 
   it('rejects a malformed response code', async () => {
-    const {enrollment} = await Enrollment.begin(community, new MockBlindRsa());
+    const {enrollment} = await Enrollment.begin(community, new MockBlindRsa(), 'STIQ-TEST-0001');
     expect((await enrollment.complete('not-a-response')).ok).toBe(false);
   });
 });

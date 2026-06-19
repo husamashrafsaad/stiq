@@ -20,6 +20,18 @@ export const TOKEN_BYTES = 32;
 const REQ_PREFIX = 'stiq:cred-req:1;';
 const RESP_PREFIX = 'stiq:cred-resp:1;';
 
+/**
+ * Quantize to the nearest 6-hour block then randomly subtract 0 or 1 block.
+ * This means the binding event timestamp can only be one of four values per day,
+ * making sub-hour timing correlation impossible even for an organizer who logged
+ * the exact moment they blind-signed.
+ */
+function jitteredTimestamp(): number {
+  const BLOCK = 6 * 3600;
+  const base = Math.floor(Math.floor(Date.now() / 1000) / BLOCK) * BLOCK;
+  return base - (Math.random() < 0.5 ? BLOCK : 0);
+}
+
 export interface Credential {
   token: Uint8Array;
   signature: Uint8Array;
@@ -56,17 +68,20 @@ export class Enrollment {
     private readonly state: unknown,
   ) {}
 
-  /** Start enrollment: generate the on-device key and the blinded membership request. */
+  /** Start enrollment: generate the on-device key and the blinded membership request.
+   *  inviteCode is the STIQ-XXXX-XXXX code the organizer issued — it is embedded in
+   *  the request and validated (and spent) by the organizer before blind-signing. */
   static async begin(
     community: Community,
     blindRsa: BlindRsaClient,
+    inviteCode: string,
   ): Promise<{enrollment: Enrollment; requestQr: string}> {
     const secretKey = generateSecretKey();
     const pubkey = getPublicKey(secretKey);
     const token = randomBytes(TOKEN_BYTES);
     const {prepared, blinded, state} = await blindRsa.blind(community.issuerPublicKey, token);
     const enrollment = new Enrollment(community, blindRsa, secretKey, pubkey, prepared, state);
-    return {enrollment, requestQr: REQ_PREFIX + bytesToBase64(blinded)};
+    return {enrollment, requestQr: REQ_PREFIX + inviteCode + ';' + bytesToBase64(blinded)};
   }
 
   /** Finish with the organizer's response QR: unblind, then build the binding event. */
@@ -88,7 +103,7 @@ export class Enrollment {
     const bindingEvent = finalizeEvent(
       {
         kind: KIND_MEMBERSHIP_BINDING,
-        created_at: Math.floor(Date.now() / 1000),
+        created_at: jitteredTimestamp(),
         tags: [
           ['stiq_token', bytesToBase64(credential.token)],
           ['stiq_sig', bytesToBase64(credential.signature)],

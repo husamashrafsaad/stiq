@@ -2,6 +2,7 @@
  * Stiq Organizer Server — local web interface for community management.
  *
  * Handles:
+ *   - Generating single-use invite codes (STIQ-XXXX-XXXX) that gate enrollment
  *   - Displaying the community code (QR + text) that members scan to join
  *   - Blind-signing member enrollment requests (step 2 of the 4-step flow)
  *   - Managing the moderator npub list (stored in moderators.json)
@@ -29,6 +30,7 @@ const RELAY_ONION = 'ws://3uuljqeievngydytuwjxviz4wjf3pjajqpxjv722pnjtbym5jq7iay
 const PEM_PATH = join(__dirname, 'issuer_private.pem');
 const PUB_PATH = join(__dirname, 'issuer_public.b64');
 const MODS_PATH = join(__dirname, 'moderators.json');
+const INVITES_PATH = join(__dirname, 'invites.json');
 
 // ── Load issuer key pair ───────────────────────────────────────────────────────
 
@@ -61,7 +63,40 @@ function saveMods(list) {
   writeFileSync(MODS_PATH, JSON.stringify(list, null, 2) + '\n');
 }
 
+// ── Invite codes ──────────────────────────────────────────────────────────────
+// Each invite is a single-use STIQ-XXXX-XXXX code. The organizer generates one
+// per intended member. The member embeds it in their enrollment request; the
+// organizer validates and marks it spent before blind-signing. A request without
+// a valid, unspent invite is rejected — the blind-sign never happens.
+
+const INVITE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // base32-ish, no O/I/0/1
+
+function generateInviteCode() {
+  const rand = (n) => Array.from({length: n}, () => INVITE_CHARS[Math.floor(Math.random() * INVITE_CHARS.length)]).join('');
+  return `STIQ-${rand(4)}-${rand(4)}`;
+}
+
+function loadInvites() {
+  if (!existsSync(INVITES_PATH)) return {};
+  try { return JSON.parse(readFileSync(INVITES_PATH, 'utf8')); } catch { return {}; }
+}
+function saveInvites(invites) {
+  writeFileSync(INVITES_PATH, JSON.stringify(invites, null, 2) + '\n');
+}
+
+function validateAndSpendInvite(code) {
+  const invites = loadInvites();
+  const entry = invites[code];
+  if (!entry) return {ok: false, error: 'invalid invite code'};
+  if (entry.used) return {ok: false, error: 'invite code already used'};
+  entry.used = true;
+  entry.usedAt = new Date().toISOString();
+  saveInvites(invites);
+  return {ok: true};
+}
+
 // ── Blind-sign ────────────────────────────────────────────────────────────────
+// Request format: stiq:cred-req:1;<INVITE-CODE>;<blinded-base64>
 
 const REQ_PREFIX = 'stiq:cred-req:1;';
 const RESP_PREFIX = 'stiq:cred-resp:1;';
@@ -69,7 +104,16 @@ const RESP_PREFIX = 'stiq:cred-resp:1;';
 async function blindSign(requestCode) {
   const trimmed = requestCode.trim();
   if (!trimmed.startsWith(REQ_PREFIX)) throw new Error('Not a stiq enrollment request code.');
-  const blindedMsg = Buffer.from(trimmed.slice(REQ_PREFIX.length), 'base64');
+  const body = trimmed.slice(REQ_PREFIX.length);
+  const semicolon = body.indexOf(';');
+  if (semicolon === -1) throw new Error('Request code missing invite code — update the app.');
+  const inviteCode = body.slice(0, semicolon);
+  const blindedB64 = body.slice(semicolon + 1);
+
+  const check = validateAndSpendInvite(inviteCode);
+  if (!check.ok) throw new Error(check.error);
+
+  const blindedMsg = Buffer.from(blindedB64, 'base64');
   const blindSig = await suite.blindSign(privateKey, blindedMsg);
   return RESP_PREFIX + Buffer.from(blindSig).toString('base64');
 }
@@ -95,6 +139,29 @@ const server = createServer(async (req, res) => {
 
   if (req.method === 'GET' && url.pathname === '/api/community-code') {
     json(res, {communityCode, relayOnion: RELAY_ONION, issuerPubKey: issuerPubKeyB64});
+    return;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/invite') {
+    const code = generateInviteCode();
+    const invites = loadInvites();
+    invites[code] = {used: false, createdAt: new Date().toISOString()};
+    saveInvites(invites);
+    json(res, {code});
+    return;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/invites') {
+    json(res, {invites: loadInvites()});
+    return;
+  }
+
+  if (req.method === 'DELETE' && url.pathname.startsWith('/api/invite/')) {
+    const code = decodeURIComponent(url.pathname.slice('/api/invite/'.length));
+    const invites = loadInvites();
+    delete invites[code];
+    saveInvites(invites);
+    json(res, {invites});
     return;
   }
 
@@ -227,6 +294,15 @@ const HTML = `<!DOCTYPE html>
   .badge { display: inline-block; background: var(--surface); border: 1px solid var(--border); border-radius: 20px; padding: 2px 10px; font-size: 11px; color: var(--muted); margin-left: 8px; }
   .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid #fff3; border-top-color: #fff; border-radius: 50%; animation: spin .7s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* Invite table */
+  .invite-table { width: 100%; border-collapse: collapse; margin-top: 16px; font-size: 13px; }
+  .invite-table th { text-align: left; color: var(--muted); font-weight: 600; padding: 6px 10px; border-bottom: 1px solid var(--border); }
+  .invite-table td { padding: 10px; border-bottom: 1px solid #1a1a1a; font-family: var(--mono); }
+  .invite-table tr:hover td { background: #131313; }
+  .status-unused { color: #4caf80; }
+  .status-used { color: var(--muted); text-decoration: line-through; }
+  .big-code { font-size: 22px; font-weight: 700; letter-spacing: 3px; color: #e8f54e; font-family: var(--mono); padding: 20px; background: #0f1a00; border: 1px solid #3a5a00; border-radius: 10px; text-align: center; margin-top: 16px; position: relative; }
 </style>
 </head>
 <body>
@@ -237,17 +313,52 @@ const HTML = `<!DOCTYPE html>
 </header>
 
 <nav>
-  <button class="active" onclick="tab('community')">Community Code</button>
+  <button class="active" onclick="tab('invites')">Invites</button>
+  <button onclick="tab('community')">Community Code</button>
   <button onclick="tab('sign')">Sign Member</button>
   <button onclick="tab('mods')">Moderators</button>
 </nav>
 
 <main>
 
+<!-- ── INVITES ───────────────────────────────────────────────────────────── -->
+<section id="tab-invites" class="active">
+  <h2>Member Invites <span class="badge" id="invite-count">0</span></h2>
+  <p class="sub">Generate a unique one-time code for each person you want to invite. They must enter it in the app before starting enrollment. Once used, it cannot be reused.</p>
+
+  <div class="row" style="margin-top:0">
+    <button class="btn" onclick="generateInvite()">+ Generate invite code</button>
+  </div>
+
+  <div id="new-invite-box" style="display:none">
+    <div class="big-code" id="new-invite-code">
+      <button class="copy-btn" onclick="copyNewInvite()">Copy</button>
+      <span id="new-invite-text"></span>
+    </div>
+    <div class="alert alert-ok" style="margin-top:12px">Share this code with one person only. It expires after a single use.</div>
+  </div>
+
+  <div id="invite-error" class="alert alert-err" style="margin-top:12px; display:none"></div>
+
+  <table class="invite-table" id="invite-table" style="margin-top:24px">
+    <thead>
+      <tr>
+        <th>Code</th>
+        <th>Status</th>
+        <th>Created</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody id="invite-tbody">
+      <tr><td colspan="4" style="color:var(--muted); padding:20px 10px">No invites yet.</td></tr>
+    </tbody>
+  </table>
+</section>
+
 <!-- ── COMMUNITY CODE ────────────────────────────────────────────────────── -->
-<section id="tab-community" class="active">
+<section id="tab-community">
   <h2>Community Code</h2>
-  <p class="sub">Share this with members who want to join. It contains the relay address and your issuer public key — no secrets.</p>
+  <p class="sub">Share this with members who want to join. It contains the relay address and your issuer public key — no secrets. Members also need a personal invite code (see Invites tab).</p>
 
   <label>Community code (share with new members)</label>
   <div class="code-box" id="community-code-box">
@@ -271,11 +382,11 @@ const HTML = `<!DOCTYPE html>
 <!-- ── SIGN MEMBER ───────────────────────────────────────────────────────── -->
 <section id="tab-sign">
   <h2>Sign Member Enrollment</h2>
-  <p class="sub">A new member generates a request code in step 2 of the app's onboarding flow. Paste it here, sign it, and send the response code back to them.</p>
+  <p class="sub">A new member generates a request code in the app's onboarding flow. Paste it here, sign it, and send the response code back to them. The invite code embedded in the request is validated and marked spent automatically.</p>
 
-  <div class="step-tag">STEP 1 — from member</div>
+  <div class="step-tag">from member</div>
   <label>Member's request code</label>
-  <textarea id="req-input" rows="4" placeholder="stiq:cred-req:1;…" spellcheck="false"></textarea>
+  <textarea id="req-input" rows="4" placeholder="stiq:cred-req:1;STIQ-XXXX-XXXX;…" spellcheck="false"></textarea>
 
   <div class="row">
     <button class="btn" id="sign-btn" onclick="doSign()">Sign →</button>
@@ -283,7 +394,7 @@ const HTML = `<!DOCTYPE html>
   </div>
 
   <div id="sign-result" style="margin-top:20px; display:none">
-    <div class="step-tag">STEP 2 — send to member</div>
+    <div class="step-tag">send to member</div>
     <label>Response code (give this back to the member)</label>
     <div class="code-box" style="position:relative">
       <span id="resp-output"></span>
@@ -293,7 +404,7 @@ const HTML = `<!DOCTYPE html>
       <button class="btn btn-ghost btn-sm" onclick="copyResp()">📋 Copy response code</button>
     </div>
     <div class="alert alert-ok" style="margin-top:16px">
-      ✓ Signed. Send this code to the member — they paste it into step 3 of the onboarding screen.
+      ✓ Signed. The invite code has been marked as used. Send the response code to the member — they paste it into the final onboarding step.
       The member's identity remains unknown to you; you only signed a blinded token.
     </div>
   </div>
@@ -333,13 +444,70 @@ const HTML = `<!DOCTYPE html>
 let mods = [];
 let communityCode = '';
 let respText = '';
+let newInviteCode = '';
+let invites = {};
 
 // ── Tab routing ────────────────────────────────────────────────────────────
 function tab(name) {
-  document.querySelectorAll('nav button').forEach((b,i) => b.classList.remove('active'));
-  document.querySelectorAll('nav button')[['community','sign','mods'].indexOf(name)].classList.add('active');
+  document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('nav button')[['invites','community','sign','mods'].indexOf(name)].classList.add('active');
   document.querySelectorAll('section').forEach(s => s.classList.remove('active'));
   document.getElementById('tab-' + name).classList.add('active');
+  if (name === 'invites') loadInviteList();
+}
+
+// ── Invites ────────────────────────────────────────────────────────────────
+async function generateInvite() {
+  const errEl = document.getElementById('invite-error');
+  errEl.style.display = 'none';
+  try {
+    const r = await fetch('/api/invite', {method: 'POST'});
+    const d = await r.json();
+    if (d.error) throw new Error(d.error);
+    newInviteCode = d.code;
+    document.getElementById('new-invite-text').textContent = d.code;
+    document.getElementById('new-invite-box').style.display = 'block';
+    loadInviteList();
+  } catch(e) {
+    errEl.textContent = '✗ ' + e.message;
+    errEl.style.display = 'block';
+  }
+}
+
+function copyNewInvite() { navigator.clipboard.writeText(newInviteCode); }
+
+async function loadInviteList() {
+  const r = await fetch('/api/invites');
+  const d = await r.json();
+  invites = d.invites;
+  renderInvites();
+}
+
+function renderInvites() {
+  const tbody = document.getElementById('invite-tbody');
+  const count = document.getElementById('invite-count');
+  const entries = Object.entries(invites).sort((a,b) => b[1].createdAt.localeCompare(a[1].createdAt));
+  count.textContent = entries.length;
+  if (entries.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="4" style="color:var(--muted); padding:20px 10px">No invites yet.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = entries.map(([code, info]) => {
+    const date = new Date(info.createdAt).toLocaleDateString();
+    const statusClass = info.used ? 'status-used' : 'status-unused';
+    const statusText = info.used ? 'Used' : 'Active';
+    return \`<tr>
+      <td class="\${statusClass}">\${code}</td>
+      <td class="\${statusClass}">\${statusText}</td>
+      <td style="color:var(--muted)">\${date}</td>
+      <td><button class="btn btn-danger btn-sm" onclick="revokeInvite('\${code}')">Revoke</button></td>
+    </tr>\`;
+  }).join('');
+}
+
+async function revokeInvite(code) {
+  await fetch('/api/invite/' + encodeURIComponent(code), {method: 'DELETE'});
+  loadInviteList();
 }
 
 // ── Community code ─────────────────────────────────────────────────────────
@@ -371,6 +539,7 @@ async function doSign() {
     respText = d.responseCode;
     document.getElementById('resp-output').textContent = respText;
     resultEl.style.display = 'block';
+    loadInviteList();
   } catch(e) {
     errEl.textContent = '✗ ' + e.message;
     errEl.style.display = 'block';
@@ -451,6 +620,7 @@ function copyTs() {
 // ── Init ───────────────────────────────────────────────────────────────────
 loadCommunityCode();
 loadMods();
+loadInviteList();
 </script>
 </body>
 </html>`;
