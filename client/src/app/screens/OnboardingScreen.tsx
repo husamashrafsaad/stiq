@@ -64,6 +64,7 @@ export function OnboardingScreen({connection = 'disconnected', onEnroll}: Onboar
       const {enrollment, requestQr: requestCode} = await Enrollment.begin(COMMUNITY, blindRsa);
       setStep({kind: 'exchange', enrollment, requestCode});
     } catch (e) {
+      console.error('[Enrollment.begin]', e instanceof Error ? e.message : String(e));
       setError('Failed to start enrollment. Try again.');
     } finally {
       setBusy(false);

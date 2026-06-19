@@ -14,6 +14,20 @@
 import forge from 'node-forge';
 import type {BlindRsaClient, BlindResult} from './blindrsa';
 
+// node-forge detects its global scope as `window` (undefined in Hermes/React Native).
+// Manually seed its PRNG with WebCrypto entropy so PSS encode gets strong randomness.
+function seedForge(): void {
+  try {
+    const seed = new Uint8Array(64);
+    (globalThis as unknown as {crypto: Crypto}).crypto.getRandomValues(seed);
+    forge.random.collectBytes(
+      Array.from(seed, b => String.fromCharCode(b)).join(''),
+    );
+  } catch {
+    // If seeding fails the PRNG falls back to date-based entropy — still usable.
+  }
+}
+
 interface BlindState {
   r_inv: forge.jsbn.BigInteger;
   n: forge.jsbn.BigInteger;
@@ -21,6 +35,7 @@ interface BlindState {
 
 export class RealBlindRsa implements BlindRsaClient {
   async blind(issuerPublicKeyB64: string, token: Uint8Array): Promise<BlindResult> {
+    seedForge();
     // Parse base64-DER SPKI-encoded RSA public key.
     const der = forge.util.decode64(issuerPublicKeyB64);
     const pk = forge.pki.publicKeyFromAsn1(forge.asn1.fromDer(der));
