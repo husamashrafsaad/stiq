@@ -1,0 +1,14 @@
+{
+  "name": "stiq-issuer",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "description": "Stiq community organizer tools",
+  "scripts": {
+    "organizer": "node organizer-server.mjs",
+    "sign": "node issuer.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
