@@ -12,6 +12,7 @@
  * the app resolves to onboarding — driven by real logic (see AppRuntime tests).
  */
 import React, {useEffect, useRef, useState} from 'react';
+import {PermissionsAndroid, Platform} from 'react-native';
 import {ErrorBoundary} from './src/app/ErrorBoundary';
 import {createTorManager} from './src/tor';
 import type {ConnectionState} from './src/connection';
@@ -20,12 +21,27 @@ import {AppRuntime, type AppSnapshot} from './src/app/AppRuntime';
 import {InMemoryEventStore} from './src/nostr/store';
 import {createSecureStorage} from './src/keys';
 import type {SecureStorage} from './src/keys/keystore';
+import {RelayClient} from './src/nostr/RelayClient';
+import {createTorRelaySocket} from './src/nostr/torSocket';
+import {RELAY_ONION_WS} from './src/config';
 
 function tryCreateSecureStorage(): SecureStorage | null {
   try {
     return createSecureStorage();
   } catch {
     return null; // native keystore not present on this build
+  }
+}
+
+async function requestNotificationPermission(): Promise<void> {
+  // POST_NOTIFICATIONS is required on Android 13+ for TorService to show its
+  // foreground notification. Without it the service may be killed by the OS.
+  if (
+    Platform.OS === 'android' &&
+    typeof Platform.Version === 'number' &&
+    Platform.Version >= 33
+  ) {
+    await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
   }
 }
 
@@ -42,19 +58,54 @@ function App(): React.JSX.Element {
   const runtimeRef = useRef<AppRuntime | null>(null);
 
   useEffect(() => {
+    const store = new InMemoryEventStore();
+    let relay: RelayClient | null = null;
+
     const manager = createTorManager();
-    const unsubscribeTor = manager.onChange(setConnection);
-    void manager.connect();
 
     const runtime = new AppRuntime({
       secureStorage: tryCreateSecureStorage(),
-      store: new InMemoryEventStore(),
+      store,
+      // Lazy publish: delegates to the relay once it's connected.
+      publish: event =>
+        relay
+          ? relay.publish(event)
+          : Promise.resolve({accepted: false, message: 'relay not connected'}),
     });
     runtimeRef.current = runtime;
+
+    const unsubscribeTor = manager.onChange(state => {
+      setConnection(state);
+
+      // Step 5: when Tor finishes bootstrapping, open the relay WebSocket through it.
+      if (state === 'connected' && relay === null) {
+        try {
+          const socket = createTorRelaySocket(manager, RELAY_ONION_WS);
+          relay = new RelayClient(socket, store);
+          relay.onEvent(() => runtime.notifyStoreChanged());
+        } catch {
+          // Native module not linked (non-Android build) — stays in offline state.
+        }
+      }
+
+      if (state === 'offline' || state === 'disconnected') {
+        relay?.close();
+        relay = null;
+      }
+    });
+
+    const start = async () => {
+      await requestNotificationPermission();
+      void manager.connect();
+    };
+    void start();
+
     const unsubscribeRuntime = runtime.subscribe(setSnapshot);
     void runtime.init();
 
     return () => {
+      relay?.close();
+      relay = null;
       unsubscribeTor();
       void manager.disconnect();
       unsubscribeRuntime();

@@ -1,24 +1,29 @@
 /**
  * Tor-routed relay socket (PLAN.md Step 5).
  *
- * Requires the StiqTor native module to be linked (bundled Tor daemon). When the
- * daemon is connected, `requireTorTransport` returns a live SOCKS5 proxy, and
- * StiqSocket.open() tunnels the WebSocket through that proxy to the .onion relay.
+ * Wraps StiqSocketModule (native OkHttp WebSocket through Tor SOCKS5) in the RelaySocket
+ * interface expected by RelayClient. The native module is event-based; this shim bridges
+ * those events into the callback API RelayClient uses.
  *
- * If the native StiqSocket module is absent (e.g. a plain Metro JS-only run), the
- * socket throws so the app surfaces an offline state rather than silently bypassing Tor.
- *
- * Tests never call this; they inject a FakeRelaySocket.
+ * If the native StiqSocket module is absent, throws — so the app surfaces an offline state
+ * rather than silently bypassing Tor. Tests inject FakeRelaySocket instead.
  */
-import {NativeModules} from 'react-native';
+import {NativeEventEmitter, NativeModules, type NativeModule} from 'react-native';
 import {requireTorTransport, type TorManager} from '../tor';
 import {isOnionWsUrl} from '../util/onion';
 import type {RelaySocket} from './socket';
-import type {SocksProxy} from '../tor/types';
 
 interface StiqSocketNativeModule {
-  open(url: string, socks: SocksProxy): RelaySocket;
+  connect(url: string, socksHost: string, socksPort: number): Promise<void>;
+  send(message: string): Promise<void>;
+  close(): Promise<void>;
 }
+
+type SocketEvent =
+  | {type: 'open'}
+  | {type: 'message'; data: string}
+  | {type: 'error'; data: string}
+  | {type: 'close'};
 
 function getNativeSocketModule(): StiqSocketNativeModule | undefined {
   return (NativeModules as {StiqSocket?: StiqSocketNativeModule}).StiqSocket;
@@ -39,5 +44,47 @@ export function createTorRelaySocket(manager: TorManager, onionUrl: string): Rel
       'StiqSocket native module not linked — build the Android project to connect to the relay',
     );
   }
-  return native.open(onionUrl, socks);
+
+  const emitter = new NativeEventEmitter(native as unknown as NativeModule);
+  let onMessageCb: ((data: string) => void) | undefined;
+  let onOpenCb: (() => void) | undefined;
+  let onCloseCb: (() => void) | undefined;
+
+  const sub = emitter.addListener('StiqSocket', (event: SocketEvent) => {
+    switch (event.type) {
+      case 'open':
+        onOpenCb?.();
+        break;
+      case 'message':
+        onMessageCb?.(event.data);
+        break;
+      case 'close':
+        onCloseCb?.();
+        break;
+    }
+  });
+
+  // Start connection — RelayClient's onOpen callback fires when the socket opens.
+  void native.connect(onionUrl, socks.host, socks.port).catch(() => {
+    sub.remove();
+  });
+
+  return {
+    send(data: string): void {
+      void native.send(data);
+    },
+    onMessage(cb: (data: string) => void): void {
+      onMessageCb = cb;
+    },
+    onOpen(cb: () => void): void {
+      onOpenCb = cb;
+    },
+    onClose(cb: () => void): void {
+      onCloseCb = cb;
+    },
+    close(): void {
+      sub.remove();
+      void native.close();
+    },
+  };
 }

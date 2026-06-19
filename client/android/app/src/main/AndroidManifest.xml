@@ -1,8 +1,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- TorService requires FOREGROUND_SERVICE to keep the Tor daemon alive -->
+    <!-- TorService foreground service -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- Android 14+: foreground service type companion permission -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- Android 13+: runtime permission to show the TorService foreground notification -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
       android:name=".MainApplication"
@@ -24,9 +28,11 @@
             <category android:name="android.intent.category.LAUNCHER" />
         </intent-filter>
       </activity>
-      <!-- TorService from tor-android: bundled Tor daemon -->
+      <!-- TorService from tor-android: bundled Tor daemon.
+           foregroundServiceType required on Android 14+ (API 34). -->
       <service
         android:name="org.torproject.jni.TorService"
-        android:exported="false" />
+        android:exported="false"
+        android:foregroundServiceType="dataSync" />
     </application>
 </manifest>

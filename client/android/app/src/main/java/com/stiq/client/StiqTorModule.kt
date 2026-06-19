@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.ServiceConnection
+import android.os.Build
 import android.os.IBinder
 import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import com.facebook.react.bridge.Promise
@@ -111,12 +112,15 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
 
         try {
             val transport = config.getString("transport") ?: "obfs4"
+            // Use 9150 to avoid colliding with a system Tor on 9050.
             val requestedSocksPort = if (config.hasKey("socksPort")) config.getInt("socksPort") else 0
-            val socksPort = if (requestedSocksPort > 0) requestedSocksPort else 9050
+            val socksPort = if (requestedSocksPort > 0) requestedSocksPort else 9150
             lastSocksPort = socksPort
 
+            // Write torrc to the directory tor-android's TorService expects by default.
+            // This ensures TorService reads our bridge configuration on startup.
             val dataDir = config.getString("dataDir")
-                ?: (reactContext.filesDir.absolutePath + "/tor-data")
+                ?: (reactContext.filesDir.absolutePath + "/torproject/tor")
             val ptStateDir = reactContext.cacheDir.absolutePath + "/pt"
             File(dataDir).mkdirs()
             File(ptStateDir).mkdirs()
@@ -134,10 +138,16 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
             LocalBroadcastManager.getInstance(reactContext)
                 .registerReceiver(statusReceiver, IntentFilter(TorService.ACTION_STATUS))
 
-            // 4. Start and bind TorService
+            // 4. Start and bind TorService.
+            // On API 26+ startService() is disallowed for background services — must use
+            // startForegroundService() so Android gives the service 5s to call startForeground.
             val intent = Intent(reactContext, TorService::class.java)
                 .putExtra("torrc", "$dataDir/torrc")
-            reactContext.startService(intent)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                reactContext.startForegroundService(intent)
+            } else {
+                reactContext.startService(intent)
+            }
             reactContext.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
 
         } catch (e: Exception) {
