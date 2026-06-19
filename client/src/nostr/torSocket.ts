@@ -50,15 +50,24 @@ export function createTorRelaySocket(manager: TorManager, onionUrl: string): Rel
   let onOpenCb: (() => void) | undefined;
   let onCloseCb: (() => void) | undefined;
 
+  // Buffer messages sent before the WebSocket handshake completes.
+  let isOpen = false;
+  const sendQueue: string[] = [];
+
   const sub = emitter.addListener('StiqSocket', (event: SocketEvent) => {
     switch (event.type) {
       case 'open':
+        isOpen = true;
+        for (const msg of sendQueue.splice(0)) {
+          void native.send(msg);
+        }
         onOpenCb?.();
         break;
       case 'message':
         onMessageCb?.(event.data);
         break;
       case 'close':
+        isOpen = false;
         onCloseCb?.();
         break;
     }
@@ -71,7 +80,11 @@ export function createTorRelaySocket(manager: TorManager, onionUrl: string): Rel
 
   return {
     send(data: string): void {
-      void native.send(data);
+      if (isOpen) {
+        void native.send(data);
+      } else {
+        sendQueue.push(data);
+      }
     },
     onMessage(cb: (data: string) => void): void {
       onMessageCb = cb;
