@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.ServiceConnection
-import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -139,20 +138,26 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 val torrc = buildTorrc(transport, ptPort, socksPort, dataDir, bridgeLines)
                 File(dataDir, "torrc").writeText(torrc)
 
-                // 3. Register receiver + start/bind service on the main thread.
+                // 3. Register receiver + bind service on the main thread.
                 //    bindService() requires a thread with a Looper (main thread).
+                //    We do NOT call startForegroundService() — that imposes a 5-second deadline
+                //    for TorService to call startForeground(), which it misses on first run
+                //    because it extracts Tor binaries from the APK (can take >5s).
+                //    BIND_AUTO_CREATE starts the service implicitly; TorService calls
+                //    startForeground() on its own schedule with no deadline.
                 val intent = Intent(reactContext, TorService::class.java)
                     .putExtra("torrc", "$dataDir/torrc")
 
                 Handler(Looper.getMainLooper()).post {
-                    LocalBroadcastManager.getInstance(reactContext)
-                        .registerReceiver(statusReceiver, IntentFilter(TorService.ACTION_STATUS))
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        reactContext.startForegroundService(intent)
-                    } else {
-                        reactContext.startService(intent)
+                    try {
+                        LocalBroadcastManager.getInstance(reactContext)
+                            .registerReceiver(statusReceiver, IntentFilter(TorService.ACTION_STATUS))
+                        reactContext.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+                    } catch (e: Exception) {
+                        emitError("service bind failed: ${e.message}")
+                        startPromise?.resolve(null)
+                        startPromise = null
                     }
-                    reactContext.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
                 }
 
             } catch (e: Exception) {
