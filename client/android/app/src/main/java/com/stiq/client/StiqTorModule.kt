@@ -7,7 +7,9 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -110,51 +112,55 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         startPromise = promise
         emitStarting()
 
-        try {
-            val transport = config.getString("transport") ?: "obfs4"
-            // Use 9150 to avoid colliding with a system Tor on 9050.
-            val requestedSocksPort = if (config.hasKey("socksPort")) config.getInt("socksPort") else 0
-            val socksPort = if (requestedSocksPort > 0) requestedSocksPort else 9150
-            lastSocksPort = socksPort
+        // Heavy I/O (PT binary init, torrc write) runs on a background thread.
+        // bindService() and startForegroundService() must be called from the main thread,
+        // so they are dispatched via Handler(mainLooper) after setup completes.
+        Thread {
+            try {
+                val transport = config.getString("transport") ?: "obfs4"
+                // Use 9150 to avoid colliding with a system Tor on 9050.
+                val requestedSocksPort = if (config.hasKey("socksPort")) config.getInt("socksPort") else 0
+                val socksPort = if (requestedSocksPort > 0) requestedSocksPort else 9150
+                lastSocksPort = socksPort
 
-            // Write torrc to the directory tor-android's TorService expects by default.
-            // This ensures TorService reads our bridge configuration on startup.
-            val dataDir = config.getString("dataDir")
-                ?: (reactContext.filesDir.absolutePath + "/torproject/tor")
-            val ptStateDir = reactContext.cacheDir.absolutePath + "/pt"
-            File(dataDir).mkdirs()
-            File(ptStateDir).mkdirs()
+                // Write torrc to the directory tor-android's TorService expects by default.
+                val dataDir = config.getString("dataDir")
+                    ?: (reactContext.filesDir.absolutePath + "/torproject/tor")
+                val ptStateDir = reactContext.cacheDir.absolutePath + "/pt"
+                File(dataDir).mkdirs()
+                File(ptStateDir).mkdirs()
 
-            // 1. Start IPtProxy transport and get its local SOCKS5 port
-            val ptPort = startPt(transport, ptStateDir)
+                // 1. Start IPtProxy transport and get its local SOCKS5 port
+                val ptPort = startPt(transport, ptStateDir)
 
-            // 2. Build torrc
-            val bridgeLines = config.getArray("bridgeLines")
-                ?: throw IllegalArgumentException("bridgeLines is required")
-            val torrc = buildTorrc(transport, ptPort, socksPort, dataDir, bridgeLines)
-            File(dataDir, "torrc").writeText(torrc)
+                // 2. Build and write torrc
+                val bridgeLines = config.getArray("bridgeLines")
+                    ?: throw IllegalArgumentException("bridgeLines is required")
+                val torrc = buildTorrc(transport, ptPort, socksPort, dataDir, bridgeLines)
+                File(dataDir, "torrc").writeText(torrc)
 
-            // 3. Register bootstrap receiver before starting TorService
-            LocalBroadcastManager.getInstance(reactContext)
-                .registerReceiver(statusReceiver, IntentFilter(TorService.ACTION_STATUS))
+                // 3. Register receiver + start/bind service on the main thread.
+                //    bindService() requires a thread with a Looper (main thread).
+                val intent = Intent(reactContext, TorService::class.java)
+                    .putExtra("torrc", "$dataDir/torrc")
 
-            // 4. Start and bind TorService.
-            // On API 26+ startService() is disallowed for background services — must use
-            // startForegroundService() so Android gives the service 5s to call startForeground.
-            val intent = Intent(reactContext, TorService::class.java)
-                .putExtra("torrc", "$dataDir/torrc")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                reactContext.startForegroundService(intent)
-            } else {
-                reactContext.startService(intent)
+                Handler(Looper.getMainLooper()).post {
+                    LocalBroadcastManager.getInstance(reactContext)
+                        .registerReceiver(statusReceiver, IntentFilter(TorService.ACTION_STATUS))
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        reactContext.startForegroundService(intent)
+                    } else {
+                        reactContext.startService(intent)
+                    }
+                    reactContext.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+                }
+
+            } catch (e: Exception) {
+                emitError(e.message ?: "startTor failed")
+                promise.resolve(null)
+                startPromise = null
             }
-            reactContext.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
-
-        } catch (e: Exception) {
-            emitError(e.message ?: "startTor failed")
-            promise.resolve(null)
-            startPromise = null
-        }
+        }.start()
     }
 
     @ReactMethod
