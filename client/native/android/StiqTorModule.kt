@@ -39,7 +39,7 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
   fun startTor(config: ReadableMap, promise: Promise) {
     emit(status("starting"))
 
-    // val transport = config.getString("transport") ?: "obfs4"   // "obfs4" | "snowflake"
+    // val transport = config.getString("transport") ?: "webtunnel" // "webtunnel" | "obfs4" | "snowflake"
     // val bridgeLines = config.getArray("bridgeLines")
     // val socksPort = if (config.hasKey("socksPort")) config.getInt("socksPort") else 0
 

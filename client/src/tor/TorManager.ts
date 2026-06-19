@@ -73,18 +73,25 @@ export class TorManager {
   /**
    * Start Tor and resolve once a terminal state is reached: `connected` on success,
    * `offline` on any error or bootstrap timeout. Never resolves to a clearnet path.
-   * Pass `bridgeLineOverrides` to use fresh bridges fetched at runtime instead of the
-   * ones baked into `options` at construction time.
+   * Pass `overrides` to select a different transport and/or use fresh bridges fetched at
+   * runtime instead of the ones baked into `options` at construction time. This is how the
+   * app prefers WebTunnel (with moat-fetched bridges) and falls back to obfs4.
    */
-  async connect(bridgeLineOverrides?: string[]): Promise<ConnectionState> {
+  async connect(overrides?: {
+    transport?: TransportType;
+    bridgeLines?: string[];
+  }): Promise<ConnectionState> {
     if (this.state === 'connected') {
       return this.state;
     }
-    const config = buildStartConfig(
-      bridgeLineOverrides && bridgeLineOverrides.length > 0
-        ? {...this.options, bridgeLines: bridgeLineOverrides}
-        : this.options,
-    );
+    const merged: TorManagerOptions = {...this.options};
+    if (overrides?.transport) {
+      merged.transport = overrides.transport;
+    }
+    if (overrides?.bridgeLines && overrides.bridgeLines.length > 0) {
+      merged.bridgeLines = overrides.bridgeLines;
+    }
+    const config = buildStartConfig(merged);
 
     return new Promise<ConnectionState>(resolve => {
       let settled = false;

@@ -83,7 +83,26 @@ function App(): React.JSX.Element {
     const store = new InMemoryEventStore();
     let relay: RelayClient | null = null;
 
-    const manager = createTorManager({transport: 'obfs4', bootstrapTimeoutMs: 5 * 60 * 1000});
+    const manager = createTorManager({transport: 'webtunnel', bootstrapTimeoutMs: 5 * 60 * 1000});
+
+    // Connect with the best available transport. WebTunnel is preferred — it hides Tor as
+    // ordinary HTTPS traffic and is obfs4-fast — but its bridges rotate and aren't bundled,
+    // so they're fetched live from the moat API. If no WebTunnel bridges can be fetched
+    // (moat blocked), fall back to obfs4 with the bundled bridge set (no network needed).
+    const connectBest = async (): Promise<void> => {
+      let webtunnel = freshBridgesRef.current;
+      if (webtunnel.length === 0) {
+        webtunnel = await fetchFreshBridges('webtunnel');
+        if (webtunnel.length > 0) {
+          freshBridgesRef.current = webtunnel;
+        }
+      }
+      if (webtunnel.length > 0) {
+        await manager.connect({transport: 'webtunnel', bridgeLines: webtunnel});
+        return;
+      }
+      await manager.connect({transport: 'obfs4'});
+    };
 
     const runtime = new AppRuntime({
       secureStorage: tryCreateSecureStorage(),
@@ -120,16 +139,11 @@ function App(): React.JSX.Element {
         if (state === 'offline') {
           setTimeout(() => {
             void (async () => {
-              const fresh = await fetchFreshBridges();
-              if (fresh.length > 0) {
-                freshBridgesRef.current = fresh;
-              }
+              // WebTunnel bridges rotate — drop the cached set so connectBest re-fetches
+              // a fresh one from moat before falling back to obfs4.
+              freshBridgesRef.current = [];
               await manager.disconnect();
-              void manager.connect(
-                freshBridgesRef.current.length > 0
-                  ? freshBridgesRef.current
-                  : undefined,
-              );
+              void connectBest();
             })();
           }, 30_000);
         }
@@ -143,7 +157,7 @@ function App(): React.JSX.Element {
 
     const start = async () => {
       await requestNotificationPermission();
-      void manager.connect();
+      void connectBest();
     };
     void start();
 

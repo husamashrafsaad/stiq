@@ -2,8 +2,16 @@
  * Tor transport types shared by the manager, the native backend, and the UI.
  */
 
-/** Pluggable transports we support. obfs4 is the default; Snowflake is the toggle. */
-export type TransportType = 'obfs4' | 'snowflake';
+/**
+ * Pluggable transports we support, all implemented by the bundled IPtProxy 5.5.0 binary.
+ * - webtunnel: WebSocket-over-HTTPS to a real website on :443. Indistinguishable from
+ *   ordinary HTTPS browsing — the strongest "hide that it's Tor" option, with obfs4-class
+ *   speed. This is the DEFAULT.
+ * - obfs4: fully-encrypted random bytes. Fast, but the high-entropy stream is itself a
+ *   fingerprint that modern DPI flags; kept as a fallback.
+ * - snowflake: WebRTC. Hard to block but high-latency/flaky; last-resort fallback.
+ */
+export type TransportType = 'webtunnel' | 'obfs4' | 'snowflake';
 
 /** A local SOCKS5 proxy exposed by the bundled Tor daemon. */
 export interface SocksProxy {

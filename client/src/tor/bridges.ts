@@ -8,6 +8,19 @@
  */
 import type {TransportType, TorStartConfig} from './types';
 
+/**
+ * PREFERRED_TRANSPORT is what the app tries FIRST: WebTunnel wraps Tor in
+ * WebSocket-over-HTTPS to a real website on :443, so to a censor it is indistinguishable
+ * from ordinary HTTPS browsing (no obfs4-style "random bytes" fingerprint) while keeping
+ * obfs4-class speed. It is implemented by the bundled IPtProxy 5.5.0 (Lyrebird). WebTunnel
+ * bridges are secret per-deployment and rotate, so they are fetched live from the moat API
+ * (see bridgeFetch.ts) rather than hardcoded.
+ *
+ * DEFAULT_TRANSPORT is the zero-network fallback used when no WebTunnel bridges could be
+ * fetched: obfs4 with the bundled bridge set. Slower to evade modern DPI, but needs no
+ * network round-trip to start.
+ */
+export const PREFERRED_TRANSPORT: TransportType = 'webtunnel';
 export const DEFAULT_TRANSPORT: TransportType = 'obfs4';
 
 /** Default local SOCKS port request (0 = let Tor pick a free port). */
@@ -56,11 +69,26 @@ export const DEFAULT_SNOWFLAKE_BRIDGES: readonly string[] = [
     SNOWFLAKE_BROKER,
 ];
 
+/**
+ * WebTunnel bridge lines. These are secret per-deployment and rotate frequently (a public,
+ * well-known WebTunnel bridge gets its domain blocked quickly), so the app does NOT ship a
+ * hardcoded set — it fetches live WebTunnel bridges from the moat API at startup
+ * (bridgeFetch.ts). Provision private WebTunnel bridges out of band and paste them here only
+ * if you want a zero-network bootstrap path. Format:
+ *   webtunnel <ip>:443 <FINGERPRINT> url=https://<domain>/<path> ver=0.0.2
+ */
+export const DEFAULT_WEBTUNNEL_BRIDGES: readonly string[] = [];
+
 /** The default bridge lines for a transport. */
 export function defaultBridgeLines(transport: TransportType): string[] {
-  return transport === 'snowflake'
-    ? [...DEFAULT_SNOWFLAKE_BRIDGES]
-    : [...DEFAULT_OBFS4_BRIDGES];
+  switch (transport) {
+    case 'snowflake':
+      return [...DEFAULT_SNOWFLAKE_BRIDGES];
+    case 'webtunnel':
+      return [...DEFAULT_WEBTUNNEL_BRIDGES];
+    default:
+      return [...DEFAULT_OBFS4_BRIDGES];
+  }
 }
 
 /**

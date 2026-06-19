@@ -195,6 +195,7 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         try {
             ptController?.stop(IPtProxy.Obfs4)
             ptController?.stop(IPtProxy.Snowflake)
+            ptController?.stop(IPtProxy.Webtunnel)
         } catch (_: Exception) {}
         ptController = null
 
@@ -281,6 +282,7 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         try {
             ptController?.stop(IPtProxy.Obfs4)
             ptController?.stop(IPtProxy.Snowflake)
+            ptController?.stop(IPtProxy.Webtunnel)
         } catch (_: Exception) {}
         ptController = null
         emitStopped()
@@ -305,7 +307,11 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
             }
         )
         ptController = ctrl
-        val ptName = if (transport == "snowflake") IPtProxy.Snowflake else IPtProxy.Obfs4
+        val ptName = when (transport) {
+            "snowflake" -> IPtProxy.Snowflake
+            "webtunnel" -> IPtProxy.Webtunnel
+            else -> IPtProxy.Obfs4
+        }
         ctrl.start(ptName, null)
         val port = ctrl.port(ptName).toInt()
         check(port > 0) { "IPtProxy failed to start $transport (port=$port)" }
