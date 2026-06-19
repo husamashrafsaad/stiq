@@ -1,0 +1,456 @@
+/**
+ * Stiq Organizer Server — local web interface for community management.
+ *
+ * Handles:
+ *   - Displaying the community code (QR + text) that members scan to join
+ *   - Blind-signing member enrollment requests (step 2 of the 4-step flow)
+ *   - Managing the moderator npub list (stored in moderators.json)
+ *
+ * Usage:
+ *   node organizer-server.mjs [port]    # default port 7799
+ *   Then open http://localhost:7799 in a browser on this machine only.
+ *
+ * The private key (issuer_private.pem) never leaves this machine.
+ * Requires Node.js 18+ and @cloudflare/blindrsa-ts (see package.json or use
+ * the client's node_modules as a fallback).
+ */
+
+import {createServer} from 'http';
+import {readFileSync, writeFileSync, existsSync} from 'fs';
+import {fileURLToPath, pathToFileURL} from 'url';
+import {dirname, join} from 'path';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const PORT = parseInt(process.argv[2] ?? '7799', 10);
+
+// ── Config ────────────────────────────────────────────────────────────────────
+
+const RELAY_ONION = 'ws://3uuljqeievngydytuwjxviz4wjf3pjajqpxjv722pnjtbym5jq7iayyd.onion';
+const PEM_PATH = join(__dirname, 'issuer_private.pem');
+const PUB_PATH = join(__dirname, 'issuer_public.b64');
+const MODS_PATH = join(__dirname, 'moderators.json');
+
+// ── Load issuer key pair ───────────────────────────────────────────────────────
+
+const issuerPubKeyB64 = readFileSync(PUB_PATH, 'utf8').trim();
+const communityCode = `stiq:community:1;${RELAY_ONION};${issuerPubKeyB64}`;
+
+const pemText = readFileSync(PEM_PATH, 'utf8');
+const pemBody = pemText
+  .replace(/-----BEGIN PRIVATE KEY-----/, '')
+  .replace(/-----END PRIVATE KEY-----/, '')
+  .replace(/\s+/g, '');
+const privateKey = await crypto.subtle.importKey(
+  'pkcs8', Buffer.from(pemBody, 'base64'),
+  {name: 'RSA-PSS', hash: 'SHA-384'}, true, ['sign'],
+);
+
+// ── Load blindrsa-ts ──────────────────────────────────────────────────────────
+
+const blindrsaPath = join(__dirname, '../client/node_modules/@cloudflare/blindrsa-ts/lib/src/index.js');
+const {RSABSSA} = await import(pathToFileURL(blindrsaPath).href);
+const suite = RSABSSA.SHA384.PSS.Deterministic();
+
+// ── Moderators file ───────────────────────────────────────────────────────────
+
+function loadMods() {
+  if (!existsSync(MODS_PATH)) return [];
+  try { return JSON.parse(readFileSync(MODS_PATH, 'utf8')); } catch { return []; }
+}
+function saveMods(list) {
+  writeFileSync(MODS_PATH, JSON.stringify(list, null, 2) + '\n');
+}
+
+// ── Blind-sign ────────────────────────────────────────────────────────────────
+
+const REQ_PREFIX = 'stiq:cred-req:1;';
+const RESP_PREFIX = 'stiq:cred-resp:1;';
+
+async function blindSign(requestCode) {
+  const trimmed = requestCode.trim();
+  if (!trimmed.startsWith(REQ_PREFIX)) throw new Error('Not a stiq enrollment request code.');
+  const blindedMsg = Buffer.from(trimmed.slice(REQ_PREFIX.length), 'base64');
+  const blindSig = await suite.blindSign(privateKey, blindedMsg);
+  return RESP_PREFIX + Buffer.from(blindSig).toString('base64');
+}
+
+// ── HTTP server ───────────────────────────────────────────────────────────────
+
+const server = createServer(async (req, res) => {
+  const url = new URL(req.url, `http://localhost:${PORT}`);
+
+  // ── API ──────────────────────────────────────────────────────────────────
+
+  if (req.method === 'POST' && url.pathname === '/api/sign') {
+    try {
+      const body = await readBody(req);
+      const {requestCode} = JSON.parse(body);
+      const responseCode = await blindSign(requestCode);
+      json(res, {responseCode});
+    } catch (e) {
+      json(res, {error: e.message}, 400);
+    }
+    return;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/community-code') {
+    json(res, {communityCode, relayOnion: RELAY_ONION, issuerPubKey: issuerPubKeyB64});
+    return;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/moderators') {
+    json(res, {moderators: loadMods()});
+    return;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/moderators') {
+    try {
+      const body = await readBody(req);
+      const {npub} = JSON.parse(body);
+      if (!npub?.startsWith('npub1')) {
+        json(res, {error: 'Must be a valid npub1… string.'}, 400);
+        return;
+      }
+      const mods = loadMods();
+      if (!mods.includes(npub)) { mods.push(npub); saveMods(mods); }
+      json(res, {moderators: mods});
+    } catch (e) {
+      json(res, {error: e.message}, 400);
+    }
+    return;
+  }
+
+  if (req.method === 'DELETE' && url.pathname.startsWith('/api/moderators/')) {
+    const npub = decodeURIComponent(url.pathname.slice('/api/moderators/'.length));
+    const mods = loadMods().filter(n => n !== npub);
+    saveMods(mods);
+    json(res, {moderators: mods});
+    return;
+  }
+
+  // ── Serve UI ──────────────────────────────────────────────────────────────
+
+  if (url.pathname === '/' || url.pathname === '/index.html') {
+    res.writeHead(200, {'Content-Type': 'text/html; charset=utf-8'});
+    res.end(HTML);
+    return;
+  }
+
+  res.writeHead(404);
+  res.end('Not found');
+});
+
+server.listen(PORT, '127.0.0.1', () => {
+  console.log(`Stiq Organizer running at http://localhost:${PORT}`);
+  console.log(`Community code: ${communityCode.slice(0, 60)}…`);
+});
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+function json(res, data, status = 200) {
+  res.writeHead(status, {'Content-Type': 'application/json'});
+  res.end(JSON.stringify(data));
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', chunk => { data += chunk; });
+    req.on('end', () => resolve(data));
+    req.on('error', reject);
+  });
+}
+
+// ── Inline HTML UI ────────────────────────────────────────────────────────────
+
+const HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stiq Organizer</title>
+<style>
+  :root {
+    --bg: #0b0b0b; --surface: #111; --border: #222; --accent: #2b5fac;
+    --accent-h: #3d74cc; --text: #e8e8e8; --muted: #888; --danger: #b33;
+    --green: #2a6; --mono: 'Courier New', monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font: 15px/1.6 system-ui, sans-serif; min-height: 100vh; }
+  header { background: var(--surface); border-bottom: 1px solid var(--border); padding: 16px 32px; display: flex; align-items: center; gap: 12px; }
+  header h1 { font-size: 20px; font-weight: 800; letter-spacing: -.3px; }
+  header span { color: var(--muted); font-size: 13px; }
+  nav { display: flex; gap: 4px; padding: 20px 32px 0; border-bottom: 1px solid var(--border); }
+  nav button { background: none; border: none; color: var(--muted); font-size: 14px; padding: 10px 18px; cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; transition: color .15s; }
+  nav button.active { color: var(--text); border-color: var(--accent); font-weight: 600; }
+  nav button:hover:not(.active) { color: var(--text); }
+  main { max-width: 720px; margin: 0 auto; padding: 32px; }
+  section { display: none; }
+  section.active { display: block; }
+  h2 { font-size: 18px; font-weight: 700; margin-bottom: 6px; }
+  p.sub { color: var(--muted); font-size: 13px; margin-bottom: 24px; }
+  label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; margin-top: 18px; }
+  label:first-child { margin-top: 0; }
+  textarea, input[type=text] {
+    width: 100%; background: var(--surface); border: 1px solid var(--border); color: var(--text);
+    border-radius: 8px; padding: 12px; font: 13px var(--mono); resize: vertical;
+    outline: none; transition: border-color .15s;
+  }
+  textarea:focus, input[type=text]:focus { border-color: var(--accent); }
+  .code-box {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    padding: 14px; font: 12px/1.5 var(--mono); color: #9ecbff; word-break: break-all;
+    position: relative;
+  }
+  .btn { display: inline-flex; align-items: center; gap: 6px; background: var(--accent); color: #fff; border: none; border-radius: 8px; padding: 10px 20px; font-size: 14px; font-weight: 600; cursor: pointer; transition: background .15s; }
+  .btn:hover { background: var(--accent-h); }
+  .btn:disabled { opacity: .5; cursor: default; }
+  .btn-ghost { background: #1a1a1a; }
+  .btn-ghost:hover { background: #222; }
+  .btn-danger { background: var(--danger); }
+  .btn-danger:hover { background: #cc3333; }
+  .btn-sm { padding: 6px 12px; font-size: 12px; border-radius: 6px; }
+  .row { display: flex; gap: 10px; align-items: flex-start; margin-top: 16px; flex-wrap: wrap; }
+  .chip { display: inline-flex; align-items: center; gap: 8px; background: #1a1a1a; border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; font-size: 13px; font-family: var(--mono); }
+  .chip .remove { background: none; border: none; color: var(--danger); cursor: pointer; font-size: 16px; line-height: 1; padding: 0 2px; }
+  .chip .remove:hover { color: #ff4444; }
+  .mod-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+  .alert { border-radius: 8px; padding: 12px 16px; font-size: 13px; margin-top: 16px; }
+  .alert-ok { background: #0d2e1a; border: 1px solid #1a5c35; color: #4caf80; }
+  .alert-err { background: #2e0d0d; border: 1px solid #5c1a1a; color: #cf6679; }
+  .alert-info { background: #0d1e2e; border: 1px solid #1a3d5c; color: #5aaad4; }
+  .copy-btn { position: absolute; top: 10px; right: 10px; background: #1e2a3a; border: none; color: #9ecbff; border-radius: 5px; padding: 4px 10px; font-size: 11px; cursor: pointer; transition: background .15s; }
+  .copy-btn:hover { background: #2a3d55; }
+  .step-tag { display: inline-block; background: #1a2a3a; border: 1px solid #2a4a6a; color: #7ab3d4; font-size: 11px; border-radius: 4px; padding: 2px 8px; margin-bottom: 8px; }
+  .divider { border: none; border-top: 1px solid var(--border); margin: 28px 0; }
+  .ts-preview { background: #0a1520; border: 1px solid var(--border); border-radius: 8px; padding: 16px; font: 12px/1.6 var(--mono); color: #7ec8e3; position: relative; margin-top: 16px; }
+  .badge { display: inline-block; background: var(--surface); border: 1px solid var(--border); border-radius: 20px; padding: 2px 10px; font-size: 11px; color: var(--muted); margin-left: 8px; }
+  .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid #fff3; border-top-color: #fff; border-radius: 50%; animation: spin .7s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Stiq Organizer</h1>
+  <span>Community management console — local only</span>
+</header>
+
+<nav>
+  <button class="active" onclick="tab('community')">Community Code</button>
+  <button onclick="tab('sign')">Sign Member</button>
+  <button onclick="tab('mods')">Moderators</button>
+</nav>
+
+<main>
+
+<!-- ── COMMUNITY CODE ────────────────────────────────────────────────────── -->
+<section id="tab-community" class="active">
+  <h2>Community Code</h2>
+  <p class="sub">Share this with members who want to join. It contains the relay address and your issuer public key — no secrets.</p>
+
+  <label>Community code (share with new members)</label>
+  <div class="code-box" id="community-code-box">
+    Loading…
+    <button class="copy-btn" onclick="copyCode()">Copy</button>
+  </div>
+
+  <div class="row" style="margin-top:16px">
+    <button class="btn btn-ghost btn-sm" onclick="copyCode()">📋 Copy full code</button>
+  </div>
+
+  <hr class="divider">
+
+  <label>Relay onion address</label>
+  <div class="code-box" style="color: #cfcfcf">ws://3uuljqeievngydytuwjxviz4wjf3pjajqpxjv722pnjtbym5jq7iayyd.onion</div>
+
+  <label style="margin-top:18px">Issuer public key (RSA SPKI, base64)</label>
+  <div class="code-box" id="pubkey-box" style="word-break:break-all">Loading…</div>
+</section>
+
+<!-- ── SIGN MEMBER ───────────────────────────────────────────────────────── -->
+<section id="tab-sign">
+  <h2>Sign Member Enrollment</h2>
+  <p class="sub">A new member generates a request code in step 2 of the app's onboarding flow. Paste it here, sign it, and send the response code back to them.</p>
+
+  <div class="step-tag">STEP 1 — from member</div>
+  <label>Member's request code</label>
+  <textarea id="req-input" rows="4" placeholder="stiq:cred-req:1;…" spellcheck="false"></textarea>
+
+  <div class="row">
+    <button class="btn" id="sign-btn" onclick="doSign()">Sign →</button>
+    <button class="btn btn-ghost" onclick="clearSign()">Clear</button>
+  </div>
+
+  <div id="sign-result" style="margin-top:20px; display:none">
+    <div class="step-tag">STEP 2 — send to member</div>
+    <label>Response code (give this back to the member)</label>
+    <div class="code-box" style="position:relative">
+      <span id="resp-output"></span>
+      <button class="copy-btn" onclick="copyResp()">Copy</button>
+    </div>
+    <div class="row">
+      <button class="btn btn-ghost btn-sm" onclick="copyResp()">📋 Copy response code</button>
+    </div>
+    <div class="alert alert-ok" style="margin-top:16px">
+      ✓ Signed. Send this code to the member — they paste it into step 3 of the onboarding screen.
+      The member's identity remains unknown to you; you only signed a blinded token.
+    </div>
+  </div>
+
+  <div id="sign-error" class="alert alert-err" style="margin-top:16px; display:none"></div>
+</section>
+
+<!-- ── MODERATORS ────────────────────────────────────────────────────────── -->
+<section id="tab-mods">
+  <h2>Moderators <span class="badge" id="mod-count">0</span></h2>
+  <p class="sub">Moderators can hide posts and ban channels. Add or remove by Nostr npub. After changing the list, update <code>client/src/moderation/moderators.ts</code> and rebuild the app.</p>
+
+  <div class="row" style="margin-top:0">
+    <input type="text" id="npub-input" placeholder="npub1…" style="flex:1; min-width:260px; height:42px; padding: 0 12px; font-size:14px; resize:none; font-family:var(--mono)">
+    <button class="btn" onclick="addMod()">Add moderator</button>
+  </div>
+  <div id="add-error" class="alert alert-err" style="margin-top:10px; display:none"></div>
+
+  <div class="mod-list" id="mod-list" style="margin-top:20px">
+    <span style="color:var(--muted); font-size:13px">No moderators yet.</span>
+  </div>
+
+  <hr class="divider">
+
+  <h3 style="font-size:14px; font-weight:600; margin-bottom:8px">Export for moderators.ts</h3>
+  <p style="color:var(--muted); font-size:12px; margin-bottom:8px">Copy this into <code>client/src/moderation/moderators.ts</code> and rebuild the client app.</p>
+  <div class="ts-preview" id="ts-preview">
+    <button class="copy-btn" onclick="copyTs()">Copy</button>
+    <span id="ts-content"></span>
+  </div>
+  <div id="mod-error" class="alert alert-err" style="margin-top:12px; display:none"></div>
+</section>
+
+</main>
+
+<script>
+let mods = [];
+let communityCode = '';
+let respText = '';
+
+// ── Tab routing ────────────────────────────────────────────────────────────
+function tab(name) {
+  document.querySelectorAll('nav button').forEach((b,i) => b.classList.remove('active'));
+  document.querySelectorAll('nav button')[['community','sign','mods'].indexOf(name)].classList.add('active');
+  document.querySelectorAll('section').forEach(s => s.classList.remove('active'));
+  document.getElementById('tab-' + name).classList.add('active');
+}
+
+// ── Community code ─────────────────────────────────────────────────────────
+async function loadCommunityCode() {
+  const r = await fetch('/api/community-code');
+  const d = await r.json();
+  communityCode = d.communityCode;
+  document.getElementById('community-code-box').textContent = communityCode;
+  document.querySelector('#community-code-box').insertAdjacentHTML('beforeend', '<button class="copy-btn" onclick="copyCode()">Copy</button>');
+  document.getElementById('pubkey-box').textContent = d.issuerPubKey;
+}
+function copyCode() { navigator.clipboard.writeText(communityCode); }
+
+// ── Sign ────────────────────────────────────────────────────────────────────
+async function doSign() {
+  const btn = document.getElementById('sign-btn');
+  const reqCode = document.getElementById('req-input').value.trim();
+  const errEl = document.getElementById('sign-error');
+  const resultEl = document.getElementById('sign-result');
+  errEl.style.display = 'none';
+  resultEl.style.display = 'none';
+  if (!reqCode) return;
+  btn.innerHTML = '<span class="spinner"></span> Signing…';
+  btn.disabled = true;
+  try {
+    const r = await fetch('/api/sign', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({requestCode: reqCode})});
+    const d = await r.json();
+    if (d.error) throw new Error(d.error);
+    respText = d.responseCode;
+    document.getElementById('resp-output').textContent = respText;
+    resultEl.style.display = 'block';
+  } catch(e) {
+    errEl.textContent = '✗ ' + e.message;
+    errEl.style.display = 'block';
+  } finally {
+    btn.textContent = 'Sign →';
+    btn.disabled = false;
+  }
+}
+function clearSign() {
+  document.getElementById('req-input').value = '';
+  document.getElementById('sign-result').style.display = 'none';
+  document.getElementById('sign-error').style.display = 'none';
+}
+function copyResp() { navigator.clipboard.writeText(respText); }
+
+// ── Moderators ─────────────────────────────────────────────────────────────
+async function loadMods() {
+  const r = await fetch('/api/moderators');
+  const d = await r.json();
+  mods = d.moderators;
+  renderMods();
+}
+
+async function addMod() {
+  const npub = document.getElementById('npub-input').value.trim();
+  const errEl = document.getElementById('add-error');
+  errEl.style.display = 'none';
+  if (!npub) return;
+  try {
+    const r = await fetch('/api/moderators', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({npub})});
+    const d = await r.json();
+    if (d.error) throw new Error(d.error);
+    mods = d.moderators;
+    document.getElementById('npub-input').value = '';
+    renderMods();
+  } catch(e) {
+    errEl.textContent = '✗ ' + e.message;
+    errEl.style.display = 'block';
+  }
+}
+
+async function removeMod(npub) {
+  const r = await fetch('/api/moderators/' + encodeURIComponent(npub), {method:'DELETE'});
+  const d = await r.json();
+  mods = d.moderators;
+  renderMods();
+}
+
+function renderMods() {
+  const list = document.getElementById('mod-list');
+  const count = document.getElementById('mod-count');
+  count.textContent = mods.length;
+  if (mods.length === 0) {
+    list.innerHTML = '<span style="color:var(--muted); font-size:13px">No moderators yet.</span>';
+  } else {
+    list.innerHTML = mods.map(npub =>
+      \`<div class="chip">
+        <span style="font-size:12px">\${npub.slice(0,12)}…\${npub.slice(-6)}</span>
+        <span style="color:var(--muted); font-size:11px; font-family:monospace">\${npub}</span>
+        <button class="remove" onclick="removeMod('\${npub}')" title="Remove">✕</button>
+      </div>\`
+    ).join('');
+  }
+  updateTsPreview();
+}
+
+function updateTsPreview() {
+  const lines = mods.map(n => \`  '\${n}',\`).join('\\n') || '  // no moderators';
+  const ts = \`export const MODERATOR_NPUBS: readonly string[] = [\\n\${lines}\\n];\`;
+  document.getElementById('ts-content').textContent = ts;
+}
+
+function copyTs() {
+  const el = document.getElementById('ts-content');
+  navigator.clipboard.writeText(el.textContent);
+}
+
+// ── Init ───────────────────────────────────────────────────────────────────
+loadCommunityCode();
+loadMods();
+</script>
+</body>
+</html>`;
