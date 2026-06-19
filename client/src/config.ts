@@ -20,13 +20,13 @@ export const ALLOW_CLEARNET_FALLBACK = false as const;
  * ISSUER_PUBLIC_KEY_B64: base64 DER of the issuer RSA public key (SPKI).
  */
 export const RELAY_ONION_WS =
-  'ws://3dfoj2ubybxzgbaphzqmd3nvpfrqdonn3pdtqd4amnmu4jegbunos7qd.onion';
+  'ws://3uuljqeievngydytuwjxviz4wjf3pjajqpxjv722pnjtbym5jq7iayyd.onion';
 
 export const ISSUER_PUBLIC_KEY_B64 =
-  'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxQPkMbp0rjKWzxFGe1nT' +
-  'mZrkCZsTN1VAgqMumHnlT/nkOAFP/uMwmeMbqTUOrL1xjO4LbcbbWdF/w9adgUja' +
-  'kH7b+bcU56E0BZASuV9eDBY3L4BzCn5sQJhRl/cXJJKWdh8vSY7a9RP5IuoqXWtb' +
-  'BZfHtY2tHlJep+GXVLw6D7EIwZh8u7iGP1poZm1uwbg8N+Dx+2SZoV3WNsMgGPAh' +
-  'Dj+HmAxpT07CuknUk6SIdqturyRODYUWlO6ccr89KTtLEfeANiKCjDqffo1U7mwl' +
-  'ZCLyk2Jn/gtXNGycXZeejNl67OpXursgYSTDCIPmHowIaJVSaAbHbVsAqJm+ukSu' +
-  'ewIDAQAB';
+  'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxUmEfNBUkOoB341SDMb2' +
+  'mqMPzzBZ47nUJbNMwMyb3YDP7wH6R5JUANvdDkSbFtS80MUul/If/rQfjkPFVgwf' +
+  'WU3ulAXHZazNobptg0pO1rYVLoLsTIZnMR0AUsUzqPp66+FWuDWNKEp760PHRIcf' +
+  '9C07mMAFFP7QITwWp+mms6PXz9/npf1g7l1w8ke9uHabBLY/KRpKp86b44w+nLfW' +
+  'Ht8lFZescFzdq0lu8ad7jEtQLfVtwnZ+YSS4Im2j4eKhticA0Q7uSKacXUnCtS7g' +
+  'xIqYCiEtODhzlCcDqInNarbATNqONvRPFR1sswjoYO77EXvrkv08pCpb+ngIifdH' +
+  'cQIDAQAB';
