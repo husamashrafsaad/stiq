@@ -6,10 +6,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.ServiceConnection
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
@@ -22,33 +24,26 @@ import IPtProxy.Controller
 import IPtProxy.IPtProxy
 import IPtProxy.OnTransportEvents
 import org.torproject.jni.TorService
+import java.io.BufferedReader
 import java.io.File
+import java.io.InputStreamReader
+import java.io.PrintWriter
+import java.io.OutputStreamWriter
 
 /**
  * StiqTorModule — bundled Tor daemon + obfs4/Snowflake via IPtProxy 5.x (PLAN.md Step 4).
  *
- * Dependencies (app/build.gradle):
- *   info.guardianproject:tor-android:0.4.8.22   (gpmaven)
- *   com.netzarchitekten:IPtProxy:5.5.0            (Maven Central)
- *   androidx.localbroadcastmanager:localbroadcastmanager:1.1.0 (Google)
+ * Key layout (confirmed from logcat):
+ *   TorService data dir : getDir("TorService", MODE_PRIVATE)  → app_TorService/
+ *   torrc location      : app_TorService/torrc                 ← we write here
+ *   Tor DataDirectory   : app_TorService/data/                 ← set in torrc
+ *   Control socket      : app_TorService/data/ControlSocket    ← we connect here
+ *   SOCKS port          : 9050                                 ← TorService default
  *
- * JS contract (client/src/tor/nativeBackend.ts):
- *   startTor(config)  → Promise<void>
- *   stopTor()         → Promise<void>
- *
- * Emits "StiqTorStatus" events:
- *   {kind:"starting"}
- *   {kind:"bootstrapping", percent:N, summary:"..."}
- *   {kind:"connected", socks:{host:"127.0.0.1", port:N}}
- *   {kind:"error", message:"..."}
- *   {kind:"stopped"}
- *
- * Flow:
- *   App WebSocket → Tor SOCKS → IPtProxy obfs4 (socks5 proxy) → Bridge → Tor Network → .onion
- *
- * IPtProxy 5.x uses Controller class; obfs4 starts as a local SOCKS5 proxy on an
- * auto-assigned port, then Tor is configured with
- * "ClientTransportPlugin obfs4 socks5 127.0.0.1:<port>" (no exec binary).
+ * TorService can run in a separate process (different PID). Broadcast receivers and
+ * LocalBinder don't work across processes, so we use the Tor control socket as the
+ * single reliable status path. A global broadcast receiver is registered as a fast
+ * path for same-process configurations.
  */
 class StiqTorModule(private val reactContext: ReactApplicationContext) :
     ReactContextBaseJavaModule(reactContext) {
@@ -57,51 +52,126 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
 
     // ── State ──────────────────────────────────────────────────────────────────────────────
 
-    private var torService: TorService? = null
     private var ptController: Controller? = null
     private var startPromise: Promise? = null
     private var lastSocksPort = 9050
+    private var receiverRegistered = false
+    @Volatile private var controlSocketActive = false
 
-    // ── Tor service connection ─────────────────────────────────────────────────────────────
+    // ── Service connection (just to start TorService; status via control socket) ──────────
 
     private val serviceConnection = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-            torService = (binder as? TorService.LocalBinder)?.service
-        }
-        override fun onServiceDisconnected(name: ComponentName?) {
-            torService = null
-        }
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {}
+        override fun onServiceDisconnected(name: ComponentName?) {}
     }
 
-    // ── Bootstrap event receiver ───────────────────────────────────────────────────────────
+    // ── Global broadcast receiver (fast path; may not fire if TorService is a separate proc) ─
 
-    private val statusReceiver = object : BroadcastReceiver() {
+    private val globalStatusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val status = intent?.getStringExtra(TorService.EXTRA_STATUS) ?: return
-            handleBootstrapStatus(status)
+            handleBroadcastStatus(status)
         }
     }
 
-    private fun handleBootstrapStatus(status: String) {
+    private fun handleBroadcastStatus(status: String) {
         when {
-            status.contains("Bootstrapped", ignoreCase = true) -> {
-                val pct = BOOTSTRAP_PCT.find(status)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-                val summary = status.substringAfter("): ").trim().ifEmpty { status }
-                if (pct >= 100) {
+            status == TorService.STATUS_ON -> {
+                if (startPromise != null) {
                     emitConnected(lastSocksPort)
                     startPromise?.resolve(null)
                     startPromise = null
-                } else {
-                    emitBootstrapping(pct, summary)
+                    controlSocketActive = false
                 }
             }
-            status.contains("ERR", ignoreCase = true) ||
-            status.contains("error", ignoreCase = true) -> {
-                emitError(status)
-                startPromise?.resolve(null)
-                startPromise = null
-            }
+            status == TorService.STATUS_STARTING -> emitBootstrapping(50, "Connecting…")
+            status == TorService.STATUS_OFF || status == "STOPPING" -> emitStopped()
         }
+    }
+
+    // ── Tor control socket ─────────────────────────────────────────────────────────────────
+
+    private fun startControlSocketMonitor(torDataDir: File) {
+        if (controlSocketActive) return
+        controlSocketActive = true
+
+        Thread {
+            val socketFile = File(torDataDir, "ControlSocket")
+            val cookieFile = File(torDataDir, "control_auth_cookie")
+
+            // Wait up to 45 s for TorService to create the socket.
+            val deadline = System.currentTimeMillis() + 45_000
+            while (!socketFile.exists() && System.currentTimeMillis() < deadline) {
+                try { Thread.sleep(300) } catch (_: InterruptedException) { return@Thread }
+            }
+
+            if (!socketFile.exists() || !controlSocketActive) {
+                controlSocketActive = false
+                return@Thread
+            }
+
+            try {
+                val localSock = LocalSocket()
+                localSock.connect(
+                    LocalSocketAddress(socketFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM)
+                )
+
+                val out = PrintWriter(OutputStreamWriter(localSock.outputStream, Charsets.US_ASCII))
+                val inBuf = BufferedReader(InputStreamReader(localSock.inputStream, Charsets.US_ASCII))
+
+                fun cmd(line: String): List<String> {
+                    out.print("$line\r\n"); out.flush()
+                    val reply = mutableListOf<String>()
+                    while (true) {
+                        val l = inBuf.readLine() ?: break
+                        reply.add(l)
+                        if (l.length >= 4 && l[3] == ' ') break  // final reply line
+                    }
+                    return reply
+                }
+
+                // Try NULL auth, then cookie auth.
+                var auth = cmd("AUTHENTICATE \"\"")
+                if (auth.isEmpty() || !auth[0].startsWith("250")) {
+                    if (cookieFile.exists()) {
+                        val hex = cookieFile.readBytes().joinToString("") { "%02x".format(it) }
+                        auth = cmd("AUTHENTICATE $hex")
+                    }
+                }
+                if (auth.isEmpty() || !auth[0].startsWith("250")) {
+                    localSock.close()
+                    controlSocketActive = false
+                    return@Thread
+                }
+
+                cmd("SETEVENTS STATUS_CLIENT")
+
+                // Stream events until we see 100% or we're told to stop.
+                while (controlSocketActive) {
+                    val line = inBuf.readLine() ?: break
+                    // 650 STATUS_CLIENT NOTICE BOOTSTRAP PROGRESS=100 TAG=done SUMMARY=Done
+                    if (!line.contains("BOOTSTRAP") || !line.contains("PROGRESS=")) continue
+                    val pct = Regex("PROGRESS=(\\d+)").find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                    val summary = Regex("SUMMARY=(.+)").find(line)?.groupValues?.get(1)?.trimEnd() ?: "Connecting"
+                    if (pct >= 100) {
+                        if (startPromise != null) {
+                            emitConnected(lastSocksPort)
+                            startPromise?.resolve(null)
+                            startPromise = null
+                        }
+                        controlSocketActive = false
+                        break
+                    } else if (pct > 0) {
+                        emitBootstrapping(pct, summary)
+                    }
+                }
+
+                try { out.print("QUIT\r\n"); out.flush() } catch (_: Exception) {}
+                try { localSock.close() } catch (_: Exception) {}
+            } catch (_: Exception) {}
+
+            controlSocketActive = false
+        }.start()
     }
 
     // ── React methods ──────────────────────────────────────────────────────────────────────
@@ -111,47 +181,59 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         startPromise = promise
         emitStarting()
 
-        // Heavy I/O (PT binary init, torrc write) runs on a background thread.
-        // bindService() and startForegroundService() must be called from the main thread,
-        // so they are dispatched via Handler(mainLooper) after setup completes.
         Thread {
             try {
                 val transport = config.getString("transport") ?: "obfs4"
-                // Use 9150 to avoid colliding with a system Tor on 9050.
                 val requestedSocksPort = if (config.hasKey("socksPort")) config.getInt("socksPort") else 0
-                val socksPort = if (requestedSocksPort > 0) requestedSocksPort else 9150
+                val socksPort = if (requestedSocksPort > 0) requestedSocksPort else 9050
                 lastSocksPort = socksPort
 
-                // Write torrc to the directory tor-android's TorService expects by default.
-                val dataDir = config.getString("dataDir")
-                    ?: (reactContext.filesDir.absolutePath + "/torproject/tor")
-                val ptStateDir = reactContext.cacheDir.absolutePath + "/pt"
-                File(dataDir).mkdirs()
-                File(ptStateDir).mkdirs()
+                // TorService reads its torrc from getDir("TorService", MODE_PRIVATE)/torrc.
+                val torServiceDir = reactContext.getDir("TorService", Context.MODE_PRIVATE)
+                val torDataDir = File(torServiceDir, "data").also { it.mkdirs() }
+                val ptStateDir = File(reactContext.cacheDir, "pt").also { it.mkdirs() }
 
-                // 1. Start IPtProxy transport and get its local SOCKS5 port
-                val ptPort = startPt(transport, ptStateDir)
+                val ptPort = startPt(transport, ptStateDir.absolutePath)
 
-                // 2. Build and write torrc
                 val bridgeLines = config.getArray("bridgeLines")
                     ?: throw IllegalArgumentException("bridgeLines is required")
-                val torrc = buildTorrc(transport, ptPort, socksPort, dataDir, bridgeLines)
-                File(dataDir, "torrc").writeText(torrc)
+                val torrc = buildTorrc(transport, ptPort, socksPort, torDataDir.absolutePath, bridgeLines)
+                File(torServiceDir, "torrc").writeText(torrc)
 
-                // 3. Register receiver + bind service on the main thread.
-                //    bindService() requires a thread with a Looper (main thread).
-                //    We do NOT call startForegroundService() — that imposes a 5-second deadline
-                //    for TorService to call startForeground(), which it misses on first run
-                //    because it extracts Tor binaries from the APK (can take >5s).
-                //    BIND_AUTO_CREATE starts the service implicitly; TorService calls
-                //    startForeground() on its own schedule with no deadline.
+                // Start monitoring the control socket BEFORE binding (it waits for the socket
+                // file to appear, so the ordering doesn't matter).
+                startControlSocketMonitor(torDataDir)
+
                 val intent = Intent(reactContext, TorService::class.java)
-                    .putExtra("torrc", "$dataDir/torrc")
+                    .putExtra("org.torproject.android.intent.extra.PACKAGE_NAME", reactContext.packageName)
+                    .putExtra("org.torproject.android.intent.extra.SERVICE_PACKAGE_NAME", reactContext.packageName)
 
                 Handler(Looper.getMainLooper()).post {
+                    // Register the global broadcast receiver as a fast path.
+                    if (!receiverRegistered) {
+                        try {
+                            @Suppress("UnspecifiedRegisterReceiverFlag")
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                reactContext.registerReceiver(
+                                    globalStatusReceiver,
+                                    IntentFilter(TorService.ACTION_STATUS),
+                                    Context.RECEIVER_NOT_EXPORTED
+                                )
+                            } else {
+                                reactContext.registerReceiver(
+                                    globalStatusReceiver,
+                                    IntentFilter(TorService.ACTION_STATUS)
+                                )
+                            }
+                            receiverRegistered = true
+                        } catch (_: Exception) {}
+                    }
+
+                    // Android 12+ blocks startService() when app is briefly in background.
+                    // Swallow the exception; bindService(BIND_AUTO_CREATE) starts TorService anyway.
+                    try { reactContext.startService(intent) } catch (_: Exception) {}
+
                     try {
-                        LocalBroadcastManager.getInstance(reactContext)
-                            .registerReceiver(statusReceiver, IntentFilter(TorService.ACTION_STATUS))
                         reactContext.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
                     } catch (e: Exception) {
                         emitError("service bind failed: ${e.message}")
@@ -160,7 +242,7 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                     }
                 }
 
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 emitError(e.message ?: "startTor failed")
                 promise.resolve(null)
                 startPromise = null
@@ -170,12 +252,12 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
 
     @ReactMethod
     fun stopTor(promise: Promise) {
-        try {
-            LocalBroadcastManager.getInstance(reactContext)
-                .unregisterReceiver(statusReceiver)
-            reactContext.unbindService(serviceConnection)
-            torService = null
-        } catch (_: Exception) {}
+        controlSocketActive = false
+        if (receiverRegistered) {
+            try { reactContext.unregisterReceiver(globalStatusReceiver) } catch (_: Exception) {}
+            receiverRegistered = false
+        }
+        try { reactContext.unbindService(serviceConnection) } catch (_: Exception) {}
         try {
             ptController?.stop(IPtProxy.Obfs4)
             ptController?.stop(IPtProxy.Snowflake)
@@ -193,9 +275,7 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     private fun startPt(transport: String, stateDir: String): Int {
         val ctrl = Controller(
             stateDir,
-            false,   // enableLogging — suppress to avoid writing PII
-            false,   // unsafeLogging
-            "ERR",   // logLevel — minimal
+            false, false, "ERR",
             object : OnTransportEvents {
                 override fun connected(name: String?) {}
                 override fun error(name: String?, error: java.lang.Exception?) {
@@ -205,13 +285,8 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
             }
         )
         ptController = ctrl
-
-        // Start the transport; it assigns an ephemeral local port automatically.
-        // null proxy = direct outbound (the bridge itself is the remote peer).
         val ptName = if (transport == "snowflake") IPtProxy.Snowflake else IPtProxy.Obfs4
         ctrl.start(ptName, null)
-
-        // Port() returns the SOCKS5 port the PT is now listening on.
         val port = ctrl.port(ptName).toInt()
         check(port > 0) { "IPtProxy failed to start $transport (port=$port)" }
         return port
@@ -226,13 +301,12 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     ): String = buildString {
         appendLine("DataDirectory $dataDir")
         appendLine("SOCKSPort 127.0.0.1:$socksPort")
-        // IPtProxy 5.x: socks5 proxy mode — no exec binary needed
         appendLine("ClientTransportPlugin $transport socks5 127.0.0.1:$ptPort")
         appendLine("UseBridges 1")
         for (i in 0 until bridgeLines.size()) {
             appendLine("Bridge ${bridgeLines.getString(i)}")
         }
-        appendLine("Log err stderr")
+        appendLine("Log notice stderr")
         appendLine("SafeLogging 1")
     }
 
@@ -271,8 +345,4 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
 
     private fun emitStopped() =
         emit(WritableNativeMap().apply { putString("kind", "stopped") })
-
-    companion object {
-        private val BOOTSTRAP_PCT = Regex("""Bootstrapped\s+(\d+)%""", RegexOption.IGNORE_CASE)
-    }
 }
