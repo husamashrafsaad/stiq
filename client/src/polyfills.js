@@ -1,0 +1,79 @@
+/**
+ * Global polyfills — imported as the FIRST statement in index.js so these
+ * are set before any library code runs. No `import` statements here so
+ * Babel does not hoist deps above the polyfill assignments.
+ *
+ * Hermes on some React Native 0.76 builds does not expose TextDecoder /
+ * TextEncoder in the global scope; @noble/hashes and nostr-tools require them
+ * for UTF-8 string ↔ Uint8Array conversion during Schnorr signing and event
+ * serialisation.
+ */
+
+// Polyfill globalThis.crypto.getRandomValues for Hermes (used by @noble/hashes,
+// nostr-tools, and our blind-RSA blinding factor generation).
+// Must be the first import so all downstream libs see it immediately.
+require('react-native-get-random-values');
+
+// RFC 3629 UTF-8 decode (all Unicode planes including surrogates).
+if (typeof TextDecoder === 'undefined') {
+  global.TextDecoder = class TextDecoder {
+    decode(input) {
+      if (input == null) return '';
+      const bytes = ArrayBuffer.isView(input)
+        ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+        : new Uint8Array(input);
+      let out = '';
+      let i = 0;
+      while (i < bytes.length) {
+        const b0 = bytes[i++];
+        if (b0 < 0x80) {
+          out += String.fromCharCode(b0);
+        } else if ((b0 & 0xe0) === 0xc0) {
+          out += String.fromCharCode(((b0 & 0x1f) << 6) | (bytes[i++] & 0x3f));
+        } else if ((b0 & 0xf0) === 0xe0) {
+          const b1 = bytes[i++] & 0x3f;
+          const b2 = bytes[i++] & 0x3f;
+          out += String.fromCharCode(((b0 & 0x0f) << 12) | (b1 << 6) | b2);
+        } else {
+          const b1 = bytes[i++] & 0x3f;
+          const b2 = bytes[i++] & 0x3f;
+          const b3 = bytes[i++] & 0x3f;
+          const cp = ((b0 & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3;
+          const u = cp - 0x10000;
+          out += String.fromCharCode(0xd800 + (u >> 10), 0xdc00 + (u & 0x3ff));
+        }
+      }
+      return out;
+    }
+  };
+}
+
+// RFC 3629 UTF-8 encode (all Unicode planes).
+if (typeof TextEncoder === 'undefined') {
+  global.TextEncoder = class TextEncoder {
+    encode(str) {
+      const bytes = [];
+      for (let i = 0; i < str.length; ) {
+        let c = str.charCodeAt(i++);
+        if (c >= 0xd800 && c <= 0xdbff) {
+          c = 0x10000 + ((c - 0xd800) << 10) + (str.charCodeAt(i++) - 0xdc00);
+        }
+        if (c < 0x80) {
+          bytes.push(c);
+        } else if (c < 0x800) {
+          bytes.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+        } else if (c < 0x10000) {
+          bytes.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+        } else {
+          bytes.push(
+            0xf0 | (c >> 18),
+            0x80 | ((c >> 12) & 0x3f),
+            0x80 | ((c >> 6) & 0x3f),
+            0x80 | (c & 0x3f),
+          );
+        }
+      }
+      return new Uint8Array(bytes);
+    }
+  };
+}

@@ -4,14 +4,19 @@
  * dumb. State (enrollment, lock, connection, feed) is supplied by App.tsx.
  */
 import React from 'react';
+import type {Event} from 'nostr-tools/pure';
 import type {ConnectionState} from '../connection';
 import type {LockState} from '../lock/autolock';
 import type {Feed} from '../feed/feed';
+import type {VoteDirection} from '../feed/voting';
+import type {CommentNode} from '../feed/thread';
 import type {Conversation} from '../dm/conversations';
+import type {Channel, ChannelMetadata} from '../channels/channels';
 import {resolveScreen} from './route';
 import {OnboardingScreen} from './screens/OnboardingScreen';
 import {LockScreen} from './screens/LockScreen';
 import {MainScreen} from './screens/MainScreen';
+import type {Session} from '../onboarding/enrollment';
 
 export interface AppShellProps {
   enrolled: boolean;
@@ -19,15 +24,22 @@ export interface AppShellProps {
   connection: ConnectionState;
   feed: Feed;
   inbox: Conversation[];
+  channels: Channel[];
+  onEnroll?: (session: Session, pin: string, duressPin: string) => Promise<void>;
   onSubmit: (content: string, tags: string[]) => void;
   onSendDm: (peer: string, text: string) => void;
+  onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
+  onCreateChannel: (meta: ChannelMetadata) => void;
+  onPostToChannel: (channelId: string, content: string) => void;
+  onGetThread: (postId: string) => CommentNode[];
+  onGetChannelMessages: (channelId: string) => Event[];
 }
 
 export function AppShell(props: AppShellProps): React.JSX.Element {
   const screen = resolveScreen({enrolled: props.enrolled, lock: props.lock});
   switch (screen) {
     case 'onboarding':
-      return <OnboardingScreen />;
+      return <OnboardingScreen connection={props.connection} onEnroll={props.onEnroll} />;
     case 'lock':
       return <LockScreen />;
     case 'feed':
@@ -35,9 +47,15 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
         <MainScreen
           feed={props.feed}
           inbox={props.inbox}
+          channels={props.channels}
           connection={props.connection}
           onSubmit={props.onSubmit}
           onSendDm={props.onSendDm}
+          onVote={props.onVote}
+          onCreateChannel={props.onCreateChannel}
+          onPostToChannel={props.onPostToChannel}
+          onGetThread={props.onGetThread}
+          onGetChannelMessages={props.onGetChannelMessages}
         />
       );
   }

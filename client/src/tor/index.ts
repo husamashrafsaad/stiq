@@ -14,16 +14,16 @@ export type {TorBackend} from './backend';
 import {TorManager, type TorManagerOptions} from './TorManager';
 import type {TorBackend} from './backend';
 import {NativeTorBackend, getNativeTorModule} from './nativeBackend';
-import {OrbotBackend} from './backend.orbot';
+import {UnavailableTorBackend} from './backend.fake';
 
 /**
- * Pick the real native backend if present, otherwise the Orbot backend.
- * Orbot VPN mode routes all device traffic through Tor transparently — no bundled
- * daemon needed. There is deliberately no clearnet backend to fall back to.
+ * Returns the real native Tor backend (StiqTor native module) when the module is linked,
+ * otherwise an UnavailableTorBackend that immediately goes offline.  There is no clearnet
+ * fallback — if the native module is absent the app surfaces an offline state.
  */
 export function createTorBackend(): TorBackend {
   const native = getNativeTorModule();
-  return native ? new NativeTorBackend(native) : new OrbotBackend();
+  return native ? new NativeTorBackend(native) : new UnavailableTorBackend();
 }
 
 export function createTorManager(options?: TorManagerOptions): TorManager {

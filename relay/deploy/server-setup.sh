@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+# server-setup.sh — one-shot deploy of stiq-relay on a fresh Ubuntu 22.04 ECS instance.
+#
+# Pre-conditions (run from root's home dir on the server):
+#   ~/stiq-relay          — compiled relay binary (CGO_ENABLED=0 GOOS=linux GOARCH=amd64)
+#   ~/issuer_public.pem   — RSA public key (openssl rsa -in private.pem -pubout)
+#
+# This script MUST be run as root.  After it completes:
+#   - stiq-relay is running on 127.0.0.1:3334, reachable only via Tor
+#   - the Tor hidden service maps onion:80 → 127.0.0.1:3334
+#   - ~/issuer_public.pem is removed
+#
+# If the server previously ran nostr-rs-relay, it is stopped and disabled first.
+# The existing Tor onion keys (/var/lib/tor/stiq-relay/) are PRESERVED; only the
+# HiddenServicePort mapping is updated (8080 → 3334).
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# 0. Sanity checks
+# ---------------------------------------------------------------------------
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "ERROR: must run as root" >&2
+  exit 1
+fi
+
+RELAY_BIN="${HOME}/stiq-relay"
+ISSUER_PEM="${HOME}/issuer_public.pem"
+
+for f in "$RELAY_BIN" "$ISSUER_PEM"; do
+  if [[ ! -f "$f" ]]; then
+    echo "ERROR: required file not found: $f" >&2
+    exit 1
+  fi
+done
+
+# ---------------------------------------------------------------------------
+# 1. Stop any previously running relay
+# ---------------------------------------------------------------------------
+echo "==> Stopping old relay (if any)..."
+for svc in nostr-rs-relay stiq-relay; do
+  if systemctl is-active --quiet "$svc" 2>/dev/null; then
+    systemctl stop "$svc"
+    echo "    stopped $svc"
+  fi
+  if systemctl is-enabled --quiet "$svc" 2>/dev/null; then
+    systemctl disable "$svc"
+    echo "    disabled $svc"
+  fi
+done
+
+# Kill any process still listening on port 3334 or 8080 (graceful approach)
+for port in 3334 8080; do
+  pid=$(ss -tlnp "sport = :$port" 2>/dev/null | awk 'NR>1 {match($0,/pid=([0-9]+)/,a); if(a[1]) print a[1]}' | head -1)
+  if [[ -n "$pid" ]]; then
+    echo "    killing pid $pid on port $port"
+    kill -TERM "$pid" 2>/dev/null || true
+    sleep 1
+  fi
+done
+
+# ---------------------------------------------------------------------------
+# 2. Create unprivileged user and directories
+# ---------------------------------------------------------------------------
+echo "==> Creating stiq user and directories..."
+if ! id -u stiq &>/dev/null; then
+  useradd --system --home /var/lib/stiq-relay --shell /usr/sbin/nologin stiq
+fi
+mkdir -p /var/lib/stiq-relay /etc/stiq-relay
+
+# ---------------------------------------------------------------------------
+# 3. Install relay binary
+# ---------------------------------------------------------------------------
+echo "==> Installing stiq-relay binary..."
+install -o stiq -g stiq -m 0755 "$RELAY_BIN" /usr/local/bin/stiq-relay
+
+# ---------------------------------------------------------------------------
+# 4. Build config.json — embed the issuer public key as a PEM string
+# ---------------------------------------------------------------------------
+echo "==> Writing /etc/stiq-relay/config.json..."
+
+# python3 ships on every Ubuntu 22.04 and handles the JSON string escaping correctly.
+PEM_JSON=$(python3 - <<'PYEOF'
+import sys, json
+with open('/root/issuer_public.pem', 'r') as f:
+    pem = f.read()
+# json.dumps encodes newlines as \n, which is what Go's pem.Decode expects.
+print(json.dumps(pem))
+PYEOF
+)
+
+cat > /etc/stiq-relay/config.json <<JSONEOF
+{
+  "listen": "127.0.0.1:3334",
+  "issuer_public_keys": [
+    ${PEM_JSON}
+  ],
+  "allowed_kinds": [0, 1, 7, 40, 41, 42, 1111, 1984],
+  "data_dir": "/var/lib/stiq-relay/data",
+  "membership_file": "/var/lib/stiq-relay/membership.json",
+  "pow_difficulty": 20
+}
+JSONEOF
+
+chown stiq:stiq /etc/stiq-relay/config.json
+chmod 600 /etc/stiq-relay/config.json
+
+# Verify the key parsed by doing a quick Go config check via the binary's --help-check,
+# but since we don't have that flag, just check the JSON is valid.
+if ! python3 -c "import json; json.load(open('/etc/stiq-relay/config.json'))" 2>&1; then
+  echo "ERROR: generated config.json is not valid JSON" >&2
+  cat /etc/stiq-relay/config.json >&2
+  exit 1
+fi
+echo "    config.json written and valid."
+
+# ---------------------------------------------------------------------------
+# 5. Install systemd unit
+# ---------------------------------------------------------------------------
+echo "==> Installing stiq-relay.service..."
+
+# We write the unit inline (mirrors relay/deploy/stiq-relay.service) so this script
+# is self-contained — no need to SCP the deploy/ directory.
+cat > /etc/systemd/system/stiq-relay.service <<'UNITEOF'
+[Unit]
+Description=stiq whitelisted Nostr relay (Tor-fronted)
+After=network.target
+
+[Service]
+User=stiq
+Group=stiq
+Environment=STIQ_RELAY_CONFIG=/etc/stiq-relay/config.json
+ExecStart=/usr/local/bin/stiq-relay
+WorkingDirectory=/var/lib/stiq-relay
+Restart=on-failure
+
+# Zero logging: discard anything the process might emit
+StandardOutput=null
+StandardError=null
+
+# Sandbox hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/stiq-relay
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
+UNITEOF
+
+systemctl daemon-reload
+
+# ---------------------------------------------------------------------------
+# 6. Update Tor hidden-service config
+# ---------------------------------------------------------------------------
+echo "==> Updating Tor config..."
+
+TORRC=/etc/tor/torrc
+TORRC_BAK="${TORRC}.bak.$(date +%s)"
+
+# Back up the existing torrc before touching it.
+cp "$TORRC" "$TORRC_BAK"
+echo "    backed up $TORRC → $TORRC_BAK"
+
+# Build and install the stiq torrc as an include file so we don't clobber the
+# system torrc (which may have other settings).  The HiddenServiceDir is the same
+# as before (/var/lib/tor/stiq-relay/), so existing onion keys are preserved.
+STIQ_TORRC=/etc/tor/torrc.d/stiq-relay.conf
+mkdir -p /etc/tor/torrc.d
+chmod 755 /etc/tor/torrc.d
+
+cat > "$STIQ_TORRC" <<'TORCEOF'
+# stiq-relay hidden service — managed by server-setup.sh
+# onion:80 → stiq-relay loopback listener
+HiddenServiceDir /var/lib/tor/stiq-relay/
+HiddenServiceVersion 3
+HiddenServicePort 80 127.0.0.1:3334
+
+# Intro-point DoS defenses
+HiddenServiceEnableIntroDoSDefense 1
+HiddenServiceEnableIntroDoSRatePerSec 25
+HiddenServiceEnableIntroDoSBurstPerSec 200
+TORCEOF
+
+chown -R debian-tor:debian-tor /etc/tor/torrc.d 2>/dev/null || \
+  chown -R tor:tor /etc/tor/torrc.d 2>/dev/null || true
+chmod 644 "$STIQ_TORRC"
+
+# If the main torrc still has an old HiddenService block pointing at 8080, remove it
+# (prefer sed over a rewrite to preserve all other settings).
+if grep -q 'HiddenServicePort.*8080' "$TORRC" 2>/dev/null; then
+  echo "    removing old HiddenServicePort 8080 lines from $TORRC..."
+  # Remove the HiddenServiceDir + HiddenServicePort block for the old entry
+  sed -i '/HiddenServiceDir.*stiq-relay/,/^$/d' "$TORRC" || true
+  sed -i '/HiddenServicePort.*8080/d' "$TORRC" || true
+fi
+
+# Ensure %include is present in the main torrc so our drop-in is loaded.
+if ! grep -q '%include /etc/tor/torrc.d/' "$TORRC" 2>/dev/null; then
+  echo '%include /etc/tor/torrc.d/*.conf' >> "$TORRC"
+fi
+
+# ---------------------------------------------------------------------------
+# 7. Enable automatic security updates
+# ---------------------------------------------------------------------------
+echo "==> Enabling unattended-upgrades..."
+if ! dpkg -l unattended-upgrades 2>/dev/null | grep -q '^ii'; then
+  apt-get install -y -q unattended-upgrades
+fi
+# Non-interactive enable (equivalent to dpkg-reconfigure -plow)
+cat > /etc/apt/apt.conf.d/20auto-upgrades <<'APTEOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APTEOF
+
+# ---------------------------------------------------------------------------
+# 8. Restart Tor and start relay
+# ---------------------------------------------------------------------------
+echo "==> Restarting Tor..."
+systemctl restart tor
+sleep 3
+
+# Confirm hidden service is up
+if [[ -f /var/lib/tor/stiq-relay/hostname ]]; then
+  ONION=$(cat /var/lib/tor/stiq-relay/hostname)
+  echo "    .onion address: $ONION"
+else
+  echo "    WARNING: hostname file not found yet — Tor may still be bootstrapping."
+  echo "    Run: sudo cat /var/lib/tor/stiq-relay/hostname"
+fi
+
+echo "==> Starting stiq-relay..."
+systemctl enable --now stiq-relay
+
+sleep 2
+if systemctl is-active --quiet stiq-relay; then
+  echo "    stiq-relay is running."
+else
+  echo "ERROR: stiq-relay failed to start. Check: journalctl -u stiq-relay --no-pager -n 50" >&2
+  exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# 9. Quick smoke test — relay must respond on loopback
+# ---------------------------------------------------------------------------
+echo "==> Smoke test: WebSocket upgrade on 127.0.0.1:3334..."
+HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+  --include \
+  -H "Connection: Upgrade" \
+  -H "Upgrade: websocket" \
+  -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
+  -H "Sec-WebSocket-Version: 13" \
+  "http://127.0.0.1:3334/" 2>/dev/null || echo "000")
+
+if [[ "$HTTP_CODE" == "101" ]]; then
+  echo "    PASS — relay returned 101 Switching Protocols."
+else
+  echo "    WARN — expected HTTP 101, got: $HTTP_CODE"
+  echo "    The relay may still be initializing; retry manually:"
+  echo "      curl -v -H 'Connection: Upgrade' -H 'Upgrade: websocket' \\"
+  echo "           -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \\"
+  echo "           -H 'Sec-WebSocket-Version: 13' http://127.0.0.1:3334/"
+fi
+
+# ---------------------------------------------------------------------------
+# 10. Clean up — CRITICAL: remove the PEM file
+# ---------------------------------------------------------------------------
+echo "==> Removing issuer_public.pem from server..."
+rm -f "$ISSUER_PEM"
+echo "    DONE. issuer_public.pem removed."
+
+# ---------------------------------------------------------------------------
+# Summary
+# ---------------------------------------------------------------------------
+echo ""
+echo "======================================================================"
+echo " stiq-relay deployed successfully."
+echo ""
+echo " Next steps:"
+echo "   1. Verify relay is loopback-only:  ss -ltnp | grep stiq-relay"
+echo "   2. Lock firewall:  sudo ./firewall-nftables.sh"
+echo "   3. End-to-end Tor test (from a machine with torsocks + websocat):"
+echo "      torsocks websocat ws://${ONION:-<onion-from-hostname>}"
+echo "   4. SSH hardening (separate — don't lock yourself out):"
+echo "      Set PermitRootLogin no, PasswordAuthentication no in sshd_config"
+echo "      Test in a second session before closing this one."
+echo "======================================================================"

@@ -35,7 +35,7 @@ export interface PublishResult {
   message: string;
 }
 
-const DEFAULT_PUBLISH_TIMEOUT_MS = 15_000;
+const DEFAULT_PUBLISH_TIMEOUT_MS = 60_000;
 
 export class RelayClient {
   private readonly subId: string;

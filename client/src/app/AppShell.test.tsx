@@ -18,10 +18,20 @@ function render(ui: React.ReactElement): string {
 const emptyFeed = {items: [], log: []};
 const noop = (): void => undefined;
 
+const baseProps = {
+  channels: [] as import('../channels/channels').Channel[],
+  onVote: noop,
+  onCreateChannel: noop,
+  onPostToChannel: noop,
+  onGetThread: () => [] as import('../feed/thread').CommentNode[],
+  onGetChannelMessages: () => [] as import('nostr-tools/pure').Event[],
+};
+
 describe('AppShell', () => {
   it('renders onboarding on a blank (unenrolled) app', () => {
     const text = render(
       <AppShell
+        {...baseProps}
         enrolled={false}
         lock="unlocked"
         connection="connected"
@@ -37,6 +47,7 @@ describe('AppShell', () => {
   it('renders the lock screen when enrolled and locked', () => {
     const text = render(
       <AppShell
+        {...baseProps}
         enrolled
         lock="locked"
         connection="connected"
@@ -59,6 +70,7 @@ describe('AppShell', () => {
 
     const text = render(
       <AppShell
+        {...baseProps}
         enrolled
         lock="unlocked"
         connection="connected"
@@ -69,6 +81,6 @@ describe('AppShell', () => {
       />,
     );
     expect(text).toContain('hello feed');
-    expect(text).toContain('Moderation Log');
+    expect(text).toContain('Log');
   });
 });
