@@ -30,15 +30,30 @@ export const DEFAULT_OBFS4_BRIDGES: readonly string[] = [
 ];
 
 /**
- * Snowflake bridge line using the public Snowflake broker/fronts. Verify these values
- * against the current Tor Browser defaults before shipping.
+ * Snowflake bridge lines — current Tor Browser built-in defaults (tor-browser-build
+ * pt_config.json, Bug 41574, Oct 2025). Both bridges share the same CDN77 broker front;
+ * they differ only in relay IP/fingerprint.
+ *
+ * The `ice=` list MUST carry multiple STUN servers: NAT traversal for the WebRTC rendezvous
+ * needs several reachable STUN endpoints. A single STUN server (e.g. only Google's) makes
+ * the rendezvous fail when that one is rate-limited or blocked — Tor then stalls at
+ * "Bootstrapped 10% (conn_done)" because it connected to the PT but never found a proxy.
  */
+const SNOWFLAKE_BROKER =
+  'url=https://1098762253.rsc.cdn77.org/ ' +
+  'fronts=www.cdn77.com,www.phpmyadmin.net ' +
+  'ice=stun:stun.l.google.com:19302,stun:stun.antisip.com:3478,' +
+  'stun:stun.bluesip.net:3478,stun:stun.dus.net:3478,stun:stun.epygi.com:3478,' +
+  'stun:stun.sonetel.com:3478,stun:stun.uls.co.za:3478,stun:stun.voipgate.com:3478,' +
+  'stun:stun.voys.nl:3478 utls-imitate=hellorandomizedalpn';
+
 export const DEFAULT_SNOWFLAKE_BRIDGES: readonly string[] = [
   'snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 ' +
     'fingerprint=2B280B23E1107BB62ABFC40DDCC8824814F80A72 ' +
-    'url=https://1098762253.rsc.cdn77.org/ ' +
-    'fronts=www.cdn77.com,www.phpmyadmin.net ' +
-    'ice=stun:stun.l.google.com:19302 utls-imitate=hellorandomizedalpn',
+    SNOWFLAKE_BROKER,
+  'snowflake 192.0.2.4:80 8838024498816A039FCBBAB14E6F40A0843051FA ' +
+    'fingerprint=8838024498816A039FCBBAB14E6F40A0843051FA ' +
+    SNOWFLAKE_BROKER,
 ];
 
 /** The default bridge lines for a transport. */

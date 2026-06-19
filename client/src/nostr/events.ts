@@ -29,8 +29,13 @@ export const Kind = {
 export type KindValue = (typeof Kind)[keyof typeof Kind];
 
 /**
- * Kinds the client subscribes to on the feed. kind 1059 (DMs) is included so the inbox
- * (Step 16/17) receives gift wraps over the same connection.
+ * Kinds the client subscribes to on the FIREHOSE feed (one broad, unscoped REQ). kind 1059
+ * (DMs) is included so the inbox (Step 16/17) receives gift wraps over the same connection.
+ *
+ * Channels (NIP-28 kinds 40/41/42) and profiles (kind 0) are deliberately EXCLUDED here:
+ * the relay's RequireScopedDiscovery (§3.8) rejects any subscription touching those kinds
+ * unless it is scoped by author/id/#e, to prevent enumeration of the channel/profile set.
+ * They must be fetched via separate scoped subscriptions, never this firehose.
  */
 export const SUBSCRIBED_KINDS: number[] = [
   Kind.Post,

@@ -12,6 +12,7 @@ import type {VoteDirection} from '../feed/voting';
 import type {CommentNode} from '../feed/thread';
 import type {Conversation} from '../dm/conversations';
 import type {Channel, ChannelMetadata} from '../channels/channels';
+import type {UnlockOutcome} from '../lock/controller';
 import {resolveScreen} from './route';
 import {OnboardingScreen} from './screens/OnboardingScreen';
 import {LockScreen} from './screens/LockScreen';
@@ -29,6 +30,8 @@ export interface AppShellProps {
   incomingResponseCode?: string | null;
   onResponseCodeConsumed?: () => void;
   onEnroll?: (session: Session, pin: string, duressPin: string) => Promise<void>;
+  /** Verifies a PIN on the lock screen (standard unlock vs duress wipe). */
+  onSubmitPin?: (pin: string) => Promise<UnlockOutcome>;
   onSubmit: (content: string, tags: string[]) => void;
   onSendDm: (peer: string, text: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
@@ -51,7 +54,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
         />
       );
     case 'lock':
-      return <LockScreen />;
+      return <LockScreen onSubmitPin={props.onSubmitPin} />;
     case 'feed':
       return (
         <MainScreen

@@ -80,7 +80,7 @@ function App(): React.JSX.Element {
     const store = new InMemoryEventStore();
     let relay: RelayClient | null = null;
 
-    const manager = createTorManager({transport: 'snowflake', bootstrapTimeoutMs: 5 * 60 * 1000});
+    const manager = createTorManager({transport: 'obfs4', bootstrapTimeoutMs: 5 * 60 * 1000});
 
     const runtime = new AppRuntime({
       secureStorage: tryCreateSecureStorage(),
@@ -160,6 +160,9 @@ function App(): React.JSX.Element {
       onEnroll={async (session, pin, duressPin) => {
         await runtimeRef.current?.completeEnrollment(session, pin, duressPin);
       }}
+      onSubmitPin={async pin =>
+        (await runtimeRef.current?.submitPin(pin)) ?? 'rejected'
+      }
       onSubmit={(content, tags) => {
         void runtimeRef.current?.post(content, tags);
       }}
