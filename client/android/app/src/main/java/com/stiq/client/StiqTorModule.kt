@@ -144,6 +144,14 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                     return@Thread
                 }
 
+                // Query actual SOCKS port (needed when SOCKSPort is "auto").
+                val socksInfo = cmd("GETINFO net/listeners/socks")
+                val socksPort = socksInfo
+                    .firstOrNull { it.startsWith("250") }
+                    ?.let { Regex(":(\\d+)").find(it)?.groupValues?.get(1)?.toIntOrNull() }
+                    ?: lastSocksPort
+                lastSocksPort = socksPort
+
                 cmd("SETEVENTS STATUS_CLIENT")
 
                 // Stream events until we see 100% or we're told to stop.
@@ -197,7 +205,7 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
 
                 val bridgeLines = config.getArray("bridgeLines")
                     ?: throw IllegalArgumentException("bridgeLines is required")
-                val torrc = buildTorrc(transport, ptPort, socksPort, torDataDir.absolutePath, bridgeLines)
+                val torrc = buildTorrc(transport, ptPort, torDataDir.absolutePath, bridgeLines)
                 File(torServiceDir, "torrc").writeText(torrc)
 
                 // Start monitoring the control socket BEFORE binding (it waits for the socket
@@ -295,12 +303,11 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     private fun buildTorrc(
         transport: String,
         ptPort: Int,
-        socksPort: Int,
         dataDir: String,
         bridgeLines: ReadableArray,
     ): String = buildString {
         appendLine("DataDirectory $dataDir")
-        appendLine("SOCKSPort 127.0.0.1:$socksPort")
+        appendLine("SOCKSPort auto")
         appendLine("ClientTransportPlugin $transport socks5 127.0.0.1:$ptPort")
         appendLine("UseBridges 1")
         for (i in 0 until bridgeLines.size()) {
