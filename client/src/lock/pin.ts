@@ -10,6 +10,7 @@
  * rate-limit attempts; the injectable `HashFn` is the seam for that. The default uses a
  * single SHA-256 via WebCrypto.
  */
+import {sha256} from '@noble/hashes/sha2.js';
 import type {SecureStorage} from '../keys/keystore';
 import {bytesToHex, hexToBytes} from '../util/hex';
 import {randomBytes} from '../util/random';
@@ -22,16 +23,8 @@ const STANDARD_ITEM = 'stiq.pin.standard';
 const DURESS_ITEM = 'stiq.pin.duress';
 const SALT_BYTES = 16;
 
-interface WebCryptoSubtleLike {
-  subtle: {digest(algorithm: string, data: Uint8Array): Promise<ArrayBuffer>};
-}
-
-/** Default PIN hash: SHA-256 via WebCrypto (Node + RN-with-polyfill). */
-export const webcryptoSha256: HashFn = async data => {
-  const webcrypto = (globalThis as unknown as {crypto: WebCryptoSubtleLike}).crypto;
-  const digest = await webcrypto.subtle.digest('SHA-256', data);
-  return new Uint8Array(digest);
-};
+/** Default PIN hash: SHA-256 via @noble/hashes (pure JS, works in Hermes). */
+export const webcryptoSha256: HashFn = async data => sha256(data);
 
 export class PinVault {
   constructor(
