@@ -72,7 +72,12 @@ function saveMods(list) {
 const INVITE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // base32-ish, no O/I/0/1
 
 function generateInviteCode() {
-  const rand = (n) => Array.from({length: n}, () => INVITE_CHARS[Math.floor(Math.random() * INVITE_CHARS.length)]).join('');
+  const rand = (n) => {
+    const bytes = new Uint8Array(n);
+    crypto.getRandomValues(bytes);
+    // Modulo bias is negligible: 256 % 32 === 0 (INVITE_CHARS.length is 32).
+    return Array.from(bytes, b => INVITE_CHARS[b % INVITE_CHARS.length]).join('');
+  };
   return `STIQ-${rand(4)}-${rand(4)}`;
 }
 

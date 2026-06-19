@@ -63,7 +63,7 @@ function App(): React.JSX.Element {
     const store = new InMemoryEventStore();
     let relay: RelayClient | null = null;
 
-    const manager = createTorManager();
+    const manager = createTorManager({transport: 'snowflake', bootstrapTimeoutMs: 5 * 60 * 1000});
 
     const runtime = new AppRuntime({
       secureStorage: tryCreateSecureStorage(),
@@ -93,6 +93,12 @@ function App(): React.JSX.Element {
       if (state === 'offline' || state === 'disconnected') {
         relay?.close();
         relay = null;
+        // Auto-retry: stop cleanly first, then reconnect after a pause.
+        if (state === 'offline') {
+          setTimeout(() => {
+            void manager.disconnect().then(() => manager.connect());
+          }, 10_000);
+        }
       }
     });
 

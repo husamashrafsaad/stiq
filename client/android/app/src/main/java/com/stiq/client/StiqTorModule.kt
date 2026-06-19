@@ -54,7 +54,8 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
 
     private var ptController: Controller? = null
     private var startPromise: Promise? = null
-    private var lastSocksPort = 9050
+    private val fixedSocksPort = 9050
+    private var lastSocksPort = fixedSocksPort
     private var receiverRegistered = false
     @Volatile private var controlSocketActive = false
 
@@ -189,6 +190,14 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         startPromise = promise
         emitStarting()
 
+        // Stop any running pluggable transport before creating a new one — prevents a
+        // port-conflict crash when startTor is called again without a prior stopTor.
+        try {
+            ptController?.stop(IPtProxy.Obfs4)
+            ptController?.stop(IPtProxy.Snowflake)
+        } catch (_: Exception) {}
+        ptController = null
+
         Thread {
             try {
                 val transport = config.getString("transport") ?: "obfs4"
@@ -265,7 +274,10 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
             try { reactContext.unregisterReceiver(globalStatusReceiver) } catch (_: Exception) {}
             receiverRegistered = false
         }
+        // Unbind first, then stop — order matters: stopService() without an active binding
+        // can be a no-op if the service was only started via bindService().
         try { reactContext.unbindService(serviceConnection) } catch (_: Exception) {}
+        try { reactContext.stopService(Intent(reactContext, TorService::class.java)) } catch (_: Exception) {}
         try {
             ptController?.stop(IPtProxy.Obfs4)
             ptController?.stop(IPtProxy.Snowflake)
@@ -307,12 +319,15 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         bridgeLines: ReadableArray,
     ): String = buildString {
         appendLine("DataDirectory $dataDir")
-        appendLine("SOCKSPort auto")
+        appendLine("SOCKSPort 9050")
         appendLine("ClientTransportPlugin $transport socks5 127.0.0.1:$ptPort")
         appendLine("UseBridges 1")
         for (i in 0 until bridgeLines.size()) {
             appendLine("Bridge ${bridgeLines.getString(i)}")
         }
+        // Disable conflux (multi-path circuit stitching) — causes circuit failures on
+        // some Tor versions when connecting to onion services over bridge transports.
+        appendLine("ConfluxEnabled 0")
         appendLine("Log notice stderr")
         appendLine("SafeLogging 1")
     }

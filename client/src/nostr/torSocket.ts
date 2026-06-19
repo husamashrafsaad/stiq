@@ -74,8 +74,11 @@ export function createTorRelaySocket(manager: TorManager, onionUrl: string): Rel
   });
 
   // Start connection — RelayClient's onOpen callback fires when the socket opens.
+  // On failure (SOCKS unreachable, circuit down), fire onClose so RelayClient and
+  // callers know the socket is dead rather than silently waiting for the publish timer.
   void native.connect(onionUrl, socks.host, socks.port).catch(() => {
     sub.remove();
+    onCloseCb?.();
   });
 
   return {
