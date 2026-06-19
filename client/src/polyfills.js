@@ -9,6 +9,11 @@
  * serialisation.
  */
 
+// Polyfill globalThis.crypto.getRandomValues for Hermes (used by @noble/hashes,
+// nostr-tools, and our blind-RSA blinding factor generation).
+// Must be the first import so all downstream libs see it immediately.
+require('react-native-get-random-values');
+
 // RFC 3629 UTF-8 decode (all Unicode planes including surrogates).
 if (typeof TextDecoder === 'undefined') {
   global.TextDecoder = class TextDecoder {

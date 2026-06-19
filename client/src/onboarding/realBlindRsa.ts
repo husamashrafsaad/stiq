@@ -55,11 +55,13 @@ export class RealBlindRsa implements BlindRsaClient {
     const m = new forge.jsbn.BigInteger(forge.util.bytesToHex(em), 16);
 
     // Generate a random blinding factor r in [2, n-1].
+    // Use globalThis.crypto — bare `crypto` is not a global in Hermes/React Native.
+    const wCrypto = (globalThis as unknown as {crypto: Crypto}).crypto;
     const kBytes = Math.ceil(n.bitLength() / 8);
     let r: forge.jsbn.BigInteger;
     do {
       const rRaw = new Uint8Array(kBytes);
-      crypto.getRandomValues(rRaw);
+      wCrypto.getRandomValues(rRaw);
       r = new forge.jsbn.BigInteger(u8ToHex(rRaw), 16).mod(n);
     } while (r.compareTo(forge.jsbn.BigInteger.ONE) <= 0);
 
