@@ -23,7 +23,7 @@ import {
 } from 'react-native';
 import type {TextInput as TextInputType} from 'react-native';
 import {Enrollment} from '../../onboarding/enrollment';
-import {MockBlindRsa} from '../../onboarding/blindrsa';
+import {RealBlindRsa} from '../../onboarding/realBlindRsa';
 import type {Session} from '../../onboarding/enrollment';
 import type {ConnectionState} from '../../connection';
 import {describeConnection} from '../../connection';
@@ -60,7 +60,7 @@ export function OnboardingScreen({connection = 'disconnected', onEnroll}: Onboar
     setError('');
     setBusy(true);
     try {
-      const blindRsa = new MockBlindRsa();
+      const blindRsa = new RealBlindRsa();
       const {enrollment, requestQr: requestCode} = await Enrollment.begin(COMMUNITY, blindRsa);
       setStep({kind: 'exchange', enrollment, requestCode});
     } catch (e) {
@@ -124,8 +124,10 @@ export function OnboardingScreen({connection = 'disconnected', onEnroll}: Onboar
     try {
       await onEnroll?.(step.session, pin, duressPin);
       setStep({kind: 'done'});
-    } catch {
-      setError('Enrollment failed. Secure storage may be unavailable on this build.');
+    } catch (e) {
+      setError(
+        e instanceof Error ? e.message : 'Enrollment failed. Try again.',
+      );
     } finally {
       setBusy(false);
     }
