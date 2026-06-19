@@ -6,7 +6,7 @@
 export const APP_NAME = 'stiq';
 
 /** Auto-lock threshold in milliseconds (PLAN.md §3.5). */
-export const AUTO_LOCK_MS = 60_000;
+export const AUTO_LOCK_MS = 5 * 60_000; // 5 minutes
 
 /**
  * Hard invariant: the client never opens a clearnet connection to the relay.

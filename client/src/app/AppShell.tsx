@@ -32,6 +32,8 @@ export interface AppShellProps {
   onEnroll?: (session: Session, pin: string, duressPin: string) => Promise<void>;
   /** Verifies a PIN on the lock screen (standard unlock vs duress wipe). */
   onSubmitPin?: (pin: string) => Promise<UnlockOutcome>;
+  /** Called on any user interaction; resets the auto-lock inactivity timer. */
+  onUserActivity?: () => void;
   onSubmit: (content: string, tags: string[]) => void;
   onSendDm: (peer: string, text: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
@@ -62,6 +64,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           inbox={props.inbox}
           channels={props.channels}
           connection={props.connection}
+          onUserActivity={props.onUserActivity}
           onSubmit={props.onSubmit}
           onSendDm={props.onSendDm}
           onVote={props.onVote}

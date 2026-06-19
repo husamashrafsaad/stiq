@@ -231,6 +231,11 @@ export class AppRuntime {
     // Don't throw — the user is enrolled and the lock screen will appear.
   }
 
+  /** Reset the inactivity timer — call on any user interaction. */
+  touch(): void {
+    this.autolock.touch();
+  }
+
   async submitPin(pin: string): Promise<UnlockOutcome> {
     if (!this.lockController) {
       return 'rejected';

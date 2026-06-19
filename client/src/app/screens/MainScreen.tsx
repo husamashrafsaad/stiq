@@ -44,6 +44,7 @@ export interface MainScreenProps {
   inbox: Conversation[];
   channels: Channel[];
   connection: ConnectionState;
+  onUserActivity?: () => void;
   onSubmit: (content: string, tags: string[]) => void;
   onSendDm: (peer: string, text: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
@@ -58,6 +59,7 @@ export function MainScreen({
   inbox,
   channels,
   connection,
+  onUserActivity,
   onSubmit,
   onSendDm,
   onVote,
@@ -88,7 +90,7 @@ export function MainScreen({
   const threadNodes: CommentNode[] = openPost ? onGetThread(openPost.id) : [];
 
   return (
-    <SafeAreaView style={styles.root}>
+    <SafeAreaView style={styles.root} onTouchStart={onUserActivity}>
       <View style={styles.header}>
         <Image source={RamLogo} style={styles.logo} resizeMode="contain" />
       </View>

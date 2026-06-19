@@ -116,7 +116,7 @@ function App(): React.JSX.Element {
         if (state === 'offline') {
           setTimeout(() => {
             void manager.disconnect().then(() => manager.connect());
-          }, 10_000);
+          }, 30_000);
         }
       }
     });
@@ -160,6 +160,7 @@ function App(): React.JSX.Element {
       onEnroll={async (session, pin, duressPin) => {
         await runtimeRef.current?.completeEnrollment(session, pin, duressPin);
       }}
+      onUserActivity={() => runtimeRef.current?.touch()}
       onSubmitPin={async pin =>
         (await runtimeRef.current?.submitPin(pin)) ?? 'rejected'
       }
