@@ -2,16 +2,24 @@
  * PostCard — one Reddit-style feed card (PLAN.md §2 / Step 12). Presentational only.
  */
 import React from 'react';
-import {StyleSheet, Text, View} from 'react-native';
+import {Pressable, StyleSheet, Text, View} from 'react-native';
 import type {FeedItem} from '../feed';
+import type {VoteDirection} from '../voting';
+import {VoteBar} from './VoteBar';
+
+export interface PostCardProps {
+  item: FeedItem;
+  onVote?: (direction: VoteDirection) => void;
+  onPress?: () => void;
+}
 
 function shortNpub(npub: string): string {
   return npub.length > 16 ? `${npub.slice(0, 12)}…${npub.slice(-4)}` : npub;
 }
 
-export function PostCard({item}: {item: FeedItem}): React.JSX.Element {
+export function PostCard({item, onVote, onPress}: PostCardProps): React.JSX.Element {
   return (
-    <View style={styles.card}>
+    <Pressable style={styles.card} onPress={onPress}>
       <Text style={styles.author}>{shortNpub(item.author)}</Text>
       <Text style={styles.content}>{item.content}</Text>
       {item.tags.length > 0 && (
@@ -23,7 +31,15 @@ export function PostCard({item}: {item: FeedItem}): React.JSX.Element {
           ))}
         </View>
       )}
-    </View>
+      <View style={styles.footer}>
+        {onVote ? (
+          <VoteBar score={item.score} onVote={onVote} />
+        ) : (
+          <Text style={styles.score}>{item.score > 0 ? `+${item.score}` : item.score}</Text>
+        )}
+        <Text style={styles.threadHint}>comments →</Text>
+      </View>
+    </Pressable>
   );
 }
 
@@ -48,4 +64,12 @@ const styles = StyleSheet.create({
     marginRight: 6,
     marginBottom: 4,
   },
+  footer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 10,
+  },
+  score: {fontSize: 13, color: '#8a8a8a'},
+  threadHint: {fontSize: 12, color: '#444'},
 });

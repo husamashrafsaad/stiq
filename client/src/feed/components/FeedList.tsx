@@ -4,9 +4,16 @@
 import React from 'react';
 import {FlatList, StyleSheet, Text, View} from 'react-native';
 import type {FeedItem} from '../feed';
+import type {VoteDirection} from '../voting';
 import {PostCard} from './PostCard';
 
-export function FeedList({items}: {items: FeedItem[]}): React.JSX.Element {
+export interface FeedListProps {
+  items: FeedItem[];
+  onVote?: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
+  onItemPress?: (item: FeedItem) => void;
+}
+
+export function FeedList({items, onVote, onItemPress}: FeedListProps): React.JSX.Element {
   if (items.length === 0) {
     return (
       <View style={styles.empty}>
@@ -18,7 +25,13 @@ export function FeedList({items}: {items: FeedItem[]}): React.JSX.Element {
     <FlatList
       data={items}
       keyExtractor={item => item.id}
-      renderItem={({item}) => <PostCard item={item} />}
+      renderItem={({item}) => (
+        <PostCard
+          item={item}
+          onVote={onVote ? dir => onVote(item.id, item.authorPubkey, dir) : undefined}
+          onPress={onItemPress ? () => onItemPress(item) : undefined}
+        />
+      )}
     />
   );
 }

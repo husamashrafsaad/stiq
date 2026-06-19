@@ -41,7 +41,8 @@ async function requestNotificationPermission(): Promise<void> {
     typeof Platform.Version === 'number' &&
     Platform.Version >= 33
   ) {
-    await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
+    const perm = PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS;
+    if (perm) { await PermissionsAndroid.request(perm); }
   }
 }
 
@@ -50,6 +51,7 @@ const INITIAL: AppSnapshot = {
   lock: 'locked',
   feed: {items: [], log: []},
   inbox: [],
+  channels: [],
 };
 
 function App(): React.JSX.Element {
@@ -121,6 +123,7 @@ function App(): React.JSX.Element {
       connection={connection}
       feed={snapshot.feed}
       inbox={snapshot.inbox}
+      channels={snapshot.channels}
       onEnroll={async (session, pin, duressPin) => {
         await runtimeRef.current?.completeEnrollment(session, pin, duressPin);
       }}
@@ -130,6 +133,19 @@ function App(): React.JSX.Element {
       onSendDm={(peer, text) => {
         void runtimeRef.current?.sendDM(peer, text);
       }}
+      onVote={(postId, authorPubkey, direction) => {
+        void runtimeRef.current?.vote(postId, authorPubkey, direction);
+      }}
+      onCreateChannel={meta => {
+        void runtimeRef.current?.createChannel(meta);
+      }}
+      onPostToChannel={(channelId, content) => {
+        void runtimeRef.current?.postToChannel(channelId, content);
+      }}
+      onGetThread={postId => runtimeRef.current?.getThread(postId) ?? []}
+      onGetChannelMessages={channelId =>
+        runtimeRef.current?.getChannelMessages(channelId) ?? []
+      }
     />
   );
 }

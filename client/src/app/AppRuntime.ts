@@ -26,6 +26,9 @@ import {createAnonymousComment} from '../anoncomment/comment';
 import {
   createChannel as signChannelCreate,
   broadcastToChannel as signChannelMessage,
+  channelMessages,
+  parseChannel,
+  type Channel,
   type ChannelMetadata,
 } from '../channels/channels';
 import {Kind} from '../nostr/events';
@@ -33,6 +36,7 @@ import {buildConversations, type Conversation} from '../dm/conversations';
 import {MODERATOR_NPUBS, moderatorPubkeySet} from '../moderation/moderators';
 import {SessionManager} from '../onboarding/session';
 import type {Session} from '../onboarding/enrollment';
+import {buildThread, type CommentNode} from '../feed/thread';
 
 const EMPTY_FEED: Feed = {items: [], log: []};
 
@@ -55,6 +59,7 @@ export interface AppSnapshot {
   lock: LockState;
   feed: Feed;
   inbox: Conversation[];
+  channels: Channel[];
 }
 
 export class AppRuntime {
@@ -103,7 +108,23 @@ export class AppRuntime {
         ? buildFeed(this.deps.store, this.deps.moderators ?? MODERATOR_NPUBS)
         : EMPTY_FEED,
       inbox: this.enrolled ? this.inbox : [],
+      channels: this.enrolled ? this.listChannels() : [],
     };
+  }
+
+  getThread(postId: string): CommentNode[] {
+    return buildThread(this.deps.store, postId);
+  }
+
+  getChannelMessages(channelId: string): Event[] {
+    return channelMessages(this.deps.store, channelId);
+  }
+
+  private listChannels(): Channel[] {
+    return this.deps.store
+      .query({kinds: [Kind.ChannelCreate]})
+      .map(parseChannel)
+      .filter((c): c is Channel => c !== null);
   }
 
   /** Create a channel owned by this account (§3.7), publish it, and cache it. */
