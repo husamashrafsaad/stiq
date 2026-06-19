@@ -20,6 +20,7 @@ import {createServer} from 'http';
 import {readFileSync, writeFileSync, existsSync} from 'fs';
 import {fileURLToPath, pathToFileURL} from 'url';
 import {dirname, join} from 'path';
+import QRCode from 'qrcode';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = parseInt(process.argv[2] ?? '7799', 10);
@@ -120,7 +121,12 @@ async function blindSign(requestCode) {
 
   const blindedMsg = Buffer.from(blindedB64, 'base64');
   const blindSig = await suite.blindSign(privateKey, blindedMsg);
-  return RESP_PREFIX + Buffer.from(blindSig).toString('base64');
+  const sigB64 = Buffer.from(blindSig).toString('base64');
+  const responseCode = RESP_PREFIX + sigB64;
+  // Deep-link URL: scanning this QR with the phone camera opens the STIQ app at
+  // the exact step where the response is needed. base64 is URL-encoded so +/= survive.
+  const responseUrl = 'stiq://cred-resp?data=' + encodeURIComponent(sigB64);
+  return {responseCode, responseUrl};
 }
 
 // ── HTTP server ───────────────────────────────────────────────────────────────
@@ -134,11 +140,39 @@ const server = createServer(async (req, res) => {
     try {
       const body = await readBody(req);
       const {requestCode} = JSON.parse(body);
-      const responseCode = await blindSign(requestCode);
-      json(res, {responseCode});
+      const {responseCode, responseUrl} = await blindSign(requestCode);
+      json(res, {responseCode, responseUrl});
     } catch (e) {
       json(res, {error: e.message}, 400);
     }
+    return;
+  }
+
+  // ── QR code generation ─────────────────────────────────────────────────────
+  // Returns an SVG QR code for any data string. Used by the UI for community codes,
+  // invite codes, and response codes.
+  if (req.method === 'GET' && url.pathname === '/api/qr') {
+    const data = url.searchParams.get('data');
+    if (!data) { res.writeHead(400); res.end('Missing data'); return; }
+    try {
+      const svg = await QRCode.toString(decodeURIComponent(data), {
+        type: 'svg', errorCorrectionLevel: 'M', margin: 1,
+      });
+      res.writeHead(200, {'Content-Type': 'image/svg+xml', 'Cache-Control': 'no-store'});
+      res.end(svg);
+    } catch (e) {
+      res.writeHead(500); res.end(e.message);
+    }
+    return;
+  }
+
+  // ── Serve jsQR browser bundle for webcam scanning ──────────────────────────
+  if (req.method === 'GET' && url.pathname === '/jsqr.js') {
+    try {
+      const p = join(__dirname, 'node_modules/jsqr/dist/jsQR.js');
+      res.writeHead(200, {'Content-Type': 'text/javascript', 'Cache-Control': 'max-age=3600'});
+      res.end(readFileSync(p));
+    } catch { res.writeHead(404); res.end(); }
     return;
   }
 
@@ -241,6 +275,7 @@ const HTML = `<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Stiq Organizer</title>
+<script src="/jsqr.js"></script>
 <style>
   :root {
     --bg: #0b0b0b; --surface: #111; --border: #222; --accent: #2b5fac;
@@ -335,12 +370,19 @@ const HTML = `<!DOCTYPE html>
     <button class="btn" onclick="generateInvite()">+ Generate invite code</button>
   </div>
 
-  <div id="new-invite-box" style="display:none">
-    <div class="big-code" id="new-invite-code">
-      <button class="copy-btn" onclick="copyNewInvite()">Copy</button>
-      <span id="new-invite-text"></span>
+  <div id="new-invite-box" style="display:none; margin-top:16px">
+    <div style="display:flex; gap:20px; flex-wrap:wrap; align-items:center">
+      <div style="background:#fff; padding:8px; border-radius:8px; flex:0 0 auto">
+        <img id="new-invite-qr" width="140" height="140" alt="Invite QR" style="display:block">
+      </div>
+      <div style="flex:1">
+        <div class="big-code" id="new-invite-code" style="font-size:18px">
+          <button class="copy-btn" onclick="copyNewInvite()">Copy</button>
+          <span id="new-invite-text"></span>
+        </div>
+        <div class="alert alert-ok" style="margin-top:10px; font-size:12px">Share this code (or QR) with one person only. Single use — expires after enrollment.</div>
+      </div>
     </div>
-    <div class="alert alert-ok" style="margin-top:12px">Share this code with one person only. It expires after a single use.</div>
   </div>
 
   <div id="invite-error" class="alert alert-err" style="margin-top:12px; display:none"></div>
@@ -363,54 +405,73 @@ const HTML = `<!DOCTYPE html>
 <!-- ── COMMUNITY CODE ────────────────────────────────────────────────────── -->
 <section id="tab-community">
   <h2>Community Code</h2>
-  <p class="sub">Share this with members who want to join. It contains the relay address and your issuer public key — no secrets. Members also need a personal invite code (see Invites tab).</p>
+  <p class="sub">Share this QR with members. It encodes the relay address and your issuer public key — no secrets. Members also need a personal invite code (see Invites tab).</p>
 
-  <label>Community code (share with new members)</label>
-  <div class="code-box" id="community-code-box">
-    Loading…
-    <button class="copy-btn" onclick="copyCode()">Copy</button>
+  <div style="display:flex; gap:32px; flex-wrap:wrap; align-items:flex-start; margin-top:8px">
+    <div style="flex:0 0 auto">
+      <div id="community-qr" style="background:#fff; padding:8px; border-radius:8px; display:inline-block">
+        <img id="community-qr-img" width="180" height="180" alt="Community QR" style="display:block">
+      </div>
+      <div class="row" style="margin-top:10px; justify-content:center">
+        <button class="btn btn-ghost btn-sm" onclick="copyCode()">📋 Copy code text</button>
+      </div>
+    </div>
+    <div style="flex:1; min-width:220px">
+      <label style="margin-top:0">Full community code</label>
+      <div class="code-box" id="community-code-box" style="font-size:11px; word-break:break-all">Loading…<button class="copy-btn" onclick="copyCode()">Copy</button></div>
+      <label>Relay onion</label>
+      <div class="code-box" style="color:#cfcfcf; font-size:11px">ws://3uuljqeievngydytuwjxviz4wjf3pjajqpxjv722pnjtbym5jq7iayyd.onion</div>
+    </div>
   </div>
-
-  <div class="row" style="margin-top:16px">
-    <button class="btn btn-ghost btn-sm" onclick="copyCode()">📋 Copy full code</button>
-  </div>
-
-  <hr class="divider">
-
-  <label>Relay onion address</label>
-  <div class="code-box" style="color: #cfcfcf">ws://3uuljqeievngydytuwjxviz4wjf3pjajqpxjv722pnjtbym5jq7iayyd.onion</div>
-
-  <label style="margin-top:18px">Issuer public key (RSA SPKI, base64)</label>
-  <div class="code-box" id="pubkey-box" style="word-break:break-all">Loading…</div>
 </section>
 
 <!-- ── SIGN MEMBER ───────────────────────────────────────────────────────── -->
 <section id="tab-sign">
   <h2>Sign Member Enrollment</h2>
-  <p class="sub">A new member generates a request code in the app's onboarding flow. Paste it here, sign it, and send the response code back to them. The invite code embedded in the request is validated and marked spent automatically.</p>
+  <p class="sub">
+    Member opens the STIQ app → enters invite code → app shows a <strong>Request Code</strong>.<br>
+    Scan it here with your webcam, or paste it below → click Sign → show the <strong>Response QR</strong> to the member to scan.
+  </p>
 
-  <div class="step-tag">from member</div>
-  <label>Member's request code</label>
-  <textarea id="req-input" rows="4" placeholder="stiq:cred-req:1;STIQ-XXXX-XXXX;…" spellcheck="false"></textarea>
+  <!-- Webcam scanner -->
+  <div style="margin-bottom:20px">
+    <button class="btn btn-ghost" id="scan-btn" onclick="startScan()">📷 Scan request QR from phone screen</button>
+    <button class="btn btn-ghost" id="stop-scan-btn" onclick="stopScan()" style="display:none">⏹ Stop camera</button>
+    <div id="scan-box" style="display:none; margin-top:12px; position:relative">
+      <video id="scan-video" autoplay muted playsinline style="width:100%; max-width:480px; border-radius:8px; background:#000"></video>
+      <canvas id="scan-canvas" style="display:none"></canvas>
+      <div id="scan-overlay" style="position:absolute; top:8px; left:8px; background:rgba(0,0,0,.6); color:#4caf80; font-size:12px; padding:4px 8px; border-radius:4px">Scanning…</div>
+    </div>
+  </div>
+
+  <div class="step-tag">from member's phone</div>
+  <label>Member's request code (paste or scan above)</label>
+  <textarea id="req-input" rows="3" placeholder="stiq:cred-req:1;STIQ-XXXX-XXXX;…" spellcheck="false"></textarea>
 
   <div class="row">
     <button class="btn" id="sign-btn" onclick="doSign()">Sign →</button>
     <button class="btn btn-ghost" onclick="clearSign()">Clear</button>
   </div>
 
-  <div id="sign-result" style="margin-top:20px; display:none">
-    <div class="step-tag">send to member</div>
-    <label>Response code (give this back to the member)</label>
-    <div class="code-box" style="position:relative">
-      <span id="resp-output"></span>
-      <button class="copy-btn" onclick="copyResp()">Copy</button>
-    </div>
-    <div class="row">
-      <button class="btn btn-ghost btn-sm" onclick="copyResp()">📋 Copy response code</button>
-    </div>
-    <div class="alert alert-ok" style="margin-top:16px">
-      ✓ Signed. The invite code has been marked as used. Send the response code to the member — they paste it into the final onboarding step.
-      The member's identity remains unknown to you; you only signed a blinded token.
+  <div id="sign-result" style="margin-top:24px; display:none">
+    <div class="step-tag">show to member — they scan this with their phone camera</div>
+    <div style="display:flex; gap:24px; flex-wrap:wrap; align-items:flex-start; margin-top:12px">
+      <div style="flex:0 0 auto; text-align:center">
+        <div style="background:#fff; padding:10px; border-radius:10px; display:inline-block">
+          <img id="resp-qr-img" width="220" height="220" alt="Response QR" style="display:block">
+        </div>
+        <div style="font-size:11px; color:#4caf80; margin-top:8px">Member scans → app opens automatically</div>
+      </div>
+      <div style="flex:1; min-width:200px">
+        <label style="margin-top:0">Response code (if manual paste needed)</label>
+        <div class="code-box" style="font-size:10px; word-break:break-all; position:relative; min-height:60px">
+          <span id="resp-output"></span>
+          <button class="copy-btn" onclick="copyResp()">Copy</button>
+        </div>
+        <div class="alert alert-ok" style="margin-top:12px; font-size:12px">
+          ✓ Signed. Invite code marked used. The member's identity is unknown to you — you only signed a blinded token.
+        </div>
+      </div>
     </div>
   </div>
 
@@ -471,6 +532,7 @@ async function generateInvite() {
     if (d.error) throw new Error(d.error);
     newInviteCode = d.code;
     document.getElementById('new-invite-text').textContent = d.code;
+    document.getElementById('new-invite-qr').src = qrSrc(d.code);
     document.getElementById('new-invite-box').style.display = 'block';
     loadInviteList();
   } catch(e) {
@@ -515,14 +577,20 @@ async function revokeInvite(code) {
   loadInviteList();
 }
 
+// ── QR helpers ──────────────────────────────────────────────────────────────
+function qrSrc(data) {
+  return '/api/qr?data=' + encodeURIComponent(data);
+}
+
 // ── Community code ─────────────────────────────────────────────────────────
 async function loadCommunityCode() {
   const r = await fetch('/api/community-code');
   const d = await r.json();
   communityCode = d.communityCode;
-  document.getElementById('community-code-box').textContent = communityCode;
-  document.querySelector('#community-code-box').insertAdjacentHTML('beforeend', '<button class="copy-btn" onclick="copyCode()">Copy</button>');
-  document.getElementById('pubkey-box').textContent = d.issuerPubKey;
+  const box = document.getElementById('community-code-box');
+  box.textContent = communityCode;
+  box.insertAdjacentHTML('beforeend', '<button class="copy-btn" onclick="copyCode()">Copy</button>');
+  document.getElementById('community-qr-img').src = qrSrc(communityCode);
 }
 function copyCode() { navigator.clipboard.writeText(communityCode); }
 
@@ -534,7 +602,7 @@ async function doSign() {
   const resultEl = document.getElementById('sign-result');
   errEl.style.display = 'none';
   resultEl.style.display = 'none';
-  if (!reqCode) return;
+  if (!reqCode) { errEl.textContent = '✗ Paste or scan the member\'s request code first.'; errEl.style.display='block'; return; }
   btn.innerHTML = '<span class="spinner"></span> Signing…';
   btn.disabled = true;
   try {
@@ -543,7 +611,10 @@ async function doSign() {
     if (d.error) throw new Error(d.error);
     respText = d.responseCode;
     document.getElementById('resp-output').textContent = respText;
+    // QR encodes the deep-link URL (stiq://cred-resp?data=…) so member can scan with camera
+    document.getElementById('resp-qr-img').src = qrSrc(d.responseUrl);
     resultEl.style.display = 'block';
+    stopScan();
     loadInviteList();
   } catch(e) {
     errEl.textContent = '✗ ' + e.message;
@@ -557,8 +628,58 @@ function clearSign() {
   document.getElementById('req-input').value = '';
   document.getElementById('sign-result').style.display = 'none';
   document.getElementById('sign-error').style.display = 'none';
+  stopScan();
 }
 function copyResp() { navigator.clipboard.writeText(respText); }
+
+// ── Webcam QR scanner ───────────────────────────────────────────────────────
+let scanStream = null;
+let scanRafId = null;
+
+async function startScan() {
+  const box = document.getElementById('scan-box');
+  const video = document.getElementById('scan-video');
+  const canvas = document.getElementById('scan-canvas');
+  const overlay = document.getElementById('scan-overlay');
+  try {
+    scanStream = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'environment'}});
+    video.srcObject = scanStream;
+    box.style.display = 'block';
+    document.getElementById('scan-btn').style.display = 'none';
+    document.getElementById('stop-scan-btn').style.display = 'inline-flex';
+    overlay.textContent = 'Scanning…';
+
+    function tick() {
+      if (video.readyState === video.HAVE_ENOUGH_DATA) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(video, 0, 0);
+        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const code = jsQR(imageData.data, imageData.width, imageData.height, {inversionAttempts: 'dontInvert'});
+        if (code && code.data.startsWith('stiq:cred-req:')) {
+          document.getElementById('req-input').value = code.data;
+          overlay.textContent = '✓ Scanned!';
+          overlay.style.color = '#4caf80';
+          setTimeout(stopScan, 800);
+        }
+      }
+      scanRafId = requestAnimationFrame(tick);
+    }
+    scanRafId = requestAnimationFrame(tick);
+  } catch(e) {
+    document.getElementById('sign-error').textContent = '✗ Camera access denied: ' + e.message;
+    document.getElementById('sign-error').style.display = 'block';
+  }
+}
+
+function stopScan() {
+  if (scanStream) { scanStream.getTracks().forEach(t => t.stop()); scanStream = null; }
+  if (scanRafId) { cancelAnimationFrame(scanRafId); scanRafId = null; }
+  document.getElementById('scan-box').style.display = 'none';
+  document.getElementById('scan-btn').style.display = 'inline-flex';
+  document.getElementById('stop-scan-btn').style.display = 'none';
+}
 
 // ── Moderators ─────────────────────────────────────────────────────────────
 async function loadMods() {

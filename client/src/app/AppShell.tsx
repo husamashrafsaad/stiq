@@ -25,6 +25,9 @@ export interface AppShellProps {
   feed: Feed;
   inbox: Conversation[];
   channels: Channel[];
+  /** Set when the organizer response QR was scanned via deep link (stiq://cred-resp). */
+  incomingResponseCode?: string | null;
+  onResponseCodeConsumed?: () => void;
   onEnroll?: (session: Session, pin: string, duressPin: string) => Promise<void>;
   onSubmit: (content: string, tags: string[]) => void;
   onSendDm: (peer: string, text: string) => void;
@@ -39,7 +42,14 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   const screen = resolveScreen({enrolled: props.enrolled, lock: props.lock});
   switch (screen) {
     case 'onboarding':
-      return <OnboardingScreen connection={props.connection} onEnroll={props.onEnroll} />;
+      return (
+        <OnboardingScreen
+          connection={props.connection}
+          onEnroll={props.onEnroll}
+          incomingResponseCode={props.incomingResponseCode}
+          onResponseCodeConsumed={props.onResponseCodeConsumed}
+        />
+      );
     case 'lock':
       return <LockScreen />;
     case 'feed':

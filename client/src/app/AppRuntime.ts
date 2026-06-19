@@ -37,6 +37,7 @@ import {MODERATOR_NPUBS, moderatorPubkeySet} from '../moderation/moderators';
 import {SessionManager} from '../onboarding/session';
 import type {Session} from '../onboarding/enrollment';
 import {buildThread, type CommentNode} from '../feed/thread';
+import {storePendingBind, loadPendingBind, clearPendingBind} from '../onboarding/pendingBind';
 
 const EMPTY_FEED: Feed = {items: [], log: []};
 
@@ -98,6 +99,25 @@ export class AppRuntime {
   async init(): Promise<void> {
     this.enrolled = this.identity ? await this.identity.isEnrolled() : false;
     this.emit();
+  }
+
+  /**
+   * Call when the relay WebSocket opens.
+   * Retries a pending bind event that survived a previous crash or connectivity failure.
+   */
+  async onRelayConnected(): Promise<void> {
+    const storage = this.deps.secureStorage;
+    if (!storage || !this.enrolled) return;
+    const pending = await loadPendingBind(storage);
+    if (!pending) return;
+    try {
+      const result = await this.deps.publish?.(pending);
+      if (result?.accepted) {
+        await clearPendingBind(storage);
+      }
+    } catch {
+      // Will retry next connection cycle.
+    }
   }
 
   getSnapshot(): AppSnapshot {
@@ -184,23 +204,31 @@ export class AppRuntime {
     standardPin: string,
     duressPin: string,
   ): Promise<void> {
-    if (!this.identity || !this.pins) {
+    if (!this.identity || !this.pins || !this.deps.secureStorage) {
       throw new Error('secure storage unavailable; cannot enroll on this build');
     }
-    // Publish the kind-9011 binding event so the relay registers this npub.
-    // publish is the lazy relay delegate — it returns {accepted:false} when the relay
-    // is not yet connected (which surfaces as an error to the user).
-    const result = await this.deps.publish?.(session.bindingEvent) ??
-      {accepted: false, message: 'relay not connected — wait for "Connected via Tor"'};
-    if (!result.accepted) {
-      throw new Error(result.message);
-    }
+    // Persist the binding event before touching secure storage so that a crash
+    // between here and publish can be retried automatically on reconnect.
+    await storePendingBind(this.deps.secureStorage, session.bindingEvent);
     await this.identity.enroll(session.secretKey, session.relayUrl, session.credential);
     await this.pins.setPins(standardPin, duressPin);
+
+    // Mark enrolled now — credentials are persisted. Even if publish fails below,
+    // the pending bind will be retried by onRelayConnected() when Tor reconnects.
     this.sessions.clear();
     this.enrolled = true;
     this.autolock.lock();
     this.emit();
+
+    // Publish the kind-9011 binding event so the relay registers this npub.
+    // publish is the lazy relay delegate — returns {accepted:false} when relay is offline.
+    const result = await this.deps.publish?.(session.bindingEvent) ??
+      {accepted: false, message: 'relay not connected — wait for "Connected via Tor"'};
+    if (result.accepted) {
+      await clearPendingBind(this.deps.secureStorage);
+    }
+    // If publish failed, leave the pending bind; onRelayConnected() will retry it.
+    // Don't throw — the user is enrolled and the lock screen will appear.
   }
 
   async submitPin(pin: string): Promise<UnlockOutcome> {

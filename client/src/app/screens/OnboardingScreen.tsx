@@ -10,7 +10,7 @@
  * token and cannot link the signed credential to this device's pubkey.
  * The invite code is embedded in the request and validated (and spent) server-side.
  */
-import React, {useRef, useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -41,9 +41,12 @@ type Step =
 export interface OnboardingScreenProps {
   connection?: ConnectionState;
   onEnroll?: (session: Session, pin: string, duressPin: string) => Promise<void>;
+  /** Response code received via deep link (stiq://cred-resp QR scan). */
+  incomingResponseCode?: string | null;
+  onResponseCodeConsumed?: () => void;
 }
 
-export function OnboardingScreen({connection = 'disconnected', onEnroll}: OnboardingScreenProps): React.JSX.Element {
+export function OnboardingScreen({connection = 'disconnected', onEnroll, incomingResponseCode, onResponseCodeConsumed}: OnboardingScreenProps): React.JSX.Element {
   const [step, setStep] = useState<Step>({kind: 'invite'});
   const [inviteCode, setInviteCode] = useState('');
   const responseCodeRef = useRef('');
@@ -52,6 +55,15 @@ export function OnboardingScreen({connection = 'disconnected', onEnroll}: Onboar
   const [duressPin, setDuressPin] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+
+  // Auto-complete the exchange step when the organizer response QR is scanned.
+  useEffect(() => {
+    if (!incomingResponseCode || step.kind !== 'exchange') return;
+    responseCodeRef.current = incomingResponseCode;
+    onResponseCodeConsumed?.();
+    void handleExchangeComplete();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [incomingResponseCode]);
 
   async function handleInviteContinue() {
     const code = inviteCode.trim().toUpperCase();
@@ -224,7 +236,10 @@ export function OnboardingScreen({connection = 'disconnected', onEnroll}: Onboar
               <Text style={s.secondaryBtnText}>Share / Copy</Text>
             </Pressable>
 
-            <Text style={[s.label, {marginTop: 24}]}>PASTE ORGANIZER'S RESPONSE</Text>
+            <Text style={[s.label, {marginTop: 24}]}>ORGANIZER'S RESPONSE</Text>
+            <Text style={[s.body, {fontSize: 12, marginBottom: 8}]}>
+              Scan the QR code from the organizer's screen with your camera app — the app will open automatically. Or paste the response code below.
+            </Text>
             <TextInput
               ref={responseInputRef}
               style={[s.input, s.monoInput]}

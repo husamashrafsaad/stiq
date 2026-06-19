@@ -11,8 +11,8 @@
  * RelayClient supplies `publish` + cache updates. Here those native pieces are absent, so
  * the app resolves to onboarding — driven by real logic (see AppRuntime tests).
  */
-import React, {useEffect, useRef, useState} from 'react';
-import {PermissionsAndroid, Platform} from 'react-native';
+import React, {useCallback, useEffect, useRef, useState} from 'react';
+import {Linking, PermissionsAndroid, Platform} from 'react-native';
 import {ErrorBoundary} from './src/app/ErrorBoundary';
 import {createTorManager} from './src/tor';
 import type {ConnectionState} from './src/connection';
@@ -57,7 +57,24 @@ const INITIAL: AppSnapshot = {
 function App(): React.JSX.Element {
   const [connection, setConnection] = useState<ConnectionState>('disconnected');
   const [snapshot, setSnapshot] = useState<AppSnapshot>(INITIAL);
+  const [incomingResponseCode, setIncomingResponseCode] = useState<string | null>(null);
   const runtimeRef = useRef<AppRuntime | null>(null);
+
+  // Deep-link handler: organizer sends stiq://cred-resp?data=<b64> as a QR code.
+  // Scanning it with the phone camera launches the app and fires this handler.
+  const handleDeepLink = useCallback((url: string) => {
+    try {
+      const parsed = new URL(url);
+      if (parsed.hostname === 'cred-resp') {
+        const data = parsed.searchParams.get('data');
+        if (data) {
+          setIncomingResponseCode('stiq:cred-resp:1;' + data);
+        }
+      }
+    } catch {
+      // malformed URL — ignore
+    }
+  }, []);
 
   useEffect(() => {
     const store = new InMemoryEventStore();
@@ -85,6 +102,8 @@ function App(): React.JSX.Element {
           const socket = createTorRelaySocket(manager, RELAY_ONION_WS);
           relay = new RelayClient(socket, store);
           relay.onEvent(() => runtime.notifyStoreChanged());
+          // Retry any binding event that survived a crash or offline enrollment.
+          void runtime.onRelayConnected();
         } catch {
           // Native module not linked (non-Android build) — stays in offline state.
         }
@@ -102,6 +121,11 @@ function App(): React.JSX.Element {
       }
     });
 
+    // Handle deep links that arrive while the app is running.
+    const linkingSub = Linking.addEventListener('url', ({url}) => handleDeepLink(url));
+    // Handle deep links that launched the app cold.
+    void Linking.getInitialURL().then(url => { if (url) handleDeepLink(url); });
+
     const start = async () => {
       await requestNotificationPermission();
       void manager.connect();
@@ -114,6 +138,7 @@ function App(): React.JSX.Element {
     return () => {
       relay?.close();
       relay = null;
+      linkingSub.remove();
       unsubscribeTor();
       void manager.disconnect();
       unsubscribeRuntime();
@@ -130,6 +155,8 @@ function App(): React.JSX.Element {
       feed={snapshot.feed}
       inbox={snapshot.inbox}
       channels={snapshot.channels}
+      incomingResponseCode={incomingResponseCode}
+      onResponseCodeConsumed={() => setIncomingResponseCode(null)}
       onEnroll={async (session, pin, duressPin) => {
         await runtimeRef.current?.completeEnrollment(session, pin, duressPin);
       }}
