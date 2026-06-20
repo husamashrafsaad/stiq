@@ -7,6 +7,7 @@ import {nip19} from 'nostr-tools';
 import type {Event} from 'nostr-tools/pure';
 import {Kind} from '../nostr/events';
 import type {EventStore} from '../nostr/store';
+import {toFeedItem, type FeedItem} from '../feed/feed';
 
 export interface ChannelSummary {
   id: string; // channel-create (kind 40) event id
@@ -22,6 +23,8 @@ export interface Profile {
   about?: string;
   picture?: string;
   channels: ChannelSummary[];
+  /** Posts + articles by this author (channels shown first in UI per the plan). */
+  posts: FeedItem[];
 }
 
 function safeJson(content: string): Record<string, unknown> {
@@ -55,6 +58,11 @@ export function buildProfile(store: EventStore, pubkey: string): Profile {
     .query({kinds: [Kind.ChannelCreate], authors: [pubkey]})
     .map(channelSummary);
 
+  const posts = store
+    .query({kinds: [Kind.Post, Kind.Article], authors: [pubkey]})
+    .sort((a, b) => b.created_at - a.created_at)
+    .map(ev => toFeedItem(ev));
+
   return {
     pubkey,
     npub: nip19.npubEncode(pubkey),
@@ -62,5 +70,6 @@ export function buildProfile(store: EventStore, pubkey: string): Profile {
     about: str(meta.about),
     picture: str(meta.picture),
     channels,
+    posts,
   };
 }

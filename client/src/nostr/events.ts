@@ -10,6 +10,8 @@ export const Kind = {
   Metadata: 0,
   /** Post — single-community feed item (NIP-01), carries `t` tags (NIP-12). */
   Post: 1,
+  /** Long-form article (NIP-23). A titled post; addressable via naddr. */
+  Article: 30023,
   /** Channel create (NIP-28). Owned by the creator npub (§3.7). */
   ChannelCreate: 40,
   /** Channel metadata update (NIP-28). */

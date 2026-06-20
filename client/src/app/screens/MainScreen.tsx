@@ -14,28 +14,35 @@ import {
   SafeAreaView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from 'react-native';
+import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 // @ts-ignore — PNG asset, no type declaration needed
 import RamLogo from '../../../assets/ram.png';
 import {describeConnection, isOnline, type ConnectionState} from '../../connection';
 import type {Feed, FeedItem} from '../../feed/feed';
 import {arrangeFeed, feedTags, type SortMode} from '../../feed/sort';
 import {FeedList} from '../../feed/components/FeedList';
-import {Composer} from '../../feed/components/Composer';
+import {ComposerScreen} from '../../feed/components/ComposerScreen';
 import {SortTabs} from '../../feed/components/SortTabs';
+import {searchFeed} from '../../feed/search';
 import {TagBar} from '../../feed/components/TagBar';
 import {ThreadView} from '../../feed/components/ThreadView';
+import {CommentComposer} from '../../feed/components/CommentComposer';
 import type {CommentNode} from '../../feed/thread';
 import type {VoteDirection} from '../../feed/voting';
 import type {Conversation} from '../../dm/conversations';
 import {InboxList} from '../../dm/components/InboxList';
 import {ConversationView} from '../../dm/components/ConversationView';
-import {ModerationLogList} from './ModerationLogList';
 import type {Channel, ChannelMetadata} from '../../channels/channels';
 import {ChannelView} from '../../channels/components/ChannelView';
 import {CreateChannel} from '../../channels/components/CreateChannel';
+import type {SendStatus} from '../../nostr/outbox';
 import type {Event} from 'nostr-tools/pure';
+import type {Profile} from '../../profile/profile';
+import {ProfileScreen} from '../../profile/components/ProfileScreen';
+import {GuideAndLog} from './GuideAndLog';
 
 type Tab = 'feed' | 'channels' | 'messages' | 'log';
 
@@ -43,23 +50,33 @@ export interface MainScreenProps {
   feed: Feed;
   inbox: Conversation[];
   channels: Channel[];
+  currentUserPubkey: string | null;
+  isModerator: boolean;
+  sendStatus: ReadonlyMap<string, SendStatus>;
   connection: ConnectionState;
   onUserActivity?: () => void;
-  onSubmit: (content: string, tags: string[]) => void;
+  onRetry?: (eventId: string) => void;
+  onSubmit: (content: string, tags: string[], title?: string) => void;
   onSendDm: (peer: string, text: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   onCreateChannel: (meta: ChannelMetadata) => void;
   onPostToChannel: (channelId: string, content: string) => void;
   onGetThread: (postId: string) => CommentNode[];
   onGetChannelMessages: (channelId: string) => Event[];
+  onComment?: (content: string, rootId: string, rootPubkey: string, rootKind: number, parentId: string, parentPubkey: string, parentKind: number) => void;
+  onSetPinnedComment?: (postId: string, postAuthorPubkey: string, postKind: number, content: string) => void;
+  onGetProfile?: (pubkey: string) => Profile;
 }
 
 export function MainScreen({
   feed,
   inbox,
   channels,
+  currentUserPubkey,
+  sendStatus,
   connection,
   onUserActivity,
+  onRetry,
   onSubmit,
   onSendDm,
   onVote,
@@ -67,13 +84,22 @@ export function MainScreen({
   onPostToChannel,
   onGetThread,
   onGetChannelMessages,
+  onComment,
+  onSetPinnedComment,
+  onGetProfile,
 }: MainScreenProps): React.JSX.Element {
   const [tab, setTab] = useState<Tab>('feed');
   const [sort, setSort] = useState<SortMode>('hot');
   const [tag, setTag] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchActive, setSearchActive] = useState(false);
+  const [composerOpen, setComposerOpen] = useState(false);
+  const [replyTarget, setReplyTarget] = useState<CommentNode | null>(null);
 
   // Feed: open post for thread view
   const [openPost, setOpenPost] = useState<FeedItem | null>(null);
+  // Profile: open from tapped author
+  const [openProfile, setOpenProfile] = useState<Profile | null>(null);
 
   // Messages: open DM conversation
   const [openPeer, setOpenPeer] = useState<string | null>(null);
@@ -83,7 +109,8 @@ export function MainScreen({
   const [showCreateChannel, setShowCreateChannel] = useState(false);
 
   const tags = feedTags(feed.items);
-  const arranged = arrangeFeed(feed.items, {tag, sort});
+  const searched = searchActive ? searchFeed(feed.items, searchQuery) : feed.items;
+  const arranged = arrangeFeed(searched, {tag, sort});
   const openConversation = inbox.find(c => c.peer === openPeer) ?? null;
   const openChannel = channels.find(c => c.id === openChannelId) ?? null;
   const channelMsgs = openChannelId ? onGetChannelMessages(openChannelId) : [];
@@ -104,28 +131,98 @@ export function MainScreen({
         <TabButton label="Log" active={tab === 'log'} onPress={() => setTab('log')} />
       </View>
 
+      {/* ── Composer modal ── */}
+      <ComposerScreen
+        visible={composerOpen}
+        onClose={() => setComposerOpen(false)}
+        onSubmit={onSubmit}
+      />
+
       {/* ── Feed tab ── */}
       {tab === 'feed' && !openPost && (
         <View style={styles.flex}>
-          <Composer onSubmit={onSubmit} />
+          {/* Feed action bar: Write button + Search */}
+          {searchActive ? (
+            <View style={styles.searchBar}>
+              <TextInput
+                style={styles.searchInput}
+                placeholder="Search posts…"
+                placeholderTextColor={colors.textMuted}
+                value={searchQuery}
+                onChangeText={setSearchQuery}
+                autoFocus
+                returnKeyType="search"
+              />
+              <Pressable
+                style={styles.searchCancel}
+                onPress={() => {
+                  setSearchActive(false);
+                  setSearchQuery('');
+                }}>
+                <Text style={styles.searchCancelText}>Cancel</Text>
+              </Pressable>
+            </View>
+          ) : (
+            <View style={styles.feedActionBar}>
+              <Pressable style={styles.writeBtn} onPress={() => setComposerOpen(true)}>
+                <Text style={styles.writeBtnText}>✏️  Write a post…</Text>
+              </Pressable>
+              <Pressable style={styles.searchBtn} onPress={() => setSearchActive(true)}>
+                <Text style={styles.searchBtnText}>🔍</Text>
+              </Pressable>
+            </View>
+          )}
           <SortTabs sort={sort} onSort={setSort} />
           <TagBar tags={tags} selected={tag} onSelect={setTag} />
           <FeedList
             items={arranged}
+            sendStatus={sendStatus}
             onVote={onVote}
             onItemPress={setOpenPost}
+            onRetry={onRetry}
+            onAuthorPress={onGetProfile ? pubkey => {
+              const p = onGetProfile(pubkey);
+              setOpenProfile(p);
+            } : undefined}
           />
         </View>
       )}
       {tab === 'feed' && openPost && (
         <View style={styles.flex}>
           <View style={styles.threadHeader}>
-            <Pressable style={styles.backBtn} onPress={() => setOpenPost(null)}>
+            <Pressable style={styles.backBtn} onPress={() => { setOpenPost(null); setReplyTarget(null); }}>
               <Text style={styles.backText}>← Back</Text>
             </Pressable>
-            <Text style={styles.threadTitle} numberOfLines={1}>{openPost.content}</Text>
+            <Text style={styles.threadTitle} numberOfLines={1}>
+              {openPost.title ?? openPost.content}
+            </Text>
           </View>
-          <ThreadView nodes={threadNodes} />
+          <ThreadView
+            nodes={threadNodes}
+            onReply={node => setReplyTarget(node)}
+          />
+          {onComment && (
+            <CommentComposer
+              placeholder={replyTarget ? `Reply to comment…` : 'Add a comment…'}
+              onSubmit={text => {
+                const parent = replyTarget
+                  ? {id: replyTarget.event.id, pubkey: replyTarget.event.pubkey, kind: replyTarget.event.kind}
+                  : {id: openPost.id, pubkey: openPost.authorPubkey, kind: openPost.kind};
+                onComment(text, openPost.id, openPost.authorPubkey, openPost.kind, parent.id, parent.pubkey, parent.kind);
+                setReplyTarget(null);
+              }}
+            />
+          )}
+          {/* Pinned comment — only the post author can add/edit */}
+          {currentUserPubkey === openPost.authorPubkey && onSetPinnedComment && (
+            <View style={styles.pinnedComposer}>
+              <Text style={styles.pinnedLabel}>📌 Pinned note</Text>
+              <CommentComposer
+                placeholder="Add a pinned note for this post…"
+                onSubmit={text => onSetPinnedComment(openPost.id, openPost.authorPubkey, openPost.kind, text)}
+              />
+            </View>
+          )}
         </View>
       )}
 
@@ -135,25 +232,14 @@ export function MainScreen({
           <View style={styles.channelHeader}>
             <Text style={styles.channelHeading}>Channels</Text>
             <Pressable style={styles.newChannelBtn} onPress={() => setShowCreateChannel(true)}>
-              <Text style={styles.newChannelText}>+ New</Text>
+              <Text style={styles.newChannelText}>+ Create</Text>
             </Pressable>
           </View>
-          {channels.length === 0 ? (
-            <View style={styles.empty}>
-              <Text style={styles.emptyText}>No channels yet. Create one.</Text>
-            </View>
-          ) : (
-            <FlatList
-              data={channels}
-              keyExtractor={c => c.id}
-              renderItem={({item}) => (
-                <Pressable style={styles.channelRow} onPress={() => setOpenChannelId(item.id)}>
-                  <Text style={styles.channelName}>{item.name}</Text>
-                  {item.about ? <Text style={styles.channelAbout}>{item.about}</Text> : null}
-                </Pressable>
-              )}
-            />
-          )}
+          <ChannelList
+            channels={channels}
+            currentUserPubkey={currentUserPubkey}
+            onOpen={setOpenChannelId}
+          />
         </View>
       )}
       {tab === 'channels' && showCreateChannel && (
@@ -177,7 +263,7 @@ export function MainScreen({
           <ChannelView
             channel={openChannel}
             messages={channelMsgs}
-            isOwner={false}
+            isOwner={openChannel.owner === currentUserPubkey}
             onBroadcast={text => onPostToChannel(openChannelId, text)}
           />
         </View>
@@ -188,16 +274,82 @@ export function MainScreen({
         (openConversation ? (
           <ConversationView
             conversation={openConversation}
-            selfPubkey=""
+            selfPubkey={currentUserPubkey ?? ''}
             onSend={text => onSendDm(openConversation.peer, text)}
+            onBack={() => setOpenPeer(null)}
           />
         ) : (
           <InboxList conversations={inbox} onOpen={setOpenPeer} />
         ))}
 
-      {/* ── Moderation log tab ── */}
-      {tab === 'log' && <ModerationLogList log={feed.log} />}
+      {/* ── Profile overlay ── */}
+      {openProfile && (
+        <View style={[styles.flex, styles.profileOverlay]}>
+          <Pressable style={styles.backBtn} onPress={() => setOpenProfile(null)}>
+            <Text style={styles.backText}>← Back</Text>
+          </Pressable>
+          <ProfileScreen
+            profile={openProfile}
+            onOpenChannel={id => {
+              setOpenProfile(null);
+              setTab('channels');
+              setOpenChannelId(id);
+            }}
+          />
+        </View>
+      )}
+
+      {/* ── Moderation / guide log tab ── */}
+      {tab === 'log' && <GuideAndLog log={feed.log} isModerator={isModerator} />}
     </SafeAreaView>
+  );
+}
+
+function ChannelList({
+  channels,
+  currentUserPubkey,
+  onOpen,
+}: {
+  channels: Channel[];
+  currentUserPubkey: string | null;
+  onOpen: (id: string) => void;
+}): React.JSX.Element {
+  const mine = channels.filter(c => c.owner === currentUserPubkey);
+  const community = channels.filter(c => c.owner !== currentUserPubkey);
+
+  if (channels.length === 0) {
+    return (
+      <View style={styles.empty}>
+        <Text style={styles.emptyText}>No channels yet. Create one.</Text>
+      </View>
+    );
+  }
+
+  return (
+    <FlatList
+      data={[
+        ...(mine.length > 0 ? [{_header: 'MY CHANNELS'} as const] : []),
+        ...mine,
+        ...(community.length > 0 ? [{_header: 'COMMUNITY CHANNELS'} as const] : []),
+        ...community,
+      ]}
+      keyExtractor={item => ('_header' in item ? item._header : item.id)}
+      renderItem={({item}) => {
+        if ('_header' in item) {
+          return <Text style={styles.channelSection}>{item._header}</Text>;
+        }
+        const isOwner = item.owner === currentUserPubkey;
+        return (
+          <Pressable style={styles.channelRow} onPress={() => onOpen(item.id)}>
+            <View style={styles.channelRowInner}>
+              <Text style={styles.channelName}>{item.name}</Text>
+              {isOwner && <View style={styles.ownerBadge}><Text style={styles.ownerBadgeText}>Owner</Text></View>}
+            </View>
+            {item.about ? <Text style={styles.channelAbout}>{item.about}</Text> : null}
+          </Pressable>
+        );
+      }}
+    />
   );
 }
 
@@ -218,34 +370,123 @@ function TabButton({
 }
 
 const styles = StyleSheet.create({
-  root: {flex: 1, backgroundColor: '#0b0b0b'},
-  header: {paddingHorizontal: 14, paddingVertical: 8, flexDirection: 'row', alignItems: 'center'},
+  root: {flex: 1, backgroundColor: colors.bg},
+  header: {paddingHorizontal: space.md, paddingVertical: space.sm, flexDirection: 'row', alignItems: 'center'},
   logo: {height: 32, width: 53},
   flex: {flex: 1},
   banner: {paddingVertical: 4, alignItems: 'center'},
-  bannerOn: {backgroundColor: '#14361f'},
-  bannerOff: {backgroundColor: '#3a1f1f'},
-  bannerText: {fontSize: 11, color: '#cfcfcf'},
-  tabs: {flexDirection: 'row', borderBottomColor: '#222', borderBottomWidth: 1},
+  bannerOn: {backgroundColor: colors.successBg},
+  bannerOff: {backgroundColor: colors.dangerBg},
+  bannerText: {fontSize: typeScale.micro + 1, color: '#cfcfcf'},
+  tabs: {flexDirection: 'row', borderBottomColor: colors.border, borderBottomWidth: 1},
   tab: {flex: 1, paddingVertical: 10, alignItems: 'center'},
-  tabActive: {borderBottomColor: '#2b5fac', borderBottomWidth: 2},
-  tabText: {color: '#8a8a8a', fontSize: 12},
-  tabTextActive: {color: '#f2f2f2', fontWeight: '600'},
+  tabActive: {borderBottomColor: colors.accent, borderBottomWidth: 2},
+  tabText: {color: colors.textSecondary, fontSize: typeScale.caption},
+  tabTextActive: {color: colors.textPrimary, fontWeight: weight.semibold},
+
+  // Feed action bar
+  feedActionBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: space.md,
+    paddingVertical: space.sm,
+    gap: space.sm,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+  },
+  writeBtn: {
+    flex: 1,
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    paddingHorizontal: space.md,
+    paddingVertical: space.sm,
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+  },
+  writeBtnText: {color: colors.textMuted, fontSize: typeScale.body},
+  searchBtn: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    paddingHorizontal: space.md,
+    paddingVertical: space.sm,
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+  },
+  searchBtnText: {fontSize: typeScale.body},
+  searchBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: space.md,
+    paddingVertical: space.sm,
+    gap: space.sm,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+  },
+  searchInput: {
+    flex: 1,
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    paddingHorizontal: space.md,
+    paddingVertical: space.sm,
+    color: colors.textPrimary,
+    fontSize: typeScale.body,
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+  },
+  searchCancel: {paddingHorizontal: space.sm},
+  searchCancelText: {color: colors.accent, fontSize: typeScale.body},
 
   // Thread
-  threadHeader: {padding: 12, borderBottomColor: '#1a1a1a', borderBottomWidth: 1},
-  threadTitle: {color: '#aaa', fontSize: 13, marginTop: 4},
-  backBtn: {paddingHorizontal: 14, paddingTop: 10, paddingBottom: 4},
-  backText: {color: '#2b5fac', fontSize: 14},
+  threadHeader: {padding: space.md, borderBottomColor: colors.border, borderBottomWidth: 1},
+  threadTitle: {color: colors.textSecondary, fontSize: typeScale.label, marginTop: 4},
+  backBtn: {paddingHorizontal: space.md, paddingTop: 10, paddingBottom: 4},
+  backText: {color: colors.accent, fontSize: 14},
 
   // Channels
-  channelHeader: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: 14},
-  channelHeading: {color: '#f2f2f2', fontSize: 16, fontWeight: '700'},
-  newChannelBtn: {backgroundColor: '#1a2a3a', borderRadius: 6, paddingHorizontal: 12, paddingVertical: 6},
-  newChannelText: {color: '#2b5fac', fontSize: 13, fontWeight: '600'},
-  channelRow: {padding: 14, borderBottomColor: '#1a1a1a', borderBottomWidth: 1},
-  channelName: {color: '#f2f2f2', fontSize: 15, fontWeight: '600'},
-  channelAbout: {color: '#8a8a8a', fontSize: 12, marginTop: 2},
-  empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24},
-  emptyText: {color: '#8a8a8a', fontSize: 14},
+  channelHeader: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: space.md},
+  channelHeading: {color: colors.textPrimary, fontSize: typeScale.subheading, fontWeight: weight.bold},
+  newChannelBtn: {backgroundColor: colors.tagBg, borderRadius: radius.sm, paddingHorizontal: space.md, paddingVertical: 6},
+  newChannelText: {color: colors.accent, fontSize: typeScale.label, fontWeight: weight.semibold},
+  channelSection: {
+    fontSize: typeScale.micro,
+    color: colors.textMuted,
+    fontWeight: weight.semibold,
+    letterSpacing: 0.8,
+    paddingHorizontal: space.md,
+    paddingTop: space.lg,
+    paddingBottom: space.xs,
+  },
+  channelRow: {padding: space.md, borderBottomColor: colors.border, borderBottomWidth: 1},
+  channelRowInner: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
+  channelName: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.semibold},
+  channelAbout: {color: colors.textSecondary, fontSize: typeScale.caption, marginTop: 2},
+  ownerBadge: {backgroundColor: colors.tagBg, borderRadius: radius.pill, paddingHorizontal: 6, paddingVertical: 2},
+  ownerBadgeText: {fontSize: typeScale.micro, color: colors.link, fontWeight: weight.semibold},
+  empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.xl},
+  emptyText: {color: colors.textSecondary, fontSize: 14},
+
+  // Profile overlay
+  profileOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: colors.bg,
+    zIndex: 10,
+  },
+
+  // Pinned comment composer (author-only)
+  pinnedComposer: {
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+    backgroundColor: colors.surfaceAlt,
+  },
+  pinnedLabel: {
+    fontSize: typeScale.micro,
+    color: colors.textMuted,
+    paddingHorizontal: space.md,
+    paddingTop: space.sm,
+    letterSpacing: 0.5,
+  },
 });

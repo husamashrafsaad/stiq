@@ -29,6 +29,8 @@ import type {Session} from '../../onboarding/enrollment';
 import type {ConnectionState} from '../../connection';
 import {describeConnection} from '../../connection';
 import {RELAY_ONION_WS, ISSUER_PUBLIC_KEY_B64} from '../../config';
+import {PinPad} from '../../ui/PinPad';
+import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 
 const COMMUNITY = {relayUrl: RELAY_ONION_WS, issuerPublicKey: ISSUER_PUBLIC_KEY_B64};
 
@@ -51,8 +53,9 @@ export function OnboardingScreen({connection = 'disconnected', onEnroll, incomin
   const [inviteCode, setInviteCode] = useState('');
   const responseCodeRef = useRef('');
   const responseInputRef = useRef<TextInputType>(null);
-  const [pin, setPin] = useState('');
-  const [duressPin, setDuressPin] = useState('');
+  // PIN step runs in two phases: choose the unlock PIN, then a different duress PIN.
+  const [pinPhase, setPinPhase] = useState<'unlock' | 'duress'>('unlock');
+  const [unlockPin, setUnlockPin] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -121,31 +124,37 @@ export function OnboardingScreen({connection = 'disconnected', onEnroll, incomin
     }
   }
 
-  async function handleEnroll() {
-    if (step.kind !== 'pin') {
-      return;
-    }
-    if (pin.length < 4) {
+  // Phase 1 of the PIN step: accept the unlock PIN, then prompt for a duress PIN.
+  function handleUnlockPin(value: string) {
+    if (value.length < 4) {
       setError('PIN must be at least 4 digits.');
       return;
     }
-    if (duressPin.length < 4) {
+    setError('');
+    setUnlockPin(value);
+    setPinPhase('duress');
+  }
+
+  // Phase 2: validate the duress PIN against the unlock PIN, then enroll.
+  async function handleDuressPin(duress: string) {
+    if (step.kind !== 'pin') {
+      return;
+    }
+    if (duress.length < 4) {
       setError('Duress PIN must be at least 4 digits.');
       return;
     }
-    if (pin === duressPin) {
-      setError('Duress PIN must be different from your regular PIN.');
+    if (duress === unlockPin) {
+      setError('Duress PIN must be different from your unlock PIN.');
       return;
     }
     setError('');
     setBusy(true);
     try {
-      await onEnroll?.(step.session, pin, duressPin);
+      await onEnroll?.(step.session, unlockPin, duress);
       setStep({kind: 'done'});
     } catch (e) {
-      setError(
-        e instanceof Error ? e.message : 'Enrollment failed. Try again.',
-      );
+      setError(e instanceof Error ? e.message : 'Enrollment failed. Try again.');
     } finally {
       setBusy(false);
     }
@@ -163,6 +172,29 @@ export function OnboardingScreen({connection = 'disconnected', onEnroll, incomin
       : connection === 'starting-tor' || connection === 'connecting-bridge'
         ? '#c9a227'
         : '#d45';
+
+  // PIN step gets the full screen — no scroll container, same layout as LockScreen.
+  if (step.kind === 'pin') {
+    return (
+      <SafeAreaView style={s.root}>
+        <View style={[s.torBar, {backgroundColor: torColor}]}>
+          <View style={[s.torDot, {backgroundColor: torDot}]} />
+          <Text style={s.torText}>{describeConnection(connection)}</Text>
+        </View>
+        <PinPad
+          title={pinPhase === 'unlock' ? 'Choose your PIN' : 'Choose a duress PIN'}
+          subtitle={
+            pinPhase === 'unlock'
+              ? '4+ digits'
+              : 'Different from your unlock PIN — silently wipes device if entered'
+          }
+          error={error}
+          busy={busy}
+          onSubmit={pinPhase === 'unlock' ? handleUnlockPin : handleDuressPin}
+        />
+      </SafeAreaView>
+    );
+  }
 
   return (
     <SafeAreaView style={s.root}>
@@ -204,7 +236,7 @@ export function OnboardingScreen({connection = 'disconnected', onEnroll, incomin
             <TextInput
               style={s.input}
               placeholder="e.g. STIQ-ABCD-1234"
-              placeholderTextColor="#555"
+              placeholderTextColor={colors.textMuted}
               value={inviteCode}
               onChangeText={t => {
                 setInviteCode(t.toUpperCase());
@@ -244,7 +276,7 @@ export function OnboardingScreen({connection = 'disconnected', onEnroll, incomin
               ref={responseInputRef}
               style={[s.input, s.monoInput]}
               placeholder="stiq:cred-resp:1;…"
-              placeholderTextColor="#555"
+              placeholderTextColor={colors.textMuted}
               defaultValue=""
               onChangeText={t => {
                 responseCodeRef.current = t;
@@ -262,52 +294,9 @@ export function OnboardingScreen({connection = 'disconnected', onEnroll, incomin
           </View>
         )}
 
-        {step.kind === 'pin' && (
-          <View style={s.card}>
-            <Text style={s.title}>Set your PIN</Text>
-            <Text style={s.body}>
-              Your unlock PIN keeps the app locked when not in use. Your duress PIN
-              looks like a real PIN but silently wipes all keys and messages — use it
-              if forced to unlock.
-            </Text>
-
-            <Text style={s.label}>UNLOCK PIN (4+ digits)</Text>
-            <TextInput
-              style={s.input}
-              placeholder="••••"
-              placeholderTextColor="#555"
-              value={pin}
-              onChangeText={t => {
-                setPin(t.replace(/\D/g, ''));
-                setError('');
-              }}
-              keyboardType="numeric"
-              secureTextEntry
-              maxLength={12}
-            />
-
-            <Text style={[s.label, {marginTop: 16}]}>DURESS PIN (4+ digits, different)</Text>
-            <TextInput
-              style={s.input}
-              placeholder="••••"
-              placeholderTextColor="#555"
-              value={duressPin}
-              onChangeText={t => {
-                setDuressPin(t.replace(/\D/g, ''));
-                setError('');
-              }}
-              keyboardType="numeric"
-              secureTextEntry
-              maxLength={12}
-            />
-            {error ? <Text style={s.error}>{error}</Text> : null}
-            <Btn label="Enroll" onPress={handleEnroll} busy={busy} />
-          </View>
-        )}
-
         {step.kind === 'done' && (
           <View style={s.card}>
-            <Text style={s.title}>You're in.</Text>
+            <Text style={s.title}>You're in. 🎉</Text>
             <Text style={s.body}>
               Enrollment complete. Lock and reopen the app to start.
             </Text>
@@ -371,61 +360,61 @@ function Btn({
 }
 
 const s = StyleSheet.create({
-  root: {flex: 1, backgroundColor: '#0b0b0b'},
-  torBar: {flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14, paddingVertical: 7, gap: 7},
+  root: {flex: 1, backgroundColor: colors.bg},
+  torBar: {flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.lg, paddingVertical: 7, gap: 7},
   torDot: {width: 7, height: 7, borderRadius: 4},
-  torText: {fontSize: 11, color: '#cfcfcf'},
-  scroll: {flexGrow: 1, padding: 20},
+  torText: {fontSize: typeScale.micro + 1, color: '#cfcfcf'},
+  scroll: {flexGrow: 1, padding: space.xl},
 
-  permBox: {borderWidth: 1, borderColor: '#1e1e1e', borderRadius: 8, backgroundColor: '#0f0f0f', padding: 14, marginBottom: 20, gap: 8},
-  permTitle: {fontSize: 11, color: '#555', fontWeight: '600', letterSpacing: .6, marginBottom: 2},
-  permItem: {fontSize: 12, color: '#777', lineHeight: 18},
-  permBold: {color: '#aaa', fontWeight: '600'},
+  permBox: {borderWidth: 1, borderColor: colors.border, borderRadius: radius.md, backgroundColor: colors.surfaceAlt, padding: space.md, marginBottom: space.xl, gap: space.sm},
+  permTitle: {fontSize: typeScale.micro, color: colors.textMuted, fontWeight: weight.semibold, letterSpacing: .6, marginBottom: 2},
+  permItem: {fontSize: typeScale.caption, color: colors.textSecondary, lineHeight: 18},
+  permBold: {color: '#aaa', fontWeight: weight.semibold},
 
-  steps: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', marginBottom: 32, marginTop: 8},
+  steps: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', marginBottom: 32, marginTop: space.sm},
   stepItem: {alignItems: 'center'},
-  stepDot: {width: 28, height: 28, borderRadius: 14, backgroundColor: '#1a1a1a', borderWidth: 1, borderColor: '#333', alignItems: 'center', justifyContent: 'center'},
-  stepDotActive: {backgroundColor: '#e8d5b0', borderColor: '#e8d5b0'},
-  stepNum: {fontSize: 12, color: '#555', fontWeight: '600'},
-  stepNumActive: {color: '#0b0b0b'},
-  stepLabel: {fontSize: 10, color: '#555', marginTop: 4},
-  stepLabelActive: {color: '#e8d5b0'},
-  stepLine: {flex: 1, height: 1, backgroundColor: '#222', marginHorizontal: 6, marginBottom: 16},
-  stepLineActive: {backgroundColor: '#e8d5b0'},
+  stepDot: {width: 28, height: 28, borderRadius: 14, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, alignItems: 'center', justifyContent: 'center'},
+  stepDotActive: {backgroundColor: colors.accent, borderColor: colors.accent},
+  stepNum: {fontSize: typeScale.caption, color: colors.textMuted, fontWeight: weight.semibold},
+  stepNumActive: {color: colors.onAccent},
+  stepLabel: {fontSize: typeScale.micro, color: colors.textMuted, marginTop: 4},
+  stepLabelActive: {color: colors.accent},
+  stepLine: {flex: 1, height: 1, backgroundColor: colors.border, marginHorizontal: 6, marginBottom: 16},
+  stepLineActive: {backgroundColor: colors.accent},
 
   card: {flex: 1},
-  title: {fontSize: 24, fontWeight: '700', color: '#f2f2f2', marginBottom: 12},
-  body: {fontSize: 14, color: '#888', lineHeight: 20, marginBottom: 24},
-  label: {fontSize: 10, color: '#555', letterSpacing: 1, marginBottom: 6},
-  error: {fontSize: 13, color: '#d45', marginBottom: 12},
+  title: {fontSize: typeScale.title, fontWeight: weight.bold, color: colors.textPrimary, marginBottom: space.md},
+  body: {fontSize: 14, color: colors.textSecondary, lineHeight: 20, marginBottom: space.xl},
+  label: {fontSize: typeScale.micro, color: colors.textMuted, letterSpacing: 1, marginBottom: 6},
+  error: {fontSize: typeScale.label, color: colors.danger, marginBottom: space.md},
 
   input: {
     borderWidth: 1,
-    borderColor: '#2a2a2a',
-    borderRadius: 6,
-    backgroundColor: '#111',
-    color: '#f2f2f2',
+    borderColor: colors.borderLight,
+    borderRadius: radius.sm,
+    backgroundColor: colors.surfaceAlt,
+    color: colors.textPrimary,
     fontSize: 16,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    marginBottom: 16,
+    paddingHorizontal: space.md,
+    paddingVertical: space.md,
+    marginBottom: space.lg,
   },
-  monoInput: {fontSize: 12, minHeight: 80, fontFamily: 'monospace'},
+  monoInput: {fontSize: typeScale.caption, minHeight: 80, fontFamily: 'monospace'},
 
   codeBox: {
     borderWidth: 1,
-    borderColor: '#2a2a2a',
-    borderRadius: 6,
-    backgroundColor: '#111',
-    padding: 12,
-    marginBottom: 8,
+    borderColor: colors.borderLight,
+    borderRadius: radius.sm,
+    backgroundColor: colors.surfaceAlt,
+    padding: space.md,
+    marginBottom: space.sm,
   },
-  codeText: {fontSize: 11, color: '#e8d5b0', fontFamily: 'monospace', lineHeight: 16},
+  codeText: {fontSize: typeScale.micro + 1, color: colors.accent, fontFamily: 'monospace', lineHeight: 16},
 
-  btn: {backgroundColor: '#e8d5b0', borderRadius: 6, paddingVertical: 14, alignItems: 'center', marginTop: 8},
+  btn: {backgroundColor: colors.accent, borderRadius: radius.sm, paddingVertical: 14, alignItems: 'center', marginTop: space.sm},
   btnBusy: {opacity: 0.7},
-  btnText: {color: '#0b0b0b', fontSize: 15, fontWeight: '700'},
+  btnText: {color: colors.onAccent, fontSize: typeScale.body, fontWeight: weight.bold},
 
-  secondaryBtn: {borderWidth: 1, borderColor: '#333', borderRadius: 6, paddingVertical: 10, alignItems: 'center', marginBottom: 8},
-  secondaryBtnText: {color: '#e8d5b0', fontSize: 13},
+  secondaryBtn: {borderWidth: 1, borderColor: colors.border, borderRadius: radius.sm, paddingVertical: 10, alignItems: 'center', marginBottom: space.sm},
+  secondaryBtnText: {color: colors.accent, fontSize: typeScale.label},
 });

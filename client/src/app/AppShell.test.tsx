@@ -20,6 +20,9 @@ const noop = (): void => undefined;
 
 const baseProps = {
   channels: [] as import('../channels/channels').Channel[],
+  currentUserPubkey: null,
+  isModerator: false,
+  sendStatus: new Map<string, import('../nostr/outbox').SendStatus>(),
   onVote: noop,
   onCreateChannel: noop,
   onPostToChannel: noop,
@@ -57,7 +60,7 @@ describe('AppShell', () => {
         onSendDm={noop}
       />,
     );
-    expect(text).toContain('Locked');
+    expect(text).toContain('Enter PIN');
   });
 
   it('renders the feed (with the post) when enrolled and unlocked', () => {

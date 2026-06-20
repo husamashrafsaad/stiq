@@ -13,6 +13,7 @@ import type {CommentNode} from '../feed/thread';
 import type {Conversation} from '../dm/conversations';
 import type {Channel, ChannelMetadata} from '../channels/channels';
 import type {UnlockOutcome} from '../lock/controller';
+import type {SendStatus} from '../nostr/outbox';
 import {resolveScreen} from './route';
 import {OnboardingScreen} from './screens/OnboardingScreen';
 import {LockScreen} from './screens/LockScreen';
@@ -26,6 +27,13 @@ export interface AppShellProps {
   feed: Feed;
   inbox: Conversation[];
   channels: Channel[];
+  /** Hex pubkey of the enrolled user (null before enrollment). */
+  currentUserPubkey: string | null;
+  isModerator: boolean;
+  /** Per-event optimistic delivery status (sending/failed). */
+  sendStatus: ReadonlyMap<string, SendStatus>;
+  /** Retry a failed optimistic write. */
+  onRetry?: (eventId: string) => void;
   /** Set when the organizer response QR was scanned via deep link (stiq://cred-resp). */
   incomingResponseCode?: string | null;
   onResponseCodeConsumed?: () => void;
@@ -34,13 +42,16 @@ export interface AppShellProps {
   onSubmitPin?: (pin: string) => Promise<UnlockOutcome>;
   /** Called on any user interaction; resets the auto-lock inactivity timer. */
   onUserActivity?: () => void;
-  onSubmit: (content: string, tags: string[]) => void;
+  onSubmit: (content: string, tags: string[], title?: string) => void;
   onSendDm: (peer: string, text: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   onCreateChannel: (meta: ChannelMetadata) => void;
   onPostToChannel: (channelId: string, content: string) => void;
   onGetThread: (postId: string) => CommentNode[];
   onGetChannelMessages: (channelId: string) => Event[];
+  onComment?: (content: string, rootId: string, rootPubkey: string, rootKind: number, parentId: string, parentPubkey: string, parentKind: number) => void;
+  onSetPinnedComment?: (postId: string, postAuthorPubkey: string, postKind: number, content: string) => void;
+  onGetProfile?: (pubkey: string) => import('../profile/profile').Profile;
 }
 
 export function AppShell(props: AppShellProps): React.JSX.Element {
@@ -63,8 +74,12 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           feed={props.feed}
           inbox={props.inbox}
           channels={props.channels}
+          currentUserPubkey={props.currentUserPubkey}
+          isModerator={props.isModerator}
+          sendStatus={props.sendStatus}
           connection={props.connection}
           onUserActivity={props.onUserActivity}
+          onRetry={props.onRetry}
           onSubmit={props.onSubmit}
           onSendDm={props.onSendDm}
           onVote={props.onVote}
@@ -72,6 +87,9 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onPostToChannel={props.onPostToChannel}
           onGetThread={props.onGetThread}
           onGetChannelMessages={props.onGetChannelMessages}
+          onComment={props.onComment}
+          onSetPinnedComment={props.onSetPinnedComment}
+          onGetProfile={props.onGetProfile}
         />
       );
   }

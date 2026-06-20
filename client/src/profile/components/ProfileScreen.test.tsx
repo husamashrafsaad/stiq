@@ -10,6 +10,7 @@ const profile: Profile = {
   name: 'Ada',
   about: 'builder',
   channels: [{id: 'c1', name: 'Ada News'}],
+  posts: [],
 };
 
 it('renders a profile with its channels', () => {

@@ -1,47 +1,146 @@
 /**
- * InboxList — conversations overview (PLAN.md §3 / Step 17).
+ * InboxList — conversations overview (PLAN.md §3 / Step 17 + Phase 6 restyle).
+ * Includes a "Start new conversation" affordance (UI only; no DM backend changes).
  */
-import React from 'react';
-import {FlatList, Pressable, StyleSheet, Text, View} from 'react-native';
+import React, {useState} from 'react';
+import {FlatList, Modal, Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
 import type {Conversation} from '../conversations';
+import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 
 function shortNpub(npub: string): string {
-  return npub.length > 16 ? `${npub.slice(0, 12)}…` : npub;
+  return npub.length > 24 ? `${npub.slice(0, 20)}…` : npub;
 }
 
 export interface InboxListProps {
   conversations: Conversation[];
   onOpen: (peer: string) => void;
+  /** Called with the hex pubkey to start a new conversation. Absent = button hidden. */
+  onNewConversation?: (peerPubkey: string) => void;
 }
 
-export function InboxList({conversations, onOpen}: InboxListProps): React.JSX.Element {
-  if (conversations.length === 0) {
-    return (
-      <View style={styles.empty}>
-        <Text style={styles.emptyText}>No messages.</Text>
-      </View>
-    );
-  }
+export function InboxList({conversations, onOpen, onNewConversation}: InboxListProps): React.JSX.Element {
+  const [newPeerModal, setNewPeerModal] = useState(false);
+  const [npubDraft, setNpubDraft] = useState('');
+
+  const startNew = (): void => {
+    const trimmed = npubDraft.trim();
+    if (!trimmed) return;
+    onNewConversation?.(trimmed);
+    setNpubDraft('');
+    setNewPeerModal(false);
+  };
+
   return (
-    <FlatList
-      data={conversations}
-      keyExtractor={c => c.peer}
-      renderItem={({item}) => (
-        <Pressable style={styles.row} onPress={() => onOpen(item.peer)}>
-          <Text style={styles.peer}>{shortNpub(item.peerNpub)}</Text>
-          <Text style={styles.preview} numberOfLines={1}>
-            {item.preview}
-          </Text>
-        </Pressable>
+    <View style={s.root}>
+      {/* Header */}
+      <View style={s.header}>
+        <Text style={s.heading}>Messages</Text>
+        {onNewConversation && (
+          <Pressable style={s.newBtn} onPress={() => setNewPeerModal(true)}>
+            <Text style={s.newBtnText}>✏️ New</Text>
+          </Pressable>
+        )}
+      </View>
+
+      {conversations.length === 0 ? (
+        <View style={s.empty}>
+          <Text style={s.emptyText}>No messages yet.</Text>
+        </View>
+      ) : (
+        <FlatList
+          data={conversations}
+          keyExtractor={c => c.peer}
+          renderItem={({item}) => (
+            <Pressable style={s.row} onPress={() => onOpen(item.peer)}>
+              <Text style={s.peer}>{shortNpub(item.peerNpub)}</Text>
+              <Text style={s.preview} numberOfLines={1}>{item.preview}</Text>
+            </Pressable>
+          )}
+        />
       )}
-    />
+
+      {/* New conversation modal */}
+      <Modal visible={newPeerModal} animationType="slide" transparent presentationStyle="overFullScreen">
+        <View style={s.modalOverlay}>
+          <View style={s.modalCard}>
+            <Text style={s.modalTitle}>New conversation</Text>
+            <TextInput
+              style={s.modalInput}
+              placeholder="Paste npub or hex pubkey…"
+              placeholderTextColor={colors.textMuted}
+              value={npubDraft}
+              onChangeText={setNpubDraft}
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+            <View style={s.modalActions}>
+              <Pressable style={s.modalCancel} onPress={() => setNewPeerModal(false)}>
+                <Text style={s.modalCancelText}>Cancel</Text>
+              </Pressable>
+              <Pressable style={s.modalConfirm} onPress={startNew}>
+                <Text style={s.modalConfirmText}>Start</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+    </View>
   );
 }
 
-const styles = StyleSheet.create({
-  empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24},
-  emptyText: {color: '#8a8a8a', fontSize: 14},
-  row: {padding: 12, borderBottomColor: '#1a1a1a', borderBottomWidth: 1},
-  peer: {color: '#f2f2f2', fontSize: 14, fontWeight: '600'},
-  preview: {color: '#9a9a9a', fontSize: 13, marginTop: 2},
+const s = StyleSheet.create({
+  root: {flex: 1, backgroundColor: colors.bg},
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: space.md,
+    paddingVertical: space.md,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+  },
+  heading: {fontSize: typeScale.subheading, fontWeight: weight.bold, color: colors.textPrimary},
+  newBtn: {backgroundColor: colors.tagBg, borderRadius: radius.pill, paddingHorizontal: space.md, paddingVertical: 6},
+  newBtnText: {fontSize: typeScale.label, color: colors.accent, fontWeight: weight.semibold},
+  empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.xl},
+  emptyText: {color: colors.textSecondary, fontSize: 14},
+  row: {
+    paddingHorizontal: space.md,
+    paddingVertical: space.md,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+  },
+  peer: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.semibold},
+  preview: {color: colors.textSecondary, fontSize: typeScale.label, marginTop: 2},
+
+  // Modal
+  modalOverlay: {flex: 1, backgroundColor: '#00000088', justifyContent: 'flex-end'},
+  modalCard: {
+    backgroundColor: colors.surface,
+    borderTopLeftRadius: radius.lg,
+    borderTopRightRadius: radius.lg,
+    padding: space.xl,
+  },
+  modalTitle: {fontSize: typeScale.subheading, fontWeight: weight.bold, color: colors.textPrimary, marginBottom: space.md},
+  modalInput: {
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+    borderRadius: radius.sm,
+    backgroundColor: colors.surfaceAlt,
+    color: colors.textPrimary,
+    fontSize: typeScale.body,
+    paddingHorizontal: space.md,
+    paddingVertical: space.sm,
+    marginBottom: space.md,
+  },
+  modalActions: {flexDirection: 'row', justifyContent: 'flex-end', gap: space.md},
+  modalCancel: {paddingHorizontal: space.md, paddingVertical: space.sm},
+  modalCancelText: {color: colors.textSecondary, fontSize: typeScale.body},
+  modalConfirm: {
+    backgroundColor: colors.accent,
+    borderRadius: radius.sm,
+    paddingHorizontal: space.lg,
+    paddingVertical: space.sm,
+  },
+  modalConfirmText: {color: colors.onAccent, fontWeight: weight.bold, fontSize: typeScale.body},
 });

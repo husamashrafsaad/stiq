@@ -54,6 +54,9 @@ const INITIAL: AppSnapshot = {
   feed: {items: [], log: []},
   inbox: [],
   channels: [],
+  currentUserPubkey: null,
+  isModerator: false,
+  sendStatus: new Map(),
 };
 
 function App(): React.JSX.Element {
@@ -191,6 +194,9 @@ function App(): React.JSX.Element {
       feed={snapshot.feed}
       inbox={snapshot.inbox}
       channels={snapshot.channels}
+      currentUserPubkey={snapshot.currentUserPubkey}
+      isModerator={snapshot.isModerator}
+      sendStatus={snapshot.sendStatus}
       incomingResponseCode={incomingResponseCode}
       onResponseCodeConsumed={() => setIncomingResponseCode(null)}
       onEnroll={async (session, pin, duressPin) => {
@@ -200,8 +206,8 @@ function App(): React.JSX.Element {
       onSubmitPin={async pin =>
         (await runtimeRef.current?.submitPin(pin)) ?? 'rejected'
       }
-      onSubmit={(content, tags) => {
-        void runtimeRef.current?.post(content, tags);
+      onSubmit={(content, tags, title) => {
+        void runtimeRef.current?.post(content, tags, title);
       }}
       onSendDm={(peer, text) => {
         void runtimeRef.current?.sendDM(peer, text);
@@ -219,6 +225,22 @@ function App(): React.JSX.Element {
       onGetChannelMessages={channelId =>
         runtimeRef.current?.getChannelMessages(channelId) ?? []
       }
+      onRetry={eventId => {
+        void runtimeRef.current?.retry(eventId);
+      }}
+      onComment={(content, rootId, rootPubkey, rootKind, parentId, parentPubkey, parentKind) => {
+        void runtimeRef.current?.comment(
+          content,
+          {id: rootId, pubkey: rootPubkey, kind: rootKind},
+          {id: parentId, pubkey: parentPubkey, kind: parentKind},
+        );
+      }}
+      onSetPinnedComment={(postId, postAuthorPubkey, postKind, content) => {
+        void runtimeRef.current?.setPinnedComment(postId, postAuthorPubkey, postKind, content);
+      }}
+      onGetProfile={pubkey => runtimeRef.current?.getProfile(pubkey) ?? {
+        pubkey, npub: '', channels: [], posts: [],
+      }}
     />
   );
 }

@@ -19,7 +19,8 @@ import {Identity} from '../keys/identity';
 import type {SecureStorage} from '../keys/keystore';
 import type {EventStore} from '../nostr/store';
 import {buildFeed, type Feed} from '../feed/feed';
-import {publishPost} from '../feed/compose';
+import {publishPost, publishArticle} from '../feed/compose';
+import {buildPinnedComment} from '../feed/pinned';
 import {castVote, type VoteDirection} from '../feed/voting';
 import {type EventRef} from '../feed/comments';
 import {createAnonymousComment} from '../anoncomment/comment';
@@ -33,11 +34,13 @@ import {
 } from '../channels/channels';
 import {Kind} from '../nostr/events';
 import {buildConversations, type Conversation} from '../dm/conversations';
-import {MODERATOR_NPUBS, moderatorPubkeySet} from '../moderation/moderators';
+import {MODERATOR_NPUBS, moderatorPubkeySet, isModerator} from '../moderation/moderators';
 import {SessionManager} from '../onboarding/session';
 import type {Session} from '../onboarding/enrollment';
 import {buildThread, type CommentNode} from '../feed/thread';
+import {buildProfile, type Profile} from '../profile/profile';
 import {storePendingBind, loadPendingBind, clearPendingBind} from '../onboarding/pendingBind';
+import {Outbox, type SendStatus} from '../nostr/outbox';
 
 const EMPTY_FEED: Feed = {items: [], log: []};
 
@@ -61,6 +64,12 @@ export interface AppSnapshot {
   feed: Feed;
   inbox: Conversation[];
   channels: Channel[];
+  /** Hex pubkey of the enrolled user, or null before enrollment. */
+  currentUserPubkey: string | null;
+  /** Whether the current user is a configured moderator. */
+  isModerator: boolean;
+  /** Per-event delivery status for optimistic writes (sending/failed indicators). */
+  sendStatus: ReadonlyMap<string, SendStatus>;
 }
 
 export class AppRuntime {
@@ -70,10 +79,13 @@ export class AppRuntime {
   private readonly lockController: LockController | null;
   private readonly sessions = new SessionManager();
   private readonly listeners = new Set<(snapshot: AppSnapshot) => void>();
+  private readonly outbox: Outbox;
   private enrolled = false;
+  private currentPubkey: string | null = null;
   private inbox: Conversation[] = [];
 
   constructor(private readonly deps: AppRuntimeDeps) {
+    this.outbox = new Outbox(deps.secureStorage);
     this.autolock = new AutoLock(deps.autoLockMs);
     this.autolock.onChange(() => this.emit());
 
@@ -95,10 +107,25 @@ export class AppRuntime {
     }
   }
 
-  /** Read persisted state (enrollment) and publish the first snapshot. */
+  /** Read persisted state (enrollment + outbox) and publish the first snapshot. */
   async init(): Promise<void> {
     this.enrolled = this.identity ? await this.identity.isEnrolled() : false;
+    await this.refreshCurrentPubkey();
+    await this.outbox.load();
     this.emit();
+  }
+
+  /** Cache the enrolled user's hex pubkey for ownership/identity checks. */
+  private async refreshCurrentPubkey(): Promise<void> {
+    if (this.identity && this.enrolled) {
+      try {
+        this.currentPubkey = (await this.identity.info()).pubkey;
+      } catch {
+        this.currentPubkey = null;
+      }
+    } else {
+      this.currentPubkey = null;
+    }
   }
 
   /**
@@ -108,27 +135,76 @@ export class AppRuntime {
   async onRelayConnected(): Promise<void> {
     const storage = this.deps.secureStorage;
     if (!storage || !this.enrolled) return;
+
+    // 1. Retry the binding event that survived a crash/offline enrollment.
     const pending = await loadPendingBind(storage);
-    if (!pending) return;
+    if (pending) {
+      try {
+        const result = await this.deps.publish?.(pending);
+        if (result?.accepted) {
+          await clearPendingBind(storage);
+        }
+      } catch {
+        // Will retry next connection cycle.
+      }
+    }
+
+    // 2. Retry any optimistic writes (posts/votes/channels/comments) not yet acknowledged.
+    for (const event of this.outbox.unsent()) {
+      void this.deliver(event);
+    }
+  }
+
+  /**
+   * Optimistic publish: cache the signed event and re-render IMMEDIATELY, then push to the
+   * relay in the background. The caller does not await relay delivery, so the UI never blocks
+   * on Tor. Delivery status is tracked in the outbox for the "sending…/failed" indicator and
+   * for retry on reconnect.
+   */
+  private async publishOptimistic(event: Event): Promise<void> {
+    this.deps.store.save(event); // optimistic; dedupes if the relay echoes it back
+    await this.outbox.add(event);
+    this.emit();
+    void this.deliver(event);
+  }
+
+  /** Push one event to the relay and update its outbox status (background; never throws). */
+  private async deliver(event: Event): Promise<void> {
     try {
-      const result = await this.deps.publish?.(pending);
+      const result = await this.deps.publish?.(event);
       if (result?.accepted) {
-        await clearPendingBind(storage);
+        await this.outbox.markSent(event.id);
+      } else {
+        await this.outbox.markFailed(event.id);
       }
     } catch {
-      // Will retry next connection cycle.
+      await this.outbox.markFailed(event.id);
+    }
+    this.emit();
+  }
+
+  /** Manually retry a failed (or still-pending) optimistic write. */
+  async retry(eventId: string): Promise<void> {
+    const event = this.outbox.unsent().find(e => e.id === eventId);
+    if (event) {
+      await this.deliver(event);
     }
   }
 
   getSnapshot(): AppSnapshot {
+    const moderators = this.deps.moderators ?? MODERATOR_NPUBS;
     return {
       enrolled: this.enrolled,
       lock: this.autolock.getState(),
-      feed: this.enrolled
-        ? buildFeed(this.deps.store, this.deps.moderators ?? MODERATOR_NPUBS)
-        : EMPTY_FEED,
+      feed: this.enrolled ? buildFeed(this.deps.store, moderators) : EMPTY_FEED,
       inbox: this.enrolled ? this.inbox : [],
       channels: this.enrolled ? this.listChannels() : [],
+      currentUserPubkey: this.enrolled ? this.currentPubkey : null,
+      isModerator:
+        this.enrolled && this.currentPubkey
+          ? isModerator(this.currentPubkey, moderators)
+          : false,
+      sendStatus: this.outbox.statuses(),
     };
   }
 
@@ -138,6 +214,10 @@ export class AppRuntime {
 
   getChannelMessages(channelId: string): Event[] {
     return channelMessages(this.deps.store, channelId);
+  }
+
+  getProfile(pubkey: string): Profile {
+    return buildProfile(this.deps.store, pubkey);
   }
 
   private listChannels(): Channel[] {
@@ -153,9 +233,7 @@ export class AppRuntime {
       return;
     }
     const event = await signChannelCreate(this.identity, meta);
-    await this.deps.publish?.(event);
-    this.deps.store.save(event);
-    this.emit();
+    await this.publishOptimistic(event);
   }
 
   /** Broadcast a message into a channel you own. */
@@ -164,9 +242,7 @@ export class AppRuntime {
       return;
     }
     const event = await signChannelMessage(this.identity, channelId, content);
-    await this.deps.publish?.(event);
-    this.deps.store.save(event);
-    this.emit();
+    await this.publishOptimistic(event);
   }
 
   /** Decrypt cached gift wraps into conversations (plaintext stays in memory). */
@@ -217,6 +293,7 @@ export class AppRuntime {
     // the pending bind will be retried by onRelayConnected() when Tor reconnects.
     this.sessions.clear();
     this.enrolled = true;
+    await this.refreshCurrentPubkey();
     this.autolock.lock();
     this.emit();
 
@@ -243,6 +320,7 @@ export class AppRuntime {
     const outcome = await this.lockController.submitPin(pin);
     if (outcome === 'wiped' && this.identity) {
       this.enrolled = await this.identity.isEnrolled(); // duress cleared it
+      this.currentPubkey = null;
       this.inbox = []; // DM wraps are wiped with the cache
     }
     this.emit();
@@ -254,14 +332,14 @@ export class AppRuntime {
     this.emit();
   }
 
-  async post(content: string, tags: string[] = []): Promise<void> {
+  async post(content: string, tags: string[] = [], title?: string): Promise<void> {
     if (!this.identity) {
       return;
     }
-    const event = await publishPost(this.identity, content, tags);
-    await this.deps.publish?.(event);
-    this.deps.store.save(event); // optimistic; dedupes if the relay echoes it back
-    this.emit();
+    const event = title
+      ? await publishArticle(this.identity, title, content, tags)
+      : await publishPost(this.identity, content, tags);
+    await this.publishOptimistic(event);
   }
 
   async vote(postId: string, authorPubkey: string, direction: VoteDirection): Promise<void> {
@@ -269,9 +347,16 @@ export class AppRuntime {
       return;
     }
     const event = await castVote(this.identity, postId, authorPubkey, direction);
-    await this.deps.publish?.(event);
-    this.deps.store.save(event);
-    this.emit();
+    await this.publishOptimistic(event);
+  }
+
+  /** Publish or update the pinned/accompanying comment on one of the author's own posts. */
+  async setPinnedComment(postId: string, postAuthorPubkey: string, postKind: number, content: string): Promise<void> {
+    if (!this.identity) return;
+    const postRef: EventRef = {id: postId, pubkey: postAuthorPubkey, kind: postKind};
+    const unsigned = buildPinnedComment(content, postRef);
+    const event = await this.identity.sign(unsigned);
+    await this.publishOptimistic(event);
   }
 
   /** Post an ANONYMOUS comment (§3.6): ephemeral-signed, attribution encrypted to mods. */
@@ -288,9 +373,7 @@ export class AppRuntime {
       mods,
       this.deps.commentPoW ?? 8,
     );
-    await this.deps.publish?.(event);
-    this.deps.store.save(event);
-    this.emit();
+    await this.publishOptimistic(event);
   }
 
   dispose(): void {

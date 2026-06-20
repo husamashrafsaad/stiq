@@ -5,15 +5,27 @@ import React from 'react';
 import {FlatList, StyleSheet, Text, View} from 'react-native';
 import type {FeedItem} from '../feed';
 import type {VoteDirection} from '../voting';
+import type {SendStatus} from '../../nostr/outbox';
 import {PostCard} from './PostCard';
 
 export interface FeedListProps {
   items: FeedItem[];
+  /** Optimistic delivery status by event id (sending/failed indicator). */
+  sendStatus?: ReadonlyMap<string, SendStatus>;
   onVote?: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   onItemPress?: (item: FeedItem) => void;
+  onRetry?: (eventId: string) => void;
+  onAuthorPress?: (authorPubkey: string) => void;
 }
 
-export function FeedList({items, onVote, onItemPress}: FeedListProps): React.JSX.Element {
+export function FeedList({
+  items,
+  sendStatus,
+  onVote,
+  onItemPress,
+  onRetry,
+  onAuthorPress,
+}: FeedListProps): React.JSX.Element {
   if (items.length === 0) {
     return (
       <View style={styles.empty}>
@@ -28,8 +40,11 @@ export function FeedList({items, onVote, onItemPress}: FeedListProps): React.JSX
       renderItem={({item}) => (
         <PostCard
           item={item}
+          status={sendStatus?.get(item.id)}
           onVote={onVote ? dir => onVote(item.id, item.authorPubkey, dir) : undefined}
           onPress={onItemPress ? () => onItemPress(item) : undefined}
+          onRetry={onRetry ? () => onRetry(item.id) : undefined}
+          onAuthorPress={onAuthorPress ? () => onAuthorPress(item.authorPubkey) : undefined}
         />
       )}
     />

@@ -1,12 +1,14 @@
 /**
- * SortTabs — Hot / New / Top selector (PLAN.md §2 / Step 15).
+ * SortTabs — Rising / New selector (picture 2).
+ * "Rising" maps to the existing hot-decay sort; "New" is newest-first.
  */
 import React from 'react';
 import {Pressable, StyleSheet, Text, View} from 'react-native';
 import type {SortMode} from '../sort';
+import {colors, radius, space, type as typeScale, weight} from '../../ui/theme';
 
-const MODES: SortMode[] = ['hot', 'new', 'top'];
-const LABEL: Record<SortMode, string> = {hot: 'Hot', new: 'New', top: 'Top'};
+const MODES: SortMode[] = ['hot', 'new'];
+const LABEL: Record<SortMode, string> = {hot: 'Rising', new: 'New', top: 'Top'};
 
 export interface SortTabsProps {
   sort: SortMode;
@@ -15,24 +17,24 @@ export interface SortTabsProps {
 
 export function SortTabs({sort, onSort}: SortTabsProps): React.JSX.Element {
   return (
-    <View style={styles.row}>
+    <View style={s.row}>
       {MODES.map(mode => (
         <Pressable
           key={mode}
           accessibilityLabel={`sort-${mode}`}
-          style={[styles.tab, sort === mode && styles.active]}
+          style={[s.tab, sort === mode && s.active]}
           onPress={() => onSort(mode)}>
-          <Text style={[styles.text, sort === mode && styles.textActive]}>{LABEL[mode]}</Text>
+          <Text style={[s.text, sort === mode && s.textActive]}>{LABEL[mode]}</Text>
         </Pressable>
       ))}
     </View>
   );
 }
 
-const styles = StyleSheet.create({
-  row: {flexDirection: 'row', paddingHorizontal: 8, paddingVertical: 6},
-  tab: {paddingVertical: 6, paddingHorizontal: 14, borderRadius: 16, marginRight: 8},
-  active: {backgroundColor: '#1f2b3a'},
-  text: {color: '#8a8a8a', fontSize: 13, fontWeight: '600'},
-  textActive: {color: '#9ecbff'},
+const s = StyleSheet.create({
+  row: {flexDirection: 'row', paddingHorizontal: space.md, paddingVertical: space.sm, gap: space.sm},
+  tab: {paddingVertical: 6, paddingHorizontal: space.lg, borderRadius: radius.pill, backgroundColor: colors.surface},
+  active: {backgroundColor: colors.accent},
+  text: {color: colors.textSecondary, fontSize: typeScale.label, fontWeight: weight.semibold},
+  textActive: {color: colors.onAccent},
 });

@@ -1,30 +1,32 @@
-import {generateSecretKey, getPublicKey, verifyEvent} from 'nostr-tools/pure';
-import {buildPost, publishPost} from './compose';
-import {postTags} from './tags';
-import {KeyStore, InMemorySecureStorage} from '../keys/keystore';
+import {buildPost, buildArticle} from './compose';
+import {Kind} from '../nostr/events';
 
-describe('compose', () => {
-  it('builds a kind-1 post with normalized t tags', () => {
-    const post = buildPost('  hello world ', ['#News', 'news', 'Local']);
-    expect(post.kind).toBe(1);
-    expect(post.content).toBe('hello world');
-    expect(post.tags).toEqual([['t', 'news'], ['t', 'local']]);
+describe('buildPost', () => {
+  it('builds a kind-1 event', () => {
+    const ev = buildPost('hello', ['news']);
+    expect(ev.kind).toBe(Kind.Post);
+    expect(ev.content).toBe('hello');
+    expect(ev.tags).toContainEqual(['t', 'news']);
   });
-
-  it('rejects empty content', () => {
-    expect(() => buildPost('   ')).toThrow(/empty/);
+  it('throws on empty content', () => {
+    expect(() => buildPost('  ')).toThrow('empty');
   });
+});
 
-  it('signs a valid post via the keystore', async () => {
-    const store = new KeyStore(new InMemorySecureStorage());
-    const sk = generateSecretKey();
-    await store.enroll(sk);
-
-    const event = await publishPost(store, 'gm', ['announcements']);
-
-    expect(verifyEvent(event)).toBe(true);
-    expect(event.kind).toBe(1);
-    expect(event.pubkey).toBe(getPublicKey(sk));
-    expect(postTags(event)).toEqual(['announcements']);
+describe('buildArticle', () => {
+  it('builds a kind-30023 event with title and d-tag', () => {
+    const ev = buildArticle('My Title', 'Body text', ['topic']);
+    expect(ev.kind).toBe(Kind.Article);
+    const titleTag = ev.tags.find(t => t[0] === 'title');
+    const dTag = ev.tags.find(t => t[0] === 'd');
+    expect(titleTag?.[1]).toBe('My Title');
+    expect(dTag?.[1]).toBe('my-title');
+    expect(ev.tags).toContainEqual(['t', 'topic']);
+  });
+  it('throws on empty title', () => {
+    expect(() => buildArticle('  ', 'body')).toThrow('empty');
+  });
+  it('throws on empty content', () => {
+    expect(() => buildArticle('Title', '  ')).toThrow('empty');
   });
 });

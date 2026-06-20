@@ -2,7 +2,7 @@ import {sortFeed, arrangeFeed, feedTags} from './sort';
 import type {FeedItem} from './feed';
 
 function item(id: string, createdAt: number, score: number, tags: string[] = []): FeedItem {
-  return {id, authorPubkey: 'p', author: 'npub', content: id, tags, createdAt, score};
+  return {id, authorPubkey: 'p', author: 'npub', kind: 1, identifier: id, content: id, tags, createdAt, score};
 }
 
 describe('feed sorting', () => {
