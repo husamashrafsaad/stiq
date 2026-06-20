@@ -14,9 +14,11 @@ export interface ThreadViewProps {
   onReply?: (node: CommentNode) => void;
   /** Moderator-only: decrypt the real author from a comment event. */
   getRevealedAuthor?: (event: Event) => string | null;
+  /** Optional content rendered above the comment list (e.g. the post body). */
+  listHeader?: React.ReactElement;
 }
 
-export function ThreadView({nodes, onReply, getRevealedAuthor}: ThreadViewProps): React.JSX.Element {
+export function ThreadView({nodes, onReply, getRevealedAuthor, listHeader}: ThreadViewProps): React.JSX.Element {
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
 
   const toggle = (id: string): void => {
@@ -32,18 +34,16 @@ export function ThreadView({nodes, onReply, getRevealedAuthor}: ThreadViewProps)
   };
 
   const visible = visibleNodes(nodes, collapsed);
-  if (visible.length === 0) {
-    return (
-      <View style={styles.empty}>
-        <Text style={styles.emptyText}>No comments yet.</Text>
-      </View>
-    );
-  }
-
   return (
     <FlatList
       data={visible}
       keyExtractor={node => node.event.id}
+      ListHeaderComponent={listHeader}
+      ListEmptyComponent={
+        <View style={styles.empty}>
+          <Text style={styles.emptyText}>No comments yet.</Text>
+        </View>
+      }
       renderItem={({item}) => (
         <CommentItem
           node={item}

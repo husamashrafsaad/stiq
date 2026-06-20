@@ -9,25 +9,23 @@
 import React, {useState} from 'react';
 import {
   FlatList,
-  Image,
+  Modal,
   Pressable,
   SafeAreaView,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
+  Linking,
 } from 'react-native';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
-// @ts-ignore — PNG asset, no type declaration needed
-import RamLogo from '../../../assets/ram.png';
 import {describeConnection, isOnline, type ConnectionState} from '../../connection';
 import type {Feed, FeedItem} from '../../feed/feed';
 import {arrangeFeed, feedTags, type SortMode} from '../../feed/sort';
 import {FeedList} from '../../feed/components/FeedList';
 import {ComposerScreen} from '../../feed/components/ComposerScreen';
-import {SortTabs} from '../../feed/components/SortTabs';
 import {searchFeed} from '../../feed/search';
-import {TagBar} from '../../feed/components/TagBar';
 import {ThreadView} from '../../feed/components/ThreadView';
 import {CommentComposer} from '../../feed/components/CommentComposer';
 import type {CommentNode} from '../../feed/thread';
@@ -130,7 +128,7 @@ export function MainScreen({
   return (
     <SafeAreaView style={styles.root} onTouchStart={onUserActivity}>
       <View style={styles.header}>
-        <Image source={RamLogo} style={styles.logo} resizeMode="contain" />
+        <Text style={styles.stiqTitle}>Stiq.</Text>
       </View>
       <View style={[styles.banner, isOnline(connection) ? styles.bannerOn : styles.bannerOff]}>
         <Text style={styles.bannerText}>{describeConnection(connection)}</Text>
@@ -184,8 +182,23 @@ export function MainScreen({
               </Pressable>
             </View>
           )}
-          <SortTabs sort={sort} onSort={setSort} />
-          <TagBar tags={tags} selected={tag} onSelect={setTag} />
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.filterRow} contentContainerStyle={styles.filterContent}>
+            <Pressable style={[styles.sortChip, sort === 'hot' && styles.sortChipActive]} onPress={() => setSort('hot')}>
+              <Text style={[styles.sortChipText, sort === 'hot' && styles.sortChipTextActive]}>Rising</Text>
+            </Pressable>
+            <Pressable style={[styles.sortChip, sort === 'new' && styles.sortChipActive]} onPress={() => setSort('new')}>
+              <Text style={[styles.sortChipText, sort === 'new' && styles.sortChipTextActive]}>New</Text>
+            </Pressable>
+            <View style={styles.filterSep} />
+            <Pressable style={[styles.tagChip, tag === null && styles.tagChipActive]} onPress={() => setTag(null)}>
+              <Text style={[styles.tagChipText, tag === null && styles.tagChipTextActive]}>All</Text>
+            </Pressable>
+            {tags.map(({tag: t, count}) => (
+              <Pressable key={t} style={[styles.tagChip, tag === t && styles.tagChipActive]} onPress={() => setTag(t)}>
+                <Text style={[styles.tagChipText, tag === t && styles.tagChipTextActive]}>#{t} {count}</Text>
+              </Pressable>
+            ))}
+          </ScrollView>
           <FeedList
             items={arranged}
             sendStatus={sendStatus}
@@ -205,35 +218,48 @@ export function MainScreen({
             <Pressable style={styles.backBtn} onPress={() => { setOpenPost(null); setReplyTarget(null); }}>
               <Text style={styles.backText}>← Back</Text>
             </Pressable>
-            <Text style={styles.threadTitle} numberOfLines={1}>
-              {openPost.title ?? openPost.content}
-            </Text>
           </View>
-          {/* Pinned comment — shown to everyone; only the author can add/edit via composer below */}
-          {pinnedHistory?.latest && (
-            <View style={styles.pinnedBanner}>
-              <Text style={styles.pinnedBannerLabel}>📌 Author's note</Text>
-              <Text style={styles.pinnedBannerText}>{pinnedHistory.latest.content}</Text>
-              {pinnedHistory.history.length > 0 && (
-                <Pressable onPress={() => setPinnedHistoryExpanded(e => !e)}>
-                  <Text style={styles.pinnedHistoryToggle}>
-                    {pinnedHistoryExpanded ? 'Hide edit history ▲' : `View edit history (${pinnedHistory.history.length}) ▼`}
-                  </Text>
-                </Pressable>
-              )}
-              {pinnedHistoryExpanded && pinnedHistory.history.map(ev => (
-                <View key={ev.id} style={styles.pinnedHistoryItem}>
-                  <Text style={styles.pinnedHistoryTs}>
-                    {new Date(ev.created_at * 1000).toLocaleString()}
-                  </Text>
-                  <Text style={styles.pinnedHistoryText}>{ev.content}</Text>
-                </View>
-              ))}
-            </View>
-          )}
           <ThreadView
             nodes={threadNodes}
             onReply={node => setReplyTarget(node)}
+            listHeader={
+              <View>
+                {/* Post body — prominent */}
+                <View style={styles.postBody}>
+                  {openPost.title ? (
+                    <Text style={styles.postBodyTitle}>{openPost.title}</Text>
+                  ) : null}
+                  <BodyWithLinks content={openPost.content} />
+                  <Text style={styles.postBodyMeta}>
+                    {new Date(openPost.createdAt * 1000).toLocaleDateString(undefined, {year: 'numeric', month: 'short', day: 'numeric'})}
+                  </Text>
+                </View>
+                {/* Pinned note — shown to everyone */}
+                {pinnedHistory?.latest && (
+                  <View style={styles.pinnedBanner}>
+                    <Text style={styles.pinnedBannerLabel}>📌 Author's note</Text>
+                    <Text style={styles.pinnedBannerText}>{pinnedHistory.latest.content}</Text>
+                    {pinnedHistory.history.length > 0 && (
+                      <Pressable onPress={() => setPinnedHistoryExpanded(e => !e)}>
+                        <Text style={styles.pinnedHistoryToggle}>
+                          {pinnedHistoryExpanded ? 'Hide edit history ▲' : `View edit history (${pinnedHistory.history.length}) ▼`}
+                        </Text>
+                      </Pressable>
+                    )}
+                    {pinnedHistoryExpanded && pinnedHistory.history.map(ev => (
+                      <View key={ev.id} style={styles.pinnedHistoryItem}>
+                        <Text style={styles.pinnedHistoryTs}>{new Date(ev.created_at * 1000).toLocaleString()}</Text>
+                        <Text style={styles.pinnedHistoryText}>{ev.content}</Text>
+                      </View>
+                    ))}
+                  </View>
+                )}
+                {/* Comments section label */}
+                <View style={styles.commentsDivider}>
+                  <Text style={styles.commentsDividerText}>Comments</Text>
+                </View>
+              </View>
+            }
           />
           {onComment && (
             <CommentComposer
@@ -247,7 +273,6 @@ export function MainScreen({
               }}
             />
           )}
-          {/* Pinned comment — only the post author can add/edit */}
           {currentUserPubkey === openPost.authorPubkey && onSetPinnedComment && (
             <View style={styles.pinnedComposer}>
               <Text style={styles.pinnedLabel}>📌 Pinned note</Text>
@@ -329,6 +354,11 @@ export function MainScreen({
               setTab('channels');
               setOpenChannelId(id);
             }}
+            onOpenPost={item => {
+              setOpenProfile(null);
+              setOpenPost(item);
+              setTab('feed');
+            }}
           />
         </View>
       )}
@@ -341,6 +371,10 @@ export function MainScreen({
             onOpenChannel={id => {
               setTab('channels');
               setOpenChannelId(id);
+            }}
+            onOpenPost={item => {
+              setOpenPost(item);
+              setTab('feed');
             }}
           />
         ) : (
@@ -360,6 +394,88 @@ export function MainScreen({
         />
       )}
     </SafeAreaView>
+  );
+}
+
+// ── Link bubble helpers ────────────────────────────────────────────────────
+
+const URL_RE = /https?:\/\/[^\s]+/g;
+
+function extractDomain(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '');
+  } catch {
+    return url.slice(0, 30);
+  }
+}
+
+function splitContent(text: string): Array<{type: 'text'; value: string} | {type: 'link'; url: string}> {
+  const parts: Array<{type: 'text'; value: string} | {type: 'link'; url: string}> = [];
+  let last = 0;
+  for (const match of text.matchAll(URL_RE)) {
+    if (match.index! > last) {
+      parts.push({type: 'text', value: text.slice(last, match.index)});
+    }
+    parts.push({type: 'link', url: match[0]});
+    last = match.index! + match[0].length;
+  }
+  if (last < text.length) {
+    parts.push({type: 'text', value: text.slice(last)});
+  }
+  return parts;
+}
+
+function BodyWithLinks({content}: {content: string}): React.JSX.Element {
+  const [dialogUrl, setDialogUrl] = useState<string | null>(null);
+  const parts = splitContent(content);
+  const hasLinks = parts.some(p => p.type === 'link');
+
+  return (
+    <View>
+      <Text style={styles.postBodyContent}>
+        {parts.map((p, i) =>
+          p.type === 'text' ? (
+            p.value
+          ) : null
+        ).filter(Boolean).join('')}
+      </Text>
+      {hasLinks && (
+        <View style={styles.linkBubbleRow}>
+          {parts.filter(p => p.type === 'link').map((p, i) =>
+            p.type === 'link' ? (
+              <Pressable key={i} style={styles.linkBubble} onPress={() => setDialogUrl(p.url)}>
+                <Text style={styles.linkBubbleText}>🔗 {extractDomain(p.url)}</Text>
+              </Pressable>
+            ) : null
+          )}
+        </View>
+      )}
+      {/* Link dialog */}
+      <Modal
+        visible={dialogUrl !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setDialogUrl(null)}
+      >
+        <Pressable style={styles.linkDialogOverlay} onPress={() => setDialogUrl(null)}>
+          <View style={styles.linkDialog}>
+            <Text style={styles.linkDialogLabel}>Link</Text>
+            <Text style={styles.linkDialogUrl} selectable>{dialogUrl ?? ''}</Text>
+            <View style={styles.linkDialogActions}>
+              <Pressable style={styles.linkDialogCancel} onPress={() => setDialogUrl(null)}>
+                <Text style={styles.linkDialogCancelText}>Close</Text>
+              </Pressable>
+              <Pressable
+                style={styles.linkDialogOpen}
+                onPress={() => { void Linking.openURL(dialogUrl ?? ''); setDialogUrl(null); }}
+              >
+                <Text style={styles.linkDialogOpenText}>Open</Text>
+              </Pressable>
+            </View>
+          </View>
+        </Pressable>
+      </Modal>
+    </View>
   );
 }
 
@@ -430,7 +546,13 @@ function TabButton({
 const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
   header: {paddingHorizontal: space.md, paddingVertical: space.sm, flexDirection: 'row', alignItems: 'center'},
-  logo: {height: 32, width: 53},
+  stiqTitle: {
+    fontFamily: 'serif',
+    fontSize: 22,
+    fontWeight: weight.bold,
+    color: colors.textPrimary,
+    letterSpacing: 0.5,
+  },
   flex: {flex: 1},
   banner: {paddingVertical: 4, alignItems: 'center'},
   bannerOn: {backgroundColor: colors.successBg},
@@ -494,11 +616,71 @@ const styles = StyleSheet.create({
   searchCancel: {paddingHorizontal: space.sm},
   searchCancelText: {color: colors.accent, fontSize: typeScale.body},
 
-  // Thread
-  threadHeader: {padding: space.md, borderBottomColor: colors.border, borderBottomWidth: 1},
-  threadTitle: {color: colors.textSecondary, fontSize: typeScale.label, marginTop: 4},
-  backBtn: {paddingHorizontal: space.md, paddingTop: 10, paddingBottom: 4},
+  // Thread / post page
+  threadHeader: {borderBottomColor: colors.border, borderBottomWidth: 1},
+  backBtn: {paddingHorizontal: space.md, paddingTop: 10, paddingBottom: 8},
   backText: {color: colors.accent, fontSize: 14},
+  postBody: {
+    padding: space.lg,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+  },
+  postBodyTitle: {
+    fontSize: typeScale.heading,
+    fontWeight: weight.bold,
+    color: colors.textPrimary,
+    marginBottom: space.md,
+    lineHeight: 30,
+  },
+  postBodyContent: {
+    fontSize: typeScale.body + 1,
+    color: colors.textPrimary,
+    lineHeight: 26,
+    marginBottom: space.md,
+  },
+  postBodyMeta: {
+    fontSize: typeScale.caption,
+    color: colors.textMuted,
+  },
+  commentsDivider: {
+    paddingHorizontal: space.md,
+    paddingVertical: space.sm,
+    backgroundColor: colors.surfaceAlt,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+  },
+  commentsDividerText: {
+    fontSize: typeScale.micro,
+    color: colors.textMuted,
+    fontWeight: weight.semibold,
+    letterSpacing: 0.8,
+    textTransform: 'uppercase',
+  },
+
+  // Filter row (sort + tags merged)
+  filterRow: {maxHeight: 44, borderBottomWidth: 1, borderBottomColor: colors.border},
+  filterContent: {paddingHorizontal: space.md, paddingVertical: space.sm, gap: space.xs, alignItems: 'center'},
+  sortChip: {
+    paddingVertical: 5,
+    paddingHorizontal: space.md,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surface,
+    marginRight: 4,
+  },
+  sortChipActive: {backgroundColor: colors.accent},
+  sortChipText: {color: colors.textSecondary, fontSize: typeScale.label, fontWeight: weight.semibold},
+  sortChipTextActive: {color: colors.onAccent},
+  filterSep: {width: 1, height: 20, backgroundColor: colors.border, marginHorizontal: 4},
+  tagChip: {
+    paddingVertical: 5,
+    paddingHorizontal: space.md,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surface,
+    marginRight: 4,
+  },
+  tagChipActive: {backgroundColor: colors.accent},
+  tagChipText: {color: colors.textSecondary, fontSize: typeScale.label},
+  tagChipTextActive: {color: colors.onAccent},
 
   // Channels
   channelHeader: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: space.md},
@@ -578,4 +760,38 @@ const styles = StyleSheet.create({
     paddingTop: space.sm,
     letterSpacing: 0.5,
   },
+
+  // Link bubbles
+  linkBubbleRow: {flexDirection: 'row', flexWrap: 'wrap', gap: space.xs, marginTop: space.sm},
+  linkBubble: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.surfaceAlt,
+    borderRadius: radius.md,
+    paddingHorizontal: space.md,
+    paddingVertical: 6,
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+  },
+  linkBubbleText: {color: colors.link, fontSize: typeScale.caption, fontWeight: weight.semibold},
+  linkDialogOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'center', alignItems: 'center'},
+  linkDialog: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.lg,
+    padding: space.lg,
+    width: '85%',
+    gap: space.md,
+  },
+  linkDialogLabel: {fontSize: typeScale.caption, color: colors.textMuted, fontWeight: weight.semibold, letterSpacing: 0.5},
+  linkDialogUrl: {fontSize: typeScale.label, color: colors.textPrimary, lineHeight: 20},
+  linkDialogActions: {flexDirection: 'row', justifyContent: 'flex-end', gap: space.md, marginTop: space.sm},
+  linkDialogCancel: {paddingHorizontal: space.md, paddingVertical: space.sm},
+  linkDialogCancelText: {color: colors.textSecondary, fontSize: typeScale.body},
+  linkDialogOpen: {
+    backgroundColor: colors.accent,
+    borderRadius: radius.md,
+    paddingHorizontal: space.lg,
+    paddingVertical: space.sm,
+  },
+  linkDialogOpenText: {color: colors.onAccent, fontSize: typeScale.body, fontWeight: weight.semibold},
 });
