@@ -136,17 +136,19 @@ function App(): React.JSX.Element {
       }
       // moat blocked — try fetching fresh obfs4 bridges (moat → CDN77 → GitHub collector)
       const freshObfs4 = await fetchFreshBridges('obfs4');
-      // Always include the bundled bridges alongside any freshly fetched ones. A fetch can
-      // succeed yet return only bridges that are dead on the local ISP (seen on zain IQ),
-      // and on its own that bypasses the bundled set that is known to work. Merging lets
-      // Tor pick whichever bridge actually responds — fresh or bundled — and de-duping keeps
-      // the Bridge list clean. Only ~2 of the 34 bundled bridges are live at any moment, so
-      // the full set must always be present for a reliable bootstrap.
-      // Cap at 8 bridges: Tor tries to probe every bridge simultaneously, and with
-      // 40+ lines it immediately hits its 32-circuit limit, overwhelming the directory
-      // fetch and stalling bootstrap at 45-50% until the timeout fires.
-      const allObfs4 = [...new Set([...freshObfs4, ...DEFAULT_OBFS4_BRIDGES])];
-      const obfs4Bridges = pickRandom(allObfs4, 8);
+      // Build the obfs4 bridge set, balancing two competing failure modes:
+      //   1. Too many bridges (40+) → Tor probes them all at once, hits its 32-circuit
+      //      limit, and stalls bootstrap at 45-50% until the timeout fires.
+      //   2. Too few RANDOM bundled bridges → only ~2 of the 34 bundled bridges are live
+      //      at any moment, so a random 8 can be all-dead and stall at 2% (conn_done_pt).
+      // The freshly fetched bridges (GitHub collector / moat) are current and almost always
+      // live, so use ALL of them first, then top up with a small random sample of bundled
+      // bridges as a backstop. The total stays well under 32 to avoid the circuit overload.
+      const bundledTopUp = pickRandom(DEFAULT_OBFS4_BRIDGES, 6);
+      const obfs4Bridges =
+        freshObfs4.length > 0
+          ? [...new Set([...freshObfs4, ...bundledTopUp])]
+          : pickRandom(DEFAULT_OBFS4_BRIDGES, 8);
       const state = await manager.connect({transport: 'obfs4', bridgeLines: obfs4Bridges});
       if (state === 'connected' && secureStorage) {
         await saveCachedBridges(secureStorage, 'obfs4', obfs4Bridges);
