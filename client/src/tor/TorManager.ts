@@ -80,6 +80,12 @@ export class TorManager {
   async connect(overrides?: {
     transport?: TransportType;
     bridgeLines?: string[];
+    /**
+     * Per-attempt bootstrap deadline, overriding the constructor default. Lets the app try a
+     * short "warm" deadline when reusing cached bridges + a warm dataDir, then fall back to a
+     * longer "cold" deadline for the full fetch-and-bootstrap cascade.
+     */
+    bootstrapTimeoutMs?: number;
   }): Promise<ConnectionState> {
     if (this.state === 'connected') {
       return this.state;
@@ -117,7 +123,10 @@ export class TorManager {
         }
       });
 
-      const timeoutMs = this.options.bootstrapTimeoutMs ?? DEFAULT_BOOTSTRAP_TIMEOUT_MS;
+      const timeoutMs =
+        overrides?.bootstrapTimeoutMs ??
+        this.options.bootstrapTimeoutMs ??
+        DEFAULT_BOOTSTRAP_TIMEOUT_MS;
       this.timeoutHandle = setTimeout(() => {
         this.socks = null;
         this.setState('offline');

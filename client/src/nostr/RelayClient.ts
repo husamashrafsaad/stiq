@@ -19,12 +19,33 @@ import {
 import type {RelaySocket} from './socket';
 import type {EventStore} from './store';
 
+/** A single REQ to open on (re)connect: a subscription id and its NIP-01 filter. */
+export interface Subscription {
+  subId: string;
+  filter: ReqFilter;
+}
+
+/**
+ * Builds the set of subscriptions to open each time the socket connects. Called fresh on
+ * every open so it can read the current high-water mark (incremental `since`) and rotate
+ * cover-traffic decoys. The default plan asks for the configured kinds incrementally; the
+ * production app injects a plan that splits the feed from a scoped+decoyed DM request.
+ */
+export type SubscriptionPlan = () => Subscription[];
+
 export interface RelayClientOptions {
   subId?: string;
   kinds?: number[];
   /** Override for tests; defaults to real NIP-01 signature verification. */
   verify?: (event: Event) => boolean;
   limit?: number;
+  /**
+   * Seconds to subtract from the cache high-water mark when computing the incremental
+   * `since`, absorbing relay receive-lag and clock skew. Re-sent events dedupe on id.
+   */
+  overlapSeconds?: number;
+  /** Override the default subscription plan (e.g. split feed + hybrid DM). */
+  plan?: SubscriptionPlan;
   /** Publish acknowledgement timeout (ms). */
   publishTimeoutMs?: number;
 }
@@ -36,16 +57,24 @@ export interface PublishResult {
 }
 
 const DEFAULT_PUBLISH_TIMEOUT_MS = 60_000;
+/** Default incremental overlap: re-request the last 5 minutes to cover relay lag. */
+const DEFAULT_OVERLAP_SECONDS = 300;
 
 export class RelayClient {
   private readonly subId: string;
   private readonly kinds: number[];
   private readonly verify: (event: Event) => boolean;
   private readonly limit?: number;
+  private readonly overlapSeconds: number;
+  private readonly plan: SubscriptionPlan;
   private readonly eventListeners = new Set<(event: Event) => void>();
   private readonly syncListeners = new Set<() => void>();
   private readonly pendingPublishes = new Map<string, (result: PublishResult) => void>();
   private readonly publishTimeoutMs: number;
+  /** Sub ids opened by the last plan (used to route EVENT/EOSE for any of them). */
+  private knownSubIds = new Set<string>();
+  /** Sub ids still awaiting their EOSE; synced once empty. */
+  private pendingSubs = new Set<string>();
   private synced = false;
 
   constructor(
@@ -57,9 +86,37 @@ export class RelayClient {
     this.kinds = options.kinds ?? SUBSCRIBED_KINDS;
     this.verify = options.verify ?? verifyEvent;
     this.limit = options.limit;
+    this.overlapSeconds = options.overlapSeconds ?? DEFAULT_OVERLAP_SECONDS;
+    this.plan = options.plan ?? (() => this.defaultPlan());
     this.publishTimeoutMs = options.publishTimeoutMs ?? DEFAULT_PUBLISH_TIMEOUT_MS;
     this.socket.onOpen(() => this.sendSubscribe());
     this.socket.onMessage(data => this.handleMessage(data));
+  }
+
+  /**
+   * Incremental `since` for the given kinds: the newest cached `created_at` minus the
+   * overlap, or undefined for a cold cache (so the first sync is bounded by `limit`
+   * instead). Re-requested events within the overlap window dedupe on id.
+   */
+  incrementalSince(kinds: number[]): number | undefined {
+    const latest = this.store.latestCreatedAt(kinds);
+    if (latest === undefined) {
+      return undefined;
+    }
+    return Math.max(0, latest - this.overlapSeconds);
+  }
+
+  /** Single incremental subscription over the configured kinds. */
+  private defaultPlan(): Subscription[] {
+    const filter: ReqFilter = {kinds: this.kinds};
+    const since = this.incrementalSince(this.kinds);
+    if (since !== undefined) {
+      filter.since = since;
+    }
+    if (this.limit != null) {
+      filter.limit = this.limit;
+    }
+    return [{subId: this.subId, filter}];
   }
 
   /**
@@ -87,21 +144,37 @@ export class RelayClient {
   }
 
   private sendSubscribe(): void {
-    const filter: ReqFilter = {kinds: this.kinds};
-    if (this.limit != null) {
-      filter.limit = this.limit;
+    const subs = this.plan();
+    this.synced = false;
+    this.knownSubIds = new Set(subs.map(s => s.subId));
+    this.pendingSubs = new Set(subs.map(s => s.subId));
+    if (this.pendingSubs.size === 0) {
+      this.markSynced();
+      return;
     }
-    this.socket.send(reqMessage(this.subId, [filter]));
+    for (const {subId, filter} of subs) {
+      this.socket.send(reqMessage(subId, [filter]));
+    }
+  }
+
+  private markSynced(): void {
+    if (this.synced) {
+      return;
+    }
+    this.synced = true;
+    for (const listener of this.syncListeners) {
+      listener();
+    }
   }
 
   private handleMessage(data: string): void {
     const msg = parseRelayMessage(data);
-    if (msg.type === 'EVENT' && msg.subId === this.subId) {
+    if (msg.type === 'EVENT' && this.knownSubIds.has(msg.subId)) {
       this.ingest(msg.event);
-    } else if (msg.type === 'EOSE' && msg.subId === this.subId) {
-      this.synced = true;
-      for (const listener of this.syncListeners) {
-        listener();
+    } else if (msg.type === 'EOSE' && this.pendingSubs.has(msg.subId)) {
+      this.pendingSubs.delete(msg.subId);
+      if (this.pendingSubs.size === 0) {
+        this.markSynced();
       }
     } else if (msg.type === 'OK') {
       const pending = this.pendingPublishes.get(msg.id);
@@ -150,7 +223,9 @@ export class RelayClient {
   }
 
   unsubscribe(): void {
-    this.socket.send(closeMessage(this.subId));
+    for (const subId of this.knownSubIds) {
+      this.socket.send(closeMessage(subId));
+    }
   }
 
   close(): void {

@@ -61,6 +61,28 @@ describe('TorManager', () => {
     }
   });
 
+  it('honors a per-attempt bootstrap timeout override (warm path)', async () => {
+    jest.useFakeTimers();
+    try {
+      const backend = new ScriptedTorBackend([
+        {kind: 'starting'},
+        {kind: 'bootstrapping', percent: 10},
+      ]);
+      // Long constructor default, short per-attempt override for the warm path.
+      const manager = new TorManager(backend, {bootstrapTimeoutMs: 5 * 60_000});
+
+      const pending = manager.connect({bootstrapTimeoutMs: 45_000});
+      // Before the override deadline: still bootstrapping.
+      jest.advanceTimersByTime(44_000);
+      expect(manager.getState()).toBe('connecting-bridge');
+      // Crossing the override deadline forces offline (not the 5-min default).
+      jest.advanceTimersByTime(2_000);
+      expect(await pending).toBe('offline');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('emits the full state sequence to subscribers', async () => {
     const backend = new ScriptedTorBackend([
       {kind: 'starting'},

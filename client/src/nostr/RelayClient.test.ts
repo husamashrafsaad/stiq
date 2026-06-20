@@ -22,6 +22,45 @@ describe('RelayClient', () => {
     expect(JSON.parse(socket.sent[0]!)).toEqual(['REQ', 'feed', {kinds: [1, 7, 1059]}]);
   });
 
+  it('omits since on a cold cache but applies the configured limit', () => {
+    const socket = new FakeRelaySocket();
+    new RelayClient(socket, new InMemoryEventStore(), {kinds: [1], limit: 500});
+    socket.simulateOpen();
+    expect(JSON.parse(socket.sent[0]!)).toEqual(['REQ', 'feed', {kinds: [1], limit: 500}]);
+  });
+
+  it('requests only events since the cache high-water mark (minus overlap)', () => {
+    const socket = new FakeRelaySocket();
+    const store = new InMemoryEventStore();
+    store.save(makePost('old', 9_000));
+    store.save(makePost('newest', 10_000));
+    new RelayClient(socket, store, {kinds: [1], overlapSeconds: 300});
+    socket.simulateOpen();
+    // since = newest created_at (10_000) - overlap (300) = 9_700
+    expect(JSON.parse(socket.sent[0]!)).toEqual(['REQ', 'feed', {kinds: [1], since: 9_700}]);
+  });
+
+  it('opens every subscription from a custom plan and syncs once all EOSE', () => {
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, new InMemoryEventStore(), {
+      plan: () => [
+        {subId: 'feed', filter: {kinds: [1, 7]}},
+        {subId: 'dm', filter: {kinds: [1059], '#p': ['abc']}},
+      ],
+    });
+    let synced = false;
+    client.onSynced(() => (synced = true));
+    socket.simulateOpen();
+    expect(socket.sent.map(s => JSON.parse(s))).toEqual([
+      ['REQ', 'feed', {kinds: [1, 7]}],
+      ['REQ', 'dm', {kinds: [1059], '#p': ['abc']}],
+    ]);
+    socket.emitEose('feed');
+    expect(synced).toBe(false); // dm still pending
+    socket.emitEose('dm');
+    expect(synced).toBe(true);
+  });
+
   it('validates, dedupes, caches, and notifies on real signed events', () => {
     const socket = new FakeRelaySocket();
     const store = new InMemoryEventStore();

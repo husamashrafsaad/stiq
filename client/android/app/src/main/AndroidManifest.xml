@@ -42,5 +42,10 @@
         android:name="org.torproject.jni.TorService"
         android:exported="false"
         android:foregroundServiceType="dataSync" />
+      <!-- Headless JS service for WorkManager background sync (PLAN.md Obj. 4).
+           Not exported — only SyncWorker (same process) starts it. -->
+      <service
+        android:name=".StiqSyncService"
+        android:exported="false" />
     </application>
 </manifest>

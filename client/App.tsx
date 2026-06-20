@@ -12,20 +12,28 @@
  * the app resolves to onboarding — driven by real logic (see AppRuntime tests).
  */
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {Linking, PermissionsAndroid, Platform} from 'react-native';
+import {AppState, Linking, PermissionsAndroid, Platform} from 'react-native';
 import {ErrorBoundary} from './src/app/ErrorBoundary';
 import {createTorManager} from './src/tor';
 import type {ConnectionState} from './src/connection';
 import {AppShell} from './src/app';
 import {AppRuntime, type AppSnapshot} from './src/app/AppRuntime';
 import {InMemoryEventStore} from './src/nostr/store';
+import {createEncryptedEventStore} from './src/nostr/sqliteFactory';
 import {createSecureStorage} from './src/keys';
 import type {SecureStorage} from './src/keys/keystore';
 import {RelayClient} from './src/nostr/RelayClient';
+import {createFeedAndDmPlan} from './src/nostr/subscriptionPlan';
 import {createTorRelaySocket} from './src/nostr/torSocket';
 import {RELAY_ONION_WS} from './src/config';
 import {fetchFreshBridges} from './src/tor/bridgeFetch';
-import {DEFAULT_OBFS4_BRIDGES, pickRandom} from './src/tor/bridges';
+import {DEFAULT_OBFS4_BRIDGES} from './src/tor/bridges';
+import {
+  loadCachedBridges,
+  saveCachedBridges,
+  clearCachedBridges,
+} from './src/tor/bridgeCache';
+import {workManager} from './src/background/syncTask';
 
 function tryCreateSecureStorage(): SecureStorage | null {
   try {
@@ -54,6 +62,9 @@ const INITIAL: AppSnapshot = {
   feed: {items: [], log: []},
   inbox: [],
   channels: [],
+  currentUserPubkey: null,
+  isModerator: false,
+  sendStatus: new Map(),
 };
 
 function App(): React.JSX.Element {
@@ -81,18 +92,34 @@ function App(): React.JSX.Element {
   }, []);
 
   useEffect(() => {
-    const store = new InMemoryEventStore();
-    let relay: RelayClient | null = null;
+    let disposed = false;
+    const cleanups: Array<() => void> = [];
+
+    // Created once and shared by the bridge cache, the encrypted store, and the runtime.
+    const secureStorage = tryCreateSecureStorage();
 
     const manager = createTorManager({transport: 'webtunnel', bootstrapTimeoutMs: 5 * 60 * 1000});
 
-    // Connect with the best available transport. WebTunnel is preferred — it hides Tor as
-    // ordinary HTTPS traffic — but its bridges rotate and aren't bundled, so they're fetched
-    // live from the moat API. If moat is blocked, fetchFreshBridges('obfs4') falls through
-    // to a GitHub-hosted bridge collector as a third source. If that also fails, a random
-    // 8-bridge subset of the bundled 34-bridge pool is used so each client presents a
-    // different fingerprint and dead bridges rotate out without a full app update.
-    const connectBest = async (): Promise<void> => {
+    // Short deadline for the "warm" path (cached bridges + warm Tor dataDir); the cold cascade
+    // keeps the manager's longer default.
+    const WARM_BOOTSTRAP_TIMEOUT_MS = 45_000;
+
+    // Pre-fetch fresh WebTunnel bridges into memory (not the verified persistent cache) so a
+    // later cold fallback doesn't pay the moat round-trip. Runs in the background.
+    const primeFreshBridges = async (): Promise<void> => {
+      if (freshBridgesRef.current.length > 0) {
+        return;
+      }
+      const wt = await fetchFreshBridges('webtunnel');
+      if (wt.length > 0) {
+        freshBridgesRef.current = wt;
+      }
+    };
+
+    // The full cold cascade: WebTunnel (moat-fetched) → obfs4 (moat → CDN77 → GitHub, merged
+    // with the bundled pool). On success the exact working set is cached so the next launch
+    // can take the warm fast path above.
+    const coldConnect = async (): Promise<void> => {
       let webtunnel = freshBridgesRef.current;
       if (webtunnel.length === 0) {
         webtunnel = await fetchFreshBridges('webtunnel');
@@ -101,7 +128,10 @@ function App(): React.JSX.Element {
         }
       }
       if (webtunnel.length > 0) {
-        await manager.connect({transport: 'webtunnel', bridgeLines: webtunnel});
+        const state = await manager.connect({transport: 'webtunnel', bridgeLines: webtunnel});
+        if (state === 'connected' && secureStorage) {
+          await saveCachedBridges(secureStorage, 'webtunnel', webtunnel);
+        }
         return;
       }
       // moat blocked — try fetching fresh obfs4 bridges (moat → CDN77 → GitHub collector)
@@ -113,93 +143,178 @@ function App(): React.JSX.Element {
       // the Bridge list clean. Only ~2 of the 34 bundled bridges are live at any moment, so
       // the full set must always be present for a reliable bootstrap.
       const obfs4Bridges = [...new Set([...freshObfs4, ...DEFAULT_OBFS4_BRIDGES])];
-      await manager.connect({transport: 'obfs4', bridgeLines: obfs4Bridges});
+      const state = await manager.connect({transport: 'obfs4', bridgeLines: obfs4Bridges});
+      if (state === 'connected' && secureStorage) {
+        await saveCachedBridges(secureStorage, 'obfs4', obfs4Bridges);
+      }
     };
 
-    const runtime = new AppRuntime({
-      secureStorage: tryCreateSecureStorage(),
-      store,
-      // Lazy publish: delegates to the relay once it's connected.
-      publish: event =>
-        relay
-          ? relay.publish(event)
-          : Promise.resolve({accepted: false, message: 'relay not connected'}),
-    });
-    runtimeRef.current = runtime;
-
-    // Open the relay WebSocket through Tor and auto-retry if the socket closes.
-    // The relay WS can fail during bootstrap (TorService broadcasts STATUS_ON when SOCKS
-    // is ready, before 100% consensus is loaded) — the retry fires after Tor is fully up.
-    const startRelay = (): void => {
-      if (relay !== null || manager.getState() !== 'connected') {
-        return;
-      }
-      try {
-        const socket = createTorRelaySocket(manager, RELAY_ONION_WS);
-        socket.onClose(() => {
-          relay = null;
-          // Retry after 5 s so Tor can finish circuit building if we connected too early.
-          setTimeout(startRelay, 5_000);
+    // Connect with the best available transport. Fast path first: reuse the last bridge set
+    // that actually bootstrapped (skipping the ~40s fetch cascade) under a short deadline. If
+    // those bridges have since died, drop the cache and fall back to the full cold cascade.
+    const connectBest = async (): Promise<void> => {
+      const cached = secureStorage ? await loadCachedBridges(secureStorage) : null;
+      if (cached) {
+        const state = await manager.connect({
+          transport: cached.transport,
+          bridgeLines: cached.bridgeLines,
+          bootstrapTimeoutMs: WARM_BOOTSTRAP_TIMEOUT_MS,
         });
-        relay = new RelayClient(socket, store);
-        relay.onEvent(() => runtime.notifyStoreChanged());
-        // Retry any binding event that survived a crash or offline enrollment.
-        void runtime.onRelayConnected();
-      } catch {
-        // Native module not linked (non-Android build) — stays in offline state.
-      }
-    };
-
-    const unsubscribeTor = manager.onChange(state => {
-      setConnection(state);
-
-      // Step 5: when Tor finishes bootstrapping, open the relay WebSocket through it.
-      if (state === 'connected' && relay === null) {
-        startRelay();
-      }
-
-      if (state === 'offline' || state === 'disconnected') {
-        relay?.close();
-        relay = null;
-        // Auto-retry: stop cleanly, fetch fresh bridges from the moat API if the
-        // bundled ones keep failing, then reconnect with the best available bridges.
-        if (state === 'offline') {
-          setTimeout(() => {
-            void (async () => {
-              // WebTunnel bridges rotate — drop the cached set so connectBest re-fetches
-              // a fresh one from moat before falling back to obfs4.
-              freshBridgesRef.current = [];
-              await manager.disconnect();
-              void connectBest();
-            })();
-          }, 30_000);
+        if (state === 'connected') {
+          void primeFreshBridges(); // warm the in-memory set for the next cold fallback
+          return;
         }
+        // Cached bridges are stale — drop them and run the full cascade.
+        if (secureStorage) {
+          await clearCachedBridges(secureStorage);
+        }
+        await manager.disconnect();
       }
-    });
+      await coldConnect();
+    };
 
     // Handle deep links that arrive while the app is running.
     const linkingSub = Linking.addEventListener('url', ({url}) => handleDeepLink(url));
+    cleanups.push(() => linkingSub.remove());
     // Handle deep links that launched the app cold.
     void Linking.getInitialURL().then(url => { if (url) handleDeepLink(url); });
 
-    const start = async () => {
-      await requestNotificationPermission();
-      void connectBest();
-    };
-    void start();
+    // AppState: schedule the WorkManager periodic sync when we go to background; cancel it
+    // when we return to foreground (the live connection loop handles sync there). Jittered
+    // ~15-min period with a 5-min flex window defeats fixed-schedule timing correlation.
+    // On background, Tor is stopped after a 30-second grace period so the OS can reclaim
+    // resources; WorkManager reconnects on the next jittered wake cycle.
+    let backgroundGraceTimer: ReturnType<typeof setTimeout> | undefined;
+    const appStateSub = AppState.addEventListener('change', nextState => {
+      if (nextState === 'active') {
+        if (backgroundGraceTimer !== undefined) {
+          clearTimeout(backgroundGraceTimer);
+          backgroundGraceTimer = undefined;
+        }
+        workManager.cancelSync();
+      } else if (nextState === 'background') {
+        workManager.scheduleSync(15, 5);
+        // After a grace period, stop Tor so WorkManager owns background connectivity.
+        // The onChange listener in setup() sees the state change and closes the relay.
+        backgroundGraceTimer = setTimeout(() => {
+          backgroundGraceTimer = undefined;
+          void manager.disconnect();
+        }, 30_000);
+      }
+    });
+    cleanups.push(() => {
+      appStateSub.remove();
+      if (backgroundGraceTimer !== undefined) {
+        clearTimeout(backgroundGraceTimer);
+      }
+    });
 
-    const unsubscribeRuntime = runtime.subscribe(setSnapshot);
-    void runtime.init();
+    // Async setup: build the persistent encrypted cache first, then wire the runtime + relay.
+    const setup = async (): Promise<void> => {
+      // Persistent, SQLCipher-encrypted cache so the feed renders instantly offline and only
+      // deltas are fetched on reconnect. Falls back to RAM when the native SQLite module isn't
+      // linked (e.g. a non-Android build), so the app still runs without persistence.
+      const store =
+        (secureStorage && (await createEncryptedEventStore(secureStorage))) ??
+        new InMemoryEventStore();
+      if (disposed) {
+        return;
+      }
+
+      let relay: RelayClient | null = null;
+
+      const runtime = new AppRuntime({
+        secureStorage,
+        store,
+        // Lazy publish: delegates to the relay once it's connected.
+        publish: event =>
+          relay
+            ? relay.publish(event)
+            : Promise.resolve({accepted: false, message: 'relay not connected'}),
+      });
+      runtimeRef.current = runtime;
+
+      // Open the relay WebSocket through Tor and auto-retry if the socket closes.
+      // The relay WS can fail during bootstrap (TorService broadcasts STATUS_ON when SOCKS
+      // is ready, before 100% consensus is loaded) — the retry fires after Tor is fully up.
+      const startRelay = (): void => {
+        if (relay !== null || manager.getState() !== 'connected') {
+          return;
+        }
+        try {
+          const socket = createTorRelaySocket(manager, RELAY_ONION_WS);
+          socket.onClose(() => {
+            relay = null;
+            // Retry after 5 s so Tor can finish circuit building if we connected too early.
+            setTimeout(startRelay, 5_000);
+          });
+          // Incremental, privacy-preserving subscription: pull the feed only since the cache
+          // high-water mark, and DMs scoped to this user with rotating decoy recipients (cover
+          // traffic) so the relay can't isolate which npub is checking its inbox.
+          relay = new RelayClient(socket, store, {
+            plan: createFeedAndDmPlan({store, getMyPubkey: () => runtime.getPubkey()}),
+          });
+          relay.onEvent(() => runtime.notifyStoreChanged());
+          // Retry any binding event that survived a crash or offline enrollment.
+          void runtime.onRelayConnected();
+        } catch {
+          // Native module not linked (non-Android build) — stays in offline state.
+        }
+      };
+
+      const unsubscribeTor = manager.onChange(state => {
+        setConnection(state);
+
+        // Step 5: when Tor finishes bootstrapping, open the relay WebSocket through it.
+        if (state === 'connected' && relay === null) {
+          startRelay();
+        }
+
+        if (state === 'offline' || state === 'disconnected') {
+          relay?.close();
+          relay = null;
+          // Auto-retry: stop cleanly, fetch fresh bridges from the moat API if the
+          // bundled ones keep failing, then reconnect with the best available bridges.
+          if (state === 'offline') {
+            setTimeout(() => {
+              void (async () => {
+                // WebTunnel bridges rotate — drop the cached set so connectBest re-fetches
+                // a fresh one from moat before falling back to obfs4.
+                freshBridgesRef.current = [];
+                await manager.disconnect();
+                void connectBest();
+              })();
+            }, 30_000);
+          }
+        }
+      });
+
+      const unsubscribeRuntime = runtime.subscribe(setSnapshot);
+
+      cleanups.push(() => {
+        relay?.close();
+        relay = null;
+        unsubscribeTor();
+        unsubscribeRuntime();
+        runtime.dispose();
+        runtimeRef.current = null;
+      });
+
+      await requestNotificationPermission();
+      if (disposed) {
+        return;
+      }
+      void connectBest();
+      void runtime.init();
+    };
+    void setup();
 
     return () => {
-      relay?.close();
-      relay = null;
-      linkingSub.remove();
-      unsubscribeTor();
+      disposed = true;
+      for (const cleanup of cleanups) {
+        cleanup();
+      }
       void manager.disconnect();
-      unsubscribeRuntime();
-      runtime.dispose();
-      runtimeRef.current = null;
     };
   }, []);
 
@@ -211,6 +326,9 @@ function App(): React.JSX.Element {
       feed={snapshot.feed}
       inbox={snapshot.inbox}
       channels={snapshot.channels}
+      currentUserPubkey={snapshot.currentUserPubkey}
+      isModerator={snapshot.isModerator}
+      sendStatus={snapshot.sendStatus}
       incomingResponseCode={incomingResponseCode}
       onResponseCodeConsumed={() => setIncomingResponseCode(null)}
       onEnroll={async (session, pin, duressPin) => {
@@ -220,8 +338,8 @@ function App(): React.JSX.Element {
       onSubmitPin={async pin =>
         (await runtimeRef.current?.submitPin(pin)) ?? 'rejected'
       }
-      onSubmit={(content, tags) => {
-        void runtimeRef.current?.post(content, tags);
+      onSubmit={(content, tags, title) => {
+        void runtimeRef.current?.post(content, tags, title);
       }}
       onSendDm={(peer, text) => {
         void runtimeRef.current?.sendDM(peer, text);
@@ -239,6 +357,22 @@ function App(): React.JSX.Element {
       onGetChannelMessages={channelId =>
         runtimeRef.current?.getChannelMessages(channelId) ?? []
       }
+      onRetry={eventId => {
+        void runtimeRef.current?.retry(eventId);
+      }}
+      onComment={(content, rootId, rootPubkey, rootKind, parentId, parentPubkey, parentKind) => {
+        void runtimeRef.current?.comment(
+          content,
+          {id: rootId, pubkey: rootPubkey, kind: rootKind},
+          {id: parentId, pubkey: parentPubkey, kind: parentKind},
+        );
+      }}
+      onSetPinnedComment={(postId, postAuthorPubkey, postKind, content) => {
+        void runtimeRef.current?.setPinnedComment(postId, postAuthorPubkey, postKind, content);
+      }}
+      onGetProfile={pubkey => runtimeRef.current?.getProfile(pubkey) ?? {
+        pubkey, npub: '', channels: [], posts: [],
+      }}
     />
   );
 }

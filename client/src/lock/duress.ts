@@ -16,6 +16,11 @@ export interface DuressTargets {
   pins: {clear(): Promise<void>};
   /** Cached events incl. DMs (EventStore.clear). */
   cache: {clear(): void};
+  /**
+   * Persistent cache file, if any: drops the SQLCipher key and deletes the DB file so the
+   * (encrypted) events can't be recovered forensically — defense in depth beyond cache.clear().
+   */
+  cacheFile?: {wipe(): Promise<void>};
   /** In-memory session, if any (SessionManager.clear). */
   session?: {clear(): void};
 }
@@ -38,6 +43,11 @@ export async function performDuressWipe(targets: DuressTargets): Promise<void> {
   }
   try {
     targets.cache.clear();
+  } catch {
+    /* best effort */
+  }
+  try {
+    await targets.cacheFile?.wipe();
   } catch {
     /* best effort */
   }

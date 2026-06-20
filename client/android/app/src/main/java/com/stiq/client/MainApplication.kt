@@ -21,6 +21,7 @@ class MainApplication : Application(), ReactApplication {
               add(StiqTorPackage())
               add(StiqSocketPackage())
               add(StiqKeystorePackage())
+              add(StiqWorkManagerPackage())
             }
 
         override fun getJSMainModuleName(): String = "index"

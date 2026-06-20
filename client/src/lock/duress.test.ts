@@ -49,15 +49,29 @@ describe('performDuressWipe', () => {
     ).rejects.toThrow(/no key enrolled/);
   });
 
+  it('wipes the persistent cache file (key + DB) when present', async () => {
+    const cache = new InMemoryEventStore();
+    const identity = {reset: jest.fn(async () => undefined)};
+    const pins = {clear: jest.fn(async () => undefined)};
+    const cacheFile = {wipe: jest.fn(async () => undefined)};
+
+    await performDuressWipe({identity, pins, cache, cacheFile});
+
+    expect(cacheFile.wipe).toHaveBeenCalled();
+  });
+
   it('completes the other wipes even if one target throws', async () => {
     const cache = new InMemoryEventStore();
     cache.save(post('a'));
     const identity = {reset: async () => Promise.reject(new Error('keystore unavailable'))};
     const pins = {clear: jest.fn(async () => undefined)};
+    // cacheFile.wipe rejects — must not prevent the cache clear below.
+    const cacheFile = {wipe: jest.fn(async () => Promise.reject(new Error('fs busy')))};
 
-    await performDuressWipe({identity, pins, cache});
+    await performDuressWipe({identity, pins, cache, cacheFile});
 
     expect(pins.clear).toHaveBeenCalled(); // ran despite identity.reset throwing
     expect(cache.size()).toBe(0);
+    expect(cacheFile.wipe).toHaveBeenCalled();
   });
 });

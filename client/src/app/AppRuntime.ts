@@ -17,6 +17,7 @@ import {LockController, type UnlockOutcome} from '../lock/controller';
 import {performDuressWipe} from '../lock/duress';
 import {Identity} from '../keys/identity';
 import type {SecureStorage} from '../keys/keystore';
+import {wipeEncryptedCache} from '../nostr/sqliteFactory';
 import type {EventStore} from '../nostr/store';
 import {buildFeed, type Feed} from '../feed/feed';
 import {publishPost} from '../feed/compose';
@@ -72,6 +73,8 @@ export class AppRuntime {
   private readonly listeners = new Set<(snapshot: AppSnapshot) => void>();
   private enrolled = false;
   private inbox: Conversation[] = [];
+  /** Cached hex pubkey, so the relay subscription plan can read it synchronously. */
+  private myPubkey: string | undefined;
 
   constructor(private readonly deps: AppRuntimeDeps) {
     this.autolock = new AutoLock(deps.autoLockMs);
@@ -80,11 +83,15 @@ export class AppRuntime {
     if (deps.secureStorage) {
       this.identity = new Identity(deps.secureStorage);
       this.pins = new PinVault(deps.secureStorage, deps.hash);
+      const duressStorage = deps.secureStorage;
       this.lockController = new LockController(this.pins, this.autolock, () =>
         performDuressWipe({
           identity: this.identity!,
           pins: this.pins!,
           cache: this.deps.store,
+          // Drop the SQLCipher key + delete the cache file so the encrypted events can't be
+          // forensically recovered (no-op on builds without the native store).
+          cacheFile: {wipe: () => wipeEncryptedCache(duressStorage)},
           session: this.sessions,
         }),
       );
@@ -98,7 +105,29 @@ export class AppRuntime {
   /** Read persisted state (enrollment) and publish the first snapshot. */
   async init(): Promise<void> {
     this.enrolled = this.identity ? await this.identity.isEnrolled() : false;
+    await this.loadPubkey();
     this.emit();
+  }
+
+  /** Cache the user's hex pubkey when enrolled; clear it otherwise. */
+  private async loadPubkey(): Promise<void> {
+    if (!this.identity || !this.enrolled) {
+      this.myPubkey = undefined;
+      return;
+    }
+    try {
+      this.myPubkey = (await this.identity.info()).pubkey;
+    } catch {
+      this.myPubkey = undefined;
+    }
+  }
+
+  /**
+   * The user's hex pubkey when enrolled, else undefined. Synchronous, so the relay
+   * subscription plan can scope DM cover traffic on socket open without awaiting the keystore.
+   */
+  getPubkey(): string | undefined {
+    return this.enrolled ? this.myPubkey : undefined;
   }
 
   /**
@@ -217,6 +246,7 @@ export class AppRuntime {
     // the pending bind will be retried by onRelayConnected() when Tor reconnects.
     this.sessions.clear();
     this.enrolled = true;
+    await this.loadPubkey();
     this.autolock.lock();
     this.emit();
 
@@ -244,6 +274,7 @@ export class AppRuntime {
     if (outcome === 'wiped' && this.identity) {
       this.enrolled = await this.identity.isEnrolled(); // duress cleared it
       this.inbox = []; // DM wraps are wiped with the cache
+      this.myPubkey = undefined;
     }
     this.emit();
     return outcome;
