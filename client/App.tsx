@@ -27,7 +27,7 @@ import {createFeedAndDmPlan} from './src/nostr/subscriptionPlan';
 import {createTorRelaySocket} from './src/nostr/torSocket';
 import {RELAY_ONION_WS} from './src/config';
 import {fetchFreshBridges} from './src/tor/bridgeFetch';
-import {DEFAULT_OBFS4_BRIDGES} from './src/tor/bridges';
+import {DEFAULT_OBFS4_BRIDGES, pickRandom} from './src/tor/bridges';
 import {
   loadCachedBridges,
   saveCachedBridges,
@@ -142,7 +142,11 @@ function App(): React.JSX.Element {
       // Tor pick whichever bridge actually responds — fresh or bundled — and de-duping keeps
       // the Bridge list clean. Only ~2 of the 34 bundled bridges are live at any moment, so
       // the full set must always be present for a reliable bootstrap.
-      const obfs4Bridges = [...new Set([...freshObfs4, ...DEFAULT_OBFS4_BRIDGES])];
+      // Cap at 8 bridges: Tor tries to probe every bridge simultaneously, and with
+      // 40+ lines it immediately hits its 32-circuit limit, overwhelming the directory
+      // fetch and stalling bootstrap at 45-50% until the timeout fires.
+      const allObfs4 = [...new Set([...freshObfs4, ...DEFAULT_OBFS4_BRIDGES])];
+      const obfs4Bridges = pickRandom(allObfs4, 8);
       const state = await manager.connect({transport: 'obfs4', bridgeLines: obfs4Bridges});
       if (state === 'connected' && secureStorage) {
         await saveCachedBridges(secureStorage, 'obfs4', obfs4Bridges);
