@@ -106,8 +106,13 @@ function App(): React.JSX.Element {
       }
       // moat blocked — try fetching fresh obfs4 bridges (moat → CDN77 → GitHub collector)
       const freshObfs4 = await fetchFreshBridges('obfs4');
-      const obfs4Bridges =
-        freshObfs4.length > 0 ? freshObfs4 : pickRandom(DEFAULT_OBFS4_BRIDGES, 8);
+      // Always include the bundled bridges alongside any freshly fetched ones. A fetch can
+      // succeed yet return only bridges that are dead on the local ISP (seen on zain IQ),
+      // and on its own that bypasses the bundled set that is known to work. Merging lets
+      // Tor pick whichever bridge actually responds — fresh or bundled — and de-duping keeps
+      // the Bridge list clean. Only ~2 of the 34 bundled bridges are live at any moment, so
+      // the full set must always be present for a reliable bootstrap.
+      const obfs4Bridges = [...new Set([...freshObfs4, ...DEFAULT_OBFS4_BRIDGES])];
       await manager.connect({transport: 'obfs4', bridgeLines: obfs4Bridges});
     };
 
@@ -122,20 +127,35 @@ function App(): React.JSX.Element {
     });
     runtimeRef.current = runtime;
 
+    // Open the relay WebSocket through Tor and auto-retry if the socket closes.
+    // The relay WS can fail during bootstrap (TorService broadcasts STATUS_ON when SOCKS
+    // is ready, before 100% consensus is loaded) — the retry fires after Tor is fully up.
+    const startRelay = (): void => {
+      if (relay !== null || manager.getState() !== 'connected') {
+        return;
+      }
+      try {
+        const socket = createTorRelaySocket(manager, RELAY_ONION_WS);
+        socket.onClose(() => {
+          relay = null;
+          // Retry after 5 s so Tor can finish circuit building if we connected too early.
+          setTimeout(startRelay, 5_000);
+        });
+        relay = new RelayClient(socket, store);
+        relay.onEvent(() => runtime.notifyStoreChanged());
+        // Retry any binding event that survived a crash or offline enrollment.
+        void runtime.onRelayConnected();
+      } catch {
+        // Native module not linked (non-Android build) — stays in offline state.
+      }
+    };
+
     const unsubscribeTor = manager.onChange(state => {
       setConnection(state);
 
       // Step 5: when Tor finishes bootstrapping, open the relay WebSocket through it.
       if (state === 'connected' && relay === null) {
-        try {
-          const socket = createTorRelaySocket(manager, RELAY_ONION_WS);
-          relay = new RelayClient(socket, store);
-          relay.onEvent(() => runtime.notifyStoreChanged());
-          // Retry any binding event that survived a crash or offline enrollment.
-          void runtime.onRelayConnected();
-        } catch {
-          // Native module not linked (non-Android build) — stays in offline state.
-        }
+        startRelay();
       }
 
       if (state === 'offline' || state === 'disconnected') {
