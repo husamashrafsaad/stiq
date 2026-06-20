@@ -36,6 +36,7 @@ client/coverage/
 client/.metro/
 
 # Android generated artifacts
+client/android/local.properties
 client/android/app/.cxx/
 client/android/app/src/main/assets/
 client/android/app/src/main/res/drawable-mdpi/

@@ -17,6 +17,7 @@ import {LockController, type UnlockOutcome} from '../lock/controller';
 import {performDuressWipe} from '../lock/duress';
 import {Identity} from '../keys/identity';
 import type {SecureStorage} from '../keys/keystore';
+import {wipeEncryptedCache} from '../nostr/sqliteFactory';
 import type {EventStore} from '../nostr/store';
 import {buildFeed, type Feed} from '../feed/feed';
 import {publishPost, publishArticle} from '../feed/compose';
@@ -81,8 +82,9 @@ export class AppRuntime {
   private readonly listeners = new Set<(snapshot: AppSnapshot) => void>();
   private readonly outbox: Outbox;
   private enrolled = false;
-  private currentPubkey: string | null = null;
   private inbox: Conversation[] = [];
+  /** Cached hex pubkey, so the relay subscription plan can read it synchronously. */
+  private myPubkey: string | undefined;
 
   constructor(private readonly deps: AppRuntimeDeps) {
     this.outbox = new Outbox(deps.secureStorage);
@@ -92,11 +94,15 @@ export class AppRuntime {
     if (deps.secureStorage) {
       this.identity = new Identity(deps.secureStorage);
       this.pins = new PinVault(deps.secureStorage, deps.hash);
+      const duressStorage = deps.secureStorage;
       this.lockController = new LockController(this.pins, this.autolock, () =>
         performDuressWipe({
           identity: this.identity!,
           pins: this.pins!,
           cache: this.deps.store,
+          // Drop the SQLCipher key + delete the cache file so the encrypted events can't be
+          // forensically recovered (no-op on builds without the native store).
+          cacheFile: {wipe: () => wipeEncryptedCache(duressStorage)},
           session: this.sessions,
         }),
       );
@@ -110,22 +116,30 @@ export class AppRuntime {
   /** Read persisted state (enrollment + outbox) and publish the first snapshot. */
   async init(): Promise<void> {
     this.enrolled = this.identity ? await this.identity.isEnrolled() : false;
-    await this.refreshCurrentPubkey();
+    await this.loadPubkey();
     await this.outbox.load();
     this.emit();
   }
 
-  /** Cache the enrolled user's hex pubkey for ownership/identity checks. */
-  private async refreshCurrentPubkey(): Promise<void> {
-    if (this.identity && this.enrolled) {
-      try {
-        this.currentPubkey = (await this.identity.info()).pubkey;
-      } catch {
-        this.currentPubkey = null;
-      }
-    } else {
-      this.currentPubkey = null;
+  /** Cache the user's hex pubkey when enrolled; clear it otherwise. */
+  private async loadPubkey(): Promise<void> {
+    if (!this.identity || !this.enrolled) {
+      this.myPubkey = undefined;
+      return;
     }
+    try {
+      this.myPubkey = (await this.identity.info()).pubkey;
+    } catch {
+      this.myPubkey = undefined;
+    }
+  }
+
+  /**
+   * The user's hex pubkey when enrolled, else undefined. Synchronous so the relay
+   * subscription plan can scope DM cover traffic on socket open without awaiting the keystore.
+   */
+  getPubkey(): string | undefined {
+    return this.enrolled ? this.myPubkey : undefined;
   }
 
   /**
@@ -199,10 +213,10 @@ export class AppRuntime {
       feed: this.enrolled ? buildFeed(this.deps.store, moderators) : EMPTY_FEED,
       inbox: this.enrolled ? this.inbox : [],
       channels: this.enrolled ? this.listChannels() : [],
-      currentUserPubkey: this.enrolled ? this.currentPubkey : null,
+      currentUserPubkey: this.enrolled ? (this.myPubkey ?? null) : null,
       isModerator:
-        this.enrolled && this.currentPubkey
-          ? isModerator(this.currentPubkey, moderators)
+        this.enrolled && this.myPubkey
+          ? isModerator(this.myPubkey, moderators)
           : false,
       sendStatus: this.outbox.statuses(),
     };
@@ -293,7 +307,7 @@ export class AppRuntime {
     // the pending bind will be retried by onRelayConnected() when Tor reconnects.
     this.sessions.clear();
     this.enrolled = true;
-    await this.refreshCurrentPubkey();
+    await this.loadPubkey();
     this.autolock.lock();
     this.emit();
 
@@ -320,7 +334,7 @@ export class AppRuntime {
     const outcome = await this.lockController.submitPin(pin);
     if (outcome === 'wiped' && this.identity) {
       this.enrolled = await this.identity.isEnrolled(); // duress cleared it
-      this.currentPubkey = null;
+      this.myPubkey = undefined;
       this.inbox = []; // DM wraps are wiped with the cache
     }
     this.emit();

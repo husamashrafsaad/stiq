@@ -2,12 +2,15 @@
 package relayapp
 
 import (
+	"context"
 	"io"
 	"log"
 
 	"github.com/fiatjaf/eventstore/badger"
 	"github.com/fiatjaf/eventstore/slicestore"
 	"github.com/fiatjaf/khatru"
+	"github.com/nbd-wtf/go-nostr"
+	"github.com/nbd-wtf/go-nostr/nip11"
 
 	"github.com/stiq/relay/internal/config"
 	"github.com/stiq/relay/internal/membership"
@@ -27,6 +30,32 @@ func New(cfg config.Config) (*khatru.Relay, func(), error) {
 	relay.Info.Name = "stiq-relay"
 	relay.Info.Description = "Membership-gated Nostr relay (PLAN.md §3.3)"
 	relay.Log = log.New(io.Discard, "", 0)
+
+	// Advertise and enforce query limits (NIP-11 Limitation). MaxLimit caps the `limit`
+	// field on incoming REQ filters so one subscription can't replay unbounded history.
+	// DefaultLimit applies when the client sends no limit at all. Both are silently clamped
+	// (OverwriteFilter), not rejected, so well-behaved clients aren't broken.
+	if cfg.MaxLimit > 0 || cfg.DefaultLimit > 0 {
+		lim := &nip11.RelayLimitationDocument{}
+		if cfg.MaxLimit > 0 {
+			lim.MaxLimit = cfg.MaxLimit
+		}
+		if cfg.DefaultLimit > 0 {
+			lim.DefaultLimit = cfg.DefaultLimit
+		}
+		relay.Info.Limitation = lim
+
+		maxLimit := cfg.MaxLimit
+		defaultLimit := cfg.DefaultLimit
+		relay.OverwriteFilter = append(relay.OverwriteFilter, func(_ context.Context, filter *nostr.Filter) {
+			if defaultLimit > 0 && filter.Limit == 0 && !filter.LimitZero {
+				filter.Limit = defaultLimit
+			}
+			if maxLimit > 0 && filter.Limit > maxLimit {
+				filter.Limit = maxLimit
+			}
+		})
+	}
 
 	var closeFn func()
 	if cfg.DataDir != "" {

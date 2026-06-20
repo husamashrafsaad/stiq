@@ -31,6 +31,12 @@ type Config struct {
 	// PoWDifficulty is the NIP-13 leading-zero-bit difficulty required on kind-1059 gift
 	// wraps (NIP-17 DMs). 0 disables DMs (PLAN.md §4.1).
 	PoWDifficulty int `json:"pow_difficulty"`
+	// MaxLimit caps the `limit` field of any incoming REQ filter (NIP-11 Limitation.MaxLimit).
+	// A client requesting more than this gets the cap silently applied. 0 = no cap.
+	MaxLimit int `json:"max_limit"`
+	// DefaultLimit is applied to REQ filters that carry no limit at all. Prevents a single
+	// subscription from replaying unbounded history. 0 = let the storage backend decide.
+	DefaultLimit int `json:"default_limit"`
 }
 
 func Load(path string) (Config, error) {

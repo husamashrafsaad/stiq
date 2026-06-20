@@ -1,0 +1,133 @@
+/**
+ * Subscription planning — turns the local cache state into the set of REQ filters the
+ * client opens on each (re)connect. Two goals beyond "get the events":
+ *
+ *  1. Incremental sync (speed + less server load): ask only for events `since` the cache
+ *     high-water mark, so a warm cache replays nothing it already holds. A cold cache falls
+ *     back to a bounded `limit` instead.
+ *
+ *  2. DM metadata privacy (PLAN.md §4): NIP-17 gift wraps (kind 1059) are tagged with the
+ *     recipient's pubkey in `#p`. Asking the relay for `#p = me` is cheap but tells the relay
+ *     which npub is checking its inbox. The hybrid plan scopes to the user's pubkey but mixes
+ *     in rotating DECOY `#p` values — real member pubkeys harvested from feed authors, so each
+ *     decoy returns plausible envelopes and the relay can't isolate the real query. When too
+ *     few members are known to camouflage (cold start), it falls back to the unscoped firehose,
+ *     which leaks nothing about the recipient.
+ *
+ * Pure and synchronous so it can run inside RelayClient's onOpen and be unit-tested without a
+ * socket. Decoys re-roll on every call, so the cover set rotates per connection.
+ */
+import type {EventStore} from './store';
+import type {Subscription, SubscriptionPlan} from './RelayClient';
+import {Kind} from './events';
+import {pickRandom} from '../tor/bridges';
+
+/** Feed kinds pulled incrementally on the main subscription (DMs handled separately). */
+export const FEED_KINDS = [Kind.Post, Kind.Reaction, Kind.Comment, Kind.Report];
+
+/**
+ * NIP-17 lets a gift wrap's `created_at` be back-dated up to ~2 days to obscure timing, so a
+ * `since` derived from stored wraps must reach back at least that far or it would miss
+ * legitimately-recent DMs. We subtract this fuzz window (plus the caller's overlap) for the DM
+ * subscription only. Re-requested wraps dedupe on id.
+ */
+const DM_TIMESTAMP_FUZZ_SECONDS = 2 * 24 * 60 * 60;
+
+/** Minimum real members needed before scoped+decoy cover is safe; below this, use firehose. */
+const MIN_DECOY_POOL = 3;
+
+export interface FeedAndDmPlanOptions {
+  store: EventStore;
+  /** The user's hex pubkey, or undefined when locked / not enrolled (then no DM sub). */
+  getMyPubkey: () => string | undefined;
+  /** Cold-sync bound applied to the feed when the cache is empty. */
+  feedLimit?: number;
+  /** Seconds subtracted from the high-water mark to absorb relay lag / clock skew. */
+  overlapSeconds?: number;
+  /** Target number of decoy recipients mixed into the DM request (cover traffic). */
+  decoyCount?: number;
+  /** Test seam for deterministic decoy selection. Defaults to pickRandom. */
+  sample?: <T>(arr: readonly T[], n: number) => T[];
+}
+
+const DEFAULT_OVERLAP_SECONDS = 300;
+const DEFAULT_DECOY_COUNT = 4;
+const DEFAULT_FEED_LIMIT = 500;
+
+/**
+ * Newest cached `created_at` for `kinds` minus `overlap`, or undefined for a cold cache.
+ */
+export function highWaterSince(
+  store: EventStore,
+  kinds: number[],
+  overlapSeconds: number,
+): number | undefined {
+  const latest = store.latestCreatedAt(kinds);
+  if (latest === undefined) {
+    return undefined;
+  }
+  return Math.max(0, latest - overlapSeconds);
+}
+
+/**
+ * Distinct feed-author pubkeys (excluding the user) usable as DM cover-traffic decoys. These
+ * are members the relay already knows posted, so querying their inbox is indistinguishable
+ * from a real query.
+ */
+export function decoyPool(store: EventStore, exclude: string | undefined): string[] {
+  const seen = new Set<string>();
+  for (const post of store.query({kinds: [Kind.Post]})) {
+    if (post.pubkey !== exclude) {
+      seen.add(post.pubkey);
+    }
+  }
+  return [...seen];
+}
+
+/**
+ * Build a plan with a single incremental feed subscription plus, when enrolled, a DM
+ * subscription that is either scoped+decoyed (warm, enough members known) or an unscoped
+ * firehose (cold, can't camouflage yet).
+ */
+export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPlan {
+  const overlap = opts.overlapSeconds ?? DEFAULT_OVERLAP_SECONDS;
+  const feedLimit = opts.feedLimit ?? DEFAULT_FEED_LIMIT;
+  const decoyCount = opts.decoyCount ?? DEFAULT_DECOY_COUNT;
+  const sample = opts.sample ?? pickRandom;
+
+  return () => {
+    const subs: Subscription[] = [];
+
+    // 1. Feed: incremental since, or bounded on a cold cache.
+    const feedFilter: Subscription['filter'] = {kinds: FEED_KINDS};
+    const feedSince = highWaterSince(opts.store, FEED_KINDS, overlap);
+    if (feedSince !== undefined) {
+      feedFilter.since = feedSince;
+    } else {
+      feedFilter.limit = feedLimit;
+    }
+    subs.push({subId: 'feed', filter: feedFilter});
+
+    // 2. DMs: only when we know who we are.
+    const me = opts.getMyPubkey();
+    if (me) {
+      const dmFilter: Subscription['filter'] = {kinds: [Kind.GiftWrap]};
+      const dmSince = highWaterSince(opts.store, [Kind.GiftWrap], overlap + DM_TIMESTAMP_FUZZ_SECONDS);
+      if (dmSince !== undefined) {
+        dmFilter.since = dmSince;
+      }
+      const pool = decoyPool(opts.store, me);
+      if (pool.length >= MIN_DECOY_POOL && decoyCount > 0) {
+        // Vary the decoy count (half..full) so the cover set size isn't a constant either.
+        const jittered = decoyCount - Math.floor(Math.random() * Math.ceil(decoyCount / 2));
+        const decoys = sample(pool, Math.max(1, jittered));
+        // Shuffle so the user's own pubkey isn't always first in the #p list.
+        dmFilter['#p'] = sample([me, ...decoys], decoys.length + 1);
+      }
+      // else: too few members to hide among — leave #p unset (privacy-preserving firehose).
+      subs.push({subId: 'dm', filter: dmFilter});
+    }
+
+    return subs;
+  };
+}

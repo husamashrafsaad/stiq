@@ -21,6 +21,13 @@ export interface EventStore {
   query(q: FeedQuery): Event[];
   /** Convenience: feed posts (kind 1), newest first. */
   getPosts(limit?: number): Event[];
+  /**
+   * Newest `created_at` among stored events matching `kinds` (all kinds if omitted), or
+   * undefined when nothing matches. Drives the incremental-sync high-water mark: the next
+   * subscription asks the relay only for events `since` this value (minus a small overlap),
+   * so a warm cache replays nothing it already holds.
+   */
+  latestCreatedAt(kinds?: number[]): number | undefined;
   size(): number;
   /** Remove every cached event (used by the duress wipe, Step 11). */
   clear(): void;
@@ -62,6 +69,19 @@ export class InMemoryEventStore implements EventStore {
 
   getPosts(limit?: number): Event[] {
     return this.query({kinds: [Kind.Post], limit});
+  }
+
+  latestCreatedAt(kinds?: number[]): number | undefined {
+    let max: number | undefined;
+    for (const event of this.byId.values()) {
+      if (kinds && !kinds.includes(event.kind)) {
+        continue;
+      }
+      if (max === undefined || event.created_at > max) {
+        max = event.created_at;
+      }
+    }
+    return max;
   }
 
   size(): number {

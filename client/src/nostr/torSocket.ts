@@ -66,6 +66,12 @@ export function createTorRelaySocket(manager: TorManager, onionUrl: string): Rel
       case 'message':
         onMessageCb?.(event.data);
         break;
+      case 'error':
+        // onFailure in Kotlin — treat as close so the caller knows the socket is dead.
+        isOpen = false;
+        sub.remove();
+        onCloseCb?.();
+        break;
       case 'close':
         isOpen = false;
         onCloseCb?.();

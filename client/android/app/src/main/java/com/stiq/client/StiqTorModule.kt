@@ -78,12 +78,11 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     private fun handleBroadcastStatus(status: String) {
         when {
             status == TorService.STATUS_ON -> {
-                if (startPromise != null) {
-                    emitConnected(lastSocksPort)
-                    startPromise?.resolve(null)
-                    startPromise = null
-                    controlSocketActive = false
-                }
+                // STATUS_ON fires when SOCKS is ready, which can be well before BOOTSTRAP=100.
+                // Emitting 'connected' here causes the relay WebSocket to attempt the onion
+                // before Tor has built circuits, hitting the 120-second timeout. The control
+                // socket monitor already fires emitConnected() precisely at PROGRESS=100.
+                emitBootstrapping(95, "Finalising…")
             }
             status == TorService.STATUS_STARTING -> emitBootstrapping(50, "Connecting…")
             status == TorService.STATUS_OFF || status == "STOPPING" -> emitStopped()

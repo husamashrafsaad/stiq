@@ -8,5 +8,10 @@ import './src/polyfills';
 import {AppRegistry} from 'react-native';
 import App from './App';
 import {name as appName} from './app.json';
+import {runBackgroundSync} from './src/background/syncTask';
 
 AppRegistry.registerComponent(appName, () => App);
+
+// Headless task: WorkManager fires StiqSyncService which triggers this task in a
+// background JS context (no UI). Connects Tor, drains relay to EOSE, persists, disconnects.
+AppRegistry.registerHeadlessTask('StiqBackgroundSync', () => runBackgroundSync);

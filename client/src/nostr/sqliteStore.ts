@@ -97,6 +97,15 @@ export class SqliteEventStore implements EventStore {
     return this.query({kinds: [1], limit});
   }
 
+  latestCreatedAt(kinds?: number[]): number | undefined {
+    const clause = kinds?.length ? `WHERE kind IN (${kinds.map(() => '?').join(',')})` : '';
+    const row = this.db.execute(
+      `SELECT MAX(created_at) AS m FROM events ${clause};`,
+      kinds ?? [],
+    ).rows._array[0] as {m: number | null} | undefined;
+    return row && row.m != null ? row.m : undefined;
+  }
+
   size(): number {
     const row = this.db.execute('SELECT COUNT(*) AS n FROM events;').rows._array[0] as {n: number};
     return row.n;
