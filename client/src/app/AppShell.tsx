@@ -19,6 +19,7 @@ import {OnboardingScreen} from './screens/OnboardingScreen';
 import {LockScreen} from './screens/LockScreen';
 import {MainScreen} from './screens/MainScreen';
 import type {Session} from '../onboarding/enrollment';
+import type {PinnedCommentHistory} from '../feed/pinned';
 
 export interface AppShellProps {
   enrolled: boolean;
@@ -52,6 +53,8 @@ export interface AppShellProps {
   onComment?: (content: string, rootId: string, rootPubkey: string, rootKind: number, parentId: string, parentPubkey: string, parentKind: number) => void;
   onSetPinnedComment?: (postId: string, postAuthorPubkey: string, postKind: number, content: string) => void;
   onGetProfile?: (pubkey: string) => import('../profile/profile').Profile;
+  onGetPinnedHistory?: (postId: string, postAuthor: string) => PinnedCommentHistory;
+  onGetGuide?: () => {title: string; content: string} | null;
 }
 
 export function AppShell(props: AppShellProps): React.JSX.Element {
@@ -90,6 +93,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onComment={props.onComment}
           onSetPinnedComment={props.onSetPinnedComment}
           onGetProfile={props.onGetProfile}
+          onGetPinnedHistory={props.onGetPinnedHistory}
+          onGetGuide={props.onGetGuide}
         />
       );
   }

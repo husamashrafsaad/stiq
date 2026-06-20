@@ -5,6 +5,7 @@ import React from 'react';
 import {Pressable, StyleSheet, Text, View} from 'react-native';
 import {nip19} from 'nostr-tools';
 import type {CommentNode} from '../thread';
+import {colors, space, type as typeScale} from '../../ui/theme';
 
 function shortNpub(pubkey: string): string {
   try {
@@ -53,9 +54,9 @@ export function CommentItem({
 }
 
 const styles = StyleSheet.create({
-  row: {marginRight: 12, marginVertical: 4, borderLeftColor: '#222', borderLeftWidth: 2, paddingLeft: 8},
-  author: {fontSize: 11, color: '#8a8a8a'},
-  content: {fontSize: 14, color: '#e8e8e8', marginTop: 2},
+  row: {marginRight: space.md, marginVertical: 4, borderLeftColor: colors.border, borderLeftWidth: 2, paddingLeft: space.sm},
+  author: {fontSize: typeScale.micro, color: colors.textMuted},
+  content: {fontSize: typeScale.body, color: colors.textPrimary, marginTop: 2},
   actions: {flexDirection: 'row', marginTop: 4},
-  action: {fontSize: 12, color: '#9ecbff', marginRight: 14},
+  action: {fontSize: typeScale.caption, color: colors.link, marginRight: 14},
 });

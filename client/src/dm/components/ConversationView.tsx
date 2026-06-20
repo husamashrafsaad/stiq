@@ -50,9 +50,20 @@ export function ConversationView({
         contentContainerStyle={s.list}
         renderItem={({item}) => {
           const isMine = item.sender === selfPubkey;
+          const statusIcon =
+            item.status === 'sending' ? ' ·' :
+            item.status === 'failed' ? ' ✕' :
+            item.status === 'sent' ? ' ✓' : '';
           return (
             <View style={[s.bubble, isMine ? s.mine : s.theirs]}>
-              <Text style={[s.text, isMine ? s.textMine : s.textTheirs]}>{item.text}</Text>
+              <Text style={[s.text, isMine ? s.textMine : s.textTheirs]}>
+                {item.text}
+                {isMine && statusIcon ? (
+                  <Text style={[s.status, item.status === 'failed' && s.statusFailed]}>
+                    {statusIcon}
+                  </Text>
+                ) : null}
+              </Text>
             </View>
           );
         }}
@@ -129,4 +140,6 @@ const s = StyleSheet.create({
     justifyContent: 'center',
   },
   sendBtnText: {color: colors.onAccent, fontSize: 18, fontWeight: weight.bold},
+  status: {fontSize: 10, opacity: 0.7, color: colors.onAccent},
+  statusFailed: {color: colors.danger},
 });

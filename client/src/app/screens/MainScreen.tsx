@@ -43,8 +43,9 @@ import type {Event} from 'nostr-tools/pure';
 import type {Profile} from '../../profile/profile';
 import {ProfileScreen} from '../../profile/components/ProfileScreen';
 import {GuideAndLog} from './GuideAndLog';
+import type {PinnedCommentHistory} from '../../feed/pinned';
 
-type Tab = 'feed' | 'channels' | 'messages' | 'log';
+type Tab = 'feed' | 'channels' | 'messages' | 'profile' | 'log';
 
 export interface MainScreenProps {
   feed: Feed;
@@ -66,6 +67,8 @@ export interface MainScreenProps {
   onComment?: (content: string, rootId: string, rootPubkey: string, rootKind: number, parentId: string, parentPubkey: string, parentKind: number) => void;
   onSetPinnedComment?: (postId: string, postAuthorPubkey: string, postKind: number, content: string) => void;
   onGetProfile?: (pubkey: string) => Profile;
+  onGetPinnedHistory?: (postId: string, postAuthor: string) => PinnedCommentHistory;
+  onGetGuide?: () => {title: string; content: string} | null;
 }
 
 export function MainScreen({
@@ -73,6 +76,7 @@ export function MainScreen({
   inbox,
   channels,
   currentUserPubkey,
+  isModerator,
   sendStatus,
   connection,
   onUserActivity,
@@ -87,6 +91,8 @@ export function MainScreen({
   onComment,
   onSetPinnedComment,
   onGetProfile,
+  onGetPinnedHistory,
+  onGetGuide,
 }: MainScreenProps): React.JSX.Element {
   const [tab, setTab] = useState<Tab>('feed');
   const [sort, setSort] = useState<SortMode>('hot');
@@ -98,6 +104,7 @@ export function MainScreen({
 
   // Feed: open post for thread view
   const [openPost, setOpenPost] = useState<FeedItem | null>(null);
+  const [pinnedHistoryExpanded, setPinnedHistoryExpanded] = useState(false);
   // Profile: open from tapped author
   const [openProfile, setOpenProfile] = useState<Profile | null>(null);
 
@@ -115,6 +122,10 @@ export function MainScreen({
   const openChannel = channels.find(c => c.id === openChannelId) ?? null;
   const channelMsgs = openChannelId ? onGetChannelMessages(openChannelId) : [];
   const threadNodes: CommentNode[] = openPost ? onGetThread(openPost.id) : [];
+  const pinnedHistory = openPost && onGetPinnedHistory
+    ? onGetPinnedHistory(openPost.id, openPost.authorPubkey)
+    : null;
+  const guide = onGetGuide?.() ?? null;
 
   return (
     <SafeAreaView style={styles.root} onTouchStart={onUserActivity}>
@@ -128,6 +139,7 @@ export function MainScreen({
         <TabButton label="Feed" active={tab === 'feed'} onPress={() => { setTab('feed'); setOpenPost(null); }} />
         <TabButton label="Channels" active={tab === 'channels'} onPress={() => { setTab('channels'); setOpenChannelId(null); setShowCreateChannel(false); }} />
         <TabButton label="Messages" active={tab === 'messages'} onPress={() => { setTab('messages'); setOpenPeer(null); }} />
+        <TabButton label="Profile" active={tab === 'profile'} onPress={() => setTab('profile')} />
         <TabButton label="Log" active={tab === 'log'} onPress={() => setTab('log')} />
       </View>
 
@@ -197,6 +209,28 @@ export function MainScreen({
               {openPost.title ?? openPost.content}
             </Text>
           </View>
+          {/* Pinned comment — shown to everyone; only the author can add/edit via composer below */}
+          {pinnedHistory?.latest && (
+            <View style={styles.pinnedBanner}>
+              <Text style={styles.pinnedBannerLabel}>📌 Author's note</Text>
+              <Text style={styles.pinnedBannerText}>{pinnedHistory.latest.content}</Text>
+              {pinnedHistory.history.length > 0 && (
+                <Pressable onPress={() => setPinnedHistoryExpanded(e => !e)}>
+                  <Text style={styles.pinnedHistoryToggle}>
+                    {pinnedHistoryExpanded ? 'Hide edit history ▲' : `View edit history (${pinnedHistory.history.length}) ▼`}
+                  </Text>
+                </Pressable>
+              )}
+              {pinnedHistoryExpanded && pinnedHistory.history.map(ev => (
+                <View key={ev.id} style={styles.pinnedHistoryItem}>
+                  <Text style={styles.pinnedHistoryTs}>
+                    {new Date(ev.created_at * 1000).toLocaleString()}
+                  </Text>
+                  <Text style={styles.pinnedHistoryText}>{ev.content}</Text>
+                </View>
+              ))}
+            </View>
+          )}
           <ThreadView
             nodes={threadNodes}
             onReply={node => setReplyTarget(node)}
@@ -299,8 +333,32 @@ export function MainScreen({
         </View>
       )}
 
+      {/* ── Profile tab ── */}
+      {tab === 'profile' && (
+        currentUserPubkey && onGetProfile ? (
+          <ProfileScreen
+            profile={onGetProfile(currentUserPubkey)}
+            onOpenChannel={id => {
+              setTab('channels');
+              setOpenChannelId(id);
+            }}
+          />
+        ) : (
+          <View style={styles.empty}>
+            <Text style={styles.emptyText}>Profile not available.</Text>
+          </View>
+        )
+      )}
+
       {/* ── Moderation / guide log tab ── */}
-      {tab === 'log' && <GuideAndLog log={feed.log} isModerator={isModerator} />}
+      {tab === 'log' && (
+        <GuideAndLog
+          log={feed.log}
+          isModerator={isModerator}
+          guideText={guide?.content}
+          guideTitle={guide?.title}
+        />
+      )}
     </SafeAreaView>
   );
 }
@@ -475,6 +533,37 @@ const styles = StyleSheet.create({
     backgroundColor: colors.bg,
     zIndex: 10,
   },
+
+  // Pinned comment banner (visible to all readers)
+  pinnedBanner: {
+    margin: space.md,
+    padding: space.md,
+    backgroundColor: colors.surfaceAlt,
+    borderRadius: radius.sm,
+    borderLeftWidth: 3,
+    borderLeftColor: colors.accent,
+  },
+  pinnedBannerLabel: {
+    fontSize: typeScale.micro,
+    color: colors.accent,
+    fontWeight: weight.semibold,
+    letterSpacing: 0.5,
+    marginBottom: space.xs,
+  },
+  pinnedBannerText: {fontSize: typeScale.body, color: colors.textPrimary, lineHeight: 22},
+  pinnedHistoryToggle: {
+    fontSize: typeScale.caption,
+    color: colors.link,
+    marginTop: space.xs,
+  },
+  pinnedHistoryItem: {
+    marginTop: space.sm,
+    paddingTop: space.sm,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+  },
+  pinnedHistoryTs: {fontSize: typeScale.micro, color: colors.textMuted, marginBottom: 2},
+  pinnedHistoryText: {fontSize: typeScale.label, color: colors.textSecondary},
 
   // Pinned comment composer (author-only)
   pinnedComposer: {

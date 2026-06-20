@@ -10,6 +10,7 @@ import {buildModeratedFeed} from '../moderation/filter';
 import {postTags} from './tags';
 import {scoreForPost} from './voting';
 import {postIdentifier} from './identifier';
+import {Kind} from '../nostr/events';
 
 export interface FeedItem {
   id: string;
@@ -60,7 +61,7 @@ function extractTitle(event: Event): string | undefined {
   return titleTag?.[1];
 }
 
-export function toFeedItem(event: Event, score = 0): FeedItem {
+export function toFeedItem(event: Event, score = 0, commentCount?: number): FeedItem {
   return {
     id: event.id,
     authorPubkey: event.pubkey,
@@ -72,6 +73,7 @@ export function toFeedItem(event: Event, score = 0): FeedItem {
     tags: postTags(event),
     createdAt: event.created_at,
     score,
+    commentCount,
     imageUrl: extractImageUrl(event),
   };
 }
@@ -79,8 +81,21 @@ export function toFeedItem(event: Event, score = 0): FeedItem {
 /** Build the renderable feed (main list + moderation log) from the cache, with vote scores. */
 export function buildFeed(store: EventStore, npubs?: readonly string[]): Feed {
   const {visible, moderationLog} = buildModeratedFeed(store, npubs);
+
+  // One pass over all kind-1111 events to build a post→commentCount map
+  const allComments = store.query({kinds: [Kind.Comment]});
+  const countMap = new Map<string, number>();
+  for (const c of allComments) {
+    const rootTag = c.tags.find(t => t[0] === 'E' && t[1]);
+    if (rootTag?.[1]) {
+      countMap.set(rootTag[1], (countMap.get(rootTag[1]) ?? 0) + 1);
+    }
+  }
+
   return {
-    items: visible.map(post => toFeedItem(post, scoreForPost(store, post.id).score)),
+    items: visible.map(post =>
+      toFeedItem(post, scoreForPost(store, post.id).score, countMap.get(post.id)),
+    ),
     log: moderationLog.map(entry => ({
       item: toFeedItem(entry.post),
       moderatorNpub: entry.moderatorNpub,

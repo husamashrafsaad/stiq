@@ -1,17 +1,36 @@
 /**
- * ChannelView (PLAN.md §3.7 / Step 21). Channel header + broadcast messages; the owner gets
- * a composer (channels are owner-broadcast).
+ * ChannelView (PLAN.md Phase 4). Channel header + invite card + broadcast messages.
+ * Owner gets a composer; messages show relative timestamps and embedded link cards.
  */
 import React, {useState} from 'react';
-import {FlatList, Pressable, SafeAreaView, StyleSheet, Text, TextInput, View} from 'react-native';
+import {
+  FlatList,
+  Pressable,
+  Share,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
 import type {Event} from 'nostr-tools/pure';
 import type {Channel} from '../channels';
+import {buildInviteLink} from '../invite';
+import {LinkCard, extractUrls} from '../../ui/LinkCard';
+import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 
 export interface ChannelViewProps {
   channel: Channel;
   messages: Event[];
   isOwner: boolean;
   onBroadcast: (text: string) => void;
+}
+
+function relativeTime(ts: number): string {
+  const diff = Math.floor(Date.now() / 1000) - ts;
+  if (diff < 60) return 'just now';
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
 }
 
 export function ChannelView({
@@ -21,6 +40,9 @@ export function ChannelView({
   onBroadcast,
 }: ChannelViewProps): React.JSX.Element {
   const [draft, setDraft] = useState('');
+  const [inviteExpanded, setInviteExpanded] = useState(false);
+  const inviteLink = buildInviteLink(channel.id);
+
   const send = (): void => {
     if (draft.trim()) {
       onBroadcast(draft);
@@ -28,53 +50,161 @@ export function ChannelView({
     }
   };
 
+  const shareInvite = (): void => {
+    void Share.share({message: inviteLink, title: `Join ${channel.name}`});
+  };
+
   return (
-    <SafeAreaView style={styles.root}>
-      <View style={styles.header}>
-        <Text style={styles.name}>{channel.name}</Text>
-        {channel.about ? <Text style={styles.about}>{channel.about}</Text> : null}
+    <View style={s.root}>
+      {/* Channel header */}
+      <View style={s.header}>
+        <Text style={s.name}>{channel.name}</Text>
+        {channel.about ? <Text style={s.about}>{channel.about}</Text> : null}
       </View>
+
+      {/* Invite card */}
+      <Pressable style={s.inviteCard} onPress={() => setInviteExpanded(e => !e)}>
+        <View style={s.inviteRow}>
+          <Text style={s.inviteLabel}>📨  Invite link</Text>
+          <Text style={s.inviteChevron}>{inviteExpanded ? '▲' : '▼'}</Text>
+        </View>
+        {inviteExpanded && (
+          <>
+            <Text style={s.inviteLink} selectable numberOfLines={2}>{inviteLink}</Text>
+            <Pressable style={s.shareBtn} onPress={shareInvite}>
+              <Text style={s.shareBtnText}>Share ↗</Text>
+            </Pressable>
+          </>
+        )}
+      </Pressable>
+
+      {/* Messages */}
       {messages.length === 0 ? (
-        <Text style={styles.empty}>No broadcasts yet.</Text>
+        <View style={s.empty}>
+          <Text style={s.emptyText}>No broadcasts yet.</Text>
+        </View>
       ) : (
         <FlatList
           data={messages}
           keyExtractor={m => m.id}
-          renderItem={({item}) => (
-            <View style={styles.message}>
-              <Text style={styles.messageText}>{item.content}</Text>
-            </View>
-          )}
+          contentContainerStyle={s.list}
+          renderItem={({item}) => <MessageItem event={item} />}
         />
       )}
+
+      {/* Owner broadcast composer */}
       {isOwner && (
-        <View style={styles.composer}>
+        <View style={s.composer}>
           <TextInput
-            style={styles.input}
+            style={s.input}
             value={draft}
             onChangeText={setDraft}
-            placeholder="Broadcast…"
-            placeholderTextColor="#6a6a6a"
+            placeholder="Broadcast a message…"
+            placeholderTextColor={colors.textMuted}
+            onSubmitEditing={send}
+            returnKeyType="send"
           />
-          <Pressable style={styles.button} onPress={send} accessibilityLabel="broadcast">
-            <Text style={styles.buttonText}>Send</Text>
+          <Pressable style={s.sendBtn} onPress={send} accessibilityLabel="broadcast">
+            <Text style={s.sendBtnText}>↑</Text>
           </Pressable>
         </View>
       )}
-    </SafeAreaView>
+    </View>
   );
 }
 
-const styles = StyleSheet.create({
-  root: {flex: 1, backgroundColor: '#0b0b0b'},
-  header: {padding: 16, borderBottomColor: '#181818', borderBottomWidth: 1},
-  name: {color: '#f2f2f2', fontSize: 18, fontWeight: '700'},
-  about: {color: '#9a9a9a', fontSize: 13, marginTop: 4},
-  empty: {color: '#8a8a8a', fontSize: 13, padding: 16},
-  message: {paddingHorizontal: 16, paddingVertical: 10, borderBottomColor: '#141414', borderBottomWidth: 1},
-  messageText: {color: '#e8e8e8', fontSize: 15},
-  composer: {flexDirection: 'row', padding: 8, alignItems: 'center'},
-  input: {flex: 1, color: '#f2f2f2', fontSize: 14, marginRight: 8},
-  button: {backgroundColor: '#2b5fac', borderRadius: 8, paddingHorizontal: 14, paddingVertical: 8},
-  buttonText: {color: '#fff', fontWeight: '600'},
+function MessageItem({event}: {event: Event}): React.JSX.Element {
+  const urls = extractUrls(event.content);
+  // Strip bare URLs from display text so they don't double-render
+  const displayText = event.content.replace(/https?:\/\/[^\s<>"'()]+/g, '').trim();
+
+  return (
+    <View style={s.message}>
+      <Text style={s.messageText}>{displayText || event.content}</Text>
+      {urls.map(url => <LinkCard key={url} url={url} />)}
+      <Text style={s.timestamp}>{relativeTime(event.created_at)}</Text>
+    </View>
+  );
+}
+
+const s = StyleSheet.create({
+  root: {flex: 1, backgroundColor: colors.bg},
+  header: {
+    padding: space.md,
+    borderBottomColor: colors.border,
+    borderBottomWidth: 1,
+  },
+  name: {color: colors.textPrimary, fontSize: typeScale.subheading, fontWeight: weight.bold},
+  about: {color: colors.textSecondary, fontSize: typeScale.caption, marginTop: 4},
+
+  inviteCard: {
+    margin: space.md,
+    padding: space.sm,
+    backgroundColor: colors.surface,
+    borderRadius: radius.sm,
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+  },
+  inviteRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
+  inviteLabel: {fontSize: typeScale.label, color: colors.accent, fontWeight: weight.semibold},
+  inviteChevron: {fontSize: typeScale.caption, color: colors.textMuted},
+  inviteLink: {
+    fontSize: typeScale.micro,
+    color: colors.textMuted,
+    marginTop: space.xs,
+    fontFamily: 'monospace',
+  },
+  shareBtn: {
+    marginTop: space.xs,
+    alignSelf: 'flex-start',
+    backgroundColor: colors.tagBg,
+    borderRadius: radius.sm,
+    paddingHorizontal: space.sm,
+    paddingVertical: 4,
+  },
+  shareBtnText: {fontSize: typeScale.caption, color: colors.accent, fontWeight: weight.semibold},
+
+  list: {paddingBottom: space.lg},
+  empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.xl},
+  emptyText: {color: colors.textSecondary, fontSize: typeScale.label},
+
+  message: {
+    paddingHorizontal: space.md,
+    paddingVertical: space.sm,
+    borderBottomColor: colors.border,
+    borderBottomWidth: 1,
+  },
+  messageText: {color: colors.textPrimary, fontSize: typeScale.body, lineHeight: 22},
+  timestamp: {
+    fontSize: typeScale.micro,
+    color: colors.textMuted,
+    marginTop: 4,
+  },
+
+  composer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    padding: space.sm,
+    gap: space.sm,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+  },
+  input: {
+    flex: 1,
+    backgroundColor: colors.surface,
+    borderRadius: radius.pill,
+    paddingHorizontal: space.md,
+    paddingVertical: space.sm,
+    color: colors.textPrimary,
+    fontSize: typeScale.body,
+  },
+  sendBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: colors.accent,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sendBtnText: {color: colors.onAccent, fontSize: 18, fontWeight: weight.bold},
 });

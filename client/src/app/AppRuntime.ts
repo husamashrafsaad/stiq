@@ -21,7 +21,7 @@ import {wipeEncryptedCache} from '../nostr/sqliteFactory';
 import type {EventStore} from '../nostr/store';
 import {buildFeed, type Feed} from '../feed/feed';
 import {publishPost, publishArticle} from '../feed/compose';
-import {buildPinnedComment} from '../feed/pinned';
+import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
 import {castVote, type VoteDirection} from '../feed/voting';
 import {type EventRef} from '../feed/comments';
 import {createAnonymousComment} from '../anoncomment/comment';
@@ -232,6 +232,23 @@ export class AppRuntime {
 
   getProfile(pubkey: string): Profile {
     return buildProfile(this.deps.store, pubkey);
+  }
+
+  getPinnedHistory(postId: string, postAuthor: string): PinnedCommentHistory {
+    return loadPinnedHistory(this.deps.store, postId, postAuthor);
+  }
+
+  /** Return the most recent organizer guide (kind-30023 from a moderator), or null. */
+  getGuide(): {title: string; content: string} | null {
+    const mods = [...moderatorPubkeySet(this.deps.moderators ?? MODERATOR_NPUBS)];
+    if (mods.length === 0) return null;
+    const guides = this.deps.store
+      .query({kinds: [Kind.Article], authors: mods})
+      .sort((a, b) => b.created_at - a.created_at);
+    if (guides.length === 0) return null;
+    const ev = guides[0]!;
+    const titleTag = ev.tags.find(t => t[0] === 'title');
+    return {title: titleTag?.[1] ?? 'Community Guide', content: ev.content};
   }
 
   private listChannels(): Channel[] {

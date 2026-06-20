@@ -373,6 +373,10 @@ function App(): React.JSX.Element {
       onGetProfile={pubkey => runtimeRef.current?.getProfile(pubkey) ?? {
         pubkey, npub: '', channels: [], posts: [],
       }}
+      onGetPinnedHistory={(postId, postAuthor) =>
+        runtimeRef.current?.getPinnedHistory(postId, postAuthor) ?? {latest: null, history: []}
+      }
+      onGetGuide={() => runtimeRef.current?.getGuide() ?? null}
     />
   );
 }

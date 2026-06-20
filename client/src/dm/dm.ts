@@ -19,6 +19,8 @@ export interface DirectMessage {
   sender: string;
   text: string;
   createdAt: number;
+  /** Delivery status slot — populated by the DM backend when available. */
+  status?: 'sending' | 'sent' | 'failed';
 }
 
 /** Seal a message to a recipient, returning the kind-1059 gift wrap to publish. */

@@ -3,16 +3,20 @@
  */
 import React, {useState} from 'react';
 import {FlatList, StyleSheet, Text, View} from 'react-native';
+import type {Event} from 'nostr-tools/pure';
 import type {CommentNode} from '../thread';
 import {visibleNodes} from '../collapse';
 import {CommentItem} from './CommentItem';
+import {colors, space, type as typeScale} from '../../ui/theme';
 
 export interface ThreadViewProps {
   nodes: CommentNode[];
   onReply?: (node: CommentNode) => void;
+  /** Moderator-only: decrypt the real author from a comment event. */
+  getRevealedAuthor?: (event: Event) => string | null;
 }
 
-export function ThreadView({nodes, onReply}: ThreadViewProps): React.JSX.Element {
+export function ThreadView({nodes, onReply, getRevealedAuthor}: ThreadViewProps): React.JSX.Element {
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
 
   const toggle = (id: string): void => {
@@ -46,6 +50,7 @@ export function ThreadView({nodes, onReply}: ThreadViewProps): React.JSX.Element
           collapsed={collapsed.has(item.event.id)}
           onToggle={() => toggle(item.event.id)}
           onReply={() => onReply?.(item)}
+          revealedAuthor={getRevealedAuthor ? getRevealedAuthor(item.event) : undefined}
         />
       )}
     />
@@ -53,6 +58,6 @@ export function ThreadView({nodes, onReply}: ThreadViewProps): React.JSX.Element
 }
 
 const styles = StyleSheet.create({
-  empty: {padding: 20, alignItems: 'center'},
-  emptyText: {color: '#8a8a8a', fontSize: 13},
+  empty: {padding: space.xl, alignItems: 'center'},
+  emptyText: {color: colors.textSecondary, fontSize: typeScale.label},
 });
