@@ -121,9 +121,11 @@ export function pickRandom<T>(arr: readonly T[], n: number): T[] {
   return copy.slice(0, Math.min(n, copy.length));
 }
 
-/** The default bridge lines for a transport. */
+/** The default bridge lines for a transport. `direct` uses no bridges at all. */
 export function defaultBridgeLines(transport: TransportType): string[] {
   switch (transport) {
+    case 'direct':
+      return [];
     case 'snowflake':
       return [...DEFAULT_SNOWFLAKE_BRIDGES];
     case 'webtunnel':

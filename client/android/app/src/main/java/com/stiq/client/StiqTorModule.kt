@@ -99,50 +99,72 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
             val socketFile = File(torDataDir, "ControlSocket")
             val cookieFile = File(torDataDir, "control_auth_cookie")
 
-            // Wait up to 45 s for TorService to create the socket.
+            // Connect + authenticate with retry. The ControlSocket file can exist as a STALE
+            // leftover from a previous run before the current tor reopens its listener, so a
+            // single connect attempt hits ECONNREFUSED and the monitor would die — leaving JS
+            // to time out even though tor comes up moments later (this bites the fast direct
+            // path hardest). Retry until tor's control listener actually accepts us, or the
+            // 45 s deadline passes.
             val deadline = System.currentTimeMillis() + 45_000
-            while (!socketFile.exists() && System.currentTimeMillis() < deadline) {
+            var localSock: LocalSocket? = null
+            var out: PrintWriter? = null
+            var inBuf: BufferedReader? = null
+
+            fun cmd(line: String): List<String> {
+                val o = out!!; val i = inBuf!!
+                o.print("$line\r\n"); o.flush()
+                val reply = mutableListOf<String>()
+                while (true) {
+                    val l = i.readLine() ?: break
+                    reply.add(l)
+                    if (l.length >= 4 && l[3] == ' ') break  // final reply line
+                }
+                return reply
+            }
+
+            while (controlSocketActive && System.currentTimeMillis() < deadline) {
+                if (!socketFile.exists()) {
+                    try { Thread.sleep(300) } catch (_: InterruptedException) { return@Thread }
+                    continue
+                }
+                try {
+                    val s = LocalSocket()
+                    s.connect(
+                        LocalSocketAddress(socketFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM)
+                    )
+                    out = PrintWriter(OutputStreamWriter(s.outputStream, Charsets.US_ASCII))
+                    inBuf = BufferedReader(InputStreamReader(s.inputStream, Charsets.US_ASCII))
+
+                    // Try NULL auth, then cookie auth.
+                    var auth = cmd("AUTHENTICATE \"\"")
+                    if (auth.isEmpty() || !auth[0].startsWith("250")) {
+                        if (cookieFile.exists()) {
+                            val hex = cookieFile.readBytes().joinToString("") { "%02x".format(it) }
+                            auth = cmd("AUTHENTICATE $hex")
+                        }
+                    }
+                    if (auth.isNotEmpty() && auth[0].startsWith("250")) {
+                        localSock = s
+                        break // connected + authenticated
+                    }
+                    // Connected but auth not accepted yet — retry.
+                    try { s.close() } catch (_: Exception) {}
+                    out = null; inBuf = null
+                } catch (_: Exception) {
+                    // Listener not accepting yet (stale socket / not bound) — wait and retry.
+                    out = null; inBuf = null
+                }
                 try { Thread.sleep(300) } catch (_: InterruptedException) { return@Thread }
             }
 
-            if (!socketFile.exists() || !controlSocketActive) {
+            if (localSock == null || !controlSocketActive) {
+                android.util.Log.e("StiqTor", "monitor: could not connect/auth to ControlSocket within deadline")
                 controlSocketActive = false
                 return@Thread
             }
+            android.util.Log.i("StiqTor", "monitor: authenticated")
 
             try {
-                val localSock = LocalSocket()
-                localSock.connect(
-                    LocalSocketAddress(socketFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM)
-                )
-
-                val out = PrintWriter(OutputStreamWriter(localSock.outputStream, Charsets.US_ASCII))
-                val inBuf = BufferedReader(InputStreamReader(localSock.inputStream, Charsets.US_ASCII))
-
-                fun cmd(line: String): List<String> {
-                    out.print("$line\r\n"); out.flush()
-                    val reply = mutableListOf<String>()
-                    while (true) {
-                        val l = inBuf.readLine() ?: break
-                        reply.add(l)
-                        if (l.length >= 4 && l[3] == ' ') break  // final reply line
-                    }
-                    return reply
-                }
-
-                // Try NULL auth, then cookie auth.
-                var auth = cmd("AUTHENTICATE \"\"")
-                if (auth.isEmpty() || !auth[0].startsWith("250")) {
-                    if (cookieFile.exists()) {
-                        val hex = cookieFile.readBytes().joinToString("") { "%02x".format(it) }
-                        auth = cmd("AUTHENTICATE $hex")
-                    }
-                }
-                if (auth.isEmpty() || !auth[0].startsWith("250")) {
-                    localSock.close()
-                    controlSocketActive = false
-                    return@Thread
-                }
 
                 // Query actual SOCKS port (needed when SOCKSPort is "auto").
                 val socksInfo = cmd("GETINFO net/listeners/socks")
@@ -154,9 +176,43 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
 
                 cmd("SETEVENTS STATUS_CLIENT")
 
-                // Stream events until we see 100% or we're told to stop.
+                // Direct Tor bootstraps in seconds — often reaching 100% BEFORE we finish
+                // subscribing above. Async STATUS_CLIENT events only cover progress that
+                // happens AFTER SETEVENTS, so a fast connect would never be reported and JS
+                // would time out despite Tor being up. Query the current phase once to catch a
+                // bootstrap that already completed (or is already in progress).
+                run {
+                    val phase = cmd("GETINFO status/bootstrap-phase")
+                        .firstOrNull { it.contains("BOOTSTRAP") && it.contains("PROGRESS=") }
+                    if (phase != null) {
+                        val pct = Regex("PROGRESS=(\\d+)").find(phase)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                        if (pct >= 100) {
+                            if (startPromise != null) {
+                                emitConnected(lastSocksPort)
+                                startPromise?.resolve(null)
+                                startPromise = null
+                            }
+                        } else if (pct > 0) {
+                            emitBootstrapping(pct, "Connecting")
+                        }
+                    }
+                }
+
+                // Stream events until the control connection drops or we're told to stop.
+                // Crucially, we keep the socket open AFTER reaching 100% so an unexpected Tor
+                // death (the OS killing the service in the background, a circuit collapse) is
+                // detected and reported. Without this the monitor exited at 100% and nothing
+                // watched Tor afterwards, so JS kept showing a stale "connected" and never
+                // reconnected.
                 while (controlSocketActive) {
-                    val line = inBuf.readLine() ?: break
+                    val line = inBuf!!.readLine()
+                    if (line == null) {
+                        // null = the control socket closed = the Tor process is gone. Only
+                        // report it if we didn't ask for the stop ourselves (stopTor clears
+                        // controlSocketActive first), so JS goes offline and reconnects.
+                        if (controlSocketActive) emitError("tor control connection lost")
+                        break
+                    }
                     // 650 STATUS_CLIENT NOTICE BOOTSTRAP PROGRESS=100 TAG=done SUMMARY=Done
                     if (!line.contains("BOOTSTRAP") || !line.contains("PROGRESS=")) continue
                     val pct = Regex("PROGRESS=(\\d+)").find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
@@ -167,15 +223,15 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                             startPromise?.resolve(null)
                             startPromise = null
                         }
-                        controlSocketActive = false
-                        break
+                        // Do NOT break — stay connected to the control socket so we notice if
+                        // Tor dies later.
                     } else if (pct > 0) {
                         emitBootstrapping(pct, summary)
                     }
                 }
 
-                try { out.print("QUIT\r\n"); out.flush() } catch (_: Exception) {}
-                try { localSock.close() } catch (_: Exception) {}
+                try { out?.print("QUIT\r\n"); out?.flush() } catch (_: Exception) {}
+                try { localSock?.close() } catch (_: Exception) {}
             } catch (_: Exception) {}
 
             controlSocketActive = false
@@ -186,34 +242,48 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
 
     @ReactMethod
     fun startTor(config: ReadableMap, promise: Promise) {
+        android.util.Log.i("StiqTor", "startTor() called transport=${config.getString("transport")}")
         startPromise = promise
         emitStarting()
 
-        // Stop any running pluggable transport before creating a new one — prevents a
-        // port-conflict crash when startTor is called again without a prior stopTor.
+        // Stop any running pluggable transport before starting a new one — prevents a
+        // port-conflict when startTor is called again without a prior stopTor. We must NOT
+        // discard the Controller itself: IPtProxy/gomobile allows only ONE Controller per
+        // process (constructing a second throws "trackGoRef called with Java refnum N"), so
+        // it is created once in startPt() and reused for the lifetime of the process.
         try {
             ptController?.stop(IPtProxy.Obfs4)
             ptController?.stop(IPtProxy.Snowflake)
             ptController?.stop(IPtProxy.Webtunnel)
         } catch (_: Exception) {}
-        ptController = null
 
         Thread {
             try {
                 val transport = config.getString("transport") ?: "obfs4"
-                val requestedSocksPort = if (config.hasKey("socksPort")) config.getInt("socksPort") else 0
-                val socksPort = if (requestedSocksPort > 0) requestedSocksPort else 9050
-                lastSocksPort = socksPort
 
                 // TorService reads its torrc from getDir("TorService", MODE_PRIVATE)/torrc.
                 val torServiceDir = reactContext.getDir("TorService", Context.MODE_PRIVATE)
                 val torDataDir = File(torServiceDir, "data").also { it.mkdirs() }
                 val ptStateDir = File(reactContext.cacheDir, "pt").also { it.mkdirs() }
 
-                val ptPort = startPt(transport, ptStateDir.absolutePath)
+                // Always start a pluggable transport, even in 'direct' mode where the torrc
+                // won't reference it. Skipping it made the FIRST TorService bind of the
+                // process never actually launch tor (no GoLog, 60s stall) — the PT startup
+                // does native init / adds the ~1.5s settle that TorService needs before tor
+                // comes up. In direct mode the PT process simply runs unused. (obfs4 PT is the
+                // lightweight default used purely for this warm-up.)
+                val ptTransport = if (transport == "direct") "obfs4" else transport
+                val ptPort = startPt(ptTransport, ptStateDir.absolutePath)
+                android.util.Log.i(
+                    "StiqTor",
+                    if (transport == "direct") "direct mode (pt warmed port=$ptPort); binding TorService"
+                    else "startPt ok port=$ptPort; binding TorService",
+                )
 
                 val bridgeLines = config.getArray("bridgeLines")
-                    ?: throw IllegalArgumentException("bridgeLines is required")
+                if (transport != "direct" && (bridgeLines == null || bridgeLines.size() == 0)) {
+                    throw IllegalArgumentException("bridgeLines is required for $transport")
+                }
                 val torrc = buildTorrc(transport, ptPort, torDataDir.absolutePath, bridgeLines)
                 File(torServiceDir, "torrc").writeText(torrc)
 
@@ -260,6 +330,7 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 }
 
             } catch (e: Throwable) {
+                android.util.Log.e("StiqTor", "startTor failed", e)
                 emitError(e.message ?: "startTor failed")
                 promise.resolve(null)
                 startPromise = null
@@ -269,6 +340,7 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
 
     @ReactMethod
     fun stopTor(promise: Promise) {
+        android.util.Log.i("StiqTor", "stopTor() called")
         controlSocketActive = false
         if (receiverRegistered) {
             try { reactContext.unregisterReceiver(globalStatusReceiver) } catch (_: Exception) {}
@@ -278,12 +350,13 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         // can be a no-op if the service was only started via bindService().
         try { reactContext.unbindService(serviceConnection) } catch (_: Exception) {}
         try { reactContext.stopService(Intent(reactContext, TorService::class.java)) } catch (_: Exception) {}
+        // Stop the transports but KEEP the Controller instance — it is a process singleton
+        // (only one allowed per process) and must survive for the next startTor().
         try {
             ptController?.stop(IPtProxy.Obfs4)
             ptController?.stop(IPtProxy.Snowflake)
             ptController?.stop(IPtProxy.Webtunnel)
         } catch (_: Exception) {}
-        ptController = null
         emitStopped()
         promise.resolve(null)
     }
@@ -294,7 +367,11 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     // ── Private helpers ────────────────────────────────────────────────────────────────────
 
     private fun startPt(transport: String, stateDir: String): Int {
-        val ctrl = Controller(
+        // Reuse the single process-wide Controller. IPtProxy/gomobile only permits one
+        // Controller per process — constructing a second throws "trackGoRef called with Java
+        // refnum N", which previously made every reconnect after the first fail (no PT → no
+        // Tor). Created lazily on first use, kept for the process lifetime.
+        val ctrl = ptController ?: Controller(
             stateDir,
             false, false, "ERR",
             object : OnTransportEvents {
@@ -304,8 +381,7 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 }
                 override fun stopped(name: String?, error: java.lang.Exception?) {}
             }
-        )
-        ptController = ctrl
+        ).also { ptController = it }
         val ptName = when (transport) {
             "snowflake" -> IPtProxy.Snowflake
             "webtunnel" -> IPtProxy.Webtunnel
@@ -321,14 +397,28 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         transport: String,
         ptPort: Int,
         dataDir: String,
-        bridgeLines: ReadableArray,
+        bridgeLines: ReadableArray?,
     ): String = buildString {
         appendLine("DataDirectory $dataDir")
-        appendLine("SOCKSPort 9050")
-        appendLine("ClientTransportPlugin $transport socks5 127.0.0.1:$ptPort")
-        appendLine("UseBridges 1")
-        for (i in 0 until bridgeLines.size()) {
-            appendLine("Bridge ${bridgeLines.getString(i)}")
+        // 'auto' lets Tor pick a free ephemeral port instead of a fixed 9050. Critical on a
+        // device where the app is cloned (Samsung Dual Messenger / Secure Folder): all app
+        // copies share the 127.0.0.1 namespace, so a hardcoded 9050 means the second copy's
+        // Tor can't bind and the two fight. With 'auto' each copy gets its own port; the
+        // control-socket monitor queries the real port via GETINFO net/listeners/socks.
+        appendLine("SOCKSPort auto")
+        appendLine("HTTPTunnelPort auto")
+        if (transport != "direct") {
+            appendLine("ClientTransportPlugin $transport socks5 127.0.0.1:$ptPort")
+            appendLine("UseBridges 1")
+            if (bridgeLines != null) {
+                for (i in 0 until bridgeLines.size()) {
+                    appendLine("Bridge ${bridgeLines.getString(i)}")
+                }
+            }
+        } else {
+            // Plain Tor: explicitly disable bridges so any leftover bridge directive from
+            // torrc-defaults or a previous run can't force bridge mode.
+            appendLine("UseBridges 0")
         }
         // Disable conflux (multi-path circuit stitching) — causes circuit failures on
         // some Tor versions when connecting to onion services over bridge transports.

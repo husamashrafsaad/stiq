@@ -37,7 +37,8 @@ export async function loadCachedBridges(
       !parsed ||
       typeof parsed.transport !== 'string' ||
       !Array.isArray(parsed.bridgeLines) ||
-      parsed.bridgeLines.length === 0 ||
+      // 'direct' is a valid cached mode with no bridges; every other transport needs ≥1.
+      (parsed.transport !== 'direct' && parsed.bridgeLines.length === 0) ||
       typeof parsed.savedAt !== 'number'
     ) {
       return null;
@@ -61,7 +62,8 @@ export async function saveCachedBridges(
   transport: TransportType,
   bridgeLines: string[],
 ): Promise<void> {
-  if (bridgeLines.length === 0) {
+  // 'direct' has no bridges but is still worth caching as the preferred fast path.
+  if (bridgeLines.length === 0 && transport !== 'direct') {
     return;
   }
   try {

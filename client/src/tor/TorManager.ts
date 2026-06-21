@@ -45,6 +45,15 @@ export class TorManager {
   private readonly listeners = new Set<(state: ConnectionState) => void>();
   private unsubscribeBackend?: () => void;
   private timeoutHandle?: ReturnType<typeof setTimeout>;
+  // Monotonic attempt id, bumped whenever an attempt is superseded (a new connect, or a
+  // disconnect). Backend events and the bootstrap timeout from a superseded attempt are
+  // ignored, so exactly one attempt ever drives state. This is what stops a stale Tor
+  // instance — e.g. a late event from a torn-down attempt — from flipping the UI to
+  // "connected" when the live circuit is actually gone.
+  private generation = 0;
+  // Resolver for the in-flight connect() promise, so a superseding connect/disconnect can
+  // release it instead of leaving the caller awaiting forever.
+  private releaseInFlight?: (state: ConnectionState) => void;
 
   constructor(
     private readonly backend: TorBackend,
@@ -90,6 +99,12 @@ export class TorManager {
     if (this.state === 'connected') {
       return this.state;
     }
+    // Supersede any in-flight attempt: tear down its subscription/timeout and release its
+    // promise, so there is exactly one live backend subscription and one attempt driving
+    // state at any time. (The old code subscribed afresh on every connect without ever
+    // removing the previous listener — leaked subscriptions from dead attempts kept mutating
+    // state, which both corrupted the reconnect logic and showed a false "connected".)
+    const gen = this.supersede('disconnected');
     const merged: TorManagerOptions = {...this.options};
     if (overrides?.transport) {
       merged.transport = overrides.transport;
@@ -100,17 +115,31 @@ export class TorManager {
     const config = buildStartConfig(merged);
 
     return new Promise<ConnectionState>(resolve => {
-      let settled = false;
+      this.releaseInFlight = resolve;
+      const isCurrent = (): boolean => this.generation === gen;
       const settle = (final: ConnectionState) => {
-        if (settled) {
+        if (!isCurrent()) {
           return;
         }
-        settled = true;
         this.clearTimeout();
+        this.releaseInFlight = undefined;
         resolve(final);
+        // The subscription is intentionally kept alive after a successful connect so the
+        // manager keeps hearing about a later drop; it is removed by the next supersede().
       };
 
       this.unsubscribeBackend = this.backend.subscribe(event => {
+        if (!isCurrent()) {
+          return; // event from a superseded attempt — ignore
+        }
+        // Once connected, ignore stray 'bootstrapping' events. They arrive from a late
+        // TorService STATUS broadcast (the native fast-path receiver maps STATUS_ON→95%,
+        // STATUS_STARTING→50%) or a post-100% control line, and do NOT mean the circuit
+        // dropped — only 'error'/'stopped' do. Letting them through would flip the UI back to
+        // "Connecting…" while Tor is actually online and the relay is streaming.
+        if (event.kind === 'bootstrapping' && this.state === 'connected') {
+          return;
+        }
         if (event.kind === 'connected') {
           this.socks = event.socks;
         }
@@ -128,6 +157,9 @@ export class TorManager {
         this.options.bootstrapTimeoutMs ??
         DEFAULT_BOOTSTRAP_TIMEOUT_MS;
       this.timeoutHandle = setTimeout(() => {
+        if (!isCurrent()) {
+          return;
+        }
         this.socks = null;
         this.setState('offline');
         void this.backend.stop().catch(() => undefined);
@@ -136,6 +168,9 @@ export class TorManager {
 
       this.setState('starting-tor');
       this.backend.start(config).catch(() => {
+        if (!isCurrent()) {
+          return;
+        }
         this.socks = null;
         this.setState('offline');
         settle('offline');
@@ -144,12 +179,28 @@ export class TorManager {
   }
 
   async disconnect(): Promise<void> {
-    this.clearTimeout();
-    this.unsubscribeBackend?.();
-    this.unsubscribeBackend = undefined;
+    // Supersede invalidates any in-flight connect (releasing its promise and silencing its
+    // events) so a deliberate disconnect can't be undone by an attempt that was mid-flight.
+    this.supersede('disconnected');
     this.socks = null;
     await this.backend.stop().catch(() => undefined);
     this.setState('disconnected');
+  }
+
+  /**
+   * End the current attempt: clear its timeout, remove its backend subscription, release any
+   * pending connect() promise with `release`, and bump the generation so any late event or
+   * timer from that attempt becomes a no-op. Returns the new generation for the next attempt.
+   */
+  private supersede(release: ConnectionState): number {
+    this.clearTimeout();
+    this.unsubscribeBackend?.();
+    this.unsubscribeBackend = undefined;
+    const release_ = this.releaseInFlight;
+    this.releaseInFlight = undefined;
+    const gen = ++this.generation;
+    release_?.(release);
+    return gen;
   }
 
   private setState(next: ConnectionState): void {

@@ -43,6 +43,7 @@ class StiqSocketModule(private val reactContext: ReactApplicationContext) :
 
     @ReactMethod
     fun connect(url: String, socksHost: String, socksPort: Int, promise: Promise) {
+        android.util.Log.i("StiqSocket", "connect($url via $socksHost:$socksPort)")
         // Close any existing socket before opening a new one.
         ws?.close(1001, "reconnecting")
         client?.dispatcher?.executorService?.shutdown()
@@ -64,6 +65,7 @@ class StiqSocketModule(private val reactContext: ReactApplicationContext) :
             val request = Request.Builder().url(url).build()
             ws = httpClient.newWebSocket(request, object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
+                    android.util.Log.i("StiqSocket", "onOpen ${response.code}")
                     emit("open", null)
                     connectPromise?.resolve(null)
                     connectPromise = null
@@ -75,6 +77,7 @@ class StiqSocketModule(private val reactContext: ReactApplicationContext) :
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     val msg = t.message ?: "WebSocket error"
+                    android.util.Log.e("StiqSocket", "onFailure code=${response?.code} msg=$msg", t)
                     emit("error", msg)
                     connectPromise?.reject("WS_ERROR", msg)
                     connectPromise = null

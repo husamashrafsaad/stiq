@@ -3,15 +3,20 @@
  */
 
 /**
- * Pluggable transports we support, all implemented by the bundled IPtProxy 5.5.0 binary.
+ * Transports we support. `direct` is plain Tor; the rest are pluggable transports
+ * implemented by the bundled IPtProxy 5.5.0 binary.
+ * - direct: no pluggable transport, no bridges — a normal Tor circuit to public guard
+ *   relays over clearnet. By far the most reliable and fastest path on an open (uncensored)
+ *   network, where flaky bridges only get in the way. Tried FIRST; falls back to bridges
+ *   when direct Tor is blocked.
  * - webtunnel: WebSocket-over-HTTPS to a real website on :443. Indistinguishable from
  *   ordinary HTTPS browsing — the strongest "hide that it's Tor" option, with obfs4-class
- *   speed. This is the DEFAULT.
+ *   speed.
  * - obfs4: fully-encrypted random bytes. Fast, but the high-entropy stream is itself a
  *   fingerprint that modern DPI flags; kept as a fallback.
  * - snowflake: WebRTC. Hard to block but high-latency/flaky; last-resort fallback.
  */
-export type TransportType = 'webtunnel' | 'obfs4' | 'snowflake';
+export type TransportType = 'direct' | 'webtunnel' | 'obfs4' | 'snowflake';
 
 /** A local SOCKS5 proxy exposed by the bundled Tor daemon. */
 export interface SocksProxy {

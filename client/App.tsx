@@ -18,7 +18,7 @@ import {createTorManager} from './src/tor';
 import type {ConnectionState} from './src/connection';
 import {AppShell} from './src/app';
 import {AppRuntime, type AppSnapshot} from './src/app/AppRuntime';
-import {InMemoryEventStore} from './src/nostr/store';
+import {InMemoryEventStore, PersistentEventStore} from './src/nostr/store';
 import {createEncryptedEventStore} from './src/nostr/sqliteFactory';
 import {createSecureStorage} from './src/keys';
 import type {SecureStorage} from './src/keys/keystore';
@@ -98,11 +98,33 @@ function App(): React.JSX.Element {
     // Created once and shared by the bridge cache, the encrypted store, and the runtime.
     const secureStorage = tryCreateSecureStorage();
 
-    const manager = createTorManager({transport: 'webtunnel', bootstrapTimeoutMs: 5 * 60 * 1000});
+    // Default per-attempt deadline (used by the cold bridge attempts). 90s: long enough for a
+    // live bridge to load the consensus, short enough that a dead-bridge stall fails fast and
+    // we retry instead of hanging for minutes.
+    const manager = createTorManager({transport: 'webtunnel', bootstrapTimeoutMs: 90_000});
 
-    // Short deadline for the "warm" path (cached bridges + warm Tor dataDir); the cold cascade
-    // keeps the manager's longer default.
-    const WARM_BOOTSTRAP_TIMEOUT_MS = 45_000;
+    // Deadline for the "warm" path (cached bridges + warm Tor dataDir). It must be generous:
+    // cached bridges that reach the consensus stage (~25%) are working but routinely need
+    // 60-90s to load the consensus + relay descriptors over a bridge. A too-short deadline
+    // abandons a working bridge set and falls back to a cold fetch that may get *worse*
+    // (dead) bridges.
+    const WARM_BOOTSTRAP_TIMEOUT_MS = 120_000;
+
+    // Deadline for a DIRECT Tor connection. Direct Tor to public guards bootstraps in
+    // ~10-20s on an open network; 60s is a generous ceiling before we conclude direct Tor is
+    // blocked here and fall back to bridges.
+    const DIRECT_BOOTSTRAP_TIMEOUT_MS = 60_000;
+
+    // Whether we currently WANT a live Tor connection. Set false while the app is backgrounded
+    // (after the grace period) so the reconnect cascade stops cleanly instead of fighting the
+    // deliberate shutdown. Every async step in the cascade re-checks this.
+    let desiredConnected = true;
+    // Single-flight guard: only one connect cascade runs at a time. Without it the warm-fail
+    // fallthrough, the offline auto-retry, and the foreground-resume can each launch an
+    // overlapping cascade — and a disconnect() from one tears down a Tor start from another,
+    // which is exactly how Tor failed to come back after the warm path expired.
+    let cascadeRunning = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
     // Pre-fetch fresh WebTunnel bridges into memory (not the verified persistent cache) so a
     // later cold fallback doesn't pay the moat round-trip. Runs in the background.
@@ -116,6 +138,25 @@ function App(): React.JSX.Element {
       }
     };
 
+    // Direct Tor: no pluggable transport, no bridges — a normal circuit to public guard
+    // relays. By far the most reliable/fastest path on an open (uncensored) network, where
+    // flaky bridges are the main cause of failed connects. Returns true on success and caches
+    // 'direct' as the preferred mode for the next launch.
+    const directConnect = async (): Promise<boolean> => {
+      if (!desiredConnected) {
+        return false;
+      }
+      const state = await manager.connect({
+        transport: 'direct',
+        bridgeLines: [],
+        bootstrapTimeoutMs: DIRECT_BOOTSTRAP_TIMEOUT_MS,
+      });
+      if (state === 'connected' && secureStorage) {
+        await saveCachedBridges(secureStorage, 'direct', []);
+      }
+      return state === 'connected';
+    };
+
     // The full cold cascade: WebTunnel (moat-fetched) → obfs4 (moat → CDN77 → GitHub, merged
     // with the bundled pool). On success the exact working set is cached so the next launch
     // can take the warm fast path above.
@@ -126,6 +167,9 @@ function App(): React.JSX.Element {
         if (webtunnel.length > 0) {
           freshBridgesRef.current = webtunnel;
         }
+      }
+      if (!desiredConnected) {
+        return;
       }
       if (webtunnel.length > 0) {
         const state = await manager.connect({transport: 'webtunnel', bridgeLines: webtunnel});
@@ -149,34 +193,100 @@ function App(): React.JSX.Element {
         freshObfs4.length > 0
           ? [...new Set([...freshObfs4, ...bundledTopUp])]
           : pickRandom(DEFAULT_OBFS4_BRIDGES, 8);
+      if (!desiredConnected) {
+        return;
+      }
       const state = await manager.connect({transport: 'obfs4', bridgeLines: obfs4Bridges});
       if (state === 'connected' && secureStorage) {
         await saveCachedBridges(secureStorage, 'obfs4', obfs4Bridges);
       }
     };
 
-    // Connect with the best available transport. Fast path first: reuse the last bridge set
-    // that actually bootstrapped (skipping the ~40s fetch cascade) under a short deadline. If
-    // those bridges have since died, drop the cache and fall back to the full cold cascade.
+    // Connect with the best available transport, in reliability order:
+    //   1. The last mode that actually bootstrapped (cached) — direct or a bridge set — under
+    //      a warm deadline, so a relaunch reconnects immediately.
+    //   2. DIRECT Tor — fast and reliable on an open network.
+    //   3. The full cold bridge cascade (WebTunnel → obfs4) — for censored networks.
+    // Each step that fails drops to the next; on success the working mode is cached.
     const connectBest = async (): Promise<void> => {
       const cached = secureStorage ? await loadCachedBridges(secureStorage) : null;
+      if (!desiredConnected) {
+        return;
+      }
+      let triedDirect = false;
       if (cached) {
+        const isDirect = cached.transport === 'direct';
         const state = await manager.connect({
           transport: cached.transport,
           bridgeLines: cached.bridgeLines,
-          bootstrapTimeoutMs: WARM_BOOTSTRAP_TIMEOUT_MS,
+          bootstrapTimeoutMs: isDirect ? DIRECT_BOOTSTRAP_TIMEOUT_MS : WARM_BOOTSTRAP_TIMEOUT_MS,
         });
         if (state === 'connected') {
-          void primeFreshBridges(); // warm the in-memory set for the next cold fallback
+          if (!isDirect) {
+            void primeFreshBridges(); // warm the in-memory set for the next cold fallback
+          }
           return;
         }
-        // Cached bridges are stale — drop them and run the full cascade.
+        triedDirect = isDirect;
+        if (!desiredConnected) {
+          return; // superseded by a deliberate disconnect (e.g. backgrounded)
+        }
+        // Cached mode is stale — drop it and run the full cascade.
         if (secureStorage) {
           await clearCachedBridges(secureStorage);
         }
         await manager.disconnect();
+        if (!desiredConnected) {
+          return;
+        }
       }
+      // Prefer direct Tor unless we just tried (and failed) the cached direct mode.
+      if (!triedDirect) {
+        if (await directConnect()) {
+          return;
+        }
+        if (!desiredConnected) {
+          return;
+        }
+        await manager.disconnect();
+        if (!desiredConnected) {
+          return;
+        }
+      }
+      // Direct Tor is blocked here — fall back to bridges.
       await coldConnect();
+    };
+
+    const clearRetry = (): void => {
+      if (retryTimer !== undefined) {
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+      }
+    };
+
+    // Run the connect cascade under the single-flight guard. No-op if a cascade is already
+    // running or we no longer want a connection (backgrounded). This is the ONLY entry point
+    // for (re)connecting, so the triggers below can never overlap.
+    const runCascade = async (): Promise<void> => {
+      if (cascadeRunning || !desiredConnected) {
+        return;
+      }
+      cascadeRunning = true;
+      try {
+        await connectBest();
+      } catch {
+        // Swallow — the onChange 'offline' handler reschedules a retry.
+      } finally {
+        cascadeRunning = false;
+      }
+    };
+
+    const scheduleRetry = (ms: number): void => {
+      clearRetry();
+      retryTimer = setTimeout(() => {
+        retryTimer = undefined;
+        void runCascade();
+      }, ms);
     };
 
     // Handle deep links that arrive while the app is running.
@@ -198,12 +308,23 @@ function App(): React.JSX.Element {
           backgroundGraceTimer = undefined;
         }
         workManager.cancelSync();
+        desiredConnected = true;
+        // Tor may have been stopped while backgrounded — by our grace timer, or by the OS
+        // killing the service. The native control-socket monitor now reports such a death, so
+        // the manager state is trustworthy: if it isn't actually connected, reconnect now.
+        if (manager.getState() !== 'connected') {
+          void runCascade();
+        }
       } else if (nextState === 'background') {
         workManager.scheduleSync(15, 5);
         // After a grace period, stop Tor so WorkManager owns background connectivity.
         // The onChange listener in setup() sees the state change and closes the relay.
         backgroundGraceTimer = setTimeout(() => {
           backgroundGraceTimer = undefined;
+          // Mark intent BEFORE disconnecting so any in-flight cascade bails instead of
+          // immediately reconnecting, and cancel any pending auto-retry.
+          desiredConnected = false;
+          clearRetry();
           void manager.disconnect();
         }, 30_000);
       }
@@ -220,9 +341,13 @@ function App(): React.JSX.Element {
       // Persistent, SQLCipher-encrypted cache so the feed renders instantly offline and only
       // deltas are fetched on reconnect. Falls back to RAM when the native SQLite module isn't
       // linked (e.g. a non-Android build), so the app still runs without persistence.
-      const store =
-        (secureStorage && (await createEncryptedEventStore(secureStorage))) ??
-        new InMemoryEventStore();
+      // Prefer the SQLCipher store; if its native module isn't built in, fall back to the
+      // hardware-encrypted PersistentEventStore so the feed STILL survives a restart (only a
+      // build without any secure storage drops to RAM-only).
+      const store = secureStorage
+        ? ((await createEncryptedEventStore(secureStorage)) ??
+           (await PersistentEventStore.create(secureStorage)))
+        : new InMemoryEventStore();
       if (disposed) {
         return;
       }
@@ -264,7 +389,7 @@ function App(): React.JSX.Element {
           // Retry any binding event that survived a crash or offline enrollment.
           void runtime.onRelayConnected();
         } catch {
-          // Native module not linked (non-Android build) — stays in offline state.
+          // Native socket module not linked (non-Android build) — stays offline.
         }
       };
 
@@ -279,18 +404,13 @@ function App(): React.JSX.Element {
         if (state === 'offline' || state === 'disconnected') {
           relay?.close();
           relay = null;
-          // Auto-retry: stop cleanly, fetch fresh bridges from the moat API if the
-          // bundled ones keep failing, then reconnect with the best available bridges.
-          if (state === 'offline') {
-            setTimeout(() => {
-              void (async () => {
-                // WebTunnel bridges rotate — drop the cached set so connectBest re-fetches
-                // a fresh one from moat before falling back to obfs4.
-                freshBridgesRef.current = [];
-                await manager.disconnect();
-                void connectBest();
-              })();
-            }, 30_000);
+          // Iron-clad foreground: the moment Tor drops, reconnect. A tiny delay (not 0)
+          // avoids a hot loop if a connect fails instantly, and lets the single-flight
+          // runCascade collapse duplicate triggers. WebTunnel bridges rotate, so drop the
+          // in-memory set first so the next cascade re-fetches fresh ones.
+          if (state === 'offline' && desiredConnected) {
+            freshBridgesRef.current = [];
+            scheduleRetry(1_500);
           }
         }
       });
@@ -310,13 +430,19 @@ function App(): React.JSX.Element {
       if (disposed) {
         return;
       }
-      void connectBest();
+      void runCascade();
       void runtime.init();
     };
     void setup();
 
     return () => {
       disposed = true;
+      // Stop any pending auto-retry and signal the cascade to bail before we tear down.
+      desiredConnected = false;
+      if (retryTimer !== undefined) {
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+      }
       for (const cleanup of cleanups) {
         cleanup();
       }
