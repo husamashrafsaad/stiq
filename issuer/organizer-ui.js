@@ -1,0 +1,256 @@
+var communityCode = '';
+var mods = [];
+var TABS = ['invites', 'community', 'sign', 'mods'];
+
+function switchTab(name) {
+  var btns = document.querySelectorAll('#nav button');
+  var secs = document.querySelectorAll('section');
+  for (var i = 0; i < btns.length; i++) btns[i].classList.remove('on');
+  for (var i = 0; i < secs.length; i++) secs[i].classList.remove('on');
+  btns[TABS.indexOf(name)].classList.add('on');
+  document.getElementById('tab-' + name).classList.add('on');
+  if (name === 'invites') loadInvites();
+}
+
+// ── QR ────────────────────────────────────────────────────────────────────────
+
+function qrUrl(data) {
+  return '/api/qr?data=' + encodeURIComponent(data);
+}
+
+// ── Invites ───────────────────────────────────────────────────────────────────
+
+async function genInvite() {
+  var errEl = document.getElementById('inv-err');
+  errEl.style.display = 'none';
+  try {
+    var r = await fetch('/api/invite', { method: 'POST' });
+    var d = await r.json();
+    if (d.error) throw new Error(d.error);
+    document.getElementById('new-inv-text').textContent = d.code;
+    document.getElementById('new-inv-qr').src = qrUrl(d.code);
+    document.getElementById('new-inv').style.display = 'block';
+    loadInvites();
+  } catch (e) {
+    errEl.textContent = e.message;
+    errEl.style.display = 'block';
+  }
+}
+
+async function loadInvites() {
+  var r = await fetch('/api/invites');
+  var d = await r.json();
+  var entries = Object.entries(d.invites).sort(function(a, b) {
+    return b[1].createdAt < a[1].createdAt ? -1 : 1;
+  });
+  document.getElementById('inv-count').textContent = entries.length;
+  var rows = '';
+  if (entries.length === 0) {
+    rows = '<tr><td colspan="4" style="color:var(--mu);padding:16px 8px">No invites yet.</td></tr>';
+  } else {
+    for (var i = 0; i < entries.length; i++) {
+      var code = entries[i][0], info = entries[i][1];
+      var cls  = info.used ? 'used' : 'live';
+      var stat = info.used ? 'Used' : 'Active';
+      var date = new Date(info.createdAt).toLocaleDateString();
+      rows += '<tr>'
+        + '<td class="' + cls + '">' + esc(code) + '</td>'
+        + '<td class="' + cls + '">' + stat + '</td>'
+        + '<td style="color:var(--mu)">' + date + '</td>'
+        + '<td><button class="btn danger sm" onclick="revokeInvite(\'' + esc(code) + '\')">Revoke</button></td>'
+        + '</tr>';
+    }
+  }
+  document.getElementById('inv-body').innerHTML = rows;
+}
+
+async function revokeInvite(code) {
+  await fetch('/api/invite/' + encodeURIComponent(code), { method: 'DELETE' });
+  loadInvites();
+}
+
+// ── Community code ────────────────────────────────────────────────────────────
+
+async function loadCommunityCode() {
+  var r = await fetch('/api/community-code');
+  var d = await r.json();
+  communityCode = d.communityCode;
+  var box = document.getElementById('comm-code-box');
+  // Replace only the text node (first child), keep the Copy button
+  box.firstChild.textContent = communityCode;
+  document.getElementById('comm-qr').src = qrUrl(communityCode);
+}
+
+// ── Sign ──────────────────────────────────────────────────────────────────────
+
+async function doSign() {
+  var btn   = document.getElementById('sign-btn');
+  var errEl = document.getElementById('sign-err');
+  var resEl = document.getElementById('sign-res');
+  errEl.style.display = 'none';
+  resEl.style.display = 'none';
+  var req = document.getElementById('req-in').value.trim();
+  if (!req) {
+    errEl.textContent = 'Paste or scan the member request code first.';
+    errEl.style.display = 'block';
+    return;
+  }
+  btn.innerHTML = '<span class="spin"></span> Signing…';
+  btn.disabled = true;
+  try {
+    var r = await fetch('/api/sign', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requestCode: req })
+    });
+    var d = await r.json();
+    if (d.error) throw new Error(d.error);
+    document.getElementById('resp-text').textContent = d.responseCode;
+    document.getElementById('resp-qr').src = qrUrl(d.responseUrl);
+    resEl.style.display = 'block';
+    stopCam();
+    loadInvites();
+  } catch (e) {
+    errEl.textContent = e.message;
+    errEl.style.display = 'block';
+  } finally {
+    btn.textContent = 'Sign';
+    btn.disabled = false;
+  }
+}
+
+function clearSign() {
+  document.getElementById('req-in').value = '';
+  document.getElementById('sign-err').style.display = 'none';
+  document.getElementById('sign-res').style.display = 'none';
+  stopCam();
+}
+
+// ── Camera ────────────────────────────────────────────────────────────────────
+
+var camStream = null, camRaf = null;
+
+async function startCam() {
+  try {
+    camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+    var video   = document.getElementById('cam-video');
+    var canvas  = document.getElementById('cam-canvas');
+    var overlay = document.getElementById('cam-overlay');
+    video.srcObject = camStream;
+    document.getElementById('cam-box').style.display  = 'block';
+    document.getElementById('cam-btn').style.display  = 'none';
+    document.getElementById('cam-stop').style.display = 'inline-flex';
+    overlay.textContent = 'Scanning…';
+    function tick() {
+      if (video.readyState === video.HAVE_ENOUGH_DATA) {
+        canvas.width  = video.videoWidth;
+        canvas.height = video.videoHeight;
+        var ctx = canvas.getContext('2d');
+        ctx.drawImage(video, 0, 0);
+        var img  = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        var code = jsQR(img.data, img.width, img.height, { inversionAttempts: 'dontInvert' });
+        if (code && code.data.indexOf('stiq:cred-req:') === 0) {
+          document.getElementById('req-in').value = code.data;
+          overlay.textContent = 'Scanned!';
+          setTimeout(stopCam, 700);
+          return;
+        }
+      }
+      camRaf = requestAnimationFrame(tick);
+    }
+    camRaf = requestAnimationFrame(tick);
+  } catch (e) {
+    document.getElementById('sign-err').textContent = 'Camera error: ' + e.message;
+    document.getElementById('sign-err').style.display = 'block';
+  }
+}
+
+function stopCam() {
+  if (camStream) { camStream.getTracks().forEach(function(t) { t.stop(); }); camStream = null; }
+  if (camRaf)    { cancelAnimationFrame(camRaf); camRaf = null; }
+  document.getElementById('cam-box').style.display  = 'none';
+  document.getElementById('cam-btn').style.display  = 'inline-flex';
+  document.getElementById('cam-stop').style.display = 'none';
+}
+
+// ── Moderators ────────────────────────────────────────────────────────────────
+
+async function loadMods() {
+  var r = await fetch('/api/moderators');
+  var d = await r.json();
+  mods = d.moderators;
+  renderMods();
+}
+
+async function addMod() {
+  var npub  = document.getElementById('npub-in').value.trim();
+  var errEl = document.getElementById('mod-err');
+  errEl.style.display = 'none';
+  if (!npub) return;
+  try {
+    var r = await fetch('/api/moderators', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ npub: npub })
+    });
+    var d = await r.json();
+    if (d.error) throw new Error(d.error);
+    mods = d.moderators;
+    document.getElementById('npub-in').value = '';
+    renderMods();
+  } catch (e) {
+    errEl.textContent = e.message;
+    errEl.style.display = 'block';
+  }
+}
+
+async function removeMod(npub) {
+  var r = await fetch('/api/moderators/' + encodeURIComponent(npub), { method: 'DELETE' });
+  var d = await r.json();
+  mods = d.moderators;
+  renderMods();
+}
+
+function renderMods() {
+  document.getElementById('mod-count').textContent = mods.length;
+  var list = document.getElementById('mod-list');
+  if (mods.length === 0) {
+    list.innerHTML = '<span style="color:var(--mu);font-size:13px">No moderators yet.</span>';
+  } else {
+    var html = '';
+    for (var i = 0; i < mods.length; i++) {
+      var n = mods[i];
+      html += '<div class="chip">'
+        + '<span>' + esc(n.slice(0, 12)) + '…' + esc(n.slice(-6)) + '</span>'
+        + '<span style="color:var(--mu);font-size:11px">' + esc(n) + '</span>'
+        + '<button onclick="removeMod(\'' + esc(n) + '\')" title="Remove">✕</button>'
+        + '</div>';
+    }
+    list.innerHTML = html;
+  }
+  var lines = mods.length === 0
+    ? '  // no moderators'
+    : mods.map(function(n) { return "  '" + n + "',"; }).join('\n');
+  document.getElementById('mod-ts-inner').textContent =
+    "export const MODERATOR_NPUBS: readonly string[] = [\n" + lines + "\n];";
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+function esc(s) {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function copyEl(id) { copyText(document.getElementById(id).textContent); }
+function copyText(t) { navigator.clipboard.writeText(t); }
+
+// ── Init ──────────────────────────────────────────────────────────────────────
+
+loadCommunityCode();
+loadInvites();
+loadMods();

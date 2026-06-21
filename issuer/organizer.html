@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stiq Organizer</title>
+<script src="/jsqr.js"></script>
+<style>
+:root{--bg:#0b0b0b;--surf:#111;--bdr:#222;--acc:#2b5fac;--acc2:#3d74cc;--tx:#e8e8e8;--mu:#777;--red:#b33;--mono:'Courier New',monospace}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--tx);font:15px/1.6 system-ui,sans-serif;min-height:100vh}
+header{background:var(--surf);border-bottom:1px solid var(--bdr);padding:14px 28px;display:flex;align-items:center;gap:10px}
+header h1{font-size:19px;font-weight:800}
+header span{color:var(--mu);font-size:12px}
+nav{display:flex;gap:2px;padding:18px 28px 0;border-bottom:1px solid var(--bdr)}
+nav button{background:none;border:none;color:var(--mu);font-size:14px;padding:9px 16px;cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px;transition:color .15s}
+nav button.on{color:var(--tx);border-color:var(--acc);font-weight:600}
+nav button:hover:not(.on){color:var(--tx)}
+main{max-width:700px;margin:0 auto;padding:28px}
+section{display:none}
+section.on{display:block}
+h2{font-size:17px;font-weight:700;margin-bottom:4px}
+p.sub{color:var(--mu);font-size:12px;margin-bottom:22px}
+label{display:block;font-size:12px;color:var(--mu);margin:16px 0 5px}
+label:first-child{margin-top:0}
+textarea,input[type=text]{width:100%;background:var(--surf);border:1px solid var(--bdr);color:var(--tx);border-radius:8px;padding:11px;font:12px/1.4 var(--mono);resize:vertical;outline:none;transition:border-color .15s}
+textarea:focus,input[type=text]:focus{border-color:var(--acc)}
+.code{background:var(--surf);border:1px solid var(--bdr);border-radius:8px;padding:13px;font:11px/1.5 var(--mono);color:#9ecbff;word-break:break-all;position:relative}
+.btn{display:inline-flex;align-items:center;gap:5px;background:var(--acc);color:#fff;border:none;border-radius:8px;padding:9px 18px;font-size:14px;font-weight:600;cursor:pointer;transition:background .15s}
+.btn:hover{background:var(--acc2)}
+.btn:disabled{opacity:.5;cursor:default}
+.ghost{background:#1a1a1a}.ghost:hover{background:#222}
+.danger{background:var(--red)}.danger:hover{background:#cc3333}
+.sm{padding:5px 11px;font-size:12px;border-radius:6px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:14px}
+.ok{background:#052e16;border:1px solid #1a5c35;border-radius:8px;padding:11px 14px;font-size:13px;color:#4caf80;margin-top:12px}
+.err{background:#2e0d0d;border:1px solid #5c1a1a;border-radius:8px;padding:11px 14px;font-size:13px;color:#cf6679;margin-top:12px}
+.info{background:#0d1e2e;border:1px solid #1a3d5c;border-radius:8px;padding:11px 14px;font-size:12px;color:#5aaad4;margin-top:10px}
+.cpbtn{position:absolute;top:8px;right:8px;background:#1e2a3a;border:none;color:#9ecbff;border-radius:5px;padding:3px 9px;font-size:11px;cursor:pointer}
+.cpbtn:hover{background:#2a3d55}
+.bigcode{font-size:20px;font-weight:700;letter-spacing:3px;color:#fde68a;font-family:var(--mono);text-align:center;padding:16px 20px;background:#1a1200;border:1px solid #92400e;border-radius:8px;margin:12px 0;position:relative}
+table{width:100%;border-collapse:collapse;margin-top:14px;font-size:12px}
+th{text-align:left;color:var(--mu);padding:5px 8px;border-bottom:1px solid var(--bdr);font-weight:600}
+td{padding:8px;border-bottom:1px solid #161616;font-family:var(--mono)}
+tr:hover td{background:#131313}
+.used{color:var(--mu);text-decoration:line-through}
+.live{color:#4caf80}
+.chip{display:flex;align-items:center;gap:8px;background:#1a1a1a;border:1px solid var(--bdr);border-radius:6px;padding:8px 12px;font-size:12px;font-family:var(--mono);margin-bottom:6px}
+.chip button{background:none;border:none;color:var(--red);cursor:pointer;font-size:15px;line-height:1;padding:0 2px;margin-left:auto}
+.chip button:hover{color:#ff4444}
+.divider{border:none;border-top:1px solid var(--bdr);margin:24px 0}
+.ts{background:#0a1520;border:1px solid var(--bdr);border-radius:8px;padding:14px;font:12px/1.6 var(--mono);color:#7ec8e3;position:relative;white-space:pre-wrap}
+.qrbox{background:#fff;padding:6px;border-radius:8px;display:inline-block}
+.qrbox img{display:block}
+.spin{display:inline-block;width:13px;height:13px;border:2px solid #fff3;border-top-color:#fff;border-radius:50%;animation:spin .7s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.badge{background:var(--surf);border:1px solid var(--bdr);border-radius:20px;padding:2px 9px;font-size:11px;color:var(--mu);margin-left:7px}
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Stiq Organizer</h1>
+  <span>Community management — local only</span>
+</header>
+
+<nav id="nav">
+  <button class="on" onclick="switchTab('invites')">Invites</button>
+  <button onclick="switchTab('community')">Community Code</button>
+  <button onclick="switchTab('sign')">Sign Member</button>
+  <button onclick="switchTab('mods')">Moderators</button>
+</nav>
+
+<main>
+
+<!-- INVITES -->
+<section id="tab-invites" class="on">
+  <h2>Member Invites <span class="badge" id="inv-count">—</span></h2>
+  <p class="sub">Generate one code per person. They enter it in the app before enrolling. Single-use only.</p>
+  <button class="btn" onclick="genInvite()">+ Generate invite code</button>
+  <div id="new-inv" style="display:none;margin-top:16px">
+    <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:center">
+      <div class="qrbox"><img id="new-inv-qr" width="130" height="130" alt="QR"></div>
+      <div style="flex:1">
+        <div class="bigcode" id="new-inv-code">
+          <button class="cpbtn" onclick="copyEl('new-inv-text')">Copy</button>
+          <span id="new-inv-text"></span>
+        </div>
+        <div class="ok" style="font-size:12px">Share this code (or QR) with one person only. Single use.</div>
+      </div>
+    </div>
+  </div>
+  <div id="inv-err" class="err" style="display:none"></div>
+  <table style="margin-top:20px">
+    <thead><tr><th>Code</th><th>Status</th><th>Created</th><th></th></tr></thead>
+    <tbody id="inv-body"><tr><td colspan="4" style="color:var(--mu);padding:16px 8px">No invites yet.</td></tr></tbody>
+  </table>
+</section>
+
+<!-- COMMUNITY CODE -->
+<section id="tab-community">
+  <h2>Community Code</h2>
+  <p class="sub">Share this with members — it encodes the relay address and your issuer public key. No secrets here.</p>
+  <div style="display:flex;gap:28px;flex-wrap:wrap;align-items:flex-start;margin-top:6px">
+    <div>
+      <div class="qrbox"><img id="comm-qr" width="170" height="170" alt="Community QR"></div>
+      <div class="row" style="justify-content:center">
+        <button class="btn ghost sm" onclick="copyText(communityCode)">Copy code text</button>
+      </div>
+    </div>
+    <div style="flex:1;min-width:200px">
+      <label style="margin-top:0">Full community code</label>
+      <div class="code" id="comm-code-box" style="font-size:10px">
+        Loading…
+        <button class="cpbtn" onclick="copyText(communityCode)">Copy</button>
+      </div>
+      <label>Relay onion</label>
+      <div class="code" style="font-size:10px;color:#ccc">ws://3uuljqeievngydytuwjxviz4wjf3pjajqpxjv722pnjtbym5jq7iayyd.onion</div>
+    </div>
+  </div>
+</section>
+
+<!-- SIGN MEMBER -->
+<section id="tab-sign">
+  <h2>Sign Member Enrollment</h2>
+  <p class="sub">Member opens the app, enters invite code, app shows a <strong>Request Code</strong>. Scan it here or paste it, then show the <strong>Response QR</strong> to the member.</p>
+
+  <div style="margin-bottom:16px">
+    <button class="btn ghost" id="cam-btn" onclick="startCam()">&#128247; Scan request QR from phone screen</button>
+    <button class="btn ghost" id="cam-stop" onclick="stopCam()" style="display:none">&#9209; Stop camera</button>
+    <div id="cam-box" style="display:none;margin-top:10px;position:relative">
+      <video id="cam-video" autoplay muted playsinline style="width:100%;max-width:460px;border-radius:8px;background:#000"></video>
+      <canvas id="cam-canvas" style="display:none"></canvas>
+      <div id="cam-overlay" style="position:absolute;top:7px;left:7px;background:rgba(0,0,0,.65);color:#4caf80;font-size:12px;padding:3px 8px;border-radius:4px">Scanning…</div>
+    </div>
+  </div>
+
+  <label>Member request code (paste or scan above)</label>
+  <textarea id="req-in" rows="3" placeholder="stiq:cred-req:1;STIQ-XXXX-XXXX;…" spellcheck="false"></textarea>
+  <div class="row">
+    <button class="btn" id="sign-btn" onclick="doSign()">Sign</button>
+    <button class="btn ghost" onclick="clearSign()">Clear</button>
+  </div>
+  <div id="sign-err" class="err" style="display:none"></div>
+  <div id="sign-res" style="display:none;margin-top:20px">
+    <div class="info" style="margin-top:0">Show this QR to the member — they scan it with their phone camera to complete enrollment.</div>
+    <div style="display:flex;gap:20px;flex-wrap:wrap;align-items:flex-start;margin-top:14px">
+      <div style="text-align:center">
+        <div class="qrbox"><img id="resp-qr" width="200" height="200" alt="Response QR"></div>
+        <div style="font-size:11px;color:#4caf80;margin-top:6px">Member scans → app opens</div>
+      </div>
+      <div style="flex:1">
+        <label style="margin-top:0">Response code (manual paste if needed)</label>
+        <div class="code" style="font-size:10px;min-height:54px;position:relative">
+          <span id="resp-text"></span>
+          <button class="cpbtn" onclick="copyEl('resp-text')">Copy</button>
+        </div>
+        <div class="ok" style="font-size:12px">Signed. Invite marked used. The member's identity is unknown to you — you only signed a blinded token.</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- MODERATORS -->
+<section id="tab-mods">
+  <h2>Moderators <span class="badge" id="mod-count">—</span></h2>
+  <p class="sub">Moderators can hide posts and ban channels. Add by Nostr npub. After updating, copy the export below into <code>client/src/moderation/moderators.ts</code> and rebuild the app.</p>
+  <div class="row" style="margin-top:0">
+    <input type="text" id="npub-in" placeholder="npub1…" style="flex:1;min-width:240px;height:40px;padding:0 11px;font-size:13px">
+    <button class="btn" onclick="addMod()">Add moderator</button>
+  </div>
+  <div id="mod-err" class="err" style="display:none"></div>
+  <div id="mod-list" style="margin-top:16px">
+    <span style="color:var(--mu);font-size:13px">No moderators yet.</span>
+  </div>
+  <div class="divider"></div>
+  <h3 style="font-size:14px;font-weight:600;margin-bottom:6px">Export for moderators.ts</h3>
+  <div class="ts" id="mod-ts">
+    <button class="cpbtn" onclick="copyEl('mod-ts-inner')">Copy</button>
+    <span id="mod-ts-inner"></span>
+  </div>
+</section>
+
+</main>
+
+<script src="/organizer-ui.js"></script>
+</body>
+</html>
