@@ -12,7 +12,17 @@
  * the app resolves to onboarding — driven by real logic (see AppRuntime tests).
  */
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {AppState, Linking, PermissionsAndroid, Platform} from 'react-native';
+import {AppState, Linking, NativeModules, PermissionsAndroid, Platform} from 'react-native';
+
+// Ask Tor for fresh circuits. Onion rendezvous circuits are per-circuit flaky on a throttling
+// network, so the relay-retry path rotates the circuit instead of reusing the dead one.
+const requestNewTorCircuit = (): void => {
+  try {
+    (NativeModules as {StiqTor?: {newCircuit?: () => void}}).StiqTor?.newCircuit?.();
+  } catch {
+    // native module absent (non-Android build) — ignore
+  }
+};
 import {ErrorBoundary} from './src/app/ErrorBoundary';
 import {createTorManager} from './src/tor';
 import type {ConnectionState} from './src/connection';
@@ -125,6 +135,11 @@ function App(): React.JSX.Element {
     // which is exactly how Tor failed to come back after the warm path expired.
     let cascadeRunning = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    // Set once we learn the network blocks DIRECT Tor's onion circuits (Tor bootstraps to 100%
+    // but the relay rendezvous circuit times out — "SOCKS: TTL expired"). When true the cascade
+    // skips direct and uses bridges, which disguise the traffic and get usable circuits on a
+    // throttling network. Sticky for the session so we don't flap back to a dead direct path.
+    let forceBridges = false;
 
     // Pre-fetch fresh WebTunnel bridges into memory (not the verified persistent cache) so a
     // later cold fallback doesn't pay the moat round-trip. Runs in the background.
@@ -209,7 +224,12 @@ function App(): React.JSX.Element {
     //   3. The full cold bridge cascade (WebTunnel → obfs4) — for censored networks.
     // Each step that fails drops to the next; on success the working mode is cached.
     const connectBest = async (): Promise<void> => {
-      const cached = secureStorage ? await loadCachedBridges(secureStorage) : null;
+      let cached = secureStorage ? await loadCachedBridges(secureStorage) : null;
+      // If direct Tor proved unusable for the onion this session, ignore a cached 'direct' and
+      // never try direct below — go straight to bridges.
+      if (forceBridges && cached?.transport === 'direct') {
+        cached = null;
+      }
       if (!desiredConnected) {
         return;
       }
@@ -240,8 +260,9 @@ function App(): React.JSX.Element {
           return;
         }
       }
-      // Prefer direct Tor unless we just tried (and failed) the cached direct mode.
-      if (!triedDirect) {
+      // Prefer direct Tor unless we just tried the cached direct mode, or direct has proven
+      // unusable for the onion on this network (then jump straight to bridges).
+      if (!triedDirect && !forceBridges) {
         if (await directConnect()) {
           return;
         }
@@ -368,26 +389,87 @@ function App(): React.JSX.Element {
       // Open the relay WebSocket through Tor and auto-retry if the socket closes.
       // The relay WS can fail during bootstrap (TorService broadcasts STATUS_ON when SOCKS
       // is ready, before 100% consensus is loaded) — the retry fires after Tor is fully up.
+      // Consecutive relay connections that died WITHOUT ever delivering data. A streak while
+      // Tor claims "connected" means the transport reaches Tor but not the onion (circuits
+      // throttled, or a half-broken circuit whose WS opens but never carries frames) — so we
+      // escalate to bridges, which get usable circuits where direct can't on such networks.
+      let relayFailureStreak = 0;
+      const RELAY_DATA_TIMEOUT_MS = 45_000;
       const startRelay = (): void => {
         if (relay !== null || manager.getState() !== 'connected') {
           return;
         }
         try {
+          let receivedData = false;
+          let settled = false;
+          let dataWatchdog: ReturnType<typeof setTimeout> | undefined;
           const socket = createTorRelaySocket(manager, RELAY_ONION_WS);
-          socket.onClose(() => {
+
+          // Handle a dead relay connection exactly once, from either a close/failure OR the
+          // watchdog (a WS that opened but never delivered — a half-broken onion circuit).
+          const onRelayDown = (): void => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            if (dataWatchdog !== undefined) {
+              clearTimeout(dataWatchdog);
+              dataWatchdog = undefined;
+            }
             relay = null;
-            // Retry after 5 s so Tor can finish circuit building if we connected too early.
-            setTimeout(startRelay, 5_000);
-          });
+            relayFailureStreak = receivedData ? 0 : relayFailureStreak + 1;
+            // The onion was unreachable over this circuit — rotate to a fresh one before the
+            // next attempt so we don't keep riding the same dead rendezvous circuit.
+            if (!receivedData) {
+              requestNewTorCircuit();
+            }
+            // Last resort: if rotating circuits still can't reach the onion after several tries,
+            // the transport itself may be throttled — switch direct→bridges once.
+            if (relayFailureStreak >= 4 && !forceBridges && manager.getState() === 'connected') {
+              forceBridges = true;
+              relayFailureStreak = 0;
+              if (secureStorage) {
+                void clearCachedBridges(secureStorage);
+              }
+              void (async () => {
+                await manager.disconnect();
+                void runCascade();
+              })();
+              return;
+            }
+            // Quick retry: NEWNYM takes a moment to provision fresh circuits.
+            setTimeout(startRelay, 3_000);
+          };
+
+          // A WS that opens but never carries a single frame must count as a failure, or we'd
+          // sit "Connected" forever with an empty feed and unsendable posts.
+          dataWatchdog = setTimeout(() => {
+            if (!receivedData) {
+              try { socket.close(); } catch { /* ignore */ }
+              onRelayDown();
+            }
+          }, RELAY_DATA_TIMEOUT_MS);
+
+          socket.onClose(onRelayDown);
           // Incremental, privacy-preserving subscription: pull the feed only since the cache
           // high-water mark, and DMs scoped to this user with rotating decoy recipients (cover
           // traffic) so the relay can't isolate which npub is checking its inbox.
           relay = new RelayClient(socket, store, {
             plan: createFeedAndDmPlan({store, getMyPubkey: () => runtime.getPubkey()}),
           });
-          relay.onEvent(() => runtime.notifyStoreChanged());
-          // Retry any binding event that survived a crash or offline enrollment.
+          relay.onEvent(() => {
+            receivedData = true;
+            relayFailureStreak = 0;
+            if (dataWatchdog !== undefined) {
+              clearTimeout(dataWatchdog);
+              dataWatchdog = undefined;
+            }
+            runtime.notifyStoreChanged();
+          });
+          // Retry the enrollment bind AND any posts that failed to send while offline, so a
+          // post made before the relay was up still gets published once it connects.
           void runtime.onRelayConnected();
+          void runtime.resendUnsent();
         } catch {
           // Native socket module not linked (non-Android build) — stays offline.
         }

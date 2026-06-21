@@ -361,6 +361,45 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         promise.resolve(null)
     }
 
+    /**
+     * Ask Tor for fresh circuits (SIGNAL NEWNYM). Onion rendezvous circuits on a throttling
+     * network are a lottery — many time out, a few work. When the relay socket can't reach the
+     * onion the JS layer calls this between retries so each attempt rides a NEW circuit instead
+     * of reusing the dead one. Opens a short-lived control connection; never throws.
+     */
+    @ReactMethod
+    fun newCircuit(promise: Promise) {
+        Thread {
+            try {
+                val torDataDir = File(reactContext.getDir("TorService", Context.MODE_PRIVATE), "data")
+                val socketFile = File(torDataDir, "ControlSocket")
+                val cookieFile = File(torDataDir, "control_auth_cookie")
+                if (socketFile.exists()) {
+                    val sock = LocalSocket()
+                    sock.connect(LocalSocketAddress(socketFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
+                    val out = PrintWriter(OutputStreamWriter(sock.outputStream, Charsets.US_ASCII))
+                    val inBuf = BufferedReader(InputStreamReader(sock.inputStream, Charsets.US_ASCII))
+                    fun cmd(line: String): String {
+                        out.print("$line\r\n"); out.flush()
+                        return inBuf.readLine() ?: ""
+                    }
+                    var auth = cmd("AUTHENTICATE \"\"")
+                    if (!auth.startsWith("250") && cookieFile.exists()) {
+                        val hex = cookieFile.readBytes().joinToString("") { "%02x".format(it) }
+                        auth = cmd("AUTHENTICATE $hex")
+                    }
+                    if (auth.startsWith("250")) {
+                        cmd("SIGNAL NEWNYM")
+                        android.util.Log.i("StiqTor", "newCircuit: NEWNYM sent")
+                    }
+                    try { out.print("QUIT\r\n"); out.flush() } catch (_: Exception) {}
+                    try { sock.close() } catch (_: Exception) {}
+                }
+            } catch (_: Exception) {}
+            promise.resolve(null)
+        }.start()
+    }
+
     @ReactMethod fun addListener(@Suppress("UNUSED_PARAMETER") eventName: String) {}
     @ReactMethod fun removeListeners(@Suppress("UNUSED_PARAMETER") count: Int) {}
 

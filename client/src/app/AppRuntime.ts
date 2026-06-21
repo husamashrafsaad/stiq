@@ -205,6 +205,17 @@ export class AppRuntime {
     }
   }
 
+  /**
+   * Re-deliver every outbox event that hasn't been confirmed sent. Called when the relay
+   * (re)connects so a post made while the connection was down publishes automatically — the
+   * user shouldn't have to manually retry once connectivity returns.
+   */
+  async resendUnsent(): Promise<void> {
+    for (const event of this.outbox.unsent()) {
+      await this.deliver(event);
+    }
+  }
+
   getSnapshot(): AppSnapshot {
     const moderators = this.deps.moderators ?? MODERATOR_NPUBS;
     return {
