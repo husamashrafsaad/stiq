@@ -13,6 +13,7 @@ and encrypted direct messages.
 |---|---|---|
 | [`client/`](client/) | React Native (TypeScript) mobile app — feed, tags, votes, comments, DMs, bundled Tor. | 1, 4–17 |
 | [`relay/`](relay/) | Forked Nostr relay with `allowed_pubkeys` whitelist, Tor-only, zero-logging. | 2–3 |
+| [`issuer/`](issuer/) | Organizer dashboard (`node organizer-server.mjs`) — invite codes, blind-sign, moderators. | — |
 | [`proto/`](proto/) | Protocol notes: event kinds and NIP usage shared by client and relay. | — |
 | [`docs/`](docs/) | Architecture Decision Records (ADRs) and design docs. | — |
 | [`PLAN.md`](PLAN.md) | Master specification, mandates, and step plan. | — |
