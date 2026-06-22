@@ -5,12 +5,14 @@
  *   New = newest first; Top = highest score; Hot = score with recency decay.
  */
 import type {FeedItem} from './feed';
-import {itemsWithTag} from './feed';
 
 export type SortMode = 'hot' | 'new' | 'top';
 
 export interface FeedView {
-  tag: string | null;
+  /** Single-tag filter (legacy). Prefer `tags` for multi-select. */
+  tag?: string | null;
+  /** Multi-select tag filter — an item must carry ALL of these (AND). */
+  tags?: string[];
   sort: SortMode;
 }
 
@@ -42,9 +44,13 @@ export function sortFeed(
   return sorted;
 }
 
-/** Filter by the selected tag (if any), then sort. */
+/** Filter by the selected tag(s) (AND, if any), then sort. */
 export function arrangeFeed(items: FeedItem[], view: FeedView, now?: number): FeedItem[] {
-  const filtered = view.tag ? itemsWithTag(items, view.tag) : items;
+  const selected = view.tags && view.tags.length > 0 ? view.tags : view.tag ? [view.tag] : [];
+  const filtered =
+    selected.length > 0
+      ? items.filter(item => selected.every(t => item.tags.includes(t)))
+      : items;
   return sortFeed(filtered, view.sort, now);
 }
 

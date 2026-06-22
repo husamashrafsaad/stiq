@@ -1,5 +1,6 @@
 import {generateSecretKey, getPublicKey} from 'nostr-tools/pure';
-import {sealDM, openDM, readInbox} from './dm';
+import {sealDM, openDM, readInbox, createDmSeal, mineGiftWrap} from './dm';
+import {countLeadingZeroBits} from './nip13';
 
 describe('NIP-17 sealed DMs', () => {
   it('hides sender metadata and only the recipient can read it', () => {
@@ -43,5 +44,28 @@ describe('NIP-17 sealed DMs', () => {
     const inbox = readInbox([forBob1, forEve, forBob2], bobSK);
     expect(inbox.map(m => m.text).sort()).toEqual(['first', 'second']);
     expect(inbox).toHaveLength(2);
+  });
+
+  it('mines a relay-acceptable PoW gift wrap that still round-trips', async () => {
+    const aliceSK = generateSecretKey();
+    const alicePub = getPublicKey(aliceSK);
+    const bobSK = generateSecretKey();
+    const bobPub = getPublicKey(bobSK);
+    const difficulty = 8; // low for a fast test; production uses DM_POW_DIFFICULTY
+
+    const seal = createDmSeal(aliceSK, bobPub, 'pow hello');
+    const wrap = await mineGiftWrap(seal, bobPub, difficulty);
+
+    // Relay PoW gate: committed target (nonce[2]) >= difficulty AND id has >= difficulty bits.
+    const nonce = wrap.tags.find(t => t[0] === 'nonce');
+    expect(nonce?.[2]).toBe(String(difficulty));
+    expect(countLeadingZeroBits(wrap.id)).toBeGreaterThanOrEqual(difficulty);
+
+    // Structurally a valid NIP-59 wrap, and Bob still decrypts it.
+    expect(wrap.kind).toBe(1059);
+    expect(wrap.pubkey).not.toBe(alicePub);
+    const opened = openDM(wrap, bobSK);
+    expect(opened.text).toBe('pow hello');
+    expect(opened.sender).toBe(alicePub);
   });
 });

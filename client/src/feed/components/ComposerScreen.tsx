@@ -8,6 +8,7 @@
  */
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {
+  Alert,
   Modal,
   Pressable,
   ScrollView,
@@ -17,15 +18,16 @@ import {
   View,
 } from 'react-native';
 import {colors, radius, space, type as typeScale, weight} from '../../ui/theme';
-import type {DraftStore, Draft} from '../drafts';
+import type {DraftStoreApi, Draft} from '../drafts';
 import {newDraftId} from '../drafts';
 import {normalizeTag} from '../tags';
+import {availableLabels, LABEL_META, type PostLabel} from '../labels';
 
 export interface ComposerScreenProps {
   visible: boolean;
   onClose: () => void;
-  onSubmit: (content: string, tags: string[], title?: string) => void;
-  draftStore?: DraftStore;
+  onSubmit: (content: string, tags: string[], title?: string, label?: PostLabel) => void;
+  draftStore?: DraftStoreApi;
   /** Pre-fill from a saved draft. */
   initialDraft?: Draft;
 }
@@ -43,6 +45,8 @@ export function ComposerScreen({
   const [content, setContent] = useState(initialDraft?.content ?? '');
   const [tagDraft, setTagDraft] = useState('');
   const [tags, setTags] = useState<string[]>(initialDraft?.tags ?? []);
+  const [selection, setSelection] = useState({start: 0, end: 0});
+  const [label, setLabel] = useState<PostLabel | undefined>(undefined);
   const draftId = useRef(initialDraft?.id ?? newDraftId());
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -53,16 +57,27 @@ export function ComposerScreen({
       setContent('');
       setTags([]);
       setTagDraft('');
+      setLabel(undefined);
       draftId.current = newDraftId();
     }
     if (visible && initialDraft) {
       setTitle(initialDraft.title);
       setContent(initialDraft.content);
       setTags(initialDraft.tags);
+      setLabel(undefined);
       draftId.current = initialDraft.id;
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible]);
+
+  // Drop a chosen label if it stops qualifying (e.g. Insight after the body is trimmed, or any
+  // label once the title is cleared).
+  const labelChoices = availableLabels(title, content);
+  useEffect(() => {
+    if (label && !labelChoices.includes(label)) {
+      setLabel(undefined);
+    }
+  }, [label, labelChoices]);
 
   const scheduleSave = useCallback(
     (t: string, c: string, tgs: string[]) => {
@@ -106,24 +121,73 @@ export function ComposerScreen({
     scheduleSave(title, content, next);
   };
 
-  const insertMarkdown = (wrap: string): void => {
-    setContent(prev => `${prev}${wrap}`);
+  /**
+   * Wrap the current text selection with a Markdown marker (e.g. ** for bold). With no
+   * selection, inserts the marker pair at the caret so the user can type inside it.
+   */
+  const wrapSelection = (left: string, right: string = left): void => {
+    const {start, end} = selection;
+    setContent(prev => {
+      const s = Math.max(0, Math.min(start, prev.length));
+      const e = Math.max(s, Math.min(end, prev.length));
+      const sel = prev.slice(s, e);
+      const next = `${prev.slice(0, s)}${left}${sel}${right}${prev.slice(e)}`;
+      scheduleSave(title, next, tags);
+      return next;
+    });
   };
+
+  const hasSelection = selection.end > selection.start;
 
   const handlePublish = (): void => {
     if (!content.trim() && !title.trim()) return;
+    if (saveTimer.current) clearTimeout(saveTimer.current);
     // Delete draft on successful publish
     void draftStore?.delete(draftId.current);
-    onSubmit(content, tags, title.trim() || undefined);
+    onSubmit(content, tags, title.trim() || undefined, title.trim() ? label : undefined);
+    onClose();
+  };
+
+  const saveDraftNow = (): void => {
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    void draftStore?.save({
+      id: draftId.current,
+      title,
+      content,
+      tags,
+      savedAt: Date.now(),
+    });
+  };
+
+  const handleSaveDraft = (): void => {
+    saveDraftNow();
     onClose();
   };
 
   const handleCancel = (): void => {
-    // Draft already autosaved — just close
-    onClose();
+    const dirty = title.trim().length > 0 || content.trim().length > 0;
+    // Nothing typed, or no place to save → just close.
+    if (!dirty || !draftStore) {
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+      onClose();
+      return;
+    }
+    Alert.alert('Discard post?', 'Save it as a draft or discard it.', [
+      {text: 'Save as draft', onPress: handleSaveDraft},
+      {
+        text: 'Discard',
+        style: 'destructive',
+        onPress: () => {
+          if (saveTimer.current) clearTimeout(saveTimer.current);
+          void draftStore?.delete(draftId.current);
+          onClose();
+        },
+      },
+      {text: 'Keep editing', style: 'cancel'},
+    ]);
   };
 
-  const isArticle = title.trim().length > 0;
+  const canPublish = Boolean(content.trim() || title.trim());
 
   return (
     <Modal visible={visible} animationType="slide" presentationStyle="fullScreen">
@@ -133,44 +197,80 @@ export function ComposerScreen({
           <Pressable onPress={handleCancel} hitSlop={8}>
             <Text style={s.headerCancel}>Cancel</Text>
           </Pressable>
-          <Text style={s.headerTitle}>{isArticle ? 'New Article' : 'New Post'}</Text>
-          <Pressable
-            onPress={handlePublish}
-            disabled={!content.trim() && !title.trim()}
-            hitSlop={8}>
-            <Text style={[s.headerPublish, !content.trim() && !title.trim() && s.headerPublishDisabled]}>
-              Publish
-            </Text>
-          </Pressable>
+          <Text style={s.headerTitle}>{label ? LABEL_META[label].text[0] + LABEL_META[label].text.slice(1).toLowerCase() : 'New Post'}</Text>
+          <View style={s.headerActions}>
+            {draftStore && (
+              <Pressable onPress={handleSaveDraft} hitSlop={8} disabled={!canPublish}>
+                <Text style={[s.headerSave, !canPublish && s.headerPublishDisabled]}>Save draft</Text>
+              </Pressable>
+            )}
+            <Pressable onPress={handlePublish} disabled={!canPublish} hitSlop={8}>
+              <Text style={[s.headerPublish, !canPublish && s.headerPublishDisabled]}>Publish</Text>
+            </Pressable>
+          </View>
         </View>
 
         <ScrollView style={s.body} keyboardShouldPersistTaps="handled">
           {/* Optional title */}
           <TextInput
             style={s.titleInput}
-            placeholder="Title (makes this an article)"
+            placeholder="Title (optional — required to add a label)"
             placeholderTextColor={colors.textMuted}
             value={title}
             onChangeText={handleTitleChange}
             returnKeyType="next"
           />
 
-          {/* Formatting toolbar */}
-          <View style={s.toolbar}>
-            <ToolBtn label="B" onPress={() => insertMarkdown('**bold**')} />
-            <ToolBtn label="I" onPress={() => insertMarkdown('_italic_')} />
-            <ToolBtn label="H2" onPress={() => insertMarkdown('\n## ')} />
-            <ToolBtn label="U" onPress={() => insertMarkdown('__underline__')} />
-            <ToolBtn label="🖼" onPress={() => insertMarkdown('![image](url)')} />
-          </View>
+          {/* Post-type labels — only available once a title is present. Insight unlocks once the
+              body is long-form enough (see availableLabels / qualifiesAsInsight). */}
+          {title.trim().length > 0 && (
+            <View style={s.labelSection}>
+              <Text style={s.labelHint}>Label (optional)</Text>
+              <View style={s.labelRow}>
+                {labelChoices.map(l => {
+                  const meta = LABEL_META[l];
+                  const active = label === l;
+                  return (
+                    <Pressable
+                      key={l}
+                      onPress={() => setLabel(active ? undefined : l)}
+                      style={[
+                        s.labelChip,
+                        {borderColor: meta.color},
+                        active && {backgroundColor: meta.bg},
+                      ]}>
+                      <Text style={[s.labelChipText, {color: meta.color}]}>{meta.text}</Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              {!labelChoices.includes('insight') && (
+                <Text style={s.labelInsightHint}>
+                  Insight unlocks at 3+ paragraphs (≥150 chars each) and 550+ total characters.
+                </Text>
+              )}
+            </View>
+          )}
+
+          {/* Selection formatting popover — appears only when text is selected */}
+          {hasSelection && (
+            <View style={s.toolbar}>
+              <ToolBtn label="B" onPress={() => wrapSelection('**')} />
+              <ToolBtn label="I" onPress={() => wrapSelection('_')} />
+              <ToolBtn label="U" onPress={() => wrapSelection('__')} />
+              <ToolBtn label="H2" onPress={() => wrapSelection('## ', '')} />
+              <ToolBtn label="`code`" onPress={() => wrapSelection('`')} />
+            </View>
+          )}
 
           {/* Body */}
           <TextInput
             style={s.bodyInput}
-            placeholder="Share something… (Markdown supported)"
+            placeholder="Share something… (select text to format)"
             placeholderTextColor={colors.textMuted}
             value={content}
             onChangeText={handleContentChange}
+            onSelectionChange={e => setSelection(e.nativeEvent.selection)}
             multiline
             textAlignVertical="top"
           />
@@ -229,8 +329,21 @@ const s = StyleSheet.create({
   },
   headerCancel: {fontSize: typeScale.body, color: colors.textSecondary},
   headerTitle: {fontSize: typeScale.body, fontWeight: weight.semibold, color: colors.textPrimary},
+  headerActions: {flexDirection: 'row', alignItems: 'center', gap: space.lg},
+  headerSave: {fontSize: typeScale.body, fontWeight: weight.semibold, color: colors.textSecondary},
   headerPublish: {fontSize: typeScale.body, fontWeight: weight.bold, color: colors.accent},
   headerPublishDisabled: {opacity: 0.35},
+  labelSection: {marginBottom: space.sm},
+  labelHint: {fontSize: typeScale.caption, color: colors.textMuted, marginBottom: space.xs, letterSpacing: 0.3},
+  labelRow: {flexDirection: 'row', flexWrap: 'wrap', gap: space.xs},
+  labelChip: {
+    borderWidth: 1,
+    borderRadius: radius.pill,
+    paddingHorizontal: space.md,
+    paddingVertical: 5,
+  },
+  labelChipText: {fontSize: typeScale.micro + 1, fontWeight: weight.bold, letterSpacing: 0.5},
+  labelInsightHint: {fontSize: typeScale.micro + 1, color: colors.textMuted, marginTop: space.xs, fontStyle: 'italic'},
   body: {flex: 1, paddingHorizontal: space.lg},
   titleInput: {
     fontSize: typeScale.heading,

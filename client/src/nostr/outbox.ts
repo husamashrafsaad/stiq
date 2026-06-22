@@ -14,7 +14,17 @@
 import type {Event} from 'nostr-tools/pure';
 import type {SecureStorage} from '../keys/keystore';
 
-export type SendStatus = 'pending' | 'failed';
+/**
+ * Delivery lifecycle for an optimistic write, surfaced as a progress ring:
+ *  - 'sending'   the event is signed and in flight to the relay over Tor (ring ~2/5)
+ *  - 'accepted'  the relay returned OK (ring ~4/5)
+ *  - 'confirmed' the event was echoed back to us via subscription — fully delivered (ring 5/5)
+ *  - 'failed'    the relay rejected it or the publish timed out (red; retry/cancel)
+ *
+ * Confirmed entries are removed shortly after (the ring fills then disappears). Everything
+ * except 'confirmed' is retried when Tor reconnects.
+ */
+export type SendStatus = 'sending' | 'accepted' | 'confirmed' | 'failed';
 
 interface OutboxEntry {
   event: Event;
@@ -52,31 +62,47 @@ export class Outbox {
     await this.storage.setItem(OUTBOX_KEY, JSON.stringify([...this.entries.values()]));
   }
 
-  /** Record a freshly published event as pending acknowledgement. */
+  /** Record a freshly published event as in-flight (2/5). */
   async add(event: Event): Promise<void> {
-    this.entries.set(event.id, {event, status: 'pending'});
+    this.entries.set(event.id, {event, status: 'sending'});
     await this.persist();
   }
 
-  /** Relay accepted the event — drop it from the queue. */
-  async markSent(id: string): Promise<void> {
+  private async setStatus(id: string, status: SendStatus): Promise<void> {
+    const entry = this.entries.get(id);
+    if (entry && entry.status !== status) {
+      entry.status = status;
+      await this.persist();
+    }
+  }
+
+  /** Relay returned OK (4/5) — keep the entry until the event is echoed back to us. */
+  async markAccepted(id: string): Promise<void> {
+    await this.setStatus(id, 'accepted');
+  }
+
+  /** The event was echoed back via subscription (5/5) — fully delivered. */
+  async markConfirmed(id: string): Promise<void> {
+    await this.setStatus(id, 'confirmed');
+  }
+
+  /** Relay rejected, timed out, or the socket was offline — keep for retry. */
+  async markFailed(id: string): Promise<void> {
+    await this.setStatus(id, 'failed');
+  }
+
+  /** Drop an entry entirely (confirmed cleanup, or a user-cancelled send). */
+  async remove(id: string): Promise<void> {
     if (this.entries.delete(id)) {
       await this.persist();
     }
   }
 
-  /** Relay rejected, timed out, or the socket was offline — keep for retry. */
-  async markFailed(id: string): Promise<void> {
-    const entry = this.entries.get(id);
-    if (entry && entry.status !== 'failed') {
-      entry.status = 'failed';
-      await this.persist();
-    }
-  }
-
-  /** Events still awaiting acknowledgement (pending or failed) — to retry on reconnect. */
+  /** Events still needing delivery (everything but confirmed) — to retry on reconnect. */
   unsent(): Event[] {
-    return [...this.entries.values()].map(entry => entry.event);
+    return [...this.entries.values()]
+      .filter(entry => entry.status !== 'confirmed')
+      .map(entry => entry.event);
   }
 
   /** Per-id status snapshot for the UI (sending/failed indicators). */

@@ -57,13 +57,13 @@ export const radius = {
 } as const;
 
 export const type = {
-  title: 24,
-  heading: 20,
-  subheading: 16,
-  body: 15,
-  label: 13,
-  caption: 12,
-  micro: 10,
+  title: 27,
+  heading: 22,
+  subheading: 18,
+  body: 17,
+  label: 15,
+  caption: 13,
+  micro: 11,
 } as const;
 
 export const weight = {

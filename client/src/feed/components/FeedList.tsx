@@ -1,8 +1,8 @@
 /**
  * FeedList — the main community feed (PLAN.md §2 / Step 12). Renders feed items as cards.
  */
-import React from 'react';
-import {FlatList, StyleSheet, Text, View} from 'react-native';
+import React, {forwardRef} from 'react';
+import {FlatList, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import type {FeedItem} from '../feed';
 import type {VoteDirection} from '../voting';
 import type {SendStatus} from '../../nostr/outbox';
@@ -15,17 +15,15 @@ export interface FeedListProps {
   onVote?: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   onItemPress?: (item: FeedItem) => void;
   onRetry?: (eventId: string) => void;
+  onCancel?: (eventId: string) => void;
   onAuthorPress?: (authorPubkey: string) => void;
+  onScroll?: (e: NativeSyntheticEvent<NativeScrollEvent>) => void;
 }
 
-export function FeedList({
-  items,
-  sendStatus,
-  onVote,
-  onItemPress,
-  onRetry,
-  onAuthorPress,
-}: FeedListProps): React.JSX.Element {
+export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function FeedList(
+  {items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll},
+  ref,
+): React.JSX.Element {
   if (items.length === 0) {
     return (
       <View style={styles.empty}>
@@ -35,8 +33,11 @@ export function FeedList({
   }
   return (
     <FlatList
+      ref={ref}
       data={items}
       keyExtractor={item => item.id}
+      onScroll={onScroll}
+      scrollEventThrottle={16}
       renderItem={({item}) => (
         <PostCard
           item={item}
@@ -44,12 +45,13 @@ export function FeedList({
           onVote={onVote ? dir => onVote(item.id, item.authorPubkey, dir) : undefined}
           onPress={onItemPress ? () => onItemPress(item) : undefined}
           onRetry={onRetry ? () => onRetry(item.id) : undefined}
+          onCancel={onCancel ? () => onCancel(item.id) : undefined}
           onAuthorPress={onAuthorPress ? () => onAuthorPress(item.authorPubkey) : undefined}
         />
       )}
     />
   );
-}
+});
 
 const styles = StyleSheet.create({
   empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24},

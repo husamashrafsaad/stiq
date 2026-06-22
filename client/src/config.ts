@@ -5,6 +5,13 @@
 
 export const APP_NAME = 'stiq';
 
+/**
+ * NIP-13 proof-of-work difficulty (leading zero bits) the relay requires on DM gift wraps
+ * (kind 1059). MUST match the relay's `pow_difficulty` config — the relay rejects any gift
+ * wrap below this, so a mismatch silently breaks DMs.
+ */
+export const DM_POW_DIFFICULTY = 20;
+
 /** Auto-lock threshold in milliseconds (PLAN.md §3.5). */
 export const AUTO_LOCK_MS = 5 * 60_000; // 5 minutes
 

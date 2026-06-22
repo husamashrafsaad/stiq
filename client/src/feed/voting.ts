@@ -12,6 +12,26 @@ import type {Signer} from './compose';
 
 export type VoteDirection = 'up' | 'down';
 
+/**
+ * Marker content for a *retracted* vote. NIP-25 has no native "unvote", but it counts the
+ * latest reaction per pubkey — so re-reacting with this neutral marker (value 0) cleanly
+ * removes a prior up/down vote on a relay that doesn't accept kind-5 deletions.
+ */
+export const RETRACT_MARKER = '✖'; // ✖
+
+/** Build an unsigned kind-7 reaction that retracts the viewer's prior vote on a post. */
+export function buildRetraction(postId: string, authorPubkey: string): UnsignedEvent {
+  return {
+    kind: Kind.Reaction,
+    created_at: Math.floor(Date.now() / 1000),
+    tags: [
+      ['e', postId],
+      ['p', authorPubkey],
+    ],
+    content: RETRACT_MARKER,
+  };
+}
+
 export interface Score {
   up: number;
   down: number;
@@ -112,6 +132,9 @@ export function myVote(reactions: Event[], viewerPubkey: string): VoteDirection 
     return null;
   }
   const value = reactionValue(latest);
+  if (value === 0) {
+    return null; // a retraction (or non-counting reaction) means no active vote
+  }
   return value < 0 ? 'down' : 'up';
 }
 

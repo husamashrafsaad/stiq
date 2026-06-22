@@ -7,15 +7,22 @@ function evt(id: string): Event {
 }
 
 describe('Outbox', () => {
-  it('tracks pending → sent and drops acknowledged events', async () => {
+  it('tracks sending → accepted → confirmed, and confirmed drops out of the retry set', async () => {
     const box = new Outbox();
     await box.add(evt('a'));
-    expect(box.statuses().get('a')).toBe('pending');
+    expect(box.statuses().get('a')).toBe('sending');
     expect(box.unsent().map(e => e.id)).toEqual(['a']);
 
-    await box.markSent('a');
+    await box.markAccepted('a');
+    expect(box.statuses().get('a')).toBe('accepted');
+    expect(box.unsent().map(e => e.id)).toEqual(['a']); // not delivered until echoed
+
+    await box.markConfirmed('a');
+    expect(box.statuses().get('a')).toBe('confirmed');
+    expect(box.unsent()).toEqual([]); // delivered — no longer retried
+
+    await box.remove('a');
     expect(box.has('a')).toBe(false);
-    expect(box.unsent()).toEqual([]);
     expect(box.statuses().size).toBe(0);
   });
 

@@ -20,6 +20,7 @@ import {LockScreen} from './screens/LockScreen';
 import {MainScreen} from './screens/MainScreen';
 import type {Session} from '../onboarding/enrollment';
 import type {PinnedCommentHistory} from '../feed/pinned';
+import type {DraftStoreApi} from '../feed/drafts';
 
 export interface AppShellProps {
   enrolled: boolean;
@@ -35,6 +36,8 @@ export interface AppShellProps {
   sendStatus: ReadonlyMap<string, SendStatus>;
   /** Retry a failed optimistic write. */
   onRetry?: (eventId: string) => void;
+  /** Cancel an unsent write (stop retrying + drop the local copy). */
+  onCancelSend?: (eventId: string) => void;
   /** Set when the organizer response QR was scanned via deep link (stiq://cred-resp). */
   incomingResponseCode?: string | null;
   onResponseCodeConsumed?: () => void;
@@ -43,7 +46,7 @@ export interface AppShellProps {
   onSubmitPin?: (pin: string) => Promise<UnlockOutcome>;
   /** Called on any user interaction; resets the auto-lock inactivity timer. */
   onUserActivity?: () => void;
-  onSubmit: (content: string, tags: string[], title?: string) => void;
+  onSubmit: (content: string, tags: string[], title?: string, label?: import('../feed/labels').PostLabel) => void;
   onSendDm: (peer: string, text: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   onCreateChannel: (meta: ChannelMetadata) => void;
@@ -55,6 +58,10 @@ export interface AppShellProps {
   onGetProfile?: (pubkey: string) => import('../profile/profile').Profile;
   onGetPinnedHistory?: (postId: string, postAuthor: string) => PinnedCommentHistory;
   onGetGuide?: () => {title: string; content: string} | null;
+  /** Persistent draft store for the composer (autosave + resume). */
+  draftStore?: DraftStoreApi;
+  /** Save the viewer's (relay-blind) display name. */
+  onSetDisplayName?: (name: string) => void;
 }
 
 export function AppShell(props: AppShellProps): React.JSX.Element {
@@ -83,6 +90,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           connection={props.connection}
           onUserActivity={props.onUserActivity}
           onRetry={props.onRetry}
+          onCancelSend={props.onCancelSend}
           onSubmit={props.onSubmit}
           onSendDm={props.onSendDm}
           onVote={props.onVote}
@@ -95,6 +103,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetProfile={props.onGetProfile}
           onGetPinnedHistory={props.onGetPinnedHistory}
           onGetGuide={props.onGetGuide}
+          draftStore={props.draftStore}
+          onSetDisplayName={props.onSetDisplayName}
         />
       );
   }

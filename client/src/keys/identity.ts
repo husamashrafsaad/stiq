@@ -8,7 +8,8 @@ import {nip19} from 'nostr-tools';
 import type {Event} from 'nostr-tools/pure';
 import {bytesToBase64, base64ToBytes} from '../util/base64';
 import {KeyStore, type SecureKeyStore, type SecureStorage, type UnsignedEvent} from './keystore';
-import {sealDM, readInbox, type DirectMessage} from '../dm/dm';
+import {createDmSeal, mineGiftWrap, readInbox, type DirectMessage} from '../dm/dm';
+import {DM_POW_DIFFICULTY} from '../config';
 
 const RELAY_ITEM = 'stiq.identity.relay';
 const CRED_TOKEN_ITEM = 'stiq.identity.cred.token';
@@ -69,9 +70,14 @@ export class Identity {
     return this.store.sign(unsigned);
   }
 
-  /** Seal a DM to a peer (NIP-17). The key is used transiently and scrubbed. */
-  sealDM(peerPubkey: string, text: string): Promise<Event> {
-    return this.store.useSecretKey(sk => sealDM(sk, peerPubkey, text));
+  /**
+   * Seal a DM to a peer (NIP-17) and mine the relay-required NIP-13 proof-of-work.
+   * The sender key is used only to build the inner seal (transient + scrubbed); the outer
+   * wrap is signed by an ephemeral key, so the PoW mine runs outside the key guard.
+   */
+  async sealDM(peerPubkey: string, text: string): Promise<Event> {
+    const seal = await this.store.useSecretKey(sk => createDmSeal(sk, peerPubkey, text));
+    return mineGiftWrap(seal, peerPubkey, DM_POW_DIFFICULTY);
   }
 
   /** Decrypt the gift wraps addressed to us into messages. Plaintext stays in memory. */

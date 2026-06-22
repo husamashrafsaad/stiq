@@ -26,7 +26,8 @@ describe('buildArticle', () => {
   it('throws on empty title', () => {
     expect(() => buildArticle('  ', 'body')).toThrow('empty');
   });
-  it('throws on empty content', () => {
-    expect(() => buildArticle('Title', '  ')).toThrow('empty');
+  it('falls back the body to the title when content is empty', () => {
+    const ev = buildArticle('Title', '  ');
+    expect(ev.content).toBe('Title');
   });
 });

@@ -20,9 +20,12 @@ import type {SecureStorage} from '../keys/keystore';
 import {wipeEncryptedCache} from '../nostr/sqliteFactory';
 import type {EventStore} from '../nostr/store';
 import {buildFeed, type Feed} from '../feed/feed';
-import {publishPost, publishArticle} from '../feed/compose';
+import {publishPost, publishTitledPost} from '../feed/compose';
+import type {PostLabel} from '../feed/labels';
 import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
-import {castVote, type VoteDirection} from '../feed/voting';
+import {DraftStore} from '../feed/drafts';
+import {DisplayNameStore, encodeNameHeader, decodeNameHeader} from '../profile/displayName';
+import {castVote, buildRetraction, myVote as myVoteFor, reactionTarget, type VoteDirection} from '../feed/voting';
 import {type EventRef} from '../feed/comments';
 import {createAnonymousComment} from '../anoncomment/comment';
 import {
@@ -35,6 +38,8 @@ import {
 } from '../channels/channels';
 import {Kind} from '../nostr/events';
 import {buildConversations, type Conversation} from '../dm/conversations';
+import type {DirectMessage} from '../dm/dm';
+import {nip19} from 'nostr-tools';
 import {MODERATOR_NPUBS, moderatorPubkeySet, isModerator} from '../moderation/moderators';
 import {SessionManager} from '../onboarding/session';
 import type {Session} from '../onboarding/enrollment';
@@ -44,6 +49,11 @@ import {storePendingBind, loadPendingBind, clearPendingBind} from '../onboarding
 import {Outbox, type SendStatus} from '../nostr/outbox';
 
 const EMPTY_FEED: Feed = {items: [], log: []};
+
+/** Event kinds the firehose echoes back to the sender (so we can confirm 5/5 on receipt). */
+const ECHOES_BACK = new Set<number>([Kind.Post, Kind.Reaction, Kind.Comment, Kind.Report]);
+/** How long the completed (5/5) ring lingers before the entry is dropped. */
+const CONFIRM_LINGER_MS = 1500;
 
 export interface AppRuntimeDeps {
   /** Hardware-backed secure storage, or null when unavailable (→ onboarding). */
@@ -81,13 +91,27 @@ export class AppRuntime {
   private readonly sessions = new SessionManager();
   private readonly listeners = new Set<(snapshot: AppSnapshot) => void>();
   private readonly outbox: Outbox;
+  /** Persistent post drafts (autosave / resume). */
+  readonly drafts: DraftStore;
+  /** Relay-blind display names (own name + learned npub→name book). */
+  readonly displayNames: DisplayNameStore;
+  /** Pending "confirmed ring lingers then clears" timers, cleared on dispose. */
+  private readonly confirmTimers = new Set<ReturnType<typeof setTimeout>>();
   private enrolled = false;
   private inbox: Conversation[] = [];
+  /**
+   * Messages WE sent, keyed by recipient pubkey. A sent DM is gift-wrapped to the recipient,
+   * so we can't decrypt our own copy from the relay — we echo it locally instead, with a live
+   * send status. (In memory for the session; survives relay-driven inbox refreshes.)
+   */
+  private readonly sentByPeer = new Map<string, DirectMessage[]>();
   /** Cached hex pubkey, so the relay subscription plan can read it synchronously. */
   private myPubkey: string | undefined;
 
   constructor(private readonly deps: AppRuntimeDeps) {
     this.outbox = new Outbox(deps.secureStorage);
+    this.drafts = new DraftStore(deps.secureStorage);
+    this.displayNames = new DisplayNameStore(deps.secureStorage);
     this.autolock = new AutoLock(deps.autoLockMs);
     this.autolock.onChange(() => this.emit());
 
@@ -118,6 +142,7 @@ export class AppRuntime {
     this.enrolled = this.identity ? await this.identity.isEnrolled() : false;
     await this.loadPubkey();
     await this.outbox.load();
+    await this.displayNames.load();
     this.emit();
   }
 
@@ -187,7 +212,12 @@ export class AppRuntime {
     try {
       const result = await this.deps.publish?.(event);
       if (result?.accepted) {
-        await this.outbox.markSent(event.id);
+        await this.outbox.markAccepted(event.id);
+        // Posts/votes/comments echo back to us via the firehose (→ 5/5 on receipt). Channel
+        // broadcasts and DM gift wraps do NOT echo to the sender, so complete them on OK.
+        if (!ECHOES_BACK.has(event.kind)) {
+          await this.confirmDelivery(event.id);
+        }
       } else {
         await this.outbox.markFailed(event.id);
       }
@@ -197,7 +227,32 @@ export class AppRuntime {
     this.emit();
   }
 
-  /** Manually retry a failed (or still-pending) optimistic write. */
+  /** Mark an event fully delivered (5/5), then remove it so the ring fills and disappears. */
+  private async confirmDelivery(eventId: string): Promise<void> {
+    await this.outbox.markConfirmed(eventId);
+    this.emit();
+    const timer = setTimeout(() => {
+      this.confirmTimers.delete(timer);
+      void this.outbox.remove(eventId).then(() => this.emit());
+    }, CONFIRM_LINGER_MS);
+    this.confirmTimers.add(timer);
+  }
+
+  /** Called when ANY event arrives from the relay — if it's one of ours, it's now delivered. */
+  markEchoed(eventId: string): void {
+    if (this.outbox.has(eventId)) {
+      void this.confirmDelivery(eventId);
+    }
+  }
+
+  /** Cancel a still-unsent (e.g. failed) write: stop retrying it and drop the local copy. */
+  async cancelSend(eventId: string): Promise<void> {
+    await this.outbox.remove(eventId);
+    this.deps.store.remove?.(eventId);
+    this.emit();
+  }
+
+  /** Manually retry a failed (or still in-flight) optimistic write. */
   async retry(eventId: string): Promise<void> {
     const event = this.outbox.unsent().find(e => e.id === eventId);
     if (event) {
@@ -221,7 +276,7 @@ export class AppRuntime {
     return {
       enrolled: this.enrolled,
       lock: this.autolock.getState(),
-      feed: this.enrolled ? buildFeed(this.deps.store, moderators) : EMPTY_FEED,
+      feed: this.enrolled ? buildFeed(this.deps.store, moderators, this.myPubkey) : EMPTY_FEED,
       inbox: this.enrolled ? this.inbox : [],
       channels: this.enrolled ? this.listChannels() : [],
       currentUserPubkey: this.enrolled ? (this.myPubkey ?? null) : null,
@@ -242,7 +297,25 @@ export class AppRuntime {
   }
 
   getProfile(pubkey: string): Profile {
-    return buildProfile(this.deps.store, pubkey);
+    const profile = buildProfile(this.deps.store, pubkey);
+    // Overlay the locally-known display name (own name for self, learned name for others).
+    // Never sourced from the relay.
+    const localName =
+      pubkey === this.myPubkey
+        ? this.displayNames.getMyName()
+        : this.displayNames.nameFor(pubkey);
+    return localName ? {...profile, name: localName} : profile;
+  }
+
+  /** The viewer's own (editable, relay-blind) display name. */
+  getMyDisplayName(): string {
+    return this.displayNames.getMyName();
+  }
+
+  /** Set the viewer's display name (local only — never published to the relay). */
+  async setMyDisplayName(name: string): Promise<void> {
+    await this.displayNames.setMyName(name);
+    this.emit();
   }
 
   getPinnedHistory(postId: string, postAuthor: string): PinnedCommentHistory {
@@ -295,19 +368,83 @@ export class AppRuntime {
     }
     const wraps = this.deps.store.query({kinds: [Kind.GiftWrap]});
     const messages = await this.identity.readInbox(wraps);
-    this.inbox = buildConversations(messages);
+    // Strip the relay-blind display-name header from each message, learning the sender's name.
+    for (const m of messages) {
+      const {name, text} = decodeNameHeader(m.text);
+      if (name) await this.displayNames.learn(m.sender, name);
+      m.text = text;
+    }
+    this.inbox = this.mergeSent(buildConversations(messages));
     this.emit();
   }
 
-  /** Seal a DM to a peer, publish it, cache the wrap, and refresh the inbox. */
+  /**
+   * Fold our locally-echoed sent messages into the received conversations, keyed by recipient.
+   * Each peer's messages are re-sorted oldest-first so sent + received interleave correctly.
+   */
+  private mergeSent(received: Conversation[]): Conversation[] {
+    if (this.sentByPeer.size === 0) return received;
+    const byPeer = new Map<string, Conversation>();
+    for (const c of received) byPeer.set(c.peer, {...c, messages: [...c.messages]});
+    for (const [peer, sent] of this.sentByPeer) {
+      const existing = byPeer.get(peer);
+      if (existing) {
+        existing.messages.push(...sent);
+      } else {
+        byPeer.set(peer, {
+          peer,
+          peerNpub: nip19.npubEncode(peer),
+          messages: [...sent],
+          lastAt: 0,
+          preview: '',
+        });
+      }
+    }
+    const merged = [...byPeer.values()];
+    for (const c of merged) {
+      c.messages.sort((a, b) => a.createdAt - b.createdAt);
+      const last = c.messages[c.messages.length - 1];
+      c.lastAt = last?.createdAt ?? 0;
+      c.preview = last?.text ?? '';
+    }
+    merged.sort((a, b) => b.lastAt - a.lastAt);
+    return merged;
+  }
+
+  /**
+   * Seal a DM, mine its proof-of-work, publish it, and echo it into our own conversation with
+   * a live send status. The message shows immediately (status 'sending'), then flips to 'sent'
+   * once the relay accepts it or 'failed' if it doesn't.
+   */
   async sendDM(peerPubkey: string, text: string): Promise<void> {
     if (!this.identity) {
       return;
     }
-    const wrap = await this.identity.sealDM(peerPubkey, text);
-    await this.deps.publish?.(wrap);
-    this.deps.store.save(wrap);
-    await this.refreshInbox();
+    // Optimistic local echo — we can't read our own outgoing wrap back, so track it ourselves.
+    const echo: DirectMessage = {
+      id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      sender: this.myPubkey ?? '',
+      text,
+      createdAt: Math.floor(Date.now() / 1000),
+      status: 'sending',
+    };
+    const bucket = this.sentByPeer.get(peerPubkey);
+    if (bucket) bucket.push(echo);
+    else this.sentByPeer.set(peerPubkey, [echo]);
+    await this.refreshInbox(); // show it right away
+
+    try {
+      // Embed our display name (if set) inside the encrypted DM — the relay never sees it.
+      const body = encodeNameHeader(text, this.displayNames.getMyName());
+      const wrap = await this.identity.sealDM(peerPubkey, body); // mines PoW (can take a while)
+      const result = await this.deps.publish?.(wrap);
+      this.deps.store.save(wrap);
+      echo.id = wrap.id;
+      echo.status = result?.accepted ? 'sent' : 'failed';
+    } catch {
+      echo.status = 'failed';
+    }
+    await this.refreshInbox(); // reflect the final status
   }
 
   subscribe(listener: (snapshot: AppSnapshot) => void): () => void {
@@ -374,12 +511,12 @@ export class AppRuntime {
     this.emit();
   }
 
-  async post(content: string, tags: string[] = [], title?: string): Promise<void> {
+  async post(content: string, tags: string[] = [], title?: string, label?: PostLabel): Promise<void> {
     if (!this.identity) {
       return;
     }
     const event = title
-      ? await publishArticle(this.identity, title, content, tags)
+      ? await publishTitledPost(this.identity, title, content, tags, label)
       : await publishPost(this.identity, content, tags);
     await this.publishOptimistic(event);
   }
@@ -388,7 +525,22 @@ export class AppRuntime {
     if (!this.identity) {
       return;
     }
-    const event = await castVote(this.identity, postId, authorPubkey, direction);
+    // Tapping the same direction again retracts the vote (NIP-25 latest-reaction-wins).
+    const current = this.myPubkey
+      ? myVoteFor(
+          this.deps.store
+            .query({kinds: [Kind.Reaction]})
+            .filter(r => reactionTarget(r) === postId),
+          this.myPubkey,
+        )
+      : null;
+    const unsigned =
+      current === direction
+        ? buildRetraction(postId, authorPubkey)
+        : undefined;
+    const event = unsigned
+      ? await this.identity.sign(unsigned)
+      : await castVote(this.identity, postId, authorPubkey, direction);
     await this.publishOptimistic(event);
   }
 
@@ -420,6 +572,8 @@ export class AppRuntime {
 
   dispose(): void {
     this.autolock.dispose();
+    for (const timer of this.confirmTimers) clearTimeout(timer);
+    this.confirmTimers.clear();
   }
 
   private emit(): void {

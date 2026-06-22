@@ -30,6 +30,8 @@ export interface EventStore {
    */
   latestCreatedAt(kinds?: number[]): number | undefined;
   size(): number;
+  /** Remove a single cached event by id (e.g. a user-cancelled optimistic write). Optional. */
+  remove?(id: string): boolean;
   /** Remove every cached event (used by the duress wipe, Step 11). */
   clear(): void;
 }
@@ -51,6 +53,10 @@ export class InMemoryEventStore implements EventStore {
 
   getById(id: string): Event | undefined {
     return this.byId.get(id);
+  }
+
+  remove(id: string): boolean {
+    return this.byId.delete(id);
   }
 
   query(q: FeedQuery): Event[] {
@@ -141,6 +147,12 @@ export class PersistentEventStore extends InMemoryEventStore {
       this.scheduleFlush();
     }
     return added;
+  }
+
+  override remove(id: string): boolean {
+    const removed = super.remove(id);
+    if (removed) this.scheduleFlush();
+    return removed;
   }
 
   override clear(): void {

@@ -2,11 +2,10 @@
  * ChannelView (PLAN.md Phase 4). Channel header + invite card + broadcast messages.
  * Owner gets a composer; messages show relative timestamps and embedded link cards.
  */
-import React, {useState} from 'react';
+import React, {useRef, useState} from 'react';
 import {
   FlatList,
   Pressable,
-  Share,
   StyleSheet,
   Text,
   TextInput,
@@ -14,8 +13,9 @@ import {
 } from 'react-native';
 import type {Event} from 'nostr-tools/pure';
 import type {Channel} from '../channels';
-import {buildInviteLink} from '../invite';
+import type {SendStatus} from '../../nostr/outbox';
 import {LinkCard, extractUrls} from '../../ui/LinkCard';
+import {SendProgress} from '../../feed/components/SendProgress';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 
 export interface ChannelViewProps {
@@ -23,6 +23,12 @@ export interface ChannelViewProps {
   messages: Event[];
   isOwner: boolean;
   onBroadcast: (text: string) => void;
+  /** Open the channel detail page (tap the title). */
+  onOpenDetail?: () => void;
+  /** Optimistic delivery status by event id (drives the per-message ring). */
+  sendStatus?: ReadonlyMap<string, SendStatus>;
+  onRetry?: (eventId: string) => void;
+  onCancel?: (eventId: string) => void;
 }
 
 function relativeTime(ts: number): string {
@@ -38,10 +44,13 @@ export function ChannelView({
   messages,
   isOwner,
   onBroadcast,
+  onOpenDetail,
+  sendStatus,
+  onRetry,
+  onCancel,
 }: ChannelViewProps): React.JSX.Element {
   const [draft, setDraft] = useState('');
-  const [inviteExpanded, setInviteExpanded] = useState(false);
-  const inviteLink = buildInviteLink(channel.id);
+  const listRef = useRef<FlatList<Event>>(null);
 
   const send = (): void => {
     if (draft.trim()) {
@@ -50,45 +59,34 @@ export function ChannelView({
     }
   };
 
-  const shareInvite = (): void => {
-    void Share.share({message: inviteLink, title: `Join ${channel.name}`});
-  };
-
   return (
     <View style={s.root}>
-      {/* Channel header */}
-      <View style={s.header}>
+      {/* Channel header — tappable title that identifies the page and opens its detail. */}
+      <Pressable style={s.header} onPress={onOpenDetail} hitSlop={6}>
         <Text style={s.name}>{channel.name}</Text>
-        {channel.about ? <Text style={s.about}>{channel.about}</Text> : null}
-      </View>
-
-      {/* Invite card */}
-      <Pressable style={s.inviteCard} onPress={() => setInviteExpanded(e => !e)}>
-        <View style={s.inviteRow}>
-          <Text style={s.inviteLabel}>📨  Invite link</Text>
-          <Text style={s.inviteChevron}>{inviteExpanded ? '▲' : '▼'}</Text>
-        </View>
-        {inviteExpanded && (
-          <>
-            <Text style={s.inviteLink} selectable numberOfLines={2}>{inviteLink}</Text>
-            <Pressable style={s.shareBtn} onPress={shareInvite}>
-              <Text style={s.shareBtnText}>Share ↗</Text>
-            </Pressable>
-          </>
-        )}
+        <Text style={s.headerHint}>Channel · tap for details ›</Text>
       </Pressable>
 
-      {/* Messages */}
+      {/* Messages — open scrolled to the latest broadcast (newest is last; oldest-first data). */}
       {messages.length === 0 ? (
         <View style={s.empty}>
           <Text style={s.emptyText}>No broadcasts yet.</Text>
         </View>
       ) : (
         <FlatList
+          ref={listRef}
           data={messages}
           keyExtractor={m => m.id}
           contentContainerStyle={s.list}
-          renderItem={({item}) => <MessageItem event={item} />}
+          onContentSizeChange={() => listRef.current?.scrollToEnd({animated: false})}
+          renderItem={({item}) => (
+            <MessageItem
+              event={item}
+              status={sendStatus?.get(item.id)}
+              onRetry={onRetry ? () => onRetry(item.id) : undefined}
+              onCancel={onCancel ? () => onCancel(item.id) : undefined}
+            />
+          )}
         />
       )}
 
@@ -113,7 +111,17 @@ export function ChannelView({
   );
 }
 
-function MessageItem({event}: {event: Event}): React.JSX.Element {
+function MessageItem({
+  event,
+  status,
+  onRetry,
+  onCancel,
+}: {
+  event: Event;
+  status?: SendStatus;
+  onRetry?: () => void;
+  onCancel?: () => void;
+}): React.JSX.Element {
   const urls = extractUrls(event.content);
   // Strip bare URLs from display text so they don't double-render
   const displayText = event.content.replace(/https?:\/\/[^\s<>"'()]+/g, '').trim();
@@ -122,7 +130,10 @@ function MessageItem({event}: {event: Event}): React.JSX.Element {
     <View style={s.message}>
       <Text style={s.messageText}>{displayText || event.content}</Text>
       {urls.map(url => <LinkCard key={url} url={url} />)}
-      <Text style={s.timestamp}>{relativeTime(event.created_at)}</Text>
+      <View style={s.metaRow}>
+        <Text style={s.timestamp}>{relativeTime(event.created_at)}</Text>
+        <SendProgress status={status} onRetry={onRetry} onCancel={onCancel} size={14} />
+      </View>
     </View>
   );
 }
@@ -135,34 +146,7 @@ const s = StyleSheet.create({
     borderBottomWidth: 1,
   },
   name: {color: colors.textPrimary, fontSize: typeScale.subheading, fontWeight: weight.bold},
-  about: {color: colors.textSecondary, fontSize: typeScale.caption, marginTop: 4},
-
-  inviteCard: {
-    margin: space.md,
-    padding: space.sm,
-    backgroundColor: colors.surface,
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    borderColor: colors.borderLight,
-  },
-  inviteRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
-  inviteLabel: {fontSize: typeScale.label, color: colors.accent, fontWeight: weight.semibold},
-  inviteChevron: {fontSize: typeScale.caption, color: colors.textMuted},
-  inviteLink: {
-    fontSize: typeScale.micro,
-    color: colors.textMuted,
-    marginTop: space.xs,
-    fontFamily: 'monospace',
-  },
-  shareBtn: {
-    marginTop: space.xs,
-    alignSelf: 'flex-start',
-    backgroundColor: colors.tagBg,
-    borderRadius: radius.sm,
-    paddingHorizontal: space.sm,
-    paddingVertical: 4,
-  },
-  shareBtnText: {fontSize: typeScale.caption, color: colors.accent, fontWeight: weight.semibold},
+  headerHint: {color: colors.accent, fontSize: typeScale.caption, marginTop: 3},
 
   list: {paddingBottom: space.lg},
   empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.xl},
@@ -175,10 +159,10 @@ const s = StyleSheet.create({
     borderBottomWidth: 1,
   },
   messageText: {color: colors.textPrimary, fontSize: typeScale.body, lineHeight: 22},
+  metaRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 4},
   timestamp: {
     fontSize: typeScale.micro,
     color: colors.textMuted,
-    marginTop: 4,
   },
 
   composer: {

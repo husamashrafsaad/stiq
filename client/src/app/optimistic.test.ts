@@ -1,7 +1,7 @@
 /**
  * Optimistic-design guarantee: a composed post is cached and rendered BEFORE the relay
- * acknowledges it (the UI never blocks on Tor), and its outbox status flips pending → sent
- * once the relay accepts.
+ * acknowledges it (the UI never blocks on Tor). Its outbox status flips sending → accepted
+ * once the relay returns OK, and clears once the event is echoed back (markEchoed).
  */
 import {AppRuntime} from './AppRuntime';
 import {InMemorySecureStorage} from '../keys/keystore';
@@ -46,16 +46,20 @@ describe('optimistic writes', () => {
     // Compose a post. The relay publish is still pending (gate unresolved)...
     await runtime.post('hello world', ['news']);
 
-    // ...yet the post is already in the feed (optimistic) and marked "pending".
+    // ...yet the post is already in the feed (optimistic) and marked "sending".
     const optimistic = runtime.getSnapshot();
     const item = optimistic.feed.items.find(i => i.content === 'hello world');
     expect(item).toBeDefined();
-    expect(optimistic.sendStatus.get(item!.id)).toBe('pending');
+    expect(optimistic.sendStatus.get(item!.id)).toBe('sending');
 
-    // Relay accepts → the pending marker clears.
+    // Relay accepts (OK) → status advances to "accepted" but is kept until the echo.
     gatedAcks.forEach(ack => ack({accepted: true, message: 'ok'}));
     await flush();
-    expect(runtime.getSnapshot().sendStatus.has(item!.id)).toBe(false);
+    expect(runtime.getSnapshot().sendStatus.get(item!.id)).toBe('accepted');
+
+    // The relay echoes the event back to us → delivered, then the marker clears.
+    runtime.markEchoed(item!.id);
+    expect(runtime.getSnapshot().sendStatus.get(item!.id)).toBe('confirmed');
 
     runtime.dispose();
   });

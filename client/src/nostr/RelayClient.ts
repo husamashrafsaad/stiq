@@ -56,7 +56,10 @@ export interface PublishResult {
   message: string;
 }
 
-const DEFAULT_PUBLISH_TIMEOUT_MS = 60_000;
+// 120s, not 60s: an onion round-trip to the relay over a throttled Tor circuit can legitimately
+// take well over a minute, and the progress ring now makes the wait legible rather than a dead
+// "sending…". Genuinely long outages are covered by auto-retry on reconnect.
+const DEFAULT_PUBLISH_TIMEOUT_MS = 120_000;
 /** Default incremental overlap: re-request the last 5 minutes to cover relay lag. */
 const DEFAULT_OVERLAP_SECONDS = 300;
 

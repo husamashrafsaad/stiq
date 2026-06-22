@@ -9,8 +9,19 @@
  * the cache; `readInbox` decrypts them in memory on demand.
  */
 import {wrapEvent, unwrapEvent} from 'nostr-tools/nip17';
+import {createRumor, createSeal} from 'nostr-tools/nip59';
+import {finalizeEvent, generateSecretKey, getPublicKey} from 'nostr-tools/pure';
 import type {Event} from 'nostr-tools/pure';
+import {v2 as nip44} from 'nostr-tools/nip44';
+import {sha256} from '@noble/hashes/sha2.js';
+import {utf8ToBytes} from '@noble/hashes/utils.js';
+import {NativeModules} from 'react-native';
 import {Kind} from '../nostr/events';
+
+interface PowNativeModule {
+  minePow(serialized: string, nonceOffset: number, nonceWidth: number, difficulty: number): Promise<string>;
+}
+const StiqPow = (NativeModules as {StiqPow?: PowNativeModule}).StiqPow;
 
 export interface DirectMessage {
   /** Gift-wrap event id (stable handle for the cached envelope). */
@@ -26,6 +37,124 @@ export interface DirectMessage {
 /** Seal a message to a recipient, returning the kind-1059 gift wrap to publish. */
 export function sealDM(senderSecretKey: Uint8Array, recipientPubkey: string, text: string): Event {
   return wrapEvent(senderSecretKey, {publicKey: recipientPubkey}, text);
+}
+
+// NIP-17 chat message rumor kind.
+const KIND_CHAT = 14;
+// NIP-59 randomizes the wrap timestamp up to 2 days in the past to hide send time.
+const TWO_DAYS = 2 * 24 * 60 * 60;
+const randomPastTimestamp = (): number =>
+  Math.round(Date.now() / 1000 - Math.random() * TWO_DAYS);
+
+/**
+ * Build the inner (kind-13) seal for a DM, signed by the sender. This needs the sender's
+ * secret key; the outer wrap (mined below) does not, so callers seal under the key guard and
+ * mine outside it.
+ */
+export function createDmSeal(senderSecretKey: Uint8Array, recipientPubkey: string, text: string): Event {
+  const rumor = createRumor(
+    {kind: KIND_CHAT, content: text, tags: [['p', recipientPubkey]]},
+    senderSecretKey,
+  );
+  return createSeal(rumor, senderSecretKey, recipientPubkey);
+}
+
+// Fixed-width zero-padded nonce so the serialized byte length never changes during mining —
+// lets us hash a single mutable buffer instead of re-serializing every attempt. 12 digits is
+// far more than the millions of attempts a ~20-bit mine needs.
+const NONCE_WIDTH = 12;
+
+/** Leading zero bits of a raw 32-byte hash (NIP-13 difficulty), the relay's exact check. */
+function leadingZeroBitsOf(hash: Uint8Array): number {
+  let count = 0;
+  for (let i = 0; i < hash.length; i++) {
+    const byte = hash[i]!;
+    if (byte === 0) {
+      count += 8;
+      continue;
+    }
+    return count + Math.clz32(byte) - 24;
+  }
+  return count;
+}
+
+/**
+ * Pure-JS miner: pre-serializes once and rewrites only the nonce digit bytes, hashing the
+ * buffer directly (no JSON.stringify per attempt). Used as a fallback when the native miner
+ * isn't available (tests, non-Android builds). Returns the winning nonce as a decimal string.
+ *
+ * NOTE: Hermes is ~28x slower than V8 here, so this is impractical at difficulty 20 on a
+ * phone — the native StiqPow module is used there. Kept for low difficulties (tests) and as a
+ * correctness reference.
+ */
+async function mineJs(
+  serialized: string,
+  nonceOffset: number,
+  nonceWidth: number,
+  difficulty: number,
+): Promise<string> {
+  const buffer = utf8ToBytes(serialized);
+  let count = 0;
+  for (;;) {
+    let n = ++count;
+    for (let i = nonceOffset + nonceWidth - 1; i >= nonceOffset; i--) {
+      buffer[i] = 48 + (n % 10);
+      n = Math.floor(n / 10);
+    }
+    if (leadingZeroBitsOf(sha256(buffer)) >= difficulty) break;
+    if ((count & 0xffff) === 0) {
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+    }
+  }
+  return String(count);
+}
+
+/**
+ * Assemble the outer NIP-59 gift wrap (kind 1059) around a seal AND mine the NIP-13 proof-of-
+ * work our relay requires. The wrap is signed by a throwaway ephemeral key, so mining runs
+ * outside the sender-key guard.
+ *
+ * Mining is delegated to the native StiqPow module (hardware SHA-256, sub-second) when present,
+ * falling back to the pure-JS miner otherwise. The event is pre-serialized with a fixed-width
+ * zero-padded nonce placeholder so the miner only rewrites those digits. Returns the signed,
+ * PoW-bearing gift wrap ready to publish.
+ */
+export async function mineGiftWrap(
+  seal: Event,
+  recipientPubkey: string,
+  difficulty: number,
+): Promise<Event> {
+  const ephemeralSecretKey = generateSecretKey();
+  const conversationKey = nip44.utils.getConversationKey(ephemeralSecretKey, recipientPubkey);
+  const placeholder = '0'.repeat(NONCE_WIDTH);
+  const unsigned = {
+    kind: Kind.GiftWrap,
+    pubkey: getPublicKey(ephemeralSecretKey),
+    created_at: randomPastTimestamp(),
+    content: nip44.encrypt(JSON.stringify(seal), conversationKey),
+    // The nonce value starts as a zero-padded placeholder; mining only rewrites these digits.
+    tags: [['p', recipientPubkey], ['nonce', placeholder, String(difficulty)]] as string[][],
+  };
+
+  // NIP-01 serialization. Everything up to and including the nonce is ASCII (hex keys, digits),
+  // so the placeholder's char offset equals its byte offset.
+  const serialized = JSON.stringify([
+    0,
+    unsigned.pubkey,
+    unsigned.created_at,
+    unsigned.kind,
+    unsigned.tags,
+    unsigned.content,
+  ]);
+  const nonceOffset = serialized.indexOf(placeholder);
+
+  const count = StiqPow
+    ? await StiqPow.minePow(serialized, nonceOffset, NONCE_WIDTH, difficulty)
+    : await mineJs(serialized, nonceOffset, NONCE_WIDTH, difficulty);
+
+  // Commit the winning nonce, then finalizeEvent recomputes the identical id and signs it.
+  unsigned.tags[1]![1] = count.padStart(NONCE_WIDTH, '0');
+  return finalizeEvent(unsigned, ephemeralSecretKey);
 }
 
 /** Open a gift wrap addressed to us. Throws if it is not decryptable with our key. */

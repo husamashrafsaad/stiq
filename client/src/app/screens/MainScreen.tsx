@@ -6,7 +6,7 @@
  * Channels: list channels, create new channel, open channel for reading/broadcasting.
  * Messages: DM inbox and conversation view.
  */
-import React, {useState} from 'react';
+import React, {useRef, useState} from 'react';
 import {
   FlatList,
   Modal,
@@ -19,11 +19,23 @@ import {
   View,
   Linking,
 } from 'react-native';
+import {nip19} from 'nostr-tools';
+import {useScrollChrome} from '../../ui/useScrollChrome';
+import {JumpButton} from '../../ui/JumpButton';
+
+function npubFor(pubkey: string): string {
+  try {
+    return nip19.npubEncode(pubkey);
+  } catch {
+    return pubkey;
+  }
+}
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 import {describeConnection, isOnline, type ConnectionState} from '../../connection';
 import type {Feed, FeedItem} from '../../feed/feed';
 import {arrangeFeed, feedTags, type SortMode} from '../../feed/sort';
 import {FeedList} from '../../feed/components/FeedList';
+import {RichText} from '../../feed/components/RichText';
 import {ComposerScreen} from '../../feed/components/ComposerScreen';
 import {searchFeed} from '../../feed/search';
 import {ThreadView} from '../../feed/components/ThreadView';
@@ -35,6 +47,7 @@ import {InboxList} from '../../dm/components/InboxList';
 import {ConversationView} from '../../dm/components/ConversationView';
 import type {Channel, ChannelMetadata} from '../../channels/channels';
 import {ChannelView} from '../../channels/components/ChannelView';
+import {ChannelDetail} from '../../channels/components/ChannelDetail';
 import {CreateChannel} from '../../channels/components/CreateChannel';
 import type {SendStatus} from '../../nostr/outbox';
 import type {Event} from 'nostr-tools/pure';
@@ -42,6 +55,8 @@ import type {Profile} from '../../profile/profile';
 import {ProfileScreen} from '../../profile/components/ProfileScreen';
 import {GuideAndLog} from './GuideAndLog';
 import type {PinnedCommentHistory} from '../../feed/pinned';
+import type {DraftStoreApi, Draft} from '../../feed/drafts';
+import type {PostLabel} from '../../feed/labels';
 
 type Tab = 'feed' | 'channels' | 'messages' | 'profile' | 'log';
 
@@ -55,7 +70,8 @@ export interface MainScreenProps {
   connection: ConnectionState;
   onUserActivity?: () => void;
   onRetry?: (eventId: string) => void;
-  onSubmit: (content: string, tags: string[], title?: string) => void;
+  onCancelSend?: (eventId: string) => void;
+  onSubmit: (content: string, tags: string[], title?: string, label?: PostLabel) => void;
   onSendDm: (peer: string, text: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   onCreateChannel: (meta: ChannelMetadata) => void;
@@ -67,6 +83,8 @@ export interface MainScreenProps {
   onGetProfile?: (pubkey: string) => Profile;
   onGetPinnedHistory?: (postId: string, postAuthor: string) => PinnedCommentHistory;
   onGetGuide?: () => {title: string; content: string} | null;
+  draftStore?: DraftStoreApi;
+  onSetDisplayName?: (name: string) => void;
 }
 
 export function MainScreen({
@@ -79,6 +97,7 @@ export function MainScreen({
   connection,
   onUserActivity,
   onRetry,
+  onCancelSend,
   onSubmit,
   onSendDm,
   onVote,
@@ -91,14 +110,39 @@ export function MainScreen({
   onGetProfile,
   onGetPinnedHistory,
   onGetGuide,
+  draftStore,
+  onSetDisplayName,
 }: MainScreenProps): React.JSX.Element {
   const [tab, setTab] = useState<Tab>('feed');
+  const feedListRef = useRef<FlatList<FeedItem>>(null);
+  const feedScroll = useScrollChrome();
   const [sort, setSort] = useState<SortMode>('hot');
-  const [tag, setTag] = useState<string | null>(null);
+  // Multi-select tag filter (AND). Selected tags are kept in selection order and rendered first.
+  const [selectedTags, setSelectedTags] = useState<string[]>([]);
+  const toggleTag = (t: string): void =>
+    setSelectedTags(prev => (prev.includes(t) ? prev.filter(x => x !== t) : [...prev, t]));
   const [searchQuery, setSearchQuery] = useState('');
   const [searchActive, setSearchActive] = useState(false);
   const [composerOpen, setComposerOpen] = useState(false);
+  const [resumeDraft, setResumeDraft] = useState<Draft | undefined>(undefined);
+  const [draftsOpen, setDraftsOpen] = useState(false);
+  const [draftList, setDraftList] = useState<Draft[]>([]);
   const [replyTarget, setReplyTarget] = useState<CommentNode | null>(null);
+
+  const openDrafts = async (): Promise<void> => {
+    if (!draftStore) return;
+    setDraftList(await draftStore.all());
+    setDraftsOpen(true);
+  };
+  const startNewPost = (): void => {
+    setResumeDraft(undefined);
+    setComposerOpen(true);
+  };
+  const resume = (d: Draft): void => {
+    setDraftsOpen(false);
+    setResumeDraft(d);
+    setComposerOpen(true);
+  };
 
   // Feed: open post for thread view
   const [openPost, setOpenPost] = useState<FeedItem | null>(null);
@@ -111,12 +155,35 @@ export function MainScreen({
 
   // Channels: open channel or show create form
   const [openChannelId, setOpenChannelId] = useState<string | null>(null);
+  const [channelDetailOpen, setChannelDetailOpen] = useState(false);
   const [showCreateChannel, setShowCreateChannel] = useState(false);
 
-  const tags = feedTags(feed.items);
+  // Tag chips: selected tags first (in selection order), then the rest by frequency.
+  const allTags = feedTags(feed.items);
+  const orderedTags = [
+    ...selectedTags
+      .map(t => allTags.find(tc => tc.tag === t) ?? {tag: t, count: 0})
+      .filter(Boolean),
+    ...allTags.filter(tc => !selectedTags.includes(tc.tag)),
+  ];
   const searched = searchActive ? searchFeed(feed.items, searchQuery) : feed.items;
-  const arranged = arrangeFeed(searched, {tag, sort});
-  const openConversation = inbox.find(c => c.peer === openPeer) ?? null;
+  const arranged = arrangeFeed(searched, {tags: selectedTags, sort});
+  // Existing conversation, or a synthetic empty one when starting a brand-new DM from a profile.
+  const openConversation =
+    openPeer != null
+      ? inbox.find(c => c.peer === openPeer) ?? {
+          peer: openPeer,
+          peerNpub: npubFor(openPeer),
+          messages: [],
+          lastAt: 0,
+          preview: '',
+        }
+      : null;
+  const openDM = (pubkey: string): void => {
+    setOpenProfile(null);
+    setTab('messages');
+    setOpenPeer(pubkey);
+  };
   const openChannel = channels.find(c => c.id === openChannelId) ?? null;
   const channelMsgs = openChannelId ? onGetChannelMessages(openChannelId) : [];
   const threadNodes: CommentNode[] = openPost ? onGetThread(openPost.id) : [];
@@ -135,7 +202,7 @@ export function MainScreen({
       </View>
       <View style={styles.tabs}>
         <TabButton label="Feed" active={tab === 'feed'} onPress={() => { setTab('feed'); setOpenPost(null); }} />
-        <TabButton label="Channels" active={tab === 'channels'} onPress={() => { setTab('channels'); setOpenChannelId(null); setShowCreateChannel(false); }} />
+        <TabButton label="Channels" active={tab === 'channels'} onPress={() => { setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); }} />
         <TabButton label="Messages" active={tab === 'messages'} onPress={() => { setTab('messages'); setOpenPeer(null); }} />
         <TabButton label="Profile" active={tab === 'profile'} onPress={() => setTab('profile')} />
         <TabButton label="Log" active={tab === 'log'} onPress={() => setTab('log')} />
@@ -144,9 +211,45 @@ export function MainScreen({
       {/* ── Composer modal ── */}
       <ComposerScreen
         visible={composerOpen}
-        onClose={() => setComposerOpen(false)}
+        onClose={() => { setComposerOpen(false); setResumeDraft(undefined); }}
         onSubmit={onSubmit}
+        draftStore={draftStore}
+        initialDraft={resumeDraft}
       />
+
+      {/* ── Drafts list modal ── */}
+      <Modal visible={draftsOpen} animationType="slide" transparent onRequestClose={() => setDraftsOpen(false)}>
+        <Pressable style={styles.draftsOverlay} onPress={() => setDraftsOpen(false)}>
+          <Pressable style={styles.draftsSheet}>
+            <Text style={styles.draftsTitle}>Drafts</Text>
+            {draftList.length === 0 ? (
+              <Text style={styles.draftsEmpty}>No saved drafts.</Text>
+            ) : (
+              <ScrollView style={styles.draftsScroll}>
+                {draftList.map(d => (
+                  <Pressable key={d.id} style={styles.draftRow} onPress={() => resume(d)}>
+                    <Text style={styles.draftRowTitle} numberOfLines={1}>
+                      {d.title?.trim() || d.content.trim() || '(empty draft)'}
+                    </Text>
+                    <Text style={styles.draftRowMeta}>{new Date(d.savedAt).toLocaleString()}</Text>
+                    <Pressable
+                      hitSlop={8}
+                      onPress={() => {
+                        void draftStore?.delete(d.id);
+                        setDraftList(list => list.filter(x => x.id !== d.id));
+                      }}>
+                      <Text style={styles.draftDelete}>Delete</Text>
+                    </Pressable>
+                  </Pressable>
+                ))}
+              </ScrollView>
+            )}
+            <Pressable style={styles.draftsClose} onPress={() => setDraftsOpen(false)}>
+              <Text style={styles.draftsCloseText}>Close</Text>
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
 
       {/* ── Feed tab ── */}
       {tab === 'feed' && !openPost && (
@@ -172,16 +275,23 @@ export function MainScreen({
                 <Text style={styles.searchCancelText}>Cancel</Text>
               </Pressable>
             </View>
-          ) : (
+          ) : feedScroll.chromeVisible ? (
             <View style={styles.feedActionBar}>
-              <Pressable style={styles.writeBtn} onPress={() => setComposerOpen(true)}>
+              <Pressable style={styles.writeBtn} onPress={startNewPost}>
                 <Text style={styles.writeBtnText}>✏️  Write a post…</Text>
               </Pressable>
+              {draftStore && (
+                <Pressable style={styles.draftsBtn} onPress={() => { void openDrafts(); }}>
+                  <Text style={styles.draftsBtnIcon}>❑</Text>
+                  <Text style={styles.draftsBtnText}>Drafts</Text>
+                </Pressable>
+              )}
               <Pressable style={styles.searchBtn} onPress={() => setSearchActive(true)}>
                 <Text style={styles.searchBtnText}>🔍</Text>
               </Pressable>
             </View>
-          )}
+          ) : null}
+          {(searchActive || feedScroll.chromeVisible) && (
           <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.filterRow} contentContainerStyle={styles.filterContent}>
             <Pressable style={[styles.sortChip, sort === 'hot' && styles.sortChipActive]} onPress={() => setSort('hot')}>
               <Text style={[styles.sortChipText, sort === 'hot' && styles.sortChipTextActive]}>Rising</Text>
@@ -190,25 +300,39 @@ export function MainScreen({
               <Text style={[styles.sortChipText, sort === 'new' && styles.sortChipTextActive]}>New</Text>
             </Pressable>
             <View style={styles.filterSep} />
-            <Pressable style={[styles.tagChip, tag === null && styles.tagChipActive]} onPress={() => setTag(null)}>
-              <Text style={[styles.tagChipText, tag === null && styles.tagChipTextActive]}>All</Text>
+            <Pressable style={[styles.tagChip, selectedTags.length === 0 && styles.tagChipActive]} onPress={() => setSelectedTags([])}>
+              <Text style={[styles.tagChipText, selectedTags.length === 0 && styles.tagChipTextActive]}>All</Text>
             </Pressable>
-            {tags.map(({tag: t, count}) => (
-              <Pressable key={t} style={[styles.tagChip, tag === t && styles.tagChipActive]} onPress={() => setTag(t)}>
-                <Text style={[styles.tagChipText, tag === t && styles.tagChipTextActive]}>#{t} {count}</Text>
-              </Pressable>
-            ))}
+            {orderedTags.map(({tag: t, count}) => {
+              const active = selectedTags.includes(t);
+              return (
+                <Pressable key={t} style={[styles.tagChip, active && styles.tagChipActive]} onPress={() => toggleTag(t)}>
+                  <Text style={[styles.tagChipText, active && styles.tagChipTextActive]}>
+                    {active ? '✓ ' : ''}#{t} {count}
+                  </Text>
+                </Pressable>
+              );
+            })}
           </ScrollView>
+          )}
           <FeedList
+            ref={feedListRef}
             items={arranged}
             sendStatus={sendStatus}
+            onScroll={feedScroll.onScroll}
             onVote={onVote}
             onItemPress={setOpenPost}
             onRetry={onRetry}
+            onCancel={onCancelSend}
             onAuthorPress={onGetProfile ? pubkey => {
               const p = onGetProfile(pubkey);
               setOpenProfile(p);
             } : undefined}
+          />
+          <JumpButton
+            visible={feedScroll.showJump}
+            direction="up"
+            onPress={() => feedListRef.current?.scrollToOffset({offset: 0, animated: true})}
           />
         </View>
       )}
@@ -297,7 +421,7 @@ export function MainScreen({
           <ChannelList
             channels={channels}
             currentUserPubkey={currentUserPubkey}
-            onOpen={setOpenChannelId}
+            onOpen={id => { setChannelDetailOpen(false); setOpenChannelId(id); }}
           />
         </View>
       )}
@@ -314,7 +438,7 @@ export function MainScreen({
           />
         </View>
       )}
-      {tab === 'channels' && openChannelId && openChannel && (
+      {tab === 'channels' && openChannelId && openChannel && !channelDetailOpen && (
         <View style={styles.flex}>
           <Pressable style={styles.backBtn} onPress={() => setOpenChannelId(null)}>
             <Text style={styles.backText}>← Channels</Text>
@@ -324,6 +448,24 @@ export function MainScreen({
             messages={channelMsgs}
             isOwner={openChannel.owner === currentUserPubkey}
             onBroadcast={text => onPostToChannel(openChannelId, text)}
+            onOpenDetail={() => setChannelDetailOpen(true)}
+            sendStatus={sendStatus}
+            onRetry={onRetry}
+            onCancel={onCancelSend}
+          />
+        </View>
+      )}
+      {tab === 'channels' && openChannelId && openChannel && channelDetailOpen && (
+        <View style={styles.flex}>
+          <Pressable style={styles.backBtn} onPress={() => setChannelDetailOpen(false)}>
+            <Text style={styles.backText}>← {openChannel.name}</Text>
+          </Pressable>
+          <ChannelDetail
+            channel={openChannel}
+            onOpenOwner={onGetProfile ? pubkey => {
+              setChannelDetailOpen(false);
+              setOpenProfile(onGetProfile(pubkey));
+            } : undefined}
           />
         </View>
       )}
@@ -349,6 +491,9 @@ export function MainScreen({
           </Pressable>
           <ProfileScreen
             profile={openProfile}
+            editable={openProfile.pubkey === currentUserPubkey}
+            onSaveName={openProfile.pubkey === currentUserPubkey ? onSetDisplayName : undefined}
+            onOpenDM={openProfile.pubkey !== currentUserPubkey ? openDM : undefined}
             onOpenChannel={id => {
               setOpenProfile(null);
               setTab('channels');
@@ -368,6 +513,8 @@ export function MainScreen({
         currentUserPubkey && onGetProfile ? (
           <ProfileScreen
             profile={onGetProfile(currentUserPubkey)}
+            editable
+            onSaveName={onSetDisplayName}
             onOpenChannel={id => {
               setTab('channels');
               setOpenChannelId(id);
@@ -430,15 +577,11 @@ function BodyWithLinks({content}: {content: string}): React.JSX.Element {
   const parts = splitContent(content);
   const hasLinks = parts.some(p => p.type === 'link');
 
+  const textBody = parts.filter(p => p.type === 'text').map(p => (p.type === 'text' ? p.value : '')).join('');
+
   return (
     <View>
-      <Text style={styles.postBodyContent}>
-        {parts.map((p, i) =>
-          p.type === 'text' ? (
-            p.value
-          ) : null
-        ).filter(Boolean).join('')}
-      </Text>
+      <RichText style={styles.postBodyContent} content={textBody} />
       {hasLinks && (
         <View style={styles.linkBubbleRow}>
           {parts.filter(p => p.type === 'link').map((p, i) =>
@@ -593,6 +736,19 @@ const styles = StyleSheet.create({
     borderColor: colors.borderLight,
   },
   searchBtnText: {fontSize: typeScale.body},
+  draftsBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    paddingHorizontal: space.md,
+    paddingVertical: space.sm,
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+  },
+  draftsBtnIcon: {fontSize: typeScale.body, color: colors.textSecondary, marginTop: -1},
+  draftsBtnText: {fontSize: typeScale.label, color: colors.textSecondary, fontWeight: weight.semibold},
   searchBar: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -658,8 +814,8 @@ const styles = StyleSheet.create({
   },
 
   // Filter row (sort + tags merged)
-  filterRow: {maxHeight: 44, borderBottomWidth: 1, borderBottomColor: colors.border},
-  filterContent: {paddingHorizontal: space.md, paddingVertical: space.sm, gap: space.xs, alignItems: 'center'},
+  filterRow: {flexGrow: 0, flexShrink: 0, borderBottomWidth: 1, borderBottomColor: colors.border},
+  filterContent: {paddingHorizontal: space.md, paddingVertical: space.md, gap: space.xs, alignItems: 'center'},
   sortChip: {
     paddingVertical: 5,
     paddingHorizontal: space.md,
@@ -668,7 +824,7 @@ const styles = StyleSheet.create({
     marginRight: 4,
   },
   sortChipActive: {backgroundColor: colors.accent},
-  sortChipText: {color: colors.textSecondary, fontSize: typeScale.label, fontWeight: weight.semibold},
+  sortChipText: {color: colors.textSecondary, fontSize: 13, fontWeight: weight.semibold},
   sortChipTextActive: {color: colors.onAccent},
   filterSep: {width: 1, height: 20, backgroundColor: colors.border, marginHorizontal: 4},
   tagChip: {
@@ -679,7 +835,7 @@ const styles = StyleSheet.create({
     marginRight: 4,
   },
   tagChipActive: {backgroundColor: colors.accent},
-  tagChipText: {color: colors.textSecondary, fontSize: typeScale.label},
+  tagChipText: {color: colors.textSecondary, fontSize: 13},
   tagChipTextActive: {color: colors.onAccent},
 
   // Channels
@@ -760,6 +916,19 @@ const styles = StyleSheet.create({
     paddingTop: space.sm,
     letterSpacing: 0.5,
   },
+
+  // Drafts sheet
+  draftsOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'flex-end'},
+  draftsSheet: {backgroundColor: colors.surface, borderTopLeftRadius: radius.lg, borderTopRightRadius: radius.lg, padding: space.lg, maxHeight: '70%'},
+  draftsTitle: {fontSize: typeScale.subheading, fontWeight: weight.bold, color: colors.textPrimary, marginBottom: space.md},
+  draftsEmpty: {fontSize: typeScale.body, color: colors.textMuted, paddingVertical: space.lg, textAlign: 'center'},
+  draftsScroll: {flexGrow: 0},
+  draftRow: {paddingVertical: space.md, borderBottomWidth: 1, borderBottomColor: colors.border},
+  draftRowTitle: {fontSize: typeScale.body, color: colors.textPrimary, fontWeight: weight.semibold},
+  draftRowMeta: {fontSize: typeScale.caption, color: colors.textMuted, marginTop: 2},
+  draftDelete: {fontSize: typeScale.caption, color: colors.danger, marginTop: 4},
+  draftsClose: {marginTop: space.md, alignItems: 'center', paddingVertical: space.sm},
+  draftsCloseText: {fontSize: typeScale.body, color: colors.accent, fontWeight: weight.semibold},
 
   // Link bubbles
   linkBubbleRow: {flexDirection: 'row', flexWrap: 'wrap', gap: space.xs, marginTop: space.sm},

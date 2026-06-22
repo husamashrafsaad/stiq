@@ -8,7 +8,8 @@ import type {Event} from 'nostr-tools/pure';
 import type {EventStore} from '../nostr/store';
 import {buildModeratedFeed} from '../moderation/filter';
 import {postTags} from './tags';
-import {scoreForPost} from './voting';
+import {scoreForPost, myVote as myVoteFor, reactionTarget, type VoteDirection} from './voting';
+import {LABEL_NAMESPACE, isPostLabel, type PostLabel} from './labels';
 import {postIdentifier} from './identifier';
 import {Kind} from '../nostr/events';
 
@@ -22,11 +23,15 @@ export interface FeedItem {
   identifier: string;
   /** Article title (NIP-23 `title` tag). Undefined for plain kind-1 posts. */
   title?: string;
+  /** Post type label (insight/question/discussion/personal/fun), from the NIP-32 `l` tag. */
+  label?: PostLabel;
   content: string;
   tags: string[];
   createdAt: number;
   /** Aggregated vote score (Step 13). 0 when built without a store. */
   score: number;
+  /** The viewer's current vote on this post, if any. Drives the highlighted arrow + retraction. */
+  myVote?: VoteDirection | null;
   /** Number of threaded replies (kind 1111). Omitted when not computed. */
   commentCount?: number;
   /** First embedded image URL extracted from content or `imeta` tags. */
@@ -57,11 +62,23 @@ function extractImageUrl(event: Event): string | undefined {
 }
 
 function extractTitle(event: Event): string | undefined {
-  const titleTag = event.tags.find(t => t[0] === 'title' && t[1]);
+  // NIP-14 `subject` (kind-1 titled posts) or NIP-23 `title` (kind 30023 articles).
+  const titleTag = event.tags.find(t => (t[0] === 'subject' || t[0] === 'title') && t[1]);
   return titleTag?.[1];
 }
 
-export function toFeedItem(event: Event, score = 0, commentCount?: number): FeedItem {
+function extractLabel(event: Event): PostLabel | undefined {
+  const tag = event.tags.find(t => t[0] === 'l' && t[2] === LABEL_NAMESPACE && t[1]);
+  const value = tag?.[1];
+  return value && isPostLabel(value) ? value : undefined;
+}
+
+export function toFeedItem(
+  event: Event,
+  score = 0,
+  commentCount?: number,
+  myVote?: VoteDirection | null,
+): FeedItem {
   return {
     id: event.id,
     authorPubkey: event.pubkey,
@@ -69,18 +86,33 @@ export function toFeedItem(event: Event, score = 0, commentCount?: number): Feed
     kind: event.kind,
     identifier: postIdentifier(event),
     title: extractTitle(event),
+    label: extractLabel(event),
     content: event.content,
     tags: postTags(event),
     createdAt: event.created_at,
     score,
     commentCount,
+    myVote,
     imageUrl: extractImageUrl(event),
   };
 }
 
 /** Build the renderable feed (main list + moderation log) from the cache, with vote scores. */
-export function buildFeed(store: EventStore, npubs?: readonly string[]): Feed {
+export function buildFeed(store: EventStore, npubs?: readonly string[], viewerPubkey?: string): Feed {
   const {visible, moderationLog} = buildModeratedFeed(store, npubs);
+
+  // One pass over all reactions, bucketed by target post, so we can derive the
+  // viewer's own vote per post without re-querying the store for every card.
+  const reactionsByPost = new Map<string, Event[]>();
+  if (viewerPubkey) {
+    for (const r of store.query({kinds: [Kind.Reaction]})) {
+      const target = reactionTarget(r);
+      if (!target) continue;
+      const bucket = reactionsByPost.get(target);
+      if (bucket) bucket.push(r);
+      else reactionsByPost.set(target, [r]);
+    }
+  }
 
   // One pass over all kind-1111 events to build a post→commentCount map
   const allComments = store.query({kinds: [Kind.Comment]});
@@ -94,7 +126,12 @@ export function buildFeed(store: EventStore, npubs?: readonly string[]): Feed {
 
   return {
     items: visible.map(post =>
-      toFeedItem(post, scoreForPost(store, post.id).score, countMap.get(post.id)),
+      toFeedItem(
+        post,
+        scoreForPost(store, post.id).score,
+        countMap.get(post.id),
+        viewerPubkey ? myVoteFor(reactionsByPost.get(post.id) ?? [], viewerPubkey) : undefined,
+      ),
     ),
     log: moderationLog.map(entry => ({
       item: toFeedItem(entry.post),

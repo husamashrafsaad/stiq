@@ -44,6 +44,7 @@ import {
   clearCachedBridges,
 } from './src/tor/bridgeCache';
 import {workManager} from './src/background/syncTask';
+import type {Draft, DraftStoreApi} from './src/feed/drafts';
 
 function tryCreateSecureStorage(): SecureStorage | null {
   try {
@@ -82,6 +83,13 @@ function App(): React.JSX.Element {
   const [snapshot, setSnapshot] = useState<AppSnapshot>(INITIAL);
   const [incomingResponseCode, setIncomingResponseCode] = useState<string | null>(null);
   const runtimeRef = useRef<AppRuntime | null>(null);
+  // Lazy draft store: delegates to the runtime's DraftStore once it exists. Stable identity so
+  // the composer's autosave effect doesn't churn.
+  const draftStoreRef = useRef<DraftStoreApi>({
+    all: () => runtimeRef.current?.drafts.all() ?? Promise.resolve([] as Draft[]),
+    save: (d: Draft) => runtimeRef.current?.drafts.save(d) ?? Promise.resolve(),
+    delete: (id: string) => runtimeRef.current?.drafts.delete(id) ?? Promise.resolve(),
+  });
   // Bridges fetched at runtime from the moat API; empty = use bundled bridges.
   const freshBridgesRef = useRef<string[]>([]);
 
@@ -457,13 +465,15 @@ function App(): React.JSX.Element {
           relay = new RelayClient(socket, store, {
             plan: createFeedAndDmPlan({store, getMyPubkey: () => runtime.getPubkey()}),
           });
-          relay.onEvent(() => {
+          relay.onEvent(ev => {
             receivedData = true;
             relayFailureStreak = 0;
             if (dataWatchdog !== undefined) {
               clearTimeout(dataWatchdog);
               dataWatchdog = undefined;
             }
+            // If this is one of our own optimistic writes echoed back, it's now fully delivered.
+            runtime.markEchoed(ev.id);
             runtime.notifyStoreChanged();
           });
           // Retry the enrollment bind AND any posts that failed to send while offline, so a
@@ -552,8 +562,8 @@ function App(): React.JSX.Element {
       onSubmitPin={async pin =>
         (await runtimeRef.current?.submitPin(pin)) ?? 'rejected'
       }
-      onSubmit={(content, tags, title) => {
-        void runtimeRef.current?.post(content, tags, title);
+      onSubmit={(content, tags, title, label) => {
+        void runtimeRef.current?.post(content, tags, title, label);
       }}
       onSendDm={(peer, text) => {
         void runtimeRef.current?.sendDM(peer, text);
@@ -574,6 +584,9 @@ function App(): React.JSX.Element {
       onRetry={eventId => {
         void runtimeRef.current?.retry(eventId);
       }}
+      onCancelSend={eventId => {
+        void runtimeRef.current?.cancelSend(eventId);
+      }}
       onComment={(content, rootId, rootPubkey, rootKind, parentId, parentPubkey, parentKind) => {
         void runtimeRef.current?.comment(
           content,
@@ -591,6 +604,8 @@ function App(): React.JSX.Element {
         runtimeRef.current?.getPinnedHistory(postId, postAuthor) ?? {latest: null, history: []}
       }
       onGetGuide={() => runtimeRef.current?.getGuide() ?? null}
+      draftStore={draftStoreRef.current}
+      onSetDisplayName={name => { void runtimeRef.current?.setMyDisplayName(name); }}
     />
   );
 }

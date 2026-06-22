@@ -17,7 +17,14 @@ export interface Draft {
 
 const STORAGE_KEY = 'stiq:drafts';
 
-export class DraftStore {
+/** Structural draft API so callers (and the lazy App.tsx wrapper) don't depend on the class. */
+export interface DraftStoreApi {
+  all(): Promise<Draft[]>;
+  save(draft: Draft): Promise<void>;
+  delete(id: string): Promise<void>;
+}
+
+export class DraftStore implements DraftStoreApi {
   constructor(private readonly storage: SecureStorage | null) {}
 
   async all(): Promise<Draft[]> {
