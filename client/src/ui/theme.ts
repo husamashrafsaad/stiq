@@ -1,34 +1,33 @@
 /**
- * Design tokens (the "Telegram-like, fun" language from the reference screenshots).
+ * Design tokens — the visual language of the app.
  *
- * The app has no UI library and historically hardcoded colors per StyleSheet. New and
- * touched screens pull from here so the palette, spacing, radii and type scale stay
- * consistent. Migrate hardcoded values opportunistically — this is not a big-bang refactor.
+ * Two palettes: dark (default) and light. All screens reference `colors` via the
+ * `useTheme()` hook so a single preference toggle re-skins everything.
+ *
+ * Screens that still hardcode colours should migrate opportunistically.
  */
+import React, {createContext, useContext, useState, type ReactNode} from 'react';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 
-export const colors = {
-  /** App background. */
-  bg: '#0b0b0b',
-  /** Card / raised surface. */
-  surface: '#161616',
-  /** Input / inset surface. */
-  surfaceAlt: '#111111',
-  /** Slightly lifted surface (pressed pills, headers). */
-  surfaceHover: '#1d1d1d',
+// ── Palettes ─────────────────────────────────────────────────────────────────
 
-  border: '#222222',
-  borderLight: '#2a2a2a',
+export const darkColors = {
+  bg: '#111111',
+  surface: '#1c1c1e',
+  surfaceAlt: '#161618',
+  surfaceHover: '#242426',
 
-  /** Primary accent — buttons, active tabs, Send (the blue from the mockups). */
+  border: '#2c2c2e',
+  borderLight: '#3a3a3c',
+
   accent: '#3b82f6',
   accentPressed: '#2b5fac',
   onAccent: '#ffffff',
 
-  textPrimary: '#f2f2f2',
-  textSecondary: '#8a8a8a',
-  textMuted: '#6a6a6a',
+  textPrimary: '#f5f5f7',
+  textSecondary: '#98989e',
+  textMuted: '#6c6c70',
 
-  /** Tag chips. */
   link: '#9ecbff',
   tagBg: '#1f2b3a',
 
@@ -39,6 +38,42 @@ export const colors = {
   danger: '#d4504e',
   dangerBg: '#3a1f1f',
 } as const;
+
+export const lightColors = {
+  bg: '#f2f2f7',
+  surface: '#ffffff',
+  surfaceAlt: '#e5e5ea',
+  surfaceHover: '#d1d1d6',
+
+  border: '#c6c6c8',
+  borderLight: '#d1d1d6',
+
+  accent: '#2563eb',
+  accentPressed: '#1d4ed8',
+  onAccent: '#ffffff',
+
+  textPrimary: '#1c1c1e',
+  textSecondary: '#636366',
+  textMuted: '#8e8e93',
+
+  link: '#2563eb',
+  tagBg: '#dbeafe',
+
+  success: '#16a34a',
+  successBg: '#dcfce7',
+  warning: '#b45309',
+  warningBg: '#fef3c7',
+  danger: '#dc2626',
+  dangerBg: '#fee2e2',
+} as const;
+
+// Structural union so both palettes satisfy it (required because `as const` creates distinct literal types)
+export type Palette = Record<keyof typeof darkColors, string>;
+
+// Default export — dark palette (backwards-compatible; screens using `colors` directly still work)
+export const colors: Palette = darkColors;
+
+// ── Spacing / radii / type scale ─────────────────────────────────────────────
 
 export const space = {
   xs: 4,
@@ -75,3 +110,50 @@ export const weight = {
 
 export const theme = {colors, space, radius, type, weight} as const;
 export type Theme = typeof theme;
+
+// ── Theme context ─────────────────────────────────────────────────────────────
+
+export type ColorMode = 'dark' | 'light';
+
+const STORAGE_KEY = 'stiq_color_mode';
+
+interface ThemeContextValue {
+  colorMode: ColorMode;
+  colors: Palette;
+  setColorMode: (mode: ColorMode) => void;
+}
+
+const ThemeContext = createContext<ThemeContextValue>({
+  colorMode: 'dark',
+  colors: darkColors,
+  setColorMode: () => {},
+});
+
+export function ThemeProvider({children}: {children: ReactNode}): React.JSX.Element {
+  const [colorMode, setColorModeState] = useState<ColorMode>('dark');
+
+  const setColorMode = (mode: ColorMode): void => {
+    setColorModeState(mode);
+    void AsyncStorage.setItem(STORAGE_KEY, mode);
+  };
+
+  // Load persisted preference on first render
+  React.useEffect(() => {
+    void AsyncStorage.getItem(STORAGE_KEY).then(stored => {
+      if (stored === 'light' || stored === 'dark') setColorModeState(stored);
+    });
+  }, []);
+
+  const value: ThemeContextValue = {
+    colorMode,
+    colors: colorMode === 'light' ? lightColors : darkColors,
+    setColorMode,
+  };
+
+  return React.createElement(ThemeContext.Provider, {value}, children);
+}
+
+/** Access the current theme palette and color mode toggle. */
+export function useTheme(): ThemeContextValue {
+  return useContext(ThemeContext);
+}

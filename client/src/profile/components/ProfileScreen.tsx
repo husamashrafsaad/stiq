@@ -1,9 +1,19 @@
 /**
- * ProfileScreen (PLAN.md §3.8 / Step 19). Reached by tapping a post author.
- * Channels listed on top (only discoverable this way), posts below.
+ * ProfileScreen — redesigned with avatar, copyable npub chip, card posts,
+ * pill channel badges, and a full-width blue Message button.
  */
 import React, {useState} from 'react';
-import {FlatList, Pressable, SafeAreaView, StyleSheet, Text, TextInput, View} from 'react-native';
+import {
+  Clipboard,
+  FlatList,
+  Pressable,
+  SafeAreaView,
+  StyleSheet,
+  Text,
+  TextInput,
+  ToastAndroid,
+  View,
+} from 'react-native';
 import type {Profile} from '../profile';
 import type {FeedItem} from '../../feed/feed';
 import {MAX_DISPLAY_NAME} from '../displayName';
@@ -13,22 +23,46 @@ export interface ProfileScreenProps {
   profile: Profile;
   onOpenChannel: (channelId: string) => void;
   onOpenPost?: (item: FeedItem) => void;
-  /** Shown on OTHER users' profiles — start a direct message. */
   onOpenDM?: (pubkey: string) => void;
-  /** When true this is the viewer's own profile: the name becomes editable. */
   editable?: boolean;
-  /** Persist a new display name (own profile only). */
   onSaveName?: (name: string) => void;
 }
 
+function initials(name: string | undefined | null): string {
+  const n = name?.trim();
+  if (!n) return '?';
+  const words = n.split(/\s+/);
+  if (words.length === 1) return n.slice(0, 2).toUpperCase();
+  return ((words[0]?.[0] ?? '') + (words[words.length - 1]?.[0] ?? '')).toUpperCase();
+}
+
+function accentColorFor(pubkey: string): string {
+  // Deterministic hue from pubkey
+  const hue = parseInt(pubkey.slice(0, 6), 16) % 360;
+  return `hsl(${hue}, 50%, 40%)`;
+}
+
 function shortNpub(npub: string): string {
-  return npub.length > 24 ? `${npub.slice(0, 20)}…` : npub;
+  return npub.length > 24 ? `${npub.slice(0, 10)}…${npub.slice(-8)}` : npub;
+}
+
+function NpubChip({npub}: {npub: string}): React.JSX.Element {
+  const copyNpub = (): void => {
+    Clipboard.setString(npub);
+    ToastAndroid.showWithGravity('Copied!', ToastAndroid.SHORT, ToastAndroid.BOTTOM);
+  };
+  return (
+    <Pressable style={s.npubChip} onPress={copyNpub} hitSlop={4}>
+      <Text style={s.npubChipText}>{shortNpub(npub)}</Text>
+      <Text style={s.npubCopyIcon}> ⎘</Text>
+    </Pressable>
+  );
 }
 
 type ListItem =
-  | {_type: 'header-channels'}
-  | {_type: 'channel'; id: string; name: string; about?: string}
-  | {_type: 'header-posts'}
+  | {_type: 'avatar-header'}
+  | {_type: 'channel-section'}
+  | {_type: 'post-section'}
   | {_type: 'post'; item: FeedItem};
 
 export function ProfileScreen({
@@ -41,6 +75,7 @@ export function ProfileScreen({
 }: ProfileScreenProps): React.JSX.Element {
   const [editing, setEditing] = useState(false);
   const [nameDraft, setNameDraft] = useState(profile.name ?? '');
+  const avatarBg = accentColorFor(profile.pubkey);
 
   const saveName = (): void => {
     onSaveName?.(nameDraft.trim());
@@ -48,80 +83,119 @@ export function ProfileScreen({
   };
 
   const data: ListItem[] = [
-    {_type: 'header-channels'},
-    ...profile.channels.map(c => ({_type: 'channel' as const, id: c.id, name: c.name, about: c.about})),
-    {_type: 'header-posts'},
+    {_type: 'avatar-header'},
+    ...(profile.channels.length > 0 ? [{_type: 'channel-section' as const}] : []),
+    {_type: 'post-section'},
     ...profile.posts.map(p => ({_type: 'post' as const, item: p})),
   ];
 
   return (
     <SafeAreaView style={s.root}>
-      <View style={s.header}>
-        {editing ? (
-          <View style={s.editRow}>
-            <TextInput
-              style={s.nameInput}
-              value={nameDraft}
-              onChangeText={setNameDraft}
-              placeholder="Your display name"
-              placeholderTextColor={colors.textMuted}
-              maxLength={MAX_DISPLAY_NAME}
-              autoFocus
-              returnKeyType="done"
-              onSubmitEditing={saveName}
-            />
-            <Pressable style={s.nameSaveBtn} onPress={saveName}>
-              <Text style={s.nameSaveText}>Save</Text>
-            </Pressable>
-          </View>
-        ) : (
-          <View style={s.nameRow}>
-            <Text style={s.name}>{profile.name?.trim() || 'Anonymous member'}</Text>
-            {editable && onSaveName && (
-              <Pressable hitSlop={8} onPress={() => { setNameDraft(profile.name ?? ''); setEditing(true); }}>
-                <Text style={s.editName}>{profile.name?.trim() ? 'Edit' : 'Set name'}</Text>
-              </Pressable>
-            )}
-          </View>
-        )}
-        <Text style={s.npub} numberOfLines={1} selectable>{shortNpub(profile.npub)}</Text>
-        {profile.about ? <Text style={s.about}>{profile.about}</Text> : null}
-        {!editable && onOpenDM && (
-          <Pressable style={s.dmBtn} onPress={() => onOpenDM(profile.pubkey)}>
-            <Text style={s.dmBtnText}>✉  Message</Text>
-          </Pressable>
-        )}
-      </View>
       <FlatList
         data={data}
         keyExtractor={(item, i) => {
-          if (item._type === 'header-channels' || item._type === 'header-posts') return item._type;
-          if (item._type === 'channel') return `ch-${item.id}`;
+          if (item._type === 'avatar-header') return 'avatar-header';
+          if (item._type === 'channel-section') return 'channel-section';
+          if (item._type === 'post-section') return 'post-section';
           return `post-${item.item.id}-${i}`;
         }}
         renderItem={({item}) => {
-          if (item._type === 'header-channels') {
-            return <Text style={s.sectionTitle}>CHANNELS</Text>;
-          }
-          if (item._type === 'channel') {
+          if (item._type === 'avatar-header') {
             return (
-              <Pressable style={s.row} onPress={() => onOpenChannel(item.id)}>
-                <Text style={s.channelName}>{item.name}</Text>
-                {item.about ? <Text style={s.rowSub}>{item.about}</Text> : null}
-              </Pressable>
+              <View style={s.headerCard}>
+                {/* Avatar */}
+                <View style={[s.avatar, {backgroundColor: avatarBg}]}>
+                  <Text style={s.avatarText}>{initials(profile.name)}</Text>
+                </View>
+
+                {/* Name row */}
+                {editing ? (
+                  <View style={s.editRow}>
+                    <TextInput
+                      style={s.nameInput}
+                      value={nameDraft}
+                      onChangeText={setNameDraft}
+                      placeholder="Your display name"
+                      placeholderTextColor={colors.textMuted}
+                      maxLength={MAX_DISPLAY_NAME}
+                      autoFocus
+                      returnKeyType="done"
+                      onSubmitEditing={saveName}
+                    />
+                    <Pressable style={s.nameSaveBtn} onPress={saveName}>
+                      <Text style={s.nameSaveText}>Save</Text>
+                    </Pressable>
+                  </View>
+                ) : (
+                  <View style={s.nameRow}>
+                    <Text style={s.name}>{profile.name?.trim() || 'Anonymous member'}</Text>
+                    {editable && onSaveName && (
+                      <Pressable hitSlop={8} onPress={() => { setNameDraft(profile.name ?? ''); setEditing(true); }}>
+                        <Text style={s.editNameBtn}>{profile.name?.trim() ? 'Edit' : 'Set name'}</Text>
+                      </Pressable>
+                    )}
+                  </View>
+                )}
+
+                {/* npub copy chip */}
+                <NpubChip npub={profile.npub} />
+
+                {/* Bio */}
+                {profile.about ? <Text style={s.about}>{profile.about}</Text> : null}
+
+                {/* Message button — only on others' profiles */}
+                {!editable && onOpenDM && (
+                  <Pressable style={s.dmBtn} onPress={() => onOpenDM(profile.pubkey)}>
+                    <Text style={s.dmBtnText}>✉  Message</Text>
+                  </Pressable>
+                )}
+              </View>
             );
           }
-          if (item._type === 'header-posts') {
+
+          if (item._type === 'channel-section') {
+            return (
+              <View>
+                <Text style={s.sectionTitle}>CHANNELS</Text>
+                <View style={s.channelPillRow}>
+                  {profile.channels.map(c => (
+                    <Pressable key={c.id} style={s.channelPill} onPress={() => onOpenChannel(c.id)}>
+                      <Text style={s.channelPillText}>#{c.name}</Text>
+                    </Pressable>
+                  ))}
+                </View>
+              </View>
+            );
+          }
+
+          if (item._type === 'post-section') {
             return <Text style={s.sectionTitle}>POSTS</Text>;
           }
-          // post
+
+          // post card
           return (
-            <Pressable style={s.row} onPress={onOpenPost ? () => onOpenPost(item.item) : undefined}>
-              {item.item.title ? <Text style={s.postTitle}>{item.item.title}</Text> : null}
-              <Text style={s.postContent} numberOfLines={2}>{item.item.content}</Text>
+            <Pressable
+              style={s.postCard}
+              onPress={onOpenPost ? () => onOpenPost(item.item) : undefined}
+              android_ripple={{color: '#ffffff0a'}}>
+              {item.item.title ? (
+                <Text style={s.postCardTitle}>{item.item.title}</Text>
+              ) : null}
+              <Text style={s.postCardContent} numberOfLines={3}>{item.item.content}</Text>
+              <Text style={s.postCardMeta}>
+                {new Date(item.item.createdAt * 1000).toLocaleDateString(undefined, {
+                  year: 'numeric', month: 'short', day: 'numeric',
+                })}
+                {item.item.score ? `  ·  ${item.item.score > 0 ? '+' : ''}${item.item.score}` : ''}
+              </Text>
             </Pressable>
           );
         }}
+        ListEmptyComponent={
+          <View style={s.empty}>
+            <Text style={s.emptyText}>No posts yet.</Text>
+          </View>
+        }
       />
     </SafeAreaView>
   );
@@ -129,33 +203,69 @@ export function ProfileScreen({
 
 const s = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
-  header: {padding: space.lg, borderBottomWidth: 1, borderBottomColor: colors.border},
-  nameRow: {flexDirection: 'row', alignItems: 'center', gap: space.md},
-  name: {color: colors.textPrimary, fontSize: typeScale.heading, fontWeight: weight.bold},
-  editName: {color: colors.accent, fontSize: typeScale.label, fontWeight: weight.semibold},
-  editRow: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
+
+  // Avatar + name card
+  headerCard: {
+    alignItems: 'center',
+    paddingVertical: space.xl,
+    paddingHorizontal: space.lg,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+    gap: space.sm,
+  },
+  avatar: {
+    width: 80,
+    height: 80,
+    borderRadius: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: space.sm,
+  },
+  avatarText: {fontSize: 32, fontWeight: weight.bold, color: '#fff'},
+  nameRow: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
+  name: {fontSize: typeScale.subheading, fontWeight: weight.bold, color: colors.textPrimary},
+  editNameBtn: {fontSize: typeScale.label, color: colors.accent, fontWeight: weight.semibold},
+  editRow: {flexDirection: 'row', alignItems: 'center', gap: space.sm, width: '100%'},
   nameInput: {
     flex: 1,
-    color: colors.textPrimary,
-    fontSize: typeScale.heading,
+    fontSize: typeScale.subheading,
     fontWeight: weight.bold,
+    color: colors.textPrimary,
     borderBottomWidth: 1,
     borderBottomColor: colors.accent,
     paddingVertical: 2,
+    textAlign: 'center',
   },
   nameSaveBtn: {backgroundColor: colors.accent, borderRadius: radius.sm, paddingHorizontal: space.md, paddingVertical: 6},
   nameSaveText: {color: colors.onAccent, fontSize: typeScale.label, fontWeight: weight.bold},
+
+  // npub chip
+  npubChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.surfaceAlt,
+    borderRadius: radius.pill,
+    paddingHorizontal: space.md,
+    paddingVertical: 5,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  npubChipText: {fontSize: typeScale.caption, color: colors.textMuted, fontFamily: 'monospace'},
+  npubCopyIcon: {fontSize: typeScale.caption, color: colors.accent},
+
+  about: {fontSize: typeScale.body, color: colors.textSecondary, textAlign: 'center', lineHeight: 22},
+
   dmBtn: {
-    marginTop: space.md,
-    alignSelf: 'flex-start',
+    marginTop: space.sm,
+    alignSelf: 'stretch',
     backgroundColor: colors.accent,
     borderRadius: radius.pill,
-    paddingHorizontal: space.lg,
-    paddingVertical: space.sm,
+    paddingVertical: 12,
+    alignItems: 'center',
   },
-  dmBtnText: {color: colors.onAccent, fontSize: typeScale.label, fontWeight: weight.bold},
-  npub: {color: colors.textMuted, fontSize: typeScale.caption, marginTop: 4},
-  about: {color: colors.textSecondary, fontSize: typeScale.body, marginTop: space.sm},
+  dmBtnText: {color: colors.onAccent, fontSize: typeScale.body, fontWeight: weight.bold},
+
+  // Section headers
   sectionTitle: {
     fontSize: typeScale.micro,
     color: colors.textMuted,
@@ -165,9 +275,34 @@ const s = StyleSheet.create({
     paddingTop: space.lg,
     paddingBottom: space.xs,
   },
-  row: {paddingHorizontal: space.md, paddingVertical: space.md, borderBottomWidth: 1, borderBottomColor: colors.border},
-  channelName: {color: colors.link, fontSize: typeScale.body, fontWeight: weight.semibold},
-  rowSub: {color: colors.textSecondary, fontSize: typeScale.caption, marginTop: 2},
-  postTitle: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.semibold, marginBottom: 2},
-  postContent: {color: colors.textSecondary, fontSize: typeScale.label, lineHeight: 18},
+
+  // Channel pills
+  channelPillRow: {flexDirection: 'row', flexWrap: 'wrap', paddingHorizontal: space.md, gap: space.xs, paddingBottom: space.sm},
+  channelPill: {
+    backgroundColor: colors.tagBg,
+    borderRadius: radius.pill,
+    paddingHorizontal: space.md,
+    paddingVertical: 6,
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+  },
+  channelPillText: {color: colors.link, fontSize: typeScale.label, fontWeight: weight.semibold},
+
+  // Post cards
+  postCard: {
+    marginHorizontal: space.md,
+    marginVertical: space.xs,
+    padding: space.md,
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    gap: 4,
+  },
+  postCardTitle: {fontSize: typeScale.label, fontWeight: weight.bold, color: colors.textPrimary},
+  postCardContent: {fontSize: typeScale.label, color: colors.textSecondary, lineHeight: 20},
+  postCardMeta: {fontSize: typeScale.micro, color: colors.textMuted, marginTop: 2},
+
+  empty: {flex: 1, alignItems: 'center', paddingTop: space.xl},
+  emptyText: {fontSize: typeScale.body, color: colors.textSecondary},
 });

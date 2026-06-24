@@ -1,8 +1,10 @@
 /**
- * Feed sorting + tag filtering (PLAN.md §2 / Step 15). All computed over the already-built
- * (cached) feed items — switching sort/tag reorders with no refetch.
+ * Feed sorting + tag filtering. All computed over the already-built (cached) feed items —
+ * switching sort/tag reorders with no refetch.
  *
- *   New = newest first; Top = highest score; Hot = score with recency decay.
+ *   Rising  = velocity-based: votes cast closer to now weigh more (exponential decay).
+ *   New     = newest first by creation time.
+ *   Top     = highest net score (used in search).
  */
 import type {FeedItem} from './feed';
 
@@ -16,12 +18,26 @@ export interface FeedView {
   sort: SortMode;
 }
 
-const HOT_GRAVITY = 1.8;
+/**
+ * Velocity-based "Rising" score.
+ *
+ * Each vote contributes exp(-λ · Δt) where Δt is seconds since the vote was cast.
+ * λ = 0.00005 gives a half-life of ~3.85 hours: a vote from 4 h ago has ~50% weight,
+ * one from 10 days ago has ~1.3% weight. A small logarithmic base keeps posts with
+ * many historical votes visible but below actively-rising ones.
+ *
+ *   λ = 0.00005  →  half-life ≈ 3.85 h
+ *   base = ln(1 + |score|) * 0.1
+ */
+const LAMBDA = 0.00005;
 
-/** Hacker-News-style hotness: score decayed by age. */
-function hotness(item: FeedItem, now: number): number {
-  const ageHours = Math.max(0, (now - item.createdAt) / 3600);
-  return item.score / Math.pow(ageHours + 2, HOT_GRAVITY);
+function risingScore(item: FeedItem, now: number): number {
+  const timestamps = item.voteTimestamps ?? [];
+  const decayedSum = timestamps.reduce((sum, ts) => {
+    return sum + Math.exp(-LAMBDA * Math.max(0, now - ts));
+  }, 0);
+  const base = Math.log(1 + Math.abs(item.score)) * 0.1;
+  return decayedSum + base;
 }
 
 export function sortFeed(
@@ -38,7 +54,7 @@ export function sortFeed(
       sorted.sort((a, b) => b.score - a.score || b.createdAt - a.createdAt);
       break;
     case 'hot':
-      sorted.sort((a, b) => hotness(b, now) - hotness(a, now));
+      sorted.sort((a, b) => risingScore(b, now) - risingScore(a, now));
       break;
   }
   return sorted;

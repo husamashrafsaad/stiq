@@ -36,6 +36,8 @@ export interface Score {
   up: number;
   down: number;
   score: number;
+  /** Unix timestamps (seconds) of each counted vote, used for velocity-based ranking. */
+  voteTimestamps: number[];
 }
 
 /** Build an unsigned kind-7 reaction for a post. */
@@ -107,15 +109,18 @@ export function scoreReactions(reactions: Event[]): Score {
   }
   let up = 0;
   let down = 0;
+  const voteTimestamps: number[] = [];
   for (const reaction of latest.values()) {
     const value = reactionValue(reaction);
     if (value > 0) {
       up += 1;
+      voteTimestamps.push(reaction.created_at);
     } else if (value < 0) {
       down += 1;
+      voteTimestamps.push(reaction.created_at);
     }
   }
-  return {up, down, score: up - down};
+  return {up, down, score: up - down, voteTimestamps};
 }
 
 /** This viewer's current vote on a post, from cached reactions. */
@@ -138,7 +143,7 @@ export function myVote(reactions: Event[], viewerPubkey: string): VoteDirection 
   return value < 0 ? 'down' : 'up';
 }
 
-/** Score a single post from the cache. */
+/** Score a single post from the cache (includes voteTimestamps for velocity ranking). */
 export function scoreForPost(store: EventStore, postId: string): Score {
   const reactions = store
     .query({kinds: [Kind.Reaction]})

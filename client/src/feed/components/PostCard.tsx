@@ -1,12 +1,15 @@
 /**
- * PostCard — one feed card (picture 2). Presentational only.
+ * PostCard — one feed card. Presentational only.
  *
  * Articles (kind 30023) show a bold title + "ARTICLE" badge.
- * Body is clamped to MAX_BODY_LINES; tapping the card opens the full post.
+ * Body is clamped to MAX_BODY_LINES; tapping opens the full post.
  * Optimistic send status shown in the header until relay acknowledges.
+ * Images at feedIndex < 10 auto-load; beyond that a tap-to-load card is shown.
+ * 3-dot menu copies the shareable NIP-19 identifier to clipboard.
  */
-import React from 'react';
-import {Image, Pressable, StyleSheet, Text, View} from 'react-native';
+import React, {useState} from 'react';
+import {Image, Modal, Pressable, StyleSheet, Text, View} from 'react-native';
+import Clipboard from '@react-native-clipboard/clipboard';
 import type {FeedItem} from '../feed';
 import type {VoteDirection} from '../voting';
 import type {SendStatus} from '../../nostr/outbox';
@@ -14,11 +17,15 @@ import {colors, radius, space, type as typeScale, weight} from '../../ui/theme';
 import {RichText} from './RichText';
 import {SendProgress} from './SendProgress';
 import {LABEL_META} from '../labels';
+import {ImagePlaceholderCard} from './ImagePlaceholderCard';
 
 const MAX_BODY_LINES = 6;
+const AUTO_LOAD_THRESHOLD = 10; // images in posts 0–9 auto-load
 
 export interface PostCardProps {
   item: FeedItem;
+  /** Zero-based position in the current feed — drives lazy image loading. */
+  feedIndex?: number;
   /** Optimistic delivery status (drives the progress ring). */
   status?: SendStatus;
   onVote?: (direction: VoteDirection) => void;
@@ -32,12 +39,23 @@ function shortNpub(npub: string): string {
   return npub.length > 16 ? `${npub.slice(0, 12)}…${npub.slice(-4)}` : npub;
 }
 
-export function PostCard({item, status, onVote, onPress, onRetry, onCancel, onAuthorPress}: PostCardProps): React.JSX.Element {
+export function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry, onCancel, onAuthorPress}: PostCardProps): React.JSX.Element {
   const labelMeta = item.label ? LABEL_META[item.label] : null;
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  const autoLoad = feedIndex < AUTO_LOAD_THRESHOLD;
+
+  const copyLink = (): void => {
+    Clipboard.setString(item.identifier);
+    setCopied(true);
+    setMenuOpen(false);
+    setTimeout(() => setCopied(false), 2000);
+  };
 
   return (
     <Pressable style={s.card} onPress={onPress} android_ripple={{color: '#ffffff08'}}>
-      {/* Header: author + type label + send indicator */}
+      {/* Header: author + type label + send indicator + 3-dot menu */}
       <View style={s.headerRow}>
         <Pressable onPress={onAuthorPress} hitSlop={8}>
           <Text style={s.author}>{shortNpub(item.author)}</Text>
@@ -49,6 +67,9 @@ export function PostCard({item, status, onVote, onPress, onRetry, onCancel, onAu
             </View>
           )}
           <SendProgress status={status} onRetry={onRetry} onCancel={onCancel} />
+          <Pressable style={s.menuBtn} onPress={() => setMenuOpen(true)} hitSlop={8}>
+            <Text style={s.menuDots}>{copied ? '✓' : '⋯'}</Text>
+          </Pressable>
         </View>
       </View>
 
@@ -58,9 +79,13 @@ export function PostCard({item, status, onVote, onPress, onRetry, onCancel, onAu
       {/* Body (clamped) */}
       <RichText style={s.content} numberOfLines={MAX_BODY_LINES} content={item.content} />
 
-      {/* Embedded image */}
+      {/* Embedded image — auto-load for first 10, placeholder for the rest */}
       {item.imageUrl ? (
-        <Image source={{uri: item.imageUrl}} style={s.image} resizeMode="cover" />
+        autoLoad ? (
+          <Image source={{uri: item.imageUrl}} style={s.image} resizeMode="cover" />
+        ) : (
+          <ImagePlaceholderCard url={item.imageUrl} />
+        )
       ) : null}
 
       {/* Tags */}
@@ -89,6 +114,17 @@ export function PostCard({item, status, onVote, onPress, onRetry, onCancel, onAu
           <Text style={s.commentCount}>💬</Text>
         )}
       </View>
+
+      {/* 3-dot action menu */}
+      <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
+        <Pressable style={s.menuOverlay} onPress={() => setMenuOpen(false)}>
+          <View style={s.menuSheet}>
+            <Pressable style={s.menuItem} onPress={copyLink}>
+              <Text style={s.menuItemText}>Copy link</Text>
+            </Pressable>
+          </View>
+        </Pressable>
+      </Modal>
     </Pressable>
   );
 }
@@ -120,6 +156,8 @@ const s = StyleSheet.create({
     fontWeight: weight.bold,
     letterSpacing: 0.5,
   },
+  menuBtn: {paddingHorizontal: 4},
+  menuDots: {fontSize: typeScale.body, color: colors.textMuted, letterSpacing: 1},
   title: {
     fontSize: typeScale.subheading,
     fontWeight: weight.bold,
@@ -155,4 +193,15 @@ const s = StyleSheet.create({
   voteText: {fontSize: typeScale.label, color: colors.textSecondary, fontWeight: weight.semibold},
   voteTextActive: {color: colors.accent},
   commentCount: {fontSize: typeScale.label, color: colors.textMuted},
+  // 3-dot menu
+  menuOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', alignItems: 'center'},
+  menuSheet: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.lg,
+    paddingVertical: space.sm,
+    minWidth: 180,
+    overflow: 'hidden',
+  },
+  menuItem: {paddingHorizontal: space.lg, paddingVertical: space.md},
+  menuItemText: {color: colors.textPrimary, fontSize: typeScale.body},
 });

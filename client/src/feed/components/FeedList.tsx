@@ -38,9 +38,10 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       keyExtractor={item => item.id}
       onScroll={onScroll}
       scrollEventThrottle={16}
-      renderItem={({item}) => (
+      renderItem={({item, index}) => (
         <PostCard
           item={item}
+          feedIndex={index}
           status={sendStatus?.get(item.id)}
           onVote={onVote ? dir => onVote(item.id, item.authorPubkey, dir) : undefined}
           onPress={onItemPress ? () => onItemPress(item) : undefined}

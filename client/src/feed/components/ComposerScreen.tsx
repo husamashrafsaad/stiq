@@ -9,7 +9,9 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {
   Alert,
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -22,6 +24,7 @@ import type {DraftStoreApi, Draft} from '../drafts';
 import {newDraftId} from '../drafts';
 import {normalizeTag} from '../tags';
 import {availableLabels, LABEL_META, type PostLabel} from '../labels';
+import {FormatToolbar} from './FormatToolbar';
 
 export interface ComposerScreenProps {
   visible: boolean;
@@ -191,7 +194,9 @@ export function ComposerScreen({
 
   return (
     <Modal visible={visible} animationType="slide" presentationStyle="fullScreen">
-      <View style={s.root}>
+      <KeyboardAvoidingView
+        style={s.root}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
         {/* Header */}
         <View style={s.header}>
           <Pressable onPress={handleCancel} hitSlop={8}>
@@ -221,8 +226,7 @@ export function ComposerScreen({
             returnKeyType="next"
           />
 
-          {/* Post-type labels — only available once a title is present. Insight unlocks once the
-              body is long-form enough (see availableLabels / qualifiesAsInsight). */}
+          {/* Post-type labels */}
           {title.trim().length > 0 && (
             <View style={s.labelSection}>
               <Text style={s.labelHint}>Label (optional)</Text>
@@ -250,17 +254,6 @@ export function ComposerScreen({
                   paragraphs (or several sentences).
                 </Text>
               )}
-            </View>
-          )}
-
-          {/* Selection formatting popover — appears only when text is selected */}
-          {hasSelection && (
-            <View style={s.toolbar}>
-              <ToolBtn label="B" onPress={() => wrapSelection('**')} />
-              <ToolBtn label="I" onPress={() => wrapSelection('_')} />
-              <ToolBtn label="U" onPress={() => wrapSelection('__')} />
-              <ToolBtn label="H2" onPress={() => wrapSelection('## ', '')} />
-              <ToolBtn label="`code`" onPress={() => wrapSelection('`')} />
             </View>
           )}
 
@@ -304,16 +297,19 @@ export function ComposerScreen({
             )}
           </View>
         </ScrollView>
-      </View>
-    </Modal>
-  );
-}
 
-function ToolBtn({label, onPress}: {label: string; onPress: () => void}): React.JSX.Element {
-  return (
-    <Pressable style={s.toolBtn} onPress={onPress} android_ripple={{color: '#ffffff18'}}>
-      <Text style={s.toolBtnText}>{label}</Text>
-    </Pressable>
+        {/* Telegram-style format toolbar — floats above keyboard when text is selected */}
+        {hasSelection && (
+          <FormatToolbar
+            onBold={() => wrapSelection('**')}
+            onItalic={() => wrapSelection('_')}
+            onUnderline={() => wrapSelection('__')}
+            onHeading={() => wrapSelection('## ', '')}
+            onCode={() => wrapSelection('`')}
+          />
+        )}
+      </KeyboardAvoidingView>
+    </Modal>
   );
 }
 
@@ -354,25 +350,6 @@ const s = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
     marginBottom: space.sm,
-  },
-  toolbar: {
-    flexDirection: 'row',
-    gap: space.xs,
-    paddingVertical: space.sm,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
-    marginBottom: space.sm,
-  },
-  toolBtn: {
-    paddingHorizontal: space.sm,
-    paddingVertical: 4,
-    borderRadius: radius.sm,
-    backgroundColor: colors.surface,
-  },
-  toolBtnText: {
-    fontSize: typeScale.label,
-    fontWeight: weight.bold,
-    color: colors.textSecondary,
   },
   bodyInput: {
     minHeight: 200,

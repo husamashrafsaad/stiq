@@ -8,7 +8,7 @@ import type {Event} from 'nostr-tools/pure';
 import type {EventStore} from '../nostr/store';
 import {buildModeratedFeed} from '../moderation/filter';
 import {postTags} from './tags';
-import {scoreForPost, myVote as myVoteFor, reactionTarget, type VoteDirection} from './voting';
+import {scoreReactions, myVote as myVoteFor, reactionTarget, type VoteDirection} from './voting';
 import {LABEL_NAMESPACE, isPostLabel, type PostLabel} from './labels';
 import {postIdentifier} from './identifier';
 import {Kind} from '../nostr/events';
@@ -36,6 +36,8 @@ export interface FeedItem {
   commentCount?: number;
   /** First embedded image URL extracted from content or `imeta` tags. */
   imageUrl?: string;
+  /** Unix timestamps (seconds) of each counted vote — used for velocity-based Rising sort. */
+  voteTimestamps?: number[];
 }
 
 export interface ModeratedLogItem {
@@ -78,6 +80,7 @@ export function toFeedItem(
   score = 0,
   commentCount?: number,
   myVote?: VoteDirection | null,
+  voteTimestamps?: number[],
 ): FeedItem {
   return {
     id: event.id,
@@ -94,6 +97,7 @@ export function toFeedItem(
     commentCount,
     myVote,
     imageUrl: extractImageUrl(event),
+    voteTimestamps,
   };
 }
 
@@ -101,17 +105,15 @@ export function toFeedItem(
 export function buildFeed(store: EventStore, npubs?: readonly string[], viewerPubkey?: string): Feed {
   const {visible, moderationLog} = buildModeratedFeed(store, npubs);
 
-  // One pass over all reactions, bucketed by target post, so we can derive the
-  // viewer's own vote per post without re-querying the store for every card.
+  // One pass over all reactions, bucketed by target post. Always done (not gated on
+  // viewerPubkey) so vote timestamps are available for velocity-based Rising sort.
   const reactionsByPost = new Map<string, Event[]>();
-  if (viewerPubkey) {
-    for (const r of store.query({kinds: [Kind.Reaction]})) {
-      const target = reactionTarget(r);
-      if (!target) continue;
-      const bucket = reactionsByPost.get(target);
-      if (bucket) bucket.push(r);
-      else reactionsByPost.set(target, [r]);
-    }
+  for (const r of store.query({kinds: [Kind.Reaction]})) {
+    const target = reactionTarget(r);
+    if (!target) continue;
+    const bucket = reactionsByPost.get(target);
+    if (bucket) bucket.push(r);
+    else reactionsByPost.set(target, [r]);
   }
 
   // One pass over all kind-1111 events to build a post→commentCount map
@@ -125,14 +127,17 @@ export function buildFeed(store: EventStore, npubs?: readonly string[], viewerPu
   }
 
   return {
-    items: visible.map(post =>
-      toFeedItem(
+    items: visible.map(post => {
+      const reactions = reactionsByPost.get(post.id) ?? [];
+      const scored = scoreReactions(reactions);
+      return toFeedItem(
         post,
-        scoreForPost(store, post.id).score,
+        scored.score,
         countMap.get(post.id),
-        viewerPubkey ? myVoteFor(reactionsByPost.get(post.id) ?? [], viewerPubkey) : undefined,
-      ),
-    ),
+        viewerPubkey ? myVoteFor(reactions, viewerPubkey) : undefined,
+        scored.voteTimestamps,
+      );
+    }),
     log: moderationLog.map(entry => ({
       item: toFeedItem(entry.post),
       moderatorNpub: entry.moderatorNpub,
