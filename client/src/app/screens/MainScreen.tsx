@@ -35,6 +35,7 @@ function npubFor(pubkey: string): string {
 }
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 import {SafeWebView} from '../../ui/SafeWebView';
+import {NostrLinkPreview, decodeNostrUri, type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {describeConnection, isOnline, type ConnectionState} from '../../connection';
 import type {Feed, FeedItem} from '../../feed/feed';
@@ -94,6 +95,12 @@ export interface MainScreenProps {
   onGetGuide?: () => {title: string; content: string} | null;
   draftStore?: DraftStoreApi;
   onSetDisplayName?: (name: string) => void;
+  /** Look up a single cached event for Nostr link preview cards. */
+  onGetEvent?: (id: string) => {pubkey: string; content: string; name?: string} | null;
+  /** Thread of kind-1111 comments under a channel broadcast message. */
+  onGetChannelThread?: (messageId: string) => import('../../feed/thread').CommentNode[];
+  /** Post a signed comment on a channel broadcast message. */
+  onPostChannelComment?: (messageId: string, messagePubkey: string, messageKind: number, content: string) => void;
   /** Whether the PIN lock screen is currently enabled. */
   pinEnabled?: boolean;
   /** Toggle the PIN lock screen on/off. */
@@ -134,6 +141,9 @@ export function MainScreen({
   onSetPinEnabled,
   onVerifyPin,
   onWipe,
+  onGetEvent,
+  onGetChannelThread,
+  onPostChannelComment,
 }: MainScreenProps): React.JSX.Element {
   const {colorMode, setColorMode} = useTheme();
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -502,7 +512,14 @@ export function MainScreen({
                   {openPost.title ? (
                     <Text style={styles.postBodyTitle}>{openPost.title}</Text>
                   ) : null}
-                  <BodyWithLinks content={openPost.content} />
+                  <BodyWithLinks
+                    content={openPost.content}
+                    onLookupEvent={onGetEvent}
+                    onOpenNostrPost={id => {
+                      const item = feed.items.find(f => f.id === id);
+                      if (item) setOpenPost(item);
+                    }}
+                  />
                   <Text style={styles.postBodyMeta}>
                     {new Date(openPost.createdAt * 1000).toLocaleDateString(undefined, {year: 'numeric', month: 'short', day: 'numeric'})}
                   </Text>
@@ -596,11 +613,15 @@ export function MainScreen({
             channel={openChannel}
             messages={channelMsgs}
             isOwner={openChannel.owner === currentUserPubkey}
+            currentUserPubkey={currentUserPubkey ?? undefined}
             onBroadcast={text => onPostToChannel(openChannelId, text)}
             onOpenDetail={() => setChannelDetailOpen(true)}
             sendStatus={sendStatus}
             onRetry={onRetry}
             onCancel={onCancelSend}
+            onGetEvent={onGetEvent}
+            onGetChannelThread={onGetChannelThread}
+            onPostChannelComment={onPostChannelComment}
           />
         </View>
       )}
@@ -628,6 +649,7 @@ export function MainScreen({
             peerDisplayName={onGetDisplayName ? onGetDisplayName(openConversation.peer) : undefined}
             onSend={text => onSendDm(openConversation.peer, text)}
             onBack={() => setOpenPeer(null)}
+            onGetEvent={onGetEvent}
           />
         ) : (
           <InboxList conversations={inbox} onOpen={setOpenPeer} />
@@ -673,7 +695,7 @@ export function MainScreen({
 
 // ── Link bubble helpers ────────────────────────────────────────────────────
 
-const URL_RE = /https?:\/\/[^\s]+/g;
+const CONTENT_RE = /nostr:(?:nevent1|note1)[a-z0-9]+|https?:\/\/[^\s]+/g;
 
 function extractDomain(url: string): string {
   try {
@@ -683,15 +705,25 @@ function extractDomain(url: string): string {
   }
 }
 
-function splitContent(text: string): Array<{type: 'text'; value: string} | {type: 'link'; url: string}> {
-  const parts: Array<{type: 'text'; value: string} | {type: 'link'; url: string}> = [];
+type ContentPart =
+  | {type: 'text'; value: string}
+  | {type: 'link'; url: string}
+  | {type: 'nostr'; uri: string};
+
+function splitContent(text: string): ContentPart[] {
+  const parts: ContentPart[] = [];
   let last = 0;
-  for (const match of text.matchAll(URL_RE)) {
+  for (const match of text.matchAll(CONTENT_RE)) {
     if (match.index! > last) {
       parts.push({type: 'text', value: text.slice(last, match.index)});
     }
-    parts.push({type: 'link', url: match[0]});
-    last = match.index! + match[0].length;
+    const m = match[0];
+    if (m.startsWith('nostr:')) {
+      parts.push({type: 'nostr', uri: m});
+    } else {
+      parts.push({type: 'link', url: m});
+    }
+    last = match.index! + m.length;
   }
   if (last < text.length) {
     parts.push({type: 'text', value: text.slice(last)});
@@ -699,20 +731,28 @@ function splitContent(text: string): Array<{type: 'text'; value: string} | {type
   return parts;
 }
 
-function BodyWithLinks({content}: {content: string}): React.JSX.Element {
+function BodyWithLinks({
+  content,
+  onLookupEvent,
+  onOpenNostrPost,
+}: {
+  content: string;
+  onLookupEvent?: (id: string) => NostrEventSummary | null;
+  onOpenNostrPost?: (id: string) => void;
+}): React.JSX.Element {
   const [dialogUrl, setDialogUrl] = useState<string | null>(null);
   const [webViewUrl, setWebViewUrl] = useState<string | null>(null);
   const parts = splitContent(content);
-  const hasLinks = parts.some(p => p.type === 'link');
-
+  const httpLinks = parts.filter(p => p.type === 'link');
+  const nostrLinks = parts.filter(p => p.type === 'nostr');
   const textBody = parts.filter(p => p.type === 'text').map(p => (p.type === 'text' ? p.value : '')).join('');
 
   return (
     <View>
       <RichText style={styles.postBodyContent} content={textBody} />
-      {hasLinks && (
+      {httpLinks.length > 0 && (
         <View style={styles.linkBubbleRow}>
-          {parts.filter(p => p.type === 'link').map((p, i) =>
+          {httpLinks.map((p, i) =>
             p.type === 'link' ? (
               <Pressable key={i} style={styles.linkBubble} onPress={() => setDialogUrl(p.url)}>
                 <Text style={styles.linkBubbleText}>🔗 {extractDomain(p.url)}</Text>
@@ -720,6 +760,16 @@ function BodyWithLinks({content}: {content: string}): React.JSX.Element {
             ) : null
           )}
         </View>
+      )}
+      {nostrLinks.map((p, i) =>
+        p.type === 'nostr' ? (
+          <NostrLinkPreview
+            key={i}
+            uri={p.uri}
+            onLookup={id => onLookupEvent ? onLookupEvent(id) : null}
+            onOpen={onOpenNostrPost}
+          />
+        ) : null
       )}
       {/* Link confirm dialog */}
       <Modal

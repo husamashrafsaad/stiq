@@ -6,6 +6,7 @@ import React, {useEffect, useState} from 'react';
 import {Alert, Clipboard, FlatList, Modal, Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
 import {dmMuteId, isSourceMuted, toggleMute} from '../../notifications/notifications';
 import {SafeWebView} from '../../ui/SafeWebView';
+import {NostrLinkPreview, type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import type {Conversation} from '../conversations';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 
@@ -16,46 +17,66 @@ export interface ConversationViewProps {
   peerDisplayName?: string;
   onSend: (text: string) => void;
   onBack?: () => void;
+  onGetEvent?: (id: string) => NostrEventSummary | null;
 }
 
 function shortNpub(npub: string): string {
   return npub.length > 20 ? `${npub.slice(0, 16)}…` : npub;
 }
 
-const URL_RE = /https?:\/\/[^\s]+/g;
+const CONTENT_RE = /nostr:(?:nevent1|note1)[a-z0-9]+|https?:\/\/[^\s]+/g;
 
 function extractDomain(url: string): string {
   try { return new URL(url).hostname.replace(/^www\./, ''); }
   catch { return url.slice(0, 30); }
 }
 
-function splitText(text: string): Array<{type: 'text'; value: string} | {type: 'link'; url: string}> {
-  const parts: Array<{type: 'text'; value: string} | {type: 'link'; url: string}> = [];
+type DmPart =
+  | {type: 'text'; value: string}
+  | {type: 'link'; url: string}
+  | {type: 'nostr'; uri: string};
+
+function splitText(text: string): DmPart[] {
+  const parts: DmPart[] = [];
   let last = 0;
-  for (const match of text.matchAll(URL_RE)) {
+  for (const match of text.matchAll(CONTENT_RE)) {
     if (match.index! > last) parts.push({type: 'text', value: text.slice(last, match.index)});
-    parts.push({type: 'link', url: match[0]});
-    last = match.index! + match[0].length;
+    const m = match[0];
+    if (m.startsWith('nostr:')) {
+      parts.push({type: 'nostr', uri: m});
+    } else {
+      parts.push({type: 'link', url: m});
+    }
+    last = match.index! + m.length;
   }
   if (last < text.length) parts.push({type: 'text', value: text.slice(last)});
   return parts;
 }
 
-function DmMessageBody({text, isMine}: {text: string; isMine: boolean}): React.JSX.Element {
+function DmMessageBody({
+  text,
+  isMine,
+  onGetEvent,
+}: {
+  text: string;
+  isMine: boolean;
+  onGetEvent?: (id: string) => NostrEventSummary | null;
+}): React.JSX.Element {
   const [dialogUrl, setDialogUrl] = useState<string | null>(null);
   const [webViewUrl, setWebViewUrl] = useState<string | null>(null);
   const parts = splitText(text);
   const plainText = parts.filter(p => p.type === 'text').map(p => (p.type === 'text' ? p.value : '')).join('');
-  const links = parts.filter(p => p.type === 'link');
+  const httpLinks = parts.filter(p => p.type === 'link');
+  const nostrLinks = parts.filter(p => p.type === 'nostr');
 
   return (
     <View>
       {plainText.length > 0 && (
         <Text style={[s.text, isMine ? s.textMine : s.textTheirs]}>{plainText}</Text>
       )}
-      {links.length > 0 && (
+      {httpLinks.length > 0 && (
         <View style={s.linkRow}>
-          {links.map((p, i) =>
+          {httpLinks.map((p, i) =>
             p.type === 'link' ? (
               <Pressable key={i} style={s.linkBubble} onPress={() => setDialogUrl(p.url)}>
                 <Text style={s.linkBubbleText}>🔗 {extractDomain(p.url)}</Text>
@@ -63,6 +84,15 @@ function DmMessageBody({text, isMine}: {text: string; isMine: boolean}): React.J
             ) : null
           )}
         </View>
+      )}
+      {nostrLinks.map((p, i) =>
+        p.type === 'nostr' ? (
+          <NostrLinkPreview
+            key={i}
+            uri={p.uri}
+            onLookup={id => onGetEvent ? onGetEvent(id) : null}
+          />
+        ) : null
       )}
       <Modal visible={dialogUrl !== null} transparent animationType="fade" onRequestClose={() => setDialogUrl(null)}>
         <Pressable style={s.dialogOverlay} onPress={() => setDialogUrl(null)}>
@@ -94,6 +124,7 @@ export function ConversationView({
   peerDisplayName,
   onSend,
   onBack,
+  onGetEvent,
 }: ConversationViewProps): React.JSX.Element {
   const [draft, setDraft] = useState('');
   const [muted, setMuted] = useState(false);
@@ -145,7 +176,7 @@ export function ConversationView({
             item.status === 'sent' ? ' ✓' : '';
           return (
             <View style={[s.bubble, isMine ? s.mine : s.theirs]}>
-              <DmMessageBody text={item.text} isMine={isMine} />
+              <DmMessageBody text={item.text} isMine={isMine} onGetEvent={onGetEvent} />
               {isMine && statusIcon ? (
                 <Text style={[s.status, item.status === 'failed' && s.statusFailed]}>
                   {statusIcon}

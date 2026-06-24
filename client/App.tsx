@@ -741,6 +741,11 @@ function App(): React.JSX.Element {
       onGetProfile={pubkey => runtimeRef.current?.getProfile(pubkey) ?? {
         pubkey, npub: '', channels: [], posts: [],
       }}
+      onGetEvent={id => runtimeRef.current?.getEvent(id) ?? null}
+      onGetChannelThread={messageId => runtimeRef.current?.getChannelThread(messageId) ?? []}
+      onPostChannelComment={(messageId, messagePubkey, messageKind, content) => {
+        void runtimeRef.current?.postChannelComment(messageId, messagePubkey, messageKind, content);
+      }}
       onGetPinnedHistory={(postId, postAuthor) =>
         runtimeRef.current?.getPinnedHistory(postId, postAuthor) ?? {latest: null, history: []}
       }

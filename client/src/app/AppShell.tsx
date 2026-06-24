@@ -64,6 +64,12 @@ export interface AppShellProps {
   onComment?: (content: string, rootId: string, rootPubkey: string, rootKind: number, parentId: string, parentPubkey: string, parentKind: number) => void;
   onSetPinnedComment?: (postId: string, postAuthorPubkey: string, postKind: number, content: string) => void;
   onGetProfile?: (pubkey: string) => import('../profile/profile').Profile;
+  /** Look up a single event by ID for Nostr link preview cards. */
+  onGetEvent?: (id: string) => {pubkey: string; content: string; name?: string} | null;
+  /** Thread of kind-1111 comments under a channel broadcast message. */
+  onGetChannelThread?: (messageId: string) => import('../feed/thread').CommentNode[];
+  /** Post a signed comment on a channel broadcast message. */
+  onPostChannelComment?: (messageId: string, messagePubkey: string, messageKind: number, content: string) => void;
   onGetPinnedHistory?: (postId: string, postAuthor: string) => PinnedCommentHistory;
   onGetGuide?: () => {title: string; content: string} | null;
   /** Persistent draft store for the composer (autosave + resume). */
@@ -117,6 +123,9 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onSetPinEnabled={props.onSetPinEnabled}
           onVerifyPin={props.onVerifyPin}
           onWipe={props.onWipe}
+          onGetEvent={props.onGetEvent}
+          onGetChannelThread={props.onGetChannelThread}
+          onPostChannelComment={props.onPostChannelComment}
         />
       );
   }

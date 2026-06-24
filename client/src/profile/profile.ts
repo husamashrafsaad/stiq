@@ -60,6 +60,9 @@ export function buildProfile(store: EventStore, pubkey: string): Profile {
 
   const posts = store
     .query({kinds: [Kind.Post, Kind.Article], authors: [pubkey]})
+    // Filter out channel comments (kind-1111 with context=channel tag) — they belong to
+    // channels, not the profile post list.
+    .filter(ev => !ev.tags.some(t => t[0] === 'context' && t[1] === 'channel'))
     .sort((a, b) => b.created_at - a.created_at)
     .map(ev => toFeedItem(ev));
 

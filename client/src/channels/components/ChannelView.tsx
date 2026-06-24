@@ -1,6 +1,7 @@
 /**
  * ChannelView — channel header + broadcast messages + owner composer.
- * Messages now use RichText (bold/italic/links) and show link bubbles.
+ * Messages use RichText (bold/italic/links), show link bubbles, Nostr link previews,
+ * and an expandable NIP-22 comment thread under each message.
  * A ↓ "return to latest" button appears when the user scrolls up.
  */
 import React, {useEffect, useRef, useState} from 'react';
@@ -12,7 +13,6 @@ import {
   NativeScrollEvent,
   NativeSyntheticEvent,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -22,22 +22,27 @@ import {chMuteId, isSourceMuted, toggleMute} from '../../notifications/notificat
 import type {Event} from 'nostr-tools/pure';
 import type {Channel} from '../channels';
 import type {SendStatus} from '../../nostr/outbox';
-import {extractUrls} from '../../ui/LinkCard';
+import type {CommentNode} from '../../feed/thread';
 import {SafeWebView} from '../../ui/SafeWebView';
 import {RichText} from '../../feed/components/RichText';
 import {JumpButton} from '../../ui/JumpButton';
 import {SendProgress} from '../../feed/components/SendProgress';
+import {NostrLinkPreview, decodeNostrUri, type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 
 export interface ChannelViewProps {
   channel: Channel;
   messages: Event[];
   isOwner: boolean;
+  currentUserPubkey?: string;
   onBroadcast: (text: string) => void;
   onOpenDetail?: () => void;
   sendStatus?: ReadonlyMap<string, SendStatus>;
   onRetry?: (eventId: string) => void;
   onCancel?: (eventId: string) => void;
+  onGetEvent?: (id: string) => NostrEventSummary | null;
+  onGetChannelThread?: (messageId: string) => CommentNode[];
+  onPostChannelComment?: (messageId: string, messagePubkey: string, messageKind: number, content: string) => void;
 }
 
 function relativeTime(ts: number): string {
@@ -48,38 +53,55 @@ function relativeTime(ts: number): string {
   return `${Math.floor(diff / 86400)}d ago`;
 }
 
-const URL_RE = /https?:\/\/[^\s]+/g;
+const CONTENT_RE = /nostr:(?:nevent1|note1)[a-z0-9]+|https?:\/\/[^\s]+/g;
 
 function extractDomain(url: string): string {
   try { return new URL(url).hostname.replace(/^www\./, ''); }
   catch { return url.slice(0, 30); }
 }
 
-function splitContent(text: string): Array<{type: 'text'; value: string} | {type: 'link'; url: string}> {
-  const parts: Array<{type: 'text'; value: string} | {type: 'link'; url: string}> = [];
+type ContentPart =
+  | {type: 'text'; value: string}
+  | {type: 'link'; url: string}
+  | {type: 'nostr'; uri: string};
+
+function splitContent(text: string): ContentPart[] {
+  const parts: ContentPart[] = [];
   let last = 0;
-  for (const match of text.matchAll(URL_RE)) {
+  for (const match of text.matchAll(CONTENT_RE)) {
     if (match.index! > last) parts.push({type: 'text', value: text.slice(last, match.index)});
-    parts.push({type: 'link', url: match[0]});
-    last = match.index! + match[0].length;
+    const m = match[0];
+    if (m.startsWith('nostr:')) {
+      parts.push({type: 'nostr', uri: m});
+    } else {
+      parts.push({type: 'link', url: m});
+    }
+    last = match.index! + m.length;
   }
   if (last < text.length) parts.push({type: 'text', value: text.slice(last)});
   return parts;
 }
 
-function MessageBody({content}: {content: string}): React.JSX.Element {
+function MessageBody({
+  content,
+  onLookupEvent,
+}: {
+  content: string;
+  onLookupEvent?: (id: string) => NostrEventSummary | null;
+}): React.JSX.Element {
   const [dialogUrl, setDialogUrl] = useState<string | null>(null);
   const [webViewUrl, setWebViewUrl] = useState<string | null>(null);
   const parts = splitContent(content);
   const textOnly = parts.filter(p => p.type === 'text').map(p => (p.type === 'text' ? p.value : '')).join('');
-  const links = parts.filter(p => p.type === 'link');
+  const httpLinks = parts.filter(p => p.type === 'link');
+  const nostrLinks = parts.filter(p => p.type === 'nostr');
 
   return (
     <View>
       <RichText content={textOnly} style={s.messageText} />
-      {links.length > 0 && (
+      {httpLinks.length > 0 && (
         <View style={s.linkRow}>
-          {links.map((p, i) =>
+          {httpLinks.map((p, i) =>
             p.type === 'link' ? (
               <Pressable key={i} style={s.linkBubble} onPress={() => setDialogUrl(p.url)}>
                 <Text style={s.linkBubbleText}>🔗 {extractDomain(p.url)}</Text>
@@ -87,6 +109,15 @@ function MessageBody({content}: {content: string}): React.JSX.Element {
             ) : null
           )}
         </View>
+      )}
+      {nostrLinks.map((p, i) =>
+        p.type === 'nostr' ? (
+          <NostrLinkPreview
+            key={i}
+            uri={p.uri}
+            onLookup={id => onLookupEvent ? onLookupEvent(id) : null}
+          />
+        ) : null
       )}
       <Modal visible={dialogUrl !== null} transparent animationType="fade" onRequestClose={() => setDialogUrl(null)}>
         <Pressable style={s.dialogOverlay} onPress={() => setDialogUrl(null)}>
@@ -112,6 +143,105 @@ function MessageBody({content}: {content: string}): React.JSX.Element {
   );
 }
 
+function CommentThread({
+  nodes,
+  depth = 0,
+}: {
+  nodes: CommentNode[];
+  depth?: number;
+}): React.JSX.Element {
+  return (
+    <>
+      {nodes.map(node => (
+        <View key={node.event.id} style={[s.commentNode, {marginLeft: depth * 12}]}>
+          <Text style={s.commentContent}>{node.event.content}</Text>
+          {node.children.length > 0 && (
+            <CommentThread nodes={node.children} depth={depth + 1} />
+          )}
+        </View>
+      ))}
+    </>
+  );
+}
+
+function MessageItem({
+  event,
+  status,
+  onRetry,
+  onCancel,
+  onLookupEvent,
+  onGetChannelThread,
+  onPostChannelComment,
+}: {
+  event: Event;
+  status?: SendStatus;
+  onRetry?: () => void;
+  onCancel?: () => void;
+  onLookupEvent?: (id: string) => NostrEventSummary | null;
+  onGetChannelThread?: (messageId: string) => CommentNode[];
+  onPostChannelComment?: (messageId: string, messagePubkey: string, messageKind: number, content: string) => void;
+}): React.JSX.Element {
+  const [expanded, setExpanded] = useState(false);
+  const [commentDraft, setCommentDraft] = useState('');
+  const thread = expanded && onGetChannelThread ? onGetChannelThread(event.id) : null;
+  const commentCount = onGetChannelThread ? onGetChannelThread(event.id).length : 0;
+
+  const submitComment = (): void => {
+    if (commentDraft.trim() && onPostChannelComment) {
+      onPostChannelComment(event.id, event.pubkey, event.kind, commentDraft.trim());
+      setCommentDraft('');
+    }
+  };
+
+  return (
+    <View style={s.message}>
+      <MessageBody content={event.content} onLookupEvent={onLookupEvent} />
+      <View style={s.metaRow}>
+        <Text style={s.timestamp}>{relativeTime(event.created_at)}</Text>
+        <View style={s.metaRight}>
+          {onGetChannelThread && (
+            <Pressable onPress={() => setExpanded(e => !e)} hitSlop={8}>
+              <Text style={s.commentToggle}>
+                {expanded ? '▲ comments' : `💬 ${commentCount > 0 ? commentCount : 'reply'}`}
+              </Text>
+            </Pressable>
+          )}
+          <SendProgress status={status} onRetry={onRetry} onCancel={onCancel} size={14} />
+        </View>
+      </View>
+      {expanded && (
+        <View style={s.commentSection}>
+          {thread && thread.length > 0 ? (
+            <CommentThread nodes={thread} />
+          ) : (
+            <Text style={s.noComments}>No replies yet.</Text>
+          )}
+          {onPostChannelComment && (
+            <View style={s.commentComposer}>
+              <TextInput
+                style={s.commentInput}
+                value={commentDraft}
+                onChangeText={setCommentDraft}
+                placeholder="Reply…"
+                placeholderTextColor={colors.textMuted}
+                onSubmitEditing={submitComment}
+                returnKeyType="send"
+              />
+              <Pressable
+                style={[s.commentSendBtn, !commentDraft.trim() && s.commentSendBtnDisabled]}
+                onPress={submitComment}
+                disabled={!commentDraft.trim()}
+              >
+                <Text style={s.commentSendBtnText}>↑</Text>
+              </Pressable>
+            </View>
+          )}
+        </View>
+      )}
+    </View>
+  );
+}
+
 export function ChannelView({
   channel,
   messages,
@@ -121,6 +251,9 @@ export function ChannelView({
   sendStatus,
   onRetry,
   onCancel,
+  onGetEvent,
+  onGetChannelThread,
+  onPostChannelComment,
 }: ChannelViewProps): React.JSX.Element {
   const [draft, setDraft] = useState('');
   const listRef = useRef<FlatList<Event>>(null);
@@ -138,7 +271,7 @@ export function ChannelView({
       Alert.alert(newMuted ? 'Notifications muted' : 'Notifications unmuted');
     });
   };
-  // Track whether the list has ever scrolled to end so we don't fire the initial auto-scroll jump button
+
   const [initialScrollDone, setInitialScrollDone] = useState(false);
 
   const send = (): void => {
@@ -194,6 +327,9 @@ export function ChannelView({
                 status={sendStatus?.get(item.id)}
                 onRetry={onRetry ? () => onRetry(item.id) : undefined}
                 onCancel={onCancel ? () => onCancel(item.id) : undefined}
+                onLookupEvent={onGetEvent}
+                onGetChannelThread={onGetChannelThread}
+                onPostChannelComment={onPostChannelComment}
               />
             )}
           />
@@ -221,28 +357,6 @@ export function ChannelView({
   );
 }
 
-function MessageItem({
-  event,
-  status,
-  onRetry,
-  onCancel,
-}: {
-  event: Event;
-  status?: SendStatus;
-  onRetry?: () => void;
-  onCancel?: () => void;
-}): React.JSX.Element {
-  return (
-    <View style={s.message}>
-      <MessageBody content={event.content} />
-      <View style={s.metaRow}>
-        <Text style={s.timestamp}>{relativeTime(event.created_at)}</Text>
-        <SendProgress status={status} onRetry={onRetry} onCancel={onCancel} size={14} />
-      </View>
-    </View>
-  );
-}
-
 const s = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
   headerRow: {flexDirection: 'row', alignItems: 'center', padding: space.md, borderBottomColor: colors.border, borderBottomWidth: 1, gap: space.sm},
@@ -262,7 +376,46 @@ const s = StyleSheet.create({
   },
   messageText: {color: colors.textPrimary, fontSize: typeScale.body, lineHeight: 22},
   metaRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 4},
+  metaRight: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
   timestamp: {fontSize: typeScale.micro, color: colors.textMuted},
+  commentToggle: {fontSize: typeScale.caption, color: colors.accent},
+  commentSection: {
+    marginTop: space.sm,
+    paddingTop: space.sm,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+  },
+  commentNode: {
+    paddingVertical: 4,
+    borderLeftWidth: 2,
+    borderLeftColor: colors.borderLight,
+    paddingLeft: space.sm,
+    marginBottom: 4,
+  },
+  commentContent: {fontSize: typeScale.label, color: colors.textSecondary, lineHeight: 18},
+  noComments: {fontSize: typeScale.label, color: colors.textMuted, marginBottom: space.sm},
+  commentComposer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.xs,
+    marginTop: space.xs,
+  },
+  commentInput: {
+    flex: 1,
+    backgroundColor: colors.surface,
+    borderRadius: radius.pill,
+    paddingHorizontal: space.md,
+    paddingVertical: 6,
+    color: colors.textPrimary,
+    fontSize: typeScale.label,
+  },
+  commentSendBtn: {
+    width: 28, height: 28, borderRadius: 14,
+    backgroundColor: colors.accent,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  commentSendBtnDisabled: {opacity: 0.4},
+  commentSendBtnText: {color: colors.onAccent, fontSize: 14, fontWeight: weight.bold},
   linkRow: {flexDirection: 'row', flexWrap: 'wrap', gap: space.xs, marginTop: space.sm},
   linkBubble: {
     flexDirection: 'row',

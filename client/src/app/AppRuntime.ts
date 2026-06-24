@@ -23,6 +23,7 @@ import {buildFeed, type Feed} from '../feed/feed';
 import {publishPost, publishTitledPost} from '../feed/compose';
 import type {PostLabel} from '../feed/labels';
 import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
+import {buildChannelComment} from '../feed/comments';
 import {DraftStore} from '../feed/drafts';
 import {DisplayNameStore, encodeNameHeader, decodeNameHeader} from '../profile/displayName';
 import {castVote, buildRetraction, myVote as myVoteFor, reactionTarget, type VoteDirection} from '../feed/voting';
@@ -297,6 +298,33 @@ export class AppRuntime {
 
   getThread(postId: string): CommentNode[] {
     return buildThread(this.deps.store, postId);
+  }
+
+  /** Look up a single event for Nostr link preview cards. */
+  getEvent(id: string): {pubkey: string; content: string; name?: string} | null {
+    const ev = this.deps.store.getById(id);
+    if (!ev) return null;
+    const name = this.displayNames.nameFor(ev.pubkey) ?? undefined;
+    return {pubkey: ev.pubkey, content: ev.content, name};
+  }
+
+  /** Thread of kind-1111 comments under a channel broadcast message. */
+  getChannelThread(messageId: string): CommentNode[] {
+    return buildThread(this.deps.store, messageId);
+  }
+
+  /** Post a signed (non-anonymous) comment on a channel broadcast message. */
+  async postChannelComment(
+    messageId: string,
+    messagePubkey: string,
+    messageKind: number,
+    content: string,
+  ): Promise<void> {
+    if (!this.identity) return;
+    const root: EventRef = {id: messageId, pubkey: messagePubkey, kind: messageKind};
+    const unsigned = buildChannelComment(content, root, root);
+    const event = await this.identity.sign(unsigned);
+    await this.publishOptimistic(event);
   }
 
   getChannelMessages(channelId: string): Event[] {

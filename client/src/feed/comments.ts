@@ -45,6 +45,15 @@ export function buildComment(content: string, root: EventRef, parent: EventRef):
   };
 }
 
+/**
+ * Build a kind-1111 comment for a channel broadcast message, tagged with
+ * `['context', 'channel']` so profile queries can exclude it.
+ */
+export function buildChannelComment(content: string, root: EventRef, parent: EventRef): UnsignedEvent {
+  const base = buildComment(content, root, parent);
+  return {...base, tags: [...base.tags, ['context', 'channel']]};
+}
+
 /** Sign a comment via the keystore. */
 export function publishComment(
   signer: Signer,
