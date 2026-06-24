@@ -56,10 +56,7 @@ export interface PublishResult {
   message: string;
 }
 
-// 120s, not 60s: an onion round-trip to the relay over a throttled Tor circuit can legitimately
-// take well over a minute, and the progress ring now makes the wait legible rather than a dead
-// "sending…". Genuinely long outages are covered by auto-retry on reconnect.
-const DEFAULT_PUBLISH_TIMEOUT_MS = 120_000;
+const DEFAULT_PUBLISH_TIMEOUT_MS = 60_000;
 /** Default incremental overlap: re-request the last 5 minutes to cover relay lag. */
 const DEFAULT_OVERLAP_SECONDS = 300;
 
@@ -71,6 +68,7 @@ export class RelayClient {
   private readonly overlapSeconds: number;
   private readonly plan: SubscriptionPlan;
   private readonly eventListeners = new Set<(event: Event) => void>();
+  private readonly seenListeners = new Set<(event: Event) => void>();
   private readonly syncListeners = new Set<() => void>();
   private readonly pendingPublishes = new Map<string, (result: PublishResult) => void>();
   private readonly publishTimeoutMs: number;
@@ -196,8 +194,16 @@ export class RelayClient {
     if (!this.verify(event)) {
       return false;
     }
+    // Notify "seen" listeners for EVERY valid received event — even a duplicate. This is how a
+    // freshly published optimistic write gets confirmed: the relay echoes our own event back, but
+    // it's already in the local store (we saved it optimistically on publish), so store.save()
+    // dedupes and the store-changing `eventListeners` below never fire. Echo-confirmation and
+    // liveness must therefore key off "seen", not "newly stored".
+    for (const listener of this.seenListeners) {
+      listener(event);
+    }
     if (!this.store.save(event)) {
-      return false; // duplicate
+      return false; // duplicate — already notified "seen" above
     }
     for (const listener of this.eventListeners) {
       listener(event);
@@ -205,9 +211,20 @@ export class RelayClient {
     return true;
   }
 
+  /** Fires for every newly-stored event (drives feed re-render). */
   onEvent(cb: (event: Event) => void): () => void {
     this.eventListeners.add(cb);
     return () => this.eventListeners.delete(cb);
+  }
+
+  /**
+   * Fires for every valid event received from the relay, INCLUDING duplicates already in the
+   * store. Use this for echo-confirmation of our own optimistic writes and for connection
+   * liveness, where "the relay sent us this id" matters more than "it changed the store".
+   */
+  onSeen(cb: (event: Event) => void): () => void {
+    this.seenListeners.add(cb);
+    return () => this.seenListeners.delete(cb);
   }
 
   /** Fires when the relay signals end-of-stored-events (initial sync complete). */

@@ -23,6 +23,20 @@ import type {TransportType, TorStartConfig} from './types';
 export const PREFERRED_TRANSPORT: TransportType = 'webtunnel';
 export const DEFAULT_TRANSPORT: TransportType = 'obfs4';
 
+/**
+ * Bridge-transport fallback ladder, most-preferred (fastest) first. The connect cascade walks
+ * DOWN this ladder: when a transport reaches Tor but its onion rendezvous keeps failing
+ * (throttled or blocked circuits), the app escalates to the next tier instead of looping on a
+ * dead transport forever. `direct` is intentionally NOT in this list — it is tried first, ahead
+ * of any bridge tier, and is governed separately (it carries no bridges and is skipped on
+ * networks that block direct onion circuits).
+ *
+ *   webtunnel — HTTPS-disguised, obfs4-class speed; best when its bridges can be fetched.
+ *   obfs4     — random-bytes DPI evasion; bundled bridge pool needs no network to start.
+ *   snowflake — WebRTC; slowest/flakiest but reaches the network where the others are blocked.
+ */
+export const BRIDGE_LADDER: readonly TransportType[] = ['webtunnel', 'obfs4', 'snowflake'];
+
 /** Default local SOCKS port request (0 = let Tor pick a free port). */
 export const DEFAULT_SOCKS_PORT = 0;
 

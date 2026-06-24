@@ -1,4 +1,5 @@
 import {
+  BRIDGE_LADDER,
   DEFAULT_TRANSPORT,
   buildStartConfig,
   buildTorrcBridgeLines,
@@ -41,5 +42,14 @@ describe('bridge config', () => {
 
   it('refuses to enable bridges with an empty list', () => {
     expect(() => buildTorrcBridgeLines([])).toThrow();
+  });
+
+  it('orders the bridge ladder fastest→most-evasive and excludes direct', () => {
+    expect(BRIDGE_LADDER).toEqual(['webtunnel', 'obfs4', 'snowflake']);
+    expect(BRIDGE_LADDER).not.toContain('direct');
+    // Every ladder tier must have a usable default bridge set so escalation never dead-ends
+    // on a transport with nothing to dial (webtunnel is fetched at runtime, so allow empty).
+    expect(defaultBridgeLines('obfs4').length).toBeGreaterThan(0);
+    expect(defaultBridgeLines('snowflake').length).toBeGreaterThan(0);
   });
 });

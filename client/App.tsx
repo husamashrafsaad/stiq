@@ -37,11 +37,19 @@ import {createFeedAndDmPlan} from './src/nostr/subscriptionPlan';
 import {createTorRelaySocket} from './src/nostr/torSocket';
 import {RELAY_ONION_WS} from './src/config';
 import {fetchFreshBridges} from './src/tor/bridgeFetch';
-import {DEFAULT_OBFS4_BRIDGES, pickRandom} from './src/tor/bridges';
+import {
+  BRIDGE_LADDER,
+  DEFAULT_OBFS4_BRIDGES,
+  DEFAULT_SNOWFLAKE_BRIDGES,
+  pickRandom,
+} from './src/tor/bridges';
+import type {TransportType} from './src/tor/types';
 import {
   loadCachedBridges,
   saveCachedBridges,
   clearCachedBridges,
+  loadFetchedBridges,
+  saveFetchedBridges,
 } from './src/tor/bridgeCache';
 import {workManager} from './src/background/syncTask';
 import type {Draft, DraftStoreApi} from './src/feed/drafts';
@@ -133,6 +141,12 @@ function App(): React.JSX.Element {
     // blocked here and fall back to bridges.
     const DIRECT_BOOTSTRAP_TIMEOUT_MS = 60_000;
 
+    // Per-transport cold bootstrap deadline. WebTunnel/obfs4 load the consensus over a bridge in
+    // ~60-90s; Snowflake's WebRTC rendezvous is slower to provision, so it gets a longer ceiling
+    // before we give up on a tier and escalate.
+    const coldTimeoutFor = (transport: TransportType): number =>
+      transport === 'snowflake' ? 180_000 : 90_000;
+
     // Whether we currently WANT a live Tor connection. Set false while the app is backgrounded
     // (after the grace period) so the reconnect cascade stops cleanly instead of fighting the
     // deliberate shutdown. Every async step in the cascade re-checks this.
@@ -143,11 +157,21 @@ function App(): React.JSX.Element {
     // which is exactly how Tor failed to come back after the warm path expired.
     let cascadeRunning = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
-    // Set once we learn the network blocks DIRECT Tor's onion circuits (Tor bootstraps to 100%
-    // but the relay rendezvous circuit times out — "SOCKS: TTL expired"). When true the cascade
-    // skips direct and uses bridges, which disguise the traffic and get usable circuits on a
-    // throttling network. Sticky for the session so we don't flap back to a dead direct path.
-    let forceBridges = false;
+    // Transport fallback ladder position (PLAN.md §3.2). The cascade walks DOWN BRIDGE_LADDER
+    // (webtunnel → obfs4 → snowflake) as onion rendezvous keeps failing on the active transport:
+    //
+    //   bridgeStartTier = -1  → direct Tor is still allowed (tried ahead of any bridge).
+    //   bridgeStartTier =  0+ → direct has proven unusable for the onion on this network; start
+    //                           the cold cascade at this BRIDGE_LADDER index and never try direct.
+    //
+    // `activeTier` is the ladder index of whatever transport is currently connected (-1 = direct),
+    // so a later onion failure can escalate to exactly the NEXT tier. Both are sticky for the
+    // session so we never flap back to a path that already proved dead for the onion.
+    let bridgeStartTier = -1;
+    let activeTier = -1;
+    /** Ladder index of a transport (-1 for direct, which sits above the ladder). */
+    const tierOf = (transport: TransportType): number =>
+      transport === 'direct' ? -1 : BRIDGE_LADDER.indexOf(transport);
 
     // Pre-fetch fresh WebTunnel bridges into memory (not the verified persistent cache) so a
     // later cold fallback doesn't pay the moat round-trip. Runs in the background.
@@ -174,68 +198,119 @@ function App(): React.JSX.Element {
         bridgeLines: [],
         bootstrapTimeoutMs: DIRECT_BOOTSTRAP_TIMEOUT_MS,
       });
-      if (state === 'connected' && secureStorage) {
-        await saveCachedBridges(secureStorage, 'direct', []);
+      if (state === 'connected') {
+        activeTier = -1;
+        if (secureStorage) {
+          await saveCachedBridges(secureStorage, 'direct', []);
+        }
       }
       return state === 'connected';
     };
 
-    // The full cold cascade: WebTunnel (moat-fetched) → obfs4 (moat → CDN77 → GitHub, merged
-    // with the bundled pool). On success the exact working set is cached so the next launch
-    // can take the warm fast path above.
-    const coldConnect = async (): Promise<void> => {
-      let webtunnel = freshBridgesRef.current;
-      if (webtunnel.length === 0) {
-        webtunnel = await fetchFreshBridges('webtunnel');
-        if (webtunnel.length > 0) {
-          freshBridgesRef.current = webtunnel;
+    // Resolve the bridge lines to dial for a bridge transport. Sustainable fetching: prefer the
+    // in-memory prefetch / persistent fetched cache so a launch where moat is blocked can still
+    // reuse bridges fetched earlier, and only pay a fresh network fetch when nothing is cached.
+    //   webtunnel — moat-only (no bundled fallback); empty result means "skip this tier".
+    //   obfs4     — fetched set MERGED with a small bundled backstop, or bundled-only offline.
+    //   snowflake — bundled WebRTC bridges; needs no fetch.
+    const resolveBridges = async (transport: TransportType): Promise<string[]> => {
+      if (transport === 'snowflake') {
+        return [...DEFAULT_SNOWFLAKE_BRIDGES];
+      }
+      if (transport === 'webtunnel') {
+        if (freshBridgesRef.current.length > 0) {
+          return freshBridgesRef.current;
+        }
+        const cached = secureStorage ? await loadFetchedBridges(secureStorage, 'webtunnel') : null;
+        if (cached && cached.length > 0) {
+          freshBridgesRef.current = cached;
+          return cached;
+        }
+        const fresh = await fetchFreshBridges('webtunnel');
+        if (fresh.length > 0) {
+          freshBridgesRef.current = fresh;
+          if (secureStorage) {
+            await saveFetchedBridges(secureStorage, 'webtunnel', fresh);
+          }
+        }
+        return fresh;
+      }
+      // obfs4. Balance two failure modes: too many bridges (40+) overloads Tor's 32-circuit
+      // limit and stalls at 45-50%; too few RANDOM bundled bridges can be all-dead and stall at
+      // 2%. Use the fresh/cached collector set (current, almost always live) plus a small bundled
+      // backstop, staying well under 32 total.
+      let fresh = secureStorage ? (await loadFetchedBridges(secureStorage, 'obfs4')) ?? [] : [];
+      if (fresh.length === 0) {
+        fresh = await fetchFreshBridges('obfs4');
+        if (fresh.length > 0 && secureStorage) {
+          await saveFetchedBridges(secureStorage, 'obfs4', fresh);
         }
       }
-      if (!desiredConnected) {
-        return;
-      }
-      if (webtunnel.length > 0) {
-        const state = await manager.connect({transport: 'webtunnel', bridgeLines: webtunnel});
-        if (state === 'connected' && secureStorage) {
-          await saveCachedBridges(secureStorage, 'webtunnel', webtunnel);
-        }
-        return;
-      }
-      // moat blocked — try fetching fresh obfs4 bridges (moat → CDN77 → GitHub collector)
-      const freshObfs4 = await fetchFreshBridges('obfs4');
-      // Build the obfs4 bridge set, balancing two competing failure modes:
-      //   1. Too many bridges (40+) → Tor probes them all at once, hits its 32-circuit
-      //      limit, and stalls bootstrap at 45-50% until the timeout fires.
-      //   2. Too few RANDOM bundled bridges → only ~2 of the 34 bundled bridges are live
-      //      at any moment, so a random 8 can be all-dead and stall at 2% (conn_done_pt).
-      // The freshly fetched bridges (GitHub collector / moat) are current and almost always
-      // live, so use ALL of them first, then top up with a small random sample of bundled
-      // bridges as a backstop. The total stays well under 32 to avoid the circuit overload.
       const bundledTopUp = pickRandom(DEFAULT_OBFS4_BRIDGES, 6);
-      const obfs4Bridges =
-        freshObfs4.length > 0
-          ? [...new Set([...freshObfs4, ...bundledTopUp])]
-          : pickRandom(DEFAULT_OBFS4_BRIDGES, 8);
+      return fresh.length > 0
+        ? [...new Set([...fresh, ...bundledTopUp])]
+        : pickRandom(DEFAULT_OBFS4_BRIDGES, 8);
+    };
+
+    // Bring up a single bridge transport. Returns true once Tor bootstraps on it (records the
+    // ladder tier + caches the working set), false if it had no bridges to dial or failed to
+    // bootstrap. The caller decides whether to escalate to the next tier.
+    const connectTransport = async (transport: TransportType): Promise<boolean> => {
+      const bridgeLines = await resolveBridges(transport);
       if (!desiredConnected) {
-        return;
+        return false;
       }
-      const state = await manager.connect({transport: 'obfs4', bridgeLines: obfs4Bridges});
-      if (state === 'connected' && secureStorage) {
-        await saveCachedBridges(secureStorage, 'obfs4', obfs4Bridges);
+      if (bridgeLines.length === 0) {
+        return false; // e.g. WebTunnel with no fetchable bridges — skip this tier
+      }
+      const state = await manager.connect({
+        transport,
+        bridgeLines,
+        bootstrapTimeoutMs: coldTimeoutFor(transport),
+      });
+      if (state === 'connected') {
+        activeTier = tierOf(transport);
+        if (secureStorage) {
+          await saveCachedBridges(secureStorage, transport, bridgeLines);
+        }
+        return true;
+      }
+      return false;
+    };
+
+    // Walk the bridge ladder (webtunnel → obfs4 → snowflake) starting at `startTier`, stopping at
+    // the first transport that bootstraps Tor. After the preferred tier, the rest of the ladder is
+    // tried WITH WRAPAROUND so we always land on a transport that can at least bootstrap — never
+    // stuck cycling on a higher tier that won't even start (e.g. Snowflake when its broker is
+    // blocked). Each failed tier is torn down before the next so we never stack half-open starts.
+    const coldConnect = async (startTier: number): Promise<void> => {
+      const n = BRIDGE_LADDER.length;
+      const start = Math.max(0, Math.min(startTier, n - 1));
+      for (let k = 0; k < n; k++) {
+        if (!desiredConnected) {
+          return;
+        }
+        if (await connectTransport(BRIDGE_LADDER[(start + k) % n]!)) {
+          return;
+        }
+        if (!desiredConnected) {
+          return;
+        }
+        await manager.disconnect();
       }
     };
 
     // Connect with the best available transport, in reliability order:
     //   1. The last mode that actually bootstrapped (cached) — direct or a bridge set — under
     //      a warm deadline, so a relaunch reconnects immediately.
-    //   2. DIRECT Tor — fast and reliable on an open network.
-    //   3. The full cold bridge cascade (WebTunnel → obfs4) — for censored networks.
-    // Each step that fails drops to the next; on success the working mode is cached.
+    //   2. DIRECT Tor — fast and reliable on an open network (skipped once we've escalated).
+    //   3. The cold bridge ladder from the current tier (WebTunnel → obfs4 → Snowflake).
+    // Each step that fails drops to the next; on success the working mode + tier are recorded.
     const connectBest = async (): Promise<void> => {
       let cached = secureStorage ? await loadCachedBridges(secureStorage) : null;
-      // If direct Tor proved unusable for the onion this session, ignore a cached 'direct' and
-      // never try direct below — go straight to bridges.
-      if (forceBridges && cached?.transport === 'direct') {
+      // Once we've escalated to bridges, ignore a cached 'direct' and never try direct below —
+      // go straight to the bridge ladder.
+      if (bridgeStartTier >= 0 && cached?.transport === 'direct') {
         cached = null;
       }
       if (!desiredConnected) {
@@ -250,6 +325,7 @@ function App(): React.JSX.Element {
           bootstrapTimeoutMs: isDirect ? DIRECT_BOOTSTRAP_TIMEOUT_MS : WARM_BOOTSTRAP_TIMEOUT_MS,
         });
         if (state === 'connected') {
+          activeTier = tierOf(cached.transport);
           if (!isDirect) {
             void primeFreshBridges(); // warm the in-memory set for the next cold fallback
           }
@@ -269,8 +345,8 @@ function App(): React.JSX.Element {
         }
       }
       // Prefer direct Tor unless we just tried the cached direct mode, or direct has proven
-      // unusable for the onion on this network (then jump straight to bridges).
-      if (!triedDirect && !forceBridges) {
+      // unusable for the onion on this network (then jump straight to the bridge ladder).
+      if (!triedDirect && bridgeStartTier < 0) {
         if (await directConnect()) {
           return;
         }
@@ -282,8 +358,8 @@ function App(): React.JSX.Element {
           return;
         }
       }
-      // Direct Tor is blocked here — fall back to bridges.
-      await coldConnect();
+      // Direct Tor is blocked/escalated here — fall back to the bridge ladder.
+      await coldConnect(Math.max(0, bridgeStartTier));
     };
 
     const clearRetry = (): void => {
@@ -400,9 +476,14 @@ function App(): React.JSX.Element {
       // Consecutive relay connections that died WITHOUT ever delivering data. A streak while
       // Tor claims "connected" means the transport reaches Tor but not the onion (circuits
       // throttled, or a half-broken circuit whose WS opens but never carries frames) — so we
-      // escalate to bridges, which get usable circuits where direct can't on such networks.
+      // escalate DOWN the transport ladder to a more-evasive transport that can get usable
+      // onion circuits where the current one can't on this network.
       let relayFailureStreak = 0;
-      const RELAY_DATA_TIMEOUT_MS = 45_000;
+      // How long a relay WS may stay open without delivering a single frame before we treat it as
+      // a dead onion circuit. Generous (90s): an onion rendezvous over a throttled bridge can take
+      // well over a minute to carry its first frame, and giving up too early just churns circuits
+      // and never lets a slow-but-working rendezvous complete.
+      const RELAY_DATA_TIMEOUT_MS = 90_000;
       const startRelay = (): void => {
         if (relay !== null || manager.getState() !== 'connected') {
           return;
@@ -431,10 +512,19 @@ function App(): React.JSX.Element {
             if (!receivedData) {
               requestNewTorCircuit();
             }
-            // Last resort: if rotating circuits still can't reach the onion after several tries,
-            // the transport itself may be throttled — switch direct→bridges once.
-            if (relayFailureStreak >= 4 && !forceBridges && manager.getState() === 'connected') {
-              forceBridges = true;
+            // Escalation: if rotating circuits still can't reach the onion after several tries,
+            // this transport's circuits are throttled/blocked for onion rendezvous — climb DOWN
+            // the ladder to the next, more-evasive transport (direct → webtunnel → obfs4 →
+            // snowflake) and reconnect there. At the bottom (snowflake) we stop escalating and
+            // keep rotating circuits, since there is nothing slower-but-more-reachable to try.
+            const nextTier = Math.max(0, activeTier + 1);
+            if (
+              relayFailureStreak >= 4 &&
+              nextTier < BRIDGE_LADDER.length &&
+              nextTier > bridgeStartTier &&
+              manager.getState() === 'connected'
+            ) {
+              bridgeStartTier = nextTier;
               relayFailureStreak = 0;
               if (secureStorage) {
                 void clearCachedBridges(secureStorage);
@@ -465,15 +555,31 @@ function App(): React.JSX.Element {
           relay = new RelayClient(socket, store, {
             plan: createFeedAndDmPlan({store, getMyPubkey: () => runtime.getPubkey()}),
           });
-          relay.onEvent(ev => {
+          // A live onion circuit is proven by EITHER a delivered EVENT or an EOSE. EOSE means the
+          // relay accepted our subscription and finished its (possibly EMPTY) backlog — which is a
+          // perfectly healthy connection. Without counting EOSE, a relay that simply has no NEW
+          // events since our cache high-water mark delivers only EOSE, leaves receivedData false,
+          // and the watchdog kills a working connection — churning the cascade forever on a
+          // network where the onion is actually reachable. (The watchdog still fires for a WS that
+          // opens but carries NO frame at all — a genuinely half-broken rendezvous circuit.)
+          const markRelayAlive = (): void => {
             receivedData = true;
             relayFailureStreak = 0;
             if (dataWatchdog !== undefined) {
               clearTimeout(dataWatchdog);
               dataWatchdog = undefined;
             }
-            // If this is one of our own optimistic writes echoed back, it's now fully delivered.
+          };
+          relay.onSynced(markRelayAlive);
+          // EVERY received event (incl. a duplicate echo of our own optimistic write) proves the
+          // circuit is alive AND confirms delivery. Keyed off onSeen, NOT onEvent: our own post is
+          // already in the store, so the relay's echo dedupes and never reaches onEvent — which is
+          // exactly why the send indicator used to hang at "accepted" forever.
+          relay.onSeen(ev => {
+            markRelayAlive();
             runtime.markEchoed(ev.id);
+          });
+          relay.onEvent(() => {
             runtime.notifyStoreChanged();
           });
           // Retry the enrollment bind AND any posts that failed to send while offline, so a

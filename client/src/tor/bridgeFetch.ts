@@ -22,8 +22,13 @@ import type {TransportType} from './types';
 const MOAT_PATH = '/moat/circumvention/settings';
 const MOAT_DIRECT = `https://bridges.torproject.org${MOAT_PATH}`;
 const MOAT_FRONTED = `https://1098762253.rsc.cdn77.org${MOAT_PATH}`;
-const GITHUB_OBFS4_URL =
-  'https://raw.githubusercontent.com/scriptzteam/Tor-Bridges-Collector/main/bridges-obfs4';
+// Community obfs4 bridge collectors, tried in order. The scriptzteam repo has used both `main`
+// and `master` as its default branch over its life, and raw.githubusercontent.com serves them
+// at different ref paths — listing both means a branch rename can't silently break the fetch.
+const GITHUB_OBFS4_URLS = [
+  'https://raw.githubusercontent.com/scriptzteam/Tor-Bridges-Collector/main/bridges-obfs4',
+  'https://raw.githubusercontent.com/scriptzteam/Tor-Bridges-Collector/master/bridges-obfs4',
+] as const;
 
 const CONTENT_TYPE = 'application/vnd.api+json';
 
@@ -66,11 +71,11 @@ function shuffleSlice(arr: string[], n: number): string[] {
   return copy.slice(0, Math.min(n, copy.length));
 }
 
-async function fetchGithubObfs4Bridges(timeoutMs: number): Promise<string[]> {
+async function fetchOneGithubObfs4(url: string, timeoutMs: number): Promise<string[]> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const resp = await fetch(GITHUB_OBFS4_URL, {signal: controller.signal});
+    const resp = await fetch(url, {signal: controller.signal});
     if (!resp.ok) throw new Error(`github HTTP ${resp.status}`);
     const text = await resp.text();
     const lines = text
@@ -78,10 +83,24 @@ async function fetchGithubObfs4Bridges(timeoutMs: number): Promise<string[]> {
       .map(l => l.trim())
       .filter(l => l.startsWith('obfs4 '));
     if (lines.length === 0) throw new Error('github: empty bridge list');
-    return shuffleSlice(lines, 10);
+    return lines;
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function fetchGithubObfs4Bridges(timeoutMs: number): Promise<string[]> {
+  let lastErr: unknown;
+  for (const url of GITHUB_OBFS4_URLS) {
+    try {
+      // Return a random subset so different clients present different bridge sets, and a
+      // generous 12 so enough survive the live/dead churn of a public collector.
+      return shuffleSlice(await fetchOneGithubObfs4(url, timeoutMs), 12);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr ?? new Error('github: all obfs4 mirrors failed');
 }
 
 /**

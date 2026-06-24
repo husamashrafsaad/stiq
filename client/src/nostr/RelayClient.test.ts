@@ -77,6 +77,26 @@ describe('RelayClient', () => {
     expect(received).toEqual([post.id]);
   });
 
+  it('fires onSeen for every received event including duplicate echoes', () => {
+    const socket = new FakeRelaySocket();
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(socket, store);
+    const seen: string[] = [];
+    const stored: string[] = [];
+    client.onSeen(e => seen.push(e.id));
+    client.onEvent(e => stored.push(e.id));
+
+    socket.simulateOpen();
+    const post = makePost('echo of our own write', 1000);
+    socket.emitEvent('feed', post);
+    socket.emitEvent('feed', post); // duplicate — e.g. relay echoing our optimistic write back
+
+    // onEvent dedupes (store changed once); onSeen fires for BOTH so echo-confirmation works
+    // even though the event is already in the store.
+    expect(stored).toEqual([post.id]);
+    expect(seen).toEqual([post.id, post.id]);
+  });
+
   it('drops events with a forged signature', () => {
     const socket = new FakeRelaySocket();
     const store = new InMemoryEventStore();

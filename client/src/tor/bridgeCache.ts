@@ -17,6 +17,68 @@ const CACHE_ITEM = 'stiq.tor.bridges';
 /** Ignore caches older than this — rotated bridges go stale, and warm-fail→cold recovers. */
 const MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 
+/**
+ * Sustainable fetched-bridge cache (separate from the last-working cache above).
+ *
+ * `saveCachedBridges` only records the ONE set that actually bootstrapped. But fetching fresh
+ * bridges (moat → CDN77 → GitHub) is the fragile, network-dependent step — and WebTunnel bridges
+ * in particular come ONLY from moat, which is often blocked on the very networks that need them.
+ * So we also persist every freshly-fetched set per transport, with a shorter refresh TTL: a later
+ * launch where moat is blocked can still reuse the WebTunnel/obfs4 bridges we fetched earlier
+ * instead of being forced straight down to the bundled obfs4 pool. Refreshed opportunistically
+ * once the TTL lapses.
+ */
+const FETCHED_PREFIX = 'stiq.tor.fetched.';
+const FETCHED_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+interface FetchedEntry {
+  bridgeLines: string[];
+  savedAt: number;
+}
+
+/** Cached freshly-fetched bridges for a transport, or null if absent/expired/corrupt. */
+export async function loadFetchedBridges(
+  storage: SecureStorage,
+  transport: TransportType,
+): Promise<string[] | null> {
+  try {
+    const raw = await storage.getItem(FETCHED_PREFIX + transport);
+    if (!raw) {
+      return null;
+    }
+    const parsed = JSON.parse(raw) as Partial<FetchedEntry>;
+    if (
+      !parsed ||
+      !Array.isArray(parsed.bridgeLines) ||
+      parsed.bridgeLines.length === 0 ||
+      typeof parsed.savedAt !== 'number' ||
+      Date.now() - parsed.savedAt > FETCHED_MAX_AGE_MS
+    ) {
+      return null;
+    }
+    return parsed.bridgeLines;
+  } catch {
+    return null;
+  }
+}
+
+/** Persist a freshly-fetched bridge set for a transport. Best-effort; ignores empty sets. */
+export async function saveFetchedBridges(
+  storage: SecureStorage,
+  transport: TransportType,
+  bridgeLines: string[],
+): Promise<void> {
+  if (bridgeLines.length === 0) {
+    return;
+  }
+  try {
+    const payload: FetchedEntry = {bridgeLines, savedAt: Date.now()};
+    await storage.setItem(FETCHED_PREFIX + transport, JSON.stringify(payload));
+  } catch {
+    // best effort
+  }
+}
+
 export interface CachedBridges {
   transport: TransportType;
   bridgeLines: string[];

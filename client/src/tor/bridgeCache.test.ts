@@ -3,6 +3,8 @@ import {
   loadCachedBridges,
   saveCachedBridges,
   clearCachedBridges,
+  loadFetchedBridges,
+  saveFetchedBridges,
 } from './bridgeCache';
 
 const BRIDGES = ['webtunnel 1.2.3.4:443 AA...'];
@@ -64,5 +66,37 @@ describe('bridgeCache', () => {
     const loaded = await loadCachedBridges(storage);
     expect(loaded!.transport).toBe('webtunnel');
     expect(loaded!.bridgeLines).toEqual(BRIDGES);
+  });
+
+  describe('fetched-bridge cache', () => {
+    it('round-trips fetched bridges per transport', async () => {
+      const storage = new InMemorySecureStorage();
+      await saveFetchedBridges(storage, 'webtunnel', BRIDGES);
+      expect(await loadFetchedBridges(storage, 'webtunnel')).toEqual(BRIDGES);
+      // Keyed by transport — a different transport is independent.
+      expect(await loadFetchedBridges(storage, 'obfs4')).toBeNull();
+    });
+
+    it('ignores empty sets on save', async () => {
+      const storage = new InMemorySecureStorage();
+      await saveFetchedBridges(storage, 'webtunnel', []);
+      expect(await loadFetchedBridges(storage, 'webtunnel')).toBeNull();
+    });
+
+    it('expires fetched bridges after the refresh TTL (24h)', async () => {
+      const storage = new InMemorySecureStorage();
+      const stale = Date.now() - 25 * 60 * 60 * 1000;
+      await storage.setItem(
+        'stiq.tor.fetched.webtunnel',
+        JSON.stringify({bridgeLines: BRIDGES, savedAt: stale}),
+      );
+      expect(await loadFetchedBridges(storage, 'webtunnel')).toBeNull();
+    });
+
+    it('returns null on corrupt stored data', async () => {
+      const storage = new InMemorySecureStorage();
+      await storage.setItem('stiq.tor.fetched.obfs4', 'not-json{{{');
+      expect(await loadFetchedBridges(storage, 'obfs4')).toBeNull();
+    });
   });
 });

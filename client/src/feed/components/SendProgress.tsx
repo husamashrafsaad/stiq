@@ -1,34 +1,68 @@
 /**
- * SendProgress — delivery indicator for an optimistic write, shown as a small circular ring
- * that fills as the event progresses:
- *   sending  → ~2/5  (in flight to the relay over Tor)
- *   accepted → ~4/5  (relay returned OK)
- *   confirmed→  5/5  (echoed back to this device — fully delivered; then it disappears)
- *   failed   →  red, with Retry + Cancel
+ * SendProgress — delivery indicator for an optimistic write.
  *
- * No SVG dependency: the ring is a rounded, clipped circle with a bottom-anchored fill that
- * rises with progress.
+ * Two visible states, by design:
+ *   in flight (sending / accepted) → a thin indeterminate progress bar
+ *   confirmed                      → a brief ✓ that fades out (post is simply there afterwards)
+ *   failed                         → red "failed" with Retry and Cancel (Cancel = stop retrying)
+ *
+ * There is intentionally no cancel control while a send is in flight; cancelling is only offered
+ * after a failure. No SVG dependency — the bar is a clipped track with a sliding segment.
  */
-import React from 'react';
-import {Pressable, StyleSheet, Text, View} from 'react-native';
+import React, {useEffect, useRef} from 'react';
+import {Animated, Easing, Pressable, StyleSheet, Text, View} from 'react-native';
 import {colors, type as typeScale, weight} from '../../ui/theme';
 import type {SendStatus} from '../../nostr/outbox';
-
-const FILL: Record<Exclude<SendStatus, 'failed'>, number> = {
-  sending: 0.4,
-  accepted: 0.8,
-  confirmed: 1,
-};
 
 export interface SendProgressProps {
   status?: SendStatus;
   onRetry?: () => void;
+  /** Stop retrying / dismiss after a failure. */
   onCancel?: () => void;
-  /** Compact variant (e.g. inline in a channel message). */
+  /** Nominal scale; the bar width derives from it (kept for call-site compatibility). */
   size?: number;
 }
 
 export function SendProgress({status, onRetry, onCancel, size = 16}: SendProgressProps): React.JSX.Element | null {
+  const trackWidth = Math.round(size * 2.6);
+  const segWidth = Math.round(trackWidth * 0.4);
+  const slide = useRef(new Animated.Value(0)).current;
+  const fade = useRef(new Animated.Value(1)).current;
+
+  const inFlight = status === 'sending' || status === 'accepted';
+  const confirmed = status === 'confirmed';
+
+  // Indeterminate sliding segment while the send is in flight.
+  useEffect(() => {
+    if (!inFlight) return;
+    slide.setValue(0);
+    const anim = Animated.loop(
+      Animated.timing(slide, {
+        toValue: 1,
+        duration: 950,
+        easing: Easing.inOut(Easing.ease),
+        useNativeDriver: true,
+      }),
+    );
+    anim.start();
+    return () => anim.stop();
+  }, [inFlight, slide]);
+
+  // On success: hold the ✓ briefly, then fade it out.
+  useEffect(() => {
+    if (!confirmed) return;
+    fade.setValue(1);
+    const anim = Animated.timing(fade, {
+      toValue: 0,
+      duration: 450,
+      delay: 900,
+      easing: Easing.in(Easing.ease),
+      useNativeDriver: true,
+    });
+    anim.start();
+    return () => anim.stop();
+  }, [confirmed, fade]);
+
   if (!status) return null;
 
   if (status === 'failed') {
@@ -49,36 +83,32 @@ export function SendProgress({status, onRetry, onCancel, size = 16}: SendProgres
     );
   }
 
-  const fill = FILL[status];
-  const ring = (
-    <View style={[s.ring, {width: size, height: size, borderRadius: size / 2}]}>
-      <View style={[s.fill, {height: `${fill * 100}%`}]} />
+  if (confirmed) {
+    return <Animated.Text style={[s.check, {opacity: fade}]}>✓</Animated.Text>;
+  }
+
+  // In flight: thin indeterminate bar.
+  const translateX = slide.interpolate({
+    inputRange: [0, 1],
+    outputRange: [-segWidth, trackWidth],
+  });
+  return (
+    <View style={[s.track, {width: trackWidth}]} accessibilityLabel="sending">
+      <Animated.View style={[s.segment, {width: segWidth, transform: [{translateX}]}]} />
     </View>
   );
-
-  // While in flight (not yet confirmed) the user can cancel the send.
-  if (status !== 'confirmed' && onCancel) {
-    return (
-      <Pressable style={s.row} onPress={onCancel} hitSlop={6} accessibilityLabel="cancel sending">
-        {ring}
-        <Text style={s.cancelInline}>✕</Text>
-      </Pressable>
-    );
-  }
-  return ring;
 }
 
 const s = StyleSheet.create({
-  row: {flexDirection: 'row', alignItems: 'center', gap: 4},
-  ring: {
-    borderWidth: 1.5,
-    borderColor: colors.accent,
-    backgroundColor: 'transparent',
+  track: {
+    height: 3,
+    borderRadius: 1.5,
+    backgroundColor: colors.border,
     overflow: 'hidden',
-    justifyContent: 'flex-end',
+    justifyContent: 'center',
   },
-  fill: {width: '100%', backgroundColor: colors.accent},
-  cancelInline: {color: colors.textMuted, fontSize: typeScale.caption},
+  segment: {height: 3, borderRadius: 1.5, backgroundColor: colors.accent},
+  check: {color: colors.accent, fontSize: typeScale.caption, fontWeight: weight.semibold},
   failedRow: {flexDirection: 'row', alignItems: 'center', gap: 8},
   failedText: {fontSize: typeScale.micro + 1, color: colors.danger, fontWeight: weight.semibold},
   retry: {fontSize: typeScale.micro + 1, color: colors.accent, fontWeight: weight.semibold},
