@@ -78,6 +78,7 @@ async function requestNotificationPermission(): Promise<void> {
 const INITIAL: AppSnapshot = {
   enrolled: false,
   lock: 'locked',
+  pinEnabled: true,
   feed: {items: [], log: []},
   inbox: [],
   channels: [],
@@ -652,6 +653,7 @@ function App(): React.JSX.Element {
     <AppShell
       enrolled={snapshot.enrolled}
       lock={snapshot.lock}
+      pinEnabled={snapshot.pinEnabled}
       connection={connection}
       feed={snapshot.feed}
       inbox={snapshot.inbox}
@@ -664,6 +666,9 @@ function App(): React.JSX.Element {
       onEnroll={async (session, pin, duressPin) => {
         await runtimeRef.current?.completeEnrollment(session, pin, duressPin);
       }}
+      onSetPinEnabled={enabled => { void runtimeRef.current?.setPinEnabled(enabled); }}
+      onVerifyPin={async pin => (await runtimeRef.current?.verifyPin(pin)) ?? false}
+      onWipe={() => { void runtimeRef.current?.wipeAllData(); }}
       onUserActivity={() => runtimeRef.current?.touch()}
       onSubmitPin={async pin =>
         (await runtimeRef.current?.submitPin(pin)) ?? 'rejected'

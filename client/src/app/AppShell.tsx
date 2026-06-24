@@ -42,6 +42,14 @@ export interface AppShellProps {
   incomingResponseCode?: string | null;
   onResponseCodeConsumed?: () => void;
   onEnroll?: (session: Session, pin: string, duressPin: string) => Promise<void>;
+  /** Whether PIN lock screen is enabled (false → skip straight to feed). */
+  pinEnabled?: boolean;
+  /** Toggle PIN lock screen on/off. */
+  onSetPinEnabled?: (enabled: boolean) => void;
+  /** Verify that a PIN string matches the standard slot (returns true/false). */
+  onVerifyPin?: (pin: string) => Promise<boolean>;
+  /** Emergency wipe — destroys all local data and resets to fresh-install state. */
+  onWipe?: () => void;
   /** Verifies a PIN on the lock screen (standard unlock vs duress wipe). */
   onSubmitPin?: (pin: string) => Promise<UnlockOutcome>;
   /** Called on any user interaction; resets the auto-lock inactivity timer. */
@@ -65,7 +73,7 @@ export interface AppShellProps {
 }
 
 export function AppShell(props: AppShellProps): React.JSX.Element {
-  const screen = resolveScreen({enrolled: props.enrolled, lock: props.lock});
+  const screen = resolveScreen({enrolled: props.enrolled, lock: props.lock, pinEnabled: props.pinEnabled});
   switch (screen) {
     case 'onboarding':
       return (
@@ -105,6 +113,10 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetGuide={props.onGetGuide}
           draftStore={props.draftStore}
           onSetDisplayName={props.onSetDisplayName}
+          pinEnabled={props.pinEnabled}
+          onSetPinEnabled={props.onSetPinEnabled}
+          onVerifyPin={props.onVerifyPin}
+          onWipe={props.onWipe}
         />
       );
   }

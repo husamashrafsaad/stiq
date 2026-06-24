@@ -9,11 +9,11 @@ import type {LockState} from '../lock/autolock';
 
 export type Screen = 'onboarding' | 'lock' | 'feed';
 
-export function resolveScreen(input: {enrolled: boolean; lock: LockState}): Screen {
+export function resolveScreen(input: {enrolled: boolean; lock: LockState; pinEnabled?: boolean}): Screen {
   if (!input.enrolled) {
     return 'onboarding';
   }
-  if (input.lock === 'locked') {
+  if (input.lock === 'locked' && input.pinEnabled !== false) {
     return 'lock';
   }
   return 'feed';

@@ -17,6 +17,7 @@ import {
   StyleSheet,
   Switch,
   Text,
+  TextInput,
   View,
 } from 'react-native';
 import {colors, darkColors, lightColors, radius, space, type as typeScale, weight, type ColorMode, type Palette} from '../../ui/theme';
@@ -39,8 +40,12 @@ export interface SettingsScreenProps {
   onClearEventCache?: () => void;
   /** Whether PIN lock is currently enabled. */
   pinEnabled?: boolean;
-  /** Toggle the PIN lock on/off (requires PIN verification externally). */
+  /** Toggle the PIN lock on/off. When disabling, the user is prompted to verify their PIN first. */
   onSetPinEnabled?: (enabled: boolean) => void;
+  /** Verify that a PIN string matches the standard slot. */
+  onVerifyPin?: (pin: string) => Promise<boolean>;
+  /** Emergency kill switch — wipes all local data and resets the app. */
+  onWipe?: () => void;
 }
 
 export function SettingsScreen({
@@ -55,8 +60,14 @@ export function SettingsScreen({
   onClearEventCache,
   pinEnabled,
   onSetPinEnabled,
+  onVerifyPin,
+  onWipe,
 }: SettingsScreenProps): React.JSX.Element {
   const [clearing, setClearing] = useState(false);
+  // PIN verification dialog — shown when the user tries to disable PIN lock
+  const [pinDialogVisible, setPinDialogVisible] = useState(false);
+  const [pinInput, setPinInput] = useState('');
+  const [pinError, setPinError] = useState(false);
 
   const handleClearMedia = (): void => {
     Alert.alert(
@@ -89,9 +100,44 @@ export function SettingsScreen({
   };
 
   const handlePinToggle = (value: boolean): void => {
-    if (onSetPinEnabled) {
-      onSetPinEnabled(value);
+    if (!onSetPinEnabled) return;
+    if (value) {
+      // Re-enabling PIN: no verification needed
+      onSetPinEnabled(true);
+    } else if (onVerifyPin) {
+      // Disabling PIN: require current PIN first
+      setPinInput('');
+      setPinError(false);
+      setPinDialogVisible(true);
+    } else {
+      onSetPinEnabled(false);
     }
+  };
+
+  const confirmPinDisable = async (): Promise<void> => {
+    if (!onVerifyPin || !onSetPinEnabled) return;
+    const ok = await onVerifyPin(pinInput);
+    if (ok) {
+      setPinDialogVisible(false);
+      onSetPinEnabled(false);
+    } else {
+      setPinError(true);
+    }
+  };
+
+  const handleWipe = (): void => {
+    Alert.alert(
+      'Wipe all data?',
+      'This will permanently delete your keys, messages, and all cached data. The app will reset to its initial state. This cannot be undone.',
+      [
+        {text: 'Cancel', style: 'cancel'},
+        {
+          text: 'Wipe everything',
+          style: 'destructive',
+          onPress: () => { onWipe?.(); onClose(); },
+        },
+      ],
+    );
   };
 
   const c: Palette = colorMode === 'light' ? lightColors : darkColors;
@@ -159,24 +205,36 @@ export function SettingsScreen({
             />
 
             {/* ── Security ───────────────────────────────── */}
-            {onSetPinEnabled !== undefined && (
+            {(onSetPinEnabled !== undefined || onWipe !== undefined) && (
               <>
                 <SectionHeader label="SECURITY" color={c.textMuted} />
-                <View style={[s.row, {backgroundColor: c.surfaceAlt}]}>
-                  <Text style={s.rowIcon}>🔒</Text>
-                  <View style={s.rowBody}>
-                    <Text style={[s.rowLabel, {color: c.textPrimary}]}>PIN lock</Text>
-                    <Text style={[s.rowSub, {color: c.textSecondary}]}>
-                      {pinEnabled ? 'App locks when idle' : 'Lock screen disabled'}
-                    </Text>
+                {onSetPinEnabled !== undefined && (
+                  <View style={[s.row, {backgroundColor: c.surfaceAlt}]}>
+                    <Text style={s.rowIcon}>🔒</Text>
+                    <View style={s.rowBody}>
+                      <Text style={[s.rowLabel, {color: c.textPrimary}]}>PIN lock</Text>
+                      <Text style={[s.rowSub, {color: c.textSecondary}]}>
+                        {pinEnabled ? 'App locks when idle' : 'Lock screen disabled'}
+                      </Text>
+                    </View>
+                    <Switch
+                      value={pinEnabled ?? true}
+                      onValueChange={handlePinToggle}
+                      trackColor={{false: c.border, true: c.accent}}
+                      thumbColor={c.onAccent}
+                    />
                   </View>
-                  <Switch
-                    value={pinEnabled ?? true}
-                    onValueChange={handlePinToggle}
-                    trackColor={{false: c.border, true: c.accent}}
-                    thumbColor={c.onAccent}
+                )}
+                {onWipe !== undefined && (
+                  <SettingsRow
+                    icon="💥"
+                    label="Wipe all data"
+                    subtitle="Erase keys, messages, and cache"
+                    onPress={handleWipe}
+                    destructive
+                    c={c}
                   />
-                </View>
+                )}
               </>
             )}
 
@@ -184,6 +242,41 @@ export function SettingsScreen({
           </ScrollView>
         </Pressable>
       </Pressable>
+
+      {/* PIN verification dialog — shown when disabling PIN lock */}
+      <Modal visible={pinDialogVisible} transparent animationType="fade" onRequestClose={() => setPinDialogVisible(false)}>
+        <Pressable style={s.pinOverlay} onPress={() => setPinDialogVisible(false)}>
+          <Pressable style={[s.pinDialog, {backgroundColor: c.surface}]}>
+            <Text style={[s.pinDialogTitle, {color: c.textPrimary}]}>Confirm your PIN</Text>
+            <Text style={[s.pinDialogSub, {color: c.textSecondary}]}>
+              Enter your current PIN to disable the lock screen.
+            </Text>
+            <TextInput
+              style={[s.pinInput, {color: c.textPrimary, borderColor: pinError ? colors.danger : c.border}]}
+              value={pinInput}
+              onChangeText={v => { setPinInput(v); setPinError(false); }}
+              placeholder="PIN"
+              placeholderTextColor={c.textMuted}
+              secureTextEntry
+              keyboardType="number-pad"
+              autoFocus
+              onSubmitEditing={() => { void confirmPinDisable(); }}
+              returnKeyType="done"
+            />
+            {pinError && (
+              <Text style={s.pinErrorText}>Incorrect PIN. Try again.</Text>
+            )}
+            <View style={s.pinDialogActions}>
+              <Pressable style={[s.pinDialogBtn, {backgroundColor: c.surfaceAlt}]} onPress={() => setPinDialogVisible(false)}>
+                <Text style={[s.pinDialogBtnText, {color: c.textSecondary}]}>Cancel</Text>
+              </Pressable>
+              <Pressable style={[s.pinDialogBtn, {backgroundColor: colors.danger}]} onPress={() => { void confirmPinDisable(); }}>
+                <Text style={[s.pinDialogBtnText, {color: '#fff'}]}>Disable PIN</Text>
+              </Pressable>
+            </View>
+          </Pressable>
+        </Pressable>
+      </Modal>
     </Modal>
   );
 }
@@ -277,4 +370,24 @@ const s = StyleSheet.create({
   rowSub: {fontSize: typeScale.caption, marginTop: 2},
   rowChevron: {fontSize: 20},
   bottomPad: {height: 32},
+
+  // PIN verification dialog
+  pinOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'center', alignItems: 'center'},
+  pinDialog: {width: '82%', borderRadius: radius.lg, padding: space.lg, gap: space.md},
+  pinDialogTitle: {fontSize: typeScale.subheading, fontWeight: weight.bold},
+  pinDialogSub: {fontSize: typeScale.label, lineHeight: 20},
+  pinInput: {
+    borderWidth: 1,
+    borderRadius: radius.sm,
+    paddingHorizontal: space.md,
+    paddingVertical: space.sm,
+    fontSize: typeScale.subheading,
+    fontWeight: weight.bold,
+    letterSpacing: 8,
+    textAlign: 'center',
+  },
+  pinErrorText: {fontSize: typeScale.caption, color: colors.danger},
+  pinDialogActions: {flexDirection: 'row', gap: space.sm, justifyContent: 'flex-end'},
+  pinDialogBtn: {borderRadius: radius.sm, paddingHorizontal: space.lg, paddingVertical: space.sm},
+  pinDialogBtnText: {fontSize: typeScale.label, fontWeight: weight.semibold},
 });

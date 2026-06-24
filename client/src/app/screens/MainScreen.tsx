@@ -94,6 +94,14 @@ export interface MainScreenProps {
   onGetGuide?: () => {title: string; content: string} | null;
   draftStore?: DraftStoreApi;
   onSetDisplayName?: (name: string) => void;
+  /** Whether the PIN lock screen is currently enabled. */
+  pinEnabled?: boolean;
+  /** Toggle the PIN lock screen on/off. */
+  onSetPinEnabled?: (enabled: boolean) => void;
+  /** Verify that a PIN string matches the standard slot. */
+  onVerifyPin?: (pin: string) => Promise<boolean>;
+  /** Emergency wipe — destroys all local data. */
+  onWipe?: () => void;
 }
 
 export function MainScreen({
@@ -122,6 +130,10 @@ export function MainScreen({
   draftStore,
   onSetDisplayName,
   onGetDisplayName,
+  pinEnabled,
+  onSetPinEnabled,
+  onVerifyPin,
+  onWipe,
 }: MainScreenProps): React.JSX.Element {
   const {colorMode, setColorMode} = useTheme();
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -239,6 +251,10 @@ export function MainScreen({
         onOpenDrafts={() => { void openDrafts(); }}
         colorMode={colorMode}
         onSetColorMode={setColorMode}
+        pinEnabled={pinEnabled}
+        onSetPinEnabled={onSetPinEnabled}
+        onVerifyPin={onVerifyPin}
+        onWipe={onWipe}
       />
       <View style={[styles.banner, isOnline(connection) ? styles.bannerOn : styles.bannerOff]}>
         <Text style={styles.bannerText}>{describeConnection(connection)}</Text>

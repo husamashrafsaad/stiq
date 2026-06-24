@@ -47,6 +47,7 @@ import {buildThread, type CommentNode} from '../feed/thread';
 import {buildProfile, type Profile} from '../profile/profile';
 import {storePendingBind, loadPendingBind, clearPendingBind} from '../onboarding/pendingBind';
 import {Outbox, type SendStatus} from '../nostr/outbox';
+import {loadPinEnabled, savePinEnabled} from '../lock/pinPrefs';
 
 const EMPTY_FEED: Feed = {items: [], log: []};
 
@@ -72,6 +73,8 @@ export interface AppRuntimeDeps {
 export interface AppSnapshot {
   enrolled: boolean;
   lock: LockState;
+  /** Whether the PIN lock screen is enabled. When false, the app skips the lock screen entirely. */
+  pinEnabled: boolean;
   feed: Feed;
   inbox: Conversation[];
   channels: Channel[];
@@ -98,6 +101,7 @@ export class AppRuntime {
   /** Pending "confirmed ring lingers then clears" timers, cleared on dispose. */
   private readonly confirmTimers = new Set<ReturnType<typeof setTimeout>>();
   private enrolled = false;
+  private pinEnabled = true;
   private inbox: Conversation[] = [];
   /**
    * Messages WE sent, keyed by recipient pubkey. A sent DM is gift-wrapped to the recipient,
@@ -140,6 +144,7 @@ export class AppRuntime {
   /** Read persisted state (enrollment + outbox) and publish the first snapshot. */
   async init(): Promise<void> {
     this.enrolled = this.identity ? await this.identity.isEnrolled() : false;
+    this.pinEnabled = await loadPinEnabled();
     await this.loadPubkey();
     await this.outbox.load();
     await this.displayNames.load();
@@ -276,6 +281,7 @@ export class AppRuntime {
     return {
       enrolled: this.enrolled,
       lock: this.autolock.getState(),
+      pinEnabled: this.pinEnabled,
       feed: this.enrolled ? buildFeed(this.deps.store, moderators, this.myPubkey) : EMPTY_FEED,
       inbox: this.enrolled ? this.inbox : [],
       channels: this.enrolled ? this.listChannels() : [],
@@ -504,6 +510,38 @@ export class AppRuntime {
     }
     this.emit();
     return outcome;
+  }
+
+  /** Toggle PIN lock screen on/off. Persists the choice to AsyncStorage. */
+  async setPinEnabled(enabled: boolean): Promise<void> {
+    this.pinEnabled = enabled;
+    await savePinEnabled(enabled);
+    this.emit();
+  }
+
+  /** Verify whether a PIN matches the standard slot (no side effects). */
+  async verifyPin(pin: string): Promise<boolean> {
+    if (!this.pins) return false;
+    return (await this.pins.verify(pin)) === 'standard';
+  }
+
+  /**
+   * Emergency kill switch: wipes all local data exactly as the duress PIN would.
+   * Resets to fresh-install state. Use from Settings → Security.
+   */
+  async wipeAllData(): Promise<void> {
+    if (!this.identity || !this.pins || !this.deps.secureStorage) return;
+    await performDuressWipe({
+      identity: this.identity,
+      pins: this.pins,
+      cache: this.deps.store,
+      cacheFile: {wipe: () => wipeEncryptedCache(this.deps.secureStorage!)},
+      session: this.sessions,
+    });
+    this.enrolled = false;
+    this.myPubkey = undefined;
+    this.inbox = [];
+    this.emit();
   }
 
   /** Call when the cache changes (e.g. RelayClient.onEvent) to refresh the feed. */
