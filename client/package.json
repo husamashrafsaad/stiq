@@ -14,7 +14,7 @@
   "dependencies": {
     "@cloudflare/blindrsa-ts": "^0.4.5",
     "@op-engineering/op-sqlite": "^11.2.7",
-    "@react-native-async-storage/async-storage": "^3.1.1",
+    "@react-native-async-storage/async-storage": "2.1.2",
     "@react-native-clipboard/clipboard": "^1.16.3",
     "node-forge": "^1.4.0",
     "nostr-tools": "^2.10.0",
