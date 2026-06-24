@@ -246,7 +246,8 @@ export function ComposerScreen({
               </View>
               {!labelChoices.includes('insight') && (
                 <Text style={s.labelInsightHint}>
-                  Insight unlocks at 3+ paragraphs (≥150 chars each) and 550+ total characters.
+                  Insight unlocks once the body is long-form: 400+ characters across a few
+                  paragraphs (or several sentences).
                 </Text>
               )}
             </View>
