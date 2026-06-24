@@ -53,7 +53,6 @@ import {
 } from './src/tor/bridgeCache';
 import {workManager} from './src/background/syncTask';
 import type {Draft, DraftStoreApi} from './src/feed/drafts';
-import {setNotificationProvider} from './src/notifications/notifications';
 
 function tryCreateSecureStorage(): SecureStorage | null {
   try {
@@ -631,33 +630,21 @@ function App(): React.JSX.Element {
         return;
       }
 
-      // Activate local notifications via @notifee/react-native if the native module is built.
-      // The try/catch means missing the dep is a silent no-op — install @notifee/react-native
-      // and rebuild Android to enable. Three Android channels map to the three event types.
-      try {
-        /* eslint-disable @typescript-eslint/no-require-imports, @typescript-eslint/no-var-requires */
-        const notifee = (require('@notifee/react-native') as {default: {
-          createChannel(opts: {id: string; name: string}): Promise<string>;
-          displayNotification(opts: {
-            title: string;
-            body: string;
-            android: {channelId: string; pressAction: {id: string}};
-          }): Promise<void>;
-        }}).default;
-        /* eslint-enable @typescript-eslint/no-require-imports, @typescript-eslint/no-var-requires */
-        void notifee.createChannel({id: 'dm', name: 'Direct Messages'});
-        void notifee.createChannel({id: 'channel', name: 'Channel Broadcasts'});
-        void notifee.createChannel({id: 'comment', name: 'Comment Replies'});
-        setNotificationProvider(async (title, body, channelId) => {
-          await notifee.displayNotification({
-            title,
-            body,
-            android: {channelId, pressAction: {id: 'default'}},
-          });
-        });
-      } catch {
-        // @notifee/react-native not installed — notifications silently disabled
-      }
+      // Local notifications are wired through src/notifications/notifications.ts via a provider.
+      // The delivery backend (@notifee/react-native) is NOT installed in this build, so no provider
+      // is registered and every notify* call is a graceful no-op — the rest of the app (DM/channel/
+      // comment events in handleIncomingEvent) runs unchanged.
+      //
+      // To enable real notifications: `npm i @notifee/react-native`, rebuild Android, then register
+      // the provider here with a STATIC require (Metro only bundles statically-required modules, so
+      // a dynamic require can't substitute):
+      //
+      //   import notifee from '@notifee/react-native';
+      //   void notifee.createChannel({id: 'dm', name: 'Direct Messages'});
+      //   void notifee.createChannel({id: 'channel', name: 'Channel Broadcasts'});
+      //   void notifee.createChannel({id: 'comment', name: 'Comment Replies'});
+      //   setNotificationProvider((title, body, channelId) =>
+      //     notifee.displayNotification({title, body, android: {channelId, pressAction: {id: 'default'}}}));
 
       void runCascade();
       void runtime.init();

@@ -4,7 +4,7 @@
  * and an expandable NIP-22 comment thread under each message.
  * A ↓ "return to latest" button appears when the user scrolls up.
  */
-import React, {useEffect, useRef, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
   Alert,
   Clipboard,
@@ -183,8 +183,16 @@ function MessageItem({
 }): React.JSX.Element {
   const [expanded, setExpanded] = useState(false);
   const [commentDraft, setCommentDraft] = useState('');
-  const thread = expanded && onGetChannelThread ? onGetChannelThread(event.id) : null;
-  const commentCount = onGetChannelThread ? onGetChannelThread(event.id).length : 0;
+  // Memoize the per-message thread query (a full kind-1111 store scan). Keyed on the event id and
+  // the lookup fn, whose identity changes once per app snapshot — so the count refreshes when app
+  // data changes but NOT on local re-renders (composer keystrokes, expand/collapse), which keep the
+  // same prop identity and reuse the cached result. Both the displayed thread and the count badge
+  // derive from this single value.
+  const fullThread = useMemo(
+    () => (onGetChannelThread ? onGetChannelThread(event.id) : null),
+    [event.id, onGetChannelThread],
+  );
+  const commentCount = fullThread?.length ?? 0;
 
   const submitComment = (): void => {
     if (commentDraft.trim() && onPostChannelComment) {
@@ -211,8 +219,8 @@ function MessageItem({
       </View>
       {expanded && (
         <View style={s.commentSection}>
-          {thread && thread.length > 0 ? (
-            <CommentThread nodes={thread} />
+          {fullThread && fullThread.length > 0 ? (
+            <CommentThread nodes={fullThread} />
           ) : (
             <Text style={s.noComments}>No replies yet.</Text>
           )}
