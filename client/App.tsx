@@ -53,6 +53,7 @@ import {
 } from './src/tor/bridgeCache';
 import {workManager} from './src/background/syncTask';
 import type {Draft, DraftStoreApi} from './src/feed/drafts';
+import {setNotificationProvider} from './src/notifications/notifications';
 
 function tryCreateSecureStorage(): SecureStorage | null {
   try {
@@ -580,8 +581,8 @@ function App(): React.JSX.Element {
             markRelayAlive();
             runtime.markEchoed(ev.id);
           });
-          relay.onEvent(() => {
-            runtime.notifyStoreChanged();
+          relay.onEvent(ev => {
+            runtime.handleIncomingEvent(ev);
           });
           // Retry the enrollment bind AND any posts that failed to send while offline, so a
           // post made before the relay was up still gets published once it connects.
@@ -629,6 +630,35 @@ function App(): React.JSX.Element {
       if (disposed) {
         return;
       }
+
+      // Activate local notifications via @notifee/react-native if the native module is built.
+      // The try/catch means missing the dep is a silent no-op — install @notifee/react-native
+      // and rebuild Android to enable. Three Android channels map to the three event types.
+      try {
+        /* eslint-disable @typescript-eslint/no-require-imports, @typescript-eslint/no-var-requires */
+        const notifee = (require('@notifee/react-native') as {default: {
+          createChannel(opts: {id: string; name: string}): Promise<string>;
+          displayNotification(opts: {
+            title: string;
+            body: string;
+            android: {channelId: string; pressAction: {id: string}};
+          }): Promise<void>;
+        }}).default;
+        /* eslint-enable @typescript-eslint/no-require-imports, @typescript-eslint/no-var-requires */
+        void notifee.createChannel({id: 'dm', name: 'Direct Messages'});
+        void notifee.createChannel({id: 'channel', name: 'Channel Broadcasts'});
+        void notifee.createChannel({id: 'comment', name: 'Comment Replies'});
+        setNotificationProvider(async (title, body, channelId) => {
+          await notifee.displayNotification({
+            title,
+            body,
+            android: {channelId, pressAction: {id: 'default'}},
+          });
+        });
+      } catch {
+        // @notifee/react-native not installed — notifications silently disabled
+      }
+
       void runCascade();
       void runtime.init();
     };

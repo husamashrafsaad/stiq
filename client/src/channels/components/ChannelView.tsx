@@ -3,8 +3,9 @@
  * Messages now use RichText (bold/italic/links) and show link bubbles.
  * A ↓ "return to latest" button appears when the user scrolls up.
  */
-import React, {useRef, useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {
+  Alert,
   Clipboard,
   FlatList,
   Modal,
@@ -17,6 +18,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import {chMuteId, isSourceMuted, toggleMute} from '../../notifications/notifications';
 import type {Event} from 'nostr-tools/pure';
 import type {Channel} from '../channels';
 import type {SendStatus} from '../../nostr/outbox';
@@ -123,6 +125,19 @@ export function ChannelView({
   const [draft, setDraft] = useState('');
   const listRef = useRef<FlatList<Event>>(null);
   const [showJump, setShowJump] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const muteId = chMuteId(channel.id);
+
+  useEffect(() => {
+    void isSourceMuted(muteId).then(setMuted);
+  }, [muteId]);
+
+  const handleMuteToggle = (): void => {
+    void toggleMute(muteId).then(newMuted => {
+      setMuted(newMuted);
+      Alert.alert(newMuted ? 'Notifications muted' : 'Notifications unmuted');
+    });
+  };
   // Track whether the list has ever scrolled to end so we don't fire the initial auto-scroll jump button
   const [initialScrollDone, setInitialScrollDone] = useState(false);
 
@@ -146,10 +161,15 @@ export function ChannelView({
 
   return (
     <View style={s.root}>
-      <Pressable style={s.header} onPress={onOpenDetail} hitSlop={6}>
-        <Text style={s.name}>{channel.name}</Text>
-        <Text style={s.headerHint}>Channel · tap for details ›</Text>
-      </Pressable>
+      <View style={s.headerRow}>
+        <Pressable style={s.headerBody} onPress={onOpenDetail} hitSlop={6}>
+          <Text style={s.name}>{channel.name}</Text>
+          <Text style={s.headerHint}>Channel · tap for details ›</Text>
+        </Pressable>
+        <Pressable onPress={handleMuteToggle} hitSlop={8}>
+          <Text style={s.muteBtn}>{muted ? '🔕' : '🔔'}</Text>
+        </Pressable>
+      </View>
 
       {messages.length === 0 ? (
         <View style={s.empty}>
@@ -225,9 +245,11 @@ function MessageItem({
 
 const s = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
-  header: {padding: space.md, borderBottomColor: colors.border, borderBottomWidth: 1},
+  headerRow: {flexDirection: 'row', alignItems: 'center', padding: space.md, borderBottomColor: colors.border, borderBottomWidth: 1, gap: space.sm},
+  headerBody: {flex: 1},
   name: {color: colors.textPrimary, fontSize: typeScale.subheading, fontWeight: weight.bold},
   headerHint: {color: colors.accent, fontSize: typeScale.caption, marginTop: 3},
+  muteBtn: {fontSize: 18},
   feedWrap: {flex: 1},
   list: {paddingBottom: space.lg},
   empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.xl},

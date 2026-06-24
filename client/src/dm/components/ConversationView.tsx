@@ -2,8 +2,9 @@
  * ConversationView — one DM thread + composer (PLAN.md §3 / Step 17 + Phase 6 restyle).
  * Front-end only — the DM backend (NIP-17, send path) is unchanged.
  */
-import React, {useState} from 'react';
-import {Clipboard, FlatList, Modal, Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
+import React, {useEffect, useState} from 'react';
+import {Alert, Clipboard, FlatList, Modal, Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
+import {dmMuteId, isSourceMuted, toggleMute} from '../../notifications/notifications';
 import {SafeWebView} from '../../ui/SafeWebView';
 import type {Conversation} from '../conversations';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
@@ -95,6 +96,19 @@ export function ConversationView({
   onBack,
 }: ConversationViewProps): React.JSX.Element {
   const [draft, setDraft] = useState('');
+  const [muted, setMuted] = useState(false);
+  const muteId = dmMuteId(conversation.peer);
+
+  useEffect(() => {
+    void isSourceMuted(muteId).then(setMuted);
+  }, [muteId]);
+
+  const handleMuteToggle = (): void => {
+    void toggleMute(muteId).then(newMuted => {
+      setMuted(newMuted);
+      Alert.alert(newMuted ? 'Notifications muted' : 'Notifications unmuted');
+    });
+  };
   const send = (): void => {
     if (draft.trim()) {
       onSend(draft);
@@ -114,6 +128,9 @@ export function ConversationView({
         <Text style={s.peerName} numberOfLines={1}>
           {peerDisplayName ?? shortNpub(conversation.peerNpub)}
         </Text>
+        <Pressable onPress={handleMuteToggle} hitSlop={8}>
+          <Text style={s.muteBtn}>{muted ? '🔕' : '🔔'}</Text>
+        </Pressable>
       </View>
 
       <FlatList
@@ -171,6 +188,7 @@ const s = StyleSheet.create({
   backBtn: {marginRight: space.md},
   backText: {fontSize: 20, color: colors.accent},
   peerName: {fontSize: typeScale.body, fontWeight: weight.semibold, color: colors.textPrimary, flex: 1},
+  muteBtn: {fontSize: 18},
   list: {padding: space.md, gap: space.xs},
   bubble: {
     maxWidth: '80%',

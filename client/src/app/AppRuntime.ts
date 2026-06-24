@@ -48,6 +48,7 @@ import {buildProfile, type Profile} from '../profile/profile';
 import {storePendingBind, loadPendingBind, clearPendingBind} from '../onboarding/pendingBind';
 import {Outbox, type SendStatus} from '../nostr/outbox';
 import {loadPinEnabled, savePinEnabled} from '../lock/pinPrefs';
+import {notifyDm, notifyChannel, notifyComment} from '../notifications/notifications';
 
 const EMPTY_FEED: Feed = {items: [], log: []};
 
@@ -547,6 +548,57 @@ export class AppRuntime {
   /** Call when the cache changes (e.g. RelayClient.onEvent) to refresh the feed. */
   notifyStoreChanged(): void {
     this.emit();
+  }
+
+  /**
+   * Call for each individual event received from the relay.
+   * Refreshes the feed (same as notifyStoreChanged) and fires local notifications
+   * for gift-wrapped DMs, channel broadcasts, and replies to the user's own posts.
+   */
+  handleIncomingEvent(event: Event): void {
+    this.notifyStoreChanged();
+
+    if (event.kind === Kind.GiftWrap) {
+      // Decrypt and merge the new gift wrap, then notify the user.
+      void this.refreshInbox().then(() => {
+        if (!this.myPubkey) return;
+        for (const conv of this.inbox) {
+          const latest = [...conv.messages].reverse().find(m => m.sender !== this.myPubkey);
+          if (latest) {
+            const name =
+              this.displayNames.nameFor(latest.sender) ??
+              `${nip19.npubEncode(latest.sender).slice(0, 12)}…`;
+            void notifyDm(latest.sender, name, latest.text, latest.createdAt);
+          }
+        }
+      });
+      return;
+    }
+
+    if (event.kind === Kind.ChannelMessage && this.myPubkey) {
+      const channelId = event.tags.find(t => t[0] === 'e')?.[1];
+      if (channelId) {
+        const ch = this.listChannels().find(c => c.id === channelId);
+        if (ch) {
+          void notifyChannel(channelId, ch.name, event.content, event.created_at);
+        }
+      }
+      return;
+    }
+
+    if (event.kind === Kind.Comment && this.myPubkey) {
+      // NIP-22 uppercase 'P' tag = root event's author pubkey
+      const rootAuthorPubkey = event.tags.find(t => t[0] === 'P')?.[1];
+      if (rootAuthorPubkey === this.myPubkey) {
+        const rootId = event.tags.find(t => t[0] === 'E')?.[1];
+        if (rootId) {
+          const name =
+            this.displayNames.nameFor(event.pubkey) ??
+            `${nip19.npubEncode(event.pubkey).slice(0, 8)}…`;
+          void notifyComment(rootId, name, event.content, event.created_at);
+        }
+      }
+    }
   }
 
   async post(content: string, tags: string[] = [], title?: string, label?: PostLabel): Promise<void> {
