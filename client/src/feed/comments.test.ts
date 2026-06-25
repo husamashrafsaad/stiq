@@ -1,6 +1,8 @@
 import {generateSecretKey, getPublicKey, verifyEvent, type Event} from 'nostr-tools/pure';
 import {
   buildComment,
+  buildPostComment,
+  isStiqComment,
   publishComment,
   commentParentId,
   commentRootId,
@@ -38,6 +40,33 @@ describe('comment event model', () => {
 
   it('rejects empty content', () => {
     expect(() => buildComment('  ', refOf(post), refOf(post))).toThrow(/empty/);
+  });
+
+  it('NIP-22 hybrid: a comment on a kind-1 note is a kind-1 stiq-comment with NIP-10 tags', () => {
+    const c = buildPostComment('hi', refOf(post), refOf(post));
+    expect(c.kind).toBe(1);
+    expect(c.tags).toContainEqual(['e', 'post1', '', 'root']);
+    expect(c.tags).toContainEqual(['p', 'author']);
+    expect(c.tags).toContainEqual(['t', 'stiq-comment']);
+  });
+
+  it('NIP-22 hybrid: a comment on a non-kind-1 root stays kind-1111', () => {
+    const poll: Event = {...post, id: 'poll1', kind: 1068};
+    const c = buildPostComment('hi', refOf(poll), refOf(poll));
+    expect(c.kind).toBe(1111);
+  });
+
+  it('hybrid root/parent accessors + isStiqComment work on the kind-1 form', () => {
+    const top = {...post, id: 'sc1', pubkey: 'u1', kind: 1,
+      tags: [['e', 'post1', '', 'root'], ['p', 'author'], ['t', 'stiq-comment']]} as Event;
+    const reply = {...post, id: 'sc2', pubkey: 'u2', kind: 1,
+      tags: [['e', 'post1', '', 'root'], ['e', 'sc1', '', 'reply'], ['t', 'stiq-comment']]} as Event;
+    expect(isStiqComment(top)).toBe(true);
+    expect(isStiqComment(post)).toBe(false);
+    expect(commentRootId(top)).toBe('post1');
+    expect(commentParentId(top)).toBe('post1'); // top-level → parent is the root
+    expect(commentRootId(reply)).toBe('post1');
+    expect(commentParentId(reply)).toBe('sc1');  // reply → parent is the comment
   });
 
   it('signs a valid comment via the keystore', async () => {

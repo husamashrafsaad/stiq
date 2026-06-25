@@ -8,6 +8,8 @@ import type {Event} from 'nostr-tools/pure';
 import {Kind} from '../nostr/events';
 import type {EventStore} from '../nostr/store';
 import {toFeedItem, type FeedItem} from '../feed/feed';
+import {isStiqComment} from '../feed/comments';
+import {parseChannel} from '../channels/channels';
 
 export interface ChannelSummary {
   id: string; // channel-create (kind 40) event id
@@ -40,29 +42,23 @@ function str(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
-function channelSummary(event: Event): ChannelSummary {
-  const meta = safeJson(event.content);
-  return {
-    id: event.id,
-    name: str(meta.name) ?? 'channel',
-    about: str(meta.about),
-    picture: str(meta.picture),
-  };
-}
 
 /** Build a profile for `pubkey` from cached events. */
 export function buildProfile(store: EventStore, pubkey: string): Profile {
   const [metadata] = store.query({kinds: [Kind.Metadata], authors: [pubkey], limit: 1});
   const meta = metadata ? safeJson(metadata.content) : {};
-  const channels = store
-    .query({kinds: [Kind.ChannelCreate], authors: [pubkey]})
-    .map(channelSummary);
+  // NIP-53 channels (addressable kind 30311), deduped by coordinate (latest wins).
+  const byCoord = new Map<string, ChannelSummary>();
+  for (const ev of store.query({kinds: [Kind.LiveActivity], authors: [pubkey]})) {
+    const ch = parseChannel(ev);
+    if (ch) byCoord.set(ch.id, {id: ch.id, name: ch.name, about: ch.about, picture: ch.picture});
+  }
+  const channels = [...byCoord.values()];
 
   const posts = store
     .query({kinds: [Kind.Post, Kind.Article], authors: [pubkey]})
-    // Filter out channel comments (kind-1111 with context=channel tag) — they belong to
-    // channels, not the profile post list.
-    .filter(ev => !ev.tags.some(t => t[0] === 'context' && t[1] === 'channel'))
+    // Hybrid kind-1 'stiq-comment' notes are comments, not posts — keep them out of the profile.
+    .filter(ev => !isStiqComment(ev))
     .sort((a, b) => b.created_at - a.created_at)
     .map(ev => toFeedItem(ev));
 

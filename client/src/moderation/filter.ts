@@ -12,6 +12,7 @@ import {Kind} from '../nostr/events';
 import type {EventStore} from '../nostr/store';
 import {isModerator} from './moderators';
 import {reportedPostId} from './report';
+import {isStiqComment} from '../feed/comments';
 
 export interface ModerationEntry {
   /** The hidden post. */
@@ -86,7 +87,10 @@ export function filterFeed(
 
 /** Build the moderated feed straight from the cache (posts + reports). */
 export function buildModeratedFeed(store: EventStore, npubs?: readonly string[]): ModeratedFeed {
-  const posts = store.query({kinds: [Kind.Post, Kind.Article, Kind.Poll]});
+  // Exclude hybrid kind-1 'stiq-comment' notes — they are comments, not feed posts.
+  const posts = store
+    .query({kinds: [Kind.Post, Kind.Article, Kind.Poll]})
+    .filter(ev => !isStiqComment(ev));
   const reports = store.query({kinds: [Kind.Report]});
   return filterFeed(posts, reports, npubs);
 }

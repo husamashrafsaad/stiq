@@ -54,6 +54,57 @@ export function buildChannelComment(content: string, root: EventRef, parent: Eve
   return {...base, tags: [...base.tags, ['context', 'channel']]};
 }
 
+/**
+ * NIP-22 conflict resolution: comments on a root *kind-1 note* are NOT valid kind-1111 targets
+ * per NIP-22 (1111 is for non-kind-1 roots). Instead publish a standard kind-1 event with
+ * NIP-10 positional threading and a `['t','stiq-comment']` marker, so it is 100% relay-standard
+ * yet routable back into our dedicated comment UI on ingestion.
+ */
+export const STIQ_COMMENT_MARKER = 'stiq-comment';
+
+export function buildNoteComment(content: string, root: EventRef, parent: EventRef): UnsignedEvent {
+  const trimmed = content.trim();
+  if (!trimmed) {
+    throw new Error('comment content is empty');
+  }
+  const tags: string[][] = [['e', root.id, '', 'root']];
+  if (parent.id !== root.id) {
+    tags.push(['e', parent.id, '', 'reply']);
+  }
+  tags.push(['p', root.pubkey]);
+  if (parent.pubkey !== root.pubkey) {
+    tags.push(['p', parent.pubkey]);
+  }
+  tags.push(['t', STIQ_COMMENT_MARKER]);
+  return {
+    kind: Kind.Post,
+    created_at: Math.floor(Date.now() / 1000),
+    tags,
+    content: trimmed,
+  };
+}
+
+/** Whether an event is a hybrid kind-1 Stiq comment (NIP-10 + 'stiq-comment' marker). */
+export function isStiqComment(event: Event): boolean {
+  return event.kind === Kind.Post && event.tags.some(t => t[0] === 't' && t[1] === STIQ_COMMENT_MARKER);
+}
+
+/**
+ * Build a comment under any root, choosing the representation per NIP-22:
+ *   - root is a kind-1 note  → hybrid kind-1 + 'stiq-comment'
+ *   - root is anything else  → kind-1111 (articles, polls, channel messages)
+ */
+export function buildPostComment(content: string, root: EventRef, parent: EventRef): UnsignedEvent {
+  return root.kind === Kind.Post
+    ? buildNoteComment(content, root, parent)
+    : buildComment(content, root, parent);
+}
+
+/** The NIP-10 e-tag with a given marker (root/reply), or undefined. */
+function markedETag(event: Event, marker: string): string | undefined {
+  return event.tags.find(t => t[0] === 'e' && t[1] && t[3] === marker)?.[1];
+}
+
 /** Sign a comment via the keystore. */
 export function publishComment(
   signer: Signer,
@@ -73,18 +124,25 @@ function firstTagValue(event: Event, name: string): string | null {
   return null;
 }
 
-/** The immediate parent id of a comment (lowercase `e`), or null. */
+/** The immediate parent id of a comment, across both kind-1111 and hybrid kind-1 forms. */
 export function commentParentId(event: Event): string | null {
-  if (event.kind !== Kind.Comment) {
-    return null;
+  if (event.kind === Kind.Comment) {
+    return firstTagValue(event, 'e');
   }
-  return firstTagValue(event, 'e');
+  if (isStiqComment(event)) {
+    // NIP-10: a 'reply' marker is the immediate parent; a top-level comment has only 'root'.
+    return markedETag(event, 'reply') ?? markedETag(event, 'root') ?? firstTagValue(event, 'e');
+  }
+  return null;
 }
 
-/** The thread root id of a comment (uppercase `E`), or null. */
+/** The thread root id of a comment, across both kind-1111 and hybrid kind-1 forms. */
 export function commentRootId(event: Event): string | null {
-  if (event.kind !== Kind.Comment) {
-    return null;
+  if (event.kind === Kind.Comment) {
+    return firstTagValue(event, 'E');
   }
-  return firstTagValue(event, 'E');
+  if (isStiqComment(event)) {
+    return markedETag(event, 'root') ?? firstTagValue(event, 'e');
+  }
+  return null;
 }

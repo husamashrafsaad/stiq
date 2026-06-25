@@ -13,6 +13,7 @@ import {LABEL_NAMESPACE, isPostLabel, type PostLabel} from './labels';
 import {postIdentifier} from './identifier';
 import {Kind} from '../nostr/events';
 import {parsePoll, tallyVotes, type PollType} from './polls';
+import {commentRootId, isStiqComment} from './comments';
 
 export interface FeedItem {
   id: string;
@@ -127,13 +128,17 @@ export function buildFeed(store: EventStore, npubs?: readonly string[], viewerPu
     else reactionsByPost.set(target, [r]);
   }
 
-  // One pass over all kind-1111 events to build a post→commentCount map
-  const allComments = store.query({kinds: [Kind.Comment]});
+  // Build a post→commentCount map across BOTH comment forms: kind-1111 and hybrid
+  // kind-1 'stiq-comment' notes (NIP-22 conflict resolution).
+  const allComments = [
+    ...store.query({kinds: [Kind.Comment]}),
+    ...store.query({kinds: [Kind.Post]}).filter(isStiqComment),
+  ];
   const countMap = new Map<string, number>();
   for (const c of allComments) {
-    const rootTag = c.tags.find(t => t[0] === 'E' && t[1]);
-    if (rootTag?.[1]) {
-      countMap.set(rootTag[1], (countMap.get(rootTag[1]) ?? 0) + 1);
+    const root = commentRootId(c);
+    if (root) {
+      countMap.set(root, (countMap.get(root) ?? 0) + 1);
     }
   }
 

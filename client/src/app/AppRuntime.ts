@@ -23,7 +23,7 @@ import {buildFeed, type Feed} from '../feed/feed';
 import {publishPost, publishTitledPost} from '../feed/compose';
 import type {PostLabel} from '../feed/labels';
 import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
-import {buildChannelComment} from '../feed/comments';
+import {buildChannelComment, buildPostComment} from '../feed/comments';
 import {buildPoll, buildPollVote} from '../feed/polls';
 import {buildSubscriptionList, subscribedChannelIds} from '../channels/subscriptions';
 import {DraftStore} from '../feed/drafts';
@@ -784,20 +784,17 @@ export class AppRuntime {
     await this.publishOptimistic(event);
   }
 
-  /** Post an ANONYMOUS comment (§3.6): ephemeral-signed, attribution encrypted to mods. */
+  /**
+   * Post a comment, signed by the user (attributable). NIP-22 conflict resolution:
+   * a comment on a kind-1 note is published as a kind-1 NIP-10 reply tagged 'stiq-comment';
+   * comments on other roots (articles, polls, channel messages) stay kind-1111.
+   * Signed (not anonymous) so content owners can moderate/block specific commenters.
+   */
   async comment(content: string, root: EventRef, parent: EventRef): Promise<void> {
     if (!this.identity) {
       return;
     }
-    const mods = [...moderatorPubkeySet(this.deps.moderators ?? MODERATOR_NPUBS)];
-    const event = await createAnonymousComment(
-      this.identity,
-      content,
-      root,
-      parent,
-      mods,
-      this.deps.commentPoW ?? 8,
-    );
+    const event = await this.identity.sign(buildPostComment(content, root, parent));
     await this.publishOptimistic(event);
   }
 

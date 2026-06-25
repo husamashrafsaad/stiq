@@ -7,7 +7,7 @@
 import type {Event} from 'nostr-tools/pure';
 import {Kind} from '../nostr/events';
 import type {EventStore} from '../nostr/store';
-import {commentParentId, commentRootId} from './comments';
+import {commentParentId, commentRootId, isStiqComment} from './comments';
 
 export interface CommentNode {
   event: Event;
@@ -17,9 +17,11 @@ export interface CommentNode {
 
 /** Build the comment tree under a post (top-level comments, each with nested replies). */
 export function buildThread(store: EventStore, rootPostId: string): CommentNode[] {
-  const comments = store
-    .query({kinds: [Kind.Comment]})
-    .filter(comment => commentRootId(comment) === rootPostId);
+  // Both representations: NIP-22 kind-1111 comments, and hybrid kind-1 'stiq-comment' notes.
+  const comments = [
+    ...store.query({kinds: [Kind.Comment]}),
+    ...store.query({kinds: [Kind.Post]}).filter(isStiqComment),
+  ].filter(comment => commentRootId(comment) === rootPostId);
 
   const byParent = new Map<string, Event[]>();
   for (const comment of comments) {
