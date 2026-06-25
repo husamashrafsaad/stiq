@@ -1,8 +1,14 @@
 import {sortFeed, arrangeFeed, feedTags} from './sort';
 import type {FeedItem} from './feed';
 
-function item(id: string, createdAt: number, score: number, tags: string[] = []): FeedItem {
-  return {id, authorPubkey: 'p', author: 'npub', kind: 1, identifier: id, content: id, tags, createdAt, score};
+function item(
+  id: string,
+  createdAt: number,
+  score: number,
+  tags: string[] = [],
+  voteTimestamps?: number[],
+): FeedItem {
+  return {id, authorPubkey: 'p', author: 'npub', kind: 1, identifier: id, content: id, tags, createdAt, score, voteTimestamps};
 }
 
 describe('feed sorting', () => {
@@ -18,9 +24,10 @@ describe('feed sorting', () => {
     expect(sortFeed(items, 'top', now).map(i => i.id)).toEqual(['b', 'c', 'a']);
   });
 
-  it('Hot lets a fresh low-score post outrank an old high-score one', () => {
-    const old = item('old', now - 1_000_000, 100); // ~277h old
-    const fresh = item('fresh', now, 2);
+  it('Hot lets a post with recent votes outrank an old high-score one (velocity model)', () => {
+    // "old" earned 100 votes long ago; "fresh" is getting a couple of votes right now.
+    const old = item('old', now - 1_000_000, 100, [], Array(100).fill(now - 1_000_000));
+    const fresh = item('fresh', now, 2, [], [now, now]);
     expect(sortFeed([old, fresh], 'hot', now).map(i => i.id)).toEqual(['fresh', 'old']);
   });
 

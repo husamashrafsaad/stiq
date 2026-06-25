@@ -26,6 +26,10 @@ export const Kind = {
   Report: 1984,
   /** Gift wrap — sealed DM envelope (NIP-17). */
   GiftWrap: 1059,
+  /** Poll (NIP-88). Content is the question; `option` tags carry the choices. */
+  Poll: 1068,
+  /** Poll response/vote (NIP-88). `e` tags the poll, `response` tags the chosen option id(s). */
+  PollResponse: 1018,
 } as const;
 
 export type KindValue = (typeof Kind)[keyof typeof Kind];
@@ -45,6 +49,8 @@ export const SUBSCRIBED_KINDS: number[] = [
   Kind.Comment,
   Kind.Report,
   Kind.GiftWrap,
+  Kind.Poll,
+  Kind.PollResponse,
 ];
 
 export function isSubscribedKind(kind: number): boolean {

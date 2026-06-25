@@ -18,12 +18,14 @@ export interface FeedListProps {
   onCancel?: (eventId: string) => void;
   onAuthorPress?: (authorPubkey: string) => void;
   onScroll?: (e: NativeSyntheticEvent<NativeScrollEvent>) => void;
+  /** Cast/replace a vote on a poll post (NIP-88). */
+  onVotePoll?: (pollId: string, optionIds: string[]) => void;
   /** Scrolls with the feed at the top (compose bar + filters). */
   header?: React.ReactElement | null;
 }
 
 export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function FeedList(
-  {items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, header},
+  {items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onVotePoll, header},
   ref,
 ): React.JSX.Element {
   return (
@@ -49,6 +51,7 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
           onRetry={onRetry ? () => onRetry(item.id) : undefined}
           onCancel={onCancel ? () => onCancel(item.id) : undefined}
           onAuthorPress={onAuthorPress ? () => onAuthorPress(item.authorPubkey) : undefined}
+          onVotePoll={onVotePoll ? optionIds => onVotePoll(item.id, optionIds) : undefined}
         />
       )}
     />

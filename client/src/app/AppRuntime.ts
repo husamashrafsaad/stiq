@@ -24,6 +24,7 @@ import {publishPost, publishTitledPost} from '../feed/compose';
 import type {PostLabel} from '../feed/labels';
 import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
 import {buildChannelComment} from '../feed/comments';
+import {buildPoll, buildPollVote} from '../feed/polls';
 import {DraftStore} from '../feed/drafts';
 import {DisplayNameStore, encodeNameHeader, decodeNameHeader} from '../profile/displayName';
 import {castVote, buildRetraction, myVote as myVoteFor, reactionTarget, type VoteDirection} from '../feed/voting';
@@ -421,6 +422,27 @@ export class AppRuntime {
       return;
     }
     const event = await signChannelCreate(this.identity, meta);
+    await this.publishOptimistic(event);
+  }
+
+  /** Publish a NIP-88 poll (kind 1068). */
+  async createPoll(
+    question: string,
+    options: {id: string; label: string}[],
+    type: 'singlechoice' | 'multiplechoice',
+    endsAt?: number,
+  ): Promise<void> {
+    if (!this.identity) return;
+    const unsigned = buildPoll(question, options, type, endsAt);
+    const event = await this.identity.sign(unsigned);
+    await this.publishOptimistic(event);
+  }
+
+  /** Cast or replace a vote on a poll (kind 1018). */
+  async votePoll(pollId: string, optionIds: string[]): Promise<void> {
+    if (!this.identity || optionIds.length === 0) return;
+    const unsigned = buildPollVote(pollId, optionIds);
+    const event = await this.identity.sign(unsigned);
     await this.publishOptimistic(event);
   }
 

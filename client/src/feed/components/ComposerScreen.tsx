@@ -26,11 +26,14 @@ import {normalizeTag} from '../tags';
 import {availableLabels, LABEL_META, type PostLabel} from '../labels';
 import {FormatToolbar} from './FormatToolbar';
 import {PostBody} from './PostBody';
+import {newOptionId} from '../polls';
 
 export interface ComposerScreenProps {
   visible: boolean;
   onClose: () => void;
   onSubmit: (content: string, tags: string[], title?: string, label?: PostLabel) => void;
+  /** Publish a NIP-88 poll instead of a post. */
+  onCreatePoll?: (question: string, options: {id: string; label: string}[], type: 'singlechoice' | 'multiplechoice', endsAt?: number) => void;
   draftStore?: DraftStoreApi;
   /** Pre-fill from a saved draft. */
   initialDraft?: Draft;
@@ -42,6 +45,7 @@ export function ComposerScreen({
   visible,
   onClose,
   onSubmit,
+  onCreatePoll,
   draftStore,
   initialDraft,
 }: ComposerScreenProps): React.JSX.Element {
@@ -57,6 +61,10 @@ export function ComposerScreen({
   const [imageDialogOpen, setImageDialogOpen] = useState(false);
   const [imageUrl, setImageUrl] = useState('');
   const [showPreview, setShowPreview] = useState(false);
+  // Poll mode (NIP-88): body text is the question; options live here.
+  const [pollMode, setPollMode] = useState(false);
+  const [pollOptions, setPollOptions] = useState<string[]>(['', '']);
+  const [pollMulti, setPollMulti] = useState(false);
   const draftId = useRef(initialDraft?.id ?? newDraftId());
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -68,6 +76,10 @@ export function ComposerScreen({
       setTags([]);
       setTagDraft('');
       setLabel(undefined);
+      setPollMode(false);
+      setPollOptions(['', '']);
+      setPollMulti(false);
+      setShowPreview(false);
       draftId.current = newDraftId();
     }
     if (visible && initialDraft) {
@@ -193,7 +205,18 @@ export function ComposerScreen({
     setImageUrl('');
   };
 
+  const filledPollOptions = pollOptions.map(o => o.trim()).filter(Boolean);
+
   const handlePublish = (): void => {
+    if (pollMode) {
+      if (!content.trim() || filledPollOptions.length < 2 || !onCreatePoll) return;
+      const options = filledPollOptions.map(label => ({id: newOptionId(), label}));
+      onCreatePoll(content.trim(), options, pollMulti ? 'multiplechoice' : 'singlechoice');
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+      void draftStore?.delete(draftId.current);
+      onClose();
+      return;
+    }
     if (!content.trim() && !title.trim()) return;
     if (saveTimer.current) clearTimeout(saveTimer.current);
     // Delete draft on successful publish
@@ -241,7 +264,9 @@ export function ComposerScreen({
     ]);
   };
 
-  const canPublish = Boolean(content.trim() || title.trim());
+  const canPublish = pollMode
+    ? Boolean(content.trim()) && filledPollOptions.length >= 2 && Boolean(onCreatePoll)
+    : Boolean(content.trim() || title.trim());
 
   return (
     <Modal visible={visible} animationType="slide" presentationStyle="fullScreen">
@@ -308,7 +333,7 @@ export function ComposerScreen({
             </View>
           )}
 
-          {/* Insert toolbar: link, image, and a published-preview toggle */}
+          {/* Insert toolbar: link, image, poll, and a published-preview toggle */}
           <View style={s.insertRow}>
             <Pressable style={s.linkInsertBtn} onPress={openLinkDialog}>
               <Text style={s.linkInsertText}>🔗 Link</Text>
@@ -316,11 +341,52 @@ export function ComposerScreen({
             <Pressable style={s.linkInsertBtn} onPress={() => { setImageUrl(''); setImageDialogOpen(true); }}>
               <Text style={s.linkInsertText}>🖼 Image</Text>
             </Pressable>
+            {onCreatePoll && (
+              <Pressable style={s.linkInsertBtn} onPress={() => { setPollMode(p => !p); setShowPreview(false); }}>
+                <Text style={[s.linkInsertText, pollMode && s.linkInsertActive]}>📊 Poll</Text>
+              </Pressable>
+            )}
             <View style={{flex: 1}} />
-            <Pressable style={s.linkInsertBtn} onPress={() => setShowPreview(p => !p)}>
-              <Text style={s.linkInsertText}>{showPreview ? '✎ Edit' : '👁 Preview'}</Text>
-            </Pressable>
+            {!pollMode && (
+              <Pressable style={s.linkInsertBtn} onPress={() => setShowPreview(p => !p)}>
+                <Text style={s.linkInsertText}>{showPreview ? '✎ Edit' : '👁 Preview'}</Text>
+              </Pressable>
+            )}
           </View>
+
+          {/* Poll options editor */}
+          {pollMode && (
+            <View style={s.pollBox}>
+              <Text style={s.pollHeading}>Poll options</Text>
+              {pollOptions.map((opt, i) => (
+                <View key={i} style={s.pollOptRow}>
+                  <TextInput
+                    style={s.pollOptInput}
+                    placeholder={`Option ${i + 1}`}
+                    placeholderTextColor={colors.textMuted}
+                    value={opt}
+                    onChangeText={v => setPollOptions(prev => prev.map((o, j) => (j === i ? v : o)))}
+                  />
+                  {pollOptions.length > 2 && (
+                    <Pressable
+                      hitSlop={8}
+                      onPress={() => setPollOptions(prev => prev.filter((_, j) => j !== i))}>
+                      <Text style={s.pollRemove}>✕</Text>
+                    </Pressable>
+                  )}
+                </View>
+              ))}
+              {pollOptions.length < 8 && (
+                <Pressable onPress={() => setPollOptions(prev => [...prev, ''])}>
+                  <Text style={s.pollAdd}>+ Add option</Text>
+                </Pressable>
+              )}
+              <Pressable style={s.pollMultiRow} onPress={() => setPollMulti(m => !m)}>
+                <Text style={s.pollMultiBox}>{pollMulti ? '☑' : '☐'}</Text>
+                <Text style={s.pollMultiLabel}>Allow multiple choices</Text>
+              </Pressable>
+            </View>
+          )}
 
           {/* Body — editor, or live published preview (bubbles/embeds/formatting) */}
           {showPreview ? (
@@ -334,7 +400,7 @@ export function ComposerScreen({
           ) : (
           <TextInput
             style={s.bodyInput}
-            placeholder="Share something… (select text to format)"
+            placeholder={pollMode ? 'Ask a question…' : 'Share something… (select text to format)'}
             placeholderTextColor={colors.textMuted}
             value={content}
             onChangeText={handleContentChange}
@@ -511,6 +577,34 @@ const s = StyleSheet.create({
   insertRow: {flexDirection: 'row', alignItems: 'center', gap: space.md, marginTop: space.sm},
   linkInsertBtn: {paddingVertical: space.xs},
   linkInsertText: {color: colors.link, fontSize: typeScale.caption, fontWeight: weight.semibold},
+  linkInsertActive: {color: colors.accent, textDecorationLine: 'underline'},
+  pollBox: {
+    marginTop: space.sm,
+    padding: space.md,
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+    borderRadius: radius.sm,
+    backgroundColor: colors.surfaceAlt,
+    gap: space.sm,
+  },
+  pollHeading: {fontSize: typeScale.caption, color: colors.textSecondary, fontWeight: weight.semibold},
+  pollOptRow: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
+  pollOptInput: {
+    flex: 1,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.sm,
+    backgroundColor: colors.surface,
+    color: colors.textPrimary,
+    fontSize: typeScale.body,
+    paddingHorizontal: space.md,
+    paddingVertical: space.sm,
+  },
+  pollRemove: {color: colors.textMuted, fontSize: typeScale.body, paddingHorizontal: space.xs},
+  pollAdd: {color: colors.accent, fontSize: typeScale.caption, fontWeight: weight.semibold},
+  pollMultiRow: {flexDirection: 'row', alignItems: 'center', gap: space.sm, marginTop: space.xs},
+  pollMultiBox: {color: colors.accent, fontSize: typeScale.body},
+  pollMultiLabel: {color: colors.textSecondary, fontSize: typeScale.label},
   preview: {
     minHeight: 200,
     borderWidth: 1,

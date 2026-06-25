@@ -18,6 +18,7 @@ import {RichText} from './RichText';
 import {SendProgress} from './SendProgress';
 import {LABEL_META} from '../labels';
 import {ImagePlaceholderCard} from './ImagePlaceholderCard';
+import {PollCard} from './PollCard';
 
 const MAX_BODY_LINES = 6;
 const AUTO_LOAD_THRESHOLD = 10; // images in posts 0–9 auto-load
@@ -33,13 +34,15 @@ export interface PostCardProps {
   onRetry?: () => void;
   onCancel?: () => void;
   onAuthorPress?: () => void;
+  /** Cast/replace a vote on a poll post (NIP-88). */
+  onVotePoll?: (optionIds: string[]) => void;
 }
 
 function shortNpub(npub: string): string {
   return npub.length > 16 ? `${npub.slice(0, 12)}…${npub.slice(-4)}` : npub;
 }
 
-export function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry, onCancel, onAuthorPress}: PostCardProps): React.JSX.Element {
+export function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry, onCancel, onAuthorPress, onVotePoll}: PostCardProps): React.JSX.Element {
   const labelMeta = item.label ? LABEL_META[item.label] : null;
   const [menuOpen, setMenuOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -78,11 +81,15 @@ export function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry,
       {/* Article title */}
       {item.title ? <Text style={s.title}>{item.title}</Text> : null}
 
-      {/* Body (clamped) */}
-      <RichText style={s.content} numberOfLines={MAX_BODY_LINES} content={item.content} />
+      {/* Poll, or normal body (clamped) */}
+      {item.poll ? (
+        <PollCard question={item.content} poll={item.poll} onVote={onVotePoll} />
+      ) : (
+        <RichText style={s.content} numberOfLines={MAX_BODY_LINES} content={item.content} />
+      )}
 
       {/* Embedded image — auto-load for first 10, placeholder for the rest */}
-      {item.imageUrl ? (
+      {!item.poll && item.imageUrl ? (
         autoLoad ? (
           <Image source={{uri: item.imageUrl}} style={s.image} resizeMode="cover" />
         ) : (

@@ -82,6 +82,8 @@ export interface MainScreenProps {
   onSubmit: (content: string, tags: string[], title?: string, label?: PostLabel) => void;
   onSendDm: (peer: string, text: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
+  onVotePoll?: (pollId: string, optionIds: string[]) => void;
+  onCreatePoll?: (question: string, options: {id: string; label: string}[], type: 'singlechoice' | 'multiplechoice', endsAt?: number) => void;
   onCreateChannel: (meta: ChannelMetadata) => void;
   onPostToChannel: (channelId: string, content: string) => void;
   onGetThread: (postId: string) => CommentNode[];
@@ -125,6 +127,8 @@ export function MainScreen({
   onSubmit,
   onSendDm,
   onVote,
+  onVotePoll,
+  onCreatePoll,
   onCreateChannel,
   onPostToChannel,
   onGetThread,
@@ -394,6 +398,7 @@ export function MainScreen({
         visible={composerOpen}
         onClose={() => { setComposerOpen(false); setResumeDraft(undefined); }}
         onSubmit={onSubmit}
+        onCreatePoll={onCreatePoll}
         draftStore={draftStore}
         initialDraft={resumeDraft}
       />
@@ -534,6 +539,7 @@ export function MainScreen({
             sendStatus={sendStatus}
             onScroll={feedScroll.onScroll}
             onVote={onVote}
+            onVotePoll={onVotePoll}
             onItemPress={setOpenPost}
             onRetry={onRetry}
             onCancel={onCancelSend}

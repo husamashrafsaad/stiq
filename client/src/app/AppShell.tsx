@@ -57,6 +57,8 @@ export interface AppShellProps {
   onSubmit: (content: string, tags: string[], title?: string, label?: import('../feed/labels').PostLabel) => void;
   onSendDm: (peer: string, text: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
+  onVotePoll?: (pollId: string, optionIds: string[]) => void;
+  onCreatePoll?: (question: string, options: {id: string; label: string}[], type: 'singlechoice' | 'multiplechoice', endsAt?: number) => void;
   onCreateChannel: (meta: ChannelMetadata) => void;
   onPostToChannel: (channelId: string, content: string) => void;
   onGetThread: (postId: string) => CommentNode[];
@@ -108,6 +110,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onSubmit={props.onSubmit}
           onSendDm={props.onSendDm}
           onVote={props.onVote}
+          onVotePoll={props.onVotePoll}
+          onCreatePoll={props.onCreatePoll}
           onCreateChannel={props.onCreateChannel}
           onPostToChannel={props.onPostToChannel}
           onGetThread={props.onGetThread}

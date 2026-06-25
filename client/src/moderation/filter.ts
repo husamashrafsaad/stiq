@@ -86,7 +86,7 @@ export function filterFeed(
 
 /** Build the moderated feed straight from the cache (posts + reports). */
 export function buildModeratedFeed(store: EventStore, npubs?: readonly string[]): ModeratedFeed {
-  const posts = store.query({kinds: [Kind.Post, Kind.Article]});
+  const posts = store.query({kinds: [Kind.Post, Kind.Article, Kind.Poll]});
   const reports = store.query({kinds: [Kind.Report]});
   return filterFeed(posts, reports, npubs);
 }

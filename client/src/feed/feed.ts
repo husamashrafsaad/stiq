@@ -12,6 +12,7 @@ import {scoreReactions, myVote as myVoteFor, reactionTarget, type VoteDirection}
 import {LABEL_NAMESPACE, isPostLabel, type PostLabel} from './labels';
 import {postIdentifier} from './identifier';
 import {Kind} from '../nostr/events';
+import {parsePoll, tallyVotes, type PollType} from './polls';
 
 export interface FeedItem {
   id: string;
@@ -38,6 +39,16 @@ export interface FeedItem {
   imageUrl?: string;
   /** Unix timestamps (seconds) of each counted vote — used for velocity-based Rising sort. */
   voteTimestamps?: number[];
+  /** Present when the event is a NIP-88 poll (kind 1068). Drives PollCard rendering. */
+  poll?: {
+    type: PollType;
+    options: {id: string; label: string}[];
+    endsAt?: number;
+    counts: Record<string, number>;
+    total: number;
+    myResponse?: string[];
+    closed: boolean;
+  };
 }
 
 export interface ModeratedLogItem {
@@ -126,17 +137,36 @@ export function buildFeed(store: EventStore, npubs?: readonly string[], viewerPu
     }
   }
 
+  // Poll responses (kind 1018) for tallying any poll events in the feed.
+  const pollResponses = store.query({kinds: [Kind.PollResponse]});
+
   return {
     items: visible.map(post => {
       const reactions = reactionsByPost.get(post.id) ?? [];
       const scored = scoreReactions(reactions);
-      return toFeedItem(
+      const item = toFeedItem(
         post,
         scored.score,
         countMap.get(post.id),
         viewerPubkey ? myVoteFor(reactions, viewerPubkey) : undefined,
         scored.voteTimestamps,
       );
+      if (post.kind === Kind.Poll) {
+        const poll = parsePoll(post);
+        if (poll) {
+          const r = tallyVotes(poll, pollResponses, viewerPubkey);
+          item.poll = {
+            type: poll.type,
+            options: poll.options,
+            endsAt: poll.endsAt,
+            counts: r.counts,
+            total: r.total,
+            myResponse: r.myResponse,
+            closed: r.closed,
+          };
+        }
+      }
+      return item;
     }),
     log: moderationLog.map(entry => ({
       item: toFeedItem(entry.post),

@@ -699,6 +699,12 @@ function App(): React.JSX.Element {
       onVote={(postId, authorPubkey, direction) => {
         void runtimeRef.current?.vote(postId, authorPubkey, direction);
       }}
+      onVotePoll={(pollId, optionIds) => {
+        void runtimeRef.current?.votePoll(pollId, optionIds);
+      }}
+      onCreatePoll={(question, options, type, endsAt) => {
+        void runtimeRef.current?.createPoll(question, options, type, endsAt);
+      }}
       onCreateChannel={meta => {
         void runtimeRef.current?.createChannel(meta);
       }}
