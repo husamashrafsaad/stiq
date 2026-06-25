@@ -70,10 +70,8 @@ func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (rejec
 		}
 		return false, ""
 	}
-	// Not a bound member: only an anonymous comment (ephemeral) is admissible, via PoW.
-	if event.Kind == KindComment {
-		return m.handlePoW(event)
-	}
+	// Not a bound member: nothing else is admissible. Anonymous comments were removed —
+	// all comments are now signed by bound members. (Gift wraps were handled above via PoW.)
 	return true, "blocked: not a member (no bound credential)"
 }
 

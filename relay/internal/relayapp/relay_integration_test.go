@@ -342,37 +342,18 @@ func TestRelayAcceptsGiftWrapWithPoW(t *testing.T) {
 	}
 }
 
-func TestRelayAcceptsAnonCommentWithPoW(t *testing.T) {
+func TestRelayRejectsAnonCommentFromNonMember(t *testing.T) {
 	_, issuerPEM := issuerKeyPEM(t)
 	ws := newTestRelayWithPoW(t, issuerPEM, 8)
 
-	// An anonymous comment (kind 1111) from an ephemeral, non-member key, gated by PoW.
+	// Anonymous comments are removed: a kind-1111 from a non-member is rejected even WITH PoW.
+	// All comments must now be signed by a bound member.
 	accepted, msg := publish(t, ws, minedPoWEvent(t, 1111, 8))
-	if !accepted {
-		t.Fatalf("expected anonymous comment with PoW accepted, relay said: %q", msg)
-	}
-}
-
-func TestRelayRejectsAnonCommentWithoutPoW(t *testing.T) {
-	_, issuerPEM := issuerKeyPEM(t)
-	ws := newTestRelayWithPoW(t, issuerPEM, 8)
-
-	sk := nostr.GeneratePrivateKey()
-	ev := &nostr.Event{
-		Kind:      1111,
-		CreatedAt: nostr.Now(),
-		Tags:      nostr.Tags{{"nonce", "0", "0"}},
-		Content:   "no pow comment",
-	}
-	if err := ev.Sign(sk); err != nil {
-		t.Fatalf("Sign: %v", err)
-	}
-	accepted, msg := publish(t, ws, ev)
 	if accepted {
-		t.Fatal("expected reject for an anonymous comment without PoW")
+		t.Fatal("expected reject: anonymous comments removed, non-members cannot comment")
 	}
-	if !strings.Contains(msg, "proof-of-work") {
-		t.Fatalf("expected a proof-of-work message, got %q", msg)
+	if !strings.Contains(msg, "not a member") {
+		t.Fatalf("expected a not-a-member message, got %q", msg)
 	}
 }
 

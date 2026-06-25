@@ -30,7 +30,6 @@ import {DraftStore} from '../feed/drafts';
 import {DisplayNameStore, encodeNameHeader, decodeNameHeader} from '../profile/displayName';
 import {castVote, buildRetraction, myVote as myVoteFor, reactionTarget, type VoteDirection} from '../feed/voting';
 import {type EventRef} from '../feed/comments';
-import {createAnonymousComment} from '../anoncomment/comment';
 import {
   createChannel as signChannelCreate,
   broadcastToChannel as signChannelMessage,
@@ -68,8 +67,6 @@ export interface AppRuntimeDeps {
   hash?: HashFn;
   autoLockMs?: number;
   moderators?: readonly string[];
-  /** NIP-13 difficulty mined into anonymous comments (§3.6). */
-  commentPoW?: number;
   /** Relay publish (Tor-routed on device). Absent → compose-only. */
   publish?: (event: Event) => Promise<{accepted: boolean; message: string}>;
 }
