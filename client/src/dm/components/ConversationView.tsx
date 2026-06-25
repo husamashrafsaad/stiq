@@ -5,7 +5,7 @@
 import React, {useEffect, useState} from 'react';
 import {Alert, Clipboard, FlatList, Modal, Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
 import {dmMuteId, isSourceMuted, toggleMute} from '../../notifications/notifications';
-import {SafeWebView} from '../../ui/SafeWebView';
+import {LinkChip} from '../../ui/LinkChip';
 import {NostrLinkPreview, type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import type {Conversation} from '../conversations';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
@@ -62,8 +62,6 @@ function DmMessageBody({
   isMine: boolean;
   onGetEvent?: (id: string) => NostrEventSummary | null;
 }): React.JSX.Element {
-  const [dialogUrl, setDialogUrl] = useState<string | null>(null);
-  const [webViewUrl, setWebViewUrl] = useState<string | null>(null);
   const parts = splitText(text);
   const plainText = parts.filter(p => p.type === 'text').map(p => (p.type === 'text' ? p.value : '')).join('');
   const httpLinks = parts.filter(p => p.type === 'link');
@@ -74,17 +72,7 @@ function DmMessageBody({
       {plainText.length > 0 && (
         <Text style={[s.text, isMine ? s.textMine : s.textTheirs]}>{plainText}</Text>
       )}
-      {httpLinks.length > 0 && (
-        <View style={s.linkRow}>
-          {httpLinks.map((p, i) =>
-            p.type === 'link' ? (
-              <Pressable key={i} style={s.linkBubble} onPress={() => setDialogUrl(p.url)}>
-                <Text style={s.linkBubbleText}>🔗 {extractDomain(p.url)}</Text>
-              </Pressable>
-            ) : null
-          )}
-        </View>
-      )}
+      {httpLinks.map((p, i) => (p.type === 'link' ? <LinkChip key={i} url={p.url} /> : null))}
       {nostrLinks.map((p, i) =>
         p.type === 'nostr' ? (
           <NostrLinkPreview
@@ -94,26 +82,6 @@ function DmMessageBody({
           />
         ) : null
       )}
-      <Modal visible={dialogUrl !== null} transparent animationType="fade" onRequestClose={() => setDialogUrl(null)}>
-        <Pressable style={s.dialogOverlay} onPress={() => setDialogUrl(null)}>
-          <View style={s.linkDialog}>
-            <Text style={s.linkDialogLabel}>LINK</Text>
-            <Text style={s.linkDialogUrl} selectable>{dialogUrl ?? ''}</Text>
-            <View style={s.linkDialogActions}>
-              <Pressable style={s.linkDialogCopy} onPress={() => { Clipboard.setString(dialogUrl ?? ''); setDialogUrl(null); }}>
-                <Text style={s.linkDialogCopyText}>Copy</Text>
-              </Pressable>
-              <Pressable style={s.linkDialogClose} onPress={() => setDialogUrl(null)}>
-                <Text style={s.linkDialogCloseText}>Close</Text>
-              </Pressable>
-              <Pressable style={s.linkDialogOpen} onPress={() => { setWebViewUrl(dialogUrl); setDialogUrl(null); }}>
-                <Text style={s.linkDialogOpenText}>Open</Text>
-              </Pressable>
-            </View>
-          </View>
-        </Pressable>
-      </Modal>
-      {webViewUrl !== null && <SafeWebView url={webViewUrl} onClose={() => setWebViewUrl(null)} />}
     </View>
   );
 }
