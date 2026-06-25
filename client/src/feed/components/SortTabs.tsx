@@ -16,9 +16,11 @@ export interface SortTabsProps {
 }
 
 export function SortTabs({sort, onSort}: SortTabsProps): React.JSX.Element {
+  // Active tab anchors to the left: render the selected mode first, the rest after.
+  const ordered = [...MODES].sort((a, b) => (a === sort ? -1 : b === sort ? 1 : 0));
   return (
     <View style={s.row}>
-      {MODES.map(mode => (
+      {ordered.map(mode => (
         <Pressable
           key={mode}
           accessibilityLabel={`sort-${mode}`}

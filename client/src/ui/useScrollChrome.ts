@@ -2,7 +2,8 @@
  * useScrollChrome — scroll-driven chrome show/hide with smooth animation.
  *
  * The chrome (compose bar + filter row) fades + slides up when the user scrolls
- * down past a threshold, and slides back when they scroll up. Uses `Animated` with
+ * down past a threshold, and only returns when they scroll all the way back to the
+ * top (offset 0) — scrolling up mid-feed does not reveal it. Uses `Animated` with
  * `useNativeDriver: true` so the animation runs on the UI thread at 60fps without
  * triggering JS re-renders on every frame.
  *
@@ -19,7 +20,6 @@ import {
 } from 'react-native';
 
 const HIDE_AFTER = 80;    // px scrolled down before chrome hides
-const REVEAL_DELTA = 16;  // px of upward scroll needed to reveal chrome
 const JUMP_AFTER = 600;   // px from top before the jump button appears
 const DURATION = 220;     // animation duration in ms
 
@@ -75,10 +75,12 @@ export function useScrollChrome(): ScrollChrome {
       const y = e.nativeEvent.contentOffset.y;
       const prev = lastY.current;
 
-      if (y > prev && y > HIDE_AFTER) {
-        setChrome(false);
-      } else if (y < prev - REVEAL_DELTA || y <= 0) {
+      // Chrome (compose bar) is only shown at the very top of the feed.
+      // Scrolling up mid-feed does NOT bring it back — the user must reach the top.
+      if (y <= 0) {
         setChrome(true);
+      } else if (y > HIDE_AFTER) {
+        setChrome(false);
       }
 
       const jump = y > JUMP_AFTER;

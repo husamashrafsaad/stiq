@@ -18,19 +18,14 @@ export interface FeedListProps {
   onCancel?: (eventId: string) => void;
   onAuthorPress?: (authorPubkey: string) => void;
   onScroll?: (e: NativeSyntheticEvent<NativeScrollEvent>) => void;
+  /** Scrolls with the feed at the top (compose bar + filters). */
+  header?: React.ReactElement | null;
 }
 
 export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function FeedList(
-  {items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll},
+  {items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, header},
   ref,
 ): React.JSX.Element {
-  if (items.length === 0) {
-    return (
-      <View style={styles.empty}>
-        <Text style={styles.emptyText}>No posts yet.</Text>
-      </View>
-    );
-  }
   return (
     <FlatList
       ref={ref}
@@ -38,6 +33,12 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       keyExtractor={item => item.id}
       onScroll={onScroll}
       scrollEventThrottle={16}
+      ListHeaderComponent={header ?? null}
+      ListEmptyComponent={
+        <View style={styles.empty}>
+          <Text style={styles.emptyText}>No posts yet.</Text>
+        </View>
+      }
       renderItem={({item, index}) => (
         <PostCard
           item={item}

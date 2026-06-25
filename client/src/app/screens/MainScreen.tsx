@@ -242,6 +242,64 @@ export function MainScreen({
     : null;
   const guide = onGetGuide?.() ?? null;
 
+  // Feed chrome (compose bar + sort/tag filters) lives INSIDE the feed list as its header,
+  // so it simply scrolls away with the content and sits at the top — no show/hide animation.
+  const feedChrome = (
+    <View style={styles.chromeWrapper}>
+      <View style={styles.feedActionBar}>
+        <Pressable style={styles.writeBtn} onPress={startNewPost}>
+          <Text style={styles.writeBtnText}>Write a post…</Text>
+        </Pressable>
+        {draftStore && (
+          <Pressable style={styles.draftsBtn} onPress={() => { void openDrafts(); }}>
+            <Text style={styles.draftsBtnText}>Drafts</Text>
+          </Pressable>
+        )}
+        <Pressable style={styles.searchBtn} onPress={() => setSearchActive(true)}>
+          <Text style={styles.searchBtnText}>🔍</Text>
+        </Pressable>
+      </View>
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        style={styles.filterRow}
+        contentContainerStyle={styles.filterContent}>
+        {/* Active sort chip always renders first (left), inactive second (right) */}
+        {(['hot', 'new'] as SortMode[])
+          .sort((a: SortMode) => (a === sort ? -1 : 1))
+          .map((mode: SortMode) => (
+            <Pressable
+              key={mode}
+              style={[styles.sortChip, sort === mode && styles.sortChipActive]}
+              onPress={() => setSort(mode)}>
+              <Text style={[styles.sortChipText, sort === mode && styles.sortChipTextActive]}>
+                {mode === 'hot' ? 'Rising' : 'New'}
+              </Text>
+            </Pressable>
+          ))}
+        <View style={styles.filterSep} />
+        <Pressable
+          style={[styles.tagChip, selectedTags.length === 0 && styles.tagChipActive]}
+          onPress={() => { setSelectedTags([]); void AsyncStorage.setItem(TAGS_STORAGE_KEY, '[]'); }}>
+          <Text style={[styles.tagChipText, selectedTags.length === 0 && styles.tagChipTextActive]}>All</Text>
+        </Pressable>
+        {orderedTags.map(({tag: t, count}) => {
+          const active = selectedTags.includes(t);
+          return (
+            <Pressable
+              key={t}
+              style={[styles.tagChip, active && styles.tagChipActive]}
+              onPress={() => toggleTag(t)}>
+              <Text style={[styles.tagChipText, active && styles.tagChipTextActive]}>
+                {active ? '✓ ' : ''}#{t} {count}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </ScrollView>
+    </View>
+  );
+
   return (
     <SafeAreaView style={styles.root} onTouchStart={onUserActivity}>
       <View style={styles.header}>
@@ -346,79 +404,6 @@ export function MainScreen({
             </View>
           )}
 
-          {/* Animated chrome: write button + sort/tag filters.
-              Mounts immediately when showing (then fades in), and fades out before unmounting.
-              This keeps layout changes away from the visible portion of the animation. */}
-          {!searchActive && feedScroll.chromeMounted && (
-            <Animated.View
-              style={[
-                styles.chromeWrapper,
-                {
-                  opacity: feedScroll.chromeAnim,
-                  transform: [
-                    {
-                      translateY: (feedScroll.chromeAnim as Animated.Value).interpolate({
-                        inputRange: [0, 1],
-                        outputRange: [-8, 0],
-                      }),
-                    },
-                  ],
-                },
-              ]}>
-              <View style={styles.feedActionBar}>
-                <Pressable style={styles.writeBtn} onPress={startNewPost}>
-                  <Text style={styles.writeBtnText}>— Write a post…</Text>
-                </Pressable>
-                {draftStore && (
-                  <Pressable style={styles.draftsBtn} onPress={() => { void openDrafts(); }}>
-                    <Text style={styles.draftsBtnText}>Drafts</Text>
-                  </Pressable>
-                )}
-                <Pressable style={styles.searchBtn} onPress={() => setSearchActive(true)}>
-                  <Text style={styles.searchBtnText}>🔍</Text>
-                </Pressable>
-              </View>
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                style={styles.filterRow}
-                contentContainerStyle={styles.filterContent}>
-                {/* Active sort chip always renders first (left), inactive second (right) */}
-                {(['hot', 'new'] as SortMode[])
-                  .sort((a: SortMode) => (a === sort ? -1 : 1))
-                  .map((mode: SortMode) => (
-                    <Pressable
-                      key={mode}
-                      style={[styles.sortChip, sort === mode && styles.sortChipActive]}
-                      onPress={() => setSort(mode)}>
-                      <Text style={[styles.sortChipText, sort === mode && styles.sortChipTextActive]}>
-                        {mode === 'hot' ? 'Rising' : 'New'}
-                      </Text>
-                    </Pressable>
-                  ))}
-                <View style={styles.filterSep} />
-                <Pressable
-                  style={[styles.tagChip, selectedTags.length === 0 && styles.tagChipActive]}
-                  onPress={() => { setSelectedTags([]); void AsyncStorage.setItem(TAGS_STORAGE_KEY, '[]'); }}>
-                  <Text style={[styles.tagChipText, selectedTags.length === 0 && styles.tagChipTextActive]}>All</Text>
-                </Pressable>
-                {orderedTags.map(({tag: t, count}) => {
-                  const active = selectedTags.includes(t);
-                  return (
-                    <Pressable
-                      key={t}
-                      style={[styles.tagChip, active && styles.tagChipActive]}
-                      onPress={() => toggleTag(t)}>
-                      <Text style={[styles.tagChipText, active && styles.tagChipTextActive]}>
-                        {active ? '✓ ' : ''}#{t} {count}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
-            </Animated.View>
-          )}
-
           {/* Search filter row — always visible when search is active */}
           {searchActive && (
             <ScrollView
@@ -477,6 +462,7 @@ export function MainScreen({
           <FeedList
             ref={feedListRef}
             items={arranged}
+            header={!searchActive ? feedChrome : null}
             sendStatus={sendStatus}
             onScroll={feedScroll.onScroll}
             onVote={onVote}
@@ -509,6 +495,17 @@ export function MainScreen({
               <View>
                 {/* Post body — prominent */}
                 <View style={styles.postBody}>
+                  {/* Author — display name when known, else shortened npub. Tap to open profile. */}
+                  <Pressable
+                    onPress={() => {
+                      if (onGetProfile) setOpenProfile(onGetProfile(openPost.authorPubkey));
+                    }}
+                    hitSlop={6}>
+                    <Text style={styles.postBodyAuthor}>
+                      {onGetProfile?.(openPost.authorPubkey)?.name?.trim() ||
+                        `${openPost.author.slice(0, 12)}…${openPost.author.slice(-4)}`}
+                    </Text>
+                  </Pressable>
                   {openPost.title ? (
                     <Text style={styles.postBodyTitle}>{openPost.title}</Text>
                   ) : null}
@@ -697,14 +694,6 @@ export function MainScreen({
 
 const CONTENT_RE = /nostr:(?:nevent1|note1)[a-z0-9]+|https?:\/\/[^\s]+/g;
 
-function extractDomain(url: string): string {
-  try {
-    return new URL(url).hostname.replace(/^www\./, '');
-  } catch {
-    return url.slice(0, 30);
-  }
-}
-
 type ContentPart =
   | {type: 'text'; value: string}
   | {type: 'link'; url: string}
@@ -740,27 +729,17 @@ function BodyWithLinks({
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   onOpenNostrPost?: (id: string) => void;
 }): React.JSX.Element {
-  const [dialogUrl, setDialogUrl] = useState<string | null>(null);
-  const [webViewUrl, setWebViewUrl] = useState<string | null>(null);
+  // RichText renders text + http links inline (with its own Copy/Open dialog).
+  // Only nostr: URIs are pulled out into block preview cards below the body.
   const parts = splitContent(content);
-  const httpLinks = parts.filter(p => p.type === 'link');
   const nostrLinks = parts.filter(p => p.type === 'nostr');
-  const textBody = parts.filter(p => p.type === 'text').map(p => (p.type === 'text' ? p.value : '')).join('');
+  const textBody = parts
+    .map(p => (p.type === 'nostr' ? '' : p.type === 'link' ? p.url : p.value))
+    .join('');
 
   return (
     <View>
       <RichText style={styles.postBodyContent} content={textBody} />
-      {httpLinks.length > 0 && (
-        <View style={styles.linkBubbleRow}>
-          {httpLinks.map((p, i) =>
-            p.type === 'link' ? (
-              <Pressable key={i} style={styles.linkBubble} onPress={() => setDialogUrl(p.url)}>
-                <Text style={styles.linkBubbleText}>🔗 {extractDomain(p.url)}</Text>
-              </Pressable>
-            ) : null
-          )}
-        </View>
-      )}
       {nostrLinks.map((p, i) =>
         p.type === 'nostr' ? (
           <NostrLinkPreview
@@ -770,39 +749,6 @@ function BodyWithLinks({
             onOpen={onOpenNostrPost}
           />
         ) : null
-      )}
-      {/* Link confirm dialog */}
-      <Modal
-        visible={dialogUrl !== null}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setDialogUrl(null)}
-      >
-        <Pressable style={styles.linkDialogOverlay} onPress={() => setDialogUrl(null)}>
-          <View style={styles.linkDialog}>
-            <Text style={styles.linkDialogLabel}>LINK</Text>
-            <Text style={styles.linkDialogUrl} selectable>{dialogUrl ?? ''}</Text>
-            <View style={styles.linkDialogActions}>
-              <Pressable
-                style={styles.linkDialogCopy}
-                onPress={() => { Clipboard.setString(dialogUrl ?? ''); setDialogUrl(null); }}>
-                <Text style={styles.linkDialogCopyText}>Copy</Text>
-              </Pressable>
-              <Pressable style={styles.linkDialogCancel} onPress={() => setDialogUrl(null)}>
-                <Text style={styles.linkDialogCancelText}>Close</Text>
-              </Pressable>
-              <Pressable
-                style={styles.linkDialogOpen}
-                onPress={() => { setWebViewUrl(dialogUrl); setDialogUrl(null); }}>
-                <Text style={styles.linkDialogOpenText}>Open</Text>
-              </Pressable>
-            </View>
-          </View>
-        </Pressable>
-      </Modal>
-      {/* Sandboxed in-app browser */}
-      {webViewUrl !== null && (
-        <SafeWebView url={webViewUrl} onClose={() => setWebViewUrl(null)} />
       )}
     </View>
   );
@@ -901,37 +847,37 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: space.md,
-    paddingVertical: space.sm,
-    gap: space.sm,
+    paddingVertical: space.xs,
+    gap: space.xs,
   },
   writeBtn: {
     flex: 1,
     backgroundColor: colors.accent,
     borderRadius: radius.pill,
-    paddingHorizontal: space.lg,
-    paddingVertical: 12,
+    paddingHorizontal: space.md,
+    paddingVertical: 7,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  writeBtnText: {color: colors.onAccent, fontSize: typeScale.body, fontWeight: weight.semibold},
+  writeBtnText: {color: colors.onAccent, fontSize: typeScale.label, fontWeight: weight.semibold},
   searchBtn: {
     backgroundColor: colors.surface,
     borderRadius: radius.md,
-    paddingHorizontal: space.md,
-    paddingVertical: 12,
+    paddingHorizontal: space.sm,
+    paddingVertical: 7,
     borderWidth: 1,
     borderColor: colors.borderLight,
   },
-  searchBtnText: {fontSize: typeScale.body},
+  searchBtnText: {fontSize: typeScale.label},
   draftsBtn: {
     backgroundColor: colors.surface,
     borderRadius: radius.md,
-    paddingHorizontal: space.md,
-    paddingVertical: 12,
+    paddingHorizontal: space.sm,
+    paddingVertical: 7,
     borderWidth: 1,
     borderColor: colors.borderLight,
   },
-  draftsBtnText: {fontSize: typeScale.label, color: colors.textSecondary, fontWeight: weight.semibold},
+  draftsBtnText: {fontSize: typeScale.caption, color: colors.textSecondary, fontWeight: weight.semibold},
   searchBar: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -963,6 +909,12 @@ const styles = StyleSheet.create({
     padding: space.lg,
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
+  },
+  postBodyAuthor: {
+    fontSize: typeScale.label,
+    fontWeight: weight.semibold,
+    color: colors.accent,
+    marginBottom: space.sm,
   },
   postBodyTitle: {
     fontSize: typeScale.heading,
@@ -998,7 +950,7 @@ const styles = StyleSheet.create({
 
   // Filter row (sort + tags merged)
   filterRow: {flexGrow: 0, flexShrink: 0, borderBottomWidth: 1, borderBottomColor: colors.border},
-  filterContent: {paddingHorizontal: space.md, paddingVertical: space.md, gap: space.xs, alignItems: 'center'},
+  filterContent: {paddingHorizontal: space.md, paddingVertical: space.sm, gap: space.xs, alignItems: 'center'},
   sortChip: {
     paddingVertical: 5,
     paddingHorizontal: space.md,

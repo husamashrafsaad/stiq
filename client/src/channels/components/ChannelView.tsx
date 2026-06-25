@@ -27,6 +27,7 @@ import {SafeWebView} from '../../ui/SafeWebView';
 import {RichText} from '../../feed/components/RichText';
 import {JumpButton} from '../../ui/JumpButton';
 import {SendProgress} from '../../feed/components/SendProgress';
+import {FormatToolbar} from '../../feed/components/FormatToolbar';
 import {NostrLinkPreview, decodeNostrUri, type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 
@@ -264,6 +265,7 @@ export function ChannelView({
   onPostChannelComment,
 }: ChannelViewProps): React.JSX.Element {
   const [draft, setDraft] = useState('');
+  const [selection, setSelection] = useState({start: 0, end: 0});
   const listRef = useRef<FlatList<Event>>(null);
   const [showJump, setShowJump] = useState(false);
   const [muted, setMuted] = useState(false);
@@ -288,6 +290,19 @@ export function ChannelView({
       setDraft('');
     }
   };
+
+  // Wrap the current selection (or caret) with a Markdown marker for the format toolbar.
+  const wrapSelection = (left: string, right: string = left): void => {
+    const {start, end} = selection;
+    setDraft(prev => {
+      const sIdx = Math.max(0, Math.min(start, prev.length));
+      const eIdx = Math.max(sIdx, Math.min(end, prev.length));
+      const sel = prev.slice(sIdx, eIdx);
+      return `${prev.slice(0, sIdx)}${left}${sel}${right}${prev.slice(eIdx)}`;
+    });
+  };
+
+  const hasSelection = selection.end > selection.start;
 
   const handleScroll = (e: NativeSyntheticEvent<NativeScrollEvent>): void => {
     if (!initialScrollDone) return;
@@ -346,20 +361,32 @@ export function ChannelView({
       )}
 
       {isOwner && (
-        <View style={s.composer}>
-          <TextInput
-            style={s.input}
-            value={draft}
-            onChangeText={setDraft}
-            placeholder="Broadcast a message…"
-            placeholderTextColor={colors.textMuted}
-            onSubmitEditing={send}
-            returnKeyType="send"
-          />
-          <Pressable style={s.sendBtn} onPress={send} accessibilityLabel="broadcast">
-            <Text style={s.sendBtnText}>↑</Text>
-          </Pressable>
-        </View>
+        <>
+          {hasSelection && (
+            <FormatToolbar
+              onBold={() => wrapSelection('**')}
+              onItalic={() => wrapSelection('_')}
+              onUnderline={() => wrapSelection('__')}
+              onHeading={() => wrapSelection('## ', '')}
+              onCode={() => wrapSelection('`')}
+            />
+          )}
+          <View style={s.composer}>
+            <TextInput
+              style={s.input}
+              value={draft}
+              onChangeText={setDraft}
+              onSelectionChange={e => setSelection(e.nativeEvent.selection)}
+              placeholder="Broadcast a message… (select text to format)"
+              placeholderTextColor={colors.textMuted}
+              onSubmitEditing={send}
+              returnKeyType="send"
+            />
+            <Pressable style={s.sendBtn} onPress={send} accessibilityLabel="broadcast">
+              <Text style={s.sendBtnText}>↑</Text>
+            </Pressable>
+          </View>
+        </>
       )}
     </View>
   );

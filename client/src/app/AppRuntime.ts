@@ -150,7 +150,45 @@ export class AppRuntime {
     await this.loadPubkey();
     await this.outbox.load();
     await this.displayNames.load();
+    await this.loadSentMessages();
+    // Rebuild DM conversations from persisted gift wraps so messages survive a restart.
+    // (refreshInbox emits its own snapshot; falls through to emit() below when not enrolled.)
+    if (this.enrolled) {
+      await this.refreshInbox();
+    }
     this.emit();
+  }
+
+  /** Secure-storage key for locally-echoed sent DMs (not recoverable from gift wraps). */
+  private static readonly SENT_DMS_KEY = 'stiq.dm.sent';
+
+  /** Persist the in-memory sent-message echoes so they survive an app restart. */
+  private async saveSentMessages(): Promise<void> {
+    if (!this.deps.secureStorage) return;
+    try {
+      const obj: Record<string, DirectMessage[]> = {};
+      for (const [peer, msgs] of this.sentByPeer) obj[peer] = msgs;
+      await this.deps.secureStorage.setItem(AppRuntime.SENT_DMS_KEY, JSON.stringify(obj));
+    } catch {
+      // best effort
+    }
+  }
+
+  /** Restore persisted sent-message echoes. Any still-'sending' echoes are downgraded to 'failed'. */
+  private async loadSentMessages(): Promise<void> {
+    if (!this.deps.secureStorage) return;
+    try {
+      const raw = await this.deps.secureStorage.getItem(AppRuntime.SENT_DMS_KEY);
+      if (!raw) return;
+      const obj = JSON.parse(raw) as Record<string, DirectMessage[]>;
+      this.sentByPeer.clear();
+      for (const [peer, msgs] of Object.entries(obj)) {
+        for (const m of msgs) if (m.status === 'sending') m.status = 'failed';
+        this.sentByPeer.set(peer, msgs);
+      }
+    } catch {
+      // ignore corrupt cache
+    }
   }
 
   /** Cache the user's hex pubkey when enrolled; clear it otherwise. */
@@ -466,6 +504,7 @@ export class AppRuntime {
     const bucket = this.sentByPeer.get(peerPubkey);
     if (bucket) bucket.push(echo);
     else this.sentByPeer.set(peerPubkey, [echo]);
+    await this.saveSentMessages();
     await this.refreshInbox(); // show it right away
 
     try {
@@ -479,6 +518,7 @@ export class AppRuntime {
     } catch {
       echo.status = 'failed';
     }
+    await this.saveSentMessages();
     await this.refreshInbox(); // reflect the final status
   }
 
@@ -536,6 +576,8 @@ export class AppRuntime {
       this.enrolled = await this.identity.isEnrolled(); // duress cleared it
       this.myPubkey = undefined;
       this.inbox = []; // DM wraps are wiped with the cache
+      this.sentByPeer.clear();
+      void this.saveSentMessages();
     }
     this.emit();
     return outcome;

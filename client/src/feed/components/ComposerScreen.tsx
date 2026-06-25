@@ -50,6 +50,9 @@ export function ComposerScreen({
   const [tags, setTags] = useState<string[]>(initialDraft?.tags ?? []);
   const [selection, setSelection] = useState({start: 0, end: 0});
   const [label, setLabel] = useState<PostLabel | undefined>(undefined);
+  const [linkDialogOpen, setLinkDialogOpen] = useState(false);
+  const [linkTitle, setLinkTitle] = useState('');
+  const [linkUrl, setLinkUrl] = useState('');
   const draftId = useRef(initialDraft?.id ?? newDraftId());
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -141,6 +144,33 @@ export function ComposerScreen({
   };
 
   const hasSelection = selection.end > selection.start;
+
+  /** Insert a [title](url) Markdown link at the caret (using the selection as title if present). */
+  const openLinkDialog = (): void => {
+    const {start, end} = selection;
+    const sel = content.slice(Math.min(start, end), Math.max(start, end));
+    setLinkTitle(sel);
+    setLinkUrl('');
+    setLinkDialogOpen(true);
+  };
+
+  const insertLink = (): void => {
+    let url = linkUrl.trim();
+    if (!url) return;
+    if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
+    const linkLabel = linkTitle.trim() || url;
+    const markdown = `[${linkLabel}](${url})`;
+    setContent(prev => {
+      const sIdx = Math.max(0, Math.min(selection.start, selection.end, prev.length));
+      const eIdx = Math.min(Math.max(selection.start, selection.end), prev.length);
+      const next = `${prev.slice(0, sIdx)}${markdown}${prev.slice(eIdx)}`;
+      scheduleSave(title, next, tags);
+      return next;
+    });
+    setLinkDialogOpen(false);
+    setLinkTitle('');
+    setLinkUrl('');
+  };
 
   const handlePublish = (): void => {
     if (!content.trim() && !title.trim()) return;
@@ -257,6 +287,11 @@ export function ComposerScreen({
             </View>
           )}
 
+          {/* Insert-link button */}
+          <Pressable style={s.linkInsertBtn} onPress={openLinkDialog}>
+            <Text style={s.linkInsertText}>🔗 Insert link</Text>
+          </Pressable>
+
           {/* Body */}
           <TextInput
             style={s.bodyInput}
@@ -308,6 +343,47 @@ export function ComposerScreen({
             onCode={() => wrapSelection('`')}
           />
         )}
+
+        {/* Insert-link dialog: title + URL */}
+        <Modal
+          visible={linkDialogOpen}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setLinkDialogOpen(false)}>
+          <Pressable style={s.linkDialogOverlay} onPress={() => setLinkDialogOpen(false)}>
+            <Pressable style={s.linkDialog} onPress={() => {}}>
+              <Text style={s.linkDialogTitle}>Insert link</Text>
+              <TextInput
+                style={s.linkDialogInput}
+                placeholder="Title (shown in the post)"
+                placeholderTextColor={colors.textMuted}
+                value={linkTitle}
+                onChangeText={setLinkTitle}
+              />
+              <TextInput
+                style={s.linkDialogInput}
+                placeholder="https://example.com"
+                placeholderTextColor={colors.textMuted}
+                value={linkUrl}
+                onChangeText={setLinkUrl}
+                autoCapitalize="none"
+                autoCorrect={false}
+                keyboardType="url"
+              />
+              <View style={s.linkDialogActions}>
+                <Pressable style={[s.linkDialogBtn, s.linkDialogCancel]} onPress={() => setLinkDialogOpen(false)}>
+                  <Text style={s.linkDialogCancelText}>Cancel</Text>
+                </Pressable>
+                <Pressable
+                  style={[s.linkDialogBtn, s.linkDialogInsert, !linkUrl.trim() && s.linkDialogInsertDisabled]}
+                  disabled={!linkUrl.trim()}
+                  onPress={insertLink}>
+                  <Text style={s.linkDialogInsertText}>Insert</Text>
+                </Pressable>
+              </View>
+            </Pressable>
+          </Pressable>
+        </Modal>
       </KeyboardAvoidingView>
     </Modal>
   );
@@ -358,6 +434,43 @@ const s = StyleSheet.create({
     lineHeight: 24,
     paddingVertical: space.sm,
   },
+  linkInsertBtn: {alignSelf: 'flex-start', marginTop: space.sm},
+  linkInsertText: {color: colors.link, fontSize: typeScale.caption, fontWeight: weight.semibold},
+  linkDialogOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.6)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: space.lg,
+  },
+  linkDialog: {
+    width: '100%',
+    maxWidth: 360,
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    padding: space.lg,
+    gap: space.sm,
+  },
+  linkDialogTitle: {fontSize: typeScale.body, fontWeight: weight.semibold, color: colors.textPrimary},
+  linkDialogInput: {
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+    borderRadius: radius.sm,
+    backgroundColor: colors.surfaceAlt,
+    color: colors.textPrimary,
+    fontSize: typeScale.body,
+    paddingHorizontal: space.md,
+    paddingVertical: space.sm,
+  },
+  linkDialogActions: {flexDirection: 'row', gap: space.sm, marginTop: space.sm},
+  linkDialogBtn: {flex: 1, borderRadius: radius.pill, paddingVertical: 10, alignItems: 'center', justifyContent: 'center'},
+  linkDialogCancel: {backgroundColor: colors.surfaceAlt, borderWidth: 1, borderColor: colors.border},
+  linkDialogCancelText: {color: colors.textPrimary, fontSize: typeScale.caption, fontWeight: weight.semibold},
+  linkDialogInsert: {backgroundColor: colors.accent},
+  linkDialogInsertDisabled: {opacity: 0.5},
+  linkDialogInsertText: {color: colors.onAccent, fontSize: typeScale.caption, fontWeight: weight.semibold},
   tagSection: {marginTop: space.lg, paddingBottom: space.xxl},
   tagInputRow: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
   tagInput: {

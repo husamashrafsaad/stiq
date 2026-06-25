@@ -143,15 +143,18 @@ export function SettingsScreen({
   const c: Palette = colorMode === 'light' ? lightColors : darkColors;
 
   return (
-    <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
-      <Pressable style={s.overlay} onPress={onClose}>
-        <Pressable style={[s.sheet, {backgroundColor: c.surface}]}>
-          {/* Drag indicator */}
-          <View style={[s.dragHandle, {backgroundColor: c.border}]} />
-
+    <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
+      <View style={[s.page, {backgroundColor: c.bg}]}>
+        {/* Page header with a back affordance */}
+        <View style={[s.pageHeader, {borderBottomColor: c.border}]}>
+          <Pressable onPress={onClose} hitSlop={10} style={s.backBtn}>
+            <Text style={[s.backText, {color: c.accent}]}>‹ Back</Text>
+          </Pressable>
           <Text style={[s.sheetTitle, {color: c.textPrimary}]}>Settings</Text>
+          <View style={s.backBtn} />
+        </View>
 
-          <ScrollView showsVerticalScrollIndicator={false} style={s.scroll}>
+        <ScrollView showsVerticalScrollIndicator={false} style={s.scroll}>
 
             {/* ── Profile ────────────────────────────────── */}
             <SectionHeader label="ACCOUNT" color={c.textMuted} />
@@ -240,8 +243,7 @@ export function SettingsScreen({
 
             <View style={s.bottomPad} />
           </ScrollView>
-        </Pressable>
-      </Pressable>
+      </View>
 
       {/* PIN verification dialog — shown when disabling PIN lock */}
       <Modal visible={pinDialogVisible} transparent animationType="fade" onRequestClose={() => setPinDialogVisible(false)}>
@@ -321,29 +323,21 @@ function SettingsRow({
 }
 
 const s = StyleSheet.create({
-  overlay: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.55)',
-    justifyContent: 'flex-end',
+  page: {flex: 1},
+  pageHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: space.lg,
+    paddingTop: space.xl,
+    paddingBottom: space.md,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  sheet: {
-    borderTopLeftRadius: radius.lg,
-    borderTopRightRadius: radius.lg,
-    maxHeight: '88%',
-    paddingTop: space.sm,
-  },
-  dragHandle: {
-    width: 36,
-    height: 4,
-    borderRadius: 2,
-    alignSelf: 'center',
-    marginBottom: space.sm,
-  },
+  backBtn: {minWidth: 56},
+  backText: {fontSize: typeScale.body, fontWeight: weight.semibold},
   sheetTitle: {
     fontSize: typeScale.subheading,
     fontWeight: weight.bold,
-    paddingHorizontal: space.lg,
-    paddingBottom: space.md,
   },
   scroll: {flex: 1},
   sectionLabel: {
