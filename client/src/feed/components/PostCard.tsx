@@ -47,7 +47,9 @@ export function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry,
   const autoLoad = feedIndex < AUTO_LOAD_THRESHOLD;
 
   const copyLink = (): void => {
-    Clipboard.setString(item.identifier);
+    // Copy as a nostr: URI so pasting it into a composer renders an embed card.
+    const uri = item.identifier.startsWith('nostr:') ? item.identifier : `nostr:${item.identifier}`;
+    Clipboard.setString(uri);
     setCopied(true);
     setMenuOpen(false);
     setTimeout(() => setCopied(false), 2000);

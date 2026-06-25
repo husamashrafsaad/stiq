@@ -25,6 +25,7 @@ import {newDraftId} from '../drafts';
 import {normalizeTag} from '../tags';
 import {availableLabels, LABEL_META, type PostLabel} from '../labels';
 import {FormatToolbar} from './FormatToolbar';
+import {PostBody} from './PostBody';
 
 export interface ComposerScreenProps {
   visible: boolean;
@@ -53,6 +54,9 @@ export function ComposerScreen({
   const [linkDialogOpen, setLinkDialogOpen] = useState(false);
   const [linkTitle, setLinkTitle] = useState('');
   const [linkUrl, setLinkUrl] = useState('');
+  const [imageDialogOpen, setImageDialogOpen] = useState(false);
+  const [imageUrl, setImageUrl] = useState('');
+  const [showPreview, setShowPreview] = useState(false);
   const draftId = useRef(initialDraft?.id ?? newDraftId());
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -172,6 +176,23 @@ export function ComposerScreen({
     setLinkUrl('');
   };
 
+  /** Insert a bare image URL at the caret; the feed/preview render it as an image. */
+  const insertImage = (): void => {
+    let url = imageUrl.trim();
+    if (!url) return;
+    if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
+    setContent(prev => {
+      const sIdx = Math.max(0, Math.min(selection.start, selection.end, prev.length));
+      const eIdx = Math.min(Math.max(selection.start, selection.end), prev.length);
+      const pad = prev.slice(0, sIdx).endsWith('\n') || sIdx === 0 ? '' : '\n';
+      const next = `${prev.slice(0, sIdx)}${pad}${url}\n${prev.slice(eIdx)}`;
+      scheduleSave(title, next, tags);
+      return next;
+    });
+    setImageDialogOpen(false);
+    setImageUrl('');
+  };
+
   const handlePublish = (): void => {
     if (!content.trim() && !title.trim()) return;
     if (saveTimer.current) clearTimeout(saveTimer.current);
@@ -287,12 +308,30 @@ export function ComposerScreen({
             </View>
           )}
 
-          {/* Insert-link button */}
-          <Pressable style={s.linkInsertBtn} onPress={openLinkDialog}>
-            <Text style={s.linkInsertText}>🔗 Insert link</Text>
-          </Pressable>
+          {/* Insert toolbar: link, image, and a published-preview toggle */}
+          <View style={s.insertRow}>
+            <Pressable style={s.linkInsertBtn} onPress={openLinkDialog}>
+              <Text style={s.linkInsertText}>🔗 Link</Text>
+            </Pressable>
+            <Pressable style={s.linkInsertBtn} onPress={() => { setImageUrl(''); setImageDialogOpen(true); }}>
+              <Text style={s.linkInsertText}>🖼 Image</Text>
+            </Pressable>
+            <View style={{flex: 1}} />
+            <Pressable style={s.linkInsertBtn} onPress={() => setShowPreview(p => !p)}>
+              <Text style={s.linkInsertText}>{showPreview ? '✎ Edit' : '👁 Preview'}</Text>
+            </Pressable>
+          </View>
 
-          {/* Body */}
+          {/* Body — editor, or live published preview (bubbles/embeds/formatting) */}
+          {showPreview ? (
+            <View style={s.preview}>
+              {content.trim() ? (
+                <PostBody content={content} style={s.previewText} />
+              ) : (
+                <Text style={s.previewEmpty}>Nothing to preview yet.</Text>
+              )}
+            </View>
+          ) : (
           <TextInput
             style={s.bodyInput}
             placeholder="Share something… (select text to format)"
@@ -303,6 +342,7 @@ export function ComposerScreen({
             multiline
             textAlignVertical="top"
           />
+          )}
 
           {/* Tags */}
           <View style={s.tagSection}>
@@ -384,6 +424,40 @@ export function ComposerScreen({
             </Pressable>
           </Pressable>
         </Modal>
+
+        {/* Insert-image dialog: image URL */}
+        <Modal
+          visible={imageDialogOpen}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setImageDialogOpen(false)}>
+          <Pressable style={s.linkDialogOverlay} onPress={() => setImageDialogOpen(false)}>
+            <Pressable style={s.linkDialog} onPress={() => {}}>
+              <Text style={s.linkDialogTitle}>Insert image</Text>
+              <TextInput
+                style={s.linkDialogInput}
+                placeholder="https://example.com/image.jpg"
+                placeholderTextColor={colors.textMuted}
+                value={imageUrl}
+                onChangeText={setImageUrl}
+                autoCapitalize="none"
+                autoCorrect={false}
+                keyboardType="url"
+              />
+              <View style={s.linkDialogActions}>
+                <Pressable style={[s.linkDialogBtn, s.linkDialogCancel]} onPress={() => setImageDialogOpen(false)}>
+                  <Text style={s.linkDialogCancelText}>Cancel</Text>
+                </Pressable>
+                <Pressable
+                  style={[s.linkDialogBtn, s.linkDialogInsert, !imageUrl.trim() && s.linkDialogInsertDisabled]}
+                  disabled={!imageUrl.trim()}
+                  onPress={insertImage}>
+                  <Text style={s.linkDialogInsertText}>Insert</Text>
+                </Pressable>
+              </View>
+            </Pressable>
+          </Pressable>
+        </Modal>
       </KeyboardAvoidingView>
     </Modal>
   );
@@ -434,8 +508,20 @@ const s = StyleSheet.create({
     lineHeight: 24,
     paddingVertical: space.sm,
   },
-  linkInsertBtn: {alignSelf: 'flex-start', marginTop: space.sm},
+  insertRow: {flexDirection: 'row', alignItems: 'center', gap: space.md, marginTop: space.sm},
+  linkInsertBtn: {paddingVertical: space.xs},
   linkInsertText: {color: colors.link, fontSize: typeScale.caption, fontWeight: weight.semibold},
+  preview: {
+    minHeight: 200,
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+    borderRadius: radius.sm,
+    backgroundColor: colors.surfaceAlt,
+    padding: space.md,
+    marginTop: space.xs,
+  },
+  previewText: {fontSize: typeScale.body, color: colors.textPrimary, lineHeight: 24},
+  previewEmpty: {fontSize: typeScale.body, color: colors.textMuted, fontStyle: 'italic'},
   linkDialogOverlay: {
     flex: 1,
     backgroundColor: 'rgba(0,0,0,0.6)',

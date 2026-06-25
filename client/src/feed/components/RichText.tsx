@@ -60,13 +60,13 @@ function renderInline(
       const [, title, url] = md;
       out.push(
         <Text key={key} style={s.link} onPress={() => onLink(url!)}>
-          🔗 {title}
+          {' '}🔗 {title}{' '}
         </Text>,
       );
     } else if (/^https?:\/\//.test(part)) {
       out.push(
         <Text key={key} style={s.link} onPress={() => onLink(part)}>
-          🔗 {domainOf(part)}
+          {' '}🔗 {domainOf(part)}{' '}
         </Text>,
       );
     } else if (part.startsWith('**') && part.endsWith('**')) {
@@ -151,7 +151,15 @@ const s = StyleSheet.create({
   italic: {fontStyle: 'italic'},
   underline: {textDecorationLine: 'underline'},
   code: {fontFamily: 'monospace', color: colors.link},
-  link: {color: colors.link, fontWeight: weight.medium},
+  link: {
+    color: colors.onAccent,
+    fontWeight: weight.semibold,
+    backgroundColor: colors.accent,
+    // borderRadius on inline text is honored on iOS; on Android the padding spaces
+    // around the label give it a pill-like appearance within the line height.
+    borderRadius: radius.sm,
+    overflow: 'hidden',
+  },
   h1: {fontSize: typeScale.heading, fontWeight: weight.bold, color: colors.textPrimary},
   h2: {fontSize: typeScale.subheading, fontWeight: weight.bold, color: colors.textPrimary},
   h3: {fontSize: typeScale.body, fontWeight: weight.semibold, color: colors.textPrimary},

@@ -172,7 +172,14 @@ export function MainScreen({
   const [searchQuery, setSearchQuery] = useState('');
   const [searchActive, setSearchActive] = useState(false);
   const [searchTimeLabel, setSearchTimeLabel] = useState<string | null>(null);
-  const searchTimeRange: TimeRange | null = searchTimeLabel ? (TIME_RANGE_PRESETS[searchTimeLabel]?.() ?? null) : null;
+  // Custom date range (overrides presets when set). 'from'/'to' are unix seconds; to=now if open-ended.
+  const [customRange, setCustomRange] = useState<TimeRange | null>(null);
+  const [customOpen, setCustomOpen] = useState(false);
+  const [customFrom, setCustomFrom] = useState('');
+  const [customTo, setCustomTo] = useState('');
+  const searchTimeRange: TimeRange | null = customRange
+    ? customRange
+    : searchTimeLabel ? (TIME_RANGE_PRESETS[searchTimeLabel]?.() ?? null) : null;
   const [composerOpen, setComposerOpen] = useState(false);
   const [resumeDraft, setResumeDraft] = useState<Draft | undefined>(undefined);
   const [draftsOpen, setDraftsOpen] = useState(false);
@@ -324,6 +331,54 @@ export function MainScreen({
         onVerifyPin={onVerifyPin}
         onWipe={onWipe}
       />
+
+      {/* Custom date-range dialog for search */}
+      <Modal visible={customOpen} transparent animationType="fade" onRequestClose={() => setCustomOpen(false)}>
+        <Pressable style={styles.linkDialogOverlay} onPress={() => setCustomOpen(false)}>
+          <Pressable style={styles.linkDialog} onPress={() => {}}>
+            <Text style={styles.linkDialogLabel}>CUSTOM DATE RANGE</Text>
+            <Text style={styles.customHint}>From (YYYY-MM-DD)</Text>
+            <TextInput
+              style={styles.customInput}
+              placeholder="2026-01-01"
+              placeholderTextColor={colors.textMuted}
+              value={customFrom}
+              onChangeText={setCustomFrom}
+              autoCapitalize="none"
+              keyboardType="numbers-and-punctuation"
+            />
+            <Text style={styles.customHint}>To (YYYY-MM-DD, blank = now)</Text>
+            <TextInput
+              style={styles.customInput}
+              placeholder="now"
+              placeholderTextColor={colors.textMuted}
+              value={customTo}
+              onChangeText={setCustomTo}
+              autoCapitalize="none"
+              keyboardType="numbers-and-punctuation"
+            />
+            <View style={styles.linkDialogActions}>
+              <Pressable style={styles.linkDialogCancel} onPress={() => setCustomOpen(false)}>
+                <Text style={styles.linkDialogCancelText}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                style={styles.linkDialogOpen}
+                onPress={() => {
+                  const fromMs = Date.parse(`${customFrom}T00:00:00`);
+                  if (Number.isNaN(fromMs)) return; // need a valid From
+                  const toMs = customTo.trim() ? Date.parse(`${customTo}T23:59:59`) : Date.now();
+                  const to = Number.isNaN(toMs) ? Math.floor(Date.now() / 1000) : Math.floor(toMs / 1000);
+                  setCustomRange({from: Math.floor(fromMs / 1000), to});
+                  setSearchTimeLabel(null);
+                  setCustomOpen(false);
+                }}>
+                <Text style={styles.linkDialogOpenText}>Apply</Text>
+              </Pressable>
+            </View>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
       <View style={[styles.banner, isOnline(connection) ? styles.bannerOn : styles.bannerOff]}>
         <Text style={styles.bannerText}>{describeConnection(connection)}</Text>
       </View>
@@ -413,18 +468,31 @@ export function MainScreen({
               contentContainerStyle={styles.filterContent}>
               {/* Time range presets */}
               <Pressable
-                style={[styles.timeChip, searchTimeLabel === null && styles.timeChipActive]}
-                onPress={() => setSearchTimeLabel(null)}>
-                <Text style={[styles.timeChipText, searchTimeLabel === null && styles.timeChipTextActive]}>All time</Text>
+                style={[styles.timeChip, searchTimeLabel === null && !customRange && styles.timeChipActive]}
+                onPress={() => { setSearchTimeLabel(null); setCustomRange(null); }}>
+                <Text style={[styles.timeChipText, searchTimeLabel === null && !customRange && styles.timeChipTextActive]}>All time</Text>
               </Pressable>
               {TIME_RANGE_LABELS.map(label => (
                 <Pressable
                   key={label}
-                  style={[styles.timeChip, searchTimeLabel === label && styles.timeChipActive]}
-                  onPress={() => setSearchTimeLabel(l => (l === label ? null : label))}>
-                  <Text style={[styles.timeChipText, searchTimeLabel === label && styles.timeChipTextActive]}>{label}</Text>
+                  style={[styles.timeChip, !customRange && searchTimeLabel === label && styles.timeChipActive]}
+                  onPress={() => { setCustomRange(null); setSearchTimeLabel(l => (l === label ? null : label)); }}>
+                  <Text style={[styles.timeChipText, !customRange && searchTimeLabel === label && styles.timeChipTextActive]}>{label}</Text>
                 </Pressable>
               ))}
+              {/* Custom date range */}
+              <Pressable
+                style={[styles.timeChip, customRange !== null && styles.timeChipActive]}
+                onPress={() => {
+                  setCustomFrom(customRange ? new Date(customRange.from * 1000).toISOString().slice(0, 10) : '');
+                  setCustomTo(customRange && customRange.to < Math.floor(Date.now() / 1000) - 60
+                    ? new Date(customRange.to * 1000).toISOString().slice(0, 10) : '');
+                  setCustomOpen(true);
+                }}>
+                <Text style={[styles.timeChipText, customRange !== null && styles.timeChipTextActive]}>
+                  {customRange ? '📅 Custom ✓' : '📅 Custom'}
+                </Text>
+              </Pressable>
               <View style={styles.filterSep} />
               {(['hot', 'new', 'top'] as SortMode[])
                 .sort((a: SortMode) => (a === sort ? -1 : 1))
@@ -1100,6 +1168,17 @@ const styles = StyleSheet.create({
   },
   linkDialogLabel: {fontSize: typeScale.caption, color: colors.textMuted, fontWeight: weight.semibold, letterSpacing: 0.5},
   linkDialogUrl: {fontSize: typeScale.label, color: colors.textPrimary, lineHeight: 20},
+  customHint: {fontSize: typeScale.caption, color: colors.textSecondary, marginTop: space.xs},
+  customInput: {
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+    borderRadius: radius.sm,
+    backgroundColor: colors.surfaceAlt,
+    color: colors.textPrimary,
+    fontSize: typeScale.body,
+    paddingHorizontal: space.md,
+    paddingVertical: space.sm,
+  },
   linkDialogActions: {flexDirection: 'row', justifyContent: 'flex-end', gap: space.sm, marginTop: space.sm, alignItems: 'center'},
   linkDialogCopy: {paddingHorizontal: space.md, paddingVertical: space.sm},
   linkDialogCopyText: {color: colors.link, fontSize: typeScale.body},
