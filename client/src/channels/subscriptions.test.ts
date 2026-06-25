@@ -8,10 +8,10 @@ function ev(partial: Partial<Event> & {kind: number; tags: string[][]; pubkey: s
 }
 
 describe('channel subscriptions (NIP-51)', () => {
-  it('builds a kind-10009 list with deduped e tags', () => {
+  it('builds a kind-10009 list with deduped a tags', () => {
     const unsigned = buildSubscriptionList(['c1', 'c2', 'c1']);
     expect(unsigned.kind).toBe(Kind.ChannelSubscriptions);
-    expect(unsigned.tags).toEqual([['e', 'c1'], ['e', 'c2']]);
+    expect(unsigned.tags).toEqual([['a', 'c1'], ['a', 'c2']]);
   });
 
   it('round-trips through parseSubscriptions', () => {

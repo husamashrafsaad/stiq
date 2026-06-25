@@ -30,8 +30,12 @@ export const Kind = {
   Poll: 1068,
   /** Poll response/vote (NIP-88). `e` tags the poll, `response` tags the chosen option id(s). */
   PollResponse: 1018,
-  /** Channel subscriptions — NIP-51 replaceable list (kind 10009), `e` tags = subscribed channels. */
+  /** Channel subscriptions — NIP-51 replaceable list (kind 10009), `a` tags = subscribed channels. */
   ChannelSubscriptions: 10009,
+  /** NIP-53 live activity — addressable channel definition (kind 30311). Replaces NIP-28 kind 40. */
+  LiveActivity: 30311,
+  /** NIP-53 live chat message (kind 1311) — `a`-tags its channel. Replaces NIP-28 kind 42. */
+  LiveChat: 1311,
 } as const;
 
 export type KindValue = (typeof Kind)[keyof typeof Kind];
@@ -53,6 +57,10 @@ export const SUBSCRIBED_KINDS: number[] = [
   Kind.GiftWrap,
   Kind.Poll,
   Kind.PollResponse,
+  // NIP-53 channels are open/visible by design (vs NIP-28's scoped discovery), so they ride
+  // the firehose. They are not in the relay's scoped-discovery gate, so an unscoped REQ is fine.
+  Kind.LiveActivity,
+  Kind.LiveChat,
 ];
 
 export function isSubscribedKind(kind: number): boolean {

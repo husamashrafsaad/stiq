@@ -1,9 +1,14 @@
 /**
- * Channels (PLAN.md §3.7 / Step 20) — Telegram-like, account-owned, NIP-28.
+ * Channels — NIP-53 Live Activities.
  *
- * A channel is created by a `kind 40` event signed by the owner's npub (so it's attached to
- * that account). The owner broadcasts `kind 42` messages referencing the channel id. Readers
- * who have the channel id (from the owner's profile, §3.8) fetch its messages.
+ * A channel is an addressable `kind:30311` event signed by the owner, identified by a `d`
+ * tag. Its stable identity is the NIP-01 address coordinate `30311:<owner-pubkey>:<d>`,
+ * which is what messages, subscriptions, and the UI reference (NOT a one-shot event id, so
+ * the owner can edit channel metadata by re-publishing the same coordinate — latest wins).
+ *
+ * Messages are `kind:1311` (NIP-53 live chat) carrying an `["a", "<coord>", "", "root"]`
+ * tag. Channels are open and ride the firehose (NIP-53's openness rationale), unlike the old
+ * NIP-28 channels which required scoped discovery.
  */
 import type {Event} from 'nostr-tools/pure';
 import {Kind} from '../nostr/events';
@@ -18,32 +23,42 @@ export interface ChannelMetadata {
 }
 
 export interface Channel {
-  id: string; // the kind-40 event id
+  /** Addressable coordinate `30311:<owner>:<d>` — the stable channel identity. */
+  id: string;
   owner: string; // hex pubkey
   name: string;
   about?: string;
   picture?: string;
 }
 
-function safeJson(content: string): Record<string, unknown> {
-  try {
-    const parsed = JSON.parse(content) as unknown;
-    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
-  } catch {
-    return {};
-  }
+/** NIP-01 addressable coordinate for a 30311 event. */
+export function channelCoord(pubkey: string, d: string): string {
+  return `${Kind.LiveActivity}:${pubkey}:${d}`;
 }
 
-function str(value: unknown): string | undefined {
-  return typeof value === 'string' ? value : undefined;
+function tagValue(event: Event, name: string): string | undefined {
+  const t = event.tags.find(tag => tag[0] === name && tag[1]);
+  return t?.[1];
+}
+
+/** Generate a short random `d` identifier for a new channel. */
+function newChannelD(): string {
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 }
 
 export function buildChannelCreate(meta: ChannelMetadata): UnsignedEvent {
+  const tags: string[][] = [
+    ['d', newChannelD()],
+    ['title', meta.name],
+    ['status', 'live'],
+  ];
+  if (meta.about) tags.push(['summary', meta.about]);
+  if (meta.picture) tags.push(['image', meta.picture]);
   return {
-    kind: Kind.ChannelCreate,
+    kind: Kind.LiveActivity,
     created_at: Math.floor(Date.now() / 1000),
-    tags: [],
-    content: JSON.stringify(meta),
+    tags,
+    content: '',
   };
 }
 
@@ -52,15 +67,15 @@ export function createChannel(signer: Signer, meta: ChannelMetadata): Promise<Ev
   return signer.sign(buildChannelCreate(meta));
 }
 
-export function buildChannelMessage(channelId: string, content: string): UnsignedEvent {
+export function buildChannelMessage(channelCoordinate: string, content: string): UnsignedEvent {
   const trimmed = content.trim();
   if (!trimmed) {
     throw new Error('channel message is empty');
   }
   return {
-    kind: Kind.ChannelMessage,
+    kind: Kind.LiveChat,
     created_at: Math.floor(Date.now() / 1000),
-    tags: [['e', channelId, '', 'root']],
+    tags: [['a', channelCoordinate, '', 'root']],
     content: trimmed,
   };
 }
@@ -68,49 +83,56 @@ export function buildChannelMessage(channelId: string, content: string): Unsigne
 /** Owner broadcast into a channel. */
 export function broadcastToChannel(
   signer: Signer,
-  channelId: string,
+  channelCoordinate: string,
   content: string,
 ): Promise<Event> {
-  return signer.sign(buildChannelMessage(channelId, content));
+  return signer.sign(buildChannelMessage(channelCoordinate, content));
 }
 
 export function parseChannel(event: Event): Channel | null {
-  if (event.kind !== Kind.ChannelCreate) {
+  if (event.kind !== Kind.LiveActivity) {
     return null;
   }
-  const meta = safeJson(event.content);
+  const d = tagValue(event, 'd');
+  if (!d) return null;
   return {
-    id: event.id,
+    id: channelCoord(event.pubkey, d),
     owner: event.pubkey,
-    name: str(meta.name) ?? 'channel',
-    about: str(meta.about),
-    picture: str(meta.picture),
+    name: tagValue(event, 'title') ?? 'channel',
+    about: tagValue(event, 'summary'),
+    picture: tagValue(event, 'image'),
   };
 }
 
-/** The channel id a kind-42 message targets (its root `e` tag), or null. */
+/** The channel coordinate a kind-1311 message targets (its `a` tag), or null. */
 export function messageChannelId(event: Event): string | null {
-  if (event.kind !== Kind.ChannelMessage) {
+  if (event.kind !== Kind.LiveChat) {
     return null;
   }
   for (const tag of event.tags) {
-    if (tag[0] === 'e' && tag[1]) {
+    if (tag[0] === 'a' && tag[1]) {
       return tag[1];
     }
   }
   return null;
 }
 
-/** A channel definition from the cache (the kind-40 event by id). */
-export function getChannel(store: EventStore, channelId: string): Channel | null {
-  const event = store.getById(channelId);
-  return event ? parseChannel(event) : null;
+/** A channel definition from the cache by coordinate — latest 30311 wins (addressable). */
+export function getChannel(store: EventStore, channelCoordinate: string): Channel | null {
+  const latest = store
+    .query({kinds: [Kind.LiveActivity]})
+    .filter(ev => {
+      const ch = parseChannel(ev);
+      return ch !== null && ch.id === channelCoordinate;
+    })
+    .sort((a, b) => b.created_at - a.created_at)[0];
+  return latest ? parseChannel(latest) : null;
 }
 
-/** A channel's broadcast messages from the cache, oldest first. */
-export function channelMessages(store: EventStore, channelId: string): Event[] {
+/** A channel's chat messages from the cache, oldest first. */
+export function channelMessages(store: EventStore, channelCoordinate: string): Event[] {
   return store
-    .query({kinds: [Kind.ChannelMessage]})
-    .filter(message => messageChannelId(message) === channelId)
+    .query({kinds: [Kind.LiveChat]})
+    .filter(message => messageChannelId(message) === channelCoordinate)
     .sort((a, b) => a.created_at - b.created_at);
 }

@@ -414,10 +414,16 @@ export class AppRuntime {
   }
 
   private listChannels(): Channel[] {
-    return this.deps.store
-      .query({kinds: [Kind.ChannelCreate]})
-      .map(parseChannel)
-      .filter((c): c is Channel => c !== null);
+    // NIP-53 channels are addressable (kind 30311): keep only the latest event per
+    // coordinate, so re-published metadata edits replace the prior definition.
+    const latestByCoord = new Map<string, {ev: Event; ch: Channel}>();
+    for (const ev of this.deps.store.query({kinds: [Kind.LiveActivity]})) {
+      const ch = parseChannel(ev);
+      if (!ch) continue;
+      const prev = latestByCoord.get(ch.id);
+      if (!prev || ev.created_at > prev.ev.created_at) latestByCoord.set(ch.id, {ev, ch});
+    }
+    return [...latestByCoord.values()].map(v => v.ch);
   }
 
   /**
@@ -710,8 +716,8 @@ export class AppRuntime {
       return;
     }
 
-    if (event.kind === Kind.ChannelMessage && this.myPubkey) {
-      const channelId = event.tags.find(t => t[0] === 'e')?.[1];
+    if (event.kind === Kind.LiveChat && this.myPubkey) {
+      const channelId = event.tags.find(t => t[0] === 'a')?.[1];
       if (channelId) {
         const ch = this.listChannels().find(c => c.id === channelId);
         if (ch) {

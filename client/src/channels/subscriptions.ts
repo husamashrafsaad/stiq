@@ -2,8 +2,8 @@
  * Channel subscriptions (NIP-51 lists).
  *
  * A user's subscribed channels are stored in a replaceable kind-10009 ("user groups")
- * event. Each subscribed NIP-28 channel is referenced by an `["e", "<channelId>"]` tag,
- * where channelId is the kind-40 channel-create event id. Publishing a new kind-10009
+ * event. Each subscribed NIP-53 channel is referenced by an `["a", "<coord>"]` tag, where
+ * coord is the addressable coordinate `30311:<owner>:<d>`. Publishing a new kind-10009
  * replaces the previous one (latest created_at wins), so subscribing/unsubscribing simply
  * republishes the updated list.
  *
@@ -23,7 +23,7 @@ export function buildSubscriptionList(channelIds: readonly string[]): UnsignedEv
   for (const id of channelIds) {
     if (id && !seen.has(id)) {
       seen.add(id);
-      tags.push(['e', id]);
+      tags.push(['a', id]);
     }
   }
   return {
@@ -37,7 +37,7 @@ export function buildSubscriptionList(channelIds: readonly string[]): UnsignedEv
 /** Extract the subscribed channel ids from a kind-10009 event. */
 export function parseSubscriptions(event: Event): string[] {
   if (event.kind !== Kind.ChannelSubscriptions) return [];
-  return event.tags.filter(t => t[0] === 'e' && t[1]).map(t => t[1]!);
+  return event.tags.filter(t => t[0] === 'a' && t[1]).map(t => t[1]!);
 }
 
 /**
