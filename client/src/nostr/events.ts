@@ -57,6 +57,7 @@ export const SUBSCRIBED_KINDS: number[] = [
   Kind.Comment,
   Kind.Report,
   Kind.GiftWrap,
+  Kind.Article,
   Kind.Poll,
   Kind.PollResponse,
   // NIP-53 channels are open/visible by design (vs NIP-28's scoped discovery), so they ride

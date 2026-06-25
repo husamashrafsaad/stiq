@@ -25,6 +25,8 @@ export interface FeedItem {
   identifier: string;
   /** Article title (NIP-23 `title` tag). Undefined for plain kind-1 posts. */
   title?: string;
+  /** Article summary (NIP-23 `summary` tag), if present. */
+  summary?: string;
   /** Post type label (insight/question/discussion/personal/fun), from the NIP-32 `l` tag. */
   label?: PostLabel;
   content: string;
@@ -76,9 +78,13 @@ function extractImageUrl(event: Event): string | undefined {
 }
 
 function extractTitle(event: Event): string | undefined {
-  // NIP-14 `subject` (kind-1 titled posts) or NIP-23 `title` (kind 30023 articles).
+  // NIP-14 `subject` (legacy kind-1 titled posts) or NIP-23 `title` (kind 30023 articles).
   const titleTag = event.tags.find(t => (t[0] === 'subject' || t[0] === 'title') && t[1]);
   return titleTag?.[1];
+}
+
+function extractSummary(event: Event): string | undefined {
+  return event.tags.find(t => t[0] === 'summary' && t[1])?.[1];
 }
 
 function extractLabel(event: Event): PostLabel | undefined {
@@ -101,6 +107,7 @@ export function toFeedItem(
     kind: event.kind,
     identifier: postIdentifier(event),
     title: extractTitle(event),
+    summary: extractSummary(event),
     label: extractLabel(event),
     content: event.content,
     tags: postTags(event),

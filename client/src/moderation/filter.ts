@@ -88,9 +88,24 @@ export function filterFeed(
 /** Build the moderated feed straight from the cache (posts + reports). */
 export function buildModeratedFeed(store: EventStore, npubs?: readonly string[]): ModeratedFeed {
   // Exclude hybrid kind-1 'stiq-comment' notes — they are comments, not feed posts.
-  const posts = store
+  const raw = store
     .query({kinds: [Kind.Post, Kind.Article, Kind.Poll]})
     .filter(ev => !isStiqComment(ev));
+  // NIP-23 articles are addressable (replaceable by author+d): keep only the latest per
+  // coordinate so an edited article doesn't appear twice.
+  const latestArticle = new Map<string, Event>();
+  const posts: Event[] = [];
+  for (const ev of raw) {
+    if (ev.kind === Kind.Article) {
+      const d = ev.tags.find(t => t[0] === 'd')?.[1] ?? '';
+      const coord = `${ev.pubkey}:${d}`;
+      const prev = latestArticle.get(coord);
+      if (!prev || ev.created_at > prev.created_at) latestArticle.set(coord, ev);
+    } else {
+      posts.push(ev);
+    }
+  }
+  posts.push(...latestArticle.values());
   const reports = store.query({kinds: [Kind.Report]});
   return filterFeed(posts, reports, npubs);
 }

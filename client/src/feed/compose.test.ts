@@ -20,8 +20,14 @@ describe('buildArticle', () => {
     const titleTag = ev.tags.find(t => t[0] === 'title');
     const dTag = ev.tags.find(t => t[0] === 'd');
     expect(titleTag?.[1]).toBe('My Title');
-    expect(dTag?.[1]).toBe('my-title');
+    // d-tag is the title slug plus a unique suffix (so same-title posts don't collide).
+    expect(dTag?.[1]).toMatch(/^my-title-[a-z0-9]+$/);
     expect(ev.tags).toContainEqual(['t', 'topic']);
+  });
+  it('includes summary and label tags when provided', () => {
+    const ev = buildArticle('T', 'B', [], 'A short summary', 'insight');
+    expect(ev.tags).toContainEqual(['summary', 'A short summary']);
+    expect(ev.tags.find(t => t[0] === 'l')?.[1]).toBe('insight');
   });
   it('throws on empty title', () => {
     expect(() => buildArticle('  ', 'body')).toThrow('empty');

@@ -20,7 +20,7 @@ import type {SecureStorage} from '../keys/keystore';
 import {wipeEncryptedCache} from '../nostr/sqliteFactory';
 import type {EventStore} from '../nostr/store';
 import {buildFeed, type Feed} from '../feed/feed';
-import {publishPost, publishTitledPost} from '../feed/compose';
+import {publishPost, publishArticle} from '../feed/compose';
 import type {PostLabel} from '../feed/labels';
 import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
 import {buildChannelComment, buildPostComment} from '../feed/comments';
@@ -792,8 +792,9 @@ export class AppRuntime {
     if (!this.identity) {
       return;
     }
+    // A title makes it a NIP-23 long-form article (kind 30023); otherwise a plain kind-1 note.
     const event = title
-      ? await publishTitledPost(this.identity, title, content, tags, label)
+      ? await publishArticle(this.identity, title, content, tags, undefined, label)
       : await publishPost(this.identity, content, tags);
     await this.publishOptimistic(event);
   }

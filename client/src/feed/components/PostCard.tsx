@@ -78,8 +78,9 @@ export function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry,
         </View>
       </View>
 
-      {/* Article title */}
+      {/* Article title + summary */}
       {item.title ? <Text style={s.title}>{item.title}</Text> : null}
+      {item.summary ? <Text style={s.summary}>{item.summary}</Text> : null}
 
       {/* Poll, or normal body (clamped) */}
       {item.poll ? (
@@ -173,6 +174,7 @@ const s = StyleSheet.create({
     color: colors.textPrimary,
     marginBottom: space.xs,
   },
+  summary: {fontSize: typeScale.label, color: colors.textSecondary, fontStyle: 'italic', marginBottom: space.xs},
   content: {fontSize: typeScale.body, color: colors.textPrimary, lineHeight: 22},
   image: {
     width: '100%',
