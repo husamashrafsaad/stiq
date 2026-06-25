@@ -74,6 +74,11 @@ export class RelayClient {
   private readonly pendingPublishes = new Map<string, (result: PublishResult) => void>();
   private readonly pendingCounts = new Map<string, (count: number) => void>();
   private countSeq = 0;
+  /** One-off id-scoped fetches (e.g. quoted posts). subId → cleanup. */
+  private readonly fetchSubs = new Map<string, () => void>();
+  private fetchSeq = 0;
+  /** Ids already fetched/in-flight so we don't re-request the same quoted post. */
+  private readonly fetchedIds = new Set<string>();
   private readonly publishTimeoutMs: number;
   /** Sub ids opened by the last plan (used to route EVENT/EOSE for any of them). */
   private knownSubIds = new Set<string>();
@@ -167,6 +172,31 @@ export class RelayClient {
     });
   }
 
+  /**
+   * Fetch specific events by id (e.g. a quoted post / NIP-18 embed not in the cache). Opens a
+   * short, id-scoped REQ; matching events ingest into the store and the sub closes on EOSE.
+   * No-ops for ids already requested this session.
+   */
+  fetchById(ids: string[]): void {
+    const want = ids.filter(id => id && !this.fetchedIds.has(id));
+    if (want.length === 0) return;
+    for (const id of want) this.fetchedIds.add(id);
+    const subId = `fetch:${this.fetchSeq++}`;
+    this.knownSubIds.add(subId);
+    const cleanup = (): void => {
+      if (!this.fetchSubs.delete(subId)) return;
+      this.knownSubIds.delete(subId);
+      try { this.socket.send(closeMessage(subId)); } catch { /* socket gone */ }
+    };
+    this.fetchSubs.set(subId, cleanup);
+    setTimeout(cleanup, 12_000);
+    try {
+      this.socket.send(reqMessage(subId, [{ids: want}]));
+    } catch {
+      cleanup();
+    }
+  }
+
   private sendSubscribe(): void {
     const subs = this.plan();
     this.synced = false;
@@ -200,6 +230,8 @@ export class RelayClient {
       if (this.pendingSubs.size === 0) {
         this.markSynced();
       }
+    } else if (msg.type === 'EOSE' && this.fetchSubs.has(msg.subId)) {
+      this.fetchSubs.get(msg.subId)?.();
     } else if (msg.type === 'OK') {
       const pending = this.pendingPublishes.get(msg.id);
       if (pending) {

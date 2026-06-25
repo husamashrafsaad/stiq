@@ -20,12 +20,16 @@ export interface FeedListProps {
   onScroll?: (e: NativeSyntheticEvent<NativeScrollEvent>) => void;
   /** Cast/replace a vote on a poll post (NIP-88). */
   onVotePoll?: (pollId: string, optionIds: string[]) => void;
+  /** Resolve a quoted post for an inline embed card (NIP-18/27). */
+  onLookupEvent?: (id: string) => import('../../ui/NostrLinkPreview').NostrEventSummary | null;
+  /** Open a quoted post when its embed is tapped. */
+  onOpenNostrPost?: (id: string) => void;
   /** Scrolls with the feed at the top (compose bar + filters). */
   header?: React.ReactElement | null;
 }
 
 export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function FeedList(
-  {items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onVotePoll, header},
+  {items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onVotePoll, onLookupEvent, onOpenNostrPost, header},
   ref,
 ): React.JSX.Element {
   return (
@@ -52,6 +56,8 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
           onCancel={onCancel ? () => onCancel(item.id) : undefined}
           onAuthorPress={onAuthorPress ? () => onAuthorPress(item.authorPubkey) : undefined}
           onVotePoll={onVotePoll ? optionIds => onVotePoll(item.id, optionIds) : undefined}
+          onLookupEvent={onLookupEvent}
+          onOpenNostrPost={onOpenNostrPost}
         />
       )}
     />

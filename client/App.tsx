@@ -469,6 +469,8 @@ function App(): React.JSX.Element {
           relay
             ? relay.publish(event)
             : Promise.resolve({accepted: false, message: 'relay not connected'}),
+        // Lazily fetch quoted posts (NIP-18/27 embeds) not yet in the cache.
+        fetchEvents: ids => relay?.fetchById(ids),
       });
       runtimeRef.current = runtime;
 

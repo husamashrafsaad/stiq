@@ -36,13 +36,17 @@ export interface PostCardProps {
   onAuthorPress?: () => void;
   /** Cast/replace a vote on a poll post (NIP-88). */
   onVotePoll?: (optionIds: string[]) => void;
+  /** Resolve a quoted post for an inline embed card (NIP-18/27). */
+  onLookupEvent?: (id: string) => import('../../ui/NostrLinkPreview').NostrEventSummary | null;
+  /** Open a quoted post when its embed is tapped. */
+  onOpenNostrPost?: (id: string) => void;
 }
 
 function shortNpub(npub: string): string {
   return npub.length > 16 ? `${npub.slice(0, 12)}…${npub.slice(-4)}` : npub;
 }
 
-export function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry, onCancel, onAuthorPress, onVotePoll}: PostCardProps): React.JSX.Element {
+export function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry, onCancel, onAuthorPress, onVotePoll, onLookupEvent, onOpenNostrPost}: PostCardProps): React.JSX.Element {
   const labelMeta = item.label ? LABEL_META[item.label] : null;
   const [menuOpen, setMenuOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -86,7 +90,13 @@ export function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry,
       {item.poll ? (
         <PollCard question={item.content} poll={item.poll} onVote={onVotePoll} />
       ) : (
-        <RichText style={s.content} numberOfLines={MAX_BODY_LINES} content={item.content} />
+        <RichText
+          style={s.content}
+          numberOfLines={MAX_BODY_LINES}
+          content={item.content}
+          onLookupEvent={onLookupEvent}
+          onOpenNostrPost={onOpenNostrPost}
+        />
       )}
 
       {/* Embedded image — auto-load for first 10, placeholder for the rest */}

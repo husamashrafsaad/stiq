@@ -76,6 +76,8 @@ export interface AppRuntimeDeps {
   moderators?: readonly string[];
   /** Relay publish (Tor-routed on device). Absent → compose-only. */
   publish?: (event: Event) => Promise<{accepted: boolean; message: string}>;
+  /** Fetch specific events by id from the relay (e.g. quoted posts not in cache). */
+  fetchEvents?: (ids: string[]) => void;
 }
 
 export interface AppSnapshot {
@@ -389,10 +391,15 @@ export class AppRuntime {
     await this.publishOptimistic(event);
   }
 
-  /** Look up a single event for Nostr link preview cards. */
+  /** Look up a single event for a quoted-post embed; lazily fetch it from the relay if absent. */
   getEvent(id: string): {pubkey: string; content: string; name?: string} | null {
     const ev = this.deps.store.getById(id);
-    if (!ev) return null;
+    if (!ev) {
+      // Not cached yet — ask the relay for it (id-scoped). When it arrives, the store-change
+      // re-render resolves this lookup. fetchEvents de-dupes repeated requests internally.
+      this.deps.fetchEvents?.([id]);
+      return null;
+    }
     const name = this.displayNames.nameFor(ev.pubkey) ?? undefined;
     return {pubkey: ev.pubkey, content: ev.content, name};
   }

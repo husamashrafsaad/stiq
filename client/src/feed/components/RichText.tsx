@@ -11,6 +11,7 @@ import {StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-nati
 import {nip19} from 'nostr-tools';
 import {colors, type as typeScale, weight} from '../../ui/theme';
 import {LinkChip} from '../../ui/LinkChip';
+import {NostrLinkPreview, type NostrEventSummary} from '../../ui/NostrLinkPreview';
 
 /** NIP-21/27: a nostr:npub…/nprofile… mention → a short @handle for the chip. */
 function mentionHandle(token: string): string {
@@ -32,6 +33,10 @@ export interface RichTextProps {
   content: string;
   style?: StyleProp<TextStyle>;
   numberOfLines?: number;
+  /** Resolve a quoted post (NIP-18/27 nostr:nevent…/note…) for an inline embed card. */
+  onLookupEvent?: (id: string) => NostrEventSummary | null;
+  /** Open a quoted post when its embed card is tapped. */
+  onOpenNostrPost?: (id: string) => void;
 }
 
 // Inline tokens (longest/most-specific first). Links are handled separately (extracted to chips).
@@ -41,6 +46,8 @@ const MENTION = /^nostr:(?:npub1|nprofile1)[a-z0-9]+$/;
 
 // Link tokens, extracted from the body and rendered as chips.
 const LINK_RE = /\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)|(https?:\/\/[^\s]+)/g;
+// Quoted-post embeds (NIP-18/27).
+const EMBED_RE = /nostr:(?:nevent1|note1)[a-z0-9]+/g;
 
 interface LinkRef {
   url: string;
@@ -81,8 +88,14 @@ function renderInline(text: string, keyBase: string): React.ReactNode[] {
   return out;
 }
 
-export function RichText({content, style, numberOfLines}: RichTextProps): React.JSX.Element {
-  const {text, links} = extractLinks(content);
+export function RichText({content, style, numberOfLines, onLookupEvent, onOpenNostrPost}: RichTextProps): React.JSX.Element {
+  // Quoted-post embeds are pulled out first so they render as cards (only when a resolver is
+  // provided; otherwise the raw nostr: token is simply dropped from the text).
+  const embeds: string[] = [];
+  const withoutEmbeds = onLookupEvent
+    ? content.replace(EMBED_RE, m => { embeds.push(m); return ''; })
+    : content;
+  const {text, links} = extractLinks(withoutEmbeds);
   const lines = text.replace(/\n{3,}/g, '\n\n').split('\n');
   const hasText = text.trim().length > 0;
 
@@ -114,6 +127,14 @@ export function RichText({content, style, numberOfLines}: RichTextProps): React.
       )}
       {links.map((l, i) => (
         <LinkChip key={`lk-${i}`} url={l.url} label={l.label} />
+      ))}
+      {embeds.map((uri, i) => (
+        <NostrLinkPreview
+          key={`em-${i}`}
+          uri={uri}
+          onLookup={onLookupEvent}
+          onOpen={onOpenNostrPost}
+        />
       ))}
     </View>
   );

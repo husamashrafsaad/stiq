@@ -554,6 +554,11 @@ export function MainScreen({
             onScroll={feedScroll.onScroll}
             onVote={onVote}
             onVotePoll={onVotePoll}
+            onLookupEvent={onGetEvent}
+            onOpenNostrPost={id => {
+              const item = feed.items.find(f => f.id === id);
+              if (item) setOpenPost(item);
+            }}
             onItemPress={setOpenPost}
             onRetry={onRetry}
             onCancel={onCancelSend}
