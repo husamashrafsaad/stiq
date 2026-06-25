@@ -21,8 +21,25 @@ import {
   type TextStyle,
 } from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
+import {nip19} from 'nostr-tools';
 import {colors, radius, space, type as typeScale, weight} from '../../ui/theme';
 import {SafeWebView} from '../../ui/SafeWebView';
+
+/** NIP-21/27: a nostr:npub…/nprofile… mention → a short @handle for the chip. */
+function mentionHandle(token: string): string {
+  try {
+    const ref = token.replace(/^nostr:/, '');
+    const decoded = nip19.decode(ref);
+    const pubkey = decoded.type === 'npub' ? (decoded.data as string)
+      : decoded.type === 'nprofile' ? decoded.data.pubkey
+      : null;
+    if (!pubkey) return '@…';
+    const npub = nip19.npubEncode(pubkey);
+    return `@${npub.slice(4, 12)}…`;
+  } catch {
+    return '@…';
+  }
+}
 
 export interface RichTextProps {
   content: string;
@@ -41,9 +58,10 @@ function domainOf(url: string): string {
 // Inline tokens, longest/most-specific markers first so links and `__`/`**`
 // win over `_`/`*`. A [title](url) link is matched before bare URLs.
 const INLINE =
-  /(\[[^\]\n]+\]\(https?:\/\/[^)\s]+\)|https?:\/\/[^\s]+|\*\*[^*]+\*\*|__[^_]+__|\*[^*\n]+\*|_[^_\n]+_|`[^`\n]+`)/g;
+  /(nostr:(?:npub1|nprofile1)[a-z0-9]+|\[[^\]\n]+\]\(https?:\/\/[^)\s]+\)|https?:\/\/[^\s]+|\*\*[^*]+\*\*|__[^_]+__|\*[^*\n]+\*|_[^_\n]+_|`[^`\n]+`)/g;
 
 const MD_LINK = /^\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)$/;
+const MENTION = /^nostr:(?:npub1|nprofile1)[a-z0-9]+$/;
 
 function renderInline(
   text: string,
@@ -55,6 +73,12 @@ function renderInline(
   for (const part of text.split(INLINE)) {
     if (!part) continue;
     const key = `${keyBase}-${i++}`;
+    if (MENTION.test(part)) {
+      out.push(
+        <Text key={key} style={s.mention}>{mentionHandle(part)}</Text>,
+      );
+      continue;
+    }
     const md = MD_LINK.exec(part);
     if (md) {
       const [, title, url] = md;
@@ -151,12 +175,14 @@ const s = StyleSheet.create({
   italic: {fontStyle: 'italic'},
   underline: {textDecorationLine: 'underline'},
   code: {fontFamily: 'monospace', color: colors.link},
+  mention: {color: colors.accent, fontWeight: weight.semibold},
   link: {
-    color: colors.onAccent,
+    // Editorial pill: a tinted accent highlight with accent-colored label, rather than a
+    // solid blob. borderRadius is honored inline on iOS; the hair-spaces around the label
+    // give horizontal breathing room on Android where inline padding isn't supported.
+    color: colors.accent,
     fontWeight: weight.semibold,
-    backgroundColor: colors.accent,
-    // borderRadius on inline text is honored on iOS; on Android the padding spaces
-    // around the label give it a pill-like appearance within the line height.
+    backgroundColor: colors.accentSoft,
     borderRadius: radius.sm,
     overflow: 'hidden',
   },

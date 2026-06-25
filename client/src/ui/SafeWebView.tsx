@@ -56,12 +56,24 @@ export function SafeWebView({url, onClose}: SafeWebViewProps): React.JSX.Element
         {/* Web content */}
         <WebView
           source={{uri: url}}
-          javaScriptEnabled={false}
-          thirdPartyCookiesEnabled={false}
-          incognito
-          originWhitelist={['https://*', 'http://*']}
+          // ── Strict containerization (zero shared state with the app or host) ──
+          incognito                          // no cookies/cache/history persisted to disk
+          cacheEnabled={false}               // no HTTP cache reads/writes
+          cacheMode="LOAD_NO_CACHE"          // Android: always hit network, never cache
+          javaScriptEnabled={false}          // no script execution → no fingerprinting/exfil
+          domStorageEnabled={false}          // no localStorage / sessionStorage / IndexedDB
+          thirdPartyCookiesEnabled={false}   // no third-party cookies
+          sharedCookiesEnabled={false}       // iOS: do not share the app's cookie store
+          allowFileAccess={false}            // cannot read file:// from the host OS
+          allowFileAccessFromFileURLs={false}
+          allowUniversalAccessFromFileURLs={false}
+          geolocationEnabled={false}
+          mediaPlaybackRequiresUserAction
+          originWhitelist={['https://*', 'http://*']} // block app/custom schemes
+          setSupportMultipleWindows={false}  // no window.open popups escaping the silo
           onLoadStart={() => setLoading(true)}
           onLoadEnd={() => setLoading(false)}
+          onShouldStartLoadWithRequest={(req: {url: string}) => /^https?:\/\//i.test(req.url)}
           style={s.webview}
         />
 

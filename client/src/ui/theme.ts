@@ -22,6 +22,7 @@ export const darkColors = {
 
   accent: '#3b82f6',
   accentPressed: '#2b5fac',
+  accentSoft: 'rgba(59,130,246,0.18)',
   onAccent: '#ffffff',
 
   textPrimary: '#f5f5f7',
@@ -50,6 +51,7 @@ export const lightColors = {
 
   accent: '#2563eb',
   accentPressed: '#1d4ed8',
+  accentSoft: 'rgba(37,99,235,0.16)',
   onAccent: '#ffffff',
 
   textPrimary: '#1c1c1e',
