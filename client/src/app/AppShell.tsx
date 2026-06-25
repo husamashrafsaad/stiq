@@ -67,6 +67,8 @@ export interface AppShellProps {
   onGetThread: (postId: string) => CommentNode[];
   onGetChannelMessages: (channelId: string) => Event[];
   onComment?: (content: string, rootId: string, rootPubkey: string, rootKind: number, parentId: string, parentPubkey: string, parentKind: number) => void;
+  onModerateComment?: (commentId: string, commentAuthorPubkey: string) => void;
+  onBlockCommenter?: (pubkey: string) => void;
   onSetPinnedComment?: (postId: string, postAuthorPubkey: string, postKind: number, content: string) => void;
   onGetProfile?: (pubkey: string) => import('../profile/profile').Profile;
   /** Look up a single event by ID for Nostr link preview cards. */
@@ -123,6 +125,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetThread={props.onGetThread}
           onGetChannelMessages={props.onGetChannelMessages}
           onComment={props.onComment}
+          onModerateComment={props.onModerateComment}
+          onBlockCommenter={props.onBlockCommenter}
           onSetPinnedComment={props.onSetPinnedComment}
           onGetProfile={props.onGetProfile}
           onGetPinnedHistory={props.onGetPinnedHistory}

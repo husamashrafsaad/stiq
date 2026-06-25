@@ -736,6 +736,12 @@ function App(): React.JSX.Element {
           {id: parentId, pubkey: parentPubkey, kind: parentKind},
         );
       }}
+      onModerateComment={(commentId, commentAuthorPubkey) => {
+        void runtimeRef.current?.moderateComment(commentId, commentAuthorPubkey);
+      }}
+      onBlockCommenter={pubkey => {
+        void runtimeRef.current?.blockCommenter(pubkey);
+      }}
       onSetPinnedComment={(postId, postAuthorPubkey, postKind, content) => {
         void runtimeRef.current?.setPinnedComment(postId, postAuthorPubkey, postKind, content);
       }}

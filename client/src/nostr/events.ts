@@ -36,6 +36,8 @@ export const Kind = {
   LiveActivity: 30311,
   /** NIP-53 live chat message (kind 1311) — `a`-tags its channel. Replaces NIP-28 kind 42. */
   LiveChat: 1311,
+  /** NIP-51 mute list (kind 10000) — used here as a content owner's commenter block list. */
+  MuteList: 10000,
 } as const;
 
 export type KindValue = (typeof Kind)[keyof typeof Kind];

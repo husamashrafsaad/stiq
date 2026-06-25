@@ -53,6 +53,29 @@ export function buildThread(store: EventStore, rootPostId: string): CommentNode[
   return build(rootPostId, 0);
 }
 
+/**
+ * Split a thread into visible vs hidden by an owner-moderation predicate. A hidden node takes
+ * its whole subtree with it (replies under a removed comment are removed too). Returns the
+ * pruned visible tree and a flat list of the hidden top-most nodes (for an owner mod-log view).
+ */
+export function partitionThread(
+  nodes: CommentNode[],
+  isHidden: (event: Event) => boolean,
+): {visible: CommentNode[]; hidden: CommentNode[]} {
+  const visible: CommentNode[] = [];
+  const hidden: CommentNode[] = [];
+  for (const node of nodes) {
+    if (isHidden(node.event)) {
+      hidden.push(node);
+      continue;
+    }
+    const childResult = partitionThread(node.children, isHidden);
+    visible.push({...node, children: childResult.visible});
+    hidden.push(...childResult.hidden);
+  }
+  return {visible, hidden};
+}
+
 /** Total number of comments in a thread. */
 export function countComments(nodes: CommentNode[]): number {
   let total = 0;

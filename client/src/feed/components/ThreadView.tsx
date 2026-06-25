@@ -12,13 +12,19 @@ import {colors, space, type as typeScale} from '../../ui/theme';
 export interface ThreadViewProps {
   nodes: CommentNode[];
   onReply?: (node: CommentNode) => void;
-  /** Moderator-only: decrypt the real author from a comment event. */
-  getRevealedAuthor?: (event: Event) => string | null;
+  /** Resolve a comment author's display name (else a short npub is shown). */
+  getAuthorName?: (event: Event) => string | null;
+  /** When true, the viewer owns the root content and may moderate comments. */
+  canModerate?: boolean;
+  /** Owner action: move a comment to the mod log. */
+  onModerate?: (event: Event) => void;
+  /** Owner action: block a comment's author. */
+  onBlock?: (event: Event) => void;
   /** Optional content rendered above the comment list (e.g. the post body). */
   listHeader?: React.ReactElement;
 }
 
-export function ThreadView({nodes, onReply, getRevealedAuthor, listHeader}: ThreadViewProps): React.JSX.Element {
+export function ThreadView({nodes, onReply, getAuthorName, canModerate, onModerate, onBlock, listHeader}: ThreadViewProps): React.JSX.Element {
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
 
   const toggle = (id: string): void => {
@@ -50,7 +56,10 @@ export function ThreadView({nodes, onReply, getRevealedAuthor, listHeader}: Thre
           collapsed={collapsed.has(item.event.id)}
           onToggle={() => toggle(item.event.id)}
           onReply={() => onReply?.(item)}
-          revealedAuthor={getRevealedAuthor ? getRevealedAuthor(item.event) : undefined}
+          authorName={getAuthorName ? getAuthorName(item.event) : undefined}
+          canModerate={canModerate}
+          onModerate={onModerate ? () => onModerate(item.event) : undefined}
+          onBlock={onBlock ? () => onBlock(item.event) : undefined}
         />
       )}
     />

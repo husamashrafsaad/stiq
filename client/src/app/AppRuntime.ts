@@ -45,7 +45,14 @@ import {nip19} from 'nostr-tools';
 import {MODERATOR_NPUBS, moderatorPubkeySet, isModerator} from '../moderation/moderators';
 import {SessionManager} from '../onboarding/session';
 import type {Session} from '../onboarding/enrollment';
-import {buildThread, type CommentNode} from '../feed/thread';
+import {buildThread, partitionThread, type CommentNode} from '../feed/thread';
+import {buildRemoveReport} from '../moderation/report';
+import {
+  ownerModerationFor,
+  isCommentHidden,
+  buildMuteList,
+  blockedPubkeys,
+} from '../moderation/ownerComments';
 import {buildProfile, type Profile} from '../profile/profile';
 import {storePendingBind, loadPendingBind, clearPendingBind} from '../onboarding/pendingBind';
 import {Outbox, type SendStatus} from '../nostr/outbox';
@@ -336,8 +343,50 @@ export class AppRuntime {
     };
   }
 
+  /** Visible thread for a root, with the root owner's moderation (hidden comments removed). */
   getThread(postId: string): CommentNode[] {
-    return buildThread(this.deps.store, postId);
+    return this.moderatedThread(postId).visible;
+  }
+
+  /** Owner-moderated split of a thread: visible comments + those the owner moved to the mod log. */
+  private moderatedThread(rootId: string): {visible: CommentNode[]; hidden: CommentNode[]} {
+    const tree = buildThread(this.deps.store, rootId);
+    const owner = this.deps.store.getById(rootId)?.pubkey;
+    const mod = ownerModerationFor(this.deps.store, owner);
+    return partitionThread(tree, ev => isCommentHidden(ev, mod));
+  }
+
+  /** The comments the root owner has moved to the mod log (owner-only view). */
+  getModeratedComments(rootId: string): CommentNode[] {
+    return this.moderatedThread(rootId).hidden;
+  }
+
+  /** Owner action: move a comment to the mod log by publishing a NIP-56 report on it. */
+  async moderateComment(commentId: string, commentAuthorPubkey: string): Promise<void> {
+    if (!this.identity) return;
+    const unsigned = buildRemoveReport(commentId, {authorPubkey: commentAuthorPubkey, reportType: 'other'});
+    const event = await this.identity.sign(unsigned);
+    await this.publishOptimistic(event);
+  }
+
+  /** Owner action: block a commenter (republish the owner's NIP-51 mute list with them added). */
+  async blockCommenter(pubkey: string): Promise<void> {
+    if (!this.identity || !this.myPubkey) return;
+    const current = blockedPubkeys(this.deps.store, this.myPubkey);
+    if (current.has(pubkey)) return;
+    current.add(pubkey);
+    const event = await this.identity.sign(buildMuteList([...current]));
+    await this.publishOptimistic(event);
+  }
+
+  /** Owner action: unblock a commenter. */
+  async unblockCommenter(pubkey: string): Promise<void> {
+    if (!this.identity || !this.myPubkey) return;
+    const current = blockedPubkeys(this.deps.store, this.myPubkey);
+    if (!current.has(pubkey)) return;
+    current.delete(pubkey);
+    const event = await this.identity.sign(buildMuteList([...current]));
+    await this.publishOptimistic(event);
   }
 
   /** Look up a single event for Nostr link preview cards. */
@@ -348,9 +397,9 @@ export class AppRuntime {
     return {pubkey: ev.pubkey, content: ev.content, name};
   }
 
-  /** Thread of kind-1111 comments under a channel broadcast message. */
+  /** Thread of kind-1111 comments under a channel broadcast message (owner-moderated). */
   getChannelThread(messageId: string): CommentNode[] {
-    return buildThread(this.deps.store, messageId);
+    return this.moderatedThread(messageId).visible;
   }
 
   /** Post a signed (non-anonymous) comment on a channel broadcast message. */

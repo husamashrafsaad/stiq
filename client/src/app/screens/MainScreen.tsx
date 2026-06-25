@@ -11,6 +11,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const TAGS_STORAGE_KEY = 'stiq_selected_tags';
 import {
+  Alert,
   Animated,
   FlatList,
   Modal,
@@ -93,6 +94,10 @@ export interface MainScreenProps {
   onGetThread: (postId: string) => CommentNode[];
   onGetChannelMessages: (channelId: string) => Event[];
   onComment?: (content: string, rootId: string, rootPubkey: string, rootKind: number, parentId: string, parentPubkey: string, parentKind: number) => void;
+  /** Owner moderation: move a comment to the mod log (publish a report). */
+  onModerateComment?: (commentId: string, commentAuthorPubkey: string) => void;
+  /** Owner moderation: block a commenter on the owner's content. */
+  onBlockCommenter?: (pubkey: string) => void;
   onSetPinnedComment?: (postId: string, postAuthorPubkey: string, postKind: number, content: string) => void;
   onGetProfile?: (pubkey: string) => Profile;
   /** Look up a learned display name for a peer's hex pubkey. */
@@ -141,6 +146,8 @@ export function MainScreen({
   onGetThread,
   onGetChannelMessages,
   onComment,
+  onModerateComment,
+  onBlockCommenter,
   onSetPinnedComment,
   onGetProfile,
   onGetPinnedHistory,
@@ -572,6 +579,20 @@ export function MainScreen({
           <ThreadView
             nodes={threadNodes}
             onReply={node => setReplyTarget(node)}
+            getAuthorName={ev => onGetProfile?.(ev.pubkey)?.name ?? null}
+            canModerate={!!currentUserPubkey && currentUserPubkey === openPost.authorPubkey}
+            onModerate={ev => {
+              Alert.alert('Move to mod log?', 'This comment will be hidden from everyone on this post.', [
+                {text: 'Cancel', style: 'cancel'},
+                {text: 'Hide', style: 'destructive', onPress: () => onModerateComment?.(ev.id, ev.pubkey)},
+              ]);
+            }}
+            onBlock={ev => {
+              Alert.alert('Block this user?', 'Their comments on your posts will be hidden from everyone.', [
+                {text: 'Cancel', style: 'cancel'},
+                {text: 'Block', style: 'destructive', onPress: () => onBlockCommenter?.(ev.pubkey)},
+              ]);
+            }}
             listHeader={
               <View>
                 {/* Post body — prominent */}

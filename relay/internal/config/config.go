@@ -14,11 +14,12 @@ import (
 // DefaultAllowedKinds are the event kinds the relay accepts from bound members:
 //   0 (profile), 1 (posts/NIP-22 comments), 7 (votes), 40/41/42 (NIP-28 channels, §3.7),
 //   1111 (NIP-22 comments), 1984 (reports),
-//   1018/1068 (NIP-88 polls), 1311 (NIP-53 live chat), 10009 (NIP-51 channel subscriptions),
-//   30023 (NIP-23 long-form), 30311 (NIP-53 live activity / channel).
-// kind 1059 (DM gift wrap) and ephemeral 1111 (anonymous comments) go through the PoW path,
-// not this list. The membership-binding kind is handled separately.
-var DefaultAllowedKinds = []int{0, 1, 7, 40, 41, 42, 1018, 1068, 1111, 1311, 1984, 10009, 30023, 30311}
+//   1018/1068 (NIP-88 polls), 1311 (NIP-53 live chat), 10000 (NIP-51 mute list / owner block
+//   list), 10009 (NIP-51 channel subscriptions), 30023 (NIP-23 long-form),
+//   30311 (NIP-53 live activity / channel).
+// kind 1059 (DM gift wrap) goes through the PoW path, not this list. The membership-binding
+// kind is handled separately.
+var DefaultAllowedKinds = []int{0, 1, 7, 40, 41, 42, 1018, 1068, 1111, 1311, 1984, 10000, 10009, 30023, 30311}
 
 // Config is the on-disk relay configuration.
 type Config struct {

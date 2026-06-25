@@ -20,8 +20,14 @@ export interface CommentItemProps {
   collapsed: boolean;
   onToggle: () => void;
   onReply: () => void;
-  /** Moderator-only: the decrypted author (§3.6). Shown when present; "Anonymous" otherwise. */
-  revealedAuthor?: string | null;
+  /** Resolved display name for the comment author, if known (else a short npub). */
+  authorName?: string | null;
+  /** When true, the viewer owns the root content and may moderate this comment. */
+  canModerate?: boolean;
+  /** Owner action: move this comment to the mod log. */
+  onModerate?: () => void;
+  /** Owner action: block this comment's author from commenting on the owner's content. */
+  onBlock?: () => void;
 }
 
 export function CommentItem({
@@ -29,10 +35,13 @@ export function CommentItem({
   collapsed,
   onToggle,
   onReply,
-  revealedAuthor,
+  authorName,
+  canModerate,
+  onModerate,
+  onBlock,
 }: CommentItemProps): React.JSX.Element {
   const replyCount = node.children.length;
-  const label = revealedAuthor ? `${shortNpub(revealedAuthor)} (revealed)` : 'Anonymous';
+  const label = authorName?.trim() || shortNpub(node.event.pubkey);
   return (
     <View style={[styles.row, {marginLeft: 12 + node.depth * 16}]}>
       <Text style={styles.author}>{label}</Text>
@@ -48,6 +57,16 @@ export function CommentItem({
             </Text>
           </Pressable>
         )}
+        {canModerate && onModerate && (
+          <Pressable accessibilityLabel="moderate-comment" onPress={onModerate}>
+            <Text style={styles.modAction}>Hide</Text>
+          </Pressable>
+        )}
+        {canModerate && onBlock && (
+          <Pressable accessibilityLabel="block-commenter" onPress={onBlock}>
+            <Text style={styles.modAction}>Block</Text>
+          </Pressable>
+        )}
       </View>
     </View>
   );
@@ -59,4 +78,5 @@ const styles = StyleSheet.create({
   content: {fontSize: typeScale.body, color: colors.textPrimary, marginTop: 2},
   actions: {flexDirection: 'row', marginTop: 4},
   action: {fontSize: typeScale.caption, color: colors.link, marginRight: 14},
+  modAction: {fontSize: typeScale.caption, color: colors.danger, marginRight: 14},
 });
