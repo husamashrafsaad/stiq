@@ -14,6 +14,7 @@ import {
   reqMessage,
   closeMessage,
   eventMessage,
+  countMessage,
   type ReqFilter,
 } from './protocol';
 import type {RelaySocket} from './socket';
@@ -71,6 +72,8 @@ export class RelayClient {
   private readonly seenListeners = new Set<(event: Event) => void>();
   private readonly syncListeners = new Set<() => void>();
   private readonly pendingPublishes = new Map<string, (result: PublishResult) => void>();
+  private readonly pendingCounts = new Map<string, (count: number) => void>();
+  private countSeq = 0;
   private readonly publishTimeoutMs: number;
   /** Sub ids opened by the last plan (used to route EVENT/EOSE for any of them). */
   private knownSubIds = new Set<string>();
@@ -144,6 +147,26 @@ export class RelayClient {
     });
   }
 
+  /**
+   * NIP-45 COUNT: ask the relay to tally events matching `filter` (e.g. comments/reactions on a
+   * post) without pulling the raw events — a bandwidth/battery win over Tor. Resolves null on
+   * timeout or if the relay doesn't support COUNT (no reply).
+   */
+  count(filter: ReqFilter, timeoutMs = this.publishTimeoutMs): Promise<number | null> {
+    const subId = `count:${this.countSeq++}`;
+    return new Promise<number | null>(resolve => {
+      const timer = setTimeout(() => {
+        this.pendingCounts.delete(subId);
+        resolve(null);
+      }, timeoutMs);
+      this.pendingCounts.set(subId, n => {
+        clearTimeout(timer);
+        resolve(n);
+      });
+      this.socket.send(countMessage(subId, [filter]));
+    });
+  }
+
   private sendSubscribe(): void {
     const subs = this.plan();
     this.synced = false;
@@ -182,6 +205,12 @@ export class RelayClient {
       if (pending) {
         this.pendingPublishes.delete(msg.id);
         pending({accepted: msg.accepted, message: msg.message});
+      }
+    } else if (msg.type === 'COUNT') {
+      const pending = this.pendingCounts.get(msg.subId);
+      if (pending) {
+        this.pendingCounts.delete(msg.subId);
+        pending(msg.count);
       }
     }
   }

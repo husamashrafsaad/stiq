@@ -1,6 +1,7 @@
 import {
   reqMessage,
   closeMessage,
+  countMessage,
   parseRelayMessage,
 } from './protocol';
 
@@ -8,6 +9,16 @@ describe('NIP-01 framing', () => {
   it('builds REQ with a sub id and filters', () => {
     const msg = reqMessage('feed', [{kinds: [1, 7]}]);
     expect(JSON.parse(msg)).toEqual(['REQ', 'feed', {kinds: [1, 7]}]);
+  });
+
+  it('builds a NIP-45 COUNT request', () => {
+    const msg = countMessage('c1', [{kinds: [7], '#e': ['abc']}]);
+    expect(JSON.parse(msg)).toEqual(['COUNT', 'c1', {kinds: [7], '#e': ['abc']}]);
+  });
+
+  it('parses a COUNT response', () => {
+    const parsed = parseRelayMessage(JSON.stringify(['COUNT', 'c1', {count: 42}]));
+    expect(parsed).toEqual({type: 'COUNT', subId: 'c1', count: 42});
   });
 
   it('builds CLOSE', () => {

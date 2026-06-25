@@ -66,6 +66,9 @@ func New(cfg config.Config) (*khatru.Relay, func(), error) {
 		relay.StoreEvent = append(relay.StoreEvent, db.SaveEvent)
 		relay.QueryEvents = append(relay.QueryEvents, db.QueryEvents)
 		relay.DeleteEvent = append(relay.DeleteEvent, db.DeleteEvent)
+		// NIP-45 COUNT: lets clients tally comments/reactions/etc. without pulling raw events
+		// over Tor. Setting CountEvents also makes khatru advertise NIP-45 in its NIP-11 doc.
+		relay.CountEvents = append(relay.CountEvents, db.CountEvents)
 		closeFn = func() { db.Close() }
 	} else {
 		db := &slicestore.SliceStore{}
@@ -75,6 +78,7 @@ func New(cfg config.Config) (*khatru.Relay, func(), error) {
 		relay.StoreEvent = append(relay.StoreEvent, db.SaveEvent)
 		relay.QueryEvents = append(relay.QueryEvents, db.QueryEvents)
 		relay.DeleteEvent = append(relay.DeleteEvent, db.DeleteEvent)
+		relay.CountEvents = append(relay.CountEvents, db.CountEvents)
 		closeFn = func() { db.Close() }
 	}
 

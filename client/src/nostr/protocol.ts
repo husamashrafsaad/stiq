@@ -27,12 +27,18 @@ export function eventMessage(event: Event): string {
   return JSON.stringify(['EVENT', event]);
 }
 
+/** NIP-45 COUNT request: asks the relay to tally matching events without sending them. */
+export function countMessage(subId: string, filters: ReqFilter[]): string {
+  return JSON.stringify(['COUNT', subId, ...filters]);
+}
+
 export type RelayMessage =
   | {type: 'EVENT'; subId: string; event: Event}
   | {type: 'EOSE'; subId: string}
   | {type: 'OK'; id: string; accepted: boolean; message: string}
   | {type: 'NOTICE'; message: string}
   | {type: 'CLOSED'; subId: string; message: string}
+  | {type: 'COUNT'; subId: string; count: number}
   | {type: 'UNKNOWN'; raw: unknown};
 
 /** Parse a raw relay frame into a typed message. Never throws. */
@@ -62,6 +68,10 @@ export function parseRelayMessage(raw: string): RelayMessage {
       return {type: 'NOTICE', message: String(arr[1] ?? '')};
     case 'CLOSED':
       return {type: 'CLOSED', subId: String(arr[1]), message: String(arr[2] ?? '')};
+    case 'COUNT': {
+      const payload = arr[2] as {count?: number} | undefined;
+      return {type: 'COUNT', subId: String(arr[1]), count: Number(payload?.count ?? 0)};
+    }
     default:
       return {type: 'UNKNOWN', raw: arr};
   }
