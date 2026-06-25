@@ -36,6 +36,10 @@ export interface ChannelViewProps {
   messages: Event[];
   isOwner: boolean;
   currentUserPubkey?: string;
+  /** Whether the viewer subscribes to this channel (NIP-51). Undefined hides the toggle. */
+  subscribed?: boolean;
+  onSubscribe?: () => void;
+  onUnsubscribe?: () => void;
   onBroadcast: (text: string) => void;
   onOpenDetail?: () => void;
   sendStatus?: ReadonlyMap<string, SendStatus>;
@@ -255,6 +259,9 @@ export function ChannelView({
   channel,
   messages,
   isOwner,
+  subscribed,
+  onSubscribe,
+  onUnsubscribe,
   onBroadcast,
   onOpenDetail,
   sendStatus,
@@ -322,6 +329,16 @@ export function ChannelView({
           <Text style={s.name}>{channel.name}</Text>
           <Text style={s.headerHint}>Channel · tap for details ›</Text>
         </Pressable>
+        {!isOwner && (onSubscribe || onUnsubscribe) && (
+          <Pressable
+            style={[s.subBtn, subscribed && s.subBtnActive]}
+            hitSlop={6}
+            onPress={() => (subscribed ? onUnsubscribe?.() : onSubscribe?.())}>
+            <Text style={[s.subBtnText, subscribed && s.subBtnTextActive]}>
+              {subscribed ? '✓ Subscribed' : '+ Subscribe'}
+            </Text>
+          </Pressable>
+        )}
         <Pressable onPress={handleMuteToggle} hitSlop={8}>
           <Text style={s.muteBtn}>{muted ? '🔕' : '🔔'}</Text>
         </Pressable>
@@ -399,6 +416,10 @@ const s = StyleSheet.create({
   name: {color: colors.textPrimary, fontSize: typeScale.subheading, fontWeight: weight.bold},
   headerHint: {color: colors.accent, fontSize: typeScale.caption, marginTop: 3},
   muteBtn: {fontSize: 18},
+  subBtn: {borderRadius: radius.pill, paddingHorizontal: space.md, paddingVertical: 4, borderWidth: 1, borderColor: colors.accent},
+  subBtnActive: {backgroundColor: colors.accent, borderColor: colors.accent},
+  subBtnText: {fontSize: typeScale.caption, color: colors.accent, fontWeight: weight.semibold},
+  subBtnTextActive: {color: colors.onAccent},
   feedWrap: {flex: 1},
   list: {paddingBottom: space.lg},
   empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.xl},

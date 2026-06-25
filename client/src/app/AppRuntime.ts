@@ -25,6 +25,7 @@ import type {PostLabel} from '../feed/labels';
 import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
 import {buildChannelComment} from '../feed/comments';
 import {buildPoll, buildPollVote} from '../feed/polls';
+import {buildSubscriptionList, subscribedChannelIds} from '../channels/subscriptions';
 import {DraftStore} from '../feed/drafts';
 import {DisplayNameStore, encodeNameHeader, decodeNameHeader} from '../profile/displayName';
 import {castVote, buildRetraction, myVote as myVoteFor, reactionTarget, type VoteDirection} from '../feed/voting';
@@ -81,6 +82,8 @@ export interface AppSnapshot {
   feed: Feed;
   inbox: Conversation[];
   channels: Channel[];
+  /** Channel ids the user is subscribed to (NIP-51), plus channels they own. */
+  subscribedChannelIds: string[];
   /** Hex pubkey of the enrolled user, or null before enrollment. */
   currentUserPubkey: string | null;
   /** Whether the current user is a configured moderator. */
@@ -326,6 +329,7 @@ export class AppRuntime {
       feed: this.enrolled ? buildFeed(this.deps.store, moderators, this.myPubkey) : EMPTY_FEED,
       inbox: this.enrolled ? this.inbox : [],
       channels: this.enrolled ? this.listChannels() : [],
+      subscribedChannelIds: this.enrolled ? this.subscribedChannelSet() : [],
       currentUserPubkey: this.enrolled ? (this.myPubkey ?? null) : null,
       isModerator:
         this.enrolled && this.myPubkey
@@ -414,6 +418,45 @@ export class AppRuntime {
       .query({kinds: [Kind.ChannelCreate]})
       .map(parseChannel)
       .filter((c): c is Channel => c !== null);
+  }
+
+  /**
+   * Channels the user is subscribed to (NIP-51 kind-10009), unioned with channels they own
+   * (an owner is implicitly subscribed to their own channel).
+   */
+  private subscribedChannelSet(): string[] {
+    const subscribed = new Set(subscribedChannelIds(this.deps.store, this.myPubkey));
+    if (this.myPubkey) {
+      for (const ch of this.listChannels()) {
+        if (ch.owner === this.myPubkey) subscribed.add(ch.id);
+      }
+    }
+    return [...subscribed];
+  }
+
+  /** Whether the user is subscribed to (or owns) a channel. */
+  isSubscribed(channelId: string): boolean {
+    return this.subscribedChannelSet().includes(channelId);
+  }
+
+  /** Subscribe to a channel: republish the NIP-51 list with the channel added. */
+  async subscribeChannel(channelId: string): Promise<void> {
+    if (!this.identity) return;
+    const current = new Set(subscribedChannelIds(this.deps.store, this.myPubkey));
+    if (current.has(channelId)) return;
+    current.add(channelId);
+    const event = await this.identity.sign(buildSubscriptionList([...current]));
+    await this.publishOptimistic(event);
+  }
+
+  /** Unsubscribe from a channel: republish the NIP-51 list without it. */
+  async unsubscribeChannel(channelId: string): Promise<void> {
+    if (!this.identity) return;
+    const current = new Set(subscribedChannelIds(this.deps.store, this.myPubkey));
+    if (!current.has(channelId)) return;
+    current.delete(channelId);
+    const event = await this.identity.sign(buildSubscriptionList([...current]));
+    await this.publishOptimistic(event);
   }
 
   /** Create a channel owned by this account (§3.7), publish it, and cache it. */

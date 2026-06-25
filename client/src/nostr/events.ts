@@ -30,6 +30,8 @@ export const Kind = {
   Poll: 1068,
   /** Poll response/vote (NIP-88). `e` tags the poll, `response` tags the chosen option id(s). */
   PollResponse: 1018,
+  /** Channel subscriptions — NIP-51 replaceable list (kind 10009), `e` tags = subscribed channels. */
+  ChannelSubscriptions: 10009,
 } as const;
 
 export type KindValue = (typeof Kind)[keyof typeof Kind];

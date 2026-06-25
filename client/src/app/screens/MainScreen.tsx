@@ -86,6 +86,10 @@ export interface MainScreenProps {
   onCreatePoll?: (question: string, options: {id: string; label: string}[], type: 'singlechoice' | 'multiplechoice', endsAt?: number) => void;
   onCreateChannel: (meta: ChannelMetadata) => void;
   onPostToChannel: (channelId: string, content: string) => void;
+  /** Channel ids the user subscribes to (NIP-51). */
+  subscribedChannelIds?: string[];
+  onSubscribeChannel?: (channelId: string) => void;
+  onUnsubscribeChannel?: (channelId: string) => void;
   onGetThread: (postId: string) => CommentNode[];
   onGetChannelMessages: (channelId: string) => Event[];
   onComment?: (content: string, rootId: string, rootPubkey: string, rootKind: number, parentId: string, parentPubkey: string, parentKind: number) => void;
@@ -131,6 +135,9 @@ export function MainScreen({
   onCreatePoll,
   onCreateChannel,
   onPostToChannel,
+  subscribedChannelIds,
+  onSubscribeChannel,
+  onUnsubscribeChannel,
   onGetThread,
   onGetChannelMessages,
   onComment,
@@ -658,6 +665,9 @@ export function MainScreen({
           <ChannelList
             channels={channels}
             currentUserPubkey={currentUserPubkey}
+            subscribedIds={subscribedChannelIds}
+            onSubscribe={onSubscribeChannel}
+            onUnsubscribe={onUnsubscribeChannel}
             onOpen={id => { setChannelDetailOpen(false); setOpenChannelId(id); }}
           />
         </View>
@@ -685,6 +695,9 @@ export function MainScreen({
             messages={channelMsgs}
             isOwner={openChannel.owner === currentUserPubkey}
             currentUserPubkey={currentUserPubkey ?? undefined}
+            subscribed={subscribedChannelIds?.includes(openChannelId)}
+            onSubscribe={onSubscribeChannel ? () => onSubscribeChannel(openChannelId) : undefined}
+            onUnsubscribe={onUnsubscribeChannel ? () => onUnsubscribeChannel(openChannelId) : undefined}
             onBroadcast={text => onPostToChannel(openChannelId, text)}
             onOpenDetail={() => setChannelDetailOpen(true)}
             sendStatus={sendStatus}
@@ -831,14 +844,22 @@ function BodyWithLinks({
 function ChannelList({
   channels,
   currentUserPubkey,
+  subscribedIds,
+  onSubscribe,
+  onUnsubscribe,
   onOpen,
 }: {
   channels: Channel[];
   currentUserPubkey: string | null;
+  subscribedIds?: string[];
+  onSubscribe?: (id: string) => void;
+  onUnsubscribe?: (id: string) => void;
   onOpen: (id: string) => void;
 }): React.JSX.Element {
+  const subs = new Set(subscribedIds ?? []);
   const mine = channels.filter(c => c.owner === currentUserPubkey);
-  const community = channels.filter(c => c.owner !== currentUserPubkey);
+  const subscribed = channels.filter(c => c.owner !== currentUserPubkey && subs.has(c.id));
+  const discover = channels.filter(c => c.owner !== currentUserPubkey && !subs.has(c.id));
 
   if (channels.length === 0) {
     return (
@@ -853,8 +874,10 @@ function ChannelList({
       data={[
         ...(mine.length > 0 ? [{_header: 'MY CHANNELS'} as const] : []),
         ...mine,
-        ...(community.length > 0 ? [{_header: 'COMMUNITY CHANNELS'} as const] : []),
-        ...community,
+        ...(subscribed.length > 0 ? [{_header: 'SUBSCRIBED'} as const] : []),
+        ...subscribed,
+        ...(discover.length > 0 ? [{_header: 'DISCOVER'} as const] : []),
+        ...discover,
       ]}
       keyExtractor={item => ('_header' in item ? item._header : item.id)}
       renderItem={({item}) => {
@@ -862,11 +885,23 @@ function ChannelList({
           return <Text style={styles.channelSection}>{item._header}</Text>;
         }
         const isOwner = item.owner === currentUserPubkey;
+        const isSubscribed = subs.has(item.id);
         return (
           <Pressable style={styles.channelRow} onPress={() => onOpen(item.id)}>
             <View style={styles.channelRowInner}>
               <Text style={styles.channelName}>{item.name}</Text>
-              {isOwner && <View style={styles.ownerBadge}><Text style={styles.ownerBadgeText}>Owner</Text></View>}
+              {isOwner ? (
+                <View style={styles.ownerBadge}><Text style={styles.ownerBadgeText}>Owner</Text></View>
+              ) : (onSubscribe || onUnsubscribe) ? (
+                <Pressable
+                  style={[styles.subBtn, isSubscribed && styles.subBtnActive]}
+                  hitSlop={6}
+                  onPress={() => (isSubscribed ? onUnsubscribe?.(item.id) : onSubscribe?.(item.id))}>
+                  <Text style={[styles.subBtnText, isSubscribed && styles.subBtnTextActive]}>
+                    {isSubscribed ? '✓ Subscribed' : '+ Subscribe'}
+                  </Text>
+                </Pressable>
+              ) : null}
             </View>
             {item.about ? <Text style={styles.channelAbout}>{item.about}</Text> : null}
           </Pressable>
@@ -1079,6 +1114,10 @@ const styles = StyleSheet.create({
   channelAbout: {color: colors.textSecondary, fontSize: typeScale.caption, marginTop: 2},
   ownerBadge: {backgroundColor: colors.tagBg, borderRadius: radius.pill, paddingHorizontal: 6, paddingVertical: 2},
   ownerBadgeText: {fontSize: typeScale.micro, color: colors.link, fontWeight: weight.semibold},
+  subBtn: {borderRadius: radius.pill, paddingHorizontal: space.md, paddingVertical: 4, borderWidth: 1, borderColor: colors.accent},
+  subBtnActive: {backgroundColor: colors.accent, borderColor: colors.accent},
+  subBtnText: {fontSize: typeScale.micro, color: colors.accent, fontWeight: weight.semibold},
+  subBtnTextActive: {color: colors.onAccent},
   empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.xl},
   emptyText: {color: colors.textSecondary, fontSize: 14},
 

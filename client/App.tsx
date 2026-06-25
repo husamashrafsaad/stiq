@@ -82,6 +82,7 @@ const INITIAL: AppSnapshot = {
   feed: {items: [], log: []},
   inbox: [],
   channels: [],
+  subscribedChannelIds: [],
   currentUserPubkey: null,
   isModerator: false,
   sendStatus: new Map(),
@@ -710,6 +711,13 @@ function App(): React.JSX.Element {
       }}
       onPostToChannel={(channelId, content) => {
         void runtimeRef.current?.postToChannel(channelId, content);
+      }}
+      subscribedChannelIds={snapshot.subscribedChannelIds}
+      onSubscribeChannel={channelId => {
+        void runtimeRef.current?.subscribeChannel(channelId);
+      }}
+      onUnsubscribeChannel={channelId => {
+        void runtimeRef.current?.unsubscribeChannel(channelId);
       }}
       onGetThread={postId => runtimeRef.current?.getThread(postId) ?? []}
       onGetChannelMessages={channelId =>

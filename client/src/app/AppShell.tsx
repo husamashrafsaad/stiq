@@ -61,6 +61,9 @@ export interface AppShellProps {
   onCreatePoll?: (question: string, options: {id: string; label: string}[], type: 'singlechoice' | 'multiplechoice', endsAt?: number) => void;
   onCreateChannel: (meta: ChannelMetadata) => void;
   onPostToChannel: (channelId: string, content: string) => void;
+  subscribedChannelIds?: string[];
+  onSubscribeChannel?: (channelId: string) => void;
+  onUnsubscribeChannel?: (channelId: string) => void;
   onGetThread: (postId: string) => CommentNode[];
   onGetChannelMessages: (channelId: string) => Event[];
   onComment?: (content: string, rootId: string, rootPubkey: string, rootKind: number, parentId: string, parentPubkey: string, parentKind: number) => void;
@@ -113,6 +116,9 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onVotePoll={props.onVotePoll}
           onCreatePoll={props.onCreatePoll}
           onCreateChannel={props.onCreateChannel}
+          subscribedChannelIds={props.subscribedChannelIds}
+          onSubscribeChannel={props.onSubscribeChannel}
+          onUnsubscribeChannel={props.onUnsubscribeChannel}
           onPostToChannel={props.onPostToChannel}
           onGetThread={props.onGetThread}
           onGetChannelMessages={props.onGetChannelMessages}
