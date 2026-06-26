@@ -88,6 +88,8 @@ export interface AppShellProps {
   onPostChannelComment?: (messageId: string, messagePubkey: string, messageKind: number, content: string) => void;
   onGetPinnedHistory?: (postId: string, postAuthor: string) => PinnedCommentHistory;
   onGetGuide?: () => {title: string; content: string} | null;
+  onGetModLog?: () => import('../moderation/modlog').ModLogEntry[];
+  onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
   /** Persistent draft store for the composer (autosave + resume). */
   draftStore?: DraftStoreApi;
   /** Save the viewer's (relay-blind) display name. */
@@ -98,6 +100,30 @@ export interface AppShellProps {
   onSwitchCommunity?: (id: string) => void;
   /** Active community's tag policy (organizer-defined). */
   tagPolicy?: TagPolicy;
+
+  // ── NIP-29 managed groups ──
+  groups?: import('../channels/groups').GroupSummary[];
+  relaySupportsNip29?: boolean;
+  onCreateGroup?: (meta: ChannelMetadata, closed?: boolean, isPrivate?: boolean) => void;
+  onJoinGroup?: (groupId: string) => void;
+  onLeaveGroup?: (groupId: string) => void;
+  onKickGroupMember?: (groupId: string, pubkey: string) => void;
+  onAddGroupMember?: (groupId: string, pubkey: string, asAdmin: boolean) => void;
+  onEditGroup?: (groupId: string, meta: import('../channels/groups').GroupMeta) => void;
+  onApproveJoin?: (groupId: string, pubkey: string) => void;
+  onDenyJoin?: (groupId: string, pubkey: string) => void;
+  onDeleteGroup?: (groupId: string) => void;
+  onTransferGroupOwner?: (groupId: string, pubkey: string) => void;
+  onPostToGroup?: (groupId: string, content: string) => void;
+  onReplyToGroup?: (groupId: string, parentId: string, content: string) => void;
+  onGetGroupState?: (groupId: string) => import('../channels/groups').GroupState | null;
+  onGetGroupMembers?: (groupId: string) => string[];
+  onGetGroupAdmins?: (groupId: string) => string[];
+  onGetGroupPending?: (groupId: string) => string[];
+  onGetGroupMessages?: (groupId: string) => Event[];
+  onGetGroupReplies?: (groupId: string) => Map<string, Event[]>;
+  onOpenGroup?: (groupId: string) => void;
+  onCloseGroup?: (groupId: string) => void;
 }
 
 export function AppShell(props: AppShellProps): React.JSX.Element {
@@ -149,6 +175,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetProfile={props.onGetProfile}
           onGetPinnedHistory={props.onGetPinnedHistory}
           onGetGuide={props.onGetGuide}
+          onGetModLog={props.onGetModLog}
+          onModeratePost={props.onModeratePost}
           draftStore={props.draftStore}
           onSetDisplayName={props.onSetDisplayName}
           pinEnabled={props.pinEnabled}
@@ -161,6 +189,28 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onLoadCommunities={props.onLoadCommunities}
           onSwitchCommunity={props.onSwitchCommunity}
           tagPolicy={props.tagPolicy}
+          groups={props.groups}
+          relaySupportsNip29={props.relaySupportsNip29}
+          onCreateGroup={props.onCreateGroup}
+          onJoinGroup={props.onJoinGroup}
+          onLeaveGroup={props.onLeaveGroup}
+          onKickGroupMember={props.onKickGroupMember}
+          onAddGroupMember={props.onAddGroupMember}
+          onEditGroup={props.onEditGroup}
+          onApproveJoin={props.onApproveJoin}
+          onDenyJoin={props.onDenyJoin}
+          onDeleteGroup={props.onDeleteGroup}
+          onTransferGroupOwner={props.onTransferGroupOwner}
+          onPostToGroup={props.onPostToGroup}
+          onReplyToGroup={props.onReplyToGroup}
+          onGetGroupState={props.onGetGroupState}
+          onGetGroupMembers={props.onGetGroupMembers}
+          onGetGroupAdmins={props.onGetGroupAdmins}
+          onGetGroupPending={props.onGetGroupPending}
+          onGetGroupMessages={props.onGetGroupMessages}
+          onGetGroupReplies={props.onGetGroupReplies}
+          onOpenGroup={props.onOpenGroup}
+          onCloseGroup={props.onCloseGroup}
         />
       );
   }

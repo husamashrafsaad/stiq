@@ -8,7 +8,9 @@
 import React, {useState} from 'react';
 import {FlatList, Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
 import type {ModeratedLogItem} from '../../feed/feed';
+import type {ModLogEntry} from '../../moderation/modlog';
 import {PostCard} from '../../feed/components/PostCard';
+import {ModLogScreen} from './ModLogScreen';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 
 const GUIDE_PREVIEW_LINES = 10;
@@ -20,10 +22,34 @@ export interface GuideAndLogProps {
   /** Organizer-published guide text (rendered from NIP-23 content / markdown). */
   guideText?: string;
   guideTitle?: string;
+  /** Full moderator-action log. When provided, the searchable Mod Log screen replaces the
+   * basic hidden-posts list. */
+  entries?: ModLogEntry[];
 }
 
 function shortNpub(npub: string): string {
   return npub.length > 16 ? `${npub.slice(0, 12)}…${npub.slice(-4)}` : npub;
+}
+
+function GuideCard({
+  guideText,
+  guideTitle,
+}: {
+  guideText: string;
+  guideTitle: string;
+}): React.JSX.Element {
+  const [guideExpanded, setGuideExpanded] = useState(false);
+  return (
+    <View style={s.guideCard}>
+      <Text style={s.guideTitle}>{guideTitle}</Text>
+      <Text style={s.guideBody} numberOfLines={guideExpanded ? undefined : GUIDE_PREVIEW_LINES}>
+        {guideText}
+      </Text>
+      <Pressable onPress={() => setGuideExpanded(e => !e)} style={s.expandBtn}>
+        <Text style={s.expandBtnText}>{guideExpanded ? 'Show less ▲' : 'Continue reading ▼'}</Text>
+      </Pressable>
+    </View>
+  );
 }
 
 export function GuideAndLog({
@@ -31,9 +57,20 @@ export function GuideAndLog({
   isModerator,
   guideText,
   guideTitle = 'Community Guide',
+  entries,
 }: GuideAndLogProps): React.JSX.Element {
   const [guideExpanded, setGuideExpanded] = useState(false);
   const hasGuide = !!guideText;
+
+  // Rich path: full searchable/filterable mod log (Phase D), with the guide pinned above it.
+  if (entries) {
+    return (
+      <View style={s.root}>
+        {hasGuide && <GuideCard guideText={guideText!} guideTitle={guideTitle} />}
+        <ModLogScreen entries={entries} />
+      </View>
+    );
+  }
 
   return (
     <ScrollView style={s.root} contentContainerStyle={s.scroll}>

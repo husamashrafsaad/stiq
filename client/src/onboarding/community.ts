@@ -1,14 +1,21 @@
 /**
  * Community bootstrap payload (PLAN.md §3.3). A NON-secret QR a new member scans to learn
- * which relay to use and which issuer to trust. It contains no key material.
+ * which relay to use, which issuer to trust, and (v2) which organizer key roots moderation.
+ * It contains no secret key material.
  *
- *   stiq:community:1;<relay-onion-ws-url>;<issuer-rsa-public-key-base64-DER>
+ *   v1: stiq:community:1;<relay-onion-ws-url>;<issuer-rsa-public-key-base64-DER>
+ *   v2: stiq:community:2;<relay-onion-ws-url>;<issuer-rsa-public-key-base64-DER>;<organizer-npub>
+ *
+ * The organizer npub is the moderation root of trust: clients honor a dynamic moderator
+ * roster and rate-limit policy only when signed by this key (see moderation/organizerConfig).
  */
 import {isOnionWsUrl} from '../util/onion';
 import type {TagPolicy} from '../feed/tagPolicy';
 
 export const COMMUNITY_PREFIX = 'stiq:community:';
-export const COMMUNITY_VERSION = '1';
+/** Version emitted by encodeCommunity. Both v1 and v2 codes are accepted on parse. */
+export const COMMUNITY_VERSION = '2';
+const SUPPORTED_VERSIONS = new Set(['1', '2']);
 
 export interface Community {
   relayUrl: string;
@@ -25,11 +32,14 @@ export interface Community {
   organizerLabel?: string;
   /**
    * The organizer's Nostr public key (hex), used to address the credential-exchange mailbox
-   * (Part B). Absent for legacy `stiq:community:1;…` bootstraps that predate the mailbox.
+   * (Part B) and to verify live kind-30078 config (tag policy). Absent for legacy
+   * `stiq:community:1;…` bootstraps that predate the mailbox.
    */
   organizerPubkey?: string;
   /** Tag policy set by the organizer (embedded in the join code; updated live via kind-30078). */
   tagPolicy?: TagPolicy;
+  /** Organizer npub (community-code v2 only). Moderation/limits trust root; absent for v1 codes. */
+  organizerNpub?: string;
 }
 
 export type CommunityResult =
@@ -37,7 +47,8 @@ export type CommunityResult =
   | {ok: false; error: string};
 
 export function encodeCommunity(c: Community): string {
-  return `${COMMUNITY_PREFIX}${COMMUNITY_VERSION};${c.relayUrl};${c.issuerPublicKey}`;
+  const base = `${COMMUNITY_PREFIX}${COMMUNITY_VERSION};${c.relayUrl};${c.issuerPublicKey}`;
+  return c.organizerNpub ? `${base};${c.organizerNpub}` : base;
 }
 
 export function parseCommunity(text: string): CommunityResult {
@@ -45,27 +56,26 @@ export function parseCommunity(text: string): CommunityResult {
   if (!trimmed.startsWith(COMMUNITY_PREFIX)) {
     return {ok: false, error: 'not a stiq community code'};
   }
-  const body = trimmed.slice(COMMUNITY_PREFIX.length);
-  const firstSep = body.indexOf(';');
-  if (firstSep === -1) {
-    return {ok: false, error: 'malformed community code'};
-  }
-  const version = body.slice(0, firstSep);
-  if (version !== COMMUNITY_VERSION) {
+  const parts = trimmed.slice(COMMUNITY_PREFIX.length).split(';');
+  const [version, relayUrl, issuerPublicKey, organizerNpub] = parts;
+  if (!SUPPORTED_VERSIONS.has(version ?? '')) {
     return {ok: false, error: `unsupported community version: ${version}`};
   }
-  const rest = body.slice(firstSep + 1);
-  const secondSep = rest.indexOf(';');
-  if (secondSep === -1) {
-    return {ok: false, error: 'malformed community code: missing issuer key'};
+  if (relayUrl === undefined || issuerPublicKey === undefined) {
+    return {ok: false, error: 'malformed community code'};
   }
-  const relayUrl = rest.slice(0, secondSep);
-  const issuerPublicKey = rest.slice(secondSep + 1);
   if (!isOnionWsUrl(relayUrl)) {
     return {ok: false, error: 'community relay is not an onion address'};
   }
   if (!issuerPublicKey) {
     return {ok: false, error: 'community code missing issuer key'};
   }
-  return {ok: true, community: {relayUrl, issuerPublicKey}};
+  if (organizerNpub !== undefined && organizerNpub !== '' && !organizerNpub.startsWith('npub1')) {
+    return {ok: false, error: 'community organizer key is not an npub'};
+  }
+  const community: Community = {relayUrl, issuerPublicKey};
+  if (organizerNpub) {
+    community.organizerNpub = organizerNpub;
+  }
+  return {ok: true, community};
 }

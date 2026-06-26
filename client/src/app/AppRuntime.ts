@@ -38,11 +38,38 @@ import {
   type Channel,
   type ChannelMetadata,
 } from '../channels/channels';
+import {
+  buildGroupCreate,
+  buildGroupChat,
+  buildGroupJoinRequest,
+  buildGroupLeaveRequest,
+  buildGroupAddUser,
+  buildGroupRemoveUser,
+  buildGroupEditMetadata,
+  buildGroupReply,
+  buildGroupDelete,
+  buildGroupTransferOwner,
+  groupSummariesForIds,
+  groupMembers as groupMembersOf,
+  groupAdmins as groupAdminsOf,
+  isGroupOwner as isGroupOwnerOf,
+  groupPending as groupPendingOf,
+  groupState as groupStateOf,
+  groupChatMessages as groupChatMessagesOf,
+  groupRepliesByParent,
+  newGroupId,
+  type GroupMeta,
+  type GroupSummary,
+  type GroupState,
+} from '../channels/groups';
+import {loadJoinedGroups, saveJoinedGroups} from '../channels/groupMembership';
 import {Kind} from '../nostr/events';
 import {buildConversations, type Conversation} from '../dm/conversations';
 import type {DirectMessage} from '../dm/dm';
 import {nip19} from 'nostr-tools';
 import {MODERATOR_NPUBS, moderatorPubkeySet, isModerator} from '../moderation/moderators';
+import {currentModerators, currentLimits} from '../moderation/organizerConfig';
+import {quotaFor, limitMessage, type LimitCategory} from '../moderation/limits';
 import {SessionManager} from '../onboarding/session';
 import type {Session} from '../onboarding/enrollment';
 import {CommunityStore, toEnrolledCommunity, type EnrolledCommunity} from '../communities/communityStore';
@@ -54,7 +81,9 @@ import {
   type TagPolicy,
 } from '../feed/tagPolicy';
 import {buildThread, partitionThread, type CommentNode} from '../feed/thread';
-import {buildRemoveReport} from '../moderation/report';
+import {buildRemoveReport, buildRestore} from '../moderation/report';
+import {moderatorHides, isModeratorHidden} from '../moderation/filter';
+import {buildModLog, type ModLogEntry} from '../moderation/modlog';
 import {
   ownerModerationFor,
   isCommentHidden,
@@ -81,11 +110,18 @@ export interface AppRuntimeDeps {
   store: EventStore;
   hash?: HashFn;
   autoLockMs?: number;
+  /** Build-time fallback roster (legacy v1 communities with no organizer key). */
   moderators?: readonly string[];
+  /** Organizer npub (community-code v2): moderation/limits trust root for the dynamic roster. */
+  organizerNpub?: string;
   /** Relay publish (Tor-routed on device). Absent → compose-only. */
   publish?: (event: Event) => Promise<{accepted: boolean; message: string}>;
   /** Fetch specific events by id from the relay (e.g. quoted posts not in cache). */
   fetchEvents?: (ids: string[]) => void;
+  /** Open a group-scoped relay subscription (NIP-29 chat + state) while a group view is active. */
+  subscribeGroup?: (groupId: string) => void;
+  /** Close a group-scoped subscription opened by subscribeGroup. */
+  unsubscribeGroup?: (groupId: string) => void;
 }
 
 export interface AppSnapshot {
@@ -98,6 +134,8 @@ export interface AppSnapshot {
   channels: Channel[];
   /** Channel ids the user is subscribed to (NIP-51), plus channels they own. */
   subscribedChannelIds: string[];
+  /** NIP-29 managed groups the user is a member of (from cached relay state). */
+  groups: GroupSummary[];
   /** Hex pubkey of the enrolled user, or null before enrollment. */
   currentUserPubkey: string | null;
   /** Whether the current user is a configured moderator. */
@@ -138,6 +176,12 @@ export class AppRuntime {
   private readonly sentByPeer = new Map<string, DirectMessage[]>();
   /** Cached hex pubkey, so the relay subscription plan can read it synchronously. */
   private myPubkey: string | undefined;
+  /**
+   * NIP-29 group ids the user has created or joined. Group state is off-firehose, so we must
+   * remember each id and re-open its scoped subscription on every relay (re)connect — that's
+   * what makes a created/joined group appear and survive a restart. Loaded in init().
+   */
+  private joinedGroups = new Set<string>();
 
   constructor(private readonly deps: AppRuntimeDeps) {
     this.outbox = new Outbox(deps.secureStorage);
@@ -182,6 +226,7 @@ export class AppRuntime {
     await this.outbox.load();
     await this.displayNames.load();
     await this.loadSentMessages();
+    this.joinedGroups = new Set(await loadJoinedGroups());
     // Rebuild DM conversations from persisted gift wraps so messages survive a restart.
     // (refreshInbox emits its own snapshot; falls through to emit() below when not enrolled.)
     if (this.enrolled) {
@@ -283,6 +328,46 @@ export class AppRuntime {
     for (const event of this.outbox.unsent()) {
       void this.deliver(event);
     }
+
+    // 3. Re-open scoped subscriptions for every group we belong to. Group state is off-firehose,
+    //    so without this the relay never re-streams our groups' 39002 member lists and they
+    //    vanish from the UI after a reconnect/restart.
+    this.resubscribeGroups();
+  }
+
+  /** Open the scoped relay subscription for each remembered group (idempotent). */
+  private resubscribeGroups(): void {
+    for (const groupId of this.joinedGroups) {
+      this.deps.subscribeGroup?.(groupId);
+    }
+  }
+
+  /**
+   * Remember a group and immediately open its scoped subscription, so its relay-emitted state
+   * (39000-39003) flows into the cache and it appears in the group list right away. Persisted so
+   * the subscription is re-opened on the next connect/restart.
+   */
+  private async trackGroup(groupId: string): Promise<void> {
+    if (!this.joinedGroups.has(groupId)) {
+      this.joinedGroups.add(groupId);
+      await saveJoinedGroups([...this.joinedGroups]);
+    }
+    this.deps.subscribeGroup?.(groupId);
+    this.emit(); // group appears in the list immediately (placeholder until state streams in)
+  }
+
+  /**
+   * Forget a group on leave: remove it from the viewer's list *immediately* (optimistic), drop the
+   * subscription, and stop re-subscribing on reconnect. Local-intent removal is what makes "Leave"
+   * work even for an OWNER, whom the relay forbids from leaving — the group still exists server-side
+   * but disappears from this user's view, which is the behaviour they expect.
+   */
+  private async untrackGroup(groupId: string): Promise<void> {
+    if (this.joinedGroups.delete(groupId)) {
+      await saveJoinedGroups([...this.joinedGroups]);
+    }
+    this.deps.unsubscribeGroup?.(groupId);
+    this.emit();
   }
 
   /**
@@ -362,8 +447,38 @@ export class AppRuntime {
     }
   }
 
+  /**
+   * Current moderator roster: the organizer's dynamically published roster when present
+   * (community-code v2), otherwise the build-time fallback. Recomputed on each read so a
+   * freshly-received grant/withdraw takes effect without restart.
+   */
+  private moderatorNpubs(): readonly string[] {
+    return (
+      currentModerators(this.deps.store, this.deps.organizerNpub) ??
+      this.deps.moderators ??
+      MODERATOR_NPUBS
+    );
+  }
+
+  /**
+   * Friendly client-side rate-limit pre-check (Phase B). Returns a message when the user has
+   * exhausted their organizer-configured quota for `category`, or null when free to publish.
+   * The relay is the hard enforcer; this just spares the user a bare relay rejection.
+   * Moderators are skipped when the policy exempts them.
+   */
+  checkLimit(category: LimitCategory): string | null {
+    if (!this.myPubkey) return null;
+    const limits = currentLimits(this.deps.store, this.deps.organizerNpub);
+    if (!limits) return null;
+    if (limits.exemptModerators && isModerator(this.myPubkey, this.moderatorNpubs())) {
+      return null;
+    }
+    const quota = quotaFor(this.deps.store, this.myPubkey, category, limits);
+    return limitMessage(quota, category);
+  }
+
   getSnapshot(): AppSnapshot {
-    const moderators = this.deps.moderators ?? MODERATOR_NPUBS;
+    const moderators = this.moderatorNpubs();
     return {
       enrolled: this.enrolled,
       lock: this.autolock.getState(),
@@ -372,6 +487,9 @@ export class AppRuntime {
       inbox: this.enrolled ? this.inbox : [],
       channels: this.enrolled ? this.listChannels() : [],
       subscribedChannelIds: this.enrolled ? this.subscribedChannelSet() : [],
+      groups: this.enrolled
+        ? groupSummariesForIds(this.deps.store, this.joinedGroups, this.myPubkey)
+        : [],
       currentUserPubkey: this.enrolled ? (this.myPubkey ?? null) : null,
       isModerator:
         this.enrolled && this.myPubkey
@@ -391,8 +509,14 @@ export class AppRuntime {
   private moderatedThread(rootId: string): {visible: CommentNode[]; hidden: CommentNode[]} {
     const tree = buildThread(this.deps.store, rootId);
     const owner = this.deps.store.getById(rootId)?.pubkey;
-    const mod = ownerModerationFor(this.deps.store, owner);
-    return partitionThread(tree, ev => isCommentHidden(ev, mod));
+    const ownerMod = ownerModerationFor(this.deps.store, owner);
+    // Moderator-global hides (Phase C): a comment is also hidden community-wide when a current
+    // moderator reported it, or its author is on a moderator's mute list.
+    const modHides = moderatorHides(this.deps.store, this.moderatorNpubs());
+    return partitionThread(
+      tree,
+      ev => isCommentHidden(ev, ownerMod) || isModeratorHidden(ev, modHides),
+    );
   }
 
   /** The comments the root owner has moved to the mod log (owner-only view). */
@@ -426,6 +550,49 @@ export class AppRuntime {
     current.delete(pubkey);
     const event = await this.identity.sign(buildMuteList([...current]));
     await this.publishOptimistic(event);
+  }
+
+  // ── Moderator-global actions (Phase C) ────────────────────────────────────────────────
+  // These take effect community-wide only when the signer is in the organizer's roster; the
+  // filter ignores actions from non-moderators, so the UI gates these on snapshot.isModerator.
+
+  /** Moderator: hide a post or comment for everyone (append-only kind-1984 report). */
+  async moderatorHide(targetId: string, authorPubkey?: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey}));
+    await this.publishOptimistic(event);
+  }
+
+  /** Moderator: restore (un-hide) a previously hidden post or comment. */
+  async moderatorRestore(targetId: string, authorPubkey?: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildRestore(targetId, {authorPubkey}));
+    await this.publishOptimistic(event);
+  }
+
+  /** Moderator: hide a user globally (add them to the moderator's kind-10000 mute list). */
+  async moderatorHideUser(pubkey: string): Promise<void> {
+    if (!this.identity || !this.myPubkey) return;
+    const current = blockedPubkeys(this.deps.store, this.myPubkey);
+    if (current.has(pubkey)) return;
+    current.add(pubkey);
+    const event = await this.identity.sign(buildMuteList([...current]));
+    await this.publishOptimistic(event);
+  }
+
+  /** Moderator: un-hide a user (republish the mute list without them). */
+  async moderatorUnhideUser(pubkey: string): Promise<void> {
+    if (!this.identity || !this.myPubkey) return;
+    const current = blockedPubkeys(this.deps.store, this.myPubkey);
+    if (!current.has(pubkey)) return;
+    current.delete(pubkey);
+    const event = await this.identity.sign(buildMuteList([...current]));
+    await this.publishOptimistic(event);
+  }
+
+  /** Full moderator-action log (newest first) for the searchable Moderation Log screen. */
+  getModLog(): ModLogEntry[] {
+    return buildModLog(this.deps.store, this.moderatorNpubs());
   }
 
   /** Look up a single event for a quoted-post embed; lazily fetch it from the relay if absent. */
@@ -492,7 +659,7 @@ export class AppRuntime {
 
   /** Return the most recent organizer guide (kind-30023 from a moderator), or null. */
   getGuide(): {title: string; content: string} | null {
-    const mods = [...moderatorPubkeySet(this.deps.moderators ?? MODERATOR_NPUBS)];
+    const mods = [...moderatorPubkeySet(this.moderatorNpubs())];
     if (mods.length === 0) return null;
     const guides = this.deps.store
       .query({kinds: [Kind.Article], authors: mods})
@@ -592,6 +759,149 @@ export class AppRuntime {
     }
     const event = await signChannelMessage(this.identity, channelId, content);
     await this.publishOptimistic(event);
+  }
+
+  // ── NIP-29 managed groups ─────────────────────────────────────────────────────────────────
+
+  /**
+   * Create a relay-managed group (NIP-29) and return its id. The relay validates the 9007, makes
+   * the creator owner+admin, and emits the 39000-39003 state the client will fetch. Returns null
+   * if not enrolled.
+   */
+  async createGroup(meta: GroupMeta = {}): Promise<string | null> {
+    if (!this.identity) return null;
+    const groupId = newGroupId();
+    const event = await this.identity.sign(buildGroupCreate(groupId, meta));
+    await this.publishOptimistic(event);
+    // Subscribe so the relay's emitted 39000-39003 state flows in and the group shows up.
+    await this.trackGroup(groupId);
+    return groupId;
+  }
+
+  /** Request to join a group (auto-admitted if open; pending an admin if closed). */
+  async joinGroup(groupId: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupJoinRequest(groupId));
+    await this.publishOptimistic(event);
+    await this.trackGroup(groupId);
+  }
+
+  /** Leave a group. */
+  async leaveGroup(groupId: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupLeaveRequest(groupId));
+    await this.publishOptimistic(event);
+    await this.untrackGroup(groupId);
+  }
+
+  /** Admin action: add (or, with asAdmin, promote) a user to a group. */
+  async addGroupMember(groupId: string, pubkey: string, asAdmin = false): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupAddUser(groupId, pubkey, asAdmin));
+    await this.publishOptimistic(event);
+  }
+
+  /** Admin action: remove (kick) a user from a group. */
+  async kickGroupMember(groupId: string, pubkey: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupRemoveUser(groupId, pubkey));
+    await this.publishOptimistic(event);
+  }
+
+  /** Admin action: edit a group's metadata/access. */
+  async editGroup(groupId: string, meta: GroupMeta): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupEditMetadata(groupId, meta));
+    await this.publishOptimistic(event);
+  }
+
+  /** Admin action: approve a pending join request (adds the user as a plain member). */
+  async approveJoin(groupId: string, pubkey: string): Promise<void> {
+    await this.addGroupMember(groupId, pubkey, false);
+  }
+
+  /** Admin action: deny a pending join request (relay clears it from the pending set). */
+  async denyJoin(groupId: string, pubkey: string): Promise<void> {
+    await this.kickGroupMember(groupId, pubkey);
+  }
+
+  /** Owner action: delete the group entirely, and drop it from this user's list. */
+  async deleteGroup(groupId: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupDelete(groupId));
+    await this.publishOptimistic(event);
+    await this.untrackGroup(groupId);
+  }
+
+  /** Owner action: transfer ownership of the group to another member. */
+  async transferGroupOwner(groupId: string, pubkey: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupTransferOwner(groupId, pubkey));
+    await this.publishOptimistic(event);
+  }
+
+  /** Send a chat message into a group (relay accepts it only from members). */
+  async postToGroup(groupId: string, content: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupChat(groupId, content));
+    await this.publishOptimistic(event);
+  }
+
+  /** Send a threaded reply (kind 12) to a parent message in a group. */
+  async replyToGroupMessage(groupId: string, parentId: string, content: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupReply(groupId, parentId, content));
+    await this.publishOptimistic(event);
+  }
+
+  /** Pending join requests for a group (admins act on these). */
+  getGroupPending(groupId: string): string[] {
+    return groupPendingOf(this.deps.store, groupId);
+  }
+
+  /** Threaded replies for a group, keyed by parent message id. */
+  getGroupReplies(groupId: string): Map<string, Event[]> {
+    return groupRepliesByParent(this.deps.store, groupId);
+  }
+
+  /** Group metadata from cached relay state. */
+  getGroupState(groupId: string): GroupState | null {
+    return groupStateOf(this.deps.store, groupId);
+  }
+
+  /** Member pubkeys of a group (from the relay's latest 39002). */
+  getGroupMembers(groupId: string): string[] {
+    return groupMembersOf(this.deps.store, groupId);
+  }
+
+  /** Admin pubkeys of a group (from the relay's latest 39001). */
+  getGroupAdmins(groupId: string): string[] {
+    return groupAdminsOf(this.deps.store, groupId);
+  }
+
+  /** Whether the current user is an admin of the group. */
+  isGroupAdmin(groupId: string): boolean {
+    return this.myPubkey ? groupAdminsOf(this.deps.store, groupId).includes(this.myPubkey) : false;
+  }
+
+  /** Whether the current user is the owner of the group. */
+  isGroupOwner(groupId: string): boolean {
+    return this.myPubkey ? isGroupOwnerOf(this.deps.store, groupId, this.myPubkey) : false;
+  }
+
+  /** Group chat messages (kind 9) from cache, oldest first. */
+  getGroupMessages(groupId: string): Event[] {
+    return groupChatMessagesOf(this.deps.store, groupId);
+  }
+
+  /** Open a group's scoped relay subscription (chat + state) while its view is on screen. */
+  openGroup(groupId: string): void {
+    this.deps.subscribeGroup?.(groupId);
+  }
+
+  /** Close a group's scoped subscription. */
+  closeGroup(groupId: string): void {
+    this.deps.unsubscribeGroup?.(groupId);
   }
 
   /** Decrypt cached gift wraps into conversations (plaintext stays in memory). */

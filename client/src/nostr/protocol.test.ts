@@ -2,6 +2,9 @@ import {
   reqMessage,
   closeMessage,
   countMessage,
+  negOpenMessage,
+  negMsgMessage,
+  negCloseMessage,
   parseRelayMessage,
 } from './protocol';
 
@@ -56,5 +59,34 @@ describe('NIP-01 framing', () => {
     expect(parseRelayMessage('not json').type).toBe('UNKNOWN');
     expect(parseRelayMessage('{}').type).toBe('UNKNOWN');
     expect(parseRelayMessage('[]').type).toBe('UNKNOWN');
+  });
+
+  it('builds NIP-77 NEG frames', () => {
+    expect(JSON.parse(negOpenMessage('feed', {kinds: [1]}, '6100'))).toEqual([
+      'NEG-OPEN',
+      'feed',
+      {kinds: [1]},
+      '6100',
+    ]);
+    expect(JSON.parse(negMsgMessage('feed', '61abcd'))).toEqual(['NEG-MSG', 'feed', '61abcd']);
+    expect(JSON.parse(negCloseMessage('feed'))).toEqual(['NEG-CLOSE', 'feed']);
+  });
+
+  it('parses NEG-MSG and NEG-ERROR (go-nostr emits the latter label)', () => {
+    expect(parseRelayMessage(JSON.stringify(['NEG-MSG', 'feed', '61ff']))).toEqual({
+      type: 'NEG-MSG',
+      subId: 'feed',
+      message: '61ff',
+    });
+    expect(parseRelayMessage(JSON.stringify(['NEG-ERROR', 'feed', 'blocked']))).toEqual({
+      type: 'NEG-ERR',
+      subId: 'feed',
+      reason: 'blocked',
+    });
+    expect(parseRelayMessage(JSON.stringify(['NEG-ERR', 'feed', 'closed']))).toEqual({
+      type: 'NEG-ERR',
+      subId: 'feed',
+      reason: 'closed',
+    });
   });
 });

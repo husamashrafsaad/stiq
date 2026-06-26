@@ -5,6 +5,9 @@ import (
 	"context"
 	"io"
 	"log"
+	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/fiatjaf/eventstore/badger"
 	"github.com/fiatjaf/eventstore/slicestore"
@@ -13,8 +16,10 @@ import (
 	"github.com/nbd-wtf/go-nostr/nip11"
 
 	"github.com/stiq/relay/internal/config"
+	"github.com/stiq/relay/internal/groups"
 	"github.com/stiq/relay/internal/membership"
 	"github.com/stiq/relay/internal/policy"
+	"github.com/stiq/relay/internal/ratelimit"
 )
 
 // New builds a khatru relay with the signature + membership policies and storage wired in.
@@ -30,6 +35,14 @@ func New(cfg config.Config) (*khatru.Relay, func(), error) {
 	relay.Info.Name = "stiq-relay"
 	relay.Info.Description = "Membership-gated Nostr relay (PLAN.md §3.3)"
 	relay.Log = log.New(io.Discard, "", 0)
+
+	// NIP-77 (Negentropy set reconciliation): lets clients sync deltas instead of refetching
+	// overlapping history — a big bandwidth win over Tor. khatru handles the NEG-OPEN/NEG-MSG
+	// frames entirely; the reconciliation session is built from the same QueryEvents path and
+	// runs the same RejectFilter chain as a normal REQ, so RequireScopedDiscovery (anti-
+	// enumeration) still applies and no allow-list change is needed. Setting this flag also
+	// makes khatru advertise NIP-77 in its NIP-11 document.
+	relay.Negentropy = true
 
 	// Advertise and enforce query limits (NIP-11 Limitation). MaxLimit caps the `limit`
 	// field on incoming REQ filters so one subscription can't replay unbounded history.
@@ -58,6 +71,10 @@ func New(cfg config.Config) (*khatru.Relay, func(), error) {
 	}
 
 	var closeFn func()
+	var queryFn func(context.Context, nostr.Filter) (chan *nostr.Event, error)
+	// saveEvent stores a relay-generated event (NIP-29 group state) through the same backend
+	// as member events, bypassing the RejectEvent path.
+	var saveEvent func(context.Context, *nostr.Event) error
 	if cfg.DataDir != "" {
 		db := &badger.BadgerBackend{Path: cfg.DataDir}
 		if err := db.Init(); err != nil {
@@ -69,6 +86,8 @@ func New(cfg config.Config) (*khatru.Relay, func(), error) {
 		// NIP-45 COUNT: lets clients tally comments/reactions/etc. without pulling raw events
 		// over Tor. Setting CountEvents also makes khatru advertise NIP-45 in its NIP-11 doc.
 		relay.CountEvents = append(relay.CountEvents, db.CountEvents)
+		queryFn = db.QueryEvents
+		saveEvent = db.SaveEvent
 		closeFn = func() { db.Close() }
 	} else {
 		db := &slicestore.SliceStore{}
@@ -79,6 +98,8 @@ func New(cfg config.Config) (*khatru.Relay, func(), error) {
 		relay.QueryEvents = append(relay.QueryEvents, db.QueryEvents)
 		relay.DeleteEvent = append(relay.DeleteEvent, db.DeleteEvent)
 		relay.CountEvents = append(relay.CountEvents, db.CountEvents)
+		queryFn = db.QueryEvents
+		saveEvent = db.SaveEvent
 		closeFn = func() { db.Close() }
 	}
 
@@ -99,21 +120,87 @@ func New(cfg config.Config) (*khatru.Relay, func(), error) {
 	}
 
 	m := policy.NewMembership(issuers, memStore, cfg.AllowedKinds, cfg.PoWDifficulty, cfg.EnrollPoW)
-	if len(cfg.OrganizerPubkeys) > 0 {
-		m.WithOrganizerPubkeys(cfg.OrganizerPubkeys)
+
+	// Organizer moderation config (PLAN.md §3.4): the holder gates `stiq:` kind-30078 events
+	// to the organizer key and tracks the latest roster + rate-limit policy. Organizers are
+	// exempt from the membership gate so they can publish config without binding a credential.
+	holder := policy.NewConfigHolder(cfg.OrganizerPubkeys)
+	m.SetOrganizers(holder.Organizers())
+	holder.LoadFrom(context.Background(), queryFn)
+
+	// Per-user / global rate limiting (PLAN.md §3.4): bounds how much each member can write so
+	// the relay can't grow without limit. Reads its caps live from the organizer's policy.
+	limiter := ratelimit.New(holder)
+
+	// NIP-29 relay-managed groups. State is persisted alongside the membership data; the relay
+	// signs the 39000-39003 state events with a stable per-relay identity key (generated once
+	// and stored in DataDir, or ephemeral for an in-memory relay).
+	var groupStore *groups.Store
+	if cfg.DataDir != "" {
+		gs, err := groups.LoadStore(filepath.Join(cfg.DataDir, "groups.json"))
+		if err != nil {
+			return nil, nil, err
+		}
+		groupStore = gs
+	} else {
+		groupStore = groups.NewStore()
 	}
-	if len(cfg.AllowedTags) > 0 || cfg.AllowMemberTags != nil {
-		allowMember := cfg.AllowMemberTags == nil || *cfg.AllowMemberTags
-		m.WithTagPolicy(cfg.AllowedTags, allowMember)
+	relaySK, relayPK, err := loadOrCreateRelayKey(cfg.DataDir)
+	if err != nil {
+		return nil, nil, err
 	}
-	// Order matters: verify the signature first (so a binding event's npub is authentic),
-	// then enforce membership.
+	groupGuard := policy.NewGroupGuard(groupStore, relaySK, relayPK, func(e *nostr.Event) {
+		_ = saveEvent(context.Background(), e)
+	})
+
+	// Order matters: verify the signature first (so a binding event's npub is authentic), then
+	// enforce membership (bound + kind allow-listed), then the organizer-config gate, then
+	// NIP-29 group role/membership rules, then per-user rate limits (counts on admit, so last).
 	relay.RejectEvent = append(relay.RejectEvent,
 		policy.RequireValidSignature,
 		m.RejectEvent,
+		holder.RejectEvent,
+		groupGuard.RejectEvent,
+		limiter.RejectEvent,
 	)
-	// Anti-enumeration: discovery (profile/channel) queries must be scoped (§3.8).
-	relay.RejectFilter = append(relay.RejectFilter, policy.RequireScopedDiscovery)
+	// Anti-enumeration: discovery (profile/channel) and group queries must be scoped (§3.8).
+	relay.RejectFilter = append(relay.RejectFilter,
+		policy.RequireScopedDiscovery,
+		policy.RequireScopedGroupQuery,
+	)
+	// Advertise NIP-29 in the NIP-11 document.
+	relay.Info.AddSupportedNIP(29)
 
 	return relay, closeFn, nil
+}
+
+// loadOrCreateRelayKey returns the relay's NIP-29 signing identity. With a DataDir it persists a
+// hex secret key at <DataDir>/relay_identity.key so the relay-generated 39000-39003 state events
+// keep a stable author (and thus replace correctly) across restarts; without one (in-memory
+// relay) it returns an ephemeral key.
+func loadOrCreateRelayKey(dataDir string) (sk, pk string, err error) {
+	gen := func() (string, string, error) {
+		s := nostr.GeneratePrivateKey()
+		p, e := nostr.GetPublicKey(s)
+		return s, p, e
+	}
+	if dataDir == "" {
+		return gen()
+	}
+	path := filepath.Join(dataDir, "relay_identity.key")
+	if data, readErr := os.ReadFile(path); readErr == nil {
+		s := strings.TrimSpace(string(data))
+		if p, e := nostr.GetPublicKey(s); e == nil {
+			return s, p, nil
+		}
+		// fall through and regenerate if the stored key is unreadable
+	}
+	s, p, e := gen()
+	if e != nil {
+		return "", "", e
+	}
+	if mkErr := os.MkdirAll(dataDir, 0o700); mkErr == nil {
+		_ = os.WriteFile(path, []byte(s), 0o600)
+	}
+	return s, p, nil
 }

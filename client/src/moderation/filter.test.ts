@@ -57,6 +57,67 @@ describe('filterFeed', () => {
   });
 });
 
+function restore(pubkey: string, postId: string, createdAt: number): Event {
+  return {
+    id: `restore-${postId}-${createdAt}`,
+    pubkey,
+    created_at: createdAt,
+    kind: 1984,
+    tags: [['e', postId], ['stiq-action', 'restore']],
+    content: '',
+    sig: 's',
+  };
+}
+
+function muteList(pubkey: string, muted: string[], createdAt: number): Event {
+  return {
+    id: `mute-${pubkey}-${createdAt}`,
+    pubkey,
+    created_at: createdAt,
+    kind: 10000,
+    tags: muted.map(p => ['p', p]),
+    content: '',
+    sig: 's',
+  };
+}
+
+describe('restore (un-hide)', () => {
+  it('a later restore makes a hidden post visible again', () => {
+    const reports = [report(modPub, 'A', 100), restore(modPub, 'A', 200)];
+    const {visible, moderationLog} = filterFeed([post('A', 1)], reports, mods);
+    expect(visible.map(p => p.id)).toEqual(['A']);
+    expect(moderationLog).toHaveLength(0);
+  });
+
+  it('a hide after a restore hides it again (latest action wins)', () => {
+    const reports = [report(modPub, 'A', 100), restore(modPub, 'A', 200), report(modPub, 'A', 300)];
+    const {visible, moderationLog} = filterFeed([post('A', 1)], reports, mods);
+    expect(visible).toHaveLength(0);
+    expect(moderationLog).toHaveLength(1);
+  });
+});
+
+describe('global user-hide', () => {
+  it('hides posts authored by a moderator-muted user', () => {
+    const store = new InMemoryEventStore();
+    const spam = {...post('S', 50), pubkey: 'spammer'};
+    store.save(spam);
+    store.save(muteList(modPub, ['spammer'], 100));
+    const {visible, moderationLog} = buildModeratedFeed(store, mods);
+    expect(visible.map(p => p.id)).toEqual([]);
+    expect(moderationLog.map(e => e.post.id)).toEqual(['S']);
+    expect(moderationLog[0]!.moderatorPubkey).toBe(modPub);
+  });
+
+  it('ignores mute lists from non-moderators', () => {
+    const store = new InMemoryEventStore();
+    store.save({...post('S', 50), pubkey: 'spammer'});
+    store.save(muteList('random-user', ['spammer'], 100));
+    const {visible} = buildModeratedFeed(store, mods);
+    expect(visible.map(p => p.id)).toEqual(['S']);
+  });
+});
+
 describe('buildModeratedFeed', () => {
   it('derives the feed from the cache', () => {
     const store = new InMemoryEventStore();

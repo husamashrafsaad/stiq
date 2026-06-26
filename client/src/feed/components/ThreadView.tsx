@@ -20,11 +20,17 @@ export interface ThreadViewProps {
   onModerate?: (event: Event) => void;
   /** Owner action: block a comment's author. */
   onBlock?: (event: Event) => void;
+  /** When true, the viewer is a community moderator (global comment hide actions). */
+  isModerator?: boolean;
+  /** Moderator action: hide a comment community-wide. */
+  onModeratorHide?: (event: Event) => void;
+  /** Moderator action: hide a comment's author community-wide. */
+  onModeratorHideUser?: (event: Event) => void;
   /** Optional content rendered above the comment list (e.g. the post body). */
   listHeader?: React.ReactElement;
 }
 
-export function ThreadView({nodes, onReply, getAuthorName, canModerate, onModerate, onBlock, listHeader}: ThreadViewProps): React.JSX.Element {
+export function ThreadView({nodes, onReply, getAuthorName, canModerate, onModerate, onBlock, isModerator, onModeratorHide, onModeratorHideUser, listHeader}: ThreadViewProps): React.JSX.Element {
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
 
   const toggle = (id: string): void => {
@@ -60,6 +66,9 @@ export function ThreadView({nodes, onReply, getAuthorName, canModerate, onModera
           canModerate={canModerate}
           onModerate={onModerate ? () => onModerate(item.event) : undefined}
           onBlock={onBlock ? () => onBlock(item.event) : undefined}
+          isModerator={isModerator}
+          onModeratorHide={onModeratorHide ? () => onModeratorHide(item.event) : undefined}
+          onModeratorHideUser={onModeratorHideUser ? () => onModeratorHideUser(item.event) : undefined}
         />
       )}
     />

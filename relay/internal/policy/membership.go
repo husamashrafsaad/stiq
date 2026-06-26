@@ -34,9 +34,12 @@ const KindComment = 1111
 // mailbox key), so — exactly like gift wraps — membership can't gate them and NIP-13
 // proof-of-work does instead. They are store-and-forward (the relay holds them until the
 // other side picks them up) and carry a NIP-40 expiration so the mailbox self-purges.
+//
+// NOTE: the response is 9023 (not 9022/9021) to avoid colliding with NIP-29's group
+// join/leave-request kinds (9021/9022), which the group guard handles.
 const (
 	KindEnrollRequest  = 9020
-	KindEnrollResponse = 9021
+	KindEnrollResponse = 9023
 )
 
 const (
@@ -48,24 +51,21 @@ const (
 // Membership replaces the static allow list: a pubkey is accepted only after it binds a
 // valid, unspent credential. The relay never learns which member is behind an npub.
 type Membership struct {
-	issuers          []*rsa.PublicKey
-	store            membership.Store
-	kinds            map[int]struct{}
-	minPoW           int // NIP-13 difficulty required on gift wraps; 0 disables DMs
-	enrollPoW        int // NIP-13 difficulty for enroll-mailbox kinds; 0 falls back to minPoW
-	organizerPubkeys map[string]struct{} // bypass membership check (kind-30078 tag policy)
-	allowedTags      map[string]struct{} // nil = no restriction
-	allowMemberTags  bool                // whether members may use tags not in allowedTags
+	issuers    []*rsa.PublicKey
+	store      membership.Store
+	kinds      map[int]struct{}
+	minPoW     int                 // NIP-13 difficulty required on gift wraps; 0 disables DMs
+	enrollPoW  int                 // NIP-13 difficulty for enroll-mailbox kinds; 0 falls back to minPoW
+	organizers map[string]struct{} // privileged keys exempt from the membership gate
 }
 
 func NewMembership(issuers []*rsa.PublicKey, store membership.Store, kinds []int, minPoW, enrollPoW int) *Membership {
 	m := &Membership{
-		issuers:         issuers,
-		store:           store,
-		kinds:           make(map[int]struct{}, len(kinds)),
-		minPoW:          minPoW,
-		enrollPoW:       enrollPoW,
-		allowMemberTags: true,
+		issuers:   issuers,
+		store:     store,
+		kinds:     make(map[int]struct{}, len(kinds)),
+		minPoW:    minPoW,
+		enrollPoW: enrollPoW,
 	}
 	for _, k := range kinds {
 		m.kinds[k] = struct{}{}
@@ -73,27 +73,16 @@ func NewMembership(issuers []*rsa.PublicKey, store membership.Store, kinds []int
 	return m
 }
 
-// WithOrganizerPubkeys sets the hex pubkeys whose events bypass the membership check.
-func (m *Membership) WithOrganizerPubkeys(pubkeys []string) *Membership {
-	m.organizerPubkeys = make(map[string]struct{}, len(pubkeys))
+// SetOrganizers marks the given hex pubkeys as privileged: their (permitted-kind) events are
+// admitted without a bound membership credential, so the organizer can publish the moderation
+// config (kind 30078) without first binding a credential. See ConfigHolder.
+func (m *Membership) SetOrganizers(pubkeys []string) {
+	m.organizers = make(map[string]struct{}, len(pubkeys))
 	for _, pk := range pubkeys {
-		m.organizerPubkeys[pk] = struct{}{}
-	}
-	return m
-}
-
-// WithTagPolicy configures the relay-side tag enforcement. allowedTags = nil means no
-// restriction; non-nil means the listed tags are the allowed set. allowMemberTags controls
-// whether members may use tags outside that set.
-func (m *Membership) WithTagPolicy(allowedTags []string, allowMemberTags bool) *Membership {
-	if len(allowedTags) > 0 {
-		m.allowedTags = make(map[string]struct{}, len(allowedTags))
-		for _, t := range allowedTags {
-			m.allowedTags[t] = struct{}{}
+		if pk != "" {
+			m.organizers[pk] = struct{}{}
 		}
 	}
-	m.allowMemberTags = allowMemberTags
-	return m
 }
 
 // enrollDifficulty is the PoW required on the credential-exchange mailbox kinds. A typically
@@ -105,9 +94,6 @@ func (m *Membership) enrollDifficulty() int {
 	}
 	return m.minPoW
 }
-
-// KindTagPolicy is the NIP-78 kind for organizer tag policy events.
-const KindTagPolicy = 30078
 
 // RejectEvent admits a one-time binding event carrying a valid credential, and admits
 // normal events only from already-bound npubs.
@@ -124,29 +110,22 @@ func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (rejec
 	if event.Kind == KindEnrollRequest || event.Kind == KindEnrollResponse {
 		return m.handlePoW(event, m.enrollDifficulty())
 	}
-	// Organizer pubkeys bypass membership so they can publish kind-30078 tag policy events.
-	if len(m.organizerPubkeys) > 0 {
-		if _, isOrganizer := m.organizerPubkeys[event.PubKey]; isOrganizer {
-			if _, ok := m.kinds[event.Kind]; !ok {
-				return true, fmt.Sprintf("blocked: event kind %d not permitted", event.Kind)
-			}
-			return false, ""
+	// Organizer keys are privileged: admitted without a bound credential so the organizer can
+	// publish moderation config (roster, limits, tag policy). Still subject to the kind
+	// allow-list. The ConfigHolder gate (next in the reject chain) further restricts which
+	// `stiq:` config `d` tags they may write.
+	if _, ok := m.organizers[event.PubKey]; ok {
+		if _, ok := m.kinds[event.Kind]; !ok {
+			return true, fmt.Sprintf("blocked: event kind %d not permitted", event.Kind)
 		}
+		return false, ""
 	}
 	if m.store.IsBound(event.PubKey) {
 		if _, ok := m.kinds[event.Kind]; !ok {
 			return true, fmt.Sprintf("blocked: event kind %d not permitted", event.Kind)
 		}
-		// Enforce tag policy: check `t` tags on kind-1 posts.
-		if event.Kind == 1 && m.allowedTags != nil && !m.allowMemberTags {
-			for _, tag := range event.Tags {
-				if len(tag) >= 2 && tag[0] == "t" {
-					if _, allowed := m.allowedTags[tag[1]]; !allowed {
-						return true, fmt.Sprintf("blocked: tag %q is not permitted in this community", tag[1])
-					}
-				}
-			}
-		}
+		// Tag policy (organizer's allow-member-tags=false) is enforced by ConfigHolder, which
+		// holds the live policy from the organizer's kind-30078 event.
 		return false, ""
 	}
 	// Not a bound member: nothing else is admissible. Anonymous comments were removed —

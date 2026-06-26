@@ -32,6 +32,21 @@ export function countMessage(subId: string, filters: ReqFilter[]): string {
   return JSON.stringify(['COUNT', subId, ...filters]);
 }
 
+/** NIP-77 NEG-OPEN: start a Negentropy reconciliation for `filter`, seeded with `message` (hex). */
+export function negOpenMessage(subId: string, filter: ReqFilter, message: string): string {
+  return JSON.stringify(['NEG-OPEN', subId, filter, message]);
+}
+
+/** NIP-77 NEG-MSG: a reconciliation round message (hex). */
+export function negMsgMessage(subId: string, message: string): string {
+  return JSON.stringify(['NEG-MSG', subId, message]);
+}
+
+/** NIP-77 NEG-CLOSE: end a reconciliation session. */
+export function negCloseMessage(subId: string): string {
+  return JSON.stringify(['NEG-CLOSE', subId]);
+}
+
 export type RelayMessage =
   | {type: 'EVENT'; subId: string; event: Event}
   | {type: 'EOSE'; subId: string}
@@ -39,6 +54,8 @@ export type RelayMessage =
   | {type: 'NOTICE'; message: string}
   | {type: 'CLOSED'; subId: string; message: string}
   | {type: 'COUNT'; subId: string; count: number}
+  | {type: 'NEG-MSG'; subId: string; message: string}
+  | {type: 'NEG-ERR'; subId: string; reason: string}
   | {type: 'UNKNOWN'; raw: unknown};
 
 /** Parse a raw relay frame into a typed message. Never throws. */
@@ -72,6 +89,12 @@ export function parseRelayMessage(raw: string): RelayMessage {
       const payload = arr[2] as {count?: number} | undefined;
       return {type: 'COUNT', subId: String(arr[1]), count: Number(payload?.count ?? 0)};
     }
+    case 'NEG-MSG':
+      return {type: 'NEG-MSG', subId: String(arr[1]), message: String(arr[2] ?? '')};
+    // go-nostr emits the label "NEG-ERROR"; accept the spec's "NEG-ERR" too.
+    case 'NEG-ERR':
+    case 'NEG-ERROR':
+      return {type: 'NEG-ERR', subId: String(arr[1]), reason: String(arr[2] ?? '')};
     default:
       return {type: 'UNKNOWN', raw: arr};
   }

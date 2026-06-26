@@ -1,7 +1,7 @@
 var communityCode = '';
 var mods = [];
 var communityTags = [];
-var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags'];
+var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits'];
 
 function switchTab(name) {
   var btns = document.querySelectorAll('#nav button');
@@ -12,6 +12,7 @@ function switchTab(name) {
   document.getElementById('tab-' + name).classList.add('on');
   if (name === 'invites') loadInvites();
   if (name === 'tags') loadTagPolicy();
+  if (name === 'limits') loadLimits();
 }
 
 // ── QR ────────────────────────────────────────────────────────────────────────
@@ -346,6 +347,86 @@ async function saveTagPolicy() {
   }
 }
 
+async function publishRoster() {
+  var btn = document.getElementById('pub-roster-btn');
+  var out = document.getElementById('roster-pub');
+  btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Publishing…';
+  try {
+    var r = await fetch('/api/moderators/publish', { method: 'POST' });
+    var d = await r.json();
+    out.className = d.ok ? 'ok' : 'err';
+    out.textContent = (d.ok ? '✓ ' : '⚠ ') + (d.message || d.error || 'done')
+      + ' — event id ' + (d.event ? d.event.id.slice(0, 12) + '…' : '?');
+    out.style.display = 'block';
+  } catch (e) {
+    out.className = 'err'; out.textContent = e.message; out.style.display = 'block';
+  } finally {
+    btn.disabled = false; btn.textContent = '⇪ Publish roster to relay';
+  }
+}
+
+// ── Limits ──────────────────────────────────────────────────────────────────────
+
+var LIM_CATS = ['posts', 'comments', 'channel'];
+var LIM_WINS = ['daily', 'weekly', 'monthly'];
+
+function numOr0(v) { var n = parseInt(v, 10); return isNaN(n) || n < 0 ? 0 : n; }
+
+async function loadLimits() {
+  var r = await fetch('/api/limits');
+  var d = await r.json();
+  var l = d.limits || {};
+  for (var i = 0; i < LIM_CATS.length; i++) {
+    var c = LIM_CATS[i];
+    for (var j = 0; j < LIM_WINS.length; j++) {
+      var w = LIM_WINS[j];
+      var el = document.getElementById('lim-' + c + '-' + w);
+      if (el) el.value = (l[c] && l[c][w]) || 0;
+    }
+  }
+  document.getElementById('lim-dm').value = l.dm_global_per_min || 0;
+  document.getElementById('lim-exempt').checked = l.exempt_moderators !== false;
+}
+
+function readLimits() {
+  var out = {};
+  for (var i = 0; i < LIM_CATS.length; i++) {
+    var c = LIM_CATS[i]; out[c] = {};
+    for (var j = 0; j < LIM_WINS.length; j++) {
+      var w = LIM_WINS[j];
+      out[c][w] = numOr0(document.getElementById('lim-' + c + '-' + w).value);
+    }
+  }
+  out.dm_global_per_min = numOr0(document.getElementById('lim-dm').value);
+  out.exempt_moderators = document.getElementById('lim-exempt').checked;
+  return out;
+}
+
+async function publishLimits() {
+  var btn = document.getElementById('pub-limits-btn');
+  var out = document.getElementById('limits-pub');
+  var err = document.getElementById('limits-err');
+  err.style.display = 'none';
+  btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Publishing…';
+  try {
+    var r = await fetch('/api/limits', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(readLimits())
+    });
+    var d = await r.json();
+    if (d.error) throw new Error(d.error);
+    out.className = d.ok ? 'ok' : 'err';
+    out.textContent = (d.ok ? '✓ ' : '⚠ ') + (d.message || 'saved')
+      + ' — event id ' + (d.event ? d.event.id.slice(0, 12) + '…' : '?');
+    out.style.display = 'block';
+  } catch (e) {
+    err.textContent = e.message; err.style.display = 'block';
+  } finally {
+    btn.disabled = false; btn.innerHTML = '⇪ Save &amp; publish limits';
+  }
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 function esc(s) {
@@ -364,5 +445,6 @@ function copyText(t) { navigator.clipboard.writeText(t); }
 
 loadCommunityCode();
 loadInvites();
+loadLimits();
 loadMods();
 loadTagPolicy();

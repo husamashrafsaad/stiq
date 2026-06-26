@@ -18,6 +18,7 @@ import {dirname, join} from 'path';
 import {timingSafeEqual, randomBytes} from 'crypto';
 import QRCode from 'qrcode';
 import {startMailbox} from './mailbox.mjs';
+import {organizerIdentity, signConfig, signRoster, signLimits, publish} from './organizer-nostr.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = parseInt(process.argv[2] ?? '7799', 10);
@@ -28,17 +29,34 @@ const BIND = process.env.STIQ_BIND || '127.0.0.1';
 // client's ENROLL_POW_DIFFICULTY.
 const ENROLL_POW = parseInt(process.env.STIQ_ENROLL_POW ?? '12', 10);
 
-const RELAY_ONION       = 'ws://3uuljqeievngydytuwjxviz4wjf3pjajqpxjv722pnjtbym5jq7iayyd.onion';
-const PEM_PATH          = join(__dirname, 'issuer_private.pem');
-const PUB_PATH          = join(__dirname, 'issuer_public.b64');
-const INVITES_PATH      = join(__dirname, 'invites.json');
-const MODS_PATH         = join(__dirname, 'moderators.json');
-const TAG_POLICY_PATH   = join(__dirname, 'tag_policy.json');
+const RELAY_ONION  = 'ws://3uuljqeievngydytuwjxviz4wjf3pjajqpxjv722pnjtbym5jq7iayyd.onion';
+// Where organizer config (roster + limits + tag policy) is published. Defaults to the onion; set
+// RELAY_WS to a directly-reachable ws (e.g. ws://127.0.0.1:3334 when co-located, or an SSH tunnel)
+// so the dashboard host — which has no Tor — can reach the relay.
+const RELAY_WS     = process.env.RELAY_WS || RELAY_ONION;
+const PEM_PATH     = join(__dirname, 'issuer_private.pem');
+const PUB_PATH     = join(__dirname, 'issuer_public.b64');
+const INVITES_PATH = join(__dirname, 'invites.json');
+const MODS_PATH    = join(__dirname, 'moderators.json');
+const LIMITS_PATH  = join(__dirname, 'limits.json');
+const TAG_POLICY_PATH = join(__dirname, 'tag_policy.json');
+
+// Default rate-limit policy (0 = unlimited). Tunable in the Limits panel.
+const DEFAULT_LIMITS = {
+  posts:    {daily: 20,  weekly: 100, monthly: 300},
+  comments: {daily: 100, weekly: 500, monthly: 1500},
+  channel:  {daily: 50,  weekly: 250, monthly: 750},
+  dm_global_per_min: 60,
+  exempt_moderators: true,
+};
 
 // ── Keys ──────────────────────────────────────────────────────────────────────
 
 const issuerPubKeyB64 = readFileSync(PUB_PATH, 'utf8').trim();
-const communityCode   = 'stiq:community:1;' + RELAY_ONION + ';' + issuerPubKeyB64;
+// Organizer Nostr key is the moderation trust root; generated + persisted on first run.
+const organizer       = organizerIdentity();
+// Community code v2 carries the organizer npub so members learn the moderation trust root.
+const communityCode   = 'stiq:community:2;' + RELAY_ONION + ';' + issuerPubKeyB64 + ';' + organizer.npub;
 
 const pemText = readFileSync(PEM_PATH, 'utf8')
   .replace(/-----BEGIN PRIVATE KEY-----/, '')
@@ -55,20 +73,11 @@ const {RSABSSA} = await import(pathToFileURL(blindrsaPath).href);
 const suite = RSABSSA.SHA384.PSS.Deterministic();
 
 // ── Organizer Nostr identity (mailbox address for the automated exchange) ───────────────────
-// A dedicated Nostr keypair (NOT the issuer RSA key) the member encrypts enrollment requests to.
-const NOSTR_PATH = join(__dirname, 'organizer_nostr.json');
-const ntPure = await import(
-  pathToFileURL(join(__dirname, '../client/node_modules/nostr-tools/lib/esm/pure.js')).href
-);
-let organizerSkHex;
-if (existsSync(NOSTR_PATH)) {
-  organizerSkHex = JSON.parse(readFileSync(NOSTR_PATH, 'utf8')).sk;
-} else {
-  organizerSkHex = Buffer.from(ntPure.generateSecretKey()).toString('hex');
-  writeFileSync(NOSTR_PATH, JSON.stringify({sk: organizerSkHex}, null, 2) + '\n');
-}
-const organizerSk  = Uint8Array.from(Buffer.from(organizerSkHex, 'hex'));
-const organizerPub = ntPure.getPublicKey(organizerSk);
+// The SAME organizer key that roots moderation (organizerIdentity above) is also the mailbox
+// address members encrypt enrollment requests to, and the signer for the tag-policy config
+// event. One key, three roles — derived here in the forms the mailbox needs.
+const organizerSk  = organizer.sk;     // Uint8Array secret key
+const organizerPub = organizer.pkHex;  // hex public key
 
 // ── Community identity shown in the join code (so members recognize community + organizer) ──
 const COMMUNITY_NAME  = process.env.STIQ_COMMUNITY_NAME  || 'stiq community';
@@ -128,6 +137,14 @@ function loadTagPolicy() {
   catch { return DEFAULT_TAG_POLICY; }
 }
 function saveTagPolicy(p) { writeFileSync(TAG_POLICY_PATH, JSON.stringify(p, null, 2) + '\n'); }
+
+// ── Limits ────────────────────────────────────────────────────────────────────
+
+function loadLimits() {
+  try { return existsSync(LIMITS_PATH) ? JSON.parse(readFileSync(LIMITS_PATH, 'utf8')) : {...DEFAULT_LIMITS}; }
+  catch { return {...DEFAULT_LIMITS}; }
+}
+function saveLimits(l) { writeFileSync(LIMITS_PATH, JSON.stringify(l, null, 2) + '\n'); }
 
 // ── Blind sign ────────────────────────────────────────────────────────────────
 
@@ -216,53 +233,6 @@ button{background:#e8f54e;color:#000;font-weight:700;border:none;cursor:pointer}
 <button>Sign in</button><div class=err id=e></div></form>
 <script>async function go(ev){ev.preventDefault();var r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:document.getElementById('p').value})});if(r.ok){location.href='/'}else{document.getElementById('e').textContent='Wrong password.'}}</script>`;
 
-// ── Tag policy Nostr publisher ────────────────────────────────────────────────
-
-/**
- * Publish a kind-30078 (NIP-78) event carrying the tag policy to the relay.
- * The event is addressable with d=stiq-tag-policy so clients can re-fetch it.
- * Best-effort: logs a warning and returns if `ws` isn't available or the relay is unreachable.
- */
-async function publishTagPolicyEvent(policy) {
-  let WebSocket, SocksProxyAgent;
-  try {
-    ({default: WebSocket} = await import('ws'));
-    ({SocksProxyAgent} = await import('socks-proxy-agent'));
-  } catch {
-    console.warn('[tag-policy] ws or socks-proxy-agent not installed — skipping live publish');
-    return;
-  }
-
-  const socks = process.env.STIQ_TOR_SOCKS || 'socks5h://127.0.0.1:9050';
-  const {finalizeEvent} = ntPure;
-  const content = JSON.stringify({ct: policy.communityTags, pin: policy.pinCommunityTags, mem: policy.allowMemberTags});
-  const unsigned = {
-    pubkey: organizerPub,
-    kind: 30078,
-    created_at: Math.floor(Date.now() / 1000),
-    tags: [['d', 'stiq-tag-policy']],
-    content,
-  };
-  const event = finalizeEvent(unsigned, organizerSk);
-
-  await new Promise((resolve, reject) => {
-    const agent = new SocksProxyAgent(socks);
-    const ws = new WebSocket(RELAY_ONION, {agent});
-    const timeout = setTimeout(() => { ws.terminate(); reject(new Error('relay timeout')); }, 10000);
-    ws.on('open', () => { ws.send(JSON.stringify(['EVENT', event])); });
-    ws.on('message', data => {
-      try {
-        const msg = JSON.parse(data.toString());
-        if (Array.isArray(msg) && msg[0] === 'OK') {
-          clearTimeout(timeout); ws.close(); resolve();
-        }
-      } catch {}
-    });
-    ws.on('error', err => { clearTimeout(timeout); reject(err); });
-  });
-  console.log('[tag-policy] published kind-30078 to relay');
-}
-
 // ── Server ────────────────────────────────────────────────────────────────────
 
 const server = createServer(async (req, res) => {
@@ -304,7 +274,11 @@ const server = createServer(async (req, res) => {
 
   // API
   if (req.method === 'GET' && url.pathname === '/api/community-code') {
-    return json(res, {communityCode, relayOnion: RELAY_ONION, issuerPubKey: issuerPubKeyB64});
+    return json(res, {communityCode, relayOnion: RELAY_ONION, issuerPubKey: issuerPubKeyB64, organizerNpub: organizer.npub});
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/organizer-key') {
+    return json(res, {npub: organizer.npub, relayWs: RELAY_WS});
   }
 
   if (req.method === 'GET' && url.pathname === '/api/qr') {
@@ -387,10 +361,34 @@ const server = createServer(async (req, res) => {
     return json(res, {moderators: mods});
   }
 
+  // Sign + publish the current moderator roster as a kind-30078 stiq:moderators event.
+  if (req.method === 'POST' && url.pathname === '/api/moderators/publish') {
+    try {
+      const event  = signRoster(loadMods());
+      const result = await publish(event, RELAY_WS);
+      return json(res, {ok: result.ok, message: result.message, event});
+    } catch (e) { return json(res, {error: e.message}, 500); }
+  }
+
+  // Limits: GET current policy, POST to update + sign + publish a kind-30078 stiq:limits event.
+  if (req.method === 'GET' && url.pathname === '/api/limits') {
+    return json(res, {limits: loadLimits()});
+  }
+  if (req.method === 'POST' && url.pathname === '/api/limits') {
+    try {
+      const limits = JSON.parse(await readBody(req));
+      saveLimits(limits);
+      const event  = signLimits(limits);
+      const result = await publish(event, RELAY_WS);
+      return json(res, {ok: result.ok, message: result.message, limits, event});
+    } catch (e) { return json(res, {error: e.message}, 400); }
+  }
+
+  // Tag policy: GET current, POST to update + sign + publish a kind-30078 stiq:tag-policy event.
+  // The wire content uses compact keys {ct, pin, mem} — the same shape the client and relay read.
   if (req.method === 'GET' && url.pathname === '/api/tag-policy') {
     return json(res, loadTagPolicy());
   }
-
   if (req.method === 'POST' && url.pathname === '/api/tag-policy') {
     try {
       const body = JSON.parse(await readBody(req));
@@ -402,9 +400,12 @@ const server = createServer(async (req, res) => {
         allowMemberTags: body.allowMemberTags !== false,
       };
       saveTagPolicy(policy);
-      // Publish kind-30078 to the relay so connected clients receive the update live.
-      await publishTagPolicyEvent(policy).catch(e => console.warn('[tag-policy] publish failed:', e?.message || e));
-      return json(res, {ok: true});
+      // Publish kind-30078 (d=stiq:tag-policy) so the relay enforces it and clients update live.
+      const event  = signConfig('stiq:tag-policy', [], JSON.stringify({
+        ct: policy.communityTags, pin: policy.pinCommunityTags, mem: policy.allowMemberTags,
+      }));
+      const result = await publish(event, RELAY_WS);
+      return json(res, {ok: result.ok, message: result.message, event});
     } catch (e) { return json(res, {error: e.message}, 400); }
   }
 

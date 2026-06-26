@@ -55,6 +55,8 @@ tr:hover td{background:#131313}
 .spin{display:inline-block;width:13px;height:13px;border:2px solid #fff3;border-top-color:#fff;border-radius:50%;animation:spin .7s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 .badge{background:var(--surf);border:1px solid var(--bdr);border-radius:20px;padding:2px 9px;font-size:11px;color:var(--mu);margin-left:7px}
+input.lim{width:72px;background:var(--surf);border:1px solid var(--bdr);color:var(--tx);border-radius:6px;padding:6px 8px;font:13px var(--mono);outline:none}
+input.lim:focus{border-color:var(--acc)}
 </style>
 </head>
 <body>
@@ -71,6 +73,7 @@ tr:hover td{background:#131313}
   <button onclick="switchTab('sign')">Sign Member</button>
   <button onclick="switchTab('mods')">Moderators</button>
   <button onclick="switchTab('tags')">Tags</button>
+  <button onclick="switchTab('limits')">Limits</button>
 </nav>
 
 <main>
@@ -235,7 +238,7 @@ tr:hover td{background:#131313}
 <!-- MODERATORS -->
 <section id="tab-mods">
   <h2>Moderators <span class="badge" id="mod-count">—</span></h2>
-  <p class="sub">Moderators can hide posts and ban channels. Add by Nostr npub. After updating, copy the export below into <code>client/src/moderation/moderators.ts</code> and rebuild the app.</p>
+  <p class="sub">Grant or withdraw moderation power by Nostr npub, then <strong>Publish roster</strong> — it signs a kind-30078 event with your organizer key and sends it to the relay. The change takes effect for every client with no app rebuild.</p>
   <div class="row" style="margin-top:0">
     <input type="text" id="npub-in" placeholder="npub1…" style="flex:1;min-width:240px;height:40px;padding:0 11px;font-size:13px">
     <button class="btn" onclick="addMod()">Add moderator</button>
@@ -244,12 +247,49 @@ tr:hover td{background:#131313}
   <div id="mod-list" style="margin-top:16px">
     <span style="color:var(--mu);font-size:13px">No moderators yet.</span>
   </div>
+  <div class="row">
+    <button class="btn" id="pub-roster-btn" onclick="publishRoster()">⇪ Publish roster to relay</button>
+  </div>
+  <div id="roster-pub" class="ok" style="display:none"></div>
   <div class="divider"></div>
-  <h3 style="font-size:14px;font-weight:600;margin-bottom:6px">Export for moderators.ts</h3>
+  <h3 style="font-size:14px;font-weight:600;margin-bottom:6px">Legacy export for moderators.ts <span style="color:var(--mu);font-weight:400">(build-time fallback only)</span></h3>
   <div class="ts" id="mod-ts">
     <button class="cpbtn" onclick="copyEl('mod-ts-inner')">Copy</button>
     <span id="mod-ts-inner"></span>
   </div>
+</section>
+
+<!-- LIMITS -->
+<section id="tab-limits">
+  <h2>Rate Limits</h2>
+  <p class="sub">Per-user caps on posts, comments, and channel messages (daily / weekly / monthly), plus a community-wide DM rate. The relay enforces these to curb spam and keep storage bounded. <strong>0 = unlimited.</strong> Publishing signs a kind-30078 stiq:limits event with your organizer key.</p>
+  <table>
+    <thead><tr><th>Category</th><th>Daily</th><th>Weekly</th><th>Monthly</th></tr></thead>
+    <tbody>
+      <tr><td>Posts</td>
+        <td><input type="text" id="lim-posts-daily" class="lim"></td>
+        <td><input type="text" id="lim-posts-weekly" class="lim"></td>
+        <td><input type="text" id="lim-posts-monthly" class="lim"></td></tr>
+      <tr><td>Comments</td>
+        <td><input type="text" id="lim-comments-daily" class="lim"></td>
+        <td><input type="text" id="lim-comments-weekly" class="lim"></td>
+        <td><input type="text" id="lim-comments-monthly" class="lim"></td></tr>
+      <tr><td>Channel</td>
+        <td><input type="text" id="lim-channel-daily" class="lim"></td>
+        <td><input type="text" id="lim-channel-weekly" class="lim"></td>
+        <td><input type="text" id="lim-channel-monthly" class="lim"></td></tr>
+    </tbody>
+  </table>
+  <label>Community-wide DM rate (gift wraps per minute — per-user DM caps aren't possible since senders are anonymous)</label>
+  <input type="text" id="lim-dm" style="width:120px;height:36px;padding:0 11px;font-size:13px">
+  <label style="display:flex;align-items:center;gap:8px;margin-top:16px;cursor:pointer">
+    <input type="checkbox" id="lim-exempt" style="width:auto"> Exempt moderators from these caps
+  </label>
+  <div class="row">
+    <button class="btn" id="pub-limits-btn" onclick="publishLimits()">⇪ Save &amp; publish limits</button>
+  </div>
+  <div id="limits-err" class="err" style="display:none"></div>
+  <div id="limits-pub" class="ok" style="display:none"></div>
 </section>
 
 </main>

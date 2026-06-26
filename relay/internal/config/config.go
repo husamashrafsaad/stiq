@@ -16,10 +16,20 @@ import (
 //   1111 (NIP-22 comments), 1984 (reports),
 //   1018/1068 (NIP-88 polls), 1311 (NIP-53 live chat), 10000 (NIP-51 mute list / owner block
 //   list), 10009 (NIP-51 channel subscriptions), 30023 (NIP-23 long-form),
-//   30311 (NIP-53 live activity / channel), 30078 (organizer tag policy).
+//   30023 (NIP-23 long-form), 30078 (NIP-78 organizer moderation config + tag policy), 30311
+//   (NIP-53 live activity / channel).
+// NIP-29 relay-managed groups: 9/11/12 (group chat/threads), 9000-9007 + 9021/9022 (group
+//   management), 39000-39003 (relay-generated group state). Membership/role enforcement is
+//   applied by policy.GroupGuard; the 39000-39003 state is written only by the relay itself
+//   (the guard rejects member-submitted state), so allow-listing them here is safe.
 // kind 1059 (DM gift wrap) goes through the PoW path, not this list. The membership-binding
 // kind is handled separately.
-var DefaultAllowedKinds = []int{0, 1, 7, 40, 41, 42, 1018, 1068, 1111, 1311, 1984, 10000, 10009, 30023, 30078, 30311}
+var DefaultAllowedKinds = []int{
+	0, 1, 7, 40, 41, 42, 1018, 1068, 1111, 1311, 1984, 10000, 10009, 30023, 30078, 30311,
+	9, 11, 12,
+	9000, 9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9021, 9022,
+	39000, 39001, 39002, 39003, 39004,
+}
 
 // Config is the on-disk relay configuration.
 type Config struct {
@@ -28,6 +38,10 @@ type Config struct {
 	// under one of these. Multiple keys support issuer-key rotation.
 	IssuerPublicKeys []string `json:"issuer_public_keys"`
 	AllowedKinds     []int    `json:"allowed_kinds"`
+	// OrganizerPubkeys are the hex Nostr pubkeys of the community organizer(s) (PLAN.md §3.4).
+	// Their kind-30078 `stiq:` config events (moderator roster + rate-limit policy) are the
+	// relay's moderation trust root; they are also exempt from the membership gate.
+	OrganizerPubkeys []string `json:"organizer_pubkeys"`
 	// DataDir, when set, enables persistent event storage (badger).
 	DataDir string `json:"data_dir"`
 	// MembershipFile persists the spent-token and bound-npub sets. Empty = in-memory only.
@@ -36,7 +50,7 @@ type Config struct {
 	// wraps (NIP-17 DMs). 0 disables DMs (PLAN.md §4.1).
 	PoWDifficulty int `json:"pow_difficulty"`
 	// EnrollPoW is the NIP-13 difficulty required on the credential-exchange mailbox events
-	// (kinds 9020/9021, PLAN.md §3.3 smoother-onboarding). It is typically LOWER than
+	// (kinds 9020/9023, PLAN.md §3.3 smoother-onboarding). It is typically LOWER than
 	// PoWDifficulty so a phone can mine an enrollment request without the native miner. 0 falls
 	// back to PoWDifficulty. The client's ENROLL_POW_DIFFICULTY must match this value.
 	EnrollPoW int `json:"enroll_pow"`
@@ -46,14 +60,6 @@ type Config struct {
 	// DefaultLimit is applied to REQ filters that carry no limit at all. Prevents a single
 	// subscription from replaying unbounded history. 0 = let the storage backend decide.
 	DefaultLimit int `json:"default_limit"`
-	// OrganizerPubkeys lists hex Nostr pubkeys whose events bypass the membership check.
-	// Used so the organizer can publish kind-30078 tag policy without being a relay member.
-	OrganizerPubkeys []string `json:"organizer_pubkeys"`
-	// AllowedTags restricts the `t` tags members may attach to posts. Empty = no restriction.
-	AllowedTags []string `json:"allowed_tags"`
-	// AllowMemberTags controls whether members can use tags not in AllowedTags. When nil the
-	// relay defaults to allowing all tags (same behaviour as before this field was added).
-	AllowMemberTags *bool `json:"allow_member_tags"`
 }
 
 func Load(path string) (Config, error) {

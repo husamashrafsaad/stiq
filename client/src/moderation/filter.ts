@@ -1,23 +1,27 @@
 /**
- * Client-side moderation filtering (PLAN.md §3.4 / Step 9).
+ * Client-side moderation filtering (PLAN.md §3.4 / Step 9, extended in Phase C).
  *
- * Append-only: the relay never deletes posts. Before rendering, the client hides any post
- * that has a matching kind-1984 report from a hardcoded moderator. The Moderation Log
- * inverts this — it shows exactly those hidden posts, attributed to the moderator npub that
- * hid each. Reports from non-moderators are ignored.
+ * Append-only: the relay never deletes content. Before rendering, the client hides any item
+ * a current moderator has acted on:
+ *   - a kind-1984 report targeting the item id (a "hide"), unless a later moderator "restore"
+ *     event (kind-1984 carrying ['stiq-action','restore']) cancels it — latest action wins;
+ *   - any item authored by a pubkey on a current moderator's kind-10000 mute list (a global
+ *     "hide user", reversible by republishing the list without them).
+ * The Moderation Log inverts this — it shows exactly the hidden items, attributed to the
+ * moderator that hid each. Actions from non-moderators are ignored.
  */
 import {nip19} from 'nostr-tools';
 import type {Event} from 'nostr-tools/pure';
 import {Kind} from '../nostr/events';
 import type {EventStore} from '../nostr/store';
-import {isModerator} from './moderators';
-import {reportedPostId} from './report';
+import {isModerator, moderatorPubkeySet} from './moderators';
+import {reportedPostId, reportAction} from './report';
 import {isStiqComment} from '../feed/comments';
 
 export interface ModerationEntry {
   /** The hidden post. */
   post: Event;
-  /** The moderator report that hid it. */
+  /** The moderator event that hid it (a kind-1984 report, or a kind-10000 mute list). */
   report: Event;
   /** The moderator's hex pubkey and npub (for attribution in the log). */
   moderatorPubkey: string;
@@ -31,29 +35,101 @@ export interface ModeratedFeed {
   moderationLog: ModerationEntry[];
 }
 
+/** Moderator-global hide context, reusable for both the feed and thread views. */
+export interface ModeratorHides {
+  /** target id -> the (earliest) moderator report currently hiding it. */
+  reports: Map<string, Event>;
+  /** muted pubkey -> the moderator mute-list event that hides their content. */
+  mutedAuthors: Map<string, Event>;
+}
+
 /**
- * Map of postId -> the earliest valid moderator report hiding it. Only reports signed by a
- * hardcoded moderator count.
+ * Map of postId/commentId -> the earliest valid moderator report hiding it. Only reports
+ * signed by a current moderator count, and a target is excluded when the moderator's LATEST
+ * action on it is a "restore". Attribution stays with the earliest hide.
  */
 export function moderatorReportsByPost(
   reports: Event[],
   npubs?: readonly string[],
 ): Map<string, Event> {
-  const byPost = new Map<string, Event>();
+  const earliestHide = new Map<string, Event>();
+  const latestAction = new Map<string, {ts: number; action: string}>();
   for (const report of reports) {
     if (report.kind !== Kind.Report || !isModerator(report.pubkey, npubs)) {
       continue;
     }
-    const postId = reportedPostId(report);
-    if (!postId) {
+    const id = reportedPostId(report);
+    if (!id) {
       continue;
     }
-    const existing = byPost.get(postId);
-    if (!existing || report.created_at < existing.created_at) {
-      byPost.set(postId, report);
+    const action = reportAction(report);
+    const seen = latestAction.get(id);
+    if (!seen || report.created_at > seen.ts) {
+      latestAction.set(id, {ts: report.created_at, action});
+    }
+    if (action === 'hide') {
+      const existing = earliestHide.get(id);
+      if (!existing || report.created_at < existing.created_at) {
+        earliestHide.set(id, report);
+      }
     }
   }
-  return byPost;
+  const hidden = new Map<string, Event>();
+  for (const [id, report] of earliestHide) {
+    if (latestAction.get(id)?.action !== 'restore') {
+      hidden.set(id, report);
+    }
+  }
+  return hidden;
+}
+
+/**
+ * Map of muted pubkey -> the latest moderator kind-10000 mute-list event that hides their
+ * content globally. Built from the union of every current moderator's latest mute list.
+ */
+export function moderatorMutedAuthors(
+  store: EventStore,
+  npubs?: readonly string[],
+): Map<string, Event> {
+  const mods = moderatorPubkeySet(npubs);
+  const latestPerMod = new Map<string, Event>();
+  for (const ev of store.query({kinds: [Kind.MuteList]})) {
+    if (!mods.has(ev.pubkey)) continue;
+    const prev = latestPerMod.get(ev.pubkey);
+    if (!prev || ev.created_at > prev.created_at) latestPerMod.set(ev.pubkey, ev);
+  }
+  const muted = new Map<string, Event>();
+  for (const ev of latestPerMod.values()) {
+    for (const t of ev.tags) {
+      if (t[0] === 'p' && t[1]) {
+        const prev = muted.get(t[1]);
+        if (!prev || ev.created_at > prev.created_at) muted.set(t[1], ev);
+      }
+    }
+  }
+  return muted;
+}
+
+/** Build the moderator-global hide context from the cache. */
+export function moderatorHides(store: EventStore, npubs?: readonly string[]): ModeratorHides {
+  return {
+    reports: moderatorReportsByPost(store.query({kinds: [Kind.Report]}), npubs),
+    mutedAuthors: moderatorMutedAuthors(store, npubs),
+  };
+}
+
+/** Whether a comment/post is hidden by a current moderator (reported, or author muted). */
+export function isModeratorHidden(event: Event, hides: ModeratorHides): boolean {
+  return hides.reports.has(event.id) || hides.mutedAuthors.has(event.pubkey);
+}
+
+function entryFor(post: Event, report: Event): ModerationEntry {
+  return {
+    post,
+    report,
+    moderatorPubkey: report.pubkey,
+    moderatorNpub: nip19.npubEncode(report.pubkey),
+  };
 }
 
 /** Split posts into the visible feed and the moderation log. */
@@ -61,6 +137,7 @@ export function filterFeed(
   posts: Event[],
   reports: Event[],
   npubs?: readonly string[],
+  mutedAuthors?: Map<string, Event>,
 ): ModeratedFeed {
   const reportsByPost = moderatorReportsByPost(reports, npubs);
   const visible: Event[] = [];
@@ -69,15 +146,15 @@ export function filterFeed(
   for (const post of posts) {
     const report = reportsByPost.get(post.id);
     if (report) {
-      moderationLog.push({
-        post,
-        report,
-        moderatorPubkey: report.pubkey,
-        moderatorNpub: nip19.npubEncode(report.pubkey),
-      });
-    } else {
-      visible.push(post);
+      moderationLog.push(entryFor(post, report));
+      continue;
     }
+    const mute = mutedAuthors?.get(post.pubkey);
+    if (mute) {
+      moderationLog.push(entryFor(post, mute));
+      continue;
+    }
+    visible.push(post);
   }
 
   visible.sort((a, b) => b.created_at - a.created_at);
@@ -85,7 +162,7 @@ export function filterFeed(
   return {visible, moderationLog};
 }
 
-/** Build the moderated feed straight from the cache (posts + reports). */
+/** Build the moderated feed straight from the cache (posts + reports + moderator mutes). */
 export function buildModeratedFeed(store: EventStore, npubs?: readonly string[]): ModeratedFeed {
   // Exclude hybrid kind-1 'stiq-comment' notes — they are comments, not feed posts.
   const raw = store
@@ -107,5 +184,5 @@ export function buildModeratedFeed(store: EventStore, npubs?: readonly string[])
   }
   posts.push(...latestArticle.values());
   const reports = store.query({kinds: [Kind.Report]});
-  return filterFeed(posts, reports, npubs);
+  return filterFeed(posts, reports, npubs, moderatorMutedAuthors(store, npubs));
 }

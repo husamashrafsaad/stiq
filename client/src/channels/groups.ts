@@ -1,0 +1,367 @@
+/**
+ * NIP-29 relay-managed groups (client side).
+ *
+ * A group is a relay-enforced membership space identified by a short `groupID` carried in an
+ * `h` tag. Unlike NIP-53 channels (open, owner-signed, ride the firehose), group membership and
+ * moderation are enforced by the RELAY: only members may publish kind-9 chat, and the relay
+ * emits authoritative `39000-39003` state events (metadata/admins/members/roles) that the
+ * client reads. Clients send management events (9007 create, 9000 add, 9001 kick, 9002 edit,
+ * 9021 join, 9022 leave); they never write the 39000-39003 state (the relay rejects that).
+ *
+ * Group chat kinds (9/11/12) and state kinds (39000-39003) are deliberately NOT on the feed
+ * firehose — they are fetched with a group-scoped subscription (`#h`/`#d`), matching the
+ * relay's RequireScopedGroupQuery anti-enumeration rule.
+ */
+import type {Event} from 'nostr-tools/pure';
+import type {UnsignedEvent} from '../keys/keystore';
+import type {EventStore} from '../nostr/store';
+
+/** NIP-29 event kinds (mirrors relay/internal/groups). */
+export const GroupKind = {
+  Chat: 9,
+  Thread: 11,
+  Reply: 12,
+  AddUser: 9000,
+  RemoveUser: 9001,
+  EditMetadata: 9002,
+  Create: 9007,
+  Delete: 9008,
+  JoinRequest: 9021,
+  LeaveRequest: 9022,
+  Metadata: 39000,
+  Admins: 39001,
+  Members: 39002,
+  Roles: 39003,
+  Pending: 39004,
+} as const;
+
+export const ROLE_ADMIN = 'admin';
+export const ROLE_OWNER = 'owner';
+
+export interface GroupMeta {
+  name?: string;
+  about?: string;
+  picture?: string;
+  /** closed = a join request needs an admin to add the user (vs open = auto-admit). */
+  closed?: boolean;
+  /** private = only members may read (vs public). */
+  private?: boolean;
+}
+
+export interface GroupState extends Required<Pick<GroupMeta, 'closed' | 'private'>> {
+  id: string;
+  name: string;
+  about?: string;
+  picture?: string;
+  /** Hex pubkey of the group owner (from the relay's 39000 `owner` tag), if known. */
+  owner?: string;
+}
+
+export interface GroupSummary {
+  id: string;
+  name: string;
+  memberCount: number;
+  /** Whether the viewer is an admin of this group. */
+  isAdmin: boolean;
+}
+
+const nowSec = (): number => Math.floor(Date.now() / 1000);
+
+/** A short random group id for a freshly-created group. */
+export function newGroupId(): string {
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function metaTags(meta: GroupMeta): string[][] {
+  const tags: string[][] = [];
+  if (meta.name) tags.push(['name', meta.name]);
+  if (meta.about) tags.push(['about', meta.about]);
+  if (meta.picture) tags.push(['picture', meta.picture]);
+  tags.push([meta.closed ? 'closed' : 'open']);
+  tags.push([meta.private ? 'private' : 'public']);
+  return tags;
+}
+
+// ── management event builders ────────────────────────────────────────────────────────────────
+
+export function buildGroupCreate(groupId: string, meta: GroupMeta = {}): UnsignedEvent {
+  return {
+    kind: GroupKind.Create,
+    created_at: nowSec(),
+    tags: [['h', groupId], ...metaTags(meta)],
+    content: '',
+  };
+}
+
+export function buildGroupEditMetadata(groupId: string, meta: GroupMeta): UnsignedEvent {
+  return {
+    kind: GroupKind.EditMetadata,
+    created_at: nowSec(),
+    tags: [['h', groupId], ...metaTags(meta)],
+    content: '',
+  };
+}
+
+export function buildGroupJoinRequest(groupId: string): UnsignedEvent {
+  return {kind: GroupKind.JoinRequest, created_at: nowSec(), tags: [['h', groupId]], content: ''};
+}
+
+export function buildGroupLeaveRequest(groupId: string): UnsignedEvent {
+  return {kind: GroupKind.LeaveRequest, created_at: nowSec(), tags: [['h', groupId]], content: ''};
+}
+
+export function buildGroupAddUser(groupId: string, pubkey: string, asAdmin = false): UnsignedEvent {
+  const p = asAdmin ? ['p', pubkey, ROLE_ADMIN] : ['p', pubkey];
+  return {kind: GroupKind.AddUser, created_at: nowSec(), tags: [['h', groupId], p], content: ''};
+}
+
+export function buildGroupRemoveUser(groupId: string, pubkey: string): UnsignedEvent {
+  return {
+    kind: GroupKind.RemoveUser,
+    created_at: nowSec(),
+    tags: [['h', groupId], ['p', pubkey]],
+    content: '',
+  };
+}
+
+export function buildGroupChat(groupId: string, content: string): UnsignedEvent {
+  const trimmed = content.trim();
+  if (!trimmed) {
+    throw new Error('group message is empty');
+  }
+  return {kind: GroupKind.Chat, created_at: nowSec(), tags: [['h', groupId]], content: trimmed};
+}
+
+/** A threaded reply (kind 12) to a parent group message, carrying an `e` tag to the parent. */
+export function buildGroupReply(groupId: string, parentId: string, content: string): UnsignedEvent {
+  const trimmed = content.trim();
+  if (!trimmed) {
+    throw new Error('group reply is empty');
+  }
+  return {
+    kind: GroupKind.Reply,
+    created_at: nowSec(),
+    tags: [['h', groupId], ['e', parentId, '', 'reply']],
+    content: trimmed,
+  };
+}
+
+/** Owner-only: delete the group entirely (kind 9008). */
+export function buildGroupDelete(groupId: string): UnsignedEvent {
+  return {kind: GroupKind.Delete, created_at: nowSec(), tags: [['h', groupId]], content: ''};
+}
+
+/** Owner-only: transfer ownership to another member (9000 with the transient `owner` role). */
+export function buildGroupTransferOwner(groupId: string, pubkey: string): UnsignedEvent {
+  return {
+    kind: GroupKind.AddUser,
+    created_at: nowSec(),
+    tags: [['h', groupId], ['p', pubkey, ROLE_OWNER]],
+    content: '',
+  };
+}
+
+// ── tag helpers + parsers for relay-generated state ────────────────────────────────────────
+
+function tagValue(event: Event, name: string): string | undefined {
+  return event.tags.find(t => t[0] === name && t[1])?.[1];
+}
+
+function hasFlag(event: Event, name: string): boolean {
+  return event.tags.some(t => t[0] === name);
+}
+
+/** d-tag (group id) of a relay-generated 3900x state event. */
+export function stateGroupId(event: Event): string | undefined {
+  return tagValue(event, 'd');
+}
+
+/** The group id an h-tagged event targets (chat/management), or undefined. */
+export function eventGroupId(event: Event): string | undefined {
+  return tagValue(event, 'h');
+}
+
+/** Parse a 39000 metadata event. */
+export function parseGroupMetadata(event: Event): GroupState | null {
+  if (event.kind !== GroupKind.Metadata) return null;
+  const id = stateGroupId(event);
+  if (!id) return null;
+  return {
+    id,
+    name: tagValue(event, 'name') ?? 'group',
+    about: tagValue(event, 'about'),
+    picture: tagValue(event, 'picture'),
+    owner: tagValue(event, 'owner'),
+    closed: hasFlag(event, 'closed'),
+    private: hasFlag(event, 'private'),
+  };
+}
+
+/** Pubkeys listed in a 39001 (admins) or 39002 (members) event's `p` tags. */
+export function parseGroupPubkeys(event: Event): string[] {
+  const out: string[] = [];
+  for (const tag of event.tags) {
+    if (tag[0] === 'p' && tag[1]) out.push(tag[1]);
+  }
+  return out;
+}
+
+// ── store selectors (latest replaceable state wins) ───────────────────────────────────────
+
+function latestStateByGroup(store: EventStore, kind: number, groupId: string): Event | undefined {
+  return store
+    .query({kinds: [kind]})
+    .filter(e => stateGroupId(e) === groupId)
+    .sort((a, b) => b.created_at - a.created_at)[0];
+}
+
+export function groupState(store: EventStore, groupId: string): GroupState | null {
+  const ev = latestStateByGroup(store, GroupKind.Metadata, groupId);
+  return ev ? parseGroupMetadata(ev) : null;
+}
+
+export function groupMembers(store: EventStore, groupId: string): string[] {
+  const ev = latestStateByGroup(store, GroupKind.Members, groupId);
+  return ev ? parseGroupPubkeys(ev) : [];
+}
+
+export function groupAdmins(store: EventStore, groupId: string): string[] {
+  const ev = latestStateByGroup(store, GroupKind.Admins, groupId);
+  return ev ? parseGroupPubkeys(ev) : [];
+}
+
+/** Pending join requests for a closed group (from the relay's latest 39004). */
+export function groupPending(store: EventStore, groupId: string): string[] {
+  const ev = latestStateByGroup(store, GroupKind.Pending, groupId);
+  return ev ? parseGroupPubkeys(ev) : [];
+}
+
+export function isGroupMember(store: EventStore, groupId: string, pubkey: string): boolean {
+  return groupMembers(store, groupId).includes(pubkey);
+}
+
+export function isGroupAdmin(store: EventStore, groupId: string, pubkey: string): boolean {
+  return groupAdmins(store, groupId).includes(pubkey);
+}
+
+export function isGroupOwner(store: EventStore, groupId: string, pubkey: string): boolean {
+  return groupState(store, groupId)?.owner === pubkey;
+}
+
+/** Group chat messages (kind 9) for a group, oldest first. */
+export function groupChatMessages(store: EventStore, groupId: string): Event[] {
+  return store
+    .query({kinds: [GroupKind.Chat]})
+    .filter(e => eventGroupId(e) === groupId)
+    .sort((a, b) => a.created_at - b.created_at);
+}
+
+/** The parent message id a kind-12 reply targets (its `e` tag), or undefined. */
+export function replyParentId(event: Event): string | undefined {
+  return event.tags.find(t => t[0] === 'e' && t[1])?.[1];
+}
+
+/**
+ * Threaded replies (kind 12) for a group, grouped by the parent message id they reference.
+ * Each list is oldest-first. Lets the chat render replies nested under their parent message.
+ */
+export function groupRepliesByParent(store: EventStore, groupId: string): Map<string, Event[]> {
+  const byParent = new Map<string, Event[]>();
+  const replies = store
+    .query({kinds: [GroupKind.Reply]})
+    .filter(e => eventGroupId(e) === groupId)
+    .sort((a, b) => a.created_at - b.created_at);
+  for (const r of replies) {
+    const parent = replyParentId(r);
+    if (!parent) continue;
+    const list = byParent.get(parent) ?? [];
+    list.push(r);
+    byParent.set(parent, list);
+  }
+  return byParent;
+}
+
+/**
+ * Summaries of every group the viewer is a member of, derived from cached 39002 member lists.
+ * Drives the "my groups" list without bloating the snapshot with full member/admin sets.
+ */
+export function myGroupSummaries(store: EventStore, myPubkey: string | undefined): GroupSummary[] {
+  if (!myPubkey) return [];
+  // Latest 39002 per group id.
+  const latest = new Map<string, Event>();
+  for (const ev of store.query({kinds: [GroupKind.Members]})) {
+    const id = stateGroupId(ev);
+    if (!id) continue;
+    const prev = latest.get(id);
+    if (!prev || ev.created_at > prev.created_at) latest.set(id, ev);
+  }
+  const out: GroupSummary[] = [];
+  for (const [id, membersEvent] of latest) {
+    const members = parseGroupPubkeys(membersEvent);
+    if (!members.includes(myPubkey)) continue;
+    const meta = groupState(store, id);
+    out.push({
+      id,
+      name: meta?.name ?? 'group',
+      memberCount: members.length,
+      isAdmin: isGroupAdmin(store, id, myPubkey),
+    });
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
+ * Summaries for an explicit set of group ids the viewer has locally joined/created. Unlike
+ * {@link myGroupSummaries} (which scans cached 39002 for the viewer's pubkey), this is driven by
+ * local membership *intent* so the list is authoritative for the viewer: leaving removes a group
+ * immediately even when the relay won't drop the viewer (e.g. an OWNER, whom NIP-29 forbids from
+ * leaving). State (name/members/admin) is still read from cache; a group whose state hasn't
+ * arrived yet shows a placeholder until its 39000/39002 stream in.
+ */
+export function groupSummariesForIds(
+  store: EventStore,
+  ids: Iterable<string>,
+  myPubkey: string | undefined,
+): GroupSummary[] {
+  const out: GroupSummary[] = [];
+  for (const id of ids) {
+    const meta = groupState(store, id);
+    out.push({
+      id,
+      name: meta?.name ?? 'group',
+      memberCount: groupMembers(store, id).length,
+      isAdmin: !!myPubkey && isGroupAdmin(store, id, myPubkey),
+    });
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+// ── NIP-11 capability gate ────────────────────────────────────────────────────────────────
+
+/** Extract supported_nips from a parsed NIP-11 relay information document. */
+export function parseSupportedNips(doc: unknown): number[] {
+  if (!doc || typeof doc !== 'object') return [];
+  const nips = (doc as {supported_nips?: unknown}).supported_nips;
+  if (!Array.isArray(nips)) return [];
+  return nips.filter((n): n is number => typeof n === 'number');
+}
+
+/** Whether a NIP-11 document advertises NIP-29. */
+export function supportsNip29(doc: unknown): boolean {
+  return parseSupportedNips(doc).includes(29);
+}
+
+/**
+ * Fetch the relay's NIP-11 document via an injected getter and report NIP-29 support. The getter
+ * is injected because reaching the onion relay requires an HTTP-over-Tor transport supplied by
+ * the host; returns false (capability absent) on any error.
+ */
+export async function fetchRelaySupportsNip29(
+  getNip11: () => Promise<unknown>,
+): Promise<boolean> {
+  try {
+    return supportsNip29(await getNip11());
+  } catch {
+    return false;
+  }
+}

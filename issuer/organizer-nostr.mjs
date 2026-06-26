@@ -1,0 +1,99 @@
+/**
+ * Organizer Nostr identity + moderation-config publishing (PLAN.md §3.4).
+ *
+ * The organizer holds ONE Nostr key — the moderation root of trust. It signs two NIP-78
+ * app-data events (kind 30078), which the relay and every client honor only from this key:
+ *   - d="stiq:moderators" → current moderator roster (`p` tags)  → grant/withdraw moderators
+ *   - d="stiq:limits"     → rate-limit policy (JSON content)     → spam / storage caps
+ *
+ * The secret key is generated once and persisted locally (organizer_nostr.json, gitignored),
+ * exactly like the issuer RSA private key. Publishing is best-effort over RELAY_WS; the signed
+ * event is always returned so the organizer can publish it by any Tor-capable path if the
+ * dashboard host can't reach the onion directly (e.g. set RELAY_WS=ws://127.0.0.1:3334 when
+ * co-located with the relay, or tunnel over SSH).
+ */
+import {readFileSync, writeFileSync, existsSync} from 'fs';
+import {fileURLToPath, pathToFileURL} from 'url';
+import {dirname, join} from 'path';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const NOSTR_PATH = join(__dirname, 'organizer_nostr.json');
+const NT_PATH = join(__dirname, '../client/node_modules/nostr-tools/lib/esm/index.js');
+
+const nt = await import(pathToFileURL(NT_PATH).href);
+const {finalizeEvent, getPublicKey, generateSecretKey, nip19, Relay, useWebSocketImplementation} = nt;
+
+// nostr-tools needs a WebSocket implementation in Node. Use the bundled `ws`.
+try {
+  const ws = await import(pathToFileURL(join(__dirname, '../client/node_modules/ws/index.js')).href);
+  useWebSocketImplementation(ws.default ?? ws.WebSocket ?? ws);
+} catch {
+  // Node 21+ has a global WebSocket; nostr-tools will use it.
+}
+
+function hexToBytes(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+function bytesToHex(bytes) {
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** Load the organizer keypair, generating + persisting it on first use. */
+export function organizerIdentity() {
+  if (existsSync(NOSTR_PATH)) {
+    const saved = JSON.parse(readFileSync(NOSTR_PATH, 'utf8'));
+    const sk = hexToBytes(saved.skHex);
+    return {sk, pkHex: saved.pkHex, npub: saved.npub};
+  }
+  const sk = generateSecretKey();
+  const pkHex = getPublicKey(sk);
+  const npub = nip19.npubEncode(pkHex);
+  writeFileSync(NOSTR_PATH, JSON.stringify({skHex: bytesToHex(sk), pkHex, npub}, null, 2) + '\n');
+  return {sk, pkHex, npub};
+}
+
+/** Sign a kind-30078 organizer-config event with the given `d` tag, extra tags, and content. */
+export function signConfig(d, tags, content) {
+  const {sk} = organizerIdentity();
+  return finalizeEvent(
+    {kind: 30078, created_at: Math.floor(Date.now() / 1000), tags: [['d', d], ...tags], content},
+    sk,
+  );
+}
+
+/** Sign the moderator roster from a list of npubs (skips malformed entries). */
+export function signRoster(npubs) {
+  const tags = [];
+  for (const npub of npubs) {
+    try {
+      const decoded = nip19.decode(npub);
+      if (decoded.type === 'npub') tags.push(['p', decoded.data]);
+    } catch {
+      // skip malformed npub
+    }
+  }
+  return signConfig('stiq:moderators', tags, '');
+}
+
+/** Sign the rate-limit policy from a plain limits object. */
+export function signLimits(limits) {
+  return signConfig('stiq:limits', [], JSON.stringify(limits));
+}
+
+/**
+ * Best-effort publish a signed event to the relay. Returns {ok, message, event}. Never throws —
+ * the caller can fall back to manual publishing of the returned event.
+ */
+export async function publish(event, relayWs) {
+  if (!relayWs) return {ok: false, message: 'no relay URL configured', event};
+  try {
+    const relay = await Relay.connect(relayWs);
+    await relay.publish(event);
+    relay.close();
+    return {ok: true, message: `published to ${relayWs}`, event};
+  } catch (e) {
+    return {ok: false, message: `publish failed: ${e?.message ?? e}`, event};
+  }
+}

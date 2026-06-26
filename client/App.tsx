@@ -12,7 +12,7 @@
  * the app resolves to onboarding — driven by real logic (see AppRuntime tests).
  */
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {AppState, Linking, NativeModules, PermissionsAndroid, Platform} from 'react-native';
+import {Alert, AppState, Linking, NativeModules, PermissionsAndroid, Platform} from 'react-native';
 
 // Ask Tor for fresh circuits. Onion rendezvous circuits are per-circuit flaky on a throttling
 // network, so the relay-retry path rotates the circuit instead of reusing the dead one.
@@ -33,9 +33,9 @@ import {createEncryptedEventStore} from './src/nostr/sqliteFactory';
 import {createSecureStorage} from './src/keys';
 import type {SecureStorage} from './src/keys/keystore';
 import {RelayClient} from './src/nostr/RelayClient';
-import {createFeedAndDmPlan} from './src/nostr/subscriptionPlan';
+import {createFeedAndDmPlan, buildFeedFilter, FEED_KINDS} from './src/nostr/subscriptionPlan';
 import {createTorRelaySocket} from './src/nostr/torSocket';
-import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY} from './src/config';
+import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, RELAY_SUPPORTS_NIP29} from './src/config';
 import {DEFAULT_TAG_POLICY} from './src/feed/tagPolicy';
 import {runCredentialExchange, type ExchangeResult} from './src/onboarding/exchange';
 import {RealBlindRsa} from './src/onboarding/realBlindRsa';
@@ -87,6 +87,7 @@ const INITIAL: AppSnapshot = {
   inbox: [],
   channels: [],
   subscribedChannelIds: [],
+  groups: [],
   currentUserPubkey: null,
   isModerator: false,
   sendStatus: new Map(),
@@ -482,6 +483,7 @@ function App(): React.JSX.Element {
       const runtime = new AppRuntime({
         secureStorage,
         store,
+        organizerNpub: ORGANIZER_NPUB || undefined,
         // Lazy publish: delegates to the relay once it's connected.
         publish: event =>
           relay
@@ -489,6 +491,15 @@ function App(): React.JSX.Element {
             : Promise.resolve({accepted: false, message: 'relay not connected'}),
         // Lazily fetch quoted posts (NIP-18/27 embeds) not yet in the cache.
         fetchEvents: ids => relay?.fetchById(ids),
+        // NIP-29: open a group-scoped subscription (chat by #h, relay state by #d) while a
+        // group view is on screen. Both filters are scoped, satisfying the relay's group query
+        // rule. Closed when the view unmounts.
+        subscribeGroup: groupId =>
+          relay?.subscribeScoped(`group:${groupId}`, [
+            {kinds: [9, 11, 12], '#h': [groupId]},
+            {kinds: [39000, 39001, 39002, 39003, 39004], '#d': [groupId]},
+          ]),
+        unsubscribeGroup: groupId => relay?.closeSub(`group:${groupId}`),
       });
       runtimeRef.current = runtime;
 
@@ -611,12 +622,28 @@ function App(): React.JSX.Element {
           // Incremental, privacy-preserving subscription: pull the feed only since the cache
           // high-water mark, and DMs scoped to this user with rotating decoy recipients (cover
           // traffic) so the relay can't isolate which npub is checking its inbox.
+          // NIP-77 (feature-flagged): reconcile the feed against the relay and fetch only the
+          // missing-id delta instead of re-streaming overlapping history. The plan omits the
+          // feed sub (negentropy owns it) and any reconciliation error falls back to the legacy
+          // incremental feed REQ — so flag OFF is byte-identical to the previous behaviour.
           relay = new RelayClient(socket, store, {
             plan: createFeedAndDmPlan({
               store,
               getMyPubkey: () => runtime.getPubkey(),
               getOrganizerPubkey: () => runtime.getOrganizerPubkey(),
+              omitFeed: NEGENTROPY_SYNC,
             }),
+            negentropy: NEGENTROPY_SYNC
+              ? {
+                  subId: 'feed',
+                  filter: {kinds: FEED_KINDS},
+                  getItems: () =>
+                    store
+                      .query({kinds: FEED_KINDS})
+                      .map(e => ({id: e.id, timestamp: e.created_at})),
+                  fallbackFilter: () => buildFeedFilter(store),
+                }
+              : undefined,
           });
           // A live onion circuit is proven by EITHER a delivered EVENT or an EOSE. EOSE means the
           // relay accepted our subscription and finished its (possibly EMPTY) backlog — which is a
@@ -771,6 +798,9 @@ function App(): React.JSX.Element {
         (await runtimeRef.current?.submitPin(pin)) ?? 'rejected'
       }
       onSubmit={(content, tags, title, label) => {
+        // Long-form articles (title set) are not rate-limited; plain notes are.
+        const notice = title ? null : runtimeRef.current?.checkLimit('posts');
+        if (notice) { Alert.alert('Limit reached', notice); return; }
         void runtimeRef.current?.post(content, tags, title, label);
       }}
       onSendDm={(peer, text) => {
@@ -789,6 +819,8 @@ function App(): React.JSX.Element {
         void runtimeRef.current?.createChannel(meta);
       }}
       onPostToChannel={(channelId, content) => {
+        const notice = runtimeRef.current?.checkLimit('channel');
+        if (notice) { Alert.alert('Limit reached', notice); return; }
         void runtimeRef.current?.postToChannel(channelId, content);
       }}
       subscribedChannelIds={snapshot.subscribedChannelIds}
@@ -802,6 +834,30 @@ function App(): React.JSX.Element {
       onGetChannelMessages={channelId =>
         runtimeRef.current?.getChannelMessages(channelId) ?? []
       }
+      groups={snapshot.groups}
+      relaySupportsNip29={RELAY_SUPPORTS_NIP29}
+      onCreateGroup={(meta, closed, isPrivate) => {
+        void runtimeRef.current?.createGroup({name: meta.name, about: meta.about, closed, private: isPrivate});
+      }}
+      onJoinGroup={groupId => { void runtimeRef.current?.joinGroup(groupId); }}
+      onLeaveGroup={groupId => { void runtimeRef.current?.leaveGroup(groupId); }}
+      onKickGroupMember={(groupId, pubkey) => { void runtimeRef.current?.kickGroupMember(groupId, pubkey); }}
+      onAddGroupMember={(groupId, pubkey, asAdmin) => { void runtimeRef.current?.addGroupMember(groupId, pubkey, asAdmin); }}
+      onEditGroup={(groupId, meta) => { void runtimeRef.current?.editGroup(groupId, meta); }}
+      onApproveJoin={(groupId, pubkey) => { void runtimeRef.current?.approveJoin(groupId, pubkey); }}
+      onDenyJoin={(groupId, pubkey) => { void runtimeRef.current?.denyJoin(groupId, pubkey); }}
+      onDeleteGroup={groupId => { void runtimeRef.current?.deleteGroup(groupId); }}
+      onTransferGroupOwner={(groupId, pubkey) => { void runtimeRef.current?.transferGroupOwner(groupId, pubkey); }}
+      onPostToGroup={(groupId, content) => { void runtimeRef.current?.postToGroup(groupId, content); }}
+      onReplyToGroup={(groupId, parentId, content) => { void runtimeRef.current?.replyToGroupMessage(groupId, parentId, content); }}
+      onGetGroupState={groupId => runtimeRef.current?.getGroupState(groupId) ?? null}
+      onGetGroupMembers={groupId => runtimeRef.current?.getGroupMembers(groupId) ?? []}
+      onGetGroupAdmins={groupId => runtimeRef.current?.getGroupAdmins(groupId) ?? []}
+      onGetGroupPending={groupId => runtimeRef.current?.getGroupPending(groupId) ?? []}
+      onGetGroupMessages={groupId => runtimeRef.current?.getGroupMessages(groupId) ?? []}
+      onGetGroupReplies={groupId => runtimeRef.current?.getGroupReplies(groupId) ?? new Map()}
+      onOpenGroup={groupId => runtimeRef.current?.openGroup(groupId)}
+      onCloseGroup={groupId => runtimeRef.current?.closeGroup(groupId)}
       onRetry={eventId => {
         void runtimeRef.current?.retry(eventId);
       }}
@@ -809,6 +865,8 @@ function App(): React.JSX.Element {
         void runtimeRef.current?.cancelSend(eventId);
       }}
       onComment={(content, rootId, rootPubkey, rootKind, parentId, parentPubkey, parentKind) => {
+        const notice = runtimeRef.current?.checkLimit('comments');
+        if (notice) { Alert.alert('Limit reached', notice); return; }
         void runtimeRef.current?.comment(
           content,
           {id: rootId, pubkey: rootPubkey, kind: rootKind},
@@ -830,12 +888,19 @@ function App(): React.JSX.Element {
       onGetEvent={id => runtimeRef.current?.getEvent(id) ?? null}
       onGetChannelThread={messageId => runtimeRef.current?.getChannelThread(messageId) ?? []}
       onPostChannelComment={(messageId, messagePubkey, messageKind, content) => {
+        const notice = runtimeRef.current?.checkLimit('comments');
+        if (notice) { Alert.alert('Limit reached', notice); return; }
         void runtimeRef.current?.postChannelComment(messageId, messagePubkey, messageKind, content);
       }}
       onGetPinnedHistory={(postId, postAuthor) =>
         runtimeRef.current?.getPinnedHistory(postId, postAuthor) ?? {latest: null, history: []}
       }
       onGetGuide={() => runtimeRef.current?.getGuide() ?? null}
+      onGetModLog={() => runtimeRef.current?.getModLog() ?? []}
+      onModeratePost={(postId, authorPubkey, action) => {
+        if (action === 'hideUser') void runtimeRef.current?.moderatorHideUser(authorPubkey);
+        else void runtimeRef.current?.moderatorHide(postId, authorPubkey);
+      }}
       draftStore={draftStoreRef.current}
       onSetDisplayName={name => { void runtimeRef.current?.setMyDisplayName(name); }}
       tagPolicy={snapshot.tagPolicy}

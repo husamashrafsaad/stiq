@@ -24,12 +24,16 @@ export interface FeedListProps {
   onLookupEvent?: (id: string) => import('../../ui/NostrLinkPreview').NostrEventSummary | null;
   /** Open a quoted post when its embed is tapped. */
   onOpenNostrPost?: (id: string) => void;
+  /** Whether the viewer is a moderator (gates the per-post Hide / Hide-user menu actions). */
+  isModerator?: boolean;
+  /** Moderator action on a feed post. */
+  onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
   /** Scrolls with the feed at the top (compose bar + filters). */
   header?: React.ReactElement | null;
 }
 
 export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function FeedList(
-  {items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onVotePoll, onLookupEvent, onOpenNostrPost, header},
+  {items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, header},
   ref,
 ): React.JSX.Element {
   return (
@@ -58,6 +62,14 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
           onVotePoll={onVotePoll ? optionIds => onVotePoll(item.id, optionIds) : undefined}
           onLookupEvent={onLookupEvent}
           onOpenNostrPost={onOpenNostrPost}
+          moderator={
+            isModerator
+              ? {
+                  onHide: () => onModeratePost?.(item.id, item.authorPubkey, 'hide'),
+                  onHideUser: () => onModeratePost?.(item.id, item.authorPubkey, 'hideUser'),
+                }
+              : undefined
+          }
         />
       )}
     />
