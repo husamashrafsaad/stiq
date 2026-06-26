@@ -98,7 +98,14 @@ func New(cfg config.Config) (*khatru.Relay, func(), error) {
 		memStore = membership.NewMemStore()
 	}
 
-	m := policy.NewMembership(issuers, memStore, cfg.AllowedKinds, cfg.PoWDifficulty)
+	m := policy.NewMembership(issuers, memStore, cfg.AllowedKinds, cfg.PoWDifficulty, cfg.EnrollPoW)
+	if len(cfg.OrganizerPubkeys) > 0 {
+		m.WithOrganizerPubkeys(cfg.OrganizerPubkeys)
+	}
+	if len(cfg.AllowedTags) > 0 || cfg.AllowMemberTags != nil {
+		allowMember := cfg.AllowMemberTags == nil || *cfg.AllowMemberTags
+		m.WithTagPolicy(cfg.AllowedTags, allowMember)
+	}
 	// Order matters: verify the signature first (so a binding event's npub is authentic),
 	// then enforce membership.
 	relay.RejectEvent = append(relay.RejectEvent,

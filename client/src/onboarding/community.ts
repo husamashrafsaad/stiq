@@ -5,14 +5,31 @@
  *   stiq:community:1;<relay-onion-ws-url>;<issuer-rsa-public-key-base64-DER>
  */
 import {isOnionWsUrl} from '../util/onion';
+import type {TagPolicy} from '../feed/tagPolicy';
 
 export const COMMUNITY_PREFIX = 'stiq:community:';
 export const COMMUNITY_VERSION = '1';
 
 export interface Community {
   relayUrl: string;
-  /** Issuer RSA public key, base64 DER (SPKI). Opaque here; imported by the blind-RSA lib. */
+  /**
+   * Issuer RSA public key, base64 DER (SPKI), of the *single organizer who issued the
+   * invite*. Opaque here; imported by the blind-RSA lib. A community may trust multiple
+   * organizers, but a given member blinds their token against exactly one — the relay holds
+   * the full trusted issuer set (relay `IssuerPublicKeys`), so the client never needs a list.
+   */
   issuerPublicKey: string;
+  /** Human-readable community name, shown so a new member recognizes the community. */
+  name?: string;
+  /** Human-readable organizer label, shown so a new member recognizes the organizer. */
+  organizerLabel?: string;
+  /**
+   * The organizer's Nostr public key (hex), used to address the credential-exchange mailbox
+   * (Part B). Absent for legacy `stiq:community:1;…` bootstraps that predate the mailbox.
+   */
+  organizerPubkey?: string;
+  /** Tag policy set by the organizer (embedded in the join code; updated live via kind-30078). */
+  tagPolicy?: TagPolicy;
 }
 
 export type CommunityResult =

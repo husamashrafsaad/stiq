@@ -18,7 +18,8 @@ export const KIND_MEMBERSHIP_BINDING = 9011;
 export const TOKEN_BYTES = 32;
 
 const REQ_PREFIX = 'stiq:cred-req:1;';
-const RESP_PREFIX = 'stiq:cred-resp:1;';
+/** Wire prefix for the issuer's blind-signature response (manual QR and mailbox payloads). */
+export const RESP_PREFIX = 'stiq:cred-resp:1;';
 
 /**
  * Quantize to the nearest 6-hour block then randomly subtract 0 or 1 block.
@@ -44,6 +45,8 @@ export interface Session {
   npub: string;
   relayUrl: string;
   issuerPublicKey: string;
+  /** Full community descriptor (relay + organizer identity), persisted in the community store. */
+  community: Community;
   credential: Credential;
   /** Kind-9011 event to publish on first connect to bind this npub. */
   bindingEvent: Event;
@@ -75,13 +78,15 @@ export class Enrollment {
     community: Community,
     blindRsa: BlindRsaClient,
     inviteCode: string,
-  ): Promise<{enrollment: Enrollment; requestQr: string}> {
+  ): Promise<{enrollment: Enrollment; requestQr: string; blinded: Uint8Array}> {
     const secretKey = generateSecretKey();
     const pubkey = getPublicKey(secretKey);
     const token = randomBytes(TOKEN_BYTES);
     const {prepared, blinded, state} = await blindRsa.blind(community.issuerPublicKey, token);
     const enrollment = new Enrollment(community, blindRsa, secretKey, pubkey, prepared, state);
-    return {enrollment, requestQr: REQ_PREFIX + inviteCode + ';' + bytesToBase64(blinded)};
+    // `requestQr` is the manual-exchange payload (member shows it to the organizer); `blinded`
+    // is the raw blinded token the automated mailbox exchange (exchange.ts) sends over Tor.
+    return {enrollment, requestQr: REQ_PREFIX + inviteCode + ';' + bytesToBase64(blinded), blinded};
   }
 
   /** Finish with the organizer's response QR: unblind, then build the binding event. */
@@ -121,6 +126,7 @@ export class Enrollment {
         npub: nip19.npubEncode(this.pubkey),
         relayUrl: this.community.relayUrl,
         issuerPublicKey: this.community.issuerPublicKey,
+        community: this.community,
         credential,
         bindingEvent,
       },

@@ -10,6 +10,16 @@ export {
   type CommunityResult,
 } from './community';
 export {
+  encodeJoinCode,
+  parseJoinCode,
+  isInviteCode,
+  INVITE_RE,
+  JOIN_PREFIX,
+  JOIN_VERSION,
+  type JoinCode,
+  type JoinResult,
+} from './join';
+export {
   type BlindRsaClient,
   type BlindResult,
   MockBlindRsa,
@@ -23,4 +33,11 @@ export {
   type Session,
   type CompleteResult,
 } from './enrollment';
+export {
+  runCredentialExchange,
+  KIND_ENROLL_REQUEST,
+  KIND_ENROLL_RESPONSE,
+  type ExchangeResult,
+  type ExchangeOptions,
+} from './exchange';
 export {SessionManager} from './session';

@@ -45,6 +45,14 @@ import {nip19} from 'nostr-tools';
 import {MODERATOR_NPUBS, moderatorPubkeySet, isModerator} from '../moderation/moderators';
 import {SessionManager} from '../onboarding/session';
 import type {Session} from '../onboarding/enrollment';
+import {CommunityStore, toEnrolledCommunity, type EnrolledCommunity} from '../communities/communityStore';
+import {
+  KIND_TAG_POLICY,
+  TAG_POLICY_D_TAG,
+  DEFAULT_TAG_POLICY,
+  parseTagPolicyEvent,
+  type TagPolicy,
+} from '../feed/tagPolicy';
 import {buildThread, partitionThread, type CommentNode} from '../feed/thread';
 import {buildRemoveReport} from '../moderation/report';
 import {
@@ -96,6 +104,8 @@ export interface AppSnapshot {
   isModerator: boolean;
   /** Per-event delivery status for optimistic writes (sending/failed indicators). */
   sendStatus: ReadonlyMap<string, SendStatus>;
+  /** Active community's tag policy (organizer-defined). */
+  tagPolicy: TagPolicy;
 }
 
 export class AppRuntime {
@@ -103,6 +113,8 @@ export class AppRuntime {
   private readonly pins: PinVault | null;
   private readonly autolock: AutoLock;
   private readonly lockController: LockController | null;
+  /** Persisted set of joined communities + which one is active (the active relay source). */
+  private readonly communities: CommunityStore | null;
   private readonly sessions = new SessionManager();
   private readonly listeners = new Set<(snapshot: AppSnapshot) => void>();
   private readonly outbox: Outbox;
@@ -114,6 +126,9 @@ export class AppRuntime {
   private readonly confirmTimers = new Set<ReturnType<typeof setTimeout>>();
   private enrolled = false;
   private pinEnabled = true;
+  private tagPolicy: TagPolicy = DEFAULT_TAG_POLICY;
+  /** Organizer Nostr pubkey for the active community — used to validate kind-30078 updates. */
+  private activeOrganizerPubkey: string | undefined;
   private inbox: Conversation[] = [];
   /**
    * Messages WE sent, keyed by recipient pubkey. A sent DM is gift-wrapped to the recipient,
@@ -134,7 +149,9 @@ export class AppRuntime {
     if (deps.secureStorage) {
       this.identity = new Identity(deps.secureStorage);
       this.pins = new PinVault(deps.secureStorage, deps.hash);
+      this.communities = new CommunityStore(deps.secureStorage);
       const duressStorage = deps.secureStorage;
+      const communities = this.communities;
       this.lockController = new LockController(this.pins, this.autolock, () =>
         performDuressWipe({
           identity: this.identity!,
@@ -144,11 +161,14 @@ export class AppRuntime {
           // forensically recovered (no-op on builds without the native store).
           cacheFile: {wipe: () => wipeEncryptedCache(duressStorage)},
           session: this.sessions,
+          // Wipe the joined-community list too, so duress leaves a true fresh-install state.
+          extra: () => communities.clear(),
         }),
       );
     } else {
       this.identity = null;
       this.pins = null;
+      this.communities = null;
       this.lockController = null;
     }
   }
@@ -158,6 +178,7 @@ export class AppRuntime {
     this.enrolled = this.identity ? await this.identity.isEnrolled() : false;
     this.pinEnabled = await loadPinEnabled();
     await this.loadPubkey();
+    await this.loadActiveCommunityPolicy();
     await this.outbox.load();
     await this.displayNames.load();
     await this.loadSentMessages();
@@ -220,6 +241,21 @@ export class AppRuntime {
    */
   getPubkey(): string | undefined {
     return this.enrolled ? this.myPubkey : undefined;
+  }
+
+  /** Organizer Nostr pubkey for the active community (synchronous, for subscription plan). */
+  getOrganizerPubkey(): string | undefined {
+    return this.activeOrganizerPubkey;
+  }
+
+  /** Load tag policy + organizer pubkey from the active EnrolledCommunity. */
+  private async loadActiveCommunityPolicy(): Promise<void> {
+    if (!this.communities) return;
+    const active = await this.communities.active();
+    if (active?.tagPolicy) {
+      this.tagPolicy = active.tagPolicy;
+    }
+    this.activeOrganizerPubkey = active?.organizerPubkey;
   }
 
   /**
@@ -342,6 +378,7 @@ export class AppRuntime {
           ? isModerator(this.myPubkey, moderators)
           : false,
       sendStatus: this.outbox.statuses(),
+      tagPolicy: this.tagPolicy,
     };
   }
 
@@ -652,6 +689,27 @@ export class AppRuntime {
     return () => this.listeners.delete(listener);
   }
 
+  /** The active community's relay ws URL, or `fallback` when nothing is enrolled yet. */
+  async activeRelayUrl(fallback: string): Promise<string> {
+    return this.communities ? this.communities.activeRelayUrl(fallback) : fallback;
+  }
+
+  /** All enrolled communities + which one is active — for the Settings community switcher. */
+  async getCommunities(): Promise<{list: EnrolledCommunity[]; activeId: string | null}> {
+    if (!this.communities) return {list: [], activeId: null};
+    const [list, activeId] = await Promise.all([
+      this.communities.list(),
+      this.communities.activeId(),
+    ]);
+    return {list, activeId};
+  }
+
+  /** Switch the active community (persists; caller is responsible for relay reconnect). */
+  async switchCommunity(id: string): Promise<void> {
+    await this.communities?.setActive(id);
+    this.emit();
+  }
+
   /** Finish onboarding: publish the binding event, store key + credential, set PINs. */
   async completeEnrollment(
     session: Session,
@@ -665,6 +723,9 @@ export class AppRuntime {
     // between here and publish can be retried automatically on reconnect.
     await storePendingBind(this.deps.secureStorage, session.bindingEvent);
     await this.identity.enroll(session.secretKey, session.relayUrl, session.credential);
+    // Record the community (relay + organizer identity) and make it active, so the app talks
+    // to this community's relay rather than the build-time default.
+    await this.communities?.upsert(toEnrolledCommunity(session.community));
     await this.pins.setPins(standardPin, duressPin);
 
     // Mark enrolled now — credentials are persisted. Even if publish fails below,
@@ -751,6 +812,25 @@ export class AppRuntime {
    */
   handleIncomingEvent(event: Event): void {
     this.notifyStoreChanged();
+
+    // Live tag policy update: kind-30078 with d=stiq-tag-policy from the active organizer.
+    if (
+      event.kind === KIND_TAG_POLICY &&
+      this.activeOrganizerPubkey &&
+      event.pubkey === this.activeOrganizerPubkey &&
+      event.tags.some(t => t[0] === 'd' && t[1] === TAG_POLICY_D_TAG)
+    ) {
+      const policy = parseTagPolicyEvent(event.content);
+      if (policy) {
+        this.tagPolicy = policy;
+        // Persist to active community so it survives a restart.
+        void this.communities?.active().then(active => {
+          if (active) void this.communities?.upsert({...active, tagPolicy: policy});
+        });
+        this.emit();
+      }
+      return;
+    }
 
     if (event.kind === Kind.GiftWrap) {
       // Decrypt and merge the new gift wrap, then notify the user.

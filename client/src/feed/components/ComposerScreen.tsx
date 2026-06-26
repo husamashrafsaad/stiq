@@ -24,6 +24,7 @@ import type {DraftStoreApi, Draft} from '../drafts';
 import {newDraftId} from '../drafts';
 import {normalizeTag} from '../tags';
 import {availableLabels, LABEL_META, type PostLabel} from '../labels';
+import {DEFAULT_TAG_POLICY, type TagPolicy} from '../tagPolicy';
 import {FormatToolbar} from './FormatToolbar';
 import {PostBody} from './PostBody';
 import {newOptionId} from '../polls';
@@ -37,6 +38,8 @@ export interface ComposerScreenProps {
   draftStore?: DraftStoreApi;
   /** Pre-fill from a saved draft. */
   initialDraft?: Draft;
+  /** Organizer-defined tag policy. Controls which tags are shown and whether free input is allowed. */
+  tagPolicy?: TagPolicy;
 }
 
 const AUTOSAVE_DEBOUNCE_MS = 800;
@@ -48,6 +51,7 @@ export function ComposerScreen({
   onCreatePoll,
   draftStore,
   initialDraft,
+  tagPolicy = DEFAULT_TAG_POLICY,
 }: ComposerScreenProps): React.JSX.Element {
   const [title, setTitle] = useState(initialDraft?.title ?? '');
   const [content, setContent] = useState(initialDraft?.content ?? '');
@@ -390,24 +394,54 @@ export function ComposerScreen({
 
           {/* Tags */}
           <View style={s.tagSection}>
-            <View style={s.tagInputRow}>
-              <TextInput
-                style={s.tagInput}
-                placeholder="Add a tag…"
-                placeholderTextColor={colors.textMuted}
-                value={tagDraft}
-                onChangeText={setTagDraft}
-                onSubmitEditing={addTag}
-                autoCapitalize="none"
-                returnKeyType="done"
-              />
-              <Pressable style={s.tagAddBtn} onPress={addTag}>
-                <Text style={s.tagAddBtnText}>+</Text>
-              </Pressable>
-            </View>
-            {tags.length > 0 && (
+            {/* Community-vetted tag chips (tap to toggle) */}
+            {tagPolicy.communityTags.length > 0 && (
               <View style={s.tagRow}>
-                {tags.map(tag => (
+                {tagPolicy.communityTags.map(tag => {
+                  const active = tags.includes(tag);
+                  return (
+                    <Pressable
+                      key={tag}
+                      style={[s.tagChip, active ? s.tagChipActive : s.tagChipCommunity]}
+                      onPress={() => {
+                        if (active) {
+                          removeTag(tag);
+                        } else {
+                          const next = [...tags, tag];
+                          setTags(next);
+                          scheduleSave(title, content, next);
+                        }
+                      }}>
+                      <Text style={[s.tagChipText, active && s.tagChipActiveText]}>
+                        {active ? '✓ ' : ''}#{tag}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            )}
+            {/* Free-text input — shown only when member tags are allowed */}
+            {tagPolicy.allowMemberTags && (
+              <View style={s.tagInputRow}>
+                <TextInput
+                  style={s.tagInput}
+                  placeholder="Add a tag…"
+                  placeholderTextColor={colors.textMuted}
+                  value={tagDraft}
+                  onChangeText={setTagDraft}
+                  onSubmitEditing={addTag}
+                  autoCapitalize="none"
+                  returnKeyType="done"
+                />
+                <Pressable style={s.tagAddBtn} onPress={addTag}>
+                  <Text style={s.tagAddBtnText}>+</Text>
+                </Pressable>
+              </View>
+            )}
+            {/* Member-added tags (free-text, shown below community chips) */}
+            {tags.filter(t => !tagPolicy.communityTags.includes(t)).length > 0 && (
+              <View style={s.tagRow}>
+                {tags.filter(t => !tagPolicy.communityTags.includes(t)).map(tag => (
                   <Pressable key={tag} style={s.tagChip} onPress={() => removeTag(tag)}>
                     <Text style={s.tagChipText}>#{tag} ×</Text>
                   </Pressable>
@@ -616,6 +650,21 @@ const s = StyleSheet.create({
   },
   tagAddBtnText: {fontSize: typeScale.heading, color: colors.textSecondary},
   tagRow: {flexDirection: 'row', flexWrap: 'wrap', marginTop: space.sm, gap: 6},
+  tagChipCommunity: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.pill,
+    paddingHorizontal: space.sm,
+    paddingVertical: 4,
+    borderWidth: 1,
+    borderColor: colors.accent,
+  },
+  tagChipActive: {
+    backgroundColor: colors.accent,
+    borderRadius: radius.pill,
+    paddingHorizontal: space.sm,
+    paddingVertical: 4,
+  },
+  tagChipActiveText: {color: colors.onAccent},
   tagChip: {
     backgroundColor: colors.tagBg,
     borderRadius: radius.pill,

@@ -21,6 +21,7 @@ import type {EventStore} from './store';
 import type {Subscription, SubscriptionPlan} from './RelayClient';
 import {Kind} from './events';
 import {pickRandom} from '../tor/bridges';
+import {KIND_TAG_POLICY} from '../feed/tagPolicy';
 
 /** Feed kinds pulled incrementally on the main subscription (DMs handled separately). */
 export const FEED_KINDS = [Kind.Post, Kind.Reaction, Kind.Comment, Kind.Report];
@@ -40,6 +41,8 @@ export interface FeedAndDmPlanOptions {
   store: EventStore;
   /** The user's hex pubkey, or undefined when locked / not enrolled (then no DM sub). */
   getMyPubkey: () => string | undefined;
+  /** Organizer Nostr pubkey; when set, subscribes to kind-30078 for live tag policy updates. */
+  getOrganizerPubkey?: () => string | undefined;
   /** Cold-sync bound applied to the feed when the cache is empty. */
   feedLimit?: number;
   /** Seconds subtracted from the high-water mark to absorb relay lag / clock skew. */
@@ -126,6 +129,15 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
       }
       // else: too few members to hide among — leave #p unset (privacy-preserving firehose).
       subs.push({subId: 'dm', filter: dmFilter});
+    }
+
+    // 3. Tag policy: one-shot fetch of the organizer's latest kind-30078 for live updates.
+    const organizerPubkey = opts.getOrganizerPubkey?.();
+    if (organizerPubkey) {
+      subs.push({
+        subId: 'tagpolicy',
+        filter: {kinds: [KIND_TAG_POLICY], authors: [organizerPubkey], limit: 1},
+      });
     }
 
     return subs;

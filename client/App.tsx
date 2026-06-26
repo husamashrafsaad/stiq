@@ -35,7 +35,11 @@ import type {SecureStorage} from './src/keys/keystore';
 import {RelayClient} from './src/nostr/RelayClient';
 import {createFeedAndDmPlan} from './src/nostr/subscriptionPlan';
 import {createTorRelaySocket} from './src/nostr/torSocket';
-import {RELAY_ONION_WS} from './src/config';
+import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY} from './src/config';
+import {DEFAULT_TAG_POLICY} from './src/feed/tagPolicy';
+import {runCredentialExchange, type ExchangeResult} from './src/onboarding/exchange';
+import {RealBlindRsa} from './src/onboarding/realBlindRsa';
+import type {Community} from './src/onboarding/community';
 import {fetchFreshBridges} from './src/tor/bridgeFetch';
 import {
   BRIDGE_LADDER,
@@ -86,13 +90,19 @@ const INITIAL: AppSnapshot = {
   currentUserPubkey: null,
   isModerator: false,
   sendStatus: new Map(),
+  tagPolicy: DEFAULT_TAG_POLICY,
 };
 
 function App(): React.JSX.Element {
   const [connection, setConnection] = useState<ConnectionState>('disconnected');
   const [snapshot, setSnapshot] = useState<AppSnapshot>(INITIAL);
   const [incomingResponseCode, setIncomingResponseCode] = useState<string | null>(null);
+  const [incomingJoinCode, setIncomingJoinCode] = useState<string | null>(null);
   const runtimeRef = useRef<AppRuntime | null>(null);
+  /** Set during setup() once the Tor manager exists — runs the automated enroll exchange. */
+  const exchangeFnRef = useRef<
+    ((community: Community, inviteCode: string) => Promise<ExchangeResult>) | null
+  >(null);
   // Lazy draft store: delegates to the runtime's DraftStore once it exists. Stable identity so
   // the composer's autosave effect doesn't churn.
   const draftStoreRef = useRef<DraftStoreApi>({
@@ -102,6 +112,8 @@ function App(): React.JSX.Element {
   });
   // Bridges fetched at runtime from the moat API; empty = use bundled bridges.
   const freshBridgesRef = useRef<string[]>([]);
+  // Set during setup() — closes the current relay socket so startRelay() reconnects to the new URL.
+  const forceRelayReconnectRef = useRef<((newUrl: string) => void) | null>(null);
 
   // Deep-link handler: organizer sends stiq://cred-resp?data=<b64> as a QR code.
   // Scanning it with the phone camera launches the app and fires this handler.
@@ -112,6 +124,12 @@ function App(): React.JSX.Element {
         const data = parsed.searchParams.get('data');
         if (data) {
           setIncomingResponseCode('stiq:cred-resp:1;' + data);
+        }
+      } else if (parsed.hostname === 'join') {
+        // Scanned join-code QR: carries the full stiq:join:1:… code in the `c` param.
+        const code = parsed.searchParams.get('c');
+        if (code) {
+          setIncomingJoinCode(code);
         }
       }
     } catch {
@@ -474,6 +492,41 @@ function App(): React.JSX.Element {
       });
       runtimeRef.current = runtime;
 
+      // Which relay this device talks to: the active community's relay (set at enrollment),
+      // falling back to the build-time default before the user has joined anything.
+      // `let` (not const) so the community switcher can update it mid-session.
+      let activeRelayUrl = await runtime.activeRelayUrl(RELAY_ONION_WS);
+      // Track the current relay socket so the community switcher can close it (→ reconnect).
+      let activeSocket: ReturnType<typeof createTorRelaySocket> | null = null;
+
+      // Community switcher: update the URL and close the current socket so startRelay() picks
+      // up the new relay on the 3-second retry. Reset the failure streak so we don't immediately
+      // escalate to a more-evasive transport just because we intentionally changed relays.
+      forceRelayReconnectRef.current = (newUrl: string): void => {
+        activeRelayUrl = newUrl;
+        relayFailureStreak = 0;
+        try { activeSocket?.close(); } catch { /* ignore */ }
+      };
+
+      // Automated credential exchange (onboarding): opens a dedicated Tor-routed socket to the
+      // community's OWN relay (from the join code, which may differ from `relayUrl`), runs the
+      // blinded round-trip, then closes it. A dedicated socket avoids clobbering the feed
+      // client's single message handler.
+      exchangeFnRef.current = async (community, inviteCode): Promise<ExchangeResult> => {
+        const exchangeSocket = createTorRelaySocket(manager, community.relayUrl);
+        try {
+          return await runCredentialExchange({
+            socket: exchangeSocket,
+            community,
+            inviteCode,
+            blindRsa: new RealBlindRsa(),
+            powDifficulty: ENROLL_POW_DIFFICULTY,
+          });
+        } finally {
+          exchangeSocket.close();
+        }
+      };
+
       // Open the relay WebSocket through Tor and auto-retry if the socket closes.
       // The relay WS can fail during bootstrap (TorService broadcasts STATUS_ON when SOCKS
       // is ready, before 100% consensus is loaded) — the retry fires after Tor is fully up.
@@ -496,7 +549,8 @@ function App(): React.JSX.Element {
           let receivedData = false;
           let settled = false;
           let dataWatchdog: ReturnType<typeof setTimeout> | undefined;
-          const socket = createTorRelaySocket(manager, RELAY_ONION_WS);
+          const socket = createTorRelaySocket(manager, activeRelayUrl);
+          activeSocket = socket;
 
           // Handle a dead relay connection exactly once, from either a close/failure OR the
           // watchdog (a WS that opened but never delivered — a half-broken onion circuit).
@@ -510,6 +564,7 @@ function App(): React.JSX.Element {
               dataWatchdog = undefined;
             }
             relay = null;
+            activeSocket = null;
             relayFailureStreak = receivedData ? 0 : relayFailureStreak + 1;
             // The onion was unreachable over this circuit — rotate to a fresh one before the
             // next attempt so we don't keep riding the same dead rendezvous circuit.
@@ -557,7 +612,11 @@ function App(): React.JSX.Element {
           // high-water mark, and DMs scoped to this user with rotating decoy recipients (cover
           // traffic) so the relay can't isolate which npub is checking its inbox.
           relay = new RelayClient(socket, store, {
-            plan: createFeedAndDmPlan({store, getMyPubkey: () => runtime.getPubkey()}),
+            plan: createFeedAndDmPlan({
+              store,
+              getMyPubkey: () => runtime.getPubkey(),
+              getOrganizerPubkey: () => runtime.getOrganizerPubkey(),
+            }),
           });
           // A live onion circuit is proven by EITHER a delivered EVENT or an EOSE. EOSE means the
           // relay accepted our subscription and finished its (possibly EMPTY) backlog — which is a
@@ -669,6 +728,18 @@ function App(): React.JSX.Element {
     };
   }, []);
 
+  const handleLoadCommunities = useCallback(async () => {
+    return runtimeRef.current?.getCommunities() ?? {list: [], activeId: null};
+  }, []);
+
+  const handleSwitchCommunity = useCallback(async (id: string): Promise<void> => {
+    const runtime = runtimeRef.current;
+    if (!runtime) return;
+    await runtime.switchCommunity(id);
+    const newUrl = await runtime.activeRelayUrl(RELAY_ONION_WS);
+    forceRelayReconnectRef.current?.(newUrl);
+  }, []);
+
   return (
     <AppShell
       enrolled={snapshot.enrolled}
@@ -683,6 +754,12 @@ function App(): React.JSX.Element {
       sendStatus={snapshot.sendStatus}
       incomingResponseCode={incomingResponseCode}
       onResponseCodeConsumed={() => setIncomingResponseCode(null)}
+      incomingJoinCode={incomingJoinCode}
+      onJoinCodeConsumed={() => setIncomingJoinCode(null)}
+      onAutoExchange={(community, inviteCode) =>
+        exchangeFnRef.current?.(community, inviteCode) ??
+        Promise.resolve({ok: false, error: 'Tor is not ready yet — try again in a moment'})
+      }
       onEnroll={async (session, pin, duressPin) => {
         await runtimeRef.current?.completeEnrollment(session, pin, duressPin);
       }}
@@ -761,6 +838,9 @@ function App(): React.JSX.Element {
       onGetGuide={() => runtimeRef.current?.getGuide() ?? null}
       draftStore={draftStoreRef.current}
       onSetDisplayName={name => { void runtimeRef.current?.setMyDisplayName(name); }}
+      tagPolicy={snapshot.tagPolicy}
+      onLoadCommunities={handleLoadCommunities}
+      onSwitchCommunity={id => { void handleSwitchCommunity(id); }}
     />
   );
 }

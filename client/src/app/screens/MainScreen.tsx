@@ -120,6 +120,12 @@ export interface MainScreenProps {
   onVerifyPin?: (pin: string) => Promise<boolean>;
   /** Emergency wipe — destroys all local data. */
   onWipe?: () => void;
+  /** Load the list of enrolled communities for the Settings community switcher. */
+  onLoadCommunities?: () => Promise<{list: import('../../communities/communityStore').EnrolledCommunity[]; activeId: string | null}>;
+  /** Switch the active community (triggers relay reconnect). */
+  onSwitchCommunity?: (id: string) => void;
+  /** Active community's tag policy (organizer-defined). */
+  tagPolicy?: import('../../feed/tagPolicy').TagPolicy;
 }
 
 export function MainScreen({
@@ -162,6 +168,9 @@ export function MainScreen({
   onGetEvent,
   onGetChannelThread,
   onPostChannelComment,
+  onLoadCommunities,
+  onSwitchCommunity,
+  tagPolicy,
 }: MainScreenProps): React.JSX.Element {
   const {colorMode, setColorMode} = useTheme();
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -233,13 +242,21 @@ export function MainScreen({
   const [channelDetailOpen, setChannelDetailOpen] = useState(false);
   const [showCreateChannel, setShowCreateChannel] = useState(false);
 
-  // Tag chips: selected tags first (in selection order), then the rest by frequency.
+  // Tag chips: selected → pinned community tags → rest by frequency.
   const allTags = feedTags(feed.items);
+  const communityTagSet = new Set(tagPolicy?.communityTags ?? []);
+  const pinCommunity = tagPolicy?.pinCommunityTags !== false;
+  // Ensure community tags appear even if no post carries them yet.
+  const extraCommunityTags = (tagPolicy?.communityTags ?? [])
+    .filter(t => !allTags.find(tc => tc.tag === t))
+    .map(t => ({tag: t, count: 0}));
+  const allTagsWithCommunity = [...allTags, ...extraCommunityTags];
   const orderedTags = [
-    ...selectedTags
-      .map(t => allTags.find(tc => tc.tag === t) ?? {tag: t, count: 0})
-      .filter(Boolean),
-    ...allTags.filter(tc => !selectedTags.includes(tc.tag)),
+    ...selectedTags.map(t => allTagsWithCommunity.find(tc => tc.tag === t) ?? {tag: t, count: 0}),
+    ...(pinCommunity
+      ? allTagsWithCommunity.filter(tc => !selectedTags.includes(tc.tag) && communityTagSet.has(tc.tag))
+      : []),
+    ...allTagsWithCommunity.filter(tc => !selectedTags.includes(tc.tag) && (!pinCommunity || !communityTagSet.has(tc.tag))),
   ];
   const searched = searchActive ? searchFeed(feed.items, searchQuery, searchTimeRange) : feed.items;
   const arranged = arrangeFeed(searched, {tags: selectedTags, sort});
@@ -348,6 +365,8 @@ export function MainScreen({
         onSetPinEnabled={onSetPinEnabled}
         onVerifyPin={onVerifyPin}
         onWipe={onWipe}
+        onLoadCommunities={onLoadCommunities}
+        onSwitchCommunity={onSwitchCommunity}
       />
 
       {/* Custom date-range dialog for search */}
@@ -415,6 +434,7 @@ export function MainScreen({
         onCreatePoll={onCreatePoll}
         draftStore={draftStore}
         initialDraft={resumeDraft}
+        tagPolicy={tagPolicy}
       />
 
       {/* ── Drafts list modal ── */}

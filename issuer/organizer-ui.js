@@ -1,6 +1,7 @@
 var communityCode = '';
 var mods = [];
-var TABS = ['invites', 'community', 'sign', 'mods'];
+var communityTags = [];
+var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags'];
 
 function switchTab(name) {
   var btns = document.querySelectorAll('#nav button');
@@ -10,12 +11,33 @@ function switchTab(name) {
   btns[TABS.indexOf(name)].classList.add('on');
   document.getElementById('tab-' + name).classList.add('on');
   if (name === 'invites') loadInvites();
+  if (name === 'tags') loadTagPolicy();
 }
 
 // ── QR ────────────────────────────────────────────────────────────────────────
 
 function qrUrl(data) {
   return '/api/qr?data=' + encodeURIComponent(data);
+}
+
+// ── Join codes ──────────────────────────────────────────────────────────────────
+
+async function genJoin() {
+  var errEl = document.getElementById('join-err');
+  errEl.style.display = 'none';
+  try {
+    var r = await fetch('/api/join', { method: 'POST' });
+    var d = await r.json();
+    if (d.error) throw new Error(d.error);
+    document.getElementById('new-join-text').textContent = d.joinCode;
+    // Encode the deep-link form in the QR so scanning it opens the app directly.
+    document.getElementById('new-join-qr').src = qrUrl(d.joinUrl);
+    document.getElementById('new-join').style.display = 'block';
+    loadInvites();
+  } catch (e) {
+    errEl.textContent = e.message;
+    errEl.style.display = 'block';
+  }
 }
 
 // ── Invites ───────────────────────────────────────────────────────────────────
@@ -235,6 +257,95 @@ function renderMods() {
     "export const MODERATOR_NPUBS: readonly string[] = [\n" + lines + "\n];";
 }
 
+// ── Tag Policy ────────────────────────────────────────────────────────────────
+
+async function loadTagPolicy() {
+  try {
+    var r = await fetch('/api/tag-policy');
+    var d = await r.json();
+    communityTags = d.communityTags || [];
+    document.getElementById('tag-pin').checked = d.pinCommunityTags !== false;
+    document.getElementById('tag-mem').checked = d.allowMemberTags !== false;
+    renderTagChips();
+  } catch (e) {
+    // First load; use defaults silently.
+    communityTags = [];
+    renderTagChips();
+  }
+}
+
+function renderTagChips() {
+  var container = document.getElementById('tag-chips');
+  if (communityTags.length === 0) {
+    container.innerHTML = '<span style="color:var(--mu);font-size:12px">No community tags yet.</span>';
+    return;
+  }
+  var html = '';
+  for (var i = 0; i < communityTags.length; i++) {
+    var t = communityTags[i];
+    html += '<div class="chip" style="padding:5px 10px">'
+      + '<span>#' + esc(t) + '</span>'
+      + '<button onclick="removeCommunityTag(\'' + esc(t) + '\')" title="Remove">✕</button>'
+      + '</div>';
+  }
+  container.innerHTML = html;
+}
+
+function addCommunityTag() {
+  var input = document.getElementById('tag-input');
+  var errEl = document.getElementById('tag-input-err');
+  errEl.style.display = 'none';
+  var raw = input.value.trim().replace(/^#+/, '').toLowerCase();
+  if (!raw) return;
+  if (!/^[a-z0-9_-]+$/.test(raw)) {
+    errEl.textContent = 'Tags can only contain letters, numbers, hyphens, and underscores.';
+    errEl.style.display = 'block';
+    return;
+  }
+  if (communityTags.indexOf(raw) !== -1) {
+    errEl.textContent = 'Tag already in the list.';
+    errEl.style.display = 'block';
+    return;
+  }
+  communityTags.push(raw);
+  input.value = '';
+  renderTagChips();
+}
+
+function removeCommunityTag(tag) {
+  communityTags = communityTags.filter(function(t) { return t !== tag; });
+  renderTagChips();
+}
+
+async function saveTagPolicy() {
+  var okEl  = document.getElementById('tag-save-ok');
+  var errEl = document.getElementById('tag-save-err');
+  var spin  = document.getElementById('tag-save-spin');
+  okEl.style.display = 'none';
+  errEl.style.display = 'none';
+  spin.style.display = 'inline-block';
+  try {
+    var policy = {
+      communityTags: communityTags,
+      pinCommunityTags: document.getElementById('tag-pin').checked,
+      allowMemberTags: document.getElementById('tag-mem').checked,
+    };
+    var r = await fetch('/api/tag-policy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(policy)
+    });
+    var d = await r.json();
+    if (d.error) throw new Error(d.error);
+    okEl.style.display = 'block';
+  } catch (e) {
+    errEl.textContent = e.message;
+    errEl.style.display = 'block';
+  } finally {
+    spin.style.display = 'none';
+  }
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 function esc(s) {
@@ -254,3 +365,4 @@ function copyText(t) { navigator.clipboard.writeText(t); }
 loadCommunityCode();
 loadInvites();
 loadMods();
+loadTagPolicy();

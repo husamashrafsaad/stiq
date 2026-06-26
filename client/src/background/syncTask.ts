@@ -31,6 +31,7 @@ import {createTorRelaySocket} from '../nostr/torSocket';
 import {RelayClient} from '../nostr/RelayClient';
 import {createFeedAndDmPlan} from '../nostr/subscriptionPlan';
 import {createSecureStorage} from '../keys';
+import {CommunityStore} from '../communities/communityStore';
 import {RELAY_ONION_WS} from '../config';
 
 const HARD_TIMEOUT_MS = 85_000;
@@ -53,6 +54,11 @@ export async function runBackgroundSync(): Promise<void> {
   const store =
     (secureStorage && (await createEncryptedEventStore(secureStorage))) ??
     new InMemoryEventStore();
+
+  // Talk to the active community's relay (set at enrollment), falling back to the default.
+  const relayUrl = secureStorage
+    ? await new CommunityStore(secureStorage).activeRelayUrl(RELAY_ONION_WS)
+    : RELAY_ONION_WS;
 
   const manager = createTorManager({transport: 'webtunnel', bootstrapTimeoutMs: 5 * 60_000});
 
@@ -105,7 +111,7 @@ export async function runBackgroundSync(): Promise<void> {
       const t = setTimeout(resolve, remaining() - 2_000);
 
       try {
-        const socket = createTorRelaySocket(manager, RELAY_ONION_WS);
+        const socket = createTorRelaySocket(manager, relayUrl);
         relayRef.current = new RelayClient(socket, store, {
           plan: createFeedAndDmPlan({store, getMyPubkey: () => undefined}),
         });

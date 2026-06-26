@@ -12,6 +12,14 @@ export const APP_NAME = 'stiq';
  */
 export const DM_POW_DIFFICULTY = 20;
 
+/**
+ * NIP-13 difficulty mined on the credential-exchange mailbox request (kind 9020) during
+ * onboarding. MUST match the relay's `enroll_pow`. Kept lower than DM_POW_DIFFICULTY so the
+ * pure-JS miner can complete an enrollment request on-device in a few seconds (a one-time cost),
+ * without depending on the native PoW module. The relay still gates it, so spam stays expensive.
+ */
+export const ENROLL_POW_DIFFICULTY = 12;
+
 /** Auto-lock threshold in milliseconds (PLAN.md §3.5). */
 export const AUTO_LOCK_MS = 5 * 60_000; // 5 minutes
 

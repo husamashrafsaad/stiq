@@ -1,0 +1,126 @@
+/**
+ * Multi-community store (PLAN.md §3.3, smoother-onboarding).
+ *
+ * Holds the set of communities the member has joined plus which one is active. A community is
+ * identified by its relay onion — two organizers who share a relay are the *same* community
+ * (the relay trusts both their issuer keys), so joining via a second organizer updates the
+ * existing entry rather than creating a duplicate.
+ *
+ * This is the forward-compatible data model for "multiple communities, each with multiple
+ * organizers." The active community's relay is the single source of truth for which relay the
+ * app talks to, replacing the build-time `RELAY_ONION_WS` constant.
+ *
+ * NOTE: each membership binds exactly one on-device npub, so being *simultaneously* enrolled
+ * in several communities (distinct keys per community) additionally requires namespacing the
+ * keystore — tracked as a follow-up. Today the store holds the list + descriptors and drives
+ * the active relay; the active community's on-device key lives in `Identity`.
+ */
+import type {SecureStorage} from '../keys/keystore';
+import type {Community} from '../onboarding/community';
+import type {TagPolicy} from '../feed/tagPolicy';
+
+export interface EnrolledCommunity {
+  /** Stable id = the relay onion host (same relay ⇒ same community). */
+  id: string;
+  relayUrl: string;
+  issuerPublicKey: string;
+  organizerPubkey?: string;
+  name?: string;
+  organizerLabel?: string;
+  /** Tag policy set by the organizer (embedded in the join code; updated live via kind-30078). */
+  tagPolicy?: TagPolicy;
+}
+
+const LIST_KEY = 'stiq.communities.list';
+const ACTIVE_KEY = 'stiq.communities.active';
+
+/** Derive the stable community id (onion host) from a relay ws URL. */
+export function communityId(relayUrl: string): string {
+  const host = /^wss?:\/\/([a-z2-7]{56}\.onion)/i.exec(relayUrl.trim())?.[1];
+  return host ? host.toLowerCase() : relayUrl.trim().toLowerCase();
+}
+
+/** Build an EnrolledCommunity descriptor from a parsed Community. */
+export function toEnrolledCommunity(c: Community): EnrolledCommunity {
+  return {
+    id: communityId(c.relayUrl),
+    relayUrl: c.relayUrl,
+    issuerPublicKey: c.issuerPublicKey,
+    organizerPubkey: c.organizerPubkey,
+    name: c.name,
+    organizerLabel: c.organizerLabel,
+    tagPolicy: c.tagPolicy,
+  };
+}
+
+export class CommunityStore {
+  constructor(private readonly storage: SecureStorage) {}
+
+  async list(): Promise<EnrolledCommunity[]> {
+    const raw = await this.storage.getItem(LIST_KEY);
+    if (!raw) {
+      return [];
+    }
+    try {
+      const parsed = JSON.parse(raw) as EnrolledCommunity[];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async activeId(): Promise<string | null> {
+    return this.storage.getItem(ACTIVE_KEY);
+  }
+
+  async active(): Promise<EnrolledCommunity | null> {
+    const id = await this.activeId();
+    if (!id) {
+      return null;
+    }
+    const list = await this.list();
+    return list.find(c => c.id === id) ?? null;
+  }
+
+  /** The active community's relay, or `fallback` when nothing is enrolled yet. */
+  async activeRelayUrl(fallback: string): Promise<string> {
+    const active = await this.active();
+    return active?.relayUrl ?? fallback;
+  }
+
+  async setActive(id: string): Promise<void> {
+    await this.storage.setItem(ACTIVE_KEY, id);
+  }
+
+  /** Add or update a community (matched by id) and make it active. */
+  async upsert(community: EnrolledCommunity): Promise<void> {
+    const list = await this.list();
+    const idx = list.findIndex(c => c.id === community.id);
+    if (idx === -1) {
+      list.push(community);
+    } else {
+      list[idx] = {...list[idx], ...community};
+    }
+    await this.storage.setItem(LIST_KEY, JSON.stringify(list));
+    await this.setActive(community.id);
+  }
+
+  async remove(id: string): Promise<void> {
+    const list = (await this.list()).filter(c => c.id !== id);
+    await this.storage.setItem(LIST_KEY, JSON.stringify(list));
+    if ((await this.activeId()) === id) {
+      const next = list[0]?.id;
+      if (next) {
+        await this.setActive(next);
+      } else {
+        await this.storage.removeItem(ACTIVE_KEY);
+      }
+    }
+  }
+
+  /** Wipe all communities — part of the duress/logout reset. */
+  async clear(): Promise<void> {
+    await this.storage.removeItem(LIST_KEY);
+    await this.storage.removeItem(ACTIVE_KEY);
+  }
+}

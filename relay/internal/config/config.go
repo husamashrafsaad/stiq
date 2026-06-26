@@ -16,10 +16,10 @@ import (
 //   1111 (NIP-22 comments), 1984 (reports),
 //   1018/1068 (NIP-88 polls), 1311 (NIP-53 live chat), 10000 (NIP-51 mute list / owner block
 //   list), 10009 (NIP-51 channel subscriptions), 30023 (NIP-23 long-form),
-//   30311 (NIP-53 live activity / channel).
+//   30311 (NIP-53 live activity / channel), 30078 (organizer tag policy).
 // kind 1059 (DM gift wrap) goes through the PoW path, not this list. The membership-binding
 // kind is handled separately.
-var DefaultAllowedKinds = []int{0, 1, 7, 40, 41, 42, 1018, 1068, 1111, 1311, 1984, 10000, 10009, 30023, 30311}
+var DefaultAllowedKinds = []int{0, 1, 7, 40, 41, 42, 1018, 1068, 1111, 1311, 1984, 10000, 10009, 30023, 30078, 30311}
 
 // Config is the on-disk relay configuration.
 type Config struct {
@@ -35,12 +35,25 @@ type Config struct {
 	// PoWDifficulty is the NIP-13 leading-zero-bit difficulty required on kind-1059 gift
 	// wraps (NIP-17 DMs). 0 disables DMs (PLAN.md §4.1).
 	PoWDifficulty int `json:"pow_difficulty"`
+	// EnrollPoW is the NIP-13 difficulty required on the credential-exchange mailbox events
+	// (kinds 9020/9021, PLAN.md §3.3 smoother-onboarding). It is typically LOWER than
+	// PoWDifficulty so a phone can mine an enrollment request without the native miner. 0 falls
+	// back to PoWDifficulty. The client's ENROLL_POW_DIFFICULTY must match this value.
+	EnrollPoW int `json:"enroll_pow"`
 	// MaxLimit caps the `limit` field of any incoming REQ filter (NIP-11 Limitation.MaxLimit).
 	// A client requesting more than this gets the cap silently applied. 0 = no cap.
 	MaxLimit int `json:"max_limit"`
 	// DefaultLimit is applied to REQ filters that carry no limit at all. Prevents a single
 	// subscription from replaying unbounded history. 0 = let the storage backend decide.
 	DefaultLimit int `json:"default_limit"`
+	// OrganizerPubkeys lists hex Nostr pubkeys whose events bypass the membership check.
+	// Used so the organizer can publish kind-30078 tag policy without being a relay member.
+	OrganizerPubkeys []string `json:"organizer_pubkeys"`
+	// AllowedTags restricts the `t` tags members may attach to posts. Empty = no restriction.
+	AllowedTags []string `json:"allowed_tags"`
+	// AllowMemberTags controls whether members can use tags not in AllowedTags. When nil the
+	// relay defaults to allowing all tags (same behaviour as before this field was added).
+	AllowMemberTags *bool `json:"allow_member_tags"`
 }
 
 func Load(path string) (Config, error) {

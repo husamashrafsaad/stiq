@@ -65,16 +65,44 @@ tr:hover td{background:#131313}
 </header>
 
 <nav id="nav">
-  <button class="on" onclick="switchTab('invites')">Invites</button>
+  <button class="on" onclick="switchTab('join')">Join Codes</button>
+  <button onclick="switchTab('invites')">Invites</button>
   <button onclick="switchTab('community')">Community Code</button>
   <button onclick="switchTab('sign')">Sign Member</button>
   <button onclick="switchTab('mods')">Moderators</button>
+  <button onclick="switchTab('tags')">Tags</button>
 </nav>
 
 <main>
 
+<!-- JOIN CODES -->
+<section id="tab-join" class="on">
+  <h2>Join Codes</h2>
+  <p class="sub">The recommended way to onboard. One code carries the relay, your issuer key, your
+    organizer mailbox, and a single-use invite. The member pastes or scans it — then the app
+    fetches their credential automatically over Tor. No back-and-forth.</p>
+  <button class="btn" onclick="genJoin()">+ Generate join code</button>
+  <div id="new-join" style="display:none;margin-top:18px">
+    <div style="display:flex;gap:20px;flex-wrap:wrap;align-items:flex-start">
+      <div style="text-align:center">
+        <div class="qrbox"><img id="new-join-qr" width="190" height="190" alt="Join QR"></div>
+        <div style="font-size:11px;color:#4caf80;margin-top:6px">Member scans → app opens</div>
+      </div>
+      <div style="flex:1;min-width:220px">
+        <label style="margin-top:0">Join code (copy &amp; send, or share the QR)</label>
+        <div class="code" id="new-join-box" style="font-size:10px">
+          <button class="cpbtn" onclick="copyEl('new-join-text')">Copy</button>
+          <span id="new-join-text"></span>
+        </div>
+        <div class="ok" style="font-size:12px;margin-top:10px">Send to one person only. Single use.</div>
+      </div>
+    </div>
+  </div>
+  <div id="join-err" class="err" style="display:none"></div>
+</section>
+
 <!-- INVITES -->
-<section id="tab-invites" class="on">
+<section id="tab-invites">
   <h2>Member Invites <span class="badge" id="inv-count">—</span></h2>
   <p class="sub">Generate one code per person. They enter it in the app before enrolling. Single-use only.</p>
   <button class="btn" onclick="genInvite()">+ Generate invite code</button>
@@ -159,6 +187,49 @@ tr:hover td{background:#131313}
       </div>
     </div>
   </div>
+</section>
+
+<!-- TAGS -->
+<section id="tab-tags">
+  <h2>Tag Policy</h2>
+  <p class="sub">Control what tags members can use. Community tags appear as tappable chips in the composer. When member tags are disabled, members can only use the chips you provide.</p>
+
+  <label style="margin-top:0">Community tags <span style="color:var(--mu);font-size:11px">(organizer-vetted — shown as chips in the composer)</span></label>
+  <div id="tag-chips" style="display:flex;flex-wrap:wrap;gap:6px;min-height:38px;background:var(--surf);border:1px solid var(--bdr);border-radius:8px;padding:8px;margin-bottom:10px"></div>
+  <div style="display:flex;gap:8px">
+    <input type="text" id="tag-input" placeholder="Add a tag (no #)…" style="flex:1;height:38px;padding:0 11px;font-size:13px" onkeydown="if(event.key==='Enter'){addCommunityTag();event.preventDefault()}">
+    <button class="btn sm" onclick="addCommunityTag()">Add</button>
+  </div>
+  <div id="tag-input-err" class="err" style="display:none;margin-top:8px"></div>
+
+  <div class="divider"></div>
+
+  <div style="display:flex;flex-direction:column;gap:14px">
+    <label style="display:flex;align-items:center;gap:10px;cursor:pointer;margin:0">
+      <input type="checkbox" id="tag-pin" style="width:16px;height:16px;accent-color:var(--acc)">
+      <span>
+        <strong>Pin community tags first</strong>
+        <span style="display:block;color:var(--mu);font-size:12px">Community tags appear before any member-added tags in the feed filter bar and composer.</span>
+      </span>
+    </label>
+    <label style="display:flex;align-items:center;gap:10px;cursor:pointer;margin:0">
+      <input type="checkbox" id="tag-mem" checked style="width:16px;height:16px;accent-color:var(--acc)">
+      <span>
+        <strong>Allow member tags</strong>
+        <span style="display:block;color:var(--mu);font-size:12px">Members can type their own tags. Uncheck to restrict them to community tags only.</span>
+      </span>
+    </label>
+  </div>
+
+  <div class="divider"></div>
+  <div class="row" style="margin-top:0">
+    <button class="btn" onclick="saveTagPolicy()">
+      <span id="tag-save-spin" class="spin" style="display:none"></span>
+      Save &amp; Publish to relay
+    </button>
+  </div>
+  <div id="tag-save-ok" class="ok" style="display:none">Tag policy published. Members receive it live over Nostr.</div>
+  <div id="tag-save-err" class="err" style="display:none"></div>
 </section>
 
 <!-- MODERATORS -->

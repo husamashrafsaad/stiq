@@ -1,0 +1,162 @@
+/**
+ * Join code — the single, self-contained code an organizer hands a new member (PLAN.md
+ * §3.3, smoother-onboarding). It bundles everything a *blank* app needs to recognize the
+ * community + organizer and start enrolling, so nothing is typed and no community is baked
+ * into the build:
+ *
+ *   stiq:join:1:<base64url-json>
+ *
+ * where the JSON is:
+ *   { v, r, ik, i, cn?, on?, op? }
+ *     r  = relay onion ws URL
+ *     ik = issuer RSA public key (base64 DER SPKI) of the inviting organizer
+ *     i  = the member's single-use invite code (the "12-digit code")
+ *     cn = community name        (shown so the member recognizes the community)
+ *     on = organizer label       (shown so the member recognizes the organizer)
+ *     op = organizer Nostr pubkey (hex) — mailbox recipient for the automated exchange
+ *
+ * JSON (base64url-wrapped) rather than `;`-delimited so the free-text name/label fields can
+ * never break parsing. The whole code is copy-pasted or scanned as a QR — never hand-typed.
+ */
+import {bytesToBase64, base64ToBytes} from '../util/base64';
+import {isOnionWsUrl} from '../util/onion';
+import type {Community} from './community';
+import {encodeTagPolicy, parseTagPolicy} from '../feed/tagPolicy';
+
+export const JOIN_PREFIX = 'stiq:join:';
+export const JOIN_VERSION = 1;
+
+/**
+ * Member invite code: `STIQ-XXXX-XXXX-XXXX` — three groups of four from a no-ambiguity
+ * alphabet (no I/O/0/1, matching the organizer's generator). Twelve significant characters.
+ */
+export const INVITE_RE = /^STIQ-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/;
+
+export function isInviteCode(s: string): boolean {
+  return INVITE_RE.test(s.trim().toUpperCase());
+}
+
+export interface JoinCode {
+  community: Community;
+  inviteCode: string;
+}
+
+export type JoinResult = {ok: true; join: JoinCode} | {ok: false; error: string};
+
+/** On-wire JSON shape (compact keys keep the QR small). */
+interface JoinJson {
+  v: number;
+  r: string;
+  ik: string;
+  i: string;
+  cn?: string;
+  on?: string;
+  op?: string;
+  /** Tag policy (compact: {ct, pin, mem}). Absent = use community defaults. */
+  tp?: {ct?: string[]; pin?: boolean; mem?: boolean};
+}
+
+interface TextCodec {
+  encode?(input: string): Uint8Array;
+  decode?(input: Uint8Array): string;
+}
+
+function utf8Encode(s: string): Uint8Array {
+  const ctor = (globalThis as unknown as {TextEncoder: new () => TextCodec}).TextEncoder;
+  return new ctor().encode!(s);
+}
+
+function utf8Decode(b: Uint8Array): string {
+  const ctor = (globalThis as unknown as {TextDecoder: new () => TextCodec}).TextDecoder;
+  return new ctor().decode!(b);
+}
+
+function toBase64Url(b64: string): string {
+  return b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/[=]+$/, '');
+}
+
+function fromBase64Url(u: string): string {
+  return u.replace(/-/g, '+').replace(/_/g, '/');
+}
+
+export function encodeJoinCode(j: JoinCode): string {
+  const json: JoinJson = {
+    v: JOIN_VERSION,
+    r: j.community.relayUrl,
+    ik: j.community.issuerPublicKey,
+    i: j.inviteCode,
+  };
+  if (j.community.name) {
+    json.cn = j.community.name;
+  }
+  if (j.community.organizerLabel) {
+    json.on = j.community.organizerLabel;
+  }
+  if (j.community.organizerPubkey) {
+    json.op = j.community.organizerPubkey;
+  }
+  if (j.community.tagPolicy) {
+    json.tp = encodeTagPolicy(j.community.tagPolicy);
+  }
+  const b64 = bytesToBase64(utf8Encode(JSON.stringify(json)));
+  return `${JOIN_PREFIX}${JOIN_VERSION}:${toBase64Url(b64)}`;
+}
+
+function err(error: string): JoinResult {
+  return {ok: false, error};
+}
+
+export function parseJoinCode(text: string): JoinResult {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith(JOIN_PREFIX)) {
+    return err('not a stiq join code');
+  }
+  const body = trimmed.slice(JOIN_PREFIX.length);
+  const sep = body.indexOf(':');
+  if (sep === -1) {
+    return err('malformed join code');
+  }
+  const version = body.slice(0, sep);
+  if (version !== String(JOIN_VERSION)) {
+    return err(`unsupported join code version: ${version}`);
+  }
+
+  let json: JoinJson;
+  try {
+    json = JSON.parse(utf8Decode(base64ToBytes(fromBase64Url(body.slice(sep + 1))))) as JoinJson;
+  } catch {
+    return err('malformed join code');
+  }
+  if (!json || typeof json !== 'object') {
+    return err('malformed join code');
+  }
+
+  const relayUrl = String(json.r ?? '');
+  const issuerPublicKey = String(json.ik ?? '');
+  const inviteCode = String(json.i ?? '').toUpperCase();
+  if (!isOnionWsUrl(relayUrl)) {
+    return err('join code relay is not an onion address');
+  }
+  if (!issuerPublicKey) {
+    return err('join code missing issuer key');
+  }
+  if (!isInviteCode(inviteCode)) {
+    return err('join code has an invalid invite');
+  }
+
+  const community: Community = {relayUrl, issuerPublicKey};
+  if (typeof json.cn === 'string' && json.cn) {
+    community.name = json.cn;
+  }
+  if (typeof json.on === 'string' && json.on) {
+    community.organizerLabel = json.on;
+  }
+  if (typeof json.op === 'string' && json.op) {
+    community.organizerPubkey = json.op;
+  }
+  if (json.tp) {
+    const policy = parseTagPolicy(json.tp);
+    if (policy) community.tagPolicy = policy;
+  }
+  return {ok: true, join: {community, inviteCode}};
+}
