@@ -8,22 +8,37 @@ What remains is (a) the native module *implementations*, which can only be built
 device with the platform toolchains, and (b) a few decisions that are yours to make. Both
 are listed here so they can be picked up directly.
 
-## A. Native seams (built as injectable interfaces here; implement on device)
+## A. Native seams (built as injectable interfaces here; implemented per platform)
 
-Each is behind a tested interface with an in-memory/fake implementation; only the native
-implementation is missing.
+Each is behind a tested interface with an in-memory/fake implementation. **Android** (Kotlin)
+and **iOS** (Swift) native modules are both now implemented — see
+[`client/android/.../com/stiq/client`](../client/android/app/src/main/java/com/stiq/client)
+and [`client/ios/README.md`](../client/ios/README.md). The iOS app compiles (Release) and
+runs on the iOS 26.5 simulator; the four pure-iOS seams (Keystore, Socket, PoW, BG sync) are
+fully functional, and the Tor seam follows the device-gated model noted below.
 
-| Seam | Interface / contract | Where |
-|---|---|---|
-| Bundled Tor daemon + obfs4/Snowflake | `TorBackend` (`StiqTor` native module) | `client/native/`, `client/src/tor/` |
-| Tor-routed WebSocket | `RelaySocket` (`StiqSocket`) — SOCKS5 WS | `client/src/nostr/torSocket.ts` |
-| Hardware secure storage | `SecureStorage` (`StiqKeystore`) — Keychain/Keystore | `client/src/keys/nativeKeystore.ts` |
-| SQLite cache | `EventStore` (`SqliteEventStore`) | `client/src/nostr/sqliteStore.ts` |
-| QR render + camera scan | onboarding QR I/O | `client/src/onboarding/README.md` |
-| Client blind-RSA (RFC 9474) | `BlindRsaClient` (`@cloudflare/blindrsa-ts`) | `client/src/onboarding/blindrsa.ts` |
-| WebCrypto/PoW polyfills | `subtle.digest`, `getRandomValues` | `client/src/lock/pin.ts`, `util/random.ts` |
+| Seam | Interface / contract | Android | iOS |
+|---|---|---|---|
+| Bundled Tor daemon + obfs4/Snowflake | `TorBackend` (`StiqTor`) | `tor-android` + IPtProxy ✅ | `Tor.framework`+`IPtProxy` behind `#if canImport` † |
+| Tor-routed WebSocket | `RelaySocket` (`StiqSocket`) — SOCKS5 WS | ✅ | ✅ raw POSIX socket |
+| Hardware secure storage | `SecureStorage` (`StiqKeystore`) | Keystore AES-GCM ✅ | ✅ Keychain (device-only) |
+| NIP-13 PoW miner | `StiqPow` | ✅ SHA-256 | ✅ CommonCrypto SHA-256 |
+| Background sync | `StiqWorkManager` | ✅ WorkManager | ✅ BGTaskScheduler ‡ |
+| SQLite cache | `EventStore` (`SqliteEventStore`) | op-sqlite (SQLCipher) ✅ | ✅ op-sqlite (SQLCipher) |
+| QR render + camera scan | onboarding QR I/O (system camera → `stiq://` deep link) | ✅ | ✅ URL scheme + `RCTLinkingManager` |
+| Client blind-RSA (RFC 9474) | `BlindRsaClient` (`@cloudflare/blindrsa-ts`) | JS (shared) | JS (shared) |
+| WebCrypto/PoW polyfills | `subtle.digest`, `getRandomValues` | JS (shared) | JS (shared) |
 
-On-device validation to run once the above exist: bundled-Tor spike (ADR 0001), the
+† **iOS Tor:** `StiqTor.swift` is fully written against `Tor.framework`/`IPtProxy` but guarded
+by `#if canImport(Tor)`, so the committed project builds without those (heavy GPL) pods and the
+module reports the transport as *unavailable* — a clean offline state, never a clearnet fallback.
+Add `pod 'Tor'` (+ `pod 'IPtProxy'`) to activate it; verify circuit bootstrap on a device.
+
+‡ **iOS background sync:** scheduling (BGTaskScheduler) is wired and registered. Running the full
+React Native *headless JS* sync inside the iOS background budget has no built-in RN primitive
+(unlike Android's headless task) and remains the one iOS-specific gap.
+
+On-device validation to run: the iOS bundled-Tor spike (add the Tor pods, ADR 0001), the
 TS↔Go blind-credential interop (client credential verifying against the relay's circl
 verifier), and the full onboarding→feed→DM round trip over a live `.onion`.
 

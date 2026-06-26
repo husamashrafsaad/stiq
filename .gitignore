@@ -9,6 +9,9 @@ client/android/.gradle/
 client/ios/build/
 client/ios/Pods/
 client/ios/*.xcworkspace
+client/ios/**/xcuserdata/
+client/ios/**/*.xcuserstate
+client/ios/.xcode.env.local
 *.tsbuildinfo
 dist/
 build/
