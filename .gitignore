@@ -55,6 +55,22 @@ hs_ed25519_public_key
 .env
 .env.*
 secrets/
+# Server SSH key pair (extensionless — not caught by *.key)
+stiq-server-key
+stiq-server-key.pub
+# Issuer-issued invite codes
+issuer/invites.json
+
+# Local artifacts — not source, never commit
+*.tgz
+diagnostics/
+outputs/
+simulator/
+server-cmd.py
+issuer/forge-compat-test.mjs
+issuer/package-lock.json
+# Loose screenshots
+stiq_*.png
 
 # OS / editor
 .DS_Store
