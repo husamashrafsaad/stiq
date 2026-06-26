@@ -31,6 +31,14 @@ func New(cfg config.Config) (*khatru.Relay, func(), error) {
 	relay.Info.Description = "Membership-gated Nostr relay (PLAN.md §3.3)"
 	relay.Log = log.New(io.Discard, "", 0)
 
+	// NIP-77 (Negentropy set reconciliation): lets clients sync deltas instead of refetching
+	// overlapping history — a big bandwidth win over Tor. khatru handles the NEG-OPEN/NEG-MSG
+	// frames entirely; the reconciliation session is built from the same QueryEvents path and
+	// runs the same RejectFilter chain as a normal REQ, so RequireScopedDiscovery (anti-
+	// enumeration) still applies and no allow-list change is needed. Setting this flag also
+	// makes khatru advertise NIP-77 in its NIP-11 document.
+	relay.Negentropy = true
+
 	// Advertise and enforce query limits (NIP-11 Limitation). MaxLimit caps the `limit`
 	// field on incoming REQ filters so one subscription can't replay unbounded history.
 	// DefaultLimit applies when the client sends no limit at all. Both are silently clamped
