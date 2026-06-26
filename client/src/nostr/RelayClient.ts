@@ -8,7 +8,7 @@
  * factory only builds Tor-routed sockets (see torSocket.ts).
  */
 import {verifyEvent, type Event} from 'nostr-tools/pure';
-import {SUBSCRIBED_KINDS} from './events';
+import {SUBSCRIBED_KINDS, GROUP_KINDS} from './events';
 import {
   parseRelayMessage,
   reqMessage,
@@ -213,6 +213,26 @@ export class RelayClient {
   }
 
   /**
+   * Open a long-lived, caller-named scoped subscription (e.g. a NIP-29 group's chat + state).
+   * Events ingest into the store like any other; the sub stays open until closeSub or reconnect.
+   * Filters must be relay-acceptable (group queries must be scoped by #h/#d/authors/ids).
+   */
+  subscribeScoped(subId: string, filters: ReqFilter[]): void {
+    this.knownSubIds.add(subId);
+    try {
+      this.socket.send(reqMessage(subId, filters));
+    } catch {
+      this.knownSubIds.delete(subId);
+    }
+  }
+
+  /** Close a subscription opened with subscribeScoped. */
+  closeSub(subId: string): void {
+    if (!this.knownSubIds.delete(subId)) return;
+    try { this.socket.send(closeMessage(subId)); } catch { /* socket gone */ }
+  }
+
+  /**
    * Fetch specific events by id (e.g. a quoted post / NIP-18 embed not in the cache). Opens a
    * short, id-scoped REQ; matching events ingest into the store and the sub closes on EOSE.
    * No-ops for ids already requested this session.
@@ -401,7 +421,9 @@ export class RelayClient {
 
   /** Validate, dedupe, store, and notify. Returns true when newly stored. */
   ingest(event: Event): boolean {
-    if (!this.kinds.includes(event.kind)) {
+    // Accept the firehose kinds plus NIP-29 group kinds (which only arrive on an explicitly
+    // opened, group-scoped subscription — never the firehose).
+    if (!this.kinds.includes(event.kind) && !GROUP_KINDS.includes(event.kind)) {
       return false;
     }
     if (!this.verify(event)) {

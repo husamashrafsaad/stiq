@@ -83,6 +83,21 @@ export interface AppShellProps {
   draftStore?: DraftStoreApi;
   /** Save the viewer's (relay-blind) display name. */
   onSetDisplayName?: (name: string) => void;
+
+  // ── NIP-29 managed groups ──
+  groups?: import('../channels/groups').GroupSummary[];
+  relaySupportsNip29?: boolean;
+  onCreateGroup?: (meta: ChannelMetadata, closed?: boolean) => void;
+  onJoinGroup?: (groupId: string) => void;
+  onLeaveGroup?: (groupId: string) => void;
+  onKickGroupMember?: (groupId: string, pubkey: string) => void;
+  onPostToGroup?: (groupId: string, content: string) => void;
+  onGetGroupState?: (groupId: string) => import('../channels/groups').GroupState | null;
+  onGetGroupMembers?: (groupId: string) => string[];
+  onGetGroupAdmins?: (groupId: string) => string[];
+  onGetGroupMessages?: (groupId: string) => Event[];
+  onOpenGroup?: (groupId: string) => void;
+  onCloseGroup?: (groupId: string) => void;
 }
 
 export function AppShell(props: AppShellProps): React.JSX.Element {
@@ -140,6 +155,19 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetEvent={props.onGetEvent}
           onGetChannelThread={props.onGetChannelThread}
           onPostChannelComment={props.onPostChannelComment}
+          groups={props.groups}
+          relaySupportsNip29={props.relaySupportsNip29}
+          onCreateGroup={props.onCreateGroup}
+          onJoinGroup={props.onJoinGroup}
+          onLeaveGroup={props.onLeaveGroup}
+          onKickGroupMember={props.onKickGroupMember}
+          onPostToGroup={props.onPostToGroup}
+          onGetGroupState={props.onGetGroupState}
+          onGetGroupMembers={props.onGetGroupMembers}
+          onGetGroupAdmins={props.onGetGroupAdmins}
+          onGetGroupMessages={props.onGetGroupMessages}
+          onOpenGroup={props.onOpenGroup}
+          onCloseGroup={props.onCloseGroup}
         />
       );
   }

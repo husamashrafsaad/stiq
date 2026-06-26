@@ -24,6 +24,14 @@ export const AUTO_LOCK_MS = 5 * 60_000; // 5 minutes
 export const NEGENTROPY_SYNC = false as boolean;
 
 /**
+ * Whether this build's relay supports NIP-29 relay-managed groups. Gates the "Managed group"
+ * option in the channel creator. The single baked-in stiq relay implements and advertises
+ * NIP-29 (deployed Phase D), so this is true; a build pointed at a relay without NIP-29 would
+ * set it false and only offer open NIP-53 channels.
+ */
+export const RELAY_SUPPORTS_NIP29 = true as boolean;
+
+/**
  * Hard invariant: the client never opens a clearnet connection to the relay.
  * All transport goes through the bundled Tor daemon (PLAN.md §3.2, Step 4).
  */

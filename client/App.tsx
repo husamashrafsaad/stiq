@@ -35,7 +35,7 @@ import type {SecureStorage} from './src/keys/keystore';
 import {RelayClient} from './src/nostr/RelayClient';
 import {createFeedAndDmPlan, buildFeedFilter, FEED_KINDS} from './src/nostr/subscriptionPlan';
 import {createTorRelaySocket} from './src/nostr/torSocket';
-import {RELAY_ONION_WS, NEGENTROPY_SYNC} from './src/config';
+import {RELAY_ONION_WS, NEGENTROPY_SYNC, RELAY_SUPPORTS_NIP29} from './src/config';
 import {fetchFreshBridges} from './src/tor/bridgeFetch';
 import {
   BRIDGE_LADDER,
@@ -472,6 +472,15 @@ function App(): React.JSX.Element {
             : Promise.resolve({accepted: false, message: 'relay not connected'}),
         // Lazily fetch quoted posts (NIP-18/27 embeds) not yet in the cache.
         fetchEvents: ids => relay?.fetchById(ids),
+        // NIP-29: open a group-scoped subscription (chat by #h, relay state by #d) while a
+        // group view is on screen. Both filters are scoped, satisfying the relay's group query
+        // rule. Closed when the view unmounts.
+        subscribeGroup: groupId =>
+          relay?.subscribeScoped(`group:${groupId}`, [
+            {kinds: [9, 11, 12], '#h': [groupId]},
+            {kinds: [39000, 39001, 39002, 39003], '#d': [groupId]},
+          ]),
+        unsubscribeGroup: groupId => relay?.closeSub(`group:${groupId}`),
       });
       runtimeRef.current = runtime;
 
@@ -745,6 +754,21 @@ function App(): React.JSX.Element {
       onGetChannelMessages={channelId =>
         runtimeRef.current?.getChannelMessages(channelId) ?? []
       }
+      groups={snapshot.groups}
+      relaySupportsNip29={RELAY_SUPPORTS_NIP29}
+      onCreateGroup={(meta, closed) => {
+        void runtimeRef.current?.createGroup({name: meta.name, about: meta.about, closed});
+      }}
+      onJoinGroup={groupId => { void runtimeRef.current?.joinGroup(groupId); }}
+      onLeaveGroup={groupId => { void runtimeRef.current?.leaveGroup(groupId); }}
+      onKickGroupMember={(groupId, pubkey) => { void runtimeRef.current?.kickGroupMember(groupId, pubkey); }}
+      onPostToGroup={(groupId, content) => { void runtimeRef.current?.postToGroup(groupId, content); }}
+      onGetGroupState={groupId => runtimeRef.current?.getGroupState(groupId) ?? null}
+      onGetGroupMembers={groupId => runtimeRef.current?.getGroupMembers(groupId) ?? []}
+      onGetGroupAdmins={groupId => runtimeRef.current?.getGroupAdmins(groupId) ?? []}
+      onGetGroupMessages={groupId => runtimeRef.current?.getGroupMessages(groupId) ?? []}
+      onOpenGroup={groupId => runtimeRef.current?.openGroup(groupId)}
+      onCloseGroup={groupId => runtimeRef.current?.closeGroup(groupId)}
       onRetry={eventId => {
         void runtimeRef.current?.retry(eventId);
       }}

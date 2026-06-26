@@ -50,6 +50,7 @@ import {
   groupMembers as groupMembersOf,
   groupAdmins as groupAdminsOf,
   groupState as groupStateOf,
+  groupChatMessages as groupChatMessagesOf,
   newGroupId,
   type GroupMeta,
   type GroupSummary,
@@ -95,6 +96,10 @@ export interface AppRuntimeDeps {
   publish?: (event: Event) => Promise<{accepted: boolean; message: string}>;
   /** Fetch specific events by id from the relay (e.g. quoted posts not in cache). */
   fetchEvents?: (ids: string[]) => void;
+  /** Open a group-scoped relay subscription (NIP-29 chat + state) while a group view is active. */
+  subscribeGroup?: (groupId: string) => void;
+  /** Close a group-scoped subscription opened by subscribeGroup. */
+  unsubscribeGroup?: (groupId: string) => void;
 }
 
 export interface AppSnapshot {
@@ -652,6 +657,21 @@ export class AppRuntime {
   /** Whether the current user is an admin of the group. */
   isGroupAdmin(groupId: string): boolean {
     return this.myPubkey ? groupAdminsOf(this.deps.store, groupId).includes(this.myPubkey) : false;
+  }
+
+  /** Group chat messages (kind 9) from cache, oldest first. */
+  getGroupMessages(groupId: string): Event[] {
+    return groupChatMessagesOf(this.deps.store, groupId);
+  }
+
+  /** Open a group's scoped relay subscription (chat + state) while its view is on screen. */
+  openGroup(groupId: string): void {
+    this.deps.subscribeGroup?.(groupId);
+  }
+
+  /** Close a group's scoped subscription. */
+  closeGroup(groupId: string): void {
+    this.deps.unsubscribeGroup?.(groupId);
   }
 
   /** Decrypt cached gift wraps into conversations (plaintext stays in memory). */

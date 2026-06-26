@@ -69,3 +69,11 @@ export const SUBSCRIBED_KINDS: number[] = [
 export function isSubscribedKind(kind: number): boolean {
   return SUBSCRIBED_KINDS.includes(kind);
 }
+
+/**
+ * NIP-29 group kinds (chat + relay-generated state). These are NEVER on the feed firehose — the
+ * relay requires a group-scoped query — but the client must still accept them when they arrive
+ * on an explicitly-opened, group-scoped subscription, so they are an ingest allow-list separate
+ * from SUBSCRIBED_KINDS.
+ */
+export const GROUP_KINDS: number[] = [9, 11, 12, 39000, 39001, 39002, 39003];
