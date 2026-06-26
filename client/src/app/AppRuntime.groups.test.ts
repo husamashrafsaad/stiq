@@ -22,10 +22,18 @@ async function makeSession(): Promise<Session> {
   return result.session;
 }
 
-/** An enrolled, unlocked runtime plus the store and the list of published events. */
-async function enrolledRuntime(): Promise<{runtime: AppRuntime; store: InMemoryEventStore; published: Event[]}> {
+/** An enrolled, unlocked runtime plus the store, published events, and group-subscription calls. */
+async function enrolledRuntime(): Promise<{
+  runtime: AppRuntime;
+  store: InMemoryEventStore;
+  published: Event[];
+  subscribed: string[];
+  unsubscribed: string[];
+}> {
   const store = new InMemoryEventStore();
   const published: Event[] = [];
+  const subscribed: string[] = [];
+  const unsubscribed: string[] = [];
   const runtime = new AppRuntime({
     secureStorage: new InMemorySecureStorage(),
     store,
@@ -35,11 +43,13 @@ async function enrolledRuntime(): Promise<{runtime: AppRuntime; store: InMemoryE
       published.push(e);
       return {accepted: true, message: 'ok'};
     },
+    subscribeGroup: (id: string) => subscribed.push(id),
+    unsubscribeGroup: (id: string) => unsubscribed.push(id),
   });
   await runtime.init();
   await runtime.completeEnrollment(await makeSession(), '1234', '9999');
   await runtime.submitPin('1234');
-  return {runtime, store, published};
+  return {runtime, store, published, subscribed, unsubscribed};
 }
 
 function lastOfKind(published: Event[], kind: number): Event | undefined {
@@ -57,6 +67,32 @@ describe('AppRuntime NIP-29 group actions', () => {
     expect(create!.tags).toContainEqual(['h', groupId]);
     expect(create!.tags).toContainEqual(['name', 'My Group']);
     expect(create!.tags).toContainEqual(['closed']);
+  });
+
+  it('createGroup opens a scoped subscription so the new group becomes visible', async () => {
+    const {runtime, subscribed} = await enrolledRuntime();
+    const groupId = await runtime.createGroup({name: 'Visible'});
+    // Without this subscription the relay never re-streams the 39002 member list and the
+    // freshly-created group stays invisible — the bug this guards against.
+    expect(subscribed).toContain(groupId);
+  });
+
+  it('joined groups are re-subscribed on every relay (re)connect', async () => {
+    const {runtime, subscribed} = await enrolledRuntime();
+    const groupId = await runtime.createGroup({name: 'Persisted'});
+    subscribed.length = 0; // clear the create-time subscribe
+    await runtime.onRelayConnected();
+    expect(subscribed).toContain(groupId);
+  });
+
+  it('leaveGroup stops re-subscribing to the group', async () => {
+    const {runtime, subscribed, unsubscribed} = await enrolledRuntime();
+    const groupId = await runtime.createGroup({name: 'Leaving'});
+    await runtime.leaveGroup(groupId);
+    expect(unsubscribed).toContain(groupId);
+    subscribed.length = 0;
+    await runtime.onRelayConnected();
+    expect(subscribed).not.toContain(groupId);
   });
 
   it('postToGroup publishes an h-tagged kind-9 chat', async () => {

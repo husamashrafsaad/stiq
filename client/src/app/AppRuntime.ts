@@ -56,6 +56,7 @@ import {
   type GroupSummary,
   type GroupState,
 } from '../channels/groups';
+import {loadJoinedGroups, saveJoinedGroups} from '../channels/groupMembership';
 import {Kind} from '../nostr/events';
 import {buildConversations, type Conversation} from '../dm/conversations';
 import type {DirectMessage} from '../dm/dm';
@@ -147,6 +148,12 @@ export class AppRuntime {
   private readonly sentByPeer = new Map<string, DirectMessage[]>();
   /** Cached hex pubkey, so the relay subscription plan can read it synchronously. */
   private myPubkey: string | undefined;
+  /**
+   * NIP-29 group ids the user has created or joined. Group state is off-firehose, so we must
+   * remember each id and re-open its scoped subscription on every relay (re)connect — that's
+   * what makes a created/joined group appear and survive a restart. Loaded in init().
+   */
+  private joinedGroups = new Set<string>();
 
   constructor(private readonly deps: AppRuntimeDeps) {
     this.outbox = new Outbox(deps.secureStorage);
@@ -185,6 +192,7 @@ export class AppRuntime {
     await this.outbox.load();
     await this.displayNames.load();
     await this.loadSentMessages();
+    this.joinedGroups = new Set(await loadJoinedGroups());
     // Rebuild DM conversations from persisted gift wraps so messages survive a restart.
     // (refreshInbox emits its own snapshot; falls through to emit() below when not enrolled.)
     if (this.enrolled) {
@@ -271,6 +279,39 @@ export class AppRuntime {
     for (const event of this.outbox.unsent()) {
       void this.deliver(event);
     }
+
+    // 3. Re-open scoped subscriptions for every group we belong to. Group state is off-firehose,
+    //    so without this the relay never re-streams our groups' 39002 member lists and they
+    //    vanish from the UI after a reconnect/restart.
+    this.resubscribeGroups();
+  }
+
+  /** Open the scoped relay subscription for each remembered group (idempotent). */
+  private resubscribeGroups(): void {
+    for (const groupId of this.joinedGroups) {
+      this.deps.subscribeGroup?.(groupId);
+    }
+  }
+
+  /**
+   * Remember a group and immediately open its scoped subscription, so its relay-emitted state
+   * (39000-39003) flows into the cache and it appears in the group list right away. Persisted so
+   * the subscription is re-opened on the next connect/restart.
+   */
+  private async trackGroup(groupId: string): Promise<void> {
+    if (!this.joinedGroups.has(groupId)) {
+      this.joinedGroups.add(groupId);
+      await saveJoinedGroups([...this.joinedGroups]);
+    }
+    this.deps.subscribeGroup?.(groupId);
+  }
+
+  /** Forget a group on leave: drop the subscription and stop re-subscribing on reconnect. */
+  private async untrackGroup(groupId: string): Promise<void> {
+    if (this.joinedGroups.delete(groupId)) {
+      await saveJoinedGroups([...this.joinedGroups]);
+    }
+    this.deps.unsubscribeGroup?.(groupId);
   }
 
   /**
@@ -594,6 +635,8 @@ export class AppRuntime {
     const groupId = newGroupId();
     const event = await this.identity.sign(buildGroupCreate(groupId, meta));
     await this.publishOptimistic(event);
+    // Subscribe so the relay's emitted 39000-39003 state flows in and the group shows up.
+    await this.trackGroup(groupId);
     return groupId;
   }
 
@@ -602,6 +645,7 @@ export class AppRuntime {
     if (!this.identity) return;
     const event = await this.identity.sign(buildGroupJoinRequest(groupId));
     await this.publishOptimistic(event);
+    await this.trackGroup(groupId);
   }
 
   /** Leave a group. */
@@ -609,6 +653,7 @@ export class AppRuntime {
     if (!this.identity) return;
     const event = await this.identity.sign(buildGroupLeaveRequest(groupId));
     await this.publishOptimistic(event);
+    await this.untrackGroup(groupId);
   }
 
   /** Admin action: add (or, with asAdmin, promote) a user to a group. */
