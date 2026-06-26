@@ -163,8 +163,8 @@ export function ConversationView({
           onChangeText={setDraft}
           placeholder="Message…"
           placeholderTextColor={colors.textMuted}
-          onSubmitEditing={send}
-          returnKeyType="send"
+          multiline
+          blurOnSubmit={false}
         />
         <Pressable style={s.sendBtn} onPress={send} accessibilityLabel="send-dm">
           <Text style={s.sendBtnText}>↑</Text>

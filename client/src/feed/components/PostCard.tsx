@@ -8,7 +8,7 @@
  * 3-dot menu copies the shareable NIP-19 identifier to clipboard.
  */
 import React, {useState} from 'react';
-import {Image, Modal, Pressable, StyleSheet, Text, View} from 'react-native';
+import {Modal, Pressable, StyleSheet, Text, View} from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
 import type {FeedItem} from '../feed';
 import type {VoteDirection} from '../voting';
@@ -17,11 +17,9 @@ import {colors, radius, space, type as typeScale, weight} from '../../ui/theme';
 import {RichText} from './RichText';
 import {SendProgress} from './SendProgress';
 import {LABEL_META} from '../labels';
-import {ImagePlaceholderCard} from './ImagePlaceholderCard';
 import {PollCard} from './PollCard';
 
 const MAX_BODY_LINES = 6;
-const AUTO_LOAD_THRESHOLD = 10; // images in posts 0–9 auto-load
 
 export interface PostCardProps {
   item: FeedItem;
@@ -51,7 +49,6 @@ export function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry,
   const [menuOpen, setMenuOpen] = useState(false);
   const [copied, setCopied] = useState(false);
 
-  const autoLoad = feedIndex < AUTO_LOAD_THRESHOLD;
 
   const copyLink = (): void => {
     // Copy as a nostr: URI so pasting it into a composer renders an embed card.
@@ -99,14 +96,6 @@ export function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry,
         />
       )}
 
-      {/* Embedded image — auto-load for first 10, placeholder for the rest */}
-      {!item.poll && item.imageUrl ? (
-        autoLoad ? (
-          <Image source={{uri: item.imageUrl}} style={s.image} resizeMode="cover" />
-        ) : (
-          <ImagePlaceholderCard url={item.imageUrl} />
-        )
-      ) : null}
 
       {/* Tags */}
       {item.tags.length > 0 && (

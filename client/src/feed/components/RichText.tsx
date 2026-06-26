@@ -11,6 +11,7 @@ import {StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-nati
 import {nip19} from 'nostr-tools';
 import {colors, type as typeScale, weight} from '../../ui/theme';
 import {LinkChip} from '../../ui/LinkChip';
+import {ImagePlaceholderCard} from './ImagePlaceholderCard';
 import {NostrLinkPreview, type NostrEventSummary} from '../../ui/NostrLinkPreview';
 
 /** NIP-21/27: a nostr:npub…/nprofile… mention → a short @handle for the chip. */
@@ -44,6 +45,10 @@ const INLINE =
   /(nostr:(?:npub1|nprofile1)[a-z0-9]+|\*\*[^*]+\*\*|__[^_]+__|\*[^*\n]+\*|_[^_\n]+_|`[^`\n]+`)/g;
 const MENTION = /^nostr:(?:npub1|nprofile1)[a-z0-9]+$/;
 
+// Markdown image syntax: ![alt](url). Extracted to inline image cards (never link bubbles).
+const IMAGE_MD = /!\[[^\]\n]*\]\((https?:\/\/[^)\s]+)\)/g;
+// A bare URL that points at an image file (so foreign posts with raw image links render too).
+const IMAGE_EXT = /\.(?:jpg|jpeg|png|gif|webp)(?:[?#]\S*)?$/i;
 // Link tokens, extracted from the body and rendered as chips.
 const LINK_RE = /\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)|(https?:\/\/[^\s]+)/g;
 // Quoted-post embeds (NIP-18/27).
@@ -54,15 +59,27 @@ interface LinkRef {
   label?: string;
 }
 
-/** Pull every link out of the content; return the link list and the text with links removed. */
-function extractLinks(content: string): {text: string; links: LinkRef[]} {
+/**
+ * Pull links and images out of the content. Markdown images and bare image-file URLs become
+ * `images`; everything else becomes a link chip. Returns the remaining text with both removed.
+ */
+function extractLinksAndImages(content: string): {text: string; links: LinkRef[]; images: string[]} {
   const links: LinkRef[] = [];
-  const text = content.replace(LINK_RE, (_m, title: string | undefined, mdUrl: string | undefined, bareUrl: string | undefined) => {
-    if (mdUrl) links.push({url: mdUrl, label: title});
-    else if (bareUrl) links.push({url: bareUrl});
+  const images: string[] = [];
+  // Strip Markdown images first so their inner URL never reaches the link matcher.
+  let work = content.replace(IMAGE_MD, (_m, url: string) => {
+    images.push(url);
     return '';
   });
-  return {text: text.replace(/[ \t]{2,}/g, ' '), links};
+  work = work.replace(LINK_RE, (_m, title: string | undefined, mdUrl: string | undefined, bareUrl: string | undefined) => {
+    if (mdUrl) links.push({url: mdUrl, label: title});
+    else if (bareUrl) {
+      if (IMAGE_EXT.test(bareUrl)) images.push(bareUrl);
+      else links.push({url: bareUrl});
+    }
+    return '';
+  });
+  return {text: work.replace(/[ \t]{2,}/g, ' '), links, images};
 }
 
 function renderInline(text: string, keyBase: string): React.ReactNode[] {
@@ -95,7 +112,7 @@ export function RichText({content, style, numberOfLines, onLookupEvent, onOpenNo
   const withoutEmbeds = onLookupEvent
     ? content.replace(EMBED_RE, m => { embeds.push(m); return ''; })
     : content;
-  const {text, links} = extractLinks(withoutEmbeds);
+  const {text, links, images} = extractLinksAndImages(withoutEmbeds);
   const lines = text.replace(/\n{3,}/g, '\n\n').split('\n');
   const hasText = text.trim().length > 0;
 
@@ -125,6 +142,9 @@ export function RichText({content, style, numberOfLines, onLookupEvent, onOpenNo
           })}
         </Text>
       )}
+      {images.map((url, i) => (
+        <ImagePlaceholderCard key={`img-${i}`} url={url} />
+      ))}
       {links.map((l, i) => (
         <LinkChip key={`lk-${i}`} url={l.url} label={l.label} />
       ))}

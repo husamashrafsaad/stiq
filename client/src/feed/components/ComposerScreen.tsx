@@ -58,8 +58,6 @@ export function ComposerScreen({
   const [linkDialogOpen, setLinkDialogOpen] = useState(false);
   const [linkTitle, setLinkTitle] = useState('');
   const [linkUrl, setLinkUrl] = useState('');
-  const [imageDialogOpen, setImageDialogOpen] = useState(false);
-  const [imageUrl, setImageUrl] = useState('');
   const [showPreview, setShowPreview] = useState(false);
   // Poll mode (NIP-88): body text is the question; options live here.
   const [pollMode, setPollMode] = useState(false);
@@ -186,23 +184,6 @@ export function ComposerScreen({
     setLinkDialogOpen(false);
     setLinkTitle('');
     setLinkUrl('');
-  };
-
-  /** Insert a bare image URL at the caret; the feed/preview render it as an image. */
-  const insertImage = (): void => {
-    let url = imageUrl.trim();
-    if (!url) return;
-    if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
-    setContent(prev => {
-      const sIdx = Math.max(0, Math.min(selection.start, selection.end, prev.length));
-      const eIdx = Math.min(Math.max(selection.start, selection.end), prev.length);
-      const pad = prev.slice(0, sIdx).endsWith('\n') || sIdx === 0 ? '' : '\n';
-      const next = `${prev.slice(0, sIdx)}${pad}${url}\n${prev.slice(eIdx)}`;
-      scheduleSave(title, next, tags);
-      return next;
-    });
-    setImageDialogOpen(false);
-    setImageUrl('');
   };
 
   const filledPollOptions = pollOptions.map(o => o.trim()).filter(Boolean);
@@ -333,13 +314,10 @@ export function ComposerScreen({
             </View>
           )}
 
-          {/* Insert toolbar: link, image, poll, and a published-preview toggle */}
+          {/* Insert toolbar: link, poll, and a published-preview toggle */}
           <View style={s.insertRow}>
             <Pressable style={s.linkInsertBtn} onPress={openLinkDialog}>
               <Text style={s.linkInsertText}>🔗 Link</Text>
-            </Pressable>
-            <Pressable style={s.linkInsertBtn} onPress={() => { setImageUrl(''); setImageDialogOpen(true); }}>
-              <Text style={s.linkInsertText}>🖼 Image</Text>
             </Pressable>
             {onCreatePoll && (
               <Pressable style={s.linkInsertBtn} onPress={() => { setPollMode(p => !p); setShowPreview(false); }}>
@@ -484,40 +462,6 @@ export function ComposerScreen({
                   style={[s.linkDialogBtn, s.linkDialogInsert, !linkUrl.trim() && s.linkDialogInsertDisabled]}
                   disabled={!linkUrl.trim()}
                   onPress={insertLink}>
-                  <Text style={s.linkDialogInsertText}>Insert</Text>
-                </Pressable>
-              </View>
-            </Pressable>
-          </Pressable>
-        </Modal>
-
-        {/* Insert-image dialog: image URL */}
-        <Modal
-          visible={imageDialogOpen}
-          transparent
-          animationType="fade"
-          onRequestClose={() => setImageDialogOpen(false)}>
-          <Pressable style={s.linkDialogOverlay} onPress={() => setImageDialogOpen(false)}>
-            <Pressable style={s.linkDialog} onPress={() => {}}>
-              <Text style={s.linkDialogTitle}>Insert image</Text>
-              <TextInput
-                style={s.linkDialogInput}
-                placeholder="https://example.com/image.jpg"
-                placeholderTextColor={colors.textMuted}
-                value={imageUrl}
-                onChangeText={setImageUrl}
-                autoCapitalize="none"
-                autoCorrect={false}
-                keyboardType="url"
-              />
-              <View style={s.linkDialogActions}>
-                <Pressable style={[s.linkDialogBtn, s.linkDialogCancel]} onPress={() => setImageDialogOpen(false)}>
-                  <Text style={s.linkDialogCancelText}>Cancel</Text>
-                </Pressable>
-                <Pressable
-                  style={[s.linkDialogBtn, s.linkDialogInsert, !imageUrl.trim() && s.linkDialogInsertDisabled]}
-                  disabled={!imageUrl.trim()}
-                  onPress={insertImage}>
                   <Text style={s.linkDialogInsertText}>Insert</Text>
                 </Pressable>
               </View>

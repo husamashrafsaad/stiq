@@ -61,6 +61,15 @@ function relativeTime(ts: number): string {
 
 const CONTENT_RE = /nostr:(?:nevent1|note1)[a-z0-9]+|https?:\/\/[^\s]+/g;
 
+const AVATAR_COLORS = ['#3b82f6', '#8b5cf6', '#ec4899', '#f59e0b', '#10b981', '#06b6d4', '#ef4444'];
+
+/** Deterministic avatar color from a pubkey, so each author has a stable identity color. */
+function pubkeyColor(pubkey: string): string {
+  let hash = 0;
+  for (let i = 0; i < pubkey.length; i++) hash = (hash * 31 + pubkey.charCodeAt(i)) | 0;
+  return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length];
+}
+
 function extractDomain(url: string): string {
   try { return new URL(url).hostname.replace(/^www\./, ''); }
   catch { return url.slice(0, 30); }
@@ -175,8 +184,16 @@ function MessageItem({
     }
   };
 
+  const avatarColor = pubkeyColor(event.pubkey);
+
   return (
     <View style={s.message}>
+      <View style={s.msgHeader}>
+        <View style={[s.avatar, {backgroundColor: avatarColor}]}>
+          <Text style={s.avatarText}>{event.pubkey.slice(0, 2).toUpperCase()}</Text>
+        </View>
+        <Text style={s.author}>{`${event.pubkey.slice(0, 8)}…${event.pubkey.slice(-4)}`}</Text>
+      </View>
       <MessageBody content={event.content} onLookupEvent={onLookupEvent} />
       <View style={s.metaRow}>
         <Text style={s.timestamp}>{relativeTime(event.created_at)}</Text>
@@ -206,8 +223,8 @@ function MessageItem({
                 onChangeText={setCommentDraft}
                 placeholder="Reply…"
                 placeholderTextColor={colors.textMuted}
-                onSubmitEditing={submitComment}
-                returnKeyType="send"
+                multiline
+                blurOnSubmit={false}
               />
               <Pressable
                 style={[s.commentSendBtn, !commentDraft.trim() && s.commentSendBtnDisabled]}
@@ -365,8 +382,8 @@ export function ChannelView({
               onSelectionChange={e => setSelection(e.nativeEvent.selection)}
               placeholder="Broadcast a message… (select text to format)"
               placeholderTextColor={colors.textMuted}
-              onSubmitEditing={send}
-              returnKeyType="send"
+              multiline
+              blurOnSubmit={false}
             />
             <Pressable style={s.sendBtn} onPress={send} accessibilityLabel="broadcast">
               <Text style={s.sendBtnText}>↑</Text>
@@ -394,11 +411,21 @@ const s = StyleSheet.create({
   empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.xl},
   emptyText: {color: colors.textSecondary, fontSize: typeScale.label},
   message: {
-    paddingHorizontal: space.md,
-    paddingVertical: space.sm,
-    borderBottomColor: colors.border,
-    borderBottomWidth: 1,
+    marginHorizontal: space.md,
+    marginTop: space.sm,
+    padding: space.md,
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.border,
   },
+  msgHeader: {flexDirection: 'row', alignItems: 'center', gap: space.sm, marginBottom: 6},
+  avatar: {
+    width: 28, height: 28, borderRadius: 14,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  avatarText: {color: '#ffffff', fontSize: typeScale.micro, fontWeight: weight.bold},
+  author: {color: colors.textSecondary, fontSize: typeScale.caption, fontWeight: weight.semibold},
   messageText: {color: colors.textPrimary, fontSize: typeScale.body, lineHeight: 22},
   metaRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 4},
   metaRight: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
@@ -466,7 +493,7 @@ const s = StyleSheet.create({
   dialogOpenText: {color: colors.onAccent, fontSize: typeScale.label, fontWeight: weight.bold},
   composer: {
     flexDirection: 'row',
-    alignItems: 'center',
+    alignItems: 'flex-end',
     padding: space.sm,
     gap: space.sm,
     borderTopWidth: 1,
@@ -475,11 +502,13 @@ const s = StyleSheet.create({
   input: {
     flex: 1,
     backgroundColor: colors.surface,
-    borderRadius: radius.pill,
+    borderRadius: radius.lg,
     paddingHorizontal: space.md,
-    paddingVertical: space.sm,
+    paddingTop: space.sm,
+    paddingBottom: space.sm,
     color: colors.textPrimary,
     fontSize: typeScale.body,
+    maxHeight: 140,
   },
   sendBtn: {
     width: 36, height: 36, borderRadius: 18,
