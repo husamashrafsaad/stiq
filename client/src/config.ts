@@ -16,6 +16,14 @@ export const DM_POW_DIFFICULTY = 20;
 export const AUTO_LOCK_MS = 5 * 60_000; // 5 minutes
 
 /**
+ * Feature flag: sync the feed via NIP-77 Negentropy reconciliation (pull only the missing-id
+ * delta) instead of the incremental-`since` REQ. The relay advertises NIP-77; the client falls
+ * back automatically to the legacy plan on any reconciliation error, so this is safe to toggle.
+ * Default OFF until validated on-device (Phase B); flip to true to enable reconciled sync.
+ */
+export const NEGENTROPY_SYNC = false as boolean;
+
+/**
  * Hard invariant: the client never opens a clearnet connection to the relay.
  * All transport goes through the bundled Tor daemon (PLAN.md §3.2, Step 4).
  */

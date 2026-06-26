@@ -33,9 +33,9 @@ import {createEncryptedEventStore} from './src/nostr/sqliteFactory';
 import {createSecureStorage} from './src/keys';
 import type {SecureStorage} from './src/keys/keystore';
 import {RelayClient} from './src/nostr/RelayClient';
-import {createFeedAndDmPlan} from './src/nostr/subscriptionPlan';
+import {createFeedAndDmPlan, buildFeedFilter, FEED_KINDS} from './src/nostr/subscriptionPlan';
 import {createTorRelaySocket} from './src/nostr/torSocket';
-import {RELAY_ONION_WS} from './src/config';
+import {RELAY_ONION_WS, NEGENTROPY_SYNC} from './src/config';
 import {fetchFreshBridges} from './src/tor/bridgeFetch';
 import {
   BRIDGE_LADDER,
@@ -556,8 +556,27 @@ function App(): React.JSX.Element {
           // Incremental, privacy-preserving subscription: pull the feed only since the cache
           // high-water mark, and DMs scoped to this user with rotating decoy recipients (cover
           // traffic) so the relay can't isolate which npub is checking its inbox.
+          // NIP-77 (feature-flagged): reconcile the feed against the relay and fetch only the
+          // missing-id delta instead of re-streaming overlapping history. The plan omits the
+          // feed sub (negentropy owns it) and any reconciliation error falls back to the legacy
+          // incremental feed REQ — so flag OFF is byte-identical to the previous behaviour.
           relay = new RelayClient(socket, store, {
-            plan: createFeedAndDmPlan({store, getMyPubkey: () => runtime.getPubkey()}),
+            plan: createFeedAndDmPlan({
+              store,
+              getMyPubkey: () => runtime.getPubkey(),
+              omitFeed: NEGENTROPY_SYNC,
+            }),
+            negentropy: NEGENTROPY_SYNC
+              ? {
+                  subId: 'feed',
+                  filter: {kinds: FEED_KINDS},
+                  getItems: () =>
+                    store
+                      .query({kinds: FEED_KINDS})
+                      .map(e => ({id: e.id, timestamp: e.created_at})),
+                  fallbackFilter: () => buildFeedFilter(store),
+                }
+              : undefined,
           });
           // A live onion circuit is proven by EITHER a delivered EVENT or an EOSE. EOSE means the
           // relay accepted our subscription and finished its (possibly EMPTY) backlog — which is a

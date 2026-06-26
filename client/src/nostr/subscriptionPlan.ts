@@ -19,6 +19,7 @@
  */
 import type {EventStore} from './store';
 import type {Subscription, SubscriptionPlan} from './RelayClient';
+import type {ReqFilter} from './protocol';
 import {Kind} from './events';
 import {pickRandom} from '../tor/bridges';
 
@@ -48,6 +49,11 @@ export interface FeedAndDmPlanOptions {
   decoyCount?: number;
   /** Test seam for deterministic decoy selection. Defaults to pickRandom. */
   sample?: <T>(arr: readonly T[], n: number) => T[];
+  /**
+   * Omit the feed subscription. Set when NIP-77 reconciliation handles the feed instead, so the
+   * plan returns only the DM sub (the feed is synced via RelayClient's negentropy path).
+   */
+  omitFeed?: boolean;
 }
 
 const DEFAULT_OVERLAP_SECONDS = 300;
@@ -85,9 +91,30 @@ export function decoyPool(store: EventStore, exclude: string | undefined): strin
 }
 
 /**
+ * The legacy incremental feed filter: ask only for events `since` the cache high-water mark, or
+ * a bounded `limit` on a cold cache. Shared by the plan and the NIP-77 fallback so they can't
+ * drift apart.
+ */
+export function buildFeedFilter(
+  store: EventStore,
+  overlapSeconds = DEFAULT_OVERLAP_SECONDS,
+  feedLimit = DEFAULT_FEED_LIMIT,
+): ReqFilter {
+  const filter: ReqFilter = {kinds: FEED_KINDS};
+  const since = highWaterSince(store, FEED_KINDS, overlapSeconds);
+  if (since !== undefined) {
+    filter.since = since;
+  } else {
+    filter.limit = feedLimit;
+  }
+  return filter;
+}
+
+/**
  * Build a plan with a single incremental feed subscription plus, when enrolled, a DM
  * subscription that is either scoped+decoyed (warm, enough members known) or an unscoped
- * firehose (cold, can't camouflage yet).
+ * firehose (cold, can't camouflage yet). With `omitFeed`, the feed sub is dropped (NIP-77
+ * reconciliation handles the feed instead).
  */
 export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPlan {
   const overlap = opts.overlapSeconds ?? DEFAULT_OVERLAP_SECONDS;
@@ -98,15 +125,10 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
   return () => {
     const subs: Subscription[] = [];
 
-    // 1. Feed: incremental since, or bounded on a cold cache.
-    const feedFilter: Subscription['filter'] = {kinds: FEED_KINDS};
-    const feedSince = highWaterSince(opts.store, FEED_KINDS, overlap);
-    if (feedSince !== undefined) {
-      feedFilter.since = feedSince;
-    } else {
-      feedFilter.limit = feedLimit;
+    // 1. Feed: incremental since, or bounded on a cold cache (unless NIP-77 owns the feed).
+    if (!opts.omitFeed) {
+      subs.push({subId: 'feed', filter: buildFeedFilter(opts.store, overlap, feedLimit)});
     }
-    subs.push({subId: 'feed', filter: feedFilter});
 
     // 2. DMs: only when we know who we are.
     const me = opts.getMyPubkey();

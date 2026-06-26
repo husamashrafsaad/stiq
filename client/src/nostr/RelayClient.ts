@@ -15,10 +15,36 @@ import {
   closeMessage,
   eventMessage,
   countMessage,
+  negOpenMessage,
+  negMsgMessage,
+  negCloseMessage,
   type ReqFilter,
 } from './protocol';
+import {Negentropy, NegentropyStorage, type Item as NegItem} from './negentropy';
 import type {RelaySocket} from './socket';
 import type {EventStore} from './store';
+
+/**
+ * NIP-77 set-reconciliation for the feed, an alternative to the incremental-`since` REQ. When
+ * provided, the feed is synced by reconciling against the relay and fetching only the missing
+ * ids (a bandwidth win over Tor) — and the injected `plan` must OMIT the feed sub. Any error
+ * (NEG-ERR, a relay without NIP-77, a parse failure, or timeout) silently falls back to a
+ * normal feed REQ built from `fallbackFilter`, so this can never regress existing sync.
+ */
+export interface NegentropySyncOptions {
+  /** Sub id for the reconciliation session and its fallback REQ. Defaults to 'feed'. */
+  subId?: string;
+  /** Filter describing the full feed set to reconcile (e.g. feed kinds, optional limit). */
+  filter: ReqFilter;
+  /** Snapshot of locally-cached {id, timestamp} for the feed kinds, taken at connect time. */
+  getItems: () => NegItem[];
+  /** The legacy incremental feed REQ to fall back to on any reconciliation error. */
+  fallbackFilter: () => ReqFilter;
+  /** Outbound frame-size cap in bytes (0 = unlimited). */
+  frameSizeLimit?: number;
+  /** Abort reconciliation and fall back after this many ms. */
+  timeoutMs?: number;
+}
 
 /** A single REQ to open on (re)connect: a subscription id and its NIP-01 filter. */
 export interface Subscription {
@@ -49,6 +75,8 @@ export interface RelayClientOptions {
   plan?: SubscriptionPlan;
   /** Publish acknowledgement timeout (ms). */
   publishTimeoutMs?: number;
+  /** Enable NIP-77 feed reconciliation (with automatic fallback). Absent = legacy sync. */
+  negentropy?: NegentropySyncOptions;
 }
 
 /** Relay response to a published event (the OK frame). */
@@ -86,6 +114,15 @@ export class RelayClient {
   private pendingSubs = new Set<string>();
   private synced = false;
 
+  // ── NIP-77 feed reconciliation (optional; falls back to a normal feed REQ on any error) ──
+  private readonly negOptions?: NegentropySyncOptions;
+  private readonly negSubId: string;
+  private readonly negTimeoutMs: number;
+  private neg: Negentropy | null = null;
+  private negActive = false;
+  private negNeed: string[] = [];
+  private negTimer?: ReturnType<typeof setTimeout>;
+
   constructor(
     private readonly socket: RelaySocket,
     private readonly store: EventStore,
@@ -98,6 +135,9 @@ export class RelayClient {
     this.overlapSeconds = options.overlapSeconds ?? DEFAULT_OVERLAP_SECONDS;
     this.plan = options.plan ?? (() => this.defaultPlan());
     this.publishTimeoutMs = options.publishTimeoutMs ?? DEFAULT_PUBLISH_TIMEOUT_MS;
+    this.negOptions = options.negentropy;
+    this.negSubId = options.negentropy?.subId ?? 'feed';
+    this.negTimeoutMs = options.negentropy?.timeoutMs ?? 30_000;
     this.socket.onOpen(() => this.sendSubscribe());
     this.socket.onMessage(data => this.handleMessage(data));
   }
@@ -200,8 +240,14 @@ export class RelayClient {
   private sendSubscribe(): void {
     const subs = this.plan();
     this.synced = false;
-    this.knownSubIds = new Set(subs.map(s => s.subId));
-    this.pendingSubs = new Set(subs.map(s => s.subId));
+    this.clearNegentropy(); // drop any half-open session from a previous connection
+    const subIds = subs.map(s => s.subId);
+    // With NIP-77 enabled the feed is reconciled on `negSubId` (the injected plan omits the
+    // feed sub); that session still counts toward "synced" so onSynced waits for it.
+    const useNeg = this.negOptions != null;
+    const all = useNeg ? [...subIds, this.negSubId] : subIds;
+    this.knownSubIds = new Set(all);
+    this.pendingSubs = new Set(all);
     if (this.pendingSubs.size === 0) {
       this.markSynced();
       return;
@@ -209,6 +255,108 @@ export class RelayClient {
     for (const {subId, filter} of subs) {
       this.socket.send(reqMessage(subId, [filter]));
     }
+    if (useNeg) {
+      this.startNegentropy();
+    }
+  }
+
+  /** Open a NIP-77 reconciliation session for the feed. Falls back on any synchronous error. */
+  private startNegentropy(): void {
+    const opts = this.negOptions;
+    if (!opts) return;
+    try {
+      const storage = NegentropyStorage.fromItems(opts.getItems());
+      this.neg = new Negentropy(storage, opts.frameSizeLimit ?? 0);
+      this.negNeed = [];
+      this.negActive = true;
+      this.socket.send(negOpenMessage(this.negSubId, opts.filter, this.neg.initiate()));
+      this.negTimer = setTimeout(() => this.negFallback(), this.negTimeoutMs);
+      // Don't let the fallback timer keep a Node process (tests) alive; no-op on RN.
+      (this.negTimer as {unref?: () => void}).unref?.();
+    } catch {
+      this.negFallback();
+    }
+  }
+
+  /** Drive one reconciliation round; finish (and fetch the delta) or send the next message. */
+  private handleNegMsg(message: string): void {
+    if (!this.neg) {
+      return;
+    }
+    try {
+      const {output, need} = this.neg.reconcile(message);
+      if (need.length > 0) {
+        this.negNeed.push(...need);
+      }
+      if (output === null) {
+        this.finishNegentropy();
+      } else {
+        this.socket.send(negMsgMessage(this.negSubId, output));
+      }
+    } catch {
+      this.negFallback();
+    }
+  }
+
+  /** Reconciliation complete: close the session, fetch the missing ids, mark the feed synced. */
+  private finishNegentropy(): void {
+    if (!this.negActive) {
+      return;
+    }
+    this.negActive = false;
+    this.clearNegTimer();
+    this.neg = null;
+    try { this.socket.send(negCloseMessage(this.negSubId)); } catch { /* socket gone */ }
+    if (this.negNeed.length > 0) {
+      this.fetchById(this.negNeed); // missing events stream in via short id-scoped REQs
+      this.negNeed = [];
+    }
+    if (this.pendingSubs.delete(this.negSubId) && this.pendingSubs.size === 0) {
+      this.markSynced();
+    }
+  }
+
+  /**
+   * Regression firewall: abandon reconciliation and sync the feed with the legacy incremental
+   * REQ instead. The fallback REQ reuses `negSubId`, which is already in pendingSubs/knownSubIds,
+   * so its EVENTs ingest and its EOSE drives markSynced — behaviour identical to legacy sync.
+   */
+  private negFallback(): void {
+    if (!this.negActive) {
+      return;
+    }
+    this.negActive = false;
+    this.clearNegTimer();
+    this.neg = null;
+    this.negNeed = [];
+    const opts = this.negOptions;
+    try {
+      this.socket.send(negCloseMessage(this.negSubId)); // tidy any half-open session
+      if (opts) {
+        this.socket.send(reqMessage(this.negSubId, [opts.fallbackFilter()]));
+        return; // negSubId stays pending until its EOSE arrives
+      }
+    } catch {
+      /* socket gone — fall through to clear the pending slot */
+    }
+    // No fallback possible (no opts, or socket gone): don't hang "unsynced" forever.
+    if (this.pendingSubs.delete(this.negSubId) && this.pendingSubs.size === 0) {
+      this.markSynced();
+    }
+  }
+
+  private clearNegTimer(): void {
+    if (this.negTimer !== undefined) {
+      clearTimeout(this.negTimer);
+      this.negTimer = undefined;
+    }
+  }
+
+  private clearNegentropy(): void {
+    this.negActive = false;
+    this.clearNegTimer();
+    this.neg = null;
+    this.negNeed = [];
   }
 
   private markSynced(): void {
@@ -244,6 +392,10 @@ export class RelayClient {
         this.pendingCounts.delete(msg.subId);
         pending(msg.count);
       }
+    } else if (msg.type === 'NEG-MSG' && this.negActive && msg.subId === this.negSubId) {
+      this.handleNegMsg(msg.message);
+    } else if (msg.type === 'NEG-ERR' && this.negActive && msg.subId === this.negSubId) {
+      this.negFallback();
     }
   }
 

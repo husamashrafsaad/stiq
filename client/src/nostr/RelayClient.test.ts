@@ -1,7 +1,8 @@
 import {finalizeEvent, generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
-import {RelayClient} from './RelayClient';
+import {RelayClient, type NegentropySyncOptions} from './RelayClient';
 import {InMemoryEventStore} from './store';
 import {FakeRelaySocket} from './socket.fake';
+import {Negentropy, NegentropyStorage} from './negentropy';
 
 function makePost(content: string, createdAt: number): Event {
   const sk = generateSecretKey();
@@ -180,5 +181,148 @@ describe('RelayClient', () => {
     expect(result.accepted).toBe(false);
     expect(result.message).toMatch(/not a member/);
     expect(store.has(event.id)).toBe(false);
+  });
+});
+
+describe('RelayClient NIP-77 reconciliation', () => {
+  const FEED_KINDS = [1, 7, 1111, 1984];
+
+  /** Build the negentropy option wiring the client's feed reconciliation to the test store. */
+  function negOptions(store: InMemoryEventStore, fallback: () => {kinds: number[]; since?: number}): NegentropySyncOptions {
+    return {
+      subId: 'feed',
+      filter: {kinds: FEED_KINDS},
+      getItems: () => store.query({kinds: [1]}).map(e => ({id: e.id, timestamp: e.created_at})),
+      fallbackFilter: fallback,
+    };
+  }
+
+  /** Act as the relay: answer every NEG-OPEN/NEG-MSG using the server-role engine until close. */
+  function driveRelay(socket: FakeRelaySocket, server: Negentropy): void {
+    let idx = 0;
+    for (let guard = 0; guard < 100; guard++) {
+      if (idx >= socket.sent.length) break;
+      const frame = JSON.parse(socket.sent[idx++]!);
+      if (frame[0] === 'NEG-OPEN') {
+        socket.emit(JSON.stringify(['NEG-MSG', 'feed', server.reconcile(frame[3]).output]));
+      } else if (frame[0] === 'NEG-MSG') {
+        socket.emit(JSON.stringify(['NEG-MSG', 'feed', server.reconcile(frame[2]).output]));
+      } else if (frame[0] === 'NEG-CLOSE') {
+        return;
+      }
+    }
+  }
+
+  it('reconciles the feed and fetches only the missing-id delta', () => {
+    const store = new InMemoryEventStore();
+    const local = [makePost('a', 1000), makePost('b', 1001), makePost('c', 1002)];
+    for (const e of local) store.save(e);
+    // The relay holds everything local plus three events we don't have.
+    const extras = [makePost('x', 1003), makePost('y', 1004), makePost('z', 1005)];
+    const server = new Negentropy(
+      NegentropyStorage.fromItems(
+        [...local, ...extras].map(e => ({id: e.id, timestamp: e.created_at})),
+      ),
+    );
+
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, store, {
+      plan: () => [], // feed is owned by negentropy; no DM in this test
+      negentropy: negOptions(store, () => ({kinds: FEED_KINDS, since: 900})),
+    });
+    let synced = false;
+    client.onSynced(() => (synced = true));
+
+    socket.simulateOpen();
+    // Opens with NEG-OPEN, not a feed REQ.
+    expect(JSON.parse(socket.sent[0]!)[0]).toBe('NEG-OPEN');
+
+    driveRelay(socket, server);
+
+    const frames = socket.sent.map(s => JSON.parse(s));
+    // Exactly one id-scoped fetch REQ, carrying precisely the three missing ids.
+    const idReq = frames.find(f => f[0] === 'REQ' && f[2] && Array.isArray(f[2].ids));
+    expect(idReq).toBeDefined();
+    expect(new Set(idReq[2].ids)).toEqual(new Set(extras.map(e => e.id)));
+    // No legacy since-based feed REQ was opened (the fallback did not fire).
+    expect(frames.some(f => f[0] === 'REQ' && f[2] && 'since' in f[2])).toBe(false);
+    expect(synced).toBe(true);
+  });
+
+  it('finds nothing to fetch when already in sync', () => {
+    const store = new InMemoryEventStore();
+    const local = [makePost('a', 1000), makePost('b', 1001)];
+    for (const e of local) store.save(e);
+    const server = new Negentropy(
+      NegentropyStorage.fromItems(local.map(e => ({id: e.id, timestamp: e.created_at}))),
+    );
+
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, store, {
+      plan: () => [],
+      negentropy: negOptions(store, () => ({kinds: FEED_KINDS, since: 900})),
+    });
+    let synced = false;
+    client.onSynced(() => (synced = true));
+
+    socket.simulateOpen();
+    driveRelay(socket, server);
+
+    const frames = socket.sent.map(s => JSON.parse(s));
+    expect(frames.some(f => f[0] === 'REQ' && f[2] && Array.isArray(f[2].ids))).toBe(false);
+    expect(synced).toBe(true);
+  });
+
+  it('falls back to the legacy feed REQ when the relay returns NEG-ERROR', () => {
+    const store = new InMemoryEventStore();
+    store.save(makePost('a', 5000));
+
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, store, {
+      plan: () => [],
+      negentropy: negOptions(store, () => ({kinds: FEED_KINDS, since: 4700})),
+    });
+    let synced = false;
+    client.onSynced(() => (synced = true));
+
+    socket.simulateOpen();
+    expect(JSON.parse(socket.sent[0]!)[0]).toBe('NEG-OPEN');
+
+    // Relay rejects the reconciliation session.
+    socket.emit(JSON.stringify(['NEG-ERROR', 'feed', 'blocked']));
+
+    const frames = socket.sent.map(s => JSON.parse(s));
+    // The legacy incremental feed REQ is opened as a firewall.
+    expect(frames).toContainEqual(['REQ', 'feed', {kinds: FEED_KINDS, since: 4700}]);
+    expect(synced).toBe(false); // waits for the fallback sub's EOSE
+
+    socket.emitEose('feed');
+    expect(synced).toBe(true);
+  });
+
+  it('falls back when reconciliation does not finish before the timeout', () => {
+    jest.useFakeTimers();
+    try {
+      const store = new InMemoryEventStore();
+      store.save(makePost('a', 5000));
+      const socket = new FakeRelaySocket();
+      const client = new RelayClient(socket, store, {
+        plan: () => [],
+        negentropy: {...negOptions(store, () => ({kinds: FEED_KINDS, since: 4700})), timeoutMs: 10_000},
+      });
+      let synced = false;
+      client.onSynced(() => (synced = true));
+
+      socket.simulateOpen();
+      // Relay never answers the NEG-OPEN.
+      jest.advanceTimersByTime(10_001);
+
+      const frames = socket.sent.map(s => JSON.parse(s));
+      expect(frames).toContainEqual(['REQ', 'feed', {kinds: FEED_KINDS, since: 4700}]);
+      socket.emitEose('feed');
+      expect(synced).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
