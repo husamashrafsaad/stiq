@@ -95,6 +95,17 @@ describe('AppRuntime NIP-29 group actions', () => {
     expect(subscribed).not.toContain(groupId);
   });
 
+  it('leaving a group you own removes it from your list (relay forbids owner-leave)', async () => {
+    const {runtime} = await enrolledRuntime();
+    const groupId = await runtime.createGroup({name: 'Mine'});
+    expect(runtime.getSnapshot().groups.map(g => g.id)).toContain(groupId);
+
+    // Even though the relay rejects an owner's 9022, the group must disappear from the owner's
+    // own view — the exact "leaving isn't leaving" bug.
+    await runtime.leaveGroup(groupId);
+    expect(runtime.getSnapshot().groups.map(g => g.id)).not.toContain(groupId);
+  });
+
   it('postToGroup publishes an h-tagged kind-9 chat', async () => {
     const {runtime, published} = await enrolledRuntime();
     await runtime.postToGroup('g1', 'hello group');
@@ -127,6 +138,9 @@ describe('AppRuntime NIP-29 group actions', () => {
     const {runtime, store} = await enrolledRuntime();
     const me = runtime.getSnapshot().currentUserPubkey!;
     expect(me).toBeTruthy();
+
+    // The viewer joins g1 (local membership intent drives the visible list).
+    await runtime.joinGroup('g1');
 
     // Seed the relay-generated state naming the current user as an admin+member of g1.
     const state = (kind: number, tags: string[][]): Event =>

@@ -240,6 +240,32 @@ export function myGroupSummaries(store: EventStore, myPubkey: string | undefined
   return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
+/**
+ * Summaries for an explicit set of group ids the viewer has locally joined/created. Unlike
+ * {@link myGroupSummaries} (which scans cached 39002 for the viewer's pubkey), this is driven by
+ * local membership *intent* so the list is authoritative for the viewer: leaving removes a group
+ * immediately even when the relay won't drop the viewer (e.g. an OWNER, whom NIP-29 forbids from
+ * leaving). State (name/members/admin) is still read from cache; a group whose state hasn't
+ * arrived yet shows a placeholder until its 39000/39002 stream in.
+ */
+export function groupSummariesForIds(
+  store: EventStore,
+  ids: Iterable<string>,
+  myPubkey: string | undefined,
+): GroupSummary[] {
+  const out: GroupSummary[] = [];
+  for (const id of ids) {
+    const meta = groupState(store, id);
+    out.push({
+      id,
+      name: meta?.name ?? 'group',
+      memberCount: groupMembers(store, id).length,
+      isAdmin: !!myPubkey && isGroupAdmin(store, id, myPubkey),
+    });
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
 // ── NIP-11 capability gate ────────────────────────────────────────────────────────────────
 
 /** Extract supported_nips from a parsed NIP-11 relay information document. */

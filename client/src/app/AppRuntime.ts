@@ -46,7 +46,7 @@ import {
   buildGroupAddUser,
   buildGroupRemoveUser,
   buildGroupEditMetadata,
-  myGroupSummaries,
+  groupSummariesForIds,
   groupMembers as groupMembersOf,
   groupAdmins as groupAdminsOf,
   groupState as groupStateOf,
@@ -304,14 +304,21 @@ export class AppRuntime {
       await saveJoinedGroups([...this.joinedGroups]);
     }
     this.deps.subscribeGroup?.(groupId);
+    this.emit(); // group appears in the list immediately (placeholder until state streams in)
   }
 
-  /** Forget a group on leave: drop the subscription and stop re-subscribing on reconnect. */
+  /**
+   * Forget a group on leave: remove it from the viewer's list *immediately* (optimistic), drop the
+   * subscription, and stop re-subscribing on reconnect. Local-intent removal is what makes "Leave"
+   * work even for an OWNER, whom the relay forbids from leaving — the group still exists server-side
+   * but disappears from this user's view, which is the behaviour they expect.
+   */
   private async untrackGroup(groupId: string): Promise<void> {
     if (this.joinedGroups.delete(groupId)) {
       await saveJoinedGroups([...this.joinedGroups]);
     }
     this.deps.unsubscribeGroup?.(groupId);
+    this.emit();
   }
 
   /**
@@ -401,7 +408,9 @@ export class AppRuntime {
       inbox: this.enrolled ? this.inbox : [],
       channels: this.enrolled ? this.listChannels() : [],
       subscribedChannelIds: this.enrolled ? this.subscribedChannelSet() : [],
-      groups: this.enrolled ? myGroupSummaries(this.deps.store, this.myPubkey) : [],
+      groups: this.enrolled
+        ? groupSummariesForIds(this.deps.store, this.joinedGroups, this.myPubkey)
+        : [],
       currentUserPubkey: this.enrolled ? (this.myPubkey ?? null) : null,
       isModerator:
         this.enrolled && this.myPubkey
