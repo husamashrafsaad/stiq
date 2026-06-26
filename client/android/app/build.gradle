@@ -144,4 +144,9 @@ dependencies {
 
     // WorkManager for jittered background sync (periodic wake/drain/sleep cycle)
     implementation("androidx.work:work-runtime-ktx:2.9.1")
+
+    // androidx.webkit ProxyController — routes the opt-in full-page WebView through Tor's
+    // HTTPTunnelPort (StiqWebProxy). Without this a WebView would use the OS network stack
+    // and leak the user's real IP (PLAN.md §3.2).
+    implementation("androidx.webkit:webkit:1.11.0")
 }

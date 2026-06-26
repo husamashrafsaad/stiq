@@ -106,6 +106,7 @@ export function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry,
           style={s.content}
           numberOfLines={MAX_BODY_LINES}
           content={item.content}
+          imageMetas={item.images}
           onLookupEvent={onLookupEvent}
           onOpenNostrPost={onOpenNostrPost}
         />

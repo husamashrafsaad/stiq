@@ -25,9 +25,11 @@ import {newDraftId} from '../drafts';
 import {normalizeTag} from '../tags';
 import {availableLabels, LABEL_META, type PostLabel} from '../labels';
 import {DEFAULT_TAG_POLICY, type TagPolicy} from '../tagPolicy';
+import {launchImageLibrary} from 'react-native-image-picker';
 import {FormatToolbar} from './FormatToolbar';
 import {PostBody} from './PostBody';
 import {newOptionId} from '../polls';
+import type {ImageMeta} from '../../nostr/imeta';
 
 export interface ComposerScreenProps {
   visible: boolean;
@@ -35,6 +37,8 @@ export interface ComposerScreenProps {
   onSubmit: (content: string, tags: string[], title?: string, label?: PostLabel) => void;
   /** Publish a NIP-88 poll instead of a post. */
   onCreatePoll?: (question: string, options: {id: string; label: string}[], type: 'singlechoice' | 'multiplechoice', endsAt?: number) => void;
+  /** Upload a picked image (base64) over Tor; returns its NIP-94 imeta. Absent → no image button. */
+  onUploadImage?: (base64: string) => Promise<ImageMeta>;
   draftStore?: DraftStoreApi;
   /** Pre-fill from a saved draft. */
   initialDraft?: Draft;
@@ -49,10 +53,12 @@ export function ComposerScreen({
   onClose,
   onSubmit,
   onCreatePoll,
+  onUploadImage,
   draftStore,
   initialDraft,
   tagPolicy = DEFAULT_TAG_POLICY,
 }: ComposerScreenProps): React.JSX.Element {
+  const [uploading, setUploading] = useState(false);
   const [title, setTitle] = useState(initialDraft?.title ?? '');
   const [content, setContent] = useState(initialDraft?.content ?? '');
   const [tagDraft, setTagDraft] = useState('');
@@ -193,6 +199,28 @@ export function ComposerScreen({
     setLinkUrl('');
   };
 
+  /** Pick an image, upload it over Tor (EXIF-stripped, hashed, BlurHashed), insert markdown. */
+  const pickAndUploadImage = async (): Promise<void> => {
+    if (!onUploadImage || uploading) return;
+    try {
+      const res = await launchImageLibrary({mediaType: 'photo', includeBase64: true, selectionLimit: 1});
+      const asset = res.assets?.[0];
+      if (!asset?.base64) return;
+      setUploading(true);
+      const meta = await onUploadImage(asset.base64);
+      const alt = (asset.fileName ?? 'image').replace(/[[\]()]/g, '');
+      setContent(prev => {
+        const next = `${prev}${prev && !prev.endsWith('\n') ? '\n' : ''}![${alt}](${meta.url})\n`;
+        scheduleSave(title, next, tags);
+        return next;
+      });
+    } catch (e) {
+      Alert.alert('Upload failed', e instanceof Error ? e.message : 'Could not upload image');
+    } finally {
+      setUploading(false);
+    }
+  };
+
   const filledPollOptions = pollOptions.map(o => o.trim()).filter(Boolean);
 
   const handlePublish = (): void => {
@@ -326,6 +354,13 @@ export function ComposerScreen({
             <Pressable style={s.linkInsertBtn} onPress={openLinkDialog}>
               <Text style={s.linkInsertText}>🔗 Link</Text>
             </Pressable>
+            {onUploadImage && (
+              <Pressable style={s.linkInsertBtn} onPress={pickAndUploadImage} disabled={uploading}>
+                <Text style={[s.linkInsertText, uploading && s.linkInsertActive]}>
+                  {uploading ? '⬆ Uploading…' : '🖼 Image'}
+                </Text>
+              </Pressable>
+            )}
             {onCreatePoll && (
               <Pressable style={s.linkInsertBtn} onPress={() => { setPollMode(p => !p); setShowPreview(false); }}>
                 <Text style={[s.linkInsertText, pollMode && s.linkInsertActive]}>📊 Poll</Text>

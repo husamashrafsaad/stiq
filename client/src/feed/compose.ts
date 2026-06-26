@@ -7,13 +7,18 @@ import {Kind} from '../nostr/events';
 import type {UnsignedEvent} from '../keys/keystore';
 import {normalizeTags} from './tags';
 import {LABEL_NAMESPACE, isPostLabel, type PostLabel} from './labels';
+import {buildImetaTag, type ImageMeta} from '../nostr/imeta';
 
 export interface Signer {
   sign(unsigned: UnsignedEvent): Promise<Event>;
 }
 
-/** Build an unsigned kind-1 post with normalized `t` tags. Throws on empty content. */
-export function buildPost(content: string, tags: string[] = []): UnsignedEvent {
+/**
+ * Build an unsigned kind-1 post with normalized `t` tags. Throws on empty content.
+ * `images` (NIP-94 imeta) are attached as `imeta` tags so referenced media carries its
+ * BlurHash + sha256 to every reader (leak-free preview + hash-pinned download).
+ */
+export function buildPost(content: string, tags: string[] = [], images: ImageMeta[] = []): UnsignedEvent {
   const trimmed = content.trim();
   if (!trimmed) {
     throw new Error('post content is empty');
@@ -21,14 +26,19 @@ export function buildPost(content: string, tags: string[] = []): UnsignedEvent {
   return {
     kind: Kind.Post,
     created_at: Math.floor(Date.now() / 1000),
-    tags: normalizeTags(tags).map(t => ['t', t]),
+    tags: [...normalizeTags(tags).map(t => ['t', t]), ...images.map(buildImetaTag)],
     content: trimmed,
   };
 }
 
 /** Sign a post via the keystore. The result is ready to publish to the relay. */
-export function publishPost(signer: Signer, content: string, tags: string[] = []): Promise<Event> {
-  return signer.sign(buildPost(content, tags));
+export function publishPost(
+  signer: Signer,
+  content: string,
+  tags: string[] = [],
+  images: ImageMeta[] = [],
+): Promise<Event> {
+  return signer.sign(buildPost(content, tags, images));
 }
 
 /**

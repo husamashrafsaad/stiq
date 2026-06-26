@@ -57,6 +57,7 @@ import {
 } from './src/tor/bridgeCache';
 import {workManager} from './src/background/syncTask';
 import type {Draft, DraftStoreApi} from './src/feed/drafts';
+import {setMediaService, createMediaService} from './src/media/mediaService';
 
 function tryCreateSecureStorage(): SecureStorage | null {
   try {
@@ -149,6 +150,11 @@ function App(): React.JSX.Element {
     // live bridge to load the consensus, short enough that a dead-bridge stall fails fast and
     // we retry instead of hanging for minutes.
     const manager = createTorManager({transport: 'webtunnel', bootstrapTimeoutMs: 90_000});
+
+    // Bind the media service to this manager so images and links fetch over Tor (never the OS
+    // network stack). Torn down on unmount so a stale manager can't be used.
+    setMediaService(createMediaService(manager));
+    cleanups.push(() => setMediaService(null));
 
     // Deadline for the "warm" path (cached bridges + warm Tor dataDir). It must be generous:
     // cached bridges that reach the consensus stage (~25%) are working but routinely need
@@ -802,6 +808,13 @@ function App(): React.JSX.Element {
         const notice = title ? null : runtimeRef.current?.checkLimit('posts');
         if (notice) { Alert.alert('Limit reached', notice); return; }
         void runtimeRef.current?.post(content, tags, title, label);
+      }}
+      onUploadImage={base64 => {
+        const rt = runtimeRef.current;
+        if (!rt) {
+          return Promise.reject(new Error('not ready'));
+        }
+        return rt.uploadImage(base64);
       }}
       onSendDm={(peer, text) => {
         void runtimeRef.current?.sendDM(peer, text);

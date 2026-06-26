@@ -68,6 +68,7 @@ export interface AppShellProps {
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   onVotePoll?: (pollId: string, optionIds: string[]) => void;
   onCreatePoll?: (question: string, options: {id: string; label: string}[], type: 'singlechoice' | 'multiplechoice', endsAt?: number) => void;
+  onUploadImage?: (base64: string) => Promise<import('../nostr/imeta').ImageMeta>;
   onCreateChannel: (meta: ChannelMetadata) => void;
   onPostToChannel: (channelId: string, content: string) => void;
   subscribedChannelIds?: string[];
@@ -157,6 +158,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onRetry={props.onRetry}
           onCancelSend={props.onCancelSend}
           onSubmit={props.onSubmit}
+          onUploadImage={props.onUploadImage}
           onSendDm={props.onSendDm}
           onVote={props.onVote}
           onVotePoll={props.onVotePoll}
