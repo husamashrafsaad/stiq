@@ -1,0 +1,404 @@
+// Package groups implements the NIP-29 relay-managed group state machine: who owns/admins/
+// belongs to each group, and the validated transitions driven by the management event kinds
+// (9000-9007, 9021, 9022). It is deliberately self-contained — no khatru, no request-path
+// wiring — so the rules can be unit-tested in isolation. Phase D wires Apply into RejectEvent
+// and StateEvents into the relay's event emission.
+//
+// Model (a closed community is small, so a mutex-guarded map persisted on each change is
+// plenty): every group has an owner (its creator, who can never be removed), a set of admins
+// (who may manage membership and metadata), and a set of members. Open groups admit a join
+// request immediately; closed groups hold it pending until an admin adds the user.
+package groups
+
+import (
+	"encoding/json"
+	"os"
+	"sort"
+	"sync"
+
+	"github.com/nbd-wtf/go-nostr"
+)
+
+// Management + state event kinds (NIP-29).
+const (
+	KindAddUser      = 9000 // admin adds/promotes a user
+	KindRemoveUser   = 9001 // admin removes (kicks) a user
+	KindEditMetadata = 9002 // admin edits group metadata
+	KindCreateGroup  = 9007 // create a group (actor becomes owner+admin)
+	KindJoinRequest  = 9021 // a user asks to join
+	KindLeaveRequest = 9022 // a user leaves
+
+	KindMetadata = 39000 // relay-generated: group metadata
+	KindAdmins   = 39001 // relay-generated: admin list
+	KindMembers  = 39002 // relay-generated: member list
+	KindRoles    = 39003 // relay-generated: role definitions
+
+	KindChat        = 9  // group chat message
+	KindThread      = 11 // group thread root
+	KindThreadReply = 12 // group thread reply
+)
+
+// RoleAdmin is the single role stiq grants; the owner also holds it. NIP-29 roles are free-form
+// labels, but a community this size only needs "can manage" vs "member".
+const RoleAdmin = "admin"
+
+// Group is the persisted state of one NIP-29 group.
+type Group struct {
+	ID      string `json:"id"`
+	Name    string `json:"name,omitempty"`
+	About   string `json:"about,omitempty"`
+	Picture string `json:"picture,omitempty"`
+	// Closed: a join request needs an admin to add the user (vs open = auto-admit).
+	Closed bool `json:"closed"`
+	// Private: only members may read the group's events (vs public = anyone may read).
+	Private bool `json:"private"`
+	Owner   string `json:"owner"`
+	// admins/members are sets keyed by hex pubkey. The owner is always in both.
+	Admins  map[string]bool `json:"admins"`
+	Members map[string]bool `json:"members"`
+	// Pending join requests on a closed group (hex pubkey set), awaiting an admin.
+	Pending map[string]bool `json:"pending,omitempty"`
+}
+
+func newGroup(id, owner string) *Group {
+	return &Group{
+		ID:      id,
+		Owner:   owner,
+		Admins:  map[string]bool{owner: true},
+		Members: map[string]bool{owner: true},
+		Pending: map[string]bool{},
+	}
+}
+
+// Store holds all groups with optional JSON persistence (mirrors membership.MemStore).
+type Store struct {
+	mu     sync.RWMutex
+	groups map[string]*Group
+	path   string // "" disables persistence
+}
+
+// NewStore creates an in-memory store.
+func NewStore() *Store {
+	return &Store{groups: map[string]*Group{}}
+}
+
+// LoadStore loads (or creates) a persistent store at path.
+func LoadStore(path string) (*Store, error) {
+	s := NewStore()
+	s.path = path
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return s, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var groups map[string]*Group
+	if err := json.Unmarshal(data, &groups); err != nil {
+		return nil, err
+	}
+	if groups != nil {
+		s.groups = groups
+	}
+	return s, nil
+}
+
+// save writes the store to disk. Caller holds the write lock.
+func (s *Store) save() error {
+	if s.path == "" {
+		return nil
+	}
+	data, err := json.Marshal(s.groups)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(s.path, data, 0o600)
+}
+
+// ── queries (used by Phase D enforcement) ──────────────────────────────────────────────────
+
+// Exists reports whether a group with this id has been created.
+func (s *Store) Exists(groupID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.groups[groupID]
+	return ok
+}
+
+// IsMember reports whether pubkey is a member of the group (false if the group is unknown).
+func (s *Store) IsMember(groupID, pubkey string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	g, ok := s.groups[groupID]
+	return ok && g.Members[pubkey]
+}
+
+// IsAdmin reports whether pubkey may manage the group.
+func (s *Store) IsAdmin(groupID, pubkey string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	g, ok := s.groups[groupID]
+	return ok && g.Admins[pubkey]
+}
+
+// IsPrivate reports whether the group restricts reads to members (false if unknown).
+func (s *Store) IsPrivate(groupID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	g, ok := s.groups[groupID]
+	return ok && g.Private
+}
+
+// snapshot returns a deep copy of a group for safe read-only use outside the lock.
+func (s *Store) snapshot(groupID string) (*Group, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	g, ok := s.groups[groupID]
+	if !ok {
+		return nil, false
+	}
+	cp := *g
+	cp.Admins = cloneSet(g.Admins)
+	cp.Members = cloneSet(g.Members)
+	cp.Pending = cloneSet(g.Pending)
+	return &cp, true
+}
+
+func cloneSet(m map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// ── apply (validated transitions) ──────────────────────────────────────────────────────────
+
+// Apply validates a management event against the actor's role and mutates group state. It
+// returns (reject, msg) in the same shape as a khatru RejectEvent hook: reject=false means the
+// event is accepted (and was applied). Non-management kinds are accepted untouched. This is the
+// single entry point Phase D plugs into RejectEvent.
+func (s *Store) Apply(event *nostr.Event) (reject bool, msg string) {
+	switch event.Kind {
+	case KindCreateGroup, KindAddUser, KindRemoveUser, KindEditMetadata, KindJoinRequest, KindLeaveRequest:
+		// handled below
+	default:
+		return false, ""
+	}
+
+	groupID := hTag(event)
+	if groupID == "" {
+		return true, "blocked: group management event missing h tag"
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g := s.groups[groupID]
+
+	switch event.Kind {
+	case KindCreateGroup:
+		if g != nil {
+			return true, "blocked: group already exists"
+		}
+		ng := newGroup(groupID, event.PubKey)
+		applyMetadataTags(ng, event)
+		s.groups[groupID] = ng
+
+	case KindEditMetadata:
+		if g == nil {
+			return true, "blocked: group does not exist"
+		}
+		if !g.Admins[event.PubKey] {
+			return true, "blocked: only admins can edit group metadata"
+		}
+		applyMetadataTags(g, event)
+
+	case KindAddUser:
+		if g == nil {
+			return true, "blocked: group does not exist"
+		}
+		if !g.Admins[event.PubKey] {
+			return true, "blocked: only admins can add users"
+		}
+		target, roles := pTagWithRoles(event)
+		if target == "" {
+			return true, "blocked: add-user event missing p tag"
+		}
+		g.Members[target] = true
+		delete(g.Pending, target)
+		if hasRole(roles, RoleAdmin) {
+			g.Admins[target] = true
+		}
+
+	case KindRemoveUser:
+		if g == nil {
+			return true, "blocked: group does not exist"
+		}
+		if !g.Admins[event.PubKey] {
+			return true, "blocked: only admins can remove users"
+		}
+		target, _ := pTagWithRoles(event)
+		if target == "" {
+			return true, "blocked: remove-user event missing p tag"
+		}
+		if target == g.Owner {
+			return true, "blocked: cannot remove the group owner"
+		}
+		delete(g.Members, target)
+		delete(g.Admins, target)
+
+	case KindJoinRequest:
+		if g == nil {
+			return true, "blocked: group does not exist"
+		}
+		if g.Closed {
+			g.Pending[event.PubKey] = true // awaits an admin's add-user
+		} else {
+			g.Members[event.PubKey] = true
+		}
+
+	case KindLeaveRequest:
+		if g == nil {
+			return true, "blocked: group does not exist"
+		}
+		if event.PubKey == g.Owner {
+			return true, "blocked: the group owner cannot leave"
+		}
+		delete(g.Members, event.PubKey)
+		delete(g.Admins, event.PubKey)
+		delete(g.Pending, event.PubKey)
+	}
+
+	if err := s.save(); err != nil {
+		return true, "error: could not persist group state"
+	}
+	return false, ""
+}
+
+// applyMetadataTags copies name/about/picture/access tags from a 9007/9002 event onto g.
+func applyMetadataTags(g *Group, event *nostr.Event) {
+	for _, tag := range event.Tags {
+		if len(tag) < 1 {
+			continue
+		}
+		switch tag[0] {
+		case "name":
+			if len(tag) >= 2 {
+				g.Name = tag[1]
+			}
+		case "about":
+			if len(tag) >= 2 {
+				g.About = tag[1]
+			}
+		case "picture":
+			if len(tag) >= 2 {
+				g.Picture = tag[1]
+			}
+		case "open":
+			g.Closed = false
+		case "closed":
+			g.Closed = true
+		case "public":
+			g.Private = false
+		case "private":
+			g.Private = true
+		}
+	}
+}
+
+// ── state-event templates (Phase D signs + stores these) ────────────────────────────────────
+
+// StateEvents builds the four relay-generated replaceable state events (39000-39003) for a
+// group as UNSIGNED templates (Kind/Tags/Content/CreatedAt set; the caller signs them with the
+// relay key). Returns nil if the group does not exist. Member/admin lists are sorted so the
+// output is deterministic (stable ids on re-emit).
+func (s *Store) StateEvents(groupID string, createdAt nostr.Timestamp) []nostr.Event {
+	g, ok := s.snapshot(groupID)
+	if !ok {
+		return nil
+	}
+
+	access := "open"
+	if g.Closed {
+		access = "closed"
+	}
+	visibility := "public"
+	if g.Private {
+		visibility = "private"
+	}
+
+	metadata := nostr.Event{
+		Kind:      KindMetadata,
+		CreatedAt: createdAt,
+		Content:   "",
+		Tags: nostr.Tags{
+			{"d", g.ID},
+			{"name", g.Name},
+			{"about", g.About},
+			{"picture", g.Picture},
+			{access},
+			{visibility},
+		},
+	}
+
+	admins := nostr.Event{Kind: KindAdmins, CreatedAt: createdAt, Tags: nostr.Tags{{"d", g.ID}}}
+	for _, pk := range sortedKeys(g.Admins) {
+		admins.Tags = append(admins.Tags, nostr.Tag{"p", pk, RoleAdmin})
+	}
+
+	members := nostr.Event{Kind: KindMembers, CreatedAt: createdAt, Tags: nostr.Tags{{"d", g.ID}}}
+	for _, pk := range sortedKeys(g.Members) {
+		members.Tags = append(members.Tags, nostr.Tag{"p", pk})
+	}
+
+	roles := nostr.Event{
+		Kind:      KindRoles,
+		CreatedAt: createdAt,
+		Tags: nostr.Tags{
+			{"d", g.ID},
+			{"role", RoleAdmin, "add users, remove users, edit metadata"},
+		},
+	}
+
+	return []nostr.Event{metadata, admins, members, roles}
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ── tag helpers ────────────────────────────────────────────────────────────────────────────
+
+// hTag returns the group id from the event's `h` tag, or "".
+func hTag(event *nostr.Event) string {
+	for _, tag := range event.Tags {
+		if len(tag) >= 2 && tag[0] == "h" {
+			return tag[1]
+		}
+	}
+	return ""
+}
+
+// pTagWithRoles returns the first `p` tag's pubkey and any role labels after it.
+func pTagWithRoles(event *nostr.Event) (pubkey string, roles []string) {
+	for _, tag := range event.Tags {
+		if len(tag) >= 2 && tag[0] == "p" {
+			return tag[1], tag[2:]
+		}
+	}
+	return "", nil
+}
+
+func hasRole(roles []string, want string) bool {
+	for _, r := range roles {
+		if r == want {
+			return true
+		}
+	}
+	return false
+}

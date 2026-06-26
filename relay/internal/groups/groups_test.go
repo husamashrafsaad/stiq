@@ -1,0 +1,267 @@
+package groups
+
+import (
+	"path/filepath"
+	"testing"
+
+	"github.com/nbd-wtf/go-nostr"
+)
+
+// ev builds a management event from a kind, author, and tags.
+func ev(kind int, author string, tags ...nostr.Tag) *nostr.Event {
+	return &nostr.Event{Kind: kind, PubKey: author, Tags: nostr.Tags(tags)}
+}
+
+const (
+	owner   = "0000000000000000000000000000000000000000000000000000000000000001"
+	admin2  = "0000000000000000000000000000000000000000000000000000000000000002"
+	member3 = "0000000000000000000000000000000000000000000000000000000000000003"
+	rando   = "00000000000000000000000000000000000000000000000000000000000000ff"
+)
+
+func mustApply(t *testing.T, s *Store, e *nostr.Event) {
+	t.Helper()
+	if reject, msg := s.Apply(e); reject {
+		t.Fatalf("expected accept for kind %d, got reject: %s", e.Kind, msg)
+	}
+}
+
+func mustReject(t *testing.T, s *Store, e *nostr.Event, wantSubstr string) {
+	t.Helper()
+	reject, msg := s.Apply(e)
+	if !reject {
+		t.Fatalf("expected reject for kind %d, got accept", e.Kind)
+	}
+	if wantSubstr != "" && !contains(msg, wantSubstr) {
+		t.Fatalf("reject msg %q does not contain %q", msg, wantSubstr)
+	}
+}
+
+func contains(s, sub string) bool {
+	return len(sub) == 0 || (len(s) >= len(sub) && indexOf(s, sub) >= 0)
+}
+func indexOf(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestCreateGroupMakesOwnerAdminAndMember(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, ev(KindCreateGroup, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"name", "Test"}))
+
+	if !s.Exists("g1") {
+		t.Fatal("group should exist")
+	}
+	if !s.IsMember("g1", owner) || !s.IsAdmin("g1", owner) {
+		t.Fatal("creator should be owner+admin+member")
+	}
+}
+
+func TestCreateGroupRejectsDuplicate(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, ev(KindCreateGroup, owner, nostr.Tag{"h", "g1"}))
+	mustReject(t, s, ev(KindCreateGroup, rando, nostr.Tag{"h", "g1"}), "already exists")
+}
+
+func TestManagementEventRequiresHTag(t *testing.T) {
+	s := NewStore()
+	mustReject(t, s, ev(KindCreateGroup, owner), "missing h tag")
+}
+
+func TestOnlyAdminsCanAddUsers(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, ev(KindCreateGroup, owner, nostr.Tag{"h", "g1"}))
+
+	// A non-admin cannot add anyone.
+	mustReject(t, s, ev(KindAddUser, rando, nostr.Tag{"h", "g1"}, nostr.Tag{"p", member3}), "only admins")
+	if s.IsMember("g1", member3) {
+		t.Fatal("member3 should not have been added by a non-admin")
+	}
+
+	// The owner (admin) can add a member.
+	mustApply(t, s, ev(KindAddUser, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"p", member3}))
+	if !s.IsMember("g1", member3) {
+		t.Fatal("member3 should be a member after owner add")
+	}
+	if s.IsAdmin("g1", member3) {
+		t.Fatal("member3 should not be an admin (no role tag)")
+	}
+}
+
+func TestAddUserWithAdminRolePromotes(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, ev(KindCreateGroup, owner, nostr.Tag{"h", "g1"}))
+	mustApply(t, s, ev(KindAddUser, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"p", admin2, RoleAdmin}))
+
+	if !s.IsAdmin("g1", admin2) {
+		t.Fatal("admin2 should be an admin")
+	}
+	// And a promoted admin can now add others.
+	mustApply(t, s, ev(KindAddUser, admin2, nostr.Tag{"h", "g1"}, nostr.Tag{"p", member3}))
+	if !s.IsMember("g1", member3) {
+		t.Fatal("member3 should be added by admin2")
+	}
+}
+
+func TestKickRemovesMemberAndAdmin(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, ev(KindCreateGroup, owner, nostr.Tag{"h", "g1"}))
+	mustApply(t, s, ev(KindAddUser, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"p", admin2, RoleAdmin}))
+
+	// Non-admin cannot kick.
+	mustReject(t, s, ev(KindRemoveUser, rando, nostr.Tag{"h", "g1"}, nostr.Tag{"p", admin2}), "only admins")
+
+	// Owner kicks admin2.
+	mustApply(t, s, ev(KindRemoveUser, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"p", admin2}))
+	if s.IsMember("g1", admin2) || s.IsAdmin("g1", admin2) {
+		t.Fatal("admin2 should be fully removed after kick")
+	}
+}
+
+func TestOwnerCannotBeRemovedOrLeave(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, ev(KindCreateGroup, owner, nostr.Tag{"h", "g1"}))
+	mustApply(t, s, ev(KindAddUser, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"p", admin2, RoleAdmin}))
+
+	mustReject(t, s, ev(KindRemoveUser, admin2, nostr.Tag{"h", "g1"}, nostr.Tag{"p", owner}), "owner")
+	mustReject(t, s, ev(KindLeaveRequest, owner, nostr.Tag{"h", "g1"}), "owner cannot leave")
+	if !s.IsMember("g1", owner) {
+		t.Fatal("owner should still be a member")
+	}
+}
+
+func TestJoinOpenGroupAutoAdmits(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, ev(KindCreateGroup, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"open"}))
+	mustApply(t, s, ev(KindJoinRequest, member3, nostr.Tag{"h", "g1"}))
+	if !s.IsMember("g1", member3) {
+		t.Fatal("open-group join should auto-admit")
+	}
+}
+
+func TestJoinClosedGroupStaysPendingUntilAdded(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, ev(KindCreateGroup, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"closed"}))
+
+	// Join request is accepted as an event but does not grant membership.
+	mustApply(t, s, ev(KindJoinRequest, member3, nostr.Tag{"h", "g1"}))
+	if s.IsMember("g1", member3) {
+		t.Fatal("closed-group join must not auto-admit")
+	}
+
+	// An admin then adds the user.
+	mustApply(t, s, ev(KindAddUser, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"p", member3}))
+	if !s.IsMember("g1", member3) {
+		t.Fatal("user should be a member after admin add")
+	}
+}
+
+func TestLeaveRemovesMember(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, ev(KindCreateGroup, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"open"}))
+	mustApply(t, s, ev(KindJoinRequest, member3, nostr.Tag{"h", "g1"}))
+	mustApply(t, s, ev(KindLeaveRequest, member3, nostr.Tag{"h", "g1"}))
+	if s.IsMember("g1", member3) {
+		t.Fatal("member3 should be gone after leaving")
+	}
+}
+
+func TestEditMetadataAdminOnly(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, ev(KindCreateGroup, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"open"}))
+	mustReject(t, s, ev(KindEditMetadata, rando, nostr.Tag{"h", "g1"}, nostr.Tag{"name", "x"}), "only admins")
+
+	mustApply(t, s, ev(KindEditMetadata, owner,
+		nostr.Tag{"h", "g1"}, nostr.Tag{"name", "Renamed"}, nostr.Tag{"closed"}, nostr.Tag{"private"}))
+
+	if !s.IsPrivate("g1") {
+		t.Fatal("group should now be private")
+	}
+}
+
+func TestNonManagementKindIsIgnored(t *testing.T) {
+	s := NewStore()
+	if reject, _ := s.Apply(ev(KindChat, owner, nostr.Tag{"h", "g1"})); reject {
+		t.Fatal("chat kind should pass through Apply untouched")
+	}
+}
+
+func TestStateEventsReflectMembership(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, ev(KindCreateGroup, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"name", "G"}, nostr.Tag{"closed"}, nostr.Tag{"private"}))
+	mustApply(t, s, ev(KindAddUser, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"p", admin2, RoleAdmin}))
+	mustApply(t, s, ev(KindAddUser, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"p", member3}))
+
+	events := s.StateEvents("g1", 1000)
+	if len(events) != 4 {
+		t.Fatalf("expected 4 state events, got %d", len(events))
+	}
+
+	byKind := map[int]nostr.Event{}
+	for _, e := range events {
+		byKind[e.Kind] = e
+	}
+
+	meta := byKind[KindMetadata]
+	if meta.Tags.GetD() != "g1" {
+		t.Fatalf("metadata d tag = %q, want g1", meta.Tags.GetD())
+	}
+	if !hasTag(meta.Tags, "closed") || !hasTag(meta.Tags, "private") {
+		t.Fatal("metadata should be marked closed + private")
+	}
+
+	if countPTags(byKind[KindAdmins].Tags) != 2 { // owner + admin2
+		t.Fatalf("expected 2 admins, got %d", countPTags(byKind[KindAdmins].Tags))
+	}
+	if countPTags(byKind[KindMembers].Tags) != 3 { // owner + admin2 + member3
+		t.Fatalf("expected 3 members, got %d", countPTags(byKind[KindMembers].Tags))
+	}
+}
+
+func TestStateEventsNilForUnknownGroup(t *testing.T) {
+	s := NewStore()
+	if s.StateEvents("nope", 1) != nil {
+		t.Fatal("expected nil state events for unknown group")
+	}
+}
+
+func TestPersistenceRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "groups.json")
+	s, err := LoadStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustApply(t, s, ev(KindCreateGroup, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"closed"}))
+	mustApply(t, s, ev(KindAddUser, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"p", member3}))
+
+	reloaded, err := LoadStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reloaded.IsMember("g1", member3) || !reloaded.IsAdmin("g1", owner) {
+		t.Fatal("group state should survive a reload")
+	}
+}
+
+func hasTag(tags nostr.Tags, name string) bool {
+	for _, tag := range tags {
+		if len(tag) >= 1 && tag[0] == name {
+			return true
+		}
+	}
+	return false
+}
+
+func countPTags(tags nostr.Tags) int {
+	n := 0
+	for _, tag := range tags {
+		if len(tag) >= 2 && tag[0] == "p" {
+			n++
+		}
+	}
+	return n
+}
