@@ -93,6 +93,18 @@ class StiqTor: RCTEventEmitter {
           "AvoidDiskWrites": "1",
           "SafeLogging": "1",
           "ConfluxEnabled": "0",
+          // Connection liveness / keep-alive (see docs/HANDOFF.md "Keeping Tor alive").
+          // Keep the bundled Tor's connection + onion rendezvous circuit warm across idle
+          // periods so the relay socket survives carrier-NAT timeouts, without churning a
+          // new identity. On iOS the process is suspended when backgrounded regardless, so
+          // this matters most while in use; reconnect-on-foreground covers the rest.
+          "KeepalivePeriod": "60",                    // default 300
+          "MaxCircuitDirtiness": "3600",              // don't rotate the live onion circuit (default 600)
+          "CircuitsAvailableTimeout": "3600",         // keep a clean circuit pre-warmed (default 1800)
+          "ConnectionPadding": "1",                   // keep TLS connection + NAT mapping warm
+          "ReducedConnectionPadding": "0",            // favor liveness over battery on an active session
+          "DormantTimeoutDisabledByIdleStreams": "1", // held-open relay socket counts as activity
+          "DormantCanceledByStartup": "1",            // each launch starts ACTIVE, never dormant
         ]
         if transport != "direct", let pt = ptPort {
           options["UseBridges"] = "1"

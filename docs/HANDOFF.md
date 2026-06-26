@@ -42,6 +42,45 @@ On-device validation to run: the iOS bundled-Tor spike (add the Tor pods, ADR 00
 TS↔Go blind-credential interop (client credential verifying against the relay's circl
 verifier), and the full onboarding→feed→DM round trip over a live `.onion`.
 
+## A.1 Connectivity & keeping Tor alive (implemented + verified)
+
+The relay backend is **functional and reachable over Tor end-to-end**: `go build`/`go test ./...`
+green; relay runs on `127.0.0.1:3334`; fronted by a Tor v3 onion service; a real client request
+(`GET` NIP-11 + WebSocket `REQ→EOSE`) was verified through Tor SOCKS5 → onion rendezvous → relay.
+A forged event is rejected by the admission pipeline. (Local issuer keys + `config.json` are
+generated outside the repo; never commit the issuer private key.)
+
+**Connection pathways** (client, already implemented in `src/tor/`): try **direct → obfs4 →
+webtunnel → snowflake** (the `BRIDGE_LADDER`), escalating when onion rendezvous keeps failing on
+the active transport. Bridges are fetched live from the moat circumvention API (direct +
+CDN77 domain-front) with a GitHub bridge-collector fallback, plus a bundled obfs4 set. This
+matches 2025–2026 guidance: obfs4/webtunnel/snowflake via **lyrebird** (obfs4proxy renamed; not
+deprecated); **conjure is not available on mobile**; the moat URLs are unchanged after the
+BridgeDB→rdsys migration. Optionally also poll `/moat/circumvention/builtin` for default bridges.
+
+**Keeping Tor alive** (added to both clients' torrc builders — `StiqTorModule.kt` and
+`StiqTor.swift`; all options validated against `tor --verify-config`):
+`KeepalivePeriod 60`, `MaxCircuitDirtiness 3600`, `CircuitsAvailableTimeout 3600`,
+`ConnectionPadding 1`, `ReducedConnectionPadding 0`, `DormantTimeoutDisabledByIdleStreams 1`,
+`DormantCanceledByStartup 1`. These keep the connection + onion rendezvous circuit warm across
+idle periods so the held-open relay WebSocket survives carrier-NAT timeouts — **without**
+churning identity (`SIGNAL NEWNYM` is used only between *failed* onion attempts, never to
+"refresh" a healthy circuit). App lifecycle already does the right mobile thing: stop Tor on
+background (30 s grace) and fast-reconnect on foreground.
+
+**Onion-service resilience** (`relay/deploy/torrc`): `HiddenServiceNumIntroductionPoints 5`,
+intro-point DoS defense, and onion-service **PoW DoS defense** (`HiddenServicePoWDefensesEnabled`,
+tor ≥ 0.4.8). NB: PoW needs a tor built with the `pow`/equix module — the official apt repo has
+it, some builds (e.g. Homebrew) do **not** and tor will refuse to start; comment the three
+`HiddenServicePoW*` lines out on such builds. vanguards-lite is on by default (≥0.4.7); run the
+standalone `vanguards` addon for a long-lived service, and OnionBalance v3 for zero-downtime HA.
+
+**iOS background reality:** a bundled Tor cannot stay alive while the app is suspended without a
+`NEPacketTunnelProvider` (what Orbot does, ~50 MB cap). For a Nostr (store-and-forward) client,
+fast reconnect-on-foreground is the right model and is what the app does; the Network Extension
+is only needed for always-on background delivery. Background scheduling is wired
+(`BGTaskScheduler`); headless-JS-in-background remains the one iOS gap.
+
 ## B. Deferred items needing a decision (I stopped rather than guess)
 
 1. **NIP-13 PoW into the gift wrap (Step 16).** nostr-tools `wrapEvent` signs the kind-1059
