@@ -50,13 +50,16 @@ green; relay runs on `127.0.0.1:3334`; fronted by a Tor v3 onion service; a real
 A forged event is rejected by the admission pipeline. (Local issuer keys + `config.json` are
 generated outside the repo; never commit the issuer private key.)
 
-**Connection pathways** (client, already implemented in `src/tor/`): try **direct → obfs4 →
-webtunnel → snowflake** (the `BRIDGE_LADDER`), escalating when onion rendezvous keeps failing on
-the active transport. Bridges are fetched live from the moat circumvention API (direct +
-CDN77 domain-front) with a GitHub bridge-collector fallback, plus a bundled obfs4 set. This
+**Connection pathways** (client, already implemented in `src/tor/`): try **direct first**, then
+the `BRIDGE_LADDER` = **webtunnel → obfs4 → snowflake**, escalating when onion rendezvous keeps
+failing on the active transport. Bridges are fetched live from the moat circumvention API (direct
++ CDN77 domain-front) with a GitHub bridge-collector fallback, plus a bundled obfs4 set. This
 matches 2025–2026 guidance: obfs4/webtunnel/snowflake via **lyrebird** (obfs4proxy renamed; not
 deprecated); **conjure is not available on mobile**; the moat URLs are unchanged after the
 BridgeDB→rdsys migration. Optionally also poll `/moat/circumvention/builtin` for default bridges.
+**Tunable decision:** the current ladder leads with *webtunnel* (stealthiest — looks like HTTPS).
+Tor's own guidance leads with *obfs4* (lowest latency/battery) and falls back to webtunnel when
+obfs4 is DPI-blocked. Either is defensible; pick per threat model (stealth-first vs cost-first).
 
 **Keeping Tor alive** (added to both clients' torrc builders — `StiqTorModule.kt` and
 `StiqTor.swift`; all options validated against `tor --verify-config`):
