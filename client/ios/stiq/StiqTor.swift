@@ -7,22 +7,19 @@
 //      stopTor()                                              -> Promise<void>
 //      newCircuit()                                           -> Promise<void>   (App.tsx)
 //  Emits "StiqTorStatus" with bodies shaped like TorBackendEvent:
-//      {kind:"starting"}
-//      {kind:"bootstrapping", percent, summary}
-//      {kind:"connected", socks:{host,port}}
-//      {kind:"error", message}
-//      {kind:"stopped"}
+//      {kind:"starting"} / {kind:"bootstrapping",percent,summary} /
+//      {kind:"connected",socks:{host,port}} / {kind:"error",message} / {kind:"stopped"}
 //
 //  There is NO clearnet fallback: on any failure we emit {kind:"error"} and the JS layer goes
 //  offline (mirrors the Android module and UnavailableTorBackend).
 //
 //  Tor.framework (iCepa, pod 'Tor') provides TORConfiguration / TORThread / TORController.
-//  IPtProxy (pod 'IPtProxy') provides the obfs4 + snowflake pluggable transports. Both are
-//  compiled in only when their pods are present; the app always builds. When Tor.framework is
-//  absent the module reports the Tor seam as unavailable — the documented device-gated state
-//  in docs/HANDOFF.md — instead of breaking the build.
+//  IPtProxy (pod 'IPtProxy' 5.x) provides the obfs4/webtunnel/snowflake transports via its
+//  Controller API (same Go API as the Android build). Both are compiled in only when their
+//  pods are present; the app always builds. When Tor.framework is absent the module reports
+//  the Tor seam as unavailable — the documented device-gated state in docs/HANDOFF.md.
 //
-//  Direct (plain) Tor works with just pod 'Tor'. obfs4 / snowflake additionally require
+//  Direct (plain) Tor works with just pod 'Tor'. obfs4/webtunnel/snowflake additionally require
 //  pod 'IPtProxy'; if a bridged transport is requested without it, we emit an error.
 //
 
@@ -30,6 +27,12 @@ import Foundation
 
 #if canImport(Tor)
 import Tor
+#endif
+#if canImport(IPtProxy)
+import IPtProxy
+#endif
+
+#if canImport(Tor)
 
 @objc(StiqTor)
 class StiqTor: RCTEventEmitter {
@@ -40,6 +43,11 @@ class StiqTor: RCTEventEmitter {
   private var startResolve: RCTPromiseResolveBlock?
   private var resolved = false
   private var lastSocksPort = 9050
+
+  #if canImport(IPtProxy)
+  // IPtProxy permits ONE Controller per process; create lazily and reuse for the lifetime.
+  private static var ptController: IPtProxyController?
+  #endif
 
   override static func requiresMainQueueSetup() -> Bool { false }
   override func supportedEvents() -> [String]! { ["StiqTorStatus"] }
@@ -65,7 +73,7 @@ class StiqTor: RCTEventEmitter {
 
     DispatchQueue.global(qos: .userInitiated).async {
       do {
-        // App-private state directories (Tor refuses group/other-accessible dirs).
+        // App-private state directory (Tor refuses group/other-accessible dirs).
         let support = try FileManager.default.url(
           for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         let dataDir = support.appendingPathComponent("tor", isDirectory: true)
@@ -84,9 +92,9 @@ class StiqTor: RCTEventEmitter {
 
         let configuration = TORConfiguration()
         configuration.cookieAuthentication = true
+        configuration.ignoreMissingTorrc = true
         configuration.dataDirectory = dataDir
         configuration.controlSocket = controlSocket
-        configuration.arguments = ["--ignore-missing-torrc"]
 
         var options: [String: String] = [
           "SocksPort": "auto",
@@ -95,9 +103,9 @@ class StiqTor: RCTEventEmitter {
           "ConfluxEnabled": "0",
           // Connection liveness / keep-alive (see docs/HANDOFF.md "Keeping Tor alive").
           // Keep the bundled Tor's connection + onion rendezvous circuit warm across idle
-          // periods so the relay socket survives carrier-NAT timeouts, without churning a
-          // new identity. On iOS the process is suspended when backgrounded regardless, so
-          // this matters most while in use; reconnect-on-foreground covers the rest.
+          // periods so the relay socket survives carrier-NAT timeouts, without churning a new
+          // identity. iOS suspends the process when backgrounded regardless, so this matters
+          // most while in use; reconnect-on-foreground covers the rest.
           "KeepalivePeriod": "60",                    // default 300
           "MaxCircuitDirtiness": "3600",              // don't rotate the live onion circuit (default 600)
           "CircuitsAvailableTimeout": "3600",         // keep a clean circuit pre-warmed (default 1800)
@@ -106,20 +114,21 @@ class StiqTor: RCTEventEmitter {
           "DormantTimeoutDisabledByIdleStreams": "1", // held-open relay socket counts as activity
           "DormantCanceledByStartup": "1",            // each launch starts ACTIVE, never dormant
         ]
+
+        var args: [String] = []
         if transport != "direct", let pt = ptPort {
           options["UseBridges"] = "1"
-          configuration.arguments! += ["--ClientTransportPlugin", "\(transport) socks5 127.0.0.1:\(pt)"]
-          for line in bridgeLines {
-            configuration.arguments! += ["--Bridge", line]
-          }
+          args += ["--ClientTransportPlugin", "\(transport) socks5 127.0.0.1:\(pt)"]
+          for line in bridgeLines { args += ["--Bridge", line] }
         } else {
           options["UseBridges"] = "0"
         }
-        configuration.options = options
+        configuration.options = NSMutableDictionary(dictionary: options)
+        if !args.isEmpty { configuration.arguments = NSMutableArray(array: args) }
 
         let thread = TORThread(configuration: configuration)
         self.torThread = thread
-        thread?.start()
+        thread.start()
 
         // Give tor a moment to open the control socket, then connect + authenticate.
         Thread.sleep(forTimeInterval: 0.8)
@@ -151,6 +160,9 @@ class StiqTor: RCTEventEmitter {
   func newCircuit(_ resolve: @escaping RCTPromiseResolveBlock,
                   rejecter reject: @escaping RCTPromiseRejectBlock) {
     guard let controller = torController else { resolve(nil); return }
+    // SIGNAL NEWNYM: only used between FAILED onion attempts so each retry rides a new
+    // rendezvous circuit — not to "refresh" a healthy connection (that would only cost
+    // reachability). The observer returns true to stop after the first reply line.
     controller.sendCommand("SIGNAL", arguments: ["NEWNYM"], data: nil) { _, _, _ in
       resolve(nil)
       return true
@@ -164,9 +176,11 @@ class StiqTor: RCTEventEmitter {
     let cookie = try Data(contentsOf: dataDir.appendingPathComponent("control_auth_cookie"))
     let sem = DispatchSemaphore(value: 0)
     var authError: Error?
-    controller.authenticate(with: cookie) { success, error in
-      if !success { authError = error ?? NSError(domain: "StiqTor", code: 2,
-                       userInfo: [NSLocalizedDescriptionKey: "control auth failed"]) }
+    controller.authenticate(withData: cookie) { success, error in
+      if !success {
+        authError = error ?? NSError(domain: "StiqTor", code: 2,
+                                     userInfo: [NSLocalizedDescriptionKey: "control auth failed"])
+      }
       sem.signal()
     }
     _ = sem.wait(timeout: .now() + 10)
@@ -193,7 +207,7 @@ class StiqTor: RCTEventEmitter {
   }
 
   private func resolveConnected(_ controller: TORController) {
-    controller.getInfoForKeys(["net/listeners/socks"]) { [weak self] values in
+    controller.getInfo(forKeys: ["net/listeners/socks"]) { [weak self] values in
       guard let self = self else { return }
       var port = self.lastSocksPort
       if let raw = values.first,
@@ -208,29 +222,41 @@ class StiqTor: RCTEventEmitter {
     }
   }
 
-  // ── Pluggable transports (obfs4 / snowflake) ─────────────────────────────────────────────
+  // ── Pluggable transports (obfs4 / webtunnel / snowflake via IPtProxy) ────────────────────
 
   #if canImport(IPtProxy)
-  private static var ptStarted = false
-
   private static func startPluggableTransport(_ transport: String, stateDir: URL) throws -> Int {
-    let pt = IPtProxy(stateDir.path)
-    if !ptStarted { pt?.start(transport, proxy: nil); ptStarted = true }
-    let port: Int
-    switch transport {
-    case "snowflake": port = Int(pt?.port("snowflake") ?? 0)
-    case "webtunnel": port = Int(pt?.port("webtunnel") ?? 0)
-    default:          port = Int(pt?.port("obfs4") ?? 0)
+    let ctrl: IPtProxyController
+    if let existing = ptController {
+      ctrl = existing
+    } else {
+      guard let c = IPtProxyNewController(stateDir.path, false, false, "ERR", nil) else {
+        throw NSError(domain: "StiqTor", code: 3,
+                      userInfo: [NSLocalizedDescriptionKey: "IPtProxy controller init failed"])
+      }
+      ptController = c
+      ctrl = c
     }
+    let method: String
+    switch transport {
+    case "snowflake": method = IPtProxySnowflake
+    case "webtunnel": method = IPtProxyWebtunnel
+    default:          method = IPtProxyObfs4
+    }
+    try ctrl.start(method, proxy: nil)
+    let port = ctrl.port(method)
     guard port > 0 else {
       throw NSError(domain: "StiqTor", code: 3,
-                    userInfo: [NSLocalizedDescriptionKey: "IPtProxy failed to start \(transport)"])
+                    userInfo: [NSLocalizedDescriptionKey: "IPtProxy failed to start \(transport) (port=\(port))"])
     }
-    return port
+    return Int(port)
   }
 
   private static func stopPluggableTransport() {
-    // IPtProxy transports stop with the process; nothing to free here in the 1-PT model.
+    // Stop the transports but keep the Controller (process singleton) for the next start.
+    StiqTor.ptController?.stop(IPtProxyObfs4)
+    StiqTor.ptController?.stop(IPtProxySnowflake)
+    StiqTor.ptController?.stop(IPtProxyWebtunnel)
   }
   #else
   private static func startPluggableTransport(_ transport: String, stateDir: URL) throws -> Int {

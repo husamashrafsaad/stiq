@@ -23,6 +23,13 @@ target 'stiq' do
     :app_path => "#{Pod::Config.instance.installation_root}/.."
   )
 
+  # Bundled Tor daemon (StiqTor.swift, behind #if canImport(Tor)) — PLAN.md §3.2 / Step 4.
+  #   Tor       — Tor.framework (iCepa), tor 0.4.9.x. Builds tor/openssl/libevent from source.
+  #   IPtProxy  — obfs4/webtunnel/snowflake pluggable transports (Lyrebird). 5.5.0 matches the
+  #               Android build (IPtProxy 5.5.0), same Controller API.
+  pod 'Tor', '~> 409.10'
+  pod 'IPtProxy', '~> 5.5'
+
   target 'stiqTests' do
     inherit! :complete
     # Pods for testing

@@ -7,6 +7,7 @@ PODS:
   - hermes-engine (0.76.5):
     - hermes-engine/Pre-built (= 0.76.5)
   - hermes-engine/Pre-built (0.76.5)
+  - IPtProxy (5.5.0)
   - op-sqlite (11.4.9):
     - OpenSSL-Universal
     - React
@@ -1562,6 +1563,11 @@ PODS:
   - RNCClipboard (1.16.3):
     - React-Core
   - SocketRocket (0.7.1)
+  - Tor (409.10.1):
+    - Tor/CTor (= 409.10.1)
+  - Tor/Core (409.10.1)
+  - Tor/CTor (409.10.1):
+    - Tor/Core
   - Yoga (0.0.0)
 
 DEPENDENCIES:
@@ -1571,6 +1577,7 @@ DEPENDENCIES:
   - fmt (from `../node_modules/react-native/third-party-podspecs/fmt.podspec`)
   - glog (from `../node_modules/react-native/third-party-podspecs/glog.podspec`)
   - hermes-engine (from `../node_modules/react-native/sdks/hermes-engine/hermes-engine.podspec`)
+  - IPtProxy (~> 5.5)
   - "op-sqlite (from `../node_modules/@op-engineering/op-sqlite`)"
   - RCT-Folly (from `../node_modules/react-native/third-party-podspecs/RCT-Folly.podspec`)
   - RCT-Folly/Fabric (from `../node_modules/react-native/third-party-podspecs/RCT-Folly.podspec`)
@@ -1634,12 +1641,15 @@ DEPENDENCIES:
   - ReactCommon/turbomodule/core (from `../node_modules/react-native/ReactCommon`)
   - "RNCAsyncStorage (from `../node_modules/@react-native-async-storage/async-storage`)"
   - "RNCClipboard (from `../node_modules/@react-native-clipboard/clipboard`)"
+  - Tor (~> 409.10)
   - Yoga (from `../node_modules/react-native/ReactCommon/yoga`)
 
 SPEC REPOS:
   trunk:
+    - IPtProxy
     - OpenSSL-Universal
     - SocketRocket
+    - Tor
 
 EXTERNAL SOURCES:
   boost:
@@ -1787,6 +1797,7 @@ SPEC CHECKSUMS:
   fmt: 10c6e61f4be25dc963c36bd73fc7b1705fe975be
   glog: 08b301085f15bcbb6ff8632a8ebaf239aae04e6a
   hermes-engine: 06a9c6900587420b90accc394199527c64259db4
+  IPtProxy: 7366257e5c296bf9735c14b431ccb248972f173e
   op-sqlite: bf5254a1a0829d6b9b05d87bfbc84f230106a970
   OpenSSL-Universal: ecee7b138fa75a74ecf00d7ffd248fb584739b9e
   RCT-Folly: 84578c8756030547307e4572ab1947de1685c599
@@ -1850,8 +1861,9 @@ SPEC CHECKSUMS:
   RNCAsyncStorage: b9f5f78da5d16a853fe3dc22e8268d932fc45a83
   RNCClipboard: f6679d470d0da2bce2a37b0af7b9e0bf369ecda5
   SocketRocket: d4aabe649be1e368d1318fdf28a022d714d65748
+  Tor: 1dd335893175610967a943796abba233ea35e33f
   Yoga: fcc198acd4a55599b3468cfb6ebc526baff5f06e
 
-PODFILE CHECKSUM: 77ccab7a775d1679a53a280e062c71cf3533d190
+PODFILE CHECKSUM: da6cfb325b57393d2febdd02e61365e8e426b4d7
 
 COCOAPODS: 1.16.2
