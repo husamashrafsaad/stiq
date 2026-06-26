@@ -1,26 +1,29 @@
 /**
- * Display names — relay-blind, locally-rendered nicknames.
+ * Display names — relay-blind, locally-rendered nicknames with a longest-held-wins phonebook.
  *
- * A display name is NEVER published to the relay (no kind-0 metadata). Instead:
- *  - your own chosen name lives in encrypted secure storage on your device;
- *  - it rides along *inside* the encrypted NIP-17 DMs you send (the relay only ever sees an
- *    opaque gift wrap), as a control header on the rumor text;
- *  - recipients strip that header, learn `npub → name`, and render it locally for your posts
- *    and messages. Until learned, others just see your npub.
+ * A display name is NEVER published as kind-0 metadata. Instead a user's chosen name rides
+ * *inside* the content they author — both NIP-17 DMs and ordinary posts/comments — as a control
+ * header (SOH 'n' <name> SOH) that the relay never interprets. Readers strip the header, learn
+ * `npub → name`, and render it locally. Until learned, others just see your npub.
  *
- * This keeps the name invisible to the relay/organizer while still letting people you talk to
- * see what you call yourself.
+ * **Uniqueness (anti-impersonation).** Names are not globally registered, so two npubs can claim
+ * the same name. The phonebook resolves the clash deterministically: the npub that has held the
+ * name *longest* (earliest claim timestamp) is its rightful owner and renders the name; any later
+ * claimant renders as bare npub only. Every device converges on the same owner because the claim
+ * timestamp is the authored event's `created_at`, not local receipt time.
+ *
+ * Your OWN name always renders for yourself (getMyName), regardless of clashes.
  */
 import type {SecureStorage} from '../keys/keystore';
 
 const MY_NAME_KEY = 'stiq.displayName.self';
-const BOOK_KEY = 'stiq.displayName.book';
+const BOOK_KEY = 'stiq.displayName.book.v2';
 
-/** Max name length, to keep the DM header small and avoid abuse. */
+/** Max name length, to keep the header small and avoid abuse. */
 export const MAX_DISPLAY_NAME = 40;
 
-// A DM rumor may begin with a control-delimited header: SOH 'n' <name> SOH. The U+0001 (SOH)
-// control char never appears in normal typed text, so this won't collide with real messages.
+// A rumor/post body may begin with a control-delimited header: SOH 'n' <name> SOH. The U+0001
+// (SOH) control char never appears in normal typed text, so this won't collide with real content.
 const SOH = String.fromCharCode(1);
 const HEADER_RE = new RegExp(`^${SOH}n([^${SOH}\\n]{0,${MAX_DISPLAY_NAME}})${SOH}`);
 
@@ -33,22 +36,34 @@ export function sanitizeName(name: string): string {
   return out.trim().slice(0, MAX_DISPLAY_NAME);
 }
 
-/** Prefix an outgoing DM body with the sender's display-name header (no-op if name is empty). */
+/** Prefix an outgoing body with the sender's display-name header (no-op if name is empty). */
 export function encodeNameHeader(text: string, myName: string): string {
   const clean = sanitizeName(myName);
   return clean ? `${SOH}n${clean}${SOH}${text}` : text;
 }
 
-/** Split a received DM body into the sender's claimed name (if any) and the visible text. */
+/** Split a received body into the author's claimed name (if any) and the visible text. */
 export function decodeNameHeader(body: string): {name?: string; text: string} {
   const m = HEADER_RE.exec(body);
   if (!m) return {text: body};
   return {name: sanitizeName(m[1] ?? ''), text: body.slice(m[0].length)};
 }
 
-/** Persistent display-name store: your own name + a learned npub→name book. */
+/** One pubkey's current claim: the name and the earliest timestamp we've seen them use it. */
+interface Claim {
+  name: string;
+  at: number; // seconds (authored event created_at)
+}
+
+/**
+ * Persistent display-name store: your own name + a learned npub→name phonebook with
+ * longest-held-wins ownership resolution.
+ */
 export class DisplayNameStore {
-  private book = new Map<string, string>();
+  /** pubkey → its current claim. */
+  private byPubkey = new Map<string, Claim>();
+  /** name → (pubkey → earliest claim time) for everyone currently claiming that name. */
+  private claimants = new Map<string, Map<string, number>>();
   private myName = '';
 
   constructor(private readonly storage: SecureStorage | null) {}
@@ -59,11 +74,32 @@ export class DisplayNameStore {
       this.myName = (await this.storage.getItem(MY_NAME_KEY)) ?? '';
       const raw = await this.storage.getItem(BOOK_KEY);
       if (raw) {
-        const obj = JSON.parse(raw) as Record<string, string>;
-        this.book = new Map(Object.entries(obj));
+        const obj = JSON.parse(raw) as Record<string, Claim>;
+        for (const [pubkey, claim] of Object.entries(obj)) {
+          if (claim && typeof claim.name === 'string') {
+            this.record(pubkey, claim.name, typeof claim.at === 'number' ? claim.at : 0);
+          }
+        }
+      } else {
+        await this.migrateLegacy();
       }
     } catch {
       // start empty on corrupt/absent storage
+    }
+  }
+
+  /** One-time migration from the v1 flat {pubkey: name} book (claim times unknown → 0). */
+  private async migrateLegacy(): Promise<void> {
+    try {
+      const legacy = await this.storage?.getItem('stiq.displayName.book');
+      if (!legacy) return;
+      const obj = JSON.parse(legacy) as Record<string, string>;
+      for (const [pubkey, name] of Object.entries(obj)) {
+        if (typeof name === 'string') this.record(pubkey, name, 0);
+      }
+      await this.persist();
+    } catch {
+      // ignore malformed legacy book
     }
   }
 
@@ -76,21 +112,77 @@ export class DisplayNameStore {
     await this.storage?.setItem(MY_NAME_KEY, this.myName);
   }
 
-  /** Name learned for a peer (hex pubkey), or undefined. */
+  /**
+   * The display name to render for `pubkey`, or undefined when none is known OR `pubkey` is not
+   * the rightful (longest-holding) owner of the name it claims — so impersonators show as npub.
+   */
   nameFor(pubkey: string): string | undefined {
-    return this.book.get(pubkey) || undefined;
+    const claim = this.byPubkey.get(pubkey);
+    if (!claim) return undefined;
+    return this.ownerOf(claim.name) === pubkey ? claim.name : undefined;
   }
 
-  /** Record a peer's claimed display name (from a decrypted DM). */
-  async learn(pubkey: string, name: string): Promise<void> {
-    const clean = sanitizeName(name);
-    if (!clean) return;
-    if (this.book.get(pubkey) === clean) return;
-    this.book.set(pubkey, clean);
-    await this.persistBook();
+  /** The pubkey that has held `name` the longest (earliest claim; ties broken by hex order). */
+  ownerOf(name: string): string | undefined {
+    const claimants = this.claimants.get(name);
+    if (!claimants || claimants.size === 0) return undefined;
+    let owner: string | undefined;
+    let bestAt = Infinity;
+    for (const [pubkey, at] of claimants) {
+      if (at < bestAt || (at === bestAt && (owner === undefined || pubkey < owner))) {
+        bestAt = at;
+        owner = pubkey;
+      }
+    }
+    return owner;
   }
 
-  private async persistBook(): Promise<void> {
-    await this.storage?.setItem(BOOK_KEY, JSON.stringify(Object.fromEntries(this.book)));
+  /**
+   * Record a peer's claimed display name (from a decrypted DM or an authored post). `claimedAt`
+   * is the authored event's created_at (seconds); defaults to "now" for live/local use. Persists
+   * only when something actually changed.
+   */
+  async learn(pubkey: string, name: string, claimedAt?: number): Promise<void> {
+    const at = claimedAt ?? Math.floor(Date.now() / 1000);
+    if (this.record(pubkey, name, at)) {
+      await this.persist();
+    }
+  }
+
+  /** In-memory update. Returns true if the phonebook changed (caller decides whether to persist). */
+  private record(pubkey: string, rawName: string, at: number): boolean {
+    const name = sanitizeName(rawName);
+    if (!name) return false;
+
+    const prev = this.byPubkey.get(pubkey);
+    if (prev && prev.name === name) {
+      // Same name — keep only the EARLIEST claim time (longest-held is what matters).
+      if (at >= prev.at) return false;
+      prev.at = at;
+      this.claimants.get(name)?.set(pubkey, at);
+      return true;
+    }
+
+    // Switching names: drop the old claim so a vacated name can be re-owned by someone else.
+    if (prev) {
+      const old = this.claimants.get(prev.name);
+      old?.delete(pubkey);
+      if (old && old.size === 0) this.claimants.delete(prev.name);
+    }
+
+    this.byPubkey.set(pubkey, {name, at});
+    let claimants = this.claimants.get(name);
+    if (!claimants) {
+      claimants = new Map();
+      this.claimants.set(name, claimants);
+    }
+    claimants.set(pubkey, at);
+    return true;
+  }
+
+  private async persist(): Promise<void> {
+    const obj: Record<string, Claim> = {};
+    for (const [pubkey, claim] of this.byPubkey) obj[pubkey] = claim;
+    await this.storage?.setItem(BOOK_KEY, JSON.stringify(obj));
   }
 }

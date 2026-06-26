@@ -30,7 +30,7 @@ import type {RelaySocket} from '../nostr/socket';
 import {reqMessage, eventMessage, closeMessage, parseRelayMessage} from '../nostr/protocol';
 
 export const KIND_ENROLL_REQUEST = 9020;
-export const KIND_ENROLL_RESPONSE = 9021;
+export const KIND_ENROLL_RESPONSE = 9023;
 
 /** NIP-40 expiration: the relay may drop the mailbox event after this, so it self-purges. */
 const MAILBOX_TTL_SECONDS = 48 * 3600;

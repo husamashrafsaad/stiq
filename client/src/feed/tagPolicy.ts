@@ -14,7 +14,7 @@
  */
 
 export const KIND_TAG_POLICY = 30078;
-export const TAG_POLICY_D_TAG = 'stiq-tag-policy';
+export const TAG_POLICY_D_TAG = 'stiq:tag-policy';
 
 export interface TagPolicy {
   /** Organizer-vetted tags. Always surfaced in the composer tag picker. */
@@ -23,12 +23,15 @@ export interface TagPolicy {
   pinCommunityTags: boolean;
   /** Members may type their own free-text tags in addition to community tags. */
   allowMemberTags: boolean;
+  /** Max `t` tags allowed on a single post. 0 = unlimited. Enforced client + relay side. */
+  maxTags: number;
 }
 
 export const DEFAULT_TAG_POLICY: TagPolicy = {
   communityTags: [],
   pinCommunityTags: true,
   allowMemberTags: true,
+  maxTags: 0,
 };
 
 /** Compact on-wire shape (join code `tp` field + kind-30078 content). */
@@ -36,10 +39,11 @@ interface TagPolicyWire {
   ct?: string[];
   pin?: boolean;
   mem?: boolean;
+  max?: number;
 }
 
 export function encodeTagPolicy(p: TagPolicy): TagPolicyWire {
-  return {ct: p.communityTags, pin: p.pinCommunityTags, mem: p.allowMemberTags};
+  return {ct: p.communityTags, pin: p.pinCommunityTags, mem: p.allowMemberTags, max: p.maxTags};
 }
 
 export function parseTagPolicy(raw: unknown): TagPolicy | null {
@@ -51,6 +55,7 @@ export function parseTagPolicy(raw: unknown): TagPolicy | null {
       : [],
     pinCommunityTags: w.pin !== false,
     allowMemberTags: w.mem !== false,
+    maxTags: typeof w.max === 'number' && w.max > 0 && Number.isFinite(w.max) ? Math.floor(w.max) : 0,
   };
 }
 

@@ -25,11 +25,13 @@ import (
 // kind 1059 (DM gift wrap) goes through the PoW path, not this list. The membership-binding
 // kind is handled separately.
 var DefaultAllowedKinds = []int{
-	0, 1, 7, 40, 41, 42, 1018, 1068, 1111, 1311, 1984, 10000, 10009, 30023, 30078, 30311,
+	0, 1, 7, 40, 41, 42, 1018, 1068, 1111, 1222, 1244, 1311, 1984, 10000, 10009, 30023, 30078, 30311,
 	9, 11, 12,
 	9000, 9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9021, 9022,
 	39000, 39001, 39002, 39003, 39004,
 }
+// NOTE: voice kinds 1222/1244 are allow-listed here so bound members may publish them, but the
+// ConfigHolder gate rejects them unless the organizer's limits policy sets allow_voice=true.
 
 // Config is the on-disk relay configuration.
 type Config struct {

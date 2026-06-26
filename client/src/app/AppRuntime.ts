@@ -453,11 +453,15 @@ export class AppRuntime {
    * freshly-received grant/withdraw takes effect without restart.
    */
   private moderatorNpubs(): readonly string[] {
-    return (
+    const base =
       currentModerators(this.deps.store, this.deps.organizerNpub) ??
       this.deps.moderators ??
-      MODERATOR_NPUBS
-    );
+      MODERATOR_NPUBS;
+    // The organizer is the moderation trust root — always an admin (gets mod actions and may
+    // author the community guide), even when not explicitly listed in their own roster.
+    const org = this.deps.organizerNpub;
+    if (!org) return base;
+    return base.includes(org) ? base : [org, ...base];
   }
 
   /**
@@ -483,7 +487,7 @@ export class AppRuntime {
       enrolled: this.enrolled,
       lock: this.autolock.getState(),
       pinEnabled: this.pinEnabled,
-      feed: this.enrolled ? buildFeed(this.deps.store, moderators, this.myPubkey) : EMPTY_FEED,
+      feed: this.enrolled ? buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames) : EMPTY_FEED,
       inbox: this.enrolled ? this.inbox : [],
       channels: this.enrolled ? this.listChannels() : [],
       subscribedChannelIds: this.enrolled ? this.subscribedChannelSet() : [],
@@ -622,7 +626,7 @@ export class AppRuntime {
   ): Promise<void> {
     if (!this.identity) return;
     const root: EventRef = {id: messageId, pubkey: messagePubkey, kind: messageKind};
-    const unsigned = buildChannelComment(content, root, root);
+    const unsigned = buildChannelComment(this.withMyName(content), root, root);
     const event = await this.identity.sign(unsigned);
     await this.publishOptimistic(event);
   }
@@ -651,6 +655,27 @@ export class AppRuntime {
   async setMyDisplayName(name: string): Promise<void> {
     await this.displayNames.setMyName(name);
     this.emit();
+  }
+
+  /** Wrap outgoing authored content with the viewer's display-name header (relay-blind). */
+  private withMyName(content: string): string {
+    return encodeNameHeader(content, this.displayNames.getMyName());
+  }
+
+  /** Learn an author's embedded display name from any plaintext authored content. */
+  private learnNameFrom(event: Event): void {
+    // Gift wraps are encrypted (DM names are learned post-decrypt); only these plaintext
+    // authored kinds carry the SOH name header.
+    if (
+      event.kind !== Kind.Post &&
+      event.kind !== Kind.Article &&
+      event.kind !== Kind.Comment &&
+      event.kind !== Kind.LiveChat
+    ) {
+      return;
+    }
+    const {name} = decodeNameHeader(event.content);
+    if (name) void this.displayNames.learn(event.pubkey, name, event.created_at);
   }
 
   getPinnedHistory(postId: string, postAuthor: string): PinnedCommentHistory {
@@ -1122,6 +1147,7 @@ export class AppRuntime {
    */
   handleIncomingEvent(event: Event): void {
     this.notifyStoreChanged();
+    this.learnNameFrom(event);
 
     // Live tag policy update: kind-30078 with d=stiq-tag-policy from the active organizer.
     if (
@@ -1190,9 +1216,10 @@ export class AppRuntime {
       return;
     }
     // A title makes it a NIP-23 long-form article (kind 30023); otherwise a plain kind-1 note.
+    const body = this.withMyName(content);
     const event = title
-      ? await publishArticle(this.identity, title, content, tags, undefined, label)
-      : await publishPost(this.identity, content, tags);
+      ? await publishArticle(this.identity, title, body, tags, undefined, label)
+      : await publishPost(this.identity, body, tags);
     await this.publishOptimistic(event);
   }
 
@@ -1238,7 +1265,7 @@ export class AppRuntime {
     if (!this.identity) {
       return;
     }
-    const event = await this.identity.sign(buildPostComment(content, root, parent));
+    const event = await this.identity.sign(buildPostComment(this.withMyName(content), root, parent));
     await this.publishOptimistic(event);
   }
 

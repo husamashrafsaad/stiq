@@ -18,7 +18,7 @@ import {pathToFileURL} from 'url';
 import {join} from 'path';
 
 const KIND_ENROLL_REQUEST = 9020;
-const KIND_ENROLL_RESPONSE = 9021;
+const KIND_ENROLL_RESPONSE = 9023;
 const MAILBOX_TTL_SECONDS = 48 * 3600;
 
 /** Count leading zero bits of a hex event id (NIP-13 difficulty). */
@@ -118,12 +118,16 @@ export async function startMailbox(o) {
 
   function connect() {
     if (stopped) return;
-    const agent = new SocksProxyAgent(socks);
-    ws = new WebSocket(o.relayUrl, {agent});
+    // Route .onion through Tor's SOCKS proxy; reach a direct ws (e.g. an SSH tunnel to the
+    // relay's localhost port) without it, so a Tor-less dashboard host can still service the
+    // mailbox. The transport is chosen purely from the URL.
+    const isOnion = /\.onion(?::\d+)?(?:\/|$)/i.test(o.relayUrl);
+    const wsOpts = isOnion ? {agent: new SocksProxyAgent(socks)} : {};
+    ws = new WebSocket(o.relayUrl, wsOpts);
     const subId = 'org-mailbox';
 
     ws.on('open', () => {
-      log('connected to relay over Tor; listening for enrollment requests.');
+      log('connected to relay (' + (isOnion ? 'Tor' : 'direct') + '); listening for enrollment requests.');
       ws.send(JSON.stringify(['REQ', subId, {kinds: [KIND_ENROLL_REQUEST], '#p': [o.organizerPub]}]));
     });
     ws.on('message', data => {

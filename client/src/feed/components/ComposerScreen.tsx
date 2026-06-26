@@ -129,9 +129,12 @@ export function ComposerScreen({
     scheduleSave(title, c, tags);
   };
 
+  // Organizer-configured cap on tags per post (0 = unlimited). The relay also enforces this.
+  const atTagLimit = tagPolicy.maxTags > 0 && tags.length >= tagPolicy.maxTags;
+
   const addTag = (): void => {
     const normalized = normalizeTag(tagDraft);
-    if (normalized && !tags.includes(normalized)) {
+    if (normalized && !tags.includes(normalized) && !atTagLimit) {
       const next = [...tags, normalized];
       setTags(next);
       scheduleSave(title, content, next);
@@ -394,6 +397,11 @@ export function ComposerScreen({
 
           {/* Tags */}
           <View style={s.tagSection}>
+            {tagPolicy.maxTags > 0 && (
+              <Text style={s.tagLimitHint}>
+                {`${tags.length}/${tagPolicy.maxTags} tags${atTagLimit ? ' — limit reached' : ''}`}
+              </Text>
+            )}
             {/* Community-vetted tag chips (tap to toggle) */}
             {tagPolicy.communityTags.length > 0 && (
               <View style={s.tagRow}>
@@ -406,7 +414,7 @@ export function ComposerScreen({
                       onPress={() => {
                         if (active) {
                           removeTag(tag);
-                        } else {
+                        } else if (!atTagLimit) {
                           const next = [...tags, tag];
                           setTags(next);
                           scheduleSave(title, content, next);
@@ -630,6 +638,7 @@ const s = StyleSheet.create({
   linkDialogInsertDisabled: {opacity: 0.5},
   linkDialogInsertText: {color: colors.onAccent, fontSize: typeScale.caption, fontWeight: weight.semibold},
   tagSection: {marginTop: space.lg, paddingBottom: space.xxl},
+  tagLimitHint: {fontSize: typeScale.caption, color: colors.textMuted, marginBottom: space.sm},
   tagInputRow: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
   tagInput: {
     flex: 1,

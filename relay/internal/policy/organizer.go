@@ -37,6 +37,13 @@ const (
 	kindLongform = 30023
 )
 
+// Voice-message kinds (NIP-A0). Off by default; admitted only when the organizer's limits
+// policy sets allow_voice=true. The organizer controls whether the community has voice at all.
+const (
+	kindVoiceMessage = 1222
+	kindVoiceComment = 1244
+)
+
 // Window is a per-window cap. 0 = unlimited.
 type Window struct {
 	Daily   int
@@ -51,6 +58,9 @@ type Limits struct {
 	Channel          Window
 	DMGlobalPerMin   int
 	ExemptModerators bool
+	// AllowVoice gates NIP-A0 voice messages community-wide. Default false — voice is off until
+	// the organizer enables it.
+	AllowVoice bool
 }
 
 // ConfigHolder holds the organizer-published moderation config (roster + limits). It is the
@@ -67,6 +77,8 @@ type ConfigHolder struct {
 	// unconfigured relay.
 	tagCommunity   map[string]struct{}
 	tagAllowMember bool
+	// tagMax caps the number of `t` tags on a post. 0 = unlimited.
+	tagMax int
 }
 
 // NewConfigHolder builds a holder trusting the given organizer hex pubkeys.
@@ -134,6 +146,17 @@ func (h *ConfigHolder) RejectEvent(_ context.Context, event *nostr.Event) (rejec
 	if event.Kind == kindNote || event.Kind == kindLongform {
 		return h.checkTags(event)
 	}
+	if event.Kind == kindVoiceMessage || event.Kind == kindVoiceComment {
+		if h.IsOrganizer(event.PubKey) {
+			return false, ""
+		}
+		h.mu.RLock()
+		allow := h.limits.AllowVoice
+		h.mu.RUnlock()
+		if !allow {
+			return true, "blocked: voice messages are disabled in this community"
+		}
+	}
 	return false, ""
 }
 
@@ -144,8 +167,25 @@ func (h *ConfigHolder) checkTags(event *nostr.Event) (reject bool, msg string) {
 	h.mu.RLock()
 	allowMember := h.tagAllowMember
 	community := h.tagCommunity
+	maxTags := h.tagMax
 	h.mu.RUnlock()
-	if allowMember || h.IsOrganizer(event.PubKey) {
+	// Organizers curate the policy and are exempt from it.
+	if h.IsOrganizer(event.PubKey) {
+		return false, ""
+	}
+	// Cap the number of `t` (flair) tags, regardless of whether member tags are allowed.
+	if maxTags > 0 {
+		count := 0
+		for _, tag := range event.Tags {
+			if len(tag) >= 2 && tag[0] == "t" {
+				count++
+			}
+		}
+		if count > maxTags {
+			return true, fmt.Sprintf("blocked: too many tags (%d); this community allows at most %d", count, maxTags)
+		}
+	}
+	if allowMember {
 		return false, ""
 	}
 	for _, tag := range event.Tags {
@@ -217,9 +257,14 @@ func (h *ConfigHolder) apply(event *nostr.Event, d string) {
 				community[t] = struct{}{}
 			}
 		}
+		maxTags := 0
+		if raw.Max != nil && *raw.Max > 0 {
+			maxTags = *raw.Max
+		}
 		h.mu.Lock()
 		h.tagCommunity = community
 		h.tagAllowMember = raw.Mem == nil || *raw.Mem // absent ⇒ permissive
+		h.tagMax = maxTags
 		h.mu.Unlock()
 	}
 }
@@ -231,6 +276,7 @@ type tagPolicyJSON struct {
 	CT  []string `json:"ct"`
 	Pin *bool    `json:"pin"`
 	Mem *bool    `json:"mem"`
+	Max *int     `json:"max"`
 }
 
 func dTag(event *nostr.Event) string {
@@ -256,6 +302,7 @@ type limitsJSON struct {
 	Channel          windowJSON `json:"channel"`
 	DMGlobalPerMin   int        `json:"dm_global_per_min"`
 	ExemptModerators bool       `json:"exempt_moderators"`
+	AllowVoice       bool       `json:"allow_voice"`
 }
 
 func (l limitsJSON) toLimits() Limits {
@@ -265,5 +312,6 @@ func (l limitsJSON) toLimits() Limits {
 		Channel:          l.Channel.toWindow(),
 		DMGlobalPerMin:   l.DMGlobalPerMin,
 		ExemptModerators: l.ExemptModerators,
+		AllowVoice:       l.AllowVoice,
 	}
 }

@@ -74,6 +74,7 @@ input.lim:focus{border-color:var(--acc)}
   <button onclick="switchTab('mods')">Moderators</button>
   <button onclick="switchTab('tags')">Tags</button>
   <button onclick="switchTab('limits')">Limits</button>
+  <button onclick="switchTab('guide')">Guide</button>
 </nav>
 
 <main>
@@ -222,6 +223,11 @@ input.lim:focus{border-color:var(--acc)}
         <span style="display:block;color:var(--mu);font-size:12px">Members can type their own tags. Uncheck to restrict them to community tags only.</span>
       </span>
     </label>
+    <label style="margin:0">
+      <strong style="color:var(--tx);font-size:14px">Max tags per post</strong>
+      <span style="display:block;color:var(--mu);font-size:12px;margin-bottom:6px">Cap how many tags a single post may carry. The relay rejects posts over the limit. <strong>0 = unlimited.</strong></span>
+      <input type="text" id="tag-max" value="0" style="width:90px;height:34px;padding:0 11px;font-size:13px">
+    </label>
   </div>
 
   <div class="divider"></div>
@@ -285,11 +291,29 @@ input.lim:focus{border-color:var(--acc)}
   <label style="display:flex;align-items:center;gap:8px;margin-top:16px;cursor:pointer">
     <input type="checkbox" id="lim-exempt" style="width:auto"> Exempt moderators from these caps
   </label>
+  <label style="display:flex;align-items:center;gap:8px;margin-top:12px;cursor:pointer">
+    <input type="checkbox" id="lim-voice" style="width:auto"> Allow voice messages (NIP-A0) — when off, the relay rejects voice posts community-wide
+  </label>
   <div class="row">
     <button class="btn" id="pub-limits-btn" onclick="publishLimits()">⇪ Save &amp; publish limits</button>
   </div>
   <div id="limits-err" class="err" style="display:none"></div>
   <div id="limits-pub" class="ok" style="display:none"></div>
+</section>
+
+<!-- GUIDE -->
+<section id="tab-guide">
+  <h2>Community Guide</h2>
+  <p class="sub">A welcome / rules page shown at the top of every member's <strong>Guide &amp; Mod-Log</strong> screen (it spans ~3/4 of the view and expands on "Continue reading"). The searchable moderation log sits beneath it in the app. Publishing signs a kind-30023 article with your organizer key — edits replace the previous guide for everyone, no app rebuild.</p>
+  <label>Title</label>
+  <input type="text" id="guide-title" placeholder="Community Guide" style="width:100%;height:36px;padding:0 11px;font-size:13px">
+  <label style="margin-top:14px">Guide text (Markdown supported)</label>
+  <textarea id="guide-body" rows="14" placeholder="Welcome to the community…&#10;&#10;## Rules&#10;1. Be kind.&#10;2. …" style="width:100%;padding:11px;font-size:13px;font-family:inherit;line-height:1.5;resize:vertical"></textarea>
+  <div class="row">
+    <button class="btn" id="pub-guide-btn" onclick="publishGuide()">⇪ Publish guide</button>
+  </div>
+  <div id="guide-err" class="err" style="display:none"></div>
+  <div id="guide-pub" class="ok" style="display:none"></div>
 </section>
 
 </main>

@@ -18,7 +18,7 @@ import {dirname, join} from 'path';
 import {timingSafeEqual, randomBytes} from 'crypto';
 import QRCode from 'qrcode';
 import {startMailbox} from './mailbox.mjs';
-import {organizerIdentity, signConfig, signRoster, signLimits, publish} from './organizer-nostr.mjs';
+import {organizerIdentity, signConfig, signRoster, signLimits, signGuide, publish} from './organizer-nostr.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = parseInt(process.argv[2] ?? '7799', 10);
@@ -40,6 +40,7 @@ const INVITES_PATH = join(__dirname, 'invites.json');
 const MODS_PATH    = join(__dirname, 'moderators.json');
 const LIMITS_PATH  = join(__dirname, 'limits.json');
 const TAG_POLICY_PATH = join(__dirname, 'tag_policy.json');
+const GUIDE_PATH      = join(__dirname, 'guide.json');
 
 // Default rate-limit policy (0 = unlimited). Tunable in the Limits panel.
 const DEFAULT_LIMITS = {
@@ -48,6 +49,7 @@ const DEFAULT_LIMITS = {
   channel:  {daily: 50,  weekly: 250, monthly: 750},
   dm_global_per_min: 60,
   exempt_moderators: true,
+  allow_voice: false,
 };
 
 // ── Keys ──────────────────────────────────────────────────────────────────────
@@ -145,6 +147,14 @@ function loadLimits() {
   catch { return {...DEFAULT_LIMITS}; }
 }
 function saveLimits(l) { writeFileSync(LIMITS_PATH, JSON.stringify(l, null, 2) + '\n'); }
+
+// ── Community guide (kind-30023, shown atop the app's Guide & Mod-Log screen) ────
+const DEFAULT_GUIDE = {title: 'Community Guide', content: ''};
+function loadGuide() {
+  try { return existsSync(GUIDE_PATH) ? JSON.parse(readFileSync(GUIDE_PATH, 'utf8')) : {...DEFAULT_GUIDE}; }
+  catch { return {...DEFAULT_GUIDE}; }
+}
+function saveGuide(g) { writeFileSync(GUIDE_PATH, JSON.stringify(g, null, 2) + '\n'); }
 
 // ── Blind sign ────────────────────────────────────────────────────────────────
 
@@ -398,14 +408,34 @@ const server = createServer(async (req, res) => {
           .map(t => t.toLowerCase()),
         pinCommunityTags: body.pinCommunityTags !== false,
         allowMemberTags: body.allowMemberTags !== false,
+        maxTags: Number.isFinite(body.maxTags) && body.maxTags > 0 ? Math.floor(body.maxTags) : 0,
       };
       saveTagPolicy(policy);
       // Publish kind-30078 (d=stiq:tag-policy) so the relay enforces it and clients update live.
       const event  = signConfig('stiq:tag-policy', [], JSON.stringify({
         ct: policy.communityTags, pin: policy.pinCommunityTags, mem: policy.allowMemberTags,
+        max: policy.maxTags,
       }));
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, event});
+    } catch (e) { return json(res, {error: e.message}, 400); }
+  }
+
+  // Community guide: GET current draft, POST to save + sign + publish a kind-30023 article.
+  if (req.method === 'GET' && url.pathname === '/api/guide') {
+    return json(res, loadGuide());
+  }
+  if (req.method === 'POST' && url.pathname === '/api/guide') {
+    try {
+      const body = JSON.parse(await readBody(req));
+      const guide = {
+        title: (typeof body.title === 'string' && body.title.trim()) || 'Community Guide',
+        content: typeof body.content === 'string' ? body.content : '',
+      };
+      saveGuide(guide);
+      const event  = signGuide(guide.title, guide.content);
+      const result = await publish(event, RELAY_WS);
+      return json(res, {ok: result.ok, message: result.message, guide, event});
     } catch (e) { return json(res, {error: e.message}, 400); }
   }
 
@@ -428,7 +458,9 @@ server.listen(PORT, BIND, () => {
 // aren't available it logs and stays off, leaving the dashboard + manual exchange working.
 startMailbox({
   dirname: __dirname,
-  relayUrl: RELAY_ONION,
+  // Use RELAY_WS so a Tor-less host can service the mailbox via an SSH tunnel to the relay's
+  // localhost port (e.g. RELAY_WS=ws://127.0.0.1:3334). Defaults to the onion (routed via Tor).
+  relayUrl: RELAY_WS,
   organizerSk,
   organizerPub,
   signToken,

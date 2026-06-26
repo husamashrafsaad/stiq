@@ -52,6 +52,14 @@ react {
 
     /* Autolinking */
     autolinkLibrariesWithApp()
+
+    /* Bundling: when `bundleInDebug=true` (gradle.properties), embed the JS bundle into the
+     * debug APK too. The RN plugin skips bundling for any variant listed in `debuggableVariants`
+     * (default ["debug"]); clearing it makes the debug build bundle JS so the app runs standalone
+     * without a Metro dev server — required for on-device field testing over Tor. */
+    if ((findProperty('bundleInDebug') ?: 'false').toBoolean()) {
+        debuggableVariants = []
+    }
 }
 
 /**

@@ -13,6 +13,7 @@ import {colors, type as typeScale, weight} from '../../ui/theme';
 import {LinkChip} from '../../ui/LinkChip';
 import {ImagePlaceholderCard} from './ImagePlaceholderCard';
 import {NostrLinkPreview, type NostrEventSummary} from '../../ui/NostrLinkPreview';
+import {decodeNameHeader} from '../../profile/displayName';
 
 /** NIP-21/27: a nostr:npub…/nprofile… mention → a short @handle for the chip. */
 function mentionHandle(token: string): string {
@@ -108,10 +109,13 @@ function renderInline(text: string, keyBase: string): React.ReactNode[] {
 export function RichText({content, style, numberOfLines, onLookupEvent, onOpenNostrPost}: RichTextProps): React.JSX.Element {
   // Quoted-post embeds are pulled out first so they render as cards (only when a resolver is
   // provided; otherwise the raw nostr: token is simply dropped from the text).
+  // Strip a leading display-name header (SOH-framed) that authors embed for the relay-blind
+  // phonebook; it must never render as body text. Learning the name happens at ingestion.
+  const body = decodeNameHeader(content).text;
   const embeds: string[] = [];
   const withoutEmbeds = onLookupEvent
-    ? content.replace(EMBED_RE, m => { embeds.push(m); return ''; })
-    : content;
+    ? body.replace(EMBED_RE, m => { embeds.push(m); return ''; })
+    : body;
   const {text, links, images} = extractLinksAndImages(withoutEmbeds);
   const lines = text.replace(/\n{3,}/g, '\n\n').split('\n');
   const hasText = text.trim().length > 0;

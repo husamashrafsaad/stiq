@@ -1,7 +1,7 @@
 var communityCode = '';
 var mods = [];
 var communityTags = [];
-var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits'];
+var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'guide'];
 
 function switchTab(name) {
   var btns = document.querySelectorAll('#nav button');
@@ -13,6 +13,7 @@ function switchTab(name) {
   if (name === 'invites') loadInvites();
   if (name === 'tags') loadTagPolicy();
   if (name === 'limits') loadLimits();
+  if (name === 'guide') loadGuide();
 }
 
 // ── QR ────────────────────────────────────────────────────────────────────────
@@ -267,6 +268,7 @@ async function loadTagPolicy() {
     communityTags = d.communityTags || [];
     document.getElementById('tag-pin').checked = d.pinCommunityTags !== false;
     document.getElementById('tag-mem').checked = d.allowMemberTags !== false;
+    document.getElementById('tag-max').value = (d.maxTags && d.maxTags > 0) ? d.maxTags : 0;
     renderTagChips();
   } catch (e) {
     // First load; use defaults silently.
@@ -330,6 +332,7 @@ async function saveTagPolicy() {
       communityTags: communityTags,
       pinCommunityTags: document.getElementById('tag-pin').checked,
       allowMemberTags: document.getElementById('tag-mem').checked,
+      maxTags: parseInt(document.getElementById('tag-max').value, 10) || 0,
     };
     var r = await fetch('/api/tag-policy', {
       method: 'POST',
@@ -386,6 +389,7 @@ async function loadLimits() {
   }
   document.getElementById('lim-dm').value = l.dm_global_per_min || 0;
   document.getElementById('lim-exempt').checked = l.exempt_moderators !== false;
+  document.getElementById('lim-voice').checked = l.allow_voice === true;
 }
 
 function readLimits() {
@@ -399,6 +403,7 @@ function readLimits() {
   }
   out.dm_global_per_min = numOr0(document.getElementById('lim-dm').value);
   out.exempt_moderators = document.getElementById('lim-exempt').checked;
+  out.allow_voice = document.getElementById('lim-voice').checked;
   return out;
 }
 
@@ -427,6 +432,43 @@ async function publishLimits() {
   }
 }
 
+// ── Community guide (kind-30023, shown atop the app's Guide & Mod-Log screen) ────
+
+async function loadGuide() {
+  var r = await fetch('/api/guide');
+  var d = await r.json();
+  document.getElementById('guide-title').value = d.title || 'Community Guide';
+  document.getElementById('guide-body').value = d.content || '';
+}
+
+async function publishGuide() {
+  var btn = document.getElementById('pub-guide-btn');
+  var out = document.getElementById('guide-pub');
+  var err = document.getElementById('guide-err');
+  err.style.display = 'none';
+  btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Publishing…';
+  try {
+    var r = await fetch('/api/guide', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: document.getElementById('guide-title').value,
+        content: document.getElementById('guide-body').value
+      })
+    });
+    var d = await r.json();
+    if (d.error) throw new Error(d.error);
+    out.className = d.ok ? 'ok' : 'err';
+    out.textContent = (d.ok ? '✓ ' : '⚠ ') + (d.message || 'saved')
+      + ' — event id ' + (d.event ? d.event.id.slice(0, 12) + '…' : '?');
+    out.style.display = 'block';
+  } catch (e) {
+    err.textContent = e.message; err.style.display = 'block';
+  } finally {
+    btn.disabled = false; btn.innerHTML = '⇪ Publish guide';
+  }
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 function esc(s) {
@@ -448,3 +490,4 @@ loadInvites();
 loadLimits();
 loadMods();
 loadTagPolicy();
+loadGuide();
