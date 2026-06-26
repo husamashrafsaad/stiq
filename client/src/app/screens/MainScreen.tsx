@@ -132,6 +132,10 @@ export interface MainScreenProps {
   onJoinGroup?: (groupId: string) => void;
   onLeaveGroup?: (groupId: string) => void;
   onKickGroupMember?: (groupId: string, pubkey: string) => void;
+  /** Admin action: add a user by pubkey, or promote an existing member (asAdmin=true). */
+  onAddGroupMember?: (groupId: string, pubkey: string, asAdmin: boolean) => void;
+  /** Admin action: edit a group's name/about/access (kind 9002). */
+  onEditGroup?: (groupId: string, meta: import('../../channels/groups').GroupMeta) => void;
   onPostToGroup?: (groupId: string, content: string) => void;
   onGetGroupState?: (groupId: string) => GroupState | null;
   onGetGroupMembers?: (groupId: string) => string[];
@@ -188,6 +192,8 @@ export function MainScreen({
   onJoinGroup,
   onLeaveGroup,
   onKickGroupMember,
+  onAddGroupMember,
+  onEditGroup,
   onPostToGroup,
   onGetGroupState,
   onGetGroupMembers,
@@ -774,6 +780,8 @@ export function MainScreen({
           onJoin={() => onJoinGroup?.(openGroupId)}
           onLeave={() => { onLeaveGroup?.(openGroupId); setOpenGroupId(null); }}
           onKick={pubkey => onKickGroupMember?.(openGroupId, pubkey)}
+          onAddMember={onAddGroupMember ? (pk, asAdmin) => onAddGroupMember(openGroupId, pk, asAdmin) : undefined}
+          onEditGroup={onEditGroup ? meta => onEditGroup(openGroupId, meta) : undefined}
           onPostChat={text => onPostToGroup?.(openGroupId, text)}
           onBack={() => setOpenGroupId(null)}
         />

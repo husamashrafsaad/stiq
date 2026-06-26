@@ -228,6 +228,10 @@ func (s *Store) Apply(event *nostr.Event) (reject bool, msg string) {
 		delete(g.Pending, target)
 		if hasRole(roles, RoleAdmin) {
 			g.Admins[target] = true
+		} else if target != g.Owner {
+			// Re-adding without the admin role demotes an existing admin back to member.
+			// The owner's admin status is permanent and cannot be removed this way.
+			delete(g.Admins, target)
 		}
 
 	case KindRemoveUser:

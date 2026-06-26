@@ -91,6 +91,8 @@ export interface AppShellProps {
   onJoinGroup?: (groupId: string) => void;
   onLeaveGroup?: (groupId: string) => void;
   onKickGroupMember?: (groupId: string, pubkey: string) => void;
+  onAddGroupMember?: (groupId: string, pubkey: string, asAdmin: boolean) => void;
+  onEditGroup?: (groupId: string, meta: import('../channels/groups').GroupMeta) => void;
   onPostToGroup?: (groupId: string, content: string) => void;
   onGetGroupState?: (groupId: string) => import('../channels/groups').GroupState | null;
   onGetGroupMembers?: (groupId: string) => string[];
@@ -161,6 +163,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onJoinGroup={props.onJoinGroup}
           onLeaveGroup={props.onLeaveGroup}
           onKickGroupMember={props.onKickGroupMember}
+          onAddGroupMember={props.onAddGroupMember}
+          onEditGroup={props.onEditGroup}
           onPostToGroup={props.onPostToGroup}
           onGetGroupState={props.onGetGroupState}
           onGetGroupMembers={props.onGetGroupMembers}

@@ -15,6 +15,8 @@ const messages: Event[] = [
   {id: 'm1', pubkey: BOB, created_at: 1, kind: 9, tags: [['h', 'g1']], content: 'hi group', sig: 's'},
 ];
 
+const CAROL = 'c'.repeat(64);
+
 function base() {
   return {
     groupId: 'g1',
@@ -29,6 +31,8 @@ function base() {
     onJoin: jest.fn(),
     onLeave: jest.fn(),
     onKick: jest.fn(),
+    onAddMember: jest.fn(),
+    onEditGroup: jest.fn(),
     onPostChat: jest.fn(),
     onBack: jest.fn(),
   };
@@ -105,4 +109,47 @@ it('a member can send chat via the composer', () => {
     tree.root.findAll(n => n.props.accessibilityLabel === 'group-send')[0]!.props.onPress();
   });
   expect(props.onPostChat).toHaveBeenCalledWith('hello');
+});
+
+it('an admin sees Promote for non-admin members and Demote for admins', () => {
+  // ME is admin, BOB is plain member, CAROL is also admin.
+  const props = {...base(), members: [ME, BOB, CAROL], admins: [ME, CAROL]};
+  const tree = render(props);
+  act(() => {
+    tree.root.findAll(n => n.props.accessibilityLabel === 'toggle-members')[0]!.props.onPress();
+  });
+  // Promote shown for BOB (non-admin).
+  expect(tree.root.findAll(n => n.props.accessibilityLabel === `promote-${BOB}`).length).toBeGreaterThan(0);
+  // Demote shown for CAROL (admin, not self).
+  expect(tree.root.findAll(n => n.props.accessibilityLabel === `demote-${CAROL}`).length).toBeGreaterThan(0);
+  // No promote/demote for self (ME).
+  expect(tree.root.findAll(n => n.props.accessibilityLabel === `promote-${ME}`)).toHaveLength(0);
+  expect(tree.root.findAll(n => n.props.accessibilityLabel === `demote-${ME}`)).toHaveLength(0);
+});
+
+it('pressing Promote calls onAddMember(pubkey, true)', () => {
+  const props = base(); // BOB is plain member
+  const tree = render(props);
+  act(() => {
+    tree.root.findAll(n => n.props.accessibilityLabel === 'toggle-members')[0]!.props.onPress();
+  });
+  act(() => {
+    tree.root.findAll(n => n.props.accessibilityLabel === `promote-${BOB}`)[0]!.props.onPress();
+  });
+  expect(props.onAddMember).toHaveBeenCalledWith(BOB, true);
+});
+
+it('the Edit button is shown for admins and hidden for non-admins', () => {
+  const adminTree = render(base());
+  expect(adminTree.root.findAll(n => n.props.accessibilityLabel === 'edit-group').length).toBeGreaterThan(0);
+  const memberTree = render({...base(), isAdmin: false, onEditGroup: undefined});
+  expect(memberTree.root.findAll(n => n.props.accessibilityLabel === 'edit-group')).toHaveLength(0);
+});
+
+it('the Add member button is shown inside the member panel for admins', () => {
+  const tree = render(base());
+  act(() => {
+    tree.root.findAll(n => n.props.accessibilityLabel === 'toggle-members')[0]!.props.onPress();
+  });
+  expect(tree.root.findAll(n => n.props.accessibilityLabel === 'add-member').length).toBeGreaterThan(0);
 });

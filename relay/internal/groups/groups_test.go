@@ -265,3 +265,32 @@ func countPTags(tags nostr.Tags) int {
 	}
 	return n
 }
+
+func TestDemoteAdminToMember(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, ev(KindCreateGroup, owner, nostr.Tag{"h", "g1"}))
+	// Promote admin2 to admin.
+	mustApply(t, s, ev(KindAddUser, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"p", admin2, RoleAdmin}))
+	if !s.IsAdmin("g1", admin2) {
+		t.Fatal("admin2 should be an admin after promotion")
+	}
+	// Re-add admin2 without admin role → demotes to plain member.
+	mustApply(t, s, ev(KindAddUser, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"p", admin2}))
+	if s.IsAdmin("g1", admin2) {
+		t.Fatal("admin2 should be demoted to plain member")
+	}
+	if !s.IsMember("g1", admin2) {
+		t.Fatal("admin2 should still be a member after demotion")
+	}
+}
+
+func TestOwnerAdminStatusIsProtectedFromDemotion(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, ev(KindCreateGroup, owner, nostr.Tag{"h", "g1"}))
+	mustApply(t, s, ev(KindAddUser, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"p", admin2, RoleAdmin}))
+	// admin2 tries to "re-add" owner without admin role — owner must stay admin.
+	mustApply(t, s, ev(KindAddUser, admin2, nostr.Tag{"h", "g1"}, nostr.Tag{"p", owner}))
+	if !s.IsAdmin("g1", owner) {
+		t.Fatal("owner admin status must be permanent")
+	}
+}

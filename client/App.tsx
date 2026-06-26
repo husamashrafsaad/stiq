@@ -762,6 +762,8 @@ function App(): React.JSX.Element {
       onJoinGroup={groupId => { void runtimeRef.current?.joinGroup(groupId); }}
       onLeaveGroup={groupId => { void runtimeRef.current?.leaveGroup(groupId); }}
       onKickGroupMember={(groupId, pubkey) => { void runtimeRef.current?.kickGroupMember(groupId, pubkey); }}
+      onAddGroupMember={(groupId, pubkey, asAdmin) => { void runtimeRef.current?.addGroupMember(groupId, pubkey, asAdmin); }}
+      onEditGroup={(groupId, meta) => { void runtimeRef.current?.editGroup(groupId, meta); }}
       onPostToGroup={(groupId, content) => { void runtimeRef.current?.postToGroup(groupId, content); }}
       onGetGroupState={groupId => runtimeRef.current?.getGroupState(groupId) ?? null}
       onGetGroupMembers={groupId => runtimeRef.current?.getGroupMembers(groupId) ?? []}
