@@ -56,6 +56,8 @@ import type {Channel, ChannelMetadata} from '../../channels/channels';
 import {ChannelView} from '../../channels/components/ChannelView';
 import {ChannelDetail} from '../../channels/components/ChannelDetail';
 import {CreateChannel} from '../../channels/components/CreateChannel';
+import {GroupView} from '../../channels/components/GroupView';
+import type {GroupSummary, GroupState} from '../../channels/groups';
 import type {SendStatus} from '../../nostr/outbox';
 import type {Event} from 'nostr-tools/pure';
 import type {Profile} from '../../profile/profile';
@@ -123,6 +125,38 @@ export interface MainScreenProps {
   onVerifyPin?: (pin: string) => Promise<boolean>;
   /** Emergency wipe — destroys all local data. */
   onWipe?: () => void;
+
+  // ── NIP-29 managed groups ──
+  /** Groups the user is a member of (from cached relay state). */
+  groups?: GroupSummary[];
+  /** Whether the relay supports NIP-29 (shows the "Managed group" create option). */
+  relaySupportsNip29?: boolean;
+  onCreateGroup?: (meta: ChannelMetadata, closed?: boolean, isPrivate?: boolean) => void;
+  onJoinGroup?: (groupId: string) => void;
+  onLeaveGroup?: (groupId: string) => void;
+  onKickGroupMember?: (groupId: string, pubkey: string) => void;
+  /** Admin action: add a user by pubkey, or promote an existing member (asAdmin=true). */
+  onAddGroupMember?: (groupId: string, pubkey: string, asAdmin: boolean) => void;
+  /** Admin action: edit a group's name/about/access (kind 9002). */
+  onEditGroup?: (groupId: string, meta: import('../../channels/groups').GroupMeta) => void;
+  /** Admin: approve / deny a pending join request. */
+  onApproveJoin?: (groupId: string, pubkey: string) => void;
+  onDenyJoin?: (groupId: string, pubkey: string) => void;
+  /** Owner: delete the group / transfer ownership. */
+  onDeleteGroup?: (groupId: string) => void;
+  onTransferGroupOwner?: (groupId: string, pubkey: string) => void;
+  onPostToGroup?: (groupId: string, content: string) => void;
+  /** Post a threaded reply (kind 12) to a parent message. */
+  onReplyToGroup?: (groupId: string, parentId: string, content: string) => void;
+  onGetGroupState?: (groupId: string) => GroupState | null;
+  onGetGroupMembers?: (groupId: string) => string[];
+  onGetGroupAdmins?: (groupId: string) => string[];
+  onGetGroupPending?: (groupId: string) => string[];
+  onGetGroupMessages?: (groupId: string) => Event[];
+  onGetGroupReplies?: (groupId: string) => Map<string, Event[]>;
+  /** Open/close the group-scoped relay subscription as the group view mounts/unmounts. */
+  onOpenGroup?: (groupId: string) => void;
+  onCloseGroup?: (groupId: string) => void;
 }
 
 export function MainScreen({
@@ -167,6 +201,28 @@ export function MainScreen({
   onGetEvent,
   onGetChannelThread,
   onPostChannelComment,
+  groups = [],
+  relaySupportsNip29 = false,
+  onCreateGroup,
+  onJoinGroup,
+  onLeaveGroup,
+  onKickGroupMember,
+  onAddGroupMember,
+  onEditGroup,
+  onApproveJoin,
+  onDenyJoin,
+  onDeleteGroup,
+  onTransferGroupOwner,
+  onPostToGroup,
+  onReplyToGroup,
+  onGetGroupState,
+  onGetGroupMembers,
+  onGetGroupAdmins,
+  onGetGroupPending,
+  onGetGroupMessages,
+  onGetGroupReplies,
+  onOpenGroup,
+  onCloseGroup,
 }: MainScreenProps): React.JSX.Element {
   const {colorMode, setColorMode} = useTheme();
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -237,6 +293,13 @@ export function MainScreen({
   const [openChannelId, setOpenChannelId] = useState<string | null>(null);
   const [channelDetailOpen, setChannelDetailOpen] = useState(false);
   const [showCreateChannel, setShowCreateChannel] = useState(false);
+  // Groups (NIP-29): open group view; subscribes to the group's scoped events while mounted.
+  const [openGroupId, setOpenGroupId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!openGroupId) return;
+    onOpenGroup?.(openGroupId);
+    return () => onCloseGroup?.(openGroupId);
+  }, [openGroupId, onOpenGroup, onCloseGroup]);
 
   // Tag chips: selected tags first (in selection order), then the rest by frequency.
   const allTags = feedTags(feed.items);
@@ -407,7 +470,7 @@ export function MainScreen({
       </View>
       <View style={styles.tabs}>
         <TabButton label="Feed" active={tab === 'feed'} onPress={() => { setTab('feed'); setOpenPost(null); }} />
-        <TabButton label="Channels" active={tab === 'channels'} onPress={() => { setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); }} />
+        <TabButton label="Channels" active={tab === 'channels'} onPress={() => { setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); setOpenGroupId(null); }} />
         <TabButton label="Messages" active={tab === 'messages'} onPress={() => { setTab('messages'); setOpenPeer(null); }} />
         <TabButton label="Log" active={tab === 'log'} onPress={() => setTab('log')} />
       </View>
@@ -700,7 +763,7 @@ export function MainScreen({
       )}
 
       {/* ── Channels tab ── */}
-      {tab === 'channels' && !openChannelId && !showCreateChannel && (
+      {tab === 'channels' && !openChannelId && !openGroupId && !showCreateChannel && (
         <View style={styles.flex}>
           <View style={styles.channelHeader}>
             <Text style={styles.channelHeading}>Channels</Text>
@@ -716,7 +779,58 @@ export function MainScreen({
             onUnsubscribe={onUnsubscribeChannel}
             onOpen={id => { setChannelDetailOpen(false); setOpenChannelId(id); }}
           />
+          {groups.length > 0 && (
+            <View>
+              <Text style={[styles.channelHeading, styles.groupsHeading]}>Managed groups</Text>
+              {groups.map(g => (
+                <Pressable
+                  key={g.id}
+                  style={styles.groupRow}
+                  onPress={() => setOpenGroupId(g.id)}
+                  accessibilityLabel={`open-group-${g.id}`}>
+                  <View style={styles.groupBadge}><Text style={styles.groupBadgeText}>NIP-29</Text></View>
+                  <View style={{flex: 1}}>
+                    <Text style={styles.groupName} numberOfLines={1}>{g.name}</Text>
+                    <Text style={styles.groupMeta}>
+                      {g.memberCount} member{g.memberCount === 1 ? '' : 's'}{g.isAdmin ? ' · admin' : ''}
+                    </Text>
+                  </View>
+                  <Text style={styles.groupChevron}>›</Text>
+                </Pressable>
+              ))}
+            </View>
+          )}
         </View>
+      )}
+      {tab === 'channels' && openGroupId && (
+        <GroupView
+          groupId={openGroupId}
+          name={onGetGroupState?.(openGroupId)?.name ?? groups.find(g => g.id === openGroupId)?.name ?? 'group'}
+          about={onGetGroupState?.(openGroupId)?.about}
+          closed={onGetGroupState?.(openGroupId)?.closed}
+          isPrivate={onGetGroupState?.(openGroupId)?.private}
+          members={onGetGroupMembers?.(openGroupId) ?? []}
+          admins={onGetGroupAdmins?.(openGroupId) ?? []}
+          pending={onGetGroupPending?.(openGroupId) ?? []}
+          messages={onGetGroupMessages?.(openGroupId) ?? []}
+          repliesByParent={onGetGroupReplies?.(openGroupId)}
+          currentUserPubkey={currentUserPubkey ?? undefined}
+          isMember={!!currentUserPubkey && (onGetGroupMembers?.(openGroupId) ?? []).includes(currentUserPubkey)}
+          isAdmin={!!currentUserPubkey && (onGetGroupAdmins?.(openGroupId) ?? []).includes(currentUserPubkey)}
+          isOwner={!!currentUserPubkey && onGetGroupState?.(openGroupId)?.owner === currentUserPubkey}
+          onJoin={() => onJoinGroup?.(openGroupId)}
+          onLeave={() => { onLeaveGroup?.(openGroupId); setOpenGroupId(null); }}
+          onKick={pubkey => onKickGroupMember?.(openGroupId, pubkey)}
+          onAddMember={onAddGroupMember ? (pk, asAdmin) => onAddGroupMember(openGroupId, pk, asAdmin) : undefined}
+          onEditGroup={onEditGroup ? meta => onEditGroup(openGroupId, meta) : undefined}
+          onApprove={onApproveJoin ? pk => onApproveJoin(openGroupId, pk) : undefined}
+          onDeny={onDenyJoin ? pk => onDenyJoin(openGroupId, pk) : undefined}
+          onDelete={onDeleteGroup ? () => { onDeleteGroup(openGroupId); setOpenGroupId(null); } : undefined}
+          onTransfer={onTransferGroupOwner ? pk => onTransferGroupOwner(openGroupId, pk) : undefined}
+          onPostChat={text => onPostToGroup?.(openGroupId, text)}
+          onReply={onReplyToGroup ? (parentId, text) => onReplyToGroup(openGroupId, parentId, text) : undefined}
+          onBack={() => setOpenGroupId(null)}
+        />
       )}
       {tab === 'channels' && showCreateChannel && (
         <View style={styles.flex}>
@@ -724,8 +838,13 @@ export function MainScreen({
             <Text style={styles.backText}>← Cancel</Text>
           </Pressable>
           <CreateChannel
-            onCreate={meta => {
-              onCreateChannel(meta);
+            managedAvailable={relaySupportsNip29 && !!onCreateGroup}
+            onCreate={(meta, kind, closed, isPrivate) => {
+              if (kind === 'group' && onCreateGroup) {
+                onCreateGroup(meta, closed, isPrivate);
+              } else {
+                onCreateChannel(meta);
+              }
               setShowCreateChannel(false);
             }}
           />
@@ -1148,6 +1267,20 @@ const styles = StyleSheet.create({
   channelHeading: {color: colors.textPrimary, fontSize: typeScale.subheading, fontWeight: weight.bold},
   newChannelBtn: {backgroundColor: colors.tagBg, borderRadius: radius.sm, paddingHorizontal: space.md, paddingVertical: 6},
   newChannelText: {color: colors.accent, fontSize: typeScale.label, fontWeight: weight.semibold},
+  groupsHeading: {marginTop: space.md, marginHorizontal: space.md, marginBottom: space.xs},
+  groupRow: {
+    flexDirection: 'row', alignItems: 'center', gap: space.sm,
+    marginHorizontal: space.md, marginVertical: 3, padding: space.md,
+    backgroundColor: colors.surface, borderRadius: radius.md,
+  },
+  groupBadge: {
+    backgroundColor: colors.tagBg, borderRadius: radius.sm,
+    paddingHorizontal: 6, paddingVertical: 2,
+  },
+  groupBadgeText: {color: colors.accent, fontSize: typeScale.micro, fontWeight: weight.bold},
+  groupName: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.semibold},
+  groupMeta: {color: colors.textSecondary, fontSize: typeScale.caption, marginTop: 2},
+  groupChevron: {color: colors.textMuted, fontSize: typeScale.subheading},
   channelSection: {
     fontSize: typeScale.micro,
     color: colors.textMuted,

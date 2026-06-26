@@ -38,6 +38,31 @@ import {
   type Channel,
   type ChannelMetadata,
 } from '../channels/channels';
+import {
+  buildGroupCreate,
+  buildGroupChat,
+  buildGroupJoinRequest,
+  buildGroupLeaveRequest,
+  buildGroupAddUser,
+  buildGroupRemoveUser,
+  buildGroupEditMetadata,
+  buildGroupReply,
+  buildGroupDelete,
+  buildGroupTransferOwner,
+  groupSummariesForIds,
+  groupMembers as groupMembersOf,
+  groupAdmins as groupAdminsOf,
+  isGroupOwner as isGroupOwnerOf,
+  groupPending as groupPendingOf,
+  groupState as groupStateOf,
+  groupChatMessages as groupChatMessagesOf,
+  groupRepliesByParent,
+  newGroupId,
+  type GroupMeta,
+  type GroupSummary,
+  type GroupState,
+} from '../channels/groups';
+import {loadJoinedGroups, saveJoinedGroups} from '../channels/groupMembership';
 import {Kind} from '../nostr/events';
 import {buildConversations, type Conversation} from '../dm/conversations';
 import type {DirectMessage} from '../dm/dm';
@@ -85,6 +110,10 @@ export interface AppRuntimeDeps {
   publish?: (event: Event) => Promise<{accepted: boolean; message: string}>;
   /** Fetch specific events by id from the relay (e.g. quoted posts not in cache). */
   fetchEvents?: (ids: string[]) => void;
+  /** Open a group-scoped relay subscription (NIP-29 chat + state) while a group view is active. */
+  subscribeGroup?: (groupId: string) => void;
+  /** Close a group-scoped subscription opened by subscribeGroup. */
+  unsubscribeGroup?: (groupId: string) => void;
 }
 
 export interface AppSnapshot {
@@ -97,6 +126,8 @@ export interface AppSnapshot {
   channels: Channel[];
   /** Channel ids the user is subscribed to (NIP-51), plus channels they own. */
   subscribedChannelIds: string[];
+  /** NIP-29 managed groups the user is a member of (from cached relay state). */
+  groups: GroupSummary[];
   /** Hex pubkey of the enrolled user, or null before enrollment. */
   currentUserPubkey: string | null;
   /** Whether the current user is a configured moderator. */
@@ -130,6 +161,12 @@ export class AppRuntime {
   private readonly sentByPeer = new Map<string, DirectMessage[]>();
   /** Cached hex pubkey, so the relay subscription plan can read it synchronously. */
   private myPubkey: string | undefined;
+  /**
+   * NIP-29 group ids the user has created or joined. Group state is off-firehose, so we must
+   * remember each id and re-open its scoped subscription on every relay (re)connect — that's
+   * what makes a created/joined group appear and survive a restart. Loaded in init().
+   */
+  private joinedGroups = new Set<string>();
 
   constructor(private readonly deps: AppRuntimeDeps) {
     this.outbox = new Outbox(deps.secureStorage);
@@ -168,6 +205,7 @@ export class AppRuntime {
     await this.outbox.load();
     await this.displayNames.load();
     await this.loadSentMessages();
+    this.joinedGroups = new Set(await loadJoinedGroups());
     // Rebuild DM conversations from persisted gift wraps so messages survive a restart.
     // (refreshInbox emits its own snapshot; falls through to emit() below when not enrolled.)
     if (this.enrolled) {
@@ -254,6 +292,46 @@ export class AppRuntime {
     for (const event of this.outbox.unsent()) {
       void this.deliver(event);
     }
+
+    // 3. Re-open scoped subscriptions for every group we belong to. Group state is off-firehose,
+    //    so without this the relay never re-streams our groups' 39002 member lists and they
+    //    vanish from the UI after a reconnect/restart.
+    this.resubscribeGroups();
+  }
+
+  /** Open the scoped relay subscription for each remembered group (idempotent). */
+  private resubscribeGroups(): void {
+    for (const groupId of this.joinedGroups) {
+      this.deps.subscribeGroup?.(groupId);
+    }
+  }
+
+  /**
+   * Remember a group and immediately open its scoped subscription, so its relay-emitted state
+   * (39000-39003) flows into the cache and it appears in the group list right away. Persisted so
+   * the subscription is re-opened on the next connect/restart.
+   */
+  private async trackGroup(groupId: string): Promise<void> {
+    if (!this.joinedGroups.has(groupId)) {
+      this.joinedGroups.add(groupId);
+      await saveJoinedGroups([...this.joinedGroups]);
+    }
+    this.deps.subscribeGroup?.(groupId);
+    this.emit(); // group appears in the list immediately (placeholder until state streams in)
+  }
+
+  /**
+   * Forget a group on leave: remove it from the viewer's list *immediately* (optimistic), drop the
+   * subscription, and stop re-subscribing on reconnect. Local-intent removal is what makes "Leave"
+   * work even for an OWNER, whom the relay forbids from leaving — the group still exists server-side
+   * but disappears from this user's view, which is the behaviour they expect.
+   */
+  private async untrackGroup(groupId: string): Promise<void> {
+    if (this.joinedGroups.delete(groupId)) {
+      await saveJoinedGroups([...this.joinedGroups]);
+    }
+    this.deps.unsubscribeGroup?.(groupId);
+    this.emit();
   }
 
   /**
@@ -373,6 +451,9 @@ export class AppRuntime {
       inbox: this.enrolled ? this.inbox : [],
       channels: this.enrolled ? this.listChannels() : [],
       subscribedChannelIds: this.enrolled ? this.subscribedChannelSet() : [],
+      groups: this.enrolled
+        ? groupSummariesForIds(this.deps.store, this.joinedGroups, this.myPubkey)
+        : [],
       currentUserPubkey: this.enrolled ? (this.myPubkey ?? null) : null,
       isModerator:
         this.enrolled && this.myPubkey
@@ -641,6 +722,149 @@ export class AppRuntime {
     }
     const event = await signChannelMessage(this.identity, channelId, content);
     await this.publishOptimistic(event);
+  }
+
+  // ── NIP-29 managed groups ─────────────────────────────────────────────────────────────────
+
+  /**
+   * Create a relay-managed group (NIP-29) and return its id. The relay validates the 9007, makes
+   * the creator owner+admin, and emits the 39000-39003 state the client will fetch. Returns null
+   * if not enrolled.
+   */
+  async createGroup(meta: GroupMeta = {}): Promise<string | null> {
+    if (!this.identity) return null;
+    const groupId = newGroupId();
+    const event = await this.identity.sign(buildGroupCreate(groupId, meta));
+    await this.publishOptimistic(event);
+    // Subscribe so the relay's emitted 39000-39003 state flows in and the group shows up.
+    await this.trackGroup(groupId);
+    return groupId;
+  }
+
+  /** Request to join a group (auto-admitted if open; pending an admin if closed). */
+  async joinGroup(groupId: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupJoinRequest(groupId));
+    await this.publishOptimistic(event);
+    await this.trackGroup(groupId);
+  }
+
+  /** Leave a group. */
+  async leaveGroup(groupId: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupLeaveRequest(groupId));
+    await this.publishOptimistic(event);
+    await this.untrackGroup(groupId);
+  }
+
+  /** Admin action: add (or, with asAdmin, promote) a user to a group. */
+  async addGroupMember(groupId: string, pubkey: string, asAdmin = false): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupAddUser(groupId, pubkey, asAdmin));
+    await this.publishOptimistic(event);
+  }
+
+  /** Admin action: remove (kick) a user from a group. */
+  async kickGroupMember(groupId: string, pubkey: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupRemoveUser(groupId, pubkey));
+    await this.publishOptimistic(event);
+  }
+
+  /** Admin action: edit a group's metadata/access. */
+  async editGroup(groupId: string, meta: GroupMeta): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupEditMetadata(groupId, meta));
+    await this.publishOptimistic(event);
+  }
+
+  /** Admin action: approve a pending join request (adds the user as a plain member). */
+  async approveJoin(groupId: string, pubkey: string): Promise<void> {
+    await this.addGroupMember(groupId, pubkey, false);
+  }
+
+  /** Admin action: deny a pending join request (relay clears it from the pending set). */
+  async denyJoin(groupId: string, pubkey: string): Promise<void> {
+    await this.kickGroupMember(groupId, pubkey);
+  }
+
+  /** Owner action: delete the group entirely, and drop it from this user's list. */
+  async deleteGroup(groupId: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupDelete(groupId));
+    await this.publishOptimistic(event);
+    await this.untrackGroup(groupId);
+  }
+
+  /** Owner action: transfer ownership of the group to another member. */
+  async transferGroupOwner(groupId: string, pubkey: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupTransferOwner(groupId, pubkey));
+    await this.publishOptimistic(event);
+  }
+
+  /** Send a chat message into a group (relay accepts it only from members). */
+  async postToGroup(groupId: string, content: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupChat(groupId, content));
+    await this.publishOptimistic(event);
+  }
+
+  /** Send a threaded reply (kind 12) to a parent message in a group. */
+  async replyToGroupMessage(groupId: string, parentId: string, content: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupReply(groupId, parentId, content));
+    await this.publishOptimistic(event);
+  }
+
+  /** Pending join requests for a group (admins act on these). */
+  getGroupPending(groupId: string): string[] {
+    return groupPendingOf(this.deps.store, groupId);
+  }
+
+  /** Threaded replies for a group, keyed by parent message id. */
+  getGroupReplies(groupId: string): Map<string, Event[]> {
+    return groupRepliesByParent(this.deps.store, groupId);
+  }
+
+  /** Group metadata from cached relay state. */
+  getGroupState(groupId: string): GroupState | null {
+    return groupStateOf(this.deps.store, groupId);
+  }
+
+  /** Member pubkeys of a group (from the relay's latest 39002). */
+  getGroupMembers(groupId: string): string[] {
+    return groupMembersOf(this.deps.store, groupId);
+  }
+
+  /** Admin pubkeys of a group (from the relay's latest 39001). */
+  getGroupAdmins(groupId: string): string[] {
+    return groupAdminsOf(this.deps.store, groupId);
+  }
+
+  /** Whether the current user is an admin of the group. */
+  isGroupAdmin(groupId: string): boolean {
+    return this.myPubkey ? groupAdminsOf(this.deps.store, groupId).includes(this.myPubkey) : false;
+  }
+
+  /** Whether the current user is the owner of the group. */
+  isGroupOwner(groupId: string): boolean {
+    return this.myPubkey ? isGroupOwnerOf(this.deps.store, groupId, this.myPubkey) : false;
+  }
+
+  /** Group chat messages (kind 9) from cache, oldest first. */
+  getGroupMessages(groupId: string): Event[] {
+    return groupChatMessagesOf(this.deps.store, groupId);
+  }
+
+  /** Open a group's scoped relay subscription (chat + state) while its view is on screen. */
+  openGroup(groupId: string): void {
+    this.deps.subscribeGroup?.(groupId);
+  }
+
+  /** Close a group's scoped subscription. */
+  closeGroup(groupId: string): void {
+    this.deps.unsubscribeGroup?.(groupId);
   }
 
   /** Decrypt cached gift wraps into conversations (plaintext stays in memory). */

@@ -16,6 +16,22 @@ export const DM_POW_DIFFICULTY = 20;
 export const AUTO_LOCK_MS = 5 * 60_000; // 5 minutes
 
 /**
+ * Feature flag: sync the feed via NIP-77 Negentropy reconciliation (pull only the missing-id
+ * delta) instead of the incremental-`since` REQ. The relay advertises NIP-77; the client falls
+ * back automatically to the legacy plan on any reconciliation error, so this is safe to toggle.
+ * Default OFF until validated on-device (Phase B); flip to true to enable reconciled sync.
+ */
+export const NEGENTROPY_SYNC = false as boolean;
+
+/**
+ * Whether this build's relay supports NIP-29 relay-managed groups. Gates the "Managed group"
+ * option in the channel creator. The single baked-in stiq relay implements and advertises
+ * NIP-29 (deployed Phase D), so this is true; a build pointed at a relay without NIP-29 would
+ * set it false and only offer open NIP-53 channels.
+ */
+export const RELAY_SUPPORTS_NIP29 = true as boolean;
+
+/**
  * Hard invariant: the client never opens a clearnet connection to the relay.
  * All transport goes through the bundled Tor daemon (PLAN.md §3.2, Step 4).
  */
