@@ -6,7 +6,11 @@ export {MODERATOR_NPUBS, moderatorPubkeySet, isModerator} from './moderators';
 export {
   buildRemoveReport,
   removePost,
+  buildRestore,
+  restorePost,
+  reportAction,
   reportedPostId,
+  ACTION_TAG,
   type ReportType,
   type RemoveOptions,
   type Signer,
@@ -15,6 +19,36 @@ export {
   filterFeed,
   buildModeratedFeed,
   moderatorReportsByPost,
+  moderatorMutedAuthors,
+  moderatorHides,
+  isModeratorHidden,
   type ModeratedFeed,
   type ModerationEntry,
+  type ModeratorHides,
 } from './filter';
+export {
+  currentModerators,
+  currentLimits,
+  organizerHex,
+  ORGANIZER_D_MODERATORS,
+  ORGANIZER_D_LIMITS,
+  type Limits,
+  type WindowLimits,
+} from './organizerConfig';
+export {
+  quotaFor,
+  limitCategory,
+  limitMessage,
+  type LimitCategory,
+  type Quota,
+  type QuotaWindow,
+} from './limits';
+export {
+  buildModLog,
+  filterModLog,
+  moderatorsInLog,
+  type ModLogEntry,
+  type ModLogFilter,
+  type ModAction,
+  type ModTargetType,
+} from './modlog';

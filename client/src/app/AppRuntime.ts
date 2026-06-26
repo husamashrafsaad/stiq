@@ -43,10 +43,14 @@ import {buildConversations, type Conversation} from '../dm/conversations';
 import type {DirectMessage} from '../dm/dm';
 import {nip19} from 'nostr-tools';
 import {MODERATOR_NPUBS, moderatorPubkeySet, isModerator} from '../moderation/moderators';
+import {currentModerators, currentLimits} from '../moderation/organizerConfig';
+import {quotaFor, limitMessage, type LimitCategory} from '../moderation/limits';
 import {SessionManager} from '../onboarding/session';
 import type {Session} from '../onboarding/enrollment';
 import {buildThread, partitionThread, type CommentNode} from '../feed/thread';
-import {buildRemoveReport} from '../moderation/report';
+import {buildRemoveReport, buildRestore} from '../moderation/report';
+import {moderatorHides, isModeratorHidden} from '../moderation/filter';
+import {buildModLog, type ModLogEntry} from '../moderation/modlog';
 import {
   ownerModerationFor,
   isCommentHidden,
@@ -73,7 +77,10 @@ export interface AppRuntimeDeps {
   store: EventStore;
   hash?: HashFn;
   autoLockMs?: number;
+  /** Build-time fallback roster (legacy v1 communities with no organizer key). */
   moderators?: readonly string[];
+  /** Organizer npub (community-code v2): moderation/limits trust root for the dynamic roster. */
+  organizerNpub?: string;
   /** Relay publish (Tor-routed on device). Absent → compose-only. */
   publish?: (event: Event) => Promise<{accepted: boolean; message: string}>;
   /** Fetch specific events by id from the relay (e.g. quoted posts not in cache). */
@@ -326,8 +333,38 @@ export class AppRuntime {
     }
   }
 
+  /**
+   * Current moderator roster: the organizer's dynamically published roster when present
+   * (community-code v2), otherwise the build-time fallback. Recomputed on each read so a
+   * freshly-received grant/withdraw takes effect without restart.
+   */
+  private moderatorNpubs(): readonly string[] {
+    return (
+      currentModerators(this.deps.store, this.deps.organizerNpub) ??
+      this.deps.moderators ??
+      MODERATOR_NPUBS
+    );
+  }
+
+  /**
+   * Friendly client-side rate-limit pre-check (Phase B). Returns a message when the user has
+   * exhausted their organizer-configured quota for `category`, or null when free to publish.
+   * The relay is the hard enforcer; this just spares the user a bare relay rejection.
+   * Moderators are skipped when the policy exempts them.
+   */
+  checkLimit(category: LimitCategory): string | null {
+    if (!this.myPubkey) return null;
+    const limits = currentLimits(this.deps.store, this.deps.organizerNpub);
+    if (!limits) return null;
+    if (limits.exemptModerators && isModerator(this.myPubkey, this.moderatorNpubs())) {
+      return null;
+    }
+    const quota = quotaFor(this.deps.store, this.myPubkey, category, limits);
+    return limitMessage(quota, category);
+  }
+
   getSnapshot(): AppSnapshot {
-    const moderators = this.deps.moderators ?? MODERATOR_NPUBS;
+    const moderators = this.moderatorNpubs();
     return {
       enrolled: this.enrolled,
       lock: this.autolock.getState(),
@@ -354,8 +391,14 @@ export class AppRuntime {
   private moderatedThread(rootId: string): {visible: CommentNode[]; hidden: CommentNode[]} {
     const tree = buildThread(this.deps.store, rootId);
     const owner = this.deps.store.getById(rootId)?.pubkey;
-    const mod = ownerModerationFor(this.deps.store, owner);
-    return partitionThread(tree, ev => isCommentHidden(ev, mod));
+    const ownerMod = ownerModerationFor(this.deps.store, owner);
+    // Moderator-global hides (Phase C): a comment is also hidden community-wide when a current
+    // moderator reported it, or its author is on a moderator's mute list.
+    const modHides = moderatorHides(this.deps.store, this.moderatorNpubs());
+    return partitionThread(
+      tree,
+      ev => isCommentHidden(ev, ownerMod) || isModeratorHidden(ev, modHides),
+    );
   }
 
   /** The comments the root owner has moved to the mod log (owner-only view). */
@@ -389,6 +432,49 @@ export class AppRuntime {
     current.delete(pubkey);
     const event = await this.identity.sign(buildMuteList([...current]));
     await this.publishOptimistic(event);
+  }
+
+  // ── Moderator-global actions (Phase C) ────────────────────────────────────────────────
+  // These take effect community-wide only when the signer is in the organizer's roster; the
+  // filter ignores actions from non-moderators, so the UI gates these on snapshot.isModerator.
+
+  /** Moderator: hide a post or comment for everyone (append-only kind-1984 report). */
+  async moderatorHide(targetId: string, authorPubkey?: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey}));
+    await this.publishOptimistic(event);
+  }
+
+  /** Moderator: restore (un-hide) a previously hidden post or comment. */
+  async moderatorRestore(targetId: string, authorPubkey?: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildRestore(targetId, {authorPubkey}));
+    await this.publishOptimistic(event);
+  }
+
+  /** Moderator: hide a user globally (add them to the moderator's kind-10000 mute list). */
+  async moderatorHideUser(pubkey: string): Promise<void> {
+    if (!this.identity || !this.myPubkey) return;
+    const current = blockedPubkeys(this.deps.store, this.myPubkey);
+    if (current.has(pubkey)) return;
+    current.add(pubkey);
+    const event = await this.identity.sign(buildMuteList([...current]));
+    await this.publishOptimistic(event);
+  }
+
+  /** Moderator: un-hide a user (republish the mute list without them). */
+  async moderatorUnhideUser(pubkey: string): Promise<void> {
+    if (!this.identity || !this.myPubkey) return;
+    const current = blockedPubkeys(this.deps.store, this.myPubkey);
+    if (!current.has(pubkey)) return;
+    current.delete(pubkey);
+    const event = await this.identity.sign(buildMuteList([...current]));
+    await this.publishOptimistic(event);
+  }
+
+  /** Full moderator-action log (newest first) for the searchable Moderation Log screen. */
+  getModLog(): ModLogEntry[] {
+    return buildModLog(this.deps.store, this.moderatorNpubs());
   }
 
   /** Look up a single event for a quoted-post embed; lazily fetch it from the relay if absent. */
@@ -455,7 +541,7 @@ export class AppRuntime {
 
   /** Return the most recent organizer guide (kind-30023 from a moderator), or null. */
   getGuide(): {title: string; content: string} | null {
-    const mods = [...moderatorPubkeySet(this.deps.moderators ?? MODERATOR_NPUBS)];
+    const mods = [...moderatorPubkeySet(this.moderatorNpubs())];
     if (mods.length === 0) return null;
     const guides = this.deps.store
       .query({kinds: [Kind.Article], authors: mods})

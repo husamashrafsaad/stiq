@@ -79,6 +79,8 @@ export interface AppShellProps {
   onPostChannelComment?: (messageId: string, messagePubkey: string, messageKind: number, content: string) => void;
   onGetPinnedHistory?: (postId: string, postAuthor: string) => PinnedCommentHistory;
   onGetGuide?: () => {title: string; content: string} | null;
+  onGetModLog?: () => import('../moderation/modlog').ModLogEntry[];
+  onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
   /** Persistent draft store for the composer (autosave + resume). */
   draftStore?: DraftStoreApi;
   /** Save the viewer's (relay-blind) display name. */
@@ -131,6 +133,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetProfile={props.onGetProfile}
           onGetPinnedHistory={props.onGetPinnedHistory}
           onGetGuide={props.onGetGuide}
+          onGetModLog={props.onGetModLog}
+          onModeratePost={props.onModeratePost}
           draftStore={props.draftStore}
           onSetDisplayName={props.onSetDisplayName}
           pinEnabled={props.pinEnabled}

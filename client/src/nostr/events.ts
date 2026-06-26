@@ -38,6 +38,14 @@ export const Kind = {
   LiveChat: 1311,
   /** NIP-51 mute list (kind 10000) — used here as a content owner's commenter block list. */
   MuteList: 10000,
+  /**
+   * NIP-78 application-specific data (kind 30078), addressable/replaceable by `d` tag. The
+   * organizer publishes the moderation root of trust here, signed by the organizer key:
+   *   d="stiq:moderators" → current moderator roster (`p` tags)
+   *   d="stiq:limits"     → rate-limit policy (JSON content)
+   * See moderation/organizerConfig.ts.
+   */
+  AppData: 30078,
 } as const;
 
 export type KindValue = (typeof Kind)[keyof typeof Kind];
@@ -64,6 +72,9 @@ export const SUBSCRIBED_KINDS: number[] = [
   // the firehose. They are not in the relay's scoped-discovery gate, so an unscoped REQ is fine.
   Kind.LiveActivity,
   Kind.LiveChat,
+  // Organizer moderation config (roster + limits). Two replaceable events; rides the
+  // firehose so every client honors the latest grant/withdraw without a scoped fetch.
+  Kind.AppData,
 ];
 
 export function isSubscribedKind(kind: number): boolean {

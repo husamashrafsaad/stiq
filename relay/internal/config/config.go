@@ -16,10 +16,11 @@ import (
 //   1111 (NIP-22 comments), 1984 (reports),
 //   1018/1068 (NIP-88 polls), 1311 (NIP-53 live chat), 10000 (NIP-51 mute list / owner block
 //   list), 10009 (NIP-51 channel subscriptions), 30023 (NIP-23 long-form),
-//   30311 (NIP-53 live activity / channel).
+//   30023 (NIP-23 long-form), 30078 (NIP-78 organizer moderation config), 30311 (NIP-53 live
+//   activity / channel).
 // kind 1059 (DM gift wrap) goes through the PoW path, not this list. The membership-binding
 // kind is handled separately.
-var DefaultAllowedKinds = []int{0, 1, 7, 40, 41, 42, 1018, 1068, 1111, 1311, 1984, 10000, 10009, 30023, 30311}
+var DefaultAllowedKinds = []int{0, 1, 7, 40, 41, 42, 1018, 1068, 1111, 1311, 1984, 10000, 10009, 30023, 30078, 30311}
 
 // Config is the on-disk relay configuration.
 type Config struct {
@@ -28,6 +29,10 @@ type Config struct {
 	// under one of these. Multiple keys support issuer-key rotation.
 	IssuerPublicKeys []string `json:"issuer_public_keys"`
 	AllowedKinds     []int    `json:"allowed_kinds"`
+	// OrganizerPubkeys are the hex Nostr pubkeys of the community organizer(s) (PLAN.md §3.4).
+	// Their kind-30078 `stiq:` config events (moderator roster + rate-limit policy) are the
+	// relay's moderation trust root; they are also exempt from the membership gate.
+	OrganizerPubkeys []string `json:"organizer_pubkeys"`
 	// DataDir, when set, enables persistent event storage (badger).
 	DataDir string `json:"data_dir"`
 	// MembershipFile persists the spent-token and bound-npub sets. Empty = in-memory only.

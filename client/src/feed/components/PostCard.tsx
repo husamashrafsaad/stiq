@@ -38,13 +38,21 @@ export interface PostCardProps {
   onLookupEvent?: (id: string) => import('../../ui/NostrLinkPreview').NostrEventSummary | null;
   /** Open a quoted post when its embed is tapped. */
   onOpenNostrPost?: (id: string) => void;
+  /** Moderator actions (shown in the ⋯ menu only when the viewer is a moderator). */
+  moderator?: {
+    /** True when this post is already hidden (show "Restore" instead of "Hide"). */
+    hidden?: boolean;
+    onHide?: () => void;
+    onRestore?: () => void;
+    onHideUser?: () => void;
+  };
 }
 
 function shortNpub(npub: string): string {
   return npub.length > 16 ? `${npub.slice(0, 12)}…${npub.slice(-4)}` : npub;
 }
 
-export function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry, onCancel, onAuthorPress, onVotePoll, onLookupEvent, onOpenNostrPost}: PostCardProps): React.JSX.Element {
+export function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry, onCancel, onAuthorPress, onVotePoll, onLookupEvent, onOpenNostrPost, moderator}: PostCardProps): React.JSX.Element {
   const labelMeta = item.label ? LABEL_META[item.label] : null;
   const [menuOpen, setMenuOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -131,6 +139,26 @@ export function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry,
             <Pressable style={s.menuItem} onPress={copyLink}>
               <Text style={s.menuItemText}>Copy link</Text>
             </Pressable>
+            {moderator && (moderator.hidden ? (
+              <Pressable
+                style={s.menuItem}
+                onPress={() => { setMenuOpen(false); moderator.onRestore?.(); }}>
+                <Text style={s.menuItemText}>Restore post</Text>
+              </Pressable>
+            ) : (
+              <Pressable
+                style={s.menuItem}
+                onPress={() => { setMenuOpen(false); moderator.onHide?.(); }}>
+                <Text style={[s.menuItemText, s.menuDanger]}>Hide post</Text>
+              </Pressable>
+            ))}
+            {moderator?.onHideUser && (
+              <Pressable
+                style={s.menuItem}
+                onPress={() => { setMenuOpen(false); moderator.onHideUser?.(); }}>
+                <Text style={[s.menuItemText, s.menuDanger]}>Hide this user</Text>
+              </Pressable>
+            )}
           </View>
         </Pressable>
       </Modal>
@@ -214,4 +242,5 @@ const s = StyleSheet.create({
   },
   menuItem: {paddingHorizontal: space.lg, paddingVertical: space.md},
   menuItemText: {color: colors.textPrimary, fontSize: typeScale.body},
+  menuDanger: {color: colors.danger},
 });

@@ -29,6 +29,14 @@ export const ALLOW_CLEARNET_FALLBACK = false as const;
 export const RELAY_ONION_WS =
   'ws://3uuljqeievngydytuwjxviz4wjf3pjajqpxjv722pnjtbym5jq7iayyd.onion';
 
+/**
+ * Organizer Nostr public key (npub) — the moderation root of trust (PLAN.md §3.4).
+ * The organizer dashboard (issuer/) holds the matching secret key and publishes the dynamic
+ * moderator roster + rate-limit policy as kind-30078 events signed by this key. Empty until a
+ * community generates its organizer key; when empty the client falls back to MODERATOR_NPUBS.
+ */
+export const ORGANIZER_NPUB = '';
+
 export const ISSUER_PUBLIC_KEY_B64 =
   'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxUmEfNBUkOoB341SDMb2' +
   'mqMPzzBZ47nUJbNMwMyb3YDP7wH6R5JUANvdDkSbFtS80MUul/If/rQfjkPFVgwf' +

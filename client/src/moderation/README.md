@@ -3,8 +3,16 @@
 Moderation is **append-only**: posts are never deleted. A moderator's "Remove" emits a
 signed NIP-56 report (kind 1984) referencing the offending post; clients then hide it.
 
-- `moderators.ts` — hardcoded `MODERATOR_NPUBS` and `isModerator(pubkey)`. Only reports
-  signed by these npubs count. Moderators act on a posting npub, never the real identity.
+- `organizerConfig.ts` — the **dynamic** moderation root of trust. The organizer key (carried
+  in the community code, v2) publishes a kind-30078 `stiq:moderators` roster and a
+  `stiq:limits` policy. `currentModerators` / `currentLimits` read the latest; granting or
+  withdrawing a moderator is just the organizer republishing the roster — no app rebuild.
+- `moderators.ts` — `MODERATOR_NPUBS` is now only a **build-time fallback** used when no
+  organizer is configured (legacy v1 community). `isModerator` consults the dynamic roster.
+- `limits.ts` — client-side quota pre-check (friendly warning). The **relay** is the hard
+  enforcer of per-user post/comment/channel caps + the community-wide DM rate.
+- `modlog.ts` — builds the unified, searchable/filterable moderation-action log (hides,
+  restores, user-hides) joined to the targeted content.
 - `report.ts` — `buildRemoveReport(postId, …)` → unsigned kind-1984 event;
   `removePost(signer, postId, …)` signs it via the keystore (`Identity`); `reportedPostId`
   extracts the targeted post id.

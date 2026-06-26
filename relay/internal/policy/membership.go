@@ -35,10 +35,11 @@ const (
 // Membership replaces the static allow list: a pubkey is accepted only after it binds a
 // valid, unspent credential. The relay never learns which member is behind an npub.
 type Membership struct {
-	issuers []*rsa.PublicKey
-	store   membership.Store
-	kinds   map[int]struct{}
-	minPoW  int // NIP-13 difficulty required on gift wraps; 0 disables DMs
+	issuers    []*rsa.PublicKey
+	store      membership.Store
+	kinds      map[int]struct{}
+	minPoW     int                 // NIP-13 difficulty required on gift wraps; 0 disables DMs
+	organizers map[string]struct{} // privileged keys exempt from the membership gate
 }
 
 func NewMembership(issuers []*rsa.PublicKey, store membership.Store, kinds []int, minPoW int) *Membership {
@@ -54,6 +55,18 @@ func NewMembership(issuers []*rsa.PublicKey, store membership.Store, kinds []int
 	return m
 }
 
+// SetOrganizers marks the given hex pubkeys as privileged: their (permitted-kind) events are
+// admitted without a bound membership credential, so the organizer can publish the moderation
+// config (kind 30078) without first binding a credential. See ConfigHolder.
+func (m *Membership) SetOrganizers(pubkeys []string) {
+	m.organizers = make(map[string]struct{}, len(pubkeys))
+	for _, pk := range pubkeys {
+		if pk != "" {
+			m.organizers[pk] = struct{}{}
+		}
+	}
+}
+
 // RejectEvent admits a one-time binding event carrying a valid credential, and admits
 // normal events only from already-bound npubs.
 func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (reject bool, msg string) {
@@ -63,6 +76,14 @@ func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (rejec
 	// Gift wraps are always ephemeral-signed — admit via PoW regardless of membership.
 	if event.Kind == KindGiftWrap {
 		return m.handlePoW(event)
+	}
+	// Organizer keys are privileged: admitted without a bound credential so the organizer can
+	// publish moderation config. Still subject to the kind allow-list.
+	if _, ok := m.organizers[event.PubKey]; ok {
+		if _, ok := m.kinds[event.Kind]; !ok {
+			return true, fmt.Sprintf("blocked: event kind %d not permitted", event.Kind)
+		}
+		return false, ""
 	}
 	if m.store.IsBound(event.PubKey) {
 		if _, ok := m.kinds[event.Kind]; !ok {

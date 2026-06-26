@@ -53,6 +53,40 @@ export function removePost(
   return signer.sign(buildRemoveReport(postId, opts));
 }
 
+/**
+ * Tag marking a moderator "restore" (un-hide). A kind-1984 carrying ['stiq-action','restore']
+ * cancels an earlier hide of the same target (latest action wins). Append-only reversibility.
+ */
+export const ACTION_TAG = 'stiq-action';
+
+/** Build a kind-1984 that RESTORES (un-hides) a previously hidden post/comment. */
+export function buildRestore(targetId: string, opts: {authorPubkey?: string} = {}): UnsignedEvent {
+  const tags: string[][] = [['e', targetId], [ACTION_TAG, 'restore']];
+  if (opts.authorPubkey) {
+    tags.push(['p', opts.authorPubkey]);
+  }
+  return {kind: Kind.Report, created_at: Math.floor(Date.now() / 1000), tags, content: ''};
+}
+
+/** Sign a restore (un-hide) via the keystore. */
+export function restorePost(
+  signer: Signer,
+  targetId: string,
+  opts: {authorPubkey?: string} = {},
+): Promise<Event> {
+  return signer.sign(buildRestore(targetId, opts));
+}
+
+/** Whether a kind-1984 report is a "restore" (un-hide) rather than a "hide". */
+export function reportAction(report: Event): 'hide' | 'restore' {
+  for (const tag of report.tags) {
+    if (tag[0] === ACTION_TAG && tag[1] === 'restore') {
+      return 'restore';
+    }
+  }
+  return 'hide';
+}
+
 /** The post id a report targets (its first `e` tag), or null. */
 export function reportedPostId(report: Event): string | null {
   if (report.kind !== Kind.Report) {

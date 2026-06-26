@@ -104,6 +104,9 @@ export interface MainScreenProps {
   onGetDisplayName?: (pubkey: string) => string | undefined;
   onGetPinnedHistory?: (postId: string, postAuthor: string) => PinnedCommentHistory;
   onGetGuide?: () => {title: string; content: string} | null;
+  onGetModLog?: () => import('../../moderation/modlog').ModLogEntry[];
+  /** Moderator action on a feed post (hide it, or hide its author globally). */
+  onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
   draftStore?: DraftStoreApi;
   onSetDisplayName?: (name: string) => void;
   /** Look up a single cached event for Nostr link preview cards. */
@@ -152,6 +155,8 @@ export function MainScreen({
   onGetProfile,
   onGetPinnedHistory,
   onGetGuide,
+  onGetModLog,
+  onModeratePost,
   draftStore,
   onSetDisplayName,
   onGetDisplayName,
@@ -566,6 +571,8 @@ export function MainScreen({
               const p = onGetProfile(pubkey);
               setOpenProfile(p);
             } : undefined}
+            isModerator={isModerator}
+            onModeratePost={onModeratePost}
           />
           <JumpButton
             visible={feedScroll.showJump}
@@ -596,6 +603,19 @@ export function MainScreen({
               Alert.alert('Block this user?', 'Their comments on your posts will be hidden from everyone.', [
                 {text: 'Cancel', style: 'cancel'},
                 {text: 'Block', style: 'destructive', onPress: () => onBlockCommenter?.(ev.pubkey)},
+              ]);
+            }}
+            isModerator={isModerator}
+            onModeratorHide={ev => {
+              Alert.alert('Hide this comment?', 'It will be hidden community-wide and logged in the mod log.', [
+                {text: 'Cancel', style: 'cancel'},
+                {text: 'Hide', style: 'destructive', onPress: () => onModeratePost?.(ev.id, ev.pubkey, 'hide')},
+              ]);
+            }}
+            onModeratorHideUser={ev => {
+              Alert.alert('Hide this user?', 'All of their content will be hidden community-wide.', [
+                {text: 'Cancel', style: 'cancel'},
+                {text: 'Hide user', style: 'destructive', onPress: () => onModeratePost?.(ev.id, ev.pubkey, 'hideUser')},
               ]);
             }}
             listHeader={
@@ -732,6 +752,8 @@ export function MainScreen({
             onGetEvent={onGetEvent}
             onGetChannelThread={onGetChannelThread}
             onPostChannelComment={onPostChannelComment}
+            isModerator={isModerator}
+            onModerate={onModeratePost}
           />
         </View>
       )}
@@ -797,6 +819,7 @@ export function MainScreen({
           isModerator={isModerator}
           guideText={guide?.content}
           guideTitle={guide?.title}
+          entries={onGetModLog?.()}
         />
       )}
     </SafeAreaView>

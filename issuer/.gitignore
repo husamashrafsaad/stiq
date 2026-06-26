@@ -1,2 +1,5 @@
 issuer_private.pem
+organizer_nostr.json
 moderators.json
+limits.json
+invites.json

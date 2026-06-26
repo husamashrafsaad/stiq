@@ -49,6 +49,10 @@ export interface ChannelViewProps {
   onGetEvent?: (id: string) => NostrEventSummary | null;
   onGetChannelThread?: (messageId: string) => CommentNode[];
   onPostChannelComment?: (messageId: string, messagePubkey: string, messageKind: number, content: string) => void;
+  /** Whether the viewer is a community moderator (gates global hide actions). */
+  isModerator?: boolean;
+  /** Moderator action on a channel message or its comment. */
+  onModerate?: (id: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
 }
 
 function relativeTime(ts: number): string {
@@ -129,17 +133,43 @@ function MessageBody({
 function CommentThread({
   nodes,
   depth = 0,
+  isModerator,
+  onModerate,
 }: {
   nodes: CommentNode[];
   depth?: number;
+  isModerator?: boolean;
+  onModerate?: (id: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
 }): React.JSX.Element {
   return (
     <>
       {nodes.map(node => (
         <View key={node.event.id} style={[s.commentNode, {marginLeft: depth * 12}]}>
           <Text style={s.commentContent}>{node.event.content}</Text>
+          {isModerator && onModerate && (
+            <View style={s.commentModRow}>
+              <Pressable
+                onPress={() =>
+                  Alert.alert('Hide this comment?', 'It will be hidden community-wide and logged.', [
+                    {text: 'Cancel', style: 'cancel'},
+                    {text: 'Hide', style: 'destructive', onPress: () => onModerate(node.event.id, node.event.pubkey, 'hide')},
+                  ])
+                }>
+                <Text style={s.commentModAction}>Mod: Hide</Text>
+              </Pressable>
+              <Pressable
+                onPress={() =>
+                  Alert.alert('Hide this user?', 'All of their content will be hidden community-wide.', [
+                    {text: 'Cancel', style: 'cancel'},
+                    {text: 'Hide user', style: 'destructive', onPress: () => onModerate(node.event.id, node.event.pubkey, 'hideUser')},
+                  ])
+                }>
+                <Text style={s.commentModAction}>Mod: Hide user</Text>
+              </Pressable>
+            </View>
+          )}
           {node.children.length > 0 && (
-            <CommentThread nodes={node.children} depth={depth + 1} />
+            <CommentThread nodes={node.children} depth={depth + 1} isModerator={isModerator} onModerate={onModerate} />
           )}
         </View>
       ))}
@@ -155,6 +185,8 @@ function MessageItem({
   onLookupEvent,
   onGetChannelThread,
   onPostChannelComment,
+  isModerator,
+  onModerate,
 }: {
   event: Event;
   status?: SendStatus;
@@ -163,6 +195,8 @@ function MessageItem({
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   onGetChannelThread?: (messageId: string) => CommentNode[];
   onPostChannelComment?: (messageId: string, messagePubkey: string, messageKind: number, content: string) => void;
+  isModerator?: boolean;
+  onModerate?: (id: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
 }): React.JSX.Element {
   const [expanded, setExpanded] = useState(false);
   const [commentDraft, setCommentDraft] = useState('');
@@ -206,12 +240,24 @@ function MessageItem({
             </Pressable>
           )}
           <SendProgress status={status} onRetry={onRetry} onCancel={onCancel} size={14} />
+          {isModerator && onModerate && (
+            <Pressable
+              hitSlop={8}
+              onPress={() =>
+                Alert.alert('Hide this message?', 'It will be hidden community-wide and logged.', [
+                  {text: 'Cancel', style: 'cancel'},
+                  {text: 'Hide', style: 'destructive', onPress: () => onModerate(event.id, event.pubkey, 'hide')},
+                ])
+              }>
+              <Text style={s.msgModAction}>Hide</Text>
+            </Pressable>
+          )}
         </View>
       </View>
       {expanded && (
         <View style={s.commentSection}>
           {fullThread && fullThread.length > 0 ? (
-            <CommentThread nodes={fullThread} />
+            <CommentThread nodes={fullThread} isModerator={isModerator} onModerate={onModerate} />
           ) : (
             <Text style={s.noComments}>No replies yet.</Text>
           )}
@@ -256,6 +302,8 @@ export function ChannelView({
   onGetEvent,
   onGetChannelThread,
   onPostChannelComment,
+  isModerator,
+  onModerate,
 }: ChannelViewProps): React.JSX.Element {
   const [draft, setDraft] = useState('');
   const [selection, setSelection] = useState({start: 0, end: 0});
@@ -356,6 +404,8 @@ export function ChannelView({
                 onLookupEvent={onGetEvent}
                 onGetChannelThread={onGetChannelThread}
                 onPostChannelComment={onPostChannelComment}
+                isModerator={isModerator}
+                onModerate={onModerate}
               />
             )}
           />
@@ -445,6 +495,9 @@ const s = StyleSheet.create({
     marginBottom: 4,
   },
   commentContent: {fontSize: typeScale.label, color: colors.textSecondary, lineHeight: 18},
+  commentModRow: {flexDirection: 'row', gap: space.md, marginTop: 3},
+  commentModAction: {fontSize: typeScale.micro, color: colors.danger},
+  msgModAction: {fontSize: typeScale.caption, color: colors.danger},
   noComments: {fontSize: typeScale.label, color: colors.textMuted, marginBottom: space.sm},
   commentComposer: {
     flexDirection: 'row',

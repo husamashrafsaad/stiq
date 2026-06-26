@@ -12,7 +12,7 @@
  * the app resolves to onboarding — driven by real logic (see AppRuntime tests).
  */
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {AppState, Linking, NativeModules, PermissionsAndroid, Platform} from 'react-native';
+import {Alert, AppState, Linking, NativeModules, PermissionsAndroid, Platform} from 'react-native';
 
 // Ask Tor for fresh circuits. Onion rendezvous circuits are per-circuit flaky on a throttling
 // network, so the relay-retry path rotates the circuit instead of reusing the dead one.
@@ -35,7 +35,7 @@ import type {SecureStorage} from './src/keys/keystore';
 import {RelayClient} from './src/nostr/RelayClient';
 import {createFeedAndDmPlan} from './src/nostr/subscriptionPlan';
 import {createTorRelaySocket} from './src/nostr/torSocket';
-import {RELAY_ONION_WS} from './src/config';
+import {RELAY_ONION_WS, ORGANIZER_NPUB} from './src/config';
 import {fetchFreshBridges} from './src/tor/bridgeFetch';
 import {
   BRIDGE_LADDER,
@@ -464,6 +464,7 @@ function App(): React.JSX.Element {
       const runtime = new AppRuntime({
         secureStorage,
         store,
+        organizerNpub: ORGANIZER_NPUB || undefined,
         // Lazy publish: delegates to the relay once it's connected.
         publish: event =>
           relay
@@ -694,6 +695,9 @@ function App(): React.JSX.Element {
         (await runtimeRef.current?.submitPin(pin)) ?? 'rejected'
       }
       onSubmit={(content, tags, title, label) => {
+        // Long-form articles (title set) are not rate-limited; plain notes are.
+        const notice = title ? null : runtimeRef.current?.checkLimit('posts');
+        if (notice) { Alert.alert('Limit reached', notice); return; }
         void runtimeRef.current?.post(content, tags, title, label);
       }}
       onSendDm={(peer, text) => {
@@ -712,6 +716,8 @@ function App(): React.JSX.Element {
         void runtimeRef.current?.createChannel(meta);
       }}
       onPostToChannel={(channelId, content) => {
+        const notice = runtimeRef.current?.checkLimit('channel');
+        if (notice) { Alert.alert('Limit reached', notice); return; }
         void runtimeRef.current?.postToChannel(channelId, content);
       }}
       subscribedChannelIds={snapshot.subscribedChannelIds}
@@ -732,6 +738,8 @@ function App(): React.JSX.Element {
         void runtimeRef.current?.cancelSend(eventId);
       }}
       onComment={(content, rootId, rootPubkey, rootKind, parentId, parentPubkey, parentKind) => {
+        const notice = runtimeRef.current?.checkLimit('comments');
+        if (notice) { Alert.alert('Limit reached', notice); return; }
         void runtimeRef.current?.comment(
           content,
           {id: rootId, pubkey: rootPubkey, kind: rootKind},
@@ -753,12 +761,19 @@ function App(): React.JSX.Element {
       onGetEvent={id => runtimeRef.current?.getEvent(id) ?? null}
       onGetChannelThread={messageId => runtimeRef.current?.getChannelThread(messageId) ?? []}
       onPostChannelComment={(messageId, messagePubkey, messageKind, content) => {
+        const notice = runtimeRef.current?.checkLimit('comments');
+        if (notice) { Alert.alert('Limit reached', notice); return; }
         void runtimeRef.current?.postChannelComment(messageId, messagePubkey, messageKind, content);
       }}
       onGetPinnedHistory={(postId, postAuthor) =>
         runtimeRef.current?.getPinnedHistory(postId, postAuthor) ?? {latest: null, history: []}
       }
       onGetGuide={() => runtimeRef.current?.getGuide() ?? null}
+      onGetModLog={() => runtimeRef.current?.getModLog() ?? []}
+      onModeratePost={(postId, authorPubkey, action) => {
+        if (action === 'hideUser') void runtimeRef.current?.moderatorHideUser(authorPubkey);
+        else void runtimeRef.current?.moderatorHide(postId, authorPubkey);
+      }}
       draftStore={draftStoreRef.current}
       onSetDisplayName={name => { void runtimeRef.current?.setMyDisplayName(name); }}
     />

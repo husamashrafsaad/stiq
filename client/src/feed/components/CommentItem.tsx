@@ -28,6 +28,12 @@ export interface CommentItemProps {
   onModerate?: () => void;
   /** Owner action: block this comment's author from commenting on the owner's content. */
   onBlock?: () => void;
+  /** When true, the viewer is a community moderator (global hide actions). */
+  isModerator?: boolean;
+  /** Moderator action: hide this comment community-wide. */
+  onModeratorHide?: () => void;
+  /** Moderator action: hide this comment's author community-wide. */
+  onModeratorHideUser?: () => void;
 }
 
 export function CommentItem({
@@ -39,6 +45,9 @@ export function CommentItem({
   canModerate,
   onModerate,
   onBlock,
+  isModerator,
+  onModeratorHide,
+  onModeratorHideUser,
 }: CommentItemProps): React.JSX.Element {
   const replyCount = node.children.length;
   const label = authorName?.trim() || shortNpub(node.event.pubkey);
@@ -65,6 +74,16 @@ export function CommentItem({
         {canModerate && onBlock && (
           <Pressable accessibilityLabel="block-commenter" onPress={onBlock}>
             <Text style={styles.modAction}>Block</Text>
+          </Pressable>
+        )}
+        {isModerator && onModeratorHide && (
+          <Pressable accessibilityLabel="mod-hide-comment" onPress={onModeratorHide}>
+            <Text style={styles.modAction}>Mod: Hide</Text>
+          </Pressable>
+        )}
+        {isModerator && onModeratorHideUser && (
+          <Pressable accessibilityLabel="mod-hide-user" onPress={onModeratorHideUser}>
+            <Text style={styles.modAction}>Mod: Hide user</Text>
           </Pressable>
         )}
       </View>
