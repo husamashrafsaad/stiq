@@ -38,6 +38,23 @@ import {
   type Channel,
   type ChannelMetadata,
 } from '../channels/channels';
+import {
+  buildGroupCreate,
+  buildGroupChat,
+  buildGroupJoinRequest,
+  buildGroupLeaveRequest,
+  buildGroupAddUser,
+  buildGroupRemoveUser,
+  buildGroupEditMetadata,
+  myGroupSummaries,
+  groupMembers as groupMembersOf,
+  groupAdmins as groupAdminsOf,
+  groupState as groupStateOf,
+  newGroupId,
+  type GroupMeta,
+  type GroupSummary,
+  type GroupState,
+} from '../channels/groups';
 import {Kind} from '../nostr/events';
 import {buildConversations, type Conversation} from '../dm/conversations';
 import type {DirectMessage} from '../dm/dm';
@@ -90,6 +107,8 @@ export interface AppSnapshot {
   channels: Channel[];
   /** Channel ids the user is subscribed to (NIP-51), plus channels they own. */
   subscribedChannelIds: string[];
+  /** NIP-29 managed groups the user is a member of (from cached relay state). */
+  groups: GroupSummary[];
   /** Hex pubkey of the enrolled user, or null before enrollment. */
   currentUserPubkey: string | null;
   /** Whether the current user is a configured moderator. */
@@ -336,6 +355,7 @@ export class AppRuntime {
       inbox: this.enrolled ? this.inbox : [],
       channels: this.enrolled ? this.listChannels() : [],
       subscribedChannelIds: this.enrolled ? this.subscribedChannelSet() : [],
+      groups: this.enrolled ? myGroupSummaries(this.deps.store, this.myPubkey) : [],
       currentUserPubkey: this.enrolled ? (this.myPubkey ?? null) : null,
       isModerator:
         this.enrolled && this.myPubkey
@@ -555,6 +575,83 @@ export class AppRuntime {
     }
     const event = await signChannelMessage(this.identity, channelId, content);
     await this.publishOptimistic(event);
+  }
+
+  // ── NIP-29 managed groups ─────────────────────────────────────────────────────────────────
+
+  /**
+   * Create a relay-managed group (NIP-29) and return its id. The relay validates the 9007, makes
+   * the creator owner+admin, and emits the 39000-39003 state the client will fetch. Returns null
+   * if not enrolled.
+   */
+  async createGroup(meta: GroupMeta = {}): Promise<string | null> {
+    if (!this.identity) return null;
+    const groupId = newGroupId();
+    const event = await this.identity.sign(buildGroupCreate(groupId, meta));
+    await this.publishOptimistic(event);
+    return groupId;
+  }
+
+  /** Request to join a group (auto-admitted if open; pending an admin if closed). */
+  async joinGroup(groupId: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupJoinRequest(groupId));
+    await this.publishOptimistic(event);
+  }
+
+  /** Leave a group. */
+  async leaveGroup(groupId: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupLeaveRequest(groupId));
+    await this.publishOptimistic(event);
+  }
+
+  /** Admin action: add (or, with asAdmin, promote) a user to a group. */
+  async addGroupMember(groupId: string, pubkey: string, asAdmin = false): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupAddUser(groupId, pubkey, asAdmin));
+    await this.publishOptimistic(event);
+  }
+
+  /** Admin action: remove (kick) a user from a group. */
+  async kickGroupMember(groupId: string, pubkey: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupRemoveUser(groupId, pubkey));
+    await this.publishOptimistic(event);
+  }
+
+  /** Admin action: edit a group's metadata/access. */
+  async editGroup(groupId: string, meta: GroupMeta): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupEditMetadata(groupId, meta));
+    await this.publishOptimistic(event);
+  }
+
+  /** Send a chat message into a group (relay accepts it only from members). */
+  async postToGroup(groupId: string, content: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupChat(groupId, content));
+    await this.publishOptimistic(event);
+  }
+
+  /** Group metadata from cached relay state. */
+  getGroupState(groupId: string): GroupState | null {
+    return groupStateOf(this.deps.store, groupId);
+  }
+
+  /** Member pubkeys of a group (from the relay's latest 39002). */
+  getGroupMembers(groupId: string): string[] {
+    return groupMembersOf(this.deps.store, groupId);
+  }
+
+  /** Admin pubkeys of a group (from the relay's latest 39001). */
+  getGroupAdmins(groupId: string): string[] {
+    return groupAdminsOf(this.deps.store, groupId);
+  }
+
+  /** Whether the current user is an admin of the group. */
+  isGroupAdmin(groupId: string): boolean {
+    return this.myPubkey ? groupAdminsOf(this.deps.store, groupId).includes(this.myPubkey) : false;
   }
 
   /** Decrypt cached gift wraps into conversations (plaintext stays in memory). */

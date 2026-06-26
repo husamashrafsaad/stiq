@@ -1,0 +1,198 @@
+import type {Event} from 'nostr-tools/pure';
+import {InMemoryEventStore} from '../nostr/store';
+import {
+  GroupKind,
+  ROLE_ADMIN,
+  buildGroupCreate,
+  buildGroupEditMetadata,
+  buildGroupJoinRequest,
+  buildGroupLeaveRequest,
+  buildGroupAddUser,
+  buildGroupRemoveUser,
+  buildGroupChat,
+  parseGroupMetadata,
+  parseGroupPubkeys,
+  groupState,
+  groupMembers,
+  groupAdmins,
+  isGroupAdmin,
+  isGroupMember,
+  groupChatMessages,
+  myGroupSummaries,
+  newGroupId,
+  parseSupportedNips,
+  supportsNip29,
+  fetchRelaySupportsNip29,
+} from './groups';
+
+const RELAY = 'relaypubkey00000000000000000000000000000000000000000000000000000';
+const ALICE = 'a'.repeat(64);
+const BOB = 'b'.repeat(64);
+
+// Build a relay-generated state event (the relay signs these; tests only need the shape).
+function stateEvent(kind: number, d: string, tags: string[][], createdAt = 1000): Event {
+  return {
+    id: Math.random().toString(36),
+    pubkey: RELAY,
+    created_at: createdAt,
+    kind,
+    tags: [['d', d], ...tags],
+    content: '',
+    sig: '',
+  } as Event;
+}
+
+function chat(groupId: string, author: string, createdAt: number): Event {
+  return {
+    id: Math.random().toString(36),
+    pubkey: author,
+    created_at: createdAt,
+    kind: GroupKind.Chat,
+    tags: [['h', groupId]],
+    content: 'hi',
+    sig: '',
+  } as Event;
+}
+
+describe('group event builders', () => {
+  it('builds a create event with h tag and access flags', () => {
+    const e = buildGroupCreate('g1', {name: 'Test', closed: true, private: true});
+    expect(e.kind).toBe(GroupKind.Create);
+    expect(e.tags).toContainEqual(['h', 'g1']);
+    expect(e.tags).toContainEqual(['name', 'Test']);
+    expect(e.tags).toContainEqual(['closed']);
+    expect(e.tags).toContainEqual(['private']);
+  });
+
+  it('defaults create to open + public', () => {
+    const e = buildGroupCreate('g1');
+    expect(e.tags).toContainEqual(['open']);
+    expect(e.tags).toContainEqual(['public']);
+  });
+
+  it('builds join/leave with just the h tag', () => {
+    expect(buildGroupJoinRequest('g1').kind).toBe(GroupKind.JoinRequest);
+    expect(buildGroupJoinRequest('g1').tags).toEqual([['h', 'g1']]);
+    expect(buildGroupLeaveRequest('g1').kind).toBe(GroupKind.LeaveRequest);
+  });
+
+  it('builds add-user with an optional admin role', () => {
+    expect(buildGroupAddUser('g1', BOB).tags).toContainEqual(['p', BOB]);
+    expect(buildGroupAddUser('g1', BOB, true).tags).toContainEqual(['p', BOB, ROLE_ADMIN]);
+  });
+
+  it('builds remove-user (kick) targeting a pubkey', () => {
+    const e = buildGroupRemoveUser('g1', BOB);
+    expect(e.kind).toBe(GroupKind.RemoveUser);
+    expect(e.tags).toContainEqual(['p', BOB]);
+  });
+
+  it('builds a chat event and rejects empty content', () => {
+    const e = buildGroupChat('g1', '  hello  ');
+    expect(e.kind).toBe(GroupKind.Chat);
+    expect(e.content).toBe('hello');
+    expect(e.tags).toEqual([['h', 'g1']]);
+    expect(() => buildGroupChat('g1', '   ')).toThrow();
+  });
+
+  it('builds edit-metadata', () => {
+    const e = buildGroupEditMetadata('g1', {name: 'New', closed: false, private: false});
+    expect(e.kind).toBe(GroupKind.EditMetadata);
+    expect(e.tags).toContainEqual(['name', 'New']);
+    expect(e.tags).toContainEqual(['open']);
+    expect(e.tags).toContainEqual(['public']);
+  });
+
+  it('generates distinct group ids', () => {
+    expect(newGroupId()).not.toBe(newGroupId());
+  });
+});
+
+describe('group state parsing', () => {
+  it('parses 39000 metadata including access flags', () => {
+    const e = stateEvent(GroupKind.Metadata, 'g1', [
+      ['name', 'Test'],
+      ['about', 'desc'],
+      ['closed'],
+      ['private'],
+    ]);
+    const meta = parseGroupMetadata(e);
+    expect(meta).toEqual({id: 'g1', name: 'Test', about: 'desc', picture: undefined, closed: true, private: true});
+  });
+
+  it('parses member/admin p tags', () => {
+    const e = stateEvent(GroupKind.Members, 'g1', [['p', ALICE], ['p', BOB]]);
+    expect(parseGroupPubkeys(e)).toEqual([ALICE, BOB]);
+  });
+});
+
+describe('group store selectors', () => {
+  function seed(): InMemoryEventStore {
+    const store = new InMemoryEventStore();
+    store.save(stateEvent(GroupKind.Metadata, 'g1', [['name', 'Group One'], ['closed']]));
+    store.save(stateEvent(GroupKind.Admins, 'g1', [['p', ALICE, ROLE_ADMIN]]));
+    store.save(stateEvent(GroupKind.Members, 'g1', [['p', ALICE], ['p', BOB]]));
+    return store;
+  }
+
+  it('reads metadata, members, and admins', () => {
+    const store = seed();
+    expect(groupState(store, 'g1')?.name).toBe('Group One');
+    expect(groupMembers(store, 'g1')).toEqual([ALICE, BOB]);
+    expect(groupAdmins(store, 'g1')).toEqual([ALICE]);
+    expect(isGroupMember(store, 'g1', BOB)).toBe(true);
+    expect(isGroupAdmin(store, 'g1', BOB)).toBe(false);
+    expect(isGroupAdmin(store, 'g1', ALICE)).toBe(true);
+  });
+
+  it('uses the latest replaceable member list', () => {
+    const store = seed();
+    // BOB is kicked: a newer 39002 lists only ALICE.
+    store.save(stateEvent(GroupKind.Members, 'g1', [['p', ALICE]], 2000));
+    expect(groupMembers(store, 'g1')).toEqual([ALICE]);
+    expect(isGroupMember(store, 'g1', BOB)).toBe(false);
+  });
+
+  it('orders chat oldest first and scopes by group', () => {
+    const store = seed();
+    store.save(chat('g1', ALICE, 30));
+    store.save(chat('g1', BOB, 10));
+    store.save(chat('other', ALICE, 20));
+    const msgs = groupChatMessages(store, 'g1');
+    expect(msgs.map(m => m.created_at)).toEqual([10, 30]);
+  });
+
+  it('summarises only the groups the viewer belongs to', () => {
+    const store = seed();
+    // A second group that BOB is in but ALICE is not.
+    store.save(stateEvent(GroupKind.Metadata, 'g2', [['name', 'Group Two']]));
+    store.save(stateEvent(GroupKind.Members, 'g2', [['p', BOB]]));
+
+    const mine = myGroupSummaries(store, ALICE);
+    expect(mine.map(g => g.id)).toEqual(['g1']);
+    expect(mine[0]).toMatchObject({id: 'g1', name: 'Group One', memberCount: 2, isAdmin: true});
+
+    expect(myGroupSummaries(store, BOB).map(g => g.id).sort()).toEqual(['g1', 'g2']);
+    expect(myGroupSummaries(store, undefined)).toEqual([]);
+  });
+});
+
+describe('NIP-11 capability gate', () => {
+  it('extracts supported_nips and detects NIP-29', () => {
+    expect(parseSupportedNips({supported_nips: [1, 29, 77]})).toEqual([1, 29, 77]);
+    expect(supportsNip29({supported_nips: [1, 11, 45]})).toBe(false);
+    expect(supportsNip29({supported_nips: [29]})).toBe(true);
+    expect(parseSupportedNips(null)).toEqual([]);
+    expect(parseSupportedNips({})).toEqual([]);
+  });
+
+  it('fetches capability via an injected getter and is safe on error', async () => {
+    await expect(fetchRelaySupportsNip29(async () => ({supported_nips: [29]}))).resolves.toBe(true);
+    await expect(fetchRelaySupportsNip29(async () => ({supported_nips: [1]}))).resolves.toBe(false);
+    await expect(
+      fetchRelaySupportsNip29(async () => {
+        throw new Error('tor down');
+      }),
+    ).resolves.toBe(false);
+  });
+});

@@ -83,6 +83,7 @@ const INITIAL: AppSnapshot = {
   inbox: [],
   channels: [],
   subscribedChannelIds: [],
+  groups: [],
   currentUserPubkey: null,
   isModerator: false,
   sendStatus: new Map(),
