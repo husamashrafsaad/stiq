@@ -12,6 +12,7 @@ import {scoreReactions, myVote as myVoteFor, reactionTarget, type VoteDirection}
 import {LABEL_NAMESPACE, isPostLabel, type PostLabel} from './labels';
 import {postIdentifier} from './identifier';
 import {Kind} from '../nostr/events';
+import {imageMetaFromEvent, type ImageMeta} from '../nostr/imeta';
 import {parsePoll, tallyVotes, type PollType} from './polls';
 import {commentRootId, isStiqComment} from './comments';
 
@@ -40,6 +41,8 @@ export interface FeedItem {
   commentCount?: number;
   /** First embedded image URL extracted from content or `imeta` tags. */
   imageUrl?: string;
+  /** Structured NIP-94 `imeta` images on the event (BlurHash + sha256 for secure preview/fetch). */
+  images?: ImageMeta[];
   /** Unix timestamps (seconds) of each counted vote — used for velocity-based Rising sort. */
   voteTimestamps?: number[];
   /** Present when the event is a NIP-88 poll (kind 1068). Drives PollCard rendering. */
@@ -116,6 +119,7 @@ export function toFeedItem(
     commentCount,
     myVote,
     imageUrl: extractImageUrl(event),
+    images: imageMetaFromEvent(event),
     voteTimestamps,
   };
 }

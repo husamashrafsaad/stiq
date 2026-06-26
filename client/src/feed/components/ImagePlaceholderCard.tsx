@@ -1,50 +1,105 @@
 /**
- * ImagePlaceholderCard — images never auto-load (bandwidth/storage over Tor). Instead we show a
- * heavily-blurred preview of the actual image with a "tap to load" overlay, so the user gets a
- * sense of the picture before committing to the full download. Tapping reveals the crisp image
- * inline (no navigation); tapping the loaded image hides it again.
+ * ImagePlaceholderCard — secure, leak-free inbound image (Tiers 0/1/2).
+ *
+ * By default it shows the post's embedded BlurHash (Tier 0) — a colorful preview decoded
+ * locally with ZERO network. Nothing is fetched until the user explicitly taps "Load". On
+ * tap it pulls the bytes over Tor via the MediaService (Tier 1), which sniffs magic bytes,
+ * rejects animated/oversized/wrong-type payloads, and verifies the sha256 pinned in the
+ * post's `imeta` (Tier 2), then renders from an in-memory data URI — so the real image bytes
+ * NEVER traverse the OS network stack and the reader's IP is never exposed.
+ *
+ * This replaces the old card, which downloaded the full image over CLEARNET just to blur it.
  */
 import React, {useState} from 'react';
-import {Image, Pressable, StyleSheet, Text, View} from 'react-native';
+import {ActivityIndicator, Image, Pressable, StyleSheet, Text, View} from 'react-native';
 import {colors, radius, space, type as typeScale, weight} from '../../ui/theme';
+import {BlurhashView} from '../../ui/BlurhashView';
+import {getMediaService} from '../../media/mediaService';
+import type {ImageMeta} from '../../nostr/imeta';
+import {classifyUrl, prettyDomain} from '../../util/url';
+import {REQUIRE_ONION_MEDIA} from '../../config';
 
-function extractDomain(url: string): string {
-  try {
-    return new URL(url).hostname.replace(/^www\./, '');
-  } catch {
-    return url.slice(0, 30);
-  }
+type LoadState =
+  | {phase: 'idle'}
+  | {phase: 'loading'}
+  | {phase: 'loaded'; dataUri: string}
+  | {phase: 'error'; reason: string};
+
+export interface ImagePlaceholderCardProps {
+  /** Either a bare URL or full NIP-94 metadata (blurhash, dim, sha256). */
+  meta: ImageMeta;
 }
 
-export function ImagePlaceholderCard({url}: {url: string}): React.JSX.Element {
-  const [loaded, setLoaded] = useState(false);
+export function ImagePlaceholderCard({meta}: ImagePlaceholderCardProps): React.JSX.Element {
+  const [state, setState] = useState<LoadState>({phase: 'idle'});
+  const info = classifyUrl(meta.url);
+  const isClearnet = info.kind === 'clearnet';
+  const aspect = meta.dim && meta.dim.height > 0 ? meta.dim.width / meta.dim.height : undefined;
 
-  if (loaded) {
+  const load = async (): Promise<void> => {
+    const service = getMediaService();
+    if (!service) {
+      setState({phase: 'error', reason: 'Connect Tor to load images'});
+      return;
+    }
+    if (!service.isConnected()) {
+      setState({phase: 'error', reason: 'Offline — image loads over Tor only'});
+      return;
+    }
+    setState({phase: 'loading'});
+    try {
+      const img = await service.fetchImage(meta);
+      setState({phase: 'loaded', dataUri: img.dataUri});
+    } catch (e) {
+      setState({phase: 'error', reason: e instanceof Error ? e.message : 'failed to load'});
+    }
+  };
+
+  if (state.phase === 'loaded') {
+    // data: URI — rendered from in-memory bytes, no network fetch.
     return (
-      <Pressable onPress={() => setLoaded(false)}>
-        <Image source={{uri: url}} style={s.image} resizeMode="cover" />
+      <Pressable onPress={() => setState({phase: 'idle'})} style={[s.frame, aspect ? {aspectRatio: aspect} : s.fixed]}>
+        <Image source={{uri: state.dataUri}} style={StyleSheet.absoluteFill} resizeMode="cover" />
       </Pressable>
     );
   }
 
+  const blocked = REQUIRE_ONION_MEDIA && isClearnet;
+
   return (
-    <Pressable style={s.wrap} onPress={() => setLoaded(true)}>
-      {/* Blurred preview of the real image (still a Tor fetch, but low-detail) */}
-      <Image source={{uri: url}} style={s.preview} resizeMode="cover" blurRadius={28} />
+    <Pressable
+      style={[s.frame, aspect ? {aspectRatio: aspect} : s.fixed]}
+      onPress={blocked || state.phase === 'loading' ? undefined : load}
+      accessibilityLabel="image-placeholder">
+      <BlurhashView hash={meta.blurhash} />
       <View style={s.overlay}>
-        <View style={s.loadPill}>
-          <Text style={s.loadIcon}>↓</Text>
-          <Text style={s.loadText}>Tap to load image</Text>
-        </View>
-        <Text style={s.domain}>{extractDomain(url)}</Text>
+        {state.phase === 'loading' ? (
+          <ActivityIndicator color="#fff" />
+        ) : (
+          <View style={s.pill}>
+            <Text style={s.pillIcon}>{isClearnet ? '🌐' : '🔒'}</Text>
+            <Text style={s.pillText}>
+              {blocked
+                ? 'Clearnet image blocked'
+                : state.phase === 'error'
+                  ? 'Retry over Tor'
+                  : 'Load image'}
+            </Text>
+          </View>
+        )}
+        <Text style={s.domain} numberOfLines={1}>
+          {prettyDomain(meta.url)}
+          {isClearnet ? ' · via exit node' : ' · onion'}
+        </Text>
+        {state.phase === 'error' && <Text style={s.error} numberOfLines={2}>{state.reason}</Text>}
       </View>
     </Pressable>
   );
 }
 
 const s = StyleSheet.create({
-  wrap: {
-    height: 180,
+  frame: {
+    width: '100%',
     borderRadius: radius.sm,
     marginTop: space.sm,
     overflow: 'hidden',
@@ -52,15 +107,16 @@ const s = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
   },
-  preview: {...StyleSheet.absoluteFillObject},
+  fixed: {height: 180},
   overlay: {
     ...StyleSheet.absoluteFillObject,
-    backgroundColor: 'rgba(0,0,0,0.35)',
+    backgroundColor: 'rgba(0,0,0,0.32)',
     justifyContent: 'center',
     alignItems: 'center',
-    gap: space.sm,
+    gap: space.xs,
+    padding: space.sm,
   },
-  loadPill: {
+  pill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: space.xs,
@@ -71,10 +127,10 @@ const s = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(255,255,255,0.25)',
   },
-  loadIcon: {color: '#ffffff', fontSize: typeScale.body, fontWeight: weight.bold},
-  loadText: {color: '#ffffff', fontSize: typeScale.caption, fontWeight: weight.semibold},
+  pillIcon: {fontSize: typeScale.body},
+  pillText: {color: '#fff', fontSize: typeScale.caption, fontWeight: weight.semibold},
   domain: {
-    color: 'rgba(255,255,255,0.85)',
+    color: 'rgba(255,255,255,0.9)',
     fontSize: typeScale.micro,
     backgroundColor: 'rgba(0,0,0,0.45)',
     borderRadius: radius.sm,
@@ -82,11 +138,5 @@ const s = StyleSheet.create({
     paddingVertical: 2,
     overflow: 'hidden',
   },
-  image: {
-    width: '100%',
-    height: 220,
-    borderRadius: radius.sm,
-    marginTop: space.sm,
-    backgroundColor: colors.border,
-  },
+  error: {color: '#ffd0d0', fontSize: typeScale.micro, textAlign: 'center'},
 });

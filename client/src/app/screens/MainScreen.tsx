@@ -87,6 +87,7 @@ export interface MainScreenProps {
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   onVotePoll?: (pollId: string, optionIds: string[]) => void;
   onCreatePoll?: (question: string, options: {id: string; label: string}[], type: 'singlechoice' | 'multiplechoice', endsAt?: number) => void;
+  onUploadImage?: (base64: string) => Promise<import('../../nostr/imeta').ImageMeta>;
   onCreateChannel: (meta: ChannelMetadata) => void;
   onPostToChannel: (channelId: string, content: string) => void;
   /** Channel ids the user subscribes to (NIP-51). */
@@ -168,6 +169,7 @@ export function MainScreen({
   onRetry,
   onCancelSend,
   onSubmit,
+  onUploadImage,
   onSendDm,
   onVote,
   onVotePoll,
@@ -476,6 +478,7 @@ export function MainScreen({
         onClose={() => { setComposerOpen(false); setResumeDraft(undefined); }}
         onSubmit={onSubmit}
         onCreatePoll={onCreatePoll}
+        onUploadImage={onUploadImage}
         draftStore={draftStore}
         initialDraft={resumeDraft}
       />

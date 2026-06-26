@@ -13,6 +13,7 @@ import {colors, type as typeScale, weight} from '../../ui/theme';
 import {LinkChip} from '../../ui/LinkChip';
 import {ImagePlaceholderCard} from './ImagePlaceholderCard';
 import {NostrLinkPreview, type NostrEventSummary} from '../../ui/NostrLinkPreview';
+import type {ImageMeta} from '../../nostr/imeta';
 
 /** NIP-21/27: a nostr:npub…/nprofile… mention → a short @handle for the chip. */
 function mentionHandle(token: string): string {
@@ -38,6 +39,12 @@ export interface RichTextProps {
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   /** Open a quoted post when its embed card is tapped. */
   onOpenNostrPost?: (id: string) => void;
+  /**
+   * Structured image metadata (NIP-94 `imeta`) from the post's event — carries the BlurHash
+   * and sha256 so previews render with zero network and fetches are hash-pinned. Bare image
+   * URLs found in the body are merged in (without blurhash) and de-duplicated by URL.
+   */
+  imageMetas?: ImageMeta[];
 }
 
 // Inline tokens (longest/most-specific first). Links are handled separately (extracted to chips).
@@ -105,7 +112,7 @@ function renderInline(text: string, keyBase: string): React.ReactNode[] {
   return out;
 }
 
-export function RichText({content, style, numberOfLines, onLookupEvent, onOpenNostrPost}: RichTextProps): React.JSX.Element {
+export function RichText({content, style, numberOfLines, onLookupEvent, onOpenNostrPost, imageMetas}: RichTextProps): React.JSX.Element {
   // Quoted-post embeds are pulled out first so they render as cards (only when a resolver is
   // provided; otherwise the raw nostr: token is simply dropped from the text).
   const embeds: string[] = [];
@@ -115,6 +122,17 @@ export function RichText({content, style, numberOfLines, onLookupEvent, onOpenNo
   const {text, links, images} = extractLinksAndImages(withoutEmbeds);
   const lines = text.replace(/\n{3,}/g, '\n\n').split('\n');
   const hasText = text.trim().length > 0;
+
+  // Merge imeta-derived images (with BlurHash + sha256) with bare image URLs from the body,
+  // de-duplicated by URL — imeta wins so the BlurHash/hash-pin are preserved.
+  const imageList: ImageMeta[] = [...(imageMetas ?? [])];
+  const seenUrls = new Set(imageList.map(m => m.url));
+  for (const url of images) {
+    if (!seenUrls.has(url)) {
+      seenUrls.add(url);
+      imageList.push({url});
+    }
+  }
 
   return (
     <View>
@@ -142,8 +160,8 @@ export function RichText({content, style, numberOfLines, onLookupEvent, onOpenNo
           })}
         </Text>
       )}
-      {images.map((url, i) => (
-        <ImagePlaceholderCard key={`img-${i}`} url={url} />
+      {imageList.map((m, i) => (
+        <ImagePlaceholderCard key={`img-${i}`} meta={m} />
       ))}
       {links.map((l, i) => (
         <LinkChip key={`lk-${i}`} url={l.url} label={l.label} />

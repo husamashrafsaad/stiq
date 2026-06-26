@@ -9,6 +9,24 @@
  * serialisation.
  */
 
+// Full WHATWG-compliant URL — the Hermes built-in URL class throws
+// "not implemented" for most property getters (protocol, pathname, search…).
+// whatwg-url is already in node_modules as a transitive dep; we replace
+// global.URL when the built-in is broken (detected by probing `.protocol`).
+(function () {
+  try {
+    var t = new URL('https://x.com/');
+    if (t.protocol !== 'https:') throw new Error('stub');
+  } catch (_) {
+    try {
+      var w = require('whatwg-url');
+      global.URL = w.URL;
+    } catch (_2) {
+      // whatwg-url unavailable — classifyUrl will catch parse errors gracefully
+    }
+  }
+})();
+
 // Polyfill globalThis.crypto.getRandomValues for Hermes (used by @noble/hashes,
 // nostr-tools, and our blind-RSA blinding factor generation).
 // Must be the first import so all downstream libs see it immediately.

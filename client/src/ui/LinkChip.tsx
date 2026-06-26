@@ -10,14 +10,7 @@ import {Modal, Pressable, StyleSheet, Text, View} from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {colors, radius, space, type as typeScale, weight} from './theme';
 import {SafeWebView} from './SafeWebView';
-
-function domainOf(url: string): string {
-  try {
-    return new URL(url).hostname.replace(/^www\./, '');
-  } catch {
-    return url.replace(/^https?:\/\//, '').slice(0, 30);
-  }
-}
+import {classifyUrl, detectHomograph, prettyDomain, stripTrackingParams} from '../util/url';
 
 export interface LinkChipProps {
   url: string;
@@ -29,7 +22,20 @@ export function LinkChip({url, label}: LinkChipProps): React.JSX.Element {
   const [dialog, setDialog] = useState(false);
   const [web, setWeb] = useState(false);
   const [copied, setCopied] = useState(false);
-  const text = label?.trim() || domainOf(url);
+
+  // Open the cleaned URL (tracking params stripped — a per-recipient token would otherwise
+  // tell the poster exactly who clicked). Classify so the dialog can warn about the path.
+  const cleaned = stripTrackingParams(url);
+  const trackersRemoved = cleaned !== url;
+  const info = classifyUrl(cleaned);
+  const homograph = detectHomograph(info.host);
+  const text = label?.trim() || prettyDomain(url);
+  const badge =
+    info.kind === 'onion'
+      ? {icon: '🧅', text: 'Onion · stays inside Tor', style: s.badgeOnion}
+      : info.kind === 'clearnet'
+        ? {icon: '🌐', text: 'Clearnet · exits via a Tor node', style: s.badgeClearnet}
+        : {icon: '⚠', text: 'Unsupported link', style: s.badgeWarn};
 
   return (
     <>
@@ -45,16 +51,26 @@ export function LinkChip({url, label}: LinkChipProps): React.JSX.Element {
       <Modal visible={dialog} transparent animationType="fade" onRequestClose={() => setDialog(false)}>
         <Pressable style={s.backdrop} onPress={() => setDialog(false)}>
           <Pressable style={s.dialog} onPress={() => {}}>
-            <Text style={s.dialogDomain}>🔗 {domainOf(url)}</Text>
-            <Text style={s.dialogUrl} selectable numberOfLines={4}>{url}</Text>
+            <Text style={s.dialogDomain}>🔗 {prettyDomain(cleaned)}</Text>
+            <View style={[s.badge, badge.style]}>
+              <Text style={s.badgeText}>{badge.icon} {badge.text}</Text>
+            </View>
+            {homograph.suspicious && (
+              <Text style={s.homograph}>
+                ⚠ This domain uses {homograph.reason === 'punycode' ? 'punycode (xn--)' : 'non-Latin'} characters and may impersonate another site.
+              </Text>
+            )}
+            <Text style={s.dialogUrl} selectable numberOfLines={4}>{cleaned}</Text>
+            {trackersRemoved && <Text style={s.note}>Tracking parameters removed.</Text>}
             <View style={s.actions}>
               <Pressable
                 style={[s.actionBtn, s.actionSecondary]}
-                onPress={() => { Clipboard.setString(url); setCopied(true); }}>
-                <Text style={s.actionSecondaryText}>{copied ? 'Copied ✓' : 'Copy'}</Text>
+                onPress={() => { Clipboard.setString(cleaned); setCopied(true); }}>
+                <Text style={s.actionSecondaryText}>{copied ? 'Copied ✓' : trackersRemoved ? 'Copy clean' : 'Copy'}</Text>
               </Pressable>
               <Pressable
-                style={[s.actionBtn, s.actionPrimary]}
+                style={[s.actionBtn, s.actionPrimary, info.kind === 'invalid' && s.actionDisabled]}
+                disabled={info.kind === 'invalid'}
                 onPress={() => { setWeb(true); setDialog(false); }}>
                 <Text style={s.actionPrimaryText}>Open ↗</Text>
               </Pressable>
@@ -63,7 +79,7 @@ export function LinkChip({url, label}: LinkChipProps): React.JSX.Element {
         </Pressable>
       </Modal>
 
-      {web && <SafeWebView url={url} onClose={() => setWeb(false)} />}
+      {web && <SafeWebView url={cleaned} onClose={() => setWeb(false)} />}
     </>
   );
 }
@@ -104,10 +120,18 @@ const s = StyleSheet.create({
   },
   dialogDomain: {fontSize: typeScale.body, color: colors.link, fontWeight: weight.semibold},
   dialogUrl: {fontSize: typeScale.caption, color: colors.textSecondary},
+  badge: {alignSelf: 'flex-start', borderRadius: radius.sm, paddingHorizontal: 8, paddingVertical: 3},
+  badgeOnion: {backgroundColor: '#06281b'},
+  badgeClearnet: {backgroundColor: '#3a2a00'},
+  badgeWarn: {backgroundColor: '#3a1414'},
+  badgeText: {fontSize: typeScale.micro, color: '#e8e8e8', fontWeight: weight.semibold},
+  homograph: {fontSize: typeScale.caption, color: '#ffb4b4'},
+  note: {fontSize: typeScale.micro, color: colors.textMuted},
   actions: {flexDirection: 'row', gap: space.sm, marginTop: space.sm},
   actionBtn: {flex: 1, borderRadius: radius.pill, paddingVertical: 10, alignItems: 'center', justifyContent: 'center'},
   actionSecondary: {backgroundColor: colors.surfaceAlt, borderWidth: 1, borderColor: colors.border},
   actionSecondaryText: {color: colors.textPrimary, fontSize: typeScale.caption, fontWeight: weight.semibold},
   actionPrimary: {backgroundColor: colors.accent},
   actionPrimaryText: {color: colors.onAccent, fontSize: typeScale.caption, fontWeight: weight.semibold},
+  actionDisabled: {opacity: 0.4},
 });

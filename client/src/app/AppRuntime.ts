@@ -21,6 +21,8 @@ import {wipeEncryptedCache} from '../nostr/sqliteFactory';
 import type {EventStore} from '../nostr/store';
 import {buildFeed, type Feed} from '../feed/feed';
 import {publishPost, publishArticle} from '../feed/compose';
+import {getMediaService} from '../media/mediaService';
+import type {ImageMeta} from '../nostr/imeta';
 import type {PostLabel} from '../feed/labels';
 import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
 import {buildChannelComment, buildPostComment} from '../feed/comments';
@@ -160,6 +162,8 @@ export class AppRuntime {
    * what makes a created/joined group appear and survive a restart. Loaded in init().
    */
   private joinedGroups = new Set<string>();
+  /** Media uploaded this session, keyed by URL, so post() can re-attach its NIP-94 imeta. */
+  private readonly uploadedMedia = new Map<string, ImageMeta>();
 
   constructor(private readonly deps: AppRuntimeDeps) {
     this.outbox = new Outbox(deps.secureStorage);
@@ -1019,6 +1023,36 @@ export class AppRuntime {
     }
   }
 
+  /**
+   * Upload an image (base64) over Tor to the configured Blossom host. Returns the NIP-94 imeta
+   * (url + sha256 + BlurHash) and remembers it so a subsequent post() referencing the URL
+   * attaches the imeta tag automatically. Throws when uploads aren't configured/available.
+   */
+  async uploadImage(base64: string): Promise<ImageMeta> {
+    if (!this.identity) {
+      throw new Error('not enrolled');
+    }
+    const service = getMediaService();
+    if (!service || !service.canUpload()) {
+      throw new Error('image upload is not configured');
+    }
+    const identity = this.identity;
+    const meta = await service.uploadImage(base64, unsigned => identity.sign(unsigned));
+    this.uploadedMedia.set(meta.url, meta);
+    return meta;
+  }
+
+  /** imeta for any uploaded media whose URL appears in the post body. */
+  private mediaForContent(content: string): ImageMeta[] {
+    const out: ImageMeta[] = [];
+    for (const [url, meta] of this.uploadedMedia) {
+      if (content.includes(url)) {
+        out.push(meta);
+      }
+    }
+    return out;
+  }
+
   async post(content: string, tags: string[] = [], title?: string, label?: PostLabel): Promise<void> {
     if (!this.identity) {
       return;
@@ -1026,7 +1060,7 @@ export class AppRuntime {
     // A title makes it a NIP-23 long-form article (kind 30023); otherwise a plain kind-1 note.
     const event = title
       ? await publishArticle(this.identity, title, content, tags, undefined, label)
-      : await publishPost(this.identity, content, tags);
+      : await publishPost(this.identity, content, tags, this.mediaForContent(content));
     await this.publishOptimistic(event);
   }
 

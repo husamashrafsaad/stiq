@@ -56,6 +56,9 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     private var startPromise: Promise? = null
     private val fixedSocksPort = 9050
     private var lastSocksPort = fixedSocksPort
+    // Tor's HTTPTunnelPort (an HTTP CONNECT proxy) — used to route an opt-in full-page WebView
+    // through Tor on Android. 0 until the control-socket monitor learns the real port.
+    @Volatile private var lastHttpPort = 0
     private var receiverRegistered = false
     @Volatile private var controlSocketActive = false
 
@@ -173,6 +176,12 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                     ?.let { Regex(":(\\d+)").find(it)?.groupValues?.get(1)?.toIntOrNull() }
                     ?: lastSocksPort
                 lastSocksPort = socksPort
+
+                // Query the HTTPTunnelPort the same way, for the opt-in full-page WebView proxy.
+                lastHttpPort = cmd("GETINFO net/listeners/httptunnel")
+                    .firstOrNull { it.startsWith("250") }
+                    ?.let { Regex(":(\\d+)").find(it)?.groupValues?.get(1)?.toIntOrNull() }
+                    ?: lastHttpPort
 
                 cmd("SETEVENTS STATUS_CLIENT")
 
@@ -398,6 +407,15 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
             } catch (_: Exception) {}
             promise.resolve(null)
         }.start()
+    }
+
+    /**
+     * The local HTTPTunnelPort (HTTP CONNECT proxy) Tor is listening on, or 0 if not yet known.
+     * Used by the opt-in full-page WebView path (StiqWebProxy) to route the WebView through Tor.
+     */
+    @ReactMethod
+    fun getHttpTunnelPort(promise: Promise) {
+        promise.resolve(lastHttpPort)
     }
 
     @ReactMethod fun addListener(@Suppress("UNUSED_PARAMETER") eventName: String) {}
