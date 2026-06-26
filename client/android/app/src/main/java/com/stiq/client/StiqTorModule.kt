@@ -480,6 +480,19 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         // Disable conflux (multi-path circuit stitching) — causes circuit failures on
         // some Tor versions when connecting to onion services over bridge transports.
         appendLine("ConfluxEnabled 0")
+        // --- Connection liveness / keep-alive (see docs/HANDOFF.md "Keeping Tor alive") -------
+        // Mobile networks drop a quiet onion connection fast (carrier NAT idle timeouts, radio
+        // sleep). These keep the bundled Tor's connection + rendezvous circuit warm so the relay
+        // socket survives idle periods WITHOUT churning a new identity (we deliberately do NOT
+        // spam SIGNAL NEWNYM — that doesn't refresh a live circuit and only costs reachability).
+        // The app holds the relay WebSocket open as the long-lived stream; Tor keeps the path up.
+        appendLine("KeepalivePeriod 60")                    // PADDING keepalive on in-use conns (default 300)
+        appendLine("MaxCircuitDirtiness 3600")              // don't rotate the live onion circuit out (default 600)
+        appendLine("CircuitsAvailableTimeout 3600")         // keep a clean circuit pre-warmed (default 1800)
+        appendLine("ConnectionPadding 1")                   // keep the TLS connection + NAT mapping warm
+        appendLine("ReducedConnectionPadding 0")            // favor liveness over battery on an active session
+        appendLine("DormantTimeoutDisabledByIdleStreams 1") // the held-open relay socket counts as activity
+        appendLine("DormantCanceledByStartup 1")            // each app launch starts ACTIVE, never dormant
         appendLine("Log notice stderr")
         appendLine("SafeLogging 1")
     }
