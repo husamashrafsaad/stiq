@@ -76,4 +76,4 @@ export function isSubscribedKind(kind: number): boolean {
  * on an explicitly-opened, group-scoped subscription, so they are an ingest allow-list separate
  * from SUBSCRIBED_KINDS.
  */
-export const GROUP_KINDS: number[] = [9, 11, 12, 39000, 39001, 39002, 39003];
+export const GROUP_KINDS: number[] = [9, 11, 12, 39000, 39001, 39002, 39003, 39004];

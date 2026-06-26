@@ -21,10 +21,11 @@ import (
 
 // Management + state event kinds (NIP-29).
 const (
-	KindAddUser      = 9000 // admin adds/promotes a user
-	KindRemoveUser   = 9001 // admin removes (kicks) a user
+	KindAddUser      = 9000 // admin adds/promotes a user (role "owner" by the owner = transfer)
+	KindRemoveUser   = 9001 // admin removes (kicks) a user / denies a pending join
 	KindEditMetadata = 9002 // admin edits group metadata
 	KindCreateGroup  = 9007 // create a group (actor becomes owner+admin)
+	KindDeleteGroup  = 9008 // owner deletes the group entirely
 	KindJoinRequest  = 9021 // a user asks to join
 	KindLeaveRequest = 9022 // a user leaves
 
@@ -32,11 +33,16 @@ const (
 	KindAdmins   = 39001 // relay-generated: admin list
 	KindMembers  = 39002 // relay-generated: member list
 	KindRoles    = 39003 // relay-generated: role definitions
+	KindPending  = 39004 // relay-generated: pending join requests (closed groups)
 
 	KindChat        = 9  // group chat message
 	KindThread      = 11 // group thread root
 	KindThreadReply = 12 // group thread reply
 )
+
+// RoleOwner is a transient role label on a 9000 event: when the current owner adds a target
+// with this role, ownership transfers to the target. It is never stored as a role.
+const RoleOwner = "owner"
 
 // RoleAdmin is the single role stiq grants; the owner also holds it. NIP-29 roles are free-form
 // labels, but a community this size only needs "can manage" vs "member".
@@ -180,7 +186,7 @@ func cloneSet(m map[string]bool) map[string]bool {
 // single entry point Phase D plugs into RejectEvent.
 func (s *Store) Apply(event *nostr.Event) (reject bool, msg string) {
 	switch event.Kind {
-	case KindCreateGroup, KindAddUser, KindRemoveUser, KindEditMetadata, KindJoinRequest, KindLeaveRequest:
+	case KindCreateGroup, KindDeleteGroup, KindAddUser, KindRemoveUser, KindEditMetadata, KindJoinRequest, KindLeaveRequest:
 		// handled below
 	default:
 		return false, ""
@@ -204,6 +210,15 @@ func (s *Store) Apply(event *nostr.Event) (reject bool, msg string) {
 		applyMetadataTags(ng, event)
 		s.groups[groupID] = ng
 
+	case KindDeleteGroup:
+		if g == nil {
+			return true, "blocked: group does not exist"
+		}
+		if event.PubKey != g.Owner {
+			return true, "blocked: only the group owner can delete the group"
+		}
+		delete(s.groups, groupID)
+
 	case KindEditMetadata:
 		if g == nil {
 			return true, "blocked: group does not exist"
@@ -223,6 +238,18 @@ func (s *Store) Apply(event *nostr.Event) (reject bool, msg string) {
 		target, roles := pTagWithRoles(event)
 		if target == "" {
 			return true, "blocked: add-user event missing p tag"
+		}
+		// Ownership transfer: only the current owner may hand off, via the "owner" role. The new
+		// owner becomes owner+admin+member; the previous owner stays an admin+member.
+		if hasRole(roles, RoleOwner) {
+			if event.PubKey != g.Owner {
+				return true, "blocked: only the current owner can transfer ownership"
+			}
+			g.Owner = target
+			g.Members[target] = true
+			g.Admins[target] = true
+			delete(g.Pending, target)
+			break
 		}
 		g.Members[target] = true
 		delete(g.Pending, target)
@@ -250,6 +277,7 @@ func (s *Store) Apply(event *nostr.Event) (reject bool, msg string) {
 		}
 		delete(g.Members, target)
 		delete(g.Admins, target)
+		delete(g.Pending, target) // also denies a pending join request
 
 	case KindJoinRequest:
 		if g == nil {
@@ -340,6 +368,7 @@ func (s *Store) StateEvents(groupID string, createdAt nostr.Timestamp) []nostr.E
 			{"name", g.Name},
 			{"about", g.About},
 			{"picture", g.Picture},
+			{"owner", g.Owner},
 			{access},
 			{visibility},
 		},
@@ -364,7 +393,14 @@ func (s *Store) StateEvents(groupID string, createdAt nostr.Timestamp) []nostr.E
 		},
 	}
 
-	return []nostr.Event{metadata, admins, members, roles}
+	// Pending join requests (closed groups). Always emitted (possibly empty) so a cleared queue
+	// replaces a prior non-empty 39004.
+	pending := nostr.Event{Kind: KindPending, CreatedAt: createdAt, Tags: nostr.Tags{{"d", g.ID}}}
+	for _, pk := range sortedKeys(g.Pending) {
+		pending.Tags = append(pending.Tags, nostr.Tag{"p", pk})
+	}
+
+	return []nostr.Event{metadata, admins, members, roles, pending}
 }
 
 func sortedKeys(m map[string]bool) []string {
@@ -387,7 +423,7 @@ func GroupID(event *nostr.Event) string {
 // IsManagementKind reports whether a kind is a NIP-29 management event this relay applies.
 func IsManagementKind(kind int) bool {
 	switch kind {
-	case KindCreateGroup, KindAddUser, KindRemoveUser, KindEditMetadata, KindJoinRequest, KindLeaveRequest:
+	case KindCreateGroup, KindDeleteGroup, KindAddUser, KindRemoveUser, KindEditMetadata, KindJoinRequest, KindLeaveRequest:
 		return true
 	}
 	return false
@@ -400,7 +436,8 @@ func IsChatKind(kind int) bool {
 
 // IsStateKind reports whether a kind is a relay-generated group state event (39000-39003).
 func IsStateKind(kind int) bool {
-	return kind == KindMetadata || kind == KindAdmins || kind == KindMembers || kind == KindRoles
+	return kind == KindMetadata || kind == KindAdmins || kind == KindMembers ||
+		kind == KindRoles || kind == KindPending
 }
 
 // hTag returns the group id from the event's `h` tag, or "".

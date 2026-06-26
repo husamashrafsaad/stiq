@@ -2,6 +2,10 @@
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'),
 );
+// RichText → LinkChip imports the clipboard native module, which has no Jest mock; stub it.
+jest.mock('@react-native-clipboard/clipboard', () => ({setString: jest.fn(), getString: jest.fn()}), {virtual: true});
+// LinkChip → SafeWebView imports react-native-webview (ESM, untransformed in tests); stub it.
+jest.mock('react-native-webview', () => ({WebView: () => null}), {virtual: true});
 
 import 'react-native';
 import React from 'react';
@@ -33,7 +37,12 @@ function base() {
     onKick: jest.fn(),
     onAddMember: jest.fn(),
     onEditGroup: jest.fn(),
+    onApprove: jest.fn(),
+    onDeny: jest.fn(),
+    onDelete: jest.fn(),
+    onTransfer: jest.fn(),
     onPostChat: jest.fn(),
+    onReply: jest.fn(),
     onBack: jest.fn(),
   };
 }
@@ -142,8 +151,33 @@ it('pressing Promote calls onAddMember(pubkey, true)', () => {
 it('the Edit button is shown for admins and hidden for non-admins', () => {
   const adminTree = render(base());
   expect(adminTree.root.findAll(n => n.props.accessibilityLabel === 'edit-group').length).toBeGreaterThan(0);
-  const memberTree = render({...base(), isAdmin: false, onEditGroup: undefined});
+  const memberTree = render({...base(), isAdmin: false});
   expect(memberTree.root.findAll(n => n.props.accessibilityLabel === 'edit-group')).toHaveLength(0);
+});
+
+it('an admin sees pending join requests with Approve/Deny', () => {
+  const props = {...base(), pending: [CAROL]};
+  const tree = render(props);
+  expect(tree.root.findAll(n => n.props.accessibilityLabel === `approve-${CAROL}`).length).toBeGreaterThan(0);
+  act(() => {
+    tree.root.findAll(n => n.props.accessibilityLabel === `approve-${CAROL}`)[0]!.props.onPress();
+  });
+  expect(props.onApprove).toHaveBeenCalledWith(CAROL);
+});
+
+it('replying to a message calls onReply with the parent id', () => {
+  const props = base();
+  const tree = render(props);
+  act(() => {
+    tree.root.findAll(n => n.props.accessibilityLabel === 'reply-m1')[0]!.props.onPress();
+  });
+  act(() => {
+    tree.root.findAll(n => n.props.accessibilityLabel === 'reply-input-m1')[0]!.props.onChangeText('a reply');
+  });
+  act(() => {
+    tree.root.findAll(n => n.props.accessibilityLabel === 'reply-send-m1')[0]!.props.onPress();
+  });
+  expect(props.onReply).toHaveBeenCalledWith('m1', 'a reply');
 });
 
 it('the Add member button is shown inside the member panel for admins', () => {

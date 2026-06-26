@@ -478,7 +478,7 @@ function App(): React.JSX.Element {
         subscribeGroup: groupId =>
           relay?.subscribeScoped(`group:${groupId}`, [
             {kinds: [9, 11, 12], '#h': [groupId]},
-            {kinds: [39000, 39001, 39002, 39003], '#d': [groupId]},
+            {kinds: [39000, 39001, 39002, 39003, 39004], '#d': [groupId]},
           ]),
         unsubscribeGroup: groupId => relay?.closeSub(`group:${groupId}`),
       });
@@ -756,19 +756,26 @@ function App(): React.JSX.Element {
       }
       groups={snapshot.groups}
       relaySupportsNip29={RELAY_SUPPORTS_NIP29}
-      onCreateGroup={(meta, closed) => {
-        void runtimeRef.current?.createGroup({name: meta.name, about: meta.about, closed});
+      onCreateGroup={(meta, closed, isPrivate) => {
+        void runtimeRef.current?.createGroup({name: meta.name, about: meta.about, closed, private: isPrivate});
       }}
       onJoinGroup={groupId => { void runtimeRef.current?.joinGroup(groupId); }}
       onLeaveGroup={groupId => { void runtimeRef.current?.leaveGroup(groupId); }}
       onKickGroupMember={(groupId, pubkey) => { void runtimeRef.current?.kickGroupMember(groupId, pubkey); }}
       onAddGroupMember={(groupId, pubkey, asAdmin) => { void runtimeRef.current?.addGroupMember(groupId, pubkey, asAdmin); }}
       onEditGroup={(groupId, meta) => { void runtimeRef.current?.editGroup(groupId, meta); }}
+      onApproveJoin={(groupId, pubkey) => { void runtimeRef.current?.approveJoin(groupId, pubkey); }}
+      onDenyJoin={(groupId, pubkey) => { void runtimeRef.current?.denyJoin(groupId, pubkey); }}
+      onDeleteGroup={groupId => { void runtimeRef.current?.deleteGroup(groupId); }}
+      onTransferGroupOwner={(groupId, pubkey) => { void runtimeRef.current?.transferGroupOwner(groupId, pubkey); }}
       onPostToGroup={(groupId, content) => { void runtimeRef.current?.postToGroup(groupId, content); }}
+      onReplyToGroup={(groupId, parentId, content) => { void runtimeRef.current?.replyToGroupMessage(groupId, parentId, content); }}
       onGetGroupState={groupId => runtimeRef.current?.getGroupState(groupId) ?? null}
       onGetGroupMembers={groupId => runtimeRef.current?.getGroupMembers(groupId) ?? []}
       onGetGroupAdmins={groupId => runtimeRef.current?.getGroupAdmins(groupId) ?? []}
+      onGetGroupPending={groupId => runtimeRef.current?.getGroupPending(groupId) ?? []}
       onGetGroupMessages={groupId => runtimeRef.current?.getGroupMessages(groupId) ?? []}
+      onGetGroupReplies={groupId => runtimeRef.current?.getGroupReplies(groupId) ?? new Map()}
       onOpenGroup={groupId => runtimeRef.current?.openGroup(groupId)}
       onCloseGroup={groupId => runtimeRef.current?.closeGroup(groupId)}
       onRetry={eventId => {

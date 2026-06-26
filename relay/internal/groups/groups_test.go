@@ -197,8 +197,8 @@ func TestStateEventsReflectMembership(t *testing.T) {
 	mustApply(t, s, ev(KindAddUser, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"p", member3}))
 
 	events := s.StateEvents("g1", 1000)
-	if len(events) != 4 {
-		t.Fatalf("expected 4 state events, got %d", len(events))
+	if len(events) != 5 {
+		t.Fatalf("expected 5 state events, got %d", len(events))
 	}
 
 	byKind := map[int]nostr.Event{}
@@ -293,4 +293,76 @@ func TestOwnerAdminStatusIsProtectedFromDemotion(t *testing.T) {
 	if !s.IsAdmin("g1", owner) {
 		t.Fatal("owner admin status must be permanent")
 	}
+}
+
+func TestOnlyOwnerCanDeleteGroup(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, ev(KindCreateGroup, owner, nostr.Tag{"h", "g1"}))
+	mustApply(t, s, ev(KindAddUser, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"p", admin2, RoleAdmin}))
+
+	// An admin (not owner) cannot delete.
+	mustReject(t, s, ev(KindDeleteGroup, admin2, nostr.Tag{"h", "g1"}), "only the group owner")
+	if !s.Exists("g1") {
+		t.Fatal("group should survive a non-owner delete attempt")
+	}
+	// Owner deletes it.
+	mustApply(t, s, ev(KindDeleteGroup, owner, nostr.Tag{"h", "g1"}))
+	if s.Exists("g1") {
+		t.Fatal("group should be gone after owner delete")
+	}
+}
+
+func TestOwnershipTransfer(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, ev(KindCreateGroup, owner, nostr.Tag{"h", "g1"}))
+	mustApply(t, s, ev(KindAddUser, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"p", member3}))
+	// admin2 is an admin but not the owner.
+	mustApply(t, s, ev(KindAddUser, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"p", admin2, RoleAdmin}))
+
+	// An admin who is not the owner cannot transfer ownership.
+	mustReject(t, s, ev(KindAddUser, admin2, nostr.Tag{"h", "g1"}, nostr.Tag{"p", admin2, RoleOwner}),
+		"only the current owner")
+
+	// Owner transfers to member3.
+	mustApply(t, s, ev(KindAddUser, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"p", member3, RoleOwner}))
+	if !s.IsAdmin("g1", member3) || !s.IsMember("g1", member3) {
+		t.Fatal("new owner should be admin+member")
+	}
+	// The new owner is now protected from removal; the old owner is not.
+	mustReject(t, s, ev(KindRemoveUser, member3, nostr.Tag{"h", "g1"}, nostr.Tag{"p", member3}), "cannot remove the group owner")
+	mustApply(t, s, ev(KindRemoveUser, member3, nostr.Tag{"h", "g1"}, nostr.Tag{"p", owner}))
+	if s.IsMember("g1", owner) {
+		t.Fatal("previous owner should be removable by the new owner")
+	}
+}
+
+func TestDenyClearsPendingAndPendingStateEmitted(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, ev(KindCreateGroup, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"closed"}))
+	mustApply(t, s, ev(KindJoinRequest, member3, nostr.Tag{"h", "g1"}))
+
+	// 39004 pending state should list member3.
+	pending := stateByKind(s.StateEvents("g1", 1), KindPending)
+	if countPTags(pending.Tags) != 1 {
+		t.Fatalf("expected 1 pending request, got %d", countPTags(pending.Tags))
+	}
+
+	// Deny via a remove-user — clears the pending entry without adding them.
+	mustApply(t, s, ev(KindRemoveUser, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"p", member3}))
+	if s.IsMember("g1", member3) {
+		t.Fatal("denied user must not be a member")
+	}
+	pending = stateByKind(s.StateEvents("g1", 2), KindPending)
+	if countPTags(pending.Tags) != 0 {
+		t.Fatalf("pending should be empty after deny, got %d", countPTags(pending.Tags))
+	}
+}
+
+func stateByKind(events []nostr.Event, kind int) nostr.Event {
+	for _, e := range events {
+		if e.Kind == kind {
+			return e
+		}
+	}
+	return nostr.Event{}
 }

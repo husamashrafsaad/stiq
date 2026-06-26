@@ -39,8 +39,8 @@ func TestCreateGroupEmitsSignedState(t *testing.T) {
 	if r, msg := reject(g, &nostr.Event{Kind: groups.KindCreateGroup, PubKey: gOwner, Tags: nostr.Tags{tag("h", "g1")}}); r {
 		t.Fatalf("create should be accepted: %s", msg)
 	}
-	if len(*emitted) != 4 {
-		t.Fatalf("expected 4 emitted state events, got %d", len(*emitted))
+	if len(*emitted) != 5 {
+		t.Fatalf("expected 5 emitted state events, got %d", len(*emitted))
 	}
 	for _, e := range *emitted {
 		if e.Sig == "" || e.ID == "" {

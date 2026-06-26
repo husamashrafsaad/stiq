@@ -25,15 +25,18 @@ export const GroupKind = {
   RemoveUser: 9001,
   EditMetadata: 9002,
   Create: 9007,
+  Delete: 9008,
   JoinRequest: 9021,
   LeaveRequest: 9022,
   Metadata: 39000,
   Admins: 39001,
   Members: 39002,
   Roles: 39003,
+  Pending: 39004,
 } as const;
 
 export const ROLE_ADMIN = 'admin';
+export const ROLE_OWNER = 'owner';
 
 export interface GroupMeta {
   name?: string;
@@ -50,6 +53,8 @@ export interface GroupState extends Required<Pick<GroupMeta, 'closed' | 'private
   name: string;
   about?: string;
   picture?: string;
+  /** Hex pubkey of the group owner (from the relay's 39000 `owner` tag), if known. */
+  owner?: string;
 }
 
 export interface GroupSummary {
@@ -127,6 +132,35 @@ export function buildGroupChat(groupId: string, content: string): UnsignedEvent 
   return {kind: GroupKind.Chat, created_at: nowSec(), tags: [['h', groupId]], content: trimmed};
 }
 
+/** A threaded reply (kind 12) to a parent group message, carrying an `e` tag to the parent. */
+export function buildGroupReply(groupId: string, parentId: string, content: string): UnsignedEvent {
+  const trimmed = content.trim();
+  if (!trimmed) {
+    throw new Error('group reply is empty');
+  }
+  return {
+    kind: GroupKind.Reply,
+    created_at: nowSec(),
+    tags: [['h', groupId], ['e', parentId, '', 'reply']],
+    content: trimmed,
+  };
+}
+
+/** Owner-only: delete the group entirely (kind 9008). */
+export function buildGroupDelete(groupId: string): UnsignedEvent {
+  return {kind: GroupKind.Delete, created_at: nowSec(), tags: [['h', groupId]], content: ''};
+}
+
+/** Owner-only: transfer ownership to another member (9000 with the transient `owner` role). */
+export function buildGroupTransferOwner(groupId: string, pubkey: string): UnsignedEvent {
+  return {
+    kind: GroupKind.AddUser,
+    created_at: nowSec(),
+    tags: [['h', groupId], ['p', pubkey, ROLE_OWNER]],
+    content: '',
+  };
+}
+
 // ── tag helpers + parsers for relay-generated state ────────────────────────────────────────
 
 function tagValue(event: Event, name: string): string | undefined {
@@ -157,6 +191,7 @@ export function parseGroupMetadata(event: Event): GroupState | null {
     name: tagValue(event, 'name') ?? 'group',
     about: tagValue(event, 'about'),
     picture: tagValue(event, 'picture'),
+    owner: tagValue(event, 'owner'),
     closed: hasFlag(event, 'closed'),
     private: hasFlag(event, 'private'),
   };
@@ -195,6 +230,12 @@ export function groupAdmins(store: EventStore, groupId: string): string[] {
   return ev ? parseGroupPubkeys(ev) : [];
 }
 
+/** Pending join requests for a closed group (from the relay's latest 39004). */
+export function groupPending(store: EventStore, groupId: string): string[] {
+  const ev = latestStateByGroup(store, GroupKind.Pending, groupId);
+  return ev ? parseGroupPubkeys(ev) : [];
+}
+
 export function isGroupMember(store: EventStore, groupId: string, pubkey: string): boolean {
   return groupMembers(store, groupId).includes(pubkey);
 }
@@ -203,12 +244,41 @@ export function isGroupAdmin(store: EventStore, groupId: string, pubkey: string)
   return groupAdmins(store, groupId).includes(pubkey);
 }
 
+export function isGroupOwner(store: EventStore, groupId: string, pubkey: string): boolean {
+  return groupState(store, groupId)?.owner === pubkey;
+}
+
 /** Group chat messages (kind 9) for a group, oldest first. */
 export function groupChatMessages(store: EventStore, groupId: string): Event[] {
   return store
     .query({kinds: [GroupKind.Chat]})
     .filter(e => eventGroupId(e) === groupId)
     .sort((a, b) => a.created_at - b.created_at);
+}
+
+/** The parent message id a kind-12 reply targets (its `e` tag), or undefined. */
+export function replyParentId(event: Event): string | undefined {
+  return event.tags.find(t => t[0] === 'e' && t[1])?.[1];
+}
+
+/**
+ * Threaded replies (kind 12) for a group, grouped by the parent message id they reference.
+ * Each list is oldest-first. Lets the chat render replies nested under their parent message.
+ */
+export function groupRepliesByParent(store: EventStore, groupId: string): Map<string, Event[]> {
+  const byParent = new Map<string, Event[]>();
+  const replies = store
+    .query({kinds: [GroupKind.Reply]})
+    .filter(e => eventGroupId(e) === groupId)
+    .sort((a, b) => a.created_at - b.created_at);
+  for (const r of replies) {
+    const parent = replyParentId(r);
+    if (!parent) continue;
+    const list = byParent.get(parent) ?? [];
+    list.push(r);
+    byParent.set(parent, list);
+  }
+  return byParent;
 }
 
 /**

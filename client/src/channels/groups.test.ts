@@ -10,14 +10,22 @@ import {
   buildGroupAddUser,
   buildGroupRemoveUser,
   buildGroupChat,
+  buildGroupReply,
+  buildGroupDelete,
+  buildGroupTransferOwner,
+  ROLE_OWNER,
   parseGroupMetadata,
   parseGroupPubkeys,
   groupState,
   groupMembers,
   groupAdmins,
+  groupPending,
   isGroupAdmin,
   isGroupMember,
+  isGroupOwner,
   groupChatMessages,
+  groupRepliesByParent,
+  groupSummariesForIds,
   myGroupSummaries,
   newGroupId,
   parseSupportedNips,
@@ -174,6 +182,66 @@ describe('group store selectors', () => {
 
     expect(myGroupSummaries(store, BOB).map(g => g.id).sort()).toEqual(['g1', 'g2']);
     expect(myGroupSummaries(store, undefined)).toEqual([]);
+  });
+});
+
+describe('new group builders + selectors', () => {
+  const CAROL = 'c'.repeat(64);
+
+  it('buildGroupReply tags the parent message', () => {
+    const e = buildGroupReply('g1', 'parent123', 'a reply');
+    expect(e.kind).toBe(GroupKind.Reply);
+    expect(e.tags).toContainEqual(['h', 'g1']);
+    expect(e.tags).toContainEqual(['e', 'parent123', '', 'reply']);
+    expect(e.content).toBe('a reply');
+  });
+
+  it('buildGroupDelete + buildGroupTransferOwner produce the right kinds/tags', () => {
+    expect(buildGroupDelete('g1')).toMatchObject({kind: GroupKind.Delete, tags: [['h', 'g1']]});
+    const t = buildGroupTransferOwner('g1', BOB);
+    expect(t.kind).toBe(GroupKind.AddUser);
+    expect(t.tags).toContainEqual(['p', BOB, ROLE_OWNER]);
+  });
+
+  it('groupPending reads the 39004 pending list', () => {
+    const store = new InMemoryEventStore();
+    store.save(stateEvent(GroupKind.Pending, 'g1', [['p', CAROL]]));
+    expect(groupPending(store, 'g1')).toEqual([CAROL]);
+    expect(groupPending(store, 'unknown')).toEqual([]);
+  });
+
+  it('isGroupOwner reads the owner tag from metadata', () => {
+    const store = new InMemoryEventStore();
+    store.save(stateEvent(GroupKind.Metadata, 'g1', [['name', 'G'], ['owner', ALICE]]));
+    expect(isGroupOwner(store, 'g1', ALICE)).toBe(true);
+    expect(isGroupOwner(store, 'g1', BOB)).toBe(false);
+  });
+
+  it('groupRepliesByParent groups kind-12 replies by their parent', () => {
+    const store = new InMemoryEventStore();
+    const reply = (id: string, parent: string, at: number): Event => ({
+      id, pubkey: BOB, created_at: at, kind: GroupKind.Reply,
+      tags: [['h', 'g1'], ['e', parent, '', 'reply']], content: `r${id}`, sig: '',
+    });
+    store.save(reply('r1', 'm1', 1));
+    store.save(reply('r2', 'm1', 2));
+    store.save(reply('r3', 'm2', 3));
+    const byParent = groupRepliesByParent(store, 'g1');
+    expect(byParent.get('m1')?.map(e => e.id)).toEqual(['r1', 'r2']);
+    expect(byParent.get('m2')?.map(e => e.id)).toEqual(['r3']);
+  });
+
+  it('groupSummariesForIds is driven by the id set (not 39002 scan)', () => {
+    const store = new InMemoryEventStore();
+    store.save(stateEvent(GroupKind.Metadata, 'g1', [['name', 'One'], ['owner', ALICE]]));
+    store.save(stateEvent(GroupKind.Members, 'g1', [['p', ALICE], ['p', BOB]]));
+    store.save(stateEvent(GroupKind.Admins, 'g1', [['p', ALICE, ROLE_ADMIN]]));
+    // g2 has state but is NOT in the id set → excluded.
+    store.save(stateEvent(GroupKind.Metadata, 'g2', [['name', 'Two']]));
+
+    const out = groupSummariesForIds(store, ['g1'], ALICE);
+    expect(out.map(g => g.id)).toEqual(['g1']);
+    expect(out[0]).toMatchObject({name: 'One', memberCount: 2, isAdmin: true});
   });
 });
 

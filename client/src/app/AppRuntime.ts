@@ -46,11 +46,17 @@ import {
   buildGroupAddUser,
   buildGroupRemoveUser,
   buildGroupEditMetadata,
+  buildGroupReply,
+  buildGroupDelete,
+  buildGroupTransferOwner,
   groupSummariesForIds,
   groupMembers as groupMembersOf,
   groupAdmins as groupAdminsOf,
+  isGroupOwner as isGroupOwnerOf,
+  groupPending as groupPendingOf,
   groupState as groupStateOf,
   groupChatMessages as groupChatMessagesOf,
+  groupRepliesByParent,
   newGroupId,
   type GroupMeta,
   type GroupSummary,
@@ -686,11 +692,53 @@ export class AppRuntime {
     await this.publishOptimistic(event);
   }
 
+  /** Admin action: approve a pending join request (adds the user as a plain member). */
+  async approveJoin(groupId: string, pubkey: string): Promise<void> {
+    await this.addGroupMember(groupId, pubkey, false);
+  }
+
+  /** Admin action: deny a pending join request (relay clears it from the pending set). */
+  async denyJoin(groupId: string, pubkey: string): Promise<void> {
+    await this.kickGroupMember(groupId, pubkey);
+  }
+
+  /** Owner action: delete the group entirely, and drop it from this user's list. */
+  async deleteGroup(groupId: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupDelete(groupId));
+    await this.publishOptimistic(event);
+    await this.untrackGroup(groupId);
+  }
+
+  /** Owner action: transfer ownership of the group to another member. */
+  async transferGroupOwner(groupId: string, pubkey: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupTransferOwner(groupId, pubkey));
+    await this.publishOptimistic(event);
+  }
+
   /** Send a chat message into a group (relay accepts it only from members). */
   async postToGroup(groupId: string, content: string): Promise<void> {
     if (!this.identity) return;
     const event = await this.identity.sign(buildGroupChat(groupId, content));
     await this.publishOptimistic(event);
+  }
+
+  /** Send a threaded reply (kind 12) to a parent message in a group. */
+  async replyToGroupMessage(groupId: string, parentId: string, content: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupReply(groupId, parentId, content));
+    await this.publishOptimistic(event);
+  }
+
+  /** Pending join requests for a group (admins act on these). */
+  getGroupPending(groupId: string): string[] {
+    return groupPendingOf(this.deps.store, groupId);
+  }
+
+  /** Threaded replies for a group, keyed by parent message id. */
+  getGroupReplies(groupId: string): Map<string, Event[]> {
+    return groupRepliesByParent(this.deps.store, groupId);
   }
 
   /** Group metadata from cached relay state. */
@@ -711,6 +759,11 @@ export class AppRuntime {
   /** Whether the current user is an admin of the group. */
   isGroupAdmin(groupId: string): boolean {
     return this.myPubkey ? groupAdminsOf(this.deps.store, groupId).includes(this.myPubkey) : false;
+  }
+
+  /** Whether the current user is the owner of the group. */
+  isGroupOwner(groupId: string): boolean {
+    return this.myPubkey ? isGroupOwnerOf(this.deps.store, groupId, this.myPubkey) : false;
   }
 
   /** Group chat messages (kind 9) from cache, oldest first. */

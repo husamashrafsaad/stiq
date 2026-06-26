@@ -128,7 +128,7 @@ export interface MainScreenProps {
   groups?: GroupSummary[];
   /** Whether the relay supports NIP-29 (shows the "Managed group" create option). */
   relaySupportsNip29?: boolean;
-  onCreateGroup?: (meta: ChannelMetadata, closed?: boolean) => void;
+  onCreateGroup?: (meta: ChannelMetadata, closed?: boolean, isPrivate?: boolean) => void;
   onJoinGroup?: (groupId: string) => void;
   onLeaveGroup?: (groupId: string) => void;
   onKickGroupMember?: (groupId: string, pubkey: string) => void;
@@ -136,11 +136,21 @@ export interface MainScreenProps {
   onAddGroupMember?: (groupId: string, pubkey: string, asAdmin: boolean) => void;
   /** Admin action: edit a group's name/about/access (kind 9002). */
   onEditGroup?: (groupId: string, meta: import('../../channels/groups').GroupMeta) => void;
+  /** Admin: approve / deny a pending join request. */
+  onApproveJoin?: (groupId: string, pubkey: string) => void;
+  onDenyJoin?: (groupId: string, pubkey: string) => void;
+  /** Owner: delete the group / transfer ownership. */
+  onDeleteGroup?: (groupId: string) => void;
+  onTransferGroupOwner?: (groupId: string, pubkey: string) => void;
   onPostToGroup?: (groupId: string, content: string) => void;
+  /** Post a threaded reply (kind 12) to a parent message. */
+  onReplyToGroup?: (groupId: string, parentId: string, content: string) => void;
   onGetGroupState?: (groupId: string) => GroupState | null;
   onGetGroupMembers?: (groupId: string) => string[];
   onGetGroupAdmins?: (groupId: string) => string[];
+  onGetGroupPending?: (groupId: string) => string[];
   onGetGroupMessages?: (groupId: string) => Event[];
+  onGetGroupReplies?: (groupId: string) => Map<string, Event[]>;
   /** Open/close the group-scoped relay subscription as the group view mounts/unmounts. */
   onOpenGroup?: (groupId: string) => void;
   onCloseGroup?: (groupId: string) => void;
@@ -194,11 +204,18 @@ export function MainScreen({
   onKickGroupMember,
   onAddGroupMember,
   onEditGroup,
+  onApproveJoin,
+  onDenyJoin,
+  onDeleteGroup,
+  onTransferGroupOwner,
   onPostToGroup,
+  onReplyToGroup,
   onGetGroupState,
   onGetGroupMembers,
   onGetGroupAdmins,
+  onGetGroupPending,
   onGetGroupMessages,
+  onGetGroupReplies,
   onOpenGroup,
   onCloseGroup,
 }: MainScreenProps): React.JSX.Element {
@@ -771,18 +788,27 @@ export function MainScreen({
           name={onGetGroupState?.(openGroupId)?.name ?? groups.find(g => g.id === openGroupId)?.name ?? 'group'}
           about={onGetGroupState?.(openGroupId)?.about}
           closed={onGetGroupState?.(openGroupId)?.closed}
+          isPrivate={onGetGroupState?.(openGroupId)?.private}
           members={onGetGroupMembers?.(openGroupId) ?? []}
           admins={onGetGroupAdmins?.(openGroupId) ?? []}
+          pending={onGetGroupPending?.(openGroupId) ?? []}
           messages={onGetGroupMessages?.(openGroupId) ?? []}
+          repliesByParent={onGetGroupReplies?.(openGroupId)}
           currentUserPubkey={currentUserPubkey ?? undefined}
           isMember={!!currentUserPubkey && (onGetGroupMembers?.(openGroupId) ?? []).includes(currentUserPubkey)}
           isAdmin={!!currentUserPubkey && (onGetGroupAdmins?.(openGroupId) ?? []).includes(currentUserPubkey)}
+          isOwner={!!currentUserPubkey && onGetGroupState?.(openGroupId)?.owner === currentUserPubkey}
           onJoin={() => onJoinGroup?.(openGroupId)}
           onLeave={() => { onLeaveGroup?.(openGroupId); setOpenGroupId(null); }}
           onKick={pubkey => onKickGroupMember?.(openGroupId, pubkey)}
           onAddMember={onAddGroupMember ? (pk, asAdmin) => onAddGroupMember(openGroupId, pk, asAdmin) : undefined}
           onEditGroup={onEditGroup ? meta => onEditGroup(openGroupId, meta) : undefined}
+          onApprove={onApproveJoin ? pk => onApproveJoin(openGroupId, pk) : undefined}
+          onDeny={onDenyJoin ? pk => onDenyJoin(openGroupId, pk) : undefined}
+          onDelete={onDeleteGroup ? () => { onDeleteGroup(openGroupId); setOpenGroupId(null); } : undefined}
+          onTransfer={onTransferGroupOwner ? pk => onTransferGroupOwner(openGroupId, pk) : undefined}
           onPostChat={text => onPostToGroup?.(openGroupId, text)}
+          onReply={onReplyToGroup ? (parentId, text) => onReplyToGroup(openGroupId, parentId, text) : undefined}
           onBack={() => setOpenGroupId(null)}
         />
       )}
@@ -793,9 +819,9 @@ export function MainScreen({
           </Pressable>
           <CreateChannel
             managedAvailable={relaySupportsNip29 && !!onCreateGroup}
-            onCreate={(meta, kind, closed) => {
+            onCreate={(meta, kind, closed, isPrivate) => {
               if (kind === 'group' && onCreateGroup) {
-                onCreateGroup(meta, closed);
+                onCreateGroup(meta, closed, isPrivate);
               } else {
                 onCreateChannel(meta);
               }

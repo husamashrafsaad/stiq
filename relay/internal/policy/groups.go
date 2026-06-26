@@ -90,7 +90,8 @@ func (gg *GroupGuard) emitState(groupID string) {
 // author/id), to prevent enumerating all group content with a firehose query.
 var groupQueryKinds = map[int]struct{}{
 	groups.KindChat: {}, groups.KindThread: {}, groups.KindThreadReply: {},
-	groups.KindMetadata: {}, groups.KindAdmins: {}, groups.KindMembers: {}, groups.KindRoles: {},
+	groups.KindMetadata: {}, groups.KindAdmins: {}, groups.KindMembers: {},
+	groups.KindRoles: {}, groups.KindPending: {},
 }
 
 // RequireScopedGroupQuery is a khatru RejectFilter hook: a query touching group kinds must name

@@ -12,7 +12,7 @@ import type {ChannelMetadata} from '../channels';
 export type NewSpaceKind = 'channel' | 'group';
 
 export interface CreateChannelProps {
-  onCreate: (meta: ChannelMetadata, kind: NewSpaceKind, closed?: boolean) => void;
+  onCreate: (meta: ChannelMetadata, kind: NewSpaceKind, closed?: boolean, isPrivate?: boolean) => void;
   /** Whether the relay supports NIP-29 managed groups (shows the type switch). */
   managedAvailable?: boolean;
 }
@@ -22,6 +22,7 @@ export function CreateChannel({onCreate, managedAvailable = false}: CreateChanne
   const [about, setAbout] = useState('');
   const [kind, setKind] = useState<NewSpaceKind>('channel');
   const [closed, setClosed] = useState(false);
+  const [isPrivate, setIsPrivate] = useState(false);
 
   const create = (): void => {
     if (name.trim()) {
@@ -29,6 +30,7 @@ export function CreateChannel({onCreate, managedAvailable = false}: CreateChanne
         {name: name.trim(), about: about.trim() || undefined},
         managedAvailable ? kind : 'channel',
         kind === 'group' ? closed : undefined,
+        kind === 'group' ? isPrivate : undefined,
       );
       setName('');
       setAbout('');
@@ -72,15 +74,26 @@ export function CreateChannel({onCreate, managedAvailable = false}: CreateChanne
       />
 
       {kind === 'group' && (
-        <View style={styles.closedRow}>
-          <View style={{flex: 1}}>
-            <Text style={styles.closedLabel}>Closed group</Text>
-            <Text style={styles.closedHint}>
-              {closed ? 'Joins need an admin to approve' : 'Anyone can join freely'}
-            </Text>
+        <>
+          <View style={styles.closedRow}>
+            <View style={{flex: 1}}>
+              <Text style={styles.closedLabel}>Closed group</Text>
+              <Text style={styles.closedHint}>
+                {closed ? 'Joins need an admin to approve' : 'Anyone can join freely'}
+              </Text>
+            </View>
+            <Switch value={closed} onValueChange={setClosed} accessibilityLabel="closed-group-toggle" />
           </View>
-          <Switch value={closed} onValueChange={setClosed} accessibilityLabel="closed-group-toggle" />
-        </View>
+          <View style={styles.closedRow}>
+            <View style={{flex: 1}}>
+              <Text style={styles.closedLabel}>Private group</Text>
+              <Text style={styles.closedHint}>
+                {isPrivate ? 'Only members can read messages' : 'Anyone can read messages'}
+              </Text>
+            </View>
+            <Switch value={isPrivate} onValueChange={setIsPrivate} accessibilityLabel="private-group-toggle" />
+          </View>
+        </>
       )}
 
       <Pressable style={styles.button} onPress={create} accessibilityLabel="create-channel">
