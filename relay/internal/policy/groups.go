@@ -1,0 +1,114 @@
+package policy
+
+import (
+	"context"
+
+	"github.com/nbd-wtf/go-nostr"
+
+	"github.com/stiq/relay/internal/groups"
+)
+
+// GroupGuard enforces NIP-29 on the request path:
+//   - management events (9000-9007, 9021, 9022) are validated + applied to group state, and on
+//     acceptance the relay (re)emits the 39000-39003 replaceable state events, signed by the
+//     relay key;
+//   - chat events (kind 9/11/12) are admitted only from members of the `h`-tagged group;
+//   - the relay-managed state kinds (39000-39003) are rejected from clients — only the relay
+//     itself writes them (directly, bypassing this hook), so a member can't forge group state.
+//
+// It runs AFTER the signature + membership checks, so by the time an event reaches here it is a
+// validly-signed event from a bound relay member.
+type GroupGuard struct {
+	store     *groups.Store
+	relaySK   string
+	relayPK   string
+	saveEvent func(*nostr.Event)
+	now       func() nostr.Timestamp
+}
+
+// NewGroupGuard builds a guard. saveEvent stores a relay-generated state event via the same
+// backend as member events (called for each 39000-39003 emit). relaySK/relayPK may be empty in
+// degraded setups, in which case state emission is skipped but enforcement still applies.
+func NewGroupGuard(store *groups.Store, relaySK, relayPK string, saveEvent func(*nostr.Event)) *GroupGuard {
+	return &GroupGuard{
+		store:     store,
+		relaySK:   relaySK,
+		relayPK:   relayPK,
+		saveEvent: saveEvent,
+		now:       nostr.Now,
+	}
+}
+
+// RejectEvent is a khatru RejectEvent hook implementing the rules above. Non-group kinds pass
+// through untouched, so the feed and NIP-53 channels are unaffected.
+func (gg *GroupGuard) RejectEvent(_ context.Context, event *nostr.Event) (reject bool, msg string) {
+	switch {
+	case groups.IsStateKind(event.Kind):
+		// Group state is relay-managed; clients may never publish it.
+		return true, "blocked: group state (39000-39003) is relay-managed"
+
+	case groups.IsManagementKind(event.Kind):
+		reject, msg = gg.store.Apply(event)
+		if !reject {
+			gg.emitState(groups.GroupID(event))
+		}
+		return reject, msg
+
+	case groups.IsChatKind(event.Kind):
+		groupID := groups.GroupID(event)
+		if groupID == "" {
+			return true, "blocked: group chat event missing h tag"
+		}
+		if !gg.store.Exists(groupID) {
+			return true, "blocked: unknown group"
+		}
+		if !gg.store.IsMember(groupID, event.PubKey) {
+			return true, "blocked: not a member of this group"
+		}
+		return false, ""
+
+	default:
+		return false, ""
+	}
+}
+
+// emitState signs and stores the group's current 39000-39003 state (best-effort).
+func (gg *GroupGuard) emitState(groupID string) {
+	if groupID == "" || gg.relaySK == "" || gg.saveEvent == nil {
+		return
+	}
+	for _, tmpl := range gg.store.StateEvents(groupID, gg.now()) {
+		e := tmpl
+		if err := e.Sign(gg.relaySK); err != nil {
+			continue
+		}
+		gg.saveEvent(&e)
+	}
+}
+
+// groupQueryKinds are the kinds whose REQ filters must be scoped to a specific group (or
+// author/id), to prevent enumerating all group content with a firehose query.
+var groupQueryKinds = map[int]struct{}{
+	groups.KindChat: {}, groups.KindThread: {}, groups.KindThreadReply: {},
+	groups.KindMetadata: {}, groups.KindAdmins: {}, groups.KindMembers: {}, groups.KindRoles: {},
+}
+
+// RequireScopedGroupQuery is a khatru RejectFilter hook: a query touching group kinds must name
+// a group (`#h` or `#d`), an author, or specific ids. Other kinds (feed, NIP-53) are unaffected.
+func RequireScopedGroupQuery(_ context.Context, filter nostr.Filter) (reject bool, msg string) {
+	touches := false
+	for _, k := range filter.Kinds {
+		if _, ok := groupQueryKinds[k]; ok {
+			touches = true
+			break
+		}
+	}
+	if !touches {
+		return false, ""
+	}
+	if len(filter.Authors) > 0 || len(filter.IDs) > 0 ||
+		len(filter.Tags["h"]) > 0 || len(filter.Tags["d"]) > 0 {
+		return false, ""
+	}
+	return true, "blocked: group queries must specify a group (h/d), author, or id"
+}

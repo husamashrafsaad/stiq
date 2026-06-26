@@ -17,9 +17,18 @@ import (
 //   1018/1068 (NIP-88 polls), 1311 (NIP-53 live chat), 10000 (NIP-51 mute list / owner block
 //   list), 10009 (NIP-51 channel subscriptions), 30023 (NIP-23 long-form),
 //   30311 (NIP-53 live activity / channel).
+// NIP-29 relay-managed groups: 9/11/12 (group chat/threads), 9000-9007 + 9021/9022 (group
+//   management), 39000-39003 (relay-generated group state). Membership/role enforcement is
+//   applied by policy.GroupGuard; the 39000-39003 state is written only by the relay itself
+//   (the guard rejects member-submitted state), so allow-listing them here is safe.
 // kind 1059 (DM gift wrap) goes through the PoW path, not this list. The membership-binding
 // kind is handled separately.
-var DefaultAllowedKinds = []int{0, 1, 7, 40, 41, 42, 1018, 1068, 1111, 1311, 1984, 10000, 10009, 30023, 30311}
+var DefaultAllowedKinds = []int{
+	0, 1, 7, 40, 41, 42, 1018, 1068, 1111, 1311, 1984, 10000, 10009, 30023, 30311,
+	9, 11, 12,
+	9000, 9001, 9002, 9003, 9004, 9005, 9006, 9007, 9021, 9022,
+	39000, 39001, 39002, 39003,
+}
 
 // Config is the on-disk relay configuration.
 type Config struct {

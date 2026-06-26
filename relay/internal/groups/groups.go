@@ -374,6 +374,31 @@ func sortedKeys(m map[string]bool) []string {
 
 // ── tag helpers ────────────────────────────────────────────────────────────────────────────
 
+// GroupID returns the group id from the event's `h` tag, or "" (exported for the enforcement
+// layer in package policy).
+func GroupID(event *nostr.Event) string {
+	return hTag(event)
+}
+
+// IsManagementKind reports whether a kind is a NIP-29 management event this relay applies.
+func IsManagementKind(kind int) bool {
+	switch kind {
+	case KindCreateGroup, KindAddUser, KindRemoveUser, KindEditMetadata, KindJoinRequest, KindLeaveRequest:
+		return true
+	}
+	return false
+}
+
+// IsChatKind reports whether a kind is a NIP-29 group chat/thread event (membership-gated).
+func IsChatKind(kind int) bool {
+	return kind == KindChat || kind == KindThread || kind == KindThreadReply
+}
+
+// IsStateKind reports whether a kind is a relay-generated group state event (39000-39003).
+func IsStateKind(kind int) bool {
+	return kind == KindMetadata || kind == KindAdmins || kind == KindMembers || kind == KindRoles
+}
+
 // hTag returns the group id from the event's `h` tag, or "".
 func hTag(event *nostr.Event) string {
 	for _, tag := range event.Tags {
