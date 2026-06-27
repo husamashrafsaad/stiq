@@ -1,0 +1,6 @@
+{
+  "posts": {
+    "daily": 5
+  },
+  "exempt_moderators": true
+}
