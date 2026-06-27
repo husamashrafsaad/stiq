@@ -16,6 +16,7 @@ import {imageMetaFromEvent, type ImageMeta} from '../nostr/imeta';
 import {parsePoll, tallyVotes, type PollType} from './polls';
 import {commentRootId, isStiqComment} from './comments';
 import {decodeNameHeader, type DisplayNameStore} from '../profile/displayName';
+import {parseVoiceMessage, type VoiceMessage} from './voice';
 
 export interface FeedItem {
   id: string;
@@ -49,6 +50,8 @@ export interface FeedItem {
   images?: ImageMeta[];
   /** Unix timestamps (seconds) of each counted vote — used for velocity-based Rising sort. */
   voteTimestamps?: number[];
+  /** Present when the event is a NIP-A0 voice message (kind 1222). Drives the voice player. */
+  voice?: VoiceMessage;
   /** Present when the event is a NIP-88 poll (kind 1068). Drives PollCard rendering. */
   poll?: {
     type: PollType;
@@ -128,6 +131,7 @@ export function toFeedItem(
     imageUrl: extractImageUrl(event),
     images: imageMetaFromEvent(event),
     voteTimestamps,
+    voice: parseVoiceMessage(event) ?? undefined,
   };
 }
 

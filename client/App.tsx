@@ -93,6 +93,7 @@ const INITIAL: AppSnapshot = {
   isModerator: false,
   sendStatus: new Map(),
   tagPolicy: DEFAULT_TAG_POLICY,
+  allowVoice: false,
 };
 
 function App(): React.JSX.Element {
@@ -917,6 +918,8 @@ function App(): React.JSX.Element {
       draftStore={draftStoreRef.current}
       onSetDisplayName={name => { void runtimeRef.current?.setMyDisplayName(name); }}
       tagPolicy={snapshot.tagPolicy}
+      allowVoice={snapshot.allowVoice}
+      onPostVoice={voice => runtimeRef.current?.postVoice(voice) ?? Promise.resolve()}
       onLoadCommunities={handleLoadCommunities}
       onSwitchCommunity={id => { void handleSwitchCommunity(id); }}
     />

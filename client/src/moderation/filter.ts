@@ -17,6 +17,7 @@ import type {EventStore} from '../nostr/store';
 import {isModerator, moderatorPubkeySet} from './moderators';
 import {reportedPostId, reportAction} from './report';
 import {isStiqComment} from '../feed/comments';
+import {KIND_VOICE_MESSAGE} from '../feed/voice';
 
 export interface ModerationEntry {
   /** The hidden post. */
@@ -166,7 +167,7 @@ export function filterFeed(
 export function buildModeratedFeed(store: EventStore, npubs?: readonly string[]): ModeratedFeed {
   // Exclude hybrid kind-1 'stiq-comment' notes — they are comments, not feed posts.
   const raw = store
-    .query({kinds: [Kind.Post, Kind.Article, Kind.Poll]})
+    .query({kinds: [Kind.Post, Kind.Article, Kind.Poll, KIND_VOICE_MESSAGE]})
     .filter(ev => !isStiqComment(ev));
   // NIP-23 articles are addressable (replaceable by author+d): keep only the latest per
   // coordinate so an edited article doesn't appear twice.

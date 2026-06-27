@@ -101,6 +101,10 @@ export interface AppShellProps {
   onSwitchCommunity?: (id: string) => void;
   /** Active community's tag policy (organizer-defined). */
   tagPolicy?: TagPolicy;
+  /** Whether the organizer allows NIP-A0 voice messages. */
+  allowVoice?: boolean;
+  /** Publish a recorded voice message. */
+  onPostVoice?: (voice: import('../feed/voice').VoiceMessage) => Promise<void> | void;
 
   // ── NIP-29 managed groups ──
   groups?: import('../channels/groups').GroupSummary[];
@@ -191,6 +195,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onLoadCommunities={props.onLoadCommunities}
           onSwitchCommunity={props.onSwitchCommunity}
           tagPolicy={props.tagPolicy}
+          allowVoice={props.allowVoice}
+          onPostVoice={props.onPostVoice}
           groups={props.groups}
           relaySupportsNip29={props.relaySupportsNip29}
           onCreateGroup={props.onCreateGroup}

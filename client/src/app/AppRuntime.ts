@@ -83,6 +83,7 @@ import {
   type TagPolicy,
 } from '../feed/tagPolicy';
 import {buildThread, partitionThread, type CommentNode} from '../feed/thread';
+import {buildVoiceMessage, type VoiceMessage, type VoiceRoot} from '../feed/voice';
 import {buildRemoveReport, buildRestore} from '../moderation/report';
 import {moderatorHides, isModeratorHidden} from '../moderation/filter';
 import {buildModLog, type ModLogEntry} from '../moderation/modlog';
@@ -146,6 +147,8 @@ export interface AppSnapshot {
   sendStatus: ReadonlyMap<string, SendStatus>;
   /** Active community's tag policy (organizer-defined). */
   tagPolicy: TagPolicy;
+  /** Whether the organizer permits NIP-A0 voice messages (gates the voice UI). */
+  allowVoice: boolean;
 }
 
 export class AppRuntime {
@@ -505,6 +508,9 @@ export class AppRuntime {
           : false,
       sendStatus: this.outbox.statuses(),
       tagPolicy: this.tagPolicy,
+      allowVoice:
+        this.enrolled &&
+        currentLimits(this.deps.store, this.deps.organizerNpub)?.allowVoice === true,
     };
   }
 
@@ -1254,6 +1260,18 @@ export class AppRuntime {
     const event = title
       ? await publishArticle(this.identity, title, body, tags, undefined, label)
       : await publishPost(this.identity, body, tags, this.mediaForContent(content));
+    await this.publishOptimistic(event);
+  }
+
+  /**
+   * Publish a NIP-A0 voice message (inline audio). `root` present ⇒ a voice reply (kind 1244);
+   * absent ⇒ a standalone voice post (kind 1222). The relay rejects these unless the organizer
+   * has enabled voice, so the UI gates the recorder on snapshot.allowVoice.
+   */
+  async postVoice(voice: VoiceMessage, root?: VoiceRoot): Promise<void> {
+    if (!this.identity) return;
+    const unsigned = buildVoiceMessage(voice, Math.floor(Date.now() / 1000), root);
+    const event = await this.identity.sign(unsigned);
     await this.publishOptimistic(event);
   }
 

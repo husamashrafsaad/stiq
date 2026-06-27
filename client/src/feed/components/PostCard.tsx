@@ -18,6 +18,7 @@ import {RichText} from './RichText';
 import {SendProgress} from './SendProgress';
 import {LABEL_META} from '../labels';
 import {PollCard} from './PollCard';
+import {VoicePlayer} from './VoicePlayer';
 
 const MAX_BODY_LINES = 6;
 
@@ -98,8 +99,10 @@ export function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry,
       {item.title ? <Text style={s.title}>{item.title}</Text> : null}
       {item.summary ? <Text style={s.summary}>{item.summary}</Text> : null}
 
-      {/* Poll, or normal body (clamped) */}
-      {item.poll ? (
+      {/* Voice message, poll, or normal body (clamped) */}
+      {item.voice ? (
+        <VoicePlayer voice={item.voice} />
+      ) : item.poll ? (
         <PollCard question={item.content} poll={item.poll} onVote={onVotePoll} />
       ) : (
         <RichText

@@ -44,6 +44,7 @@ import {arrangeFeed, feedTags, type SortMode} from '../../feed/sort';
 import {FeedList} from '../../feed/components/FeedList';
 import {RichText} from '../../feed/components/RichText';
 import {ComposerScreen} from '../../feed/components/ComposerScreen';
+import {VoiceComposer} from '../../feed/components/VoiceComposer';
 import {searchFeed, TIME_RANGE_LABELS, TIME_RANGE_PRESETS, type TimeRange} from '../../feed/search';
 import {ThreadView} from '../../feed/components/ThreadView';
 import {CommentComposer} from '../../feed/components/CommentComposer';
@@ -90,6 +91,10 @@ export interface MainScreenProps {
   onUploadImage?: (base64: string) => Promise<import('../../nostr/imeta').ImageMeta>;
   onCreateChannel: (meta: ChannelMetadata) => void;
   onPostToChannel: (channelId: string, content: string) => void;
+  /** Whether the organizer allows NIP-A0 voice messages (gates the mic button). */
+  allowVoice?: boolean;
+  /** Publish a recorded voice message. */
+  onPostVoice?: (voice: import('../../feed/voice').VoiceMessage) => Promise<void> | void;
   /** Channel ids the user subscribes to (NIP-51). */
   subscribedChannelIds?: string[];
   onSubscribeChannel?: (channelId: string) => void;
@@ -185,6 +190,8 @@ export function MainScreen({
   onCreatePoll,
   onCreateChannel,
   onPostToChannel,
+  allowVoice,
+  onPostVoice,
   subscribedChannelIds,
   onSubscribeChannel,
   onUnsubscribeChannel,
@@ -271,6 +278,7 @@ export function MainScreen({
     ? customRange
     : searchTimeLabel ? (TIME_RANGE_PRESETS[searchTimeLabel]?.() ?? null) : null;
   const [composerOpen, setComposerOpen] = useState(false);
+  const [voiceOpen, setVoiceOpen] = useState(false);
   const [resumeDraft, setResumeDraft] = useState<Draft | undefined>(undefined);
   const [draftsOpen, setDraftsOpen] = useState(false);
   const [draftList, setDraftList] = useState<Draft[]>([]);
@@ -365,6 +373,14 @@ export function MainScreen({
         {draftStore && (
           <Pressable style={styles.draftsBtn} onPress={() => { void openDrafts(); }}>
             <Text style={styles.draftsBtnText}>Drafts</Text>
+          </Pressable>
+        )}
+        {allowVoice && onPostVoice && (
+          <Pressable
+            style={styles.searchBtn}
+            accessibilityLabel="record voice message"
+            onPress={() => setVoiceOpen(true)}>
+            <Text style={styles.searchBtnText}>🎙️</Text>
           </Pressable>
         )}
         <Pressable style={styles.searchBtn} onPress={() => setSearchActive(true)}>
@@ -507,6 +523,15 @@ export function MainScreen({
         initialDraft={resumeDraft}
         tagPolicy={tagPolicy}
       />
+
+      {/* ── Voice message recorder (organizer-gated) ── */}
+      {allowVoice && onPostVoice && (
+        <VoiceComposer
+          visible={voiceOpen}
+          onClose={() => setVoiceOpen(false)}
+          onSend={onPostVoice}
+        />
+      )}
 
       {/* ── Drafts list modal ── */}
       <Modal visible={draftsOpen} animationType="slide" transparent onRequestClose={() => setDraftsOpen(false)}>
