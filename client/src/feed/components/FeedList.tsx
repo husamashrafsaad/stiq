@@ -1,7 +1,7 @@
 /**
  * FeedList — the main community feed (PLAN.md §2 / Step 12). Renders feed items as cards.
  */
-import React, {forwardRef} from 'react';
+import React, {forwardRef, useCallback} from 'react';
 import {FlatList, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import type {FeedItem} from '../feed';
 import type {VoteDirection} from '../voting';
@@ -10,7 +10,6 @@ import {PostCard} from './PostCard';
 
 export interface FeedListProps {
   items: FeedItem[];
-  /** Optimistic delivery status by event id (sending/failed indicator). */
   sendStatus?: ReadonlyMap<string, SendStatus>;
   onVote?: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   onItemPress?: (item: FeedItem) => void;
@@ -18,60 +17,74 @@ export interface FeedListProps {
   onCancel?: (eventId: string) => void;
   onAuthorPress?: (authorPubkey: string) => void;
   onScroll?: (e: NativeSyntheticEvent<NativeScrollEvent>) => void;
-  /** Cast/replace a vote on a poll post (NIP-88). */
   onVotePoll?: (pollId: string, optionIds: string[]) => void;
-  /** Resolve a quoted post for an inline embed card (NIP-18/27). */
   onLookupEvent?: (id: string) => import('../../ui/NostrLinkPreview').NostrEventSummary | null;
-  /** Open a quoted post when its embed is tapped. */
   onOpenNostrPost?: (id: string) => void;
-  /** Whether the viewer is a moderator (gates the per-post Hide / Hide-user menu actions). */
   isModerator?: boolean;
-  /** Moderator action on a feed post. */
   onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
-  /** Scrolls with the feed at the top (compose bar + filters). */
   header?: React.ReactElement | null;
+  footer?: React.ReactElement | null;
 }
 
 export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function FeedList(
-  {items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, header},
+  {items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, header, footer},
   ref,
 ): React.JSX.Element {
+  const renderItem = useCallback(({item, index}: {item: FeedItem; index: number}) => (
+    <PostCard
+      item={item}
+      feedIndex={index}
+      status={sendStatus?.get(item.id)}
+      onVote={onVote ? dir => onVote(item.id, item.authorPubkey, dir) : undefined}
+      onPress={onItemPress ? () => onItemPress(item) : undefined}
+      onRetry={onRetry ? () => onRetry(item.id) : undefined}
+      onCancel={onCancel ? () => onCancel(item.id) : undefined}
+      onAuthorPress={onAuthorPress ? () => onAuthorPress(item.authorPubkey) : undefined}
+      onVotePoll={onVotePoll ? optionIds => onVotePoll(item.id, optionIds) : undefined}
+      onLookupEvent={onLookupEvent}
+      onOpenNostrPost={onOpenNostrPost}
+      moderator={
+        isModerator
+          ? {
+              onHide: () => onModeratePost?.(item.id, item.authorPubkey, 'hide'),
+              onHideUser: () => onModeratePost?.(item.id, item.authorPubkey, 'hideUser'),
+            }
+          : undefined
+      }
+    />
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  ), [items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost]);
+
   return (
     <FlatList
       ref={ref}
       data={items}
       keyExtractor={item => item.id}
       onScroll={onScroll}
-      scrollEventThrottle={16}
+      scrollEventThrottle={100}
+      removeClippedSubviews
+      maxToRenderPerBatch={4}
+      updateCellsBatchingPeriod={60}
+      windowSize={11}
+      initialNumToRender={8}
       ListHeaderComponent={header ?? null}
+      ListFooterComponent={footer ?? null}
       ListEmptyComponent={
         <View style={styles.empty}>
           <Text style={styles.emptyText}>No posts yet.</Text>
         </View>
       }
-      renderItem={({item, index}) => (
-        <PostCard
-          item={item}
-          feedIndex={index}
-          status={sendStatus?.get(item.id)}
-          onVote={onVote ? dir => onVote(item.id, item.authorPubkey, dir) : undefined}
-          onPress={onItemPress ? () => onItemPress(item) : undefined}
-          onRetry={onRetry ? () => onRetry(item.id) : undefined}
-          onCancel={onCancel ? () => onCancel(item.id) : undefined}
-          onAuthorPress={onAuthorPress ? () => onAuthorPress(item.authorPubkey) : undefined}
-          onVotePoll={onVotePoll ? optionIds => onVotePoll(item.id, optionIds) : undefined}
-          onLookupEvent={onLookupEvent}
-          onOpenNostrPost={onOpenNostrPost}
-          moderator={
-            isModerator
-              ? {
-                  onHide: () => onModeratePost?.(item.id, item.authorPubkey, 'hide'),
-                  onHideUser: () => onModeratePost?.(item.id, item.authorPubkey, 'hideUser'),
-                }
-              : undefined
-          }
-        />
-      )}
+      renderItem={renderItem}
+      // Centring the just-read post on Back can target an index not yet measured (no
+      // getItemLayout — variable heights). Degrade gracefully: jump to an estimated offset, then
+      // settle exactly on the next frame once that region has rendered.
+      onScrollToIndexFailed={info => {
+        const list = typeof ref === 'function' ? null : ref?.current;
+        list?.scrollToOffset({offset: info.averageItemLength * info.index, animated: false});
+        setTimeout(() => {
+          list?.scrollToIndex({index: info.index, viewPosition: 0.5, animated: false});
+        }, 50);
+      }}
     />
   );
 });

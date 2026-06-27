@@ -25,7 +25,14 @@ export const MAX_DISPLAY_NAME = 40;
 // A rumor/post body may begin with a control-delimited header: SOH 'n' <name> SOH. The U+0001
 // (SOH) control char never appears in normal typed text, so this won't collide with real content.
 const SOH = String.fromCharCode(1);
-const HEADER_RE = new RegExp(`^${SOH}n([^${SOH}\\n]{0,${MAX_DISPLAY_NAME}})${SOH}`);
+/** Max length of the gradient wire payload, to keep the header small and unbreakable. */
+const MAX_GRADIENT_WIRE = 64;
+
+// Two leading control-delimited headers may precede a body, in either order:
+//   SOH 'n' <name> SOH      — the author's display name
+//   SOH 'g' <wire> SOH      — the author's gradient identity (opaque compact form)
+const NAME_RE = new RegExp(`^${SOH}n([^${SOH}\\n]{0,${MAX_DISPLAY_NAME}})${SOH}`);
+const GRAD_RE = new RegExp(`^${SOH}g([^${SOH}\\n]{0,${MAX_GRADIENT_WIRE}})${SOH}`);
 
 /** Strip control characters and clamp length so a name can't break the header framing. */
 export function sanitizeName(name: string): string {
@@ -36,17 +43,68 @@ export function sanitizeName(name: string): string {
   return out.trim().slice(0, MAX_DISPLAY_NAME);
 }
 
+/** Strip control chars / newlines and clamp, so a gradient wire can't break the header framing. */
+function sanitizeWire(wire: string): string {
+  let out = '';
+  for (const ch of wire) {
+    if (ch.charCodeAt(0) >= 32) out += ch;
+  }
+  return out.slice(0, MAX_GRADIENT_WIRE);
+}
+
+/** Consume any leading identity headers (name and/or gradient, any order) off `body`. */
+function parseHeaders(body: string): {name?: string; gradient?: string; text: string} {
+  let rest = body;
+  let name: string | undefined;
+  let gradient: string | undefined;
+  for (;;) {
+    const nm = NAME_RE.exec(rest);
+    if (nm) {
+      name = sanitizeName(nm[1] ?? '');
+      rest = rest.slice(nm[0].length);
+      continue;
+    }
+    const gm = GRAD_RE.exec(rest);
+    if (gm) {
+      gradient = gm[1] ?? '';
+      rest = rest.slice(gm[0].length);
+      continue;
+    }
+    break;
+  }
+  return {name, gradient, text: rest};
+}
+
 /** Prefix an outgoing body with the sender's display-name header (no-op if name is empty). */
 export function encodeNameHeader(text: string, myName: string): string {
   const clean = sanitizeName(myName);
   return clean ? `${SOH}n${clean}${SOH}${text}` : text;
 }
 
-/** Split a received body into the author's claimed name (if any) and the visible text. */
+/**
+ * Prefix an outgoing body with the sender's identity headers — display name and/or gradient wire.
+ * Either may be empty. Headers are control-framed so the relay never interprets them and readers
+ * strip them before display.
+ */
+export function encodeIdentityHeader(text: string, myName: string, gradientWire: string): string {
+  let out = text;
+  const wire = sanitizeWire(gradientWire);
+  if (wire) out = `${SOH}g${wire}${SOH}${out}`;
+  const name = sanitizeName(myName);
+  if (name) out = `${SOH}n${name}${SOH}${out}`;
+  return out;
+}
+
+/** The author's claimed gradient wire (if any), from any plaintext authored body. */
+export function decodeGradientHeader(body: string): string | undefined {
+  return parseHeaders(body).gradient || undefined;
+}
+
+/** Split a received body into the author's claimed name (if any) and the visible text. Strips the
+ *  gradient header too, so neither identity header ever leaks into displayed text or search. */
 export function decodeNameHeader(body: string): {name?: string; text: string} {
-  const m = HEADER_RE.exec(body);
-  if (!m) return {text: body};
-  return {name: sanitizeName(m[1] ?? ''), text: body.slice(m[0].length)};
+  const {name, text} = parseHeaders(body);
+  return name !== undefined ? {name, text} : {text};
 }
 
 /** One pubkey's current claim: the name and the earliest timestamp we've seen them use it. */

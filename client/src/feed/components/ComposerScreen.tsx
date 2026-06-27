@@ -301,13 +301,18 @@ export function ComposerScreen({
                 <Text style={[s.headerSave, !canPublish && s.headerPublishDisabled]}>Save draft</Text>
               </Pressable>
             )}
-            <Pressable onPress={handlePublish} disabled={!canPublish} hitSlop={8}>
-              <Text style={[s.headerPublish, !canPublish && s.headerPublishDisabled]}>Publish</Text>
+            <Pressable
+              style={[s.publishBtn, !canPublish && s.publishBtnDisabled]}
+              onPress={handlePublish}
+              disabled={!canPublish}
+              hitSlop={8}>
+              <Text style={s.headerPublish}>Publish</Text>
             </Pressable>
           </View>
         </View>
 
         <ScrollView style={s.body} keyboardShouldPersistTaps="handled">
+          <View style={s.editorCard}>
           {/* Optional title */}
           <TextInput
             style={s.titleInput}
@@ -429,6 +434,7 @@ export function ComposerScreen({
             textAlignVertical="top"
           />
           )}
+          </View>
 
           {/* Tags */}
           <View style={s.tagSection}>
@@ -565,8 +571,15 @@ const s = StyleSheet.create({
   headerTitle: {fontSize: typeScale.body, fontWeight: weight.semibold, color: colors.textPrimary},
   headerActions: {flexDirection: 'row', alignItems: 'center', gap: space.lg},
   headerSave: {fontSize: typeScale.body, fontWeight: weight.semibold, color: colors.textSecondary},
-  headerPublish: {fontSize: typeScale.body, fontWeight: weight.bold, color: colors.accent},
+  headerPublish: {fontSize: typeScale.label, fontWeight: weight.bold, color: colors.onAccent},
   headerPublishDisabled: {opacity: 0.35},
+  publishBtn: {
+    backgroundColor: colors.accent,
+    borderRadius: radius.pill,
+    paddingHorizontal: space.lg,
+    paddingVertical: 7,
+  },
+  publishBtnDisabled: {opacity: 0.4},
   labelSection: {marginBottom: space.sm},
   labelHint: {fontSize: typeScale.caption, color: colors.textMuted, marginBottom: space.xs, letterSpacing: 0.3},
   labelRow: {flexDirection: 'row', flexWrap: 'wrap', gap: space.xs},
@@ -578,7 +591,17 @@ const s = StyleSheet.create({
   },
   labelChipText: {fontSize: typeScale.micro + 1, fontWeight: weight.bold, letterSpacing: 0.5},
   labelInsightHint: {fontSize: typeScale.micro + 1, color: colors.textMuted, marginTop: space.xs, fontStyle: 'italic'},
-  body: {flex: 1, paddingHorizontal: space.lg},
+  body: {flex: 1, paddingHorizontal: space.md},
+  editorCard: {
+    marginTop: space.md,
+    paddingHorizontal: space.lg,
+    paddingTop: space.xs,
+    paddingBottom: space.md,
+    backgroundColor: colors.surface,
+    borderRadius: radius.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
   titleInput: {
     fontSize: typeScale.heading,
     fontWeight: weight.bold,
@@ -595,10 +618,17 @@ const s = StyleSheet.create({
     lineHeight: 24,
     paddingVertical: space.sm,
   },
-  insertRow: {flexDirection: 'row', alignItems: 'center', gap: space.md, marginTop: space.sm},
-  linkInsertBtn: {paddingVertical: space.xs},
+  insertRow: {flexDirection: 'row', alignItems: 'center', gap: space.xs, marginTop: space.sm},
+  linkInsertBtn: {
+    paddingHorizontal: space.sm,
+    paddingVertical: 5,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
   linkInsertText: {color: colors.link, fontSize: typeScale.caption, fontWeight: weight.semibold},
-  linkInsertActive: {color: colors.accent, textDecorationLine: 'underline'},
+  linkInsertActive: {color: colors.accent},
   pollBox: {
     marginTop: space.sm,
     padding: space.md,

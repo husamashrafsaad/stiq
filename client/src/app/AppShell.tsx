@@ -50,7 +50,12 @@ export interface AppShellProps {
     community: import('../onboarding/community').Community,
     inviteCode: string,
   ) => Promise<import('../onboarding/exchange').ExchangeResult>;
-  onEnroll?: (session: Session, pin: string, duressPin: string) => Promise<void>;
+  onEnroll?: (
+    session: Session,
+    pin: string,
+    duressPin: string,
+    gradient?: import('../media/gradient').GradientSpec,
+  ) => Promise<void>;
   /** Whether PIN lock screen is enabled (false → skip straight to feed). */
   pinEnabled?: boolean;
   /** Toggle PIN lock screen on/off. */
@@ -77,8 +82,6 @@ export interface AppShellProps {
   onGetThread: (postId: string) => CommentNode[];
   onGetChannelMessages: (channelId: string) => Event[];
   onComment?: (content: string, rootId: string, rootPubkey: string, rootKind: number, parentId: string, parentPubkey: string, parentKind: number) => void;
-  onModerateComment?: (commentId: string, commentAuthorPubkey: string) => void;
-  onBlockCommenter?: (pubkey: string) => void;
   onSetPinnedComment?: (postId: string, postAuthorPubkey: string, postKind: number, content: string) => void;
   onGetProfile?: (pubkey: string) => import('../profile/profile').Profile;
   /** Look up a single event by ID for Nostr link preview cards. */
@@ -91,6 +94,7 @@ export interface AppShellProps {
   onGetGuide?: () => {title: string; content: string} | null;
   onGetModLog?: () => import('../moderation/modlog').ModLogEntry[];
   onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
+  onChannelOwnerHide?: (targetId: string, authorPubkey?: string) => void;
   onModerationRestore?: (
     targetId: string,
     targetType: import('../moderation/modlog').ModTargetType,
@@ -100,6 +104,8 @@ export interface AppShellProps {
   draftStore?: DraftStoreApi;
   /** Save the viewer's (relay-blind) display name. */
   onSetDisplayName?: (name: string) => void;
+  /** Set or change the viewer's identity gradient. */
+  onSetGradient?: (spec: import('../media/gradient').GradientSpec) => void;
   /** Load the list of enrolled communities for the Settings switcher. */
   onLoadCommunities?: () => Promise<{list: import('../communities/communityStore').EnrolledCommunity[]; activeId: string | null}>;
   /** Switch the active community (updates the relay the app connects to). */
@@ -184,17 +190,17 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetThread={props.onGetThread}
           onGetChannelMessages={props.onGetChannelMessages}
           onComment={props.onComment}
-          onModerateComment={props.onModerateComment}
-          onBlockCommenter={props.onBlockCommenter}
           onSetPinnedComment={props.onSetPinnedComment}
           onGetProfile={props.onGetProfile}
           onGetPinnedHistory={props.onGetPinnedHistory}
           onGetGuide={props.onGetGuide}
           onGetModLog={props.onGetModLog}
           onModeratePost={props.onModeratePost}
+          onChannelOwnerHide={props.onChannelOwnerHide}
           onModerationRestore={props.onModerationRestore}
           draftStore={props.draftStore}
           onSetDisplayName={props.onSetDisplayName}
+          onSetGradient={props.onSetGradient}
           pinEnabled={props.pinEnabled}
           onSetPinEnabled={props.onSetPinEnabled}
           onVerifyPin={props.onVerifyPin}

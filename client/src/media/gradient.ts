@@ -1,0 +1,257 @@
+/* eslint-disable no-bitwise -- gradient seed derivation uses bit manipulation */
+/**
+ * Gradient identity (Tier 0) — pure, deterministic, zero-network helpers.
+ *
+ * A gradient identity is a tiny free-form spec: `{type, angle, stops}`. It is the ONE place colour
+ * lives in the Stiq UI — people and channels wear a gradient; every other surface stays neutral.
+ *
+ * Bare React Native has no gradient primitive and this app ships no SVG/native module (the same
+ * Tier-0 stance as BlurhashView / GenerativeBanner). So a gradient is *sampled* into a grid of
+ * solid colours that `GradientAvatar` paints as plain Views — no canvas, nothing fetched.
+ *
+ * The math (FNV-1a seed → HSL stops, linear/radial sampling) is ported verbatim from the design
+ * mockup so a seeded gradient renders identically to the reference design.
+ */
+
+/** Gradient kinds we render. */
+export type GradientType = 'linear' | 'radial';
+
+/** A gradient identity: 2–3 hex stops, a kind, and (for linear) an angle in degrees. */
+export interface GradientSpec {
+  type: GradientType;
+  /** CSS-style angle in degrees (0 = up, clockwise). Linear only; ignored for radial. */
+  angle: number;
+  /** Lower-case `#rrggbb` colour stops, evenly spaced. Length 2–3. */
+  stops: string[];
+}
+
+/** Max stops a gradient may carry (keeps the header tiny and the picker simple). */
+export const MAX_GRADIENT_STOPS = 3;
+
+// ── Colour helpers ────────────────────────────────────────────────────────────
+
+/** HSL → `#rrggbb`. h in [0,360), s/l in [0,100]. (Matches the mockup's hslToHex.) */
+export function hslToHex(h: number, s: number, l: number): string {
+  const sn = s / 100;
+  const ln = l / 100;
+  const k = (n: number): number => (n + h / 30) % 12;
+  const a = sn * Math.min(ln, 1 - ln);
+  const f = (n: number): number => ln - a * Math.max(-1, Math.min(k(n) - 3, 9 - k(n), 1));
+  const toHex = (x: number): string =>
+    Math.round(255 * x)
+      .toString(16)
+      .padStart(2, '0');
+  return `#${toHex(f(0))}${toHex(f(8))}${toHex(f(4))}`;
+}
+
+/** Parse `#rgb`/`#rrggbb` → [r,g,b] (0–255). Falls back to mid-grey on garbage. */
+function parseHex(hex: string): [number, number, number] {
+  let h = (hex || '').trim().replace(/^#/, '');
+  if (h.length === 3) h = h[0]! + h[0]! + h[1]! + h[1]! + h[2]! + h[2]!;
+  if (h.length !== 6 || /[^0-9a-fA-F]/.test(h)) return [128, 128, 128];
+  return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+}
+
+function toHex2(v: number): string {
+  return Math.max(0, Math.min(255, Math.round(v)))
+    .toString(16)
+    .padStart(2, '0');
+}
+
+/** Normalise any accepted colour to lower-case `#rrggbb`. */
+export function normalizeHex(hex: string): string {
+  const [r, g, b] = parseHex(hex);
+  return `#${toHex2(r)}${toHex2(g)}${toHex2(b)}`;
+}
+
+/** True when `hex` is a complete, valid `#rgb`/`#rrggbb` (used to gate live hex-input edits). */
+export function isCompleteHex(hex: string): boolean {
+  const h = (hex || '').trim().replace(/^#/, '');
+  return (h.length === 3 || h.length === 6) && !/[^0-9a-fA-F]/.test(h);
+}
+
+export interface HSV { h: number; s: number; v: number } // h 0–360, s/v 0–1
+
+/** `#rrggbb` → HSV. The colour picker works in HSV (the standard saturation/value square space). */
+export function hexToHsv(hex: string): HSV {
+  const [r255, g255, b255] = parseHex(hex);
+  const r = r255 / 255, g = g255 / 255, b = b255 / 255;
+  const max = Math.max(r, g, b), min = Math.min(r, g, b);
+  const d = max - min;
+  let h = 0;
+  if (d !== 0) {
+    if (max === r) h = ((g - b) / d) % 6;
+    else if (max === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    h *= 60;
+    if (h < 0) h += 360;
+  }
+  const s = max === 0 ? 0 : d / max;
+  return {h, s, v: max};
+}
+
+/** HSV (h 0–360, s/v 0–1) → `#rrggbb`. */
+export function hsvToHex(h: number, s: number, v: number): string {
+  const c = v * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = v - c;
+  let r = 0, g = 0, b = 0;
+  if (h < 60) { r = c; g = x; }
+  else if (h < 120) { r = x; g = c; }
+  else if (h < 180) { g = c; b = x; }
+  else if (h < 240) { g = x; b = c; }
+  else if (h < 300) { r = x; b = c; }
+  else { r = c; b = x; }
+  return `#${toHex2((r + m) * 255)}${toHex2((g + m) * 255)}${toHex2((b + m) * 255)}`;
+}
+
+/** Linear RGB interpolation between two hex colours, t in [0,1]. */
+function lerpHex(a: string, b: string, t: number): string {
+  const [ar, ag, ab] = parseHex(a);
+  const [br, bg, bb] = parseHex(b);
+  return `#${toHex2(ar + (br - ar) * t)}${toHex2(ag + (bg - ag) * t)}${toHex2(ab + (bb - ab) * t)}`;
+}
+
+/** Colour at position p in [0,1] across the (evenly-spaced) stop list. */
+function colorAt(stops: string[], p: number): string {
+  if (stops.length === 0) return '#888888';
+  if (stops.length === 1) return normalizeHex(stops[0]!);
+  const clamped = Math.max(0, Math.min(1, p));
+  const seg = clamped * (stops.length - 1);
+  const i = Math.min(stops.length - 2, Math.floor(seg));
+  return lerpHex(stops[i]!, stops[i + 1]!, seg - i);
+}
+
+// ── Generators ────────────────────────────────────────────────────────────────
+
+/** The calm slate used when a spec is missing/empty. */
+const FALLBACK: GradientSpec = {type: 'linear', angle: 135, stops: ['#3a4150', '#222834']};
+
+/**
+ * Deterministic gradient from a seed (pubkey/handle) — stable per identity, so every device
+ * derives the same gradient with no stored spec. (FNV-1a, ported from the mockup.)
+ */
+export function gradientFromSeed(seed: string): GradientSpec {
+  let h = 2166136261;
+  const s = String(seed || 'anon');
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const u = h >>> 0;
+  const h0 = u % 360;
+  const h1 = (h0 + 36 + ((u >> 9) % 92)) % 360;
+  return {
+    type: ((u >> 17) & 3) === 0 ? 'radial' : 'linear',
+    angle: ((u >> 19) % 8) * 45,
+    stops: [hslToHex(h0, 70, 60), hslToHex(h1, 73, 62)],
+  };
+}
+
+/** A fresh, tasteful, free-colour gradient — used by the maker's shuffle button. */
+export function randomGradient(rand: () => number = Math.random): GradientSpec {
+  const h0 = Math.floor(rand() * 360);
+  const dir = rand() < 0.5 ? 1 : -1;
+  const delta = 28 + Math.floor(rand() * 104); // 28–132°
+  const h1 = (h0 + dir * delta + 360) % 360;
+  const sat = (): number => 60 + Math.floor(rand() * 26); // 60–86%
+  const lig = (): number => 54 + Math.floor(rand() * 14); // 54–68%
+  const stops = [hslToHex(h0, sat(), lig()), hslToHex(h1, sat(), lig())];
+  if (rand() < 0.34) {
+    const hm = (h0 + dir * delta * 0.5 + 360) % 360;
+    stops.splice(1, 0, hslToHex(hm, sat(), lig()));
+  }
+  return {
+    type: rand() < 0.7 ? 'linear' : 'radial',
+    angle: Math.floor(rand() * 24) * 15,
+    stops,
+  };
+}
+
+// ── Sampling → grid (the RN render path) ────────────────────────────────────────
+
+/** Position [0,1] of a normalised point (x,y in [0,1], y down) along the gradient. */
+function samplePosition(spec: GradientSpec, x: number, y: number): number {
+  if (spec.type === 'radial') {
+    // CSS `radial-gradient(circle at 30% 28%, …)` — distance from the off-centre focus,
+    // normalised by the distance to the farthest corner.
+    const cx = 0.3;
+    const cy = 0.28;
+    const dx = x - cx;
+    const dy = y - cy;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    const maxDist = Math.max(
+      Math.hypot(cx, cy),
+      Math.hypot(1 - cx, cy),
+      Math.hypot(cx, 1 - cy),
+      Math.hypot(1 - cx, 1 - cy),
+    );
+    return maxDist === 0 ? 0 : dist / maxDist;
+  }
+  // Linear: project onto the axis for the CSS angle (0° = up, clockwise).
+  const rad = ((spec.angle ?? 135) * Math.PI) / 180;
+  const dirX = Math.sin(rad);
+  const dirY = -Math.cos(rad);
+  // Project the centred point; halve the extent so corners map to ~[0,1].
+  return 0.5 + ((x - 0.5) * dirX + (y - 0.5) * dirY);
+}
+
+/**
+ * Sample a gradient into an n×n grid of `#rrggbb` colours (row-major), so it can be painted as a
+ * grid of solid Views. n≈6 reads as smooth at avatar sizes; bump it for large previews.
+ */
+export function gradientGrid(spec: GradientSpec | null | undefined, n = 6): string[] {
+  const g = spec && Array.isArray(spec.stops) && spec.stops.length > 0 ? spec : FALLBACK;
+  const out: string[] = new Array(n * n);
+  for (let row = 0; row < n; row++) {
+    for (let col = 0; col < n; col++) {
+      const x = (col + 0.5) / n;
+      const y = (row + 0.5) / n;
+      out[row * n + col] = colorAt(g.stops, samplePosition(g, x, y));
+    }
+  }
+  return out;
+}
+
+// ── Serialisation (rides inside authored content, like the name header) ─────────
+
+/**
+ * Compact wire form: `<L|R><angle>:<hex>,<hex>[,<hex>]` (hex without '#').
+ * e.g. `L135:7ec8ff,8a5bd0` or `R:ff8a80,c25b9e`. Kept short + control-char-free so it can sit in
+ * the SOH-framed identity header. Returns '' for an empty/invalid spec.
+ */
+export function encodeGradient(spec: GradientSpec | null | undefined): string {
+  if (!spec || !Array.isArray(spec.stops) || spec.stops.length < 2) return '';
+  const stops = spec.stops
+    .slice(0, MAX_GRADIENT_STOPS)
+    .map(s => normalizeHex(s).slice(1))
+    .join(',');
+  const head = spec.type === 'radial' ? 'R' : `L${Math.round(spec.angle ?? 135) % 360}`;
+  return `${head}:${stops}`;
+}
+
+/** Parse the wire form back to a spec, or undefined if malformed. */
+export function decodeGradient(wire: string): GradientSpec | undefined {
+  if (!wire) return undefined;
+  const m = /^([LR])(\d{0,3}):([0-9a-fA-F,]+)$/.exec(wire.trim());
+  if (!m) return undefined;
+  const stops = m[3]!
+    .split(',')
+    .filter(Boolean)
+    .map(h => normalizeHex(h));
+  if (stops.length < 2 || stops.length > MAX_GRADIENT_STOPS) return undefined;
+  return {
+    type: m[1] === 'R' ? 'radial' : 'linear',
+    angle: m[1] === 'R' ? 135 : (parseInt(m[2] || '135', 10) || 135) % 360,
+    stops,
+  };
+}
+
+/** Structural sanity check for a spec coming from anywhere untrusted. */
+export function isValidGradient(spec: unknown): spec is GradientSpec {
+  if (!spec || typeof spec !== 'object') return false;
+  const g = spec as Partial<GradientSpec>;
+  if (g.type !== 'linear' && g.type !== 'radial') return false;
+  if (!Array.isArray(g.stops) || g.stops.length < 2 || g.stops.length > MAX_GRADIENT_STOPS) return false;
+  return g.stops.every(s => typeof s === 'string' && /^#?[0-9a-fA-F]{3,6}$/.test(s));
+}

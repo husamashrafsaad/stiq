@@ -24,6 +24,8 @@ export interface Profile {
   name?: string;
   about?: string;
   picture?: string;
+  /** Crafted identity gradient (relay-blind, set-once). Undefined → derive from pubkey seed. */
+  gradient?: import('../media/gradient').GradientSpec;
   channels: ChannelSummary[];
   /** Posts + articles by this author (channels shown first in UI per the plan). */
   posts: FeedItem[];

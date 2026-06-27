@@ -1,21 +1,35 @@
 /**
- * Owner-scoped comment moderation.
+ * Mute-list + channel-owner moderation helpers.
  *
- * A content owner moderates comments on THEIR OWN posts/channel (not globally):
- *   1. "Move to mod log" — the owner publishes a NIP-56 kind-1984 report targeting a comment;
- *      that comment is hidden from the thread for everyone honouring it.
- *   2. "Block user" — the owner maintains a NIP-51 kind-10000 mute list; any comment under the
- *      owner's content authored by a muted pubkey is hidden automatically.
+ * Two distinct authorities use these:
+ *   1. Community moderators (organizer's signed roster) maintain a NIP-51 mute list; muted authors
+ *      are hidden community-wide by the moderation filter.
+ *   2. A CHANNEL owner is sovereign over their own channel: they may hide posts/comments within it
+ *      (a kind-1984 report), honoured only inside that channel. A channel's id is the coordinate
+ *      `30311:<owner>:<d>`, so the owner authorised to moderate is parseable from the channel id.
  *
- * All of this is owner-scoped: only reports/mutes published by the *root content's owner* apply
- * to that content's thread. Purely client-enforced over standard relay-stored events.
+ * Note: ordinary post authors have NO moderation authority over comments on their public-feed
+ * posts — only the organizer's roster can hide public-feed content.
  */
-import type {Event} from '../nostr/events';
 import {Kind} from '../nostr/events';
 import type {EventStore} from '../nostr/store';
 import type {UnsignedEvent} from '../keys/keystore';
 
-/** Build/replace the owner's NIP-51 mute list (kind 10000) from a set of blocked pubkeys. */
+/** Event ids reported (kind-1984) by `ownerPubkey` — used for channel-owner content moderation. */
+export function ownerReportedIds(store: EventStore, ownerPubkey: string): Set<string> {
+  const out = new Set<string>();
+  for (const r of store.query({kinds: [Kind.Report], authors: [ownerPubkey]})) {
+    for (const t of r.tags) if (t[0] === 'e' && t[1]) out.add(t[1]);
+  }
+  return out;
+}
+
+/** The owner pubkey embedded in a channel coordinate `30311:<owner>:<d>` (empty if malformed). */
+export function channelOwnerOf(channelId: string): string {
+  return channelId.split(':')[1] ?? '';
+}
+
+/** Build/replace a NIP-51 mute list (kind 10000) from a set of blocked pubkeys. */
 export function buildMuteList(pubkeys: readonly string[]): UnsignedEvent {
   const seen = new Set<string>();
   const tags: string[][] = [];
@@ -38,32 +52,4 @@ export function blockedPubkeys(store: EventStore, ownerPubkey: string): Set<stri
     for (const t of latest.tags) if (t[0] === 'p' && t[1]) out.add(t[1]);
   }
   return out;
-}
-
-/** Comment ids reported (kind-1984) by `ownerPubkey` — i.e. moved to the mod log. */
-export function ownerReportedIds(store: EventStore, ownerPubkey: string): Set<string> {
-  const out = new Set<string>();
-  for (const r of store.query({kinds: [Kind.Report], authors: [ownerPubkey]})) {
-    for (const t of r.tags) if (t[0] === 'e' && t[1]) out.add(t[1]);
-  }
-  return out;
-}
-
-export interface OwnerModeration {
-  reported: Set<string>;
-  blocked: Set<string>;
-}
-
-/** Load the owner-moderation context for a thread whose root content is owned by `ownerPubkey`. */
-export function ownerModerationFor(store: EventStore, ownerPubkey: string | undefined): OwnerModeration {
-  if (!ownerPubkey) return {reported: new Set(), blocked: new Set()};
-  return {
-    reported: ownerReportedIds(store, ownerPubkey),
-    blocked: blockedPubkeys(store, ownerPubkey),
-  };
-}
-
-/** Whether a comment is hidden by the owner (reported directly, or authored by a blocked user). */
-export function isCommentHidden(comment: Event, mod: OwnerModeration): boolean {
-  return mod.reported.has(comment.id) || mod.blocked.has(comment.pubkey);
 }

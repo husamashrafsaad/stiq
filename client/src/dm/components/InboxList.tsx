@@ -6,9 +6,11 @@ import React, {useState} from 'react';
 import {FlatList, Modal, Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
 import type {Conversation} from '../conversations';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
+import {GradientAvatar} from '../../ui/GradientAvatar';
+import type {GradientSpec} from '../../media/gradient';
 
 function shortNpub(npub: string): string {
-  return npub.length > 24 ? `${npub.slice(0, 20)}…` : npub;
+  return npub.length > 24 ? `${npub.slice(0, 12)}…${npub.slice(-4)}` : npub;
 }
 
 export interface InboxListProps {
@@ -16,9 +18,13 @@ export interface InboxListProps {
   onOpen: (peer: string) => void;
   /** Called with the hex pubkey to start a new conversation. Absent = button hidden. */
   onNewConversation?: (peerPubkey: string) => void;
+  /** Resolve a peer's display name (shown above their npub when known). */
+  getPeerName?: (peerPubkey: string) => string | undefined;
+  /** Resolve a peer's identity gradient (else derived from their npub). */
+  getPeerGradient?: (peerPubkey: string) => GradientSpec | undefined;
 }
 
-export function InboxList({conversations, onOpen, onNewConversation}: InboxListProps): React.JSX.Element {
+export function InboxList({conversations, onOpen, onNewConversation, getPeerName, getPeerGradient}: InboxListProps): React.JSX.Element {
   const [newPeerModal, setNewPeerModal] = useState(false);
   const [npubDraft, setNpubDraft] = useState('');
 
@@ -50,12 +56,28 @@ export function InboxList({conversations, onOpen, onNewConversation}: InboxListP
         <FlatList
           data={conversations}
           keyExtractor={c => c.peer}
-          renderItem={({item}) => (
-            <Pressable style={s.row} onPress={() => onOpen(item.peer)}>
-              <Text style={s.peer}>{shortNpub(item.peerNpub)}</Text>
-              <Text style={s.preview} numberOfLines={1}>{item.preview}</Text>
-            </Pressable>
-          )}
+          removeClippedSubviews
+          maxToRenderPerBatch={10}
+          windowSize={5}
+          renderItem={({item}) => {
+            const name = getPeerName?.(item.peer)?.trim();
+            return (
+              <Pressable style={s.row} onPress={() => onOpen(item.peer)}>
+                <GradientAvatar gradient={getPeerGradient?.(item.peer)} seed={item.peerNpub} size={42} />
+                <View style={s.rowText}>
+                  {name ? (
+                    <>
+                      <Text style={s.peer} numberOfLines={1}>{name}</Text>
+                      <Text style={s.peerNpub} numberOfLines={1}>{shortNpub(item.peerNpub)}</Text>
+                    </>
+                  ) : (
+                    <Text style={s.peer} numberOfLines={1}>{shortNpub(item.peerNpub)}</Text>
+                  )}
+                  <Text style={s.preview} numberOfLines={1}>{item.preview}</Text>
+                </View>
+              </Pressable>
+            );
+          }}
         />
       )}
 
@@ -105,12 +127,17 @@ const s = StyleSheet.create({
   empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.xl},
   emptyText: {color: colors.textSecondary, fontSize: 14},
   row: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.md,
     paddingHorizontal: space.md,
     paddingVertical: space.md,
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
   },
+  rowText: {flex: 1, minWidth: 0},
   peer: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.semibold},
+  peerNpub: {color: colors.textMuted, fontSize: typeScale.micro, fontFamily: 'monospace'},
   preview: {color: colors.textSecondary, fontSize: typeScale.label, marginTop: 2},
 
   // Modal

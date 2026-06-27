@@ -34,6 +34,8 @@ import type {Community} from '../../onboarding/community';
 import type {ConnectionState} from '../../connection';
 import {describeConnection} from '../../connection';
 import {PinPad} from '../../ui/PinPad';
+import {GradientMaker} from '../../ui/GradientMaker';
+import {randomGradient, type GradientSpec} from '../../media/gradient';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 
 type Step =
@@ -41,12 +43,13 @@ type Step =
   | {kind: 'confirm'; community: Community; inviteCode: string}
   | {kind: 'exchanging'; community: Community; inviteCode: string}
   | {kind: 'manual'; enrollment: Enrollment; requestCode: string}
+  | {kind: 'gradient'; session: Session}
   | {kind: 'pin'; session: Session}
   | {kind: 'done'};
 
 export interface OnboardingScreenProps {
   connection?: ConnectionState;
-  onEnroll?: (session: Session, pin: string, duressPin: string) => Promise<void>;
+  onEnroll?: (session: Session, pin: string, duressPin: string, gradient?: GradientSpec) => Promise<void>;
   /**
    * Run the automated credential exchange over Tor. Provided by App (it owns the Tor manager);
    * absent on builds without Tor, in which case onboarding uses the manual exchange directly.
@@ -76,6 +79,8 @@ export function OnboardingScreen({
   // PIN step runs in two phases: choose the unlock PIN, then a different duress PIN.
   const [pinPhase, setPinPhase] = useState<'unlock' | 'duress'>('unlock');
   const [unlockPin, setUnlockPin] = useState('');
+  // Identity gradient chosen during onboarding (editable later from the profile).
+  const [gradient, setGradient] = useState<GradientSpec>(() => randomGradient());
   const [error, setError] = useState('');
   const [info, setInfo] = useState('');
   const [busy, setBusy] = useState(false);
@@ -125,7 +130,7 @@ export function OnboardingScreen({
       result = {ok: false, error: e instanceof Error ? e.message : 'exchange failed'};
     }
     if (result.ok) {
-      setStep({kind: 'pin', session: result.session});
+      setStep({kind: 'gradient', session: result.session});
       return;
     }
     // Couldn't reach the organizer automatically — fall back to the manual exchange.
@@ -177,7 +182,7 @@ export function OnboardingScreen({
         setError(result.error);
         return;
       }
-      setStep({kind: 'pin', session: result.session});
+      setStep({kind: 'gradient', session: result.session});
     } catch {
       setError('Invalid response code. Check it and try again.');
     } finally {
@@ -212,7 +217,7 @@ export function OnboardingScreen({
     setError('');
     setBusy(true);
     try {
-      await onEnroll?.(step.session, unlockPin, duress);
+      await onEnroll?.(step.session, unlockPin, duress, gradient);
       setStep({kind: 'done'});
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Enrollment failed. Try again.');
@@ -399,6 +404,20 @@ export function OnboardingScreen({
           </View>
         )}
 
+        {step.kind === 'gradient' && (
+          <View style={s.card}>
+            <Text style={s.title}>Choose your look</Text>
+            <Text style={s.body}>
+              This gradient is how the community recognizes you — no name, no face. Make it yours.
+              You can change it anytime from your profile.
+            </Text>
+            <View style={s.makerWrap}>
+              <GradientMaker value={gradient} onChange={setGradient} previewSize={128} />
+            </View>
+            <Btn label="Continue →" onPress={() => setStep({kind: 'pin', session: step.session})} busy={false} />
+          </View>
+        )}
+
         {step.kind === 'done' && (
           <View style={s.card}>
             <Text style={s.title}>You're in. 🎉</Text>
@@ -420,15 +439,17 @@ function stepIndex(step: Step): number {
     case 'exchanging':
     case 'manual':
       return 1;
-    case 'pin':
+    case 'gradient':
       return 2;
-    case 'done':
+    case 'pin':
       return 3;
+    case 'done':
+      return 4;
   }
 }
 
 function StepIndicator({current}: {current: number}): React.JSX.Element {
-  const labels = ['Join', 'Connect', 'PIN'];
+  const labels = ['Join', 'Connect', 'Identity', 'PIN'];
   return (
     <View style={s.steps}>
       {labels.map((label, i) => (
@@ -490,6 +511,7 @@ const s = StyleSheet.create({
   stepLineActive: {backgroundColor: colors.accent},
 
   card: {flex: 1},
+  makerWrap: {marginBottom: space.xl},
   centerCard: {alignItems: 'center', justifyContent: 'center', paddingTop: 48},
   title: {fontSize: typeScale.title, fontWeight: weight.bold, color: colors.textPrimary, marginBottom: space.md, textAlign: 'center'},
   body: {fontSize: 14, color: colors.textSecondary, lineHeight: 20, marginBottom: space.xl, textAlign: 'center'},

@@ -22,6 +22,8 @@ import type {Event} from 'nostr-tools/pure';
 import type {GroupMeta} from '../groups';
 import {RichText} from '../../feed/components/RichText';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
+import {GradientAvatar} from '../../ui/GradientAvatar';
+import {nip19} from 'nostr-tools';
 
 export interface GroupViewProps {
   groupId: string;
@@ -64,11 +66,13 @@ function timeLabel(unixSec: number): string {
   return sameDay ? hhmm : `${d.toLocaleDateString([], {month: 'short', day: 'numeric'})} ${hhmm}`;
 }
 
-const AVATAR_COLORS = ['#3b82f6', '#8b5cf6', '#ec4899', '#f59e0b', '#10b981', '#06b6d4', '#ef4444'];
-function pubkeyColor(pubkey: string): string {
-  let hash = 0;
-  for (let i = 0; i < pubkey.length; i++) hash = (hash * 31 + pubkey.charCodeAt(i)) | 0;
-  return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length] as string;
+/** A user's npub (gradient seed) from their hex pubkey; falls back to the hex on failure. */
+function npubFor(pubkey: string): string {
+  try {
+    return nip19.npubEncode(pubkey);
+  } catch {
+    return pubkey;
+  }
 }
 
 // ── Add-member modal ────────────────────────────────────────────────────────────────────────
@@ -228,7 +232,7 @@ function MessageItem({
   return (
     <View style={s.msg}>
       <View style={s.msgHeader}>
-        <View style={[s.avatarSm, {backgroundColor: pubkeyColor(item.pubkey)}]} />
+        <GradientAvatar seed={npubFor(item.pubkey)} size={18} style={s.avatarSm} />
         <Text style={s.msgAuthor}>{author(item.pubkey)}</Text>
         {adminSet.has(item.pubkey) && <Text style={s.adminBadgeSm}>ADMIN</Text>}
         <Text style={s.msgTime}>{timeLabel(item.created_at)}</Text>
@@ -238,7 +242,7 @@ function MessageItem({
       {replies.map(r => (
         <View key={r.id} style={s.reply}>
           <View style={s.msgHeader}>
-            <View style={[s.avatarXs, {backgroundColor: pubkeyColor(r.pubkey)}]} />
+            <GradientAvatar seed={npubFor(r.pubkey)} size={14} style={s.avatarXs} />
             <Text style={s.replyAuthor}>{author(r.pubkey)}</Text>
             <Text style={s.msgTime}>{timeLabel(r.created_at)}</Text>
           </View>
@@ -334,7 +338,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
           <Text style={s.pendingTitle}>Join requests ({pending.length})</Text>
           {pending.map(pk => (
             <View key={pk} style={s.memberRow}>
-              <View style={[s.avatar, {backgroundColor: pubkeyColor(pk)}]} />
+              <GradientAvatar seed={npubFor(pk)} size={24} style={s.avatar} />
               <Text style={s.memberId} numberOfLines={1}>{short(pk)}</Text>
               <View style={s.memberActions}>
                 <Pressable style={s.approveBtn} onPress={() => onApprove?.(pk)} accessibilityLabel={`approve-${pk}`}>
@@ -358,7 +362,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
               const isMe = pk === currentUserPubkey;
               return (
                 <View key={pk} style={s.memberRow}>
-                  <View style={[s.avatar, {backgroundColor: pubkeyColor(pk)}]} />
+                  <GradientAvatar seed={npubFor(pk)} size={24} style={s.avatar} />
                   <Text style={s.memberId} numberOfLines={1}>{isMe ? 'You' : short(pk)}</Text>
                   {isThisAdmin && <Text style={s.adminBadge}>ADMIN</Text>}
                   {isAdmin && !isMe && (

@@ -14,6 +14,7 @@ import type {FeedItem} from '../feed';
 import type {VoteDirection} from '../voting';
 import type {SendStatus} from '../../nostr/outbox';
 import {colors, radius, space, type as typeScale, weight} from '../../ui/theme';
+import {GradientAvatar} from '../../ui/GradientAvatar';
 import {RichText} from './RichText';
 import {SendProgress} from './SendProgress';
 import {LABEL_META} from '../labels';
@@ -53,7 +54,7 @@ function shortNpub(npub: string): string {
   return npub.length > 16 ? `${npub.slice(0, 12)}…${npub.slice(-4)}` : npub;
 }
 
-export function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry, onCancel, onAuthorPress, onVotePoll, onLookupEvent, onOpenNostrPost, moderator}: PostCardProps): React.JSX.Element {
+export const PostCard = React.memo(function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry, onCancel, onAuthorPress, onVotePoll, onLookupEvent, onOpenNostrPost, moderator}: PostCardProps): React.JSX.Element {
   const labelMeta = item.label ? LABEL_META[item.label] : null;
   const [menuOpen, setMenuOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -72,15 +73,18 @@ export function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry,
     <Pressable style={s.card} onPress={onPress} android_ripple={{color: '#ffffff08'}}>
       {/* Header: author + type label + send indicator + 3-dot menu */}
       <View style={s.headerRow}>
-        <Pressable onPress={onAuthorPress} hitSlop={8}>
-          {item.authorName ? (
-            <View>
-              <Text style={s.authorName}>{item.authorName}</Text>
-              <Text style={s.authorNpub}>{shortNpub(item.author)}</Text>
-            </View>
-          ) : (
-            <Text style={s.author}>{shortNpub(item.author)}</Text>
-          )}
+        <Pressable onPress={onAuthorPress} hitSlop={8} style={s.authorBlock}>
+          <GradientAvatar gradient={item.authorGradient} seed={item.author} size={44} />
+          <View style={s.authorText}>
+            {item.authorName ? (
+              <>
+                <Text style={s.authorName} numberOfLines={1}>{item.authorName}</Text>
+                <Text style={s.authorNpub} numberOfLines={1}>{shortNpub(item.author)}</Text>
+              </>
+            ) : (
+              <Text style={s.author} numberOfLines={1}>{shortNpub(item.author)}</Text>
+            )}
+          </View>
         </Pressable>
         <View style={s.headerRight}>
           {labelMeta && (
@@ -175,44 +179,57 @@ export function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry,
       </Modal>
     </Pressable>
   );
-}
+// Custom comparator: only re-render when item data or send status changed.
+// Callback props (onVote, onPress, etc.) are always new references from the renderItem closure —
+// ignoring their identity is safe: they always delegate to the same stable parent handlers.
+// moderator presence (bool) is checked; the callbacks within it are also ignored.
+}, (prev, next) =>
+  prev.item === next.item &&
+  prev.status === next.status &&
+  (prev.moderator != null) === (next.moderator != null) &&
+  prev.moderator?.hidden === next.moderator?.hidden);
 
 const s = StyleSheet.create({
   card: {
-    paddingHorizontal: space.md,
-    paddingVertical: space.md,
-    marginVertical: 4,
+    paddingHorizontal: space.lg,
+    paddingVertical: space.lg,
+    marginVertical: space.sm,
     marginHorizontal: space.md,
-    borderRadius: radius.md,
+    borderRadius: 18,
     backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
   },
   headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: space.xs,
+    marginBottom: space.md,
   },
   headerRight: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
-  author: {fontSize: typeScale.caption, color: colors.textSecondary},
-  authorName: {fontSize: typeScale.label, color: colors.textPrimary, fontWeight: weight.semibold},
-  authorNpub: {fontSize: typeScale.micro, color: colors.textMuted},
+  authorBlock: {flexDirection: 'row', alignItems: 'center', gap: space.md, flexShrink: 1, minWidth: 0},
+  authorText: {flexShrink: 1, minWidth: 0},
+  author: {fontSize: typeScale.caption, color: colors.textSecondary, fontFamily: 'monospace'},
+  authorName: {fontSize: typeScale.body, color: colors.textPrimary, fontWeight: weight.bold},
+  authorNpub: {fontSize: typeScale.micro, color: colors.textMuted, fontFamily: 'monospace', marginTop: 1},
   labelBadge: {
-    borderRadius: radius.sm,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
+    borderRadius: radius.pill,
+    paddingHorizontal: space.sm,
+    paddingVertical: 3,
   },
   labelBadgeText: {
     fontSize: typeScale.micro,
     fontWeight: weight.bold,
-    letterSpacing: 0.5,
+    letterSpacing: 0.6,
   },
   menuBtn: {paddingHorizontal: 4},
   menuDots: {fontSize: typeScale.body, color: colors.textMuted, letterSpacing: 1},
   title: {
-    fontSize: typeScale.subheading,
+    fontSize: typeScale.heading,
     fontWeight: weight.bold,
     color: colors.textPrimary,
-    marginBottom: space.xs,
+    marginBottom: space.sm,
+    lineHeight: 28,
   },
   summary: {fontSize: typeScale.label, color: colors.textSecondary, fontStyle: 'italic', marginBottom: space.xs},
   content: {fontSize: typeScale.body, color: colors.textPrimary, lineHeight: 22},
@@ -235,15 +252,23 @@ const s = StyleSheet.create({
   footer: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    marginTop: space.sm,
+    gap: space.md,
+    marginTop: space.md,
   },
-  voteBtn: {flexDirection: 'row', alignItems: 'center', gap: 4},
-  voteArrow: {fontSize: typeScale.label, color: colors.textSecondary},
+  voteBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: colors.accentSoft,
+    borderRadius: radius.pill,
+    paddingHorizontal: space.md,
+    paddingVertical: 6,
+  },
+  voteArrow: {fontSize: typeScale.caption, color: colors.accent},
   voteArrowActive: {color: colors.accent},
-  voteText: {fontSize: typeScale.label, color: colors.textSecondary, fontWeight: weight.semibold},
+  voteText: {fontSize: typeScale.label, color: colors.accent, fontWeight: weight.bold},
   voteTextActive: {color: colors.accent},
-  commentCount: {fontSize: typeScale.label, color: colors.textMuted},
+  commentCount: {fontSize: typeScale.label, color: colors.textMuted, fontWeight: weight.semibold},
   // 3-dot menu
   menuOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', alignItems: 'center'},
   menuSheet: {

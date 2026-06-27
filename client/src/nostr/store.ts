@@ -38,12 +38,39 @@ export interface EventStore {
 
 export class InMemoryEventStore implements EventStore {
   protected byId = new Map<string, Event>();
+  /**
+   * Per-kind index: kind → (id → Event). Almost every read is kind-scoped (the feed alone fires
+   * ~13 kind queries per snapshot, up to ~10×/s during the relay firehose). Without this index
+   * each `query` copied+sorted the ENTIRE store, so cost scaled with total cache size and the
+   * giant short-lived arrays churned the GC into intermittent pauses — the felt "sometimes laggy".
+   * Indexing by kind makes each query touch only its kind's events (most kinds hold a handful).
+   */
+  private byKind = new Map<number, Map<string, Event>>();
+
+  /** Add an event to the per-kind index. Protected so subclasses loading a cache can reuse it. */
+  protected index(event: Event): void {
+    let bucket = this.byKind.get(event.kind);
+    if (!bucket) {
+      bucket = new Map();
+      this.byKind.set(event.kind, bucket);
+    }
+    bucket.set(event.id, event);
+  }
+
+  private deindex(event: Event): void {
+    const bucket = this.byKind.get(event.kind);
+    if (bucket) {
+      bucket.delete(event.id);
+      if (bucket.size === 0) this.byKind.delete(event.kind);
+    }
+  }
 
   save(event: Event): boolean {
     if (this.byId.has(event.id)) {
       return false;
     }
     this.byId.set(event.id, event);
+    this.index(event);
     return true;
   }
 
@@ -56,16 +83,31 @@ export class InMemoryEventStore implements EventStore {
   }
 
   remove(id: string): boolean {
-    return this.byId.delete(id);
+    const event = this.byId.get(id);
+    if (!event) return false;
+    this.byId.delete(id);
+    this.deindex(event);
+    return true;
   }
 
   query(q: FeedQuery): Event[] {
-    let events = [...this.byId.values()];
+    let events: Event[];
     if (q.kinds) {
-      events = events.filter(e => q.kinds!.includes(e.kind));
+      // Gather only the requested kinds' buckets instead of scanning the whole store.
+      events = [];
+      for (const kind of q.kinds) {
+        const bucket = this.byKind.get(kind);
+        if (bucket) {
+          for (const e of bucket.values()) events.push(e);
+        }
+      }
+    } else {
+      events = [...this.byId.values()];
     }
     if (q.authors) {
-      events = events.filter(e => q.authors!.includes(e.pubkey));
+      // Set membership avoids an O(authors) scan per event for multi-author queries.
+      const authors = q.authors.length > 3 ? new Set(q.authors) : null;
+      events = events.filter(e => (authors ? authors.has(e.pubkey) : q.authors!.includes(e.pubkey)));
     }
     events.sort((a, b) => b.created_at - a.created_at);
     if (q.limit != null) {
@@ -97,6 +139,7 @@ export class InMemoryEventStore implements EventStore {
 
   clear(): void {
     this.byId.clear();
+    this.byKind.clear();
   }
 }
 
@@ -131,6 +174,7 @@ export class PersistentEventStore extends InMemoryEventStore {
           for (const e of arr) {
             if (e && typeof (e as Event).id === 'string') {
               store.byId.set((e as Event).id, e as Event);
+              store.index(e as Event); // keep the per-kind index consistent with the loaded cache
             }
           }
         }

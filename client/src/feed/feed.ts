@@ -15,7 +15,9 @@ import {Kind} from '../nostr/events';
 import {imageMetaFromEvent, type ImageMeta} from '../nostr/imeta';
 import {parsePoll, tallyVotes, type PollType} from './polls';
 import {commentRootId, isStiqComment} from './comments';
-import {decodeNameHeader, type DisplayNameStore} from '../profile/displayName';
+import {decodeGradientHeader, decodeNameHeader, type DisplayNameStore} from '../profile/displayName';
+import type {GradientStore} from '../profile/gradientIdentity';
+import type {GradientSpec} from '../media/gradient';
 import {parseVoiceMessage, type VoiceMessage} from './voice';
 
 export interface FeedItem {
@@ -25,6 +27,9 @@ export interface FeedItem {
   /** Locally-resolved display name (relay-blind phonebook, longest-held-wins). Undefined when
    * unknown or when this author is not the rightful owner of the name they claim. */
   authorName?: string;
+  /** The author's crafted gradient identity, if they've published one (relay-blind, first-claim-wins).
+   * Undefined → the renderer derives a stable gradient from the author's pubkey. */
+  authorGradient?: GradientSpec;
   /** Nostr event kind (1 = note, 30023 = NIP-23 article). */
   kind: number;
   /** Shareable NIP-19 identifier (nevent for notes, naddr for articles). */
@@ -76,6 +81,28 @@ export interface Feed {
 
 const IMAGE_URL_RE = /!\[.*?\]\((https?:\/\/\S+?)\)|(?<![(\[])https?:\/\/\S+?\.(?:jpg|jpeg|png|gif|webp)(?:[?#]\S*)?(?=\s|$)/i;
 
+// ── Identity-stable caches ──────────────────────────────────────────────────────
+// buildFeed runs on every snapshot. Without these, every post got a brand-new FeedItem object
+// each rebuild, so React.memo on PostCard could never skip — the whole list re-rendered on every
+// relay event. These caches return the SAME FeedItem reference when a post's rendered inputs are
+// unchanged, so React skips untouched cards and only the post that actually changed re-renders.
+
+// npub encoding is deterministic per pubkey and bech32 encoding is not cheap; cache it forever.
+const _npubCache = new Map<string, string>();
+function npubOf(hex: string): string {
+  let v = _npubCache.get(hex);
+  if (v === undefined) {
+    v = nip19.npubEncode(hex);
+    _npubCache.set(hex, v);
+  }
+  return v;
+}
+
+// Post events are immutable (id = hash of content), so only DERIVED values change: score,
+// commentCount, myVote, resolved name/gradient, and poll tally. The cache key captures exactly
+// those; on a hit we reuse the existing object (stable reference) instead of rebuilding.
+const _itemCache = new Map<string, {key: string; item: FeedItem}>();
+
 function extractImageUrl(event: Event): string | undefined {
   // Prefer imeta tag (NIP-92)
   const imeta = event.tags.find(t => t[0] === 'imeta');
@@ -110,12 +137,14 @@ export function toFeedItem(
   myVote?: VoteDirection | null,
   voteTimestamps?: number[],
   authorName?: string,
+  authorGradient?: GradientSpec,
 ): FeedItem {
   return {
     id: event.id,
     authorPubkey: event.pubkey,
-    author: nip19.npubEncode(event.pubkey),
+    author: npubOf(event.pubkey),
     authorName,
+    authorGradient,
     kind: event.kind,
     identifier: postIdentifier(event),
     title: extractTitle(event),
@@ -141,20 +170,32 @@ export function buildFeed(
   npubs?: readonly string[],
   viewerPubkey?: string,
   names?: DisplayNameStore,
+  grads?: GradientStore,
 ): Feed {
   const {visible, moderationLog} = buildModeratedFeed(store, npubs);
 
-  // Pass 1: learn every author's embedded display name (claim time = event created_at) BEFORE
-  // resolving any item, so longest-held-wins ownership is correct regardless of feed order.
-  if (names) {
+  // Pass 1: learn every author's embedded display name + gradient (claim time = event created_at)
+  // BEFORE resolving any item, so longest-held-wins (names) and first-claim-wins (gradients)
+  // ownership is correct regardless of feed order.
+  if (names || grads) {
     for (const post of visible) {
-      const {name} = decodeNameHeader(post.content);
-      if (name) void names.learn(post.pubkey, name, post.created_at);
+      if (names) {
+        const {name} = decodeNameHeader(post.content);
+        if (name) void names.learn(post.pubkey, name, post.created_at);
+      }
+      if (grads) {
+        const wire = decodeGradientHeader(post.content);
+        if (wire) void grads.learn(post.pubkey, wire, post.created_at);
+      }
     }
   }
   const resolveName = (pubkey: string): string | undefined => {
     if (!names) return undefined;
     return pubkey === viewerPubkey ? names.getMyName() || undefined : names.nameFor(pubkey);
+  };
+  const resolveGradient = (pubkey: string): GradientSpec | undefined => {
+    if (!grads) return undefined;
+    return pubkey === viewerPubkey ? grads.getMyGradient() ?? undefined : grads.gradientFor(pubkey);
   };
 
   // One pass over all reactions, bucketed by target post. Always done (not gated on
@@ -185,23 +226,21 @@ export function buildFeed(
   // Poll responses (kind 1018) for tallying any poll events in the feed.
   const pollResponses = store.query({kinds: [Kind.PollResponse]});
 
-  return {
-    items: visible.map(post => {
+  const items = visible.map(post => {
       const reactions = reactionsByPost.get(post.id) ?? [];
       const scored = scoreReactions(reactions);
-      const item = toFeedItem(
-        post,
-        scored.score,
-        countMap.get(post.id),
-        viewerPubkey ? myVoteFor(reactions, viewerPubkey) : undefined,
-        scored.voteTimestamps,
-        resolveName(post.pubkey),
-      );
+      const commentCount = countMap.get(post.id);
+      const myVote = viewerPubkey ? myVoteFor(reactions, viewerPubkey) : undefined;
+      const name = resolveName(post.pubkey);
+      const gradient = resolveGradient(post.pubkey);
+
+      // Poll tally first, so its signature is part of the identity key.
+      let pollData: FeedItem['poll'];
       if (post.kind === Kind.Poll) {
         const poll = parsePoll(post);
         if (poll) {
           const r = tallyVotes(poll, pollResponses, viewerPubkey);
-          item.poll = {
+          pollData = {
             type: poll.type,
             options: poll.options,
             endsAt: poll.endsAt,
@@ -212,10 +251,46 @@ export function buildFeed(
           };
         }
       }
+
+      // Identity key: everything that affects how this (immutable) post renders. On a match we
+      // return the cached object so its reference is stable and React.memo skips the PostCard.
+      const gradKey = gradient ? `${gradient.type}${gradient.angle}${gradient.stops.join('')}` : '';
+      const pollKey = pollData
+        ? `${pollData.total};${pollData.closed};${(pollData.myResponse ?? []).join(',')};${pollData.options.map(o => pollData!.counts[o.id] ?? 0).join(',')}`
+        : '';
+      const key = `${scored.score}|${commentCount ?? ''}|${myVote ?? ''}|${name ?? ''}|${gradKey}|${pollKey}`;
+      const cached = _itemCache.get(post.id);
+      if (cached && cached.key === key) {
+        return cached.item;
+      }
+
+      const item = toFeedItem(post, scored.score, commentCount, myVote, scored.voteTimestamps, name, gradient);
+      if (pollData) item.poll = pollData;
+      _itemCache.set(post.id, {key, item});
       return item;
-    }),
+    });
+
+  // Prune cache entries for posts no longer visible so it can't grow without bound across a long
+  // session (moderated/expired posts, etc.). Only when it has drifted well past the live set.
+  if (_itemCache.size > visible.length * 2 + 64) {
+    const live = new Set(visible.map(p => p.id));
+    for (const id of _itemCache.keys()) {
+      if (!live.has(id)) _itemCache.delete(id);
+    }
+  }
+
+  return {
+    items,
     log: moderationLog.map(entry => ({
-      item: toFeedItem(entry.post, 0, undefined, undefined, undefined, resolveName(entry.post.pubkey)),
+      item: toFeedItem(
+        entry.post,
+        0,
+        undefined,
+        undefined,
+        undefined,
+        resolveName(entry.post.pubkey),
+        resolveGradient(entry.post.pubkey),
+      ),
       moderatorNpub: entry.moderatorNpub,
     })),
   };

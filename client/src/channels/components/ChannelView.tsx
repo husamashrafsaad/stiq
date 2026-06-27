@@ -30,7 +30,19 @@ import {SendProgress} from '../../feed/components/SendProgress';
 import {FormatToolbar} from '../../feed/components/FormatToolbar';
 import {NostrLinkPreview, decodeNostrUri, type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {LinkChip} from '../../ui/LinkChip';
+import {GradientAvatar} from '../../ui/GradientAvatar';
+import {decodeNameHeader} from '../../profile/displayName';
+import type {GradientSpec} from '../../media/gradient';
+import {nip19} from 'nostr-tools';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
+
+function relTimeShort(ts: number): string {
+  const diff = Math.floor(Date.now() / 1000) - ts;
+  if (diff < 60) return 'now';
+  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
+  return `${Math.floor(diff / 86400)}d`;
+}
 
 export interface ChannelViewProps {
   channel: Channel;
@@ -49,10 +61,15 @@ export interface ChannelViewProps {
   onGetEvent?: (id: string) => NostrEventSummary | null;
   onGetChannelThread?: (messageId: string) => CommentNode[];
   onPostChannelComment?: (messageId: string, messagePubkey: string, messageKind: number, content: string) => void;
-  /** Whether the viewer is a community moderator (gates global hide actions). */
-  isModerator?: boolean;
-  /** Moderator action on a channel message or its comment. */
+  /** Whether the viewer may moderate this channel's content (the channel owner — sovereign over
+   * their own channel). Community moderators have NO authority inside a user's channel. */
+  canModerate?: boolean;
+  /** Channel-owner action: hide a message or comment within the owner's channel. */
   onModerate?: (id: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
+  /** Resolve a message author's display name (shown above their npub when known). */
+  getAuthorName?: (pubkey: string) => string | undefined;
+  /** Resolve a message author's identity gradient (else derived from their npub). */
+  getAuthorGradient?: (pubkey: string) => import('../../media/gradient').GradientSpec | undefined;
 }
 
 function relativeTime(ts: number): string {
@@ -65,13 +82,13 @@ function relativeTime(ts: number): string {
 
 const CONTENT_RE = /nostr:(?:nevent1|note1)[a-z0-9]+|https?:\/\/[^\s]+/g;
 
-const AVATAR_COLORS = ['#3b82f6', '#8b5cf6', '#ec4899', '#f59e0b', '#10b981', '#06b6d4', '#ef4444'];
-
-/** Deterministic avatar color from a pubkey, so each author has a stable identity color. */
-function pubkeyColor(pubkey: string): string {
-  let hash = 0;
-  for (let i = 0; i < pubkey.length; i++) hash = (hash * 31 + pubkey.charCodeAt(i)) | 0;
-  return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length]!;
+/** A user's npub (gradient seed) from their hex pubkey; falls back to the hex on failure. */
+function npubFor(pubkey: string): string {
+  try {
+    return nip19.npubEncode(pubkey);
+  } catch {
+    return pubkey;
+  }
 }
 
 function extractDomain(url: string): string {
@@ -108,7 +125,8 @@ function MessageBody({
   content: string;
   onLookupEvent?: (id: string) => NostrEventSummary | null;
 }): React.JSX.Element {
-  const parts = splitContent(content);
+  // Strip the relay-blind identity headers so they never render as message text.
+  const parts = splitContent(decodeNameHeader(content).text);
   const textOnly = parts.filter(p => p.type === 'text').map(p => (p.type === 'text' ? p.value : '')).join('');
   const httpLinks = parts.filter(p => p.type === 'link');
   const nostrLinks = parts.filter(p => p.type === 'nostr');
@@ -133,83 +151,114 @@ function MessageBody({
 function CommentThread({
   nodes,
   depth = 0,
-  isModerator,
+  canModerate,
   onModerate,
+  getAuthorName,
+  getAuthorGradient,
 }: {
   nodes: CommentNode[];
   depth?: number;
-  isModerator?: boolean;
+  canModerate?: boolean;
   onModerate?: (id: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
+  getAuthorName?: (pubkey: string) => string | undefined;
+  getAuthorGradient?: (pubkey: string) => GradientSpec | undefined;
 }): React.JSX.Element {
   return (
     <>
-      {nodes.map(node => (
-        <View key={node.event.id} style={[s.commentNode, {marginLeft: depth * 12}]}>
-          <Text style={s.commentContent}>{node.event.content}</Text>
-          {isModerator && onModerate && (
-            <View style={s.commentModRow}>
-              <Pressable
-                onPress={() =>
-                  Alert.alert('Hide this comment?', 'It will be hidden community-wide and logged.', [
-                    {text: 'Cancel', style: 'cancel'},
-                    {text: 'Hide', style: 'destructive', onPress: () => onModerate(node.event.id, node.event.pubkey, 'hide')},
-                  ])
-                }>
-                <Text style={s.commentModAction}>Mod: Hide</Text>
-              </Pressable>
-              <Pressable
-                onPress={() =>
-                  Alert.alert('Hide this user?', 'All of their content will be hidden community-wide.', [
-                    {text: 'Cancel', style: 'cancel'},
-                    {text: 'Hide user', style: 'destructive', onPress: () => onModerate(node.event.id, node.event.pubkey, 'hideUser')},
-                  ])
-                }>
-                <Text style={s.commentModAction}>Mod: Hide user</Text>
-              </Pressable>
+      {nodes.map(node => {
+        const npub = npubFor(node.event.pubkey);
+        const name = getAuthorName?.(node.event.pubkey)?.trim();
+        const gradient = getAuthorGradient?.(node.event.pubkey);
+        const body = decodeNameHeader(node.event.content).text;
+        return (
+          <View key={node.event.id} style={[s.commentNode, {marginLeft: depth * 20}]}>
+            <View style={s.commentRow}>
+              <GradientAvatar gradient={gradient} seed={npub} size={32} radius={radius.sm} />
+              <View style={s.commentBodyWrap}>
+                <View style={s.commentAuthorRow}>
+                  {name ? (
+                    <Text style={s.commentAuthorName} numberOfLines={1}>{name}</Text>
+                  ) : null}
+                  <Text style={s.commentAuthorNpub} numberOfLines={1}>
+                    {`${npub.slice(0, 10)}…${npub.slice(-4)}`}
+                  </Text>
+                  <Text style={s.commentTime}>{relTimeShort(node.event.created_at)}</Text>
+                </View>
+                <Text style={s.commentContent}>{body}</Text>
+              </View>
             </View>
-          )}
-          {node.children.length > 0 && (
-            <CommentThread nodes={node.children} depth={depth + 1} isModerator={isModerator} onModerate={onModerate} />
-          )}
-        </View>
-      ))}
+            {canModerate && onModerate && (
+              <View style={s.commentModRow}>
+                <Pressable
+                  onPress={() =>
+                    Alert.alert('Hide this comment?', 'It will be removed from your channel and logged.', [
+                      {text: 'Cancel', style: 'cancel'},
+                      {text: 'Hide', style: 'destructive', onPress: () => onModerate(node.event.id, node.event.pubkey, 'hide')},
+                    ])
+                  }>
+                  <Text style={s.commentModAction}>Hide</Text>
+                </Pressable>
+              </View>
+            )}
+            {node.children.length > 0 && (
+              <CommentThread
+                nodes={node.children}
+                depth={depth + 1}
+                canModerate={canModerate}
+                onModerate={onModerate}
+                getAuthorName={getAuthorName}
+                getAuthorGradient={getAuthorGradient}
+              />
+            )}
+          </View>
+        );
+      })}
     </>
   );
 }
 
-function MessageItem({
-  event,
-  status,
-  onRetry,
-  onCancel,
-  onLookupEvent,
-  onGetChannelThread,
-  onPostChannelComment,
-  isModerator,
-  onModerate,
-}: {
+interface MessageItemProps {
   event: Event;
   status?: SendStatus;
+  /** Comment count from the parent's single bulk pass (avoids a per-message store scan). */
+  commentCount: number;
   onRetry?: () => void;
   onCancel?: () => void;
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   onGetChannelThread?: (messageId: string) => CommentNode[];
   onPostChannelComment?: (messageId: string, messagePubkey: string, messageKind: number, content: string) => void;
-  isModerator?: boolean;
+  canModerate?: boolean;
   onModerate?: (id: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
-}): React.JSX.Element {
+  authorName?: string;
+  authorGradient?: GradientSpec;
+  getCommentAuthorName?: (pubkey: string) => string | undefined;
+  getCommentAuthorGradient?: (pubkey: string) => GradientSpec | undefined;
+}
+
+const MessageItem = React.memo(function MessageItem({
+  event,
+  status,
+  commentCount,
+  onRetry,
+  onCancel,
+  onLookupEvent,
+  onGetChannelThread,
+  onPostChannelComment,
+  canModerate,
+  onModerate,
+  authorName,
+  authorGradient,
+  getCommentAuthorName,
+  getCommentAuthorGradient,
+}: MessageItemProps): React.JSX.Element {
   const [expanded, setExpanded] = useState(false);
   const [commentDraft, setCommentDraft] = useState('');
-  // Memoize the per-message thread query (a full kind-1111 store scan). Keyed on the event id and
-  // the lookup fn, whose identity changes once per app snapshot — so the count refreshes when app
-  // data changes but NOT on local re-renders (composer keystrokes, expand/collapse), which keep the
-  // same prop identity and reuse the cached result. Both the displayed thread and the count badge
-  // derive from this single value.
+  // Fetch the full thread (a kind-1111 store scan) ONLY while expanded — a collapsed message never
+  // scans. The count badge uses the bulk `commentCount` prop computed once by the parent.
   const fullThread = useMemo(
-    () => (onGetChannelThread ? onGetChannelThread(event.id) : null),
-    [event.id, onGetChannelThread],
+    () => (expanded && onGetChannelThread ? onGetChannelThread(event.id) : null),
+    [expanded, event.id, onGetChannelThread],
   );
-  const commentCount = fullThread?.length ?? 0;
 
   const submitComment = (): void => {
     if (commentDraft.trim() && onPostChannelComment) {
@@ -218,15 +267,17 @@ function MessageItem({
     }
   };
 
-  const avatarColor = pubkeyColor(event.pubkey);
+  const npub = npubFor(event.pubkey);
+  const name = authorName?.trim();
 
   return (
     <View style={s.message}>
       <View style={s.msgHeader}>
-        <View style={[s.avatar, {backgroundColor: avatarColor}]}>
-          <Text style={s.avatarText}>{event.pubkey.slice(0, 2).toUpperCase()}</Text>
+        <GradientAvatar gradient={authorGradient} seed={npub} size={28} />
+        <View style={s.authorText}>
+          {name ? <Text style={s.authorName} numberOfLines={1}>{name}</Text> : null}
+          <Text style={s.author} numberOfLines={1}>{`${npub.slice(0, 12)}…${npub.slice(-4)}`}</Text>
         </View>
-        <Text style={s.author}>{`${event.pubkey.slice(0, 8)}…${event.pubkey.slice(-4)}`}</Text>
       </View>
       <MessageBody content={event.content} onLookupEvent={onLookupEvent} />
       <View style={s.metaRow}>
@@ -240,11 +291,11 @@ function MessageItem({
             </Pressable>
           )}
           <SendProgress status={status} onRetry={onRetry} onCancel={onCancel} size={14} />
-          {isModerator && onModerate && (
+          {canModerate && onModerate && (
             <Pressable
               hitSlop={8}
               onPress={() =>
-                Alert.alert('Hide this message?', 'It will be hidden community-wide and logged.', [
+                Alert.alert('Hide this message?', 'It will be removed from your channel and logged.', [
                   {text: 'Cancel', style: 'cancel'},
                   {text: 'Hide', style: 'destructive', onPress: () => onModerate(event.id, event.pubkey, 'hide')},
                 ])
@@ -257,7 +308,13 @@ function MessageItem({
       {expanded && (
         <View style={s.commentSection}>
           {fullThread && fullThread.length > 0 ? (
-            <CommentThread nodes={fullThread} isModerator={isModerator} onModerate={onModerate} />
+            <CommentThread
+              nodes={fullThread}
+              canModerate={canModerate}
+              onModerate={onModerate}
+              getAuthorName={getCommentAuthorName}
+              getAuthorGradient={getCommentAuthorGradient}
+            />
           ) : (
             <Text style={s.noComments}>No replies yet.</Text>
           )}
@@ -285,7 +342,24 @@ function MessageItem({
       )}
     </View>
   );
-}
+// Skip re-render unless this message's own rendered data changed. Callbacks are ignored (stable
+// parent delegates); this lets the channel list stay still during relay sync.
+}, (prev, next) => {
+  const a = prev.authorGradient;
+  const b = next.authorGradient;
+  const gradSame =
+    (!a && !b) ||
+    (!!a && !!b && a.type === b.type && a.angle === b.angle &&
+      a.stops.length === b.stops.length && a.stops.every((s, i) => s === b.stops[i]));
+  return (
+    prev.event.id === next.event.id &&
+    prev.status === next.status &&
+    prev.commentCount === next.commentCount &&
+    prev.canModerate === next.canModerate &&
+    prev.authorName === next.authorName &&
+    gradSame
+  );
+});
 
 export function ChannelView({
   channel,
@@ -302,8 +376,10 @@ export function ChannelView({
   onGetEvent,
   onGetChannelThread,
   onPostChannelComment,
-  isModerator,
+  canModerate,
   onModerate,
+  getAuthorName,
+  getAuthorGradient,
 }: ChannelViewProps): React.JSX.Element {
   const [draft, setDraft] = useState('');
   const [selection, setSelection] = useState({start: 0, end: 0});
@@ -324,6 +400,18 @@ export function ChannelView({
   };
 
   const [initialScrollDone, setInitialScrollDone] = useState(false);
+
+  // Comment counts for every message in one memoised pass, so each MessageItem renders from a plain
+  // number prop instead of scanning the store itself. Recomputes only when the message set or the
+  // app snapshot changes (onGetChannelThread identity changes once per snapshot), not on local
+  // re-renders (typing, expand/collapse).
+  const commentCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    if (onGetChannelThread) {
+      for (const m of messages) counts.set(m.id, onGetChannelThread(m.id)?.length ?? 0);
+    }
+    return counts;
+  }, [messages, onGetChannelThread]);
 
   const send = (): void => {
     if (draft.trim()) {
@@ -349,7 +437,8 @@ export function ChannelView({
     if (!initialScrollDone) return;
     const {contentOffset, contentSize, layoutMeasurement} = e.nativeEvent;
     const distFromBottom = contentSize.height - contentOffset.y - layoutMeasurement.height;
-    setShowJump(distFromBottom > 300);
+    const shouldShow = distFromBottom > 300;
+    setShowJump(prev => (prev === shouldShow ? prev : shouldShow));
   };
 
   const scrollToLatest = (): void => {
@@ -360,8 +449,11 @@ export function ChannelView({
     <View style={s.root}>
       <View style={s.headerRow}>
         <Pressable style={s.headerBody} onPress={onOpenDetail} hitSlop={6}>
-          <Text style={s.name}>{channel.name}</Text>
-          <Text style={s.headerHint}>Channel · tap for details ›</Text>
+          <GradientAvatar seed={channel.id} size={48} radius={radius.lg} />
+          <View style={s.headerText}>
+            <Text style={s.name} numberOfLines={1}>{channel.name}</Text>
+            <Text style={s.headerHint}>Channel · tap for details ›</Text>
+          </View>
         </Pressable>
         {!isOwner && (onSubscribe || onUnsubscribe) && (
           <Pressable
@@ -391,6 +483,9 @@ export function ChannelView({
             contentContainerStyle={s.list}
             onScroll={handleScroll}
             scrollEventThrottle={100}
+            maxToRenderPerBatch={6}
+            windowSize={11}
+            initialNumToRender={10}
             onContentSizeChange={() => {
               listRef.current?.scrollToEnd({animated: false});
               setInitialScrollDone(true);
@@ -399,13 +494,18 @@ export function ChannelView({
               <MessageItem
                 event={item}
                 status={sendStatus?.get(item.id)}
+                commentCount={commentCounts.get(item.id) ?? 0}
                 onRetry={onRetry ? () => onRetry(item.id) : undefined}
                 onCancel={onCancel ? () => onCancel(item.id) : undefined}
                 onLookupEvent={onGetEvent}
                 onGetChannelThread={onGetChannelThread}
                 onPostChannelComment={onPostChannelComment}
-                isModerator={isModerator}
+                canModerate={canModerate}
                 onModerate={onModerate}
+                authorName={getAuthorName?.(item.pubkey)}
+                authorGradient={getAuthorGradient?.(item.pubkey)}
+                getCommentAuthorName={getAuthorName}
+                getCommentAuthorGradient={getAuthorGradient}
               />
             )}
           />
@@ -448,7 +548,8 @@ export function ChannelView({
 const s = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
   headerRow: {flexDirection: 'row', alignItems: 'center', padding: space.md, borderBottomColor: colors.border, borderBottomWidth: 1, gap: space.sm},
-  headerBody: {flex: 1},
+  headerBody: {flex: 1, flexDirection: 'row', alignItems: 'center', gap: space.md},
+  headerText: {flex: 1, minWidth: 0},
   name: {color: colors.textPrimary, fontSize: typeScale.subheading, fontWeight: weight.bold},
   headerHint: {color: colors.accent, fontSize: typeScale.caption, marginTop: 3},
   muteBtn: {fontSize: 18},
@@ -470,12 +571,9 @@ const s = StyleSheet.create({
     borderColor: colors.border,
   },
   msgHeader: {flexDirection: 'row', alignItems: 'center', gap: space.sm, marginBottom: 6},
-  avatar: {
-    width: 28, height: 28, borderRadius: 14,
-    alignItems: 'center', justifyContent: 'center',
-  },
-  avatarText: {color: '#ffffff', fontSize: typeScale.micro, fontWeight: weight.bold},
-  author: {color: colors.textSecondary, fontSize: typeScale.caption, fontWeight: weight.semibold},
+  authorText: {flexShrink: 1, minWidth: 0},
+  authorName: {color: colors.textPrimary, fontSize: typeScale.caption, fontWeight: weight.semibold},
+  author: {color: colors.textMuted, fontSize: typeScale.micro, fontFamily: 'monospace'},
   messageText: {color: colors.textPrimary, fontSize: typeScale.body, lineHeight: 22},
   metaRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 4},
   metaRight: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
@@ -488,14 +586,17 @@ const s = StyleSheet.create({
     borderTopColor: colors.border,
   },
   commentNode: {
-    paddingVertical: 4,
-    borderLeftWidth: 2,
-    borderLeftColor: colors.borderLight,
-    paddingLeft: space.sm,
-    marginBottom: 4,
+    marginTop: space.sm,
+    marginLeft: space.xs,
   },
-  commentContent: {fontSize: typeScale.label, color: colors.textSecondary, lineHeight: 18},
-  commentModRow: {flexDirection: 'row', gap: space.md, marginTop: 3},
+  commentRow: {flexDirection: 'row', gap: space.sm, alignItems: 'flex-start'},
+  commentBodyWrap: {flex: 1, minWidth: 0},
+  commentAuthorRow: {flexDirection: 'row', alignItems: 'center', gap: space.xs, marginBottom: 3, flexWrap: 'nowrap'},
+  commentAuthorName: {fontSize: typeScale.caption, color: colors.textPrimary, fontWeight: weight.semibold, flexShrink: 1},
+  commentAuthorNpub: {fontSize: typeScale.micro, color: colors.textMuted, fontFamily: 'monospace', flexShrink: 1},
+  commentTime: {fontSize: typeScale.micro, color: colors.textMuted},
+  commentContent: {fontSize: typeScale.body, color: colors.textPrimary, lineHeight: 22},
+  commentModRow: {flexDirection: 'row', gap: space.md, marginTop: 4, marginLeft: 40},
   commentModAction: {fontSize: typeScale.micro, color: colors.danger},
   msgModAction: {fontSize: typeScale.caption, color: colors.danger},
   noComments: {fontSize: typeScale.label, color: colors.textMuted, marginBottom: space.sm},

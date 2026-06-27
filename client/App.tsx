@@ -794,8 +794,8 @@ function App(): React.JSX.Element {
         exchangeFnRef.current?.(community, inviteCode) ??
         Promise.resolve({ok: false, error: 'Tor is not ready yet — try again in a moment'})
       }
-      onEnroll={async (session, pin, duressPin) => {
-        await runtimeRef.current?.completeEnrollment(session, pin, duressPin);
+      onEnroll={async (session, pin, duressPin, gradient) => {
+        await runtimeRef.current?.completeEnrollment(session, pin, duressPin, gradient);
       }}
       onSetPinEnabled={enabled => { void runtimeRef.current?.setPinEnabled(enabled); }}
       onVerifyPin={async pin => (await runtimeRef.current?.verifyPin(pin)) ?? false}
@@ -887,12 +887,6 @@ function App(): React.JSX.Element {
           {id: parentId, pubkey: parentPubkey, kind: parentKind},
         );
       }}
-      onModerateComment={(commentId, commentAuthorPubkey) => {
-        void runtimeRef.current?.moderateComment(commentId, commentAuthorPubkey);
-      }}
-      onBlockCommenter={pubkey => {
-        void runtimeRef.current?.blockCommenter(pubkey);
-      }}
       onSetPinnedComment={(postId, postAuthorPubkey, postKind, content) => {
         void runtimeRef.current?.setPinnedComment(postId, postAuthorPubkey, postKind, content);
       }}
@@ -915,12 +909,16 @@ function App(): React.JSX.Element {
         if (action === 'hideUser') void runtimeRef.current?.moderatorHideUser(authorPubkey);
         else void runtimeRef.current?.moderatorHide(postId, authorPubkey);
       }}
+      onChannelOwnerHide={(targetId, authorPubkey) => {
+        void runtimeRef.current?.channelOwnerHide(targetId, authorPubkey);
+      }}
       onModerationRestore={(targetId, targetType, authorPubkey) => {
         if (targetType === 'user') void runtimeRef.current?.moderatorUnhideUser(targetId);
         else void runtimeRef.current?.moderatorRestore(targetId, authorPubkey);
       }}
       draftStore={draftStoreRef.current}
       onSetDisplayName={name => { void runtimeRef.current?.setMyDisplayName(name); }}
+      onSetGradient={spec => { void runtimeRef.current?.setMyGradient(spec); }}
       tagPolicy={snapshot.tagPolicy}
       allowVoice={snapshot.allowVoice}
       onPostVoice={voice => runtimeRef.current?.postVoice(voice) ?? Promise.resolve()}

@@ -9,12 +9,16 @@ import {LinkChip} from '../../ui/LinkChip';
 import {NostrLinkPreview, type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import type {Conversation} from '../conversations';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
+import {GradientAvatar} from '../../ui/GradientAvatar';
+import type {GradientSpec} from '../../media/gradient';
 
 export interface ConversationViewProps {
   conversation: Conversation;
   selfPubkey: string;
   /** Resolved display name for the peer, if known — shown instead of the shortened npub. */
   peerDisplayName?: string;
+  /** Resolved identity gradient for the peer (else derived from their npub). */
+  peerGradient?: GradientSpec;
   onSend: (text: string) => void;
   onBack?: () => void;
   onGetEvent?: (id: string) => NostrEventSummary | null;
@@ -90,6 +94,7 @@ export function ConversationView({
   conversation,
   selfPubkey,
   peerDisplayName,
+  peerGradient,
   onSend,
   onBack,
   onGetEvent,
@@ -124,9 +129,17 @@ export function ConversationView({
             <Text style={s.backText}>←</Text>
           </Pressable>
         )}
-        <Text style={s.peerName} numberOfLines={1}>
-          {peerDisplayName ?? shortNpub(conversation.peerNpub)}
-        </Text>
+        <GradientAvatar gradient={peerGradient} seed={conversation.peerNpub} size={36} style={s.headerAvatar} />
+        <View style={s.peerText}>
+          {peerDisplayName ? (
+            <>
+              <Text style={s.peerName} numberOfLines={1}>{peerDisplayName}</Text>
+              <Text style={s.peerNpub} numberOfLines={1}>{shortNpub(conversation.peerNpub)}</Text>
+            </>
+          ) : (
+            <Text style={s.peerName} numberOfLines={1}>{shortNpub(conversation.peerNpub)}</Text>
+          )}
+        </View>
         <Pressable onPress={handleMuteToggle} hitSlop={8}>
           <Text style={s.muteBtn}>{muted ? '🔕' : '🔔'}</Text>
         </Pressable>
@@ -186,7 +199,10 @@ const s = StyleSheet.create({
   },
   backBtn: {marginRight: space.md},
   backText: {fontSize: 20, color: colors.accent},
-  peerName: {fontSize: typeScale.body, fontWeight: weight.semibold, color: colors.textPrimary, flex: 1},
+  headerAvatar: {marginRight: space.sm},
+  peerText: {flex: 1, minWidth: 0},
+  peerName: {fontSize: typeScale.body, fontWeight: weight.bold, color: colors.textPrimary},
+  peerNpub: {fontSize: typeScale.micro, color: colors.textMuted, fontFamily: 'monospace', marginTop: 1},
   muteBtn: {fontSize: 18},
   list: {padding: space.md, gap: space.xs},
   bubble: {

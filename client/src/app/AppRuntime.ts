@@ -30,13 +30,21 @@ import {buildChannelComment, buildPostComment} from '../feed/comments';
 import {buildPoll, buildPollVote} from '../feed/polls';
 import {buildSubscriptionList, subscribedChannelIds} from '../channels/subscriptions';
 import {DraftStore} from '../feed/drafts';
-import {DisplayNameStore, encodeNameHeader, decodeNameHeader} from '../profile/displayName';
+import {
+  DisplayNameStore,
+  encodeIdentityHeader,
+  decodeNameHeader,
+  decodeGradientHeader,
+} from '../profile/displayName';
+import {GradientStore} from '../profile/gradientIdentity';
+import type {GradientSpec} from '../media/gradient';
 import {castVote, buildRetraction, myVote as myVoteFor, reactionTarget, type VoteDirection} from '../feed/voting';
 import {type EventRef} from '../feed/comments';
 import {
   createChannel as signChannelCreate,
   broadcastToChannel as signChannelMessage,
   channelMessages,
+  messageChannelId,
   parseChannel,
   type Channel,
   type ChannelMetadata,
@@ -88,12 +96,7 @@ import {buildVoiceMessage, type VoiceMessage, type VoiceRoot} from '../feed/voic
 import {buildRemoveReport, buildRestore} from '../moderation/report';
 import {moderatorHides, isModeratorHidden} from '../moderation/filter';
 import {buildModLog, type ModLogEntry} from '../moderation/modlog';
-import {
-  ownerModerationFor,
-  isCommentHidden,
-  buildMuteList,
-  blockedPubkeys,
-} from '../moderation/ownerComments';
+import {buildMuteList, blockedPubkeys, ownerReportedIds, channelOwnerOf} from '../moderation/ownerComments';
 import {buildProfile, type Profile} from '../profile/profile';
 import {storePendingBind, loadPendingBind, clearPendingBind} from '../onboarding/pendingBind';
 import {Outbox, type SendStatus} from '../nostr/outbox';
@@ -160,12 +163,17 @@ export class AppRuntime {
   /** Persisted set of joined communities + which one is active (the active relay source). */
   private readonly communities: CommunityStore | null;
   private readonly sessions = new SessionManager();
-  private readonly listeners = new Set<(snapshot: AppSnapshot) => void>();
+  // `urgent` is true for user-initiated changes (post/vote/lock/nav) that must render immediately,
+  // and false for the throttled relay firehose — which the host can choose to apply off the
+  // interaction path so syncing never competes with scrolling/taps.
+  private readonly listeners = new Set<(snapshot: AppSnapshot, urgent: boolean) => void>();
   private readonly outbox: Outbox;
   /** Persistent post drafts (autosave / resume). */
   readonly drafts: DraftStore;
   /** Relay-blind display names (own name + learned npub→name book). */
   readonly displayNames: DisplayNameStore;
+  /** Relay-blind identity gradients (own set-once gradient + learned npub→gradient book). */
+  readonly gradients: GradientStore;
   /** Pending "confirmed ring lingers then clears" timers, cleared on dispose. */
   private readonly confirmTimers = new Set<ReturnType<typeof setTimeout>>();
   private enrolled = false;
@@ -180,6 +188,15 @@ export class AppRuntime {
    * send status. (In memory for the session; survives relay-driven inbox refreshes.)
    */
   private readonly sentByPeer = new Map<string, DirectMessage[]>();
+  /**
+   * Inbox decrypt cache (audit finding #2). Gift wraps are immutable and decryption (NIP-44
+   * unwrap) is expensive, yet refreshInbox ran on every incoming wrap and re-decrypted the WHOLE
+   * cache each time — O(N²) during a DM sync burst. We decrypt each wrap at most once: successful
+   * decrypts land in `decryptedWraps` (keyed by wrap id), and every attempted wrap id is recorded
+   * in `seenWrapIds` so undecryptable wraps (not addressed to us) are never retried either.
+   */
+  private readonly decryptedWraps = new Map<string, DirectMessage>();
+  private readonly seenWrapIds = new Set<string>();
   /** Cached hex pubkey, so the relay subscription plan can read it synchronously. */
   private myPubkey: string | undefined;
   /**
@@ -197,6 +214,7 @@ export class AppRuntime {
     this.outbox = new Outbox(deps.secureStorage);
     this.drafts = new DraftStore(deps.secureStorage);
     this.displayNames = new DisplayNameStore(deps.secureStorage);
+    this.gradients = new GradientStore(deps.secureStorage);
     this.mediaSettings = new MediaSettingsStore(deps.secureStorage);
     this.autolock = new AutoLock(deps.autoLockMs);
     this.autolock.onChange(() => this.emit());
@@ -236,6 +254,7 @@ export class AppRuntime {
     await this.loadActiveCommunityPolicy();
     await this.outbox.load();
     await this.displayNames.load();
+    await this.gradients.load();
     await this.mediaSettings.load();
     await this.loadSentMessages();
     this.joinedGroups = new Set(await loadJoinedGroups());
@@ -495,14 +514,18 @@ export class AppRuntime {
 
   getSnapshot(): AppSnapshot {
     const moderators = this.moderatorNpubs();
+    // Parse channels once and reuse for the subscribed-set (was parsed twice — audit finding #3).
+    const channels = this.enrolled ? this.listChannels() : [];
     return {
       enrolled: this.enrolled,
       lock: this.autolock.getState(),
       pinEnabled: this.pinEnabled,
-      feed: this.enrolled ? buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames) : EMPTY_FEED,
+      feed: this.enrolled
+        ? buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients)
+        : EMPTY_FEED,
       inbox: this.enrolled ? this.inbox : [],
-      channels: this.enrolled ? this.listChannels() : [],
-      subscribedChannelIds: this.enrolled ? this.subscribedChannelSet() : [],
+      channels,
+      subscribedChannelIds: this.enrolled ? this.subscribedChannelSet(channels) : [],
       groups: this.enrolled
         ? groupSummariesForIds(this.deps.store, this.joinedGroups, this.myPubkey)
         : [],
@@ -519,56 +542,23 @@ export class AppRuntime {
     };
   }
 
-  /** Visible thread for a root, with the root owner's moderation (hidden comments removed). */
+  /** Visible thread for a root, with community-moderator hides removed. */
   getThread(postId: string): CommentNode[] {
     return this.moderatedThread(postId).visible;
   }
 
-  /** Owner-moderated split of a thread: visible comments + those the owner moved to the mod log. */
+  /**
+   * Split a thread into visible comments and those hidden by community moderators.
+   *
+   * Post authors have NO moderation authority over comments on their own posts — only the
+   * organizer's signed moderator roster can hide content. A comment is hidden community-wide
+   * only when a current moderator reported it (kind-1984) or its author is on a moderator's
+   * mute list.
+   */
   private moderatedThread(rootId: string): {visible: CommentNode[]; hidden: CommentNode[]} {
     const tree = buildThread(this.deps.store, rootId);
-    const owner = this.deps.store.getById(rootId)?.pubkey;
-    const ownerMod = ownerModerationFor(this.deps.store, owner);
-    // Moderator-global hides (Phase C): a comment is also hidden community-wide when a current
-    // moderator reported it, or its author is on a moderator's mute list.
     const modHides = moderatorHides(this.deps.store, this.moderatorNpubs());
-    return partitionThread(
-      tree,
-      ev => isCommentHidden(ev, ownerMod) || isModeratorHidden(ev, modHides),
-    );
-  }
-
-  /** The comments the root owner has moved to the mod log (owner-only view). */
-  getModeratedComments(rootId: string): CommentNode[] {
-    return this.moderatedThread(rootId).hidden;
-  }
-
-  /** Owner action: move a comment to the mod log by publishing a NIP-56 report on it. */
-  async moderateComment(commentId: string, commentAuthorPubkey: string): Promise<void> {
-    if (!this.identity) return;
-    const unsigned = buildRemoveReport(commentId, {authorPubkey: commentAuthorPubkey, reportType: 'other'});
-    const event = await this.identity.sign(unsigned);
-    await this.publishOptimistic(event);
-  }
-
-  /** Owner action: block a commenter (republish the owner's NIP-51 mute list with them added). */
-  async blockCommenter(pubkey: string): Promise<void> {
-    if (!this.identity || !this.myPubkey) return;
-    const current = blockedPubkeys(this.deps.store, this.myPubkey);
-    if (current.has(pubkey)) return;
-    current.add(pubkey);
-    const event = await this.identity.sign(buildMuteList([...current]));
-    await this.publishOptimistic(event);
-  }
-
-  /** Owner action: unblock a commenter. */
-  async unblockCommenter(pubkey: string): Promise<void> {
-    if (!this.identity || !this.myPubkey) return;
-    const current = blockedPubkeys(this.deps.store, this.myPubkey);
-    if (!current.has(pubkey)) return;
-    current.delete(pubkey);
-    const event = await this.identity.sign(buildMuteList([...current]));
-    await this.publishOptimistic(event);
+    return partitionThread(tree, ev => isModeratorHidden(ev, modHides));
   }
 
   // ── Moderator-global actions (Phase C) ────────────────────────────────────────────────
@@ -627,9 +617,34 @@ export class AppRuntime {
     return {pubkey: ev.pubkey, content: ev.content, name};
   }
 
-  /** Thread of kind-1111 comments under a channel broadcast message (owner-moderated). */
+  /**
+   * Thread of kind-1111 comments under a channel broadcast message. The CHANNEL OWNER is
+   * sovereign over their channel and may hide comments within it; those hides are honoured here
+   * (scoped to this channel's owner). Community moderators have no authority inside channels.
+   */
   getChannelThread(messageId: string): CommentNode[] {
-    return this.moderatedThread(messageId).visible;
+    const visible = this.moderatedThread(messageId).visible;
+    const owner = this.channelOwnerForMessage(messageId);
+    if (!owner) return visible;
+    const hidden = ownerReportedIds(this.deps.store, owner);
+    return hidden.size ? partitionThread(visible, ev => hidden.has(ev.id)).visible : visible;
+  }
+
+  /** Resolve the owning pubkey of the channel a broadcast message belongs to (else ''). */
+  private channelOwnerForMessage(messageId: string): string {
+    const msg = this.deps.store.getById(messageId);
+    const channelId = msg ? messageChannelId(msg) : null;
+    return channelId ? channelOwnerOf(channelId) : '';
+  }
+
+  /**
+   * Channel-owner action: hide a post or comment within the owner's channel by publishing a
+   * kind-1984 report (recorded + reviewable). Honoured only inside that channel.
+   */
+  async channelOwnerHide(targetId: string, authorPubkey?: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey}));
+    await this.publishOptimistic(event);
   }
 
   /** Post a signed (non-anonymous) comment on a channel broadcast message. */
@@ -647,7 +662,12 @@ export class AppRuntime {
   }
 
   getChannelMessages(channelId: string): Event[] {
-    return channelMessages(this.deps.store, channelId);
+    const msgs = channelMessages(this.deps.store, channelId);
+    // Honour the channel owner's hides within their own channel.
+    const owner = channelOwnerOf(channelId);
+    if (!owner) return msgs;
+    const hidden = ownerReportedIds(this.deps.store, owner);
+    return hidden.size ? msgs.filter(m => !hidden.has(m.id)) : msgs;
   }
 
   getProfile(pubkey: string): Profile {
@@ -658,7 +678,9 @@ export class AppRuntime {
       pubkey === this.myPubkey
         ? this.displayNames.getMyName()
         : this.displayNames.nameFor(pubkey);
-    return localName ? {...profile, name: localName} : profile;
+    const gradient = this.gradientFor(pubkey);
+    const overlaid = localName ? {...profile, name: localName} : profile;
+    return gradient ? {...overlaid, gradient} : overlaid;
   }
 
   /** The viewer's own (editable, relay-blind) display name. */
@@ -672,15 +694,15 @@ export class AppRuntime {
     this.emit();
   }
 
-  /** Wrap outgoing authored content with the viewer's display-name header (relay-blind). */
+  /** Wrap outgoing authored content with the viewer's identity headers (display name + gradient). */
   private withMyName(content: string): string {
-    return encodeNameHeader(content, this.displayNames.getMyName());
+    return encodeIdentityHeader(content, this.displayNames.getMyName(), this.gradients.myWire());
   }
 
-  /** Learn an author's embedded display name from any plaintext authored content. */
+  /** Learn an author's embedded display name + gradient from any plaintext authored content. */
   private learnNameFrom(event: Event): void {
-    // Gift wraps are encrypted (DM names are learned post-decrypt); only these plaintext
-    // authored kinds carry the SOH name header.
+    // Gift wraps are encrypted (DM identity is learned post-decrypt); only these plaintext
+    // authored kinds carry the SOH identity headers.
     if (
       event.kind !== Kind.Post &&
       event.kind !== Kind.Article &&
@@ -691,6 +713,26 @@ export class AppRuntime {
     }
     const {name} = decodeNameHeader(event.content);
     if (name) void this.displayNames.learn(event.pubkey, name, event.created_at);
+    const wire = decodeGradientHeader(event.content);
+    if (wire) void this.gradients.learn(event.pubkey, wire, event.created_at);
+  }
+
+  /** The viewer's own gradient (null → render the seed-derived default). */
+  getMyGradient(): GradientSpec | null {
+    return this.gradients.getMyGradient();
+  }
+
+  /** Set or change the viewer's identity gradient (relay-blind; rides their next authored content). */
+  async setMyGradient(spec: GradientSpec): Promise<void> {
+    await this.gradients.setMyGradient(spec);
+    this.emit();
+  }
+
+  /** The crafted gradient known for `pubkey`, or undefined (renderer falls back to the seed). */
+  gradientFor(pubkey: string): GradientSpec | undefined {
+    return pubkey === this.myPubkey
+      ? this.gradients.getMyGradient() ?? undefined
+      : this.gradients.gradientFor(pubkey);
   }
 
   getPinnedHistory(postId: string, postAuthor: string): PinnedCommentHistory {
@@ -727,10 +769,10 @@ export class AppRuntime {
    * Channels the user is subscribed to (NIP-51 kind-10009), unioned with channels they own
    * (an owner is implicitly subscribed to their own channel).
    */
-  private subscribedChannelSet(): string[] {
+  private subscribedChannelSet(channels: Channel[] = this.listChannels()): string[] {
     const subscribed = new Set(subscribedChannelIds(this.deps.store, this.myPubkey));
     if (this.myPubkey) {
-      for (const ch of this.listChannels()) {
+      for (const ch of channels) {
         if (ch.owner === this.myPubkey) subscribed.add(ch.id);
       }
     }
@@ -797,7 +839,8 @@ export class AppRuntime {
     if (!this.identity) {
       return;
     }
-    const event = await signChannelMessage(this.identity, channelId, content);
+    // Carry the broadcaster's relay-blind identity (name + gradient) inside the message, like posts.
+    const event = await signChannelMessage(this.identity, channelId, this.withMyName(content));
     await this.publishOptimistic(event);
   }
 
@@ -950,16 +993,28 @@ export class AppRuntime {
       this.inbox = [];
       return;
     }
+    // Only decrypt wraps we haven't seen before — decryption is the expensive step, and wraps are
+    // immutable, so a wrap decrypted once never needs re-decrypting (audit finding #2).
     const wraps = this.deps.store.query({kinds: [Kind.GiftWrap]});
-    const messages = await this.identity.readInbox(wraps);
-    // Strip the relay-blind display-name header from each message, learning the sender's name.
-    for (const m of messages) {
-      const {name, text} = decodeNameHeader(m.text);
-      if (name) await this.displayNames.learn(m.sender, name);
-      m.text = text;
+    const fresh = wraps.filter(w => !this.seenWrapIds.has(w.id));
+    if (fresh.length > 0) {
+      const newMessages = await this.identity.readInbox(fresh);
+      // Mark every fresh wrap seen — including undecryptable ones (not in newMessages), so we
+      // never attempt them again.
+      for (const w of fresh) this.seenWrapIds.add(w.id);
+      // Strip the relay-blind identity headers, learning each sender's name + gradient (once).
+      for (const m of newMessages) {
+        const wire = decodeGradientHeader(m.text);
+        if (wire) await this.gradients.learn(m.sender, wire, m.createdAt);
+        const {name, text} = decodeNameHeader(m.text);
+        if (name) await this.displayNames.learn(m.sender, name);
+        m.text = text;
+        this.decryptedWraps.set(m.id, m);
+      }
     }
+    const messages = [...this.decryptedWraps.values()];
     this.inbox = this.mergeSent(buildConversations(messages));
-    this.emit();
+    this.emitDeferred();
   }
 
   /**
@@ -1019,8 +1074,8 @@ export class AppRuntime {
     await this.refreshInbox(); // show it right away
 
     try {
-      // Embed our display name (if set) inside the encrypted DM — the relay never sees it.
-      const body = encodeNameHeader(text, this.displayNames.getMyName());
+      // Embed our identity (display name + gradient, if set) inside the encrypted DM — relay-blind.
+      const body = encodeIdentityHeader(text, this.displayNames.getMyName(), this.gradients.myWire());
       const wrap = await this.identity.sealDM(peerPubkey, body); // mines PoW (can take a while)
       const result = await this.deps.publish?.(wrap);
       this.deps.store.save(wrap);
@@ -1033,9 +1088,9 @@ export class AppRuntime {
     await this.refreshInbox(); // reflect the final status
   }
 
-  subscribe(listener: (snapshot: AppSnapshot) => void): () => void {
+  subscribe(listener: (snapshot: AppSnapshot, urgent: boolean) => void): () => void {
     this.listeners.add(listener);
-    listener(this.getSnapshot());
+    listener(this.getSnapshot(), true);
     return () => this.listeners.delete(listener);
   }
 
@@ -1065,6 +1120,7 @@ export class AppRuntime {
     session: Session,
     standardPin: string,
     duressPin: string,
+    gradient?: GradientSpec,
   ): Promise<void> {
     if (!this.identity || !this.pins || !this.deps.secureStorage) {
       throw new Error('secure storage unavailable; cannot enroll on this build');
@@ -1077,6 +1133,8 @@ export class AppRuntime {
     // to this community's relay rather than the build-time default.
     await this.communities?.upsert(toEnrolledCommunity(session.community));
     await this.pins.setPins(standardPin, duressPin);
+    // Persist the identity gradient chosen during onboarding (editable later from the profile).
+    if (gradient) await this.gradients.setMyGradient(gradient);
 
     // Mark enrolled now — credentials are persisted. Even if publish fails below,
     // the pending bind will be retried by onRelayConnected() when Tor reconnects.
@@ -1111,6 +1169,8 @@ export class AppRuntime {
       this.enrolled = await this.identity.isEnrolled(); // duress cleared it
       this.myPubkey = undefined;
       this.inbox = []; // DM wraps are wiped with the cache
+      this.decryptedWraps.clear(); // drop decrypted plaintext + seen-set with the wiped cache
+      this.seenWrapIds.clear();
       this.sentByPeer.clear();
       void this.saveSentMessages();
     }
@@ -1147,12 +1207,15 @@ export class AppRuntime {
     this.enrolled = false;
     this.myPubkey = undefined;
     this.inbox = [];
+    this.decryptedWraps.clear();
+    this.seenWrapIds.clear();
+    this.sentByPeer.clear();
     this.emit();
   }
 
   /** Call when the cache changes (e.g. RelayClient.onEvent) to refresh the feed. */
   notifyStoreChanged(): void {
-    this.emit();
+    this.emitDeferred();
   }
 
   /**
@@ -1341,12 +1404,34 @@ export class AppRuntime {
     this.autolock.dispose();
     for (const timer of this.confirmTimers) clearTimeout(timer);
     this.confirmTimers.clear();
+    if (this._deferredTimer !== undefined) {
+      clearTimeout(this._deferredTimer);
+      this._deferredTimer = undefined;
+    }
   }
 
-  private emit(): void {
+  private _deferredTimer: ReturnType<typeof setTimeout> | undefined;
+
+  // Deferred variant: coalesces rapid relay-event bursts (initial sync, firehose) into at most one
+  // render per RELAY_EMIT_THROTTLE_MS. The whole component tree re-renders on each emit and the old
+  // architecture runs render + touch dispatch on ONE JS thread, so during a burst (cold-start sync,
+  // reconnect, rapid posting) this throttle is what keeps the thread free enough to process taps —
+  // measured: tap/back stayed unresponsive for seconds while a cold-start firehose hammered emits at
+  // 100ms. 250ms cuts the burst render load ~2.5× (feed still updates 4×/s — imperceptible for
+  // reading) while leaving idle windows for touch. User actions call emit() directly (instant).
+  private static readonly RELAY_EMIT_THROTTLE_MS = 250;
+  private emitDeferred(): void {
+    if (this._deferredTimer !== undefined) return;
+    this._deferredTimer = setTimeout(() => {
+      this._deferredTimer = undefined;
+      this.emit(false); // relay firehose — non-urgent
+    }, AppRuntime.RELAY_EMIT_THROTTLE_MS);
+  }
+
+  private emit(urgent = true): void {
     const snapshot = this.getSnapshot();
     for (const listener of this.listeners) {
-      listener(snapshot);
+      listener(snapshot, urgent);
     }
   }
 }

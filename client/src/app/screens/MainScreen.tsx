@@ -6,7 +6,7 @@
  * Channels: list channels, create new channel, open channel for reading/broadcasting.
  * Messages: DM inbox and conversation view.
  */
-import React, {useEffect, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const TAGS_STORAGE_KEY = 'stiq_selected_tags';
@@ -33,6 +33,11 @@ function npubFor(pubkey: string): string {
   } catch {
     return pubkey;
   }
+}
+
+/** Total comments in a thread, including nested replies. */
+function countComments(nodes: CommentNode[]): number {
+  return nodes.reduce((sum, n) => sum + 1 + countComments(n.children), 0);
 }
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 import {SafeWebView} from '../../ui/SafeWebView';
@@ -64,6 +69,7 @@ import type {Event} from 'nostr-tools/pure';
 import type {Profile} from '../../profile/profile';
 import {ProfileScreen} from '../../profile/components/ProfileScreen';
 import {SettingsScreen} from './SettingsScreen';
+import {GradientAvatar} from '../../ui/GradientAvatar';
 import {useTheme} from '../../ui/theme';
 import {GuideAndLog} from './GuideAndLog';
 import type {PinnedCommentHistory} from '../../feed/pinned';
@@ -102,10 +108,6 @@ export interface MainScreenProps {
   onGetThread: (postId: string) => CommentNode[];
   onGetChannelMessages: (channelId: string) => Event[];
   onComment?: (content: string, rootId: string, rootPubkey: string, rootKind: number, parentId: string, parentPubkey: string, parentKind: number) => void;
-  /** Owner moderation: move a comment to the mod log (publish a report). */
-  onModerateComment?: (commentId: string, commentAuthorPubkey: string) => void;
-  /** Owner moderation: block a commenter on the owner's content. */
-  onBlockCommenter?: (pubkey: string) => void;
   onSetPinnedComment?: (postId: string, postAuthorPubkey: string, postKind: number, content: string) => void;
   onGetProfile?: (pubkey: string) => Profile;
   /** Look up a learned display name for a peer's hex pubkey. */
@@ -115,6 +117,8 @@ export interface MainScreenProps {
   onGetModLog?: () => import('../../moderation/modlog').ModLogEntry[];
   /** Moderator action on a feed post (hide it, or hide its author globally). */
   onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
+  /** Channel-owner action: hide a message/comment within the owner's own channel. */
+  onChannelOwnerHide?: (targetId: string, authorPubkey?: string) => void;
   /** Moderator: restore a hidden post/comment, or unhide a user, from the mod log. */
   onModerationRestore?: (
     targetId: string,
@@ -123,6 +127,8 @@ export interface MainScreenProps {
   ) => void;
   draftStore?: DraftStoreApi;
   onSetDisplayName?: (name: string) => void;
+  /** Set or change the viewer's identity gradient. */
+  onSetGradient?: (spec: import('../../media/gradient').GradientSpec) => void;
   /** Look up a single cached event for Nostr link preview cards. */
   onGetEvent?: (id: string) => {pubkey: string; content: string; name?: string} | null;
   /** Thread of kind-1111 comments under a channel broadcast message. */
@@ -208,17 +214,17 @@ export function MainScreen({
   onGetThread,
   onGetChannelMessages,
   onComment,
-  onModerateComment,
-  onBlockCommenter,
   onSetPinnedComment,
   onGetProfile,
   onGetPinnedHistory,
   onGetGuide,
   onGetModLog,
   onModeratePost,
+  onChannelOwnerHide,
   onModerationRestore,
   draftStore,
   onSetDisplayName,
+  onSetGradient,
   onGetDisplayName,
   pinEnabled,
   onSetPinEnabled,
@@ -261,6 +267,7 @@ export function MainScreen({
   const feedListRef = useRef<FlatList<FeedItem>>(null);
   const feedScroll = useScrollChrome();
   const [sort, setSort] = useState<SortMode>('hot');
+  const [feedLimit, setFeedLimit] = useState(25);
   // Multi-select tag filter (AND). Selected tags are kept in selection order and rendered first.
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
 
@@ -272,7 +279,6 @@ export function MainScreen({
       }
     });
   }, []);
-
   const toggleTag = (t: string): void =>
     setSelectedTags(prev => {
       const next = prev.includes(t) ? prev.filter(x => x !== t) : [...prev, t];
@@ -281,6 +287,8 @@ export function MainScreen({
     });
   const [searchQuery, setSearchQuery] = useState('');
   const [searchActive, setSearchActive] = useState(false);
+  // Reset feed pagination whenever search/sort/tags change (declared after searchActive/searchQuery).
+  useEffect(() => { setFeedLimit(25); }, [sort, searchActive, searchQuery, selectedTags]);
   const [searchTimeLabel, setSearchTimeLabel] = useState<string | null>(null);
   // Custom date range (overrides presets when set). 'from'/'to' are unix seconds; to=now if open-ended.
   const [customRange, setCustomRange] = useState<TimeRange | null>(null);
@@ -334,23 +342,76 @@ export function MainScreen({
   }, [openGroupId, onOpenGroup, onCloseGroup]);
 
   // Tag chips: selected → pinned community tags → rest by frequency.
-  const allTags = feedTags(feed.items);
-  const communityTagSet = new Set(tagPolicy?.communityTags ?? []);
-  const pinCommunity = tagPolicy?.pinCommunityTags !== false;
-  // Ensure community tags appear even if no post carries them yet.
-  const extraCommunityTags = (tagPolicy?.communityTags ?? [])
-    .filter(t => !allTags.find(tc => tc.tag === t))
-    .map(t => ({tag: t, count: 0}));
-  const allTagsWithCommunity = [...allTags, ...extraCommunityTags];
-  const orderedTags = [
-    ...selectedTags.map(t => allTagsWithCommunity.find(tc => tc.tag === t) ?? {tag: t, count: 0}),
+  // Gated on the feed tab AND memoised so feedTags()/sort/search never run while the user is on the
+  // Messages/Log/Settings tabs (where the feed isn't shown) — a relay snapshot there does no feed work.
+  const onFeedTab = tab === 'feed';
+  const allTagsWithCommunity = useMemo(() => {
+    if (!onFeedTab) return {allTags: [] as {tag: string; count: number}[], communityTagSet: new Set<string>(), pinCommunity: true};
+    const allTags = feedTags(feed.items);
+    const communityTagSet = new Set(tagPolicy?.communityTags ?? []);
+    const pinCommunity = tagPolicy?.pinCommunityTags !== false;
+    const extraCommunityTags = (tagPolicy?.communityTags ?? [])
+      .filter(t => !allTags.find(tc => tc.tag === t))
+      .map(t => ({tag: t, count: 0}));
+    return {allTags: [...allTags, ...extraCommunityTags], communityTagSet, pinCommunity};
+  }, [onFeedTab, feed.items, tagPolicy]);
+  const {allTags, communityTagSet, pinCommunity} = allTagsWithCommunity;
+  const orderedTags = useMemo(() => [
+    ...selectedTags.map(t => allTags.find(tc => tc.tag === t) ?? {tag: t, count: 0}),
     ...(pinCommunity
-      ? allTagsWithCommunity.filter(tc => !selectedTags.includes(tc.tag) && communityTagSet.has(tc.tag))
+      ? allTags.filter(tc => !selectedTags.includes(tc.tag) && communityTagSet.has(tc.tag))
       : []),
-    ...allTagsWithCommunity.filter(tc => !selectedTags.includes(tc.tag) && (!pinCommunity || !communityTagSet.has(tc.tag))),
-  ];
-  const searched = searchActive ? searchFeed(feed.items, searchQuery, searchTimeRange) : feed.items;
-  const arranged = arrangeFeed(searched, {tags: selectedTags, sort});
+    ...allTags.filter(tc => !selectedTags.includes(tc.tag) && (!pinCommunity || !communityTagSet.has(tc.tag))),
+  ], [allTags, communityTagSet, pinCommunity, selectedTags]);
+
+  // searched/arranged are memoised + feed-tab-gated: FlatList gets a stable `data` reference when
+  // sort/tags/feed haven't changed, and no sort/search work runs on other tabs.
+  const searched = useMemo(
+    () => (!onFeedTab ? [] : searchActive ? searchFeed(feed.items, searchQuery, searchTimeRange) : feed.items),
+    [onFeedTab, feed.items, searchActive, searchQuery, searchTimeRange],
+  );
+  const arranged = useMemo(
+    () => (onFeedTab ? arrangeFeed(searched, {tags: selectedTags, sort}) : searched),
+    [onFeedTab, searched, selectedTags, sort],
+  );
+  // Paginated slice of arranged — default 25 items, "Load more" adds 25 at a time.
+  const pagedItems = useMemo(() => arranged.slice(0, feedLimit), [arranged, feedLimit]);
+  const hasMoreFeed = onFeedTab && arranged.length > feedLimit;
+
+  // Return-to-reading: remember which post the user opened (by id, not index — the live feed can
+  // re-sort while the thread is open) so Back re-centres THAT post in the viewport. The feed list
+  // stays mounted (laid out under the thread overlay), so this is a pure scroll — no list re-render.
+  const lastReadIdRef = useRef<string | null>(null);
+  const prevOpenPostRef = useRef<FeedItem | null>(null);
+  // Latest paged items in a ref so the Back effect resolves the post's CURRENT index without
+  // re-subscribing on every snapshot.
+  const pagedItemsRef = useRef(pagedItems);
+  pagedItemsRef.current = pagedItems;
+  const openPostFromFeed = useCallback((item: FeedItem) => {
+    lastReadIdRef.current = item.id;
+    setOpenPost(item);
+  }, []);
+  useEffect(() => {
+    const wasOpen = prevOpenPostRef.current;
+    prevOpenPostRef.current = openPost;
+    if (wasOpen && !openPost && lastReadIdRef.current) {
+      const id = lastReadIdRef.current;
+      lastReadIdRef.current = null;
+      const index = pagedItemsRef.current.findIndex(p => p.id === id);
+      if (index < 0) return; // opened from a profile/embed, or scrolled out of the paged window
+      // Centre the just-read post. Try after a short delay (the list needs a tick to settle once the
+      // thread overlay unmounts), and retry once — scrollToIndex is a no-op if fired too early.
+      const centre = (): void => {
+        try {
+          feedListRef.current?.scrollToIndex({index, viewPosition: 0.5, animated: true});
+        } catch {
+          // FeedList's onScrollToIndexFailed handles the rare not-yet-measured index.
+        }
+      };
+      setTimeout(centre, 120);
+      setTimeout(centre, 400);
+    }
+  }, [openPost]);
   // Existing conversation, or a synthetic empty one when starting a brand-new DM from a profile.
   const openConversation =
     openPeer != null
@@ -368,16 +429,80 @@ export function MainScreen({
     setOpenPeer(pubkey);
   };
   const openChannel = channels.find(c => c.id === openChannelId) ?? null;
-  const channelMsgs = openChannelId ? onGetChannelMessages(openChannelId) : [];
-  const threadNodes: CommentNode[] = openPost ? onGetThread(openPost.id) : [];
-  const pinnedHistory = openPost && onGetPinnedHistory
-    ? onGetPinnedHistory(openPost.id, openPost.authorPubkey)
-    : null;
-  const guide = onGetGuide?.() ?? null;
+
+  // These delegate to the runtime and do full store scans producing fresh objects. Memoise them on
+  // [open-id, feed] (feed identity changes once per snapshot) so they recompute only when the store
+  // actually changed — NOT on every local re-render (composer keystrokes, expand/collapse). The
+  // callbacks are excluded from deps: they delegate to the current runtime, and including their
+  // ever-changing identity would defeat the memo.
+  /* eslint-disable react-hooks/exhaustive-deps */
+  const channelMsgs = useMemo(
+    () => (openChannelId ? onGetChannelMessages(openChannelId) : []),
+    [openChannelId, feed],
+  );
+  const threadNodes: CommentNode[] = useMemo(
+    () => (openPost ? onGetThread(openPost.id) : []),
+    [openPost, feed],
+  );
+  const pinnedHistory = useMemo(
+    () => (openPost && onGetPinnedHistory ? onGetPinnedHistory(openPost.id, openPost.authorPubkey) : null),
+    [openPost, feed],
+  );
+  const guide = useMemo(() => (tab === 'log' ? onGetGuide?.() ?? null : null), [tab, feed]);
+  // Mod log is a full store scan — compute only while the Log tab is open, once per snapshot.
+  const modLog = useMemo(() => (tab === 'log' ? onGetModLog?.() ?? [] : []), [tab, feed]);
+  // The viewer's own profile (a store scan) is read by the header avatar AND the settings sheet.
+  // Build it once per snapshot instead of 3× per render.
+  const myProfile = useMemo(
+    () => (currentUserPubkey && onGetProfile ? onGetProfile(currentUserPubkey) : undefined),
+    [currentUserPubkey, feed],
+  );
+
+  // Memoised tab *elements*: when a relay snapshot re-renders MainScreen, these keep the same element
+  // reference (unless their own data changed), so React skips reconciling the whole subtree. Callbacks
+  // are intentionally excluded from deps — they delegate to the current runtime and would otherwise
+  // change identity every App render, defeating the memo.
+  const messagesContent = useMemo(() => {
+    if (tab !== 'messages') return null;
+    return openConversation ? (
+      <ConversationView
+        conversation={openConversation}
+        selfPubkey={currentUserPubkey ?? ''}
+        peerDisplayName={onGetDisplayName ? onGetDisplayName(openConversation.peer) : undefined}
+        peerGradient={onGetProfile?.(openConversation.peer)?.gradient}
+        onSend={text => onSendDm(openConversation.peer, text)}
+        onBack={() => setOpenPeer(null)}
+        onGetEvent={onGetEvent}
+      />
+    ) : (
+      <InboxList
+        conversations={inbox}
+        onOpen={setOpenPeer}
+        getPeerName={pubkey => onGetDisplayName?.(pubkey)}
+        getPeerGradient={pubkey => onGetProfile?.(pubkey)?.gradient}
+      />
+    );
+  }, [tab, openConversation, inbox, currentUserPubkey]);
+
+  const logContent = useMemo(() => {
+    if (tab !== 'log') return null;
+    return (
+      <GuideAndLog
+        log={feed.log}
+        isModerator={isModerator}
+        guideText={guide?.content}
+        guideTitle={guide?.title}
+        entries={modLog}
+        onRestore={onModerationRestore}
+      />
+    );
+  }, [tab, feed.log, isModerator, guide, modLog]);
+  /* eslint-enable react-hooks/exhaustive-deps */
 
   // Feed chrome (compose bar + sort/tag filters) lives INSIDE the feed list as its header,
   // so it simply scrolls away with the content and sits at the top — no show/hide animation.
-  const feedChrome = (
+  // Only built on the feed tab so its tag-chip mapping never runs while another tab is open.
+  const feedChrome = !onFeedTab ? null : (
     <View style={styles.chromeWrapper}>
       <View style={styles.feedActionBar}>
         <Pressable style={styles.writeBtn} onPress={startNewPost}>
@@ -441,20 +566,82 @@ export function MainScreen({
     </View>
   );
 
+  // Throttle the activity ping: at most once per 2 s so it doesn't block JS on every touch.
+  const lastActivityRef = React.useRef(0);
+  const handleTouchStart = React.useCallback((): void => {
+    const now = Date.now();
+    if (now - lastActivityRef.current > 2000) {
+      lastActivityRef.current = now;
+      onUserActivity?.();
+    }
+  }, [onUserActivity]);
+
+  // "Load more" footer rendered inside FeedList when there are hidden items.
+  const loadMoreFooter = hasMoreFeed ? (
+    <Pressable style={styles.loadMoreBtn} onPress={() => setFeedLimit(n => n + 25)}>
+      <Text style={styles.loadMoreText}>Load more</Text>
+    </Pressable>
+  ) : null;
+
+  // Profile overlay — memoised so relay snapshots don't re-render it (same pattern as messagesContent).
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const profileContent = useMemo(() => {
+    if (!openProfile) return null;
+    return (
+      <View style={[styles.flex, styles.profileOverlay]}>
+        <Pressable style={styles.backBtn} onPress={() => setOpenProfile(null)}>
+          <Text style={styles.backText}>← Back</Text>
+        </Pressable>
+        <ProfileScreen
+          profile={openProfile}
+          editable={openProfile.pubkey === currentUserPubkey}
+          onSaveName={openProfile.pubkey === currentUserPubkey ? onSetDisplayName : undefined}
+          onSetGradient={openProfile.pubkey === currentUserPubkey ? onSetGradient : undefined}
+          onOpenDM={openProfile.pubkey !== currentUserPubkey ? openDM : undefined}
+          onOpenChannel={id => {
+            setOpenProfile(null);
+            setTab('channels');
+            setOpenChannelId(id);
+          }}
+          onOpenPost={item => {
+            setOpenProfile(null);
+            setOpenPost(item);
+            setTab('feed');
+          }}
+        />
+      </View>
+    );
+  }, [openProfile, currentUserPubkey]);
+
   return (
-    <SafeAreaView style={styles.root} onTouchStart={onUserActivity}>
+    <SafeAreaView style={styles.root} onTouchStart={handleTouchStart}>
       <View style={styles.header}>
         <Pressable onPress={() => setSettingsOpen(true)} hitSlop={8}>
-          <Text style={styles.stiqTitle}>Stiq.</Text>
+          <Text style={styles.stiqTitle}>
+            Stiq<Text style={styles.stiqDot}>.</Text>
+          </Text>
         </Pressable>
+        {myProfile && (
+          <Pressable
+            accessibilityLabel="Your identity"
+            hitSlop={8}
+            onPress={() => setOpenProfile(myProfile)}>
+            <GradientAvatar
+              gradient={myProfile.gradient}
+              seed={myProfile.npub}
+              size={30}
+              ring
+            />
+          </Pressable>
+        )}
       </View>
       <SettingsScreen
         visible={settingsOpen}
         onClose={() => setSettingsOpen(false)}
-        profile={currentUserPubkey && onGetProfile ? onGetProfile(currentUserPubkey) : undefined}
+        profile={myProfile}
         onOpenProfile={() => {
-          if (currentUserPubkey && onGetProfile) {
-            setOpenProfile(onGetProfile(currentUserPubkey));
+          if (myProfile) {
+            setOpenProfile(myProfile);
           }
         }}
         onOpenDrafts={() => { void openDrafts(); }}
@@ -583,7 +770,12 @@ export function MainScreen({
       </Modal>
 
       {/* ── Feed tab ── */}
-      {tab === 'feed' && !openPost && (
+      {tab === 'feed' && (
+      <>
+        {/* Feed list stays fully mounted AND laid out while a thread is open (the thread renders as
+            an absolute overlay below). On Android `display:none` resets a FlatList's scroll offset,
+            so we must NOT hide it — keeping it laid out preserves the native scroll position and lets
+            scrollToIndex re-centre the just-read post on Back. */}
         <View style={styles.flex}>
           {/* Search bar — shown when active, replaces chrome */}
           {searchActive && (
@@ -679,8 +871,9 @@ export function MainScreen({
           )}
           <FeedList
             ref={feedListRef}
-            items={arranged}
+            items={pagedItems}
             header={!searchActive ? feedChrome : null}
+            footer={loadMoreFooter}
             sendStatus={sendStatus}
             onScroll={feedScroll.onScroll}
             onVote={onVote}
@@ -690,7 +883,7 @@ export function MainScreen({
               const item = feed.items.find(f => f.id === id);
               if (item) setOpenPost(item);
             }}
-            onItemPress={setOpenPost}
+            onItemPress={openPostFromFeed}
             onRetry={onRetry}
             onCancel={onCancelSend}
             onAuthorPress={onGetProfile ? pubkey => {
@@ -706,9 +899,8 @@ export function MainScreen({
             onPress={() => feedListRef.current?.scrollToOffset({offset: 0, animated: true})}
           />
         </View>
-      )}
-      {tab === 'feed' && openPost && (
-        <View style={styles.flex}>
+        {openPost && (
+        <View style={[styles.flex, styles.threadOverlay]}>
           <View style={styles.threadHeader}>
             <Pressable style={styles.backBtn} onPress={() => { setOpenPost(null); setReplyTarget(null); }}>
               <Text style={styles.backText}>← Back</Text>
@@ -718,19 +910,8 @@ export function MainScreen({
             nodes={threadNodes}
             onReply={node => setReplyTarget(node)}
             getAuthorName={ev => onGetProfile?.(ev.pubkey)?.name ?? null}
-            canModerate={!!currentUserPubkey && currentUserPubkey === openPost.authorPubkey}
-            onModerate={ev => {
-              Alert.alert('Move to mod log?', 'This comment will be hidden from everyone on this post.', [
-                {text: 'Cancel', style: 'cancel'},
-                {text: 'Hide', style: 'destructive', onPress: () => onModerateComment?.(ev.id, ev.pubkey)},
-              ]);
-            }}
-            onBlock={ev => {
-              Alert.alert('Block this user?', 'Their comments on your posts will be hidden from everyone.', [
-                {text: 'Cancel', style: 'cancel'},
-                {text: 'Block', style: 'destructive', onPress: () => onBlockCommenter?.(ev.pubkey)},
-              ]);
-            }}
+            getAuthorGradient={ev => onGetProfile?.(ev.pubkey)?.gradient}
+            onAuthorPress={onGetProfile ? pubkey => setOpenProfile(onGetProfile(pubkey)) : undefined}
             isModerator={isModerator}
             onModeratorHide={ev => {
               Alert.alert('Hide this comment?', 'It will be hidden community-wide and logged in the mod log.', [
@@ -748,16 +929,34 @@ export function MainScreen({
               <View>
                 {/* Post body — prominent */}
                 <View style={styles.postBody}>
-                  {/* Author — display name when known, else shortened npub. Tap to open profile. */}
+                  {/* Author — gradient identity + display name above shortened npub. Tap to open profile. */}
                   <Pressable
+                    style={styles.postAuthorRow}
                     onPress={() => {
                       if (onGetProfile) setOpenProfile(onGetProfile(openPost.authorPubkey));
                     }}
                     hitSlop={6}>
-                    <Text style={styles.postBodyAuthor}>
-                      {onGetProfile?.(openPost.authorPubkey)?.name?.trim() ||
-                        `${openPost.author.slice(0, 12)}…${openPost.author.slice(-4)}`}
-                    </Text>
+                    <GradientAvatar
+                      gradient={onGetProfile?.(openPost.authorPubkey)?.gradient}
+                      seed={openPost.author}
+                      size={44}
+                    />
+                    <View style={styles.postAuthorText}>
+                      {onGetProfile?.(openPost.authorPubkey)?.name?.trim() ? (
+                        <>
+                          <Text style={styles.postAuthorName} numberOfLines={1}>
+                            {onGetProfile(openPost.authorPubkey).name!.trim()}
+                          </Text>
+                          <Text style={styles.postAuthorNpub} numberOfLines={1}>
+                            {`${openPost.author.slice(0, 12)}…${openPost.author.slice(-4)}`}
+                          </Text>
+                        </>
+                      ) : (
+                        <Text style={styles.postAuthorNpubOnly} numberOfLines={1}>
+                          {`${openPost.author.slice(0, 12)}…${openPost.author.slice(-4)}`}
+                        </Text>
+                      )}
+                    </View>
                   </Pressable>
                   {openPost.title ? (
                     <Text style={styles.postBodyTitle}>{openPost.title}</Text>
@@ -770,9 +969,21 @@ export function MainScreen({
                       if (item) setOpenPost(item);
                     }}
                   />
-                  <Text style={styles.postBodyMeta}>
-                    {new Date(openPost.createdAt * 1000).toLocaleDateString(undefined, {year: 'numeric', month: 'short', day: 'numeric'})}
-                  </Text>
+                  {/* Vote + date */}
+                  <View style={styles.postDetailFooter}>
+                    <Pressable
+                      style={styles.postVoteBtn}
+                      hitSlop={8}
+                      onPress={() => onVote(openPost.id, openPost.authorPubkey, 'up')}>
+                      <Text style={styles.postVoteArrow}>▲</Text>
+                      <Text style={styles.postVoteText}>
+                        {openPost.score > 0 ? `+${openPost.score}` : openPost.score}
+                      </Text>
+                    </Pressable>
+                    <Text style={styles.postBodyMeta}>
+                      {new Date(openPost.createdAt * 1000).toLocaleDateString(undefined, {year: 'numeric', month: 'short', day: 'numeric'})}
+                    </Text>
+                  </View>
                 </View>
                 {/* Pinned note — shown to everyone */}
                 {pinnedHistory?.latest && (
@@ -796,7 +1007,9 @@ export function MainScreen({
                 )}
                 {/* Comments section label */}
                 <View style={styles.commentsDivider}>
-                  <Text style={styles.commentsDividerText}>Comments</Text>
+                  <Text style={styles.commentsDividerText}>COMMENTS</Text>
+                  <Text style={styles.commentsDividerCount}>· {countComments(threadNodes)}</Text>
+                  <View style={styles.commentsDividerRule} />
                 </View>
               </View>
             }
@@ -804,6 +1017,7 @@ export function MainScreen({
           {onComment && (
             <CommentComposer
               placeholder={replyTarget ? `Reply to comment…` : 'Add a comment…'}
+              submitLabel={replyTarget ? 'Reply' : 'Comment'}
               onSubmit={text => {
                 const parent = replyTarget
                   ? {id: replyTarget.event.id, pubkey: replyTarget.event.pubkey, kind: replyTarget.event.kind}
@@ -818,11 +1032,14 @@ export function MainScreen({
               <Text style={styles.pinnedLabel}>📌 Pinned note</Text>
               <CommentComposer
                 placeholder="Add a pinned note for this post…"
+                submitLabel="Pin note"
                 onSubmit={text => onSetPinnedComment(openPost.id, openPost.authorPubkey, openPost.kind, text)}
               />
             </View>
           )}
         </View>
+        )}
+      </>
       )}
 
       {/* ── Channels tab ── */}
@@ -844,17 +1061,20 @@ export function MainScreen({
           />
           {groups.length > 0 && (
             <View>
-              <Text style={[styles.channelHeading, styles.groupsHeading]}>Managed groups</Text>
+              <Text style={styles.channelSection}>MANAGED GROUPS</Text>
               {groups.map(g => (
                 <Pressable
                   key={g.id}
-                  style={styles.groupRow}
+                  style={styles.channelRow}
                   onPress={() => setOpenGroupId(g.id)}
                   accessibilityLabel={`open-group-${g.id}`}>
-                  <View style={styles.groupBadge}><Text style={styles.groupBadgeText}>NIP-29</Text></View>
-                  <View style={{flex: 1}}>
-                    <Text style={styles.groupName} numberOfLines={1}>{g.name}</Text>
-                    <Text style={styles.groupMeta}>
+                  <GradientAvatar seed={g.id} size={52} radius={radius.lg} />
+                  <View style={styles.channelRowBody}>
+                    <View style={styles.channelRowInner}>
+                      <Text style={styles.channelName} numberOfLines={1}>{g.name}</Text>
+                      <View style={styles.groupBadge}><Text style={styles.groupBadgeText}>NIP-29</Text></View>
+                    </View>
+                    <Text style={styles.channelAbout} numberOfLines={1}>
                       {g.memberCount} member{g.memberCount === 1 ? '' : 's'}{g.isAdmin ? ' · admin' : ''}
                     </Text>
                   </View>
@@ -934,8 +1154,10 @@ export function MainScreen({
             onGetEvent={onGetEvent}
             onGetChannelThread={onGetChannelThread}
             onPostChannelComment={onPostChannelComment}
-            isModerator={isModerator}
-            onModerate={onModeratePost}
+            canModerate={openChannel.owner === currentUserPubkey}
+            onModerate={(id, authorPubkey) => onChannelOwnerHide?.(id, authorPubkey)}
+            getAuthorName={pubkey => onGetProfile?.(pubkey)?.name}
+            getAuthorGradient={pubkey => onGetProfile?.(pubkey)?.gradient}
           />
         </View>
       )}
@@ -955,56 +1177,13 @@ export function MainScreen({
       )}
 
       {/* ── Messages tab ── */}
-      {tab === 'messages' &&
-        (openConversation ? (
-          <ConversationView
-            conversation={openConversation}
-            selfPubkey={currentUserPubkey ?? ''}
-            peerDisplayName={onGetDisplayName ? onGetDisplayName(openConversation.peer) : undefined}
-            onSend={text => onSendDm(openConversation.peer, text)}
-            onBack={() => setOpenPeer(null)}
-            onGetEvent={onGetEvent}
-          />
-        ) : (
-          <InboxList conversations={inbox} onOpen={setOpenPeer} />
-        ))}
+      {messagesContent}
 
       {/* ── Profile overlay ── */}
-      {openProfile && (
-        <View style={[styles.flex, styles.profileOverlay]}>
-          <Pressable style={styles.backBtn} onPress={() => setOpenProfile(null)}>
-            <Text style={styles.backText}>← Back</Text>
-          </Pressable>
-          <ProfileScreen
-            profile={openProfile}
-            editable={openProfile.pubkey === currentUserPubkey}
-            onSaveName={openProfile.pubkey === currentUserPubkey ? onSetDisplayName : undefined}
-            onOpenDM={openProfile.pubkey !== currentUserPubkey ? openDM : undefined}
-            onOpenChannel={id => {
-              setOpenProfile(null);
-              setTab('channels');
-              setOpenChannelId(id);
-            }}
-            onOpenPost={item => {
-              setOpenProfile(null);
-              setOpenPost(item);
-              setTab('feed');
-            }}
-          />
-        </View>
-      )}
+      {profileContent}
 
       {/* ── Moderation / guide log tab ── */}
-      {tab === 'log' && (
-        <GuideAndLog
-          log={feed.log}
-          isModerator={isModerator}
-          guideText={guide?.content}
-          guideTitle={guide?.title}
-          entries={onGetModLog?.()}
-          onRestore={onModerationRestore}
-        />
-      )}
+      {logContent}
     </SafeAreaView>
   );
 }
@@ -1120,22 +1299,25 @@ function ChannelList({
         const isSubscribed = subs.has(item.id);
         return (
           <Pressable style={styles.channelRow} onPress={() => onOpen(item.id)}>
-            <View style={styles.channelRowInner}>
-              <Text style={styles.channelName}>{item.name}</Text>
-              {isOwner ? (
-                <View style={styles.ownerBadge}><Text style={styles.ownerBadgeText}>Owner</Text></View>
-              ) : (onSubscribe || onUnsubscribe) ? (
-                <Pressable
-                  style={[styles.subBtn, isSubscribed && styles.subBtnActive]}
-                  hitSlop={6}
-                  onPress={() => (isSubscribed ? onUnsubscribe?.(item.id) : onSubscribe?.(item.id))}>
-                  <Text style={[styles.subBtnText, isSubscribed && styles.subBtnTextActive]}>
-                    {isSubscribed ? '✓ Subscribed' : '+ Subscribe'}
-                  </Text>
-                </Pressable>
-              ) : null}
+            <GradientAvatar seed={item.id} size={52} radius={radius.lg} />
+            <View style={styles.channelRowBody}>
+              <View style={styles.channelRowInner}>
+                <Text style={styles.channelName} numberOfLines={1}>{item.name}</Text>
+                {isOwner ? (
+                  <View style={styles.ownerBadge}><Text style={styles.ownerBadgeText}>Owner</Text></View>
+                ) : (onSubscribe || onUnsubscribe) ? (
+                  <Pressable
+                    style={[styles.subBtn, isSubscribed && styles.subBtnActive]}
+                    hitSlop={6}
+                    onPress={() => (isSubscribed ? onUnsubscribe?.(item.id) : onSubscribe?.(item.id))}>
+                    <Text style={[styles.subBtnText, isSubscribed && styles.subBtnTextActive]}>
+                      {isSubscribed ? '✓ Subscribed' : '+ Subscribe'}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+              {item.about ? <Text style={styles.channelAbout} numberOfLines={2}>{item.about}</Text> : null}
             </View>
-            {item.about ? <Text style={styles.channelAbout}>{item.about}</Text> : null}
           </Pressable>
         );
       }}
@@ -1161,7 +1343,11 @@ function TabButton({
 
 const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
-  header: {paddingHorizontal: space.md, paddingVertical: space.sm, flexDirection: 'row', alignItems: 'center'},
+  // Thread view overlays the (still-laid-out) feed so the feed keeps its native scroll position.
+  threadOverlay: {position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: colors.bg, zIndex: 10},
+  loadMoreBtn: {alignItems: 'center', paddingVertical: space.lg, paddingHorizontal: space.md},
+  loadMoreText: {color: colors.accent, fontSize: typeScale.body, fontWeight: weight.semibold},
+  header: {paddingHorizontal: space.md, paddingVertical: space.sm, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
   stiqTitle: {
     fontFamily: 'serif',
     fontSize: 22,
@@ -1169,6 +1355,7 @@ const styles = StyleSheet.create({
     color: colors.textPrimary,
     letterSpacing: 0.5,
   },
+  stiqDot: {color: '#e0603a'},
   flex: {flex: 1},
   banner: {paddingVertical: 4, alignItems: 'center'},
   bannerOn: {backgroundColor: colors.successBg},
@@ -1251,12 +1438,23 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
   },
-  postBodyAuthor: {
-    fontSize: typeScale.label,
-    fontWeight: weight.semibold,
-    color: colors.accent,
-    marginBottom: space.sm,
+  postAuthorRow: {flexDirection: 'row', alignItems: 'center', gap: space.md, marginBottom: space.md},
+  postAuthorText: {flexShrink: 1, minWidth: 0},
+  postAuthorName: {fontSize: typeScale.body, fontWeight: weight.bold, color: colors.textPrimary},
+  postAuthorNpub: {fontSize: typeScale.micro, color: colors.textMuted, fontFamily: 'monospace', marginTop: 1},
+  postAuthorNpubOnly: {fontSize: typeScale.caption, color: colors.textSecondary, fontFamily: 'monospace'},
+  postDetailFooter: {flexDirection: 'row', alignItems: 'center', gap: space.md, marginTop: space.xs},
+  postVoteBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: colors.accentSoft,
+    borderRadius: radius.pill,
+    paddingHorizontal: space.md,
+    paddingVertical: 6,
   },
+  postVoteArrow: {fontSize: typeScale.caption, color: colors.accent},
+  postVoteText: {fontSize: typeScale.label, color: colors.accent, fontWeight: weight.bold},
   postBodyTitle: {
     fontSize: typeScale.heading,
     fontWeight: weight.bold,
@@ -1275,18 +1473,29 @@ const styles = StyleSheet.create({
     color: colors.textMuted,
   },
   commentsDivider: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.sm,
     paddingHorizontal: space.md,
-    paddingVertical: space.sm,
-    backgroundColor: colors.surfaceAlt,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
+    paddingTop: space.lg,
+    paddingBottom: space.sm,
   },
   commentsDividerText: {
-    fontSize: typeScale.micro,
+    fontSize: typeScale.caption,
+    color: colors.textSecondary,
+    fontWeight: weight.bold,
+    letterSpacing: 0.8,
+  },
+  commentsDividerCount: {
+    fontSize: typeScale.caption,
     color: colors.textMuted,
     fontWeight: weight.semibold,
-    letterSpacing: 0.8,
-    textTransform: 'uppercase',
+  },
+  commentsDividerRule: {
+    flex: 1,
+    height: 1,
+    backgroundColor: colors.border,
+    marginLeft: space.xs,
   },
 
   // Filter row (sort + tags merged)
@@ -1327,23 +1536,15 @@ const styles = StyleSheet.create({
   tagChipTextActive: {color: colors.onAccent},
 
   // Channels
-  channelHeader: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: space.md},
-  channelHeading: {color: colors.textPrimary, fontSize: typeScale.subheading, fontWeight: weight.bold},
-  newChannelBtn: {backgroundColor: colors.tagBg, borderRadius: radius.sm, paddingHorizontal: space.md, paddingVertical: 6},
-  newChannelText: {color: colors.accent, fontSize: typeScale.label, fontWeight: weight.semibold},
-  groupsHeading: {marginTop: space.md, marginHorizontal: space.md, marginBottom: space.xs},
-  groupRow: {
-    flexDirection: 'row', alignItems: 'center', gap: space.sm,
-    marginHorizontal: space.md, marginVertical: 3, padding: space.md,
-    backgroundColor: colors.surface, borderRadius: radius.md,
-  },
+  channelHeader: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: space.md, paddingTop: space.md, paddingBottom: space.sm},
+  channelHeading: {color: colors.textPrimary, fontSize: typeScale.heading, fontWeight: weight.bold},
+  newChannelBtn: {paddingHorizontal: space.xs, paddingVertical: 4},
+  newChannelText: {color: colors.accent, fontSize: typeScale.body, fontWeight: weight.semibold},
   groupBadge: {
-    backgroundColor: colors.tagBg, borderRadius: radius.sm,
+    backgroundColor: colors.tagBg, borderRadius: radius.pill,
     paddingHorizontal: 6, paddingVertical: 2,
   },
   groupBadgeText: {color: colors.accent, fontSize: typeScale.micro, fontWeight: weight.bold},
-  groupName: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.semibold},
-  groupMeta: {color: colors.textSecondary, fontSize: typeScale.caption, marginTop: 2},
   groupChevron: {color: colors.textMuted, fontSize: typeScale.subheading},
   channelSection: {
     fontSize: typeScale.micro,
@@ -1354,10 +1555,11 @@ const styles = StyleSheet.create({
     paddingTop: space.lg,
     paddingBottom: space.xs,
   },
-  channelRow: {padding: space.md, borderBottomColor: colors.border, borderBottomWidth: 1},
+  channelRow: {flexDirection: 'row', alignItems: 'center', gap: space.md, padding: space.md, borderBottomColor: colors.border, borderBottomWidth: 1},
+  channelRowBody: {flex: 1, minWidth: 0},
   channelRowInner: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
-  channelName: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.semibold},
-  channelAbout: {color: colors.textSecondary, fontSize: typeScale.caption, marginTop: 2},
+  channelName: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.bold, flexShrink: 1},
+  channelAbout: {color: colors.textSecondary, fontSize: typeScale.caption, marginTop: 3, lineHeight: 18},
   ownerBadge: {backgroundColor: colors.tagBg, borderRadius: radius.pill, paddingHorizontal: 6, paddingVertical: 2},
   ownerBadgeText: {fontSize: typeScale.micro, color: colors.link, fontWeight: weight.semibold},
   subBtn: {borderRadius: radius.pill, paddingHorizontal: space.md, paddingVertical: 4, borderWidth: 1, borderColor: colors.accent},

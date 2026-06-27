@@ -3,15 +3,19 @@
  */
 import React, {useState} from 'react';
 import {Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
+import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 
 export interface CommentComposerProps {
   onSubmit: (content: string) => void;
   placeholder?: string;
+  /** Action button label — "Comment" for a new top-level comment, "Reply" when replying, etc. */
+  submitLabel?: string;
 }
 
 export function CommentComposer({
   onSubmit,
   placeholder = 'Add a comment…',
+  submitLabel = 'Reply',
 }: CommentComposerProps): React.JSX.Element {
   const [content, setContent] = useState('');
 
@@ -22,6 +26,8 @@ export function CommentComposer({
     }
   };
 
+  const empty = !content.trim();
+
   return (
     <View style={styles.root}>
       <TextInput
@@ -29,19 +35,46 @@ export function CommentComposer({
         value={content}
         onChangeText={setContent}
         placeholder={placeholder}
-        placeholderTextColor="#6a6a6a"
+        placeholderTextColor={colors.textMuted}
         multiline
       />
-      <Pressable style={styles.button} onPress={submit} accessibilityLabel="submit-comment">
-        <Text style={styles.buttonText}>Reply</Text>
+      <Pressable
+        style={[styles.button, empty && styles.buttonDisabled]}
+        onPress={submit}
+        disabled={empty}
+        accessibilityLabel="submit-comment">
+        <Text style={styles.buttonText}>{submitLabel}</Text>
       </Pressable>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  root: {flexDirection: 'row', alignItems: 'flex-end', padding: 10, backgroundColor: '#101010'},
-  input: {flex: 1, color: '#f2f2f2', fontSize: 14, minHeight: 36, marginRight: 8},
-  button: {backgroundColor: '#2b5fac', borderRadius: 8, paddingHorizontal: 14, paddingVertical: 8},
-  buttonText: {color: '#fff', fontWeight: '600'},
+  root: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    padding: space.sm,
+    gap: space.sm,
+    backgroundColor: colors.bg,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+  },
+  input: {
+    flex: 1,
+    color: colors.textPrimary,
+    fontSize: typeScale.body,
+    minHeight: 36,
+    backgroundColor: colors.surface,
+    borderRadius: radius.lg,
+    paddingHorizontal: space.md,
+    paddingVertical: space.sm,
+  },
+  button: {
+    backgroundColor: colors.accent,
+    borderRadius: radius.pill,
+    paddingHorizontal: space.lg,
+    paddingVertical: 10,
+  },
+  buttonDisabled: {opacity: 0.4},
+  buttonText: {color: colors.onAccent, fontWeight: weight.semibold, fontSize: typeScale.label},
 });
