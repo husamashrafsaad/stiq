@@ -16,7 +16,7 @@ import {resolveFinalUrl} from './torHttp';
 import {encodeBlurhash} from './blurhashEncode';
 import {uploadToBlossom, type AuthSigner, type ProcessedImage} from './upload';
 import {base64ToBytes} from '../util/base64';
-import {MEDIA_BLOSSOM_ENDPOINT} from '../config';
+import {getBlossomEndpoint} from './mediaSettings';
 
 interface StiqImageNative {
   process(
@@ -100,11 +100,11 @@ export function createMediaService(manager: TorManager): MediaService {
         return 0;
       }
     },
-    canUpload: () => Boolean(MEDIA_BLOSSOM_ENDPOINT) && Boolean(stiqImage()),
+    canUpload: () => Boolean(getBlossomEndpoint()) && Boolean(stiqImage()),
     processImage,
     uploadImage: async (base64, signAuth) => {
       const processed = await processImage(base64);
-      return uploadToBlossom(manager, MEDIA_BLOSSOM_ENDPOINT, processed, signAuth);
+      return uploadToBlossom(manager, getBlossomEndpoint(), processed, signAuth);
     },
   };
 }
