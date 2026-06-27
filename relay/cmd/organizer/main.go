@@ -19,6 +19,7 @@ import (
 	"math/big"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -61,6 +62,24 @@ func genInviteCode() string {
 		buf[i] = alphabet[n.Int64()]
 	}
 	return fmt.Sprintf("STIQ-%s-%s", string(buf[:4]), string(buf[4:]))
+}
+
+// spendInvite marks a known, unused invite code as used. Returns an error if the code was
+// never issued by this organizer or has already been redeemed — either way no credential is
+// signed. Callers hold no lock; spendInvite takes mu itself.
+func spendInvite(code string) error {
+	mu.Lock()
+	defer mu.Unlock()
+	for i := range invites {
+		if invites[i].Code == code {
+			if invites[i].Used {
+				return fmt.Errorf("invite code already used")
+			}
+			invites[i].Used = true
+			return nil
+		}
+	}
+	return fmt.Errorf("unknown invite code")
 }
 
 // ── HTTP handlers ──────────────────────────────────────────────────────────
@@ -108,7 +127,27 @@ func handleSign(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "not a stiq request code (must start with stiq:cred-req:1;)")
 		return
 	}
-	blindedB64 := req[len(reqPrefix):]
+	// The client embeds the invite code in the request: stiq:cred-req:1;<INVITE>;<blindedB64>
+	// (see client/src/onboarding/enrollment.ts begin()). Split off the invite — standard base64
+	// never contains ';', so a ';' in the remainder unambiguously delimits the invite code.
+	// A remainder with no ';' is the legacy invite-less format (blinded token only).
+	remainder := req[len(reqPrefix):]
+	var inviteCode, blindedB64 string
+	if i := strings.IndexByte(remainder, ';'); i >= 0 {
+		inviteCode, blindedB64 = remainder[:i], remainder[i+1:]
+	} else {
+		blindedB64 = remainder
+	}
+
+	// Validate and spend the invite code: it must be one this organizer issued and not yet
+	// used. This is the gate that makes a credential issuable to exactly one person per invite.
+	if inviteCode != "" {
+		if err := spendInvite(inviteCode); err != nil {
+			jsonErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
 	blinded, err := base64.StdEncoding.DecodeString(blindedB64)
 	if err != nil {
 		jsonErr(w, http.StatusBadRequest, "request code: invalid base64")
