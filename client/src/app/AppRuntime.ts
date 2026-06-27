@@ -22,6 +22,7 @@ import type {EventStore} from '../nostr/store';
 import {buildFeed, type Feed} from '../feed/feed';
 import {publishPost, publishArticle} from '../feed/compose';
 import {getMediaService} from '../media/mediaService';
+import {MediaSettingsStore} from '../media/mediaSettings';
 import type {ImageMeta} from '../nostr/imeta';
 import type {PostLabel} from '../feed/labels';
 import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
@@ -189,11 +190,14 @@ export class AppRuntime {
   private joinedGroups = new Set<string>();
   /** Media uploaded this session, keyed by URL, so post() can re-attach its NIP-94 imeta. */
   private readonly uploadedMedia = new Map<string, ImageMeta>();
+  /** User-configurable Blossom upload endpoint (persisted; overrides the build default). */
+  private readonly mediaSettings: MediaSettingsStore;
 
   constructor(private readonly deps: AppRuntimeDeps) {
     this.outbox = new Outbox(deps.secureStorage);
     this.drafts = new DraftStore(deps.secureStorage);
     this.displayNames = new DisplayNameStore(deps.secureStorage);
+    this.mediaSettings = new MediaSettingsStore(deps.secureStorage);
     this.autolock = new AutoLock(deps.autoLockMs);
     this.autolock.onChange(() => this.emit());
 
@@ -232,6 +236,7 @@ export class AppRuntime {
     await this.loadActiveCommunityPolicy();
     await this.outbox.load();
     await this.displayNames.load();
+    await this.mediaSettings.load();
     await this.loadSentMessages();
     this.joinedGroups = new Set(await loadJoinedGroups());
     // Rebuild DM conversations from persisted gift wraps so messages survive a restart.
@@ -1219,6 +1224,17 @@ export class AppRuntime {
         }
       }
     }
+  }
+
+  /** The user's configured Blossom upload endpoint ('' = uploads disabled). */
+  getBlossomEndpoint(): string {
+    return this.mediaSettings.getEndpoint();
+  }
+
+  /** Persist a new Blossom upload endpoint (normalized; '' disables uploads). */
+  async setBlossomEndpoint(url: string): Promise<void> {
+    await this.mediaSettings.setEndpoint(url);
+    this.emit(); // refresh any UI that reflects upload availability
   }
 
   /**

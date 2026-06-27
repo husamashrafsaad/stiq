@@ -135,6 +135,10 @@ export interface MainScreenProps {
   onLoadCommunities?: () => Promise<{list: import('../../communities/communityStore').EnrolledCommunity[]; activeId: string | null}>;
   /** Switch the active community (triggers relay reconnect). */
   onSwitchCommunity?: (id: string) => void;
+  /** Read the user's configured Blossom upload endpoint ('' = disabled). */
+  onGetBlossomEndpoint?: () => string;
+  /** Persist a new Blossom upload endpoint. */
+  onSetBlossomEndpoint?: (url: string) => void;
   /** Active community's tag policy (organizer-defined). */
   tagPolicy?: import('../../feed/tagPolicy').TagPolicy;
 
@@ -218,6 +222,8 @@ export function MainScreen({
   onPostChannelComment,
   onLoadCommunities,
   onSwitchCommunity,
+  onGetBlossomEndpoint,
+  onSetBlossomEndpoint,
   tagPolicy,
   groups = [],
   relaySupportsNip29 = false,
@@ -453,6 +459,8 @@ export function MainScreen({
         onWipe={onWipe}
         onLoadCommunities={onLoadCommunities}
         onSwitchCommunity={onSwitchCommunity}
+        onGetBlossomEndpoint={onGetBlossomEndpoint}
+        onSetBlossomEndpoint={onSetBlossomEndpoint}
       />
 
       {/* Custom date-range dialog for search */}

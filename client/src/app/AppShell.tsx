@@ -99,6 +99,10 @@ export interface AppShellProps {
   onLoadCommunities?: () => Promise<{list: import('../communities/communityStore').EnrolledCommunity[]; activeId: string | null}>;
   /** Switch the active community (updates the relay the app connects to). */
   onSwitchCommunity?: (id: string) => void;
+  /** Read the user's configured Blossom upload endpoint ('' = uploads disabled). */
+  onGetBlossomEndpoint?: () => string;
+  /** Persist a new Blossom upload endpoint. */
+  onSetBlossomEndpoint?: (url: string) => void;
   /** Active community's tag policy (organizer-defined). */
   tagPolicy?: TagPolicy;
   /** Whether the organizer allows NIP-A0 voice messages. */
@@ -194,6 +198,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onPostChannelComment={props.onPostChannelComment}
           onLoadCommunities={props.onLoadCommunities}
           onSwitchCommunity={props.onSwitchCommunity}
+          onGetBlossomEndpoint={props.onGetBlossomEndpoint}
+          onSetBlossomEndpoint={props.onSetBlossomEndpoint}
           tagPolicy={props.tagPolicy}
           allowVoice={props.allowVoice}
           onPostVoice={props.onPostVoice}

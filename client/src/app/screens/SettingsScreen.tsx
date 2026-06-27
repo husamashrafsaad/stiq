@@ -23,6 +23,7 @@ import {
 import {colors, darkColors, lightColors, radius, space, type as typeScale, weight, type ColorMode, type Palette} from '../../ui/theme';
 import type {Profile} from '../../profile/profile';
 import type {EnrolledCommunity} from '../../communities/communityStore';
+import {validateEndpoint} from '../../media/mediaSettings';
 
 export interface SettingsScreenProps {
   visible: boolean;
@@ -51,6 +52,10 @@ export interface SettingsScreenProps {
   onLoadCommunities?: () => Promise<{list: EnrolledCommunity[]; activeId: string | null}>;
   /** Switch the active community (relay reconnects automatically). */
   onSwitchCommunity?: (id: string) => void;
+  /** Read the user's configured Blossom upload endpoint ('' = uploads disabled). */
+  onGetBlossomEndpoint?: () => string;
+  /** Persist a new Blossom upload endpoint. */
+  onSetBlossomEndpoint?: (url: string) => void;
 }
 
 export function SettingsScreen({
@@ -69,10 +74,16 @@ export function SettingsScreen({
   onWipe,
   onLoadCommunities,
   onSwitchCommunity,
+  onGetBlossomEndpoint,
+  onSetBlossomEndpoint,
 }: SettingsScreenProps): React.JSX.Element {
   const [clearing, setClearing] = useState(false);
   const [communities, setCommunities] = useState<EnrolledCommunity[]>([]);
   const [activeCommunityId, setActiveCommunityId] = useState<string | null>(null);
+
+  // Blossom upload endpoint: input + "saved" confirmation, seeded when the modal opens.
+  const [blossomInput, setBlossomInput] = useState('');
+  const [blossomSaved, setBlossomSaved] = useState(false);
 
   // Load communities whenever the modal opens.
   useEffect(() => {
@@ -82,6 +93,13 @@ export function SettingsScreen({
       setActiveCommunityId(activeId);
     });
   }, [visible, onLoadCommunities]);
+
+  // Seed the Blossom field from the persisted value each time the modal opens.
+  useEffect(() => {
+    if (!visible) return;
+    setBlossomInput(onGetBlossomEndpoint?.() ?? '');
+    setBlossomSaved(false);
+  }, [visible, onGetBlossomEndpoint]);
 
   // PIN verification dialog — shown when the user tries to disable PIN lock
   const [pinDialogVisible, setPinDialogVisible] = useState(false);
@@ -166,6 +184,21 @@ export function SettingsScreen({
   };
 
   const c: Palette = colorMode === 'light' ? lightColors : darkColors;
+
+  const blossomValidation = validateEndpoint(blossomInput);
+  const handleSaveBlossom = (): void => {
+    if (!onSetBlossomEndpoint || !blossomValidation.valid) return;
+    onSetBlossomEndpoint(blossomInput);
+    setBlossomSaved(true);
+  };
+  const blossomHintColor =
+    blossomValidation.kind === 'invalid'
+      ? c.danger
+      : blossomValidation.kind === 'onion'
+        ? c.success
+        : blossomValidation.kind === 'clearnet'
+          ? c.warning
+          : c.textSecondary;
 
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
@@ -262,6 +295,45 @@ export function SettingsScreen({
               destructive
               c={c}
             />
+
+            {/* ── Media / uploads ────────────────────────── */}
+            {onSetBlossomEndpoint !== undefined && (
+              <>
+                <SectionHeader label="MEDIA" color={c.textMuted} />
+                <View style={[s.mediaBlock, {backgroundColor: c.surfaceAlt}]}>
+                  <Text style={[s.rowLabel, {color: c.textPrimary}]}>Image upload server</Text>
+                  <Text style={[s.rowSub, {color: c.textSecondary, marginBottom: space.sm}]}>
+                    Stiq hosts no images. To attach photos, point this at a Blossom server — an
+                    .onion host keeps uploads inside Tor. Leave empty to disable uploads.
+                  </Text>
+                  <TextInput
+                    style={[s.mediaInput, {color: c.textPrimary, borderColor: blossomValidation.valid ? c.border : c.danger, backgroundColor: c.bg}]}
+                    value={blossomInput}
+                    onChangeText={v => { setBlossomInput(v); setBlossomSaved(false); }}
+                    placeholder="https://…  or  http://…onion"
+                    placeholderTextColor={c.textMuted}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    keyboardType="url"
+                    spellCheck={false}
+                  />
+                  <Text style={[s.mediaHint, {color: blossomHintColor}]}>{blossomValidation.message}</Text>
+                  <Pressable
+                    style={[
+                      s.mediaSaveBtn,
+                      {backgroundColor: blossomValidation.valid ? c.accent : c.surface},
+                      !blossomValidation.valid && s.rowDisabled,
+                    ]}
+                    onPress={handleSaveBlossom}
+                    disabled={!blossomValidation.valid}
+                    android_ripple={{color: '#ffffff20'}}>
+                    <Text style={[s.mediaSaveText, {color: blossomValidation.valid ? c.onAccent : c.textMuted}]}>
+                      {blossomSaved ? 'Saved ✓' : 'Save'}
+                    </Text>
+                  </Pressable>
+                </View>
+              </>
+            )}
 
             {/* ── Security ───────────────────────────────── */}
             {(onSetPinEnabled !== undefined || onWipe !== undefined) && (
@@ -421,6 +493,31 @@ const s = StyleSheet.create({
   rowChevron: {fontSize: 20},
   activeBadge: {fontSize: typeScale.caption, fontWeight: weight.semibold},
   bottomPad: {height: 32},
+
+  // Media / Blossom endpoint editor
+  mediaBlock: {
+    paddingHorizontal: space.lg,
+    paddingVertical: space.md,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.border,
+    gap: space.xs,
+  },
+  mediaInput: {
+    borderWidth: 1,
+    borderRadius: radius.sm,
+    paddingHorizontal: space.md,
+    paddingVertical: space.sm,
+    fontSize: typeScale.label,
+  },
+  mediaHint: {fontSize: typeScale.caption, marginTop: 2},
+  mediaSaveBtn: {
+    alignSelf: 'flex-start',
+    marginTop: space.sm,
+    borderRadius: radius.sm,
+    paddingHorizontal: space.lg,
+    paddingVertical: space.sm,
+  },
+  mediaSaveText: {fontSize: typeScale.label, fontWeight: weight.semibold},
 
   // PIN verification dialog
   pinOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'center', alignItems: 'center'},

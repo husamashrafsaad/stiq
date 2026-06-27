@@ -922,6 +922,8 @@ function App(): React.JSX.Element {
       onPostVoice={voice => runtimeRef.current?.postVoice(voice) ?? Promise.resolve()}
       onLoadCommunities={handleLoadCommunities}
       onSwitchCommunity={id => { void handleSwitchCommunity(id); }}
+      onGetBlossomEndpoint={() => runtimeRef.current?.getBlossomEndpoint() ?? ''}
+      onSetBlossomEndpoint={url => { void runtimeRef.current?.setBlossomEndpoint(url); }}
     />
   );
 }
