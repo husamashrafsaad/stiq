@@ -23,12 +23,16 @@ const NT_PATH = join(__dirname, '../client/node_modules/nostr-tools/lib/esm/inde
 const nt = await import(pathToFileURL(NT_PATH).href);
 const {finalizeEvent, getPublicKey, generateSecretKey, nip19, Relay, useWebSocketImplementation} = nt;
 
-// nostr-tools needs a WebSocket implementation in Node. Use the bundled `ws`.
+// nostr-tools' Relay needs a WebSocket implementation. Node < 22 has no global `WebSocket`,
+// and nostr-tools 2.23 dropped `useWebSocketImplementation` (it's undefined) — so set
+// globalThis.WebSocket from the bundled `ws`, which Relay.connect picks up version-agnostically.
 try {
-  const ws = await import(pathToFileURL(join(__dirname, '../client/node_modules/ws/index.js')).href);
-  useWebSocketImplementation(ws.default ?? ws.WebSocket ?? ws);
+  const wsmod = await import(pathToFileURL(join(__dirname, '../client/node_modules/ws/index.js')).href);
+  const WS = wsmod.default ?? wsmod.WebSocket ?? wsmod;
+  if (typeof useWebSocketImplementation === 'function') useWebSocketImplementation(WS);
+  if (typeof globalThis.WebSocket === 'undefined') globalThis.WebSocket = WS;
 } catch {
-  // Node 21+ has a global WebSocket; nostr-tools will use it.
+  // Fall back to a platform-provided global WebSocket (Node 22+ / browsers).
 }
 
 function hexToBytes(hex) {
