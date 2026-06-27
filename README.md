@@ -37,19 +37,27 @@ React Native + TypeScript — see [docs/adr/0001-frontend-framework.md](docs/adr
 
 ```sh
 cd client
-npm install
+npm install         # or: npm ci --legacy-peer-deps (react-native-get-random-values peer drift)
 npm run typecheck   # tsc --noEmit
 npm run lint        # eslint
 npm test            # jest
-npm run android     # or: npm run ios   (needs platform toolchain)
+npm run android     # Android (needs Android SDK)
+cd ios && pod install && cd ..   # iOS (needs Xcode); then:
+npm run ios         # or build Release for the simulator — see client/ios/README.md
 ```
 
 ## Status
 
-All **17 plan steps implemented and tested** at the TS (client) and Go (relay) layers —
-client 126 jest tests + strict typecheck + 0 lint errors; relay `go build`/`vet`/`test` green.
-The native modules (bundled Tor, Tor-routed socket, hardware keystore, SQLite, QR scan,
-blind-RSA) are scaffolded behind tested interfaces and remain to be built/run on a device.
+All **17 plan steps implemented** at the TS (client) and Go (relay) layers; relay
+`go build`/`vet`/`test` green.
 
-See **[docs/HANDOFF.md](docs/HANDOFF.md)** for native seams, deferred items, and the open
+Both native apps are built: **Android** (Kotlin native modules) and **iOS** — the iOS app
+compiles in Release and runs on the iOS 26.5 simulator, rendering the onboarding flow. Its
+five native modules (`StiqKeystore`, `StiqPow`, `StiqSocket`, `StiqWorkManager`, `StiqTor`)
+are ported one-for-one from the Android Kotlin modules with identical JS contracts; four are
+fully functional on iOS and the bundled-Tor seam is device-gated (see below). The shared
+TypeScript app and the `op-sqlite`/SQLCipher cache are common to both platforms.
+
+See **[client/ios/README.md](client/ios/README.md)** for the iOS build,
+**[docs/HANDOFF.md](docs/HANDOFF.md)** for the per-platform native-seam status and open
 decisions, and [PLAN.md](PLAN.md) for per-step detail.

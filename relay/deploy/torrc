@@ -18,12 +18,44 @@ HiddenServiceVersion 3
 # onion:80  ->  local relay WebSocket. Clients connect to ws://<onion>/ (default port 80).
 HiddenServicePort 80 127.0.0.1:3334
 
+# Reliability: more introduction points => more independent rendezvous entry paths, so the
+# service stays reachable if some intro points are slow, attacked, or churning (default 3,
+# max 20). 5 is a good resilience/overhead balance for a single long-lived relay.
+HiddenServiceNumIntroductionPoints 5
+
 # Intro-point denial-of-service defenses for the hidden service. These raise the cost of
 # flooding the service without identifying any client (defense in depth on top of the
 # app-layer allow list).
 HiddenServiceEnableIntroDoSDefense 1
 HiddenServiceEnableIntroDoSRatePerSec 25
 HiddenServiceEnableIntroDoSBurstPerSec 200
+
+# Onion-service proof-of-work DoS defense (tor >= 0.4.8; this deploy targets >= 0.4.9).
+# The PoW puzzle is OFF until the service is actually under load, then it prioritises clients
+# that solve a small puzzle — throttling floods without any client-side UX (modern clients,
+# incl. the bundled IPtProxy/Tor, solve it transparently). Pairs with the intro-DoS defense
+# above: intro-DoS rate-limits introductions, PoW prioritises rendezvous under sustained load.
+#
+# REQUIRES a tor built WITH the 'pow' module (equix). The official Tor Project apt repo
+# (deb.torproject.org) ships it; some third-party builds (e.g. Homebrew) do NOT, and tor will
+# refuse to start with: "this build of tor does not include the required 'pow' module".
+# Verify with:  tor --verify-config -f /etc/tor/torrc   (and `tor --list-modules` shows pow: yes)
+# If your build lacks it, comment out the three HiddenServicePoW* lines below.
+HiddenServicePoWDefensesEnabled 1
+HiddenServicePoWQueueRate 250
+HiddenServicePoWQueueBurst 2500
+
+# Long-lived high-value service: vanguards-lite (pinned layer-2 guards) is built in and ON by
+# default since tor 0.4.7 — no config needed. For layer-3 guards + Rendguard/Bandguards, run
+# the standalone `vanguards` addon against the ControlPort below (leave HSLayer2/3Nodes UNSET;
+# static pinning is a deanonymisation risk — let the addon manage them).
+#   ControlPort unix:/var/run/tor/control
+#   CookieAuthentication 1
+# See: https://github.com/mikeperry-tor/vanguards
+#
+# Zero-downtime restarts / HA: reload config with `kill -HUP` (after `tor --verify-config`)
+# instead of a cold restart; for true HA put OnionBalance v3 in front of N backends sharing
+# this onion key. See: https://blog.torproject.org/cooking-onions-reclaiming-onionbalance/
 
 # Optional, strongest gate: v3 client authorization. With this enabled, only clients
 # holding an authorized key can even resolve/reach the onion — useful against "a
