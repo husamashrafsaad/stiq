@@ -8,7 +8,7 @@
  *   4. Storage     — delete rendered media, clear old cache
  *   5. Security    — disable PIN lock, kill switch
  */
-import React, {useState} from 'react';
+import React, {useEffect, useState} from 'react';
 import {
   Alert,
   Modal,
@@ -22,6 +22,7 @@ import {
 } from 'react-native';
 import {colors, darkColors, lightColors, radius, space, type as typeScale, weight, type ColorMode, type Palette} from '../../ui/theme';
 import type {Profile} from '../../profile/profile';
+import type {EnrolledCommunity} from '../../communities/communityStore';
 
 export interface SettingsScreenProps {
   visible: boolean;
@@ -46,6 +47,10 @@ export interface SettingsScreenProps {
   onVerifyPin?: (pin: string) => Promise<boolean>;
   /** Emergency kill switch — wipes all local data and resets the app. */
   onWipe?: () => void;
+  /** Load the list of enrolled communities (async, called on modal open). */
+  onLoadCommunities?: () => Promise<{list: EnrolledCommunity[]; activeId: string | null}>;
+  /** Switch the active community (relay reconnects automatically). */
+  onSwitchCommunity?: (id: string) => void;
 }
 
 export function SettingsScreen({
@@ -62,8 +67,22 @@ export function SettingsScreen({
   onSetPinEnabled,
   onVerifyPin,
   onWipe,
+  onLoadCommunities,
+  onSwitchCommunity,
 }: SettingsScreenProps): React.JSX.Element {
   const [clearing, setClearing] = useState(false);
+  const [communities, setCommunities] = useState<EnrolledCommunity[]>([]);
+  const [activeCommunityId, setActiveCommunityId] = useState<string | null>(null);
+
+  // Load communities whenever the modal opens.
+  useEffect(() => {
+    if (!visible || !onLoadCommunities) return;
+    void onLoadCommunities().then(({list, activeId}) => {
+      setCommunities(list);
+      setActiveCommunityId(activeId);
+    });
+  }, [visible, onLoadCommunities]);
+
   // PIN verification dialog — shown when the user tries to disable PIN lock
   const [pinDialogVisible, setPinDialogVisible] = useState(false);
   const [pinInput, setPinInput] = useState('');
@@ -125,6 +144,12 @@ export function SettingsScreen({
     }
   };
 
+  const handleSwitchCommunity = (id: string): void => {
+    setActiveCommunityId(id);
+    onSwitchCommunity?.(id);
+    onClose();
+  };
+
   const handleWipe = (): void => {
     Alert.alert(
       'Wipe all data?',
@@ -155,6 +180,37 @@ export function SettingsScreen({
         </View>
 
         <ScrollView showsVerticalScrollIndicator={false} style={s.scroll}>
+
+            {/* ── Communities ────────────────────────────── */}
+            {communities.length > 0 && (
+              <>
+                <SectionHeader label="COMMUNITIES" color={c.textMuted} />
+                {communities.map(community => {
+                  const isActive = community.id === activeCommunityId;
+                  const label = community.name ?? community.id.slice(0, 20) + '…';
+                  const sublabel = community.organizerLabel
+                    ? `via ${community.organizerLabel}`
+                    : community.relayUrl.replace(/^wss?:\/\//, '').slice(0, 28) + '…';
+                  return (
+                    <Pressable
+                      key={community.id}
+                      style={[s.row, {backgroundColor: c.surfaceAlt}]}
+                      onPress={() => { if (!isActive) handleSwitchCommunity(community.id); }}
+                      android_ripple={{color: '#ffffff10'}}
+                      disabled={isActive}>
+                      <Text style={s.rowIcon}>{isActive ? '●' : '○'}</Text>
+                      <View style={s.rowBody}>
+                        <Text style={[s.rowLabel, {color: c.textPrimary}]}>{label}</Text>
+                        <Text style={[s.rowSub, {color: c.textSecondary}]}>{sublabel}</Text>
+                      </View>
+                      {isActive && (
+                        <Text style={[s.activeBadge, {color: c.accent}]}>Active</Text>
+                      )}
+                    </Pressable>
+                  );
+                })}
+              </>
+            )}
 
             {/* ── Profile ────────────────────────────────── */}
             <SectionHeader label="ACCOUNT" color={c.textMuted} />
@@ -363,6 +419,7 @@ const s = StyleSheet.create({
   rowLabel: {fontSize: typeScale.body},
   rowSub: {fontSize: typeScale.caption, marginTop: 2},
   rowChevron: {fontSize: 20},
+  activeBadge: {fontSize: typeScale.caption, fontWeight: weight.semibold},
   bottomPad: {height: 32},
 
   // PIN verification dialog

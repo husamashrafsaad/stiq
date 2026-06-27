@@ -5,7 +5,8 @@ import React from 'react';
 import {Pressable, StyleSheet, Text, View} from 'react-native';
 import {nip19} from 'nostr-tools';
 import type {CommentNode} from '../thread';
-import {colors, space, type as typeScale} from '../../ui/theme';
+import {colors, space, type as typeScale, weight} from '../../ui/theme';
+import {decodeNameHeader} from '../../profile/displayName';
 
 function shortNpub(pubkey: string): string {
   try {
@@ -50,11 +51,21 @@ export function CommentItem({
   onModeratorHideUser,
 }: CommentItemProps): React.JSX.Element {
   const replyCount = node.children.length;
-  const label = authorName?.trim() || shortNpub(node.event.pubkey);
+  const name = authorName?.trim();
+  const npub = shortNpub(node.event.pubkey);
+  // Strip the relay-blind display-name header so it never renders as comment body text.
+  const body = decodeNameHeader(node.event.content).text;
   return (
     <View style={[styles.row, {marginLeft: 12 + node.depth * 16}]}>
-      <Text style={styles.author}>{label}</Text>
-      <Text style={styles.content}>{node.event.content}</Text>
+      {name ? (
+        <>
+          <Text style={styles.authorName}>{name}</Text>
+          <Text style={styles.author}>{npub}</Text>
+        </>
+      ) : (
+        <Text style={styles.author}>{npub}</Text>
+      )}
+      <Text style={styles.content}>{body}</Text>
       <View style={styles.actions}>
         <Pressable accessibilityLabel="reply" onPress={onReply}>
           <Text style={styles.action}>Reply</Text>
@@ -94,6 +105,7 @@ export function CommentItem({
 const styles = StyleSheet.create({
   row: {marginRight: space.md, marginVertical: 4, borderLeftColor: colors.border, borderLeftWidth: 2, paddingLeft: space.sm},
   author: {fontSize: typeScale.micro, color: colors.textMuted},
+  authorName: {fontSize: typeScale.caption, color: colors.textPrimary, fontWeight: weight.semibold},
   content: {fontSize: typeScale.body, color: colors.textPrimary, marginTop: 2},
   actions: {flexDirection: 'row', marginTop: 4},
   action: {fontSize: typeScale.caption, color: colors.link, marginRight: 14},

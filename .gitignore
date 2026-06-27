@@ -9,6 +9,9 @@ client/android/.gradle/
 client/ios/build/
 client/ios/Pods/
 client/ios/*.xcworkspace
+client/ios/**/xcuserdata/
+client/ios/**/*.xcuserstate
+client/ios/.xcode.env.local
 *.tsbuildinfo
 dist/
 build/
@@ -55,6 +58,22 @@ hs_ed25519_public_key
 .env
 .env.*
 secrets/
+# Server SSH key pair (extensionless — not caught by *.key)
+stiq-server-key
+stiq-server-key.pub
+# Issuer-issued invite codes
+issuer/invites.json
+
+# Local artifacts — not source, never commit
+*.tgz
+diagnostics/
+outputs/
+simulator/
+server-cmd.py
+issuer/forge-compat-test.mjs
+issuer/package-lock.json
+# Loose screenshots
+stiq_*.png
 
 # OS / editor
 .DS_Store

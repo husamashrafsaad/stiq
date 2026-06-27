@@ -10,6 +10,7 @@
  * roster and rate-limit policy only when signed by this key (see moderation/organizerConfig).
  */
 import {isOnionWsUrl} from '../util/onion';
+import type {TagPolicy} from '../feed/tagPolicy';
 
 export const COMMUNITY_PREFIX = 'stiq:community:';
 /** Version emitted by encodeCommunity. Both v1 and v2 codes are accepted on parse. */
@@ -18,9 +19,26 @@ const SUPPORTED_VERSIONS = new Set(['1', '2']);
 
 export interface Community {
   relayUrl: string;
-  /** Issuer RSA public key, base64 DER (SPKI). Opaque here; imported by the blind-RSA lib. */
+  /**
+   * Issuer RSA public key, base64 DER (SPKI), of the *single organizer who issued the
+   * invite*. Opaque here; imported by the blind-RSA lib. A community may trust multiple
+   * organizers, but a given member blinds their token against exactly one — the relay holds
+   * the full trusted issuer set (relay `IssuerPublicKeys`), so the client never needs a list.
+   */
   issuerPublicKey: string;
-  /** Organizer npub (v2 only). Moderation/limits trust root; absent for legacy v1 codes. */
+  /** Human-readable community name, shown so a new member recognizes the community. */
+  name?: string;
+  /** Human-readable organizer label, shown so a new member recognizes the organizer. */
+  organizerLabel?: string;
+  /**
+   * The organizer's Nostr public key (hex), used to address the credential-exchange mailbox
+   * (Part B) and to verify live kind-30078 config (tag policy). Absent for legacy
+   * `stiq:community:1;…` bootstraps that predate the mailbox.
+   */
+  organizerPubkey?: string;
+  /** Tag policy set by the organizer (embedded in the join code; updated live via kind-30078). */
+  tagPolicy?: TagPolicy;
+  /** Organizer npub (community-code v2 only). Moderation/limits trust root; absent for v1 codes. */
   organizerNpub?: string;
 }
 

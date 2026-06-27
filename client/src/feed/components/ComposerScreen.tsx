@@ -24,9 +24,12 @@ import type {DraftStoreApi, Draft} from '../drafts';
 import {newDraftId} from '../drafts';
 import {normalizeTag} from '../tags';
 import {availableLabels, LABEL_META, type PostLabel} from '../labels';
+import {DEFAULT_TAG_POLICY, type TagPolicy} from '../tagPolicy';
+import {launchImageLibrary} from 'react-native-image-picker';
 import {FormatToolbar} from './FormatToolbar';
 import {PostBody} from './PostBody';
 import {newOptionId} from '../polls';
+import type {ImageMeta} from '../../nostr/imeta';
 
 export interface ComposerScreenProps {
   visible: boolean;
@@ -34,9 +37,13 @@ export interface ComposerScreenProps {
   onSubmit: (content: string, tags: string[], title?: string, label?: PostLabel) => void;
   /** Publish a NIP-88 poll instead of a post. */
   onCreatePoll?: (question: string, options: {id: string; label: string}[], type: 'singlechoice' | 'multiplechoice', endsAt?: number) => void;
+  /** Upload a picked image (base64) over Tor; returns its NIP-94 imeta. Absent → no image button. */
+  onUploadImage?: (base64: string) => Promise<ImageMeta>;
   draftStore?: DraftStoreApi;
   /** Pre-fill from a saved draft. */
   initialDraft?: Draft;
+  /** Organizer-defined tag policy. Controls which tags are shown and whether free input is allowed. */
+  tagPolicy?: TagPolicy;
 }
 
 const AUTOSAVE_DEBOUNCE_MS = 800;
@@ -46,9 +53,12 @@ export function ComposerScreen({
   onClose,
   onSubmit,
   onCreatePoll,
+  onUploadImage,
   draftStore,
   initialDraft,
+  tagPolicy = DEFAULT_TAG_POLICY,
 }: ComposerScreenProps): React.JSX.Element {
+  const [uploading, setUploading] = useState(false);
   const [title, setTitle] = useState(initialDraft?.title ?? '');
   const [content, setContent] = useState(initialDraft?.content ?? '');
   const [tagDraft, setTagDraft] = useState('');
@@ -125,9 +135,12 @@ export function ComposerScreen({
     scheduleSave(title, c, tags);
   };
 
+  // Organizer-configured cap on tags per post (0 = unlimited). The relay also enforces this.
+  const atTagLimit = tagPolicy.maxTags > 0 && tags.length >= tagPolicy.maxTags;
+
   const addTag = (): void => {
     const normalized = normalizeTag(tagDraft);
-    if (normalized && !tags.includes(normalized)) {
+    if (normalized && !tags.includes(normalized) && !atTagLimit) {
       const next = [...tags, normalized];
       setTags(next);
       scheduleSave(title, content, next);
@@ -184,6 +197,28 @@ export function ComposerScreen({
     setLinkDialogOpen(false);
     setLinkTitle('');
     setLinkUrl('');
+  };
+
+  /** Pick an image, upload it over Tor (EXIF-stripped, hashed, BlurHashed), insert markdown. */
+  const pickAndUploadImage = async (): Promise<void> => {
+    if (!onUploadImage || uploading) return;
+    try {
+      const res = await launchImageLibrary({mediaType: 'photo', includeBase64: true, selectionLimit: 1});
+      const asset = res.assets?.[0];
+      if (!asset?.base64) return;
+      setUploading(true);
+      const meta = await onUploadImage(asset.base64);
+      const alt = (asset.fileName ?? 'image').replace(/[[\]()]/g, '');
+      setContent(prev => {
+        const next = `${prev}${prev && !prev.endsWith('\n') ? '\n' : ''}![${alt}](${meta.url})\n`;
+        scheduleSave(title, next, tags);
+        return next;
+      });
+    } catch (e) {
+      Alert.alert('Upload failed', e instanceof Error ? e.message : 'Could not upload image');
+    } finally {
+      setUploading(false);
+    }
   };
 
   const filledPollOptions = pollOptions.map(o => o.trim()).filter(Boolean);
@@ -319,6 +354,13 @@ export function ComposerScreen({
             <Pressable style={s.linkInsertBtn} onPress={openLinkDialog}>
               <Text style={s.linkInsertText}>🔗 Link</Text>
             </Pressable>
+            {onUploadImage && (
+              <Pressable style={s.linkInsertBtn} onPress={pickAndUploadImage} disabled={uploading}>
+                <Text style={[s.linkInsertText, uploading && s.linkInsertActive]}>
+                  {uploading ? '⬆ Uploading…' : '🖼 Image'}
+                </Text>
+              </Pressable>
+            )}
             {onCreatePoll && (
               <Pressable style={s.linkInsertBtn} onPress={() => { setPollMode(p => !p); setShowPreview(false); }}>
                 <Text style={[s.linkInsertText, pollMode && s.linkInsertActive]}>📊 Poll</Text>
@@ -390,24 +432,59 @@ export function ComposerScreen({
 
           {/* Tags */}
           <View style={s.tagSection}>
-            <View style={s.tagInputRow}>
-              <TextInput
-                style={s.tagInput}
-                placeholder="Add a tag…"
-                placeholderTextColor={colors.textMuted}
-                value={tagDraft}
-                onChangeText={setTagDraft}
-                onSubmitEditing={addTag}
-                autoCapitalize="none"
-                returnKeyType="done"
-              />
-              <Pressable style={s.tagAddBtn} onPress={addTag}>
-                <Text style={s.tagAddBtnText}>+</Text>
-              </Pressable>
-            </View>
-            {tags.length > 0 && (
+            {tagPolicy.maxTags > 0 && (
+              <Text style={s.tagLimitHint}>
+                {`${tags.length}/${tagPolicy.maxTags} tags${atTagLimit ? ' — limit reached' : ''}`}
+              </Text>
+            )}
+            {/* Community-vetted tag chips (tap to toggle) */}
+            {tagPolicy.communityTags.length > 0 && (
               <View style={s.tagRow}>
-                {tags.map(tag => (
+                {tagPolicy.communityTags.map(tag => {
+                  const active = tags.includes(tag);
+                  return (
+                    <Pressable
+                      key={tag}
+                      style={[s.tagChip, active ? s.tagChipActive : s.tagChipCommunity]}
+                      onPress={() => {
+                        if (active) {
+                          removeTag(tag);
+                        } else if (!atTagLimit) {
+                          const next = [...tags, tag];
+                          setTags(next);
+                          scheduleSave(title, content, next);
+                        }
+                      }}>
+                      <Text style={[s.tagChipText, active && s.tagChipActiveText]}>
+                        {active ? '✓ ' : ''}#{tag}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            )}
+            {/* Free-text input — shown only when member tags are allowed */}
+            {tagPolicy.allowMemberTags && (
+              <View style={s.tagInputRow}>
+                <TextInput
+                  style={s.tagInput}
+                  placeholder="Add a tag…"
+                  placeholderTextColor={colors.textMuted}
+                  value={tagDraft}
+                  onChangeText={setTagDraft}
+                  onSubmitEditing={addTag}
+                  autoCapitalize="none"
+                  returnKeyType="done"
+                />
+                <Pressable style={s.tagAddBtn} onPress={addTag}>
+                  <Text style={s.tagAddBtnText}>+</Text>
+                </Pressable>
+              </View>
+            )}
+            {/* Member-added tags (free-text, shown below community chips) */}
+            {tags.filter(t => !tagPolicy.communityTags.includes(t)).length > 0 && (
+              <View style={s.tagRow}>
+                {tags.filter(t => !tagPolicy.communityTags.includes(t)).map(tag => (
                   <Pressable key={tag} style={s.tagChip} onPress={() => removeTag(tag)}>
                     <Text style={s.tagChipText}>#{tag} ×</Text>
                   </Pressable>
@@ -596,6 +673,7 @@ const s = StyleSheet.create({
   linkDialogInsertDisabled: {opacity: 0.5},
   linkDialogInsertText: {color: colors.onAccent, fontSize: typeScale.caption, fontWeight: weight.semibold},
   tagSection: {marginTop: space.lg, paddingBottom: space.xxl},
+  tagLimitHint: {fontSize: typeScale.caption, color: colors.textMuted, marginBottom: space.sm},
   tagInputRow: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
   tagInput: {
     flex: 1,
@@ -616,6 +694,21 @@ const s = StyleSheet.create({
   },
   tagAddBtnText: {fontSize: typeScale.heading, color: colors.textSecondary},
   tagRow: {flexDirection: 'row', flexWrap: 'wrap', marginTop: space.sm, gap: 6},
+  tagChipCommunity: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.pill,
+    paddingHorizontal: space.sm,
+    paddingVertical: 4,
+    borderWidth: 1,
+    borderColor: colors.accent,
+  },
+  tagChipActive: {
+    backgroundColor: colors.accent,
+    borderRadius: radius.pill,
+    paddingHorizontal: space.sm,
+    paddingVertical: 4,
+  },
+  tagChipActiveText: {color: colors.onAccent},
   tagChip: {
     backgroundColor: colors.tagBg,
     borderRadius: radius.pill,

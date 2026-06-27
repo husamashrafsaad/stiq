@@ -83,6 +83,24 @@ export function signLimits(limits) {
 }
 
 /**
+ * Sign the community guide as a NIP-23 long-form article (kind 30023), addressable by a fixed
+ * `d` tag so re-publishing replaces the prior guide. The app shows the latest kind-30023 from a
+ * moderator/organizer pubkey at the top of the Guide & Mod-Log screen.
+ */
+export function signGuide(title, content) {
+  const {sk} = organizerIdentity();
+  return finalizeEvent(
+    {
+      kind: 30023,
+      created_at: Math.floor(Date.now() / 1000),
+      tags: [['d', 'stiq:guide'], ['title', title || 'Community Guide']],
+      content,
+    },
+    sk,
+  );
+}
+
+/**
  * Best-effort publish a signed event to the relay. Returns {ok, message, event}. Never throws —
  * the caller can fall back to manual publishing of the returned event.
  */

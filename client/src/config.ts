@@ -12,6 +12,14 @@ export const APP_NAME = 'stiq';
  */
 export const DM_POW_DIFFICULTY = 20;
 
+/**
+ * NIP-13 difficulty mined on the credential-exchange mailbox request (kind 9020) during
+ * onboarding. MUST match the relay's `enroll_pow`. Kept lower than DM_POW_DIFFICULTY so the
+ * pure-JS miner can complete an enrollment request on-device in a few seconds (a one-time cost),
+ * without depending on the native PoW module. The relay still gates it, so spam stays expensive.
+ */
+export const ENROLL_POW_DIFFICULTY = 12;
+
 /** Auto-lock threshold in milliseconds (PLAN.md §3.5). */
 export const AUTO_LOCK_MS = 5 * 60_000; // 5 minutes
 
@@ -61,3 +69,42 @@ export const ISSUER_PUBLIC_KEY_B64 =
   'Ht8lFZescFzdq0lu8ad7jEtQLfVtwnZ+YSS4Im2j4eKhticA0Q7uSKacXUnCtS7g' +
   'xIqYCiEtODhzlCcDqInNarbATNqONvRPFR1sswjoYO77EXvrkv08pCpb+ngIifdH' +
   'cQIDAQAB';
+
+// ── Media & links (PLAN.md §3.2 — all remote bytes go through Tor, never the OS stack) ──
+
+/**
+ * Blossom media server used for OUTBOUND image uploads (Tier 3). Empty string disables
+ * uploads (the composer hides the image button). Set this to a Blossom server's base URL —
+ * an `.onion` host is strongly preferred so uploads/downloads never touch a Tor exit node.
+ * The relay itself NEVER stores media; images live on this third-party content-addressed
+ * store and are referenced from posts via NIP-94 `imeta` tags (sha256-pinned).
+ */
+export const MEDIA_BLOSSOM_ENDPOINT = '' as const;
+
+/**
+ * If true, the client refuses to fetch or upload media from/to a non-`.onion` host
+ * (no Tor-exit egress for media at all). If false, clearnet media is allowed but the UI
+ * warns that opening it leaves the Tor network via an exit node.
+ */
+export const REQUIRE_ONION_MEDIA = false as const;
+
+/** Hard ceiling on any single media fetch/upload. Enforced at the Tor-fetch chokepoint. */
+export const MEDIA_MAX_BYTES = 5 * 1024 * 1024; // 5 MB
+
+/** The only image types the client will decode/render. A response of any other type is dropped. */
+export const MEDIA_ALLOWED_MIME = ['image/jpeg', 'image/png', 'image/webp'] as const;
+
+/** Connect+read deadline for a media or reader-mode fetch over Tor. */
+export const MEDIA_FETCH_TIMEOUT_MS = 30_000;
+
+/**
+ * Link opening. Reader-mode (fetch over Tor → render extracted text only, no live page,
+ * no subresource fetches) is the default and the only mode on iOS. A live full page can be
+ * loaded over Tor on Android (WebView pointed at Tor's HTTPTunnelPort) only when the user
+ * explicitly escalates AND this flag is on.
+ */
+export const READER_MODE_DEFAULT = true as const;
+export const ALLOW_FULL_PAGE_WEBVIEW = true as const;
+
+/** Max redirect hops followed (over Tor) when resolving a link's final destination. */
+export const LINK_MAX_REDIRECTS = 3;

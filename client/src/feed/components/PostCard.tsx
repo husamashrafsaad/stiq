@@ -18,6 +18,7 @@ import {RichText} from './RichText';
 import {SendProgress} from './SendProgress';
 import {LABEL_META} from '../labels';
 import {PollCard} from './PollCard';
+import {VoicePlayer} from './VoicePlayer';
 
 const MAX_BODY_LINES = 6;
 
@@ -72,7 +73,14 @@ export function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry,
       {/* Header: author + type label + send indicator + 3-dot menu */}
       <View style={s.headerRow}>
         <Pressable onPress={onAuthorPress} hitSlop={8}>
-          <Text style={s.author}>{shortNpub(item.author)}</Text>
+          {item.authorName ? (
+            <View>
+              <Text style={s.authorName}>{item.authorName}</Text>
+              <Text style={s.authorNpub}>{shortNpub(item.author)}</Text>
+            </View>
+          ) : (
+            <Text style={s.author}>{shortNpub(item.author)}</Text>
+          )}
         </Pressable>
         <View style={s.headerRight}>
           {labelMeta && (
@@ -91,14 +99,17 @@ export function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry,
       {item.title ? <Text style={s.title}>{item.title}</Text> : null}
       {item.summary ? <Text style={s.summary}>{item.summary}</Text> : null}
 
-      {/* Poll, or normal body (clamped) */}
-      {item.poll ? (
+      {/* Voice message, poll, or normal body (clamped) */}
+      {item.voice ? (
+        <VoicePlayer voice={item.voice} />
+      ) : item.poll ? (
         <PollCard question={item.content} poll={item.poll} onVote={onVotePoll} />
       ) : (
         <RichText
           style={s.content}
           numberOfLines={MAX_BODY_LINES}
           content={item.content}
+          imageMetas={item.images}
           onLookupEvent={onLookupEvent}
           onOpenNostrPost={onOpenNostrPost}
         />
@@ -183,6 +194,8 @@ const s = StyleSheet.create({
   },
   headerRight: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
   author: {fontSize: typeScale.caption, color: colors.textSecondary},
+  authorName: {fontSize: typeScale.label, color: colors.textPrimary, fontWeight: weight.semibold},
+  authorNpub: {fontSize: typeScale.micro, color: colors.textMuted},
   labelBadge: {
     borderRadius: radius.sm,
     paddingHorizontal: 6,

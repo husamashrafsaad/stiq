@@ -56,6 +56,9 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     private var startPromise: Promise? = null
     private val fixedSocksPort = 9050
     private var lastSocksPort = fixedSocksPort
+    // Tor's HTTPTunnelPort (an HTTP CONNECT proxy) — used to route an opt-in full-page WebView
+    // through Tor on Android. 0 until the control-socket monitor learns the real port.
+    @Volatile private var lastHttpPort = 0
     private var receiverRegistered = false
     @Volatile private var controlSocketActive = false
 
@@ -173,6 +176,12 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                     ?.let { Regex(":(\\d+)").find(it)?.groupValues?.get(1)?.toIntOrNull() }
                     ?: lastSocksPort
                 lastSocksPort = socksPort
+
+                // Query the HTTPTunnelPort the same way, for the opt-in full-page WebView proxy.
+                lastHttpPort = cmd("GETINFO net/listeners/httptunnel")
+                    .firstOrNull { it.startsWith("250") }
+                    ?.let { Regex(":(\\d+)").find(it)?.groupValues?.get(1)?.toIntOrNull() }
+                    ?: lastHttpPort
 
                 cmd("SETEVENTS STATUS_CLIENT")
 
@@ -400,6 +409,15 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         }.start()
     }
 
+    /**
+     * The local HTTPTunnelPort (HTTP CONNECT proxy) Tor is listening on, or 0 if not yet known.
+     * Used by the opt-in full-page WebView path (StiqWebProxy) to route the WebView through Tor.
+     */
+    @ReactMethod
+    fun getHttpTunnelPort(promise: Promise) {
+        promise.resolve(lastHttpPort)
+    }
+
     @ReactMethod fun addListener(@Suppress("UNUSED_PARAMETER") eventName: String) {}
     @ReactMethod fun removeListeners(@Suppress("UNUSED_PARAMETER") count: Int) {}
 
@@ -462,6 +480,19 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         // Disable conflux (multi-path circuit stitching) — causes circuit failures on
         // some Tor versions when connecting to onion services over bridge transports.
         appendLine("ConfluxEnabled 0")
+        // --- Connection liveness / keep-alive (see docs/HANDOFF.md "Keeping Tor alive") -------
+        // Mobile networks drop a quiet onion connection fast (carrier NAT idle timeouts, radio
+        // sleep). These keep the bundled Tor's connection + rendezvous circuit warm so the relay
+        // socket survives idle periods WITHOUT churning a new identity (we deliberately do NOT
+        // spam SIGNAL NEWNYM — that doesn't refresh a live circuit and only costs reachability).
+        // The app holds the relay WebSocket open as the long-lived stream; Tor keeps the path up.
+        appendLine("KeepalivePeriod 60")                    // PADDING keepalive on in-use conns (default 300)
+        appendLine("MaxCircuitDirtiness 3600")              // don't rotate the live onion circuit out (default 600)
+        appendLine("CircuitsAvailableTimeout 3600")         // keep a clean circuit pre-warmed (default 1800)
+        appendLine("ConnectionPadding 1")                   // keep the TLS connection + NAT mapping warm
+        appendLine("ReducedConnectionPadding 0")            // favor liveness over battery on an active session
+        appendLine("DormantTimeoutDisabledByIdleStreams 1") // the held-open relay socket counts as activity
+        appendLine("DormantCanceledByStartup 1")            // each app launch starts ACTIVE, never dormant
         appendLine("Log notice stderr")
         appendLine("SafeLogging 1")
     }

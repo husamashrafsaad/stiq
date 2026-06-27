@@ -357,6 +357,46 @@ func TestRelayRejectsAnonCommentFromNonMember(t *testing.T) {
 	}
 }
 
+func TestRelayAcceptsEnrollMailboxWithPoW(t *testing.T) {
+	_, issuerPEM := issuerKeyPEM(t)
+	ws := newTestRelayWithPoW(t, issuerPEM, 8)
+
+	// The credential-exchange mailbox: a not-yet-bound member's request (9020) and the
+	// organizer's response (9021) are both ephemeral-signed and admitted via PoW, exactly
+	// like gift wraps — so the automated, unlinkable exchange works before binding.
+	for _, kind := range []int{policy.KindEnrollRequest, policy.KindEnrollResponse} {
+		accepted, msg := publish(t, ws, minedPoWEvent(t, kind, 8))
+		if !accepted {
+			t.Fatalf("expected enroll mailbox kind %d with PoW accepted, relay said: %q", kind, msg)
+		}
+	}
+}
+
+func TestRelayRejectsEnrollMailboxWithoutPoW(t *testing.T) {
+	_, issuerPEM := issuerKeyPEM(t)
+	ws := newTestRelayWithPoW(t, issuerPEM, 8)
+
+	// An enroll request committing to difficulty 0 — rejected by the committed-PoW check, so
+	// the mailbox can't become a spam/DDoS channel for unbound senders.
+	sk := nostr.GeneratePrivateKey()
+	ev := &nostr.Event{
+		Kind:      policy.KindEnrollRequest,
+		CreatedAt: nostr.Now(),
+		Tags:      nostr.Tags{{"nonce", "0", "0"}},
+		Content:   "no pow",
+	}
+	if err := ev.Sign(sk); err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	accepted, msg := publish(t, ws, ev)
+	if accepted {
+		t.Fatal("expected reject for an enroll request without committed PoW")
+	}
+	if !strings.Contains(msg, "proof-of-work") {
+		t.Fatalf("expected a proof-of-work message, got %q", msg)
+	}
+}
+
 func TestRelayRejectsGiftWrapWithoutPoW(t *testing.T) {
 	_, issuerPEM := issuerKeyPEM(t)
 	ws := newTestRelayWithPoW(t, issuerPEM, 8)

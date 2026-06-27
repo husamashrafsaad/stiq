@@ -16,8 +16,8 @@ import (
 //   1111 (NIP-22 comments), 1984 (reports),
 //   1018/1068 (NIP-88 polls), 1311 (NIP-53 live chat), 10000 (NIP-51 mute list / owner block
 //   list), 10009 (NIP-51 channel subscriptions), 30023 (NIP-23 long-form),
-//   30023 (NIP-23 long-form), 30078 (NIP-78 organizer moderation config), 30311 (NIP-53 live
-//   activity / channel).
+//   30023 (NIP-23 long-form), 30078 (NIP-78 organizer moderation config + tag policy), 30311
+//   (NIP-53 live activity / channel).
 // NIP-29 relay-managed groups: 9/11/12 (group chat/threads), 9000-9007 + 9021/9022 (group
 //   management), 39000-39003 (relay-generated group state). Membership/role enforcement is
 //   applied by policy.GroupGuard; the 39000-39003 state is written only by the relay itself
@@ -25,11 +25,13 @@ import (
 // kind 1059 (DM gift wrap) goes through the PoW path, not this list. The membership-binding
 // kind is handled separately.
 var DefaultAllowedKinds = []int{
-	0, 1, 7, 40, 41, 42, 1018, 1068, 1111, 1311, 1984, 10000, 10009, 30023, 30078, 30311,
+	0, 1, 7, 40, 41, 42, 1018, 1068, 1111, 1222, 1244, 1311, 1984, 10000, 10009, 30023, 30078, 30311,
 	9, 11, 12,
 	9000, 9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9021, 9022,
 	39000, 39001, 39002, 39003, 39004,
 }
+// NOTE: voice kinds 1222/1244 are allow-listed here so bound members may publish them, but the
+// ConfigHolder gate rejects them unless the organizer's limits policy sets allow_voice=true.
 
 // Config is the on-disk relay configuration.
 type Config struct {
@@ -49,6 +51,11 @@ type Config struct {
 	// PoWDifficulty is the NIP-13 leading-zero-bit difficulty required on kind-1059 gift
 	// wraps (NIP-17 DMs). 0 disables DMs (PLAN.md §4.1).
 	PoWDifficulty int `json:"pow_difficulty"`
+	// EnrollPoW is the NIP-13 difficulty required on the credential-exchange mailbox events
+	// (kinds 9020/9023, PLAN.md §3.3 smoother-onboarding). It is typically LOWER than
+	// PoWDifficulty so a phone can mine an enrollment request without the native miner. 0 falls
+	// back to PoWDifficulty. The client's ENROLL_POW_DIFFICULTY must match this value.
+	EnrollPoW int `json:"enroll_pow"`
 	// MaxLimit caps the `limit` field of any incoming REQ filter (NIP-11 Limitation.MaxLimit).
 	// A client requesting more than this gets the cap silently applied. 0 = no cap.
 	MaxLimit int `json:"max_limit"`

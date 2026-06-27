@@ -12,13 +12,19 @@ import {scoreReactions, myVote as myVoteFor, reactionTarget, type VoteDirection}
 import {LABEL_NAMESPACE, isPostLabel, type PostLabel} from './labels';
 import {postIdentifier} from './identifier';
 import {Kind} from '../nostr/events';
+import {imageMetaFromEvent, type ImageMeta} from '../nostr/imeta';
 import {parsePoll, tallyVotes, type PollType} from './polls';
 import {commentRootId, isStiqComment} from './comments';
+import {decodeNameHeader, type DisplayNameStore} from '../profile/displayName';
+import {parseVoiceMessage, type VoiceMessage} from './voice';
 
 export interface FeedItem {
   id: string;
   authorPubkey: string;
   author: string; // npub
+  /** Locally-resolved display name (relay-blind phonebook, longest-held-wins). Undefined when
+   * unknown or when this author is not the rightful owner of the name they claim. */
+  authorName?: string;
   /** Nostr event kind (1 = note, 30023 = NIP-23 article). */
   kind: number;
   /** Shareable NIP-19 identifier (nevent for notes, naddr for articles). */
@@ -40,8 +46,12 @@ export interface FeedItem {
   commentCount?: number;
   /** First embedded image URL extracted from content or `imeta` tags. */
   imageUrl?: string;
+  /** Structured NIP-94 `imeta` images on the event (BlurHash + sha256 for secure preview/fetch). */
+  images?: ImageMeta[];
   /** Unix timestamps (seconds) of each counted vote — used for velocity-based Rising sort. */
   voteTimestamps?: number[];
+  /** Present when the event is a NIP-A0 voice message (kind 1222). Drives the voice player. */
+  voice?: VoiceMessage;
   /** Present when the event is a NIP-88 poll (kind 1068). Drives PollCard rendering. */
   poll?: {
     type: PollType;
@@ -99,30 +109,53 @@ export function toFeedItem(
   commentCount?: number,
   myVote?: VoteDirection | null,
   voteTimestamps?: number[],
+  authorName?: string,
 ): FeedItem {
   return {
     id: event.id,
     authorPubkey: event.pubkey,
     author: nip19.npubEncode(event.pubkey),
+    authorName,
     kind: event.kind,
     identifier: postIdentifier(event),
     title: extractTitle(event),
     summary: extractSummary(event),
     label: extractLabel(event),
-    content: event.content,
+    // Strip the relay-blind display-name header so it never leaks into body text / search.
+    content: decodeNameHeader(event.content).text,
     tags: postTags(event),
     createdAt: event.created_at,
     score,
     commentCount,
     myVote,
     imageUrl: extractImageUrl(event),
+    images: imageMetaFromEvent(event),
     voteTimestamps,
+    voice: parseVoiceMessage(event) ?? undefined,
   };
 }
 
 /** Build the renderable feed (main list + moderation log) from the cache, with vote scores. */
-export function buildFeed(store: EventStore, npubs?: readonly string[], viewerPubkey?: string): Feed {
+export function buildFeed(
+  store: EventStore,
+  npubs?: readonly string[],
+  viewerPubkey?: string,
+  names?: DisplayNameStore,
+): Feed {
   const {visible, moderationLog} = buildModeratedFeed(store, npubs);
+
+  // Pass 1: learn every author's embedded display name (claim time = event created_at) BEFORE
+  // resolving any item, so longest-held-wins ownership is correct regardless of feed order.
+  if (names) {
+    for (const post of visible) {
+      const {name} = decodeNameHeader(post.content);
+      if (name) void names.learn(post.pubkey, name, post.created_at);
+    }
+  }
+  const resolveName = (pubkey: string): string | undefined => {
+    if (!names) return undefined;
+    return pubkey === viewerPubkey ? names.getMyName() || undefined : names.nameFor(pubkey);
+  };
 
   // One pass over all reactions, bucketed by target post. Always done (not gated on
   // viewerPubkey) so vote timestamps are available for velocity-based Rising sort.
@@ -162,6 +195,7 @@ export function buildFeed(store: EventStore, npubs?: readonly string[], viewerPu
         countMap.get(post.id),
         viewerPubkey ? myVoteFor(reactions, viewerPubkey) : undefined,
         scored.voteTimestamps,
+        resolveName(post.pubkey),
       );
       if (post.kind === Kind.Poll) {
         const poll = parsePoll(post);
@@ -181,7 +215,7 @@ export function buildFeed(store: EventStore, npubs?: readonly string[], viewerPu
       return item;
     }),
     log: moderationLog.map(entry => ({
-      item: toFeedItem(entry.post),
+      item: toFeedItem(entry.post, 0, undefined, undefined, undefined, resolveName(entry.post.pubkey)),
       moderatorNpub: entry.moderatorNpub,
     })),
   };

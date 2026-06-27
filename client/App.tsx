@@ -35,7 +35,11 @@ import type {SecureStorage} from './src/keys/keystore';
 import {RelayClient} from './src/nostr/RelayClient';
 import {createFeedAndDmPlan, buildFeedFilter, FEED_KINDS} from './src/nostr/subscriptionPlan';
 import {createTorRelaySocket} from './src/nostr/torSocket';
-import {RELAY_ONION_WS, ORGANIZER_NPUB, NEGENTROPY_SYNC, RELAY_SUPPORTS_NIP29} from './src/config';
+import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, RELAY_SUPPORTS_NIP29} from './src/config';
+import {DEFAULT_TAG_POLICY} from './src/feed/tagPolicy';
+import {runCredentialExchange, type ExchangeResult} from './src/onboarding/exchange';
+import {RealBlindRsa} from './src/onboarding/realBlindRsa';
+import type {Community} from './src/onboarding/community';
 import {fetchFreshBridges} from './src/tor/bridgeFetch';
 import {
   BRIDGE_LADDER,
@@ -53,6 +57,7 @@ import {
 } from './src/tor/bridgeCache';
 import {workManager} from './src/background/syncTask';
 import type {Draft, DraftStoreApi} from './src/feed/drafts';
+import {setMediaService, createMediaService} from './src/media/mediaService';
 
 function tryCreateSecureStorage(): SecureStorage | null {
   try {
@@ -87,13 +92,20 @@ const INITIAL: AppSnapshot = {
   currentUserPubkey: null,
   isModerator: false,
   sendStatus: new Map(),
+  tagPolicy: DEFAULT_TAG_POLICY,
+  allowVoice: false,
 };
 
 function App(): React.JSX.Element {
   const [connection, setConnection] = useState<ConnectionState>('disconnected');
   const [snapshot, setSnapshot] = useState<AppSnapshot>(INITIAL);
   const [incomingResponseCode, setIncomingResponseCode] = useState<string | null>(null);
+  const [incomingJoinCode, setIncomingJoinCode] = useState<string | null>(null);
   const runtimeRef = useRef<AppRuntime | null>(null);
+  /** Set during setup() once the Tor manager exists — runs the automated enroll exchange. */
+  const exchangeFnRef = useRef<
+    ((community: Community, inviteCode: string) => Promise<ExchangeResult>) | null
+  >(null);
   // Lazy draft store: delegates to the runtime's DraftStore once it exists. Stable identity so
   // the composer's autosave effect doesn't churn.
   const draftStoreRef = useRef<DraftStoreApi>({
@@ -103,6 +115,8 @@ function App(): React.JSX.Element {
   });
   // Bridges fetched at runtime from the moat API; empty = use bundled bridges.
   const freshBridgesRef = useRef<string[]>([]);
+  // Set during setup() — closes the current relay socket so startRelay() reconnects to the new URL.
+  const forceRelayReconnectRef = useRef<((newUrl: string) => void) | null>(null);
 
   // Deep-link handler: organizer sends stiq://cred-resp?data=<b64> as a QR code.
   // Scanning it with the phone camera launches the app and fires this handler.
@@ -113,6 +127,12 @@ function App(): React.JSX.Element {
         const data = parsed.searchParams.get('data');
         if (data) {
           setIncomingResponseCode('stiq:cred-resp:1;' + data);
+        }
+      } else if (parsed.hostname === 'join') {
+        // Scanned join-code QR: carries the full stiq:join:1:… code in the `c` param.
+        const code = parsed.searchParams.get('c');
+        if (code) {
+          setIncomingJoinCode(code);
         }
       }
     } catch {
@@ -131,6 +151,11 @@ function App(): React.JSX.Element {
     // live bridge to load the consensus, short enough that a dead-bridge stall fails fast and
     // we retry instead of hanging for minutes.
     const manager = createTorManager({transport: 'webtunnel', bootstrapTimeoutMs: 90_000});
+
+    // Bind the media service to this manager so images and links fetch over Tor (never the OS
+    // network stack). Torn down on unmount so a stale manager can't be used.
+    setMediaService(createMediaService(manager));
+    cleanups.push(() => setMediaService(null));
 
     // Deadline for the "warm" path (cached bridges + warm Tor dataDir). It must be generous:
     // cached bridges that reach the consensus stage (~25%) are working but routinely need
@@ -485,6 +510,41 @@ function App(): React.JSX.Element {
       });
       runtimeRef.current = runtime;
 
+      // Which relay this device talks to: the active community's relay (set at enrollment),
+      // falling back to the build-time default before the user has joined anything.
+      // `let` (not const) so the community switcher can update it mid-session.
+      let activeRelayUrl = await runtime.activeRelayUrl(RELAY_ONION_WS);
+      // Track the current relay socket so the community switcher can close it (→ reconnect).
+      let activeSocket: ReturnType<typeof createTorRelaySocket> | null = null;
+
+      // Community switcher: update the URL and close the current socket so startRelay() picks
+      // up the new relay on the 3-second retry. Reset the failure streak so we don't immediately
+      // escalate to a more-evasive transport just because we intentionally changed relays.
+      forceRelayReconnectRef.current = (newUrl: string): void => {
+        activeRelayUrl = newUrl;
+        relayFailureStreak = 0;
+        try { activeSocket?.close(); } catch { /* ignore */ }
+      };
+
+      // Automated credential exchange (onboarding): opens a dedicated Tor-routed socket to the
+      // community's OWN relay (from the join code, which may differ from `relayUrl`), runs the
+      // blinded round-trip, then closes it. A dedicated socket avoids clobbering the feed
+      // client's single message handler.
+      exchangeFnRef.current = async (community, inviteCode): Promise<ExchangeResult> => {
+        const exchangeSocket = createTorRelaySocket(manager, community.relayUrl);
+        try {
+          return await runCredentialExchange({
+            socket: exchangeSocket,
+            community,
+            inviteCode,
+            blindRsa: new RealBlindRsa(),
+            powDifficulty: ENROLL_POW_DIFFICULTY,
+          });
+        } finally {
+          exchangeSocket.close();
+        }
+      };
+
       // Open the relay WebSocket through Tor and auto-retry if the socket closes.
       // The relay WS can fail during bootstrap (TorService broadcasts STATUS_ON when SOCKS
       // is ready, before 100% consensus is loaded) — the retry fires after Tor is fully up.
@@ -507,7 +567,8 @@ function App(): React.JSX.Element {
           let receivedData = false;
           let settled = false;
           let dataWatchdog: ReturnType<typeof setTimeout> | undefined;
-          const socket = createTorRelaySocket(manager, RELAY_ONION_WS);
+          const socket = createTorRelaySocket(manager, activeRelayUrl);
+          activeSocket = socket;
 
           // Handle a dead relay connection exactly once, from either a close/failure OR the
           // watchdog (a WS that opened but never delivered — a half-broken onion circuit).
@@ -521,6 +582,7 @@ function App(): React.JSX.Element {
               dataWatchdog = undefined;
             }
             relay = null;
+            activeSocket = null;
             relayFailureStreak = receivedData ? 0 : relayFailureStreak + 1;
             // The onion was unreachable over this circuit — rotate to a fresh one before the
             // next attempt so we don't keep riding the same dead rendezvous circuit.
@@ -575,6 +637,7 @@ function App(): React.JSX.Element {
             plan: createFeedAndDmPlan({
               store,
               getMyPubkey: () => runtime.getPubkey(),
+              getOrganizerPubkey: () => runtime.getOrganizerPubkey(),
               omitFeed: NEGENTROPY_SYNC,
             }),
             negentropy: NEGENTROPY_SYNC
@@ -699,6 +762,18 @@ function App(): React.JSX.Element {
     };
   }, []);
 
+  const handleLoadCommunities = useCallback(async () => {
+    return runtimeRef.current?.getCommunities() ?? {list: [], activeId: null};
+  }, []);
+
+  const handleSwitchCommunity = useCallback(async (id: string): Promise<void> => {
+    const runtime = runtimeRef.current;
+    if (!runtime) return;
+    await runtime.switchCommunity(id);
+    const newUrl = await runtime.activeRelayUrl(RELAY_ONION_WS);
+    forceRelayReconnectRef.current?.(newUrl);
+  }, []);
+
   return (
     <AppShell
       enrolled={snapshot.enrolled}
@@ -713,6 +788,12 @@ function App(): React.JSX.Element {
       sendStatus={snapshot.sendStatus}
       incomingResponseCode={incomingResponseCode}
       onResponseCodeConsumed={() => setIncomingResponseCode(null)}
+      incomingJoinCode={incomingJoinCode}
+      onJoinCodeConsumed={() => setIncomingJoinCode(null)}
+      onAutoExchange={(community, inviteCode) =>
+        exchangeFnRef.current?.(community, inviteCode) ??
+        Promise.resolve({ok: false, error: 'Tor is not ready yet — try again in a moment'})
+      }
       onEnroll={async (session, pin, duressPin) => {
         await runtimeRef.current?.completeEnrollment(session, pin, duressPin);
       }}
@@ -728,6 +809,13 @@ function App(): React.JSX.Element {
         const notice = title ? null : runtimeRef.current?.checkLimit('posts');
         if (notice) { Alert.alert('Limit reached', notice); return; }
         void runtimeRef.current?.post(content, tags, title, label);
+      }}
+      onUploadImage={base64 => {
+        const rt = runtimeRef.current;
+        if (!rt) {
+          return Promise.reject(new Error('not ready'));
+        }
+        return rt.uploadImage(base64);
       }}
       onSendDm={(peer, text) => {
         void runtimeRef.current?.sendDM(peer, text);
@@ -829,6 +917,11 @@ function App(): React.JSX.Element {
       }}
       draftStore={draftStoreRef.current}
       onSetDisplayName={name => { void runtimeRef.current?.setMyDisplayName(name); }}
+      tagPolicy={snapshot.tagPolicy}
+      allowVoice={snapshot.allowVoice}
+      onPostVoice={voice => runtimeRef.current?.postVoice(voice) ?? Promise.resolve()}
+      onLoadCommunities={handleLoadCommunities}
+      onSwitchCommunity={id => { void handleSwitchCommunity(id); }}
     />
   );
 }

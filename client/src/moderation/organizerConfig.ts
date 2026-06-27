@@ -37,6 +37,8 @@ export interface Limits {
   dmGlobalPerMin?: number;
   /** When true, moderators are exempt from the per-user caps. */
   exemptModerators?: boolean;
+  /** When true, the community permits NIP-A0 voice messages (organizer-gated). Default false. */
+  allowVoice?: boolean;
 }
 
 /** Decode an organizer npub to its hex pubkey, or undefined when absent/malformed. */
@@ -122,5 +124,6 @@ export function currentLimits(
     channel: parseWindow(raw.channel),
     dmGlobalPerMin: num(raw.dm_global_per_min),
     exemptModerators: raw.exempt_moderators === true,
+    allowVoice: raw.allow_voice === true,
   };
 }

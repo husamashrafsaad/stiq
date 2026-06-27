@@ -21,6 +21,8 @@ import {wipeEncryptedCache} from '../nostr/sqliteFactory';
 import type {EventStore} from '../nostr/store';
 import {buildFeed, type Feed} from '../feed/feed';
 import {publishPost, publishArticle} from '../feed/compose';
+import {getMediaService} from '../media/mediaService';
+import type {ImageMeta} from '../nostr/imeta';
 import type {PostLabel} from '../feed/labels';
 import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
 import {buildChannelComment, buildPostComment} from '../feed/comments';
@@ -72,7 +74,16 @@ import {currentModerators, currentLimits} from '../moderation/organizerConfig';
 import {quotaFor, limitMessage, type LimitCategory} from '../moderation/limits';
 import {SessionManager} from '../onboarding/session';
 import type {Session} from '../onboarding/enrollment';
+import {CommunityStore, toEnrolledCommunity, type EnrolledCommunity} from '../communities/communityStore';
+import {
+  KIND_TAG_POLICY,
+  TAG_POLICY_D_TAG,
+  DEFAULT_TAG_POLICY,
+  parseTagPolicyEvent,
+  type TagPolicy,
+} from '../feed/tagPolicy';
 import {buildThread, partitionThread, type CommentNode} from '../feed/thread';
+import {buildVoiceMessage, type VoiceMessage, type VoiceRoot} from '../feed/voice';
 import {buildRemoveReport, buildRestore} from '../moderation/report';
 import {moderatorHides, isModeratorHidden} from '../moderation/filter';
 import {buildModLog, type ModLogEntry} from '../moderation/modlog';
@@ -134,6 +145,10 @@ export interface AppSnapshot {
   isModerator: boolean;
   /** Per-event delivery status for optimistic writes (sending/failed indicators). */
   sendStatus: ReadonlyMap<string, SendStatus>;
+  /** Active community's tag policy (organizer-defined). */
+  tagPolicy: TagPolicy;
+  /** Whether the organizer permits NIP-A0 voice messages (gates the voice UI). */
+  allowVoice: boolean;
 }
 
 export class AppRuntime {
@@ -141,6 +156,8 @@ export class AppRuntime {
   private readonly pins: PinVault | null;
   private readonly autolock: AutoLock;
   private readonly lockController: LockController | null;
+  /** Persisted set of joined communities + which one is active (the active relay source). */
+  private readonly communities: CommunityStore | null;
   private readonly sessions = new SessionManager();
   private readonly listeners = new Set<(snapshot: AppSnapshot) => void>();
   private readonly outbox: Outbox;
@@ -152,6 +169,9 @@ export class AppRuntime {
   private readonly confirmTimers = new Set<ReturnType<typeof setTimeout>>();
   private enrolled = false;
   private pinEnabled = true;
+  private tagPolicy: TagPolicy = DEFAULT_TAG_POLICY;
+  /** Organizer Nostr pubkey for the active community — used to validate kind-30078 updates. */
+  private activeOrganizerPubkey: string | undefined;
   private inbox: Conversation[] = [];
   /**
    * Messages WE sent, keyed by recipient pubkey. A sent DM is gift-wrapped to the recipient,
@@ -167,6 +187,8 @@ export class AppRuntime {
    * what makes a created/joined group appear and survive a restart. Loaded in init().
    */
   private joinedGroups = new Set<string>();
+  /** Media uploaded this session, keyed by URL, so post() can re-attach its NIP-94 imeta. */
+  private readonly uploadedMedia = new Map<string, ImageMeta>();
 
   constructor(private readonly deps: AppRuntimeDeps) {
     this.outbox = new Outbox(deps.secureStorage);
@@ -178,7 +200,9 @@ export class AppRuntime {
     if (deps.secureStorage) {
       this.identity = new Identity(deps.secureStorage);
       this.pins = new PinVault(deps.secureStorage, deps.hash);
+      this.communities = new CommunityStore(deps.secureStorage);
       const duressStorage = deps.secureStorage;
+      const communities = this.communities;
       this.lockController = new LockController(this.pins, this.autolock, () =>
         performDuressWipe({
           identity: this.identity!,
@@ -188,11 +212,14 @@ export class AppRuntime {
           // forensically recovered (no-op on builds without the native store).
           cacheFile: {wipe: () => wipeEncryptedCache(duressStorage)},
           session: this.sessions,
+          // Wipe the joined-community list too, so duress leaves a true fresh-install state.
+          extra: () => communities.clear(),
         }),
       );
     } else {
       this.identity = null;
       this.pins = null;
+      this.communities = null;
       this.lockController = null;
     }
   }
@@ -202,6 +229,7 @@ export class AppRuntime {
     this.enrolled = this.identity ? await this.identity.isEnrolled() : false;
     this.pinEnabled = await loadPinEnabled();
     await this.loadPubkey();
+    await this.loadActiveCommunityPolicy();
     await this.outbox.load();
     await this.displayNames.load();
     await this.loadSentMessages();
@@ -265,6 +293,21 @@ export class AppRuntime {
    */
   getPubkey(): string | undefined {
     return this.enrolled ? this.myPubkey : undefined;
+  }
+
+  /** Organizer Nostr pubkey for the active community (synchronous, for subscription plan). */
+  getOrganizerPubkey(): string | undefined {
+    return this.activeOrganizerPubkey;
+  }
+
+  /** Load tag policy + organizer pubkey from the active EnrolledCommunity. */
+  private async loadActiveCommunityPolicy(): Promise<void> {
+    if (!this.communities) return;
+    const active = await this.communities.active();
+    if (active?.tagPolicy) {
+      this.tagPolicy = active.tagPolicy;
+    }
+    this.activeOrganizerPubkey = active?.organizerPubkey;
   }
 
   /**
@@ -417,11 +460,15 @@ export class AppRuntime {
    * freshly-received grant/withdraw takes effect without restart.
    */
   private moderatorNpubs(): readonly string[] {
-    return (
+    const base =
       currentModerators(this.deps.store, this.deps.organizerNpub) ??
       this.deps.moderators ??
-      MODERATOR_NPUBS
-    );
+      MODERATOR_NPUBS;
+    // The organizer is the moderation trust root — always an admin (gets mod actions and may
+    // author the community guide), even when not explicitly listed in their own roster.
+    const org = this.deps.organizerNpub;
+    if (!org) return base;
+    return base.includes(org) ? base : [org, ...base];
   }
 
   /**
@@ -447,7 +494,7 @@ export class AppRuntime {
       enrolled: this.enrolled,
       lock: this.autolock.getState(),
       pinEnabled: this.pinEnabled,
-      feed: this.enrolled ? buildFeed(this.deps.store, moderators, this.myPubkey) : EMPTY_FEED,
+      feed: this.enrolled ? buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames) : EMPTY_FEED,
       inbox: this.enrolled ? this.inbox : [],
       channels: this.enrolled ? this.listChannels() : [],
       subscribedChannelIds: this.enrolled ? this.subscribedChannelSet() : [],
@@ -460,6 +507,10 @@ export class AppRuntime {
           ? isModerator(this.myPubkey, moderators)
           : false,
       sendStatus: this.outbox.statuses(),
+      tagPolicy: this.tagPolicy,
+      allowVoice:
+        this.enrolled &&
+        currentLimits(this.deps.store, this.deps.organizerNpub)?.allowVoice === true,
     };
   }
 
@@ -585,7 +636,7 @@ export class AppRuntime {
   ): Promise<void> {
     if (!this.identity) return;
     const root: EventRef = {id: messageId, pubkey: messagePubkey, kind: messageKind};
-    const unsigned = buildChannelComment(content, root, root);
+    const unsigned = buildChannelComment(this.withMyName(content), root, root);
     const event = await this.identity.sign(unsigned);
     await this.publishOptimistic(event);
   }
@@ -614,6 +665,27 @@ export class AppRuntime {
   async setMyDisplayName(name: string): Promise<void> {
     await this.displayNames.setMyName(name);
     this.emit();
+  }
+
+  /** Wrap outgoing authored content with the viewer's display-name header (relay-blind). */
+  private withMyName(content: string): string {
+    return encodeNameHeader(content, this.displayNames.getMyName());
+  }
+
+  /** Learn an author's embedded display name from any plaintext authored content. */
+  private learnNameFrom(event: Event): void {
+    // Gift wraps are encrypted (DM names are learned post-decrypt); only these plaintext
+    // authored kinds carry the SOH name header.
+    if (
+      event.kind !== Kind.Post &&
+      event.kind !== Kind.Article &&
+      event.kind !== Kind.Comment &&
+      event.kind !== Kind.LiveChat
+    ) {
+      return;
+    }
+    const {name} = decodeNameHeader(event.content);
+    if (name) void this.displayNames.learn(event.pubkey, name, event.created_at);
   }
 
   getPinnedHistory(postId: string, postAuthor: string): PinnedCommentHistory {
@@ -962,6 +1034,27 @@ export class AppRuntime {
     return () => this.listeners.delete(listener);
   }
 
+  /** The active community's relay ws URL, or `fallback` when nothing is enrolled yet. */
+  async activeRelayUrl(fallback: string): Promise<string> {
+    return this.communities ? this.communities.activeRelayUrl(fallback) : fallback;
+  }
+
+  /** All enrolled communities + which one is active — for the Settings community switcher. */
+  async getCommunities(): Promise<{list: EnrolledCommunity[]; activeId: string | null}> {
+    if (!this.communities) return {list: [], activeId: null};
+    const [list, activeId] = await Promise.all([
+      this.communities.list(),
+      this.communities.activeId(),
+    ]);
+    return {list, activeId};
+  }
+
+  /** Switch the active community (persists; caller is responsible for relay reconnect). */
+  async switchCommunity(id: string): Promise<void> {
+    await this.communities?.setActive(id);
+    this.emit();
+  }
+
   /** Finish onboarding: publish the binding event, store key + credential, set PINs. */
   async completeEnrollment(
     session: Session,
@@ -975,6 +1068,9 @@ export class AppRuntime {
     // between here and publish can be retried automatically on reconnect.
     await storePendingBind(this.deps.secureStorage, session.bindingEvent);
     await this.identity.enroll(session.secretKey, session.relayUrl, session.credential);
+    // Record the community (relay + organizer identity) and make it active, so the app talks
+    // to this community's relay rather than the build-time default.
+    await this.communities?.upsert(toEnrolledCommunity(session.community));
     await this.pins.setPins(standardPin, duressPin);
 
     // Mark enrolled now — credentials are persisted. Even if publish fails below,
@@ -1061,6 +1157,26 @@ export class AppRuntime {
    */
   handleIncomingEvent(event: Event): void {
     this.notifyStoreChanged();
+    this.learnNameFrom(event);
+
+    // Live tag policy update: kind-30078 with d=stiq-tag-policy from the active organizer.
+    if (
+      event.kind === KIND_TAG_POLICY &&
+      this.activeOrganizerPubkey &&
+      event.pubkey === this.activeOrganizerPubkey &&
+      event.tags.some(t => t[0] === 'd' && t[1] === TAG_POLICY_D_TAG)
+    ) {
+      const policy = parseTagPolicyEvent(event.content);
+      if (policy) {
+        this.tagPolicy = policy;
+        // Persist to active community so it survives a restart.
+        void this.communities?.active().then(active => {
+          if (active) void this.communities?.upsert({...active, tagPolicy: policy});
+        });
+        this.emit();
+      }
+      return;
+    }
 
     if (event.kind === Kind.GiftWrap) {
       // Decrypt and merge the new gift wrap, then notify the user.
@@ -1105,14 +1221,57 @@ export class AppRuntime {
     }
   }
 
+  /**
+   * Upload an image (base64) over Tor to the configured Blossom host. Returns the NIP-94 imeta
+   * (url + sha256 + BlurHash) and remembers it so a subsequent post() referencing the URL
+   * attaches the imeta tag automatically. Throws when uploads aren't configured/available.
+   */
+  async uploadImage(base64: string): Promise<ImageMeta> {
+    if (!this.identity) {
+      throw new Error('not enrolled');
+    }
+    const service = getMediaService();
+    if (!service || !service.canUpload()) {
+      throw new Error('image upload is not configured');
+    }
+    const identity = this.identity;
+    const meta = await service.uploadImage(base64, unsigned => identity.sign(unsigned));
+    this.uploadedMedia.set(meta.url, meta);
+    return meta;
+  }
+
+  /** imeta for any uploaded media whose URL appears in the post body. */
+  private mediaForContent(content: string): ImageMeta[] {
+    const out: ImageMeta[] = [];
+    for (const [url, meta] of this.uploadedMedia) {
+      if (content.includes(url)) {
+        out.push(meta);
+      }
+    }
+    return out;
+  }
+
   async post(content: string, tags: string[] = [], title?: string, label?: PostLabel): Promise<void> {
     if (!this.identity) {
       return;
     }
     // A title makes it a NIP-23 long-form article (kind 30023); otherwise a plain kind-1 note.
+    const body = this.withMyName(content);
     const event = title
-      ? await publishArticle(this.identity, title, content, tags, undefined, label)
-      : await publishPost(this.identity, content, tags);
+      ? await publishArticle(this.identity, title, body, tags, undefined, label)
+      : await publishPost(this.identity, body, tags, this.mediaForContent(content));
+    await this.publishOptimistic(event);
+  }
+
+  /**
+   * Publish a NIP-A0 voice message (inline audio). `root` present ⇒ a voice reply (kind 1244);
+   * absent ⇒ a standalone voice post (kind 1222). The relay rejects these unless the organizer
+   * has enabled voice, so the UI gates the recorder on snapshot.allowVoice.
+   */
+  async postVoice(voice: VoiceMessage, root?: VoiceRoot): Promise<void> {
+    if (!this.identity) return;
+    const unsigned = buildVoiceMessage(voice, Math.floor(Date.now() / 1000), root);
+    const event = await this.identity.sign(unsigned);
     await this.publishOptimistic(event);
   }
 
@@ -1158,7 +1317,7 @@ export class AppRuntime {
     if (!this.identity) {
       return;
     }
-    const event = await this.identity.sign(buildPostComment(content, root, parent));
+    const event = await this.identity.sign(buildPostComment(this.withMyName(content), root, parent));
     await this.publishOptimistic(event);
   }
 

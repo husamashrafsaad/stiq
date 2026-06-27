@@ -1,4 +1,8 @@
-# issuer_private.pem stays ignored (absent here). The rest are committed for the shared
-# TEST setup so the organizer key + community code stay consistent across machines.
-# NOTE: organizer_nostr.json holds the organizer SECRET key — only acceptable for testing.
+# issuer_private.pem stays ignored (absent here). organizer_nostr.json + limits.json ARE
+# committed for the shared TEST setup so the organizer key + community code stay consistent
+# across machines. NOTE: organizer_nostr.json holds the organizer SECRET key — testing only.
 issuer_private.pem
+moderators.json
+tag_policy.json
+guide.json
+invites.json

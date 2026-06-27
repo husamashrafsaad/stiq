@@ -1,6 +1,7 @@
 var communityCode = '';
 var mods = [];
-var TABS = ['invites', 'community', 'sign', 'mods'];
+var communityTags = [];
+var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'guide'];
 
 function switchTab(name) {
   var btns = document.querySelectorAll('#nav button');
@@ -10,12 +11,35 @@ function switchTab(name) {
   btns[TABS.indexOf(name)].classList.add('on');
   document.getElementById('tab-' + name).classList.add('on');
   if (name === 'invites') loadInvites();
+  if (name === 'tags') loadTagPolicy();
+  if (name === 'limits') loadLimits();
+  if (name === 'guide') loadGuide();
 }
 
 // ── QR ────────────────────────────────────────────────────────────────────────
 
 function qrUrl(data) {
   return '/api/qr?data=' + encodeURIComponent(data);
+}
+
+// ── Join codes ──────────────────────────────────────────────────────────────────
+
+async function genJoin() {
+  var errEl = document.getElementById('join-err');
+  errEl.style.display = 'none';
+  try {
+    var r = await fetch('/api/join', { method: 'POST' });
+    var d = await r.json();
+    if (d.error) throw new Error(d.error);
+    document.getElementById('new-join-text').textContent = d.joinCode;
+    // Encode the deep-link form in the QR so scanning it opens the app directly.
+    document.getElementById('new-join-qr').src = qrUrl(d.joinUrl);
+    document.getElementById('new-join').style.display = 'block';
+    loadInvites();
+  } catch (e) {
+    errEl.textContent = e.message;
+    errEl.style.display = 'block';
+  }
 }
 
 // ── Invites ───────────────────────────────────────────────────────────────────
@@ -235,6 +259,97 @@ function renderMods() {
     "export const MODERATOR_NPUBS: readonly string[] = [\n" + lines + "\n];";
 }
 
+// ── Tag Policy ────────────────────────────────────────────────────────────────
+
+async function loadTagPolicy() {
+  try {
+    var r = await fetch('/api/tag-policy');
+    var d = await r.json();
+    communityTags = d.communityTags || [];
+    document.getElementById('tag-pin').checked = d.pinCommunityTags !== false;
+    document.getElementById('tag-mem').checked = d.allowMemberTags !== false;
+    document.getElementById('tag-max').value = (d.maxTags && d.maxTags > 0) ? d.maxTags : 0;
+    renderTagChips();
+  } catch (e) {
+    // First load; use defaults silently.
+    communityTags = [];
+    renderTagChips();
+  }
+}
+
+function renderTagChips() {
+  var container = document.getElementById('tag-chips');
+  if (communityTags.length === 0) {
+    container.innerHTML = '<span style="color:var(--mu);font-size:12px">No community tags yet.</span>';
+    return;
+  }
+  var html = '';
+  for (var i = 0; i < communityTags.length; i++) {
+    var t = communityTags[i];
+    html += '<div class="chip" style="padding:5px 10px">'
+      + '<span>#' + esc(t) + '</span>'
+      + '<button onclick="removeCommunityTag(\'' + esc(t) + '\')" title="Remove">✕</button>'
+      + '</div>';
+  }
+  container.innerHTML = html;
+}
+
+function addCommunityTag() {
+  var input = document.getElementById('tag-input');
+  var errEl = document.getElementById('tag-input-err');
+  errEl.style.display = 'none';
+  var raw = input.value.trim().replace(/^#+/, '').toLowerCase();
+  if (!raw) return;
+  if (!/^[a-z0-9_-]+$/.test(raw)) {
+    errEl.textContent = 'Tags can only contain letters, numbers, hyphens, and underscores.';
+    errEl.style.display = 'block';
+    return;
+  }
+  if (communityTags.indexOf(raw) !== -1) {
+    errEl.textContent = 'Tag already in the list.';
+    errEl.style.display = 'block';
+    return;
+  }
+  communityTags.push(raw);
+  input.value = '';
+  renderTagChips();
+}
+
+function removeCommunityTag(tag) {
+  communityTags = communityTags.filter(function(t) { return t !== tag; });
+  renderTagChips();
+}
+
+async function saveTagPolicy() {
+  var okEl  = document.getElementById('tag-save-ok');
+  var errEl = document.getElementById('tag-save-err');
+  var spin  = document.getElementById('tag-save-spin');
+  okEl.style.display = 'none';
+  errEl.style.display = 'none';
+  spin.style.display = 'inline-block';
+  try {
+    var policy = {
+      communityTags: communityTags,
+      pinCommunityTags: document.getElementById('tag-pin').checked,
+      allowMemberTags: document.getElementById('tag-mem').checked,
+      maxTags: parseInt(document.getElementById('tag-max').value, 10) || 0,
+    };
+    var r = await fetch('/api/tag-policy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(policy)
+    });
+    var d = await r.json();
+    if (d.error) throw new Error(d.error);
+    okEl.style.display = 'block';
+  } catch (e) {
+    errEl.textContent = e.message;
+    errEl.style.display = 'block';
+  } finally {
+    spin.style.display = 'none';
+  }
+}
+
 async function publishRoster() {
   var btn = document.getElementById('pub-roster-btn');
   var out = document.getElementById('roster-pub');
@@ -274,6 +389,7 @@ async function loadLimits() {
   }
   document.getElementById('lim-dm').value = l.dm_global_per_min || 0;
   document.getElementById('lim-exempt').checked = l.exempt_moderators !== false;
+  document.getElementById('lim-voice').checked = l.allow_voice === true;
 }
 
 function readLimits() {
@@ -287,6 +403,7 @@ function readLimits() {
   }
   out.dm_global_per_min = numOr0(document.getElementById('lim-dm').value);
   out.exempt_moderators = document.getElementById('lim-exempt').checked;
+  out.allow_voice = document.getElementById('lim-voice').checked;
   return out;
 }
 
@@ -315,6 +432,43 @@ async function publishLimits() {
   }
 }
 
+// ── Community guide (kind-30023, shown atop the app's Guide & Mod-Log screen) ────
+
+async function loadGuide() {
+  var r = await fetch('/api/guide');
+  var d = await r.json();
+  document.getElementById('guide-title').value = d.title || 'Community Guide';
+  document.getElementById('guide-body').value = d.content || '';
+}
+
+async function publishGuide() {
+  var btn = document.getElementById('pub-guide-btn');
+  var out = document.getElementById('guide-pub');
+  var err = document.getElementById('guide-err');
+  err.style.display = 'none';
+  btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Publishing…';
+  try {
+    var r = await fetch('/api/guide', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: document.getElementById('guide-title').value,
+        content: document.getElementById('guide-body').value
+      })
+    });
+    var d = await r.json();
+    if (d.error) throw new Error(d.error);
+    out.className = d.ok ? 'ok' : 'err';
+    out.textContent = (d.ok ? '✓ ' : '⚠ ') + (d.message || 'saved')
+      + ' — event id ' + (d.event ? d.event.id.slice(0, 12) + '…' : '?');
+    out.style.display = 'block';
+  } catch (e) {
+    err.textContent = e.message; err.style.display = 'block';
+  } finally {
+    btn.disabled = false; btn.innerHTML = '⇪ Publish guide';
+  }
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 function esc(s) {
@@ -335,3 +489,5 @@ loadCommunityCode();
 loadInvites();
 loadLimits();
 loadMods();
+loadTagPolicy();
+loadGuide();

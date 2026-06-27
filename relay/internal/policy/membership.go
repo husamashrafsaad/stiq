@@ -26,6 +26,22 @@ const KindGiftWrap = 1059
 // ephemeral key (not a bound member), so they are admitted via PoW like gift wraps.
 const KindComment = 1111
 
+// KindEnrollRequest / KindEnrollResponse are the credential-exchange mailbox events
+// (PLAN.md §3.3, smoother-onboarding). A *not-yet-bound* member drops a blinded-token
+// request addressed to the organizer; the organizer drops a blind-signature response
+// addressed to the member's ephemeral reply key. Both are signed by ephemeral keys (the
+// member is unbound by definition during enrollment, and the organizer uses a dedicated
+// mailbox key), so — exactly like gift wraps — membership can't gate them and NIP-13
+// proof-of-work does instead. They are store-and-forward (the relay holds them until the
+// other side picks them up) and carry a NIP-40 expiration so the mailbox self-purges.
+//
+// NOTE: the response is 9023 (not 9022/9021) to avoid colliding with NIP-29's group
+// join/leave-request kinds (9021/9022), which the group guard handles.
+const (
+	KindEnrollRequest  = 9020
+	KindEnrollResponse = 9023
+)
+
 const (
 	tagToken = "stiq_token"
 	tagSig   = "stiq_sig"
@@ -39,15 +55,17 @@ type Membership struct {
 	store      membership.Store
 	kinds      map[int]struct{}
 	minPoW     int                 // NIP-13 difficulty required on gift wraps; 0 disables DMs
+	enrollPoW  int                 // NIP-13 difficulty for enroll-mailbox kinds; 0 falls back to minPoW
 	organizers map[string]struct{} // privileged keys exempt from the membership gate
 }
 
-func NewMembership(issuers []*rsa.PublicKey, store membership.Store, kinds []int, minPoW int) *Membership {
+func NewMembership(issuers []*rsa.PublicKey, store membership.Store, kinds []int, minPoW, enrollPoW int) *Membership {
 	m := &Membership{
-		issuers: issuers,
-		store:   store,
-		kinds:   make(map[int]struct{}, len(kinds)),
-		minPoW:  minPoW,
+		issuers:   issuers,
+		store:     store,
+		kinds:     make(map[int]struct{}, len(kinds)),
+		minPoW:    minPoW,
+		enrollPoW: enrollPoW,
 	}
 	for _, k := range kinds {
 		m.kinds[k] = struct{}{}
@@ -67,18 +85,35 @@ func (m *Membership) SetOrganizers(pubkeys []string) {
 	}
 }
 
+// enrollDifficulty is the PoW required on the credential-exchange mailbox kinds. A typically
+// lower bar than DMs so a phone can mine an enrollment request in pure JS; falls back to the
+// gift-wrap difficulty when unset.
+func (m *Membership) enrollDifficulty() int {
+	if m.enrollPoW > 0 {
+		return m.enrollPoW
+	}
+	return m.minPoW
+}
+
 // RejectEvent admits a one-time binding event carrying a valid credential, and admits
 // normal events only from already-bound npubs.
 func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (reject bool, msg string) {
 	if event.Kind == KindMembershipBinding {
 		return m.handleBinding(event)
 	}
-	// Gift wraps are always ephemeral-signed — admit via PoW regardless of membership.
+	// Gift wraps are ephemeral-signed — admit via PoW regardless of membership.
 	if event.Kind == KindGiftWrap {
-		return m.handlePoW(event)
+		return m.handlePoW(event, m.minPoW)
+	}
+	// Credential-exchange mailbox events are likewise ephemeral-signed (the sender is unbound
+	// during enrollment), admitted via a typically-lower enroll PoW.
+	if event.Kind == KindEnrollRequest || event.Kind == KindEnrollResponse {
+		return m.handlePoW(event, m.enrollDifficulty())
 	}
 	// Organizer keys are privileged: admitted without a bound credential so the organizer can
-	// publish moderation config. Still subject to the kind allow-list.
+	// publish moderation config (roster, limits, tag policy). Still subject to the kind
+	// allow-list. The ConfigHolder gate (next in the reject chain) further restricts which
+	// `stiq:` config `d` tags they may write.
 	if _, ok := m.organizers[event.PubKey]; ok {
 		if _, ok := m.kinds[event.Kind]; !ok {
 			return true, fmt.Sprintf("blocked: event kind %d not permitted", event.Kind)
@@ -89,6 +124,8 @@ func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (rejec
 		if _, ok := m.kinds[event.Kind]; !ok {
 			return true, fmt.Sprintf("blocked: event kind %d not permitted", event.Kind)
 		}
+		// Tag policy (organizer's allow-member-tags=false) is enforced by ConfigHolder, which
+		// holds the live policy from the organizer's kind-30078 event.
 		return false, ""
 	}
 	// Not a bound member: nothing else is admissible. Anonymous comments were removed —
@@ -99,14 +136,14 @@ func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (rejec
 // handlePoW admits an ephemeral-signed event (DM gift wrap or anonymous comment) if it
 // carries enough NIP-13 proof-of-work. The committed target (3rd element of the nonce tag)
 // must also meet the minimum, so a sender can't get lucky with a low-effort id.
-func (m *Membership) handlePoW(event *nostr.Event) (reject bool, msg string) {
-	if m.minPoW <= 0 {
+func (m *Membership) handlePoW(event *nostr.Event, difficulty int) (reject bool, msg string) {
+	if difficulty <= 0 {
 		return true, "blocked: proof-of-work content is disabled"
 	}
-	if committedDifficulty(event) < m.minPoW {
+	if committedDifficulty(event) < difficulty {
 		return true, "blocked: insufficient committed proof-of-work"
 	}
-	if membership.LeadingZeroBits(event.ID) < m.minPoW {
+	if membership.LeadingZeroBits(event.ID) < difficulty {
 		return true, "blocked: insufficient proof-of-work"
 	}
 	return false, ""

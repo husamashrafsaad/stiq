@@ -23,6 +23,8 @@ export interface DuressTargets {
   cacheFile?: {wipe(): Promise<void>};
   /** In-memory session, if any (SessionManager.clear). */
   session?: {clear(): void};
+  /** Any additional persisted state to wipe (e.g. the joined-community list). */
+  extra?: () => Promise<void>;
 }
 
 export async function performDuressWipe(targets: DuressTargets): Promise<void> {
@@ -48,6 +50,11 @@ export async function performDuressWipe(targets: DuressTargets): Promise<void> {
   }
   try {
     await targets.cacheFile?.wipe();
+  } catch {
+    /* best effort */
+  }
+  try {
+    await targets.extra?.();
   } catch {
     /* best effort */
   }

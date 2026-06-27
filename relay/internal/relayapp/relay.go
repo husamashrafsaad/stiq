@@ -119,7 +119,7 @@ func New(cfg config.Config) (*khatru.Relay, func(), error) {
 		memStore = membership.NewMemStore()
 	}
 
-	m := policy.NewMembership(issuers, memStore, cfg.AllowedKinds, cfg.PoWDifficulty)
+	m := policy.NewMembership(issuers, memStore, cfg.AllowedKinds, cfg.PoWDifficulty, cfg.EnrollPoW)
 
 	// Organizer moderation config (PLAN.md §3.4): the holder gates `stiq:` kind-30078 events
 	// to the organizer key and tracks the latest roster + rate-limit policy. Organizers are

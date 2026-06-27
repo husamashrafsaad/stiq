@@ -21,6 +21,7 @@ import {MainScreen} from './screens/MainScreen';
 import type {Session} from '../onboarding/enrollment';
 import type {PinnedCommentHistory} from '../feed/pinned';
 import type {DraftStoreApi} from '../feed/drafts';
+import type {TagPolicy} from '../feed/tagPolicy';
 
 export interface AppShellProps {
   enrolled: boolean;
@@ -41,6 +42,14 @@ export interface AppShellProps {
   /** Set when the organizer response QR was scanned via deep link (stiq://cred-resp). */
   incomingResponseCode?: string | null;
   onResponseCodeConsumed?: () => void;
+  /** Set when a join code QR was scanned via deep link (stiq://join). */
+  incomingJoinCode?: string | null;
+  onJoinCodeConsumed?: () => void;
+  /** Run the automated credential exchange over Tor (App owns the Tor manager). */
+  onAutoExchange?: (
+    community: import('../onboarding/community').Community,
+    inviteCode: string,
+  ) => Promise<import('../onboarding/exchange').ExchangeResult>;
   onEnroll?: (session: Session, pin: string, duressPin: string) => Promise<void>;
   /** Whether PIN lock screen is enabled (false → skip straight to feed). */
   pinEnabled?: boolean;
@@ -59,6 +68,7 @@ export interface AppShellProps {
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   onVotePoll?: (pollId: string, optionIds: string[]) => void;
   onCreatePoll?: (question: string, options: {id: string; label: string}[], type: 'singlechoice' | 'multiplechoice', endsAt?: number) => void;
+  onUploadImage?: (base64: string) => Promise<import('../nostr/imeta').ImageMeta>;
   onCreateChannel: (meta: ChannelMetadata) => void;
   onPostToChannel: (channelId: string, content: string) => void;
   subscribedChannelIds?: string[];
@@ -85,6 +95,16 @@ export interface AppShellProps {
   draftStore?: DraftStoreApi;
   /** Save the viewer's (relay-blind) display name. */
   onSetDisplayName?: (name: string) => void;
+  /** Load the list of enrolled communities for the Settings switcher. */
+  onLoadCommunities?: () => Promise<{list: import('../communities/communityStore').EnrolledCommunity[]; activeId: string | null}>;
+  /** Switch the active community (updates the relay the app connects to). */
+  onSwitchCommunity?: (id: string) => void;
+  /** Active community's tag policy (organizer-defined). */
+  tagPolicy?: TagPolicy;
+  /** Whether the organizer allows NIP-A0 voice messages. */
+  allowVoice?: boolean;
+  /** Publish a recorded voice message. */
+  onPostVoice?: (voice: import('../feed/voice').VoiceMessage) => Promise<void> | void;
 
   // ── NIP-29 managed groups ──
   groups?: import('../channels/groups').GroupSummary[];
@@ -119,6 +139,9 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
         <OnboardingScreen
           connection={props.connection}
           onEnroll={props.onEnroll}
+          onAutoExchange={props.onAutoExchange}
+          incomingJoinCode={props.incomingJoinCode}
+          onJoinCodeConsumed={props.onJoinCodeConsumed}
           incomingResponseCode={props.incomingResponseCode}
           onResponseCodeConsumed={props.onResponseCodeConsumed}
         />
@@ -139,6 +162,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onRetry={props.onRetry}
           onCancelSend={props.onCancelSend}
           onSubmit={props.onSubmit}
+          onUploadImage={props.onUploadImage}
           onSendDm={props.onSendDm}
           onVote={props.onVote}
           onVotePoll={props.onVotePoll}
@@ -168,6 +192,11 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetEvent={props.onGetEvent}
           onGetChannelThread={props.onGetChannelThread}
           onPostChannelComment={props.onPostChannelComment}
+          onLoadCommunities={props.onLoadCommunities}
+          onSwitchCommunity={props.onSwitchCommunity}
+          tagPolicy={props.tagPolicy}
+          allowVoice={props.allowVoice}
+          onPostVoice={props.onPostVoice}
           groups={props.groups}
           relaySupportsNip29={props.relaySupportsNip29}
           onCreateGroup={props.onCreateGroup}
