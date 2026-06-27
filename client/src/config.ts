@@ -59,7 +59,8 @@ export const RELAY_ONION_WS =
  * moderator roster + rate-limit policy as kind-30078 events signed by this key. Empty until a
  * community generates its organizer key; when empty the client falls back to MODERATOR_NPUBS.
  */
-export const ORGANIZER_NPUB = '';
+export const ORGANIZER_NPUB =
+  'npub1f6wxpd869rgm2j88mqaxkr2mjgk8p9tf62taw5elanvqre82s5qszxwhll';
 
 export const ISSUER_PUBLIC_KEY_B64 =
   'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxUmEfNBUkOoB341SDMb2' +
