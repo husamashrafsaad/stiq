@@ -399,16 +399,18 @@ export function MainScreen({
       lastReadIdRef.current = null;
       const index = pagedItemsRef.current.findIndex(p => p.id === id);
       if (index < 0) return; // opened from a profile/embed, or scrolled out of the paged window
-      // Centre the just-read post. Try after a short delay (the list needs a tick to settle once the
-      // thread overlay unmounts), and retry once — scrollToIndex is a no-op if fired too early.
+      // Centre the just-read post in the viewport. animated:false is deterministic — an animated
+      // scroll can be cancelled by the ~250ms relay re-render mid-flight. Retry across a few frames
+      // because the list needs a tick to re-settle after the thread overlay unmounts.
       const centre = (): void => {
         try {
-          feedListRef.current?.scrollToIndex({index, viewPosition: 0.5, animated: true});
+          feedListRef.current?.scrollToIndex({index, viewPosition: 0.5, animated: false});
         } catch {
           // FeedList's onScrollToIndexFailed handles the rare not-yet-measured index.
         }
       };
-      setTimeout(centre, 120);
+      requestAnimationFrame(centre);
+      setTimeout(centre, 150);
       setTimeout(centre, 400);
     }
   }, [openPost]);
