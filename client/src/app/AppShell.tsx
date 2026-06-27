@@ -91,6 +91,11 @@ export interface AppShellProps {
   onGetGuide?: () => {title: string; content: string} | null;
   onGetModLog?: () => import('../moderation/modlog').ModLogEntry[];
   onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
+  onModerationRestore?: (
+    targetId: string,
+    targetType: import('../moderation/modlog').ModTargetType,
+    authorPubkey?: string,
+  ) => void;
   /** Persistent draft store for the composer (autosave + resume). */
   draftStore?: DraftStoreApi;
   /** Save the viewer's (relay-blind) display name. */
@@ -183,6 +188,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetGuide={props.onGetGuide}
           onGetModLog={props.onGetModLog}
           onModeratePost={props.onModeratePost}
+          onModerationRestore={props.onModerationRestore}
           draftStore={props.draftStore}
           onSetDisplayName={props.onSetDisplayName}
           pinEnabled={props.pinEnabled}

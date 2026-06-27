@@ -115,6 +115,12 @@ export interface MainScreenProps {
   onGetModLog?: () => import('../../moderation/modlog').ModLogEntry[];
   /** Moderator action on a feed post (hide it, or hide its author globally). */
   onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
+  /** Moderator: restore a hidden post/comment, or unhide a user, from the mod log. */
+  onModerationRestore?: (
+    targetId: string,
+    targetType: import('../../moderation/modlog').ModTargetType,
+    authorPubkey?: string,
+  ) => void;
   draftStore?: DraftStoreApi;
   onSetDisplayName?: (name: string) => void;
   /** Look up a single cached event for Nostr link preview cards. */
@@ -206,6 +212,7 @@ export function MainScreen({
   onGetGuide,
   onGetModLog,
   onModeratePost,
+  onModerationRestore,
   draftStore,
   onSetDisplayName,
   onGetDisplayName,
@@ -987,6 +994,7 @@ export function MainScreen({
           guideText={guide?.content}
           guideTitle={guide?.title}
           entries={onGetModLog?.()}
+          onRestore={onModerationRestore}
         />
       )}
     </SafeAreaView>

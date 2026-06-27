@@ -915,6 +915,10 @@ function App(): React.JSX.Element {
         if (action === 'hideUser') void runtimeRef.current?.moderatorHideUser(authorPubkey);
         else void runtimeRef.current?.moderatorHide(postId, authorPubkey);
       }}
+      onModerationRestore={(targetId, targetType, authorPubkey) => {
+        if (targetType === 'user') void runtimeRef.current?.moderatorUnhideUser(targetId);
+        else void runtimeRef.current?.moderatorRestore(targetId, authorPubkey);
+      }}
       draftStore={draftStoreRef.current}
       onSetDisplayName={name => { void runtimeRef.current?.setMyDisplayName(name); }}
       tagPolicy={snapshot.tagPolicy}

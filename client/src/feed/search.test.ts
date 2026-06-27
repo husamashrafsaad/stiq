@@ -3,7 +3,6 @@ import type {FeedItem} from './feed';
 
 function item(overrides: Partial<FeedItem> & {id: string}): FeedItem {
   return {
-    id: overrides.id,
     authorPubkey: 'aa'.repeat(32),
     author: 'npub1test',
     kind: 1,
@@ -31,19 +30,19 @@ describe('searchFeed', () => {
   it('filters by content substring', () => {
     const r = searchFeed(items, 'privacy');
     expect(r).toHaveLength(1);
-    expect(r[0].id).toBe('2');
+    expect(r[0]!.id).toBe('2');
   });
 
   it('filters by tag', () => {
     const r = searchFeed(items, 'news');
     expect(r).toHaveLength(1);
-    expect(r[0].id).toBe('1');
+    expect(r[0]!.id).toBe('1');
   });
 
   it('filters by article title', () => {
     const r = searchFeed(items, 'long');
     expect(r).toHaveLength(1);
-    expect(r[0].id).toBe('3');
+    expect(r[0]!.id).toBe('3');
   });
 
   it('is case-insensitive', () => {

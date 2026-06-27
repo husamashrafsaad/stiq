@@ -39,13 +39,8 @@ describe('AppRuntime lifecycle', () => {
     await runtime.init();
     expect(resolveScreen(runtime.getSnapshot())).toBe('onboarding');
 
-    // Finish onboarding: stores key + credential; waits for user to connect.
+    // Finish onboarding: stores key + credential and enrolls in one step.
     await runtime.completeEnrollment(await makeSession(), '1234', '9999');
-    expect(runtime.getSnapshot().pendingApproval).toBe(true);
-    expect(resolveScreen(runtime.getSnapshot())).toBe('pending');
-
-    // User taps "Connect" → binding event published → enrolled.
-    await runtime.publishBinding();
     expect(runtime.getSnapshot().enrolled).toBe(true);
     expect(resolveScreen(runtime.getSnapshot())).toBe('lock');
 
@@ -85,7 +80,6 @@ describe('AppRuntime lifecycle', () => {
     });
     const session = await makeSession();
     await runtime.completeEnrollment(session, '1234', '9999');
-    await runtime.publishBinding();
     await runtime.submitPin('1234');
 
     // Someone seals a DM to our pubkey; it lands in our cache.
@@ -111,7 +105,6 @@ describe('AppRuntime lifecycle', () => {
     runtime.subscribe(s => seen.push(s.enrolled));
     await runtime.init();
     await runtime.completeEnrollment(await makeSession(), '1234', '9999');
-    await runtime.publishBinding();
     expect(seen).toContain(true);
     runtime.dispose();
   });

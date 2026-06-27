@@ -87,7 +87,7 @@ describe('AppRuntime NIP-29 group actions', () => {
 
   it('leaveGroup stops re-subscribing to the group', async () => {
     const {runtime, subscribed, unsubscribed} = await enrolledRuntime();
-    const groupId = await runtime.createGroup({name: 'Leaving'});
+    const groupId = (await runtime.createGroup({name: 'Leaving'}))!;
     await runtime.leaveGroup(groupId);
     expect(unsubscribed).toContain(groupId);
     subscribed.length = 0;
@@ -97,7 +97,7 @@ describe('AppRuntime NIP-29 group actions', () => {
 
   it('leaving a group you own removes it from your list (relay forbids owner-leave)', async () => {
     const {runtime} = await enrolledRuntime();
-    const groupId = await runtime.createGroup({name: 'Mine'});
+    const groupId = (await runtime.createGroup({name: 'Mine'}))!;
     expect(runtime.getSnapshot().groups.map(g => g.id)).toContain(groupId);
 
     // Even though the relay rejects an owner's 9022, the group must disappear from the owner's

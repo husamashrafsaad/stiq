@@ -8,7 +8,7 @@
 import React, {useState} from 'react';
 import {FlatList, Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
 import type {ModeratedLogItem} from '../../feed/feed';
-import type {ModLogEntry} from '../../moderation/modlog';
+import type {ModLogEntry, ModTargetType} from '../../moderation/modlog';
 import {PostCard} from '../../feed/components/PostCard';
 import {ModLogScreen} from './ModLogScreen';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
@@ -25,6 +25,8 @@ export interface GuideAndLogProps {
   /** Full moderator-action log. When provided, the searchable Mod Log screen replaces the
    * basic hidden-posts list. */
   entries?: ModLogEntry[];
+  /** Moderator: restore a hidden post/comment, or unhide a user, from the log. */
+  onRestore?: (targetId: string, targetType: ModTargetType, authorPubkey?: string) => void;
 }
 
 function shortNpub(npub: string): string {
@@ -58,6 +60,7 @@ export function GuideAndLog({
   guideText,
   guideTitle = 'Community Guide',
   entries,
+  onRestore,
 }: GuideAndLogProps): React.JSX.Element {
   const [guideExpanded, setGuideExpanded] = useState(false);
   const hasGuide = !!guideText;
@@ -67,7 +70,7 @@ export function GuideAndLog({
     return (
       <View style={s.root}>
         {hasGuide && <GuideCard guideText={guideText!} guideTitle={guideTitle} />}
-        <ModLogScreen entries={entries} />
+        <ModLogScreen entries={entries} isModerator={isModerator} onRestore={onRestore} />
       </View>
     );
   }

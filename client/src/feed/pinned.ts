@@ -68,7 +68,7 @@ export function loadPinnedHistory(
     .sort((a, b) => a.created_at - b.created_at);
 
   if (all.length === 0) return {latest: null, history: []};
-  const latest = all[all.length - 1];
+  const latest = all[all.length - 1]!;
   const history = all.slice(0, -1);
   return {latest, history};
 }

@@ -8,7 +8,7 @@ describe('DraftStore', () => {
     await store.save(draft);
     const all = await store.all();
     expect(all).toHaveLength(1);
-    expect(all[0].title).toBe('Test');
+    expect(all[0]!.title).toBe('Test');
   });
 
   it('updates an existing draft by id', async () => {
@@ -18,7 +18,7 @@ describe('DraftStore', () => {
     await store.save({id, title: 'v2', content: 'b', tags: [], savedAt: 2});
     const all = await store.all();
     expect(all).toHaveLength(1);
-    expect(all[0].title).toBe('v2');
+    expect(all[0]!.title).toBe('v2');
   });
 
   it('deletes a draft by id', async () => {

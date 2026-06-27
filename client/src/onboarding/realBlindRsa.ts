@@ -20,7 +20,8 @@ function seedForge(): void {
   try {
     const seed = new Uint8Array(64);
     (globalThis as unknown as {crypto: Crypto}).crypto.getRandomValues(seed);
-    forge.random.collectBytes(
+    // collectBytes exists on forge's PRNG at runtime but isn't in @types/node-forge.
+    (forge.random as unknown as {collectBytes(s: string): void}).collectBytes(
       Array.from(seed, b => String.fromCharCode(b)).join(''),
     );
   } catch {

@@ -30,7 +30,8 @@ export class RealBlindRsa implements BlindRsaClient {
     // to access the raw modulus for the blinding math.
     const publicKey = await crypto.subtle.importKey(
       'spki',
-      keyDer,
+      // WebCrypto accepts a Uint8Array at runtime; cast satisfies the lib's ArrayBuffer generic.
+      keyDer as unknown as ArrayBuffer,
       {name: 'RSA-PSS', hash: 'SHA-384'},
       true,
       ['verify'],

@@ -17,6 +17,10 @@ import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 export interface ModLogScreenProps {
   /** Full action log (newest first); the screen filters it locally. */
   entries: ModLogEntry[];
+  /** When true, each currently-hidden entry shows a Restore / Unhide action. */
+  isModerator?: boolean;
+  /** Restore a hidden post/comment, or unhide a user (decided by targetType). */
+  onRestore?: (targetId: string, targetType: ModTargetType, authorPubkey?: string) => void;
 }
 
 function shortNpub(npub: string): string {
@@ -62,7 +66,7 @@ function Chip({
   );
 }
 
-export function ModLogScreen({entries}: ModLogScreenProps): React.JSX.Element {
+export function ModLogScreen({entries, isModerator, onRestore}: ModLogScreenProps): React.JSX.Element {
   const [search, setSearch] = useState('');
   const [action, setAction] = useState<ActionFilter>('all');
   const [target, setTarget] = useState<TargetFilter>('all');
@@ -141,7 +145,18 @@ export function ModLogScreen({entries}: ModLogScreenProps): React.JSX.Element {
                 </Text>
               )}
               {item.reason ? <Text style={s.reason}>Reason: {item.reason}</Text> : null}
-              <Text style={s.attribution}>by {shortNpub(item.moderatorNpub)}</Text>
+              <View style={s.cardFooter}>
+                <Text style={s.attribution}>by {shortNpub(item.moderatorNpub)}</Text>
+                {isModerator && onRestore && item.action === 'hide' && (
+                  <Pressable
+                    hitSlop={8}
+                    onPress={() => onRestore(item.target, item.targetType, item.targetAuthorPubkey)}>
+                    <Text style={s.restore}>
+                      {item.targetType === 'user' ? 'Unhide user' : 'Restore'}
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
             </View>
           )}
         />
@@ -194,7 +209,9 @@ const s = StyleSheet.create({
   time: {marginLeft: 'auto', color: colors.textMuted, fontSize: typeScale.micro},
   body: {color: colors.textPrimary, fontSize: typeScale.body, lineHeight: 20},
   reason: {color: colors.textSecondary, fontSize: typeScale.caption, marginTop: space.xs, fontStyle: 'italic'},
-  attribution: {color: colors.textMuted, fontSize: typeScale.caption, marginTop: space.xs},
+  cardFooter: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: space.xs},
+  attribution: {color: colors.textMuted, fontSize: typeScale.caption},
+  restore: {color: colors.accent, fontSize: typeScale.caption, fontWeight: weight.semibold},
   empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.xl},
   emptyText: {color: colors.textSecondary, fontSize: 14},
 });
