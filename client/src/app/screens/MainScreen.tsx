@@ -69,6 +69,7 @@ import type {Event} from 'nostr-tools/pure';
 import type {Profile} from '../../profile/profile';
 import {ProfileScreen} from '../../profile/components/ProfileScreen';
 import {SettingsScreen} from './SettingsScreen';
+import {KeyBackupScreen} from './KeyBackupScreen';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {useTheme} from '../../ui/theme';
 import {GuideAndLog} from './GuideAndLog';
@@ -149,6 +150,8 @@ export interface MainScreenProps {
   onSetPinEnabled?: (enabled: boolean) => void;
   /** Verify that a PIN string matches the standard slot. */
   onVerifyPin?: (pin: string) => Promise<boolean>;
+  /** Export the raw hex secret key for the paper-key backup flow (PIN-gated in the UI). */
+  onExportPrivkey?: () => Promise<string>;
   /** Emergency wipe — destroys all local data. */
   onWipe?: () => void;
   /** Load the list of enrolled communities for the Settings community switcher. */
@@ -255,6 +258,7 @@ export function MainScreen({
   pinEnabled,
   onSetPinEnabled,
   onVerifyPin,
+  onExportPrivkey,
   onWipe,
   onGetEvent,
   onGetChannelThread,
@@ -296,6 +300,7 @@ export function MainScreen({
 }: MainScreenProps): React.JSX.Element {
   const {colorMode, setColorMode} = useTheme();
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [keyBackupOpen, setKeyBackupOpen] = useState(false);
   const [tab, setTab] = useState<Tab>('feed');
   const feedListRef = useRef<FlatList<FeedItem>>(null);
   const feedScroll = useScrollChrome();
@@ -694,6 +699,11 @@ export function MainScreen({
           }
         }}
         onOpenDrafts={() => { void openDrafts(); }}
+        onOpenKeyBackup={
+          onExportPrivkey && onVerifyPin
+            ? () => { setSettingsOpen(false); setKeyBackupOpen(true); }
+            : undefined
+        }
         colorMode={colorMode}
         onSetColorMode={setColorMode}
         pinEnabled={pinEnabled}
@@ -704,6 +714,14 @@ export function MainScreen({
         onSwitchCommunity={onSwitchCommunity}
         onGetBlossomEndpoint={onGetBlossomEndpoint}
         onSetBlossomEndpoint={onSetBlossomEndpoint}
+      />
+
+      <KeyBackupScreen
+        visible={keyBackupOpen}
+        onClose={() => setKeyBackupOpen(false)}
+        colorMode={colorMode}
+        onVerifyPin={onVerifyPin}
+        onExportPrivkey={onExportPrivkey}
       />
 
       {/* Custom date-range dialog for search */}

@@ -11,6 +11,9 @@
     <!-- Voice messages (NIP-A0): record audio for inline voice notes -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
+    <!-- QR code scanner: read join codes from camera -->
+    <uses-permission android:name="android.permission.CAMERA" />
+
     <application
       android:name=".MainApplication"
       android:label="@string/app_name"

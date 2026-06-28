@@ -35,6 +35,8 @@ export interface SettingsScreenProps {
   onOpenProfile?: () => void;
   /** Open the drafts list. */
   onOpenDrafts?: () => void;
+  /** Open the paper-key backup flow (omitted on builds without key export). */
+  onOpenKeyBackup?: () => void;
   colorMode: ColorMode;
   onSetColorMode: (mode: ColorMode) => void;
   /** Called when the user requests a media cache clear. */
@@ -69,6 +71,7 @@ export function SettingsScreen({
   profile,
   onOpenProfile,
   onOpenDrafts,
+  onOpenKeyBackup,
   colorMode,
   onSetColorMode,
   onClearMediaCache,
@@ -284,6 +287,14 @@ export function SettingsScreen({
             onPress={() => { onOpenDrafts?.(); onClose(); }}
             c={c}
           />
+          {onOpenKeyBackup && (
+            <NavRow
+              label="Key backup"
+              value="Recovery phrase"
+              onPress={onOpenKeyBackup}
+              c={c}
+            />
+          )}
           <NavRow
             label="Your npub"
             value={profile ? profile.npub.slice(0, 16) + '…' : '—'}

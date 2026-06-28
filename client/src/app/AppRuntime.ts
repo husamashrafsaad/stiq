@@ -1436,6 +1436,15 @@ export class AppRuntime {
   }
 
   /**
+   * Export the raw hex secret key for the paper-key backup flow (Settings → Key backup).
+   * Gated in the UI behind PIN re-entry. The value is secret — never logged, persisted, or sent.
+   */
+  async exportPrivkey(): Promise<string> {
+    if (!this.identity) throw new Error('no identity enrolled');
+    return this.identity.exportPrivkey();
+  }
+
+  /**
    * Emergency kill switch: wipes all local data exactly as the duress PIN would.
    * Resets to fresh-install state. Use from Settings → Security.
    */

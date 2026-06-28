@@ -7,6 +7,7 @@
 import {nip19} from 'nostr-tools';
 import type {Event} from 'nostr-tools/pure';
 import {bytesToBase64, base64ToBytes} from '../util/base64';
+import {bytesToHex} from '../util/hex';
 import {KeyStore, type SecureKeyStore, type SecureStorage, type UnsignedEvent} from './keystore';
 import {createDmSeal, mineGiftWrap, readInbox, type DirectMessage} from '../dm/dm';
 import {DM_POW_DIFFICULTY} from '../config';
@@ -83,6 +84,16 @@ export class Identity {
   /** Decrypt the gift wraps addressed to us into messages. Plaintext stays in memory. */
   readInbox(wraps: Event[]): Promise<DirectMessage[]> {
     return this.store.useSecretKey(sk => readInbox(wraps, sk));
+  }
+
+  /**
+   * Export the raw 32-byte secret key as hex, for the user-initiated paper-key backup flow
+   * (Settings → Key backup, gated behind PIN re-entry). This is the one deliberate read of the
+   * key out of the secure store: the user is explicitly choosing to write it down. The transient
+   * copy is scrubbed; callers MUST treat the returned string as secret (never log/persist/send).
+   */
+  exportPrivkey(): Promise<string> {
+    return this.store.useSecretKey(sk => bytesToHex(sk));
   }
 
   async reset(): Promise<void> {
