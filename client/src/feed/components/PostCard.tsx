@@ -55,6 +55,7 @@ export interface PostCardProps {
   };
   isBookmarked?: boolean;
   onToggleBookmark?: () => void;
+  onReportPost?: () => void;
 }
 
 export const PostCard = React.memo(function PostCard({
@@ -70,6 +71,7 @@ export const PostCard = React.memo(function PostCard({
   moderator,
   isBookmarked,
   onToggleBookmark,
+  onReportPost,
 }: PostCardProps): React.JSX.Element {
   const labelMeta = item.label ? LABEL_META[item.label] : null;
   const [menuOpen, setMenuOpen] = useState(false);
@@ -183,6 +185,13 @@ export const PostCard = React.memo(function PostCard({
                 style={s.menuItem}
                 onPress={() => { setMenuOpen(false); onToggleBookmark(); }}>
                 <Text style={s.menuItemText}>{isBookmarked ? 'Remove bookmark' : 'Bookmark'}</Text>
+              </Pressable>
+            )}
+            {onReportPost && (
+              <Pressable
+                style={s.menuItem}
+                onPress={() => { setMenuOpen(false); onReportPost(); }}>
+                <Text style={[s.menuItemText, s.menuDanger]}>Report to organizers</Text>
               </Pressable>
             )}
             {moderator && (moderator.hidden ? (

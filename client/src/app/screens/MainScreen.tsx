@@ -205,6 +205,8 @@ export interface MainScreenProps {
   bookmarkedPostIds?: readonly string[];
   /** Toggle bookmark state for a post (adds if not bookmarked, removes if already bookmarked). */
   onToggleBookmark?: (postId: string) => void;
+  /** Submit a user report (kind-1984) for a post to the relay/organizers. Shows reason prompt. */
+  onReportPost?: (postId: string, authorPubkey: string) => void;
 }
 
 export function MainScreen({
@@ -290,6 +292,7 @@ export function MainScreen({
   lastPublishError,
   bookmarkedPostIds = [],
   onToggleBookmark,
+  onReportPost,
 }: MainScreenProps): React.JSX.Element {
   const {colorMode, setColorMode} = useTheme();
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -663,6 +666,10 @@ export function MainScreen({
             Stiq<Text style={styles.stiqDot}>.</Text>
           </Text>
         </Pressable>
+        <View style={styles.headerCenter}>
+          <View style={[styles.syncDot, isOnline(connection) ? styles.syncDotOn : connection === 'disconnected' || connection === 'offline' ? styles.syncDotOff : styles.syncDotWaiting]} />
+          <Text style={styles.syncLabel}>{isOnline(connection) ? 'Tor' : connection === 'starting-tor' ? 'Starting…' : connection === 'connecting-bridge' ? 'Bridge…' : 'Offline'}</Text>
+        </View>
         {myProfile && (
           <Pressable
             accessibilityLabel="Your identity"
@@ -935,6 +942,7 @@ export function MainScreen({
             onModeratePost={onModeratePost}
             bookmarkedPostIds={bookmarkedPostIds}
             onToggleBookmark={onToggleBookmark}
+            onReportPost={onReportPost}
           />
           <JumpButton
             visible={feedScroll.showJump}
@@ -1422,6 +1430,12 @@ const styles = StyleSheet.create({
   loadMoreBtn: {alignItems: 'center', paddingVertical: space.lg, paddingHorizontal: space.md},
   loadMoreText: {color: colors.accent, fontSize: typeScale.body, fontWeight: weight.semibold},
   header: {paddingHorizontal: space.md, paddingVertical: space.sm, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
+  headerCenter: {flexDirection: 'row', alignItems: 'center', gap: 5},
+  syncDot: {width: 7, height: 7, borderRadius: 4},
+  syncDotOn: {backgroundColor: colors.success},
+  syncDotOff: {backgroundColor: colors.danger},
+  syncDotWaiting: {backgroundColor: colors.warning},
+  syncLabel: {fontSize: 11.5, color: colors.textMuted},
   stiqTitle: {
     fontFamily: fontSerif,
     fontSize: 23,

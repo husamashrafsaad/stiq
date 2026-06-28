@@ -937,6 +937,15 @@ function App(): React.JSX.Element {
       lastPublishError={snapshot.lastPublishError}
       bookmarkedPostIds={snapshot.bookmarkedPostIds}
       onToggleBookmark={postId => { void runtimeRef.current?.toggleBookmark(postId); }}
+      onReportPost={(postId, authorPubkey) => {
+        Alert.alert('Report to organizers', 'Why are you reporting this post?', [
+          {text: 'Spam', onPress: () => { void runtimeRef.current?.reportPost(postId, authorPubkey, 'spam'); }},
+          {text: 'Profanity', onPress: () => { void runtimeRef.current?.reportPost(postId, authorPubkey, 'profanity'); }},
+          {text: 'Illegal content', onPress: () => { void runtimeRef.current?.reportPost(postId, authorPubkey, 'illegal'); }},
+          {text: 'Other', onPress: () => { void runtimeRef.current?.reportPost(postId, authorPubkey, 'other'); }},
+          {text: 'Cancel', style: 'cancel'},
+        ]);
+      }}
       onLoadCommunities={handleLoadCommunities}
       onSwitchCommunity={id => { void handleSwitchCommunity(id); }}
       onGetBlossomEndpoint={() => runtimeRef.current?.getBlossomEndpoint() ?? ''}

@@ -24,12 +24,13 @@ export interface FeedListProps {
   onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
   bookmarkedPostIds?: readonly string[];
   onToggleBookmark?: (postId: string) => void;
+  onReportPost?: (postId: string, authorPubkey: string) => void;
   header?: React.ReactElement | null;
   footer?: React.ReactElement | null;
 }
 
 export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function FeedList(
-  {items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, bookmarkedPostIds, onToggleBookmark, header, footer},
+  {items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, bookmarkedPostIds, onToggleBookmark, onReportPost, header, footer},
   ref,
 ): React.JSX.Element {
   const renderItem = useCallback(({item, index}: {item: FeedItem; index: number}) => (
@@ -55,9 +56,10 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       }
       isBookmarked={bookmarkedPostIds?.includes(item.id)}
       onToggleBookmark={onToggleBookmark ? () => onToggleBookmark(item.id) : undefined}
+      onReportPost={onReportPost ? () => onReportPost(item.id, item.authorPubkey) : undefined}
     />
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  ), [items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, bookmarkedPostIds, onToggleBookmark]);
+  ), [items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, bookmarkedPostIds, onToggleBookmark, onReportPost]);
 
   return (
     <FlatList

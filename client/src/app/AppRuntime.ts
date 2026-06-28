@@ -102,7 +102,7 @@ import {
 } from '../feed/tagPolicy';
 import {buildThread, partitionThread, type CommentNode} from '../feed/thread';
 import {buildVoiceMessage, type VoiceMessage, type VoiceRoot} from '../feed/voice';
-import {buildRemoveReport, buildRestore} from '../moderation/report';
+import {buildRemoveReport, buildRestore, type ReportType} from '../moderation/report';
 import {moderatorHides, isModeratorHidden} from '../moderation/filter';
 import {buildModLog, type ModLogEntry} from '../moderation/modlog';
 import {buildMuteList, blockedPubkeys, ownerReportedIds, channelOwnerOf} from '../moderation/ownerComments';
@@ -945,6 +945,14 @@ export class AppRuntime {
   /** Whether the user has bookmarked a post. */
   isBookmarked(postId: string): boolean {
     return bookmarkedPostIds(this.deps.store, this.myPubkey).includes(postId);
+  }
+
+  /** Submit a NIP-56 user report (kind-1984) to the relay for organizer review. */
+  async reportPost(postId: string, authorPubkey: string, reportType: ReportType = 'other', reason?: string): Promise<void> {
+    if (!this.identity) return;
+    const unsigned = buildRemoveReport(postId, {authorPubkey, reportType, reason});
+    const event = await this.identity.sign(unsigned);
+    await this.deliver(event);
   }
 
   /** Create a channel owned by this account (§3.7), publish it, and cache it. */
