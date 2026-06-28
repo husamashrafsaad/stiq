@@ -158,6 +158,12 @@ export interface MainScreenProps {
   onLoadCommunities?: () => Promise<{list: import('../../communities/communityStore').EnrolledCommunity[]; activeId: string | null}>;
   /** Switch the active community (triggers relay reconnect). */
   onSwitchCommunity?: (id: string) => void;
+  /** Load the multi-identity key ring for the Settings identity switcher. */
+  onLoadKeySlots?: () => Promise<{slots: import('../../keys/keyRing').KeySlot[]; activeId: string | null}>;
+  /** Switch the active identity by key-ring slot id. */
+  onSwitchIdentity?: (slotId: string) => void;
+  /** Start onboarding to add a new identity. */
+  onAddIdentity?: () => void;
   /** Read the user's configured Blossom upload endpoint ('' = disabled). */
   onGetBlossomEndpoint?: () => string;
   /** Persist a new Blossom upload endpoint. */
@@ -265,6 +271,9 @@ export function MainScreen({
   onPostChannelComment,
   onLoadCommunities,
   onSwitchCommunity,
+  onLoadKeySlots,
+  onSwitchIdentity,
+  onAddIdentity,
   onGetBlossomEndpoint,
   onSetBlossomEndpoint,
   tagPolicy,
@@ -712,6 +721,9 @@ export function MainScreen({
         onWipe={onWipe}
         onLoadCommunities={onLoadCommunities}
         onSwitchCommunity={onSwitchCommunity}
+        onLoadKeySlots={onLoadKeySlots}
+        onSwitchIdentity={onSwitchIdentity}
+        onAddIdentity={onAddIdentity}
         onGetBlossomEndpoint={onGetBlossomEndpoint}
         onSetBlossomEndpoint={onSetBlossomEndpoint}
       />

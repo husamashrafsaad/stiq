@@ -16,7 +16,8 @@ import {PinVault, type HashFn} from '../lock/pin';
 import {LockController, type UnlockOutcome} from '../lock/controller';
 import {performDuressWipe} from '../lock/duress';
 import {Identity} from '../keys/identity';
-import type {SecureStorage} from '../keys/keystore';
+import {KeyStore, type SecureStorage} from '../keys/keystore';
+import {KeyRing, newSlotId, type KeySlot} from '../keys/keyRing';
 import {wipeEncryptedCache} from '../nostr/sqliteFactory';
 import type {EventStore} from '../nostr/store';
 import {buildFeed, type Feed} from '../feed/feed';
@@ -92,7 +93,7 @@ import {currentModerators, currentLimits} from '../moderation/organizerConfig';
 import {quotaFor, limitMessage, type LimitCategory} from '../moderation/limits';
 import {SessionManager} from '../onboarding/session';
 import type {Session} from '../onboarding/enrollment';
-import {CommunityStore, toEnrolledCommunity, type EnrolledCommunity} from '../communities/communityStore';
+import {CommunityStore, communityId, toEnrolledCommunity, type EnrolledCommunity} from '../communities/communityStore';
 import {
   KIND_TAG_POLICY,
   TAG_POLICY_D_TAG,
@@ -175,6 +176,8 @@ export class AppRuntime {
   private readonly lockController: LockController | null;
   /** Persisted set of joined communities + which one is active (the active relay source). */
   private readonly communities: CommunityStore | null;
+  /** Multi-identity key ring: one slot per enrolled (key, community) pair + the active slot. */
+  private readonly keyRing: KeyRing | null;
   private readonly sessions = new SessionManager();
   // `urgent` is true for user-initiated changes (post/vote/lock/nav) that must render immediately,
   // and false for the throttled relay firehose — which the host can choose to apply off the
@@ -290,8 +293,10 @@ export class AppRuntime {
       this.identity = new Identity(deps.secureStorage);
       this.pins = new PinVault(deps.secureStorage, deps.hash);
       this.communities = new CommunityStore(deps.secureStorage);
+      this.keyRing = new KeyRing(deps.secureStorage);
       const duressStorage = deps.secureStorage;
       const communities = this.communities;
+      const keyRing = this.keyRing;
       this.lockController = new LockController(this.pins, this.autolock, () =>
         performDuressWipe({
           identity: this.identity!,
@@ -301,14 +306,22 @@ export class AppRuntime {
           // forensically recovered (no-op on builds without the native store).
           cacheFile: {wipe: () => wipeEncryptedCache(duressStorage)},
           session: this.sessions,
-          // Wipe the joined-community list too, so duress leaves a true fresh-install state.
-          extra: () => communities.clear(),
+          // Wipe the joined-community list AND every key-ring slot (incl. each slot's secret key),
+          // so duress leaves a true fresh-install state.
+          extra: async () => {
+            await communities.clear();
+            for (const slot of await keyRing.listSlots()) {
+              await new KeyStore(duressStorage, slot.id).reset();
+            }
+            await keyRing.clear();
+          },
         }),
       );
     } else {
       this.identity = null;
       this.pins = null;
       this.communities = null;
+      this.keyRing = null;
       this.lockController = null;
     }
   }
@@ -1359,6 +1372,50 @@ export class AppRuntime {
     this.emit();
   }
 
+  /** All identities in the key ring + which slot is active — for the Settings identity switcher. */
+  async listKeySlots(): Promise<{slots: KeySlot[]; activeId: string | null}> {
+    if (!this.keyRing) return {slots: [], activeId: null};
+    const [slots, activeId] = await Promise.all([
+      this.keyRing.listSlots(),
+      this.keyRing.getActiveSlotId(),
+    ]);
+    return {slots, activeId};
+  }
+
+  /**
+   * Switch the active identity (key-ring slot). Persists the new active slot, points the active
+   * community at the slot's relay so the existing relay-reconnect path picks up the new connection,
+   * and re-initialises the in-memory session state for the new identity.
+   *
+   * Re-initialisation: each identity has its own secret key (namespaced under the slot id) and its
+   * own DM inbox, so we clear the per-session DM/decrypt caches and rebuild from the new identity's
+   * persisted state via init(). The host additionally reconnects the relay after switchCommunity
+   * makes the slot's community active (same path the community switcher uses).
+   */
+  async switchIdentity(slotId: string): Promise<void> {
+    if (!this.keyRing) {
+      throw new Error('secure storage unavailable; cannot switch identity on this build');
+    }
+    const slots = await this.keyRing.listSlots();
+    const slot = slots.find(s => s.id === slotId);
+    if (!slot) {
+      throw new Error(`no key-ring slot ${slotId}`);
+    }
+    await this.keyRing.setActiveSlot(slotId);
+    // Point the active community at this identity's relay so the relay-reconnect path (driven by
+    // the host after switchCommunity) connects to the right place.
+    if (this.communities) {
+      await this.communities.setActive(communityId(slot.relayUrl));
+    }
+    // Reset per-session identity state, then re-initialise against the now-active slot's persisted
+    // data (inbox, pubkey, policy). This is the in-process equivalent of a restart for the switch.
+    this.sentByPeer.clear();
+    this.decryptedWraps.clear();
+    this.seenWrapIds.clear();
+    this.inbox = [];
+    await this.init();
+  }
+
   /** Finish onboarding: publish the binding event, store key + credential, set PINs. */
   async completeEnrollment(
     session: Session,
@@ -1373,6 +1430,21 @@ export class AppRuntime {
     // between here and publish can be retried automatically on reconnect.
     await storePendingBind(this.deps.secureStorage, session.bindingEvent);
     await this.identity.enroll(session.secretKey, session.relayUrl, session.credential);
+    // Register this identity in the multi-identity key ring (one slot per enrolled key+community).
+    // The secret key is additionally written under the slot's namespace so a future switch can read
+    // it back; the legacy single-identity key (used by `Identity` today) is left untouched, so
+    // single-identity behaviour is unchanged.
+    if (this.keyRing) {
+      const slot: KeySlot = {
+        id: newSlotId(),
+        communityName: session.community.name ?? session.community.organizerLabel ?? 'Community',
+        relayUrl: session.relayUrl,
+        enrolledAt: Math.floor(Date.now() / 1000),
+        npub: session.npub,
+      };
+      await new KeyStore(this.deps.secureStorage, slot.id).enroll(session.secretKey);
+      await this.keyRing.addSlot(slot);
+    }
     // Record the community (relay + organizer identity) and make it active, so the app talks
     // to this community's relay rather than the build-time default.
     await this.communities?.upsert(toEnrolledCommunity(session.community));

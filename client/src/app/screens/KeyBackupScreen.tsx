@@ -286,8 +286,9 @@ function VerifyStep({
   onTapWord: (index: number) => void;
   onFinish: () => void;
 }): React.JSX.Element {
-  // The word the user is being asked to tap right now (1-based position in the phrase).
-  const askIndex = targets[progress];
+  // The word the user is being asked to tap right now (0-based index into the phrase).
+  // Falls back to the last target once every word is confirmed (the `done` view renders first).
+  const askIndex = targets[progress] ?? targets[targets.length - 1] ?? 0;
 
   // Build a stable, shuffled set of choices: the current target plus a few decoys.
   const choices = useMemo(

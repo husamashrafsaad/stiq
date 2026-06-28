@@ -24,6 +24,7 @@ import {colors, darkColors, fontSerif, lightColors, radius, space, type as typeS
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import type {Profile} from '../../profile/profile';
 import type {EnrolledCommunity} from '../../communities/communityStore';
+import type {KeySlot} from '../../keys/keyRing';
 import {validateEndpoint} from '../../media/mediaSettings';
 
 export interface SettingsScreenProps {
@@ -55,6 +56,12 @@ export interface SettingsScreenProps {
   onLoadCommunities?: () => Promise<{list: EnrolledCommunity[]; activeId: string | null}>;
   /** Switch the active community (relay reconnects automatically). */
   onSwitchCommunity?: (id: string) => void;
+  /** Load the multi-identity key ring (async, called when the identity sheet opens). */
+  onLoadKeySlots?: () => Promise<{slots: KeySlot[]; activeId: string | null}>;
+  /** Switch the active identity by key-ring slot id. */
+  onSwitchIdentity?: (slotId: string) => void;
+  /** Start onboarding to add a new identity (the only action behind "Add new identity"). */
+  onAddIdentity?: () => void;
   /** Read the user's configured Blossom upload endpoint ('' = uploads disabled). */
   onGetBlossomEndpoint?: () => string;
   /** Persist a new Blossom upload endpoint. */
@@ -82,6 +89,9 @@ export function SettingsScreen({
   onWipe,
   onLoadCommunities,
   onSwitchCommunity,
+  onLoadKeySlots,
+  onSwitchIdentity,
+  onAddIdentity,
   onGetBlossomEndpoint,
   onSetBlossomEndpoint,
   onSignOut,
@@ -90,6 +100,9 @@ export function SettingsScreen({
   const [clearing, setClearing] = useState(false);
   const [communities, setCommunities] = useState<EnrolledCommunity[]>([]);
   const [activeCommunityId, setActiveCommunityId] = useState<string | null>(null);
+
+  // Multi-identity key-ring switcher (inline sheet, opened from the "Manage identities" row).
+  const [identitySheetOpen, setIdentitySheetOpen] = useState(false);
 
   // Blossom upload endpoint: input + "saved" confirmation, seeded when the modal opens.
   const [blossomInput, setBlossomInput] = useState('');
@@ -295,6 +308,14 @@ export function SettingsScreen({
               c={c}
             />
           )}
+          {onSwitchIdentity && (
+            <NavRow
+              label="Manage identities"
+              value="Switch · add"
+              onPress={() => setIdentitySheetOpen(true)}
+              c={c}
+            />
+          )}
           <NavRow
             label="Your npub"
             value={profile ? profile.npub.slice(0, 16) + '…' : '—'}
@@ -431,6 +452,24 @@ export function SettingsScreen({
         </ScrollView>
       </View>
 
+      {/* Identity switcher — inline sheet over the Settings modal */}
+      <IdentitySwitcherSheet
+        visible={identitySheetOpen}
+        onClose={() => setIdentitySheetOpen(false)}
+        c={c}
+        onLoadKeySlots={onLoadKeySlots}
+        onSwitchIdentity={
+          onSwitchIdentity
+            ? id => { setIdentitySheetOpen(false); onSwitchIdentity(id); onClose(); }
+            : undefined
+        }
+        onAddIdentity={
+          onAddIdentity
+            ? () => { setIdentitySheetOpen(false); onAddIdentity(); onClose(); }
+            : undefined
+        }
+      />
+
       {/* PIN verification dialog — shown when disabling PIN lock */}
       <Modal visible={pinDialogVisible} transparent animationType="fade" onRequestClose={() => setPinDialogVisible(false)}>
         <Pressable style={s.pinOverlay} onPress={() => setPinDialogVisible(false)}>
@@ -471,6 +510,96 @@ export function SettingsScreen({
 
 function SectionHeader({label, color}: {label: string; color: string}): React.JSX.Element {
   return <Text style={[s.sectionLabel, {color}]}>{label}</Text>;
+}
+
+/**
+ * IdentitySwitcherSheet — a minimal list of key-ring slots with an active indicator, plus an
+ * "Add new identity" dashed button that starts onboarding. Loads slots lazily when shown.
+ */
+function IdentitySwitcherSheet({
+  visible,
+  onClose,
+  c,
+  onLoadKeySlots,
+  onSwitchIdentity,
+  onAddIdentity,
+}: {
+  visible: boolean;
+  onClose: () => void;
+  c: Palette;
+  onLoadKeySlots?: () => Promise<{slots: KeySlot[]; activeId: string | null}>;
+  onSwitchIdentity?: (slotId: string) => void;
+  onAddIdentity?: () => void;
+}): React.JSX.Element {
+  const [slots, setSlots] = useState<KeySlot[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!visible || !onLoadKeySlots) return;
+    void onLoadKeySlots().then(({slots: list, activeId: active}) => {
+      setSlots(list);
+      setActiveId(active);
+    });
+  }, [visible, onLoadKeySlots]);
+
+  return (
+    <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
+      <View style={s.identityOverlay}>
+        <View style={[s.identitySheet, {backgroundColor: c.bg, borderColor: c.border}]}>
+          <View style={[s.identityHeader, {borderBottomColor: c.border}]}>
+            <Text style={[s.identityTitle, {color: c.textPrimary}]}>Identities</Text>
+            <Pressable onPress={onClose} hitSlop={10}>
+              <Text style={[s.identityClose, {color: c.accent}]}>Done</Text>
+            </Pressable>
+          </View>
+
+          <ScrollView style={s.identityList} showsVerticalScrollIndicator={false}>
+            {slots.length === 0 ? (
+              <Text style={[s.identityEmpty, {color: c.textSecondary}]}>
+                No saved identities yet. Add one to switch between communities.
+              </Text>
+            ) : (
+              slots.map(slot => {
+                const isActive = slot.id === activeId;
+                return (
+                  <View key={slot.id} style={[s.identityRow, {backgroundColor: c.surfaceAlt}]}>
+                    <GradientAvatar seed={slot.npub} size={40} ring />
+                    <View style={s.identityRowBody}>
+                      <Text style={[s.identityName, {color: c.textPrimary}]} numberOfLines={1}>
+                        {slot.communityName}
+                      </Text>
+                      <Text style={[s.identityNpub, {color: c.link}]} numberOfLines={1}>
+                        {slot.npub.slice(0, 18)}…
+                      </Text>
+                    </View>
+                    {isActive ? (
+                      <Text style={[s.identityActive, {color: c.accent}]}>Active</Text>
+                    ) : (
+                      <Pressable
+                        style={[s.identitySwitchBtn, {borderColor: c.border}]}
+                        onPress={() => onSwitchIdentity?.(slot.id)}
+                        android_ripple={{color: '#ffffff10'}}>
+                        <Text style={[s.identitySwitchText, {color: c.accent}]}>Switch</Text>
+                      </Pressable>
+                    )}
+                  </View>
+                );
+              })
+            )}
+
+            {onAddIdentity && (
+              <Pressable
+                style={[s.identityAddBtn, {borderColor: c.border}]}
+                onPress={onAddIdentity}
+                android_ripple={{color: '#ffffff08'}}>
+                <Text style={[s.identityAddText, {color: c.textSecondary}]}>+ Add new identity</Text>
+              </Pressable>
+            )}
+          </ScrollView>
+        </View>
+      </View>
+    </Modal>
+  );
 }
 
 function NavRow({
@@ -642,4 +771,55 @@ const s = StyleSheet.create({
   pinDialogActions: {flexDirection: 'row', gap: space.sm, justifyContent: 'flex-end'},
   pinDialogBtn: {borderRadius: radius.sm, paddingHorizontal: space.lg, paddingVertical: space.sm},
   pinDialogBtnText: {fontSize: typeScale.label, fontWeight: weight.semibold},
+
+  // Identity switcher sheet (bottom sheet over Settings)
+  identityOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end'},
+  identitySheet: {
+    maxHeight: '80%',
+    borderTopLeftRadius: radius.lg,
+    borderTopRightRadius: radius.lg,
+    borderTopWidth: 1,
+    paddingBottom: space.lg,
+  },
+  identityHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: space.lg,
+    paddingVertical: space.md,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  identityTitle: {fontSize: typeScale.subheading, fontWeight: weight.bold},
+  identityClose: {fontSize: typeScale.body, fontWeight: weight.semibold},
+  identityList: {paddingHorizontal: space.md, paddingTop: space.md},
+  identityEmpty: {fontSize: typeScale.label, lineHeight: 20, paddingVertical: space.lg, textAlign: 'center'},
+  identityRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.md,
+    padding: space.md,
+    borderRadius: radius.md,
+    marginBottom: space.sm,
+  },
+  identityRowBody: {flex: 1},
+  identityName: {fontSize: typeScale.body, fontWeight: weight.semibold},
+  identityNpub: {fontSize: typeScale.caption, fontFamily: 'monospace', marginTop: 2},
+  identityActive: {fontSize: typeScale.caption, fontWeight: weight.semibold},
+  identitySwitchBtn: {
+    borderWidth: 1,
+    borderRadius: radius.pill,
+    paddingHorizontal: space.md,
+    paddingVertical: 6,
+  },
+  identitySwitchText: {fontSize: typeScale.caption, fontWeight: weight.semibold},
+  identityAddBtn: {
+    borderWidth: 1,
+    borderStyle: 'dashed',
+    borderRadius: radius.md,
+    paddingVertical: space.md,
+    alignItems: 'center',
+    marginTop: space.xs,
+    marginBottom: space.md,
+  },
+  identityAddText: {fontSize: typeScale.label, fontWeight: weight.semibold},
 });

@@ -22,6 +22,27 @@ jest.mock('react-native-webview', () => {
   };
 });
 
+// @notifee/react-native: no native module in Jest; stub to a no-op.
+jest.mock('@notifee/react-native', () => ({
+  __esModule: true,
+  default: {
+    createChannel: jest.fn(() => Promise.resolve()),
+    displayNotification: jest.fn(() => Promise.resolve('')),
+    requestPermission: jest.fn(() => Promise.resolve({authorizationStatus: 1})),
+  },
+}));
+
+// react-native-camera-kit: stub out the native camera component (no native module in Jest).
+jest.mock('react-native-camera-kit', () => {
+  const React = require('react');
+  const {View} = require('react-native');
+  return {
+    __esModule: true,
+    Camera: props => React.createElement(View, props, props && props.children),
+    CameraType: {Back: 'back', Front: 'front'},
+  };
+});
+
 // react-native-svg: render every primitive as a plain View so layout-free tests pass.
 jest.mock('react-native-svg', () => {
   const React = require('react');
