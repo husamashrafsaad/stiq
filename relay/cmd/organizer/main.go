@@ -19,11 +19,61 @@ import (
 	"math/big"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/stiq/relay/internal/membership"
 )
+
+// persistFile is the path to the JSON state file (set in main).
+var persistFile string
+
+// persistStore is the serialised shape written to disk.
+type persistStore struct {
+	Invites []InviteEntry `json:"invites"`
+	SignLog  []SignEntry   `json:"signingLog"`
+}
+
+// loadState reads the JSON state file into the global slices. Non-fatal on missing/corrupt file.
+func loadState() {
+	data, err := os.ReadFile(persistFile)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("organizer: state load warning: %v (starting with empty state)", err)
+		}
+		return
+	}
+	var s persistStore
+	if err := json.Unmarshal(data, &s); err != nil {
+		log.Printf("organizer: state parse warning: %v (starting with empty state)", err)
+		return
+	}
+	mu.Lock()
+	invites = s.Invites
+	siglog = s.SignLog
+	mu.Unlock()
+	log.Printf("organizer: loaded %d invite(s) and %d signing record(s) from %s", len(invites), len(siglog), persistFile)
+}
+
+// saveState writes the current state to disk atomically (write-then-rename).
+// Caller must hold mu.
+func saveState() {
+	s := persistStore{Invites: invites, SignLog: siglog}
+	data, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		log.Printf("organizer: state marshal error: %v", err)
+		return
+	}
+	tmp := persistFile + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		log.Printf("organizer: state write error: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, persistFile); err != nil {
+		log.Printf("organizer: state rename error: %v", err)
+	}
+}
 
 // ── state ──────────────────────────────────────────────────────────────────
 
@@ -85,6 +135,7 @@ func handleInvites(w http.ResponseWriter, r *http.Request) {
 			CreatedAt: time.Now().Format("2006-01-02 15:04:05"),
 		}
 		invites = append([]InviteEntry{entry}, invites...)
+		saveState()
 		jsonOK(w, entry)
 		return
 	}
@@ -136,6 +187,7 @@ func handleSign(w http.ResponseWriter, r *http.Request) {
 		ReqSnip:  snip(req, 28),
 		RespSnip: snip(respCode, 28),
 	}}, siglog...)
+	saveState()
 	mu.Unlock()
 
 	jsonOK(w, map[string]string{"response_code": respCode})
@@ -335,9 +387,20 @@ func main() {
 	port := flag.Int("port", 7654, "port to listen on")
 	flag.Parse()
 
+	dataPath := os.Getenv("STIQ_ORGANIZER_DATA")
+	if dataPath == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			exe = "."
+		}
+		dataPath = filepath.Join(filepath.Dir(exe), "organizer-data.json")
+	}
+	persistFile = dataPath
+
 	sk := loadPrivateKey(*keyPath)
 	issuer = membership.NewIssuer(sk)
-	log.Printf("stiq organizer dashboard → http://localhost:%d", *port)
+	loadState()
+	log.Printf("stiq organizer dashboard → http://localhost:%d (state: %s)", *port, persistFile)
 
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
