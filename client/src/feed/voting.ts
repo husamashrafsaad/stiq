@@ -57,6 +57,28 @@ export function buildReaction(
   };
 }
 
+/**
+ * Build a group-scoped kind-7 reaction: same as {@link buildReaction} plus an `['h', groupId]`
+ * tag so the relay can scope and enforce it (NIP-29). `content` is the raw reaction value.
+ */
+export function buildGroupReaction(
+  groupId: string,
+  targetId: string,
+  targetPubkey: string,
+  content = '+',
+): UnsignedEvent {
+  return {
+    kind: Kind.Reaction,
+    created_at: Math.floor(Date.now() / 1000),
+    tags: [
+      ['e', targetId],
+      ['p', targetPubkey],
+      ['h', groupId],
+    ],
+    content,
+  };
+}
+
 /** Sign a vote via the keystore. */
 export function castVote(
   signer: Signer,

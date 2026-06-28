@@ -32,6 +32,8 @@ import {
   supportsNip29,
   fetchRelaySupportsNip29,
 } from './groups';
+import {encodeGradient, decodeGradient} from '../media/gradient';
+import type {GradientSpec} from '../media/gradient';
 
 const RELAY = 'relaypubkey00000000000000000000000000000000000000000000000000000';
 const ALICE = 'a'.repeat(64);
@@ -125,7 +127,7 @@ describe('group state parsing', () => {
       ['private'],
     ]);
     const meta = parseGroupMetadata(e);
-    expect(meta).toEqual({id: 'g1', name: 'Test', about: 'desc', picture: undefined, closed: true, private: true});
+    expect(meta).toMatchObject({id: 'g1', name: 'Test', about: 'desc', picture: undefined, closed: true, private: true});
   });
 
   it('parses member/admin p tags', () => {
@@ -262,5 +264,72 @@ describe('NIP-11 capability gate', () => {
         throw new Error('tor down');
       }),
     ).resolves.toBe(false);
+  });
+});
+
+// ── gradient + broadcast extension ───────────────────────────────────────────
+
+const SAMPLE_GRADIENT: GradientSpec = {
+  type: 'linear',
+  angle: 135,
+  stops: ['#7ec8ff', '#8a5bd0'],
+};
+
+describe('group metadata tag builders — gradient + broadcast', () => {
+  it('buildGroupCreate emits a gradient tag when gradient is set', () => {
+    const e = buildGroupCreate('g1', {name: 'Colorful', gradient: SAMPLE_GRADIENT});
+    const gradTag = e.tags.find(t => t[0] === 'gradient');
+    expect(gradTag).toBeDefined();
+    expect(gradTag![1]).toBe(encodeGradient(SAMPLE_GRADIENT));
+  });
+
+  it('buildGroupCreate emits a broadcast flag when broadcast=true', () => {
+    const e = buildGroupCreate('g1', {name: 'Broadcast', broadcast: true});
+    expect(e.tags).toContainEqual(['broadcast']);
+  });
+
+  it('buildGroupCreate omits gradient tag when no gradient', () => {
+    const e = buildGroupCreate('g1', {name: 'Plain'});
+    expect(e.tags.find(t => t[0] === 'gradient')).toBeUndefined();
+  });
+
+  it('buildGroupCreate omits broadcast flag when broadcast=false/undefined', () => {
+    const e = buildGroupCreate('g1', {name: 'Normal', broadcast: false});
+    expect(e.tags.find(t => t[0] === 'broadcast')).toBeUndefined();
+    const e2 = buildGroupCreate('g1', {name: 'Normal2'});
+    expect(e2.tags.find(t => t[0] === 'broadcast')).toBeUndefined();
+  });
+
+  it('buildGroupEditMetadata re-encodes gradient', () => {
+    const e = buildGroupEditMetadata('g1', {name: 'G', gradient: SAMPLE_GRADIENT});
+    const gradTag = e.tags.find(t => t[0] === 'gradient');
+    expect(gradTag).toBeDefined();
+    expect(gradTag![1]).toBe(encodeGradient(SAMPLE_GRADIENT));
+  });
+});
+
+describe('parseGroupMetadata — gradient + broadcast decoding', () => {
+  it('decodes gradient and sets broadcast:true from state event', () => {
+    const encoded = encodeGradient(SAMPLE_GRADIENT)!;
+    const e = stateEvent(GroupKind.Metadata, 'g2', [
+      ['name', 'Colorcast'],
+      ['open'],
+      ['public'],
+      ['gradient', encoded],
+      ['broadcast'],
+    ]);
+    const meta = parseGroupMetadata(e)!;
+    expect(meta).not.toBeNull();
+    expect(meta.broadcast).toBe(true);
+    expect(meta.gradient).toBeDefined();
+    expect(meta.gradient!.type).toBe(SAMPLE_GRADIENT.type);
+    expect(meta.gradient!.stops).toEqual(SAMPLE_GRADIENT.stops);
+  });
+
+  it('sets broadcast:false when the broadcast flag is absent', () => {
+    const e = stateEvent(GroupKind.Metadata, 'g3', [['name', 'Silent'], ['open'], ['public']]);
+    const meta = parseGroupMetadata(e)!;
+    expect(meta.broadcast).toBe(false);
+    expect(meta.gradient).toBeUndefined();
   });
 });

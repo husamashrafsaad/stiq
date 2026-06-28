@@ -168,8 +168,9 @@ func New(cfg config.Config) (*khatru.Relay, func(), error) {
 		policy.RequireScopedDiscovery,
 		policy.RequireScopedGroupQuery,
 	)
-	// Advertise NIP-29 in the NIP-11 document.
+	// Advertise NIP-29 (relay-managed groups) and NIP-53 (live activities / channels) in NIP-11.
 	relay.Info.AddSupportedNIP(29)
+	relay.Info.AddSupportedNIP(53)
 
 	return relay, closeFn, nil
 }

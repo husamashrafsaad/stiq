@@ -76,6 +76,14 @@ export interface AppShellProps {
   onUploadImage?: (base64: string) => Promise<import('../nostr/imeta').ImageMeta>;
   onCreateChannel: (meta: ChannelMetadata) => void;
   onPostToChannel: (channelId: string, content: string) => void;
+  /** Owner: edit a channel's metadata (name/about/gradient). */
+  onEditChannel?: (channelId: string, meta: ChannelMetadata) => void;
+  /** Owner: open/close comments & reactions on a channel broadcast message. */
+  onSetChannelInteractions?: (messageId: string, perm: import('../channels/interactions').PostInteractions) => void;
+  /** React to a channel broadcast message. */
+  onReactToChannelMessage?: (messageId: string, messagePubkey: string) => void;
+  /** Read the interaction state of a channel broadcast message. */
+  getChannelMessageInteractions?: (channelId: string, messageId: string) => import('../channels/interactions').PostInteractions;
   subscribedChannelIds?: string[];
   onSubscribeChannel?: (channelId: string) => void;
   onUnsubscribeChannel?: (channelId: string) => void;
@@ -124,7 +132,7 @@ export interface AppShellProps {
   // ── NIP-29 managed groups ──
   groups?: import('../channels/groups').GroupSummary[];
   relaySupportsNip29?: boolean;
-  onCreateGroup?: (meta: ChannelMetadata, closed?: boolean, isPrivate?: boolean) => void;
+  onCreateGroup?: (meta: ChannelMetadata, closed?: boolean, isPrivate?: boolean, broadcast?: boolean) => void;
   onJoinGroup?: (groupId: string) => void;
   onLeaveGroup?: (groupId: string) => void;
   onKickGroupMember?: (groupId: string, pubkey: string) => void;
@@ -134,6 +142,12 @@ export interface AppShellProps {
   onDenyJoin?: (groupId: string, pubkey: string) => void;
   onDeleteGroup?: (groupId: string) => void;
   onTransferGroupOwner?: (groupId: string, pubkey: string) => void;
+  /** Admin: open/close comments & reactions on a broadcast-group post. */
+  onSetGroupInteractions?: (groupId: string, messageId: string, perm: import('../channels/interactions').PostInteractions) => void;
+  /** React to a broadcast-group post. */
+  onReactToGroupMessage?: (groupId: string, messageId: string, messagePubkey: string) => void;
+  /** Read the interaction state of a broadcast-group post. */
+  getGroupPostInteractions?: (groupId: string, messageId: string) => import('../channels/interactions').PostInteractions;
   onPostToGroup?: (groupId: string, content: string) => void;
   onReplyToGroup?: (groupId: string, parentId: string, content: string) => void;
   onGetGroupState?: (groupId: string) => import('../channels/groups').GroupState | null;
@@ -187,6 +201,10 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onSubscribeChannel={props.onSubscribeChannel}
           onUnsubscribeChannel={props.onUnsubscribeChannel}
           onPostToChannel={props.onPostToChannel}
+          onEditChannel={props.onEditChannel}
+          onSetChannelInteractions={props.onSetChannelInteractions}
+          onReactToChannelMessage={props.onReactToChannelMessage}
+          getChannelMessageInteractions={props.getChannelMessageInteractions}
           onGetThread={props.onGetThread}
           onGetChannelMessages={props.onGetChannelMessages}
           onComment={props.onComment}
@@ -227,6 +245,9 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onDenyJoin={props.onDenyJoin}
           onDeleteGroup={props.onDeleteGroup}
           onTransferGroupOwner={props.onTransferGroupOwner}
+          onSetGroupInteractions={props.onSetGroupInteractions}
+          onReactToGroupMessage={props.onReactToGroupMessage}
+          getGroupPostInteractions={props.getGroupPostInteractions}
           onPostToGroup={props.onPostToGroup}
           onReplyToGroup={props.onReplyToGroup}
           onGetGroupState={props.onGetGroupState}

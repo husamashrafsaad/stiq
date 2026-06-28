@@ -1,6 +1,6 @@
 import {generateSecretKey, getPublicKey} from 'nostr-tools/pure';
 import {buildChannelView} from './view';
-import {createChannel, broadcastToChannel} from './channels';
+import {createChannel, broadcastToChannel, parseChannel} from './channels';
 import {KeyStore, InMemorySecureStorage} from '../keys/keystore';
 import {InMemoryEventStore} from '../nostr/store';
 
@@ -15,16 +15,18 @@ describe('buildChannelView', () => {
   it('assembles a channel + its messages and owner flag', async () => {
     const {signer, pubkey} = await owner();
     const cache = new InMemoryEventStore();
-    const channel = await createChannel(signer, {name: 'Dispatch'});
-    cache.save(channel);
-    cache.save(await broadcastToChannel(signer, channel.id, 'hello channel'));
+    const channelEvent = await createChannel(signer, {name: 'Dispatch'});
+    cache.save(channelEvent);
+    // The stable channel identity is the NIP-53 addressable coordinate, not the event id.
+    const coord = parseChannel(channelEvent)!.id;
+    cache.save(await broadcastToChannel(signer, coord, 'hello channel'));
 
-    const owned = buildChannelView(cache, channel.id, pubkey);
+    const owned = buildChannelView(cache, coord, pubkey);
     expect(owned.channel?.name).toBe('Dispatch');
     expect(owned.messages.map(m => m.content)).toEqual(['hello channel']);
     expect(owned.isOwner).toBe(true);
 
-    const visitor = buildChannelView(cache, channel.id, getPublicKey(generateSecretKey()));
+    const visitor = buildChannelView(cache, coord, getPublicKey(generateSecretKey()));
     expect(visitor.isOwner).toBe(false);
   });
 

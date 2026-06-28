@@ -12,6 +12,9 @@ import {InMemoryEventStore} from '../nostr/store';
 import {Enrollment, type Session} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
 import {GroupKind} from '../channels/groups';
+import {Kind} from '../nostr/events';
+import type {GradientSpec} from '../media/gradient';
+import {encodeGradient} from '../media/gradient';
 
 const community = {relayUrl: `ws://${'a'.repeat(56)}.onion`, issuerPublicKey: 'aXNz'};
 
@@ -154,5 +157,124 @@ describe('AppRuntime NIP-29 group actions', () => {
     expect(groups.find(g => g.id === 'g1')).toMatchObject({name: 'Seeded', isAdmin: true});
     expect(runtime.isGroupAdmin('g1')).toBe(true);
     expect(runtime.getGroupMembers('g1')).toEqual([me]);
+  });
+});
+
+// ── editChannel ───────────────────────────────────────────────────────────────
+
+describe('AppRuntime channel + interaction actions', () => {
+  it('editChannel publishes a kind-30311 reusing the channel d (stable coordinate)', async () => {
+    const {runtime, published} = await enrolledRuntime();
+    const me = runtime.getSnapshot().currentUserPubkey!;
+
+    // Build a channelId in the form 30311:<owner>:<d> with me as owner.
+    const d = 'my-chan-d';
+    const channelId = `${Kind.LiveActivity}:${me}:${d}`;
+
+    await runtime.editChannel(channelId, {name: 'Updated Name'});
+
+    const editEv = lastOfKind(published, Kind.LiveActivity);
+    expect(editEv).toBeDefined();
+    // The d tag must be the same as the original d (stable coordinate).
+    const dTag = editEv!.tags.find(t => t[0] === 'd');
+    expect(dTag).toBeDefined();
+    expect(dTag![1]).toBe(d);
+    // Title should be updated.
+    expect(editEv!.tags).toContainEqual(expect.arrayContaining(['title', 'Updated Name']));
+  });
+
+  it('editChannel does nothing when the owner does not match the current user', async () => {
+    const {runtime, published} = await enrolledRuntime();
+    const initialLen = published.length;
+    const wrongOwner = 'b'.repeat(64);
+    const channelId = `${Kind.LiveActivity}:${wrongOwner}:some-d`;
+    await runtime.editChannel(channelId, {name: 'Spoofed'});
+    // Should NOT have published anything (owner guard).
+    expect(published.length).toBe(initialLen);
+  });
+
+  // ── setChannelInteractions ─────────────────────────────────────────────────
+
+  it('setChannelInteractions publishes a kind-30078 with the correct d and flags', async () => {
+    const {runtime, published} = await enrolledRuntime();
+    const msgId = 'msg' + '0'.repeat(61);
+    await runtime.setChannelInteractions(msgId, {comments: true, reactions: false});
+
+    const ev = lastOfKind(published, Kind.AppData);
+    expect(ev).toBeDefined();
+    expect(ev!.tags).toContainEqual(['d', `stiq:interactions:${msgId}`]);
+    expect(ev!.tags).toContainEqual(['comments', '1']);
+    expect(ev!.tags).toContainEqual(['reactions', '0']);
+  });
+
+  it('setChannelInteractions with both flags true', async () => {
+    const {runtime, published} = await enrolledRuntime();
+    const msgId = 'msg' + '1'.repeat(61);
+    await runtime.setChannelInteractions(msgId, {comments: true, reactions: true});
+
+    const ev = lastOfKind(published, Kind.AppData);
+    expect(ev!.tags).toContainEqual(['comments', '1']);
+    expect(ev!.tags).toContainEqual(['reactions', '1']);
+  });
+
+  // ── setGroupInteractions ───────────────────────────────────────────────────
+
+  it('setGroupInteractions publishes a kind-9009 with h and e tags plus flags', async () => {
+    const {runtime, published} = await enrolledRuntime();
+    const msgId = 'msg' + '2'.repeat(61);
+    await runtime.setGroupInteractions('group1', msgId, {comments: true, reactions: false});
+
+    const ev = lastOfKind(published, Kind.SetInteractions);
+    expect(ev).toBeDefined();
+    expect(ev!.kind).toBe(Kind.SetInteractions);
+    expect(ev!.tags).toContainEqual(['h', 'group1']);
+    expect(ev!.tags).toContainEqual(['e', msgId]);
+    expect(ev!.tags).toContainEqual(['comments', '1']);
+    expect(ev!.tags).toContainEqual(['reactions', '0']);
+  });
+
+  it('setGroupInteractions with reactions=true', async () => {
+    const {runtime, published} = await enrolledRuntime();
+    await runtime.setGroupInteractions('g1', 'post1', {comments: false, reactions: true});
+    const ev = lastOfKind(published, Kind.SetInteractions);
+    expect(ev!.tags).toContainEqual(['comments', '0']);
+    expect(ev!.tags).toContainEqual(['reactions', '1']);
+  });
+});
+
+// ── createGroup with broadcast ────────────────────────────────────────────────
+
+describe('AppRuntime createGroup broadcast flag', () => {
+  it('createGroup with broadcast:true results in a kind-9007 carrying the broadcast flag', async () => {
+    const {runtime, published} = await enrolledRuntime();
+    const groupId = await runtime.createGroup({name: 'Broadcast Group', broadcast: true});
+    expect(groupId).toBeTruthy();
+
+    const create = lastOfKind(published, GroupKind.Create);
+    expect(create).toBeDefined();
+    expect(create!.tags).toContainEqual(['h', groupId]);
+    // The broadcast flag must be present in the metadata tags.
+    expect(create!.tags).toContainEqual(['broadcast']);
+  });
+
+  it('createGroup without broadcast does NOT carry the broadcast flag', async () => {
+    const {runtime, published} = await enrolledRuntime();
+    await runtime.createGroup({name: 'Normal Group'});
+
+    const create = lastOfKind(published, GroupKind.Create);
+    expect(create).toBeDefined();
+    expect(create!.tags.find(t => t[0] === 'broadcast')).toBeUndefined();
+  });
+
+  it('createGroup with gradient includes the gradient tag in the kind-9007', async () => {
+    const {runtime, published} = await enrolledRuntime();
+    const gradient: GradientSpec = {type: 'linear', angle: 135, stops: ['#7ec8ff', '#8a5bd0']};
+    await runtime.createGroup({name: 'Gradient Group', gradient});
+
+    const create = lastOfKind(published, GroupKind.Create);
+    expect(create).toBeDefined();
+    const gradTag = create!.tags.find(t => t[0] === 'gradient');
+    expect(gradTag).toBeDefined();
+    expect(gradTag![1]).toBe(encodeGradient(gradient));
   });
 });

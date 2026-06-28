@@ -97,6 +97,14 @@ export interface MainScreenProps {
   onUploadImage?: (base64: string) => Promise<import('../../nostr/imeta').ImageMeta>;
   onCreateChannel: (meta: ChannelMetadata) => void;
   onPostToChannel: (channelId: string, content: string) => void;
+  /** Owner: edit a channel's metadata (name/about/gradient). */
+  onEditChannel?: (channelId: string, meta: ChannelMetadata) => void;
+  /** Owner: open/close comments & reactions on a channel broadcast message. */
+  onSetChannelInteractions?: (messageId: string, perm: import('../../channels/interactions').PostInteractions) => void;
+  /** React to a channel broadcast message. */
+  onReactToChannelMessage?: (messageId: string, messagePubkey: string) => void;
+  /** Read the interaction state (comments/reactions) of a channel broadcast message. */
+  getChannelMessageInteractions?: (channelId: string, messageId: string) => import('../../channels/interactions').PostInteractions;
   /** Whether the organizer allows NIP-A0 voice messages (gates the mic button). */
   allowVoice?: boolean;
   /** Publish a recorded voice message. */
@@ -159,7 +167,7 @@ export interface MainScreenProps {
   groups?: GroupSummary[];
   /** Whether the relay supports NIP-29 (shows the "Managed group" create option). */
   relaySupportsNip29?: boolean;
-  onCreateGroup?: (meta: ChannelMetadata, closed?: boolean, isPrivate?: boolean) => void;
+  onCreateGroup?: (meta: ChannelMetadata, closed?: boolean, isPrivate?: boolean, broadcast?: boolean) => void;
   onJoinGroup?: (groupId: string) => void;
   onLeaveGroup?: (groupId: string) => void;
   onKickGroupMember?: (groupId: string, pubkey: string) => void;
@@ -173,6 +181,12 @@ export interface MainScreenProps {
   /** Owner: delete the group / transfer ownership. */
   onDeleteGroup?: (groupId: string) => void;
   onTransferGroupOwner?: (groupId: string, pubkey: string) => void;
+  /** Admin: open/close comments & reactions on a broadcast-group post. */
+  onSetGroupInteractions?: (groupId: string, messageId: string, perm: import('../../channels/interactions').PostInteractions) => void;
+  /** React to a broadcast-group post. */
+  onReactToGroupMessage?: (groupId: string, messageId: string, messagePubkey: string) => void;
+  /** Read the interaction state (comments/reactions) of a broadcast-group post. */
+  getGroupPostInteractions?: (groupId: string, messageId: string) => import('../../channels/interactions').PostInteractions;
   onPostToGroup?: (groupId: string, content: string) => void;
   /** Post a threaded reply (kind 12) to a parent message. */
   onReplyToGroup?: (groupId: string, parentId: string, content: string) => void;
@@ -206,6 +220,10 @@ export function MainScreen({
   onCreatePoll,
   onCreateChannel,
   onPostToChannel,
+  onEditChannel,
+  onSetChannelInteractions,
+  onReactToChannelMessage,
+  getChannelMessageInteractions,
   allowVoice,
   onPostVoice,
   subscribedChannelIds,
@@ -250,6 +268,9 @@ export function MainScreen({
   onDenyJoin,
   onDeleteGroup,
   onTransferGroupOwner,
+  onSetGroupInteractions,
+  onReactToGroupMessage,
+  getGroupPostInteractions,
   onPostToGroup,
   onReplyToGroup,
   onGetGroupState,
@@ -1070,7 +1091,7 @@ export function MainScreen({
                   style={styles.channelRow}
                   onPress={() => setOpenGroupId(g.id)}
                   accessibilityLabel={`open-group-${g.id}`}>
-                  <GradientAvatar seed={g.id} size={52} radius={radius.lg} />
+                  <GradientAvatar gradient={onGetGroupState?.(g.id)?.gradient} seed={g.id} size={52} radius={radius.lg} />
                   <View style={styles.channelRowBody}>
                     <View style={styles.channelRowInner}>
                       <Text style={styles.channelName} numberOfLines={1}>{g.name}</Text>
@@ -1094,6 +1115,8 @@ export function MainScreen({
           about={onGetGroupState?.(openGroupId)?.about}
           closed={onGetGroupState?.(openGroupId)?.closed}
           isPrivate={onGetGroupState?.(openGroupId)?.private}
+          gradient={onGetGroupState?.(openGroupId)?.gradient}
+          broadcast={onGetGroupState?.(openGroupId)?.broadcast}
           members={onGetGroupMembers?.(openGroupId) ?? []}
           admins={onGetGroupAdmins?.(openGroupId) ?? []}
           pending={onGetGroupPending?.(openGroupId) ?? []}
@@ -1114,6 +1137,9 @@ export function MainScreen({
           onTransfer={onTransferGroupOwner ? pk => onTransferGroupOwner(openGroupId, pk) : undefined}
           onPostChat={text => onPostToGroup?.(openGroupId, text)}
           onReply={onReplyToGroup ? (parentId, text) => onReplyToGroup(openGroupId, parentId, text) : undefined}
+          getMessageInteractions={mid => getGroupPostInteractions?.(openGroupId, mid) ?? {comments: false, reactions: false}}
+          onSetMessageInteractions={(mid, perm) => onSetGroupInteractions?.(openGroupId, mid, perm)}
+          onReactToMessage={(mid, pk) => onReactToGroupMessage?.(openGroupId, mid, pk)}
           onBack={() => setOpenGroupId(null)}
         />
       )}
@@ -1124,9 +1150,9 @@ export function MainScreen({
           </Pressable>
           <CreateChannel
             managedAvailable={relaySupportsNip29 && !!onCreateGroup}
-            onCreate={(meta, kind, closed, isPrivate) => {
+            onCreate={(meta, kind, closed, isPrivate, broadcast) => {
               if (kind === 'group' && onCreateGroup) {
-                onCreateGroup(meta, closed, isPrivate);
+                onCreateGroup(meta, closed, isPrivate, broadcast);
               } else {
                 onCreateChannel(meta);
               }
@@ -1160,6 +1186,9 @@ export function MainScreen({
             onModerate={(id, authorPubkey) => onChannelOwnerHide?.(id, authorPubkey)}
             getAuthorName={pubkey => onGetProfile?.(pubkey)?.name}
             getAuthorGradient={pubkey => onGetProfile?.(pubkey)?.gradient}
+            getMessageInteractions={mid => getChannelMessageInteractions?.(openChannel.id, mid) ?? {comments: false, reactions: false}}
+            onSetMessageInteractions={onSetChannelInteractions}
+            onReactToMessage={onReactToChannelMessage}
           />
         </View>
       )}
@@ -1170,6 +1199,8 @@ export function MainScreen({
           </Pressable>
           <ChannelDetail
             channel={openChannel}
+            isOwner={openChannel.owner === currentUserPubkey}
+            onSaveChannel={meta => onEditChannel?.(openChannel.id, meta)}
             onOpenOwner={onGetProfile ? pubkey => {
               setChannelDetailOpen(false);
               setOpenProfile(onGetProfile(pubkey));
@@ -1301,7 +1332,7 @@ function ChannelList({
         const isSubscribed = subs.has(item.id);
         return (
           <Pressable style={styles.channelRow} onPress={() => onOpen(item.id)}>
-            <GradientAvatar seed={item.id} size={52} radius={radius.lg} />
+            <GradientAvatar gradient={item.gradient} seed={item.id} size={52} radius={radius.lg} />
             <View style={styles.channelRowBody}>
               <View style={styles.channelRowInner}>
                 <Text style={styles.channelName} numberOfLines={1}>{item.name}</Text>

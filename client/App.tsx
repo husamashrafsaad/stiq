@@ -503,8 +503,9 @@ function App(): React.JSX.Element {
         // rule. Closed when the view unmounts.
         subscribeGroup: groupId =>
           relay?.subscribeScoped(`group:${groupId}`, [
-            {kinds: [9, 11, 12], '#h': [groupId]},
+            {kinds: [9, 11, 12, 7], '#h': [groupId]},
             {kinds: [39000, 39001, 39002, 39003, 39004], '#d': [groupId]},
+            {kinds: [39005], '#h': [groupId]},
           ]),
         unsubscribeGroup: groupId => relay?.closeSub(`group:${groupId}`),
       });
@@ -832,6 +833,12 @@ function App(): React.JSX.Element {
       onCreateChannel={meta => {
         void runtimeRef.current?.createChannel(meta);
       }}
+      onEditChannel={(id, meta) => { void runtimeRef.current?.editChannel(id, meta); }}
+      onSetChannelInteractions={(mid, perm) => { void runtimeRef.current?.setChannelInteractions(mid, perm); }}
+      onReactToChannelMessage={(mid, pk) => { void runtimeRef.current?.reactToChannelMessage(mid, pk); }}
+      getChannelMessageInteractions={(cid, mid) =>
+        runtimeRef.current?.getChannelMessageInteractions(cid, mid) ?? {comments: false, reactions: false}
+      }
       onPostToChannel={(channelId, content) => {
         const notice = runtimeRef.current?.checkLimit('channel');
         if (notice) { Alert.alert('Limit reached', notice); return; }
@@ -850,8 +857,8 @@ function App(): React.JSX.Element {
       }
       groups={snapshot.groups}
       relaySupportsNip29={RELAY_SUPPORTS_NIP29}
-      onCreateGroup={(meta, closed, isPrivate) => {
-        void runtimeRef.current?.createGroup({name: meta.name, about: meta.about, closed, private: isPrivate});
+      onCreateGroup={(meta, closed, isPrivate, broadcast) => {
+        void runtimeRef.current?.createGroup({name: meta.name, about: meta.about, closed, private: isPrivate, broadcast, gradient: meta.gradient});
       }}
       onJoinGroup={groupId => { void runtimeRef.current?.joinGroup(groupId); }}
       onLeaveGroup={groupId => { void runtimeRef.current?.leaveGroup(groupId); }}
@@ -862,6 +869,11 @@ function App(): React.JSX.Element {
       onDenyJoin={(groupId, pubkey) => { void runtimeRef.current?.denyJoin(groupId, pubkey); }}
       onDeleteGroup={groupId => { void runtimeRef.current?.deleteGroup(groupId); }}
       onTransferGroupOwner={(groupId, pubkey) => { void runtimeRef.current?.transferGroupOwner(groupId, pubkey); }}
+      onSetGroupInteractions={(gid, mid, perm) => { void runtimeRef.current?.setGroupInteractions(gid, mid, perm); }}
+      onReactToGroupMessage={(gid, mid, pk) => { void runtimeRef.current?.reactToGroupMessage(gid, mid, pk); }}
+      getGroupPostInteractions={(gid, mid) =>
+        runtimeRef.current?.getGroupPostInteractions(gid, mid) ?? {comments: false, reactions: false}
+      }
       onPostToGroup={(groupId, content) => { void runtimeRef.current?.postToGroup(groupId, content); }}
       onReplyToGroup={(groupId, parentId, content) => { void runtimeRef.current?.replyToGroupMessage(groupId, parentId, content); }}
       onGetGroupState={groupId => runtimeRef.current?.getGroupState(groupId) ?? null}

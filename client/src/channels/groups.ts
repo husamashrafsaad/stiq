@@ -15,6 +15,8 @@
 import type {Event} from 'nostr-tools/pure';
 import type {UnsignedEvent} from '../keys/keystore';
 import type {EventStore} from '../nostr/store';
+import type {GradientSpec} from '../media/gradient';
+import {encodeGradient, decodeGradient} from '../media/gradient';
 
 /** NIP-29 event kinds (mirrors relay/internal/groups). */
 export const GroupKind = {
@@ -46,6 +48,9 @@ export interface GroupMeta {
   closed?: boolean;
   /** private = only members may read (vs public). */
   private?: boolean;
+  gradient?: GradientSpec;
+  /** broadcast = messages in this group are forwarded to the open firehose. */
+  broadcast?: boolean;
 }
 
 export interface GroupState extends Required<Pick<GroupMeta, 'closed' | 'private'>> {
@@ -55,6 +60,8 @@ export interface GroupState extends Required<Pick<GroupMeta, 'closed' | 'private
   picture?: string;
   /** Hex pubkey of the group owner (from the relay's 39000 `owner` tag), if known. */
   owner?: string;
+  gradient?: GradientSpec;
+  broadcast?: boolean;
 }
 
 export interface GroupSummary {
@@ -79,6 +86,11 @@ function metaTags(meta: GroupMeta): string[][] {
   if (meta.picture) tags.push(['picture', meta.picture]);
   tags.push([meta.closed ? 'closed' : 'open']);
   tags.push([meta.private ? 'private' : 'public']);
+  if (meta.gradient) {
+    const encoded = encodeGradient(meta.gradient);
+    if (encoded) tags.push(['gradient', encoded]);
+  }
+  if (meta.broadcast) tags.push(['broadcast']);
   return tags;
 }
 
@@ -194,6 +206,8 @@ export function parseGroupMetadata(event: Event): GroupState | null {
     owner: tagValue(event, 'owner'),
     closed: hasFlag(event, 'closed'),
     private: hasFlag(event, 'private'),
+    gradient: decodeGradient(tagValue(event, 'gradient') ?? ''),
+    broadcast: hasFlag(event, 'broadcast'),
   };
 }
 

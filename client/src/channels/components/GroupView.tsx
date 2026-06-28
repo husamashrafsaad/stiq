@@ -20,9 +20,13 @@ import {
 } from 'react-native';
 import type {Event} from 'nostr-tools/pure';
 import type {GroupMeta} from '../groups';
+import type {PostInteractions} from '../interactions';
+import type {GradientSpec} from '../../media/gradient';
+import {gradientFromSeed} from '../../media/gradient';
 import {RichText} from '../../feed/components/RichText';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
+import {GradientMaker} from '../../ui/GradientMaker';
 import {nip19} from 'nostr-tools';
 
 export interface GroupViewProps {
@@ -31,6 +35,10 @@ export interface GroupViewProps {
   about?: string;
   closed?: boolean;
   isPrivate?: boolean;
+  /** Identity gradient for this group (from its relay metadata); falls back to a seeded one. */
+  gradient?: GradientSpec;
+  /** Whether this group is a broadcast channel (only admins post top-level; others are audience). */
+  broadcast?: boolean;
   members: string[];
   admins: string[];
   pending?: string[];
@@ -51,6 +59,12 @@ export interface GroupViewProps {
   onTransfer?: (pubkey: string) => void;
   onPostChat: (text: string) => void;
   onReply?: (parentId: string, text: string) => void;
+  /** Per-post interaction state for a broadcast-channel admin post (comments/reactions open?). */
+  getMessageInteractions?: (messageId: string) => PostInteractions;
+  /** Admin-only: open/close comments+reactions on a broadcast-channel post. */
+  onSetMessageInteractions?: (messageId: string, perm: PostInteractions) => void;
+  /** React to a broadcast-channel post (allowed when reactions are open, or for admins). */
+  onReactToMessage?: (messageId: string, messagePubkey: string) => void;
   onBack: () => void;
 }
 
@@ -137,7 +151,7 @@ function EditGroupModal({
   onDelete,
 }: {
   visible: boolean;
-  initial: {name: string; about?: string; closed?: boolean; isPrivate?: boolean};
+  initial: {name: string; about?: string; closed?: boolean; isPrivate?: boolean; gradient?: GradientSpec; seed: string};
   isOwner?: boolean;
   onClose: () => void;
   onSave: (meta: GroupMeta) => void;
@@ -147,11 +161,13 @@ function EditGroupModal({
   const [about, setAbout] = useState(initial.about ?? '');
   const [closed, setClosed] = useState(initial.closed ?? false);
   const [isPrivate, setIsPrivate] = useState(initial.isPrivate ?? false);
+  const [grad, setGrad] = useState<GradientSpec>(initial.gradient ?? gradientFromSeed(initial.seed));
+  const [gradOpen, setGradOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const save = (): void => {
     if (!name.trim()) return;
-    onSave({name: name.trim(), about: about.trim() || undefined, closed, private: isPrivate});
+    onSave({name: name.trim(), about: about.trim() || undefined, closed, private: isPrivate, gradient: grad});
     onClose();
   };
   return (
@@ -175,6 +191,31 @@ function EditGroupModal({
             </View>
             <Switch value={isPrivate} onValueChange={setIsPrivate} accessibilityLabel="edit-private-toggle" />
           </View>
+
+          {/* Identity gradient editor (mirrors ProfileScreen) */}
+          {gradOpen ? (
+            <View style={s.gradEditor}>
+              <View style={s.gradEditorHeader}>
+                <Text style={s.switchLabel}>Identity gradient</Text>
+                <Pressable hitSlop={8} onPress={() => setGradOpen(false)} accessibilityLabel="gradient-done">
+                  <Text style={s.gradDone}>Done</Text>
+                </Pressable>
+              </View>
+              <ScrollView style={{maxHeight: 360}} nestedScrollEnabled>
+                <GradientMaker value={grad} onChange={setGrad} previewSize={96} />
+              </ScrollView>
+            </View>
+          ) : (
+            <Pressable style={s.gradRow} onPress={() => setGradOpen(true)} accessibilityLabel="edit-gradient">
+              <GradientAvatar gradient={grad} size={36} radius={radius.md} />
+              <View style={{flex: 1}}>
+                <Text style={s.switchLabel}>Identity gradient</Text>
+                <Text style={s.switchHint}>Tap to edit how the community recognizes this group</Text>
+              </View>
+              <Text style={s.gradChevron}>›</Text>
+            </Pressable>
+          )}
+
           <View style={s.sheetBtns}>
             <Pressable style={s.sheetCancel} onPress={onClose}>
               <Text style={s.sheetCancelText}>Cancel</Text>
@@ -211,6 +252,11 @@ function MessageItem({
   currentUserPubkey,
   canReply,
   onReply,
+  broadcast = false,
+  isAdmin = false,
+  interactions,
+  onSetInteractions,
+  onReact,
 }: {
   item: Event;
   replies: Event[];
@@ -218,6 +264,15 @@ function MessageItem({
   currentUserPubkey?: string;
   canReply: boolean;
   onReply?: (parentId: string, text: string) => void;
+  /** Broadcast-channel mode: enables per-post interaction gating UI. */
+  broadcast?: boolean;
+  isAdmin?: boolean;
+  /** Current open/closed state of this post's comments+reactions (broadcast only). */
+  interactions?: PostInteractions;
+  /** Admin-only toggle of this post's interactions (broadcast only). */
+  onSetInteractions?: (perm: PostInteractions) => void;
+  /** React to this post (broadcast only). */
+  onReact?: () => void;
 }): React.JSX.Element {
   const [replying, setReplying] = useState(false);
   const [draft, setDraft] = useState('');
@@ -229,6 +284,12 @@ function MessageItem({
     setReplying(false);
   };
   const author = (pk: string): string => (pk === currentUserPubkey ? 'You' : short(pk));
+
+  // Broadcast gating: per-post comments/reactions. Non-broadcast keeps prior behavior.
+  const it = interactions ?? {comments: false, reactions: false};
+  const replyAllowed = broadcast ? (it.comments || isAdmin) && canReply : canReply;
+  const reactAllowed = broadcast ? it.reactions || isAdmin : false;
+
   return (
     <View style={s.msg}>
       <View style={s.msgHeader}>
@@ -238,6 +299,35 @@ function MessageItem({
         <Text style={s.msgTime}>{timeLabel(item.created_at)}</Text>
       </View>
       <RichText content={item.content} style={s.msgBody} />
+
+      {/* Broadcast: admin per-post interaction toggles */}
+      {broadcast && isAdmin && onSetInteractions && (
+        <View style={s.gateRow}>
+          <Pressable
+            style={[s.gateChip, it.comments && s.gateChipOn]}
+            onPress={() => onSetInteractions({...it, comments: !it.comments})}
+            accessibilityLabel={`toggle-comments-${item.id}`}>
+            <Text style={[s.gateChipText, it.comments && s.gateChipTextOn]}>
+              {it.comments ? 'Comments On' : 'Comments Off'}
+            </Text>
+          </Pressable>
+          <Pressable
+            style={[s.gateChip, it.reactions && s.gateChipOn]}
+            onPress={() => onSetInteractions({...it, reactions: !it.reactions})}
+            accessibilityLabel={`toggle-reactions-${item.id}`}>
+            <Text style={[s.gateChipText, it.reactions && s.gateChipTextOn]}>
+              {it.reactions ? 'Reactions On' : 'Reactions Off'}
+            </Text>
+          </Pressable>
+        </View>
+      )}
+
+      {/* Broadcast: reaction button (open posts, or any post for admins) */}
+      {reactAllowed && onReact && (
+        <Pressable style={s.reactBtn} onPress={onReact} accessibilityLabel={`react-${item.id}`}>
+          <Text style={s.reactText}>♥ React</Text>
+        </Pressable>
+      )}
 
       {replies.map(r => (
         <View key={r.id} style={s.reply}>
@@ -250,7 +340,7 @@ function MessageItem({
         </View>
       ))}
 
-      {canReply && onReply && (
+      {replyAllowed && onReply && (
         replying ? (
           <View style={s.replyComposer}>
             <TextInput
@@ -279,9 +369,10 @@ function MessageItem({
 // ── main component ────────────────────────────────────────────────────────────────────────────
 export function GroupView(props: GroupViewProps): React.JSX.Element {
   const {
-    name, about, closed, isPrivate, members, admins, pending = [], messages, repliesByParent,
-    currentUserPubkey, isMember, isAdmin, isOwner, onJoin, onLeave, onKick, onAddMember,
-    onEditGroup, onApprove, onDeny, onDelete, onTransfer, onPostChat, onReply, onBack,
+    groupId, name, about, closed, isPrivate, gradient, broadcast = false, members, admins,
+    pending = [], messages, repliesByParent, currentUserPubkey, isMember, isAdmin, isOwner,
+    onJoin, onLeave, onKick, onAddMember, onEditGroup, onApprove, onDeny, onDelete, onTransfer,
+    onPostChat, onReply, getMessageInteractions, onSetMessageInteractions, onReactToMessage, onBack,
   } = props;
   const [draft, setDraft] = useState('');
   const [showMembers, setShowMembers] = useState(false);
@@ -305,8 +396,10 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         <Pressable onPress={onBack} hitSlop={8} accessibilityLabel="group-back">
           <Text style={s.back}>←</Text>
         </Pressable>
+        <GradientAvatar gradient={gradient} seed={groupId} size={32} radius={radius.md} style={s.headerAvatar} />
         <View style={{flex: 1}}>
           <Text style={s.name} numberOfLines={1}>{name}</Text>
+          {broadcast && <Text style={s.broadcastLabel}>Broadcast channel</Text>}
           <Pressable onPress={() => setShowMembers(v => !v)} accessibilityLabel="toggle-members">
             <Text style={s.sub}>
               {members.length} member{members.length === 1 ? '' : 's'}
@@ -416,12 +509,32 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
             currentUserPubkey={currentUserPubkey}
             canReply={isMember}
             onReply={onReply}
+            broadcast={broadcast}
+            isAdmin={isAdmin}
+            interactions={broadcast ? getMessageInteractions?.(item.id) : undefined}
+            onSetInteractions={
+              broadcast && onSetMessageInteractions
+                ? perm => onSetMessageInteractions(item.id, perm)
+                : undefined
+            }
+            onReact={
+              broadcast && onReactToMessage
+                ? () => onReactToMessage(item.id, item.pubkey)
+                : undefined
+            }
           />
         )}
       />
 
-      {/* Composer — only members may post (relay enforces this too) */}
-      {isMember ? (
+      {/* Composer — only members may post (relay enforces this too). In a broadcast channel,
+          only admins post top-level; everyone else is a read-only audience. */}
+      {broadcast && !isAdmin ? (
+        <Text style={s.joinHint}>
+          {isMember
+            ? 'Audience — only admins can post here.'
+            : (closed ? 'Request to join — an admin must approve you.' : 'Join to follow this broadcast channel.')}
+        </Text>
+      ) : isMember ? (
         <View style={s.composer}>
           <TextInput
             style={s.composerInput}
@@ -448,7 +561,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
       {onEditGroup && (
         <EditGroupModal
           visible={editOpen}
-          initial={{name, about, closed, isPrivate}}
+          initial={{name, about, closed, isPrivate, gradient, seed: groupId}}
           isOwner={isOwner}
           onClose={() => setEditOpen(false)}
           onSave={onEditGroup}
@@ -463,7 +576,9 @@ const s = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
   header: {flexDirection: 'row', alignItems: 'center', gap: space.sm, padding: space.md},
   back: {color: colors.textPrimary, fontSize: 22, paddingRight: 4},
+  headerAvatar: {flexShrink: 0},
   name: {color: colors.textPrimary, fontSize: typeScale.subheading, fontWeight: weight.bold},
+  broadcastLabel: {color: colors.accent, fontSize: typeScale.micro, fontWeight: weight.bold, letterSpacing: 0.4, marginTop: 1},
   sub: {color: colors.textSecondary, fontSize: typeScale.caption, marginTop: 2},
   editBtn: {backgroundColor: colors.surfaceHover, borderRadius: radius.sm, paddingHorizontal: space.sm, paddingVertical: 4, marginRight: 4},
   editBtnText: {color: colors.textSecondary, fontSize: typeScale.caption, fontWeight: weight.semibold},
@@ -511,6 +626,13 @@ const s = StyleSheet.create({
   replyInput: {flex: 1, color: colors.textPrimary, backgroundColor: colors.surfaceHover, borderRadius: radius.sm, paddingHorizontal: space.sm, paddingVertical: 4, fontSize: typeScale.label},
   replySend: {backgroundColor: colors.accent, borderRadius: radius.sm, paddingHorizontal: space.sm, paddingVertical: 4},
   replySendText: {color: '#fff', fontSize: typeScale.micro, fontWeight: weight.bold},
+  gateRow: {flexDirection: 'row', gap: space.sm, marginTop: 6},
+  gateChip: {borderWidth: 1, borderColor: colors.border, borderRadius: radius.pill, paddingHorizontal: space.sm, paddingVertical: 3},
+  gateChipOn: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
+  gateChipText: {color: colors.textMuted, fontSize: typeScale.micro, fontWeight: weight.semibold},
+  gateChipTextOn: {color: colors.accent},
+  reactBtn: {alignSelf: 'flex-start', marginTop: 6, paddingHorizontal: space.sm, paddingVertical: 3, borderRadius: radius.sm, backgroundColor: colors.surfaceHover},
+  reactText: {color: colors.textSecondary, fontSize: typeScale.micro, fontWeight: weight.semibold},
   empty: {color: colors.textMuted, fontSize: typeScale.label, textAlign: 'center', padding: space.lg},
   composer: {flexDirection: 'row', alignItems: 'flex-end', gap: space.sm, padding: space.md},
   composerInput: {flex: 1, color: colors.textPrimary, backgroundColor: colors.surface, borderRadius: radius.md, paddingHorizontal: space.md, paddingVertical: space.sm, maxHeight: 120},
@@ -524,6 +646,11 @@ const s = StyleSheet.create({
   switchRow: {flexDirection: 'row', alignItems: 'center', marginTop: space.md, gap: space.sm},
   switchLabel: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.semibold},
   switchHint: {color: colors.textMuted, fontSize: typeScale.caption, marginTop: 2},
+  gradRow: {flexDirection: 'row', alignItems: 'center', gap: space.sm, marginTop: space.md},
+  gradChevron: {color: colors.textMuted, fontSize: 22, flexShrink: 0},
+  gradEditor: {marginTop: space.md},
+  gradEditorHeader: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: space.sm},
+  gradDone: {color: colors.accent, fontSize: typeScale.caption, fontWeight: weight.bold},
   sheetBtns: {flexDirection: 'row', gap: space.sm, marginTop: space.lg},
   sheetCancel: {flex: 1, backgroundColor: colors.surfaceHover, borderRadius: radius.md, paddingVertical: 10, alignItems: 'center'},
   sheetCancelText: {color: colors.textSecondary, fontWeight: weight.semibold},

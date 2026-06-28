@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
@@ -193,6 +194,158 @@ func reqResult(t *testing.T, wsURL string, filter map[string]any) (rejected bool
 			return false, ""
 		}
 	}
+}
+
+// bindMember binds a fresh identity and returns its keypair, failing the test on any error.
+func bindMember(t *testing.T, ws string, issuerSK *rsa.PrivateKey) (sk, pk string) {
+	t.Helper()
+	sk, pk = keypair(t)
+	if accepted, msg := publish(t, ws, bindingEvent(t, sk, makeCredential(t, issuerSK))); !accepted {
+		t.Fatalf("bind should succeed: %q", msg)
+	}
+	return sk, pk
+}
+
+// signedTags builds and signs an event with the given kind and tags.
+func signedTags(t *testing.T, sk string, kind int, tags nostr.Tags) *nostr.Event {
+	t.Helper()
+	ev := &nostr.Event{Kind: kind, CreatedAt: nostr.Now(), Tags: tags, Content: ""}
+	if err := ev.Sign(sk); err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	return ev
+}
+
+func TestBroadcastChannelEndToEnd(t *testing.T) {
+	issuerSK, issuerPEM := issuerKeyPEM(t)
+	ws := newTestRelay(t, issuerPEM)
+
+	// Admin binds and creates a broadcast channel with a gradient.
+	adminSK, _ := bindMember(t, ws, issuerSK)
+	gid := "chan-broadcast-1"
+	if ok, msg := publish(t, ws, signedTags(t, adminSK, 9007, nostr.Tags{
+		{"h", gid}, {"name", "Broadcast"}, {"gradient", "grad-1"}, {"broadcast"}, {"open"},
+	})); !ok {
+		t.Fatalf("create broadcast channel should succeed: %q", msg)
+	}
+
+	// The relay-signed 39000 (scoped by #d) should be queryable and carry gradient + broadcast.
+	if rejected, msg := reqResult(t, ws, map[string]any{"kinds": []int{39000}, "#d": []string{gid}}); rejected {
+		t.Fatalf("scoped 39000 query should be allowed: %q", msg)
+	}
+
+	// A second user joins as audience.
+	audSK, _ := bindMember(t, ws, issuerSK)
+	if ok, msg := publish(t, ws, signedTags(t, audSK, 9021, nostr.Tags{{"h", gid}})); !ok {
+		t.Fatalf("join request should succeed: %q", msg)
+	}
+
+	// Audience top-level post (kind 9) is rejected (broadcast: admins only).
+	if ok, msg := publish(t, ws, signedTags(t, audSK, 9, nostr.Tags{{"h", gid}})); ok {
+		t.Fatal("audience kind-9 post must be rejected in a broadcast channel")
+	} else if !strings.Contains(msg, "only admins") {
+		t.Fatalf("expected admins-only message, got %q", msg)
+	}
+
+	// Admin promotes the audience member to admin → their post is now accepted.
+	audPK := mustPub(t, audSK)
+	if ok, msg := publish(t, ws, signedTags(t, adminSK, 9000, nostr.Tags{{"h", gid}, {"p", audPK, "admin"}})); !ok {
+		t.Fatalf("promote should succeed: %q", msg)
+	}
+	if ok, msg := publish(t, ws, signedTags(t, audSK, 9, nostr.Tags{{"h", gid}})); !ok {
+		t.Fatalf("promoted admin kind-9 should be accepted: %q", msg)
+	}
+
+	// A third user joins as plain audience.
+	aud2SK, _ := bindMember(t, ws, issuerSK)
+	if ok, msg := publish(t, ws, signedTags(t, aud2SK, 9021, nostr.Tags{{"h", gid}})); !ok {
+		t.Fatalf("third join should succeed: %q", msg)
+	}
+
+	// Comment on a closed post → rejected.
+	if ok, _ := publish(t, ws, signedTags(t, aud2SK, 12, nostr.Tags{{"h", gid}, {"e", "postOpen"}})); ok {
+		t.Fatal("comment on a closed post must be rejected")
+	}
+
+	// Admin opens comments on postOpen.
+	if ok, msg := publish(t, ws, signedTags(t, adminSK, 9009, nostr.Tags{
+		{"h", gid}, {"e", "postOpen"}, {"comments", "1"}, {"reactions", "0"},
+	})); !ok {
+		t.Fatalf("open comments (9009) should succeed: %q", msg)
+	}
+
+	// Now a comment on postOpen is accepted...
+	if ok, msg := publish(t, ws, signedTags(t, aud2SK, 12, nostr.Tags{{"h", gid}, {"e", "postOpen"}})); !ok {
+		t.Fatalf("comment on an opened post should be accepted: %q", msg)
+	}
+	// ...but a comment on a different (closed) post is rejected.
+	if ok, _ := publish(t, ws, signedTags(t, aud2SK, 12, nostr.Tags{{"h", gid}, {"e", "postClosed"}})); ok {
+		t.Fatal("comment on a different closed post must be rejected")
+	}
+}
+
+func TestGroupChatRoundTripsOverWebsocket(t *testing.T) {
+	issuerSK, issuerPEM := issuerKeyPEM(t)
+	ws := newTestRelay(t, issuerPEM)
+
+	ownerSK, _ := bindMember(t, ws, issuerSK)
+	gid := "group-chat-1"
+	if ok, msg := publish(t, ws, signedTags(t, ownerSK, 9007, nostr.Tags{{"h", gid}, {"name", "Chat"}, {"open"}})); !ok {
+		t.Fatalf("create group should succeed: %q", msg)
+	}
+
+	memberSK, _ := bindMember(t, ws, issuerSK)
+	if ok, msg := publish(t, ws, signedTags(t, memberSK, 9021, nostr.Tags{{"h", gid}})); !ok {
+		t.Fatalf("join should succeed: %q", msg)
+	}
+	// A plain member may post in a normal (non-broadcast) group.
+	if ok, msg := publish(t, ws, signedTags(t, memberSK, 9, nostr.Tags{{"h", gid}})); !ok {
+		t.Fatalf("member chat should be accepted: %q", msg)
+	}
+}
+
+func TestNIP11AdvertisesGroupsAndChannels(t *testing.T) {
+	_, issuerPEM := issuerKeyPEM(t)
+	ws := newTestRelay(t, issuerPEM)
+	httpURL := "http" + strings.TrimPrefix(ws, "ws")
+
+	req, err := http.NewRequest("GET", httpURL, nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Accept", "application/nostr+json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET relay info: %v", err)
+	}
+	defer resp.Body.Close()
+
+	var info struct {
+		SupportedNIPs []int `json:"supported_nips"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		t.Fatalf("decode nip-11: %v", err)
+	}
+	has := func(n int) bool {
+		for _, s := range info.SupportedNIPs {
+			if s == n {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(29) || !has(53) {
+		t.Fatalf("supported_nips %v must contain 29 and 53", info.SupportedNIPs)
+	}
+}
+
+func mustPub(t *testing.T, sk string) string {
+	t.Helper()
+	pk, err := nostr.GetPublicKey(sk)
+	if err != nil {
+		t.Fatalf("GetPublicKey: %v", err)
+	}
+	return pk
 }
 
 func TestRelayRejectsUnscopedDiscovery(t *testing.T) {

@@ -12,7 +12,16 @@ function render(ui: React.ReactElement): string {
   act(() => {
     tree = renderer.create(ui);
   });
-  return JSON.stringify(tree!.toJSON());
+  return JSON.stringify(
+    tree!.toJSON(),
+    (seen => (_k: string, v: unknown) => {
+      if (v && typeof v === 'object') {
+        if (seen.has(v)) return undefined;
+        seen.add(v);
+      }
+      return v;
+    })(new WeakSet<object>()),
+  );
 }
 
 const emptyFeed = {items: [], log: []};

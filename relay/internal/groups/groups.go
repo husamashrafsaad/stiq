@@ -26,18 +26,21 @@ const (
 	KindEditMetadata = 9002 // admin edits group metadata
 	KindCreateGroup  = 9007 // create a group (actor becomes owner+admin)
 	KindDeleteGroup  = 9008 // owner deletes the group entirely
-	KindJoinRequest  = 9021 // a user asks to join
-	KindLeaveRequest = 9022 // a user leaves
+	KindJoinRequest     = 9021 // a user asks to join
+	KindLeaveRequest    = 9022 // a user leaves
+	KindSetInteractions = 9009 // admin opens/closes comments+reactions on a specific post
 
-	KindMetadata = 39000 // relay-generated: group metadata
-	KindAdmins   = 39001 // relay-generated: admin list
-	KindMembers  = 39002 // relay-generated: member list
-	KindRoles    = 39003 // relay-generated: role definitions
-	KindPending  = 39004 // relay-generated: pending join requests (closed groups)
+	KindMetadata  = 39000 // relay-generated: group metadata
+	KindAdmins    = 39001 // relay-generated: admin list
+	KindMembers   = 39002 // relay-generated: member list
+	KindRoles     = 39003 // relay-generated: role definitions
+	KindPending   = 39004 // relay-generated: pending join requests (closed groups)
+	KindPostState = 39005 // relay-generated: per-post interaction state (comments/reactions)
 
 	KindChat        = 9  // group chat message
 	KindThread      = 11 // group thread root
 	KindThreadReply = 12 // group thread reply
+	KindReaction    = 7  // reaction (group-scoped when carrying an h tag)
 )
 
 // RoleOwner is a transient role label on a 9000 event: when the current owner adds a target
@@ -58,21 +61,35 @@ type Group struct {
 	Closed bool `json:"closed"`
 	// Private: only members may read the group's events (vs public = anyone may read).
 	Private bool `json:"private"`
-	Owner   string `json:"owner"`
+	// Gradient encodes the group's gradient identity (opaque to the relay).
+	Gradient string `json:"gradient,omitempty"`
+	// Broadcast: only admins may publish top-level posts; everyone else is read-only audience.
+	Broadcast bool   `json:"broadcast,omitempty"`
+	Owner     string `json:"owner"`
 	// admins/members are sets keyed by hex pubkey. The owner is always in both.
 	Admins  map[string]bool `json:"admins"`
 	Members map[string]bool `json:"members"`
 	// Pending join requests on a closed group (hex pubkey set), awaiting an admin.
 	Pending map[string]bool `json:"pending,omitempty"`
+	// Interactions holds per-post comment/reaction gates, keyed by postId. Absent = both closed.
+	Interactions map[string]PostInteraction `json:"interactions,omitempty"`
+}
+
+// PostInteraction is the per-post gate: whether comments and reactions are open. The zero value
+// (both false) is the default for any post — audience interaction is closed until an admin opens it.
+type PostInteraction struct {
+	Comments  bool `json:"comments"`
+	Reactions bool `json:"reactions"`
 }
 
 func newGroup(id, owner string) *Group {
 	return &Group{
-		ID:      id,
-		Owner:   owner,
-		Admins:  map[string]bool{owner: true},
-		Members: map[string]bool{owner: true},
-		Pending: map[string]bool{},
+		ID:           id,
+		Owner:        owner,
+		Admins:       map[string]bool{owner: true},
+		Members:      map[string]bool{owner: true},
+		Pending:      map[string]bool{},
+		Interactions: map[string]PostInteraction{},
 	}
 }
 
@@ -155,6 +172,26 @@ func (s *Store) IsPrivate(groupID string) bool {
 	return ok && g.Private
 }
 
+// IsBroadcast reports whether the group is a broadcast channel (admins-only top-level posts).
+func (s *Store) IsBroadcast(groupID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	g, ok := s.groups[groupID]
+	return ok && g.Broadcast
+}
+
+// InteractionState returns the per-post comment/reaction gate. The zero value (both closed) is
+// the default for any post that an admin has not explicitly opened.
+func (s *Store) InteractionState(groupID, postID string) PostInteraction {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	g, ok := s.groups[groupID]
+	if !ok {
+		return PostInteraction{}
+	}
+	return g.Interactions[postID]
+}
+
 // snapshot returns a deep copy of a group for safe read-only use outside the lock.
 func (s *Store) snapshot(groupID string) (*Group, bool) {
 	s.mu.RLock()
@@ -167,7 +204,16 @@ func (s *Store) snapshot(groupID string) (*Group, bool) {
 	cp.Admins = cloneSet(g.Admins)
 	cp.Members = cloneSet(g.Members)
 	cp.Pending = cloneSet(g.Pending)
+	cp.Interactions = cloneInteractions(g.Interactions)
 	return &cp, true
+}
+
+func cloneInteractions(m map[string]PostInteraction) map[string]PostInteraction {
+	out := make(map[string]PostInteraction, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }
 
 func cloneSet(m map[string]bool) map[string]bool {
@@ -186,7 +232,7 @@ func cloneSet(m map[string]bool) map[string]bool {
 // single entry point Phase D plugs into RejectEvent.
 func (s *Store) Apply(event *nostr.Event) (reject bool, msg string) {
 	switch event.Kind {
-	case KindCreateGroup, KindDeleteGroup, KindAddUser, KindRemoveUser, KindEditMetadata, KindJoinRequest, KindLeaveRequest:
+	case KindCreateGroup, KindDeleteGroup, KindAddUser, KindRemoveUser, KindEditMetadata, KindJoinRequest, KindLeaveRequest, KindSetInteractions:
 		// handled below
 	default:
 		return false, ""
@@ -299,6 +345,25 @@ func (s *Store) Apply(event *nostr.Event) (reject bool, msg string) {
 		delete(g.Members, event.PubKey)
 		delete(g.Admins, event.PubKey)
 		delete(g.Pending, event.PubKey)
+
+	case KindSetInteractions:
+		if g == nil {
+			return true, "blocked: group does not exist"
+		}
+		if !g.Admins[event.PubKey] {
+			return true, "blocked: only admins can set post interactions"
+		}
+		postID := eTag(event)
+		if postID == "" {
+			return true, "blocked: set-interactions event missing e tag"
+		}
+		if g.Interactions == nil {
+			g.Interactions = map[string]PostInteraction{}
+		}
+		g.Interactions[postID] = PostInteraction{
+			Comments:  tagValue(event, "comments") == "1",
+			Reactions: tagValue(event, "reactions") == "1",
+		}
 	}
 
 	if err := s.save(); err != nil {
@@ -326,6 +391,12 @@ func applyMetadataTags(g *Group, event *nostr.Event) {
 			if len(tag) >= 2 {
 				g.Picture = tag[1]
 			}
+		case "gradient":
+			if len(tag) >= 2 {
+				g.Gradient = tag[1]
+			}
+		case "broadcast":
+			g.Broadcast = true
 		case "open":
 			g.Closed = false
 		case "closed":
@@ -368,10 +439,14 @@ func (s *Store) StateEvents(groupID string, createdAt nostr.Timestamp) []nostr.E
 			{"name", g.Name},
 			{"about", g.About},
 			{"picture", g.Picture},
+			{"gradient", g.Gradient},
 			{"owner", g.Owner},
 			{access},
 			{visibility},
 		},
+	}
+	if g.Broadcast {
+		metadata.Tags = append(metadata.Tags, nostr.Tag{"broadcast"})
 	}
 
 	admins := nostr.Event{Kind: KindAdmins, CreatedAt: createdAt, Tags: nostr.Tags{{"d", g.ID}}}
@@ -400,7 +475,43 @@ func (s *Store) StateEvents(groupID string, createdAt nostr.Timestamp) []nostr.E
 		pending.Tags = append(pending.Tags, nostr.Tag{"p", pk})
 	}
 
-	return []nostr.Event{metadata, admins, members, roles, pending}
+	out := []nostr.Event{metadata, admins, members, roles, pending}
+
+	// Per-post interaction state (39005), one addressable event per post with a gate set. The `d`
+	// tag is "<groupID>:<postId>" so each post replaces independently; `h` scopes it to the group
+	// and `e` names the post. comments/reactions are "1" (open) or "0" (closed).
+	for _, postID := range sortedInteractionKeys(g.Interactions) {
+		st := g.Interactions[postID]
+		out = append(out, nostr.Event{
+			Kind:      KindPostState,
+			CreatedAt: createdAt,
+			Tags: nostr.Tags{
+				{"d", g.ID + ":" + postID},
+				{"h", g.ID},
+				{"e", postID},
+				{"comments", boolFlag(st.Comments)},
+				{"reactions", boolFlag(st.Reactions)},
+			},
+		})
+	}
+
+	return out
+}
+
+func boolFlag(b bool) string {
+	if b {
+		return "1"
+	}
+	return "0"
+}
+
+func sortedInteractionKeys(m map[string]PostInteraction) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func sortedKeys(m map[string]bool) []string {
@@ -423,7 +534,7 @@ func GroupID(event *nostr.Event) string {
 // IsManagementKind reports whether a kind is a NIP-29 management event this relay applies.
 func IsManagementKind(kind int) bool {
 	switch kind {
-	case KindCreateGroup, KindDeleteGroup, KindAddUser, KindRemoveUser, KindEditMetadata, KindJoinRequest, KindLeaveRequest:
+	case KindCreateGroup, KindDeleteGroup, KindAddUser, KindRemoveUser, KindEditMetadata, KindJoinRequest, KindLeaveRequest, KindSetInteractions:
 		return true
 	}
 	return false
@@ -437,13 +548,48 @@ func IsChatKind(kind int) bool {
 // IsStateKind reports whether a kind is a relay-generated group state event (39000-39003).
 func IsStateKind(kind int) bool {
 	return kind == KindMetadata || kind == KindAdmins || kind == KindMembers ||
-		kind == KindRoles || kind == KindPending
+		kind == KindRoles || kind == KindPending || kind == KindPostState
 }
 
 // hTag returns the group id from the event's `h` tag, or "".
 func hTag(event *nostr.Event) string {
 	for _, tag := range event.Tags {
 		if len(tag) >= 2 && tag[0] == "h" {
+			return tag[1]
+		}
+	}
+	return ""
+}
+
+// eTag returns the first `e` tag value (a referenced event/post id), or "".
+func eTag(event *nostr.Event) string {
+	for _, tag := range event.Tags {
+		if len(tag) >= 2 && tag[0] == "e" {
+			return tag[1]
+		}
+	}
+	return ""
+}
+
+// ETag returns the first `e` tag value (exported for the enforcement layer in package policy).
+func ETag(event *nostr.Event) string {
+	return eTag(event)
+}
+
+// HasTag reports whether the event carries a tag with the given name (exported for policy).
+func HasTag(event *nostr.Event, name string) bool {
+	for _, tag := range event.Tags {
+		if len(tag) >= 1 && tag[0] == name {
+			return true
+		}
+	}
+	return false
+}
+
+// tagValue returns the value of the first tag with the given name, or "".
+func tagValue(event *nostr.Event, name string) string {
+	for _, tag := range event.Tags {
+		if len(tag) >= 2 && tag[0] == name {
 			return tag[1]
 		}
 	}

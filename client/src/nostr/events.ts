@@ -46,7 +46,12 @@ export const Kind = {
    * See moderation/organizerConfig.ts.
    */
   AppData: 30078,
+  /** Set per-post interaction preferences (kind 9009). */
+  SetInteractions: 9009,
 } as const;
+
+/** Relay-emitted per-post interaction state (kind 39005). Not in the Kind enum as it is relay-generated and addressable. */
+export const PostState = 39005;
 
 export type KindValue = (typeof Kind)[keyof typeof Kind];
 
@@ -87,4 +92,4 @@ export function isSubscribedKind(kind: number): boolean {
  * on an explicitly-opened, group-scoped subscription, so they are an ingest allow-list separate
  * from SUBSCRIBED_KINDS.
  */
-export const GROUP_KINDS: number[] = [9, 11, 12, 39000, 39001, 39002, 39003, 39004];
+export const GROUP_KINDS: number[] = [9, 11, 12, 39000, 39001, 39002, 39003, 39004, Kind.Reaction, Kind.SetInteractions, PostState];

@@ -107,6 +107,86 @@ func TestNonGroupEventPassesThrough(t *testing.T) {
 	}
 }
 
+func TestBroadcastGatesTopLevelPostsToAdmins(t *testing.T) {
+	g, _ := newGuard()
+	reject(g, &nostr.Event{Kind: groups.KindCreateGroup, PubKey: gOwner, Tags: nostr.Tags{tag("h", "g1"), tag("broadcast"), tag("open")}})
+	// gMember joins the open broadcast channel as audience.
+	reject(g, &nostr.Event{Kind: groups.KindJoinRequest, PubKey: gMember, Tags: nostr.Tags{tag("h", "g1")}})
+
+	// Admin (owner) can post.
+	if r, msg := reject(g, &nostr.Event{Kind: groups.KindChat, PubKey: gOwner, Tags: nostr.Tags{tag("h", "g1")}}); r {
+		t.Fatalf("admin kind-9 should be accepted in broadcast: %s", msg)
+	}
+	// Audience cannot post a top-level message.
+	if r, msg := reject(g, &nostr.Event{Kind: groups.KindChat, PubKey: gMember, Tags: nostr.Tags{tag("h", "g1")}}); !r {
+		t.Fatal("audience kind-9 must be rejected in broadcast")
+	} else if msg == "" {
+		t.Fatal("expected a reject message")
+	}
+
+	// Promote gMember to admin → now they can post.
+	reject(g, &nostr.Event{Kind: groups.KindAddUser, PubKey: gOwner, Tags: nostr.Tags{tag("h", "g1"), tag("p", gMember, groups.RoleAdmin)}})
+	if r, msg := reject(g, &nostr.Event{Kind: groups.KindChat, PubKey: gMember, Tags: nostr.Tags{tag("h", "g1")}}); r {
+		t.Fatalf("promoted admin kind-9 should be accepted: %s", msg)
+	}
+}
+
+func TestNonBroadcastGroupUnaffectedByGate(t *testing.T) {
+	g, _ := newGuard()
+	reject(g, &nostr.Event{Kind: groups.KindCreateGroup, PubKey: gOwner, Tags: nostr.Tags{tag("h", "g1"), tag("open")}})
+	reject(g, &nostr.Event{Kind: groups.KindJoinRequest, PubKey: gMember, Tags: nostr.Tags{tag("h", "g1")}})
+	// A plain member may post freely in a normal group.
+	if r, msg := reject(g, &nostr.Event{Kind: groups.KindChat, PubKey: gMember, Tags: nostr.Tags{tag("h", "g1")}}); r {
+		t.Fatalf("member post in normal group should be accepted: %s", msg)
+	}
+}
+
+func TestBroadcastPerPostCommentAndReactionGating(t *testing.T) {
+	g, _ := newGuard()
+	reject(g, &nostr.Event{Kind: groups.KindCreateGroup, PubKey: gOwner, Tags: nostr.Tags{tag("h", "g1"), tag("broadcast"), tag("open")}})
+	reject(g, &nostr.Event{Kind: groups.KindJoinRequest, PubKey: gMember, Tags: nostr.Tags{tag("h", "g1")}})
+
+	// Audience comment on a closed post → rejected.
+	if r, msg := reject(g, &nostr.Event{Kind: groups.KindThreadReply, PubKey: gMember, Tags: nostr.Tags{tag("h", "g1"), tag("e", "postA")}}); !r {
+		t.Fatal("audience comment on a closed post must be rejected")
+	} else if msg == "" {
+		t.Fatal("expected reject message")
+	}
+	// Audience reaction on a closed post → rejected.
+	if r, _ := reject(g, &nostr.Event{Kind: groups.KindReaction, PubKey: gMember, Tags: nostr.Tags{tag("h", "g1"), tag("e", "postA")}}); !r {
+		t.Fatal("audience reaction on a closed post must be rejected")
+	}
+
+	// Admin opens comments on postA (only).
+	reject(g, &nostr.Event{Kind: groups.KindSetInteractions, PubKey: gOwner, Tags: nostr.Tags{tag("h", "g1"), tag("e", "postA"), tag("comments", "1"), tag("reactions", "0")}})
+
+	// Now an audience comment on postA is accepted.
+	if r, msg := reject(g, &nostr.Event{Kind: groups.KindThreadReply, PubKey: gMember, Tags: nostr.Tags{tag("h", "g1"), tag("e", "postA")}}); r {
+		t.Fatalf("audience comment on an opened post should be accepted: %s", msg)
+	}
+	// But a reaction on postA is still closed.
+	if r, _ := reject(g, &nostr.Event{Kind: groups.KindReaction, PubKey: gMember, Tags: nostr.Tags{tag("h", "g1"), tag("e", "postA")}}); !r {
+		t.Fatal("reaction should still be closed on postA")
+	}
+	// And a comment on a different (closed) post is rejected.
+	if r, _ := reject(g, &nostr.Event{Kind: groups.KindThreadReply, PubKey: gMember, Tags: nostr.Tags{tag("h", "g1"), tag("e", "postB")}}); !r {
+		t.Fatal("comment on a different closed post must be rejected")
+	}
+
+	// Admin may always comment/react regardless of gate.
+	if r, _ := reject(g, &nostr.Event{Kind: groups.KindReaction, PubKey: gOwner, Tags: nostr.Tags{tag("h", "g1"), tag("e", "postB")}}); r {
+		t.Fatal("admin reaction must always be allowed")
+	}
+}
+
+func TestFeedReactionWithoutHTagPassesThrough(t *testing.T) {
+	g, _ := newGuard()
+	// A kind-7 with no h tag is a feed reaction; the group guard must not touch it.
+	if r, _ := reject(g, &nostr.Event{Kind: groups.KindReaction, PubKey: gRando, Tags: nostr.Tags{tag("e", "somefeedpost")}}); r {
+		t.Fatal("feed reaction (no h tag) must pass through the group guard")
+	}
+}
+
 func TestRequireScopedGroupQuery(t *testing.T) {
 	// Unscoped query touching group chat is rejected.
 	if r, _ := RequireScopedGroupQuery(context.Background(), nostr.Filter{Kinds: []int{groups.KindChat}}); !r {

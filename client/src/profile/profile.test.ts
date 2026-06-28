@@ -2,21 +2,31 @@ import {getPublicKey, generateSecretKey, type Event} from 'nostr-tools/pure';
 import {nip19} from 'nostr-tools';
 import {buildProfile} from './profile';
 import {InMemoryEventStore} from '../nostr/store';
-
-const owner = getPublicKey(generateSecretKey());
+import {createChannel} from '../channels/channels';
+import {KeyStore, InMemorySecureStorage} from '../keys/keystore';
 
 function ev(kind: number, pubkey: string, content: string, id: string): Event {
   return {id, pubkey, created_at: 1, kind, tags: [], content, sig: 's'};
 }
 
 describe('buildProfile', () => {
-  it('aggregates metadata and owned channels', () => {
+  it('aggregates metadata and owned channels', async () => {
+    const sk = generateSecretKey();
+    const owner = getPublicKey(sk);
+    const keyStore = new KeyStore(new InMemorySecureStorage());
+    await keyStore.enroll(sk);
+
     const store = new InMemoryEventStore();
     store.save(ev(0, owner, JSON.stringify({name: 'Ada', about: 'hi'}), 'meta1'));
-    store.save(ev(40, owner, JSON.stringify({name: 'Ada News'}), 'chan1'));
-    store.save(ev(40, owner, JSON.stringify({name: 'Ada Notes'}), 'chan2'));
+
+    // Use the real NIP-53 (kind 30311) channel builder so parseChannel recognises the events.
+    store.save(await createChannel(keyStore, {name: 'Ada News'}));
+    store.save(await createChannel(keyStore, {name: 'Ada Notes'}));
     // Someone else's channel must not appear on Ada's profile.
-    store.save(ev(40, getPublicKey(generateSecretKey()), JSON.stringify({name: 'Other'}), 'chanX'));
+    const otherSk = generateSecretKey();
+    const otherStore = new KeyStore(new InMemorySecureStorage());
+    await otherStore.enroll(otherSk);
+    store.save(await createChannel(otherStore, {name: 'Other'}));
 
     const profile = buildProfile(store, owner);
     expect(profile.npub).toBe(nip19.npubEncode(owner));
@@ -25,6 +35,7 @@ describe('buildProfile', () => {
   });
 
   it('handles a profile with no metadata or channels', () => {
+    const owner = getPublicKey(generateSecretKey());
     const profile = buildProfile(new InMemoryEventStore(), owner);
     expect(profile.name).toBeUndefined();
     expect(profile.channels).toEqual([]);

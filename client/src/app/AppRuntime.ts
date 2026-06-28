@@ -38,17 +38,25 @@ import {
 } from '../profile/displayName';
 import {GradientStore} from '../profile/gradientIdentity';
 import type {GradientSpec} from '../media/gradient';
-import {castVote, buildRetraction, myVote as myVoteFor, reactionTarget, type VoteDirection} from '../feed/voting';
+import {castVote, buildRetraction, buildGroupReaction, myVote as myVoteFor, reactionTarget, type VoteDirection} from '../feed/voting';
 import {type EventRef} from '../feed/comments';
 import {
   createChannel as signChannelCreate,
   broadcastToChannel as signChannelMessage,
+  buildChannelEdit,
   channelMessages,
   messageChannelId,
   parseChannel,
   type Channel,
   type ChannelMetadata,
 } from '../channels/channels';
+import {
+  buildChannelInteractionControl,
+  buildGroupInteractionControl,
+  channelPostInteractions,
+  groupPostInteractions,
+  type PostInteractions,
+} from '../channels/interactions';
 import {
   buildGroupCreate,
   buildGroupChat,
@@ -844,6 +852,50 @@ export class AppRuntime {
     await this.publishOptimistic(event);
   }
 
+  /** Owner: edit a channel's metadata/gradient by re-publishing the same `d` (latest-wins). */
+  async editChannel(channelId: string, meta: ChannelMetadata): Promise<void> {
+    if (!this.identity) return;
+    const parts = channelId.split(':');
+    // coord = 30311:<owner>:<d> — owner-only guard.
+    if (parts[1] !== this.myPubkey) return;
+    const d = parts.slice(2).join(':');
+    if (!d) return;
+    const event = await this.identity.sign(buildChannelEdit(d, meta));
+    await this.publishOptimistic(event);
+  }
+
+  /** Owner: open/close comments & reactions on a channel message (NIP-53, client-honored). */
+  async setChannelInteractions(messageId: string, perm: PostInteractions): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildChannelInteractionControl(messageId, perm));
+    await this.publishOptimistic(event);
+  }
+
+  /** React (kind-7) to a channel message. */
+  async reactToChannelMessage(
+    messageId: string,
+    messagePubkey: string,
+    content = '+',
+  ): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign({
+      kind: Kind.Reaction,
+      created_at: Math.floor(Date.now() / 1000),
+      tags: [
+        ['e', messageId],
+        ['p', messagePubkey],
+      ],
+      content,
+    });
+    await this.publishOptimistic(event);
+  }
+
+  /** The interaction state an owner has set for a channel message (default closed). */
+  getChannelMessageInteractions(channelId: string, messageId: string): PostInteractions {
+    const owner = channelId.split(':')[1] ?? '';
+    return channelPostInteractions(this.deps.store, owner, messageId);
+  }
+
   // ── NIP-29 managed groups ─────────────────────────────────────────────────────────────────
 
   /**
@@ -896,6 +948,38 @@ export class AppRuntime {
     if (!this.identity) return;
     const event = await this.identity.sign(buildGroupEditMetadata(groupId, meta));
     await this.publishOptimistic(event);
+  }
+
+  /** Admin action: open/close comments & reactions on a group post (kind-9009, relay-enforced). */
+  async setGroupInteractions(
+    groupId: string,
+    messageId: string,
+    perm: PostInteractions,
+  ): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(
+      buildGroupInteractionControl(groupId, messageId, perm),
+    );
+    await this.publishOptimistic(event);
+  }
+
+  /** React (group-scoped kind-7 with `['h',groupId]`) to a group message. */
+  async reactToGroupMessage(
+    groupId: string,
+    messageId: string,
+    messagePubkey: string,
+    content = '+',
+  ): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(
+      buildGroupReaction(groupId, messageId, messagePubkey, content),
+    );
+    await this.publishOptimistic(event);
+  }
+
+  /** The authoritative interaction state for a group post (default closed). */
+  getGroupPostInteractions(groupId: string, messageId: string): PostInteractions {
+    return groupPostInteractions(this.deps.store, messageId);
   }
 
   /** Admin action: approve a pending join request (adds the user as a plain member). */

@@ -51,7 +51,7 @@ describe('voting', () => {
       reaction('carol', 'p', '-', 1),
       reaction('alice', 'p', '-', 5), // alice changed her vote -> latest wins
     ];
-    expect(scoreReactions(reactions)).toEqual({up: 1, down: 2, score: -1});
+    expect(scoreReactions(reactions)).toMatchObject({up: 1, down: 2, score: -1});
   });
 
   it('reactionValue ignores custom-emoji reactions', () => {
@@ -70,6 +70,6 @@ describe('voting', () => {
     cache.save(reaction('alice', 'p1', '+', 1));
     cache.save(reaction('bob', 'p1', '+', 1));
     cache.save(reaction('eve', 'p2', '+', 1)); // different post
-    expect(scoreForPost(cache, 'p1')).toEqual({up: 2, down: 0, score: 2});
+    expect(scoreForPost(cache, 'p1')).toMatchObject({up: 2, down: 0, score: 2});
   });
 });

@@ -18,7 +18,16 @@ it('renders a profile with its channels', () => {
   act(() => {
     tree = renderer.create(<ProfileScreen profile={profile} onOpenChannel={() => undefined} />);
   });
-  const text = JSON.stringify(tree!.toJSON());
+  const text = JSON.stringify(
+    tree!.toJSON(),
+    (seen => (_k: string, v: unknown) => {
+      if (v && typeof v === 'object') {
+        if (seen.has(v)) return undefined;
+        seen.add(v);
+      }
+      return v;
+    })(new WeakSet<object>()),
+  );
   expect(text).toContain('Ada');
   expect(text).toContain('Ada News');
 });

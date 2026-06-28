@@ -33,6 +33,7 @@ import {LinkChip} from '../../ui/LinkChip';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {decodeNameHeader} from '../../profile/displayName';
 import type {GradientSpec} from '../../media/gradient';
+import type {PostInteractions} from '../interactions';
 import {nip19} from 'nostr-tools';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 
@@ -70,6 +71,12 @@ export interface ChannelViewProps {
   getAuthorName?: (pubkey: string) => string | undefined;
   /** Resolve a message author's identity gradient (else derived from their npub). */
   getAuthorGradient?: (pubkey: string) => import('../../media/gradient').GradientSpec | undefined;
+  /** Current per-message interaction state (comments/reactions open?). Defaults to both closed. */
+  getMessageInteractions?: (messageId: string) => PostInteractions;
+  /** Owner action: open/close comments & reactions on a specific broadcast message. */
+  onSetMessageInteractions?: (messageId: string, perm: PostInteractions) => void;
+  /** Audience action: react to a message (when reactions are open). */
+  onReactToMessage?: (messageId: string, messagePubkey: string) => void;
 }
 
 function relativeTime(ts: number): string {
@@ -233,6 +240,14 @@ interface MessageItemProps {
   authorGradient?: GradientSpec;
   getCommentAuthorName?: (pubkey: string) => string | undefined;
   getCommentAuthorGradient?: (pubkey: string) => GradientSpec | undefined;
+  /** Whether the viewer owns this channel (may toggle interactions & always compose). */
+  isOwner?: boolean;
+  /** Per-message interaction state. Both closed by default. */
+  interactions: PostInteractions;
+  /** Owner toggle of comments/reactions for this message. */
+  onSetInteractions?: (perm: PostInteractions) => void;
+  /** Audience reaction to this message. */
+  onReact?: () => void;
 }
 
 const MessageItem = React.memo(function MessageItem({
@@ -250,6 +265,10 @@ const MessageItem = React.memo(function MessageItem({
   authorGradient,
   getCommentAuthorName,
   getCommentAuthorGradient,
+  isOwner,
+  interactions,
+  onSetInteractions,
+  onReact,
 }: MessageItemProps): React.JSX.Element {
   const [expanded, setExpanded] = useState(false);
   const [commentDraft, setCommentDraft] = useState('');
@@ -283,6 +302,29 @@ const MessageItem = React.memo(function MessageItem({
       <View style={s.metaRow}>
         <Text style={s.timestamp}>{relativeTime(event.created_at)}</Text>
         <View style={s.metaRight}>
+          {(interactions.reactions || isOwner) && onReact && (
+            <Pressable onPress={onReact} hitSlop={8} accessibilityLabel="react">
+              <Text style={s.reactBtn}>♥</Text>
+            </Pressable>
+          )}
+          {isOwner && onSetInteractions && (
+            <>
+              <Pressable
+                hitSlop={8}
+                onPress={() => onSetInteractions({...interactions, comments: !interactions.comments})}>
+                <Text style={[s.interToggle, interactions.comments && s.interToggleOn]}>
+                  {interactions.comments ? 'Comments On' : 'Comments Off'}
+                </Text>
+              </Pressable>
+              <Pressable
+                hitSlop={8}
+                onPress={() => onSetInteractions({...interactions, reactions: !interactions.reactions})}>
+                <Text style={[s.interToggle, interactions.reactions && s.interToggleOn]}>
+                  {interactions.reactions ? 'Reactions On' : 'Reactions Off'}
+                </Text>
+              </Pressable>
+            </>
+          )}
           {onGetChannelThread && (
             <Pressable onPress={() => setExpanded(e => !e)} hitSlop={8}>
               <Text style={s.commentToggle}>
@@ -318,7 +360,7 @@ const MessageItem = React.memo(function MessageItem({
           ) : (
             <Text style={s.noComments}>No replies yet.</Text>
           )}
-          {onPostChannelComment && (
+          {onPostChannelComment && (interactions.comments || isOwner) && (
             <View style={s.commentComposer}>
               <TextInput
                 style={s.commentInput}
@@ -357,6 +399,9 @@ const MessageItem = React.memo(function MessageItem({
     prev.commentCount === next.commentCount &&
     prev.canModerate === next.canModerate &&
     prev.authorName === next.authorName &&
+    prev.isOwner === next.isOwner &&
+    prev.interactions.comments === next.interactions.comments &&
+    prev.interactions.reactions === next.interactions.reactions &&
     gradSame
   );
 });
@@ -380,6 +425,9 @@ export function ChannelView({
   onModerate,
   getAuthorName,
   getAuthorGradient,
+  getMessageInteractions,
+  onSetMessageInteractions,
+  onReactToMessage,
 }: ChannelViewProps): React.JSX.Element {
   const [draft, setDraft] = useState('');
   const [selection, setSelection] = useState({start: 0, end: 0});
@@ -449,7 +497,7 @@ export function ChannelView({
     <View style={s.root}>
       <View style={s.headerRow}>
         <Pressable style={s.headerBody} onPress={onOpenDetail} hitSlop={6}>
-          <GradientAvatar seed={channel.id} size={48} radius={radius.lg} />
+          <GradientAvatar gradient={channel.gradient} seed={channel.id} size={48} radius={radius.lg} />
           <View style={s.headerText}>
             <Text style={s.name} numberOfLines={1}>{channel.name}</Text>
             <Text style={s.headerHint}>Channel · tap for details ›</Text>
@@ -506,6 +554,12 @@ export function ChannelView({
                 authorGradient={getAuthorGradient?.(item.pubkey)}
                 getCommentAuthorName={getAuthorName}
                 getCommentAuthorGradient={getAuthorGradient}
+                isOwner={isOwner}
+                interactions={getMessageInteractions?.(item.id) ?? {comments: false, reactions: false}}
+                onSetInteractions={
+                  onSetMessageInteractions ? perm => onSetMessageInteractions(item.id, perm) : undefined
+                }
+                onReact={onReactToMessage ? () => onReactToMessage(item.id, item.pubkey) : undefined}
               />
             )}
           />
@@ -579,6 +633,9 @@ const s = StyleSheet.create({
   metaRight: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
   timestamp: {fontSize: typeScale.micro, color: colors.textMuted},
   commentToggle: {fontSize: typeScale.caption, color: colors.accent},
+  reactBtn: {fontSize: typeScale.caption, color: colors.accent},
+  interToggle: {fontSize: typeScale.micro, color: colors.textMuted, fontWeight: weight.semibold},
+  interToggleOn: {color: colors.accent},
   commentSection: {
     marginTop: space.sm,
     paddingTop: space.sm,

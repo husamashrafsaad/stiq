@@ -45,7 +45,7 @@ func (gg *GroupGuard) RejectEvent(_ context.Context, event *nostr.Event) (reject
 	switch {
 	case groups.IsStateKind(event.Kind):
 		// Group state is relay-managed; clients may never publish it.
-		return true, "blocked: group state (39000-39003) is relay-managed"
+		return true, "blocked: group state (39000-39005) is relay-managed"
 
 	case groups.IsManagementKind(event.Kind):
 		reject, msg = gg.store.Apply(event)
@@ -54,22 +54,64 @@ func (gg *GroupGuard) RejectEvent(_ context.Context, event *nostr.Event) (reject
 		}
 		return reject, msg
 
+	case event.Kind == groups.KindReaction && groups.GroupID(event) != "":
+		// A kind-7 reaction carrying an `h` tag is a group reaction; one without `h` is a feed
+		// reaction and falls through untouched (handled by the default branch below).
+		return gg.guardGroupEvent(event)
+
 	case groups.IsChatKind(event.Kind):
-		groupID := groups.GroupID(event)
-		if groupID == "" {
-			return true, "blocked: group chat event missing h tag"
-		}
-		if !gg.store.Exists(groupID) {
-			return true, "blocked: unknown group"
-		}
-		if !gg.store.IsMember(groupID, event.PubKey) {
-			return true, "blocked: not a member of this group"
-		}
-		return false, ""
+		return gg.guardGroupEvent(event)
 
 	default:
 		return false, ""
 	}
+}
+
+// guardGroupEvent enforces membership, broadcast admin-only posting (B2), and per-post
+// interaction gating (C3) for group chat/thread/reply/reaction events.
+func (gg *GroupGuard) guardGroupEvent(event *nostr.Event) (reject bool, msg string) {
+	groupID := groups.GroupID(event)
+	if groupID == "" {
+		return true, "blocked: group chat event missing h tag"
+	}
+	if !gg.store.Exists(groupID) {
+		return true, "blocked: unknown group"
+	}
+	if !gg.store.IsMember(groupID, event.PubKey) {
+		return true, "blocked: not a member of this group"
+	}
+
+	isAdmin := gg.store.IsAdmin(groupID, event.PubKey)
+	if !gg.store.IsBroadcast(groupID) {
+		// Normal group: members may post/reply/react freely.
+		return false, ""
+	}
+
+	// Broadcast channel rules. Admins are always allowed.
+	if isAdmin {
+		return false, ""
+	}
+
+	switch event.Kind {
+	case groups.KindChat, groups.KindThread:
+		// Top-level posts are admins-only in a broadcast channel.
+		return true, "blocked: broadcast channel — only admins may post"
+	case groups.KindThreadReply:
+		// Audience comments allowed only if the parent post has comments opened.
+		parent := groups.ETag(event)
+		if parent == "" || !gg.store.InteractionState(groupID, parent).Comments {
+			return true, "blocked: comments are closed on this post"
+		}
+		return false, ""
+	case groups.KindReaction:
+		// Audience reactions allowed only if the target post has reactions opened.
+		target := groups.ETag(event)
+		if target == "" || !gg.store.InteractionState(groupID, target).Reactions {
+			return true, "blocked: reactions are closed on this post"
+		}
+		return false, ""
+	}
+	return false, ""
 }
 
 // emitState signs and stores the group's current 39000-39003 state (best-effort).
@@ -91,7 +133,7 @@ func (gg *GroupGuard) emitState(groupID string) {
 var groupQueryKinds = map[int]struct{}{
 	groups.KindChat: {}, groups.KindThread: {}, groups.KindThreadReply: {},
 	groups.KindMetadata: {}, groups.KindAdmins: {}, groups.KindMembers: {},
-	groups.KindRoles: {}, groups.KindPending: {},
+	groups.KindRoles: {}, groups.KindPending: {}, groups.KindPostState: {},
 }
 
 // RequireScopedGroupQuery is a khatru RejectFilter hook: a query touching group kinds must name

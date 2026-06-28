@@ -358,6 +358,89 @@ func TestDenyClearsPendingAndPendingStateEmitted(t *testing.T) {
 	}
 }
 
+func tagVal(tags nostr.Tags, name string) string {
+	for _, tag := range tags {
+		if len(tag) >= 2 && tag[0] == name {
+			return tag[1]
+		}
+	}
+	return ""
+}
+
+func TestGradientRoundTripsAndAppearsInMetadata(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, ev(KindCreateGroup, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"gradient", "grad-abc"}))
+
+	meta := stateByKind(s.StateEvents("g1", 1), KindMetadata)
+	if got := tagVal(meta.Tags, "gradient"); got != "grad-abc" {
+		t.Fatalf("metadata gradient = %q, want grad-abc", got)
+	}
+
+	// Edit changes it.
+	mustApply(t, s, ev(KindEditMetadata, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"gradient", "grad-xyz"}))
+	meta = stateByKind(s.StateEvents("g1", 2), KindMetadata)
+	if got := tagVal(meta.Tags, "gradient"); got != "grad-xyz" {
+		t.Fatalf("metadata gradient = %q, want grad-xyz", got)
+	}
+}
+
+func TestBroadcastFlagRoundTrips(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, ev(KindCreateGroup, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"broadcast"}))
+
+	if !s.IsBroadcast("g1") {
+		t.Fatal("group should be a broadcast channel")
+	}
+	meta := stateByKind(s.StateEvents("g1", 1), KindMetadata)
+	if !hasTag(meta.Tags, "broadcast") {
+		t.Fatal("metadata should carry a broadcast flag")
+	}
+
+	// A normal group is not broadcast and emits no flag.
+	mustApply(t, s, ev(KindCreateGroup, owner, nostr.Tag{"h", "g2"}))
+	if s.IsBroadcast("g2") {
+		t.Fatal("g2 should not be broadcast")
+	}
+	if hasTag(stateByKind(s.StateEvents("g2", 1), KindMetadata).Tags, "broadcast") {
+		t.Fatal("non-broadcast metadata should not carry a broadcast flag")
+	}
+}
+
+func TestSetInteractionsAdminOnly(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, ev(KindCreateGroup, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"broadcast"}))
+	mustApply(t, s, ev(KindAddUser, owner, nostr.Tag{"h", "g1"}, nostr.Tag{"p", member3}))
+
+	// Default: both closed.
+	if st := s.InteractionState("g1", "post1"); st.Comments || st.Reactions {
+		t.Fatal("default interaction state should be both closed")
+	}
+
+	// A non-admin member cannot set interactions.
+	mustReject(t, s, ev(KindSetInteractions, member3,
+		nostr.Tag{"h", "g1"}, nostr.Tag{"e", "post1"}, nostr.Tag{"comments", "1"}), "only admins")
+
+	// Admin opens comments only.
+	mustApply(t, s, ev(KindSetInteractions, owner,
+		nostr.Tag{"h", "g1"}, nostr.Tag{"e", "post1"}, nostr.Tag{"comments", "1"}, nostr.Tag{"reactions", "0"}))
+	st := s.InteractionState("g1", "post1")
+	if !st.Comments || st.Reactions {
+		t.Fatalf("expected comments open, reactions closed; got %+v", st)
+	}
+
+	// 39005 state event reflects it.
+	ps := stateByKind(s.StateEvents("g1", 1), KindPostState)
+	if ps.Kind != KindPostState {
+		t.Fatal("expected a 39005 post-state event")
+	}
+	if tagVal(ps.Tags, "d") != "g1:post1" {
+		t.Fatalf("39005 d tag = %q, want g1:post1", tagVal(ps.Tags, "d"))
+	}
+	if tagVal(ps.Tags, "comments") != "1" || tagVal(ps.Tags, "reactions") != "0" {
+		t.Fatalf("39005 flags wrong: %v", ps.Tags)
+	}
+}
+
 func stateByKind(events []nostr.Event, kind int) nostr.Event {
 	for _, e := range events {
 		if e.Kind == kind {

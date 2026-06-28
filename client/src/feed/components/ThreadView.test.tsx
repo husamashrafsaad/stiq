@@ -29,7 +29,16 @@ it('renders a nested thread', () => {
     tree = renderer.create(<ThreadView nodes={nodes} />);
   });
 
-  const text = JSON.stringify(tree!.toJSON());
+  const text = JSON.stringify(
+    tree!.toJSON(),
+    (seen => (_k: string, v: unknown) => {
+      if (v && typeof v === 'object') {
+        if (seen.has(v)) return undefined;
+        seen.add(v);
+      }
+      return v;
+    })(new WeakSet<object>()),
+  );
   expect(text).toContain('body-c1');
   expect(text).toContain('body-c2');
   expect(text).toContain('Hide replies');

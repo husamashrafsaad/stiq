@@ -15,11 +15,14 @@ import {Kind} from '../nostr/events';
 import type {EventStore} from '../nostr/store';
 import type {UnsignedEvent} from '../keys/keystore';
 import type {Signer} from '../feed/compose';
+import type {GradientSpec} from '../media/gradient';
+import {encodeGradient, decodeGradient} from '../media/gradient';
 
 export interface ChannelMetadata {
   name: string;
   about?: string;
   picture?: string;
+  gradient?: GradientSpec;
 }
 
 export interface Channel {
@@ -29,6 +32,7 @@ export interface Channel {
   name: string;
   about?: string;
   picture?: string;
+  gradient?: GradientSpec;
 }
 
 /** NIP-01 addressable coordinate for a 30311 event. */
@@ -46,18 +50,40 @@ function newChannelD(): string {
   return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 }
 
-export function buildChannelCreate(meta: ChannelMetadata): UnsignedEvent {
+/** Build the 30311 tag set for a channel definition keyed by an explicit `d`. */
+function buildChannelTags(d: string, meta: ChannelMetadata): string[][] {
   const tags: string[][] = [
-    ['d', newChannelD()],
+    ['d', d],
     ['title', meta.name],
     ['status', 'live'],
   ];
   if (meta.about) tags.push(['summary', meta.about]);
   if (meta.picture) tags.push(['image', meta.picture]);
+  if (meta.gradient) {
+    const encoded = encodeGradient(meta.gradient);
+    if (encoded) tags.push(['gradient', encoded]);
+  }
+  return tags;
+}
+
+export function buildChannelCreate(meta: ChannelMetadata): UnsignedEvent {
   return {
     kind: Kind.LiveActivity,
     created_at: Math.floor(Date.now() / 1000),
-    tags,
+    tags: buildChannelTags(newChannelD(), meta),
+    content: '',
+  };
+}
+
+/**
+ * Edit a channel by re-publishing the SAME `d` (addressable latest-wins). Identical to
+ * `buildChannelCreate` except the `d` is reused instead of freshly generated.
+ */
+export function buildChannelEdit(d: string, meta: ChannelMetadata): UnsignedEvent {
+  return {
+    kind: Kind.LiveActivity,
+    created_at: Math.floor(Date.now() / 1000),
+    tags: buildChannelTags(d, meta),
     content: '',
   };
 }
@@ -101,6 +127,7 @@ export function parseChannel(event: Event): Channel | null {
     name: tagValue(event, 'title') ?? 'channel',
     about: tagValue(event, 'summary'),
     picture: tagValue(event, 'image'),
+    gradient: decodeGradient(tagValue(event, 'gradient') ?? ''),
   };
 }
 
