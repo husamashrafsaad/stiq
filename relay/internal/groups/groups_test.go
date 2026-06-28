@@ -1,6 +1,7 @@
 package groups
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -47,6 +48,37 @@ func indexOf(s, sub string) int {
 		}
 	}
 	return -1
+}
+
+// TestLoadStoreInitializesNilMapsForLegacyGroups guards the production crash where a CLOSED
+// group persisted by an older binary (no "pending"/"interactions" keys — omitempty dropped the
+// empty maps) reloaded with nil maps, and a 9021 join request wrote to the nil g.Pending map →
+// "assignment to entry in nil map" panic.
+func TestLoadStoreInitializesNilMapsForLegacyGroups(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "groups.json")
+	legacy := `{"gC":{"id":"gC","name":"Closed","closed":true,"owner":"` + owner +
+		`","admins":{"` + owner + `":true},"members":{"` + owner + `":true}}}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := LoadStore(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	// A join request to the closed group must be queued (not panic on the nil Pending map).
+	mustApply(t, s, ev(KindJoinRequest, rando, nostr.Tag{"h", "gC"}))
+	if g, ok := s.snapshot("gC"); !ok || !g.Pending[rando] {
+		t.Fatal("requester should be pending after a join request to a closed group")
+	}
+
+	// Opening per-post interactions must also work (the Interactions map was nil on load).
+	mustApply(t, s, ev(KindSetInteractions, owner,
+		nostr.Tag{"h", "gC"}, nostr.Tag{"e", "post1"}, nostr.Tag{"comments", "1"}))
+	if !s.InteractionState("gC", "post1").Comments {
+		t.Fatal("comments should be open on post1 after set-interactions")
+	}
 }
 
 func TestCreateGroupMakesOwnerAdminAndMember(t *testing.T) {

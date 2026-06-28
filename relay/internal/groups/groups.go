@@ -123,6 +123,27 @@ func LoadStore(path string) (*Store, error) {
 	if groups != nil {
 		s.groups = groups
 	}
+	// Normalize maps that may be nil after unmarshal: empty sets/maps are dropped by
+	// `omitempty` on save, so a group persisted with no pending requests or no per-post
+	// interaction state reloads with a nil map. Writing to a nil map panics (e.g. a join
+	// request to a closed group → g.Pending[pk]=true), so initialize them up front.
+	for _, g := range s.groups {
+		if g == nil {
+			continue
+		}
+		if g.Admins == nil {
+			g.Admins = map[string]bool{}
+		}
+		if g.Members == nil {
+			g.Members = map[string]bool{}
+		}
+		if g.Pending == nil {
+			g.Pending = map[string]bool{}
+		}
+		if g.Interactions == nil {
+			g.Interactions = map[string]PostInteraction{}
+		}
+	}
 	return s, nil
 }
 
