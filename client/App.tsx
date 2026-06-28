@@ -805,11 +805,11 @@ function App(): React.JSX.Element {
       onSubmitPin={async pin =>
         (await runtimeRef.current?.submitPin(pin)) ?? 'rejected'
       }
-      onSubmit={(content, tags, title, label) => {
+      onSubmit={(content, tags, title, label, contentWarning) => {
         // Long-form articles (title set) are not rate-limited; plain notes are.
         const notice = title ? null : runtimeRef.current?.checkLimit('posts');
         if (notice) { Alert.alert('Limit reached', notice); return; }
-        void runtimeRef.current?.post(content, tags, title, label);
+        void runtimeRef.current?.post(content, tags, title, label, contentWarning);
       }}
       onUploadImage={base64 => {
         const rt = runtimeRef.current;
@@ -934,6 +934,9 @@ function App(): React.JSX.Element {
       tagPolicy={snapshot.tagPolicy}
       allowVoice={snapshot.allowVoice}
       onPostVoice={voice => runtimeRef.current?.postVoice(voice) ?? Promise.resolve()}
+      lastPublishError={snapshot.lastPublishError}
+      bookmarkedPostIds={snapshot.bookmarkedPostIds}
+      onToggleBookmark={postId => { void runtimeRef.current?.toggleBookmark(postId); }}
       onLoadCommunities={handleLoadCommunities}
       onSwitchCommunity={id => { void handleSwitchCommunity(id); }}
       onGetBlossomEndpoint={() => runtimeRef.current?.getBlossomEndpoint() ?? ''}

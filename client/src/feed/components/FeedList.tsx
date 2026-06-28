@@ -22,12 +22,14 @@ export interface FeedListProps {
   onOpenNostrPost?: (id: string) => void;
   isModerator?: boolean;
   onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
+  bookmarkedPostIds?: readonly string[];
+  onToggleBookmark?: (postId: string) => void;
   header?: React.ReactElement | null;
   footer?: React.ReactElement | null;
 }
 
 export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function FeedList(
-  {items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, header, footer},
+  {items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, bookmarkedPostIds, onToggleBookmark, header, footer},
   ref,
 ): React.JSX.Element {
   const renderItem = useCallback(({item, index}: {item: FeedItem; index: number}) => (
@@ -51,9 +53,11 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
             }
           : undefined
       }
+      isBookmarked={bookmarkedPostIds?.includes(item.id)}
+      onToggleBookmark={onToggleBookmark ? () => onToggleBookmark(item.id) : undefined}
     />
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  ), [items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost]);
+  ), [items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, bookmarkedPostIds, onToggleBookmark]);
 
   return (
     <FlatList

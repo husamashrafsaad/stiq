@@ -20,7 +20,8 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import {colors, darkColors, lightColors, radius, space, type as typeScale, weight, type ColorMode, type Palette} from '../../ui/theme';
+import {colors, darkColors, fontSerif, lightColors, radius, space, type as typeScale, weight, type ColorMode, type Palette} from '../../ui/theme';
+import {GradientAvatar} from '../../ui/GradientAvatar';
 import type {Profile} from '../../profile/profile';
 import type {EnrolledCommunity} from '../../communities/communityStore';
 import {validateEndpoint} from '../../media/mediaSettings';
@@ -56,6 +57,10 @@ export interface SettingsScreenProps {
   onGetBlossomEndpoint?: () => string;
   /** Persist a new Blossom upload endpoint. */
   onSetBlossomEndpoint?: (url: string) => void;
+  /** Sign out of the active session (without wiping local data). */
+  onSignOut?: () => void;
+  /** App version string (e.g. "1.4.2"). */
+  version?: string;
 }
 
 export function SettingsScreen({
@@ -76,6 +81,8 @@ export function SettingsScreen({
   onSwitchCommunity,
   onGetBlossomEndpoint,
   onSetBlossomEndpoint,
+  onSignOut,
+  version,
 }: SettingsScreenProps): React.JSX.Element {
   const [clearing, setClearing] = useState(false);
   const [communities, setCommunities] = useState<EnrolledCommunity[]>([]);
@@ -200,13 +207,16 @@ export function SettingsScreen({
           ? c.warning
           : c.textSecondary;
 
+  const displayName = profile?.name?.trim() || 'Anonymous member';
+  const npubShort = profile ? `${profile.npub.slice(0, 20)}…` : '';
+
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
       <View style={[s.page, {backgroundColor: c.bg}]}>
-        {/* Page header with a back affordance */}
+        {/* Page header */}
         <View style={[s.pageHeader, {borderBottomColor: c.border}]}>
           <Pressable onPress={onClose} hitSlop={10} style={s.backBtn}>
-            <Text style={[s.backText, {color: c.accent}]}>‹ Back</Text>
+            <Text style={[s.backText, {color: c.accent}]}>‹</Text>
           </Pressable>
           <Text style={[s.sheetTitle, {color: c.textPrimary}]}>Settings</Text>
           <View style={s.backBtn} />
@@ -214,163 +224,200 @@ export function SettingsScreen({
 
         <ScrollView showsVerticalScrollIndicator={false} style={s.scroll}>
 
-            {/* ── Communities ────────────────────────────── */}
-            {communities.length > 0 && (
-              <>
-                <SectionHeader label="COMMUNITIES" color={c.textMuted} />
-                {communities.map(community => {
-                  const isActive = community.id === activeCommunityId;
-                  const label = community.name ?? community.id.slice(0, 20) + '…';
-                  const sublabel = community.organizerLabel
-                    ? `via ${community.organizerLabel}`
-                    : community.relayUrl.replace(/^wss?:\/\//, '').slice(0, 28) + '…';
-                  return (
-                    <Pressable
-                      key={community.id}
-                      style={[s.row, {backgroundColor: c.surfaceAlt}]}
-                      onPress={() => { if (!isActive) handleSwitchCommunity(community.id); }}
-                      android_ripple={{color: '#ffffff10'}}
-                      disabled={isActive}>
-                      <Text style={s.rowIcon}>{isActive ? '●' : '○'}</Text>
-                      <View style={s.rowBody}>
-                        <Text style={[s.rowLabel, {color: c.textPrimary}]}>{label}</Text>
-                        <Text style={[s.rowSub, {color: c.textSecondary}]}>{sublabel}</Text>
-                      </View>
-                      {isActive && (
-                        <Text style={[s.activeBadge, {color: c.accent}]}>Active</Text>
-                      )}
-                    </Pressable>
-                  );
-                })}
-              </>
-            )}
-
-            {/* ── Profile ────────────────────────────────── */}
-            <SectionHeader label="ACCOUNT" color={c.textMuted} />
-            <SettingsRow
-              icon="👤"
-              label={profile?.name?.trim() || 'Anonymous member'}
-              subtitle={profile ? `${profile.npub.slice(0, 16)}…` : undefined}
-              onPress={() => { onOpenProfile?.(); onClose(); }}
-              c={c}
+          {/* ── Account hero card ─────────────────────── */}
+          <Pressable
+            style={[s.heroCard, {backgroundColor: c.surface, borderColor: c.border}]}
+            onPress={() => { onOpenProfile?.(); onClose(); }}
+            android_ripple={{color: '#ffffff08'}}>
+            <GradientAvatar
+              gradient={profile?.gradient}
+              seed={profile?.npub ?? ''}
+              size={54}
+              ring
             />
-            <SettingsRow
-              icon="📝"
-              label="Drafts"
-              onPress={() => { onOpenDrafts?.(); onClose(); }}
-              c={c}
-            />
-
-            {/* ── Appearance ─────────────────────────────── */}
-            <SectionHeader label="APPEARANCE" color={c.textMuted} />
-            <View style={[s.row, {backgroundColor: c.surfaceAlt}]}>
-              <Text style={s.rowIcon}>🌙</Text>
-              <View style={s.rowBody}>
-                <Text style={[s.rowLabel, {color: c.textPrimary}]}>Dark mode</Text>
-              </View>
-              <Switch
-                value={colorMode === 'dark'}
-                onValueChange={v => onSetColorMode(v ? 'dark' : 'light')}
-                trackColor={{false: c.border, true: c.accent}}
-                thumbColor={colorMode === 'dark' ? c.onAccent : c.textSecondary}
-              />
+            <View style={s.heroText}>
+              <Text style={[s.heroName, {color: c.textPrimary}]} numberOfLines={1}>{displayName}</Text>
+              {npubShort ? (
+                <Text style={[s.heroNpub, {color: c.link}]} numberOfLines={1}>{npubShort}</Text>
+              ) : null}
             </View>
+            <Text style={[s.heroChevron, {color: c.textMuted}]}>›</Text>
+          </Pressable>
 
-            {/* ── Storage ────────────────────────────────── */}
-            <SectionHeader label="STORAGE" color={c.textMuted} />
-            <SettingsRow
-              icon="🖼"
-              label="Delete rendered media"
-              subtitle="Free up image cache"
-              onPress={handleClearMedia}
-              destructive
-              c={c}
-              disabled={clearing}
-            />
-            <SettingsRow
-              icon="🗂"
-              label="Clear old cache"
-              subtitle="Remove events older than 30 days"
-              onPress={handleClearCache}
-              destructive
-              c={c}
-            />
-
-            {/* ── Media / uploads ────────────────────────── */}
-            {onSetBlossomEndpoint !== undefined && (
-              <>
-                <SectionHeader label="MEDIA" color={c.textMuted} />
-                <View style={[s.mediaBlock, {backgroundColor: c.surfaceAlt}]}>
-                  <Text style={[s.rowLabel, {color: c.textPrimary}]}>Image upload server</Text>
-                  <Text style={[s.rowSub, {color: c.textSecondary, marginBottom: space.sm}]}>
-                    Stiq hosts no images. To attach photos, point this at a Blossom server — an
-                    .onion host keeps uploads inside Tor. Leave empty to disable uploads.
-                  </Text>
-                  <TextInput
-                    style={[s.mediaInput, {color: c.textPrimary, borderColor: blossomValidation.valid ? c.border : c.danger, backgroundColor: c.bg}]}
-                    value={blossomInput}
-                    onChangeText={v => { setBlossomInput(v); setBlossomSaved(false); }}
-                    placeholder="https://…  or  http://…onion"
-                    placeholderTextColor={c.textMuted}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    keyboardType="url"
-                    spellCheck={false}
-                  />
-                  <Text style={[s.mediaHint, {color: blossomHintColor}]}>{blossomValidation.message}</Text>
+          {/* ── Communities ─────────────────────────────── */}
+          {communities.length > 0 && (
+            <>
+              <SectionHeader label="COMMUNITIES" color={c.textMuted} />
+              {communities.map(community => {
+                const isActive = community.id === activeCommunityId;
+                const label = community.name ?? community.id.slice(0, 20) + '…';
+                const sublabel = community.organizerLabel
+                  ? `via ${community.organizerLabel}`
+                  : community.relayUrl.replace(/^wss?:\/\//, '').slice(0, 28) + '…';
+                return (
                   <Pressable
-                    style={[
-                      s.mediaSaveBtn,
-                      {backgroundColor: blossomValidation.valid ? c.accent : c.surface},
-                      !blossomValidation.valid && s.rowDisabled,
-                    ]}
-                    onPress={handleSaveBlossom}
-                    disabled={!blossomValidation.valid}
-                    android_ripple={{color: '#ffffff20'}}>
-                    <Text style={[s.mediaSaveText, {color: blossomValidation.valid ? c.onAccent : c.textMuted}]}>
-                      {blossomSaved ? 'Saved ✓' : 'Save'}
-                    </Text>
-                  </Pressable>
-                </View>
-              </>
-            )}
-
-            {/* ── Security ───────────────────────────────── */}
-            {(onSetPinEnabled !== undefined || onWipe !== undefined) && (
-              <>
-                <SectionHeader label="SECURITY" color={c.textMuted} />
-                {onSetPinEnabled !== undefined && (
-                  <View style={[s.row, {backgroundColor: c.surfaceAlt}]}>
-                    <Text style={s.rowIcon}>🔒</Text>
+                    key={community.id}
+                    style={[s.row, {backgroundColor: c.surfaceAlt}]}
+                    onPress={() => { if (!isActive) handleSwitchCommunity(community.id); }}
+                    android_ripple={{color: '#ffffff10'}}
+                    disabled={isActive}>
                     <View style={s.rowBody}>
-                      <Text style={[s.rowLabel, {color: c.textPrimary}]}>PIN lock</Text>
-                      <Text style={[s.rowSub, {color: c.textSecondary}]}>
-                        {pinEnabled ? 'App locks when idle' : 'Lock screen disabled'}
-                      </Text>
+                      <Text style={[s.rowLabel, {color: c.textPrimary}]}>{label}</Text>
+                      <Text style={[s.rowSub, {color: c.textSecondary}]}>{sublabel}</Text>
                     </View>
-                    <Switch
-                      value={pinEnabled ?? true}
-                      onValueChange={handlePinToggle}
-                      trackColor={{false: c.border, true: c.accent}}
-                      thumbColor={c.onAccent}
-                    />
-                  </View>
-                )}
-                {onWipe !== undefined && (
-                  <SettingsRow
-                    icon="💥"
-                    label="Wipe all data"
-                    subtitle="Erase keys, messages, and cache"
-                    onPress={handleWipe}
-                    destructive
-                    c={c}
-                  />
-                )}
-              </>
-            )}
+                    {isActive ? (
+                      <Text style={[s.activeBadge, {color: c.accent}]}>Active</Text>
+                    ) : (
+                      <Text style={[s.rowChevron, {color: c.textMuted}]}>›</Text>
+                    )}
+                  </Pressable>
+                );
+              })}
+            </>
+          )}
 
-            <View style={s.bottomPad} />
-          </ScrollView>
+          {/* ── Identity & account ──────────────────────── */}
+          <SectionHeader label="IDENTITY & ACCOUNT" color={c.textMuted} />
+          <NavRow label="Edit profile" onPress={() => { onOpenProfile?.(); onClose(); }} c={c} />
+          <NavRow
+            label="Drafts"
+            onPress={() => { onOpenDrafts?.(); onClose(); }}
+            c={c}
+          />
+          <NavRow
+            label="Your npub"
+            value={profile ? profile.npub.slice(0, 16) + '…' : '—'}
+            onPress={() => { onOpenProfile?.(); onClose(); }}
+            c={c}
+          />
+
+          {/* ── Appearance ──────────────────────────────── */}
+          <SectionHeader label="APPEARANCE" color={c.textMuted} />
+          <View style={[s.row, {backgroundColor: c.surfaceAlt}]}>
+            <View style={s.rowBody}>
+              <Text style={[s.rowLabel, {color: c.textPrimary}]}>Theme</Text>
+            </View>
+            <View style={[s.segmented, {borderColor: c.border, backgroundColor: c.surfaceAlt}]}>
+              <Pressable
+                style={[s.segmentBtn, colorMode === 'dark' && {backgroundColor: c.accent}]}
+                onPress={() => onSetColorMode('dark')}>
+                <Text style={[s.segmentText, {color: colorMode === 'dark' ? c.onAccent : c.textSecondary}]}>Dark</Text>
+              </Pressable>
+              <Pressable
+                style={[s.segmentBtn, colorMode === 'light' && {backgroundColor: c.accent}]}
+                onPress={() => onSetColorMode('light')}>
+                <Text style={[s.segmentText, {color: colorMode === 'light' ? c.onAccent : c.textSecondary}]}>Light</Text>
+              </Pressable>
+            </View>
+          </View>
+
+          {/* ── Media / uploads ─────────────────────────── */}
+          {onSetBlossomEndpoint !== undefined && (
+            <>
+              <SectionHeader label="MEDIA" color={c.textMuted} />
+              <View style={[s.mediaBlock, {backgroundColor: c.surfaceAlt}]}>
+                <Text style={[s.rowLabel, {color: c.textPrimary}]}>Image upload server</Text>
+                <Text style={[s.rowSub, {color: c.textSecondary, marginBottom: space.sm}]}>
+                  Stiq hosts no images. To attach photos, point this at a Blossom server — an
+                  .onion host keeps uploads inside Tor. Leave empty to disable uploads.
+                </Text>
+                <TextInput
+                  style={[s.mediaInput, {color: c.textPrimary, borderColor: blossomValidation.valid ? c.border : c.danger, backgroundColor: c.bg}]}
+                  value={blossomInput}
+                  onChangeText={v => { setBlossomInput(v); setBlossomSaved(false); }}
+                  placeholder="https://…  or  http://…onion"
+                  placeholderTextColor={c.textMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  keyboardType="url"
+                  spellCheck={false}
+                />
+                <Text style={[s.mediaHint, {color: blossomHintColor}]}>{blossomValidation.message}</Text>
+                <Pressable
+                  style={[
+                    s.mediaSaveBtn,
+                    {backgroundColor: blossomValidation.valid ? c.accent : c.surface},
+                    !blossomValidation.valid && s.rowDisabled,
+                  ]}
+                  onPress={handleSaveBlossom}
+                  disabled={!blossomValidation.valid}
+                  android_ripple={{color: '#ffffff20'}}>
+                  <Text style={[s.mediaSaveText, {color: blossomValidation.valid ? c.onAccent : c.textMuted}]}>
+                    {blossomSaved ? 'Saved ✓' : 'Save'}
+                  </Text>
+                </Pressable>
+              </View>
+            </>
+          )}
+
+          {/* ── Storage ─────────────────────────────────── */}
+          <SectionHeader label="STORAGE" color={c.textMuted} />
+          <NavRow
+            label="Delete rendered media"
+            value="Free up cache"
+            onPress={handleClearMedia}
+            c={c}
+            disabled={clearing}
+          />
+          <NavRow
+            label="Clear old cache"
+            value="30+ day events"
+            onPress={handleClearCache}
+            c={c}
+          />
+
+          {/* ── Security ────────────────────────────────── */}
+          {onSetPinEnabled !== undefined && (
+            <>
+              <SectionHeader label="SECURITY" color={c.textMuted} />
+              <View style={[s.row, {backgroundColor: c.surfaceAlt}]}>
+                <View style={s.rowBody}>
+                  <Text style={[s.rowLabel, {color: c.textPrimary}]}>PIN lock</Text>
+                  <Text style={[s.rowSub, {color: c.textSecondary}]}>
+                    {pinEnabled ? 'App locks when idle' : 'Lock screen disabled'}
+                  </Text>
+                </View>
+                <Switch
+                  value={pinEnabled ?? true}
+                  onValueChange={handlePinToggle}
+                  trackColor={{false: c.border, true: c.accent}}
+                  thumbColor={c.onAccent}
+                />
+              </View>
+            </>
+          )}
+
+          {/* ── Danger footer ───────────────────────────── */}
+          {(onSignOut !== undefined || onWipe !== undefined) && (
+            <View style={s.dangerSection}>
+              {onSignOut !== undefined && (
+                <Pressable
+                  style={[s.dangerBtn, {backgroundColor: c.surface, borderColor: c.border}]}
+                  onPress={onSignOut}
+                  android_ripple={{color: '#ffffff10'}}>
+                  <Text style={[s.dangerBtnText, {color: c.accent}]}>Sign out</Text>
+                </Pressable>
+              )}
+              {onWipe !== undefined && (
+                <Pressable
+                  style={[s.dangerBtn, {backgroundColor: c.dangerBg, borderColor: c.danger}]}
+                  onPress={handleWipe}
+                  android_ripple={{color: '#ff000020'}}>
+                  <Text style={[s.dangerBtnText, {color: c.danger}]}>Wipe this device</Text>
+                </Pressable>
+              )}
+            </View>
+          )}
+
+          {/* ── Version footer ──────────────────────────── */}
+          <Text style={[s.versionText, {color: c.textMuted}]}>
+            <Text style={{fontFamily: fontSerif}}>Stiq.</Text>
+            {version ? ` · v${version}` : ''}
+            {'\nNostr over Tor v3 hidden services'}
+          </Text>
+
+          <View style={s.bottomPad} />
+        </ScrollView>
       </View>
 
       {/* PIN verification dialog — shown when disabling PIN lock */}
@@ -412,25 +459,19 @@ export function SettingsScreen({
 }
 
 function SectionHeader({label, color}: {label: string; color: string}): React.JSX.Element {
-  return (
-    <Text style={[s.sectionLabel, {color}]}>{label}</Text>
-  );
+  return <Text style={[s.sectionLabel, {color}]}>{label}</Text>;
 }
 
-function SettingsRow({
-  icon,
+function NavRow({
   label,
-  subtitle,
+  value,
   onPress,
-  destructive,
   disabled,
   c,
 }: {
-  icon: string;
   label: string;
-  subtitle?: string;
+  value?: string;
   onPress?: () => void;
-  destructive?: boolean;
   disabled?: boolean;
   c: Palette;
 }): React.JSX.Element {
@@ -440,11 +481,10 @@ function SettingsRow({
       onPress={onPress}
       disabled={disabled}
       android_ripple={{color: '#ffffff10'}}>
-      <Text style={s.rowIcon}>{icon}</Text>
       <View style={s.rowBody}>
-        <Text style={[s.rowLabel, {color: destructive ? colors.danger : c.textPrimary}]}>{label}</Text>
-        {subtitle ? <Text style={[s.rowSub, {color: c.textSecondary}]}>{subtitle}</Text> : null}
+        <Text style={[s.rowLabel, {color: c.textPrimary}]}>{label}</Text>
       </View>
+      {value ? <Text style={[s.rowValue, {color: c.textSecondary}]} numberOfLines={1}>{value}</Text> : null}
       <Text style={[s.rowChevron, {color: c.textMuted}]}>›</Text>
     </Pressable>
   );
@@ -461,37 +501,90 @@ const s = StyleSheet.create({
     paddingBottom: space.md,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  backBtn: {minWidth: 56},
-  backText: {fontSize: typeScale.body, fontWeight: weight.semibold},
-  sheetTitle: {
-    fontSize: typeScale.subheading,
-    fontWeight: weight.bold,
-  },
+  backBtn: {minWidth: 44},
+  backText: {fontSize: 22, fontWeight: weight.regular},
+  sheetTitle: {fontSize: 17, fontWeight: weight.bold},
   scroll: {flex: 1},
-  sectionLabel: {
-    fontSize: typeScale.micro,
-    fontWeight: weight.semibold,
-    letterSpacing: 0.8,
-    paddingHorizontal: space.lg,
-    paddingTop: space.lg,
-    paddingBottom: space.xs,
+
+  // Account hero card
+  heroCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.md,
+    margin: 14,
+    marginTop: 18,
+    padding: 15,
+    borderRadius: 14,
+    borderWidth: 1,
   },
+  heroText: {flex: 1},
+  heroName: {fontSize: 18, fontWeight: weight.bold, marginBottom: 2},
+  heroNpub: {fontSize: 12.5, fontFamily: 'monospace'},
+  heroChevron: {fontSize: 22},
+
+  // Section header (eyebrow)
+  sectionLabel: {
+    fontSize: 11,
+    fontWeight: weight.bold,
+    letterSpacing: 0.8,
+    textTransform: 'uppercase',
+    paddingHorizontal: space.lg,
+    paddingTop: 20,
+    paddingBottom: 6,
+  },
+
+  // Nav row
   row: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: space.lg,
-    paddingVertical: space.md,
+    paddingHorizontal: 14,
+    paddingVertical: 13,
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: colors.border,
     gap: space.md,
   },
   rowDisabled: {opacity: 0.5},
-  rowIcon: {fontSize: 20, width: 28, textAlign: 'center'},
   rowBody: {flex: 1},
   rowLabel: {fontSize: typeScale.body},
   rowSub: {fontSize: typeScale.caption, marginTop: 2},
+  rowValue: {fontSize: typeScale.caption, maxWidth: 120},
   rowChevron: {fontSize: 20},
   activeBadge: {fontSize: typeScale.caption, fontWeight: weight.semibold},
+
+  // Segmented control (Theme row)
+  segmented: {
+    flexDirection: 'row',
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    overflow: 'hidden',
+  },
+  segmentBtn: {paddingHorizontal: 14, paddingVertical: 6},
+  segmentText: {fontSize: 13, fontWeight: weight.semibold},
+
+  // Danger footer buttons
+  dangerSection: {
+    paddingHorizontal: 14,
+    paddingTop: 24,
+    gap: 10,
+  },
+  dangerBtn: {
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingVertical: 14,
+    alignItems: 'center',
+  },
+  dangerBtnText: {fontSize: 15, fontWeight: weight.semibold},
+
+  // Version footer
+  versionText: {
+    fontSize: 11.5,
+    textAlign: 'center',
+    lineHeight: 18,
+    paddingHorizontal: space.lg,
+    paddingTop: 20,
+    paddingBottom: space.sm,
+  },
+
   bottomPad: {height: 32},
 
   // Media / Blossom endpoint editor

@@ -13,13 +13,15 @@ export function isPostLabel(value: string): value is PostLabel {
   return (POST_LABELS as readonly string[]).includes(value);
 }
 
+import {colors} from '../ui/theme';
+
 /** Display metadata for each label (chip text + accent color). */
 export const LABEL_META: Record<PostLabel, {text: string; color: string; bg: string}> = {
-  insight: {text: 'INSIGHT', color: '#9ecbff', bg: '#1f2b3a'},
-  question: {text: 'QUESTION', color: '#c9a9ff', bg: '#2a1f3a'},
-  discussion: {text: 'DISCUSSION', color: '#9ee6c4', bg: '#173026'},
-  personal: {text: 'PERSONAL', color: '#ffc9a9', bg: '#3a261f'},
-  fun: {text: 'FUN', color: '#ffe49e', bg: '#332b14'},
+  insight: {text: 'INSIGHT', color: colors.labelInsight, bg: colors.labelInsightBg},
+  question: {text: 'QUESTION', color: colors.labelQuestion, bg: colors.labelQuestionBg},
+  discussion: {text: 'DISCUSSION', color: colors.labelDiscussion, bg: colors.labelDiscussionBg},
+  personal: {text: 'PERSONAL', color: colors.labelPersonal, bg: colors.labelPersonalBg},
+  fun: {text: 'FUN', color: colors.labelFun, bg: colors.labelFunBg},
 };
 
 // Insight qualification thresholds. "Insight" means a substantial, long-form post — but the

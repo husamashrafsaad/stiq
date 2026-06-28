@@ -34,7 +34,7 @@ import type {ImageMeta} from '../../nostr/imeta';
 export interface ComposerScreenProps {
   visible: boolean;
   onClose: () => void;
-  onSubmit: (content: string, tags: string[], title?: string, label?: PostLabel) => void;
+  onSubmit: (content: string, tags: string[], title?: string, label?: PostLabel, contentWarning?: string) => void;
   /** Publish a NIP-88 poll instead of a post. */
   onCreatePoll?: (question: string, options: {id: string; label: string}[], type: 'singlechoice' | 'multiplechoice', endsAt?: number) => void;
   /** Upload a picked image (base64) over Tor; returns its NIP-94 imeta. Absent → no image button. */
@@ -73,6 +73,9 @@ export function ComposerScreen({
   const [pollMode, setPollMode] = useState(false);
   const [pollOptions, setPollOptions] = useState<string[]>(['', '']);
   const [pollMulti, setPollMulti] = useState(false);
+  // Content warning (NIP-36): when enabled, adds a content-warning tag and the reason text.
+  const [cwMode, setCwMode] = useState(false);
+  const [cwText, setCwText] = useState('');
   const draftId = useRef(initialDraft?.id ?? newDraftId());
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -87,6 +90,8 @@ export function ComposerScreen({
       setPollMode(false);
       setPollOptions(['', '']);
       setPollMulti(false);
+      setCwMode(false);
+      setCwText('');
       setShowPreview(false);
       draftId.current = newDraftId();
     }
@@ -237,7 +242,13 @@ export function ComposerScreen({
     if (saveTimer.current) clearTimeout(saveTimer.current);
     // Delete draft on successful publish
     void draftStore?.delete(draftId.current);
-    onSubmit(content, tags, title.trim() || undefined, title.trim() ? label : undefined);
+    onSubmit(
+      content,
+      tags,
+      title.trim() || undefined,
+      title.trim() ? label : undefined,
+      cwMode && cwText.trim() ? cwText.trim() : undefined,
+    );
     onClose();
   };
 
@@ -371,6 +382,9 @@ export function ComposerScreen({
                 <Text style={[s.linkInsertText, pollMode && s.linkInsertActive]}>📊 Poll</Text>
               </Pressable>
             )}
+            <Pressable style={s.linkInsertBtn} onPress={() => setCwMode(p => !p)}>
+              <Text style={[s.linkInsertText, cwMode && s.linkInsertActive]}>⚠ CW</Text>
+            </Pressable>
             <View style={{flex: 1}} />
             {!pollMode && (
               <Pressable style={s.linkInsertBtn} onPress={() => setShowPreview(p => !p)}>
@@ -411,6 +425,18 @@ export function ComposerScreen({
                 <Text style={s.pollMultiLabel}>Allow multiple choices</Text>
               </Pressable>
             </View>
+          )}
+
+          {/* Content warning reason (NIP-36) */}
+          {cwMode && (
+            <TextInput
+              style={s.cwInput}
+              placeholder="Content warning reason (optional)…"
+              placeholderTextColor={colors.textMuted}
+              value={cwText}
+              onChangeText={setCwText}
+              returnKeyType="done"
+            />
           )}
 
           {/* Body — editor, or live published preview (bubbles/embeds/formatting) */}
@@ -629,6 +655,18 @@ const s = StyleSheet.create({
   },
   linkInsertText: {color: colors.link, fontSize: typeScale.caption, fontWeight: weight.semibold},
   linkInsertActive: {color: colors.accent},
+  cwInput: {
+    marginHorizontal: space.md,
+    marginTop: space.sm,
+    paddingHorizontal: space.md,
+    paddingVertical: 8,
+    borderRadius: 8,
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.warning,
+    color: colors.textPrimary,
+    fontSize: 14,
+  },
   pollBox: {
     marginTop: space.sm,
     padding: space.md,

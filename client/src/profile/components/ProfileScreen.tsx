@@ -8,6 +8,7 @@ import {
   FlatList,
   Pressable,
   SafeAreaView,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -31,6 +32,8 @@ export interface ProfileScreenProps {
   onSaveName?: (name: string) => void;
   /** Set or change the viewer's identity gradient. Provided only on the viewer's own profile. */
   onSetGradient?: (spec: GradientSpec) => void;
+  /** Number of ideas (comments) posted by this user — shown in stats row. */
+  ideaCount?: number;
 }
 
 function shortNpub(npub: string): string {
@@ -65,6 +68,7 @@ export function ProfileScreen({
   editable,
   onSaveName,
   onSetGradient,
+  ideaCount,
 }: ProfileScreenProps): React.JSX.Element {
   const [editing, setEditing] = useState(false);
   // The gradient editor stays collapsed until the user taps to open it.
@@ -118,12 +122,17 @@ export function ProfileScreen({
           if (item._type === 'avatar-header') {
             return (
               <View style={s.headerCard}>
-                {/* Gradient identity avatar */}
-                <View style={s.avatarWrap}>
-                  <GradientAvatar gradient={shownGradient} seed={profile.npub} size={84} ring />
-                </View>
+                {/* Avatar (tappable on own profile → gradient editor) */}
+                <Pressable
+                  onPress={editable && onSetGradient ? () => { setGradDraft(savedGradient ?? gradientFromSeed(profile.npub)); setGradOpen(v => !v); } : undefined}
+                  style={s.avatarWrap}>
+                  <GradientAvatar gradient={shownGradient} seed={profile.npub} size={80} ring />
+                  {editable && onSetGradient && (
+                    <View style={s.editBadge}><Text style={s.editBadgeText}>✏️</Text></View>
+                  )}
+                </Pressable>
 
-                {/* Name row */}
+                {/* Name */}
                 {editing ? (
                   <View style={s.editRow}>
                     <TextInput
@@ -144,56 +153,75 @@ export function ProfileScreen({
                 ) : (
                   <View style={s.nameRow}>
                     <Text style={s.name}>{profile.name?.trim() || 'Anonymous member'}</Text>
-                    {editable && onSaveName && (
-                      <Pressable hitSlop={8} onPress={() => { setNameDraft(profile.name ?? ''); setEditing(true); }}>
-                        <Text style={s.editNameBtn}>{profile.name?.trim() ? 'Edit' : 'Set name'}</Text>
-                      </Pressable>
-                    )}
                   </View>
                 )}
 
-                {/* npub copy chip */}
+                {/* npub */}
                 <NpubChip npub={profile.npub} />
 
                 {/* Bio */}
                 {profile.about ? <Text style={s.about}>{profile.about}</Text> : null}
 
-                {/* Message button — only on others' profiles */}
-                {!editable && onOpenDM && (
-                  <Pressable style={s.dmBtn} onPress={() => onOpenDM(profile.pubkey)}>
-                    <Text style={s.dmBtnText}>✉  Message</Text>
-                  </Pressable>
+                {/* Stats row */}
+                <View style={s.statsCard}>
+                  <View style={s.statCell}>
+                    <Text style={s.statNum}>{profile.posts.length}</Text>
+                    <Text style={s.statLabel}>POSTS</Text>
+                  </View>
+                  <View style={s.statDivider} />
+                  <View style={s.statCell}>
+                    <Text style={s.statNum}>{ideaCount ?? '—'}</Text>
+                    <Text style={s.statLabel}>IDEAS</Text>
+                  </View>
+                  <View style={s.statDivider} />
+                  <View style={s.statCell}>
+                    <Text style={s.statNum}>{profile.channels.length}</Text>
+                    <Text style={s.statLabel}>CHANNELS</Text>
+                  </View>
+                </View>
+
+                {/* Action buttons */}
+                {editable ? (
+                  <View style={s.actionsRow}>
+                    <Pressable
+                      style={[s.actionBtn, s.actionBtnPrimary]}
+                      onPress={() => { setNameDraft(profile.name ?? ''); setEditing(true); }}>
+                      <Text style={s.actionBtnPrimaryText}>Edit profile</Text>
+                    </Pressable>
+                    <Pressable style={[s.actionBtn, s.actionBtnSecondary]} onPress={() => {
+                      Clipboard.setString(profile.npub);
+                      ToastAndroid.showWithGravity('Copied!', ToastAndroid.SHORT, ToastAndroid.BOTTOM);
+                    }}>
+                      <Text style={s.actionBtnSecondaryText}>Share npub</Text>
+                    </Pressable>
+                  </View>
+                ) : (
+                  <View style={s.actionsRow}>
+                    {onOpenDM && (
+                      <Pressable style={[s.actionBtn, s.actionBtnPrimary]} onPress={() => onOpenDM(profile.pubkey)}>
+                        <Text style={s.actionBtnPrimaryText}>Message</Text>
+                      </Pressable>
+                    )}
+                    <Pressable style={[s.actionBtn, s.actionBtnSecondary]} onPress={() => {
+                      Clipboard.setString(profile.npub);
+                      ToastAndroid.showWithGravity('Copied!', ToastAndroid.SHORT, ToastAndroid.BOTTOM);
+                    }}>
+                      <Text style={s.actionBtnSecondaryText}>Share npub</Text>
+                    </Pressable>
+                  </View>
                 )}
               </View>
             );
           }
 
           if (item._type === 'gradient-section') {
+            if (!gradOpen) return null;
             const dirty = JSON.stringify(gradDraft) !== JSON.stringify(savedGradient);
-            // Collapsed: a single tappable row that previews the current gradient and opens the editor.
-            if (!gradOpen) {
-              return (
-                <Pressable
-                  style={s.gradRow}
-                  onPress={() => {
-                    setGradDraft(savedGradient ?? gradientFromSeed(profile.npub));
-                    setGradOpen(true);
-                  }}>
-                  <GradientAvatar gradient={shownGradient} seed={profile.npub} size={40} radius={radius.md} />
-                  <View style={s.gradRowText}>
-                    <Text style={s.gradRowTitle}>Identity gradient</Text>
-                    <Text style={s.gradRowHint}>Tap to edit how the community recognizes you</Text>
-                  </View>
-                  <Text style={s.gradRowChevron}>›</Text>
-                </Pressable>
-              );
-            }
-            // Expanded: the full editor.
             return (
               <View style={s.gradientCard}>
                 <View style={s.gradCardHeader}>
                   <Text style={s.sectionTitleInline}>IDENTITY GRADIENT</Text>
-                  <Pressable hitSlop={8} onPress={() => { setGradDraft(savedGradient ?? gradientFromSeed(profile.npub)); setGradOpen(false); }}>
+                  <Pressable hitSlop={8} onPress={() => setGradOpen(false)}>
                     <Text style={s.gradCollapse}>Done</Text>
                   </Pressable>
                 </View>
@@ -216,29 +244,28 @@ export function ProfileScreen({
           if (item._type === 'channel-section') {
             return (
               <View>
-                <Text style={s.sectionTitle}>CHANNELS</Text>
-                {profile.channels.map(c => (
-                  <Pressable
-                    key={c.id}
-                    style={s.channelRow}
-                    onPress={() => onOpenChannel(c.id)}
-                    android_ripple={{color: '#ffffff08'}}>
-                    <GradientAvatar seed={c.id} size={40} radius={radius.md} />
-                    <View style={s.channelRowBody}>
-                      <Text style={s.channelName} numberOfLines={1}>#{c.name}</Text>
-                    </View>
-                    <Text style={s.channelChevron}>›</Text>
-                  </Pressable>
-                ))}
+                <Text style={s.sectionTitle}>ACTIVE IN</Text>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.channelScroll}>
+                  {profile.channels.map(ch => (
+                    <Pressable
+                      key={ch.id}
+                      style={s.channelCard}
+                      onPress={() => onOpenChannel(ch.id)}
+                      android_ripple={{color: '#ffffff08'}}>
+                      <GradientAvatar seed={ch.id} size={40} radius={radius.md} />
+                      <Text style={s.channelCardName} numberOfLines={2}>#{ch.name}</Text>
+                    </Pressable>
+                  ))}
+                </ScrollView>
               </View>
             );
           }
 
           if (item._type === 'post-section') {
-            return <Text style={s.sectionTitle}>POSTS</Text>;
+            return <Text style={s.sectionTitle}>RECENT POSTS</Text>;
           }
 
-          // post card
+          // Post mini-card
           return (
             <Pressable
               style={s.postCard}
@@ -249,14 +276,15 @@ export function ProfileScreen({
               ) : null}
               <Text
                 style={item.item.title ? s.postCardContent : s.postCardContentLead}
-                numberOfLines={3}>
+                numberOfLines={2}>
                 {item.item.content}
               </Text>
               <Text style={s.postCardMeta}>
                 {new Date(item.item.createdAt * 1000).toLocaleDateString(undefined, {
-                  year: 'numeric', month: 'short', day: 'numeric',
+                  month: 'short', day: 'numeric',
                 })}
                 {item.item.score ? `  ·  ${item.item.score > 0 ? '+' : ''}${item.item.score}` : ''}
+                {item.item.commentCount ? `  ·  💬 ${item.item.commentCount}` : ''}
               </Text>
             </Pressable>
           );
@@ -274,23 +302,30 @@ export function ProfileScreen({
 const s = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
 
-  // Avatar + name card
+  // Hero header card
   headerCard: {
     alignItems: 'center',
-    paddingVertical: space.xl,
+    paddingTop: 28,
+    paddingBottom: 20,
     paddingHorizontal: space.lg,
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
-    gap: space.sm,
+    gap: 10,
   },
-  avatarWrap: {marginBottom: space.sm},
-  nameRow: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
-  name: {fontSize: typeScale.subheading, fontWeight: weight.bold, color: colors.textPrimary},
-  editNameBtn: {fontSize: typeScale.label, color: colors.accent, fontWeight: weight.semibold},
+  avatarWrap: {marginBottom: 4, position: 'relative'},
+  editBadge: {
+    position: 'absolute', bottom: 0, right: 0,
+    width: 22, height: 22, borderRadius: 11,
+    backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  editBadgeText: {fontSize: 12},
+  nameRow: {alignItems: 'center'},
+  name: {fontSize: 22, fontWeight: weight.bold, color: colors.textPrimary},
   editRow: {flexDirection: 'row', alignItems: 'center', gap: space.sm, width: '100%'},
   nameInput: {
     flex: 1,
-    fontSize: typeScale.subheading,
+    fontSize: 22,
     fontWeight: weight.bold,
     color: colors.textPrimary,
     borderBottomWidth: 1,
@@ -312,38 +347,36 @@ const s = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.border,
   },
-  npubChipText: {fontSize: typeScale.caption, color: colors.textMuted, fontFamily: 'monospace'},
-  npubCopyIcon: {fontSize: typeScale.caption, color: colors.accent},
+  npubChipText: {fontSize: 13, color: colors.link, fontFamily: 'monospace'},
+  npubCopyIcon: {fontSize: 13, color: colors.accent},
 
   about: {fontSize: typeScale.body, color: colors.textSecondary, textAlign: 'center', lineHeight: 22},
 
-  dmBtn: {
-    marginTop: space.sm,
-    alignSelf: 'stretch',
-    backgroundColor: colors.accent,
-    borderRadius: radius.pill,
-    paddingVertical: 12,
-    alignItems: 'center',
-  },
-  dmBtnText: {color: colors.onAccent, fontSize: typeScale.body, fontWeight: weight.bold},
-
-  // Gradient identity — collapsed row (tap to reveal the editor)
-  gradRow: {
+  // Stats row
+  statsCard: {
     flexDirection: 'row',
-    alignItems: 'center',
-    gap: space.md,
-    marginHorizontal: space.md,
-    marginTop: space.lg,
-    padding: space.md,
+    alignSelf: 'stretch',
     backgroundColor: colors.surface,
-    borderRadius: radius.lg,
+    borderRadius: 14,
     borderWidth: 1,
     borderColor: colors.border,
+    marginTop: 4,
+    overflow: 'hidden',
   },
-  gradRowText: {flex: 1, minWidth: 0},
-  gradRowTitle: {fontSize: typeScale.body, color: colors.textPrimary, fontWeight: weight.semibold},
-  gradRowHint: {fontSize: typeScale.caption, color: colors.textMuted, marginTop: 2},
-  gradRowChevron: {fontSize: typeScale.heading, color: colors.textMuted},
+  statCell: {flex: 1, alignItems: 'center', paddingVertical: 12},
+  statNum: {fontSize: 19, fontWeight: weight.bold, color: colors.textPrimary},
+  statLabel: {fontSize: 11, color: colors.textMuted, fontWeight: weight.semibold, letterSpacing: 0.5, marginTop: 2},
+  statDivider: {width: 1, backgroundColor: colors.border, marginVertical: 10},
+
+  // Action buttons row
+  actionsRow: {flexDirection: 'row', gap: 10, alignSelf: 'stretch'},
+  actionBtn: {flex: 1, borderRadius: radius.pill, paddingVertical: 11, alignItems: 'center'},
+  actionBtnPrimary: {backgroundColor: colors.accent},
+  actionBtnPrimaryText: {color: colors.onAccent, fontSize: typeScale.label, fontWeight: weight.semibold},
+  actionBtnSecondary: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border},
+  actionBtnSecondaryText: {color: colors.textPrimary, fontSize: typeScale.label, fontWeight: weight.semibold},
+
+  // Gradient editor card
   gradCardHeader: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
   sectionTitleInline: {
     fontSize: typeScale.micro,
@@ -352,8 +385,6 @@ const s = StyleSheet.create({
     letterSpacing: 0.8,
   },
   gradCollapse: {fontSize: typeScale.label, color: colors.accent, fontWeight: weight.semibold},
-
-  // Gradient identity section
   gradientCard: {
     marginHorizontal: space.md,
     marginTop: space.lg,
@@ -378,43 +409,44 @@ const s = StyleSheet.create({
 
   // Section headers
   sectionTitle: {
-    fontSize: typeScale.micro,
+    fontSize: 11,
     color: colors.textMuted,
-    fontWeight: weight.semibold,
+    fontWeight: weight.bold,
     letterSpacing: 0.8,
+    textTransform: 'uppercase',
     paddingHorizontal: space.md,
-    paddingTop: space.lg,
-    paddingBottom: space.xs,
+    paddingTop: 20,
+    paddingBottom: space.sm,
   },
 
-  // Channel rows
-  channelRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: space.md,
-    paddingHorizontal: space.md,
-    paddingVertical: space.sm,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
+  // Channel horizontal scroll cards
+  channelScroll: {paddingHorizontal: space.md, paddingBottom: space.md, gap: 10},
+  channelCard: {
+    width: 118,
+    backgroundColor: colors.surface,
+    borderRadius: 13,
+    borderWidth: 1,
+    borderColor: colors.border,
+    padding: space.md,
+    alignItems: 'flex-start',
+    gap: 8,
   },
-  channelRowBody: {flex: 1, minWidth: 0},
-  channelName: {fontSize: typeScale.body, color: colors.textPrimary, fontWeight: weight.semibold},
-  channelChevron: {fontSize: typeScale.subheading, color: colors.textMuted},
+  channelCardName: {fontSize: typeScale.caption, color: colors.textPrimary, fontWeight: weight.semibold},
 
-  // Post cards
+  // Post mini-cards
   postCard: {
     marginHorizontal: space.md,
-    marginVertical: space.xs,
+    marginVertical: 4,
     padding: space.md,
     backgroundColor: colors.surface,
-    borderRadius: radius.md,
+    borderRadius: 12,
     borderWidth: 1,
     borderColor: colors.border,
     gap: 4,
   },
   postCardTitle: {fontSize: typeScale.label, fontWeight: weight.bold, color: colors.textPrimary},
   postCardContent: {fontSize: typeScale.label, color: colors.textSecondary, lineHeight: 20},
-  postCardContentLead: {fontSize: typeScale.body, color: colors.textPrimary, lineHeight: 22, fontWeight: weight.semibold},
+  postCardContentLead: {fontSize: typeScale.body, color: colors.textPrimary, lineHeight: 22},
   postCardMeta: {fontSize: typeScale.micro, color: colors.textMuted, marginTop: 2},
 
   empty: {flex: 1, alignItems: 'center', paddingTop: space.xl},

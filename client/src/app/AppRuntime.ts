@@ -29,6 +29,7 @@ import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '
 import {buildChannelComment, buildPostComment} from '../feed/comments';
 import {buildPoll, buildPollVote} from '../feed/polls';
 import {buildSubscriptionList, subscribedChannelIds} from '../channels/subscriptions';
+import {buildBookmarkList, bookmarkedPostIds} from '../feed/bookmarks';
 import {DraftStore} from '../feed/drafts';
 import {
   DisplayNameStore,
@@ -161,6 +162,10 @@ export interface AppSnapshot {
   tagPolicy: TagPolicy;
   /** Whether the organizer permits NIP-A0 voice messages (gates the voice UI). */
   allowVoice: boolean;
+  /** Last relay rejection message (e.g. "rate-limited: 5 posts today"). Clears on next success. */
+  lastPublishError?: string;
+  /** NIP-51 kind-10003 bookmarked post ids for the current user. */
+  bookmarkedPostIds: readonly string[];
 }
 
 export class AppRuntime {
@@ -186,6 +191,7 @@ export class AppRuntime {
   private readonly confirmTimers = new Set<ReturnType<typeof setTimeout>>();
   private enrolled = false;
   private pinEnabled = true;
+  private _lastPublishError: string | undefined;
   private tagPolicy: TagPolicy = DEFAULT_TAG_POLICY;
   /** Organizer Nostr pubkey for the active community — used to validate kind-30078 updates. */
   private activeOrganizerPubkey: string | undefined;
@@ -480,6 +486,7 @@ export class AppRuntime {
     try {
       const result = await this.deps.publish?.(event);
       if (result?.accepted) {
+        this._lastPublishError = undefined;
         await this.outbox.markAccepted(event.id);
         // Posts/votes/comments echo back to us via the firehose (→ 5/5 on receipt). Channel
         // broadcasts and DM gift wraps do NOT echo to the sender, so complete them on OK.
@@ -487,6 +494,7 @@ export class AppRuntime {
           await this.confirmDelivery(event.id);
         }
       } else {
+        if (result?.message) this._lastPublishError = result.message;
         await this.outbox.markFailed(event.id);
       }
     } catch {
@@ -602,6 +610,8 @@ export class AppRuntime {
       allowVoice:
         this.enrolled &&
         currentLimits(this.deps.store, this.deps.organizerNpub)?.allowVoice === true,
+      lastPublishError: this._lastPublishError,
+      bookmarkedPostIds: this.enrolled ? bookmarkedPostIds(this.deps.store, this.myPubkey) : [],
     };
   }
 
@@ -917,6 +927,24 @@ export class AppRuntime {
     current.delete(channelId);
     const event = await this.identity.sign(buildSubscriptionList([...current]));
     await this.publishOptimistic(event);
+  }
+
+  /** Toggle a NIP-51 bookmark on a post (kind-10003). Republishes the updated list. */
+  async toggleBookmark(postId: string): Promise<void> {
+    if (!this.identity) return;
+    const current = new Set(bookmarkedPostIds(this.deps.store, this.myPubkey));
+    if (current.has(postId)) {
+      current.delete(postId);
+    } else {
+      current.add(postId);
+    }
+    const event = await this.identity.sign(buildBookmarkList([...current]));
+    await this.publishOptimistic(event);
+  }
+
+  /** Whether the user has bookmarked a post. */
+  isBookmarked(postId: string): boolean {
+    return bookmarkedPostIds(this.deps.store, this.myPubkey).includes(postId);
   }
 
   /** Create a channel owned by this account (§3.7), publish it, and cache it. */
@@ -1548,7 +1576,7 @@ export class AppRuntime {
     return out;
   }
 
-  async post(content: string, tags: string[] = [], title?: string, label?: PostLabel): Promise<void> {
+  async post(content: string, tags: string[] = [], title?: string, label?: PostLabel, contentWarning?: string): Promise<void> {
     if (!this.identity) {
       return;
     }
@@ -1556,7 +1584,7 @@ export class AppRuntime {
     const body = this.withMyName(content);
     const event = title
       ? await publishArticle(this.identity, title, body, tags, undefined, label)
-      : await publishPost(this.identity, body, tags, this.mediaForContent(content));
+      : await publishPost(this.identity, body, tags, this.mediaForContent(content), contentWarning);
     await this.publishOptimistic(event);
   }
 

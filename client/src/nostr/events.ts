@@ -38,6 +38,8 @@ export const Kind = {
   LiveChat: 1311,
   /** NIP-51 mute list (kind 10000) — used here as a content owner's commenter block list. */
   MuteList: 10000,
+  /** NIP-51 bookmark list (kind 10003) — `e` tags = saved post ids. */
+  Bookmarks: 10003,
   /**
    * NIP-78 application-specific data (kind 30078), addressable/replaceable by `d` tag. The
    * organizer publishes the moderation root of trust here, signed by the organizer key:

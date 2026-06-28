@@ -18,15 +18,21 @@ export interface Signer {
  * `images` (NIP-94 imeta) are attached as `imeta` tags so referenced media carries its
  * BlurHash + sha256 to every reader (leak-free preview + hash-pinned download).
  */
-export function buildPost(content: string, tags: string[] = [], images: ImageMeta[] = []): UnsignedEvent {
+export function buildPost(
+  content: string,
+  tags: string[] = [],
+  images: ImageMeta[] = [],
+  contentWarning?: string,
+): UnsignedEvent {
   const trimmed = content.trim();
   if (!trimmed) {
     throw new Error('post content is empty');
   }
+  const cwTag: string[][] = contentWarning ? [['content-warning', contentWarning]] : [];
   return {
     kind: Kind.Post,
     created_at: Math.floor(Date.now() / 1000),
-    tags: [...normalizeTags(tags).map(t => ['t', t]), ...images.map(buildImetaTag)],
+    tags: [...cwTag, ...normalizeTags(tags).map(t => ['t', t]), ...images.map(buildImetaTag)],
     content: trimmed,
   };
 }
@@ -37,8 +43,9 @@ export function publishPost(
   content: string,
   tags: string[] = [],
   images: ImageMeta[] = [],
+  contentWarning?: string,
 ): Promise<Event> {
-  return signer.sign(buildPost(content, tags, images));
+  return signer.sign(buildPost(content, tags, images, contentWarning));
 }
 
 /**
