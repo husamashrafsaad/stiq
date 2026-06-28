@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/fiatjaf/eventstore/badger"
 	"github.com/fiatjaf/eventstore/slicestore"
@@ -107,7 +108,25 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 		relay.CountEvents = append(relay.CountEvents, db.CountEvents)
 		queryFn = db.QueryEvents
 		saveEvent = db.SaveEvent
-		closeFn = func() { db.Close() }
+		// Periodic Badger value-log GC: reclaims space from deleted/overwritten events.
+		// 0.5 = run GC only if ≥50% of value-log bytes are reclaimable (Badger default).
+		gcTicker := time.NewTicker(15 * time.Minute)
+		gcDone := make(chan struct{})
+		go func() {
+			for {
+				select {
+				case <-gcTicker.C:
+					_ = db.RunValueLogGC(0.5)
+				case <-gcDone:
+					return
+				}
+			}
+		}()
+		closeFn = func() {
+			gcTicker.Stop()
+			close(gcDone)
+			db.Close()
+		}
 	} else {
 		db := &slicestore.SliceStore{}
 		if err := db.Init(); err != nil {

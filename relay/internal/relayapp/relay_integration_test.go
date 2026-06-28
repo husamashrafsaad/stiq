@@ -216,6 +216,56 @@ func signedTags(t *testing.T, sk string, kind int, tags nostr.Tags) *nostr.Event
 	return ev
 }
 
+// newTestRelayWithReloader is like newTestRelay but returns the Reloader for hot-reload tests.
+func newTestRelayWithReloader(t *testing.T, issuerPEM string) (wsURL string, reloader *Reloader) {
+	t.Helper()
+	cfg := config.Config{
+		Listen:           "127.0.0.1:0",
+		IssuerPublicKeys: []string{issuerPEM},
+		AllowedKinds:     config.DefaultAllowedKinds,
+	}
+	relay, closeStore, rel, err := New(cfg)
+	if err != nil {
+		t.Fatalf("build relay: %v", err)
+	}
+	t.Cleanup(closeStore)
+	srv := httptest.NewServer(relay)
+	t.Cleanup(srv.Close)
+	return "ws" + strings.TrimPrefix(srv.URL, "http"), rel
+}
+
+func TestSIGHUPReloadsOrganizerPubkeys(t *testing.T) {
+	issuerSK, issuerPEM := issuerKeyPEM(t)
+
+	// Start relay with no organizer configured.
+	ws, reloader := newTestRelayWithReloader(t, issuerPEM)
+
+	// The keypair that will become the organizer after hot-reload.
+	orgSK, orgPK := keypair(t)
+
+	// Phase 1: BEFORE reload — kind-30078 stiq:limits rejected (not a member, not an organizer).
+	limitsEvent := signedTags(t, orgSK, policy.KindAppData, nostr.Tags{{"d", "stiq:limits"}})
+	if accepted, _ := publish(t, ws, limitsEvent); accepted {
+		t.Fatal("expected rejection before hot-reload: key is not an organizer")
+	}
+
+	// Phase 2: hot-reload — atomically adds orgPK as organizer (simulates `systemctl reload`).
+	reloader.Apply(config.Config{OrganizerPubkeys: []string{orgPK}})
+
+	// Phase 3: AFTER reload — re-sign with a fresh CreatedAt so NIP-33 dedup doesn't fire.
+	limitsEvent2 := signedTags(t, orgSK, policy.KindAppData, nostr.Tags{{"d", "stiq:limits"}})
+	if accepted, msg := publish(t, ws, limitsEvent2); !accepted {
+		t.Fatalf("expected acceptance after hot-reload: %q", msg)
+	}
+
+	// Phase 4: a bound non-organizer member must still be rejected for stiq: config events.
+	otherSK, _ := bindMember(t, ws, issuerSK)
+	impostor := signedTags(t, otherSK, policy.KindAppData, nostr.Tags{{"d", "stiq:limits"}})
+	if accepted, _ := publish(t, ws, impostor); accepted {
+		t.Fatal("expected rejection: bound member must not publish stiq: config events")
+	}
+}
+
 func TestBroadcastChannelEndToEnd(t *testing.T) {
 	issuerSK, issuerPEM := issuerKeyPEM(t)
 	ws := newTestRelay(t, issuerPEM)

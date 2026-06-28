@@ -2,6 +2,8 @@ package policy
 
 import (
 	"context"
+	"log"
+	"time"
 
 	"github.com/nbd-wtf/go-nostr"
 
@@ -122,7 +124,12 @@ func (gg *GroupGuard) emitState(groupID string) {
 	for _, tmpl := range gg.store.StateEvents(groupID, gg.now()) {
 		e := tmpl
 		if err := e.Sign(gg.relaySK); err != nil {
-			continue
+			log.Printf("groups: emitState kind-%d sign failed: %v — retrying", e.Kind, err)
+			time.Sleep(500 * time.Millisecond)
+			if err2 := e.Sign(gg.relaySK); err2 != nil {
+				log.Printf("groups: emitState kind-%d retry failed: %v (state may be stale)", e.Kind, err2)
+				continue
+			}
 		}
 		gg.saveEvent(&e)
 	}
