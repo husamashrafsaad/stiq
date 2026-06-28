@@ -58,6 +58,8 @@ import {
 import {workManager} from './src/background/syncTask';
 import type {Draft, DraftStoreApi} from './src/feed/drafts';
 import {setMediaService, createMediaService} from './src/media/mediaService';
+import notifee from '@notifee/react-native';
+import {setNotificationProvider} from './src/notifications/notifications';
 
 function tryCreateSecureStorage(): SecureStorage | null {
   try {
@@ -727,21 +729,13 @@ function App(): React.JSX.Element {
         return;
       }
 
-      // Local notifications are wired through src/notifications/notifications.ts via a provider.
-      // The delivery backend (@notifee/react-native) is NOT installed in this build, so no provider
-      // is registered and every notify* call is a graceful no-op — the rest of the app (DM/channel/
-      // comment events in handleIncomingEvent) runs unchanged.
-      //
-      // To enable real notifications: `npm i @notifee/react-native`, rebuild Android, then register
-      // the provider here with a STATIC require (Metro only bundles statically-required modules, so
-      // a dynamic require can't substitute):
-      //
-      //   import notifee from '@notifee/react-native';
-      //   void notifee.createChannel({id: 'dm', name: 'Direct Messages'});
-      //   void notifee.createChannel({id: 'channel', name: 'Channel Broadcasts'});
-      //   void notifee.createChannel({id: 'comment', name: 'Comment Replies'});
-      //   setNotificationProvider((title, body, channelId) =>
-      //     notifee.displayNotification({title, body, android: {channelId, pressAction: {id: 'default'}}}));
+      // Register local notification delivery backend (@notifee/react-native).
+      // Android channels must be created before any notification is shown.
+      void notifee.createChannel({id: 'dm', name: 'Direct Messages'});
+      void notifee.createChannel({id: 'channel', name: 'Channel Broadcasts'});
+      void notifee.createChannel({id: 'comment', name: 'Comment Replies'});
+      setNotificationProvider((title, body, channelId) =>
+        notifee.displayNotification({title, body, android: {channelId, pressAction: {id: 'default'}}}));
 
       void runCascade();
       void runtime.init();
