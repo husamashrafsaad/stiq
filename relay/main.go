@@ -9,6 +9,7 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -74,7 +75,17 @@ func main() {
 		}
 	}()
 
-	if err := http.ListenAndServe(cfg.Listen, relay); err != nil {
+	mux := http.NewServeMux()
+	// /health — loopback-only liveness check for systemd/monitoring; no auth needed since
+	// the listener is on 127.0.0.1 only (enforced above by LoopbackOnly).
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		fmt.Fprintln(w, "ok")
+	})
+	// Everything else (WebSocket upgrades + NIP-11 GET) goes to khatru.
+	mux.Handle("/", relay)
+
+	if err := http.ListenAndServe(cfg.Listen, mux); err != nil {
 		log.Fatal(err)
 	}
 }
