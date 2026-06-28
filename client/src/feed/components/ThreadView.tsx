@@ -2,7 +2,7 @@
  * ThreadView — renders a nested comment thread with collapse/expand (PLAN.md §2 / Step 14).
  * Root-level comments that have replies start collapsed so the thread isn't overwhelming.
  */
-import React, {useState} from 'react';
+import React, {useCallback, useState} from 'react';
 import {FlatList, StyleSheet, Text, View} from 'react-native';
 import type {Event} from 'nostr-tools/pure';
 import type {CommentNode} from '../thread';
@@ -41,13 +41,28 @@ export function ThreadView({
     return s;
   });
 
-  const toggle = (id: string): void => {
+  const toggle = useCallback((id: string): void => {
     setCollapsed(prev => {
       const next = new Set(prev);
       if (next.has(id)) { next.delete(id); } else { next.add(id); }
       return next;
     });
-  };
+  }, []);
+
+  const renderItem = useCallback(({item}: {item: import('../thread').CommentNode & {depth: number}}) => (
+    <CommentItem
+      node={item}
+      collapsed={collapsed.has(item.event.id)}
+      onToggle={() => toggle(item.event.id)}
+      onReply={() => onReply?.(item)}
+      authorName={getAuthorName ? getAuthorName(item.event) : undefined}
+      authorGradient={getAuthorGradient ? getAuthorGradient(item.event) : undefined}
+      onAuthorPress={onAuthorPress ? () => onAuthorPress(item.event.pubkey) : undefined}
+      isModerator={isModerator}
+      onModeratorHide={onModeratorHide ? () => onModeratorHide(item.event) : undefined}
+      onModeratorHideUser={onModeratorHideUser ? () => onModeratorHideUser(item.event) : undefined}
+    />
+  ), [collapsed, toggle, onReply, getAuthorName, getAuthorGradient, onAuthorPress, isModerator, onModeratorHide, onModeratorHideUser]);
 
   const visible = visibleNodes(nodes, collapsed);
   return (
@@ -63,20 +78,7 @@ export function ThreadView({
           <Text style={styles.emptyText}>No comments yet.</Text>
         </View>
       }
-      renderItem={({item}) => (
-        <CommentItem
-          node={item}
-          collapsed={collapsed.has(item.event.id)}
-          onToggle={() => toggle(item.event.id)}
-          onReply={() => onReply?.(item)}
-          authorName={getAuthorName ? getAuthorName(item.event) : undefined}
-          authorGradient={getAuthorGradient ? getAuthorGradient(item.event) : undefined}
-          onAuthorPress={onAuthorPress ? () => onAuthorPress(item.event.pubkey) : undefined}
-          isModerator={isModerator}
-          onModeratorHide={onModeratorHide ? () => onModeratorHide(item.event) : undefined}
-          onModeratorHideUser={onModeratorHideUser ? () => onModeratorHideUser(item.event) : undefined}
-        />
-      )}
+      renderItem={renderItem}
     />
   );
 }

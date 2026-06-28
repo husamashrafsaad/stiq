@@ -20,6 +20,9 @@ import {KeyStore, type SecureStorage} from '../keys/keystore';
 import {KeyRing, newSlotId, type KeySlot} from '../keys/keyRing';
 import {wipeEncryptedCache} from '../nostr/sqliteFactory';
 import type {EventStore} from '../nostr/store';
+
+/** Narrow interface used to detect whether a store supports per-kind version counters. */
+type StoreWithVersion = {versionOf(kinds: readonly number[]): number};
 import {buildFeed, type Feed} from '../feed/feed';
 import {publishPost, publishArticle} from '../feed/compose';
 import {getMediaService} from '../media/mediaService';
@@ -640,8 +643,8 @@ export class AppRuntime {
    * channel subscription) don't need a feed recompute and correctly get a cache hit.
    */
   private _cachedBuildFeed(moderators: readonly string[]): Feed {
-    if ('versionOf' in this.deps.store && typeof (this.deps.store as {versionOf: unknown}).versionOf === 'function') {
-      const storeV = this.deps.store as {versionOf: (kinds: readonly number[]) => number};
+    if ('versionOf' in this.deps.store && typeof (this.deps.store as StoreWithVersion).versionOf === 'function') {
+      const storeV = this.deps.store as StoreWithVersion;
       const feedVer = storeV.versionOf(AppRuntime.FEED_KINDS);
       // Represent moderator identity as a sorted join of their npubs. Sorted so the key is
       // stable regardless of the order returned by moderatorNpubs().

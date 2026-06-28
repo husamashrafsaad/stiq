@@ -40,8 +40,10 @@ export function buildThread(store: EventStore, rootPostId: string): CommentNode[
     }
   }
 
+  const MAX_COMMENT_DEPTH = 100;
   const visited = new Set<string>();
   const build = (parentId: string, depth: number): CommentNode[] => {
+    if (depth >= MAX_COMMENT_DEPTH) return [];
     const children = (byParent.get(parentId) ?? [])
       .slice()
       .sort((a, b) => a.created_at - b.created_at);
