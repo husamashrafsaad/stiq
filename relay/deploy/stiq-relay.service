@@ -37,7 +37,8 @@ ProtectControlGroups=yes
 RestrictAddressFamilies=AF_INET AF_INET6
 RestrictNamespaces=yes
 LockPersonality=yes
-MemoryDenyWriteExecute=yes
+# MemoryDenyWriteExecute intentionally omitted: newer Go runtime (1.21+) uses W+X memory
+# mappings for goroutine stacks, which this flag blocks (causes SIGBUS/SIGSEGV at startup).
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 

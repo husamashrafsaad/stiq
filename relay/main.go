@@ -58,9 +58,23 @@ func main() {
 			len(cfg.IssuerPublicKeys), cfg.AllowedKinds, storage)
 	}
 
-	// SIGHUP hot-reload: re-read config.json and atomically update the mutable fields
-	// (organizer_pubkeys, rate limits, max_tags_per_post). Fields that require a restart
-	// (listen address, issuer keys, storage path) are intentionally ignored.
+	// SIGHUP hot-reload: re-reads config.json and atomically swaps the mutable fields.
+	//
+	// Reloaded via SIGHUP (send `kill -HUP <pid>` or `systemctl reload stiq-relay`):
+	//   - organizer_pubkeys   — updates the organizer exemption set + ConfigHolder
+	//
+	// Reloaded live (no restart/SIGHUP needed — organizer republishes kind-30078 events):
+	//   - rate limits         — per-user daily/weekly/monthly caps, global DM cap
+	//   - tag_policy          — community tag set + member-authored-tag permission
+	//   - allow_voice         — whether NIP-A0 voice messages (kinds 1222/1244) are accepted
+	//   - moderators          — the mod roster (used for rate-limit exemptions)
+	//
+	// NOT reloadable (require process restart):
+	//   - listen              — would require rebinding the OS socket
+	//   - issuer_public_keys  — credential verification keys; swapping mid-stream is unsafe
+	//   - data_dir / membership_file — storage paths; reopen would lose consistency
+	//   - pow_difficulty / enroll_pow — baked into Membership at construction time
+	//   - allowed_kinds       — baked into Membership at construction time
 	go func() {
 		ch := make(chan os.Signal, 1)
 		signal.Notify(ch, syscall.SIGHUP)
