@@ -70,7 +70,8 @@ import type {Profile} from '../../profile/profile';
 import {ProfileScreen} from '../../profile/components/ProfileScreen';
 import {SettingsScreen} from './SettingsScreen';
 import {KeyBackupScreen} from './KeyBackupScreen';
-import {GradientAvatar} from '../../ui/GradientAvatar';
+import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
+import type {GradientSpec} from '../../media/gradient';
 import {useTheme} from '../../ui/theme';
 import {GuideAndLog} from './GuideAndLog';
 import type {PinnedCommentHistory} from '../../feed/pinned';
@@ -380,7 +381,7 @@ export function MainScreen({
   const [openChannelId, setOpenChannelId] = useState<string | null>(null);
   const [channelDetailOpen, setChannelDetailOpen] = useState(false);
   const [showCreateChannel, setShowCreateChannel] = useState(false);
-  const [channelFilter, setChannelFilter] = useState<'all' | 'public' | 'groups'>('all');
+  const [channelFilter, setChannelFilter] = useState<'all' | 'dms' | 'public' | 'private' | 'group'>('all');
   // Groups (NIP-29): open group view; subscribes to the group's scoped events while mounted.
   const [openGroupId, setOpenGroupId] = useState<string | null>(null);
   useEffect(() => {
@@ -1126,56 +1127,50 @@ export function MainScreen({
       {/* ── Channels tab ── */}
       {tab === 'channels' && !openChannelId && !openGroupId && !showCreateChannel && (
         <View style={styles.flex}>
+          {/* Header: "Channels" title + new-DM icon + "+ New" button */}
           <View style={styles.channelHeader}>
             <Text style={styles.channelHeading}>Channels</Text>
-            <Pressable style={styles.newChannelBtn} onPress={() => setShowCreateChannel(true)}>
-              <Text style={styles.newChannelText}>+ Create</Text>
-            </Pressable>
-          </View>
-          {channelFilter !== 'groups' && (
-            <ChannelList
-              channels={channels}
-              currentUserPubkey={currentUserPubkey}
-              subscribedIds={subscribedChannelIds}
-              onSubscribe={onSubscribeChannel}
-              onUnsubscribe={onUnsubscribeChannel}
-              onOpen={id => { setChannelDetailOpen(false); setOpenChannelId(id); }}
-            />
-          )}
-          {(channelFilter === 'all' || channelFilter === 'groups') && groups.length > 0 && (
-            <View>
-              <Text style={styles.channelSection}>MANAGED GROUPS</Text>
-              {groups.map(g => (
-                <Pressable
-                  key={g.id}
-                  style={styles.channelRow}
-                  onPress={() => setOpenGroupId(g.id)}
-                  accessibilityLabel={`open-group-${g.id}`}>
-                  <GradientAvatar gradient={onGetGroupState?.(g.id)?.gradient} seed={g.id} size={44} radius={22} />
-                  <View style={styles.channelRowBody}>
-                    <View style={styles.channelRowInner}>
-                      <Text style={styles.channelName} numberOfLines={1}>{g.name}</Text>
-                      {g.isAdmin ? (
-                        <View style={styles.ownerBadge}><Text style={styles.ownerBadgeText}>Admin</Text></View>
-                      ) : null}
-                    </View>
-                    <Text style={styles.channelAbout} numberOfLines={1}>
-                      {g.memberCount} member{g.memberCount === 1 ? '' : 's'}
-                    </Text>
-                  </View>
-                </Pressable>
-              ))}
+            <View style={styles.channelHeaderActions}>
+              <Pressable style={styles.channelNewDmBtn} onPress={() => setTab('feed')}>
+                <Text style={styles.channelNewDmIcon}>✏️</Text>
+              </Pressable>
+              <Pressable style={styles.newChannelBtn} onPress={() => setShowCreateChannel(true)}>
+                <Text style={styles.newChannelText}>+ New</Text>
+              </Pressable>
             </View>
-          )}
-          {/* Filter bar at bottom of channels list */}
+          </View>
+
+          {/* Unified channel+DM list */}
+          <ChannelList
+            channels={channels}
+            groups={groups}
+            inbox={inbox}
+            filter={channelFilter}
+            currentUserPubkey={currentUserPubkey}
+            subscribedIds={subscribedChannelIds}
+            onGetGroupState={onGetGroupState ? id => onGetGroupState(id) ?? undefined : undefined}
+            onOpenChannel={id => { setChannelDetailOpen(false); setOpenChannelId(id); }}
+            onOpenGroup={id => setOpenGroupId(id)}
+            onOpenDm={peer => setOpenPeer(peer)}
+            onGetDisplayName={onGetDisplayName ? p => onGetDisplayName(p) ?? null : undefined}
+            onGetProfile={onGetProfile}
+          />
+
+          {/* Filter bar: All / DMs / Public / Private / Group */}
           <View style={styles.channelFilterBar}>
-            {(['all', 'public', 'groups'] as const).map(f => (
+            {([
+              {key: 'all',     label: 'All'},
+              {key: 'dms',     label: 'DMs'},
+              {key: 'public',  label: 'Public'},
+              {key: 'private', label: 'Private'},
+              {key: 'group',   label: 'Group'},
+            ] as const).map(({key, label}) => (
               <Pressable
-                key={f}
-                style={[styles.channelFilterChip, channelFilter === f && styles.channelFilterChipActive]}
-                onPress={() => setChannelFilter(f)}>
-                <Text style={[styles.channelFilterText, channelFilter === f && styles.channelFilterTextActive]}>
-                  {f === 'all' ? 'All' : f === 'public' ? 'Public' : 'Groups'}
+                key={key}
+                style={[styles.channelFilterChip, channelFilter === key && styles.channelFilterChipActive]}
+                onPress={() => setChannelFilter(key)}>
+                <Text style={[styles.channelFilterText, channelFilter === key && styles.channelFilterTextActive]}>
+                  {label}
                 </Text>
               </Pressable>
             ))}
@@ -1363,72 +1358,249 @@ function BodyWithLinks({
   );
 }
 
+// ── ChannelList ────────────────────────────────────────────────────────────────
+// Unified list of DMs (circles), NIP-29 groups (hexagons), public channels
+// (rounded squares) and private groups (diamonds). Matches the design spec exactly.
+
+type ChFilter = 'all' | 'dms' | 'public' | 'private' | 'group';
+
+type ChListItem =
+  | {_kind: 'header'; label: string}
+  | {_kind: 'dm';      peer: string; name: string; preview: string; lastAt: number; gradient?: GradientSpec | null}
+  | {_kind: 'channel'; id: string;   name: string; about?: string;  isOwner: boolean; gradient?: GradientSpec | null}
+  | {_kind: 'group';   id: string;   name: string; members: number; isAdmin: boolean; isPrivate: boolean; gradient?: GradientSpec | null};
+
+function relativeTime(ts: number): string {
+  const diff = Math.floor((Date.now() / 1000) - ts);
+  if (diff < 60)       return 'now';
+  if (diff < 3600)     return `${Math.floor(diff / 60)}m`;
+  if (diff < 86400)    return `${Math.floor(diff / 3600)}h`;
+  return `${Math.floor(diff / 86400)}d`;
+}
+
 function ChannelList({
   channels,
+  groups,
+  inbox,
+  filter,
   currentUserPubkey,
   subscribedIds,
-  onSubscribe,
-  onUnsubscribe,
-  onOpen,
+  onGetGroupState,
+  onOpenChannel,
+  onOpenGroup,
+  onOpenDm,
+  onGetDisplayName,
+  onGetProfile,
 }: {
   channels: Channel[];
+  groups: GroupSummary[];
+  inbox: Conversation[];
+  filter: ChFilter;
   currentUserPubkey: string | null;
   subscribedIds?: string[];
-  onSubscribe?: (id: string) => void;
-  onUnsubscribe?: (id: string) => void;
-  onOpen: (id: string) => void;
+  onGetGroupState?: (id: string) => GroupState | undefined;
+  onOpenChannel: (id: string) => void;
+  onOpenGroup: (id: string) => void;
+  onOpenDm: (peer: string) => void;
+  onGetDisplayName?: (pubkey: string) => string | null;
+  onGetProfile?: (pubkey: string) => {gradient?: GradientSpec | null} | null;
 }): React.JSX.Element {
   const subs = new Set(subscribedIds ?? []);
-  const mine = channels.filter(c => c.owner === currentUserPubkey);
-  const subscribed = channels.filter(c => c.owner !== currentUserPubkey && subs.has(c.id));
-  const discover = channels.filter(c => c.owner !== currentUserPubkey && !subs.has(c.id));
 
-  if (channels.length === 0) {
+  // Build unified flat list based on active filter
+  const items: ChListItem[] = [];
+
+  // ── DMs ────────────────────────────────────────────────────────────────────
+  const showDms = filter === 'all' || filter === 'dms';
+  const dmItems: ChListItem[] = inbox.map(conv => ({
+    _kind: 'dm' as const,
+    peer: conv.peer,
+    name: onGetDisplayName?.(conv.peer) ?? conv.peerNpub.slice(0, 16) + '…',
+    preview: conv.preview,
+    lastAt: conv.lastAt,
+    gradient: onGetProfile?.(conv.peer)?.gradient ?? null,
+  }));
+
+  // ── Public NIP-53 channels ─────────────────────────────────────────────────
+  const showPublic = filter === 'all' || filter === 'public';
+  const ownedChannels = channels.filter(c => c.owner === currentUserPubkey);
+  const otherChannels = channels.filter(c => c.owner !== currentUserPubkey && subs.has(c.id));
+  const channelItems = (filter === 'all' ? [...ownedChannels, ...otherChannels] : channels).map(c => ({
+    _kind: 'channel' as const,
+    id: c.id,
+    name: c.name,
+    about: c.about,
+    isOwner: c.owner === currentUserPubkey,
+    gradient: c.gradient,
+  }));
+
+  // ── NIP-29 groups (regular + private) ─────────────────────────────────────
+  const showGroups   = filter === 'all' || filter === 'group';
+  const showPrivate  = filter === 'all' || filter === 'private';
+  const groupItems: ChListItem[] = groups
+    .filter(g => {
+      const state = onGetGroupState?.(g.id);
+      const isPrivate = state?.private ?? false;
+      if (filter === 'group')   return !isPrivate;
+      if (filter === 'private') return isPrivate;
+      return true; // 'all'
+    })
+    .map(g => {
+      const state = onGetGroupState?.(g.id);
+      return {
+        _kind: 'group' as const,
+        id: g.id,
+        name: g.name,
+        members: g.memberCount,
+        isAdmin: g.isAdmin,
+        isPrivate: state?.private ?? false,
+        gradient: state?.gradient ?? null,
+      };
+    });
+
+  // ── Owned / admin ("Channels you run") ─────────────────────────────────────
+  const runItems: ChListItem[] = [
+    ...ownedChannels.filter(() => showPublic).map(c => ({
+      _kind: 'channel' as const,
+      id: c.id,
+      name: c.name,
+      about: c.about,
+      isOwner: true,
+      gradient: c.gradient,
+    })),
+    ...groups.filter(g => g.isAdmin && (showGroups || showPrivate)).map(g => {
+      const state = onGetGroupState?.(g.id);
+      return {
+        _kind: 'group' as const,
+        id: g.id,
+        name: g.name,
+        members: g.memberCount,
+        isAdmin: true,
+        isPrivate: state?.private ?? false,
+        gradient: state?.gradient ?? null,
+      };
+    }),
+  ];
+
+  // Recent = everything else (non-owned channels + non-admin groups + DMs)
+  const nonOwnedChannelItems: ChListItem[] = otherChannels.filter(() => showPublic).map(c => ({
+    _kind: 'channel' as const,
+    id: c.id,
+    name: c.name,
+    about: c.about,
+    isOwner: false,
+    gradient: c.gradient,
+  }));
+  const nonAdminGroupItems: ChListItem[] = groups
+    .filter(g => !g.isAdmin && (showGroups || showPrivate))
+    .map(g => {
+      const state = onGetGroupState?.(g.id);
+      return {
+        _kind: 'group' as const,
+        id: g.id,
+        name: g.name,
+        members: g.memberCount,
+        isAdmin: false,
+        isPrivate: state?.private ?? false,
+        gradient: state?.gradient ?? null,
+      };
+    });
+
+  const recentItems: ChListItem[] = [
+    ...(showDms ? dmItems : []),
+    ...nonOwnedChannelItems,
+    ...nonAdminGroupItems,
+  ];
+
+  if (runItems.length > 0) {
+    items.push({_kind: 'header', label: '📌 CHANNELS YOU RUN'});
+    items.push(...runItems);
+  }
+  if (recentItems.length > 0) {
+    items.push({_kind: 'header', label: 'RECENT'});
+    items.push(...recentItems);
+  }
+
+  if (items.length === 0) {
     return (
       <View style={styles.empty}>
-        <Text style={styles.emptyText}>No channels yet. Create one.</Text>
+        <Text style={styles.emptyText}>
+          {filter === 'dms' ? 'No direct messages yet.' : 'No channels yet. Tap + New to create one.'}
+        </Text>
       </View>
     );
   }
 
   return (
     <FlatList
-      data={[
-        ...(mine.length > 0 ? [{_header: 'MY CHANNELS'} as const] : []),
-        ...mine,
-        ...(subscribed.length > 0 ? [{_header: 'SUBSCRIBED'} as const] : []),
-        ...subscribed,
-        ...(discover.length > 0 ? [{_header: 'DISCOVER'} as const] : []),
-        ...discover,
-      ]}
-      keyExtractor={item => ('_header' in item ? item._header : item.id)}
+      style={styles.flex}
+      data={items}
+      keyExtractor={(item, i) => {
+        if (item._kind === 'header') return `h_${i}`;
+        if (item._kind === 'dm') return `dm_${item.peer}`;
+        return `${item._kind}_${item.id}`;
+      }}
       renderItem={({item}) => {
-        if ('_header' in item) {
-          return <Text style={styles.channelSection}>{item._header}</Text>;
+        // ── Section header ────────────────────────────────────────────────────
+        if (item._kind === 'header') {
+          return (
+            <View style={styles.channelSection}>
+              <Text style={styles.channelSectionText}>{item.label}</Text>
+            </View>
+          );
         }
-        const isOwner = item.owner === currentUserPubkey;
-        const isSubscribed = subs.has(item.id);
-        return (
-          <Pressable style={styles.channelRow} onPress={() => onOpen(item.id)}>
-            <GradientAvatar gradient={item.gradient} seed={item.id} size={44} radius={radius.md} />
-            <View style={styles.channelRowBody}>
-              <View style={styles.channelRowInner}>
-                <Text style={styles.channelName} numberOfLines={1}>{item.name}</Text>
-                {isOwner ? (
-                  <View style={styles.ownerBadge}><Text style={styles.ownerBadgeText}>Owner</Text></View>
+
+        // ── DM row ────────────────────────────────────────────────────────────
+        if (item._kind === 'dm') {
+          return (
+            <Pressable style={styles.channelRow} onPress={() => onOpenDm(item.peer)}>
+              <GradientAvatar gradient={item.gradient} seed={item.peer} size={44} shape="circle" />
+              <View style={styles.channelRowBody}>
+                <View style={styles.channelRowTop}>
+                  <Text style={styles.channelName} numberOfLines={1}>{item.name}</Text>
+                  <Text style={styles.channelTime}>{relativeTime(item.lastAt)}</Text>
+                </View>
+                <Text style={styles.channelAbout} numberOfLines={1}>{item.preview}</Text>
+              </View>
+            </Pressable>
+          );
+        }
+
+        // ── Public channel row ────────────────────────────────────────────────
+        if (item._kind === 'channel') {
+          return (
+            <Pressable style={styles.channelRow} onPress={() => onOpenChannel(item.id)}>
+              <GradientAvatar gradient={item.gradient} seed={item.id} size={44} shape="square" />
+              <View style={styles.channelRowBody}>
+                <View style={styles.channelRowTop}>
+                  <Text style={styles.channelName} numberOfLines={1}>{item.name}</Text>
+                  {item.isOwner ? (
+                    <View style={styles.ownerBadge}><Text style={styles.ownerBadgeText}>OWNER</Text></View>
+                  ) : null}
+                </View>
+                {item.about ? (
+                  <Text style={styles.channelAbout} numberOfLines={1}>{item.about}</Text>
                 ) : null}
               </View>
-              {item.about ? (
-                <Text style={styles.channelAbout} numberOfLines={1}>{item.about}</Text>
-              ) : isSubscribed ? (
-                <Text style={styles.channelAbout}>Subscribed</Text>
-              ) : (onSubscribe || onUnsubscribe) ? (
-                <Pressable
-                  hitSlop={6}
-                  onPress={() => (isSubscribed ? onUnsubscribe?.(item.id) : onSubscribe?.(item.id))}>
-                  <Text style={styles.channelFilterTextActive}>+ Subscribe</Text>
-                </Pressable>
-              ) : null}
+            </Pressable>
+          );
+        }
+
+        // ── Group row ─────────────────────────────────────────────────────────
+        const groupShape: AvatarShape = item.isPrivate ? 'diamond' : 'hexagon';
+        return (
+          <Pressable style={styles.channelRow} onPress={() => onOpenGroup(item.id)}>
+            <GradientAvatar gradient={item.gradient} seed={item.id} size={44} shape={groupShape} />
+            <View style={styles.channelRowBody}>
+              <View style={styles.channelRowTop}>
+                <Text style={styles.channelName} numberOfLines={1}>{item.name}</Text>
+                {item.isAdmin ? (
+                  <View style={styles.ownerBadge}><Text style={styles.ownerBadgeText}>ADMIN</Text></View>
+                ) : null}
+              </View>
+              <Text style={styles.channelAbout} numberOfLines={1}>
+                {item.members} member{item.members === 1 ? '' : 's'}
+              </Text>
             </View>
           </Pressable>
         );
@@ -1681,63 +1853,90 @@ const styles = StyleSheet.create({
   tagChipText: {color: colors.textSecondary, fontSize: 13},
   tagChipTextActive: {color: colors.accent},
 
-  // Channels
-  channelHeader: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: space.md, paddingTop: 14, paddingBottom: space.sm},
-  channelHeading: {color: colors.textPrimary, fontSize: 17, fontWeight: weight.bold},
+  // Channels — pixel-matched to design spec
+  channelHeader: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+    paddingHorizontal: space.lg, paddingTop: 13, paddingBottom: 10,
+    borderBottomWidth: 1, borderBottomColor: colors.border,
+  },
+  channelHeading: {color: colors.textPrimary, fontSize: 20, fontWeight: weight.bold},
+  channelHeaderActions: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
+  channelNewDmBtn: {
+    width: 34, height: 34, borderRadius: 17,
+    backgroundColor: colors.surface,
+    borderWidth: 1, borderColor: colors.borderLight,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  channelNewDmIcon: {fontSize: 14},
   newChannelBtn: {
-    paddingHorizontal: 12, paddingVertical: 6,
+    paddingHorizontal: 14, paddingVertical: 7,
     backgroundColor: colors.tagBg,
     borderRadius: radius.pill,
   },
   newChannelText: {color: colors.accent, fontSize: 13, fontWeight: weight.semibold},
-  groupBadge: {
-    backgroundColor: colors.tagBg, borderRadius: radius.pill,
-    paddingHorizontal: 6, paddingVertical: 2,
-  },
-  groupBadgeText: {color: colors.accent, fontSize: typeScale.micro, fontWeight: weight.bold},
-  groupChevron: {color: colors.textMuted, fontSize: typeScale.subheading},
   channelSection: {
+    paddingHorizontal: space.lg,
+    paddingTop: 13,
+    paddingBottom: 5,
+  },
+  channelSectionText: {
     fontSize: 11,
     color: colors.textMuted,
     fontWeight: weight.bold,
     letterSpacing: 0.8,
-    paddingHorizontal: space.md,
-    paddingTop: 16,
-    paddingBottom: 6,
+    textTransform: 'uppercase',
   },
   channelRow: {
-    flexDirection: 'row', alignItems: 'center', gap: 14,
-    paddingHorizontal: space.md, paddingVertical: 11,
+    flexDirection: 'row', alignItems: 'center', gap: 12,
+    paddingHorizontal: space.lg, paddingVertical: 11,
     borderBottomColor: colors.border, borderBottomWidth: 1,
   },
   channelRowBody: {flex: 1, minWidth: 0},
-  channelRowInner: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: space.sm, marginBottom: 3},
+  channelRowTop: {
+    flexDirection: 'row', alignItems: 'center',
+    justifyContent: 'space-between', gap: space.sm, marginBottom: 3,
+  },
   channelName: {color: colors.textPrimary, fontSize: 16, fontWeight: weight.semibold, flexShrink: 1},
   channelTime: {fontSize: 12, color: colors.textMuted, flexShrink: 0},
   channelAbout: {color: colors.textSecondary, fontSize: 13.5, lineHeight: 19},
-  ownerBadge: {backgroundColor: colors.tagBg, borderRadius: radius.pill, paddingHorizontal: 6, paddingVertical: 2},
-  ownerBadgeText: {fontSize: typeScale.micro, color: colors.link, fontWeight: weight.semibold},
+  ownerBadge: {
+    backgroundColor: colors.accentSoft, borderRadius: radius.pill,
+    paddingHorizontal: 7, paddingVertical: 2,
+  },
+  ownerBadgeText: {fontSize: 10, color: colors.accent, fontWeight: weight.bold, letterSpacing: 0.4, textTransform: 'uppercase'},
+  unreadBadge: {
+    backgroundColor: colors.accent, borderRadius: radius.pill,
+    paddingHorizontal: 7, paddingVertical: 1, flexShrink: 0,
+  },
+  unreadBadgeText: {color: '#fff', fontSize: 10.5, fontWeight: weight.bold, lineHeight: 16},
+  // Channel filter bar (bottom of channels tab)
+  channelFilterBar: {
+    flexDirection: 'row',
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    gap: 6,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+    backgroundColor: colors.surfaceAlt,
+  },
+  channelFilterChip: {
+    flex: 1,
+    paddingVertical: 7,
+    borderRadius: radius.pill,
+    borderWidth: 1, borderColor: colors.borderLight,
+    alignItems: 'center',
+  },
+  channelFilterChipActive: {backgroundColor: colors.accent, borderColor: colors.accent},
+  channelFilterText: {fontSize: 11.5, color: colors.textSecondary, fontWeight: weight.semibold},
+  channelFilterTextActive: {color: '#fff'},
+  // Legacy — keep for other callers
+  groupBadge: {backgroundColor: colors.tagBg, borderRadius: radius.pill, paddingHorizontal: 6, paddingVertical: 2},
+  groupBadgeText: {color: colors.accent, fontSize: typeScale.micro, fontWeight: weight.bold},
+  groupChevron: {color: colors.textMuted, fontSize: typeScale.subheading},
   subBtn: {borderRadius: radius.pill, paddingHorizontal: space.md, paddingVertical: 4, borderWidth: 1, borderColor: colors.accent},
   subBtnActive: {backgroundColor: colors.accent, borderColor: colors.accent},
   subBtnText: {fontSize: typeScale.micro, color: colors.accent, fontWeight: weight.semibold},
   subBtnTextActive: {color: colors.onAccent},
-  // Channel filter bar (bottom of channels tab)
-  channelFilterBar: {
-    flexDirection: 'row',
-    paddingHorizontal: space.md,
-    paddingVertical: 8,
-    gap: 8,
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
-  },
-  channelFilterChip: {
-    paddingHorizontal: 12, paddingVertical: 6,
-    borderRadius: radius.pill,
-    borderWidth: 1, borderColor: colors.border,
-  },
-  channelFilterChipActive: {backgroundColor: colors.accentSoft, borderColor: colors.accent},
-  channelFilterText: {fontSize: 13, color: colors.textSecondary, fontWeight: weight.semibold},
-  channelFilterTextActive: {color: colors.accent},
   empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.xl},
   emptyText: {color: colors.textSecondary, fontSize: 14},
 
