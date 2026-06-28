@@ -16,9 +16,13 @@ import {PinVault, type HashFn} from '../lock/pin';
 import {LockController, type UnlockOutcome} from '../lock/controller';
 import {performDuressWipe} from '../lock/duress';
 import {Identity} from '../keys/identity';
-import type {SecureStorage} from '../keys/keystore';
+import {KeyStore, type SecureStorage} from '../keys/keystore';
+import {KeyRing, newSlotId, type KeySlot} from '../keys/keyRing';
 import {wipeEncryptedCache} from '../nostr/sqliteFactory';
 import type {EventStore} from '../nostr/store';
+
+/** Narrow interface used to detect whether a store supports per-kind version counters. */
+type StoreWithVersion = {versionOf(kinds: readonly number[]): number};
 import {buildFeed, type Feed} from '../feed/feed';
 import {publishPost, publishArticle} from '../feed/compose';
 import {getMediaService} from '../media/mediaService';
@@ -29,6 +33,7 @@ import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '
 import {buildChannelComment, buildPostComment} from '../feed/comments';
 import {buildPoll, buildPollVote} from '../feed/polls';
 import {buildSubscriptionList, subscribedChannelIds} from '../channels/subscriptions';
+import {buildBookmarkList, bookmarkedPostIds} from '../feed/bookmarks';
 import {DraftStore} from '../feed/drafts';
 import {
   DisplayNameStore,
@@ -91,7 +96,7 @@ import {currentModerators, currentLimits} from '../moderation/organizerConfig';
 import {quotaFor, limitMessage, type LimitCategory} from '../moderation/limits';
 import {SessionManager} from '../onboarding/session';
 import type {Session} from '../onboarding/enrollment';
-import {CommunityStore, toEnrolledCommunity, type EnrolledCommunity} from '../communities/communityStore';
+import {CommunityStore, communityId, toEnrolledCommunity, type EnrolledCommunity} from '../communities/communityStore';
 import {
   KIND_TAG_POLICY,
   TAG_POLICY_D_TAG,
@@ -101,7 +106,7 @@ import {
 } from '../feed/tagPolicy';
 import {buildThread, partitionThread, type CommentNode} from '../feed/thread';
 import {buildVoiceMessage, type VoiceMessage, type VoiceRoot} from '../feed/voice';
-import {buildRemoveReport, buildRestore} from '../moderation/report';
+import {buildRemoveReport, buildRestore, type ReportType} from '../moderation/report';
 import {moderatorHides, isModeratorHidden} from '../moderation/filter';
 import {buildModLog, type ModLogEntry} from '../moderation/modlog';
 import {buildMuteList, blockedPubkeys, ownerReportedIds, channelOwnerOf} from '../moderation/ownerComments';
@@ -161,6 +166,10 @@ export interface AppSnapshot {
   tagPolicy: TagPolicy;
   /** Whether the organizer permits NIP-A0 voice messages (gates the voice UI). */
   allowVoice: boolean;
+  /** Last relay rejection message (e.g. "rate-limited: 5 posts today"). Clears on next success. */
+  lastPublishError?: string;
+  /** NIP-51 kind-10003 bookmarked post ids for the current user. */
+  bookmarkedPostIds: readonly string[];
 }
 
 export class AppRuntime {
@@ -170,6 +179,8 @@ export class AppRuntime {
   private readonly lockController: LockController | null;
   /** Persisted set of joined communities + which one is active (the active relay source). */
   private readonly communities: CommunityStore | null;
+  /** Multi-identity key ring: one slot per enrolled (key, community) pair + the active slot. */
+  private readonly keyRing: KeyRing | null;
   private readonly sessions = new SessionManager();
   // `urgent` is true for user-initiated changes (post/vote/lock/nav) that must render immediately,
   // and false for the throttled relay firehose — which the host can choose to apply off the
@@ -186,6 +197,7 @@ export class AppRuntime {
   private readonly confirmTimers = new Set<ReturnType<typeof setTimeout>>();
   private enrolled = false;
   private pinEnabled = true;
+  private _lastPublishError: string | undefined;
   private tagPolicy: TagPolicy = DEFAULT_TAG_POLICY;
   /** Organizer Nostr pubkey for the active community — used to validate kind-30078 updates. */
   private activeOrganizerPubkey: string | undefined;
@@ -284,8 +296,10 @@ export class AppRuntime {
       this.identity = new Identity(deps.secureStorage);
       this.pins = new PinVault(deps.secureStorage, deps.hash);
       this.communities = new CommunityStore(deps.secureStorage);
+      this.keyRing = new KeyRing(deps.secureStorage);
       const duressStorage = deps.secureStorage;
       const communities = this.communities;
+      const keyRing = this.keyRing;
       this.lockController = new LockController(this.pins, this.autolock, () =>
         performDuressWipe({
           identity: this.identity!,
@@ -295,14 +309,22 @@ export class AppRuntime {
           // forensically recovered (no-op on builds without the native store).
           cacheFile: {wipe: () => wipeEncryptedCache(duressStorage)},
           session: this.sessions,
-          // Wipe the joined-community list too, so duress leaves a true fresh-install state.
-          extra: () => communities.clear(),
+          // Wipe the joined-community list AND every key-ring slot (incl. each slot's secret key),
+          // so duress leaves a true fresh-install state.
+          extra: async () => {
+            await communities.clear();
+            for (const slot of await keyRing.listSlots()) {
+              await new KeyStore(duressStorage, slot.id).reset();
+            }
+            await keyRing.clear();
+          },
         }),
       );
     } else {
       this.identity = null;
       this.pins = null;
       this.communities = null;
+      this.keyRing = null;
       this.lockController = null;
     }
   }
@@ -480,6 +502,7 @@ export class AppRuntime {
     try {
       const result = await this.deps.publish?.(event);
       if (result?.accepted) {
+        this._lastPublishError = undefined;
         await this.outbox.markAccepted(event.id);
         // Posts/votes/comments echo back to us via the firehose (→ 5/5 on receipt). Channel
         // broadcasts and DM gift wraps do NOT echo to the sender, so complete them on OK.
@@ -487,6 +510,7 @@ export class AppRuntime {
           await this.confirmDelivery(event.id);
         }
       } else {
+        if (result?.message) this._lastPublishError = result.message;
         await this.outbox.markFailed(event.id);
       }
     } catch {
@@ -602,6 +626,8 @@ export class AppRuntime {
       allowVoice:
         this.enrolled &&
         currentLimits(this.deps.store, this.deps.organizerNpub)?.allowVoice === true,
+      lastPublishError: this._lastPublishError,
+      bookmarkedPostIds: this.enrolled ? bookmarkedPostIds(this.deps.store, this.myPubkey) : [],
     };
   }
 
@@ -617,8 +643,8 @@ export class AppRuntime {
    * channel subscription) don't need a feed recompute and correctly get a cache hit.
    */
   private _cachedBuildFeed(moderators: readonly string[]): Feed {
-    if ('versionOf' in this.deps.store && typeof (this.deps.store as {versionOf: unknown}).versionOf === 'function') {
-      const storeV = this.deps.store as {versionOf: (kinds: readonly number[]) => number};
+    if ('versionOf' in this.deps.store && typeof (this.deps.store as StoreWithVersion).versionOf === 'function') {
+      const storeV = this.deps.store as StoreWithVersion;
       const feedVer = storeV.versionOf(AppRuntime.FEED_KINDS);
       // Represent moderator identity as a sorted join of their npubs. Sorted so the key is
       // stable regardless of the order returned by moderatorNpubs().
@@ -917,6 +943,32 @@ export class AppRuntime {
     current.delete(channelId);
     const event = await this.identity.sign(buildSubscriptionList([...current]));
     await this.publishOptimistic(event);
+  }
+
+  /** Toggle a NIP-51 bookmark on a post (kind-10003). Republishes the updated list. */
+  async toggleBookmark(postId: string): Promise<void> {
+    if (!this.identity) return;
+    const current = new Set(bookmarkedPostIds(this.deps.store, this.myPubkey));
+    if (current.has(postId)) {
+      current.delete(postId);
+    } else {
+      current.add(postId);
+    }
+    const event = await this.identity.sign(buildBookmarkList([...current]));
+    await this.publishOptimistic(event);
+  }
+
+  /** Whether the user has bookmarked a post. */
+  isBookmarked(postId: string): boolean {
+    return bookmarkedPostIds(this.deps.store, this.myPubkey).includes(postId);
+  }
+
+  /** Submit a NIP-56 user report (kind-1984) to the relay for organizer review. */
+  async reportPost(postId: string, authorPubkey: string, reportType: ReportType = 'other', reason?: string): Promise<void> {
+    if (!this.identity) return;
+    const unsigned = buildRemoveReport(postId, {authorPubkey, reportType, reason});
+    const event = await this.identity.sign(unsigned);
+    await this.deliver(event);
   }
 
   /** Create a channel owned by this account (§3.7), publish it, and cache it. */
@@ -1323,6 +1375,50 @@ export class AppRuntime {
     this.emit();
   }
 
+  /** All identities in the key ring + which slot is active — for the Settings identity switcher. */
+  async listKeySlots(): Promise<{slots: KeySlot[]; activeId: string | null}> {
+    if (!this.keyRing) return {slots: [], activeId: null};
+    const [slots, activeId] = await Promise.all([
+      this.keyRing.listSlots(),
+      this.keyRing.getActiveSlotId(),
+    ]);
+    return {slots, activeId};
+  }
+
+  /**
+   * Switch the active identity (key-ring slot). Persists the new active slot, points the active
+   * community at the slot's relay so the existing relay-reconnect path picks up the new connection,
+   * and re-initialises the in-memory session state for the new identity.
+   *
+   * Re-initialisation: each identity has its own secret key (namespaced under the slot id) and its
+   * own DM inbox, so we clear the per-session DM/decrypt caches and rebuild from the new identity's
+   * persisted state via init(). The host additionally reconnects the relay after switchCommunity
+   * makes the slot's community active (same path the community switcher uses).
+   */
+  async switchIdentity(slotId: string): Promise<void> {
+    if (!this.keyRing) {
+      throw new Error('secure storage unavailable; cannot switch identity on this build');
+    }
+    const slots = await this.keyRing.listSlots();
+    const slot = slots.find(s => s.id === slotId);
+    if (!slot) {
+      throw new Error(`no key-ring slot ${slotId}`);
+    }
+    await this.keyRing.setActiveSlot(slotId);
+    // Point the active community at this identity's relay so the relay-reconnect path (driven by
+    // the host after switchCommunity) connects to the right place.
+    if (this.communities) {
+      await this.communities.setActive(communityId(slot.relayUrl));
+    }
+    // Reset per-session identity state, then re-initialise against the now-active slot's persisted
+    // data (inbox, pubkey, policy). This is the in-process equivalent of a restart for the switch.
+    this.sentByPeer.clear();
+    this.decryptedWraps.clear();
+    this.seenWrapIds.clear();
+    this.inbox = [];
+    await this.init();
+  }
+
   /** Finish onboarding: publish the binding event, store key + credential, set PINs. */
   async completeEnrollment(
     session: Session,
@@ -1337,6 +1433,21 @@ export class AppRuntime {
     // between here and publish can be retried automatically on reconnect.
     await storePendingBind(this.deps.secureStorage, session.bindingEvent);
     await this.identity.enroll(session.secretKey, session.relayUrl, session.credential);
+    // Register this identity in the multi-identity key ring (one slot per enrolled key+community).
+    // The secret key is additionally written under the slot's namespace so a future switch can read
+    // it back; the legacy single-identity key (used by `Identity` today) is left untouched, so
+    // single-identity behaviour is unchanged.
+    if (this.keyRing) {
+      const slot: KeySlot = {
+        id: newSlotId(),
+        communityName: session.community.name ?? session.community.organizerLabel ?? 'Community',
+        relayUrl: session.relayUrl,
+        enrolledAt: Math.floor(Date.now() / 1000),
+        npub: session.npub,
+      };
+      await new KeyStore(this.deps.secureStorage, slot.id).enroll(session.secretKey);
+      await this.keyRing.addSlot(slot);
+    }
     // Record the community (relay + organizer identity) and make it active, so the app talks
     // to this community's relay rather than the build-time default.
     await this.communities?.upsert(toEnrolledCommunity(session.community));
@@ -1397,6 +1508,15 @@ export class AppRuntime {
   async verifyPin(pin: string): Promise<boolean> {
     if (!this.pins) return false;
     return (await this.pins.verify(pin)) === 'standard';
+  }
+
+  /**
+   * Export the raw hex secret key for the paper-key backup flow (Settings → Key backup).
+   * Gated in the UI behind PIN re-entry. The value is secret — never logged, persisted, or sent.
+   */
+  async exportPrivkey(): Promise<string> {
+    if (!this.identity) throw new Error('no identity enrolled');
+    return this.identity.exportPrivkey();
   }
 
   /**
@@ -1548,7 +1668,7 @@ export class AppRuntime {
     return out;
   }
 
-  async post(content: string, tags: string[] = [], title?: string, label?: PostLabel): Promise<void> {
+  async post(content: string, tags: string[] = [], title?: string, label?: PostLabel, contentWarning?: string): Promise<void> {
     if (!this.identity) {
       return;
     }
@@ -1556,7 +1676,7 @@ export class AppRuntime {
     const body = this.withMyName(content);
     const event = title
       ? await publishArticle(this.identity, title, body, tags, undefined, label)
-      : await publishPost(this.identity, body, tags, this.mediaForContent(content));
+      : await publishPost(this.identity, body, tags, this.mediaForContent(content), contentWarning);
     await this.publishOptimistic(event);
   }
 

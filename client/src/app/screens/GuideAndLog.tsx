@@ -40,15 +40,16 @@ function GuideCard({
   guideText: string;
   guideTitle: string;
 }): React.JSX.Element {
-  const [guideExpanded, setGuideExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   return (
     <View style={s.guideCard}>
+      <Text style={s.guideEyebrow}>📌 FROM THE ORGANIZERS</Text>
       <Text style={s.guideTitle}>{guideTitle}</Text>
-      <Text style={s.guideBody} numberOfLines={guideExpanded ? undefined : GUIDE_PREVIEW_LINES}>
+      <Text style={s.guideBody} numberOfLines={expanded ? undefined : 5}>
         {guideText}
       </Text>
-      <Pressable onPress={() => setGuideExpanded(e => !e)} style={s.expandBtn}>
-        <Text style={s.expandBtnText}>{guideExpanded ? 'Show less ▲' : 'Continue reading ▼'}</Text>
+      <Pressable onPress={() => setExpanded(e => !e)} style={s.expandBtn}>
+        <Text style={s.expandBtnText}>{expanded ? 'Collapse' : 'Read full rules →'}</Text>
       </Pressable>
     </View>
   );
@@ -62,7 +63,6 @@ export function GuideAndLog({
   entries,
   onRestore,
 }: GuideAndLogProps): React.JSX.Element {
-  const [guideExpanded, setGuideExpanded] = useState(false);
   const hasGuide = !!guideText;
 
   // Rich path: full searchable/filterable mod log (Phase D), with the guide pinned above it.
@@ -77,25 +77,16 @@ export function GuideAndLog({
 
   return (
     <ScrollView style={s.root} contentContainerStyle={s.scroll}>
-      {/* ── Organizer guide (~3/4 of screen) ── */}
-      {hasGuide && (
-        <View style={s.guideCard}>
-          <Text style={s.guideTitle}>{guideTitle}</Text>
-          <Text
-            style={s.guideBody}
-            numberOfLines={guideExpanded ? undefined : GUIDE_PREVIEW_LINES}>
-            {guideText}
-          </Text>
-          <Pressable onPress={() => setGuideExpanded(e => !e)} style={s.expandBtn}>
-            <Text style={s.expandBtnText}>
-              {guideExpanded ? 'Show less ▲' : 'Continue reading ▼'}
-            </Text>
-          </Pressable>
-        </View>
-      )}
+      {/* ── Standing rules card ── */}
+      {hasGuide && <GuideCard guideText={guideText!} guideTitle={guideTitle} />}
 
       {/* ── Mod log ── */}
-      <Text style={s.logHeading}>Moderation Log</Text>
+      <View style={s.logHeader}>
+        <Text style={s.logHeading}>MODERATION LOG</Text>
+        {log.length > 0 && (
+          <Text style={s.logCount}>{log.length} actions</Text>
+        )}
+      </View>
       {log.length === 0 ? (
         <View style={s.empty}>
           <Text style={s.emptyText}>Nothing has been hidden.</Text>
@@ -120,40 +111,60 @@ const s = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
   scroll: {paddingBottom: space.xxl},
 
+  // Standing rules card: accent left border
   guideCard: {
-    margin: space.md,
-    padding: space.lg,
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
+    margin: 14,
+    padding: 14,
+    paddingLeft: 15,
+    backgroundColor: colors.surfaceAlt,
+    borderRadius: 12,
     borderWidth: 1,
     borderColor: colors.border,
+    borderLeftWidth: 3,
+    borderLeftColor: colors.accent,
+  },
+  guideEyebrow: {
+    fontSize: 11,
+    color: colors.textMuted,
+    fontWeight: weight.bold,
+    letterSpacing: 0.8,
+    marginBottom: 6,
   },
   guideTitle: {
-    fontSize: typeScale.heading,
+    fontSize: 17,
     fontWeight: weight.bold,
     color: colors.textPrimary,
-    marginBottom: space.md,
+    marginBottom: space.sm,
   },
   guideBody: {
-    fontSize: typeScale.body,
+    fontSize: 14.5,
     color: colors.textSecondary,
-    lineHeight: 22,
+    lineHeight: 23.5,
   },
   expandBtn: {marginTop: space.md, alignSelf: 'flex-start'},
   expandBtnText: {
-    fontSize: typeScale.label,
+    fontSize: 13.5,
     color: colors.accent,
-    fontWeight: weight.semibold,
+    fontWeight: weight.bold,
   },
 
-  logHeading: {
-    fontSize: typeScale.micro,
-    color: colors.textMuted,
-    fontWeight: weight.semibold,
-    letterSpacing: 0.8,
+  logHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
     paddingHorizontal: space.md,
     paddingTop: space.lg,
     paddingBottom: space.xs,
+  },
+  logHeading: {
+    fontSize: 11,
+    color: colors.textMuted,
+    fontWeight: weight.bold,
+    letterSpacing: 0.8,
+  },
+  logCount: {
+    fontSize: typeScale.caption,
+    color: colors.textMuted,
   },
   empty: {alignItems: 'center', padding: space.xl},
   emptyText: {color: colors.textSecondary, fontSize: 14},

@@ -7,7 +7,17 @@
  * Screens that still hardcode colours should migrate opportunistically.
  */
 import React, {createContext, useContext, useState, type ReactNode} from 'react';
+import {Platform} from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+
+// ── Font families ─────────────────────────────────────────────────────────────
+
+/** Serif family for the "Stiq." wordmark. */
+export const fontSerif = Platform.select({
+  ios: 'Georgia',
+  android: 'serif',
+  default: 'Georgia',
+});
 
 // ── Palettes ─────────────────────────────────────────────────────────────────
 
@@ -20,17 +30,18 @@ export const darkColors = {
   border: '#2c2c2e',
   borderLight: '#3a3a3c',
 
-  accent: '#3b82f6',
-  accentPressed: '#2b5fac',
-  accentSoft: 'rgba(59,130,246,0.18)',
+  // Cornflower accent — aligned to blue end of identity gradient (#7cb2ff, hue ~258)
+  accent: '#4f8eec',
+  accentPressed: '#3970c2',
+  accentSoft: 'rgba(79,142,236,0.18)',
   onAccent: '#ffffff',
 
   textPrimary: '#f5f5f7',
   textSecondary: '#98989e',
   textMuted: '#6c6c70',
 
-  link: '#9ecbff',
-  tagBg: '#1f2b3a',
+  link: '#9ec6ff',
+  tagBg: '#203149',
 
   success: '#4caf80',
   successBg: '#14361f',
@@ -38,6 +49,18 @@ export const darkColors = {
   warningBg: '#2a2010',
   danger: '#d4504e',
   dangerBg: '#3a1f1f',
+
+  // Post label accents (NIP-32 label types)
+  labelInsight: '#9ec6ff',
+  labelInsightBg: '#203149',
+  labelQuestion: '#c9a9ff',
+  labelQuestionBg: '#2a1f3a',
+  labelDiscussion: '#9ee6c4',
+  labelDiscussionBg: '#173026',
+  labelPersonal: '#ffc9a9',
+  labelPersonalBg: '#3a261f',
+  labelFun: '#ffe49e',
+  labelFunBg: '#332b14',
 } as const;
 
 export const lightColors = {
@@ -49,17 +72,17 @@ export const lightColors = {
   border: '#c6c6c8',
   borderLight: '#d1d1d6',
 
-  accent: '#2563eb',
-  accentPressed: '#1d4ed8',
-  accentSoft: 'rgba(37,99,235,0.16)',
+  accent: '#2d72d3',
+  accentPressed: '#215db3',
+  accentSoft: 'rgba(45,114,211,0.16)',
   onAccent: '#ffffff',
 
   textPrimary: '#1c1c1e',
   textSecondary: '#636366',
   textMuted: '#8e8e93',
 
-  link: '#2563eb',
-  tagBg: '#dbeafe',
+  link: '#2d72d3',
+  tagBg: '#d8e9ff',
 
   success: '#16a34a',
   successBg: '#dcfce7',
@@ -67,6 +90,18 @@ export const lightColors = {
   warningBg: '#fef3c7',
   danger: '#dc2626',
   dangerBg: '#fee2e2',
+
+  // Post label accents — lightened for light surfaces
+  labelInsight: '#2d72d3',
+  labelInsightBg: '#dbeafe',
+  labelQuestion: '#7c3aed',
+  labelQuestionBg: '#ede9fe',
+  labelDiscussion: '#047857',
+  labelDiscussionBg: '#d1fae5',
+  labelPersonal: '#b45309',
+  labelPersonalBg: '#fef3c7',
+  labelFun: '#92400e',
+  labelFunBg: '#fef9c3',
 } as const;
 
 // Structural union so both palettes satisfy it (required because `as const` creates distinct literal types)

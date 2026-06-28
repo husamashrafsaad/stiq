@@ -11,6 +11,7 @@ const profile: Profile = {
   about: 'builder',
   channels: [{id: 'c1', name: 'Ada News'}],
   posts: [],
+  ideaCount: 0,
 };
 
 it('renders a profile with its channels', () => {

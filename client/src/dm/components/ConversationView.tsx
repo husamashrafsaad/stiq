@@ -8,6 +8,7 @@ import {dmMuteId, isSourceMuted, toggleMute} from '../../notifications/notificat
 import {LinkChip} from '../../ui/LinkChip';
 import {NostrLinkPreview, type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import type {Conversation} from '../conversations';
+import type {DirectMessage} from '../dm';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import type {GradientSpec} from '../../media/gradient';
@@ -56,6 +57,31 @@ function splitText(text: string): DmPart[] {
   if (last < text.length) parts.push({type: 'text', value: text.slice(last)});
   return parts;
 }
+
+const DmBubble = React.memo(function DmBubble({
+  item,
+  isMine,
+  onGetEvent,
+}: {
+  item: DirectMessage;
+  isMine: boolean;
+  onGetEvent?: (id: string) => NostrEventSummary | null;
+}): React.JSX.Element {
+  const statusIcon =
+    item.status === 'sending' ? ' ·' :
+    item.status === 'failed' ? ' ✕' :
+    item.status === 'sent' ? ' ✓' : '';
+  return (
+    <View style={[s.bubble, isMine ? s.mine : s.theirs]}>
+      <DmMessageBody text={item.text} isMine={isMine} onGetEvent={onGetEvent} />
+      {isMine && statusIcon ? (
+        <Text style={[s.status, item.status === 'failed' && s.statusFailed]}>
+          {statusIcon}
+        </Text>
+      ) : null}
+    </View>
+  );
+});
 
 function DmMessageBody({
   text,
@@ -149,23 +175,9 @@ export function ConversationView({
         data={conversation.messages}
         keyExtractor={m => m.id}
         contentContainerStyle={s.list}
-        renderItem={({item}) => {
-          const isMine = item.sender === selfPubkey;
-          const statusIcon =
-            item.status === 'sending' ? ' ·' :
-            item.status === 'failed' ? ' ✕' :
-            item.status === 'sent' ? ' ✓' : '';
-          return (
-            <View style={[s.bubble, isMine ? s.mine : s.theirs]}>
-              <DmMessageBody text={item.text} isMine={isMine} onGetEvent={onGetEvent} />
-              {isMine && statusIcon ? (
-                <Text style={[s.status, item.status === 'failed' && s.statusFailed]}>
-                  {statusIcon}
-                </Text>
-              ) : null}
-            </View>
-          );
-        }}
+        renderItem={({item}) => (
+          <DmBubble item={item} isMine={item.sender === selfPubkey} onGetEvent={onGetEvent} />
+        )}
       />
 
       {/* Composer */}

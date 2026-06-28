@@ -37,6 +37,7 @@ import {createFeedAndDmPlan, buildFeedFilter, FEED_KINDS} from './src/nostr/subs
 import {createTorRelaySocket} from './src/nostr/torSocket';
 import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, RELAY_SUPPORTS_NIP29} from './src/config';
 import {DEFAULT_TAG_POLICY} from './src/feed/tagPolicy';
+import type {PostLabel} from './src/feed/labels';
 import {runCredentialExchange, type ExchangeResult} from './src/onboarding/exchange';
 import {RealBlindRsa} from './src/onboarding/realBlindRsa';
 import type {Community} from './src/onboarding/community';
@@ -58,6 +59,17 @@ import {
 import {workManager} from './src/background/syncTask';
 import type {Draft, DraftStoreApi} from './src/feed/drafts';
 import {setMediaService, createMediaService} from './src/media/mediaService';
+import {setNotificationProvider} from './src/notifications/notifications';
+
+// @notifee/react-native requires its native module to be compiled into the APK. Guard the
+// import so the app launches (with notifications silently disabled) when the native module
+// is absent (e.g. APKs built before notifee was added to the native build).
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let notifee: any = null;
+try {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  notifee = require('@notifee/react-native').default;
+} catch { /* native module not linked — notifications are a no-op */ }
 
 function tryCreateSecureStorage(): SecureStorage | null {
   try {
@@ -94,6 +106,7 @@ const INITIAL: AppSnapshot = {
   sendStatus: new Map(),
   tagPolicy: DEFAULT_TAG_POLICY,
   allowVoice: false,
+  bookmarkedPostIds: [],
 };
 
 function App(): React.JSX.Element {
@@ -727,21 +740,15 @@ function App(): React.JSX.Element {
         return;
       }
 
-      // Local notifications are wired through src/notifications/notifications.ts via a provider.
-      // The delivery backend (@notifee/react-native) is NOT installed in this build, so no provider
-      // is registered and every notify* call is a graceful no-op — the rest of the app (DM/channel/
-      // comment events in handleIncomingEvent) runs unchanged.
-      //
-      // To enable real notifications: `npm i @notifee/react-native`, rebuild Android, then register
-      // the provider here with a STATIC require (Metro only bundles statically-required modules, so
-      // a dynamic require can't substitute):
-      //
-      //   import notifee from '@notifee/react-native';
-      //   void notifee.createChannel({id: 'dm', name: 'Direct Messages'});
-      //   void notifee.createChannel({id: 'channel', name: 'Channel Broadcasts'});
-      //   void notifee.createChannel({id: 'comment', name: 'Comment Replies'});
-      //   setNotificationProvider((title, body, channelId) =>
-      //     notifee.displayNotification({title, body, android: {channelId, pressAction: {id: 'default'}}}));
+      // Register local notification delivery backend (@notifee/react-native) when available.
+      if (notifee) {
+        void notifee.createChannel({id: 'dm', name: 'Direct Messages'});
+        void notifee.createChannel({id: 'channel', name: 'Channel Broadcasts'});
+        void notifee.createChannel({id: 'comment', name: 'Comment Replies'});
+        setNotificationProvider(async (title: string, body: string, channelId: string) => {
+          await notifee.displayNotification({title, body, android: {channelId, pressAction: {id: 'default'}}});
+        });
+      }
 
       void runCascade();
       void runtime.init();
@@ -775,6 +782,30 @@ function App(): React.JSX.Element {
     forceRelayReconnectRef.current?.(newUrl);
   }, []);
 
+  const handleLoadKeySlots = useCallback(async () => {
+    return runtimeRef.current?.listKeySlots() ?? {slots: [], activeId: null};
+  }, []);
+
+  // Switch the active identity (key-ring slot): re-init the runtime against the new slot, then
+  // reconnect the relay to that identity's community (same path as the community switcher).
+  const handleSwitchIdentity = useCallback(async (slotId: string): Promise<void> => {
+    const runtime = runtimeRef.current;
+    if (!runtime) return;
+    await runtime.switchIdentity(slotId);
+    const newUrl = await runtime.activeRelayUrl(RELAY_ONION_WS);
+    forceRelayReconnectRef.current?.(newUrl);
+  }, []);
+
+  // Adding a new identity means running onboarding again for a second community. The full in-app
+  // re-onboarding flow is out of scope here; surface the next step rather than no-op.
+  const handleAddIdentity = useCallback((): void => {
+    Alert.alert(
+      'Add a new identity',
+      'To join another community, sign out and run the join flow with that community’s invite code. Your current identities stay saved on this device.',
+      [{text: 'OK'}],
+    );
+  }, []);
+
   return (
     <AppShell
       enrolled={snapshot.enrolled}
@@ -800,16 +831,21 @@ function App(): React.JSX.Element {
       }}
       onSetPinEnabled={enabled => { void runtimeRef.current?.setPinEnabled(enabled); }}
       onVerifyPin={async pin => (await runtimeRef.current?.verifyPin(pin)) ?? false}
+      onExportPrivkey={async () => {
+        const rt = runtimeRef.current;
+        if (!rt) throw new Error('app not ready');
+        return rt.exportPrivkey();
+      }}
       onWipe={() => { void runtimeRef.current?.wipeAllData(); }}
       onUserActivity={() => runtimeRef.current?.touch()}
       onSubmitPin={async pin =>
         (await runtimeRef.current?.submitPin(pin)) ?? 'rejected'
       }
-      onSubmit={(content, tags, title, label) => {
+      onSubmit={(content: string, tags: string[], title?: string, label?: PostLabel, contentWarning?: string) => {
         // Long-form articles (title set) are not rate-limited; plain notes are.
         const notice = title ? null : runtimeRef.current?.checkLimit('posts');
         if (notice) { Alert.alert('Limit reached', notice); return; }
-        void runtimeRef.current?.post(content, tags, title, label);
+        void runtimeRef.current?.post(content, tags, title, label, contentWarning);
       }}
       onUploadImage={base64 => {
         const rt = runtimeRef.current;
@@ -903,7 +939,7 @@ function App(): React.JSX.Element {
         void runtimeRef.current?.setPinnedComment(postId, postAuthorPubkey, postKind, content);
       }}
       onGetProfile={pubkey => runtimeRef.current?.getProfile(pubkey) ?? {
-        pubkey, npub: '', channels: [], posts: [],
+        pubkey, npub: '', channels: [], posts: [], ideaCount: 0,
       }}
       onGetEvent={id => runtimeRef.current?.getEvent(id) ?? null}
       onGetChannelThread={messageId => runtimeRef.current?.getChannelThread(messageId) ?? []}
@@ -934,8 +970,23 @@ function App(): React.JSX.Element {
       tagPolicy={snapshot.tagPolicy}
       allowVoice={snapshot.allowVoice}
       onPostVoice={voice => runtimeRef.current?.postVoice(voice) ?? Promise.resolve()}
+      lastPublishError={snapshot.lastPublishError}
+      bookmarkedPostIds={snapshot.bookmarkedPostIds}
+      onToggleBookmark={(postId: string) => { void runtimeRef.current?.toggleBookmark(postId); }}
+      onReportPost={(postId: string, authorPubkey: string) => {
+        Alert.alert('Report to organizers', 'Why are you reporting this post?', [
+          {text: 'Spam', onPress: () => { void runtimeRef.current?.reportPost(postId, authorPubkey, 'spam'); }},
+          {text: 'Profanity', onPress: () => { void runtimeRef.current?.reportPost(postId, authorPubkey, 'profanity'); }},
+          {text: 'Illegal content', onPress: () => { void runtimeRef.current?.reportPost(postId, authorPubkey, 'illegal'); }},
+          {text: 'Other', onPress: () => { void runtimeRef.current?.reportPost(postId, authorPubkey, 'other'); }},
+          {text: 'Cancel', style: 'cancel'},
+        ]);
+      }}
       onLoadCommunities={handleLoadCommunities}
       onSwitchCommunity={id => { void handleSwitchCommunity(id); }}
+      onLoadKeySlots={handleLoadKeySlots}
+      onSwitchIdentity={id => { void handleSwitchIdentity(id); }}
+      onAddIdentity={handleAddIdentity}
       onGetBlossomEndpoint={() => runtimeRef.current?.getBlossomEndpoint() ?? ''}
       onSetBlossomEndpoint={url => { void runtimeRef.current?.setBlossomEndpoint(url); }}
     />

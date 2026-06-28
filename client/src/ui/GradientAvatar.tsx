@@ -6,9 +6,18 @@
  */
 import React, {useId, useMemo} from 'react';
 import {StyleSheet, View, type StyleProp, type ViewStyle} from 'react-native';
-import Svg, {Defs, LinearGradient, RadialGradient, Rect, Stop} from 'react-native-svg';
+import Svg, {ClipPath, Defs, LinearGradient, Polygon, RadialGradient, Rect, Stop} from 'react-native-svg';
 import {gradientFromSeed, normalizeHex, type GradientSpec} from '../media/gradient';
 import {colors} from './theme';
+
+/**
+ * Avatar shape variants matching the design spec:
+ * - 'circle'   — DMs (perfect circle)
+ * - 'square'   — Public NIP-53 channels (17% rounded square)
+ * - 'hexagon'  — NIP-29 groups (pointy-top hexagon polygon)
+ * - 'diamond'  — Private NIP-29 groups (72%-size rotated square, 26% radius)
+ */
+export type AvatarShape = 'circle' | 'square' | 'hexagon' | 'diamond';
 
 export interface GradientAvatarProps {
   /** Explicit gradient spec. Takes precedence over `seed`. */
@@ -16,7 +25,13 @@ export interface GradientAvatarProps {
   /** Seed (pubkey/handle) used to derive a stable gradient when no spec is given. */
   seed?: string;
   size?: number;
-  /** Corner radius. Defaults to a full circle (size/2); pass a number for rounded-square (channels). */
+  /**
+   * Shape variant. When provided, overrides `radius`:
+   *   circle  → DMs; square → channels; hexagon → groups; diamond → private groups.
+   * Falls back to `radius` prop when omitted (legacy behavior).
+   */
+  shape?: AvatarShape;
+  /** Corner radius. Used only when `shape` is omitted. Defaults to full circle (size/2). */
   radius?: number;
   /** Adds a subtle separating halo (used on overlapping/over-surface placements). */
   ring?: boolean;
@@ -39,18 +54,34 @@ function offsetFor(i: number, n: number): number {
   return n <= 1 ? 0 : i / (n - 1);
 }
 
+// Pointy-top hexagon polygon points from the design spec:
+// polygon(50% 0%, 93.3% 25%, 93.3% 75%, 50% 100%, 6.7% 75%, 6.7% 25%)
+function hexPoints(s: number): string {
+  const pts: [number, number][] = [
+    [s * 0.5,   0],
+    [s * 0.933, s * 0.25],
+    [s * 0.933, s * 0.75],
+    [s * 0.5,   s],
+    [s * 0.067, s * 0.75],
+    [s * 0.067, s * 0.25],
+  ];
+  return pts.map(([x, y]) => `${x},${y}`).join(' ');
+}
+
 export const GradientAvatar = React.memo(function GradientAvatar({
   gradient,
   seed = '',
   size = 32,
+  shape,
   radius,
   ring = false,
   style,
 }: GradientAvatarProps): React.JSX.Element {
   const spec = resolveSpec(gradient, seed);
-  const corner = radius ?? size / 2;
-  // Unique, stable gradient id for <Defs> (sanitised — useId() can contain ':').
-  const gid = `g${useId().replace(/[^a-zA-Z0-9_]/g, '')}`;
+  // Unique, stable ids for <Defs> (sanitised — useId() can contain ':').
+  const uid = useId().replace(/[^a-zA-Z0-9_]/g, '');
+  const gid = `g${uid}`;
+  const clipId = `c${uid}`;
 
   const stops = useMemo(() => {
     const list = (spec.stops.length ? spec.stops : ['#3a4150', '#222834']).map(normalizeHex);
@@ -68,22 +99,70 @@ export const GradientAvatar = React.memo(function GradientAvatar({
   const x2 = 0.5 + dx * 0.5;
   const y2 = 0.5 + dy * 0.5;
 
+  // Resolve corner radius from shape or explicit radius prop.
+  let corner: number;
+  if (shape === 'circle') { corner = size / 2; }
+  else if (shape === 'square') { corner = Math.round(size * 0.17); }
+  else { corner = radius ?? size / 2; }
+
+  // For diamond: inner square side + radius
+  const diamondSide = Math.round(size * 0.72);
+  const diamondRx   = Math.round(diamondSide * 0.26);
+  const cx = size / 2;
+  const cy = size / 2;
+
+  const gradientDef = spec.type === 'radial' ? (
+    <RadialGradient id={gid} cx="0.3" cy="0.28" r="1.0" fx="0.3" fy="0.28">
+      {stops}
+    </RadialGradient>
+  ) : (
+    <LinearGradient id={gid} x1={x1} y1={y1} x2={x2} y2={y2}>
+      {stops}
+    </LinearGradient>
+  );
+
+  let svgContent: React.ReactNode;
+  if (shape === 'hexagon') {
+    svgContent = (
+      <>
+        <Defs>
+          {gradientDef}
+          <ClipPath id={clipId}>
+            <Polygon points={hexPoints(size)} />
+          </ClipPath>
+        </Defs>
+        <Rect x={0} y={0} width={size} height={size} fill={`url(#${gid})`} clipPath={`url(#${clipId})`} />
+      </>
+    );
+  } else if (shape === 'diamond') {
+    svgContent = (
+      <>
+        <Defs>{gradientDef}</Defs>
+        <Rect
+          x={cx - diamondSide / 2}
+          y={cy - diamondSide / 2}
+          width={diamondSide}
+          height={diamondSide}
+          rx={diamondRx}
+          ry={diamondRx}
+          fill={`url(#${gid})`}
+          transform={`rotate(45, ${cx}, ${cy})`}
+        />
+      </>
+    );
+  } else {
+    svgContent = (
+      <>
+        <Defs>{gradientDef}</Defs>
+        <Rect x={0} y={0} width={size} height={size} rx={corner} ry={corner} fill={`url(#${gid})`} />
+      </>
+    );
+  }
+
   const avatar = (
     <View style={[{width: size, height: size}, style]} accessibilityLabel="identity gradient">
       <Svg width={size} height={size}>
-        <Defs>
-          {spec.type === 'radial' ? (
-            // Mirrors the design's `radial-gradient(circle at 30% 28%, …)`.
-            <RadialGradient id={gid} cx="0.3" cy="0.28" r="1.0" fx="0.3" fy="0.28">
-              {stops}
-            </RadialGradient>
-          ) : (
-            <LinearGradient id={gid} x1={x1} y1={y1} x2={x2} y2={y2}>
-              {stops}
-            </LinearGradient>
-          )}
-        </Defs>
-        <Rect x={0} y={0} width={size} height={size} rx={corner} ry={corner} fill={`url(#${gid})`} />
+        {svgContent}
       </Svg>
     </View>
   );

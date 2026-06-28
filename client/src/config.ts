@@ -29,7 +29,7 @@ export const AUTO_LOCK_MS = 5 * 60_000; // 5 minutes
  * back automatically to the legacy plan on any reconciliation error, so this is safe to toggle.
  * Default OFF until validated on-device (Phase B); flip to true to enable reconciled sync.
  */
-export const NEGENTROPY_SYNC = false as boolean;
+export const NEGENTROPY_SYNC = true as boolean;
 
 /**
  * Whether this build's relay supports NIP-29 relay-managed groups. Gates the "Managed group"

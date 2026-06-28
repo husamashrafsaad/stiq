@@ -1,15 +1,13 @@
 /**
  * PostCard — one feed card. Presentational only.
  *
- * Articles (kind 30023) show a bold title + "ARTICLE" badge.
- * Body is clamped to MAX_BODY_LINES; tapping opens the full post.
- * Optimistic send status shown in the header until relay acknowledges.
- * Images at feedIndex < 10 auto-load; beyond that a tap-to-load card is shown.
- * 3-dot menu copies the shareable NIP-19 identifier to clipboard.
+ * Body is clamped to 2 lines; tapping opens the full thread.
+ * Voting UI lives in the thread view — score is display-only on the card.
  */
 import React, {useState} from 'react';
 import {Modal, Pressable, StyleSheet, Text, View} from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
+import Svg, {Defs, LinearGradient as SvgLinearGradient, Rect, Stop} from 'react-native-svg';
 import type {FeedItem} from '../feed';
 import type {VoteDirection} from '../voting';
 import type {SendStatus} from '../../nostr/outbox';
@@ -21,47 +19,66 @@ import {LABEL_META} from '../labels';
 import {PollCard} from './PollCard';
 import {VoicePlayer} from './VoicePlayer';
 
-const MAX_BODY_LINES = 6;
+function shortNpub(npub: string): string {
+  return npub.length > 16 ? `${npub.slice(0, 8)}…${npub.slice(-4)}` : npub;
+}
+
+function relTime(ts: number): string {
+  const diff = Math.floor(Date.now() / 1000) - ts;
+  if (diff < 60) return 'now';
+  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
+  if (diff < 2592000) return `${Math.floor(diff / 86400)}d`;
+  return `${Math.floor(diff / 2592000)}mo`;
+}
 
 export interface PostCardProps {
   item: FeedItem;
-  /** Zero-based position in the current feed — drives lazy image loading. */
+  /** Zero-based position in the current feed. */
   feedIndex?: number;
   /** Optimistic delivery status (drives the progress ring). */
   status?: SendStatus;
+  /** Kept for prop compat; voting UI lives in thread view, not the card. */
   onVote?: (direction: VoteDirection) => void;
   onPress?: () => void;
   onRetry?: () => void;
   onCancel?: () => void;
   onAuthorPress?: () => void;
-  /** Cast/replace a vote on a poll post (NIP-88). */
   onVotePoll?: (optionIds: string[]) => void;
-  /** Resolve a quoted post for an inline embed card (NIP-18/27). */
   onLookupEvent?: (id: string) => import('../../ui/NostrLinkPreview').NostrEventSummary | null;
-  /** Open a quoted post when its embed is tapped. */
   onOpenNostrPost?: (id: string) => void;
-  /** Moderator actions (shown in the ⋯ menu only when the viewer is a moderator). */
   moderator?: {
-    /** True when this post is already hidden (show "Restore" instead of "Hide"). */
     hidden?: boolean;
     onHide?: () => void;
     onRestore?: () => void;
     onHideUser?: () => void;
   };
+  isBookmarked?: boolean;
+  onToggleBookmark?: () => void;
+  onReportPost?: () => void;
 }
 
-function shortNpub(npub: string): string {
-  return npub.length > 16 ? `${npub.slice(0, 12)}…${npub.slice(-4)}` : npub;
-}
-
-export const PostCard = React.memo(function PostCard({item, feedIndex = 0, status, onVote, onPress, onRetry, onCancel, onAuthorPress, onVotePoll, onLookupEvent, onOpenNostrPost, moderator}: PostCardProps): React.JSX.Element {
+export const PostCard = React.memo(function PostCard({
+  item,
+  status,
+  onPress,
+  onRetry,
+  onCancel,
+  onAuthorPress,
+  onVotePoll,
+  onLookupEvent,
+  onOpenNostrPost,
+  moderator,
+  isBookmarked,
+  onToggleBookmark,
+  onReportPost,
+}: PostCardProps): React.JSX.Element {
   const labelMeta = item.label ? LABEL_META[item.label] : null;
   const [menuOpen, setMenuOpen] = useState(false);
   const [copied, setCopied] = useState(false);
-
+  const [cwRevealed, setCwRevealed] = useState(false);
 
   const copyLink = (): void => {
-    // Copy as a nostr: URI so pasting it into a composer renders an embed card.
     const uri = item.identifier.startsWith('nostr:') ? item.identifier : `nostr:${item.identifier}`;
     Clipboard.setString(uri);
     setCopied(true);
@@ -69,56 +86,48 @@ export const PostCard = React.memo(function PostCard({item, feedIndex = 0, statu
     setTimeout(() => setCopied(false), 2000);
   };
 
+  const scoreText = item.score > 0 ? `+${item.score}` : `${item.score}`;
+
   return (
     <Pressable style={s.card} onPress={onPress} android_ripple={{color: '#ffffff08'}}>
-      {/* Header: author + type label + send indicator + 3-dot menu */}
+      {/* Author row: small dot + name + npub */}
       <View style={s.headerRow}>
         <Pressable onPress={onAuthorPress} hitSlop={8} style={s.authorBlock}>
-          <GradientAvatar gradient={item.authorGradient} seed={item.author} size={44} />
-          <View style={s.authorText}>
+          <GradientAvatar gradient={item.authorGradient} seed={item.author} size={20} />
+          <View style={s.authorTextRow}>
             {item.authorName ? (
-              <>
-                <Text style={s.authorName} numberOfLines={1}>{item.authorName}</Text>
-                <Text style={s.authorNpub} numberOfLines={1}>{shortNpub(item.author)}</Text>
-              </>
-            ) : (
-              <Text style={s.author} numberOfLines={1}>{shortNpub(item.author)}</Text>
-            )}
+              <Text style={s.authorName} numberOfLines={1}>{item.authorName}</Text>
+            ) : null}
+            <Text style={s.authorNpub} numberOfLines={1}>{shortNpub(item.author)}</Text>
           </View>
         </Pressable>
-        <View style={s.headerRight}>
-          {labelMeta && (
-            <View style={[s.labelBadge, {backgroundColor: labelMeta.bg}]}>
-              <Text style={[s.labelBadgeText, {color: labelMeta.color}]}>{labelMeta.text}</Text>
-            </View>
-          )}
-          <SendProgress status={status} onRetry={onRetry} onCancel={onCancel} />
-          <Pressable style={s.menuBtn} onPress={() => setMenuOpen(true)} hitSlop={8}>
-            <Text style={s.menuDots}>{copied ? '✓' : '⋯'}</Text>
-          </Pressable>
-        </View>
+        <SendProgress status={status} onRetry={onRetry} onCancel={onCancel} />
       </View>
 
-      {/* Article title + summary */}
+      {/* Title + summary */}
       {item.title ? <Text style={s.title}>{item.title}</Text> : null}
       {item.summary ? <Text style={s.summary}>{item.summary}</Text> : null}
 
-      {/* Voice message, poll, or normal body (clamped) */}
-      {item.voice ? (
+      {/* Body: voice / poll / rich text (2-line clamp) */}
+      {item.contentWarning && !cwRevealed ? (
+        <Pressable style={s.cwBanner} onPress={() => setCwRevealed(true)}>
+          <Text style={s.cwLabel}>⚠ Content warning{item.contentWarning ? `: ${item.contentWarning}` : ''}</Text>
+          <Text style={s.cwTap}>Tap to reveal</Text>
+        </Pressable>
+      ) : item.voice ? (
         <VoicePlayer voice={item.voice} />
       ) : item.poll ? (
         <PollCard question={item.content} poll={item.poll} onVote={onVotePoll} />
       ) : (
         <RichText
           style={s.content}
-          numberOfLines={MAX_BODY_LINES}
+          numberOfLines={2}
           content={item.content}
           imageMetas={item.images}
           onLookupEvent={onLookupEvent}
           onOpenNostrPost={onOpenNostrPost}
         />
       )}
-
 
       {/* Tags */}
       {item.tags.length > 0 && (
@@ -129,22 +138,39 @@ export const PostCard = React.memo(function PostCard({item, feedIndex = 0, statu
         </View>
       )}
 
-      {/* Footer: vote + comment count */}
+      {/* Footer: score · ideas · time | label + menu */}
       <View style={s.footer}>
-        <Pressable
-          style={s.voteBtn}
-          onPress={onVote ? () => onVote('up') : undefined}
-          hitSlop={8}>
-          <Text style={[s.voteArrow, item.myVote === 'up' && s.voteArrowActive]}>▲</Text>
-          <Text style={[s.voteText, item.myVote === 'up' && s.voteTextActive]}>
-            {item.score > 0 ? `+${item.score}` : item.score}
-          </Text>
-        </Pressable>
-        {item.commentCount != null && item.commentCount > 0 ? (
-          <Text style={s.commentCount}>💬 {item.commentCount}</Text>
-        ) : (
-          <Text style={s.commentCount}>💬</Text>
-        )}
+        <Text style={[s.score, item.score > 0 ? s.scorePositive : s.scoreMuted]}>{scoreText}</Text>
+        <Text style={s.sep}>·</Text>
+        <Text style={s.ideas}>
+          {'💬 '}
+          {item.commentCount != null ? `${item.commentCount} ideas` : 'ideas'}
+        </Text>
+        <Text style={s.sep}>·</Text>
+        <Text style={s.time}>{relTime(item.createdAt)}</Text>
+        <View style={s.footerRight}>
+          {labelMeta && (
+            <View style={[s.labelBadge, {backgroundColor: labelMeta.bg}]}>
+              <Text style={[s.labelText, {color: labelMeta.color}]}>{labelMeta.text}</Text>
+            </View>
+          )}
+          <Pressable style={s.menuBtn} onPress={() => setMenuOpen(true)} hitSlop={8}>
+            <Text style={s.menuDots}>{copied ? '✓' : '⋯'}</Text>
+          </Pressable>
+        </View>
+      </View>
+
+      {/* Gradient accent bar at bottom edge */}
+      <View style={s.scoreBar}>
+        <Svg width="100%" height={3}>
+          <Defs>
+            <SvgLinearGradient id="pcsg" x1="0" y1="0" x2="1" y2="0">
+              <Stop offset="0%" stopColor={colors.accent} />
+              <Stop offset="100%" stopColor="#9b6bfc" />
+            </SvgLinearGradient>
+          </Defs>
+          <Rect x="0" y="0" width="100%" height={3} fill="url(#pcsg)" />
+        </Svg>
       </View>
 
       {/* 3-dot action menu */}
@@ -154,6 +180,20 @@ export const PostCard = React.memo(function PostCard({item, feedIndex = 0, statu
             <Pressable style={s.menuItem} onPress={copyLink}>
               <Text style={s.menuItemText}>Copy link</Text>
             </Pressable>
+            {onToggleBookmark && (
+              <Pressable
+                style={s.menuItem}
+                onPress={() => { setMenuOpen(false); onToggleBookmark(); }}>
+                <Text style={s.menuItemText}>{isBookmarked ? 'Remove bookmark' : 'Bookmark'}</Text>
+              </Pressable>
+            )}
+            {onReportPost && (
+              <Pressable
+                style={s.menuItem}
+                onPress={() => { setMenuOpen(false); onReportPost(); }}>
+                <Text style={[s.menuItemText, s.menuDanger]}>Report to organizers</Text>
+              </Pressable>
+            )}
             {moderator && (moderator.hidden ? (
               <Pressable
                 style={s.menuItem}
@@ -179,97 +219,78 @@ export const PostCard = React.memo(function PostCard({item, feedIndex = 0, statu
       </Modal>
     </Pressable>
   );
-// Custom comparator: only re-render when item data or send status changed.
-// Callback props (onVote, onPress, etc.) are always new references from the renderItem closure —
-// ignoring their identity is safe: they always delegate to the same stable parent handlers.
-// moderator presence (bool) is checked; the callbacks within it are also ignored.
 }, (prev, next) =>
   prev.item === next.item &&
   prev.status === next.status &&
   (prev.moderator != null) === (next.moderator != null) &&
-  prev.moderator?.hidden === next.moderator?.hidden);
+  prev.moderator?.hidden === next.moderator?.hidden &&
+  prev.isBookmarked === next.isBookmarked &&
+  prev.item.contentWarning === next.item.contentWarning);
 
 const s = StyleSheet.create({
   card: {
-    paddingHorizontal: space.lg,
-    paddingVertical: space.lg,
-    marginVertical: space.sm,
-    marginHorizontal: space.md,
-    borderRadius: 18,
+    paddingHorizontal: 14,
+    paddingVertical: 13,
+    paddingBottom: 16,
+    marginVertical: 4,
+    marginHorizontal: 14,
+    borderRadius: 12,
     backgroundColor: colors.surface,
     borderWidth: 1,
     borderColor: colors.border,
+    overflow: 'hidden',
   },
   headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: space.md,
+    marginBottom: 8,
   },
-  headerRight: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
-  authorBlock: {flexDirection: 'row', alignItems: 'center', gap: space.md, flexShrink: 1, minWidth: 0},
-  authorText: {flexShrink: 1, minWidth: 0},
-  author: {fontSize: typeScale.caption, color: colors.textSecondary, fontFamily: 'monospace'},
-  authorName: {fontSize: typeScale.body, color: colors.textPrimary, fontWeight: weight.bold},
-  authorNpub: {fontSize: typeScale.micro, color: colors.textMuted, fontFamily: 'monospace', marginTop: 1},
-  labelBadge: {
-    borderRadius: radius.pill,
-    paddingHorizontal: space.sm,
-    paddingVertical: 3,
-  },
-  labelBadgeText: {
-    fontSize: typeScale.micro,
-    fontWeight: weight.bold,
-    letterSpacing: 0.6,
-  },
-  menuBtn: {paddingHorizontal: 4},
-  menuDots: {fontSize: typeScale.body, color: colors.textMuted, letterSpacing: 1},
+  authorBlock: {flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 1, minWidth: 0},
+  authorTextRow: {flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1, minWidth: 0},
+  authorName: {fontSize: 14, color: colors.textPrimary, fontWeight: weight.semibold, flexShrink: 1},
+  authorNpub: {fontSize: 13, color: colors.link, fontFamily: 'monospace', flexShrink: 1},
   title: {
-    fontSize: typeScale.heading,
+    fontSize: 17,
     fontWeight: weight.bold,
     color: colors.textPrimary,
     marginBottom: space.sm,
-    lineHeight: 28,
+    lineHeight: 24,
   },
-  summary: {fontSize: typeScale.label, color: colors.textSecondary, fontStyle: 'italic', marginBottom: space.xs},
-  content: {fontSize: typeScale.body, color: colors.textPrimary, lineHeight: 22},
-  image: {
-    width: '100%',
-    height: 180,
-    borderRadius: radius.sm,
-    marginTop: space.sm,
-    backgroundColor: colors.border,
+  summary: {fontSize: typeScale.label, color: colors.textSecondary, fontStyle: 'italic', marginBottom: 4},
+  content: {fontSize: 14, color: colors.textSecondary, lineHeight: 21},
+  cwBanner: {
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    backgroundColor: colors.surfaceAlt,
+    borderLeftWidth: 3,
+    borderLeftColor: colors.warning,
   },
-  tagRow: {flexDirection: 'row', flexWrap: 'wrap', marginTop: space.sm, gap: 6},
+  cwLabel: {fontSize: 13, fontWeight: '600' as const, color: colors.textSecondary},
+  cwTap: {fontSize: 11.5, color: colors.textMuted, marginTop: 2},
+  tagRow: {flexDirection: 'row', flexWrap: 'wrap', marginTop: 8, gap: 6},
   tag: {
-    fontSize: typeScale.caption,
+    fontSize: typeScale.micro,
     color: colors.link,
     backgroundColor: colors.tagBg,
     paddingHorizontal: space.sm,
     paddingVertical: 2,
     borderRadius: radius.pill,
   },
-  footer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: space.md,
-    marginTop: space.md,
-  },
-  voteBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: colors.accentSoft,
-    borderRadius: radius.pill,
-    paddingHorizontal: space.md,
-    paddingVertical: 6,
-  },
-  voteArrow: {fontSize: typeScale.caption, color: colors.accent},
-  voteArrowActive: {color: colors.accent},
-  voteText: {fontSize: typeScale.label, color: colors.accent, fontWeight: weight.bold},
-  voteTextActive: {color: colors.accent},
-  commentCount: {fontSize: typeScale.label, color: colors.textMuted, fontWeight: weight.semibold},
-  // 3-dot menu
+  footer: {flexDirection: 'row', alignItems: 'center', marginTop: 10, gap: 5},
+  score: {fontSize: 13, fontWeight: weight.semibold},
+  scorePositive: {color: colors.accent},
+  scoreMuted: {color: colors.textMuted},
+  sep: {fontSize: 12, color: colors.textMuted},
+  ideas: {fontSize: 13, color: colors.textMuted},
+  time: {fontSize: 13, color: colors.textMuted},
+  footerRight: {flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 6},
+  labelBadge: {borderRadius: radius.pill, paddingHorizontal: 7, paddingVertical: 3},
+  labelText: {fontSize: 11, fontWeight: weight.bold, letterSpacing: 0.6},
+  menuBtn: {paddingHorizontal: 4},
+  menuDots: {fontSize: typeScale.body, color: colors.textMuted, letterSpacing: 1},
+  scoreBar: {position: 'absolute', bottom: 0, left: 0, right: 0, height: 3},
   menuOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', alignItems: 'center'},
   menuSheet: {
     backgroundColor: colors.surface,

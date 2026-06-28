@@ -55,6 +55,8 @@ export interface FeedItem {
   images?: ImageMeta[];
   /** Unix timestamps (seconds) of each counted vote — used for velocity-based Rising sort. */
   voteTimestamps?: number[];
+  /** NIP-36 content warning reason string, if the event has a `content-warning` tag. */
+  contentWarning?: string;
   /** Present when the event is a NIP-A0 voice message (kind 1222). Drives the voice player. */
   voice?: VoiceMessage;
   /** Present when the event is a NIP-88 poll (kind 1068). Drives PollCard rendering. */
@@ -161,6 +163,7 @@ export function toFeedItem(
     images: imageMetaFromEvent(event),
     voteTimestamps,
     voice: parseVoiceMessage(event) ?? undefined,
+    contentWarning: event.tags.find(t => t[0] === 'content-warning')?.[1],
   };
 }
 

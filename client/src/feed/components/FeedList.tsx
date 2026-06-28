@@ -1,12 +1,14 @@
 /**
  * FeedList — the main community feed (PLAN.md §2 / Step 12). Renders feed items as cards.
  */
-import React, {forwardRef, useCallback} from 'react';
+import React, {forwardRef, useCallback, useState} from 'react';
 import {FlatList, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import type {FeedItem} from '../feed';
 import type {VoteDirection} from '../voting';
 import type {SendStatus} from '../../nostr/outbox';
 import {PostCard} from './PostCard';
+
+const PAGE_SIZE = 100;
 
 export interface FeedListProps {
   items: FeedItem[];
@@ -22,14 +24,18 @@ export interface FeedListProps {
   onOpenNostrPost?: (id: string) => void;
   isModerator?: boolean;
   onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
+  bookmarkedPostIds?: readonly string[];
+  onToggleBookmark?: (postId: string) => void;
+  onReportPost?: (postId: string, authorPubkey: string) => void;
   header?: React.ReactElement | null;
   footer?: React.ReactElement | null;
 }
 
 export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function FeedList(
-  {items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, header, footer},
+  {items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, bookmarkedPostIds, onToggleBookmark, onReportPost, header, footer},
   ref,
 ): React.JSX.Element {
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const renderItem = useCallback(({item, index}: {item: FeedItem; index: number}) => (
     <PostCard
       item={item}
@@ -51,16 +57,21 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
             }
           : undefined
       }
+      isBookmarked={bookmarkedPostIds?.includes(item.id)}
+      onToggleBookmark={onToggleBookmark ? () => onToggleBookmark(item.id) : undefined}
+      onReportPost={onReportPost ? () => onReportPost(item.id, item.authorPubkey) : undefined}
     />
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  ), [items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost]);
+  ), [items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, bookmarkedPostIds, onToggleBookmark, onReportPost]);
 
   return (
     <FlatList
       ref={ref}
-      data={items}
+      data={items.slice(0, visibleCount)}
       keyExtractor={item => item.id}
       onScroll={onScroll}
+      onEndReached={() => setVisibleCount(n => Math.min(n + PAGE_SIZE, items.length))}
+      onEndReachedThreshold={0.3}
       scrollEventThrottle={100}
       removeClippedSubviews
       maxToRenderPerBatch={4}

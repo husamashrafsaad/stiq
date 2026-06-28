@@ -62,6 +62,8 @@ export interface AppShellProps {
   onSetPinEnabled?: (enabled: boolean) => void;
   /** Verify that a PIN string matches the standard slot (returns true/false). */
   onVerifyPin?: (pin: string) => Promise<boolean>;
+  /** Export the raw hex secret key for the paper-key backup flow (PIN-gated in the UI). */
+  onExportPrivkey?: () => Promise<string>;
   /** Emergency wipe — destroys all local data and resets to fresh-install state. */
   onWipe?: () => void;
   /** Verifies a PIN on the lock screen (standard unlock vs duress wipe). */
@@ -118,6 +120,12 @@ export interface AppShellProps {
   onLoadCommunities?: () => Promise<{list: import('../communities/communityStore').EnrolledCommunity[]; activeId: string | null}>;
   /** Switch the active community (updates the relay the app connects to). */
   onSwitchCommunity?: (id: string) => void;
+  /** Load the multi-identity key ring for the Settings identity switcher. */
+  onLoadKeySlots?: () => Promise<{slots: import('../keys/keyRing').KeySlot[]; activeId: string | null}>;
+  /** Switch the active identity by key-ring slot id. */
+  onSwitchIdentity?: (slotId: string) => void;
+  /** Start onboarding to add a new identity. */
+  onAddIdentity?: () => void;
   /** Read the user's configured Blossom upload endpoint ('' = uploads disabled). */
   onGetBlossomEndpoint?: () => string;
   /** Persist a new Blossom upload endpoint. */
@@ -128,6 +136,14 @@ export interface AppShellProps {
   allowVoice?: boolean;
   /** Publish a recorded voice message. */
   onPostVoice?: (voice: import('../feed/voice').VoiceMessage) => Promise<void> | void;
+  /** Last error string from publish (cleared on next successful publish). */
+  lastPublishError?: string;
+  /** Post IDs bookmarked by the current user. */
+  bookmarkedPostIds?: readonly string[];
+  /** Toggle bookmark state for a post. */
+  onToggleBookmark?: (postId: string) => void;
+  /** Report a post to the organizers. */
+  onReportPost?: (postId: string, authorPubkey: string) => void;
 
   // ── NIP-29 managed groups ──
   groups?: import('../channels/groups').GroupSummary[];
@@ -222,17 +238,25 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           pinEnabled={props.pinEnabled}
           onSetPinEnabled={props.onSetPinEnabled}
           onVerifyPin={props.onVerifyPin}
+          onExportPrivkey={props.onExportPrivkey}
           onWipe={props.onWipe}
           onGetEvent={props.onGetEvent}
           onGetChannelThread={props.onGetChannelThread}
           onPostChannelComment={props.onPostChannelComment}
           onLoadCommunities={props.onLoadCommunities}
           onSwitchCommunity={props.onSwitchCommunity}
+          onLoadKeySlots={props.onLoadKeySlots}
+          onSwitchIdentity={props.onSwitchIdentity}
+          onAddIdentity={props.onAddIdentity}
           onGetBlossomEndpoint={props.onGetBlossomEndpoint}
           onSetBlossomEndpoint={props.onSetBlossomEndpoint}
           tagPolicy={props.tagPolicy}
           allowVoice={props.allowVoice}
           onPostVoice={props.onPostVoice}
+          lastPublishError={props.lastPublishError}
+          bookmarkedPostIds={props.bookmarkedPostIds}
+          onToggleBookmark={props.onToggleBookmark}
+          onReportPost={props.onReportPost}
           groups={props.groups}
           relaySupportsNip29={props.relaySupportsNip29}
           onCreateGroup={props.onCreateGroup}

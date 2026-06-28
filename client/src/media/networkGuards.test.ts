@@ -1,3 +1,4 @@
+/// <reference types="node" />
 /**
  * Network-egress guards (PLAN.md §3.2) — CI fails if any code reintroduces a clearnet leak.
  *

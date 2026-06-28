@@ -497,10 +497,15 @@ export function ChannelView({
     <View style={s.root}>
       <View style={s.headerRow}>
         <Pressable style={s.headerBody} onPress={onOpenDetail} hitSlop={6}>
-          <GradientAvatar gradient={channel.gradient} seed={channel.id} size={48} radius={radius.lg} />
+          <GradientAvatar gradient={channel.gradient} seed={channel.id} size={44} radius={radius.md} />
           <View style={s.headerText}>
             <Text style={s.name} numberOfLines={1}>{channel.name}</Text>
-            <Text style={s.headerHint}>Channel · tap for details ›</Text>
+            <Text style={s.headerHint} numberOfLines={1}>
+              {channel.about ? `${channel.about} ›` : 'Channel · tap for details ›'}
+            </Text>
+            {isOwner && (
+              <View style={s.roleChip}><Text style={s.roleChipText}>Owner</Text></View>
+            )}
           </View>
         </Pressable>
         {!isOwner && (onSubscribe || onUnsubscribe) && (
@@ -509,7 +514,7 @@ export function ChannelView({
             hitSlop={6}
             onPress={() => (subscribed ? onUnsubscribe?.() : onSubscribe?.())}>
             <Text style={[s.subBtnText, subscribed && s.subBtnTextActive]}>
-              {subscribed ? '✓ Subscribed' : '+ Subscribe'}
+              {subscribed ? '✓' : '+ Sub'}
             </Text>
           </Pressable>
         )}
@@ -601,34 +606,44 @@ export function ChannelView({
 
 const s = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
-  headerRow: {flexDirection: 'row', alignItems: 'center', padding: space.md, borderBottomColor: colors.border, borderBottomWidth: 1, gap: space.sm},
-  headerBody: {flex: 1, flexDirection: 'row', alignItems: 'center', gap: space.md},
+  headerRow: {
+    flexDirection: 'row', alignItems: 'center',
+    paddingHorizontal: space.md, paddingVertical: 12,
+    borderBottomColor: colors.border, borderBottomWidth: 1, gap: 12,
+  },
+  headerBody: {flex: 1, flexDirection: 'row', alignItems: 'center', gap: 12},
   headerText: {flex: 1, minWidth: 0},
-  name: {color: colors.textPrimary, fontSize: typeScale.subheading, fontWeight: weight.bold},
-  headerHint: {color: colors.accent, fontSize: typeScale.caption, marginTop: 3},
+  name: {color: colors.textPrimary, fontSize: 16, fontWeight: weight.semibold},
+  headerHint: {color: colors.textMuted, fontSize: 13, marginTop: 2},
+  roleChip: {
+    backgroundColor: colors.tagBg, borderRadius: radius.pill,
+    paddingHorizontal: 8, paddingVertical: 3, marginTop: 3, alignSelf: 'flex-start',
+  },
+  roleChipText: {color: colors.accent, fontSize: 11, fontWeight: weight.bold},
   muteBtn: {fontSize: 18},
-  subBtn: {borderRadius: radius.pill, paddingHorizontal: space.md, paddingVertical: 4, borderWidth: 1, borderColor: colors.accent},
+  subBtn: {borderRadius: radius.pill, paddingHorizontal: space.md, paddingVertical: 6, borderWidth: 1, borderColor: colors.accent},
   subBtnActive: {backgroundColor: colors.accent, borderColor: colors.accent},
-  subBtnText: {fontSize: typeScale.caption, color: colors.accent, fontWeight: weight.semibold},
+  subBtnText: {fontSize: 13, color: colors.accent, fontWeight: weight.semibold},
   subBtnTextActive: {color: colors.onAccent},
   feedWrap: {flex: 1},
   list: {paddingBottom: space.lg},
   empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.xl},
   emptyText: {color: colors.textSecondary, fontSize: typeScale.label},
   message: {
-    marginHorizontal: space.md,
-    marginTop: space.sm,
-    padding: space.md,
+    marginHorizontal: 14,
+    marginTop: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
     backgroundColor: colors.surface,
-    borderRadius: radius.md,
+    borderRadius: 12,
     borderWidth: 1,
     borderColor: colors.border,
   },
-  msgHeader: {flexDirection: 'row', alignItems: 'center', gap: space.sm, marginBottom: 6},
+  msgHeader: {flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 8},
   authorText: {flexShrink: 1, minWidth: 0},
-  authorName: {color: colors.textPrimary, fontSize: typeScale.caption, fontWeight: weight.semibold},
-  author: {color: colors.textMuted, fontSize: typeScale.micro, fontFamily: 'monospace'},
-  messageText: {color: colors.textPrimary, fontSize: typeScale.body, lineHeight: 22},
+  authorName: {color: colors.textPrimary, fontSize: 14, fontWeight: weight.semibold},
+  author: {color: colors.link, fontSize: 13, fontFamily: 'monospace'},
+  messageText: {color: colors.textPrimary, fontSize: 14.5, lineHeight: 22},
   metaRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 4},
   metaRight: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
   timestamp: {fontSize: typeScale.micro, color: colors.textMuted},

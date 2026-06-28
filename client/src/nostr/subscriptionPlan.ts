@@ -153,7 +153,20 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
       subs.push({subId: 'dm', filter: dmFilter});
     }
 
-    // 3. Tag policy: one-shot fetch of the organizer's latest kind-30078 for live updates.
+    // 3. Self lists: fetch the user's own NIP-51 list events (bookmarks, subscriptions, mutes)
+    //    so they sync from the relay on reconnect.
+    if (me) {
+      subs.push({
+        subId: 'self-lists',
+        filter: {
+          kinds: [Kind.ChannelSubscriptions, Kind.Bookmarks, Kind.MuteList],
+          authors: [me],
+          limit: 10,
+        },
+      });
+    }
+
+    // 4. Tag policy: one-shot fetch of the organizer's latest kind-30078 for live updates.
     const organizerPubkey = opts.getOrganizerPubkey?.();
     if (organizerPubkey) {
       subs.push({

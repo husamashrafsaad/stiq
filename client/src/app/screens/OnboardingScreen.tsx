@@ -37,6 +37,7 @@ import {PinPad} from '../../ui/PinPad';
 import {GradientMaker} from '../../ui/GradientMaker';
 import {randomGradient, type GradientSpec} from '../../media/gradient';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
+import {QRScanner} from '../../ui/QRScanner';
 
 type Step =
   | {kind: 'join'}
@@ -84,6 +85,7 @@ export function OnboardingScreen({
   const [error, setError] = useState('');
   const [info, setInfo] = useState('');
   const [busy, setBusy] = useState(false);
+  const [scannerOpen, setScannerOpen] = useState(false);
 
   // A join code arriving via deep link (scanned QR) prefills the paste field.
   useEffect(() => {
@@ -314,6 +316,9 @@ export function OnboardingScreen({
               spellCheck={false}
               multiline
             />
+            <Pressable style={s.scanBtn} onPress={() => setScannerOpen(true)}>
+              <Text style={s.scanBtnText}>📷  Scan QR code</Text>
+            </Pressable>
             {error ? <Text style={s.error}>{error}</Text> : null}
             <Btn label="Continue →" onPress={handleJoinContinue} busy={busy} />
           </View>
@@ -427,6 +432,15 @@ export function OnboardingScreen({
           </View>
         )}
       </ScrollView>
+      <QRScanner
+        visible={scannerOpen}
+        onScanned={code => {
+          setScannerOpen(false);
+          setJoinCode(code);
+          setError('');
+        }}
+        onDismiss={() => setScannerOpen(false)}
+      />
     </SafeAreaView>
   );
 }
@@ -517,6 +531,18 @@ const s = StyleSheet.create({
   body: {fontSize: 14, color: colors.textSecondary, lineHeight: 20, marginBottom: space.xl, textAlign: 'center'},
   label: {fontSize: typeScale.micro, color: colors.textMuted, letterSpacing: 1, marginBottom: 6},
   error: {fontSize: typeScale.label, color: colors.danger, marginBottom: space.md},
+  scanBtn: {
+    marginTop: space.sm,
+    marginBottom: space.md,
+    alignSelf: 'center',
+    paddingHorizontal: space.lg,
+    paddingVertical: space.sm,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    borderColor: colors.accent,
+    backgroundColor: colors.surfaceAlt,
+  },
+  scanBtnText: {fontSize: 14, color: colors.accent, fontWeight: weight.medium},
   info: {fontSize: typeScale.label, color: colors.accent, marginBottom: space.md},
 
   confirmBox: {borderWidth: 1, borderColor: colors.borderLight, borderRadius: radius.md, backgroundColor: colors.surfaceAlt, padding: space.lg, marginBottom: space.xl},

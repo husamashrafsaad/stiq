@@ -29,6 +29,8 @@ export interface Profile {
   channels: ChannelSummary[];
   /** Posts + articles by this author (channels shown first in UI per the plan). */
   posts: FeedItem[];
+  /** NIP-22 kind-1111 comments written by this author. */
+  ideaCount: number;
 }
 
 function safeJson(content: string): Record<string, unknown> {
@@ -57,12 +59,16 @@ export function buildProfile(store: EventStore, pubkey: string): Profile {
   }
   const channels = [...byCoord.values()];
 
-  const posts = store
-    .query({kinds: [Kind.Post, Kind.Article], authors: [pubkey]})
-    // Hybrid kind-1 'stiq-comment' notes are comments, not posts — keep them out of the profile.
+  const allPosts = store.query({kinds: [Kind.Post, Kind.Article], authors: [pubkey]});
+  const posts = allPosts
     .filter(ev => !isStiqComment(ev))
     .sort((a, b) => b.created_at - a.created_at)
     .map(ev => toFeedItem(ev));
+
+  // Idea count = NIP-22 comments + hybrid kind-1 stiq-comment notes by this author.
+  const ideaCount =
+    store.query({kinds: [Kind.Comment], authors: [pubkey]}).length +
+    allPosts.filter(ev => isStiqComment(ev)).length;
 
   return {
     pubkey,
@@ -72,5 +78,6 @@ export function buildProfile(store: EventStore, pubkey: string): Profile {
     picture: str(meta.picture),
     channels,
     posts,
+    ideaCount,
   };
 }

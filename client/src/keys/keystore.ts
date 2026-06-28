@@ -46,15 +46,32 @@ export interface SecureKeyStore {
 
 const SK_ITEM = 'stiq.identity.sk';
 
+/** Per-slot secret-key storage key for the multi-identity key ring (see keyRing.ts). */
+export function namespacedSkItem(namespace: string): string {
+  return `stiq_privkey_${namespace}`;
+}
+
 export class KeyStore implements SecureKeyStore {
-  constructor(private readonly storage: SecureStorage) {}
+  /** Storage key under which the secret key lives — namespaced when a slot id is given. */
+  private readonly skItem: string;
+
+  /**
+   * @param storage   hardware-backed secure storage.
+   * @param namespace optional key-ring slot id. When set, the secret key is stored under
+   *                  `stiq_privkey_<namespace>` instead of the legacy single-identity
+   *                  `stiq.identity.sk`, so several identities can coexist. Omitting it keeps the
+   *                  original single-identity behaviour (backward compatible).
+   */
+  constructor(private readonly storage: SecureStorage, namespace?: string) {
+    this.skItem = namespace ? namespacedSkItem(namespace) : SK_ITEM;
+  }
 
   async enroll(secretKey: Uint8Array): Promise<void> {
-    await this.storage.setItem(SK_ITEM, bytesToHex(secretKey));
+    await this.storage.setItem(this.skItem, bytesToHex(secretKey));
   }
 
   async isEnrolled(): Promise<boolean> {
-    return (await this.storage.getItem(SK_ITEM)) !== null;
+    return (await this.storage.getItem(this.skItem)) !== null;
   }
 
   async publicKey(): Promise<string> {
@@ -76,7 +93,7 @@ export class KeyStore implements SecureKeyStore {
   }
 
   async reset(): Promise<void> {
-    await this.storage.removeItem(SK_ITEM);
+    await this.storage.removeItem(this.skItem);
   }
 
   async useSecretKey<T>(fn: (secretKey: Uint8Array) => T | Promise<T>): Promise<T> {
@@ -89,7 +106,7 @@ export class KeyStore implements SecureKeyStore {
   }
 
   private async read(): Promise<Uint8Array> {
-    const hex = await this.storage.getItem(SK_ITEM);
+    const hex = await this.storage.getItem(this.skItem);
     if (!hex) {
       throw new Error('no key enrolled');
     }
