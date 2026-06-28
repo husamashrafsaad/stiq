@@ -96,6 +96,7 @@ describe('DisplayNameStore — longest-held-wins', () => {
     await s1.load();
     await s1.learn(A, 'Ada', 100);
     await s1.learn(B, 'Ada', 200);
+    await s1.flush(); // persist is debounced; force the write before reload
 
     const s2 = new DisplayNameStore(storage);
     await s2.load();

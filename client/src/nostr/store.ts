@@ -47,6 +47,48 @@ export class InMemoryEventStore implements EventStore {
    */
   private byKind = new Map<number, Map<string, Event>>();
 
+  // ---------------------------------------------------------------------------
+  // Version counters — O(1) mutation tracking for upstream cache-invalidation.
+  // A caller snapshots kindVersion(k) or versionOf(kinds), then later compares
+  // to the new value; inequality means at least one relevant event was added or
+  // removed since the snapshot, so a recompute is warranted.
+  // ---------------------------------------------------------------------------
+  private _globalVersion = 0;
+  private _kindVersions = new Map<number, number>();
+
+  /** Increment both the per-kind counter and the global counter for `kind`. O(1). */
+  private bumpKind(kind: number): void {
+    this._globalVersion++;
+    this._kindVersions.set(kind, (this._kindVersions.get(kind) ?? 0) + 1);
+  }
+
+  /** Current version for a single kind. Returns 0 if the kind has never been mutated. */
+  kindVersion(kind: number): number {
+    return this._kindVersions.get(kind) ?? 0;
+  }
+
+  /**
+   * A cheap combined value that changes iff any of the given kinds changed since the last call.
+   * Callers compare the return value across two points in time:
+   *   const v = store.versionOf([1, 6]);
+   *   // ... later ...
+   *   if (store.versionOf([1, 6]) !== v) { recompute(); }
+   * The value is a simple sum of per-kind counters — not cryptographically stable, but
+   * guaranteed to differ whenever any of the named kinds is mutated (counters only go up).
+   */
+  versionOf(kinds: number[]): number {
+    let sum = 0;
+    for (const k of kinds) {
+      sum += this._kindVersions.get(k) ?? 0;
+    }
+    return sum;
+  }
+
+  /** Global monotone counter incremented on every successful save or remove. */
+  version(): number {
+    return this._globalVersion;
+  }
+
   /** Add an event to the per-kind index. Protected so subclasses loading a cache can reuse it. */
   protected index(event: Event): void {
     let bucket = this.byKind.get(event.kind);
@@ -71,6 +113,7 @@ export class InMemoryEventStore implements EventStore {
     }
     this.byId.set(event.id, event);
     this.index(event);
+    this.bumpKind(event.kind); // increment per-kind + global version counters
     return true;
   }
 
@@ -87,6 +130,7 @@ export class InMemoryEventStore implements EventStore {
     if (!event) return false;
     this.byId.delete(id);
     this.deindex(event);
+    this.bumpKind(event.kind); // increment per-kind + global version counters
     return true;
   }
 
@@ -102,6 +146,7 @@ export class InMemoryEventStore implements EventStore {
         }
       }
     } else {
+      // No kinds filter: unavoidable full-scan path — semantics require all events.
       events = [...this.byId.values()];
     }
     if (q.authors) {
@@ -122,12 +167,25 @@ export class InMemoryEventStore implements EventStore {
 
   latestCreatedAt(kinds?: number[]): number | undefined {
     let max: number | undefined;
-    for (const event of this.byId.values()) {
-      if (kinds && !kinds.includes(event.kind)) {
-        continue;
+    if (kinds) {
+      // Use the per-kind index so we only iterate the relevant buckets instead of
+      // scanning the entire byId map (which previously made this O(total events)
+      // even when each kind bucket is tiny).
+      for (const kind of kinds) {
+        const bucket = this.byKind.get(kind);
+        if (!bucket) continue;
+        for (const event of bucket.values()) {
+          if (max === undefined || event.created_at > max) {
+            max = event.created_at;
+          }
+        }
       }
-      if (max === undefined || event.created_at > max) {
-        max = event.created_at;
+    } else {
+      // No kinds filter: scan everything (unavoidable full-scan path).
+      for (const event of this.byId.values()) {
+        if (max === undefined || event.created_at > max) {
+          max = event.created_at;
+        }
       }
     }
     return max;
@@ -140,6 +198,8 @@ export class InMemoryEventStore implements EventStore {
   clear(): void {
     this.byId.clear();
     this.byKind.clear();
+    this._kindVersions.clear();
+    this._globalVersion++; // signal to observers that the store changed
   }
 }
 

@@ -53,9 +53,13 @@ export function sortFeed(
     case 'top':
       sorted.sort((a, b) => b.score - a.score || b.createdAt - a.createdAt);
       break;
-    case 'hot':
-      sorted.sort((a, b) => risingScore(b, now) - risingScore(a, now));
+    case 'hot': {
+      // Precompute each item's score once (O(N)) so the comparator does O(1) map lookups
+      // instead of recomputing risingScore O(N log N) times. Output order is identical.
+      const scores = new Map<string, number>(sorted.map(it => [it.id, risingScore(it, now)]));
+      sorted.sort((a, b) => scores.get(b.id)! - scores.get(a.id)!);
       break;
+    }
   }
   return sorted;
 }

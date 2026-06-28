@@ -324,6 +324,31 @@ export function myGroupSummaries(store: EventStore, myPubkey: string | undefined
   return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
+// ── groupSummariesForIds perf cache ──────────────────────────────────────────────────────────
+//
+// Without caching, each call does ~3N store queries (metadata + members + admins per group id).
+// With N joined groups at 4 snapshots/sec that's ~12N queries/sec — O(N²) churn on the JS thread.
+//
+// Fix (two layers):
+//   1. Single-pass indexing: query each relevant kind bucket ONCE per call, index by groupId in
+//      one pass, then derive every summary from the in-memory map — ~3 queries total, not ~3N.
+//   2. Cross-call version cache: if the store exposes `versionOf` (InMemoryEventStore does, though
+//      the EventStore interface doesn't declare it), memoize the result and skip even those 3
+//      queries when none of the group-state kinds changed since the last call.
+
+const GROUP_STATE_KINDS = [GroupKind.Metadata, GroupKind.Members, GroupKind.Admins] as const;
+
+/** Shape of the cross-call memo held for a single `store` + `myPubkey` pair. */
+interface SummaryCache {
+  version: number;
+  myPubkey: string | undefined;
+  idsKey: string;
+  result: GroupSummary[];
+}
+
+// WeakMap so the store object is the key — automatically GC'd when the store is dropped.
+const _summaryCacheByStore = new WeakMap<object, SummaryCache>();
+
 /**
  * Summaries for an explicit set of group ids the viewer has locally joined/created. Unlike
  * {@link myGroupSummaries} (which scans cached 39002 for the viewer's pubkey), this is driven by
@@ -337,14 +362,88 @@ export function groupSummariesForIds(
   ids: Iterable<string>,
   myPubkey: string | undefined,
 ): GroupSummary[] {
+  // Materialise ids once so we can both compute an idsKey and iterate later.
+  const idList = Array.isArray(ids) ? (ids as string[]) : [...ids];
+  const idsKey = idList.join('\0');
+
+  // Layer 2: cross-call version cache (only when the store supports versionOf).
+  // `versionOf` is on InMemoryEventStore but NOT declared on the EventStore interface, so we
+  // check at runtime. The `in` narrowing is strict-TS-safe.
+  if ('versionOf' in store && typeof (store as {versionOf: unknown}).versionOf === 'function') {
+    const storeWithVersion = store as {versionOf: (kinds: readonly number[]) => number};
+    const currentVersion = storeWithVersion.versionOf(GROUP_STATE_KINDS);
+    const cached = _summaryCacheByStore.get(store);
+    if (
+      cached !== undefined &&
+      cached.version === currentVersion &&
+      cached.myPubkey === myPubkey &&
+      cached.idsKey === idsKey
+    ) {
+      return cached.result;
+    }
+    const result = _buildSummaries(store, idList, myPubkey);
+    _summaryCacheByStore.set(store, {version: currentVersion, myPubkey, idsKey, result});
+    return result;
+  }
+
+  // Layer 1 only: single-pass indexing (no version API available).
+  return _buildSummaries(store, idList, myPubkey);
+}
+
+/**
+ * Core implementation: query each group-state kind ONCE, index by groupId, then derive summaries.
+ * This is ~3 queries total regardless of how many ids are requested (vs ~3N before).
+ */
+function _buildSummaries(
+  store: EventStore,
+  idList: string[],
+  myPubkey: string | undefined,
+): GroupSummary[] {
+  // Query each kind bucket once and keep only the latest event per groupId (replaceable state).
+  const latestMeta = new Map<string, Event>();
+  const latestMembers = new Map<string, Event>();
+  const latestAdmins = new Map<string, Event>();
+
+  for (const ev of store.query({kinds: [GroupKind.Metadata]})) {
+    const gid = stateGroupId(ev);
+    if (!gid) continue;
+    const prev = latestMeta.get(gid);
+    if (!prev || ev.created_at > prev.created_at) latestMeta.set(gid, ev);
+  }
+  for (const ev of store.query({kinds: [GroupKind.Members]})) {
+    const gid = stateGroupId(ev);
+    if (!gid) continue;
+    const prev = latestMembers.get(gid);
+    if (!prev || ev.created_at > prev.created_at) latestMembers.set(gid, ev);
+  }
+  for (const ev of store.query({kinds: [GroupKind.Admins]})) {
+    const gid = stateGroupId(ev);
+    if (!gid) continue;
+    const prev = latestAdmins.get(gid);
+    if (!prev || ev.created_at > prev.created_at) latestAdmins.set(gid, ev);
+  }
+
   const out: GroupSummary[] = [];
-  for (const id of ids) {
-    const meta = groupState(store, id);
+  for (const id of idList) {
+    const metaEv = latestMeta.get(id);
+    const meta = metaEv ? parseGroupMetadata(metaEv) : null;
+
+    const membersEv = latestMembers.get(id);
+    const memberCount = membersEv ? parseGroupPubkeys(membersEv).length : 0;
+
+    let isAdmin = false;
+    if (myPubkey) {
+      const adminsEv = latestAdmins.get(id);
+      if (adminsEv) {
+        isAdmin = parseGroupPubkeys(adminsEv).includes(myPubkey);
+      }
+    }
+
     out.push({
       id,
       name: meta?.name ?? 'group',
-      memberCount: groupMembers(store, id).length,
-      isAdmin: !!myPubkey && isGroupAdmin(store, id, myPubkey),
+      memberCount,
+      isAdmin,
     });
   }
   return out.sort((a, b) => a.name.localeCompare(b.name));

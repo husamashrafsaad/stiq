@@ -158,8 +158,8 @@ export function filterFeed(
     visible.push(post);
   }
 
-  visible.sort((a, b) => b.created_at - a.created_at);
-  moderationLog.sort((a, b) => b.post.created_at - a.post.created_at);
+  if (visible.length > 1) visible.sort((a, b) => b.created_at - a.created_at);
+  if (moderationLog.length > 1) moderationLog.sort((a, b) => b.post.created_at - a.post.created_at);
   return {visible, moderationLog};
 }
 

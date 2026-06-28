@@ -18,6 +18,7 @@ import {decodeGradient, encodeGradient, isValidGradient, type GradientSpec} from
 
 const MY_GRAD_KEY = 'stiq.gradient.self.v1';
 const BOOK_KEY = 'stiq.gradient.book.v1';
+const PERSIST_DEBOUNCE_MS = 1500;
 
 /** One pubkey's gradient claim: the compact wire form + the time it was authored. */
 interface GradClaim {
@@ -29,6 +30,7 @@ export class GradientStore {
   /** pubkey → most-recently-seen gradient claim. */
   private byPubkey = new Map<string, GradClaim>();
   private myGradient: GradientSpec | null = null;
+  private persistTimer?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly storage: SecureStorage | null) {}
 
@@ -80,12 +82,13 @@ export class GradientStore {
 
   /**
    * Learn a peer's gradient from an authored event. `claimedAt` is the event's created_at. Keeps the
-   * LATEST claim (latest-wins) so a peer's most recent gradient is what everyone renders.
+   * LATEST claim (latest-wins) so a peer's most recent gradient is what everyone renders. Schedules
+   * a debounced persist only when something actually changed (in-memory update is immediate).
    */
   async learn(pubkey: string, wire: string, claimedAt?: number): Promise<void> {
     const at = claimedAt ?? Math.floor(Date.now() / 1000);
     if (this.record(pubkey, wire, at)) {
-      await this.persist();
+      this.schedulePersist();
     }
   }
 
@@ -105,9 +108,29 @@ export class GradientStore {
     return true;
   }
 
+  /** Debounced persist: schedules a save if one isn't already pending. */
+  private schedulePersist(): void {
+    if (this.persistTimer !== undefined) {
+      return; // a persist is already pending; it will capture this change too
+    }
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = undefined;
+      void this.persist();
+    }, PERSIST_DEBOUNCE_MS);
+  }
+
   private async persist(): Promise<void> {
     const obj: Record<string, GradClaim> = {};
     for (const [pubkey, claim] of this.byPubkey) obj[pubkey] = claim;
     await this.storage?.setItem(BOOK_KEY, JSON.stringify(obj));
+  }
+
+  /** Ensure any pending persist is flushed immediately (e.g. on shutdown). */
+  async flush(): Promise<void> {
+    if (this.persistTimer !== undefined) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = undefined;
+    }
+    await this.persist();
   }
 }

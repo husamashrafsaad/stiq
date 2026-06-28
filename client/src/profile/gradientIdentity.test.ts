@@ -75,6 +75,7 @@ describe('GradientStore — persistence', () => {
     await s1.load();
     await s1.setMyGradient(SPEC1);
     await s1.learn(A, wire2, 100);
+    await s1.flush(); // persist is debounced; force the write before reload
 
     const s2 = new GradientStore(storage);
     await s2.load();

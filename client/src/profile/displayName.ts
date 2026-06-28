@@ -18,6 +18,7 @@ import type {SecureStorage} from '../keys/keystore';
 
 const MY_NAME_KEY = 'stiq.displayName.self';
 const BOOK_KEY = 'stiq.displayName.book.v2';
+const PERSIST_DEBOUNCE_MS = 1500;
 
 /** Max name length, to keep the header small and avoid abuse. */
 export const MAX_DISPLAY_NAME = 40;
@@ -123,6 +124,7 @@ export class DisplayNameStore {
   /** name → (pubkey → earliest claim time) for everyone currently claiming that name. */
   private claimants = new Map<string, Map<string, number>>();
   private myName = '';
+  private persistTimer?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly storage: SecureStorage | null) {}
 
@@ -197,13 +199,13 @@ export class DisplayNameStore {
 
   /**
    * Record a peer's claimed display name (from a decrypted DM or an authored post). `claimedAt`
-   * is the authored event's created_at (seconds); defaults to "now" for live/local use. Persists
-   * only when something actually changed.
+   * is the authored event's created_at (seconds); defaults to "now" for live/local use. Schedules
+   * a debounced persist only when something actually changed (in-memory update is immediate).
    */
   async learn(pubkey: string, name: string, claimedAt?: number): Promise<void> {
     const at = claimedAt ?? Math.floor(Date.now() / 1000);
     if (this.record(pubkey, name, at)) {
-      await this.persist();
+      this.schedulePersist();
     }
   }
 
@@ -238,9 +240,29 @@ export class DisplayNameStore {
     return true;
   }
 
+  /** Debounced persist: schedules a save if one isn't already pending. */
+  private schedulePersist(): void {
+    if (this.persistTimer !== undefined) {
+      return; // a persist is already pending; it will capture this change too
+    }
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = undefined;
+      void this.persist();
+    }, PERSIST_DEBOUNCE_MS);
+  }
+
   private async persist(): Promise<void> {
     const obj: Record<string, Claim> = {};
     for (const [pubkey, claim] of this.byPubkey) obj[pubkey] = claim;
     await this.storage?.setItem(BOOK_KEY, JSON.stringify(obj));
+  }
+
+  /** Ensure any pending persist is flushed immediately (e.g. on shutdown). */
+  async flush(): Promise<void> {
+    if (this.persistTimer !== undefined) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = undefined;
+    }
+    await this.persist();
   }
 }

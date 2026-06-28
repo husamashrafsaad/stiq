@@ -211,9 +211,16 @@ export function buildFeed(
 
   // Build a post→commentCount map across BOTH comment forms: kind-1111 and hybrid
   // kind-1 'stiq-comment' notes (NIP-22 conflict resolution).
+  // Query the Post bucket ONCE and partition into real posts (for the feed) and stiq-comments
+  // (for counting) in a single pass, avoiding a redundant full-bucket scan.
+  const kind1Posts = store.query({kinds: [Kind.Post]});
+  const stiqComments: typeof kind1Posts = [];
+  for (const ev of kind1Posts) {
+    if (isStiqComment(ev)) stiqComments.push(ev);
+  }
   const allComments = [
     ...store.query({kinds: [Kind.Comment]}),
-    ...store.query({kinds: [Kind.Post]}).filter(isStiqComment),
+    ...stiqComments,
   ];
   const countMap = new Map<string, number>();
   for (const c of allComments) {

@@ -18,10 +18,16 @@ export interface CommentNode {
 /** Build the comment tree under a post (top-level comments, each with nested replies). */
 export function buildThread(store: EventStore, rootPostId: string): CommentNode[] {
   // Both representations: NIP-22 kind-1111 comments, and hybrid kind-1 'stiq-comment' notes.
-  const comments = [
-    ...store.query({kinds: [Kind.Comment]}),
-    ...store.query({kinds: [Kind.Post]}).filter(isStiqComment),
-  ].filter(comment => commentRootId(comment) === rootPostId);
+  // Query the Post bucket once and partition in a single pass instead of a separate .filter call.
+  const kind1111 = store.query({kinds: [Kind.Comment]});
+  const kind1Posts = store.query({kinds: [Kind.Post]});
+  const stiqComments: typeof kind1Posts = [];
+  for (const ev of kind1Posts) {
+    if (isStiqComment(ev)) stiqComments.push(ev);
+  }
+  const comments = [...kind1111, ...stiqComments].filter(
+    comment => commentRootId(comment) === rootPostId,
+  );
 
   const byParent = new Map<string, Event[]>();
   for (const comment of comments) {

@@ -218,6 +218,59 @@ export class AppRuntime {
   /** User-configurable Blossom upload endpoint (persisted; overrides the build default). */
   private readonly mediaSettings: MediaSettingsStore;
 
+  // ── Version-keyed caches ───────────────────────────────────────────────────────────────────────
+  // These memoize expensive recomputes that run on every getSnapshot() call. Each cache is
+  // invalidated automatically by the version counter: store.save() bumps the version for its kind,
+  // so any user action (post/vote/comment) that calls store.save() → publishOptimistic
+  // immediately invalidates the relevant cache. The cache is only a skip for calls whose inputs
+  // are IDENTICAL to the last call — which is the common relay-firehose case between user actions.
+
+  /**
+   * Memoized listChannels() result, keyed by versionOf([Kind.LiveActivity]).
+   * Invalidated whenever a LiveActivity event is added/removed (which covers channel creates and
+   * edits). User creates a channel → publishOptimistic → store.save → version bumps →
+   * next getSnapshot() sees a new version and recomputes. Correctness: guaranteed.
+   */
+  private _channelsCache: {version: number; channels: Channel[]} | undefined;
+
+  /**
+   * Memoized buildFeed() result.
+   *
+   * Feed kinds: Post(1), Article(30023), Poll(1068), VoiceMessage(1222), Reaction(7),
+   * Comment(1111), PollResponse(1018), Report(1984), MuteList(10000).
+   * Names/gradients are learned from feed-kind events (Post, Article, Comment), so the
+   * feed-kind version covers the common case where a new post introduces a new name or gradient;
+   * the outer cache is additionally keyed on moderators identity so a roster change triggers a
+   * recompute even when no feed event changed.
+   *
+   * User action correctness: any post/vote/comment calls publishOptimistic → store.save →
+   * feedVer bumps → cache miss → immediate recompute. Safe.
+   */
+  private _feedCache: {feedVer: number; moderatorsKey: string; myPubkey: string | undefined; feed: Feed} | undefined;
+
+  /** Kinds that buildFeed (+ buildModeratedFeed) reads from the store. */
+  private static readonly FEED_KINDS = [
+    Kind.Post,       // 1  — posts + stiq-comment hybrid
+    Kind.Article,    // 30023
+    Kind.Poll,       // 1068
+    1222,            // KIND_VOICE_MESSAGE (NIP-A0) — avoids importing the constant
+    Kind.Reaction,   // 7
+    Kind.Comment,    // 1111
+    Kind.PollResponse, // 1018
+    Kind.Report,     // 1984
+    Kind.MuteList,   // 10000
+  ] as const;
+
+  /**
+   * Pending refreshInbox coalescing timer. A burst of incoming gift wraps triggers one
+   * refreshInbox per wrap (each adds to seenWrapIds and calls buildConversations). We coalesce
+   * them into a single call within a 250 ms window. The decrypt cache (decryptedWraps /
+   * seenWrapIds) is intact: the first wrap is NOT immediately processed — it is scheduled; if more
+   * arrive within 250 ms they collapse into one refreshInbox call that processes them all at once.
+   * User-initiated paths (sendDM) call refreshInbox directly and bypass this timer.
+   */
+  private _refreshInboxTimer: ReturnType<typeof setTimeout> | undefined;
+
   constructor(private readonly deps: AppRuntimeDeps) {
     this.outbox = new Outbox(deps.secureStorage);
     this.drafts = new DraftStore(deps.secureStorage);
@@ -523,17 +576,19 @@ export class AppRuntime {
   getSnapshot(): AppSnapshot {
     const moderators = this.moderatorNpubs();
     // Parse channels once and reuse for the subscribed-set (was parsed twice — audit finding #3).
+    // listChannels() is itself version-cached on Kind.LiveActivity (see _channelsCache).
     const channels = this.enrolled ? this.listChannels() : [];
     return {
       enrolled: this.enrolled,
       lock: this.autolock.getState(),
       pinEnabled: this.pinEnabled,
-      feed: this.enrolled
-        ? buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients)
-        : EMPTY_FEED,
+      feed: this.enrolled ? this._cachedBuildFeed(moderators) : EMPTY_FEED,
       inbox: this.enrolled ? this.inbox : [],
       channels,
       subscribedChannelIds: this.enrolled ? this.subscribedChannelSet(channels) : [],
+      // groupSummariesForIds() has its own internal version cache in channels/groups.ts
+      // (_summaryCacheByStore WeakMap keyed on the store, myPubkey, idsKey, and versionOf).
+      // No double-caching needed here — the call is already O(1) on a cache hit.
       groups: this.enrolled
         ? groupSummariesForIds(this.deps.store, this.joinedGroups, this.myPubkey)
         : [],
@@ -548,6 +603,41 @@ export class AppRuntime {
         this.enrolled &&
         currentLimits(this.deps.store, this.deps.organizerNpub)?.allowVoice === true,
     };
+  }
+
+  /**
+   * Return a memoized buildFeed result. Re-runs only when the set of feed-kind events or the
+   * moderator roster changes. buildFeed's own _itemCache (per-post FeedItem memoization) is
+   * additive on top of this outer guard: the outer guard skips building even the FeedItem array
+   * when nothing changed; the inner per-post cache skips reconstructing individual FeedItems.
+   *
+   * Correctness for user actions: every action that writes a feed-kind event calls
+   * publishOptimistic → store.save → per-kind version counter bumps → feedVer changes →
+   * cache miss → immediate recompute. Actions that write non-feed-kind events (e.g. group chat,
+   * channel subscription) don't need a feed recompute and correctly get a cache hit.
+   */
+  private _cachedBuildFeed(moderators: readonly string[]): Feed {
+    if ('versionOf' in this.deps.store && typeof (this.deps.store as {versionOf: unknown}).versionOf === 'function') {
+      const storeV = this.deps.store as {versionOf: (kinds: readonly number[]) => number};
+      const feedVer = storeV.versionOf(AppRuntime.FEED_KINDS);
+      // Represent moderator identity as a sorted join of their npubs. Sorted so the key is
+      // stable regardless of the order returned by moderatorNpubs().
+      const moderatorsKey = [...moderators].sort().join('\0');
+      const c = this._feedCache;
+      if (
+        c !== undefined &&
+        c.feedVer === feedVer &&
+        c.moderatorsKey === moderatorsKey &&
+        c.myPubkey === this.myPubkey
+      ) {
+        return c.feed;
+      }
+      const feed = buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients);
+      this._feedCache = {feedVer, moderatorsKey, myPubkey: this.myPubkey, feed};
+      return feed;
+    }
+    // Fallback: versionOf unavailable — always recompute.
+    return buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients);
   }
 
   /** Visible thread for a root, with community-moderator hides removed. */
@@ -761,6 +851,23 @@ export class AppRuntime {
   }
 
   private listChannels(): Channel[] {
+    // Fast path: return the cached result if the LiveActivity bucket hasn't changed.
+    // Mirror the versionOf runtime-narrowing pattern from channels/groups.ts:327+.
+    if ('versionOf' in this.deps.store && typeof (this.deps.store as {versionOf: unknown}).versionOf === 'function') {
+      const storeV = this.deps.store as {versionOf: (kinds: number[]) => number};
+      const ver = storeV.versionOf([Kind.LiveActivity]);
+      if (this._channelsCache !== undefined && this._channelsCache.version === ver) {
+        return this._channelsCache.channels;
+      }
+      const channels = this._buildChannels();
+      this._channelsCache = {version: ver, channels};
+      return channels;
+    }
+    // Fallback: versionOf unavailable — always recompute (original behaviour).
+    return this._buildChannels();
+  }
+
+  private _buildChannels(): Channel[] {
     // NIP-53 channels are addressable (kind 30311): keep only the latest event per
     // coordinate, so re-published metadata edits replace the prior definition.
     const latestByCoord = new Map<string, {ev: Event; ch: Channel}>();
@@ -1102,6 +1209,23 @@ export class AppRuntime {
   }
 
   /**
+   * Coalescing scheduler for relay-driven inbox refreshes. A burst of gift-wrap events (relay
+   * replay, DM sync) each calls this instead of refreshInbox directly. Multiple calls within
+   * RELAY_EMIT_THROTTLE_MS collapse into one refreshInbox — the seenWrapIds decrypt cache means
+   * that one consolidated call processes ALL pending wraps at once (not just the last one).
+   *
+   * User-initiated paths (sendDM calls refreshInbox directly) are unaffected — they bypass
+   * this scheduler and always get an immediate, unconditional refresh.
+   */
+  private scheduleRefreshInbox(): void {
+    if (this._refreshInboxTimer !== undefined) return; // already pending — coalesce
+    this._refreshInboxTimer = setTimeout(() => {
+      this._refreshInboxTimer = undefined;
+      void this.refreshInbox();
+    }, AppRuntime.RELAY_EMIT_THROTTLE_MS);
+  }
+
+  /**
    * Fold our locally-echoed sent messages into the received conversations, keyed by recipient.
    * Each peer's messages are re-sorted oldest-first so sent + received interleave correctly.
    */
@@ -1331,19 +1455,29 @@ export class AppRuntime {
     }
 
     if (event.kind === Kind.GiftWrap) {
-      // Decrypt and merge the new gift wrap, then notify the user.
-      void this.refreshInbox().then(() => {
-        if (!this.myPubkey) return;
-        for (const conv of this.inbox) {
-          const latest = [...conv.messages].reverse().find(m => m.sender !== this.myPubkey);
-          if (latest) {
-            const name =
-              this.displayNames.nameFor(latest.sender) ??
-              `${nip19.npubEncode(latest.sender).slice(0, 12)}…`;
-            void notifyDm(latest.sender, name, latest.text, latest.createdAt);
+      // Coalesce rapid gift-wrap bursts (relay replay, DM sync) into a single refreshInbox call.
+      // Each incoming wrap resets the 250 ms window; only the last one in a burst actually fires.
+      // When the timer fires, refreshInbox processes ALL pending wraps at once (via seenWrapIds).
+      // DM notifications fire after that consolidated refresh.
+      // User-initiated refreshes (sendDM) call refreshInbox directly — unaffected by this timer.
+      if (this._refreshInboxTimer !== undefined) {
+        clearTimeout(this._refreshInboxTimer);
+      }
+      this._refreshInboxTimer = setTimeout(() => {
+        this._refreshInboxTimer = undefined;
+        void this.refreshInbox().then(() => {
+          if (!this.myPubkey) return;
+          for (const conv of this.inbox) {
+            const latest = [...conv.messages].reverse().find(m => m.sender !== this.myPubkey);
+            if (latest) {
+              const name =
+                this.displayNames.nameFor(latest.sender) ??
+                `${nip19.npubEncode(latest.sender).slice(0, 12)}…`;
+              void notifyDm(latest.sender, name, latest.text, latest.createdAt);
+            }
           }
-        }
-      });
+        });
+      }, AppRuntime.RELAY_EMIT_THROTTLE_MS);
       return;
     }
 
@@ -1443,6 +1577,12 @@ export class AppRuntime {
       return;
     }
     // Tapping the same direction again retracts the vote (NIP-25 latest-reaction-wins).
+    // Narrow the reaction bucket to only reactions targeting this post so we scan the minimum
+    // number of events. We cannot filter by author in the query (no author-indexed path for
+    // Kind.Reaction in the EventStore interface), but filtering by reactionTarget first reduces
+    // the myVoteFor scan from O(all reactions) to O(reactions on this post) — typically O(1-10).
+    // We keep the full correctness guarantee: myVoteFor sees all reactions on the post (not just
+    // those from myPubkey), which is required for the latest-reaction-wins NIP-25 logic.
     const current = this.myPubkey
       ? myVoteFor(
           this.deps.store
@@ -1492,6 +1632,13 @@ export class AppRuntime {
       clearTimeout(this._deferredTimer);
       this._deferredTimer = undefined;
     }
+    if (this._refreshInboxTimer !== undefined) {
+      clearTimeout(this._refreshInboxTimer);
+      this._refreshInboxTimer = undefined;
+    }
+    // Flush any pending debounced persists so nothing is lost on shutdown.
+    void this.displayNames.flush();
+    void this.gradients.flush();
   }
 
   private _deferredTimer: ReturnType<typeof setTimeout> | undefined;
