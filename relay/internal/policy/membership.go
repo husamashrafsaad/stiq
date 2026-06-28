@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"strconv"
+	"sync"
 
 	"github.com/nbd-wtf/go-nostr"
 
@@ -51,12 +52,14 @@ const (
 // Membership replaces the static allow list: a pubkey is accepted only after it binds a
 // valid, unspent credential. The relay never learns which member is behind an npub.
 type Membership struct {
-	issuers    []*rsa.PublicKey
-	store      membership.Store
-	kinds      map[int]struct{}
-	minPoW     int                 // NIP-13 difficulty required on gift wraps; 0 disables DMs
-	enrollPoW  int                 // NIP-13 difficulty for enroll-mailbox kinds; 0 falls back to minPoW
-	organizers map[string]struct{} // privileged keys exempt from the membership gate
+	issuers   []*rsa.PublicKey
+	store     membership.Store
+	kinds     map[int]struct{}
+	minPoW    int // NIP-13 difficulty required on gift wraps; 0 disables DMs
+	enrollPoW int // NIP-13 difficulty for enroll-mailbox kinds; 0 falls back to minPoW
+
+	mu         sync.RWMutex
+	organizers map[string]struct{} // privileged keys exempt from the membership gate; guarded by mu
 }
 
 func NewMembership(issuers []*rsa.PublicKey, store membership.Store, kinds []int, minPoW, enrollPoW int) *Membership {
@@ -77,13 +80,19 @@ func NewMembership(issuers []*rsa.PublicKey, store membership.Store, kinds []int
 // admitted without a bound membership credential, so the organizer can publish the moderation
 // config (kind 30078) without first binding a credential. See ConfigHolder.
 func (m *Membership) SetOrganizers(pubkeys []string) {
-	m.organizers = make(map[string]struct{}, len(pubkeys))
+	next := make(map[string]struct{}, len(pubkeys))
 	for _, pk := range pubkeys {
 		if pk != "" {
-			m.organizers[pk] = struct{}{}
+			next[pk] = struct{}{}
 		}
 	}
+	m.mu.Lock()
+	m.organizers = next
+	m.mu.Unlock()
 }
+
+// UpdateOrganizers is an alias for SetOrganizers used on SIGHUP hot-reload.
+func (m *Membership) UpdateOrganizers(pubkeys []string) { m.SetOrganizers(pubkeys) }
 
 // enrollDifficulty is the PoW required on the credential-exchange mailbox kinds. A typically
 // lower bar than DMs so a phone can mine an enrollment request in pure JS; falls back to the
@@ -114,7 +123,10 @@ func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (rejec
 	// publish moderation config (roster, limits, tag policy). Still subject to the kind
 	// allow-list. The ConfigHolder gate (next in the reject chain) further restricts which
 	// `stiq:` config `d` tags they may write.
-	if _, ok := m.organizers[event.PubKey]; ok {
+	m.mu.RLock()
+	_, isOrg := m.organizers[event.PubKey]
+	m.mu.RUnlock()
+	if isOrg {
 		if _, ok := m.kinds[event.Kind]; !ok {
 			return true, fmt.Sprintf("blocked: event kind %d not permitted", event.Kind)
 		}

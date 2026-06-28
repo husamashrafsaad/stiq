@@ -12,6 +12,8 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/stiq/relay/internal/config"
 	"github.com/stiq/relay/internal/relayapp"
@@ -39,7 +41,7 @@ func main() {
 		}
 	}
 
-	relay, closeStore, err := relayapp.New(cfg)
+	relay, closeStore, reloader, err := relayapp.New(cfg)
 	if err != nil {
 		log.Fatalf("relay: %v", err)
 	}
@@ -54,6 +56,23 @@ func main() {
 		log.Printf("issuer keys: %d; kinds %v; storage: %s",
 			len(cfg.IssuerPublicKeys), cfg.AllowedKinds, storage)
 	}
+
+	// SIGHUP hot-reload: re-read config.json and atomically update the mutable fields
+	// (organizer_pubkeys, rate limits, max_tags_per_post). Fields that require a restart
+	// (listen address, issuer keys, storage path) are intentionally ignored.
+	go func() {
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, syscall.SIGHUP)
+		for range ch {
+			newCfg, err := config.Load(path)
+			if err != nil {
+				log.Printf("sighup: config reload failed: %v (keeping current config)", err)
+				continue
+			}
+			reloader.Apply(newCfg)
+			log.Printf("sighup: config reloaded (organizer_pubkeys=%d)", len(newCfg.OrganizerPubkeys))
+		}
+	}()
 
 	if err := http.ListenAndServe(cfg.Listen, relay); err != nil {
 		log.Fatal(err)

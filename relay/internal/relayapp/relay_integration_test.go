@@ -102,7 +102,7 @@ func newTestRelayWithPoW(t *testing.T, issuerPEM string, pow int) string {
 		AllowedKinds:     config.DefaultAllowedKinds,
 		PoWDifficulty:    pow,
 	}
-	relay, closeStore, err := New(cfg)
+	relay, closeStore, _, err := New(cfg)
 	if err != nil {
 		t.Fatalf("build relay: %v", err)
 	}

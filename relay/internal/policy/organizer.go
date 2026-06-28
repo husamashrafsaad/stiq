@@ -99,6 +99,8 @@ func NewConfigHolder(organizerPubkeys []string) *ConfigHolder {
 
 // Organizers returns the configured organizer hex pubkeys (for membership exemption).
 func (h *ConfigHolder) Organizers() []string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 	out := make([]string, 0, len(h.organizers))
 	for pk := range h.organizers {
 		out = append(out, pk)
@@ -108,8 +110,24 @@ func (h *ConfigHolder) Organizers() []string {
 
 // IsOrganizer reports whether pubkey is a configured organizer.
 func (h *ConfigHolder) IsOrganizer(pubkey string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 	_, ok := h.organizers[pubkey]
 	return ok
+}
+
+// UpdateOrganizers atomically replaces the set of trusted organizer pubkeys.
+// Called on SIGHUP to apply a hot-reloaded config without restarting the relay.
+func (h *ConfigHolder) UpdateOrganizers(pubkeys []string) {
+	next := make(map[string]struct{}, len(pubkeys))
+	for _, pk := range pubkeys {
+		if pk != "" {
+			next[pk] = struct{}{}
+		}
+	}
+	h.mu.Lock()
+	h.organizers = next
+	h.mu.Unlock()
 }
 
 // IsModerator reports whether pubkey is in the current organizer-published roster.

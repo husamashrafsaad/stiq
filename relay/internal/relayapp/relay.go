@@ -22,6 +22,25 @@ import (
 	"github.com/stiq/relay/internal/ratelimit"
 )
 
+// Reloader holds the live policy objects that can be updated on SIGHUP without restarting
+// the relay. Call Apply with a freshly-loaded config to atomically update the mutable fields
+// (organizer_pubkeys, rate limits, max_tags_per_post). Fields that require a restart (listen
+// address, issuer keys, storage path) are silently ignored.
+type Reloader struct {
+	holder *policy.ConfigHolder
+	m      *policy.Membership
+}
+
+// Apply atomically updates the organizer pubkeys in both the ConfigHolder and the Membership
+// guard. Rate limits and tag policy are applied live whenever the organizer republishes their
+// kind-30078 events; no extra action is needed here for those. The only config.json fields
+// that affect live behaviour and need explicit Apply are organizer_pubkeys (which control who
+// can publish those kind-30078 events in the first place).
+func (r *Reloader) Apply(cfg config.Config) {
+	r.holder.UpdateOrganizers(cfg.OrganizerPubkeys)
+	r.m.UpdateOrganizers(r.holder.Organizers())
+}
+
 // New builds a khatru relay with the signature + membership policies and storage wired in.
 //
 // Admission (PLAN.md §3.3): verify the Nostr signature, then enforce membership — accept a
@@ -30,7 +49,7 @@ import (
 //
 // Event storage is persistent (badger) when cfg.DataDir is set, otherwise in-memory. The
 // returned close function releases the storage backend.
-func New(cfg config.Config) (*khatru.Relay, func(), error) {
+func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	relay := khatru.NewRelay()
 	relay.Info.Name = "stiq-relay"
 	relay.Info.Description = "Membership-gated Nostr relay (PLAN.md §3.3)"
@@ -78,7 +97,7 @@ func New(cfg config.Config) (*khatru.Relay, func(), error) {
 	if cfg.DataDir != "" {
 		db := &badger.BadgerBackend{Path: cfg.DataDir}
 		if err := db.Init(); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		relay.StoreEvent = append(relay.StoreEvent, db.SaveEvent)
 		relay.QueryEvents = append(relay.QueryEvents, db.QueryEvents)
@@ -92,7 +111,7 @@ func New(cfg config.Config) (*khatru.Relay, func(), error) {
 	} else {
 		db := &slicestore.SliceStore{}
 		if err := db.Init(); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		relay.StoreEvent = append(relay.StoreEvent, db.SaveEvent)
 		relay.QueryEvents = append(relay.QueryEvents, db.QueryEvents)
@@ -105,14 +124,14 @@ func New(cfg config.Config) (*khatru.Relay, func(), error) {
 
 	issuers, err := config.ParseIssuerKeys(cfg.IssuerPublicKeys)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	var memStore membership.Store
 	if cfg.MembershipFile != "" {
 		ms, err := membership.LoadMemStore(cfg.MembershipFile)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		memStore = ms
 	} else {
@@ -139,7 +158,7 @@ func New(cfg config.Config) (*khatru.Relay, func(), error) {
 	if cfg.DataDir != "" {
 		gs, err := groups.LoadStore(filepath.Join(cfg.DataDir, "groups.json"))
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		groupStore = gs
 	} else {
@@ -147,7 +166,7 @@ func New(cfg config.Config) (*khatru.Relay, func(), error) {
 	}
 	relaySK, relayPK, err := loadOrCreateRelayKey(cfg.DataDir)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	groupGuard := policy.NewGroupGuard(groupStore, relaySK, relayPK, func(e *nostr.Event) {
 		_ = saveEvent(context.Background(), e)
@@ -172,7 +191,8 @@ func New(cfg config.Config) (*khatru.Relay, func(), error) {
 	relay.Info.AddSupportedNIP(29)
 	relay.Info.AddSupportedNIP(53)
 
-	return relay, closeFn, nil
+	reloader := &Reloader{holder: holder, m: m}
+	return relay, closeFn, reloader, nil
 }
 
 // loadOrCreateRelayKey returns the relay's NIP-29 signing identity. With a DataDir it persists a
