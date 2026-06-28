@@ -1,12 +1,14 @@
 /**
  * FeedList — the main community feed (PLAN.md §2 / Step 12). Renders feed items as cards.
  */
-import React, {forwardRef, useCallback} from 'react';
+import React, {forwardRef, useCallback, useState} from 'react';
 import {FlatList, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import type {FeedItem} from '../feed';
 import type {VoteDirection} from '../voting';
 import type {SendStatus} from '../../nostr/outbox';
 import {PostCard} from './PostCard';
+
+const PAGE_SIZE = 100;
 
 export interface FeedListProps {
   items: FeedItem[];
@@ -33,6 +35,7 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
   {items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, bookmarkedPostIds, onToggleBookmark, onReportPost, header, footer},
   ref,
 ): React.JSX.Element {
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const renderItem = useCallback(({item, index}: {item: FeedItem; index: number}) => (
     <PostCard
       item={item}
@@ -64,9 +67,11 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
   return (
     <FlatList
       ref={ref}
-      data={items}
+      data={items.slice(0, visibleCount)}
       keyExtractor={item => item.id}
       onScroll={onScroll}
+      onEndReached={() => setVisibleCount(n => Math.min(n + PAGE_SIZE, items.length))}
+      onEndReachedThreshold={0.3}
       scrollEventThrottle={100}
       removeClippedSubviews
       maxToRenderPerBatch={4}

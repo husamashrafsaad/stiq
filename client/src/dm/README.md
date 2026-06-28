@@ -12,15 +12,15 @@ the sender — only the recipient's key opens it.
   bits; `countLeadingZeroBits`. This is how a sender pays the relay's DM proof-of-work gate
   (the §4.1 resolution; the relay verifies it in `relay/internal/membership/pow.go`).
 
-## DEFERRED (needs your go-ahead / a follow-up)
+## NIP-13 PoW — RESOLVED
 
-**Wire NIP-13 PoW into the gift wrap.** nostr-tools' `wrapEvent` signs the kind-1059 wrap
-internally and does not expose the `nonce` tag, so we can't mine PoW into it after the fact.
-To publish DMs to *our* relay (which requires PoW on 1059), the gift wrap must be assembled
-with a custom outer-wrap step that adds + mines the nonce before signing with the ephemeral
-key. Both halves work and are tested independently (sealing + PoW mining); only this join is
-left. Options: (a) build the custom wrap, or (b) switch the relay's DM gate to per-circuit
-rate-limiting (§4.1 option c) instead of PoW. **Flagging for a decision.**
+PoW is wired. `identity.ts#sealDM()` routes through `createDmSeal` (builds the inner seal
+using the sender's key, locked behind `useSecretKey`) + `mineGiftWrap` (assembles the outer
+kind-1059 wrap with a fixed-width nonce placeholder and mines to `DM_POW_DIFFICULTY = 20`).
+The outer wrap is signed by an ephemeral key, so mining runs outside the key guard.
+
+The bare `sealDM()` exported from `dm.ts` (wraps via `nostr-tools/nip17.wrapEvent`, no PoW)
+is kept only for test fixtures that don't hit the relay — it is never on the send path.
 
 ## Inbox (Step 17)
 

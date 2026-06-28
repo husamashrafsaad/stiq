@@ -1,3 +1,4 @@
+/// <reference lib="dom" />
 /**
  * Real blind-RSA client (RFC 9474) using @cloudflare/blindrsa-ts.
  *
