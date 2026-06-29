@@ -22,14 +22,10 @@ const strip = (s: string): string => s.replace(/️/g, '');
 const SVG: Record<string, string> = {};
 for (const [k, v] of Object.entries(TWEMOJI)) SVG[strip(k)] = v;
 
-// The Twemoji 💬 reads heavy and cluttered at footer sizes. Substitute a clean, single-tone
-// speech bubble (a soft cornflower fill matching the mockup's system-emoji silhouette) so the
-// comment counter looks crisp. One override covers every <Icon name="💬"/> call site.
-const COMMENT_BUBBLE_SVG =
-  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' +
-  '<path fill="#6f93d8" d="M20 2H4c-1.1 0-1.99.9-1.99 2L2 22l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z"/>' +
-  '</svg>';
-SVG[strip('💬')] = COMMENT_BUBBLE_SVG;
+// NOTE: the comment/ideas glyph (💬) is deliberately NOT rendered through <Icon>. It is drawn as
+// the OS-native emoji via a plain <Text>💬</Text> at every call site (PostCard, MainScreen detail,
+// ChannelView, ProfileScreen) — that is what Claude's clients and the mockup render. Icon stays for
+// the functional one-tone glyphs that benefit from a crisp, device-independent vector.
 
 export interface IconProps {
   /** The emoji character to render (e.g. "💬"). */

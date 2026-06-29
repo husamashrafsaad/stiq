@@ -182,7 +182,7 @@ export const PostCard = React.memo(function PostCard({
             <View style={s.twFoot}>
               {votePill}
               <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
-                <Icon name="💬" size={14} />
+                <Text style={s.cmtGlyph}>💬</Text>
                 <Text style={s.repliesShort}>{`${ideasN}`}</Text>
               </View>
               {tagsTopics}
@@ -223,7 +223,7 @@ export const PostCard = React.memo(function PostCard({
         <View style={s.pfoot}>
           {votePill}
           <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
-            <Icon name="💬" size={14} />
+            <Text style={s.cmtGlyph}>💬</Text>
             <Text style={s.replies}>{`${ideasN} ${ideasN === 1 ? 'idea' : 'ideas'}`}</Text>
           </View>
           <View style={s.spacer} />
@@ -344,11 +344,16 @@ const s = StyleSheet.create({
     paddingHorizontal: 6,
     borderRadius: 999,
   },
-  vglyph: {fontSize: 13, color: colors.textSecondary, fontWeight: '600'},
-  vsc: {fontSize: 13, color: colors.textSecondary, fontWeight: '600', fontVariant: ['tabular-nums']},
+  // ✦ glyph and its number: equal lineHeight + no extra font padding so the count sits centered
+  // on the spark instead of riding a hair high (Android includeFontPadding offsets mixed glyphs).
+  vglyph: {fontSize: 13, lineHeight: 16, color: colors.textSecondary, fontWeight: '600', includeFontPadding: false},
+  vsc: {fontSize: 13, lineHeight: 16, color: colors.textSecondary, fontWeight: '600', fontVariant: ['tabular-nums'], includeFontPadding: false},
   vOn: {color: colors.accent},
-  replies: {fontSize: 13.5, fontWeight: '600', color: colors.textPrimary},
-  repliesShort: {fontSize: 13.5, fontWeight: '600', color: colors.textPrimary},
+  // Comment/ideas icon: the OS-native 💬 (what Claude and the mockup render) as a plain text glyph,
+  // not a bundled SVG. Matches ChannelView/ProfileScreen, which already use the native glyph.
+  cmtGlyph: {fontSize: 14, lineHeight: 16, includeFontPadding: false},
+  replies: {fontSize: 13.5, lineHeight: 16, fontWeight: '600', color: colors.textPrimary, includeFontPadding: false},
+  repliesShort: {fontSize: 13.5, lineHeight: 16, fontWeight: '600', color: colors.textPrimary, includeFontPadding: false},
   when: {fontSize: 12, color: colors.textMuted, flexShrink: 0, fontWeight: '400'},
   more: {paddingHorizontal: 5, paddingVertical: 2},
   moreDots: {fontSize: 17, color: colors.textMuted, lineHeight: 17, fontWeight: '400'},

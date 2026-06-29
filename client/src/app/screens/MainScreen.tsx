@@ -1122,7 +1122,7 @@ export function MainScreen({
                     <Text style={[styles.pvVoteText, detailVoted && styles.pvVoteOnText]}>{detailScoreText}</Text>
                   </Pressable>
                   <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
-                    <Icon name="💬" size={13.5}/>
+                    <Text style={styles.detailCmtGlyph}>💬</Text>
                     <Text style={styles.detailReplies}>{`${openPost.commentCount ?? 0}`}</Text>
                   </View>
                 </View>
@@ -2068,12 +2068,14 @@ const styles = StyleSheet.create({
     flexDirection: 'row', alignItems: 'center', gap: 6,
     borderRadius: 999, paddingHorizontal: 6, paddingVertical: 6,
   },
-  pvVoteGlyph: {fontSize: 13, color: colors.textSecondary, fontWeight: '600'},
-  pvVoteText: {fontSize: 13, color: colors.textSecondary, fontWeight: '600', fontVariant: ['tabular-nums']},
+  pvVoteGlyph: {fontSize: 13, lineHeight: 16, color: colors.textSecondary, fontWeight: '600', includeFontPadding: false},
+  pvVoteText: {fontSize: 13, lineHeight: 16, color: colors.textSecondary, fontWeight: '600', fontVariant: ['tabular-nums'], includeFontPadding: false},
   pvVoteOnText: {color: colors.accent},
   // ── Detail ✦/💬 counter group (byline / tweet meta) ──
   detailCounters: {flexDirection: 'row', alignItems: 'center', gap: 10, flexShrink: 0},
-  detailReplies: {fontSize: 13.5, fontWeight: '600', color: colors.textPrimary},
+  // Native 💬 glyph (Claude/OS emoji), aligned to the reply count beside it.
+  detailCmtGlyph: {fontSize: 14, lineHeight: 16, includeFontPadding: false},
+  detailReplies: {fontSize: 13.5, lineHeight: 16, fontWeight: '600', color: colors.textPrimary, includeFontPadding: false},
 
   // ── Author's note ──
   noteWrap: {padding: 20},
