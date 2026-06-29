@@ -22,10 +22,19 @@ const strip = (s: string): string => s.replace(/️/g, '');
 const SVG: Record<string, string> = {};
 for (const [k, v] of Object.entries(TWEMOJI)) SVG[strip(k)] = v;
 
-// NOTE: the comment/ideas glyph (💬) is deliberately NOT rendered through <Icon>. It is drawn as
-// the OS-native emoji via a plain <Text>💬</Text> at every call site (PostCard, MainScreen detail,
-// ChannelView, ProfileScreen) — that is what Claude's clients and the mockup render. Icon stays for
-// the functional one-tone glyphs that benefit from a crisp, device-independent vector.
+// Comment/ideas glyph (💬): the bundled Twemoji bubble (pale fill + three dots) reads busy and
+// "off" at footer sizes, and the OS-native emoji renders differently on every device (Samsung's
+// bubble ≠ the clean one in the mockup). So draw a single-tone speech balloon in the app's accent
+// blue — the clean Microsoft Fluent silhouette (MIT-licensed), recolored — so it is crisp, on-brand,
+// and pixel-identical on every phone. One override covers every <Icon name="💬"/> call site.
+const COMMENT_BUBBLE_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path fill="#4f8eec" ' +
+  'd="M16.0278 4C8.16615 4 3.53108 9.75575 1.66714 12.7026C0.772247 14.1175 0.77225 15.8825 ' +
+  '1.66714 17.2974C2.53549 18.6702 3.97262 20.6044 6.02779 22.3015V26.5017C6.02779 27.6235 ' +
+  '7.214 28.3483 8.21217 27.8365L12.5619 25.6063C13.6426 25.8582 14.7979 26 16.0278 26C23.8894 ' +
+  '26 28.5245 20.2442 30.3884 17.2974C31.2833 15.8825 31.2833 14.1175 30.3884 12.7026C28.5245 ' +
+  '9.75575 23.8894 4 16.0278 4Z"/></svg>';
+SVG[strip('💬')] = COMMENT_BUBBLE_SVG;
 
 export interface IconProps {
   /** The emoji character to render (e.g. "💬"). */

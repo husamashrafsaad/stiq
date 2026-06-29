@@ -182,7 +182,7 @@ export const PostCard = React.memo(function PostCard({
             <View style={s.twFoot}>
               {votePill}
               <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
-                <Text style={s.cmtGlyph}>💬</Text>
+                <Icon name="💬" size={14} />
                 <Text style={s.repliesShort}>{`${ideasN}`}</Text>
               </View>
               {tagsTopics}
@@ -223,7 +223,7 @@ export const PostCard = React.memo(function PostCard({
         <View style={s.pfoot}>
           {votePill}
           <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
-            <Text style={s.cmtGlyph}>💬</Text>
+            <Icon name="💬" size={14} />
             <Text style={s.replies}>{`${ideasN} ${ideasN === 1 ? 'idea' : 'ideas'}`}</Text>
           </View>
           <View style={s.spacer} />
@@ -349,9 +349,6 @@ const s = StyleSheet.create({
   vglyph: {fontSize: 13, lineHeight: 16, color: colors.textSecondary, fontWeight: '600', includeFontPadding: false},
   vsc: {fontSize: 13, lineHeight: 16, color: colors.textSecondary, fontWeight: '600', fontVariant: ['tabular-nums'], includeFontPadding: false},
   vOn: {color: colors.accent},
-  // Comment/ideas icon: the OS-native 💬 (what Claude and the mockup render) as a plain text glyph,
-  // not a bundled SVG. Matches ChannelView/ProfileScreen, which already use the native glyph.
-  cmtGlyph: {fontSize: 14, lineHeight: 16, includeFontPadding: false},
   replies: {fontSize: 13.5, lineHeight: 16, fontWeight: '600', color: colors.textPrimary, includeFontPadding: false},
   repliesShort: {fontSize: 13.5, lineHeight: 16, fontWeight: '600', color: colors.textPrimary, includeFontPadding: false},
   when: {fontSize: 12, color: colors.textMuted, flexShrink: 0, fontWeight: '400'},

@@ -1122,7 +1122,7 @@ export function MainScreen({
                     <Text style={[styles.pvVoteText, detailVoted && styles.pvVoteOnText]}>{detailScoreText}</Text>
                   </Pressable>
                   <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
-                    <Text style={styles.detailCmtGlyph}>💬</Text>
+                    <Icon name="💬" size={14} />
                     <Text style={styles.detailReplies}>{`${openPost.commentCount ?? 0}`}</Text>
                   </View>
                 </View>
@@ -2073,8 +2073,6 @@ const styles = StyleSheet.create({
   pvVoteOnText: {color: colors.accent},
   // ── Detail ✦/💬 counter group (byline / tweet meta) ──
   detailCounters: {flexDirection: 'row', alignItems: 'center', gap: 10, flexShrink: 0},
-  // Native 💬 glyph (Claude/OS emoji), aligned to the reply count beside it.
-  detailCmtGlyph: {fontSize: 14, lineHeight: 16, includeFontPadding: false},
   detailReplies: {fontSize: 13.5, lineHeight: 16, fontWeight: '600', color: colors.textPrimary, includeFontPadding: false},
 
   // ── Author's note ──
