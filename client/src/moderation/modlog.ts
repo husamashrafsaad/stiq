@@ -34,6 +34,9 @@ export interface ModLogEntry {
   timestamp: number;
   /** Free-text reason / report type (kind-1984 content / e-tag type). */
   reason?: string;
+  /** NIP-56 report-type keyword (the e-tag's 3rd element, e.g. "spam"), when present. Surfaced
+   * as a flair tag in the log UI. Absent for restores and user (mute-list) actions. */
+  reportType?: string;
 }
 
 /** A comment is either a kind-1111 event or a hybrid kind-1 'stiq-comment' note. */
@@ -72,6 +75,7 @@ export function buildModLog(store: EventStore, npubs?: readonly string[]): ModLo
       moderatorNpub: nip19.npubEncode(r.pubkey),
       timestamp: r.created_at,
       reason: r.content || reportTypeOf(r),
+      reportType: reportTypeOf(r),
     });
   }
 
@@ -126,6 +130,7 @@ function matchesSearch(entry: ModLogEntry, q: string): boolean {
     entry.targetContent ?? '',
     entry.moderatorNpub,
     entry.reason ?? '',
+    entry.reportType ?? '',
     entry.targetAuthorPubkey ? safeNpub(entry.targetAuthorPubkey) : '',
   ]
     .join(' ')

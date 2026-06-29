@@ -864,7 +864,7 @@ export class AppRuntime {
   }
 
   /** Return the most recent organizer guide (kind-30023 from a moderator), or null. */
-  getGuide(): {title: string; content: string} | null {
+  getGuide(): {title: string; content: string; updatedAt?: number} | null {
     const mods = [...moderatorPubkeySet(this.moderatorNpubs())];
     if (mods.length === 0) return null;
     const guides = this.deps.store
@@ -873,7 +873,7 @@ export class AppRuntime {
     if (guides.length === 0) return null;
     const ev = guides[0]!;
     const titleTag = ev.tags.find(t => t[0] === 'title');
-    return {title: titleTag?.[1] ?? 'Community Guide', content: ev.content};
+    return {title: titleTag?.[1] ?? 'Community Guide', content: ev.content, updatedAt: ev.created_at};
   }
 
   private listChannels(): Channel[] {

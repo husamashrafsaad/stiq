@@ -55,6 +55,8 @@ describe('buildModLog', () => {
       ['hide', 'post', 'P1'],
     ]);
     expect(log.find(e => e.target === 'P1' && e.action === 'hide')?.reason).toBe('off-topic');
+    // The NIP-56 report type rides through as `reportType` (surfaced as a flair tag in the UI).
+    expect(log.find(e => e.target === 'P1' && e.action === 'hide')?.reportType).toBe('spam');
     expect(log.find(e => e.targetType === 'comment')?.targetContent).toBe('a comment');
   });
 

@@ -123,7 +123,7 @@ export interface MainScreenProps {
   /** Look up a learned display name for a peer's hex pubkey. */
   onGetDisplayName?: (pubkey: string) => string | undefined;
   onGetPinnedHistory?: (postId: string, postAuthor: string) => PinnedCommentHistory;
-  onGetGuide?: () => {title: string; content: string} | null;
+  onGetGuide?: () => {title: string; content: string; updatedAt?: number} | null;
   onGetModLog?: () => import('../../moderation/modlog').ModLogEntry[];
   /** Moderator action on a feed post (hide it, or hide its author globally). */
   onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
@@ -543,11 +543,19 @@ export function MainScreen({
         isModerator={isModerator}
         guideText={guide?.content}
         guideTitle={guide?.title}
+        guideUpdatedAt={guide?.updatedAt}
         entries={modLog}
+        getProfile={onGetProfile}
+        onOpenPost={targetId => {
+          const item =
+            feed.items.find(i => i.id === targetId) ??
+            feed.log.find(l => l.item.id === targetId)?.item;
+          if (item) openPostFromFeed(item);
+        }}
         onRestore={onModerationRestore}
       />
     );
-  }, [tab, feed.log, isModerator, guide, modLog]);
+  }, [tab, feed.log, feed.items, isModerator, guide, modLog]);
   /* eslint-enable react-hooks/exhaustive-deps */
 
   // Feed chrome (compose bar + sort/tag filters) lives INSIDE the feed list as its header,
