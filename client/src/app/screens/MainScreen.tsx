@@ -1121,7 +1121,7 @@ export function MainScreen({
                     <Text style={[styles.pvVoteGlyph, detailVoted && styles.pvVoteOnText]}>✦</Text>
                     <Text style={[styles.pvVoteText, detailVoted && styles.pvVoteOnText]}>{detailScoreText}</Text>
                   </Pressable>
-                  <View style={{flexDirection: 'row', alignItems: 'center', gap: 5}}>
+                  <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
                     <Icon name="💬" size={13.5}/>
                     <Text style={styles.detailReplies}>{`${openPost.commentCount ?? 0}`}</Text>
                   </View>
@@ -1200,7 +1200,7 @@ export function MainScreen({
                       <View style={[styles.note, styles.noteEditing]}>
                         <View style={styles.noteTop}>
                           <View style={styles.noteLabelRow}>
-                            <Icon name="📌" size={12}/>
+                            <Icon name="📌" size={11}/>
                             <Text style={styles.noteLabel}>EDITING AUTHOR'S NOTE</Text>
                           </View>
                         </View>
@@ -1235,12 +1235,12 @@ export function MainScreen({
                       <View style={styles.note}>
                         <View style={styles.noteTop}>
                           <View style={styles.noteLabelRow}>
-                            <Icon name="📌" size={12}/>
+                            <Icon name="📌" size={11}/>
                             <Text style={styles.noteLabel}>AUTHOR'S NOTE</Text>
                           </View>
                           {isAuthor && onSetPinnedComment && (
                             <Pressable style={styles.noteEdit} onPress={() => { setNoteDraft(noteText ?? ''); setNoteEditing(true); }}>
-                              <Icon name="✏️" size={13}/>
+                              <Icon name="✏️" size={12}/>
                               <Text style={styles.noteEditText}>{noteText ? 'Edit' : 'Add note'}</Text>
                             </Pressable>
                           )}
@@ -2066,12 +2066,11 @@ const styles = StyleSheet.create({
   pvVoteRow: {flexDirection: 'row', alignItems: 'center', marginTop: 20},
   pvVote: {
     flexDirection: 'row', alignItems: 'center', gap: 6,
-    backgroundColor: colors.surfaceAlt, borderWidth: 1, borderColor: colors.border,
-    borderRadius: 999, paddingHorizontal: 13, paddingVertical: 7,
+    borderRadius: 999, paddingHorizontal: 6, paddingVertical: 6,
   },
-  pvVoteOn: {backgroundColor: colors.accentSoft, borderColor: 'transparent'},
-  pvVoteGlyph: {fontSize: 14, color: colors.textSecondary, fontWeight: '600'},
-  pvVoteText: {fontSize: 14, color: colors.textSecondary, fontWeight: '600', fontVariant: ['tabular-nums']},
+  pvVoteOn: {backgroundColor: colors.accentSoft},
+  pvVoteGlyph: {fontSize: 13, color: colors.textSecondary, fontWeight: '600'},
+  pvVoteText: {fontSize: 13, color: colors.textSecondary, fontWeight: '600', fontVariant: ['tabular-nums']},
   pvVoteOnText: {color: colors.accent},
   // ── Detail ✦/💬 counter group (byline / tweet meta) ──
   detailCounters: {flexDirection: 'row', alignItems: 'center', gap: 10, flexShrink: 0},
@@ -2088,7 +2087,7 @@ const styles = StyleSheet.create({
   noteTop: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 9},
   noteLabelRow: {flexDirection: 'row', alignItems: 'center', gap: 7},
   noteLabel: {fontSize: 11, fontWeight: '700', letterSpacing: 0.99, color: colors.accent},
-  noteEdit: {flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 10, paddingVertical: 4, borderRadius: 999},
+  noteEdit: {flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 10, paddingVertical: 4, borderRadius: 999},
   noteEditText: {fontSize: 13, fontWeight: '600', color: colors.accent},
   noteBody: {fontSize: 17, lineHeight: 25.5, color: colors.textPrimary, fontWeight: '400'},
   noteEmpty: {fontSize: 17, lineHeight: 25.5, color: colors.textMuted, fontStyle: 'italic', fontWeight: '400'},
@@ -2118,7 +2117,7 @@ const styles = StyleSheet.create({
   aSheetCard: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, overflow: 'hidden', marginBottom: 8},
   aSheetItem: {flexDirection: 'row', alignItems: 'center', gap: 13, paddingVertical: 15, paddingHorizontal: 18, borderBottomWidth: 1, borderBottomColor: colors.border},
   aSheetItemLast: {borderBottomWidth: 0},
-  aSheetIcon: {fontSize: 16, width: 20, textAlign: 'center', fontWeight: '400'},
+  aSheetIcon: {width: 16, alignItems: 'center'},
   aSheetText: {fontSize: 16, fontWeight: '500', color: colors.textPrimary},
   aSheetDanger: {color: '#e5837a'},
   aSheetCancel: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, paddingVertical: 15, alignItems: 'center'},

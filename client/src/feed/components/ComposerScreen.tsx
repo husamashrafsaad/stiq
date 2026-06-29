@@ -403,17 +403,17 @@ export function ComposerScreen({
           {/* Insert toolbar: link, poll, and a published-preview toggle */}
           <View style={s.insertRow}>
             <Pressable style={s.linkInsertBtn} onPress={openLinkDialog}>
-              <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
+              <View style={{flexDirection: 'row', alignItems: 'center', gap: 7}}>
                 <Icon name="🔗" size={15} />
                 <Text style={s.linkInsertText}>Link</Text>
               </View>
             </Pressable>
             {onUploadImage && (
-              <Pressable style={s.linkInsertBtn} onPress={pickAndUploadImage} disabled={uploading}>
+              <Pressable style={[s.linkInsertBtn, uploading && s.linkInsertBtnActive]} onPress={pickAndUploadImage} disabled={uploading}>
                 {uploading ? (
                   <Text style={[s.linkInsertText, s.linkInsertActive]}>↑ Uploading…</Text>
                 ) : (
-                  <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
+                  <View style={{flexDirection: 'row', alignItems: 'center', gap: 7}}>
                     <Icon name="🖼️" size={15} />
                     <Text style={s.linkInsertText}>Image</Text>
                   </View>
@@ -421,29 +421,29 @@ export function ComposerScreen({
               </Pressable>
             )}
             {onCreatePoll && (
-              <Pressable style={s.linkInsertBtn} onPress={() => { setPollMode(p => !p); setShowPreview(false); }}>
-                <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
+              <Pressable style={[s.linkInsertBtn, pollMode && s.linkInsertBtnActive]} onPress={() => { setPollMode(p => !p); setShowPreview(false); }}>
+                <View style={{flexDirection: 'row', alignItems: 'center', gap: 7}}>
                   <Icon name="📊" size={15} />
                   <Text style={[s.linkInsertText, pollMode && s.linkInsertActive]}>Poll</Text>
                 </View>
               </Pressable>
             )}
             <Pressable style={s.linkInsertBtn} onPress={() => setSavedPickerOpen(true)}>
-              <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
+              <View style={{flexDirection: 'row', alignItems: 'center', gap: 7}}>
                 <Icon name="🔖" size={15} />
                 <Text style={s.linkInsertText}>Saved</Text>
               </View>
             </Pressable>
-            <Pressable style={s.linkInsertBtn} onPress={() => setCwMode(p => !p)}>
-              <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
+            <Pressable style={[s.linkInsertBtn, cwMode && s.linkInsertBtnActive]} onPress={() => setCwMode(p => !p)}>
+              <View style={{flexDirection: 'row', alignItems: 'center', gap: 7}}>
                 <Icon name="⚠️" size={15} />
                 <Text style={[s.linkInsertText, cwMode && s.linkInsertActive]}>CW</Text>
               </View>
             </Pressable>
             <View style={{flex: 1}} />
             {!pollMode && (
-              <Pressable style={s.linkInsertBtn} onPress={() => setShowPreview(p => !p)}>
-                <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
+              <Pressable style={[s.linkInsertBtn, showPreview && s.linkInsertBtnActive]} onPress={() => setShowPreview(p => !p)}>
+                <View style={{flexDirection: 'row', alignItems: 'center', gap: 7}}>
                   <Icon name={showPreview ? '✏️' : '👁️'} size={15} />
                   <Text style={[s.linkInsertText, {color: colors.accent}]}>{showPreview ? 'Edit' : 'Preview'}</Text>
                 </View>
@@ -753,8 +753,9 @@ const s = StyleSheet.create({
     paddingBottom: 12, borderBottomWidth: 1, borderBottomColor: colors.border,
   },
   linkInsertBtn: {flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 10},
+  linkInsertBtnActive: {backgroundColor: colors.accentSoft},
   linkInsertText: {color: colors.textSecondary, fontSize: 14, fontWeight: '500'},
-  linkInsertActive: {color: colors.textPrimary, backgroundColor: colors.accentSoft},
+  linkInsertActive: {color: colors.textPrimary},
   cwInput: {
     marginHorizontal: space.md,
     marginTop: space.sm,

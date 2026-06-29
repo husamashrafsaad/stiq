@@ -138,6 +138,11 @@ export interface AppRuntimeDeps {
   publish?: (event: Event) => Promise<{accepted: boolean; message: string}>;
   /** Fetch specific events by id from the relay (e.g. quoted posts not in cache). */
   fetchEvents?: (ids: string[]) => void;
+  /**
+   * Fetch events by filter from the relay (e.g. an uncached NIP-19 `naddr` addressable article,
+   * which has no single id and must be queried by `{kinds, authors, '#d'}`).
+   */
+  fetchByFilter?: (filters: import('../nostr/protocol').ReqFilter[]) => void;
   /** Open a group-scoped relay subscription (NIP-29 chat + state) while a group view is active. */
   subscribeGroup?: (groupId: string) => void;
   /** Close a group-scoped subscription opened by subscribeGroup. */
@@ -227,6 +232,11 @@ export class AppRuntime {
   private joinedGroups = new Set<string>();
   /** Media uploaded this session, keyed by URL, so post() can re-attach its NIP-94 imeta. */
   private readonly uploadedMedia = new Map<string, ImageMeta>();
+  /**
+   * naddr coordinates (`kind:pubkey:identifier`) already requested via fetchByFilter, so a
+   * re-render of an unresolved naddr embed doesn't re-issue the same filter query each frame.
+   */
+  private readonly requestedNaddrs = new Set<string>();
   /** User-configurable Blossom upload endpoint (persisted; overrides the build default). */
   private readonly mediaSettings: MediaSettingsStore;
 
@@ -754,9 +764,8 @@ export class AppRuntime {
 
   /**
    * The hex event id an unresolved ref can be id-fetched by — for a bare hex id, a `note`, or a
-   * `nevent`. Returns null for `naddr` (addressable): the relay dep (`fetchEvents`) is id-scoped
-   * only, so there is no way to fetch by `{kind,author,#d}` filter from here.
-   * TODO: expose a filter-based fetch on AppRuntimeDeps to lazy-resolve uncached naddr articles.
+   * `nevent`. Returns null for `naddr` (addressable), which has no single id and is instead
+   * filter-fetched in getEvent via `fetchByFilter`.
    */
   private fetchableId(ref: string): string | null {
     if (/^[0-9a-f]{64}$/i.test(ref)) return ref;
@@ -774,11 +783,17 @@ export class AppRuntime {
   getEvent(ref: string): import('../ui/NostrLinkPreview').NostrEventSummary | null {
     const ev = this.resolveRef(ref);
     if (!ev) {
-      // Not cached yet — ask the relay for it (id-scoped). When it arrives, the store-change
-      // re-render resolves this lookup. fetchEvents de-dupes repeated requests internally, so
-      // it's safe to call on every render of an unresolved embed.
+      // Not cached yet — ask the relay for it. When it arrives, the store-change re-render
+      // resolves this lookup. Both fetch paths de-dupe repeated requests, so it's safe to call
+      // on every render of an unresolved embed.
       const id = this.fetchableId(ref);
-      if (id) this.deps.fetchEvents?.([id]);
+      if (id) {
+        // hex / note / nevent → id-scoped fetch.
+        this.deps.fetchEvents?.([id]);
+      } else {
+        // naddr (addressable, e.g. NIP-23 article) → filter-scoped fetch by {kind,author,#d}.
+        this.fetchNaddr(ref);
+      }
       return null;
     }
     const name = this.displayNames.nameFor(ev.pubkey) ?? undefined;
@@ -805,6 +820,27 @@ export class AppRuntime {
       rootTitle,
       rootId,
     };
+  }
+
+  /**
+   * Lazily fetch an uncached `naddr` (addressable, e.g. a NIP-23 kind-30023 article) by its
+   * `{kind, author, '#d'}` coordinate. De-duped per coordinate so re-rendering an unresolved
+   * embed doesn't re-issue the query; the article streams into the store and the next snapshot
+   * re-render resolves it.
+   */
+  private fetchNaddr(ref: string): void {
+    let decoded;
+    try {
+      decoded = nip19.decode(ref.replace(/^nostr:/, ''));
+    } catch {
+      return; // not a bech32/nostr ref
+    }
+    if (decoded.type !== 'naddr') return;
+    const {kind, pubkey, identifier} = decoded.data;
+    const key = `${kind}:${pubkey}:${identifier}`;
+    if (this.requestedNaddrs.has(key)) return;
+    this.requestedNaddrs.add(key);
+    this.deps.fetchByFilter?.([{kinds: [kind], authors: [pubkey], '#d': [identifier]}]);
   }
 
   /** Aggregate reaction score + the viewer's own vote for any event (used by comment likes). */

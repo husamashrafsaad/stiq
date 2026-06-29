@@ -148,7 +148,9 @@ export function RichText({
     return full;
   });
 
-  const text = work.replace(/\n{3,}/g, '\n\n').replace(/[ \t]{2,}/g, ' ');
+  // Collapse runs, and trim leading/trailing blank lines so a body that starts with newlines
+  // doesn't render an empty gap above the first line (avatar stays top-aligned beside it).
+  const text = work.replace(/\n{3,}/g, '\n\n').replace(/[ \t]{2,}/g, ' ').replace(/^\s+|\s+$/g, '');
   const hasText = text.trim().length > 0;
 
   const imageList: ImageMeta[] = [...(imageMetas ?? [])];

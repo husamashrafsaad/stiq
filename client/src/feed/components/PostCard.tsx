@@ -390,7 +390,7 @@ const s = StyleSheet.create({
     borderBottomColor: colors.border,
   },
   sheetItemLast: {borderBottomWidth: 0},
-  sheetIcon: {width: 20, alignItems: 'center'},
+  sheetIcon: {width: 16, alignItems: 'center'},
   sheetText: {fontSize: 16, fontWeight: '500', color: colors.textPrimary},
   sheetDanger: {color: '#e5837a'},
   sheetCancel: {

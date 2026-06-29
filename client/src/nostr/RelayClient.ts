@@ -107,6 +107,8 @@ export class RelayClient {
   private fetchSeq = 0;
   /** Ids already fetched/in-flight so we don't re-request the same quoted post. */
   private readonly fetchedIds = new Set<string>();
+  /** Filter keys already fetched/in-flight so we don't re-request the same addressable (naddr). */
+  private readonly fetchedFilters = new Set<string>();
   private readonly publishTimeoutMs: number;
   /** Sub ids opened by the last plan (used to route EVENT/EOSE for any of them). */
   private knownSubIds = new Set<string>();
@@ -252,6 +254,33 @@ export class RelayClient {
     setTimeout(cleanup, 12_000);
     try {
       this.socket.send(reqMessage(subId, [{ids: want}]));
+    } catch {
+      cleanup();
+    }
+  }
+
+  /**
+   * Fetch events by arbitrary filter (e.g. a NIP-19 `naddr` addressable article, which has no
+   * single id and must be queried by `{kinds, authors, '#d'}`). Like fetchById, this opens a
+   * short one-shot REQ that ingests matches into the store and closes on EOSE (or a timeout).
+   * De-duped on the serialized filter set, so re-rendering an unresolved naddr embed is a no-op.
+   */
+  fetchByFilter(filters: ReqFilter[]): void {
+    if (filters.length === 0) return;
+    const key = JSON.stringify(filters);
+    if (this.fetchedFilters.has(key)) return;
+    this.fetchedFilters.add(key);
+    const subId = `fetch:${this.fetchSeq++}`;
+    this.knownSubIds.add(subId);
+    const cleanup = (): void => {
+      if (!this.fetchSubs.delete(subId)) return;
+      this.knownSubIds.delete(subId);
+      try { this.socket.send(closeMessage(subId)); } catch { /* socket gone */ }
+    };
+    this.fetchSubs.set(subId, cleanup);
+    setTimeout(cleanup, 12_000);
+    try {
+      this.socket.send(reqMessage(subId, filters));
     } catch {
       cleanup();
     }

@@ -290,7 +290,7 @@ const styles = StyleSheet.create({
   sheetCard: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, overflow: 'hidden', marginBottom: 8},
   sheetItem: {flexDirection: 'row', alignItems: 'center', gap: 13, paddingVertical: 15, paddingHorizontal: 18, borderBottomWidth: 1, borderBottomColor: colors.border},
   sheetItemLast: {borderBottomWidth: 0},
-  sheetIcon: {fontSize: 16, width: 20, textAlign: 'center', alignItems: 'center'},
+  sheetIcon: {width: 16, alignItems: 'center'},
   sheetText: {fontSize: 16, fontWeight: '500', color: colors.textPrimary},
   sheetDanger: {color: '#e5837a'},
   sheetCancel: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, paddingVertical: 15, alignItems: 'center'},

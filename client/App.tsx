@@ -511,6 +511,8 @@ function App(): React.JSX.Element {
             : Promise.resolve({accepted: false, message: 'relay not connected'}),
         // Lazily fetch quoted posts (NIP-18/27 embeds) not yet in the cache.
         fetchEvents: ids => relay?.fetchById(ids),
+        // Lazily fetch uncached naddr embeds (NIP-23 articles) by {kind,author,#d} filter.
+        fetchByFilter: filters => relay?.fetchByFilter(filters),
         // NIP-29: open a group-scoped subscription (chat by #h, relay state by #d) while a
         // group view is on screen. Both filters are scoped, satisfying the relay's group query
         // rule. Closed when the view unmounts.
