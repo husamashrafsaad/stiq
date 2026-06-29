@@ -6,6 +6,8 @@
 import type {Event} from 'nostr-tools/pure';
 import {Kind} from '../nostr/events';
 import type {UnsignedEvent} from '../keys/keystore';
+import {LABEL_NAMESPACE} from '../feed/labels';
+import type {PostLabel} from '../feed/labels';
 
 /** NIP-56 report types (the 3rd element of the `e` tag). */
 export type ReportType =
@@ -59,6 +61,33 @@ export function removePost(
  */
 export const ACTION_TAG = 'stiq-action';
 
+/** All known stiq-action values. */
+export type StiqAction = 'restore' | 'lock' | 'unlock' | 'retag' | 'pin' | 'unpin';
+
+/**
+ * Extract the stiq-action tag value from a kind-1984 report.
+ * Returns null if the tag is absent or the value is not a known action.
+ */
+export function stiqActionOf(report: Event): StiqAction | null {
+  for (const tag of report.tags) {
+    if (tag[0] === ACTION_TAG) {
+      const v = tag[1] as StiqAction;
+      if (v === 'restore' || v === 'lock' || v === 'unlock' || v === 'retag' || v === 'pin' || v === 'unpin') {
+        return v;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Whether a kind-1984 is a plain hide report (no stiq-action tag, or an unknown one).
+ * Only hide reports should suppress post visibility.
+ */
+export function isHideReport(report: Event): boolean {
+  return stiqActionOf(report) === null;
+}
+
 /** Build a kind-1984 that RESTORES (un-hides) a previously hidden post/comment. */
 export function buildRestore(targetId: string, opts: {authorPubkey?: string} = {}): UnsignedEvent {
   const tags: string[][] = [['e', targetId], [ACTION_TAG, 'restore']];
@@ -77,14 +106,98 @@ export function restorePost(
   return signer.sign(buildRestore(targetId, opts));
 }
 
-/** Whether a kind-1984 report is a "restore" (un-hide) rather than a "hide". */
+/** Build a kind-1984 that LOCKs a thread (prevents new replies). */
+export function buildLockThread(targetId: string, opts: {authorPubkey?: string} = {}): UnsignedEvent {
+  const tags: string[][] = [['e', targetId], [ACTION_TAG, 'lock']];
+  if (opts.authorPubkey) tags.push(['p', opts.authorPubkey]);
+  return {kind: Kind.Report, created_at: Math.floor(Date.now() / 1000), tags, content: ''};
+}
+
+/** Sign a lock-thread action via the keystore. */
+export function lockThread(
+  signer: Signer,
+  targetId: string,
+  opts: {authorPubkey?: string} = {},
+): Promise<Event> {
+  return signer.sign(buildLockThread(targetId, opts));
+}
+
+/** Build a kind-1984 that UNLOCKs a previously locked thread. */
+export function buildUnlockThread(targetId: string, opts: {authorPubkey?: string} = {}): UnsignedEvent {
+  const tags: string[][] = [['e', targetId], [ACTION_TAG, 'unlock']];
+  if (opts.authorPubkey) tags.push(['p', opts.authorPubkey]);
+  return {kind: Kind.Report, created_at: Math.floor(Date.now() / 1000), tags, content: ''};
+}
+
+/** Sign an unlock-thread action via the keystore. */
+export function unlockThread(
+  signer: Signer,
+  targetId: string,
+  opts: {authorPubkey?: string} = {},
+): Promise<Event> {
+  return signer.sign(buildUnlockThread(targetId, opts));
+}
+
+/** Build a kind-1984 that RETAGS a post with a new label (NIP-32 `l` tag). */
+export function buildRetag(
+  targetId: string,
+  newLabel: PostLabel,
+  opts: {authorPubkey?: string} = {},
+): UnsignedEvent {
+  const tags: string[][] = [['e', targetId], [ACTION_TAG, 'retag'], ['l', newLabel, LABEL_NAMESPACE]];
+  if (opts.authorPubkey) tags.push(['p', opts.authorPubkey]);
+  return {kind: Kind.Report, created_at: Math.floor(Date.now() / 1000), tags, content: ''};
+}
+
+/** Sign a retag action via the keystore. */
+export function retag(
+  signer: Signer,
+  targetId: string,
+  newLabel: PostLabel,
+  opts: {authorPubkey?: string} = {},
+): Promise<Event> {
+  return signer.sign(buildRetag(targetId, newLabel, opts));
+}
+
+/** Build a kind-1984 that PINs a post (pinned note). */
+export function buildPin(targetId: string, opts: {authorPubkey?: string} = {}): UnsignedEvent {
+  const tags: string[][] = [['e', targetId], [ACTION_TAG, 'pin']];
+  if (opts.authorPubkey) tags.push(['p', opts.authorPubkey]);
+  return {kind: Kind.Report, created_at: Math.floor(Date.now() / 1000), tags, content: ''};
+}
+
+/** Sign a pin action via the keystore. */
+export function pin(
+  signer: Signer,
+  targetId: string,
+  opts: {authorPubkey?: string} = {},
+): Promise<Event> {
+  return signer.sign(buildPin(targetId, opts));
+}
+
+/** Build a kind-1984 that UNPINs a previously pinned post. */
+export function buildUnpin(targetId: string, opts: {authorPubkey?: string} = {}): UnsignedEvent {
+  const tags: string[][] = [['e', targetId], [ACTION_TAG, 'unpin']];
+  if (opts.authorPubkey) tags.push(['p', opts.authorPubkey]);
+  return {kind: Kind.Report, created_at: Math.floor(Date.now() / 1000), tags, content: ''};
+}
+
+/** Sign an unpin action via the keystore. */
+export function unpin(
+  signer: Signer,
+  targetId: string,
+  opts: {authorPubkey?: string} = {},
+): Promise<Event> {
+  return signer.sign(buildUnpin(targetId, opts));
+}
+
+/**
+ * Whether a kind-1984 report is a "restore" (un-hide) rather than a "hide".
+ * NOTE: returns 'restore' for ANY non-null stiq-action (so lock/retag/pin/unpin
+ * do NOT hide posts). Callers that compute hidden-post-ids should prefer `isHideReport`.
+ */
 export function reportAction(report: Event): 'hide' | 'restore' {
-  for (const tag of report.tags) {
-    if (tag[0] === ACTION_TAG && tag[1] === 'restore') {
-      return 'restore';
-    }
-  }
-  return 'hide';
+  return isHideReport(report) ? 'hide' : 'restore';
 }
 
 /** The post id a report targets (its first `e` tag), or null. */

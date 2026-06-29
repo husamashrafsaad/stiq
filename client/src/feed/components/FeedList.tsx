@@ -6,6 +6,7 @@ import {FlatList, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyn
 import type {FeedItem} from '../feed';
 import type {VoteDirection} from '../voting';
 import type {SendStatus} from '../../nostr/outbox';
+import type {PostLabel} from '../labels';
 import {PostCard} from './PostCard';
 const PAGE_SIZE = 100;
 
@@ -23,6 +24,11 @@ export interface FeedListProps {
   onOpenNostrPost?: (id: string) => void;
   isModerator?: boolean;
   onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
+  lockedIds?: ReadonlySet<string>;
+  pinnedIds?: ReadonlySet<string>;
+  onModeratorLock?: (postId: string, authorPubkey: string, lock: boolean) => void;
+  onModeratorRetag?: (postId: string, authorPubkey: string, label: PostLabel) => void;
+  onModeratorPin?: (postId: string, authorPubkey: string, pin: boolean) => void;
   bookmarkedPostIds?: readonly string[];
   onToggleBookmark?: (postId: string) => void;
   onReportPost?: (postId: string, authorPubkey: string) => void;
@@ -31,7 +37,7 @@ export interface FeedListProps {
 }
 
 export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function FeedList(
-  {items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, bookmarkedPostIds, onToggleBookmark, onReportPost, header, footer},
+  {items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, header, footer},
   ref,
 ): React.JSX.Element {
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
@@ -53,6 +59,11 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
           ? {
               onHide: () => onModeratePost?.(item.id, item.authorPubkey, 'hide'),
               onHideUser: () => onModeratePost?.(item.id, item.authorPubkey, 'hideUser'),
+              locked: lockedIds?.has(item.id),
+              pinned: pinnedIds?.has(item.id),
+              onLockThread: () => onModeratorLock?.(item.id, item.authorPubkey, !(lockedIds?.has(item.id))),
+              onRetag: (label) => onModeratorRetag?.(item.id, item.authorPubkey, label),
+              onPin: () => onModeratorPin?.(item.id, item.authorPubkey, !(pinnedIds?.has(item.id))),
             }
           : undefined
       }
@@ -61,7 +72,7 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       onReportPost={onReportPost ? () => onReportPost(item.id, item.authorPubkey) : undefined}
     />
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  ), [items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, bookmarkedPostIds, onToggleBookmark, onReportPost]);
+  ), [items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost]);
 
   return (
     <FlatList

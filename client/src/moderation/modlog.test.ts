@@ -55,6 +55,8 @@ describe('buildModLog', () => {
       ['hide', 'post', 'P1'],
     ]);
     expect(log.find(e => e.target === 'P1' && e.action === 'hide')?.reason).toBe('off-topic');
+    // The NIP-56 report type rides through as `reportType` (surfaced as a flair tag in the UI).
+    expect(log.find(e => e.target === 'P1' && e.action === 'hide')?.reportType).toBe('spam');
     expect(log.find(e => e.targetType === 'comment')?.targetContent).toBe('a comment');
   });
 
@@ -103,5 +105,161 @@ describe('moderatorsInLog', () => {
     store.save(report('P1', 100));
     const found = moderatorsInLog(buildModLog(store, mods));
     expect(found).toEqual([{pubkey: modPub, npub: modNpub}]);
+  });
+});
+
+// ── new stiq-action entry types ───────────────────────────────────────────────────────────────
+
+function actionReport(
+  targetId: string,
+  action: string,
+  createdAt: number,
+  extra: string[][] = [],
+): Event {
+  return {
+    id: `rep-${targetId}-${action}-${createdAt}`,
+    pubkey: modPub,
+    created_at: createdAt,
+    kind: 1984,
+    tags: [['e', targetId], ['stiq-action', action], ...extra],
+    content: '',
+    sig: 's',
+  };
+}
+
+describe('buildModLog — new action types', () => {
+  it('records lock and unlock entries', () => {
+    const store = new InMemoryEventStore();
+    store.save(post('P1'));
+    store.save(actionReport('P1', 'lock', 200));
+    store.save(actionReport('P1', 'unlock', 210));
+
+    const log = buildModLog(store, mods);
+    expect(log.map(e => [e.action, e.target])).toEqual([
+      ['unlock', 'P1'],
+      ['lock', 'P1'],
+    ]);
+    // lock/unlock are not hides — no reportType
+    expect(log.find(e => e.action === 'lock')?.reportType).toBeUndefined();
+    expect(log.find(e => e.action === 'unlock')?.reportType).toBeUndefined();
+  });
+
+  it('records retag entries with newLabel', () => {
+    const store = new InMemoryEventStore();
+    store.save(post('P1'));
+    store.save(actionReport('P1', 'retag', 300, [['l', 'question', 'stiq.type']]));
+
+    const log = buildModLog(store, mods);
+    const entry = log.find(e => e.action === 'retag');
+    expect(entry).toBeDefined();
+    expect(entry?.target).toBe('P1');
+    expect(entry?.newLabel).toBe('question');
+    expect(entry?.reportType).toBeUndefined();
+  });
+
+  it('records pin and unpin entries', () => {
+    const store = new InMemoryEventStore();
+    store.save(post('P1'));
+    store.save(actionReport('P1', 'pin', 400));
+    store.save(actionReport('P1', 'unpin', 410));
+
+    const log = buildModLog(store, mods);
+    expect(log.map(e => e.action)).toEqual(['unpin', 'pin']);
+  });
+
+  it('sets where for channel messages', () => {
+    const store = new InMemoryEventStore();
+    // Create a channel definition (kind 30311)
+    const channelDef: Event = {
+      id: 'ch-def',
+      pubkey: 'owner',
+      created_at: 1,
+      kind: 30311,
+      tags: [['d', 'mychan'], ['title', 'My Channel'], ['status', 'live']],
+      content: '',
+      sig: 's',
+    };
+    const coord = '30311:owner:mychan';
+    // Create a channel message (kind 1311)
+    const msg: Event = {
+      id: 'msg1',
+      pubkey: 'user',
+      created_at: 50,
+      kind: 1311,
+      tags: [['a', coord, '', 'root']],
+      content: 'hello channel',
+      sig: 's',
+    };
+    store.save(channelDef);
+    store.save(msg);
+    store.save(actionReport('msg1', 'lock', 500));
+
+    const log = buildModLog(store, mods);
+    const entry = log.find(e => e.action === 'lock');
+    expect(entry?.where).toBe('My Channel');
+  });
+
+  it('leaves where undefined for global feed posts', () => {
+    const store = new InMemoryEventStore();
+    store.save(post('P1'));
+    store.save(actionReport('P1', 'pin', 600));
+
+    const log = buildModLog(store, mods);
+    const entry = log.find(e => e.action === 'pin');
+    expect(entry?.where).toBeUndefined();
+  });
+});
+
+describe('filterModLog — new action types', () => {
+  it('filters by lock action', () => {
+    const store = new InMemoryEventStore();
+    store.save(post('P1'));
+    store.save(post('P2'));
+    store.save(actionReport('P1', 'lock', 100));
+    store.save(actionReport('P2', 'pin', 200));
+
+    const log = buildModLog(store, mods);
+    expect(filterModLog(log, {action: 'lock'}).map(e => e.target)).toEqual(['P1']);
+    expect(filterModLog(log, {action: 'pin'}).map(e => e.target)).toEqual(['P2']);
+  });
+
+  it('searches where in the haystack', () => {
+    const store = new InMemoryEventStore();
+    const channelDef: Event = {
+      id: 'ch-def2',
+      pubkey: 'owner2',
+      created_at: 1,
+      kind: 30311,
+      tags: [['d', 'news'], ['title', 'News Feed'], ['status', 'live']],
+      content: '',
+      sig: 's',
+    };
+    const coord = '30311:owner2:news';
+    const msg: Event = {
+      id: 'msg2',
+      pubkey: 'user',
+      created_at: 50,
+      kind: 1311,
+      tags: [['a', coord, '', 'root']],
+      content: 'breaking news',
+      sig: 's',
+    };
+    store.save(channelDef);
+    store.save(msg);
+    store.save(actionReport('msg2', 'lock', 700));
+
+    const log = buildModLog(store, mods);
+    expect(filterModLog(log, {search: 'news feed'}).map(e => e.target)).toEqual(['msg2']);
+    expect(filterModLog(log, {search: 'breaking'}).map(e => e.target)).toEqual(['msg2']);
+    expect(filterModLog(log, {search: 'nowhere'})).toHaveLength(0);
+  });
+
+  it('searches newLabel in the haystack', () => {
+    const store = new InMemoryEventStore();
+    store.save(post('P3'));
+    store.save(actionReport('P3', 'retag', 800, [['l', 'insight', 'stiq.type']]));
+
+    const log = buildModLog(store, mods);
+    expect(filterModLog(log, {search: 'insight'}).map(e => e.target)).toEqual(['P3']);
   });
 });

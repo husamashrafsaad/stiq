@@ -15,7 +15,7 @@ import type {Event} from 'nostr-tools/pure';
 import {Kind} from '../nostr/events';
 import type {EventStore} from '../nostr/store';
 import {isModerator, moderatorPubkeySet} from './moderators';
-import {reportedPostId, reportAction} from './report';
+import {reportedPostId, reportAction, stiqActionOf} from './report';
 import {isStiqComment} from '../feed/comments';
 import {KIND_VOICE_MESSAGE} from '../feed/voice';
 
@@ -61,6 +61,14 @@ export function moderatorReportsByPost(
     }
     const id = reportedPostId(report);
     if (!id) {
+      continue;
+    }
+    // Only plain hides and restores affect post VISIBILITY. Lock / re-tag / pin (and their
+    // reverses) are recorded moderator actions that do NOT hide the post — skip them here so
+    // they never pollute the earliest-hide / latest-action bookkeeping below (which would
+    // otherwise wrongly hide a post on a lock, or un-hide one whose latest action is a pin).
+    const sa = stiqActionOf(report);
+    if (sa && sa !== 'restore') {
       continue;
     }
     const action = reportAction(report);

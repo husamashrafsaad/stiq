@@ -22,7 +22,7 @@ import {GradientAvatar} from '../../ui/GradientAvatar';
 import {Icon} from '../../ui/icons';
 import {RichText} from './RichText';
 import {SendProgress} from './SendProgress';
-import {LABEL_META} from '../labels';
+import {LABEL_META, POST_LABELS, type PostLabel} from '../labels';
 import {PollCard} from './PollCard';
 import {VoicePlayer} from './VoicePlayer';
 
@@ -59,9 +59,14 @@ export interface PostCardProps {
   onOpenNostrPost?: (id: string) => void;
   moderator?: {
     hidden?: boolean;
+    locked?: boolean;
+    pinned?: boolean;
     onHide?: () => void;
     onRestore?: () => void;
     onHideUser?: () => void;
+    onLockThread?: () => void;
+    onRetag?: (label: PostLabel) => void;
+    onPin?: () => void;
   };
   isBookmarked?: boolean;
   onToggleBookmark?: () => void;
@@ -89,6 +94,7 @@ export const PostCard = React.memo(function PostCard({
 }: PostCardProps): React.JSX.Element {
   const labelMeta = item.label ? LABEL_META[item.label] : null;
   const [menuOpen, setMenuOpen] = useState(false);
+  const [retagOpen, setRetagOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [cwRevealed, setCwRevealed] = useState(false);
 
@@ -240,6 +246,7 @@ export const PostCard = React.memo(function PostCard({
   // ── Bottom action sheet (shared by both layouts) ──
   function renderSheet(): React.JSX.Element {
     return (
+      <>
       <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
         <Pressable style={s.sheetBack} onPress={() => setMenuOpen(false)}>
           <Pressable style={s.sheet} onPress={() => {}}>
@@ -276,9 +283,27 @@ export const PostCard = React.memo(function PostCard({
                 </Pressable>
               ))}
               {moderator?.onHideUser && (
-                <Pressable style={[s.sheetItem, s.sheetItemLast]} onPress={() => { setMenuOpen(false); moderator.onHideUser?.(); }}>
+                <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); moderator.onHideUser?.(); }}>
                   <View style={s.sheetIcon}><Icon name="🚫" size={16} /></View>
                   <Text style={[s.sheetText, s.sheetDanger]}>Hide this user</Text>
+                </Pressable>
+              )}
+              {moderator?.onLockThread && (
+                <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); moderator.onLockThread?.(); }}>
+                  <View style={s.sheetIcon}><Icon name="🔒" size={16} /></View>
+                  <Text style={s.sheetText}>{moderator.locked ? 'Unlock thread' : 'Lock thread'}</Text>
+                </Pressable>
+              )}
+              {moderator?.onRetag && (
+                <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); setRetagOpen(true); }}>
+                  <View style={s.sheetIcon}><Text style={s.sheetEmoji}>🏷️</Text></View>
+                  <Text style={s.sheetText}>Re-tag…</Text>
+                </Pressable>
+              )}
+              {moderator?.onPin && (
+                <Pressable style={[s.sheetItem, s.sheetItemLast]} onPress={() => { setMenuOpen(false); moderator.onPin?.(); }}>
+                  <View style={s.sheetIcon}><Icon name="📌" size={16} /></View>
+                  <Text style={s.sheetText}>{moderator.pinned ? 'Unpin from top' : 'Pin to top'}</Text>
                 </Pressable>
               )}
             </View>
@@ -288,6 +313,28 @@ export const PostCard = React.memo(function PostCard({
           </Pressable>
         </Pressable>
       </Modal>
+      {/* Re-tag sheet — a moderator re-labels the post (kind-1984 stiq-action overlay). */}
+      <Modal visible={retagOpen} transparent animationType="fade" onRequestClose={() => setRetagOpen(false)}>
+        <Pressable style={s.sheetBack} onPress={() => setRetagOpen(false)}>
+          <Pressable style={s.retagSheet} onPress={() => {}}>
+            <Text style={s.retagTitle}>Re-tag this post</Text>
+            <View style={s.retagChips}>
+              {POST_LABELS.map(label => {
+                const meta = LABEL_META[label];
+                return (
+                  <Pressable
+                    key={label}
+                    style={[s.retagChip, {backgroundColor: meta.bg}]}
+                    onPress={() => { setRetagOpen(false); moderator?.onRetag?.(label); }}>
+                    <Text style={[s.retagChipText, {color: meta.color}]}>{meta.text}</Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </Pressable>
+        </Pressable>
+      </Modal>
+      </>
     );
   }
 }, (prev, next) =>
@@ -295,6 +342,8 @@ export const PostCard = React.memo(function PostCard({
   prev.status === next.status &&
   (prev.moderator != null) === (next.moderator != null) &&
   prev.moderator?.hidden === next.moderator?.hidden &&
+  prev.moderator?.locked === next.moderator?.locked &&
+  prev.moderator?.pinned === next.moderator?.pinned &&
   prev.isBookmarked === next.isBookmarked &&
   prev.item.contentWarning === next.item.contentWarning);
 
@@ -407,4 +456,12 @@ const s = StyleSheet.create({
     alignItems: 'center',
   },
   sheetCancelText: {fontSize: 16, fontWeight: '600', color: colors.accent},
+  // 🏷️ has no Twemoji-SVG in the icon set, so the Re-tag row renders it as a native glyph.
+  sheetEmoji: {fontSize: 14},
+  // Re-tag sheet (moderator) — a bottom card of label chips.
+  retagSheet: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, padding: 18, marginHorizontal: 10, marginBottom: 12},
+  retagTitle: {fontSize: 13, fontWeight: '600', color: colors.textSecondary, marginBottom: 12, textAlign: 'center'},
+  retagChips: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, justifyContent: 'center'},
+  retagChip: {borderRadius: 999, paddingHorizontal: 12, paddingVertical: 8},
+  retagChipText: {fontSize: 11, fontWeight: '700', letterSpacing: 0.6},
 });

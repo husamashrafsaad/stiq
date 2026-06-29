@@ -105,6 +105,8 @@ export interface AppShellProps {
   onGetPinnedHistory?: (postId: string, postAuthor: string) => PinnedCommentHistory;
   onGetGuide?: () => {title: string; content: string} | null;
   onGetModLog?: () => import('../moderation/modlog').ModLogEntry[];
+  /** Resolve the original post + thread behind a mod-log entry (for the Log's full-post view). */
+  onGetLogPost?: (targetId: string) => {item: import('../feed/feed').FeedItem | null; thread: import('../feed/thread').CommentNode[]};
   onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
   onChannelOwnerHide?: (targetId: string, authorPubkey?: string) => void;
   onModerationRestore?: (
@@ -112,6 +114,12 @@ export interface AppShellProps {
     targetType: import('../moderation/modlog').ModTargetType,
     authorPubkey?: string,
   ) => void;
+  /** Moderator: lock/unlock a thread (no new comments while locked). */
+  onModeratorLock?: (postId: string, authorPubkey: string, lock: boolean) => void;
+  /** Moderator: re-tag a post's type label. */
+  onModeratorRetag?: (postId: string, authorPubkey: string, label: import('../feed/labels').PostLabel) => void;
+  /** Moderator: pin/unpin a post to the top of the feed. */
+  onModeratorPin?: (postId: string, authorPubkey: string, pin: boolean) => void;
   /** Persistent draft store for the composer (autosave + resume). */
   draftStore?: DraftStoreApi;
   /** Save the viewer's (relay-blind) display name. */
@@ -142,6 +150,10 @@ export interface AppShellProps {
   lastPublishError?: string;
   /** Post IDs bookmarked by the current user. */
   bookmarkedPostIds?: readonly string[];
+  /** Post ids a moderator has locked (composer closed). */
+  lockedPostIds?: readonly string[];
+  /** Post ids a moderator has pinned to the top of the feed. */
+  pinnedPostIds?: readonly string[];
   /** Toggle bookmark state for a post. */
   onToggleBookmark?: (postId: string) => void;
   /** Report a post to the organizers. */
@@ -231,9 +243,13 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetPinnedHistory={props.onGetPinnedHistory}
           onGetGuide={props.onGetGuide}
           onGetModLog={props.onGetModLog}
+          onGetLogPost={props.onGetLogPost}
           onModeratePost={props.onModeratePost}
           onChannelOwnerHide={props.onChannelOwnerHide}
           onModerationRestore={props.onModerationRestore}
+          onModeratorLock={props.onModeratorLock}
+          onModeratorRetag={props.onModeratorRetag}
+          onModeratorPin={props.onModeratorPin}
           draftStore={props.draftStore}
           onSetDisplayName={props.onSetDisplayName}
           onSetGradient={props.onSetGradient}
@@ -258,6 +274,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onPostVoice={props.onPostVoice}
           lastPublishError={props.lastPublishError}
           bookmarkedPostIds={props.bookmarkedPostIds}
+          lockedPostIds={props.lockedPostIds}
+          pinnedPostIds={props.pinnedPostIds}
           onToggleBookmark={props.onToggleBookmark}
           onReportPost={props.onReportPost}
           groups={props.groups}
