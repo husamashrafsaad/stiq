@@ -299,20 +299,18 @@ export const PostCard = React.memo(function PostCard({
   prev.item.contentWarning === next.item.contentWarning);
 
 const s = StyleSheet.create({
-  // Feed card (design default "Cards"): an elevated surface tile on the page bg, with a hairline
-  // border, 14px radius, and the feed's 14px side inset + 10px inter-card gap.
+  // Feed "List" style (the design's default, per the canonical 03-feed-list screenshot): posts are
+  // NOT cards — they sit flush, full-width, on the page bg, separated only by a hairline bottom
+  // divider. No surface fill, no border box, no radius, no inter-post gap. Pressing tints the row.
   post: {
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: 14,
+    backgroundColor: 'transparent',
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
     paddingHorizontal: 16,
-    paddingTop: 16,
-    paddingBottom: 14,
-    marginHorizontal: 14,
-    marginTop: 10,
+    paddingTop: 17,
+    paddingBottom: 16,
   },
-  postPressed: {backgroundColor: colors.surfaceHover, borderColor: colors.borderLight},
+  postPressed: {backgroundColor: colors.surfaceAlt},
 
   // ── Identity row (article) ──
   ptop: {flexDirection: 'row', alignItems: 'center', marginBottom: 12, gap: 9},

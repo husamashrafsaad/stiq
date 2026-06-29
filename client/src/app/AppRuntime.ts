@@ -120,6 +120,15 @@ const EMPTY_FEED: Feed = {items: [], log: []};
 
 /** Event kinds the firehose echoes back to the sender (so we can confirm 5/5 on receipt). */
 const ECHOES_BACK = new Set<number>([Kind.Post, Kind.Reaction, Kind.Comment, Kind.Report]);
+/**
+ * Only a failed publish of content the user actively WROTE warrants the global error line — the
+ * relay's reason (e.g. a rate limit) helps them act. Background publishes (reactions, NIP-51 list
+ * syncs, channel-interaction toggles, group management, organizer/config kind-30078) fail quietly:
+ * their status is shown per-item where it matters, so a stray relay policy NOTICE like
+ * "stiq config is reserved to the organizer key" never lands a scary red banner across the feed
+ * (the design has no such banner).
+ */
+const ERROR_SURFACING_KINDS = new Set<number>([Kind.Post, Kind.Article, Kind.Comment, Kind.Poll, 1222, 1244]);
 /** How long the completed (5/5) ring lingers before the entry is dropped. */
 const CONFIRM_LINGER_MS = 1500;
 
@@ -520,7 +529,9 @@ export class AppRuntime {
           await this.confirmDelivery(event.id);
         }
       } else {
-        if (result?.message) this._lastPublishError = result.message;
+        if (result?.message && ERROR_SURFACING_KINDS.has(event.kind)) {
+          this._lastPublishError = result.message;
+        }
         await this.outbox.markFailed(event.id);
       }
     } catch {
