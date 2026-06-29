@@ -3,7 +3,7 @@
  */
 import React, {useState} from 'react';
 import {Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
-import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
+import {colors, radius} from '../../ui/theme';
 
 export interface CommentComposerProps {
   onSubmit: (content: string) => void;
@@ -39,11 +39,11 @@ export function CommentComposer({
         multiline
       />
       <Pressable
-        style={[styles.button, empty && styles.buttonDisabled]}
+        style={[styles.send, empty && styles.sendDisabled]}
         onPress={submit}
         disabled={empty}
-        accessibilityLabel="submit-comment">
-        <Text style={styles.buttonText}>{submitLabel}</Text>
+        accessibilityLabel={`submit-comment ${submitLabel}`}>
+        <Text style={styles.sendGlyph}>↑</Text>
       </Pressable>
     </View>
   );
@@ -52,9 +52,10 @@ export function CommentComposer({
 const styles = StyleSheet.create({
   root: {
     flexDirection: 'row',
-    alignItems: 'flex-end',
-    padding: space.sm,
-    gap: space.sm,
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    gap: 10,
     backgroundColor: colors.bg,
     borderTopWidth: 1,
     borderTopColor: colors.border,
@@ -62,19 +63,25 @@ const styles = StyleSheet.create({
   input: {
     flex: 1,
     color: colors.textPrimary,
-    fontSize: typeScale.body,
-    minHeight: 36,
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    paddingHorizontal: space.md,
-    paddingVertical: space.sm,
-  },
-  button: {
-    backgroundColor: colors.accent,
+    fontSize: 15,
+    fontWeight: '400',
+    minHeight: 42,
+    maxHeight: 120,
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.border,
     borderRadius: radius.pill,
-    paddingHorizontal: space.lg,
-    paddingVertical: 10,
+    paddingHorizontal: 16,
+    paddingVertical: 11,
   },
-  buttonDisabled: {opacity: 0.4},
-  buttonText: {color: colors.onAccent, fontWeight: weight.semibold, fontSize: typeScale.label},
+  send: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: colors.accent,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sendDisabled: {opacity: 0.4},
+  sendGlyph: {color: colors.onAccent, fontSize: 18, fontWeight: '700', lineHeight: 20},
 });

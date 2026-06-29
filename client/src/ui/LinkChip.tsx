@@ -8,8 +8,10 @@
 import React, {useState} from 'react';
 import {Modal, Pressable, StyleSheet, Text, View} from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
-import {colors, radius, space, type as typeScale, weight} from './theme';
+import {colors, radius, space, type as typeScale} from './theme';
+import {fonts} from './typography';
 import {SafeWebView} from './SafeWebView';
+import {Icon} from './icons';
 import {classifyUrl, detectHomograph, prettyDomain, stripTrackingParams} from '../util/url';
 
 export interface LinkChipProps {
@@ -40,25 +42,35 @@ export function LinkChip({url, label}: LinkChipProps): React.JSX.Element {
   return (
     <>
       <Pressable
-        style={({pressed}) => [s.chip, pressed && s.chipPressed]}
+        style={({pressed}) => [s.bubble, pressed && s.bubblePressed]}
         onPress={() => { setCopied(false); setDialog(true); }}
         accessibilityLabel={`link ${text}`}>
-        <Text style={s.icon}>🔗</Text>
-        <Text style={s.label} numberOfLines={1}>{text}</Text>
-        <View style={s.openDot}><Text style={s.openArrow}>▸</Text></View>
+        <View style={s.icTile}><Icon name="🔗" size={15}/></View>
+        <View style={s.bubbleId}>
+          <Text style={s.bubbleTitle} numberOfLines={1}>{text}</Text>
+          <Text style={s.bubbleHost} numberOfLines={1}>{prettyDomain(cleaned)}</Text>
+        </View>
+        <Text style={s.chevron}>›</Text>
       </Pressable>
 
       <Modal visible={dialog} transparent animationType="fade" onRequestClose={() => setDialog(false)}>
         <Pressable style={s.backdrop} onPress={() => setDialog(false)}>
           <Pressable style={s.dialog} onPress={() => {}}>
-            <Text style={s.dialogDomain}>🔗 {prettyDomain(cleaned)}</Text>
-            <View style={[s.badge, badge.style]}>
-              <Text style={s.badgeText}>{badge.icon} {badge.text}</Text>
+            <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
+              <Icon name="🔗" size={typeScale.body}/>
+              <Text style={s.dialogDomain}>{prettyDomain(cleaned)}</Text>
+            </View>
+            <View style={[s.badge, badge.style, {flexDirection: 'row', alignItems: 'center', gap: 6}]}>
+              <Icon name={badge.icon} size={typeScale.micro}/>
+              <Text style={s.badgeText}>{badge.text}</Text>
             </View>
             {homograph.suspicious && (
-              <Text style={s.homograph}>
-                ⚠ This domain uses {homograph.reason === 'punycode' ? 'punycode (xn--)' : 'non-Latin'} characters and may impersonate another site.
-              </Text>
+              <View style={{flexDirection: 'row', alignItems: 'flex-start', gap: 6}}>
+                <Icon name="⚠️" size={typeScale.caption}/>
+                <Text style={[s.homograph, {flex: 1}]}>
+                  This domain uses {homograph.reason === 'punycode' ? 'punycode (xn--)' : 'non-Latin'} characters and may impersonate another site.
+                </Text>
+              </View>
             )}
             <Text style={s.dialogUrl} selectable numberOfLines={4}>{cleaned}</Text>
             {trackersRemoved && <Text style={s.note}>Tracking parameters removed.</Text>}
@@ -85,53 +97,53 @@ export function LinkChip({url, label}: LinkChipProps): React.JSX.Element {
 }
 
 const s = StyleSheet.create({
-  chip: {
+  // Link bubble (design `.link-bubble`): a block card with an icon tile, title, host, and ›.
+  bubble: {
     flexDirection: 'row',
     alignItems: 'center',
-    alignSelf: 'flex-start',
-    maxWidth: '100%',
-    gap: 6,
-    paddingLeft: space.sm,
-    paddingRight: 4,
-    paddingVertical: 4,
-    borderRadius: radius.md,
+    gap: 11,
+    width: '100%',
+    paddingVertical: 11,
+    paddingHorizontal: 13,
+    borderRadius: 11,
     borderWidth: 1,
-    borderColor: colors.borderLight,
+    borderColor: colors.border,
     backgroundColor: colors.surfaceAlt,
-    marginTop: 6,
+    marginTop: 12,
   },
-  chipPressed: {backgroundColor: colors.surfaceHover},
-  icon: {fontSize: typeScale.caption},
-  label: {flexShrink: 1, fontSize: typeScale.label, color: colors.textPrimary, fontWeight: weight.medium},
-  openDot: {
-    width: 20,
-    height: 20,
-    borderRadius: 10,
-    backgroundColor: colors.accent,
+  bubblePressed: {backgroundColor: colors.surfaceHover, borderColor: colors.borderLight},
+  icTile: {
+    width: 33,
+    height: 33,
+    borderRadius: 9,
+    backgroundColor: colors.tagBg,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  openArrow: {color: colors.onAccent, fontSize: typeScale.caption, fontWeight: weight.bold, marginLeft: 1},
+  chevron: {fontSize: 16, color: colors.textMuted},
+  bubbleId: {flex: 1, minWidth: 0},
+  bubbleTitle: {fontSize: 14, fontWeight: '600', color: colors.textPrimary},
+  bubbleHost: {fontSize: 12, color: colors.textMuted, fontFamily: fonts.mono, marginTop: 2},
 
-  backdrop: {flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', alignItems: 'center', justifyContent: 'center', padding: space.lg},
+  backdrop: {flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', alignItems: 'center', justifyContent: 'center', padding: space.lg},
   dialog: {
-    width: '100%', maxWidth: 360, backgroundColor: colors.surface, borderRadius: radius.md,
+    width: '100%', maxWidth: 340, backgroundColor: colors.surface, borderRadius: 16,
     borderWidth: 1, borderColor: colors.border, padding: space.lg, gap: space.sm,
   },
-  dialogDomain: {fontSize: typeScale.body, color: colors.link, fontWeight: weight.semibold},
-  dialogUrl: {fontSize: typeScale.caption, color: colors.textSecondary},
+  dialogDomain: {fontSize: typeScale.body, color: colors.link, fontWeight: '600'},
+  dialogUrl: {fontSize: typeScale.caption, color: colors.textSecondary, fontWeight: '400'},
   badge: {alignSelf: 'flex-start', borderRadius: radius.sm, paddingHorizontal: 8, paddingVertical: 3},
   badgeOnion: {backgroundColor: '#06281b'},
   badgeClearnet: {backgroundColor: '#3a2a00'},
   badgeWarn: {backgroundColor: '#3a1414'},
-  badgeText: {fontSize: typeScale.micro, color: '#e8e8e8', fontWeight: weight.semibold},
-  homograph: {fontSize: typeScale.caption, color: '#ffb4b4'},
-  note: {fontSize: typeScale.micro, color: colors.textMuted},
+  badgeText: {fontSize: typeScale.micro, color: '#e8e8e8', fontWeight: '600'},
+  homograph: {fontSize: typeScale.caption, color: '#ffb4b4', fontWeight: '400'},
+  note: {fontSize: typeScale.micro, color: colors.textMuted, fontWeight: '400'},
   actions: {flexDirection: 'row', gap: space.sm, marginTop: space.sm},
   actionBtn: {flex: 1, borderRadius: radius.pill, paddingVertical: 10, alignItems: 'center', justifyContent: 'center'},
   actionSecondary: {backgroundColor: colors.surfaceAlt, borderWidth: 1, borderColor: colors.border},
-  actionSecondaryText: {color: colors.textPrimary, fontSize: typeScale.caption, fontWeight: weight.semibold},
+  actionSecondaryText: {color: colors.textPrimary, fontSize: typeScale.caption, fontWeight: '600'},
   actionPrimary: {backgroundColor: colors.accent},
-  actionPrimaryText: {color: colors.onAccent, fontSize: typeScale.caption, fontWeight: weight.semibold},
+  actionPrimaryText: {color: colors.onAccent, fontSize: typeScale.caption, fontWeight: '600'},
   actionDisabled: {opacity: 0.4},
 });

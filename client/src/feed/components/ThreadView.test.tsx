@@ -41,5 +41,6 @@ it('renders a nested thread', () => {
   );
   expect(text).toContain('body-c1');
   expect(text).toContain('body-c2');
-  expect(text).toContain('Hide replies');
+  // Root comments with replies start collapsed → the toggle reads "N replies hidden".
+  expect(text).toContain('reply hidden');
 });

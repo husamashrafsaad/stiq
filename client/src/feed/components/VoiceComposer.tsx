@@ -10,7 +10,8 @@ import type {VoiceMessage} from '../voice';
 import {MAX_VOICE_SECONDS} from '../voice';
 import {startRecording, stopRecording, cancelRecording} from '../../media/voiceRecorder';
 import {VoicePlayer} from './VoicePlayer';
-import {colors, radius, space, type as typeScale, weight} from '../../ui/theme';
+import {colors, radius, space, type as typeScale} from '../../ui/theme';
+import {Icon} from '../../ui/icons';
 
 export interface VoiceComposerProps {
   visible: boolean;
@@ -120,7 +121,7 @@ export function VoiceComposer({visible, onClose, onSend}: VoiceComposerProps): R
           <View style={s.actions}>
             {phase === 'idle' && (
               <Pressable style={s.micBtn} onPress={beginRecording}>
-                <Text style={s.micIcon}>🎙️</Text>
+                <Icon name="🎙️" size={28}/>
               </Pressable>
             )}
             {phase === 'recording' && (
@@ -155,12 +156,12 @@ const s = StyleSheet.create({
     padding: space.lg,
     paddingBottom: space.xxl,
   },
-  title: {fontSize: typeScale.subheading, fontWeight: weight.bold, color: colors.textPrimary, marginBottom: space.md},
-  error: {color: colors.danger, fontSize: typeScale.caption, marginBottom: space.sm},
+  title: {fontSize: typeScale.subheading, fontWeight: '700', color: colors.textPrimary, marginBottom: space.md},
+  error: {color: colors.danger, fontSize: typeScale.caption, fontWeight: '400', marginBottom: space.sm},
   center: {alignItems: 'center', paddingVertical: space.lg, gap: space.xs},
   recDot: {width: 14, height: 14, borderRadius: 7, backgroundColor: colors.danger},
-  timer: {fontSize: typeScale.heading, fontWeight: weight.bold, color: colors.textPrimary},
-  hint: {fontSize: typeScale.caption, color: colors.textSecondary, textAlign: 'center', paddingVertical: space.sm},
+  timer: {fontSize: typeScale.heading, fontWeight: '700', color: colors.textPrimary},
+  hint: {fontSize: typeScale.caption, fontWeight: '400', color: colors.textSecondary, textAlign: 'center', paddingVertical: space.sm},
   previewBox: {paddingVertical: space.sm},
   actions: {alignItems: 'center', marginTop: space.md},
   micBtn: {
@@ -171,12 +172,11 @@ const s = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  micIcon: {fontSize: 28},
   stopBtn: {backgroundColor: colors.danger},
-  stopIcon: {color: '#fff', fontSize: 24, fontWeight: weight.bold},
+  stopIcon: {color: '#fff', fontSize: 24, fontWeight: '700'},
   recordedActions: {flexDirection: 'row', gap: space.md},
   btn: {backgroundColor: colors.accent, borderRadius: radius.md, paddingHorizontal: space.xl, paddingVertical: space.md},
-  btnText: {color: colors.bg, fontWeight: weight.bold, fontSize: typeScale.body},
+  btnText: {color: colors.bg, fontWeight: '700', fontSize: typeScale.body},
   ghost: {backgroundColor: colors.bg},
-  ghostText: {color: colors.textSecondary, fontWeight: weight.semibold, fontSize: typeScale.body},
+  ghostText: {color: colors.textSecondary, fontWeight: '600', fontSize: typeScale.body},
 });

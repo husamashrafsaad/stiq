@@ -5,7 +5,8 @@
  */
 import React from 'react';
 import {Pressable, StyleSheet, Text, View} from 'react-native';
-import {colors, radius, space, type as typeScale, weight} from '../../ui/theme';
+import {colors, radius, space, type as typeScale} from '../../ui/theme';
+import {fonts} from '../../ui/typography';
 
 export interface FormatToolbarProps {
   onBold: () => void;
@@ -48,10 +49,10 @@ function FormatBtn({
       <Text
         style={[
           s.btnText,
-          bold && {fontWeight: weight.bold},
+          bold && {fontWeight: '700'},
           italic && {fontStyle: 'italic'},
           underline && {textDecorationLine: 'underline'},
-          mono && {fontFamily: 'monospace'},
+          mono && {fontFamily: fonts.mono},
         ]}>
         {label}
       </Text>
@@ -79,6 +80,7 @@ const s = StyleSheet.create({
   },
   btnText: {
     fontSize: typeScale.label + 1,
+    fontWeight: '400',
     color: colors.textPrimary,
   },
   sep: {

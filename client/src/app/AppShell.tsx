@@ -94,8 +94,10 @@ export interface AppShellProps {
   onComment?: (content: string, rootId: string, rootPubkey: string, rootKind: number, parentId: string, parentPubkey: string, parentKind: number) => void;
   onSetPinnedComment?: (postId: string, postAuthorPubkey: string, postKind: number, content: string) => void;
   onGetProfile?: (pubkey: string) => import('../profile/profile').Profile;
-  /** Look up a single event by ID for Nostr link preview cards. */
-  onGetEvent?: (id: string) => {pubkey: string; content: string; name?: string} | null;
+  /** Look up a single event by ID for Nostr link preview / reference embed cards. */
+  onGetEvent?: (id: string) => import('../ui/NostrLinkPreview').NostrEventSummary | null;
+  /** Aggregate reaction score + the viewer's vote for an event (drives the ✦ like on comments). */
+  onGetEventScore?: (id: string) => {score: number; myVote: import('../feed/voting').VoteDirection | null};
   /** Thread of kind-1111 comments under a channel broadcast message. */
   onGetChannelThread?: (messageId: string) => import('../feed/thread').CommentNode[];
   /** Post a signed comment on a channel broadcast message. */
@@ -241,6 +243,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onExportPrivkey={props.onExportPrivkey}
           onWipe={props.onWipe}
           onGetEvent={props.onGetEvent}
+          onGetEventScore={props.onGetEventScore}
           onGetChannelThread={props.onGetChannelThread}
           onPostChannelComment={props.onPostChannelComment}
           onLoadCommunities={props.onLoadCommunities}

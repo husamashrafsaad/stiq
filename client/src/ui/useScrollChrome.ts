@@ -20,7 +20,7 @@ import {
 } from 'react-native';
 
 const HIDE_AFTER = 80;    // px scrolled down before chrome hides
-const JUMP_AFTER = 600;   // px from top before the jump button appears
+const JUMP_AFTER = 240;   // px from top before the jump button appears (design .to-top threshold)
 const DURATION = 220;     // animation duration in ms
 
 export interface ScrollChrome {

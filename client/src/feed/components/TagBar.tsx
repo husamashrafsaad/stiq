@@ -4,7 +4,6 @@
 import React from 'react';
 import {Pressable, ScrollView, StyleSheet, Text} from 'react-native';
 import type {TagCount} from '../sort';
-
 export interface TagBarProps {
   tags: TagCount[];
   selected: string | null;
@@ -47,6 +46,6 @@ const styles = StyleSheet.create({
   row: {paddingHorizontal: 8, paddingVertical: 4, maxHeight: 40},
   chip: {paddingVertical: 5, paddingHorizontal: 10, borderRadius: 14, marginRight: 6, backgroundColor: '#161616'},
   active: {backgroundColor: '#2b5fac'},
-  text: {color: '#9a9a9a', fontSize: 12},
+  text: {color: '#9a9a9a', fontSize: 12, fontWeight: '400'},
   textActive: {color: '#ffffff'},
 });

@@ -6,14 +6,25 @@
  * Tapping the card calls onOpen with the resolved event ID.
  */
 import React from 'react';
-import {Pressable, StyleSheet, Text} from 'react-native';
 import {nip19} from 'nostr-tools';
-import {colors, space, radius, type as typeScale, weight} from './theme';
+import {RefEmbed, embedFromSummary} from '../feed/components/RefEmbed';
 
 export interface NostrEventSummary {
+  /** Resolved hex event id of the referenced event (for navigation). */
+  id?: string;
   pubkey: string;
   content: string;
   name?: string;
+  /** Event kind — lets an embed label itself "Referenced post / comment / channel post". */
+  kind?: number;
+  /** Article title (NIP-23 `title` / NIP-14 `subject`), if any. */
+  title?: string;
+  /** The author's gradient identity, for the embed's avatar. */
+  gradient?: import('../media/gradient').GradientSpec;
+  /** For comment embeds: the title (or short excerpt) of the root post the comment lives under. */
+  rootTitle?: string;
+  /** For comment embeds: the id of the root post — lets a tapped embed open that thread. */
+  rootId?: string;
 }
 
 export interface NostrLinkPreviewProps {
@@ -34,58 +45,15 @@ export function decodeNostrUri(uri: string): string | null {
   }
 }
 
-function shortNpub(pubkey: string): string {
-  try {
-    const npub = nip19.npubEncode(pubkey);
-    return `${npub.slice(0, 10)}…`;
-  } catch {
-    return `${pubkey.slice(0, 8)}…`;
-  }
-}
-
 export function NostrLinkPreview({uri, onLookup, onOpen}: NostrLinkPreviewProps): React.JSX.Element {
-  const id = decodeNostrUri(uri);
-  const ev = id && onLookup ? onLookup(id) : null;
-
-  return (
-    <Pressable
-      style={s.card}
-      onPress={() => { if (id && onOpen) onOpen(id); }}
-      android_ripple={{color: '#ffffff08'}}
-    >
-      <Text style={s.pill}>nostr post</Text>
-      {ev ? (
-        <>
-          <Text style={s.author}>{ev.name ?? shortNpub(ev.pubkey)}</Text>
-          <Text style={s.excerpt} numberOfLines={2}>{ev.content}</Text>
-        </>
-      ) : (
-        <Text style={s.fallback}>{id ? 'Tap to open ↗' : uri.slice(0, 40) + '…'}</Text>
-      )}
-    </Pressable>
-  );
+  // Resolve straight from the URI so addressable refs (naddr / articles) work too — the resolver
+  // returns the event's hex id for navigation. Fall back to the id decodable from a nevent/note.
+  const summary = onLookup ? onLookup(uri) : null;
+  const id = summary?.id ?? decodeNostrUri(uri);
+  const view = embedFromSummary(summary) ?? {
+    kind: 'Referenced post',
+    where: 'the community',
+    title: 'Tap to open',
+  };
+  return <RefEmbed view={view} onPress={() => { if (id && onOpen) onOpen(id); }} />;
 }
-
-const s = StyleSheet.create({
-  card: {
-    marginTop: space.xs,
-    paddingHorizontal: space.md,
-    paddingVertical: space.sm,
-    backgroundColor: colors.surface,
-    borderRadius: radius.md,
-    borderLeftWidth: 3,
-    borderLeftColor: colors.accent,
-    borderWidth: 1,
-    borderColor: colors.border,
-    gap: 3,
-  },
-  pill: {
-    fontSize: typeScale.micro,
-    color: colors.accent,
-    fontWeight: weight.bold,
-    letterSpacing: 0.5,
-  },
-  author: {fontSize: typeScale.caption, color: colors.textMuted, fontWeight: weight.semibold},
-  excerpt: {fontSize: typeScale.label, color: colors.textSecondary, lineHeight: 18},
-  fallback: {fontSize: typeScale.label, color: colors.textMuted},
-});

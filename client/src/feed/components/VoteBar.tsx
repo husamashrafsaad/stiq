@@ -5,7 +5,6 @@
 import React from 'react';
 import {Pressable, StyleSheet, Text, View} from 'react-native';
 import type {VoteDirection} from '../voting';
-
 export interface VoteBarProps {
   score: number;
   myVote?: VoteDirection | null;
@@ -28,8 +27,8 @@ export function VoteBar({score, myVote, onVote}: VoteBarProps): React.JSX.Elemen
 
 const styles = StyleSheet.create({
   row: {flexDirection: 'row', alignItems: 'center'},
-  arrow: {fontSize: 16, color: '#8a8a8a', paddingHorizontal: 6},
+  arrow: {fontSize: 16, color: '#8a8a8a', paddingHorizontal: 6, fontWeight: '400'},
   up: {color: '#5fae6b'},
   down: {color: '#c75f5f'},
-  score: {fontSize: 13, color: '#cfcfcf', minWidth: 24, textAlign: 'center'},
+  score: {fontSize: 13, color: '#cfcfcf', minWidth: 24, textAlign: 'center', fontWeight: '400'},
 });

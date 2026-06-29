@@ -1,18 +1,25 @@
 /**
- * PostCard — one feed card. Presentational only.
+ * PostCard — one feed item, rendered in its native shape (design spec, List + Conversation).
  *
- * Body is clamped to 2 lines; tapping opens the full thread.
- * Voting UI lives in the thread view — score is display-only on the card.
+ * Two shapes, chosen by the content:
+ *  • article-like — a titled (or long) post: identity row on top, title, a 3-line teaser,
+ *    then a footer carrying the ✦ vote, the idea (reply) count, the label, and the time.
+ *  • tweet-like  — a short, titleless note (≤140 chars): avatar + text-forward body, then a
+ *    compact footer.
+ *
+ * The whole card opens the thread; the ✦ vote, the ⋯ menu and the author identity are their own
+ * tappable targets (nested Pressables don't bubble, so they never also open the thread).
  */
 import React, {useState} from 'react';
 import {Modal, Pressable, StyleSheet, Text, View} from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
-import Svg, {Defs, LinearGradient as SvgLinearGradient, Rect, Stop} from 'react-native-svg';
 import type {FeedItem} from '../feed';
 import type {VoteDirection} from '../voting';
 import type {SendStatus} from '../../nostr/outbox';
-import {colors, radius, space, type as typeScale, weight} from '../../ui/theme';
+import {colors} from '../../ui/theme';
+import {fonts} from '../../ui/typography';
 import {GradientAvatar} from '../../ui/GradientAvatar';
+import {Icon} from '../../ui/icons';
 import {RichText} from './RichText';
 import {SendProgress} from './SendProgress';
 import {LABEL_META} from '../labels';
@@ -32,13 +39,16 @@ function relTime(ts: number): string {
   return `${Math.floor(diff / 2592000)}mo`;
 }
 
+/** A post is "tweet-like" when it has no title, no special body, and reads short. */
+const TWEET_MAX_CHARS = 140;
+
 export interface PostCardProps {
   item: FeedItem;
   /** Zero-based position in the current feed. */
   feedIndex?: number;
   /** Optimistic delivery status (drives the progress ring). */
   status?: SendStatus;
-  /** Kept for prop compat; voting UI lives in thread view, not the card. */
+  /** Cast / retract the viewer's vote on this post. */
   onVote?: (direction: VoteDirection) => void;
   onPress?: () => void;
   onRetry?: () => void;
@@ -56,11 +66,14 @@ export interface PostCardProps {
   isBookmarked?: boolean;
   onToggleBookmark?: () => void;
   onReportPost?: () => void;
+  /** Mute this post's author. Optional — falls back to a no-op that just closes the sheet. */
+  onMuteAuthor?: () => void;
 }
 
 export const PostCard = React.memo(function PostCard({
   item,
   status,
+  onVote,
   onPress,
   onRetry,
   onCancel,
@@ -72,6 +85,7 @@ export const PostCard = React.memo(function PostCard({
   isBookmarked,
   onToggleBookmark,
   onReportPost,
+  onMuteAuthor,
 }: PostCardProps): React.JSX.Element {
   const labelMeta = item.label ? LABEL_META[item.label] : null;
   const [menuOpen, setMenuOpen] = useState(false);
@@ -86,139 +100,195 @@ export const PostCard = React.memo(function PostCard({
     setTimeout(() => setCopied(false), 2000);
   };
 
+  const hasSpecialBody =
+    Boolean(item.voice) || Boolean(item.poll) || Boolean(item.contentWarning && !cwRevealed);
+  const isTweet = !item.title && !hasSpecialBody && item.content.length <= TWEET_MAX_CHARS;
+  const voted = item.myVote === 'up';
   const scoreText = item.score > 0 ? `+${item.score}` : `${item.score}`;
+  const ideasN = item.commentCount ?? 0;
 
-  return (
-    <Pressable style={s.card} onPress={onPress} android_ripple={{color: '#ffffff08'}}>
-      {/* Author row: small dot + name + npub */}
-      <View style={s.headerRow}>
-        <Pressable onPress={onAuthorPress} hitSlop={8} style={s.authorBlock}>
-          <GradientAvatar gradient={item.authorGradient} seed={item.author} size={20} />
-          <View style={s.authorTextRow}>
-            {item.authorName ? (
-              <Text style={s.authorName} numberOfLines={1}>{item.authorName}</Text>
-            ) : null}
-            <Text style={s.authorNpub} numberOfLines={1}>{shortNpub(item.author)}</Text>
-          </View>
-        </Pressable>
-        <SendProgress status={status} onRetry={onRetry} onCancel={onCancel} />
-      </View>
-
-      {/* Title + summary */}
-      {item.title ? <Text style={s.title}>{item.title}</Text> : null}
-      {item.summary ? <Text style={s.summary}>{item.summary}</Text> : null}
-
-      {/* Body: voice / poll / rich text (2-line clamp) */}
-      {item.contentWarning && !cwRevealed ? (
+  // ── Shared body renderer (voice / poll / content-warning / rich text) ──
+  const renderBody = (numberOfLines?: number, textStyle?: object): React.ReactNode => {
+    if (item.contentWarning && !cwRevealed) {
+      return (
         <Pressable style={s.cwBanner} onPress={() => setCwRevealed(true)}>
-          <Text style={s.cwLabel}>⚠ Content warning{item.contentWarning ? `: ${item.contentWarning}` : ''}</Text>
+          <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
+            <Icon name="⚠️" size={14} />
+            <Text style={s.cwLabel}>Content warning{item.contentWarning ? `: ${item.contentWarning}` : ''}</Text>
+          </View>
           <Text style={s.cwTap}>Tap to reveal</Text>
         </Pressable>
-      ) : item.voice ? (
-        <VoicePlayer voice={item.voice} />
-      ) : item.poll ? (
-        <PollCard question={item.content} poll={item.poll} onVote={onVotePoll} />
-      ) : (
-        <RichText
-          style={s.content}
-          numberOfLines={2}
-          content={item.content}
-          imageMetas={item.images}
-          onLookupEvent={onLookupEvent}
-          onOpenNostrPost={onOpenNostrPost}
-        />
-      )}
+      );
+    }
+    if (item.voice) return <VoicePlayer voice={item.voice} />;
+    if (item.poll) return <PollCard question={item.content} poll={item.poll} onVote={onVotePoll} />;
+    return (
+      <RichText
+        style={textStyle}
+        numberOfLines={numberOfLines}
+        content={item.summary && !item.title ? item.content : item.summary || item.content}
+        imageMetas={item.images}
+        onLookupEvent={onLookupEvent}
+        onOpenNostrPost={onOpenNostrPost}
+      />
+    );
+  };
 
-      {/* Tags */}
-      {item.tags.length > 0 && (
-        <View style={s.tagRow}>
-          {item.tags.map(tag => (
-            <Text key={tag} style={s.tag}>{`#${tag}`}</Text>
-          ))}
-        </View>
-      )}
-
-      {/* Footer: score · ideas · time | label + menu */}
-      <View style={s.footer}>
-        <Text style={[s.score, item.score > 0 ? s.scorePositive : s.scoreMuted]}>{scoreText}</Text>
-        <Text style={s.sep}>·</Text>
-        <Text style={s.ideas}>
-          {'💬 '}
-          {item.commentCount != null ? `${item.commentCount} ideas` : 'ideas'}
-        </Text>
-        <Text style={s.sep}>·</Text>
-        <Text style={s.time}>{relTime(item.createdAt)}</Text>
-        <View style={s.footerRight}>
-          {labelMeta && (
-            <View style={[s.labelBadge, {backgroundColor: labelMeta.bg}]}>
-              <Text style={[s.labelText, {color: labelMeta.color}]}>{labelMeta.text}</Text>
-            </View>
-          )}
-          <Pressable style={s.menuBtn} onPress={() => setMenuOpen(true)} hitSlop={8}>
-            <Text style={s.menuDots}>{copied ? '✓' : '⋯'}</Text>
-          </Pressable>
-        </View>
-      </View>
-
-      {/* Gradient accent bar at bottom edge */}
-      <View style={s.scoreBar}>
-        <Svg width="100%" height={3}>
-          <Defs>
-            <SvgLinearGradient id="pcsg" x1="0" y1="0" x2="1" y2="0">
-              <Stop offset="0%" stopColor={colors.accent} />
-              <Stop offset="100%" stopColor="#9b6bfc" />
-            </SvgLinearGradient>
-          </Defs>
-          <Rect x="0" y="0" width="100%" height={3} fill="url(#pcsg)" />
-        </Svg>
-      </View>
-
-      {/* 3-dot action menu */}
-      <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
-        <Pressable style={s.menuOverlay} onPress={() => setMenuOpen(false)}>
-          <View style={s.menuSheet}>
-            <Pressable style={s.menuItem} onPress={copyLink}>
-              <Text style={s.menuItemText}>Copy link</Text>
-            </Pressable>
-            {onToggleBookmark && (
-              <Pressable
-                style={s.menuItem}
-                onPress={() => { setMenuOpen(false); onToggleBookmark(); }}>
-                <Text style={s.menuItemText}>{isBookmarked ? 'Remove bookmark' : 'Bookmark'}</Text>
-              </Pressable>
-            )}
-            {onReportPost && (
-              <Pressable
-                style={s.menuItem}
-                onPress={() => { setMenuOpen(false); onReportPost(); }}>
-                <Text style={[s.menuItemText, s.menuDanger]}>Report to organizers</Text>
-              </Pressable>
-            )}
-            {moderator && (moderator.hidden ? (
-              <Pressable
-                style={s.menuItem}
-                onPress={() => { setMenuOpen(false); moderator.onRestore?.(); }}>
-                <Text style={s.menuItemText}>Restore post</Text>
-              </Pressable>
-            ) : (
-              <Pressable
-                style={s.menuItem}
-                onPress={() => { setMenuOpen(false); moderator.onHide?.(); }}>
-                <Text style={[s.menuItemText, s.menuDanger]}>Hide post</Text>
-              </Pressable>
-            ))}
-            {moderator?.onHideUser && (
-              <Pressable
-                style={s.menuItem}
-                onPress={() => { setMenuOpen(false); moderator.onHideUser?.(); }}>
-                <Text style={[s.menuItemText, s.menuDanger]}>Hide this user</Text>
-              </Pressable>
-            )}
-          </View>
-        </Pressable>
-      </Modal>
+  // ── Shared footer pieces ──
+  const votePill = (
+    <Pressable
+      style={[s.votePill, voted && s.votePillOn]}
+      onPress={() => onVote?.('up')}
+      hitSlop={6}
+      accessibilityLabel="upvote">
+      <Text style={[s.vglyph, voted && s.vOn]}>✦</Text>
+      <Text style={[s.vsc, voted && s.vOn]}>{scoreText}</Text>
     </Pressable>
   );
+  const moreBtn = (
+    <Pressable style={s.more} onPress={() => setMenuOpen(true)} hitSlop={8} accessibilityLabel="more">
+      <Text style={s.moreDots}>{copied ? '✓' : '⋯'}</Text>
+    </Pressable>
+  );
+  const labelChip = labelMeta ? (
+    <View style={[s.label, {backgroundColor: labelMeta.bg}]}>
+      <Text style={[s.labelText, {color: labelMeta.color}]}>{labelMeta.text}</Text>
+    </View>
+  ) : null;
+
+  const tagsTopics =
+    item.tags.length > 0 ? (
+      <View style={s.tags}>
+        {item.tags.map((t, i) => (
+          <React.Fragment key={t}>
+            {i > 0 ? <Text style={s.tagSep}>·</Text> : null}
+            <Text style={s.tag}>{t}</Text>
+          </React.Fragment>
+        ))}
+      </View>
+    ) : null;
+
+  // ── Tweet-like layout ──
+  if (isTweet) {
+    return (
+      <>
+        <Pressable style={({pressed}) => [s.post, s.tweet, pressed && s.postPressed]} onPress={onPress}>
+          <Pressable onPress={onAuthorPress} hitSlop={6}>
+            <GradientAvatar gradient={item.authorGradient} seed={item.author} size={22} style={s.twAv} />
+          </Pressable>
+          <View style={s.twBody}>
+            {renderBody(undefined, s.twText)}
+            <View style={s.twFoot}>
+              {votePill}
+              <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
+                <Icon name="💬" size={14} />
+                <Text style={s.repliesShort}>{`${ideasN}`}</Text>
+              </View>
+              {tagsTopics}
+              <View style={s.spacer} />
+              <SendProgress status={status} onRetry={onRetry} onCancel={onCancel} />
+              <Text style={s.when}>{relTime(item.createdAt)}</Text>
+              {moreBtn}
+            </View>
+          </View>
+        </Pressable>
+        {renderSheet()}
+      </>
+    );
+  }
+
+  // ── Article-like layout ──
+  return (
+    <>
+      <Pressable style={({pressed}) => [s.post, pressed && s.postPressed]} onPress={onPress}>
+        {/* Identity row + topic tags (top-right) */}
+        <View style={s.ptop}>
+          <Pressable onPress={onAuthorPress} hitSlop={6} style={s.who}>
+            <GradientAvatar gradient={item.authorGradient} seed={item.author} size={22} />
+            {item.authorName ? <Text style={s.whoName} numberOfLines={1}>{item.authorName}</Text> : null}
+            <Text style={s.whoNpub} numberOfLines={1}>{shortNpub(item.author)}</Text>
+          </Pressable>
+          <View style={s.spacer} />
+          {tagsTopics}
+        </View>
+
+        {item.title ? <Text style={s.ptitle}>{item.title}</Text> : null}
+
+        <View style={item.title ? s.snipWrap : s.headWrap}>
+          {renderBody(item.title ? 3 : 4, item.title ? s.psnip : s.phead)}
+        </View>
+
+        {/* Footer: ✦ vote · ideas | label · time · ⋯ */}
+        <View style={s.pfoot}>
+          {votePill}
+          <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
+            <Icon name="💬" size={14} />
+            <Text style={s.replies}>{`${ideasN} ${ideasN === 1 ? 'idea' : 'ideas'}`}</Text>
+          </View>
+          <View style={s.spacer} />
+          <SendProgress status={status} onRetry={onRetry} onCancel={onCancel} />
+          {labelChip}
+          <Text style={s.when}>{relTime(item.createdAt)}</Text>
+          {moreBtn}
+        </View>
+      </Pressable>
+      {renderSheet()}
+    </>
+  );
+
+  // ── Bottom action sheet (shared by both layouts) ──
+  function renderSheet(): React.JSX.Element {
+    return (
+      <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
+        <Pressable style={s.sheetBack} onPress={() => setMenuOpen(false)}>
+          <Pressable style={s.sheet} onPress={() => {}}>
+            <View style={s.sheetCard}>
+              <Pressable style={s.sheetItem} onPress={copyLink}>
+                <View style={s.sheetIcon}><Icon name="🔗" size={16} /></View>
+                <Text style={s.sheetText}>{copied ? 'Copied ✓' : 'Copy link'}</Text>
+              </Pressable>
+              {onToggleBookmark && (
+                <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); onToggleBookmark(); }}>
+                  <View style={s.sheetIcon}><Icon name={isBookmarked ? '✅' : '🔖'} size={16} /></View>
+                  <Text style={s.sheetText}>{isBookmarked ? 'Saved · tap to remove' : 'Save'}</Text>
+                </Pressable>
+              )}
+              <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); onMuteAuthor?.(); /* TODO wire mute */ }}>
+                <View style={s.sheetIcon}><Icon name="🔕" size={16} /></View>
+                <Text style={s.sheetText}>Mute this author</Text>
+              </Pressable>
+              {onReportPost && (
+                <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); onReportPost(); }}>
+                  <View style={s.sheetIcon}><Icon name="🚩" size={16} /></View>
+                  <Text style={[s.sheetText, s.sheetDanger]}>Report</Text>
+                </Pressable>
+              )}
+              {moderator && (moderator.hidden ? (
+                <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); moderator.onRestore?.(); }}>
+                  <View style={s.sheetIcon}><Icon name="♻️" size={16} /></View>
+                  <Text style={s.sheetText}>Restore post</Text>
+                </Pressable>
+              ) : (
+                <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); moderator.onHide?.(); }}>
+                  <View style={s.sheetIcon}><Icon name="🙈" size={16} /></View>
+                  <Text style={[s.sheetText, s.sheetDanger]}>Hide post</Text>
+                </Pressable>
+              ))}
+              {moderator?.onHideUser && (
+                <Pressable style={[s.sheetItem, s.sheetItemLast]} onPress={() => { setMenuOpen(false); moderator.onHideUser?.(); }}>
+                  <View style={s.sheetIcon}><Icon name="🚫" size={16} /></View>
+                  <Text style={[s.sheetText, s.sheetDanger]}>Hide this user</Text>
+                </Pressable>
+              )}
+            </View>
+            <Pressable style={s.sheetCancel} onPress={() => setMenuOpen(false)}>
+              <Text style={s.sheetCancelText}>Cancel</Text>
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
+    );
+  }
 }, (prev, next) =>
   prev.item === next.item &&
   prev.status === next.status &&
@@ -228,37 +298,66 @@ export const PostCard = React.memo(function PostCard({
   prev.item.contentWarning === next.item.contentWarning);
 
 const s = StyleSheet.create({
-  card: {
-    paddingHorizontal: 14,
-    paddingVertical: 13,
+  // List card: transparent, hairline divider, no rounded border.
+  post: {
+    paddingHorizontal: 16,
+    paddingTop: 17,
     paddingBottom: 16,
-    marginVertical: 4,
-    marginHorizontal: 14,
-    borderRadius: 12,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    overflow: 'hidden',
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
   },
-  headerRow: {
+  postPressed: {backgroundColor: colors.surfaceAlt},
+
+  // ── Identity row (article) ──
+  ptop: {flexDirection: 'row', alignItems: 'center', marginBottom: 12, gap: 9},
+  who: {flexDirection: 'row', alignItems: 'center', gap: 7, flexShrink: 1, minWidth: 0},
+  whoName: {fontSize: 13, fontWeight: '600', color: colors.textSecondary, flexShrink: 0},
+  whoNpub: {fontSize: 11, color: colors.textMuted, fontFamily: fonts.mono, flexShrink: 1},
+  spacer: {flex: 1},
+
+  ptitle: {fontSize: 17, fontWeight: '700', lineHeight: 21.8, letterSpacing: -0.3, color: colors.textPrimary},
+  snipWrap: {marginTop: 6},
+  headWrap: {marginTop: 0},
+  psnip: {fontSize: 14.5, fontWeight: '400', lineHeight: 22.5, color: colors.textSecondary},
+  phead: {fontSize: 16, fontWeight: '500', lineHeight: 23.2, letterSpacing: -0.1, color: colors.textPrimary},
+
+  // ── Tweet ──
+  tweet: {flexDirection: 'row', alignItems: 'flex-start', gap: 12},
+  twAv: {marginTop: 2},
+  twBody: {flex: 1, minWidth: 0},
+  twText: {fontSize: 18.5, fontWeight: '400', lineHeight: 26.8, letterSpacing: -0.2, color: colors.textPrimary},
+  twFoot: {flexDirection: 'row', alignItems: 'center', gap: 12, marginTop: 14},
+
+  // ── Footer ──
+  pfoot: {flexDirection: 'row', alignItems: 'center', gap: 12, marginTop: 14},
+  votePill: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 8,
+    gap: 6,
+    paddingVertical: 6,
+    paddingHorizontal: 6,
+    borderRadius: 999,
   },
-  authorBlock: {flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 1, minWidth: 0},
-  authorTextRow: {flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1, minWidth: 0},
-  authorName: {fontSize: 14, color: colors.textPrimary, fontWeight: weight.semibold, flexShrink: 1},
-  authorNpub: {fontSize: 13, color: colors.link, fontFamily: 'monospace', flexShrink: 1},
-  title: {
-    fontSize: 17,
-    fontWeight: weight.bold,
-    color: colors.textPrimary,
-    marginBottom: space.sm,
-    lineHeight: 24,
-  },
-  summary: {fontSize: typeScale.label, color: colors.textSecondary, fontStyle: 'italic', marginBottom: 4},
-  content: {fontSize: 14, color: colors.textSecondary, lineHeight: 21},
+  votePillOn: {backgroundColor: colors.accentSoft},
+  vglyph: {fontSize: 13, color: colors.textSecondary, fontWeight: '600'},
+  vsc: {fontSize: 13, color: colors.textSecondary, fontWeight: '600', fontVariant: ['tabular-nums']},
+  vOn: {color: colors.accent},
+  replies: {fontSize: 13.5, fontWeight: '600', color: colors.textPrimary},
+  repliesShort: {fontSize: 13.5, fontWeight: '600', color: colors.textPrimary},
+  when: {fontSize: 12, color: colors.textMuted, flexShrink: 0, fontWeight: '400'},
+  more: {paddingHorizontal: 5, paddingVertical: 2},
+  moreDots: {fontSize: 17, color: colors.textMuted, lineHeight: 17, fontWeight: '400'},
+
+  // ── Topic tags (quiet, dot-separated) ──
+  tags: {flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', flexShrink: 1},
+  tag: {fontSize: 12.5, color: colors.textMuted, fontWeight: '500'},
+  tagSep: {fontSize: 12.5, color: colors.textMuted, opacity: 0.6, marginHorizontal: 7, fontWeight: '400'},
+
+  // ── Label chip (footer size) ──
+  label: {borderRadius: 6, paddingHorizontal: 7, paddingVertical: 2, flexShrink: 0},
+  labelText: {fontSize: 9.5, fontWeight: '700', letterSpacing: 0.57},
+
+  // ── Content warning ──
   cwBanner: {
     paddingVertical: 8,
     paddingHorizontal: 10,
@@ -267,39 +366,40 @@ const s = StyleSheet.create({
     borderLeftWidth: 3,
     borderLeftColor: colors.warning,
   },
-  cwLabel: {fontSize: 13, fontWeight: '600' as const, color: colors.textSecondary},
-  cwTap: {fontSize: 11.5, color: colors.textMuted, marginTop: 2},
-  tagRow: {flexDirection: 'row', flexWrap: 'wrap', marginTop: 8, gap: 6},
-  tag: {
-    fontSize: typeScale.micro,
-    color: colors.link,
-    backgroundColor: colors.tagBg,
-    paddingHorizontal: space.sm,
-    paddingVertical: 2,
-    borderRadius: radius.pill,
-  },
-  footer: {flexDirection: 'row', alignItems: 'center', marginTop: 10, gap: 5},
-  score: {fontSize: 13, fontWeight: weight.semibold},
-  scorePositive: {color: colors.accent},
-  scoreMuted: {color: colors.textMuted},
-  sep: {fontSize: 12, color: colors.textMuted},
-  ideas: {fontSize: 13, color: colors.textMuted},
-  time: {fontSize: 13, color: colors.textMuted},
-  footerRight: {flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 6},
-  labelBadge: {borderRadius: radius.pill, paddingHorizontal: 7, paddingVertical: 3},
-  labelText: {fontSize: 11, fontWeight: weight.bold, letterSpacing: 0.6},
-  menuBtn: {paddingHorizontal: 4},
-  menuDots: {fontSize: typeScale.body, color: colors.textMuted, letterSpacing: 1},
-  scoreBar: {position: 'absolute', bottom: 0, left: 0, right: 0, height: 3},
-  menuOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', alignItems: 'center'},
-  menuSheet: {
+  cwLabel: {fontSize: 13, fontWeight: '600', color: colors.textSecondary},
+  cwTap: {fontSize: 11.5, color: colors.textMuted, marginTop: 2, fontWeight: '400'},
+
+  // ── Action sheet ──
+  sheetBack: {flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end'},
+  sheet: {paddingHorizontal: 10, paddingBottom: 12},
+  sheetCard: {
     backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    paddingVertical: space.sm,
-    minWidth: 180,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 16,
     overflow: 'hidden',
+    marginBottom: 8,
   },
-  menuItem: {paddingHorizontal: space.lg, paddingVertical: space.md},
-  menuItemText: {color: colors.textPrimary, fontSize: typeScale.body},
-  menuDanger: {color: colors.danger},
+  sheetItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 13,
+    paddingVertical: 15,
+    paddingHorizontal: 18,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+  },
+  sheetItemLast: {borderBottomWidth: 0},
+  sheetIcon: {width: 20, alignItems: 'center'},
+  sheetText: {fontSize: 16, fontWeight: '500', color: colors.textPrimary},
+  sheetDanger: {color: '#e5837a'},
+  sheetCancel: {
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 16,
+    paddingVertical: 15,
+    alignItems: 'center',
+  },
+  sheetCancelText: {fontSize: 16, fontWeight: '600', color: colors.accent},
 });

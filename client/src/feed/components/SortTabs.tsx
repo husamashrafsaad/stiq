@@ -5,8 +5,7 @@
 import React from 'react';
 import {Pressable, StyleSheet, Text, View} from 'react-native';
 import type {SortMode} from '../sort';
-import {colors, radius, space, type as typeScale, weight} from '../../ui/theme';
-
+import {colors, radius, space, type as typeScale} from '../../ui/theme';
 const MODES: SortMode[] = ['hot', 'new'];
 const LABEL: Record<SortMode, string> = {hot: 'Rising', new: 'New', top: 'Top'};
 
@@ -37,6 +36,6 @@ const s = StyleSheet.create({
   row: {flexDirection: 'row', paddingHorizontal: space.md, paddingVertical: space.sm, gap: space.sm},
   tab: {paddingVertical: 6, paddingHorizontal: space.lg, borderRadius: radius.pill, backgroundColor: colors.surface},
   active: {backgroundColor: colors.accent},
-  text: {color: colors.textSecondary, fontSize: typeScale.label, fontWeight: weight.semibold},
+  text: {color: colors.textSecondary, fontSize: typeScale.label, fontWeight: '600'},
   textActive: {color: colors.onAccent},
 });

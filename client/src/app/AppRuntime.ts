@@ -30,7 +30,7 @@ import {MediaSettingsStore} from '../media/mediaSettings';
 import type {ImageMeta} from '../nostr/imeta';
 import type {PostLabel} from '../feed/labels';
 import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
-import {buildChannelComment, buildPostComment} from '../feed/comments';
+import {buildChannelComment, buildPostComment, commentRootId, isStiqComment} from '../feed/comments';
 import {buildPoll, buildPollVote} from '../feed/polls';
 import {buildSubscriptionList, subscribedChannelIds} from '../channels/subscriptions';
 import {buildBookmarkList, bookmarkedPostIds} from '../feed/bookmarks';
@@ -43,7 +43,7 @@ import {
 } from '../profile/displayName';
 import {GradientStore} from '../profile/gradientIdentity';
 import type {GradientSpec} from '../media/gradient';
-import {castVote, buildRetraction, buildGroupReaction, myVote as myVoteFor, reactionTarget, type VoteDirection} from '../feed/voting';
+import {castVote, buildRetraction, buildGroupReaction, myVote as myVoteFor, reactionTarget, scoreReactions, type VoteDirection} from '../feed/voting';
 import {type EventRef} from '../feed/comments';
 import {
   createChannel as signChannelCreate,
@@ -728,17 +728,91 @@ export class AppRuntime {
     return buildModLog(this.deps.store, this.moderatorNpubs());
   }
 
+  /**
+   * Resolve a reference — a hex event id OR a nostr: URI (nevent/note/naddr) — to the cached event.
+   * naddr (addressable, e.g. NIP-23 articles) resolves by (kind, author, d-tag).
+   */
+  private resolveRef(ref: string): import('nostr-tools/pure').Event | null {
+    if (/^[0-9a-f]{64}$/i.test(ref)) return this.deps.store.getById(ref) ?? null;
+    try {
+      const decoded = nip19.decode(ref.replace(/^nostr:/, ''));
+      if (decoded.type === 'note') return this.deps.store.getById(decoded.data) ?? null;
+      if (decoded.type === 'nevent') return this.deps.store.getById(decoded.data.id) ?? null;
+      if (decoded.type === 'naddr') {
+        const {kind, pubkey, identifier} = decoded.data;
+        return (
+          this.deps.store
+            .query({kinds: [kind], authors: [pubkey]})
+            .find(e => e.tags.some(t => t[0] === 'd' && t[1] === identifier)) ?? null
+        );
+      }
+    } catch {
+      /* not a bech32/nostr ref */
+    }
+    return null;
+  }
+
+  /**
+   * The hex event id an unresolved ref can be id-fetched by — for a bare hex id, a `note`, or a
+   * `nevent`. Returns null for `naddr` (addressable): the relay dep (`fetchEvents`) is id-scoped
+   * only, so there is no way to fetch by `{kind,author,#d}` filter from here.
+   * TODO: expose a filter-based fetch on AppRuntimeDeps to lazy-resolve uncached naddr articles.
+   */
+  private fetchableId(ref: string): string | null {
+    if (/^[0-9a-f]{64}$/i.test(ref)) return ref;
+    try {
+      const decoded = nip19.decode(ref.replace(/^nostr:/, ''));
+      if (decoded.type === 'note') return decoded.data;
+      if (decoded.type === 'nevent') return decoded.data.id;
+    } catch {
+      /* not a bech32/nostr ref */
+    }
+    return null;
+  }
+
   /** Look up a single event for a quoted-post embed; lazily fetch it from the relay if absent. */
-  getEvent(id: string): {pubkey: string; content: string; name?: string} | null {
-    const ev = this.deps.store.getById(id);
+  getEvent(ref: string): import('../ui/NostrLinkPreview').NostrEventSummary | null {
+    const ev = this.resolveRef(ref);
     if (!ev) {
       // Not cached yet — ask the relay for it (id-scoped). When it arrives, the store-change
-      // re-render resolves this lookup. fetchEvents de-dupes repeated requests internally.
-      this.deps.fetchEvents?.([id]);
+      // re-render resolves this lookup. fetchEvents de-dupes repeated requests internally, so
+      // it's safe to call on every render of an unresolved embed.
+      const id = this.fetchableId(ref);
+      if (id) this.deps.fetchEvents?.([id]);
       return null;
     }
     const name = this.displayNames.nameFor(ev.pubkey) ?? undefined;
-    return {pubkey: ev.pubkey, content: ev.content, name};
+    const gradient = this.gradientFor(ev.pubkey);
+    const titleOf = (e: typeof ev): string | undefined =>
+      e.tags.find(t => (t[0] === 'subject' || t[0] === 'title') && t[1])?.[1];
+    // A comment embed names the post it lives under ("in <root title>").
+    const isComment = ev.kind === Kind.Comment || isStiqComment(ev);
+    let rootTitle: string | undefined;
+    let rootId: string | undefined;
+    if (isComment) {
+      rootId = commentRootId(ev) ?? undefined;
+      const root = rootId ? this.deps.store.getById(rootId) : null;
+      if (root) rootTitle = titleOf(root) ?? decodeNameHeader(root.content).text.replace(/\s+/g, ' ').slice(0, 64);
+    }
+    return {
+      id: ev.id,
+      pubkey: ev.pubkey,
+      content: decodeNameHeader(ev.content).text,
+      name,
+      kind: ev.kind,
+      title: titleOf(ev),
+      gradient,
+      rootTitle,
+      rootId,
+    };
+  }
+
+  /** Aggregate reaction score + the viewer's own vote for any event (used by comment likes). */
+  getEventScore(id: string): {score: number; myVote: VoteDirection | null} {
+    const reactions = this.deps.store.query({kinds: [Kind.Reaction]}).filter(r => reactionTarget(r) === id);
+    const {score} = scoreReactions(reactions);
+    const mine = this.myPubkey ? myVoteFor(reactions, this.myPubkey) : null;
+    return {score, myVote: mine};
   }
 
   /**

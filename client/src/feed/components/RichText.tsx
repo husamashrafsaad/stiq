@@ -1,16 +1,18 @@
 /**
- * RichText — minimal, dependency-free Markdown renderer for post bodies.
+ * RichText — minimal, dependency-free Markdown renderer for post & comment bodies.
  *
- * Inline: **bold**, _italic_ / *italic*, __underline__, `code`, `## headings`, and
- * nostr:npub/nprofile @mentions. Links ([title](url) and bare https:// URLs) are pulled OUT
- * of the text and rendered as distinct LinkChip pills beneath the body — a chip can't live
- * inside RN text flow, so giving it its own element is what makes it read as a real object.
+ * Inline: **bold**, _italic_/*italic*, __underline__, `code`, `## headings`, nostr: @mentions, and
+ * links. Links flow INLINE as tappable chips (🔗 title, underlined, link-coloured) that open an
+ * Open/Cancel dialog — matching the design `.link-chip` + `.dlg`. Quoted-post embeds (nostr:) and
+ * images render as blocks beneath the text.
  */
-import React from 'react';
-import {StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
+import React, {useState} from 'react';
+import {Modal, Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
 import {nip19} from 'nostr-tools';
-import {colors, type as typeScale, weight} from '../../ui/theme';
-import {LinkChip} from '../../ui/LinkChip';
+import {colors, type as typeScale} from '../../ui/theme';
+import {fonts} from '../../ui/typography';
+import {SafeWebView} from '../../ui/SafeWebView';
+import {classifyUrl, prettyDomain, stripTrackingParams} from '../../util/url';
 import {ImagePlaceholderCard} from './ImagePlaceholderCard';
 import {NostrLinkPreview, type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {decodeNameHeader} from '../../profile/displayName';
@@ -40,57 +42,24 @@ export interface RichTextProps {
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   /** Open a quoted post when its embed card is tapped. */
   onOpenNostrPost?: (id: string) => void;
-  /**
-   * Structured image metadata (NIP-94 `imeta`) from the post's event — carries the BlurHash
-   * and sha256 so previews render with zero network and fetches are hash-pinned. Bare image
-   * URLs found in the body are merged in (without blurhash) and de-duplicated by URL.
-   */
+  /** Structured image metadata (NIP-94 `imeta`). Bare image URLs in the body are merged in. */
   imageMetas?: ImageMeta[];
+  /** Vertical gap between paragraphs (design article body = 15). Ignored when clamped. */
+  paragraphSpacing?: number;
 }
 
-// Inline tokens (longest/most-specific first). Links are handled separately (extracted to chips).
+// Inline style tokens (links handled separately).
 const INLINE =
   /(nostr:(?:npub1|nprofile1)[a-z0-9]+|\*\*[^*]+\*\*|__[^_]+__|\*[^*\n]+\*|_[^_\n]+_|`[^`\n]+`)/g;
 const MENTION = /^nostr:(?:npub1|nprofile1)[a-z0-9]+$/;
-
-// Markdown image syntax: ![alt](url). Extracted to inline image cards (never link bubbles).
 const IMAGE_MD = /!\[[^\]\n]*\]\((https?:\/\/[^)\s]+)\)/g;
-// A bare URL that points at an image file (so foreign posts with raw image links render too).
 const IMAGE_EXT = /\.(?:jpg|jpeg|png|gif|webp)(?:[?#]\S*)?$/i;
-// Link tokens, extracted from the body and rendered as chips.
+// Markdown link or bare URL.
 const LINK_RE = /\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)|(https?:\/\/[^\s]+)/g;
-// Quoted-post embeds (NIP-18/27).
-const EMBED_RE = /nostr:(?:nevent1|note1)[a-z0-9]+/g;
+const EMBED_RE = /nostr:(?:nevent1|note1|naddr1)[a-z0-9]+/g;
 
-interface LinkRef {
-  url: string;
-  label?: string;
-}
-
-/**
- * Pull links and images out of the content. Markdown images and bare image-file URLs become
- * `images`; everything else becomes a link chip. Returns the remaining text with both removed.
- */
-function extractLinksAndImages(content: string): {text: string; links: LinkRef[]; images: string[]} {
-  const links: LinkRef[] = [];
-  const images: string[] = [];
-  // Strip Markdown images first so their inner URL never reaches the link matcher.
-  let work = content.replace(IMAGE_MD, (_m, url: string) => {
-    images.push(url);
-    return '';
-  });
-  work = work.replace(LINK_RE, (_m, title: string | undefined, mdUrl: string | undefined, bareUrl: string | undefined) => {
-    if (mdUrl) links.push({url: mdUrl, label: title});
-    else if (bareUrl) {
-      if (IMAGE_EXT.test(bareUrl)) images.push(bareUrl);
-      else links.push({url: bareUrl});
-    }
-    return '';
-  });
-  return {text: work.replace(/[ \t]{2,}/g, ' '), links, images};
-}
-
-function renderInline(text: string, keyBase: string): React.ReactNode[] {
+/** Apply bold/italic/underline/code/mention styling to a plain run of text. */
+function renderStyled(text: string, keyBase: string): React.ReactNode[] {
   const out: React.ReactNode[] = [];
   let i = 0;
   for (const part of text.split(INLINE)) {
@@ -113,82 +82,169 @@ function renderInline(text: string, keyBase: string): React.ReactNode[] {
   return out;
 }
 
-export function RichText({content, style, numberOfLines, onLookupEvent, onOpenNostrPost, imageMetas}: RichTextProps): React.JSX.Element {
-  // Quoted-post embeds are pulled out first so they render as cards (only when a resolver is
-  // provided; otherwise the raw nostr: token is simply dropped from the text).
-  // Strip a leading display-name header (SOH-framed) that authors embed for the relay-blind
-  // phonebook; it must never render as body text. Learning the name happens at ingestion.
+/** Render a run of text with inline link chips interleaved with styled text. */
+function renderInline(
+  text: string,
+  keyBase: string,
+  onLinkPress: (url: string, title: string) => void,
+): React.ReactNode[] {
+  const out: React.ReactNode[] = [];
+  let last = 0;
+  let i = 0;
+  const re = new RegExp(LINK_RE);
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const [full, mdLabel, mdUrl, bareUrl] = m;
+    const offset = m.index;
+    if (offset > last) out.push(...renderStyled(text.slice(last, offset), `${keyBase}-${i++}`));
+    const url = (mdUrl ?? bareUrl) as string;
+    const label = mdLabel ?? prettyDomain(url);
+    out.push(
+      <Text key={`${keyBase}-lk${i++}`} style={s.linkChip} onPress={() => onLinkPress(url, label)}>
+        <Text style={s.lcIc}>🔗</Text>{' '}{label}
+      </Text>,
+    );
+    last = offset + full.length;
+  }
+  if (last < text.length) out.push(...renderStyled(text.slice(last), `${keyBase}-${i++}`));
+  return out;
+}
+
+const HEADING = /^(#{1,3})\s+(.*)$/;
+function renderLine(line: string, key: string, onLinkPress: (url: string, title: string) => void): React.ReactNode {
+  const h = HEADING.exec(line);
+  if (h) {
+    const level = (h[1] ?? '#').length;
+    const hStyle = level === 1 ? s.h1 : level === 2 ? s.h2 : s.h3;
+    return <Text style={hStyle}>{renderInline(h[2] ?? '', key, onLinkPress)}</Text>;
+  }
+  return renderInline(line, key, onLinkPress);
+}
+
+export function RichText({
+  content,
+  style,
+  numberOfLines,
+  onLookupEvent,
+  onOpenNostrPost,
+  imageMetas,
+  paragraphSpacing,
+}: RichTextProps): React.JSX.Element {
+  const [dlg, setDlg] = useState<{url: string; title: string} | null>(null);
+  const [web, setWeb] = useState<string | null>(null);
+  const onLinkPress = (url: string, title: string): void => setDlg({url, title});
+
   const body = decodeNameHeader(content).text;
+  // Always pull quoted-post embeds (nostr:nevent/note/naddr) out of the body so the raw URI never
+  // renders as plain text. They show as embed-card blocks below; without a resolver the card is a
+  // minimal "Referenced post · Tap to open" chip rather than a long bech32 string.
   const embeds: string[] = [];
-  const withoutEmbeds = onLookupEvent
-    ? body.replace(EMBED_RE, m => { embeds.push(m); return ''; })
-    : body;
-  const {text, links, images} = extractLinksAndImages(withoutEmbeds);
-  const lines = text.replace(/\n{3,}/g, '\n\n').split('\n');
+  const withoutEmbeds = body.replace(EMBED_RE, m => { embeds.push(m); return ''; });
+  // Pull images (markdown + bare image URLs) out as blocks.
+  const images: string[] = [];
+  let work = withoutEmbeds.replace(IMAGE_MD, (_m, url: string) => { images.push(url); return ''; });
+  work = work.replace(LINK_RE, (full, _md: string | undefined, _mdUrl: string | undefined, bareUrl: string | undefined) => {
+    if (bareUrl && IMAGE_EXT.test(bareUrl)) { images.push(bareUrl); return ''; }
+    return full;
+  });
+
+  const text = work.replace(/\n{3,}/g, '\n\n').replace(/[ \t]{2,}/g, ' ');
   const hasText = text.trim().length > 0;
 
-  // Merge imeta-derived images (with BlurHash + sha256) with bare image URLs from the body,
-  // de-duplicated by URL — imeta wins so the BlurHash/hash-pin are preserved.
   const imageList: ImageMeta[] = [...(imageMetas ?? [])];
-  const seenUrls = new Set(imageList.map(m => m.url));
-  for (const url of images) {
-    if (!seenUrls.has(url)) {
-      seenUrls.add(url);
-      imageList.push({url});
-    }
+  const seen = new Set(imageList.map(m => m.url));
+  for (const url of images) if (!seen.has(url)) { seen.add(url); imageList.push({url}); }
+
+  // Paragraph blocks (real 15px gaps) only when unclamped AND a spacing is requested; otherwise a
+  // single clamp-friendly Text.
+  const asParagraphs = !numberOfLines && !!paragraphSpacing;
+
+  let textBlock: React.ReactNode = null;
+  if (hasText && asParagraphs) {
+    const paras = text.split(/\n{2,}/).filter(p => p.trim().length > 0);
+    textBlock = paras.map((para, pi) => (
+      <Text key={`p${pi}`} style={[style, pi < paras.length - 1 ? {marginBottom: paragraphSpacing} : null]}>
+        {para.split('\n').map((line, li) => (
+          <Text key={li}>{li > 0 ? '\n' : ''}{renderLine(line, `p${pi}l${li}`, onLinkPress)}</Text>
+        ))}
+      </Text>
+    ));
+  } else if (hasText) {
+    const lines = text.split('\n');
+    textBlock = (
+      <Text style={style} numberOfLines={numberOfLines}>
+        {lines.map((line, li) => (
+          <Text key={li}>{li > 0 ? '\n' : ''}{renderLine(line, `l${li}`, onLinkPress)}</Text>
+        ))}
+      </Text>
+    );
   }
+
+  const cleaned = dlg ? stripTrackingParams(dlg.url) : '';
+  const info = dlg ? classifyUrl(cleaned) : null;
 
   return (
     <View>
-      {hasText && (
-        <Text style={style} numberOfLines={numberOfLines}>
-          {lines.map((line, li) => {
-            const heading = /^(#{1,3})\s+(.*)$/.exec(line);
-            const prefix = li > 0 ? '\n' : '';
-            if (heading) {
-              const level = (heading[1] ?? '#').length;
-              const hStyle = level === 1 ? s.h1 : level === 2 ? s.h2 : s.h3;
-              return (
-                <Text key={li}>
-                  {prefix}
-                  <Text style={hStyle}>{renderInline(heading[2] ?? '', `h${li}`)}</Text>
-                </Text>
-              );
-            }
-            return (
-              <Text key={li}>
-                {prefix}
-                {renderInline(line, `l${li}`)}
-              </Text>
-            );
-          })}
-        </Text>
-      )}
+      {textBlock}
       {imageList.map((m, i) => (
         <ImagePlaceholderCard key={`img-${i}`} meta={m} />
       ))}
-      {links.map((l, i) => (
-        <LinkChip key={`lk-${i}`} url={l.url} label={l.label} />
-      ))}
       {embeds.map((uri, i) => (
-        <NostrLinkPreview
-          key={`em-${i}`}
-          uri={uri}
-          onLookup={onLookupEvent}
-          onOpen={onOpenNostrPost}
-        />
+        <NostrLinkPreview key={`em-${i}`} uri={uri} onLookup={onLookupEvent} onOpen={onOpenNostrPost} />
       ))}
+
+      {/* External-link dialog (design .dlg) */}
+      <Modal visible={!!dlg} transparent animationType="fade" onRequestClose={() => setDlg(null)}>
+        <Pressable style={s.dlgBack} onPress={() => setDlg(null)}>
+          <Pressable style={s.dlg} onPress={() => {}}>
+            <View style={s.dlgHead}>
+              <Text style={s.dlgEyebrow}>EXTERNAL LINK</Text>
+              <Text style={s.dlgTitle}>{dlg?.title ?? 'Link'}</Text>
+              <Text style={s.dlgUrl} numberOfLines={4}>{cleaned}</Text>
+            </View>
+            <View style={s.dlgFoot}>
+              <Pressable style={[s.dlgBtn, s.dlgBtnCancel]} onPress={() => setDlg(null)}>
+                <Text style={s.dlgCancelText}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                style={s.dlgBtn}
+                disabled={info?.kind === 'invalid'}
+                onPress={() => { setWeb(cleaned); setDlg(null); }}>
+                <Text style={s.dlgOpenText}>Open link ↗</Text>
+              </Pressable>
+            </View>
+          </Pressable>
+        </Pressable>
+      </Modal>
+      {web && <SafeWebView url={web} onClose={() => setWeb(null)} />}
     </View>
   );
 }
 
 const s = StyleSheet.create({
-  bold: {fontWeight: weight.bold},
-  italic: {fontStyle: 'italic'},
-  underline: {textDecorationLine: 'underline'},
-  code: {fontFamily: 'monospace', color: colors.link},
-  mention: {color: colors.accent, fontWeight: weight.semibold},
-  h1: {fontSize: typeScale.heading, fontWeight: weight.bold, color: colors.textPrimary},
-  h2: {fontSize: typeScale.subheading, fontWeight: weight.bold, color: colors.textPrimary},
-  h3: {fontSize: typeScale.body, fontWeight: weight.semibold, color: colors.textPrimary},
+  bold: {fontWeight: '700'},
+  italic: {fontStyle: 'italic', fontWeight: '400'},
+  underline: {textDecorationLine: 'underline', fontWeight: '400'},
+  code: {fontFamily: fonts.mono, color: colors.link},
+  mention: {color: colors.accent, fontWeight: '600'},
+  h1: {fontSize: typeScale.heading, fontWeight: '700', color: colors.textPrimary},
+  h2: {fontSize: typeScale.subheading, fontWeight: '700', color: colors.textPrimary},
+  h3: {fontSize: typeScale.body, fontWeight: '600', color: colors.textPrimary},
+
+  // Inline link chip (design .link-chip) + its 🔗 prefix (.lc-ic: faded, slightly smaller)
+  linkChip: {color: colors.link, fontWeight: '500', textDecorationLine: 'underline', textDecorationColor: 'rgba(158,198,255,0.42)'},
+  lcIc: {opacity: 0.8, fontSize: 12},
+
+  // Link dialog (design .dlg)
+  dlgBack: {flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', alignItems: 'center', justifyContent: 'center', padding: 28},
+  dlg: {width: '100%', maxWidth: 340, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, overflow: 'hidden'},
+  dlgHead: {paddingHorizontal: 20, paddingTop: 18, paddingBottom: 16},
+  dlgEyebrow: {fontSize: 10, fontWeight: '700', letterSpacing: 0.8, color: colors.textMuted, marginBottom: 9},
+  dlgTitle: {fontSize: 16, fontWeight: '600', color: colors.textPrimary, lineHeight: 20.8},
+  dlgUrl: {fontSize: 12.5, fontFamily: fonts.mono, color: colors.link, backgroundColor: colors.surfaceAlt, borderWidth: 1, borderColor: colors.border, borderRadius: 9, paddingHorizontal: 12, paddingVertical: 10, marginTop: 13, lineHeight: 18.75},
+  dlgFoot: {flexDirection: 'row', borderTopWidth: 1, borderTopColor: colors.border},
+  dlgBtn: {flex: 1, paddingVertical: 14, alignItems: 'center', justifyContent: 'center'},
+  dlgBtnCancel: {borderRightWidth: 1, borderRightColor: colors.border},
+  dlgCancelText: {fontSize: 15, fontWeight: '600', color: colors.textSecondary},
+  dlgOpenText: {fontSize: 15, fontWeight: '600', color: colors.accent},
 });

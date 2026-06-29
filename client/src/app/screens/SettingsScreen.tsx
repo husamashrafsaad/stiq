@@ -20,7 +20,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import {colors, darkColors, fontSerif, lightColors, radius, space, type as typeScale, weight, type ColorMode, type Palette} from '../../ui/theme';
+import {colors, fontSerif, radius, space, type as typeScale, weight, type Palette} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import type {Profile} from '../../profile/profile';
 import type {EnrolledCommunity} from '../../communities/communityStore';
@@ -38,8 +38,6 @@ export interface SettingsScreenProps {
   onOpenDrafts?: () => void;
   /** Open the paper-key backup flow (omitted on builds without key export). */
   onOpenKeyBackup?: () => void;
-  colorMode: ColorMode;
-  onSetColorMode: (mode: ColorMode) => void;
   /** Called when the user requests a media cache clear. */
   onClearMediaCache?: () => void;
   /** Called when the user requests an old event cache clear. */
@@ -79,8 +77,6 @@ export function SettingsScreen({
   onOpenProfile,
   onOpenDrafts,
   onOpenKeyBackup,
-  colorMode,
-  onSetColorMode,
   onClearMediaCache,
   onClearEventCache,
   pinEnabled,
@@ -206,7 +202,7 @@ export function SettingsScreen({
     );
   };
 
-  const c: Palette = colorMode === 'light' ? lightColors : darkColors;
+  const c: Palette = colors;
 
   const blossomValidation = validateEndpoint(blossomInput);
   const handleSaveBlossom = (): void => {
@@ -322,26 +318,6 @@ export function SettingsScreen({
             onPress={() => { onOpenProfile?.(); onClose(); }}
             c={c}
           />
-
-          {/* ── Appearance ──────────────────────────────── */}
-          <SectionHeader label="APPEARANCE" color={c.textMuted} />
-          <View style={[s.row, {backgroundColor: c.surfaceAlt}]}>
-            <View style={s.rowBody}>
-              <Text style={[s.rowLabel, {color: c.textPrimary}]}>Theme</Text>
-            </View>
-            <View style={[s.segmented, {borderColor: c.border, backgroundColor: c.surfaceAlt}]}>
-              <Pressable
-                style={[s.segmentBtn, colorMode === 'dark' && {backgroundColor: c.accent}]}
-                onPress={() => onSetColorMode('dark')}>
-                <Text style={[s.segmentText, {color: colorMode === 'dark' ? c.onAccent : c.textSecondary}]}>Dark</Text>
-              </Pressable>
-              <Pressable
-                style={[s.segmentBtn, colorMode === 'light' && {backgroundColor: c.accent}]}
-                onPress={() => onSetColorMode('light')}>
-                <Text style={[s.segmentText, {color: colorMode === 'light' ? c.onAccent : c.textSecondary}]}>Light</Text>
-              </Pressable>
-            </View>
-          </View>
 
           {/* ── Media / uploads ─────────────────────────── */}
           {onSetBlossomEndpoint !== undefined && (

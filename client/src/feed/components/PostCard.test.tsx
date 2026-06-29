@@ -22,6 +22,7 @@ it('renders a composed tagged post as a feed card', async () => {
 
   const text = JSON.stringify(tree!.toJSON());
   expect(text).toContain('hello world');
-  expect(text).toContain('#news');
-  expect(text).toContain('#local');
+  // Feed cards render tags as quiet, dot-separated topics (no leading '#').
+  expect(text).toContain('news');
+  expect(text).toContain('local');
 });

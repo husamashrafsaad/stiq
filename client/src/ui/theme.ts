@@ -1,25 +1,17 @@
 /**
  * Design tokens — the visual language of the app.
  *
- * Two palettes: dark (default) and light. All screens reference `colors` via the
- * `useTheme()` hook so a single preference toggle re-skins everything.
- *
- * Screens that still hardcode colours should migrate opportunistically.
+ * Dark-only, drawn verbatim from the Stiq Feed design. There is no light palette and no theme
+ * toggle: the design is a single dark surface and the app commits to it.
  */
-import React, {createContext, useContext, useState, type ReactNode} from 'react';
-import {Platform} from 'react-native';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import {fonts} from './typography';
 
 // ── Font families ─────────────────────────────────────────────────────────────
 
-/** Serif family for the "Stiq." wordmark. */
-export const fontSerif = Platform.select({
-  ios: 'Georgia',
-  android: 'serif',
-  default: 'Georgia',
-});
+/** Serif family for the "Stiq." wordmark — platform serif (Georgia / Noto Serif). */
+export const fontSerif = fonts.serif;
 
-// ── Palettes ─────────────────────────────────────────────────────────────────
+// ── Palette ──────────────────────────────────────────────────────────────────
 
 export const darkColors = {
   bg: '#111111',
@@ -50,64 +42,24 @@ export const darkColors = {
   danger: '#d4504e',
   dangerBg: '#3a1f1f',
 
-  // Post label accents (NIP-32 label types)
-  labelInsight: '#9ec6ff',
-  labelInsightBg: '#203149',
-  labelQuestion: '#c9a9ff',
-  labelQuestionBg: '#2a1f3a',
-  labelDiscussion: '#9ee6c4',
-  labelDiscussionBg: '#173026',
-  labelPersonal: '#ffc9a9',
-  labelPersonalBg: '#3a261f',
-  labelFun: '#ffe49e',
-  labelFunBg: '#332b14',
+  // Post label accents (NIP-32 label types) — soft, low-chroma tints (matches the design spec).
+  // Backgrounds are the accent at ~15% alpha (color-mix-with-transparent equivalent for RN).
+  labelInsight: '#6f90c0',
+  labelInsightBg: 'rgba(111,144,192,0.15)',
+  labelQuestion: '#9b8cc6',
+  labelQuestionBg: 'rgba(155,140,198,0.15)',
+  labelDiscussion: '#6fab90',
+  labelDiscussionBg: 'rgba(111,171,144,0.15)',
+  labelPersonal: '#c79583',
+  labelPersonalBg: 'rgba(199,149,131,0.15)',
+  labelFun: '#bfa75e',
+  labelFunBg: 'rgba(191,167,94,0.15)',
 } as const;
 
-export const lightColors = {
-  bg: '#f2f2f7',
-  surface: '#ffffff',
-  surfaceAlt: '#e5e5ea',
-  surfaceHover: '#d1d1d6',
-
-  border: '#c6c6c8',
-  borderLight: '#d1d1d6',
-
-  accent: '#2d72d3',
-  accentPressed: '#215db3',
-  accentSoft: 'rgba(45,114,211,0.16)',
-  onAccent: '#ffffff',
-
-  textPrimary: '#1c1c1e',
-  textSecondary: '#636366',
-  textMuted: '#8e8e93',
-
-  link: '#2d72d3',
-  tagBg: '#d8e9ff',
-
-  success: '#16a34a',
-  successBg: '#dcfce7',
-  warning: '#b45309',
-  warningBg: '#fef3c7',
-  danger: '#dc2626',
-  dangerBg: '#fee2e2',
-
-  // Post label accents — lightened for light surfaces
-  labelInsight: '#2d72d3',
-  labelInsightBg: '#dbeafe',
-  labelQuestion: '#7c3aed',
-  labelQuestionBg: '#ede9fe',
-  labelDiscussion: '#047857',
-  labelDiscussionBg: '#d1fae5',
-  labelPersonal: '#b45309',
-  labelPersonalBg: '#fef3c7',
-  labelFun: '#92400e',
-  labelFunBg: '#fef9c3',
-} as const;
-
-// Structural union so both palettes satisfy it (required because `as const` creates distinct literal types)
 export type Palette = Record<keyof typeof darkColors, string>;
 
-// Default export — dark palette (backwards-compatible; screens using `colors` directly still work)
+// The app's single palette. `colors` and `darkColors` are the same object; both names are kept
+// so existing imports keep working.
 export const colors: Palette = darkColors;
 
 // ── Spacing / radii / type scale ─────────────────────────────────────────────
@@ -147,50 +99,3 @@ export const weight = {
 
 export const theme = {colors, space, radius, type, weight} as const;
 export type Theme = typeof theme;
-
-// ── Theme context ─────────────────────────────────────────────────────────────
-
-export type ColorMode = 'dark' | 'light';
-
-const STORAGE_KEY = 'stiq_color_mode';
-
-interface ThemeContextValue {
-  colorMode: ColorMode;
-  colors: Palette;
-  setColorMode: (mode: ColorMode) => void;
-}
-
-const ThemeContext = createContext<ThemeContextValue>({
-  colorMode: 'dark',
-  colors: darkColors,
-  setColorMode: () => {},
-});
-
-export function ThemeProvider({children}: {children: ReactNode}): React.JSX.Element {
-  const [colorMode, setColorModeState] = useState<ColorMode>('dark');
-
-  const setColorMode = (mode: ColorMode): void => {
-    setColorModeState(mode);
-    void AsyncStorage.setItem(STORAGE_KEY, mode);
-  };
-
-  // Load persisted preference on first render
-  React.useEffect(() => {
-    void AsyncStorage.getItem(STORAGE_KEY).then(stored => {
-      if (stored === 'light' || stored === 'dark') setColorModeState(stored);
-    });
-  }, []);
-
-  const value: ThemeContextValue = {
-    colorMode,
-    colors: colorMode === 'light' ? lightColors : darkColors,
-    setColorMode,
-  };
-
-  return React.createElement(ThemeContext.Provider, {value}, children);
-}
-
-/** Access the current theme palette and color mode toggle. */
-export function useTheme(): ThemeContextValue {
-  return useContext(ThemeContext);
-}

@@ -10,6 +10,7 @@ import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const TAGS_STORAGE_KEY = 'stiq_selected_tags';
+const SORT_STORAGE_KEY = 'stiq_sort_mode';
 import {
   Alert,
   Animated,
@@ -39,9 +40,11 @@ function npubFor(pubkey: string): string {
 function countComments(nodes: CommentNode[]): number {
   return nodes.reduce((sum, n) => sum + 1 + countComments(n.children), 0);
 }
-import {colors, space, radius, type as typeScale, weight, fontSerif} from '../../ui/theme';
+import {colors, space, radius, type as typeScale, fontSerif} from '../../ui/theme';
+import {fonts} from '../../ui/typography';
+import {Icon} from '../../ui/icons';
 import {SafeWebView} from '../../ui/SafeWebView';
-import {NostrLinkPreview, decodeNostrUri, type NostrEventSummary} from '../../ui/NostrLinkPreview';
+import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {describeConnection, isOnline, type ConnectionState} from '../../connection';
 import type {Feed, FeedItem} from '../../feed/feed';
@@ -72,11 +75,10 @@ import {SettingsScreen} from './SettingsScreen';
 import {KeyBackupScreen} from './KeyBackupScreen';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
 import type {GradientSpec} from '../../media/gradient';
-import {useTheme} from '../../ui/theme';
 import {GuideAndLog} from './GuideAndLog';
 import type {PinnedCommentHistory} from '../../feed/pinned';
 import type {DraftStoreApi, Draft} from '../../feed/drafts';
-import type {PostLabel} from '../../feed/labels';
+import {LABEL_META, type PostLabel} from '../../feed/labels';
 
 type Tab = 'feed' | 'channels' | 'log';
 
@@ -139,8 +141,10 @@ export interface MainScreenProps {
   onSetDisplayName?: (name: string) => void;
   /** Set or change the viewer's identity gradient. */
   onSetGradient?: (spec: import('../../media/gradient').GradientSpec) => void;
-  /** Look up a single cached event for Nostr link preview cards. */
-  onGetEvent?: (id: string) => {pubkey: string; content: string; name?: string} | null;
+  /** Look up a single cached event for Nostr link preview / reference embed cards. */
+  onGetEvent?: (id: string) => NostrEventSummary | null;
+  /** Aggregate reaction score + the viewer's vote for an event (drives the ✦ like on comments). */
+  onGetEventScore?: (id: string) => {score: number; myVote: VoteDirection | null};
   /** Thread of kind-1111 comments under a channel broadcast message. */
   onGetChannelThread?: (messageId: string) => import('../../feed/thread').CommentNode[];
   /** Post a signed comment on a channel broadcast message. */
@@ -268,6 +272,7 @@ export function MainScreen({
   onExportPrivkey,
   onWipe,
   onGetEvent,
+  onGetEventScore,
   onGetChannelThread,
   onPostChannelComment,
   onLoadCommunities,
@@ -308,13 +313,22 @@ export function MainScreen({
   onToggleBookmark,
   onReportPost,
 }: MainScreenProps): React.JSX.Element {
-  const {colorMode, setColorMode} = useTheme();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [keyBackupOpen, setKeyBackupOpen] = useState(false);
   const [tab, setTab] = useState<Tab>('feed');
   const feedListRef = useRef<FlatList<FeedItem>>(null);
   const feedScroll = useScrollChrome();
   const [sort, setSort] = useState<SortMode>('hot');
+  // Persist the chosen sort across restarts (the chips never reorder — only the ✓ moves).
+  useEffect(() => {
+    void AsyncStorage.getItem(SORT_STORAGE_KEY).then(v => {
+      if (v === 'hot' || v === 'new' || v === 'top') setSort(v);
+    });
+  }, []);
+  const changeSort = useCallback((m: SortMode) => {
+    setSort(m);
+    void AsyncStorage.setItem(SORT_STORAGE_KEY, m);
+  }, []);
   const [feedLimit, setFeedLimit] = useState(25);
   // Multi-select tag filter (AND). Selected tags are kept in selection order and rendered first.
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
@@ -371,6 +385,29 @@ export function MainScreen({
   // Feed: open post for thread view
   const [openPost, setOpenPost] = useState<FeedItem | null>(null);
   const [pinnedHistoryExpanded, setPinnedHistoryExpanded] = useState(false);
+  // Post detail: inline author's-note editor, the ⋯ action sheet, and the Comments/Post jump.
+  const [noteEditing, setNoteEditing] = useState(false);
+  const [noteDraft, setNoteDraft] = useState('');
+  const [detailMenuOpen, setDetailMenuOpen] = useState(false);
+  const [detailCopied, setDetailCopied] = useState(false);
+  const [jumpDir, setJumpDir] = useState<'down' | 'up'>('down');
+  const threadListRef = useRef<FlatList<CommentNode & {depth: number}>>(null);
+  // FIX 2E: measured pixel height of the ThreadView list header (the rendered post body +
+  // author's note + COMMENTS heading). Comments begin exactly at this offset, so the jump is a
+  // deterministic scrollToOffset rather than a flaky scrollToIndex into not-yet-measured comments.
+  const detailHeaderHeightRef = useRef(0);
+  // Last known scroll offset of the thread list — drives the label so it stays correct even when
+  // the user scrolls manually (not just via the button).
+  const detailScrollYRef = useRef(0);
+  // Reset the per-post detail UI whenever a different post opens.
+  useEffect(() => {
+    setNoteEditing(false);
+    setDetailMenuOpen(false);
+    setJumpDir('down');
+    setPinnedHistoryExpanded(false);
+    detailHeaderHeightRef.current = 0;
+    detailScrollYRef.current = 0;
+  }, [openPost]);
   // Profile: open from tapped author
   const [openProfile, setOpenProfile] = useState<Profile | null>(null);
 
@@ -440,6 +477,16 @@ export function MainScreen({
     lastReadIdRef.current = item.id;
     setOpenPost(item);
   }, []);
+  // Tapping a reference embed navigates to its target. A post opens directly; a referenced
+  // comment opens the thread it lives under (its root post).
+  const openEmbedTarget = useCallback((id: string) => {
+    const direct = feed.items.find(f => f.id === id);
+    if (direct) { setOpenPost(direct); return; }
+    const summary = onGetEvent?.(id);
+    const root = summary?.rootId ? feed.items.find(f => f.id === summary.rootId) : undefined;
+    if (root) setOpenPost(root);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [feed]);
   useEffect(() => {
     const wasOpen = prevOpenPostRef.current;
     prevOpenPostRef.current = openPost;
@@ -555,73 +602,59 @@ export function MainScreen({
   // Only built on the feed tab so its tag-chip mapping never runs while another tab is open.
   const feedChrome = !onFeedTab ? null : (
     <View style={styles.chromeWrapper}>
-      {/* Composer row */}
-      <Pressable style={styles.composerRow} onPress={startNewPost}>
-        <GradientAvatar
-          gradient={myProfile?.gradient}
-          seed={currentUserPubkey ?? ''}
-          size={32}
-        />
-        <Text style={styles.composerPlaceholder} numberOfLines={1}>Share an idea…</Text>
-        {draftStore && (
-          <Pressable style={styles.composerAction} onPress={() => { void openDrafts(); }} hitSlop={8}>
-            <Text style={styles.composerActionText}>Drafts</Text>
-          </Pressable>
-        )}
-        {allowVoice && onPostVoice && (
-          <Pressable
-            style={styles.composerAction}
-            accessibilityLabel="record voice message"
-            onPress={() => setVoiceOpen(true)}
-            hitSlop={8}>
-            <Text style={styles.composerActionText}>🎙️</Text>
-          </Pressable>
-        )}
-        <Pressable style={styles.composerAction} onPress={() => setSearchActive(true)} hitSlop={8}>
-          <Text style={styles.composerActionText}>🔍</Text>
-        </Pressable>
-      </Pressable>
-      {!!lastPublishError && (
-        <Text style={styles.publishError} numberOfLines={2}>{lastPublishError}</Text>
-      )}
-      {/* Filter bar: sort + tags */}
+      {/* Sort + tag filter row (pinned) */}
       <ScrollView
         horizontal
         showsHorizontalScrollIndicator={false}
-        style={styles.filterRow}
-        contentContainerStyle={styles.filterContent}>
-        {(['hot', 'new'] as SortMode[])
-          .sort((a: SortMode) => (a === sort ? -1 : 1))
-          .map((mode: SortMode) => (
-            <Pressable
-              key={mode}
-              style={[styles.sortChip, sort === mode && styles.sortChipActive]}
-              onPress={() => setSort(mode)}>
-              <Text style={[styles.sortChipText, sort === mode && styles.sortChipTextActive]}>
-                {sort === mode ? '✓ ' : ''}{mode === 'hot' ? 'Rising' : 'New'}
-              </Text>
-            </Pressable>
-          ))}
-        <View style={styles.filterSep} />
+        style={styles.sortbar}
+        contentContainerStyle={styles.sortbarContent}>
+        {(['hot', 'new'] as SortMode[]).map((mode: SortMode) => (
+          <Pressable
+            key={mode}
+            style={[styles.schip, sort === mode && styles.schipActive]}
+            onPress={() => changeSort(mode)}>
+            <Text style={[styles.schipText, sort === mode && styles.schipTextActive]}>
+              {sort === mode ? '✓ ' : ''}{mode === 'hot' ? 'Rising' : 'New'}
+            </Text>
+          </Pressable>
+        ))}
+        <View style={styles.sdiv} />
         <Pressable
-          style={[styles.tagChip, selectedTags.length === 0 && styles.tagChipActive]}
+          style={[styles.schip, selectedTags.length === 0 && styles.schipActive]}
           onPress={() => { setSelectedTags([]); void AsyncStorage.setItem(TAGS_STORAGE_KEY, '[]'); }}>
-          <Text style={[styles.tagChipText, selectedTags.length === 0 && styles.tagChipTextActive]}>All</Text>
+          <Text style={[styles.schipText, selectedTags.length === 0 && styles.schipTextActive]}>All</Text>
         </Pressable>
-        {orderedTags.map(({tag: t, count}) => {
+        {orderedTags.map(({tag: t}) => {
           const active = selectedTags.includes(t);
           return (
             <Pressable
               key={t}
-              style={[styles.tagChip, active && styles.tagChipActive]}
+              style={[styles.schip, active && styles.schipActive]}
               onPress={() => toggleTag(t)}>
-              <Text style={[styles.tagChipText, active && styles.tagChipTextActive]}>
-                {active ? '✓ ' : ''}#{t} {count}
-              </Text>
+              <Text style={[styles.schipText, active && styles.schipTextActive]}>#{t}</Text>
             </Pressable>
           );
         })}
       </ScrollView>
+      {/* Inline composer (pinned) — opens the full composer on tap */}
+      <Pressable style={styles.composer} onPress={startNewPost}>
+        <GradientAvatar gradient={myProfile?.gradient} seed={currentUserPubkey ?? ''} size={30} />
+        <View style={styles.cfield}>
+          <Text style={styles.ctext} numberOfLines={1}>Share an idea…</Text>
+          {allowVoice && onPostVoice ? (
+            <Pressable
+              accessibilityLabel="record voice message"
+              onPress={() => setVoiceOpen(true)}
+              hitSlop={8}>
+              <View><Icon name="🎙️" size={15}/></View>
+            </Pressable>
+          ) : null}
+          <Text style={{fontSize: 15, color: colors.textMuted}}>✎</Text>
+        </View>
+      </Pressable>
+      {!!lastPublishError && (
+        <Text style={styles.publishError} numberOfLines={2}>{lastPublishError}</Text>
+      )}
     </View>
   );
 
@@ -649,7 +682,9 @@ export function MainScreen({
     return (
       <View style={[styles.flex, styles.profileOverlay]}>
         <Pressable style={styles.backBtn} onPress={() => setOpenProfile(null)}>
-          <Text style={styles.backText}>← Back</Text>
+          <View style={styles.backRow}>
+            <Text style={styles.backText}>← Back</Text>
+          </View>
         </Pressable>
         <ProfileScreen
           profile={openProfile}
@@ -681,23 +716,27 @@ export function MainScreen({
             Stiq<Text style={styles.stiqDot}>.</Text>
           </Text>
         </Pressable>
-        <View style={styles.headerCenter}>
-          <View style={[styles.syncDot, isOnline(connection) ? styles.syncDotOn : connection === 'disconnected' || connection === 'offline' ? styles.syncDotOff : styles.syncDotWaiting]} />
-          <Text style={styles.syncLabel}>{isOnline(connection) ? 'Tor' : connection === 'starting-tor' ? 'Starting…' : connection === 'connecting-bridge' ? 'Bridge…' : 'Offline'}</Text>
-        </View>
-        {myProfile && (
+        <View style={styles.headerActions}>
           <Pressable
-            accessibilityLabel="Your identity"
+            accessibilityLabel="Search"
+            style={styles.headerIconBtn}
             hitSlop={8}
-            onPress={() => setOpenProfile(myProfile)}>
-            <GradientAvatar
-              gradient={myProfile.gradient}
-              seed={myProfile.npub}
-              size={30}
-              ring
-            />
+            onPress={() => { setTab('feed'); setOpenPost(null); setSearchActive(true); }}>
+            <View><Icon name="🔍" size={17}/></View>
           </Pressable>
-        )}
+          {myProfile && (
+            <Pressable
+              accessibilityLabel="Your identity"
+              hitSlop={8}
+              onPress={() => setOpenProfile(myProfile)}>
+              <GradientAvatar
+                gradient={myProfile.gradient}
+                seed={myProfile.npub}
+                size={30}
+              />
+            </Pressable>
+          )}
+        </View>
       </View>
       <SettingsScreen
         visible={settingsOpen}
@@ -714,8 +753,6 @@ export function MainScreen({
             ? () => { setSettingsOpen(false); setKeyBackupOpen(true); }
             : undefined
         }
-        colorMode={colorMode}
-        onSetColorMode={setColorMode}
         pinEnabled={pinEnabled}
         onSetPinEnabled={onSetPinEnabled}
         onVerifyPin={onVerifyPin}
@@ -732,7 +769,6 @@ export function MainScreen({
       <KeyBackupScreen
         visible={keyBackupOpen}
         onClose={() => setKeyBackupOpen(false)}
-        colorMode={colorMode}
         onVerifyPin={onVerifyPin}
         onExportPrivkey={onExportPrivkey}
       />
@@ -784,9 +820,11 @@ export function MainScreen({
         </Pressable>
       </Modal>
 
-      <View style={[styles.banner, isOnline(connection) ? styles.bannerOn : styles.bannerOff]}>
-        <Text style={styles.bannerText}>{describeConnection(connection)}</Text>
-      </View>
+      {!isOnline(connection) && (
+        <View style={[styles.banner, styles.bannerOff]}>
+          <Text style={styles.bannerText}>{describeConnection(connection)}</Text>
+        </View>
+      )}
       <View style={styles.tabs}>
         <TabButton label="Feed" active={tab === 'feed'} onPress={() => { setTab('feed'); setOpenPost(null); }} />
         <TabButton label="Channels" active={tab === 'channels'} onPress={() => { setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); setOpenGroupId(null); }} />
@@ -803,6 +841,18 @@ export function MainScreen({
         draftStore={draftStore}
         initialDraft={resumeDraft}
         tagPolicy={tagPolicy}
+        myGradient={myProfile?.gradient}
+        savedPosts={bookmarkedPostIds
+          .map(id => feed.items.find(f => f.id === id))
+          .filter((f): f is FeedItem => !!f)
+          .map(f => ({
+            id: f.id,
+            title: f.title || f.content.replace(/\s+/g, ' ').trim().slice(0, 80) || 'post',
+            snippet: (f.summary || f.content).replace(/\s+/g, ' ').trim().slice(0, 100),
+            name: f.authorName,
+            gradient: f.authorGradient,
+          }))}
+        onRemoveSaved={onToggleBookmark}
       />
 
       {/* ── Voice message recorder (organizer-gated) ── */}
@@ -921,7 +971,7 @@ export function MainScreen({
                   <Pressable
                     key={mode}
                     style={[styles.sortChip, sort === mode && styles.sortChipActive]}
-                    onPress={() => setSort(mode)}>
+                    onPress={() => changeSort(mode)}>
                     <Text style={[styles.sortChipText, sort === mode && styles.sortChipTextActive]}>
                       {mode === 'hot' ? 'Rising' : mode === 'new' ? 'New' : 'Top'}
                     </Text>
@@ -948,20 +998,19 @@ export function MainScreen({
               })}
             </ScrollView>
           )}
+          {/* Sort + composer pinned above the scrolling feed (search mode swaps in its own chrome). */}
+          {!searchActive && feedChrome}
           <FeedList
             ref={feedListRef}
             items={pagedItems}
-            header={!searchActive ? feedChrome : null}
+            header={null}
             footer={loadMoreFooter}
             sendStatus={sendStatus}
             onScroll={feedScroll.onScroll}
             onVote={onVote}
             onVotePoll={onVotePoll}
             onLookupEvent={onGetEvent}
-            onOpenNostrPost={id => {
-              const item = feed.items.find(f => f.id === id);
-              if (item) setOpenPost(item);
-            }}
+            onOpenNostrPost={openEmbedTarget}
             onItemPress={openPostFromFeed}
             onRetry={onRetry}
             onCancel={onCancelSend}
@@ -983,13 +1032,51 @@ export function MainScreen({
         </View>
         {openPost && (
         <View style={[styles.flex, styles.threadOverlay]}>
-          <View style={styles.threadHeader}>
-            <Pressable style={styles.backBtn} onPress={() => { setOpenPost(null); setReplyTarget(null); }}>
-              <Text style={styles.backText}>← Back</Text>
+          <View style={styles.appbar}>
+            <Pressable style={styles.appbarBack} onPress={() => { setOpenPost(null); setReplyTarget(null); }} hitSlop={6}>
+              <Text style={{fontSize: 20, color: colors.accent}}>←</Text>
+              <Text style={styles.appbarBackText}>Back</Text>
             </Pressable>
+            <View style={styles.appbarRight}>
+              <Pressable
+                style={styles.jumpBtn}
+                onPress={() => {
+                  // FIX 2E: deterministic jump via measured offset (scrollToOffset always lands —
+                  // unlike scrollToIndex into not-yet-measured comments, or scrollToEnd with no
+                  // comments). The COMMENTS heading's Y within the header IS the target offset.
+                  if (jumpDir === 'down') {
+                    const headerY = detailHeaderHeightRef.current;
+                    // If the header hasn't measured yet (no onLayout), fall back to scrollToEnd so
+                    // the tap still moves the user toward the comments.
+                    if (headerY > 0) {
+                      threadListRef.current?.scrollToOffset({offset: headerY, animated: true});
+                    } else {
+                      threadListRef.current?.scrollToEnd({animated: true});
+                    }
+                    detailScrollYRef.current = headerY;
+                    setJumpDir('up');
+                  } else {
+                    threadListRef.current?.scrollToOffset({offset: 0, animated: true});
+                    detailScrollYRef.current = 0;
+                    setJumpDir('down');
+                  }
+                }}>
+                <Text style={styles.jumpLabel}>{jumpDir === 'down' ? 'Comments' : 'Post'}</Text>
+                <Text style={styles.jumpArrow}>{jumpDir === 'down' ? '↓' : '↑'}</Text>
+              </Pressable>
+              <Pressable style={styles.appbarMore} onPress={() => setDetailMenuOpen(true)} hitSlop={6}>
+                <Text style={styles.appbarMoreText}>⋯</Text>
+              </Pressable>
+            </View>
           </View>
           <ThreadView
             nodes={threadNodes}
+            listRef={threadListRef}
+            opPubkey={openPost.authorPubkey}
+            getScore={onGetEventScore}
+            onLike={ev => onVote(ev.id, ev.pubkey, 'up')}
+            onLookupEvent={onGetEvent}
+            onOpenNostrPost={openEmbedTarget}
             onReply={node => setReplyTarget(node)}
             getAuthorName={ev => onGetProfile?.(ev.pubkey)?.name ?? null}
             getAuthorGradient={ev => onGetProfile?.(ev.pubkey)?.gradient}
@@ -1007,94 +1094,199 @@ export function MainScreen({
                 {text: 'Hide user', style: 'destructive', onPress: () => onModeratePost?.(ev.id, ev.pubkey, 'hideUser')},
               ]);
             }}
-            listHeader={
-              <View>
-                {/* Post body — prominent */}
-                <View style={styles.postBody}>
-                  {/* Author — gradient identity + display name above shortened npub. Tap to open profile. */}
+            onSaveComment={ev => onToggleBookmark?.(ev.id)}
+            getCommentSaved={id => bookmarkedPostIds.includes(id)}
+            onMuteAuthor={() => { /* parity with the post menu; personal mute not yet wired */ }}
+            onReportComment={ev => onReportPost?.(ev.id, ev.pubkey)}
+            listHeader={(() => {
+              const isTweetPost = !openPost.title && !openPost.voice && !openPost.poll && openPost.content.length <= 140;
+              const detailName = onGetProfile?.(openPost.authorPubkey)?.name?.trim();
+              const detailGrad = onGetProfile?.(openPost.authorPubkey)?.gradient;
+              const detailNpub = `${openPost.author.slice(0, 12)}…${openPost.author.slice(-4)}`;
+              const detailWhen = relativeTime(openPost.createdAt);
+              const lblMeta = openPost.label ? LABEL_META[openPost.label] : null;
+              const isAuthor = currentUserPubkey === openPost.authorPubkey;
+              const noteText = pinnedHistory?.latest?.content?.trim();
+              const openEmbed = openEmbedTarget;
+              // FIX 2D/5A: shared ✦ vote pill + 💬 reply counter for both detail layouts.
+              const detailVoted = openPost.myVote === 'up';
+              const detailScoreText = openPost.score > 0 ? `+${openPost.score}` : `${openPost.score}`;
+              const detailCounters = (
+                <View style={styles.detailCounters}>
                   <Pressable
-                    style={styles.postAuthorRow}
-                    onPress={() => {
-                      if (onGetProfile) setOpenProfile(onGetProfile(openPost.authorPubkey));
-                    }}
-                    hitSlop={6}>
-                    <GradientAvatar
-                      gradient={onGetProfile?.(openPost.authorPubkey)?.gradient}
-                      seed={openPost.author}
-                      size={44}
-                    />
-                    <View style={styles.postAuthorText}>
-                      {onGetProfile?.(openPost.authorPubkey)?.name?.trim() ? (
-                        <>
-                          <Text style={styles.postAuthorName} numberOfLines={1}>
-                            {onGetProfile(openPost.authorPubkey).name!.trim()}
-                          </Text>
-                          <Text style={styles.postAuthorNpub} numberOfLines={1}>
-                            {`${openPost.author.slice(0, 12)}…${openPost.author.slice(-4)}`}
-                          </Text>
-                        </>
-                      ) : (
-                        <Text style={styles.postAuthorNpubOnly} numberOfLines={1}>
-                          {`${openPost.author.slice(0, 12)}…${openPost.author.slice(-4)}`}
-                        </Text>
-                      )}
-                    </View>
+                    style={[styles.pvVote, detailVoted && styles.pvVoteOn]}
+                    onPress={() => onVote(openPost.id, openPost.authorPubkey, 'up')}
+                    hitSlop={6}
+                    accessibilityLabel="upvote">
+                    <Text style={[styles.pvVoteGlyph, detailVoted && styles.pvVoteOnText]}>✦</Text>
+                    <Text style={[styles.pvVoteText, detailVoted && styles.pvVoteOnText]}>{detailScoreText}</Text>
                   </Pressable>
-                  {openPost.title ? (
-                    <Text style={styles.postBodyTitle}>{openPost.title}</Text>
-                  ) : null}
-                  <BodyWithLinks
-                    content={openPost.content}
-                    onLookupEvent={onGetEvent}
-                    onOpenNostrPost={id => {
-                      const item = feed.items.find(f => f.id === id);
-                      if (item) setOpenPost(item);
-                    }}
-                  />
-                  {/* Vote + date */}
-                  <View style={styles.postDetailFooter}>
-                    <Pressable
-                      style={styles.postVoteBtn}
-                      hitSlop={8}
-                      onPress={() => onVote(openPost.id, openPost.authorPubkey, 'up')}>
-                      <Text style={styles.postVoteArrow}>▲</Text>
-                      <Text style={styles.postVoteText}>
-                        {openPost.score > 0 ? `+${openPost.score}` : openPost.score}
-                      </Text>
-                    </Pressable>
-                    <Text style={styles.postBodyMeta}>
-                      {new Date(openPost.createdAt * 1000).toLocaleDateString(undefined, {year: 'numeric', month: 'short', day: 'numeric'})}
-                    </Text>
+                  <View style={{flexDirection: 'row', alignItems: 'center', gap: 5}}>
+                    <Icon name="💬" size={13.5}/>
+                    <Text style={styles.detailReplies}>{`${openPost.commentCount ?? 0}`}</Text>
                   </View>
                 </View>
-                {/* Pinned note — shown to everyone */}
-                {pinnedHistory?.latest && (
-                  <View style={styles.pinnedBanner}>
-                    <Text style={styles.pinnedBannerLabel}>📌 Author's note</Text>
-                    <Text style={styles.pinnedBannerText}>{pinnedHistory.latest.content}</Text>
-                    {pinnedHistory.history.length > 0 && (
-                      <Pressable onPress={() => setPinnedHistoryExpanded(e => !e)}>
-                        <Text style={styles.pinnedHistoryToggle}>
-                          {pinnedHistoryExpanded ? 'Hide edit history ▲' : `View edit history (${pinnedHistory.history.length}) ▼`}
-                        </Text>
-                      </Pressable>
-                    )}
-                    {pinnedHistoryExpanded && pinnedHistory.history.map(ev => (
-                      <View key={ev.id} style={styles.pinnedHistoryItem}>
-                        <Text style={styles.pinnedHistoryTs}>{new Date(ev.created_at * 1000).toLocaleString()}</Text>
-                        <Text style={styles.pinnedHistoryText}>{ev.content}</Text>
+              );
+              return (
+              <View>
+                {/* ── Post rendered in its NATIVE format ── */}
+                <View style={styles.pvPost}>
+                  {isTweetPost ? (
+                    <>
+                      <RichText
+                        style={styles.dtText}
+                        content={openPost.content}
+                        onLookupEvent={onGetEvent}
+                        onOpenNostrPost={openEmbed}
+                      />
+                      {/* FIX 5A: ONE horizontal row — avatar · name · npub · date · ✦ · 💬 */}
+                      <View style={styles.dtMeta}>
+                        <Pressable onPress={() => onGetProfile && setOpenProfile(onGetProfile(openPost.authorPubkey))} hitSlop={6}>
+                          <GradientAvatar gradient={detailGrad} seed={openPost.author} size={22} />
+                        </Pressable>
+                        {detailName ? <Text style={styles.dtName} numberOfLines={1}>{detailName}</Text> : null}
+                        <Text style={styles.dtSub} numberOfLines={1}>{`${detailNpub} · ${detailWhen}`}</Text>
+                        <View style={styles.spacer} />
+                        {detailCounters}
+                        {lblMeta && (
+                          <View style={[styles.dLabel, {backgroundColor: lblMeta.bg}]}>
+                            <Text style={[styles.dLabelText, {color: lblMeta.color}]}>{lblMeta.text}</Text>
+                          </View>
+                        )}
                       </View>
-                    ))}
+                    </>
+                  ) : (
+                    <>
+                      {openPost.title ? <Text style={styles.pvTitle}>{openPost.title}</Text> : null}
+                      <Pressable
+                        style={styles.byline}
+                        onPress={() => onGetProfile && setOpenProfile(onGetProfile(openPost.authorPubkey))}
+                        hitSlop={6}>
+                        <GradientAvatar gradient={detailGrad} seed={openPost.author} size={38} />
+                        <View style={styles.bylineId}>
+                          <Text style={styles.bylineName} numberOfLines={1}>{detailName || detailNpub}</Text>
+                          <Text style={styles.bylineSub} numberOfLines={1}>{detailName ? `${detailNpub} · ${detailWhen}` : detailWhen}</Text>
+                        </View>
+                        {/* FIX 2D: keep ✦ vote + 💬 reply counters visible in the detail byline */}
+                        {detailCounters}
+                        {lblMeta && (
+                          <View style={[styles.dLabel, {backgroundColor: lblMeta.bg}]}>
+                            <Text style={[styles.dLabelText, {color: lblMeta.color}]}>{lblMeta.text}</Text>
+                          </View>
+                        )}
+                      </Pressable>
+                      <RichText
+                        style={styles.articleBody}
+                        content={openPost.content}
+                        paragraphSpacing={15}
+                        onLookupEvent={onGetEvent}
+                        onOpenNostrPost={openEmbed}
+                      />
+                      {openPost.tags.length > 0 && (
+                        <View style={styles.pvTags}>
+                          {openPost.tags.map(t => (
+                            <Text key={t} style={styles.pvTag}>{t}</Text>
+                          ))}
+                        </View>
+                      )}
+                    </>
+                  )}
+                </View>
+
+                {/* ── Author's note (the only editable space) ── */}
+                {(noteText || (isAuthor && onSetPinnedComment)) && (
+                  <View style={styles.noteWrap}>
+                    {noteEditing ? (
+                      <View style={[styles.note, styles.noteEditing]}>
+                        <View style={styles.noteTop}>
+                          <View style={styles.noteLabelRow}>
+                            <Icon name="📌" size={12}/>
+                            <Text style={styles.noteLabel}>EDITING AUTHOR'S NOTE</Text>
+                          </View>
+                        </View>
+                        <TextInput
+                          style={styles.noteInput}
+                          value={noteDraft}
+                          onChangeText={setNoteDraft}
+                          maxLength={280}
+                          multiline
+                          autoFocus
+                          placeholder=""
+                          placeholderTextColor={colors.textMuted}
+                        />
+                        <View style={styles.noteActions}>
+                          <Text style={styles.noteCount}>{noteDraft.length} / 280</Text>
+                          <View style={styles.noteBtnRow}>
+                            <Pressable style={[styles.noteBtn, styles.noteBtnGhost]} onPress={() => setNoteEditing(false)}>
+                              <Text style={styles.noteBtnGhostText}>Cancel</Text>
+                            </Pressable>
+                            <Pressable
+                              style={[styles.noteBtn, styles.noteBtnPrimary]}
+                              onPress={() => {
+                                onSetPinnedComment?.(openPost.id, openPost.authorPubkey, openPost.kind, noteDraft.trim());
+                                setNoteEditing(false);
+                              }}>
+                              <Text style={styles.noteBtnPrimaryText}>Save note</Text>
+                            </Pressable>
+                          </View>
+                        </View>
+                      </View>
+                    ) : (
+                      <View style={styles.note}>
+                        <View style={styles.noteTop}>
+                          <View style={styles.noteLabelRow}>
+                            <Icon name="📌" size={12}/>
+                            <Text style={styles.noteLabel}>AUTHOR'S NOTE</Text>
+                          </View>
+                          {isAuthor && onSetPinnedComment && (
+                            <Pressable style={styles.noteEdit} onPress={() => { setNoteDraft(noteText ?? ''); setNoteEditing(true); }}>
+                              <Icon name="✏️" size={13}/>
+                              <Text style={styles.noteEditText}>{noteText ? 'Edit' : 'Add note'}</Text>
+                            </Pressable>
+                          )}
+                        </View>
+                        {noteText ? (
+                          <Text style={styles.noteBody}>{noteText}</Text>
+                        ) : (
+                          <Text style={styles.noteEmpty}>No note yet — add context, a correction, or an update for readers.</Text>
+                        )}
+                        {isAuthor && (
+                          <View style={styles.noteFoot}>
+                            <Text style={styles.noteFootStrong}>You</Text>
+                            <View style={{width: 3, height: 3, borderRadius: 1.5, backgroundColor: colors.textMuted}} />
+                            <Text style={styles.noteFootText}>only you can edit this note</Text>
+                          </View>
+                        )}
+                        {pinnedHistory && pinnedHistory.history.length > 0 && (
+                          <Pressable onPress={() => setPinnedHistoryExpanded(e => !e)}>
+                            <Text style={styles.pinnedHistoryToggle}>
+                              {pinnedHistoryExpanded ? 'Hide edit history ▲' : `View edit history (${pinnedHistory.history.length}) ▼`}
+                            </Text>
+                          </Pressable>
+                        )}
+                        {pinnedHistoryExpanded && pinnedHistory?.history.map(ev => (
+                          <View key={ev.id} style={styles.pinnedHistoryItem}>
+                            <Text style={styles.pinnedHistoryTs}>{new Date(ev.created_at * 1000).toLocaleString()}</Text>
+                            <Text style={styles.pinnedHistoryText}>{ev.content}</Text>
+                          </View>
+                        ))}
+                      </View>
+                    )}
                   </View>
                 )}
-                {/* Comments section label */}
-                <View style={styles.commentsDivider}>
-                  <Text style={styles.commentsDividerText}>COMMENTS</Text>
-                  <Text style={styles.commentsDividerCount}>· {countComments(threadNodes)}</Text>
-                  <View style={styles.commentsDividerRule} />
+
+                {/* ── Comments head ── */}
+                {/* FIX 2E: its Y within the header == the scroll offset that brings comments to the top. */}
+                <View
+                  style={styles.commentsHead}
+                  onLayout={e => { detailHeaderHeightRef.current = e.nativeEvent.layout.y; }}>
+                  <Text style={styles.commentsEyebrow}>COMMENTS</Text>
+                  <Text style={styles.commentsNum}>{countComments(threadNodes)}</Text>
+                  <View style={styles.commentsRule} />
                 </View>
               </View>
-            }
+              );
+            })()}
           />
           {onComment && (
             <CommentComposer
@@ -1109,16 +1301,54 @@ export function MainScreen({
               }}
             />
           )}
-          {currentUserPubkey === openPost.authorPubkey && onSetPinnedComment && (
-            <View style={styles.pinnedComposer}>
-              <Text style={styles.pinnedLabel}>📌 Pinned note</Text>
-              <CommentComposer
-                placeholder="Add a pinned note for this post…"
-                submitLabel="Pin note"
-                onSubmit={text => onSetPinnedComment(openPost.id, openPost.authorPubkey, openPost.kind, text)}
-              />
-            </View>
-          )}
+          {/* ── Post detail ⋯ action sheet ── */}
+          <Modal visible={detailMenuOpen} transparent animationType="fade" onRequestClose={() => setDetailMenuOpen(false)}>
+            <Pressable style={styles.aSheetBack} onPress={() => setDetailMenuOpen(false)}>
+              <Pressable style={styles.aSheet} onPress={() => {}}>
+                <View style={styles.aSheetCard}>
+                  <Pressable
+                    style={styles.aSheetItem}
+                    onPress={() => {
+                      const uri = openPost.identifier.startsWith('nostr:') ? openPost.identifier : `nostr:${openPost.identifier}`;
+                      Clipboard.setString(uri);
+                      setDetailCopied(true);
+                      setDetailMenuOpen(false);
+                      setTimeout(() => setDetailCopied(false), 2000);
+                    }}>
+                    <View style={styles.aSheetIcon}>
+                      <Icon name="🔗" size={16}/>
+                    </View>
+                    <Text style={styles.aSheetText}>{detailCopied ? 'Copied ✓' : 'Copy link'}</Text>
+                  </Pressable>
+                  {onToggleBookmark && (
+                    <Pressable style={styles.aSheetItem} onPress={() => { setDetailMenuOpen(false); onToggleBookmark(openPost.id); }}>
+                      <View style={styles.aSheetIcon}>
+                        <Icon name={bookmarkedPostIds.includes(openPost.id) ? '✅' : '🔖'} size={16}/>
+                      </View>
+                      <Text style={styles.aSheetText}>{bookmarkedPostIds.includes(openPost.id) ? 'Saved · tap to remove' : 'Save'}</Text>
+                    </Pressable>
+                  )}
+                  <Pressable style={styles.aSheetItem} onPress={() => { setDetailMenuOpen(false); /* TODO wire mute */ }}>
+                    <View style={styles.aSheetIcon}>
+                      <Icon name="🔕" size={16}/>
+                    </View>
+                    <Text style={styles.aSheetText}>Mute this author</Text>
+                  </Pressable>
+                  {onReportPost && (
+                    <Pressable style={[styles.aSheetItem, styles.aSheetItemLast]} onPress={() => { setDetailMenuOpen(false); onReportPost(openPost.id, openPost.authorPubkey); }}>
+                      <View style={styles.aSheetIcon}>
+                        <Icon name="🚩" size={16}/>
+                      </View>
+                      <Text style={[styles.aSheetText, styles.aSheetDanger]}>Report</Text>
+                    </Pressable>
+                  )}
+                </View>
+                <Pressable style={styles.aSheetCancel} onPress={() => setDetailMenuOpen(false)}>
+                  <Text style={styles.aSheetCancelText}>Cancel</Text>
+                </Pressable>
+              </Pressable>
+            </Pressable>
+          </Modal>
         </View>
         )}
       </>
@@ -1132,7 +1362,7 @@ export function MainScreen({
             <Text style={styles.channelHeading}>Channels</Text>
             <View style={styles.channelHeaderActions}>
               <Pressable style={styles.channelNewDmBtn} onPress={() => setTab('feed')}>
-                <Text style={styles.channelNewDmIcon}>✏️</Text>
+                <View><Icon name="✏️" size={14}/></View>
               </Pressable>
               <Pressable style={styles.newChannelBtn} onPress={() => setShowCreateChannel(true)}>
                 <Text style={styles.newChannelText}>+ New</Text>
@@ -1215,7 +1445,9 @@ export function MainScreen({
       {tab === 'channels' && showCreateChannel && (
         <View style={styles.flex}>
           <Pressable style={styles.backBtn} onPress={() => setShowCreateChannel(false)}>
-            <Text style={styles.backText}>← Cancel</Text>
+            <View style={styles.backRow}>
+              <Text style={styles.backText}>← Cancel</Text>
+            </View>
           </Pressable>
           <CreateChannel
             managedAvailable={relaySupportsNip29 && !!onCreateGroup}
@@ -1233,7 +1465,9 @@ export function MainScreen({
       {tab === 'channels' && openChannelId && openChannel && !channelDetailOpen && (
         <View style={styles.flex}>
           <Pressable style={styles.backBtn} onPress={() => setOpenChannelId(null)}>
-            <Text style={styles.backText}>← Channels</Text>
+            <View style={styles.backRow}>
+              <Text style={styles.backText}>← Channels</Text>
+            </View>
           </Pressable>
           <ChannelView
             channel={openChannel}
@@ -1264,7 +1498,9 @@ export function MainScreen({
       {tab === 'channels' && openChannelId && openChannel && channelDetailOpen && (
         <View style={styles.flex}>
           <Pressable style={styles.backBtn} onPress={() => setChannelDetailOpen(false)}>
-            <Text style={styles.backText}>← {openChannel.name}</Text>
+            <View style={styles.backRow}>
+              <Text style={styles.backText}>← {openChannel.name}</Text>
+            </View>
           </Pressable>
           <ChannelDetail
             channel={openChannel}
@@ -1294,69 +1530,6 @@ export function MainScreen({
   );
 }
 
-// ── Link bubble helpers ────────────────────────────────────────────────────
-
-const CONTENT_RE = /nostr:(?:nevent1|note1)[a-z0-9]+|https?:\/\/[^\s]+/g;
-
-type ContentPart =
-  | {type: 'text'; value: string}
-  | {type: 'link'; url: string}
-  | {type: 'nostr'; uri: string};
-
-function splitContent(text: string): ContentPart[] {
-  const parts: ContentPart[] = [];
-  let last = 0;
-  for (const match of text.matchAll(CONTENT_RE)) {
-    if (match.index! > last) {
-      parts.push({type: 'text', value: text.slice(last, match.index)});
-    }
-    const m = match[0];
-    if (m.startsWith('nostr:')) {
-      parts.push({type: 'nostr', uri: m});
-    } else {
-      parts.push({type: 'link', url: m});
-    }
-    last = match.index! + m.length;
-  }
-  if (last < text.length) {
-    parts.push({type: 'text', value: text.slice(last)});
-  }
-  return parts;
-}
-
-function BodyWithLinks({
-  content,
-  onLookupEvent,
-  onOpenNostrPost,
-}: {
-  content: string;
-  onLookupEvent?: (id: string) => NostrEventSummary | null;
-  onOpenNostrPost?: (id: string) => void;
-}): React.JSX.Element {
-  // RichText renders text + http links inline (with its own Copy/Open dialog).
-  // Only nostr: URIs are pulled out into block preview cards below the body.
-  const parts = splitContent(content);
-  const nostrLinks = parts.filter(p => p.type === 'nostr');
-  const textBody = parts
-    .map(p => (p.type === 'nostr' ? '' : p.type === 'link' ? p.url : p.value))
-    .join('');
-
-  return (
-    <View>
-      <RichText style={styles.postBodyContent} content={textBody} />
-      {nostrLinks.map((p, i) =>
-        p.type === 'nostr' ? (
-          <NostrLinkPreview
-            key={i}
-            uri={p.uri}
-            onLookup={id => onLookupEvent ? onLookupEvent(id) : null}
-            onOpen={onOpenNostrPost}
-          />
-        ) : null
-      )}
-    </View>
-  );
-}
 
 // ── ChannelList ────────────────────────────────────────────────────────────────
 // Unified list of DMs (circles), NIP-29 groups (hexagons), public channels
@@ -1513,7 +1686,7 @@ function ChannelList({
   ];
 
   if (runItems.length > 0) {
-    items.push({_kind: 'header', label: '📌 CHANNELS YOU RUN'});
+    items.push({_kind: 'header', label: 'CHANNELS YOU RUN'});
     items.push(...runItems);
   }
   if (recentItems.length > 0) {
@@ -1630,36 +1803,66 @@ const styles = StyleSheet.create({
   // Thread view overlays the (still-laid-out) feed so the feed keeps its native scroll position.
   threadOverlay: {position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: colors.bg, zIndex: 10},
   loadMoreBtn: {alignItems: 'center', paddingVertical: space.lg, paddingHorizontal: space.md},
-  loadMoreText: {color: colors.accent, fontSize: typeScale.body, fontWeight: weight.semibold},
-  header: {paddingHorizontal: space.md, paddingVertical: space.sm, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
+  loadMoreText: {color: colors.accent, fontSize: typeScale.body, fontWeight: '600'},
+  header: {paddingTop: 2, paddingHorizontal: 16, paddingBottom: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
   headerCenter: {flexDirection: 'row', alignItems: 'center', gap: 5},
   syncDot: {width: 7, height: 7, borderRadius: 4},
   syncDotOn: {backgroundColor: colors.success},
   syncDotOff: {backgroundColor: colors.danger},
   syncDotWaiting: {backgroundColor: colors.warning},
-  syncLabel: {fontSize: 11.5, color: colors.textMuted},
+  syncLabel: {fontSize: 11.5, color: colors.textMuted, fontWeight: '400'},
   stiqTitle: {
+    // Platform serif (fonts.serif) needs an explicit weight — it carries no bundled bold.
     fontFamily: fontSerif,
-    fontSize: 23,
-    fontWeight: weight.bold,
+    fontWeight: '700',
+    fontSize: 25,
     color: colors.textPrimary,
-    letterSpacing: 0.4,
+    letterSpacing: -0.25,
+    lineHeight: 25,
   },
   stiqDot: {color: colors.accent},
   flex: {flex: 1},
   banner: {paddingVertical: 4, alignItems: 'center'},
   bannerOn: {backgroundColor: colors.successBg},
   bannerOff: {backgroundColor: colors.dangerBg},
-  bannerText: {fontSize: typeScale.micro + 1, color: '#cfcfcf'},
+  bannerText: {fontSize: typeScale.micro + 1, color: '#cfcfcf', fontWeight: '400'},
   tabs: {flexDirection: 'row', borderBottomColor: colors.border, borderBottomWidth: 1},
   tab: {flex: 1, paddingVertical: 11, paddingHorizontal: 8, alignItems: 'center', borderBottomWidth: 2, borderBottomColor: 'transparent', marginBottom: -1},
   tabActive: {borderBottomColor: colors.accent},
-  tabText: {color: colors.textSecondary, fontSize: 14},
-  tabTextActive: {color: colors.textPrimary, fontWeight: weight.semibold},
+  tabText: {color: colors.textSecondary, fontSize: 14, fontWeight: '400', lineHeight: 14},
+  tabTextActive: {color: colors.textPrimary, fontWeight: '600'},
   dmOverlay: {position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: colors.bg, zIndex: 15},
 
   // Animated chrome wrapper
   chromeWrapper: {overflow: 'hidden'},
+
+  // Header actions (search + avatar) — design .topbar .actions
+  headerActions: {flexDirection: 'row', alignItems: 'center', gap: 6},
+  headerIconBtn: {width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center'},
+  headerIcon: {fontSize: 17},
+
+  // Pinned sort bar (design .sortbar / .schip)
+  sortbar: {flexGrow: 0, flexShrink: 0, borderBottomWidth: 1, borderBottomColor: colors.border},
+  sortbarContent: {flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 14, paddingVertical: 12},
+  schip: {paddingVertical: 6, paddingHorizontal: 13, borderRadius: 999, backgroundColor: colors.surface, borderWidth: 1, borderColor: 'transparent'},
+  schipActive: {backgroundColor: colors.accent},
+  schipText: {fontSize: 13, fontWeight: '600', color: colors.textSecondary},
+  schipTextActive: {color: colors.onAccent},
+  sdiv: {width: 1, height: 18, backgroundColor: colors.border, marginHorizontal: 1},
+
+  // Pinned inline composer (design .composer)
+  composer: {
+    flexDirection: 'row', alignItems: 'center', gap: 10,
+    paddingHorizontal: 14, paddingTop: 9, paddingBottom: 10,
+    borderBottomWidth: 1, borderBottomColor: colors.border,
+  },
+  cfield: {
+    flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8,
+    backgroundColor: colors.surfaceAlt, borderWidth: 1, borderColor: colors.border,
+    borderRadius: 10, paddingHorizontal: 13, paddingVertical: 9,
+  },
+  ctext: {flex: 1, fontSize: 14.5, color: colors.textMuted, fontWeight: '400'},
+  cgo: {fontSize: 15, color: colors.textMuted},
 
   // Composer row (new design: avatar + placeholder + action icons)
   composerRow: {
@@ -1675,15 +1878,16 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 11,
   },
-  composerPlaceholder: {flex: 1, fontSize: 15, color: colors.textMuted},
+  composerPlaceholder: {flex: 1, fontSize: 15, color: colors.textMuted, fontWeight: '400'},
   composerAction: {paddingHorizontal: 4},
-  composerActionText: {fontSize: typeScale.label, color: colors.textSecondary},
+  composerActionText: {fontSize: typeScale.label, color: colors.textSecondary, fontWeight: '400'},
   publishError: {
     marginHorizontal: 14,
     marginBottom: 6,
     fontSize: 12.5,
     color: colors.danger,
     lineHeight: 17,
+    fontWeight: '400',
   },
 
   // Feed action bar (kept for reference, replaced by composerRow above)
@@ -1703,7 +1907,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  writeBtnText: {color: colors.onAccent, fontSize: typeScale.label, fontWeight: weight.semibold},
+  writeBtnText: {color: colors.onAccent, fontSize: typeScale.label, fontWeight: '600'},
   searchBtn: {
     backgroundColor: colors.surface,
     borderRadius: radius.md,
@@ -1712,7 +1916,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.borderLight,
   },
-  searchBtnText: {fontSize: typeScale.label},
+  searchBtnText: {fontSize: typeScale.label, fontWeight: '400'},
   draftsBtn: {
     backgroundColor: colors.surface,
     borderRadius: radius.md,
@@ -1721,7 +1925,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.borderLight,
   },
-  draftsBtnText: {fontSize: typeScale.caption, color: colors.textSecondary, fontWeight: weight.semibold},
+  draftsBtnText: {fontSize: typeScale.caption, color: colors.textSecondary, fontWeight: '600'},
   searchBar: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1741,14 +1945,16 @@ const styles = StyleSheet.create({
     fontSize: typeScale.body,
     borderWidth: 1,
     borderColor: colors.borderLight,
+    fontWeight: '400',
   },
   searchCancel: {paddingHorizontal: space.sm},
-  searchCancelText: {color: colors.accent, fontSize: typeScale.body},
+  searchCancelText: {color: colors.accent, fontSize: typeScale.body, fontWeight: '400'},
 
   // Thread / post page
   threadHeader: {borderBottomColor: colors.border, borderBottomWidth: 1},
   backBtn: {paddingHorizontal: space.md, paddingTop: 10, paddingBottom: 8},
-  backText: {color: colors.accent, fontSize: 14},
+  backRow: {flexDirection: 'row', alignItems: 'center', gap: 4},
+  backText: {color: colors.accent, fontSize: 14, fontWeight: '400'},
   postBody: {
     padding: space.lg,
     borderBottomWidth: 1,
@@ -1756,9 +1962,9 @@ const styles = StyleSheet.create({
   },
   postAuthorRow: {flexDirection: 'row', alignItems: 'center', gap: space.md, marginBottom: space.md},
   postAuthorText: {flexShrink: 1, minWidth: 0},
-  postAuthorName: {fontSize: typeScale.body, fontWeight: weight.bold, color: colors.textPrimary},
-  postAuthorNpub: {fontSize: typeScale.micro, color: colors.textMuted, fontFamily: 'monospace', marginTop: 1},
-  postAuthorNpubOnly: {fontSize: typeScale.caption, color: colors.textSecondary, fontFamily: 'monospace'},
+  postAuthorName: {fontSize: typeScale.body, fontWeight: '700', color: colors.textPrimary},
+  postAuthorNpub: {fontSize: typeScale.micro, color: colors.textMuted, fontFamily: fonts.mono, marginTop: 1},
+  postAuthorNpubOnly: {fontSize: typeScale.caption, color: colors.textSecondary, fontFamily: fonts.mono},
   postDetailFooter: {flexDirection: 'row', alignItems: 'center', gap: space.md, marginTop: space.xs},
   postVoteBtn: {
     flexDirection: 'row',
@@ -1769,11 +1975,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: space.md,
     paddingVertical: 6,
   },
-  postVoteArrow: {fontSize: typeScale.caption, color: colors.accent},
-  postVoteText: {fontSize: typeScale.label, color: colors.accent, fontWeight: weight.bold},
+  postVoteArrow: {fontSize: typeScale.caption, color: colors.accent, fontWeight: '400'},
+  postVoteText: {fontSize: typeScale.label, color: colors.accent, fontWeight: '700'},
   postBodyTitle: {
     fontSize: typeScale.heading,
-    fontWeight: weight.bold,
+    fontWeight: '700',
     color: colors.textPrimary,
     marginBottom: space.md,
     lineHeight: 30,
@@ -1783,10 +1989,12 @@ const styles = StyleSheet.create({
     color: colors.textPrimary,
     lineHeight: 26,
     marginBottom: space.md,
+    fontWeight: '400',
   },
   postBodyMeta: {
     fontSize: typeScale.caption,
     color: colors.textMuted,
+    fontWeight: '400',
   },
   commentsDivider: {
     flexDirection: 'row',
@@ -1799,13 +2007,13 @@ const styles = StyleSheet.create({
   commentsDividerText: {
     fontSize: typeScale.caption,
     color: colors.textSecondary,
-    fontWeight: weight.bold,
+    fontWeight: '700',
     letterSpacing: 0.8,
   },
   commentsDividerCount: {
     fontSize: typeScale.caption,
     color: colors.textMuted,
-    fontWeight: weight.semibold,
+    fontWeight: '600',
   },
   commentsDividerRule: {
     flex: 1,
@@ -1813,6 +2021,108 @@ const styles = StyleSheet.create({
     backgroundColor: colors.border,
     marginLeft: space.xs,
   },
+
+  spacer: {flex: 1},
+
+  // ── Post detail appbar (Back · Comments/Post jump · ⋯) ──
+  appbar: {
+    height: 52, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+    paddingHorizontal: 14, borderBottomWidth: 1, borderBottomColor: colors.border,
+  },
+  appbarBack: {flexDirection: 'row', alignItems: 'center', gap: 6},
+  appbarBackText: {color: colors.accent, fontSize: 17, fontWeight: '500'},
+  appbarRight: {flexDirection: 'row', alignItems: 'center', gap: 8},
+  jumpBtn: {
+    flexDirection: 'row', alignItems: 'center', gap: 6,
+    backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.borderLight,
+    borderRadius: 999, paddingHorizontal: 12, paddingVertical: 6,
+  },
+  jumpLabel: {fontSize: 12.5, fontWeight: '600', color: colors.textPrimary},
+  jumpArrow: {fontSize: 13, color: colors.textMuted},
+  appbarMore: {paddingHorizontal: 8, paddingVertical: 4},
+  appbarMoreText: {fontSize: 22, lineHeight: 22, color: colors.textSecondary, fontWeight: '400'},
+
+  // ── PV post (native render) ──
+  pvPost: {paddingHorizontal: 20, paddingTop: 20, paddingBottom: 22, borderBottomWidth: 1, borderBottomColor: colors.border},
+  pvTitle: {fontSize: 27, fontWeight: '700', lineHeight: 31.86, letterSpacing: -0.27, color: colors.textPrimary, marginBottom: 16},
+  byline: {flexDirection: 'row', alignItems: 'center', gap: 11, marginBottom: 20},
+  bylineId: {flex: 1, minWidth: 0},
+  bylineName: {fontSize: 15, fontWeight: '600', color: colors.textPrimary},
+  bylineSub: {fontSize: 12, color: colors.textMuted, fontFamily: fonts.mono, marginTop: 2},
+  articleBody: {fontSize: 17, lineHeight: 29.24, letterSpacing: -0.05, color: colors.textPrimary, fontWeight: '400'},
+  pvTags: {flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 18},
+  pvTag: {
+    fontSize: 11.5, color: colors.textSecondary, fontFamily: fonts.mono,
+    backgroundColor: colors.surfaceAlt, borderWidth: 1, borderColor: colors.border,
+    borderRadius: 999, paddingHorizontal: 10, paddingVertical: 3,
+  },
+  // tweet detail
+  dtText: {fontSize: 22, lineHeight: 31.24, letterSpacing: -0.3, color: colors.textPrimary, fontWeight: '400'},
+  dtMeta: {flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 20},
+  dtName: {fontSize: 12, fontWeight: '600', color: colors.textSecondary, flexShrink: 0},
+  dtSub: {fontSize: 11, color: colors.textMuted, fontFamily: fonts.mono, flexShrink: 1},
+  dLabel: {borderRadius: 6, paddingHorizontal: 9, paddingVertical: 3, flexShrink: 0},
+  dLabelText: {fontSize: 10, fontWeight: '700', letterSpacing: 0.7},
+  pvVoteRow: {flexDirection: 'row', alignItems: 'center', marginTop: 20},
+  pvVote: {
+    flexDirection: 'row', alignItems: 'center', gap: 6,
+    backgroundColor: colors.surfaceAlt, borderWidth: 1, borderColor: colors.border,
+    borderRadius: 999, paddingHorizontal: 13, paddingVertical: 7,
+  },
+  pvVoteOn: {backgroundColor: colors.accentSoft, borderColor: 'transparent'},
+  pvVoteGlyph: {fontSize: 14, color: colors.textSecondary, fontWeight: '600'},
+  pvVoteText: {fontSize: 14, color: colors.textSecondary, fontWeight: '600', fontVariant: ['tabular-nums']},
+  pvVoteOnText: {color: colors.accent},
+  // ── Detail ✦/💬 counter group (byline / tweet meta) ──
+  detailCounters: {flexDirection: 'row', alignItems: 'center', gap: 10, flexShrink: 0},
+  detailReplies: {fontSize: 13.5, fontWeight: '600', color: colors.textPrimary},
+
+  // ── Author's note ──
+  noteWrap: {padding: 20},
+  note: {
+    backgroundColor: colors.surfaceAlt, borderWidth: 1, borderColor: colors.border,
+    borderLeftWidth: 3, borderLeftColor: colors.accent, borderRadius: 10,
+    paddingHorizontal: 17, paddingTop: 15, paddingBottom: 16,
+  },
+  noteEditing: {backgroundColor: colors.surface, borderColor: colors.accentSoft},
+  noteTop: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 9},
+  noteLabelRow: {flexDirection: 'row', alignItems: 'center', gap: 7},
+  noteLabel: {fontSize: 11, fontWeight: '700', letterSpacing: 0.99, color: colors.accent},
+  noteEdit: {flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 10, paddingVertical: 4, borderRadius: 999},
+  noteEditText: {fontSize: 13, fontWeight: '600', color: colors.accent},
+  noteBody: {fontSize: 17, lineHeight: 25.5, color: colors.textPrimary, fontWeight: '400'},
+  noteEmpty: {fontSize: 17, lineHeight: 25.5, color: colors.textMuted, fontStyle: 'italic', fontWeight: '400'},
+  noteFoot: {flexDirection: 'row', alignItems: 'center', gap: 7, marginTop: 11},
+  noteFootStrong: {fontSize: 12, color: colors.textSecondary, fontWeight: '400'},
+  noteFootDot: {fontSize: 12, color: colors.textMuted, fontWeight: '400'},
+  noteFootText: {fontSize: 12, color: colors.textMuted, fontWeight: '400'},
+  noteInput: {fontSize: 17, lineHeight: 25.5, color: colors.textPrimary, minHeight: 78, textAlignVertical: 'top', padding: 0, fontWeight: '400'},
+  noteActions: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 12, paddingTop: 12, borderTopWidth: 1, borderTopColor: colors.border},
+  noteCount: {fontSize: 12, color: colors.textMuted, fontVariant: ['tabular-nums'], fontWeight: '400'},
+  noteBtnRow: {flexDirection: 'row', gap: 8},
+  noteBtn: {borderRadius: 999, paddingHorizontal: 15, paddingVertical: 8, borderWidth: 1, borderColor: 'transparent'},
+  noteBtnGhost: {borderColor: colors.borderLight},
+  noteBtnGhostText: {fontSize: 14, fontWeight: '600', color: colors.textSecondary},
+  noteBtnPrimary: {backgroundColor: colors.accent},
+  noteBtnPrimaryText: {fontSize: 14, fontWeight: '600', color: colors.onAccent},
+
+  // ── Comments head ──
+  commentsHead: {flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 20, marginTop: 18, marginBottom: 14},
+  commentsEyebrow: {fontSize: 11, fontWeight: '700', letterSpacing: 0.99, color: colors.textSecondary},
+  commentsNum: {fontSize: 11, fontWeight: '700', color: colors.textMuted},
+  commentsRule: {flex: 1, height: 1, backgroundColor: colors.border},
+
+  // ── Shared bottom action sheet (post detail ⋯) ──
+  aSheetBack: {flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end'},
+  aSheet: {paddingHorizontal: 10, paddingBottom: 12},
+  aSheetCard: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, overflow: 'hidden', marginBottom: 8},
+  aSheetItem: {flexDirection: 'row', alignItems: 'center', gap: 13, paddingVertical: 15, paddingHorizontal: 18, borderBottomWidth: 1, borderBottomColor: colors.border},
+  aSheetItemLast: {borderBottomWidth: 0},
+  aSheetIcon: {fontSize: 16, width: 20, textAlign: 'center', fontWeight: '400'},
+  aSheetText: {fontSize: 16, fontWeight: '500', color: colors.textPrimary},
+  aSheetDanger: {color: '#e5837a'},
+  aSheetCancel: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, paddingVertical: 15, alignItems: 'center'},
+  aSheetCancelText: {fontSize: 16, fontWeight: '600', color: colors.accent},
 
   // Filter row (sort + tags merged)
   filterRow: {flexGrow: 0, flexShrink: 0},
@@ -1826,7 +2136,7 @@ const styles = StyleSheet.create({
     marginRight: 2,
   },
   sortChipActive: {backgroundColor: colors.accentSoft, borderColor: colors.accent},
-  sortChipText: {color: colors.textSecondary, fontSize: 13, fontWeight: weight.semibold},
+  sortChipText: {color: colors.textSecondary, fontSize: 13, fontWeight: '600'},
   sortChipTextActive: {color: colors.accent},
   filterSep: {width: 1, height: 16, backgroundColor: colors.border, marginHorizontal: 2},
   timeChip: {
@@ -1839,7 +2149,7 @@ const styles = StyleSheet.create({
     borderColor: colors.borderLight,
   },
   timeChipActive: {backgroundColor: colors.warning, borderColor: colors.warning},
-  timeChipText: {color: colors.textSecondary, fontSize: 12, fontWeight: weight.semibold},
+  timeChipText: {color: colors.textSecondary, fontSize: 12, fontWeight: '600'},
   timeChipTextActive: {color: '#1a1a00'},
   tagChip: {
     paddingVertical: 5,
@@ -1850,7 +2160,7 @@ const styles = StyleSheet.create({
     marginRight: 2,
   },
   tagChipActive: {backgroundColor: colors.accentSoft, borderColor: colors.accent},
-  tagChipText: {color: colors.textSecondary, fontSize: 13},
+  tagChipText: {color: colors.textSecondary, fontSize: 13, fontWeight: '400'},
   tagChipTextActive: {color: colors.accent},
 
   // Channels — pixel-matched to design spec
@@ -1859,7 +2169,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: space.lg, paddingTop: 13, paddingBottom: 10,
     borderBottomWidth: 1, borderBottomColor: colors.border,
   },
-  channelHeading: {color: colors.textPrimary, fontSize: 20, fontWeight: weight.bold},
+  channelHeading: {color: colors.textPrimary, fontSize: 20, fontWeight: '700'},
   channelHeaderActions: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
   channelNewDmBtn: {
     width: 34, height: 34, borderRadius: 17,
@@ -1873,7 +2183,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.tagBg,
     borderRadius: radius.pill,
   },
-  newChannelText: {color: colors.accent, fontSize: 13, fontWeight: weight.semibold},
+  newChannelText: {color: colors.accent, fontSize: 13, fontWeight: '600'},
   channelSection: {
     paddingHorizontal: space.lg,
     paddingTop: 13,
@@ -1882,7 +2192,7 @@ const styles = StyleSheet.create({
   channelSectionText: {
     fontSize: 11,
     color: colors.textMuted,
-    fontWeight: weight.bold,
+    fontWeight: '700',
     letterSpacing: 0.8,
     textTransform: 'uppercase',
   },
@@ -1896,19 +2206,19 @@ const styles = StyleSheet.create({
     flexDirection: 'row', alignItems: 'center',
     justifyContent: 'space-between', gap: space.sm, marginBottom: 3,
   },
-  channelName: {color: colors.textPrimary, fontSize: 16, fontWeight: weight.semibold, flexShrink: 1},
-  channelTime: {fontSize: 12, color: colors.textMuted, flexShrink: 0},
-  channelAbout: {color: colors.textSecondary, fontSize: 13.5, lineHeight: 19},
+  channelName: {color: colors.textPrimary, fontSize: 16, fontWeight: '600', flexShrink: 1},
+  channelTime: {fontSize: 12, color: colors.textMuted, flexShrink: 0, fontWeight: '400'},
+  channelAbout: {color: colors.textSecondary, fontSize: 13.5, lineHeight: 19, fontWeight: '400'},
   ownerBadge: {
     backgroundColor: colors.accentSoft, borderRadius: radius.pill,
     paddingHorizontal: 7, paddingVertical: 2,
   },
-  ownerBadgeText: {fontSize: 10, color: colors.accent, fontWeight: weight.bold, letterSpacing: 0.4, textTransform: 'uppercase'},
+  ownerBadgeText: {fontSize: 10, color: colors.accent, fontWeight: '700', letterSpacing: 0.4, textTransform: 'uppercase'},
   unreadBadge: {
     backgroundColor: colors.accent, borderRadius: radius.pill,
     paddingHorizontal: 7, paddingVertical: 1, flexShrink: 0,
   },
-  unreadBadgeText: {color: '#fff', fontSize: 10.5, fontWeight: weight.bold, lineHeight: 16},
+  unreadBadgeText: {color: '#fff', fontSize: 10.5, fontWeight: '700', lineHeight: 16},
   // Channel filter bar (bottom of channels tab)
   channelFilterBar: {
     flexDirection: 'row',
@@ -1927,18 +2237,18 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   channelFilterChipActive: {backgroundColor: colors.accent, borderColor: colors.accent},
-  channelFilterText: {fontSize: 11.5, color: colors.textSecondary, fontWeight: weight.semibold},
+  channelFilterText: {fontSize: 11.5, color: colors.textSecondary, fontWeight: '600'},
   channelFilterTextActive: {color: '#fff'},
   // Legacy — keep for other callers
   groupBadge: {backgroundColor: colors.tagBg, borderRadius: radius.pill, paddingHorizontal: 6, paddingVertical: 2},
-  groupBadgeText: {color: colors.accent, fontSize: typeScale.micro, fontWeight: weight.bold},
-  groupChevron: {color: colors.textMuted, fontSize: typeScale.subheading},
+  groupBadgeText: {color: colors.accent, fontSize: typeScale.micro, fontWeight: '700'},
+  groupChevron: {color: colors.textMuted, fontSize: typeScale.subheading, fontWeight: '400'},
   subBtn: {borderRadius: radius.pill, paddingHorizontal: space.md, paddingVertical: 4, borderWidth: 1, borderColor: colors.accent},
   subBtnActive: {backgroundColor: colors.accent, borderColor: colors.accent},
-  subBtnText: {fontSize: typeScale.micro, color: colors.accent, fontWeight: weight.semibold},
+  subBtnText: {fontSize: typeScale.micro, color: colors.accent, fontWeight: '600'},
   subBtnTextActive: {color: colors.onAccent},
   empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.xl},
-  emptyText: {color: colors.textSecondary, fontSize: 14},
+  emptyText: {color: colors.textSecondary, fontSize: 14, fontWeight: '400'},
 
   // Profile overlay
   profileOverlay: {
@@ -1963,15 +2273,16 @@ const styles = StyleSheet.create({
   pinnedBannerLabel: {
     fontSize: typeScale.micro,
     color: colors.accent,
-    fontWeight: weight.semibold,
+    fontWeight: '600',
     letterSpacing: 0.5,
     marginBottom: space.xs,
   },
-  pinnedBannerText: {fontSize: typeScale.body, color: colors.textPrimary, lineHeight: 22},
+  pinnedBannerText: {fontSize: typeScale.body, color: colors.textPrimary, lineHeight: 22, fontWeight: '400'},
   pinnedHistoryToggle: {
     fontSize: typeScale.caption,
     color: colors.link,
     marginTop: space.xs,
+    fontWeight: '400',
   },
   pinnedHistoryItem: {
     marginTop: space.sm,
@@ -1979,8 +2290,8 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderTopColor: colors.border,
   },
-  pinnedHistoryTs: {fontSize: typeScale.micro, color: colors.textMuted, marginBottom: 2},
-  pinnedHistoryText: {fontSize: typeScale.label, color: colors.textSecondary},
+  pinnedHistoryTs: {fontSize: typeScale.micro, color: colors.textMuted, marginBottom: 2, fontWeight: '400'},
+  pinnedHistoryText: {fontSize: typeScale.label, color: colors.textSecondary, fontWeight: '400'},
 
   // Pinned comment composer (author-only)
   pinnedComposer: {
@@ -1994,20 +2305,21 @@ const styles = StyleSheet.create({
     paddingHorizontal: space.md,
     paddingTop: space.sm,
     letterSpacing: 0.5,
+    fontWeight: '400',
   },
 
   // Drafts sheet
   draftsOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'flex-end'},
   draftsSheet: {backgroundColor: colors.surface, borderTopLeftRadius: radius.lg, borderTopRightRadius: radius.lg, padding: space.lg, maxHeight: '70%'},
-  draftsTitle: {fontSize: typeScale.subheading, fontWeight: weight.bold, color: colors.textPrimary, marginBottom: space.md},
-  draftsEmpty: {fontSize: typeScale.body, color: colors.textMuted, paddingVertical: space.lg, textAlign: 'center'},
+  draftsTitle: {fontSize: typeScale.subheading, fontWeight: '700', color: colors.textPrimary, marginBottom: space.md},
+  draftsEmpty: {fontSize: typeScale.body, color: colors.textMuted, paddingVertical: space.lg, textAlign: 'center', fontWeight: '400'},
   draftsScroll: {flexGrow: 0},
   draftRow: {paddingVertical: space.md, borderBottomWidth: 1, borderBottomColor: colors.border},
-  draftRowTitle: {fontSize: typeScale.body, color: colors.textPrimary, fontWeight: weight.semibold},
-  draftRowMeta: {fontSize: typeScale.caption, color: colors.textMuted, marginTop: 2},
-  draftDelete: {fontSize: typeScale.caption, color: colors.danger, marginTop: 4},
+  draftRowTitle: {fontSize: typeScale.body, color: colors.textPrimary, fontWeight: '600'},
+  draftRowMeta: {fontSize: typeScale.caption, color: colors.textMuted, marginTop: 2, fontWeight: '400'},
+  draftDelete: {fontSize: typeScale.caption, color: colors.danger, marginTop: 4, fontWeight: '400'},
   draftsClose: {marginTop: space.md, alignItems: 'center', paddingVertical: space.sm},
-  draftsCloseText: {fontSize: typeScale.body, color: colors.accent, fontWeight: weight.semibold},
+  draftsCloseText: {fontSize: typeScale.body, color: colors.accent, fontWeight: '600'},
 
   // Link bubbles
   linkBubbleRow: {flexDirection: 'row', flexWrap: 'wrap', gap: space.xs, marginTop: space.sm},
@@ -2021,7 +2333,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.borderLight,
   },
-  linkBubbleText: {color: colors.link, fontSize: typeScale.caption, fontWeight: weight.semibold},
+  linkBubbleText: {color: colors.link, fontSize: typeScale.caption, fontWeight: '600'},
   linkDialogOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'center', alignItems: 'center'},
   linkDialog: {
     backgroundColor: colors.surface,
@@ -2030,9 +2342,9 @@ const styles = StyleSheet.create({
     width: '85%',
     gap: space.md,
   },
-  linkDialogLabel: {fontSize: typeScale.caption, color: colors.textMuted, fontWeight: weight.semibold, letterSpacing: 0.5},
-  linkDialogUrl: {fontSize: typeScale.label, color: colors.textPrimary, lineHeight: 20},
-  customHint: {fontSize: typeScale.caption, color: colors.textSecondary, marginTop: space.xs},
+  linkDialogLabel: {fontSize: typeScale.caption, color: colors.textMuted, fontWeight: '600', letterSpacing: 0.5},
+  linkDialogUrl: {fontSize: typeScale.label, color: colors.textPrimary, lineHeight: 20, fontFamily: fonts.mono},
+  customHint: {fontSize: typeScale.caption, color: colors.textSecondary, marginTop: space.xs, fontWeight: '400'},
   customInput: {
     borderWidth: 1,
     borderColor: colors.borderLight,
@@ -2042,17 +2354,18 @@ const styles = StyleSheet.create({
     fontSize: typeScale.body,
     paddingHorizontal: space.md,
     paddingVertical: space.sm,
+    fontWeight: '400',
   },
   linkDialogActions: {flexDirection: 'row', justifyContent: 'flex-end', gap: space.sm, marginTop: space.sm, alignItems: 'center'},
   linkDialogCopy: {paddingHorizontal: space.md, paddingVertical: space.sm},
-  linkDialogCopyText: {color: colors.link, fontSize: typeScale.body},
+  linkDialogCopyText: {color: colors.link, fontSize: typeScale.body, fontWeight: '400'},
   linkDialogCancel: {paddingHorizontal: space.md, paddingVertical: space.sm},
-  linkDialogCancelText: {color: colors.textSecondary, fontSize: typeScale.body},
+  linkDialogCancelText: {color: colors.textSecondary, fontSize: typeScale.body, fontWeight: '400'},
   linkDialogOpen: {
     backgroundColor: colors.accent,
     borderRadius: radius.md,
     paddingHorizontal: space.lg,
     paddingVertical: space.sm,
   },
-  linkDialogOpenText: {color: colors.onAccent, fontSize: typeScale.body, fontWeight: weight.semibold},
+  linkDialogOpenText: {color: colors.onAccent, fontSize: typeScale.body, fontWeight: '600'},
 });

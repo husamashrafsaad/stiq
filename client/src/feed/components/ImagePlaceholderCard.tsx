@@ -18,6 +18,7 @@ import {getMediaService} from '../../media/mediaService';
 import type {ImageMeta} from '../../nostr/imeta';
 import {classifyUrl, prettyDomain} from '../../util/url';
 import {REQUIRE_ONION_MEDIA} from '../../config';
+import {Icon} from '../../ui/icons';
 
 type LoadState =
   | {phase: 'idle'}
@@ -77,7 +78,7 @@ export function ImagePlaceholderCard({meta}: ImagePlaceholderCardProps): React.J
           <ActivityIndicator color="#fff" />
         ) : (
           <View style={s.pill}>
-            <Text style={s.pillIcon}>{isClearnet ? '🌐' : '🔒'}</Text>
+            <Icon name={isClearnet ? '🌐' : '🔒'} size={typeScale.body}/>
             <Text style={s.pillText}>
               {blocked
                 ? 'Clearnet image blocked'
@@ -127,7 +128,6 @@ const s = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(255,255,255,0.25)',
   },
-  pillIcon: {fontSize: typeScale.body},
   pillText: {color: '#fff', fontSize: typeScale.caption, fontWeight: weight.semibold},
   domain: {
     color: 'rgba(255,255,255,0.9)',

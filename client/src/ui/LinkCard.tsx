@@ -10,7 +10,7 @@
 import React, {useState} from 'react';
 import {Modal, Pressable, StyleSheet, Text, View} from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
-import {colors, radius, space, type as typeScale, weight} from './theme';
+import {colors, radius, space, type as typeScale} from './theme';
 import {SafeWebView} from './SafeWebView';
 
 const URL_RE = /https?:\/\/[^\s<>"'()]+/g;
@@ -54,7 +54,7 @@ export function LinkCard({url}: LinkCardProps): React.JSX.Element {
         style={s.card}
         onPress={() => setDialogOpen(true)}
         accessibilityLabel="link-card">
-        <Text style={s.domain}>🔗 {domain}</Text>
+        <Text style={s.domain}>{'🔗 '}{domain}</Text>
       </Pressable>
 
       {/* URL action dialog */}
@@ -65,7 +65,7 @@ export function LinkCard({url}: LinkCardProps): React.JSX.Element {
         onRequestClose={() => setDialogOpen(false)}>
         <Pressable style={s.backdrop} onPress={() => setDialogOpen(false)}>
           <Pressable style={s.dialog} onPress={() => {}}>
-            <Text style={s.dialogDomain}>🔗 {domain}</Text>
+            <Text style={s.dialogDomain}>{'🔗 '}{domain}</Text>
             <Text style={s.dialogUrl} selectable numberOfLines={4}>{url}</Text>
             <View style={s.actions}>
               <Pressable style={[s.actionBtn, s.actionSecondary]} onPress={copy}>
@@ -97,11 +97,11 @@ const s = StyleSheet.create({
   domain: {
     fontSize: typeScale.caption,
     color: colors.link,
-    fontWeight: weight.medium,
+    fontWeight: '500',
   },
   backdrop: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.6)',
+    backgroundColor: 'rgba(0,0,0,0.55)',
     alignItems: 'center',
     justifyContent: 'center',
     padding: space.lg,
@@ -110,7 +110,7 @@ const s = StyleSheet.create({
     width: '100%',
     maxWidth: 360,
     backgroundColor: colors.surface,
-    borderRadius: radius.md,
+    borderRadius: 16,
     borderWidth: 1,
     borderColor: colors.border,
     padding: space.lg,
@@ -119,11 +119,12 @@ const s = StyleSheet.create({
   dialogDomain: {
     fontSize: typeScale.body,
     color: colors.link,
-    fontWeight: weight.semibold,
+    fontWeight: '600',
   },
   dialogUrl: {
     fontSize: typeScale.caption,
     color: colors.textSecondary,
+    fontWeight: '400',
   },
   actions: {flexDirection: 'row', gap: space.sm, marginTop: space.sm},
   actionBtn: {
@@ -134,7 +135,7 @@ const s = StyleSheet.create({
     justifyContent: 'center',
   },
   actionSecondary: {backgroundColor: colors.surfaceAlt, borderWidth: 1, borderColor: colors.border},
-  actionSecondaryText: {color: colors.textPrimary, fontSize: typeScale.caption, fontWeight: weight.semibold},
+  actionSecondaryText: {color: colors.textPrimary, fontSize: typeScale.caption, fontWeight: '600'},
   actionPrimary: {backgroundColor: colors.accent},
-  actionPrimaryText: {color: colors.onAccent, fontSize: typeScale.caption, fontWeight: weight.semibold},
+  actionPrimaryText: {color: colors.onAccent, fontSize: typeScale.caption, fontWeight: '600'},
 });

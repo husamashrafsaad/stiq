@@ -7,7 +7,6 @@ import type {FeedItem} from '../feed';
 import type {VoteDirection} from '../voting';
 import type {SendStatus} from '../../nostr/outbox';
 import {PostCard} from './PostCard';
-
 const PAGE_SIZE = 100;
 
 export interface FeedListProps {
@@ -67,6 +66,7 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
   return (
     <FlatList
       ref={ref}
+      style={styles.list}
       data={items.slice(0, visibleCount)}
       keyExtractor={item => item.id}
       onScroll={onScroll}
@@ -101,6 +101,7 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
 });
 
 const styles = StyleSheet.create({
+  list: {flex: 1},
   empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24},
-  emptyText: {color: '#8a8a8a', fontSize: 14},
+  emptyText: {color: '#8a8a8a', fontSize: 14, fontWeight: '400'},
 });

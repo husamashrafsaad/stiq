@@ -26,13 +26,11 @@ import Clipboard from '@react-native-clipboard/clipboard';
 import {PinPad} from '../../ui/PinPad';
 import {privkeyToMnemonic} from '../../keys/backup';
 import {
-  darkColors,
-  lightColors,
+  colors,
   radius,
   space,
   type as typeScale,
   weight,
-  type ColorMode,
   type Palette,
 } from '../../ui/theme';
 
@@ -44,7 +42,6 @@ type Step = 'pin' | 'phrase' | 'verify';
 export interface KeyBackupScreenProps {
   visible: boolean;
   onClose: () => void;
-  colorMode: ColorMode;
   /** Verify the entered PIN against the standard slot. */
   onVerifyPin?: (pin: string) => Promise<boolean>;
   /** Return the raw hex secret key (only called after a successful PIN check). */
@@ -54,11 +51,10 @@ export interface KeyBackupScreenProps {
 export function KeyBackupScreen({
   visible,
   onClose,
-  colorMode,
   onVerifyPin,
   onExportPrivkey,
 }: KeyBackupScreenProps): React.JSX.Element {
-  const c: Palette = colorMode === 'light' ? lightColors : darkColors;
+  const c: Palette = colors;
 
   const [step, setStep] = useState<Step>('pin');
   const [pinError, setPinError] = useState('');

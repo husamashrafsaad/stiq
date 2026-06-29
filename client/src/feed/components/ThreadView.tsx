@@ -9,7 +9,6 @@ import type {CommentNode} from '../thread';
 import {visibleNodes} from '../collapse';
 import {CommentItem} from './CommentItem';
 import {colors, space, type as typeScale} from '../../ui/theme';
-
 export interface ThreadViewProps {
   nodes: CommentNode[];
   onReply?: (node: CommentNode) => void;
@@ -20,7 +19,27 @@ export interface ThreadViewProps {
   isModerator?: boolean;
   onModeratorHide?: (event: Event) => void;
   onModeratorHideUser?: (event: Event) => void;
+  /** Save/bookmark a comment. */
+  onSaveComment?: (event: Event) => void;
+  /** Mute a comment's author. */
+  onMuteAuthor?: (event: Event) => void;
+  /** Report a comment. */
+  onReportComment?: (event: Event) => void;
+  /** Whether a comment is currently saved (drives the Save row's ✅/🔖). */
+  getCommentSaved?: (id: string) => boolean;
   listHeader?: React.ReactElement;
+  /** External ref to the underlying FlatList — lets the post-detail appbar jump to the comments. */
+  listRef?: React.Ref<FlatList<import('../thread').CommentNode & {depth: number}>>;
+  /** The post author's pubkey — comments by them get an "Author" badge. */
+  opPubkey?: string;
+  /** Aggregate score + viewer's vote for a comment (drives the ✦ like). */
+  getScore?: (id: string) => {score: number; myVote: import('../voting').VoteDirection | null};
+  /** Cast / retract a ✦ like on a comment. */
+  onLike?: (event: Event) => void;
+  /** Resolve a quoted post/comment for reference embeds inside a comment. */
+  onLookupEvent?: (id: string) => import('../../ui/NostrLinkPreview').NostrEventSummary | null;
+  /** Open a referenced post/comment when its embed is tapped. */
+  onOpenNostrPost?: (id: string) => void;
 }
 
 export function ThreadView({
@@ -32,12 +51,29 @@ export function ThreadView({
   isModerator,
   onModeratorHide,
   onModeratorHideUser,
+  onSaveComment,
+  onMuteAuthor,
+  onReportComment,
+  getCommentSaved,
   listHeader,
+  listRef,
+  opPubkey,
+  getScore,
+  onLike,
+  onLookupEvent,
+  onOpenNostrPost,
 }: ThreadViewProps): React.JSX.Element {
-  // Root-level nodes that have replies start collapsed so the thread isn't overwhelming.
+  // Every node that has replies starts collapsed (walk the WHOLE tree, not just roots) so that
+  // expanding a node reveals only its DIRECT children — deeper descendants stay collapsed until
+  // their own node is tapped (one level per tap).
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => {
     const s = new Set<string>();
-    nodes.forEach(n => { if (n.children.length > 0) s.add(n.event.id); });
+    const seed = (ns: CommentNode[]): void => {
+      for (const n of ns) {
+        if (n.children.length > 0) { s.add(n.event.id); seed(n.children); }
+      }
+    };
+    seed(nodes);
     return s;
   });
 
@@ -49,30 +85,55 @@ export function ThreadView({
     });
   }, []);
 
-  const renderItem = useCallback(({item}: {item: import('../thread').CommentNode & {depth: number}}) => (
-    <CommentItem
-      node={item}
-      collapsed={collapsed.has(item.event.id)}
-      onToggle={() => toggle(item.event.id)}
-      onReply={() => onReply?.(item)}
-      authorName={getAuthorName ? getAuthorName(item.event) : undefined}
-      authorGradient={getAuthorGradient ? getAuthorGradient(item.event) : undefined}
-      onAuthorPress={onAuthorPress ? () => onAuthorPress(item.event.pubkey) : undefined}
-      isModerator={isModerator}
-      onModeratorHide={onModeratorHide ? () => onModeratorHide(item.event) : undefined}
-      onModeratorHideUser={onModeratorHideUser ? () => onModeratorHideUser(item.event) : undefined}
-    />
-  ), [collapsed, toggle, onReply, getAuthorName, getAuthorGradient, onAuthorPress, isModerator, onModeratorHide, onModeratorHideUser]);
-
   const visible = visibleNodes(nodes, collapsed);
+
+  const renderItem = useCallback(({item, index}: {item: import('../thread').CommentNode & {depth: number}; index: number}) => {
+    const sc = getScore ? getScore(item.event.id) : undefined;
+    // First in its sibling group (or the very first row): the flattened list always places a
+    // node's first child immediately after it at a greater depth — spec `:first-child` drops the
+    // top divider; later siblings (same depth) keep theirs.
+    const isFirst = index === 0 || item.depth > (visible[index - 1]?.depth ?? -1);
+    return (
+      <CommentItem
+        node={item}
+        collapsed={collapsed.has(item.event.id)}
+        onToggle={() => toggle(item.event.id)}
+        onReply={() => onReply?.(item)}
+        authorName={getAuthorName ? getAuthorName(item.event) : undefined}
+        authorGradient={getAuthorGradient ? getAuthorGradient(item.event) : undefined}
+        onAuthorPress={onAuthorPress ? () => onAuthorPress(item.event.pubkey) : undefined}
+        isOp={!!opPubkey && item.event.pubkey === opPubkey}
+        isFirst={isFirst}
+        score={sc?.score}
+        liked={sc?.myVote === 'up'}
+        onLike={onLike ? () => onLike(item.event) : undefined}
+        onLookupEvent={onLookupEvent}
+        onOpenNostrPost={onOpenNostrPost}
+        isModerator={isModerator}
+        onModeratorHide={onModeratorHide ? () => onModeratorHide(item.event) : undefined}
+        onModeratorHideUser={onModeratorHideUser ? () => onModeratorHideUser(item.event) : undefined}
+        onSaveComment={onSaveComment ? () => onSaveComment(item.event) : undefined}
+        onMuteAuthor={onMuteAuthor ? () => onMuteAuthor(item.event) : undefined}
+        onReportComment={onReportComment ? () => onReportComment(item.event) : undefined}
+        isSaved={getCommentSaved ? getCommentSaved(item.event.id) : undefined}
+      />
+    );
+  }, [visible, collapsed, toggle, onReply, getAuthorName, getAuthorGradient, onAuthorPress, opPubkey, getScore, onLike, onLookupEvent, onOpenNostrPost, isModerator, onModeratorHide, onModeratorHideUser, onSaveComment, onMuteAuthor, onReportComment, getCommentSaved]);
   return (
     <FlatList
+      ref={listRef}
       data={visible}
       keyExtractor={node => node.event.id}
       ListHeaderComponent={listHeader}
       removeClippedSubviews
       maxToRenderPerBatch={8}
       windowSize={5}
+      onScrollToIndexFailed={info => {
+        // Variable-height comments aren't all measured; approximate, then settle next frame.
+        const list = typeof listRef === 'function' ? null : listRef?.current;
+        list?.scrollToOffset({offset: info.averageItemLength * info.index, animated: false});
+        setTimeout(() => list?.scrollToIndex({index: info.index, animated: true, viewPosition: 0}), 60);
+      }}
       ListEmptyComponent={
         <View style={styles.empty}>
           <Text style={styles.emptyText}>No comments yet.</Text>
@@ -85,5 +146,5 @@ export function ThreadView({
 
 const styles = StyleSheet.create({
   empty: {padding: space.xl, alignItems: 'center'},
-  emptyText: {color: colors.textSecondary, fontSize: typeScale.body},
+  emptyText: {color: colors.textSecondary, fontSize: typeScale.body, fontWeight: '400'},
 });

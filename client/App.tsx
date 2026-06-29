@@ -942,6 +942,7 @@ function App(): React.JSX.Element {
         pubkey, npub: '', channels: [], posts: [], ideaCount: 0,
       }}
       onGetEvent={id => runtimeRef.current?.getEvent(id) ?? null}
+      onGetEventScore={id => runtimeRef.current?.getEventScore(id) ?? {score: 0, myVote: null}}
       onGetChannelThread={messageId => runtimeRef.current?.getChannelThread(messageId) ?? []}
       onPostChannelComment={(messageId, messagePubkey, messageKind, content) => {
         const notice = runtimeRef.current?.checkLimit('comments');
