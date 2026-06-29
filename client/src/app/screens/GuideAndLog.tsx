@@ -766,12 +766,15 @@ const s = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.border,
     borderRadius: 12,
-    overflow: 'hidden',
   },
-  // Blue accent spine — a 3px-wide child clipped to the card's rounded corners.
+  // Blue accent spine — a 3px-wide child whose OWN top/bottom-left corners are rounded to 11
+  // (the card's 12px radius minus the 1px border), so its ends curve with the card corners.
+  // Rounding the element itself is reliable on Android; overflow-clipping a solid child is not.
   guideAccent: {
     width: 3,
     backgroundColor: colors.accent,
+    borderTopLeftRadius: 11,
+    borderBottomLeftRadius: 11,
   },
   guideCardInner: {
     flex: 1,

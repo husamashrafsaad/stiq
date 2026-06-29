@@ -717,10 +717,6 @@ export function MainScreen({
             Stiq<Text style={styles.stiqDot}>.</Text>
           </Text>
         </Pressable>
-        <View style={styles.headerCenter}>
-          <View style={[styles.syncDot, isOnline(connection) ? styles.syncDotOn : connection === 'disconnected' || connection === 'offline' ? styles.syncDotOff : styles.syncDotWaiting]} />
-          <Text style={styles.syncLabel}>{isOnline(connection) ? 'Tor' : connection === 'starting-tor' ? 'Starting…' : connection === 'connecting-bridge' ? 'Bridge…' : 'Offline'}</Text>
-        </View>
         {myProfile && (
           <Pressable
             accessibilityLabel="Your identity"
