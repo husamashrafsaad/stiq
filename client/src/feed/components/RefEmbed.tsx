@@ -104,6 +104,9 @@ export function RefEmbed({view, onPress}: RefEmbedProps): React.JSX.Element {
       onPress={onPress}
       accessibilityRole="button"
       android_ripple={{color: '#ffffff08'}}>
+      {/* Accent left rail as an absolute bar — Android renders per-side border color unreliably
+          when borderRadius is set, so this guarantees a crisp stiq-blue wall. */}
+      <View style={s.rail} pointerEvents="none" />
       <View style={s.top}>
         <Text style={s.kind} numberOfLines={1}>{view.kind.toUpperCase()}</Text>
         {view.where ? <Text style={s.where} numberOfLines={1}>{`in ${view.where}`}</Text> : null}
@@ -122,17 +125,19 @@ export function RefEmbed({view, onPress}: RefEmbedProps): React.JSX.Element {
 
 const s = StyleSheet.create({
   embed: {
+    position: 'relative',
     backgroundColor: colors.surfaceAlt,
     borderWidth: 1,
     borderColor: colors.border,
-    borderLeftWidth: 3,
-    borderLeftColor: colors.accent,
     borderRadius: radius.md,
+    overflow: 'hidden',
     paddingVertical: 11,
-    paddingHorizontal: 13,
+    paddingRight: 13,
+    paddingLeft: 17, // 13 + room for the 4px accent rail
     marginTop: 12,
   },
   embedPressed: {backgroundColor: colors.surfaceHover},
+  rail: {position: 'absolute', left: 0, top: 0, bottom: 0, width: 4, backgroundColor: colors.accent},
   top: {flexDirection: 'row', alignItems: 'center', gap: 7, marginBottom: 6},
   kind: {fontSize: 10, fontWeight: '700', letterSpacing: 0.7, color: colors.accent, flexShrink: 0},
   where: {fontSize: 11, color: colors.textMuted, flexShrink: 1, fontWeight: '400'},

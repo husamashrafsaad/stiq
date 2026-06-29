@@ -46,6 +46,12 @@ export interface RichTextProps {
   imageMetas?: ImageMeta[];
   /** Vertical gap between paragraphs (design article body = 15). Ignored when clamped. */
   paragraphSpacing?: number;
+  /**
+   * Collapse line breaks into spaces so a preview body flows and fills every line (feed cards),
+   * instead of breaking early and leaving the card half-empty. Matches the mockup's
+   * `white-space: normal` cards. Full article/detail bodies omit this to keep paragraph breaks.
+   */
+  flow?: boolean;
 }
 
 // Inline style tokens (links handled separately).
@@ -129,6 +135,7 @@ export function RichText({
   onOpenNostrPost,
   imageMetas,
   paragraphSpacing,
+  flow,
 }: RichTextProps): React.JSX.Element {
   const [dlg, setDlg] = useState<{url: string; title: string} | null>(null);
   const [web, setWeb] = useState<string | null>(null);
@@ -172,7 +179,9 @@ export function RichText({
       </Text>
     ));
   } else if (hasText) {
-    const lines = text.split('\n');
+    // A flowed preview collapses newlines into spaces so the teaser fills every line instead of
+    // breaking early (matches the mockup's white-space:normal cards). Unflowed bodies keep breaks.
+    const lines = (flow ? text.replace(/\s*\n+\s*/g, ' ') : text).split('\n');
     textBlock = (
       <Text style={style} numberOfLines={numberOfLines}>
         {lines.map((line, li) => (

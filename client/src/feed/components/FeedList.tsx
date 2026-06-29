@@ -67,6 +67,7 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
     <FlatList
       ref={ref}
       style={styles.list}
+      contentContainerStyle={styles.content}
       data={items.slice(0, visibleCount)}
       keyExtractor={item => item.id}
       onScroll={onScroll}
@@ -102,6 +103,9 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
 
 const styles = StyleSheet.create({
   list: {flex: 1},
+  // Cards carry their own side inset + top gap; the list only needs a tail so the last card
+  // clears the bottom edge.
+  content: {paddingBottom: 28},
   empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24},
   emptyText: {color: '#8a8a8a', fontSize: 14, fontWeight: '400'},
 });

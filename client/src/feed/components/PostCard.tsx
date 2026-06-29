@@ -126,6 +126,7 @@ export const PostCard = React.memo(function PostCard({
       <RichText
         style={textStyle}
         numberOfLines={numberOfLines}
+        flow
         content={item.summary && !item.title ? item.content : item.summary || item.content}
         imageMetas={item.images}
         onLookupEvent={onLookupEvent}
@@ -137,7 +138,7 @@ export const PostCard = React.memo(function PostCard({
   // ── Shared footer pieces ──
   const votePill = (
     <Pressable
-      style={[s.votePill, voted && s.votePillOn]}
+      style={s.votePill}
       onPress={() => onVote?.('up')}
       hitSlop={6}
       accessibilityLabel="upvote">
@@ -298,15 +299,20 @@ export const PostCard = React.memo(function PostCard({
   prev.item.contentWarning === next.item.contentWarning);
 
 const s = StyleSheet.create({
-  // List card: transparent, hairline divider, no rounded border.
+  // Feed card (design default "Cards"): an elevated surface tile on the page bg, with a hairline
+  // border, 14px radius, and the feed's 14px side inset + 10px inter-card gap.
   post: {
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 14,
     paddingHorizontal: 16,
-    paddingTop: 17,
-    paddingBottom: 16,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
+    paddingTop: 16,
+    paddingBottom: 14,
+    marginHorizontal: 14,
+    marginTop: 10,
   },
-  postPressed: {backgroundColor: colors.surfaceAlt},
+  postPressed: {backgroundColor: colors.surfaceHover, borderColor: colors.borderLight},
 
   // ── Identity row (article) ──
   ptop: {flexDirection: 'row', alignItems: 'center', marginBottom: 12, gap: 9},
@@ -338,7 +344,6 @@ const s = StyleSheet.create({
     paddingHorizontal: 6,
     borderRadius: 999,
   },
-  votePillOn: {backgroundColor: colors.accentSoft},
   vglyph: {fontSize: 13, color: colors.textSecondary, fontWeight: '600'},
   vsc: {fontSize: 13, color: colors.textSecondary, fontWeight: '600', fontVariant: ['tabular-nums']},
   vOn: {color: colors.accent},

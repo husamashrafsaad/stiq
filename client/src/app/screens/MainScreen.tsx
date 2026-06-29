@@ -1114,7 +1114,7 @@ export function MainScreen({
               const detailCounters = (
                 <View style={styles.detailCounters}>
                   <Pressable
-                    style={[styles.pvVote, detailVoted && styles.pvVoteOn]}
+                    style={styles.pvVote}
                     onPress={() => onVote(openPost.id, openPost.authorPubkey, 'up')}
                     hitSlop={6}
                     accessibilityLabel="upvote">
@@ -2068,7 +2068,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row', alignItems: 'center', gap: 6,
     borderRadius: 999, paddingHorizontal: 6, paddingVertical: 6,
   },
-  pvVoteOn: {backgroundColor: colors.accentSoft},
   pvVoteGlyph: {fontSize: 13, color: colors.textSecondary, fontWeight: '600'},
   pvVoteText: {fontSize: 13, color: colors.textSecondary, fontWeight: '600', fontVariant: ['tabular-nums']},
   pvVoteOnText: {color: colors.accent},
