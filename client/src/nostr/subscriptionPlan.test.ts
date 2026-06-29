@@ -44,7 +44,43 @@ describe('decoyPool', () => {
   });
 });
 
+describe('FEED_KINDS', () => {
+  // Guard the multi-user guarantee: every kind a member can publish as visible community content
+  // must be on the feed REQ, or other users never receive it (the relay stores it, but no one
+  // asks). Regression test for the firehose that only requested [1,7,1111,1984].
+  it('requests posts, articles, polls, poll votes, voice, and channels — not just notes', () => {
+    expect(FEED_KINDS).toEqual(
+      expect.arrayContaining([
+        Kind.Post,
+        Kind.Reaction,
+        Kind.Comment,
+        Kind.Report,
+        Kind.Article,
+        Kind.Poll,
+        Kind.PollResponse,
+        1222, // voice note
+        1244, // voice reply
+        Kind.LiveChat,
+        Kind.LiveActivity,
+      ]),
+    );
+  });
+});
+
 describe('createFeedAndDmPlan', () => {
+  it('org-config sub fetches enough kind-30078 to cover all addressable organizer docs', () => {
+    const store = new InMemoryEventStore();
+    const me = getPublicKey(generateSecretKey());
+    const org = getPublicKey(generateSecretKey());
+    const plan = createFeedAndDmPlan({store, getMyPubkey: () => me, getOrganizerPubkey: () => org});
+    const cfg = plan().find(s => s.subId === 'org-config')!;
+    expect(cfg).toBeDefined();
+    expect(cfg.filter.authors).toEqual([org]);
+    // Must be >1 so the moderator roster + limits + tag-policy all sync, not just the newest one.
+    expect(cfg.filter.limit ?? 1).toBeGreaterThan(1);
+  });
+
+
   it('cold cache: bounds the feed with limit and emits no DM sub when locked', () => {
     const store = new InMemoryEventStore();
     const plan = createFeedAndDmPlan({store, getMyPubkey: () => undefined, feedLimit: 500});

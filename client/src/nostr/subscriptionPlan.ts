@@ -24,8 +24,26 @@ import {Kind} from './events';
 import {pickRandom} from '../tor/bridges';
 import {KIND_TAG_POLICY} from '../feed/tagPolicy';
 
-/** Feed kinds pulled incrementally on the main subscription (DMs handled separately). */
-export const FEED_KINDS = [Kind.Post, Kind.Reaction, Kind.Comment, Kind.Report];
+/**
+ * Feed kinds pulled incrementally on the main subscription (DMs handled separately). This MUST
+ * cover every kind a member can publish as visible community content — otherwise one user's
+ * posts of that kind never reach anyone else (the relay stores them, but no one ever REQs them).
+ * Kept in sync with the render set in AppRuntime.FEED_KINDS and the ingest gate SUBSCRIBED_KINDS.
+ * Voice kinds are kept as literals to avoid a feed/ → nostr/ import cycle (same as AppRuntime).
+ */
+export const FEED_KINDS = [
+  Kind.Post, //          1     — notes + stiq-comment hybrid
+  Kind.Reaction, //      7     — up/down votes + reactions
+  Kind.Comment, //       1111  — NIP-22 comments
+  Kind.Report, //        1984  — moderation reports / hides
+  Kind.Article, //       30023 — titled long-form posts
+  Kind.Poll, //          1068  — NIP-88 polls
+  Kind.PollResponse, //  1018  — NIP-88 poll votes
+  1222, //                     — KIND_VOICE_MESSAGE (NIP-A0) voice note
+  1244, //                     — KIND_VOICE_COMMENT (NIP-A0) voice reply
+  Kind.LiveChat, //      1311  — NIP-53 channel messages
+  Kind.LiveActivity, //  30311 — NIP-53 channel definitions (open/visible by design)
+];
 
 /**
  * NIP-17 lets a gift wrap's `created_at` be back-dated up to ~2 days to obscure timing, so a
@@ -166,12 +184,17 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
       });
     }
 
-    // 4. Tag policy: one-shot fetch of the organizer's latest kind-30078 for live updates.
+    // 4. Organizer config: fetch the organizer's kind-30078 events for live updates. The
+    //    organizer publishes THREE addressable docs under this kind — d="stiq:moderators"
+    //    (the moderator roster), d="stiq:limits" (rate-limit policy), and d="stiq:tag-policy".
+    //    A bare limit:1 would only return whichever was published most recently, so the others
+    //    (notably the moderator roster) would never reach members — moderation wouldn't propagate.
+    //    Fetch enough to cover all current addressable versions (the relay keeps the latest per d).
     const organizerPubkey = opts.getOrganizerPubkey?.();
     if (organizerPubkey) {
       subs.push({
-        subId: 'tagpolicy',
-        filter: {kinds: [KIND_TAG_POLICY], authors: [organizerPubkey], limit: 1},
+        subId: 'org-config',
+        filter: {kinds: [KIND_TAG_POLICY], authors: [organizerPubkey], limit: 10},
       });
     }
 

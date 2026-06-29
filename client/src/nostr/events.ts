@@ -75,6 +75,10 @@ export const SUBSCRIBED_KINDS: number[] = [
   Kind.Article,
   Kind.Poll,
   Kind.PollResponse,
+  // NIP-A0 inline voice — a standalone voice note (1222) and a voice reply (1244). Ride the feed
+  // firehose like posts/comments; kept as literals to avoid a feed/ → nostr/ import cycle.
+  1222,
+  1244,
   // NIP-53 channels are open/visible by design (vs NIP-28's scoped discovery), so they ride
   // the firehose. They are not in the relay's scoped-discovery gate, so an unscoped REQ is fine.
   Kind.LiveActivity,
