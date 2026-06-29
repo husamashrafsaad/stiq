@@ -23,14 +23,14 @@ import type {EventStore} from '../nostr/store';
 
 /** Narrow interface used to detect whether a store supports per-kind version counters. */
 type StoreWithVersion = {versionOf(kinds: readonly number[]): number};
-import {buildFeed, type Feed} from '../feed/feed';
+import {buildFeed, type Feed, type FeedItem} from '../feed/feed';
 import {publishPost, publishArticle} from '../feed/compose';
 import {getMediaService} from '../media/mediaService';
 import {MediaSettingsStore} from '../media/mediaSettings';
 import type {ImageMeta} from '../nostr/imeta';
 import type {PostLabel} from '../feed/labels';
 import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
-import {buildChannelComment, buildPostComment} from '../feed/comments';
+import {buildChannelComment, buildPostComment, commentRootId, isStiqComment} from '../feed/comments';
 import {buildPoll, buildPollVote} from '../feed/polls';
 import {buildSubscriptionList, subscribedChannelIds} from '../channels/subscriptions';
 import {buildBookmarkList, bookmarkedPostIds} from '../feed/bookmarks';
@@ -106,9 +106,19 @@ import {
 } from '../feed/tagPolicy';
 import {buildThread, partitionThread, type CommentNode} from '../feed/thread';
 import {buildVoiceMessage, type VoiceMessage, type VoiceRoot} from '../feed/voice';
-import {buildRemoveReport, buildRestore, type ReportType} from '../moderation/report';
+import {
+  buildRemoveReport,
+  buildRestore,
+  buildLockThread,
+  buildUnlockThread,
+  buildRetag,
+  buildPin,
+  buildUnpin,
+  type ReportType,
+} from '../moderation/report';
 import {moderatorHides, isModeratorHidden} from '../moderation/filter';
 import {buildModLog, type ModLogEntry} from '../moderation/modlog';
+import {moderationOverlay, type ModerationOverlay} from '../moderation/modActions';
 import {buildMuteList, blockedPubkeys, ownerReportedIds, channelOwnerOf} from '../moderation/ownerComments';
 import {buildProfile, type Profile} from '../profile/profile';
 import {storePendingBind, loadPendingBind, clearPendingBind} from '../onboarding/pendingBind';
@@ -170,6 +180,10 @@ export interface AppSnapshot {
   lastPublishError?: string;
   /** NIP-51 kind-10003 bookmarked post ids for the current user. */
   bookmarkedPostIds: readonly string[];
+  /** Post ids a moderator has locked (comment composer is closed on these). */
+  lockedPostIds: readonly string[];
+  /** Post ids a moderator has pinned to the top of the feed. */
+  pinnedPostIds: readonly string[];
 }
 
 export class AppRuntime {
@@ -602,11 +616,14 @@ export class AppRuntime {
     // Parse channels once and reuse for the subscribed-set (was parsed twice — audit finding #3).
     // listChannels() is itself version-cached on Kind.LiveActivity (see _channelsCache).
     const channels = this.enrolled ? this.listChannels() : [];
+    // Live moderator overlay (lock/re-tag/pin effects). Single pass over kind-1984; feeds both
+    // the snapshot's locked/pinned sets and buildFeed's label-override + pin-float ordering.
+    const overlay = this.enrolled ? moderationOverlay(this.deps.store, moderators) : undefined;
     return {
       enrolled: this.enrolled,
       lock: this.autolock.getState(),
       pinEnabled: this.pinEnabled,
-      feed: this.enrolled ? this._cachedBuildFeed(moderators) : EMPTY_FEED,
+      feed: this.enrolled ? this._cachedBuildFeed(moderators, overlay) : EMPTY_FEED,
       inbox: this.enrolled ? this.inbox : [],
       channels,
       subscribedChannelIds: this.enrolled ? this.subscribedChannelSet(channels) : [],
@@ -628,6 +645,8 @@ export class AppRuntime {
         currentLimits(this.deps.store, this.deps.organizerNpub)?.allowVoice === true,
       lastPublishError: this._lastPublishError,
       bookmarkedPostIds: this.enrolled ? bookmarkedPostIds(this.deps.store, this.myPubkey) : [],
+      lockedPostIds: overlay ? [...overlay.lockedPostIds] : [],
+      pinnedPostIds: overlay ? [...overlay.pinnedPostIds] : [],
     };
   }
 
@@ -642,7 +661,7 @@ export class AppRuntime {
    * cache miss → immediate recompute. Actions that write non-feed-kind events (e.g. group chat,
    * channel subscription) don't need a feed recompute and correctly get a cache hit.
    */
-  private _cachedBuildFeed(moderators: readonly string[]): Feed {
+  private _cachedBuildFeed(moderators: readonly string[], overlay?: ModerationOverlay): Feed {
     if ('versionOf' in this.deps.store && typeof (this.deps.store as StoreWithVersion).versionOf === 'function') {
       const storeV = this.deps.store as StoreWithVersion;
       const feedVer = storeV.versionOf(AppRuntime.FEED_KINDS);
@@ -656,19 +675,40 @@ export class AppRuntime {
         c.moderatorsKey === moderatorsKey &&
         c.myPubkey === this.myPubkey
       ) {
+        // The overlay is derived purely from kind-1984 (in FEED_KINDS), so any overlay change
+        // also bumps feedVer → this hit only happens when the overlay is unchanged too.
         return c.feed;
       }
-      const feed = buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients);
+      const feed = buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients, overlay);
       this._feedCache = {feedVer, moderatorsKey, myPubkey: this.myPubkey, feed};
       return feed;
     }
     // Fallback: versionOf unavailable — always recompute.
-    return buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients);
+    return buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients, overlay);
   }
 
   /** Visible thread for a root, with community-moderator hides removed. */
   getThread(postId: string): CommentNode[] {
     return this.moderatedThread(postId).visible;
+  }
+
+  /**
+   * Resolve the original post + thread behind a moderation-log entry, for the Log's full-post
+   * view. When the target is a comment, we open its ROOT post so the comment shows in context.
+   * The post may itself be hidden (it's then found in the feed's moderation log), so we look in
+   * both the visible feed and the hidden log. Returns a null item when the post isn't cached.
+   */
+  getLogPost(targetId: string): {item: FeedItem | null; thread: CommentNode[]} {
+    const ev = this.deps.store.getById(targetId);
+    const isComment = ev ? ev.kind === Kind.Comment || isStiqComment(ev) : false;
+    const rootId = ev && isComment ? commentRootId(ev) ?? targetId : targetId;
+    const moderators = this.moderatorNpubs();
+    const feed = this._cachedBuildFeed(moderators, moderationOverlay(this.deps.store, moderators));
+    const item =
+      feed.items.find(i => i.id === rootId) ??
+      feed.log.find(l => l.item.id === rootId)?.item ??
+      null;
+    return {item, thread: this.getThread(rootId)};
   }
 
   /**
@@ -720,6 +760,32 @@ export class AppRuntime {
     if (!current.has(pubkey)) return;
     current.delete(pubkey);
     const event = await this.identity.sign(buildMuteList([...current]));
+    await this.publishOptimistic(event);
+  }
+
+  /** Moderator: lock or unlock a thread (append-only kind-1984 stiq-action). A locked thread
+   *  keeps its content but takes no new comments — enforced client-side via the snapshot's
+   *  lockedPostIds (the relay does not gate kind-1111 feed comments). */
+  async moderatorLockThread(targetId: string, lock: boolean, authorPubkey?: string): Promise<void> {
+    if (!this.identity) return;
+    const build = lock ? buildLockThread : buildUnlockThread;
+    const event = await this.identity.sign(build(targetId, {authorPubkey}));
+    await this.publishOptimistic(event);
+  }
+
+  /** Moderator: re-tag a post's type label (append-only kind-1984 stiq-action carrying the new
+   *  ['l', label, 'stiq.type'] tag). The feed overlays this label over the author's. */
+  async moderatorRetag(targetId: string, label: PostLabel, authorPubkey?: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildRetag(targetId, label, {authorPubkey}));
+    await this.publishOptimistic(event);
+  }
+
+  /** Moderator: pin or unpin a post to the top of the feed (append-only kind-1984 stiq-action). */
+  async moderatorPin(targetId: string, pin: boolean, authorPubkey?: string): Promise<void> {
+    if (!this.identity) return;
+    const build = pin ? buildPin : buildUnpin;
+    const event = await this.identity.sign(build(targetId, {authorPubkey}));
     await this.publishOptimistic(event);
   }
 

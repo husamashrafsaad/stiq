@@ -73,7 +73,8 @@ import {KeyBackupScreen} from './KeyBackupScreen';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
 import type {GradientSpec} from '../../media/gradient';
 import {useTheme} from '../../ui/theme';
-import {GuideAndLog} from './GuideAndLog';
+import {GuideAndLog, type LogPostOpenInfo} from './GuideAndLog';
+import {LogPostView} from './LogPostView';
 import type {PinnedCommentHistory} from '../../feed/pinned';
 import type {DraftStoreApi, Draft} from '../../feed/drafts';
 import type {PostLabel} from '../../feed/labels';
@@ -125,6 +126,8 @@ export interface MainScreenProps {
   onGetPinnedHistory?: (postId: string, postAuthor: string) => PinnedCommentHistory;
   onGetGuide?: () => {title: string; content: string; updatedAt?: number} | null;
   onGetModLog?: () => import('../../moderation/modlog').ModLogEntry[];
+  /** Resolve the original post + thread behind a mod-log entry (for the Log's full-post view). */
+  onGetLogPost?: (targetId: string) => {item: import('../../feed/feed').FeedItem | null; thread: CommentNode[]};
   /** Moderator action on a feed post (hide it, or hide its author globally). */
   onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
   /** Channel-owner action: hide a message/comment within the owner's own channel. */
@@ -217,6 +220,16 @@ export interface MainScreenProps {
   onToggleBookmark?: (postId: string) => void;
   /** Submit a user report (kind-1984) for a post to the relay/organizers. Shows reason prompt. */
   onReportPost?: (postId: string, authorPubkey: string) => void;
+  /** Moderator: lock/unlock a thread (no new comments while locked). */
+  onModeratorLock?: (postId: string, authorPubkey: string, lock: boolean) => void;
+  /** Moderator: re-tag a post's type label. */
+  onModeratorRetag?: (postId: string, authorPubkey: string, label: PostLabel) => void;
+  /** Moderator: pin/unpin a post to the top of the feed. */
+  onModeratorPin?: (postId: string, authorPubkey: string, pin: boolean) => void;
+  /** Post ids a moderator has locked (their comment composer is closed). */
+  lockedPostIds?: readonly string[];
+  /** Post ids a moderator has pinned to the top of the feed. */
+  pinnedPostIds?: readonly string[];
 }
 
 export function MainScreen({
@@ -255,6 +268,7 @@ export function MainScreen({
   onGetPinnedHistory,
   onGetGuide,
   onGetModLog,
+  onGetLogPost,
   onModeratePost,
   onChannelOwnerHide,
   onModerationRestore,
@@ -307,6 +321,11 @@ export function MainScreen({
   bookmarkedPostIds = [],
   onToggleBookmark,
   onReportPost,
+  onModeratorLock,
+  onModeratorRetag,
+  onModeratorPin,
+  lockedPostIds = [],
+  pinnedPostIds = [],
 }: MainScreenProps): React.JSX.Element {
   const {colorMode, setColorMode} = useTheme();
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -352,6 +371,8 @@ export function MainScreen({
   const [draftsOpen, setDraftsOpen] = useState(false);
   const [draftList, setDraftList] = useState<Draft[]>([]);
   const [replyTarget, setReplyTarget] = useState<CommentNode | null>(null);
+  /** The mod-log entry whose full-post view (Overlay B) is open, or null. */
+  const [logPostInfo, setLogPostInfo] = useState<LogPostOpenInfo | null>(null);
 
   const openDrafts = async (): Promise<void> => {
     if (!draftStore) return;
@@ -415,14 +436,21 @@ export function MainScreen({
 
   // searched/arranged are memoised + feed-tab-gated: FlatList gets a stable `data` reference when
   // sort/tags/feed haven't changed, and no sort/search work runs on other tabs.
+  // Locked/pinned id sets (stable per snapshot) — drive the feed pin-float, the moderator menu
+  // toggle labels, and the locked-thread composer gate.
+  const lockedSet = useMemo(() => new Set(lockedPostIds), [lockedPostIds]);
+  const pinnedSet = useMemo(() => new Set(pinnedPostIds), [pinnedPostIds]);
   const searched = useMemo(
     () => (!onFeedTab ? [] : searchActive ? searchFeed(feed.items, searchQuery, searchTimeRange) : feed.items),
     [onFeedTab, feed.items, searchActive, searchQuery, searchTimeRange],
   );
-  const arranged = useMemo(
-    () => (onFeedTab ? arrangeFeed(searched, {tags: selectedTags, sort}) : searched),
-    [onFeedTab, searched, selectedTags, sort],
-  );
+  const arranged = useMemo(() => {
+    if (!onFeedTab) return searched;
+    const base = arrangeFeed(searched, {tags: selectedTags, sort});
+    // Moderator-pinned posts float to the top regardless of the active hot/new sort.
+    if (!pinnedSet.size) return base;
+    return [...base.filter(i => pinnedSet.has(i.id)), ...base.filter(i => !pinnedSet.has(i.id))];
+  }, [onFeedTab, searched, selectedTags, sort, pinnedSet]);
   // Paginated slice of arranged — default 25 items, "Load more" adds 25 at a time.
   const pagedItems = useMemo(() => arranged.slice(0, feedLimit), [arranged, feedLimit]);
   const hasMoreFeed = onFeedTab && arranged.length > feedLimit;
@@ -501,6 +529,11 @@ export function MainScreen({
   const guide = useMemo(() => (tab === 'log' ? onGetGuide?.() ?? null : null), [tab, feed]);
   // Mod log is a full store scan — compute only while the Log tab is open, once per snapshot.
   const modLog = useMemo(() => (tab === 'log' ? onGetModLog?.() ?? [] : []), [tab, feed]);
+  // The original post + thread behind the open mod-log entry (Overlay B). Resolved lazily.
+  const logPost = useMemo(
+    () => (logPostInfo && onGetLogPost ? onGetLogPost(logPostInfo.targetId) : null),
+    [logPostInfo, feed],
+  );
   // The viewer's own profile (a store scan) is read by the header avatar AND the settings sheet.
   // Build it once per snapshot instead of 3× per render.
   const myProfile = useMemo(
@@ -546,12 +579,7 @@ export function MainScreen({
         guideUpdatedAt={guide?.updatedAt}
         entries={modLog}
         getProfile={onGetProfile}
-        onOpenPost={targetId => {
-          const item =
-            feed.items.find(i => i.id === targetId) ??
-            feed.log.find(l => l.item.id === targetId)?.item;
-          if (item) openPostFromFeed(item);
-        }}
+        onOpenLogPost={info => setLogPostInfo(info)}
         onRestore={onModerationRestore}
       />
     );
@@ -979,6 +1007,11 @@ export function MainScreen({
             } : undefined}
             isModerator={isModerator}
             onModeratePost={onModeratePost}
+            lockedIds={lockedSet}
+            pinnedIds={pinnedSet}
+            onModeratorLock={onModeratorLock}
+            onModeratorRetag={onModeratorRetag}
+            onModeratorPin={onModeratorPin}
             bookmarkedPostIds={bookmarkedPostIds}
             onToggleBookmark={onToggleBookmark}
             onReportPost={onReportPost}
@@ -1104,28 +1137,36 @@ export function MainScreen({
               </View>
             }
           />
-          {onComment && (
-            <CommentComposer
-              placeholder={replyTarget ? `Reply to comment…` : 'Add a comment…'}
-              submitLabel={replyTarget ? 'Reply' : 'Comment'}
-              onSubmit={text => {
-                const parent = replyTarget
-                  ? {id: replyTarget.event.id, pubkey: replyTarget.event.pubkey, kind: replyTarget.event.kind}
-                  : {id: openPost.id, pubkey: openPost.authorPubkey, kind: openPost.kind};
-                onComment(text, openPost.id, openPost.authorPubkey, openPost.kind, parent.id, parent.pubkey, parent.kind);
-                setReplyTarget(null);
-              }}
-            />
-          )}
-          {currentUserPubkey === openPost.authorPubkey && onSetPinnedComment && (
-            <View style={styles.pinnedComposer}>
-              <Text style={styles.pinnedLabel}>📌 Pinned note</Text>
-              <CommentComposer
-                placeholder="Add a pinned note for this post…"
-                submitLabel="Pin note"
-                onSubmit={text => onSetPinnedComment(openPost.id, openPost.authorPubkey, openPost.kind, text)}
-              />
+          {lockedSet.has(openPost.id) ? (
+            <View style={styles.lockedComposer}>
+              <Text style={styles.lockedComposerText}>🔒 This thread is locked. No new comments.</Text>
             </View>
+          ) : (
+            <>
+              {onComment && (
+                <CommentComposer
+                  placeholder={replyTarget ? `Reply to comment…` : 'Add a comment…'}
+                  submitLabel={replyTarget ? 'Reply' : 'Comment'}
+                  onSubmit={text => {
+                    const parent = replyTarget
+                      ? {id: replyTarget.event.id, pubkey: replyTarget.event.pubkey, kind: replyTarget.event.kind}
+                      : {id: openPost.id, pubkey: openPost.authorPubkey, kind: openPost.kind};
+                    onComment(text, openPost.id, openPost.authorPubkey, openPost.kind, parent.id, parent.pubkey, parent.kind);
+                    setReplyTarget(null);
+                  }}
+                />
+              )}
+              {currentUserPubkey === openPost.authorPubkey && onSetPinnedComment && (
+                <View style={styles.pinnedComposer}>
+                  <Text style={styles.pinnedLabel}>📌 Pinned note</Text>
+                  <CommentComposer
+                    placeholder="Add a pinned note for this post…"
+                    submitLabel="Pin note"
+                    onSubmit={text => onSetPinnedComment(openPost.id, openPost.authorPubkey, openPost.kind, text)}
+                  />
+                </View>
+              )}
+            </>
           )}
         </View>
         )}
@@ -1298,8 +1339,57 @@ export function MainScreen({
 
       {/* ── Moderation / guide log tab ── */}
       {logContent}
+
+      {/* ── Log full-post view (Overlay B): the original post behind a mod-log entry ── */}
+      {logPostInfo && (() => {
+        const item = logPost?.item ?? null;
+        const npub = item?.author ?? '';
+        const shortNpub = npub ? `${npub.slice(0, 12)}…${npub.slice(-4)}` : '';
+        const authorName =
+          (item && onGetProfile?.(item.authorPubkey)?.name?.trim()) || item?.authorName || shortNpub || 'Unknown';
+        return (
+          <LogPostView
+            kindLabel={logPostInfo.kindLabel}
+            onClose={() => setLogPostInfo(null)}
+            banner={{tone: logPostInfo.bannerTone, text: logPostInfo.bannerText, reason: logPostInfo.bannerReason}}
+            label={item?.label}
+            title={item?.title}
+            authorName={authorName}
+            authorNpub={shortNpub}
+            authorGradient={item ? onGetProfile?.(item.authorPubkey)?.gradient : undefined}
+            authorSeed={npub || logPostInfo.targetId}
+            at={item ? logRelAge(item.createdAt) : ''}
+            body={item?.content ?? ''}
+            score={item?.score ?? 0}
+            commentCount={item?.commentCount ?? logPost?.thread.length ?? 0}
+            threadNodes={logPost?.thread ?? []}
+            getAuthorName={ev => onGetProfile?.(ev.pubkey)?.name ?? null}
+            getAuthorGradient={ev => onGetProfile?.(ev.pubkey)?.gradient}
+            onAuthorPress={onGetProfile ? pubkey => { setLogPostInfo(null); setOpenProfile(onGetProfile(pubkey)); } : undefined}
+            composer={
+              logPostInfo.composerClosed || !item || !onComment
+                ? {mode: 'closed', text: logPostInfo.closedText}
+                : {
+                    mode: 'open',
+                    onSubmit: text =>
+                      onComment(text, item.id, item.authorPubkey, item.kind, item.id, item.authorPubkey, item.kind),
+                  }
+            }
+          />
+        );
+      })()}
     </SafeAreaView>
   );
+}
+
+/** Compact relative age ("25m" / "3h" / "2d") for the Log full-post view header. */
+function logRelAge(tsSeconds: number): string {
+  const mins = Math.max(0, Math.round(Date.now() / 1000 / 60 - tsSeconds / 60));
+  if (mins < 1) return 'now';
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h`;
+  return `${Math.floor(hrs / 24)}d`;
 }
 
 // ── Link bubble helpers ────────────────────────────────────────────────────
@@ -1989,6 +2079,18 @@ const styles = StyleSheet.create({
   },
   pinnedHistoryTs: {fontSize: typeScale.micro, color: colors.textMuted, marginBottom: 2},
   pinnedHistoryText: {fontSize: typeScale.label, color: colors.textSecondary},
+
+  // Locked-thread closed composer (mirrors the design's "Commenting is closed" bar)
+  lockedComposer: {
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+    paddingHorizontal: space.lg,
+    paddingVertical: 13,
+  },
+  lockedComposerText: {
+    color: colors.textMuted,
+    fontSize: typeScale.caption,
+  },
 
   // Pinned comment composer (author-only)
   pinnedComposer: {

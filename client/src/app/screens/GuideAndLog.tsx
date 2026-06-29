@@ -4,10 +4,11 @@
  * Pixel-for-pixel port of the "Stiq Log" design spec:
  *   1. An expandable "FROM THE ORGANIZERS" standing-rules card (collapsed by default).
  *   2. The MODERATION LOG — a searchable, category-filterable timeline of every moderator action,
- *      grouped by day (Today / Yesterday / Earlier). Each row shows the action, the moderator's
- *      gradient identity, the removed snippet and flair-style tags.
+ *      in two layouts: Grouped (by day: Today / Yesterday / Earlier) or Timeline (connected rail).
+ *      Each row shows the action, the moderator's gradient identity, the removed snippet and
+ *      flair-style tags.
  *   3. Tapping a row opens a detail bottom-sheet revealing the removed content (tappable to open
- *      the original post & comments) and the moderator's reason.
+ *      the original post & comments via `onOpenLogPost`) and the moderator's reason.
  *
  * The organizer guide is a NIP-23 kind-30023 event published by a moderator pubkey, fetched from
  * the in-memory cache (read-only). If none is found, the card is hidden. The mod log is built from
@@ -36,6 +37,29 @@ import type {GradientSpec} from '../../media/gradient';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {colors} from '../../ui/theme';
 
+// ── Exported types ────────────────────────────────────────────────────────────
+
+/**
+ * Payload handed to `onOpenLogPost` when the user taps the removed-content card in the
+ * detail sheet. The integrator uses this to render a full-post overlay with the correct
+ * banner tone and composer state.
+ */
+export interface LogPostOpenInfo {
+  targetId: string;
+  targetType: import('../../moderation/modlog').ModTargetType;
+  /** 'Post' | 'Comment' | 'Locked thread' */
+  kindLabel: string;
+  /** 'removed' — red danger banner; 'intact' — neutral surface banner. */
+  bannerTone: 'removed' | 'intact';
+  /** e.g. "Removed by Maeve R. · Privacy & opsec" or "Locked by …" */
+  bannerText: string;
+  bannerReason: string;
+  /** true when status is Removed, Banned, or Locked — composer is frozen. */
+  composerClosed: boolean;
+  /** "Commenting is closed on removed content." or "This thread is locked." */
+  closedText: string;
+}
+
 // ── Props ──────────────────────────────────────────────────────────────────────
 
 export interface GuideAndLogProps {
@@ -52,8 +76,10 @@ export interface GuideAndLogProps {
   entries?: ModLogEntry[];
   /** Resolve a peer's display name + gradient identity for rendering. */
   getProfile?: (pubkey: string) => {name?: string; gradient?: GradientSpec | null} | undefined;
-  /** Open the original post/comment behind a log entry (by target event id). */
+  /** Open the original post/comment behind a log entry (by target event id). Legacy. */
   onOpenPost?: (targetId: string) => void;
+  /** Richer post-open handoff — preferred over `onOpenPost` for the removed-content card. */
+  onOpenLogPost?: (info: LogPostOpenInfo) => void;
   /** Moderator: restore a hidden post/comment, or unhide a user, from the log. */
   onRestore?: (targetId: string, targetType: ModTargetType, authorPubkey?: string) => void;
 }
@@ -90,7 +116,15 @@ function dayBucket(tsSeconds: number, nowMs: number): 'Today' | 'Yesterday' | 'E
   return 'Earlier';
 }
 
-type StatusKind = 'Removed' | 'Banned' | 'Restored';
+type StatusKind =
+  | 'Removed'
+  | 'Banned'
+  | 'Restored'
+  | 'Locked'
+  | 'Edited'
+  | 'Pinned'
+  | 'Unlocked'
+  | 'Unpinned';
 
 interface Row {
   key: string;
@@ -100,6 +134,8 @@ interface Row {
   actionLabel: string;
   status: StatusKind;
   at: string;
+  /** Channel or group display name, when the target belongs to one. */
+  where?: string;
   // moderator identity
   modName: string;
   modSeed: string;
@@ -125,14 +161,26 @@ function actionShape(action: ModAction, targetType: ModTargetType): {
   cat: 'post' | 'comment' | 'other';
   status: StatusKind;
 } {
-  if (action === 'restore') {
-    if (targetType === 'user') return {glyph: '↩️', label: 'Reinstated a member', cat: 'other', status: 'Restored'};
-    if (targetType === 'comment') return {glyph: '↩️', label: 'Restored a comment', cat: 'comment', status: 'Restored'};
-    return {glyph: '↩️', label: 'Restored a post', cat: 'post', status: 'Restored'};
+  switch (action) {
+    case 'hide':
+      if (targetType === 'user') return {glyph: '🚫', label: 'Removed a member', cat: 'other', status: 'Banned'};
+      if (targetType === 'comment') return {glyph: '🗑', label: 'Removed a comment', cat: 'comment', status: 'Removed'};
+      return {glyph: '🗑', label: 'Removed a post', cat: 'post', status: 'Removed'};
+    case 'restore':
+      if (targetType === 'user') return {glyph: '↩️', label: 'Reinstated a member', cat: 'other', status: 'Restored'};
+      if (targetType === 'comment') return {glyph: '↩️', label: 'Restored a comment', cat: 'comment', status: 'Restored'};
+      return {glyph: '↩️', label: 'Restored a post', cat: 'post', status: 'Restored'};
+    case 'lock':
+      return {glyph: '🔒', label: 'Locked a thread', cat: 'other', status: 'Locked'};
+    case 'unlock':
+      return {glyph: '🔓', label: 'Unlocked a thread', cat: 'other', status: 'Unlocked'};
+    case 'retag':
+      return {glyph: '🏷️', label: 'Re-tagged a post', cat: 'post', status: 'Edited'};
+    case 'pin':
+      return {glyph: '📌', label: 'Pinned a note', cat: 'post', status: 'Pinned'};
+    case 'unpin':
+      return {glyph: '📌', label: 'Unpinned a note', cat: 'post', status: 'Unpinned'};
   }
-  if (targetType === 'user') return {glyph: '🚫', label: 'Removed a member', cat: 'other', status: 'Banned'};
-  if (targetType === 'comment') return {glyph: '🗑', label: 'Removed a comment', cat: 'comment', status: 'Removed'};
-  return {glyph: '🗑', label: 'Removed a post', cat: 'post', status: 'Removed'};
 }
 
 /** Derive flair tags wired to the mod action: the NIP-56 report type, plus any #hashtags the
@@ -165,10 +213,19 @@ function buildRows(
     const authorName =
       authorProfile?.name?.trim() || (authorPubkey ? shortNpub(safeNpub(authorPubkey)) : 'a member');
 
-    const cleanSnippet = e.targetContent ? decodeNameHeader(e.targetContent).text.trim() : '';
-    const snippet =
-      cleanSnippet ||
-      (e.targetType === 'user' ? 'Member removed from the community.' : 'Content removed by a moderator.');
+    // For retag actions, synthesize a snippet from newLabel when targetContent is absent.
+    let snippet: string;
+    if (e.action === 'retag' && e.newLabel) {
+      const labelCap = e.newLabel.charAt(0).toUpperCase() + e.newLabel.slice(1);
+      snippet = e.targetContent
+        ? decodeNameHeader(e.targetContent).text.trim() || `Re-labeled to ${labelCap}.`
+        : `Re-labeled to ${labelCap}.`;
+    } else {
+      const cleanSnippet = e.targetContent ? decodeNameHeader(e.targetContent).text.trim() : '';
+      snippet =
+        cleanSnippet ||
+        (e.targetType === 'user' ? 'Member removed from the community.' : 'Content removed by a moderator.');
+    }
 
     return {
       key: e.key,
@@ -177,6 +234,7 @@ function buildRows(
       actionLabel: shape.label,
       status: shape.status,
       at: relTime(e.timestamp, nowMs),
+      where: e.where,
       modName,
       modSeed: e.moderatorPubkey,
       modGradient: modProfile?.gradient ?? null,
@@ -195,9 +253,20 @@ function buildRows(
   });
 }
 
+/**
+ * Status pill colors. Per design: "the only red is danger."
+ * - Danger (Removed, Banned, Locked, Edited, Pinned) → danger fg/bg.
+ * - Neutral/muted (Restored, Unlocked, Unpinned) → textSecondary on surfaceAlt (no green).
+ */
 function statusColors(status: StatusKind): {fg: string; bg: string} {
-  if (status === 'Restored') return {fg: colors.success, bg: colors.successBg};
-  return {fg: colors.danger, bg: colors.dangerBg};
+  switch (status) {
+    case 'Restored':
+    case 'Unlocked':
+    case 'Unpinned':
+      return {fg: colors.textSecondary, bg: colors.surfaceAlt};
+    default:
+      return {fg: colors.danger, bg: colors.dangerBg};
+  }
 }
 
 // ── Identity dot ─────────────────────────────────────────────────────────────
@@ -231,23 +300,60 @@ function GuideCard({
   const updated = guideUpdatedAt ? ` · updated ${relTime(guideUpdatedAt, nowMs)} ago` : '';
   return (
     <View style={s.guideWrap}>
+      {/* Rounded, clipped card: the accent "spine" is a child (not a per-side border), so it
+          follows the 12px corner curve instead of squaring the corners — a React Native Android
+          quirk where mixing borderLeftWidth with borderRadius drops the rounding. */}
       <View style={s.guideCard}>
-        <Text style={s.guideEyebrow}>📌 FROM THE ORGANIZERS</Text>
-        <Text style={s.guideTitle}>{guideTitle}</Text>
-        <Text style={s.guideBody} numberOfLines={expanded ? undefined : 5}>
-          {guideText}
-        </Text>
-        <Pressable onPress={() => setExpanded(e => !e)} hitSlop={6} style={s.guideToggle}>
-          <Text style={s.guideToggleText}>
-            {expanded ? 'Show less' : 'Read full rules'}
-            <Text style={s.guideChevron}>{expanded ? '  ⌃' : '  ⌄'}</Text>
+        <View style={s.guideAccent} />
+        <View style={s.guideCardInner}>
+          <Text style={s.guideEyebrow}>📌 FROM THE ORGANIZERS</Text>
+          <Text style={s.guideTitle}>{guideTitle}</Text>
+          <Text style={s.guideBody} numberOfLines={expanded ? undefined : 5}>
+            {guideText}
           </Text>
-        </Pressable>
-        <View style={s.guideFooter}>
-          <Text style={s.guideMeta}>{`Set by the organizers${updated}`}</Text>
+          <Pressable onPress={() => setExpanded(e => !e)} hitSlop={6} style={s.guideToggle}>
+            <Text style={s.guideToggleText}>
+              {expanded ? 'Show less' : 'Read full rules'}
+              <Text style={s.guideChevron}>{expanded ? '  ⌃' : '  ⌄'}</Text>
+            </Text>
+          </Pressable>
+          <View style={s.guideFooter}>
+            <Text style={s.guideMeta}>{`Set by the organizers${updated}`}</Text>
+          </View>
         </View>
       </View>
     </View>
+  );
+}
+
+// ── Shared entry card body content ────────────────────────────────────────────
+
+/** The inner content of a log entry card, shared by grouped and timeline layouts. */
+function EntryCardContent({row}: {row: Row}): React.JSX.Element {
+  return (
+    <>
+      <View style={s.entryTopRow}>
+        <Text style={s.entryAction}>{row.actionLabel}</Text>
+        <View style={s.flex1} />
+        <Text style={s.entryAt}>{row.at}</Text>
+      </View>
+      <View style={s.entryModRow}>
+        <Dot size={18} gradient={row.modGradient} seed={row.modSeed} />
+        <Text style={s.entryModLine}>{`by ${row.modName}`}</Text>
+      </View>
+      <Text style={s.entrySnippet} numberOfLines={1}>
+        {row.snippet}
+      </Text>
+      {row.tags.length > 0 && (
+        <View style={s.entryTags}>
+          {row.tags.map(t => (
+            <View key={t} style={s.tagPill}>
+              <Text style={s.tagPillText}>{t}</Text>
+            </View>
+          ))}
+        </View>
+      )}
+    </>
   );
 }
 
@@ -260,48 +366,103 @@ function EntryCard({row, onOpen}: {row: Row; onOpen: () => void}): React.JSX.Ele
         <Text style={s.entryGlyph}>{row.glyph}</Text>
       </View>
       <View style={s.entryBody}>
-        <View style={s.entryTopRow}>
-          <Text style={s.entryAction}>{row.actionLabel}</Text>
-          <View style={s.flex1} />
-          <Text style={s.entryAt}>{row.at}</Text>
-        </View>
-        <View style={s.entryModRow}>
-          <Dot size={18} gradient={row.modGradient} seed={row.modSeed} />
-          <Text style={s.entryModLine}>{`by ${row.modName}`}</Text>
-        </View>
-        <Text style={s.entrySnippet} numberOfLines={1}>
-          {row.snippet}
-        </Text>
-        {row.tags.length > 0 && (
-          <View style={s.entryTags}>
-            {row.tags.map(t => (
-              <View key={t} style={s.tagPill}>
-                <Text style={s.tagPillText}>{t}</Text>
-              </View>
-            ))}
-          </View>
-        )}
+        <EntryCardContent row={row} />
       </View>
     </Pressable>
   );
 }
 
+// ── Timeline layout entry ─────────────────────────────────────────────────────
+
+/**
+ * A single row in the Timeline layout: a 30px-wide left rail with a 2px vertical connector
+ * line and a 28px rounded-square glyph node, and a full-width entry card to the right.
+ */
+function TimelineEntry({row, onOpen}: {row: Row; onOpen: () => void}): React.JSX.Element {
+  return (
+    <View style={s.timelineRow}>
+      {/* left rail: connector line + glyph node */}
+      <View style={s.timelineRail}>
+        <View style={s.timelineConnector} />
+        <View style={s.timelineNode}>
+          <Text style={s.timelineNodeGlyph}>{row.glyph}</Text>
+        </View>
+      </View>
+      {/* entry card to the right */}
+      <Pressable onPress={onOpen} style={s.timelineCard}>
+        <EntryCardContent row={row} />
+      </Pressable>
+    </View>
+  );
+}
+
 // ── Detail bottom-sheet ──────────────────────────────────────────────────────
+
+/** Build a `LogPostOpenInfo` from a row for the `onOpenLogPost` handoff. */
+function buildLogPostInfo(row: Row): LogPostOpenInfo {
+  const kindLabel =
+    row.targetType === 'comment'
+      ? 'Comment'
+      : row.status === 'Locked'
+      ? 'Locked thread'
+      : 'Post';
+
+  const bannerTone: 'removed' | 'intact' =
+    row.status === 'Removed' || row.status === 'Banned' ? 'removed' : 'intact';
+
+  const displayStatus = row.status === 'Banned' ? 'Removed' : row.status;
+  const bannerText = `${displayStatus} by ${row.modName}${row.where ? ' · ' + row.where : ''}`;
+
+  const composerClosed = row.status === 'Removed' || row.status === 'Banned' || row.status === 'Locked';
+  const closedText =
+    row.status === 'Locked'
+      ? 'This thread is locked.'
+      : 'Commenting is closed on removed content.';
+
+  return {
+    targetId: row.target,
+    targetType: row.targetType,
+    kindLabel,
+    bannerTone,
+    bannerText,
+    bannerReason: row.reason,
+    composerClosed,
+    closedText,
+  };
+}
 
 function DetailSheet({
   row,
   isModerator,
   onClose,
   onOpenPost,
+  onOpenLogPost,
   onRestore,
 }: {
   row: Row;
   isModerator: boolean;
   onClose: () => void;
   onOpenPost?: (targetId: string) => void;
+  onOpenLogPost?: (info: LogPostOpenInfo) => void;
   onRestore?: (targetId: string, targetType: ModTargetType, authorPubkey?: string) => void;
 }): React.JSX.Element {
   const sc = statusColors(row.status);
+
+  // Whether we can open a post/comment view — user bans have no post to open.
+  const canOpenPost = row.targetType !== 'user';
+
+  function handleOpenPost(): void {
+    if (!canOpenPost) return;
+    if (onOpenLogPost) {
+      onOpenLogPost(buildLogPostInfo(row));
+    } else if (onOpenPost) {
+      onOpenPost(row.target);
+    }
+  }
+
+  // Sub-line in the header: "{where} · {at} ago" or just "{at} ago".
+  const whereTime = `${row.where ? row.where + ' · ' : ''}${row.at} ago`;
+
   return (
     <Modal visible transparent animationType="slide" onRequestClose={onClose}>
       <View style={s.sheetRoot}>
@@ -318,7 +479,7 @@ function DetailSheet({
               </View>
               <View style={s.flex1}>
                 <Text style={s.sheetTitle}>{row.actionLabel}</Text>
-                <Text style={s.sheetWhere}>{`${row.at} ago`}</Text>
+                <Text style={s.sheetWhere}>{whereTime}</Text>
               </View>
             </View>
 
@@ -336,7 +497,7 @@ function DetailSheet({
             <Text style={s.sheetEyebrow}>REMOVED CONTENT</Text>
             <Pressable
               style={s.removedCard}
-              onPress={onOpenPost ? () => onOpenPost(row.target) : undefined}>
+              onPress={canOpenPost ? handleOpenPost : undefined}>
               <View style={s.removedAuthorRow}>
                 <Dot size={24} gradient={row.authorGradient} seed={row.authorSeed} />
                 <Text style={s.removedAuthorName}>{row.authorName}</Text>
@@ -346,7 +507,7 @@ function DetailSheet({
                 </View>
               </View>
               <Text style={s.removedSnippet}>{row.snippet}</Text>
-              {onOpenPost && (
+              {canOpenPost && (onOpenLogPost || onOpenPost) && (
                 <View style={s.removedViewRow}>
                   <Text style={s.removedViewText}>{`${row.viewLabel} ›`}</Text>
                 </View>
@@ -395,6 +556,37 @@ const CHIPS: {id: CatFilter; label: string}[] = [
   {id: 'other', label: 'Other'},
 ];
 
+// ── Layout toggle ─────────────────────────────────────────────────────────────
+
+type Layout = 'grouped' | 'timeline';
+
+function LayoutToggle({
+  layout,
+  onChange,
+}: {
+  layout: Layout;
+  onChange: (l: Layout) => void;
+}): React.JSX.Element {
+  return (
+    <View style={s.layoutToggle}>
+      <Pressable
+        onPress={() => onChange('grouped')}
+        style={[s.layoutBtn, layout === 'grouped' ? s.layoutBtnActive : s.layoutBtnInactive]}>
+        <Text style={[s.layoutBtnText, layout === 'grouped' ? s.layoutBtnTextActive : s.layoutBtnTextInactive]}>
+          Grouped
+        </Text>
+      </Pressable>
+      <Pressable
+        onPress={() => onChange('timeline')}
+        style={[s.layoutBtn, layout === 'timeline' ? s.layoutBtnActive : s.layoutBtnInactive]}>
+        <Text style={[s.layoutBtnText, layout === 'timeline' ? s.layoutBtnTextActive : s.layoutBtnTextInactive]}>
+          Timeline
+        </Text>
+      </Pressable>
+    </View>
+  );
+}
+
 // ── Screen ───────────────────────────────────────────────────────────────────
 
 export function GuideAndLog({
@@ -405,11 +597,13 @@ export function GuideAndLog({
   entries = [],
   getProfile,
   onOpenPost,
+  onOpenLogPost,
   onRestore,
 }: GuideAndLogProps): React.JSX.Element {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<CatFilter>('all');
   const [openKey, setOpenKey] = useState<string | null>(null);
+  const [layout, setLayout] = useState<Layout>('grouped');
 
   // One "now" per render keeps every relative timestamp consistent within a frame.
   const nowMs = Date.now();
@@ -421,7 +615,7 @@ export function GuideAndLog({
     return allRows.filter(r => {
       if (filter !== 'all' && r.cat !== filter) return false;
       if (!q) return true;
-      return [r.actionLabel, r.snippet, r.modName, r.authorName, ...r.tags]
+      return [r.actionLabel, r.snippet, r.modName, r.authorName, ...r.tags, r.where ?? '']
         .join(' ')
         .toLowerCase()
         .includes(q);
@@ -459,10 +653,12 @@ export function GuideAndLog({
           />
         )}
 
-        {/* mod log header + count */}
+        {/* mod log header + count + layout toggle */}
         <View style={s.logHeader}>
           <Text style={s.logHeading}>MODERATION LOG</Text>
           <Text style={s.logCount}>{countLabel}</Text>
+          <View style={s.flex1} />
+          <LayoutToggle layout={layout} onChange={setLayout} />
         </View>
 
         {/* search */}
@@ -498,12 +694,13 @@ export function GuideAndLog({
           })}
         </View>
 
-        {/* grouped timeline */}
-        {groups.length === 0 ? (
+        {/* entry list — Grouped or Timeline */}
+        {rows.length === 0 ? (
           <Text style={s.empty}>
             {total === 0 ? 'Nothing has been moderated yet.' : 'Nothing matches your search.'}
           </Text>
-        ) : (
+        ) : layout === 'grouped' ? (
+          /* ── Grouped layout ── */
           <View style={s.list}>
             {groups.map(g => (
               <View key={g.label}>
@@ -514,6 +711,13 @@ export function GuideAndLog({
                   ))}
                 </View>
               </View>
+            ))}
+          </View>
+        ) : (
+          /* ── Timeline layout ── */
+          <View style={s.timelineList}>
+            {rows.map(r => (
+              <TimelineEntry key={r.key} row={r} onOpen={() => setOpenKey(r.key)} />
             ))}
           </View>
         )}
@@ -529,6 +733,14 @@ export function GuideAndLog({
               ? targetId => {
                   setOpenKey(null);
                   onOpenPost(targetId);
+                }
+              : undefined
+          }
+          onOpenLogPost={
+            onOpenLogPost
+              ? info => {
+                  setOpenKey(null);
+                  onOpenLogPost(info);
                 }
               : undefined
           }
@@ -549,12 +761,20 @@ const s = StyleSheet.create({
   // organizer card
   guideWrap: {paddingHorizontal: 14, paddingTop: 14, paddingBottom: 4},
   guideCard: {
+    flexDirection: 'row',
     backgroundColor: colors.surfaceAlt,
     borderWidth: 1,
     borderColor: colors.border,
-    borderLeftWidth: 3,
-    borderLeftColor: colors.accent,
     borderRadius: 12,
+    overflow: 'hidden',
+  },
+  // Blue accent spine — a 3px-wide child clipped to the card's rounded corners.
+  guideAccent: {
+    width: 3,
+    backgroundColor: colors.accent,
+  },
+  guideCardInner: {
+    flex: 1,
     paddingVertical: 14,
     paddingHorizontal: 15,
   },
@@ -566,7 +786,7 @@ const s = StyleSheet.create({
     marginBottom: 8,
   },
   guideTitle: {fontSize: 17, fontWeight: '700', color: colors.textPrimary, marginBottom: 9},
-  guideBody: {fontSize: 14.5, lineHeight: 23.5, color: colors.textSecondary},
+  guideBody: {fontSize: 14.5, lineHeight: 23.49, color: colors.textSecondary},
   guideToggle: {marginTop: 11, alignSelf: 'flex-start'},
   guideToggleText: {fontSize: 13.5, fontWeight: '600', color: colors.accent},
   guideChevron: {fontSize: 11, color: colors.accent},
@@ -576,14 +796,23 @@ const s = StyleSheet.create({
   // mod log header
   logHeader: {
     flexDirection: 'row',
-    alignItems: 'baseline',
-    justifyContent: 'space-between',
+    alignItems: 'center',
     paddingHorizontal: 16,
     paddingTop: 16,
     paddingBottom: 9,
+    gap: 8,
   },
   logHeading: {fontSize: 11, color: colors.textMuted, fontWeight: '700', letterSpacing: 0.88},
   logCount: {fontSize: 11.5, color: colors.textMuted},
+
+  // layout toggle (segmented pill)
+  layoutToggle: {flexDirection: 'row', gap: 2},
+  layoutBtn: {borderRadius: 999, borderWidth: 1, paddingVertical: 3, paddingHorizontal: 9},
+  layoutBtnActive: {backgroundColor: colors.accent, borderColor: colors.accent},
+  layoutBtnInactive: {backgroundColor: 'transparent', borderColor: colors.borderLight},
+  layoutBtnText: {fontSize: 11.5, fontWeight: '600'},
+  layoutBtnTextActive: {color: '#ffffff'},
+  layoutBtnTextInactive: {color: colors.textSecondary},
 
   // search
   searchWrap: {paddingHorizontal: 14, paddingBottom: 10},
@@ -610,7 +839,7 @@ const s = StyleSheet.create({
   chipTextActive: {color: '#ffffff'},
   chipTextInactive: {color: colors.textSecondary},
 
-  // list
+  // grouped list
   list: {paddingHorizontal: 14, paddingBottom: 18},
   groupLabel: {
     fontSize: 11,
@@ -624,7 +853,7 @@ const s = StyleSheet.create({
   groupItems: {gap: 9, marginBottom: 16},
   empty: {textAlign: 'center', color: colors.textMuted, fontSize: 14, paddingVertical: 30, paddingHorizontal: 24},
 
-  // entry card
+  // entry card (grouped layout)
   entryCard: {
     flexDirection: 'row',
     gap: 11,
@@ -649,6 +878,8 @@ const s = StyleSheet.create({
   },
   entryGlyph: {fontSize: 15},
   entryBody: {flex: 1, minWidth: 0},
+
+  // entry card shared content (used in both grouped and timeline)
   entryTopRow: {flexDirection: 'row', alignItems: 'center', gap: 8},
   entryAction: {fontSize: 14.5, fontWeight: '600', color: colors.textPrimary},
   entryAt: {fontSize: 11.5, color: colors.textMuted},
@@ -661,7 +892,7 @@ const s = StyleSheet.create({
     marginTop: 9,
     fontSize: 13,
     color: colors.textSecondary,
-    lineHeight: 19,
+    lineHeight: 18.85,
     fontStyle: 'italic',
   },
   entryTags: {flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 10},
@@ -674,6 +905,49 @@ const s = StyleSheet.create({
     paddingHorizontal: 8,
   },
   tagPillText: {fontSize: 11, color: colors.textSecondary},
+
+  // timeline layout
+  timelineList: {paddingHorizontal: 14, paddingBottom: 18},
+  timelineRow: {flexDirection: 'row', gap: 0},
+  timelineRail: {
+    width: 30,
+    flexShrink: 0,
+    position: 'relative',
+  },
+  timelineConnector: {
+    position: 'absolute',
+    left: 14,
+    top: 0,
+    bottom: 0,
+    width: 2,
+    backgroundColor: colors.border,
+  },
+  timelineNode: {
+    position: 'relative',
+    zIndex: 1,
+    marginTop: 2,
+    width: 28,
+    height: 28,
+    borderRadius: 9,
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  timelineNodeGlyph: {fontSize: 14},
+  timelineCard: {
+    flex: 1,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 11,
+    paddingVertical: 12,
+    paddingHorizontal: 13,
+    marginBottom: 12,
+    marginLeft: 4,
+    minWidth: 0,
+  },
 
   // detail sheet
   sheetRoot: {flex: 1, justifyContent: 'flex-end'},
@@ -735,7 +1009,7 @@ const s = StyleSheet.create({
   removedAuthorName: {fontSize: 13, fontWeight: '600', color: colors.textSecondary},
   statusTag: {borderRadius: 999, paddingVertical: 2, paddingHorizontal: 8},
   statusTagText: {fontSize: 10, fontWeight: '700', letterSpacing: 0.4},
-  removedSnippet: {fontSize: 15, color: colors.textPrimary, lineHeight: 22.5, opacity: 0.85},
+  removedSnippet: {fontSize: 15, color: colors.textPrimary, lineHeight: 22.48, opacity: 0.85},
   removedViewRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -745,7 +1019,7 @@ const s = StyleSheet.create({
     borderTopColor: colors.border,
   },
   removedViewText: {color: colors.accent, fontSize: 12.5, fontWeight: '600'},
-  reasonText: {fontSize: 14.5, color: colors.textSecondary, lineHeight: 22.5},
+  reasonText: {fontSize: 14.5, color: colors.textSecondary, lineHeight: 22.48},
   modCard: {
     flexDirection: 'row',
     alignItems: 'center',

@@ -107,6 +107,8 @@ const INITIAL: AppSnapshot = {
   tagPolicy: DEFAULT_TAG_POLICY,
   allowVoice: false,
   bookmarkedPostIds: [],
+  lockedPostIds: [],
+  pinnedPostIds: [],
 };
 
 function App(): React.JSX.Element {
@@ -953,6 +955,7 @@ function App(): React.JSX.Element {
       }
       onGetGuide={() => runtimeRef.current?.getGuide() ?? null}
       onGetModLog={() => runtimeRef.current?.getModLog() ?? []}
+      onGetLogPost={targetId => runtimeRef.current?.getLogPost(targetId) ?? {item: null, thread: []}}
       onModeratePost={(postId, authorPubkey, action) => {
         if (action === 'hideUser') void runtimeRef.current?.moderatorHideUser(authorPubkey);
         else void runtimeRef.current?.moderatorHide(postId, authorPubkey);
@@ -964,6 +967,15 @@ function App(): React.JSX.Element {
         if (targetType === 'user') void runtimeRef.current?.moderatorUnhideUser(targetId);
         else void runtimeRef.current?.moderatorRestore(targetId, authorPubkey);
       }}
+      onModeratorLock={(postId, authorPubkey, lock) => {
+        void runtimeRef.current?.moderatorLockThread(postId, lock, authorPubkey);
+      }}
+      onModeratorRetag={(postId, authorPubkey, label) => {
+        void runtimeRef.current?.moderatorRetag(postId, label, authorPubkey);
+      }}
+      onModeratorPin={(postId, authorPubkey, pin) => {
+        void runtimeRef.current?.moderatorPin(postId, pin, authorPubkey);
+      }}
       draftStore={draftStoreRef.current}
       onSetDisplayName={name => { void runtimeRef.current?.setMyDisplayName(name); }}
       onSetGradient={spec => { void runtimeRef.current?.setMyGradient(spec); }}
@@ -972,6 +984,8 @@ function App(): React.JSX.Element {
       onPostVoice={voice => runtimeRef.current?.postVoice(voice) ?? Promise.resolve()}
       lastPublishError={snapshot.lastPublishError}
       bookmarkedPostIds={snapshot.bookmarkedPostIds}
+      lockedPostIds={snapshot.lockedPostIds}
+      pinnedPostIds={snapshot.pinnedPostIds}
       onToggleBookmark={(postId: string) => { void runtimeRef.current?.toggleBookmark(postId); }}
       onReportPost={(postId: string, authorPubkey: string) => {
         Alert.alert('Report to organizers', 'Why are you reporting this post?', [

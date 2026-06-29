@@ -11,10 +11,14 @@ import type {Event} from 'nostr-tools/pure';
 import {Kind} from '../nostr/events';
 import type {EventStore} from '../nostr/store';
 import {moderatorPubkeySet} from './moderators';
-import {reportedPostId, reportAction} from './report';
+import {reportedPostId, stiqActionOf} from './report';
+import type {PostLabel} from '../feed/labels';
+import {LABEL_NAMESPACE, isPostLabel} from '../feed/labels';
 import {isStiqComment} from '../feed/comments';
+import {messageChannelId, getChannel} from '../channels/channels';
+import {eventGroupId, groupState, GroupKind} from '../channels/groups';
 
-export type ModAction = 'hide' | 'restore';
+export type ModAction = 'hide' | 'restore' | 'lock' | 'unlock' | 'retag' | 'pin' | 'unpin';
 export type ModTargetType = 'post' | 'comment' | 'user';
 
 export interface ModLogEntry {
@@ -37,6 +41,11 @@ export interface ModLogEntry {
   /** NIP-56 report-type keyword (the e-tag's 3rd element, e.g. "spam"), when present. Surfaced
    * as a flair tag in the log UI. Absent for restores and user (mute-list) actions. */
   reportType?: string;
+  /** Channel or group display name, when the target is a channel/group message. Undefined for
+   * global-feed posts. Included in the search haystack. */
+  where?: string;
+  /** For 'retag' actions: the new label the moderator applied. */
+  newLabel?: PostLabel;
 }
 
 /** A comment is either a kind-1111 event or a hybrid kind-1 'stiq-comment' note. */
@@ -48,6 +57,35 @@ function targetTypeOf(store: EventStore, targetId: string): {type: ModTargetType
   const ev = store.getById(targetId);
   if (!ev) return {type: 'post'}; // not cached — assume post; refined if we ever see it
   return {type: isComment(ev) ? 'comment' : 'post', ev};
+}
+
+/**
+ * Resolve the channel/group display name for a cached target event, if it belongs to one.
+ * Returns undefined for global-feed posts.
+ */
+function resolveWhere(store: EventStore, ev: Event | undefined): string | undefined {
+  if (!ev) return undefined;
+  // NIP-53 channel message (kind 1311)
+  if (ev.kind === Kind.LiveChat) {
+    const coord = messageChannelId(ev);
+    if (coord) return getChannel(store, coord)?.name;
+  }
+  // NIP-29 group events (kind 9, 11, 12)
+  if (ev.kind === GroupKind.Chat || ev.kind === GroupKind.Thread || ev.kind === GroupKind.Reply) {
+    const gid = eventGroupId(ev);
+    if (gid) return groupState(store, gid)?.name;
+  }
+  return undefined;
+}
+
+/** Extract the retag label from a kind-1984 retag event's `l` tag. */
+function retagLabel(report: Event): PostLabel | undefined {
+  for (const tag of report.tags) {
+    if (tag[0] === 'l' && tag[2] === LABEL_NAMESPACE && tag[1] && isPostLabel(tag[1])) {
+      return tag[1] as PostLabel;
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -64,9 +102,18 @@ export function buildModLog(store: EventStore, npubs?: readonly string[]): ModLo
     const targetId = reportedPostId(r);
     if (!targetId) continue;
     const {type, ev} = targetTypeOf(store, targetId);
-    entries.push({
+    const stiqAction = stiqActionOf(r);
+
+    let action: ModAction;
+    if (stiqAction === null) {
+      action = 'hide';
+    } else {
+      action = stiqAction; // 'restore'|'lock'|'unlock'|'retag'|'pin'|'unpin'
+    }
+
+    const entry: ModLogEntry = {
       key: `${r.id}:${targetId}`,
-      action: reportAction(r),
+      action,
       targetType: type,
       target: targetId,
       targetAuthorPubkey: ev?.pubkey,
@@ -75,8 +122,15 @@ export function buildModLog(store: EventStore, npubs?: readonly string[]): ModLo
       moderatorNpub: nip19.npubEncode(r.pubkey),
       timestamp: r.created_at,
       reason: r.content || reportTypeOf(r),
-      reportType: reportTypeOf(r),
-    });
+      reportType: stiqAction === null ? reportTypeOf(r) : undefined,
+      where: resolveWhere(store, ev),
+    };
+
+    if (stiqAction === 'retag') {
+      entry.newLabel = retagLabel(r);
+    }
+
+    entries.push(entry);
   }
 
   // 2. kind-10000 mute lists → one "hide user" entry per muted pubkey in the latest list.
@@ -132,6 +186,8 @@ function matchesSearch(entry: ModLogEntry, q: string): boolean {
     entry.reason ?? '',
     entry.reportType ?? '',
     entry.targetAuthorPubkey ? safeNpub(entry.targetAuthorPubkey) : '',
+    entry.where ?? '',
+    entry.newLabel ?? '',
   ]
     .join(' ')
     .toLowerCase();

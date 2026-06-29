@@ -10,6 +10,7 @@ import {buildModeratedFeed} from '../moderation/filter';
 import {postTags} from './tags';
 import {scoreReactions, myVote as myVoteFor, reactionTarget, type VoteDirection} from './voting';
 import {LABEL_NAMESPACE, isPostLabel, type PostLabel} from './labels';
+import type {ModerationOverlay} from '../moderation/modActions';
 import {postIdentifier} from './identifier';
 import {Kind} from '../nostr/events';
 import {imageMetaFromEvent, type ImageMeta} from '../nostr/imeta';
@@ -174,6 +175,9 @@ export function buildFeed(
   viewerPubkey?: string,
   names?: DisplayNameStore,
   grads?: GradientStore,
+  /** Live moderator overlay: re-tag label overrides applied per item. (Pin-to-top ordering is
+   *  applied at the display layer after the hot/new sort, not here.) */
+  modOverlay?: ModerationOverlay,
 ): Feed {
   const {visible, moderationLog} = buildModeratedFeed(store, npubs);
 
@@ -264,11 +268,15 @@ export function buildFeed(
 
       // Identity key: everything that affects how this (immutable) post renders. On a match we
       // return the cached object so its reference is stable and React.memo skips the PostCard.
+      // A moderator re-tag overrides the post's own type label. Part of the cache key so a
+      // re-tag (or its reversal back to the author's label) re-renders this card.
+      const modLabel = modOverlay?.modLabels.get(post.id);
+
       const gradKey = gradient ? `${gradient.type}${gradient.angle}${gradient.stops.join('')}` : '';
       const pollKey = pollData
         ? `${pollData.total};${pollData.closed};${(pollData.myResponse ?? []).join(',')};${pollData.options.map(o => pollData!.counts[o.id] ?? 0).join(',')}`
         : '';
-      const key = `${scored.score}|${commentCount ?? ''}|${myVote ?? ''}|${name ?? ''}|${gradKey}|${pollKey}`;
+      const key = `${scored.score}|${commentCount ?? ''}|${myVote ?? ''}|${name ?? ''}|${gradKey}|${pollKey}|${modLabel ?? ''}`;
       const cached = _itemCache.get(post.id);
       if (cached && cached.key === key) {
         return cached.item;
@@ -276,6 +284,7 @@ export function buildFeed(
 
       const item = toFeedItem(post, scored.score, commentCount, myVote, scored.voteTimestamps, name, gradient);
       if (pollData) item.poll = pollData;
+      if (modLabel) item.label = modLabel;
       _itemCache.set(post.id, {key, item});
       return item;
     });

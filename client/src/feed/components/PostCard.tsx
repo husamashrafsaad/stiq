@@ -15,7 +15,7 @@ import {colors, radius, space, type as typeScale, weight} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {RichText} from './RichText';
 import {SendProgress} from './SendProgress';
-import {LABEL_META} from '../labels';
+import {LABEL_META, POST_LABELS, type PostLabel} from '../labels';
 import {PollCard} from './PollCard';
 import {VoicePlayer} from './VoicePlayer';
 
@@ -49,9 +49,14 @@ export interface PostCardProps {
   onOpenNostrPost?: (id: string) => void;
   moderator?: {
     hidden?: boolean;
+    locked?: boolean;
+    pinned?: boolean;
     onHide?: () => void;
     onRestore?: () => void;
     onHideUser?: () => void;
+    onLockThread?: () => void;
+    onRetag?: (label: PostLabel) => void;
+    onPin?: () => void;
   };
   isBookmarked?: boolean;
   onToggleBookmark?: () => void;
@@ -75,6 +80,7 @@ export const PostCard = React.memo(function PostCard({
 }: PostCardProps): React.JSX.Element {
   const labelMeta = item.label ? LABEL_META[item.label] : null;
   const [menuOpen, setMenuOpen] = useState(false);
+  const [retagOpen, setRetagOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [cwRevealed, setCwRevealed] = useState(false);
 
@@ -214,6 +220,49 @@ export const PostCard = React.memo(function PostCard({
                 <Text style={[s.menuItemText, s.menuDanger]}>Hide this user</Text>
               </Pressable>
             )}
+            {moderator?.onLockThread && (
+              <Pressable
+                style={s.menuItem}
+                onPress={() => { setMenuOpen(false); moderator.onLockThread?.(); }}>
+                <Text style={s.menuItemText}>{moderator.locked ? '🔓 Unlock thread' : '🔒 Lock thread'}</Text>
+              </Pressable>
+            )}
+            {moderator?.onRetag && (
+              <Pressable
+                style={s.menuItem}
+                onPress={() => { setMenuOpen(false); setRetagOpen(true); }}>
+                <Text style={s.menuItemText}>🏷️ Re-tag…</Text>
+              </Pressable>
+            )}
+            {moderator?.onPin && (
+              <Pressable
+                style={s.menuItem}
+                onPress={() => { setMenuOpen(false); moderator.onPin?.(); }}>
+                <Text style={s.menuItemText}>{moderator.pinned ? '📌 Unpin from top' : '📌 Pin to top'}</Text>
+              </Pressable>
+            )}
+          </View>
+        </Pressable>
+      </Modal>
+
+      {/* Re-tag sheet */}
+      <Modal visible={retagOpen} transparent animationType="fade" onRequestClose={() => setRetagOpen(false)}>
+        <Pressable style={s.menuOverlay} onPress={() => setRetagOpen(false)}>
+          <View style={s.retagSheet}>
+            <Text style={s.retagTitle}>Re-tag this post</Text>
+            <View style={s.retagChips}>
+              {POST_LABELS.map(label => {
+                const meta = LABEL_META[label];
+                return (
+                  <Pressable
+                    key={label}
+                    style={[s.retagChip, {backgroundColor: meta.bg}]}
+                    onPress={() => { setRetagOpen(false); moderator?.onRetag?.(label); }}>
+                    <Text style={[s.retagChipText, {color: meta.color}]}>{meta.text}</Text>
+                  </Pressable>
+                );
+              })}
+            </View>
           </View>
         </Pressable>
       </Modal>
@@ -224,6 +273,8 @@ export const PostCard = React.memo(function PostCard({
   prev.status === next.status &&
   (prev.moderator != null) === (next.moderator != null) &&
   prev.moderator?.hidden === next.moderator?.hidden &&
+  prev.moderator?.locked === next.moderator?.locked &&
+  prev.moderator?.pinned === next.moderator?.pinned &&
   prev.isBookmarked === next.isBookmarked &&
   prev.item.contentWarning === next.item.contentWarning);
 
@@ -302,4 +353,34 @@ const s = StyleSheet.create({
   menuItem: {paddingHorizontal: space.lg, paddingVertical: space.md},
   menuItemText: {color: colors.textPrimary, fontSize: typeScale.body},
   menuDanger: {color: colors.danger},
+  retagSheet: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.lg,
+    paddingVertical: space.lg,
+    paddingHorizontal: space.lg,
+    minWidth: 220,
+  },
+  retagTitle: {
+    color: colors.textSecondary,
+    fontSize: typeScale.label,
+    fontWeight: weight.semibold,
+    marginBottom: space.md,
+    textAlign: 'center',
+  },
+  retagChips: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: space.sm,
+    justifyContent: 'center',
+  },
+  retagChip: {
+    borderRadius: radius.pill,
+    paddingHorizontal: space.md,
+    paddingVertical: space.sm,
+  },
+  retagChipText: {
+    fontSize: typeScale.micro,
+    fontWeight: weight.bold,
+    letterSpacing: 0.6,
+  },
 });
