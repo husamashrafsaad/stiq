@@ -32,6 +32,20 @@ describe('thread builder', () => {
     expect(flattenThread(tree).map(n => n.event.id)).toEqual(['c1', 'c2', 'c3']);
   });
 
+  it('excludes author\'s-note pins — a note lives in its own block, never in the thread', () => {
+    const store = new InMemoryEventStore();
+    store.save(comment('c1', 'p1', 'p1', 1));
+    // An author's-note pin: a kind-1111 on the same post, carrying the stiq-pin marker.
+    store.save({
+      id: 'note1', pubkey: 'a', created_at: 2, kind: 1111,
+      tags: [['E', 'p1', '', 'a'], ['e', 'p1', '', 'a'], ['stiq-pin', 'p1']],
+      content: "author's note", sig: 's',
+    });
+    const tree = buildThread(store, 'p1');
+    expect(tree.map(n => n.event.id)).toEqual(['c1']); // note1 is NOT a thread comment
+    expect(countComments(tree)).toBe(1);
+  });
+
   it('hides descendants of a collapsed node', () => {
     const store = new InMemoryEventStore();
     store.save(comment('c1', 'p1', 'p1', 1));

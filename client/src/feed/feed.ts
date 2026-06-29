@@ -15,6 +15,7 @@ import {Kind} from '../nostr/events';
 import {imageMetaFromEvent, type ImageMeta} from '../nostr/imeta';
 import {parsePoll, tallyVotes, type PollType} from './polls';
 import {commentRootId, isStiqComment} from './comments';
+import {isPinnedComment} from './pinned';
 import {decodeGradientHeader, decodeNameHeader, type DisplayNameStore} from '../profile/displayName';
 import type {GradientStore} from '../profile/gradientIdentity';
 import type {GradientSpec} from '../media/gradient';
@@ -221,8 +222,9 @@ export function buildFeed(
   for (const ev of kind1Posts) {
     if (isStiqComment(ev)) stiqComments.push(ev);
   }
+  // Author's-note pins are not comments — keep them out of the "N ideas" count.
   const allComments = [
-    ...store.query({kinds: [Kind.Comment]}),
+    ...store.query({kinds: [Kind.Comment]}).filter(c => !isPinnedComment(c)),
     ...stiqComments,
   ];
   const countMap = new Map<string, number>();

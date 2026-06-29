@@ -49,6 +49,15 @@ function isPinnedFor(event: Event, postId: string, postAuthor: string): boolean 
   return event.tags.some(t => t[0] === PIN_MARKER && t[1] === postId);
 }
 
+/**
+ * True if a comment is an author's-note pin (carries the stiq-pin marker), regardless of which
+ * post it targets. Used by the thread builder and comment counter to keep notes OUT of the
+ * regular comment list — a note lives exclusively in the author's-note block, never as a reply.
+ */
+export function isPinnedComment(event: Event): boolean {
+  return event.kind === Kind.Comment && event.tags.some(t => t[0] === PIN_MARKER);
+}
+
 export interface PinnedCommentHistory {
   /** Most recent pinned comment (shown at top of post page). */
   latest: Event | null;

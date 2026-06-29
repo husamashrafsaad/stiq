@@ -8,6 +8,7 @@ import type {Event} from 'nostr-tools/pure';
 import {Kind} from '../nostr/events';
 import type {EventStore} from '../nostr/store';
 import {commentParentId, commentRootId, isStiqComment} from './comments';
+import {isPinnedComment} from './pinned';
 
 export interface CommentNode {
   event: Event;
@@ -25,8 +26,9 @@ export function buildThread(store: EventStore, rootPostId: string): CommentNode[
   for (const ev of kind1Posts) {
     if (isStiqComment(ev)) stiqComments.push(ev);
   }
+  // Exclude author's-note pins: they render in the dedicated note block, never as thread comments.
   const comments = [...kind1111, ...stiqComments].filter(
-    comment => commentRootId(comment) === rootPostId,
+    comment => commentRootId(comment) === rootPostId && !isPinnedComment(comment),
   );
 
   const byParent = new Map<string, Event[]>();
