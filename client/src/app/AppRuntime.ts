@@ -27,6 +27,7 @@ import {buildFeed, type Feed, type FeedItem} from '../feed/feed';
 import {publishPost, publishArticle} from '../feed/compose';
 import {getMediaService} from '../media/mediaService';
 import {MediaSettingsStore} from '../media/mediaSettings';
+import {TorSettingsStore, type TorConnectionPrefs} from '../tor/torSettings';
 import type {ImageMeta} from '../nostr/imeta';
 import type {PostLabel} from '../feed/labels';
 import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
@@ -262,6 +263,8 @@ export class AppRuntime {
   private readonly requestedNaddrs = new Set<string>();
   /** User-configurable Blossom upload endpoint (persisted; overrides the build default). */
   private readonly mediaSettings: MediaSettingsStore;
+  /** User-configurable Tor connection mode (persisted; steers the connect cascade in App.tsx). */
+  private readonly torSettings: TorSettingsStore;
 
   // ── Version-keyed caches ───────────────────────────────────────────────────────────────────────
   // These memoize expensive recomputes that run on every getSnapshot() call. Each cache is
@@ -322,6 +325,7 @@ export class AppRuntime {
     this.displayNames = new DisplayNameStore(deps.secureStorage);
     this.gradients = new GradientStore(deps.secureStorage);
     this.mediaSettings = new MediaSettingsStore(deps.secureStorage);
+    this.torSettings = new TorSettingsStore(deps.secureStorage);
     this.autolock = new AutoLock(deps.autoLockMs);
     this.autolock.onChange(() => this.emit());
 
@@ -372,6 +376,7 @@ export class AppRuntime {
     await this.displayNames.load();
     await this.gradients.load();
     await this.mediaSettings.load();
+    await this.torSettings.load();
     await this.loadSentMessages();
     this.joinedGroups = new Set(await loadJoinedGroups());
     // Rebuild DM conversations from persisted gift wraps so messages survive a restart.
@@ -1823,6 +1828,17 @@ export class AppRuntime {
   async setBlossomEndpoint(url: string): Promise<void> {
     await this.mediaSettings.setEndpoint(url);
     this.emit(); // refresh any UI that reflects upload availability
+  }
+
+  /** The user's Tor connection preferences (mode + advanced overrides). */
+  getTorConnectionPrefs(): TorConnectionPrefs {
+    return this.torSettings.getPrefs();
+  }
+
+  /** Persist new Tor connection preferences (normalized). The caller triggers the reconnect. */
+  async setTorConnectionPrefs(prefs: TorConnectionPrefs): Promise<void> {
+    await this.torSettings.setPrefs(prefs);
+    this.emit(); // refresh the Settings status row (mode label)
   }
 
   /**

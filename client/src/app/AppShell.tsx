@@ -18,6 +18,7 @@ import {resolveScreen} from './route';
 import {OnboardingScreen} from './screens/OnboardingScreen';
 import {LockScreen} from './screens/LockScreen';
 import {MainScreen} from './screens/MainScreen';
+import {ConnectionOverlay} from './screens/ConnectionOverlay';
 import type {Session} from '../onboarding/enrollment';
 import type {PinnedCommentHistory} from '../feed/pinned';
 import type {DraftStoreApi} from '../feed/drafts';
@@ -140,6 +141,20 @@ export interface AppShellProps {
   onGetBlossomEndpoint?: () => string;
   /** Persist a new Blossom upload endpoint. */
   onSetBlossomEndpoint?: (url: string) => void;
+  /** Live bootstrap progress (percent + transport) for the connecting overlay. */
+  bootstrapProgress?: import('../tor/types').TorProgress | null;
+  /** Whether a user-visible connect is in flight (gates the connecting overlay). */
+  showConnecting?: boolean;
+  /** Re-run the connect cascade under the current prefs (overlay Retry + on-launch). */
+  onReconnect?: () => void;
+  /** Dismiss the overlay and open Settings so the user can pick a different mode. */
+  onOpenConnectionSettings?: () => void;
+  /** Register a callback that opens the Settings modal (invoked by onOpenConnectionSettings). */
+  registerOpenSettings?: (open: () => void) => void;
+  /** Read the user's Tor connection preferences (mode + advanced). */
+  onGetConnectionPrefs?: () => import('../tor/torSettings').TorConnectionPrefs;
+  /** Persist new Tor connection prefs AND reconnect under them. */
+  onApplyConnectionPrefs?: (prefs: import('../tor/torSettings').TorConnectionPrefs) => void;
   /** Active community's tag policy (organizer-defined). */
   tagPolicy?: TagPolicy;
   /** Whether the organizer allows NIP-A0 voice messages. */
@@ -192,23 +207,27 @@ export interface AppShellProps {
 
 export function AppShell(props: AppShellProps): React.JSX.Element {
   const screen = resolveScreen({enrolled: props.enrolled, lock: props.lock, pinEnabled: props.pinEnabled});
-  switch (screen) {
-    case 'onboarding':
-      return (
-        <OnboardingScreen
-          connection={props.connection}
-          onEnroll={props.onEnroll}
-          onAutoExchange={props.onAutoExchange}
-          incomingJoinCode={props.incomingJoinCode}
-          onJoinCodeConsumed={props.onJoinCodeConsumed}
-          incomingResponseCode={props.incomingResponseCode}
-          onResponseCodeConsumed={props.onResponseCodeConsumed}
-        />
-      );
-    case 'lock':
-      return <LockScreen onSubmitPin={props.onSubmitPin} />;
-    case 'feed':
-      return (
+
+  // The active screen. Rendered inside a fragment so the connecting overlay can float above it
+  // (and above onboarding/lock) — it auto-dismisses on connect, so a normal session is unaffected.
+  const renderScreen = (): React.JSX.Element | null => {
+    switch (screen) {
+      case 'onboarding':
+        return (
+          <OnboardingScreen
+            connection={props.connection}
+            onEnroll={props.onEnroll}
+            onAutoExchange={props.onAutoExchange}
+            incomingJoinCode={props.incomingJoinCode}
+            onJoinCodeConsumed={props.onJoinCodeConsumed}
+            incomingResponseCode={props.incomingResponseCode}
+            onResponseCodeConsumed={props.onResponseCodeConsumed}
+          />
+        );
+      case 'lock':
+        return <LockScreen onSubmitPin={props.onSubmitPin} />;
+      case 'feed':
+        return (
         <MainScreen
           feed={props.feed}
           inbox={props.inbox}
@@ -269,6 +288,9 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onAddIdentity={props.onAddIdentity}
           onGetBlossomEndpoint={props.onGetBlossomEndpoint}
           onSetBlossomEndpoint={props.onSetBlossomEndpoint}
+          onGetConnectionPrefs={props.onGetConnectionPrefs}
+          onApplyConnectionPrefs={props.onApplyConnectionPrefs}
+          registerOpenSettings={props.registerOpenSettings}
           tagPolicy={props.tagPolicy}
           allowVoice={props.allowVoice}
           onPostVoice={props.onPostVoice}
@@ -304,6 +326,22 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onOpenGroup={props.onOpenGroup}
           onCloseGroup={props.onCloseGroup}
         />
-      );
-  }
+        );
+      default:
+        return null;
+    }
+  };
+
+  return (
+    <>
+      {renderScreen()}
+      <ConnectionOverlay
+        connection={props.connection}
+        progress={props.bootstrapProgress ?? null}
+        show={props.showConnecting ?? false}
+        onRetry={props.onReconnect ?? (() => undefined)}
+        onOpenConnectionSettings={props.onOpenConnectionSettings ?? (() => undefined)}
+      />
+    </>
+  );
 }
