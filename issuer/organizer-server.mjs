@@ -500,19 +500,22 @@ const server = createServer(async (req, res) => {
   if (req.method === 'POST' && url.pathname === '/api/invite') {
     const code = makeCode();
     const inv  = loadInvites();
-    inv[code]  = {used: false, createdAt: new Date().toISOString()};
+    // Store the entire join code (the full "key"), not just the 12-char invite code, so the
+    // invites list can re-surface it later. It also captures the config in force at mint time.
+    inv[code]  = {used: false, createdAt: new Date().toISOString(), joinCode: buildJoinCode(code)};
     saveInvites(inv);
-    return json(res, {code});
+    return json(res, {code, joinCode: inv[code].joinCode});
   }
 
   // Mint an invite AND the single join code that bundles relay + issuer key + organizer
   // pubkey + invite — the one code a member copies/pastes or scans.
   if (req.method === 'POST' && url.pathname === '/api/join') {
-    const code = makeCode();
-    const inv  = loadInvites();
-    inv[code]  = {used: false, createdAt: new Date().toISOString()};
-    saveInvites(inv);
+    const code     = makeCode();
     const joinCode = buildJoinCode(code);
+    const inv      = loadInvites();
+    // Persist the full join code alongside the invite so it survives in the invites list.
+    inv[code]      = {used: false, createdAt: new Date().toISOString(), joinCode};
+    saveInvites(inv);
     return json(res, {code, joinCode, joinUrl: 'stiq://join?c=' + encodeURIComponent(joinCode)});
   }
 
@@ -521,7 +524,14 @@ const server = createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && url.pathname === '/api/invites') {
-    return json(res, {invites: loadInvites()});
+    // Ensure every entry carries its full join code; rebuild it for legacy invites stored
+    // before join codes were persisted (best-effort, from the current config).
+    const inv = loadInvites();
+    const out = {};
+    for (const [code, info] of Object.entries(inv)) {
+      out[code] = {...info, joinCode: info.joinCode || buildJoinCode(code)};
+    }
+    return json(res, {invites: out});
   }
 
   if (req.method === 'DELETE' && url.pathname.startsWith('/api/invite/')) {

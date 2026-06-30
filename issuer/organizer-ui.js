@@ -69,6 +69,9 @@ async function genInvite() {
   }
 }
 
+// Full join code per invite (code → "stiq:join:1:…"), captured for the per-row Copy button.
+var inviteJoinCodes = {};
+
 async function loadInvites() {
   var r = await fetch('/api/invites');
   var d = await r.json();
@@ -76,12 +79,14 @@ async function loadInvites() {
     return b[1].createdAt < a[1].createdAt ? -1 : 1;
   });
   document.getElementById('inv-count').textContent = entries.length;
+  inviteJoinCodes = {};
   var rows = '';
   if (entries.length === 0) {
     rows = '<tr><td colspan="4" style="color:var(--mu);padding:16px 8px">No invites yet.</td></tr>';
   } else {
     for (var i = 0; i < entries.length; i++) {
       var code = entries[i][0], info = entries[i][1];
+      if (info.joinCode) inviteJoinCodes[code] = info.joinCode;
       var cls  = info.used ? 'used' : 'live';
       var stat = info.used ? 'Used' : 'Active';
       var date = new Date(info.createdAt).toLocaleDateString();
@@ -89,11 +94,26 @@ async function loadInvites() {
         + '<td class="' + cls + '">' + esc(code) + '</td>'
         + '<td class="' + cls + '">' + stat + '</td>'
         + '<td style="color:var(--mu)">' + date + '</td>'
-        + '<td><button class="btn danger sm" onclick="revokeInvite(\'' + esc(code) + '\')">Revoke</button></td>'
+        + '<td style="white-space:nowrap">'
+        +   '<button class="btn ghost sm" onclick="copyJoin(\'' + esc(code) + '\', this)">Copy full code</button> '
+        +   '<button class="btn danger sm" onclick="revokeInvite(\'' + esc(code) + '\')">Revoke</button>'
+        + '</td>'
         + '</tr>';
     }
   }
   document.getElementById('inv-body').innerHTML = rows;
+}
+
+// Copy the entire join code for one invite (looked up by short code to avoid escaping the long string in HTML).
+function copyJoin(code, btn) {
+  var jc = inviteJoinCodes[code];
+  if (!jc) return;
+  copyText(jc);
+  if (btn) {
+    var prev = btn.textContent;
+    btn.textContent = 'Copied!';
+    setTimeout(function () { btn.textContent = prev; }, 1200);
+  }
 }
 
 async function revokeInvite(code) {
