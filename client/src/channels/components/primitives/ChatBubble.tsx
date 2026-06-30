@@ -9,6 +9,8 @@ import {Pressable, StyleSheet, Text, View} from 'react-native';
 import type {GradientSpec} from '../../../media/gradient';
 import {RichText} from '../../../feed/components/RichText';
 import {GradientAvatar} from '../../../ui/GradientAvatar';
+import {decodeNameHeader} from '../../../profile/displayName';
+import {paragraphAlign} from '../../../ui/textDirection';
 import {colors, ctAvatar, ctWeight} from '../../tokens';
 
 const BODY = 15.5;
@@ -42,13 +44,18 @@ export function ChatBubble({
     </Pressable>
   ) : null;
 
+  // Align the TEXT inside the bubble to its own first-strong direction (decoded past the identity
+  // header) — the bubble background and mine-vs-theirs row layout are unchanged. RichText also
+  // applies per-paragraph direction for multi-paragraph messages.
+  const bodyAlign = paragraphAlign(decodeNameHeader(content).text);
+
   if (mine) {
     return (
       <View style={s.mineRow}>
         {more}
         <View style={[s.bubble, s.mine]}>
           {quote ? <View style={s.quote}>{quote}</View> : null}
-          <RichText content={content} style={s.textMine} />
+          <RichText content={content} style={[s.textMine, bodyAlign]} />
         </View>
       </View>
     );
@@ -64,7 +71,7 @@ export function ChatBubble({
         ) : null}
         <View style={[s.bubble, s.theirs]}>
           {quote ? <View style={s.quote}>{quote}</View> : null}
-          <RichText content={content} style={s.text} />
+          <RichText content={content} style={[s.text, bodyAlign]} />
         </View>
       </View>
       {more}

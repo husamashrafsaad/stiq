@@ -185,6 +185,11 @@ function App(): React.JSX.Element {
         if (code) {
           setIncomingJoinCode(code);
         }
+      } else if (parsed.hostname === 'channel') {
+        // A private-space invite link: stiq://channel/<id>#k=<key>&e=<epoch>. Pass the RAW url so
+        // the runtime can split the fragment itself (the key never reaches a server) — it stores
+        // any carried E2E key, then joins. No-op until the runtime is enrolled/ready.
+        void runtimeRef.current?.acceptInviteLink(url);
       }
     } catch {
       // malformed URL — ignore
@@ -744,6 +749,9 @@ function App(): React.JSX.Element {
             {kinds: [39005], '#h': [groupId]},
           ]),
         unsubscribeGroup: groupId => relay?.closeSub(`group:${groupId}`),
+        // Pull-to-refresh: re-run the relay's feed reconciliation. Resolves immediately when the
+        // relay isn't connected yet so the spinner never hangs.
+        resyncFeed: () => relay?.resyncFeed() ?? Promise.resolve(),
       });
       runtimeRef.current = runtime;
 
@@ -1328,6 +1336,7 @@ function App(): React.JSX.Element {
           {text: 'Cancel', style: 'cancel'},
         ]);
       }}
+      onRefreshFeed={() => runtimeRef.current?.refreshFeed() ?? Promise.resolve()}
       onLoadCommunities={handleLoadCommunities}
       onSwitchCommunity={id => { void handleSwitchCommunity(id); }}
       onLoadKeySlots={handleLoadKeySlots}

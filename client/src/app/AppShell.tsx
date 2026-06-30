@@ -198,6 +198,8 @@ export interface AppShellProps {
   onToggleBookmark?: (postId: string) => void;
   /** Report a post to the organizers. */
   onReportPost?: (postId: string, authorPubkey: string) => void;
+  /** Pull-to-refresh: re-run the NIP-77 feed reconciliation against the relay. */
+  onRefreshFeed?: () => Promise<void>;
 
   // ── NIP-29 managed groups ──
   groups?: import('../channels/groups').GroupSummary[];
@@ -346,6 +348,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           pinnedPostIds={props.pinnedPostIds}
           onToggleBookmark={props.onToggleBookmark}
           onReportPost={props.onReportPost}
+          onRefreshFeed={props.onRefreshFeed}
           groups={props.groups}
           relaySupportsNip29={props.relaySupportsNip29}
           onCreateGroup={props.onCreateGroup}

@@ -16,6 +16,7 @@ import {classifyUrl, prettyDomain, stripTrackingParams} from '../../util/url';
 import {ImagePlaceholderCard} from './ImagePlaceholderCard';
 import {NostrLinkPreview, type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {decodeNameHeader} from '../../profile/displayName';
+import {dirAlign, firstStrongDir} from '../../ui/textDirection';
 import type {ImageMeta} from '../../nostr/imeta';
 
 /** NIP-21/27: a nostr:npub…/nprofile… mention → a short @handle for the chip. */
@@ -120,7 +121,9 @@ function renderLine(line: string, key: string, onLinkPress: (url: string, title:
   if (h) {
     const level = (h[1] ?? '#').length;
     const hStyle = level === 1 ? s.h1 : level === 2 ? s.h2 : s.h3;
-    return <Text style={hStyle}>{renderInline(h[2] ?? '', key, onLinkPress)}</Text>;
+    // A heading is its own <Text>, so it carries its own first-strong direction (Arabic heading
+    // right-aligns RTL, English heading stays LTR) independent of the surrounding paragraphs.
+    return <Text style={[hStyle, dirAlign(firstStrongDir(h[2] ?? ''))]}>{renderInline(h[2] ?? '', key, onLinkPress)}</Text>;
   }
   return renderInline(line, key, onLinkPress);
 }
@@ -169,8 +172,11 @@ export function RichText({
   let textBlock: React.ReactNode = null;
   if (hasText && asParagraphs) {
     const paras = text.split(/\n{2,}/).filter(p => p.trim().length > 0);
+    // PER-PARAGRAPH direction: each block resolves its OWN first-strong direction so an Arabic
+    // paragraph right-aligns RTL while an adjacent English paragraph stays left-aligned LTR. The
+    // inline runs (bold/link/mention) inherit it as children of this directional <Text>.
     textBlock = paras.map((para, pi) => (
-      <Text key={`p${pi}`} style={[style, pi < paras.length - 1 ? {marginBottom: paragraphSpacing} : null]}>
+      <Text key={`p${pi}`} style={[style, dirAlign(firstStrongDir(para)), pi < paras.length - 1 ? {marginBottom: paragraphSpacing} : null]}>
         {para.split('\n').map((line, li) => (
           <Text key={li}>{li > 0 ? '\n' : ''}{renderLine(line, `p${pi}l${li}`, onLinkPress)}</Text>
         ))}
@@ -179,9 +185,11 @@ export function RichText({
   } else if (hasText) {
     // A flowed preview collapses newlines into spaces so the teaser fills every line instead of
     // breaking early (matches the mockup's white-space:normal cards). Unflowed bodies keep breaks.
+    // This is a single collapsed <Text>, so it can carry only one direction — use the first
+    // paragraph's first-strong direction (the teaser's lead).
     const lines = (flow ? text.replace(/\s*\n+\s*/g, ' ') : text).split('\n');
     textBlock = (
-      <Text style={style} numberOfLines={numberOfLines}>
+      <Text style={[style, dirAlign(firstStrongDir(text))]} numberOfLines={numberOfLines}>
         {lines.map((line, li) => (
           <Text key={li}>{li > 0 ? '\n' : ''}{renderLine(line, `l${li}`, onLinkPress)}</Text>
         ))}

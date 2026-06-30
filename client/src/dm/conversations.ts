@@ -4,6 +4,7 @@
  * never persisted; this is pure grouping over in-memory messages.
  */
 import {nip19} from 'nostr-tools';
+import {isBlocked} from './blocklist';
 import type {DirectMessage} from './dm';
 
 export interface Conversation {
@@ -17,6 +18,10 @@ export interface Conversation {
 export function buildConversations(messages: DirectMessage[]): Conversation[] {
   const byPeer = new Map<string, DirectMessage[]>();
   for (const message of messages) {
+    // Local DM block: drop messages from blocked peers so their conversation never surfaces and
+    // their new DMs stay hidden. isBlocked() reads an in-memory set synchronously (false until the
+    // blocklist hydrates), so an un-loaded set simply means "nothing blocked yet".
+    if (isBlocked(message.sender)) continue;
     const bucket = byPeer.get(message.sender);
     if (bucket) {
       bucket.push(message);

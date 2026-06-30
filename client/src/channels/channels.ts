@@ -17,6 +17,9 @@ import type {UnsignedEvent} from '../keys/keystore';
 import type {Signer} from '../feed/compose';
 import type {GradientSpec} from '../media/gradient';
 import {encodeGradient, decodeGradient} from '../media/gradient';
+import {encryptForSpace, type SpaceKey} from './groupCrypto';
+
+export type {SpaceKey};
 
 export interface ChannelMetadata {
   name: string;
@@ -105,16 +108,44 @@ export function createChannel(signer: Signer, meta: ChannelMetadata): Promise<Ev
   return signer.sign(buildChannelCreate(meta));
 }
 
-export function buildChannelMessage(channelCoordinate: string, content: string): UnsignedEvent {
+/**
+ * Wrap a body for the wire: NIP-44-encrypt under `enc.key` (+ encryption marker tags) for a private
+ * space, else return plaintext untouched. Mirrors groups.ts/sealBody so private channels never leak
+ * plaintext to the relay. NOTE: NIP-53 channels are public by design today (no `private` flag on
+ * ChannelMetadata), so `enc` is currently never passed — this keeps the path ready + unit-testable.
+ */
+function sealBody(content: string, enc?: SpaceKey): {content: string; tags: string[][]} {
+  if (!enc) return {content, tags: []};
+  return {
+    content: encryptForSpace(content, enc.key),
+    tags: [['encrypted', 'nip44'], ['ke', String(enc.epoch)]],
+  };
+}
+
+/** The encryption epoch a channel message was sealed under (its `['ke', n]` tag), or null. */
+export function channelMessageEpoch(event: Event): number | null {
+  if (!event.tags.some(t => t[0] === 'encrypted' && t[1] === 'nip44')) return null;
+  const ke = event.tags.find(t => t[0] === 'ke' && t[1] !== undefined)?.[1];
+  if (ke === undefined) return null;
+  const n = Number(ke);
+  return Number.isInteger(n) && n >= 0 ? n : null;
+}
+
+export function buildChannelMessage(
+  channelCoordinate: string,
+  content: string,
+  enc?: SpaceKey,
+): UnsignedEvent {
   const trimmed = content.trim();
   if (!trimmed) {
     throw new Error('channel message is empty');
   }
+  const sealed = sealBody(trimmed, enc);
   return {
     kind: Kind.LiveChat,
     created_at: Math.floor(Date.now() / 1000),
-    tags: [['a', channelCoordinate, '', 'root']],
-    content: trimmed,
+    tags: [['a', channelCoordinate, '', 'root'], ...sealed.tags],
+    content: sealed.content,
   };
 }
 
@@ -137,19 +168,22 @@ export function buildChannelMessageEdit(
   channelCoordinate: string,
   originalId: string,
   content: string,
+  enc?: SpaceKey,
 ): UnsignedEvent {
   const trimmed = content.trim();
   if (!trimmed) {
     throw new Error('channel message is empty');
   }
+  const sealed = sealBody(trimmed, enc);
   return {
     kind: Kind.LiveChat,
     created_at: Math.floor(Date.now() / 1000),
     tags: [
       ['a', channelCoordinate, '', 'root'],
       ['e', originalId, '', 'edit'],
+      ...sealed.tags,
     ],
-    content: trimmed,
+    content: sealed.content,
   };
 }
 

@@ -52,6 +52,7 @@ import {
   buildChannelMessageEdit,
   buildChannelEdit,
   channelMessages,
+  channelMessageEpoch,
   messageChannelId,
   parseChannel,
   type Channel,
@@ -85,13 +86,29 @@ import {
   groupState as groupStateOf,
   groupChatMessages as groupChatMessagesOf,
   groupRepliesByParent,
+  messageEpoch,
   newGroupId,
   type GroupMeta,
   type GroupSummary,
   type GroupState,
 } from '../channels/groups';
 import {loadJoinedGroups, saveJoinedGroups} from '../channels/groupMembership';
-import {buildInviteLink} from '../channels/invite';
+import {
+  loadEncryptedSpaces,
+  addEncryptedSpace,
+  isEncryptedSpace,
+} from '../channels/encryptedSpaces';
+import {buildInviteLink, parseInviteLink} from '../channels/invite';
+import {
+  decryptForSpace,
+  mintGroupKey,
+  parseKeyDelivery,
+  setSpaceKeyStorage,
+  storeSpaceKey,
+  loadSpaceKey,
+  currentEpoch as currentSpaceEpoch,
+  type SpaceKey,
+} from '../channels/groupCrypto';
 import {Kind} from '../nostr/events';
 import {buildConversations, type Conversation} from '../dm/conversations';
 import type {DirectMessage} from '../dm/dm';
@@ -211,6 +228,11 @@ export interface AppRuntimeDeps {
   subscribeGroup?: (groupId: string) => void;
   /** Close a group-scoped subscription opened by subscribeGroup. */
   unsubscribeGroup?: (groupId: string) => void;
+  /**
+   * Manual pull-to-refresh: re-run the relay's feed reconciliation now. Resolves when the round
+   * completes (NIP-77 negentropy or the legacy feed REQ). Absent / disconnected → no-op.
+   */
+  resyncFeed?: () => Promise<void>;
 }
 
 export interface AppSnapshot {
@@ -313,6 +335,25 @@ export class AppRuntime {
    * what makes a created/joined group appear and survive a restart. Loaded in init().
    */
   private joinedGroups = new Set<string>();
+  /**
+   * In-memory private-space E2E key cache for SYNCHRONOUS decrypt-on-read (the SecureStorage is
+   * async, but getGroupMessages/getChannelMessages must return decrypted Events synchronously
+   * during render). Keyed `<spaceId>:<epoch>` → 32-byte key; the highest epoch per space is tracked
+   * in `_spaceEpoch`. Hydrated from the keystore when a private space opens (openGroup) and when a
+   * key arrives (invite/join/delivery). Mirrors the joinedGroups hydration pattern, but the keys are
+   * SECRET so they are sourced from / persisted to the keystore, never AsyncStorage.
+   */
+  private readonly _spaceKeyCache = new Map<string, Uint8Array>();
+  private readonly _spaceEpoch = new Map<string, number>();
+  /**
+   * Provenance of each cached epoch key delivered via kind-30079 (keyed `<spaceId>:<epoch>`):
+   * whether it came from the group owner, and the delivery's created_at. Used to decide whether a
+   * later authorized delivery for the SAME epoch should replace the cached key (owner-wins, else
+   * latest-created-at) rather than silently ignoring a legitimate admin rotation. Locally-minted
+   * keys (createGroup/rotateSpaceKey/invite) have no entry — they're never overwritten by a remote
+   * delivery for the same epoch since `has(cacheKey)` short-circuits before unwrap.
+   */
+  private readonly _spaceKeyDeliveryMeta = new Map<string, {fromOwner: boolean; createdAt: number}>();
   /** Media uploaded this session, keyed by URL, so post() can re-attach its NIP-94 imeta. */
   private readonly uploadedMedia = new Map<string, ImageMeta>();
   /**
@@ -385,6 +426,9 @@ export class AppRuntime {
     this.gradients = new GradientStore(deps.secureStorage);
     this.mediaSettings = new MediaSettingsStore(deps.secureStorage);
     this.torSettings = new TorSettingsStore(deps.secureStorage);
+    // Wire private-space E2E keys to the hardware-backed secure storage (secrets — never AsyncStorage).
+    // No-op when storage is absent (builds without the native keystore): private spaces just can't decrypt.
+    setSpaceKeyStorage(deps.secureStorage);
     this.autolock = new AutoLock(deps.autoLockMs);
     this.autolock.onChange(() => this.emit());
 
@@ -438,6 +482,9 @@ export class AppRuntime {
     await this.torSettings.load();
     await this.loadSentMessages();
     this.joinedGroups = new Set(await loadJoinedGroups());
+    // Hydrate the LOCAL "spaces I treat as encrypted" set so isEncryptedSpace() is synchronous and
+    // outgoingSeal is fail-closed from the first render — independent of the relay's 39000.
+    await loadEncryptedSpaces();
     // Rebuild DM conversations from persisted gift wraps so messages survive a restart.
     // (refreshInbox emits its own snapshot; falls through to emit() below when not enrolled.)
     if (this.enrolled) {
@@ -547,6 +594,20 @@ export class AppRuntime {
     //    so without this the relay never re-streams our groups' 39002 member lists and they
     //    vanish from the UI after a reconnect/restart.
     this.resubscribeGroups();
+  }
+
+  /**
+   * Manual pull-to-refresh: re-run the relay's feed reconciliation now and resolve when it
+   * completes. Delegates to the live relay's resyncFeed; resolves immediately (no throw) when the
+   * relay is absent or disconnected, so the UI spinner always clears. New events stream into the
+   * cache via the normal ingest path, re-rendering the feed.
+   */
+  async refreshFeed(): Promise<void> {
+    try {
+      await this.deps.resyncFeed?.();
+    } catch {
+      // A failed reconciliation falls back inside the relay; never surface it as a spinner hang.
+    }
   }
 
   /** Open the scoped relay subscription for each remembered group (idempotent). */
@@ -1142,7 +1203,13 @@ export class AppRuntime {
   }
 
   getChannelMessages(channelId: string): Event[] {
-    const msgs = channelMessages(this.deps.store, channelId);
+    let msgs = channelMessages(this.deps.store, channelId);
+    // NIP-53 channels are public today (no `private` flag), so messages are plaintext. Defensive
+    // E2E guard: if any channel message ever carries the encrypted marker, decrypt it with this
+    // space's cached key (none today), and HIDE anything we can't decrypt — never render ciphertext.
+    if (msgs.some(m => channelMessageEpoch(m) !== null)) {
+      msgs = this.decryptSpaceMessages(msgs, channelId);
+    }
     // Honour the channel owner's hides within their own channel.
     const owner = channelOwnerOf(channelId);
     if (!owner) return msgs;
@@ -1209,10 +1276,22 @@ export class AppRuntime {
     ) {
       return;
     }
-    const {name} = decodeNameHeader(event.content);
-    if (name) void this.displayNames.learn(event.pubkey, name, event.created_at);
-    const wire = decodeGradientHeader(event.content);
-    if (wire) void this.gradients.learn(event.pubkey, wire, event.created_at);
+    // FIX 4: a private-group kind-9 carries CIPHERTEXT in `content` (its header is encrypted under the
+    // space key). Running decodeNameHeader over ciphertext would poison displayNames with garbage, so
+    // skip it here; the name is learned post-decrypt in decryptSpaceMessages → learnNameFromContent.
+    if (event.kind === GroupKind.Chat && event.tags.some(t => t[0] === 'encrypted' && t[1] === 'nip44')) {
+      return;
+    }
+    this.learnNameFromContent(event.pubkey, event.content, event.created_at);
+  }
+
+  /** Learn an author's display name + gradient from already-PLAINTEXT content (shared by the
+   * plaintext path and the post-decrypt private-space path). */
+  private learnNameFromContent(pubkey: string, content: string, createdAt: number): void {
+    const {name} = decodeNameHeader(content);
+    if (name) void this.displayNames.learn(pubkey, name, createdAt);
+    const wire = decodeGradientHeader(content);
+    if (wire) void this.gradients.learn(pubkey, wire, createdAt);
   }
 
   /** The viewer's own gradient (null → render the seed-derived default). */
@@ -1478,14 +1557,168 @@ export class AppRuntime {
 
   // ── NIP-29 managed groups ─────────────────────────────────────────────────────────────────
 
+  // ── private-space E2E key cache (decrypt-on-read) ──────────────────────────────────────────────
+
+  /**
+   * Whether a group is PRIVATE (E2E-encrypted). Broadcast groups are public by design, so even if
+   * flagged private they are NOT encrypted (the user picked broadcast = public reach). A NIP-53
+   * channel is never private today (no `private` flag), so this only ever returns true for groups.
+   */
+  private isPrivateSpace(groupId: string): boolean {
+    const st = groupStateOf(this.deps.store, groupId);
+    return !!st?.private && !st.broadcast;
+  }
+
+  /** Put a key into the in-memory cache + track the highest epoch (synchronous side). */
+  private cacheSpaceKeyInMemory(spaceId: string, epoch: number, key: Uint8Array): void {
+    this._spaceKeyCache.set(`${spaceId}:${epoch}`, key);
+    const cur = this._spaceEpoch.get(spaceId);
+    if (cur === undefined || epoch > cur) this._spaceEpoch.set(spaceId, epoch);
+  }
+
+  /**
+   * Persist a freshly-obtained space key (keystore) AND populate the in-memory cache so render can
+   * read it synchronously. Idempotent. The key is a secret — only ever stored via the keystore.
+   */
+  private async cacheSpaceKey(spaceId: string, epoch: number, key: Uint8Array): Promise<void> {
+    this.cacheSpaceKeyInMemory(spaceId, epoch, key);
+    await storeSpaceKey(spaceId, epoch, key);
+  }
+
+  /**
+   * Hydrate every stored epoch key for a space into the in-memory cache (called when the space
+   * opens, before its messages render). Walks epochs 0..currentEpoch so old-epoch messages stay
+   * decryptable after rotation. No-op when nothing is stored.
+   */
+  private async hydrateSpaceKeys(spaceId: string): Promise<void> {
+    // Retry any key deliveries dropped before this group's owner/admin state was known (startup, and
+    // deliveries that raced ahead of state) — the persisted state is now available to verify them.
+    this.reprocessPendingKeyDeliveries(spaceId);
+    const top = await currentSpaceEpoch(spaceId);
+    if (top < 0) return;
+    for (let e = 0; e <= top; e++) {
+      if (this._spaceKeyCache.has(`${spaceId}:${e}`)) continue;
+      const key = await loadSpaceKey(spaceId, e);
+      if (key) this.cacheSpaceKeyInMemory(spaceId, e, key);
+    }
+    // Re-render now that the keys are in memory and messages can decrypt.
+    this.emit();
+  }
+
+  /** The latest space key for OUTGOING messages, or undefined when none is cached (not a member). */
+  private outgoingSpaceKey(spaceId: string): SpaceKey | undefined {
+    const epoch = this._spaceEpoch.get(spaceId);
+    if (epoch === undefined) return undefined;
+    const key = this._spaceKeyCache.get(`${spaceId}:${epoch}`);
+    return key ? {key, epoch} : undefined;
+  }
+
+  /**
+   * Decide whether an incoming AUTHORIZED kind-30079 delivery should REPLACE the key already cached
+   * for the same `(spaceId, epoch)`. Owner-signed deliveries win over admin ones; among same-source
+   * deliveries the latest by created_at wins. A locally-minted key (no provenance entry) is treated
+   * as owner-equivalent and is never overwritten by a remote same-epoch delivery (our own copy is
+   * authoritative for keys we minted). Prevents a legitimate admin rotation from being silently
+   * dropped while stopping a stale/duplicate delivery from clobbering a good key.
+   */
+  private shouldReplaceSpaceKey(
+    cacheKey: string,
+    delivery: {sender: string},
+    senderIsOwner: boolean,
+    createdAt: number,
+  ): boolean {
+    const prev = this._spaceKeyDeliveryMeta.get(cacheKey);
+    // No provenance → the cached key was minted locally (our own) → keep it.
+    if (!prev) return false;
+    // Owner trumps admin.
+    if (senderIsOwner && !prev.fromOwner) return true;
+    if (!senderIsOwner && prev.fromOwner) return false;
+    // Same authority tier → prefer the newer delivery.
+    return createdAt > prev.createdAt;
+  }
+
+  /**
+   * Resolve the encryption key for an OUTGOING message in `groupId`, FAIL-CLOSED and RELAY-INDEPENDENT.
+   *
+   * The classification must NOT trust the relay's 39000 alone (it can be absent during the
+   * create→send window, or stripped by a malicious relay). So:
+   *  1. If we HOLD a key for this space → ALWAYS encrypt under it (`{enc}`). This is authoritative:
+   *     possessing a space key means the space is encrypted, regardless of what 39000 says.
+   *  2. Else if the space is private (relay 39000) OR locally marked encrypted (`isEncryptedSpace`)
+   *     → BLOCK the send (`{blocked: true}`). We never fall through to plaintext for a space we
+   *     believe is encrypted but whose key hasn't hydrated/arrived yet — that would leak to the relay.
+   *  3. Else (genuinely public/broadcast) → `{}` → plaintext, byte-identical to before.
+   */
+  private outgoingSeal(groupId: string): {enc?: SpaceKey; blocked?: boolean} {
+    const key = this.outgoingSpaceKey(groupId);
+    if (key) return {enc: key}; // we hold a key → always encrypt (relay-independent)
+    if (this.isPrivateSpace(groupId) || isEncryptedSpace(groupId)) return {blocked: true};
+    return {}; // genuinely public → plaintext
+  }
+
+  /**
+   * Decrypt-on-read transform for a private/encrypted space's messages. For each event tagged
+   * `['encrypted','nip44']`, look up its `ke`-epoch key in the cache and replace `content` with the
+   * plaintext, then learn the author's name from the DECRYPTED header.
+   *
+   * NEVER RENDER CIPHERTEXT: for a space we treat as encrypted (private per 39000 OR locally marked
+   * encrypted), we push ONLY successfully-decrypted messages. Anything else is HIDDEN —
+   *  - a message whose `['encrypted','nip44']`/`ke` tag was stripped (epoch === null) — a malicious
+   *    relay can't downgrade an encrypted space to leak/forge a "plaintext" message;
+   *  - a message whose epoch key we don't hold; or
+   *  - a message that fails to decrypt (tampered / wrong key).
+   * A member missing a key sees the space minus those messages, never ciphertext, never a crash.
+   */
+  private decryptSpaceMessages(events: Event[], spaceId: string): Event[] {
+    // Relay-independent classification: a space is encrypted if 39000 says private OR we locally
+    // marked it (key obtained). For such spaces, undecryptable == hidden (no plaintext pass-through).
+    const encrypted = this.isPrivateSpace(spaceId) || isEncryptedSpace(spaceId);
+    const out: Event[] = [];
+    for (const ev of events) {
+      const epoch = messageEpoch(ev);
+      if (epoch === null) {
+        // Tag absent. For an encrypted space this is a stripped/forged message → HIDE (never render
+        // raw content as text). For a genuinely public space, pass plaintext through unchanged.
+        if (!encrypted) out.push(ev);
+        continue;
+      }
+      const key = this._spaceKeyCache.get(`${spaceId}:${epoch}`);
+      if (!key) continue; // no key for this epoch — hide
+      try {
+        const plaintext = decryptForSpace(ev.content, key);
+        // Learn the author's name/gradient from the DECRYPTED header (the raw ciphertext was skipped
+        // in learnNameFrom to avoid poisoning displayNames — see FIX 4).
+        this.learnNameFromContent(ev.pubkey, plaintext, ev.created_at);
+        out.push({...ev, content: plaintext});
+      } catch {
+        // undecryptable (tampered / wrong key) — hide rather than render ciphertext
+      }
+    }
+    return out;
+  }
+
   /**
    * Create a relay-managed group (NIP-29) and return its id. The relay validates the 9007, makes
    * the creator owner+admin, and emits the 39000-39003 state the client will fetch. Returns null
    * if not enrolled.
+   *
+   * For a PRIVATE (non-broadcast) group, mint the shared E2E key at epoch 0 and store it so the
+   * creator can immediately encrypt/decrypt; it is later delivered to members via the invite link.
    */
   async createGroup(meta: GroupMeta = {}): Promise<string | null> {
     if (!this.identity) return null;
     const groupId = newGroupId();
+    // Mint + store the space key for a private group (broadcast stays public/plaintext).
+    // CRITICAL: cache the key in memory + mark the space encrypted SYNCHRONOUSLY (before the first
+    // await / any publish) so the creator can NEVER plaintext-send in the create→send window even if
+    // the relay's 39000 hasn't arrived. cacheSpaceKeyInMemory is sync; the keystore write + the
+    // AsyncStorage write are awaited but the in-memory state (cache + isEncryptedSpace) is set first.
+    if (meta.private && !meta.broadcast) {
+      const key = mintGroupKey();
+      this.cacheSpaceKeyInMemory(groupId, 0, key); // synchronous — closes the create→send race
+      void addEncryptedSpace(groupId); // in-memory mark is synchronous; persist best-effort
+      await storeSpaceKey(groupId, 0, key); // persist the secret to the keystore
+    }
     const event = await this.identity.sign(buildGroupCreate(groupId, meta));
     await this.publishOptimistic(event);
     // Subscribe so the relay's emitted 39000-39003 state flows in and the group shows up.
@@ -1509,18 +1742,88 @@ export class AppRuntime {
     await this.untrackGroup(groupId);
   }
 
-  /** Admin action: add (or, with asAdmin, promote) a user to a group. */
+  /** Admin action: add (or, with asAdmin, promote) a user to a group. For a private/encrypted space,
+   * deliver the CURRENT-epoch key to the new member so they can immediately read + post. */
   async addGroupMember(groupId: string, pubkey: string, asAdmin = false): Promise<void> {
     if (!this.identity) return;
     const event = await this.identity.sign(buildGroupAddUser(groupId, pubkey, asAdmin));
     await this.publishOptimistic(event);
+    // KEY THE NEW MEMBER (availability + closes the stale-invite leak): an admin silently adding a
+    // member must hand them the current key, else they can never decrypt/post. Delivering the CURRENT
+    // epoch — not an old one a removed member still holds — is what closes the leak where a joiner
+    // posts under a stale epoch. Reuses rotateSpaceKey's wrap/deliver path (deliverSpaceKeyTo).
+    if (this.isPrivateSpace(groupId) || isEncryptedSpace(groupId)) {
+      await this.deliverCurrentSpaceKeyTo(groupId, pubkey);
+    }
   }
 
-  /** Admin action: remove (kick) a user from a group. */
+  /**
+   * Wrap + publish the CURRENT-epoch space key to `member` as a kind-30079 delivery. Self-delivery is
+   * skipped (we hold our own copy). No-op when no key is cached (we can't key someone we can't read).
+   * Best-effort: a failed publish doesn't throw — the member re-ingests on a later sync.
+   */
+  private async deliverCurrentSpaceKeyTo(groupId: string, member: string): Promise<void> {
+    if (!this.identity || member === this.myPubkey) return;
+    const current = this.outgoingSpaceKey(groupId);
+    if (!current) return; // no key cached → nothing to deliver
+    try {
+      const delivery = await this.identity.wrapSpaceKeyFor(groupId, current.epoch, current.key, member);
+      await this.publishOptimistic(delivery);
+    } catch {
+      // best effort — the new member picks the key up from the replaceable delivery on later sync
+    }
+  }
+
+  /** Admin action: remove (kick) a user from a group. Rotates the E2E key for a private space. */
   async kickGroupMember(groupId: string, pubkey: string): Promise<void> {
     if (!this.identity) return;
     const event = await this.identity.sign(buildGroupRemoveUser(groupId, pubkey));
     await this.publishOptimistic(event);
+    // For a PRIVATE space, rotate the shared key so the removed member can't read post-removal
+    // messages. Mint epoch+1, store it locally, and deliver it (NIP-44-wrapped per member) to every
+    // REMAINING member. New messages use the new epoch; the removed member lacks the new key.
+    if (this.isPrivateSpace(groupId) || isEncryptedSpace(groupId)) {
+      await this.rotateSpaceKey(groupId, pubkey);
+    }
+  }
+
+  /**
+   * Mint a new-epoch E2E key for a private space and re-distribute it to each remaining member via a
+   * per-member NIP-44-wrapped kind-30079 delivery event. `removed` is excluded from delivery (and so
+   * never receives the new key). Self-delivery is skipped — we already store our own copy locally.
+   *
+   * Best-effort: a delivery that fails to publish doesn't block the rotation; that member will pick
+   * up the new key from the addressable (replaceable) delivery event on a later sync, or via a fresh
+   * invite. Old-epoch keys are retained so pre-rotation history stays readable.
+   *
+   * KNOWN LIMITATION (not fully solved here): two different admins rotating CONCURRENTLY can each mint
+   * a DIFFERENT key for the same epoch number → divergent keys and message loss for messages sealed
+   * under the loser's key. The owner-wins replacement in shouldReplaceSpaceKey reduces but does not
+   * eliminate this (two admins racing produce two admin-tier keys). The clean resolution is an OWNER
+   * re-key: the owner mints the next epoch and redelivers, and shouldReplaceSpaceKey makes the
+   * owner's delivery authoritative, converging everyone onto one key.
+   */
+  private async rotateSpaceKey(groupId: string, removed: string): Promise<void> {
+    if (!this.identity) return;
+    const prevEpoch = await currentSpaceEpoch(groupId);
+    const newEpoch = Math.max(0, prevEpoch) + 1;
+    const newKey = mintGroupKey();
+    // Store + cache locally first so OUR new messages immediately use the new epoch.
+    await this.cacheSpaceKey(groupId, newEpoch, newKey);
+
+    const remaining = groupMembersOf(this.deps.store, groupId).filter(
+      pk => pk !== removed && pk !== this.myPubkey,
+    );
+    // 0 remaining members → nothing to deliver; the local mint+store above is sufficient.
+    if (remaining.length === 0) return;
+    for (const member of remaining) {
+      try {
+        const delivery = await this.identity.wrapSpaceKeyFor(groupId, newEpoch, newKey, member);
+        await this.publishOptimistic(delivery);
+      } catch {
+        // a single member's delivery failing must not abort the rotation
+      }
+    }
   }
 
   /** Admin action: edit a group's metadata/access. */
@@ -1567,9 +1870,18 @@ export class AppRuntime {
     await this.addGroupMember(groupId, pubkey, false);
   }
 
-  /** Admin action: deny a pending join request (relay clears it from the pending set). */
+  /**
+   * Admin action: deny a pending join request (relay clears it from the pending set).
+   *
+   * Does NOT rotate the space key: the denied user was never a member and never received the key, so
+   * rotating would be a spurious, costly re-key (a fresh per-member delivery to everyone) that
+   * protects against nothing. Publishes the 9001 remove (which clears the pending entry) directly,
+   * bypassing kickGroupMember's rotation.
+   */
   async denyJoin(groupId: string, pubkey: string): Promise<void> {
-    await this.kickGroupMember(groupId, pubkey);
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupRemoveUser(groupId, pubkey));
+    await this.publishOptimistic(event);
   }
 
   /** Owner action: delete the group entirely, and drop it from this user's list. */
@@ -1594,24 +1906,59 @@ export class AppRuntime {
    */
   async inviteToGroup(groupId: string, recipientPubkey: string): Promise<void> {
     const name = groupStateOf(this.deps.store, groupId)?.name ?? 'a private channel';
-    const link = buildInviteLink(groupId);
+    // For an encrypted space, carry the current E2E key in the invite's URL FRAGMENT so the recipient
+    // can decrypt immediately on join. The fragment is never sent to a server (the DM is itself
+    // E2E to the recipient). Public groups get the plain link unchanged. Relay-independent: if we
+    // hold a key (private per 39000 OR locally marked encrypted) we carry it.
+    const enc =
+      this.isPrivateSpace(groupId) || isEncryptedSpace(groupId)
+        ? this.outgoingSpaceKey(groupId)
+        : undefined;
+    const link = buildInviteLink(groupId, enc);
     await this.sendDM(recipientPubkey, `You're invited to join "${name}" on Stiq.\n${link}`);
+  }
+
+  /**
+   * Accept an invite LINK: parse it, store any carried E2E key (so the space decrypts immediately),
+   * then join. Use this for the deep-link / pasted-link path. Returns the space id (or null when the
+   * link is unrecognisable). The key fragment, if present, never leaves the device.
+   */
+  async acceptInviteLink(url: string): Promise<string | null> {
+    const parsed = parseInviteLink(url);
+    if (!parsed) return null;
+    if (parsed.key && parsed.epoch !== undefined) {
+      // We received a space key via the invite fragment → this space is encrypted. Mark it locally
+      // (relay-independent) BEFORE joining so any immediate send is fail-closed, and cache the key.
+      await addEncryptedSpace(parsed.spaceId);
+      await this.cacheSpaceKey(parsed.spaceId, parsed.epoch, parsed.key);
+    }
+    await this.joinGroup(parsed.spaceId);
+    return parsed.spaceId;
   }
 
   /** Send a chat message into a group (relay accepts it only from members). `replyTo` quotes a parent. */
   async postToGroup(groupId: string, content: string, replyTo?: string): Promise<void> {
     if (!this.identity) return;
-    // Carry the sender's relay-blind identity (name + gradient) inside the message — group
-    // authored cards (private/broadcast channels) and chat bubbles render it for every member.
-    const event = await this.identity.sign(buildGroupChat(groupId, this.withMyName(content), replyTo));
+    // FAIL-CLOSED: a private space with no key blocks the send rather than leaking plaintext.
+    const {enc, blocked} = this.outgoingSeal(groupId);
+    if (blocked) return;
+    // Carry the sender's relay-blind identity (name + gradient) INSIDE the body — so for a private
+    // group the display name is encrypted too (the relay can't read who said what). For a private
+    // space the whole body is then NIP-44-sealed under the current epoch key; public/broadcast stay
+    // plaintext (enc undefined → byte-identical to before).
+    const event = await this.identity.sign(
+      buildGroupChat(groupId, this.withMyName(content), replyTo, enc),
+    );
     await this.publishOptimistic(event);
   }
 
   /** Author edit of one of your group messages — position-preserving (folds over the original). */
   async editGroupMessage(groupId: string, originalId: string, content: string): Promise<void> {
     if (!this.identity) return;
+    const {enc, blocked} = this.outgoingSeal(groupId);
+    if (blocked) return; // fail-closed
     const event = await this.identity.sign(
-      buildGroupChatEdit(groupId, originalId, this.withMyName(content)),
+      buildGroupChatEdit(groupId, originalId, this.withMyName(content), enc),
     );
     await this.publishOptimistic(event);
   }
@@ -1619,7 +1966,13 @@ export class AppRuntime {
   /** Send a threaded reply (kind 12) to a parent message in a group. */
   async replyToGroupMessage(groupId: string, parentId: string, content: string): Promise<void> {
     if (!this.identity) return;
-    const event = await this.identity.sign(buildGroupReply(groupId, parentId, content));
+    const {enc, blocked} = this.outgoingSeal(groupId);
+    if (blocked) return; // fail-closed
+    // For a PRIVATE space, carry the sender's identity header inside the (encrypted) body so the
+    // author name is hidden from the relay too. Public groups keep their exact prior behaviour
+    // (bare content, no name header) to stay byte-identical.
+    const body = enc ? this.withMyName(content) : content;
+    const event = await this.identity.sign(buildGroupReply(groupId, parentId, body, enc));
     await this.publishOptimistic(event);
   }
 
@@ -1658,14 +2011,23 @@ export class AppRuntime {
     return this.myPubkey ? isGroupOwnerOf(this.deps.store, groupId, this.myPubkey) : false;
   }
 
-  /** Group chat messages (kind 9) from cache, oldest first. */
+  /** Group chat messages (kind 9) from cache, oldest first; decrypted in place for private spaces. */
   getGroupMessages(groupId: string): Event[] {
-    return groupChatMessagesOf(this.deps.store, groupId);
+    const msgs = groupChatMessagesOf(this.deps.store, groupId);
+    // Decrypt-on-read: for a space we treat as encrypted (relay 39000 private OR locally marked),
+    // replace each encrypted message's content with plaintext and HIDE anything undecryptable (incl.
+    // a stripped-tag message). Public/broadcast groups are untouched (plaintext pass-through).
+    return this.isPrivateSpace(groupId) || isEncryptedSpace(groupId)
+      ? this.decryptSpaceMessages(msgs, groupId)
+      : msgs;
   }
 
   /** Open a group's scoped relay subscription (chat + state) while its view is on screen. */
   openGroup(groupId: string): void {
     this.deps.subscribeGroup?.(groupId);
+    // Pull this space's E2E keys into the in-memory cache so its messages decrypt on render.
+    // Relay-independent: hydrate for a 39000-private OR a locally-marked encrypted space.
+    if (this.isPrivateSpace(groupId) || isEncryptedSpace(groupId)) void this.hydrateSpaceKeys(groupId);
   }
 
   /** Close a group's scoped subscription. */
@@ -2038,6 +2400,67 @@ export class AppRuntime {
   }
 
   /**
+   * Accept a kind-30079 space-key delivery IF its sender is the group owner/admin (per relay-signed
+   * 39000/39001), then unwrap + cache the key. SENDER AUTH is confidentiality-critical: a 30079 from
+   * any pubkey would let a hostile peer inject a key (MITM) or lock us out. If the owner/admin set
+   * isn't known yet we DROP — reprocessPendingKeyDeliveries() retries from the persisted store once
+   * that state arrives, so a delivery that raced ahead of the group state isn't lost forever.
+   *
+   * Trust boundary (per the shipped "encrypted-at-rest" model): the owner/admin set is relay-signed,
+   * so a malicious relay could forge it — fully hiding content from a hostile relay is out of scope
+   * for NIP-29 relay-managed groups (the relay also controls membership). The guarantee here is: the
+   * relay only ever stores ciphertext, and arbitrary pubkeys / non-members cannot inject a key.
+   */
+  private processKeyDelivery(event: Event): void {
+    if (!this.identity || !this.myPubkey) return;
+    const delivery = parseKeyDelivery(event);
+    if (!delivery || delivery.recipient !== this.myPubkey) return;
+    const owner = groupStateOf(this.deps.store, delivery.spaceId)?.owner;
+    const admins = groupAdminsOf(this.deps.store, delivery.spaceId);
+    const senderIsOwner = !!owner && delivery.sender === owner;
+    const senderIsAdmin = admins.includes(delivery.sender);
+    if (!senderIsOwner && !senderIsAdmin) return; // unauth or unknown owner/admin set → drop (retried on state sync)
+    // For a NEW epoch always accept; for a same-epoch already cached, only a more-authoritative
+    // delivery (owner's, else newer) may overwrite, so a stale/duplicate can't clobber a good key.
+    const cacheKey = `${delivery.spaceId}:${delivery.epoch}`;
+    if (this._spaceKeyCache.has(cacheKey) && !this.shouldReplaceSpaceKey(cacheKey, delivery, senderIsOwner, event.created_at)) {
+      return;
+    }
+    const senderPk = delivery.sender;
+    const createdAt = event.created_at;
+    const spaceId = delivery.spaceId;
+    const epoch = delivery.epoch;
+    void this.identity
+      .unwrapSpaceKey(delivery.blob, senderPk)
+      .then(async key => {
+        // Only after a VALID (authorized + unwrappable) delivery: mark the space encrypted locally
+        // (so outgoingSeal stays fail-closed even if 39000 is stripped) and cache the key.
+        this._spaceKeyDeliveryMeta.set(cacheKey, {fromOwner: senderIsOwner, createdAt});
+        await addEncryptedSpace(spaceId);
+        await this.cacheSpaceKey(spaceId, epoch, key);
+      })
+      .then(() => this.emit())
+      .catch(() => {
+        /* not for us / tampered — ignore */
+      });
+  }
+
+  /**
+   * Re-run processKeyDelivery over every persisted kind-30079 addressed to me for `spaceId`. Called
+   * when the group's 39000/39001 state arrives (live) and from hydrateSpaceKeys (startup/open), so a
+   * delivery dropped while the owner/admin set was unknown is accepted the moment it can be verified —
+   * otherwise it'd be lost forever (onEvent fires once, the store dedupes by id, `since` blocks a
+   * re-stream), bricking a freshly-added member. Idempotent.
+   */
+  private reprocessPendingKeyDeliveries(spaceId: string): void {
+    if (!this.identity || !this.myPubkey) return;
+    for (const ev of this.deps.store.query({kinds: [Kind.SpaceKeyDelivery]})) {
+      const d = parseKeyDelivery(ev);
+      if (d && d.recipient === this.myPubkey && d.spaceId === spaceId) this.processKeyDelivery(ev);
+    }
+  }
+
+  /**
    * Call for each individual event received from the relay.
    * Refreshes the feed (same as notifyStoreChanged) and fires local notifications
    * for gift-wrapped DMs, channel broadcasts, and replies to the user's own posts.
@@ -2062,6 +2485,20 @@ export class AppRuntime {
         this.emit();
         return;
       }
+    }
+
+    // Private-space E2E key delivery (kind 30079) addressed to me: authenticate the sender, unwrap
+    // with my secret key, and cache the key so the space's new-epoch messages start decrypting.
+    if (event.kind === Kind.SpaceKeyDelivery) {
+      this.processKeyDelivery(event);
+      return;
+    }
+    // When a group's owner/admin state (39000/39001) arrives, RE-PROCESS any key deliveries that were
+    // dropped earlier because the sender couldn't yet be verified — so a 30079 that raced ahead of the
+    // group state isn't lost (which would otherwise brick a freshly-added member's access).
+    if (event.kind === GroupKind.Metadata || event.kind === GroupKind.Admins) {
+      const sid = event.tags.find(t => t[0] === 'd')?.[1];
+      if (sid) this.reprocessPendingKeyDeliveries(sid);
     }
 
     if (event.kind === Kind.GiftWrap) {

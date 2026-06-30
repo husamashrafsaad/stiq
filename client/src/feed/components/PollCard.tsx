@@ -8,6 +8,7 @@
 import React from 'react';
 import {Pressable, StyleSheet, Text, View} from 'react-native';
 import {colors, radius, space, type as typeScale, weight} from '../../ui/theme';
+import {paragraphAlign} from '../../ui/textDirection';
 
 export interface PollCardData {
   type: 'singlechoice' | 'multiplechoice';
@@ -42,7 +43,7 @@ export function PollCard({question, poll, onVote}: PollCardProps): React.JSX.Ele
 
   return (
     <View style={s.card}>
-      {question.trim() ? <Text style={s.question}>{question}</Text> : null}
+      {question.trim() ? <Text style={[s.question, paragraphAlign(question)]}>{question}</Text> : null}
       {poll.options.map(o => {
         const count = poll.counts[o.id] ?? 0;
         const pct = poll.total > 0 ? Math.round((count / poll.total) * 100) : 0;
@@ -56,7 +57,7 @@ export function PollCard({question, poll, onVote}: PollCardProps): React.JSX.Ele
             {/* Result fill bar */}
             <View style={[s.fill, {width: `${pct}%`}, chosen && s.fillChosen]} />
             <View style={s.optionRow}>
-              <Text style={[s.optionLabel, chosen && s.optionLabelChosen]} numberOfLines={2}>
+              <Text style={[s.optionLabel, chosen && s.optionLabelChosen, paragraphAlign(o.label)]} numberOfLines={2}>
                 {chosen ? '✓ ' : ''}{o.label}
               </Text>
               <Text style={s.optionPct}>{pct}%</Text>

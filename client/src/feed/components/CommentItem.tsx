@@ -14,6 +14,8 @@ import {colors} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {RichText} from './RichText';
 import {Icon} from '../../ui/icons';
+import {decodeNameHeader} from '../../profile/displayName';
+import {paragraphAlign} from '../../ui/textDirection';
 import type {GradientSpec} from '../../media/gradient';
 import type {NostrEventSummary} from '../../ui/NostrLinkPreview';
 
@@ -112,9 +114,11 @@ export const CommentItem = React.memo(function CommentItem({
           <Text style={styles.when}>{relativeTime(node.event.created_at)}</Text>
         </Pressable>
 
-        {/* Body (rich text + reference embeds + link bubbles) */}
+        {/* Body (rich text + reference embeds + link bubbles). RichText applies per-paragraph
+            direction internally; we also align the body container on the comment's first-strong
+            direction (decoded past the identity header) so a single-line comment aligns right. */}
         <RichText
-          style={styles.text}
+          style={[styles.text, paragraphAlign(decodeNameHeader(node.event.content).text)]}
           numberOfLines={long && !expanded ? 4 : undefined}
           content={node.event.content}
           onLookupEvent={onLookupEvent}

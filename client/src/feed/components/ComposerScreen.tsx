@@ -21,6 +21,7 @@ import {
 } from 'react-native';
 import {nip19} from 'nostr-tools';
 import {colors, radius, space, type as typeScale} from '../../ui/theme';
+import {dirAlign, firstStrongDir, paragraphAlign, splitParagraphs} from '../../ui/textDirection';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import type {GradientSpec} from '../../media/gradient';
 import type {DraftStoreApi, Draft} from '../drafts';
@@ -338,6 +339,12 @@ export function ComposerScreen({
     ? Boolean(content.trim()) && filledPollOptions.length >= 2 && Boolean(onCreatePoll)
     : Boolean(content.trim() || title.trim()) && violations.length === 0;
 
+  // Auto-flip prose inputs to the FIRST paragraph's direction (per-paragraph, first strong char).
+  // RN can't align individual paragraphs differently within one TextInput, so each field follows
+  // its own first paragraph. Short single-token fields (poll options, CW, tags) align inline.
+  const titleDir = paragraphAlign(title);
+  const bodyDir = dirAlign(firstStrongDir(splitParagraphs(content)[0] ?? content));
+
   return (
     <Modal visible={visible} animationType="slide" presentationStyle="fullScreen">
       <KeyboardAvoidingView
@@ -377,7 +384,7 @@ export function ComposerScreen({
           <View style={s.editorCard}>
           {/* Optional title */}
           <TextInput
-            style={s.titleInput}
+            style={[s.titleInput, titleDir]}
             placeholder="Add a title…  optional"
             placeholderTextColor={colors.textMuted}
             value={title}
@@ -481,7 +488,7 @@ export function ComposerScreen({
               {pollOptions.map((opt, i) => (
                 <View key={i} style={s.pollOptRow}>
                   <TextInput
-                    style={s.pollOptInput}
+                    style={[s.pollOptInput, paragraphAlign(opt)]}
                     placeholder={`Option ${i + 1}`}
                     placeholderTextColor={colors.textMuted}
                     value={opt}
@@ -511,7 +518,7 @@ export function ComposerScreen({
           {/* Content warning reason (NIP-36) */}
           {cwMode && (
             <TextInput
-              style={s.cwInput}
+              style={[s.cwInput, paragraphAlign(cwText)]}
               placeholder="Content warning reason (optional)…"
               placeholderTextColor={colors.textMuted}
               value={cwText}
@@ -531,7 +538,7 @@ export function ComposerScreen({
             </View>
           ) : (
           <TextInput
-            style={s.bodyInput}
+            style={[s.bodyInput, bodyDir]}
             placeholder={pollMode ? 'Ask a question…' : 'Share something with the community…  Paste a link or a post URL to embed it.\n\nSelect any text to format it.'}
             placeholderTextColor={colors.textMuted}
             value={content}
@@ -581,7 +588,7 @@ export function ComposerScreen({
             {tagPolicy.allowMemberTags && (
               <View style={s.tagInputRow}>
                 <TextInput
-                  style={s.tagInput}
+                  style={[s.tagInput, paragraphAlign(tagDraft)]}
                   placeholder="Add a tag…"
                   placeholderTextColor={colors.textMuted}
                   value={tagDraft}
@@ -675,7 +682,7 @@ export function ComposerScreen({
             <Pressable style={s.linkDialog} onPress={() => {}}>
               <Text style={s.linkDialogTitle}>Insert link</Text>
               <TextInput
-                style={s.linkDialogInput}
+                style={[s.linkDialogInput, paragraphAlign(linkTitle)]}
                 placeholder="Title (shown in the post)"
                 placeholderTextColor={colors.textMuted}
                 value={linkTitle}

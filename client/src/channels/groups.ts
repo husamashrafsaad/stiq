@@ -17,6 +17,31 @@ import type {UnsignedEvent} from '../keys/keystore';
 import type {EventStore} from '../nostr/store';
 import type {GradientSpec} from '../media/gradient';
 import {encodeGradient, decodeGradient} from '../media/gradient';
+import {encryptForSpace, type SpaceKey} from './groupCrypto';
+
+export type {SpaceKey};
+
+/**
+ * Wrap a body for the wire: if `enc` is given, return the NIP-44 ciphertext + the encryption tags;
+ * otherwise return the plaintext untouched (no extra tags). Centralised so every private-space
+ * builder encrypts identically and the relay only ever sees ciphertext for a keyed space.
+ */
+function sealBody(content: string, enc?: SpaceKey): {content: string; tags: string[][]} {
+  if (!enc) return {content, tags: []};
+  return {
+    content: encryptForSpace(content, enc.key),
+    tags: [['encrypted', 'nip44'], ['ke', String(enc.epoch)]],
+  };
+}
+
+/** The encryption epoch a message was sealed under (its `['ke', n]` tag), or null if plaintext. */
+export function messageEpoch(event: Event): number | null {
+  if (!event.tags.some(t => t[0] === 'encrypted' && t[1] === 'nip44')) return null;
+  const ke = event.tags.find(t => t[0] === 'ke' && t[1] !== undefined)?.[1];
+  if (ke === undefined) return null;
+  const n = Number(ke);
+  return Number.isInteger(n) && n >= 0 ? n : null;
+}
 
 /** NIP-29 event kinds (mirrors relay/internal/groups). */
 export const GroupKind = {
@@ -51,6 +76,9 @@ export interface GroupMeta {
   gradient?: GradientSpec;
   /** broadcast = messages in this group are forwarded to the open firehose. */
   broadcast?: boolean;
+  /** Emoji set admins enable as one-tap reactions on every post. Empty/absent = none.
+   * Mirrors {@link ChannelMetadata.reactions} so the shared reactions tally works unchanged. */
+  reactions?: string[];
 }
 
 export interface GroupState extends Required<Pick<GroupMeta, 'closed' | 'private'>> {
@@ -62,6 +90,8 @@ export interface GroupState extends Required<Pick<GroupMeta, 'closed' | 'private
   owner?: string;
   gradient?: GradientSpec;
   broadcast?: boolean;
+  /** Admin-configured reaction emojis shown on every post (kind-7 tallies). */
+  reactions?: string[];
 }
 
 export interface GroupSummary {
@@ -91,6 +121,10 @@ function metaTags(meta: GroupMeta): string[][] {
     if (encoded) tags.push(['gradient', encoded]);
   }
   if (meta.broadcast) tags.push(['broadcast']);
+  // Reaction set as a single multi-value tag: ['reactions', '👍', '🔥', '🙏'] — identical
+  // format to buildChannelTags so tallyEmojiReactions counts group + channel posts the same way.
+  const reactions = (meta.reactions ?? []).map(e => e.trim()).filter(Boolean);
+  if (reactions.length > 0) tags.push(['reactions', ...reactions]);
   return tags;
 }
 
@@ -136,7 +170,12 @@ export function buildGroupRemoveUser(groupId: string, pubkey: string): UnsignedE
   };
 }
 
-export function buildGroupChat(groupId: string, content: string, replyTo?: string): UnsignedEvent {
+export function buildGroupChat(
+  groupId: string,
+  content: string,
+  replyTo?: string,
+  enc?: SpaceKey,
+): UnsignedEvent {
   const trimmed = content.trim();
   if (!trimmed) {
     throw new Error('group message is empty');
@@ -144,8 +183,12 @@ export function buildGroupChat(groupId: string, content: string, replyTo?: strin
   const tags: string[][] = [['h', groupId]];
   // A reply is a normal in-timeline message that quotes its parent (Telegram-style) via an
   // `['e', <parentId>, '', 'reply']` marker — distinct from the 'edit' marker so the fold ignores it.
+  // The `e` tag is an event id (public anyway), so it stays outside the encrypted content.
   if (replyTo) tags.push(['e', replyTo, '', 'reply']);
-  return {kind: GroupKind.Chat, created_at: nowSec(), tags, content: trimmed};
+  // For a private group, the body (incl. the author's display-name header) is encrypted; the relay
+  // sees only ciphertext + the encryption marker tags.
+  const sealed = sealBody(trimmed, enc);
+  return {kind: GroupKind.Chat, created_at: nowSec(), tags: [...tags, ...sealed.tags], content: sealed.content};
 }
 
 /** The parent message id this kind-9 message replies to (its `['e', id, '', 'reply']` marker), or null. */
@@ -156,16 +199,22 @@ export function groupReplyParentId(event: Event): string | null {
 }
 
 /** A position-preserving EDIT of a prior group message (folded at read time, like channel edits). */
-export function buildGroupChatEdit(groupId: string, originalId: string, content: string): UnsignedEvent {
+export function buildGroupChatEdit(
+  groupId: string,
+  originalId: string,
+  content: string,
+  enc?: SpaceKey,
+): UnsignedEvent {
   const trimmed = content.trim();
   if (!trimmed) {
     throw new Error('group message is empty');
   }
+  const sealed = sealBody(trimmed, enc);
   return {
     kind: GroupKind.Chat,
     created_at: nowSec(),
-    tags: [['h', groupId], ['e', originalId, '', 'edit']],
-    content: trimmed,
+    tags: [['h', groupId], ['e', originalId, '', 'edit'], ...sealed.tags],
+    content: sealed.content,
   };
 }
 
@@ -177,16 +226,22 @@ export function groupEditTargetId(event: Event): string | null {
 }
 
 /** A threaded reply (kind 12) to a parent group message, carrying an `e` tag to the parent. */
-export function buildGroupReply(groupId: string, parentId: string, content: string): UnsignedEvent {
+export function buildGroupReply(
+  groupId: string,
+  parentId: string,
+  content: string,
+  enc?: SpaceKey,
+): UnsignedEvent {
   const trimmed = content.trim();
   if (!trimmed) {
     throw new Error('group reply is empty');
   }
+  const sealed = sealBody(trimmed, enc);
   return {
     kind: GroupKind.Reply,
     created_at: nowSec(),
-    tags: [['h', groupId], ['e', parentId, '', 'reply']],
-    content: trimmed,
+    tags: [['h', groupId], ['e', parentId, '', 'reply'], ...sealed.tags],
+    content: sealed.content,
   };
 }
 
@@ -230,6 +285,8 @@ export function parseGroupMetadata(event: Event): GroupState | null {
   if (event.kind !== GroupKind.Metadata) return null;
   const id = stateGroupId(event);
   if (!id) return null;
+  const reactionsTag = event.tags.find(t => t[0] === 'reactions');
+  const reactions = reactionsTag ? reactionsTag.slice(1).filter(Boolean) : undefined;
   return {
     id,
     name: tagValue(event, 'name') ?? 'group',
@@ -240,6 +297,7 @@ export function parseGroupMetadata(event: Event): GroupState | null {
     private: hasFlag(event, 'private'),
     gradient: decodeGradient(tagValue(event, 'gradient') ?? ''),
     broadcast: hasFlag(event, 'broadcast'),
+    reactions: reactions && reactions.length > 0 ? reactions : undefined,
   };
 }
 
