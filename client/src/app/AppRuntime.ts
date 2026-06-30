@@ -15,6 +15,10 @@ import {AutoLock, type LockState} from '../lock/autolock';
 import {PinVault, type HashFn} from '../lock/pin';
 import {LockController, type UnlockOutcome} from '../lock/controller';
 import {performDuressWipe} from '../lock/duress';
+import {CredentialVault} from '../vault/credentialVault';
+import {VaultSession} from '../vault/vaultSession';
+import {setVaultServices} from '../vault/vaultService';
+import {biometricAuth} from '../vault/biometric';
 import {Identity} from '../keys/identity';
 import {KeyStore, type SecureStorage} from '../keys/keystore';
 import {KeyRing, newSlotId, type KeySlot} from '../keys/keyRing';
@@ -258,6 +262,8 @@ export interface AppSnapshot {
 export class AppRuntime {
   private readonly identity: Identity | null;
   private readonly pins: PinVault | null;
+  private readonly vault: CredentialVault | null;
+  private readonly vaultSession: VaultSession | null;
   private readonly autolock: AutoLock;
   private readonly lockController: LockController | null;
   /** Persisted set of joined communities + which one is active (the active relay source). */
@@ -396,6 +402,27 @@ export class AppRuntime {
       const duressStorage = deps.secureStorage;
       const communities = this.communities;
       const keyRing = this.keyRing;
+
+      // Password vault: biometric-or-PIN unlock, time-boxed session, duress-wiped. Reads come
+      // from the hardware-backed secure store; the session caches decrypted entries in memory only
+      // while unlocked. Registered app-wide so SafeWebView/the Passwords screen can reach it.
+      this.vault = new CredentialVault(deps.secureStorage);
+      this.vaultSession = new VaultSession({
+        vault: this.vault,
+        pins: this.pins,
+        biometric: biometricAuth,
+        now: () => Date.now(),
+      });
+      setVaultServices({vault: this.vault, session: this.vaultSession});
+      const vault = this.vault;
+      const vaultSession = this.vaultSession;
+      // Lock the vault (drop decrypted logins from memory) whenever the app locks.
+      this.autolock.onChange(state => {
+        if (state === 'locked') {
+          vaultSession.lock();
+        }
+      });
+
       this.lockController = new LockController(this.pins, this.autolock, () =>
         performDuressWipe({
           identity: this.identity!,
@@ -405,9 +432,11 @@ export class AppRuntime {
           // forensically recovered (no-op on builds without the native store).
           cacheFile: {wipe: () => wipeEncryptedCache(duressStorage)},
           session: this.sessions,
-          // Wipe the joined-community list AND every key-ring slot (incl. each slot's secret key),
-          // so duress leaves a true fresh-install state.
+          // Wipe the joined-community list, every key-ring slot (incl. each slot's secret key),
+          // and the password vault, so duress leaves a true fresh-install state.
           extra: async () => {
+            await vault.clear();
+            vaultSession.lock();
             await communities.clear();
             for (const slot of await keyRing.listSlots()) {
               await new KeyStore(duressStorage, slot.id).reset();
@@ -419,9 +448,12 @@ export class AppRuntime {
     } else {
       this.identity = null;
       this.pins = null;
+      this.vault = null;
+      this.vaultSession = null;
       this.communities = null;
       this.keyRing = null;
       this.lockController = null;
+      setVaultServices(null);
     }
   }
 

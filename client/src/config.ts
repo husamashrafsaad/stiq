@@ -99,12 +99,14 @@ export const MEDIA_ALLOWED_MIME = ['image/jpeg', 'image/png', 'image/webp'] as c
 export const MEDIA_FETCH_TIMEOUT_MS = 30_000;
 
 /**
- * Link opening. Reader-mode (fetch over Tor → render extracted text only, no live page,
- * no subresource fetches) is the default and the only mode on iOS. A live full page can be
- * loaded over Tor on Android (WebView pointed at Tor's HTTPTunnelPort) only when the user
- * explicitly escalates AND this flag is on.
+ * Link opening. The live full page, loaded over Tor (Android WebView pointed at Tor's
+ * HTTPTunnelPort), is the PRIMARY renderer — JS on, so most sites work. Reader-mode (fetch
+ * over Tor → render extracted text only, no live page, no subresource fetches) is the
+ * automatic FALLBACK when the Tor proxy is unavailable, and the only mode on iOS (WKWebView
+ * can't be SOCKS-proxied). READER_MODE_DEFAULT is a kill-switch: set it true to force every
+ * link back to reader-only (e.g. if full-page rendering is ever deemed too risky).
  */
-export const READER_MODE_DEFAULT = true as const;
+export const READER_MODE_DEFAULT = false as const;
 export const ALLOW_FULL_PAGE_WEBVIEW = true as const;
 
 /** Max redirect hops followed (over Tor) when resolving a link's final destination. */
