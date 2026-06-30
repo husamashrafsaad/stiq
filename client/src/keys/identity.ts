@@ -76,8 +76,8 @@ export class Identity {
    * The sender key is used only to build the inner seal (transient + scrubbed); the outer
    * wrap is signed by an ephemeral key, so the PoW mine runs outside the key guard.
    */
-  async sealDM(peerPubkey: string, text: string): Promise<Event> {
-    const seal = await this.store.useSecretKey(sk => createDmSeal(sk, peerPubkey, text));
+  async sealDM(peerPubkey: string, text: string, replyTo?: string): Promise<Event> {
+    const seal = await this.store.useSecretKey(sk => createDmSeal(sk, peerPubkey, text, replyTo));
     return mineGiftWrap(seal, peerPubkey, DM_POW_DIFFICULTY);
   }
 

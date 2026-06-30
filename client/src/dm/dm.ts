@@ -32,6 +32,8 @@ export interface DirectMessage {
   createdAt: number;
   /** Delivery status slot — populated by the DM backend when available. */
   status?: 'sending' | 'sent' | 'failed';
+  /** Gift-wrap id of the message this one replies to (from the inner rumor's `e` tag), if any. */
+  replyTo?: string;
 }
 
 /** Seal a message to a recipient, returning the kind-1059 gift wrap to publish. */
@@ -51,11 +53,17 @@ const randomPastTimestamp = (): number =>
  * secret key; the outer wrap (mined below) does not, so callers seal under the key guard and
  * mine outside it.
  */
-export function createDmSeal(senderSecretKey: Uint8Array, recipientPubkey: string, text: string): Event {
-  const rumor = createRumor(
-    {kind: KIND_CHAT, content: text, tags: [['p', recipientPubkey]]},
-    senderSecretKey,
-  );
+export function createDmSeal(
+  senderSecretKey: Uint8Array,
+  recipientPubkey: string,
+  text: string,
+  replyTo?: string,
+): Event {
+  const tags: string[][] = [['p', recipientPubkey]];
+  // A reply quotes its parent via an `e` tag INSIDE the encrypted rumor, so the relay never
+  // learns the thread structure. The recipient resolves it against the gift-wrap id on decrypt.
+  if (replyTo) tags.push(['e', replyTo]);
+  const rumor = createRumor({kind: KIND_CHAT, content: text, tags}, senderSecretKey);
   return createSeal(rumor, senderSecretKey, recipientPubkey);
 }
 
@@ -160,7 +168,14 @@ export async function mineGiftWrap(
 /** Open a gift wrap addressed to us. Throws if it is not decryptable with our key. */
 export function openDM(wrap: Event, recipientSecretKey: Uint8Array): DirectMessage {
   const rumor = unwrapEvent(wrap, recipientSecretKey);
-  return {id: wrap.id, sender: rumor.pubkey, text: rumor.content, createdAt: rumor.created_at};
+  const replyTo = rumor.tags.find(t => t[0] === 'e' && t[1])?.[1];
+  return {
+    id: wrap.id,
+    sender: rumor.pubkey,
+    text: rumor.content,
+    createdAt: rumor.created_at,
+    ...(replyTo ? {replyTo} : {}),
+  };
 }
 
 /** Decrypt every gift wrap meant for us; silently skip those that are not. Newest first. */

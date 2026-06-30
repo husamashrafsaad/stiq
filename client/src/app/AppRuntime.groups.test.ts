@@ -15,6 +15,7 @@ import {GroupKind} from '../channels/groups';
 import {Kind} from '../nostr/events';
 import type {GradientSpec} from '../media/gradient';
 import {encodeGradient} from '../media/gradient';
+import {encodeIdentityHeader, decodeNameHeader} from '../profile/displayName';
 
 const community = {relayUrl: `ws://${'a'.repeat(56)}.onion`, issuerPublicKey: 'aXNz'};
 
@@ -114,8 +115,59 @@ describe('AppRuntime NIP-29 group actions', () => {
     await runtime.postToGroup('g1', 'hello group');
     const chat = lastOfKind(published, GroupKind.Chat);
     expect(chat).toBeDefined();
+    // A nameless user embeds no identity header — the body is the literal text.
     expect(chat!.content).toBe('hello group');
     expect(chat!.tags).toContainEqual(['h', 'g1']);
+  });
+
+  // ── multi-user identity propagation (private channels / groups) ───────────────
+  //
+  // Group authored cards (private/broadcast channels) and chat bubbles must show each member's
+  // chosen display name + gradient. Identity rides INSIDE the kind-9 body (relay-blind), so it has
+  // to be embedded outbound and learned inbound — group chat is kind 9, NOT one of the feed kinds.
+
+  it('postToGroup embeds the sender display name so other members can render it', async () => {
+    const {runtime, published} = await enrolledRuntime();
+    await runtime.setMyDisplayName('Alice');
+    await runtime.postToGroup('g1', 'hello group');
+
+    const chat = lastOfKind(published, GroupKind.Chat)!;
+    expect(decodeNameHeader(chat.content).name).toBe('Alice');
+    expect(decodeNameHeader(chat.content).text).toBe('hello group'); // body strips the header
+    expect(chat.tags).toContainEqual(['h', 'g1']);
+  });
+
+  it('editGroupMessage keeps the sender display name embedded on the edit', async () => {
+    const {runtime, published} = await enrolledRuntime();
+    await runtime.setMyDisplayName('Alice');
+    await runtime.editGroupMessage('g1', 'orig' + '0'.repeat(60), 'fixed text');
+
+    const edit = lastOfKind(published, GroupKind.Chat)!;
+    expect(decodeNameHeader(edit.content).name).toBe('Alice');
+    expect(decodeNameHeader(edit.content).text).toBe('fixed text');
+    // Still an edit marker so it folds over the original rather than rendering twice.
+    expect(edit.tags).toContainEqual(['e', 'orig' + '0'.repeat(60), '', 'edit']);
+  });
+
+  it('learns another member display name from their incoming kind-9 group chat', async () => {
+    const {runtime} = await enrolledRuntime();
+    const bob = 'b'.repeat(64);
+    // Before hearing from Bob he is anonymous (renders as bare npub).
+    expect(runtime.getProfile(bob).name).toBeFalsy();
+
+    const bobMsg: Event = {
+      id: 'bobmsg' + '0'.repeat(58),
+      pubkey: bob,
+      created_at: 2_000,
+      kind: GroupKind.Chat,
+      tags: [['h', 'g1']],
+      content: encodeIdentityHeader('hi everyone', 'Bob', ''),
+      sig: '',
+    } as Event;
+    runtime.handleIncomingEvent(bobMsg);
+
+    // The card/bubble resolves Bob's name via getProfile — proving cross-user identity now flows.
+    expect(runtime.getProfile(bob).name).toBe('Bob');
   });
 
   it('join / leave / kick publish the right management kinds', async () => {

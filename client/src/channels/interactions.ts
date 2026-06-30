@@ -13,7 +13,6 @@ import type {Event} from 'nostr-tools/pure';
 import {Kind, PostState} from '../nostr/events';
 import type {EventStore} from '../nostr/store';
 import type {UnsignedEvent} from '../keys/keystore';
-import {tagValue} from './tagHelpers';
 
 export interface PostInteractions {
   comments: boolean;
@@ -25,6 +24,11 @@ export const CLOSED: PostInteractions = {comments: false, reactions: false};
 
 function flag(on: boolean): string {
   return on ? '1' : '0';
+}
+
+function tagValue(event: Event, name: string): string | undefined {
+  const t = event.tags.find(tag => tag[0] === name && tag[1]);
+  return t?.[1];
 }
 
 function hasTag(event: Event, name: string, value: string): boolean {

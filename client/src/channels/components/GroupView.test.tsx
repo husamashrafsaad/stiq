@@ -74,7 +74,7 @@ it('renders group name, chat, and a member-count header', () => {
 it('an admin sees Kick for other members but not for themselves', () => {
   const tree = render(base());
   act(() => {
-    tree.root.findAll(n => n.props.accessibilityLabel === 'toggle-members')[0]!.props.onPress();
+    tree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
   });
   expect(tree.root.findAll(n => n.props.accessibilityLabel === `kick-${BOB}`).length).toBeGreaterThan(0);
   expect(tree.root.findAll(n => n.props.accessibilityLabel === `kick-${ME}`)).toHaveLength(0);
@@ -84,7 +84,7 @@ it('kicking a member invokes onKick with their pubkey', () => {
   const props = base();
   const tree = render(props);
   act(() => {
-    tree.root.findAll(n => n.props.accessibilityLabel === 'toggle-members')[0]!.props.onPress();
+    tree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
   });
   act(() => {
     tree.root.findAll(n => n.props.accessibilityLabel === `kick-${BOB}`)[0]!.props.onPress();
@@ -96,7 +96,7 @@ it('a non-admin member sees no Kick controls', () => {
   const props = {...base(), isAdmin: false, admins: []};
   const tree = render(props);
   act(() => {
-    tree.root.findAll(n => n.props.accessibilityLabel === 'toggle-members')[0]!.props.onPress();
+    tree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
   });
   expect(tree.root.findAll(n => String(n.props.accessibilityLabel).startsWith('kick-'))).toHaveLength(0);
 });
@@ -117,7 +117,8 @@ it('a member can send chat via the composer', () => {
   act(() => {
     tree.root.findAll(n => n.props.accessibilityLabel === 'group-send')[0]!.props.onPress();
   });
-  expect(props.onPostChat).toHaveBeenCalledWith('hello');
+  // Second arg is the optional reply target — undefined for a plain (non-reply) send.
+  expect(props.onPostChat).toHaveBeenCalledWith('hello', undefined);
 });
 
 it('an admin sees Promote for non-admin members and Demote for admins', () => {
@@ -125,7 +126,7 @@ it('an admin sees Promote for non-admin members and Demote for admins', () => {
   const props = {...base(), members: [ME, BOB, CAROL], admins: [ME, CAROL]};
   const tree = render(props);
   act(() => {
-    tree.root.findAll(n => n.props.accessibilityLabel === 'toggle-members')[0]!.props.onPress();
+    tree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
   });
   // Promote shown for BOB (non-admin).
   expect(tree.root.findAll(n => n.props.accessibilityLabel === `promote-${BOB}`).length).toBeGreaterThan(0);
@@ -140,7 +141,7 @@ it('pressing Promote calls onAddMember(pubkey, true)', () => {
   const props = base(); // BOB is plain member
   const tree = render(props);
   act(() => {
-    tree.root.findAll(n => n.props.accessibilityLabel === 'toggle-members')[0]!.props.onPress();
+    tree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
   });
   act(() => {
     tree.root.findAll(n => n.props.accessibilityLabel === `promote-${BOB}`)[0]!.props.onPress();
@@ -149,9 +150,12 @@ it('pressing Promote calls onAddMember(pubkey, true)', () => {
 });
 
 it('the Edit button is shown for admins and hidden for non-admins', () => {
+  // Edit now lives in the group-info sheet — open it first.
   const adminTree = render(base());
+  adminTree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
   expect(adminTree.root.findAll(n => n.props.accessibilityLabel === 'edit-group').length).toBeGreaterThan(0);
   const memberTree = render({...base(), isAdmin: false});
+  memberTree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
   expect(memberTree.root.findAll(n => n.props.accessibilityLabel === 'edit-group')).toHaveLength(0);
 });
 
@@ -165,25 +169,17 @@ it('an admin sees pending join requests with Approve/Deny', () => {
   expect(props.onApprove).toHaveBeenCalledWith(CAROL);
 });
 
-it('replying to a message calls onReply with the parent id', () => {
-  const props = base();
-  const tree = render(props);
-  act(() => {
-    tree.root.findAll(n => n.props.accessibilityLabel === 'reply-m1')[0]!.props.onPress();
-  });
-  act(() => {
-    tree.root.findAll(n => n.props.accessibilityLabel === 'reply-input-m1')[0]!.props.onChangeText('a reply');
-  });
-  act(() => {
-    tree.root.findAll(n => n.props.accessibilityLabel === 'reply-send-m1')[0]!.props.onPress();
-  });
-  expect(props.onReply).toHaveBeenCalledWith('m1', 'a reply');
+it('group chats no longer expose an inline reply affordance', () => {
+  // The kind-12 inline reply was removed from group chats (private/broadcast channels get the
+  // channel comment section instead). A plain group-chat message shows no reply control.
+  const tree = render(base());
+  expect(tree.root.findAll(n => n.props.accessibilityLabel === 'reply-m1')).toHaveLength(0);
 });
 
 it('the Add member button is shown inside the member panel for admins', () => {
   const tree = render(base());
   act(() => {
-    tree.root.findAll(n => n.props.accessibilityLabel === 'toggle-members')[0]!.props.onPress();
+    tree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
   });
   expect(tree.root.findAll(n => n.props.accessibilityLabel === 'add-member').length).toBeGreaterThan(0);
 });

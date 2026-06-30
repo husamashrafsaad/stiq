@@ -17,7 +17,6 @@ import type {UnsignedEvent} from '../keys/keystore';
 import type {EventStore} from '../nostr/store';
 import type {GradientSpec} from '../media/gradient';
 import {encodeGradient, decodeGradient} from '../media/gradient';
-import {tagValue} from './tagHelpers';
 
 /** NIP-29 event kinds (mirrors relay/internal/groups). */
 export const GroupKind = {
@@ -137,12 +136,44 @@ export function buildGroupRemoveUser(groupId: string, pubkey: string): UnsignedE
   };
 }
 
-export function buildGroupChat(groupId: string, content: string): UnsignedEvent {
+export function buildGroupChat(groupId: string, content: string, replyTo?: string): UnsignedEvent {
   const trimmed = content.trim();
   if (!trimmed) {
     throw new Error('group message is empty');
   }
-  return {kind: GroupKind.Chat, created_at: nowSec(), tags: [['h', groupId]], content: trimmed};
+  const tags: string[][] = [['h', groupId]];
+  // A reply is a normal in-timeline message that quotes its parent (Telegram-style) via an
+  // `['e', <parentId>, '', 'reply']` marker — distinct from the 'edit' marker so the fold ignores it.
+  if (replyTo) tags.push(['e', replyTo, '', 'reply']);
+  return {kind: GroupKind.Chat, created_at: nowSec(), tags, content: trimmed};
+}
+
+/** The parent message id this kind-9 message replies to (its `['e', id, '', 'reply']` marker), or null. */
+export function groupReplyParentId(event: Event): string | null {
+  if (event.kind !== GroupKind.Chat) return null;
+  const t = event.tags.find(tag => tag[0] === 'e' && tag[3] === 'reply');
+  return t?.[1] ?? null;
+}
+
+/** A position-preserving EDIT of a prior group message (folded at read time, like channel edits). */
+export function buildGroupChatEdit(groupId: string, originalId: string, content: string): UnsignedEvent {
+  const trimmed = content.trim();
+  if (!trimmed) {
+    throw new Error('group message is empty');
+  }
+  return {
+    kind: GroupKind.Chat,
+    created_at: nowSec(),
+    tags: [['h', groupId], ['e', originalId, '', 'edit']],
+    content: trimmed,
+  };
+}
+
+/** The group message id this event edits (its `["e", id, "", "edit"]` marker), or null. */
+export function groupEditTargetId(event: Event): string | null {
+  if (event.kind !== GroupKind.Chat) return null;
+  const t = event.tags.find(tag => tag[0] === 'e' && tag[3] === 'edit');
+  return t?.[1] ?? null;
 }
 
 /** A threaded reply (kind 12) to a parent group message, carrying an `e` tag to the parent. */
@@ -175,6 +206,10 @@ export function buildGroupTransferOwner(groupId: string, pubkey: string): Unsign
 }
 
 // ── tag helpers + parsers for relay-generated state ────────────────────────────────────────
+
+function tagValue(event: Event, name: string): string | undefined {
+  return event.tags.find(t => t[0] === name && t[1])?.[1];
+}
 
 function hasFlag(event: Event, name: string): boolean {
   return event.tags.some(t => t[0] === name);
@@ -259,12 +294,33 @@ export function isGroupOwner(store: EventStore, groupId: string, pubkey: string)
   return groupState(store, groupId)?.owner === pubkey;
 }
 
-/** Group chat messages (kind 9) for a group, oldest first. */
+/** Group chat messages (kind 9) for a group, oldest first, with author edits folded in place. */
 export function groupChatMessages(store: EventStore, groupId: string): Event[] {
-  return store
+  const all = store
     .query({kinds: [GroupKind.Chat]})
-    .filter(e => eventGroupId(e) === groupId)
-    .sort((a, b) => a.created_at - b.created_at);
+    .filter(e => eventGroupId(e) === groupId);
+
+  // Keyed by (target, author) so a foreign edit can never rewrite or shadow the genuine one.
+  const editsByKey = new Map<string, Event>();
+  for (const ev of all) {
+    const target = groupEditTargetId(ev);
+    if (!target) continue;
+    const key = `${target} ${ev.pubkey}`;
+    const cur = editsByKey.get(key);
+    if (!cur || ev.created_at > cur.created_at) editsByKey.set(key, ev);
+  }
+
+  const folded: Event[] = [];
+  for (const m of all) {
+    if (groupEditTargetId(m)) continue; // an edit never renders as its own message
+    const edit = editsByKey.get(`${m.id} ${m.pubkey}`);
+    folded.push(
+      edit
+        ? {...m, content: edit.content, tags: [...m.tags, ['edited', String(edit.created_at)]]}
+        : m,
+    );
+  }
+  return folded.sort((a, b) => a.created_at - b.created_at);
 }
 
 /** The parent message id a kind-12 reply targets (its `e` tag), or undefined. */

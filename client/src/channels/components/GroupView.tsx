@@ -6,8 +6,10 @@
  * Chat is rich (timestamps + Markdown via RichText) and supports threaded replies (kind 12).
  * All authority is relay-enforced; this UI is a thin reflection of relay-enforced state.
  */
-import React, {useCallback, useMemo, useRef, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
+  Alert,
+  Clipboard,
   FlatList,
   Modal,
   Pressable,
@@ -19,14 +21,25 @@ import {
   View,
 } from 'react-native';
 import type {Event} from 'nostr-tools/pure';
+import {nip19} from 'nostr-tools';
 import type {GroupMeta} from '../groups';
 import type {PostInteractions} from '../interactions';
 import type {GradientSpec} from '../../media/gradient';
-import {RichText} from '../../feed/components/RichText';
+import {gradientFromSeed} from '../../media/gradient';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
-import {GradientAvatar} from '../../ui/GradientAvatar';
-import {EditChannelModal} from './EditChannelModal';
-import {safeNpubEncode} from '../../util/npub';
+import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
+import {isSourceMuted, toggleMute} from '../../notifications/notifications';
+import {GradientMaker} from '../../ui/GradientMaker';
+import {SpaceHeader, StatusPill, ChatBubble, ChannelComposer, QuotedReply, SwipeToReply, npubFor} from './primitives';
+import {BroadcastCard} from './BroadcastCard';
+import {groupReplyParentId} from '../groups';
+import {tallyEmojiReactions, type EmojiTally} from '../reactions';
+import {decodeNameHeader} from '../../profile/displayName';
+import type {CommentNode} from '../../feed/thread';
+import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
+
+/** Default reaction set for private/broadcast channels (NIP-29 carries no configured set). */
+const GROUP_REACTION_EMOJIS = ['👍', '❤️', '🎉'];
 
 export interface GroupViewProps {
   groupId: string;
@@ -51,19 +64,45 @@ export interface GroupViewProps {
   onLeave: () => void;
   onKick: (pubkey: string) => void;
   onAddMember?: (pubkey: string, asAdmin: boolean) => void;
+  /** Admin action: invite a specific user (private channels) — DMs them the join link to accept. */
+  onInviteMember?: (pubkey: string) => void;
   onEditGroup?: (meta: GroupMeta) => void;
   onApprove?: (pubkey: string) => void;
   onDeny?: (pubkey: string) => void;
   onDelete?: () => void;
   onTransfer?: (pubkey: string) => void;
-  onPostChat: (text: string) => void;
+  /** Send a group chat message; `replyTo` quotes a parent message (swipe-to-reply). */
+  onPostChat: (text: string, replyTo?: string) => void;
   onReply?: (parentId: string, text: string) => void;
+  /** Open a member's profile (tapping a member in the info sheet). */
+  onOpenMember?: (pubkey: string) => void;
+  /** Resolve a member's display name (else a shortened npub is shown). */
+  onGetDisplayName?: (pubkey: string) => string | undefined;
   /** Per-post interaction state for a broadcast-channel admin post (comments/reactions open?). */
   getMessageInteractions?: (messageId: string) => PostInteractions;
   /** Admin-only: open/close comments+reactions on a broadcast-channel post. */
   onSetMessageInteractions?: (messageId: string, perm: PostInteractions) => void;
   /** React to a broadcast-channel post (allowed when reactions are open, or for admins). */
   onReactToMessage?: (messageId: string, messagePubkey: string) => void;
+  // ── private/broadcast channel parity (cards identical to public channels) ──
+  /** Comment thread (kind-1111) under a channel post, keyed by message id. */
+  onGetChannelThread?: (messageId: string) => CommentNode[];
+  /** Post a comment (kind-1111) on a channel post. */
+  onPostChannelComment?: (messageId: string, messagePubkey: string, messageKind: number, content: string) => void;
+  /** All kind-7 reactions bucketed by target id (for emoji-chip tallies). */
+  onGetReactionsByTarget?: () => ReadonlyMap<string, import('nostr-tools/pure').Event[]>;
+  /** Reaction emoji set for channel posts (defaults to a standard set when omitted). */
+  reactionEmojis?: string[];
+  /** React to a channel post with a specific emoji. */
+  onReactWithEmoji?: (messageId: string, messagePubkey: string, emoji: string) => void;
+  /** Resolve an author's identity gradient (card + comment authors). */
+  getAuthorGradient?: (pubkey: string) => GradientSpec | undefined;
+  /** Author edit of one of your channel posts (position-preserving). */
+  onEditGroupMessage?: (messageId: string, content: string) => void;
+  /** Resolve a referenced nostr: event for inline REFERENCED cards. */
+  onLookupEvent?: (id: string) => NostrEventSummary | null;
+  /** Tap a REFERENCED card → open that event. */
+  onOpenRef?: (id: string) => void;
   onBack: () => void;
 }
 
@@ -131,217 +170,386 @@ function AddMemberModal({
   );
 }
 
+// ── Edit-group modal (name/about/closed/private + owner delete) ────────────────────────────────
+function EditGroupModal({
+  visible,
+  initial,
+  isOwner,
+  onClose,
+  onSave,
+  onDelete,
+}: {
+  visible: boolean;
+  initial: {name: string; about?: string; closed?: boolean; isPrivate?: boolean; gradient?: GradientSpec; seed: string};
+  isOwner?: boolean;
+  onClose: () => void;
+  onSave: (meta: GroupMeta) => void;
+  onDelete?: () => void;
+}): React.JSX.Element {
+  const [name, setName] = useState(initial.name);
+  const [about, setAbout] = useState(initial.about ?? '');
+  const [closed, setClosed] = useState(initial.closed ?? false);
+  const [isPrivate, setIsPrivate] = useState(initial.isPrivate ?? false);
+  const [grad, setGrad] = useState<GradientSpec>(initial.gradient ?? gradientFromSeed(initial.seed));
+  const [gradOpen, setGradOpen] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const save = (): void => {
+    if (!name.trim()) return;
+    onSave({name: name.trim(), about: about.trim() || undefined, closed, private: isPrivate, gradient: grad});
+    onClose();
+  };
+  return (
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+      <Pressable style={s.overlay} onPress={onClose}>
+        <Pressable style={s.sheet} onPress={e => e.stopPropagation()}>
+          <Text style={s.sheetTitle}>Edit group</Text>
+          <TextInput style={s.sheetInput} value={name} onChangeText={setName} placeholder="Group name" placeholderTextColor={colors.textMuted} />
+          <TextInput style={[s.sheetInput, {marginTop: 8}]} value={about} onChangeText={setAbout} placeholder="About (optional)" placeholderTextColor={colors.textMuted} />
+          <View style={s.switchRow}>
+            <View style={{flex: 1}}>
+              <Text style={s.switchLabel}>Closed group</Text>
+              <Text style={s.switchHint}>{closed ? 'Joins need admin approval' : 'Anyone can join'}</Text>
+            </View>
+            <Switch value={closed} onValueChange={setClosed} />
+          </View>
+          <View style={s.switchRow}>
+            <View style={{flex: 1}}>
+              <Text style={s.switchLabel}>Private group</Text>
+              <Text style={s.switchHint}>{isPrivate ? 'Only members can read' : 'Anyone can read'}</Text>
+            </View>
+            <Switch value={isPrivate} onValueChange={setIsPrivate} accessibilityLabel="edit-private-toggle" />
+          </View>
+
+          {/* Identity gradient editor (mirrors ProfileScreen) */}
+          {gradOpen ? (
+            <View style={s.gradEditor}>
+              <View style={s.gradEditorHeader}>
+                <Text style={s.switchLabel}>Identity gradient</Text>
+                <Pressable hitSlop={8} onPress={() => setGradOpen(false)} accessibilityLabel="gradient-done">
+                  <Text style={s.gradDone}>Done</Text>
+                </Pressable>
+              </View>
+              <ScrollView style={{maxHeight: 360}} nestedScrollEnabled>
+                <GradientMaker value={grad} onChange={setGrad} previewSize={96} />
+              </ScrollView>
+            </View>
+          ) : (
+            <Pressable style={s.gradRow} onPress={() => setGradOpen(true)} accessibilityLabel="edit-gradient">
+              <GradientAvatar gradient={grad} size={36} radius={radius.md} />
+              <View style={{flex: 1}}>
+                <Text style={s.switchLabel}>Identity gradient</Text>
+                <Text style={s.switchHint}>Tap to edit how the community recognizes this group</Text>
+              </View>
+              <Text style={s.gradChevron}>›</Text>
+            </Pressable>
+          )}
+
+          <View style={s.sheetBtns}>
+            <Pressable style={s.sheetCancel} onPress={onClose}>
+              <Text style={s.sheetCancelText}>Cancel</Text>
+            </Pressable>
+            <Pressable style={s.sheetConfirm} onPress={save}>
+              <Text style={s.sheetConfirmText}>Save</Text>
+            </Pressable>
+          </View>
+          {isOwner && onDelete && (
+            confirmDelete ? (
+              <Pressable
+                style={s.deleteConfirm}
+                onPress={() => { onDelete(); onClose(); }}
+                accessibilityLabel="confirm-delete-group">
+                <Text style={s.deleteConfirmText}>Tap again to permanently delete this group</Text>
+              </Pressable>
+            ) : (
+              <Pressable style={s.deleteBtn} onPress={() => setConfirmDelete(true)} accessibilityLabel="delete-group">
+                <Text style={s.deleteText}>Delete group</Text>
+              </Pressable>
+            )
+          )}
+        </Pressable>
+      </Pressable>
+    </Modal>
+  );
+}
+
 // ── A single chat message + its threaded replies ──────────────────────────────────────────────
-const MessageItem = React.memo(function MessageItem({
+function MessageItem({
   item,
-  replies,
   adminSet,
   currentUserPubkey,
-  canReply,
-  onReply,
-  broadcast = false,
+  authored = false,
   isAdmin = false,
   interactions,
   onSetInteractions,
-  onReact,
+  reactionEmojis,
+  reactions,
+  onReactEmoji,
+  commentCount,
+  onGetThread,
+  onPostComment,
+  getAuthorName,
+  getAuthorGradient,
+  onLookupEvent,
+  onOpenRef,
+  onStartEdit,
+  canEdit,
+  quote,
+  onReply,
 }: {
   item: Event;
-  replies: Event[];
   adminSet: Set<string>;
   currentUserPubkey?: string;
-  canReply: boolean;
-  onReply?: (parentId: string, text: string) => void;
-  /** Broadcast-channel mode: enables per-post interaction gating UI. */
-  broadcast?: boolean;
+  /** Authored-card layout (broadcast / private channels) vs chat bubbles (group chats). */
+  authored?: boolean;
+  /** Quoted-reply card rendered inside the bubble when this message replies to another. */
+  quote?: React.ReactNode;
+  /** Swipe-to-reply trigger (group chat bubbles only). */
+  onReply?: () => void;
   isAdmin?: boolean;
-  /** Current open/closed state of this post's comments+reactions (broadcast only). */
+  /** Current open/closed state of this post's comments. */
   interactions?: PostInteractions;
-  /** Admin-only toggle of this post's interactions (broadcast only). */
+  /** Admin-only toggle of this post's replies. */
   onSetInteractions?: (perm: PostInteractions) => void;
-  /** React to this post (broadcast only). */
-  onReact?: () => void;
+  reactionEmojis: string[];
+  reactions: EmojiTally[];
+  onReactEmoji?: (messageId: string, messagePubkey: string, emoji: string) => void;
+  commentCount: number;
+  onGetThread?: (messageId: string) => CommentNode[];
+  onPostComment?: (messageId: string, messagePubkey: string, messageKind: number, content: string) => void;
+  getAuthorName?: (pubkey: string) => string | undefined;
+  getAuthorGradient?: (pubkey: string) => GradientSpec | undefined;
+  onLookupEvent?: (id: string) => NostrEventSummary | null;
+  onOpenRef?: (id: string) => void;
+  onStartEdit?: (id: string, content: string) => void;
+  canEdit?: boolean;
 }): React.JSX.Element {
-  const [replying, setReplying] = useState(false);
-  const [draft, setDraft] = useState('');
-  const send = (): void => {
-    const text = draft.trim();
-    if (!text || !onReply) return;
-    onReply(item.id, text);
-    setDraft('');
-    setReplying(false);
-  };
-  const author = (pk: string): string => (pk === currentUserPubkey ? 'You' : short(pk));
-
-  // Broadcast gating: per-post comments/reactions. Non-broadcast keeps prior behavior.
+  const [menuOpen, setMenuOpen] = useState(false);
+  const author = (pk: string): string =>
+    pk === currentUserPubkey ? 'You' : (getAuthorName?.(pk)?.trim() || short(pk));
+  const npub = npubFor(item.pubkey);
+  const name = author(item.pubkey);
+  const isMine = item.pubkey === currentUserPubkey;
   const it = interactions ?? {comments: false, reactions: false};
-  const replyAllowed = broadcast ? (it.comments || isAdmin) && canReply : canReply;
-  const reactAllowed = broadcast ? it.reactions || isAdmin : false;
 
-  return (
-    <View style={s.msg}>
-      <View style={s.msgHeader}>
-        <GradientAvatar seed={safeNpubEncode(item.pubkey)} size={18} style={s.avatarSm} />
-        <Text style={s.msgAuthor}>{author(item.pubkey)}</Text>
-        {adminSet.has(item.pubkey) && <Text style={s.adminBadgeSm}>ADMIN</Text>}
-        <Text style={s.msgTime}>{timeLabel(item.created_at)}</Text>
+  // Private/broadcast channel posts render the shared BroadcastCard — identical to a public channel
+  // post save for the author header (reaction chips + comment counter + tap-to-comment + edit).
+  if (authored) {
+    return (
+      <View style={s.msg}>
+        <BroadcastCard
+          event={item}
+          showAuthor
+          authorName={name}
+          authorGradient={getAuthorGradient?.(item.pubkey)}
+          authorTrailing={adminSet.has(item.pubkey) ? <Text style={s.adminBadgeSm}>ADMIN</Text> : undefined}
+          reactionEmojis={reactionEmojis}
+          reactions={reactions}
+          onReact={onReactEmoji ? emoji => onReactEmoji(item.id, item.pubkey, emoji) : undefined}
+          commentsEnabled={it.comments || isAdmin}
+          commentCount={commentCount}
+          onGetThread={onGetThread}
+          onPostComment={onPostComment ? c => onPostComment(item.id, item.pubkey, item.kind, c) : undefined}
+          getCommentAuthorName={getAuthorName}
+          getCommentAuthorGradient={getAuthorGradient}
+          onLookupEvent={onLookupEvent}
+          onOpenRef={onOpenRef}
+          isMine={isMine}
+          edited={item.tags.some(t => t[0] === 'edited')}
+          onEdit={canEdit && onStartEdit ? () => onStartEdit(item.id, decodeNameHeader(item.content).text) : undefined}
+          repliesOn={it.comments}
+          onToggleReplies={isAdmin && onSetInteractions ? () => onSetInteractions({...it, comments: !it.comments}) : undefined}
+        />
       </View>
-      <RichText content={item.content} style={s.msgBody} />
+    );
+  }
 
-      {/* Broadcast: admin per-post interaction toggles */}
-      {broadcast && isAdmin && onSetInteractions && (
-        <View style={s.gateRow}>
-          <Pressable
-            style={[s.gateChip, it.comments && s.gateChipOn]}
-            onPress={() => onSetInteractions({...it, comments: !it.comments})}
-            accessibilityLabel={`toggle-comments-${item.id}`}>
-            <Text style={[s.gateChipText, it.comments && s.gateChipTextOn]}>
-              {it.comments ? 'Comments On' : 'Comments Off'}
-            </Text>
-          </Pressable>
-          <Pressable
-            style={[s.gateChip, it.reactions && s.gateChipOn]}
-            onPress={() => onSetInteractions({...it, reactions: !it.reactions})}
-            accessibilityLabel={`toggle-reactions-${item.id}`}>
-            <Text style={[s.gateChipText, it.reactions && s.gateChipTextOn]}>
-              {it.reactions ? 'Reactions On' : 'Reactions Off'}
-            </Text>
-          </Pressable>
-        </View>
-      )}
-
-      {/* Broadcast: reaction button (open posts, or any post for admins) */}
-      {reactAllowed && onReact && (
-        <Pressable style={s.reactBtn} onPress={onReact} accessibilityLabel={`react-${item.id}`}>
-          <Text style={s.reactText}>♥ React</Text>
-        </Pressable>
-      )}
-
-      {replies.map(r => (
-        <View key={r.id} style={s.reply}>
-          <View style={s.msgHeader}>
-            <GradientAvatar seed={safeNpubEncode(r.pubkey)} size={14} style={s.avatarXs} />
-            <Text style={s.replyAuthor}>{author(r.pubkey)}</Text>
-            <Text style={s.msgTime}>{timeLabel(r.created_at)}</Text>
-          </View>
-          <RichText content={r.content} style={s.replyBody} />
-        </View>
-      ))}
-
-      {replyAllowed && onReply && (
-        replying ? (
-          <View style={s.replyComposer}>
-            <TextInput
-              style={s.replyInput}
-              value={draft}
-              onChangeText={setDraft}
-              placeholder="Reply…"
-              placeholderTextColor={colors.textMuted}
-              autoFocus
-              accessibilityLabel={`reply-input-${item.id}`}
-            />
-            <Pressable style={s.replySend} onPress={send} accessibilityLabel={`reply-send-${item.id}`}>
-              <Text style={s.replySendText}>Send</Text>
+  // Group chat: a left/right bubble with a minimal ⋯ (copy link only — no replies).
+  const copyLink = (): void => {
+    try {
+      Clipboard.setString(nip19.neventEncode({id: item.id, author: item.pubkey}));
+      Alert.alert('Link copied');
+    } catch { /* a valid id can't realistically fail to encode */ }
+    setMenuOpen(false);
+  };
+  return (
+    <SwipeToReply onReply={onReply ?? (() => {})} enabled={!!onReply}>
+    <View style={s.msg}>
+      <ChatBubble
+        mine={isMine}
+        content={decodeNameHeader(item.content).text}
+        senderName={isMine ? undefined : name}
+        senderSeed={npub}
+        quote={quote}
+        onMenu={() => setMenuOpen(true)}
+      />
+      <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
+        <Pressable style={s.actionBackdrop} onPress={() => setMenuOpen(false)} />
+        <View style={s.actionWrap}>
+          <View style={s.actionCard}>
+            <Pressable style={[s.actionRow, s.actionRowLast]} onPress={copyLink} accessibilityLabel={`copy-link-${item.id}`}>
+              <Text style={s.actionIcon}>🔗</Text>
+              <Text style={s.actionLabel}>Copy link</Text>
             </Pressable>
           </View>
-        ) : (
-          <Pressable onPress={() => setReplying(true)} accessibilityLabel={`reply-${item.id}`}>
-            <Text style={s.replyLink}>Reply</Text>
+          <Pressable style={s.actionCancel} onPress={() => setMenuOpen(false)}>
+            <Text style={s.actionCancelText}>Cancel</Text>
           </Pressable>
-        )
-      )}
+        </View>
+      </Modal>
     </View>
+    </SwipeToReply>
   );
-}, (prev, next) =>
-  prev.item.id === next.item.id &&
-  prev.replies.length === next.replies.length &&
-  prev.canReply === next.canReply &&
-  prev.broadcast === next.broadcast &&
-  prev.isAdmin === next.isAdmin &&
-  prev.interactions === next.interactions,
-);
+}
 
 // ── main component ────────────────────────────────────────────────────────────────────────────
 export function GroupView(props: GroupViewProps): React.JSX.Element {
   const {
     groupId, name, about, closed, isPrivate, gradient, broadcast = false, members, admins,
-    pending = [], messages, repliesByParent, currentUserPubkey, isMember, isAdmin, isOwner,
-    onJoin, onLeave, onKick, onAddMember, onEditGroup, onApprove, onDeny, onDelete, onTransfer,
-    onPostChat, onReply, getMessageInteractions, onSetMessageInteractions, onReactToMessage, onBack,
+    pending = [], messages, currentUserPubkey, isMember, isAdmin, isOwner,
+    onJoin, onLeave, onKick, onAddMember, onInviteMember, onEditGroup, onApprove, onDeny, onDelete, onTransfer,
+    onPostChat, getMessageInteractions, onSetMessageInteractions, onBack,
+    onOpenMember, onGetDisplayName,
+    onGetChannelThread, onPostChannelComment, onGetReactionsByTarget, onReactWithEmoji,
+    getAuthorGradient, onEditGroupMessage, onLookupEvent, onOpenRef,
   } = props;
+  // Private/broadcast channels read like a feed (NEWEST FIRST, top-anchored); a plain group chat
+  // stays a bottom-anchored conversation. `messages` arrives oldest-first.
+  const channelFeed = broadcast || !!isPrivate;
+  const orderedMessages = useMemo(
+    () => (channelFeed ? messages.slice().reverse() : messages),
+    [messages, channelFeed],
+  );
+  const reactionEmojis = props.reactionEmojis ?? GROUP_REACTION_EMOJIS;
+  // Comment counts + reaction tallies for the channel-card path, computed once per snapshot (mirrors
+  // ChannelView). Cheap no-ops for plain group chats (channelFeed false → BroadcastCard not used).
+  const commentCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    if (channelFeed && onGetChannelThread) {
+      for (const m of messages) counts.set(m.id, onGetChannelThread(m.id)?.length ?? 0);
+    }
+    return counts;
+  }, [channelFeed, messages, onGetChannelThread]);
+  const reactionTallies = useMemo(() => {
+    const map = new Map<string, EmojiTally[]>();
+    if (!channelFeed) return map;
+    const byTarget = onGetReactionsByTarget?.() ?? new Map<string, import('nostr-tools/pure').Event[]>();
+    for (const m of messages) {
+      map.set(m.id, tallyEmojiReactions(byTarget.get(m.id) ?? [], reactionEmojis, currentUserPubkey));
+    }
+    return map;
+  }, [channelFeed, messages, onGetReactionsByTarget, reactionEmojis, currentUserPubkey]);
+  const EMPTY_TALLIES: EmojiTally[] = [];
+  const memberName = (pk: string): string =>
+    pk === currentUserPubkey ? 'You' : (onGetDisplayName?.(pk)?.trim() || short(pk));
+  const npubShort = (pk: string): string => {
+    const n = npubFor(pk);
+    return `${n.slice(0, 11)}…${n.slice(-3)}`;
+  };
   const [draft, setDraft] = useState('');
-  const [showMembers, setShowMembers] = useState(false);
+  /** When set, the composer is editing this channel post (its raw text loaded into the draft). */
+  const [editingId, setEditingId] = useState<string | null>(null);
+  /** When set, the composer is replying to this message (swipe-to-reply, group chats only). */
+  const [replyingTo, setReplyingTo] = useState<{id: string; name: string; text: string} | null>(null);
+  // Messages by id so a reply can resolve its quoted parent's author + snippet.
+  const byId = useMemo(() => {
+    const m = new Map<string, Event>();
+    for (const ev of messages) m.set(ev.id, ev);
+    return m;
+  }, [messages]);
+  const beginReply = (ev: Event): void => {
+    setEditingId(null);
+    setReplyingTo({
+      id: ev.id,
+      name: memberName(ev.pubkey),
+      text: decodeNameHeader(ev.content).text.replace(/\s+/g, ' ').trim(),
+    });
+  };
+  const jumpTo = (id: string): void => {
+    const idx = orderedMessages.findIndex(m => m.id === id);
+    if (idx >= 0) {
+      try { listRef.current?.scrollToIndex({index: idx, viewPosition: 0.5, animated: true}); } catch { /* unmeasured */ }
+    }
+  };
+  const [infoOpen, setInfoOpen] = useState(false);
+  const [inviteNpub, setInviteNpub] = useState('');
   const [addMemberOpen, setAddMemberOpen] = useState(false);
+  const sendInvite = (): void => {
+    const raw = inviteNpub.trim();
+    if (!raw) return;
+    let hex: string | null = null;
+    try {
+      if (raw.startsWith('npub1')) { const d = nip19.decode(raw); if (d.type === 'npub') hex = d.data; }
+      else if (/^[0-9a-f]{64}$/i.test(raw)) hex = raw.toLowerCase();
+    } catch { /* invalid encoding */ }
+    if (!hex) { Alert.alert('Enter a valid npub'); return; }
+    onInviteMember?.(hex);
+    setInviteNpub('');
+    Alert.alert('Invite sent', 'They’ll get a private message with a link to join.');
+  };
   const [editOpen, setEditOpen] = useState(false);
   const listRef = useRef<FlatList<Event>>(null);
+  const startEdit = (id: string, content: string): void => { setEditingId(id); setDraft(decodeNameHeader(content).text); };
+  const cancelEdit = (): void => { setEditingId(null); setDraft(''); };
 
   const adminSet = useMemo(() => new Set(admins), [admins]);
+  const avatarShape: AvatarShape = isPrivate ? 'diamond' : 'hexagon';
+
+  // Group notification mute (info sheet toggle).
+  const muteId = `grp:${groupId}`;
+  const [muted, setMuted] = useState(false);
+  useEffect(() => { void isSourceMuted(muteId).then(setMuted); }, [muteId]);
+  const handleMuteToggle = (): void => { void toggleMute(muteId).then(setMuted); };
 
   const send = (): void => {
     const text = draft.trim();
     if (!text) return;
-    onPostChat(text);
+    if (editingId) {
+      onEditGroupMessage?.(editingId, text);
+      setEditingId(null);
+    } else {
+      onPostChat(text, replyingTo?.id);
+      setReplyingTo(null);
+    }
     setDraft('');
   };
-
-  const renderItem = useCallback(({item}: {item: Event}) => (
-    <MessageItem
-      item={item}
-      replies={repliesByParent?.get(item.id) ?? []}
-      adminSet={adminSet}
-      currentUserPubkey={currentUserPubkey}
-      canReply={isMember}
-      onReply={onReply}
-      broadcast={broadcast}
-      isAdmin={isAdmin}
-      interactions={broadcast ? getMessageInteractions?.(item.id) : undefined}
-      onSetInteractions={
-        broadcast && onSetMessageInteractions
-          ? perm => onSetMessageInteractions(item.id, perm)
-          : undefined
-      }
-      onReact={
-        broadcast && onReactToMessage
-          ? () => onReactToMessage(item.id, item.pubkey)
-          : undefined
-      }
-    />
-  ), [repliesByParent, adminSet, currentUserPubkey, isMember, onReply, broadcast, isAdmin, getMessageInteractions, onSetMessageInteractions, onReactToMessage]);
 
   return (
     <View style={s.root}>
       {/* Header */}
-      <View style={s.header}>
-        <Pressable onPress={onBack} hitSlop={8} accessibilityLabel="group-back">
-          <Text style={s.back}>←</Text>
-        </Pressable>
-        <GradientAvatar gradient={gradient} seed={groupId} size={32} radius={radius.md} style={s.headerAvatar} />
-        <View style={{flex: 1}}>
-          <Text style={s.name} numberOfLines={1}>{name}</Text>
-          {broadcast && <Text style={s.broadcastLabel}>Broadcast channel</Text>}
-          <Pressable onPress={() => setShowMembers(v => !v)} accessibilityLabel="toggle-members">
-            <Text style={s.sub}>
-              {members.length} member{members.length === 1 ? '' : 's'}
-              {closed ? ' · closed' : ' · open'}{isPrivate ? ' · private' : ''} · {showMembers ? 'hide' : 'show'}
-            </Text>
+      <SpaceHeader
+        leading={
+          <Pressable onPress={onBack} hitSlop={8} accessibilityLabel="group-back">
+            <Text style={s.back}>‹</Text>
           </Pressable>
-        </View>
-        {isAdmin && onEditGroup && (
-          <Pressable style={s.editBtn} onPress={() => setEditOpen(true)} accessibilityLabel="edit-group">
-            <Text style={s.editBtnText}>Edit</Text>
-          </Pressable>
-        )}
-        {isMember ? (
-          <Pressable style={[s.pill, s.leave]} onPress={onLeave} accessibilityLabel="leave-group">
-            <Text style={s.pillText}>Leave</Text>
-          </Pressable>
-        ) : (
-          <Pressable style={[s.pill, s.join]} onPress={onJoin} accessibilityLabel="join-group">
-            <Text style={s.pillText}>{closed ? 'Request' : 'Join'}</Text>
-          </Pressable>
-        )}
-      </View>
+        }
+        gradient={gradient}
+        seed={groupId}
+        shape={avatarShape}
+        avatarSize={40}
+        name={name}
+        subtitle={`${isPrivate ? 'Private' : broadcast ? 'Broadcast' : 'Group chat'} · ${members.length} member${members.length === 1 ? '' : 's'} ›`}
+        onPressBody={() => setInfoOpen(true)}
+        bodyAccessibilityLabel="group-info"
+        trailing={
+          isMember ? (
+            <StatusPill label="Joined" />
+          ) : (
+            <Pressable style={[s.pill, s.join]} onPress={onJoin} accessibilityLabel="join-group">
+              <Text style={s.pillText}>{closed ? 'Request' : 'Join'}</Text>
+            </Pressable>
+          )
+        }
+      />
 
-      {about ? <Text style={s.about}>{about}</Text> : null}
+      {/* Private channel banner (mockup: a sunken strip under the header) */}
+      {isPrivate && (
+        <View style={s.privateBanner}>
+          <Text style={s.privateBannerText}>
+            🔐 Invite-only · {admins.length} admin{admins.length === 1 ? '' : 's'} · {members.length} member{members.length === 1 ? '' : 's'}
+          </Text>
+        </View>
+      )}
 
       {/* Pending join requests (admin only) */}
       {isAdmin && pending.length > 0 && (
@@ -349,7 +557,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
           <Text style={s.pendingTitle}>Join requests ({pending.length})</Text>
           {pending.map(pk => (
             <View key={pk} style={s.memberRow}>
-              <GradientAvatar seed={safeNpubEncode(pk)} size={24} style={s.avatar} />
+              <GradientAvatar seed={npubFor(pk)} size={24} style={s.avatar} />
               <Text style={s.memberId} numberOfLines={1}>{short(pk)}</Text>
               <View style={s.memberActions}>
                 <Pressable style={s.approveBtn} onPress={() => onApprove?.(pk)} accessibilityLabel={`approve-${pk}`}>
@@ -364,62 +572,169 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         </View>
       )}
 
-      {/* Member list (expandable) */}
-      {showMembers && (
-        <View style={s.memberPanel}>
-          <ScrollView style={{maxHeight: 260}} nestedScrollEnabled>
-            {members.map(pk => {
-              const isThisAdmin = adminSet.has(pk);
-              const isMe = pk === currentUserPubkey;
-              return (
-                <View key={pk} style={s.memberRow}>
-                  <GradientAvatar seed={safeNpubEncode(pk)} size={24} style={s.avatar} />
-                  <Text style={s.memberId} numberOfLines={1}>{isMe ? 'You' : short(pk)}</Text>
-                  {isThisAdmin && <Text style={s.adminBadge}>ADMIN</Text>}
-                  {isAdmin && !isMe && (
-                    <View style={s.memberActions}>
-                      {!isThisAdmin && onAddMember && (
-                        <Pressable style={s.promoteBtn} onPress={() => onAddMember(pk, true)} accessibilityLabel={`promote-${pk}`}>
-                          <Text style={s.promoteTxt}>Promote</Text>
-                        </Pressable>
-                      )}
-                      {isThisAdmin && onAddMember && (
-                        <Pressable style={s.demoteBtn} onPress={() => onAddMember(pk, false)} accessibilityLabel={`demote-${pk}`}>
-                          <Text style={s.demoteTxt}>Demote</Text>
-                        </Pressable>
-                      )}
-                      {isOwner && onTransfer && (
-                        <Pressable style={s.transferBtn} onPress={() => onTransfer(pk)} accessibilityLabel={`transfer-${pk}`}>
-                          <Text style={s.transferTxt}>Make owner</Text>
-                        </Pressable>
-                      )}
-                      <Pressable style={s.kickBtn} onPress={() => onKick(pk)} accessibilityLabel={`kick-${pk}`}>
-                        <Text style={s.kickText}>Kick</Text>
-                      </Pressable>
+      {/* Group info bottom sheet (tap header) — members, mute, leave. */}
+      <Modal visible={infoOpen} transparent animationType="slide" onRequestClose={() => setInfoOpen(false)}>
+        <Pressable style={s.sheetBackdrop} onPress={() => setInfoOpen(false)} />
+        <View style={s.infoSheet}>
+          <View style={s.sheetHandle} />
+          <ScrollView contentContainerStyle={s.sheetContent}>
+            <View style={s.sheetHead}>
+              <GradientAvatar gradient={gradient} seed={groupId} size={72} shape={avatarShape} radius={radius.lg} />
+              <Text style={s.sheetName}>{name}</Text>
+              <Text style={s.sheetSub}>
+                {isPrivate ? 'Private' : broadcast ? 'Broadcast' : 'Group chat'} · {members.length} member{members.length === 1 ? '' : 's'}
+              </Text>
+              {about ? <Text style={s.sheetAbout}>{about}</Text> : null}
+            </View>
+
+            <View style={s.memberCard}>
+              <Text style={s.memberCardLabel}>MEMBERS · {members.length}</Text>
+              {members.map(pk => {
+                const isThisAdmin = adminSet.has(pk);
+                const isMe = pk === currentUserPubkey;
+                return (
+                  <Pressable
+                    key={pk}
+                    style={s.memberRow2}
+                    disabled={!onOpenMember || isMe}
+                    onPress={() => onOpenMember?.(pk)}
+                    accessibilityLabel={`member-${pk}`}>
+                    <GradientAvatar seed={npubFor(pk)} size={40} radius={20} />
+                    <View style={s.memberText}>
+                      <Text style={s.memberName} numberOfLines={1}>{memberName(pk)}</Text>
+                      <Text style={s.memberNpub} numberOfLines={1}>{npubShort(pk)}</Text>
                     </View>
-                  )}
+                    {isThisAdmin && <Text style={s.memberAdmin}>ADMIN</Text>}
+                    {isMe && <Text style={s.memberYou}>you</Text>}
+                    {isAdmin && !isMe && (
+                      <View style={s.memberActions}>
+                        {!isThisAdmin && onAddMember && (
+                          <Pressable style={s.promoteBtn} onPress={() => onAddMember(pk, true)} accessibilityLabel={`promote-${pk}`}>
+                            <Text style={s.promoteTxt}>Promote</Text>
+                          </Pressable>
+                        )}
+                        {isThisAdmin && onAddMember && (
+                          <Pressable style={s.demoteBtn} onPress={() => onAddMember(pk, false)} accessibilityLabel={`demote-${pk}`}>
+                            <Text style={s.demoteTxt}>Demote</Text>
+                          </Pressable>
+                        )}
+                        {isOwner && onTransfer && (
+                          <Pressable style={s.transferBtn} onPress={() => onTransfer(pk)} accessibilityLabel={`transfer-${pk}`}>
+                            <Text style={s.transferTxt}>Owner</Text>
+                          </Pressable>
+                        )}
+                        <Pressable style={s.kickBtn} onPress={() => onKick(pk)} accessibilityLabel={`kick-${pk}`}>
+                          <Text style={s.kickText}>Kick</Text>
+                        </Pressable>
+                      </View>
+                    )}
+                  </Pressable>
+                );
+              })}
+              {members.length === 0 && <Text style={s.empty}>No members loaded yet.</Text>}
+              {isAdmin && onAddMember && (
+                <Pressable style={s.addMemberBtn} onPress={() => { setInfoOpen(false); setAddMemberOpen(true); }} accessibilityLabel="add-member">
+                  <Text style={s.addMemberText}>+ Add member by pubkey</Text>
+                </Pressable>
+              )}
+            </View>
+
+            {/* Invite a member (private channels): a unique, targeted invite the recipient must accept. */}
+            {onInviteMember && isAdmin && (isPrivate || closed) && (
+              <View style={s.memberCard}>
+                <Text style={s.memberCardLabel}>INVITE A MEMBER</Text>
+                <Text style={s.inviteHint}>Send a private invite by npub. They choose to join to get in.</Text>
+                <View style={s.inviteRow}>
+                  <TextInput
+                    style={s.inviteInput}
+                    value={inviteNpub}
+                    onChangeText={setInviteNpub}
+                    placeholder="npub1…"
+                    placeholderTextColor={colors.textMuted}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    accessibilityLabel="invite-npub"
+                  />
+                  <Pressable style={s.inviteBtn} onPress={sendInvite} accessibilityLabel="send-invite">
+                    <Text style={s.inviteBtnText}>Send invite</Text>
+                  </Pressable>
                 </View>
-              );
-            })}
-            {members.length === 0 && <Text style={s.empty}>No members loaded yet.</Text>}
-          </ScrollView>
-          {isAdmin && onAddMember && (
-            <Pressable style={s.addMemberBtn} onPress={() => setAddMemberOpen(true)} accessibilityLabel="add-member">
-              <Text style={s.addMemberText}>+ Add member by pubkey</Text>
+              </View>
+            )}
+
+            <Pressable style={s.muteRow} onPress={handleMuteToggle}>
+              <Text style={s.muteLabel}>🔕 Mute notifications</Text>
+              <Switch value={muted} onValueChange={handleMuteToggle} trackColor={{true: colors.accent, false: colors.borderLight}} thumbColor={colors.onAccent} />
             </Pressable>
-          )}
+
+            {isAdmin && onEditGroup && (
+              <Pressable style={s.sheetEditBtn} onPress={() => { setInfoOpen(false); setEditOpen(true); }} accessibilityLabel="edit-group">
+                <Text style={s.sheetEditText}>Edit group</Text>
+              </Pressable>
+            )}
+            {isMember && (
+              <Pressable style={s.leaveBtn} onPress={() => { setInfoOpen(false); onLeave(); }}>
+                <Text style={s.leaveBtnText}>Leave group</Text>
+              </Pressable>
+            )}
+          </ScrollView>
         </View>
-      )}
+      </Modal>
 
       {/* Chat */}
       <FlatList
         ref={listRef}
         style={s.chat}
-        data={messages}
+        data={orderedMessages}
         keyExtractor={m => m.id}
-        onContentSizeChange={() => listRef.current?.scrollToEnd({animated: false})}
+        onContentSizeChange={() => { if (!channelFeed) listRef.current?.scrollToEnd({animated: false}); }}
         ListEmptyComponent={<Text style={s.empty}>No messages yet.</Text>}
-        renderItem={renderItem}
+        renderItem={({item}) => {
+          // Group-chat bubbles support swipe-to-reply with an in-bubble quote; the parent is
+          // resolved from the in-memory map (a generic placeholder when it hasn't loaded yet).
+          let quote: React.ReactNode;
+          if (!channelFeed) {
+            const parentId = groupReplyParentId(item);
+            if (parentId) {
+              const parent = byId.get(parentId);
+              quote = (
+                <QuotedReply
+                  tone={item.pubkey === currentUserPubkey ? 'onAccent' : 'default'}
+                  name={parent ? memberName(parent.pubkey) : 'Message'}
+                  text={parent ? decodeNameHeader(parent.content).text.replace(/\s+/g, ' ').trim() : ''}
+                  onPress={() => jumpTo(parentId)}
+                />
+              );
+            }
+          }
+          return (
+            <MessageItem
+              item={item}
+              adminSet={adminSet}
+              currentUserPubkey={currentUserPubkey}
+              authored={channelFeed}
+              isAdmin={isAdmin}
+              interactions={getMessageInteractions?.(item.id)}
+              onSetInteractions={
+                onSetMessageInteractions ? perm => onSetMessageInteractions(item.id, perm) : undefined
+              }
+              reactionEmojis={reactionEmojis}
+              reactions={reactionTallies.get(item.id) ?? EMPTY_TALLIES}
+              onReactEmoji={onReactWithEmoji}
+              commentCount={commentCounts.get(item.id) ?? 0}
+              onGetThread={onGetChannelThread}
+              onPostComment={onPostChannelComment}
+              getAuthorName={onGetDisplayName ?? undefined}
+              getAuthorGradient={getAuthorGradient}
+              onLookupEvent={onLookupEvent}
+              onOpenRef={onOpenRef}
+              onStartEdit={startEdit}
+              canEdit={!!currentUserPubkey && item.pubkey === currentUserPubkey && !!onEditGroupMessage}
+              quote={quote}
+              onReply={!channelFeed && isMember ? () => beginReply(item) : undefined}
+            />
+          );
+        }}
       />
 
       {/* Composer — only members may post (relay enforces this too). In a broadcast channel,
@@ -431,21 +746,29 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
             : (closed ? 'Request to join — an admin must approve you.' : 'Join to follow this broadcast channel.')}
         </Text>
       ) : isMember ? (
-        <View style={s.composer}>
-          <TextInput
-            style={s.composerInput}
+        <>
+          {editingId && (
+            <View style={s.editingBar}>
+              <Text style={s.editingText}>✏️ Editing message</Text>
+              <Pressable onPress={cancelEdit} hitSlop={8}>
+                <Text style={s.editingCancel}>Cancel</Text>
+              </Pressable>
+            </View>
+          )}
+          {replyingTo && !editingId && (
+            <View style={s.replyBar}>
+              <QuotedReply name={replyingTo.name} text={replyingTo.text} onClose={() => setReplyingTo(null)} />
+            </View>
+          )}
+          <ChannelComposer
             value={draft}
             onChangeText={setDraft}
-            placeholder="Message"
-            placeholderTextColor={colors.textMuted}
-            multiline
-            blurOnSubmit={false}
-            accessibilityLabel="group-composer"
+            placeholder={editingId ? 'Edit your message…' : 'Message'}
+            onSend={send}
+            accessibilityInput="group-composer"
+            accessibilitySend="group-send"
           />
-          <Pressable style={s.sendBtn} onPress={send} accessibilityLabel="group-send">
-            <Text style={s.sendText}>Send</Text>
-          </Pressable>
-        </View>
+        </>
       ) : (
         <Text style={s.joinHint}>
           {closed ? 'Request to join — an admin must approve you.' : 'Join this group to send messages.'}
@@ -455,13 +778,12 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
       {/* Modals */}
       <AddMemberModal visible={addMemberOpen} onClose={() => setAddMemberOpen(false)} onAdd={(pk, a) => onAddMember?.(pk, a)} />
       {onEditGroup && (
-        <EditChannelModal
+        <EditGroupModal
           visible={editOpen}
-          variant="group"
           initial={{name, about, closed, isPrivate, gradient, seed: groupId}}
           isOwner={isOwner}
           onClose={() => setEditOpen(false)}
-          onSave={vals => onEditGroup({name: vals.name, about: vals.about, closed: vals.closed, private: vals.private, gradient: vals.gradient})}
+          onSave={onEditGroup}
           onDelete={onDelete}
         />
       )}
@@ -471,28 +793,16 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
 
 const s = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
-  header: {flexDirection: 'row', alignItems: 'center', gap: space.sm, padding: space.md},
-  back: {color: colors.textPrimary, fontSize: 22, paddingRight: 4},
-  headerAvatar: {flexShrink: 0},
-  name: {color: colors.textPrimary, fontSize: typeScale.subheading, fontWeight: weight.bold},
-  broadcastLabel: {color: colors.accent, fontSize: typeScale.micro, fontWeight: weight.bold, letterSpacing: 0.4, marginTop: 1},
-  sub: {color: colors.textSecondary, fontSize: typeScale.caption, marginTop: 2},
-  editBtn: {backgroundColor: colors.surfaceHover, borderRadius: radius.sm, paddingHorizontal: space.sm, paddingVertical: 4, marginRight: 4},
-  editBtnText: {color: colors.textSecondary, fontSize: typeScale.caption, fontWeight: weight.semibold},
+  back: {color: colors.accent, fontSize: 22, paddingRight: 4},
   pill: {borderRadius: radius.pill, paddingHorizontal: space.md, paddingVertical: 6},
   join: {backgroundColor: colors.accent},
-  leave: {backgroundColor: colors.surfaceHover},
   pillText: {color: '#fff', fontWeight: weight.semibold, fontSize: typeScale.caption},
-  about: {color: colors.textSecondary, fontSize: typeScale.label, paddingHorizontal: space.md, paddingBottom: space.sm},
   pendingPanel: {backgroundColor: '#1b2233', marginHorizontal: space.md, borderRadius: radius.md, padding: space.sm, marginBottom: space.sm},
   pendingTitle: {color: colors.accent, fontSize: typeScale.caption, fontWeight: weight.bold, marginBottom: 4},
-  memberPanel: {backgroundColor: colors.surface, marginHorizontal: space.md, borderRadius: radius.md, padding: space.sm, marginBottom: space.sm},
   memberRow: {flexDirection: 'row', alignItems: 'center', gap: space.sm, paddingVertical: 6},
   avatar: {width: 24, height: 24, borderRadius: 12, flexShrink: 0},
-  avatarSm: {width: 18, height: 18, borderRadius: 9, flexShrink: 0},
   avatarXs: {width: 14, height: 14, borderRadius: 7, flexShrink: 0},
   memberId: {color: colors.textPrimary, fontSize: typeScale.label, flex: 1},
-  adminBadge: {color: colors.accent, fontSize: typeScale.micro, fontWeight: weight.bold, borderWidth: 1, borderColor: colors.accent, borderRadius: radius.sm, paddingHorizontal: 4, paddingVertical: 1, flexShrink: 0},
   adminBadgeSm: {color: colors.accent, fontSize: typeScale.micro, fontWeight: weight.bold},
   memberActions: {flexDirection: 'row', gap: 4, flexShrink: 0, flexWrap: 'wrap', justifyContent: 'flex-end'},
   promoteBtn: {backgroundColor: '#1a3a6b', borderRadius: radius.sm, paddingHorizontal: space.sm, paddingVertical: 3},
@@ -510,11 +820,44 @@ const s = StyleSheet.create({
   addMemberBtn: {marginTop: space.sm, paddingVertical: 8, alignItems: 'center', borderTopWidth: 1, borderTopColor: colors.border},
   addMemberText: {color: colors.accent, fontSize: typeScale.label, fontWeight: weight.semibold},
   chat: {flex: 1, paddingHorizontal: space.md},
-  msg: {backgroundColor: colors.surface, borderRadius: radius.md, padding: space.sm, marginVertical: 3, borderWidth: 1, borderColor: colors.border},
-  msgHeader: {flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 3},
-  msgAuthor: {color: colors.textSecondary, fontSize: typeScale.caption},
+  // ── Group info bottom sheet ──
+  sheetBackdrop: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.6)'},
+  infoSheet: {position: 'absolute', left: 0, right: 0, bottom: 0, maxHeight: '88%', backgroundColor: colors.bg, borderTopLeftRadius: 20, borderTopRightRadius: 20, paddingTop: 8},
+  sheetHandle: {alignSelf: 'center', width: 40, height: 4, borderRadius: 2, backgroundColor: colors.borderLight, marginBottom: 4},
+  sheetContent: {padding: 16, paddingBottom: space.xl, gap: 12},
+  sheetHead: {alignItems: 'center', gap: 6, marginBottom: 4},
+  sheetName: {color: colors.textPrimary, fontSize: 22, fontWeight: weight.bold, marginTop: 6},
+  sheetSub: {color: colors.textMuted, fontSize: typeScale.label},
+  sheetAbout: {color: colors.textSecondary, fontSize: typeScale.label, textAlign: 'center', marginTop: 4},
+  memberCard: {backgroundColor: colors.surface, borderRadius: radius.lg, padding: 14, gap: 2},
+  memberCardLabel: {color: colors.textMuted, fontSize: 11, fontWeight: weight.bold, letterSpacing: 0.8, marginBottom: 8},
+  inviteHint: {color: colors.textMuted, fontSize: 11.5, lineHeight: 16, marginBottom: 10},
+  inviteRow: {flexDirection: 'row', alignItems: 'center', gap: 8},
+  inviteInput: {flex: 1, minWidth: 0, backgroundColor: colors.surfaceAlt, borderWidth: 1, borderColor: colors.borderLight, borderRadius: 9, paddingHorizontal: 12, paddingVertical: 9, color: colors.textPrimary, fontSize: 14, fontFamily: 'monospace'},
+  inviteBtn: {backgroundColor: colors.accent, borderRadius: 9, paddingHorizontal: 14, paddingVertical: 10, flexShrink: 0},
+  inviteBtnText: {color: colors.onAccent, fontSize: 13, fontWeight: weight.bold},
+  memberRow2: {flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 8},
+  memberText: {flex: 1, minWidth: 0},
+  memberName: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.semibold},
+  memberNpub: {color: colors.link, fontSize: typeScale.caption, fontFamily: 'monospace', marginTop: 1},
+  memberAdmin: {color: colors.accent, fontSize: typeScale.micro, fontWeight: weight.bold},
+  memberYou: {color: colors.textMuted, fontSize: typeScale.caption},
+  muteRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', backgroundColor: colors.surface, borderRadius: radius.md, paddingHorizontal: 14, paddingVertical: 12},
+  muteLabel: {color: colors.textPrimary, fontSize: typeScale.body},
+  sheetEditBtn: {backgroundColor: colors.surface, borderRadius: radius.md, paddingVertical: 14, alignItems: 'center', borderWidth: 1, borderColor: colors.border},
+  sheetEditText: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.semibold},
+  leaveBtn: {backgroundColor: colors.surface, borderRadius: radius.md, paddingVertical: 14, alignItems: 'center', borderWidth: 1, borderColor: colors.border},
+  leaveBtnText: {color: colors.danger, fontSize: typeScale.body, fontWeight: weight.semibold},
+  privateBanner: {flexDirection: 'row', alignItems: 'center', backgroundColor: colors.surfaceAlt, borderBottomWidth: 1, borderBottomColor: colors.border, paddingHorizontal: 16, paddingVertical: 9},
+  privateBannerText: {color: colors.textSecondary, fontSize: 12.5},
+  editingBar: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 14, paddingVertical: 8, backgroundColor: colors.surfaceAlt, borderTopWidth: 1, borderTopColor: colors.border},
+  editingText: {fontSize: 13, color: colors.textSecondary, fontWeight: weight.semibold},
+  editingCancel: {fontSize: 13, color: colors.accent, fontWeight: weight.semibold},
+  replyBar: {paddingHorizontal: 12, paddingTop: 8, paddingBottom: 2, backgroundColor: colors.surfaceAlt, borderTopWidth: 1, borderTopColor: colors.border},
+  msg: {marginVertical: 4},
+  // Reply rows (kept lightweight; the card/bubble visuals come from the shared primitives).
+  msgHeader: {flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 8, marginLeft: 2},
   msgTime: {color: colors.textMuted, fontSize: typeScale.micro, marginLeft: 'auto'},
-  msgBody: {color: colors.textPrimary, fontSize: typeScale.body, lineHeight: 20},
   reply: {marginTop: 6, marginLeft: space.md, paddingLeft: space.sm, borderLeftWidth: 2, borderLeftColor: colors.border},
   replyAuthor: {color: colors.textSecondary, fontSize: typeScale.micro},
   replyBody: {color: colors.textPrimary, fontSize: typeScale.label, lineHeight: 18},
@@ -523,18 +866,19 @@ const s = StyleSheet.create({
   replyInput: {flex: 1, color: colors.textPrimary, backgroundColor: colors.surfaceHover, borderRadius: radius.sm, paddingHorizontal: space.sm, paddingVertical: 4, fontSize: typeScale.label},
   replySend: {backgroundColor: colors.accent, borderRadius: radius.sm, paddingHorizontal: space.sm, paddingVertical: 4},
   replySendText: {color: '#fff', fontSize: typeScale.micro, fontWeight: weight.bold},
-  gateRow: {flexDirection: 'row', gap: space.sm, marginTop: 6},
-  gateChip: {borderWidth: 1, borderColor: colors.border, borderRadius: radius.pill, paddingHorizontal: space.sm, paddingVertical: 3},
-  gateChipOn: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
-  gateChipText: {color: colors.textMuted, fontSize: typeScale.micro, fontWeight: weight.semibold},
-  gateChipTextOn: {color: colors.accent},
+  // ⋯ action sheet (broadcast admin gating) — two cards over a scrim, 16px radius.
+  actionBackdrop: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.55)'},
+  actionWrap: {position: 'absolute', left: 10, right: 10, bottom: 14},
+  actionCard: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, overflow: 'hidden', marginBottom: 8},
+  actionRow: {flexDirection: 'row', alignItems: 'center', gap: 13, paddingHorizontal: 18, paddingVertical: 15, borderBottomWidth: 1, borderBottomColor: colors.border},
+  actionRowLast: {borderBottomWidth: 0},
+  actionIcon: {fontSize: 16, width: 22, textAlign: 'center'},
+  actionLabel: {fontSize: 16, color: colors.textPrimary},
+  actionCancel: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, paddingVertical: 15, alignItems: 'center'},
+  actionCancelText: {fontSize: 16, color: colors.accent, fontWeight: weight.semibold},
   reactBtn: {alignSelf: 'flex-start', marginTop: 6, paddingHorizontal: space.sm, paddingVertical: 3, borderRadius: radius.sm, backgroundColor: colors.surfaceHover},
   reactText: {color: colors.textSecondary, fontSize: typeScale.micro, fontWeight: weight.semibold},
   empty: {color: colors.textMuted, fontSize: typeScale.label, textAlign: 'center', padding: space.lg},
-  composer: {flexDirection: 'row', alignItems: 'flex-end', gap: space.sm, padding: space.md},
-  composerInput: {flex: 1, color: colors.textPrimary, backgroundColor: colors.surface, borderRadius: radius.md, paddingHorizontal: space.md, paddingVertical: space.sm, maxHeight: 120},
-  sendBtn: {backgroundColor: colors.accent, borderRadius: radius.md, paddingHorizontal: space.md, paddingVertical: space.sm},
-  sendText: {color: '#fff', fontWeight: weight.semibold},
   joinHint: {color: colors.textMuted, fontSize: typeScale.label, textAlign: 'center', padding: space.md},
   overlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'center', alignItems: 'center'},
   sheet: {backgroundColor: colors.surface, borderRadius: radius.lg, padding: space.lg, width: '88%'},
@@ -542,9 +886,19 @@ const s = StyleSheet.create({
   sheetInput: {color: colors.textPrimary, backgroundColor: colors.surfaceHover, borderRadius: radius.md, paddingHorizontal: space.md, paddingVertical: space.sm, fontSize: typeScale.body},
   switchRow: {flexDirection: 'row', alignItems: 'center', marginTop: space.md, gap: space.sm},
   switchLabel: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.semibold},
+  switchHint: {color: colors.textMuted, fontSize: typeScale.caption, marginTop: 2},
+  gradRow: {flexDirection: 'row', alignItems: 'center', gap: space.sm, marginTop: space.md},
+  gradChevron: {color: colors.textMuted, fontSize: 22, flexShrink: 0},
+  gradEditor: {marginTop: space.md},
+  gradEditorHeader: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: space.sm},
+  gradDone: {color: colors.accent, fontSize: typeScale.caption, fontWeight: weight.bold},
   sheetBtns: {flexDirection: 'row', gap: space.sm, marginTop: space.lg},
   sheetCancel: {flex: 1, backgroundColor: colors.surfaceHover, borderRadius: radius.md, paddingVertical: 10, alignItems: 'center'},
   sheetCancelText: {color: colors.textSecondary, fontWeight: weight.semibold},
   sheetConfirm: {flex: 1, backgroundColor: colors.accent, borderRadius: radius.md, paddingVertical: 10, alignItems: 'center'},
   sheetConfirmText: {color: '#fff', fontWeight: weight.bold},
+  deleteBtn: {marginTop: space.md, paddingVertical: 10, alignItems: 'center', borderRadius: radius.md, borderWidth: 1, borderColor: colors.danger},
+  deleteText: {color: colors.danger, fontWeight: weight.bold},
+  deleteConfirm: {marginTop: space.md, paddingVertical: 10, alignItems: 'center', borderRadius: radius.md, backgroundColor: colors.danger},
+  deleteConfirmText: {color: '#fff', fontWeight: weight.bold, fontSize: typeScale.caption, textAlign: 'center'},
 });
