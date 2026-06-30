@@ -68,4 +68,28 @@ describe('NIP-17 sealed DMs', () => {
     expect(opened.text).toBe('pow hello');
     expect(opened.sender).toBe(alicePub);
   });
+
+  it('carries a reply reference inside the encrypted rumor (swipe-to-reply)', async () => {
+    const aliceSK = generateSecretKey();
+    const bobSK = generateSecretKey();
+    const bobPub = getPublicKey(bobSK);
+    const parentId = 'a'.repeat(64);
+
+    const seal = createDmSeal(aliceSK, bobPub, 'replying', parentId);
+    const wrap = await mineGiftWrap(seal, bobPub, 8);
+    // The reply ref is NOT visible on the public wrap (it lives in the encrypted rumor).
+    expect(wrap.tags.some(t => t[0] === 'e')).toBe(false);
+
+    const opened = openDM(wrap, bobSK);
+    expect(opened.text).toBe('replying');
+    expect(opened.replyTo).toBe(parentId);
+  });
+
+  it('omits replyTo on a non-reply message', () => {
+    const aliceSK = generateSecretKey();
+    const bobSK = generateSecretKey();
+    const bobPub = getPublicKey(bobSK);
+    const wrap = sealDM(aliceSK, bobPub, 'plain');
+    expect(openDM(wrap, bobSK).replyTo).toBeUndefined();
+  });
 });

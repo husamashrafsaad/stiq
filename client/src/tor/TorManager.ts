@@ -11,7 +11,7 @@ import {ALLOW_CLEARNET_FALLBACK} from '../config';
 import type {ConnectionState} from '../connection';
 import type {TorBackend} from './backend';
 import {buildStartConfig} from './bridges';
-import type {SocksProxy, TorBackendEvent, TransportType} from './types';
+import type {SocksProxy, TorBackendEvent, TorProgress, TransportType} from './types';
 
 export interface TorManagerOptions {
   transport?: TransportType;
@@ -43,6 +43,10 @@ export class TorManager {
   private state: ConnectionState = 'disconnected';
   private socks: SocksProxy | null = null;
   private readonly listeners = new Set<(state: ConnectionState) => void>();
+  // Bootstrap-progress subscribers (separate from `listeners`): the connecting overlay wants the
+  // percent + active transport, which `ConnectionState` does not carry. App-level and persistent
+  // across attempts, like `listeners` — never cleared by supersede().
+  private readonly progressListeners = new Set<(p: TorProgress) => void>();
   private unsubscribeBackend?: () => void;
   private timeoutHandle?: ReturnType<typeof setTimeout>;
   // Monotonic attempt id, bumped whenever an attempt is superseded (a new connect, or a
@@ -77,6 +81,12 @@ export class TorManager {
   onChange(listener: (state: ConnectionState) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  /** Subscribe to bootstrap progress (percent + transport) for the connecting UI. */
+  onProgress(listener: (p: TorProgress) => void): () => void {
+    this.progressListeners.add(listener);
+    return () => this.progressListeners.delete(listener);
   }
 
   /**
@@ -139,6 +149,15 @@ export class TorManager {
         // "Connecting…" while Tor is actually online and the relay is streaming.
         if (event.kind === 'bootstrapping' && this.state === 'connected') {
           return;
+        }
+        if (event.kind === 'bootstrapping') {
+          // Surface live progress for the connecting overlay. `config.transport` is the resolved
+          // transport for this attempt, so the UI can say "Trying obfs4… 45%".
+          this.emitProgress({
+            percent: event.percent,
+            transport: config.transport,
+            summary: event.summary,
+          });
         }
         if (event.kind === 'connected') {
           this.socks = event.socks;
@@ -210,6 +229,12 @@ export class TorManager {
     this.state = next;
     for (const listener of this.listeners) {
       listener(next);
+    }
+  }
+
+  private emitProgress(p: TorProgress): void {
+    for (const listener of this.progressListeners) {
+      listener(p);
     }
   }
 

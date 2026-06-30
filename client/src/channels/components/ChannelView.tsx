@@ -1,8 +1,11 @@
 /**
  * ChannelView — channel header + broadcast messages + owner composer.
- * Messages use RichText (bold/italic/links), show link bubbles, Nostr link previews,
- * and an expandable NIP-22 comment thread under each message.
- * A ↓ "return to latest" button appears when the user scrolls up.
+ *
+ * Composes the shared Channels primitives (SpaceHeader, PinnedBar, MessageCard, MessageBody,
+ * ReactionChips, MessageFooter, CommentThread, ChannelComposer) so the card/header/composer visuals
+ * are identical to every other space type. This screen owns only the channel-specific behaviour:
+ * the per-message ⋯ action sheet, the expandable reply thread, the format toolbar, and the saved-
+ * embed picker.
  */
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
@@ -13,37 +16,39 @@ import {
   NativeScrollEvent,
   NativeSyntheticEvent,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
-import {chMuteId, isSourceMuted, toggleMute} from '../../notifications/notifications';
 import type {Event} from 'nostr-tools/pure';
 import type {Channel} from '../channels';
 import type {SendStatus} from '../../nostr/outbox';
 import type {CommentNode} from '../../feed/thread';
-import {SafeWebView} from '../../ui/SafeWebView';
-import {RichText} from '../../feed/components/RichText';
 import {JumpButton} from '../../ui/JumpButton';
 import {SendProgress} from '../../feed/components/SendProgress';
 import {FormatToolbar} from '../../feed/components/FormatToolbar';
-import {NostrLinkPreview, decodeNostrUri, type NostrEventSummary} from '../../ui/NostrLinkPreview';
-import {LinkChip} from '../../ui/LinkChip';
-import {GradientAvatar} from '../../ui/GradientAvatar';
+import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {decodeNameHeader} from '../../profile/displayName';
 import type {GradientSpec} from '../../media/gradient';
 import type {PostInteractions} from '../interactions';
 import {nip19} from 'nostr-tools';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
+import {tallyEmojiReactions, type EmojiTally} from '../reactions';
+import {
+  ensureSavedEmbedsLoaded,
+  listSavedEmbeds,
+  saveEmbed,
+  removeEmbed,
+  type SavedEmbed,
+} from '../savedEmbeds';
+import {ChannelComposer, SpaceHeader, StatusPill} from './primitives';
+import {BroadcastCard} from './BroadcastCard';
+import {colors as ct, ctType, ctTracking, ctRadius, ctSpace, ctWeight} from '../tokens';
 
-function relTimeShort(ts: number): string {
-  const diff = Math.floor(Date.now() / 1000) - ts;
-  if (diff < 60) return 'now';
-  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
-  return `${Math.floor(diff / 86400)}d`;
-}
+/** Stable empty tally array so React.memo'd rows don't churn on a fresh `[]` each render. */
+const EMPTY_TALLIES: EmojiTally[] = [];
 
 export interface ChannelViewProps {
   channel: Channel;
@@ -55,11 +60,15 @@ export interface ChannelViewProps {
   onSubscribe?: () => void;
   onUnsubscribe?: () => void;
   onBroadcast: (text: string) => void;
+  /** Author edit of one of your broadcasts (position-preserving). Enables the ⋯ → Edit action. */
+  onEditMessage?: (messageId: string, content: string) => void;
   onOpenDetail?: () => void;
   sendStatus?: ReadonlyMap<string, SendStatus>;
   onRetry?: (eventId: string) => void;
   onCancel?: (eventId: string) => void;
   onGetEvent?: (id: string) => NostrEventSummary | null;
+  /** Tap a REFERENCED card → open that event (by id). */
+  onOpenRef?: (id: string) => void;
   onGetChannelThread?: (messageId: string) => CommentNode[];
   onPostChannelComment?: (messageId: string, messagePubkey: string, messageKind: number, content: string) => void;
   /** Whether the viewer may moderate this channel's content (the channel owner — sovereign over
@@ -70,355 +79,48 @@ export interface ChannelViewProps {
   /** Resolve a message author's display name (shown above their npub when known). */
   getAuthorName?: (pubkey: string) => string | undefined;
   /** Resolve a message author's identity gradient (else derived from their npub). */
-  getAuthorGradient?: (pubkey: string) => import('../../media/gradient').GradientSpec | undefined;
+  getAuthorGradient?: (pubkey: string) => GradientSpec | undefined;
   /** Current per-message interaction state (comments/reactions open?). Defaults to both closed. */
   getMessageInteractions?: (messageId: string) => PostInteractions;
   /** Owner action: open/close comments & reactions on a specific broadcast message. */
   onSetMessageInteractions?: (messageId: string, perm: PostInteractions) => void;
-  /** Audience action: react to a message (when reactions are open). */
-  onReactToMessage?: (messageId: string, messagePubkey: string) => void;
+  /** The channel's owner-configured reaction emoji set (rendered as chips under each broadcast). */
+  reactionEmojis?: string[];
+  /** All kind-7 reactions bucketed by target message id — tallied per broadcast against the set. */
+  onGetReactionsByTarget?: () => ReadonlyMap<string, Event[]>;
+  /** Audience action: react to a message with one of the channel's configured emojis. */
+  onReactToMessage?: (messageId: string, messagePubkey: string, emoji: string) => void;
+  /** The owner's pinned broadcast id (renders the sticky PINNED bar when set). */
+  pinnedMessageId?: string;
+  /** Owner action: pin a message to the channel (pass null to unpin). */
+  onSetPinned?: (messageId: string | null) => void;
+  /** Open a single broadcast full-screen (the replies view). */
+  onOpenMessage?: (messageId: string) => void;
+  /** Report a broadcast (NIP-56). */
+  onReportMessage?: (messageId: string, messagePubkey: string) => void;
+  /** Mute a broadcast's author (silences their notifications). */
+  onMuteAuthor?: (pubkey: string) => void;
+  /** Save a broadcast to the embed bookmarks (reference it in a later post). */
+  onSaveToEmbed?: (messageId: string, messagePubkey: string) => void;
 }
 
-function relativeTime(ts: number): string {
-  const diff = Math.floor(Date.now() / 1000) - ts;
-  if (diff < 60) return 'just now';
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-  return `${Math.floor(diff / 86400)}d ago`;
-}
-
-const CONTENT_RE = /nostr:(?:nevent1|note1)[a-z0-9]+|https?:\/\/[^\s]+/g;
-
-/** A user's npub (gradient seed) from their hex pubkey; falls back to the hex on failure. */
-function npubFor(pubkey: string): string {
-  try {
-    return nip19.npubEncode(pubkey);
-  } catch {
-    return pubkey;
-  }
-}
-
-function extractDomain(url: string): string {
-  try { return new URL(url).hostname.replace(/^www\./, ''); }
-  catch { return url.slice(0, 30); }
-}
-
-type ContentPart =
-  | {type: 'text'; value: string}
-  | {type: 'link'; url: string}
-  | {type: 'nostr'; uri: string};
-
-function splitContent(text: string): ContentPart[] {
-  const parts: ContentPart[] = [];
-  let last = 0;
-  for (const match of text.matchAll(CONTENT_RE)) {
-    if (match.index! > last) parts.push({type: 'text', value: text.slice(last, match.index)});
-    const m = match[0];
-    if (m.startsWith('nostr:')) {
-      parts.push({type: 'nostr', uri: m});
-    } else {
-      parts.push({type: 'link', url: m});
-    }
-    last = match.index! + m.length;
-  }
-  if (last < text.length) parts.push({type: 'text', value: text.slice(last)});
-  return parts;
-}
-
-function MessageBody({
-  content,
-  onLookupEvent,
-}: {
-  content: string;
-  onLookupEvent?: (id: string) => NostrEventSummary | null;
-}): React.JSX.Element {
-  // Strip the relay-blind identity headers so they never render as message text.
-  const parts = splitContent(decodeNameHeader(content).text);
-  const textOnly = parts.filter(p => p.type === 'text').map(p => (p.type === 'text' ? p.value : '')).join('');
-  const httpLinks = parts.filter(p => p.type === 'link');
-  const nostrLinks = parts.filter(p => p.type === 'nostr');
-
-  return (
-    <View>
-      <RichText content={textOnly} style={s.messageText} />
-      {httpLinks.map((p, i) => (p.type === 'link' ? <LinkChip key={i} url={p.url} /> : null))}
-      {nostrLinks.map((p, i) =>
-        p.type === 'nostr' ? (
-          <NostrLinkPreview
-            key={i}
-            uri={p.uri}
-            onLookup={id => onLookupEvent ? onLookupEvent(id) : null}
-          />
-        ) : null
-      )}
-    </View>
-  );
-}
-
-function CommentThread({
-  nodes,
-  depth = 0,
-  canModerate,
-  onModerate,
-  getAuthorName,
-  getAuthorGradient,
-}: {
-  nodes: CommentNode[];
-  depth?: number;
-  canModerate?: boolean;
-  onModerate?: (id: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
-  getAuthorName?: (pubkey: string) => string | undefined;
-  getAuthorGradient?: (pubkey: string) => GradientSpec | undefined;
-}): React.JSX.Element {
-  return (
-    <>
-      {nodes.map(node => {
-        const npub = npubFor(node.event.pubkey);
-        const name = getAuthorName?.(node.event.pubkey)?.trim();
-        const gradient = getAuthorGradient?.(node.event.pubkey);
-        const body = decodeNameHeader(node.event.content).text;
-        return (
-          <View key={node.event.id} style={[s.commentNode, {marginLeft: depth * 20}]}>
-            <View style={s.commentRow}>
-              <GradientAvatar gradient={gradient} seed={npub} size={32} radius={radius.sm} />
-              <View style={s.commentBodyWrap}>
-                <View style={s.commentAuthorRow}>
-                  {name ? (
-                    <Text style={s.commentAuthorName} numberOfLines={1}>{name}</Text>
-                  ) : null}
-                  <Text style={s.commentAuthorNpub} numberOfLines={1}>
-                    {`${npub.slice(0, 10)}…${npub.slice(-4)}`}
-                  </Text>
-                  <Text style={s.commentTime}>{relTimeShort(node.event.created_at)}</Text>
-                </View>
-                <Text style={s.commentContent}>{body}</Text>
-              </View>
-            </View>
-            {canModerate && onModerate && (
-              <View style={s.commentModRow}>
-                <Pressable
-                  onPress={() =>
-                    Alert.alert('Hide this comment?', 'It will be removed from your channel and logged.', [
-                      {text: 'Cancel', style: 'cancel'},
-                      {text: 'Hide', style: 'destructive', onPress: () => onModerate(node.event.id, node.event.pubkey, 'hide')},
-                    ])
-                  }>
-                  <Text style={s.commentModAction}>Hide</Text>
-                </Pressable>
-              </View>
-            )}
-            {node.children.length > 0 && (
-              <CommentThread
-                nodes={node.children}
-                depth={depth + 1}
-                canModerate={canModerate}
-                onModerate={onModerate}
-                getAuthorName={getAuthorName}
-                getAuthorGradient={getAuthorGradient}
-              />
-            )}
-          </View>
-        );
-      })}
-    </>
-  );
-}
-
-interface MessageItemProps {
-  event: Event;
-  status?: SendStatus;
-  /** Comment count from the parent's single bulk pass (avoids a per-message store scan). */
-  commentCount: number;
-  onRetry?: () => void;
-  onCancel?: () => void;
-  onLookupEvent?: (id: string) => NostrEventSummary | null;
-  onGetChannelThread?: (messageId: string) => CommentNode[];
-  onPostChannelComment?: (messageId: string, messagePubkey: string, messageKind: number, content: string) => void;
-  canModerate?: boolean;
-  onModerate?: (id: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
-  authorName?: string;
-  authorGradient?: GradientSpec;
-  getCommentAuthorName?: (pubkey: string) => string | undefined;
-  getCommentAuthorGradient?: (pubkey: string) => GradientSpec | undefined;
-  /** Whether the viewer owns this channel (may toggle interactions & always compose). */
-  isOwner?: boolean;
-  /** Per-message interaction state. Both closed by default. */
-  interactions: PostInteractions;
-  /** Owner toggle of comments/reactions for this message. */
-  onSetInteractions?: (perm: PostInteractions) => void;
-  /** Audience reaction to this message. */
-  onReact?: () => void;
-}
-
-const MessageItem = React.memo(function MessageItem({
-  event,
-  status,
-  commentCount,
-  onRetry,
-  onCancel,
-  onLookupEvent,
-  onGetChannelThread,
-  onPostChannelComment,
-  canModerate,
-  onModerate,
-  authorName,
-  authorGradient,
-  getCommentAuthorName,
-  getCommentAuthorGradient,
-  isOwner,
-  interactions,
-  onSetInteractions,
-  onReact,
-}: MessageItemProps): React.JSX.Element {
-  const [expanded, setExpanded] = useState(false);
-  const [commentDraft, setCommentDraft] = useState('');
-  // Fetch the full thread (a kind-1111 store scan) ONLY while expanded — a collapsed message never
-  // scans. The count badge uses the bulk `commentCount` prop computed once by the parent.
-  const fullThread = useMemo(
-    () => (expanded && onGetChannelThread ? onGetChannelThread(event.id) : null),
-    [expanded, event.id, onGetChannelThread],
-  );
-
-  const submitComment = (): void => {
-    if (commentDraft.trim() && onPostChannelComment) {
-      onPostChannelComment(event.id, event.pubkey, event.kind, commentDraft.trim());
-      setCommentDraft('');
-    }
-  };
-
-  const npub = npubFor(event.pubkey);
-  const name = authorName?.trim();
-
-  return (
-    <View style={s.message}>
-      <View style={s.msgHeader}>
-        <GradientAvatar gradient={authorGradient} seed={npub} size={28} />
-        <View style={s.authorText}>
-          {name ? <Text style={s.authorName} numberOfLines={1}>{name}</Text> : null}
-          <Text style={s.author} numberOfLines={1}>{`${npub.slice(0, 12)}…${npub.slice(-4)}`}</Text>
-        </View>
-      </View>
-      <MessageBody content={event.content} onLookupEvent={onLookupEvent} />
-      <View style={s.metaRow}>
-        <Text style={s.timestamp}>{relativeTime(event.created_at)}</Text>
-        <View style={s.metaRight}>
-          {(interactions.reactions || isOwner) && onReact && (
-            <Pressable onPress={onReact} hitSlop={8} accessibilityLabel="react">
-              <Text style={s.reactBtn}>♥</Text>
-            </Pressable>
-          )}
-          {isOwner && onSetInteractions && (
-            <>
-              <Pressable
-                hitSlop={8}
-                onPress={() => onSetInteractions({...interactions, comments: !interactions.comments})}>
-                <Text style={[s.interToggle, interactions.comments && s.interToggleOn]}>
-                  {interactions.comments ? 'Comments On' : 'Comments Off'}
-                </Text>
-              </Pressable>
-              <Pressable
-                hitSlop={8}
-                onPress={() => onSetInteractions({...interactions, reactions: !interactions.reactions})}>
-                <Text style={[s.interToggle, interactions.reactions && s.interToggleOn]}>
-                  {interactions.reactions ? 'Reactions On' : 'Reactions Off'}
-                </Text>
-              </Pressable>
-            </>
-          )}
-          {onGetChannelThread && (
-            <Pressable onPress={() => setExpanded(e => !e)} hitSlop={8}>
-              <Text style={s.commentToggle}>
-                {expanded ? '▲ comments' : `💬 ${commentCount > 0 ? commentCount : 'reply'}`}
-              </Text>
-            </Pressable>
-          )}
-          <SendProgress status={status} onRetry={onRetry} onCancel={onCancel} size={14} />
-          {canModerate && onModerate && (
-            <Pressable
-              hitSlop={8}
-              onPress={() =>
-                Alert.alert('Hide this message?', 'It will be removed from your channel and logged.', [
-                  {text: 'Cancel', style: 'cancel'},
-                  {text: 'Hide', style: 'destructive', onPress: () => onModerate(event.id, event.pubkey, 'hide')},
-                ])
-              }>
-              <Text style={s.msgModAction}>Hide</Text>
-            </Pressable>
-          )}
-        </View>
-      </View>
-      {expanded && (
-        <View style={s.commentSection}>
-          {fullThread && fullThread.length > 0 ? (
-            <CommentThread
-              nodes={fullThread}
-              canModerate={canModerate}
-              onModerate={onModerate}
-              getAuthorName={getCommentAuthorName}
-              getAuthorGradient={getCommentAuthorGradient}
-            />
-          ) : (
-            <Text style={s.noComments}>No replies yet.</Text>
-          )}
-          {onPostChannelComment && (interactions.comments || isOwner) && (
-            <View style={s.commentComposer}>
-              <TextInput
-                style={s.commentInput}
-                value={commentDraft}
-                onChangeText={setCommentDraft}
-                placeholder="Reply…"
-                placeholderTextColor={colors.textMuted}
-                multiline
-                blurOnSubmit={false}
-              />
-              <Pressable
-                style={[s.commentSendBtn, !commentDraft.trim() && s.commentSendBtnDisabled]}
-                onPress={submitComment}
-                disabled={!commentDraft.trim()}
-              >
-                <Text style={s.commentSendBtnText}>↑</Text>
-              </Pressable>
-            </View>
-          )}
-        </View>
-      )}
-    </View>
-  );
-// Skip re-render unless this message's own rendered data changed. Callbacks are ignored (stable
-// parent delegates); this lets the channel list stay still during relay sync.
-}, (prev, next) => {
-  const a = prev.authorGradient;
-  const b = next.authorGradient;
-  const gradSame =
-    (!a && !b) ||
-    (!!a && !!b && a.type === b.type && a.angle === b.angle &&
-      a.stops.length === b.stops.length && a.stops.every((s, i) => s === b.stops[i]));
-  return (
-    prev.event.id === next.event.id &&
-    prev.status === next.status &&
-    prev.commentCount === next.commentCount &&
-    prev.canModerate === next.canModerate &&
-    prev.authorName === next.authorName &&
-    prev.isOwner === next.isOwner &&
-    prev.interactions.comments === next.interactions.comments &&
-    prev.interactions.reactions === next.interactions.reactions &&
-    gradSame
-  );
-});
 
 export function ChannelView({
   channel,
   messages,
   isOwner,
+  currentUserPubkey,
   subscribed,
   onSubscribe,
   onUnsubscribe,
   onBroadcast,
+  onEditMessage,
   onOpenDetail,
   sendStatus,
   onRetry,
   onCancel,
   onGetEvent,
+  onOpenRef,
   onGetChannelThread,
   onPostChannelComment,
   canModerate,
@@ -427,24 +129,47 @@ export function ChannelView({
   getAuthorGradient,
   getMessageInteractions,
   onSetMessageInteractions,
+  reactionEmojis = [],
+  onGetReactionsByTarget,
   onReactToMessage,
+  pinnedMessageId,
+  onSetPinned,
+  onOpenMessage,
+  onReportMessage,
+  onMuteAuthor,
 }: ChannelViewProps): React.JSX.Element {
+  const [pinnedExpanded, setPinnedExpanded] = useState(false);
   const [draft, setDraft] = useState('');
+  /** When set, the composer is editing this broadcast (its raw text is loaded into the draft). */
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [selection, setSelection] = useState({start: 0, end: 0});
   const listRef = useRef<FlatList<Event>>(null);
   const [showJump, setShowJump] = useState(false);
-  const [muted, setMuted] = useState(false);
-  const muteId = chMuteId(channel.id);
 
-  useEffect(() => {
-    void isSourceMuted(muteId).then(setMuted);
-  }, [muteId]);
+  // Saved embeds (the composer's embed picker). Loaded once; `savedVersion` bumps to refresh the
+  // synchronously-read list after a save/remove.
+  const [savedSheetOpen, setSavedSheetOpen] = useState(false);
+  const [savedVersion, setSavedVersion] = useState(0);
+  useEffect(() => { void ensureSavedEmbedsLoaded().then(() => setSavedVersion(v => v + 1)); }, []);
+  const savedEmbeds: SavedEmbed[] = useMemo(() => listSavedEmbeds().slice(), [savedVersion]);
 
-  const handleMuteToggle = (): void => {
-    void toggleMute(muteId).then(newMuted => {
-      setMuted(newMuted);
-      Alert.alert(newMuted ? 'Notifications muted' : 'Notifications unmuted');
+  // ⋯ "Save to embed later" — bookmark a broadcast so it can be referenced from a future post.
+  const handleSaveEmbed = (id: string, pubkey: string, kind: number): void => {
+    void saveEmbed({id, pubkey, kind}, Math.floor(Date.now() / 1000)).then(added => {
+      setSavedVersion(v => v + 1);
+      Alert.alert(added ? 'Saved to embed later' : 'Already saved');
     });
+  };
+  const handleRemoveEmbed = (id: string): void => {
+    void removeEmbed(id).then(() => setSavedVersion(v => v + 1));
+  };
+  // Tap a saved item → append its nostr:nevent reference to the draft (renders as a REFERENCED card).
+  const embedSaved = (item: SavedEmbed): void => {
+    let uri: string;
+    try { uri = `nostr:${nip19.neventEncode({id: item.id, author: item.pubkey})}`; }
+    catch { uri = `nostr:${item.id}`; }
+    setDraft(prev => (prev.trim() ? `${prev.trimEnd()}\n${uri}` : uri));
+    setSavedSheetOpen(false);
   };
 
   const [initialScrollDone, setInitialScrollDone] = useState(false);
@@ -461,11 +186,43 @@ export function ChannelView({
     return counts;
   }, [messages, onGetChannelThread]);
 
-  const send = (): void => {
-    if (draft.trim()) {
-      onBroadcast(draft);
-      setDraft('');
+  // Per-message emoji tallies in one pass: fetch the store's reactions-by-target bucket once, then
+  // tally each message against the channel's configured set. Recomputes per snapshot, not on typing.
+  const reactionTallies = useMemo(() => {
+    const map = new Map<string, EmojiTally[]>();
+    if (reactionEmojis.length === 0) return map;
+    const byTarget = onGetReactionsByTarget?.() ?? new Map<string, Event[]>();
+    for (const m of messages) {
+      map.set(m.id, tallyEmojiReactions(byTarget.get(m.id) ?? [], reactionEmojis, currentUserPubkey));
     }
+    return map;
+  }, [messages, reactionEmojis, onGetReactionsByTarget, currentUserPubkey]);
+
+  // Channels read like a feed: NEWEST FIRST, anchored at the top (groups/DMs stay bottom-anchored).
+  // `messages` arrives oldest-first, so reverse for display. A freshly-sent broadcast (optimistically
+  // inserted into the store) therefore pops in at the very top — visibly, not "into the void".
+  const ordered = useMemo(() => messages.slice().reverse(), [messages]);
+
+  const send = (): void => {
+    if (!draft.trim()) return;
+    if (editingId) {
+      onEditMessage?.(editingId, draft);
+      setEditingId(null);
+    } else {
+      onBroadcast(draft);
+    }
+    setDraft('');
+  };
+
+  // ⋯ → Edit: load a broadcast's visible text into the composer (the relay-blind name header is
+  // stripped so the author edits only their words). Send then republishes it in place.
+  const startEdit = (id: string, rawContent: string): void => {
+    setEditingId(id);
+    setDraft(decodeNameHeader(rawContent).text);
+  };
+  const cancelEdit = (): void => {
+    setEditingId(null);
+    setDraft('');
   };
 
   // Wrap the current selection (or caret) with a Markdown marker for the format toolbar.
@@ -483,45 +240,38 @@ export function ChannelView({
 
   const handleScroll = (e: NativeSyntheticEvent<NativeScrollEvent>): void => {
     if (!initialScrollDone) return;
-    const {contentOffset, contentSize, layoutMeasurement} = e.nativeEvent;
-    const distFromBottom = contentSize.height - contentOffset.y - layoutMeasurement.height;
-    const shouldShow = distFromBottom > 300;
+    // Newest is at the TOP; show the jump button once scrolled down into older broadcasts.
+    const shouldShow = e.nativeEvent.contentOffset.y > 300;
     setShowJump(prev => (prev === shouldShow ? prev : shouldShow));
   };
 
   const scrollToLatest = (): void => {
-    listRef.current?.scrollToEnd({animated: true});
+    listRef.current?.scrollToOffset({offset: 0, animated: true});
   };
+
+  const headerTrailing = isOwner ? (
+    <StatusPill label="Owner" />
+  ) : onSubscribe || onUnsubscribe ? (
+    <Pressable
+      style={[s.subBtn, subscribed && s.subBtnActive]}
+      hitSlop={6}
+      onPress={() => (subscribed ? onUnsubscribe?.() : onSubscribe?.())}>
+      <Text style={[s.subBtnText, subscribed && s.subBtnTextActive]}>{subscribed ? '✓' : '+ Sub'}</Text>
+    </Pressable>
+  ) : null;
 
   return (
     <View style={s.root}>
-      <View style={s.headerRow}>
-        <Pressable style={s.headerBody} onPress={onOpenDetail} hitSlop={6}>
-          <GradientAvatar gradient={channel.gradient} seed={channel.id} size={44} radius={radius.md} />
-          <View style={s.headerText}>
-            <Text style={s.name} numberOfLines={1}>{channel.name}</Text>
-            <Text style={s.headerHint} numberOfLines={1}>
-              {channel.about ? `${channel.about} ›` : 'Channel · tap for details ›'}
-            </Text>
-            {isOwner && (
-              <View style={s.roleChip}><Text style={s.roleChipText}>Owner</Text></View>
-            )}
-          </View>
-        </Pressable>
-        {!isOwner && (onSubscribe || onUnsubscribe) && (
-          <Pressable
-            style={[s.subBtn, subscribed && s.subBtnActive]}
-            hitSlop={6}
-            onPress={() => (subscribed ? onUnsubscribe?.() : onSubscribe?.())}>
-            <Text style={[s.subBtnText, subscribed && s.subBtnTextActive]}>
-              {subscribed ? '✓' : '+ Sub'}
-            </Text>
-          </Pressable>
-        )}
-        <Pressable onPress={handleMuteToggle} hitSlop={8}>
-          <Text style={s.muteBtn}>{muted ? '🔕' : '🔔'}</Text>
-        </Pressable>
-      </View>
+      <SpaceHeader
+        gradient={channel.gradient}
+        seed={channel.id}
+        shape="square"
+        avatarSize={44}
+        name={channel.name}
+        subtitle={channel.about ? `${channel.about} ›` : 'Public · tap for details ›'}
+        onPressBody={onOpenDetail}
+        trailing={headerTrailing}
+      />
 
       {messages.length === 0 ? (
         <View style={s.empty}>
@@ -531,7 +281,7 @@ export function ChannelView({
         <View style={s.feedWrap}>
           <FlatList
             ref={listRef}
-            data={messages}
+            data={ordered}
             keyExtractor={m => m.id}
             contentContainerStyle={s.list}
             onScroll={handleScroll}
@@ -539,41 +289,60 @@ export function ChannelView({
             maxToRenderPerBatch={6}
             windowSize={11}
             initialNumToRender={10}
-            onContentSizeChange={() => {
-              listRef.current?.scrollToEnd({animated: false});
-              setInitialScrollDone(true);
+            onContentSizeChange={() => setInitialScrollDone(true)}
+            renderItem={({item}) => {
+              const interactions = getMessageInteractions?.(item.id) ?? {comments: false, reactions: false};
+              return (
+                <BroadcastCard
+                  event={item}
+                  showAuthor={false}
+                  status={sendStatus?.get(item.id)}
+                  onRetry={onRetry ? () => onRetry(item.id) : undefined}
+                  onCancel={onCancel ? () => onCancel(item.id) : undefined}
+                  reactionEmojis={reactionEmojis}
+                  reactions={reactionTallies.get(item.id) ?? EMPTY_TALLIES}
+                  onReact={onReactToMessage ? emoji => onReactToMessage(item.id, item.pubkey, emoji) : undefined}
+                  commentsEnabled={interactions.comments || isOwner}
+                  commentCount={commentCounts.get(item.id) ?? 0}
+                  onGetThread={onGetChannelThread}
+                  onPostComment={onPostChannelComment ? c => onPostChannelComment(item.id, item.pubkey, item.kind, c) : undefined}
+                  getCommentAuthorName={getAuthorName}
+                  getCommentAuthorGradient={getAuthorGradient}
+                  canModerate={canModerate}
+                  onModerate={onModerate}
+                  onLookupEvent={onGetEvent}
+                  onOpenRef={onOpenRef}
+                  onOpenMessage={onOpenMessage ? () => onOpenMessage(item.id) : undefined}
+                  isMine={!!currentUserPubkey && item.pubkey === currentUserPubkey}
+                  edited={item.tags.some(t => t[0] === 'edited')}
+                  onEdit={onEditMessage ? () => startEdit(item.id, item.content) : undefined}
+                  isPinned={item.id === pinnedMessageId}
+                  onTogglePin={isOwner && onSetPinned ? () => onSetPinned(item.id === pinnedMessageId ? null : item.id) : undefined}
+                  pinnedExpanded={pinnedExpanded}
+                  onTogglePinExpand={() => setPinnedExpanded(e => !e)}
+                  repliesOn={interactions.comments}
+                  onToggleReplies={isOwner && onSetMessageInteractions ? () => onSetMessageInteractions(item.id, {...interactions, comments: !interactions.comments}) : undefined}
+                  onSaveToEmbed={() => handleSaveEmbed(item.id, item.pubkey, item.kind)}
+                  onMuteAuthor={onMuteAuthor ? () => onMuteAuthor(item.pubkey) : undefined}
+                  onReport={onReportMessage ? () => onReportMessage(item.id, item.pubkey) : undefined}
+                />
+              );
             }}
-            renderItem={({item}) => (
-              <MessageItem
-                event={item}
-                status={sendStatus?.get(item.id)}
-                commentCount={commentCounts.get(item.id) ?? 0}
-                onRetry={onRetry ? () => onRetry(item.id) : undefined}
-                onCancel={onCancel ? () => onCancel(item.id) : undefined}
-                onLookupEvent={onGetEvent}
-                onGetChannelThread={onGetChannelThread}
-                onPostChannelComment={onPostChannelComment}
-                canModerate={canModerate}
-                onModerate={onModerate}
-                authorName={getAuthorName?.(item.pubkey)}
-                authorGradient={getAuthorGradient?.(item.pubkey)}
-                getCommentAuthorName={getAuthorName}
-                getCommentAuthorGradient={getAuthorGradient}
-                isOwner={isOwner}
-                interactions={getMessageInteractions?.(item.id) ?? {comments: false, reactions: false}}
-                onSetInteractions={
-                  onSetMessageInteractions ? perm => onSetMessageInteractions(item.id, perm) : undefined
-                }
-                onReact={onReactToMessage ? () => onReactToMessage(item.id, item.pubkey) : undefined}
-              />
-            )}
           />
-          <JumpButton visible={showJump} direction="down" onPress={scrollToLatest} />
+          <JumpButton visible={showJump} direction="up" onPress={scrollToLatest} />
         </View>
       )}
 
-      {isOwner && (
+      {isOwner ? (
         <>
+          {editingId && (
+            <View style={s.editingBar}>
+              <Text style={s.editingText}>✏️ Editing broadcast</Text>
+              <Pressable onPress={cancelEdit} hitSlop={8}>
+                <Text style={s.editingCancel}>Cancel</Text>
+              </Pressable>
+            </View>
+          )}
           {hasSelection && (
             <FormatToolbar
               onBold={() => wrapSelection('**')}
@@ -583,44 +352,114 @@ export function ChannelView({
               onCode={() => wrapSelection('`')}
             />
           )}
-          <View style={s.composer}>
-            <TextInput
-              style={s.input}
-              value={draft}
-              onChangeText={setDraft}
-              onSelectionChange={e => setSelection(e.nativeEvent.selection)}
-              placeholder="Broadcast a message… (select text to format)"
-              placeholderTextColor={colors.textMuted}
-              multiline
-              blurOnSubmit={false}
-            />
-            <Pressable style={s.sendBtn} onPress={send} accessibilityLabel="broadcast">
-              <Text style={s.sendBtnText}>↑</Text>
-            </Pressable>
-          </View>
+          <ChannelComposer
+            value={draft}
+            onChangeText={setDraft}
+            onSelectionChange={e => setSelection(e.nativeEvent.selection)}
+            placeholder={editingId ? 'Edit your broadcast…' : 'Broadcast a message…'}
+            onSend={send}
+            onEmbed={() => setSavedSheetOpen(true)}
+            accessibilitySend="broadcast"
+          />
         </>
+      ) : (
+        <View style={s.readOnlyFooter}>
+          <Text style={s.readOnlyText}>🔕 Only the owner can post here — you'll get every broadcast.</Text>
+        </View>
       )}
+
+      {/* SAVED · TAP TO EMBED sheet — the composer's embed picker. */}
+      <Modal visible={savedSheetOpen} transparent animationType="slide" onRequestClose={() => setSavedSheetOpen(false)}>
+        <Pressable style={s.sheetBackdrop} onPress={() => setSavedSheetOpen(false)} />
+        <View style={s.sheetWrap}>
+          <View style={s.savedCard}>
+          <View style={s.savedHeader}>
+            <Text style={s.savedHeaderLabel}>SAVED · TAP TO EMBED</Text>
+            <Text style={s.savedHeaderCount}>{savedEmbeds.length} saved</Text>
+          </View>
+          {savedEmbeds.length === 0 ? (
+            <Text style={s.savedEmpty}>Nothing saved yet. Use a post's ⋯ → “Save to embed later”.</Text>
+          ) : (
+            <ScrollView style={s.savedList}>
+              {savedEmbeds.map(item => {
+                const summary = onGetEvent?.(item.id);
+                const label = item.kind === 1111 ? 'REFERENCED COMMENT' : 'REFERENCED POST';
+                const snippet = decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
+                return (
+                  <View key={item.id} style={s.savedRow}>
+                    <Pressable style={s.savedRowBody} onPress={() => embedSaved(item)}>
+                      <Text style={s.savedRowLabel}>{label}</Text>
+                      <Text style={s.savedRowTitle} numberOfLines={1}>{summary?.name?.trim() || 'Saved post'}</Text>
+                      {snippet ? <Text style={s.savedRowSnippet} numberOfLines={2}>{snippet}</Text> : null}
+                    </Pressable>
+                    <Pressable hitSlop={8} onPress={() => handleRemoveEmbed(item.id)}>
+                      <Text style={s.savedRemove}>✕</Text>
+                    </Pressable>
+                  </View>
+                );
+              })}
+            </ScrollView>
+          )}
+          </View>
+          <Pressable style={s.sheetCancel} onPress={() => setSavedSheetOpen(false)}>
+            <Text style={s.sheetCancelText}>Done</Text>
+          </Pressable>
+        </View>
+      </Modal>
     </View>
   );
 }
 
 const s = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
-  headerRow: {
-    flexDirection: 'row', alignItems: 'center',
-    paddingHorizontal: space.md, paddingVertical: 12,
-    borderBottomColor: colors.border, borderBottomWidth: 1, gap: 12,
+  // ── pinned post: collapsed bar + expanded toggle row ──
+  pinnedCollapsed: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+    marginHorizontal: ctSpace.side,
+    marginTop: ctSpace.stackGap,
+    backgroundColor: ct.surfaceAlt,
+    borderWidth: 1,
+    borderColor: ct.border,
+    borderRadius: ctRadius.pinned,
+    paddingVertical: 10,
+    paddingHorizontal: 13,
   },
-  headerBody: {flex: 1, flexDirection: 'row', alignItems: 'center', gap: 12},
-  headerText: {flex: 1, minWidth: 0},
-  name: {color: colors.textPrimary, fontSize: 16, fontWeight: weight.semibold},
-  headerHint: {color: colors.textMuted, fontSize: 13, marginTop: 2},
-  roleChip: {
-    backgroundColor: colors.tagBg, borderRadius: radius.pill,
-    paddingHorizontal: 8, paddingVertical: 3, marginTop: 3, alignSelf: 'flex-start',
+  pinnedToggleRow: {flexDirection: 'row', alignItems: 'center', gap: 7, paddingBottom: 9},
+  pinnedLabel: {
+    fontSize: ctType.microLabel.fontSize,
+    fontWeight: ctWeight.bold,
+    letterSpacing: ctTracking.pinned,
+    textTransform: 'uppercase',
+    color: ct.accent,
   },
-  roleChipText: {color: colors.accent, fontSize: 11, fontWeight: weight.bold},
-  muteBtn: {fontSize: 18},
+  pinnedPreview: {flex: 1, minWidth: 0, fontSize: 14, color: ct.textSecondary},
+  pinnedChevron: {fontSize: ctType.chipCount.fontSize, color: ct.textMuted},
+  // ── read-only footer (followers of a public channel can't post) ──
+  readOnlyFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 13,
+    paddingHorizontal: 16,
+    borderTopWidth: 1,
+    borderTopColor: ct.border,
+  },
+  readOnlyText: {flex: 1, fontSize: ctType.chipCount.fontSize, color: ct.textMuted},
+  // ── composer "editing" bar (shown while editing a broadcast) ──
+  editingBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    backgroundColor: ct.surfaceAlt,
+    borderTopWidth: 1,
+    borderTopColor: ct.border,
+  },
+  editingText: {fontSize: ctType.chipCount.fontSize, color: ct.textSecondary, fontWeight: ctWeight.semibold},
+  editingCancel: {fontSize: ctType.chipCount.fontSize, color: ct.accent, fontWeight: ctWeight.semibold},
   subBtn: {borderRadius: radius.pill, paddingHorizontal: space.md, paddingVertical: 6, borderWidth: 1, borderColor: colors.accent},
   subBtnActive: {backgroundColor: colors.accent, borderColor: colors.accent},
   subBtnText: {fontSize: 13, color: colors.accent, fontWeight: weight.semibold},
@@ -629,48 +468,68 @@ const s = StyleSheet.create({
   list: {paddingBottom: space.lg},
   empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.xl},
   emptyText: {color: colors.textSecondary, fontSize: typeScale.label},
-  message: {
-    marginHorizontal: 14,
-    marginTop: 6,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
+  // ── bottom sheets (⋯ action sheet + saved picker): two cards over a scrim, 16px radius ──
+  sheetBackdrop: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.55)'},
+  sheetWrap: {position: 'absolute', left: 10, right: 10, bottom: 14},
+  sheetCard: {
     backgroundColor: colors.surface,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: colors.border,
+    borderWidth: 1, borderColor: colors.border,
+    borderRadius: 16,
+    overflow: 'hidden',
+    marginBottom: 8,
   },
-  msgHeader: {flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 8},
-  authorText: {flexShrink: 1, minWidth: 0},
-  authorName: {color: colors.textPrimary, fontSize: 14, fontWeight: weight.semibold},
-  author: {color: colors.link, fontSize: 13, fontFamily: 'monospace'},
-  messageText: {color: colors.textPrimary, fontSize: 14.5, lineHeight: 22},
-  metaRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 4},
-  metaRight: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
-  timestamp: {fontSize: typeScale.micro, color: colors.textMuted},
-  commentToggle: {fontSize: typeScale.caption, color: colors.accent},
-  reactBtn: {fontSize: typeScale.caption, color: colors.accent},
-  interToggle: {fontSize: typeScale.micro, color: colors.textMuted, fontWeight: weight.semibold},
-  interToggleOn: {color: colors.accent},
+  sheetCancel: {
+    backgroundColor: colors.surface,
+    borderWidth: 1, borderColor: colors.border,
+    borderRadius: 16,
+    paddingVertical: 15,
+    alignItems: 'center',
+  },
+  sheetCancelText: {fontSize: 16, color: colors.accent, fontWeight: weight.semibold},
+  menuRow: {
+    flexDirection: 'row', alignItems: 'center', gap: 13,
+    paddingHorizontal: 18, paddingVertical: 15,
+    borderBottomWidth: 1, borderBottomColor: colors.border,
+  },
+  menuRowLast: {borderBottomWidth: 0},
+  menuIcon: {fontSize: 16, width: 22, textAlign: 'center'},
+  menuLabel: {fontSize: 16, color: colors.textPrimary},
+  menuDanger: {color: colors.danger},
+  // ── saved-embed picker card (sits in the shared sheetWrap) ──
+  savedCard: {
+    maxHeight: '70%',
+    backgroundColor: colors.surface,
+    borderWidth: 1, borderColor: colors.border,
+    borderRadius: 16,
+    overflow: 'hidden',
+    marginBottom: 8,
+  },
+  savedHeader: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+    paddingHorizontal: 16, paddingVertical: 12,
+    borderBottomWidth: 1, borderBottomColor: colors.border,
+  },
+  savedHeaderLabel: {fontSize: 11, fontWeight: weight.bold, color: colors.textMuted, letterSpacing: 0.6},
+  savedHeaderCount: {fontSize: typeScale.caption, color: colors.textMuted},
+  savedEmpty: {color: colors.textMuted, fontSize: typeScale.label, padding: 18, textAlign: 'center'},
+  savedList: {maxHeight: 360},
+  savedRow: {
+    flexDirection: 'row', alignItems: 'center', gap: 10,
+    paddingHorizontal: 16, paddingVertical: 12,
+    borderBottomWidth: 1, borderBottomColor: colors.border,
+  },
+  savedRowBody: {flex: 1, minWidth: 0},
+  savedRowLabel: {fontSize: 10, fontWeight: weight.bold, color: colors.accent, letterSpacing: 0.4, marginBottom: 3},
+  savedRowTitle: {fontSize: typeScale.label, color: colors.textPrimary, fontWeight: weight.semibold},
+  savedRowSnippet: {fontSize: typeScale.caption, color: colors.textSecondary, marginTop: 2},
+  savedRemove: {fontSize: 16, color: colors.textMuted, paddingHorizontal: 6},
+  // ── expandable reply thread ──
   commentSection: {
     marginTop: space.sm,
     paddingTop: space.sm,
     borderTopWidth: 1,
     borderTopColor: colors.border,
   },
-  commentNode: {
-    marginTop: space.sm,
-    marginLeft: space.xs,
-  },
-  commentRow: {flexDirection: 'row', gap: space.sm, alignItems: 'flex-start'},
-  commentBodyWrap: {flex: 1, minWidth: 0},
-  commentAuthorRow: {flexDirection: 'row', alignItems: 'center', gap: space.xs, marginBottom: 3, flexWrap: 'nowrap'},
-  commentAuthorName: {fontSize: typeScale.caption, color: colors.textPrimary, fontWeight: weight.semibold, flexShrink: 1},
-  commentAuthorNpub: {fontSize: typeScale.micro, color: colors.textMuted, fontFamily: 'monospace', flexShrink: 1},
-  commentTime: {fontSize: typeScale.micro, color: colors.textMuted},
-  commentContent: {fontSize: typeScale.body, color: colors.textPrimary, lineHeight: 22},
-  commentModRow: {flexDirection: 'row', gap: space.md, marginTop: 4, marginLeft: 40},
-  commentModAction: {fontSize: typeScale.micro, color: colors.danger},
-  msgModAction: {fontSize: typeScale.caption, color: colors.danger},
   noComments: {fontSize: typeScale.label, color: colors.textMuted, marginBottom: space.sm},
   commentComposer: {
     flexDirection: 'row',
@@ -694,52 +553,4 @@ const s = StyleSheet.create({
   },
   commentSendBtnDisabled: {opacity: 0.4},
   commentSendBtnText: {color: colors.onAccent, fontSize: 14, fontWeight: weight.bold},
-  linkRow: {flexDirection: 'row', flexWrap: 'wrap', gap: space.xs, marginTop: space.sm},
-  linkBubble: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: colors.surfaceAlt,
-    borderRadius: radius.md,
-    paddingHorizontal: space.md,
-    paddingVertical: 6,
-    borderWidth: 1,
-    borderColor: colors.borderLight,
-  },
-  linkBubbleText: {color: colors.link, fontSize: typeScale.caption, fontWeight: weight.semibold},
-  dialogOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'center', alignItems: 'center'},
-  dialog: {backgroundColor: colors.surface, borderRadius: radius.lg, padding: space.lg, width: '85%', gap: space.md},
-  dialogLabel: {fontSize: typeScale.caption, color: colors.textMuted, fontWeight: weight.semibold, letterSpacing: 0.5},
-  dialogUrl: {fontSize: typeScale.label, color: colors.textPrimary, lineHeight: 20},
-  dialogActions: {flexDirection: 'row', gap: space.sm, justifyContent: 'flex-end'},
-  dialogCopy: {backgroundColor: colors.surfaceAlt, borderRadius: radius.sm, paddingHorizontal: space.lg, paddingVertical: space.sm},
-  dialogCopyText: {color: colors.textPrimary, fontSize: typeScale.label, fontWeight: weight.semibold},
-  dialogClose: {backgroundColor: colors.surfaceAlt, borderRadius: radius.sm, paddingHorizontal: space.lg, paddingVertical: space.sm},
-  dialogCloseText: {color: colors.textSecondary, fontSize: typeScale.label},
-  dialogOpen: {backgroundColor: colors.accent, borderRadius: radius.sm, paddingHorizontal: space.lg, paddingVertical: space.sm},
-  dialogOpenText: {color: colors.onAccent, fontSize: typeScale.label, fontWeight: weight.bold},
-  composer: {
-    flexDirection: 'row',
-    alignItems: 'flex-end',
-    padding: space.sm,
-    gap: space.sm,
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
-  },
-  input: {
-    flex: 1,
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    paddingHorizontal: space.md,
-    paddingTop: space.sm,
-    paddingBottom: space.sm,
-    color: colors.textPrimary,
-    fontSize: typeScale.body,
-    maxHeight: 140,
-  },
-  sendBtn: {
-    width: 36, height: 36, borderRadius: 18,
-    backgroundColor: colors.accent,
-    alignItems: 'center', justifyContent: 'center',
-  },
-  sendBtnText: {color: colors.onAccent, fontSize: 18, fontWeight: weight.bold},
 });

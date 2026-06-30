@@ -1,0 +1,91 @@
+/**
+ * CommentThread — the nested NIP-22 reply thread shown under a broadcast (in the feed row's expanded
+ * state and on the single-post screen). Each node: avatar + name/npub/time header + body, with an
+ * owner "Hide" moderation action and recursive children.
+ */
+import React from 'react';
+import {Alert, Pressable, StyleSheet, Text, View} from 'react-native';
+import type {CommentNode} from '../../../feed/thread';
+import type {GradientSpec} from '../../../media/gradient';
+import {GradientAvatar} from '../../../ui/GradientAvatar';
+import {decodeNameHeader} from '../../../profile/displayName';
+import {colors} from '../../tokens';
+import {npubFor, shortNpub, relTimeShort} from './format';
+
+export function CommentThread({
+  nodes,
+  depth = 0,
+  canModerate,
+  onModerate,
+  getAuthorName,
+  getAuthorGradient,
+}: {
+  nodes: CommentNode[];
+  depth?: number;
+  canModerate?: boolean;
+  onModerate?: (id: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
+  getAuthorName?: (pubkey: string) => string | undefined;
+  getAuthorGradient?: (pubkey: string) => GradientSpec | undefined;
+}): React.JSX.Element {
+  return (
+    <>
+      {nodes.map(node => {
+        const npub = npubFor(node.event.pubkey);
+        const name = getAuthorName?.(node.event.pubkey)?.trim();
+        const gradient = getAuthorGradient?.(node.event.pubkey);
+        const body = decodeNameHeader(node.event.content).text;
+        return (
+          <View key={node.event.id} style={[s.node, {marginLeft: depth * 20}]}>
+            <View style={s.row}>
+              <GradientAvatar gradient={gradient} seed={npub} size={32} radius={6} />
+              <View style={s.bodyWrap}>
+                <View style={s.authorRow}>
+                  {name ? <Text style={s.authorName} numberOfLines={1}>{name}</Text> : null}
+                  <Text style={s.authorNpub} numberOfLines={1}>{shortNpub(npub, 10, 4)}</Text>
+                  <Text style={s.time}>{relTimeShort(node.event.created_at)}</Text>
+                </View>
+                <Text style={s.content}>{body}</Text>
+              </View>
+            </View>
+            {canModerate && onModerate && (
+              <View style={s.modRow}>
+                <Pressable
+                  onPress={() =>
+                    Alert.alert('Hide this comment?', 'It will be removed from your channel and logged.', [
+                      {text: 'Cancel', style: 'cancel'},
+                      {text: 'Hide', style: 'destructive', onPress: () => onModerate(node.event.id, node.event.pubkey, 'hide')},
+                    ])
+                  }>
+                  <Text style={s.modAction}>Hide</Text>
+                </Pressable>
+              </View>
+            )}
+            {node.children.length > 0 && (
+              <CommentThread
+                nodes={node.children}
+                depth={depth + 1}
+                canModerate={canModerate}
+                onModerate={onModerate}
+                getAuthorName={getAuthorName}
+                getAuthorGradient={getAuthorGradient}
+              />
+            )}
+          </View>
+        );
+      })}
+    </>
+  );
+}
+
+const s = StyleSheet.create({
+  node: {marginTop: 8, marginLeft: 4},
+  row: {flexDirection: 'row', gap: 8, alignItems: 'flex-start'},
+  bodyWrap: {flex: 1, minWidth: 0},
+  authorRow: {flexDirection: 'row', alignItems: 'center', gap: 4, marginBottom: 3, flexWrap: 'nowrap'},
+  authorName: {fontSize: 13, color: colors.textPrimary, fontWeight: '600', flexShrink: 1},
+  authorNpub: {fontSize: 11, color: colors.textMuted, fontFamily: 'monospace', flexShrink: 1},
+  time: {fontSize: 11, color: colors.textMuted},
+  content: {fontSize: 17, color: colors.textPrimary, lineHeight: 22},
+  modRow: {flexDirection: 'row', gap: 12, marginTop: 4, marginLeft: 40},
+  modAction: {fontSize: 11, color: colors.danger},
+});

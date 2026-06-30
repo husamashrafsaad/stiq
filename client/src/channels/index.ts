@@ -13,6 +13,5 @@ export {
   type Channel,
   type ChannelMetadata,
 } from './channels';
-export {buildChannelView, type ChannelViewModel} from './view';
 export {ChannelView, type ChannelViewProps} from './components/ChannelView';
 export {CreateChannel, type CreateChannelProps} from './components/CreateChannel';

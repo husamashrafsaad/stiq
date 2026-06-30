@@ -27,6 +27,7 @@ import {buildFeed, type Feed, type FeedItem} from '../feed/feed';
 import {publishPost, publishArticle} from '../feed/compose';
 import {getMediaService} from '../media/mediaService';
 import {MediaSettingsStore} from '../media/mediaSettings';
+import {TorSettingsStore, type TorConnectionPrefs} from '../tor/torSettings';
 import type {ImageMeta} from '../nostr/imeta';
 import type {PostLabel} from '../feed/labels';
 import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
@@ -48,6 +49,7 @@ import {type EventRef} from '../feed/comments';
 import {
   createChannel as signChannelCreate,
   broadcastToChannel as signChannelMessage,
+  buildChannelMessageEdit,
   buildChannelEdit,
   channelMessages,
   messageChannelId,
@@ -63,8 +65,10 @@ import {
   type PostInteractions,
 } from '../channels/interactions';
 import {
+  GroupKind,
   buildGroupCreate,
   buildGroupChat,
+  buildGroupChatEdit,
   buildGroupJoinRequest,
   buildGroupLeaveRequest,
   buildGroupAddUser,
@@ -87,6 +91,7 @@ import {
   type GroupState,
 } from '../channels/groups';
 import {loadJoinedGroups, saveJoinedGroups} from '../channels/groupMembership';
+import {buildInviteLink} from '../channels/invite';
 import {Kind} from '../nostr/events';
 import {buildConversations, type Conversation} from '../dm/conversations';
 import type {DirectMessage} from '../dm/dm';
@@ -316,6 +321,8 @@ export class AppRuntime {
   private readonly requestedNaddrs = new Set<string>();
   /** User-configurable Blossom upload endpoint (persisted; overrides the build default). */
   private readonly mediaSettings: MediaSettingsStore;
+  /** User-configurable Tor connection mode (persisted; steers the connect cascade in App.tsx). */
+  private readonly torSettings: TorSettingsStore;
 
   // ── Version-keyed caches ───────────────────────────────────────────────────────────────────────
   // These memoize expensive recomputes that run on every getSnapshot() call. Each cache is
@@ -376,6 +383,7 @@ export class AppRuntime {
     this.displayNames = new DisplayNameStore(deps.secureStorage);
     this.gradients = new GradientStore(deps.secureStorage);
     this.mediaSettings = new MediaSettingsStore(deps.secureStorage);
+    this.torSettings = new TorSettingsStore(deps.secureStorage);
     this.autolock = new AutoLock(deps.autoLockMs);
     this.autolock.onChange(() => this.emit());
 
@@ -426,6 +434,7 @@ export class AppRuntime {
     await this.displayNames.load();
     await this.gradients.load();
     await this.mediaSettings.load();
+    await this.torSettings.load();
     await this.loadSentMessages();
     this.joinedGroups = new Set(await loadJoinedGroups());
     // Rebuild DM conversations from persisted gift wraps so messages survive a restart.
@@ -936,6 +945,12 @@ export class AppRuntime {
     await this.publishOptimistic(event);
   }
 
+  /** Whether the viewer has blocked (muted, kind-10000) this pubkey — drives the DM block state. */
+  isUserBlocked(pubkey: string): boolean {
+    if (!this.myPubkey) return false;
+    return blockedPubkeys(this.deps.store, this.myPubkey).has(pubkey);
+  }
+
   /** Full moderator-action log (newest first) for the searchable Moderation Log screen. */
   getModLog(): ModLogEntry[] {
     return buildModLog(this.deps.store, this.moderatorNpubs(), {
@@ -1115,6 +1130,23 @@ export class AppRuntime {
     return hidden.size ? msgs.filter(m => !hidden.has(m.id)) : msgs;
   }
 
+  /**
+   * All kind-7 reactions in the store, bucketed by the message id they target. One pass — the
+   * channel view tallies per message against the channel's configured emoji set (cheaper than a
+   * per-message store scan). Mirrors the feed's reaction bucketing.
+   */
+  getReactionsByTarget(): Map<string, Event[]> {
+    const map = new Map<string, Event[]>();
+    for (const r of this.deps.store.query({kinds: [Kind.Reaction]})) {
+      const target = reactionTarget(r);
+      if (!target) continue;
+      const bucket = map.get(target);
+      if (bucket) bucket.push(r);
+      else map.set(target, [r]);
+    }
+    return map;
+  }
+
   getProfile(pubkey: string): Profile {
     const profile = buildProfile(this.deps.store, pubkey);
     // Overlay the locally-known display name (own name for self, learned name for others).
@@ -1152,7 +1184,8 @@ export class AppRuntime {
       event.kind !== Kind.Post &&
       event.kind !== Kind.Article &&
       event.kind !== Kind.Comment &&
-      event.kind !== Kind.LiveChat
+      event.kind !== Kind.LiveChat &&
+      event.kind !== GroupKind.Chat
     ) {
       return;
     }
@@ -1202,7 +1235,7 @@ export class AppRuntime {
     // Mirror the versionOf runtime-narrowing pattern from channels/groups.ts:327+.
     if ('versionOf' in this.deps.store && typeof (this.deps.store as {versionOf: unknown}).versionOf === 'function') {
       const storeV = this.deps.store as {versionOf: (kinds: number[]) => number};
-      const ver = storeV.versionOf([Kind.LiveActivity]);
+      const ver = storeV.versionOf([Kind.LiveActivity, Kind.Delete]);
       if (this._channelsCache !== undefined && this._channelsCache.version === ver) {
         return this._channelsCache.channels;
       }
@@ -1215,12 +1248,21 @@ export class AppRuntime {
   }
 
   private _buildChannels(): Channel[] {
+    // Owner-issued NIP-09 deletions (kind 5) retract a channel by its `a` coordinate. A deletion
+    // only counts if signed by the coordinate's owner (`30311:<owner>:<d>`), so nobody can delete
+    // someone else's channel.
+    const deleted = new Set<string>();
+    for (const ev of this.deps.store.query({kinds: [Kind.Delete]})) {
+      for (const tag of ev.tags) {
+        if (tag[0] === 'a' && tag[1] && tag[1].split(':')[1] === ev.pubkey) deleted.add(tag[1]);
+      }
+    }
     // NIP-53 channels are addressable (kind 30311): keep only the latest event per
     // coordinate, so re-published metadata edits replace the prior definition.
     const latestByCoord = new Map<string, {ev: Event; ch: Channel}>();
     for (const ev of this.deps.store.query({kinds: [Kind.LiveActivity]})) {
       const ch = parseChannel(ev);
-      if (!ch) continue;
+      if (!ch || deleted.has(ch.id)) continue;
       const prev = latestByCoord.get(ch.id);
       if (!prev || ev.created_at > prev.ev.created_at) latestByCoord.set(ch.id, {ev, ch});
     }
@@ -1332,6 +1374,14 @@ export class AppRuntime {
     await this.publishOptimistic(event);
   }
 
+  /** Author edit of one of your broadcasts — position-preserving (folds over the original). */
+  async editChannelMessage(channelId: string, originalId: string, content: string): Promise<void> {
+    if (!this.identity) return;
+    const unsigned = buildChannelMessageEdit(channelId, originalId, this.withMyName(content));
+    const event = await this.identity.sign(unsigned);
+    await this.publishOptimistic(event);
+  }
+
   /** Owner: edit a channel's metadata/gradient by re-publishing the same `d` (latest-wins). */
   async editChannel(channelId: string, meta: ChannelMetadata): Promise<void> {
     if (!this.identity) return;
@@ -1341,6 +1391,36 @@ export class AppRuntime {
     const d = parts.slice(2).join(':');
     if (!d) return;
     const event = await this.identity.sign(buildChannelEdit(d, meta));
+    await this.publishOptimistic(event);
+  }
+
+  /** Owner: pin (or unpin, with null) a broadcast — merged into the channel def and republished. */
+  async setChannelPinned(channelId: string, messageId: string | null): Promise<void> {
+    if (!this.identity) return;
+    if (channelId.split(':')[1] !== this.myPubkey) return; // owner-only
+    const ch = this.listChannels().find(c => c.id === channelId);
+    if (!ch) return;
+    await this.editChannel(channelId, {
+      name: ch.name,
+      about: ch.about,
+      picture: ch.picture,
+      gradient: ch.gradient,
+      reactions: ch.reactions,
+      pinnedMessageId: messageId ?? undefined,
+    });
+  }
+
+  /** Owner: delete a channel (NIP-09 kind-5 referencing the addressable 30311 coordinate). */
+  async deleteChannel(channelId: string): Promise<void> {
+    if (!this.identity) return;
+    const parts = channelId.split(':');
+    if (parts[1] !== this.myPubkey) return; // owner-only
+    const event = await this.identity.sign({
+      kind: Kind.Delete,
+      created_at: Math.floor(Date.now() / 1000),
+      tags: [['a', channelId], ['k', String(Kind.LiveActivity)]],
+      content: '',
+    });
     await this.publishOptimistic(event);
   }
 
@@ -1487,10 +1567,32 @@ export class AppRuntime {
     await this.publishOptimistic(event);
   }
 
-  /** Send a chat message into a group (relay accepts it only from members). */
-  async postToGroup(groupId: string, content: string): Promise<void> {
+  /**
+   * Invite a specific user to a (private) group by DMing them the join link — they CHOOSE to join
+   * by acting on it (vs an admin silently adding them). The invite is a normal encrypted DM, so it
+   * is a unique, targeted invite for that one member.
+   */
+  async inviteToGroup(groupId: string, recipientPubkey: string): Promise<void> {
+    const name = groupStateOf(this.deps.store, groupId)?.name ?? 'a private channel';
+    const link = buildInviteLink(groupId);
+    await this.sendDM(recipientPubkey, `You're invited to join "${name}" on Stiq.\n${link}`);
+  }
+
+  /** Send a chat message into a group (relay accepts it only from members). `replyTo` quotes a parent. */
+  async postToGroup(groupId: string, content: string, replyTo?: string): Promise<void> {
     if (!this.identity) return;
-    const event = await this.identity.sign(buildGroupChat(groupId, content));
+    // Carry the sender's relay-blind identity (name + gradient) inside the message — group
+    // authored cards (private/broadcast channels) and chat bubbles render it for every member.
+    const event = await this.identity.sign(buildGroupChat(groupId, this.withMyName(content), replyTo));
+    await this.publishOptimistic(event);
+  }
+
+  /** Author edit of one of your group messages — position-preserving (folds over the original). */
+  async editGroupMessage(groupId: string, originalId: string, content: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(
+      buildGroupChatEdit(groupId, originalId, this.withMyName(content)),
+    );
     await this.publishOptimistic(event);
   }
 
@@ -1636,7 +1738,7 @@ export class AppRuntime {
    * a live send status. The message shows immediately (status 'sending'), then flips to 'sent'
    * once the relay accepts it or 'failed' if it doesn't.
    */
-  async sendDM(peerPubkey: string, text: string): Promise<void> {
+  async sendDM(peerPubkey: string, text: string, replyTo?: string): Promise<void> {
     if (!this.identity) {
       return;
     }
@@ -1647,6 +1749,7 @@ export class AppRuntime {
       text,
       createdAt: Math.floor(Date.now() / 1000),
       status: 'sending',
+      ...(replyTo ? {replyTo} : {}),
     };
     const bucket = this.sentByPeer.get(peerPubkey);
     if (bucket) bucket.push(echo);
@@ -1657,7 +1760,7 @@ export class AppRuntime {
     try {
       // Embed our identity (display name + gradient, if set) inside the encrypted DM — relay-blind.
       const body = encodeIdentityHeader(text, this.displayNames.getMyName(), this.gradients.myWire());
-      const wrap = await this.identity.sealDM(peerPubkey, body); // mines PoW (can take a while)
+      const wrap = await this.identity.sealDM(peerPubkey, body, replyTo); // mines PoW (can take a while)
       const result = await this.deps.publish?.(wrap);
       this.deps.store.save(wrap);
       echo.id = wrap.id;
@@ -1744,7 +1847,7 @@ export class AppRuntime {
   async completeEnrollment(
     session: Session,
     standardPin: string,
-    duressPin: string,
+    duressPin?: string,
     gradient?: GradientSpec,
   ): Promise<void> {
     if (!this.identity || !this.pins || !this.deps.secureStorage) {
@@ -2003,6 +2106,17 @@ export class AppRuntime {
   async setBlossomEndpoint(url: string): Promise<void> {
     await this.mediaSettings.setEndpoint(url);
     this.emit(); // refresh any UI that reflects upload availability
+  }
+
+  /** The user's Tor connection preferences (mode + advanced overrides). */
+  getTorConnectionPrefs(): TorConnectionPrefs {
+    return this.torSettings.getPrefs();
+  }
+
+  /** Persist new Tor connection preferences (normalized). The caller triggers the reconnect. */
+  async setTorConnectionPrefs(prefs: TorConnectionPrefs): Promise<void> {
+    await this.torSettings.setPrefs(prefs);
+    this.emit(); // refresh the Settings status row (mode label)
   }
 
   /**

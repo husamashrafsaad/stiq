@@ -11,8 +11,6 @@ import type {FeedItem} from './feed';
 export type SortMode = 'hot' | 'new' | 'top';
 
 export interface FeedView {
-  /** Single-tag filter (legacy). Prefer `tags` for multi-select. */
-  tag?: string | null;
   /** Multi-select tag filter — an item must carry ALL of these (AND). */
   tags?: string[];
   sort: SortMode;
@@ -113,7 +111,7 @@ export function arrangeFeed(
   now?: number,
   ranking?: RankingConfig,
 ): FeedItem[] {
-  const selected = view.tags && view.tags.length > 0 ? view.tags : view.tag ? [view.tag] : [];
+  const selected = view.tags ?? [];
   const filtered =
     selected.length > 0
       ? items.filter(item => selected.every(t => item.tags.includes(t)))

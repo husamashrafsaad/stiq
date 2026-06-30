@@ -53,7 +53,7 @@ describe('AppShell', () => {
         onSendDm={noop}
       />,
     );
-    expect(text).toContain('Join the community');
+    expect(text).toContain('I have a request code');
   });
 
   it('renders the lock screen when enrolled and locked', () => {

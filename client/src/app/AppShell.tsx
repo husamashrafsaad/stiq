@@ -18,6 +18,7 @@ import {resolveScreen} from './route';
 import {OnboardingScreen} from './screens/OnboardingScreen';
 import {LockScreen} from './screens/LockScreen';
 import {MainScreen} from './screens/MainScreen';
+import {ConnectionOverlay} from './screens/ConnectionOverlay';
 import type {Session} from '../onboarding/enrollment';
 import type {PinnedCommentHistory} from '../feed/pinned';
 import type {DraftStoreApi} from '../feed/drafts';
@@ -42,9 +43,6 @@ export interface AppShellProps {
   onRetry?: (eventId: string) => void;
   /** Cancel an unsent write (stop retrying + drop the local copy). */
   onCancelSend?: (eventId: string) => void;
-  /** Set when the organizer response QR was scanned via deep link (stiq://cred-resp). */
-  incomingResponseCode?: string | null;
-  onResponseCodeConsumed?: () => void;
   /** Set when a join code QR was scanned via deep link (stiq://join). */
   incomingJoinCode?: string | null;
   onJoinCodeConsumed?: () => void;
@@ -56,8 +54,11 @@ export interface AppShellProps {
   onEnroll?: (
     session: Session,
     pin: string,
+    /** Optional panic-wipe PIN. Onboarding leaves this empty; set later in Settings. */
     duressPin: string,
     gradient?: import('../media/gradient').GradientSpec,
+    /** Chosen community handle (display name). Stored locally, embedded in authored content. */
+    handle?: string,
   ) => Promise<void>;
   /** Whether PIN lock screen is enabled (false → skip straight to feed). */
   pinEnabled?: boolean;
@@ -73,20 +74,27 @@ export interface AppShellProps {
   onSubmitPin?: (pin: string) => Promise<UnlockOutcome>;
   /** Called on any user interaction; resets the auto-lock inactivity timer. */
   onUserActivity?: () => void;
-  onSubmit: (content: string, tags: string[], title?: string, label?: import('../feed/labels').PostLabel) => void;
-  onSendDm: (peer: string, text: string) => void;
+  onSubmit: (content: string, tags: string[], title?: string, label?: import('../feed/labels').PostLabel, contentWarning?: string) => void;
+  onSendDm: (peer: string, text: string, replyTo?: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   onVotePoll?: (pollId: string, optionIds: string[]) => void;
   onCreatePoll?: (question: string, options: {id: string; label: string}[], type: 'singlechoice' | 'multiplechoice', endsAt?: number) => void;
   onUploadImage?: (base64: string) => Promise<import('../nostr/imeta').ImageMeta>;
   onCreateChannel: (meta: ChannelMetadata) => void;
   onPostToChannel: (channelId: string, content: string) => void;
+  /** Author: edit one of your broadcasts in place (position-preserving). */
+  onEditChannelMessage?: (channelId: string, originalId: string, content: string) => void;
   /** Owner: edit a channel's metadata (name/about/gradient). */
   onEditChannel?: (channelId: string, meta: ChannelMetadata) => void;
+  onDeleteChannel?: (channelId: string) => void;
+  /** Owner: pin a broadcast to the channel's PINNED bar (null unpins). */
+  onSetChannelPinned?: (channelId: string, messageId: string | null) => void;
   /** Owner: open/close comments & reactions on a channel broadcast message. */
   onSetChannelInteractions?: (messageId: string, perm: import('../channels/interactions').PostInteractions) => void;
-  /** React to a channel broadcast message. */
-  onReactToChannelMessage?: (messageId: string, messagePubkey: string) => void;
+  /** React to a channel broadcast message with one of the channel's configured emojis. */
+  onReactToChannelMessage?: (messageId: string, messagePubkey: string, emoji: string) => void;
+  /** All kind-7 reactions bucketed by the message id they target (for per-broadcast emoji tallies). */
+  onGetReactionsByTarget?: () => Map<string, import('nostr-tools/pure').Event[]>;
   /** Read the interaction state of a channel broadcast message. */
   getChannelMessageInteractions?: (channelId: string, messageId: string) => import('../channels/interactions').PostInteractions;
   subscribedChannelIds?: string[];
@@ -106,12 +114,16 @@ export interface AppShellProps {
   /** Post a signed comment on a channel broadcast message. */
   onPostChannelComment?: (messageId: string, messagePubkey: string, messageKind: number, content: string) => void;
   onGetPinnedHistory?: (postId: string, postAuthor: string) => PinnedCommentHistory;
-  onGetGuide?: () => {title: string; content: string} | null;
+  onGetGuide?: () => {title: string; content: string; updatedAt?: number} | null;
   onGetAnnouncement?: () => {text: string; until?: number} | null;
   onGetModLog?: () => import('../moderation/modlog').ModLogEntry[];
   /** Resolve the original post + thread behind a mod-log entry (for the Log's full-post view). */
   onGetLogPost?: (targetId: string) => {item: import('../feed/feed').FeedItem | null; thread: import('../feed/thread').CommentNode[]};
   onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
+  /** Block / unblock a DM peer (the viewer's own kind-10000 mute list). */
+  onBlockUser?: (pubkey: string) => void;
+  onUnblockUser?: (pubkey: string) => void;
+  isUserBlocked?: (pubkey: string) => boolean;
   onChannelOwnerHide?: (targetId: string, authorPubkey?: string) => void;
   onModerationRestore?: (
     targetId: string,
@@ -144,6 +156,20 @@ export interface AppShellProps {
   onGetBlossomEndpoint?: () => string;
   /** Persist a new Blossom upload endpoint. */
   onSetBlossomEndpoint?: (url: string) => void;
+  /** Live bootstrap progress (percent + transport) for the connecting overlay. */
+  bootstrapProgress?: import('../tor/types').TorProgress | null;
+  /** Whether a user-visible connect is in flight (gates the connecting overlay). */
+  showConnecting?: boolean;
+  /** Re-run the connect cascade under the current prefs (overlay Retry + on-launch). */
+  onReconnect?: () => void;
+  /** Dismiss the overlay and open Settings so the user can pick a different mode. */
+  onOpenConnectionSettings?: () => void;
+  /** Register a callback that opens the Settings modal (invoked by onOpenConnectionSettings). */
+  registerOpenSettings?: (open: () => void) => void;
+  /** Read the user's Tor connection preferences (mode + advanced). */
+  onGetConnectionPrefs?: () => import('../tor/torSettings').TorConnectionPrefs;
+  /** Persist new Tor connection prefs AND reconnect under them. */
+  onApplyConnectionPrefs?: (prefs: import('../tor/torSettings').TorConnectionPrefs) => void;
   /** Active community's tag policy (organizer-defined). */
   tagPolicy?: TagPolicy;
   /** Organizer-defined post labels. */
@@ -184,11 +210,15 @@ export interface AppShellProps {
   onTransferGroupOwner?: (groupId: string, pubkey: string) => void;
   /** Admin: open/close comments & reactions on a broadcast-group post. */
   onSetGroupInteractions?: (groupId: string, messageId: string, perm: import('../channels/interactions').PostInteractions) => void;
-  /** React to a broadcast-group post. */
-  onReactToGroupMessage?: (groupId: string, messageId: string, messagePubkey: string) => void;
+  /** React to a private/broadcast-channel post with a specific emoji. */
+  onReactToGroupMessage?: (groupId: string, messageId: string, messagePubkey: string, emoji?: string) => void;
   /** Read the interaction state of a broadcast-group post. */
   getGroupPostInteractions?: (groupId: string, messageId: string) => import('../channels/interactions').PostInteractions;
-  onPostToGroup?: (groupId: string, content: string) => void;
+  onPostToGroup?: (groupId: string, content: string, replyTo?: string) => void;
+  /** Admin action: invite a specific user to a private group (DMs them the join link). */
+  onInviteToGroup?: (groupId: string, pubkey: string) => void;
+  /** Author edit of one of your private/broadcast-channel posts. */
+  onEditGroupMessage?: (groupId: string, messageId: string, content: string) => void;
   onReplyToGroup?: (groupId: string, parentId: string, content: string) => void;
   onGetGroupState?: (groupId: string) => import('../channels/groups').GroupState | null;
   onGetGroupMembers?: (groupId: string) => string[];
@@ -202,23 +232,25 @@ export interface AppShellProps {
 
 export function AppShell(props: AppShellProps): React.JSX.Element {
   const screen = resolveScreen({enrolled: props.enrolled, lock: props.lock, pinEnabled: props.pinEnabled});
-  switch (screen) {
-    case 'onboarding':
-      return (
-        <OnboardingScreen
-          connection={props.connection}
-          onEnroll={props.onEnroll}
-          onAutoExchange={props.onAutoExchange}
-          incomingJoinCode={props.incomingJoinCode}
-          onJoinCodeConsumed={props.onJoinCodeConsumed}
-          incomingResponseCode={props.incomingResponseCode}
-          onResponseCodeConsumed={props.onResponseCodeConsumed}
-        />
-      );
-    case 'lock':
-      return <LockScreen onSubmitPin={props.onSubmitPin} />;
-    case 'feed':
-      return (
+
+  // The active screen. Rendered inside a fragment so the connecting overlay can float above it
+  // (and above onboarding/lock) — it auto-dismisses on connect, so a normal session is unaffected.
+  const renderScreen = (): React.JSX.Element | null => {
+    switch (screen) {
+      case 'onboarding':
+        return (
+          <OnboardingScreen
+            connection={props.connection}
+            onEnroll={props.onEnroll}
+            onAutoExchange={props.onAutoExchange}
+            incomingJoinCode={props.incomingJoinCode}
+            onJoinCodeConsumed={props.onJoinCodeConsumed}
+          />
+        );
+      case 'lock':
+        return <LockScreen onSubmitPin={props.onSubmitPin} />;
+      case 'feed':
+        return (
         <MainScreen
           feed={props.feed}
           inbox={props.inbox}
@@ -241,9 +273,13 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onSubscribeChannel={props.onSubscribeChannel}
           onUnsubscribeChannel={props.onUnsubscribeChannel}
           onPostToChannel={props.onPostToChannel}
+          onEditChannelMessage={props.onEditChannelMessage}
           onEditChannel={props.onEditChannel}
+          onDeleteChannel={props.onDeleteChannel}
+          onSetChannelPinned={props.onSetChannelPinned}
           onSetChannelInteractions={props.onSetChannelInteractions}
           onReactToChannelMessage={props.onReactToChannelMessage}
+          onGetReactionsByTarget={props.onGetReactionsByTarget}
           getChannelMessageInteractions={props.getChannelMessageInteractions}
           onGetThread={props.onGetThread}
           onGetChannelMessages={props.onGetChannelMessages}
@@ -256,6 +292,9 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetModLog={props.onGetModLog}
           onGetLogPost={props.onGetLogPost}
           onModeratePost={props.onModeratePost}
+          onBlockUser={props.onBlockUser}
+          onUnblockUser={props.onUnblockUser}
+          isUserBlocked={props.isUserBlocked}
           onChannelOwnerHide={props.onChannelOwnerHide}
           onModerationRestore={props.onModerationRestore}
           onModeratorLock={props.onModeratorLock}
@@ -280,6 +319,9 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onAddIdentity={props.onAddIdentity}
           onGetBlossomEndpoint={props.onGetBlossomEndpoint}
           onSetBlossomEndpoint={props.onSetBlossomEndpoint}
+          onGetConnectionPrefs={props.onGetConnectionPrefs}
+          onApplyConnectionPrefs={props.onApplyConnectionPrefs}
+          registerOpenSettings={props.registerOpenSettings}
           tagPolicy={props.tagPolicy}
           labels={props.labels}
           postRules={props.postRules}
@@ -308,6 +350,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onReactToGroupMessage={props.onReactToGroupMessage}
           getGroupPostInteractions={props.getGroupPostInteractions}
           onPostToGroup={props.onPostToGroup}
+          onInviteToGroup={props.onInviteToGroup}
+          onEditGroupMessage={props.onEditGroupMessage}
           onReplyToGroup={props.onReplyToGroup}
           onGetGroupState={props.onGetGroupState}
           onGetGroupMembers={props.onGetGroupMembers}
@@ -318,6 +362,22 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onOpenGroup={props.onOpenGroup}
           onCloseGroup={props.onCloseGroup}
         />
-      );
-  }
+        );
+      default:
+        return null;
+    }
+  };
+
+  return (
+    <>
+      {renderScreen()}
+      <ConnectionOverlay
+        connection={props.connection}
+        progress={props.bootstrapProgress ?? null}
+        show={props.showConnecting ?? false}
+        onRetry={props.onReconnect ?? (() => undefined)}
+        onOpenConnectionSettings={props.onOpenConnectionSettings ?? (() => undefined)}
+      />
+    </>
+  );
 }

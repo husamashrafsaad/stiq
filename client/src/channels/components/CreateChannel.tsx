@@ -1,25 +1,26 @@
 /**
- * CreateChannel (PLAN.md §3.7 / Step 21). A minimal form to create an account-owned space.
+ * CreateChannel — the redesigned "New channel" flow (Channels design handoff, Screen 6).
  *
- * Three types:
- *   - "Open channel"      NIP-53, anyone reads, owner broadcasts → kind='channel', broadcast=false
- *   - "Broadcast channel" NIP-29, admins post, others audience   → kind='group',   broadcast=true
- *   - "Group chat"        NIP-29, everyone chats                 → kind='group',   broadcast=false
- *
- * The two NIP-29 options are only shown when `managedAvailable` is true. When it is false only
- * "Open channel" is available (same as the old single-type fallback).
+ * A live preview card sits atop three shape-coded TYPE rows (the shape tells the community what
+ * kind of space it is, matching the channel-list avatars), then the gradient maker, name/about, a
+ * contextual hint box, and a full-width accent pill. Type → protocol mapping:
+ *   Public     → NIP-53 channel, owner broadcasts             (kind='channel')
+ *   Private    → NIP-29 group, closed + private, admins run it (kind='group', closed, private)
+ *   Group chat → NIP-29 group, everyone chats                  (kind='group')
+ * A "Broadcast only" toggle (admins post) is preserved under Group chat when managed groups exist.
+ * When the relay lacks NIP-29 only Public is selectable.
  */
 import React, {useState} from 'react';
 import {Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
 import type {ChannelMetadata} from '../channels';
 import {GradientMaker} from '../../ui/GradientMaker';
 import {randomGradient, type GradientSpec} from '../../media/gradient';
-import {GradientAvatar} from '../../ui/GradientAvatar';
+import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
+import {colors, radius, type as typeScale, weight} from '../../ui/theme';
 
 export type NewSpaceKind = 'channel' | 'group';
 
-/** Internal three-way UI state. Derived to kind/broadcast on submit. */
-type SpaceType = 'channel' | 'broadcast' | 'groupchat';
+type SpaceType = 'public' | 'private' | 'group';
 
 export interface CreateChannelProps {
   onCreate: (
@@ -29,215 +30,248 @@ export interface CreateChannelProps {
     isPrivate?: boolean,
     broadcast?: boolean,
   ) => void;
-  /** Whether the relay supports NIP-29 managed groups (shows the broadcast/groupchat tabs). */
+  /** Whether the relay supports NIP-29 managed groups (unlocks Private + Group chat). */
   managedAvailable?: boolean;
+  /** Optional back/cancel handler; when provided, a "‹ Channels" link is shown atop the form. */
+  onBack?: () => void;
 }
 
-export function CreateChannel({onCreate, managedAvailable = false}: CreateChannelProps): React.JSX.Element {
+interface TypeSpec {
+  type: SpaceType;
+  shape: AvatarShape;
+  title: string;
+  /** "{label} channel" shown under the preview name. */
+  label: string;
+  desc: string;
+  hintIcon: string;
+  hint: string;
+  /** Fixed swatch gradient for the TYPE-row icon (a stable per-type cue, independent of the chosen
+   * channel colour — matches the design handoff's create screen). */
+  iconGrad: GradientSpec;
+}
+
+const TYPES: TypeSpec[] = [
+  {
+    type: 'public', shape: 'square', title: 'Public', label: 'Public',
+    desc: 'Anyone in the community can find and follow it. Tied to your account.',
+    hintIcon: '🌐',
+    hint: 'Public channels are tied to your account as owner — posts come from you. Anyone in the community can follow.',
+    iconGrad: {type: 'linear', angle: 135, stops: ['#7cb2ff', '#b89aff']},
+  },
+  {
+    type: 'private', shape: 'diamond', title: 'Private', label: 'Private',
+    desc: 'Invite-only. Add co-admins to help you run it.',
+    hintIcon: '🔐',
+    hint: "You'll be the first admin. Add co-admins after creating so more than one person can post and moderate.",
+    iconGrad: {type: 'linear', angle: 135, stops: ['#b89aff', '#7c6cff']},
+  },
+  {
+    type: 'group', shape: 'hexagon', title: 'Group chat', label: 'Group chat',
+    desc: 'A small space where everyone you add can talk.',
+    hintIcon: '💬',
+    hint: 'Everyone you invite can talk freely, like a shared thread. Best kept small.',
+    iconGrad: {type: 'linear', angle: 135, stops: ['#34d399', '#3b82f6']},
+  },
+];
+
+export function CreateChannel({onCreate, managedAvailable = false, onBack}: CreateChannelProps): React.JSX.Element {
   const [name, setName] = useState('');
   const [about, setAbout] = useState('');
-  const [spaceType, setSpaceType] = useState<SpaceType>('channel');
-  const [closed, setClosed] = useState(false);
-  const [isPrivate, setIsPrivate] = useState(false);
+  const [spaceType, setSpaceType] = useState<SpaceType>('public');
+  const [broadcast, setBroadcast] = useState(false);
   const [grad, setGrad] = useState<GradientSpec>(() => randomGradient());
-  const [gradOpen, setGradOpen] = useState(false);
 
-  // Derive the values that callers receive.
-  const derivedKind: NewSpaceKind = spaceType === 'channel' ? 'channel' : 'group';
-  const isBroadcast = spaceType === 'broadcast';
-  const isGroupChat = spaceType === 'groupchat';
-
-  const titleLabel =
-    spaceType === 'broadcast' ? 'broadcast channel' : spaceType === 'groupchat' ? 'group chat' : 'channel';
+  const selected = TYPES.find(t => t.type === spaceType) ?? TYPES[0]!;
 
   const create = (): void => {
     if (!name.trim()) return;
     const meta: ChannelMetadata = {name: name.trim(), about: about.trim() || undefined, gradient: grad};
-    onCreate(
-      meta,
-      derivedKind,
-      isGroupChat ? closed : undefined,
-      isGroupChat ? isPrivate : undefined,
-      isBroadcast ? true : undefined,
-    );
+    if (spaceType === 'public') {
+      onCreate(meta, 'channel');
+    } else if (spaceType === 'private') {
+      onCreate(meta, 'group', true /* closed */, true /* private */, undefined);
+    } else {
+      onCreate(meta, 'group', false, false, broadcast || undefined);
+    }
     setName('');
     setAbout('');
+    setBroadcast(false);
     setGrad(randomGradient());
-    setGradOpen(false);
   };
 
   return (
-    <ScrollView contentContainerStyle={styles.root} keyboardShouldPersistTaps="handled">
-      <Text style={styles.title}>New {titleLabel}</Text>
-
-      {/* ── Type tabs ─────────────────────────────────────────────────────────── */}
-      <View style={styles.typeRow}>
-        <TypeTab
-          label="Open channel"
-          sub="NIP-53 · anyone reads"
-          active={spaceType === 'channel'}
-          onPress={() => setSpaceType('channel')}
-        />
-        {managedAvailable && (
-          <>
-            <TypeTab
-              label="Broadcast"
-              sub="NIP-29 · admins post"
-              active={spaceType === 'broadcast'}
-              onPress={() => setSpaceType('broadcast')}
-            />
-            <TypeTab
-              label="Group chat"
-              sub="NIP-29 · everyone chats"
-              active={spaceType === 'groupchat'}
-              onPress={() => setSpaceType('groupchat')}
-            />
-          </>
-        )}
-      </View>
-
-      {/* ── Metadata ──────────────────────────────────────────────────────────── */}
-      <TextInput
-        style={styles.input}
-        value={name}
-        onChangeText={setName}
-        placeholder={isGroupChat ? 'Group name' : spaceType === 'broadcast' ? 'Broadcast channel name' : 'Channel name'}
-        placeholderTextColor="#6a6a6a"
-      />
-      <TextInput
-        style={styles.input}
-        value={about}
-        onChangeText={setAbout}
-        placeholder="About (optional)"
-        placeholderTextColor="#6a6a6a"
-      />
-
-      {/* ── Group-chat-only switches ──────────────────────────────────────────── */}
-      {isGroupChat && (
-        <>
-          <View style={styles.closedRow}>
-            <View style={{flex: 1}}>
-              <Text style={styles.closedLabel}>Closed group</Text>
-              <Text style={styles.closedHint}>
-                {closed ? 'Joins need an admin to approve' : 'Anyone can join freely'}
-              </Text>
-            </View>
-            <Switch value={closed} onValueChange={setClosed} accessibilityLabel="closed-group-toggle" />
-          </View>
-          <View style={styles.closedRow}>
-            <View style={{flex: 1}}>
-              <Text style={styles.closedLabel}>Private group</Text>
-              <Text style={styles.closedHint}>
-                {isPrivate ? 'Only members can read messages' : 'Anyone can read messages'}
-              </Text>
-            </View>
-            <Switch value={isPrivate} onValueChange={setIsPrivate} accessibilityLabel="private-group-toggle" />
-          </View>
-        </>
-      )}
-
-      {/* ── Gradient picker (all types) ───────────────────────────────────────── */}
-      {!gradOpen ? (
-        <Pressable
-          style={styles.gradRow}
-          onPress={() => setGradOpen(true)}
-          accessibilityLabel="open-gradient-picker">
-          <GradientAvatar gradient={grad} size={40} radius={8} />
-          <View style={styles.gradRowText}>
-            <Text style={styles.gradRowTitle}>Space gradient</Text>
-            <Text style={styles.gradRowHint}>Tap to customise the colour identity</Text>
-          </View>
-          <Text style={styles.gradRowChevron}>›</Text>
-        </Pressable>
-      ) : (
-        <View style={styles.gradCard}>
-          <View style={styles.gradCardHeader}>
-            <Text style={styles.gradCardTitle}>SPACE GRADIENT</Text>
-            <Pressable hitSlop={8} onPress={() => setGradOpen(false)} accessibilityLabel="close-gradient-picker">
-              <Text style={styles.gradDone}>Done</Text>
-            </Pressable>
-          </View>
-          <GradientMaker value={grad} onChange={setGrad} previewSize={100} />
+    <View style={s.flex}>
+      {onBack && (
+        <View style={s.backBar}>
+          <Pressable onPress={onBack} accessibilityLabel="back-to-channels" hitSlop={6}>
+            <Text style={s.backLink}>‹ Channels</Text>
+          </Pressable>
         </View>
       )}
 
-      {/* ── Create button ─────────────────────────────────────────────────────── */}
-      <Pressable style={styles.button} onPress={create} accessibilityLabel="create-channel">
-        <Text style={styles.buttonText}>Create {titleLabel}</Text>
-      </Pressable>
-    </ScrollView>
+      <ScrollView contentContainerStyle={s.root} keyboardShouldPersistTaps="handled">
+        <Text style={s.title}>New channel</Text>
+        <Text style={s.subtitle}>
+          Anyone can start a channel. Pick how open it should be — its shape tells the community what kind it is.
+        </Text>
+
+        {/* Live preview */}
+        <View style={s.preview}>
+          <GradientAvatar gradient={grad} size={52} shape={selected.shape} radius={radius.md} />
+          <View style={s.previewText}>
+            <Text style={s.previewName} numberOfLines={1}>{name.trim() || 'Channel name'}</Text>
+            <Text style={s.previewType}>{selected.label} channel</Text>
+          </View>
+        </View>
+
+        {/* Type selector */}
+        <Text style={s.eyebrow}>TYPE</Text>
+        <View style={s.typeList}>
+          {TYPES.map(t => {
+            const disabled = t.type !== 'public' && !managedAvailable;
+            const active = spaceType === t.type;
+            return (
+              <Pressable
+                key={t.type}
+                style={[s.typeRow, active && s.typeRowActive, disabled && s.typeRowDisabled]}
+                disabled={disabled}
+                onPress={() => setSpaceType(t.type)}
+                accessibilityLabel={`type-${t.type}`}>
+                <GradientAvatar gradient={t.iconGrad} size={34} shape={t.shape} radius={radius.sm} />
+                <View style={s.typeText}>
+                  <Text style={s.typeTitle}>{t.title}{disabled ? ' · needs managed relay' : ''}</Text>
+                  <Text style={s.typeDesc}>{t.desc}</Text>
+                </View>
+                {active && (
+                  <View style={s.checkCircle}>
+                    <Text style={s.checkMark}>✓</Text>
+                  </View>
+                )}
+              </Pressable>
+            );
+          })}
+        </View>
+
+        {/* Broadcast toggle (group chat, managed only) */}
+        {spaceType === 'group' && managedAvailable && (
+          <View style={s.toggleRow}>
+            <View style={s.flex1}>
+              <Text style={s.toggleLabel}>Broadcast only</Text>
+              <Text style={s.toggleHint}>{broadcast ? 'Only admins post; members react & reply' : 'Everyone can post'}</Text>
+            </View>
+            <Switch value={broadcast} onValueChange={setBroadcast} accessibilityLabel="broadcast-toggle" />
+          </View>
+        )}
+
+        {/* Colour */}
+        <Text style={s.eyebrow}>COLOUR</Text>
+        <View style={s.card}>
+          <GradientMaker value={grad} onChange={setGrad} previewSize={84} />
+        </View>
+
+        {/* Name */}
+        <Text style={s.eyebrow}>NAME</Text>
+        <TextInput
+          style={s.input}
+          value={name}
+          onChangeText={setName}
+          placeholder="e.g. Garden share"
+          placeholderTextColor={colors.textMuted}
+        />
+
+        {/* About */}
+        <Text style={s.eyebrow}>ABOUT</Text>
+        <TextInput
+          style={[s.input, s.inputMultiline]}
+          value={about}
+          onChangeText={setAbout}
+          placeholder="What's this channel for?"
+          placeholderTextColor={colors.textMuted}
+          multiline
+        />
+
+        {/* Contextual hint */}
+        <View style={s.hintBox}>
+          <Text style={s.hintIcon}>{selected.hintIcon}</Text>
+          <Text style={s.hintText}>{selected.hint}</Text>
+        </View>
+
+        <Pressable
+          style={[s.button, !name.trim() && s.buttonDisabled]}
+          onPress={create}
+          disabled={!name.trim()}
+          accessibilityLabel="create-channel">
+          <Text style={s.buttonText}>Create channel</Text>
+        </Pressable>
+      </ScrollView>
+    </View>
   );
 }
 
-function TypeTab({
-  label,
-  sub,
-  active,
-  onPress,
-}: {
-  label: string;
-  sub: string;
-  active: boolean;
-  onPress: () => void;
-}): React.JSX.Element {
-  return (
-    <Pressable
-      style={[styles.typeTab, active && styles.typeTabActive]}
-      onPress={onPress}
-      accessibilityLabel={`type-${label}`}>
-      <Text style={[styles.typeTabLabel, active && styles.typeTabLabelActive]}>{label}</Text>
-      <Text style={styles.typeTabSub}>{sub}</Text>
-    </Pressable>
-  );
-}
+const s = StyleSheet.create({
+  flex: {flex: 1},
+  backBar: {borderBottomWidth: 1, borderBottomColor: colors.border},
+  backLink: {color: colors.accent, fontSize: 14, fontWeight: weight.semibold, paddingVertical: 9, paddingHorizontal: 12},
 
-const styles = StyleSheet.create({
-  root: {padding: 16, gap: 10},
-  title: {color: '#f2f2f2', fontSize: 16, fontWeight: '700', marginBottom: 2},
-  typeRow: {flexDirection: 'row', gap: 8, marginBottom: 4},
-  typeTab: {
-    flex: 1,
-    backgroundColor: '#161616',
-    borderRadius: 8,
-    padding: 10,
-    borderWidth: 1,
-    borderColor: '#2c2c2e',
+  root: {padding: 16, paddingBottom: 28, gap: 0},
+  title: {color: colors.textPrimary, fontSize: 21, fontWeight: weight.bold, marginBottom: 4},
+  subtitle: {color: colors.textSecondary, fontSize: 14, lineHeight: 21, marginBottom: 18},
+
+  // Live preview card
+  preview: {
+    flexDirection: 'row', alignItems: 'center', gap: 13,
+    backgroundColor: colors.surface,
+    borderRadius: 14,
+    padding: 14,
+    borderWidth: 1, borderColor: colors.border,
+    marginBottom: 18,
   },
-  typeTabActive: {borderColor: '#3b82f6', backgroundColor: '#15233f'},
-  typeTabLabel: {color: '#cfcfcf', fontWeight: '700', fontSize: 13},
-  typeTabLabelActive: {color: '#fff'},
-  typeTabSub: {color: '#8a8a8a', fontSize: 11, marginTop: 2},
-  input: {color: '#f2f2f2', fontSize: 15, backgroundColor: '#161616', borderRadius: 8, padding: 10},
-  closedRow: {flexDirection: 'row', alignItems: 'center'},
-  closedLabel: {color: '#f2f2f2', fontSize: 14, fontWeight: '600'},
-  closedHint: {color: '#8a8a8a', fontSize: 12, marginTop: 2},
-  // Gradient preview row (collapsed)
-  gradRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#161616',
-    borderRadius: 8,
-    padding: 10,
-    gap: 12,
-    borderWidth: 1,
-    borderColor: '#2c2c2e',
+  previewText: {flex: 1, minWidth: 0},
+  previewName: {color: colors.textPrimary, fontSize: 17, fontWeight: weight.bold},
+  previewType: {color: colors.textMuted, fontSize: 12.5, marginTop: 2},
+
+  // Section eyebrows
+  eyebrow: {color: colors.textMuted, fontSize: 11, fontWeight: weight.bold, letterSpacing: 0.88, marginBottom: 8},
+
+  // Type rows
+  typeList: {gap: 8, marginBottom: 20},
+  typeRow: {
+    flexDirection: 'row', alignItems: 'center', gap: 12,
+    backgroundColor: colors.surface,
+    borderRadius: 12,
+    paddingVertical: 12, paddingHorizontal: 13,
+    borderWidth: 1.5, borderColor: colors.border,
   },
-  gradRowText: {flex: 1},
-  gradRowTitle: {color: '#f2f2f2', fontSize: 14, fontWeight: '600'},
-  gradRowHint: {color: '#8a8a8a', fontSize: 12, marginTop: 2},
-  gradRowChevron: {color: '#8a8a8a', fontSize: 20},
-  // Gradient card (expanded)
-  gradCard: {
-    backgroundColor: '#161616',
-    borderRadius: 8,
-    padding: 12,
-    borderWidth: 1,
-    borderColor: '#2c2c2e',
-    gap: 12,
+  typeRowActive: {borderColor: colors.accent},
+  typeRowDisabled: {opacity: 0.4},
+  typeText: {flex: 1, minWidth: 0},
+  typeTitle: {color: colors.textPrimary, fontSize: 15, fontWeight: weight.semibold},
+  typeDesc: {color: colors.textSecondary, fontSize: 12.5, marginTop: 1, lineHeight: 17},
+  checkCircle: {
+    width: 22, height: 22, borderRadius: 11,
+    backgroundColor: colors.accent,
+    alignItems: 'center', justifyContent: 'center',
   },
-  gradCardHeader: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
-  gradCardTitle: {color: '#8a8a8a', fontSize: 11, fontWeight: '700', letterSpacing: 0.8},
-  gradDone: {color: '#3b82f6', fontSize: 14, fontWeight: '600'},
-  button: {backgroundColor: '#2b5fac', borderRadius: 8, padding: 12, alignItems: 'center', marginTop: 4},
-  buttonText: {color: '#fff', fontWeight: '600'},
+  checkMark: {color: colors.onAccent, fontSize: 13, fontWeight: weight.bold},
+
+  // Broadcast toggle
+  toggleRow: {flexDirection: 'row', alignItems: 'center', backgroundColor: colors.surface, borderRadius: 12, padding: 13, borderWidth: 1, borderColor: colors.border, marginBottom: 20},
+  flex1: {flex: 1},
+  toggleLabel: {color: colors.textPrimary, fontSize: typeScale.label, fontWeight: weight.semibold},
+  toggleHint: {color: colors.textMuted, fontSize: typeScale.caption, marginTop: 2},
+
+  // Colour / inputs
+  card: {backgroundColor: colors.surface, borderRadius: 12, padding: 14, borderWidth: 1, borderColor: colors.border, marginBottom: 20},
+  input: {color: colors.textPrimary, fontSize: 15, backgroundColor: colors.surface, borderRadius: 10, paddingVertical: 11, paddingHorizontal: 13, borderWidth: 1, borderColor: colors.border, marginBottom: 16},
+  inputMultiline: {minHeight: 64, textAlignVertical: 'top'},
+
+  // Hint box
+  hintBox: {flexDirection: 'row', alignItems: 'flex-start', gap: 8, backgroundColor: colors.surfaceAlt, borderRadius: 10, paddingVertical: 11, paddingHorizontal: 13, borderWidth: 1, borderColor: colors.border, marginBottom: 20},
+  hintIcon: {fontSize: 14},
+  hintText: {flex: 1, color: colors.textSecondary, fontSize: 12.5, lineHeight: 19},
+
+  // Create button
+  button: {backgroundColor: colors.accent, borderRadius: radius.pill, paddingVertical: 13, alignItems: 'center'},
+  buttonDisabled: {opacity: 0.4},
+  buttonText: {color: colors.onAccent, fontWeight: weight.semibold, fontSize: 15},
 });

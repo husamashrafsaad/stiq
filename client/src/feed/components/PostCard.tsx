@@ -10,7 +10,7 @@
  * The whole card opens the thread; the ✦ vote, the ⋯ menu and the author identity are their own
  * tappable targets (nested Pressables don't bubble, so they never also open the thread).
  */
-import React, {useState} from 'react';
+import React, {useCallback, useRef, useState, useEffect} from 'react';
 import {Modal, Pressable, StyleSheet, Text, View} from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
 import type {FeedItem} from '../feed';
@@ -25,18 +25,10 @@ import {SendProgress} from './SendProgress';
 import {labelMetaFor, DEFAULT_LABELS, type LabelConfig, type PostLabel} from '../labels';
 import {PollCard} from './PollCard';
 import {VoicePlayer} from './VoicePlayer';
+import {relTimeShort} from '../../ui/relTime';
 
 function shortNpub(npub: string): string {
   return npub.length > 16 ? `${npub.slice(0, 8)}…${npub.slice(-4)}` : npub;
-}
-
-function relTime(ts: number): string {
-  const diff = Math.floor(Date.now() / 1000) - ts;
-  if (diff < 60) return 'now';
-  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
-  if (diff < 2592000) return `${Math.floor(diff / 86400)}d`;
-  return `${Math.floor(diff / 2592000)}mo`;
 }
 
 /** A post is "tweet-like" when it has no title, no special body, and reads short. */
@@ -46,8 +38,6 @@ export interface PostCardProps {
   item: FeedItem;
   /** Organizer-defined labels — chip rendering + the moderator re-tag picker. */
   labels?: LabelConfig;
-  /** Zero-based position in the current feed. */
-  feedIndex?: number;
   /** Optimistic delivery status (drives the progress ring). */
   status?: SendStatus;
   /** Cast / retract the viewer's vote on this post. */
@@ -100,13 +90,16 @@ export const PostCard = React.memo(function PostCard({
   const [retagOpen, setRetagOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [cwRevealed, setCwRevealed] = useState(false);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (copiedTimerRef.current != null) clearTimeout(copiedTimerRef.current); }, []);
 
   const copyLink = (): void => {
     const uri = item.identifier.startsWith('nostr:') ? item.identifier : `nostr:${item.identifier}`;
     Clipboard.setString(uri);
     setCopied(true);
     setMenuOpen(false);
-    setTimeout(() => setCopied(false), 2000);
+    if (copiedTimerRef.current != null) clearTimeout(copiedTimerRef.current);
+    copiedTimerRef.current = setTimeout(() => setCopied(false), 2000);
   };
 
   const hasSpecialBody =
@@ -117,7 +110,7 @@ export const PostCard = React.memo(function PostCard({
   const ideasN = item.commentCount ?? 0;
 
   // ── Shared body renderer (voice / poll / content-warning / rich text) ──
-  const renderBody = (numberOfLines?: number, textStyle?: object): React.ReactNode => {
+  const renderBody = useCallback((numberOfLines?: number, textStyle?: object): React.ReactNode => {
     if (item.contentWarning && !cwRevealed) {
       return (
         <Pressable style={s.cwBanner} onPress={() => setCwRevealed(true)}>
@@ -142,7 +135,7 @@ export const PostCard = React.memo(function PostCard({
         onOpenNostrPost={onOpenNostrPost}
       />
     );
-  };
+  }, [item, cwRevealed, onVotePoll, onLookupEvent, onOpenNostrPost]);
 
   // ── Shared footer pieces ──
   const votePill = (
@@ -192,12 +185,12 @@ export const PostCard = React.memo(function PostCard({
               {votePill}
               <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
                 <Icon name="💬" size={14} />
-                <Text style={s.repliesShort}>{`${ideasN}`}</Text>
+                <Text style={s.replies}>{`${ideasN}`}</Text>
               </View>
               {tagsTopics}
               <View style={s.spacer} />
               <SendProgress status={status} onRetry={onRetry} onCancel={onCancel} />
-              <Text style={s.when}>{relTime(item.createdAt)}</Text>
+              <Text style={s.when}>{relTimeShort(item.createdAt)}</Text>
               {moreBtn}
             </View>
           </View>
@@ -238,7 +231,7 @@ export const PostCard = React.memo(function PostCard({
           <View style={s.spacer} />
           <SendProgress status={status} onRetry={onRetry} onCancel={onCancel} />
           {labelChip}
-          <Text style={s.when}>{relTime(item.createdAt)}</Text>
+          <Text style={s.when}>{relTimeShort(item.createdAt)}</Text>
           {moreBtn}
         </View>
       </Pressable>
@@ -347,8 +340,7 @@ export const PostCard = React.memo(function PostCard({
   prev.moderator?.hidden === next.moderator?.hidden &&
   prev.moderator?.locked === next.moderator?.locked &&
   prev.moderator?.pinned === next.moderator?.pinned &&
-  prev.isBookmarked === next.isBookmarked &&
-  prev.item.contentWarning === next.item.contentWarning);
+  prev.isBookmarked === next.isBookmarked);
 
 const s = StyleSheet.create({
   // Feed "List" style (the design's default, per the canonical 03-feed-list screenshot): posts are
@@ -400,7 +392,6 @@ const s = StyleSheet.create({
   vsc: {fontSize: 13, lineHeight: 16, color: colors.textSecondary, fontWeight: '600', fontVariant: ['tabular-nums'], includeFontPadding: false},
   vOn: {color: colors.accent},
   replies: {fontSize: 13.5, lineHeight: 16, fontWeight: '600', color: colors.textPrimary, includeFontPadding: false},
-  repliesShort: {fontSize: 13.5, lineHeight: 16, fontWeight: '600', color: colors.textPrimary, includeFontPadding: false},
   when: {fontSize: 12, color: colors.textMuted, flexShrink: 0, fontWeight: '400'},
   more: {paddingHorizontal: 5, paddingVertical: 2},
   moreDots: {fontSize: 17, color: colors.textMuted, lineHeight: 17, fontWeight: '400'},

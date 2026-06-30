@@ -1,16 +1,23 @@
 /**
- * ConversationView — one DM thread + composer (PLAN.md §3 / Step 17 + Phase 6 restyle).
- * Front-end only — the DM backend (NIP-17, send path) is unchanged.
+ * ConversationView — one DM thread + composer (PLAN.md §3 / Step 17).
+ *
+ * Re-skinned to the Stiq "Channels & Messages" handoff (Screen 4 — DM conversation +
+ * Overlay B — DM detail sheet). The DM backend (NIP-17, send path) is unchanged: this is a
+ * pure restyle that adds the tappable identity header, the encrypted empty state, the blocked
+ * footer, and the DM detail sheet (mute / block / unblock). Messages render through the shared
+ * `ChatBubble` primitive so DMs and group chats share exactly one bubble implementation.
  */
-import React, {useEffect, useState} from 'react';
-import {Alert, Clipboard, FlatList, Modal, Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
+import {Alert, Modal, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
+import {nip19} from 'nostr-tools';
+import {decodeNameHeader} from '../../profile/displayName';
+import {ensureSavedEmbedsLoaded, listSavedEmbeds, type SavedEmbed} from '../../channels/savedEmbeds';
 import {dmMuteId, isSourceMuted, toggleMute} from '../../notifications/notifications';
-import {LinkChip} from '../../ui/LinkChip';
-import {NostrLinkPreview, type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import type {Conversation} from '../conversations';
 import type {DirectMessage} from '../dm';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
+import {ChatBubble, QuotedReply, SwipeToReply, shortNpub} from '../../channels/components/primitives';
 import type {GradientSpec} from '../../media/gradient';
 
 export interface ConversationViewProps {
@@ -20,100 +27,24 @@ export interface ConversationViewProps {
   peerDisplayName?: string;
   /** Resolved identity gradient for the peer (else derived from their npub). */
   peerGradient?: GradientSpec;
-  onSend: (text: string) => void;
+  /** Send a message; `replyTo` is the gift-wrap id of the message being replied to (swipe-to-reply). */
+  onSend: (text: string, replyTo?: string) => void;
   onBack?: () => void;
-  onGetEvent?: (id: string) => NostrEventSummary | null;
-}
-
-function shortNpub(npub: string): string {
-  return npub.length > 20 ? `${npub.slice(0, 16)}…` : npub;
-}
-
-const CONTENT_RE = /nostr:(?:nevent1|note1)[a-z0-9]+|https?:\/\/[^\s]+/g;
-
-function extractDomain(url: string): string {
-  try { return new URL(url).hostname.replace(/^www\./, ''); }
-  catch { return url.slice(0, 30); }
-}
-
-type DmPart =
-  | {type: 'text'; value: string}
-  | {type: 'link'; url: string}
-  | {type: 'nostr'; uri: string};
-
-function splitText(text: string): DmPart[] {
-  const parts: DmPart[] = [];
-  let last = 0;
-  for (const match of text.matchAll(CONTENT_RE)) {
-    if (match.index! > last) parts.push({type: 'text', value: text.slice(last, match.index)});
-    const m = match[0];
-    if (m.startsWith('nostr:')) {
-      parts.push({type: 'nostr', uri: m});
-    } else {
-      parts.push({type: 'link', url: m});
-    }
-    last = match.index! + m.length;
-  }
-  if (last < text.length) parts.push({type: 'text', value: text.slice(last)});
-  return parts;
-}
-
-const DmBubble = React.memo(function DmBubble({
-  item,
-  isMine,
-  onGetEvent,
-}: {
-  item: DirectMessage;
-  isMine: boolean;
-  onGetEvent?: (id: string) => NostrEventSummary | null;
-}): React.JSX.Element {
-  const statusIcon =
-    item.status === 'sending' ? ' ·' :
-    item.status === 'failed' ? ' ✕' :
-    item.status === 'sent' ? ' ✓' : '';
-  return (
-    <View style={[s.bubble, isMine ? s.mine : s.theirs]}>
-      <DmMessageBody text={item.text} isMine={isMine} onGetEvent={onGetEvent} />
-      {isMine && statusIcon ? (
-        <Text style={[s.status, item.status === 'failed' && s.statusFailed]}>
-          {statusIcon}
-        </Text>
-      ) : null}
-    </View>
-  );
-});
-
-function DmMessageBody({
-  text,
-  isMine,
-  onGetEvent,
-}: {
-  text: string;
-  isMine: boolean;
-  onGetEvent?: (id: string) => NostrEventSummary | null;
-}): React.JSX.Element {
-  const parts = splitText(text);
-  const plainText = parts.filter(p => p.type === 'text').map(p => (p.type === 'text' ? p.value : '')).join('');
-  const httpLinks = parts.filter(p => p.type === 'link');
-  const nostrLinks = parts.filter(p => p.type === 'nostr');
-
-  return (
-    <View>
-      {plainText.length > 0 && (
-        <Text style={[s.text, isMine ? s.textMine : s.textTheirs]}>{plainText}</Text>
-      )}
-      {httpLinks.map((p, i) => (p.type === 'link' ? <LinkChip key={i} url={p.url} /> : null))}
-      {nostrLinks.map((p, i) =>
-        p.type === 'nostr' ? (
-          <NostrLinkPreview
-            key={i}
-            uri={p.uri}
-            onLookup={id => onGetEvent ? onGetEvent(id) : null}
-          />
-        ) : null
-      )}
-    </View>
-  );
+  /**
+   * Looks up a referenced Nostr event for inline previews. Retained for backward compatibility;
+   * the shared ChatBubble renders message bodies, so this is currently a no-op pass-through.
+   */
+  onGetEvent?: (id: string) => unknown;
+  /** Whether this peer is blocked. When true the composer is replaced by the blocked footer. */
+  blocked?: boolean;
+  /** Block this peer. Optional — when omitted the Block action is hidden from the detail sheet. */
+  onBlock?: () => void;
+  /** Unblock this peer. Optional — when omitted the Unblock controls are hidden. */
+  onUnblock?: () => void;
+  /** Saved-embed handler for the composer 🔖 button. Optional — defaults to a visible no-op. */
+  onOpenSaved?: () => void;
+  /** Npub override for the peer (else `conversation.peerNpub`). */
+  peerNpub?: string;
 }
 
 export function ConversationView({
@@ -124,9 +55,29 @@ export function ConversationView({
   onSend,
   onBack,
   onGetEvent,
+  blocked = false,
+  onBlock,
+  onUnblock,
+  peerNpub,
 }: ConversationViewProps): React.JSX.Element {
   const [draft, setDraft] = useState('');
   const [muted, setMuted] = useState(false);
+  const [detailOpen, setDetailOpen] = useState(false);
+  /** When set, the composer is replying to this message (swipe-to-reply). */
+  const [replyingTo, setReplyingTo] = useState<{id: string; name: string; text: string} | null>(null);
+  /** DMs are bottom-anchored (newest at the bottom), like a messenger. */
+  const scrollRef = useRef<ScrollView>(null);
+  const [savedOpen, setSavedOpen] = useState(false);
+  const [savedVer, setSavedVer] = useState(0);
+  useEffect(() => { void ensureSavedEmbedsLoaded().then(() => setSavedVer(v => v + 1)); }, []);
+  const saved: SavedEmbed[] = useMemo(() => listSavedEmbeds().slice(), [savedVer, savedOpen]);
+  const embedSaved = (item: SavedEmbed): void => {
+    let uri: string;
+    try { uri = `nostr:${nip19.neventEncode({id: item.id, author: item.pubkey})}`; }
+    catch { uri = `nostr:${item.id}`; }
+    setDraft(prev => (prev.trim() ? `${prev.trimEnd()}\n${uri}` : uri));
+    setSavedOpen(false);
+  };
   const muteId = dmMuteId(conversation.peer);
 
   useEffect(() => {
@@ -134,117 +85,329 @@ export function ConversationView({
   }, [muteId]);
 
   const handleMuteToggle = (): void => {
-    void toggleMute(muteId).then(newMuted => {
-      setMuted(newMuted);
-      Alert.alert(newMuted ? 'Notifications muted' : 'Notifications unmuted');
-    });
+    void toggleMute(muteId).then(setMuted);
   };
+
   const send = (): void => {
     if (draft.trim()) {
-      onSend(draft);
+      onSend(draft, replyingTo?.id);
+      setReplyingTo(null);
       setDraft('');
     }
   };
 
+  const npub = peerNpub ?? conversation.peerNpub;
+  const name = peerDisplayName ?? shortNpub(npub);
+  const isEmpty = conversation.messages.length === 0;
+  // Messages by id so a reply can resolve its quoted parent's text.
+  const byId = useMemo(() => {
+    const m = new Map<string, DirectMessage>();
+    for (const msg of conversation.messages) m.set(msg.id, msg);
+    return m;
+  }, [conversation.messages]);
+  const quoteName = (msg: DirectMessage): string => (msg.sender === selfPubkey ? 'You' : name);
+  const beginReply = (msg: DirectMessage): void => {
+    setReplyingTo({
+      id: msg.id,
+      name: quoteName(msg),
+      text: decodeNameHeader(msg.text).text.replace(/\s+/g, ' ').trim(),
+    });
+  };
+
+  const openDetail = (): void => setDetailOpen(true);
+  const closeDetail = (): void => setDetailOpen(false);
+
+  const handleBlock = (): void => {
+    closeDetail();
+    onBlock?.();
+  };
+  const handleUnblock = (): void => {
+    closeDetail();
+    onUnblock?.();
+  };
+
   return (
     <View style={s.root}>
-      {/* Header with back button */}
+      {/* Header — back chevron + tappable identity block + ⋯, both open the detail sheet */}
       <View style={s.header}>
         {onBack && (
-          <Pressable onPress={onBack} hitSlop={8} style={s.backBtn}>
-            <Text style={s.backText}>←</Text>
+          <Pressable onPress={onBack} hitSlop={8} style={s.backBtn} accessibilityLabel="back">
+            <Text style={s.backChevron}>‹</Text>
           </Pressable>
         )}
-        <GradientAvatar gradient={peerGradient} seed={conversation.peerNpub} size={36} style={s.headerAvatar} />
-        <View style={s.peerText}>
-          {peerDisplayName ? (
-            <>
-              <Text style={s.peerName} numberOfLines={1}>{peerDisplayName}</Text>
-              <Text style={s.peerNpub} numberOfLines={1}>{shortNpub(conversation.peerNpub)}</Text>
-            </>
-          ) : (
-            <Text style={s.peerName} numberOfLines={1}>{shortNpub(conversation.peerNpub)}</Text>
-          )}
-        </View>
-        <Pressable onPress={handleMuteToggle} hitSlop={8}>
-          <Text style={s.muteBtn}>{muted ? '🔕' : '🔔'}</Text>
+        <Pressable style={s.identity} onPress={openDetail} accessibilityLabel="open-dm-detail">
+          <GradientAvatar gradient={peerGradient} seed={npub} size={32} shape="circle" />
+          <View style={s.peerText}>
+            <Text style={s.peerName} numberOfLines={1}>{name}</Text>
+            <Text style={s.peerNpub} numberOfLines={1}>{shortNpub(npub)}</Text>
+          </View>
+        </Pressable>
+        <Pressable onPress={openDetail} hitSlop={8} style={s.moreBtn} accessibilityLabel="dm-menu">
+          <Text style={s.moreDots}>⋯</Text>
         </Pressable>
       </View>
 
-      <FlatList
-        data={conversation.messages}
-        keyExtractor={m => m.id}
+      {/* Transcript — bottom-anchored (scrolls to the newest message on load + growth). */}
+      <ScrollView
+        ref={scrollRef}
         contentContainerStyle={s.list}
-        renderItem={({item}) => (
-          <DmBubble item={item} isMine={item.sender === selfPubkey} onGetEvent={onGetEvent} />
+        onContentSizeChange={() => scrollRef.current?.scrollToEnd({animated: false})}>
+        {isEmpty ? (
+          <Text style={s.emptyState}>
+            🔒 This is the start of your encrypted conversation with {name}.
+          </Text>
+        ) : (
+          conversation.messages.map(m => {
+            const mine = m.sender === selfPubkey;
+            let quote: React.ReactNode;
+            if (m.replyTo) {
+              const parent = byId.get(m.replyTo);
+              quote = (
+                <QuotedReply
+                  tone={mine ? 'onAccent' : 'default'}
+                  name={parent ? quoteName(parent) : 'Message'}
+                  text={parent ? decodeNameHeader(parent.text).text.replace(/\s+/g, ' ').trim() : ''}
+                />
+              );
+            }
+            return (
+              <DmBubble
+                key={m.id}
+                item={m}
+                mine={mine}
+                quote={quote}
+                onReply={blocked ? undefined : () => beginReply(m)}
+              />
+            );
+          })
         )}
-      />
+      </ScrollView>
 
-      {/* Composer */}
-      <View style={s.composer}>
-        <TextInput
-          style={s.input}
-          value={draft}
-          onChangeText={setDraft}
-          placeholder="Message…"
-          placeholderTextColor={colors.textMuted}
-          multiline
-          blurOnSubmit={false}
-        />
-        <Pressable style={s.sendBtn} onPress={send} accessibilityLabel="send-dm">
-          <Text style={s.sendBtnText}>↑</Text>
-        </Pressable>
-      </View>
+      {/* Composer (hidden when blocked) */}
+      {blocked ? (
+        <View style={s.blockedFooter}>
+          <Text style={s.blockedText}>🚫 You blocked this user. </Text>
+          <Pressable onPress={handleUnblock} hitSlop={6}>
+            <Text style={s.blockedUnblock}>Unblock</Text>
+          </Pressable>
+        </View>
+      ) : (
+        <View>
+        {replyingTo && (
+          <View style={s.replyBar}>
+            <QuotedReply name={replyingTo.name} text={replyingTo.text} onClose={() => setReplyingTo(null)} />
+          </View>
+        )}
+        <View style={s.composer}>
+          <Pressable
+            style={s.savedBtn}
+            onPress={() => setSavedOpen(true)}
+            accessibilityLabel="embed-saved">
+            <Text style={s.savedBtnText}>🔖</Text>
+          </Pressable>
+          <TextInput
+            style={s.input}
+            value={draft}
+            onChangeText={setDraft}
+            placeholder="Message…"
+            placeholderTextColor={colors.textMuted}
+            multiline
+            blurOnSubmit={false}
+          />
+          <Pressable style={s.sendBtn} onPress={send} accessibilityLabel="send-dm">
+            <Text style={s.sendBtnText}>↑</Text>
+          </Pressable>
+        </View>
+        </View>
+      )}
+
+      {/* SAVED · TAP TO EMBED picker — embeds a saved post/comment into the message. */}
+      <Modal visible={savedOpen} transparent animationType="slide" onRequestClose={() => setSavedOpen(false)}>
+        <Pressable style={s.scrim} onPress={() => setSavedOpen(false)} />
+        <View style={s.savedWrap}>
+          <View style={s.savedCard}>
+            <View style={s.savedHeader}>
+              <Text style={s.savedHeaderLabel}>SAVED · TAP TO EMBED</Text>
+              <Text style={s.savedHeaderCount}>{saved.length} saved</Text>
+            </View>
+            {saved.length === 0 ? (
+              <Text style={s.savedEmpty}>Nothing saved yet. Use a post's ⋯ → “Save to embed later”.</Text>
+            ) : (
+              <ScrollView style={s.savedList}>
+                {saved.map(item => {
+                  const summary = onGetEvent?.(item.id) as {content?: string; name?: string} | null | undefined;
+                  const label = item.kind === 1111 ? 'REFERENCED COMMENT' : 'REFERENCED POST';
+                  const snippet = decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
+                  return (
+                    <Pressable key={item.id} style={s.savedRow} onPress={() => embedSaved(item)}>
+                      <Text style={s.savedRowLabel}>{label}</Text>
+                      <Text style={s.savedRowTitle} numberOfLines={1}>{summary?.name?.trim() || 'Saved post'}</Text>
+                      {snippet ? <Text style={s.savedRowSnippet} numberOfLines={2}>{snippet}</Text> : null}
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            )}
+          </View>
+          <Pressable style={s.savedDone} onPress={() => setSavedOpen(false)}>
+            <Text style={s.savedDoneText}>Done</Text>
+          </Pressable>
+        </View>
+      </Modal>
+
+      {/* Overlay B — DM detail sheet */}
+      <Modal visible={detailOpen} transparent animationType="slide" onRequestClose={closeDetail}>
+        <Pressable style={s.scrim} onPress={closeDetail} accessibilityLabel="close-dm-detail" />
+        <View style={s.sheet}>
+          <View style={s.grabberRow}>
+            <View style={s.grabber} />
+          </View>
+
+          <View style={s.sheetHead}>
+            <GradientAvatar gradient={peerGradient} seed={npub} size={72} shape="circle" style={s.sheetAvatar} />
+            <Text style={s.sheetName}>{name}</Text>
+            <Text style={s.sheetNpub}>{shortNpub(npub)}</Text>
+            <Text style={s.sheetEncrypted}>🔒 Messages are end-to-end encrypted.</Text>
+          </View>
+
+          <View style={s.sheetActions}>
+            <View style={s.muteRow}>
+              <Text style={s.muteLabel}>🔕 Mute notifications</Text>
+              <Switch
+                value={muted}
+                onValueChange={handleMuteToggle}
+                trackColor={{false: colors.borderLight, true: colors.accent}}
+                thumbColor={colors.onAccent}
+              />
+            </View>
+
+            {blocked && onUnblock ? (
+              <Pressable style={s.dangerRow} onPress={handleUnblock}>
+                <Text style={s.unblockLabel}>Unblock user</Text>
+              </Pressable>
+            ) : !blocked && onBlock ? (
+              <Pressable style={s.dangerRow} onPress={handleBlock}>
+                <Text style={s.blockLabel}>🚫 Block user</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
 
+/**
+ * DmBubble — wraps the shared ChatBubble and appends the delivery-status glyph on your own
+ * messages (· sending, ✓ sent, ✕ failed). DMs are 1:1, so no senderName/avatar/⋯ is passed.
+ */
+const DmBubble = React.memo(function DmBubble({
+  item,
+  mine,
+  quote,
+  onReply,
+}: {
+  item: DirectMessage;
+  mine: boolean;
+  quote?: React.ReactNode;
+  onReply?: () => void;
+}): React.JSX.Element {
+  const statusIcon =
+    item.status === 'sending' ? '·' :
+    item.status === 'failed' ? '✕' :
+    item.status === 'sent' ? '✓' : '';
+  return (
+    <SwipeToReply onReply={onReply ?? (() => {})} enabled={!!onReply}>
+      <View>
+        <ChatBubble mine={mine} content={decodeNameHeader(item.text).text} quote={quote} />
+        {mine && statusIcon ? (
+          <Text style={[s.status, item.status === 'failed' && s.statusFailed]}>{statusIcon}</Text>
+        ) : null}
+      </View>
+    </SwipeToReply>
+  );
+});
+
 const s = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
+
+  // Header (padding 9/10, bottom hairline)
   header: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: space.md,
-    paddingVertical: space.sm,
+    gap: space.sm,
+    paddingVertical: 9,
+    paddingHorizontal: 10,
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
   },
-  backBtn: {marginRight: space.md},
-  backText: {fontSize: 20, color: colors.accent},
-  headerAvatar: {marginRight: space.sm},
+  backBtn: {paddingHorizontal: 4},
+  backChevron: {fontSize: 22, lineHeight: 22, color: colors.accent},
+  identity: {flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 10},
   peerText: {flex: 1, minWidth: 0},
-  peerName: {fontSize: typeScale.body, fontWeight: weight.bold, color: colors.textPrimary},
-  peerNpub: {fontSize: typeScale.micro, color: colors.textMuted, fontFamily: 'monospace', marginTop: 1},
-  muteBtn: {fontSize: 18},
-  list: {padding: space.md, gap: space.xs},
-  bubble: {
-    maxWidth: '80%',
-    paddingHorizontal: space.md,
-    paddingVertical: space.sm,
-    borderRadius: radius.lg,
-    marginVertical: 3,
+  peerName: {fontSize: 15.5, fontWeight: weight.bold, color: colors.textPrimary, lineHeight: 19},
+  peerNpub: {fontSize: 11, color: colors.link, fontFamily: 'monospace', lineHeight: 14},
+  moreBtn: {paddingHorizontal: 6, paddingVertical: 2},
+  moreDots: {fontSize: 20, lineHeight: 20, color: colors.textSecondary},
+
+  // Transcript
+  list: {paddingVertical: 14, paddingHorizontal: 12, flexGrow: 1},
+  emptyState: {
+    textAlign: 'center',
+    color: colors.textMuted,
+    fontSize: typeScale.caption,
+    lineHeight: 20,
+    paddingVertical: space.xl,
+    paddingHorizontal: space.lg,
   },
-  mine: {alignSelf: 'flex-end', backgroundColor: colors.accent},
-  theirs: {alignSelf: 'flex-start', backgroundColor: colors.surface},
-  text: {fontSize: typeScale.body, lineHeight: 20},
-  textMine: {color: colors.onAccent},
-  textTheirs: {color: colors.textPrimary},
+  status: {alignSelf: 'flex-end', fontSize: 10, color: colors.textMuted, marginTop: 1, marginRight: 2},
+  statusFailed: {color: colors.danger},
+
+  // Composer
+  replyBar: {paddingHorizontal: 12, paddingTop: 8, borderTopWidth: 1, borderTopColor: colors.border},
   composer: {
     flexDirection: 'row',
     alignItems: 'center',
-    padding: space.sm,
     gap: space.sm,
+    padding: space.sm,
     borderTopWidth: 1,
     borderTopColor: colors.border,
   },
+  savedBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  savedBtnText: {fontSize: 16},
+  // ── saved-embed picker (two cards over a scrim, 16px radius) ──
+  savedWrap: {position: 'absolute', left: 10, right: 10, bottom: 14},
+  savedCard: {maxHeight: '70%', backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, overflow: 'hidden', marginBottom: 8},
+  savedHeader: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: colors.border},
+  savedHeaderLabel: {fontSize: 11, fontWeight: weight.bold, color: colors.textMuted, letterSpacing: 0.6},
+  savedHeaderCount: {fontSize: 11, fontWeight: weight.bold, color: colors.textMuted},
+  savedEmpty: {color: colors.textMuted, fontSize: 14, padding: 18, textAlign: 'center'},
+  savedList: {maxHeight: 320},
+  savedRow: {paddingHorizontal: 16, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: colors.border},
+  savedRowLabel: {fontSize: 10, fontWeight: weight.bold, color: colors.accent, letterSpacing: 0.4, marginBottom: 3},
+  savedRowTitle: {fontSize: 15, color: colors.textPrimary, fontWeight: weight.semibold},
+  savedRowSnippet: {fontSize: 13, color: colors.textSecondary, marginTop: 2},
+  savedDone: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, paddingVertical: 15, alignItems: 'center'},
+  savedDoneText: {fontSize: 16, color: colors.accent, fontWeight: weight.semibold},
   input: {
     flex: 1,
     backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
     borderRadius: radius.pill,
-    paddingHorizontal: space.md,
-    paddingVertical: space.sm,
+    paddingVertical: 9,
+    paddingHorizontal: 14,
     color: colors.textPrimary,
-    fontSize: typeScale.body,
+    fontSize: 15,
   },
   sendBtn: {
     width: 36,
@@ -255,27 +418,69 @@ const s = StyleSheet.create({
     justifyContent: 'center',
   },
   sendBtnText: {color: colors.onAccent, fontSize: 18, fontWeight: weight.bold},
-  status: {fontSize: 10, opacity: 0.7, color: colors.onAccent},
-  statusFailed: {color: colors.danger},
-  linkRow: {flexDirection: 'row', flexWrap: 'wrap', gap: space.xs, marginTop: space.xs},
-  linkBubble: {
+
+  // Blocked footer
+  blockedFooter: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: colors.surfaceHover,
-    borderRadius: radius.md,
-    paddingHorizontal: space.sm,
-    paddingVertical: 4,
+    justifyContent: 'center',
+    paddingVertical: 14,
+    paddingHorizontal: space.lg,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
   },
-  linkBubbleText: {color: colors.link, fontSize: typeScale.caption, fontWeight: weight.semibold},
-  dialogOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'center', alignItems: 'center'},
-  linkDialog: {backgroundColor: colors.surface, borderRadius: radius.lg, padding: space.lg, width: '85%', gap: space.md},
-  linkDialogLabel: {fontSize: typeScale.caption, color: colors.textMuted, fontWeight: weight.semibold, letterSpacing: 0.5},
-  linkDialogUrl: {fontSize: typeScale.label, color: colors.textPrimary, lineHeight: 20},
-  linkDialogActions: {flexDirection: 'row', gap: space.sm, justifyContent: 'flex-end'},
-  linkDialogCopy: {backgroundColor: colors.surfaceAlt, borderRadius: radius.sm, paddingHorizontal: space.lg, paddingVertical: space.sm},
-  linkDialogCopyText: {color: colors.textPrimary, fontSize: typeScale.label, fontWeight: weight.semibold},
-  linkDialogClose: {backgroundColor: colors.surfaceAlt, borderRadius: radius.sm, paddingHorizontal: space.lg, paddingVertical: space.sm},
-  linkDialogCloseText: {color: colors.textSecondary, fontSize: typeScale.label},
-  linkDialogOpen: {backgroundColor: colors.accent, borderRadius: radius.sm, paddingHorizontal: space.lg, paddingVertical: space.sm},
-  linkDialogOpenText: {color: colors.onAccent, fontSize: typeScale.label, fontWeight: weight.bold},
+  blockedText: {color: colors.textMuted, fontSize: typeScale.caption},
+  blockedUnblock: {color: colors.accent, fontSize: typeScale.caption, fontWeight: weight.semibold},
+
+  // DM detail sheet
+  scrim: {flex: 1, backgroundColor: 'rgba(0,0,0,0.6)'},
+  sheet: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: colors.surface,
+    borderTopLeftRadius: 18,
+    borderTopRightRadius: 18,
+    borderTopWidth: 1,
+    borderTopColor: colors.borderLight,
+    paddingTop: space.sm,
+    paddingBottom: 18,
+    // The one allowed shadow — slide-up sheets only.
+    shadowColor: '#000',
+    shadowOpacity: 0.4,
+    shadowRadius: 16,
+    shadowOffset: {width: 0, height: -4},
+    elevation: 12,
+  },
+  grabberRow: {alignItems: 'center', paddingTop: 6, paddingBottom: space.md},
+  grabber: {width: 38, height: 5, borderRadius: 3, backgroundColor: colors.borderLight},
+  sheetHead: {alignItems: 'center', paddingHorizontal: space.lg, paddingBottom: 14},
+  sheetAvatar: {marginBottom: space.md},
+  sheetName: {fontSize: 21, fontWeight: weight.bold, color: colors.textPrimary, textAlign: 'center', lineHeight: 26},
+  sheetNpub: {fontSize: typeScale.caption, color: colors.link, fontFamily: 'monospace', marginTop: 5, textAlign: 'center'},
+  sheetEncrypted: {fontSize: typeScale.caption, color: colors.textMuted, marginTop: space.md, textAlign: 'center'},
+  sheetActions: {marginHorizontal: space.lg, gap: space.sm},
+  muteRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 12,
+    paddingVertical: space.md,
+    paddingHorizontal: 14,
+  },
+  muteLabel: {fontSize: 14, color: colors.textPrimary},
+  dangerRow: {
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 12,
+    paddingVertical: space.md,
+    paddingHorizontal: 14,
+  },
+  blockLabel: {fontSize: 14, fontWeight: weight.semibold, color: colors.danger},
+  unblockLabel: {fontSize: 14, fontWeight: weight.semibold, color: colors.accent},
 });

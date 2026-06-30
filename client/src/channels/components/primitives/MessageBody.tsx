@@ -1,0 +1,66 @@
+/**
+ * MessageBody — the rendered content of a message: Markdown text (bold/italic/links via RichText),
+ * http link chips, and REFERENCED cards for any nostr: ref. The relay-blind identity header is
+ * stripped so it never shows as text. Shared by every card layout (channel + group authored).
+ */
+import React from 'react';
+import {StyleSheet, View} from 'react-native';
+import type {NostrEventSummary} from '../../../ui/NostrLinkPreview';
+import {RichText} from '../../../feed/components/RichText';
+import {LinkChip} from '../../../ui/LinkChip';
+import {decodeNameHeader} from '../../../profile/displayName';
+import {colors, ctType} from '../../tokens';
+import {ReferencedCard} from './ReferencedCard';
+
+const CONTENT_RE = /nostr:(?:nevent1|note1|naddr1|nprofile1|npub1)[a-z0-9]+|https?:\/\/[^\s]+/g;
+
+type ContentPart =
+  | {type: 'text'; value: string}
+  | {type: 'link'; url: string}
+  | {type: 'nostr'; uri: string};
+
+function splitContent(text: string): ContentPart[] {
+  const parts: ContentPart[] = [];
+  let last = 0;
+  for (const match of text.matchAll(CONTENT_RE)) {
+    if (match.index! > last) parts.push({type: 'text', value: text.slice(last, match.index)});
+    const m = match[0];
+    if (m.startsWith('nostr:')) parts.push({type: 'nostr', uri: m});
+    else parts.push({type: 'link', url: m});
+    last = match.index! + m.length;
+  }
+  if (last < text.length) parts.push({type: 'text', value: text.slice(last)});
+  return parts;
+}
+
+export function MessageBody({
+  content,
+  onLookupEvent,
+  onOpenRef,
+}: {
+  content: string;
+  onLookupEvent?: (id: string) => NostrEventSummary | null;
+  /** Tap a REFERENCED card → open that event. */
+  onOpenRef?: (id: string) => void;
+}): React.JSX.Element {
+  const parts = splitContent(decodeNameHeader(content).text);
+  const textOnly = parts.filter(p => p.type === 'text').map(p => (p.type === 'text' ? p.value : '')).join('');
+  const httpLinks = parts.filter(p => p.type === 'link');
+  const nostrLinks = parts.filter(p => p.type === 'nostr');
+
+  return (
+    <View>
+      {textOnly.trim().length > 0 && <RichText content={textOnly} style={s.text} />}
+      {httpLinks.map((p, i) => (p.type === 'link' ? <LinkChip key={i} url={p.url} /> : null))}
+      {nostrLinks.map((p, i) =>
+        p.type === 'nostr' ? (
+          <ReferencedCard key={i} uri={p.uri} onLookup={onLookupEvent} onOpenRef={onOpenRef} />
+        ) : null,
+      )}
+    </View>
+  );
+}
+
+const s = StyleSheet.create({
+  text: {color: colors.textPrimary, fontSize: ctType.body.fontSize, lineHeight: ctType.body.lineHeight},
+});

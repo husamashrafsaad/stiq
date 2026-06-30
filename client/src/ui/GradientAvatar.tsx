@@ -86,7 +86,7 @@ export const GradientAvatar = React.memo(function GradientAvatar({
   const stops = useMemo(() => {
     const list = (spec.stops.length ? spec.stops : ['#3a4150', '#222834']).map(normalizeHex);
     return list.map((color, i) => (
-      <Stop key={i} offset={offsetFor(i, list.length)} stopColor={color} />
+      <Stop key={color} offset={offsetFor(i, list.length)} stopColor={color} />
     ));
   }, [spec.stops]);
 

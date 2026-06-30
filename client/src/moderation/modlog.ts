@@ -18,6 +18,7 @@ import {isStiqComment} from '../feed/comments';
 import {autoHiddenPosts, autoHideReason, type AutoModConfig} from './autoModeration';
 import {messageChannelId, getChannel} from '../channels/channels';
 import {eventGroupId, groupState, GroupKind} from '../channels/groups';
+import {safeNpubEncode} from '../util/npub';
 
 export type ModAction = 'hide' | 'restore' | 'lock' | 'unlock' | 'retag' | 'pin' | 'unpin' | 'ban' | 'unban';
 export type ModTargetType = 'post' | 'comment' | 'user';
@@ -233,21 +234,13 @@ function matchesSearch(entry: ModLogEntry, q: string): boolean {
     entry.moderatorNpub,
     entry.reason ?? '',
     entry.reportType ?? '',
-    entry.targetAuthorPubkey ? safeNpub(entry.targetAuthorPubkey) : '',
+    entry.targetAuthorPubkey ? safeNpubEncode(entry.targetAuthorPubkey) : '',
     entry.where ?? '',
     entry.newLabel ?? '',
   ]
     .join(' ')
     .toLowerCase();
   return hay.includes(q);
-}
-
-function safeNpub(hex: string): string {
-  try {
-    return nip19.npubEncode(hex);
-  } catch {
-    return hex;
-  }
 }
 
 /** Apply search + filters to a built log. Pure; does not re-query. */
