@@ -6,6 +6,8 @@
 import {nip19} from 'nostr-tools';
 import {isBlocked} from './blocklist';
 import type {DirectMessage} from './dm';
+import {decodeNameHeader} from '../profile/displayName';
+import {inlineVoiceSummary} from '../feed/voice';
 
 export interface Conversation {
   peer: string; // hex pubkey
@@ -39,7 +41,7 @@ export function buildConversations(messages: DirectMessage[]): Conversation[] {
       peerNpub: nip19.npubEncode(peer),
       messages: msgs,
       lastAt: last.createdAt,
-      preview: last.text,
+      preview: inlineVoiceSummary(decodeNameHeader(last.text).text),
     });
   }
   conversations.sort((a, b) => b.lastAt - a.lastAt);

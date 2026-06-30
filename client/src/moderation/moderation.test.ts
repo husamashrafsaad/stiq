@@ -1,7 +1,14 @@
 import {generateSecretKey, getPublicKey, verifyEvent} from 'nostr-tools/pure';
 import {nip19} from 'nostr-tools';
 import {isModerator, moderatorPubkeySet} from './moderators';
-import {buildRemoveReport, removePost, reportedPostId} from './report';
+import {
+  buildRemoveReport,
+  contentSnapshotOf,
+  removePost,
+  reportedPostId,
+  CONTENT_SNAPSHOT_MAX,
+} from './report';
+import type {Event} from 'nostr-tools/pure';
 import {KeyStore, InMemorySecureStorage} from '../keys/keystore';
 
 describe('moderators', () => {
@@ -33,6 +40,22 @@ describe('removal report (NIP-56 / kind 1984)', () => {
   it('includes the author pubkey when given', () => {
     const report = buildRemoveReport('post123', {authorPubkey: 'authorhex'});
     expect(report.tags).toContainEqual(['p', 'authorhex']);
+  });
+
+  it('embeds and reads back a bounded content snapshot', () => {
+    const report = buildRemoveReport('post123', {contentSnapshot: '  the removed body  '});
+    expect(report.tags).toContainEqual(['content-snapshot', 'the removed body']);
+    expect(contentSnapshotOf(report as Event)).toBe('the removed body');
+  });
+
+  it('caps the snapshot length and omits the tag when empty', () => {
+    const long = 'x'.repeat(CONTENT_SNAPSHOT_MAX + 50);
+    const report = buildRemoveReport('post123', {contentSnapshot: long});
+    expect(contentSnapshotOf(report as Event)).toHaveLength(CONTENT_SNAPSHOT_MAX);
+
+    const none = buildRemoveReport('post123', {contentSnapshot: '   '});
+    expect(none.tags.some(t => t[0] === 'content-snapshot')).toBe(false);
+    expect(contentSnapshotOf(none as Event)).toBeUndefined();
   });
 
   it('signs a valid moderation event via the keystore', async () => {

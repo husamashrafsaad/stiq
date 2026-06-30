@@ -15,6 +15,10 @@ import {AutoLock, type LockState} from '../lock/autolock';
 import {PinVault, type HashFn} from '../lock/pin';
 import {LockController, type UnlockOutcome} from '../lock/controller';
 import {performDuressWipe} from '../lock/duress';
+import {CredentialVault} from '../vault/credentialVault';
+import {VaultSession} from '../vault/vaultSession';
+import {setVaultServices} from '../vault/vaultService';
+import {biometricAuth} from '../vault/biometric';
 import {Identity} from '../keys/identity';
 import {KeyStore, type SecureStorage} from '../keys/keystore';
 import {KeyRing, newSlotId, type KeySlot} from '../keys/keyRing';
@@ -25,14 +29,12 @@ import type {EventStore} from '../nostr/store';
 type StoreWithVersion = {versionOf(kinds: readonly number[]): number};
 import {buildFeed, type Feed, type FeedItem} from '../feed/feed';
 import {publishPost, publishArticle} from '../feed/compose';
-import {getMediaService} from '../media/mediaService';
 import {MediaSettingsStore} from '../media/mediaSettings';
 import {TorSettingsStore, type TorConnectionPrefs} from '../tor/torSettings';
 import type {ImageMeta} from '../nostr/imeta';
 import type {PostLabel} from '../feed/labels';
 import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
 import {buildChannelComment, buildPostComment, commentRootId, isStiqComment} from '../feed/comments';
-import {buildPoll, buildPollVote} from '../feed/polls';
 import {buildSubscriptionList, subscribedChannelIds} from '../channels/subscriptions';
 import {buildBookmarkList, bookmarkedPostIds} from '../feed/bookmarks';
 import {DraftStore} from '../feed/drafts';
@@ -87,11 +89,13 @@ import {
   groupChatMessages as groupChatMessagesOf,
   groupRepliesByParent,
   messageEpoch,
+  eventGroupId,
   newGroupId,
   type GroupMeta,
   type GroupSummary,
   type GroupState,
 } from '../channels/groups';
+import {withPromotedTag} from '../channels/promote';
 import {loadJoinedGroups, saveJoinedGroups} from '../channels/groupMembership';
 import {
   loadEncryptedSpaces,
@@ -174,7 +178,6 @@ import {
   buildBan,
   buildUnban,
   stiqActionOf,
-  type ReportType,
 } from '../moderation/report';
 import {bannedAuthors, bannedMembers, type BannedMember} from '../moderation/bans';
 import {pendingReports, type PendingReport} from '../moderation/queue';
@@ -192,15 +195,7 @@ const EMPTY_FEED: Feed = {items: [], log: []};
 
 /** Event kinds the firehose echoes back to the sender (so we can confirm 5/5 on receipt). */
 const ECHOES_BACK = new Set<number>([Kind.Post, Kind.Reaction, Kind.Comment, Kind.Report]);
-/**
- * Only a failed publish of content the user actively WROTE warrants the global error line — the
- * relay's reason (e.g. a rate limit) helps them act. Background publishes (reactions, NIP-51 list
- * syncs, channel-interaction toggles, group management, organizer/config kind-30078) fail quietly:
- * their status is shown per-item where it matters, so a stray relay policy NOTICE like
- * "stiq config is reserved to the organizer key" never lands a scary red banner across the feed
- * (the design has no such banner).
- */
-const ERROR_SURFACING_KINDS = new Set<number>([Kind.Post, Kind.Article, Kind.Comment, Kind.Poll, 1222, 1244]);
+
 /** How long the completed (5/5) ring lingers before the entry is dropped. */
 const CONFIRM_LINGER_MS = 1500;
 
@@ -267,8 +262,6 @@ export interface AppSnapshot {
   ranking: RankingConfig;
   /** Whether the organizer permits NIP-A0 voice messages (gates the voice UI). */
   allowVoice: boolean;
-  /** Last relay rejection message (e.g. "rate-limited: 5 posts today"). Clears on next success. */
-  lastPublishError?: string;
   /** NIP-51 kind-10003 bookmarked post ids for the current user. */
   bookmarkedPostIds: readonly string[];
   /** Post ids a moderator has locked (comment composer is closed on these). */
@@ -280,6 +273,8 @@ export interface AppSnapshot {
 export class AppRuntime {
   private readonly identity: Identity | null;
   private readonly pins: PinVault | null;
+  private readonly vault: CredentialVault | null;
+  private readonly vaultSession: VaultSession | null;
   private readonly autolock: AutoLock;
   private readonly lockController: LockController | null;
   /** Persisted set of joined communities + which one is active (the active relay source). */
@@ -302,7 +297,6 @@ export class AppRuntime {
   private readonly confirmTimers = new Set<ReturnType<typeof setTimeout>>();
   private enrolled = false;
   private pinEnabled = true;
-  private _lastPublishError: string | undefined;
   private tagPolicy: TagPolicy = DEFAULT_TAG_POLICY;
   private labels: LabelConfig = DEFAULT_LABELS;
   private postRules: PostRules = DEFAULT_POST_RULES;
@@ -440,6 +434,27 @@ export class AppRuntime {
       const duressStorage = deps.secureStorage;
       const communities = this.communities;
       const keyRing = this.keyRing;
+
+      // Password vault: biometric-or-PIN unlock, time-boxed session, duress-wiped. Reads come
+      // from the hardware-backed secure store; the session caches decrypted entries in memory only
+      // while unlocked. Registered app-wide so SafeWebView/the Passwords screen can reach it.
+      this.vault = new CredentialVault(deps.secureStorage);
+      this.vaultSession = new VaultSession({
+        vault: this.vault,
+        pins: this.pins,
+        biometric: biometricAuth,
+        now: () => Date.now(),
+      });
+      setVaultServices({vault: this.vault, session: this.vaultSession});
+      const vault = this.vault;
+      const vaultSession = this.vaultSession;
+      // Lock the vault (drop decrypted logins from memory) whenever the app locks.
+      this.autolock.onChange(state => {
+        if (state === 'locked') {
+          vaultSession.lock();
+        }
+      });
+
       this.lockController = new LockController(this.pins, this.autolock, () =>
         performDuressWipe({
           identity: this.identity!,
@@ -449,9 +464,11 @@ export class AppRuntime {
           // forensically recovered (no-op on builds without the native store).
           cacheFile: {wipe: () => wipeEncryptedCache(duressStorage)},
           session: this.sessions,
-          // Wipe the joined-community list AND every key-ring slot (incl. each slot's secret key),
-          // so duress leaves a true fresh-install state.
+          // Wipe the joined-community list, every key-ring slot (incl. each slot's secret key),
+          // and the password vault, so duress leaves a true fresh-install state.
           extra: async () => {
+            await vault.clear();
+            vaultSession.lock();
             await communities.clear();
             for (const slot of await keyRing.listSlots()) {
               await new KeyStore(duressStorage, slot.id).reset();
@@ -463,9 +480,12 @@ export class AppRuntime {
     } else {
       this.identity = null;
       this.pins = null;
+      this.vault = null;
+      this.vaultSession = null;
       this.communities = null;
       this.keyRing = null;
       this.lockController = null;
+      setVaultServices(null);
     }
   }
 
@@ -663,7 +683,6 @@ export class AppRuntime {
     try {
       const result = await this.deps.publish?.(event);
       if (result?.accepted) {
-        this._lastPublishError = undefined;
         await this.outbox.markAccepted(event.id);
         // Posts/votes/comments echo back to us via the firehose (→ 5/5 on receipt). Channel
         // broadcasts and DM gift wraps do NOT echo to the sender, so complete them on OK.
@@ -671,9 +690,8 @@ export class AppRuntime {
           await this.confirmDelivery(event.id);
         }
       } else {
-        if (result?.message && ERROR_SURFACING_KINDS.has(event.kind)) {
-          this._lastPublishError = result.message;
-        }
+        // A failed publish surfaces per-item via the outbox status (the "failed / Retry / Cancel"
+        // indicator on the post itself) — there is no global error banner.
         await this.outbox.markFailed(event.id);
       }
     } catch {
@@ -727,18 +745,42 @@ export class AppRuntime {
   }
 
   /**
+   * Moderation/config trust root for the ACTIVE community, as an npub.
+   *
+   * Prefers the organizer carried in the join code (`EnrolledCommunity.organizerPubkey`, loaded
+   * into `activeOrganizerPubkey`) so every community the device joins is governed by ITS OWN
+   * organizer — nothing community-specific is baked into the build. Falls back to the optional
+   * build-time `deps.organizerNpub` (a white-label single-community pin; normally undefined).
+   *
+   * Returned as an npub because organizerConfig.ts decodes npub→hex internally. This is the
+   * single source of truth used by every organizer-config read below; it MUST match the key the
+   * live-config path (handleIncomingEvent) accepts events from, or the dashboard's moderator
+   * roster / limits / branding silently never apply.
+   */
+  private organizerNpub(): string | undefined {
+    if (this.activeOrganizerPubkey) {
+      try {
+        return nip19.npubEncode(this.activeOrganizerPubkey);
+      } catch {
+        // Malformed stored pubkey — fall through to the build-time fallback.
+      }
+    }
+    return this.deps.organizerNpub;
+  }
+
+  /**
    * Current moderator roster: the organizer's dynamically published roster when present
    * (community-code v2), otherwise the build-time fallback. Recomputed on each read so a
    * freshly-received grant/withdraw takes effect without restart.
    */
   private moderatorNpubs(): readonly string[] {
+    const org = this.organizerNpub();
     const base =
-      currentModerators(this.deps.store, this.deps.organizerNpub) ??
+      currentModerators(this.deps.store, org) ??
       this.deps.moderators ??
       MODERATOR_NPUBS;
     // The organizer is the moderation trust root — always an admin (gets mod actions and may
     // author the community guide), even when not explicitly listed in their own roster.
-    const org = this.deps.organizerNpub;
     if (!org) return base;
     return base.includes(org) ? base : [org, ...base];
   }
@@ -751,7 +793,7 @@ export class AppRuntime {
    */
   checkLimit(category: LimitCategory): string | null {
     if (!this.myPubkey) return null;
-    const limits = currentLimits(this.deps.store, this.deps.organizerNpub);
+    const limits = currentLimits(this.deps.store, this.organizerNpub());
     if (!limits) return null;
     if (limits.exemptModerators && isModerator(this.myPubkey, this.moderatorNpubs())) {
       return null;
@@ -762,12 +804,12 @@ export class AppRuntime {
 
   /** Organizer community config (branding, defaults, announcement) for the active community. */
   getCommunityConfig(): CommunityConfig | undefined {
-    return currentCommunityConfig(this.deps.store, this.deps.organizerNpub);
+    return currentCommunityConfig(this.deps.store, this.organizerNpub());
   }
 
   /** Governance knobs (newcomer window + channel-create rule). */
   getGovernance(): Governance | undefined {
-    return currentGovernance(this.deps.store, this.deps.organizerNpub);
+    return currentGovernance(this.deps.store, this.organizerNpub());
   }
 
   /**
@@ -777,7 +819,7 @@ export class AppRuntime {
    */
   checkModLimit(action: string): string | null {
     if (!this.myPubkey) return null;
-    const cap = currentModLimits(this.deps.store, this.deps.organizerNpub)?.[action];
+    const cap = currentModLimits(this.deps.store, this.organizerNpub())?.[action];
     if (!cap || (!cap.daily && !cap.weekly)) return null;
     if (this.activeOrganizerPubkey && this.myPubkey === this.activeOrganizerPubkey) return null;
     const nowSec = Math.floor(Date.now() / 1000);
@@ -822,7 +864,7 @@ export class AppRuntime {
           : false,
       modScopes:
         this.enrolled && this.myPubkey && isModerator(this.myPubkey, moderators)
-          ? scopesFor(this.myPubkey, currentPermissions(this.deps.store, this.deps.organizerNpub))
+          ? scopesFor(this.myPubkey, currentPermissions(this.deps.store, this.organizerNpub()))
           : [],
       sendStatus: this.outbox.statuses(),
       tagPolicy: this.tagPolicy,
@@ -832,8 +874,7 @@ export class AppRuntime {
       ranking: this.ranking,
       allowVoice:
         this.enrolled &&
-        currentLimits(this.deps.store, this.deps.organizerNpub)?.allowVoice === true,
-      lastPublishError: this._lastPublishError,
+        currentLimits(this.deps.store, this.organizerNpub())?.allowVoice === true,
       bookmarkedPostIds: this.enrolled ? bookmarkedPostIds(this.deps.store, this.myPubkey) : [],
       lockedPostIds: overlay ? [...overlay.lockedPostIds] : [],
       pinnedPostIds: overlay ? [...overlay.pinnedPostIds] : [],
@@ -936,7 +977,7 @@ export class AppRuntime {
     note?: string,
   ): Promise<void> {
     if (!this.identity) return;
-    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey, reasonId, note}));
+    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey, reasonId, note, contentSnapshot: this.deps.store.getById(targetId)?.content}));
     await this.publishOptimistic(event);
   }
 
@@ -1184,7 +1225,7 @@ export class AppRuntime {
     note?: string,
   ): Promise<void> {
     if (!this.identity) return;
-    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey, reasonId, note}));
+    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey, reasonId, note, contentSnapshot: this.deps.store.getById(targetId)?.content}));
     await this.publishOptimistic(event);
   }
 
@@ -1426,9 +1467,12 @@ export class AppRuntime {
   }
 
   /** Submit a NIP-56 user report (kind-1984) to the relay for organizer review. */
-  async reportPost(postId: string, authorPubkey: string, reportType: ReportType = 'other', reason?: string): Promise<void> {
+  async reportPost(postId: string, authorPubkey: string, reasonId = 'other', note?: string): Promise<void> {
     if (!this.identity) return;
-    const unsigned = buildRemoveReport(postId, {authorPubkey, reportType, reason});
+    // `reasonId` is an organizer reason-bucket id (RemovalSheet picks from snapshot.reasons), so a
+    // member report aggregates under the same buckets the moderator queue + mod log resolve. The
+    // content snapshot keeps the reported body searchable in the mod log even if it leaves cache.
+    const unsigned = buildRemoveReport(postId, {authorPubkey, reasonId, note, contentSnapshot: this.deps.store.getById(postId)?.content});
     const event = await this.identity.sign(unsigned);
     await this.deliver(event);
   }
@@ -1439,27 +1483,6 @@ export class AppRuntime {
       return;
     }
     const event = await signChannelCreate(this.identity, meta);
-    await this.publishOptimistic(event);
-  }
-
-  /** Publish a NIP-88 poll (kind 1068). */
-  async createPoll(
-    question: string,
-    options: {id: string; label: string}[],
-    type: 'singlechoice' | 'multiplechoice',
-    endsAt?: number,
-  ): Promise<void> {
-    if (!this.identity) return;
-    const unsigned = buildPoll(question, options, type, endsAt);
-    const event = await this.identity.sign(unsigned);
-    await this.publishOptimistic(event);
-  }
-
-  /** Cast or replace a vote on a poll (kind 1018). */
-  async votePoll(pollId: string, optionIds: string[]): Promise<void> {
-    if (!this.identity || optionIds.length === 0) return;
-    const unsigned = buildPollVote(pollId, optionIds);
-    const event = await this.identity.sign(unsigned);
     await this.publishOptimistic(event);
   }
 
@@ -2011,15 +2034,19 @@ export class AppRuntime {
     return this.myPubkey ? isGroupOwnerOf(this.deps.store, groupId, this.myPubkey) : false;
   }
 
-  /** Group chat messages (kind 9) from cache, oldest first; decrypted in place for private spaces. */
+  /** Group chat messages (kind 9), oldest first, minus moderator hides; decrypted for private spaces. */
   getGroupMessages(groupId: string): Event[] {
     const msgs = groupChatMessagesOf(this.deps.store, groupId);
-    // Decrypt-on-read: for a space we treat as encrypted (relay 39000 private OR locally marked),
-    // replace each encrypted message's content with plaintext and HIDE anything undecryptable (incl.
-    // a stripped-tag message). Public/broadcast groups are untouched (plaintext pass-through).
+    // Honour the organizer-rooted moderator roster: a message a community moderator hid (or whose
+    // author they muted) must not render in a group/broadcast view.
+    const hides = moderatorHides(this.deps.store, this.moderatorNpubs());
+    const visible = msgs.filter(m => !isModeratorHidden(m, hides));
+    // Then decrypt-on-read for a space we treat as encrypted (relay 39000 private OR locally marked):
+    // replace each encrypted message's content with plaintext and HIDE anything undecryptable.
+    // Public/broadcast groups are untouched (plaintext pass-through).
     return this.isPrivateSpace(groupId) || isEncryptedSpace(groupId)
-      ? this.decryptSpaceMessages(msgs, groupId)
-      : msgs;
+      ? this.decryptSpaceMessages(visible, groupId)
+      : visible;
   }
 
   /** Open a group's scoped relay subscription (chat + state) while its view is on screen. */
@@ -2178,6 +2205,9 @@ export class AppRuntime {
   /** Switch the active community (persists; caller is responsible for relay reconnect). */
   async switchCommunity(id: string): Promise<void> {
     await this.communities?.setActive(id);
+    // Re-load the new community's organizer + cached policy so moderation, labels, post rules,
+    // reasons and ranking switch with it (the organizer trust root is per-community).
+    await this.loadActiveCommunityPolicy();
     this.emit();
   }
 
@@ -2257,6 +2287,10 @@ export class AppRuntime {
     // Record the community (relay + organizer identity) and make it active, so the app talks
     // to this community's relay rather than the build-time default.
     await this.communities?.upsert(toEnrolledCommunity(session.community));
+    // Adopt this community's organizer as the moderation/config trust root immediately (no restart):
+    // sets activeOrganizerPubkey so the relay subscription plan asks for THIS organizer's config and
+    // every organizer-config read resolves to it.
+    await this.loadActiveCommunityPolicy();
     await this.pins.setPins(standardPin, duressPin);
     // Persist the identity gradient chosen during onboarding (editable later from the profile).
     if (gradient) await this.gradients.setMyGradient(gradient);
@@ -2581,20 +2615,6 @@ export class AppRuntime {
    * (url + sha256 + BlurHash) and remembers it so a subsequent post() referencing the URL
    * attaches the imeta tag automatically. Throws when uploads aren't configured/available.
    */
-  async uploadImage(base64: string): Promise<ImageMeta> {
-    if (!this.identity) {
-      throw new Error('not enrolled');
-    }
-    const service = getMediaService();
-    if (!service || !service.canUpload()) {
-      throw new Error('image upload is not configured');
-    }
-    const identity = this.identity;
-    const meta = await service.uploadImage(base64, unsigned => identity.sign(unsigned));
-    this.uploadedMedia.set(meta.url, meta);
-    return meta;
-  }
-
   /** imeta for any uploaded media whose URL appears in the post body. */
   private mediaForContent(content: string): ImageMeta[] {
     const out: ImageMeta[] = [];
@@ -2616,6 +2636,41 @@ export class AppRuntime {
       ? await publishArticle(this.identity, title, body, tags, undefined, label)
       : await publishPost(this.identity, body, tags, this.mediaForContent(content), contentWarning);
     await this.publishOptimistic(event);
+  }
+
+  /**
+   * Promote a channel/broadcast post into a real feed thread (No.5 — "enable replies"). Publishes the
+   * (possibly edited) content as a feed post, then edits the original channel message in place so it
+   * carries the final text + a `['promoted', <feedId>]` marker — framing it as "shared to the feed"
+   * and routing taps to the discussion. Author-only (the UI gates the action on isMine).
+   */
+  async promoteChannelPost(
+    message: Event,
+    content: string,
+    tags: string[] = [],
+    title?: string,
+    label?: PostLabel,
+    contentWarning?: string,
+  ): Promise<void> {
+    if (!this.identity) return;
+    const body = this.withMyName(content);
+    // 1) Publish the canonical feed thread (article if titled, else a plain note).
+    const feedEvent = title
+      ? await publishArticle(this.identity, title, body, tags, undefined, label)
+      : await publishPost(this.identity, body, tags, this.mediaForContent(content), contentWarning);
+    await this.publishOptimistic(feedEvent);
+    // 2) Edit the source channel/group message in place: final text + the promoted marker.
+    let editTemplate: ReturnType<typeof buildChannelMessageEdit> | null = null;
+    if (message.kind === Kind.LiveChat) {
+      const coord = messageChannelId(message);
+      if (coord) editTemplate = buildChannelMessageEdit(coord, message.id, body);
+    } else if (message.kind === GroupKind.Chat) {
+      const gid = eventGroupId(message);
+      if (gid) editTemplate = buildGroupChatEdit(gid, message.id, body);
+    }
+    if (!editTemplate) return;
+    const promoteEdit = await this.identity.sign(withPromotedTag(editTemplate, feedEvent.id));
+    await this.publishOptimistic(promoteEdit);
   }
 
   /**

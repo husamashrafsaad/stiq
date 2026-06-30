@@ -159,4 +159,8 @@ dependencies {
     // HTTPTunnelPort (StiqWebProxy). Without this a WebView would use the OS network stack
     // and leak the user's real IP (PLAN.md §3.2).
     implementation("androidx.webkit:webkit:1.11.0")
+
+    // BiometricPrompt for the password-vault unlock (StiqBiometric); BIOMETRIC_STRONG |
+    // DEVICE_CREDENTIAL gives biometric with the OS PIN/pattern as the built-in fallback.
+    implementation("androidx.biometric:biometric:1.1.0")
 }

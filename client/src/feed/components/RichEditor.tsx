@@ -1,0 +1,248 @@
+/**
+ * RichEditor — a WYSIWYG rich-text editor backed by a sandboxed react-native-webview.
+ *
+ * The editor itself lives entirely inside a self-contained HTML document (see richEditorHtml.ts):
+ * a contenteditable surface + a formatting toolbar that serializes to the app's shared Markdown
+ * dialect (the same dialect RichText.tsx renders). This RN wrapper is thin: it owns the WebView,
+ * relays the host↔page message protocol, tracks the reported content height (clamped, then the
+ * editor scrolls internally), and exposes an imperative API for toolbar/host-driven actions.
+ *
+ * The WebView runs with JS on but NO network, no DOM storage, no file access — the document is a
+ * local string with no remote resources, so there's no fingerprint/leak surface.
+ */
+import React, {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {Platform, StyleSheet, View} from 'react-native';
+import WebView, {type WebViewMessageEvent, type WebViewProps} from 'react-native-webview';
+import {colors} from '../../ui/theme';
+import {richEditorHtml, type RichEditorTheme} from './richEditorHtml';
+
+// The package's default export is the `WebView` class declared with `P = undefined`, so its JSX
+// props resolve to `WebViewProps & undefined` (= `never`) and can't be written inline. Re-type it
+// as a plain component that takes WebViewProps + a ref to the class instance (for injectJavaScript /
+// postMessage / requestFocus). This is purely a typing alias — the runtime component is unchanged.
+const Web = WebView as unknown as React.ForwardRefExoticComponent<
+  WebViewProps & React.RefAttributes<WebView>
+>;
+
+/** Toolbar/command names the page understands. */
+export type RichEditorCommand =
+  | 'bold'
+  | 'italic'
+  | 'underline'
+  | 'code'
+  | 'h1'
+  | 'h2'
+  | 'h3'
+  | 'bullet'
+  | 'number'
+  | 'quote'
+  | 'divider';
+
+export interface RichEditorHandle {
+  /** Run a formatting command at the current selection. */
+  cmd(name: RichEditorCommand): void;
+  /** Insert an embed/voice chip (atomic, non-editable) at the caret. */
+  insertToken(token: string): void;
+  /** Insert a link [text](url) at the caret (call after resolving onRequestLink). */
+  insertLink(text: string, url: string): void;
+  /** Focus the editing surface. */
+  focus(): void;
+}
+
+export interface RichEditorProps {
+  /** Markdown value (controlled). Pushed into the editor when it differs from the last edit. */
+  value: string;
+  /** Fires (debounced in-page) with the markdown serialization on every edit. */
+  onChange: (md: string) => void;
+  placeholder?: string;
+  minHeight?: number;
+  maxHeight?: number;
+  autoFocus?: boolean;
+  /** The page's 🔗 toolbar button posts here; resolve a URL then call `insertLink` on the ref. */
+  onRequestLink?: () => void;
+  /** Override individual theme colors; the rest default from the app palette. */
+  theme?: Partial<RichEditorTheme>;
+}
+
+/** Map the app palette → the editor's flat theme; callers may override any key. */
+function mergeTheme(override?: Partial<RichEditorTheme>): RichEditorTheme {
+  return {
+    bg: colors.bg,
+    surface: colors.surface,
+    text: colors.textPrimary,
+    muted: colors.textMuted,
+    accent: colors.accent,
+    border: colors.border,
+    code: colors.link,
+    ...override,
+  };
+}
+
+type PageMessage =
+  | {type: 'ready'}
+  | {type: 'change'; md: string}
+  | {type: 'height'; px: number}
+  | {type: 'linkRequest'};
+
+export const RichEditor = forwardRef<RichEditorHandle, RichEditorProps>(function RichEditor(
+  {value, onChange, placeholder, minHeight = 120, maxHeight = 320, autoFocus, onRequestLink, theme},
+  ref,
+) {
+  const webRef = useRef<WebView>(null);
+  const ready = useRef(false);
+  // The last markdown the page reported (or that we pushed in) — guards against echo loops and
+  // clobbering in-flight edits when the controlled `value` round-trips back unchanged.
+  const lastMd = useRef<string>(value);
+  const [height, setHeight] = useState(minHeight);
+
+  const html = useMemo(() => richEditorHtml(mergeTheme(theme)), [theme]);
+
+  const send = useCallback((msg: Record<string, unknown>): void => {
+    if (!ready.current) {
+      return;
+    }
+    // postMessage delivers a string to the page's message listener.
+    webRef.current?.postMessage(JSON.stringify(msg));
+  }, []);
+
+  const pushValue = useCallback(
+    (md: string): void => {
+      lastMd.current = md;
+      send({type: 'setMarkdown', md});
+    },
+    [send],
+  );
+
+  const onMessage = useCallback(
+    (e: WebViewMessageEvent): void => {
+      let msg: PageMessage;
+      try {
+        msg = JSON.parse(e.nativeEvent.data) as PageMessage;
+      } catch {
+        return;
+      }
+      switch (msg.type) {
+        case 'ready':
+          ready.current = true;
+          // Placeholder text is shown by the page's `#ed:empty::before` from the data-ph attribute;
+          // inject it directly (JSON-encoded so quotes can't break out of the script string).
+          if (placeholder) {
+            webRef.current?.injectJavaScript(
+              `(function(){var e=document.getElementById('ed');if(e)e.setAttribute('data-ph',${JSON.stringify(
+                placeholder,
+              )});})();true;`,
+            );
+          }
+          // Seed the editor with the initial value, then optionally focus.
+          if (value) {
+            pushValue(value);
+          }
+          if (autoFocus) {
+            webRef.current?.postMessage(JSON.stringify({type: 'focus'}));
+          }
+          break;
+        case 'change':
+          lastMd.current = msg.md;
+          onChange(msg.md);
+          break;
+        case 'height': {
+          const clamped = Math.max(minHeight, Math.min(maxHeight, msg.px));
+          setHeight(clamped);
+          break;
+        }
+        case 'linkRequest':
+          onRequestLink?.();
+          break;
+        default:
+          break;
+      }
+    },
+    [autoFocus, maxHeight, minHeight, onChange, onRequestLink, placeholder, pushValue, value],
+  );
+
+  // Push the controlled value in whenever the parent changes it to something the editor isn't
+  // already showing (avoids clobbering the user's own edits, which round-trip via lastMd). Runs
+  // after commit so we never postMessage during render. The 'ready' handler does the first seed.
+  useEffect(() => {
+    if (ready.current && value !== lastMd.current) {
+      pushValue(value);
+    }
+  }, [value, pushValue]);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      cmd(name: RichEditorCommand): void {
+        send({type: 'cmd', name});
+      },
+      insertToken(token: string): void {
+        send({type: 'insertToken', token});
+      },
+      insertLink(text: string, url: string): void {
+        send({type: 'insertLink', text, url});
+      },
+      focus(): void {
+        send({type: 'focus'});
+        webRef.current?.requestFocus?.();
+      },
+    }),
+    [send],
+  );
+
+  return (
+    <View style={[s.wrap, {height}]}>
+      <Web
+        ref={webRef}
+        source={{html}}
+        originWhitelist={['*']}
+        onMessage={onMessage}
+        javaScriptEnabled
+        domStorageEnabled={false}
+        allowFileAccess={false}
+        allowFileAccessFromFileURLs={false}
+        allowUniversalAccessFromFileURLs={false}
+        cacheEnabled={false}
+        incognito
+        scrollEnabled
+        nestedScrollEnabled
+        hideKeyboardAccessoryView
+        keyboardDisplayRequiresUserAction={false}
+        automaticallyAdjustContentInsets={false}
+        // A hardware layer makes the contenteditable caret / scrolling smooth on Android.
+        androidLayerType={Platform.OS === 'android' ? 'hardware' : undefined}
+        // Local html only — the editor NEVER navigates. Use an ALLOWLIST: permit only the initial
+        // document load (about:blank / the inlined data: html / an empty url), and block (return
+        // false) every other navigation — http(s)/file/ftp AND about:/data:/blob:/javascript:/
+        // intent:/content: that a blocklist would have let through.
+        onShouldStartLoadWithRequest={req => {
+          const u = (req.url || '').trim();
+          return u === '' || u === 'about:blank' || /^data:text\/html[;,]/i.test(u);
+        }}
+        setSupportMultipleWindows={false}
+        style={s.web}
+        // Accessibility placeholder is rendered in-page via data-ph; expose it for clarity.
+        accessibilityLabel={placeholder}
+      />
+    </View>
+  );
+});
+
+const s = StyleSheet.create({
+  wrap: {
+    width: '100%',
+    borderRadius: 12,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.bg,
+  },
+  web: {flex: 1, backgroundColor: 'transparent'},
+});

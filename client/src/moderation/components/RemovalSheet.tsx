@@ -7,7 +7,7 @@
  * element, note = content) and surface in the mod log + the "removed" banner.
  */
 import React, {useEffect, useState} from 'react';
-import {Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
+import {Modal, Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
 import {colors, radius, space, type as typeScale} from '../../ui/theme';
 import {DEFAULT_REASONS, type ReasonsConfig} from '../reasons';
 
@@ -20,6 +20,10 @@ export interface RemovalSheetProps {
   onCancel: () => void;
   /** Header label, e.g. "Remove post" / "Remove comment". */
   title?: string;
+  /** Sub-header copy under the title. Defaults to the moderator-log hint. */
+  hint?: string;
+  /** Confirm-button label. Defaults to "Remove" (moderator); members pass "Report". */
+  confirmLabel?: string;
 }
 
 export function RemovalSheet({
@@ -28,6 +32,8 @@ export function RemovalSheet({
   onConfirm,
   onCancel,
   title = 'Remove',
+  hint = "Pick a reason — it's recorded in the mod log.",
+  confirmLabel = 'Remove',
 }: RemovalSheetProps): React.JSX.Element {
   const [reasonId, setReasonId] = useState<string | null>(null);
   const [note, setNote] = useState('');
@@ -50,7 +56,7 @@ export function RemovalSheet({
       <Pressable style={s.backdrop} onPress={onCancel}>
         <Pressable style={s.sheet} onPress={() => {}}>
           <Text style={s.title}>{title}</Text>
-          <Text style={s.hint}>Pick a reason — it's recorded in the mod log.</Text>
+          <Text style={s.hint}>{hint}</Text>
 
           <View style={s.chips}>
             {reasons.buckets.map(b => {
@@ -85,7 +91,7 @@ export function RemovalSheet({
               onPress={confirm}
               disabled={!reasonId}
               hitSlop={6}>
-              <Text style={s.removeText}>Remove</Text>
+              <Text style={s.removeText}>{confirmLabel}</Text>
             </Pressable>
           </View>
         </Pressable>

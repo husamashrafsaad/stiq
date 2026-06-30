@@ -27,6 +27,7 @@ class MainApplication : Application(), ReactApplication {
               add(StiqWorkManagerPackage())
               add(StiqPowPackage())
               add(StiqAudioPackage())
+              add(StiqBiometricPackage())
             }
 
         override fun getJSMainModuleName(): String = "index"

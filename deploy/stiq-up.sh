@@ -1,0 +1,593 @@
+#!/usr/bin/env bash
+# =============================================================================
+# stiq-up.sh — ONE-COMMAND, plug-and-play STIQ community.
+#
+# Stands up a complete, self-hosted STIQ community on a fresh Debian/Ubuntu box:
+#   • the membership-gated Nostr relay (loopback-only, Tor v3 .onion fronted)
+#   • the organizer dashboard + automated enrollment mailbox
+#   • all key material — issuer RSA key, organizer Nostr key, onion secret key —
+#     GENERATED ON THIS BOX and never leaving it.
+#
+# Usage (as root, from a checkout of the stiq repo):
+#       sudo bash deploy/stiq-up.sh
+#   or with a name:
+#       sudo COMMUNITY="Riverside Mutual Aid" ORGANIZER="stewards" bash deploy/stiq-up.sh
+#
+# Re-running is safe (idempotent): existing keys and the .onion are preserved.
+#
+# ─── Co-location is the security model, by design ────────────────────────────
+# The relay and the organizer dashboard live on the SAME host. The dashboard
+# binds 127.0.0.1 only — the ONLY way to reach it is to SSH into this box. But
+# anyone who can SSH in already holds the issuer RSA private key, the organizer
+# Nostr secret key, and the Tor onion secret key (all on this disk). So:
+#
+#       dashboard access  ==  shell on this box  ==  full community compromise.
+#
+# That equivalence is deliberate. There is no remote, "read-only", or delegated
+# admin surface to give a false sense of safety. Granting someone the dashboard
+# means granting them the community. Treat SSH access accordingly.
+# =============================================================================
+set -euo pipefail
+# Every secret this script generates (issuer RSA key, organizer Nostr key, client-auth key,
+# dashboard password) must be private from creation — not just after a late chmod. A strict
+# umask makes every new file 0600 and every new dir 0700 for the whole run, closing the window
+# where keys would otherwise sit world-readable while npm postinstall hooks run as root.
+umask 077
+
+# ---------------------------------------------------------------------------
+# Tunables (override via environment)
+# ---------------------------------------------------------------------------
+COMMUNITY_NAME="${COMMUNITY:-${STIQ_COMMUNITY_NAME:-stiq community}}"
+ORGANIZER_LABEL="${ORGANIZER:-${STIQ_ORGANIZER_LABEL:-organizer}}"
+ENROLL_POW="${STIQ_ENROLL_POW:-12}"     # MUST match the client's ENROLL_POW_DIFFICULTY (=12)
+DM_POW="${STIQ_POW_DIFFICULTY:-20}"     # NIP-13 difficulty for kind-1059 DMs
+DASH_PORT="${STIQ_DASH_PORT:-7799}"     # dashboard loopback port
+NODE_MAJOR="${STIQ_NODE_MAJOR:-20}"     # Node LTS to install if missing
+GO_VERSION="${STIQ_GO_VERSION:-1.24.4}" # Go to install if the relay must be built and go is absent
+
+# Remote dashboard access: expose the dashboard via its OWN Tor v3 onion with client
+# authorization, so the organizer can reach it from any device (Tor Browser) without SSH —
+# while it stays co-located on the relay box with NO clearnet. Set DASHBOARD_ONION=0 to keep
+# the dashboard SSH-tunnel-only instead.
+DASHBOARD_ONION="${DASHBOARD_ONION:-1}"
+ORG_PASSWORD="${STIQ_ORG_PASSWORD:-}"   # dashboard login password; generated if empty when onion on
+
+PREFIX="/opt/stiq"                      # everything the organizer needs, co-located here
+ORG_DIR="${PREFIX}/organizer"           # the issuer/ tree (dashboard + keys)
+CLIENT_DIR="${PREFIX}/client"           # node_modules the organizer imports (../client/node_modules)
+AUTH_DIR="${ORG_DIR}/dashboard_auth"    # client-auth private key + password + access card (0600)
+RELAY_ETC="/etc/stiq-relay"
+RELAY_LIB="/var/lib/stiq-relay"
+RELAY_BIN="/usr/local/bin/stiq-relay"
+TOR_HS_DIR="/var/lib/tor/stiq-relay"
+DASH_HS_DIR="/var/lib/tor/stiq-dashboard"
+
+say()  { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# 0. Preflight — root, OS, locate the repo
+# ---------------------------------------------------------------------------
+[[ "$(id -u)" -eq 0 ]] || die "must run as root (use sudo)."
+command -v apt-get >/dev/null 2>&1 || die "this installer targets Debian/Ubuntu (apt-get not found)."
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "${SCRIPT_DIR}/.." && pwd)"
+[[ -d "${REPO}/relay" && -d "${REPO}/issuer" ]] || die "run this from a stiq checkout (expected ${REPO}/relay and ${REPO}/issuer)."
+
+# A caller-supplied password is written verbatim into a systemd EnvironmentFile, whose parser
+# treats leading #/; as comments, strips matched surrounding quotes, and unescapes — so a value
+# with those characters would reach the process altered (or empty). Reject such values early with
+# a clear message rather than silently mis-setting the password. (The auto-generated hex is safe.)
+if [[ -n "$ORG_PASSWORD" ]]; then
+  if [[ "$ORG_PASSWORD" == *$'\n'* || "$ORG_PASSWORD" =~ ^[[:space:]#\;\'\"] || "$ORG_PASSWORD" == *'\' ]]; then
+    die "STIQ_ORG_PASSWORD must not contain newlines, a leading space/quote/#/; or a trailing backslash (systemd EnvironmentFile would mangle it). Use a simpler password or let the installer generate one."
+  fi
+fi
+
+say "STIQ community installer"
+echo "    community : ${COMMUNITY_NAME}"
+echo "    organizer : ${ORGANIZER_LABEL}"
+echo "    repo      : ${REPO}"
+echo "    layout    : relay → ${RELAY_BIN} + ${RELAY_ETC}; organizer → ${ORG_DIR}; onion → ${TOR_HS_DIR}"
+echo
+
+# ---------------------------------------------------------------------------
+# 1. System dependencies
+# ---------------------------------------------------------------------------
+say "Installing system packages (tor, openssl, python3, curl)..."
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq tor openssl python3 curl ca-certificates >/dev/null
+
+# Node.js (>= 18). Install the requested LTS from NodeSource if missing/too old. Keep each step
+# non-fatal so a transient fetch failure falls through to the actionable `die` below instead of
+# aborting under `set -e` with a bare curl exit code and no message.
+node_ok() { command -v node >/dev/null 2>&1 && [[ "$(node -p 'process.versions.node.split(".")[0]')" -ge 18 ]]; }
+if ! node_ok; then
+  say "Installing Node.js ${NODE_MAJOR} LTS (NodeSource)..."
+  if curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" -o /tmp/nodesource.sh; then
+    bash /tmp/nodesource.sh >/dev/null 2>&1 || true
+    apt-get install -y -qq nodejs >/dev/null 2>&1 || true
+    rm -f /tmp/nodesource.sh
+  else
+    warn "could not fetch the NodeSource setup script (network?)."
+  fi
+fi
+node_ok || die "Node.js >= 18 is required but could not be installed. Install it manually, then re-run."
+say "Node $(node -v) ready."
+
+# ---------------------------------------------------------------------------
+# 2. The relay binary — use a prebuilt one if present, else build with Go
+# ---------------------------------------------------------------------------
+PREBUILT=""
+for cand in "${SCRIPT_DIR}/stiq-relay" "${REPO}/relay/stiq-relay" "${REPO}/stiq-relay"; do
+  [[ -f "$cand" ]] && { PREBUILT="$cand"; break; }
+done
+
+if [[ -n "$PREBUILT" ]]; then
+  say "Using prebuilt relay binary: ${PREBUILT}"
+  RELAY_SRC_BIN="$PREBUILT"
+else
+  if ! command -v go >/dev/null 2>&1; then
+    say "Go not found — installing Go ${GO_VERSION}..."
+    ARCH="$(dpkg --print-architecture)"; [[ "$ARCH" == "arm64" ]] || ARCH="amd64"
+    curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${ARCH}.tar.gz" -o /tmp/go.tgz
+    rm -rf /usr/local/go && tar -C /usr/local -xzf /tmp/go.tgz && rm -f /tmp/go.tgz
+    export PATH="/usr/local/go/bin:${PATH}"
+  fi
+  command -v go >/dev/null 2>&1 || die "Go toolchain unavailable; cannot build the relay."
+  say "Building the relay from source (CGO_ENABLED=0)..."
+  ( cd "${REPO}/relay" && CGO_ENABLED=0 GOOS=linux go build -trimpath -o /tmp/stiq-relay . )
+  RELAY_SRC_BIN="/tmp/stiq-relay"
+fi
+
+# ---------------------------------------------------------------------------
+# 3. Unprivileged user + directory tree (co-located under /opt/stiq)
+# ---------------------------------------------------------------------------
+say "Creating the stiq service user and directories..."
+id -u stiq >/dev/null 2>&1 || useradd --system --home "${RELAY_LIB}" --shell /usr/sbin/nologin stiq
+mkdir -p "${ORG_DIR}" "${CLIENT_DIR}" "${RELAY_ETC}" "${RELAY_LIB}"
+
+# ---------------------------------------------------------------------------
+# 4. Stage the organizer dashboard tree (code only — keys handled in step 5)
+# ---------------------------------------------------------------------------
+say "Staging the organizer dashboard into ${ORG_DIR}..."
+# Copy the dashboard source/UI/config (never overwrite live keys or state on re-run).
+for f in organizer-server.mjs organizer-nostr.mjs organizer-ui.js organizer.html \
+         mailbox.mjs issuer.js publish-config.mjs verify_enroll.mjs package.json; do
+  install -m 0644 "${REPO}/issuer/${f}" "${ORG_DIR}/${f}"
+done
+
+# ---------------------------------------------------------------------------
+# 5. Generate community key material ON THIS BOX (idempotent)
+# ---------------------------------------------------------------------------
+say "Provisioning community keys (generated locally, never transmitted)..."
+ISSUER_PEM="${ORG_DIR}/issuer_private.pem"
+ISSUER_PUB_PEM="${ORG_DIR}/issuer_public.pem"
+ISSUER_PUB_B64="${ORG_DIR}/issuer_public.b64"
+
+if [[ -f "$ISSUER_PEM" ]]; then
+  say "  issuer RSA key already present — keeping it."
+else
+  say "  generating a fresh 2048-bit issuer RSA key..."
+  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$ISSUER_PEM" 2>/dev/null
+fi
+chmod 600 "$ISSUER_PEM"   # belt-and-suspenders on top of umask 077
+# Always (re)derive the public forms from the private key — cheap and keeps them in sync. Write
+# via temp+rename so a transient openssl failure can't clobber a prior-good file on re-run.
+openssl pkey -in "$ISSUER_PEM" -pubout -out "${ISSUER_PUB_PEM}.tmp" 2>/dev/null && mv "${ISSUER_PUB_PEM}.tmp" "$ISSUER_PUB_PEM"
+openssl pkey -in "$ISSUER_PEM" -pubout -outform DER 2>/dev/null | base64 -w0 > "${ISSUER_PUB_B64}.tmp" && mv "${ISSUER_PUB_B64}.tmp" "$ISSUER_PUB_B64"
+
+# ---------------------------------------------------------------------------
+# 6. Organizer dependencies (blindrsa, nostr-tools, ws + dashboard deps)
+# ---------------------------------------------------------------------------
+say "Installing organizer dependencies..."
+install -m 0644 "${REPO}/issuer/deploy/client-deps.package.json" "${CLIENT_DIR}/package.json"
+( cd "${CLIENT_DIR}" && npm install --no-audit --no-fund --loglevel=error >/dev/null 2>&1 ) \
+  || die "npm install failed in ${CLIENT_DIR} (blindrsa/nostr-tools/ws)."
+( cd "${ORG_DIR}" && npm install --no-audit --no-fund --loglevel=error >/dev/null 2>&1 ) \
+  || die "npm install failed in ${ORG_DIR} (qrcode/jsqr/ws/socks-proxy-agent)."
+
+# ---------------------------------------------------------------------------
+# 7. Organizer Nostr key — generate it now so we can feed the relay its pubkey.
+#    organizerIdentity() creates organizer_nostr.json on first call and returns pkHex.
+# ---------------------------------------------------------------------------
+say "Deriving the organizer Nostr identity (moderation trust root)..."
+ORG_PUBHEX="$(cd "${ORG_DIR}" && node -e \
+  "import('./organizer-nostr.mjs').then(m=>{const id=m.organizerIdentity();process.stdout.write(id.pkHex)})")"
+[[ "$ORG_PUBHEX" =~ ^[0-9a-f]{64}$ ]] || die "could not derive organizer pubkey (got: '${ORG_PUBHEX}')."
+chmod 600 "${ORG_DIR}/organizer_nostr.json"   # the organizer SECRET key — lock it the moment it exists
+say "  organizer pubkey: ${ORG_PUBHEX}"
+
+# ---------------------------------------------------------------------------
+# 8. Tor v3 hidden service(s): the relay onion always; the dashboard onion (with
+#    client authorization) when DASHBOARD_ONION=1. Both come up in one tor restart.
+# ---------------------------------------------------------------------------
+say "Configuring the Tor hidden service(s)..."
+# Resolve the Tor service account (debian-tor on Debian/Ubuntu, tor elsewhere).
+TOR_USER="debian-tor"; id -u "$TOR_USER" >/dev/null 2>&1 || TOR_USER="tor"
+id -u "$TOR_USER" >/dev/null 2>&1 || die "Tor service user not found (tried debian-tor, tor)."
+
+mkdir -p /etc/tor/torrc.d && chmod 755 /etc/tor/torrc.d
+
+# The break-glass SSH-over-Tor recovery onion (relay/deploy/add_ssh_hidden_service.sh and
+# console_recovery.sh) APPENDS its block to THIS same drop-in. Re-running stiq-up.sh rewrites the
+# file, so detect and re-append the SSH block to avoid erasing the operator's recovery path.
+PRESERVE_SSH=0
+grep -q 'stiq-ssh' /etc/tor/torrc.d/stiq-relay.conf 2>/dev/null && PRESERVE_SSH=1
+
+cat > /etc/tor/torrc.d/stiq-relay.conf <<'TORCONF'
+# stiq-relay hidden service — managed by deploy/stiq-up.sh
+# onion:80 → relay loopback listener (127.0.0.1:3334)
+HiddenServiceDir /var/lib/tor/stiq-relay/
+HiddenServiceVersion 3
+HiddenServicePort 80 127.0.0.1:3334
+# Intro-point DoS defenses
+HiddenServiceEnableIntroDoSDefense 1
+HiddenServiceEnableIntroDoSRatePerSec 25
+HiddenServiceEnableIntroDoSBurstPerSec 200
+TORCONF
+
+if [[ "$PRESERVE_SSH" == "1" ]]; then
+  say "  preserving the existing SSH-over-Tor recovery onion."
+  cat >> /etc/tor/torrc.d/stiq-relay.conf <<'SSHBLK'
+
+# SSH-over-Tor recovery hidden service (preserved across re-runs by stiq-up.sh;
+# originally added by relay/deploy/add_ssh_hidden_service.sh — keyword: stiq-ssh)
+HiddenServiceDir /var/lib/tor/stiq-ssh/
+HiddenServiceVersion 3
+HiddenServicePort 22 127.0.0.1:22
+SSHBLK
+fi
+
+# Assert the relay HS dir is tor-owned and 0700 (tor refuses to load a HiddenServiceDir that is
+# group/other-accessible). Heals any permission drift before the restart below brings it up.
+if [[ -d "${TOR_HS_DIR}" ]]; then
+  chown -R "${TOR_USER}:${TOR_USER}" "${TOR_HS_DIR}" 2>/dev/null || true
+  chmod 700 "${TOR_HS_DIR}" 2>/dev/null || true
+fi
+
+# --- Dashboard onion with v3 client authorization (optional) --------------------------------
+DASH_PRIV_B32=""; DASH_ONION=""
+if [[ "$DASHBOARD_ONION" == "1" ]]; then
+  say "Provisioning the dashboard onion (Tor v3 client-auth)..."
+  install -d -o stiq -g stiq -m 0700 "$AUTH_DIR"
+
+  # 8a. Client x25519 keypair — the credential the organizer carries in Tor Browser. Persist the
+  #     private key so re-runs reprint the same access card and don't lock the organizer out.
+  CLIENT_KEY="${AUTH_DIR}/client_priv.pem"
+  if [[ ! -f "$CLIENT_KEY" ]]; then
+    openssl genpkey -algorithm x25519 -out "$CLIENT_KEY" 2>/dev/null
+    chown stiq:stiq "$CLIENT_KEY"; chmod 600 "$CLIENT_KEY"
+  fi
+  # Raw 32-byte keys are the tail of the DER encodings (PKCS8=48B, SPKI=44B); Tor wants
+  # unpadded uppercase base32.
+  DASH_PRIV_B32="$(openssl pkey -in "$CLIENT_KEY" -outform DER 2>/dev/null        | tail -c 32 | base32 | tr -d '=')"
+  DASH_PUB_B32="$(openssl pkey -in "$CLIENT_KEY" -pubout -outform DER 2>/dev/null | tail -c 32 | base32 | tr -d '=')"
+  [[ "${#DASH_PRIV_B32}" -eq 52 && "${#DASH_PUB_B32}" -eq 52 ]] \
+    || die "client-auth key derivation produced wrong length (priv=${#DASH_PRIV_B32} pub=${#DASH_PUB_B32}, expected 52)."
+
+  # 8b. Pre-create the HiddenServiceDir with the authorized_clients entry. Tor generates the
+  #     onion keys into this dir on start and enforces auth from authorized_clients/*.auth.
+  mkdir -p "${DASH_HS_DIR}/authorized_clients"
+  printf 'descriptor:x25519:%s\n' "$DASH_PUB_B32" > "${DASH_HS_DIR}/authorized_clients/organizer.auth"
+  chown -R "${TOR_USER}:${TOR_USER}" "${DASH_HS_DIR}"
+  chmod 700 "${DASH_HS_DIR}" "${DASH_HS_DIR}/authorized_clients"
+  chmod 600 "${DASH_HS_DIR}/authorized_clients/organizer.auth"
+
+  cat > /etc/tor/torrc.d/stiq-dashboard.conf <<TORCONF
+# stiq-dashboard hidden service — managed by deploy/stiq-up.sh
+# onion:80 → organizer dashboard loopback listener (127.0.0.1:${DASH_PORT})
+# Client authorization is enforced by the presence of authorized_clients/*.auth in the dir.
+HiddenServiceDir ${DASH_HS_DIR}/
+HiddenServiceVersion 3
+HiddenServicePort 80 127.0.0.1:${DASH_PORT}
+HiddenServiceEnableIntroDoSDefense 1
+TORCONF
+else
+  rm -f /etc/tor/torrc.d/stiq-dashboard.conf 2>/dev/null || true
+fi
+
+chown -R "${TOR_USER}:${TOR_USER}" /etc/tor/torrc.d 2>/dev/null || true
+grep -q '%include /etc/tor/torrc.d/' /etc/tor/torrc 2>/dev/null || \
+  echo '%include /etc/tor/torrc.d/*.conf' >> /etc/tor/torrc
+
+# Drive the actual tor instance. On Debian/Ubuntu the serving unit is tor@default (the bare
+# `tor` unit is a meta-wrapper); the rest of this repo's scripts use tor@default, so match them
+# and fall back to `tor` on distros that only ship the plain unit.
+if systemctl list-unit-files 'tor@default.service' >/dev/null 2>&1 && \
+   systemctl cat tor@default.service >/dev/null 2>&1; then
+  TOR_UNIT="tor@default"
+else
+  TOR_UNIT="tor"
+fi
+systemctl enable "$TOR_UNIT" >/dev/null 2>&1 || true
+systemctl restart "$TOR_UNIT"
+
+say "Waiting for the .onion descriptor(s) to be generated..."
+ONION=""
+for _ in $(seq 1 30); do
+  if [[ -f "${TOR_HS_DIR}/hostname" ]]; then ONION="$(cat "${TOR_HS_DIR}/hostname")"; break; fi
+  sleep 1
+done
+[[ -n "$ONION" ]] || die "Tor did not produce ${TOR_HS_DIR}/hostname; check: journalctl -u ${TOR_UNIT}"
+RELAY_ONION_WS="ws://${ONION}"
+say "  relay .onion: ${ONION}"
+
+if [[ "$DASHBOARD_ONION" == "1" ]]; then
+  for _ in $(seq 1 30); do
+    if [[ -f "${DASH_HS_DIR}/hostname" ]]; then DASH_ONION="$(cat "${DASH_HS_DIR}/hostname")"; break; fi
+    sleep 1
+  done
+  [[ -n "$DASH_ONION" ]] || die "Tor did not produce ${DASH_HS_DIR}/hostname; check: journalctl -u ${TOR_UNIT}"
+  say "  dashboard .onion: ${DASH_ONION}"
+fi
+
+# ---------------------------------------------------------------------------
+# 9. Relay config + binary + service
+# ---------------------------------------------------------------------------
+say "Writing the relay config (${RELAY_ETC}/config.json)..."
+# Embed the issuer public PEM as a JSON string (python3 handles newline escaping).
+PEM_JSON="$(python3 - "$ISSUER_PUB_PEM" <<'PY'
+import sys, json
+print(json.dumps(open(sys.argv[1]).read()))
+PY
+)"
+cat > "${RELAY_ETC}/config.json" <<JSON
+{
+  "listen": "127.0.0.1:3334",
+  "issuer_public_keys": [
+    ${PEM_JSON}
+  ],
+  "organizer_pubkeys": ["${ORG_PUBHEX}"],
+  "data_dir": "${RELAY_LIB}/data",
+  "membership_file": "${RELAY_LIB}/membership.json",
+  "enroll_pow": ${ENROLL_POW},
+  "pow_difficulty": ${DM_POW}
+}
+JSON
+python3 -c "import json,sys; json.load(open('${RELAY_ETC}/config.json'))" \
+  || die "generated relay config.json is invalid."
+
+say "Installing the relay binary + systemd unit..."
+install -o stiq -g stiq -m 0755 "$RELAY_SRC_BIN" "$RELAY_BIN"
+chown -R stiq:stiq "${RELAY_LIB}" "${RELAY_ETC}"
+chmod 600 "${RELAY_ETC}/config.json"
+
+cat > /etc/systemd/system/stiq-relay.service <<UNIT
+[Unit]
+Description=STIQ membership-gated Nostr relay (Tor-fronted, loopback-only)
+After=network.target
+
+[Service]
+User=stiq
+Group=stiq
+Environment=STIQ_RELAY_CONFIG=${RELAY_ETC}/config.json
+ExecStart=${RELAY_BIN}
+WorkingDirectory=${RELAY_LIB}
+Restart=on-failure
+StandardOutput=null
+StandardError=null
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=${RELAY_LIB}
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+# ---------------------------------------------------------------------------
+# 10. Organizer dashboard service. Binds loopback always; reached EITHER via the
+#     client-auth dashboard onion (DASHBOARD_ONION=1) or an SSH tunnel.
+# ---------------------------------------------------------------------------
+say "Installing the organizer dashboard service..."
+# Persist the resolved onion next to the dashboard too, so manual `node organizer-server.mjs`
+# runs (outside systemd) still pick it up.
+printf '%s\n' "${RELAY_ONION_WS}" > "${ORG_DIR}/relay_onion.txt"
+
+# When the dashboard onion is on, a login password is mandatory (the bind stays loopback, so the
+# in-process non-loopback guard wouldn't otherwise fire). Generate one if the operator didn't set
+# STIQ_ORG_PASSWORD, persist it, and pass secrets via a 0600 EnvironmentFile (NOT the unit, which
+# is world-readable).
+ENVFILE="${AUTH_DIR}/env"
+if [[ "$DASHBOARD_ONION" == "1" ]]; then
+  install -d -o stiq -g stiq -m 0700 "$AUTH_DIR"
+  if [[ -z "$ORG_PASSWORD" ]]; then
+    if [[ -f "${AUTH_DIR}/password.txt" ]]; then ORG_PASSWORD="$(cat "${AUTH_DIR}/password.txt")";
+    else ORG_PASSWORD="$(openssl rand -hex 16)"; fi
+  fi
+  printf '%s' "$ORG_PASSWORD" > "${AUTH_DIR}/password.txt"
+  {
+    printf 'STIQ_ORG_PASSWORD=%s\n' "$ORG_PASSWORD"
+    printf 'STIQ_REQUIRE_PASSWORD=1\n'
+  } > "$ENVFILE"
+  chown stiq:stiq "${AUTH_DIR}/password.txt" "$ENVFILE"
+  chmod 600 "${AUTH_DIR}/password.txt" "$ENVFILE"
+else
+  # Re-run flipped back to SSH-only mode: drop any stale secrets env so the dashboard does
+  # NOT keep demanding a password (STIQ_REQUIRE_PASSWORD=1) with no onion in front of it.
+  rm -f "$ENVFILE" 2>/dev/null || true
+fi
+
+chown -R stiq:stiq "${PREFIX}"
+chmod 600 "${ISSUER_PEM}" "${ORG_DIR}/organizer_nostr.json"
+
+cat > /etc/systemd/system/stiq-organizer.service <<UNIT
+[Unit]
+Description=STIQ organizer dashboard + automated enrollment mailbox
+After=network-online.target stiq-relay.service tor.service
+Wants=network-online.target
+Requires=stiq-relay.service
+
+[Service]
+Type=simple
+User=stiq
+Group=stiq
+WorkingDirectory=${ORG_DIR}
+# Reach the co-located relay directly over loopback — no Tor hop on the organizer side.
+Environment=RELAY_WS=ws://127.0.0.1:3334
+# The community's own onion (shown in join/community codes).
+Environment=STIQ_RELAY_ONION=${RELAY_ONION_WS}
+# NIP-13 difficulty mined on enroll responses — MUST equal the relay's enroll_pow and the client.
+Environment=STIQ_ENROLL_POW=${ENROLL_POW}
+# Dashboard binds loopback only; a Tor onion (with client auth) or SSH tunnel fronts it.
+Environment=STIQ_BIND=127.0.0.1
+Environment=STIQ_COMMUNITY_NAME=${COMMUNITY_NAME}
+Environment=STIQ_ORGANIZER_LABEL=${ORGANIZER_LABEL}
+# Optional secrets (password + STIQ_REQUIRE_PASSWORD) — present only when the dashboard onion
+# is enabled. The leading '-' makes it non-fatal when absent.
+EnvironmentFile=-${ENVFILE}
+ExecStart=/usr/bin/env node organizer-server.mjs ${DASH_PORT}
+Restart=on-failure
+RestartSec=5
+# Hardening — the issuer RSA key + organizer Nostr key live in this process.
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=${PREFIX}
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+# ---------------------------------------------------------------------------
+# 11. A single target binding relay + organizer (co-located lifecycle)
+# ---------------------------------------------------------------------------
+cat > /etc/systemd/system/stiq.target <<'UNIT'
+[Unit]
+Description=STIQ community (relay + organizer, co-located)
+Wants=stiq-relay.service stiq-organizer.service
+After=stiq-relay.service stiq-organizer.service
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+# ---------------------------------------------------------------------------
+# 12. Start everything
+# ---------------------------------------------------------------------------
+say "Starting services..."
+systemctl daemon-reload
+systemctl enable --now stiq-relay.service >/dev/null 2>&1
+systemctl enable --now stiq-organizer.service >/dev/null 2>&1
+systemctl enable stiq.target >/dev/null 2>&1 || true
+
+sleep 2
+RELAY_STATE="$(systemctl is-active stiq-relay.service || true)"
+ORG_STATE="$(systemctl is-active stiq-organizer.service || true)"
+[[ "$RELAY_STATE" == "active" ]] || warn "stiq-relay is '${RELAY_STATE}' — check: journalctl -u stiq-relay -n 50"
+[[ "$ORG_STATE"   == "active" ]] || warn "stiq-organizer is '${ORG_STATE}' — check: journalctl -u stiq-organizer -n 50"
+
+# Relay loopback smoke test (WebSocket upgrade → 101).
+HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --include \
+  -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+  -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' -H 'Sec-WebSocket-Version: 13' \
+  http://127.0.0.1:3334/ 2>/dev/null || echo 000)"
+[[ "$HTTP_CODE" == "101" ]] && say "Relay smoke test PASS (101 Switching Protocols)." \
+  || warn "Relay smoke test got HTTP ${HTTP_CODE} (may still be initializing)."
+
+# ---------------------------------------------------------------------------
+# 13. Summary (+ persist the dashboard access card when the onion is enabled)
+# ---------------------------------------------------------------------------
+HOSTHINT="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"; HOSTHINT="${HOSTHINT:-<this-server>}"
+
+if [[ "$DASHBOARD_ONION" == "1" ]]; then
+  DASH_NAME="${DASH_ONION%.onion}"   # 56-char address without the .onion suffix
+  ACCESS_CARD="$(cat <<CARD
+STIQ dashboard — remote access card  (community: ${COMMUNITY_NAME})
+KEEP THIS PRIVATE. Anyone with all three lines below controls the community.
+
+  1) Address (open in Tor Browser):
+       http://${DASH_ONION}
+
+  2) Client-authorization key — Tor Browser will prompt for it on first visit;
+     paste exactly this base32 private key:
+       ${DASH_PRIV_B32}
+
+     (For a tor daemon / Tails instead of Tor Browser, drop a file
+      <name>.auth_private into your ClientOnionAuthDir containing:)
+       ${DASH_NAME}:descriptor:x25519:${DASH_PRIV_B32}
+
+  3) Dashboard login password:
+       ${ORG_PASSWORD}
+CARD
+)"
+  printf '%s\n' "$ACCESS_CARD" > "${AUTH_DIR}/ACCESS.txt"
+  chown stiq:stiq "${AUTH_DIR}/ACCESS.txt"; chmod 600 "${AUTH_DIR}/ACCESS.txt"
+  DASH_SECTION="$(cat <<SEC
+ ── Open the dashboard from anywhere (Tor Browser) ───────────────────
+   It is fronted by its OWN onion, gated by client authorization + a
+   password. No SSH, no clearnet. From any device with Tor Browser:
+
+     address  : http://${DASH_ONION}
+     auth key : ${DASH_PRIV_B32}
+                (paste when Tor Browser prompts on first visit)
+     password : ${ORG_PASSWORD}
+
+   This access card is also saved (root-only) at:
+     ${AUTH_DIR}/ACCESS.txt
+   To revoke a lost key: delete ${DASH_HS_DIR}/authorized_clients/*.auth
+   and re-run this installer (mints a fresh key).
+
+   Mint a join code in the dashboard and share it with your first members.
+
+ ── Security model (by design) ───────────────────────────────────────
+   The dashboard stays CO-LOCATED on the relay box with no clearnet. The
+   onion's client authorization means only someone holding the auth key
+   above can even reach it, and the dashboard wields the issuer + organizer
+   keys — so granting access == granting the community. There is still no
+   "read-only" or partial admin surface, by design.
+SEC
+)"
+else
+  DASH_SECTION="$(cat <<SEC
+ ── Open the dashboard ───────────────────────────────────────────────
+   It is loopback-only (DASHBOARD_ONION=0). From your laptop:
+
+       ssh -L ${DASH_PORT}:127.0.0.1:${DASH_PORT} root@${HOSTHINT}
+       # then browse to  http://localhost:${DASH_PORT}
+
+   Mint a join code there and share it with your first members.
+
+ ── Security model (by design) ───────────────────────────────────────
+   The dashboard lives on THIS relay box and is reachable only over SSH.
+   Anyone who can open it already has shell here — which means the issuer
+   key, organizer key, and onion key. Dashboard access == full community
+   compromise. No remote/limited admin surface, on purpose.
+SEC
+)"
+fi
+
+cat <<SUMMARY
+
+======================================================================
+ ✅  STIQ community "${COMMUNITY_NAME}" is live.
+
+   relay .onion : ${ONION}
+   relay        : ${RELAY_BIN}  (127.0.0.1:3334, Tor-only, zero-logging)
+   organizer    : ${ORG_DIR}    (dashboard on 127.0.0.1:${DASH_PORT})
+   onion key    : ${TOR_HS_DIR}/hs_ed25519_secret_key
+   issuer key   : ${ISSUER_PEM}
+   organizer key: ${ORG_DIR}/organizer_nostr.json
+
+${DASH_SECTION}
+
+ ── Recommended next steps ───────────────────────────────────────────
+   • Harden SSH: PermitRootLogin prohibit-password, PasswordAuthentication no
+   • Lock the firewall:  sudo bash ${REPO}/relay/deploy/firewall-nftables.sh
+   • Status:  systemctl status stiq.target
+======================================================================
+SUMMARY

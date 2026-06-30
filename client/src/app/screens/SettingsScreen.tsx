@@ -29,6 +29,8 @@ import {validateEndpoint} from '../../media/mediaSettings';
 import {describeConnection, type ConnectionState} from '../../connection';
 import {DEFAULT_TOR_PREFS, type TorConnectionPrefs} from '../../tor/torSettings';
 import {ConnectionSheet, MODE_LABEL} from './ConnectionSheet';
+import {PasswordsScreen} from './PasswordsScreen';
+import {getVaultServices} from '../../vault/vaultService';
 
 export interface SettingsScreenProps {
   visible: boolean;
@@ -118,6 +120,8 @@ export function SettingsScreen({
 
   // Connection mode sheet (opened from the CONNECTION row); prefs seeded when the modal opens.
   const [connectionSheetOpen, setConnectionSheetOpen] = useState(false);
+  const [passwordsOpen, setPasswordsOpen] = useState(false);
+  const hasVault = getVaultServices() !== null;
   const [connectionPrefs, setConnectionPrefs] = useState<TorConnectionPrefs>(DEFAULT_TOR_PREFS);
   useEffect(() => {
     if (!visible) return;
@@ -332,6 +336,14 @@ export function SettingsScreen({
               c={c}
             />
           )}
+          {hasVault && (
+            <NavRow
+              label="Passwords"
+              value="Saved logins"
+              onPress={() => setPasswordsOpen(true)}
+              c={c}
+            />
+          )}
           {onSwitchIdentity && (
             <NavRow
               label="Manage identities"
@@ -511,6 +523,9 @@ export function SettingsScreen({
           }}
         />
       )}
+
+      {/* Password vault — saved third-party logins (biometric/PIN gated) */}
+      <PasswordsScreen visible={passwordsOpen} onClose={() => setPasswordsOpen(false)} />
 
       {/* PIN verification dialog — shown when disabling PIN lock */}
       <Modal visible={pinDialogVisible} transparent animationType="fade" onRequestClose={() => setPinDialogVisible(false)}>

@@ -21,7 +21,6 @@ export interface FeedListProps {
   onCancel?: (eventId: string) => void;
   onAuthorPress?: (authorPubkey: string) => void;
   onScroll?: (e: NativeSyntheticEvent<NativeScrollEvent>) => void;
-  onVotePoll?: (pollId: string, optionIds: string[]) => void;
   onLookupEvent?: (id: string) => import('../../ui/NostrLinkPreview').NostrEventSummary | null;
   onOpenNostrPost?: (id: string) => void;
   isModerator?: boolean;
@@ -43,7 +42,7 @@ export interface FeedListProps {
 }
 
 export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function FeedList(
-  {items, labels = DEFAULT_LABELS, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, header, footer, refreshing, onRefresh},
+  {items, labels = DEFAULT_LABELS, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, header, footer, refreshing, onRefresh},
   ref,
 ): React.JSX.Element {
   const bookmarkedSet = useMemo(() => new Set(bookmarkedPostIds), [bookmarkedPostIds]);
@@ -57,7 +56,6 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       onRetry={onRetry ? () => onRetry(item.id) : undefined}
       onCancel={onCancel ? () => onCancel(item.id) : undefined}
       onAuthorPress={onAuthorPress ? () => onAuthorPress(item.authorPubkey) : undefined}
-      onVotePoll={onVotePoll ? optionIds => onVotePoll(item.id, optionIds) : undefined}
       onLookupEvent={onLookupEvent}
       onOpenNostrPost={onOpenNostrPost}
       moderator={
@@ -77,7 +75,7 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       onToggleBookmark={onToggleBookmark ? () => onToggleBookmark(item.id) : undefined}
       onReportPost={onReportPost ? () => onReportPost(item.id, item.authorPubkey) : undefined}
     />
-  ), [bookmarkedSet, labels, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, onToggleBookmark, onReportPost]);
+  ), [bookmarkedSet, labels, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, onToggleBookmark, onReportPost]);
 
   return (
     <FlatList

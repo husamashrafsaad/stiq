@@ -11,7 +11,7 @@ import type {Event} from 'nostr-tools/pure';
 import {Kind} from '../nostr/events';
 import type {EventStore} from '../nostr/store';
 import {moderatorPubkeySet} from './moderators';
-import {reportedPostId, stiqActionOf} from './report';
+import {contentSnapshotOf, reportedPostId, stiqActionOf} from './report';
 import type {PostLabel} from '../feed/labels';
 import {LABEL_NAMESPACE, isPostLabel} from '../feed/labels';
 import {isStiqComment} from '../feed/comments';
@@ -32,7 +32,9 @@ export interface ModLogEntry {
   target: string;
   /** Author pubkey of the targeted content, when known (posts/comments). */
   targetAuthorPubkey?: string;
-  /** Snapshot of the targeted content for display, when the target is cached. */
+  /** Snapshot of the targeted content for display + search. Taken from the cached target event
+   * when available, otherwise from a `content-snapshot` tag embedded on the removal report at
+   * action time, so removed posts stay searchable after they age out of the cache. */
   targetContent?: string;
   moderatorPubkey: string;
   moderatorNpub: string;
@@ -144,7 +146,9 @@ export function buildModLog(
       targetType: type,
       target: targetId,
       targetAuthorPubkey: ev?.pubkey,
-      targetContent: ev?.content,
+      // Prefer the live cached body; fall back to the snapshot captured on the report at action
+      // time so removed posts stay searchable once the original event leaves the cache.
+      targetContent: ev?.content ?? contentSnapshotOf(r),
       moderatorPubkey: r.pubkey,
       moderatorNpub: nip19.npubEncode(r.pubkey),
       timestamp: r.created_at,
@@ -229,6 +233,7 @@ export interface ModLogFilter {
 
 function matchesSearch(entry: ModLogEntry, q: string): boolean {
   const hay = [
+    entry.action,
     entry.target,
     entry.targetContent ?? '',
     entry.moderatorNpub,

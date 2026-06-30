@@ -364,6 +364,15 @@ function WelcomeStep({onStart}: {onStart: () => void}): React.JSX.Element {
 
 // ── Step 1 · Enter code ──────────────────────────────────────────────────────────
 
+/** Compact display of a relay onion for the join confirmation: `abcd1234…wxyz23.onion`. */
+function shortOnion(relayUrl: string): string {
+  const h = relayUrl.match(/([a-z2-7]{56})\.onion/i)?.[1];
+  if (!h) {
+    return relayUrl.replace(/^wss?:\/\//, '').slice(0, 32);
+  }
+  return `${h.slice(0, 8)}…${h.slice(-6)}.onion`;
+}
+
 function CodeStep({
   code, codeValid, error, onChange, onPaste, onConnect,
 }: {
@@ -374,6 +383,14 @@ function CodeStep({
   onPaste: () => void;
   onConnect: () => void;
 }): React.JSX.Element {
+  // Resolve the code so the member sees WHICH community / organizer / relay they're about to
+  // join before tapping Connect. A join code can arrive from an untrusted channel (a stiq://join
+  // link any web page can fire), so this turns the Connect tap into an informed confirmation,
+  // not a blind hand-off into enrollment.
+  const preview = useMemo(() => {
+    const r = parseJoinCode(code.trim());
+    return r.ok ? r.join.community : null;
+  }, [code]);
   return (
     <KeyboardAvoidingView style={s.flex} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
       <ScrollView contentContainerStyle={s.scrollPad} keyboardShouldPersistTaps="handled">
@@ -406,6 +423,17 @@ function CodeStep({
         <Text style={s.counter}>
           {code.length} {code.length === 1 ? 'character' : 'characters'}
         </Text>
+
+        {preview && (
+          <View style={s.joinPreview}>
+            <Text style={s.joinPreviewLabel}>YOU'RE ABOUT TO JOIN</Text>
+            <Text style={s.joinPreviewName}>{preview.name || 'Unnamed community'}</Text>
+            {preview.organizerLabel ? (
+              <Text style={s.joinPreviewMeta}>Invited by {preview.organizerLabel}</Text>
+            ) : null}
+            <Text style={s.joinPreviewRelay}>🧅 {shortOnion(preview.relayUrl)}</Text>
+          </View>
+        )}
 
         <Pressable style={s.pasteBtn} onPress={onPaste}>
           <Text style={s.pasteBtnText}>📋  Paste from clipboard</Text>
@@ -993,6 +1021,14 @@ const s = StyleSheet.create({
   pasteBtnText: {fontSize: 14, fontWeight: weight.semibold, color: colors.textPrimary},
   reassure: {textAlign: 'center', marginTop: 16, fontSize: 12.5, color: colors.textMuted},
   errorCenter: {textAlign: 'center', marginTop: 14, fontSize: 13, color: colors.danger},
+
+  // Join confirmation: what the parsed code resolves to (community / organizer / relay onion),
+  // so Connect is an informed choice rather than a blind hand-off.
+  joinPreview: {marginTop: 14, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.borderLight, borderRadius: 14, paddingHorizontal: 16, paddingVertical: 13, gap: 3},
+  joinPreviewLabel: {fontSize: 10.5, fontWeight: weight.bold, letterSpacing: 0.8, color: colors.textMuted, marginBottom: 1},
+  joinPreviewName: {fontSize: 15, fontWeight: weight.bold, color: colors.textPrimary},
+  joinPreviewMeta: {fontSize: 13, color: colors.textSecondary},
+  joinPreviewRelay: {fontSize: 12, color: colors.textMuted, fontFamily: fonts.mono, marginTop: 2},
 
   // Connecting
   connectWrap: {flex: 1, paddingHorizontal: 30, paddingBottom: 30, justifyContent: 'center', alignItems: 'center'},

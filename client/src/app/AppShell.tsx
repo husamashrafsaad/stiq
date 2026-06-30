@@ -89,11 +89,10 @@ export interface AppShellProps {
   /** Called on any user interaction; resets the auto-lock inactivity timer. */
   onUserActivity?: () => void;
   onSubmit: (content: string, tags: string[], title?: string, label?: import('../feed/labels').PostLabel, contentWarning?: string) => void;
+  /** No.5: promote a channel post into a feed thread (publishes a feed post + marks the channel message). */
+  onPromoteChannelPost?: (message: import('nostr-tools/pure').Event, content: string, tags: string[], title?: string, label?: import('../feed/labels').PostLabel, contentWarning?: string) => void;
   onSendDm: (peer: string, text: string, replyTo?: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
-  onVotePoll?: (pollId: string, optionIds: string[]) => void;
-  onCreatePoll?: (question: string, options: {id: string; label: string}[], type: 'singlechoice' | 'multiplechoice', endsAt?: number) => void;
-  onUploadImage?: (base64: string) => Promise<import('../nostr/imeta').ImageMeta>;
   onCreateChannel: (meta: ChannelMetadata) => void;
   onPostToChannel: (channelId: string, content: string) => void;
   /** Author: edit one of your broadcasts in place (position-preserving). */
@@ -186,8 +185,6 @@ export interface AppShellProps {
   allowVoice?: boolean;
   /** Publish a recorded voice message. */
   onPostVoice?: (voice: import('../feed/voice').VoiceMessage) => Promise<void> | void;
-  /** Last error string from publish (cleared on next successful publish). */
-  lastPublishError?: string;
   /** Post IDs bookmarked by the current user. */
   bookmarkedPostIds?: readonly string[];
   /** Post ids a moderator has locked (composer closed). */
@@ -278,11 +275,9 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onRetry={props.onRetry}
           onCancelSend={props.onCancelSend}
           onSubmit={props.onSubmit}
-          onUploadImage={props.onUploadImage}
+          onPromoteChannelPost={props.onPromoteChannelPost}
           onSendDm={props.onSendDm}
           onVote={props.onVote}
-          onVotePoll={props.onVotePoll}
-          onCreatePoll={props.onCreatePoll}
           onCreateChannel={props.onCreateChannel}
           subscribedChannelIds={props.subscribedChannelIds}
           onSubscribeChannel={props.onSubscribeChannel}
@@ -342,7 +337,6 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           ranking={props.ranking}
           allowVoice={props.allowVoice}
           onPostVoice={props.onPostVoice}
-          lastPublishError={props.lastPublishError}
           bookmarkedPostIds={props.bookmarkedPostIds}
           lockedPostIds={props.lockedPostIds}
           pinnedPostIds={props.pinnedPostIds}

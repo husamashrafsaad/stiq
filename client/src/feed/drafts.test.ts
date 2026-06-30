@@ -1,4 +1,4 @@
-import {DraftStore, newDraftId} from './drafts';
+import {DraftStore, newDraftId, draftLocationLabel, inProgressDraftId} from './drafts';
 import {InMemorySecureStorage} from '../keys/keystore';
 
 describe('DraftStore', () => {
@@ -32,5 +32,49 @@ describe('DraftStore', () => {
   it('returns empty array with null storage', async () => {
     const store = new DraftStore(null);
     expect(await store.all()).toEqual([]);
+  });
+
+  it('round-trips a channel-located draft (No.7)', async () => {
+    const store = new DraftStore(new InMemorySecureStorage());
+    const id = newDraftId();
+    await store.save({
+      id,
+      title: '',
+      content: 'wip channel post',
+      tags: [],
+      savedAt: 1,
+      location: {kind: 'channel', channelId: 'chan1', channelType: 'public', channelName: '#general'},
+    });
+    const all = await store.all();
+    expect(all[0]!.location).toEqual({
+      kind: 'channel',
+      channelId: 'chan1',
+      channelType: 'public',
+      channelName: '#general',
+    });
+  });
+});
+
+describe('draftLocationLabel', () => {
+  it('labels the feed (incl. legacy drafts with no location)', () => {
+    expect(draftLocationLabel()).toBe('Feed');
+    expect(draftLocationLabel({kind: 'feed'})).toBe('Feed');
+  });
+
+  it('labels each channel type', () => {
+    expect(draftLocationLabel({kind: 'channel', channelId: 'c', channelType: 'public', channelName: '#g'})).toBe('#g · public channel');
+    expect(draftLocationLabel({kind: 'channel', channelId: 'c', channelType: 'private', channelName: 'Crew'})).toBe('Crew · private group');
+    expect(draftLocationLabel({kind: 'channel', channelId: 'c', channelType: 'broadcast', channelName: 'News'})).toBe('News · broadcast');
+    expect(draftLocationLabel({kind: 'channel', channelId: 'c', channelType: 'dm', channelName: '@bob'})).toBe('@bob · DM');
+  });
+});
+
+describe('inProgressDraftId', () => {
+  it('is stable per location so the editor restores unsaved text on reopen (No.7)', () => {
+    expect(inProgressDraftId()).toBe('inprogress:feed');
+    expect(inProgressDraftId({kind: 'feed'})).toBe('inprogress:feed');
+    const loc = {kind: 'channel', channelId: 'c1', channelType: 'public', channelName: '#g'} as const;
+    expect(inProgressDraftId(loc)).toBe('inprogress:public:c1');
+    expect(inProgressDraftId(loc)).toBe(inProgressDraftId(loc));
   });
 });

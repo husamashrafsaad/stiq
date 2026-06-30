@@ -7,8 +7,8 @@
  * Channel-vs-group differences are passed in as plain props (commentsEnabled, onTogglePin,
  * onToggleReplies, onPostComment, …) — this component never branches on protocol.
  */
-import React, {useMemo, useState} from 'react';
-import {Alert, Clipboard, Modal, Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
+import React, {useState} from 'react';
+import {Alert, Clipboard, Modal, Pressable, StyleSheet, Text, View} from 'react-native';
 import type {Event} from 'nostr-tools/pure';
 import {nip19} from 'nostr-tools';
 import type {SendStatus} from '../../nostr/outbox';
@@ -18,10 +18,9 @@ import type {EmojiTally} from '../reactions';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {SendProgress} from '../../feed/components/SendProgress';
 import {decodeNameHeader} from '../../profile/displayName';
-import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
+import {colors, space, radius, weight} from '../../ui/theme';
 import {colors as ct, ctType, ctTracking, ctRadius, ctSpace, ctWeight} from '../tokens';
 import {
-  CommentThread,
   MessageBody,
   MessageCard,
   MessageFooter,
@@ -29,6 +28,8 @@ import {
   npubFor,
   relativeTime,
 } from './primitives';
+import {promotedFeedId} from '../promote';
+import {inlineVoiceSummary} from '../../feed/voice';
 
 export interface BroadcastCardProps {
   event: Event;
@@ -73,9 +74,11 @@ export interface BroadcastCardProps {
   /** Pinned posts collapse to a bar until expanded (channels only). */
   pinnedExpanded?: boolean;
   onTogglePinExpand?: () => void;
-  /** Owner/admin: open/close this post's replies. `repliesOn` drives the row label/icon. */
-  repliesOn?: boolean;
-  onToggleReplies?: () => void;
+  /** Author (No.5): promote this channel post into a real feed thread ("enable replies"). Author-only;
+      hidden once the post is already promoted. */
+  onEnableReplies?: () => void;
+  /** Open the feed thread this post was promoted to — set when the post carries a `promoted` tag. */
+  onOpenPromoted?: (feedId: string) => void;
   onSaveToEmbed?: () => void;
   onMuteAuthor?: () => void;
   onReport?: () => void;
@@ -92,12 +95,6 @@ export const BroadcastCard = React.memo(function BroadcastCard({
   onCancel,
   reactions,
   onReact,
-  commentsEnabled,
-  commentCount,
-  onGetThread,
-  onPostComment,
-  getCommentAuthorName,
-  getCommentAuthorGradient,
   canModerate,
   onModerate,
   onLookupEvent,
@@ -110,15 +107,13 @@ export const BroadcastCard = React.memo(function BroadcastCard({
   onTogglePin,
   pinnedExpanded,
   onTogglePinExpand,
-  repliesOn,
-  onToggleReplies,
+  onEnableReplies,
+  onOpenPromoted,
   onSaveToEmbed,
   onMuteAuthor,
   onReport,
 }: BroadcastCardProps): React.JSX.Element {
-  const [expanded, setExpanded] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [commentDraft, setCommentDraft] = useState('');
 
   const copyLink = (): void => {
     try {
@@ -127,24 +122,16 @@ export const BroadcastCard = React.memo(function BroadcastCard({
     } catch { /* encoding can't realistically fail for a valid id */ }
   };
   const act = (fn?: () => void) => () => { setMenuOpen(false); fn?.(); };
-  // Fetch the thread (a store scan) ONLY while expanded; the count badge uses the bulk prop.
-  const fullThread = useMemo(
-    () => (expanded && onGetThread ? onGetThread(event.id) : null),
-    [expanded, event.id, onGetThread],
-  );
-
-  const submitComment = (): void => {
-    if (commentDraft.trim() && onPostComment) {
-      onPostComment(commentDraft.trim());
-      setCommentDraft('');
-    }
-  };
 
   const npub = npubFor(event.pubkey);
+  // No.5: a promoted post has been turned into a feed thread; its tap opens that thread (not the
+  // in-channel detail), it shows a "shared to the feed" frame, and it can no longer be edited.
+  const promoted = promotedFeedId(event);
+  const openTarget = promoted && onOpenPromoted ? () => onOpenPromoted(promoted) : onOpenMessage;
 
   // The pinned post collapses to a compact bar until tapped (only the pinned post collapses).
   if (isPinned && !pinnedExpanded) {
-    const preview = decodeNameHeader(event.content).text.replace(/\s+/g, ' ').trim();
+    const preview = inlineVoiceSummary(decodeNameHeader(event.content).text);
     return (
       <Pressable style={s.pinnedCollapsed} onPress={onTogglePinExpand}>
         <Text style={s.pinnedLabel}>📌 Pinned</Text>
@@ -161,7 +148,7 @@ export const BroadcastCard = React.memo(function BroadcastCard({
       authorName={authorName?.trim()}
       authorGradient={authorGradient}
       authorTrailing={authorTrailing}
-      onPress={onOpenMessage}>
+      onPress={openTarget}>
       {isPinned && (
         <Pressable style={s.pinnedToggleRow} onPress={onTogglePinExpand} hitSlop={6}>
           <Text style={s.pinnedLabel}>📌 Pinned</Text>
@@ -169,17 +156,15 @@ export const BroadcastCard = React.memo(function BroadcastCard({
         </Pressable>
       )}
       <MessageBody content={event.content} onLookupEvent={onLookupEvent} onOpenRef={onOpenRef} />
+      {promoted && (
+        <Pressable style={s.promotedBanner} onPress={() => onOpenPromoted?.(promoted)}>
+          <Text style={s.promotedBadge}>💬 SHARED TO THE FEED</Text>
+          <Text style={s.promotedHint}>Tap to open the discussion →</Text>
+        </Pressable>
+      )}
       <MessageFooter
         time={relativeTime(event.created_at) + (edited ? ' · edited' : '')}
         leading={<ReactionChips inline reactions={reactions} onReact={onReact} />}
-        comment={
-          commentsEnabled && onGetThread
-            ? {
-                label: expanded ? '▲ comments' : `💬 ${commentCount > 0 ? commentCount : 'reply'}`,
-                onPress: () => setExpanded(e => !e),
-              }
-            : undefined
-        }
         trailing={<SendProgress status={status} onRetry={onRetry} onCancel={onCancel} size={14} />}
         onMenu={() => setMenuOpen(true)}
       />
@@ -191,7 +176,7 @@ export const BroadcastCard = React.memo(function BroadcastCard({
           <Pressable style={s.menuRow} onPress={act(copyLink)}>
             <Text style={s.menuIcon}>🔗</Text><Text style={s.menuLabel}>Copy link</Text>
           </Pressable>
-          {isMine && onEdit && (
+          {isMine && onEdit && !promoted && (
             <Pressable style={s.menuRow} onPress={act(onEdit)}>
               <Text style={s.menuIcon}>✏️</Text><Text style={s.menuLabel}>Edit</Text>
             </Pressable>
@@ -202,10 +187,10 @@ export const BroadcastCard = React.memo(function BroadcastCard({
               <Text style={s.menuLabel}>{isPinned ? 'Unpin from channel' : 'Pin to channel'}</Text>
             </Pressable>
           )}
-          {onToggleReplies && (
-            <Pressable style={s.menuRow} onPress={act(onToggleReplies)}>
-              <Text style={s.menuIcon}>{repliesOn ? '🔕' : '💬'}</Text>
-              <Text style={s.menuLabel}>{repliesOn ? 'Turn off replies' : 'Turn on replies'}</Text>
+          {isMine && onEnableReplies && !promoted && (
+            <Pressable style={s.menuRow} onPress={act(onEnableReplies)}>
+              <Text style={s.menuIcon}>💬</Text>
+              <Text style={s.menuLabel}>Enable replies (post to the feed)</Text>
             </Pressable>
           )}
           {onSaveToEmbed && (
@@ -239,41 +224,6 @@ export const BroadcastCard = React.memo(function BroadcastCard({
           </Pressable>
         </View>
       </Modal>
-      {expanded && (
-        <View style={s.commentSection}>
-          {fullThread && fullThread.length > 0 ? (
-            <CommentThread
-              nodes={fullThread}
-              canModerate={canModerate}
-              onModerate={onModerate}
-              getAuthorName={getCommentAuthorName}
-              getAuthorGradient={getCommentAuthorGradient}
-            />
-          ) : (
-            <Text style={s.noComments}>No replies yet.</Text>
-          )}
-          {onPostComment && commentsEnabled && (
-            <View style={s.commentComposer}>
-              <TextInput
-                style={s.commentInput}
-                value={commentDraft}
-                onChangeText={setCommentDraft}
-                placeholder="Reply…"
-                placeholderTextColor={colors.textMuted}
-                multiline
-                blurOnSubmit={false}
-              />
-              <Pressable
-                style={[s.commentSendBtn, !commentDraft.trim() && s.commentSendBtnDisabled]}
-                onPress={submitComment}
-                disabled={!commentDraft.trim()}
-              >
-                <Text style={s.commentSendBtnText}>↑</Text>
-              </Pressable>
-            </View>
-          )}
-        </View>
-      )}
     </MessageCard>
   );
 }, (prev, next) => {
@@ -292,14 +242,12 @@ export const BroadcastCard = React.memo(function BroadcastCard({
   return (
     prev.event.id === next.event.id &&
     prev.event.content === next.event.content &&
+    promotedFeedId(prev.event) === promotedFeedId(next.event) &&
     prev.edited === next.edited &&
     prev.isMine === next.isMine &&
     prev.status === next.status &&
-    prev.commentCount === next.commentCount &&
     prev.canModerate === next.canModerate &&
     prev.authorName === next.authorName &&
-    prev.commentsEnabled === next.commentsEnabled &&
-    prev.repliesOn === next.repliesOn &&
     prev.isPinned === next.isPinned &&
     prev.pinnedExpanded === next.pinnedExpanded &&
     prev.showAuthor === next.showAuthor &&
@@ -359,29 +307,19 @@ const s = StyleSheet.create({
   menuIcon: {fontSize: 16, width: 22, textAlign: 'center'},
   menuLabel: {fontSize: 16, color: colors.textPrimary},
   menuDanger: {color: colors.danger},
-  // ── expandable reply thread ──
-  commentSection: {
+  // ── promoted-to-feed frame (No.5) ──
+  promotedBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
     marginTop: space.sm,
-    paddingTop: space.sm,
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
+    paddingVertical: 9,
+    paddingHorizontal: 12,
+    backgroundColor: colors.accentSoft,
+    borderRadius: radius.sm,
+    borderWidth: 1,
+    borderColor: colors.accent,
   },
-  noComments: {fontSize: typeScale.label, color: colors.textMuted, marginBottom: space.sm},
-  commentComposer: {flexDirection: 'row', alignItems: 'center', gap: space.xs, marginTop: space.xs},
-  commentInput: {
-    flex: 1,
-    backgroundColor: colors.surface,
-    borderRadius: radius.pill,
-    paddingHorizontal: space.md,
-    paddingVertical: 6,
-    color: colors.textPrimary,
-    fontSize: typeScale.label,
-  },
-  commentSendBtn: {
-    width: 28, height: 28, borderRadius: 14,
-    backgroundColor: colors.accent,
-    alignItems: 'center', justifyContent: 'center',
-  },
-  commentSendBtnDisabled: {opacity: 0.4},
-  commentSendBtnText: {color: colors.onAccent, fontSize: 14, fontWeight: weight.bold},
+  promotedBadge: {fontSize: 11, fontWeight: weight.bold, letterSpacing: 0.6, color: colors.accent},
+  promotedHint: {fontSize: 12, color: colors.textSecondary},
 });
