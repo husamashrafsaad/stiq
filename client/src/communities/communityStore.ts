@@ -18,6 +18,10 @@
 import type {SecureStorage} from '../keys/keystore';
 import type {Community} from '../onboarding/community';
 import type {TagPolicy} from '../feed/tagPolicy';
+import type {LabelConfig} from '../feed/labels';
+import type {PostRules} from '../feed/postRules';
+import type {ReasonsConfig} from '../moderation/reasons';
+import type {RankingConfig} from '../feed/sort';
 
 export interface EnrolledCommunity {
   /** Stable id = the relay onion host (same relay ⇒ same community). */
@@ -29,6 +33,16 @@ export interface EnrolledCommunity {
   organizerLabel?: string;
   /** Tag policy set by the organizer (embedded in the join code; updated live via kind-30078). */
   tagPolicy?: TagPolicy;
+  /** Organizer-defined post labels (updated live via kind-30078 d=stiq:labels). */
+  labels?: LabelConfig;
+  /** Organizer-defined per-post-type rules (updated live via kind-30078 d=stiq:post-rules). */
+  postRules?: PostRules;
+  /** created_at of the active post-rules doc (auto-moderation retroactivity boundary). */
+  postRulesAt?: number;
+  /** Organizer-defined moderation reason buckets (updated live via kind-30078 d=stiq:reasons). */
+  reasons?: ReasonsConfig;
+  /** Organizer-tuned Rising ranking (updated live via kind-30078 d=stiq:ranking). */
+  ranking?: RankingConfig;
 }
 
 const LIST_KEY = 'stiq.communities.list';

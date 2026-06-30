@@ -68,6 +68,8 @@ export interface GuideAndLogProps {
   guideTitle?: string;
   /** Unix-seconds the guide was last published (for the "updated 2d ago" footer). */
   guideUpdatedAt?: number;
+  /** Organizer announcement banner (kind-30078 stiq:community); shown atop the Log tab. */
+  announcementText?: string;
   /** Full moderator-action log, newest first. */
   entries?: ModLogEntry[];
   /** Resolve a peer's display name + gradient identity for rendering. */
@@ -170,6 +172,10 @@ function actionShape(action: ModAction, targetType: ModTargetType): {
       return {glyph: '📌', label: 'Pinned a note', cat: 'post', status: 'Pinned'};
     case 'unpin':
       return {glyph: '📌', label: 'Unpinned a note', cat: 'post', status: 'Unpinned'};
+    case 'ban':
+      return {glyph: '🚫', label: 'Banned a member', cat: 'other', status: 'Banned'};
+    case 'unban':
+      return {glyph: '↩️', label: 'Lifted a ban', cat: 'other', status: 'Restored'};
   }
 }
 
@@ -195,7 +201,7 @@ function buildRows(
   return entries.map(e => {
     const shape = actionShape(e.action, e.targetType);
     const modProfile = getProfile?.(e.moderatorPubkey);
-    const modName = modProfile?.name?.trim() || shortNpub(e.moderatorNpub);
+    const modName = e.auto ? 'Automatic' : modProfile?.name?.trim() || shortNpub(e.moderatorNpub);
 
     // For user targets the "author" is the removed member; their pubkey is the target itself.
     const authorPubkey = e.targetAuthorPubkey ?? (e.targetType === 'user' ? e.target : undefined);
@@ -587,6 +593,7 @@ export function GuideAndLog({
   guideText,
   guideTitle = 'Community standing rules',
   guideUpdatedAt,
+  announcementText,
   entries = [],
   getProfile,
   onOpenPost,
@@ -639,6 +646,20 @@ export function GuideAndLog({
   return (
     <View style={s.root}>
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={s.scroll}>
+        {/* organizer announcement — an ephemeral notice, separate from the standing rules */}
+        {!!announcementText && (
+          <View
+            style={{
+              backgroundColor: 'rgba(79,142,236,0.12)',
+              borderColor: 'rgba(79,142,236,0.35)',
+              borderWidth: 1,
+              borderRadius: 10,
+              padding: 12,
+              marginBottom: 12,
+            }}>
+            <Text style={{color: '#9ecbff', fontSize: 14, fontWeight: '600'}}>📣 {announcementText}</Text>
+          </View>
+        )}
         {/* organizer standing rules */}
         {!!guideText && (
           <GuideCard

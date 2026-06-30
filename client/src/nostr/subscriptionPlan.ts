@@ -185,16 +185,17 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
     }
 
     // 4. Organizer config: fetch the organizer's kind-30078 events for live updates. The
-    //    organizer publishes THREE addressable docs under this kind — d="stiq:moderators"
-    //    (the moderator roster), d="stiq:limits" (rate-limit policy), and d="stiq:tag-policy".
-    //    A bare limit:1 would only return whichever was published most recently, so the others
-    //    (notably the moderator roster) would never reach members — moderation wouldn't propagate.
-    //    Fetch enough to cover all current addressable versions (the relay keeps the latest per d).
+    //    organizer publishes several addressable docs under this kind, one per `d` tag —
+    //    stiq:moderators, stiq:limits, stiq:tag-policy, stiq:labels, stiq:post-rules,
+    //    stiq:reasons, … A bare limit:1 would only return whichever was published most recently,
+    //    so the others (notably the moderator roster) would never reach members — moderation
+    //    wouldn't propagate. Fetch enough to cover all current addressable docs (the relay keeps
+    //    the latest per d), with headroom for new config types.
     const organizerPubkey = opts.getOrganizerPubkey?.();
     if (organizerPubkey) {
       subs.push({
         subId: 'org-config',
-        filter: {kinds: [KIND_TAG_POLICY], authors: [organizerPubkey], limit: 10},
+        filter: {kinds: [KIND_TAG_POLICY], authors: [organizerPubkey], limit: 30},
       });
     }
 

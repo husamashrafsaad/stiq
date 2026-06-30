@@ -7,6 +7,7 @@ import {nip19} from 'nostr-tools';
 import type {Event} from 'nostr-tools/pure';
 import type {EventStore} from '../nostr/store';
 import {buildModeratedFeed} from '../moderation/filter';
+import type {AutoModConfig} from '../moderation/autoModeration';
 import {postTags} from './tags';
 import {scoreReactions, myVote as myVoteFor, reactionTarget, type VoteDirection} from './voting';
 import {LABEL_NAMESPACE, isPostLabel, type PostLabel} from './labels';
@@ -179,8 +180,10 @@ export function buildFeed(
   /** Live moderator overlay: re-tag label overrides applied per item. (Pin-to-top ordering is
    *  applied at the display layer after the hot/new sort, not here.) */
   modOverlay?: ModerationOverlay,
+  /** Organizer rule config; when present, posts the rules auto-hide are dropped from the feed. */
+  autoCfg?: AutoModConfig,
 ): Feed {
-  const {visible, moderationLog} = buildModeratedFeed(store, npubs);
+  const {visible, moderationLog} = buildModeratedFeed(store, npubs, autoCfg);
 
   // Pass 1: learn every author's embedded display name + gradient (claim time = event created_at)
   // BEFORE resolving any item, so longest-held-wins (names) and first-claim-wins (gradients)
