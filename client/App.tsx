@@ -27,6 +27,7 @@ import {ErrorBoundary} from './src/app/ErrorBoundary';
 import {createTorManager} from './src/tor';
 import type {ConnectionState} from './src/connection';
 import {AppShell} from './src/app';
+import {SplashScreen} from './src/app/screens/SplashScreen';
 import {AppRuntime, type AppSnapshot} from './src/app/AppRuntime';
 import {InMemoryEventStore, PersistentEventStore} from './src/nostr/store';
 import {createEncryptedEventStore} from './src/nostr/sqliteFactory';
@@ -127,6 +128,10 @@ function App(): React.JSX.Element {
   // retry, reset to false once connected. Gates the overlay so it never flashes on silent recovers.
   const [showConnecting, setShowConnecting] = useState(true);
   const [snapshot, setSnapshot] = useState<AppSnapshot>(INITIAL);
+  // False until AppRuntime.init() has read the keystore and emitted the real enrolled state. The
+  // initial snapshot defaults to enrolled:false, so without this gate an already-enrolled user
+  // would see a flash of the onboarding welcome on every cold start before the lock screen appears.
+  const [hydrated, setHydrated] = useState(false);
   const [incomingJoinCode, setIncomingJoinCode] = useState<string | null>(null);
   const runtimeRef = useRef<AppRuntime | null>(null);
   /** Set during setup() once the Tor manager exists — runs the automated enroll exchange. */
@@ -997,7 +1002,9 @@ function App(): React.JSX.Element {
       }
 
       void runCascade();
-      void runtime.init();
+      // init() sets the real enrolled state (keystore read) and emits before it resolves; flip
+      // `hydrated` once it settles so the splash hands off straight to the correct screen.
+      void runtime.init().finally(() => { if (!disposed) setHydrated(true); });
     };
     void setup();
 
@@ -1051,6 +1058,13 @@ function App(): React.JSX.Element {
       [{text: 'OK'}],
     );
   }, []);
+
+  // Hold the splash until the runtime knows the real enrolled state, so onboarding never flashes
+  // for an already-enrolled user on cold start. By the time init() settles it has already emitted
+  // the real snapshot, so the splash hands off directly to the lock screen (or onboarding).
+  if (!hydrated) {
+    return <SplashScreen />;
+  }
 
   return (
     <AppShell
