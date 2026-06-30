@@ -53,3 +53,19 @@ export function bannedAuthors(
   }
   return out;
 }
+
+/** A banned user plus their pubkey — the array shape the moderator console renders. */
+export interface BannedMember extends BanInfo {
+  pubkey: string;
+}
+
+/** Active bans as an array (newest first), for the moderator console's "Banned members" list. */
+export function bannedMembers(
+  store: EventStore,
+  npubs: readonly string[] | undefined,
+  nowSec: number,
+): BannedMember[] {
+  return [...bannedAuthors(store, npubs, nowSec).entries()]
+    .map(([pubkey, info]) => ({pubkey, ...info}))
+    .sort((a, b) => b.since - a.since);
+}

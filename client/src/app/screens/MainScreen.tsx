@@ -75,6 +75,10 @@ import {decodeNameHeader} from '../../profile/displayName';
 import type {GradientSpec} from '../../media/gradient';
 import {GuideAndLog, type LogPostOpenInfo} from './GuideAndLog';
 import {LogPostView} from './LogPostView';
+import {ModeratorConsole} from '../../moderation/components/ModeratorConsole';
+import type {ModScope} from '../../moderation/organizerConfig';
+import type {PendingReport} from '../../moderation/queue';
+import type {BannedMember} from '../../moderation/bans';
 import type {PinnedCommentHistory} from '../../feed/pinned';
 import type {DraftStoreApi, Draft} from '../../feed/drafts';
 import {labelMetaFor, DEFAULT_LABELS, type PostLabel, type LabelConfig} from '../../feed/labels';
@@ -88,6 +92,16 @@ export interface MainScreenProps {
   channels: Channel[];
   currentUserPubkey: string | null;
   isModerator: boolean;
+  /** The current user's organizer-granted moderator scopes (gates console actions). */
+  modScopes?: readonly ModScope[];
+  /** Member reports awaiting moderator review (moderator console). */
+  onGetPendingReports?: () => PendingReport[];
+  /** Currently-banned members (moderator console). */
+  onGetBannedMembers?: () => BannedMember[];
+  /** Lift a ban on a user (moderator console). */
+  onModeratorUnban?: (pubkey: string) => void;
+  /** Per-action moderator rate-limit pre-check (null = free to act). */
+  onCheckModLimit?: (action: string) => string | null;
   sendStatus: ReadonlyMap<string, SendStatus>;
   connection: ConnectionState;
   onUserActivity?: () => void;
@@ -268,6 +282,11 @@ export function MainScreen({
   channels,
   currentUserPubkey,
   isModerator,
+  modScopes = [],
+  onGetPendingReports,
+  onGetBannedMembers,
+  onModeratorUnban,
+  onCheckModLimit,
   sendStatus,
   connection,
   onUserActivity,
@@ -428,6 +447,8 @@ export function MainScreen({
   const [replyTarget, setReplyTarget] = useState<CommentNode | null>(null);
   /** The mod-log entry whose full-post view (Overlay B) is open, or null. */
   const [logPostInfo, setLogPostInfo] = useState<LogPostOpenInfo | null>(null);
+  /** Whether the moderator console (reports queue + bans) is open — moderators only. */
+  const [modConsoleOpen, setModConsoleOpen] = useState(false);
 
   const openDrafts = async (): Promise<void> => {
     if (!draftStore) return;
@@ -631,6 +652,16 @@ export function MainScreen({
   const announcement = useMemo(() => (tab === 'log' ? onGetAnnouncement?.() ?? null : null), [tab, feed]);
   // Mod log is a full store scan — compute only while the Log tab is open, once per snapshot.
   const modLog = useMemo(() => (tab === 'log' ? onGetModLog?.() ?? [] : []), [tab, feed]);
+  // Moderator console data (member-report queue + active bans). Also store scans, so compute only
+  // on the Log tab — where the console is opened from — and once per snapshot (keyed on feed).
+  const pendingReports = useMemo(
+    () => (tab === 'log' ? onGetPendingReports?.() ?? [] : []),
+    [tab, feed],
+  );
+  const bannedMembers = useMemo(
+    () => (tab === 'log' ? onGetBannedMembers?.() ?? [] : []),
+    [tab, feed],
+  );
   // The original post + thread behind the open mod-log entry (Overlay B). Resolved lazily.
   const logPost = useMemo(
     () => (logPostInfo && onGetLogPost ? onGetLogPost(logPostInfo.targetId) : null),
@@ -688,9 +719,11 @@ export function MainScreen({
         getProfile={onGetProfile}
         onOpenLogPost={info => setLogPostInfo(info)}
         onRestore={onModerationRestore}
+        onOpenModTools={isModerator ? () => setModConsoleOpen(true) : undefined}
+        pendingReportCount={pendingReports.length}
       />
     );
-  }, [tab, isModerator, guide, modLog]);
+  }, [tab, isModerator, guide, modLog, pendingReports.length]);
   /* eslint-enable react-hooks/exhaustive-deps */
 
   // Feed chrome (compose bar + sort/tag filters) lives INSIDE the feed list as its header,
@@ -883,6 +916,36 @@ export function MainScreen({
         onClose={() => setKeyBackupOpen(false)}
         onVerifyPin={onVerifyPin}
         onExportPrivkey={onExportPrivkey}
+      />
+
+      {/* Moderator console — opened only from the Log tab's moderator-only entry, and only when
+          the organizer-signed roster makes this user a moderator. Uphold/Ban close the console and
+          hand off to the app-level reason/ban sheets; lift-ban acts in place. */}
+      <ModeratorConsole
+        visible={modConsoleOpen && isModerator}
+        onClose={() => setModConsoleOpen(false)}
+        scopes={modScopes}
+        reports={pendingReports}
+        bans={bannedMembers}
+        getProfile={onGetProfile}
+        checkLimit={onCheckModLimit}
+        onUphold={(targetId, _targetType, author) => {
+          setModConsoleOpen(false);
+          onModeratePost?.(targetId, author ?? '', 'hide');
+        }}
+        onBan={pubkey => {
+          setModConsoleOpen(false);
+          onModeratePost?.('', pubkey, 'hideUser');
+        }}
+        onUnban={pubkey => onModeratorUnban?.(pubkey)}
+        onViewPost={targetId => {
+          setModConsoleOpen(false);
+          const item = feed.items.find(f => f.id === targetId) ?? onGetLogPost?.(targetId)?.item ?? null;
+          if (item) {
+            setTab('feed');
+            setOpenPost(item);
+          }
+        }}
       />
 
       {/* Custom date-range dialog for search */}
