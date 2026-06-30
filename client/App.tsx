@@ -772,16 +772,14 @@ function App(): React.JSX.Element {
 
       // Apply a just-changed connection mode (or a manual Retry): a full Tor restart under the
       // freshly-saved prefs. Unlike forceRelayReconnectRef (which only bounces the relay socket),
-      // this resets the sticky escalation state and clears the warm cache so the OLD mode can't
-      // warm-start the NEW one, then re-enters the single-flight cascade.
+      // this resets the sticky in-session escalation so the new mode starts fresh, then re-enters
+      // the single-flight cascade. It deliberately KEEPS the last-working bridge cache + prefetched
+      // bridges: warm-starting the set that just connected is the fastest, most reliable path —
+      // exactly what we want when the user lands on Automatic after trying other modes.
       applyTorPrefsRef.current = (): void => {
         bridgeStartTier = -1;
         activeTier = -1;
         relayFailureStreak = 0;
-        freshBridgesRef.current = [];
-        if (secureStorage) {
-          void clearCachedBridges(secureStorage);
-        }
         desiredConnected = true;
         setShowConnecting(true);
         // If a cascade is mid-flight, ask it to re-loop under the new prefs (the single-flight

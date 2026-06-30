@@ -10,7 +10,7 @@
  * The app stays Tor-only — there is no "off" option here; "Direct" is direct *Tor*.
  */
 import React, {useEffect, useState} from 'react';
-import {Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
+import {Linking, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
 import {colors, radius, space, type as typeScale, weight, type Palette} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
 import {describeConnection, type ConnectionState} from '../../connection';
@@ -48,6 +48,20 @@ const TRANSPORT_LABEL: Record<TransportType, string> = {
   obfs4: 'obfs4',
   snowflake: 'Snowflake',
 };
+
+/** Where a user can request their own fresh obfs4/webtunnel bridges to paste below. */
+const BRIDGE_SOURCES: readonly {label: string; url: string}[] = [
+  {label: 'Telegram — @GetBridgesBot  (send /obfs4 or /webtunnel)', url: 'https://t.me/GetBridgesBot'},
+  {label: 'Web — bridges.torproject.org', url: 'https://bridges.torproject.org/'},
+  {
+    label: 'Email — bridges@torproject.org',
+    url: 'mailto:bridges@torproject.org?subject=get%20transport%20obfs4&body=get%20transport%20obfs4',
+  },
+];
+
+function openBridgeSource(url: string): void {
+  void Linking.openURL(url).catch(() => undefined);
+}
 
 export interface ConnectionSheetProps {
   visible: boolean;
@@ -241,6 +255,21 @@ export function ConnectionSheet({
                 />
                 <Text style={[s.hint, {color: bridgeHintColor}]}>{bv.message}</Text>
 
+                <Text style={[s.advLabel, {color: c.textPrimary}]}>Where to get bridges</Text>
+                <Text style={[s.advSub, {color: c.textSecondary}]}>
+                  Request fresh obfs4 or webtunnel bridges from Tor, then paste them above. Opens
+                  outside Stiq.
+                </Text>
+                {BRIDGE_SOURCES.map(src => (
+                  <Pressable
+                    key={src.url}
+                    style={s.linkRow}
+                    onPress={() => openBridgeSource(src.url)}
+                    android_ripple={{color: '#ffffff10'}}>
+                    <Text style={[s.link, {color: c.link}]}>↗ {src.label}</Text>
+                  </Pressable>
+                ))}
+
                 <Text style={[s.advLabel, {color: c.textPrimary}]}>Connection timeout</Text>
                 <Text style={[s.advSub, {color: c.textSecondary}]}>
                   Seconds to wait before giving up on an attempt. Blank = automatic.
@@ -348,6 +377,8 @@ const s = StyleSheet.create({
     minHeight: 92,
   },
   hint: {fontSize: typeScale.caption, marginTop: 2},
+  linkRow: {paddingVertical: 5},
+  link: {fontSize: typeScale.label, fontWeight: weight.medium},
   timeoutInput: {
     borderWidth: 1,
     borderRadius: radius.sm,
