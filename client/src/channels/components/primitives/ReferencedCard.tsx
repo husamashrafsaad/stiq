@@ -8,7 +8,7 @@ import {Pressable, StyleSheet, Text, View} from 'react-native';
 import {nip19} from 'nostr-tools';
 import type {NostrEventSummary} from '../../../ui/NostrLinkPreview';
 import {GradientAvatar} from '../../../ui/GradientAvatar';
-import {decodeNameHeader} from '../../../profile/displayName';
+import {embedFromSummary} from '../../../feed/components/RefEmbed';
 import {colors, ctType, ctTracking, ctWeight, ctRadius, ctAvatar, ctSpace} from '../../tokens';
 import {npubFor, shortNpub} from './format';
 
@@ -38,22 +38,34 @@ export function ReferencedCard({
   onOpenRef?: (id: string) => void;
 }): React.JSX.Element {
   const ref = decodeRef(uri);
-  const summary = ref.id && onLookup ? onLookup(ref.id) : null;
+  // Resolve by direct id (nevent/note) when present, else by the full URI so addressable `naddr`
+  // refs (NIP-23 articles, channels) resolve via the runtime's {kind,author,#d} fetch instead of
+  // sitting forever on the "Referenced post" placeholder.
+  const summary = onLookup ? onLookup(ref.id ?? uri) : null;
+  // Reuse the feed embed's display mapping: prefers a real article title, strips inline nostr
+  // tokens, guards against surfacing a raw bech32 URI as the title, and labels by resolved kind.
+  const view = embedFromSummary(summary);
+  const kind = summary?.kind ?? ref.kind;
+  const label = view
+    ? view.kind.toUpperCase()
+    : kind === 1111
+    ? 'REFERENCED COMMENT'
+    : kind === 30311
+    ? 'REFERENCED CHANNEL'
+    : 'REFERENCED POST';
+  const title = view?.title ?? 'Referenced post';
+  const snippet = view?.snip ?? '';
   const authorPubkey = summary?.pubkey || ref.pubkey || '';
-  const raw = summary ? decodeNameHeader(summary.content).text.replace(/\s+/g, ' ').trim() : '';
-  const kind = summary ? undefined : ref.kind; // summaries don't carry kind; fall back to the ref's
-  const label =
-    kind === 1111 ? 'REFERENCED COMMENT' : kind === 30311 ? 'REFERENCED CHANNEL' : 'REFERENCED POST';
-  const title = raw ? raw.slice(0, 70) : 'Referenced post';
-  const snippet = raw.length > 70 ? raw.slice(70).trim() : '';
   const npub = authorPubkey ? npubFor(authorPubkey) : '';
-  const authorName = summary?.name?.trim() || (npub ? shortNpub(npub, 10, 4) : '');
-  const tappable = !!(onOpenRef && ref.id);
+  const authorName = view?.name || (npub ? shortNpub(npub, 10, 4) : '');
+  // Open the resolved event id (naddr resolves to a concrete id) or the directly-referenced id.
+  const openId = summary?.id ?? ref.id;
+  const tappable = !!(onOpenRef && openId);
   return (
     <Pressable
       style={s.card}
       disabled={!tappable}
-      onPress={tappable ? () => onOpenRef!(ref.id!) : undefined}
+      onPress={tappable ? () => onOpenRef!(openId!) : undefined}
       accessibilityLabel={tappable ? 'open referenced event' : undefined}>
       <Text style={s.label}>{label}</Text>
       <Text style={s.title} numberOfLines={2}>{title}</Text>

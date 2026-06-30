@@ -186,8 +186,6 @@ export interface AppShellProps {
   allowVoice?: boolean;
   /** Publish a recorded voice message. */
   onPostVoice?: (voice: import('../feed/voice').VoiceMessage) => Promise<void> | void;
-  /** Last error string from publish (cleared on next successful publish). */
-  lastPublishError?: string;
   /** Post IDs bookmarked by the current user. */
   bookmarkedPostIds?: readonly string[];
   /** Post ids a moderator has locked (composer closed). */
@@ -340,7 +338,6 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           ranking={props.ranking}
           allowVoice={props.allowVoice}
           onPostVoice={props.onPostVoice}
-          lastPublishError={props.lastPublishError}
           bookmarkedPostIds={props.bookmarkedPostIds}
           lockedPostIds={props.lockedPostIds}
           pinnedPostIds={props.pinnedPostIds}

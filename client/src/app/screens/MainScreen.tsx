@@ -256,8 +256,6 @@ export interface MainScreenProps {
   /** Open/close the group-scoped relay subscription as the group view mounts/unmounts. */
   onOpenGroup?: (groupId: string) => void;
   onCloseGroup?: (groupId: string) => void;
-  /** Relay rejection message from the last failed publish (e.g. rate-limited). */
-  lastPublishError?: string;
   /** NIP-51 kind-10003 bookmarked post ids. */
   bookmarkedPostIds?: readonly string[];
   /** Toggle bookmark state for a post (adds if not bookmarked, removes if already bookmarked). */
@@ -382,7 +380,6 @@ export function MainScreen({
   onGetGroupReplies,
   onOpenGroup,
   onCloseGroup,
-  lastPublishError,
   bookmarkedPostIds = [],
   onToggleBookmark,
   onReportPost,
@@ -781,9 +778,6 @@ export function MainScreen({
           <Text style={{fontSize: 15, color: colors.textMuted}}>✎</Text>
         </View>
       </Pressable>
-      {!!lastPublishError && (
-        <Text style={styles.publishError} numberOfLines={2}>{lastPublishError}</Text>
-      )}
     </View>
   );
 
@@ -2190,14 +2184,6 @@ const styles = StyleSheet.create({
     borderRadius: 10, paddingHorizontal: 13, paddingVertical: 9,
   },
   ctext: {flex: 1, fontSize: 14.5, color: colors.textMuted, fontWeight: '400'},
-  publishError: {
-    marginHorizontal: 14,
-    marginBottom: 6,
-    fontSize: 12.5,
-    color: colors.danger,
-    lineHeight: 17,
-    fontWeight: '400',
-  },
 
   searchBar: {
     flexDirection: 'row',

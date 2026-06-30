@@ -61,10 +61,14 @@ export async function runBackgroundSync(): Promise<void> {
     (secureStorage && (await createEncryptedEventStore(secureStorage))) ??
     new InMemoryEventStore();
 
-  // Talk to the active community's relay (set at enrollment), falling back to the default.
+  // Talk to the active community's relay (set at enrollment). Nothing community-specific is baked
+  // in, so an un-enrolled device has no relay — bail rather than bring Tor up for nothing.
   const relayUrl = secureStorage
     ? await new CommunityStore(secureStorage).activeRelayUrl(RELAY_ONION_WS)
     : RELAY_ONION_WS;
+  if (!relayUrl) {
+    return;
+  }
 
   const manager = createTorManager({transport: 'webtunnel', bootstrapTimeoutMs: 5 * 60_000});
 

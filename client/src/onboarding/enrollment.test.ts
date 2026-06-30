@@ -4,11 +4,16 @@ import {Enrollment, encodeIssuanceResponse, KIND_MEMBERSHIP_BINDING} from './enr
 import {MockBlindRsa} from './blindrsa';
 import {base64ToBytes} from '../util/base64';
 import type {Community} from './community';
-import {RELAY_ONION_WS, ISSUER_PUBLIC_KEY_B64} from '../config';
+
+// Opaque test fixtures. Enrollment is community-agnostic — the relay URL and issuer key flow
+// straight from the join code into the Session, so these only need to round-trip unchanged
+// (MockBlindRsa ignores the issuer key). No build-time community constant is involved.
+const TEST_RELAY = 'ws://3uuljqeievngydytuwjxviz4wjf3pjajqpxjv722pnjtbym5jq7iayyd.onion';
+const TEST_ISSUER_KEY = 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA-test-issuer-key';
 
 const community: Community = {
-  relayUrl: RELAY_ONION_WS,
-  issuerPublicKey: ISSUER_PUBLIC_KEY_B64,
+  relayUrl: TEST_RELAY,
+  issuerPublicKey: TEST_ISSUER_KEY,
 };
 
 const TEST_INVITE = 'STIQ-TEST-0001';
@@ -38,7 +43,7 @@ describe('Enrollment — code-based flow', () => {
     }
     const {session} = result;
 
-    expect(session.relayUrl).toBe(RELAY_ONION_WS);
+    expect(session.relayUrl).toBe(TEST_RELAY);
     expect(session.npub).toBe(nip19.npubEncode(session.pubkey));
     expect(session.credential.token).toHaveLength(32);
 
@@ -73,7 +78,7 @@ describe('Enrollment — code-based flow', () => {
     expect(result.ok).toBe(true);
     if (!result.ok) { return; }
 
-    expect(result.session.relayUrl).toBe(RELAY_ONION_WS);
+    expect(result.session.relayUrl).toBe(TEST_RELAY);
     expect(verifyEvent(result.session.bindingEvent)).toBe(true);
     expect(blinded).not.toEqual(result.session.credential.token);
   });

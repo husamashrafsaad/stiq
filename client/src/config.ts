@@ -46,30 +46,27 @@ export const RELAY_SUPPORTS_NIP29 = true as boolean;
 export const ALLOW_CLEARNET_FALLBACK = false as const;
 
 /**
- * Baked-in community config (single-community build).
- * RELAY_ONION_WS: the relay's hidden service websocket URL.
- * ISSUER_PUBLIC_KEY_B64: base64 DER of the issuer RSA public key (SPKI).
+ * No community is baked into the build. Every community-specific value — which relay to talk
+ * to, which issuer to trust, and which organizer key roots moderation — is carried in the
+ * `stiq:join:1:…` invite code (see onboarding/join.ts), parsed into a `Community`, and persisted
+ * as the active `EnrolledCommunity` (communities/communityStore.ts). The runtime reads those
+ * live values; the constants below are ONLY empty fallbacks for the un-enrolled state.
+ *
+ * RELAY_ONION_WS: relay-URL fallback used before the member has joined anything. Empty means an
+ * un-enrolled app opens no relay connection (it has no community yet); the real relay comes from
+ * the active community at enrollment. A white-label single-community build MAY set this, but the
+ * default ships blank so nothing community-specific is hardcoded.
  */
-export const RELAY_ONION_WS =
-  'ws://3uuljqeievngydytuwjxviz4wjf3pjajqpxjv722pnjtbym5jq7iayyd.onion';
+export const RELAY_ONION_WS = '';
 
 /**
- * Organizer Nostr public key (npub) — the moderation root of trust (PLAN.md §3.4).
- * The organizer dashboard (issuer/) holds the matching secret key and publishes the dynamic
- * moderator roster + rate-limit policy as kind-30078 events signed by this key. Empty until a
- * community generates its organizer key; when empty the client falls back to MODERATOR_NPUBS.
+ * Organizer Nostr public key (npub) fallback — the moderation root of trust (PLAN.md §3.4).
+ * Normally EMPTY: the trust root is the organizer carried in the join code (`op`), stored on the
+ * active community as `organizerPubkey` and resolved live by AppRuntime. When empty (and no
+ * community is active) the client falls back to MODERATOR_NPUBS. A white-label build MAY pin an
+ * organizer here, but the default ships blank.
  */
-export const ORGANIZER_NPUB =
-  'npub1f6wxpd869rgm2j88mqaxkr2mjgk8p9tf62taw5elanvqre82s5qszxwhll';
-
-export const ISSUER_PUBLIC_KEY_B64 =
-  'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxUmEfNBUkOoB341SDMb2' +
-  'mqMPzzBZ47nUJbNMwMyb3YDP7wH6R5JUANvdDkSbFtS80MUul/If/rQfjkPFVgwf' +
-  'WU3ulAXHZazNobptg0pO1rYVLoLsTIZnMR0AUsUzqPp66+FWuDWNKEp760PHRIcf' +
-  '9C07mMAFFP7QITwWp+mms6PXz9/npf1g7l1w8ke9uHabBLY/KRpKp86b44w+nLfW' +
-  'Ht8lFZescFzdq0lu8ad7jEtQLfVtwnZ+YSS4Im2j4eKhticA0Q7uSKacXUnCtS7g' +
-  'xIqYCiEtODhzlCcDqInNarbATNqONvRPFR1sswjoYO77EXvrkv08pCpb+ngIifdH' +
-  'cQIDAQAB';
+export const ORGANIZER_NPUB = '';
 
 // ── Media & links (PLAN.md §3.2 — all remote bytes go through Tor, never the OS stack) ──
 
