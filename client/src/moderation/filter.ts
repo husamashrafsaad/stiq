@@ -18,6 +18,7 @@ import {isModerator, moderatorPubkeySet} from './moderators';
 import {reportedPostId, reportAction, stiqActionOf} from './report';
 import {isStiqComment} from '../feed/comments';
 import {KIND_VOICE_MESSAGE} from '../feed/voice';
+import {autoHiddenPosts, type AutoModConfig} from './autoModeration';
 
 export interface ModerationEntry {
   /** The hidden post. */
@@ -171,8 +172,14 @@ export function filterFeed(
   return {visible, moderationLog};
 }
 
-/** Build the moderated feed straight from the cache (posts + reports + moderator mutes). */
-export function buildModeratedFeed(store: EventStore, npubs?: readonly string[]): ModeratedFeed {
+/** Build the moderated feed straight from the cache (posts + reports + moderator mutes).
+ * When `autoCfg` is given, posts the organizer's rules auto-hide are also dropped from `visible`
+ * (they surface in the mod log via buildModLog). */
+export function buildModeratedFeed(
+  store: EventStore,
+  npubs?: readonly string[],
+  autoCfg?: AutoModConfig,
+): ModeratedFeed {
   // Exclude hybrid kind-1 'stiq-comment' notes — they are comments, not feed posts.
   const raw = store
     .query({kinds: [Kind.Post, Kind.Article, Kind.Poll, KIND_VOICE_MESSAGE]})
@@ -193,5 +200,13 @@ export function buildModeratedFeed(store: EventStore, npubs?: readonly string[])
   }
   posts.push(...latestArticle.values());
   const reports = store.query({kinds: [Kind.Report]});
-  return filterFeed(posts, reports, npubs, moderatorMutedAuthors(store, npubs));
+  const feed = filterFeed(posts, reports, npubs, moderatorMutedAuthors(store, npubs));
+  if (autoCfg) {
+    const auto = autoHiddenPosts(store, autoCfg, npubs);
+    const banned = autoCfg.bannedAuthors;
+    if (auto.size > 0 || (banned && banned.size > 0)) {
+      feed.visible = feed.visible.filter(p => !auto.has(p.id) && !banned?.has(p.pubkey));
+    }
+  }
+  return feed;
 }

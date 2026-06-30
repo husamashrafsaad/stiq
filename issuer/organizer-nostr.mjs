@@ -1,10 +1,12 @@
 /**
  * Organizer Nostr identity + moderation-config publishing (PLAN.md §3.4).
  *
- * The organizer holds ONE Nostr key — the moderation root of trust. It signs two NIP-78
+ * The organizer holds ONE Nostr key — the moderation root of trust. It signs several NIP-78
  * app-data events (kind 30078), which the relay and every client honor only from this key:
- *   - d="stiq:moderators" → current moderator roster (`p` tags)  → grant/withdraw moderators
- *   - d="stiq:limits"     → rate-limit policy (JSON content)     → spam / storage caps
+ *   - d="stiq:moderators"  → current moderator roster (`p` tags)  → grant/withdraw moderators
+ *   - d="stiq:limits"      → rate-limit policy (JSON content)     → spam / storage caps
+ *   - d="stiq:permissions" → per-moderator action scopes          → who may do what
+ *   - and the additive config events (labels, post-rules, reasons, mod-limits, gov, community)
  *
  * The secret key is generated once and persisted locally (organizer_nostr.json, gitignored),
  * exactly like the issuer RSA private key. Publishing is best-effort over RELAY_WS; the signed
@@ -84,6 +86,25 @@ export function signRoster(npubs) {
 /** Sign the rate-limit policy from a plain limits object. */
 export function signLimits(limits) {
   return signConfig('stiq:limits', [], JSON.stringify(limits));
+}
+
+/**
+ * Sign per-moderator action scopes (kind-30078, d=stiq:permissions). The dashboard stores scopes
+ * keyed by npub (friendly); here each npub is decoded to its hex pubkey for the wire content the
+ * client + relay read: {def:[scopes], mods:{<hexpubkey>:[scopes]}}. Malformed npubs are skipped.
+ */
+export function signPermissions(defaultScopes, modScopesByNpub) {
+  const def = Array.isArray(defaultScopes) ? defaultScopes : [];
+  const mods = {};
+  for (const npub of Object.keys(modScopesByNpub || {})) {
+    try {
+      const decoded = nip19.decode(npub);
+      if (decoded.type === 'npub') mods[decoded.data] = Array.isArray(modScopesByNpub[npub]) ? modScopesByNpub[npub] : [];
+    } catch {
+      // skip malformed npub
+    }
+  }
+  return signConfig('stiq:permissions', [], JSON.stringify({def, mods}));
 }
 
 /**

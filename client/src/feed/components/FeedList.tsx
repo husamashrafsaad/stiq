@@ -6,11 +6,13 @@ import {FlatList, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyn
 import type {FeedItem} from '../feed';
 import type {VoteDirection} from '../voting';
 import type {SendStatus} from '../../nostr/outbox';
-import type {PostLabel} from '../labels';
+import {DEFAULT_LABELS, type LabelConfig, type PostLabel} from '../labels';
 import {PostCard} from './PostCard';
 
 export interface FeedListProps {
   items: FeedItem[];
+  /** Organizer-defined labels for chip rendering + the moderator re-tag picker. */
+  labels?: LabelConfig;
   sendStatus?: ReadonlyMap<string, SendStatus>;
   onVote?: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   onItemPress?: (item: FeedItem) => void;
@@ -36,13 +38,14 @@ export interface FeedListProps {
 }
 
 export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function FeedList(
-  {items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, header, footer},
+  {items, labels = DEFAULT_LABELS, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, header, footer},
   ref,
 ): React.JSX.Element {
   const bookmarkedSet = useMemo(() => new Set(bookmarkedPostIds), [bookmarkedPostIds]);
   const renderItem = useCallback(({item}: {item: FeedItem; index: number}) => (
     <PostCard
       item={item}
+      labels={labels}
       status={sendStatus?.get(item.id)}
       onVote={onVote ? dir => onVote(item.id, item.authorPubkey, dir) : undefined}
       onPress={onItemPress ? () => onItemPress(item) : undefined}
@@ -69,7 +72,7 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       onToggleBookmark={onToggleBookmark ? () => onToggleBookmark(item.id) : undefined}
       onReportPost={onReportPost ? () => onReportPost(item.id, item.authorPubkey) : undefined}
     />
-  ), [bookmarkedSet, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, onToggleBookmark, onReportPost]);
+  ), [bookmarkedSet, labels, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, onToggleBookmark, onReportPost]);
 
   return (
     <FlatList

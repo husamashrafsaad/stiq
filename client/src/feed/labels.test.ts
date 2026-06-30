@@ -1,49 +1,52 @@
-import {qualifiesAsInsight, availableLabels, paragraphsOf} from './labels';
+import {
+  DEFAULT_LABELS,
+  encodeLabels,
+  parseLabels,
+  parseLabelsEvent,
+  labelMetaFor,
+} from './labels';
 
-const para = (n: number): string => 'x'.repeat(n);
-const sentences = (n: number): string => Array.from({length: n}, () => 'word '.repeat(15).trim() + '.').join(' ');
-
-describe('qualifiesAsInsight', () => {
-  it('rejects short posts', () => {
-    expect(qualifiesAsInsight('too short')).toBe(false);
+describe('label config', () => {
+  it('seeds defaults from the five built-in labels', () => {
+    expect(DEFAULT_LABELS.map(l => l.id)).toEqual([
+      'insight',
+      'question',
+      'discussion',
+      'personal',
+      'fun',
+    ]);
   });
 
-  it('rejects a long body with too little structure (one blob, few sentences)', () => {
-    // 450 chars, no line breaks, only 2 sentences → neither gate met.
-    const body = `${para(220)}. ${para(220)}.`;
-    expect(qualifiesAsInsight(body)).toBe(false);
+  it('round-trips through the compact wire format', () => {
+    expect(parseLabels(encodeLabels(DEFAULT_LABELS))).toEqual(DEFAULT_LABELS);
   });
 
-  it('accepts 3+ paragraphs split on single newlines, over the length threshold', () => {
-    const body = `${para(150)}\n${para(150)}\n${para(150)}`;
-    expect(paragraphsOf(body).length).toBe(3);
-    expect(qualifiesAsInsight(body)).toBe(true);
+  it('skips entries without an id and sorts by order', () => {
+    const parsed = parseLabels({
+      lbls: [
+        {id: 'b', nm: 'B', c: '#111111', o: 1},
+        {nm: 'no id', o: 0},
+        {id: 'a', nm: 'A', c: '#222222', o: 0},
+      ],
+    });
+    expect(parsed?.map(l => l.id)).toEqual(['a', 'b']);
   });
 
-  it('accepts a long unbroken body via its sentence count', () => {
-    const body = sentences(6); // 6 sentences, well over 400 chars, no line breaks
-    expect(paragraphsOf(body).length).toBe(1);
-    expect(qualifiesAsInsight(body)).toBe(true);
+  it('returns null when the label list is absent or malformed', () => {
+    expect(parseLabels({})).toBeNull();
+    expect(parseLabelsEvent('not json')).toBeNull();
   });
 
-  it('rejects when over 400 chars but only 2 paragraphs and 2 sentences', () => {
-    const body = `${para(220)}.\n${para(220)}.`;
-    expect(qualifiesAsInsight(body)).toBe(false);
-  });
-});
-
-describe('availableLabels', () => {
-  it('offers nothing without a title', () => {
-    expect(availableLabels('', 'anything')).toEqual([]);
+  it('resolves a known label to an upper-cased chip', () => {
+    const meta = labelMetaFor('insight', DEFAULT_LABELS);
+    expect(meta.text).toBe('INSIGHT');
+    expect(meta.color).toBe('#6f90c0');
   });
 
-  it('offers the non-insight labels with a title but a short body', () => {
-    const labels = availableLabels('Title', 'short');
-    expect(labels).toEqual(['question', 'discussion', 'personal', 'fun']);
-  });
-
-  it('offers insight too once the body qualifies', () => {
-    const body = `${para(150)}\n${para(150)}\n${para(150)}`;
-    expect(availableLabels('Title', body)).toContain('insight');
+  it('falls back to a neutral chip for a since-deleted label', () => {
+    const meta = labelMetaFor('ghost', DEFAULT_LABELS);
+    expect(meta.text).toBe('GHOST');
+    expect(meta.color).toBe('#8a8f98');
+    expect(meta.bg).toBe('#8a8f9826');
   });
 });

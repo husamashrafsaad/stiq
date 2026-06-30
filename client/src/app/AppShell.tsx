@@ -22,6 +22,9 @@ import type {Session} from '../onboarding/enrollment';
 import type {PinnedCommentHistory} from '../feed/pinned';
 import type {DraftStoreApi} from '../feed/drafts';
 import type {TagPolicy} from '../feed/tagPolicy';
+import type {LabelConfig} from '../feed/labels';
+import type {PostRules} from '../feed/postRules';
+import type {RankingConfig} from '../feed/sort';
 
 export interface AppShellProps {
   enrolled: boolean;
@@ -111,6 +114,7 @@ export interface AppShellProps {
   onPostChannelComment?: (messageId: string, messagePubkey: string, messageKind: number, content: string) => void;
   onGetPinnedHistory?: (postId: string, postAuthor: string) => PinnedCommentHistory;
   onGetGuide?: () => {title: string; content: string; updatedAt?: number} | null;
+  onGetAnnouncement?: () => {text: string; until?: number} | null;
   onGetModLog?: () => import('../moderation/modlog').ModLogEntry[];
   /** Resolve the original post + thread behind a mod-log entry (for the Log's full-post view). */
   onGetLogPost?: (targetId: string) => {item: import('../feed/feed').FeedItem | null; thread: import('../feed/thread').CommentNode[]};
@@ -167,6 +171,12 @@ export interface AppShellProps {
   onApplyConnectionPrefs?: (prefs: import('../tor/torSettings').TorConnectionPrefs) => void;
   /** Active community's tag policy (organizer-defined). */
   tagPolicy?: TagPolicy;
+  /** Organizer-defined post labels. */
+  labels?: LabelConfig;
+  /** Organizer-defined per-post-type rules. */
+  postRules?: PostRules;
+  /** Organizer-tuned Rising ranking parameters. */
+  ranking?: RankingConfig;
   /** Whether the organizer allows NIP-A0 voice messages. */
   allowVoice?: boolean;
   /** Publish a recorded voice message. */
@@ -277,6 +287,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetProfile={props.onGetProfile}
           onGetPinnedHistory={props.onGetPinnedHistory}
           onGetGuide={props.onGetGuide}
+          onGetAnnouncement={props.onGetAnnouncement}
           onGetModLog={props.onGetModLog}
           onGetLogPost={props.onGetLogPost}
           onModeratePost={props.onModeratePost}
@@ -311,6 +322,9 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onApplyConnectionPrefs={props.onApplyConnectionPrefs}
           registerOpenSettings={props.registerOpenSettings}
           tagPolicy={props.tagPolicy}
+          labels={props.labels}
+          postRules={props.postRules}
+          ranking={props.ranking}
           allowVoice={props.allowVoice}
           onPostVoice={props.onPostVoice}
           lastPublishError={props.lastPublishError}

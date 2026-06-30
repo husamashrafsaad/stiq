@@ -74,6 +74,14 @@ input.lim:focus{border-color:var(--acc)}
   <button onclick="switchTab('mods')">Moderators</button>
   <button onclick="switchTab('tags')">Tags</button>
   <button onclick="switchTab('limits')">Limits</button>
+  <button onclick="switchTab('labels')">Labels</button>
+  <button onclick="switchTab('postrules')">Post Rules</button>
+  <button onclick="switchTab('reasons')">Reasons</button>
+  <button onclick="switchTab('perms')">Permissions</button>
+  <button onclick="switchTab('modlimits')">Mod Limits</button>
+  <button onclick="switchTab('gov')">Governance</button>
+  <button onclick="switchTab('community-cfg')">Community</button>
+  <button onclick="switchTab('ranking')">Rising</button>
   <button onclick="switchTab('guide')">Guide</button>
 </nav>
 
@@ -299,6 +307,219 @@ input.lim:focus{border-color:var(--acc)}
   </div>
   <div id="limits-err" class="err" style="display:none"></div>
   <div id="limits-pub" class="ok" style="display:none"></div>
+</section>
+
+<!-- LABELS -->
+<section id="tab-labels">
+  <h2>Post Labels</h2>
+  <p class="sub">The post "types" members can apply, shown as colored chips. Rename, recolor, reorder, add, or remove freely — past posts keep their label, so removing one never deletes anything. Publishing signs a kind-30078 stiq:labels event your members receive live.</p>
+  <div id="label-rows"></div>
+  <button class="btn sm" onclick="addLabel()">+ Add label</button>
+  <div class="divider"></div>
+  <div class="row" style="margin-top:0">
+    <button class="btn" id="pub-labels-btn" onclick="publishLabels()">⇪ Save &amp; publish labels</button>
+  </div>
+  <div id="labels-err" class="err" style="display:none"></div>
+  <div id="labels-pub" class="ok" style="display:none"></div>
+</section>
+
+<!-- POST RULES -->
+<section id="tab-postrules">
+  <h2>Post Rules</h2>
+  <p class="sub">Length limits and whether a label is required, per post type. Notes (short posts) are measured in <strong>characters</strong>; articles (titled long-form) in <strong>words</strong>. <strong>0 = no limit.</strong> The app enforces these as members type; the relay rejects over-length posts. Publishing signs a kind-30078 stiq:post-rules event.</p>
+  <table>
+    <thead><tr><th>Type</th><th>Min</th><th>Max</th><th>Label required</th></tr></thead>
+    <tbody>
+      <tr><td>Note <span style="color:var(--mu);font-size:11px">(chars)</span></td>
+        <td><input type="text" id="pr-note-min" class="lim"></td>
+        <td><input type="text" id="pr-note-max" class="lim"></td>
+        <td style="text-align:center"><input type="checkbox" id="pr-note-lbl" style="width:16px;height:16px;accent-color:var(--acc)"></td></tr>
+      <tr><td>Article <span style="color:var(--mu);font-size:11px">(words)</span></td>
+        <td><input type="text" id="pr-article-min" class="lim"></td>
+        <td><input type="text" id="pr-article-max" class="lim"></td>
+        <td style="text-align:center"><input type="checkbox" id="pr-article-lbl" style="width:16px;height:16px;accent-color:var(--acc)"></td></tr>
+    </tbody>
+  </table>
+  <div class="row">
+    <button class="btn" id="pub-postrules-btn" onclick="publishPostRules()">⇪ Save &amp; publish rules</button>
+  </div>
+  <div id="postrules-err" class="err" style="display:none"></div>
+  <div id="postrules-pub" class="ok" style="display:none"></div>
+</section>
+
+<!-- REASONS -->
+<section id="tab-reasons">
+  <h2>Moderation Reasons</h2>
+  <p class="sub">The reason buckets a moderator — or the automatic layer — must pick when removing a post, comment, or channel message. Each carries a color shown in the mod log and on the "removed" banner. Publishing signs a kind-30078 stiq:reasons event.</p>
+  <div id="reason-rows"></div>
+  <button class="btn sm" onclick="addReason()">+ Add reason</button>
+  <div class="divider"></div>
+  <label style="margin:0">
+    <strong style="color:var(--tx);font-size:14px">Member-report auto-hide threshold</strong>
+    <span style="display:block;color:var(--mu);font-size:12px;margin-bottom:6px">Once this many different members report the same item, it auto-hides pending moderator review. <strong>0 = off.</strong></span>
+    <input type="text" id="reason-threshold" value="0" style="width:90px;height:34px;padding:0 11px;font-size:13px">
+  </label>
+  <div class="row">
+    <button class="btn" id="pub-reasons-btn" onclick="publishReasons()">⇪ Save &amp; publish reasons</button>
+  </div>
+  <div id="reasons-err" class="err" style="display:none"></div>
+  <div id="reasons-pub" class="ok" style="display:none"></div>
+</section>
+
+<!-- PERMISSIONS -->
+<section id="tab-perms">
+  <h2>Moderator Permissions</h2>
+  <p class="sub">Scope each moderator to the actions they may take. The <strong>Default</strong> row applies to any moderator not listed individually below. Publishing signs a kind-30078 stiq:permissions event your members + relay honor.</p>
+  <div id="perm-rows"></div>
+  <div class="divider"></div>
+  <div class="row" style="margin-top:0">
+    <button class="btn" id="pub-perms-btn" onclick="publishPermissions()">⇪ Save &amp; publish permissions</button>
+  </div>
+  <div id="perms-err" class="err" style="display:none"></div>
+  <div id="perms-pub" class="ok" style="display:none"></div>
+</section>
+
+<!-- MOD LIMITS -->
+<section id="tab-modlimits">
+  <h2>Moderator Limits</h2>
+  <p class="sub">Caps on a moderator's <strong>own</strong> actions, to curb a rogue or compromised account. Daily / weekly counts per action. <strong>0 = unlimited.</strong> Publishing signs a kind-30078 stiq:mod-limits event the relay enforces.</p>
+  <table>
+    <thead><tr><th>Action</th><th>Daily</th><th>Weekly</th></tr></thead>
+    <tbody>
+      <tr><td>Hide</td>
+        <td><input type="text" id="ml-hide-d" class="lim"></td>
+        <td><input type="text" id="ml-hide-w" class="lim"></td></tr>
+      <tr><td>Ban</td>
+        <td><input type="text" id="ml-ban-d" class="lim"></td>
+        <td><input type="text" id="ml-ban-w" class="lim"></td></tr>
+      <tr><td>Restore</td>
+        <td><input type="text" id="ml-restore-d" class="lim"></td>
+        <td><input type="text" id="ml-restore-w" class="lim"></td></tr>
+      <tr><td>Lock</td>
+        <td><input type="text" id="ml-lock-d" class="lim"></td>
+        <td><input type="text" id="ml-lock-w" class="lim"></td></tr>
+      <tr><td>Unlock</td>
+        <td><input type="text" id="ml-unlock-d" class="lim"></td>
+        <td><input type="text" id="ml-unlock-w" class="lim"></td></tr>
+      <tr><td>Retag</td>
+        <td><input type="text" id="ml-retag-d" class="lim"></td>
+        <td><input type="text" id="ml-retag-w" class="lim"></td></tr>
+      <tr><td>Pin</td>
+        <td><input type="text" id="ml-pin-d" class="lim"></td>
+        <td><input type="text" id="ml-pin-w" class="lim"></td></tr>
+      <tr><td>Unpin</td>
+        <td><input type="text" id="ml-unpin-d" class="lim"></td>
+        <td><input type="text" id="ml-unpin-w" class="lim"></td></tr>
+    </tbody>
+  </table>
+  <div class="row">
+    <button class="btn" id="pub-modlimits-btn" onclick="publishModLimits()">⇪ Save &amp; publish mod limits</button>
+  </div>
+  <div id="modlimits-err" class="err" style="display:none"></div>
+  <div id="modlimits-pub" class="ok" style="display:none"></div>
+</section>
+
+<!-- GOVERNANCE -->
+<section id="tab-gov">
+  <h2>Governance</h2>
+  <p class="sub">Newcomer restrictions and who may create channels. Publishing signs a kind-30078 stiq:gov event your members + relay honor.</p>
+  <label style="margin-top:0">
+    <strong style="color:var(--tx);font-size:14px">Newcomer period (days)</strong>
+    <span style="display:block;color:var(--mu);font-size:12px;margin-bottom:6px">How long a freshly-enrolled member counts as a "newcomer" for the restrictions below. <strong>0 = off.</strong></span>
+    <input type="text" id="gov-ncd" value="0" style="width:90px;height:34px;padding:0 11px;font-size:13px">
+  </label>
+  <div class="divider"></div>
+  <div style="display:flex;flex-direction:column;gap:14px">
+    <label style="display:flex;align-items:center;gap:10px;cursor:pointer;margin:0">
+      <input type="checkbox" id="gov-nl" style="width:16px;height:16px;accent-color:var(--acc)">
+      <span>
+        <strong>New members can't post links</strong>
+        <span style="display:block;color:var(--mu);font-size:12px">Posts from newcomers may not contain URLs — a common spam/scam vector.</span>
+      </span>
+    </label>
+    <label style="display:flex;align-items:center;gap:10px;cursor:pointer;margin:0">
+      <input type="checkbox" id="gov-nc" style="width:16px;height:16px;accent-color:var(--acc)">
+      <span>
+        <strong>New members can't create channels</strong>
+        <span style="display:block;color:var(--mu);font-size:12px">Newcomers may post and comment but not spin up new channels.</span>
+      </span>
+    </label>
+    <label style="margin:0">
+      <strong style="color:var(--tx);font-size:14px">Who can create channels</strong>
+      <span style="display:block;color:var(--mu);font-size:12px;margin-bottom:6px">Restrict channel creation across the whole community.</span>
+      <select id="gov-cc" style="height:34px;padding:0 10px;font-size:13px;background:var(--surf);border:1px solid var(--bdr);color:var(--tx);border-radius:6px;outline:none">
+        <option value="any">Any member</option>
+        <option value="mods">Moderators only</option>
+        <option value="org">Organizer only</option>
+      </select>
+    </label>
+  </div>
+  <div class="row">
+    <button class="btn" id="pub-gov-btn" onclick="publishGov()">⇪ Save &amp; publish governance</button>
+  </div>
+  <div id="gov-err" class="err" style="display:none"></div>
+  <div id="gov-pub" class="ok" style="display:none"></div>
+</section>
+
+<!-- COMMUNITY (config) -->
+<section id="tab-community-cfg">
+  <h2>Community</h2>
+  <p class="sub">Your community's identity and posting settings. Name, description, and icon show in the app shell; the accent tints the UI; the announcement banner appears atop the feed. Publishing signs a kind-30078 stiq:community event your members receive live.</p>
+  <label style="margin-top:0">Name</label>
+  <input type="text" id="cc-nm" placeholder="My community" style="width:100%;height:36px;padding:0 11px;font-size:13px">
+  <label>Description</label>
+  <textarea id="cc-desc" rows="3" placeholder="A short tagline shown in the app." style="width:100%;padding:11px;font-size:13px;font-family:inherit;line-height:1.5;resize:vertical"></textarea>
+  <label>Icon (emoji or image URL)</label>
+  <input type="text" id="cc-icn" placeholder="🌿  or  https://…/icon.png" style="width:100%;height:36px;padding:0 11px;font-size:13px">
+  <label>Accent color</label>
+  <input type="color" id="cc-acc" value="#8a8f98" style="width:54px;height:38px;padding:0;border:1px solid var(--bdr);border-radius:8px;background:none;cursor:pointer">
+  <label>Default feed view</label>
+  <select id="cc-dv" style="height:34px;padding:0 10px;font-size:13px;background:var(--surf);border:1px solid var(--bdr);color:var(--tx);border-radius:6px;outline:none">
+    <option value="list">List</option>
+    <option value="topics">Topics</option>
+    <option value="conversation">Conversation</option>
+  </select>
+  <label>Edit window (seconds)</label>
+  <span style="display:block;color:var(--mu);font-size:12px;margin-bottom:6px">How long after posting a member may still edit their own post. <strong>0 = no edits.</strong></span>
+  <input type="text" id="cc-ew" value="0" style="width:90px;height:34px;padding:0 11px;font-size:13px">
+  <div class="divider"></div>
+  <div style="display:flex;flex-direction:column;gap:12px">
+    <label style="display:flex;align-items:center;gap:10px;cursor:pointer;margin:0">
+      <input type="checkbox" id="cc-ae" style="width:16px;height:16px;accent-color:var(--acc)">
+      <span><strong>Allow members to edit their own posts</strong></span>
+    </label>
+    <label style="display:flex;align-items:center;gap:10px;cursor:pointer;margin:0">
+      <input type="checkbox" id="cc-ad" style="width:16px;height:16px;accent-color:var(--acc)">
+      <span><strong>Allow members to delete their own posts</strong></span>
+    </label>
+  </div>
+  <div class="divider"></div>
+  <label style="margin-top:0">Announcement banner</label>
+  <span style="display:block;color:var(--mu);font-size:12px;margin-bottom:6px">A short notice pinned atop the feed. Leave blank for none.</span>
+  <textarea id="cc-ann-t" rows="2" placeholder="e.g. Welcome! Read the guide before posting." style="width:100%;padding:11px;font-size:13px;font-family:inherit;line-height:1.5;resize:vertical"></textarea>
+  <label>Banner expires (Unix seconds, 0 = never)</label>
+  <input type="text" id="cc-ann-u" value="0" style="width:140px;height:34px;padding:0 11px;font-size:13px">
+  <div class="row">
+    <button class="btn" id="pub-community-btn" onclick="publishCommunity()">⇪ Save &amp; publish community</button>
+  </div>
+  <div id="community-err" class="err" style="display:none"></div>
+  <div id="community-pub" class="ok" style="display:none"></div>
+</section>
+
+<!-- GUIDE -->
+<!-- RISING -->
+<section id="tab-ranking">
+  <h2>Rising Algorithm</h2>
+  <p class="sub">Tune the feed's <strong>Rising</strong> sort. Each vote's weight decays exponentially — a shorter half-life makes the feed move faster (recent votes dominate). Score weight controls how much a post's net score counts vs recent-vote velocity. Publishing signs a kind-30078 stiq:ranking event applied live in every app.</p>
+  <label style="margin-top:0">Vote half-life (hours) <span style="color:var(--mu);font-size:11px">— lower = faster-moving feed (default 3.85)</span></label>
+  <input type="text" id="rank-hl" style="width:120px;height:36px;padding:0 11px;font-size:13px">
+  <label>Score weight <span style="color:var(--mu);font-size:11px">— 0 = pure velocity; higher keeps high-scoring posts up (default 0.1)</span></label>
+  <input type="text" id="rank-sw" style="width:120px;height:36px;padding:0 11px;font-size:13px">
+  <div class="row">
+    <button class="btn" id="pub-ranking-btn" onclick="publishRanking()">⇪ Save &amp; publish ranking</button>
+  </div>
+  <div id="ranking-err" class="err" style="display:none"></div>
+  <div id="ranking-pub" class="ok" style="display:none"></div>
 </section>
 
 <!-- GUIDE -->

@@ -1,7 +1,7 @@
 var communityCode = '';
 var mods = [];
 var communityTags = [];
-var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'guide'];
+var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'labels', 'postrules', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'ranking', 'guide'];
 
 function switchTab(name) {
   var btns = document.querySelectorAll('#nav button');
@@ -13,6 +13,14 @@ function switchTab(name) {
   if (name === 'invites') loadInvites();
   if (name === 'tags') loadTagPolicy();
   if (name === 'limits') loadLimits();
+  if (name === 'labels') loadLabels();
+  if (name === 'postrules') loadPostRules();
+  if (name === 'reasons') loadReasons();
+  if (name === 'perms') loadPermissions();
+  if (name === 'modlimits') loadModLimits();
+  if (name === 'gov') loadGov();
+  if (name === 'community-cfg') loadCommunity();
+  if (name === 'ranking') loadRanking();
   if (name === 'guide') loadGuide();
 }
 
@@ -469,7 +477,335 @@ async function publishGuide() {
   }
 }
 
+// ── Post config: labels / post rules / reason buckets (kind-30078) ──────────────
+
+// Shared publish for the additive config tabs: POST the body, then render the signed event id.
+async function publishConfig(path, body, btnId, outId, errId) {
+  var btn = document.getElementById(btnId);
+  var out = document.getElementById(outId);
+  var err = document.getElementById(errId);
+  err.style.display = 'none';
+  var prev = btn.innerHTML;
+  btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Publishing…';
+  try {
+    var r = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    var d = await r.json();
+    if (d.error) throw new Error(d.error);
+    out.className = d.ok ? 'ok' : 'err';
+    out.textContent = (d.ok ? '✓ ' : '⚠ ') + (d.message || 'saved')
+      + ' — event id ' + (d.event ? d.event.id.slice(0, 12) + '…' : '?');
+    out.style.display = 'block';
+  } catch (e) {
+    err.textContent = e.message; err.style.display = 'block';
+  } finally {
+    btn.disabled = false; btn.innerHTML = prev;
+  }
+}
+
+function mkSmallBtn(label, onclick) {
+  var b = document.createElement('button');
+  b.className = 'btn sm'; b.textContent = label; b.onclick = onclick;
+  b.style.cssText = 'min-width:34px;padding:0 10px';
+  return b;
+}
+
+// One editable {name, color} row with reorder + remove, shared by labels and reasons. The id is
+// left to the server (derived from the name) so renaming never breaks past posts/removals.
+function namedColorRow(arr, i, rerender) {
+  var d = arr[i];
+  var row = document.createElement('div');
+  row.style.cssText = 'display:flex;align-items:center;gap:8px;margin-bottom:8px';
+
+  var color = document.createElement('input');
+  color.type = 'color'; color.value = d.color || '#8a8f98';
+  color.style.cssText = 'width:38px;height:38px;padding:0;border:1px solid var(--bdr);border-radius:8px;background:none;cursor:pointer';
+  color.oninput = function () { d.color = color.value; };
+
+  var name = document.createElement('input');
+  name.type = 'text'; name.value = d.name || ''; name.placeholder = 'Name';
+  name.style.cssText = 'flex:1;min-width:120px;height:38px;padding:0 11px;font-size:13px';
+  name.oninput = function () { d.name = name.value; };
+
+  var up = mkSmallBtn('↑', function () { if (i > 0) { var t = arr[i-1]; arr[i-1] = arr[i]; arr[i] = t; rerender(); } });
+  var down = mkSmallBtn('↓', function () { if (i < arr.length-1) { var t = arr[i+1]; arr[i+1] = arr[i]; arr[i] = t; rerender(); } });
+  var del = mkSmallBtn('✕', function () { arr.splice(i, 1); rerender(); });
+  del.style.color = '#e0867a';
+
+  row.appendChild(color); row.appendChild(name);
+  row.appendChild(up); row.appendChild(down); row.appendChild(del);
+  return row;
+}
+
+// Labels
+var labelDefs = [];
+
+function renderLabelRows() {
+  var box = document.getElementById('label-rows');
+  box.innerHTML = '';
+  if (labelDefs.length === 0) {
+    box.innerHTML = '<span style="color:var(--mu);font-size:13px">No labels — members post without a type chip.</span>';
+    return;
+  }
+  for (var i = 0; i < labelDefs.length; i++) box.appendChild(namedColorRow(labelDefs, i, renderLabelRows));
+}
+
+function addLabel() { labelDefs.push({ id: '', name: 'New label', color: '#6f90c0' }); renderLabelRows(); }
+
+async function loadLabels() {
+  var r = await fetch('/api/labels');
+  var d = await r.json();
+  labelDefs = (d.labels || []).map(function (l) { return { id: l.id, name: l.name, color: l.color }; });
+  renderLabelRows();
+}
+
+function publishLabels() {
+  return publishConfig('/api/labels', { labels: labelDefs }, 'pub-labels-btn', 'labels-pub', 'labels-err');
+}
+
+// Per-post-type rules
+async function loadPostRules() {
+  var r = await fetch('/api/post-rules');
+  var d = await r.json();
+  var p = d.postRules || {}, note = p.note || {}, article = p.article || {};
+  document.getElementById('pr-note-min').value = note.min || 0;
+  document.getElementById('pr-note-max').value = note.max || 0;
+  document.getElementById('pr-note-lbl').checked = note.labelRequired === true;
+  document.getElementById('pr-article-min').value = article.min || 0;
+  document.getElementById('pr-article-max').value = article.max || 0;
+  document.getElementById('pr-article-lbl').checked = article.labelRequired === true;
+}
+
+function publishPostRules() {
+  var body = {
+    note: {
+      min: numOr0(document.getElementById('pr-note-min').value),
+      max: numOr0(document.getElementById('pr-note-max').value),
+      labelRequired: document.getElementById('pr-note-lbl').checked,
+    },
+    article: {
+      min: numOr0(document.getElementById('pr-article-min').value),
+      max: numOr0(document.getElementById('pr-article-max').value),
+      labelRequired: document.getElementById('pr-article-lbl').checked,
+    },
+  };
+  return publishConfig('/api/post-rules', body, 'pub-postrules-btn', 'postrules-pub', 'postrules-err');
+}
+
+// Reason buckets
+var reasonDefs = [];
+
+function renderReasonRows() {
+  var box = document.getElementById('reason-rows');
+  box.innerHTML = '';
+  if (reasonDefs.length === 0) {
+    box.innerHTML = '<span style="color:var(--mu);font-size:13px">No reason buckets yet.</span>';
+    return;
+  }
+  for (var i = 0; i < reasonDefs.length; i++) box.appendChild(namedColorRow(reasonDefs, i, renderReasonRows));
+}
+
+function addReason() { reasonDefs.push({ id: '', name: 'New reason', color: '#c77b7b' }); renderReasonRows(); }
+
+async function loadReasons() {
+  var r = await fetch('/api/reasons');
+  var d = await r.json();
+  reasonDefs = (d.buckets || []).map(function (b) { return { id: b.id, name: b.name, color: b.color }; });
+  document.getElementById('reason-threshold').value = d.reportThreshold || 0;
+  renderReasonRows();
+}
+
+function publishReasons() {
+  var threshold = parseInt(document.getElementById('reason-threshold').value, 10) || 0;
+  return publishConfig('/api/reasons', { buckets: reasonDefs, reportThreshold: threshold }, 'pub-reasons-btn', 'reasons-pub', 'reasons-err');
+}
+
+// ── Permissions: per-moderator action scopes (kind-30078) ────────────────────────
+
+var PERM_SCOPES = ['hide-post', 'hide-comment', 'ban', 'retag', 'pin', 'lock', 'restore'];
+// State keyed by npub (plus '_def' for the unlisted-mod default), mirroring the server's friendly shape.
+var permState = { def: [], mods: {} };
+var permMods = [];
+
+// One scope-checkbox row. key is an npub or '_def'; scopes is the current array for that key.
+function permRow(label, sublabel, key, scopes) {
+  var wrap = document.createElement('div');
+  wrap.style.cssText = 'border:1px solid var(--bdr);border-radius:8px;padding:12px;margin-bottom:10px';
+
+  var head = document.createElement('div');
+  head.style.cssText = 'font-size:13px;margin-bottom:8px';
+  head.innerHTML = '<strong>' + esc(label) + '</strong>'
+    + (sublabel ? '<span style="display:block;color:var(--mu);font-size:11px;font-family:var(--mono)">' + esc(sublabel) + '</span>' : '');
+  wrap.appendChild(head);
+
+  var grid = document.createElement('div');
+  grid.style.cssText = 'display:flex;flex-wrap:wrap;gap:10px 16px';
+  for (var i = 0; i < PERM_SCOPES.length; i++) {
+    (function (scope) {
+      var lab = document.createElement('label');
+      lab.style.cssText = 'display:flex;align-items:center;gap:6px;cursor:pointer;margin:0;font-size:12px;color:var(--tx)';
+      var cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.style.cssText = 'width:15px;height:15px;accent-color:var(--acc)';
+      cb.checked = scopes.indexOf(scope) !== -1;
+      cb.onchange = function () {
+        var idx = scopes.indexOf(scope);
+        if (cb.checked && idx === -1) scopes.push(scope);
+        else if (!cb.checked && idx !== -1) scopes.splice(idx, 1);
+      };
+      lab.appendChild(cb);
+      lab.appendChild(document.createTextNode(scope));
+      grid.appendChild(lab);
+    })(PERM_SCOPES[i]);
+  }
+  wrap.appendChild(grid);
+  return wrap;
+}
+
+function renderPermRows() {
+  var box = document.getElementById('perm-rows');
+  box.innerHTML = '';
+  box.appendChild(permRow('Default (unlisted moderators)', 'applies to any moderator without an explicit row below', '_def', permState.def));
+  if (permMods.length === 0) {
+    var none = document.createElement('div');
+    none.style.cssText = 'color:var(--mu);font-size:13px;margin-top:6px';
+    none.textContent = 'No moderators yet — add them in the Moderators tab.';
+    box.appendChild(none);
+    return;
+  }
+  for (var i = 0; i < permMods.length; i++) {
+    var n = permMods[i];
+    if (!permState.mods[n]) permState.mods[n] = [];
+    box.appendChild(permRow(n.slice(0, 12) + '…' + n.slice(-6), n, n, permState.mods[n]));
+  }
+}
+
+async function loadPermissions() {
+  // Roster drives which per-moderator rows we show; saved scopes seed the checkboxes.
+  var rm = await fetch('/api/moderators');
+  var rd = await rm.json();
+  permMods = rd.moderators || [];
+  var r = await fetch('/api/permissions');
+  var d = await r.json();
+  permState = { def: d.def || [], mods: d.mods || {} };
+  renderPermRows();
+}
+
+function publishPermissions() {
+  // Only send scopes for current roster members (drop stale npubs) plus the default row.
+  var mods = {};
+  for (var i = 0; i < permMods.length; i++) {
+    var n = permMods[i];
+    mods[n] = permState.mods[n] || [];
+  }
+  return publishConfig('/api/permissions', { def: permState.def, mods: mods }, 'pub-perms-btn', 'perms-pub', 'perms-err');
+}
+
+// ── Mod limits: caps on a moderator's own actions (kind-30078) ────────────────────
+
+var ML_ACTIONS = ['hide', 'ban', 'restore', 'lock', 'unlock', 'retag', 'pin', 'unpin'];
+
+async function loadModLimits() {
+  var r = await fetch('/api/mod-limits');
+  var d = await r.json();
+  var l = d.modLimits || {};
+  for (var i = 0; i < ML_ACTIONS.length; i++) {
+    var a = ML_ACTIONS[i], row = l[a] || {};
+    document.getElementById('ml-' + a + '-d').value = row.d || 0;
+    document.getElementById('ml-' + a + '-w').value = row.w || 0;
+  }
+}
+
+function publishModLimits() {
+  var body = {};
+  for (var i = 0; i < ML_ACTIONS.length; i++) {
+    var a = ML_ACTIONS[i];
+    body[a] = {
+      d: numOr0(document.getElementById('ml-' + a + '-d').value),
+      w: numOr0(document.getElementById('ml-' + a + '-w').value),
+    };
+  }
+  return publishConfig('/api/mod-limits', body, 'pub-modlimits-btn', 'modlimits-pub', 'modlimits-err');
+}
+
+// ── Governance: newcomer restrictions + channel-creation policy (kind-30078) ──────
+
+async function loadGov() {
+  var r = await fetch('/api/gov');
+  var d = await r.json();
+  document.getElementById('gov-ncd').value = d.ncd || 0;
+  document.getElementById('gov-nl').checked = d.nl === true;
+  document.getElementById('gov-nc').checked = d.nc === true;
+  document.getElementById('gov-cc').value = (d.cc === 'mods' || d.cc === 'org') ? d.cc : 'any';
+}
+
+function publishGov() {
+  var body = {
+    ncd: numOr0(document.getElementById('gov-ncd').value),
+    nl: document.getElementById('gov-nl').checked,
+    nc: document.getElementById('gov-nc').checked,
+    cc: document.getElementById('gov-cc').value,
+  };
+  return publishConfig('/api/gov', body, 'pub-gov-btn', 'gov-pub', 'gov-err');
+}
+
+// ── Community: identity + posting/announcement settings (kind-30078) ──────────────
+
+async function loadCommunity() {
+  var r = await fetch('/api/community');
+  var d = await r.json();
+  document.getElementById('cc-nm').value = d.nm || '';
+  document.getElementById('cc-desc').value = d.desc || '';
+  document.getElementById('cc-icn').value = d.icn || '';
+  document.getElementById('cc-acc').value = /^#[0-9a-fA-F]{6}$/.test(d.acc) ? d.acc : '#8a8f98';
+  document.getElementById('cc-dv').value = (d.dv === 'topics' || d.dv === 'conversation') ? d.dv : 'list';
+  document.getElementById('cc-ew').value = d.ew || 0;
+  document.getElementById('cc-ae').checked = d.ae !== false;
+  document.getElementById('cc-ad').checked = d.ad !== false;
+  var ann = d.ann || {};
+  document.getElementById('cc-ann-t').value = ann.t || '';
+  document.getElementById('cc-ann-u').value = ann.u || 0;
+}
+
+function publishCommunity() {
+  var body = {
+    nm: document.getElementById('cc-nm').value,
+    desc: document.getElementById('cc-desc').value,
+    icn: document.getElementById('cc-icn').value,
+    acc: document.getElementById('cc-acc').value,
+    dv: document.getElementById('cc-dv').value,
+    ew: numOr0(document.getElementById('cc-ew').value),
+    ae: document.getElementById('cc-ae').checked,
+    ad: document.getElementById('cc-ad').checked,
+    ann: {
+      t: document.getElementById('cc-ann-t').value,
+      u: numOr0(document.getElementById('cc-ann-u').value),
+    },
+  };
+  return publishConfig('/api/community', body, 'pub-community-btn', 'community-pub', 'community-err');
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+// ── Rising ranking ──────────────────────────────────────────────────────────────
+
+async function loadRanking() {
+  var r = await fetch('/api/ranking');
+  var d = await r.json();
+  var rk = d.ranking || {};
+  document.getElementById('rank-hl').value = rk.hl != null ? rk.hl : 3.85;
+  document.getElementById('rank-sw').value = rk.sw != null ? rk.sw : 0.1;
+}
+
+function publishRanking() {
+  var hl = parseFloat(document.getElementById('rank-hl').value);
+  var sw = parseFloat(document.getElementById('rank-sw').value);
+  var body = {hl: isNaN(hl) || hl <= 0 ? 3.85 : hl, sw: isNaN(sw) || sw < 0 ? 0.1 : sw};
+  return publishConfig('/api/ranking', body, 'pub-ranking-btn', 'ranking-pub', 'ranking-err');
+}
 
 function esc(s) {
   return String(s)
@@ -490,4 +826,11 @@ loadInvites();
 loadLimits();
 loadMods();
 loadTagPolicy();
+loadLabels();
+loadPostRules();
+loadReasons();
+loadModLimits();
+loadGov();
+loadCommunity();
+loadRanking();
 loadGuide();

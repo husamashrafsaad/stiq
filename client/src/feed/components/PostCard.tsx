@@ -22,7 +22,7 @@ import {GradientAvatar} from '../../ui/GradientAvatar';
 import {Icon} from '../../ui/icons';
 import {RichText} from './RichText';
 import {SendProgress} from './SendProgress';
-import {LABEL_META, POST_LABELS, type PostLabel} from '../labels';
+import {labelMetaFor, DEFAULT_LABELS, type LabelConfig, type PostLabel} from '../labels';
 import {PollCard} from './PollCard';
 import {VoicePlayer} from './VoicePlayer';
 import {relTimeShort} from '../../ui/relTime';
@@ -36,6 +36,8 @@ const TWEET_MAX_CHARS = 140;
 
 export interface PostCardProps {
   item: FeedItem;
+  /** Organizer-defined labels — chip rendering + the moderator re-tag picker. */
+  labels?: LabelConfig;
   /** Optimistic delivery status (drives the progress ring). */
   status?: SendStatus;
   /** Cast / retract the viewer's vote on this post. */
@@ -67,6 +69,7 @@ export interface PostCardProps {
 
 export const PostCard = React.memo(function PostCard({
   item,
+  labels = DEFAULT_LABELS,
   status,
   onVote,
   onPress,
@@ -82,7 +85,7 @@ export const PostCard = React.memo(function PostCard({
   onReportPost,
   onMuteAuthor,
 }: PostCardProps): React.JSX.Element {
-  const labelMeta = item.label ? LABEL_META[item.label] : null;
+  const labelMeta = item.label ? labelMetaFor(item.label, labels) : null;
   const [menuOpen, setMenuOpen] = useState(false);
   const [retagOpen, setRetagOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -312,13 +315,13 @@ export const PostCard = React.memo(function PostCard({
           <Pressable style={s.retagSheet} onPress={() => {}}>
             <Text style={s.retagTitle}>Re-tag this post</Text>
             <View style={s.retagChips}>
-              {POST_LABELS.map(label => {
-                const meta = LABEL_META[label];
+              {labels.map(l => {
+                const meta = labelMetaFor(l.id, labels);
                 return (
                   <Pressable
-                    key={label}
+                    key={l.id}
                     style={[s.retagChip, {backgroundColor: meta.bg}]}
-                    onPress={() => { setRetagOpen(false); moderator?.onRetag?.(label); }}>
+                    onPress={() => { setRetagOpen(false); moderator?.onRetag?.(l.id); }}>
                     <Text style={[s.retagChipText, {color: meta.color}]}>{meta.text}</Text>
                   </Pressable>
                 );

@@ -146,9 +146,18 @@ describe('moderationOverlay', () => {
     expect(modLabels.get('P1')).toBe('insight');
   });
 
-  it('ignores retag with invalid label', () => {
+  it('records a retag with a custom (organizer-defined) label id', () => {
+    // Labels are organizer-defined now, so any non-empty stiq.type id is valid; an unknown id
+    // renders with a neutral fallback chip rather than being dropped (non-destructive).
     const store = new InMemoryEventStore();
     store.save(actionReport('P1', 'retag', 100, [['l', 'banana', 'stiq.type']]));
+    const {modLabels} = moderationOverlay(store, mods);
+    expect(modLabels.get('P1')).toBe('banana');
+  });
+
+  it('ignores retag with an empty label', () => {
+    const store = new InMemoryEventStore();
+    store.save(actionReport('P1', 'retag', 100, [['l', '', 'stiq.type']]));
     const {modLabels} = moderationOverlay(store, mods);
     expect(modLabels.has('P1')).toBe(false);
   });

@@ -127,3 +127,169 @@ export function currentLimits(
     allowVoice: raw.allow_voice === true,
   };
 }
+
+// ── Per-mod permissions, mod-action limits, governance, community config ────────
+// Additional organizer kind-30078 docs, read on-demand (like limits). The dashboard publishes
+// them; the relay hard-enforces gov + mod-limits; the client uses them for UX (gating mod
+// buttons, pre-empting "limit reached", the announcement banner, etc.).
+
+export const ORGANIZER_D_PERMISSIONS = 'stiq:permissions';
+export const ORGANIZER_D_MOD_LIMITS = 'stiq:mod-limits';
+export const ORGANIZER_D_GOV = 'stiq:gov';
+export const ORGANIZER_D_COMMUNITY = 'stiq:community';
+
+/** Granular per-moderator action scopes. */
+export type ModScope =
+  | 'hide-post'
+  | 'hide-comment'
+  | 'ban'
+  | 'retag'
+  | 'pin'
+  | 'lock'
+  | 'restore';
+export const ALL_MOD_SCOPES: readonly ModScope[] = [
+  'hide-post', 'hide-comment', 'ban', 'retag', 'pin', 'lock', 'restore',
+];
+export interface Permissions {
+  /** Scopes granted to any moderator not explicitly listed. */
+  default: ModScope[];
+  /** Per-moderator (hex pubkey) scope overrides. */
+  mods: Record<string, ModScope[]>;
+}
+
+function parseScopes(v: unknown): ModScope[] {
+  if (!Array.isArray(v)) return [];
+  return v.filter((s): s is ModScope => (ALL_MOD_SCOPES as readonly string[]).includes(s));
+}
+
+/** The organizer's per-mod permission doc, or undefined when none is published. */
+export function currentPermissions(
+  store: EventStore,
+  organizerNpub: string | undefined,
+): Permissions | undefined {
+  const hex = organizerHex(organizerNpub);
+  if (!hex) return undefined;
+  const ev = latestConfig(store, hex, ORGANIZER_D_PERMISSIONS);
+  if (!ev) return undefined;
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(ev.content) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+  const modsRaw = (raw.mods && typeof raw.mods === 'object' ? raw.mods : {}) as Record<string, unknown>;
+  const mods: Record<string, ModScope[]> = {};
+  for (const [k, v] of Object.entries(modsRaw)) mods[k] = parseScopes(v);
+  return {default: parseScopes(raw.def), mods};
+}
+
+/**
+ * Scopes a moderator currently holds. When no permission doc is published, a moderator holds ALL
+ * scopes (backward-compatible with the flat roster). The organizer always holds everything.
+ */
+export function scopesFor(pubkeyHex: string, perms: Permissions | undefined): readonly ModScope[] {
+  if (!perms) return ALL_MOD_SCOPES;
+  return perms.mods[pubkeyHex] ?? perms.default;
+}
+
+/** Per-action moderator rate caps (daily/weekly). 0 / absent = unlimited. */
+export type ModActionLimits = Record<string, {daily?: number; weekly?: number}>;
+
+export function currentModLimits(
+  store: EventStore,
+  organizerNpub: string | undefined,
+): ModActionLimits | undefined {
+  const hex = organizerHex(organizerNpub);
+  if (!hex) return undefined;
+  const ev = latestConfig(store, hex, ORGANIZER_D_MOD_LIMITS);
+  if (!ev) return undefined;
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(ev.content) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+  const out: ModActionLimits = {};
+  for (const [action, w] of Object.entries(raw)) {
+    if (w && typeof w === 'object') {
+      const o = w as Record<string, unknown>;
+      out[action] = {daily: num(o.d), weekly: num(o.w)};
+    }
+  }
+  return out;
+}
+
+/** Governance knobs the relay also enforces (newcomer window + channel-create rule). */
+export interface Governance {
+  newcomerDays: number;
+  newcomerNoLinks: boolean;
+  newcomerNoChannels: boolean;
+  channelCreate: 'any' | 'mods' | 'org';
+}
+
+export function currentGovernance(
+  store: EventStore,
+  organizerNpub: string | undefined,
+): Governance | undefined {
+  const hex = organizerHex(organizerNpub);
+  if (!hex) return undefined;
+  const ev = latestConfig(store, hex, ORGANIZER_D_GOV);
+  if (!ev) return undefined;
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(ev.content) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+  const cc = raw.cc === 'mods' || raw.cc === 'org' ? raw.cc : 'any';
+  return {
+    newcomerDays: num(raw.ncd) ?? 0,
+    newcomerNoLinks: raw.nl === true,
+    newcomerNoChannels: raw.nc === true,
+    channelCreate: cc,
+  };
+}
+
+/** Community identity + app defaults + the mod-log announcement banner. */
+export interface CommunityConfig {
+  name?: string;
+  description?: string;
+  icon?: string;
+  accent?: string;
+  defaultView?: 'list' | 'topics' | 'conversation';
+  editWindowSec?: number;
+  allowEdit?: boolean;
+  allowDelete?: boolean;
+  announcement?: {text: string; until?: number};
+}
+
+export function currentCommunityConfig(
+  store: EventStore,
+  organizerNpub: string | undefined,
+): CommunityConfig | undefined {
+  const hex = organizerHex(organizerNpub);
+  if (!hex) return undefined;
+  const ev = latestConfig(store, hex, ORGANIZER_D_COMMUNITY);
+  if (!ev) return undefined;
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(ev.content) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+  const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
+  const dv = raw.dv === 'topics' || raw.dv === 'conversation' || raw.dv === 'list' ? raw.dv : undefined;
+  const annRaw = raw.ann && typeof raw.ann === 'object' ? (raw.ann as Record<string, unknown>) : undefined;
+  const annText = annRaw ? str(annRaw.t) : undefined;
+  return {
+    name: str(raw.nm),
+    description: str(raw.desc),
+    icon: str(raw.icn),
+    accent: str(raw.acc),
+    defaultView: dv,
+    editWindowSec: num(raw.ew),
+    allowEdit: raw.ae === true,
+    allowDelete: raw.ad === true,
+    announcement: annText ? {text: annText, until: num((annRaw as Record<string, unknown>).u)} : undefined,
+  };
+}

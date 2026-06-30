@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/nbd-wtf/go-nostr"
 )
@@ -24,6 +26,13 @@ const (
 	dModerators = "stiq:moderators"
 	dLimits     = "stiq:limits"
 	dTagPolicy  = "stiq:tag-policy"
+	// dPostRules carries per-post-type length rules (note/article). The relay hard-rejects
+	// over-max-length posts; min-length + label-required are client-side only.
+	dPostRules = "stiq:post-rules"
+	// dGov carries community governance: the channel-create rule + newcomer restrictions.
+	dGov = "stiq:gov"
+	// dModLimits carries per-action daily/weekly caps on a moderator's kind-1984 actions.
+	dModLimits = "stiq:mod-limits"
 	// stiqConfigPrefix scopes the organizer-only `d` tags. Any kind-30078 event whose `d`
 	// starts with this is reserved to the organizer key; bound members may still publish
 	// their own app data under other `d` tags.
@@ -36,6 +45,25 @@ const (
 	kindNote     = 1
 	kindLongform = 30023
 )
+
+// kindModAction is a NIP-56 report (1984); a moderator's report is a moderation action whose
+// rate the organizer can cap. kindCreateGroup is the NIP-29 group/channel-create event (9007).
+const (
+	kindModAction   = 1984
+	kindCreateGroup = 9007
+)
+
+// secondsPerDay is used to bucket the moderator-action windowed counters by day index.
+const secondsPerDay = 86400
+
+// linkRe matches an http(s) URL anywhere in a post body — the newcomer no-links gate.
+var linkRe = regexp.MustCompile(`https?://`)
+
+// MemberInfo lets the holder read a member's bind age for newcomer enforcement. membership.Store
+// satisfies it. When nil (newcomer rules unconfigured / not wired), newcomer checks are skipped.
+type MemberInfo interface {
+	BoundAt(pubkey string) (int64, bool)
+}
 
 // Voice-message kinds (NIP-A0). Off by default; admitted only when the organizer's limits
 // policy sets allow_voice=true. The organizer controls whether the community has voice at all.
@@ -79,6 +107,37 @@ type ConfigHolder struct {
 	tagAllowMember bool
 	// tagMax caps the number of `t` tags on a post. 0 = unlimited.
 	tagMax int
+	// postRules holds per-post-type length rules (from stiq:post-rules). Only max length is
+	// hard-enforced here; nil ⇒ unconfigured (no length enforcement).
+	postRules *postRules
+	// gov holds governance rules (from stiq:gov): the channel-create rule + newcomer window.
+	gov govRules
+	// modLimits holds per-action caps on a moderator's kind-1984 actions (from stiq:mod-limits).
+	modLimits map[string]Window
+	// member reads bind age for newcomer enforcement; nil disables newcomer checks.
+	member MemberInfo
+	// modActions tracks each moderator's per-day action counts for mod-limit enforcement.
+	modActions map[string]*modActionCounter
+	now        func() time.Time
+}
+
+// postRules is the parsed per-post-type length policy. mx == 0 ⇒ unlimited.
+type postRules struct {
+	noteMax    int // kind-1: max characters
+	articleMax int // kind-30023: max words
+}
+
+// govRules is the parsed governance policy. channelCreate ∈ {"", "any", "mods", "org"}.
+type govRules struct {
+	newcomerDays       int // bind age (days) below which a member is a "newcomer"; 0 ⇒ disabled
+	newcomerNoLinks    bool
+	newcomerNoChannels bool
+	channelCreate      string
+}
+
+// modActionCounter holds a moderator's per-day, per-action counts (day index → action → count).
+type modActionCounter struct {
+	days map[int64]map[string]int
 }
 
 // NewConfigHolder builds a holder trusting the given organizer hex pubkeys.
@@ -88,6 +147,8 @@ func NewConfigHolder(organizerPubkeys []string) *ConfigHolder {
 		moderators:     make(map[string]struct{}),
 		tagCommunity:   make(map[string]struct{}),
 		tagAllowMember: true,
+		modActions:     make(map[string]*modActionCounter),
+		now:            time.Now,
 	}
 	for _, pk := range organizerPubkeys {
 		if pk != "" {
@@ -95,6 +156,14 @@ func NewConfigHolder(organizerPubkeys []string) *ConfigHolder {
 		}
 	}
 	return h
+}
+
+// SetMemberInfo wires the membership store so newcomer rules can read a member's bind age.
+// Safe to leave unset (newcomer enforcement is then skipped).
+func (h *ConfigHolder) SetMemberInfo(m MemberInfo) {
+	h.mu.Lock()
+	h.member = m
+	h.mu.Unlock()
 }
 
 // Organizers returns the configured organizer hex pubkeys (for membership exemption).
@@ -162,7 +231,22 @@ func (h *ConfigHolder) RejectEvent(_ context.Context, event *nostr.Event) (rejec
 		return false, ""
 	}
 	if event.Kind == kindNote || event.Kind == kindLongform {
-		return h.checkTags(event)
+		if reject, msg := h.checkTags(event); reject {
+			return true, msg
+		}
+		if reject, msg := h.checkPostRules(event); reject {
+			return true, msg
+		}
+		if reject, msg := h.checkNewcomerLinks(event); reject {
+			return true, msg
+		}
+		return false, ""
+	}
+	if event.Kind == kindCreateGroup {
+		return h.checkChannelCreate(event)
+	}
+	if event.Kind == kindModAction {
+		return h.checkModAction(event)
 	}
 	if event.Kind == kindVoiceMessage || event.Kind == kindVoiceComment {
 		if h.IsOrganizer(event.PubKey) {
@@ -216,6 +300,184 @@ func (h *ConfigHolder) checkTags(event *nostr.Event) (reject bool, msg string) {
 	return false, ""
 }
 
+// checkPostRules hard-rejects an over-max-length post. Notes (kind-1) are measured in characters
+// (runes), articles (kind-30023) in whitespace-delimited words — matching the client's
+// evaluatePost so the two agree. mx == 0 ⇒ unlimited. Organizers are exempt; min length and
+// label-required are enforced client-side only.
+func (h *ConfigHolder) checkPostRules(event *nostr.Event) (reject bool, msg string) {
+	if h.IsOrganizer(event.PubKey) {
+		return false, ""
+	}
+	h.mu.RLock()
+	rules := h.postRules
+	h.mu.RUnlock()
+	if rules == nil {
+		return false, ""
+	}
+	switch event.Kind {
+	case kindNote:
+		if rules.noteMax > 0 {
+			if n := len([]rune(event.Content)); n > rules.noteMax {
+				return true, fmt.Sprintf("blocked: post is %d characters; this community allows at most %d", n, rules.noteMax)
+			}
+		}
+	case kindLongform:
+		if rules.articleMax > 0 {
+			if n := len(strings.Fields(event.Content)); n > rules.articleMax {
+				return true, fmt.Sprintf("blocked: article is %d words; this community allows at most %d", n, rules.articleMax)
+			}
+		}
+	}
+	return false, ""
+}
+
+// checkNewcomerLinks rejects a link-bearing post from a member still inside the newcomer window
+// when the gov policy sets newcomer-no-links. Organizers and moderators are exempt; so is anyone
+// past the window or with no recorded bind time (never lock out existing members).
+func (h *ConfigHolder) checkNewcomerLinks(event *nostr.Event) (reject bool, msg string) {
+	h.mu.RLock()
+	gov := h.gov
+	h.mu.RUnlock()
+	if gov.newcomerDays <= 0 || !gov.newcomerNoLinks {
+		return false, ""
+	}
+	// Organizers and moderators are exempt from newcomer restrictions.
+	if h.IsOrganizer(event.PubKey) || h.IsModerator(event.PubKey) {
+		return false, ""
+	}
+	if !h.isNewcomer(event.PubKey, gov.newcomerDays) {
+		return false, ""
+	}
+	if linkRe.MatchString(event.Content) {
+		return true, "blocked: new members can't post links yet"
+	}
+	return false, ""
+}
+
+// checkChannelCreate enforces the gov channel-create rule on a kind-9007 event, then (if the
+// actor is within the newcomer window) the newcomer no-channels rule. Organizers are always
+// allowed; moderators are allowed under "mods" and exempt from the newcomer rule.
+func (h *ConfigHolder) checkChannelCreate(event *nostr.Event) (reject bool, msg string) {
+	h.mu.RLock()
+	gov := h.gov
+	h.mu.RUnlock()
+
+	if h.IsOrganizer(event.PubKey) {
+		return false, ""
+	}
+	switch gov.channelCreate {
+	case "org":
+		return true, "blocked: only the organizer can create channels in this community"
+	case "mods":
+		if !h.IsModerator(event.PubKey) {
+			return true, "blocked: only moderators can create channels in this community"
+		}
+	}
+	// Newcomer no-channels: a member inside the window can't create channels. Moderators exempt.
+	if gov.newcomerDays > 0 && gov.newcomerNoChannels && !h.IsModerator(event.PubKey) {
+		if h.isNewcomer(event.PubKey, gov.newcomerDays) {
+			return true, "blocked: new members can't create channels yet"
+		}
+	}
+	return false, ""
+}
+
+// isNewcomer reports whether pubkey's bind age is below days. A member with no recorded bind
+// time (or no member reader wired) is treated as old enough — never a newcomer.
+func (h *ConfigHolder) isNewcomer(pubkey string, days int) bool {
+	h.mu.RLock()
+	member := h.member
+	nowFn := h.now
+	h.mu.RUnlock()
+	if member == nil {
+		return false
+	}
+	boundAt, ok := member.BoundAt(pubkey)
+	if !ok {
+		return false // unknown bind time ⇒ treat as an existing member, never locked out
+	}
+	ageSeconds := nowFn().Unix() - boundAt
+	return ageSeconds < int64(days)*secondsPerDay
+}
+
+// checkModAction rate-limits a moderator's kind-1984 actions per the stiq:mod-limits policy. The
+// action is the `stiq-action` tag value, or "hide" when absent. Organizers are exempt; a
+// kind-1984 from a non-moderator is unaffected (those are member reports, gated elsewhere).
+func (h *ConfigHolder) checkModAction(event *nostr.Event) (reject bool, msg string) {
+	if h.IsOrganizer(event.PubKey) {
+		return false, ""
+	}
+	if !h.IsModerator(event.PubKey) {
+		return false, "" // ordinary member report, not a moderator action
+	}
+	action := modActionName(event)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	win, ok := h.modLimits[action]
+	if !ok || win == (Window{}) {
+		return false, "" // this action is unlimited
+	}
+	today := h.now().Unix() / secondsPerDay
+	mc := h.modActions[event.PubKey]
+	if mc == nil {
+		mc = &modActionCounter{days: make(map[int64]map[string]int)}
+		h.modActions[event.PubKey] = mc
+	}
+	mc.prune(today)
+	daily, weekly := mc.sums(action, today)
+	if win.Daily > 0 && daily+1 > win.Daily {
+		return true, "blocked: daily " + action + " limit reached"
+	}
+	if win.Weekly > 0 && weekly+1 > win.Weekly {
+		return true, "blocked: weekly " + action + " limit reached"
+	}
+	bucket := mc.days[today]
+	if bucket == nil {
+		bucket = make(map[string]int)
+		mc.days[today] = bucket
+	}
+	bucket[action]++
+	return false, ""
+}
+
+// modActionName maps a kind-1984 to a mod-action: the `stiq-action` tag value, or "hide" when
+// absent (a bare report is a hide).
+func modActionName(event *nostr.Event) string {
+	for _, tag := range event.Tags {
+		if len(tag) >= 2 && tag[0] == "stiq-action" && tag[1] != "" {
+			return tag[1]
+		}
+	}
+	return "hide"
+}
+
+// sums returns the daily (today) and weekly (7-day) counts for an action.
+func (mc *modActionCounter) sums(action string, today int64) (daily, weekly int) {
+	for day, bucket := range mc.days {
+		age := today - day
+		if age < 0 {
+			continue
+		}
+		c := bucket[action]
+		if age == 0 {
+			daily += c
+		}
+		if age < 7 {
+			weekly += c
+		}
+	}
+	return
+}
+
+// prune drops day buckets older than the weekly window needs (keep a little slack).
+func (mc *modActionCounter) prune(today int64) {
+	for day := range mc.days {
+		if today-day >= 8 {
+			delete(mc.days, day)
+		}
+	}
+}
+
 // LoadFrom replays the latest organizer config already in storage at startup, so a restarted
 // relay enforces the current policy without waiting for a republish.
 func (h *ConfigHolder) LoadFrom(ctx context.Context, query func(context.Context, nostr.Filter) (chan *nostr.Event, error)) {
@@ -223,7 +485,7 @@ func (h *ConfigHolder) LoadFrom(ctx context.Context, query func(context.Context,
 		return
 	}
 	authors := h.Organizers()
-	for _, d := range []string{dModerators, dLimits, dTagPolicy} {
+	for _, d := range []string{dModerators, dLimits, dTagPolicy, dPostRules, dGov, dModLimits} {
 		ch, err := query(ctx, nostr.Filter{
 			Kinds:   []int{KindAppData},
 			Authors: authors,
@@ -284,7 +546,45 @@ func (h *ConfigHolder) apply(event *nostr.Event, d string) {
 		h.tagAllowMember = raw.Mem == nil || *raw.Mem // absent ⇒ permissive
 		h.tagMax = maxTags
 		h.mu.Unlock()
+	case dPostRules:
+		var raw postRulesJSON
+		if err := json.Unmarshal([]byte(event.Content), &raw); err != nil {
+			return
+		}
+		pr := &postRules{noteMax: raw.Note.max(), articleMax: raw.Article.max()}
+		h.mu.Lock()
+		h.postRules = pr
+		h.mu.Unlock()
+	case dGov:
+		var raw govJSON
+		if err := json.Unmarshal([]byte(event.Content), &raw); err != nil {
+			return
+		}
+		g := govRules{
+			newcomerDays:       nonNeg(raw.NCD),
+			newcomerNoLinks:    raw.NL,
+			newcomerNoChannels: raw.NC,
+			channelCreate:      raw.CC,
+		}
+		h.mu.Lock()
+		h.gov = g
+		h.mu.Unlock()
+	case dModLimits:
+		var raw modLimitsJSON
+		if err := json.Unmarshal([]byte(event.Content), &raw); err != nil {
+			return
+		}
+		h.mu.Lock()
+		h.modLimits = raw.toMap()
+		h.mu.Unlock()
 	}
+}
+
+func nonNeg(v int) int {
+	if v < 0 {
+		return 0
+	}
+	return v
 }
 
 // tagPolicyJSON is the compact wire form of the organizer's tag policy (shared with the client
@@ -295,6 +595,73 @@ type tagPolicyJSON struct {
 	Pin *bool    `json:"pin"`
 	Mem *bool    `json:"mem"`
 	Max *int     `json:"max"`
+}
+
+// postRulesJSON is the compact wire form of stiq:post-rules. Only max length (mx) is
+// hard-enforced by the relay; mn (min length) + lr (label-required) are client-side.
+type postRulesJSON struct {
+	Note    typeRuleJSON `json:"note"`
+	Article typeRuleJSON `json:"article"`
+}
+
+type typeRuleJSON struct {
+	MN int  `json:"mn"`
+	MX int  `json:"mx"`
+	LR bool `json:"lr"`
+}
+
+// max returns the non-negative max length (0 ⇒ unlimited; a negative wire value clamps to 0).
+func (t typeRuleJSON) max() int { return nonNeg(t.MX) }
+
+// govJSON is the compact wire form of stiq:gov: newcomer-days, newcomer-no-links,
+// newcomer-no-channels, and the channel-create rule ("any"|"mods"|"org").
+type govJSON struct {
+	NCD int    `json:"ncd"`
+	NL  bool   `json:"nl"`
+	NC  bool   `json:"nc"`
+	CC  string `json:"cc"`
+}
+
+// modLimitsJSON is the compact wire form of stiq:mod-limits: per-action daily/weekly caps.
+// Any subset of actions may be present; an absent action (or 0) is unlimited.
+type modLimitsJSON struct {
+	Hide    *modWindowJSON `json:"hide"`
+	Ban     *modWindowJSON `json:"ban"`
+	Restore *modWindowJSON `json:"restore"`
+	Lock    *modWindowJSON `json:"lock"`
+	Unlock  *modWindowJSON `json:"unlock"`
+	Retag   *modWindowJSON `json:"retag"`
+	Pin     *modWindowJSON `json:"pin"`
+	Unpin   *modWindowJSON `json:"unpin"`
+}
+
+type modWindowJSON struct {
+	D int `json:"d"` // daily cap
+	W int `json:"w"` // weekly cap
+}
+
+// toMap converts the doc to action→Window, keyed by the same action names checkModAction
+// derives from a kind-1984's `stiq-action` tag (with "hide" for a bare report).
+func (m modLimitsJSON) toMap() map[string]Window {
+	out := make(map[string]Window, 8)
+	add := func(name string, w *modWindowJSON) {
+		if w == nil {
+			return
+		}
+		win := Window{Daily: nonNeg(w.D), Weekly: nonNeg(w.W)}
+		if win != (Window{}) {
+			out[name] = win
+		}
+	}
+	add("hide", m.Hide)
+	add("ban", m.Ban)
+	add("restore", m.Restore)
+	add("lock", m.Lock)
+	add("unlock", m.Unlock)
+	add("retag", m.Retag)
+	add("pin", m.Pin)
+	add("unpin", m.Unpin)
+	return out
 }
 
 func dTag(event *nostr.Event) string {

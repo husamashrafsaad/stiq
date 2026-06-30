@@ -16,25 +16,66 @@ export interface FeedView {
   sort: SortMode;
 }
 
-/**
- * Velocity-based "Rising" score.
- *
- * Each vote contributes exp(-λ · Δt) where Δt is seconds since the vote was cast.
- * λ = 0.00005 gives a half-life of ~3.85 hours: a vote from 4 h ago has ~50% weight,
- * one from 10 days ago has ~1.3% weight. A small logarithmic base keeps posts with
- * many historical votes visible but below actively-rising ones.
- *
- *   λ = 0.00005  →  half-life ≈ 3.85 h
- *   base = ln(1 + |score|) * 0.1
- */
-const LAMBDA = 0.00005;
+// ── Organizer-tunable Rising ranking (kind-30078, d=stiq:ranking) ───────────────
+export const KIND_RANKING = 30078;
+export const RANKING_D_TAG = 'stiq:ranking';
 
-function risingScore(item: FeedItem, now: number): number {
+export interface RankingConfig {
+  /** Half-life (hours) of a vote's weight in the Rising sort. Lower = faster-moving feed. */
+  halfLifeHours: number;
+  /** How much a post's net score counts vs recent-vote velocity (0 = pure velocity). */
+  scoreWeight: number;
+}
+
+/** Defaults reproduce the historical constants (λ=0.00005 ≈ 3.85 h half-life, score weight 0.1). */
+export const DEFAULT_RANKING: RankingConfig = {halfLifeHours: 3.85, scoreWeight: 0.1};
+
+interface RankingWire {
+  hl?: number;
+  sw?: number;
+}
+
+export function encodeRanking(r: RankingConfig): RankingWire {
+  return {hl: r.halfLifeHours, sw: r.scoreWeight};
+}
+
+export function parseRanking(raw: unknown): RankingConfig | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const w = raw as RankingWire;
+  return {
+    halfLifeHours:
+      typeof w.hl === 'number' && w.hl > 0 && Number.isFinite(w.hl) ? w.hl : DEFAULT_RANKING.halfLifeHours,
+    scoreWeight:
+      typeof w.sw === 'number' && w.sw >= 0 && Number.isFinite(w.sw) ? w.sw : DEFAULT_RANKING.scoreWeight,
+  };
+}
+
+/** Parse a kind-30078 event's content into a RankingConfig (null if malformed). */
+export function parseRankingEvent(content: string): RankingConfig | null {
+  try {
+    return parseRanking(JSON.parse(content));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Velocity-based "Rising" score, tuned by the organizer's RankingConfig.
+ *
+ * Each vote contributes exp(-λ · Δt) where Δt is seconds since the vote was cast, and
+ * λ = ln(2) / (halfLifeHours · 3600). A smaller half-life makes the feed move faster (recent
+ * votes dominate); `scoreWeight` adds a logarithmic base so posts with many historical votes
+ * stay visible but below actively-rising ones. Defaults reproduce the historical λ=0.00005.
+ */
+const LN2 = Math.log(2);
+
+function risingScore(item: FeedItem, now: number, ranking: RankingConfig): number {
+  const lambda = LN2 / (ranking.halfLifeHours * 3600);
   const timestamps = item.voteTimestamps ?? [];
   const decayedSum = timestamps.reduce((sum, ts) => {
-    return sum + Math.exp(-LAMBDA * Math.max(0, now - ts));
+    return sum + Math.exp(-lambda * Math.max(0, now - ts));
   }, 0);
-  const base = Math.log(1 + Math.abs(item.score)) * 0.1;
+  const base = Math.log(1 + Math.abs(item.score)) * ranking.scoreWeight;
   return decayedSum + base;
 }
 
@@ -42,6 +83,7 @@ export function sortFeed(
   items: FeedItem[],
   mode: SortMode,
   now: number = Math.floor(Date.now() / 1000),
+  ranking: RankingConfig = DEFAULT_RANKING,
 ): FeedItem[] {
   const sorted = items.slice();
   switch (mode) {
@@ -54,7 +96,7 @@ export function sortFeed(
     case 'hot': {
       // Precompute each item's score once (O(N)) so the comparator does O(1) map lookups
       // instead of recomputing risingScore O(N log N) times. Output order is identical.
-      const scores = new Map<string, number>(sorted.map(it => [it.id, risingScore(it, now)]));
+      const scores = new Map<string, number>(sorted.map(it => [it.id, risingScore(it, now, ranking)]));
       sorted.sort((a, b) => scores.get(b.id)! - scores.get(a.id)!);
       break;
     }
@@ -63,13 +105,18 @@ export function sortFeed(
 }
 
 /** Filter by the selected tag(s) (AND, if any), then sort. */
-export function arrangeFeed(items: FeedItem[], view: FeedView, now?: number): FeedItem[] {
+export function arrangeFeed(
+  items: FeedItem[],
+  view: FeedView,
+  now?: number,
+  ranking?: RankingConfig,
+): FeedItem[] {
   const selected = view.tags ?? [];
   const filtered =
     selected.length > 0
       ? items.filter(item => selected.every(t => item.tags.includes(t)))
       : items;
-  return sortFeed(filtered, view.sort, now);
+  return sortFeed(filtered, view.sort, now, ranking);
 }
 
 export interface TagCount {

@@ -1,22 +1,25 @@
 /**
- * Post labels (post "types"). A titled post may carry exactly one label, stored as a NIP-32
- * label tag: ['l', <label>, 'stiq.type']. All labels require a title. Most are free-choice;
- * "insight" additionally requires the body to meet a substance threshold (long-form).
+ * Post labels (post "types"). A post may carry one label, stored as a NIP-32 label tag:
+ * ['l', <id>, 'stiq.type']. The set is organizer-defined (kind-30078 d=stiq:labels — see the
+ * config layer below); the seed below is the build-time fallback. Length/required rules live in
+ * postRules.ts. A label is referenced by a stable id, so any non-empty string is a valid label.
  */
 
 export const LABEL_NAMESPACE = 'stiq.type';
 
+/** Seed label ids — the build-time fallback set (also seeds DEFAULT_LABELS). */
 export const POST_LABELS = ['insight', 'question', 'discussion', 'personal', 'fun'] as const;
-export type PostLabel = (typeof POST_LABELS)[number];
+/** A label id. Organizer-defined, so any non-empty string is valid (unknown ids render neutrally). */
+export type PostLabel = string;
 
-export function isPostLabel(value: string): value is PostLabel {
-  return (POST_LABELS as readonly string[]).includes(value);
+export function isPostLabel(value: string): boolean {
+  return typeof value === 'string' && value.length > 0;
 }
 
 import {colors} from '../ui/theme';
 
-/** Display metadata for each label (chip text + accent color). */
-export const LABEL_META: Record<PostLabel, {text: string; color: string; bg: string}> = {
+/** Display metadata for the built-in seed labels (chip text + accent color). */
+export const LABEL_META: Record<(typeof POST_LABELS)[number], {text: string; color: string; bg: string}> = {
   insight: {text: 'INSIGHT', color: colors.labelInsight, bg: colors.labelInsightBg},
   question: {text: 'QUESTION', color: colors.labelQuestion, bg: colors.labelQuestionBg},
   discussion: {text: 'DISCUSSION', color: colors.labelDiscussion, bg: colors.labelDiscussionBg},
@@ -24,46 +27,101 @@ export const LABEL_META: Record<PostLabel, {text: string; color: string; bg: str
   fun: {text: 'FUN', color: colors.labelFun, bg: colors.labelFunBg},
 };
 
-// Insight qualification thresholds. "Insight" means a substantial, long-form post — but the
-// gate has to be reachable from a phone keyboard, where people press Enter once (not twice)
-// between lines. So paragraphs are split on ANY line break, the brittle per-paragraph minimum
-// is gone, and a long unbroken wall of prose still qualifies via its sentence count.
-const INSIGHT_MIN_TOTAL_CHARS = 400;
-const INSIGHT_MIN_PARAGRAPHS = 3;
-const INSIGHT_MIN_SENTENCES = 5;
+// ─────────────────────────────────────────────────────────────────────────────
+// Organizer-configurable label set (kind-30078, d=stiq:labels).
+//
+// Replaces the build-time POST_LABELS/LABEL_META above. A post references a label by its stable
+// `id` in ['l', id, 'stiq.type'], so the organizer can rename, recolor, reorder, add, or delete
+// labels without touching past posts: a removed id renders with a neutral fallback chip.
+// ─────────────────────────────────────────────────────────────────────────────
 
-/** Split a body into non-empty paragraphs, breaking on any run of newlines (single Enter counts). */
-export function paragraphsOf(content: string): string[] {
-  return content
-    .split(/\n+/)
-    .map(p => p.trim())
-    .filter(p => p.length > 0);
+export const KIND_LABELS = 30078;
+export const LABELS_D_TAG = 'stiq:labels';
+
+export interface LabelDef {
+  /** Stable slug stored in the post's label tag; never reused after delete. */
+  id: string;
+  /** Display name (rendered upper-cased in chips). */
+  name: string;
+  /** Hex accent color. */
+  color: string;
+  /** Chip background; derived from `color` at low alpha when absent. */
+  bg?: string;
+  order: number;
 }
 
-/** Rough sentence count: runs of text ended by . ! ? (or the trailing fragment). */
-function sentenceCount(content: string): number {
-  return content
-    .split(/[.!?]+/)
-    .map(s => s.trim())
-    .filter(s => s.length > 0).length;
+export type LabelConfig = LabelDef[];
+
+/** Default set = today's built-in labels, so an un-configured community looks unchanged. */
+export const DEFAULT_LABELS: LabelConfig = POST_LABELS.map((id, i) => ({
+  id,
+  name: id.charAt(0).toUpperCase() + id.slice(1),
+  color: LABEL_META[id].color,
+  bg: LABEL_META[id].bg,
+  order: i,
+}));
+
+/** Compact on-wire shape (kind-30078 content). */
+interface LabelDefWire {
+  id?: string;
+  nm?: string;
+  c?: string;
+  bg?: string;
+  o?: number;
+}
+interface LabelsWire {
+  lbls?: LabelDefWire[];
+}
+
+export function encodeLabels(labels: LabelConfig): LabelsWire {
+  return {lbls: labels.map(l => ({id: l.id, nm: l.name, c: l.color, bg: l.bg, o: l.order}))};
+}
+
+export function parseLabels(raw: unknown): LabelConfig | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const w = raw as LabelsWire;
+  if (!Array.isArray(w.lbls)) return null;
+  const out: LabelDef[] = [];
+  for (const l of w.lbls) {
+    if (!l || typeof l.id !== 'string' || !l.id) continue;
+    out.push({
+      id: l.id,
+      name: typeof l.nm === 'string' && l.nm ? l.nm : l.id,
+      color: typeof l.c === 'string' && l.c ? l.c : FALLBACK_LABEL_COLOR,
+      bg: typeof l.bg === 'string' && l.bg ? l.bg : undefined,
+      order: typeof l.o === 'number' && Number.isFinite(l.o) ? l.o : out.length,
+    });
+  }
+  out.sort((a, b) => a.order - b.order);
+  return out;
+}
+
+/** Parse a kind-30078 event's content into a LabelConfig (null if malformed). */
+export function parseLabelsEvent(content: string): LabelConfig | null {
+  try {
+    return parseLabels(JSON.parse(content));
+  } catch {
+    return null;
+  }
+}
+
+const FALLBACK_LABEL_COLOR = '#8a8f98';
+
+/** Add ~15% alpha to a #RRGGBB color for the chip background (pass-through if not 7-char hex). */
+function tintOf(color: string): string {
+  return /^#[0-9a-fA-F]{6}$/.test(color) ? color + '26' : color;
 }
 
 /**
- * Whether a post qualifies to be labelled an "Insight": a substantial body (over 400 chars)
- * that is either structured into 3+ paragraphs OR reads as 5+ sentences. (A title is required
- * separately.)
+ * Resolve a label id to chip metadata against the active config. An unknown / deleted id falls
+ * back to a neutral chip showing the raw id, so posts tagged with a since-removed label still
+ * render (non-destructive deletion).
  */
-export function qualifiesAsInsight(content: string): boolean {
-  const trimmed = content.trim();
-  if (trimmed.length <= INSIGHT_MIN_TOTAL_CHARS) return false;
-  return (
-    paragraphsOf(trimmed).length >= INSIGHT_MIN_PARAGRAPHS ||
-    sentenceCount(trimmed) >= INSIGHT_MIN_SENTENCES
-  );
-}
-
-/** Labels a user may currently apply to a post, given its title + body. */
-export function availableLabels(title: string, content: string): PostLabel[] {
-  if (!title.trim()) return []; // all labels require a title
-  return POST_LABELS.filter(l => (l === 'insight' ? qualifiesAsInsight(content) : true));
+export function labelMetaFor(
+  id: string,
+  labels: LabelConfig,
+): {text: string; color: string; bg: string} {
+  const def = labels.find(l => l.id === id);
+  if (def) return {text: def.name.toUpperCase(), color: def.color, bg: def.bg ?? tintOf(def.color)};
+  return {text: id.toUpperCase(), color: FALLBACK_LABEL_COLOR, bg: tintOf(FALLBACK_LABEL_COLOR)};
 }

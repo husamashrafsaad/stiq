@@ -1,0 +1,92 @@
+import {generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
+import {nip19} from 'nostr-tools';
+import {InMemoryEventStore} from '../nostr/store';
+import {autoHiddenPosts, type AutoModConfig} from './autoModeration';
+import {DEFAULT_POST_RULES, type PostRules} from '../feed/postRules';
+
+const modPub = getPublicKey(generateSecretKey());
+const modNpub = nip19.npubEncode(modPub);
+
+function note(id: string, content: string, createdAt = 1000, label?: string): Event {
+  const tags: string[][] = [];
+  if (label) tags.push(['l', label, 'stiq.type']);
+  return {id, pubkey: 'author', created_at: createdAt, kind: 1, tags, content, sig: 's'};
+}
+function article(id: string, content: string, createdAt = 1000, label?: string): Event {
+  const tags: string[][] = [['d', id], ['title', 'T']];
+  if (label) tags.push(['l', label, 'stiq.type']);
+  return {id, pubkey: 'author', created_at: createdAt, kind: 30023, tags, content, sig: 's'};
+}
+function restore(postId: string, createdAt: number): Event {
+  return {
+    id: `res-${postId}`,
+    pubkey: modPub,
+    created_at: createdAt,
+    kind: 1984,
+    tags: [['e', postId], ['stiq-action', 'restore']],
+    content: '',
+    sig: 's',
+  };
+}
+function storeWith(...events: Event[]): InMemoryEventStore {
+  const s = new InMemoryEventStore();
+  for (const e of events) s.save(e);
+  return s;
+}
+const rules = (over: Partial<PostRules>): PostRules => ({...DEFAULT_POST_RULES, ...over});
+const cfg = (postRules: PostRules, postRulesAt = 0): AutoModConfig => ({postRules, postRulesAt});
+
+describe('autoHiddenPosts', () => {
+  it('hides nothing when the rules constrain nothing', () => {
+    const s = storeWith(note('A', 'hello'));
+    const open = rules({
+      note: {min: 0, max: 0, labelRequired: false},
+      article: {min: 0, max: 0, labelRequired: false},
+    });
+    expect(autoHiddenPosts(s, cfg(open)).size).toBe(0);
+  });
+
+  it('hides an article missing a required label, but not one that has one', () => {
+    const s = storeWith(article('A', 'body', 1000), article('B', 'body', 1000, 'insight'));
+    const c = cfg(rules({article: {min: 0, max: 0, labelRequired: true}}));
+    const hidden = autoHiddenPosts(s, c);
+    expect(hidden.has('A')).toBe(true);
+    expect(hidden.get('A')?.code).toBe('label-required');
+    expect(hidden.has('B')).toBe(false);
+  });
+
+  it('hides a note over the max length (chars), not one within it', () => {
+    const s = storeWith(note('A', 'way too long', 1000), note('B', 'ok', 1000));
+    const hidden = autoHiddenPosts(s, cfg(rules({note: {min: 0, max: 5, labelRequired: false}})));
+    expect(hidden.has('A')).toBe(true);
+    expect(hidden.get('A')?.code).toBe('too-long');
+    expect(hidden.has('B')).toBe(false);
+  });
+
+  it('does NOT enforce a minimum (compose-time only)', () => {
+    const s = storeWith(note('A', 'hi', 1000));
+    const hidden = autoHiddenPosts(s, cfg(rules({note: {min: 100, max: 0, labelRequired: false}})));
+    expect(hidden.has('A')).toBe(false);
+  });
+
+  it('never retroactively hides posts created before the rule took effect', () => {
+    const s = storeWith(article('OLD', 'body', 1000), article('NEW', 'body', 3000));
+    const c = cfg(rules({article: {min: 0, max: 0, labelRequired: true}}), 2000);
+    const hidden = autoHiddenPosts(s, c);
+    expect(hidden.has('OLD')).toBe(false); // predates the rule
+    expect(hidden.has('NEW')).toBe(true);
+  });
+
+  it('lets a moderator restore override an automatic hide', () => {
+    const s = storeWith(article('A', 'body', 3000), restore('A', 4000));
+    const c = cfg(rules({article: {min: 0, max: 0, labelRequired: true}}));
+    expect(autoHiddenPosts(s, c, [modNpub]).has('A')).toBe(false);
+  });
+
+  it('ignores a restore from a non-moderator', () => {
+    const s = storeWith(article('A', 'body', 3000), restore('A', 4000));
+    const c = cfg(rules({article: {min: 0, max: 0, labelRequired: true}}));
+    // No moderators configured → the restore doesn't count → still hidden.
+    expect(autoHiddenPosts(s, c, []).has('A')).toBe(true);
+  });
+});

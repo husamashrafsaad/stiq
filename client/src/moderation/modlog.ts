@@ -15,11 +15,12 @@ import {reportedPostId, stiqActionOf} from './report';
 import type {PostLabel} from '../feed/labels';
 import {LABEL_NAMESPACE, isPostLabel} from '../feed/labels';
 import {isStiqComment} from '../feed/comments';
+import {autoHiddenPosts, autoHideReason, type AutoModConfig} from './autoModeration';
 import {messageChannelId, getChannel} from '../channels/channels';
 import {eventGroupId, groupState, GroupKind} from '../channels/groups';
 import {safeNpubEncode} from '../util/npub';
 
-export type ModAction = 'hide' | 'restore' | 'lock' | 'unlock' | 'retag' | 'pin' | 'unpin';
+export type ModAction = 'hide' | 'restore' | 'lock' | 'unlock' | 'retag' | 'pin' | 'unpin' | 'ban' | 'unban';
 export type ModTargetType = 'post' | 'comment' | 'user';
 
 export interface ModLogEntry {
@@ -47,6 +48,8 @@ export interface ModLogEntry {
   where?: string;
   /** For 'retag' actions: the new label the moderator applied. */
   newLabel?: PostLabel;
+  /** True when this entry is an automatic (rule-based) hide, not a human moderator action. */
+  auto?: boolean;
 }
 
 /** A comment is either a kind-1111 event or a hybrid kind-1 'stiq-comment' note. */
@@ -93,17 +96,40 @@ function retagLabel(report: Event): PostLabel | undefined {
  * Build the full moderation-action log (newest first) from the cache. Includes only actions
  * signed by a current moderator (per `npubs`).
  */
-export function buildModLog(store: EventStore, npubs?: readonly string[]): ModLogEntry[] {
+export function buildModLog(
+  store: EventStore,
+  npubs?: readonly string[],
+  autoCfg?: AutoModConfig,
+): ModLogEntry[] {
   const mods = moderatorPubkeySet(npubs);
   const entries: ModLogEntry[] = [];
 
   // 1. kind-1984 reports/restores on posts & comments.
   for (const r of store.query({kinds: [Kind.Report]})) {
     if (!mods.has(r.pubkey)) continue;
+    const stiqAction = stiqActionOf(r);
+
+    // Bans/unbans target a pubkey (p tag), not an event — record as a user action with message.
+    if (stiqAction === 'ban' || stiqAction === 'unban') {
+      const p = r.tags.find(t => t[0] === 'p')?.[1];
+      if (!p) continue;
+      entries.push({
+        key: `${r.id}:${p}`,
+        action: stiqAction,
+        targetType: 'user',
+        target: p,
+        targetAuthorPubkey: p,
+        moderatorPubkey: r.pubkey,
+        moderatorNpub: nip19.npubEncode(r.pubkey),
+        timestamp: r.created_at,
+        reason: r.content || undefined,
+      });
+      continue;
+    }
+
     const targetId = reportedPostId(r);
     if (!targetId) continue;
     const {type, ev} = targetTypeOf(store, targetId);
-    const stiqAction = stiqActionOf(r);
 
     let action: ModAction;
     if (stiqAction === null) {
@@ -155,6 +181,28 @@ export function buildModLog(store: EventStore, npubs?: readonly string[]): ModLo
           timestamp: ev.created_at,
         });
       }
+    }
+  }
+
+  // 3. Automatic hides — computed from the organizer's rules (no event). Surfaced as "Automatic".
+  if (autoCfg) {
+    for (const [id, hide] of autoHiddenPosts(store, autoCfg, npubs)) {
+      const ev = store.getById(id);
+      entries.push({
+        key: `auto:${id}`,
+        action: 'hide',
+        targetType: 'post',
+        target: id,
+        targetAuthorPubkey: ev?.pubkey,
+        targetContent: ev?.content,
+        moderatorPubkey: '',
+        moderatorNpub: '',
+        timestamp: ev?.created_at ?? 0,
+        reason: autoHideReason(hide.code),
+        reportType: hide.code,
+        where: resolveWhere(store, ev),
+        auto: true,
+      });
     }
   }
 
