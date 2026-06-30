@@ -40,9 +40,6 @@ export interface AppShellProps {
   onRetry?: (eventId: string) => void;
   /** Cancel an unsent write (stop retrying + drop the local copy). */
   onCancelSend?: (eventId: string) => void;
-  /** Set when the organizer response QR was scanned via deep link (stiq://cred-resp). */
-  incomingResponseCode?: string | null;
-  onResponseCodeConsumed?: () => void;
   /** Set when a join code QR was scanned via deep link (stiq://join). */
   incomingJoinCode?: string | null;
   onJoinCodeConsumed?: () => void;
@@ -54,8 +51,11 @@ export interface AppShellProps {
   onEnroll?: (
     session: Session,
     pin: string,
+    /** Optional panic-wipe PIN. Onboarding leaves this empty; set later in Settings. */
     duressPin: string,
     gradient?: import('../media/gradient').GradientSpec,
+    /** Chosen community handle (display name). Stored locally, embedded in authored content. */
+    handle?: string,
   ) => Promise<void>;
   /** Whether PIN lock screen is enabled (false → skip straight to feed). */
   pinEnabled?: boolean;
@@ -235,8 +235,6 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
             onAutoExchange={props.onAutoExchange}
             incomingJoinCode={props.incomingJoinCode}
             onJoinCodeConsumed={props.onJoinCodeConsumed}
-            incomingResponseCode={props.incomingResponseCode}
-            onResponseCodeConsumed={props.onResponseCodeConsumed}
           />
         );
       case 'lock':

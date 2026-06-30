@@ -32,20 +32,28 @@ export class PinVault {
     private readonly hash: HashFn = webcryptoSha256,
   ) {}
 
-  /** Register both PINs. They must differ. */
-  async setPins(standardPin: string, duressPin: string): Promise<void> {
-    if (standardPin === duressPin) {
-      throw new Error('standard and duress PINs must differ');
-    }
+  /**
+   * Register the standard (unlock) PIN, and OPTIONALLY a distinct duress PIN.
+   *
+   * Onboarding sets only the unlock PIN — the duress (panic-wipe) PIN is opt-in and configured
+   * later from Settings. When a duress PIN is supplied it must differ from the standard one;
+   * when it is omitted, any previously-stored duress slot is cleared so no stale value lingers.
+   */
+  async setPins(standardPin: string, duressPin?: string): Promise<void> {
     await this.storage.setItem(STANDARD_ITEM, await this.seal(standardPin));
-    await this.storage.setItem(DURESS_ITEM, await this.seal(duressPin));
+    if (duressPin) {
+      if (standardPin === duressPin) {
+        throw new Error('standard and duress PINs must differ');
+      }
+      await this.storage.setItem(DURESS_ITEM, await this.seal(duressPin));
+    } else {
+      await this.storage.removeItem(DURESS_ITEM);
+    }
   }
 
+  /** True once an unlock PIN exists. The duress slot is optional and not required here. */
   async isConfigured(): Promise<boolean> {
-    return (
-      (await this.storage.getItem(STANDARD_ITEM)) !== null &&
-      (await this.storage.getItem(DURESS_ITEM)) !== null
-    );
+    return (await this.storage.getItem(STANDARD_ITEM)) !== null;
   }
 
   /** Classify an entered PIN. No side effects. */

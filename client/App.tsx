@@ -127,7 +127,6 @@ function App(): React.JSX.Element {
   // retry, reset to false once connected. Gates the overlay so it never flashes on silent recovers.
   const [showConnecting, setShowConnecting] = useState(true);
   const [snapshot, setSnapshot] = useState<AppSnapshot>(INITIAL);
-  const [incomingResponseCode, setIncomingResponseCode] = useState<string | null>(null);
   const [incomingJoinCode, setIncomingJoinCode] = useState<string | null>(null);
   const runtimeRef = useRef<AppRuntime | null>(null);
   /** Set during setup() once the Tor manager exists — runs the automated enroll exchange. */
@@ -152,18 +151,13 @@ function App(): React.JSX.Element {
   // "Connection settings" action). Null while MainScreen isn't mounted (e.g. onboarding).
   const openSettingsRef = useRef<(() => void) | null>(null);
 
-  // Deep-link handler: organizer sends stiq://cred-resp?data=<b64> as a QR code.
-  // Scanning it with the phone camera launches the app and fires this handler.
+  // Deep-link handler: a scanned join-code QR (stiq://join?c=<code>) launches the app and
+  // prefills the onboarding code field. (The credential response travels inside the automatic
+  // Tor exchange, so there is no member-facing response deep link.)
   const handleDeepLink = useCallback((url: string) => {
     try {
       const parsed = new URL(url);
-      if (parsed.hostname === 'cred-resp') {
-        const data = parsed.searchParams.get('data');
-        if (data) {
-          setIncomingResponseCode('stiq:cred-resp:1;' + data);
-        }
-      } else if (parsed.hostname === 'join') {
-        // Scanned join-code QR: carries the full stiq:join:1:… code in the `c` param.
+      if (parsed.hostname === 'join') {
         const code = parsed.searchParams.get('c');
         if (code) {
           setIncomingJoinCode(code);
@@ -725,6 +719,27 @@ function App(): React.JSX.Element {
         try { activeSocket?.close(); } catch { /* ignore */ }
       };
 
+      // Resolve once Tor has a live circuit, or false on timeout. The onboarding "Connecting"
+      // step calls the exchange the moment the member taps Connect — Tor is usually still
+      // bootstrapping in the background — and createTorRelaySocket throws when Tor is offline.
+      // Waiting here means the blinded round-trip doesn't fail just because the member got here
+      // before the circuit finished; the connecting UI narrates the wait.
+      const waitForTor = (timeoutMs: number): Promise<boolean> => {
+        if (manager.getState() === 'connected') {
+          return Promise.resolve(true);
+        }
+        return new Promise<boolean>(resolve => {
+          let settled = false;
+          let unsub = (): void => {};
+          const timer = setTimeout(() => {
+            if (!settled) { settled = true; unsub(); resolve(false); }
+          }, timeoutMs);
+          unsub = manager.onChange(st => {
+            if (st === 'connected' && !settled) { settled = true; clearTimeout(timer); unsub(); resolve(true); }
+          });
+        });
+      };
+
       // Default-network change (Wi-Fi↔cellular): the native layer fires StiqTorNetworkChange when
       // the device's default network switches. The live Tor circuits + relay socket are then dead,
       // but a blocking read won't notice for up to the ~90s watchdog — so if we're connected, bounce
@@ -764,6 +779,9 @@ function App(): React.JSX.Element {
       // blinded round-trip, then closes it. A dedicated socket avoids clobbering the feed
       // client's single message handler.
       exchangeFnRef.current = async (community, inviteCode): Promise<ExchangeResult> => {
+        if (!(await waitForTor(150_000))) {
+          return {ok: false, timedOut: true, error: 'Tor is still connecting. Try again in a moment.'};
+        }
         const exchangeSocket = createTorRelaySocket(manager, community.relayUrl);
         try {
           return await runCredentialExchange({
@@ -1044,16 +1062,19 @@ function App(): React.JSX.Element {
       currentUserPubkey={snapshot.currentUserPubkey}
       isModerator={snapshot.isModerator}
       sendStatus={snapshot.sendStatus}
-      incomingResponseCode={incomingResponseCode}
-      onResponseCodeConsumed={() => setIncomingResponseCode(null)}
       incomingJoinCode={incomingJoinCode}
       onJoinCodeConsumed={() => setIncomingJoinCode(null)}
       onAutoExchange={(community, inviteCode) =>
         exchangeFnRef.current?.(community, inviteCode) ??
         Promise.resolve({ok: false, error: 'Tor is not ready yet — try again in a moment'})
       }
-      onEnroll={async (session, pin, duressPin, gradient) => {
+      onEnroll={async (session, pin, duressPin, gradient, handle) => {
         await runtimeRef.current?.completeEnrollment(session, pin, duressPin, gradient);
+        // The handle chosen during onboarding becomes the (local, relay-blind) display name.
+        const trimmed = handle?.trim();
+        if (trimmed) {
+          await runtimeRef.current?.setMyDisplayName(trimmed);
+        }
       }}
       onSetPinEnabled={enabled => { void runtimeRef.current?.setPinEnabled(enabled); }}
       onVerifyPin={async pin => (await runtimeRef.current?.verifyPin(pin)) ?? false}

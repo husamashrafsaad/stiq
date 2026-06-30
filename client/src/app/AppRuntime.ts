@@ -1713,7 +1713,7 @@ export class AppRuntime {
   async completeEnrollment(
     session: Session,
     standardPin: string,
-    duressPin: string,
+    duressPin?: string,
     gradient?: GradientSpec,
   ): Promise<void> {
     if (!this.identity || !this.pins || !this.deps.secureStorage) {
