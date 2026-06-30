@@ -71,20 +71,27 @@ export interface AppShellProps {
   onSubmitPin?: (pin: string) => Promise<UnlockOutcome>;
   /** Called on any user interaction; resets the auto-lock inactivity timer. */
   onUserActivity?: () => void;
-  onSubmit: (content: string, tags: string[], title?: string, label?: import('../feed/labels').PostLabel) => void;
-  onSendDm: (peer: string, text: string) => void;
+  onSubmit: (content: string, tags: string[], title?: string, label?: import('../feed/labels').PostLabel, contentWarning?: string) => void;
+  onSendDm: (peer: string, text: string, replyTo?: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   onVotePoll?: (pollId: string, optionIds: string[]) => void;
   onCreatePoll?: (question: string, options: {id: string; label: string}[], type: 'singlechoice' | 'multiplechoice', endsAt?: number) => void;
   onUploadImage?: (base64: string) => Promise<import('../nostr/imeta').ImageMeta>;
   onCreateChannel: (meta: ChannelMetadata) => void;
   onPostToChannel: (channelId: string, content: string) => void;
+  /** Author: edit one of your broadcasts in place (position-preserving). */
+  onEditChannelMessage?: (channelId: string, originalId: string, content: string) => void;
   /** Owner: edit a channel's metadata (name/about/gradient). */
   onEditChannel?: (channelId: string, meta: ChannelMetadata) => void;
+  onDeleteChannel?: (channelId: string) => void;
+  /** Owner: pin a broadcast to the channel's PINNED bar (null unpins). */
+  onSetChannelPinned?: (channelId: string, messageId: string | null) => void;
   /** Owner: open/close comments & reactions on a channel broadcast message. */
   onSetChannelInteractions?: (messageId: string, perm: import('../channels/interactions').PostInteractions) => void;
-  /** React to a channel broadcast message. */
-  onReactToChannelMessage?: (messageId: string, messagePubkey: string) => void;
+  /** React to a channel broadcast message with one of the channel's configured emojis. */
+  onReactToChannelMessage?: (messageId: string, messagePubkey: string, emoji: string) => void;
+  /** All kind-7 reactions bucketed by the message id they target (for per-broadcast emoji tallies). */
+  onGetReactionsByTarget?: () => Map<string, import('nostr-tools/pure').Event[]>;
   /** Read the interaction state of a channel broadcast message. */
   getChannelMessageInteractions?: (channelId: string, messageId: string) => import('../channels/interactions').PostInteractions;
   subscribedChannelIds?: string[];
@@ -104,11 +111,15 @@ export interface AppShellProps {
   /** Post a signed comment on a channel broadcast message. */
   onPostChannelComment?: (messageId: string, messagePubkey: string, messageKind: number, content: string) => void;
   onGetPinnedHistory?: (postId: string, postAuthor: string) => PinnedCommentHistory;
-  onGetGuide?: () => {title: string; content: string} | null;
+  onGetGuide?: () => {title: string; content: string; updatedAt?: number} | null;
   onGetModLog?: () => import('../moderation/modlog').ModLogEntry[];
   /** Resolve the original post + thread behind a mod-log entry (for the Log's full-post view). */
   onGetLogPost?: (targetId: string) => {item: import('../feed/feed').FeedItem | null; thread: import('../feed/thread').CommentNode[]};
   onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
+  /** Block / unblock a DM peer (the viewer's own kind-10000 mute list). */
+  onBlockUser?: (pubkey: string) => void;
+  onUnblockUser?: (pubkey: string) => void;
+  isUserBlocked?: (pubkey: string) => boolean;
   onChannelOwnerHide?: (targetId: string, authorPubkey?: string) => void;
   onModerationRestore?: (
     targetId: string,
@@ -189,11 +200,15 @@ export interface AppShellProps {
   onTransferGroupOwner?: (groupId: string, pubkey: string) => void;
   /** Admin: open/close comments & reactions on a broadcast-group post. */
   onSetGroupInteractions?: (groupId: string, messageId: string, perm: import('../channels/interactions').PostInteractions) => void;
-  /** React to a broadcast-group post. */
-  onReactToGroupMessage?: (groupId: string, messageId: string, messagePubkey: string) => void;
+  /** React to a private/broadcast-channel post with a specific emoji. */
+  onReactToGroupMessage?: (groupId: string, messageId: string, messagePubkey: string, emoji?: string) => void;
   /** Read the interaction state of a broadcast-group post. */
   getGroupPostInteractions?: (groupId: string, messageId: string) => import('../channels/interactions').PostInteractions;
-  onPostToGroup?: (groupId: string, content: string) => void;
+  onPostToGroup?: (groupId: string, content: string, replyTo?: string) => void;
+  /** Admin action: invite a specific user to a private group (DMs them the join link). */
+  onInviteToGroup?: (groupId: string, pubkey: string) => void;
+  /** Author edit of one of your private/broadcast-channel posts. */
+  onEditGroupMessage?: (groupId: string, messageId: string, content: string) => void;
   onReplyToGroup?: (groupId: string, parentId: string, content: string) => void;
   onGetGroupState?: (groupId: string) => import('../channels/groups').GroupState | null;
   onGetGroupMembers?: (groupId: string) => string[];
@@ -250,9 +265,13 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onSubscribeChannel={props.onSubscribeChannel}
           onUnsubscribeChannel={props.onUnsubscribeChannel}
           onPostToChannel={props.onPostToChannel}
+          onEditChannelMessage={props.onEditChannelMessage}
           onEditChannel={props.onEditChannel}
+          onDeleteChannel={props.onDeleteChannel}
+          onSetChannelPinned={props.onSetChannelPinned}
           onSetChannelInteractions={props.onSetChannelInteractions}
           onReactToChannelMessage={props.onReactToChannelMessage}
+          onGetReactionsByTarget={props.onGetReactionsByTarget}
           getChannelMessageInteractions={props.getChannelMessageInteractions}
           onGetThread={props.onGetThread}
           onGetChannelMessages={props.onGetChannelMessages}
@@ -264,6 +283,9 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetModLog={props.onGetModLog}
           onGetLogPost={props.onGetLogPost}
           onModeratePost={props.onModeratePost}
+          onBlockUser={props.onBlockUser}
+          onUnblockUser={props.onUnblockUser}
+          isUserBlocked={props.isUserBlocked}
           onChannelOwnerHide={props.onChannelOwnerHide}
           onModerationRestore={props.onModerationRestore}
           onModeratorLock={props.onModeratorLock}
@@ -316,6 +338,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onReactToGroupMessage={props.onReactToGroupMessage}
           getGroupPostInteractions={props.getGroupPostInteractions}
           onPostToGroup={props.onPostToGroup}
+          onInviteToGroup={props.onInviteToGroup}
+          onEditGroupMessage={props.onEditGroupMessage}
           onReplyToGroup={props.onReplyToGroup}
           onGetGroupState={props.onGetGroupState}
           onGetGroupMembers={props.onGetGroupMembers}

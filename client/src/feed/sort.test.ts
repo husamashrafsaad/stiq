@@ -37,7 +37,7 @@ describe('feed sorting', () => {
       item('b', 300, 1, ['local']),
       item('c', 200, 1, ['news']),
     ];
-    expect(arrangeFeed(items, {tag: 'news', sort: 'new'}, now).map(i => i.id)).toEqual(['c', 'a']);
+    expect(arrangeFeed(items, {tags: ['news'], sort: 'new'}, now).map(i => i.id)).toEqual(['c', 'a']);
   });
 
   it('feedTags counts tags, most common first', () => {

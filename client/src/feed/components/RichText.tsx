@@ -97,9 +97,7 @@ function renderInline(
   const out: React.ReactNode[] = [];
   let last = 0;
   let i = 0;
-  const re = new RegExp(LINK_RE);
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
+  for (const m of text.matchAll(LINK_RE)) {
     const [full, mdLabel, mdUrl, bareUrl] = m;
     const offset = m.index;
     if (offset > last) out.push(...renderStyled(text.slice(last, offset), `${keyBase}-${i++}`));

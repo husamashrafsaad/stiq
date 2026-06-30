@@ -1,0 +1,88 @@
+/**
+ * ChatBubble — the DM / group-chat message bubble (handoff "Messages — group chats" + "DM").
+ * Outgoing (mine): right-aligned, accent fill, asymmetric radius 16/16/4/16, with a ⋯ More button to
+ * its LEFT. Incoming (theirs): left-aligned, a 24px circle sender avatar + sender name above a
+ * surface bubble (radius 16/16/16/4), with a ⋯ to its RIGHT. 15.5px / line-height 1.4.
+ */
+import React from 'react';
+import {Pressable, StyleSheet, Text, View} from 'react-native';
+import type {GradientSpec} from '../../../media/gradient';
+import {RichText} from '../../../feed/components/RichText';
+import {GradientAvatar} from '../../../ui/GradientAvatar';
+import {colors, ctAvatar, ctWeight} from '../../tokens';
+
+const BODY = 15.5;
+const LINE = 21.7; // 15.5 × 1.4
+
+export function ChatBubble({
+  mine,
+  content,
+  senderName,
+  senderSeed,
+  senderGradient,
+  /** Quoted-reply card rendered INSIDE the bubble, above the text (Telegram-style). */
+  quote,
+  /** Tapping the sender name/avatar (open their profile). Incoming only. */
+  onPressSender,
+  /** ⋯ More button beside the bubble. Omit to hide. */
+  onMenu,
+}: {
+  mine: boolean;
+  content: string;
+  senderName?: string;
+  senderSeed?: string;
+  senderGradient?: GradientSpec;
+  quote?: React.ReactNode;
+  onPressSender?: () => void;
+  onMenu?: () => void;
+}): React.JSX.Element {
+  const more = onMenu ? (
+    <Pressable style={s.more} hitSlop={6} onPress={onMenu} accessibilityLabel="message actions">
+      <Text style={s.moreDots}>⋯</Text>
+    </Pressable>
+  ) : null;
+
+  if (mine) {
+    return (
+      <View style={s.mineRow}>
+        {more}
+        <View style={[s.bubble, s.mine]}>
+          {quote ? <View style={s.quote}>{quote}</View> : null}
+          <RichText content={content} style={s.textMine} />
+        </View>
+      </View>
+    );
+  }
+  return (
+    <View style={s.theirsRow}>
+      <GradientAvatar gradient={senderGradient} seed={senderSeed ?? ''} size={ctAvatar.bubbleSender} />
+      <View style={s.theirsBody}>
+        {senderName ? (
+          <Pressable disabled={!onPressSender} onPress={onPressSender}>
+            <Text style={s.senderName} numberOfLines={1}>{senderName}</Text>
+          </Pressable>
+        ) : null}
+        <View style={[s.bubble, s.theirs]}>
+          {quote ? <View style={s.quote}>{quote}</View> : null}
+          <RichText content={content} style={s.text} />
+        </View>
+      </View>
+      {more}
+    </View>
+  );
+}
+
+const s = StyleSheet.create({
+  mineRow: {alignSelf: 'flex-end', maxWidth: '82%', flexDirection: 'row', alignItems: 'flex-end', gap: 5, marginVertical: 4},
+  theirsRow: {alignSelf: 'flex-start', maxWidth: '86%', flexDirection: 'row', alignItems: 'flex-end', gap: 8, marginVertical: 4},
+  theirsBody: {minWidth: 0, flexShrink: 1},
+  senderName: {fontSize: 11.5, fontWeight: ctWeight.semibold, color: colors.textSecondary, marginLeft: 2, marginBottom: 3},
+  bubble: {paddingHorizontal: 13, paddingVertical: 9},
+  quote: {marginBottom: 5},
+  mine: {backgroundColor: colors.accent, borderTopLeftRadius: 16, borderTopRightRadius: 16, borderBottomRightRadius: 4, borderBottomLeftRadius: 16},
+  theirs: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderTopLeftRadius: 16, borderTopRightRadius: 16, borderBottomRightRadius: 16, borderBottomLeftRadius: 4},
+  text: {color: colors.textPrimary, fontSize: BODY, lineHeight: LINE},
+  textMine: {color: colors.onAccent, fontSize: BODY, lineHeight: LINE},
+  more: {paddingHorizontal: 2, paddingBottom: 4},
+  moreDots: {color: colors.textMuted, fontSize: 16, lineHeight: 16},
+});

@@ -10,6 +10,9 @@ import {
   buildGroupAddUser,
   buildGroupRemoveUser,
   buildGroupChat,
+  buildGroupChatEdit,
+  groupEditTargetId,
+  groupReplyParentId,
   buildGroupReply,
   buildGroupDelete,
   buildGroupTransferOwner,
@@ -105,6 +108,16 @@ describe('group event builders', () => {
     expect(() => buildGroupChat('g1', '   ')).toThrow();
   });
 
+  it('builds a reply that quotes its parent (swipe-to-reply)', () => {
+    const parentId = 'p'.repeat(64);
+    const e = buildGroupChat('g1', 'a reply', parentId);
+    expect(e.tags).toContainEqual(['h', 'g1']);
+    expect(e.tags).toContainEqual(['e', parentId, '', 'reply']);
+    expect(groupReplyParentId(e as never)).toBe(parentId);
+    // A normal (non-reply) message has no parent and is not mistaken for an edit.
+    expect(groupReplyParentId(buildGroupChat('g1', 'plain') as never)).toBeNull();
+  });
+
   it('builds edit-metadata', () => {
     const e = buildGroupEditMetadata('g1', {name: 'New', closed: false, private: false});
     expect(e.kind).toBe(GroupKind.EditMetadata);
@@ -170,6 +183,29 @@ describe('group store selectors', () => {
     store.save(chat('other', ALICE, 20));
     const msgs = groupChatMessages(store, 'g1');
     expect(msgs.map(m => m.created_at)).toEqual([10, 30]);
+  });
+
+  it('folds an author edit of a group message in place and ignores foreign edits', () => {
+    const store = seed();
+    const m1: Event = {...chat('g1', ALICE, 10), id: 'm1', content: 'original'};
+    store.save(m1);
+    store.save({...chat('g1', BOB, 20), id: 'm2', content: 'second'});
+    // ALICE edits m1 → folds in place (kept created_at 10, flagged edited).
+    store.save({
+      id: 'e1', pubkey: ALICE, created_at: 30, kind: GroupKind.Chat,
+      tags: [['h', 'g1'], ['e', 'm1', '', 'edit']], content: 'fixed', sig: '',
+    } as Event);
+    // BOB tries to edit ALICE's message → ignored.
+    store.save({
+      id: 'e2', pubkey: BOB, created_at: 40, kind: GroupKind.Chat,
+      tags: [['h', 'g1'], ['e', 'm1', '', 'edit']], content: 'tampered', sig: '',
+    } as Event);
+
+    expect(groupEditTargetId(store.query({kinds: [GroupKind.Chat]}).find(e => e.id === 'e1')!)).toBe('m1');
+    const msgs = groupChatMessages(store, 'g1');
+    expect(msgs.map(m => m.id)).toEqual(['m1', 'm2']); // edit events excluded, order kept
+    expect(msgs[0]!.content).toBe('fixed');
+    expect(msgs[0]!.tags.some(t => t[0] === 'edited')).toBe(true);
   });
 
   it('summarises only the groups the viewer belongs to', () => {

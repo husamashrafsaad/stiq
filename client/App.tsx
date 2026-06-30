@@ -917,7 +917,6 @@ function App(): React.JSX.Element {
           // Retry the enrollment bind AND any posts that failed to send while offline, so a
           // post made before the relay was up still gets published once it connects.
           void runtime.onRelayConnected();
-          void runtime.resendUnsent();
         } catch {
           // Native socket module not linked (non-Android build) — stays offline.
         }
@@ -1083,8 +1082,8 @@ function App(): React.JSX.Element {
         }
         return rt.uploadImage(base64);
       }}
-      onSendDm={(peer, text) => {
-        void runtimeRef.current?.sendDM(peer, text);
+      onSendDm={(peer, text, replyTo) => {
+        void runtimeRef.current?.sendDM(peer, text, replyTo);
       }}
       onVote={(postId, authorPubkey, direction) => {
         void runtimeRef.current?.vote(postId, authorPubkey, direction);
@@ -1099,8 +1098,11 @@ function App(): React.JSX.Element {
         void runtimeRef.current?.createChannel(meta);
       }}
       onEditChannel={(id, meta) => { void runtimeRef.current?.editChannel(id, meta); }}
+      onDeleteChannel={id => { void runtimeRef.current?.deleteChannel(id); }}
+      onSetChannelPinned={(id, mid) => { void runtimeRef.current?.setChannelPinned(id, mid); }}
       onSetChannelInteractions={(mid, perm) => { void runtimeRef.current?.setChannelInteractions(mid, perm); }}
-      onReactToChannelMessage={(mid, pk) => { void runtimeRef.current?.reactToChannelMessage(mid, pk); }}
+      onReactToChannelMessage={(mid, pk, emoji) => { void runtimeRef.current?.reactToChannelMessage(mid, pk, emoji); }}
+      onGetReactionsByTarget={() => runtimeRef.current?.getReactionsByTarget() ?? new Map()}
       getChannelMessageInteractions={(cid, mid) =>
         runtimeRef.current?.getChannelMessageInteractions(cid, mid) ?? {comments: false, reactions: false}
       }
@@ -1108,6 +1110,9 @@ function App(): React.JSX.Element {
         const notice = runtimeRef.current?.checkLimit('channel');
         if (notice) { Alert.alert('Limit reached', notice); return; }
         void runtimeRef.current?.postToChannel(channelId, content);
+      }}
+      onEditChannelMessage={(channelId, originalId, content) => {
+        void runtimeRef.current?.editChannelMessage(channelId, originalId, content);
       }}
       subscribedChannelIds={snapshot.subscribedChannelIds}
       onSubscribeChannel={channelId => {
@@ -1135,11 +1140,13 @@ function App(): React.JSX.Element {
       onDeleteGroup={groupId => { void runtimeRef.current?.deleteGroup(groupId); }}
       onTransferGroupOwner={(groupId, pubkey) => { void runtimeRef.current?.transferGroupOwner(groupId, pubkey); }}
       onSetGroupInteractions={(gid, mid, perm) => { void runtimeRef.current?.setGroupInteractions(gid, mid, perm); }}
-      onReactToGroupMessage={(gid, mid, pk) => { void runtimeRef.current?.reactToGroupMessage(gid, mid, pk); }}
+      onReactToGroupMessage={(gid, mid, pk, emoji) => { void runtimeRef.current?.reactToGroupMessage(gid, mid, pk, emoji); }}
       getGroupPostInteractions={(gid, mid) =>
         runtimeRef.current?.getGroupPostInteractions(gid, mid) ?? {comments: false, reactions: false}
       }
-      onPostToGroup={(groupId, content) => { void runtimeRef.current?.postToGroup(groupId, content); }}
+      onPostToGroup={(groupId, content, replyTo) => { void runtimeRef.current?.postToGroup(groupId, content, replyTo); }}
+      onInviteToGroup={(groupId, pubkey) => { void runtimeRef.current?.inviteToGroup(groupId, pubkey); }}
+      onEditGroupMessage={(gid, mid, content) => { void runtimeRef.current?.editGroupMessage(gid, mid, content); }}
       onReplyToGroup={(groupId, parentId, content) => { void runtimeRef.current?.replyToGroupMessage(groupId, parentId, content); }}
       onGetGroupState={groupId => runtimeRef.current?.getGroupState(groupId) ?? null}
       onGetGroupMembers={groupId => runtimeRef.current?.getGroupMembers(groupId) ?? []}
@@ -1204,6 +1211,9 @@ function App(): React.JSX.Element {
       onModeratorPin={(postId, authorPubkey, pin) => {
         void runtimeRef.current?.moderatorPin(postId, pin, authorPubkey);
       }}
+      onBlockUser={pubkey => { void runtimeRef.current?.moderatorHideUser(pubkey); }}
+      onUnblockUser={pubkey => { void runtimeRef.current?.moderatorUnhideUser(pubkey); }}
+      isUserBlocked={pubkey => runtimeRef.current?.isUserBlocked(pubkey) ?? false}
       draftStore={draftStoreRef.current}
       onSetDisplayName={name => { void runtimeRef.current?.setMyDisplayName(name); }}
       onSetGradient={spec => { void runtimeRef.current?.setMyGradient(spec); }}

@@ -24,17 +24,15 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import {nip19} from 'nostr-tools';
-import type {ModeratedLogItem} from '../../feed/feed';
+import {safeNpubEncode} from '../../util/npub';
 import {
-  filterModLog,
   type ModLogEntry,
   type ModAction,
   type ModTargetType,
 } from '../../moderation/modlog';
 import {decodeNameHeader} from '../../profile/displayName';
 import type {GradientSpec} from '../../media/gradient';
-import {GradientAvatar} from '../../ui/GradientAvatar';
+import {GradientDot} from '../../ui/GradientDot';
 import {colors} from '../../ui/theme';
 
 // ── Exported types ────────────────────────────────────────────────────────────
@@ -63,8 +61,6 @@ export interface LogPostOpenInfo {
 // ── Props ──────────────────────────────────────────────────────────────────────
 
 export interface GuideAndLogProps {
-  /** Legacy hidden-posts list (kept for back-compat; the rich `entries` log supersedes it). */
-  log?: ModeratedLogItem[];
   /** True for the current user — mods may restore from the detail sheet. */
   isModerator: boolean;
   /** Organizer-published guide text (NIP-23 content), and its title + last-updated time. */
@@ -88,14 +84,6 @@ export interface GuideAndLogProps {
 
 function shortNpub(npub: string): string {
   return npub.length > 16 ? `${npub.slice(0, 12)}…${npub.slice(-4)}` : npub;
-}
-
-function safeNpub(hex: string): string {
-  try {
-    return nip19.npubEncode(hex);
-  } catch {
-    return hex;
-  }
 }
 
 /** Relative age, design-style: "25m" / "1h" / "3h" / "2d". */
@@ -130,6 +118,8 @@ interface Row {
   key: string;
   /** Filter category: maps to the All / Posts / Comments / Other chips. */
   cat: 'post' | 'comment' | 'other';
+  /** Unix-seconds timestamp from the source entry (for day-bucket grouping). */
+  timestamp: number;
   glyph: string;
   actionLabel: string;
   status: StatusKind;
@@ -211,7 +201,7 @@ function buildRows(
     const authorPubkey = e.targetAuthorPubkey ?? (e.targetType === 'user' ? e.target : undefined);
     const authorProfile = authorPubkey ? getProfile?.(authorPubkey) : undefined;
     const authorName =
-      authorProfile?.name?.trim() || (authorPubkey ? shortNpub(safeNpub(authorPubkey)) : 'a member');
+      authorProfile?.name?.trim() || (authorPubkey ? shortNpub(safeNpubEncode(authorPubkey)) : 'a member');
 
     // For retag actions, synthesize a snippet from newLabel when targetContent is absent.
     let snippet: string;
@@ -230,6 +220,7 @@ function buildRows(
     return {
       key: e.key,
       cat: shape.cat,
+      timestamp: e.timestamp,
       glyph: shape.glyph,
       actionLabel: shape.label,
       status: shape.status,
@@ -269,20 +260,6 @@ function statusColors(status: StatusKind): {fg: string; bg: string} {
   }
 }
 
-// ── Identity dot ─────────────────────────────────────────────────────────────
-
-function Dot({
-  size,
-  gradient,
-  seed,
-}: {
-  size: number;
-  gradient?: GradientSpec | null;
-  seed: string;
-}): React.JSX.Element {
-  return <GradientAvatar size={size} shape="circle" gradient={gradient ?? undefined} seed={seed} />;
-}
-
 // ── Organizer standing-rules card ────────────────────────────────────────────
 
 function GuideCard({
@@ -311,7 +288,11 @@ function GuideCard({
           <Text style={s.guideBody} numberOfLines={expanded ? undefined : 5}>
             {guideText}
           </Text>
-          <Pressable onPress={() => setExpanded(e => !e)} hitSlop={6} style={s.guideToggle}>
+          <Pressable
+            onPress={() => setExpanded(e => !e)}
+            hitSlop={6}
+            style={s.guideToggle}
+            accessibilityLabel={expanded ? 'Collapse community rules' : 'Expand community rules'}>
             <Text style={s.guideToggleText}>
               {expanded ? 'Show less' : 'Read full rules'}
               <Text style={s.guideChevron}>{expanded ? '  ⌃' : '  ⌄'}</Text>
@@ -338,7 +319,7 @@ function EntryCardContent({row}: {row: Row}): React.JSX.Element {
         <Text style={s.entryAt}>{row.at}</Text>
       </View>
       <View style={s.entryModRow}>
-        <Dot size={18} gradient={row.modGradient} seed={row.modSeed} />
+        <GradientDot size={18} gradient={row.modGradient} seed={row.modSeed} />
         <Text style={s.entryModLine}>{`by ${row.modName}`}</Text>
       </View>
       <Text style={s.entrySnippet} numberOfLines={1}>
@@ -361,7 +342,10 @@ function EntryCardContent({row}: {row: Row}): React.JSX.Element {
 
 function EntryCard({row, onOpen}: {row: Row; onOpen: () => void}): React.JSX.Element {
   return (
-    <Pressable onPress={onOpen} style={s.entryCard}>
+    <Pressable
+      onPress={onOpen}
+      style={s.entryCard}
+      accessibilityLabel={`${row.actionLabel} by ${row.modName}, ${row.at} ago. Tap to view details.`}>
       <View style={s.entryGlyphTile}>
         <Text style={s.entryGlyph}>{row.glyph}</Text>
       </View>
@@ -389,7 +373,10 @@ function TimelineEntry({row, onOpen}: {row: Row; onOpen: () => void}): React.JSX
         </View>
       </View>
       {/* entry card to the right */}
-      <Pressable onPress={onOpen} style={s.timelineCard}>
+      <Pressable
+        onPress={onOpen}
+        style={s.timelineCard}
+        accessibilityLabel={`${row.actionLabel} by ${row.modName}, ${row.at} ago. Tap to view details.`}>
         <EntryCardContent row={row} />
       </Pressable>
     </View>
@@ -466,7 +453,7 @@ function DetailSheet({
   return (
     <Modal visible transparent animationType="slide" onRequestClose={onClose}>
       <View style={s.sheetRoot}>
-        <Pressable style={s.scrim} onPress={onClose} />
+        <Pressable style={s.scrim} onPress={onClose} accessibilityLabel="Close details" />
         <View style={s.sheet}>
           <View style={s.sheetHandleWrap}>
             <View style={s.sheetHandle} />
@@ -497,9 +484,10 @@ function DetailSheet({
             <Text style={s.sheetEyebrow}>REMOVED CONTENT</Text>
             <Pressable
               style={s.removedCard}
-              onPress={canOpenPost ? handleOpenPost : undefined}>
+              onPress={canOpenPost ? handleOpenPost : undefined}
+              accessibilityLabel={canOpenPost ? row.viewLabel : 'Removed content'}>
               <View style={s.removedAuthorRow}>
-                <Dot size={24} gradient={row.authorGradient} seed={row.authorSeed} />
+                <GradientDot size={24} gradient={row.authorGradient} seed={row.authorSeed} />
                 <Text style={s.removedAuthorName}>{row.authorName}</Text>
                 <View style={s.flex1} />
                 <View style={[s.statusTag, {backgroundColor: sc.bg}]}>
@@ -520,7 +508,7 @@ function DetailSheet({
 
             {/* moderator */}
             <View style={s.modCard}>
-              <Dot size={30} gradient={row.modGradient} seed={row.modSeed} />
+              <GradientDot size={30} gradient={row.modGradient} seed={row.modSeed} />
               <View style={s.flex1}>
                 <Text style={s.modCardName}>{row.modName}</Text>
                 <Text style={s.modCardSub}>{`Moderator · ${row.at} ago`}</Text>
@@ -528,7 +516,8 @@ function DetailSheet({
               {isModerator && onRestore && row.action === 'hide' && (
                 <Pressable
                   hitSlop={8}
-                  onPress={() => onRestore(row.target, row.targetType, row.targetAuthorPubkey)}>
+                  onPress={() => onRestore(row.target, row.targetType, row.targetAuthorPubkey)}
+                  accessibilityLabel={row.targetType === 'user' ? 'Unhide this member' : 'Restore this content'}>
                   <Text style={s.restoreBtn}>
                     {row.targetType === 'user' ? 'Unhide' : 'Restore'}
                   </Text>
@@ -571,14 +560,18 @@ function LayoutToggle({
     <View style={s.layoutToggle}>
       <Pressable
         onPress={() => onChange('grouped')}
-        style={[s.layoutBtn, layout === 'grouped' ? s.layoutBtnActive : s.layoutBtnInactive]}>
+        style={[s.layoutBtn, layout === 'grouped' ? s.layoutBtnActive : s.layoutBtnInactive]}
+        accessibilityLabel="Grouped layout"
+        accessibilityState={{selected: layout === 'grouped'}}>
         <Text style={[s.layoutBtnText, layout === 'grouped' ? s.layoutBtnTextActive : s.layoutBtnTextInactive]}>
           Grouped
         </Text>
       </Pressable>
       <Pressable
         onPress={() => onChange('timeline')}
-        style={[s.layoutBtn, layout === 'timeline' ? s.layoutBtnActive : s.layoutBtnInactive]}>
+        style={[s.layoutBtn, layout === 'timeline' ? s.layoutBtnActive : s.layoutBtnInactive]}
+        accessibilityLabel="Timeline layout"
+        accessibilityState={{selected: layout === 'timeline'}}>
         <Text style={[s.layoutBtnText, layout === 'timeline' ? s.layoutBtnTextActive : s.layoutBtnTextInactive]}>
           Timeline
         </Text>
@@ -605,8 +598,12 @@ export function GuideAndLog({
   const [openKey, setOpenKey] = useState<string | null>(null);
   const [layout, setLayout] = useState<Layout>('grouped');
 
-  // One "now" per render keeps every relative timestamp consistent within a frame.
-  const nowMs = Date.now();
+  // One "now" per entries-snapshot keeps every relative timestamp consistent and
+  // prevents nowMs from changing every render and defeating the useMemo deps below.
+  // `entries` is a deliberate non-reactive trigger: re-read the clock only when the log
+  // changes, not on every unrelated re-render.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const nowMs = useMemo(() => Date.now(), [entries]);
 
   const allRows = useMemo(() => buildRows(entries, getProfile, nowMs), [entries, getProfile, nowMs]);
 
@@ -627,12 +624,11 @@ export function GuideAndLog({
     const order: Array<'Today' | 'Yesterday' | 'Earlier'> = ['Today', 'Yesterday', 'Earlier'];
     const byDay: Record<string, Row[]> = {};
     for (const r of rows) {
-      const entry = entries.find(e => e.key === r.key);
-      const bucket = entry ? dayBucket(entry.timestamp, nowMs) : 'Earlier';
+      const bucket = dayBucket(r.timestamp, nowMs);
       (byDay[bucket] = byDay[bucket] ?? []).push(r);
     }
     return order.filter(o => byDay[o]?.length).map(o => ({label: o, items: byDay[o]!}));
-  }, [rows, entries, nowMs]);
+  }, [rows, nowMs]);
 
   const total = allRows.length;
   const filtering = !!query.trim() || filter !== 'all';
@@ -685,7 +681,9 @@ export function GuideAndLog({
               <Pressable
                 key={c.id}
                 onPress={() => setFilter(c.id)}
-                style={[s.chip, active ? s.chipActive : s.chipInactive]}>
+                style={[s.chip, active ? s.chipActive : s.chipInactive]}
+                accessibilityLabel={`Filter by ${c.label}`}
+                accessibilityState={{selected: active}}>
                 <Text style={[s.chipText, active ? s.chipTextActive : s.chipTextInactive]}>
                   {c.label}
                 </Text>

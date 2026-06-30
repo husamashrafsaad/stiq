@@ -4,7 +4,7 @@
  * The audio rides inside the event (base64); tapping play stages it natively and plays it.
  * A static waveform (or a flat bar fallback) gives the clip a visual body.
  */
-import React, {useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {ActivityIndicator, Pressable, StyleSheet, Text, View} from 'react-native';
 import type {VoiceMessage} from '../voice';
 import {playVoice, stopPlayback} from '../../media/voiceRecorder';
@@ -25,6 +25,14 @@ const BARS = 28;
 export function VoicePlayer({voice}: VoicePlayerProps): React.JSX.Element {
   const [playing, setPlaying] = useState(false);
   const [busy, setBusy] = useState(false);
+  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Cleanup timeout on unmount.
+  useEffect(() => {
+    return () => {
+      if (timeoutRef.current) clearTimeout(timeoutRef.current);
+    };
+  }, []);
 
   // Derive a static bar height pattern from the waveform, or a gentle default.
   const bars: number[] =
@@ -48,7 +56,8 @@ export function VoicePlayer({voice}: VoicePlayerProps): React.JSX.Element {
       setPlaying(true);
       // No native completion event wired; clear the indicator after the clip length.
       const ms = Math.max(1000, (voice.durationSec || 1) * 1000);
-      setTimeout(() => setPlaying(false), ms);
+      if (timeoutRef.current) clearTimeout(timeoutRef.current);
+      timeoutRef.current = setTimeout(() => setPlaying(false), ms);
     } catch {
       setPlaying(false);
     } finally {

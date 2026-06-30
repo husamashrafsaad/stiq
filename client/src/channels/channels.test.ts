@@ -7,6 +7,8 @@ import {
   buildChannelCreate,
   buildChannelEdit,
   buildChannelMessage,
+  buildChannelMessageEdit,
+  editTargetId,
   channelCoord,
   createChannel,
   broadcastToChannel,
@@ -69,6 +71,28 @@ describe('buildChannelCreate', () => {
     const d1 = buildChannelCreate({name: 'A'}).tags.find(t => t[0] === 'd')![1];
     const d2 = buildChannelCreate({name: 'B'}).tags.find(t => t[0] === 'd')![1];
     expect(d1).not.toBe(d2);
+  });
+
+  it('round-trips the reaction emoji set through build → parse', () => {
+    const ev = buildChannelCreate({name: 'Ops', reactions: ['👍', '🔥', '🙏']});
+    const reactTag = ev.tags.find(t => t[0] === 'reactions');
+    expect(reactTag).toEqual(['reactions', '👍', '🔥', '🙏']);
+    const parsed = parseChannel({...ev, id: 'x', pubkey: 'abc', sig: '', created_at: 1} as never);
+    expect(parsed?.reactions).toEqual(['👍', '🔥', '🙏']);
+  });
+
+  it('omits the reactions tag when the set is empty, parsing back as undefined', () => {
+    const ev = buildChannelCreate({name: 'Plain', reactions: []});
+    expect(ev.tags.find(t => t[0] === 'reactions')).toBeUndefined();
+    const parsed = parseChannel({...ev, id: 'x', pubkey: 'abc', sig: '', created_at: 1} as never);
+    expect(parsed?.reactions).toBeUndefined();
+  });
+
+  it('round-trips the pinned message id through build → parse', () => {
+    const ev = buildChannelCreate({name: 'Ops', pinnedMessageId: 'msg-abc'});
+    expect(ev.tags.find(t => t[0] === 'pinned')).toEqual(['pinned', 'msg-abc']);
+    const parsed = parseChannel({...ev, id: 'x', pubkey: 'abc', sig: '', created_at: 1} as never);
+    expect(parsed?.pinnedMessageId).toBe('msg-abc');
   });
 });
 
@@ -313,5 +337,55 @@ describe('broadcastToChannel (signed)', () => {
   it('rejects an empty channel message', async () => {
     const {store} = await ownerStore();
     expect(() => broadcastToChannel(store, 'coord', '   ')).toThrow(/empty/);
+  });
+});
+
+// ── editing broadcasts (position-preserving fold) ─────────────────────────────
+
+describe('channel message edits', () => {
+  it('folds the latest author edit in place: same id, kept position, "edited" tag', async () => {
+    const {store, pubkey} = await ownerStore();
+    const cache = new InMemoryEventStore();
+    const COORD = `${Kind.LiveActivity}:${'a'.repeat(64)}:c1`;
+
+    const m1 = await broadcastToChannel(store, COORD, 'first');
+    const m2 = await broadcastToChannel(store, COORD, 'second');
+    cache.save({...m1, created_at: 1});
+    cache.save({...m2, created_at: 2});
+
+    // Two successive edits of m1 — the latest wins; m1 keeps its id and its position (created_at 1).
+    const e1 = await store.sign(buildChannelMessageEdit(COORD, m1.id, 'first (typo)'));
+    const e2 = await store.sign(buildChannelMessageEdit(COORD, m1.id, 'first — fixed'));
+    cache.save({...e1, created_at: 3});
+    cache.save({...e2, created_at: 4});
+
+    expect(editTargetId(e2)).toBe(m1.id);
+    const msgs = channelMessages(cache, COORD);
+    // Edit events do NOT appear as their own messages; only the two originals remain, in order.
+    expect(msgs.map(m => m.id)).toEqual([m1.id, m2.id]);
+    expect(msgs[0]!.content).toBe('first — fixed');
+    expect(msgs[0]!.pubkey).toBe(pubkey);
+    expect(msgs[0]!.tags.some(t => t[0] === 'edited')).toBe(true);
+    expect(msgs[1]!.content).toBe('second');
+  });
+
+  it('ignores an edit signed by someone other than the original author', async () => {
+    const a = await ownerStore();
+    const b = await ownerStore();
+    const cache = new InMemoryEventStore();
+    const COORD = `${Kind.LiveActivity}:${'a'.repeat(64)}:c1`;
+
+    const m1 = await broadcastToChannel(a.store, COORD, 'authentic');
+    cache.save({...m1, created_at: 1});
+    const forged = await b.store.sign(buildChannelMessageEdit(COORD, m1.id, 'tampered'));
+    cache.save({...forged, created_at: 2});
+
+    const msgs = channelMessages(cache, COORD);
+    expect(msgs.map(m => m.id)).toEqual([m1.id]);
+    expect(msgs[0]!.content).toBe('authentic');
+  });
+
+  it('rejects an empty edit', () => {
+    expect(() => buildChannelMessageEdit('coord', 'id', '  ')).toThrow(/empty/);
   });
 });
