@@ -63,6 +63,12 @@ type Config struct {
 	// DefaultLimit is applied to REQ filters that carry no limit at all. Prevents a single
 	// subscription from replaying unbounded history. 0 = let the storage backend decide.
 	DefaultLimit int `json:"default_limit"`
+	// SafeBrowsingAPIKey enables the relay-proxied Google Safe Browsing reputation endpoint
+	// (POST /safebrowsing). Empty disables it. Clients send only 4-byte URL-hash prefixes; the
+	// relay forwards them to Google over Tor's SOCKS port (STIQ_TOR_SOCKS, default
+	// 127.0.0.1:9050) so the lookup is anonymized and the URL itself never leaves the device.
+	// Can also be supplied via the SAFE_BROWSING_API_KEY env var (preferred for secrets).
+	SafeBrowsingAPIKey string `json:"safe_browsing_api_key"`
 }
 
 func Load(path string) (Config, error) {

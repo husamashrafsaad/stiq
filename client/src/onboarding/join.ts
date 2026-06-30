@@ -27,6 +27,29 @@ export const JOIN_PREFIX = 'stiq:join:';
 export const JOIN_VERSION = 1;
 
 /**
+ * Hard caps on inbound join-code material. A join code reaches us from attacker-controllable
+ * channels — a `stiq://join` deep link any web page can fire, or a scanned QR — so the parser
+ * must bound and structurally validate every field before it touches the crypto or UI layers.
+ * The relay stays the final trust boundary for credential issuance; these checks stop a crafted
+ * code from stressing the parser, smuggling a malformed issuer key into the blind-RSA import, or
+ * injecting an oversize string into the onboarding screen.
+ */
+export const MAX_JOIN_CODE_LEN = 4096; // whole `stiq:join:1:<b64url>` string
+const MAX_ISSUER_KEY_BYTES = 2048; // decoded SPKI DER (RSA-4096 ≈ 550B; generous ceiling)
+const MAX_LABEL_LEN = 200; // community name / organizer label shown in the UI
+const HEX64_RE = /^[0-9a-f]{64}$/i; // Nostr pubkey: 32 bytes, lower/upper hex
+
+/** A plausibly-shaped issuer key: decodes as base64 and is within the SPKI size ceiling. */
+function isPlausibleIssuerKey(b64: string): boolean {
+  try {
+    const bytes = base64ToBytes(b64);
+    return bytes.length > 0 && bytes.length <= MAX_ISSUER_KEY_BYTES;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Member invite code: `STIQ-XXXX-XXXX-XXXX` — three groups of four from a no-ambiguity
  * alphabet (no I/O/0/1, matching the organizer's generator). Twelve significant characters.
  */
@@ -108,6 +131,9 @@ function err(error: string): JoinResult {
 
 export function parseJoinCode(text: string): JoinResult {
   const trimmed = text.trim();
+  if (trimmed.length > MAX_JOIN_CODE_LEN) {
+    return err('join code is too large');
+  }
   if (!trimmed.startsWith(JOIN_PREFIX)) {
     return err('not a stiq join code');
   }
@@ -140,18 +166,30 @@ export function parseJoinCode(text: string): JoinResult {
   if (!issuerPublicKey) {
     return err('join code missing issuer key');
   }
+  if (!isPlausibleIssuerKey(issuerPublicKey)) {
+    return err('join code issuer key is malformed');
+  }
   if (!isInviteCode(inviteCode)) {
     return err('join code has an invalid invite');
   }
 
   const community: Community = {relayUrl, issuerPublicKey};
   if (typeof json.cn === 'string' && json.cn) {
+    if (json.cn.length > MAX_LABEL_LEN) {
+      return err('join code community name is too long');
+    }
     community.name = json.cn;
   }
   if (typeof json.on === 'string' && json.on) {
+    if (json.on.length > MAX_LABEL_LEN) {
+      return err('join code organizer label is too long');
+    }
     community.organizerLabel = json.on;
   }
   if (typeof json.op === 'string' && json.op) {
+    if (!HEX64_RE.test(json.op)) {
+      return err('join code organizer key is malformed');
+    }
     community.organizerPubkey = json.op;
   }
   if (json.tp) {

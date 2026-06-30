@@ -29,6 +29,7 @@ import type {ConnectionState} from './src/connection';
 import {AppShell} from './src/app';
 import {SplashScreen} from './src/app/screens/SplashScreen';
 import {AppRuntime, type AppSnapshot} from './src/app/AppRuntime';
+import {MAX_JOIN_CODE_LEN} from './src/onboarding/join';
 import {InMemoryEventStore, PersistentEventStore} from './src/nostr/store';
 import {createEncryptedEventStore} from './src/nostr/sqliteFactory';
 import {createSecureStorage} from './src/keys';
@@ -75,6 +76,8 @@ import {workManager} from './src/background/syncTask';
 import {setForegroundOwnsTor} from './src/tor/foregroundLock';
 import type {Draft, DraftStoreApi} from './src/feed/drafts';
 import {setMediaService, createMediaService} from './src/media/mediaService';
+import {setLinkChecker} from './src/safebrowsing/service';
+import {checkUrl} from './src/safebrowsing/check';
 import {setNotificationProvider} from './src/notifications/notifications';
 
 // @notifee/react-native requires its native module to be compiled into the APK. Guard the
@@ -149,6 +152,8 @@ function App(): React.JSX.Element {
   >(null);
   // A "hide user" action opens the ban sheet (message + duration).
   const [pendingBan, setPendingBan] = useState<{pubkey: string} | null>(null);
+  // A member "Report" opens the same reason sheet so reports use the organizer's reason buckets.
+  const [pendingReport, setPendingReport] = useState<{postId: string; authorPubkey: string} | null>(null);
   const [incomingJoinCode, setIncomingJoinCode] = useState<string | null>(null);
   const runtimeRef = useRef<AppRuntime | null>(null);
   // Mirrors snapshot.enrolled for the setup() closure (AppState handler) to read synchronously.
@@ -177,12 +182,21 @@ function App(): React.JSX.Element {
   // Deep-link handler: a scanned join-code QR (stiq://join?c=<code>) launches the app and
   // prefills the onboarding code field. (The credential response travels inside the automatic
   // Tor exchange, so there is no member-facing response deep link.)
+  //
+  // A deep link is attacker-reachable — any web page or QR can fire stiq://. So we bound the
+  // input before parsing, act ONLY on the `join` host (every other host, including the retired
+  // `cred-resp`, is ignored), and hand the code on only within the join-code size cap. Structural
+  // validation of the code itself happens in parseJoinCode; the user still confirms on the code
+  // step (which shows the community/organizer/relay) before anything is enrolled.
   const handleDeepLink = useCallback((url: string) => {
+    if (typeof url !== 'string' || url.length > MAX_JOIN_CODE_LEN + 256) {
+      return;
+    }
     try {
       const parsed = new URL(url);
       if (parsed.hostname === 'join') {
         const code = parsed.searchParams.get('c');
-        if (code) {
+        if (code && code.length <= MAX_JOIN_CODE_LEN) {
           setIncomingJoinCode(code);
         }
       }
@@ -220,6 +234,18 @@ function App(): React.JSX.Element {
     // network stack). Torn down on unmount so a stale manager can't be used.
     setMediaService(createMediaService(manager));
     cleanups.push(() => setMediaService(null));
+
+    // Bind the link reputation checker to this manager + the joined community's relay (which
+    // proxies Google Safe Browsing). Resolved lazily per check so it follows community switches;
+    // fails open when no relay is bound.
+    setLinkChecker(async url => {
+      const relay = await runtimeRef.current?.activeRelayUrl(RELAY_ONION_WS);
+      if (!relay) {
+        return {checked: false, flagged: false, threatTypes: []};
+      }
+      return checkUrl(url, {manager, relayWsUrl: relay});
+    });
+    cleanups.push(() => setLinkChecker(null));
 
     // Deadline for the "warm" path (cached bridges + warm Tor dataDir). It must be generous:
     // cached bridges that reach the consensus stage (~25%) are working but routinely need
@@ -760,7 +786,14 @@ function App(): React.JSX.Element {
       forceRelayReconnectRef.current = (newUrl: string): void => {
         activeRelayUrl = newUrl;
         relayFailureStreak = 0;
-        try { activeSocket?.close(); } catch { /* ignore */ }
+        if (activeSocket) {
+          // Closing triggers onRelayDown → schedules startRelay() on the new URL.
+          try { activeSocket.close(); } catch { /* ignore */ }
+        } else {
+          // No live socket (e.g. just enrolled, or the un-enrolled app had no relay yet): connect
+          // now so the feed relay comes up on the freshly-active community's URL without a restart.
+          startRelay();
+        }
       };
 
       // Resolve once Tor has a live circuit, or false on timeout. The onboarding "Connecting"
@@ -855,6 +888,12 @@ function App(): React.JSX.Element {
       const RELAY_DATA_TIMEOUT_MS = 90_000;
       const startRelay = (): void => {
         if (relay !== null || manager.getState() !== 'connected') {
+          return;
+        }
+        // No community joined yet (un-enrolled app): there is no relay to talk to. The onboarding
+        // credential exchange uses its own socket against the join code's relay, so the feed relay
+        // simply stays closed until enrollment makes a community active.
+        if (!activeRelayUrl) {
           return;
         }
         try {
@@ -1136,6 +1175,13 @@ function App(): React.JSX.Element {
       }
       onEnroll={async (session, pin, duressPin, gradient, handle) => {
         await runtimeRef.current?.completeEnrollment(session, pin, duressPin, gradient);
+        // Connect the feed relay to the just-joined community's relay (now the active community).
+        // Nothing community-specific is baked in, so before enrollment there was no feed relay —
+        // this is what brings it up and publishes the pending kind-9011 binding event.
+        const newUrl = await runtimeRef.current?.activeRelayUrl('');
+        if (newUrl) {
+          forceRelayReconnectRef.current?.(newUrl);
+        }
         // The handle chosen during onboarding becomes the (local, relay-blind) display name.
         const trimmed = handle?.trim();
         if (trimmed) {
@@ -1304,19 +1350,14 @@ function App(): React.JSX.Element {
       ranking={snapshot.ranking}
       allowVoice={snapshot.allowVoice}
       onPostVoice={voice => runtimeRef.current?.postVoice(voice) ?? Promise.resolve()}
-      lastPublishError={snapshot.lastPublishError}
       bookmarkedPostIds={snapshot.bookmarkedPostIds}
       lockedPostIds={snapshot.lockedPostIds}
       pinnedPostIds={snapshot.pinnedPostIds}
       onToggleBookmark={(postId: string) => { void runtimeRef.current?.toggleBookmark(postId); }}
       onReportPost={(postId: string, authorPubkey: string) => {
-        Alert.alert('Report to organizers', 'Why are you reporting this post?', [
-          {text: 'Spam', onPress: () => { void runtimeRef.current?.reportPost(postId, authorPubkey, 'spam'); }},
-          {text: 'Profanity', onPress: () => { void runtimeRef.current?.reportPost(postId, authorPubkey, 'profanity'); }},
-          {text: 'Illegal content', onPress: () => { void runtimeRef.current?.reportPost(postId, authorPubkey, 'illegal'); }},
-          {text: 'Other', onPress: () => { void runtimeRef.current?.reportPost(postId, authorPubkey, 'other'); }},
-          {text: 'Cancel', style: 'cancel'},
-        ]);
+        // Use the organizer's reason buckets (not a hardcoded list) so member reports aggregate
+        // by the same categories the moderator queue + mod log understand.
+        setPendingReport({postId, authorPubkey});
       }}
       onLoadCommunities={handleLoadCommunities}
       onSwitchCommunity={id => { void handleSwitchCommunity(id); }}
@@ -1345,6 +1386,19 @@ function App(): React.JSX.Element {
         } else {
           void runtimeRef.current?.moderatorHide(p.targetId, p.authorPubkey, reasonId, note);
         }
+      }}
+    />
+    <RemovalSheet
+      visible={!!pendingReport}
+      reasons={snapshot.reasons}
+      title="Report post"
+      hint="Pick a reason — organizers review reported posts."
+      confirmLabel="Report"
+      onCancel={() => setPendingReport(null)}
+      onConfirm={(reasonId, note) => {
+        const r = pendingReport;
+        setPendingReport(null);
+        if (r) void runtimeRef.current?.reportPost(r.postId, r.authorPubkey, reasonId, note);
       }}
     />
     <BanSheet

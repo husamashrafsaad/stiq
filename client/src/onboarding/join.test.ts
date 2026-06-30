@@ -89,6 +89,57 @@ describe('join code', () => {
   });
 });
 
+// T8 deep-link hardening: a join code is attacker-reachable (any web page can fire stiq://join),
+// so the parser bounds and structurally validates every field before it reaches crypto/UI.
+describe('join code — T8 hardening', () => {
+  it('rejects an oversize join code before parsing', () => {
+    const huge = `${JOIN_PREFIX}1:${'a'.repeat(5000)}`;
+    expect(parseJoinCode(huge).ok).toBe(false);
+  });
+
+  it('rejects a non-base64 issuer key', () => {
+    const bad = encodeJoinCode({
+      community: {relayUrl: ONION, issuerPublicKey: 'not valid base64 %%%'},
+      inviteCode: INVITE,
+    });
+    expect(parseJoinCode(bad).ok).toBe(false);
+  });
+
+  it('rejects an oversize issuer key', () => {
+    // 2732 base64 chars decode to ~2049 bytes, just past the 2048-byte SPKI ceiling, while the
+    // whole code stays under the length cap so it is the issuer-size check that rejects it.
+    const bad = encodeJoinCode({
+      community: {relayUrl: ONION, issuerPublicKey: 'A'.repeat(2732)},
+      inviteCode: INVITE,
+    });
+    expect(parseJoinCode(bad).ok).toBe(false);
+  });
+
+  it('rejects a malformed organizer pubkey (not 64-hex)', () => {
+    const bad = encodeJoinCode({
+      community: {relayUrl: ONION, issuerPublicKey: ISSUER, organizerPubkey: 'nothex'},
+      inviteCode: INVITE,
+    });
+    expect(parseJoinCode(bad).ok).toBe(false);
+  });
+
+  it('rejects an oversize community name', () => {
+    const bad = encodeJoinCode({
+      community: {relayUrl: ONION, issuerPublicKey: ISSUER, name: 'x'.repeat(300)},
+      inviteCode: INVITE,
+    });
+    expect(parseJoinCode(bad).ok).toBe(false);
+  });
+
+  it('still accepts a well-formed code at the boundary', () => {
+    const ok = encodeJoinCode({
+      community: {relayUrl: ONION, issuerPublicKey: ISSUER, organizerPubkey: ORG_PUB, name: 'Acme'},
+      inviteCode: INVITE,
+    });
+    expect(parseJoinCode(ok).ok).toBe(true);
+  });
+});
+
 describe('cross-impl: organizer-produced join code', () => {
   // Produced by the organizer's buildJoinCode() (issuer/organizer-server.mjs) — pinning the
   // wire format so the two implementations can't silently drift.

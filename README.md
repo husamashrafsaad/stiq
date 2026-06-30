@@ -14,9 +14,26 @@ and encrypted direct messages.
 | [`client/`](client/) | React Native (TypeScript) mobile app — feed, tags, votes, comments, DMs, bundled Tor. | 1, 4–17 |
 | [`relay/`](relay/) | Forked Nostr relay with `allowed_pubkeys` whitelist, Tor-only, zero-logging. | 2–3 |
 | [`issuer/`](issuer/) | Organizer dashboard (`node organizer-server.mjs`) — invite codes, blind-sign, moderators. | — |
+| [`deploy/`](deploy/) | **One-command community installer** (`deploy/stiq-up.sh`) — relay + dashboard, co-located. | — |
 | [`proto/`](proto/) | Protocol notes: event kinds and NIP usage shared by client and relay. | — |
 | [`docs/`](docs/) | Architecture Decision Records (ADRs) and design docs. | — |
 | [`PLAN.md`](PLAN.md) | Master specification, mandates, and step plan. | — |
+
+## Hosting a community (plug-and-play)
+
+Anyone can stand up their own STIQ community on a fresh Debian/Ubuntu server with one
+command — it provisions the membership-gated relay **and** the organizer dashboard
+together, generating every key on the box:
+
+```sh
+sudo COMMUNITY="Riverside Mutual Aid" bash deploy/stiq-up.sh
+```
+
+The relay and dashboard are **co-located by design**: the dashboard binds loopback and
+is reachable only by SSH-ing into the relay host — where the issuer key, organizer key,
+and onion key already live. Dashboard access therefore *is* full community access, with
+no weaker remote admin surface to mislead you. See [`deploy/README.md`](deploy/README.md)
+for the runbook and the threat model.
 
 ## Framework decision
 
