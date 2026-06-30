@@ -206,8 +206,6 @@ export interface MainScreenProps {
   onGetConnectionPrefs?: () => import('../../tor/torSettings').TorConnectionPrefs;
   /** Persist new Tor connection prefs AND reconnect under them. */
   onApplyConnectionPrefs?: (prefs: import('../../tor/torSettings').TorConnectionPrefs) => void;
-  /** Register a callback that opens the Settings modal (used by the connecting overlay). */
-  registerOpenSettings?: (open: () => void) => void;
   /** Active community's tag policy (organizer-defined). */
   tagPolicy?: import('../../feed/tagPolicy').TagPolicy;
   /** Organizer-defined post labels (composer picker + feed/detail chips). */
@@ -354,7 +352,6 @@ export function MainScreen({
   onSetBlossomEndpoint,
   onGetConnectionPrefs,
   onApplyConnectionPrefs,
-  registerOpenSettings,
   tagPolicy,
   labels = DEFAULT_LABELS,
   postRules = DEFAULT_POST_RULES,
@@ -396,10 +393,6 @@ export function MainScreen({
   pinnedPostIds = [],
 }: MainScreenProps): React.JSX.Element {
   const [settingsOpen, setSettingsOpen] = useState(false);
-  // Let the app-level connecting overlay open Settings (→ Connection) on a failed connection.
-  useEffect(() => {
-    registerOpenSettings?.(() => setSettingsOpen(true));
-  }, [registerOpenSettings]);
   const [keyBackupOpen, setKeyBackupOpen] = useState(false);
   const [tab, setTab] = useState<Tab>('feed');
   const feedListRef = useRef<FlatList<FeedItem>>(null);
@@ -1002,11 +995,15 @@ export function MainScreen({
         </Pressable>
       </Modal>
 
-      {/* Connection banner only when NOT fully online — the mockup shows no banner when connected. */}
+      {/* Connection banner only when NOT fully online (no banner when connected). Non-blocking —
+          the cached feed stays scrollable while Tor connects; tap to open Connection settings. */}
       {!isOnline(connection) && (
-        <View style={[styles.banner, styles.bannerOff]}>
-          <Text style={styles.bannerText}>{describeConnection(connection)}</Text>
-        </View>
+        <Pressable
+          style={[styles.banner, styles.bannerOff]}
+          onPress={() => setSettingsOpen(true)}
+          android_ripple={{color: '#ffffff14'}}>
+          <Text style={styles.bannerText}>{describeConnection(connection)}  ·  Connection ›</Text>
+        </Pressable>
       )}
       <View style={styles.tabs}>
         <TabButton label="Feed" active={tab === 'feed'} onPress={() => { setTab('feed'); setOpenPost(null); }} />

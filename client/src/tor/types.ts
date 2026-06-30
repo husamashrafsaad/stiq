@@ -45,14 +45,3 @@ export type TorBackendEvent =
   | { kind: 'bootstrapping'; percent: number; summary?: string }
   | { kind: 'connected'; socks: SocksProxy }
   | { kind: 'error'; message: string };
-
-/**
- * Live bootstrap progress for the connecting UI — the percent and which transport is being
- * tried, surfaced separately from `ConnectionState` (which collapses all bootstrap steps to
- * `connecting-bridge`). Emitted by `TorManager.onProgress`.
- */
-export interface TorProgress {
-  percent: number;
-  transport: TransportType;
-  summary?: string;
-}
