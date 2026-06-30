@@ -36,12 +36,16 @@
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent-filter>
-        <!-- Deep-link handler: organizer response QR sends stiq://cred-resp?data=<b64>
-             which the phone camera app passes to this activity. -->
+        <!-- Deep-link handler:
+             - stiq://join?c=<join-code> : an organizer's invite QR/link; prefills the onboarding
+               code field and jumps to the code step (App.tsx handleDeepLink → OnboardingScreen).
+             - stiq://cred-resp?data=<b64> : legacy organizer response QR (manual exchange).
+             Both are passed to this activity by the camera app or a link tap. -->
         <intent-filter>
             <action android:name="android.intent.action.VIEW" />
             <category android:name="android.intent.category.DEFAULT" />
             <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="stiq" android:host="join" />
             <data android:scheme="stiq" android:host="cred-resp" />
         </intent-filter>
       </activity>

@@ -35,10 +35,13 @@ import type {ExchangeResult} from '../../onboarding/exchange';
 import type {Session} from '../../onboarding/enrollment';
 import type {Community} from '../../onboarding/community';
 import type {ConnectionState} from '../../connection';
+import type {BootstrapProgress} from '../../tor/types';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {randomGradient, type GradientSpec} from '../../media/gradient';
 import {colors, radius, weight} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
+import {ConnectionSheet} from './ConnectionSheet';
+import {DEFAULT_TOR_PREFS, type TorConnectionPrefs} from '../../tor/torSettings';
 
 // ── Static design data ─────────────────────────────────────────────────────────
 
@@ -60,13 +63,16 @@ const HANDLE_SUGGESTIONS = [
   'Amber Vale', 'Cedar Lark', 'Dusk Otter', 'Still Marsh', 'Grey Tern',
 ];
 
-/** The five-beat Tor bootstrap narrative shown on the Connecting step. */
-const CONNECT_LABELS = [
-  'Starting Tor over obfs4 bridges',
-  'Building a circuit through 3 relays',
-  "Reaching the community's hidden service",
+/**
+ * The connect checklist, split across the two REAL phases of the connecting step:
+ *   0–1  the live Tor circuit  (driven by the daemon's actual bootstrap state + percent), then
+ *   2–3  the blinded credential exchange (driven by the real exchange result).
+ */
+const CONNECT_STEPS = [
+  'Starting Tor',
+  'Building an encrypted circuit',
   'Sending your one-time request code',
-  "Stamped approved — you're a member",
+  'Approved — welcome in',
 ];
 
 const WELCOME_POINTS = [
@@ -100,6 +106,10 @@ function dotIndex(step: Step): number {
 
 export interface OnboardingScreenProps {
   connection?: ConnectionState;
+  /** Live Tor bootstrap progress (real percent + summary) for the connecting step. */
+  torBootstrap?: BootstrapProgress | null;
+  /** Restart the Tor cascade under current prefs (the connect step's "Try again"). */
+  onRetryTor?: () => void;
   onEnroll?: (
     session: Session,
     pin: string,
@@ -112,14 +122,26 @@ export interface OnboardingScreenProps {
   /** Join code received via deep link (stiq://join?c=…), prefilled into the code field. */
   incomingJoinCode?: string | null;
   onJoinCodeConsumed?: () => void;
+  /** Read the current Tor connection preferences (seeds the in-onboarding connection picker). */
+  onGetConnectionPrefs?: () => TorConnectionPrefs;
+  /**
+   * Persist new Tor connection prefs AND reconnect under them. Wiring this in lets a first-time
+   * user on a censored network change how they connect (bridges / max reachability / custom) while
+   * still onboarding — before they could ever reach Settings, where these options otherwise live.
+   */
+  onApplyConnectionPrefs?: (prefs: TorConnectionPrefs) => void;
 }
 
 export function OnboardingScreen({
   connection = 'disconnected',
+  torBootstrap,
+  onRetryTor,
   onEnroll,
   onAutoExchange,
   incomingJoinCode,
   onJoinCodeConsumed,
+  onGetConnectionPrefs,
+  onApplyConnectionPrefs,
 }: OnboardingScreenProps): React.JSX.Element {
   const [step, setStep] = useState<Step>({kind: 'welcome'});
   const [code, setCode] = useState('');
@@ -233,9 +255,13 @@ export function OnboardingScreen({
           community={step.community}
           inviteCode={step.inviteCode}
           connection={connection}
+          torBootstrap={torBootstrap}
+          onRetryTor={onRetryTor}
           onAutoExchange={onAutoExchange}
           onSession={session => setStep({kind: 'identity', session})}
           onBackToCode={() => { setError(''); setStep({kind: 'code'}); }}
+          onGetConnectionPrefs={onGetConnectionPrefs}
+          onApplyConnectionPrefs={onApplyConnectionPrefs}
         />
       )}
 
@@ -395,49 +421,64 @@ function CodeStep({
   );
 }
 
-// ── Step 2 · Connecting ──────────────────────────────────────────────────────────
+// ── Step 2 · Connecting (real Tor circuit → blinded credential exchange) ────────────
 
-/** Furthest bootstrap-log beat the real Tor state lets us truthfully show (before the exchange). */
-function stageCapFor(connection: ConnectionState): number {
-  switch (connection) {
-    case 'connected': return 3;         // circuit up — "Sending your one-time request code"
-    case 'connecting-bridge': return 2; // "Reaching the community's hidden service"
-    case 'starting-tor': return 1;      // "Building a circuit through 3 relays"
-    default: return 0;                  // disconnected / offline — "Starting Tor…"
-  }
-}
+type ConnectPhase = 'tor' | 'exchange';
 
 function ConnectingStep({
-  community, inviteCode, connection, onAutoExchange, onSession, onBackToCode,
+  community, inviteCode, connection, torBootstrap, onRetryTor, onAutoExchange, onSession,
+  onBackToCode, onGetConnectionPrefs, onApplyConnectionPrefs,
 }: {
   community: Community;
   inviteCode: string;
   connection: ConnectionState;
+  torBootstrap?: BootstrapProgress | null;
+  onRetryTor?: () => void;
   onAutoExchange?: (community: Community, inviteCode: string) => Promise<ExchangeResult>;
   onSession: (session: Session) => void;
   onBackToCode: () => void;
+  onGetConnectionPrefs?: () => TorConnectionPrefs;
+  onApplyConnectionPrefs?: (prefs: TorConnectionPrefs) => void;
 }): React.JSX.Element {
-  // The timer paces the narrative forward; `connection` caps how far it may truthfully go until
-  // Tor actually reaches each milestone. The final "Stamped approved" beat (success) is only set
-  // when the real exchange resolves — so the log never claims more than what has really happened.
-  const [timerStage, setTimerStage] = useState(0);
+  // Two REAL phases. FIRST establish a live Tor circuit — progress is the daemon's actual bootstrap
+  // percentage (torBootstrap), not a timer. THEN run the blinded credential exchange, which starts
+  // only once Tor reports `connected`, so it never races a half-built circuit. Tor is usually already
+  // up from the launch-time cascade by the time the member reaches here, so this often opens straight
+  // in 'exchange'.
+  const [phase, setPhase] = useState<ConnectPhase>(connection === 'connected' ? 'exchange' : 'tor');
   const [success, setSuccess] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
-  const [attempt, setAttempt] = useState(0);
+  const [attempt, setAttempt] = useState(0);        // exchange retries
+  const [torAttempt, setTorAttempt] = useState(0);  // resets the "slow" hint on a manual Tor restart
+  const [slow, setSlow] = useState(false);
+  const [optionsOpen, setOptionsOpen] = useState(false);
 
+  // Advance to the exchange the instant Tor has a live circuit. It never falls back to 'tor' on a
+  // later blip — a dropped circuit surfaces as an exchange failure with its own retry.
   useEffect(() => {
+    if (connection === 'connected') setPhase('exchange');
+  }, [connection]);
+
+  // While still waiting on Tor, flag a slow network after a grace period so the connection options
+  // (and a manual restart) get a nudge. Reset whenever we (re)enter the Tor phase or restart Tor.
+  useEffect(() => {
+    if (phase !== 'tor') { setSlow(false); return; }
+    setSlow(false);
+    const t = setTimeout(() => setSlow(true), 20_000);
+    return () => clearTimeout(t);
+  }, [phase, torAttempt]);
+
+  // The blinded credential exchange. Runs only in the exchange phase (Tor already connected), so the
+  // waitForTor inside onAutoExchange resolves immediately.
+  useEffect(() => {
+    if (phase !== 'exchange') return;
     let cancelled = false;
-    const timers: ReturnType<typeof setTimeout>[] = [];
+    let doneTimer: ReturnType<typeof setTimeout> | undefined;
     setFailed(null);
     setSuccess(false);
-    setTimerStage(0);
-    timers.push(setTimeout(() => { if (!cancelled) setTimerStage(1); }, 1200));
-    timers.push(setTimeout(() => { if (!cancelled) setTimerStage(2); }, 2400));
-    timers.push(setTimeout(() => { if (!cancelled) setTimerStage(3); }, 3600));
-
     void (async () => {
-      // Without an automatic path (no Tor build) or a community organizer key, the blinded
-      // mailbox exchange can't run — surface it as a retryable failure rather than hanging.
+      // No automatic path (no Tor build) or no organizer key → the blinded mailbox exchange can't
+      // run; surface it as a retryable failure rather than hanging.
       if (!onAutoExchange || !community.organizerPubkey) {
         if (!cancelled) {
           setFailed('This code can’t be used for an automatic connection. Check it and try again.');
@@ -446,7 +487,6 @@ function ConnectingStep({
       }
       let result: ExchangeResult;
       try {
-        // onAutoExchange waits for a live Tor circuit before running the blinded round-trip.
         result = await onAutoExchange(community, inviteCode);
       } catch (e) {
         result = {ok: false, error: e instanceof Error ? e.message : 'exchange failed'};
@@ -454,7 +494,7 @@ function ConnectingStep({
       if (cancelled) return;
       if (result.ok) {
         setSuccess(true);
-        timers.push(setTimeout(() => { if (!cancelled) onSession(result.session); }, 900));
+        doneTimer = setTimeout(() => { if (!cancelled) onSession(result.session); }, 900);
       } else {
         setFailed(
           result.timedOut
@@ -463,14 +503,44 @@ function ConnectingStep({
         );
       }
     })();
-
-    return () => { cancelled = true; timers.forEach(clearTimeout); };
+    return () => { cancelled = true; if (doneTimer) clearTimeout(doneTimer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [attempt]);
+  }, [phase, attempt]);
 
-  // Displayed beat: paced by the timer, capped by what Tor has truly reached; success completes it.
-  const stage = success ? CONNECT_LABELS.length : Math.min(timerStage, stageCapFor(connection));
+  // Change how you connect: persist + reconnect under the new prefs, then show the Tor phase again.
+  const applyPrefs = (prefs: TorConnectionPrefs): void => {
+    onApplyConnectionPrefs?.(prefs);
+    setOptionsOpen(false);
+    setFailed(null);
+    setSuccess(false);
+    setPhase('tor');
+    setTorAttempt(a => a + 1);
+  };
 
+  // Restart the Tor circuit under the current prefs (full daemon restart, no settings change).
+  const restartTor = (): void => {
+    onRetryTor?.();
+    setFailed(null);
+    setSuccess(false);
+    setPhase('tor');
+    setTorAttempt(a => a + 1);
+  };
+
+  // The real Tor picker (the same sheet as Settings), reused inline. Rendered in every branch so
+  // it's reachable whether Tor is stalling or the exchange has failed.
+  const optionsSheet = onApplyConnectionPrefs ? (
+    <ConnectionSheet
+      visible={optionsOpen}
+      onClose={() => setOptionsOpen(false)}
+      c={colors}
+      connection={connection}
+      prefs={onGetConnectionPrefs?.() ?? DEFAULT_TOR_PREFS}
+      onApply={applyPrefs}
+    />
+  ) : null;
+
+  // Exchange failure (real: bad code / relay unreachable / no organizer key). Tor failures don't
+  // land here — the cascade keeps retrying Tor, so the Tor phase just shows live progress + options.
   if (failed) {
     return (
       <View style={s.connectWrap}>
@@ -481,33 +551,61 @@ function ConnectingStep({
         <Text style={[s.body, s.center, s.maxw280]}>{failed}</Text>
         <View style={s.connectActions}>
           <PrimaryButton label="Try again" onPress={() => setAttempt(a => a + 1)} />
+          {onApplyConnectionPrefs && (
+            <Pressable style={s.textBtn} onPress={() => setOptionsOpen(true)}>
+              <Text style={s.textBtnLink}>Change how you connect</Text>
+            </Pressable>
+          )}
           <Pressable style={s.textBtn} onPress={onBackToCode}>
             <Text style={s.textBtnLink}>Use a different code</Text>
           </Pressable>
         </View>
+        {optionsSheet}
       </View>
     );
   }
 
-  const allDone = stage >= CONNECT_LABELS.length;
-  const title = allDone
-    ? "You're authorized"
-    : stage < 3 ? 'Connecting to Tor…' : 'Verifying your code…';
-  const progress = Math.round((stage / CONNECT_LABELS.length) * 100);
+  // Real progress. Tor phase shows the daemon's actual bootstrap percent (floored so the bar isn't
+  // empty at "starting"). The bar maps Tor to the first 80% of the journey and the exchange to the
+  // last 20, so it only ever moves forward across the phase handoff.
+  const torPct = connection === 'connected'
+    ? 100
+    : Math.max(connection === 'starting-tor' ? 4 : 0, torBootstrap?.percent ?? 0);
+  const bar = phase === 'tor' ? Math.round(torPct * 0.8) : success ? 100 : 92;
+
+  // Completed beats in the 4-step checklist (tor: 0–1, exchange: 2–3).
+  const completed = phase === 'tor'
+    ? (connection === 'connected' ? 2 : torPct > 0 && connection !== 'starting-tor' ? 1 : 0)
+    : (success ? 4 : 2);
+
+  const title = success
+    ? "You're in"
+    : phase === 'exchange' ? 'Verifying your request code…' : 'Connecting to Tor…';
+
+  const liveLine = success
+    ? 'Approved — welcome in'
+    : phase === 'exchange'
+      ? 'Getting your code approved over Tor…'
+      : torBootstrap?.summary
+        || (connection === 'offline' ? 'Reconnecting to Tor…'
+          : connection === 'starting-tor' ? 'Starting the Tor daemon…'
+          : 'Building a private circuit…');
 
   return (
     <View style={s.connectWrap}>
-      <ConnectingOrb done={allDone} />
+      <ConnectingOrb done={success} />
       <Text style={s.connectTitle}>{title}</Text>
+      <Text style={s.liveLine}>{liveLine}</Text>
+      {phase === 'tor' && <Text style={s.torMeta}>Tor · {torPct}%</Text>}
 
       <View style={s.progressTrack}>
-        <View style={[s.progressFill, {width: `${progress}%`}]} />
+        <View style={[s.progressFill, {width: `${bar}%`}]} />
       </View>
 
       <View style={s.log}>
-        {CONNECT_LABELS.map((label, i) => {
-          const done = i < stage;
-          const active = i === stage && !allDone;
+        {CONNECT_STEPS.map((label, i) => {
+          const done = i < completed;
+          const active = i === completed && !success;
           return (
             <View key={label} style={s.logRow}>
               {done ? (
@@ -525,10 +623,32 @@ function ConnectingStep({
         })}
       </View>
 
+      {phase === 'tor' && slow && (
+        <Text style={s.slowHint}>
+          This is taking longer than usual on this network. You can change how you connect below.
+        </Text>
+      )}
+
       <Text style={s.privacyNote}>
         🔐 Your code is stamped “approved” without anyone — even the organizer — being able to see
         which account is yours.
       </Text>
+
+      {!success && (
+        <View style={s.connectFooterLinks}>
+          {onApplyConnectionPrefs && (
+            <Pressable style={s.optionsLink} onPress={() => setOptionsOpen(true)} hitSlop={8}>
+              <Text style={s.optionsLinkText}>⚙  Connection options</Text>
+            </Pressable>
+          )}
+          {phase === 'tor' && onRetryTor && slow && (
+            <Pressable style={s.optionsLink} onPress={restartTor} hitSlop={8}>
+              <Text style={s.optionsLinkText}>↻  Restart Tor</Text>
+            </Pressable>
+          )}
+        </View>
+      )}
+      {optionsSheet}
     </View>
   );
 }
@@ -884,6 +1004,10 @@ const s = StyleSheet.create({
   orbFailed: {width: 108, height: 108, borderRadius: 54, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.dangerBg, borderWidth: 1, borderColor: colors.danger},
   orbGlyph: {fontSize: 46, color: colors.danger, fontWeight: weight.bold},
   connectTitle: {fontSize: 24, fontWeight: weight.bold, color: colors.textPrimary, marginTop: 30, textAlign: 'center'},
+  liveLine: {marginTop: 10, fontSize: 13.5, color: colors.textSecondary, textAlign: 'center', maxWidth: 280, lineHeight: 19},
+  torMeta: {marginTop: 6, fontSize: 12, color: colors.textMuted, fontFamily: fonts.mono},
+  slowHint: {marginTop: 18, fontSize: 12.5, color: colors.warning, textAlign: 'center', maxWidth: 280, lineHeight: 18},
+  connectFooterLinks: {marginTop: 18, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 14, flexWrap: 'wrap'},
   progressTrack: {width: '100%', maxWidth: 240, height: 5, borderRadius: 3, backgroundColor: colors.surface, marginTop: 18, overflow: 'hidden'},
   progressFill: {height: '100%', borderRadius: 3, backgroundColor: colors.accent},
   log: {marginTop: 26, alignSelf: 'stretch', gap: 11},
@@ -898,6 +1022,8 @@ const s = StyleSheet.create({
   connectActions: {alignSelf: 'stretch', marginTop: 24, gap: 8},
   textBtn: {alignItems: 'center', paddingVertical: 8},
   textBtnLink: {color: colors.accent, fontSize: 13, fontWeight: weight.semibold},
+  optionsLink: {alignSelf: 'center', paddingVertical: 6, paddingHorizontal: 10},
+  optionsLinkText: {color: colors.textSecondary, fontSize: 13, fontWeight: weight.semibold},
 
   // Identity
   identityCenter: {alignItems: 'center', marginTop: 22},

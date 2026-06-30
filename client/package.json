@@ -13,11 +13,11 @@
   },
   "dependencies": {
     "@cloudflare/blindrsa-ts": "^0.4.5",
+    "@noble/hashes": "^1.7.2",
     "@notifee/react-native": "^9.1.8",
     "@op-engineering/op-sqlite": "^11.2.7",
     "@react-native-async-storage/async-storage": "2.1.2",
     "@react-native-clipboard/clipboard": "^1.16.3",
-    "@noble/hashes": "^1.7.2",
     "node-html-parser": "^6.1.13",
     "nostr-tools": "^2.10.0",
     "react": "18.3.1",

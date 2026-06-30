@@ -11,7 +11,7 @@ import {ALLOW_CLEARNET_FALLBACK} from '../config';
 import type {ConnectionState} from '../connection';
 import type {TorBackend} from './backend';
 import {buildStartConfig} from './bridges';
-import type {SocksProxy, TorBackendEvent, TransportType} from './types';
+import type {BootstrapProgress, SocksProxy, TorBackendEvent, TransportType} from './types';
 
 export interface TorManagerOptions {
   transport?: TransportType;
@@ -43,6 +43,10 @@ export class TorManager {
   private state: ConnectionState = 'disconnected';
   private socks: SocksProxy | null = null;
   private readonly listeners = new Set<(state: ConnectionState) => void>();
+  // Latest bootstrap progress (percent + Tor's own summary) for the current attempt, or null when
+  // not bootstrapping. Surfaced so the onboarding connect screen reflects the REAL Tor progress.
+  private bootstrap: BootstrapProgress | null = null;
+  private readonly progressListeners = new Set<(p: BootstrapProgress) => void>();
   private unsubscribeBackend?: () => void;
   private timeoutHandle?: ReturnType<typeof setTimeout>;
   // Monotonic attempt id, bumped whenever an attempt is superseded (a new connect, or a
@@ -77,6 +81,22 @@ export class TorManager {
   onChange(listener: (state: ConnectionState) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  /** Latest live bootstrap progress, or null when Tor isn't actively bootstrapping. */
+  getBootstrap(): BootstrapProgress | null {
+    return this.bootstrap;
+  }
+
+  /**
+   * Subscribe to REAL bootstrap progress (percent + Tor's summary) as the daemon boots. These fire
+   * in addition to onChange — onChange reports the coarse state, this reports the live percentage so
+   * a connecting screen can render a truthful progress bar. Long-lived: survives connect attempts
+   * (the per-attempt backend subscription is separate), so subscribe once and keep it.
+   */
+  onBootstrap(listener: (p: BootstrapProgress) => void): () => void {
+    this.progressListeners.add(listener);
+    return () => this.progressListeners.delete(listener);
   }
 
   /**
@@ -128,6 +148,30 @@ export class TorManager {
         // manager keeps hearing about a later drop; it is removed by the next supersede().
       };
 
+      const timeoutMs =
+        overrides?.bootstrapTimeoutMs ??
+        this.options.bootstrapTimeoutMs ??
+        DEFAULT_BOOTSTRAP_TIMEOUT_MS;
+      // The deadline is "this long with NO forward progress", not "this long total". Re-armed on
+      // every percent increase below. A bridge that keeps advancing (Snowflake on a slow network
+      // routinely climbs past 50% well after a fixed 180s ceiling) is given the time to finish
+      // instead of being killed mid-bootstrap and thrashing the cascade onto a worse transport.
+      const armTimeout = (): void => {
+        this.clearTimeout();
+        this.timeoutHandle = setTimeout(() => {
+          if (!isCurrent()) {
+            return;
+          }
+          this.socks = null;
+          this.setState('offline');
+          void this.backend.stop().catch(() => undefined);
+          settle('offline');
+        }, timeoutMs);
+      };
+      // Highest bootstrap percent seen this attempt; only a real increase re-arms the deadline, so a
+      // flat stream of repeated/lower percents (or a stall) still times out and escalates.
+      let lastPercent = 0;
+
       this.unsubscribeBackend = this.backend.subscribe(event => {
         if (!isCurrent()) {
           return; // event from a superseded attempt — ignore
@@ -140,8 +184,18 @@ export class TorManager {
         if (event.kind === 'bootstrapping' && this.state === 'connected') {
           return;
         }
+        if (event.kind === 'bootstrapping') {
+          this.setBootstrap({percent: event.percent, summary: event.summary});
+          if (event.percent > lastPercent) {
+            lastPercent = event.percent;
+            armTimeout(); // forward progress — reset the no-progress deadline
+          }
+        }
         if (event.kind === 'connected') {
           this.socks = event.socks;
+          // A live circuit is 100% by definition — pin the bar there before flipping state so the
+          // connecting screen lands on a full bar, not whatever partial percent arrived last.
+          this.setBootstrap({percent: 100, summary: this.bootstrap?.summary});
         }
         this.setState(eventToState(event));
         if (event.kind === 'connected') {
@@ -152,19 +206,7 @@ export class TorManager {
         }
       });
 
-      const timeoutMs =
-        overrides?.bootstrapTimeoutMs ??
-        this.options.bootstrapTimeoutMs ??
-        DEFAULT_BOOTSTRAP_TIMEOUT_MS;
-      this.timeoutHandle = setTimeout(() => {
-        if (!isCurrent()) {
-          return;
-        }
-        this.socks = null;
-        this.setState('offline');
-        void this.backend.stop().catch(() => undefined);
-        settle('offline');
-      }, timeoutMs);
+      armTimeout();
 
       this.setState('starting-tor');
       this.backend.start(config).catch(() => {
@@ -196,6 +238,9 @@ export class TorManager {
     this.clearTimeout();
     this.unsubscribeBackend?.();
     this.unsubscribeBackend = undefined;
+    // A new (or torn-down) attempt starts from a clean bar: drop stale progress so the next
+    // bootstrap reports from zero rather than briefly showing the prior attempt's percent.
+    this.bootstrap = null;
     const release_ = this.releaseInFlight;
     this.releaseInFlight = undefined;
     const gen = ++this.generation;
@@ -209,6 +254,14 @@ export class TorManager {
     }
     this.state = next;
     for (const listener of this.listeners) {
+      listener(next);
+    }
+  }
+
+  /** Store + broadcast the latest bootstrap progress to onBootstrap subscribers. */
+  private setBootstrap(next: BootstrapProgress): void {
+    this.bootstrap = next;
+    for (const listener of this.progressListeners) {
       listener(next);
     }
   }

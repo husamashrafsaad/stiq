@@ -113,6 +113,16 @@ android {
             proguardFiles getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro"
         }
     }
+
+    packagingOptions {
+        // @op-engineering/op-sqlite (SQLCipher) and info.guardianproject:tor-android both bundle an
+        // OpenSSL libcrypto.so / libssl.so. pickFirst resolves the "2 files found with path
+        // lib/<abi>/libcrypto.so" merge conflict so packaging doesn't fail; SQLCipher loads its own
+        // symbols and Tor loads its own, so taking either copy at packaging time is safe. (The
+        // blind-RSA WebCrypto is pure JS — onboarding/webcryptoShim.ts — and bundles no native .so.)
+        pickFirst '**/libcrypto.so'
+        pickFirst '**/libssl.so'
+    }
 }
 
 configurations.all {

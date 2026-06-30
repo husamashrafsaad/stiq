@@ -26,13 +26,13 @@ import {
   clearCachedBridges,
 } from '../tor/bridgeCache';
 import {fetchFreshBridges} from '../tor/bridgeFetch';
-import {DEFAULT_OBFS4_BRIDGES} from '../tor/bridges';
 import {createTorRelaySocket} from '../nostr/torSocket';
 import {RelayClient} from '../nostr/RelayClient';
 import {createFeedAndDmPlan} from '../nostr/subscriptionPlan';
 import {createSecureStorage} from '../keys';
 import {CommunityStore} from '../communities/communityStore';
 import {RELAY_ONION_WS} from '../config';
+import {foregroundOwnsTorNow} from '../tor/foregroundLock';
 
 const HARD_TIMEOUT_MS = 85_000;
 const WARM_TIMEOUT_MS = 45_000;
@@ -46,6 +46,12 @@ function trySecureStorage() {
 }
 
 export async function runBackgroundSync(): Promise<void> {
+  // The foreground app owns the single in-process Tor daemon: if it's alive, do NOT touch Tor — a
+  // stop/start here races the foreground connection on the one native TorService and crashes tor's
+  // in-process re-init. The foreground's live loop is already syncing, so there's nothing to do.
+  if (foregroundOwnsTorNow()) {
+    return;
+  }
   const deadline = Date.now() + HARD_TIMEOUT_MS;
   const remaining = () => Math.max(0, deadline - Date.now());
 
@@ -65,10 +71,15 @@ export async function runBackgroundSync(): Promise<void> {
   // Boxed so the finally block can close the relay even though it's assigned inside a closure.
   const relayRef: {current: RelayClient | null} = {current: null};
 
+  // Whether THIS task actually brought Tor up. The finally must only stop a daemon this task
+  // started — never a daemon the foreground (or anything else) owns — or it would tear down a live
+  // connection and crash tor's in-process restart. (Belt-and-suspenders with the foregroundOwnsTor
+  // guard above.)
+  let connected = false;
+
   try {
     // ── Connect Tor ───────────────────────────────────────────────────────────────
     const cached = secureStorage ? await loadCachedBridges(secureStorage) : null;
-    let connected = false;
 
     if (cached && remaining() > WARM_TIMEOUT_MS) {
       const state = await manager.connect({
@@ -130,7 +141,10 @@ export async function runBackgroundSync(): Promise<void> {
     });
   } finally {
     relayRef.current?.close();
-    await manager.disconnect();
+    // Only stop Tor if this task started it — otherwise we'd stopTor() on a daemon owned elsewhere.
+    if (connected) {
+      await manager.disconnect();
+    }
   }
 }
 

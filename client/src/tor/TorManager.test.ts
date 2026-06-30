@@ -98,6 +98,87 @@ describe('TorManager', () => {
     expect(seen).toEqual(['starting-tor', 'connecting-bridge', 'connected']);
   });
 
+  it('extends the bootstrap deadline while Tor keeps making forward progress', async () => {
+    jest.useFakeTimers();
+    try {
+      const backend = new ScriptedTorBackend([]); // emit manually to interleave with the clock
+      const manager = new TorManager(backend, {bootstrapTimeoutMs: 5000});
+
+      const pending = manager.connect();
+      backend.emit({kind: 'starting'});
+      // Each progress step lands within 5s of the previous one, re-arming the deadline. Total
+      // elapsed (12s) far exceeds the 5s single-shot deadline, yet the attempt stays alive.
+      backend.emit({kind: 'bootstrapping', percent: 20});
+      jest.advanceTimersByTime(4000);
+      backend.emit({kind: 'bootstrapping', percent: 50});
+      jest.advanceTimersByTime(4000);
+      backend.emit({kind: 'bootstrapping', percent: 80});
+      jest.advanceTimersByTime(4000);
+      expect(manager.getState()).toBe('connecting-bridge');
+
+      backend.emit({kind: 'connected', socks: {host: '127.0.0.1', port: 9050}});
+      expect(await pending).toBe('connected');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('still times out when progress stalls after an initial advance', async () => {
+    jest.useFakeTimers();
+    try {
+      const backend = new ScriptedTorBackend([]);
+      const manager = new TorManager(backend, {bootstrapTimeoutMs: 5000});
+
+      const pending = manager.connect();
+      backend.emit({kind: 'starting'});
+      backend.emit({kind: 'bootstrapping', percent: 20}); // arms the 5s no-progress deadline
+      // No further progress — the deadline elapses and the attempt goes offline to escalate.
+      jest.advanceTimersByTime(5000);
+
+      expect(await pending).toBe('offline');
+      expect(manager.getSocksProxy()).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('reports real bootstrap progress (percent + summary) to onBootstrap subscribers', async () => {
+    const backend = new ScriptedTorBackend([
+      {kind: 'starting'},
+      {kind: 'bootstrapping', percent: 25, summary: 'Loading relay descriptors'},
+      {kind: 'bootstrapping', percent: 80, summary: 'Building circuits'},
+      {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
+    ]);
+    const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000});
+    const progress: Array<{percent: number; summary?: string}> = [];
+    manager.onBootstrap(p => progress.push(p));
+
+    await manager.connect();
+
+    // The live percentages flow through, and connect pins the bar to 100.
+    expect(progress).toEqual([
+      {percent: 25, summary: 'Loading relay descriptors'},
+      {percent: 80, summary: 'Building circuits'},
+      {percent: 100, summary: 'Building circuits'},
+    ]);
+    expect(manager.getBootstrap()).toEqual({percent: 100, summary: 'Building circuits'});
+  });
+
+  it('resets bootstrap progress to null when an attempt is superseded by disconnect', async () => {
+    const backend = new ScriptedTorBackend([
+      {kind: 'starting'},
+      {kind: 'bootstrapping', percent: 40},
+      {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
+    ]);
+    const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000});
+    await manager.connect();
+    expect(manager.getBootstrap()).not.toBeNull();
+
+    await manager.disconnect();
+
+    expect(manager.getBootstrap()).toBeNull();
+  });
+
   it('clears the SOCKS proxy after disconnect', async () => {
     const backend = new ScriptedTorBackend([
       {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},

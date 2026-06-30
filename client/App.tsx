@@ -56,7 +56,7 @@ import {
   PREFERRED_TRANSPORT,
   pickRandom,
 } from './src/tor/bridges';
-import type {TransportType} from './src/tor/types';
+import type {BootstrapProgress, TransportType} from './src/tor/types';
 import {
   customBridgesForTransport,
   DEFAULT_TOR_PREFS,
@@ -72,6 +72,7 @@ import {
   saveFetchedBridges,
 } from './src/tor/bridgeCache';
 import {workManager} from './src/background/syncTask';
+import {setForegroundOwnsTor} from './src/tor/foregroundLock';
 import type {Draft, DraftStoreApi} from './src/feed/drafts';
 import {setMediaService, createMediaService} from './src/media/mediaService';
 import {setNotificationProvider} from './src/notifications/notifications';
@@ -133,6 +134,10 @@ const INITIAL: AppSnapshot = {
 
 function App(): React.JSX.Element {
   const [connection, setConnection] = useState<ConnectionState>('disconnected');
+  // Live Tor bootstrap progress (real percent + Tor's own summary), surfaced so the onboarding
+  // connect step shows the actual circuit coming up instead of a faked timer. Null when not
+  // bootstrapping (disconnected / offline / pre-start).
+  const [torBootstrap, setTorBootstrap] = useState<BootstrapProgress | null>(null);
   const [snapshot, setSnapshot] = useState<AppSnapshot>(INITIAL);
   // False until AppRuntime.init() has read the keystore and emitted the real enrolled state. The
   // initial snapshot defaults to enrolled:false, so without this gate an already-enrolled user
@@ -146,6 +151,10 @@ function App(): React.JSX.Element {
   const [pendingBan, setPendingBan] = useState<{pubkey: string} | null>(null);
   const [incomingJoinCode, setIncomingJoinCode] = useState<string | null>(null);
   const runtimeRef = useRef<AppRuntime | null>(null);
+  // Mirrors snapshot.enrolled for the setup() closure (AppState handler) to read synchronously.
+  // While NOT enrolled (onboarding), backgrounding must NOT tear Tor down — the user routinely
+  // switches apps to copy the join code, and they should return to a live circuit, not a reconnect.
+  const enrolledRef = useRef(false);
   /** Set during setup() once the Tor manager exists — runs the automated enroll exchange. */
   const exchangeFnRef = useRef<
     ((community: Community, inviteCode: string) => Promise<ExchangeResult>) | null
@@ -182,9 +191,22 @@ function App(): React.JSX.Element {
     }
   }, []);
 
+  // Keep the synchronous enrolled mirror current for the setup() AppState handler.
+  useEffect(() => {
+    enrolledRef.current = snapshot.enrolled;
+  }, [snapshot.enrolled]);
+
   useEffect(() => {
     let disposed = false;
     const cleanups: Array<() => void> = [];
+
+    // The foreground app owns the single in-process Tor daemon for its whole lifetime. This both
+    // (a) makes the background WorkManager sync (a separate, older Tor driver) bail instead of
+    // stopping/starting the daemon out from under us, and (b) is cleared on unmount. Cancelling any
+    // KEEP-persisted sync job here closes the cold-launch window where a job scheduled in a prior
+    // session could fire during onboarding and crash tor's in-process restart. See foregroundLock.ts.
+    setForegroundOwnsTor(true);
+    workManager.cancelSync();
 
     // Created once and shared by the bridge cache, the encrypted store, and the runtime.
     const secureStorage = tryCreateSecureStorage();
@@ -653,6 +675,14 @@ function App(): React.JSX.Element {
           void runCascade();
         }
       } else if (nextState === 'background') {
+        // During onboarding (not yet enrolled) the user routinely backgrounds to copy the join code
+        // from another app (Telegram/email) or to read the notifications-permission dialog. Keep Tor
+        // connected so they return to a LIVE circuit — tearing it down here forces a reconnect churn
+        // (and, before the native teardown barrier, could crash tor's in-process restart) right in
+        // the middle of connecting. Background sync is pointless pre-enrollment anyway.
+        if (!enrolledRef.current) {
+          return;
+        }
         workManager.scheduleSync(15, 5);
         // After a grace period, stop Tor so WorkManager owns background connectivity.
         // The onChange listener in setup() sees the state change and closes the relay.
@@ -951,12 +981,24 @@ function App(): React.JSX.Element {
         }
       };
 
+      // Live bootstrap percentage from the daemon (real PROGRESS=/SUMMARY= lines). Drives the
+      // onboarding connect step's truthful progress bar. Long-lived: one subscription for the
+      // app's life, independent of individual connect attempts.
+      const unsubscribeBootstrap = manager.onBootstrap(p => setTorBootstrap(p));
+      cleanups.push(unsubscribeBootstrap);
+
       const unsubscribeTor = manager.onChange(state => {
         setConnection(state);
 
         // Step 5: when Tor finishes bootstrapping, open the relay WebSocket through it.
         if (state === 'connected' && relay === null) {
           startRelay();
+        }
+
+        // Clear the bootstrap bar when there's no live attempt to report on, so the connect
+        // screen resets to zero rather than freezing on the last percent of a dead attempt.
+        if (state === 'disconnected' || state === 'offline') {
+          setTorBootstrap(null);
         }
 
         if (state === 'offline' || state === 'disconnected') {
@@ -1010,6 +1052,8 @@ function App(): React.JSX.Element {
       disposed = true;
       // Stop any pending auto-retry and signal the cascade to bail before we tear down.
       desiredConnected = false;
+      // The foreground no longer owns Tor — let the background sync take over if it wakes.
+      setForegroundOwnsTor(false);
       if (retryTimer !== undefined) {
         clearTimeout(retryTimer);
         retryTimer = undefined;
@@ -1071,6 +1115,8 @@ function App(): React.JSX.Element {
       lock={snapshot.lock}
       pinEnabled={snapshot.pinEnabled}
       connection={connection}
+      torBootstrap={torBootstrap}
+      onRetryTor={() => applyTorPrefsRef.current?.()}
       feed={snapshot.feed}
       inbox={snapshot.inbox}
       channels={snapshot.channels}

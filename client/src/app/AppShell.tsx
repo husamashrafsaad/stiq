@@ -30,6 +30,10 @@ export interface AppShellProps {
   enrolled: boolean;
   lock: LockState;
   connection: ConnectionState;
+  /** Live Tor bootstrap progress (real percent + summary) for the onboarding connect step. */
+  torBootstrap?: import('../tor/types').BootstrapProgress | null;
+  /** Restart the Tor cascade under current prefs (onboarding "Try again" on a failed circuit). */
+  onRetryTor?: () => void;
   feed: Feed;
   inbox: Conversation[];
   channels: Channel[];
@@ -230,10 +234,14 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
         return (
           <OnboardingScreen
             connection={props.connection}
+            torBootstrap={props.torBootstrap}
+            onRetryTor={props.onRetryTor}
             onEnroll={props.onEnroll}
             onAutoExchange={props.onAutoExchange}
             incomingJoinCode={props.incomingJoinCode}
             onJoinCodeConsumed={props.onJoinCodeConsumed}
+            onGetConnectionPrefs={props.onGetConnectionPrefs}
+            onApplyConnectionPrefs={props.onApplyConnectionPrefs}
           />
         );
       case 'lock':

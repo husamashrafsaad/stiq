@@ -32,6 +32,21 @@
 // Must be the first import so all downstream libs see it immediately.
 require('react-native-get-random-values');
 
+// Install a pure-JS global.crypto.subtle for Hermes (which ships no SubtleCrypto). The blind-RSA
+// enrollment client (@cloudflare/blindrsa-ts, RFC 9474 SHA384-PSS-Deterministic — matches the
+// relay's cloudflare/circl verifier) calls crypto.subtle.importKey/exportKey/digest/verify; without
+// them onboarding's credential exchange throws "Cannot read property 'importKey' of undefined". We
+// back exactly those four ops with @noble/hashes + BigInt (see onboarding/webcryptoShim.ts) rather
+// than a native module: react-native-quick-crypto 0.7.9 leaves RSA-PSS verify unimplemented (so
+// finalize() would throw) and its OpenSSL .so collides with op-sqlite's. The shim is pure JS, so it
+// behaves identically here and under Jest, where it is round-trip tested against Node's WebCrypto.
+// Must run after react-native-get-random-values (above) so global.crypto.getRandomValues exists.
+try {
+  require('./onboarding/webcryptoShim').installWebCryptoShim();
+} catch (e) {
+  // Leave the get-random-values crypto in place; blind-RSA enrollment will surface a clear error.
+}
+
 // RFC 3629 UTF-8 decode (all Unicode planes including surrogates).
 if (typeof TextDecoder === 'undefined') {
   global.TextDecoder = class TextDecoder {

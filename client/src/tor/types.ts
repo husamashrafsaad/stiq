@@ -45,3 +45,15 @@ export type TorBackendEvent =
   | { kind: 'bootstrapping'; percent: number; summary?: string }
   | { kind: 'connected'; socks: SocksProxy }
   | { kind: 'error'; message: string };
+
+/**
+ * Live bootstrap progress, surfaced to the UI so a connecting screen can show the REAL Tor
+ * percentage + the daemon's own one-line summary (e.g. "Loading relay descriptors") instead of a
+ * faked timer. Parsed by the native module from Tor's control-port PROGRESS=/SUMMARY= lines.
+ */
+export interface BootstrapProgress {
+  /** 0–100, straight from Tor's bootstrap reporter. */
+  percent: number;
+  /** Tor's own human summary for the current phase, when it provided one. */
+  summary?: string;
+}

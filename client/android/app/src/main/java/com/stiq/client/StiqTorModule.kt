@@ -101,6 +101,30 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
 
     // ── Tor control socket ─────────────────────────────────────────────────────────────────
 
+    /**
+     * True if a LIVE tor control listener accepts a connection at this data dir. tor-android runs
+     * tor_run_main() IN-PROCESS, so re-binding TorService (which re-runs tor_run_main) before the
+     * previous tor has fully exited re-initializes tor over its still-live process globals and trips
+     * the `hs_circuitmap_init` assertion — an abort that crashes the app and stalls onboarding. We
+     * poll this between a stop and the next start to wait for the old daemon to actually go. A stale
+     * ControlSocket FILE with no listener returns false (connect refused), so it reports only a
+     * genuinely live tor.
+     */
+    private fun isTorControlAlive(torDataDir: File): Boolean {
+        val socketFile = File(torDataDir, "ControlSocket")
+        if (!socketFile.exists()) return false
+        return try {
+            val s = LocalSocket()
+            s.connect(
+                LocalSocketAddress(socketFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM)
+            )
+            s.close()
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun startControlSocketMonitor(torDataDir: File) {
         if (controlSocketActive) return
         controlSocketActive = true
@@ -282,6 +306,18 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 val torServiceDir = reactContext.getDir("TorService", Context.MODE_PRIVATE)
                 val torDataDir = File(torServiceDir, "data").also { it.mkdirs() }
                 val ptStateDir = File(reactContext.cacheDir, "pt").also { it.mkdirs() }
+
+                // Teardown barrier (prevents the hs_circuitmap abort on reconnect/transport switch):
+                // a preceding stopTor() unbinds + stopService() but tor_run_main() exits
+                // asynchronously on TorService's own thread. Re-binding before it has freed tor's
+                // process globals re-inits tor over a live the_hs_circuitmap and aborts. Wait for the
+                // old control listener to refuse connections (tor gone) before re-binding. Bounded so
+                // a wedged shutdown can't hang startup; on timeout we proceed (no worse than before).
+                val teardownDeadline = System.currentTimeMillis() + 12_000
+                while (isTorControlAlive(torDataDir) && System.currentTimeMillis() < teardownDeadline) {
+                    android.util.Log.i("StiqTor", "startTor: waiting for prior tor to exit…")
+                    try { Thread.sleep(200) } catch (_: InterruptedException) { return@Thread }
+                }
 
                 // Always start a pluggable transport, even in 'direct' mode where the torrc
                 // won't reference it. Skipping it made the FIRST TorService bind of the

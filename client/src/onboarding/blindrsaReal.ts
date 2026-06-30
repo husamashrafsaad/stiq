@@ -2,8 +2,8 @@
 /**
  * Real blind-RSA client (RFC 9474) using @cloudflare/blindrsa-ts.
  *
- * Replaces MockBlindRsa in production. Requires global.crypto.subtle — wired
- * by react-native-quick-crypto's install() call in index.js.
+ * Replaces MockBlindRsa in production. Requires global.crypto.subtle — provided on Hermes by the
+ * pure-JS shim installed in polyfills.js (onboarding/webcryptoShim.ts), and natively under Jest.
  *
  * Algorithm: RSABSSA-SHA384-PSS-Deterministic (matches the Go relay verifier
  * which uses cloudflare/circl with the same suite).
