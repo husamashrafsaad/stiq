@@ -12,7 +12,7 @@
  * the app resolves to onboarding — driven by real logic (see AppRuntime tests).
  */
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {Alert, AppState, Linking, NativeModules, PermissionsAndroid, Platform} from 'react-native';
+import {Alert, AppState, DeviceEventEmitter, Linking, NativeModules, PermissionsAndroid, Platform} from 'react-native';
 
 // Ask Tor for fresh circuits. Onion rendezvous circuits are per-circuit flaky on a throttling
 // network, so the relay-retry path rotates the circuit instead of reusing the dead one.
@@ -46,9 +46,17 @@ import {
   BRIDGE_LADDER,
   DEFAULT_OBFS4_BRIDGES,
   DEFAULT_SNOWFLAKE_BRIDGES,
+  PREFERRED_TRANSPORT,
   pickRandom,
 } from './src/tor/bridges';
-import type {TransportType} from './src/tor/types';
+import type {TransportType, TorProgress} from './src/tor/types';
+import {
+  customBridgesForTransport,
+  DEFAULT_TOR_PREFS,
+  getTorConnectionPrefs,
+  inferCustomTransport,
+  type TorConnectionPrefs,
+} from './src/tor/torSettings';
 import {
   loadCachedBridges,
   saveCachedBridges,
@@ -113,6 +121,11 @@ const INITIAL: AppSnapshot = {
 
 function App(): React.JSX.Element {
   const [connection, setConnection] = useState<ConnectionState>('disconnected');
+  // Live bootstrap progress (percent + transport) for the connecting overlay; null between attempts.
+  const [bootstrapProgress, setBootstrapProgress] = useState<TorProgress | null>(null);
+  // Whether a user-visible connect is in flight: true at launch and after an explicit mode change /
+  // retry, reset to false once connected. Gates the overlay so it never flashes on silent recovers.
+  const [showConnecting, setShowConnecting] = useState(true);
   const [snapshot, setSnapshot] = useState<AppSnapshot>(INITIAL);
   const [incomingJoinCode, setIncomingJoinCode] = useState<string | null>(null);
   const runtimeRef = useRef<AppRuntime | null>(null);
@@ -131,6 +144,12 @@ function App(): React.JSX.Element {
   const freshBridgesRef = useRef<string[]>([]);
   // Set during setup() — closes the current relay socket so startRelay() reconnects to the new URL.
   const forceRelayReconnectRef = useRef<((newUrl: string) => void) | null>(null);
+  // Set during setup() — a FULL Tor restart under the freshly-saved connection prefs (used when the
+  // user changes mode in Settings, or hits Retry on the connecting overlay).
+  const applyTorPrefsRef = useRef<(() => void) | null>(null);
+  // Registered by MainScreen — opens the Settings modal (used by the connecting overlay's
+  // "Connection settings" action). Null while MainScreen isn't mounted (e.g. onboarding).
+  const openSettingsRef = useRef<(() => void) | null>(null);
 
   // Deep-link handler: a scanned join-code QR (stiq://join?c=<code>) launches the app and
   // prefills the onboarding code field. (The credential response travels inside the automatic
@@ -193,6 +212,11 @@ function App(): React.JSX.Element {
     // overlapping cascade — and a disconnect() from one tears down a Tor start from another,
     // which is exactly how Tor failed to come back after the warm path expired.
     let cascadeRunning = false;
+    // Set when the user applies a NEW connection mode while a cascade is already in flight. The
+    // single-flight guard would otherwise drop the apply's runCascade(); instead the running
+    // cascade re-loops under the new prefs (dropping any connection it just made under the old
+    // mode). This makes "apply mode" take effect promptly without a second overlapping cascade.
+    let rerunRequested = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     // Transport fallback ladder position (PLAN.md §3.2). The cascade walks DOWN BRIDGE_LADDER
     // (webtunnel → obfs4 → snowflake) as onion rendezvous keeps failing on the active transport:
@@ -292,7 +316,10 @@ function App(): React.JSX.Element {
     // Bring up a single bridge transport. Returns true once Tor bootstraps on it (records the
     // ladder tier + caches the working set), false if it had no bridges to dial or failed to
     // bootstrap. The caller decides whether to escalate to the next tier.
-    const connectTransport = async (transport: TransportType): Promise<boolean> => {
+    const connectTransport = async (
+      transport: TransportType,
+      timeoutFor: (t: TransportType) => number = coldTimeoutFor,
+    ): Promise<boolean> => {
       const bridgeLines = await resolveBridges(transport);
       if (!desiredConnected) {
         return false;
@@ -303,7 +330,7 @@ function App(): React.JSX.Element {
       const state = await manager.connect({
         transport,
         bridgeLines,
-        bootstrapTimeoutMs: coldTimeoutFor(transport),
+        bootstrapTimeoutMs: timeoutFor(transport),
       });
       if (state === 'connected') {
         activeTier = tierOf(transport);
@@ -320,14 +347,17 @@ function App(): React.JSX.Element {
     // tried WITH WRAPAROUND so we always land on a transport that can at least bootstrap — never
     // stuck cycling on a higher tier that won't even start (e.g. Snowflake when its broker is
     // blocked). Each failed tier is torn down before the next so we never stack half-open starts.
-    const coldConnect = async (startTier: number): Promise<void> => {
+    const coldConnect = async (
+      startTier: number,
+      timeoutFor: (t: TransportType) => number = coldTimeoutFor,
+    ): Promise<void> => {
       const n = BRIDGE_LADDER.length;
       const start = Math.max(0, Math.min(startTier, n - 1));
       for (let k = 0; k < n; k++) {
         if (!desiredConnected) {
           return;
         }
-        if (await connectTransport(BRIDGE_LADDER[(start + k) % n]!)) {
+        if (await connectTransport(BRIDGE_LADDER[(start + k) % n]!, timeoutFor)) {
           return;
         }
         if (!desiredConnected) {
@@ -399,6 +429,149 @@ function App(): React.JSX.Element {
       await coldConnect(Math.max(0, bridgeStartTier));
     };
 
+    // ── Connection-mode policy (user-selectable presets) ──────────────────────────────────────
+    // connectBest() above IS the 'auto' policy. A preset only reshapes WHICH of those steps run
+    // and in what order, reusing the very same helpers — it never removes the bridge-ladder
+    // fallback, so no preset can strand the user offline. The active preset is read live from the
+    // TorSettingsStore module getter (no value threaded through the cascade).
+
+    // Patient per-transport deadline for the 'reach' preset (Snowflake's WebRTC rendezvous is slow).
+    const longTimeoutFor = (transport: TransportType): number =>
+      transport === 'snowflake' ? 240_000 : 120_000;
+
+    // Walk the bridge ladder only (never direct): warm-start from the cached set when it's a bridge
+    // transport, then cold-walk from `startTier`. Shared by the bridges/reach/fallback paths.
+    const connectBridgesOnly = async (
+      startTier: number,
+      timeoutFor: (t: TransportType) => number = coldTimeoutFor,
+    ): Promise<void> => {
+      let cached = secureStorage ? await loadCachedBridges(secureStorage) : null;
+      if (cached?.transport === 'direct') {
+        cached = null; // skip a cached direct for the bridge-first presets
+      }
+      if (!desiredConnected) {
+        return;
+      }
+      if (cached) {
+        const state = await manager.connect({
+          transport: cached.transport,
+          bridgeLines: cached.bridgeLines,
+          bootstrapTimeoutMs: WARM_BOOTSTRAP_TIMEOUT_MS,
+        });
+        if (state === 'connected') {
+          activeTier = tierOf(cached.transport);
+          void primeFreshBridges();
+          return;
+        }
+        if (!desiredConnected) {
+          return;
+        }
+        if (secureStorage) {
+          await clearCachedBridges(secureStorage);
+        }
+        await manager.disconnect();
+        if (!desiredConnected) {
+          return;
+        }
+      }
+      await coldConnect(startTier, timeoutFor);
+    };
+
+    // 'custom': dial the user's exact transport with their pasted bridges first, then the app's
+    // fetched/bundled set as backup. 'direct' carries no bridges. Returns true on success.
+    const connectCustom = async (prefs: TorConnectionPrefs): Promise<boolean> => {
+      // Prefer the explicit transport; otherwise dial the transport the pasted bridges are for (so
+      // a user who pastes obfs4 lines without picking a pill still dials them), else the default.
+      const transport =
+        prefs.preferredTransport ?? inferCustomTransport(prefs) ?? PREFERRED_TRANSPORT;
+      if (transport === 'direct') {
+        const state = await manager.connect({
+          transport: 'direct',
+          bridgeLines: [],
+          bootstrapTimeoutMs: prefs.bootstrapTimeoutMs ?? DIRECT_BOOTSTRAP_TIMEOUT_MS,
+        });
+        if (state === 'connected') {
+          activeTier = -1;
+          if (secureStorage) {
+            await saveCachedBridges(secureStorage, 'direct', []);
+          }
+          return true;
+        }
+        return false;
+      }
+      const backup = await resolveBridges(transport);
+      const bridgeLines = [...new Set([...customBridgesForTransport(prefs, transport), ...backup])];
+      if (!desiredConnected || bridgeLines.length === 0) {
+        return false;
+      }
+      const state = await manager.connect({
+        transport,
+        bridgeLines,
+        bootstrapTimeoutMs: prefs.bootstrapTimeoutMs ?? coldTimeoutFor(transport),
+      });
+      if (state === 'connected') {
+        activeTier = tierOf(transport);
+        if (secureStorage) {
+          await saveCachedBridges(secureStorage, transport, bridgeLines);
+        }
+        return true;
+      }
+      return false;
+    };
+
+    // The cascade entry point that honors the user's preset. 'auto' is the original connectBest().
+    // Every other preset still ends at connectBridgesOnly() so a failed preference can't strand us.
+    const connectByMode = async (): Promise<void> => {
+      const prefs = getTorConnectionPrefs();
+      switch (prefs.mode) {
+        case 'fast': {
+          // Direct Tor first (fastest on an open network / behind a VPN). Skip it only once direct
+          // has proven unusable for the onion on this network (escalated). Always falls back to
+          // the full ladder — never direct-only.
+          if (bridgeStartTier < 0) {
+            if (await directConnect()) {
+              return;
+            }
+            if (!desiredConnected) {
+              return;
+            }
+            await manager.disconnect();
+            if (!desiredConnected) {
+              return;
+            }
+          }
+          await connectBridgesOnly(Math.max(0, bridgeStartTier));
+          return;
+        }
+        case 'bridges':
+          // Skip the doomed direct attempt; go straight to the bridge ladder.
+          await connectBridgesOnly(Math.max(0, bridgeStartTier));
+          return;
+        case 'reach':
+          // Hardest-to-block first (Snowflake), with wraparound + patient timeouts.
+          await connectBridgesOnly(Math.max(0, BRIDGE_LADDER.indexOf('snowflake')), longTimeoutFor);
+          return;
+        case 'custom': {
+          if (await connectCustom(prefs)) {
+            return;
+          }
+          if (!desiredConnected) {
+            return;
+          }
+          await manager.disconnect();
+          if (!desiredConnected) {
+            return;
+          }
+          await connectBridgesOnly(Math.max(0, bridgeStartTier)); // safety net
+          return;
+        }
+        case 'auto':
+        default:
+          await connectBest();
+          return;
+      }
+    };
+
     const clearRetry = (): void => {
       if (retryTimer !== undefined) {
         clearTimeout(retryTimer);
@@ -415,7 +588,15 @@ function App(): React.JSX.Element {
       }
       cascadeRunning = true;
       try {
-        await connectBest();
+        do {
+          rerunRequested = false;
+          await connectByMode();
+          // A mode change arrived mid-cascade: drop a connection made under the OLD prefs so the
+          // re-run actually switches transport (manager.connect() no-ops while already connected).
+          if (rerunRequested && desiredConnected && manager.getState() === 'connected') {
+            await manager.disconnect();
+          }
+        } while (rerunRequested && desiredConnected);
       } catch {
         // Swallow — the onChange 'offline' handler reschedules a retry.
       } finally {
@@ -557,6 +738,42 @@ function App(): React.JSX.Element {
             if (st === 'connected' && !settled) { settled = true; clearTimeout(timer); unsub(); resolve(true); }
           });
         });
+      };
+
+      // Default-network change (Wi-Fi↔cellular): the native layer fires StiqTorNetworkChange when
+      // the device's default network switches. The live Tor circuits + relay socket are then dead,
+      // but a blocking read won't notice for up to the ~90s watchdog — so if we're connected, bounce
+      // the relay now. startRelay reconnects on the new network, and the relay-down chain (NEWNYM +
+      // escalation) rebuilds circuits if the first attempt fails. Ignored unless connected, so a
+      // spurious nudge is harmless.
+      const netChangeSub = DeviceEventEmitter.addListener('StiqTorNetworkChange', () => {
+        if (manager.getState() === 'connected') {
+          forceRelayReconnectRef.current?.(activeRelayUrl);
+        }
+      });
+      cleanups.push(() => netChangeSub.remove());
+
+      // Apply a just-changed connection mode (or a manual Retry): a full Tor restart under the
+      // freshly-saved prefs. Unlike forceRelayReconnectRef (which only bounces the relay socket),
+      // this resets the sticky escalation state and clears the warm cache so the OLD mode can't
+      // warm-start the NEW one, then re-enters the single-flight cascade.
+      applyTorPrefsRef.current = (): void => {
+        bridgeStartTier = -1;
+        activeTier = -1;
+        relayFailureStreak = 0;
+        freshBridgesRef.current = [];
+        if (secureStorage) {
+          void clearCachedBridges(secureStorage);
+        }
+        desiredConnected = true;
+        setShowConnecting(true);
+        // If a cascade is mid-flight, ask it to re-loop under the new prefs (the single-flight
+        // guard would drop a fresh runCascade()). Otherwise runCascade() below starts one.
+        rerunRequested = cascadeRunning;
+        void (async () => {
+          await manager.disconnect();
+          void runCascade();
+        })();
       };
 
       // Automated credential exchange (onboarding): opens a dedicated Tor-routed socket to the
@@ -718,7 +935,6 @@ function App(): React.JSX.Element {
           // Retry the enrollment bind AND any posts that failed to send while offline, so a
           // post made before the relay was up still gets published once it connects.
           void runtime.onRelayConnected();
-          void runtime.resendUnsent();
         } catch {
           // Native socket module not linked (non-Android build) — stays offline.
         }
@@ -726,6 +942,12 @@ function App(): React.JSX.Element {
 
       const unsubscribeTor = manager.onChange(state => {
         setConnection(state);
+
+        if (state === 'connected') {
+          // Tor is up — auto-dismiss the connecting overlay and clear stale progress.
+          setShowConnecting(false);
+          setBootstrapProgress(null);
+        }
 
         // Step 5: when Tor finishes bootstrapping, open the relay WebSocket through it.
         if (state === 'connected' && relay === null) {
@@ -746,12 +968,14 @@ function App(): React.JSX.Element {
         }
       });
 
+      const unsubscribeProgress = manager.onProgress(p => setBootstrapProgress(p));
       const unsubscribeRuntime = runtime.subscribe(setSnapshot);
 
       cleanups.push(() => {
         relay?.close();
         relay = null;
         unsubscribeTor();
+        unsubscribeProgress();
         unsubscribeRuntime();
         runtime.dispose();
         runtimeRef.current = null;
@@ -879,8 +1103,8 @@ function App(): React.JSX.Element {
         }
         return rt.uploadImage(base64);
       }}
-      onSendDm={(peer, text) => {
-        void runtimeRef.current?.sendDM(peer, text);
+      onSendDm={(peer, text, replyTo) => {
+        void runtimeRef.current?.sendDM(peer, text, replyTo);
       }}
       onVote={(postId, authorPubkey, direction) => {
         void runtimeRef.current?.vote(postId, authorPubkey, direction);
@@ -895,8 +1119,11 @@ function App(): React.JSX.Element {
         void runtimeRef.current?.createChannel(meta);
       }}
       onEditChannel={(id, meta) => { void runtimeRef.current?.editChannel(id, meta); }}
+      onDeleteChannel={id => { void runtimeRef.current?.deleteChannel(id); }}
+      onSetChannelPinned={(id, mid) => { void runtimeRef.current?.setChannelPinned(id, mid); }}
       onSetChannelInteractions={(mid, perm) => { void runtimeRef.current?.setChannelInteractions(mid, perm); }}
-      onReactToChannelMessage={(mid, pk) => { void runtimeRef.current?.reactToChannelMessage(mid, pk); }}
+      onReactToChannelMessage={(mid, pk, emoji) => { void runtimeRef.current?.reactToChannelMessage(mid, pk, emoji); }}
+      onGetReactionsByTarget={() => runtimeRef.current?.getReactionsByTarget() ?? new Map()}
       getChannelMessageInteractions={(cid, mid) =>
         runtimeRef.current?.getChannelMessageInteractions(cid, mid) ?? {comments: false, reactions: false}
       }
@@ -904,6 +1131,9 @@ function App(): React.JSX.Element {
         const notice = runtimeRef.current?.checkLimit('channel');
         if (notice) { Alert.alert('Limit reached', notice); return; }
         void runtimeRef.current?.postToChannel(channelId, content);
+      }}
+      onEditChannelMessage={(channelId, originalId, content) => {
+        void runtimeRef.current?.editChannelMessage(channelId, originalId, content);
       }}
       subscribedChannelIds={snapshot.subscribedChannelIds}
       onSubscribeChannel={channelId => {
@@ -931,11 +1161,13 @@ function App(): React.JSX.Element {
       onDeleteGroup={groupId => { void runtimeRef.current?.deleteGroup(groupId); }}
       onTransferGroupOwner={(groupId, pubkey) => { void runtimeRef.current?.transferGroupOwner(groupId, pubkey); }}
       onSetGroupInteractions={(gid, mid, perm) => { void runtimeRef.current?.setGroupInteractions(gid, mid, perm); }}
-      onReactToGroupMessage={(gid, mid, pk) => { void runtimeRef.current?.reactToGroupMessage(gid, mid, pk); }}
+      onReactToGroupMessage={(gid, mid, pk, emoji) => { void runtimeRef.current?.reactToGroupMessage(gid, mid, pk, emoji); }}
       getGroupPostInteractions={(gid, mid) =>
         runtimeRef.current?.getGroupPostInteractions(gid, mid) ?? {comments: false, reactions: false}
       }
-      onPostToGroup={(groupId, content) => { void runtimeRef.current?.postToGroup(groupId, content); }}
+      onPostToGroup={(groupId, content, replyTo) => { void runtimeRef.current?.postToGroup(groupId, content, replyTo); }}
+      onInviteToGroup={(groupId, pubkey) => { void runtimeRef.current?.inviteToGroup(groupId, pubkey); }}
+      onEditGroupMessage={(gid, mid, content) => { void runtimeRef.current?.editGroupMessage(gid, mid, content); }}
       onReplyToGroup={(groupId, parentId, content) => { void runtimeRef.current?.replyToGroupMessage(groupId, parentId, content); }}
       onGetGroupState={groupId => runtimeRef.current?.getGroupState(groupId) ?? null}
       onGetGroupMembers={groupId => runtimeRef.current?.getGroupMembers(groupId) ?? []}
@@ -1000,6 +1232,9 @@ function App(): React.JSX.Element {
       onModeratorPin={(postId, authorPubkey, pin) => {
         void runtimeRef.current?.moderatorPin(postId, pin, authorPubkey);
       }}
+      onBlockUser={pubkey => { void runtimeRef.current?.moderatorHideUser(pubkey); }}
+      onUnblockUser={pubkey => { void runtimeRef.current?.moderatorUnhideUser(pubkey); }}
+      isUserBlocked={pubkey => runtimeRef.current?.isUserBlocked(pubkey) ?? false}
       draftStore={draftStoreRef.current}
       onSetDisplayName={name => { void runtimeRef.current?.setMyDisplayName(name); }}
       onSetGradient={spec => { void runtimeRef.current?.setMyGradient(spec); }}
@@ -1027,6 +1262,16 @@ function App(): React.JSX.Element {
       onAddIdentity={handleAddIdentity}
       onGetBlossomEndpoint={() => runtimeRef.current?.getBlossomEndpoint() ?? ''}
       onSetBlossomEndpoint={url => { void runtimeRef.current?.setBlossomEndpoint(url); }}
+      onGetConnectionPrefs={() => runtimeRef.current?.getTorConnectionPrefs() ?? DEFAULT_TOR_PREFS}
+      onApplyConnectionPrefs={prefs => {
+        void runtimeRef.current?.setTorConnectionPrefs(prefs);
+        applyTorPrefsRef.current?.();
+      }}
+      onReconnect={() => applyTorPrefsRef.current?.()}
+      onOpenConnectionSettings={() => { setShowConnecting(false); openSettingsRef.current?.(); }}
+      registerOpenSettings={fn => { openSettingsRef.current = fn; }}
+      bootstrapProgress={bootstrapProgress}
+      showConnecting={showConnecting}
     />
   );
 }

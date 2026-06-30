@@ -33,7 +33,7 @@ import type {GradientSpec} from '../../media/gradient';
 import type {PostLabel} from '../../feed/labels';
 import {LABEL_META} from '../../feed/labels';
 
-import {GradientAvatar} from '../../ui/GradientAvatar';
+import {GradientDot} from '../../ui/GradientDot';
 import {colors} from '../../ui/theme';
 import {ThreadView} from '../../feed/components/ThreadView';
 import {CommentComposer} from '../../feed/components/CommentComposer';
@@ -89,22 +89,6 @@ export interface LogPostViewProps {
   composer:
     | {mode: 'closed'; text: string}
     | {mode: 'open'; onSubmit: (text: string) => void};
-}
-
-// ── Identity dot (mirrors GuideAndLog's Dot helper) ──────────────────────────
-
-function Dot({
-  size,
-  gradient,
-  seed,
-}: {
-  size: number;
-  gradient?: GradientSpec | null;
-  seed: string;
-}): React.JSX.Element {
-  return (
-    <GradientAvatar size={size} shape="circle" gradient={gradient ?? undefined} seed={seed} />
-  );
 }
 
 // ── Post label chip ───────────────────────────────────────────────────────────
@@ -175,7 +159,7 @@ export function LogPostView({
 
           {/* Author row: 32px gradient circle · name / npub · timestamp */}
           <View style={s.authorRow}>
-            <Dot size={32} gradient={authorGradient} seed={authorSeed} />
+            <GradientDot size={32} gradient={authorGradient} seed={authorSeed} />
             <View style={s.authorMeta}>
               <Text style={s.authorName} numberOfLines={1}>
                 {authorName}

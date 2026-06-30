@@ -49,47 +49,6 @@ export function publishPost(
 }
 
 /**
- * Build a titled post as a kind-1 note carrying a NIP-14 `subject` tag.
- *
- * We deliberately do NOT use kind 30023 (NIP-23 article): the relay's allowed-kinds
- * policy rejects 30023, so those posts never published. A kind-1 note with a `subject`
- * tag is accepted, rides the existing firehose subscription, and still renders a title.
- */
-export function buildTitledPost(
-  title: string,
-  content: string,
-  tags: string[] = [],
-  label?: PostLabel,
-): UnsignedEvent {
-  const trimmedTitle = title.trim();
-  if (!trimmedTitle) throw new Error('post title is empty');
-  // Title-only posts are valid: fall back the body to the title.
-  const trimmedContent = content.trim() || trimmedTitle;
-  const labelTag = label && isPostLabel(label) ? [['l', label, LABEL_NAMESPACE]] : [];
-  return {
-    kind: Kind.Post,
-    created_at: Math.floor(Date.now() / 1000),
-    tags: [
-      ['subject', trimmedTitle],
-      ...labelTag,
-      ...normalizeTags(tags).map(t => ['t', t]),
-    ],
-    content: trimmedContent,
-  };
-}
-
-/** Sign a titled kind-1 post via the keystore. */
-export function publishTitledPost(
-  signer: Signer,
-  title: string,
-  content: string,
-  tags: string[] = [],
-  label?: PostLabel,
-): Promise<Event> {
-  return signer.sign(buildTitledPost(title, content, tags, label));
-}
-
-/**
  * Build an unsigned NIP-23 article (kind 30023): `title`, optional `summary`, markdown body,
  * a slug `d` tag (addressable identity), `t` topic tags, and an optional `l` post label.
  * A unique suffix is appended to the slug so distinct posts with the same title don't collide

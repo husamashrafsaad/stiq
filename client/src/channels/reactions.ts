@@ -1,0 +1,61 @@
+/**
+ * Per-channel emoji reactions.
+ *
+ * The channel owner configures an emoji set in the channel definition (see {@link Channel.reactions}).
+ * Each broadcast renders those emojis as one-tap chips; a tap publishes a NIP-25 kind-7 reaction
+ * whose `content` is the emoji and whose `e` tag is the message. Tallying counts one reaction per
+ * pubkey per emoji (latest wins), and flags the ones the viewer themselves added.
+ */
+import {Kind} from '../nostr/events';
+import type {Event} from 'nostr-tools/pure';
+import type {UnsignedEvent} from '../keys/keystore';
+
+/** Build an unsigned kind-7 reaction carrying `emoji` as its content, targeting a broadcast. */
+export function buildEmojiReaction(messageId: string, messagePubkey: string, emoji: string): UnsignedEvent {
+  return {
+    kind: Kind.Reaction,
+    created_at: Math.floor(Date.now() / 1000),
+    tags: [
+      ['e', messageId],
+      ['p', messagePubkey],
+    ],
+    content: emoji,
+  };
+}
+
+export interface EmojiTally {
+  emoji: string;
+  count: number;
+  /** Whether the viewer has this reaction on the message. */
+  mine: boolean;
+}
+
+/**
+ * Tally kind-7 reactions for one message against the channel's configured emoji set, preserving the
+ * configured order. `events` may contain reactions for other messages/emojis — they're ignored.
+ * One reaction per (pubkey, emoji) is counted, so a double-tap can't inflate a count.
+ */
+export function tallyEmojiReactions(
+  events: ReadonlyArray<Event>,
+  emojis: ReadonlyArray<string>,
+  viewerPubkey?: string | null,
+): EmojiTally[] {
+  // emoji → set of pubkeys that reacted with it, and whether the viewer is among them.
+  const byEmoji = new Map<string, Set<string>>();
+  const mine = new Set<string>();
+  const allowed = new Set(emojis);
+  for (const ev of events) {
+    if (ev.kind !== Kind.Reaction) continue;
+    const emoji = ev.content.trim();
+    if (!allowed.has(emoji)) continue;
+    let set = byEmoji.get(emoji);
+    if (!set) { set = new Set(); byEmoji.set(emoji, set); }
+    set.add(ev.pubkey);
+    if (viewerPubkey && ev.pubkey === viewerPubkey) mine.add(emoji);
+  }
+  return emojis.map(emoji => ({
+    emoji,
+    count: byEmoji.get(emoji)?.size ?? 0,
+    mine: mine.has(emoji),
+  }));
+}

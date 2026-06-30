@@ -20,6 +20,8 @@ export const Kind = {
   ChannelMessage: 42,
   /** Reaction — up/down vote (NIP-25). */
   Reaction: 7,
+  /** Deletion request (NIP-09) — `a`/`e` tags name the events to retract. */
+  Delete: 5,
   /** Comment — threaded reply (NIP-22). */
   Comment: 1111,
   /** Report — moderation "remove" (NIP-56). */

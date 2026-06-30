@@ -13,7 +13,6 @@ const TAGS_STORAGE_KEY = 'stiq_selected_tags';
 const SORT_STORAGE_KEY = 'stiq_sort_mode';
 import {
   Alert,
-  Animated,
   FlatList,
   Modal,
   Pressable,
@@ -24,26 +23,13 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import {nip19} from 'nostr-tools';
 import {useScrollChrome} from '../../ui/useScrollChrome';
 import {JumpButton} from '../../ui/JumpButton';
-
-function npubFor(pubkey: string): string {
-  try {
-    return nip19.npubEncode(pubkey);
-  } catch {
-    return pubkey;
-  }
-}
-
-/** Total comments in a thread, including nested replies. */
-function countComments(nodes: CommentNode[]): number {
-  return nodes.reduce((sum, n) => sum + 1 + countComments(n.children), 0);
-}
-import {colors, space, radius, type as typeScale, fontSerif} from '../../ui/theme';
+import {safeNpubEncode} from '../../util/npub';
+import {relTimeShort} from '../../ui/relTime';
+import {colors, space, radius, type as typeScale, fontSerif, weight} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
 import {Icon} from '../../ui/icons';
-import {SafeWebView} from '../../ui/SafeWebView';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {describeConnection, isOnline, type ConnectionState} from '../../connection';
@@ -56,16 +42,18 @@ import {VoiceComposer} from '../../feed/components/VoiceComposer';
 import {searchFeed, TIME_RANGE_LABELS, TIME_RANGE_PRESETS, type TimeRange} from '../../feed/search';
 import {ThreadView} from '../../feed/components/ThreadView';
 import {CommentComposer} from '../../feed/components/CommentComposer';
-import type {CommentNode} from '../../feed/thread';
+import {countComments, type CommentNode} from '../../feed/thread';
 import type {VoteDirection} from '../../feed/voting';
 import type {Conversation} from '../../dm/conversations';
 import {InboxList} from '../../dm/components/InboxList';
 import {ConversationView} from '../../dm/components/ConversationView';
 import type {Channel, ChannelMetadata} from '../../channels/channels';
 import {ChannelView} from '../../channels/components/ChannelView';
+import {ChannelPostView} from '../../channels/components/ChannelPostView';
 import {ChannelDetail} from '../../channels/components/ChannelDetail';
 import {CreateChannel} from '../../channels/components/CreateChannel';
 import {GroupView} from '../../channels/components/GroupView';
+import {NewMessageScreen, type Contact} from '../../channels/components/NewMessageScreen';
 import type {GroupSummary, GroupState} from '../../channels/groups';
 import type {SendStatus} from '../../nostr/outbox';
 import type {Event} from 'nostr-tools/pure';
@@ -74,6 +62,16 @@ import {ProfileScreen} from '../../profile/components/ProfileScreen';
 import {SettingsScreen} from './SettingsScreen';
 import {KeyBackupScreen} from './KeyBackupScreen';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
+import {
+  ensureReadStateLoaded,
+  markSeen,
+  lastSeen,
+  unreadCount,
+  chSeenId,
+  grpSeenId,
+  dmSeenId,
+} from '../../notifications/readState';
+import {decodeNameHeader} from '../../profile/displayName';
 import type {GradientSpec} from '../../media/gradient';
 import {GuideAndLog, type LogPostOpenInfo} from './GuideAndLog';
 import {LogPostView} from './LogPostView';
@@ -95,19 +93,26 @@ export interface MainScreenProps {
   onRetry?: (eventId: string) => void;
   onCancelSend?: (eventId: string) => void;
   onSubmit: (content: string, tags: string[], title?: string, label?: PostLabel, contentWarning?: string) => void;
-  onSendDm: (peer: string, text: string) => void;
+  onSendDm: (peer: string, text: string, replyTo?: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   onVotePoll?: (pollId: string, optionIds: string[]) => void;
   onCreatePoll?: (question: string, options: {id: string; label: string}[], type: 'singlechoice' | 'multiplechoice', endsAt?: number) => void;
   onUploadImage?: (base64: string) => Promise<import('../../nostr/imeta').ImageMeta>;
   onCreateChannel: (meta: ChannelMetadata) => void;
   onPostToChannel: (channelId: string, content: string) => void;
+  /** Author: edit one of your broadcasts in place (position-preserving). */
+  onEditChannelMessage?: (channelId: string, originalId: string, content: string) => void;
   /** Owner: edit a channel's metadata (name/about/gradient). */
   onEditChannel?: (channelId: string, meta: ChannelMetadata) => void;
+  onDeleteChannel?: (channelId: string) => void;
+  /** Owner: pin/unpin a broadcast (null unpins) — surfaces in the channel's PINNED bar. */
+  onSetChannelPinned?: (channelId: string, messageId: string | null) => void;
   /** Owner: open/close comments & reactions on a channel broadcast message. */
   onSetChannelInteractions?: (messageId: string, perm: import('../../channels/interactions').PostInteractions) => void;
-  /** React to a channel broadcast message. */
-  onReactToChannelMessage?: (messageId: string, messagePubkey: string) => void;
+  /** React to a channel broadcast message with one of the channel's configured emojis. */
+  onReactToChannelMessage?: (messageId: string, messagePubkey: string, emoji: string) => void;
+  /** All kind-7 reactions bucketed by target message id, for per-broadcast emoji tallies. */
+  onGetReactionsByTarget?: () => Map<string, Event[]>;
   /** Read the interaction state (comments/reactions) of a channel broadcast message. */
   getChannelMessageInteractions?: (channelId: string, messageId: string) => import('../../channels/interactions').PostInteractions;
   /** Whether the organizer allows NIP-A0 voice messages (gates the mic button). */
@@ -132,6 +137,10 @@ export interface MainScreenProps {
   onGetLogPost?: (targetId: string) => {item: import('../../feed/feed').FeedItem | null; thread: CommentNode[]};
   /** Moderator action on a feed post (hide it, or hide its author globally). */
   onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
+  /** Block / unblock a DM peer (the viewer's own kind-10000 mute list); query current block state. */
+  onBlockUser?: (pubkey: string) => void;
+  onUnblockUser?: (pubkey: string) => void;
+  isUserBlocked?: (pubkey: string) => boolean;
   /** Channel-owner action: hide a message/comment within the owner's own channel. */
   onChannelOwnerHide?: (targetId: string, authorPubkey?: string) => void;
   /** Moderator: restore a hidden post/comment, or unhide a user, from the mod log. */
@@ -176,6 +185,12 @@ export interface MainScreenProps {
   onGetBlossomEndpoint?: () => string;
   /** Persist a new Blossom upload endpoint. */
   onSetBlossomEndpoint?: (url: string) => void;
+  /** Read the user's Tor connection preferences (mode + advanced). */
+  onGetConnectionPrefs?: () => import('../../tor/torSettings').TorConnectionPrefs;
+  /** Persist new Tor connection prefs AND reconnect under them. */
+  onApplyConnectionPrefs?: (prefs: import('../../tor/torSettings').TorConnectionPrefs) => void;
+  /** Register a callback that opens the Settings modal (used by the connecting overlay). */
+  registerOpenSettings?: (open: () => void) => void;
   /** Active community's tag policy (organizer-defined). */
   tagPolicy?: import('../../feed/tagPolicy').TagPolicy;
 
@@ -190,6 +205,8 @@ export interface MainScreenProps {
   onKickGroupMember?: (groupId: string, pubkey: string) => void;
   /** Admin action: add a user by pubkey, or promote an existing member (asAdmin=true). */
   onAddGroupMember?: (groupId: string, pubkey: string, asAdmin: boolean) => void;
+  /** Admin action: invite a specific user to a private group (DMs them the join link). */
+  onInviteToGroup?: (groupId: string, pubkey: string) => void;
   /** Admin action: edit a group's name/about/access (kind 9002). */
   onEditGroup?: (groupId: string, meta: import('../../channels/groups').GroupMeta) => void;
   /** Admin: approve / deny a pending join request. */
@@ -200,11 +217,13 @@ export interface MainScreenProps {
   onTransferGroupOwner?: (groupId: string, pubkey: string) => void;
   /** Admin: open/close comments & reactions on a broadcast-group post. */
   onSetGroupInteractions?: (groupId: string, messageId: string, perm: import('../../channels/interactions').PostInteractions) => void;
-  /** React to a broadcast-group post. */
-  onReactToGroupMessage?: (groupId: string, messageId: string, messagePubkey: string) => void;
+  /** React to a private/broadcast-channel post with a specific emoji. */
+  onReactToGroupMessage?: (groupId: string, messageId: string, messagePubkey: string, emoji?: string) => void;
   /** Read the interaction state (comments/reactions) of a broadcast-group post. */
   getGroupPostInteractions?: (groupId: string, messageId: string) => import('../../channels/interactions').PostInteractions;
-  onPostToGroup?: (groupId: string, content: string) => void;
+  onPostToGroup?: (groupId: string, content: string, replyTo?: string) => void;
+  /** Author edit of one of your private/broadcast-channel posts (position-preserving). */
+  onEditGroupMessage?: (groupId: string, messageId: string, content: string) => void;
   /** Post a threaded reply (kind 12) to a parent message. */
   onReplyToGroup?: (groupId: string, parentId: string, content: string) => void;
   onGetGroupState?: (groupId: string) => GroupState | null;
@@ -255,9 +274,14 @@ export function MainScreen({
   onCreatePoll,
   onCreateChannel,
   onPostToChannel,
+  onEditChannelMessage,
+  onEditGroupMessage,
   onEditChannel,
+  onDeleteChannel,
+  onSetChannelPinned,
   onSetChannelInteractions,
   onReactToChannelMessage,
+  onGetReactionsByTarget,
   getChannelMessageInteractions,
   allowVoice,
   onPostVoice,
@@ -274,6 +298,9 @@ export function MainScreen({
   onGetModLog,
   onGetLogPost,
   onModeratePost,
+  onBlockUser,
+  onUnblockUser,
+  isUserBlocked,
   onChannelOwnerHide,
   onModerationRestore,
   draftStore,
@@ -296,6 +323,9 @@ export function MainScreen({
   onAddIdentity,
   onGetBlossomEndpoint,
   onSetBlossomEndpoint,
+  onGetConnectionPrefs,
+  onApplyConnectionPrefs,
+  registerOpenSettings,
   tagPolicy,
   groups = [],
   relaySupportsNip29 = false,
@@ -313,6 +343,7 @@ export function MainScreen({
   onReactToGroupMessage,
   getGroupPostInteractions,
   onPostToGroup,
+  onInviteToGroup,
   onReplyToGroup,
   onGetGroupState,
   onGetGroupMembers,
@@ -333,6 +364,10 @@ export function MainScreen({
   pinnedPostIds = [],
 }: MainScreenProps): React.JSX.Element {
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // Let the app-level connecting overlay open Settings (→ Connection) on a failed connection.
+  useEffect(() => {
+    registerOpenSettings?.(() => setSettingsOpen(true));
+  }, [registerOpenSettings]);
   const [keyBackupOpen, setKeyBackupOpen] = useState(false);
   const [tab, setTab] = useState<Tab>('feed');
   const feedListRef = useRef<FlatList<FeedItem>>(null);
@@ -437,9 +472,19 @@ export function MainScreen({
 
   // Channels: open channel or show create form
   const [openChannelId, setOpenChannelId] = useState<string | null>(null);
+  const [openChannelPostId, setOpenChannelPostId] = useState<string | null>(null);
   const [channelDetailOpen, setChannelDetailOpen] = useState(false);
   const [showCreateChannel, setShowCreateChannel] = useState(false);
+  const [showNewMessage, setShowNewMessage] = useState(false);
   const [channelFilter, setChannelFilter] = useState<'all' | 'dms' | 'public' | 'private' | 'group'>('all');
+  // Unread badges: bump to force the channel list to recompute counts after a source is opened.
+  const [readVersion, setReadVersion] = useState(0);
+  useEffect(() => { void ensureReadStateLoaded().then(() => setReadVersion(v => v + 1)); }, []);
+  // Mark a source seen up to its newest message, then refresh the unread badges if it advanced.
+  const markSourceSeen = useCallback((sourceId: string, msgs: Event[]): void => {
+    const newest = msgs.reduce((max, m) => (m.created_at > max ? m.created_at : max), 0);
+    if (newest > 0) void markSeen(sourceId, newest).then(adv => { if (adv) setReadVersion(v => v + 1); });
+  }, []);
   // Groups (NIP-29): open group view; subscribes to the group's scoped events while mounted.
   const [openGroupId, setOpenGroupId] = useState<string | null>(null);
   useEffect(() => {
@@ -477,6 +522,7 @@ export function MainScreen({
   // toggle labels, and the locked-thread composer gate.
   const lockedSet = useMemo(() => new Set(lockedPostIds), [lockedPostIds]);
   const pinnedSet = useMemo(() => new Set(pinnedPostIds), [pinnedPostIds]);
+  const bookmarkedSet = useMemo(() => new Set(bookmarkedPostIds), [bookmarkedPostIds]);
   const searched = useMemo(
     () => (!onFeedTab ? [] : searchActive ? searchFeed(feed.items, searchQuery, searchTimeRange) : feed.items),
     [onFeedTab, feed.items, searchActive, searchQuery, searchTimeRange],
@@ -534,8 +580,9 @@ export function MainScreen({
         }
       };
       requestAnimationFrame(centre);
-      setTimeout(centre, 150);
-      setTimeout(centre, 400);
+      const t1 = setTimeout(centre, 150);
+      const t2 = setTimeout(centre, 400);
+      return () => { clearTimeout(t1); clearTimeout(t2); };
     }
   }, [openPost]);
   // Existing conversation, or a synthetic empty one when starting a brand-new DM from a profile.
@@ -543,7 +590,7 @@ export function MainScreen({
     openPeer != null
       ? inbox.find(c => c.peer === openPeer) ?? {
           peer: openPeer,
-          peerNpub: npubFor(openPeer),
+          peerNpub: safeNpubEncode(openPeer),
           messages: [],
           lastAt: 0,
           preview: '',
@@ -593,6 +640,7 @@ export function MainScreen({
   // are intentionally excluded from deps — they delegate to the current runtime and would otherwise
   // change identity every App render, defeating the memo.
   // DMs render as an overlay (no dedicated tab — access via Profile → Message)
+  const peerBlocked = openPeer != null ? (isUserBlocked?.(openPeer) ?? false) : false;
   const messagesContent = useMemo(() => {
     if (openPeer === null) return null;
     return openConversation ? (
@@ -601,9 +649,13 @@ export function MainScreen({
         selfPubkey={currentUserPubkey ?? ''}
         peerDisplayName={onGetDisplayName ? onGetDisplayName(openConversation.peer) : undefined}
         peerGradient={onGetProfile?.(openConversation.peer)?.gradient}
-        onSend={text => onSendDm(openConversation.peer, text)}
+        peerNpub={openConversation.peerNpub}
+        onSend={(text, replyTo) => onSendDm(openConversation.peer, text, replyTo)}
         onBack={() => setOpenPeer(null)}
         onGetEvent={onGetEvent}
+        blocked={peerBlocked}
+        onBlock={onBlockUser ? () => onBlockUser(openConversation.peer) : undefined}
+        onUnblock={onUnblockUser ? () => onUnblockUser(openConversation.peer) : undefined}
       />
     ) : (
       <InboxList
@@ -613,13 +665,12 @@ export function MainScreen({
         getPeerGradient={pubkey => onGetProfile?.(pubkey)?.gradient}
       />
     );
-  }, [openPeer, openConversation, inbox, currentUserPubkey]);
+  }, [openPeer, openConversation, inbox, currentUserPubkey, peerBlocked]);
 
   const logContent = useMemo(() => {
     if (tab !== 'log') return null;
     return (
       <GuideAndLog
-        log={feed.log}
         isModerator={isModerator}
         guideText={guide?.content}
         guideTitle={guide?.title}
@@ -630,7 +681,7 @@ export function MainScreen({
         onRestore={onModerationRestore}
       />
     );
-  }, [tab, feed.log, feed.items, isModerator, guide, modLog]);
+  }, [tab, isModerator, guide, modLog]);
   /* eslint-enable react-hooks/exhaustive-deps */
 
   // Feed chrome (compose bar + sort/tag filters) lives INSIDE the feed list as its header,
@@ -712,7 +763,8 @@ export function MainScreen({
   ) : null;
 
   // Profile overlay — memoised so relay snapshots don't re-render it (same pattern as messagesContent).
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+  // Callbacks (onSetDisplayName/onSetGradient) are deliberately excluded from the deps: they
+  // delegate to the current runtime and change identity every App render, which would defeat the memo.
   const profileContent = useMemo(() => {
     if (!openProfile) return null;
     return (
@@ -742,7 +794,19 @@ export function MainScreen({
         />
       </View>
     );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openProfile, currentUserPubkey]);
+
+  // Memoised wrappers for ChannelList props — stable identity per render, and undefined when the
+  // underlying prop is absent (so ChannelList's own "is this provided?" checks stay correct).
+  const channelListGetDisplayName = useMemo(
+    () => (onGetDisplayName ? (p: string) => onGetDisplayName(p) ?? null : undefined),
+    [onGetDisplayName],
+  );
+  const channelListGetGroupState = useMemo(
+    () => (onGetGroupState ? (id: string) => onGetGroupState(id) ?? undefined : undefined),
+    [onGetGroupState],
+  );
 
   return (
     <SafeAreaView style={styles.root} onTouchStart={handleTouchStart}>
@@ -800,6 +864,9 @@ export function MainScreen({
         onAddIdentity={onAddIdentity}
         onGetBlossomEndpoint={onGetBlossomEndpoint}
         onSetBlossomEndpoint={onSetBlossomEndpoint}
+        connection={connection}
+        onGetConnectionPrefs={onGetConnectionPrefs}
+        onApplyConnectionPrefs={onApplyConnectionPrefs}
       />
 
       <KeyBackupScreen
@@ -856,6 +923,7 @@ export function MainScreen({
         </Pressable>
       </Modal>
 
+      {/* Connection banner only when NOT fully online — the mockup shows no banner when connected. */}
       {!isOnline(connection) && (
         <View style={[styles.banner, styles.bannerOff]}>
           <Text style={styles.bannerText}>{describeConnection(connection)}</Text>
@@ -863,7 +931,7 @@ export function MainScreen({
       )}
       <View style={styles.tabs}>
         <TabButton label="Feed" active={tab === 'feed'} onPress={() => { setTab('feed'); setOpenPost(null); }} />
-        <TabButton label="Channels" active={tab === 'channels'} onPress={() => { setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); setOpenGroupId(null); }} />
+        <TabButton label="Channels" active={tab === 'channels'} onPress={() => { setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); setShowNewMessage(false); setOpenGroupId(null); }} />
         <TabButton label="Log" active={tab === 'log'} onPress={() => setTab('log')} />
       </View>
 
@@ -1136,7 +1204,7 @@ export function MainScreen({
               ]);
             }}
             onSaveComment={ev => onToggleBookmark?.(ev.id)}
-            getCommentSaved={id => bookmarkedPostIds.includes(id)}
+            getCommentSaved={id => bookmarkedSet.has(id)}
             onMuteAuthor={() => { /* parity with the post menu; personal mute not yet wired */ }}
             onReportComment={ev => onReportPost?.(ev.id, ev.pubkey)}
             listHeader={(() => {
@@ -1144,7 +1212,7 @@ export function MainScreen({
               const detailName = onGetProfile?.(openPost.authorPubkey)?.name?.trim();
               const detailGrad = onGetProfile?.(openPost.authorPubkey)?.gradient;
               const detailNpub = `${openPost.author.slice(0, 12)}…${openPost.author.slice(-4)}`;
-              const detailWhen = relativeTime(openPost.createdAt);
+              const detailWhen = relTimeShort(openPost.createdAt);
               const lblMeta = openPost.label ? LABEL_META[openPost.label] : null;
               const isAuthor = currentUserPubkey === openPost.authorPubkey;
               const noteText = pinnedHistory?.latest?.content?.trim();
@@ -1370,9 +1438,9 @@ export function MainScreen({
                   {onToggleBookmark && (
                     <Pressable style={styles.aSheetItem} onPress={() => { setDetailMenuOpen(false); onToggleBookmark(openPost.id); }}>
                       <View style={styles.aSheetIcon}>
-                        <Icon name={bookmarkedPostIds.includes(openPost.id) ? '✅' : '🔖'} size={16}/>
+                        <Icon name={bookmarkedSet.has(openPost.id) ? '✅' : '🔖'} size={16}/>
                       </View>
-                      <Text style={styles.aSheetText}>{bookmarkedPostIds.includes(openPost.id) ? 'Saved · tap to remove' : 'Save'}</Text>
+                      <Text style={styles.aSheetText}>{bookmarkedSet.has(openPost.id) ? 'Saved · tap to remove' : 'Save'}</Text>
                     </Pressable>
                   )}
                   <Pressable style={styles.aSheetItem} onPress={() => { setDetailMenuOpen(false); /* TODO wire mute */ }}>
@@ -1402,14 +1470,14 @@ export function MainScreen({
       )}
 
       {/* ── Channels tab ── */}
-      {tab === 'channels' && !openChannelId && !openGroupId && !showCreateChannel && (
+      {tab === 'channels' && !openChannelId && !openGroupId && !showCreateChannel && !showNewMessage && (
         <View style={styles.flex}>
           {/* Header: "Channels" title + new-DM icon + "+ New" button */}
           <View style={styles.channelHeader}>
             <Text style={styles.channelHeading}>Channels</Text>
             <View style={styles.channelHeaderActions}>
-              <Pressable style={styles.channelNewDmBtn} onPress={() => setTab('feed')}>
-                <View><Icon name="✏️" size={14}/></View>
+              <Pressable style={styles.channelNewDmBtn} onPress={() => setShowNewMessage(true)} accessibilityLabel="new-message">
+                <Text style={styles.channelNewDmIcon}>✏️</Text>
               </Pressable>
               <Pressable style={styles.newChannelBtn} onPress={() => setShowCreateChannel(true)}>
                 <Text style={styles.newChannelText}>+ New</Text>
@@ -1425,10 +1493,24 @@ export function MainScreen({
             filter={channelFilter}
             currentUserPubkey={currentUserPubkey}
             subscribedIds={subscribedChannelIds}
+            readVersion={readVersion}
+            onGetChannelMessages={onGetChannelMessages}
+            onGetGroupMessages={onGetGroupMessages}
             onGetGroupState={onGetGroupState ? id => onGetGroupState(id) ?? undefined : undefined}
-            onOpenChannel={id => { setChannelDetailOpen(false); setOpenChannelId(id); }}
-            onOpenGroup={id => setOpenGroupId(id)}
-            onOpenDm={peer => setOpenPeer(peer)}
+            onOpenChannel={id => {
+              markSourceSeen(chSeenId(id), onGetChannelMessages(id));
+              setChannelDetailOpen(false);
+              setOpenChannelId(id);
+            }}
+            onOpenGroup={id => {
+              if (onGetGroupMessages) markSourceSeen(grpSeenId(id), onGetGroupMessages(id));
+              setOpenGroupId(id);
+            }}
+            onOpenDm={peer => {
+              const conv = inbox.find(c => c.peer === peer);
+              if (conv) void markSeen(dmSeenId(peer), conv.lastAt).then(adv => { if (adv) setReadVersion(v => v + 1); });
+              setOpenPeer(peer);
+            }}
             onGetDisplayName={onGetDisplayName ? p => onGetDisplayName(p) ?? null : undefined}
             onGetProfile={onGetProfile}
           />
@@ -1476,28 +1558,58 @@ export function MainScreen({
           onLeave={() => { onLeaveGroup?.(openGroupId); setOpenGroupId(null); }}
           onKick={pubkey => onKickGroupMember?.(openGroupId, pubkey)}
           onAddMember={onAddGroupMember ? (pk, asAdmin) => onAddGroupMember(openGroupId, pk, asAdmin) : undefined}
+          onInviteMember={onInviteToGroup ? pk => onInviteToGroup(openGroupId, pk) : undefined}
           onEditGroup={onEditGroup ? meta => onEditGroup(openGroupId, meta) : undefined}
           onApprove={onApproveJoin ? pk => onApproveJoin(openGroupId, pk) : undefined}
           onDeny={onDenyJoin ? pk => onDenyJoin(openGroupId, pk) : undefined}
           onDelete={onDeleteGroup ? () => { onDeleteGroup(openGroupId); setOpenGroupId(null); } : undefined}
           onTransfer={onTransferGroupOwner ? pk => onTransferGroupOwner(openGroupId, pk) : undefined}
-          onPostChat={text => onPostToGroup?.(openGroupId, text)}
-          onReply={onReplyToGroup ? (parentId, text) => onReplyToGroup(openGroupId, parentId, text) : undefined}
+          onPostChat={(text, replyTo) => onPostToGroup?.(openGroupId, text, replyTo)}
           getMessageInteractions={mid => getGroupPostInteractions?.(openGroupId, mid) ?? {comments: false, reactions: false}}
           onSetMessageInteractions={(mid, perm) => onSetGroupInteractions?.(openGroupId, mid, perm)}
           onReactToMessage={(mid, pk) => onReactToGroupMessage?.(openGroupId, mid, pk)}
+          onReactWithEmoji={(mid, pk, emoji) => onReactToGroupMessage?.(openGroupId, mid, pk, emoji)}
+          onGetChannelThread={onGetChannelThread}
+          onPostChannelComment={onPostChannelComment}
+          onGetReactionsByTarget={onGetReactionsByTarget}
+          getAuthorGradient={pubkey => onGetProfile?.(pubkey)?.gradient}
+          onEditGroupMessage={onEditGroupMessage ? (mid, content) => onEditGroupMessage(openGroupId, mid, content) : undefined}
+          onLookupEvent={onGetEvent}
+          onOpenRef={mid => setOpenChannelPostId(mid)}
+          onOpenMember={onGetProfile ? pubkey => { setOpenGroupId(null); setOpenProfile(onGetProfile(pubkey)); } : undefined}
+          onGetDisplayName={onGetDisplayName ? p => onGetDisplayName(p) ?? undefined : undefined}
           onBack={() => setOpenGroupId(null)}
+        />
+      )}
+      {tab === 'channels' && showNewMessage && (
+        <NewMessageScreen
+          contacts={(() => {
+            // Phone book = everyone you can recognise: people you DM, channel owners, and group
+            // members — deduped by pubkey, you excluded.
+            const map = new Map<string, Contact>();
+            const add = (pk?: string | null): void => {
+              if (!pk || pk === currentUserPubkey || map.has(pk)) return;
+              map.set(pk, {
+                pubkey: pk,
+                npub: safeNpubEncode(pk),
+                name: onGetDisplayName?.(pk) ?? undefined,
+                gradient: onGetProfile?.(pk)?.gradient ?? null,
+              });
+            };
+            inbox.forEach(c => add(c.peer));
+            channels.forEach(c => add(c.owner));
+            groups.forEach(g => onGetGroupMembers?.(g.id)?.forEach(add));
+            return [...map.values()];
+          })()}
+          onSelect={pubkey => { setShowNewMessage(false); openDM(pubkey); }}
+          onBack={() => setShowNewMessage(false)}
         />
       )}
       {tab === 'channels' && showCreateChannel && (
         <View style={styles.flex}>
-          <Pressable style={styles.backBtn} onPress={() => setShowCreateChannel(false)}>
-            <View style={styles.backRow}>
-              <Text style={styles.backText}>← Cancel</Text>
-            </View>
-          </Pressable>
           <CreateChannel
             managedAvailable={relaySupportsNip29 && !!onCreateGroup}
+            onBack={() => setShowCreateChannel(false)}
             onCreate={(meta, kind, closed, isPrivate, broadcast) => {
               if (kind === 'group' && onCreateGroup) {
                 onCreateGroup(meta, closed, isPrivate, broadcast);
@@ -1512,9 +1624,7 @@ export function MainScreen({
       {tab === 'channels' && openChannelId && openChannel && !channelDetailOpen && (
         <View style={styles.flex}>
           <Pressable style={styles.backBtn} onPress={() => setOpenChannelId(null)}>
-            <View style={styles.backRow}>
-              <Text style={styles.backText}>← Channels</Text>
-            </View>
+            <Text style={styles.backText}>‹ Channels</Text>
           </Pressable>
           <ChannelView
             channel={openChannel}
@@ -1525,6 +1635,7 @@ export function MainScreen({
             onSubscribe={onSubscribeChannel ? () => onSubscribeChannel(openChannelId) : undefined}
             onUnsubscribe={onUnsubscribeChannel ? () => onUnsubscribeChannel(openChannelId) : undefined}
             onBroadcast={text => onPostToChannel(openChannelId, text)}
+            onEditMessage={onEditChannelMessage ? (id, text) => onEditChannelMessage(openChannelId, id, text) : undefined}
             onOpenDetail={() => setChannelDetailOpen(true)}
             sendStatus={sendStatus}
             onRetry={onRetry}
@@ -1538,27 +1649,82 @@ export function MainScreen({
             getAuthorGradient={pubkey => onGetProfile?.(pubkey)?.gradient}
             getMessageInteractions={mid => getChannelMessageInteractions?.(openChannel.id, mid) ?? {comments: false, reactions: false}}
             onSetMessageInteractions={onSetChannelInteractions}
+            reactionEmojis={openChannel.reactions ?? []}
+            onGetReactionsByTarget={onGetReactionsByTarget}
             onReactToMessage={onReactToChannelMessage}
+            pinnedMessageId={openChannel.pinnedMessageId}
+            onSetPinned={onSetChannelPinned ? mid => onSetChannelPinned(openChannel.id, mid) : undefined}
+            onOpenMessage={mid => setOpenChannelPostId(mid)}
+            onOpenRef={mid => setOpenChannelPostId(mid)}
+            onReportMessage={onReportPost}
           />
         </View>
       )}
-      {tab === 'channels' && openChannelId && openChannel && channelDetailOpen && (
-        <View style={styles.flex}>
-          <Pressable style={styles.backBtn} onPress={() => setChannelDetailOpen(false)}>
-            <View style={styles.backRow}>
-              <Text style={styles.backText}>← {openChannel.name}</Text>
-            </View>
-          </Pressable>
-          <ChannelDetail
-            channel={openChannel}
-            isOwner={openChannel.owner === currentUserPubkey}
-            onSaveChannel={meta => onEditChannel?.(openChannel.id, meta)}
-            onOpenOwner={onGetProfile ? pubkey => {
-              setChannelDetailOpen(false);
-              setOpenProfile(onGetProfile(pubkey));
-            } : undefined}
-          />
-        </View>
+      {tab === 'channels' && openChannelId && openChannel && openChannelPostId && (() => {
+        const post = channelMsgs.find(m => m.id === openChannelPostId);
+        if (!post) return null;
+        const isChOwner = openChannel.owner === currentUserPubkey;
+        const interactions = getChannelMessageInteractions?.(openChannel.id, post.id) ?? {comments: false, reactions: false};
+        return (
+          <View style={styles.threadOverlay}>
+            <ChannelPostView
+              channelName={openChannel.name}
+              message={post}
+              isOwner={isChOwner}
+              repliesEnabled={interactions.comments || isChOwner}
+              showAuthor={new Set(channelMsgs.map(m => m.pubkey)).size > 1}
+              onBack={() => setOpenChannelPostId(null)}
+              reactionEmojis={openChannel.reactions ?? []}
+              reactionEvents={onGetReactionsByTarget?.().get(post.id) ?? []}
+              currentUserPubkey={currentUserPubkey ?? undefined}
+              onReact={onReactToChannelMessage ? emoji => onReactToChannelMessage(post.id, post.pubkey, emoji) : undefined}
+              thread={onGetChannelThread?.(post.id) ?? []}
+              onPostComment={onPostChannelComment ? content => onPostChannelComment(post.id, post.pubkey, post.kind, content) : undefined}
+              canModerate={isChOwner}
+              onModerate={(id, authorPubkey) => onChannelOwnerHide?.(id, authorPubkey)}
+              getAuthorName={pubkey => onGetProfile?.(pubkey)?.name}
+              getAuthorGradient={pubkey => onGetProfile?.(pubkey)?.gradient}
+              onGetEvent={onGetEvent}
+            />
+          </View>
+        );
+      })()}
+      {tab === 'channels' && openChannelId && openChannel && (
+        <Modal
+          visible={channelDetailOpen}
+          transparent
+          animationType="slide"
+          onRequestClose={() => setChannelDetailOpen(false)}>
+          <Pressable style={styles.sheetBackdrop} onPress={() => setChannelDetailOpen(false)} />
+          <View style={styles.sheet}>
+            <View style={styles.sheetHandle} />
+            <ChannelDetail
+              channel={openChannel}
+              isOwner={openChannel.owner === currentUserPubkey}
+              canEdit={openChannel.owner === currentUserPubkey}
+              channelType="public"
+              relationship={
+                openChannel.owner === currentUserPubkey
+                  ? 'owner'
+                  : subscribedChannelIds?.includes(openChannel.id)
+                    ? 'following'
+                    : 'none'
+              }
+              onFollow={onSubscribeChannel ? () => onSubscribeChannel(openChannel.id) : undefined}
+              onLeave={onUnsubscribeChannel ? () => { onUnsubscribeChannel(openChannel.id); setChannelDetailOpen(false); } : undefined}
+              onSaveChannel={meta => onEditChannel?.(openChannel.id, meta)}
+              onDeleteChannel={onDeleteChannel ? () => {
+                onDeleteChannel(openChannel.id);
+                setChannelDetailOpen(false);
+                setOpenChannelId(null);
+              } : undefined}
+              onOpenOwner={onGetProfile ? pubkey => {
+                setChannelDetailOpen(false);
+                setOpenProfile(onGetProfile(pubkey));
+              } : undefined}
+            />
+          </View>
+        </Modal>
       )}
 
       {/* ── DM overlay (accessed via Profile → Message, not a dedicated tab) ── */}
@@ -1631,11 +1797,26 @@ function logRelAge(tsSeconds: number): string {
 
 type ChFilter = 'all' | 'dms' | 'public' | 'private' | 'group';
 
-type ChListItem =
-  | {_kind: 'header'; label: string}
-  | {_kind: 'dm';      peer: string; name: string; preview: string; lastAt: number; gradient?: GradientSpec | null}
-  | {_kind: 'channel'; id: string;   name: string; about?: string;  isOwner: boolean; gradient?: GradientSpec | null}
-  | {_kind: 'group';   id: string;   name: string; members: number; isAdmin: boolean; isPrivate: boolean; gradient?: GradientSpec | null};
+type ChSection = 'run' | 'recent';
+
+/** A fully-resolved list row — preview text, timestamp and unread count already computed so the
+ * renderer is a pure styling pass. `section` drives the card background and the right-column order
+ * (run → badge over time; recent → time over unread). */
+interface ChRow {
+  rowKey: string;
+  section: ChSection;
+  seed: string;                 // gradient seed (peer / channel id / group id)
+  shape: AvatarShape;
+  name: string;
+  preview: string;              // latest message (falls back to about / member count)
+  lastAt: number;               // newest message ts; 0 hides the time
+  unread: number;
+  badge?: 'OWNER' | 'ADMIN';
+  gradient?: GradientSpec | null;
+  onPress: () => void;
+}
+
+type ChListItem = {_kind: 'header'; label: string} | ({_kind: 'row'} & ChRow);
 
 function relativeTime(ts: number): string {
   const diff = Math.floor((Date.now() / 1000) - ts);
@@ -1645,6 +1826,21 @@ function relativeTime(ts: number): string {
   return `${Math.floor(diff / 86400)}d`;
 }
 
+/** Newest message's preview text + timestamp for a channel/group row — identity name header
+ * stripped, bare nostr:/http references collapsed to a readable token (so a post that is only an
+ * embed shows "↗ post" instead of a raw `nostr:nevent1…`), whitespace collapsed to a single line. */
+function lastMsgPreview(msgs: Event[]): {text: string; at: number} {
+  let newest: Event | undefined;
+  for (const m of msgs) if (!newest || m.created_at > newest.created_at) newest = m;
+  if (!newest) return {text: '', at: 0};
+  const text = decodeNameHeader(newest.content).text
+    .replace(/nostr:(?:nevent1|note1|naddr1|nprofile1|npub1)[a-z0-9]+/gi, '↗ post')
+    .replace(/https?:\/\/\S+/gi, '↗ link')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return {text, at: newest.created_at};
+}
+
 function ChannelList({
   channels,
   groups,
@@ -1652,6 +1848,9 @@ function ChannelList({
   filter,
   currentUserPubkey,
   subscribedIds,
+  readVersion,
+  onGetChannelMessages,
+  onGetGroupMessages,
   onGetGroupState,
   onOpenChannel,
   onOpenGroup,
@@ -1665,6 +1864,10 @@ function ChannelList({
   filter: ChFilter;
   currentUserPubkey: string | null;
   subscribedIds?: string[];
+  /** Bumps when read-state changes so unread counts recompute. */
+  readVersion: number;
+  onGetChannelMessages: (channelId: string) => Event[];
+  onGetGroupMessages?: (groupId: string) => Event[];
   onGetGroupState?: (id: string) => GroupState | undefined;
   onOpenChannel: (id: string) => void;
   onOpenGroup: (id: string) => void;
@@ -1673,119 +1876,101 @@ function ChannelList({
   onGetProfile?: (pubkey: string) => {gradient?: GradientSpec | null} | null;
 }): React.JSX.Element {
   const subs = new Set(subscribedIds ?? []);
+  const me = currentUserPubkey;
 
-  // Build unified flat list based on active filter
-  const items: ChListItem[] = [];
+  const showDms     = filter === 'all' || filter === 'dms';
+  const showPublic  = filter === 'all' || filter === 'public';
+  const showGroups  = filter === 'all' || filter === 'group';
+  const showPrivate = filter === 'all' || filter === 'private';
 
-  // ── DMs ────────────────────────────────────────────────────────────────────
-  const showDms = filter === 'all' || filter === 'dms';
-  const dmItems: ChListItem[] = inbox.map(conv => ({
-    _kind: 'dm' as const,
-    peer: conv.peer,
-    name: onGetDisplayName?.(conv.peer) ?? conv.peerNpub.slice(0, 16) + '…',
-    preview: conv.preview,
-    lastAt: conv.lastAt,
-    gradient: onGetProfile?.(conv.peer)?.gradient ?? null,
-  }));
-
-  // ── Public NIP-53 channels ─────────────────────────────────────────────────
-  const showPublic = filter === 'all' || filter === 'public';
-  const ownedChannels = channels.filter(c => c.owner === currentUserPubkey);
-  const otherChannels = channels.filter(c => c.owner !== currentUserPubkey && subs.has(c.id));
-  const channelItems = (filter === 'all' ? [...ownedChannels, ...otherChannels] : channels).map(c => ({
-    _kind: 'channel' as const,
-    id: c.id,
-    name: c.name,
-    about: c.about,
-    isOwner: c.owner === currentUserPubkey,
-    gradient: c.gradient,
-  }));
-
-  // ── NIP-29 groups (regular + private) ─────────────────────────────────────
-  const showGroups   = filter === 'all' || filter === 'group';
-  const showPrivate  = filter === 'all' || filter === 'private';
-  const groupItems: ChListItem[] = groups
-    .filter(g => {
-      const state = onGetGroupState?.(g.id);
-      const isPrivate = state?.private ?? false;
-      if (filter === 'group')   return !isPrivate;
-      if (filter === 'private') return isPrivate;
-      return true; // 'all'
-    })
-    .map(g => {
-      const state = onGetGroupState?.(g.id);
-      return {
-        _kind: 'group' as const,
-        id: g.id,
-        name: g.name,
-        members: g.memberCount,
-        isAdmin: g.isAdmin,
-        isPrivate: state?.private ?? false,
-        gradient: state?.gradient ?? null,
-      };
-    });
-
-  // ── Owned / admin ("Channels you run") ─────────────────────────────────────
-  const runItems: ChListItem[] = [
-    ...ownedChannels.filter(() => showPublic).map(c => ({
-      _kind: 'channel' as const,
-      id: c.id,
+  // ── Row builders (each resolves preview / time / unread up front) ───────────
+  const channelRow = (c: Channel, section: ChSection): ChRow => {
+    const msgs = onGetChannelMessages(c.id);
+    const {text, at} = lastMsgPreview(msgs);
+    return {
+      rowKey: `channel_${c.id}`,
+      section,
+      seed: c.id,
+      shape: 'square',
       name: c.name,
-      about: c.about,
-      isOwner: true,
+      preview: text || c.about || '',
+      lastAt: at,
+      unread: unreadCount(chSeenId(c.id), msgs, me),
+      badge: section === 'run' ? 'OWNER' : undefined,
       gradient: c.gradient,
-    })),
-    ...groups.filter(g => g.isAdmin && (showGroups || showPrivate)).map(g => {
-      const state = onGetGroupState?.(g.id);
-      return {
-        _kind: 'group' as const,
-        id: g.id,
-        name: g.name,
-        members: g.memberCount,
-        isAdmin: true,
-        isPrivate: state?.private ?? false,
-        gradient: state?.gradient ?? null,
-      };
-    }),
+      onPress: () => onOpenChannel(c.id),
+    };
+  };
+
+  const groupRow = (g: GroupSummary, section: ChSection): ChRow => {
+    const state = onGetGroupState?.(g.id);
+    const isPrivate = state?.private ?? false;
+    const msgs = onGetGroupMessages?.(g.id) ?? [];
+    const {text, at} = lastMsgPreview(msgs);
+    return {
+      rowKey: `group_${g.id}`,
+      section,
+      seed: g.id,
+      shape: isPrivate ? 'diamond' : 'hexagon',
+      name: g.name,
+      preview: text || `${g.memberCount} member${g.memberCount === 1 ? '' : 's'}`,
+      lastAt: at,
+      unread: unreadCount(grpSeenId(g.id), msgs, me),
+      badge: section === 'run' ? 'ADMIN' : undefined,
+      gradient: state?.gradient ?? null,
+      onPress: () => onOpenGroup(g.id),
+    };
+  };
+
+  const dmRow = (conv: Conversation): ChRow => {
+    const since = lastSeen(dmSeenId(conv.peer));
+    let unread = 0;
+    for (const m of conv.messages) if (m.createdAt > since && m.sender !== me) unread++;
+    return {
+      rowKey: `dm_${conv.peer}`,
+      section: 'recent',
+      seed: conv.peer,
+      shape: 'circle',
+      name: onGetDisplayName?.(conv.peer) ?? conv.peerNpub.slice(0, 16) + '…',
+      preview: conv.preview,
+      lastAt: conv.lastAt,
+      unread,
+      gradient: onGetProfile?.(conv.peer)?.gradient ?? null,
+      onPress: () => onOpenDm(conv.peer),
+    };
+  };
+
+  // ── Partition sources into the two sections, honouring the active filter ────
+  const ownedChannels = channels.filter(c => c.owner === me);
+  const otherChannels = channels.filter(c => c.owner !== me && subs.has(c.id));
+  const adminGroups   = groups.filter(g => g.isAdmin);
+  const otherGroups   = groups.filter(g => !g.isAdmin);
+  const groupVisible  = (g: GroupSummary): boolean => {
+    const isPrivate = onGetGroupState?.(g.id)?.private ?? false;
+    if (filter === 'group')   return showGroups && !isPrivate;
+    if (filter === 'private') return showPrivate && isPrivate;
+    return showGroups || showPrivate; // 'all' / non-group filters fall through to false below
+  };
+
+  const runRows: ChRow[] = [
+    ...(showPublic ? ownedChannels.map(c => channelRow(c, 'run')) : []),
+    ...adminGroups.filter(groupVisible).map(g => groupRow(g, 'run')),
   ];
 
-  // Recent = everything else (non-owned channels + non-admin groups + DMs)
-  const nonOwnedChannelItems: ChListItem[] = otherChannels.filter(() => showPublic).map(c => ({
-    _kind: 'channel' as const,
-    id: c.id,
-    name: c.name,
-    about: c.about,
-    isOwner: false,
-    gradient: c.gradient,
-  }));
-  const nonAdminGroupItems: ChListItem[] = groups
-    .filter(g => !g.isAdmin && (showGroups || showPrivate))
-    .map(g => {
-      const state = onGetGroupState?.(g.id);
-      return {
-        _kind: 'group' as const,
-        id: g.id,
-        name: g.name,
-        members: g.memberCount,
-        isAdmin: false,
-        isPrivate: state?.private ?? false,
-        gradient: state?.gradient ?? null,
-      };
-    });
+  const recentRows: ChRow[] = [
+    ...(showDms ? inbox.map(dmRow) : []),
+    ...(showPublic ? otherChannels.map(c => channelRow(c, 'recent')) : []),
+    ...otherGroups.filter(groupVisible).map(g => groupRow(g, 'recent')),
+  ].sort((a, b) => b.lastAt - a.lastAt); // most-recent activity first
 
-  const recentItems: ChListItem[] = [
-    ...(showDms ? dmItems : []),
-    ...nonOwnedChannelItems,
-    ...nonAdminGroupItems,
-  ];
-
-  if (runItems.length > 0) {
-    items.push({_kind: 'header', label: 'CHANNELS YOU RUN'});
-    items.push(...runItems);
+  const items: ChListItem[] = [];
+  if (runRows.length > 0) {
+    items.push({_kind: 'header', label: '📌 CHANNELS YOU RUN'});
+    items.push(...runRows.map(r => ({_kind: 'row' as const, ...r})));
   }
-  if (recentItems.length > 0) {
+  if (recentRows.length > 0) {
     items.push({_kind: 'header', label: 'RECENT'});
-    items.push(...recentItems);
+    items.push(...recentRows.map(r => ({_kind: 'row' as const, ...r})));
   }
 
   if (items.length === 0) {
@@ -1801,14 +1986,11 @@ function ChannelList({
   return (
     <FlatList
       style={styles.flex}
+      // readVersion in extraData forces a re-render when unread counts change after opening a source.
+      extraData={readVersion}
       data={items}
-      keyExtractor={(item, i) => {
-        if (item._kind === 'header') return `h_${i}`;
-        if (item._kind === 'dm') return `dm_${item.peer}`;
-        return `${item._kind}_${item.id}`;
-      }}
+      keyExtractor={(item, i) => (item._kind === 'header' ? `h_${i}` : item.rowKey)}
       renderItem={({item}) => {
-        // ── Section header ────────────────────────────────────────────────────
         if (item._kind === 'header') {
           return (
             <View style={styles.channelSection}>
@@ -1816,58 +1998,36 @@ function ChannelList({
             </View>
           );
         }
-
-        // ── DM row ────────────────────────────────────────────────────────────
-        if (item._kind === 'dm') {
-          return (
-            <Pressable style={styles.channelRow} onPress={() => onOpenDm(item.peer)}>
-              <GradientAvatar gradient={item.gradient} seed={item.peer} size={44} shape="circle" />
-              <View style={styles.channelRowBody}>
-                <View style={styles.channelRowTop}>
-                  <Text style={styles.channelName} numberOfLines={1}>{item.name}</Text>
-                  <Text style={styles.channelTime}>{relativeTime(item.lastAt)}</Text>
-                </View>
-                <Text style={styles.channelAbout} numberOfLines={1}>{item.preview}</Text>
-              </View>
-            </Pressable>
-          );
-        }
-
-        // ── Public channel row ────────────────────────────────────────────────
-        if (item._kind === 'channel') {
-          return (
-            <Pressable style={styles.channelRow} onPress={() => onOpenChannel(item.id)}>
-              <GradientAvatar gradient={item.gradient} seed={item.id} size={44} shape="square" />
-              <View style={styles.channelRowBody}>
-                <View style={styles.channelRowTop}>
-                  <Text style={styles.channelName} numberOfLines={1}>{item.name}</Text>
-                  {item.isOwner ? (
-                    <View style={styles.ownerBadge}><Text style={styles.ownerBadgeText}>OWNER</Text></View>
-                  ) : null}
-                </View>
-                {item.about ? (
-                  <Text style={styles.channelAbout} numberOfLines={1}>{item.about}</Text>
-                ) : null}
-              </View>
-            </Pressable>
-          );
-        }
-
-        // ── Group row ─────────────────────────────────────────────────────────
-        const groupShape: AvatarShape = item.isPrivate ? 'diamond' : 'hexagon';
+        const isRun = item.section === 'run';
         return (
-          <Pressable style={styles.channelRow} onPress={() => onOpenGroup(item.id)}>
-            <GradientAvatar gradient={item.gradient} seed={item.id} size={44} shape={groupShape} />
+          <Pressable
+            style={[styles.channelRow, isRun && styles.channelRowRun]}
+            onPress={item.onPress}>
+            <GradientAvatar gradient={item.gradient} seed={item.seed} size={44} shape={item.shape} />
             <View style={styles.channelRowBody}>
-              <View style={styles.channelRowTop}>
-                <Text style={styles.channelName} numberOfLines={1}>{item.name}</Text>
-                {item.isAdmin ? (
-                  <View style={styles.ownerBadge}><Text style={styles.ownerBadgeText}>ADMIN</Text></View>
-                ) : null}
-              </View>
-              <Text style={styles.channelAbout} numberOfLines={1}>
-                {item.members} member{item.members === 1 ? '' : 's'}
-              </Text>
+              <Text style={styles.channelName} numberOfLines={1}>{item.name}</Text>
+              {item.preview ? (
+                <Text style={styles.channelAbout} numberOfLines={1}>{item.preview}</Text>
+              ) : null}
+            </View>
+            <View style={styles.channelRowRight}>
+              {isRun ? (
+                <>
+                  {item.badge ? (
+                    <View style={styles.ownerBadge}><Text style={styles.ownerBadgeText}>{item.badge}</Text></View>
+                  ) : null}
+                  {item.lastAt > 0 ? <Text style={styles.channelTime}>{relativeTime(item.lastAt)}</Text> : null}
+                </>
+              ) : (
+                <>
+                  {item.lastAt > 0 ? <Text style={styles.channelTime}>{relativeTime(item.lastAt)}</Text> : null}
+                  {item.unread > 0 ? (
+                    <View style={styles.unreadBadge}>
+                      <Text style={styles.unreadBadgeText}>{item.unread > 99 ? '99+' : item.unread}</Text>
+                    </View>
+                  ) : null}
+                </>
+              )}
             </View>
           </Pressable>
         );
@@ -1899,12 +2059,6 @@ const styles = StyleSheet.create({
   loadMoreBtn: {alignItems: 'center', paddingVertical: space.lg, paddingHorizontal: space.md},
   loadMoreText: {color: colors.accent, fontSize: typeScale.body, fontWeight: '600'},
   header: {paddingTop: 2, paddingHorizontal: 16, paddingBottom: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
-  headerCenter: {flexDirection: 'row', alignItems: 'center', gap: 5},
-  syncDot: {width: 7, height: 7, borderRadius: 4},
-  syncDotOn: {backgroundColor: colors.success},
-  syncDotOff: {backgroundColor: colors.danger},
-  syncDotWaiting: {backgroundColor: colors.warning},
-  syncLabel: {fontSize: 11.5, color: colors.textMuted, fontWeight: '400'},
   stiqTitle: {
     // Platform serif (fonts.serif) needs an explicit weight — it carries no bundled bold.
     fontFamily: fontSerif,
@@ -1916,8 +2070,9 @@ const styles = StyleSheet.create({
   },
   stiqDot: {color: colors.accent},
   flex: {flex: 1},
+  // The connection strip appears ONLY when offline (the mockup shows no banner when connected —
+  // the old green "Connected via Tor" banner is intentionally gone).
   banner: {paddingVertical: 4, alignItems: 'center'},
-  bannerOn: {backgroundColor: colors.successBg},
   bannerOff: {backgroundColor: colors.dangerBg},
   bannerText: {fontSize: typeScale.micro + 1, color: '#cfcfcf', fontWeight: '400'},
   tabs: {flexDirection: 'row', borderBottomColor: colors.border, borderBottomWidth: 1},
@@ -1933,7 +2088,6 @@ const styles = StyleSheet.create({
   // Header actions (search + avatar) — design .topbar .actions
   headerActions: {flexDirection: 'row', alignItems: 'center', gap: 6},
   headerIconBtn: {width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center'},
-  headerIcon: {fontSize: 17},
 
   // Pinned sort bar (design .sortbar / .schip)
   sortbar: {flexGrow: 0, flexShrink: 0, borderBottomWidth: 1, borderBottomColor: colors.border},
@@ -1956,25 +2110,6 @@ const styles = StyleSheet.create({
     borderRadius: 10, paddingHorizontal: 13, paddingVertical: 9,
   },
   ctext: {flex: 1, fontSize: 14.5, color: colors.textMuted, fontWeight: '400'},
-  cgo: {fontSize: 15, color: colors.textMuted},
-
-  // Composer row (new design: avatar + placeholder + action icons)
-  composerRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: 12,
-    marginHorizontal: 14,
-    marginVertical: 10,
-    paddingHorizontal: 14,
-    paddingVertical: 11,
-  },
-  composerPlaceholder: {flex: 1, fontSize: 15, color: colors.textMuted, fontWeight: '400'},
-  composerAction: {paddingHorizontal: 4},
-  composerActionText: {fontSize: typeScale.label, color: colors.textSecondary, fontWeight: '400'},
   publishError: {
     marginHorizontal: 14,
     marginBottom: 6,
@@ -1984,42 +2119,6 @@ const styles = StyleSheet.create({
     fontWeight: '400',
   },
 
-  // Feed action bar (kept for reference, replaced by composerRow above)
-  feedActionBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: space.md,
-    paddingVertical: space.xs,
-    gap: space.xs,
-  },
-  writeBtn: {
-    flex: 1,
-    backgroundColor: colors.accent,
-    borderRadius: radius.pill,
-    paddingHorizontal: space.md,
-    paddingVertical: 7,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  writeBtnText: {color: colors.onAccent, fontSize: typeScale.label, fontWeight: '600'},
-  searchBtn: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.md,
-    paddingHorizontal: space.sm,
-    paddingVertical: 7,
-    borderWidth: 1,
-    borderColor: colors.borderLight,
-  },
-  searchBtnText: {fontSize: typeScale.label, fontWeight: '400'},
-  draftsBtn: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.md,
-    paddingHorizontal: space.sm,
-    paddingVertical: 7,
-    borderWidth: 1,
-    borderColor: colors.borderLight,
-  },
-  draftsBtnText: {fontSize: typeScale.caption, color: colors.textSecondary, fontWeight: '600'},
   searchBar: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -2045,77 +2144,9 @@ const styles = StyleSheet.create({
   searchCancelText: {color: colors.accent, fontSize: typeScale.body, fontWeight: '400'},
 
   // Thread / post page
-  threadHeader: {borderBottomColor: colors.border, borderBottomWidth: 1},
   backBtn: {paddingHorizontal: space.md, paddingTop: 10, paddingBottom: 8},
   backRow: {flexDirection: 'row', alignItems: 'center', gap: 4},
   backText: {color: colors.accent, fontSize: 14, fontWeight: '400'},
-  postBody: {
-    padding: space.lg,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
-  },
-  postAuthorRow: {flexDirection: 'row', alignItems: 'center', gap: space.md, marginBottom: space.md},
-  postAuthorText: {flexShrink: 1, minWidth: 0},
-  postAuthorName: {fontSize: typeScale.body, fontWeight: '700', color: colors.textPrimary},
-  postAuthorNpub: {fontSize: typeScale.micro, color: colors.textMuted, fontFamily: fonts.mono, marginTop: 1},
-  postAuthorNpubOnly: {fontSize: typeScale.caption, color: colors.textSecondary, fontFamily: fonts.mono},
-  postDetailFooter: {flexDirection: 'row', alignItems: 'center', gap: space.md, marginTop: space.xs},
-  postVoteBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: colors.accentSoft,
-    borderRadius: radius.pill,
-    paddingHorizontal: space.md,
-    paddingVertical: 6,
-  },
-  postVoteArrow: {fontSize: typeScale.caption, color: colors.accent, fontWeight: '400'},
-  postVoteText: {fontSize: typeScale.label, color: colors.accent, fontWeight: '700'},
-  postBodyTitle: {
-    fontSize: typeScale.heading,
-    fontWeight: '700',
-    color: colors.textPrimary,
-    marginBottom: space.md,
-    lineHeight: 30,
-  },
-  postBodyContent: {
-    fontSize: typeScale.body + 1,
-    color: colors.textPrimary,
-    lineHeight: 26,
-    marginBottom: space.md,
-    fontWeight: '400',
-  },
-  postBodyMeta: {
-    fontSize: typeScale.caption,
-    color: colors.textMuted,
-    fontWeight: '400',
-  },
-  commentsDivider: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: space.sm,
-    paddingHorizontal: space.md,
-    paddingTop: space.lg,
-    paddingBottom: space.sm,
-  },
-  commentsDividerText: {
-    fontSize: typeScale.caption,
-    color: colors.textSecondary,
-    fontWeight: '700',
-    letterSpacing: 0.8,
-  },
-  commentsDividerCount: {
-    fontSize: typeScale.caption,
-    color: colors.textMuted,
-    fontWeight: '600',
-  },
-  commentsDividerRule: {
-    flex: 1,
-    height: 1,
-    backgroundColor: colors.border,
-    marginLeft: space.xs,
-  },
-
   spacer: {flex: 1},
 
   // ── Post detail appbar (Back · Comments/Post jump · ⋯) ──
@@ -2157,7 +2188,6 @@ const styles = StyleSheet.create({
   dtSub: {fontSize: 11, color: colors.textMuted, fontFamily: fonts.mono, flexShrink: 1},
   dLabel: {borderRadius: 6, paddingHorizontal: 9, paddingVertical: 3, flexShrink: 0},
   dLabelText: {fontSize: 10, fontWeight: '700', letterSpacing: 0.7},
-  pvVoteRow: {flexDirection: 'row', alignItems: 'center', marginTop: 20},
   pvVote: {
     flexDirection: 'row', alignItems: 'center', gap: 6,
     borderRadius: 999, paddingHorizontal: 6, paddingVertical: 6,
@@ -2186,7 +2216,6 @@ const styles = StyleSheet.create({
   noteEmpty: {fontSize: 17, lineHeight: 25.5, color: colors.textMuted, fontStyle: 'italic', fontWeight: '400'},
   noteFoot: {flexDirection: 'row', alignItems: 'center', gap: 7, marginTop: 11},
   noteFootStrong: {fontSize: 12, color: colors.textSecondary, fontWeight: '400'},
-  noteFootDot: {fontSize: 12, color: colors.textMuted, fontWeight: '400'},
   noteFootText: {fontSize: 12, color: colors.textMuted, fontWeight: '400'},
   noteInput: {fontSize: 17, lineHeight: 25.5, color: colors.textPrimary, minHeight: 78, textAlignVertical: 'top', padding: 0, fontWeight: '400'},
   noteActions: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 12, paddingTop: 12, borderTopWidth: 1, borderTopColor: colors.border},
@@ -2270,6 +2299,11 @@ const styles = StyleSheet.create({
     alignItems: 'center', justifyContent: 'center',
   },
   channelNewDmIcon: {fontSize: 14},
+  unreadBadge: {
+    backgroundColor: colors.accent, borderRadius: radius.pill,
+    paddingHorizontal: 7, paddingVertical: 1, flexShrink: 0,
+  },
+  unreadBadgeText: {color: '#fff', fontSize: 10.5, fontWeight: weight.bold, lineHeight: 16},
   newChannelBtn: {
     paddingHorizontal: 14, paddingVertical: 7,
     backgroundColor: colors.tagBg,
@@ -2293,24 +2327,33 @@ const styles = StyleSheet.create({
     paddingHorizontal: space.lg, paddingVertical: 11,
     borderBottomColor: colors.border, borderBottomWidth: 1,
   },
-  channelRowBody: {flex: 1, minWidth: 0},
-  channelRowTop: {
-    flexDirection: 'row', alignItems: 'center',
-    justifyContent: 'space-between', gap: space.sm, marginBottom: 3,
+  // "Channels you run" cards sit on a slightly lighter surface to set them apart from RECENT.
+  channelRowRun: {backgroundColor: colors.surfaceAlt},
+  // Channel edit bottom sheet: backdrop + rounded-top sheet (~88% height) with a drag handle.
+  sheetBackdrop: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.6)'},
+  sheet: {
+    position: 'absolute', left: 0, right: 0, bottom: 0,
+    maxHeight: '88%',
+    backgroundColor: colors.bg,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    paddingTop: 8,
   },
-  channelName: {color: colors.textPrimary, fontSize: 16, fontWeight: '600', flexShrink: 1},
-  channelTime: {fontSize: 12, color: colors.textMuted, flexShrink: 0, fontWeight: '400'},
-  channelAbout: {color: colors.textSecondary, fontSize: 13.5, lineHeight: 19, fontWeight: '400'},
+  sheetHandle: {
+    alignSelf: 'center', width: 40, height: 4, borderRadius: 2,
+    backgroundColor: colors.borderLight, marginBottom: 4,
+  },
+  channelRowBody: {flex: 1, minWidth: 0, gap: 3},
+  // Right column: a vertical stack — badge-over-time (run) or time-over-unread (recent).
+  channelRowRight: {alignItems: 'flex-end', justifyContent: 'center', gap: 5, marginLeft: space.sm},
+  channelName: {color: colors.textPrimary, fontSize: 16, fontWeight: weight.semibold},
+  channelTime: {fontSize: 12, color: colors.textMuted, flexShrink: 0, lineHeight: 16},
+  channelAbout: {color: colors.textSecondary, fontSize: 13.5, lineHeight: 19},
   ownerBadge: {
     backgroundColor: colors.accentSoft, borderRadius: radius.pill,
     paddingHorizontal: 7, paddingVertical: 2,
   },
   ownerBadgeText: {fontSize: 10, color: colors.accent, fontWeight: '700', letterSpacing: 0.4, textTransform: 'uppercase'},
-  unreadBadge: {
-    backgroundColor: colors.accent, borderRadius: radius.pill,
-    paddingHorizontal: 7, paddingVertical: 1, flexShrink: 0,
-  },
-  unreadBadgeText: {color: '#fff', fontSize: 10.5, fontWeight: '700', lineHeight: 16},
   // Channel filter bar (bottom of channels tab)
   channelFilterBar: {
     flexDirection: 'row',
@@ -2331,14 +2374,6 @@ const styles = StyleSheet.create({
   channelFilterChipActive: {backgroundColor: colors.accent, borderColor: colors.accent},
   channelFilterText: {fontSize: 11.5, color: colors.textSecondary, fontWeight: '600'},
   channelFilterTextActive: {color: '#fff'},
-  // Legacy — keep for other callers
-  groupBadge: {backgroundColor: colors.tagBg, borderRadius: radius.pill, paddingHorizontal: 6, paddingVertical: 2},
-  groupBadgeText: {color: colors.accent, fontSize: typeScale.micro, fontWeight: '700'},
-  groupChevron: {color: colors.textMuted, fontSize: typeScale.subheading, fontWeight: '400'},
-  subBtn: {borderRadius: radius.pill, paddingHorizontal: space.md, paddingVertical: 4, borderWidth: 1, borderColor: colors.accent},
-  subBtnActive: {backgroundColor: colors.accent, borderColor: colors.accent},
-  subBtnText: {fontSize: typeScale.micro, color: colors.accent, fontWeight: '600'},
-  subBtnTextActive: {color: colors.onAccent},
   empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.xl},
   emptyText: {color: colors.textSecondary, fontSize: 14, fontWeight: '400'},
 
@@ -2353,23 +2388,6 @@ const styles = StyleSheet.create({
     zIndex: 10,
   },
 
-  // Pinned comment banner (visible to all readers)
-  pinnedBanner: {
-    margin: space.md,
-    padding: space.md,
-    backgroundColor: colors.surfaceAlt,
-    borderRadius: radius.sm,
-    borderLeftWidth: 3,
-    borderLeftColor: colors.accent,
-  },
-  pinnedBannerLabel: {
-    fontSize: typeScale.micro,
-    color: colors.accent,
-    fontWeight: '600',
-    letterSpacing: 0.5,
-    marginBottom: space.xs,
-  },
-  pinnedBannerText: {fontSize: typeScale.body, color: colors.textPrimary, lineHeight: 22, fontWeight: '400'},
   pinnedHistoryToggle: {
     fontSize: typeScale.caption,
     color: colors.link,
@@ -2397,21 +2415,6 @@ const styles = StyleSheet.create({
     fontSize: typeScale.caption,
   },
 
-  // Pinned comment composer (author-only)
-  pinnedComposer: {
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
-    backgroundColor: colors.surfaceAlt,
-  },
-  pinnedLabel: {
-    fontSize: typeScale.micro,
-    color: colors.textMuted,
-    paddingHorizontal: space.md,
-    paddingTop: space.sm,
-    letterSpacing: 0.5,
-    fontWeight: '400',
-  },
-
   // Drafts sheet
   draftsOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'flex-end'},
   draftsSheet: {backgroundColor: colors.surface, borderTopLeftRadius: radius.lg, borderTopRightRadius: radius.lg, padding: space.lg, maxHeight: '70%'},
@@ -2425,19 +2428,6 @@ const styles = StyleSheet.create({
   draftsClose: {marginTop: space.md, alignItems: 'center', paddingVertical: space.sm},
   draftsCloseText: {fontSize: typeScale.body, color: colors.accent, fontWeight: '600'},
 
-  // Link bubbles
-  linkBubbleRow: {flexDirection: 'row', flexWrap: 'wrap', gap: space.xs, marginTop: space.sm},
-  linkBubble: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: colors.surfaceAlt,
-    borderRadius: radius.md,
-    paddingHorizontal: space.md,
-    paddingVertical: 6,
-    borderWidth: 1,
-    borderColor: colors.borderLight,
-  },
-  linkBubbleText: {color: colors.link, fontSize: typeScale.caption, fontWeight: '600'},
   linkDialogOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'center', alignItems: 'center'},
   linkDialog: {
     backgroundColor: colors.surface,
@@ -2447,7 +2437,6 @@ const styles = StyleSheet.create({
     gap: space.md,
   },
   linkDialogLabel: {fontSize: typeScale.caption, color: colors.textMuted, fontWeight: '600', letterSpacing: 0.5},
-  linkDialogUrl: {fontSize: typeScale.label, color: colors.textPrimary, lineHeight: 20, fontFamily: fonts.mono},
   customHint: {fontSize: typeScale.caption, color: colors.textSecondary, marginTop: space.xs, fontWeight: '400'},
   customInput: {
     borderWidth: 1,
@@ -2461,8 +2450,6 @@ const styles = StyleSheet.create({
     fontWeight: '400',
   },
   linkDialogActions: {flexDirection: 'row', justifyContent: 'flex-end', gap: space.sm, marginTop: space.sm, alignItems: 'center'},
-  linkDialogCopy: {paddingHorizontal: space.md, paddingVertical: space.sm},
-  linkDialogCopyText: {color: colors.link, fontSize: typeScale.body, fontWeight: '400'},
   linkDialogCancel: {paddingHorizontal: space.md, paddingVertical: space.sm},
   linkDialogCancelText: {color: colors.textSecondary, fontSize: typeScale.body, fontWeight: '400'},
   linkDialogOpen: {

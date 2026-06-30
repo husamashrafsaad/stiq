@@ -53,5 +53,3 @@ export {
   type FeedView,
   type TagCount,
 } from './sort';
-export {SortTabs, type SortTabsProps} from './components/SortTabs';
-export {TagBar, type TagBarProps} from './components/TagBar';

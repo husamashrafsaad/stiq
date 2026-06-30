@@ -26,6 +26,9 @@ import type {Profile} from '../../profile/profile';
 import type {EnrolledCommunity} from '../../communities/communityStore';
 import type {KeySlot} from '../../keys/keyRing';
 import {validateEndpoint} from '../../media/mediaSettings';
+import {describeConnection, type ConnectionState} from '../../connection';
+import {DEFAULT_TOR_PREFS, type TorConnectionPrefs} from '../../tor/torSettings';
+import {ConnectionSheet, MODE_LABEL} from './ConnectionSheet';
 
 export interface SettingsScreenProps {
   visible: boolean;
@@ -64,6 +67,12 @@ export interface SettingsScreenProps {
   onGetBlossomEndpoint?: () => string;
   /** Persist a new Blossom upload endpoint. */
   onSetBlossomEndpoint?: (url: string) => void;
+  /** Live Tor connection state (drives the CONNECTION status row). */
+  connection?: ConnectionState;
+  /** Read the user's Tor connection preferences (mode + advanced). */
+  onGetConnectionPrefs?: () => TorConnectionPrefs;
+  /** Persist new Tor connection preferences AND reconnect under them. */
+  onApplyConnectionPrefs?: (prefs: TorConnectionPrefs) => void;
   /** Sign out of the active session (without wiping local data). */
   onSignOut?: () => void;
   /** App version string (e.g. "1.4.2"). */
@@ -90,6 +99,9 @@ export function SettingsScreen({
   onAddIdentity,
   onGetBlossomEndpoint,
   onSetBlossomEndpoint,
+  connection,
+  onGetConnectionPrefs,
+  onApplyConnectionPrefs,
   onSignOut,
   version,
 }: SettingsScreenProps): React.JSX.Element {
@@ -103,6 +115,14 @@ export function SettingsScreen({
   // Blossom upload endpoint: input + "saved" confirmation, seeded when the modal opens.
   const [blossomInput, setBlossomInput] = useState('');
   const [blossomSaved, setBlossomSaved] = useState(false);
+
+  // Connection mode sheet (opened from the CONNECTION row); prefs seeded when the modal opens.
+  const [connectionSheetOpen, setConnectionSheetOpen] = useState(false);
+  const [connectionPrefs, setConnectionPrefs] = useState<TorConnectionPrefs>(DEFAULT_TOR_PREFS);
+  useEffect(() => {
+    if (!visible) return;
+    setConnectionPrefs(onGetConnectionPrefs?.() ?? DEFAULT_TOR_PREFS);
+  }, [visible, onGetConnectionPrefs]);
 
   // Load communities whenever the modal opens.
   useEffect(() => {
@@ -203,6 +223,14 @@ export function SettingsScreen({
   };
 
   const c: Palette = colors;
+
+  const connState: ConnectionState = connection ?? 'disconnected';
+  const connDot =
+    connState === 'connected'
+      ? c.success
+      : connState === 'offline' || connState === 'disconnected'
+        ? c.danger
+        : c.warning;
 
   const blossomValidation = validateEndpoint(blossomInput);
   const handleSaveBlossom = (): void => {
@@ -374,6 +402,28 @@ export function SettingsScreen({
             c={c}
           />
 
+          {/* ── Connection / Tor ────────────────────────── */}
+          {onApplyConnectionPrefs !== undefined && (
+            <>
+              <SectionHeader label="CONNECTION" color={c.textMuted} />
+              <Pressable
+                style={[s.row, {backgroundColor: c.surfaceAlt}]}
+                onPress={() => setConnectionSheetOpen(true)}
+                android_ripple={{color: '#ffffff10'}}>
+                <Text style={{color: connDot, fontSize: 11}}>●</Text>
+                <View style={s.rowBody}>
+                  <Text style={[s.rowLabel, {color: c.textPrimary}]}>
+                    {MODE_LABEL[connectionPrefs.mode]}
+                  </Text>
+                  <Text style={[s.rowSub, {color: c.textSecondary}]}>
+                    {describeConnection(connState)}
+                  </Text>
+                </View>
+                <Text style={[s.rowChevron, {color: c.textMuted}]}>›</Text>
+              </Pressable>
+            </>
+          )}
+
           {/* ── Security ────────────────────────────────── */}
           {onSetPinEnabled !== undefined && (
             <>
@@ -445,6 +495,22 @@ export function SettingsScreen({
             : undefined
         }
       />
+
+      {/* Connection mode picker — inline sheet over the Settings modal */}
+      {onApplyConnectionPrefs !== undefined && (
+        <ConnectionSheet
+          visible={connectionSheetOpen}
+          onClose={() => setConnectionSheetOpen(false)}
+          c={c}
+          connection={connState}
+          prefs={connectionPrefs}
+          onApply={prefs => {
+            setConnectionPrefs(prefs);
+            onApplyConnectionPrefs(prefs);
+            setConnectionSheetOpen(false);
+          }}
+        />
+      )}
 
       {/* PIN verification dialog — shown when disabling PIN lock */}
       <Modal visible={pinDialogVisible} transparent animationType="fade" onRequestClose={() => setPinDialogVisible(false)}>

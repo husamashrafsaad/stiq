@@ -6,8 +6,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.ServiceConnection
+import android.net.ConnectivityManager
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
+import android.net.Network
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -61,6 +63,11 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     @Volatile private var lastHttpPort = 0
     private var receiverRegistered = false
     @Volatile private var controlSocketActive = false
+    // Default-network monitor: nudges the JS layer to reconnect promptly when the device switches
+    // networks (Wi-Fi↔cellular, roaming). Best-effort — absent on any failure (e.g. missing
+    // ACCESS_NETWORK_STATE) so it can only ever help recovery, never break a connection.
+    @Volatile private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var lastNetwork: Network? = null
 
     // ── Service connection (just to start TorService; status via control socket) ──────────
 
@@ -254,6 +261,7 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         android.util.Log.i("StiqTor", "startTor() called transport=${config.getString("transport")}")
         startPromise = promise
         emitStarting()
+        registerNetworkMonitor()
 
         // Stop any running pluggable transport before starting a new one — prevents a
         // port-conflict when startTor is called again without a prior stopTor. We must NOT
@@ -351,6 +359,7 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     fun stopTor(promise: Promise) {
         android.util.Log.i("StiqTor", "stopTor() called")
         controlSocketActive = false
+        unregisterNetworkMonitor()
         if (receiverRegistered) {
             try { reactContext.unregisterReceiver(globalStatusReceiver) } catch (_: Exception) {}
             receiverRegistered = false
@@ -368,6 +377,48 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         } catch (_: Exception) {}
         emitStopped()
         promise.resolve(null)
+    }
+
+    // ── Default-network monitor ──────────────────────────────────────────────────────────────
+
+    /**
+     * Watch the device's DEFAULT network and nudge the JS layer when it switches (Wi-Fi↔cellular,
+     * roaming). On a switch the live Tor circuits + relay socket are dead, but a blocking read
+     * won't notice for up to the relay watchdog (~90s); a proactive nudge lets JS bounce the relay
+     * (→ NEWNYM → fresh circuits) within seconds. Best-effort and fully guarded: any failure leaves
+     * the app exactly as before (the watchdog + JS reconnect still recover, just slower). The JS
+     * side ignores the nudge unless Tor is actually connected, so a spurious event is harmless.
+     */
+    private fun registerNetworkMonitor() {
+        if (connectivityCallback != null) return
+        val cm = reactContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val prev = lastNetwork
+                lastNetwork = network
+                // The first callback after registering is the baseline; only a genuine change of
+                // the default network nudges JS.
+                if (prev != null && prev != network) {
+                    emitNetworkChanged()
+                }
+            }
+        }
+        try {
+            cm.registerDefaultNetworkCallback(cb)
+            connectivityCallback = cb
+        } catch (_: Exception) {
+            connectivityCallback = null
+        }
+    }
+
+    private fun unregisterNetworkMonitor() {
+        val cb = connectivityCallback ?: return
+        connectivityCallback = null
+        lastNetwork = null
+        val cm = reactContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return
+        try { cm.unregisterNetworkCallback(cb) } catch (_: Exception) {}
     }
 
     /**
@@ -477,6 +528,12 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
             // torrc-defaults or a previous run can't force bridge mode.
             appendLine("UseBridges 0")
         }
+        // Allow IPv6 entry connections IN ADDITION to IPv4 (ClientUseIPv4 stays default-on, and
+        // ClientPreferIPv6ORPort stays 'auto' so Tor picks whichever works). Many mobile carriers
+        // are IPv6-only (NAT64/464XLAT); without this, ClientUseIPv6 defaults to 0 and plain Tor
+        // to IPv4-only guard relays cannot reach the network on those carriers. Additive and safe
+        // on dual-stack networks; a user who pastes an IPv6 bridge line also benefits.
+        appendLine("ClientUseIPv6 1")
         // Disable conflux (multi-path circuit stitching) — causes circuit failures on
         // some Tor versions when connecting to onion services over bridge transports.
         appendLine("ConfluxEnabled 0")
@@ -503,6 +560,15 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         reactContext
             .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
             .emit("StiqTorStatus", body)
+    }
+
+    /** A dedicated channel (separate from Tor status) for default-network-change nudges. */
+    private fun emitNetworkChanged() {
+        try {
+            reactContext
+                .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                .emit("StiqTorNetworkChange", null)
+        } catch (_: Exception) {}
     }
 
     private fun emitStarting() =
