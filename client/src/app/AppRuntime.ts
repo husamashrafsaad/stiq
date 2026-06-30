@@ -189,8 +189,14 @@ export interface AppRuntimeDeps {
   moderators?: readonly string[];
   /** Organizer npub (community-code v2): moderation/limits trust root for the dynamic roster. */
   organizerNpub?: string;
-  /** Relay publish (Tor-routed on device). Absent → compose-only. */
-  publish?: (event: Event) => Promise<{accepted: boolean; message: string}>;
+  /**
+   * Relay publish (Tor-routed on device). Absent → compose-only.
+   *
+   * `offline: true` means the relay socket isn't up yet (Tor still building the onion circuit, or
+   * the connection dropped) — the event was NOT sent and NOT rejected. The runtime keeps such an
+   * event queued (it auto-resends on reconnect) instead of marking it failed.
+   */
+  publish?: (event: Event) => Promise<{accepted: boolean; message: string; offline?: boolean}>;
   /** Fetch specific events by id from the relay (e.g. quoted posts not in cache). */
   fetchEvents?: (ids: string[]) => void;
   /**
@@ -596,9 +602,17 @@ export class AppRuntime {
         if (!ECHOES_BACK.has(event.kind)) {
           await this.confirmDelivery(event.id);
         }
+      } else if (result?.offline) {
+        // The relay isn't connected yet (Tor still establishing the onion circuit, or the socket
+        // dropped). The write wasn't sent OR rejected — it's just waiting for a relay. Keep it
+        // queued ("sending") so it shows a quiet progress bar, not a red "failed" badge, and let
+        // onRelayConnected() re-deliver it automatically once the relay (re)connects. Marking it
+        // failed here is exactly what made a post composed during "Connecting…" look broken.
+        await this.outbox.markSending(event.id);
       } else {
-        // A failed publish surfaces per-item via the outbox status (the "failed / Retry / Cancel"
-        // indicator on the post itself) — there is no global error banner.
+        // The relay was reachable and rejected the event (e.g. a policy block), or the publish
+        // timed out: a genuine failure surfaced per-item as "failed / Retry / Cancel" on the post
+        // itself — there is no global error banner.
         await this.outbox.markFailed(event.id);
       }
     } catch {

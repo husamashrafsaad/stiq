@@ -235,6 +235,14 @@ function App(): React.JSX.Element {
     // blocked here and fall back to bridges.
     const DIRECT_BOOTSTRAP_TIMEOUT_MS = 60_000;
 
+    // Shorter deadline for RE-PROBING direct on a cold start when we already have a working cached
+    // bridge to fall straight back to. This is what makes bridge escalation recoverable: a network
+    // that has recovered (or simply changed) drops back to fast direct Tor instead of staying
+    // pinned to a slow cached bridge forever. Direct on an open network reaches a live circuit well
+    // within this; if it doesn't, we conclude direct is still blocked here and use the cached
+    // bridge — so a still-censored network pays only this brief check, not the full 60s ceiling.
+    const DIRECT_REPROBE_TIMEOUT_MS = 20_000;
+
     // Per-transport cold bootstrap deadline. WebTunnel/obfs4 load the consensus over a bridge in
     // ~60-90s; Snowflake's WebRTC rendezvous is slower to provision, so it gets a longer ceiling
     // before we give up on a tier and escalate.
@@ -288,14 +296,16 @@ function App(): React.JSX.Element {
     // relays. By far the most reliable/fastest path on an open (uncensored) network, where
     // flaky bridges are the main cause of failed connects. Returns true on success and caches
     // 'direct' as the preferred mode for the next launch.
-    const directConnect = async (): Promise<boolean> => {
+    const directConnect = async (
+      bootstrapTimeoutMs: number = DIRECT_BOOTSTRAP_TIMEOUT_MS,
+    ): Promise<boolean> => {
       if (!desiredConnected) {
         return false;
       }
       const state = await manager.connect({
         transport: 'direct',
         bridgeLines: [],
-        bootstrapTimeoutMs: DIRECT_BOOTSTRAP_TIMEOUT_MS,
+        bootstrapTimeoutMs,
       });
       if (state === 'connected') {
         activeTier = -1;
@@ -413,50 +423,57 @@ function App(): React.JSX.Element {
     // Each step that fails drops to the next; on success the working mode + tier are recorded.
     const connectBest = async (): Promise<void> => {
       let cached = secureStorage ? await loadCachedBridges(secureStorage) : null;
-      // Once we've escalated to bridges, ignore a cached 'direct' and never try direct below —
-      // go straight to the bridge ladder.
+      // Once we've escalated to bridges THIS session, ignore a cached 'direct' (direct has just
+      // proven unusable here) and stay on the ladder.
       if (bridgeStartTier >= 0 && cached?.transport === 'direct') {
         cached = null;
       }
       if (!desiredConnected) {
         return;
       }
-      let triedDirect = false;
-      if (cached) {
-        const isDirect = cached.transport === 'direct';
-        const state = await manager.connect({
-          transport: cached.transport,
-          bridgeLines: cached.bridgeLines,
-          bootstrapTimeoutMs: isDirect ? DIRECT_BOOTSTRAP_TIMEOUT_MS : WARM_BOOTSTRAP_TIMEOUT_MS,
-        });
-        if (state === 'connected') {
-          activeTier = tierOf(cached.transport);
-          if (!isDirect) {
-            void primeFreshBridges(); // warm the in-memory set for the next cold fallback
-          }
+      // A cached BRIDGE set to fall back on (the last bridge transport that bootstrapped here).
+      const cachedBridge = cached && cached.transport !== 'direct' ? cached : null;
+
+      // DIRECT Tor is the preferred transport (fastest + most reliable on an open network), so try
+      // it FIRST on every cold start unless we've already escalated this session. This keeps bridge
+      // escalation RECOVERABLE: a network that has recovered (or simply changed since the bridge was
+      // cached) de-escalates back to direct instead of staying pinned to a slow cached bridge
+      // forever. When a cached bridge exists we probe direct with a short deadline, so a network
+      // that is still censored barely pays for the check before falling back to its known-good set.
+      // (directConnect caches 'direct' + sets activeTier=-1 on success.)
+      if (bridgeStartTier < 0) {
+        const directTimeout = cachedBridge ? DIRECT_REPROBE_TIMEOUT_MS : DIRECT_BOOTSTRAP_TIMEOUT_MS;
+        if (await directConnect(directTimeout)) {
           return;
         }
-        triedDirect = isDirect;
         if (!desiredConnected) {
           return; // superseded by a deliberate disconnect (e.g. backgrounded)
-        }
-        // Cached mode is stale — drop it and run the full cascade.
-        if (secureStorage) {
-          await clearCachedBridges(secureStorage);
         }
         await manager.disconnect();
         if (!desiredConnected) {
           return;
         }
       }
-      // Prefer direct Tor unless we just tried the cached direct mode, or direct has proven
-      // unusable for the onion on this network (then jump straight to the bridge ladder).
-      if (!triedDirect && bridgeStartTier < 0) {
-        if (await directConnect()) {
+
+      // Direct is blocked or we've escalated: fast warm reconnect on the last-working bridge set
+      // (avoids a cold re-fetch of possibly-dead bridges), else walk the cold ladder.
+      if (cachedBridge) {
+        const state = await manager.connect({
+          transport: cachedBridge.transport,
+          bridgeLines: cachedBridge.bridgeLines,
+          bootstrapTimeoutMs: WARM_BOOTSTRAP_TIMEOUT_MS,
+        });
+        if (state === 'connected') {
+          activeTier = tierOf(cachedBridge.transport);
+          void primeFreshBridges(); // warm the in-memory set for the next cold fallback
           return;
         }
         if (!desiredConnected) {
           return;
+        }
+        // Cached bridge set is stale — drop it and run the full cold ladder.
+        if (secureStorage) {
+          await clearCachedBridges(secureStorage);
         }
         await manager.disconnect();
         if (!desiredConnected) {
@@ -727,11 +744,14 @@ function App(): React.JSX.Element {
         secureStorage,
         store,
         organizerNpub: ORGANIZER_NPUB || undefined,
-        // Lazy publish: delegates to the relay once it's connected.
+        // Lazy publish: delegates to the relay once it's connected. When the relay socket isn't up
+        // yet (Tor still building the onion circuit, or a dropped connection), report `offline` so
+        // the runtime keeps the post queued and auto-resends it on reconnect — rather than flashing
+        // a misleading "failed" on a post the user made while still connecting.
         publish: event =>
           relay
             ? relay.publish(event)
-            : Promise.resolve({accepted: false, message: 'relay not connected'}),
+            : Promise.resolve({accepted: false, message: 'relay not connected', offline: true}),
         // Lazily fetch quoted posts (NIP-18/27 embeds) not yet in the cache.
         fetchEvents: ids => relay?.fetchById(ids),
         // Lazily fetch uncached naddr embeds (NIP-23 articles) by {kind,author,#d} filter.

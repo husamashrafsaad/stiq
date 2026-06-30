@@ -43,15 +43,17 @@ export class Outbox {
     if (!this.storage) {
       return;
     }
-    const json = await this.storage.getItem(OUTBOX_KEY);
-    if (!json) {
-      return;
-    }
     try {
+      const json = await this.storage.getItem(OUTBOX_KEY);
+      if (!json) {
+        return;
+      }
       const arr = JSON.parse(json) as OutboxEntry[];
       this.entries = new Map(arr.map(entry => [entry.event.id, entry]));
     } catch {
-      // Corrupt queue — start clean rather than crash.
+      // A missing, corrupt, or unreadable queue must never break startup — start clean. The
+      // encrypted blob can fail to decrypt (e.g. a partial write), and getItem rejects then;
+      // swallowing it here also keeps the rest of init() (display names, gradients, …) running.
     }
   }
 
@@ -74,6 +76,15 @@ export class Outbox {
       entry.status = status;
       await this.persist();
     }
+  }
+
+  /**
+   * Re-queue an entry as still in flight. Used when a publish attempt finds the relay offline
+   * (Tor not connected yet / connection dropped): the write isn't a failure, it's waiting for a
+   * relay, so it keeps the quiet "sending" indicator and is retried on the next reconnect.
+   */
+  async markSending(id: string): Promise<void> {
+    await this.setStatus(id, 'sending');
   }
 
   /** Relay returned OK (4/5) — keep the entry until the event is echoed back to us. */
