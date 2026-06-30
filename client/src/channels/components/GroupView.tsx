@@ -6,7 +6,7 @@
  * Chat is rich (timestamps + Markdown via RichText) and supports threaded replies (kind 12).
  * All authority is relay-enforced; this UI is a thin reflection of relay-enforced state.
  */
-import React, {useMemo, useRef, useState} from 'react';
+import React, {useCallback, useMemo, useRef, useState} from 'react';
 import {
   FlatList,
   Modal,
@@ -26,7 +26,7 @@ import {RichText} from '../../feed/components/RichText';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {EditChannelModal} from './EditChannelModal';
-import {nip19} from 'nostr-tools';
+import {safeNpubEncode} from '../../util/npub';
 
 export interface GroupViewProps {
   groupId: string;
@@ -77,15 +77,6 @@ function timeLabel(unixSec: number): string {
   const sameDay = new Date(now).toDateString() === d.toDateString();
   const hhmm = d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
   return sameDay ? hhmm : `${d.toLocaleDateString([], {month: 'short', day: 'numeric'})} ${hhmm}`;
-}
-
-/** A user's npub (gradient seed) from their hex pubkey; falls back to the hex on failure. */
-function npubFor(pubkey: string): string {
-  try {
-    return nip19.npubEncode(pubkey);
-  } catch {
-    return pubkey;
-  }
 }
 
 // ── Add-member modal ────────────────────────────────────────────────────────────────────────
@@ -141,7 +132,7 @@ function AddMemberModal({
 }
 
 // ── A single chat message + its threaded replies ──────────────────────────────────────────────
-function MessageItem({
+const MessageItem = React.memo(function MessageItem({
   item,
   replies,
   adminSet,
@@ -189,7 +180,7 @@ function MessageItem({
   return (
     <View style={s.msg}>
       <View style={s.msgHeader}>
-        <GradientAvatar seed={npubFor(item.pubkey)} size={18} style={s.avatarSm} />
+        <GradientAvatar seed={safeNpubEncode(item.pubkey)} size={18} style={s.avatarSm} />
         <Text style={s.msgAuthor}>{author(item.pubkey)}</Text>
         {adminSet.has(item.pubkey) && <Text style={s.adminBadgeSm}>ADMIN</Text>}
         <Text style={s.msgTime}>{timeLabel(item.created_at)}</Text>
@@ -228,7 +219,7 @@ function MessageItem({
       {replies.map(r => (
         <View key={r.id} style={s.reply}>
           <View style={s.msgHeader}>
-            <GradientAvatar seed={npubFor(r.pubkey)} size={14} style={s.avatarXs} />
+            <GradientAvatar seed={safeNpubEncode(r.pubkey)} size={14} style={s.avatarXs} />
             <Text style={s.replyAuthor}>{author(r.pubkey)}</Text>
             <Text style={s.msgTime}>{timeLabel(r.created_at)}</Text>
           </View>
@@ -260,7 +251,14 @@ function MessageItem({
       )}
     </View>
   );
-}
+}, (prev, next) =>
+  prev.item.id === next.item.id &&
+  prev.replies.length === next.replies.length &&
+  prev.canReply === next.canReply &&
+  prev.broadcast === next.broadcast &&
+  prev.isAdmin === next.isAdmin &&
+  prev.interactions === next.interactions,
+);
 
 // ── main component ────────────────────────────────────────────────────────────────────────────
 export function GroupView(props: GroupViewProps): React.JSX.Element {
@@ -284,6 +282,30 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     onPostChat(text);
     setDraft('');
   };
+
+  const renderItem = useCallback(({item}: {item: Event}) => (
+    <MessageItem
+      item={item}
+      replies={repliesByParent?.get(item.id) ?? []}
+      adminSet={adminSet}
+      currentUserPubkey={currentUserPubkey}
+      canReply={isMember}
+      onReply={onReply}
+      broadcast={broadcast}
+      isAdmin={isAdmin}
+      interactions={broadcast ? getMessageInteractions?.(item.id) : undefined}
+      onSetInteractions={
+        broadcast && onSetMessageInteractions
+          ? perm => onSetMessageInteractions(item.id, perm)
+          : undefined
+      }
+      onReact={
+        broadcast && onReactToMessage
+          ? () => onReactToMessage(item.id, item.pubkey)
+          : undefined
+      }
+    />
+  ), [repliesByParent, adminSet, currentUserPubkey, isMember, onReply, broadcast, isAdmin, getMessageInteractions, onSetMessageInteractions, onReactToMessage]);
 
   return (
     <View style={s.root}>
@@ -327,7 +349,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
           <Text style={s.pendingTitle}>Join requests ({pending.length})</Text>
           {pending.map(pk => (
             <View key={pk} style={s.memberRow}>
-              <GradientAvatar seed={npubFor(pk)} size={24} style={s.avatar} />
+              <GradientAvatar seed={safeNpubEncode(pk)} size={24} style={s.avatar} />
               <Text style={s.memberId} numberOfLines={1}>{short(pk)}</Text>
               <View style={s.memberActions}>
                 <Pressable style={s.approveBtn} onPress={() => onApprove?.(pk)} accessibilityLabel={`approve-${pk}`}>
@@ -351,7 +373,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
               const isMe = pk === currentUserPubkey;
               return (
                 <View key={pk} style={s.memberRow}>
-                  <GradientAvatar seed={npubFor(pk)} size={24} style={s.avatar} />
+                  <GradientAvatar seed={safeNpubEncode(pk)} size={24} style={s.avatar} />
                   <Text style={s.memberId} numberOfLines={1}>{isMe ? 'You' : short(pk)}</Text>
                   {isThisAdmin && <Text style={s.adminBadge}>ADMIN</Text>}
                   {isAdmin && !isMe && (
@@ -397,29 +419,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         keyExtractor={m => m.id}
         onContentSizeChange={() => listRef.current?.scrollToEnd({animated: false})}
         ListEmptyComponent={<Text style={s.empty}>No messages yet.</Text>}
-        renderItem={({item}) => (
-          <MessageItem
-            item={item}
-            replies={repliesByParent?.get(item.id) ?? []}
-            adminSet={adminSet}
-            currentUserPubkey={currentUserPubkey}
-            canReply={isMember}
-            onReply={onReply}
-            broadcast={broadcast}
-            isAdmin={isAdmin}
-            interactions={broadcast ? getMessageInteractions?.(item.id) : undefined}
-            onSetInteractions={
-              broadcast && onSetMessageInteractions
-                ? perm => onSetMessageInteractions(item.id, perm)
-                : undefined
-            }
-            onReact={
-              broadcast && onReactToMessage
-                ? () => onReactToMessage(item.id, item.pubkey)
-                : undefined
-            }
-          />
-        )}
+        renderItem={renderItem}
       />
 
       {/* Composer — only members may post (relay enforces this too). In a broadcast channel,
@@ -461,7 +461,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
           initial={{name, about, closed, isPrivate, gradient, seed: groupId}}
           isOwner={isOwner}
           onClose={() => setEditOpen(false)}
-          onSave={meta => onEditGroup(meta)}
+          onSave={vals => onEditGroup({name: vals.name, about: vals.about, closed: vals.closed, private: vals.private, gradient: vals.gradient})}
           onDelete={onDelete}
         />
       )}

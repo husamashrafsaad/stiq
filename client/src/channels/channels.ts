@@ -17,6 +17,7 @@ import type {UnsignedEvent} from '../keys/keystore';
 import type {Signer} from '../feed/compose';
 import type {GradientSpec} from '../media/gradient';
 import {encodeGradient, decodeGradient} from '../media/gradient';
+import {tagValue} from './tagHelpers';
 
 export interface ChannelMetadata {
   name: string;
@@ -38,11 +39,6 @@ export interface Channel {
 /** NIP-01 addressable coordinate for a 30311 event. */
 export function channelCoord(pubkey: string, d: string): string {
   return `${Kind.LiveActivity}:${pubkey}:${d}`;
-}
-
-function tagValue(event: Event, name: string): string | undefined {
-  const t = event.tags.find(tag => tag[0] === name && tag[1]);
-  return t?.[1];
 }
 
 /** Generate a short random `d` identifier for a new channel. */
@@ -146,14 +142,17 @@ export function messageChannelId(event: Event): string | null {
 
 /** A channel definition from the cache by coordinate — latest 30311 wins (addressable). */
 export function getChannel(store: EventStore, channelCoordinate: string): Channel | null {
-  const latest = store
-    .query({kinds: [Kind.LiveActivity]})
-    .filter(ev => {
-      const ch = parseChannel(ev);
-      return ch !== null && ch.id === channelCoordinate;
-    })
-    .sort((a, b) => b.created_at - a.created_at)[0];
-  return latest ? parseChannel(latest) : null;
+  let winner: Channel | null = null;
+  let winnerTs = -1;
+  for (const ev of store.query({kinds: [Kind.LiveActivity]})) {
+    if (ev.created_at <= winnerTs) continue;
+    const ch = parseChannel(ev);
+    if (ch !== null && ch.id === channelCoordinate) {
+      winner = ch;
+      winnerTs = ev.created_at;
+    }
+  }
+  return winner;
 }
 
 /** A channel's chat messages from the cache, oldest first. */

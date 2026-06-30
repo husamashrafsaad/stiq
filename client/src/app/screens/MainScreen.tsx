@@ -13,7 +13,6 @@ const TAGS_STORAGE_KEY = 'stiq_selected_tags';
 const SORT_STORAGE_KEY = 'stiq_sort_mode';
 import {
   Alert,
-  Animated,
   FlatList,
   Modal,
   Pressable,
@@ -24,26 +23,13 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import {nip19} from 'nostr-tools';
 import {useScrollChrome} from '../../ui/useScrollChrome';
 import {JumpButton} from '../../ui/JumpButton';
-
-function npubFor(pubkey: string): string {
-  try {
-    return nip19.npubEncode(pubkey);
-  } catch {
-    return pubkey;
-  }
-}
-
-/** Total comments in a thread, including nested replies. */
-function countComments(nodes: CommentNode[]): number {
-  return nodes.reduce((sum, n) => sum + 1 + countComments(n.children), 0);
-}
+import {safeNpubEncode} from '../../util/npub';
+import {relTimeShort} from '../../ui/relTime';
 import {colors, space, radius, type as typeScale, fontSerif} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
 import {Icon} from '../../ui/icons';
-import {SafeWebView} from '../../ui/SafeWebView';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {describeConnection, isOnline, type ConnectionState} from '../../connection';
@@ -56,7 +42,7 @@ import {VoiceComposer} from '../../feed/components/VoiceComposer';
 import {searchFeed, TIME_RANGE_LABELS, TIME_RANGE_PRESETS, type TimeRange} from '../../feed/search';
 import {ThreadView} from '../../feed/components/ThreadView';
 import {CommentComposer} from '../../feed/components/CommentComposer';
-import type {CommentNode} from '../../feed/thread';
+import {countComments, type CommentNode} from '../../feed/thread';
 import type {VoteDirection} from '../../feed/voting';
 import type {Conversation} from '../../dm/conversations';
 import {InboxList} from '../../dm/components/InboxList';
@@ -477,6 +463,7 @@ export function MainScreen({
   // toggle labels, and the locked-thread composer gate.
   const lockedSet = useMemo(() => new Set(lockedPostIds), [lockedPostIds]);
   const pinnedSet = useMemo(() => new Set(pinnedPostIds), [pinnedPostIds]);
+  const bookmarkedSet = useMemo(() => new Set(bookmarkedPostIds), [bookmarkedPostIds]);
   const searched = useMemo(
     () => (!onFeedTab ? [] : searchActive ? searchFeed(feed.items, searchQuery, searchTimeRange) : feed.items),
     [onFeedTab, feed.items, searchActive, searchQuery, searchTimeRange],
@@ -534,8 +521,9 @@ export function MainScreen({
         }
       };
       requestAnimationFrame(centre);
-      setTimeout(centre, 150);
-      setTimeout(centre, 400);
+      const t1 = setTimeout(centre, 150);
+      const t2 = setTimeout(centre, 400);
+      return () => { clearTimeout(t1); clearTimeout(t2); };
     }
   }, [openPost]);
   // Existing conversation, or a synthetic empty one when starting a brand-new DM from a profile.
@@ -543,7 +531,7 @@ export function MainScreen({
     openPeer != null
       ? inbox.find(c => c.peer === openPeer) ?? {
           peer: openPeer,
-          peerNpub: npubFor(openPeer),
+          peerNpub: safeNpubEncode(openPeer),
           messages: [],
           lastAt: 0,
           preview: '',
@@ -619,7 +607,6 @@ export function MainScreen({
     if (tab !== 'log') return null;
     return (
       <GuideAndLog
-        log={feed.log}
         isModerator={isModerator}
         guideText={guide?.content}
         guideTitle={guide?.title}
@@ -630,7 +617,7 @@ export function MainScreen({
         onRestore={onModerationRestore}
       />
     );
-  }, [tab, feed.log, feed.items, isModerator, guide, modLog]);
+  }, [tab, isModerator, guide, modLog]);
   /* eslint-enable react-hooks/exhaustive-deps */
 
   // Feed chrome (compose bar + sort/tag filters) lives INSIDE the feed list as its header,
@@ -712,7 +699,8 @@ export function MainScreen({
   ) : null;
 
   // Profile overlay — memoised so relay snapshots don't re-render it (same pattern as messagesContent).
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+  // Callbacks (onSetDisplayName/onSetGradient) are deliberately excluded from the deps: they
+  // delegate to the current runtime and change identity every App render, which would defeat the memo.
   const profileContent = useMemo(() => {
     if (!openProfile) return null;
     return (
@@ -742,7 +730,19 @@ export function MainScreen({
         />
       </View>
     );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openProfile, currentUserPubkey]);
+
+  // Memoised wrappers for ChannelList props — stable identity per render, and undefined when the
+  // underlying prop is absent (so ChannelList's own "is this provided?" checks stay correct).
+  const channelListGetDisplayName = useMemo(
+    () => (onGetDisplayName ? (p: string) => onGetDisplayName(p) ?? null : undefined),
+    [onGetDisplayName],
+  );
+  const channelListGetGroupState = useMemo(
+    () => (onGetGroupState ? (id: string) => onGetGroupState(id) ?? undefined : undefined),
+    [onGetGroupState],
+  );
 
   return (
     <SafeAreaView style={styles.root} onTouchStart={handleTouchStart}>
@@ -1136,7 +1136,7 @@ export function MainScreen({
               ]);
             }}
             onSaveComment={ev => onToggleBookmark?.(ev.id)}
-            getCommentSaved={id => bookmarkedPostIds.includes(id)}
+            getCommentSaved={id => bookmarkedSet.has(id)}
             onMuteAuthor={() => { /* parity with the post menu; personal mute not yet wired */ }}
             onReportComment={ev => onReportPost?.(ev.id, ev.pubkey)}
             listHeader={(() => {
@@ -1144,7 +1144,7 @@ export function MainScreen({
               const detailName = onGetProfile?.(openPost.authorPubkey)?.name?.trim();
               const detailGrad = onGetProfile?.(openPost.authorPubkey)?.gradient;
               const detailNpub = `${openPost.author.slice(0, 12)}…${openPost.author.slice(-4)}`;
-              const detailWhen = relativeTime(openPost.createdAt);
+              const detailWhen = relTimeShort(openPost.createdAt);
               const lblMeta = openPost.label ? LABEL_META[openPost.label] : null;
               const isAuthor = currentUserPubkey === openPost.authorPubkey;
               const noteText = pinnedHistory?.latest?.content?.trim();
@@ -1370,9 +1370,9 @@ export function MainScreen({
                   {onToggleBookmark && (
                     <Pressable style={styles.aSheetItem} onPress={() => { setDetailMenuOpen(false); onToggleBookmark(openPost.id); }}>
                       <View style={styles.aSheetIcon}>
-                        <Icon name={bookmarkedPostIds.includes(openPost.id) ? '✅' : '🔖'} size={16}/>
+                        <Icon name={bookmarkedSet.has(openPost.id) ? '✅' : '🔖'} size={16}/>
                       </View>
-                      <Text style={styles.aSheetText}>{bookmarkedPostIds.includes(openPost.id) ? 'Saved · tap to remove' : 'Save'}</Text>
+                      <Text style={styles.aSheetText}>{bookmarkedSet.has(openPost.id) ? 'Saved · tap to remove' : 'Save'}</Text>
                     </Pressable>
                   )}
                   <Pressable style={styles.aSheetItem} onPress={() => { setDetailMenuOpen(false); /* TODO wire mute */ }}>
@@ -1425,11 +1425,11 @@ export function MainScreen({
             filter={channelFilter}
             currentUserPubkey={currentUserPubkey}
             subscribedIds={subscribedChannelIds}
-            onGetGroupState={onGetGroupState ? id => onGetGroupState(id) ?? undefined : undefined}
+            onGetGroupState={onGetGroupState ? channelListGetGroupState : undefined}
             onOpenChannel={id => { setChannelDetailOpen(false); setOpenChannelId(id); }}
             onOpenGroup={id => setOpenGroupId(id)}
             onOpenDm={peer => setOpenPeer(peer)}
-            onGetDisplayName={onGetDisplayName ? p => onGetDisplayName(p) ?? null : undefined}
+            onGetDisplayName={onGetDisplayName ? channelListGetDisplayName : undefined}
             onGetProfile={onGetProfile}
           />
 
@@ -1637,14 +1637,6 @@ type ChListItem =
   | {_kind: 'channel'; id: string;   name: string; about?: string;  isOwner: boolean; gradient?: GradientSpec | null}
   | {_kind: 'group';   id: string;   name: string; members: number; isAdmin: boolean; isPrivate: boolean; gradient?: GradientSpec | null};
 
-function relativeTime(ts: number): string {
-  const diff = Math.floor((Date.now() / 1000) - ts);
-  if (diff < 60)       return 'now';
-  if (diff < 3600)     return `${Math.floor(diff / 60)}m`;
-  if (diff < 86400)    return `${Math.floor(diff / 3600)}h`;
-  return `${Math.floor(diff / 86400)}d`;
-}
-
 function ChannelList({
   channels,
   groups,
@@ -1672,121 +1664,161 @@ function ChannelList({
   onGetDisplayName?: (pubkey: string) => string | null;
   onGetProfile?: (pubkey: string) => {gradient?: GradientSpec | null} | null;
 }): React.JSX.Element {
-  const subs = new Set(subscribedIds ?? []);
+  // Build unified flat list based on active filter — memoised on real inputs.
+  const items: ChListItem[] = useMemo(() => {
+    const subs = new Set(subscribedIds ?? []);
+    const result: ChListItem[] = [];
 
-  // Build unified flat list based on active filter
-  const items: ChListItem[] = [];
+    // ── DMs ──────────────────────────────────────────────────────────────────
+    const showDms = filter === 'all' || filter === 'dms';
+    const dmItems: ChListItem[] = inbox.map(conv => ({
+      _kind: 'dm' as const,
+      peer: conv.peer,
+      name: onGetDisplayName?.(conv.peer) ?? conv.peerNpub.slice(0, 16) + '…',
+      preview: conv.preview,
+      lastAt: conv.lastAt,
+      gradient: onGetProfile?.(conv.peer)?.gradient ?? null,
+    }));
 
-  // ── DMs ────────────────────────────────────────────────────────────────────
-  const showDms = filter === 'all' || filter === 'dms';
-  const dmItems: ChListItem[] = inbox.map(conv => ({
-    _kind: 'dm' as const,
-    peer: conv.peer,
-    name: onGetDisplayName?.(conv.peer) ?? conv.peerNpub.slice(0, 16) + '…',
-    preview: conv.preview,
-    lastAt: conv.lastAt,
-    gradient: onGetProfile?.(conv.peer)?.gradient ?? null,
-  }));
+    // ── Public NIP-53 channels ───────────────────────────────────────────────
+    const showPublic = filter === 'all' || filter === 'public';
+    const ownedChannels = channels.filter(c => c.owner === currentUserPubkey);
+    const otherChannels = channels.filter(c => c.owner !== currentUserPubkey && subs.has(c.id));
 
-  // ── Public NIP-53 channels ─────────────────────────────────────────────────
-  const showPublic = filter === 'all' || filter === 'public';
-  const ownedChannels = channels.filter(c => c.owner === currentUserPubkey);
-  const otherChannels = channels.filter(c => c.owner !== currentUserPubkey && subs.has(c.id));
-  const channelItems = (filter === 'all' ? [...ownedChannels, ...otherChannels] : channels).map(c => ({
-    _kind: 'channel' as const,
-    id: c.id,
-    name: c.name,
-    about: c.about,
-    isOwner: c.owner === currentUserPubkey,
-    gradient: c.gradient,
-  }));
+    // ── NIP-29 groups (regular + private) ───────────────────────────────────
+    const showGroups  = filter === 'all' || filter === 'group';
+    const showPrivate = filter === 'all' || filter === 'private';
 
-  // ── NIP-29 groups (regular + private) ─────────────────────────────────────
-  const showGroups   = filter === 'all' || filter === 'group';
-  const showPrivate  = filter === 'all' || filter === 'private';
-  const groupItems: ChListItem[] = groups
-    .filter(g => {
-      const state = onGetGroupState?.(g.id);
-      const isPrivate = state?.private ?? false;
-      if (filter === 'group')   return !isPrivate;
-      if (filter === 'private') return isPrivate;
-      return true; // 'all'
-    })
-    .map(g => {
-      const state = onGetGroupState?.(g.id);
-      return {
-        _kind: 'group' as const,
-        id: g.id,
-        name: g.name,
-        members: g.memberCount,
-        isAdmin: g.isAdmin,
-        isPrivate: state?.private ?? false,
-        gradient: state?.gradient ?? null,
-      };
-    });
+    // ── Owned / admin ("Channels you run") ──────────────────────────────────
+    const runItems: ChListItem[] = [
+      ...ownedChannels.filter(() => showPublic).map(c => ({
+        _kind: 'channel' as const,
+        id: c.id,
+        name: c.name,
+        about: c.about,
+        isOwner: true,
+        gradient: c.gradient,
+      })),
+      ...groups.filter(g => g.isAdmin && (showGroups || showPrivate)).map(g => {
+        const state = onGetGroupState?.(g.id);
+        return {
+          _kind: 'group' as const,
+          id: g.id,
+          name: g.name,
+          members: g.memberCount,
+          isAdmin: true,
+          isPrivate: state?.private ?? false,
+          gradient: state?.gradient ?? null,
+        };
+      }),
+    ];
 
-  // ── Owned / admin ("Channels you run") ─────────────────────────────────────
-  const runItems: ChListItem[] = [
-    ...ownedChannels.filter(() => showPublic).map(c => ({
+    // Recent = everything else (non-owned channels + non-admin groups + DMs)
+    const nonOwnedChannelItems: ChListItem[] = otherChannels.filter(() => showPublic).map(c => ({
       _kind: 'channel' as const,
       id: c.id,
       name: c.name,
       about: c.about,
-      isOwner: true,
+      isOwner: false,
       gradient: c.gradient,
-    })),
-    ...groups.filter(g => g.isAdmin && (showGroups || showPrivate)).map(g => {
-      const state = onGetGroupState?.(g.id);
-      return {
-        _kind: 'group' as const,
-        id: g.id,
-        name: g.name,
-        members: g.memberCount,
-        isAdmin: true,
-        isPrivate: state?.private ?? false,
-        gradient: state?.gradient ?? null,
-      };
-    }),
-  ];
+    }));
+    const nonAdminGroupItems: ChListItem[] = groups
+      .filter(g => !g.isAdmin && (showGroups || showPrivate))
+      .map(g => {
+        const state = onGetGroupState?.(g.id);
+        return {
+          _kind: 'group' as const,
+          id: g.id,
+          name: g.name,
+          members: g.memberCount,
+          isAdmin: false,
+          isPrivate: state?.private ?? false,
+          gradient: state?.gradient ?? null,
+        };
+      });
 
-  // Recent = everything else (non-owned channels + non-admin groups + DMs)
-  const nonOwnedChannelItems: ChListItem[] = otherChannels.filter(() => showPublic).map(c => ({
-    _kind: 'channel' as const,
-    id: c.id,
-    name: c.name,
-    about: c.about,
-    isOwner: false,
-    gradient: c.gradient,
-  }));
-  const nonAdminGroupItems: ChListItem[] = groups
-    .filter(g => !g.isAdmin && (showGroups || showPrivate))
-    .map(g => {
-      const state = onGetGroupState?.(g.id);
-      return {
-        _kind: 'group' as const,
-        id: g.id,
-        name: g.name,
-        members: g.memberCount,
-        isAdmin: false,
-        isPrivate: state?.private ?? false,
-        gradient: state?.gradient ?? null,
-      };
-    });
+    const recentItems: ChListItem[] = [
+      ...(showDms ? dmItems : []),
+      ...nonOwnedChannelItems,
+      ...nonAdminGroupItems,
+    ];
 
-  const recentItems: ChListItem[] = [
-    ...(showDms ? dmItems : []),
-    ...nonOwnedChannelItems,
-    ...nonAdminGroupItems,
-  ];
+    if (runItems.length > 0) {
+      result.push({_kind: 'header', label: 'CHANNELS YOU RUN'});
+      result.push(...runItems);
+    }
+    if (recentItems.length > 0) {
+      result.push({_kind: 'header', label: 'RECENT'});
+      result.push(...recentItems);
+    }
+    return result;
+  }, [channels, groups, inbox, filter, currentUserPubkey, subscribedIds, onGetGroupState, onGetDisplayName, onGetProfile]);
 
-  if (runItems.length > 0) {
-    items.push({_kind: 'header', label: 'CHANNELS YOU RUN'});
-    items.push(...runItems);
-  }
-  if (recentItems.length > 0) {
-    items.push({_kind: 'header', label: 'RECENT'});
-    items.push(...recentItems);
-  }
+  const renderItem = useCallback(({item}: {item: ChListItem}) => {
+    // ── Section header ──────────────────────────────────────────────────────
+    if (item._kind === 'header') {
+      return (
+        <View style={styles.channelSection}>
+          <Text style={styles.channelSectionText}>{item.label}</Text>
+        </View>
+      );
+    }
+
+    // ── DM row ──────────────────────────────────────────────────────────────
+    if (item._kind === 'dm') {
+      return (
+        <Pressable style={styles.channelRow} onPress={() => onOpenDm(item.peer)}>
+          <GradientAvatar gradient={item.gradient} seed={item.peer} size={44} shape="circle" />
+          <View style={styles.channelRowBody}>
+            <View style={styles.channelRowTop}>
+              <Text style={styles.channelName} numberOfLines={1}>{item.name}</Text>
+              <Text style={styles.channelTime}>{relTimeShort(item.lastAt)}</Text>
+            </View>
+            <Text style={styles.channelAbout} numberOfLines={1}>{item.preview}</Text>
+          </View>
+        </Pressable>
+      );
+    }
+
+    // ── Public channel row ───────────────────────────────────────────────────
+    if (item._kind === 'channel') {
+      return (
+        <Pressable style={styles.channelRow} onPress={() => onOpenChannel(item.id)}>
+          <GradientAvatar gradient={item.gradient} seed={item.id} size={44} shape="square" />
+          <View style={styles.channelRowBody}>
+            <View style={styles.channelRowTop}>
+              <Text style={styles.channelName} numberOfLines={1}>{item.name}</Text>
+              {item.isOwner ? (
+                <View style={styles.ownerBadge}><Text style={styles.ownerBadgeText}>OWNER</Text></View>
+              ) : null}
+            </View>
+            {item.about ? (
+              <Text style={styles.channelAbout} numberOfLines={1}>{item.about}</Text>
+            ) : null}
+          </View>
+        </Pressable>
+      );
+    }
+
+    // ── Group row ────────────────────────────────────────────────────────────
+    const groupShape: AvatarShape = item.isPrivate ? 'diamond' : 'hexagon';
+    return (
+      <Pressable style={styles.channelRow} onPress={() => onOpenGroup(item.id)}>
+        <GradientAvatar gradient={item.gradient} seed={item.id} size={44} shape={groupShape} />
+        <View style={styles.channelRowBody}>
+          <View style={styles.channelRowTop}>
+            <Text style={styles.channelName} numberOfLines={1}>{item.name}</Text>
+            {item.isAdmin ? (
+              <View style={styles.ownerBadge}><Text style={styles.ownerBadgeText}>ADMIN</Text></View>
+            ) : null}
+          </View>
+          <Text style={styles.channelAbout} numberOfLines={1}>
+            {item.members} member{item.members === 1 ? '' : 's'}
+          </Text>
+        </View>
+      </Pressable>
+    );
+  }, [onOpenDm, onOpenChannel, onOpenGroup]);
 
   if (items.length === 0) {
     return (
@@ -1807,71 +1839,7 @@ function ChannelList({
         if (item._kind === 'dm') return `dm_${item.peer}`;
         return `${item._kind}_${item.id}`;
       }}
-      renderItem={({item}) => {
-        // ── Section header ────────────────────────────────────────────────────
-        if (item._kind === 'header') {
-          return (
-            <View style={styles.channelSection}>
-              <Text style={styles.channelSectionText}>{item.label}</Text>
-            </View>
-          );
-        }
-
-        // ── DM row ────────────────────────────────────────────────────────────
-        if (item._kind === 'dm') {
-          return (
-            <Pressable style={styles.channelRow} onPress={() => onOpenDm(item.peer)}>
-              <GradientAvatar gradient={item.gradient} seed={item.peer} size={44} shape="circle" />
-              <View style={styles.channelRowBody}>
-                <View style={styles.channelRowTop}>
-                  <Text style={styles.channelName} numberOfLines={1}>{item.name}</Text>
-                  <Text style={styles.channelTime}>{relativeTime(item.lastAt)}</Text>
-                </View>
-                <Text style={styles.channelAbout} numberOfLines={1}>{item.preview}</Text>
-              </View>
-            </Pressable>
-          );
-        }
-
-        // ── Public channel row ────────────────────────────────────────────────
-        if (item._kind === 'channel') {
-          return (
-            <Pressable style={styles.channelRow} onPress={() => onOpenChannel(item.id)}>
-              <GradientAvatar gradient={item.gradient} seed={item.id} size={44} shape="square" />
-              <View style={styles.channelRowBody}>
-                <View style={styles.channelRowTop}>
-                  <Text style={styles.channelName} numberOfLines={1}>{item.name}</Text>
-                  {item.isOwner ? (
-                    <View style={styles.ownerBadge}><Text style={styles.ownerBadgeText}>OWNER</Text></View>
-                  ) : null}
-                </View>
-                {item.about ? (
-                  <Text style={styles.channelAbout} numberOfLines={1}>{item.about}</Text>
-                ) : null}
-              </View>
-            </Pressable>
-          );
-        }
-
-        // ── Group row ─────────────────────────────────────────────────────────
-        const groupShape: AvatarShape = item.isPrivate ? 'diamond' : 'hexagon';
-        return (
-          <Pressable style={styles.channelRow} onPress={() => onOpenGroup(item.id)}>
-            <GradientAvatar gradient={item.gradient} seed={item.id} size={44} shape={groupShape} />
-            <View style={styles.channelRowBody}>
-              <View style={styles.channelRowTop}>
-                <Text style={styles.channelName} numberOfLines={1}>{item.name}</Text>
-                {item.isAdmin ? (
-                  <View style={styles.ownerBadge}><Text style={styles.ownerBadgeText}>ADMIN</Text></View>
-                ) : null}
-              </View>
-              <Text style={styles.channelAbout} numberOfLines={1}>
-                {item.members} member{item.members === 1 ? '' : 's'}
-              </Text>
-            </View>
-          </Pressable>
-        );
-      }}
+      renderItem={renderItem}
     />
   );
 }
@@ -1899,12 +1867,6 @@ const styles = StyleSheet.create({
   loadMoreBtn: {alignItems: 'center', paddingVertical: space.lg, paddingHorizontal: space.md},
   loadMoreText: {color: colors.accent, fontSize: typeScale.body, fontWeight: '600'},
   header: {paddingTop: 2, paddingHorizontal: 16, paddingBottom: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
-  headerCenter: {flexDirection: 'row', alignItems: 'center', gap: 5},
-  syncDot: {width: 7, height: 7, borderRadius: 4},
-  syncDotOn: {backgroundColor: colors.success},
-  syncDotOff: {backgroundColor: colors.danger},
-  syncDotWaiting: {backgroundColor: colors.warning},
-  syncLabel: {fontSize: 11.5, color: colors.textMuted, fontWeight: '400'},
   stiqTitle: {
     // Platform serif (fonts.serif) needs an explicit weight — it carries no bundled bold.
     fontFamily: fontSerif,
@@ -1917,7 +1879,6 @@ const styles = StyleSheet.create({
   stiqDot: {color: colors.accent},
   flex: {flex: 1},
   banner: {paddingVertical: 4, alignItems: 'center'},
-  bannerOn: {backgroundColor: colors.successBg},
   bannerOff: {backgroundColor: colors.dangerBg},
   bannerText: {fontSize: typeScale.micro + 1, color: '#cfcfcf', fontWeight: '400'},
   tabs: {flexDirection: 'row', borderBottomColor: colors.border, borderBottomWidth: 1},
@@ -1933,7 +1894,6 @@ const styles = StyleSheet.create({
   // Header actions (search + avatar) — design .topbar .actions
   headerActions: {flexDirection: 'row', alignItems: 'center', gap: 6},
   headerIconBtn: {width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center'},
-  headerIcon: {fontSize: 17},
 
   // Pinned sort bar (design .sortbar / .schip)
   sortbar: {flexGrow: 0, flexShrink: 0, borderBottomWidth: 1, borderBottomColor: colors.border},
@@ -1956,25 +1916,6 @@ const styles = StyleSheet.create({
     borderRadius: 10, paddingHorizontal: 13, paddingVertical: 9,
   },
   ctext: {flex: 1, fontSize: 14.5, color: colors.textMuted, fontWeight: '400'},
-  cgo: {fontSize: 15, color: colors.textMuted},
-
-  // Composer row (new design: avatar + placeholder + action icons)
-  composerRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: 12,
-    marginHorizontal: 14,
-    marginVertical: 10,
-    paddingHorizontal: 14,
-    paddingVertical: 11,
-  },
-  composerPlaceholder: {flex: 1, fontSize: 15, color: colors.textMuted, fontWeight: '400'},
-  composerAction: {paddingHorizontal: 4},
-  composerActionText: {fontSize: typeScale.label, color: colors.textSecondary, fontWeight: '400'},
   publishError: {
     marginHorizontal: 14,
     marginBottom: 6,
@@ -1984,42 +1925,6 @@ const styles = StyleSheet.create({
     fontWeight: '400',
   },
 
-  // Feed action bar (kept for reference, replaced by composerRow above)
-  feedActionBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: space.md,
-    paddingVertical: space.xs,
-    gap: space.xs,
-  },
-  writeBtn: {
-    flex: 1,
-    backgroundColor: colors.accent,
-    borderRadius: radius.pill,
-    paddingHorizontal: space.md,
-    paddingVertical: 7,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  writeBtnText: {color: colors.onAccent, fontSize: typeScale.label, fontWeight: '600'},
-  searchBtn: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.md,
-    paddingHorizontal: space.sm,
-    paddingVertical: 7,
-    borderWidth: 1,
-    borderColor: colors.borderLight,
-  },
-  searchBtnText: {fontSize: typeScale.label, fontWeight: '400'},
-  draftsBtn: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.md,
-    paddingHorizontal: space.sm,
-    paddingVertical: 7,
-    borderWidth: 1,
-    borderColor: colors.borderLight,
-  },
-  draftsBtnText: {fontSize: typeScale.caption, color: colors.textSecondary, fontWeight: '600'},
   searchBar: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -2045,77 +1950,9 @@ const styles = StyleSheet.create({
   searchCancelText: {color: colors.accent, fontSize: typeScale.body, fontWeight: '400'},
 
   // Thread / post page
-  threadHeader: {borderBottomColor: colors.border, borderBottomWidth: 1},
   backBtn: {paddingHorizontal: space.md, paddingTop: 10, paddingBottom: 8},
   backRow: {flexDirection: 'row', alignItems: 'center', gap: 4},
   backText: {color: colors.accent, fontSize: 14, fontWeight: '400'},
-  postBody: {
-    padding: space.lg,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
-  },
-  postAuthorRow: {flexDirection: 'row', alignItems: 'center', gap: space.md, marginBottom: space.md},
-  postAuthorText: {flexShrink: 1, minWidth: 0},
-  postAuthorName: {fontSize: typeScale.body, fontWeight: '700', color: colors.textPrimary},
-  postAuthorNpub: {fontSize: typeScale.micro, color: colors.textMuted, fontFamily: fonts.mono, marginTop: 1},
-  postAuthorNpubOnly: {fontSize: typeScale.caption, color: colors.textSecondary, fontFamily: fonts.mono},
-  postDetailFooter: {flexDirection: 'row', alignItems: 'center', gap: space.md, marginTop: space.xs},
-  postVoteBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: colors.accentSoft,
-    borderRadius: radius.pill,
-    paddingHorizontal: space.md,
-    paddingVertical: 6,
-  },
-  postVoteArrow: {fontSize: typeScale.caption, color: colors.accent, fontWeight: '400'},
-  postVoteText: {fontSize: typeScale.label, color: colors.accent, fontWeight: '700'},
-  postBodyTitle: {
-    fontSize: typeScale.heading,
-    fontWeight: '700',
-    color: colors.textPrimary,
-    marginBottom: space.md,
-    lineHeight: 30,
-  },
-  postBodyContent: {
-    fontSize: typeScale.body + 1,
-    color: colors.textPrimary,
-    lineHeight: 26,
-    marginBottom: space.md,
-    fontWeight: '400',
-  },
-  postBodyMeta: {
-    fontSize: typeScale.caption,
-    color: colors.textMuted,
-    fontWeight: '400',
-  },
-  commentsDivider: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: space.sm,
-    paddingHorizontal: space.md,
-    paddingTop: space.lg,
-    paddingBottom: space.sm,
-  },
-  commentsDividerText: {
-    fontSize: typeScale.caption,
-    color: colors.textSecondary,
-    fontWeight: '700',
-    letterSpacing: 0.8,
-  },
-  commentsDividerCount: {
-    fontSize: typeScale.caption,
-    color: colors.textMuted,
-    fontWeight: '600',
-  },
-  commentsDividerRule: {
-    flex: 1,
-    height: 1,
-    backgroundColor: colors.border,
-    marginLeft: space.xs,
-  },
-
   spacer: {flex: 1},
 
   // ── Post detail appbar (Back · Comments/Post jump · ⋯) ──
@@ -2157,7 +1994,6 @@ const styles = StyleSheet.create({
   dtSub: {fontSize: 11, color: colors.textMuted, fontFamily: fonts.mono, flexShrink: 1},
   dLabel: {borderRadius: 6, paddingHorizontal: 9, paddingVertical: 3, flexShrink: 0},
   dLabelText: {fontSize: 10, fontWeight: '700', letterSpacing: 0.7},
-  pvVoteRow: {flexDirection: 'row', alignItems: 'center', marginTop: 20},
   pvVote: {
     flexDirection: 'row', alignItems: 'center', gap: 6,
     borderRadius: 999, paddingHorizontal: 6, paddingVertical: 6,
@@ -2186,7 +2022,6 @@ const styles = StyleSheet.create({
   noteEmpty: {fontSize: 17, lineHeight: 25.5, color: colors.textMuted, fontStyle: 'italic', fontWeight: '400'},
   noteFoot: {flexDirection: 'row', alignItems: 'center', gap: 7, marginTop: 11},
   noteFootStrong: {fontSize: 12, color: colors.textSecondary, fontWeight: '400'},
-  noteFootDot: {fontSize: 12, color: colors.textMuted, fontWeight: '400'},
   noteFootText: {fontSize: 12, color: colors.textMuted, fontWeight: '400'},
   noteInput: {fontSize: 17, lineHeight: 25.5, color: colors.textPrimary, minHeight: 78, textAlignVertical: 'top', padding: 0, fontWeight: '400'},
   noteActions: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 12, paddingTop: 12, borderTopWidth: 1, borderTopColor: colors.border},
@@ -2269,7 +2104,6 @@ const styles = StyleSheet.create({
     borderWidth: 1, borderColor: colors.borderLight,
     alignItems: 'center', justifyContent: 'center',
   },
-  channelNewDmIcon: {fontSize: 14},
   newChannelBtn: {
     paddingHorizontal: 14, paddingVertical: 7,
     backgroundColor: colors.tagBg,
@@ -2306,11 +2140,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 7, paddingVertical: 2,
   },
   ownerBadgeText: {fontSize: 10, color: colors.accent, fontWeight: '700', letterSpacing: 0.4, textTransform: 'uppercase'},
-  unreadBadge: {
-    backgroundColor: colors.accent, borderRadius: radius.pill,
-    paddingHorizontal: 7, paddingVertical: 1, flexShrink: 0,
-  },
-  unreadBadgeText: {color: '#fff', fontSize: 10.5, fontWeight: '700', lineHeight: 16},
   // Channel filter bar (bottom of channels tab)
   channelFilterBar: {
     flexDirection: 'row',
@@ -2331,14 +2160,6 @@ const styles = StyleSheet.create({
   channelFilterChipActive: {backgroundColor: colors.accent, borderColor: colors.accent},
   channelFilterText: {fontSize: 11.5, color: colors.textSecondary, fontWeight: '600'},
   channelFilterTextActive: {color: '#fff'},
-  // Legacy — keep for other callers
-  groupBadge: {backgroundColor: colors.tagBg, borderRadius: radius.pill, paddingHorizontal: 6, paddingVertical: 2},
-  groupBadgeText: {color: colors.accent, fontSize: typeScale.micro, fontWeight: '700'},
-  groupChevron: {color: colors.textMuted, fontSize: typeScale.subheading, fontWeight: '400'},
-  subBtn: {borderRadius: radius.pill, paddingHorizontal: space.md, paddingVertical: 4, borderWidth: 1, borderColor: colors.accent},
-  subBtnActive: {backgroundColor: colors.accent, borderColor: colors.accent},
-  subBtnText: {fontSize: typeScale.micro, color: colors.accent, fontWeight: '600'},
-  subBtnTextActive: {color: colors.onAccent},
   empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.xl},
   emptyText: {color: colors.textSecondary, fontSize: 14, fontWeight: '400'},
 
@@ -2353,23 +2174,6 @@ const styles = StyleSheet.create({
     zIndex: 10,
   },
 
-  // Pinned comment banner (visible to all readers)
-  pinnedBanner: {
-    margin: space.md,
-    padding: space.md,
-    backgroundColor: colors.surfaceAlt,
-    borderRadius: radius.sm,
-    borderLeftWidth: 3,
-    borderLeftColor: colors.accent,
-  },
-  pinnedBannerLabel: {
-    fontSize: typeScale.micro,
-    color: colors.accent,
-    fontWeight: '600',
-    letterSpacing: 0.5,
-    marginBottom: space.xs,
-  },
-  pinnedBannerText: {fontSize: typeScale.body, color: colors.textPrimary, lineHeight: 22, fontWeight: '400'},
   pinnedHistoryToggle: {
     fontSize: typeScale.caption,
     color: colors.link,
@@ -2397,21 +2201,6 @@ const styles = StyleSheet.create({
     fontSize: typeScale.caption,
   },
 
-  // Pinned comment composer (author-only)
-  pinnedComposer: {
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
-    backgroundColor: colors.surfaceAlt,
-  },
-  pinnedLabel: {
-    fontSize: typeScale.micro,
-    color: colors.textMuted,
-    paddingHorizontal: space.md,
-    paddingTop: space.sm,
-    letterSpacing: 0.5,
-    fontWeight: '400',
-  },
-
   // Drafts sheet
   draftsOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'flex-end'},
   draftsSheet: {backgroundColor: colors.surface, borderTopLeftRadius: radius.lg, borderTopRightRadius: radius.lg, padding: space.lg, maxHeight: '70%'},
@@ -2425,19 +2214,6 @@ const styles = StyleSheet.create({
   draftsClose: {marginTop: space.md, alignItems: 'center', paddingVertical: space.sm},
   draftsCloseText: {fontSize: typeScale.body, color: colors.accent, fontWeight: '600'},
 
-  // Link bubbles
-  linkBubbleRow: {flexDirection: 'row', flexWrap: 'wrap', gap: space.xs, marginTop: space.sm},
-  linkBubble: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: colors.surfaceAlt,
-    borderRadius: radius.md,
-    paddingHorizontal: space.md,
-    paddingVertical: 6,
-    borderWidth: 1,
-    borderColor: colors.borderLight,
-  },
-  linkBubbleText: {color: colors.link, fontSize: typeScale.caption, fontWeight: '600'},
   linkDialogOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'center', alignItems: 'center'},
   linkDialog: {
     backgroundColor: colors.surface,
@@ -2447,7 +2223,6 @@ const styles = StyleSheet.create({
     gap: space.md,
   },
   linkDialogLabel: {fontSize: typeScale.caption, color: colors.textMuted, fontWeight: '600', letterSpacing: 0.5},
-  linkDialogUrl: {fontSize: typeScale.label, color: colors.textPrimary, lineHeight: 20, fontFamily: fonts.mono},
   customHint: {fontSize: typeScale.caption, color: colors.textSecondary, marginTop: space.xs, fontWeight: '400'},
   customInput: {
     borderWidth: 1,
@@ -2461,8 +2236,6 @@ const styles = StyleSheet.create({
     fontWeight: '400',
   },
   linkDialogActions: {flexDirection: 'row', justifyContent: 'flex-end', gap: space.sm, marginTop: space.sm, alignItems: 'center'},
-  linkDialogCopy: {paddingHorizontal: space.md, paddingVertical: space.sm},
-  linkDialogCopyText: {color: colors.link, fontSize: typeScale.body, fontWeight: '400'},
   linkDialogCancel: {paddingHorizontal: space.md, paddingVertical: space.sm},
   linkDialogCancelText: {color: colors.textSecondary, fontSize: typeScale.body, fontWeight: '400'},
   linkDialogOpen: {

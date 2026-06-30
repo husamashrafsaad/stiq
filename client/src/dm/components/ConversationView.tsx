@@ -3,7 +3,7 @@
  * Front-end only — the DM backend (NIP-17, send path) is unchanged.
  */
 import React, {useEffect, useState} from 'react';
-import {Alert, Clipboard, FlatList, Modal, Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
+import {Alert, FlatList, Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
 import {dmMuteId, isSourceMuted, toggleMute} from '../../notifications/notifications';
 import {LinkChip} from '../../ui/LinkChip';
 import {NostrLinkPreview, type NostrEventSummary} from '../../ui/NostrLinkPreview';
@@ -12,6 +12,7 @@ import type {DirectMessage} from '../dm';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import type {GradientSpec} from '../../media/gradient';
+import {splitContent, type ContentPart} from '../../util/content';
 
 export interface ConversationViewProps {
   conversation: Conversation;
@@ -27,35 +28,6 @@ export interface ConversationViewProps {
 
 function shortNpub(npub: string): string {
   return npub.length > 20 ? `${npub.slice(0, 16)}…` : npub;
-}
-
-const CONTENT_RE = /nostr:(?:nevent1|note1)[a-z0-9]+|https?:\/\/[^\s]+/g;
-
-function extractDomain(url: string): string {
-  try { return new URL(url).hostname.replace(/^www\./, ''); }
-  catch { return url.slice(0, 30); }
-}
-
-type DmPart =
-  | {type: 'text'; value: string}
-  | {type: 'link'; url: string}
-  | {type: 'nostr'; uri: string};
-
-function splitText(text: string): DmPart[] {
-  const parts: DmPart[] = [];
-  let last = 0;
-  for (const match of text.matchAll(CONTENT_RE)) {
-    if (match.index! > last) parts.push({type: 'text', value: text.slice(last, match.index)});
-    const m = match[0];
-    if (m.startsWith('nostr:')) {
-      parts.push({type: 'nostr', uri: m});
-    } else {
-      parts.push({type: 'link', url: m});
-    }
-    last = match.index! + m.length;
-  }
-  if (last < text.length) parts.push({type: 'text', value: text.slice(last)});
-  return parts;
 }
 
 const DmBubble = React.memo(function DmBubble({
@@ -92,26 +64,24 @@ function DmMessageBody({
   isMine: boolean;
   onGetEvent?: (id: string) => NostrEventSummary | null;
 }): React.JSX.Element {
-  const parts = splitText(text);
+  const parts = splitContent(text);
   const plainText = parts.filter(p => p.type === 'text').map(p => (p.type === 'text' ? p.value : '')).join('');
-  const httpLinks = parts.filter(p => p.type === 'link');
-  const nostrLinks = parts.filter(p => p.type === 'nostr');
+  const httpLinks = parts.filter((p): p is ContentPart & {type: 'link'} => p.type === 'link');
+  const nostrLinks = parts.filter((p): p is ContentPart & {type: 'nostr'} => p.type === 'nostr');
 
   return (
     <View>
       {plainText.length > 0 && (
         <Text style={[s.text, isMine ? s.textMine : s.textTheirs]}>{plainText}</Text>
       )}
-      {httpLinks.map((p, i) => (p.type === 'link' ? <LinkChip key={i} url={p.url} /> : null))}
-      {nostrLinks.map((p, i) =>
-        p.type === 'nostr' ? (
-          <NostrLinkPreview
-            key={i}
-            uri={p.uri}
-            onLookup={id => onGetEvent ? onGetEvent(id) : null}
-          />
-        ) : null
-      )}
+      {httpLinks.map(p => <LinkChip key={p.url} url={p.url} />)}
+      {nostrLinks.map(p => (
+        <NostrLinkPreview
+          key={p.uri}
+          uri={p.uri}
+          onLookup={id => onGetEvent ? onGetEvent(id) : null}
+        />
+      ))}
     </View>
   );
 }

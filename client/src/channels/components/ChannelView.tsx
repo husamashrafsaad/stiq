@@ -4,12 +4,10 @@
  * and an expandable NIP-22 comment thread under each message.
  * A ↓ "return to latest" button appears when the user scrolls up.
  */
-import React, {useEffect, useMemo, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   Alert,
-  Clipboard,
   FlatList,
-  Modal,
   NativeScrollEvent,
   NativeSyntheticEvent,
   Pressable,
@@ -23,27 +21,21 @@ import type {Event} from 'nostr-tools/pure';
 import type {Channel} from '../channels';
 import type {SendStatus} from '../../nostr/outbox';
 import type {CommentNode} from '../../feed/thread';
-import {SafeWebView} from '../../ui/SafeWebView';
 import {RichText} from '../../feed/components/RichText';
 import {JumpButton} from '../../ui/JumpButton';
 import {SendProgress} from '../../feed/components/SendProgress';
 import {FormatToolbar} from '../../feed/components/FormatToolbar';
-import {NostrLinkPreview, decodeNostrUri, type NostrEventSummary} from '../../ui/NostrLinkPreview';
+import {NostrLinkPreview, type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {LinkChip} from '../../ui/LinkChip';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {decodeNameHeader} from '../../profile/displayName';
 import type {GradientSpec} from '../../media/gradient';
 import type {PostInteractions} from '../interactions';
-import {nip19} from 'nostr-tools';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
-
-function relTimeShort(ts: number): string {
-  const diff = Math.floor(Date.now() / 1000) - ts;
-  if (diff < 60) return 'now';
-  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
-  return `${Math.floor(diff / 86400)}d`;
-}
+import {safeNpubEncode} from '../../util/npub';
+import {relTimeShort, relTimeAgo} from '../../ui/relTime';
+import {splitContent} from '../../util/content';
+import {gradientSpecEqual} from '../../media/gradient';
 
 export interface ChannelViewProps {
   channel: Channel;
@@ -79,52 +71,6 @@ export interface ChannelViewProps {
   onReactToMessage?: (messageId: string, messagePubkey: string) => void;
 }
 
-function relativeTime(ts: number): string {
-  const diff = Math.floor(Date.now() / 1000) - ts;
-  if (diff < 60) return 'just now';
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-  return `${Math.floor(diff / 86400)}d ago`;
-}
-
-const CONTENT_RE = /nostr:(?:nevent1|note1)[a-z0-9]+|https?:\/\/[^\s]+/g;
-
-/** A user's npub (gradient seed) from their hex pubkey; falls back to the hex on failure. */
-function npubFor(pubkey: string): string {
-  try {
-    return nip19.npubEncode(pubkey);
-  } catch {
-    return pubkey;
-  }
-}
-
-function extractDomain(url: string): string {
-  try { return new URL(url).hostname.replace(/^www\./, ''); }
-  catch { return url.slice(0, 30); }
-}
-
-type ContentPart =
-  | {type: 'text'; value: string}
-  | {type: 'link'; url: string}
-  | {type: 'nostr'; uri: string};
-
-function splitContent(text: string): ContentPart[] {
-  const parts: ContentPart[] = [];
-  let last = 0;
-  for (const match of text.matchAll(CONTENT_RE)) {
-    if (match.index! > last) parts.push({type: 'text', value: text.slice(last, match.index)});
-    const m = match[0];
-    if (m.startsWith('nostr:')) {
-      parts.push({type: 'nostr', uri: m});
-    } else {
-      parts.push({type: 'link', url: m});
-    }
-    last = match.index! + m.length;
-  }
-  if (last < text.length) parts.push({type: 'text', value: text.slice(last)});
-  return parts;
-}
-
 function MessageBody({
   content,
   onLookupEvent,
@@ -141,11 +87,11 @@ function MessageBody({
   return (
     <View>
       <RichText content={textOnly} style={s.messageText} />
-      {httpLinks.map((p, i) => (p.type === 'link' ? <LinkChip key={i} url={p.url} /> : null))}
-      {nostrLinks.map((p, i) =>
+      {httpLinks.map(p => (p.type === 'link' ? <LinkChip key={p.url} url={p.url} /> : null))}
+      {nostrLinks.map(p =>
         p.type === 'nostr' ? (
           <NostrLinkPreview
-            key={i}
+            key={p.uri}
             uri={p.uri}
             onLookup={id => onLookupEvent ? onLookupEvent(id) : null}
           />
@@ -173,7 +119,7 @@ function CommentThread({
   return (
     <>
       {nodes.map(node => {
-        const npub = npubFor(node.event.pubkey);
+        const npub = safeNpubEncode(node.event.pubkey);
         const name = getAuthorName?.(node.event.pubkey)?.trim();
         const gradient = getAuthorGradient?.(node.event.pubkey);
         const body = decodeNameHeader(node.event.content).text;
@@ -286,7 +232,7 @@ const MessageItem = React.memo(function MessageItem({
     }
   };
 
-  const npub = npubFor(event.pubkey);
+  const npub = safeNpubEncode(event.pubkey);
   const name = authorName?.trim();
 
   return (
@@ -300,7 +246,7 @@ const MessageItem = React.memo(function MessageItem({
       </View>
       <MessageBody content={event.content} onLookupEvent={onLookupEvent} />
       <View style={s.metaRow}>
-        <Text style={s.timestamp}>{relativeTime(event.created_at)}</Text>
+        <Text style={s.timestamp}>{relTimeAgo(event.created_at)}</Text>
         <View style={s.metaRight}>
           {(interactions.reactions || isOwner) && onReact && (
             <Pressable onPress={onReact} hitSlop={8} accessibilityLabel="react">
@@ -387,12 +333,6 @@ const MessageItem = React.memo(function MessageItem({
 // Skip re-render unless this message's own rendered data changed. Callbacks are ignored (stable
 // parent delegates); this lets the channel list stay still during relay sync.
 }, (prev, next) => {
-  const a = prev.authorGradient;
-  const b = next.authorGradient;
-  const gradSame =
-    (!a && !b) ||
-    (!!a && !!b && a.type === b.type && a.angle === b.angle &&
-      a.stops.length === b.stops.length && a.stops.every((s, i) => s === b.stops[i]));
   return (
     prev.event.id === next.event.id &&
     prev.status === next.status &&
@@ -402,7 +342,7 @@ const MessageItem = React.memo(function MessageItem({
     prev.isOwner === next.isOwner &&
     prev.interactions.comments === next.interactions.comments &&
     prev.interactions.reactions === next.interactions.reactions &&
-    gradSame
+    gradientSpecEqual(prev.authorGradient, next.authorGradient)
   );
 });
 
@@ -481,6 +421,35 @@ export function ChannelView({
 
   const hasSelection = selection.end > selection.start;
 
+  const renderItem = useCallback(({item}: {item: Event}) => (
+    <MessageItem
+      event={item}
+      status={sendStatus?.get(item.id)}
+      commentCount={commentCounts.get(item.id) ?? 0}
+      onRetry={onRetry ? () => onRetry(item.id) : undefined}
+      onCancel={onCancel ? () => onCancel(item.id) : undefined}
+      onLookupEvent={onGetEvent}
+      onGetChannelThread={onGetChannelThread}
+      onPostChannelComment={onPostChannelComment}
+      canModerate={canModerate}
+      onModerate={onModerate}
+      authorName={getAuthorName?.(item.pubkey)}
+      authorGradient={getAuthorGradient?.(item.pubkey)}
+      getCommentAuthorName={getAuthorName}
+      getCommentAuthorGradient={getAuthorGradient}
+      isOwner={isOwner}
+      interactions={getMessageInteractions?.(item.id) ?? {comments: false, reactions: false}}
+      onSetInteractions={
+        onSetMessageInteractions ? perm => onSetMessageInteractions(item.id, perm) : undefined
+      }
+      onReact={onReactToMessage ? () => onReactToMessage(item.id, item.pubkey) : undefined}
+    />
+  ), [
+    sendStatus, commentCounts, onRetry, onCancel, onGetEvent, onGetChannelThread,
+    onPostChannelComment, canModerate, onModerate, getAuthorName, getAuthorGradient,
+    isOwner, getMessageInteractions, onSetMessageInteractions, onReactToMessage,
+  ]);
+
   const handleScroll = (e: NativeSyntheticEvent<NativeScrollEvent>): void => {
     if (!initialScrollDone) return;
     const {contentOffset, contentSize, layoutMeasurement} = e.nativeEvent;
@@ -543,30 +512,7 @@ export function ChannelView({
               listRef.current?.scrollToEnd({animated: false});
               setInitialScrollDone(true);
             }}
-            renderItem={({item}) => (
-              <MessageItem
-                event={item}
-                status={sendStatus?.get(item.id)}
-                commentCount={commentCounts.get(item.id) ?? 0}
-                onRetry={onRetry ? () => onRetry(item.id) : undefined}
-                onCancel={onCancel ? () => onCancel(item.id) : undefined}
-                onLookupEvent={onGetEvent}
-                onGetChannelThread={onGetChannelThread}
-                onPostChannelComment={onPostChannelComment}
-                canModerate={canModerate}
-                onModerate={onModerate}
-                authorName={getAuthorName?.(item.pubkey)}
-                authorGradient={getAuthorGradient?.(item.pubkey)}
-                getCommentAuthorName={getAuthorName}
-                getCommentAuthorGradient={getAuthorGradient}
-                isOwner={isOwner}
-                interactions={getMessageInteractions?.(item.id) ?? {comments: false, reactions: false}}
-                onSetInteractions={
-                  onSetMessageInteractions ? perm => onSetMessageInteractions(item.id, perm) : undefined
-                }
-                onReact={onReactToMessage ? () => onReactToMessage(item.id, item.pubkey) : undefined}
-              />
-            )}
+            renderItem={renderItem}
           />
           <JumpButton visible={showJump} direction="down" onPress={scrollToLatest} />
         </View>
@@ -694,29 +640,6 @@ const s = StyleSheet.create({
   },
   commentSendBtnDisabled: {opacity: 0.4},
   commentSendBtnText: {color: colors.onAccent, fontSize: 14, fontWeight: weight.bold},
-  linkRow: {flexDirection: 'row', flexWrap: 'wrap', gap: space.xs, marginTop: space.sm},
-  linkBubble: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: colors.surfaceAlt,
-    borderRadius: radius.md,
-    paddingHorizontal: space.md,
-    paddingVertical: 6,
-    borderWidth: 1,
-    borderColor: colors.borderLight,
-  },
-  linkBubbleText: {color: colors.link, fontSize: typeScale.caption, fontWeight: weight.semibold},
-  dialogOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'center', alignItems: 'center'},
-  dialog: {backgroundColor: colors.surface, borderRadius: radius.lg, padding: space.lg, width: '85%', gap: space.md},
-  dialogLabel: {fontSize: typeScale.caption, color: colors.textMuted, fontWeight: weight.semibold, letterSpacing: 0.5},
-  dialogUrl: {fontSize: typeScale.label, color: colors.textPrimary, lineHeight: 20},
-  dialogActions: {flexDirection: 'row', gap: space.sm, justifyContent: 'flex-end'},
-  dialogCopy: {backgroundColor: colors.surfaceAlt, borderRadius: radius.sm, paddingHorizontal: space.lg, paddingVertical: space.sm},
-  dialogCopyText: {color: colors.textPrimary, fontSize: typeScale.label, fontWeight: weight.semibold},
-  dialogClose: {backgroundColor: colors.surfaceAlt, borderRadius: radius.sm, paddingHorizontal: space.lg, paddingVertical: space.sm},
-  dialogCloseText: {color: colors.textSecondary, fontSize: typeScale.label},
-  dialogOpen: {backgroundColor: colors.accent, borderRadius: radius.sm, paddingHorizontal: space.lg, paddingVertical: space.sm},
-  dialogOpenText: {color: colors.onAccent, fontSize: typeScale.label, fontWeight: weight.bold},
   composer: {
     flexDirection: 'row',
     alignItems: 'flex-end',

@@ -70,7 +70,7 @@ export interface AppShellProps {
   onSubmitPin?: (pin: string) => Promise<UnlockOutcome>;
   /** Called on any user interaction; resets the auto-lock inactivity timer. */
   onUserActivity?: () => void;
-  onSubmit: (content: string, tags: string[], title?: string, label?: import('../feed/labels').PostLabel) => void;
+  onSubmit: (content: string, tags: string[], title?: string, label?: import('../feed/labels').PostLabel, contentWarning?: string) => void;
   onSendDm: (peer: string, text: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   onVotePoll?: (pollId: string, optionIds: string[]) => void;
@@ -103,7 +103,7 @@ export interface AppShellProps {
   /** Post a signed comment on a channel broadcast message. */
   onPostChannelComment?: (messageId: string, messagePubkey: string, messageKind: number, content: string) => void;
   onGetPinnedHistory?: (postId: string, postAuthor: string) => PinnedCommentHistory;
-  onGetGuide?: () => {title: string; content: string} | null;
+  onGetGuide?: () => {title: string; content: string; updatedAt?: number} | null;
   onGetModLog?: () => import('../moderation/modlog').ModLogEntry[];
   /** Resolve the original post + thread behind a mod-log entry (for the Log's full-post view). */
   onGetLogPost?: (targetId: string) => {item: import('../feed/feed').FeedItem | null; thread: import('../feed/thread').CommentNode[]};

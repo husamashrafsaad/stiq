@@ -13,14 +13,7 @@ jest.mock('@react-native-clipboard/clipboard', () => ({
   },
 }));
 
-jest.mock('react-native-webview', () => {
-  const React = require('react');
-  const {View} = require('react-native');
-  return {
-    __esModule: true,
-    WebView: props => React.createElement(View, props, props && props.children),
-  };
-});
+// react-native-webview is stubbed deterministically via moduleNameMapper (see jest.config.js).
 
 // @notifee/react-native: no native module in Jest; stub to a no-op.
 jest.mock('@notifee/react-native', () => ({

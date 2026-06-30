@@ -700,7 +700,6 @@ function App(): React.JSX.Element {
           // Retry the enrollment bind AND any posts that failed to send while offline, so a
           // post made before the relay was up still gets published once it connects.
           void runtime.onRelayConnected();
-          void runtime.resendUnsent();
         } catch {
           // Native socket module not linked (non-Android build) — stays offline.
         }

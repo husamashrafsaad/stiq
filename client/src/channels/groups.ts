@@ -17,6 +17,7 @@ import type {UnsignedEvent} from '../keys/keystore';
 import type {EventStore} from '../nostr/store';
 import type {GradientSpec} from '../media/gradient';
 import {encodeGradient, decodeGradient} from '../media/gradient';
+import {tagValue} from './tagHelpers';
 
 /** NIP-29 event kinds (mirrors relay/internal/groups). */
 export const GroupKind = {
@@ -174,10 +175,6 @@ export function buildGroupTransferOwner(groupId: string, pubkey: string): Unsign
 }
 
 // ── tag helpers + parsers for relay-generated state ────────────────────────────────────────
-
-function tagValue(event: Event, name: string): string | undefined {
-  return event.tags.find(t => t[0] === name && t[1])?.[1];
-}
 
 function hasFlag(event: Event, name: string): boolean {
   return event.tags.some(t => t[0] === name);
