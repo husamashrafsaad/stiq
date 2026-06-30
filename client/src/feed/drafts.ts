@@ -7,12 +7,50 @@
  */
 import type {SecureStorage} from '../keys/keystore';
 
+/**
+ * Where a draft belongs (No.7). A draft is either for the main feed, or for composing into a
+ * specific channel/group/broadcast/DM. Old drafts (saved before this field existed) have no
+ * `location` and are treated as feed drafts.
+ */
+export type DraftLocation =
+  | {kind: 'feed'}
+  | {
+      kind: 'channel';
+      /** The channel/group/peer id the draft composes into. */
+      channelId: string;
+      channelType: 'public' | 'private' | 'broadcast' | 'dm';
+      /** Display name for the drafts list (e.g. "#general", a group title, or a peer handle). */
+      channelName: string;
+    };
+
 export interface Draft {
   id: string;
   title: string;
   content: string;
   tags: string[];
   savedAt: number;
+  /** Where this draft belongs. Absent ⇒ feed (back-compat). */
+  location?: DraftLocation;
+}
+
+/** A short, human label for a draft's location, shown in the unified drafts list. */
+export function draftLocationLabel(location?: DraftLocation): string {
+  if (!location || location.kind === 'feed') return 'Feed';
+  const kindLabel =
+    location.channelType === 'public'
+      ? 'public channel'
+      : location.channelType === 'private'
+        ? 'private group'
+        : location.channelType === 'broadcast'
+          ? 'broadcast'
+          : 'DM';
+  return `${location.channelName} · ${kindLabel}`;
+}
+
+/** Build the stable, per-location draft id used for the in-progress autosave slot (No.7). */
+export function inProgressDraftId(location?: DraftLocation): string {
+  if (!location || location.kind === 'feed') return 'inprogress:feed';
+  return `inprogress:${location.channelType}:${location.channelId}`;
 }
 
 const STORAGE_KEY = 'stiq:drafts';

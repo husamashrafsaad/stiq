@@ -1160,24 +1160,14 @@ function App(): React.JSX.Element {
         if (notice) { Alert.alert('Limit reached', notice); return; }
         void runtimeRef.current?.post(content, tags, title, label, contentWarning);
       }}
-      onUploadImage={base64 => {
-        const rt = runtimeRef.current;
-        if (!rt) {
-          return Promise.reject(new Error('not ready'));
-        }
-        return rt.uploadImage(base64);
+      onPromoteChannelPost={(message, content, tags, title, label, contentWarning) => {
+        void runtimeRef.current?.promoteChannelPost(message, content, tags, title, label, contentWarning);
       }}
       onSendDm={(peer, text, replyTo) => {
         void runtimeRef.current?.sendDM(peer, text, replyTo);
       }}
       onVote={(postId, authorPubkey, direction) => {
         void runtimeRef.current?.vote(postId, authorPubkey, direction);
-      }}
-      onVotePoll={(pollId, optionIds) => {
-        void runtimeRef.current?.votePoll(pollId, optionIds);
-      }}
-      onCreatePoll={(question, options, type, endsAt) => {
-        void runtimeRef.current?.createPoll(question, options, type, endsAt);
       }}
       onCreateChannel={meta => {
         void runtimeRef.current?.createChannel(meta);

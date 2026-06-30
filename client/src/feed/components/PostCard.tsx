@@ -23,7 +23,6 @@ import {Icon} from '../../ui/icons';
 import {RichText} from './RichText';
 import {SendProgress} from './SendProgress';
 import {labelMetaFor, DEFAULT_LABELS, type LabelConfig, type PostLabel} from '../labels';
-import {PollCard} from './PollCard';
 import {VoicePlayer} from './VoicePlayer';
 import {relTimeShort} from '../../ui/relTime';
 
@@ -46,7 +45,6 @@ export interface PostCardProps {
   onRetry?: () => void;
   onCancel?: () => void;
   onAuthorPress?: () => void;
-  onVotePoll?: (optionIds: string[]) => void;
   onLookupEvent?: (id: string) => import('../../ui/NostrLinkPreview').NostrEventSummary | null;
   onOpenNostrPost?: (id: string) => void;
   moderator?: {
@@ -76,7 +74,6 @@ export const PostCard = React.memo(function PostCard({
   onRetry,
   onCancel,
   onAuthorPress,
-  onVotePoll,
   onLookupEvent,
   onOpenNostrPost,
   moderator,
@@ -103,7 +100,7 @@ export const PostCard = React.memo(function PostCard({
   };
 
   const hasSpecialBody =
-    Boolean(item.voice) || Boolean(item.poll) || Boolean(item.contentWarning && !cwRevealed);
+    Boolean(item.voice) || Boolean(item.contentWarning && !cwRevealed);
   const isTweet = !item.title && !hasSpecialBody && item.content.length <= TWEET_MAX_CHARS;
   const voted = item.myVote === 'up';
   const scoreText = item.score > 0 ? `+${item.score}` : `${item.score}`;
@@ -123,7 +120,6 @@ export const PostCard = React.memo(function PostCard({
       );
     }
     if (item.voice) return <VoicePlayer voice={item.voice} />;
-    if (item.poll) return <PollCard question={item.content} poll={item.poll} onVote={onVotePoll} />;
     return (
       <RichText
         style={textStyle}
@@ -135,7 +131,7 @@ export const PostCard = React.memo(function PostCard({
         onOpenNostrPost={onOpenNostrPost}
       />
     );
-  }, [item, cwRevealed, onVotePoll, onLookupEvent, onOpenNostrPost]);
+  }, [item, cwRevealed, onLookupEvent, onOpenNostrPost]);
 
   // ── Shared footer pieces ──
   const votePill = (

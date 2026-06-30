@@ -25,14 +25,12 @@ import type {EventStore} from '../nostr/store';
 type StoreWithVersion = {versionOf(kinds: readonly number[]): number};
 import {buildFeed, type Feed, type FeedItem} from '../feed/feed';
 import {publishPost, publishArticle} from '../feed/compose';
-import {getMediaService} from '../media/mediaService';
 import {MediaSettingsStore} from '../media/mediaSettings';
 import {TorSettingsStore, type TorConnectionPrefs} from '../tor/torSettings';
 import type {ImageMeta} from '../nostr/imeta';
 import type {PostLabel} from '../feed/labels';
 import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
 import {buildChannelComment, buildPostComment, commentRootId, isStiqComment} from '../feed/comments';
-import {buildPoll, buildPollVote} from '../feed/polls';
 import {buildSubscriptionList, subscribedChannelIds} from '../channels/subscriptions';
 import {buildBookmarkList, bookmarkedPostIds} from '../feed/bookmarks';
 import {DraftStore} from '../feed/drafts';
@@ -85,11 +83,13 @@ import {
   groupState as groupStateOf,
   groupChatMessages as groupChatMessagesOf,
   groupRepliesByParent,
+  eventGroupId,
   newGroupId,
   type GroupMeta,
   type GroupSummary,
   type GroupState,
 } from '../channels/groups';
+import {withPromotedTag} from '../channels/promote';
 import {loadJoinedGroups, saveJoinedGroups} from '../channels/groupMembership';
 import {buildInviteLink} from '../channels/invite';
 import {Kind} from '../nostr/events';
@@ -875,7 +875,7 @@ export class AppRuntime {
     note?: string,
   ): Promise<void> {
     if (!this.identity) return;
-    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey, reasonId, note}));
+    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey, reasonId, note, contentSnapshot: this.deps.store.getById(targetId)?.content}));
     await this.publishOptimistic(event);
   }
 
@@ -1123,7 +1123,7 @@ export class AppRuntime {
     note?: string,
   ): Promise<void> {
     if (!this.identity) return;
-    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey, reasonId, note}));
+    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey, reasonId, note, contentSnapshot: this.deps.store.getById(targetId)?.content}));
     await this.publishOptimistic(event);
   }
 
@@ -1349,7 +1349,7 @@ export class AppRuntime {
   /** Submit a NIP-56 user report (kind-1984) to the relay for organizer review. */
   async reportPost(postId: string, authorPubkey: string, reportType: ReportType = 'other', reason?: string): Promise<void> {
     if (!this.identity) return;
-    const unsigned = buildRemoveReport(postId, {authorPubkey, reportType, reason});
+    const unsigned = buildRemoveReport(postId, {authorPubkey, reportType, reason, contentSnapshot: this.deps.store.getById(postId)?.content});
     const event = await this.identity.sign(unsigned);
     await this.deliver(event);
   }
@@ -1360,27 +1360,6 @@ export class AppRuntime {
       return;
     }
     const event = await signChannelCreate(this.identity, meta);
-    await this.publishOptimistic(event);
-  }
-
-  /** Publish a NIP-88 poll (kind 1068). */
-  async createPoll(
-    question: string,
-    options: {id: string; label: string}[],
-    type: 'singlechoice' | 'multiplechoice',
-    endsAt?: number,
-  ): Promise<void> {
-    if (!this.identity) return;
-    const unsigned = buildPoll(question, options, type, endsAt);
-    const event = await this.identity.sign(unsigned);
-    await this.publishOptimistic(event);
-  }
-
-  /** Cast or replace a vote on a poll (kind 1018). */
-  async votePoll(pollId: string, optionIds: string[]): Promise<void> {
-    if (!this.identity || optionIds.length === 0) return;
-    const unsigned = buildPollVote(pollId, optionIds);
-    const event = await this.identity.sign(unsigned);
     await this.publishOptimistic(event);
   }
 
@@ -2144,20 +2123,6 @@ export class AppRuntime {
    * (url + sha256 + BlurHash) and remembers it so a subsequent post() referencing the URL
    * attaches the imeta tag automatically. Throws when uploads aren't configured/available.
    */
-  async uploadImage(base64: string): Promise<ImageMeta> {
-    if (!this.identity) {
-      throw new Error('not enrolled');
-    }
-    const service = getMediaService();
-    if (!service || !service.canUpload()) {
-      throw new Error('image upload is not configured');
-    }
-    const identity = this.identity;
-    const meta = await service.uploadImage(base64, unsigned => identity.sign(unsigned));
-    this.uploadedMedia.set(meta.url, meta);
-    return meta;
-  }
-
   /** imeta for any uploaded media whose URL appears in the post body. */
   private mediaForContent(content: string): ImageMeta[] {
     const out: ImageMeta[] = [];
@@ -2179,6 +2144,41 @@ export class AppRuntime {
       ? await publishArticle(this.identity, title, body, tags, undefined, label)
       : await publishPost(this.identity, body, tags, this.mediaForContent(content), contentWarning);
     await this.publishOptimistic(event);
+  }
+
+  /**
+   * Promote a channel/broadcast post into a real feed thread (No.5 — "enable replies"). Publishes the
+   * (possibly edited) content as a feed post, then edits the original channel message in place so it
+   * carries the final text + a `['promoted', <feedId>]` marker — framing it as "shared to the feed"
+   * and routing taps to the discussion. Author-only (the UI gates the action on isMine).
+   */
+  async promoteChannelPost(
+    message: Event,
+    content: string,
+    tags: string[] = [],
+    title?: string,
+    label?: PostLabel,
+    contentWarning?: string,
+  ): Promise<void> {
+    if (!this.identity) return;
+    const body = this.withMyName(content);
+    // 1) Publish the canonical feed thread (article if titled, else a plain note).
+    const feedEvent = title
+      ? await publishArticle(this.identity, title, body, tags, undefined, label)
+      : await publishPost(this.identity, body, tags, this.mediaForContent(content), contentWarning);
+    await this.publishOptimistic(feedEvent);
+    // 2) Edit the source channel/group message in place: final text + the promoted marker.
+    let editTemplate: ReturnType<typeof buildChannelMessageEdit> | null = null;
+    if (message.kind === Kind.LiveChat) {
+      const coord = messageChannelId(message);
+      if (coord) editTemplate = buildChannelMessageEdit(coord, message.id, body);
+    } else if (message.kind === GroupKind.Chat) {
+      const gid = eventGroupId(message);
+      if (gid) editTemplate = buildGroupChatEdit(gid, message.id, body);
+    }
+    if (!editTemplate) return;
+    const promoteEdit = await this.identity.sign(withPromotedTag(editTemplate, feedEvent.id));
+    await this.publishOptimistic(promoteEdit);
   }
 
   /**

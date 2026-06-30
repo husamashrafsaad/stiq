@@ -29,9 +29,13 @@ import type {CommentNode} from '../../feed/thread';
 import {JumpButton} from '../../ui/JumpButton';
 import {SendProgress} from '../../feed/components/SendProgress';
 import {FormatToolbar} from '../../feed/components/FormatToolbar';
+import {VoiceComposer} from '../../feed/components/VoiceComposer';
+import {encodeInlineVoice} from '../../feed/voice';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {decodeNameHeader} from '../../profile/displayName';
 import type {GradientSpec} from '../../media/gradient';
+import type {DraftStoreApi, DraftLocation} from '../../feed/drafts';
+import {useInProgressDraft} from '../../feed/useInProgressDraft';
 import type {PostInteractions} from '../interactions';
 import {nip19} from 'nostr-tools';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
@@ -102,6 +106,14 @@ export interface ChannelViewProps {
   onMuteAuthor?: (pubkey: string) => void;
   /** Save a broadcast to the embed bookmarks (reference it in a later post). */
   onSaveToEmbed?: (messageId: string, messagePubkey: string) => void;
+  /** Author (No.5): promote a broadcast into a feed thread ("enable replies"). Author-only. */
+  onEnableReplies?: (message: Event) => void;
+  /** Open the feed thread a promoted broadcast points to. */
+  onOpenPromoted?: (feedId: string) => void;
+  /** Organizer allows voice — shows the 🎙️ in the composer to embed a clip inline (No.9). */
+  allowVoice?: boolean;
+  /** Persists the in-progress broadcast so an unsent draft is restored on reopen (No.7). */
+  draftStore?: DraftStoreApi;
 }
 
 
@@ -128,7 +140,6 @@ export function ChannelView({
   getAuthorName,
   getAuthorGradient,
   getMessageInteractions,
-  onSetMessageInteractions,
   reactionEmojis = [],
   onGetReactionsByTarget,
   onReactToMessage,
@@ -137,14 +148,31 @@ export function ChannelView({
   onOpenMessage,
   onReportMessage,
   onMuteAuthor,
+  onEnableReplies,
+  onOpenPromoted,
+  allowVoice,
+  draftStore,
 }: ChannelViewProps): React.JSX.Element {
   const [pinnedExpanded, setPinnedExpanded] = useState(false);
   const [draft, setDraft] = useState('');
+  const [voiceOpen, setVoiceOpen] = useState(false);
   /** When set, the composer is editing this broadcast (its raw text is loaded into the draft). */
   const [editingId, setEditingId] = useState<string | null>(null);
   const [selection, setSelection] = useState({start: 0, end: 0});
   const listRef = useRef<FlatList<Event>>(null);
   const [showJump, setShowJump] = useState(false);
+
+  // In-progress broadcast autosave (No.7): an unsent draft persists per channel and is restored on
+  // reopen. The slot holds only the NEW broadcast — never an edit-in-progress (gated on !editingId).
+  const draftLoc = useMemo<DraftLocation>(
+    () => ({kind: 'channel', channelId: channel.id, channelType: 'public', channelName: channel.name}),
+    [channel.id, channel.name],
+  );
+  const slot = useInProgressDraft(draftStore, draftLoc);
+  useEffect(() => {
+    void slot.load().then(c => { if (c != null) setDraft(c); });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Saved embeds (the composer's embed picker). Loaded once; `savedVersion` bumps to refresh the
   // synchronously-read list after a save/remove.
@@ -210,6 +238,7 @@ export function ChannelView({
       setEditingId(null);
     } else {
       onBroadcast(draft);
+      slot.clear();
     }
     setDraft('');
   };
@@ -320,8 +349,8 @@ export function ChannelView({
                   onTogglePin={isOwner && onSetPinned ? () => onSetPinned(item.id === pinnedMessageId ? null : item.id) : undefined}
                   pinnedExpanded={pinnedExpanded}
                   onTogglePinExpand={() => setPinnedExpanded(e => !e)}
-                  repliesOn={interactions.comments}
-                  onToggleReplies={isOwner && onSetMessageInteractions ? () => onSetMessageInteractions(item.id, {...interactions, comments: !interactions.comments}) : undefined}
+                  onEnableReplies={onEnableReplies && !!currentUserPubkey && item.pubkey === currentUserPubkey ? () => onEnableReplies(item) : undefined}
+                  onOpenPromoted={onOpenPromoted}
                   onSaveToEmbed={() => handleSaveEmbed(item.id, item.pubkey, item.kind)}
                   onMuteAuthor={onMuteAuthor ? () => onMuteAuthor(item.pubkey) : undefined}
                   onReport={onReportMessage ? () => onReportMessage(item.id, item.pubkey) : undefined}
@@ -354,13 +383,24 @@ export function ChannelView({
           )}
           <ChannelComposer
             value={draft}
-            onChangeText={setDraft}
+            onChangeText={v => { setDraft(v); if (!editingId) slot.persist(v); }}
             onSelectionChange={e => setSelection(e.nativeEvent.selection)}
             placeholder={editingId ? 'Edit your broadcast…' : 'Broadcast a message…'}
             onSend={send}
             onEmbed={() => setSavedSheetOpen(true)}
+            onRecordVoice={allowVoice ? () => setVoiceOpen(true) : undefined}
             accessibilitySend="broadcast"
           />
+          {allowVoice && (
+            <VoiceComposer
+              visible={voiceOpen}
+              onClose={() => setVoiceOpen(false)}
+              onSend={voice => {
+                setDraft(d => `${d}${d && !/\s$/.test(d) ? ' ' : ''}${encodeInlineVoice(voice)} `);
+                setVoiceOpen(false);
+              }}
+            />
+          )}
         </>
       ) : (
         <View style={s.readOnlyFooter}>

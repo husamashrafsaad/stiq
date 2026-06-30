@@ -107,3 +107,59 @@ export function parseVoiceMessage(event: Event): VoiceMessage | null {
 export function isVoiceEvent(event: Event): boolean {
   return event.kind === KIND_VOICE_MESSAGE || event.kind === KIND_VOICE_COMMENT;
 }
+
+// ── Inline voice embedding (No.9) ──────────────────────────────────────────────────────────────
+//
+// A voice clip can be embedded INSIDE a text post or channel message, rendered inline like a
+// referenced post. Consistent with the standalone-voice design (audio inlined as base64), the clip
+// rides inside the body as a self-delimited token the renderer extracts into a player. `[[ ]]` never
+// occurs in base64 or markdown, so the token is collision-free.
+
+const INLINE_VOICE_RE = /\[\[voice:(audio\/[a-z0-9.+-]+);(\d+)(?:;wf=([\d.,]+))?;([A-Za-z0-9+/=]+)\]\]/g;
+
+/** Encode a voice clip as an inline body token (No.9). */
+export function encodeInlineVoice(voice: VoiceMessage): string {
+  const dur = Math.max(0, Math.round(voice.durationSec));
+  const wf = voice.waveform && voice.waveform.length > 0
+    ? `;wf=${voice.waveform.map(n => n.toFixed(2)).join(',')}`
+    : '';
+  return `[[voice:${voice.mimeType};${dur}${wf};${voice.audioBase64}]]`;
+}
+
+/** Extract every inline voice clip from a body, in document order. Oversized clips are skipped. */
+export function extractInlineVoices(body: string): VoiceMessage[] {
+  const out: VoiceMessage[] = [];
+  for (const m of body.matchAll(INLINE_VOICE_RE)) {
+    const mimeType = m[1]!;
+    const durationSec = parseInt(m[2] ?? '0', 10) || 0;
+    const waveform = m[3]
+      ? m[3].split(',').map(n => parseFloat(n)).filter(n => Number.isFinite(n))
+      : undefined;
+    const audioBase64 = m[4]!;
+    if (!audioBase64 || base64ByteLength(audioBase64) > MAX_VOICE_BYTES) continue;
+    out.push({audioBase64, mimeType, durationSec, ...(waveform ? {waveform} : {})});
+  }
+  return out;
+}
+
+/** Remove inline voice tokens from a body (so the raw token never renders as text). */
+export function stripInlineVoices(body: string): string {
+  return body.replace(INLINE_VOICE_RE, '');
+}
+
+/** True when the body contains at least one inline voice clip. */
+export function hasInlineVoice(body: string): boolean {
+  return body.includes('[[voice:audio/');
+}
+
+/**
+ * Collapse a (name-header-decoded) message body into a one-line plain-text preview/quote, with any
+ * inline voice clip replaced by a short label instead of leaking its ~270KB base64 token (No.9).
+ * Returns '' for a genuinely empty body. Use everywhere a message is shown as a single line:
+ * inbox previews, swipe-to-reply quotes, pinned bars.
+ */
+export function inlineVoiceSummary(text: string): string {
+  const stripped = stripInlineVoices(text).replace(/\s+/g, ' ').trim();
+  if (stripped) return stripped;
+  return hasInlineVoice(text) ? '🎙️ Voice message' : '';
+}

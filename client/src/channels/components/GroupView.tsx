@@ -37,6 +37,10 @@ import {tallyEmojiReactions, type EmojiTally} from '../reactions';
 import {decodeNameHeader} from '../../profile/displayName';
 import type {CommentNode} from '../../feed/thread';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
+import {VoiceComposer} from '../../feed/components/VoiceComposer';
+import {encodeInlineVoice, inlineVoiceSummary} from '../../feed/voice';
+import type {DraftStoreApi, DraftLocation} from '../../feed/drafts';
+import {useInProgressDraft} from '../../feed/useInProgressDraft';
 
 /** Default reaction set for private/broadcast channels (NIP-29 carries no configured set). */
 const GROUP_REACTION_EMOJIS = ['👍', '❤️', '🎉'];
@@ -99,10 +103,18 @@ export interface GroupViewProps {
   getAuthorGradient?: (pubkey: string) => GradientSpec | undefined;
   /** Author edit of one of your channel posts (position-preserving). */
   onEditGroupMessage?: (messageId: string, content: string) => void;
+  /** Author (No.5): promote a private/broadcast post into a feed thread ("enable replies"). */
+  onEnableReplies?: (message: Event) => void;
+  /** Open the feed thread a promoted post points to. */
+  onOpenPromoted?: (feedId: string) => void;
+  /** Organizer allows voice — shows the 🎙️ in the composer to embed a clip inline (No.9). */
+  allowVoice?: boolean;
   /** Resolve a referenced nostr: event for inline REFERENCED cards. */
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   /** Tap a REFERENCED card → open that event. */
   onOpenRef?: (id: string) => void;
+  /** Persists the in-progress message so an unsent draft is restored on reopen (No.7). */
+  draftStore?: DraftStoreApi;
   onBack: () => void;
 }
 
@@ -281,7 +293,6 @@ function MessageItem({
   authored = false,
   isAdmin = false,
   interactions,
-  onSetInteractions,
   reactionEmojis,
   reactions,
   onReactEmoji,
@@ -296,6 +307,8 @@ function MessageItem({
   canEdit,
   quote,
   onReply,
+  onEnableReplies,
+  onOpenPromoted,
 }: {
   item: Event;
   adminSet: Set<string>;
@@ -323,6 +336,10 @@ function MessageItem({
   onOpenRef?: (id: string) => void;
   onStartEdit?: (id: string, content: string) => void;
   canEdit?: boolean;
+  /** Author (No.5): promote this post into a feed thread ("enable replies"). */
+  onEnableReplies?: (message: Event) => void;
+  /** Open the feed thread a promoted post points to. */
+  onOpenPromoted?: (feedId: string) => void;
 }): React.JSX.Element {
   const [menuOpen, setMenuOpen] = useState(false);
   const author = (pk: string): string =>
@@ -357,8 +374,8 @@ function MessageItem({
           isMine={isMine}
           edited={item.tags.some(t => t[0] === 'edited')}
           onEdit={canEdit && onStartEdit ? () => onStartEdit(item.id, decodeNameHeader(item.content).text) : undefined}
-          repliesOn={it.comments}
-          onToggleReplies={isAdmin && onSetInteractions ? () => onSetInteractions({...it, comments: !it.comments}) : undefined}
+          onEnableReplies={onEnableReplies && isMine ? () => onEnableReplies(item) : undefined}
+          onOpenPromoted={onOpenPromoted}
         />
       </View>
     );
@@ -411,7 +428,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     onPostChat, getMessageInteractions, onSetMessageInteractions, onBack,
     onOpenMember, onGetDisplayName,
     onGetChannelThread, onPostChannelComment, onGetReactionsByTarget, onReactWithEmoji,
-    getAuthorGradient, onEditGroupMessage, onLookupEvent, onOpenRef,
+    getAuthorGradient, onEditGroupMessage, onLookupEvent, onOpenRef, onEnableReplies, onOpenPromoted, allowVoice,
+    draftStore,
   } = props;
   // Private/broadcast channels read like a feed (NEWEST FIRST, top-anchored); a plain group chat
   // stays a bottom-anchored conversation. `messages` arrives oldest-first.
@@ -447,6 +465,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     return `${n.slice(0, 11)}…${n.slice(-3)}`;
   };
   const [draft, setDraft] = useState('');
+  const [voiceOpen, setVoiceOpen] = useState(false);
   /** When set, the composer is editing this channel post (its raw text loaded into the draft). */
   const [editingId, setEditingId] = useState<string | null>(null);
   /** When set, the composer is replying to this message (swipe-to-reply, group chats only). */
@@ -462,7 +481,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     setReplyingTo({
       id: ev.id,
       name: memberName(ev.pubkey),
-      text: decodeNameHeader(ev.content).text.replace(/\s+/g, ' ').trim(),
+      text: inlineVoiceSummary(decodeNameHeader(ev.content).text),
     });
   };
   const jumpTo = (id: string): void => {
@@ -492,6 +511,18 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   const startEdit = (id: string, content: string): void => { setEditingId(id); setDraft(decodeNameHeader(content).text); };
   const cancelEdit = (): void => { setEditingId(null); setDraft(''); };
 
+  // In-progress message autosave (No.7): an unsent draft persists per group/broadcast and is restored
+  // on reopen. The slot holds only the NEW message — never an edit-in-progress (gated on !editingId).
+  const draftLoc = useMemo<DraftLocation>(
+    () => ({kind: 'channel', channelId: groupId, channelType: broadcast ? 'broadcast' : 'private', channelName: name}),
+    [groupId, broadcast, name],
+  );
+  const slot = useInProgressDraft(draftStore, draftLoc);
+  useEffect(() => {
+    void slot.load().then(c => { if (c != null) setDraft(c); });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const adminSet = useMemo(() => new Set(admins), [admins]);
   const avatarShape: AvatarShape = isPrivate ? 'diamond' : 'hexagon';
 
@@ -510,6 +541,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     } else {
       onPostChat(text, replyingTo?.id);
       setReplyingTo(null);
+      slot.clear();
     }
     setDraft('');
   };
@@ -701,7 +733,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
                 <QuotedReply
                   tone={item.pubkey === currentUserPubkey ? 'onAccent' : 'default'}
                   name={parent ? memberName(parent.pubkey) : 'Message'}
-                  text={parent ? decodeNameHeader(parent.content).text.replace(/\s+/g, ' ').trim() : ''}
+                  text={parent ? inlineVoiceSummary(decodeNameHeader(parent.content).text) : ''}
                   onPress={() => jumpTo(parentId)}
                 />
               );
@@ -732,6 +764,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
               canEdit={!!currentUserPubkey && item.pubkey === currentUserPubkey && !!onEditGroupMessage}
               quote={quote}
               onReply={!channelFeed && isMember ? () => beginReply(item) : undefined}
+              onEnableReplies={onEnableReplies}
+              onOpenPromoted={onOpenPromoted}
             />
           );
         }}
@@ -762,12 +796,23 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
           )}
           <ChannelComposer
             value={draft}
-            onChangeText={setDraft}
+            onChangeText={v => { setDraft(v); if (!editingId) slot.persist(v); }}
             placeholder={editingId ? 'Edit your message…' : 'Message'}
             onSend={send}
+            onRecordVoice={allowVoice ? () => setVoiceOpen(true) : undefined}
             accessibilityInput="group-composer"
             accessibilitySend="group-send"
           />
+          {allowVoice && (
+            <VoiceComposer
+              visible={voiceOpen}
+              onClose={() => setVoiceOpen(false)}
+              onSend={voice => {
+                setDraft(d => `${d}${d && !/\s$/.test(d) ? ' ' : ''}${encodeInlineVoice(voice)} `);
+                setVoiceOpen(false);
+              }}
+            />
+          )}
         </>
       ) : (
         <Text style={s.joinHint}>

@@ -30,9 +30,14 @@ const FILES = walk(SRC);
 const read = (f: string): string => fs.readFileSync(f, 'utf8');
 
 describe('network-egress guards', () => {
-  it('react-native-webview is imported ONLY by SafeWebView', () => {
+  it('react-native-webview is imported ONLY by SafeWebView (+ the local-only RichEditor)', () => {
+    // SafeWebView is the hardened Tor-bound reader WebView. RichEditor (the No.5 WYSIWYG composer) is
+    // the one other sanctioned exception: it loads ONLY an inlined local html document
+    // (source={{html}}, never a URL), blocks ALL real navigation via an allowlist, and runs with no
+    // network and no file access — so it cannot egress a single byte. It never touches remote content.
+    const ALLOWED = new Set(['ui/SafeWebView.tsx', 'feed/components/RichEditor.tsx']);
     const offenders = FILES.filter(
-      f => /from ['"]react-native-webview['"]/.test(read(f)) && rel(f) !== 'ui/SafeWebView.tsx',
+      f => /from ['"]react-native-webview['"]/.test(read(f)) && !ALLOWED.has(rel(f)),
     ).map(rel);
     expect(offenders).toEqual([]);
   });

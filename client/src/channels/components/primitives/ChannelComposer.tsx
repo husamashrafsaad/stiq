@@ -14,6 +14,7 @@ export function ChannelComposer({
   placeholder,
   onSend,
   onEmbed,
+  onRecordVoice,
   accessibilityInput,
   accessibilitySend = 'send',
 }: {
@@ -24,6 +25,8 @@ export function ChannelComposer({
   onSend: () => void;
   /** Show the embed-ribbon button to the left of the input. Omit to hide it. */
   onEmbed?: () => void;
+  /** Show a 🎙️ button that records a voice clip and embeds it inline (No.9). Omit to hide it. */
+  onRecordVoice?: () => void;
   accessibilityInput?: string;
   accessibilitySend?: string;
 }): React.JSX.Element {
@@ -45,6 +48,11 @@ export function ChannelComposer({
         blurOnSubmit={false}
         accessibilityLabel={accessibilityInput}
       />
+      {onRecordVoice && (
+        <Pressable style={s.embedBtn} onPress={onRecordVoice} accessibilityLabel="record voice message">
+          <Text style={s.embedIcon}>🎙️</Text>
+        </Pressable>
+      )}
       <Pressable style={s.sendBtn} onPress={onSend} accessibilityLabel={accessibilitySend}>
         <Text style={s.sendText}>↑</Text>
       </Pressable>
@@ -76,7 +84,9 @@ const s = StyleSheet.create({
     paddingVertical: 9,
     color: colors.textPrimary,
     fontSize: 15,
-    maxHeight: 140,
+    // No.6: grow with the message to a reasonable height, then scroll internally (was 140 — too cramped).
+    maxHeight: 260,
+    textAlignVertical: 'top',
   },
   sendBtn: {
     width: ctSend.size,

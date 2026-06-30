@@ -80,7 +80,7 @@ import type {ModScope} from '../../moderation/organizerConfig';
 import type {PendingReport} from '../../moderation/queue';
 import type {BannedMember} from '../../moderation/bans';
 import type {PinnedCommentHistory} from '../../feed/pinned';
-import type {DraftStoreApi, Draft} from '../../feed/drafts';
+import {draftLocationLabel, type DraftStoreApi, type Draft} from '../../feed/drafts';
 import {labelMetaFor, DEFAULT_LABELS, type PostLabel, type LabelConfig} from '../../feed/labels';
 import {DEFAULT_POST_RULES, type PostRules} from '../../feed/postRules';
 
@@ -108,11 +108,10 @@ export interface MainScreenProps {
   onRetry?: (eventId: string) => void;
   onCancelSend?: (eventId: string) => void;
   onSubmit: (content: string, tags: string[], title?: string, label?: PostLabel, contentWarning?: string) => void;
+  /** No.5: promote a channel post into a feed thread (publishes a feed post + marks the channel message). */
+  onPromoteChannelPost?: (message: Event, content: string, tags: string[], title?: string, label?: PostLabel, contentWarning?: string) => void;
   onSendDm: (peer: string, text: string, replyTo?: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
-  onVotePoll?: (pollId: string, optionIds: string[]) => void;
-  onCreatePoll?: (question: string, options: {id: string; label: string}[], type: 'singlechoice' | 'multiplechoice', endsAt?: number) => void;
-  onUploadImage?: (base64: string) => Promise<import('../../nostr/imeta').ImageMeta>;
   onCreateChannel: (meta: ChannelMetadata) => void;
   onPostToChannel: (channelId: string, content: string) => void;
   /** Author: edit one of your broadcasts in place (position-preserving). */
@@ -293,11 +292,9 @@ export function MainScreen({
   onRetry,
   onCancelSend,
   onSubmit,
-  onUploadImage,
+  onPromoteChannelPost,
   onSendDm,
   onVote,
-  onVotePoll,
-  onCreatePoll,
   onCreateChannel,
   onPostToChannel,
   onEditChannelMessage,
@@ -442,6 +439,8 @@ export function MainScreen({
   const [composerOpen, setComposerOpen] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [resumeDraft, setResumeDraft] = useState<Draft | undefined>(undefined);
+  /** No.5: the channel post being promoted into a feed thread ("enable replies"), or null. */
+  const [promoteTarget, setPromoteTarget] = useState<Event | null>(null);
   const [draftsOpen, setDraftsOpen] = useState(false);
   const [draftList, setDraftList] = useState<Draft[]>([]);
   const [replyTarget, setReplyTarget] = useState<CommentNode | null>(null);
@@ -588,6 +587,32 @@ export function MainScreen({
     if (root) setOpenPost(root);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [feed]);
+
+  // No.5 "enable replies": promote the author's channel post into a feed thread. Open the composer
+  // (which lives on the feed chrome) preloaded with the post's text; publishing routes to
+  // onPromoteChannelPost. A promoted post's tap opens the feed thread via openPromotedFeed.
+  const startEnableReplies = useCallback((message: Event): void => {
+    setTab('feed');
+    setOpenChannelId(null);
+    setOpenGroupId(null);
+    setChannelDetailOpen(false);
+    setPromoteTarget(message);
+    setResumeDraft({
+      id: `promote:${message.id}`,
+      title: '',
+      content: decodeNameHeader(message.content).text,
+      tags: [],
+      savedAt: Date.now(),
+    });
+    setComposerOpen(true);
+  }, []);
+  const openPromotedFeed = useCallback((feedId: string): void => {
+    setOpenChannelId(null);
+    setOpenGroupId(null);
+    setChannelDetailOpen(false);
+    setTab('feed');
+    openEmbedTarget(feedId);
+  }, [openEmbedTarget]);
   useEffect(() => {
     const wasOpen = prevOpenPostRef.current;
     prevOpenPostRef.current = openPost;
@@ -685,6 +710,7 @@ export function MainScreen({
     return openConversation ? (
       <ConversationView
         conversation={openConversation}
+        allowVoice={allowVoice}
         selfPubkey={currentUserPubkey ?? ''}
         peerDisplayName={onGetDisplayName ? onGetDisplayName(openConversation.peer) : undefined}
         peerGradient={onGetProfile?.(openConversation.peer)?.gradient}
@@ -695,6 +721,7 @@ export function MainScreen({
         blocked={peerBlocked}
         onBlock={onBlockUser ? () => onBlockUser(openConversation.peer) : undefined}
         onUnblock={onUnblockUser ? () => onUnblockUser(openConversation.peer) : undefined}
+        draftStore={draftStore}
       />
     ) : (
       <InboxList
@@ -704,7 +731,7 @@ export function MainScreen({
         getPeerGradient={pubkey => onGetProfile?.(pubkey)?.gradient}
       />
     );
-  }, [openPeer, openConversation, inbox, currentUserPubkey, peerBlocked]);
+  }, [openPeer, openConversation, inbox, currentUserPubkey, peerBlocked, allowVoice, draftStore]);
 
   const logContent = useMemo(() => {
     if (tab !== 'log') return null;
@@ -731,6 +758,36 @@ export function MainScreen({
   // Only built on the feed tab so its tag-chip mapping never runs while another tab is open.
   const feedChrome = !onFeedTab ? null : (
     <View style={styles.chromeWrapper}>
+      {composerOpen ? (
+        /* Inline composer panel (No.3) — expands in place atop the feed; collapses on publish/draft. */
+        <ComposerScreen
+          visible={composerOpen}
+          allowVoice={allowVoice}
+          onClose={() => { setComposerOpen(false); setResumeDraft(undefined); setPromoteTarget(null); }}
+          onSubmit={promoteTarget && onPromoteChannelPost
+            ? (content, tags, title, label, contentWarning) => { onPromoteChannelPost(promoteTarget, content, tags, title, label, contentWarning); setPromoteTarget(null); }
+            : onSubmit}
+          promoteNote={promoteTarget ? 'Promoting your channel post — add a title, tags and a label, then publish it to the feed.' : undefined}
+          draftStore={promoteTarget ? undefined : draftStore}
+          initialDraft={resumeDraft}
+          tagPolicy={tagPolicy}
+          labels={labels}
+          postRules={postRules}
+          myGradient={myProfile?.gradient}
+          savedPosts={bookmarkedPostIds
+            .map(id => feed.items.find(f => f.id === id))
+            .filter((f): f is FeedItem => !!f)
+            .map(f => ({
+              id: f.id,
+              title: f.title || f.content.replace(/\s+/g, ' ').trim().slice(0, 80) || 'post',
+              snippet: (f.summary || f.content).replace(/\s+/g, ' ').trim().slice(0, 100),
+              name: f.authorName,
+              gradient: f.authorGradient,
+            }))}
+          onRemoveSaved={onToggleBookmark}
+        />
+      ) : (
+      <>
       {/* Sort + tag filter row (pinned) */}
       <ScrollView
         horizontal
@@ -783,6 +840,8 @@ export function MainScreen({
       </Pressable>
       {!!lastPublishError && (
         <Text style={styles.publishError} numberOfLines={2}>{lastPublishError}</Text>
+      )}
+      </>
       )}
     </View>
   );
@@ -1011,32 +1070,6 @@ export function MainScreen({
         <TabButton label="Log" active={tab === 'log'} onPress={() => setTab('log')} />
       </View>
 
-      {/* ── Composer modal ── */}
-      <ComposerScreen
-        visible={composerOpen}
-        onClose={() => { setComposerOpen(false); setResumeDraft(undefined); }}
-        onSubmit={onSubmit}
-        onCreatePoll={onCreatePoll}
-        onUploadImage={onUploadImage}
-        draftStore={draftStore}
-        initialDraft={resumeDraft}
-        tagPolicy={tagPolicy}
-        labels={labels}
-        postRules={postRules}
-        myGradient={myProfile?.gradient}
-        savedPosts={bookmarkedPostIds
-          .map(id => feed.items.find(f => f.id === id))
-          .filter((f): f is FeedItem => !!f)
-          .map(f => ({
-            id: f.id,
-            title: f.title || f.content.replace(/\s+/g, ' ').trim().slice(0, 80) || 'post',
-            snippet: (f.summary || f.content).replace(/\s+/g, ' ').trim().slice(0, 100),
-            name: f.authorName,
-            gradient: f.authorGradient,
-          }))}
-        onRemoveSaved={onToggleBookmark}
-      />
-
       {/* ── Voice message recorder (organizer-gated) ── */}
       {allowVoice && onPostVoice && (
         <VoiceComposer
@@ -1060,7 +1093,7 @@ export function MainScreen({
                     <Text style={styles.draftRowTitle} numberOfLines={1}>
                       {d.title?.trim() || d.content.trim() || '(empty draft)'}
                     </Text>
-                    <Text style={styles.draftRowMeta}>{new Date(d.savedAt).toLocaleString()}</Text>
+                    <Text style={styles.draftRowMeta}>Draft · {draftLocationLabel(d.location)} · {new Date(d.savedAt).toLocaleString()}</Text>
                     <Pressable
                       hitSlop={8}
                       onPress={() => {
@@ -1191,7 +1224,6 @@ export function MainScreen({
             sendStatus={sendStatus}
             onScroll={feedScroll.onScroll}
             onVote={onVote}
-            onVotePoll={onVotePoll}
             onLookupEvent={onGetEvent}
             onOpenNostrPost={openEmbedTarget}
             onItemPress={openPostFromFeed}
@@ -1287,7 +1319,7 @@ export function MainScreen({
             onMuteAuthor={() => { /* parity with the post menu; personal mute not yet wired */ }}
             onReportComment={ev => onReportPost?.(ev.id, ev.pubkey)}
             listHeader={(() => {
-              const isTweetPost = !openPost.title && !openPost.voice && !openPost.poll && openPost.content.length <= 140;
+              const isTweetPost = !openPost.title && !openPost.voice && openPost.content.length <= 140;
               const detailName = onGetProfile?.(openPost.authorPubkey)?.name?.trim();
               const detailGrad = onGetProfile?.(openPost.authorPubkey)?.gradient;
               const detailNpub = `${openPost.author.slice(0, 12)}…${openPost.author.slice(-4)}`;
@@ -1618,6 +1650,10 @@ export function MainScreen({
       {tab === 'channels' && openGroupId && (
         <GroupView
           groupId={openGroupId}
+          onEnableReplies={startEnableReplies}
+          onOpenPromoted={openPromotedFeed}
+          allowVoice={allowVoice}
+          draftStore={draftStore}
           name={onGetGroupState?.(openGroupId)?.name ?? groups.find(g => g.id === openGroupId)?.name ?? 'group'}
           about={onGetGroupState?.(openGroupId)?.about}
           closed={onGetGroupState?.(openGroupId)?.closed}
@@ -1707,6 +1743,10 @@ export function MainScreen({
           </Pressable>
           <ChannelView
             channel={openChannel}
+            onEnableReplies={startEnableReplies}
+            onOpenPromoted={openPromotedFeed}
+            allowVoice={allowVoice}
+            draftStore={draftStore}
             messages={channelMsgs}
             isOwner={openChannel.owner === currentUserPubkey}
             currentUserPubkey={currentUserPubkey ?? undefined}
