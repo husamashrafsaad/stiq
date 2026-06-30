@@ -1079,6 +1079,11 @@ function App(): React.JSX.Element {
       channels={snapshot.channels}
       currentUserPubkey={snapshot.currentUserPubkey}
       isModerator={snapshot.isModerator}
+      modScopes={snapshot.modScopes}
+      onGetPendingReports={() => runtimeRef.current?.getPendingReports() ?? []}
+      onGetBannedMembers={() => runtimeRef.current?.getBannedMembers() ?? []}
+      onModeratorUnban={pubkey => { void runtimeRef.current?.moderatorUnban(pubkey); }}
+      onCheckModLimit={action => runtimeRef.current?.checkModLimit(action) ?? null}
       sendStatus={snapshot.sendStatus}
       incomingJoinCode={incomingJoinCode}
       onJoinCodeConsumed={() => setIncomingJoinCode(null)}

@@ -159,7 +159,8 @@ import {
   stiqActionOf,
   type ReportType,
 } from '../moderation/report';
-import {bannedAuthors} from '../moderation/bans';
+import {bannedAuthors, bannedMembers, type BannedMember} from '../moderation/bans';
+import {pendingReports, type PendingReport} from '../moderation/queue';
 import {moderatorHides, isModeratorHidden} from '../moderation/filter';
 import {buildModLog, type ModLogEntry} from '../moderation/modlog';
 import {moderationOverlay, type ModerationOverlay} from '../moderation/modActions';
@@ -957,6 +958,25 @@ export class AppRuntime {
       postRules: this.postRules,
       postRulesAt: this.postRulesAt,
     });
+  }
+
+  /**
+   * Member reports awaiting moderator review (moderator console). Computed from the cache: member
+   * (non-moderator) kind-1984 hide-reports on content no moderator has acted on yet, grouped by
+   * target. Visible only where the UI is gated on snapshot.isModerator.
+   */
+  getPendingReports(): PendingReport[] {
+    return pendingReports(
+      this.deps.store,
+      this.moderatorNpubs(),
+      this.reasons,
+      Math.floor(Date.now() / 1000),
+    );
+  }
+
+  /** Currently-banned members (active bans, newest first) for the moderator console. */
+  getBannedMembers(): BannedMember[] {
+    return bannedMembers(this.deps.store, this.moderatorNpubs(), Math.floor(Date.now() / 1000));
   }
 
   /**

@@ -80,6 +80,11 @@ export interface GuideAndLogProps {
   onOpenLogPost?: (info: LogPostOpenInfo) => void;
   /** Moderator: restore a hidden post/comment, or unhide a user, from the log. */
   onRestore?: (targetId: string, targetType: ModTargetType, authorPubkey?: string) => void;
+  /** Moderator-only: open the moderator console (reports queue + bans). Rendered only when set
+   *  AND the viewer is a moderator, so non-moderators never see an entry point. */
+  onOpenModTools?: () => void;
+  /** Member reports awaiting review — drives the entry card's badge. */
+  pendingReportCount?: number;
 }
 
 // ── Pure helpers ─────────────────────────────────────────────────────────────
@@ -599,6 +604,8 @@ export function GuideAndLog({
   onOpenPost,
   onOpenLogPost,
   onRestore,
+  onOpenModTools,
+  pendingReportCount = 0,
 }: GuideAndLogProps): React.JSX.Element {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<CatFilter>('all');
@@ -646,6 +653,25 @@ export function GuideAndLog({
   return (
     <View style={s.root}>
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={s.scroll}>
+        {/* moderator-only entry to the console — present only when the organizer-signed roster
+            makes this viewer a moderator (the integrator passes onOpenModTools only then). */}
+        {isModerator && onOpenModTools && (
+          <Pressable style={s.modToolsCard} onPress={onOpenModTools} accessibilityLabel="Open moderator tools">
+            <View style={s.modToolsIcon}>
+              <Text style={s.modToolsGlyph}>🛡️</Text>
+            </View>
+            <View style={s.flex1}>
+              <Text style={s.modToolsTitle}>Moderator tools</Text>
+              <Text style={s.modToolsSub}>Review reports &amp; manage bans</Text>
+            </View>
+            {pendingReportCount > 0 && (
+              <View style={s.modToolsBadge}>
+                <Text style={s.modToolsBadgeText}>{pendingReportCount}</Text>
+              </View>
+            )}
+            <Text style={s.modToolsChevron}>›</Text>
+          </Pressable>
+        )}
         {/* organizer announcement — an ephemeral notice, separate from the standing rules */}
         {!!announcementText && (
           <View
@@ -776,6 +802,45 @@ const s = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
   scroll: {paddingBottom: 32},
   flex1: {flex: 1},
+
+  // moderator-only entry card
+  modToolsCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    marginHorizontal: 14,
+    marginTop: 14,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.accent,
+    borderRadius: 12,
+    paddingVertical: 13,
+    paddingHorizontal: 14,
+  },
+  modToolsIcon: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  modToolsGlyph: {fontSize: 18},
+  modToolsTitle: {fontSize: 15, fontWeight: '700', color: colors.textPrimary},
+  modToolsSub: {fontSize: 12, color: colors.textMuted, marginTop: 2},
+  modToolsBadge: {
+    minWidth: 22,
+    height: 22,
+    borderRadius: 11,
+    backgroundColor: colors.danger,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 6,
+  },
+  modToolsBadgeText: {color: '#ffffff', fontSize: 12, fontWeight: '700'},
+  modToolsChevron: {fontSize: 20, color: colors.textMuted, marginLeft: 4},
 
   // organizer card
   guideWrap: {paddingHorizontal: 14, paddingTop: 14, paddingBottom: 4},

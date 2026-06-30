@@ -26,6 +26,7 @@ import type {TagPolicy} from '../feed/tagPolicy';
 import type {LabelConfig} from '../feed/labels';
 import type {PostRules} from '../feed/postRules';
 import type {RankingConfig} from '../feed/sort';
+import type {ModScope} from '../moderation/organizerConfig';
 
 export interface AppShellProps {
   enrolled: boolean;
@@ -37,6 +38,16 @@ export interface AppShellProps {
   /** Hex pubkey of the enrolled user (null before enrollment). */
   currentUserPubkey: string | null;
   isModerator: boolean;
+  /** The current user's organizer-granted moderator scopes (empty when not a moderator). */
+  modScopes?: readonly ModScope[];
+  /** Member reports awaiting moderator review (moderator console). */
+  onGetPendingReports?: () => import('../moderation/queue').PendingReport[];
+  /** Currently-banned members (moderator console). */
+  onGetBannedMembers?: () => import('../moderation/bans').BannedMember[];
+  /** Lift a ban on a user (moderator console). */
+  onModeratorUnban?: (pubkey: string) => void;
+  /** Per-action moderator rate-limit pre-check (null = free to act). */
+  onCheckModLimit?: (action: string) => string | null;
   /** Per-event optimistic delivery status (sending/failed). */
   sendStatus: ReadonlyMap<string, SendStatus>;
   /** Retry a failed optimistic write. */
@@ -257,6 +268,11 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           channels={props.channels}
           currentUserPubkey={props.currentUserPubkey}
           isModerator={props.isModerator}
+          modScopes={props.modScopes}
+          onGetPendingReports={props.onGetPendingReports}
+          onGetBannedMembers={props.onGetBannedMembers}
+          onModeratorUnban={props.onModeratorUnban}
+          onCheckModLimit={props.onCheckModLimit}
           sendStatus={props.sendStatus}
           connection={props.connection}
           onUserActivity={props.onUserActivity}
