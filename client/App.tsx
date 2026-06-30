@@ -149,6 +149,8 @@ function App(): React.JSX.Element {
   >(null);
   // A "hide user" action opens the ban sheet (message + duration).
   const [pendingBan, setPendingBan] = useState<{pubkey: string} | null>(null);
+  // A member "Report" opens the same reason sheet so reports use the organizer's reason buckets.
+  const [pendingReport, setPendingReport] = useState<{postId: string; authorPubkey: string} | null>(null);
   const [incomingJoinCode, setIncomingJoinCode] = useState<string | null>(null);
   const runtimeRef = useRef<AppRuntime | null>(null);
   // Mirrors snapshot.enrolled for the setup() closure (AppState handler) to read synchronously.
@@ -760,7 +762,14 @@ function App(): React.JSX.Element {
       forceRelayReconnectRef.current = (newUrl: string): void => {
         activeRelayUrl = newUrl;
         relayFailureStreak = 0;
-        try { activeSocket?.close(); } catch { /* ignore */ }
+        if (activeSocket) {
+          // Closing triggers onRelayDown → schedules startRelay() on the new URL.
+          try { activeSocket.close(); } catch { /* ignore */ }
+        } else {
+          // No live socket (e.g. just enrolled, or the un-enrolled app had no relay yet): connect
+          // now so the feed relay comes up on the freshly-active community's URL without a restart.
+          startRelay();
+        }
       };
 
       // Resolve once Tor has a live circuit, or false on timeout. The onboarding "Connecting"
@@ -855,6 +864,12 @@ function App(): React.JSX.Element {
       const RELAY_DATA_TIMEOUT_MS = 90_000;
       const startRelay = (): void => {
         if (relay !== null || manager.getState() !== 'connected') {
+          return;
+        }
+        // No community joined yet (un-enrolled app): there is no relay to talk to. The onboarding
+        // credential exchange uses its own socket against the join code's relay, so the feed relay
+        // simply stays closed until enrollment makes a community active.
+        if (!activeRelayUrl) {
           return;
         }
         try {
@@ -1136,6 +1151,13 @@ function App(): React.JSX.Element {
       }
       onEnroll={async (session, pin, duressPin, gradient, handle) => {
         await runtimeRef.current?.completeEnrollment(session, pin, duressPin, gradient);
+        // Connect the feed relay to the just-joined community's relay (now the active community).
+        // Nothing community-specific is baked in, so before enrollment there was no feed relay —
+        // this is what brings it up and publishes the pending kind-9011 binding event.
+        const newUrl = await runtimeRef.current?.activeRelayUrl('');
+        if (newUrl) {
+          forceRelayReconnectRef.current?.(newUrl);
+        }
         // The handle chosen during onboarding becomes the (local, relay-blind) display name.
         const trimmed = handle?.trim();
         if (trimmed) {
@@ -1314,19 +1336,14 @@ function App(): React.JSX.Element {
       ranking={snapshot.ranking}
       allowVoice={snapshot.allowVoice}
       onPostVoice={voice => runtimeRef.current?.postVoice(voice) ?? Promise.resolve()}
-      lastPublishError={snapshot.lastPublishError}
       bookmarkedPostIds={snapshot.bookmarkedPostIds}
       lockedPostIds={snapshot.lockedPostIds}
       pinnedPostIds={snapshot.pinnedPostIds}
       onToggleBookmark={(postId: string) => { void runtimeRef.current?.toggleBookmark(postId); }}
       onReportPost={(postId: string, authorPubkey: string) => {
-        Alert.alert('Report to organizers', 'Why are you reporting this post?', [
-          {text: 'Spam', onPress: () => { void runtimeRef.current?.reportPost(postId, authorPubkey, 'spam'); }},
-          {text: 'Profanity', onPress: () => { void runtimeRef.current?.reportPost(postId, authorPubkey, 'profanity'); }},
-          {text: 'Illegal content', onPress: () => { void runtimeRef.current?.reportPost(postId, authorPubkey, 'illegal'); }},
-          {text: 'Other', onPress: () => { void runtimeRef.current?.reportPost(postId, authorPubkey, 'other'); }},
-          {text: 'Cancel', style: 'cancel'},
-        ]);
+        // Use the organizer's reason buckets (not a hardcoded list) so member reports aggregate
+        // by the same categories the moderator queue + mod log understand.
+        setPendingReport({postId, authorPubkey});
       }}
       onLoadCommunities={handleLoadCommunities}
       onSwitchCommunity={id => { void handleSwitchCommunity(id); }}
@@ -1355,6 +1372,19 @@ function App(): React.JSX.Element {
         } else {
           void runtimeRef.current?.moderatorHide(p.targetId, p.authorPubkey, reasonId, note);
         }
+      }}
+    />
+    <RemovalSheet
+      visible={!!pendingReport}
+      reasons={snapshot.reasons}
+      title="Report post"
+      hint="Pick a reason — organizers review reported posts."
+      confirmLabel="Report"
+      onCancel={() => setPendingReport(null)}
+      onConfirm={(reasonId, note) => {
+        const r = pendingReport;
+        setPendingReport(null);
+        if (r) void runtimeRef.current?.reportPost(r.postId, r.authorPubkey, reasonId, note);
       }}
     />
     <BanSheet

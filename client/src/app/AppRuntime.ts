@@ -157,7 +157,6 @@ import {
   buildBan,
   buildUnban,
   stiqActionOf,
-  type ReportType,
 } from '../moderation/report';
 import {bannedAuthors, bannedMembers, type BannedMember} from '../moderation/bans';
 import {pendingReports, type PendingReport} from '../moderation/queue';
@@ -175,15 +174,7 @@ const EMPTY_FEED: Feed = {items: [], log: []};
 
 /** Event kinds the firehose echoes back to the sender (so we can confirm 5/5 on receipt). */
 const ECHOES_BACK = new Set<number>([Kind.Post, Kind.Reaction, Kind.Comment, Kind.Report]);
-/**
- * Only a failed publish of content the user actively WROTE warrants the global error line — the
- * relay's reason (e.g. a rate limit) helps them act. Background publishes (reactions, NIP-51 list
- * syncs, channel-interaction toggles, group management, organizer/config kind-30078) fail quietly:
- * their status is shown per-item where it matters, so a stray relay policy NOTICE like
- * "stiq config is reserved to the organizer key" never lands a scary red banner across the feed
- * (the design has no such banner).
- */
-const ERROR_SURFACING_KINDS = new Set<number>([Kind.Post, Kind.Article, Kind.Comment, Kind.Poll, 1222, 1244]);
+
 /** How long the completed (5/5) ring lingers before the entry is dropped. */
 const CONFIRM_LINGER_MS = 1500;
 
@@ -245,8 +236,6 @@ export interface AppSnapshot {
   ranking: RankingConfig;
   /** Whether the organizer permits NIP-A0 voice messages (gates the voice UI). */
   allowVoice: boolean;
-  /** Last relay rejection message (e.g. "rate-limited: 5 posts today"). Clears on next success. */
-  lastPublishError?: string;
   /** NIP-51 kind-10003 bookmarked post ids for the current user. */
   bookmarkedPostIds: readonly string[];
   /** Post ids a moderator has locked (comment composer is closed on these). */
@@ -280,7 +269,6 @@ export class AppRuntime {
   private readonly confirmTimers = new Set<ReturnType<typeof setTimeout>>();
   private enrolled = false;
   private pinEnabled = true;
-  private _lastPublishError: string | undefined;
   private tagPolicy: TagPolicy = DEFAULT_TAG_POLICY;
   private labels: LabelConfig = DEFAULT_LABELS;
   private postRules: PostRules = DEFAULT_POST_RULES;
@@ -602,7 +590,6 @@ export class AppRuntime {
     try {
       const result = await this.deps.publish?.(event);
       if (result?.accepted) {
-        this._lastPublishError = undefined;
         await this.outbox.markAccepted(event.id);
         // Posts/votes/comments echo back to us via the firehose (→ 5/5 on receipt). Channel
         // broadcasts and DM gift wraps do NOT echo to the sender, so complete them on OK.
@@ -610,9 +597,8 @@ export class AppRuntime {
           await this.confirmDelivery(event.id);
         }
       } else {
-        if (result?.message && ERROR_SURFACING_KINDS.has(event.kind)) {
-          this._lastPublishError = result.message;
-        }
+        // A failed publish surfaces per-item via the outbox status (the "failed / Retry / Cancel"
+        // indicator on the post itself) — there is no global error banner.
         await this.outbox.markFailed(event.id);
       }
     } catch {
@@ -666,18 +652,42 @@ export class AppRuntime {
   }
 
   /**
+   * Moderation/config trust root for the ACTIVE community, as an npub.
+   *
+   * Prefers the organizer carried in the join code (`EnrolledCommunity.organizerPubkey`, loaded
+   * into `activeOrganizerPubkey`) so every community the device joins is governed by ITS OWN
+   * organizer — nothing community-specific is baked into the build. Falls back to the optional
+   * build-time `deps.organizerNpub` (a white-label single-community pin; normally undefined).
+   *
+   * Returned as an npub because organizerConfig.ts decodes npub→hex internally. This is the
+   * single source of truth used by every organizer-config read below; it MUST match the key the
+   * live-config path (handleIncomingEvent) accepts events from, or the dashboard's moderator
+   * roster / limits / branding silently never apply.
+   */
+  private organizerNpub(): string | undefined {
+    if (this.activeOrganizerPubkey) {
+      try {
+        return nip19.npubEncode(this.activeOrganizerPubkey);
+      } catch {
+        // Malformed stored pubkey — fall through to the build-time fallback.
+      }
+    }
+    return this.deps.organizerNpub;
+  }
+
+  /**
    * Current moderator roster: the organizer's dynamically published roster when present
    * (community-code v2), otherwise the build-time fallback. Recomputed on each read so a
    * freshly-received grant/withdraw takes effect without restart.
    */
   private moderatorNpubs(): readonly string[] {
+    const org = this.organizerNpub();
     const base =
-      currentModerators(this.deps.store, this.deps.organizerNpub) ??
+      currentModerators(this.deps.store, org) ??
       this.deps.moderators ??
       MODERATOR_NPUBS;
     // The organizer is the moderation trust root — always an admin (gets mod actions and may
     // author the community guide), even when not explicitly listed in their own roster.
-    const org = this.deps.organizerNpub;
     if (!org) return base;
     return base.includes(org) ? base : [org, ...base];
   }
@@ -690,7 +700,7 @@ export class AppRuntime {
    */
   checkLimit(category: LimitCategory): string | null {
     if (!this.myPubkey) return null;
-    const limits = currentLimits(this.deps.store, this.deps.organizerNpub);
+    const limits = currentLimits(this.deps.store, this.organizerNpub());
     if (!limits) return null;
     if (limits.exemptModerators && isModerator(this.myPubkey, this.moderatorNpubs())) {
       return null;
@@ -701,12 +711,12 @@ export class AppRuntime {
 
   /** Organizer community config (branding, defaults, announcement) for the active community. */
   getCommunityConfig(): CommunityConfig | undefined {
-    return currentCommunityConfig(this.deps.store, this.deps.organizerNpub);
+    return currentCommunityConfig(this.deps.store, this.organizerNpub());
   }
 
   /** Governance knobs (newcomer window + channel-create rule). */
   getGovernance(): Governance | undefined {
-    return currentGovernance(this.deps.store, this.deps.organizerNpub);
+    return currentGovernance(this.deps.store, this.organizerNpub());
   }
 
   /**
@@ -716,7 +726,7 @@ export class AppRuntime {
    */
   checkModLimit(action: string): string | null {
     if (!this.myPubkey) return null;
-    const cap = currentModLimits(this.deps.store, this.deps.organizerNpub)?.[action];
+    const cap = currentModLimits(this.deps.store, this.organizerNpub())?.[action];
     if (!cap || (!cap.daily && !cap.weekly)) return null;
     if (this.activeOrganizerPubkey && this.myPubkey === this.activeOrganizerPubkey) return null;
     const nowSec = Math.floor(Date.now() / 1000);
@@ -761,7 +771,7 @@ export class AppRuntime {
           : false,
       modScopes:
         this.enrolled && this.myPubkey && isModerator(this.myPubkey, moderators)
-          ? scopesFor(this.myPubkey, currentPermissions(this.deps.store, this.deps.organizerNpub))
+          ? scopesFor(this.myPubkey, currentPermissions(this.deps.store, this.organizerNpub()))
           : [],
       sendStatus: this.outbox.statuses(),
       tagPolicy: this.tagPolicy,
@@ -771,8 +781,7 @@ export class AppRuntime {
       ranking: this.ranking,
       allowVoice:
         this.enrolled &&
-        currentLimits(this.deps.store, this.deps.organizerNpub)?.allowVoice === true,
-      lastPublishError: this._lastPublishError,
+        currentLimits(this.deps.store, this.organizerNpub())?.allowVoice === true,
       bookmarkedPostIds: this.enrolled ? bookmarkedPostIds(this.deps.store, this.myPubkey) : [],
       lockedPostIds: overlay ? [...overlay.lockedPostIds] : [],
       pinnedPostIds: overlay ? [...overlay.pinnedPostIds] : [],
@@ -1347,9 +1356,11 @@ export class AppRuntime {
   }
 
   /** Submit a NIP-56 user report (kind-1984) to the relay for organizer review. */
-  async reportPost(postId: string, authorPubkey: string, reportType: ReportType = 'other', reason?: string): Promise<void> {
+  async reportPost(postId: string, authorPubkey: string, reasonId = 'other', note?: string): Promise<void> {
     if (!this.identity) return;
-    const unsigned = buildRemoveReport(postId, {authorPubkey, reportType, reason});
+    // `reasonId` is an organizer reason-bucket id (RemovalSheet picks from snapshot.reasons), so a
+    // member report aggregates under the same buckets the moderator queue + mod log resolve.
+    const unsigned = buildRemoveReport(postId, {authorPubkey, reasonId, note});
     const event = await this.identity.sign(unsigned);
     await this.deliver(event);
   }
@@ -1658,9 +1669,14 @@ export class AppRuntime {
     return this.myPubkey ? isGroupOwnerOf(this.deps.store, groupId, this.myPubkey) : false;
   }
 
-  /** Group chat messages (kind 9) from cache, oldest first. */
+  /** Group chat messages (kind 9) from cache, oldest first, minus community-moderator hides. */
   getGroupMessages(groupId: string): Event[] {
-    return groupChatMessagesOf(this.deps.store, groupId);
+    const msgs = groupChatMessagesOf(this.deps.store, groupId);
+    // Honour the organizer-rooted moderator roster here too: a message a community moderator hid
+    // (or whose author they muted) must not render in a group/broadcast view any more than it does
+    // in the feed or a public channel. Without this, group/broadcast content was unmoderated.
+    const hides = moderatorHides(this.deps.store, this.moderatorNpubs());
+    return msgs.filter(m => !isModeratorHidden(m, hides));
   }
 
   /** Open a group's scoped relay subscription (chat + state) while its view is on screen. */
@@ -1816,6 +1832,9 @@ export class AppRuntime {
   /** Switch the active community (persists; caller is responsible for relay reconnect). */
   async switchCommunity(id: string): Promise<void> {
     await this.communities?.setActive(id);
+    // Re-load the new community's organizer + cached policy so moderation, labels, post rules,
+    // reasons and ranking switch with it (the organizer trust root is per-community).
+    await this.loadActiveCommunityPolicy();
     this.emit();
   }
 
@@ -1895,6 +1914,10 @@ export class AppRuntime {
     // Record the community (relay + organizer identity) and make it active, so the app talks
     // to this community's relay rather than the build-time default.
     await this.communities?.upsert(toEnrolledCommunity(session.community));
+    // Adopt this community's organizer as the moderation/config trust root immediately (no restart):
+    // sets activeOrganizerPubkey so the relay subscription plan asks for THIS organizer's config and
+    // every organizer-config read resolves to it.
+    await this.loadActiveCommunityPolicy();
     await this.pins.setPins(standardPin, duressPin);
     // Persist the identity gradient chosen during onboarding (editable later from the profile).
     if (gradient) await this.gradients.setMyGradient(gradient);
