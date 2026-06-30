@@ -155,16 +155,6 @@ export interface AppShellProps {
   onGetBlossomEndpoint?: () => string;
   /** Persist a new Blossom upload endpoint. */
   onSetBlossomEndpoint?: (url: string) => void;
-  /** Live bootstrap progress (percent + transport) for the connecting overlay. */
-  bootstrapProgress?: import('../tor/types').TorProgress | null;
-  /** Whether a user-visible connect is in flight (gates the connecting overlay). */
-  showConnecting?: boolean;
-  /** Re-run the connect cascade under the current prefs (overlay Retry + on-launch). */
-  onReconnect?: () => void;
-  /** Dismiss the overlay and open Settings so the user can pick a different mode. */
-  onOpenConnectionSettings?: () => void;
-  /** Register a callback that opens the Settings modal (invoked by onOpenConnectionSettings). */
-  registerOpenSettings?: (open: () => void) => void;
   /** Read the user's Tor connection preferences (mode + advanced). */
   onGetConnectionPrefs?: () => import('../tor/torSettings').TorConnectionPrefs;
   /** Persist new Tor connection prefs AND reconnect under them. */
@@ -320,7 +310,6 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onSetBlossomEndpoint={props.onSetBlossomEndpoint}
           onGetConnectionPrefs={props.onGetConnectionPrefs}
           onApplyConnectionPrefs={props.onApplyConnectionPrefs}
-          registerOpenSettings={props.registerOpenSettings}
           tagPolicy={props.tagPolicy}
           labels={props.labels}
           postRules={props.postRules}

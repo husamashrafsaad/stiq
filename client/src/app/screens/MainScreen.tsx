@@ -192,8 +192,6 @@ export interface MainScreenProps {
   onGetConnectionPrefs?: () => import('../../tor/torSettings').TorConnectionPrefs;
   /** Persist new Tor connection prefs AND reconnect under them. */
   onApplyConnectionPrefs?: (prefs: import('../../tor/torSettings').TorConnectionPrefs) => void;
-  /** Register a callback that opens the Settings modal (used by the connecting overlay). */
-  registerOpenSettings?: (open: () => void) => void;
   /** Active community's tag policy (organizer-defined). */
   tagPolicy?: import('../../feed/tagPolicy').TagPolicy;
   /** Organizer-defined post labels (composer picker + feed/detail chips). */
@@ -335,7 +333,6 @@ export function MainScreen({
   onSetBlossomEndpoint,
   onGetConnectionPrefs,
   onApplyConnectionPrefs,
-  registerOpenSettings,
   tagPolicy,
   labels = DEFAULT_LABELS,
   postRules = DEFAULT_POST_RULES,
@@ -377,10 +374,6 @@ export function MainScreen({
   pinnedPostIds = [],
 }: MainScreenProps): React.JSX.Element {
   const [settingsOpen, setSettingsOpen] = useState(false);
-  // Let the app-level connecting overlay open Settings (→ Connection) on a failed connection.
-  useEffect(() => {
-    registerOpenSettings?.(() => setSettingsOpen(true));
-  }, [registerOpenSettings]);
   const [keyBackupOpen, setKeyBackupOpen] = useState(false);
   const [tab, setTab] = useState<Tab>('feed');
   const feedListRef = useRef<FlatList<FeedItem>>(null);

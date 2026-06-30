@@ -55,7 +55,7 @@ import {
   PREFERRED_TRANSPORT,
   pickRandom,
 } from './src/tor/bridges';
-import type {TransportType, TorProgress} from './src/tor/types';
+import type {TransportType} from './src/tor/types';
 import {
   customBridgesForTransport,
   DEFAULT_TOR_PREFS,
@@ -132,11 +132,6 @@ const INITIAL: AppSnapshot = {
 
 function App(): React.JSX.Element {
   const [connection, setConnection] = useState<ConnectionState>('disconnected');
-  // Live bootstrap progress (percent + transport) for the connecting overlay; null between attempts.
-  const [bootstrapProgress, setBootstrapProgress] = useState<TorProgress | null>(null);
-  // Whether a user-visible connect is in flight: true at launch and after an explicit mode change /
-  // retry, reset to false once connected. Gates the overlay so it never flashes on silent recovers.
-  const [showConnecting, setShowConnecting] = useState(true);
   const [snapshot, setSnapshot] = useState<AppSnapshot>(INITIAL);
   // A moderator/channel-owner hide is pending a reason pick (drives the RemovalSheet).
   const [pendingRemoval, setPendingRemoval] = useState<
@@ -164,9 +159,6 @@ function App(): React.JSX.Element {
   // Set during setup() — a FULL Tor restart under the freshly-saved connection prefs (used when the
   // user changes mode in Settings, or hits Retry on the connecting overlay).
   const applyTorPrefsRef = useRef<(() => void) | null>(null);
-  // Registered by MainScreen — opens the Settings modal (used by the connecting overlay's
-  // "Connection settings" action). Null while MainScreen isn't mounted (e.g. onboarding).
-  const openSettingsRef = useRef<(() => void) | null>(null);
 
   // Deep-link handler: a scanned join-code QR (stiq://join?c=<code>) launches the app and
   // prefills the onboarding code field. (The credential response travels inside the automatic
@@ -781,7 +773,6 @@ function App(): React.JSX.Element {
         activeTier = -1;
         relayFailureStreak = 0;
         desiredConnected = true;
-        setShowConnecting(true);
         // If a cascade is mid-flight, ask it to re-loop under the new prefs (the single-flight
         // guard would drop a fresh runCascade()). Otherwise runCascade() below starts one.
         rerunRequested = cascadeRunning;
@@ -958,12 +949,6 @@ function App(): React.JSX.Element {
       const unsubscribeTor = manager.onChange(state => {
         setConnection(state);
 
-        if (state === 'connected') {
-          // Tor is up — auto-dismiss the connecting overlay and clear stale progress.
-          setShowConnecting(false);
-          setBootstrapProgress(null);
-        }
-
         // Step 5: when Tor finishes bootstrapping, open the relay WebSocket through it.
         if (state === 'connected' && relay === null) {
           startRelay();
@@ -983,14 +968,12 @@ function App(): React.JSX.Element {
         }
       });
 
-      const unsubscribeProgress = manager.onProgress(p => setBootstrapProgress(p));
       const unsubscribeRuntime = runtime.subscribe(setSnapshot);
 
       cleanups.push(() => {
         relay?.close();
         relay = null;
         unsubscribeTor();
-        unsubscribeProgress();
         unsubscribeRuntime();
         runtime.dispose();
         runtimeRef.current = null;
@@ -1292,11 +1275,6 @@ function App(): React.JSX.Element {
         void runtimeRef.current?.setTorConnectionPrefs(prefs);
         applyTorPrefsRef.current?.();
       }}
-      onReconnect={() => applyTorPrefsRef.current?.()}
-      onOpenConnectionSettings={() => { setShowConnecting(false); openSettingsRef.current?.(); }}
-      registerOpenSettings={fn => { openSettingsRef.current = fn; }}
-      bootstrapProgress={bootstrapProgress}
-      showConnecting={showConnecting}
     />
     <RemovalSheet
       visible={!!pendingRemoval}
