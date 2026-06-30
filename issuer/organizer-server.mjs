@@ -29,7 +29,27 @@ const BIND = process.env.STIQ_BIND || '127.0.0.1';
 // client's ENROLL_POW_DIFFICULTY.
 const ENROLL_POW = parseInt(process.env.STIQ_ENROLL_POW ?? '12', 10);
 
-const RELAY_ONION  = 'ws://3uuljqeievngydytuwjxviz4wjf3pjajqpxjv722pnjtbym5jq7iayyd.onion';
+// The relay's Tor onion is generated fresh on each community's box (deploy/stiq-up.sh reads it
+// from /var/lib/tor/stiq-relay/hostname). Resolve it dynamically so the SAME dashboard code runs
+// for every community without editing this file:
+//   1. STIQ_RELAY_ONION env (set by the systemd unit the installer writes), else
+//   2. relay_onion.txt next to this file (written by the installer), else
+//   3. the legacy hardcoded onion (back-compat for the original community).
+// Accepts a bare "<hash>.onion" or a full "ws://<hash>.onion" and normalizes to a ws:// URL.
+function resolveRelayOnion() {
+  const FALLBACK = 'ws://3uuljqeievngydytuwjxviz4wjf3pjajqpxjv722pnjtbym5jq7iayyd.onion';
+  let raw = (process.env.STIQ_RELAY_ONION || '').trim();
+  if (!raw) {
+    try {
+      const f = readFileSync(join(__dirname, 'relay_onion.txt'), 'utf8').trim();
+      if (f) raw = f;
+    } catch { /* no file — fall through to the legacy constant */ }
+  }
+  if (!raw) raw = FALLBACK;
+  if (!/^wss?:\/\//.test(raw)) raw = 'ws://' + raw;        // bare hostname → ws:// URL
+  return raw.replace(/\/+$/, '');                          // trim any trailing slash
+}
+const RELAY_ONION  = resolveRelayOnion();
 // Where organizer config (roster + limits + tag policy) is published. Defaults to the onion; set
 // RELAY_WS to a directly-reachable ws (e.g. ws://127.0.0.1:3334 when co-located, or an SSH tunnel)
 // so the dashboard host — which has no Tor — can reach the relay.
@@ -411,8 +431,12 @@ function serveFile(res, filePath, contentType) {
 // When STIQ_ORG_PASSWORD is set, every request needs a valid session cookie obtained via
 // POST /api/login. With no password set, the server runs in LOCAL-ONLY mode (no auth) — safe
 // only on 127.0.0.1. The blind-sign RSA key and organizer Nostr key live here, so when the
-// dashboard is exposed (STIQ_BIND != loopback) a password is mandatory.
+// dashboard is exposed a password is mandatory. "Exposed" means either a non-loopback bind
+// (STIQ_BIND != loopback) OR a Tor onion in front of the loopback bind: the installer sets
+// STIQ_REQUIRE_PASSWORD=1 when it provisions the dashboard onion, since the bind stays
+// loopback in that case and the non-loopback check below would not otherwise fire.
 const ORG_PASSWORD = process.env.STIQ_ORG_PASSWORD || '';
+const REQUIRE_PASSWORD = process.env.STIQ_REQUIRE_PASSWORD === '1' || process.env.STIQ_REQUIRE_PASSWORD === 'true';
 const sessions = new Set();
 
 function constantTimeEqual(a, b) {
@@ -768,11 +792,15 @@ const server = createServer(async (req, res) => {
   res.writeHead(404); res.end('Not found');
 });
 
-// Safety: refuse to expose the dashboard (non-loopback bind) without a password — the RSA
-// issuer key and organizer Nostr key live in this process.
+// Safety: refuse to expose the dashboard without a password — the RSA issuer key and organizer
+// Nostr key live in this process. "Exposed" = a non-loopback bind, OR a Tor onion in front of a
+// loopback bind (STIQ_REQUIRE_PASSWORD=1, set by the installer when it provisions the dashboard
+// onion). Tor client-authorization already gates who can resolve the onion; the password is the
+// second, app-layer factor (defense in depth).
 const isLoopback = BIND === '127.0.0.1' || BIND === '::1' || BIND === 'localhost';
-if (!isLoopback && !ORG_PASSWORD) {
-  console.error('Refusing to bind ' + BIND + ' without STIQ_ORG_PASSWORD set. Set a password to host this dashboard.');
+if ((!isLoopback || REQUIRE_PASSWORD) && !ORG_PASSWORD) {
+  const why = isLoopback ? 'the dashboard onion is enabled (STIQ_REQUIRE_PASSWORD=1)' : 'bind ' + BIND + ' is not loopback';
+  console.error('Refusing to start: ' + why + ' but STIQ_ORG_PASSWORD is not set. The issuer + organizer keys live here — set a password to expose the dashboard.');
   process.exit(1);
 }
 
