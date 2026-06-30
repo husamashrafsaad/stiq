@@ -18,6 +18,10 @@ import type {DirectMessage} from '../dm';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {ChatBubble, QuotedReply, SwipeToReply, shortNpub} from '../../channels/components/primitives';
+import {VoiceComposer} from '../../feed/components/VoiceComposer';
+import {encodeInlineVoice, inlineVoiceSummary} from '../../feed/voice';
+import type {DraftStoreApi, DraftLocation} from '../../feed/drafts';
+import {useInProgressDraft} from '../../feed/useInProgressDraft';
 import type {GradientSpec} from '../../media/gradient';
 
 export interface ConversationViewProps {
@@ -45,6 +49,10 @@ export interface ConversationViewProps {
   onOpenSaved?: () => void;
   /** Npub override for the peer (else `conversation.peerNpub`). */
   peerNpub?: string;
+  /** Organizer allows voice — shows the 🎙️ in the composer to embed a clip inline (No.9). */
+  allowVoice?: boolean;
+  /** Persists the in-progress message so an unsent draft is restored on reopen (No.7). */
+  draftStore?: DraftStoreApi;
 }
 
 export function ConversationView({
@@ -59,8 +67,11 @@ export function ConversationView({
   onBlock,
   onUnblock,
   peerNpub,
+  allowVoice,
+  draftStore,
 }: ConversationViewProps): React.JSX.Element {
   const [draft, setDraft] = useState('');
+  const [voiceOpen, setVoiceOpen] = useState(false);
   const [muted, setMuted] = useState(false);
   const [detailOpen, setDetailOpen] = useState(false);
   /** When set, the composer is replying to this message (swipe-to-reply). */
@@ -88,10 +99,28 @@ export function ConversationView({
     void toggleMute(muteId).then(setMuted);
   };
 
+  // In-progress message autosave (No.7): an unsent draft persists per DM peer and is restored on
+  // reopen. DMs have no edit mode, so every keystroke persists into the slot.
+  const draftLoc = useMemo<DraftLocation>(
+    () => ({
+      kind: 'channel',
+      channelId: conversation.peer,
+      channelType: 'dm',
+      channelName: peerDisplayName ?? shortNpub(peerNpub ?? conversation.peerNpub),
+    }),
+    [conversation.peer, conversation.peerNpub, peerDisplayName, peerNpub],
+  );
+  const slot = useInProgressDraft(draftStore, draftLoc);
+  useEffect(() => {
+    void slot.load().then(c => { if (c != null) setDraft(c); });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const send = (): void => {
     if (draft.trim()) {
       onSend(draft, replyingTo?.id);
       setReplyingTo(null);
+      slot.clear();
       setDraft('');
     }
   };
@@ -110,7 +139,7 @@ export function ConversationView({
     setReplyingTo({
       id: msg.id,
       name: quoteName(msg),
-      text: decodeNameHeader(msg.text).text.replace(/\s+/g, ' ').trim(),
+      text: inlineVoiceSummary(decodeNameHeader(msg.text).text),
     });
   };
 
@@ -166,7 +195,7 @@ export function ConversationView({
                 <QuotedReply
                   tone={mine ? 'onAccent' : 'default'}
                   name={parent ? quoteName(parent) : 'Message'}
-                  text={parent ? decodeNameHeader(parent.text).text.replace(/\s+/g, ' ').trim() : ''}
+                  text={parent ? inlineVoiceSummary(decodeNameHeader(parent.text).text) : ''}
                 />
               );
             }
@@ -208,16 +237,31 @@ export function ConversationView({
           <TextInput
             style={s.input}
             value={draft}
-            onChangeText={setDraft}
+            onChangeText={v => { setDraft(v); slot.persist(v); }}
             placeholder="Message…"
             placeholderTextColor={colors.textMuted}
             multiline
             blurOnSubmit={false}
           />
+          {allowVoice && (
+            <Pressable style={s.savedBtn} onPress={() => setVoiceOpen(true)} accessibilityLabel="record voice message">
+              <Text style={s.savedBtnText}>🎙️</Text>
+            </Pressable>
+          )}
           <Pressable style={s.sendBtn} onPress={send} accessibilityLabel="send-dm">
             <Text style={s.sendBtnText}>↑</Text>
           </Pressable>
         </View>
+        {allowVoice && (
+          <VoiceComposer
+            visible={voiceOpen}
+            onClose={() => setVoiceOpen(false)}
+            onSend={voice => {
+              setDraft(d => `${d}${d && !/\s$/.test(d) ? ' ' : ''}${encodeInlineVoice(voice)} `);
+              setVoiceOpen(false);
+            }}
+          />
+        )}
         </View>
       )}
 

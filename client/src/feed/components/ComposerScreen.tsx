@@ -9,9 +9,8 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {
   Alert,
-  KeyboardAvoidingView,
+  Dimensions,
   Modal,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -35,21 +34,15 @@ import {
   type PostKind,
 } from '../postRules';
 import {DEFAULT_TAG_POLICY, type TagPolicy} from '../tagPolicy';
-import {launchImageLibrary} from 'react-native-image-picker';
-import {FormatToolbar} from './FormatToolbar';
-import {PostBody} from './PostBody';
+import {RichEditor, type RichEditorHandle} from './RichEditor';
+import {VoiceComposer} from './VoiceComposer';
+import {encodeInlineVoice} from '../voice';
 import {Icon} from '../../ui/icons';
-import {newOptionId} from '../polls';
-import type {ImageMeta} from '../../nostr/imeta';
 
 export interface ComposerScreenProps {
   visible: boolean;
   onClose: () => void;
   onSubmit: (content: string, tags: string[], title?: string, label?: PostLabel, contentWarning?: string) => void;
-  /** Publish a NIP-88 poll instead of a post. */
-  onCreatePoll?: (question: string, options: {id: string; label: string}[], type: 'singlechoice' | 'multiplechoice', endsAt?: number) => void;
-  /** Upload a picked image (base64) over Tor; returns its NIP-94 imeta. Absent → no image button. */
-  onUploadImage?: (base64: string) => Promise<ImageMeta>;
   draftStore?: DraftStoreApi;
   /** Pre-fill from a saved draft. */
   initialDraft?: Draft;
@@ -65,6 +58,10 @@ export interface ComposerScreenProps {
   savedPosts?: {id: string; title: string; snippet: string; name?: string; gradient?: GradientSpec | null}[];
   /** Remove a post from the saved list (the ✕ on a Saved-picker row). */
   onRemoveSaved?: (id: string) => void;
+  /** No.5: when set, the composer is promoting a channel post to the feed — shows this banner. */
+  promoteNote?: string;
+  /** No.9: when set, shows a 🎙️ button that records an inline voice clip embedded into the body. */
+  allowVoice?: boolean;
 }
 
 const AUTOSAVE_DEBOUNCE_MS = 800;
@@ -73,8 +70,6 @@ export function ComposerScreen({
   visible,
   onClose,
   onSubmit,
-  onCreatePoll,
-  onUploadImage,
   draftStore,
   initialDraft,
   tagPolicy = DEFAULT_TAG_POLICY,
@@ -83,23 +78,24 @@ export function ComposerScreen({
   myGradient,
   savedPosts = [],
   onRemoveSaved,
+  promoteNote,
+  allowVoice,
 }: ComposerScreenProps): React.JSX.Element {
-  const [uploading, setUploading] = useState(false);
   const [savedPickerOpen, setSavedPickerOpen] = useState(false);
   const [title, setTitle] = useState(initialDraft?.title ?? '');
   const [content, setContent] = useState(initialDraft?.content ?? '');
   const [tagDraft, setTagDraft] = useState('');
   const [tags, setTags] = useState<string[]>(initialDraft?.tags ?? []);
-  const [selection, setSelection] = useState({start: 0, end: 0});
   const [label, setLabel] = useState<PostLabel | undefined>(undefined);
   const [linkDialogOpen, setLinkDialogOpen] = useState(false);
   const [linkTitle, setLinkTitle] = useState('');
   const [linkUrl, setLinkUrl] = useState('');
-  const [showPreview, setShowPreview] = useState(false);
-  // Poll mode (NIP-88): body text is the question; options live here.
-  const [pollMode, setPollMode] = useState(false);
-  const [pollOptions, setPollOptions] = useState<string[]>(['', '']);
-  const [pollMulti, setPollMulti] = useState(false);
+  const [voiceOpen, setVoiceOpen] = useState(false);
+  // The RichEditor manages its own selection/toolbar; the host drives it imperatively (link/embeds/voice).
+  const edRef = useRef<RichEditorHandle>(null);
+  // Progressive disclosure (No.3): a titleless post follows tweet-like rules; tapping "Add a title"
+  // promotes the inline box into the article editor (title + label) without it becoming a full page.
+  const [titleShown, setTitleShown] = useState(Boolean(initialDraft?.title));
   // Content warning (NIP-36): when enabled, adds a content-warning tag and the reason text.
   const [cwMode, setCwMode] = useState(false);
   const [cwText, setCwText] = useState('');
@@ -114,12 +110,8 @@ export function ComposerScreen({
       setTags([]);
       setTagDraft('');
       setLabel(undefined);
-      setPollMode(false);
-      setPollOptions(['', '']);
-      setPollMulti(false);
       setCwMode(false);
       setCwText('');
-      setShowPreview(false);
       draftId.current = newDraftId();
     }
     if (visible && initialDraft) {
@@ -184,29 +176,9 @@ export function ComposerScreen({
     scheduleSave(title, content, next);
   };
 
-  /**
-   * Wrap the current text selection with a Markdown marker (e.g. ** for bold). With no
-   * selection, inserts the marker pair at the caret so the user can type inside it.
-   */
-  const wrapSelection = (left: string, right: string = left): void => {
-    const {start, end} = selection;
-    setContent(prev => {
-      const s = Math.max(0, Math.min(start, prev.length));
-      const e = Math.max(s, Math.min(end, prev.length));
-      const sel = prev.slice(s, e);
-      const next = `${prev.slice(0, s)}${left}${sel}${right}${prev.slice(e)}`;
-      scheduleSave(title, next, tags);
-      return next;
-    });
-  };
-
-  const hasSelection = selection.end > selection.start;
-
-  /** Insert a [title](url) Markdown link at the caret (using the selection as title if present). */
+  /** Open the link dialog (collects title + URL); insertion is driven through the editor ref. */
   const openLinkDialog = (): void => {
-    const {start, end} = selection;
-    const sel = content.slice(Math.min(start, end), Math.max(start, end));
-    setLinkTitle(sel);
+    setLinkTitle('');
     setLinkUrl('');
     setLinkDialogOpen(true);
   };
@@ -216,66 +188,22 @@ export function ComposerScreen({
     if (!url) return;
     if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
     const linkLabel = linkTitle.trim() || url;
-    const markdown = `[${linkLabel}](${url})`;
-    setContent(prev => {
-      const sIdx = Math.max(0, Math.min(selection.start, selection.end, prev.length));
-      const eIdx = Math.min(Math.max(selection.start, selection.end), prev.length);
-      const next = `${prev.slice(0, sIdx)}${markdown}${prev.slice(eIdx)}`;
-      scheduleSave(title, next, tags);
-      return next;
-    });
+    edRef.current?.insertLink(linkLabel, url);
     setLinkDialogOpen(false);
     setLinkTitle('');
     setLinkUrl('');
   };
 
-  /** Insert a reference embed to a saved post: a nostr:nevent the renderer turns into a card. */
+  /** Insert a reference embed to a saved post: a nostr:nevent the editor renders as an atomic chip. */
   const insertSavedEmbed = (postId: string): void => {
     let uri: string;
     try { uri = `nostr:${nip19.neventEncode({id: postId})}`; }
     catch { setSavedPickerOpen(false); return; }
-    setContent(prev => {
-      const next = `${prev}${prev && !prev.endsWith('\n') ? '\n\n' : ''}${uri}\n`;
-      scheduleSave(title, next, tags);
-      return next;
-    });
+    edRef.current?.insertToken(uri);
     setSavedPickerOpen(false);
   };
 
-  /** Pick an image, upload it over Tor (EXIF-stripped, hashed, BlurHashed), insert markdown. */
-  const pickAndUploadImage = async (): Promise<void> => {
-    if (!onUploadImage || uploading) return;
-    try {
-      const res = await launchImageLibrary({mediaType: 'photo', includeBase64: true, selectionLimit: 1});
-      const asset = res.assets?.[0];
-      if (!asset?.base64) return;
-      setUploading(true);
-      const meta = await onUploadImage(asset.base64);
-      const alt = (asset.fileName ?? 'image').replace(/[[\]()]/g, '');
-      setContent(prev => {
-        const next = `${prev}${prev && !prev.endsWith('\n') ? '\n' : ''}![${alt}](${meta.url})\n`;
-        scheduleSave(title, next, tags);
-        return next;
-      });
-    } catch (e) {
-      Alert.alert('Upload failed', e instanceof Error ? e.message : 'Could not upload image');
-    } finally {
-      setUploading(false);
-    }
-  };
-
-  const filledPollOptions = pollOptions.map(o => o.trim()).filter(Boolean);
-
   const handlePublish = (): void => {
-    if (pollMode) {
-      if (!content.trim() || filledPollOptions.length < 2 || !onCreatePoll) return;
-      const options = filledPollOptions.map(label => ({id: newOptionId(), label}));
-      onCreatePoll(content.trim(), options, pollMulti ? 'multiplechoice' : 'singlechoice');
-      if (saveTimer.current) clearTimeout(saveTimer.current);
-      void draftStore?.delete(draftId.current);
-      onClose();
-      return;
-    }
     if (!content.trim() && !title.trim()) return;
     if (saveTimer.current) clearTimeout(saveTimer.current);
     // Delete draft on successful publish
@@ -331,65 +259,86 @@ export function ComposerScreen({
 
   // Soft enforcement of the organizer's per-post-type rules (min/max length + label-required).
   const postKind: PostKind = title.trim() ? 'article' : 'note';
-  const violations =
-    pollMode ? [] : evaluatePost({kind: postKind, body: content, label: label ?? null}, postRules);
+  const violations = evaluatePost({kind: postKind, body: content, label: label ?? null}, postRules);
 
-  const canPublish = pollMode
-    ? Boolean(content.trim()) && filledPollOptions.length >= 2 && Boolean(onCreatePoll)
-    : Boolean(content.trim() || title.trim()) && violations.length === 0;
+  const canPublish = Boolean(content.trim() || title.trim()) && violations.length === 0;
 
+  if (!visible) return <></>;
+  // The composer is an inline panel pinned atop the feed (No.3) — NOT a full page. It grows with
+  // content up to a bounded height, then its body scrolls internally so the feed stays usable below.
+  const maxPanelHeight = Math.round(Dimensions.get('window').height * 0.66);
   return (
-    <Modal visible={visible} animationType="slide" presentationStyle="fullScreen">
-      <KeyboardAvoidingView
-        style={s.root}
-        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
-        {/* Header */}
-        <View style={s.header}>
-          <Pressable onPress={handleCancel} hitSlop={8}>
-            <Text style={s.headerCancel}>Cancel</Text>
-          </Pressable>
-          <Text style={s.headerTitle}>New post</Text>
-          <View style={s.headerActions}>
-            {draftStore && (
-              <Pressable onPress={handleSaveDraft} hitSlop={8} disabled={!canPublish}>
-                <Text style={[s.headerSave, !canPublish && s.headerPublishDisabled]}>Save draft</Text>
-              </Pressable>
-            )}
-            <Pressable
-              style={[s.publishBtn, !canPublish && s.publishBtnDisabled]}
-              onPress={handlePublish}
-              disabled={!canPublish}
-              hitSlop={8}>
-              <Text style={s.headerPublish}>Publish</Text>
+    <View style={[s.inlineRoot, {maxHeight: maxPanelHeight}]}>
+      {/* Header */}
+      <View style={s.header}>
+        <Pressable onPress={handleCancel} hitSlop={8}>
+          <Text style={s.headerCancel}>Cancel</Text>
+        </Pressable>
+        <Text style={s.headerTitle}>{promoteNote ? 'Enable replies' : postKind === 'article' ? 'New article' : 'New post'}</Text>
+        <View style={s.headerActions}>
+          {draftStore && (
+            <Pressable onPress={handleSaveDraft} hitSlop={8} disabled={!canPublish}>
+              <Text style={[s.headerSave, !canPublish && s.headerPublishDisabled]}>Save draft</Text>
             </Pressable>
-          </View>
+          )}
+          <Pressable
+            style={[s.publishBtn, !canPublish && s.publishBtnDisabled]}
+            onPress={handlePublish}
+            disabled={!canPublish}
+            hitSlop={8}>
+            <Text style={s.headerPublish}>Publish</Text>
+          </Pressable>
         </View>
+      </View>
 
-        {/* Posting context — who & where */}
-        <View style={s.context}>
-          <GradientAvatar gradient={myGradient} seed="me" size={30} />
-          <Text style={s.contextText}>
-            Posting to <Text style={s.contextStrong}>the community</Text> · anonymously
-          </Text>
+      {/* Posting context — who & where */}
+      <View style={s.context}>
+        <GradientAvatar gradient={myGradient} seed="me" size={26} />
+        <Text style={s.contextText}>
+          Posting to <Text style={s.contextStrong}>the community</Text> · anonymously
+        </Text>
+      </View>
+
+      {promoteNote && (
+        <View style={s.promoteNote}>
+          <Text style={s.promoteNoteText}>💬 {promoteNote}</Text>
         </View>
+      )}
 
-        <ScrollView style={s.body} keyboardShouldPersistTaps="handled">
-          <View style={s.editorCard}>
-          {/* Optional title */}
-          <TextInput
-            style={s.titleInput}
-            placeholder="Add a title…  optional"
-            placeholderTextColor={colors.textMuted}
-            value={title}
-            onChangeText={handleTitleChange}
-            returnKeyType="next"
-          />
+      <ScrollView style={[s.body, {maxHeight: maxPanelHeight - 96}]} keyboardShouldPersistTaps="handled">
+        <View style={s.editorCard}>
+          {/* Title (No.3): hidden in tweet mode; an "Add a title" affordance promotes the box into
+              the article editor in place. A titleless post follows the tweet-like rules. */}
+          {titleShown ? (
+            <View style={s.titleRow}>
+              <TextInput
+                style={s.titleInput}
+                placeholder="Title…"
+                placeholderTextColor={colors.textMuted}
+                value={title}
+                onChangeText={handleTitleChange}
+                returnKeyType="next"
+                autoFocus
+              />
+              <Pressable
+                hitSlop={8}
+                onPress={() => { setTitleShown(false); if (title) handleTitleChange(''); }}
+                accessibilityLabel="remove-title">
+                <Text style={s.titleRemove}>✕</Text>
+              </Pressable>
+            </View>
+          ) : (
+            <Pressable style={s.addTitleBtn} onPress={() => setTitleShown(true)}>
+              <Text style={s.addTitleText}>＋ Add a title — write an article</Text>
+            </Pressable>
+          )}
 
-          {/* Post-type labels (organizer-defined) */}
-          {labels.length > 0 && (
+          {/* Post-type labels (organizer-defined) — articles only. A titleless post follows the
+              tweet-like rules and never carries a label; a titled post is an article and may. */}
+          {labels.length > 0 && postKind === 'article' && (
             <View style={s.labelSection}>
               <Text style={s.labelHint}>
-                Label{postRules[postKind].labelRequired ? ' (required)' : ' (optional)'}
+                Article label{postRules[postKind].labelRequired ? ' (required)' : ' (optional)'}
               </Text>
               <View style={s.labelRow}>
                 {labels.map(l => {
@@ -423,7 +372,7 @@ export function ComposerScreen({
             </View>
           ) : null}
 
-          {/* Insert toolbar: link, poll, and a published-preview toggle */}
+          {/* Insert toolbar: link, saved embed, voice (optional), content warning */}
           <View style={s.insertRow}>
             <Pressable style={s.linkInsertBtn} onPress={openLinkDialog}>
               <View style={{flexDirection: 'row', alignItems: 'center', gap: 7}}>
@@ -431,32 +380,20 @@ export function ComposerScreen({
                 <Text style={s.linkInsertText}>Link</Text>
               </View>
             </Pressable>
-            {onUploadImage && (
-              <Pressable style={[s.linkInsertBtn, uploading && s.linkInsertBtnActive]} onPress={pickAndUploadImage} disabled={uploading}>
-                {uploading ? (
-                  <Text style={[s.linkInsertText, s.linkInsertActive]}>↑ Uploading…</Text>
-                ) : (
-                  <View style={{flexDirection: 'row', alignItems: 'center', gap: 7}}>
-                    <Icon name="🖼️" size={15} />
-                    <Text style={s.linkInsertText}>Image</Text>
-                  </View>
-                )}
-              </Pressable>
-            )}
-            {onCreatePoll && (
-              <Pressable style={[s.linkInsertBtn, pollMode && s.linkInsertBtnActive]} onPress={() => { setPollMode(p => !p); setShowPreview(false); }}>
-                <View style={{flexDirection: 'row', alignItems: 'center', gap: 7}}>
-                  <Icon name="📊" size={15} />
-                  <Text style={[s.linkInsertText, pollMode && s.linkInsertActive]}>Poll</Text>
-                </View>
-              </Pressable>
-            )}
             <Pressable style={s.linkInsertBtn} onPress={() => setSavedPickerOpen(true)}>
               <View style={{flexDirection: 'row', alignItems: 'center', gap: 7}}>
                 <Icon name="🔖" size={15} />
                 <Text style={s.linkInsertText}>Saved</Text>
               </View>
             </Pressable>
+            {allowVoice && (
+              <Pressable style={s.linkInsertBtn} onPress={() => setVoiceOpen(true)}>
+                <View style={{flexDirection: 'row', alignItems: 'center', gap: 7}}>
+                  <Icon name="🎙️" size={15} />
+                  <Text style={s.linkInsertText}>Voice</Text>
+                </View>
+              </Pressable>
+            )}
             <Pressable style={[s.linkInsertBtn, cwMode && s.linkInsertBtnActive]} onPress={() => setCwMode(p => !p)}>
               <View style={{flexDirection: 'row', alignItems: 'center', gap: 7}}>
                 <Icon name="⚠️" size={15} />
@@ -464,49 +401,7 @@ export function ComposerScreen({
               </View>
             </Pressable>
             <View style={{flex: 1}} />
-            {!pollMode && (
-              <Pressable style={[s.linkInsertBtn, showPreview && s.linkInsertBtnActive]} onPress={() => setShowPreview(p => !p)}>
-                <View style={{flexDirection: 'row', alignItems: 'center', gap: 7}}>
-                  <Icon name={showPreview ? '✏️' : '👁️'} size={15} />
-                  <Text style={[s.linkInsertText, {color: colors.accent}]}>{showPreview ? 'Edit' : 'Preview'}</Text>
-                </View>
-              </Pressable>
-            )}
           </View>
-
-          {/* Poll options editor */}
-          {pollMode && (
-            <View style={s.pollBox}>
-              <Text style={s.pollHeading}>Poll options</Text>
-              {pollOptions.map((opt, i) => (
-                <View key={i} style={s.pollOptRow}>
-                  <TextInput
-                    style={s.pollOptInput}
-                    placeholder={`Option ${i + 1}`}
-                    placeholderTextColor={colors.textMuted}
-                    value={opt}
-                    onChangeText={v => setPollOptions(prev => prev.map((o, j) => (j === i ? v : o)))}
-                  />
-                  {pollOptions.length > 2 && (
-                    <Pressable
-                      hitSlop={8}
-                      onPress={() => setPollOptions(prev => prev.filter((_, j) => j !== i))}>
-                      <Text style={s.pollOptRemove}>✕</Text>
-                    </Pressable>
-                  )}
-                </View>
-              ))}
-              {pollOptions.length < 8 && (
-                <Pressable onPress={() => setPollOptions(prev => [...prev, ''])}>
-                  <Text style={s.pollAdd}>+ Add option</Text>
-                </Pressable>
-              )}
-              <Pressable style={s.pollMultiRow} onPress={() => setPollMulti(m => !m)}>
-                <Text style={s.pollMultiBox}>{pollMulti ? '☑' : '☐'}</Text>
-                <Text style={s.pollMultiLabel}>Allow multiple choices</Text>
-              </Pressable>
-            </View>
-          )}
 
           {/* Content warning reason (NIP-36) */}
           {cwMode && (
@@ -520,27 +415,16 @@ export function ComposerScreen({
             />
           )}
 
-          {/* Body — editor, or live published preview (bubbles/embeds/formatting) */}
-          {showPreview ? (
-            <View style={s.preview}>
-              {content.trim() ? (
-                <PostBody content={content} style={s.previewText} />
-              ) : (
-                <Text style={s.previewEmpty}>Nothing to preview yet.</Text>
-              )}
-            </View>
-          ) : (
-          <TextInput
-            style={s.bodyInput}
-            placeholder={pollMode ? 'Ask a question…' : 'Share something with the community…  Paste a link or a post URL to embed it.\n\nSelect any text to format it.'}
-            placeholderTextColor={colors.textMuted}
+          {/* Body — WYSIWYG editor with its own formatting toolbar; serializes to Markdown into `content`. */}
+          <RichEditor
+            ref={edRef}
             value={content}
-            onChangeText={handleContentChange}
-            onSelectionChange={e => setSelection(e.nativeEvent.selection)}
-            multiline
-            textAlignVertical="top"
+            onChange={handleContentChange}
+            placeholder={titleShown ? 'Write your article…' : 'Share an idea…'}
+            minHeight={titleShown ? 200 : 110}
+            maxHeight={Math.round(Dimensions.get('window').height * 0.45)}
+            onRequestLink={openLinkDialog}
           />
-          )}
           </View>
 
           {/* Tags */}
@@ -551,7 +435,13 @@ export function ComposerScreen({
                 {`${tags.length}/${tagPolicy.maxTags} tags${atTagLimit ? ' — limit reached' : ''}`}
               </Text>
             )}
-            {/* Community-vetted tag chips (tap to toggle) */}
+            {/* No.1: the organizer's standard tags ARE the picker — tap to add, no type-box. */}
+            {tagPolicy.communityTags.length > 0 ? (
+              <Text style={s.tagPickHint}>Tap to add a tag</Text>
+            ) : !tagPolicy.allowMemberTags ? (
+              <Text style={s.tagPickHint}>No tags available — your organizer hasn't set any yet.</Text>
+            ) : null}
+            {/* Community-vetted tag chips (tap to toggle) — the organizer's standard tags */}
             {tagPolicy.communityTags.length > 0 && (
               <View style={s.tagRow}>
                 {tagPolicy.communityTags.map(tag => {
@@ -577,12 +467,12 @@ export function ComposerScreen({
                 })}
               </View>
             )}
-            {/* Free-text input — shown only when member tags are allowed */}
+            {/* Free-text custom tag — secondary affordance, only when the organizer allows member tags */}
             {tagPolicy.allowMemberTags && (
               <View style={s.tagInputRow}>
                 <TextInput
                   style={s.tagInput}
-                  placeholder="Add a tag…"
+                  placeholder="Add a custom tag…"
                   placeholderTextColor={colors.textMuted}
                   value={tagDraft}
                   onChangeText={setTagDraft}
@@ -611,14 +501,15 @@ export function ComposerScreen({
           </View>
         </ScrollView>
 
-        {/* Telegram-style format toolbar — floats above keyboard when text is selected */}
-        {hasSelection && (
-          <FormatToolbar
-            onBold={() => wrapSelection('**')}
-            onItalic={() => wrapSelection('_')}
-            onUnderline={() => wrapSelection('__')}
-            onHeading={() => wrapSelection('## ', '')}
-            onCode={() => wrapSelection('`')}
+        {/* No.9: inline voice recorder — the sent clip embeds as an atomic chip in the body. */}
+        {allowVoice && (
+          <VoiceComposer
+            visible={voiceOpen}
+            onClose={() => setVoiceOpen(false)}
+            onSend={voice => {
+              edRef.current?.insertToken(encodeInlineVoice(voice));
+              setVoiceOpen(false);
+            }}
           />
         )}
 
@@ -705,13 +596,32 @@ export function ComposerScreen({
             </Pressable>
           </Pressable>
         </Modal>
-      </KeyboardAvoidingView>
-    </Modal>
+    </View>
   );
 }
 
 const s = StyleSheet.create({
-  root: {flex: 1, backgroundColor: colors.bg},
+  // Inline panel pinned atop the feed (No.3): a bounded, scrolling card — not a full-screen modal.
+  inlineRoot: {
+    backgroundColor: colors.bg,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+  },
+  titleRow: {flexDirection: 'row', alignItems: 'center', gap: 8},
+  titleRemove: {fontSize: 16, color: colors.textMuted, paddingHorizontal: 4},
+  addTitleBtn: {alignSelf: 'flex-start', paddingTop: 12, paddingBottom: 6},
+  addTitleText: {fontSize: 14, fontWeight: '600', color: colors.accent},
+  promoteNote: {
+    marginHorizontal: 20,
+    marginTop: 10,
+    paddingVertical: 9,
+    paddingHorizontal: 12,
+    borderRadius: radius.sm,
+    backgroundColor: colors.accentSoft,
+    borderWidth: 1,
+    borderColor: colors.accent,
+  },
+  promoteNoteText: {fontSize: 13, color: colors.textSecondary, lineHeight: 18},
   header: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -750,27 +660,20 @@ const s = StyleSheet.create({
   context: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 20, paddingTop: 12},
   contextText: {fontSize: 14, fontWeight: '400', color: colors.textMuted, flexShrink: 1},
   contextStrong: {color: colors.textSecondary, fontWeight: '600'},
-  body: {flex: 1},
+  body: {flexGrow: 0},
   editorCard: {
     paddingHorizontal: 20,
     paddingTop: space.xs,
     paddingBottom: space.md,
   },
   titleInput: {
+    flex: 1,
     fontSize: 24,
     fontWeight: '700',
     lineHeight: 30,
     color: colors.textPrimary,
     paddingTop: 14,
     paddingBottom: 12,
-  },
-  bodyInput: {
-    minHeight: 200,
-    fontSize: typeScale.body,
-    fontWeight: '400',
-    color: colors.textPrimary,
-    lineHeight: 27,
-    paddingVertical: 16,
   },
   insertRow: {
     flexDirection: 'row', alignItems: 'center', gap: 2, marginTop: space.sm,
@@ -793,45 +696,6 @@ const s = StyleSheet.create({
     fontSize: 14,
     fontWeight: '400',
   },
-  pollBox: {
-    marginTop: space.sm,
-    padding: space.md,
-    borderWidth: 1,
-    borderColor: colors.borderLight,
-    borderRadius: radius.sm,
-    backgroundColor: colors.surfaceAlt,
-    gap: space.sm,
-  },
-  pollHeading: {fontSize: typeScale.caption, color: colors.textSecondary, fontWeight: '600'},
-  pollOptRow: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
-  pollOptInput: {
-    flex: 1,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radius.sm,
-    backgroundColor: colors.surface,
-    color: colors.textPrimary,
-    fontSize: typeScale.body,
-    fontWeight: '400',
-    paddingHorizontal: space.md,
-    paddingVertical: space.sm,
-  },
-  pollOptRemove: {color: colors.textMuted, fontSize: typeScale.body, fontWeight: '400'},
-  pollAdd: {color: colors.accent, fontSize: typeScale.caption, fontWeight: '600'},
-  pollMultiRow: {flexDirection: 'row', alignItems: 'center', gap: space.sm, marginTop: space.xs},
-  pollMultiBox: {color: colors.accent, fontSize: typeScale.body, fontWeight: '400'},
-  pollMultiLabel: {color: colors.textSecondary, fontSize: typeScale.label, fontWeight: '400'},
-  preview: {
-    minHeight: 200,
-    borderWidth: 1,
-    borderColor: colors.borderLight,
-    borderRadius: radius.sm,
-    backgroundColor: colors.surfaceAlt,
-    padding: space.md,
-    marginTop: space.xs,
-  },
-  previewText: {fontSize: typeScale.body, fontWeight: '400', color: colors.textPrimary, lineHeight: 24},
-  previewEmpty: {fontSize: typeScale.body, fontWeight: '400', color: colors.textMuted, fontStyle: 'italic'},
   linkDialogOverlay: {
     flex: 1,
     backgroundColor: 'rgba(0,0,0,0.55)',
@@ -871,6 +735,7 @@ const s = StyleSheet.create({
   tagSection: {marginTop: space.lg, paddingBottom: space.xxl},
   tagEyebrow: {fontSize: 11, fontWeight: '700', letterSpacing: 0.99, textTransform: 'uppercase', color: colors.textSecondary, marginBottom: 10},
   tagLimitHint: {fontSize: typeScale.caption, fontWeight: '400', color: colors.textMuted, marginBottom: space.sm},
+  tagPickHint: {fontSize: typeScale.caption, fontWeight: '400', color: colors.textMuted, marginBottom: space.xs},
   tagInputRow: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
   tagInput: {
     flex: 1,

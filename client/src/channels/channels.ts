@@ -17,6 +17,7 @@ import type {UnsignedEvent} from '../keys/keystore';
 import type {Signer} from '../feed/compose';
 import type {GradientSpec} from '../media/gradient';
 import {encodeGradient, decodeGradient} from '../media/gradient';
+import {promotedTagFrom} from './promote';
 
 export interface ChannelMetadata {
   name: string;
@@ -223,7 +224,7 @@ export function channelMessages(store: EventStore, channelCoordinate: string): E
   for (const ev of all) {
     const target = editTargetId(ev);
     if (!target) continue;
-    const key = `${target} ${ev.pubkey}`;
+    const key = `${target} ${ev.pubkey}`;
     const cur = editsByKey.get(key);
     if (!cur || ev.created_at > cur.created_at) editsByKey.set(key, ev);
   }
@@ -231,10 +232,10 @@ export function channelMessages(store: EventStore, channelCoordinate: string): E
   const folded: Event[] = [];
   for (const m of all) {
     if (editTargetId(m)) continue; // an edit event never renders as its own broadcast
-    const edit = editsByKey.get(`${m.id} ${m.pubkey}`);
+    const edit = editsByKey.get(`${m.id} ${m.pubkey}`);
     folded.push(
       edit
-        ? {...m, content: edit.content, tags: [...m.tags, ['edited', String(edit.created_at)]]}
+        ? {...m, content: edit.content, tags: [...m.tags, ['edited', String(edit.created_at)], ...promotedTagFrom(edit)]}
         : m,
     );
   }

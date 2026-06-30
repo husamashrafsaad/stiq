@@ -17,6 +17,7 @@ import type {UnsignedEvent} from '../keys/keystore';
 import type {EventStore} from '../nostr/store';
 import type {GradientSpec} from '../media/gradient';
 import {encodeGradient, decodeGradient} from '../media/gradient';
+import {promotedTagFrom} from './promote';
 
 /** NIP-29 event kinds (mirrors relay/internal/groups). */
 export const GroupKind = {
@@ -316,7 +317,7 @@ export function groupChatMessages(store: EventStore, groupId: string): Event[] {
     const edit = editsByKey.get(`${m.id} ${m.pubkey}`);
     folded.push(
       edit
-        ? {...m, content: edit.content, tags: [...m.tags, ['edited', String(edit.created_at)]]}
+        ? {...m, content: edit.content, tags: [...m.tags, ['edited', String(edit.created_at)], ...promotedTagFrom(edit)]}
         : m,
     );
   }

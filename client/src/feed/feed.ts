@@ -15,7 +15,6 @@ import type {ModerationOverlay} from '../moderation/modActions';
 import {postIdentifier} from './identifier';
 import {Kind} from '../nostr/events';
 import {imageMetaFromEvent, type ImageMeta} from '../nostr/imeta';
-import {parsePoll, tallyVotes, type PollType} from './polls';
 import {commentRootId, isStiqComment} from './comments';
 import {isPinnedComment} from './pinned';
 import {decodeGradientHeader, decodeNameHeader, type DisplayNameStore} from '../profile/displayName';
@@ -62,16 +61,6 @@ export interface FeedItem {
   contentWarning?: string;
   /** Present when the event is a NIP-A0 voice message (kind 1222). Drives the voice player. */
   voice?: VoiceMessage;
-  /** Present when the event is a NIP-88 poll (kind 1068). Drives PollCard rendering. */
-  poll?: {
-    type: PollType;
-    options: {id: string; label: string}[];
-    endsAt?: number;
-    counts: Record<string, number>;
-    total: number;
-    myResponse?: string[];
-    closed: boolean;
-  };
 }
 
 export interface ModeratedLogItem {
@@ -242,9 +231,6 @@ export function buildFeed(
     }
   }
 
-  // Poll responses (kind 1018) for tallying any poll events in the feed.
-  const pollResponses = store.query({kinds: [Kind.PollResponse]});
-
   const items = visible.map(post => {
       const reactions = reactionsByPost.get(post.id) ?? [];
       const scored = scoreReactions(reactions);
@@ -253,24 +239,6 @@ export function buildFeed(
       const name = resolveName(post.pubkey);
       const gradient = resolveGradient(post.pubkey);
 
-      // Poll tally first, so its signature is part of the identity key.
-      let pollData: FeedItem['poll'];
-      if (post.kind === Kind.Poll) {
-        const poll = parsePoll(post);
-        if (poll) {
-          const r = tallyVotes(poll, pollResponses, viewerPubkey);
-          pollData = {
-            type: poll.type,
-            options: poll.options,
-            endsAt: poll.endsAt,
-            counts: r.counts,
-            total: r.total,
-            myResponse: r.myResponse,
-            closed: r.closed,
-          };
-        }
-      }
-
       // Identity key: everything that affects how this (immutable) post renders. On a match we
       // return the cached object so its reference is stable and React.memo skips the PostCard.
       // A moderator re-tag overrides the post's own type label. Part of the cache key so a
@@ -278,17 +246,13 @@ export function buildFeed(
       const modLabel = modOverlay?.modLabels.get(post.id);
 
       const gradKey = gradient ? `${gradient.type}${gradient.angle}${gradient.stops.join('')}` : '';
-      const pollKey = pollData
-        ? `${pollData.total};${pollData.closed};${(pollData.myResponse ?? []).join(',')};${pollData.options.map(o => pollData!.counts[o.id] ?? 0).join(',')}`
-        : '';
-      const key = `${scored.score}|${commentCount ?? ''}|${myVote ?? ''}|${name ?? ''}|${gradKey}|${pollKey}|${modLabel ?? ''}`;
+      const key = `${scored.score}|${commentCount ?? ''}|${myVote ?? ''}|${name ?? ''}|${gradKey}|${modLabel ?? ''}`;
       const cached = _itemCache.get(post.id);
       if (cached && cached.key === key) {
         return cached.item;
       }
 
       const item = toFeedItem(post, scored.score, commentCount, myVote, scored.voteTimestamps, name, gradient);
-      if (pollData) item.poll = pollData;
       if (modLabel) item.label = modLabel;
       _itemCache.set(post.id, {key, item});
       return item;

@@ -92,6 +92,38 @@ describe('filterModLog', () => {
     expect(filterModLog(log, {search: 'nothing-here'})).toHaveLength(0);
   });
 
+  it('searches the removed content via the report snapshot when the target is NOT cached', () => {
+    // No post saved for P9 → ev is undefined; the body is only available via the snapshot tag.
+    const store = new InMemoryEventStore();
+    store.save(report('P9', 100, 'spammy', [['content-snapshot', 'the quick brown fox jumped']]));
+
+    const log = buildModLog(store, mods);
+    const entry = log.find(e => e.target === 'P9');
+    expect(entry?.targetContent).toBe('the quick brown fox jumped');
+    // Searchable by the removed body even though the original event left the cache.
+    expect(filterModLog(log, {search: 'brown fox'}).map(e => e.target)).toEqual(['P9']);
+    expect(filterModLog(log, {search: 'jumped'}).map(e => e.target)).toEqual(['P9']);
+  });
+
+  it('prefers the live cached body over the report snapshot when the target IS cached', () => {
+    const store = new InMemoryEventStore();
+    store.save(post('P1', 'author', 'live cached body'));
+    store.save(report('P1', 100, 'spammy', [['content-snapshot', 'stale snapshot body']]));
+
+    const log = buildModLog(store, mods);
+    expect(log.find(e => e.target === 'P1')?.targetContent).toBe('live cached body');
+  });
+
+  it('searches by the action label (e.g. "restore")', () => {
+    const store = new InMemoryEventStore();
+    store.save(post('P1', 'author', 'hello'));
+    store.save(report('P1', 100, 'spammy'));
+    store.save(report('P1', 120, '', [['stiq-action', 'restore']]));
+
+    const log = buildModLog(store, mods);
+    expect(filterModLog(log, {search: 'restore'}).map(e => e.action)).toEqual(['restore']);
+  });
+
   it('filters by date window', () => {
     const log = buildModLog(sampleStore(), mods);
     expect(filterModLog(log, {since: 120}).map(e => e.target)).toEqual(['spammer']);

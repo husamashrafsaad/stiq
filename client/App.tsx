@@ -29,6 +29,7 @@ import type {ConnectionState} from './src/connection';
 import {AppShell} from './src/app';
 import {SplashScreen} from './src/app/screens/SplashScreen';
 import {AppRuntime, type AppSnapshot} from './src/app/AppRuntime';
+import {MAX_JOIN_CODE_LEN} from './src/onboarding/join';
 import {InMemoryEventStore, PersistentEventStore} from './src/nostr/store';
 import {createEncryptedEventStore} from './src/nostr/sqliteFactory';
 import {createSecureStorage} from './src/keys';
@@ -75,6 +76,8 @@ import {workManager} from './src/background/syncTask';
 import {setForegroundOwnsTor} from './src/tor/foregroundLock';
 import type {Draft, DraftStoreApi} from './src/feed/drafts';
 import {setMediaService, createMediaService} from './src/media/mediaService';
+import {setLinkChecker} from './src/safebrowsing/service';
+import {checkUrl} from './src/safebrowsing/check';
 import {setNotificationProvider} from './src/notifications/notifications';
 
 // @notifee/react-native requires its native module to be compiled into the APK. Guard the
@@ -179,12 +182,21 @@ function App(): React.JSX.Element {
   // Deep-link handler: a scanned join-code QR (stiq://join?c=<code>) launches the app and
   // prefills the onboarding code field. (The credential response travels inside the automatic
   // Tor exchange, so there is no member-facing response deep link.)
+  //
+  // A deep link is attacker-reachable — any web page or QR can fire stiq://. So we bound the
+  // input before parsing, act ONLY on the `join` host (every other host, including the retired
+  // `cred-resp`, is ignored), and hand the code on only within the join-code size cap. Structural
+  // validation of the code itself happens in parseJoinCode; the user still confirms on the code
+  // step (which shows the community/organizer/relay) before anything is enrolled.
   const handleDeepLink = useCallback((url: string) => {
+    if (typeof url !== 'string' || url.length > MAX_JOIN_CODE_LEN + 256) {
+      return;
+    }
     try {
       const parsed = new URL(url);
       if (parsed.hostname === 'join') {
         const code = parsed.searchParams.get('c');
-        if (code) {
+        if (code && code.length <= MAX_JOIN_CODE_LEN) {
           setIncomingJoinCode(code);
         }
       }
@@ -222,6 +234,18 @@ function App(): React.JSX.Element {
     // network stack). Torn down on unmount so a stale manager can't be used.
     setMediaService(createMediaService(manager));
     cleanups.push(() => setMediaService(null));
+
+    // Bind the link reputation checker to this manager + the joined community's relay (which
+    // proxies Google Safe Browsing). Resolved lazily per check so it follows community switches;
+    // fails open when no relay is bound.
+    setLinkChecker(async url => {
+      const relay = await runtimeRef.current?.activeRelayUrl(RELAY_ONION_WS);
+      if (!relay) {
+        return {checked: false, flagged: false, threatTypes: []};
+      }
+      return checkUrl(url, {manager, relayWsUrl: relay});
+    });
+    cleanups.push(() => setLinkChecker(null));
 
     // Deadline for the "warm" path (cached bridges + warm Tor dataDir). It must be generous:
     // cached bridges that reach the consensus stage (~25%) are working but routinely need
@@ -1202,24 +1226,14 @@ function App(): React.JSX.Element {
         if (notice) { Alert.alert('Limit reached', notice); return; }
         void runtimeRef.current?.post(content, tags, title, label, contentWarning);
       }}
-      onUploadImage={base64 => {
-        const rt = runtimeRef.current;
-        if (!rt) {
-          return Promise.reject(new Error('not ready'));
-        }
-        return rt.uploadImage(base64);
+      onPromoteChannelPost={(message, content, tags, title, label, contentWarning) => {
+        void runtimeRef.current?.promoteChannelPost(message, content, tags, title, label, contentWarning);
       }}
       onSendDm={(peer, text, replyTo) => {
         void runtimeRef.current?.sendDM(peer, text, replyTo);
       }}
       onVote={(postId, authorPubkey, direction) => {
         void runtimeRef.current?.vote(postId, authorPubkey, direction);
-      }}
-      onVotePoll={(pollId, optionIds) => {
-        void runtimeRef.current?.votePoll(pollId, optionIds);
-      }}
-      onCreatePoll={(question, options, type, endsAt) => {
-        void runtimeRef.current?.createPoll(question, options, type, endsAt);
       }}
       onCreateChannel={meta => {
         void runtimeRef.current?.createChannel(meta);

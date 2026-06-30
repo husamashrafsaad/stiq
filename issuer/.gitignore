@@ -2,6 +2,9 @@
 # committed for the shared TEST setup so the organizer key + community code stay consistent
 # across machines. NOTE: organizer_nostr.json holds the organizer SECRET key — testing only.
 issuer_private.pem
+issuer_public.pem
+relay_onion.txt
+dashboard_auth/
 tag_policy.json
 guide.json
 invites.json

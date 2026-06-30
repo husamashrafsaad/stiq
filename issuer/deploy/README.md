@@ -1,5 +1,9 @@
 # Organizer service deployment (server)
 
+> **Most people don't need this.** [`deploy/stiq-up.sh`](../../deploy/) provisions the relay
+> and this dashboard together in one command, generating all keys on the box. The notes below
+> are the manual breakdown of what that installer automates (and the layout it produces).
+
 The organizer dashboard + auto-enrollment mailbox run as a persistent systemd service on the
 relay host, so enrollment is automatic and config (tags/limits/roster/voice/guide) can be
 published any time. Layout on the server:

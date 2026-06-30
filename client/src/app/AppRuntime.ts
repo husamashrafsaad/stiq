@@ -15,6 +15,10 @@ import {AutoLock, type LockState} from '../lock/autolock';
 import {PinVault, type HashFn} from '../lock/pin';
 import {LockController, type UnlockOutcome} from '../lock/controller';
 import {performDuressWipe} from '../lock/duress';
+import {CredentialVault} from '../vault/credentialVault';
+import {VaultSession} from '../vault/vaultSession';
+import {setVaultServices} from '../vault/vaultService';
+import {biometricAuth} from '../vault/biometric';
 import {Identity} from '../keys/identity';
 import {KeyStore, type SecureStorage} from '../keys/keystore';
 import {KeyRing, newSlotId, type KeySlot} from '../keys/keyRing';
@@ -25,14 +29,12 @@ import type {EventStore} from '../nostr/store';
 type StoreWithVersion = {versionOf(kinds: readonly number[]): number};
 import {buildFeed, type Feed, type FeedItem} from '../feed/feed';
 import {publishPost, publishArticle} from '../feed/compose';
-import {getMediaService} from '../media/mediaService';
 import {MediaSettingsStore} from '../media/mediaSettings';
 import {TorSettingsStore, type TorConnectionPrefs} from '../tor/torSettings';
 import type {ImageMeta} from '../nostr/imeta';
 import type {PostLabel} from '../feed/labels';
 import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
 import {buildChannelComment, buildPostComment, commentRootId, isStiqComment} from '../feed/comments';
-import {buildPoll, buildPollVote} from '../feed/polls';
 import {buildSubscriptionList, subscribedChannelIds} from '../channels/subscriptions';
 import {buildBookmarkList, bookmarkedPostIds} from '../feed/bookmarks';
 import {DraftStore} from '../feed/drafts';
@@ -85,11 +87,13 @@ import {
   groupState as groupStateOf,
   groupChatMessages as groupChatMessagesOf,
   groupRepliesByParent,
+  eventGroupId,
   newGroupId,
   type GroupMeta,
   type GroupSummary,
   type GroupState,
 } from '../channels/groups';
+import {withPromotedTag} from '../channels/promote';
 import {loadJoinedGroups, saveJoinedGroups} from '../channels/groupMembership';
 import {buildInviteLink} from '../channels/invite';
 import {Kind} from '../nostr/events';
@@ -253,6 +257,8 @@ export interface AppSnapshot {
 export class AppRuntime {
   private readonly identity: Identity | null;
   private readonly pins: PinVault | null;
+  private readonly vault: CredentialVault | null;
+  private readonly vaultSession: VaultSession | null;
   private readonly autolock: AutoLock;
   private readonly lockController: LockController | null;
   /** Persisted set of joined communities + which one is active (the active relay source). */
@@ -390,6 +396,27 @@ export class AppRuntime {
       const duressStorage = deps.secureStorage;
       const communities = this.communities;
       const keyRing = this.keyRing;
+
+      // Password vault: biometric-or-PIN unlock, time-boxed session, duress-wiped. Reads come
+      // from the hardware-backed secure store; the session caches decrypted entries in memory only
+      // while unlocked. Registered app-wide so SafeWebView/the Passwords screen can reach it.
+      this.vault = new CredentialVault(deps.secureStorage);
+      this.vaultSession = new VaultSession({
+        vault: this.vault,
+        pins: this.pins,
+        biometric: biometricAuth,
+        now: () => Date.now(),
+      });
+      setVaultServices({vault: this.vault, session: this.vaultSession});
+      const vault = this.vault;
+      const vaultSession = this.vaultSession;
+      // Lock the vault (drop decrypted logins from memory) whenever the app locks.
+      this.autolock.onChange(state => {
+        if (state === 'locked') {
+          vaultSession.lock();
+        }
+      });
+
       this.lockController = new LockController(this.pins, this.autolock, () =>
         performDuressWipe({
           identity: this.identity!,
@@ -399,9 +426,11 @@ export class AppRuntime {
           // forensically recovered (no-op on builds without the native store).
           cacheFile: {wipe: () => wipeEncryptedCache(duressStorage)},
           session: this.sessions,
-          // Wipe the joined-community list AND every key-ring slot (incl. each slot's secret key),
-          // so duress leaves a true fresh-install state.
+          // Wipe the joined-community list, every key-ring slot (incl. each slot's secret key),
+          // and the password vault, so duress leaves a true fresh-install state.
           extra: async () => {
+            await vault.clear();
+            vaultSession.lock();
             await communities.clear();
             for (const slot of await keyRing.listSlots()) {
               await new KeyStore(duressStorage, slot.id).reset();
@@ -413,9 +442,12 @@ export class AppRuntime {
     } else {
       this.identity = null;
       this.pins = null;
+      this.vault = null;
+      this.vaultSession = null;
       this.communities = null;
       this.keyRing = null;
       this.lockController = null;
+      setVaultServices(null);
     }
   }
 
@@ -898,7 +930,7 @@ export class AppRuntime {
     note?: string,
   ): Promise<void> {
     if (!this.identity) return;
-    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey, reasonId, note}));
+    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey, reasonId, note, contentSnapshot: this.deps.store.getById(targetId)?.content}));
     await this.publishOptimistic(event);
   }
 
@@ -1146,7 +1178,7 @@ export class AppRuntime {
     note?: string,
   ): Promise<void> {
     if (!this.identity) return;
-    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey, reasonId, note}));
+    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey, reasonId, note, contentSnapshot: this.deps.store.getById(targetId)?.content}));
     await this.publishOptimistic(event);
   }
 
@@ -1373,8 +1405,9 @@ export class AppRuntime {
   async reportPost(postId: string, authorPubkey: string, reasonId = 'other', note?: string): Promise<void> {
     if (!this.identity) return;
     // `reasonId` is an organizer reason-bucket id (RemovalSheet picks from snapshot.reasons), so a
-    // member report aggregates under the same buckets the moderator queue + mod log resolve.
-    const unsigned = buildRemoveReport(postId, {authorPubkey, reasonId, note});
+    // member report aggregates under the same buckets the moderator queue + mod log resolve. The
+    // content snapshot keeps the reported body searchable in the mod log even if it leaves cache.
+    const unsigned = buildRemoveReport(postId, {authorPubkey, reasonId, note, contentSnapshot: this.deps.store.getById(postId)?.content});
     const event = await this.identity.sign(unsigned);
     await this.deliver(event);
   }
@@ -1385,27 +1418,6 @@ export class AppRuntime {
       return;
     }
     const event = await signChannelCreate(this.identity, meta);
-    await this.publishOptimistic(event);
-  }
-
-  /** Publish a NIP-88 poll (kind 1068). */
-  async createPoll(
-    question: string,
-    options: {id: string; label: string}[],
-    type: 'singlechoice' | 'multiplechoice',
-    endsAt?: number,
-  ): Promise<void> {
-    if (!this.identity) return;
-    const unsigned = buildPoll(question, options, type, endsAt);
-    const event = await this.identity.sign(unsigned);
-    await this.publishOptimistic(event);
-  }
-
-  /** Cast or replace a vote on a poll (kind 1018). */
-  async votePoll(pollId: string, optionIds: string[]): Promise<void> {
-    if (!this.identity || optionIds.length === 0) return;
-    const unsigned = buildPollVote(pollId, optionIds);
-    const event = await this.identity.sign(unsigned);
     await this.publishOptimistic(event);
   }
 
@@ -2181,20 +2193,6 @@ export class AppRuntime {
    * (url + sha256 + BlurHash) and remembers it so a subsequent post() referencing the URL
    * attaches the imeta tag automatically. Throws when uploads aren't configured/available.
    */
-  async uploadImage(base64: string): Promise<ImageMeta> {
-    if (!this.identity) {
-      throw new Error('not enrolled');
-    }
-    const service = getMediaService();
-    if (!service || !service.canUpload()) {
-      throw new Error('image upload is not configured');
-    }
-    const identity = this.identity;
-    const meta = await service.uploadImage(base64, unsigned => identity.sign(unsigned));
-    this.uploadedMedia.set(meta.url, meta);
-    return meta;
-  }
-
   /** imeta for any uploaded media whose URL appears in the post body. */
   private mediaForContent(content: string): ImageMeta[] {
     const out: ImageMeta[] = [];
@@ -2216,6 +2214,41 @@ export class AppRuntime {
       ? await publishArticle(this.identity, title, body, tags, undefined, label)
       : await publishPost(this.identity, body, tags, this.mediaForContent(content), contentWarning);
     await this.publishOptimistic(event);
+  }
+
+  /**
+   * Promote a channel/broadcast post into a real feed thread (No.5 — "enable replies"). Publishes the
+   * (possibly edited) content as a feed post, then edits the original channel message in place so it
+   * carries the final text + a `['promoted', <feedId>]` marker — framing it as "shared to the feed"
+   * and routing taps to the discussion. Author-only (the UI gates the action on isMine).
+   */
+  async promoteChannelPost(
+    message: Event,
+    content: string,
+    tags: string[] = [],
+    title?: string,
+    label?: PostLabel,
+    contentWarning?: string,
+  ): Promise<void> {
+    if (!this.identity) return;
+    const body = this.withMyName(content);
+    // 1) Publish the canonical feed thread (article if titled, else a plain note).
+    const feedEvent = title
+      ? await publishArticle(this.identity, title, body, tags, undefined, label)
+      : await publishPost(this.identity, body, tags, this.mediaForContent(content), contentWarning);
+    await this.publishOptimistic(feedEvent);
+    // 2) Edit the source channel/group message in place: final text + the promoted marker.
+    let editTemplate: ReturnType<typeof buildChannelMessageEdit> | null = null;
+    if (message.kind === Kind.LiveChat) {
+      const coord = messageChannelId(message);
+      if (coord) editTemplate = buildChannelMessageEdit(coord, message.id, body);
+    } else if (message.kind === GroupKind.Chat) {
+      const gid = eventGroupId(message);
+      if (gid) editTemplate = buildGroupChatEdit(gid, message.id, body);
+    }
+    if (!editTemplate) return;
+    const promoteEdit = await this.identity.sign(withPromotedTag(editTemplate, feedEvent.id));
+    await this.publishOptimistic(promoteEdit);
   }
 
   /**

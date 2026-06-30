@@ -18,6 +18,7 @@ import (
 
 	"github.com/stiq/relay/internal/config"
 	"github.com/stiq/relay/internal/relayapp"
+	"github.com/stiq/relay/internal/safebrowsing"
 )
 
 func main() {
@@ -96,6 +97,21 @@ func main() {
 		w.Header().Set("Content-Type", "text/plain")
 		fmt.Fprintln(w, "ok")
 	})
+	// Safe Browsing reputation proxy (POST /safebrowsing): only registered when an API key is
+	// configured (config.json safe_browsing_api_key or the SAFE_BROWSING_API_KEY env var). The
+	// relay forwards 4-byte URL-hash prefixes to Google over Tor's SOCKS port (STIQ_TOR_SOCKS,
+	// default 127.0.0.1:9050) — see internal/safebrowsing.
+	sbKey := cfg.SafeBrowsingAPIKey
+	if sbKey == "" {
+		sbKey = os.Getenv("SAFE_BROWSING_API_KEY")
+	}
+	if sbKey != "" {
+		socks := os.Getenv("STIQ_TOR_SOCKS")
+		if socks == "" {
+			socks = "127.0.0.1:9050"
+		}
+		mux.Handle("/safebrowsing", safebrowsing.New(sbKey, socks))
+	}
 	// Everything else (WebSocket upgrades + NIP-11 GET) goes to khatru.
 	mux.Handle("/", relay)
 

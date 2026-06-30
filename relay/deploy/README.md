@@ -1,5 +1,10 @@
 # relay/deploy — Tor hidden service deployment (PLAN.md Step 3)
 
+> **For a turnkey setup use [`deploy/stiq-up.sh`](../../deploy/)** — it builds the relay,
+> brings up this hidden service, and co-locates the organizer dashboard in one command. The
+> reference material below (torrc, hardened unit, firewall, on-box verification checklist) is
+> what that installer wires up, and remains the source of truth for the Tor/firewall hardening.
+
 Fronts the relay as a Tor v3 `.onion`, denies all clearnet ingress, and disables all
 logging. The relay process itself binds loopback only and knows nothing about Tor.
 
