@@ -26,7 +26,14 @@ import type {GradientSpec} from '../../media/gradient';
 import type {DraftStoreApi, Draft} from '../drafts';
 import {newDraftId} from '../drafts';
 import {normalizeTag} from '../tags';
-import {availableLabels, LABEL_META, type PostLabel} from '../labels';
+import {labelMetaFor, DEFAULT_LABELS, type PostLabel, type LabelConfig} from '../labels';
+import {
+  evaluatePost,
+  violationMessage,
+  DEFAULT_POST_RULES,
+  type PostRules,
+  type PostKind,
+} from '../postRules';
 import {DEFAULT_TAG_POLICY, type TagPolicy} from '../tagPolicy';
 import {launchImageLibrary} from 'react-native-image-picker';
 import {FormatToolbar} from './FormatToolbar';
@@ -48,6 +55,10 @@ export interface ComposerScreenProps {
   initialDraft?: Draft;
   /** Organizer-defined tag policy. Controls which tags are shown and whether free input is allowed. */
   tagPolicy?: TagPolicy;
+  /** Organizer-defined post labels — the chips shown in the label picker. */
+  labels?: LabelConfig;
+  /** Organizer-defined per-post-type length/label rules (soft composer guardrail). */
+  postRules?: PostRules;
   /** The viewer's gradient identity, for the "Posting to the community" context row. */
   myGradient?: GradientSpec | null;
   /** Saved (bookmarked) posts the author can embed as a reference via the 🔖 Saved button. */
@@ -67,6 +78,8 @@ export function ComposerScreen({
   draftStore,
   initialDraft,
   tagPolicy = DEFAULT_TAG_POLICY,
+  labels = DEFAULT_LABELS,
+  postRules = DEFAULT_POST_RULES,
   myGradient,
   savedPosts = [],
   onRemoveSaved,
@@ -119,14 +132,12 @@ export function ComposerScreen({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible]);
 
-  // Drop a chosen label if it stops qualifying (e.g. Insight after the body is trimmed, or any
-  // label once the title is cleared).
-  const labelChoices = availableLabels(title, content);
+  // Drop a chosen label if the organizer removes it from the configured set.
   useEffect(() => {
-    if (label && !labelChoices.includes(label)) {
+    if (label && !labels.some(l => l.id === label)) {
       setLabel(undefined);
     }
-  }, [label, labelChoices]);
+  }, [label, labels]);
 
   const scheduleSave = useCallback(
     (t: string, c: string, tgs: string[]) => {
@@ -273,7 +284,7 @@ export function ComposerScreen({
       content,
       tags,
       title.trim() || undefined,
-      title.trim() ? label : undefined,
+      label,
       cwMode && cwText.trim() ? cwText.trim() : undefined,
     );
     onClose();
@@ -318,9 +329,14 @@ export function ComposerScreen({
     ]);
   };
 
+  // Soft enforcement of the organizer's per-post-type rules (min/max length + label-required).
+  const postKind: PostKind = title.trim() ? 'article' : 'note';
+  const violations =
+    pollMode ? [] : evaluatePost({kind: postKind, body: content, label: label ?? null}, postRules);
+
   const canPublish = pollMode
     ? Boolean(content.trim()) && filledPollOptions.length >= 2 && Boolean(onCreatePoll)
-    : Boolean(content.trim() || title.trim());
+    : Boolean(content.trim() || title.trim()) && violations.length === 0;
 
   return (
     <Modal visible={visible} animationType="slide" presentationStyle="fullScreen">
@@ -369,18 +385,20 @@ export function ComposerScreen({
             returnKeyType="next"
           />
 
-          {/* Post-type labels */}
-          {title.trim().length > 0 && (
+          {/* Post-type labels (organizer-defined) */}
+          {labels.length > 0 && (
             <View style={s.labelSection}>
-              <Text style={s.labelHint}>Label (optional)</Text>
+              <Text style={s.labelHint}>
+                Label{postRules[postKind].labelRequired ? ' (required)' : ' (optional)'}
+              </Text>
               <View style={s.labelRow}>
-                {labelChoices.map(l => {
-                  const meta = LABEL_META[l];
-                  const active = label === l;
+                {labels.map(l => {
+                  const meta = labelMetaFor(l.id, labels);
+                  const active = label === l.id;
                   return (
                     <Pressable
-                      key={l}
-                      onPress={() => setLabel(active ? undefined : l)}
+                      key={l.id}
+                      onPress={() => setLabel(active ? undefined : l.id)}
                       style={[
                         s.labelChip,
                         {borderColor: meta.color},
@@ -391,14 +409,19 @@ export function ComposerScreen({
                   );
                 })}
               </View>
-              {!labelChoices.includes('insight') && (
-                <Text style={s.labelInsightHint}>
-                  Insight unlocks once the body is long-form: 400+ characters across a few
-                  paragraphs (or several sentences).
-                </Text>
-              )}
             </View>
           )}
+
+          {/* Per-post-type rule hints (length / required label) — only once the user starts. */}
+          {(content.trim() || title.trim()) && violations.length > 0 ? (
+            <View style={s.ruleHints}>
+              {violations.map(v => (
+                <Text key={v} style={s.labelInsightHint}>
+                  {violationMessage(v, postKind, postRules)}
+                </Text>
+              ))}
+            </View>
+          ) : null}
 
           {/* Insert toolbar: link, poll, and a published-preview toggle */}
           <View style={s.insertRow}>
@@ -722,6 +745,7 @@ const s = StyleSheet.create({
   },
   labelChipText: {fontSize: typeScale.micro + 1, fontWeight: '700', letterSpacing: 0.5},
   labelInsightHint: {fontSize: typeScale.micro + 1, fontWeight: '400', color: colors.textMuted, marginTop: space.xs, fontStyle: 'italic'},
+  ruleHints: {marginTop: space.xs, marginBottom: space.sm, gap: 2},
   // Posting context row (design .np-context)
   context: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 20, paddingTop: 12},
   contextText: {fontSize: 14, fontWeight: '400', color: colors.textMuted, flexShrink: 1},

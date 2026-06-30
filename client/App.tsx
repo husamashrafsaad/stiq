@@ -37,6 +37,12 @@ import {createFeedAndDmPlan, buildFeedFilter, FEED_KINDS} from './src/nostr/subs
 import {createTorRelaySocket} from './src/nostr/torSocket';
 import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, RELAY_SUPPORTS_NIP29} from './src/config';
 import {DEFAULT_TAG_POLICY} from './src/feed/tagPolicy';
+import {DEFAULT_LABELS} from './src/feed/labels';
+import {DEFAULT_POST_RULES} from './src/feed/postRules';
+import {DEFAULT_REASONS} from './src/moderation/reasons';
+import {DEFAULT_RANKING} from './src/feed/sort';
+import {RemovalSheet} from './src/moderation/components/RemovalSheet';
+import {BanSheet} from './src/moderation/components/BanSheet';
 import type {PostLabel} from './src/feed/labels';
 import {runCredentialExchange, type ExchangeResult} from './src/onboarding/exchange';
 import {RealBlindRsa} from './src/onboarding/realBlindRsa';
@@ -103,8 +109,13 @@ const INITIAL: AppSnapshot = {
   groups: [],
   currentUserPubkey: null,
   isModerator: false,
+  modScopes: [],
   sendStatus: new Map(),
   tagPolicy: DEFAULT_TAG_POLICY,
+  labels: DEFAULT_LABELS,
+  postRules: DEFAULT_POST_RULES,
+  reasons: DEFAULT_REASONS,
+  ranking: DEFAULT_RANKING,
   allowVoice: false,
   bookmarkedPostIds: [],
   lockedPostIds: [],
@@ -114,6 +125,12 @@ const INITIAL: AppSnapshot = {
 function App(): React.JSX.Element {
   const [connection, setConnection] = useState<ConnectionState>('disconnected');
   const [snapshot, setSnapshot] = useState<AppSnapshot>(INITIAL);
+  // A moderator/channel-owner hide is pending a reason pick (drives the RemovalSheet).
+  const [pendingRemoval, setPendingRemoval] = useState<
+    {kind: 'post' | 'channel'; targetId: string; authorPubkey?: string} | null
+  >(null);
+  // A "hide user" action opens the ban sheet (message + duration).
+  const [pendingBan, setPendingBan] = useState<{pubkey: string} | null>(null);
   const [incomingResponseCode, setIncomingResponseCode] = useState<string | null>(null);
   const [incomingJoinCode, setIncomingJoinCode] = useState<string | null>(null);
   const runtimeRef = useRef<AppRuntime | null>(null);
@@ -811,6 +828,7 @@ function App(): React.JSX.Element {
   }, []);
 
   return (
+    <>
     <AppShell
       enrolled={snapshot.enrolled}
       lock={snapshot.lock}
@@ -957,14 +975,20 @@ function App(): React.JSX.Element {
         runtimeRef.current?.getPinnedHistory(postId, postAuthor) ?? {latest: null, history: []}
       }
       onGetGuide={() => runtimeRef.current?.getGuide() ?? null}
+      onGetAnnouncement={() => {
+        const ann = runtimeRef.current?.getCommunityConfig()?.announcement;
+        if (!ann) return null;
+        if (ann.until && ann.until <= Math.floor(Date.now() / 1000)) return null;
+        return ann;
+      }}
       onGetModLog={() => runtimeRef.current?.getModLog() ?? []}
       onGetLogPost={targetId => runtimeRef.current?.getLogPost(targetId) ?? {item: null, thread: []}}
       onModeratePost={(postId, authorPubkey, action) => {
-        if (action === 'hideUser') void runtimeRef.current?.moderatorHideUser(authorPubkey);
-        else void runtimeRef.current?.moderatorHide(postId, authorPubkey);
+        if (action === 'hideUser') setPendingBan({pubkey: authorPubkey});
+        else setPendingRemoval({kind: 'post', targetId: postId, authorPubkey});
       }}
       onChannelOwnerHide={(targetId, authorPubkey) => {
-        void runtimeRef.current?.channelOwnerHide(targetId, authorPubkey);
+        setPendingRemoval({kind: 'channel', targetId, authorPubkey});
       }}
       onModerationRestore={(targetId, targetType, authorPubkey) => {
         if (targetType === 'user') void runtimeRef.current?.moderatorUnhideUser(targetId);
@@ -983,6 +1007,9 @@ function App(): React.JSX.Element {
       onSetDisplayName={name => { void runtimeRef.current?.setMyDisplayName(name); }}
       onSetGradient={spec => { void runtimeRef.current?.setMyGradient(spec); }}
       tagPolicy={snapshot.tagPolicy}
+      labels={snapshot.labels}
+      postRules={snapshot.postRules}
+      ranking={snapshot.ranking}
       allowVoice={snapshot.allowVoice}
       onPostVoice={voice => runtimeRef.current?.postVoice(voice) ?? Promise.resolve()}
       lastPublishError={snapshot.lastPublishError}
@@ -1007,6 +1034,32 @@ function App(): React.JSX.Element {
       onGetBlossomEndpoint={() => runtimeRef.current?.getBlossomEndpoint() ?? ''}
       onSetBlossomEndpoint={url => { void runtimeRef.current?.setBlossomEndpoint(url); }}
     />
+    <RemovalSheet
+      visible={!!pendingRemoval}
+      reasons={snapshot.reasons}
+      title={pendingRemoval?.kind === 'channel' ? 'Remove message' : 'Remove post'}
+      onCancel={() => setPendingRemoval(null)}
+      onConfirm={(reasonId, note) => {
+        const p = pendingRemoval;
+        setPendingRemoval(null);
+        if (!p) return;
+        if (p.kind === 'channel') {
+          void runtimeRef.current?.channelOwnerHide(p.targetId, p.authorPubkey, reasonId, note);
+        } else {
+          void runtimeRef.current?.moderatorHide(p.targetId, p.authorPubkey, reasonId, note);
+        }
+      }}
+    />
+    <BanSheet
+      visible={!!pendingBan}
+      onCancel={() => setPendingBan(null)}
+      onConfirm={(message, untilSec) => {
+        const b = pendingBan;
+        setPendingBan(null);
+        if (b) void runtimeRef.current?.moderatorBan(b.pubkey, message, untilSec);
+      }}
+    />
+    </>
   );
 }
 

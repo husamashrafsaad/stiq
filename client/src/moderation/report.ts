@@ -22,8 +22,13 @@ export type ReportType =
 export interface RemoveOptions {
   /** Author pubkey of the offending post (adds a `p` tag). */
   authorPubkey?: string;
+  /** Organizer-defined reason bucket id (3rd element of the `e` tag). Preferred. */
+  reasonId?: string;
+  /** Optional moderator note (event content). */
+  note?: string;
+  /** @deprecated legacy NIP-56 report type — still accepted as the bucket id. */
   reportType?: ReportType;
-  /** Human-readable reason (event content). */
+  /** @deprecated legacy free-text reason — still accepted as the note. */
   reason?: string;
 }
 
@@ -32,9 +37,10 @@ export interface Signer {
   sign(unsigned: UnsignedEvent): Promise<Event>;
 }
 
-/** Build the unsigned kind-1984 report that hides `postId`. */
+/** Build the unsigned kind-1984 report that hides `postId`, tagged with the reason bucket id. */
 export function buildRemoveReport(postId: string, opts: RemoveOptions = {}): UnsignedEvent {
-  const tags: string[][] = [['e', postId, opts.reportType ?? 'other']];
+  const bucket = opts.reasonId ?? opts.reportType ?? 'other';
+  const tags: string[][] = [['e', postId, bucket]];
   if (opts.authorPubkey) {
     tags.push(['p', opts.authorPubkey]);
   }
@@ -42,7 +48,7 @@ export function buildRemoveReport(postId: string, opts: RemoveOptions = {}): Uns
     kind: Kind.Report,
     created_at: Math.floor(Date.now() / 1000),
     tags,
-    content: opts.reason ?? '',
+    content: opts.note ?? opts.reason ?? '',
   };
 }
 
@@ -62,7 +68,7 @@ export function removePost(
 export const ACTION_TAG = 'stiq-action';
 
 /** All known stiq-action values. */
-export type StiqAction = 'restore' | 'lock' | 'unlock' | 'retag' | 'pin' | 'unpin';
+export type StiqAction = 'restore' | 'lock' | 'unlock' | 'retag' | 'pin' | 'unpin' | 'ban' | 'unban';
 
 /**
  * Extract the stiq-action tag value from a kind-1984 report.
@@ -72,7 +78,7 @@ export function stiqActionOf(report: Event): StiqAction | null {
   for (const tag of report.tags) {
     if (tag[0] === ACTION_TAG) {
       const v = tag[1] as StiqAction;
-      if (v === 'restore' || v === 'lock' || v === 'unlock' || v === 'retag' || v === 'pin' || v === 'unpin') {
+      if (v === 'restore' || v === 'lock' || v === 'unlock' || v === 'retag' || v === 'pin' || v === 'unpin' || v === 'ban' || v === 'unban') {
         return v;
       }
     }
@@ -189,6 +195,27 @@ export function unpin(
   opts: {authorPubkey?: string} = {},
 ): Promise<Event> {
   return signer.sign(buildUnpin(targetId, opts));
+}
+
+/**
+ * Build a kind-1984 that BANS a user. Targets a pubkey (`p` tag), carries the moderator's fixed
+ * message (content), and an optional `ban-until` expiry. While active, the banned user's posts
+ * are auto-hidden + logged with the message. Reversible via buildUnban (latest action wins).
+ */
+export function buildBan(pubkey: string, opts: {message?: string; untilSec?: number} = {}): UnsignedEvent {
+  const tags: string[][] = [['p', pubkey], [ACTION_TAG, 'ban']];
+  if (opts.untilSec && opts.untilSec > 0) tags.push(['ban-until', String(Math.floor(opts.untilSec))]);
+  return {kind: Kind.Report, created_at: Math.floor(Date.now() / 1000), tags, content: opts.message ?? ''};
+}
+
+/** Build a kind-1984 that lifts a ban on a user. */
+export function buildUnban(pubkey: string): UnsignedEvent {
+  return {
+    kind: Kind.Report,
+    created_at: Math.floor(Date.now() / 1000),
+    tags: [['p', pubkey], [ACTION_TAG, 'unban']],
+    content: '',
+  };
 }
 
 /**

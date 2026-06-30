@@ -2,7 +2,9 @@ package policy
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/nbd-wtf/go-nostr"
 )
@@ -13,6 +15,15 @@ func appData(pubkey, d string, content string, tags ...nostr.Tag) *nostr.Event {
 	all := nostr.Tags{nostr.Tag{"d", d}}
 	all = append(all, tags...)
 	return &nostr.Event{Kind: KindAppData, PubKey: pubkey, Tags: all, Content: content}
+}
+
+// fakeMember is a test MemberInfo: bind times keyed by pubkey. A pubkey absent from the map
+// reports no bind time (treated as an existing member by newcomer rules).
+type fakeMember struct{ boundAt map[string]int64 }
+
+func (f fakeMember) BoundAt(pubkey string) (int64, bool) {
+	ts, ok := f.boundAt[pubkey]
+	return ts, ok
 }
 
 func TestRosterFromOrganizer(t *testing.T) {
@@ -68,5 +79,300 @@ func TestNoOrganizerConfigured(t *testing.T) {
 	// With no organizer, a stiq config event from anyone is rejected (no trust root).
 	if reject, _ := h.RejectEvent(context.Background(), appData("x", dLimits, "{}")); !reject {
 		t.Fatal("with no organizer, stiq config must be rejected")
+	}
+}
+
+func note(pubkey, content string) *nostr.Event {
+	return &nostr.Event{Kind: kindNote, PubKey: pubkey, Tags: nostr.Tags{}, Content: content}
+}
+
+func article(pubkey, content string) *nostr.Event {
+	return &nostr.Event{Kind: kindLongform, PubKey: pubkey, Tags: nostr.Tags{}, Content: content}
+}
+
+// ── stiq:post-rules ──────────────────────────────────────────────────────────────────────────
+
+func TestPostRulesParsedAndEnforced(t *testing.T) {
+	h := NewConfigHolder([]string{orgPK})
+	body := `{"note":{"mn":10,"mx":20,"lr":true},"article":{"mn":0,"mx":3,"lr":false}}`
+	if reject, msg := h.RejectEvent(context.Background(), appData(orgPK, dPostRules, body)); reject {
+		t.Fatalf("post-rules event rejected: %s", msg)
+	}
+
+	// A note at exactly the max (20 runes) is allowed; 21 is rejected.
+	if reject, msg := h.RejectEvent(context.Background(), note("member", strings.Repeat("x", 20))); reject {
+		t.Fatalf("note at max length should pass: %s", msg)
+	}
+	if reject, _ := h.RejectEvent(context.Background(), note("member", strings.Repeat("x", 21))); !reject {
+		t.Fatal("over-max note must be rejected")
+	}
+
+	// Articles measure WORDS. 3 words ok, 4 rejected.
+	if reject, msg := h.RejectEvent(context.Background(), article("member", "one two three")); reject {
+		t.Fatalf("3-word article should pass: %s", msg)
+	}
+	if reject, _ := h.RejectEvent(context.Background(), article("member", "one two three four")); !reject {
+		t.Fatal("4-word article must be rejected (article max is words)")
+	}
+
+	// Min length + label-required are client-side: a 1-char note (below mn=10, no label) is
+	// NOT rejected by the relay.
+	if reject, msg := h.RejectEvent(context.Background(), note("member", "x")); reject {
+		t.Fatalf("relay must not enforce min length / label-required: %s", msg)
+	}
+}
+
+func TestPostRulesUnlimitedAndOrganizerExempt(t *testing.T) {
+	h := NewConfigHolder([]string{orgPK})
+	// mx=0 ⇒ unlimited for notes; article capped at 2 words.
+	body := `{"note":{"mn":0,"mx":0,"lr":false},"article":{"mn":0,"mx":2,"lr":false}}`
+	if reject, _ := h.RejectEvent(context.Background(), appData(orgPK, dPostRules, body)); reject {
+		t.Fatal("post-rules event rejected")
+	}
+	if reject, _ := h.RejectEvent(context.Background(), note("member", strings.Repeat("x", 5000))); reject {
+		t.Fatal("mx=0 should mean unlimited note length")
+	}
+	// Organizer is exempt from the article cap.
+	if reject, _ := h.RejectEvent(context.Background(), article(orgPK, "one two three four five")); reject {
+		t.Fatal("organizer must be exempt from post-rules length caps")
+	}
+}
+
+func TestPostRulesMalformedNoOp(t *testing.T) {
+	h := NewConfigHolder([]string{orgPK})
+	if reject, _ := h.RejectEvent(context.Background(), appData(orgPK, dPostRules, "not json")); reject {
+		t.Fatal("malformed post-rules must be a no-op (accepted), not a reject")
+	}
+	// No rules took effect → a long note is fine.
+	if reject, _ := h.RejectEvent(context.Background(), note("member", strings.Repeat("x", 1000))); reject {
+		t.Fatal("malformed post-rules must not enforce any cap")
+	}
+}
+
+// ── stiq:gov channel-create ──────────────────────────────────────────────────────────────────
+
+func createGroup(pubkey string) *nostr.Event {
+	return &nostr.Event{Kind: kindCreateGroup, PubKey: pubkey, Tags: nostr.Tags{{"h", "g1"}}}
+}
+
+func TestChannelCreateOrgOnly(t *testing.T) {
+	h := NewConfigHolder([]string{orgPK})
+	if reject, _ := h.RejectEvent(context.Background(), appData(orgPK, dGov, `{"cc":"org"}`)); reject {
+		t.Fatal("gov event rejected")
+	}
+	if reject, msg := h.RejectEvent(context.Background(), createGroup(orgPK)); reject {
+		t.Fatalf("organizer must be able to create a channel: %s", msg)
+	}
+	if reject, _ := h.RejectEvent(context.Background(), createGroup("member")); !reject {
+		t.Fatal(`cc="org" must reject a non-organizer channel create`)
+	}
+}
+
+func TestChannelCreateModsOrOrg(t *testing.T) {
+	h := NewConfigHolder([]string{orgPK})
+	// Roster: make "mod" a moderator.
+	if reject, _ := h.RejectEvent(context.Background(), appData(orgPK, dModerators, "", nostr.Tag{"p", "mod"})); reject {
+		t.Fatal("roster rejected")
+	}
+	if reject, _ := h.RejectEvent(context.Background(), appData(orgPK, dGov, `{"cc":"mods"}`)); reject {
+		t.Fatal("gov event rejected")
+	}
+	if reject, msg := h.RejectEvent(context.Background(), createGroup("mod")); reject {
+		t.Fatalf(`cc="mods" must allow a moderator: %s`, msg)
+	}
+	if reject, msg := h.RejectEvent(context.Background(), createGroup(orgPK)); reject {
+		t.Fatalf(`cc="mods" must allow the organizer: %s`, msg)
+	}
+	if reject, _ := h.RejectEvent(context.Background(), createGroup("rando")); !reject {
+		t.Fatal(`cc="mods" must reject a plain member`)
+	}
+}
+
+func TestChannelCreateAnyAllowsEveryone(t *testing.T) {
+	h := NewConfigHolder([]string{orgPK})
+	if reject, _ := h.RejectEvent(context.Background(), appData(orgPK, dGov, `{"cc":"any"}`)); reject {
+		t.Fatal("gov event rejected")
+	}
+	if reject, msg := h.RejectEvent(context.Background(), createGroup("member")); reject {
+		t.Fatalf(`cc="any" must allow any member: %s`, msg)
+	}
+	// Empty/unconfigured cc also allows everyone.
+	h2 := NewConfigHolder([]string{orgPK})
+	if reject, _ := h2.RejectEvent(context.Background(), createGroup("member")); reject {
+		t.Fatal("unconfigured channel-create must allow members")
+	}
+}
+
+// ── stiq:gov newcomer ────────────────────────────────────────────────────────────────────────
+
+func TestNewcomerLinkBlockedThenAllowed(t *testing.T) {
+	now := time.Unix(10*secondsPerDay, 0)
+	h := NewConfigHolder([]string{orgPK})
+	h.now = func() time.Time { return now }
+	// "newbie" bound on day 9 (1 day ago); "old" bound on day 0 (10 days ago).
+	h.SetMemberInfo(fakeMember{boundAt: map[string]int64{
+		"newbie": 9 * secondsPerDay,
+		"old":    0,
+	}})
+	if reject, _ := h.RejectEvent(context.Background(), appData(orgPK, dGov, `{"ncd":3,"nl":true}`)); reject {
+		t.Fatal("gov event rejected")
+	}
+
+	// Newcomer (1 day < 3) posting a link → blocked.
+	if reject, _ := h.RejectEvent(context.Background(), note("newbie", "check https://x.com")); !reject {
+		t.Fatal("newcomer link post must be rejected")
+	}
+	// Newcomer posting WITHOUT a link → allowed.
+	if reject, msg := h.RejectEvent(context.Background(), note("newbie", "just text")); reject {
+		t.Fatalf("newcomer non-link post should pass: %s", msg)
+	}
+	// Established member (10 days > 3) posting a link → allowed.
+	if reject, msg := h.RejectEvent(context.Background(), note("old", "see https://x.com")); reject {
+		t.Fatalf("established member link post should pass: %s", msg)
+	}
+	// Unknown bind time → treated as old → allowed.
+	if reject, _ := h.RejectEvent(context.Background(), note("ghost", "http://y.com")); reject {
+		t.Fatal("member with unknown bind time must not be treated as a newcomer")
+	}
+
+	// Move the clock 3 days forward: the newbie is now past the window → link allowed.
+	now = now.Add(3 * 24 * time.Hour)
+	if reject, msg := h.RejectEvent(context.Background(), note("newbie", "now https://x.com")); reject {
+		t.Fatalf("link should be allowed once the newcomer window passes: %s", msg)
+	}
+}
+
+func TestNewcomerChannelCreateBlockedThenAllowed(t *testing.T) {
+	now := time.Unix(10*secondsPerDay, 0)
+	h := NewConfigHolder([]string{orgPK})
+	h.now = func() time.Time { return now }
+	h.SetMemberInfo(fakeMember{boundAt: map[string]int64{"newbie": 9 * secondsPerDay}})
+	// cc=any so the channel-create rule itself doesn't block; newcomer no-channels does.
+	if reject, _ := h.RejectEvent(context.Background(), appData(orgPK, dGov, `{"ncd":5,"nc":true,"cc":"any"}`)); reject {
+		t.Fatal("gov event rejected")
+	}
+	if reject, _ := h.RejectEvent(context.Background(), createGroup("newbie")); !reject {
+		t.Fatal("newcomer must be blocked from creating channels")
+	}
+	// After the window: allowed.
+	now = now.Add(5 * 24 * time.Hour)
+	if reject, msg := h.RejectEvent(context.Background(), createGroup("newbie")); reject {
+		t.Fatalf("channel create should be allowed after the newcomer window: %s", msg)
+	}
+}
+
+func TestNewcomerModeratorExempt(t *testing.T) {
+	now := time.Unix(10*secondsPerDay, 0)
+	h := NewConfigHolder([]string{orgPK})
+	h.now = func() time.Time { return now }
+	h.SetMemberInfo(fakeMember{boundAt: map[string]int64{"mod": 9 * secondsPerDay}})
+	if reject, _ := h.RejectEvent(context.Background(), appData(orgPK, dModerators, "", nostr.Tag{"p", "mod"})); reject {
+		t.Fatal("roster rejected")
+	}
+	if reject, _ := h.RejectEvent(context.Background(), appData(orgPK, dGov, `{"ncd":5,"nl":true,"nc":true,"cc":"any"}`)); reject {
+		t.Fatal("gov event rejected")
+	}
+	// A moderator within the window is exempt from both newcomer gates.
+	if reject, msg := h.RejectEvent(context.Background(), note("mod", "https://x.com")); reject {
+		t.Fatalf("moderator must be exempt from newcomer no-links: %s", msg)
+	}
+	if reject, msg := h.RejectEvent(context.Background(), createGroup("mod")); reject {
+		t.Fatalf("moderator must be exempt from newcomer no-channels: %s", msg)
+	}
+}
+
+// ── stiq:mod-limits ──────────────────────────────────────────────────────────────────────────
+
+func modAction(pubkey, action string) *nostr.Event {
+	tags := nostr.Tags{{"e", "post1"}}
+	if action != "" {
+		tags = append(tags, nostr.Tag{"stiq-action", action})
+	}
+	return &nostr.Event{Kind: kindModAction, PubKey: pubkey, Tags: tags}
+}
+
+func TestModLimitsParsedAndDailyCap(t *testing.T) {
+	now := time.Unix(0, 0)
+	h := NewConfigHolder([]string{orgPK})
+	h.now = func() time.Time { return now }
+	if reject, _ := h.RejectEvent(context.Background(), appData(orgPK, dModerators, "", nostr.Tag{"p", "mod"})); reject {
+		t.Fatal("roster rejected")
+	}
+	body := `{"hide":{"d":2,"w":0},"ban":{"d":0,"w":3}}`
+	if reject, msg := h.RejectEvent(context.Background(), appData(orgPK, dModLimits, body)); reject {
+		t.Fatalf("mod-limits event rejected: %s", msg)
+	}
+
+	// A bare report (no stiq-action) maps to "hide" → daily cap 2.
+	for i := 0; i < 2; i++ {
+		if reject, msg := h.RejectEvent(context.Background(), modAction("mod", "")); reject {
+			t.Fatalf("hide %d should pass: %s", i, msg)
+		}
+	}
+	if reject, _ := h.RejectEvent(context.Background(), modAction("mod", "")); !reject {
+		t.Fatal("3rd hide in a day must hit the daily cap")
+	}
+	// A different action ("retag") is unlimited (not in the doc).
+	for i := 0; i < 10; i++ {
+		if reject, _ := h.RejectEvent(context.Background(), modAction("mod", "retag")); reject {
+			t.Fatal("unlisted action must be unlimited")
+		}
+	}
+}
+
+func TestModLimitsWeeklyCapAcrossDays(t *testing.T) {
+	now := time.Unix(7*secondsPerDay, 0)
+	h := NewConfigHolder([]string{orgPK})
+	h.now = func() time.Time { return now }
+	if reject, _ := h.RejectEvent(context.Background(), appData(orgPK, dModerators, "", nostr.Tag{"p", "mod"})); reject {
+		t.Fatal("roster rejected")
+	}
+	if reject, _ := h.RejectEvent(context.Background(), appData(orgPK, dModLimits, `{"ban":{"d":0,"w":3}}`)); reject {
+		t.Fatal("mod-limits event rejected")
+	}
+	ban := func() (bool, string) { return h.RejectEvent(context.Background(), modAction("mod", "ban")) }
+	ban()
+	now = now.Add(24 * time.Hour)
+	ban()
+	now = now.Add(24 * time.Hour)
+	ban()
+	if reject, _ := ban(); !reject {
+		t.Fatal("4th ban within 7 days must hit the weekly cap")
+	}
+	// Slide the window 7 days past the first ban → admitted again.
+	now = now.Add(7 * 24 * time.Hour)
+	if reject, msg := ban(); reject {
+		t.Fatalf("ban should be admitted after the weekly window slides: %s", msg)
+	}
+}
+
+func TestModLimitsOrganizerExemptAndNonModUnaffected(t *testing.T) {
+	now := time.Unix(0, 0)
+	h := NewConfigHolder([]string{orgPK})
+	h.now = func() time.Time { return now }
+	if reject, _ := h.RejectEvent(context.Background(), appData(orgPK, dModerators, "", nostr.Tag{"p", "mod"})); reject {
+		t.Fatal("roster rejected")
+	}
+	if reject, _ := h.RejectEvent(context.Background(), appData(orgPK, dModLimits, `{"hide":{"d":1}}`)); reject {
+		t.Fatal("mod-limits event rejected")
+	}
+	// Organizer is exempt — many hides pass.
+	for i := 0; i < 5; i++ {
+		if reject, _ := h.RejectEvent(context.Background(), modAction(orgPK, "")); reject {
+			t.Fatalf("organizer mod-action %d must be exempt", i)
+		}
+	}
+	// A non-moderator's kind-1984 is a member report, not a mod action — unaffected by the cap.
+	for i := 0; i < 5; i++ {
+		if reject, _ := h.RejectEvent(context.Background(), modAction("member", "")); reject {
+			t.Fatalf("non-moderator report %d must not be capped by mod-limits", i)
+		}
+	}
+	// But the moderator IS capped at 1/day.
+	if reject, _ := h.RejectEvent(context.Background(), modAction("mod", "")); reject {
+		t.Fatal("moderator's first hide should pass")
+	}
+	if reject, _ := h.RejectEvent(context.Background(), modAction("mod", "")); !reject {
+		t.Fatal("moderator's 2nd hide must hit the daily cap of 1")
 	}
 }

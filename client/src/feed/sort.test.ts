@@ -1,4 +1,12 @@
-import {sortFeed, arrangeFeed, feedTags} from './sort';
+import {
+  sortFeed,
+  arrangeFeed,
+  feedTags,
+  parseRanking,
+  encodeRanking,
+  parseRankingEvent,
+  DEFAULT_RANKING,
+} from './sort';
 import type {FeedItem} from './feed';
 
 function item(
@@ -46,5 +54,27 @@ describe('feed sorting', () => {
       {tag: 'news', count: 2},
       {tag: 'local', count: 1},
     ]);
+  });
+});
+
+describe('Rising ranking config', () => {
+  const now = 1_000_000;
+
+  it('round-trips through the compact wire and tolerates malformed input', () => {
+    const cfg = {halfLifeHours: 6, scoreWeight: 0.5};
+    expect(parseRanking(encodeRanking(cfg))).toEqual(cfg);
+    expect(parseRanking({})).toEqual(DEFAULT_RANKING); // missing fields → defaults
+    expect(parseRanking(null)).toBeNull();
+    expect(parseRankingEvent('not json')).toBeNull();
+  });
+
+  it('a high scoreWeight lets an old high-score post outrank a freshly-voted one', () => {
+    const old = item('old', now - 1_000_000, 100, [], Array(100).fill(now - 1_000_000));
+    const fresh = item('fresh', now, 2, [], [now, now]);
+    // Default ranking → recent-vote velocity wins.
+    expect(sortFeed([old, fresh], 'hot', now).map(i => i.id)).toEqual(['fresh', 'old']);
+    // Crank up the score weight → the old high-score post wins instead.
+    const scoreHeavy = {halfLifeHours: 3.85, scoreWeight: 1.0};
+    expect(sortFeed([old, fresh], 'hot', now, scoreHeavy).map(i => i.id)).toEqual(['old', 'fresh']);
   });
 });

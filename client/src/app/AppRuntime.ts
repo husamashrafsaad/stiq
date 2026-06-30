@@ -92,18 +92,53 @@ import {buildConversations, type Conversation} from '../dm/conversations';
 import type {DirectMessage} from '../dm/dm';
 import {nip19} from 'nostr-tools';
 import {MODERATOR_NPUBS, moderatorPubkeySet, isModerator} from '../moderation/moderators';
-import {currentModerators, currentLimits} from '../moderation/organizerConfig';
+import {
+  currentModerators,
+  currentLimits,
+  currentPermissions,
+  scopesFor,
+  currentModLimits,
+  currentCommunityConfig,
+  currentGovernance,
+  type ModScope,
+  type CommunityConfig,
+  type Governance,
+} from '../moderation/organizerConfig';
 import {quotaFor, limitMessage, type LimitCategory} from '../moderation/limits';
 import {SessionManager} from '../onboarding/session';
 import type {Session} from '../onboarding/enrollment';
 import {CommunityStore, communityId, toEnrolledCommunity, type EnrolledCommunity} from '../communities/communityStore';
 import {
-  KIND_TAG_POLICY,
+  KIND_TAG_POLICY as KIND_ORG_CONFIG,
   TAG_POLICY_D_TAG,
   DEFAULT_TAG_POLICY,
   parseTagPolicyEvent,
   type TagPolicy,
 } from '../feed/tagPolicy';
+import {
+  LABELS_D_TAG,
+  DEFAULT_LABELS,
+  parseLabelsEvent,
+  type LabelConfig,
+} from '../feed/labels';
+import {
+  POST_RULES_D_TAG,
+  DEFAULT_POST_RULES,
+  parsePostRulesEvent,
+  type PostRules,
+} from '../feed/postRules';
+import {
+  REASONS_D_TAG,
+  DEFAULT_REASONS,
+  parseReasonsEvent,
+  type ReasonsConfig,
+} from '../moderation/reasons';
+import {
+  RANKING_D_TAG,
+  DEFAULT_RANKING,
+  parseRankingEvent,
+  type RankingConfig,
+} from '../feed/sort';
 import {buildThread, partitionThread, type CommentNode} from '../feed/thread';
 import {buildVoiceMessage, type VoiceMessage, type VoiceRoot} from '../feed/voice';
 import {
@@ -114,8 +149,12 @@ import {
   buildRetag,
   buildPin,
   buildUnpin,
+  buildBan,
+  buildUnban,
+  stiqActionOf,
   type ReportType,
 } from '../moderation/report';
+import {bannedAuthors} from '../moderation/bans';
 import {moderatorHides, isModeratorHidden} from '../moderation/filter';
 import {buildModLog, type ModLogEntry} from '../moderation/modlog';
 import {moderationOverlay, type ModerationOverlay} from '../moderation/modActions';
@@ -184,10 +223,20 @@ export interface AppSnapshot {
   currentUserPubkey: string | null;
   /** Whether the current user is a configured moderator. */
   isModerator: boolean;
+  /** The current user's granted moderator scopes (empty when not a moderator). */
+  modScopes: readonly ModScope[];
   /** Per-event delivery status for optimistic writes (sending/failed indicators). */
   sendStatus: ReadonlyMap<string, SendStatus>;
   /** Active community's tag policy (organizer-defined). */
   tagPolicy: TagPolicy;
+  /** Organizer-defined post labels (drives composer + feed chips). */
+  labels: LabelConfig;
+  /** Organizer-defined per-post-type length/label rules (composer guardrail + auto-moderation). */
+  postRules: PostRules;
+  /** Organizer-defined moderation reason buckets (removal picker + mod-log flair). */
+  reasons: ReasonsConfig;
+  /** Organizer-tuned "Rising" ranking parameters (half-life + score weight). */
+  ranking: RankingConfig;
   /** Whether the organizer permits NIP-A0 voice messages (gates the voice UI). */
   allowVoice: boolean;
   /** Last relay rejection message (e.g. "rate-limited: 5 posts today"). Clears on next success. */
@@ -227,6 +276,11 @@ export class AppRuntime {
   private pinEnabled = true;
   private _lastPublishError: string | undefined;
   private tagPolicy: TagPolicy = DEFAULT_TAG_POLICY;
+  private labels: LabelConfig = DEFAULT_LABELS;
+  private postRules: PostRules = DEFAULT_POST_RULES;
+  private postRulesAt = 0;
+  private reasons: ReasonsConfig = DEFAULT_REASONS;
+  private ranking: RankingConfig = DEFAULT_RANKING;
   /** Organizer Nostr pubkey for the active community — used to validate kind-30078 updates. */
   private activeOrganizerPubkey: string | undefined;
   private inbox: Conversation[] = [];
@@ -291,7 +345,7 @@ export class AppRuntime {
    * User action correctness: any post/vote/comment calls publishOptimistic → store.save →
    * feedVer bumps → cache miss → immediate recompute. Safe.
    */
-  private _feedCache: {feedVer: number; moderatorsKey: string; myPubkey: string | undefined; feed: Feed} | undefined;
+  private _feedCache: {feedVer: number; moderatorsKey: string; myPubkey: string | undefined; autoKey: string; feed: Feed} | undefined;
 
   /** Kinds that buildFeed (+ buildModeratedFeed) reads from the store. */
   private static readonly FEED_KINDS = [
@@ -440,13 +494,16 @@ export class AppRuntime {
     return this.activeOrganizerPubkey;
   }
 
-  /** Load tag policy + organizer pubkey from the active EnrolledCommunity. */
+  /** Load organizer config (tag policy, labels, post rules, reasons) + pubkey from the active community. */
   private async loadActiveCommunityPolicy(): Promise<void> {
     if (!this.communities) return;
     const active = await this.communities.active();
-    if (active?.tagPolicy) {
-      this.tagPolicy = active.tagPolicy;
-    }
+    if (active?.tagPolicy) this.tagPolicy = active.tagPolicy;
+    if (active?.labels) this.labels = active.labels;
+    if (active?.postRules) this.postRules = active.postRules;
+    this.postRulesAt = active?.postRulesAt ?? 0;
+    if (active?.reasons) this.reasons = active.reasons;
+    if (active?.ranking) this.ranking = active.ranking;
     this.activeOrganizerPubkey = active?.organizerPubkey;
   }
 
@@ -632,6 +689,39 @@ export class AppRuntime {
     return limitMessage(quota, category);
   }
 
+  /** Organizer community config (branding, defaults, announcement) for the active community. */
+  getCommunityConfig(): CommunityConfig | undefined {
+    return currentCommunityConfig(this.deps.store, this.deps.organizerNpub);
+  }
+
+  /** Governance knobs (newcomer window + channel-create rule). */
+  getGovernance(): Governance | undefined {
+    return currentGovernance(this.deps.store, this.deps.organizerNpub);
+  }
+
+  /**
+   * Moderator-action rate pre-check (UX; the relay also hard-enforces). Returns a message when the
+   * current user has hit the organizer's cap for `action` today / this week, else null. The action
+   * key matches the stiq-action value ('ban'|'retag'|…) or 'hide' for a plain removal report.
+   */
+  checkModLimit(action: string): string | null {
+    if (!this.myPubkey) return null;
+    const cap = currentModLimits(this.deps.store, this.deps.organizerNpub)?.[action];
+    if (!cap || (!cap.daily && !cap.weekly)) return null;
+    if (this.activeOrganizerPubkey && this.myPubkey === this.activeOrganizerPubkey) return null;
+    const nowSec = Math.floor(Date.now() / 1000);
+    let day = 0;
+    let week = 0;
+    for (const r of this.deps.store.query({kinds: [Kind.Report], authors: [this.myPubkey]})) {
+      if ((stiqActionOf(r) ?? 'hide') !== action) continue;
+      if (r.created_at >= nowSec - 7 * 86400) week++;
+      if (r.created_at >= nowSec - 86400) day++;
+    }
+    if (cap.daily && day >= cap.daily) return `Daily limit reached for this action (${cap.daily}).`;
+    if (cap.weekly && week >= cap.weekly) return `Weekly limit reached for this action (${cap.weekly}).`;
+    return null;
+  }
+
   getSnapshot(): AppSnapshot {
     const moderators = this.moderatorNpubs();
     // Parse channels once and reuse for the subscribed-set (was parsed twice — audit finding #3).
@@ -659,8 +749,16 @@ export class AppRuntime {
         this.enrolled && this.myPubkey
           ? isModerator(this.myPubkey, moderators)
           : false,
+      modScopes:
+        this.enrolled && this.myPubkey && isModerator(this.myPubkey, moderators)
+          ? scopesFor(this.myPubkey, currentPermissions(this.deps.store, this.deps.organizerNpub))
+          : [],
       sendStatus: this.outbox.statuses(),
       tagPolicy: this.tagPolicy,
+      labels: this.labels,
+      postRules: this.postRules,
+      reasons: this.reasons,
+      ranking: this.ranking,
       allowVoice:
         this.enrolled &&
         currentLimits(this.deps.store, this.deps.organizerNpub)?.allowVoice === true,
@@ -683,6 +781,14 @@ export class AppRuntime {
    * channel subscription) don't need a feed recompute and correctly get a cache hit.
    */
   private _cachedBuildFeed(moderators: readonly string[], overlay?: ModerationOverlay): Feed {
+    // Auto-moderation config: posts the organizer's rules auto-hide are dropped from the feed.
+    // The rule signature is part of the cache key so a policy change re-runs the build (the
+    // posts themselves bump feedVer; the rules don't, so they need their own key component).
+    const nowSec = Math.floor(Date.now() / 1000);
+    const banned = new Set(bannedAuthors(this.deps.store, moderators, nowSec).keys());
+    const autoCfg = {postRules: this.postRules, postRulesAt: this.postRulesAt, bannedAuthors: banned};
+    const r = this.postRules;
+    const autoKey = `${this.postRulesAt}|${r.note.max}|${r.note.labelRequired}|${r.article.max}|${r.article.labelRequired}|${[...banned].sort().join(',')}`;
     if ('versionOf' in this.deps.store && typeof (this.deps.store as StoreWithVersion).versionOf === 'function') {
       const storeV = this.deps.store as StoreWithVersion;
       const feedVer = storeV.versionOf(AppRuntime.FEED_KINDS);
@@ -694,18 +800,19 @@ export class AppRuntime {
         c !== undefined &&
         c.feedVer === feedVer &&
         c.moderatorsKey === moderatorsKey &&
-        c.myPubkey === this.myPubkey
+        c.myPubkey === this.myPubkey &&
+        c.autoKey === autoKey
       ) {
         // The overlay is derived purely from kind-1984 (in FEED_KINDS), so any overlay change
         // also bumps feedVer → this hit only happens when the overlay is unchanged too.
         return c.feed;
       }
-      const feed = buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients, overlay);
-      this._feedCache = {feedVer, moderatorsKey, myPubkey: this.myPubkey, feed};
+      const feed = buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients, overlay, autoCfg);
+      this._feedCache = {feedVer, moderatorsKey, myPubkey: this.myPubkey, autoKey, feed};
       return feed;
     }
     // Fallback: versionOf unavailable — always recompute.
-    return buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients, overlay);
+    return buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients, overlay, autoCfg);
   }
 
   /** Visible thread for a root, with community-moderator hides removed. */
@@ -751,9 +858,14 @@ export class AppRuntime {
   // filter ignores actions from non-moderators, so the UI gates these on snapshot.isModerator.
 
   /** Moderator: hide a post or comment for everyone (append-only kind-1984 report). */
-  async moderatorHide(targetId: string, authorPubkey?: string): Promise<void> {
+  async moderatorHide(
+    targetId: string,
+    authorPubkey?: string,
+    reasonId?: string,
+    note?: string,
+  ): Promise<void> {
     if (!this.identity) return;
-    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey}));
+    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey, reasonId, note}));
     await this.publishOptimistic(event);
   }
 
@@ -761,6 +873,20 @@ export class AppRuntime {
   async moderatorRestore(targetId: string, authorPubkey?: string): Promise<void> {
     if (!this.identity) return;
     const event = await this.identity.sign(buildRestore(targetId, {authorPubkey}));
+    await this.publishOptimistic(event);
+  }
+
+  /** Moderator: ban a user with a fixed message; their posts auto-hide + log until unbanned. */
+  async moderatorBan(pubkey: string, message: string, untilSec?: number): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildBan(pubkey, {message, untilSec}));
+    await this.publishOptimistic(event);
+  }
+
+  /** Moderator: lift a ban on a user. */
+  async moderatorUnban(pubkey: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildUnban(pubkey));
     await this.publishOptimistic(event);
   }
 
@@ -812,7 +938,10 @@ export class AppRuntime {
 
   /** Full moderator-action log (newest first) for the searchable Moderation Log screen. */
   getModLog(): ModLogEntry[] {
-    return buildModLog(this.deps.store, this.moderatorNpubs());
+    return buildModLog(this.deps.store, this.moderatorNpubs(), {
+      postRules: this.postRules,
+      postRulesAt: this.postRulesAt,
+    });
   }
 
   /**
@@ -952,9 +1081,14 @@ export class AppRuntime {
    * Channel-owner action: hide a post or comment within the owner's channel by publishing a
    * kind-1984 report (recorded + reviewable). Honoured only inside that channel.
    */
-  async channelOwnerHide(targetId: string, authorPubkey?: string): Promise<void> {
+  async channelOwnerHide(
+    targetId: string,
+    authorPubkey?: string,
+    reasonId?: string,
+    note?: string,
+  ): Promise<void> {
     if (!this.identity) return;
-    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey}));
+    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey, reasonId, note}));
     await this.publishOptimistic(event);
   }
 
@@ -1734,6 +1868,53 @@ export class AppRuntime {
   }
 
   /**
+   * Apply a live kind-30078 organizer-config event by its `d` tag: update the in-memory field
+   * and return the patch to persist on the active community. Returns null for an unrecognized
+   * d-tag or malformed content, in which case the caller leaves state untouched.
+   */
+  private applyOrgConfig(
+    d: string | undefined,
+    content: string,
+    createdAt: number,
+  ): Partial<EnrolledCommunity> | null {
+    switch (d) {
+      case TAG_POLICY_D_TAG: {
+        const v = parseTagPolicyEvent(content);
+        if (!v) return null;
+        this.tagPolicy = v;
+        return {tagPolicy: v};
+      }
+      case LABELS_D_TAG: {
+        const v = parseLabelsEvent(content);
+        if (!v) return null;
+        this.labels = v;
+        return {labels: v};
+      }
+      case POST_RULES_D_TAG: {
+        const v = parsePostRulesEvent(content);
+        if (!v) return null;
+        this.postRules = v;
+        this.postRulesAt = createdAt;
+        return {postRules: v, postRulesAt: createdAt};
+      }
+      case REASONS_D_TAG: {
+        const v = parseReasonsEvent(content);
+        if (!v) return null;
+        this.reasons = v;
+        return {reasons: v};
+      }
+      case RANKING_D_TAG: {
+        const v = parseRankingEvent(content);
+        if (!v) return null;
+        this.ranking = v;
+        return {ranking: v};
+      }
+      default:
+        return null;
+    }
+  }
+
+  /**
    * Call for each individual event received from the relay.
    * Refreshes the feed (same as notifyStoreChanged) and fires local notifications
    * for gift-wrapped DMs, channel broadcasts, and replies to the user's own posts.
@@ -1742,23 +1923,22 @@ export class AppRuntime {
     this.notifyStoreChanged();
     this.learnNameFrom(event);
 
-    // Live tag policy update: kind-30078 with d=stiq-tag-policy from the active organizer.
+    // Live organizer config (kind-30078 from the active organizer): tag policy, labels, post
+    // rules, reason buckets. Each is cached on the active community so it survives a restart.
     if (
-      event.kind === KIND_TAG_POLICY &&
+      event.kind === KIND_ORG_CONFIG &&
       this.activeOrganizerPubkey &&
-      event.pubkey === this.activeOrganizerPubkey &&
-      event.tags.some(t => t[0] === 'd' && t[1] === TAG_POLICY_D_TAG)
+      event.pubkey === this.activeOrganizerPubkey
     ) {
-      const policy = parseTagPolicyEvent(event.content);
-      if (policy) {
-        this.tagPolicy = policy;
-        // Persist to active community so it survives a restart.
+      const d = event.tags.find(t => t[0] === 'd')?.[1];
+      const patch = this.applyOrgConfig(d, event.content, event.created_at);
+      if (patch) {
         void this.communities?.active().then(active => {
-          if (active) void this.communities?.upsert({...active, tagPolicy: policy});
+          if (active) void this.communities?.upsert({...active, ...patch});
         });
         this.emit();
+        return;
       }
-      return;
     }
 
     if (event.kind === Kind.GiftWrap) {

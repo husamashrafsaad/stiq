@@ -18,7 +18,7 @@ import {dirname, join} from 'path';
 import {timingSafeEqual, randomBytes} from 'crypto';
 import QRCode from 'qrcode';
 import {startMailbox} from './mailbox.mjs';
-import {organizerIdentity, signConfig, signRoster, signLimits, signGuide, publish} from './organizer-nostr.mjs';
+import {organizerIdentity, signConfig, signRoster, signLimits, signGuide, signPermissions, publish} from './organizer-nostr.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = parseInt(process.argv[2] ?? '7799', 10);
@@ -41,6 +41,14 @@ const MODS_PATH    = join(__dirname, 'moderators.json');
 const LIMITS_PATH  = join(__dirname, 'limits.json');
 const TAG_POLICY_PATH = join(__dirname, 'tag_policy.json');
 const GUIDE_PATH      = join(__dirname, 'guide.json');
+const LABELS_PATH     = join(__dirname, 'labels.json');
+const POST_RULES_PATH = join(__dirname, 'post_rules.json');
+const REASONS_PATH    = join(__dirname, 'reasons.json');
+const PERMISSIONS_PATH = join(__dirname, 'permissions.json');
+const MOD_LIMITS_PATH  = join(__dirname, 'mod_limits.json');
+const GOV_PATH         = join(__dirname, 'gov.json');
+const COMMUNITY_CFG_PATH = join(__dirname, 'community.json');
+const RANKING_PATH       = join(__dirname, 'ranking.json');
 
 // Default rate-limit policy (0 = unlimited). Tunable in the Limits panel.
 const DEFAULT_LIMITS = {
@@ -155,6 +163,192 @@ function loadGuide() {
   catch { return {...DEFAULT_GUIDE}; }
 }
 function saveGuide(g) { writeFileSync(GUIDE_PATH, JSON.stringify(g, null, 2) + '\n'); }
+
+// ── Post config: labels / per-type rules / reason buckets (kind-30078) ──────────
+// The dashboard stores the friendly shape ({id,name,color}); the POST routes convert to the
+// compact wire ({lbls:[{id,nm,c,o}]} etc.) the client + relay read. Defaults mirror the client's
+// DEFAULT_* so an un-configured community looks identical before the organizer publishes.
+
+function slug(s) {
+  return String(s || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24);
+}
+function hexColor(c, fallback) {
+  return typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c) ? c : fallback;
+}
+/** Normalize a list of {id?,name,color} into unique-id'd entries (id derived from name when absent). */
+function sanitizeNamedColors(arr, fallbackName) {
+  const seen = new Set(), out = [];
+  for (const x of Array.isArray(arr) ? arr : []) {
+    const name = (typeof x?.name === 'string' && x.name.trim()) || fallbackName;
+    let id = slug(x?.id) || slug(name) || fallbackName.toLowerCase();
+    while (seen.has(id)) id += '-2';
+    seen.add(id);
+    out.push({id, name, color: hexColor(x?.color, '#8a8f98')});
+  }
+  return out;
+}
+
+const DEFAULT_LABELS_CFG = [
+  {id: 'insight',    name: 'Insight',    color: '#6f90c0'},
+  {id: 'question',   name: 'Question',   color: '#9b8cc6'},
+  {id: 'discussion', name: 'Discussion', color: '#6fab90'},
+  {id: 'personal',   name: 'Personal',   color: '#c79583'},
+  {id: 'fun',        name: 'Fun',        color: '#bfa75e'},
+];
+function loadLabels() {
+  try { return existsSync(LABELS_PATH) ? JSON.parse(readFileSync(LABELS_PATH, 'utf8')) : DEFAULT_LABELS_CFG.slice(); }
+  catch { return DEFAULT_LABELS_CFG.slice(); }
+}
+function saveLabelsCfg(l) { writeFileSync(LABELS_PATH, JSON.stringify(l, null, 2) + '\n'); }
+
+const DEFAULT_POST_RULES_CFG = {
+  note:    {min: 0, max: 280, labelRequired: false},
+  article: {min: 0, max: 0,   labelRequired: false},
+};
+function ruleOf(o, dflt) {
+  o = o || {};
+  const n = (v, d) => Number.isFinite(v) && v >= 0 ? Math.floor(v) : d;
+  return {min: n(o.min, dflt.min), max: n(o.max, dflt.max), labelRequired: o.labelRequired === true};
+}
+function sanitizePostRules(body) {
+  return {
+    note:    ruleOf(body?.note,    DEFAULT_POST_RULES_CFG.note),
+    article: ruleOf(body?.article, DEFAULT_POST_RULES_CFG.article),
+  };
+}
+function loadPostRules() {
+  try { return existsSync(POST_RULES_PATH) ? JSON.parse(readFileSync(POST_RULES_PATH, 'utf8')) : {...DEFAULT_POST_RULES_CFG}; }
+  catch { return {...DEFAULT_POST_RULES_CFG}; }
+}
+function savePostRules(r) { writeFileSync(POST_RULES_PATH, JSON.stringify(r, null, 2) + '\n'); }
+
+const DEFAULT_REASONS_CFG = {
+  buckets: [
+    {id: 'spam',       name: 'Spam',       color: '#c77b7b'},
+    {id: 'harassment', name: 'Harassment', color: '#b5563f'},
+    {id: 'off-topic',  name: 'Off-topic',  color: '#9b8cc6'},
+    {id: 'illegal',    name: 'Illegal',    color: '#c79583'},
+    {id: 'other',      name: 'Other',      color: '#8a8f98'},
+  ],
+  reportThreshold: 0,
+};
+function sanitizeReasons(body) {
+  const th = Number.isFinite(body?.reportThreshold) && body.reportThreshold > 0 ? Math.floor(body.reportThreshold) : 0;
+  return {buckets: sanitizeNamedColors(body?.buckets, 'Reason'), reportThreshold: th};
+}
+function loadReasons() {
+  try { return existsSync(REASONS_PATH) ? JSON.parse(readFileSync(REASONS_PATH, 'utf8')) : JSON.parse(JSON.stringify(DEFAULT_REASONS_CFG)); }
+  catch { return JSON.parse(JSON.stringify(DEFAULT_REASONS_CFG)); }
+}
+function saveReasonsCfg(r) { writeFileSync(REASONS_PATH, JSON.stringify(r, null, 2) + '\n'); }
+
+// ── Permissions: per-moderator action scopes (kind-30078, d=stiq:permissions) ────
+// Stored friendly (scopes keyed by npub); converted to hex at signing time via signPermissions.
+// The wire shape the client + relay read is {def:[scopes], mods:{<hexpubkey>:[scopes]}}.
+const PERM_SCOPES = ['hide-post', 'hide-comment', 'ban', 'retag', 'pin', 'lock', 'restore'];
+const DEFAULT_PERMISSIONS = {def: ['hide-post', 'hide-comment', 'retag', 'pin', 'lock', 'restore'], mods: {}};
+
+/** Keep only known scope strings, deduped and in canonical order. */
+function sanitizeScopes(arr) {
+  const set = new Set(Array.isArray(arr) ? arr.filter(s => PERM_SCOPES.includes(s)) : []);
+  return PERM_SCOPES.filter(s => set.has(s));
+}
+function sanitizePermissions(body) {
+  const mods = {};
+  const src = body && typeof body.mods === 'object' && body.mods ? body.mods : {};
+  for (const npub of Object.keys(src)) {
+    if (typeof npub === 'string' && npub.startsWith('npub1')) mods[npub] = sanitizeScopes(src[npub]);
+  }
+  return {def: sanitizeScopes(body?.def), mods};
+}
+function loadPermissions() {
+  try { return existsSync(PERMISSIONS_PATH) ? JSON.parse(readFileSync(PERMISSIONS_PATH, 'utf8')) : JSON.parse(JSON.stringify(DEFAULT_PERMISSIONS)); }
+  catch { return JSON.parse(JSON.stringify(DEFAULT_PERMISSIONS)); }
+}
+function savePermissions(p) { writeFileSync(PERMISSIONS_PATH, JSON.stringify(p, null, 2) + '\n'); }
+
+// ── Mod limits: caps on a moderator's OWN actions (kind-30078, d=stiq:mod-limits) ─
+// Wire shape: {hide:{d,w}, ban:{d,w}, …} for each action (0 = unlimited).
+const MOD_LIMIT_ACTIONS = ['hide', 'ban', 'restore', 'lock', 'unlock', 'retag', 'pin', 'unpin'];
+function defaultModLimits() {
+  const o = {};
+  for (const a of MOD_LIMIT_ACTIONS) o[a] = {d: 0, w: 0};
+  return o;
+}
+function sanitizeModLimits(body) {
+  const n = v => Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0;
+  const src = body && typeof body === 'object' ? body : {};
+  const out = {};
+  for (const a of MOD_LIMIT_ACTIONS) {
+    const r = src[a] && typeof src[a] === 'object' ? src[a] : {};
+    out[a] = {d: n(r.d), w: n(r.w)};
+  }
+  return out;
+}
+function loadModLimits() {
+  try { return existsSync(MOD_LIMITS_PATH) ? JSON.parse(readFileSync(MOD_LIMITS_PATH, 'utf8')) : defaultModLimits(); }
+  catch { return defaultModLimits(); }
+}
+function saveModLimits(l) { writeFileSync(MOD_LIMITS_PATH, JSON.stringify(l, null, 2) + '\n'); }
+
+// ── Governance: newcomer restrictions + channel-creation policy (d=stiq:gov) ──────
+// Wire shape: {ncd:int, nl:bool, nc:bool, cc:"any"|"mods"|"org"}.
+const GOV_CC = ['any', 'mods', 'org'];
+const DEFAULT_GOV = {ncd: 0, nl: false, nc: false, cc: 'any'};
+function sanitizeGov(body) {
+  const ncd = Number.isFinite(body?.ncd) && body.ncd >= 0 ? Math.floor(body.ncd) : 0;
+  const cc = GOV_CC.includes(body?.cc) ? body.cc : 'any';
+  return {ncd, nl: body?.nl === true, nc: body?.nc === true, cc};
+}
+function loadGov() {
+  try { return existsSync(GOV_PATH) ? JSON.parse(readFileSync(GOV_PATH, 'utf8')) : {...DEFAULT_GOV}; }
+  catch { return {...DEFAULT_GOV}; }
+}
+function saveGov(g) { writeFileSync(GOV_PATH, JSON.stringify(g, null, 2) + '\n'); }
+
+// ── Community: identity + posting/announcement settings (d=stiq:community) ────────
+// Wire shape: {nm,desc,icn,acc,dv,ew,ae,ad,ann:{t,u}} (acc = accent hex; dv = default feed view).
+const COMM_VIEWS = ['list', 'topics', 'conversation'];
+const DEFAULT_COMMUNITY = {
+  nm: '', desc: '', icn: '', acc: '#8a8f98', dv: 'list', ew: 0, ae: true, ad: true,
+  ann: {t: '', u: 0},
+};
+function sanitizeCommunity(body) {
+  const str = (v, max) => (typeof v === 'string' ? v : '').slice(0, max);
+  const n = v => Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0;
+  const dv = COMM_VIEWS.includes(body?.dv) ? body.dv : 'list';
+  const annSrc = body?.ann && typeof body.ann === 'object' ? body.ann : {};
+  return {
+    nm: str(body?.nm, 80),
+    desc: str(body?.desc, 500),
+    icn: str(body?.icn, 300),
+    acc: hexColor(body?.acc, '#8a8f98'),
+    dv,
+    ew: n(body?.ew),
+    ae: body?.ae !== false,
+    ad: body?.ad !== false,
+    ann: {t: str(annSrc.t, 500), u: n(annSrc.u)},
+  };
+}
+function loadCommunity() {
+  try { return existsSync(COMMUNITY_CFG_PATH) ? JSON.parse(readFileSync(COMMUNITY_CFG_PATH, 'utf8')) : JSON.parse(JSON.stringify(DEFAULT_COMMUNITY)); }
+  catch { return JSON.parse(JSON.stringify(DEFAULT_COMMUNITY)); }
+}
+function saveCommunity(c) { writeFileSync(COMMUNITY_CFG_PATH, JSON.stringify(c, null, 2) + '\n'); }
+
+// ── Rising ranking (kind-30078 stiq:ranking) — tunes the feed's velocity sort ────
+// Compact wire {hl: half-life hours, sw: score weight}; matches the client's parseRanking.
+const DEFAULT_RANKING_CFG = {hl: 3.85, sw: 0.1};
+function sanitizeRanking(body) {
+  const hl = Number.isFinite(body?.hl) && body.hl > 0 ? body.hl : DEFAULT_RANKING_CFG.hl;
+  const sw = Number.isFinite(body?.sw) && body.sw >= 0 ? body.sw : DEFAULT_RANKING_CFG.sw;
+  return {hl, sw};
+}
+function loadRanking() {
+  try { return existsSync(RANKING_PATH) ? JSON.parse(readFileSync(RANKING_PATH, 'utf8')) : {...DEFAULT_RANKING_CFG}; }
+  catch { return {...DEFAULT_RANKING_CFG}; }
+}
+function saveRankingCfg(r) { writeFileSync(RANKING_PATH, JSON.stringify(r, null, 2) + '\n'); }
 
 // ── Blind sign ────────────────────────────────────────────────────────────────
 
@@ -436,6 +630,128 @@ const server = createServer(async (req, res) => {
       const event  = signGuide(guide.title, guide.content);
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, guide, event});
+    } catch (e) { return json(res, {error: e.message}, 400); }
+  }
+
+  // Post labels: GET current set, POST to save + sign + publish kind-30078 stiq:labels.
+  if (req.method === 'GET' && url.pathname === '/api/labels') {
+    return json(res, {labels: loadLabels()});
+  }
+  if (req.method === 'POST' && url.pathname === '/api/labels') {
+    try {
+      const body = JSON.parse(await readBody(req));
+      const labels = sanitizeNamedColors(body.labels, 'Label');
+      saveLabelsCfg(labels);
+      const event = signConfig('stiq:labels', [], JSON.stringify({
+        lbls: labels.map((l, i) => ({id: l.id, nm: l.name, c: l.color, o: i})),
+      }));
+      const result = await publish(event, RELAY_WS);
+      return json(res, {ok: result.ok, message: result.message, labels, event});
+    } catch (e) { return json(res, {error: e.message}, 400); }
+  }
+
+  // Per-post-type rules: GET current, POST to save + sign + publish kind-30078 stiq:post-rules.
+  if (req.method === 'GET' && url.pathname === '/api/post-rules') {
+    return json(res, {postRules: loadPostRules()});
+  }
+  if (req.method === 'POST' && url.pathname === '/api/post-rules') {
+    try {
+      const rules = sanitizePostRules(JSON.parse(await readBody(req)));
+      savePostRules(rules);
+      const event = signConfig('stiq:post-rules', [], JSON.stringify({
+        note:    {mn: rules.note.min,    mx: rules.note.max,    lr: rules.note.labelRequired},
+        article: {mn: rules.article.min, mx: rules.article.max, lr: rules.article.labelRequired},
+      }));
+      const result = await publish(event, RELAY_WS);
+      return json(res, {ok: result.ok, message: result.message, postRules: rules, event});
+    } catch (e) { return json(res, {error: e.message}, 400); }
+  }
+
+  // Moderation reason buckets: GET current, POST to save + sign + publish kind-30078 stiq:reasons.
+  if (req.method === 'GET' && url.pathname === '/api/reasons') {
+    return json(res, loadReasons());
+  }
+  if (req.method === 'POST' && url.pathname === '/api/reasons') {
+    try {
+      const cfg = sanitizeReasons(JSON.parse(await readBody(req)));
+      saveReasonsCfg(cfg);
+      const event = signConfig('stiq:reasons', [], JSON.stringify({
+        bk: cfg.buckets.map((b, i) => ({id: b.id, nm: b.name, c: b.color, o: i})),
+        th: cfg.reportThreshold,
+      }));
+      const result = await publish(event, RELAY_WS);
+      return json(res, {ok: result.ok, message: result.message, reasons: cfg, event});
+    } catch (e) { return json(res, {error: e.message}, 400); }
+  }
+
+  // Permissions: GET current per-moderator scopes, POST to save + sign + publish kind-30078
+  // stiq:permissions. signPermissions converts npubs → hex; the wire shape is {def, mods:{hex:[…]}}.
+  if (req.method === 'GET' && url.pathname === '/api/permissions') {
+    return json(res, loadPermissions());
+  }
+  if (req.method === 'POST' && url.pathname === '/api/permissions') {
+    try {
+      const perms = sanitizePermissions(JSON.parse(await readBody(req)));
+      savePermissions(perms);
+      const event = signPermissions(perms.def, perms.mods);
+      const result = await publish(event, RELAY_WS);
+      return json(res, {ok: result.ok, message: result.message, permissions: perms, event});
+    } catch (e) { return json(res, {error: e.message}, 400); }
+  }
+
+  // Mod limits: GET current caps, POST to save + sign + publish kind-30078 stiq:mod-limits.
+  if (req.method === 'GET' && url.pathname === '/api/mod-limits') {
+    return json(res, {modLimits: loadModLimits()});
+  }
+  if (req.method === 'POST' && url.pathname === '/api/mod-limits') {
+    try {
+      const limits = sanitizeModLimits(JSON.parse(await readBody(req)));
+      saveModLimits(limits);
+      const event = signConfig('stiq:mod-limits', [], JSON.stringify(limits));
+      const result = await publish(event, RELAY_WS);
+      return json(res, {ok: result.ok, message: result.message, modLimits: limits, event});
+    } catch (e) { return json(res, {error: e.message}, 400); }
+  }
+
+  // Governance: GET current, POST to save + sign + publish kind-30078 stiq:gov.
+  if (req.method === 'GET' && url.pathname === '/api/gov') {
+    return json(res, loadGov());
+  }
+  if (req.method === 'POST' && url.pathname === '/api/gov') {
+    try {
+      const gov = sanitizeGov(JSON.parse(await readBody(req)));
+      saveGov(gov);
+      const event = signConfig('stiq:gov', [], JSON.stringify(gov));
+      const result = await publish(event, RELAY_WS);
+      return json(res, {ok: result.ok, message: result.message, gov, event});
+    } catch (e) { return json(res, {error: e.message}, 400); }
+  }
+
+  // Community: GET current identity/settings, POST to save + sign + publish kind-30078 stiq:community.
+  if (req.method === 'GET' && url.pathname === '/api/community') {
+    return json(res, loadCommunity());
+  }
+  if (req.method === 'POST' && url.pathname === '/api/community') {
+    try {
+      const cfg = sanitizeCommunity(JSON.parse(await readBody(req)));
+      saveCommunity(cfg);
+      const event = signConfig('stiq:community', [], JSON.stringify(cfg));
+      const result = await publish(event, RELAY_WS);
+      return json(res, {ok: result.ok, message: result.message, community: cfg, event});
+    } catch (e) { return json(res, {error: e.message}, 400); }
+  }
+
+  // Rising ranking: GET current, POST to save + sign + publish kind-30078 stiq:ranking.
+  if (req.method === 'GET' && url.pathname === '/api/ranking') {
+    return json(res, {ranking: loadRanking()});
+  }
+  if (req.method === 'POST' && url.pathname === '/api/ranking') {
+    try {
+      const r = sanitizeRanking(JSON.parse(await readBody(req)));
+      saveRankingCfg(r);
+      const event = signConfig('stiq:ranking', [], JSON.stringify(r));
+      const result = await publish(event, RELAY_WS);
+      return json(res, {ok: result.ok, message: result.message, ranking: r, event});
     } catch (e) { return json(res, {error: e.message}, 400); }
   }
 

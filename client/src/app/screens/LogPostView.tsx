@@ -30,8 +30,7 @@ import type {Event} from 'nostr-tools/pure';
 
 import type {CommentNode} from '../../feed/thread';
 import type {GradientSpec} from '../../media/gradient';
-import type {PostLabel} from '../../feed/labels';
-import {LABEL_META} from '../../feed/labels';
+import {labelMetaFor, DEFAULT_LABELS, type PostLabel, type LabelConfig} from '../../feed/labels';
 
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {colors} from '../../ui/theme';
@@ -55,6 +54,8 @@ export interface LogPostViewProps {
   };
   /** Optional NIP-32 post-type label — renders the muted chip if present. */
   label?: PostLabel;
+  /** Organizer-defined labels, to resolve the label id to its chip meta. */
+  labels?: LabelConfig;
   /** Optional long-form post title (25px/700). */
   title?: string;
   /** Resolved display name for the original author. */
@@ -109,8 +110,8 @@ function Dot({
 
 // ── Post label chip ───────────────────────────────────────────────────────────
 
-function LabelChip({label}: {label: PostLabel}): React.JSX.Element {
-  const meta = LABEL_META[label];
+function LabelChip({label, labels}: {label: PostLabel; labels: LabelConfig}): React.JSX.Element {
+  const meta = labelMetaFor(label, labels);
   return (
     <View style={[s.labelChip, {backgroundColor: meta.bg}]}>
       <Text style={[s.labelChipText, {color: meta.color}]}>{meta.text}</Text>
@@ -125,6 +126,7 @@ export function LogPostView({
   onClose,
   banner,
   label,
+  labels = DEFAULT_LABELS,
   title,
   authorName,
   authorNpub,
@@ -166,7 +168,7 @@ export function LogPostView({
           {/* Label chip — only when a label is present */}
           {!!label && (
             <View style={s.labelChipWrap}>
-              <LabelChip label={label} />
+              <LabelChip label={label} labels={labels} />
             </View>
           )}
 

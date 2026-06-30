@@ -6,12 +6,14 @@ import {FlatList, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyn
 import type {FeedItem} from '../feed';
 import type {VoteDirection} from '../voting';
 import type {SendStatus} from '../../nostr/outbox';
-import type {PostLabel} from '../labels';
+import {DEFAULT_LABELS, type LabelConfig, type PostLabel} from '../labels';
 import {PostCard} from './PostCard';
 const PAGE_SIZE = 100;
 
 export interface FeedListProps {
   items: FeedItem[];
+  /** Organizer-defined labels for chip rendering + the moderator re-tag picker. */
+  labels?: LabelConfig;
   sendStatus?: ReadonlyMap<string, SendStatus>;
   onVote?: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   onItemPress?: (item: FeedItem) => void;
@@ -37,13 +39,14 @@ export interface FeedListProps {
 }
 
 export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function FeedList(
-  {items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, header, footer},
+  {items, labels = DEFAULT_LABELS, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, header, footer},
   ref,
 ): React.JSX.Element {
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const renderItem = useCallback(({item, index}: {item: FeedItem; index: number}) => (
     <PostCard
       item={item}
+      labels={labels}
       feedIndex={index}
       status={sendStatus?.get(item.id)}
       onVote={onVote ? dir => onVote(item.id, item.authorPubkey, dir) : undefined}
@@ -72,7 +75,7 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       onReportPost={onReportPost ? () => onReportPost(item.id, item.authorPubkey) : undefined}
     />
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  ), [items, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost]);
+  ), [items, labels, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost]);
 
   return (
     <FlatList

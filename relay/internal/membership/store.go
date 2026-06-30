@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"sync"
+	"time"
 )
 
 // Store tracks which tokens have been spent and which npubs are bound. Binding a token is
@@ -13,24 +14,39 @@ type Store interface {
 	IsSpent(tokenID string) bool
 	// Bind marks the token spent and the pubkey bound, atomically.
 	Bind(tokenID, pubkey string) error
+	// BoundAt returns the unix-second timestamp at which pubkey was bound, and whether a
+	// timestamp is known. A bound member missing a timestamp (e.g. a record persisted before
+	// timestamps were tracked) returns (0, false) — callers must treat that as "old enough" so
+	// existing members are never locked out by newcomer rules.
+	BoundAt(pubkey string) (int64, bool)
 }
 
 // MemStore is an in-memory Store with optional JSON persistence. A closed community is
 // small, so a mutex-guarded map persisted on each bind is sufficient.
 type MemStore struct {
-	mu    sync.RWMutex
-	bound map[string]bool
-	spent map[string]bool
-	path  string // "" disables persistence
+	mu      sync.RWMutex
+	bound   map[string]bool
+	boundAt map[string]int64 // pubkey → unix-second bind time (for newcomer enforcement)
+	spent   map[string]bool
+	now     func() time.Time
+	path    string // "" disables persistence
 }
 
 type persisted struct {
 	Bound []string `json:"bound"`
 	Spent []string `json:"spent"`
+	// BoundAt records each pubkey's bind time (unix seconds). Kept alongside the legacy Bound
+	// slice for back-compat: an entry present in Bound but absent here predates timestamping.
+	BoundAt map[string]int64 `json:"bound_at,omitempty"`
 }
 
 func NewMemStore() *MemStore {
-	return &MemStore{bound: map[string]bool{}, spent: map[string]bool{}}
+	return &MemStore{
+		bound:   map[string]bool{},
+		boundAt: map[string]int64{},
+		spent:   map[string]bool{},
+		now:     time.Now,
+	}
 }
 
 // LoadMemStore loads (or creates) a persistent store at path.
@@ -51,6 +67,10 @@ func LoadMemStore(path string) (*MemStore, error) {
 	for _, b := range p.Bound {
 		s.bound[b] = true
 	}
+	for pk, ts := range p.BoundAt {
+		s.bound[pk] = true // a timestamped pubkey is bound even if absent from the legacy slice
+		s.boundAt[pk] = ts
+	}
 	for _, t := range p.Spent {
 		s.spent[t] = true
 	}
@@ -69,11 +89,21 @@ func (s *MemStore) IsSpent(tokenID string) bool {
 	return s.spent[tokenID]
 }
 
+// BoundAt returns pubkey's bind time (unix seconds) and whether one is recorded. A bound
+// member with no recorded timestamp returns (0, false).
+func (s *MemStore) BoundAt(pubkey string) (int64, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ts, ok := s.boundAt[pubkey]
+	return ts, ok
+}
+
 func (s *MemStore) Bind(tokenID, pubkey string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.spent[tokenID] = true
 	s.bound[pubkey] = true
+	s.boundAt[pubkey] = s.now().Unix()
 	return s.save()
 }
 
@@ -83,8 +113,12 @@ func (s *MemStore) save() error {
 		return nil
 	}
 	var p persisted
+	p.BoundAt = make(map[string]int64, len(s.boundAt))
 	for b := range s.bound {
 		p.Bound = append(p.Bound, b)
+	}
+	for pk, ts := range s.boundAt {
+		p.BoundAt[pk] = ts
 	}
 	for t := range s.spent {
 		p.Spent = append(p.Spent, t)

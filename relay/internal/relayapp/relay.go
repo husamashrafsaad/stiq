@@ -164,6 +164,9 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	// exempt from the membership gate so they can publish config without binding a credential.
 	holder := policy.NewConfigHolder(cfg.OrganizerPubkeys)
 	m.SetOrganizers(holder.Organizers())
+	// Let the holder read bind age so the organizer's newcomer rules (stiq:gov) can enforce a
+	// link/channel-creation cooldown on recently-joined members.
+	holder.SetMemberInfo(memStore)
 	holder.LoadFrom(context.Background(), queryFn)
 
 	// Per-user / global rate limiting (PLAN.md §3.4): bounds how much each member can write so

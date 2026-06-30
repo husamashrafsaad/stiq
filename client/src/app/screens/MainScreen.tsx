@@ -48,7 +48,7 @@ import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {describeConnection, isOnline, type ConnectionState} from '../../connection';
 import type {Feed, FeedItem} from '../../feed/feed';
-import {arrangeFeed, feedTags, type SortMode} from '../../feed/sort';
+import {arrangeFeed, feedTags, DEFAULT_RANKING, type SortMode, type RankingConfig} from '../../feed/sort';
 import {FeedList} from '../../feed/components/FeedList';
 import {RichText} from '../../feed/components/RichText';
 import {ComposerScreen} from '../../feed/components/ComposerScreen';
@@ -79,7 +79,8 @@ import {GuideAndLog, type LogPostOpenInfo} from './GuideAndLog';
 import {LogPostView} from './LogPostView';
 import type {PinnedCommentHistory} from '../../feed/pinned';
 import type {DraftStoreApi, Draft} from '../../feed/drafts';
-import {LABEL_META, type PostLabel} from '../../feed/labels';
+import {labelMetaFor, DEFAULT_LABELS, type PostLabel, type LabelConfig} from '../../feed/labels';
+import {DEFAULT_POST_RULES, type PostRules} from '../../feed/postRules';
 
 type Tab = 'feed' | 'channels' | 'log';
 
@@ -127,6 +128,8 @@ export interface MainScreenProps {
   onGetDisplayName?: (pubkey: string) => string | undefined;
   onGetPinnedHistory?: (postId: string, postAuthor: string) => PinnedCommentHistory;
   onGetGuide?: () => {title: string; content: string; updatedAt?: number} | null;
+  /** Organizer announcement banner for the Log tab (kind-30078 stiq:community). */
+  onGetAnnouncement?: () => {text: string; until?: number} | null;
   onGetModLog?: () => import('../../moderation/modlog').ModLogEntry[];
   /** Resolve the original post + thread behind a mod-log entry (for the Log's full-post view). */
   onGetLogPost?: (targetId: string) => {item: import('../../feed/feed').FeedItem | null; thread: CommentNode[]};
@@ -178,6 +181,12 @@ export interface MainScreenProps {
   onSetBlossomEndpoint?: (url: string) => void;
   /** Active community's tag policy (organizer-defined). */
   tagPolicy?: import('../../feed/tagPolicy').TagPolicy;
+  /** Organizer-defined post labels (composer picker + feed/detail chips). */
+  labels?: LabelConfig;
+  /** Organizer-defined per-post-type rules (composer guardrail). */
+  postRules?: PostRules;
+  /** Organizer-tuned Rising ranking parameters (feed "Rising" sort). */
+  ranking?: RankingConfig;
 
   // ── NIP-29 managed groups ──
   /** Groups the user is a member of (from cached relay state). */
@@ -271,6 +280,7 @@ export function MainScreen({
   onGetProfile,
   onGetPinnedHistory,
   onGetGuide,
+  onGetAnnouncement,
   onGetModLog,
   onGetLogPost,
   onModeratePost,
@@ -297,6 +307,9 @@ export function MainScreen({
   onGetBlossomEndpoint,
   onSetBlossomEndpoint,
   tagPolicy,
+  labels = DEFAULT_LABELS,
+  postRules = DEFAULT_POST_RULES,
+  ranking = DEFAULT_RANKING,
   groups = [],
   relaySupportsNip29 = false,
   onCreateGroup,
@@ -483,7 +496,7 @@ export function MainScreen({
   );
   const arranged = useMemo(() => {
     if (!onFeedTab) return searched;
-    const base = arrangeFeed(searched, {tags: selectedTags, sort});
+    const base = arrangeFeed(searched, {tags: selectedTags, sort}, undefined, ranking);
     // Moderator-pinned posts float to the top regardless of the active hot/new sort.
     if (!pinnedSet.size) return base;
     return [...base.filter(i => pinnedSet.has(i.id)), ...base.filter(i => !pinnedSet.has(i.id))];
@@ -574,6 +587,8 @@ export function MainScreen({
     [openPost, feed],
   );
   const guide = useMemo(() => (tab === 'log' ? onGetGuide?.() ?? null : null), [tab, feed]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const announcement = useMemo(() => (tab === 'log' ? onGetAnnouncement?.() ?? null : null), [tab, feed]);
   // Mod log is a full store scan — compute only while the Log tab is open, once per snapshot.
   const modLog = useMemo(() => (tab === 'log' ? onGetModLog?.() ?? [] : []), [tab, feed]);
   // The original post + thread behind the open mod-log entry (Overlay B). Resolved lazily.
@@ -624,6 +639,7 @@ export function MainScreen({
         guideText={guide?.content}
         guideTitle={guide?.title}
         guideUpdatedAt={guide?.updatedAt}
+        announcementText={announcement?.text}
         entries={modLog}
         getProfile={onGetProfile}
         onOpenLogPost={info => setLogPostInfo(info)}
@@ -877,6 +893,8 @@ export function MainScreen({
         draftStore={draftStore}
         initialDraft={resumeDraft}
         tagPolicy={tagPolicy}
+        labels={labels}
+        postRules={postRules}
         myGradient={myProfile?.gradient}
         savedPosts={bookmarkedPostIds
           .map(id => feed.items.find(f => f.id === id))
@@ -1039,6 +1057,7 @@ export function MainScreen({
           <FeedList
             ref={feedListRef}
             items={pagedItems}
+            labels={labels}
             header={null}
             footer={loadMoreFooter}
             sendStatus={sendStatus}
@@ -1145,7 +1164,7 @@ export function MainScreen({
               const detailGrad = onGetProfile?.(openPost.authorPubkey)?.gradient;
               const detailNpub = `${openPost.author.slice(0, 12)}…${openPost.author.slice(-4)}`;
               const detailWhen = relativeTime(openPost.createdAt);
-              const lblMeta = openPost.label ? LABEL_META[openPost.label] : null;
+              const lblMeta = openPost.label ? labelMetaFor(openPost.label, labels) : null;
               const isAuthor = currentUserPubkey === openPost.authorPubkey;
               const noteText = pinnedHistory?.latest?.content?.trim();
               const openEmbed = openEmbedTarget;
@@ -1587,6 +1606,7 @@ export function MainScreen({
             onClose={() => setLogPostInfo(null)}
             banner={{tone: logPostInfo.bannerTone, text: logPostInfo.bannerText, reason: logPostInfo.bannerReason}}
             label={item?.label}
+            labels={labels}
             title={item?.title}
             authorName={authorName}
             authorNpub={shortNpub}
