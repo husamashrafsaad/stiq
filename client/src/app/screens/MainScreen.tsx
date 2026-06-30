@@ -939,11 +939,15 @@ export function MainScreen({
         </Pressable>
       </Modal>
 
-      {/* Connection banner only when NOT fully online — the mockup shows no banner when connected. */}
+      {/* Connection banner only when NOT fully online (no banner when connected). Non-blocking —
+          the cached feed stays scrollable while Tor connects; tap to open Connection settings. */}
       {!isOnline(connection) && (
-        <View style={[styles.banner, styles.bannerOff]}>
-          <Text style={styles.bannerText}>{describeConnection(connection)}</Text>
-        </View>
+        <Pressable
+          style={[styles.banner, styles.bannerOff]}
+          onPress={() => setSettingsOpen(true)}
+          android_ripple={{color: '#ffffff14'}}>
+          <Text style={styles.bannerText}>{describeConnection(connection)}  ·  Connection ›</Text>
+        </Pressable>
       )}
       <View style={styles.tabs}>
         <TabButton label="Feed" active={tab === 'feed'} onPress={() => { setTab('feed'); setOpenPost(null); }} />

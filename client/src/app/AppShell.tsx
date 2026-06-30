@@ -18,7 +18,6 @@ import {resolveScreen} from './route';
 import {OnboardingScreen} from './screens/OnboardingScreen';
 import {LockScreen} from './screens/LockScreen';
 import {MainScreen} from './screens/MainScreen';
-import {ConnectionOverlay} from './screens/ConnectionOverlay';
 import type {Session} from '../onboarding/enrollment';
 import type {PinnedCommentHistory} from '../feed/pinned';
 import type {DraftStoreApi} from '../feed/drafts';
@@ -368,16 +367,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
     }
   };
 
-  return (
-    <>
-      {renderScreen()}
-      <ConnectionOverlay
-        connection={props.connection}
-        progress={props.bootstrapProgress ?? null}
-        show={props.showConnecting ?? false}
-        onRetry={props.onReconnect ?? (() => undefined)}
-        onOpenConnectionSettings={props.onOpenConnectionSettings ?? (() => undefined)}
-      />
-    </>
-  );
+  // The active screen is rendered directly. Connection status is shown NON-BLOCKING by each
+  // screen itself (onboarding's StatusRow/ConnectingStep; the feed's tappable offline banner), so
+  // the user can browse the cached feed while Tor connects in the background.
+  return <>{renderScreen()}</>;
 }
