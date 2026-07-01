@@ -209,7 +209,7 @@ export const PostCard = React.memo(function PostCard({
           <Pressable onPress={onAuthorPress} hitSlop={6} style={s.who}>
             <GradientAvatar gradient={item.authorGradient} seed={item.author} size={22} />
             {item.authorName ? <Text style={s.whoName} numberOfLines={1}>{item.authorName}</Text> : null}
-            <Text style={s.whoNpub} numberOfLines={1}>{shortNpub(item.author)}</Text>
+            <Text style={s.whoNpub} numberOfLines={1} ellipsizeMode="middle">{shortNpub(item.author)}</Text>
           </Pressable>
           <View style={s.spacer} />
           {tagsTopics}

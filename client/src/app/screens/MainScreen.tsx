@@ -1346,7 +1346,7 @@ export function MainScreen({
               const isTweetPost = !livePost.title && !livePost.voice && livePost.content.length <= 140;
               const detailName = onGetProfile?.(openPost.authorPubkey)?.name?.trim();
               const detailGrad = onGetProfile?.(openPost.authorPubkey)?.gradient;
-              const detailNpub = `${openPost.author.slice(0, 12)}…${openPost.author.slice(-4)}`;
+              const detailNpub = `${openPost.author.slice(0, 8)}…${openPost.author.slice(-4)}`;
               const detailWhen = relTimeShort(openPost.createdAt);
               const lblMeta = livePost.label ? labelMetaFor(livePost.label, labels) : null;
               const isAuthor = currentUserPubkey === openPost.authorPubkey;
@@ -1390,7 +1390,9 @@ export function MainScreen({
                           <GradientAvatar gradient={detailGrad} seed={openPost.author} size={22} />
                         </Pressable>
                         {detailName ? <Text style={styles.dtName} numberOfLines={1}>{detailName}</Text> : null}
-                        <Text style={styles.dtSub} numberOfLines={1}>{`${detailNpub} · ${detailWhen}`}</Text>
+                        {/* npub shrinks (from the middle) so the date is NEVER clipped. */}
+                        <Text style={styles.dtSub} numberOfLines={1} ellipsizeMode="middle">{detailNpub}</Text>
+                        <Text style={styles.dtWhen} numberOfLines={1}>{`· ${detailWhen}`}</Text>
                         <View style={styles.spacer} />
                         {detailCounters}
                         {lblMeta && (
@@ -1410,7 +1412,17 @@ export function MainScreen({
                         <GradientAvatar gradient={detailGrad} seed={openPost.author} size={38} />
                         <View style={styles.bylineId}>
                           <Text style={styles.bylineName} numberOfLines={1}>{detailName || detailNpub}</Text>
-                          <Text style={styles.bylineSub} numberOfLines={1}>{detailName ? `${detailNpub} · ${detailWhen}` : detailWhen}</Text>
+                          <View style={styles.bylineSub}>
+                            {detailName ? (
+                              <>
+                                {/* npub shrinks (from the middle) so the date is NEVER clipped. */}
+                                <Text style={styles.bylineNpub} numberOfLines={1} ellipsizeMode="middle">{detailNpub}</Text>
+                                <Text style={styles.bylineWhen} numberOfLines={1}>{`· ${detailWhen}`}</Text>
+                              </>
+                            ) : (
+                              <Text style={styles.bylineWhen} numberOfLines={1}>{detailWhen}</Text>
+                            )}
+                          </View>
                         </View>
                         {/* FIX 2D: keep ✦ vote + 💬 reply counters visible in the detail byline */}
                         {detailCounters}
@@ -2311,7 +2323,9 @@ const styles = StyleSheet.create({
   byline: {flexDirection: 'row', alignItems: 'center', gap: 11, marginBottom: 20},
   bylineId: {flex: 1, minWidth: 0},
   bylineName: {fontSize: 15, fontWeight: '600', color: colors.textPrimary},
-  bylineSub: {fontSize: 12, color: colors.textMuted, fontFamily: fonts.mono, marginTop: 2},
+  bylineSub: {flexDirection: 'row', alignItems: 'center', marginTop: 2},
+  bylineNpub: {fontSize: 12, color: colors.textMuted, fontFamily: fonts.mono, flexShrink: 1},
+  bylineWhen: {fontSize: 12, color: colors.textMuted, flexShrink: 0, marginLeft: 4},
   articleBody: {fontSize: 17, lineHeight: 29.24, letterSpacing: -0.05, color: colors.textPrimary, fontWeight: '400'},
   pvTags: {flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 18},
   pvTag: {
@@ -2324,6 +2338,7 @@ const styles = StyleSheet.create({
   dtMeta: {flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 20},
   dtName: {fontSize: 12, fontWeight: '600', color: colors.textSecondary, flexShrink: 0},
   dtSub: {fontSize: 11, color: colors.textMuted, fontFamily: fonts.mono, flexShrink: 1},
+  dtWhen: {fontSize: 11, color: colors.textMuted, flexShrink: 0},
   dLabel: {borderRadius: 6, paddingHorizontal: 9, paddingVertical: 3, flexShrink: 0},
   dLabelText: {fontSize: 10, fontWeight: '700', letterSpacing: 0.7},
   pvVote: {
