@@ -210,16 +210,22 @@ export function ComposerScreen({
   const handlePublish = (): void => {
     if (!content.trim() && !title.trim()) return;
     if (saveTimer.current) clearTimeout(saveTimer.current);
-    // Delete draft on successful publish
-    void draftStore?.delete(draftId.current);
-    onSubmit(
-      content,
-      tags,
-      title.trim() || undefined,
-      label,
-      cwMode && cwText.trim() ? cwText.trim() : undefined,
-    );
-    onClose();
+    // Flush the editor first so the final keystrokes (still inside the 120ms change debounce) make it
+    // into the published body; then delete the draft and submit against the freshest markdown.
+    const finish = (body: string): void => {
+      if (!body.trim() && !title.trim()) return;
+      void draftStore?.delete(draftId.current);
+      onSubmit(
+        body,
+        tags,
+        title.trim() || undefined,
+        label,
+        cwMode && cwText.trim() ? cwText.trim() : undefined,
+      );
+      onClose();
+    };
+    if (edRef.current) edRef.current.requestMarkdown(finish);
+    else finish(content);
   };
 
   const saveDraftNow = (): void => {

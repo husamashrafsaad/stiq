@@ -176,6 +176,15 @@ export function richEditorHtml(theme: RichEditorTheme): string {
       changeTimer = 0; emitChange(); reportHeight();
     }, 120);
   }
+  // Force an immediate serialization and report it back tagged as 'flushed'. RN calls this the moment
+  // the user taps Send/Publish so the final keystrokes aren't lost to the 120ms change debounce.
+  // Always responds (even when unchanged) so the host has a definite value to publish against.
+  function flushNow() {
+    if (changeTimer) { clearTimeout(changeTimer); changeTimer = 0; }
+    var md = domToMarkdown(ed);
+    lastMd = md;
+    post({ type: 'flushed', md: md });
+  }
 
   // ── html escaping (used by markdownToHtml; user content is NEVER trusted) ───
   function esc(s) {
@@ -605,6 +614,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
       case 'cmd': runCommand(msg.name); break;
       case 'insertToken': insertToken(msg.token || ''); break;
       case 'insertLink': insertLink(msg.text, msg.url); break;
+      case 'flush': flushNow(); break;
       case 'focus': focusEd(); break;
       default: break;
     }

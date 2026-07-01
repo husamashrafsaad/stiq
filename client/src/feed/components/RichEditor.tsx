@@ -55,6 +55,12 @@ export interface RichEditorHandle {
   insertLink(text: string, url: string): void;
   /** Focus the editing surface. */
   focus(): void;
+  /**
+   * Flush any pending debounced edit and hand the freshest markdown to the callback. Call this on
+   * Send/Publish so the last keystrokes aren't lost to the in-page change debounce. Falls back to the
+   * last known markdown if the editor isn't ready or doesn't answer within a short window.
+   */
+  requestMarkdown(cb: (md: string) => void): void;
 }
 
 export interface RichEditorProps {
@@ -89,6 +95,7 @@ function mergeTheme(override?: Partial<RichEditorTheme>): RichEditorTheme {
 type PageMessage =
   | {type: 'ready'}
   | {type: 'change'; md: string}
+  | {type: 'flushed'; md: string}
   | {type: 'height'; px: number}
   | {type: 'linkRequest'};
 
@@ -101,6 +108,8 @@ export const RichEditor = forwardRef<RichEditorHandle, RichEditorProps>(function
   // The last markdown the page reported (or that we pushed in) — guards against echo loops and
   // clobbering in-flight edits when the controlled `value` round-trips back unchanged.
   const lastMd = useRef<string>(value);
+  // A one-shot callback awaiting the next 'flushed' reply (set by requestMarkdown, on Send/Publish).
+  const pendingFlush = useRef<((md: string) => void) | null>(null);
   const [height, setHeight] = useState(minHeight);
 
   const html = useMemo(() => richEditorHtml(mergeTheme(theme)), [theme]);
@@ -153,6 +162,14 @@ export const RichEditor = forwardRef<RichEditorHandle, RichEditorProps>(function
           lastMd.current = msg.md;
           onChange(msg.md);
           break;
+        case 'flushed': {
+          lastMd.current = msg.md;
+          onChange(msg.md);
+          const cb = pendingFlush.current;
+          pendingFlush.current = null;
+          cb?.(msg.md);
+          break;
+        }
         case 'height': {
           const clamped = Math.max(minHeight, Math.min(maxHeight, msg.px));
           setHeight(clamped);
@@ -192,6 +209,23 @@ export const RichEditor = forwardRef<RichEditorHandle, RichEditorProps>(function
       focus(): void {
         send({type: 'focus'});
         webRef.current?.requestFocus?.();
+      },
+      requestMarkdown(cb: (md: string) => void): void {
+        // Not ready → nothing to flush; answer with the last known value immediately.
+        if (!ready.current) {
+          cb(lastMd.current);
+          return;
+        }
+        let done = false;
+        const finish = (md: string): void => {
+          if (done) return;
+          done = true;
+          cb(md);
+        };
+        pendingFlush.current = finish;
+        send({type: 'flush'});
+        // Safety net: if the page never answers (shouldn't happen), resolve with the last value.
+        setTimeout(() => finish(lastMd.current), 250);
       },
     }),
     [send],

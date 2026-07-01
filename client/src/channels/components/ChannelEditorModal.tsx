@@ -90,8 +90,14 @@ export function ChannelEditorModal({
   const canSend = value.trim().length > 0;
   const submit = (): void => {
     if (!canSend) return;
-    onSubmit(value);
-    onClose();
+    // Flush the editor so the final keystrokes (still inside the 120ms change debounce) aren't lost.
+    const publish = (text: string): void => {
+      if (!text.trim()) return;
+      onSubmit(text);
+      onClose();
+    };
+    if (edRef.current) edRef.current.requestMarkdown(publish);
+    else publish(value);
   };
 
   return (
