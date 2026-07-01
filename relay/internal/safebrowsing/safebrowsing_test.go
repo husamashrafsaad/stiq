@@ -97,6 +97,32 @@ func TestServeHTTP_RejectsGet(t *testing.T) {
 	}
 }
 
+func TestServeHTTP_NoKeyDisabled(t *testing.T) {
+	svc := &Service{APIKey: "", Endpoint: "http://unused", Client: http.DefaultClient}
+	relay := httptest.NewServer(svc)
+	defer relay.Close()
+
+	res, err := http.Post(relay.URL, "application/json", strings.NewReader(`{"prefixes":["abababab"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 when no key configured", res.StatusCode)
+	}
+}
+
+func TestSetKey(t *testing.T) {
+	svc := &Service{}
+	if svc.key() != "" {
+		t.Fatalf("expected empty key initially, got %q", svc.key())
+	}
+	svc.SetKey("abc")
+	if svc.key() != "abc" {
+		t.Fatalf("SetKey failed: %q", svc.key())
+	}
+}
+
 func TestServeHTTP_UpstreamFailFailsOpen(t *testing.T) {
 	google := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)

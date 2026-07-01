@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -24,11 +25,27 @@ const googleEndpoint = "https://safebrowsing.googleapis.com/v4/fullHashes:find"
 var threatTypes = []string{"MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE", "POTENTIALLY_HARMFUL_APPLICATION"}
 
 // Service handles POST /safebrowsing. Endpoint and Client are injectable for tests; New wires the
-// production Google endpoint and a Tor-SOCKS-backed HTTP client.
+// production Google endpoint and a Tor-SOCKS-backed HTTP client. The API key is guarded by a mutex
+// so it can be hot-swapped at runtime (SetKey) when the organizer dashboard rewrites config.json —
+// no relay restart. An empty key means the feature is disabled (ServeHTTP returns 503).
 type Service struct {
+	mu       sync.RWMutex
 	APIKey   string
 	Endpoint string
 	Client   *http.Client
+}
+
+// SetKey swaps the Google API key at runtime (called by the config watcher on config.json change).
+func (s *Service) SetKey(k string) {
+	s.mu.Lock()
+	s.APIKey = k
+	s.mu.Unlock()
+}
+
+func (s *Service) key() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.APIKey
 }
 
 // New builds a Service that reaches Google through the Tor SOCKS proxy at socksAddr (e.g.
@@ -89,6 +106,12 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
 	}
+	if s.key() == "" {
+		// No API key configured → feature disabled. 503 so the client treats it as "not checked"
+		// and fails open, rather than a false "clean" verdict.
+		http.Error(w, "safe browsing not configured", http.StatusServiceUnavailable)
+		return
+	}
 	var req clientRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
@@ -137,7 +160,7 @@ func (s *Service) queryGoogle(entries []googleThreatEntry) ([]clientMatch, error
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequest(http.MethodPost, s.Endpoint+"?key="+s.APIKey, bytes.NewReader(body))
+	httpReq, err := http.NewRequest(http.MethodPost, s.Endpoint+"?key="+s.key(), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}

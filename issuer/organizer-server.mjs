@@ -12,7 +12,7 @@
  */
 
 import {createServer} from 'http';
-import {readFileSync, writeFileSync, existsSync} from 'fs';
+import {readFileSync, writeFileSync, existsSync, chmodSync, accessSync, constants as FS} from 'fs';
 import {fileURLToPath, pathToFileURL} from 'url';
 import {dirname, join} from 'path';
 import {timingSafeEqual, randomBytes} from 'crypto';
@@ -54,6 +54,20 @@ const RELAY_ONION  = resolveRelayOnion();
 // RELAY_WS to a directly-reachable ws (e.g. ws://127.0.0.1:3334 when co-located, or an SSH tunnel)
 // so the dashboard host — which has no Tor — can reach the relay.
 const RELAY_WS     = process.env.RELAY_WS || RELAY_ONION;
+// The co-located relay's config file — where its SECRETS live, incl. the Safe Browsing API key.
+// Both services run as the same 'stiq' user, so the dashboard rewrites it in place and the relay
+// hot-reloads it. This is a SECRET: it is written to the local config only, NEVER published to Nostr.
+const RELAY_CONFIG_PATH = process.env.STIQ_RELAY_CONFIG || '/etc/stiq-relay/config.json';
+function readRelayConfig() {
+  try { return JSON.parse(readFileSync(RELAY_CONFIG_PATH, 'utf8')); } catch { return null; }
+}
+function writeRelayConfig(cfg) {
+  writeFileSync(RELAY_CONFIG_PATH, JSON.stringify(cfg, null, 2) + '\n');
+  try { chmodSync(RELAY_CONFIG_PATH, 0o600); } catch { /* best-effort; mode may already be 600 */ }
+}
+function relayConfigWritable() {
+  try { accessSync(RELAY_CONFIG_PATH, FS.W_OK); return true; } catch { return false; }
+}
 const PEM_PATH     = join(__dirname, 'issuer_private.pem');
 const PUB_PATH     = join(__dirname, 'issuer_public.b64');
 const INVITES_PATH = join(__dirname, 'invites.json');
@@ -720,6 +734,37 @@ const server = createServer(async (req, res) => {
 
   // Permissions: GET current per-moderator scopes, POST to save + sign + publish kind-30078
   // stiq:permissions. signPermissions converts npubs → hex; the wire shape is {def, mods:{hex:[…]}}.
+  // Safe Browsing API key — a RELAY SECRET, NOT a signed Nostr event. Written straight into the
+  // co-located relay's config.json (same 'stiq' user); the relay hot-reloads it within ~10s. GET
+  // reports ONLY whether a key is set (never returns the key itself); POST sets or clears it.
+  if (req.method === 'GET' && url.pathname === '/api/safe-browsing') {
+    const cfg = readRelayConfig();
+    const key = cfg && typeof cfg.safe_browsing_api_key === 'string' ? cfg.safe_browsing_api_key : '';
+    return json(res, {
+      configured: key.length > 0,
+      hint: key ? `${key.slice(0, 4)}…${key.slice(-4)}` : '',
+      relayConfig: RELAY_CONFIG_PATH,
+      readable: cfg !== null,
+      writable: relayConfigWritable(),
+    });
+  }
+  if (req.method === 'POST' && url.pathname === '/api/safe-browsing') {
+    try {
+      const body = JSON.parse(await readBody(req));
+      const key = typeof body.key === 'string' ? body.key.trim() : '';
+      const cfg = readRelayConfig();
+      if (!cfg) {
+        return json(res, {error: `Can't read the relay config at ${RELAY_CONFIG_PATH}. Set STIQ_RELAY_CONFIG or check permissions.`}, 500);
+      }
+      if (key) cfg.safe_browsing_api_key = key;
+      else delete cfg.safe_browsing_api_key;
+      writeRelayConfig(cfg);
+      return json(res, {ok: true, configured: key.length > 0});
+    } catch (e) {
+      return json(res, {error: e.message}, e && e.code === 'EACCES' ? 500 : 400);
+    }
+  }
+
   if (req.method === 'GET' && url.pathname === '/api/permissions') {
     return json(res, loadPermissions());
   }
