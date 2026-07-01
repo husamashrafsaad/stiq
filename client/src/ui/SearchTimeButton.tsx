@@ -1,0 +1,51 @@
+/**
+ * Compact "time frame" control that sits inside a search bar. Shows the current selection
+ * (📅 + a short label) and tints to the accent when a range is active. Tapping opens the
+ * {@link TimeFrameSheet}. Shared by the feed / channels / groups bar and the DM bar so every
+ * surface's time filter looks and behaves identically.
+ */
+import React from 'react';
+import {Pressable, StyleSheet, Text} from 'react-native';
+import {colors, radius, type as typeScale, weight} from './theme';
+import {isActive, selectionLabel, type TimeSelection} from './timeframe';
+
+export interface SearchTimeButtonProps {
+  selection: TimeSelection;
+  onPress: () => void;
+}
+
+export function SearchTimeButton({selection, onPress}: SearchTimeButtonProps): React.JSX.Element {
+  const active = isActive(selection);
+  return (
+    <Pressable
+      onPress={onPress}
+      hitSlop={6}
+      accessibilityRole="button"
+      accessibilityLabel="search-time-frame"
+      style={[s.btn, active && s.btnActive]}>
+      <Text style={[s.icon, active && s.textActive]}>📅</Text>
+      <Text style={[s.label, active && s.textActive]} numberOfLines={1}>
+        {selectionLabel(selection)}
+      </Text>
+    </Pressable>
+  );
+}
+
+const s = StyleSheet.create({
+  btn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    maxWidth: 150,
+    paddingVertical: 7,
+    paddingHorizontal: 10,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+    backgroundColor: colors.surface,
+  },
+  btnActive: {backgroundColor: colors.accentSoft, borderColor: colors.accentTint},
+  icon: {fontSize: 13},
+  label: {color: colors.textSecondary, fontSize: typeScale.caption, fontWeight: weight.semibold, flexShrink: 1},
+  textActive: {color: colors.accent},
+});

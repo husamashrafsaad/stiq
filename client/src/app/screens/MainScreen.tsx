@@ -40,7 +40,10 @@ import {FeedList} from '../../feed/components/FeedList';
 import {RichText} from '../../feed/components/RichText';
 import {ComposerScreen} from '../../feed/components/ComposerScreen';
 import {VoiceComposer} from '../../feed/components/VoiceComposer';
-import {searchFeed, TIME_RANGE_LABELS, TIME_RANGE_PRESETS, type TimeRange} from '../../feed/search';
+import {searchFeed} from '../../feed/search';
+import {SearchTimeButton} from '../../ui/SearchTimeButton';
+import {TimeFrameSheet} from '../../ui/TimeFrameSheet';
+import {ALL_TIME, filterByTime, selectionToRange, type TimeSelection} from '../../ui/timeframe';
 import {ThreadView} from '../../feed/components/ThreadView';
 import {CommentComposer} from '../../feed/components/CommentComposer';
 import {countComments, type CommentNode} from '../../feed/thread';
@@ -443,15 +446,11 @@ export function MainScreen({
   const [searchActive, setSearchActive] = useState(false);
   // Reset feed pagination whenever search/sort/tags change (declared after searchActive/searchQuery).
   useEffect(() => { setFeedLimit(25); }, [sort, searchActive, searchQuery, selectedTags]);
-  const [searchTimeLabel, setSearchTimeLabel] = useState<string | null>(null);
-  // Custom date range (overrides presets when set). 'from'/'to' are unix seconds; to=now if open-ended.
-  const [customRange, setCustomRange] = useState<TimeRange | null>(null);
-  const [customOpen, setCustomOpen] = useState(false);
-  const [customFrom, setCustomFrom] = useState('');
-  const [customTo, setCustomTo] = useState('');
-  const searchTimeRange: TimeRange | null = customRange
-    ? customRange
-    : searchTimeLabel ? (TIME_RANGE_PRESETS[searchTimeLabel]?.() ?? null) : null;
+  // Search time-frame: one selection drives filtering on the feed, channels and groups. The sheet
+  // (opened from the search bar) edits it; `searchTimeRange` is the concrete window it resolves to.
+  const [timeSel, setTimeSel] = useState<TimeSelection>(ALL_TIME);
+  const [timeSheetOpen, setTimeSheetOpen] = useState(false);
+  const searchTimeRange = useMemo(() => selectionToRange(timeSel), [timeSel]);
   const [composerOpen, setComposerOpen] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [resumeDraft, setResumeDraft] = useState<Draft | undefined>(undefined);
@@ -703,10 +702,11 @@ export function MainScreen({
   const cancelSearch = useCallback(() => {
     setSearchActive(false);
     setSearchQuery('');
-    setSearchTimeLabel(null);
-    setCustomRange(null);
+    setTimeSel(ALL_TIME);
   }, []);
-  const renderSearchBar = (placeholder: string): React.JSX.Element => (
+  // `showTimeFrame` is off for the channel/people *list* search (rows have no single timestamp to
+  // filter on); it's on for post/message searches (feed, open channel, open group).
+  const renderSearchBar = (placeholder: string, showTimeFrame = true): React.JSX.Element => (
     <View style={styles.searchBar}>
       <TextInput
         style={styles.searchInput}
@@ -717,17 +717,23 @@ export function MainScreen({
         autoFocus
         returnKeyType="search"
       />
-      <Pressable style={styles.searchCancel} onPress={cancelSearch}>
-        <Text style={styles.searchCancelText}>Cancel</Text>
+      {showTimeFrame && <SearchTimeButton selection={timeSel} onPress={() => setTimeSheetOpen(true)} />}
+      <Pressable style={styles.searchClose} onPress={cancelSearch} hitSlop={8} accessibilityLabel="cancel-search">
+        <Text style={styles.searchCloseText}>✕</Text>
       </Pressable>
     </View>
   );
   // Filter cached messages by their decoded body text (empty query → unchanged). Works for channel
   // and group Events (via .content) and DM messages (via .text).
-  const filterMessages = <T,>(items: readonly T[], getText: (item: T) => string): T[] => {
+  const filterMessages = <T,>(
+    items: readonly T[],
+    getText: (item: T) => string,
+    getSeconds?: (item: T) => number,
+  ): T[] => {
+    const timeFiltered = getSeconds ? filterByTime(items, getSeconds, searchTimeRange) : items;
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return items as T[];
-    return items.filter(m => decodeNameHeader(getText(m)).text.toLowerCase().includes(q));
+    if (!q) return timeFiltered as T[];
+    return timeFiltered.filter(m => decodeNameHeader(getText(m)).text.toLowerCase().includes(q));
   };
   // True when any of the given fields contains the query (empty query matches everything) — used to
   // filter the channel / group / DM list rows by name.
@@ -1096,52 +1102,13 @@ export function MainScreen({
         }}
       />
 
-      {/* Custom date-range dialog for search */}
-      <Modal visible={customOpen} transparent animationType="fade" onRequestClose={() => setCustomOpen(false)}>
-        <Pressable style={styles.linkDialogOverlay} onPress={() => setCustomOpen(false)}>
-          <Pressable style={styles.linkDialog} onPress={() => {}}>
-            <Text style={styles.linkDialogLabel}>CUSTOM DATE RANGE</Text>
-            <Text style={styles.customHint}>From (YYYY-MM-DD)</Text>
-            <TextInput
-              style={styles.customInput}
-              placeholder="2026-01-01"
-              placeholderTextColor={colors.textMuted}
-              value={customFrom}
-              onChangeText={setCustomFrom}
-              autoCapitalize="none"
-              keyboardType="numbers-and-punctuation"
-            />
-            <Text style={styles.customHint}>To (YYYY-MM-DD, blank = now)</Text>
-            <TextInput
-              style={styles.customInput}
-              placeholder="now"
-              placeholderTextColor={colors.textMuted}
-              value={customTo}
-              onChangeText={setCustomTo}
-              autoCapitalize="none"
-              keyboardType="numbers-and-punctuation"
-            />
-            <View style={styles.linkDialogActions}>
-              <Pressable style={styles.linkDialogCancel} onPress={() => setCustomOpen(false)}>
-                <Text style={styles.linkDialogCancelText}>Cancel</Text>
-              </Pressable>
-              <Pressable
-                style={styles.linkDialogOpen}
-                onPress={() => {
-                  const fromMs = Date.parse(`${customFrom}T00:00:00`);
-                  if (Number.isNaN(fromMs)) return; // need a valid From
-                  const toMs = customTo.trim() ? Date.parse(`${customTo}T23:59:59`) : Date.now();
-                  const to = Number.isNaN(toMs) ? Math.floor(Date.now() / 1000) : Math.floor(toMs / 1000);
-                  setCustomRange({from: Math.floor(fromMs / 1000), to});
-                  setSearchTimeLabel(null);
-                  setCustomOpen(false);
-                }}>
-                <Text style={styles.linkDialogOpenText}>Apply</Text>
-              </Pressable>
-            </View>
-          </Pressable>
-        </Pressable>
-      </Modal>
+      {/* Search time-frame picker — feed, channels and groups share this single instance. */}
+      <TimeFrameSheet
+        visible={timeSheetOpen}
+        value={timeSel}
+        onClose={() => setTimeSheetOpen(false)}
+        onApply={setTimeSel}
+      />
 
       {/* Connection banner only when NOT fully online (no banner when connected). Non-blocking —
           the cached feed stays scrollable while Tor connects; tap to open Connection settings. */}
@@ -1249,44 +1216,8 @@ export function MainScreen({
               In search it drives the independent `searchSort` (which defaults to Top). */}
           {searchActive && renderQuietBar(['hot', 'new', 'top'], searchSort, setSearchSort)}
 
-          {/* Search date-range row — presets + custom from→to. The search tool's own controls;
-              their logic is untouched, only relocated below the shared bar and restyled to match. */}
-          {searchActive && (
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              keyboardShouldPersistTaps="handled"
-              style={styles.filterRow}
-              contentContainerStyle={styles.filterContent}>
-              {/* Time range presets */}
-              <Pressable
-                style={[styles.timeChip, searchTimeLabel === null && !customRange && styles.timeChipActive]}
-                onPress={() => { setSearchTimeLabel(null); setCustomRange(null); }}>
-                <Text style={[styles.timeChipText, searchTimeLabel === null && !customRange && styles.timeChipTextActive]}>All time</Text>
-              </Pressable>
-              {TIME_RANGE_LABELS.map(label => (
-                <Pressable
-                  key={label}
-                  style={[styles.timeChip, !customRange && searchTimeLabel === label && styles.timeChipActive]}
-                  onPress={() => { setCustomRange(null); setSearchTimeLabel(l => (l === label ? null : label)); }}>
-                  <Text style={[styles.timeChipText, !customRange && searchTimeLabel === label && styles.timeChipTextActive]}>{label}</Text>
-                </Pressable>
-              ))}
-              {/* Custom date range */}
-              <Pressable
-                style={[styles.timeChip, customRange !== null && styles.timeChipActive]}
-                onPress={() => {
-                  setCustomFrom(customRange ? new Date(customRange.from * 1000).toISOString().slice(0, 10) : '');
-                  setCustomTo(customRange && customRange.to < Math.floor(Date.now() / 1000) - 60
-                    ? new Date(customRange.to * 1000).toISOString().slice(0, 10) : '');
-                  setCustomOpen(true);
-                }}>
-                <Text style={[styles.timeChipText, customRange !== null && styles.timeChipTextActive]}>
-                  {customRange ? '📅 Custom ✓' : '📅 Custom'}
-                </Text>
-              </Pressable>
-            </ScrollView>
-          )}
+          {/* Time-frame filtering now lives in the search bar itself (SearchTimeButton →
+              TimeFrameSheet), shared with channels, groups and DMs — no separate row here. */}
           {/* FIX 5: the sort/tag bar + composer ride as the list header so they scroll AWAY with
               content (and reappear at the top) instead of staying pinned. Search mode swaps in its
               own chrome above, so the header is suppressed while searching. */}
@@ -1724,7 +1655,7 @@ export function MainScreen({
           </View>
 
           {/* Search bar — filters the list by channel / group / person name */}
-          {searchActive && renderSearchBar('Search channels and people…')}
+          {searchActive && renderSearchBar('Search channels and people…', false)}
 
           {/* Unified channel+DM list */}
           <ChannelList
@@ -1802,7 +1733,7 @@ export function MainScreen({
           admins={onGetGroupAdmins?.(openGroupId) ?? []}
           pending={onGetGroupPending?.(openGroupId) ?? []}
           messages={searchActive
-            ? filterMessages(onGetGroupMessages?.(openGroupId) ?? [], m => m.content)
+            ? filterMessages(onGetGroupMessages?.(openGroupId) ?? [], m => m.content, m => m.created_at)
             : (onGetGroupMessages?.(openGroupId) ?? [])}
           repliesByParent={onGetGroupReplies?.(openGroupId)}
           currentUserPubkey={currentUserPubkey ?? undefined}
@@ -1891,7 +1822,7 @@ export function MainScreen({
             getFeedReplyCount={getFeedReplyCount}
             allowVoice={allowVoice}
             draftStore={draftStore}
-            messages={searchActive ? filterMessages(channelMsgs, m => m.content) : channelMsgs}
+            messages={searchActive ? filterMessages(channelMsgs, m => m.content, m => m.created_at) : channelMsgs}
             isOwner={openChannel.owner === currentUserPubkey}
             currentUserPubkey={currentUserPubkey ?? undefined}
             subscribed={subscribedChannelIds?.includes(openChannelId)}
@@ -2405,8 +2336,14 @@ const styles = StyleSheet.create({
     borderColor: colors.borderLight,
     fontWeight: '400',
   },
-  searchCancel: {paddingHorizontal: space.sm},
-  searchCancelText: {color: colors.accent, fontSize: typeScale.body, fontWeight: '400'},
+  searchClose: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  searchCloseText: {color: colors.textSecondary, fontSize: 16, fontWeight: '500'},
 
   // Thread / post page
   backBtn: {paddingHorizontal: space.md, paddingTop: 10, paddingBottom: 8},
@@ -2516,19 +2453,6 @@ const styles = StyleSheet.create({
   // Filter row (sort + tags merged)
   // Search date-range row — presets + custom from→to. Hairline chips matched to the Quiet bar
   // above it so the search view reads as one consistent surface (the filter logic is unchanged).
-  filterRow: {flexGrow: 0, flexShrink: 0, borderBottomWidth: 1, borderBottomColor: colors.border},
-  filterContent: {flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 16, paddingVertical: 9},
-  timeChip: {
-    paddingVertical: 6,
-    paddingHorizontal: 11,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: 'transparent',
-  },
-  timeChipActive: {backgroundColor: colors.accentSoft, borderColor: colors.accentTint},
-  timeChipText: {color: colors.textSecondary, fontSize: 12.5, fontWeight: '600'},
-  timeChipTextActive: {color: colors.accent},
 
   // Channels — pixel-matched to design spec
   channelHeader: {
@@ -2713,18 +2637,6 @@ const styles = StyleSheet.create({
     gap: space.md,
   },
   linkDialogLabel: {fontSize: typeScale.caption, color: colors.textMuted, fontWeight: '600', letterSpacing: 0.5},
-  customHint: {fontSize: typeScale.caption, color: colors.textSecondary, marginTop: space.xs, fontWeight: '400'},
-  customInput: {
-    borderWidth: 1,
-    borderColor: colors.borderLight,
-    borderRadius: radius.sm,
-    backgroundColor: colors.surfaceAlt,
-    color: colors.textPrimary,
-    fontSize: typeScale.body,
-    paddingHorizontal: space.md,
-    paddingVertical: space.sm,
-    fontWeight: '400',
-  },
   linkDialogActions: {flexDirection: 'row', justifyContent: 'flex-end', gap: space.sm, marginTop: space.sm, alignItems: 'center'},
   linkDialogCancel: {paddingHorizontal: space.md, paddingVertical: space.sm},
   linkDialogCancelText: {color: colors.textSecondary, fontSize: typeScale.body, fontWeight: '400'},

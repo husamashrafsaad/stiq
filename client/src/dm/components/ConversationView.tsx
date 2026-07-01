@@ -20,6 +20,9 @@ import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {JumpButton} from '../../ui/JumpButton';
 import {useReturnToLatest} from '../../ui/useReturnToLatest';
+import {SearchTimeButton} from '../../ui/SearchTimeButton';
+import {TimeFrameSheet} from '../../ui/TimeFrameSheet';
+import {ALL_TIME, filterByTime, selectionToRange, type TimeSelection} from '../../ui/timeframe';
 import {ChatBubble, QuotedReply, SwipeToReply, shortNpub} from '../../channels/components/primitives';
 import {VoiceComposer} from '../../feed/components/VoiceComposer';
 import {encodeInlineVoice, inlineVoiceSummary} from '../../feed/voice';
@@ -94,7 +97,9 @@ export function ConversationView({
   // search icon, so it carries its own. Filters the transcript by decoded (visible) message text.
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchText, setSearchText] = useState('');
-  const toggleSearch = (): void => { setSearchOpen(o => !o); setSearchText(''); };
+  const [timeSel, setTimeSel] = useState<TimeSelection>(ALL_TIME);
+  const [timeSheetOpen, setTimeSheetOpen] = useState(false);
+  const toggleSearch = (): void => { setSearchOpen(o => !o); setSearchText(''); setTimeSel(ALL_TIME); };
   /** When set, the composer is replying to this message (swipe-to-reply). */
   const [replyingTo, setReplyingTo] = useState<{id: string; name: string; text: string} | null>(null);
   /** DMs are bottom-anchored (newest at the bottom), like a messenger. */
@@ -150,9 +155,15 @@ export function ConversationView({
   const npub = peerNpub ?? conversation.peerNpub;
   const name = peerDisplayName ?? shortNpub(npub);
   const searchQ = searchText.trim().toLowerCase();
-  const visibleMessages = searchOpen && searchQ
-    ? conversation.messages.filter(m => decodeNameHeader(m.text).text.toLowerCase().includes(searchQ))
-    : conversation.messages;
+  const dmRange = useMemo(() => selectionToRange(timeSel), [timeSel]);
+  // While search is open, narrow the transcript by the chosen time frame first, then by text.
+  const visibleMessages = useMemo(() => {
+    if (!searchOpen) return conversation.messages;
+    const timeFiltered = filterByTime(conversation.messages, m => m.createdAt, dmRange);
+    return searchQ
+      ? timeFiltered.filter(m => decodeNameHeader(m.text).text.toLowerCase().includes(searchQ))
+      : timeFiltered;
+  }, [searchOpen, conversation.messages, dmRange, searchQ]);
   const isEmpty = conversation.messages.length === 0;
   // Messages by id so a reply can resolve its quoted parent's text.
   const byId = useMemo(() => {
@@ -220,8 +231,9 @@ export function ConversationView({
             autoFocus
             returnKeyType="search"
           />
-          <Pressable style={s.searchCancel} onPress={toggleSearch} hitSlop={6} accessibilityLabel="cancel-search">
-            <Text style={s.searchCancelText}>Cancel</Text>
+          <SearchTimeButton selection={timeSel} onPress={() => setTimeSheetOpen(true)} />
+          <Pressable style={s.searchClose} onPress={toggleSearch} hitSlop={8} accessibilityLabel="cancel-search">
+            <Text style={s.searchCloseText}>✕</Text>
           </Pressable>
         </View>
       )}
@@ -397,6 +409,14 @@ export function ConversationView({
           </View>
         </View>
       </Modal>
+
+      {/* Time-frame picker for the conversation search (mirrors the app's global search). */}
+      <TimeFrameSheet
+        visible={timeSheetOpen}
+        value={timeSel}
+        onClose={() => setTimeSheetOpen(false)}
+        onApply={setTimeSel}
+      />
     </View>
   );
 }
@@ -469,8 +489,8 @@ const s = StyleSheet.create({
     color: colors.textPrimary, fontSize: typeScale.body,
     borderWidth: 1, borderColor: colors.borderLight,
   },
-  searchCancel: {paddingHorizontal: space.sm},
-  searchCancelText: {color: colors.accent, fontSize: typeScale.body, fontWeight: weight.regular},
+  searchClose: {width: 30, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center'},
+  searchCloseText: {color: colors.textSecondary, fontSize: 16, fontWeight: weight.medium},
 
   // Transcript
   // The transcript area fills the space between header and composer; the return-to-latest button
