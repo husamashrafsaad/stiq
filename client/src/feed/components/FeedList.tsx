@@ -20,6 +20,8 @@ export interface FeedListProps {
   onCancel?: (eventId: string) => void;
   onAuthorPress?: (authorPubkey: string) => void;
   onScroll?: (e: NativeSyntheticEvent<NativeScrollEvent>) => void;
+  /** Auto-pagination: fired as the user nears the end so more items load without a manual tap. */
+  onEndReached?: () => void;
   onLookupEvent?: (id: string) => import('../../ui/NostrLinkPreview').NostrEventSummary | null;
   onOpenNostrPost?: (id: string) => void;
   isModerator?: boolean;
@@ -37,7 +39,7 @@ export interface FeedListProps {
 }
 
 export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function FeedList(
-  {items, labels = DEFAULT_LABELS, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, header, footer},
+  {items, labels = DEFAULT_LABELS, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onEndReached, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, header, footer},
   ref,
 ): React.JSX.Element {
   const bookmarkedSet = useMemo(() => new Set(bookmarkedPostIds), [bookmarkedPostIds]);
@@ -80,6 +82,8 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       data={items}
       keyExtractor={item => item.id}
       onScroll={onScroll}
+      onEndReached={onEndReached}
+      onEndReachedThreshold={0.6}
       scrollEventThrottle={100}
       removeClippedSubviews
       maxToRenderPerBatch={4}
