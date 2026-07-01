@@ -16,23 +16,27 @@ export interface Signer {
 /**
  * Build an unsigned kind-1 post with normalized `t` tags. Throws on empty content.
  * `images` (NIP-94 imeta) are attached as `imeta` tags so referenced media carries its
- * BlurHash + sha256 to every reader (leak-free preview + hash-pinned download).
+ * BlurHash + sha256 to every reader (leak-free preview + hash-pinned download). An optional
+ * `label` rides along as a NIP-32 ['l', id, 'stiq.type'] tag, the same as articles, so a
+ * tweet-like note can carry a post-type label the feed renders.
  */
 export function buildPost(
   content: string,
   tags: string[] = [],
   images: ImageMeta[] = [],
   contentWarning?: string,
+  label?: PostLabel,
 ): UnsignedEvent {
   const trimmed = content.trim();
   if (!trimmed) {
     throw new Error('post content is empty');
   }
   const cwTag: string[][] = contentWarning ? [['content-warning', contentWarning]] : [];
+  const labelTag: string[][] = label && isPostLabel(label) ? [['l', label, LABEL_NAMESPACE]] : [];
   return {
     kind: Kind.Post,
     created_at: Math.floor(Date.now() / 1000),
-    tags: [...cwTag, ...normalizeTags(tags).map(t => ['t', t]), ...images.map(buildImetaTag)],
+    tags: [...cwTag, ...labelTag, ...normalizeTags(tags).map(t => ['t', t]), ...images.map(buildImetaTag)],
     content: trimmed,
   };
 }
@@ -44,8 +48,9 @@ export function publishPost(
   tags: string[] = [],
   images: ImageMeta[] = [],
   contentWarning?: string,
+  label?: PostLabel,
 ): Promise<Event> {
-  return signer.sign(buildPost(content, tags, images, contentWarning));
+  return signer.sign(buildPost(content, tags, images, contentWarning, label));
 }
 
 /**

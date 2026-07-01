@@ -6,6 +6,8 @@ import {
   evaluatePost,
   wordCount,
   violationMessage,
+  coercePostScope,
+  scopeAppliesTo,
   type PostRules,
 } from './postRules';
 
@@ -14,6 +16,7 @@ describe('postRules parse/encode', () => {
     const rules: PostRules = {
       note: {min: 5, max: 200, labelRequired: false},
       article: {min: 50, max: 1000, labelRequired: true},
+      authorNoteMax: 500,
     };
     expect(parsePostRules(encodePostRules(rules))).toEqual(rules);
   });
@@ -21,6 +24,13 @@ describe('postRules parse/encode', () => {
   it('falls back to defaults for missing fields', () => {
     expect(parsePostRules({})).toEqual(DEFAULT_POST_RULES);
     expect(parsePostRules({note: {}})).toEqual(DEFAULT_POST_RULES);
+  });
+
+  it('parses the author-note cap (anmx); 0 = unbounded, default 280', () => {
+    expect(parsePostRules({anmx: 140})?.authorNoteMax).toBe(140);
+    expect(parsePostRules({anmx: 0})?.authorNoteMax).toBe(0);
+    expect(parsePostRules({})?.authorNoteMax).toBe(280);
+    expect(parsePostRules({anmx: -5})?.authorNoteMax).toBe(280); // invalid → default
   });
 
   it('returns null for non-objects', () => {
@@ -52,6 +62,7 @@ describe('evaluatePost', () => {
   const rules: PostRules = {
     note: {min: 3, max: 10, labelRequired: false},
     article: {min: 2, max: 4, labelRequired: true},
+    authorNoteMax: 280,
   };
 
   it('measures notes in characters', () => {
@@ -74,6 +85,7 @@ describe('evaluatePost', () => {
     const open: PostRules = {
       note: {min: 0, max: 0, labelRequired: false},
       article: {min: 0, max: 0, labelRequired: false},
+      authorNoteMax: 0,
     };
     expect(evaluatePost({kind: 'note', body: ''}, open)).toEqual([]);
   });
@@ -82,5 +94,23 @@ describe('evaluatePost', () => {
     expect(violationMessage('too-long', 'note', rules)).toContain('characters');
     expect(violationMessage('too-short', 'article', rules)).toContain('words');
     expect(violationMessage('label-required', 'article', rules)).toContain('label');
+  });
+});
+
+describe('post-type scope', () => {
+  it('coerces arbitrary input to a PostScope', () => {
+    expect(coercePostScope('note')).toBe('note');
+    expect(coercePostScope('article')).toBe('article');
+    expect(coercePostScope('all')).toBe('all');
+    expect(coercePostScope('garbage')).toBe('all');
+    expect(coercePostScope(undefined)).toBe('all');
+  });
+
+  it("an 'all' scope applies to every post type; a typed scope only to its own", () => {
+    expect(scopeAppliesTo('all', 'note')).toBe(true);
+    expect(scopeAppliesTo('all', 'article')).toBe(true);
+    expect(scopeAppliesTo('article', 'article')).toBe(true);
+    expect(scopeAppliesTo('article', 'note')).toBe(false);
+    expect(scopeAppliesTo('note', 'article')).toBe(false);
   });
 });

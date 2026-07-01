@@ -53,7 +53,7 @@ export function Composer({onSubmit}: ComposerProps): React.JSX.Element {
           autoCapitalize="none"
         />
         {tags.map(tag => (
-          <Text key={tag} style={styles.tag}>{`#${tag}`}</Text>
+          <Text key={tag} style={styles.tag}>{tag}</Text>
         ))}
       </View>
       <Pressable style={styles.button} onPress={submit}>

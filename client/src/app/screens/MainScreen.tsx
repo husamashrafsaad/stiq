@@ -464,7 +464,8 @@ export function MainScreen({
 
   // Feed: open post for thread view
   const [openPost, setOpenPost] = useState<FeedItem | null>(null);
-  const [pinnedHistoryExpanded, setPinnedHistoryExpanded] = useState(false);
+  // Author's-note edit-history dialog (scrollable list of every prior version).
+  const [historyModalOpen, setHistoryModalOpen] = useState(false);
   // Post detail: inline author's-note editor, the ⋯ action sheet, and the Comments/Post jump.
   const [noteEditing, setNoteEditing] = useState(false);
   const [noteDraft, setNoteDraft] = useState('');
@@ -484,7 +485,7 @@ export function MainScreen({
     setNoteEditing(false);
     setDetailMenuOpen(false);
     setJumpDir('down');
-    setPinnedHistoryExpanded(false);
+    setHistoryModalOpen(false);
     detailHeaderHeightRef.current = 0;
     detailScrollYRef.current = 0;
   }, [openPost]);
@@ -757,7 +758,7 @@ export function MainScreen({
               key={t}
               style={[styles.schip, active && styles.schipActive]}
               onPress={() => toggleTag(t)}>
-              <Text style={[styles.schipText, active && styles.schipTextActive]}>#{t}</Text>
+              <Text style={[styles.schipText, active && styles.schipTextActive]}>{t}</Text>
             </Pressable>
           );
         })}
@@ -1167,7 +1168,7 @@ export function MainScreen({
                     style={[styles.tagChip, active && styles.tagChipActive]}
                     onPress={() => toggleTag(t)}>
                     <Text style={[styles.tagChipText, active && styles.tagChipTextActive]}>
-                      {active ? '✓ ' : ''}#{t} {count}
+                      {active ? '✓ ' : ''}{t} {count}
                     </Text>
                   </Pressable>
                 );
@@ -1289,6 +1290,8 @@ export function MainScreen({
               const lblMeta = openPost.label ? labelMetaFor(openPost.label, labels) : null;
               const isAuthor = currentUserPubkey === openPost.authorPubkey;
               const noteText = pinnedHistory?.latest?.content?.trim();
+              // Organizer-configured author's-note character cap (0 = unbounded).
+              const authorNoteMax = postRules.authorNoteMax;
               const openEmbed = openEmbedTarget;
               // FIX 2D/5A: shared ✦ vote pill + 💬 reply counter for both detail layouts.
               const detailVoted = openPost.myVote === 'up';
@@ -1390,14 +1393,16 @@ export function MainScreen({
                           style={styles.noteInput}
                           value={noteDraft}
                           onChangeText={setNoteDraft}
-                          maxLength={280}
+                          maxLength={authorNoteMax > 0 ? authorNoteMax : undefined}
                           multiline
                           autoFocus
                           placeholder=""
                           placeholderTextColor={colors.textMuted}
                         />
                         <View style={styles.noteActions}>
-                          <Text style={styles.noteCount}>{noteDraft.length} / 280</Text>
+                          <Text style={styles.noteCount}>
+                            {authorNoteMax > 0 ? `${noteDraft.length} / ${authorNoteMax}` : `${noteDraft.length}`}
+                          </Text>
                           <View style={styles.noteBtnRow}>
                             <Pressable style={[styles.noteBtn, styles.noteBtnGhost]} onPress={() => setNoteEditing(false)}>
                               <Text style={styles.noteBtnGhostText}>Cancel</Text>
@@ -1440,18 +1445,12 @@ export function MainScreen({
                           </View>
                         )}
                         {pinnedHistory && pinnedHistory.history.length > 0 && (
-                          <Pressable onPress={() => setPinnedHistoryExpanded(e => !e)}>
+                          <Pressable onPress={() => setHistoryModalOpen(true)}>
                             <Text style={styles.pinnedHistoryToggle}>
-                              {pinnedHistoryExpanded ? 'Hide edit history ▲' : `View edit history (${pinnedHistory.history.length}) ▼`}
+                              {`View prior edits (${pinnedHistory.history.length})`}
                             </Text>
                           </Pressable>
                         )}
-                        {pinnedHistoryExpanded && pinnedHistory?.history.map(ev => (
-                          <View key={ev.id} style={styles.pinnedHistoryItem}>
-                            <Text style={styles.pinnedHistoryTs}>{new Date(ev.created_at * 1000).toLocaleString()}</Text>
-                            <Text style={styles.pinnedHistoryText}>{ev.content}</Text>
-                          </View>
-                        ))}
                       </View>
                     )}
                   </View>
@@ -1533,6 +1532,38 @@ export function MainScreen({
                 </View>
                 <Pressable style={styles.aSheetCancel} onPress={() => setDetailMenuOpen(false)}>
                   <Text style={styles.aSheetCancelText}>Cancel</Text>
+                </Pressable>
+              </Pressable>
+            </Pressable>
+          </Modal>
+          {/* ── Author's-note edit-history dialog — scrollable list of every version ── */}
+          <Modal visible={historyModalOpen} transparent animationType="fade" onRequestClose={() => setHistoryModalOpen(false)}>
+            <Pressable style={styles.histBack} onPress={() => setHistoryModalOpen(false)}>
+              <Pressable style={styles.histSheet} onPress={() => {}}>
+                <View style={styles.histHead}>
+                  <Text style={styles.histHeadTitle}>AUTHOR'S NOTE · PRIOR EDITS</Text>
+                  <Text style={styles.histHeadNum}>
+                    {pinnedHistory ? `${pinnedHistory.history.length} earlier` : ''}
+                  </Text>
+                </View>
+                <ScrollView style={styles.histList} contentContainerStyle={styles.histListContent}>
+                  {pinnedHistory?.latest && (
+                    <View style={styles.histItem}>
+                      <Text style={styles.histTsCurrent}>
+                        CURRENT · {new Date(pinnedHistory.latest.created_at * 1000).toLocaleString()}
+                      </Text>
+                      <Text style={styles.histText}>{pinnedHistory.latest.content}</Text>
+                    </View>
+                  )}
+                  {[...(pinnedHistory?.history ?? [])].reverse().map(ev => (
+                    <View key={ev.id} style={styles.histItem}>
+                      <Text style={styles.histTs}>{new Date(ev.created_at * 1000).toLocaleString()}</Text>
+                      <Text style={styles.histText}>{ev.content}</Text>
+                    </View>
+                  ))}
+                </ScrollView>
+                <Pressable style={styles.histDone} onPress={() => setHistoryModalOpen(false)}>
+                  <Text style={styles.histDoneText}>Done</Text>
                 </Pressable>
               </Pressable>
             </Pressable>
@@ -2460,14 +2491,44 @@ const styles = StyleSheet.create({
     marginTop: space.xs,
     fontWeight: '400',
   },
-  pinnedHistoryItem: {
-    marginTop: space.sm,
-    paddingTop: space.sm,
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
+  // Author's-note edit-history dialog (centered, scrollable list of every version).
+  histBack: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.55)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: space.lg,
   },
-  pinnedHistoryTs: {fontSize: typeScale.micro, color: colors.textMuted, marginBottom: 2, fontWeight: '400'},
-  pinnedHistoryText: {fontSize: typeScale.label, color: colors.textSecondary, fontWeight: '400'},
+  histSheet: {
+    width: '100%',
+    maxWidth: 420,
+    maxHeight: '80%',
+    backgroundColor: colors.surface,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: colors.border,
+    overflow: 'hidden',
+  },
+  histHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: space.lg,
+    paddingTop: space.md,
+    paddingBottom: space.sm,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+  },
+  histHeadTitle: {fontSize: 11, fontWeight: '700', letterSpacing: 0.88, color: colors.textMuted},
+  histHeadNum: {fontSize: 11, fontWeight: '700', color: colors.textMuted},
+  histList: {flexGrow: 0},
+  histListContent: {padding: space.lg, gap: space.md},
+  histItem: {paddingBottom: space.md, borderBottomWidth: 1, borderBottomColor: colors.border},
+  histTs: {fontSize: typeScale.micro, color: colors.textMuted, marginBottom: 4, fontWeight: '400'},
+  histTsCurrent: {fontSize: typeScale.micro, color: colors.accent, marginBottom: 4, fontWeight: '700', letterSpacing: 0.5},
+  histText: {fontSize: typeScale.label, color: colors.textSecondary, fontWeight: '400', lineHeight: 20},
+  histDone: {paddingVertical: 14, alignItems: 'center', borderTopWidth: 1, borderTopColor: colors.border},
+  histDoneText: {fontSize: 16, fontWeight: '600', color: colors.accent},
 
   // Locked-thread closed composer (mirrors the design's "Commenting is closed" bar)
   lockedComposer: {
