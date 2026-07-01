@@ -89,13 +89,32 @@ const TRACKING_EXACT = new Set([
   'fbclid', 'gclid', 'gclsrc', 'dclid', 'msclkid', 'yclid', 'twclid', 'ttclid', 'wickedid',
   'mc_eid', 'mc_cid', 'igshid', 'igsh', 'rb_clickid', 's_cid', 'epik', 'mkt_tok', 'vero_id',
   'oly_enc_id', 'oly_anon_id', 'spm', 'scm', '_hsenc', '_hsmi', 'ref', 'ref_src', 'ref_url',
-  'referrer', 'cmpid', 'campaign_id', 'fb_action_ids', 'fb_source',
+  'referrer', 'cmpid', 'campaign_id', 'fb_action_ids', 'fb_source', 'srsltid',
 ]);
 const TRACKING_PREFIX = ['utm_', 'pk_', 'mtm_', 'matomo_', 'hsa_', 'ga_', 'wt_', 'at_custom', 'icid'];
 
-function isTrackingKey(key: string): boolean {
+// Host-specific share/attribution params. These only exist to tie a shared link back to whoever
+// sent it (an instagram reel's `igsh`, a YouTube `si`, an X `s`/`t`), so we strip them to reduce a
+// link to its shortest form. Kept host-scoped because some names are legitimate elsewhere — e.g.
+// `t` is a play-position timestamp on YouTube but a share token on X. Ordered most-specific first.
+const HOST_TRACKING: Array<{match: RegExp; keys: string[]}> = [
+  {match: /(?:^|\.)youtu\.be$|(?:^|\.)youtube\.com$/, keys: ['si', 'feature', 'pp', 'ab_channel']},
+  {match: /(?:^|\.)(?:x|twitter)\.com$/, keys: ['s', 't', 'cxt']},
+  {match: /(?:^|\.)tiktok\.com$/, keys: ['is_from_webapp', 'sender_device', '_r', '_t', 'web_id']},
+  {match: /(?:^|\.)facebook\.com$/, keys: ['mibextid', 'rdid', 'share_url']},
+  {match: /(?:^|\.)reddit\.com$/, keys: ['share_id', 'correlation_id', 'ref_source', 'rdt']},
+  {match: /(?:^|\.)(?:open\.)?spotify\.com$/, keys: ['si', 'nd']},
+];
+
+function hostTrackingKeys(host: string): Set<string> {
+  const h = host.toLowerCase();
+  const entry = HOST_TRACKING.find(e => e.match.test(h));
+  return new Set(entry ? entry.keys : []);
+}
+
+function isTrackingKey(key: string, hostKeys: Set<string>): boolean {
   const k = key.toLowerCase();
-  return TRACKING_EXACT.has(k) || TRACKING_PREFIX.some(p => k.startsWith(p));
+  return TRACKING_EXACT.has(k) || hostKeys.has(k) || TRACKING_PREFIX.some(p => k.startsWith(p));
 }
 
 /**
@@ -108,8 +127,10 @@ function isTrackingKey(key: string): boolean {
  * (for validation) and URL.href/hostname/protocol are safe to call.
  */
 export function stripTrackingParams(raw: string): string {
+  let hostKeys: Set<string>;
   try {
-    new URL(raw); // validate only
+    // Validate, and read the host (Hermes-safe) to pick up host-specific share params.
+    hostKeys = hostTrackingKeys(new URL(raw).hostname);
   } catch {
     return raw;
   }
@@ -134,7 +155,7 @@ export function stripTrackingParams(raw: string): string {
     const rawKey = eqIdx === -1 ? pair : pair.slice(0, eqIdx);
     try {
       const key = decodeURIComponent(rawKey.replace(/\+/g, ' '));
-      if (isTrackingKey(key)) {
+      if (isTrackingKey(key, hostKeys)) {
         removed = true;
         continue;
       }

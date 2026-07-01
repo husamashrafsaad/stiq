@@ -76,6 +76,7 @@ import {workManager} from './src/background/syncTask';
 import {setForegroundOwnsTor} from './src/tor/foregroundLock';
 import type {Draft, DraftStoreApi} from './src/feed/drafts';
 import {setMediaService, createMediaService} from './src/media/mediaService';
+import {SafeLinkHost} from './src/ui/SafeWebView';
 import {setLinkChecker} from './src/safebrowsing/service';
 import {checkUrl} from './src/safebrowsing/check';
 import {setNotificationProvider} from './src/notifications/notifications';
@@ -1439,6 +1440,10 @@ function App(): React.JSX.Element {
         if (b) void runtimeRef.current?.moderatorBan(b.pubkey, message, untilSec);
       }}
     />
+    {/* The single private-browser host: a sibling of AppShell so SafeWebView is never nested inside
+        a screen's Modal (which is why "Open link" did nothing from channels/sheets). Any component
+        opens links via openSafeLink(); this renders the one SafeWebView. */}
+    <SafeLinkHost />
     </>
   );
 }

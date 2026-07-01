@@ -16,6 +16,19 @@
     <!-- QR code scanner: read join codes from camera -->
     <uses-permission android:name="android.permission.CAMERA" />
 
+    <!-- Package visibility (Android 11+): so the external hand-off can detect Tor Browser
+         (isAppInstalled) and open a link in it (ACTION_VIEW + setPackage), and resolve a default
+         browser for the fallback. Without this, other packages are invisible and the hand-off fails. -->
+    <queries>
+        <package android:name="org.torproject.torbrowser" />
+        <package android:name="org.torproject.torbrowser_alpha" />
+        <package android:name="org.torproject.android" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+    </queries>
+
     <application
       android:name=".MainApplication"
       android:label="@string/app_name"

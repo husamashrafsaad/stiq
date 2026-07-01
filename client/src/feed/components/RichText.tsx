@@ -11,7 +11,7 @@ import {Modal, Platform, Pressable, StyleSheet, Text, View, type StyleProp, type
 import {nip19} from 'nostr-tools';
 import {colors, type as typeScale} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
-import {SafeWebView} from '../../ui/SafeWebView';
+import {openSafeLink} from '../../ui/safeLink';
 import {classifyUrl, prettyDomain, stripTrackingParams} from '../../util/url';
 import {ImagePlaceholderCard} from './ImagePlaceholderCard';
 import {VoicePlayer} from './VoicePlayer';
@@ -255,20 +255,19 @@ export function RichText({
   flow,
 }: RichTextProps): React.JSX.Element {
   const [dlg, setDlg] = useState<{url: string; title: string} | null>(null);
-  const [web, setWeb] = useState<string | null>(null);
   const onLinkPress = (url: string, title: string): void => setDlg({url, title});
 
-  // Open a vetted link. Close the dialog first, then mount SafeWebView on a LATER tick: Android
-  // cannot present a second Modal in the same frame another Modal is dismissing — the new one
-  // silently fails to appear (notably on Samsung One UI, from window-focus churn), which read as
-  // "tapped Open, nothing happened". Letting the dialog's window tear down first fixes it. iOS
-  // hands off between modals cleanly, so it opens immediately there.
+  // Open a vetted link. Close the dialog, then hand the URL to the app-root private browser
+  // (openSafeLink → <SafeLinkHost/>). The browser renders at the app root, never nested inside this
+  // screen's Modal — channels/sheets are Modals, and a Modal nested in a Modal silently fails to
+  // present on Android, which is why "Open link" did nothing there. The short Android defer lets
+  // this dialog's window begin dismissing first so the two windows don't churn focus in one frame.
   const openExternal = (target: string): void => {
     setDlg(null);
     if (Platform.OS === 'android') {
-      setTimeout(() => setWeb(target), 350);
+      setTimeout(() => openSafeLink(target), 120);
     } else {
-      setWeb(target);
+      openSafeLink(target);
     }
   };
 
@@ -383,7 +382,6 @@ export function RichText({
           </Pressable>
         </Pressable>
       </Modal>
-      {web && <SafeWebView url={web} onClose={() => setWeb(null)} />}
     </View>
   );
 }

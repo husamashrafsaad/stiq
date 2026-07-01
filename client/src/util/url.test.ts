@@ -86,6 +86,29 @@ describe('stripTrackingParams', () => {
     );
     expect(hasTrackingParams('https://example.com/p?utm_source=x')).toBe(true);
   });
+
+  it('strips an instagram reel share token (igsh) to its shortest form', () => {
+    expect(stripTrackingParams('https://www.instagram.com/reel/ABC123/?igsh=OGViZ')).toBe(
+      'https://www.instagram.com/reel/ABC123/',
+    );
+  });
+
+  it('strips YouTube share `si` but keeps a real `t` timestamp', () => {
+    const cleaned = stripTrackingParams('https://youtu.be/dQw4w9WgXcQ?si=abcd1234&t=42');
+    expect(cleaned).toContain('t=42');
+    expect(cleaned).not.toContain('si=');
+  });
+
+  it('strips X share params (s, t)', () => {
+    expect(stripTrackingParams('https://x.com/u/status/1?s=20&t=xyz')).toBe(
+      'https://x.com/u/status/1',
+    );
+  });
+
+  it('only strips host-specific keys on the matching host (keeps `si` elsewhere)', () => {
+    const url = 'https://example.com/p?si=keepme';
+    expect(stripTrackingParams(url)).toBe(url);
+  });
 });
 
 describe('prettyDomain', () => {

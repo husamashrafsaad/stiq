@@ -1,5 +1,7 @@
 package com.stiq.client
 
+import android.content.Intent
+import android.net.Uri
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
@@ -68,6 +70,41 @@ class StiqWebProxyModule(reactContext: ReactApplicationContext) :
             }
         } catch (e: Exception) {
             promise.reject("PROXY_ERROR", e.message ?: "failed to clear proxy")
+        }
+    }
+
+    /**
+     * Whether an external app is installed (used to offer "Open in Tor Browser"). Requires the
+     * target package to be declared in the manifest's <queries> block on Android 11+ (else the
+     * package is invisible and this returns false even when installed).
+     */
+    @ReactMethod
+    fun isAppInstalled(packageName: String, promise: Promise) {
+        try {
+            reactApplicationContext.packageManager.getPackageInfo(packageName, 0)
+            promise.resolve(true)
+        } catch (e: Exception) {
+            promise.resolve(false)
+        }
+    }
+
+    /**
+     * Launch a URL in a specific external app via ACTION_VIEW + setPackage (empty package = let the
+     * OS choose). Used for the Tor Browser hand-off. Rejects when no matching activity is found so
+     * the JS layer can fall back (e.g. to the Play listing).
+     */
+    @ReactMethod
+    fun openInApp(url: String, packageName: String, promise: Promise) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+            if (packageName.isNotEmpty()) {
+                intent.setPackage(packageName)
+            }
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            reactApplicationContext.startActivity(intent)
+            promise.resolve(true)
+        } catch (e: Exception) {
+            promise.reject("NO_APP", e.message ?: "no app to handle the link")
         }
     }
 }

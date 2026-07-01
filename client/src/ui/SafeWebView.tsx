@@ -43,11 +43,20 @@ import {getVaultSession, getVaultServices} from '../vault/vaultService';
 import {buildAutofillJs, CAPTURE_JS, parseCaptureMessage, type CapturedCredential} from '../vault/autofill';
 import {getLinkChecker} from '../safebrowsing/service';
 import type {ThreatVerdict} from '../safebrowsing/check';
+import {registerSafeLinkHost} from './safeLink';
 
 interface WebProxyNative {
   setProxy(host: string, port: number): Promise<boolean>;
   clearProxy(): Promise<void>;
+  /** Whether an external app (e.g. Tor Browser) is installed. */
+  isAppInstalled(pkg: string): Promise<boolean>;
+  /** Launch a URL in a specific external app (ACTION_VIEW + setPackage). */
+  openInApp(url: string, pkg: string): Promise<boolean>;
 }
+
+// Tor Browser for Android (stable + alpha). Opening a link there is the one external hand-off that
+// KEEPS the visit over Tor — the real IP stays hidden. (Orbot is a Tor VPN, not a browser.)
+const TOR_BROWSER_PACKAGES = ['org.torproject.torbrowser', 'org.torproject.torbrowser_alpha'];
 
 // react-native-webview types WebView as a plain FunctionComponent (no ref), but at runtime it
 // forwards a ref exposing injectJavaScript. Re-type it so we can drive autofill imperatively.
@@ -97,6 +106,8 @@ export function SafeWebView({url, onClose}: SafeWebViewProps): React.JSX.Element
   const [fillMsg, setFillMsg] = useState('');
   const [verdict, setVerdict] = useState<ThreatVerdict | null>(null);
   const [threatDismissed, setThreatDismissed] = useState(false);
+  // Which Tor Browser package (if any) is installed — drives the external hand-off options.
+  const [torBrowserPkg, setTorBrowserPkg] = useState<string | null>(null);
 
   const info = classifyUrl(finalUrl);
   const homograph = detectHomograph(info.host);
@@ -148,6 +159,7 @@ export function SafeWebView({url, onClose}: SafeWebViewProps): React.JSX.Element
     (async () => {
       try {
         const port = (await service?.httpTunnelPort()) ?? 0;
+        console.log('[safelink] httpTunnelPort', port);
         if (!proxy || port <= 0) {
           throw new Error('Tor HTTP proxy unavailable');
         }
@@ -155,7 +167,8 @@ export function SafeWebView({url, onClose}: SafeWebViewProps): React.JSX.Element
         if (active) {
           setProxyReady(true);
         }
-      } catch {
+      } catch (e) {
+        console.log('[safelink] proxy setup failed → reader fallback', String(e));
         if (active) {
           setMode('reader'); // fall back to the leak-free path
         }
@@ -183,9 +196,56 @@ export function SafeWebView({url, onClose}: SafeWebViewProps): React.JSX.Element
     };
   }, [url]);
 
+  // Detect Tor Browser so the external hand-off can offer to open there (stays over Tor).
+  useEffect(() => {
+    const proxy = webProxy();
+    if (!proxy?.isAppInstalled) {
+      return;
+    }
+    let live = true;
+    void (async () => {
+      for (const pkg of TOR_BROWSER_PACKAGES) {
+        try {
+          if (await proxy.isAppInstalled(pkg)) {
+            if (live) setTorBrowserPkg(pkg);
+            return;
+          }
+        } catch {
+          /* package not visible / not installed */
+        }
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, []);
+
   const close = (): void => {
     webProxy()?.clearProxy().catch(() => undefined);
     onClose();
+  };
+
+  // External hand-off targets. Tor Browser keeps the visit over Tor (real IP hidden); the default
+  // browser reveals the real IP (the option says so). "Get Tor Browser" points at the Play listing,
+  // falling back to the download page.
+  const openInTorBrowser = (): void => {
+    setConfirmExternal(false);
+    const proxy = webProxy();
+    if (torBrowserPkg && proxy?.openInApp) {
+      proxy.openInApp(finalUrl, torBrowserPkg).catch(() => {
+        void Linking.openURL(finalUrl).catch(() => undefined);
+      });
+    }
+  };
+  const getTorBrowser = (): void => {
+    setConfirmExternal(false);
+    void Linking.openURL('market://details?id=org.torproject.torbrowser').catch(() =>
+      Linking.openURL('https://www.torproject.org/download/').catch(() => undefined),
+    );
+  };
+  const openInDefaultBrowser = (): void => {
+    setConfirmExternal(false);
+    void Linking.openURL(finalUrl).catch(() => undefined);
   };
 
   // Autofill a saved login if the vault is already unlocked (no prompt).
@@ -344,59 +404,62 @@ export function SafeWebView({url, onClose}: SafeWebViewProps): React.JSX.Element
         </Pressable>
       </View>
 
-      {/* Offer to save a login captured from a submitted form. */}
+      {/* Offer to save a login captured from a submitted form. An absolute-fill overlay (NOT a
+          nested Modal — Android drops a Modal nested inside SafeWebView's own Modal). */}
       {pendingSave && (
-        <Modal visible transparent animationType="fade" onRequestClose={() => setPendingSave(null)}>
-          <View style={s.confirmBackdrop}>
-            <View style={s.confirmCard}>
-              <Text style={s.confirmTitle}>Save this login?</Text>
-              <Text style={s.confirmBody}>
-                Save the login for <Text style={s.confirmHost}>{pendingSave.host}</Text>
-                {pendingSave.username ? ` (${pendingSave.username})` : ''} to your encrypted vault? It
-                unlocks with your fingerprint and is wiped by the duress PIN.
-              </Text>
-              <View style={s.confirmActions}>
-                <Pressable style={s.confirmGo} onPress={() => setPendingSave(null)}>
-                  <Text style={s.confirmGoText}>Not now</Text>
-                </Pressable>
-                <Pressable style={s.confirmStay} onPress={() => void handleSave()}>
-                  <Text style={s.confirmStayText}>Save</Text>
-                </Pressable>
-              </View>
+        <View style={s.sheetOverlay}>
+          <View style={s.confirmCard}>
+            <Text style={s.confirmTitle}>Save this login?</Text>
+            <Text style={s.confirmBody}>
+              Save the login for <Text style={s.confirmHost}>{pendingSave.host}</Text>
+              {pendingSave.username ? ` (${pendingSave.username})` : ''} to your encrypted vault? It
+              unlocks with your fingerprint and is wiped by the duress PIN.
+            </Text>
+            <View style={s.confirmActions}>
+              <Pressable style={s.confirmGo} onPress={() => setPendingSave(null)}>
+                <Text style={s.confirmGoText}>Not now</Text>
+              </Pressable>
+              <Pressable style={s.confirmStay} onPress={() => void handleSave()}>
+                <Text style={s.confirmStayText}>Save</Text>
+              </Pressable>
             </View>
           </View>
-        </Modal>
+        </View>
       )}
 
-      {/* Clearnet hand-off: opening in the system browser leaves Tor. The warning names the
-          IP-exposure consequence — vetting the page here does NOT make this open anonymous. */}
+      {/* External hand-off. Tor Browser keeps the visit over Tor (real IP hidden); the default
+          browser reveals the real IP. Also an absolute-fill overlay, never a nested Modal. */}
       {confirmExternal && (
-        <Modal visible transparent animationType="fade" onRequestClose={() => setConfirmExternal(false)}>
-          <View style={s.confirmBackdrop}>
-            <View style={s.confirmCard}>
-              <Text style={s.confirmTitle}>Open outside Tor?</Text>
-              <Text style={s.confirmBody}>
-                This opens in your normal browser, <Text style={s.confirmEmph}>outside Tor</Text>.{' '}
-                <Text style={s.confirmHost}>{prettyDomain(finalUrl)}</Text> will see your real IP
-                address and can link this visit to you — even though the page looked fine here.
-                Checking a link for safety and hiding who you are are different things.
-              </Text>
-              <View style={s.confirmActions}>
-                <Pressable style={s.confirmStay} onPress={() => setConfirmExternal(false)}>
-                  <Text style={s.confirmStayText}>Stay in Tor</Text>
-                </Pressable>
-                <Pressable
-                  style={s.confirmGo}
-                  onPress={() => {
-                    setConfirmExternal(false);
-                    void Linking.openURL(finalUrl).catch(() => undefined);
-                  }}>
-                  <Text style={s.confirmGoText}>Open anyway ↗</Text>
-                </Pressable>
-              </View>
-            </View>
+        <View style={s.sheetOverlay}>
+          <View style={s.confirmCard}>
+            <Text style={s.confirmTitle}>Open outside stiq</Text>
+            <Text style={s.confirmBody}>
+              You're viewing <Text style={s.confirmHost}>{prettyDomain(finalUrl)}</Text> privately
+              inside stiq, over Tor. Where would you like to open it?
+            </Text>
+
+            {torBrowserPkg ? (
+              <Pressable style={[s.extBtn, s.extBtnRec]} onPress={openInTorBrowser}>
+                <Text style={s.extBtnTitle}>🧅 Open in Tor Browser</Text>
+                <Text style={s.extBtnSub}>Recommended — stays anonymous over Tor.</Text>
+              </Pressable>
+            ) : (
+              <Pressable style={[s.extBtn, s.extBtnRec]} onPress={getTorBrowser}>
+                <Text style={s.extBtnTitle}>🧅 Get Tor Browser</Text>
+                <Text style={s.extBtnSub}>The anonymous browser — recommended for opening links.</Text>
+              </Pressable>
+            )}
+
+            <Pressable style={s.extBtn} onPress={openInDefaultBrowser}>
+              <Text style={s.extBtnTitle}>Open in default browser</Text>
+              <Text style={[s.extBtnSub, s.extBtnWarn]}>⚠ Leaves Tor — the site sees your real IP.</Text>
+            </Pressable>
+
+            <Pressable style={[s.confirmStay, s.extCancel]} onPress={() => setConfirmExternal(false)}>
+              <Text style={s.confirmStayText}>Stay in stiq</Text>
+            </Pressable>
           </View>
-        </Modal>
+        </View>
       )}
       </View>
     </Modal>
@@ -523,4 +586,31 @@ const s = StyleSheet.create({
   threatOverlay: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.82)', alignItems: 'center', justifyContent: 'center', padding: space.lg, zIndex: 10},
   threatCard: {width: '100%', maxWidth: 360, backgroundColor: colors.surface, borderRadius: radius.lg, padding: space.lg, borderWidth: 1, borderColor: colors.danger},
   threatTitle: {color: colors.danger, fontSize: typeScale.heading, fontWeight: weight.bold, marginBottom: space.sm},
+
+  // In-SafeWebView sheets are absolute-fill overlays (NOT nested Modals — Android drops a Modal
+  // nested inside SafeWebView's own Modal).
+  sheetOverlay: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.6)', alignItems: 'center', justifyContent: 'center', padding: space.lg, zIndex: 20},
+  extBtn: {borderRadius: 12, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surfaceAlt, paddingVertical: 12, paddingHorizontal: 14, marginTop: space.sm},
+  extBtnRec: {borderColor: colors.accent},
+  extBtnTitle: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.semibold},
+  extBtnSub: {color: colors.textMuted, fontSize: typeScale.caption, marginTop: 2},
+  extBtnWarn: {color: colors.warning},
+  extCancel: {marginTop: space.md},
 });
+
+/**
+ * The single app-root host for the private browser. Mounted once in App.tsx (a sibling of AppShell),
+ * so SafeWebView is never nested inside another screen's Modal — which is what made "Open link"
+ * silently do nothing from channels/sheets. Driven by openSafeLink() from anywhere in the tree.
+ */
+export function SafeLinkHost(): React.JSX.Element | null {
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    registerSafeLinkHost(u => {
+      console.log('[safelink] host open', u);
+      setUrl(u);
+    });
+    return () => registerSafeLinkHost(null);
+  }, []);
+  return url ? <SafeWebView url={url} onClose={() => setUrl(null)} /> : null;
+}

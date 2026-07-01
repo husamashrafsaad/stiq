@@ -10,7 +10,7 @@ import {Modal, Platform, Pressable, StyleSheet, Text, View} from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {colors, radius, space, type as typeScale} from './theme';
 import {fonts} from './typography';
-import {SafeWebView} from './SafeWebView';
+import {openSafeLink} from './safeLink';
 import {Icon} from './icons';
 import {classifyUrl, detectHomograph, prettyDomain, stripTrackingParams} from '../util/url';
 
@@ -22,21 +22,7 @@ export interface LinkChipProps {
 
 export function LinkChip({url, label}: LinkChipProps): React.JSX.Element {
   const [dialog, setDialog] = useState(false);
-  const [web, setWeb] = useState(false);
   const [copied, setCopied] = useState(false);
-
-  // Close the dialog, then open SafeWebView on a LATER tick. Android can't present a second Modal
-  // in the same frame the first is dismissing — the SafeWebView window silently fails to appear
-  // (notably on Samsung One UI), which reads as "tapped Open, nothing happened". Deferring lets
-  // the dialog window tear down first. iOS hands off cleanly, so open immediately there.
-  const openWeb = (): void => {
-    setDialog(false);
-    if (Platform.OS === 'android') {
-      setTimeout(() => setWeb(true), 350);
-    } else {
-      setWeb(true);
-    }
-  };
 
   // Open the cleaned URL (tracking params stripped — a per-recipient token would otherwise
   // tell the poster exactly who clicked). Classify so the dialog can warn about the path.
@@ -51,6 +37,19 @@ export function LinkChip({url, label}: LinkChipProps): React.JSX.Element {
       : info.kind === 'clearnet'
         ? {icon: '🌐', text: 'Clearnet · exits via a Tor node', style: s.badgeClearnet}
         : {icon: '⚠', text: 'Unsupported link', style: s.badgeWarn};
+
+  // Close the dialog, then hand the URL to the app-root private browser (openSafeLink →
+  // <SafeLinkHost/>), which renders SafeWebView at the app root, never nested inside this screen's
+  // Modal — a Modal nested in a Modal silently fails to present on Android. The short Android defer
+  // lets this dialog's window begin dismissing first so the two windows don't churn focus in one frame.
+  const openWeb = (): void => {
+    setDialog(false);
+    if (Platform.OS === 'android') {
+      setTimeout(() => openSafeLink(cleaned), 120);
+    } else {
+      openSafeLink(cleaned);
+    }
+  };
 
   return (
     <>
@@ -103,8 +102,6 @@ export function LinkChip({url, label}: LinkChipProps): React.JSX.Element {
           </Pressable>
         </Pressable>
       </Modal>
-
-      {web && <SafeWebView url={cleaned} onClose={() => setWeb(false)} />}
     </>
   );
 }
