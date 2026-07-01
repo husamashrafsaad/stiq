@@ -39,14 +39,14 @@
         <!-- Deep-link handler:
              - stiq://join?c=<join-code> : an organizer's invite QR/link; prefills the onboarding
                code field and jumps to the code step (App.tsx handleDeepLink → OnboardingScreen).
-             - stiq://cred-resp?data=<b64> : legacy organizer response QR (manual exchange).
-             Both are passed to this activity by the camera app or a link tap. -->
+             `join` is the ONLY accepted host. The legacy `stiq://cred-resp` manual-exchange link
+             was removed: the credential response now travels inside the automatic Tor exchange, so
+             it had no handler in handleDeepLink and was simply dead, BROWSABLE attack surface. -->
         <intent-filter>
             <action android:name="android.intent.action.VIEW" />
             <category android:name="android.intent.category.DEFAULT" />
             <category android:name="android.intent.category.BROWSABLE" />
             <data android:scheme="stiq" android:host="join" />
-            <data android:scheme="stiq" android:host="cred-resp" />
         </intent-filter>
       </activity>
       <!-- TorService from tor-android: bundled Tor daemon.

@@ -184,6 +184,17 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
       });
     }
 
+    // 3b. Private-space E2E key deliveries (kind 30079) addressed to me: a rotated/delivered space
+    //     key arrives wrapped to my pubkey. Scoped by `#p == me` so the relay only carries my own
+    //     deliveries; AppRuntime.handleIncomingEvent unwraps + stores them. since-bounded so a
+    //     reconnect doesn't re-stream every historical delivery.
+    if (me) {
+      const keyFilter: Subscription['filter'] = {kinds: [Kind.SpaceKeyDelivery], '#p': [me]};
+      const keySince = highWaterSince(opts.store, [Kind.SpaceKeyDelivery], overlap);
+      if (keySince !== undefined) keyFilter.since = keySince;
+      subs.push({subId: 'space-keys', filter: keyFilter});
+    }
+
     // 4. Organizer config: fetch the organizer's kind-30078 events for live updates. The
     //    organizer publishes several addressable docs under this kind, one per `d` tag —
     //    stiq:moderators, stiq:limits, stiq:tag-policy, stiq:labels, stiq:post-rules,

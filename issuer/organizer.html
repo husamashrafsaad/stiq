@@ -83,6 +83,7 @@ input.lim:focus{border-color:var(--acc)}
   <button onclick="switchTab('community-cfg')">Community</button>
   <button onclick="switchTab('ranking')">Rising</button>
   <button onclick="switchTab('guide')">Guide</button>
+  <button onclick="switchTab('safebrowsing')">Safe Browsing</button>
 </nav>
 
 <main>
@@ -540,6 +541,23 @@ input.lim:focus{border-color:var(--acc)}
   </div>
   <div id="guide-err" class="err" style="display:none"></div>
   <div id="guide-pub" class="ok" style="display:none"></div>
+</section>
+
+<section id="tab-safebrowsing">
+  <h2>Safe Browsing</h2>
+  <p class="sub">Optional per-link reputation check. When a key is set, the relay checks links your members open against Google Safe Browsing <strong>over Tor</strong> — the URL never leaves the device (only 4-byte hash prefixes reach the relay, which forwards them to Google). This key is a <strong>relay secret</strong>: it is written to the relay config on this box only, never published or shared with members. Leave it off and members still get the local checks (punycode, dangerous schemes, tracker stripping).</p>
+  <div id="sb-status" class="sub" style="margin:0 0 14px">Loading…</div>
+  <label style="margin-top:0">
+    <strong style="color:var(--tx);font-size:14px">Google Safe Browsing API key</strong>
+    <span style="display:block;color:var(--mu);font-size:12px;margin-bottom:6px">Enable the free (non-commercial) “Safe Browsing API” at <span style="color:var(--tx)">console.cloud.google.com/apis/library/safebrowsing.googleapis.com</span>, create an API key under <strong>Credentials</strong>, and paste it here.</span>
+    <input type="password" id="sb-key" placeholder="AIza…" autocomplete="off" style="width:100%;height:36px;padding:0 11px;font-size:13px">
+  </label>
+  <div class="row">
+    <button class="btn" id="sb-save-btn" onclick="saveSafeBrowsing()">Save key</button>
+    <button class="btn" id="sb-clear-btn" onclick="clearSafeBrowsing()" style="background:none;border:1px solid var(--bdr);color:var(--mu)">Turn off</button>
+  </div>
+  <div id="sb-err" class="err" style="display:none"></div>
+  <div id="sb-ok" class="ok" style="display:none"></div>
 </section>
 
 </main>

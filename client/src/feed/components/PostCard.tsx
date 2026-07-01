@@ -23,9 +23,9 @@ import {Icon} from '../../ui/icons';
 import {RichText} from './RichText';
 import {SendProgress} from './SendProgress';
 import {labelMetaFor, DEFAULT_LABELS, type LabelConfig, type PostLabel} from '../labels';
-import {PollCard} from './PollCard';
 import {VoicePlayer} from './VoicePlayer';
 import {relTimeShort} from '../../ui/relTime';
+import {paragraphAlign, rtlVerticalFix} from '../../ui/textDirection';
 
 function shortNpub(npub: string): string {
   return npub.length > 16 ? `${npub.slice(0, 8)}…${npub.slice(-4)}` : npub;
@@ -46,7 +46,6 @@ export interface PostCardProps {
   onRetry?: () => void;
   onCancel?: () => void;
   onAuthorPress?: () => void;
-  onVotePoll?: (optionIds: string[]) => void;
   onLookupEvent?: (id: string) => import('../../ui/NostrLinkPreview').NostrEventSummary | null;
   onOpenNostrPost?: (id: string) => void;
   moderator?: {
@@ -76,7 +75,6 @@ export const PostCard = React.memo(function PostCard({
   onRetry,
   onCancel,
   onAuthorPress,
-  onVotePoll,
   onLookupEvent,
   onOpenNostrPost,
   moderator,
@@ -103,11 +101,14 @@ export const PostCard = React.memo(function PostCard({
   };
 
   const hasSpecialBody =
-    Boolean(item.voice) || Boolean(item.poll) || Boolean(item.contentWarning && !cwRevealed);
+    Boolean(item.voice) || Boolean(item.contentWarning && !cwRevealed);
   const isTweet = !item.title && !hasSpecialBody && item.content.length <= TWEET_MAX_CHARS;
   const voted = item.myVote === 'up';
   const scoreText = item.score > 0 ? `+${item.score}` : `${item.score}`;
   const ideasN = item.commentCount ?? 0;
+  // The user-generated text that the teaser/tweet body renders (same selection RichText uses),
+  // so its per-paragraph RTL/LTR direction can be applied to the text style at the call sites.
+  const bodyText = item.summary && !item.title ? item.content : item.summary || item.content;
 
   // ── Shared body renderer (voice / poll / content-warning / rich text) ──
   const renderBody = useCallback((numberOfLines?: number, textStyle?: object): React.ReactNode => {
@@ -123,7 +124,6 @@ export const PostCard = React.memo(function PostCard({
       );
     }
     if (item.voice) return <VoicePlayer voice={item.voice} />;
-    if (item.poll) return <PollCard question={item.content} poll={item.poll} onVote={onVotePoll} />;
     return (
       <RichText
         style={textStyle}
@@ -135,7 +135,7 @@ export const PostCard = React.memo(function PostCard({
         onOpenNostrPost={onOpenNostrPost}
       />
     );
-  }, [item, cwRevealed, onVotePoll, onLookupEvent, onOpenNostrPost]);
+  }, [item, cwRevealed, onLookupEvent, onOpenNostrPost]);
 
   // ── Shared footer pieces ──
   const votePill = (
@@ -180,7 +180,7 @@ export const PostCard = React.memo(function PostCard({
             <GradientAvatar gradient={item.authorGradient} seed={item.author} size={22} style={s.twAv} />
           </Pressable>
           <View style={s.twBody}>
-            {renderBody(undefined, s.twText)}
+            {renderBody(undefined, [s.twText, paragraphAlign(bodyText)])}
             <View style={s.twFoot}>
               {votePill}
               <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
@@ -209,16 +209,16 @@ export const PostCard = React.memo(function PostCard({
           <Pressable onPress={onAuthorPress} hitSlop={6} style={s.who}>
             <GradientAvatar gradient={item.authorGradient} seed={item.author} size={22} />
             {item.authorName ? <Text style={s.whoName} numberOfLines={1}>{item.authorName}</Text> : null}
-            <Text style={s.whoNpub} numberOfLines={1}>{shortNpub(item.author)}</Text>
+            <Text style={s.whoNpub} numberOfLines={1} ellipsizeMode="middle">{shortNpub(item.author)}</Text>
           </Pressable>
           <View style={s.spacer} />
           {tagsTopics}
         </View>
 
-        {item.title ? <Text style={s.ptitle}>{item.title}</Text> : null}
+        {item.title ? <Text style={[s.ptitle, paragraphAlign(item.title), rtlVerticalFix(item.title)]}>{item.title}</Text> : null}
 
         <View style={item.title ? s.snipWrap : s.headWrap}>
-          {renderBody(item.title ? 3 : 4, item.title ? s.psnip : s.phead)}
+          {renderBody(item.title ? 3 : 4, [item.title ? s.psnip : s.phead, paragraphAlign(bodyText)])}
         </View>
 
         {/* Footer: ✦ vote · ideas | label · time · ⋯ */}
@@ -411,6 +411,8 @@ const s = StyleSheet.create({
     paddingHorizontal: 10,
     borderRadius: 8,
     backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.border,
     borderLeftWidth: 3,
     borderLeftColor: colors.warning,
   },

@@ -26,11 +26,22 @@ export interface RemoveOptions {
   reasonId?: string;
   /** Optional moderator note (event content). */
   note?: string;
+  /**
+   * Snapshot of the removed post's body, captured at removal time. Embedded as a
+   * `content-snapshot` tag (bounded to {@link CONTENT_SNAPSHOT_MAX} chars) so the moderation log
+   * can still display and search the removed text once the original event ages out of the cache.
+   */
+  contentSnapshot?: string;
   /** @deprecated legacy NIP-56 report type — still accepted as the bucket id. */
   reportType?: ReportType;
   /** @deprecated legacy free-text reason — still accepted as the note. */
   reason?: string;
 }
+
+/** Tag name carrying the removed content snapshot (see {@link RemoveOptions.contentSnapshot}). */
+export const CONTENT_SNAPSHOT_TAG = 'content-snapshot';
+/** Max length of an embedded content snapshot — bounded to avoid bloating the report event. */
+export const CONTENT_SNAPSHOT_MAX = 280;
 
 /** Anything that can sign — `Identity` satisfies this (keystore-backed). */
 export interface Signer {
@@ -44,12 +55,24 @@ export function buildRemoveReport(postId: string, opts: RemoveOptions = {}): Uns
   if (opts.authorPubkey) {
     tags.push(['p', opts.authorPubkey]);
   }
+  const snapshot = opts.contentSnapshot?.trim();
+  if (snapshot) {
+    tags.push([CONTENT_SNAPSHOT_TAG, snapshot.slice(0, CONTENT_SNAPSHOT_MAX)]);
+  }
   return {
     kind: Kind.Report,
     created_at: Math.floor(Date.now() / 1000),
     tags,
     content: opts.note ?? opts.reason ?? '',
   };
+}
+
+/**
+ * Read the embedded content snapshot from a kind-1984 report, if one was captured at removal time.
+ * Used by the moderation log as a fallback body when the original event is no longer cached.
+ */
+export function contentSnapshotOf(report: Event): string | undefined {
+  return report.tags.find(t => t[0] === CONTENT_SNAPSHOT_TAG)?.[1] || undefined;
 }
 
 /** Sign a removal report via the keystore. The result is ready to publish to the relay. */

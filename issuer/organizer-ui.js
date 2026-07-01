@@ -2,7 +2,7 @@ var communityCode = '';
 var mods = [];
 var communityTags = [];
 var communityTagScopes = {}; // tag -> 'article' | 'note' (absent ⇒ 'all')
-var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'labels', 'postrules', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'ranking', 'guide'];
+var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'labels', 'postrules', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'ranking', 'guide', 'safebrowsing'];
 
 function switchTab(name) {
   var btns = document.querySelectorAll('#nav button');
@@ -23,6 +23,7 @@ function switchTab(name) {
   if (name === 'community-cfg') loadCommunity();
   if (name === 'ranking') loadRanking();
   if (name === 'guide') loadGuide();
+  if (name === 'safebrowsing') loadSafeBrowsing();
 }
 
 // ── QR ────────────────────────────────────────────────────────────────────────
@@ -887,3 +888,64 @@ loadGov();
 loadCommunity();
 loadRanking();
 loadGuide();
+loadSafeBrowsing();
+
+// ── Safe Browsing (relay secret; writes the relay config, NOT a Nostr event) ──────
+async function loadSafeBrowsing() {
+  var statusEl = document.getElementById('sb-status');
+  try {
+    var r = await fetch('/api/safe-browsing');
+    var d = await r.json();
+    document.getElementById('sb-key').value = '';
+    var msg;
+    if (!d.readable) {
+      msg = '⚠ Relay config not found at ' + d.relayConfig + ' — set STIQ_RELAY_CONFIG.';
+    } else if (d.configured) {
+      msg = '✓ Active — key ' + d.hint + (d.writable ? '' : ' (⚠ config read-only here — can’t change it)');
+    } else {
+      msg = 'Off — no key set.' + (d.writable ? '' : ' ⚠ Config read-only here — can’t set it.');
+    }
+    statusEl.textContent = msg;
+    document.getElementById('sb-clear-btn').style.display = d.configured ? '' : 'none';
+  } catch (e) {
+    statusEl.textContent = 'Error: ' + e.message;
+  }
+}
+
+async function postSafeBrowsing(key) {
+  var errEl = document.getElementById('sb-err'), okEl = document.getElementById('sb-ok');
+  errEl.style.display = 'none';
+  okEl.style.display = 'none';
+  try {
+    var r = await fetch('/api/safe-browsing', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({key: key}),
+    });
+    var d = await r.json();
+    if (!r.ok || d.error) throw new Error(d.error || 'save failed');
+    okEl.textContent = d.configured
+      ? 'Saved. The relay picks it up within ~10 seconds.'
+      : 'Turned off. The relay stops checking within ~10 seconds.';
+    okEl.style.display = 'block';
+    loadSafeBrowsing();
+  } catch (e) {
+    errEl.textContent = e.message;
+    errEl.style.display = 'block';
+  }
+}
+
+function saveSafeBrowsing() {
+  var key = document.getElementById('sb-key').value.trim();
+  if (!key) {
+    var e = document.getElementById('sb-err');
+    e.textContent = 'Paste a key first (or use “Turn off”).';
+    e.style.display = 'block';
+    return;
+  }
+  return postSafeBrowsing(key);
+}
+
+function clearSafeBrowsing() {
+  return postSafeBrowsing('');
+}

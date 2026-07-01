@@ -5,6 +5,7 @@
 import React, {useState} from 'react';
 import {Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
 import {normalizeTag} from '../tags';
+import {dirAlign, firstStrongDir, paragraphAlign, splitParagraphs} from '../../ui/textDirection';
 
 export interface ComposerProps {
   onSubmit: (content: string, tags: string[]) => void;
@@ -32,10 +33,14 @@ export function Composer({onSubmit}: ComposerProps): React.JSX.Element {
     setTags([]);
   };
 
+  // Auto-flip the body to its FIRST paragraph's direction. RN can't align individual paragraphs
+  // differently inside one TextInput, so the field follows its first paragraph.
+  const bodyDir = dirAlign(firstStrongDir(splitParagraphs(content)[0] ?? content));
+
   return (
     <View style={styles.root}>
       <TextInput
-        style={styles.input}
+        style={[styles.input, bodyDir]}
         placeholder="Share something…"
         placeholderTextColor="#6a6a6a"
         value={content}
@@ -44,7 +49,7 @@ export function Composer({onSubmit}: ComposerProps): React.JSX.Element {
       />
       <View style={styles.tagRow}>
         <TextInput
-          style={styles.tagInput}
+          style={[styles.tagInput, paragraphAlign(tagDraft)]}
           placeholder="add tag"
           placeholderTextColor="#6a6a6a"
           value={tagDraft}

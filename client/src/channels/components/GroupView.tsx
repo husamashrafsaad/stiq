@@ -28,8 +28,10 @@ import type {GradientSpec} from '../../media/gradient';
 import {gradientFromSeed} from '../../media/gradient';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
+import {Icon} from '../../ui/icons';
 import {isSourceMuted, toggleMute} from '../../notifications/notifications';
 import {GradientMaker} from '../../ui/GradientMaker';
+import {ReactionPicker} from './ReactionPicker';
 import {SpaceHeader, StatusPill, ChatBubble, ChannelComposer, QuotedReply, SwipeToReply, npubFor} from './primitives';
 import {BroadcastCard} from './BroadcastCard';
 import {groupReplyParentId} from '../groups';
@@ -37,6 +39,10 @@ import {tallyEmojiReactions, type EmojiTally} from '../reactions';
 import {decodeNameHeader} from '../../profile/displayName';
 import type {CommentNode} from '../../feed/thread';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
+import {VoiceComposer} from '../../feed/components/VoiceComposer';
+import {encodeInlineVoice, inlineVoiceSummary} from '../../feed/voice';
+import type {DraftStoreApi, DraftLocation} from '../../feed/drafts';
+import {useInProgressDraft} from '../../feed/useInProgressDraft';
 
 /** Default reaction set for private/broadcast channels (NIP-29 carries no configured set). */
 const GROUP_REACTION_EMOJIS = ['👍', '❤️', '🎉'];
@@ -51,6 +57,9 @@ export interface GroupViewProps {
   gradient?: GradientSpec;
   /** Whether this group is a broadcast channel (only admins post top-level; others are audience). */
   broadcast?: boolean;
+  /** Admin-configured reaction emojis for this group's posts (from its parsed GroupMeta). When
+   * omitted/empty the view falls back to {@link GROUP_REACTION_EMOJIS}. */
+  reactions?: string[];
   members: string[];
   admins: string[];
   pending?: string[];
@@ -99,10 +108,18 @@ export interface GroupViewProps {
   getAuthorGradient?: (pubkey: string) => GradientSpec | undefined;
   /** Author edit of one of your channel posts (position-preserving). */
   onEditGroupMessage?: (messageId: string, content: string) => void;
+  /** Author (No.5): promote a private/broadcast post into a feed thread ("enable replies"). */
+  onEnableReplies?: (message: Event) => void;
+  /** Open the feed thread a promoted post points to. */
+  onOpenPromoted?: (feedId: string) => void;
+  /** Organizer allows voice — shows the 🎙️ in the composer to embed a clip inline (No.9). */
+  allowVoice?: boolean;
   /** Resolve a referenced nostr: event for inline REFERENCED cards. */
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   /** Tap a REFERENCED card → open that event. */
   onOpenRef?: (id: string) => void;
+  /** Persists the in-progress message so an unsent draft is restored on reopen (No.7). */
+  draftStore?: DraftStoreApi;
   onBack: () => void;
 }
 
@@ -180,7 +197,7 @@ function EditGroupModal({
   onDelete,
 }: {
   visible: boolean;
-  initial: {name: string; about?: string; closed?: boolean; isPrivate?: boolean; gradient?: GradientSpec; seed: string};
+  initial: {name: string; about?: string; closed?: boolean; isPrivate?: boolean; gradient?: GradientSpec; reactions?: string[]; broadcast?: boolean; seed: string};
   isOwner?: boolean;
   onClose: () => void;
   onSave: (meta: GroupMeta) => void;
@@ -191,12 +208,22 @@ function EditGroupModal({
   const [closed, setClosed] = useState(initial.closed ?? false);
   const [isPrivate, setIsPrivate] = useState(initial.isPrivate ?? false);
   const [grad, setGrad] = useState<GradientSpec>(initial.gradient ?? gradientFromSeed(initial.seed));
+  const [reactions, setReactions] = useState<string[]>(initial.reactions ?? []);
   const [gradOpen, setGradOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const save = (): void => {
     if (!name.trim()) return;
-    onSave({name: name.trim(), about: about.trim() || undefined, closed, private: isPrivate, gradient: grad});
+    // Preserve broadcast (not exposed in this sheet) so editing other fields doesn't clear it.
+    onSave({
+      name: name.trim(),
+      about: about.trim() || undefined,
+      closed,
+      private: isPrivate,
+      gradient: grad,
+      broadcast: initial.broadcast,
+      reactions: reactions.length > 0 ? reactions : undefined,
+    });
     onClose();
   };
   return (
@@ -245,6 +272,17 @@ function EditGroupModal({
             </Pressable>
           )}
 
+          {/* Reactions — the one-tap emoji set on every post in this group. */}
+          <View style={s.reactionBlock}>
+            <Text style={s.switchLabel}>Reactions</Text>
+            <Text style={s.switchHint}>
+              {reactions.length > 0 ? 'One-tap emoji shown on every post' : 'Reactions are off'}
+            </Text>
+            <View style={s.reactionPicker}>
+              <ReactionPicker value={reactions} onChange={setReactions} />
+            </View>
+          </View>
+
           <View style={s.sheetBtns}>
             <Pressable style={s.sheetCancel} onPress={onClose}>
               <Text style={s.sheetCancelText}>Cancel</Text>
@@ -281,7 +319,6 @@ function MessageItem({
   authored = false,
   isAdmin = false,
   interactions,
-  onSetInteractions,
   reactionEmojis,
   reactions,
   onReactEmoji,
@@ -296,6 +333,8 @@ function MessageItem({
   canEdit,
   quote,
   onReply,
+  onEnableReplies,
+  onOpenPromoted,
 }: {
   item: Event;
   adminSet: Set<string>;
@@ -323,6 +362,10 @@ function MessageItem({
   onOpenRef?: (id: string) => void;
   onStartEdit?: (id: string, content: string) => void;
   canEdit?: boolean;
+  /** Author (No.5): promote this post into a feed thread ("enable replies"). */
+  onEnableReplies?: (message: Event) => void;
+  /** Open the feed thread a promoted post points to. */
+  onOpenPromoted?: (feedId: string) => void;
 }): React.JSX.Element {
   const [menuOpen, setMenuOpen] = useState(false);
   const author = (pk: string): string =>
@@ -357,8 +400,8 @@ function MessageItem({
           isMine={isMine}
           edited={item.tags.some(t => t[0] === 'edited')}
           onEdit={canEdit && onStartEdit ? () => onStartEdit(item.id, decodeNameHeader(item.content).text) : undefined}
-          repliesOn={it.comments}
-          onToggleReplies={isAdmin && onSetInteractions ? () => onSetInteractions({...it, comments: !it.comments}) : undefined}
+          onEnableReplies={onEnableReplies && isMine ? () => onEnableReplies(item) : undefined}
+          onOpenPromoted={onOpenPromoted}
         />
       </View>
     );
@@ -411,7 +454,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     onPostChat, getMessageInteractions, onSetMessageInteractions, onBack,
     onOpenMember, onGetDisplayName,
     onGetChannelThread, onPostChannelComment, onGetReactionsByTarget, onReactWithEmoji,
-    getAuthorGradient, onEditGroupMessage, onLookupEvent, onOpenRef,
+    getAuthorGradient, onEditGroupMessage, onLookupEvent, onOpenRef, onEnableReplies, onOpenPromoted, allowVoice,
+    draftStore,
   } = props;
   // Private/broadcast channels read like a feed (NEWEST FIRST, top-anchored); a plain group chat
   // stays a bottom-anchored conversation. `messages` arrives oldest-first.
@@ -420,7 +464,10 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     () => (channelFeed ? messages.slice().reverse() : messages),
     [messages, channelFeed],
   );
-  const reactionEmojis = props.reactionEmojis ?? GROUP_REACTION_EMOJIS;
+  // Prefer the group's admin-configured reaction set (parsed GroupMeta.reactions); fall back to an
+  // explicit reactionEmojis prop, then the standard default set for groups that never set one.
+  const configuredReactions = props.reactions && props.reactions.length > 0 ? props.reactions : undefined;
+  const reactionEmojis = configuredReactions ?? props.reactionEmojis ?? GROUP_REACTION_EMOJIS;
   // Comment counts + reaction tallies for the channel-card path, computed once per snapshot (mirrors
   // ChannelView). Cheap no-ops for plain group chats (channelFeed false → BroadcastCard not used).
   const commentCounts = useMemo(() => {
@@ -447,6 +494,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     return `${n.slice(0, 11)}…${n.slice(-3)}`;
   };
   const [draft, setDraft] = useState('');
+  const [voiceOpen, setVoiceOpen] = useState(false);
   /** When set, the composer is editing this channel post (its raw text loaded into the draft). */
   const [editingId, setEditingId] = useState<string | null>(null);
   /** When set, the composer is replying to this message (swipe-to-reply, group chats only). */
@@ -462,7 +510,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     setReplyingTo({
       id: ev.id,
       name: memberName(ev.pubkey),
-      text: decodeNameHeader(ev.content).text.replace(/\s+/g, ' ').trim(),
+      text: inlineVoiceSummary(decodeNameHeader(ev.content).text),
     });
   };
   const jumpTo = (id: string): void => {
@@ -492,6 +540,18 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   const startEdit = (id: string, content: string): void => { setEditingId(id); setDraft(decodeNameHeader(content).text); };
   const cancelEdit = (): void => { setEditingId(null); setDraft(''); };
 
+  // In-progress message autosave (No.7): an unsent draft persists per group/broadcast and is restored
+  // on reopen. The slot holds only the NEW message — never an edit-in-progress (gated on !editingId).
+  const draftLoc = useMemo<DraftLocation>(
+    () => ({kind: 'channel', channelId: groupId, channelType: broadcast ? 'broadcast' : 'private', channelName: name}),
+    [groupId, broadcast, name],
+  );
+  const slot = useInProgressDraft(draftStore, draftLoc);
+  useEffect(() => {
+    void slot.load().then(c => { if (c != null) setDraft(c); });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const adminSet = useMemo(() => new Set(admins), [admins]);
   const avatarShape: AvatarShape = isPrivate ? 'diamond' : 'hexagon';
 
@@ -510,6 +570,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     } else {
       onPostChat(text, replyingTo?.id);
       setReplyingTo(null);
+      slot.clear();
     }
     setDraft('');
   };
@@ -542,12 +603,20 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         }
       />
 
-      {/* Private channel banner (mockup: a sunken strip under the header) */}
+      {/* Private channel banner (mockup: a sunken strip under the header). A private, non-broadcast
+          space is END-TO-END ENCRYPTED — show the lock affordance so members know the relay can't
+          read it. (Broadcast spaces are public by design, so no lock.) */}
       {isPrivate && (
         <View style={s.privateBanner}>
           <Text style={s.privateBannerText}>
             🔐 Invite-only · {admins.length} admin{admins.length === 1 ? '' : 's'} · {members.length} member{members.length === 1 ? '' : 's'}
           </Text>
+          {!broadcast && (
+            <View style={s.encBadge} accessibilityLabel="encrypted-badge">
+              <Icon name="🔒" size={12} />
+              <Text style={s.encBadgeText}>Encrypted</Text>
+            </View>
+          )}
         </View>
       )}
 
@@ -701,7 +770,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
                 <QuotedReply
                   tone={item.pubkey === currentUserPubkey ? 'onAccent' : 'default'}
                   name={parent ? memberName(parent.pubkey) : 'Message'}
-                  text={parent ? decodeNameHeader(parent.content).text.replace(/\s+/g, ' ').trim() : ''}
+                  text={parent ? inlineVoiceSummary(decodeNameHeader(parent.content).text) : ''}
                   onPress={() => jumpTo(parentId)}
                 />
               );
@@ -732,6 +801,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
               canEdit={!!currentUserPubkey && item.pubkey === currentUserPubkey && !!onEditGroupMessage}
               quote={quote}
               onReply={!channelFeed && isMember ? () => beginReply(item) : undefined}
+              onEnableReplies={onEnableReplies}
+              onOpenPromoted={onOpenPromoted}
             />
           );
         }}
@@ -762,12 +833,23 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
           )}
           <ChannelComposer
             value={draft}
-            onChangeText={setDraft}
+            onChangeText={v => { setDraft(v); if (!editingId) slot.persist(v); }}
             placeholder={editingId ? 'Edit your message…' : 'Message'}
             onSend={send}
+            onRecordVoice={allowVoice ? () => setVoiceOpen(true) : undefined}
             accessibilityInput="group-composer"
             accessibilitySend="group-send"
           />
+          {allowVoice && (
+            <VoiceComposer
+              visible={voiceOpen}
+              onClose={() => setVoiceOpen(false)}
+              onSend={voice => {
+                setDraft(d => `${d}${d && !/\s$/.test(d) ? ' ' : ''}${encodeInlineVoice(voice)} `);
+                setVoiceOpen(false);
+              }}
+            />
+          )}
         </>
       ) : (
         <Text style={s.joinHint}>
@@ -780,7 +862,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
       {onEditGroup && (
         <EditGroupModal
           visible={editOpen}
-          initial={{name, about, closed, isPrivate, gradient, seed: groupId}}
+          initial={{name, about, closed, isPrivate, gradient, reactions: configuredReactions, broadcast, seed: groupId}}
           isOwner={isOwner}
           onClose={() => setEditOpen(false)}
           onSave={onEditGroup}
@@ -849,7 +931,9 @@ const s = StyleSheet.create({
   leaveBtn: {backgroundColor: colors.surface, borderRadius: radius.md, paddingVertical: 14, alignItems: 'center', borderWidth: 1, borderColor: colors.border},
   leaveBtnText: {color: colors.danger, fontSize: typeScale.body, fontWeight: weight.semibold},
   privateBanner: {flexDirection: 'row', alignItems: 'center', backgroundColor: colors.surfaceAlt, borderBottomWidth: 1, borderBottomColor: colors.border, paddingHorizontal: 16, paddingVertical: 9},
-  privateBannerText: {color: colors.textSecondary, fontSize: 12.5},
+  privateBannerText: {color: colors.textSecondary, fontSize: 12.5, flex: 1},
+  encBadge: {flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: colors.surface, borderRadius: radius.pill, paddingHorizontal: 8, paddingVertical: 3, borderWidth: 1, borderColor: colors.border},
+  encBadgeText: {color: colors.accent, fontSize: typeScale.micro, fontWeight: weight.bold},
   editingBar: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 14, paddingVertical: 8, backgroundColor: colors.surfaceAlt, borderTopWidth: 1, borderTopColor: colors.border},
   editingText: {fontSize: 13, color: colors.textSecondary, fontWeight: weight.semibold},
   editingCancel: {fontSize: 13, color: colors.accent, fontWeight: weight.semibold},
@@ -887,6 +971,8 @@ const s = StyleSheet.create({
   switchRow: {flexDirection: 'row', alignItems: 'center', marginTop: space.md, gap: space.sm},
   switchLabel: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.semibold},
   switchHint: {color: colors.textMuted, fontSize: typeScale.caption, marginTop: 2},
+  reactionBlock: {marginTop: space.md},
+  reactionPicker: {marginTop: space.sm},
   gradRow: {flexDirection: 'row', alignItems: 'center', gap: space.sm, marginTop: space.md},
   gradChevron: {color: colors.textMuted, fontSize: 22, flexShrink: 0},
   gradEditor: {marginTop: space.md},

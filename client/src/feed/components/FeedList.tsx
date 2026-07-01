@@ -2,7 +2,8 @@
  * FeedList — the main community feed (PLAN.md §2 / Step 12). Renders feed items as cards.
  */
 import React, {forwardRef, useCallback, useMemo} from 'react';
-import {FlatList, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
+import {FlatList, RefreshControl, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
+import {colors} from '../../ui/theme';
 import type {FeedItem} from '../feed';
 import type {VoteDirection} from '../voting';
 import type {SendStatus} from '../../nostr/outbox';
@@ -20,7 +21,6 @@ export interface FeedListProps {
   onCancel?: (eventId: string) => void;
   onAuthorPress?: (authorPubkey: string) => void;
   onScroll?: (e: NativeSyntheticEvent<NativeScrollEvent>) => void;
-  onVotePoll?: (pollId: string, optionIds: string[]) => void;
   onLookupEvent?: (id: string) => import('../../ui/NostrLinkPreview').NostrEventSummary | null;
   onOpenNostrPost?: (id: string) => void;
   isModerator?: boolean;
@@ -35,10 +35,14 @@ export interface FeedListProps {
   onReportPost?: (postId: string, authorPubkey: string) => void;
   header?: React.ReactElement | null;
   footer?: React.ReactElement | null;
+  /** Pull-to-refresh: whether the resync spinner is showing. */
+  refreshing?: boolean;
+  /** Pull-to-refresh: invoked when the user pulls down at the top of the feed. */
+  onRefresh?: () => void;
 }
 
 export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function FeedList(
-  {items, labels = DEFAULT_LABELS, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, header, footer},
+  {items, labels = DEFAULT_LABELS, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, header, footer, refreshing, onRefresh},
   ref,
 ): React.JSX.Element {
   const bookmarkedSet = useMemo(() => new Set(bookmarkedPostIds), [bookmarkedPostIds]);
@@ -52,7 +56,6 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       onRetry={onRetry ? () => onRetry(item.id) : undefined}
       onCancel={onCancel ? () => onCancel(item.id) : undefined}
       onAuthorPress={onAuthorPress ? () => onAuthorPress(item.authorPubkey) : undefined}
-      onVotePoll={onVotePoll ? optionIds => onVotePoll(item.id, optionIds) : undefined}
       onLookupEvent={onLookupEvent}
       onOpenNostrPost={onOpenNostrPost}
       moderator={
@@ -72,7 +75,7 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       onToggleBookmark={onToggleBookmark ? () => onToggleBookmark(item.id) : undefined}
       onReportPost={onReportPost ? () => onReportPost(item.id, item.authorPubkey) : undefined}
     />
-  ), [bookmarkedSet, labels, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onVotePoll, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, onToggleBookmark, onReportPost]);
+  ), [bookmarkedSet, labels, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, onToggleBookmark, onReportPost]);
 
   return (
     <FlatList
@@ -90,6 +93,17 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       initialNumToRender={8}
       ListHeaderComponent={header ?? null}
       ListFooterComponent={footer ?? null}
+      refreshControl={
+        onRefresh
+          ? <RefreshControl
+              refreshing={!!refreshing}
+              onRefresh={onRefresh}
+              tintColor={colors.accent}
+              colors={[colors.accent]}
+              progressBackgroundColor={colors.surface}
+            />
+          : undefined
+      }
       ListEmptyComponent={
         <View style={styles.empty}>
           <Text style={styles.emptyText}>No posts yet.</Text>

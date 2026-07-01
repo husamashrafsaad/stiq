@@ -52,6 +52,14 @@ export const Kind = {
   AppData: 30078,
   /** Set per-post interaction preferences (kind 9009). */
   SetInteractions: 9009,
+  /**
+   * Private-space E2E key delivery (#8). An addressable kind-30079 event the organizer publishes
+   * ONE PER REMAINING MEMBER on rotation (and on out-of-band delivery). Addressed with `['p', member]`,
+   * scoped with `['h', spaceId]` + `['ke', epoch]`, `d`-tagged `<spaceId>:<epoch>:<member>` so a
+   * re-send replaces rather than duplicates. Content = the space key NIP-44-wrapped to that member
+   * (getConversationKey(orgSK, memberPK)). The relay only ever sees ciphertext.
+   */
+  SpaceKeyDelivery: 30079,
 } as const;
 
 /** Relay-emitted per-post interaction state (kind 39005). Not in the Kind enum as it is relay-generated and addressable. */
@@ -88,6 +96,9 @@ export const SUBSCRIBED_KINDS: number[] = [
   // Organizer moderation config (roster + limits). Two replaceable events; rides the
   // firehose so every client honors the latest grant/withdraw without a scoped fetch.
   Kind.AppData,
+  // Private-space E2E key delivery (kind 30079), addressed to me by `#p`. Accepted on ingest so a
+  // rotated/delivered space key reaches the member; the relay only ever carries the wrapped blob.
+  Kind.SpaceKeyDelivery,
 ];
 
 export function isSubscribedKind(kind: number): boolean {

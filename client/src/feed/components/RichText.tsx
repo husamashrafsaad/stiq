@@ -14,8 +14,11 @@ import {fonts} from '../../ui/typography';
 import {SafeWebView} from '../../ui/SafeWebView';
 import {classifyUrl, prettyDomain, stripTrackingParams} from '../../util/url';
 import {ImagePlaceholderCard} from './ImagePlaceholderCard';
+import {VoicePlayer} from './VoicePlayer';
+import {extractInlineVoices, stripInlineVoices, hasInlineVoice} from '../voice';
 import {NostrLinkPreview, type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {decodeNameHeader} from '../../profile/displayName';
+import {dirAlign, firstStrongDir} from '../../ui/textDirection';
 import type {ImageMeta} from '../../nostr/imeta';
 
 /** NIP-21/27: a nostr:npub…/nprofile… mention → a short @handle for the chip. */
@@ -120,9 +123,125 @@ function renderLine(line: string, key: string, onLinkPress: (url: string, title:
   if (h) {
     const level = (h[1] ?? '#').length;
     const hStyle = level === 1 ? s.h1 : level === 2 ? s.h2 : s.h3;
-    return <Text style={hStyle}>{renderInline(h[2] ?? '', key, onLinkPress)}</Text>;
+    // A heading is its own <Text>, so it carries its own first-strong direction (Arabic heading
+    // right-aligns RTL, English heading stays LTR) independent of the surrounding paragraphs.
+    return <Text style={[hStyle, dirAlign(firstStrongDir(h[2] ?? ''))]}>{renderInline(h[2] ?? '', key, onLinkPress)}</Text>;
   }
   return renderInline(line, key, onLinkPress);
+}
+
+// ── Block grouping ───────────────────────────────────────────────────────────────────────────────
+//
+// Beyond inline marks + headings, the shared markdown dialect has line/block constructs that span
+// (or stand apart from) a paragraph: bullet lists, numbered lists, blockquotes, and dividers. These
+// can't live inside a single flowing <Text> (they need accent bars, indents, sequential numbers), so
+// we first group consecutive lines into typed blocks, then render each block as its own element.
+
+const BULLET = /^[-*]\s+(.*)$/; // "- item" or "* item"
+const ORDERED = /^\d+\.\s+(.*)$/; // "1. item", "2. item", …
+const QUOTE = /^>\s?(.*)$/; // "> quoted"
+const DIVIDER = /^(?:---|\*\*\*)$/; // a line that is exactly --- or ***
+
+export type Block =
+  | {kind: 'text'; lines: string[]}
+  | {kind: 'ul'; items: string[]}
+  | {kind: 'ol'; items: string[]}
+  | {kind: 'quote'; lines: string[]}
+  | {kind: 'hr'};
+
+/**
+ * Group a body's lines into typed blocks. Consecutive list/quote lines coalesce into one block;
+ * "---"/"***" become a divider; everything else accumulates into a flowing text block (where
+ * headings and plain paragraphs are rendered per-line by renderLine). Pure + exported for tests.
+ */
+export function groupBlocks(lines: string[]): Block[] {
+  const blocks: Block[] = [];
+  let text: string[] | null = null;
+  const flushText = (): void => {
+    if (text && text.length > 0) blocks.push({kind: 'text', lines: text});
+    text = null;
+  };
+  for (const line of lines) {
+    const trimmed = line.trimEnd();
+    let m: RegExpExecArray | null;
+    if (DIVIDER.test(trimmed)) {
+      flushText();
+      blocks.push({kind: 'hr'});
+    } else if ((m = BULLET.exec(trimmed))) {
+      flushText();
+      const prev = blocks[blocks.length - 1];
+      if (prev && prev.kind === 'ul') prev.items.push(m[1] ?? '');
+      else blocks.push({kind: 'ul', items: [m[1] ?? '']});
+    } else if ((m = ORDERED.exec(trimmed))) {
+      flushText();
+      const prev = blocks[blocks.length - 1];
+      if (prev && prev.kind === 'ol') prev.items.push(m[1] ?? '');
+      else blocks.push({kind: 'ol', items: [m[1] ?? '']});
+    } else if ((m = QUOTE.exec(trimmed))) {
+      flushText();
+      const prev = blocks[blocks.length - 1];
+      if (prev && prev.kind === 'quote') prev.lines.push(m[1] ?? '');
+      else blocks.push({kind: 'quote', lines: [m[1] ?? '']});
+    } else {
+      (text ??= []).push(line);
+    }
+  }
+  flushText();
+  return blocks;
+}
+
+/** Render one grouped block (list / quote / divider / flowing text) as an element. */
+function renderBlock(
+  block: Block,
+  key: string,
+  style: StyleProp<TextStyle>,
+  onLinkPress: (url: string, title: string) => void,
+): React.ReactNode {
+  switch (block.kind) {
+    case 'hr':
+      return <View key={key} style={s.hr} />;
+    case 'ul':
+      return (
+        <View key={key} style={s.list}>
+          {block.items.map((item, i) => (
+            <View key={i} style={s.bulletRow}>
+              <Text style={s.bulletGlyph}>{'• '}</Text>
+              <Text style={[style, s.listText]}>{renderInline(item, `${key}i${i}`, onLinkPress)}</Text>
+            </View>
+          ))}
+        </View>
+      );
+    case 'ol':
+      return (
+        <View key={key} style={s.list}>
+          {block.items.map((item, i) => (
+            <View key={i} style={s.bulletRow}>
+              <Text style={s.olIndex}>{`${i + 1}. `}</Text>
+              <Text style={[style, s.listText]}>{renderInline(item, `${key}i${i}`, onLinkPress)}</Text>
+            </View>
+          ))}
+        </View>
+      );
+    case 'quote':
+      return (
+        <View key={key} style={s.quoteBlock}>
+          <View style={s.quoteBar} />
+          <Text style={[style, s.quoteText]}>
+            {block.lines.map((line, li) => (
+              <Text key={li}>{li > 0 ? '\n' : ''}{renderInline(line, `${key}l${li}`, onLinkPress)}</Text>
+            ))}
+          </Text>
+        </View>
+      );
+    default:
+      return (
+        <Text key={key} style={style}>
+          {block.lines.map((line, li) => (
+            <Text key={li}>{li > 0 ? '\n' : ''}{renderLine(line, `${key}l${li}`, onLinkPress)}</Text>
+          ))}
+        </Text>
+      );
+  }
 }
 
 export function RichText({
@@ -139,7 +258,10 @@ export function RichText({
   const [web, setWeb] = useState<string | null>(null);
   const onLinkPress = (url: string, title: string): void => setDlg({url, title});
 
-  const body = decodeNameHeader(content).text;
+  const rawBody = decodeNameHeader(content).text;
+  // Inline voice clips (No.9): pull embedded voice tokens out as player blocks, like images/embeds.
+  const voices = hasInlineVoice(rawBody) ? extractInlineVoices(rawBody) : [];
+  const body = voices.length > 0 ? stripInlineVoices(rawBody) : rawBody;
   // Always pull quoted-post embeds (nostr:nevent/note/naddr) out of the body so the raw URI never
   // renders as plain text. They show as embed-card blocks below; without a resolver the card is a
   // minimal "Referenced post · Tap to open" chip rather than a long bech32 string.
@@ -165,23 +287,42 @@ export function RichText({
   // Paragraph blocks (real 15px gaps) only when unclamped AND a spacing is requested; otherwise a
   // single clamp-friendly Text.
   const asParagraphs = !numberOfLines && !!paragraphSpacing;
+  // Lists / quotes / dividers render as their own block elements (accent bars, indents, sequential
+  // numbers) — impossible inside one flowing Text. Group them everywhere the body is unclamped and
+  // not collapsed into a single flowed line; clamped/flowed teasers keep a single Text so
+  // numberOfLines can clamp and white-space:normal cards fill every line.
+  const asBlocks = !numberOfLines && !flow;
 
   let textBlock: React.ReactNode = null;
   if (hasText && asParagraphs) {
     const paras = text.split(/\n{2,}/).filter(p => p.trim().length > 0);
-    textBlock = paras.map((para, pi) => (
-      <Text key={`p${pi}`} style={[style, pi < paras.length - 1 ? {marginBottom: paragraphSpacing} : null]}>
-        {para.split('\n').map((line, li) => (
-          <Text key={li}>{li > 0 ? '\n' : ''}{renderLine(line, `p${pi}l${li}`, onLinkPress)}</Text>
-        ))}
-      </Text>
-    ));
+    // PER-PARAGRAPH direction: each paragraph resolves its OWN first-strong direction so an Arabic
+    // paragraph right-aligns RTL while an adjacent English one stays LTR. The direction rides on the
+    // text style passed into renderBlock, so the inline runs (bold/link/mention) inherit it.
+    textBlock = paras.map((para, pi) => {
+      const blocks = groupBlocks(para.split('\n'));
+      const wrapStyle = pi < paras.length - 1 ? {marginBottom: paragraphSpacing} : null;
+      const paraStyle = [style, dirAlign(firstStrongDir(para))];
+      return (
+        <View key={`p${pi}`} style={wrapStyle}>
+          {blocks.map((b, bi) => renderBlock(b, `p${pi}b${bi}`, paraStyle, onLinkPress))}
+        </View>
+      );
+    });
+  } else if (hasText && asBlocks) {
+    // Unclamped, unflowed body (full comment / detail): group line/block constructs so lists,
+    // quotes, and dividers render as blocks. Direction from the body's first-strong char.
+    const blocks = groupBlocks(text.split('\n'));
+    const blockStyle = [style, dirAlign(firstStrongDir(text))];
+    textBlock = <View>{blocks.map((b, bi) => renderBlock(b, `b${bi}`, blockStyle, onLinkPress))}</View>;
   } else if (hasText) {
     // A flowed preview collapses newlines into spaces so the teaser fills every line instead of
     // breaking early (matches the mockup's white-space:normal cards). Unflowed bodies keep breaks.
+    // This is a single collapsed <Text>, so it can carry only one direction — use the first
+    // paragraph's first-strong direction (the teaser's lead).
     const lines = (flow ? text.replace(/\s*\n+\s*/g, ' ') : text).split('\n');
     textBlock = (
-      <Text style={style} numberOfLines={numberOfLines}>
+      <Text style={[style, dirAlign(firstStrongDir(text))]} numberOfLines={numberOfLines}>
         {lines.map((line, li) => (
           <Text key={li}>{li > 0 ? '\n' : ''}{renderLine(line, `l${li}`, onLinkPress)}</Text>
         ))}
@@ -195,6 +336,9 @@ export function RichText({
   return (
     <View>
       {textBlock}
+      {voices.map((v, i) => (
+        <VoicePlayer key={`voice-${i}`} voice={v} />
+      ))}
       {imageList.map((m, i) => (
         <ImagePlaceholderCard key={`img-${i}`} meta={m} />
       ))}
@@ -239,6 +383,21 @@ const s = StyleSheet.create({
   h1: {fontSize: typeScale.heading, fontWeight: '700', color: colors.textPrimary},
   h2: {fontSize: typeScale.subheading, fontWeight: '700', color: colors.textPrimary},
   h3: {fontSize: typeScale.body, fontWeight: '600', color: colors.textPrimary},
+
+  // Bullet / numbered lists — a marker column + the inline-rendered item text.
+  list: {marginVertical: 4},
+  bulletRow: {flexDirection: 'row', alignItems: 'flex-start', marginBottom: 3},
+  bulletGlyph: {color: colors.textSecondary, fontWeight: '700'},
+  olIndex: {color: colors.textSecondary, fontWeight: '600', fontVariant: ['tabular-nums']},
+  listText: {flex: 1},
+
+  // Blockquote — a left accent bar + muted italic text (design quoted block).
+  quoteBlock: {flexDirection: 'row', marginVertical: 6},
+  quoteBar: {width: 3, borderRadius: 2, backgroundColor: colors.accent, marginRight: 10, alignSelf: 'stretch'},
+  quoteText: {flex: 1, fontStyle: 'italic', color: colors.textSecondary},
+
+  // Divider — a thin horizontal rule.
+  hr: {height: StyleSheet.hairlineWidth, backgroundColor: colors.border, marginVertical: 12},
 
   // Inline link chip (design .link-chip) + its 🔗 prefix (.lc-ic: faded, slightly smaller)
   linkChip: {color: colors.link, fontWeight: '500', textDecorationLine: 'underline', textDecorationColor: 'rgba(158,198,255,0.42)'},
