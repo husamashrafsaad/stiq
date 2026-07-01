@@ -1,7 +1,8 @@
 var communityCode = '';
 var mods = [];
 var communityTags = [];
-var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'labels', 'postrules', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'ranking', 'guide'];
+var communityTagScopes = {}; // tag -> 'article' | 'note' (absent ⇒ 'all')
+var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'labels', 'postrules', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'ranking', 'guide', 'safebrowsing'];
 
 function switchTab(name) {
   var btns = document.querySelectorAll('#nav button');
@@ -22,6 +23,7 @@ function switchTab(name) {
   if (name === 'community-cfg') loadCommunity();
   if (name === 'ranking') loadRanking();
   if (name === 'guide') loadGuide();
+  if (name === 'safebrowsing') loadSafeBrowsing();
 }
 
 // ── QR ────────────────────────────────────────────────────────────────────────
@@ -294,6 +296,7 @@ async function loadTagPolicy() {
     var r = await fetch('/api/tag-policy');
     var d = await r.json();
     communityTags = d.communityTags || [];
+    communityTagScopes = d.tagScopes || {};
     document.getElementById('tag-pin').checked = d.pinCommunityTags !== false;
     document.getElementById('tag-mem').checked = d.allowMemberTags !== false;
     document.getElementById('tag-max').value = (d.maxTags && d.maxTags > 0) ? d.maxTags : 0;
@@ -301,6 +304,7 @@ async function loadTagPolicy() {
   } catch (e) {
     // First load; use defaults silently.
     communityTags = [];
+    communityTagScopes = {};
     renderTagChips();
   }
 }
@@ -314,12 +318,23 @@ function renderTagChips() {
   var html = '';
   for (var i = 0; i < communityTags.length; i++) {
     var t = communityTags[i];
-    html += '<div class="chip" style="padding:5px 10px">'
+    var sc = communityTagScopes[t] || 'all';
+    html += '<div class="chip" style="padding:5px 6px 5px 10px;gap:6px">'
       + '<span>#' + esc(t) + '</span>'
+      + '<select onchange="setCommunityTagScope(\'' + esc(t) + '\', this.value)" title="Which post types may use this tag" style="height:26px;font-size:11px;border:1px solid var(--bdr);border-radius:6px;background:var(--bg);color:var(--tx);cursor:pointer">'
+        + '<option value="all"' + (sc === 'all' ? ' selected' : '') + '>All</option>'
+        + '<option value="article"' + (sc === 'article' ? ' selected' : '') + '>Articles</option>'
+        + '<option value="note"' + (sc === 'note' ? ' selected' : '') + '>Tweets</option>'
+      + '</select>'
       + '<button onclick="removeCommunityTag(\'' + esc(t) + '\')" title="Remove">✕</button>'
       + '</div>';
   }
   container.innerHTML = html;
+}
+
+function setCommunityTagScope(tag, value) {
+  if (value === 'article' || value === 'note') communityTagScopes[tag] = value;
+  else delete communityTagScopes[tag];
 }
 
 function addCommunityTag() {
@@ -345,6 +360,7 @@ function addCommunityTag() {
 
 function removeCommunityTag(tag) {
   communityTags = communityTags.filter(function(t) { return t !== tag; });
+  delete communityTagScopes[tag];
   renderTagChips();
 }
 
@@ -361,6 +377,7 @@ async function saveTagPolicy() {
       pinCommunityTags: document.getElementById('tag-pin').checked,
       allowMemberTags: document.getElementById('tag-mem').checked,
       maxTags: parseInt(document.getElementById('tag-max').value, 10) || 0,
+      tagScopes: communityTagScopes,
     };
     var r = await fetch('/api/tag-policy', {
       method: 'POST',
@@ -535,7 +552,8 @@ function mkSmallBtn(label, onclick) {
 
 // One editable {name, color} row with reorder + remove, shared by labels and reasons. The id is
 // left to the server (derived from the name) so renaming never breaks past posts/removals.
-function namedColorRow(arr, i, rerender) {
+// When `withScope` is set (labels), a post-type selector binds d.appliesTo (all/article/note).
+function namedColorRow(arr, i, rerender, withScope) {
   var d = arr[i];
   var row = document.createElement('div');
   row.style.cssText = 'display:flex;align-items:center;gap:8px;margin-bottom:8px';
@@ -556,6 +574,20 @@ function namedColorRow(arr, i, rerender) {
   del.style.color = '#e0867a';
 
   row.appendChild(color); row.appendChild(name);
+  if (withScope) {
+    var scope = document.createElement('select');
+    scope.title = 'Which post types may use this label';
+    scope.style.cssText = 'height:38px;padding:0 8px;font-size:12px;border:1px solid var(--bdr);border-radius:8px;background:var(--surf);color:var(--tx);cursor:pointer';
+    var scopeOpts = [['all', 'All posts'], ['article', 'Articles'], ['note', 'Tweets']];
+    for (var k = 0; k < scopeOpts.length; k++) {
+      var o = document.createElement('option');
+      o.value = scopeOpts[k][0]; o.textContent = scopeOpts[k][1];
+      if ((d.appliesTo || 'all') === scopeOpts[k][0]) o.selected = true;
+      scope.appendChild(o);
+    }
+    scope.onchange = function () { d.appliesTo = scope.value; };
+    row.appendChild(scope);
+  }
   row.appendChild(up); row.appendChild(down); row.appendChild(del);
   return row;
 }
@@ -570,15 +602,15 @@ function renderLabelRows() {
     box.innerHTML = '<span style="color:var(--mu);font-size:13px">No labels — members post without a type chip.</span>';
     return;
   }
-  for (var i = 0; i < labelDefs.length; i++) box.appendChild(namedColorRow(labelDefs, i, renderLabelRows));
+  for (var i = 0; i < labelDefs.length; i++) box.appendChild(namedColorRow(labelDefs, i, renderLabelRows, true));
 }
 
-function addLabel() { labelDefs.push({ id: '', name: 'New label', color: '#6f90c0' }); renderLabelRows(); }
+function addLabel() { labelDefs.push({ id: '', name: 'New label', color: '#6f90c0', appliesTo: 'all' }); renderLabelRows(); }
 
 async function loadLabels() {
   var r = await fetch('/api/labels');
   var d = await r.json();
-  labelDefs = (d.labels || []).map(function (l) { return { id: l.id, name: l.name, color: l.color }; });
+  labelDefs = (d.labels || []).map(function (l) { return { id: l.id, name: l.name, color: l.color, appliesTo: l.appliesTo || 'all' }; });
   renderLabelRows();
 }
 
@@ -597,6 +629,7 @@ async function loadPostRules() {
   document.getElementById('pr-article-min').value = article.min || 0;
   document.getElementById('pr-article-max').value = article.max || 0;
   document.getElementById('pr-article-lbl').checked = article.labelRequired === true;
+  document.getElementById('pr-authornote-max').value = (p.authorNoteMax === undefined ? 280 : p.authorNoteMax);
 }
 
 function publishPostRules() {
@@ -611,6 +644,7 @@ function publishPostRules() {
       max: numOr0(document.getElementById('pr-article-max').value),
       labelRequired: document.getElementById('pr-article-lbl').checked,
     },
+    authorNoteMax: numOr0(document.getElementById('pr-authornote-max').value),
   };
   return publishConfig('/api/post-rules', body, 'pub-postrules-btn', 'postrules-pub', 'postrules-err');
 }
@@ -854,3 +888,64 @@ loadGov();
 loadCommunity();
 loadRanking();
 loadGuide();
+loadSafeBrowsing();
+
+// ── Safe Browsing (relay secret; writes the relay config, NOT a Nostr event) ──────
+async function loadSafeBrowsing() {
+  var statusEl = document.getElementById('sb-status');
+  try {
+    var r = await fetch('/api/safe-browsing');
+    var d = await r.json();
+    document.getElementById('sb-key').value = '';
+    var msg;
+    if (!d.readable) {
+      msg = '⚠ Relay config not found at ' + d.relayConfig + ' — set STIQ_RELAY_CONFIG.';
+    } else if (d.configured) {
+      msg = '✓ Active — key ' + d.hint + (d.writable ? '' : ' (⚠ config read-only here — can’t change it)');
+    } else {
+      msg = 'Off — no key set.' + (d.writable ? '' : ' ⚠ Config read-only here — can’t set it.');
+    }
+    statusEl.textContent = msg;
+    document.getElementById('sb-clear-btn').style.display = d.configured ? '' : 'none';
+  } catch (e) {
+    statusEl.textContent = 'Error: ' + e.message;
+  }
+}
+
+async function postSafeBrowsing(key) {
+  var errEl = document.getElementById('sb-err'), okEl = document.getElementById('sb-ok');
+  errEl.style.display = 'none';
+  okEl.style.display = 'none';
+  try {
+    var r = await fetch('/api/safe-browsing', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({key: key}),
+    });
+    var d = await r.json();
+    if (!r.ok || d.error) throw new Error(d.error || 'save failed');
+    okEl.textContent = d.configured
+      ? 'Saved. The relay picks it up within ~10 seconds.'
+      : 'Turned off. The relay stops checking within ~10 seconds.';
+    okEl.style.display = 'block';
+    loadSafeBrowsing();
+  } catch (e) {
+    errEl.textContent = e.message;
+    errEl.style.display = 'block';
+  }
+}
+
+function saveSafeBrowsing() {
+  var key = document.getElementById('sb-key').value.trim();
+  if (!key) {
+    var e = document.getElementById('sb-err');
+    e.textContent = 'Paste a key first (or use “Turn off”).';
+    e.style.display = 'block';
+    return;
+  }
+  return postSafeBrowsing(key);
+}
+
+function clearSafeBrowsing() {
+  return postSafeBrowsing('');
+}

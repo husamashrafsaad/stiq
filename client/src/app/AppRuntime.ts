@@ -2697,7 +2697,7 @@ export class AppRuntime {
     const body = this.withMyName(content);
     const event = title
       ? await publishArticle(this.identity, title, body, tags, undefined, label)
-      : await publishPost(this.identity, body, tags, this.mediaForContent(content), contentWarning);
+      : await publishPost(this.identity, body, tags, this.mediaForContent(content), contentWarning, label);
     await this.publishOptimistic(event);
   }
 

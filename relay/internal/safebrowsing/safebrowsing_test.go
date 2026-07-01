@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestServeHTTP_FlagsMatch(t *testing.T) {
@@ -94,6 +96,101 @@ func TestServeHTTP_RejectsGet(t *testing.T) {
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("status = %d, want 405", res.StatusCode)
+	}
+}
+
+func TestServeHTTP_NoKeyDisabled(t *testing.T) {
+	svc := &Service{APIKey: "", Endpoint: "http://unused", Client: http.DefaultClient}
+	relay := httptest.NewServer(svc)
+	defer relay.Close()
+
+	res, err := http.Post(relay.URL, "application/json", strings.NewReader(`{"prefixes":["abababab"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 when no key configured", res.StatusCode)
+	}
+}
+
+func TestSetKey(t *testing.T) {
+	svc := &Service{}
+	if svc.key() != "" {
+		t.Fatalf("expected empty key initially, got %q", svc.key())
+	}
+	svc.SetKey("abc")
+	if svc.key() != "abc" {
+		t.Fatalf("SetKey failed: %q", svc.key())
+	}
+}
+
+// TestServeHTTP_CachesAcrossUsers is the core "verify once, shared to all" guarantee: the first
+// member to check a link triggers one Google lookup and every other member reuses the cached verdict.
+func TestServeHTTP_CachesAcrossUsers(t *testing.T) {
+	var calls int32
+	google := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"matches":[],"negativeCacheDuration":"300s"}`))
+	}))
+	defer google.Close()
+
+	svc := &Service{APIKey: "k", Endpoint: google.URL, Client: google.Client()}
+	relay := httptest.NewServer(svc)
+	defer relay.Close()
+
+	post := func(prefix string) {
+		res, err := http.Post(relay.URL, "application/json", strings.NewReader(`{"prefixes":["`+prefix+`"]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = res.Body.Close()
+	}
+
+	post("aabbccdd") // member 1 — triggers the one Google lookup
+	post("aabbccdd") // member 2 — same link, served from the shared cache
+	post("aabbccdd") // member 3 — shared cache
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("Google called %d times for the same link, want 1 (verdict shared across users)", got)
+	}
+	post("11223344") // a different link — a fresh lookup
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Fatalf("Google called %d times after a new link, want 2", got)
+	}
+}
+
+// TestCacheExpiry confirms a cached verdict is re-checked once Google's cache duration elapses.
+func TestCacheExpiry(t *testing.T) {
+	var calls int32
+	google := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"matches":[],"negativeCacheDuration":"300s"}`))
+	}))
+	defer google.Close()
+
+	mockNow := time.Unix(1_000_000, 0)
+	svc := &Service{APIKey: "k", Endpoint: google.URL, Client: google.Client(), now: func() time.Time { return mockNow }}
+	relay := httptest.NewServer(svc)
+	defer relay.Close()
+
+	post := func() {
+		res, err := http.Post(relay.URL, "application/json", strings.NewReader(`{"prefixes":["deadbeef"]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = res.Body.Close()
+	}
+	post()
+	post()
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("within TTL: Google called %d times, want 1", got)
+	}
+	mockNow = mockNow.Add(6 * time.Minute) // past the 300s negative cache duration
+	post()
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Fatalf("after TTL: Google called %d times, want 2 (verdict re-checked)", got)
 	}
 }
 

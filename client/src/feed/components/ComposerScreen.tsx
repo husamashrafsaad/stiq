@@ -30,6 +30,7 @@ import {labelMetaFor, DEFAULT_LABELS, type PostLabel, type LabelConfig} from '..
 import {
   evaluatePost,
   violationMessage,
+  scopeAppliesTo,
   DEFAULT_POST_RULES,
   type PostRules,
   type PostKind,
@@ -125,12 +126,26 @@ export function ComposerScreen({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible]);
 
-  // Drop a chosen label if the organizer removes it from the configured set.
+  // Whether the post is currently an article (has a title) or a note — drives which labels and
+  // community tags the organizer offers, plus the per-type length/label rules.
+  const postKind: PostKind = title.trim() ? 'article' : 'note';
+
+  // Drop a chosen label when the organizer removes it from the set, or when it is scoped to the
+  // OTHER post type (e.g. an article-only label after the title is cleared back to a note).
   useEffect(() => {
-    if (label && !labels.some(l => l.id === label)) {
-      setLabel(undefined);
-    }
-  }, [label, labels]);
+    if (!label) return;
+    const def = labels.find(l => l.id === label);
+    if (!def || !scopeAppliesTo(def.appliesTo, postKind)) setLabel(undefined);
+  }, [label, labels, postKind]);
+
+  // Drop selected community tags scoped to the other post type when the type flips. Free-text
+  // member tags (absent from tagScopes) are always kept.
+  useEffect(() => {
+    setTags(prev => {
+      const next = prev.filter(t => scopeAppliesTo(tagPolicy.tagScopes[t] ?? 'all', postKind));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [postKind, tagPolicy]);
 
   const scheduleSave = useCallback(
     (t: string, c: string, tgs: string[]) => {
@@ -259,7 +274,7 @@ export function ComposerScreen({
   };
 
   // Soft enforcement of the organizer's per-post-type rules (min/max length + label-required).
-  const postKind: PostKind = title.trim() ? 'article' : 'note';
+  // postKind is declared above (drives the drop-on-type-flip effects); polls were removed.
   const violations = evaluatePost({kind: postKind, body: content, label: label ?? null}, postRules);
 
   const canPublish = Boolean(content.trim() || title.trim()) && violations.length === 0;
@@ -271,6 +286,12 @@ export function ComposerScreen({
   // Auto-flip the short prose inputs (title, CW, tag) to their text's direction (first strong char).
   // The body uses the WYSIWYG RichEditor, which manages its own input, so it isn't flipped here.
   const titleDir = paragraphAlign(title);
+  // Labels and community tags the organizer offers for the CURRENT post type (the "enforced at
+  // local level" part of per-type rules — the other type's chips simply aren't shown).
+  const visibleLabels = labels.filter(l => scopeAppliesTo(l.appliesTo, postKind));
+  const visibleCommunityTags = tagPolicy.communityTags.filter(t =>
+    scopeAppliesTo(tagPolicy.tagScopes[t] ?? 'all', postKind),
+  );
   return (
     <View style={[s.inlineRoot, {maxHeight: maxPanelHeight}]}>
       {/* Header */}
@@ -337,15 +358,15 @@ export function ComposerScreen({
             </Pressable>
           )}
 
-          {/* Post-type labels (organizer-defined) — articles only. A titleless post follows the
-              tweet-like rules and never carries a label; a titled post is an article and may. */}
-          {labels.length > 0 && postKind === 'article' && (
+          {/* Post-type labels (organizer-defined), scoped to the current post type. The organizer
+              chooses which labels apply to articles, tweet-like notes, or both. */}
+          {visibleLabels.length > 0 && (
             <View style={s.labelSection}>
               <Text style={s.labelHint}>
-                Article label{postRules[postKind].labelRequired ? ' (required)' : ' (optional)'}
+                Label{postRules[postKind].labelRequired ? ' (required)' : ' (optional)'}
               </Text>
               <View style={s.labelRow}>
-                {labels.map(l => {
+                {visibleLabels.map(l => {
                   const meta = labelMetaFor(l.id, labels);
                   const active = label === l.id;
                   return (
@@ -439,16 +460,17 @@ export function ComposerScreen({
                 {`${tags.length}/${tagPolicy.maxTags} tags${atTagLimit ? ' — limit reached' : ''}`}
               </Text>
             )}
-            {/* No.1: the organizer's standard tags ARE the picker — tap to add, no type-box. */}
-            {tagPolicy.communityTags.length > 0 ? (
+            {/* No.1: the organizer's standard tags ARE the picker — tap to add, no type-box.
+                Scoped to the current post type (article/tweet/all). */}
+            {visibleCommunityTags.length > 0 ? (
               <Text style={s.tagPickHint}>Tap to add a tag</Text>
             ) : !tagPolicy.allowMemberTags ? (
               <Text style={s.tagPickHint}>No tags available — your organizer hasn't set any yet.</Text>
             ) : null}
-            {/* Community-vetted tag chips (tap to toggle) — the organizer's standard tags */}
-            {tagPolicy.communityTags.length > 0 && (
+            {/* Community-vetted tag chips (tap to toggle), scoped to the current post type */}
+            {visibleCommunityTags.length > 0 && (
               <View style={s.tagRow}>
-                {tagPolicy.communityTags.map(tag => {
+                {visibleCommunityTags.map(tag => {
                   const active = tags.includes(tag);
                   return (
                     <Pressable
@@ -464,7 +486,7 @@ export function ComposerScreen({
                         }
                       }}>
                       <Text style={[s.tagChipText, active && s.tagChipActiveText]}>
-                        {active ? '✓ ' : ''}#{tag}
+                        {active ? '✓ ' : ''}{tag}
                       </Text>
                     </Pressable>
                   );
@@ -494,9 +516,7 @@ export function ComposerScreen({
               <View style={s.tagRow}>
                 {tags.filter(t => !tagPolicy.communityTags.includes(t)).map(tag => (
                   <Pressable key={tag} style={s.memberTagChip} onPress={() => removeTag(tag)}>
-                    <Text style={s.memberTagChipText}>
-                      <Text style={s.memberTagChipHash}>#</Text>{tag}
-                    </Text>
+                    <Text style={s.memberTagChipText}>{tag}</Text>
                     <Text style={s.memberTagChipRemove}>✕</Text>
                   </Pressable>
                 ))}
@@ -799,7 +819,6 @@ const s = StyleSheet.create({
     gap: 3,
   },
   memberTagChipText: {fontSize: 14, fontWeight: '500', color: colors.textPrimary},
-  memberTagChipHash: {color: colors.accent, fontWeight: '700'},
   memberTagChipRemove: {fontSize: 12, color: colors.textMuted},
 
   // ── Saved picker (embed a saved post) ──

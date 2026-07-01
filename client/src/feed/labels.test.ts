@@ -37,6 +37,18 @@ describe('label config', () => {
     expect(parseLabelsEvent('not json')).toBeNull();
   });
 
+  it('parses each label’s post-type scope (a), defaulting to all', () => {
+    const parsed = parseLabels({
+      lbls: [
+        {id: 'tip', nm: 'Tip', c: '#111111', o: 0, a: 'article'},
+        {id: 'hot', nm: 'Hot', c: '#222222', o: 1, a: 'note'},
+        {id: 'any', nm: 'Any', c: '#333333', o: 2},
+        {id: 'bad', nm: 'Bad', c: '#444444', o: 3, a: 'nonsense'},
+      ],
+    });
+    expect(parsed?.map(l => l.appliesTo)).toEqual(['article', 'note', 'all', 'all']);
+  });
+
   it('resolves a known label to an upper-cased chip', () => {
     const meta = labelMetaFor('insight', DEFAULT_LABELS);
     expect(meta.text).toBe('INSIGHT');

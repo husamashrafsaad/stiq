@@ -26,6 +26,8 @@ export const darkColors = {
   accent: '#4f8eec',
   accentPressed: '#3970c2',
   accentSoft: 'rgba(79,142,236,0.18)',
+  // Slightly stronger accent wash for borders on active hairline chips (design --accent-tint).
+  accentTint: 'rgba(79,142,236,0.30)',
   onAccent: '#ffffff',
 
   textPrimary: '#f5f5f7',

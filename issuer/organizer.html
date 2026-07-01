@@ -83,6 +83,7 @@ input.lim:focus{border-color:var(--acc)}
   <button onclick="switchTab('community-cfg')">Community</button>
   <button onclick="switchTab('ranking')">Rising</button>
   <button onclick="switchTab('guide')">Guide</button>
+  <button onclick="switchTab('safebrowsing')">Safe Browsing</button>
 </nav>
 
 <main>
@@ -204,9 +205,9 @@ input.lim:focus{border-color:var(--acc)}
 <!-- TAGS -->
 <section id="tab-tags">
   <h2>Tag Policy</h2>
-  <p class="sub">Control what tags members can use. Community tags appear as tappable chips in the composer. When member tags are disabled, members can only use the chips you provide.</p>
+  <p class="sub">Control what tags members can use. Community tags appear as tappable chips in the composer. When member tags are disabled, members can only use the chips you provide. Each tag's selector scopes it to articles, tweets, or all posts — the composer only offers it on the matching post type.</p>
 
-  <label style="margin-top:0">Community tags <span style="color:var(--mu);font-size:11px">(organizer-vetted — shown as chips in the composer)</span></label>
+  <label style="margin-top:0">Community tags <span style="color:var(--mu);font-size:11px">(organizer-vetted — shown as chips in the composer; pick which post types each applies to)</span></label>
   <div id="tag-chips" style="display:flex;flex-wrap:wrap;gap:6px;min-height:38px;background:var(--surf);border:1px solid var(--bdr);border-radius:8px;padding:8px;margin-bottom:10px"></div>
   <div style="display:flex;gap:8px">
     <input type="text" id="tag-input" placeholder="Add a tag (no #)…" style="flex:1;height:38px;padding:0 11px;font-size:13px" onkeydown="if(event.key==='Enter'){addCommunityTag();event.preventDefault()}">
@@ -312,7 +313,7 @@ input.lim:focus{border-color:var(--acc)}
 <!-- LABELS -->
 <section id="tab-labels">
   <h2>Post Labels</h2>
-  <p class="sub">The post "types" members can apply, shown as colored chips. Rename, recolor, reorder, add, or remove freely — past posts keep their label, so removing one never deletes anything. Publishing signs a kind-30078 stiq:labels event your members receive live.</p>
+  <p class="sub">The post "types" members can apply, shown as colored chips. Rename, recolor, reorder, add, or remove freely — past posts keep their label, so removing one never deletes anything. The <strong>Applies to</strong> selector scopes a label to articles, tweets, or all posts — the composer only offers it on the matching post type. Publishing signs a kind-30078 stiq:labels event your members receive live.</p>
   <div id="label-rows"></div>
   <button class="btn sm" onclick="addLabel()">+ Add label</button>
   <div class="divider"></div>
@@ -340,6 +341,11 @@ input.lim:focus{border-color:var(--acc)}
         <td style="text-align:center"><input type="checkbox" id="pr-article-lbl" style="width:16px;height:16px;accent-color:var(--acc)"></td></tr>
     </tbody>
   </table>
+  <label style="margin-top:14px">
+    <strong style="color:var(--tx);font-size:14px">Author's note — max characters</strong>
+    <span style="display:block;color:var(--mu);font-size:12px;margin-bottom:6px">Length cap on the running author's note an author can pin to their post. Enforced in the app as the author types (the note is a comment the relay does not length-check). <strong>0 = unlimited.</strong></span>
+    <input type="text" id="pr-authornote-max" value="280" style="width:90px;height:34px;padding:0 11px;font-size:13px">
+  </label>
   <div class="row">
     <button class="btn" id="pub-postrules-btn" onclick="publishPostRules()">⇪ Save &amp; publish rules</button>
   </div>
@@ -535,6 +541,23 @@ input.lim:focus{border-color:var(--acc)}
   </div>
   <div id="guide-err" class="err" style="display:none"></div>
   <div id="guide-pub" class="ok" style="display:none"></div>
+</section>
+
+<section id="tab-safebrowsing">
+  <h2>Safe Browsing</h2>
+  <p class="sub">Optional per-link reputation check. When a key is set, the relay checks links your members open against Google Safe Browsing <strong>over Tor</strong> — the URL never leaves the device (only 4-byte hash prefixes reach the relay, which forwards them to Google). This key is a <strong>relay secret</strong>: it is written to the relay config on this box only, never published or shared with members. Leave it off and members still get the local checks (punycode, dangerous schemes, tracker stripping).</p>
+  <div id="sb-status" class="sub" style="margin:0 0 14px">Loading…</div>
+  <label style="margin-top:0">
+    <strong style="color:var(--tx);font-size:14px">Google Safe Browsing API key</strong>
+    <span style="display:block;color:var(--mu);font-size:12px;margin-bottom:6px">Enable the free (non-commercial) “Safe Browsing API” at <span style="color:var(--tx)">console.cloud.google.com/apis/library/safebrowsing.googleapis.com</span>, create an API key under <strong>Credentials</strong>, and paste it here.</span>
+    <input type="password" id="sb-key" placeholder="AIza…" autocomplete="off" style="width:100%;height:36px;padding:0 11px;font-size:13px">
+  </label>
+  <div class="row">
+    <button class="btn" id="sb-save-btn" onclick="saveSafeBrowsing()">Save key</button>
+    <button class="btn" id="sb-clear-btn" onclick="clearSafeBrowsing()" style="background:none;border:1px solid var(--bdr);color:var(--mu)">Turn off</button>
+  </div>
+  <div id="sb-err" class="err" style="display:none"></div>
+  <div id="sb-ok" class="ok" style="display:none"></div>
 </section>
 
 </main>

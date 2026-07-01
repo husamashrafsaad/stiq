@@ -19,6 +19,19 @@ export const POST_RULES_D_TAG = 'stiq:post-rules';
 /** Resulting post type. Title present ⇒ article (kind-30023); otherwise a note (kind-1). */
 export type PostKind = 'note' | 'article';
 
+/** Which post types an organizer-defined label or community tag is offered for. */
+export type PostScope = 'all' | PostKind;
+
+/** Coerce arbitrary JSON into a PostScope (anything unrecognized ⇒ 'all'). */
+export function coercePostScope(v: unknown): PostScope {
+  return v === 'note' || v === 'article' ? v : 'all';
+}
+
+/** True if a label/tag scoped to `scope` should be offered for a post of `kind`. */
+export function scopeAppliesTo(scope: PostScope, kind: PostKind): boolean {
+  return scope === 'all' || scope === kind;
+}
+
 export interface TypeRule {
   /** Minimum length (chars for notes, words for articles). 0 = no minimum. */
   min: number;
@@ -31,11 +44,15 @@ export interface TypeRule {
 export interface PostRules {
   note: TypeRule;
   article: TypeRule;
+  /** Max length (characters) of an author's note (the pinned comment). 0 = unbounded. Enforced
+   * by the composer only — the note is a kind-1111 comment the relay does not length-check. */
+  authorNoteMax: number;
 }
 
 export const DEFAULT_POST_RULES: PostRules = {
   note: {min: 0, max: 280, labelRequired: false},
   article: {min: 0, max: 0, labelRequired: false},
+  authorNoteMax: 280,
 };
 
 /** Compact on-wire shape (kind-30078 content). */
@@ -47,6 +64,7 @@ interface TypeRuleWire {
 interface PostRulesWire {
   note?: TypeRuleWire;
   article?: TypeRuleWire;
+  anmx?: number;
 }
 
 function nonNegInt(v: unknown, fallback: number): number {
@@ -66,6 +84,7 @@ export function encodePostRules(r: PostRules): PostRulesWire {
   return {
     note: {mn: r.note.min, mx: r.note.max, lr: r.note.labelRequired},
     article: {mn: r.article.min, mx: r.article.max, lr: r.article.labelRequired},
+    anmx: r.authorNoteMax,
   };
 }
 
@@ -75,6 +94,7 @@ export function parsePostRules(raw: unknown): PostRules | null {
   return {
     note: parseTypeRule(w.note, DEFAULT_POST_RULES.note),
     article: parseTypeRule(w.article, DEFAULT_POST_RULES.article),
+    authorNoteMax: nonNegInt(w.anmx, DEFAULT_POST_RULES.authorNoteMax),
   };
 }
 

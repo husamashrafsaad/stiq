@@ -187,13 +187,14 @@ function actionShape(action: ModAction, targetType: ModTargetType): {
 /** Derive flair tags wired to the mod action: the NIP-56 report type, plus any #hashtags the
  *  moderator wrote in the reason. Falls back to a bare single-keyword reason. */
 function deriveTags(reportType: string | undefined, reason: string | undefined): string[] {
+  // Tags are stored and shown bare (no leading '#') everywhere in the app by design.
   const tags = new Set<string>();
-  if (reportType?.trim()) tags.add(`#${reportType.trim().toLowerCase()}`);
-  for (const h of reason?.match(/#[\p{L}\p{N}_-]+/gu) ?? []) tags.add(h.toLowerCase());
+  if (reportType?.trim()) tags.add(reportType.trim().toLowerCase());
+  for (const h of reason?.match(/#[\p{L}\p{N}_-]+/gu) ?? []) tags.add(h.slice(1).toLowerCase());
   if (tags.size === 0 && reason) {
     const trimmed = reason.trim();
     // A bare report-type keyword (e.g. "spam", "harassment") becomes one tag; prose stays untagged.
-    if (trimmed && !/\s/.test(trimmed) && trimmed.length <= 24) tags.add(`#${trimmed.toLowerCase()}`);
+    if (trimmed && !/\s/.test(trimmed) && trimmed.length <= 24) tags.add(trimmed.toLowerCase());
   }
   return [...tags].slice(0, 3);
 }

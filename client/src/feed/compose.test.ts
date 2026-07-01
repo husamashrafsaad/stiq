@@ -11,6 +11,14 @@ describe('buildPost', () => {
   it('throws on empty content', () => {
     expect(() => buildPost('  ')).toThrow('empty');
   });
+  it('carries a NIP-32 label tag when a label is given (tweet-like notes can be typed too)', () => {
+    const ev = buildPost('hello', ['news'], [], undefined, 'insight');
+    expect(ev.tags.find(t => t[0] === 'l')).toEqual(['l', 'insight', 'stiq.type']);
+  });
+  it('omits the label tag when no label is given', () => {
+    const ev = buildPost('hello', ['news']);
+    expect(ev.tags.find(t => t[0] === 'l')).toBeUndefined();
+  });
 });
 
 describe('buildArticle', () => {
