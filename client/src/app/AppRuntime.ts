@@ -534,7 +534,13 @@ export class AppRuntime {
     }
   }
 
-  /** Restore persisted sent-message echoes. Any still-'sending' echoes are downgraded to 'failed'. */
+  /**
+   * Restore persisted sent-message echoes. A still-'sending' echo is KEPT queued when its gift
+   * wrap is still in the outbox — it will auto-resend on reconnect (outbox.load() runs first in
+   * init(), so this reconciliation sees the restored queue). An echo with no matching outbox entry
+   * is orphaned (e.g. persisted by an older build that published DMs outside the outbox, or a
+   * cancelled send) and is downgraded to 'failed' so it stops spinning forever.
+   */
   private async loadSentMessages(): Promise<void> {
     if (!this.deps.secureStorage) return;
     try {
@@ -543,7 +549,9 @@ export class AppRuntime {
       const obj = JSON.parse(raw) as Record<string, DirectMessage[]>;
       this.sentByPeer.clear();
       for (const [peer, msgs] of Object.entries(obj)) {
-        for (const m of msgs) if (m.status === 'sending') m.status = 'failed';
+        for (const m of msgs) {
+          if (m.status === 'sending' && !this.outbox.has(m.id)) m.status = 'failed';
+        }
         this.sentByPeer.set(peer, msgs);
       }
     } catch {
@@ -695,6 +703,7 @@ export class AppRuntime {
         if (!ECHOES_BACK.has(event.kind)) {
           await this.confirmDelivery(event.id);
         }
+        await this.syncDmEcho(event, 'sent');
       } else if (result?.offline) {
         // The relay isn't connected yet (Tor still establishing the onion circuit, or the socket
         // dropped). The write wasn't sent OR rejected — it's just waiting for a relay. Keep it
@@ -702,14 +711,17 @@ export class AppRuntime {
         // onRelayConnected() re-deliver it automatically once the relay (re)connects. Marking it
         // failed here is exactly what made a post composed during "Connecting…" look broken.
         await this.outbox.markSending(event.id);
+        await this.syncDmEcho(event, 'sending');
       } else {
         // The relay was reachable and rejected the event (e.g. a policy block), or the publish
         // timed out: a genuine failure surfaced per-item as "failed / Retry / Cancel" on the post
         // itself — there is no global error banner.
         await this.outbox.markFailed(event.id);
+        await this.syncDmEcho(event, 'failed');
       }
     } catch {
       await this.outbox.markFailed(event.id);
+      await this.syncDmEcho(event, 'failed');
     }
     this.emit();
   }
@@ -2157,9 +2169,11 @@ export class AppRuntime {
   }
 
   /**
-   * Seal a DM, mine its proof-of-work, publish it, and echo it into our own conversation with
-   * a live send status. The message shows immediately (status 'sending'), then flips to 'sent'
-   * once the relay accepts it or 'failed' if it doesn't.
+   * Seal a DM, mine its proof-of-work, and echo it into our own conversation with a live send
+   * status. The message shows immediately (status 'sending' / ·). Its gift wrap is then queued in
+   * the shared outbox and delivered in the background: it flips to 'sent' (✓) on relay OK, stays
+   * queued (·) — NOT failed — while the relay is still offline (auto-resending on reconnect), and
+   * only shows 'failed' (✕) on a genuine relay rejection or a sealing error.
    */
   async sendDM(peerPubkey: string, text: string, replyTo?: string): Promise<void> {
     if (!this.identity) {
@@ -2180,19 +2194,54 @@ export class AppRuntime {
     await this.saveSentMessages();
     await this.refreshInbox(); // show it right away
 
+    let wrap: Event;
     try {
       // Embed our identity (display name + gradient, if set) inside the encrypted DM — relay-blind.
       const body = encodeIdentityHeader(text, this.displayNames.getMyName(), this.gradients.myWire());
-      const wrap = await this.identity.sealDM(peerPubkey, body, replyTo); // mines PoW (can take a while)
-      const result = await this.deps.publish?.(wrap);
-      this.deps.store.save(wrap);
-      echo.id = wrap.id;
-      echo.status = result?.accepted ? 'sent' : 'failed';
+      wrap = await this.identity.sealDM(peerPubkey, body, replyTo); // mines PoW (can take a while)
     } catch {
+      // Sealing / PoW mining failed before the message ever reached the relay — a genuine failure
+      // (there is no wrap to queue), surfaced as ✕. NOT the offline-relay case handled below.
       echo.status = 'failed';
+      await this.saveSentMessages();
+      await this.refreshInbox();
+      return;
     }
+    // Adopt the real gift-wrap id so the outbox entry and the echo share a key, then route the wrap
+    // through the SAME outbox as optimistic posts. This keeps the DM QUEUED ('sending' / ·) when the
+    // relay isn't up yet and auto-resends it on reconnect (onRelayConnected → resendUnsent), instead
+    // of the old fire-once publish that flashed 'failed' (✕) the instant Tor wasn't ready — a DM
+    // never retried because, unlike a post, the DM thread has no manual Retry button. deliver()
+    // drives the echo's final status through syncDmEcho().
+    this.deps.store.save(wrap); // optimistic local copy; dedupes if the relay ever echoes it back
+    echo.id = wrap.id;
     await this.saveSentMessages();
-    await this.refreshInbox(); // reflect the final status
+    await this.outbox.add(wrap);
+    await this.deliver(wrap);
+  }
+
+  /**
+   * Mirror a gift wrap's outbox delivery outcome onto its sent-DM echo. DMs route their wraps
+   * through the shared outbox (offline-queue + retry-on-reconnect), but the DM thread renders from
+   * the separate `sentByPeer` echo, so deliver() calls this to keep the two in lock-step. No-op for
+   * non-DM events — posts/votes/comments render straight from the outbox `sendStatus` map.
+   */
+  private async syncDmEcho(event: Event, status: DirectMessage['status']): Promise<void> {
+    if (event.kind !== Kind.GiftWrap) return;
+    const echo = this.findSentEcho(event.id);
+    if (!echo || echo.status === status) return;
+    echo.status = status;
+    await this.saveSentMessages();
+    await this.refreshInbox();
+  }
+
+  /** Locate a sent-DM echo by its (adopted) gift-wrap id across all peer buckets. */
+  private findSentEcho(wrapId: string): DirectMessage | undefined {
+    for (const msgs of this.sentByPeer.values()) {
+      const echo = msgs.find(m => m.id === wrapId);
+      if (echo) return echo;
+    }
+    return undefined;
   }
 
   subscribe(listener: (snapshot: AppSnapshot, urgent: boolean) => void): () => void {
