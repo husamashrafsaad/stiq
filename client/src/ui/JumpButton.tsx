@@ -1,7 +1,7 @@
 /**
- * JumpButton — floating circular button, horizontally CENTERED at the bottom, that jumps a list to
- * its edge. Used as "scroll to top" in the feed and "scroll to latest" in channels/DMs (newest at
- * the bottom), so the chevron direction is configurable.
+ * JumpButton — floating circular button anchored at the BOTTOM-RIGHT, that jumps a list to its
+ * edge. Used as "scroll to top" in the feed and "scroll to latest" in channels/DMs/groups (newest
+ * at the bottom), so the chevron direction is configurable.
  */
 import React from 'react';
 import {Pressable, StyleSheet, Text} from 'react-native';
@@ -27,9 +27,8 @@ export function JumpButton({visible, direction, onPress}: JumpButtonProps): Reac
 const s = StyleSheet.create({
   btn: {
     position: 'absolute',
-    // Centre the FAB horizontally: anchor its left edge at 50% then pull back half its width.
-    left: '50%',
-    marginLeft: -BTN_SIZE / 2,
+    // Anchored bottom-right — floats over the trailing edge of the list, clear of content.
+    right: 16,
     bottom: 30,
     width: BTN_SIZE,
     height: BTN_SIZE,

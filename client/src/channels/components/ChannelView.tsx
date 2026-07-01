@@ -331,7 +331,11 @@ export function ChannelView({
             keyExtractor={m => m.id}
             contentContainerStyle={s.list}
             onScroll={handleScroll}
-            scrollEventThrottle={100}
+            // Re-evaluate on settle too — a throttled onScroll can drop the final resting frame,
+            // leaving the jump button stuck visible after a fling back to the top (newest).
+            onMomentumScrollEnd={handleScroll}
+            onScrollEndDrag={handleScroll}
+            scrollEventThrottle={16}
             maxToRenderPerBatch={6}
             windowSize={11}
             initialNumToRender={10}

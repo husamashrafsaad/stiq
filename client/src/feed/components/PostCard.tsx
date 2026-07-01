@@ -215,7 +215,7 @@ export const PostCard = React.memo(function PostCard({
           {tagsTopics}
         </View>
 
-        {item.title ? <Text style={[s.ptitle, paragraphAlign(item.title), rtlVerticalFix(item.title)]}>{item.title}</Text> : null}
+        {item.title ? <Text style={[s.ptitle, paragraphAlign(item.title), rtlVerticalFix(item.title, 12)]}>{item.title}</Text> : null}
 
         <View style={item.title ? s.snipWrap : s.headWrap}>
           {renderBody(item.title ? 3 : 4, [item.title ? s.psnip : s.phead, paragraphAlign(bodyText)])}

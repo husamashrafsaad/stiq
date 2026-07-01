@@ -28,6 +28,8 @@ import type {GradientSpec} from '../../media/gradient';
 import {gradientFromSeed} from '../../media/gradient';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
+import {JumpButton} from '../../ui/JumpButton';
+import {useReturnToLatest} from '../../ui/useReturnToLatest';
 import {Icon} from '../../ui/icons';
 import {isSourceMuted, toggleMute} from '../../notifications/notifications';
 import {GradientMaker} from '../../ui/GradientMaker';
@@ -551,6 +553,13 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   };
   const [editOpen, setEditOpen] = useState(false);
   const listRef = useRef<FlatList<Event>>(null);
+  // Return-to-latest: a channelFeed puts newest at the TOP (offset 0); a chat puts it at the
+  // BOTTOM (scrollToEnd). The button anchors + points accordingly.
+  const jump = useReturnToLatest(channelFeed ? 'top' : 'bottom');
+  const scrollToLatest = (): void => {
+    if (channelFeed) listRef.current?.scrollToOffset({offset: 0, animated: true});
+    else listRef.current?.scrollToEnd({animated: true});
+  };
   const startEdit = (id: string, content: string): void => { setEditingId(id); setDraft(decodeNameHeader(content).text); };
   const cancelEdit = (): void => { setEditingId(null); setDraft(''); };
 
@@ -767,11 +776,16 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
       </Modal>
 
       {/* Chat */}
+      <View style={s.chatWrap}>
       <FlatList
         ref={listRef}
         style={s.chat}
         data={orderedMessages}
         keyExtractor={m => m.id}
+        onScroll={jump.onScroll}
+        onMomentumScrollEnd={jump.onScroll}
+        onScrollEndDrag={jump.onScroll}
+        scrollEventThrottle={16}
         onContentSizeChange={() => { if (!channelFeed) listRef.current?.scrollToEnd({animated: false}); }}
         ListEmptyComponent={<Text style={s.empty}>No messages yet.</Text>}
         renderItem={({item}) => {
@@ -824,6 +838,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
           );
         }}
       />
+        <JumpButton visible={jump.showJump} direction={channelFeed ? 'up' : 'down'} onPress={scrollToLatest} />
+      </View>
 
       {/* Composer — only members may post (relay enforces this too). In a broadcast channel,
           only admins post top-level; everyone else is a read-only audience. */}
@@ -931,6 +947,8 @@ const s = StyleSheet.create({
   denyText: {color: colors.textSecondary, fontSize: typeScale.micro, fontWeight: weight.bold},
   addMemberBtn: {marginTop: space.sm, paddingVertical: 8, alignItems: 'center', borderTopWidth: 1, borderTopColor: colors.border},
   addMemberText: {color: colors.accent, fontSize: typeScale.label, fontWeight: weight.semibold},
+  // Wraps the message list so the return-to-latest button floats bottom-right, above the composer.
+  chatWrap: {flex: 1},
   chat: {flex: 1, paddingHorizontal: space.md},
   // ── Group info bottom sheet ──
   sheetBackdrop: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.6)'},

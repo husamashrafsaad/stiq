@@ -71,6 +71,12 @@ describe('textDirection', () => {
     it('centres the glyph vertically for RTL text (Android tall-line-box fix)', () => {
       expect(rtlVerticalFix('قال ايليا ابو ماضي')).toEqual({textAlignVertical: 'center'});
     });
+    it('pulls the RTL title up by the surrounding margin to cancel the leading gap', () => {
+      expect(rtlVerticalFix('قال ايليا ابو ماضي', 12)).toEqual({textAlignVertical: 'center', marginTop: -12});
+    });
+    it('ignores pullUp for LTR text (stays a no-op)', () => {
+      expect(rtlVerticalFix('Hello world', 12)).toEqual({});
+    });
     it('is a no-op for LTR/neutral text', () => {
       expect(rtlVerticalFix('Hello world')).toEqual({});
       expect(rtlVerticalFix('123 🔥')).toEqual({});

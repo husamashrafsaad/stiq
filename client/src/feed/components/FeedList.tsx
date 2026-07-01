@@ -87,9 +87,14 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       data={items}
       keyExtractor={item => item.id}
       onScroll={onScroll}
+      // Also evaluate on settle: a throttled onScroll drops the final resting frame when a fling
+      // stops between windows, which would otherwise leave the jump-to-top button stuck visible at
+      // the very top. Momentum/drag end always report the true final offset.
+      onMomentumScrollEnd={onScroll}
+      onScrollEndDrag={onScroll}
       onEndReached={onEndReached}
       onEndReachedThreshold={0.6}
-      scrollEventThrottle={100}
+      scrollEventThrottle={16}
       removeClippedSubviews
       maxToRenderPerBatch={4}
       updateCellsBatchingPeriod={60}

@@ -18,6 +18,8 @@ import type {Conversation} from '../conversations';
 import type {DirectMessage} from '../dm';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
+import {JumpButton} from '../../ui/JumpButton';
+import {useReturnToLatest} from '../../ui/useReturnToLatest';
 import {ChatBubble, QuotedReply, SwipeToReply, shortNpub} from '../../channels/components/primitives';
 import {VoiceComposer} from '../../feed/components/VoiceComposer';
 import {encodeInlineVoice, inlineVoiceSummary} from '../../feed/voice';
@@ -97,6 +99,7 @@ export function ConversationView({
   const [replyingTo, setReplyingTo] = useState<{id: string; name: string; text: string} | null>(null);
   /** DMs are bottom-anchored (newest at the bottom), like a messenger. */
   const scrollRef = useRef<ScrollView>(null);
+  const jump = useReturnToLatest('bottom');
   const [savedOpen, setSavedOpen] = useState(false);
   const [savedVer, setSavedVer] = useState(0);
   useEffect(() => { void ensureSavedEmbedsLoaded().then(() => setSavedVer(v => v + 1)); }, []);
@@ -224,9 +227,15 @@ export function ConversationView({
       )}
 
       {/* Transcript — bottom-anchored (scrolls to the newest message on load + growth). */}
+      <View style={s.transcriptWrap}>
       <ScrollView
         ref={scrollRef}
+        style={s.transcript}
         contentContainerStyle={s.list}
+        onScroll={jump.onScroll}
+        onMomentumScrollEnd={jump.onScroll}
+        onScrollEndDrag={jump.onScroll}
+        scrollEventThrottle={16}
         onContentSizeChange={() => scrollRef.current?.scrollToEnd({animated: false})}>
         {isEmpty ? (
           <Text style={s.emptyState}>
@@ -260,6 +269,8 @@ export function ConversationView({
           })
         )}
       </ScrollView>
+        <JumpButton visible={jump.showJump} direction="down" onPress={() => scrollRef.current?.scrollToEnd({animated: true})} />
+      </View>
 
       {/* Composer (hidden when blocked) */}
       {blocked ? (
@@ -462,6 +473,10 @@ const s = StyleSheet.create({
   searchCancelText: {color: colors.accent, fontSize: typeScale.body, fontWeight: weight.regular},
 
   // Transcript
+  // The transcript area fills the space between header and composer; the return-to-latest button
+  // floats at its bottom-right, clear of the composer below.
+  transcriptWrap: {flex: 1},
+  transcript: {flex: 1},
   list: {paddingVertical: 14, paddingHorizontal: 12, flexGrow: 1},
   emptyState: {
     textAlign: 'center',

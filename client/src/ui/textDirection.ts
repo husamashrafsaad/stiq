@@ -101,11 +101,21 @@ const RTL_VCENTER: TextStyle = {textAlignVertical: 'center'};
 /**
  * Android reserves a tall line box for Arabic/RTL runs (the system Arabic fallback font carries
  * large vertical metrics for vowel marks even when none are present) and TOP-aligns the glyph,
- * dumping all the slack BELOW a single line — e.g. an Arabic post title sits with a big empty gap
- * under it. The line height itself can't be clamped below the script's minimum, but centring the
- * glyph in that box removes the lopsided "all space below" look. No-op for LTR (and ignored on iOS).
- * Spread AFTER the base style on single-line user text that may be Arabic (titles, headings).
+ * dumping all the slack BELOW a single line. Centring the glyph (`textAlignVertical: 'center'`)
+ * balances that box — but it only *relocates* the slack, splitting it above and below the glyph.
+ * So the leading gap under an Arabic title becomes `surroundingMargin + slack/2`, which reads as
+ * "too much space above."
+ *
+ * `pullUp` reclaims that: pass the design's above-margin (the sibling's marginBottom, in dp) and it
+ * applies a matching negative `marginTop`, cancelling the surrounding margin so the Arabic title
+ * hugs the row above it just like a Latin one — leaving only the irreducible font slack. The pull
+ * lands in the neighbour's empty margin (not its content), so there's no overlap. The line height
+ * itself can't be clamped below the script's minimum, so this is the tightest safe correction.
+ *
+ * No-op for LTR (and `marginTop`/`textAlignVertical` are ignored on iOS). Spread AFTER the base
+ * style on single-line user text that may be Arabic (titles, headings).
  */
-export function rtlVerticalFix(text: string): TextStyle {
-  return firstStrongDir(text) === 'rtl' ? RTL_VCENTER : {};
+export function rtlVerticalFix(text: string, pullUp = 0): TextStyle {
+  if (firstStrongDir(text) !== 'rtl') return {};
+  return pullUp > 0 ? {...RTL_VCENTER, marginTop: -pullUp} : RTL_VCENTER;
 }
