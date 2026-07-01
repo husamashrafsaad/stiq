@@ -61,12 +61,17 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     display: flex; flex-direction: column; height: 100%;
     -webkit-text-size-adjust: 100%;
   }
+  /* No.7: the formatting bar is HIDDEN by default and only revealed while text is selected
+     (see selectionchange below). It's a fixed overlay pinned to the TOP edge — deliberately far
+     from the selection (which sits mid-text) so the OS's copy/paste bubble never covers it. */
   #bar {
-    flex: 0 0 auto; display: flex; flex-wrap: wrap; gap: 4px;
+    display: none; flex-wrap: wrap; gap: 4px;
     padding: 6px 8px; background: ${t.surface};
     border-bottom: 1px solid ${t.border};
-    position: sticky; top: 0; z-index: 2;
+    position: fixed; top: 0; left: 0; right: 0; z-index: 5;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.35);
   }
+  #bar.sel { display: flex; }
   #bar button {
     min-width: 32px; height: 30px; padding: 0 8px;
     border: 1px solid ${t.border}; border-radius: 7px;
@@ -621,6 +626,26 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   ed.addEventListener('input', scheduleChange);
   ed.addEventListener('keyup', function () { reportHeight(); });
   window.addEventListener('resize', reportHeight);
+
+  // No.7: the formatting bar is shown ONLY while a non-empty selection is active inside the editor,
+  // and hidden the moment the selection collapses or focus leaves. The bar's mousedown handler above
+  // preventDefaults, so tapping a format button keeps the selection (and the bar) alive.
+  function updateToolbar() {
+    var show = false;
+    var sel = window.getSelection();
+    if (sel && sel.rangeCount && !sel.isCollapsed) {
+      var r = sel.getRangeAt(0);
+      if (ed.contains(r.startContainer) && ed.contains(r.endContainer) &&
+          String(sel).replace(/\\s/g, '').length > 0) {
+        show = true;
+      }
+    }
+    if (show) { bar.classList.add('sel'); } else { bar.classList.remove('sel'); }
+  }
+  // Drive visibility purely off selectionchange: collapsing the selection (tapping elsewhere in the
+  // text) hides the bar. We deliberately do NOT hide on 'blur' — on touch WebViews a format-button
+  // tap can transiently blur the editor, and hiding the bar mid-tap would swallow the button press.
+  document.addEventListener('selectionchange', updateToolbar);
 
   // ── ready ──────────────────────────────────────────────────────────────────
   lastMd = '';

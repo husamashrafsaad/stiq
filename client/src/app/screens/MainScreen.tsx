@@ -457,6 +457,28 @@ export function MainScreen({
   };
   const resume = (d: Draft): void => {
     setDraftsOpen(false);
+    const loc = d.location;
+    // A channel/group/DM draft resumes IN its home surface — navigating there re-loads its
+    // in-progress slot (No.5/No.7). Only feed drafts open the full-page composer.
+    if (loc && loc.kind === 'channel') {
+      setComposerOpen(false);
+      setResumeDraft(undefined);
+      if (loc.channelType === 'dm') {
+        setTab('feed');
+        setOpenPeer(loc.channelId);
+        return;
+      }
+      setTab('channels');
+      setChannelDetailOpen(false);
+      if (loc.channelType === 'public') {
+        setOpenGroupId(null);
+        setOpenChannelId(loc.channelId);
+      } else {
+        setOpenChannelId(null);
+        setOpenGroupId(loc.channelId);
+      }
+      return;
+    }
     setResumeDraft(d);
     setComposerOpen(true);
   };
@@ -610,6 +632,13 @@ export function MainScreen({
     setTab('feed');
     openEmbedTarget(feedId);
   }, [openEmbedTarget]);
+  // No.3: reply count of a promoted post's feed thread — mirrors the feed post's own comment count.
+  // Stable per relay snapshot (keyed on `feed`) so the channel views' memoised counts don't churn.
+  const getFeedReplyCount = useCallback(
+    (feedId: string): number => countComments(onGetThread(feedId)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [feed],
+  );
   useEffect(() => {
     const wasOpen = prevOpenPostRef.current;
     prevOpenPostRef.current = openPost;
@@ -706,6 +735,7 @@ export function MainScreen({
     if (openPeer === null) return null;
     return openConversation ? (
       <ConversationView
+        key={openConversation.peer}
         conversation={openConversation}
         allowVoice={allowVoice}
         selfPubkey={currentUserPubkey ?? ''}
@@ -755,36 +785,6 @@ export function MainScreen({
   // Only built on the feed tab so its tag-chip mapping never runs while another tab is open.
   const feedChrome = !onFeedTab ? null : (
     <View style={styles.chromeWrapper}>
-      {composerOpen ? (
-        /* Inline composer panel (No.3) — expands in place atop the feed; collapses on publish/draft. */
-        <ComposerScreen
-          visible={composerOpen}
-          allowVoice={allowVoice}
-          onClose={() => { setComposerOpen(false); setResumeDraft(undefined); setPromoteTarget(null); }}
-          onSubmit={promoteTarget && onPromoteChannelPost
-            ? (content, tags, title, label, contentWarning) => { onPromoteChannelPost(promoteTarget, content, tags, title, label, contentWarning); setPromoteTarget(null); }
-            : onSubmit}
-          promoteNote={promoteTarget ? 'Promoting your channel post — add a title, tags and a label, then publish it to the feed.' : undefined}
-          draftStore={promoteTarget ? undefined : draftStore}
-          initialDraft={resumeDraft}
-          tagPolicy={tagPolicy}
-          labels={labels}
-          postRules={postRules}
-          myGradient={myProfile?.gradient}
-          savedPosts={bookmarkedPostIds
-            .map(id => feed.items.find(f => f.id === id))
-            .filter((f): f is FeedItem => !!f)
-            .map(f => ({
-              id: f.id,
-              title: f.title || f.content.replace(/\s+/g, ' ').trim().slice(0, 80) || 'post',
-              snippet: (f.summary || f.content).replace(/\s+/g, ' ').trim().slice(0, 100),
-              name: f.authorName,
-              gradient: f.authorGradient,
-            }))}
-          onRemoveSaved={onToggleBookmark}
-        />
-      ) : (
-      <>
       {/* Sort + tag filter row (pinned) */}
       <ScrollView
         horizontal
@@ -835,8 +835,6 @@ export function MainScreen({
           <Text style={{fontSize: 15, color: colors.textMuted}}>✎</Text>
         </View>
       </Pressable>
-      </>
-      )}
     </View>
   );
 
@@ -1106,6 +1104,37 @@ export function MainScreen({
           </Pressable>
         </Pressable>
       </Modal>
+
+      {/* Full-page composer (No.1) — a slide-up editor. Its own Modal gates mounting, so it's cheap
+          to keep at the root. `key` forces a clean remount when a different draft is resumed. */}
+      <ComposerScreen
+        key={resumeDraft?.id ?? 'new'}
+        visible={composerOpen}
+        allowVoice={allowVoice}
+        onClose={() => { setComposerOpen(false); setResumeDraft(undefined); setPromoteTarget(null); }}
+        onSubmit={promoteTarget && onPromoteChannelPost
+          ? (content, tags, title, label, contentWarning) => { onPromoteChannelPost(promoteTarget, content, tags, title, label, contentWarning); setPromoteTarget(null); }
+          : onSubmit}
+        promoteNote={promoteTarget ? 'Promoting your channel post — add a title, tags and a label, then publish it to the feed.' : undefined}
+        draftStore={promoteTarget ? undefined : draftStore}
+        onOpenDrafts={promoteTarget ? undefined : () => { void openDrafts(); }}
+        initialDraft={resumeDraft}
+        tagPolicy={tagPolicy}
+        labels={labels}
+        postRules={postRules}
+        myGradient={myProfile?.gradient}
+        savedPosts={bookmarkedPostIds
+          .map(id => feed.items.find(f => f.id === id))
+          .filter((f): f is FeedItem => !!f)
+          .map(f => ({
+            id: f.id,
+            title: f.title || f.content.replace(/\s+/g, ' ').trim().slice(0, 80) || 'post',
+            snippet: (f.summary || f.content).replace(/\s+/g, ' ').trim().slice(0, 100),
+            name: f.authorName,
+            gradient: f.authorGradient,
+          }))}
+        onRemoveSaved={onToggleBookmark}
+      />
 
       {/* ── Feed tab ── */}
       {tab === 'feed' && (
@@ -1643,9 +1672,11 @@ export function MainScreen({
       )}
       {tab === 'channels' && openGroupId && (
         <GroupView
+          key={openGroupId}
           groupId={openGroupId}
           onEnableReplies={startEnableReplies}
           onOpenPromoted={openPromotedFeed}
+          getFeedReplyCount={getFeedReplyCount}
           allowVoice={allowVoice}
           draftStore={draftStore}
           name={onGetGroupState?.(openGroupId)?.name ?? groups.find(g => g.id === openGroupId)?.name ?? 'group'}
@@ -1736,9 +1767,11 @@ export function MainScreen({
             <Text style={styles.backText}>‹ Channels</Text>
           </Pressable>
           <ChannelView
+            key={openChannel.id}
             channel={openChannel}
             onEnableReplies={startEnableReplies}
             onOpenPromoted={openPromotedFeed}
+            getFeedReplyCount={getFeedReplyCount}
             allowVoice={allowVoice}
             draftStore={draftStore}
             messages={channelMsgs}

@@ -5,7 +5,7 @@
  */
 import React from 'react';
 import {Pressable, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputSelectionChangeEventData} from 'react-native';
-import {colors, ctRadius, ctSpace, ctSend, ctWeight} from '../../tokens';
+import {colors, ctSpace, ctSend, ctWeight} from '../../tokens';
 
 export function ChannelComposer({
   value,
@@ -14,6 +14,7 @@ export function ChannelComposer({
   placeholder,
   onSend,
   onEmbed,
+  onExpand,
   onRecordVoice,
   accessibilityInput,
   accessibilitySend = 'send',
@@ -25,6 +26,8 @@ export function ChannelComposer({
   onSend: () => void;
   /** Show the embed-ribbon button to the left of the input. Omit to hide it. */
   onEmbed?: () => void;
+  /** Show the ⤢ expand button that opens the full WYSIWYG editor (No.8). Omit to hide it. */
+  onExpand?: () => void;
   /** Show a 🎙️ button that records a voice clip and embeds it inline (No.9). Omit to hide it. */
   onRecordVoice?: () => void;
   accessibilityInput?: string;
@@ -35,6 +38,11 @@ export function ChannelComposer({
       {onEmbed && (
         <Pressable style={s.embedBtn} onPress={onEmbed} accessibilityLabel="embed a saved post">
           <Text style={s.embedIcon}>🔖</Text>
+        </Pressable>
+      )}
+      {onExpand && (
+        <Pressable style={s.embedBtn} onPress={onExpand} accessibilityLabel="open the full editor">
+          <Text style={s.expandIcon}>⤢</Text>
         </Pressable>
       )}
       <TextInput
@@ -73,19 +81,22 @@ const s = StyleSheet.create({
     justifyContent: 'center',
   },
   embedIcon: {fontSize: 16},
-  // Mockup composer: a pill input (radius 999) with a 1px hairline border, 15px text.
+  expandIcon: {fontSize: 18, color: colors.textSecondary},
+  // A rounded-rectangle input (NOT a full pill): a 999 radius turns into a giant ellipse once the
+  // text grows onto several lines (No.4 — the "off design" oval blob). A fixed 18px radius keeps a
+  // clean rounded-rect as it grows. For anything longer, the ⤢ expand button opens the full editor.
   input: {
     flex: 1,
     backgroundColor: colors.surface,
     borderWidth: 1,
     borderColor: colors.border,
-    borderRadius: ctRadius.pill,
+    borderRadius: 18,
     paddingHorizontal: 14,
     paddingVertical: 9,
     color: colors.textPrimary,
     fontSize: 15,
-    // No.6: grow with the message to a reasonable height, then scroll internally (was 140 — too cramped).
-    maxHeight: 260,
+    // No.6: grow with the message to a modest height, then scroll internally; expand → full editor.
+    maxHeight: 132,
     textAlignVertical: 'top',
   },
   sendBtn: {

@@ -10,7 +10,6 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
   Alert,
-  Clipboard,
   FlatList,
   Modal,
   NativeScrollEvent,
@@ -19,7 +18,6 @@ import {
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from 'react-native';
 import type {Event} from 'nostr-tools/pure';
@@ -27,10 +25,10 @@ import type {Channel} from '../channels';
 import type {SendStatus} from '../../nostr/outbox';
 import type {CommentNode} from '../../feed/thread';
 import {JumpButton} from '../../ui/JumpButton';
-import {SendProgress} from '../../feed/components/SendProgress';
-import {FormatToolbar} from '../../feed/components/FormatToolbar';
 import {VoiceComposer} from '../../feed/components/VoiceComposer';
 import {encodeInlineVoice} from '../../feed/voice';
+import {ChannelEditorModal, type ChannelEditorEmbed} from './ChannelEditorModal';
+import {promotedFeedId} from '../promote';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {decodeNameHeader} from '../../profile/displayName';
 import type {GradientSpec} from '../../media/gradient';
@@ -110,6 +108,8 @@ export interface ChannelViewProps {
   onEnableReplies?: (message: Event) => void;
   /** Open the feed thread a promoted broadcast points to. */
   onOpenPromoted?: (feedId: string) => void;
+  /** No.3: reply count of a promoted post's feed thread (mirrored on the promoted card). */
+  getFeedReplyCount?: (feedId: string) => number;
   /** Organizer allows voice — shows the 🎙️ in the composer to embed a clip inline (No.9). */
   allowVoice?: boolean;
   /** Persists the in-progress broadcast so an unsent draft is restored on reopen (No.7). */
@@ -150,15 +150,17 @@ export function ChannelView({
   onMuteAuthor,
   onEnableReplies,
   onOpenPromoted,
+  getFeedReplyCount,
   allowVoice,
   draftStore,
 }: ChannelViewProps): React.JSX.Element {
   const [pinnedExpanded, setPinnedExpanded] = useState(false);
   const [draft, setDraft] = useState('');
   const [voiceOpen, setVoiceOpen] = useState(false);
+  /** No.8: the full-screen WYSIWYG editor (opened by the composer's ⤢ expand button). */
+  const [editorOpen, setEditorOpen] = useState(false);
   /** When set, the composer is editing this broadcast (its raw text is loaded into the draft). */
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [selection, setSelection] = useState({start: 0, end: 0});
   const listRef = useRef<FlatList<Event>>(null);
   const [showJump, setShowJump] = useState(false);
 
@@ -180,6 +182,20 @@ export function ChannelView({
   const [savedVersion, setSavedVersion] = useState(0);
   useEffect(() => { void ensureSavedEmbedsLoaded().then(() => setSavedVersion(v => v + 1)); }, []);
   const savedEmbeds: SavedEmbed[] = useMemo(() => listSavedEmbeds().slice(), [savedVersion]);
+  // The same saved posts, shaped for the full editor's embed picker (No.8).
+  const editorEmbeds: ChannelEditorEmbed[] = useMemo(
+    () => savedEmbeds.map(item => {
+      const summary = onGetEvent?.(item.id);
+      return {
+        id: item.id,
+        pubkey: item.pubkey,
+        label: item.kind === 1111 ? 'REFERENCED COMMENT' : 'REFERENCED POST',
+        title: summary?.name?.trim() || 'Saved post',
+        snippet: decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim(),
+      };
+    }),
+    [savedEmbeds, onGetEvent],
+  );
 
   // ⋯ "Save to embed later" — bookmark a broadcast so it can be referenced from a future post.
   const handleSaveEmbed = (id: string, pubkey: string, kind: number): void => {
@@ -214,6 +230,18 @@ export function ChannelView({
     return counts;
   }, [messages, onGetChannelThread]);
 
+  // No.3: for each promoted broadcast, the reply count of its feed thread (mirrors the feed post).
+  const promotedCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    if (getFeedReplyCount) {
+      for (const m of messages) {
+        const fid = promotedFeedId(m);
+        if (fid) counts.set(m.id, getFeedReplyCount(fid));
+      }
+    }
+    return counts;
+  }, [messages, getFeedReplyCount]);
+
   // Per-message emoji tallies in one pass: fetch the store's reactions-by-target bucket once, then
   // tally each message against the channel's configured set. Recomputes per snapshot, not on typing.
   const reactionTallies = useMemo(() => {
@@ -231,17 +259,19 @@ export function ChannelView({
   // inserted into the store) therefore pops in at the very top — visibly, not "into the void".
   const ordered = useMemo(() => messages.slice().reverse(), [messages]);
 
-  const send = (): void => {
-    if (!draft.trim()) return;
+  const sendText = (text: string): void => {
+    if (!text.trim()) return;
     if (editingId) {
-      onEditMessage?.(editingId, draft);
+      onEditMessage?.(editingId, text);
       setEditingId(null);
     } else {
-      onBroadcast(draft);
+      onBroadcast(text);
       slot.clear();
     }
     setDraft('');
+    setEditorOpen(false);
   };
+  const send = (): void => sendText(draft);
 
   // ⋯ → Edit: load a broadcast's visible text into the composer (the relay-blind name header is
   // stripped so the author edits only their words). Send then republishes it in place.
@@ -253,19 +283,6 @@ export function ChannelView({
     setEditingId(null);
     setDraft('');
   };
-
-  // Wrap the current selection (or caret) with a Markdown marker for the format toolbar.
-  const wrapSelection = (left: string, right: string = left): void => {
-    const {start, end} = selection;
-    setDraft(prev => {
-      const sIdx = Math.max(0, Math.min(start, prev.length));
-      const eIdx = Math.max(sIdx, Math.min(end, prev.length));
-      const sel = prev.slice(sIdx, eIdx);
-      return `${prev.slice(0, sIdx)}${left}${sel}${right}${prev.slice(eIdx)}`;
-    });
-  };
-
-  const hasSelection = selection.end > selection.start;
 
   const handleScroll = (e: NativeSyntheticEvent<NativeScrollEvent>): void => {
     if (!initialScrollDone) return;
@@ -351,6 +368,7 @@ export function ChannelView({
                   onTogglePinExpand={() => setPinnedExpanded(e => !e)}
                   onEnableReplies={onEnableReplies && !!currentUserPubkey && item.pubkey === currentUserPubkey ? () => onEnableReplies(item) : undefined}
                   onOpenPromoted={onOpenPromoted}
+                  promotedReplyCount={promotedCounts.get(item.id) ?? 0}
                   onSaveToEmbed={() => handleSaveEmbed(item.id, item.pubkey, item.kind)}
                   onMuteAuthor={onMuteAuthor ? () => onMuteAuthor(item.pubkey) : undefined}
                   onReport={onReportMessage ? () => onReportMessage(item.id, item.pubkey) : undefined}
@@ -372,22 +390,13 @@ export function ChannelView({
               </Pressable>
             </View>
           )}
-          {hasSelection && (
-            <FormatToolbar
-              onBold={() => wrapSelection('**')}
-              onItalic={() => wrapSelection('_')}
-              onUnderline={() => wrapSelection('__')}
-              onHeading={() => wrapSelection('## ', '')}
-              onCode={() => wrapSelection('`')}
-            />
-          )}
           <ChannelComposer
             value={draft}
             onChangeText={v => { setDraft(v); if (!editingId) slot.persist(v); }}
-            onSelectionChange={e => setSelection(e.nativeEvent.selection)}
             placeholder={editingId ? 'Edit your broadcast…' : 'Broadcast a message…'}
             onSend={send}
             onEmbed={() => setSavedSheetOpen(true)}
+            onExpand={() => setEditorOpen(true)}
             onRecordVoice={allowVoice ? () => setVoiceOpen(true) : undefined}
             accessibilitySend="broadcast"
           />
@@ -446,6 +455,22 @@ export function ChannelView({
           </Pressable>
         </View>
       </Modal>
+
+      {/* No.8: the ⤢ expand button opens the full WYSIWYG editor over the same draft. */}
+      {isOwner && (
+        <ChannelEditorModal
+          visible={editorOpen}
+          onClose={() => setEditorOpen(false)}
+          title={editingId ? 'Edit broadcast' : channel.name}
+          editing={!!editingId}
+          value={draft}
+          allowVoice={allowVoice}
+          onChangeDraft={v => { setDraft(v); if (!editingId) slot.persist(v); }}
+          onSubmit={sendText}
+          savedEmbeds={editorEmbeds}
+          onRemoveEmbed={handleRemoveEmbed}
+        />
+      )}
     </View>
   );
 }

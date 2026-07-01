@@ -12,6 +12,7 @@ import {
   Dimensions,
   Modal,
   Pressable,
+  SafeAreaView,
   ScrollView,
   StyleSheet,
   Text,
@@ -62,6 +63,8 @@ export interface ComposerScreenProps {
   promoteNote?: string;
   /** No.9: when set, shows a 🎙️ button that records an inline voice clip embedded into the body. */
   allowVoice?: boolean;
+  /** Open the drafts list from inside the editor so a saved draft can be resumed (No.5). */
+  onOpenDrafts?: () => void;
 }
 
 const AUTOSAVE_DEBOUNCE_MS = 800;
@@ -80,6 +83,7 @@ export function ComposerScreen({
   onRemoveSaved,
   promoteNote,
   allowVoice,
+  onOpenDrafts,
 }: ComposerScreenProps): React.JSX.Element {
   const [savedPickerOpen, setSavedPickerOpen] = useState(false);
   const [title, setTitle] = useState(initialDraft?.title ?? '');
@@ -263,12 +267,11 @@ export function ComposerScreen({
 
   const canPublish = Boolean(content.trim() || title.trim()) && violations.length === 0;
 
-  if (!visible) return <></>;
-  // The composer is an inline panel pinned atop the feed (No.3) — NOT a full page. It grows with
-  // content up to a bounded height, then its body scrolls internally so the feed stays usable below.
-  const maxPanelHeight = Math.round(Dimensions.get('window').height * 0.66);
+  // No.1: the composer is a FULL-PAGE editor again (a slide-up modal), not an inline panel atop the
+  // feed. The Modal gates mounting (its WebView editor is created only while open).
   return (
-    <View style={[s.inlineRoot, {maxHeight: maxPanelHeight}]}>
+   <Modal visible={visible} animationType="slide" onRequestClose={handleCancel}>
+    <SafeAreaView style={s.page}>
       {/* Header */}
       <View style={s.header}>
         <Pressable onPress={handleCancel} hitSlop={8}>
@@ -291,12 +294,18 @@ export function ComposerScreen({
         </View>
       </View>
 
-      {/* Posting context — who & where */}
+      {/* Posting context — who & where + a Drafts entry (No.5) */}
       <View style={s.context}>
         <GradientAvatar gradient={myGradient} seed="me" size={26} />
         <Text style={s.contextText}>
           Posting to <Text style={s.contextStrong}>the community</Text> · anonymously
         </Text>
+        <View style={{flex: 1}} />
+        {onOpenDrafts && draftStore && (
+          <Pressable onPress={onOpenDrafts} hitSlop={8} accessibilityLabel="view drafts">
+            <Text style={s.draftsLink}>🗂 Drafts</Text>
+          </Pressable>
+        )}
       </View>
 
       {promoteNote && (
@@ -305,7 +314,7 @@ export function ComposerScreen({
         </View>
       )}
 
-      <ScrollView style={[s.body, {maxHeight: maxPanelHeight - 96}]} keyboardShouldPersistTaps="handled">
+      <ScrollView style={s.body} contentContainerStyle={s.bodyContent} keyboardShouldPersistTaps="handled">
         <View style={s.editorCard}>
           {/* Title (No.3): hidden in tweet mode; an "Add a title" affordance promotes the box into
               the article editor in place. A titleless post follows the tweet-like rules. */}
@@ -596,17 +605,18 @@ export function ComposerScreen({
             </Pressable>
           </Pressable>
         </Modal>
-    </View>
+    </SafeAreaView>
+   </Modal>
   );
 }
 
 const s = StyleSheet.create({
-  // Inline panel pinned atop the feed (No.3): a bounded, scrolling card — not a full-screen modal.
-  inlineRoot: {
+  // Full-page editor (No.1): a slide-up modal surface that fills the screen.
+  page: {
+    flex: 1,
     backgroundColor: colors.bg,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
   },
+  draftsLink: {fontSize: 13, fontWeight: '600', color: colors.accent},
   titleRow: {flexDirection: 'row', alignItems: 'center', gap: 8},
   titleRemove: {fontSize: 16, color: colors.textMuted, paddingHorizontal: 4},
   addTitleBtn: {alignSelf: 'flex-start', paddingTop: 12, paddingBottom: 6},
@@ -660,7 +670,8 @@ const s = StyleSheet.create({
   context: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 20, paddingTop: 12},
   contextText: {fontSize: 14, fontWeight: '400', color: colors.textMuted, flexShrink: 1},
   contextStrong: {color: colors.textSecondary, fontWeight: '600'},
-  body: {flexGrow: 0},
+  body: {flex: 1},
+  bodyContent: {paddingBottom: space.xxl},
   editorCard: {
     paddingHorizontal: 20,
     paddingTop: space.xs,

@@ -8,7 +8,7 @@
  * the same shell with its own content and behaviour.
  */
 import React from 'react';
-import {Pressable, StyleSheet, View} from 'react-native';
+import {Pressable, StyleSheet} from 'react-native';
 import type {GradientSpec} from '../../../media/gradient';
 import {colors, ctRadius, ctSpace, ctAvatar} from '../../tokens';
 import {AuthorHeader} from './AuthorHeader';
@@ -23,6 +23,9 @@ export function MessageCard({
   authorTrailing,
   /** Tapping the card (e.g. open the single-post view). Omit to disable. */
   onPress,
+  /** Override the card's border colour — the "line that holds the card together" (No.2). A promoted
+   *  post passes the accent colour so a glance tells it apart, with no extra banner button. */
+  frameColor,
   children,
 }: {
   authored: boolean;
@@ -31,10 +34,14 @@ export function MessageCard({
   authorGradient?: GradientSpec;
   authorTrailing?: React.ReactNode;
   onPress?: () => void;
+  frameColor?: string;
   children: React.ReactNode;
 }): React.JSX.Element {
   return (
-    <Pressable style={s.card} onPress={onPress} disabled={!onPress}>
+    <Pressable
+      style={[s.card, frameColor ? {borderColor: frameColor, borderWidth: 1.5} : null]}
+      onPress={onPress}
+      disabled={!onPress}>
       {authored && authorNpub ? (
         <AuthorHeader
           npub={authorNpub}

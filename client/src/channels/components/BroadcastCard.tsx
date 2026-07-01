@@ -18,7 +18,7 @@ import type {EmojiTally} from '../reactions';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {SendProgress} from '../../feed/components/SendProgress';
 import {decodeNameHeader} from '../../profile/displayName';
-import {colors, space, radius, weight} from '../../ui/theme';
+import {colors, space, weight} from '../../ui/theme';
 import {colors as ct, ctType, ctTracking, ctRadius, ctSpace, ctWeight} from '../tokens';
 import {
   MessageBody,
@@ -79,6 +79,8 @@ export interface BroadcastCardProps {
   onEnableReplies?: () => void;
   /** Open the feed thread this post was promoted to — set when the post carries a `promoted` tag. */
   onOpenPromoted?: (feedId: string) => void;
+  /** No.3: reply count of the feed thread a promoted post points to — mirrored under the card. */
+  promotedReplyCount?: number;
   onSaveToEmbed?: () => void;
   onMuteAuthor?: () => void;
   onReport?: () => void;
@@ -109,6 +111,7 @@ export const BroadcastCard = React.memo(function BroadcastCard({
   onTogglePinExpand,
   onEnableReplies,
   onOpenPromoted,
+  promotedReplyCount = 0,
   onSaveToEmbed,
   onMuteAuthor,
   onReport,
@@ -148,6 +151,7 @@ export const BroadcastCard = React.memo(function BroadcastCard({
       authorName={authorName?.trim()}
       authorGradient={authorGradient}
       authorTrailing={authorTrailing}
+      frameColor={promoted ? colors.accent : undefined}
       onPress={openTarget}>
       {isPinned && (
         <Pressable style={s.pinnedToggleRow} onPress={onTogglePinExpand} hitSlop={6}>
@@ -157,14 +161,18 @@ export const BroadcastCard = React.memo(function BroadcastCard({
       )}
       <MessageBody content={event.content} onLookupEvent={onLookupEvent} onOpenRef={onOpenRef} />
       {promoted && (
-        <Pressable style={s.promotedBanner} onPress={() => onOpenPromoted?.(promoted)}>
-          <Text style={s.promotedBadge}>💬 SHARED TO THE FEED</Text>
-          <Text style={s.promotedHint}>Tap to open the discussion →</Text>
-        </Pressable>
+        /* No.2: no banner button — the accent frame IS the signal. A tiny eyebrow label (not a
+           tappable box) names it; the whole card taps through to the feed thread (openTarget). */
+        <Text style={s.promotedEyebrow}>💬 SHARED TO THE FEED</Text>
       )}
       <MessageFooter
         time={relativeTime(event.created_at) + (edited ? ' · edited' : '')}
         leading={<ReactionChips inline reactions={reactions} onReact={onReact} />}
+        /* No.3: promoted posts carry a replies counter mirroring the feed post's — tap opens the thread. */
+        comment={promoted ? {
+          label: `💬 ${promotedReplyCount} ${promotedReplyCount === 1 ? 'reply' : 'replies'}`,
+          onPress: () => onOpenPromoted?.(promoted),
+        } : undefined}
         trailing={<SendProgress status={status} onRetry={onRetry} onCancel={onCancel} size={14} />}
         onMenu={() => setMenuOpen(true)}
       />
@@ -243,6 +251,7 @@ export const BroadcastCard = React.memo(function BroadcastCard({
     prev.event.id === next.event.id &&
     prev.event.content === next.event.content &&
     promotedFeedId(prev.event) === promotedFeedId(next.event) &&
+    prev.promotedReplyCount === next.promotedReplyCount &&
     prev.edited === next.edited &&
     prev.isMine === next.isMine &&
     prev.status === next.status &&
@@ -307,19 +316,12 @@ const s = StyleSheet.create({
   menuIcon: {fontSize: 16, width: 22, textAlign: 'center'},
   menuLabel: {fontSize: 16, color: colors.textPrimary},
   menuDanger: {color: colors.danger},
-  // ── promoted-to-feed frame (No.5) ──
-  promotedBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+  // ── promoted-to-feed marker (No.2): a plain accent eyebrow — the card's accent frame is the signal ──
+  promotedEyebrow: {
     marginTop: space.sm,
-    paddingVertical: 9,
-    paddingHorizontal: 12,
-    backgroundColor: colors.accentSoft,
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    borderColor: colors.accent,
+    fontSize: 11,
+    fontWeight: weight.bold,
+    letterSpacing: 0.6,
+    color: colors.accent,
   },
-  promotedBadge: {fontSize: 11, fontWeight: weight.bold, letterSpacing: 0.6, color: colors.accent},
-  promotedHint: {fontSize: 12, color: colors.textSecondary},
 });

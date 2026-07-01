@@ -32,6 +32,8 @@ import {isSourceMuted, toggleMute} from '../../notifications/notifications';
 import {GradientMaker} from '../../ui/GradientMaker';
 import {SpaceHeader, StatusPill, ChatBubble, ChannelComposer, QuotedReply, SwipeToReply, npubFor} from './primitives';
 import {BroadcastCard} from './BroadcastCard';
+import {ChannelEditorModal} from './ChannelEditorModal';
+import {promotedFeedId} from '../promote';
 import {groupReplyParentId} from '../groups';
 import {tallyEmojiReactions, type EmojiTally} from '../reactions';
 import {decodeNameHeader} from '../../profile/displayName';
@@ -107,6 +109,8 @@ export interface GroupViewProps {
   onEnableReplies?: (message: Event) => void;
   /** Open the feed thread a promoted post points to. */
   onOpenPromoted?: (feedId: string) => void;
+  /** No.3: reply count of a promoted post's feed thread (mirrored on the promoted card). */
+  getFeedReplyCount?: (feedId: string) => number;
   /** Organizer allows voice — shows the 🎙️ in the composer to embed a clip inline (No.9). */
   allowVoice?: boolean;
   /** Resolve a referenced nostr: event for inline REFERENCED cards. */
@@ -120,14 +124,6 @@ export interface GroupViewProps {
 
 function short(pubkey: string): string {
   return `${pubkey.slice(0, 8)}…${pubkey.slice(-4)}`;
-}
-
-function timeLabel(unixSec: number): string {
-  const d = new Date(unixSec * 1000);
-  const now = Date.now();
-  const sameDay = new Date(now).toDateString() === d.toDateString();
-  const hhmm = d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
-  return sameDay ? hhmm : `${d.toLocaleDateString([], {month: 'short', day: 'numeric'})} ${hhmm}`;
 }
 
 // ── Add-member modal ────────────────────────────────────────────────────────────────────────
@@ -309,6 +305,7 @@ function MessageItem({
   onReply,
   onEnableReplies,
   onOpenPromoted,
+  promotedReplyCount,
 }: {
   item: Event;
   adminSet: Set<string>;
@@ -340,6 +337,8 @@ function MessageItem({
   onEnableReplies?: (message: Event) => void;
   /** Open the feed thread a promoted post points to. */
   onOpenPromoted?: (feedId: string) => void;
+  /** No.3: reply count of this post's feed thread when promoted. */
+  promotedReplyCount?: number;
 }): React.JSX.Element {
   const [menuOpen, setMenuOpen] = useState(false);
   const author = (pk: string): string =>
@@ -376,6 +375,7 @@ function MessageItem({
           onEdit={canEdit && onStartEdit ? () => onStartEdit(item.id, decodeNameHeader(item.content).text) : undefined}
           onEnableReplies={onEnableReplies && isMine ? () => onEnableReplies(item) : undefined}
           onOpenPromoted={onOpenPromoted}
+          promotedReplyCount={promotedReplyCount}
         />
       </View>
     );
@@ -428,7 +428,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     onPostChat, getMessageInteractions, onSetMessageInteractions, onBack,
     onOpenMember, onGetDisplayName,
     onGetChannelThread, onPostChannelComment, onGetReactionsByTarget, onReactWithEmoji,
-    getAuthorGradient, onEditGroupMessage, onLookupEvent, onOpenRef, onEnableReplies, onOpenPromoted, allowVoice,
+    getAuthorGradient, onEditGroupMessage, onLookupEvent, onOpenRef, onEnableReplies, onOpenPromoted,
+    getFeedReplyCount, allowVoice,
     draftStore,
   } = props;
   // Private/broadcast channels read like a feed (NEWEST FIRST, top-anchored); a plain group chat
@@ -457,6 +458,17 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     }
     return map;
   }, [channelFeed, messages, onGetReactionsByTarget, reactionEmojis, currentUserPubkey]);
+  // No.3: reply count of each promoted post's feed thread (mirrors the feed post's own count).
+  const promotedCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    if (channelFeed && getFeedReplyCount) {
+      for (const m of messages) {
+        const fid = promotedFeedId(m);
+        if (fid) counts.set(m.id, getFeedReplyCount(fid));
+      }
+    }
+    return counts;
+  }, [channelFeed, messages, getFeedReplyCount]);
   const EMPTY_TALLIES: EmojiTally[] = [];
   const memberName = (pk: string): string =>
     pk === currentUserPubkey ? 'You' : (onGetDisplayName?.(pk)?.trim() || short(pk));
@@ -466,6 +478,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   };
   const [draft, setDraft] = useState('');
   const [voiceOpen, setVoiceOpen] = useState(false);
+  /** No.8: the full-screen WYSIWYG editor (opened by the composer's ⤢ expand button). */
+  const [editorOpen, setEditorOpen] = useState(false);
   /** When set, the composer is editing this channel post (its raw text loaded into the draft). */
   const [editingId, setEditingId] = useState<string | null>(null);
   /** When set, the composer is replying to this message (swipe-to-reply, group chats only). */
@@ -532,8 +546,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   useEffect(() => { void isSourceMuted(muteId).then(setMuted); }, [muteId]);
   const handleMuteToggle = (): void => { void toggleMute(muteId).then(setMuted); };
 
-  const send = (): void => {
-    const text = draft.trim();
+  const sendText = (raw: string): void => {
+    const text = raw.trim();
     if (!text) return;
     if (editingId) {
       onEditGroupMessage?.(editingId, text);
@@ -544,7 +558,9 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
       slot.clear();
     }
     setDraft('');
+    setEditorOpen(false);
   };
+  const send = (): void => sendText(draft);
 
   return (
     <View style={s.root}>
@@ -766,6 +782,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
               onReply={!channelFeed && isMember ? () => beginReply(item) : undefined}
               onEnableReplies={onEnableReplies}
               onOpenPromoted={onOpenPromoted}
+              promotedReplyCount={promotedCounts.get(item.id)}
             />
           );
         }}
@@ -799,6 +816,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
             onChangeText={v => { setDraft(v); if (!editingId) slot.persist(v); }}
             placeholder={editingId ? 'Edit your message…' : 'Message'}
             onSend={send}
+            onExpand={() => setEditorOpen(true)}
             onRecordVoice={allowVoice ? () => setVoiceOpen(true) : undefined}
             accessibilityInput="group-composer"
             accessibilitySend="group-send"
@@ -832,6 +850,18 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
           onDelete={onDelete}
         />
       )}
+
+      {/* No.8: the ⤢ expand button opens the full WYSIWYG editor over the same draft. */}
+      <ChannelEditorModal
+        visible={editorOpen}
+        onClose={() => setEditorOpen(false)}
+        title={editingId ? 'Edit message' : name}
+        editing={!!editingId}
+        value={draft}
+        allowVoice={allowVoice}
+        onChangeDraft={v => { setDraft(v); if (!editingId) slot.persist(v); }}
+        onSubmit={sendText}
+      />
     </View>
   );
 }
