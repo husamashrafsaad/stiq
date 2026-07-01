@@ -7,7 +7,7 @@
  * images render as blocks beneath the text.
  */
 import React, {useState} from 'react';
-import {Modal, Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
+import {Modal, Platform, Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
 import {nip19} from 'nostr-tools';
 import {colors, type as typeScale} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
@@ -258,6 +258,20 @@ export function RichText({
   const [web, setWeb] = useState<string | null>(null);
   const onLinkPress = (url: string, title: string): void => setDlg({url, title});
 
+  // Open a vetted link. Close the dialog first, then mount SafeWebView on a LATER tick: Android
+  // cannot present a second Modal in the same frame another Modal is dismissing — the new one
+  // silently fails to appear (notably on Samsung One UI, from window-focus churn), which read as
+  // "tapped Open, nothing happened". Letting the dialog's window tear down first fixes it. iOS
+  // hands off between modals cleanly, so it opens immediately there.
+  const openExternal = (target: string): void => {
+    setDlg(null);
+    if (Platform.OS === 'android') {
+      setTimeout(() => setWeb(target), 350);
+    } else {
+      setWeb(target);
+    }
+  };
+
   const rawBody = decodeNameHeader(content).text;
   // Inline voice clips (No.9): pull embedded voice tokens out as player blocks, like images/embeds.
   const voices = hasInlineVoice(rawBody) ? extractInlineVoices(rawBody) : [];
@@ -362,7 +376,7 @@ export function RichText({
               <Pressable
                 style={s.dlgBtn}
                 disabled={info?.kind === 'invalid'}
-                onPress={() => { setWeb(cleaned); setDlg(null); }}>
+                onPress={() => openExternal(cleaned)}>
                 <Text style={s.dlgOpenText}>Open link ↗</Text>
               </Pressable>
             </View>

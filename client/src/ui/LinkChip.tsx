@@ -6,7 +6,7 @@
  * Rendered as its own element (not inline text) so it reads as a clear, tappable object.
  */
 import React, {useState} from 'react';
-import {Modal, Pressable, StyleSheet, Text, View} from 'react-native';
+import {Modal, Platform, Pressable, StyleSheet, Text, View} from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {colors, radius, space, type as typeScale} from './theme';
 import {fonts} from './typography';
@@ -24,6 +24,19 @@ export function LinkChip({url, label}: LinkChipProps): React.JSX.Element {
   const [dialog, setDialog] = useState(false);
   const [web, setWeb] = useState(false);
   const [copied, setCopied] = useState(false);
+
+  // Close the dialog, then open SafeWebView on a LATER tick. Android can't present a second Modal
+  // in the same frame the first is dismissing — the SafeWebView window silently fails to appear
+  // (notably on Samsung One UI), which reads as "tapped Open, nothing happened". Deferring lets
+  // the dialog window tear down first. iOS hands off cleanly, so open immediately there.
+  const openWeb = (): void => {
+    setDialog(false);
+    if (Platform.OS === 'android') {
+      setTimeout(() => setWeb(true), 350);
+    } else {
+      setWeb(true);
+    }
+  };
 
   // Open the cleaned URL (tracking params stripped — a per-recipient token would otherwise
   // tell the poster exactly who clicked). Classify so the dialog can warn about the path.
@@ -83,7 +96,7 @@ export function LinkChip({url, label}: LinkChipProps): React.JSX.Element {
               <Pressable
                 style={[s.actionBtn, s.actionPrimary, info.kind === 'invalid' && s.actionDisabled]}
                 disabled={info.kind === 'invalid'}
-                onPress={() => { setWeb(true); setDialog(false); }}>
+                onPress={openWeb}>
                 <Text style={s.actionPrimaryText}>Open ↗</Text>
               </Pressable>
             </View>
