@@ -8,10 +8,11 @@
 import React from 'react';
 import {Pressable, StyleSheet, Text, View} from 'react-native';
 import {nip19} from 'nostr-tools';
-import {colors, radius} from '../../ui/theme';
+import {colors} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import type {GradientSpec} from '../../media/gradient';
 import {Kind} from '../../nostr/events';
+import {paragraphAlign} from '../../ui/textDirection';
 import type {NostrEventSummary} from '../../ui/NostrLinkPreview';
 
 /** The display fields a reference embed renders. */
@@ -104,15 +105,12 @@ export function RefEmbed({view, onPress}: RefEmbedProps): React.JSX.Element {
       onPress={onPress}
       accessibilityRole="button"
       android_ripple={{color: '#ffffff08'}}>
-      {/* Accent left rail as an absolute bar — Android renders per-side border color unreliably
-          when borderRadius is set, so this guarantees a crisp stiq-blue wall. */}
-      <View style={s.rail} pointerEvents="none" />
       <View style={s.top}>
         <Text style={s.kind} numberOfLines={1}>{view.kind.toUpperCase()}</Text>
         {view.where ? <Text style={s.where} numberOfLines={1}>{`in ${view.where}`}</Text> : null}
       </View>
-      <Text style={s.title}>{view.title}</Text>
-      {view.snip ? <Text style={s.snip} numberOfLines={2}>{view.snip}</Text> : null}
+      <Text style={[s.title, paragraphAlign(view.title)]}>{view.title}</Text>
+      {view.snip ? <Text style={[s.snip, paragraphAlign(view.snip)]} numberOfLines={2}>{view.snip}</Text> : null}
       {view.name ? (
         <View style={s.by}>
           <GradientAvatar gradient={view.gradient} seed={view.seed ?? view.name} size={16} />
@@ -125,19 +123,20 @@ export function RefEmbed({view, onPress}: RefEmbedProps): React.JSX.Element {
 
 const s = StyleSheet.create({
   embed: {
-    position: 'relative',
     backgroundColor: colors.surfaceAlt,
     borderWidth: 1,
     borderColor: colors.border,
-    borderRadius: radius.md,
-    overflow: 'hidden',
+    borderRadius: 8,
+    // Curved stiq-blue left accent: a 3px left border follows the rounded corners (same technique
+    // as the content-warning box) — no absolute rail child, so the corners stay crisp on Android.
+    borderLeftWidth: 3,
+    borderLeftColor: colors.accent,
     paddingVertical: 11,
     paddingRight: 13,
-    paddingLeft: 17, // 13 + room for the 4px accent rail
+    paddingLeft: 13,
     marginTop: 12,
   },
   embedPressed: {backgroundColor: colors.surfaceHover},
-  rail: {position: 'absolute', left: 0, top: 0, bottom: 0, width: 4, backgroundColor: colors.accent},
   top: {flexDirection: 'row', alignItems: 'center', gap: 7, marginBottom: 6},
   kind: {fontSize: 10, fontWeight: '700', letterSpacing: 0.7, color: colors.accent, flexShrink: 0},
   where: {fontSize: 11, color: colors.textMuted, flexShrink: 1, fontWeight: '400'},

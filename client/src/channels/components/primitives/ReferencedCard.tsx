@@ -8,6 +8,7 @@ import {Pressable, StyleSheet, Text, View} from 'react-native';
 import {nip19} from 'nostr-tools';
 import type {NostrEventSummary} from '../../../ui/NostrLinkPreview';
 import {GradientAvatar} from '../../../ui/GradientAvatar';
+import {paragraphAlign} from '../../../ui/textDirection';
 import {embedFromSummary} from '../../../feed/components/RefEmbed';
 import {colors, ctType, ctTracking, ctWeight, ctRadius, ctAvatar, ctSpace} from '../../tokens';
 import {npubFor, shortNpub} from './format';
@@ -68,8 +69,9 @@ export function ReferencedCard({
       onPress={tappable ? () => onOpenRef!(openId!) : undefined}
       accessibilityLabel={tappable ? 'open referenced event' : undefined}>
       <Text style={s.label}>{label}</Text>
-      <Text style={s.title} numberOfLines={2}>{title}</Text>
-      {snippet ? <Text style={s.snippet} numberOfLines={2}>{snippet}</Text> : null}
+      {/* TITLE + SNIPPET are user content → align each to its own first-strong direction. */}
+      <Text style={[s.title, paragraphAlign(title)]} numberOfLines={2}>{title}</Text>
+      {snippet ? <Text style={[s.snippet, paragraphAlign(snippet)]} numberOfLines={2}>{snippet}</Text> : null}
       {authorPubkey ? (
         <View style={s.authorRow}>
           <GradientAvatar seed={npub} size={ctAvatar.refAuthor} />

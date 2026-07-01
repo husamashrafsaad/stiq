@@ -70,19 +70,61 @@ describe('optimistic writes', () => {
       store: new InMemoryEventStore(),
       hash: identityHash,
       autoLockMs: 60_000,
-      publish: async () => ({accepted: false, message: 'offline'}),
+      // Relay reachable, but it says no (a policy block): a genuine, retryable failure.
+      publish: async () => ({accepted: false, message: 'blocked: rejected'}),
     });
     await runtime.init();
     await runtime.completeEnrollment(await makeSession(), '1234', '9999');
     await runtime.submitPin('1234');
 
-    await runtime.post('offline post', []);
+    await runtime.post('rejected post', []);
     await flush();
 
     const snap = runtime.getSnapshot();
-    const item = snap.feed.items.find(i => i.content === 'offline post');
+    const item = snap.feed.items.find(i => i.content === 'rejected post');
     expect(item).toBeDefined(); // still shown
     expect(snap.sendStatus.get(item!.id)).toBe('failed'); // retryable
+
+    runtime.dispose();
+  });
+
+  it('keeps a post composed while the relay is offline QUEUED (not failed), then delivers on reconnect', async () => {
+    // A post made before the onion circuit is up must NOT flash "failed": it isn't sent or
+    // rejected, just waiting for a relay. It stays "sending" and auto-delivers on reconnect.
+    let online = false;
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store: new InMemoryEventStore(),
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () =>
+        online
+          ? {accepted: true, message: 'ok'}
+          : {accepted: false, message: 'relay not connected', offline: true},
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+
+    // Relay still offline: compose a post.
+    await runtime.post('queued while connecting', []);
+    await flush();
+
+    let snap = runtime.getSnapshot();
+    const item = snap.feed.items.find(i => i.content === 'queued while connecting');
+    expect(item).toBeDefined(); // shown immediately (optimistic)
+    expect(snap.sendStatus.get(item!.id)).toBe('sending'); // QUEUED, not 'failed'
+
+    // Relay comes up → onRelayConnected re-delivers the queued post → accepted.
+    online = true;
+    await runtime.onRelayConnected();
+    await flush();
+    snap = runtime.getSnapshot();
+    expect(snap.sendStatus.get(item!.id)).toBe('accepted');
+
+    // The relay echoes it back → confirmed.
+    runtime.markEchoed(item!.id);
+    expect(runtime.getSnapshot().sendStatus.get(item!.id)).toBe('confirmed');
 
     runtime.dispose();
   });

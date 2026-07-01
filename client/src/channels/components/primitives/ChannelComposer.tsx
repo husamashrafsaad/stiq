@@ -5,6 +5,7 @@
  */
 import React from 'react';
 import {Pressable, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputSelectionChangeEventData} from 'react-native';
+import {dirAlign, firstStrongDir, splitParagraphs} from '../../../ui/textDirection';
 import {colors, ctSpace, ctSend, ctWeight} from '../../tokens';
 
 export function ChannelComposer({
@@ -33,6 +34,9 @@ export function ChannelComposer({
   accessibilityInput?: string;
   accessibilitySend?: string;
 }): React.JSX.Element {
+  // Auto-flip the input to its FIRST paragraph's direction (per-paragraph, first strong char). RN
+  // can't align individual paragraphs differently within one TextInput, so it follows paragraph 1.
+  const inputDir = dirAlign(firstStrongDir(splitParagraphs(value)[0] ?? value));
   return (
     <View style={s.row}>
       {onEmbed && (
@@ -46,7 +50,7 @@ export function ChannelComposer({
         </Pressable>
       )}
       <TextInput
-        style={s.input}
+        style={[s.input, inputDir]}
         value={value}
         onChangeText={onChangeText}
         onSelectionChange={onSelectionChange}

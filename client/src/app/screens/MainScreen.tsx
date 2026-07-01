@@ -29,6 +29,7 @@ import {safeNpubEncode} from '../../util/npub';
 import {relTimeShort} from '../../ui/relTime';
 import {colors, space, radius, type as typeScale, fontSerif, weight} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
+import {paragraphAlign, rtlVerticalFix} from '../../ui/textDirection';
 import {Icon} from '../../ui/icons';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import Clipboard from '@react-native-clipboard/clipboard';
@@ -271,6 +272,8 @@ export interface MainScreenProps {
   lockedPostIds?: readonly string[];
   /** Post ids a moderator has pinned to the top of the feed. */
   pinnedPostIds?: readonly string[];
+  /** Pull-to-refresh: re-run the NIP-77 feed reconciliation against the relay. Resolves when done. */
+  onRefreshFeed?: () => Promise<void>;
 }
 
 export function MainScreen({
@@ -385,24 +388,40 @@ export function MainScreen({
   onModeratorPin,
   lockedPostIds = [],
   pinnedPostIds = [],
+  onRefreshFeed,
 }: MainScreenProps): React.JSX.Element {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [keyBackupOpen, setKeyBackupOpen] = useState(false);
   const [tab, setTab] = useState<Tab>('feed');
   const feedListRef = useRef<FlatList<FeedItem>>(null);
   const feedScroll = useScrollChrome();
-  const [sort, setSort] = useState<SortMode>('hot');
-  // Persist the chosen sort across restarts (the chips never reorder — only the ✓ moves).
+  const [sort, setSort] = useState<SortMode>('new');
+  // Persist the chosen sort across restarts (the active mode is always the LEFT chip).
   useEffect(() => {
     void AsyncStorage.getItem(SORT_STORAGE_KEY).then(v => {
-      if (v === 'hot' || v === 'new' || v === 'top') setSort(v);
+      if (v === 'hot' || v === 'new') setSort(v);
     });
   }, []);
   const changeSort = useCallback((m: SortMode) => {
     setSort(m);
     void AsyncStorage.setItem(SORT_STORAGE_KEY, m);
   }, []);
+  // 'Top' is a SEARCH-ONLY sort: it lives in its own (non-persisted) state so it can never leak into
+  // the feed sort, which is constrained to New/Rising and remembered across restarts.
+  const [searchSort, setSearchSort] = useState<SortMode>('top');
   const [feedLimit, setFeedLimit] = useState(25);
+  // Pull-to-refresh spinner state: true while a manual NIP-77 feed resync is in flight.
+  const [refreshing, setRefreshing] = useState(false);
+  const handleRefresh = useCallback(() => {
+    setRefreshing(true);
+    void (async () => {
+      try {
+        await onRefreshFeed?.();
+      } finally {
+        setRefreshing(false);
+      }
+    })();
+  }, [onRefreshFeed]);
   // Multi-select tag filter (AND). Selected tags are kept in selection order and rendered first.
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
 
@@ -485,7 +504,8 @@ export function MainScreen({
 
   // Feed: open post for thread view
   const [openPost, setOpenPost] = useState<FeedItem | null>(null);
-  const [pinnedHistoryExpanded, setPinnedHistoryExpanded] = useState(false);
+  // Author's-note edit-history dialog (scrollable list of every prior version).
+  const [historyModalOpen, setHistoryModalOpen] = useState(false);
   // Post detail: inline author's-note editor, the ⋯ action sheet, and the Comments/Post jump.
   const [noteEditing, setNoteEditing] = useState(false);
   const [noteDraft, setNoteDraft] = useState('');
@@ -505,7 +525,7 @@ export function MainScreen({
     setNoteEditing(false);
     setDetailMenuOpen(false);
     setJumpDir('down');
-    setPinnedHistoryExpanded(false);
+    setHistoryModalOpen(false);
     detailHeaderHeightRef.current = 0;
     detailScrollYRef.current = 0;
   }, [openPost]);
@@ -542,6 +562,16 @@ export function MainScreen({
   // Gated on the feed tab AND memoised so feedTags()/sort/search never run while the user is on the
   // Messages/Log/Settings tabs (where the feed isn't shown) — a relay snapshot there does no feed work.
   const onFeedTab = tab === 'feed';
+  // The header search icon only appears where a search surface exists: the feed, the channel/DM list,
+  // or an open channel/group. DMs carry their own in-overlay search; the Log tab and the create-channel
+  // / new-message forms have nothing to search, so the icon is hidden there rather than dead-clicking.
+  // The `!openChannelId || channels.some(...)` guard also excludes the degenerate case where an open
+  // channel was just dropped from the relay snapshot (openChannelId set but no matching channel) — the
+  // channels body renders blank there, so the icon would otherwise be a dead click.
+  const searchAvailable =
+    onFeedTab ||
+    (tab === 'channels' && !showCreateChannel && !showNewMessage &&
+      (!openChannelId || channels.some(c => c.id === openChannelId)));
   const allTagsWithCommunity = useMemo(() => {
     if (!onFeedTab) return {allTags: [] as {tag: string; count: number}[], communityTagSet: new Set<string>(), pinCommunity: true};
     const allTags = feedTags(feed.items);
@@ -574,11 +604,14 @@ export function MainScreen({
   );
   const arranged = useMemo(() => {
     if (!onFeedTab) return searched;
-    const base = arrangeFeed(searched, {tags: selectedTags, sort}, undefined, ranking);
-    // Moderator-pinned posts float to the top regardless of the active hot/new sort.
+    // Feed bar sorts by New/Rising; while searching, the search bar's own sort (which may be Top)
+    // applies instead. Keeping them separate is what stops Top from leaking back into the feed.
+    const activeSort = searchActive ? searchSort : sort;
+    const base = arrangeFeed(searched, {tags: selectedTags, sort: activeSort}, undefined, ranking);
+    // Moderator-pinned posts float to the top regardless of the active sort.
     if (!pinnedSet.size) return base;
     return [...base.filter(i => pinnedSet.has(i.id)), ...base.filter(i => !pinnedSet.has(i.id))];
-  }, [onFeedTab, searched, selectedTags, sort, pinnedSet]);
+  }, [onFeedTab, searched, selectedTags, sort, searchSort, searchActive, pinnedSet]);
   // Paginated slice of arranged — default 25 items, "Load more" adds 25 at a time.
   const pagedItems = useMemo(() => arranged.slice(0, feedLimit), [arranged, feedLimit]);
   const hasMoreFeed = onFeedTab && arranged.length > feedLimit;
@@ -663,6 +696,46 @@ export function MainScreen({
       return () => { clearTimeout(t1); clearTimeout(t2); };
     }
   }, [openPost]);
+  // ── Search helpers, shared across feed / channels / groups / DMs ──
+  // The header search icon toggles `searchActive` in ANY context; each surface renders this same bar
+  // and filters its own content by the query. Message bodies carry a name header, so we match on the
+  // decoded (visible) text — the exact string shown in the bubble.
+  const cancelSearch = useCallback(() => {
+    setSearchActive(false);
+    setSearchQuery('');
+    setSearchTimeLabel(null);
+    setCustomRange(null);
+  }, []);
+  const renderSearchBar = (placeholder: string): React.JSX.Element => (
+    <View style={styles.searchBar}>
+      <TextInput
+        style={styles.searchInput}
+        placeholder={placeholder}
+        placeholderTextColor={colors.textMuted}
+        value={searchQuery}
+        onChangeText={setSearchQuery}
+        autoFocus
+        returnKeyType="search"
+      />
+      <Pressable style={styles.searchCancel} onPress={cancelSearch}>
+        <Text style={styles.searchCancelText}>Cancel</Text>
+      </Pressable>
+    </View>
+  );
+  // Filter cached messages by their decoded body text (empty query → unchanged). Works for channel
+  // and group Events (via .content) and DM messages (via .text).
+  const filterMessages = <T,>(items: readonly T[], getText: (item: T) => string): T[] => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return items as T[];
+    return items.filter(m => decodeNameHeader(getText(m)).text.toLowerCase().includes(q));
+  };
+  // True when any of the given fields contains the query (empty query matches everything) — used to
+  // filter the channel / group / DM list rows by name.
+  const listMatches = (fields: (string | undefined | null)[]): boolean => {
+    const q = searchQuery.trim().toLowerCase();
+    return !q || fields.some(f => (f ?? '').toLowerCase().includes(q));
+  };
+
   // Existing conversation, or a synthetic empty one when starting a brand-new DM from a profile.
   const openConversation =
     openPeer != null
@@ -783,42 +856,59 @@ export function MainScreen({
   // Feed chrome (compose bar + sort/tag filters) lives INSIDE the feed list as its header,
   // so it simply scrolls away with the content and sits at the top — no show/hide animation.
   // Only built on the feed tab so its tag-chip mapping never runs while another tab is open.
-  const feedChrome = !onFeedTab ? null : (
-    <View style={styles.chromeWrapper}>
-      {/* Sort + tag filter row (pinned) */}
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        style={styles.sortbar}
-        contentContainerStyle={styles.sortbarContent}>
-        {(['hot', 'new'] as SortMode[]).map((mode: SortMode) => (
-          <Pressable
-            key={mode}
-            style={[styles.schip, sort === mode && styles.schipActive]}
-            onPress={() => changeSort(mode)}>
-            <Text style={[styles.schipText, sort === mode && styles.schipTextActive]}>
-              {sort === mode ? '✓ ' : ''}{mode === 'hot' ? 'Rising' : 'New'}
+  // The redesigned "Quiet" sort + tags bar (design handoff · Direction A). Sort renders as plain
+  // text with a 2px accent underline on the active mode (echoing the tab underline directly above);
+  // tags are hairline chips, with a single soft-accent fill on the active one ("one accent at a
+  // time" — no more two competing blue pills, no `|` divider). Shared verbatim by the feed chrome
+  // and the search view so the controls look and behave identically whether or not search is open.
+  // `keyboardShouldPersistTaps="handled"` is what keeps each chip tappable on the FIRST touch while
+  // the search keyboard is up — without it the first tap only dismisses the keyboard.
+  // `activeSort`/`onSelectSort` are passed in so the same bar can drive either the feed's persisted
+  // `sort` (feed chrome) or the independent `searchSort` (search view) — matching the arrangeFeed
+  // memo's `activeSort = searchActive ? searchSort : sort`.
+  const renderQuietBar = (
+    sorts: SortMode[],
+    activeSort: SortMode,
+    onSelectSort: (m: SortMode) => void,
+  ): React.JSX.Element => (
+    <ScrollView
+      horizontal
+      showsHorizontalScrollIndicator={false}
+      keyboardShouldPersistTaps="handled"
+      style={styles.qbar}
+      contentContainerStyle={styles.qbarContent}>
+      <View style={styles.qsortGroup}>
+        {sorts.map((mode: SortMode) => (
+          <Pressable key={mode} style={styles.qsort} onPress={() => onSelectSort(mode)}>
+            <Text style={[styles.qsortText, activeSort === mode && styles.qsortTextActive]}>
+              {mode === 'hot' ? 'Rising' : mode === 'new' ? 'New' : 'Top'}
             </Text>
+            {activeSort === mode && <View style={styles.qsortUnderline} />}
           </Pressable>
         ))}
-        <View style={styles.sdiv} />
+      </View>
+      <View style={styles.qtagGroup}>
         <Pressable
-          style={[styles.schip, selectedTags.length === 0 && styles.schipActive]}
+          style={[styles.qchip, selectedTags.length === 0 && styles.qchipActive]}
           onPress={() => { setSelectedTags([]); void AsyncStorage.setItem(TAGS_STORAGE_KEY, '[]'); }}>
-          <Text style={[styles.schipText, selectedTags.length === 0 && styles.schipTextActive]}>All</Text>
+          <Text style={[styles.qchipText, selectedTags.length === 0 && styles.qchipTextActive]}>All</Text>
         </Pressable>
         {orderedTags.map(({tag: t}) => {
           const active = selectedTags.includes(t);
           return (
-            <Pressable
-              key={t}
-              style={[styles.schip, active && styles.schipActive]}
-              onPress={() => toggleTag(t)}>
-              <Text style={[styles.schipText, active && styles.schipTextActive]}>#{t}</Text>
+            <Pressable key={t} style={[styles.qchip, active && styles.qchipActive]} onPress={() => toggleTag(t)}>
+              <Text style={[styles.qchipText, active && styles.qchipTextActive]}>{t}</Text>
             </Pressable>
           );
         })}
-      </ScrollView>
+      </View>
+    </ScrollView>
+  );
+
+  const feedChrome = !onFeedTab ? null : (
+    <View style={styles.chromeWrapper}>
+      {/* Sort + tag filter row — redesigned "Quiet" bar (drives the feed's persisted sort) */}
+      {renderQuietBar(['hot', 'new'], sort, changeSort)}
       {/* Inline composer (pinned) — opens the full composer on tap */}
       <Pressable style={styles.composer} onPress={startNewPost}>
         <GradientAvatar gradient={myProfile?.gradient} seed={currentUserPubkey ?? ''} size={30} />
@@ -848,9 +938,13 @@ export function MainScreen({
     }
   }, [onUserActivity]);
 
-  // "Load more" footer rendered inside FeedList when there are hidden items.
+  // Reveal the next page (also fired automatically by the feed's onEndReached as the user nears
+  // the bottom — see FeedList). Guarded on hasMoreFeed so repeated end-reached events are no-ops.
+  const loadMore = useCallback(() => { if (hasMoreFeed) setFeedLimit(n => n + 25); }, [hasMoreFeed]);
+  // Quiet fallback footer: infinite scroll handles paging, so this is just a subtle affordance
+  // (and a tap target) shown while more items remain — not the primary mechanism.
   const loadMoreFooter = hasMoreFeed ? (
-    <Pressable style={styles.loadMoreBtn} onPress={() => setFeedLimit(n => n + 25)}>
+    <Pressable style={styles.loadMoreBtn} onPress={loadMore} hitSlop={8}>
       <Text style={styles.loadMoreText}>Load more</Text>
     </Pressable>
   ) : null;
@@ -875,6 +969,7 @@ export function MainScreen({
           onSetGradient={openProfile.pubkey === currentUserPubkey ? onSetGradient : undefined}
           onOpenDM={openProfile.pubkey !== currentUserPubkey ? openDM : undefined}
           onOpenChannel={id => {
+            cancelSearch();
             setOpenProfile(null);
             setTab('channels');
             setOpenChannelId(id);
@@ -910,13 +1005,15 @@ export function MainScreen({
           </Text>
         </Pressable>
         <View style={styles.headerActions}>
-          <Pressable
-            accessibilityLabel="Search"
-            style={styles.headerIconBtn}
-            hitSlop={8}
-            onPress={() => { setTab('feed'); setOpenPost(null); setSearchActive(true); }}>
-            <View><Icon name="🔍" size={17}/></View>
-          </Pressable>
+          {searchAvailable && (
+            <Pressable
+              accessibilityLabel="Search"
+              style={styles.headerIconBtn}
+              hitSlop={8}
+              onPress={() => setSearchActive(true)}>
+              <View><Icon name="🔍" size={17}/></View>
+            </Pressable>
+          )}
           {myProfile && (
             <Pressable
               accessibilityLabel="Your identity"
@@ -1057,9 +1154,9 @@ export function MainScreen({
         </Pressable>
       )}
       <View style={styles.tabs}>
-        <TabButton label="Feed" active={tab === 'feed'} onPress={() => { setTab('feed'); setOpenPost(null); }} />
-        <TabButton label="Channels" active={tab === 'channels'} onPress={() => { setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); setShowNewMessage(false); setOpenGroupId(null); }} />
-        <TabButton label="Log" active={tab === 'log'} onPress={() => setTab('log')} />
+        <TabButton label="Feed" active={tab === 'feed'} onPress={() => { cancelSearch(); setTab('feed'); setOpenPost(null); }} />
+        <TabButton label="Channels" active={tab === 'channels'} onPress={() => { cancelSearch(); setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); setShowNewMessage(false); setOpenGroupId(null); }} />
+        <TabButton label="Log" active={tab === 'log'} onPress={() => { cancelSearch(); setTab('log'); }} />
       </View>
 
       {/* ── Voice message recorder (organizer-gated) ── */}
@@ -1144,35 +1241,21 @@ export function MainScreen({
             so we must NOT hide it — keeping it laid out preserves the native scroll position and lets
             scrollToIndex re-centre the just-read post on Back. */}
         <View style={styles.flex}>
-          {/* Search bar — shown when active, replaces chrome */}
-          {searchActive && (
-            <View style={styles.searchBar}>
-              <TextInput
-                style={styles.searchInput}
-                placeholder="Search posts…"
-                placeholderTextColor={colors.textMuted}
-                value={searchQuery}
-                onChangeText={setSearchQuery}
-                autoFocus
-                returnKeyType="search"
-              />
-              <Pressable
-                style={styles.searchCancel}
-                onPress={() => {
-                  setSearchActive(false);
-                  setSearchQuery('');
-                  setSearchTimeLabel(null);
-                }}>
-                <Text style={styles.searchCancelText}>Cancel</Text>
-              </Pressable>
-            </View>
-          )}
+          {/* Search bar — shown when active (shared across every surface) */}
+          {searchActive && renderSearchBar('Search posts…')}
 
-          {/* Search filter row — always visible when search is active */}
+          {/* Redesigned "Quiet" sort + tags bar — kept visible AND fully functional while the
+              search bar is open (its chips stay tappable on the first touch over the keyboard).
+              In search it drives the independent `searchSort` (which defaults to Top). */}
+          {searchActive && renderQuietBar(['hot', 'new', 'top'], searchSort, setSearchSort)}
+
+          {/* Search date-range row — presets + custom from→to. The search tool's own controls;
+              their logic is untouched, only relocated below the shared bar and restyled to match. */}
           {searchActive && (
             <ScrollView
               horizontal
               showsHorizontalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
               style={styles.filterRow}
               contentContainerStyle={styles.filterContent}>
               {/* Time range presets */}
@@ -1202,48 +1285,20 @@ export function MainScreen({
                   {customRange ? '📅 Custom ✓' : '📅 Custom'}
                 </Text>
               </Pressable>
-              <View style={styles.filterSep} />
-              {(['hot', 'new', 'top'] as SortMode[])
-                .sort((a: SortMode) => (a === sort ? -1 : 1))
-                .map((mode: SortMode) => (
-                  <Pressable
-                    key={mode}
-                    style={[styles.sortChip, sort === mode && styles.sortChipActive]}
-                    onPress={() => changeSort(mode)}>
-                    <Text style={[styles.sortChipText, sort === mode && styles.sortChipTextActive]}>
-                      {mode === 'hot' ? 'Rising' : mode === 'new' ? 'New' : 'Top'}
-                    </Text>
-                  </Pressable>
-                ))}
-              <View style={styles.filterSep} />
-              <Pressable
-                style={[styles.tagChip, selectedTags.length === 0 && styles.tagChipActive]}
-                onPress={() => { setSelectedTags([]); void AsyncStorage.setItem(TAGS_STORAGE_KEY, '[]'); }}>
-                <Text style={[styles.tagChipText, selectedTags.length === 0 && styles.tagChipTextActive]}>All</Text>
-              </Pressable>
-              {orderedTags.map(({tag: t, count}) => {
-                const active = selectedTags.includes(t);
-                return (
-                  <Pressable
-                    key={t}
-                    style={[styles.tagChip, active && styles.tagChipActive]}
-                    onPress={() => toggleTag(t)}>
-                    <Text style={[styles.tagChipText, active && styles.tagChipTextActive]}>
-                      {active ? '✓ ' : ''}#{t} {count}
-                    </Text>
-                  </Pressable>
-                );
-              })}
             </ScrollView>
           )}
-          {/* Sort + composer pinned above the scrolling feed (search mode swaps in its own chrome). */}
-          {!searchActive && feedChrome}
+          {/* FIX 5: the sort/tag bar + composer ride as the list header so they scroll AWAY with
+              content (and reappear at the top) instead of staying pinned. Search mode swaps in its
+              own chrome above, so the header is suppressed while searching. */}
           <FeedList
             ref={feedListRef}
             items={pagedItems}
             labels={labels}
-            header={null}
+            header={searchActive ? null : feedChrome}
             footer={loadMoreFooter}
+            onEndReached={loadMore}
+            refreshing={refreshing}
+            onRefresh={onRefreshFeed ? handleRefresh : undefined}
             sendStatus={sendStatus}
             onScroll={feedScroll.onScroll}
             onVote={onVote}
@@ -1342,18 +1397,27 @@ export function MainScreen({
             onMuteAuthor={() => { /* parity with the post menu; personal mute not yet wired */ }}
             onReportComment={ev => onReportPost?.(ev.id, ev.pubkey)}
             listHeader={(() => {
-              const isTweetPost = !openPost.title && !openPost.voice && openPost.content.length <= 140;
+              // FIX 4: openPost is a STALE snapshot captured when the post opened — voting updates
+              // the live `feed` array, not openPost, so the detail ✦/counters must read from the
+              // CURRENT item. Re-derive it each render (a cheap find; feed.items changes once per
+              // snapshot). Stable fields (id/authorPubkey/title) are identical, so falling back to
+              // openPost when the post has scrolled out of the cache is safe.
+              const livePost = feed.items.find(p => p.id === openPost.id) ?? openPost;
+              const isTweetPost = !livePost.title && !livePost.voice && livePost.content.length <= 140;
               const detailName = onGetProfile?.(openPost.authorPubkey)?.name?.trim();
               const detailGrad = onGetProfile?.(openPost.authorPubkey)?.gradient;
-              const detailNpub = `${openPost.author.slice(0, 12)}…${openPost.author.slice(-4)}`;
+              const detailNpub = `${openPost.author.slice(0, 8)}…${openPost.author.slice(-4)}`;
               const detailWhen = relTimeShort(openPost.createdAt);
-              const lblMeta = openPost.label ? labelMetaFor(openPost.label, labels) : null;
+              const lblMeta = livePost.label ? labelMetaFor(livePost.label, labels) : null;
               const isAuthor = currentUserPubkey === openPost.authorPubkey;
               const noteText = pinnedHistory?.latest?.content?.trim();
+              // Organizer-configured author's-note character cap (0 = unbounded).
+              const authorNoteMax = postRules.authorNoteMax;
               const openEmbed = openEmbedTarget;
-              // FIX 2D/5A: shared ✦ vote pill + 💬 reply counter for both detail layouts.
-              const detailVoted = openPost.myVote === 'up';
-              const detailScoreText = openPost.score > 0 ? `+${openPost.score}` : `${openPost.score}`;
+              // FIX 2D/5A/4: shared ✦ vote pill + 💬 reply counter for both detail layouts, read
+              // from the LIVE item so a tap immediately highlights ✦ and bumps the count.
+              const detailVoted = livePost.myVote === 'up';
+              const detailScoreText = livePost.score > 0 ? `+${livePost.score}` : `${livePost.score}`;
               const detailCounters = (
                 <View style={styles.detailCounters}>
                   <Pressable
@@ -1366,7 +1430,7 @@ export function MainScreen({
                   </Pressable>
                   <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
                     <Icon name="💬" size={14} />
-                    <Text style={styles.detailReplies}>{`${openPost.commentCount ?? 0}`}</Text>
+                    <Text style={styles.detailReplies}>{`${livePost.commentCount ?? 0}`}</Text>
                   </View>
                 </View>
               );
@@ -1388,7 +1452,9 @@ export function MainScreen({
                           <GradientAvatar gradient={detailGrad} seed={openPost.author} size={22} />
                         </Pressable>
                         {detailName ? <Text style={styles.dtName} numberOfLines={1}>{detailName}</Text> : null}
-                        <Text style={styles.dtSub} numberOfLines={1}>{`${detailNpub} · ${detailWhen}`}</Text>
+                        {/* npub shrinks (from the middle) so the date is NEVER clipped. */}
+                        <Text style={styles.dtSub} numberOfLines={1} ellipsizeMode="middle">{detailNpub}</Text>
+                        <Text style={styles.dtWhen} numberOfLines={1}>{`· ${detailWhen}`}</Text>
                         <View style={styles.spacer} />
                         {detailCounters}
                         {lblMeta && (
@@ -1400,7 +1466,7 @@ export function MainScreen({
                     </>
                   ) : (
                     <>
-                      {openPost.title ? <Text style={styles.pvTitle}>{openPost.title}</Text> : null}
+                      {livePost.title ? <Text style={[styles.pvTitle, paragraphAlign(livePost.title ?? ''), rtlVerticalFix(livePost.title ?? '')]}>{livePost.title}</Text> : null}
                       <Pressable
                         style={styles.byline}
                         onPress={() => onGetProfile && setOpenProfile(onGetProfile(openPost.authorPubkey))}
@@ -1408,7 +1474,17 @@ export function MainScreen({
                         <GradientAvatar gradient={detailGrad} seed={openPost.author} size={38} />
                         <View style={styles.bylineId}>
                           <Text style={styles.bylineName} numberOfLines={1}>{detailName || detailNpub}</Text>
-                          <Text style={styles.bylineSub} numberOfLines={1}>{detailName ? `${detailNpub} · ${detailWhen}` : detailWhen}</Text>
+                          <View style={styles.bylineSub}>
+                            {detailName ? (
+                              <>
+                                {/* npub shrinks (from the middle) so the date is NEVER clipped. */}
+                                <Text style={styles.bylineNpub} numberOfLines={1} ellipsizeMode="middle">{detailNpub}</Text>
+                                <Text style={styles.bylineWhen} numberOfLines={1}>{`· ${detailWhen}`}</Text>
+                              </>
+                            ) : (
+                              <Text style={styles.bylineWhen} numberOfLines={1}>{detailWhen}</Text>
+                            )}
+                          </View>
                         </View>
                         {/* FIX 2D: keep ✦ vote + 💬 reply counters visible in the detail byline */}
                         {detailCounters}
@@ -1451,14 +1527,16 @@ export function MainScreen({
                           style={styles.noteInput}
                           value={noteDraft}
                           onChangeText={setNoteDraft}
-                          maxLength={280}
+                          maxLength={authorNoteMax > 0 ? authorNoteMax : undefined}
                           multiline
                           autoFocus
                           placeholder=""
                           placeholderTextColor={colors.textMuted}
                         />
                         <View style={styles.noteActions}>
-                          <Text style={styles.noteCount}>{noteDraft.length} / 280</Text>
+                          <Text style={styles.noteCount}>
+                            {authorNoteMax > 0 ? `${noteDraft.length} / ${authorNoteMax}` : `${noteDraft.length}`}
+                          </Text>
                           <View style={styles.noteBtnRow}>
                             <Pressable style={[styles.noteBtn, styles.noteBtnGhost]} onPress={() => setNoteEditing(false)}>
                               <Text style={styles.noteBtnGhostText}>Cancel</Text>
@@ -1489,7 +1567,7 @@ export function MainScreen({
                           )}
                         </View>
                         {noteText ? (
-                          <Text style={styles.noteBody}>{noteText}</Text>
+                          <Text style={[styles.noteBody, paragraphAlign(noteText)]}>{noteText}</Text>
                         ) : (
                           <Text style={styles.noteEmpty}>No note yet — add context, a correction, or an update for readers.</Text>
                         )}
@@ -1501,18 +1579,12 @@ export function MainScreen({
                           </View>
                         )}
                         {pinnedHistory && pinnedHistory.history.length > 0 && (
-                          <Pressable onPress={() => setPinnedHistoryExpanded(e => !e)}>
+                          <Pressable onPress={() => setHistoryModalOpen(true)}>
                             <Text style={styles.pinnedHistoryToggle}>
-                              {pinnedHistoryExpanded ? 'Hide edit history ▲' : `View edit history (${pinnedHistory.history.length}) ▼`}
+                              {`View prior edits (${pinnedHistory.history.length})`}
                             </Text>
                           </Pressable>
                         )}
-                        {pinnedHistoryExpanded && pinnedHistory?.history.map(ev => (
-                          <View key={ev.id} style={styles.pinnedHistoryItem}>
-                            <Text style={styles.pinnedHistoryTs}>{new Date(ev.created_at * 1000).toLocaleString()}</Text>
-                            <Text style={styles.pinnedHistoryText}>{ev.content}</Text>
-                          </View>
-                        ))}
                       </View>
                     )}
                   </View>
@@ -1598,6 +1670,38 @@ export function MainScreen({
               </Pressable>
             </Pressable>
           </Modal>
+          {/* ── Author's-note edit-history dialog — scrollable list of every version ── */}
+          <Modal visible={historyModalOpen} transparent animationType="fade" onRequestClose={() => setHistoryModalOpen(false)}>
+            <Pressable style={styles.histBack} onPress={() => setHistoryModalOpen(false)}>
+              <Pressable style={styles.histSheet} onPress={() => {}}>
+                <View style={styles.histHead}>
+                  <Text style={styles.histHeadTitle}>AUTHOR'S NOTE · PRIOR EDITS</Text>
+                  <Text style={styles.histHeadNum}>
+                    {pinnedHistory ? `${pinnedHistory.history.length} earlier` : ''}
+                  </Text>
+                </View>
+                <ScrollView style={styles.histList} contentContainerStyle={styles.histListContent}>
+                  {pinnedHistory?.latest && (
+                    <View style={styles.histItem}>
+                      <Text style={styles.histTsCurrent}>
+                        CURRENT · {new Date(pinnedHistory.latest.created_at * 1000).toLocaleString()}
+                      </Text>
+                      <Text style={styles.histText}>{pinnedHistory.latest.content}</Text>
+                    </View>
+                  )}
+                  {[...(pinnedHistory?.history ?? [])].reverse().map(ev => (
+                    <View key={ev.id} style={styles.histItem}>
+                      <Text style={styles.histTs}>{new Date(ev.created_at * 1000).toLocaleString()}</Text>
+                      <Text style={styles.histText}>{ev.content}</Text>
+                    </View>
+                  ))}
+                </ScrollView>
+                <Pressable style={styles.histDone} onPress={() => setHistoryModalOpen(false)}>
+                  <Text style={styles.histDoneText}>Done</Text>
+                </Pressable>
+              </Pressable>
+            </Pressable>
+          </Modal>
         </View>
         )}
       </>
@@ -1619,11 +1723,14 @@ export function MainScreen({
             </View>
           </View>
 
+          {/* Search bar — filters the list by channel / group / person name */}
+          {searchActive && renderSearchBar('Search channels and people…')}
+
           {/* Unified channel+DM list */}
           <ChannelList
-            channels={channels}
-            groups={groups}
-            inbox={inbox}
+            channels={searchActive ? channels.filter(c => listMatches([c.name, c.about])) : channels}
+            groups={searchActive ? groups.filter(g => listMatches([g.name])) : groups}
+            inbox={searchActive ? inbox.filter(c => listMatches([onGetDisplayName?.(c.peer), c.peerNpub, c.preview])) : inbox}
             filter={channelFilter}
             currentUserPubkey={currentUserPubkey}
             subscribedIds={subscribedChannelIds}
@@ -1632,15 +1739,18 @@ export function MainScreen({
             onGetGroupMessages={onGetGroupMessages}
             onGetGroupState={onGetGroupState ? id => onGetGroupState(id) ?? undefined : undefined}
             onOpenChannel={id => {
+              cancelSearch();
               markSourceSeen(chSeenId(id), onGetChannelMessages(id));
               setChannelDetailOpen(false);
               setOpenChannelId(id);
             }}
             onOpenGroup={id => {
+              cancelSearch();
               if (onGetGroupMessages) markSourceSeen(grpSeenId(id), onGetGroupMessages(id));
               setOpenGroupId(id);
             }}
             onOpenDm={peer => {
+              cancelSearch();
               const conv = inbox.find(c => c.peer === peer);
               if (conv) void markSeen(dmSeenId(peer), conv.lastAt).then(adv => { if (adv) setReadVersion(v => v + 1); });
               setOpenPeer(peer);
@@ -1671,7 +1781,9 @@ export function MainScreen({
         </View>
       )}
       {tab === 'channels' && openGroupId && (
-        <GroupView
+        <View style={styles.flex}>
+          {searchActive && renderSearchBar('Search messages…')}
+          <GroupView
           key={openGroupId}
           groupId={openGroupId}
           onEnableReplies={startEnableReplies}
@@ -1685,10 +1797,13 @@ export function MainScreen({
           isPrivate={onGetGroupState?.(openGroupId)?.private}
           gradient={onGetGroupState?.(openGroupId)?.gradient}
           broadcast={onGetGroupState?.(openGroupId)?.broadcast}
+          reactions={onGetGroupState?.(openGroupId)?.reactions}
           members={onGetGroupMembers?.(openGroupId) ?? []}
           admins={onGetGroupAdmins?.(openGroupId) ?? []}
           pending={onGetGroupPending?.(openGroupId) ?? []}
-          messages={onGetGroupMessages?.(openGroupId) ?? []}
+          messages={searchActive
+            ? filterMessages(onGetGroupMessages?.(openGroupId) ?? [], m => m.content)
+            : (onGetGroupMessages?.(openGroupId) ?? [])}
           repliesByParent={onGetGroupReplies?.(openGroupId)}
           currentUserPubkey={currentUserPubkey ?? undefined}
           isMember={!!currentUserPubkey && (onGetGroupMembers?.(openGroupId) ?? []).includes(currentUserPubkey)}
@@ -1719,7 +1834,8 @@ export function MainScreen({
           onOpenMember={onGetProfile ? pubkey => { setOpenGroupId(null); setOpenProfile(onGetProfile(pubkey)); } : undefined}
           onGetDisplayName={onGetDisplayName ? p => onGetDisplayName(p) ?? undefined : undefined}
           onBack={() => setOpenGroupId(null)}
-        />
+          />
+        </View>
       )}
       {tab === 'channels' && showNewMessage && (
         <NewMessageScreen
@@ -1766,6 +1882,7 @@ export function MainScreen({
           <Pressable style={styles.backBtn} onPress={() => setOpenChannelId(null)}>
             <Text style={styles.backText}>‹ Channels</Text>
           </Pressable>
+          {searchActive && renderSearchBar('Search messages…')}
           <ChannelView
             key={openChannel.id}
             channel={openChannel}
@@ -1774,7 +1891,7 @@ export function MainScreen({
             getFeedReplyCount={getFeedReplyCount}
             allowVoice={allowVoice}
             draftStore={draftStore}
-            messages={channelMsgs}
+            messages={searchActive ? filterMessages(channelMsgs, m => m.content) : channelMsgs}
             isOwner={openChannel.owner === currentUserPubkey}
             currentUserPubkey={currentUserPubkey ?? undefined}
             subscribed={subscribedChannelIds?.includes(openChannelId)}
@@ -2203,8 +2320,9 @@ const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
   // Thread view overlays the (still-laid-out) feed so the feed keeps its native scroll position.
   threadOverlay: {position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: colors.bg, zIndex: 10},
-  loadMoreBtn: {alignItems: 'center', paddingVertical: space.lg, paddingHorizontal: space.md},
-  loadMoreText: {color: colors.accent, fontSize: typeScale.body, fontWeight: '600'},
+  // Quiet fallback affordance — infinite scroll is primary, so this stays small and muted.
+  loadMoreBtn: {alignItems: 'center', paddingVertical: 12, paddingHorizontal: space.md},
+  loadMoreText: {color: colors.textMuted, fontSize: 12.5, fontWeight: '500'},
   header: {paddingTop: 2, paddingHorizontal: 16, paddingBottom: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
   stiqTitle: {
     // Platform serif (fonts.serif) needs an explicit weight — it carries no bundled bold.
@@ -2236,14 +2354,22 @@ const styles = StyleSheet.create({
   headerActions: {flexDirection: 'row', alignItems: 'center', gap: 6},
   headerIconBtn: {width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center'},
 
-  // Pinned sort bar (design .sortbar / .schip)
-  sortbar: {flexGrow: 0, flexShrink: 0, borderBottomWidth: 1, borderBottomColor: colors.border},
-  sortbarContent: {flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 14, paddingVertical: 12},
-  schip: {paddingVertical: 6, paddingHorizontal: 13, borderRadius: 999, backgroundColor: colors.surface, borderWidth: 1, borderColor: 'transparent'},
-  schipActive: {backgroundColor: colors.accent},
-  schipText: {fontSize: 13, fontWeight: '600', color: colors.textSecondary},
-  schipTextActive: {color: colors.onAccent},
-  sdiv: {width: 1, height: 18, backgroundColor: colors.border, marginHorizontal: 1},
+  // ── Redesigned "Quiet" sort + tags bar (design handoff · Direction A) ──
+  // Sort = plain text with a 2px accent underline on the active mode (echoes the tab underline);
+  // tags = hairline chips with a single soft-accent fill on the active one ("one accent at a time",
+  // no `|` divider — the groups separate by whitespace + the text-vs-chip contrast).
+  qbar: {flexGrow: 0, flexShrink: 0, borderBottomWidth: 1, borderBottomColor: colors.border},
+  qbarContent: {flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingVertical: 11},
+  qsortGroup: {flexDirection: 'row', alignItems: 'center', gap: 16},
+  qsort: {position: 'relative', paddingVertical: 7, justifyContent: 'center'},
+  qsortText: {fontSize: 13.5, fontWeight: '600', color: colors.textMuted, lineHeight: 14},
+  qsortTextActive: {color: colors.textPrimary},
+  qsortUnderline: {position: 'absolute', left: 0, right: 0, bottom: 0, height: 2, borderRadius: 2, backgroundColor: colors.accent},
+  qtagGroup: {flexDirection: 'row', alignItems: 'center', gap: 7, marginLeft: 12},
+  qchip: {paddingVertical: 6, paddingHorizontal: 11, borderRadius: 8, borderWidth: 1, borderColor: colors.border, backgroundColor: 'transparent'},
+  qchipActive: {backgroundColor: colors.accentSoft, borderColor: colors.accentTint},
+  qchipText: {fontSize: 12.5, fontWeight: '600', color: colors.textSecondary, lineHeight: 13},
+  qchipTextActive: {color: colors.accent},
 
   // Pinned inline composer (design .composer)
   composer: {
@@ -2312,7 +2438,9 @@ const styles = StyleSheet.create({
   byline: {flexDirection: 'row', alignItems: 'center', gap: 11, marginBottom: 20},
   bylineId: {flex: 1, minWidth: 0},
   bylineName: {fontSize: 15, fontWeight: '600', color: colors.textPrimary},
-  bylineSub: {fontSize: 12, color: colors.textMuted, fontFamily: fonts.mono, marginTop: 2},
+  bylineSub: {flexDirection: 'row', alignItems: 'center', marginTop: 2},
+  bylineNpub: {fontSize: 12, color: colors.textMuted, fontFamily: fonts.mono, flexShrink: 1},
+  bylineWhen: {fontSize: 12, color: colors.textMuted, flexShrink: 0, marginLeft: 4},
   articleBody: {fontSize: 17, lineHeight: 29.24, letterSpacing: -0.05, color: colors.textPrimary, fontWeight: '400'},
   pvTags: {flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 18},
   pvTag: {
@@ -2325,6 +2453,7 @@ const styles = StyleSheet.create({
   dtMeta: {flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 20},
   dtName: {fontSize: 12, fontWeight: '600', color: colors.textSecondary, flexShrink: 0},
   dtSub: {fontSize: 11, color: colors.textMuted, fontFamily: fonts.mono, flexShrink: 1},
+  dtWhen: {fontSize: 11, color: colors.textMuted, flexShrink: 0},
   dLabel: {borderRadius: 6, paddingHorizontal: 9, paddingVertical: 3, flexShrink: 0},
   dLabelText: {fontSize: 10, fontWeight: '700', letterSpacing: 0.7},
   pvVote: {
@@ -2342,10 +2471,10 @@ const styles = StyleSheet.create({
   noteWrap: {padding: 20},
   note: {
     backgroundColor: colors.surfaceAlt, borderWidth: 1, borderColor: colors.border,
-    borderLeftWidth: 3, borderLeftColor: colors.accent, borderRadius: 10,
+    borderLeftWidth: 3, borderLeftColor: colors.accent, borderRadius: 8,
     paddingHorizontal: 17, paddingTop: 15, paddingBottom: 16,
   },
-  noteEditing: {backgroundColor: colors.surface, borderColor: colors.accentSoft},
+  noteEditing: {backgroundColor: colors.surface, borderColor: colors.accentSoft, borderRadius: 8},
   noteTop: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 9},
   noteLabelRow: {flexDirection: 'row', alignItems: 'center', gap: 7},
   noteLabel: {fontSize: 11, fontWeight: '700', letterSpacing: 0.99, color: colors.accent},
@@ -2385,43 +2514,21 @@ const styles = StyleSheet.create({
   aSheetCancelText: {fontSize: 16, fontWeight: '600', color: colors.accent},
 
   // Filter row (sort + tags merged)
-  filterRow: {flexGrow: 0, flexShrink: 0},
-  filterContent: {paddingHorizontal: 14, paddingVertical: 6, gap: 6, alignItems: 'center'},
-  sortChip: {
-    paddingVertical: 5,
-    paddingHorizontal: 12,
-    borderRadius: radius.pill,
-    borderWidth: 1,
-    borderColor: colors.border,
-    marginRight: 2,
-  },
-  sortChipActive: {backgroundColor: colors.accentSoft, borderColor: colors.accent},
-  sortChipText: {color: colors.textSecondary, fontSize: 13, fontWeight: '600'},
-  sortChipTextActive: {color: colors.accent},
-  filterSep: {width: 1, height: 16, backgroundColor: colors.border, marginHorizontal: 2},
+  // Search date-range row — presets + custom from→to. Hairline chips matched to the Quiet bar
+  // above it so the search view reads as one consistent surface (the filter logic is unchanged).
+  filterRow: {flexGrow: 0, flexShrink: 0, borderBottomWidth: 1, borderBottomColor: colors.border},
+  filterContent: {flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 16, paddingVertical: 9},
   timeChip: {
-    paddingVertical: 5,
-    paddingHorizontal: space.md,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surface,
-    marginRight: 4,
-    borderWidth: 1,
-    borderColor: colors.borderLight,
-  },
-  timeChipActive: {backgroundColor: colors.warning, borderColor: colors.warning},
-  timeChipText: {color: colors.textSecondary, fontSize: 12, fontWeight: '600'},
-  timeChipTextActive: {color: '#1a1a00'},
-  tagChip: {
-    paddingVertical: 5,
-    paddingHorizontal: space.md,
-    borderRadius: radius.pill,
+    paddingVertical: 6,
+    paddingHorizontal: 11,
+    borderRadius: 8,
     borderWidth: 1,
     borderColor: colors.border,
-    marginRight: 2,
+    backgroundColor: 'transparent',
   },
-  tagChipActive: {backgroundColor: colors.accentSoft, borderColor: colors.accent},
-  tagChipText: {color: colors.textSecondary, fontSize: 13, fontWeight: '400'},
-  tagChipTextActive: {color: colors.accent},
+  timeChipActive: {backgroundColor: colors.accentSoft, borderColor: colors.accentTint},
+  timeChipText: {color: colors.textSecondary, fontSize: 12.5, fontWeight: '600'},
+  timeChipTextActive: {color: colors.accent},
 
   // Channels — pixel-matched to design spec
   channelHeader: {
@@ -2533,14 +2640,44 @@ const styles = StyleSheet.create({
     marginTop: space.xs,
     fontWeight: '400',
   },
-  pinnedHistoryItem: {
-    marginTop: space.sm,
-    paddingTop: space.sm,
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
+  // Author's-note edit-history dialog (centered, scrollable list of every version).
+  histBack: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.55)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: space.lg,
   },
-  pinnedHistoryTs: {fontSize: typeScale.micro, color: colors.textMuted, marginBottom: 2, fontWeight: '400'},
-  pinnedHistoryText: {fontSize: typeScale.label, color: colors.textSecondary, fontWeight: '400'},
+  histSheet: {
+    width: '100%',
+    maxWidth: 420,
+    maxHeight: '80%',
+    backgroundColor: colors.surface,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: colors.border,
+    overflow: 'hidden',
+  },
+  histHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: space.lg,
+    paddingTop: space.md,
+    paddingBottom: space.sm,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+  },
+  histHeadTitle: {fontSize: 11, fontWeight: '700', letterSpacing: 0.88, color: colors.textMuted},
+  histHeadNum: {fontSize: 11, fontWeight: '700', color: colors.textMuted},
+  histList: {flexGrow: 0},
+  histListContent: {padding: space.lg, gap: space.md},
+  histItem: {paddingBottom: space.md, borderBottomWidth: 1, borderBottomColor: colors.border},
+  histTs: {fontSize: typeScale.micro, color: colors.textMuted, marginBottom: 4, fontWeight: '400'},
+  histTsCurrent: {fontSize: typeScale.micro, color: colors.accent, marginBottom: 4, fontWeight: '700', letterSpacing: 0.5},
+  histText: {fontSize: typeScale.label, color: colors.textSecondary, fontWeight: '400', lineHeight: 20},
+  histDone: {paddingVertical: 14, alignItems: 'center', borderTopWidth: 1, borderTopColor: colors.border},
+  histDoneText: {fontSize: 16, fontWeight: '600', color: colors.accent},
 
   // Locked-thread closed composer (mirrors the design's "Commenting is closed" bar)
   lockedComposer: {

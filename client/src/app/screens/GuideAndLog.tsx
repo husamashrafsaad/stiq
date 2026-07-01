@@ -187,13 +187,14 @@ function actionShape(action: ModAction, targetType: ModTargetType): {
 /** Derive flair tags wired to the mod action: the NIP-56 report type, plus any #hashtags the
  *  moderator wrote in the reason. Falls back to a bare single-keyword reason. */
 function deriveTags(reportType: string | undefined, reason: string | undefined): string[] {
+  // Tags are stored and shown bare (no leading '#') everywhere in the app by design.
   const tags = new Set<string>();
-  if (reportType?.trim()) tags.add(`#${reportType.trim().toLowerCase()}`);
-  for (const h of reason?.match(/#[\p{L}\p{N}_-]+/gu) ?? []) tags.add(h.toLowerCase());
+  if (reportType?.trim()) tags.add(reportType.trim().toLowerCase());
+  for (const h of reason?.match(/#[\p{L}\p{N}_-]+/gu) ?? []) tags.add(h.slice(1).toLowerCase());
   if (tags.size === 0 && reason) {
     const trimmed = reason.trim();
     // A bare report-type keyword (e.g. "spam", "harassment") becomes one tag; prose stays untagged.
-    if (trimmed && !/\s/.test(trimmed) && trimmed.length <= 24) tags.add(`#${trimmed.toLowerCase()}`);
+    if (trimmed && !/\s/.test(trimmed) && trimmed.length <= 24) tags.add(trimmed.toLowerCase());
   }
   return [...tags].slice(0, 3);
 }
@@ -288,30 +289,26 @@ function GuideCard({
   const updated = guideUpdatedAt ? ` · updated ${relTime(guideUpdatedAt, nowMs)} ago` : '';
   return (
     <View style={s.guideWrap}>
-      {/* Rounded, clipped card: the accent "spine" is a child (not a per-side border), so it
-          follows the 12px corner curve instead of squaring the corners — a React Native Android
-          quirk where mixing borderLeftWidth with borderRadius drops the rounding. */}
+      {/* Outlined rounded card with a curved 3px left accent (borderLeftWidth follows the radius —
+          same technique as the content-warning box), unified with the other design-language boxes. */}
       <View style={s.guideCard}>
-        <View style={s.guideAccent} />
-        <View style={s.guideCardInner}>
-          <Text style={s.guideEyebrow}>📌 FROM THE ORGANIZERS</Text>
-          <Text style={s.guideTitle}>{guideTitle}</Text>
-          <Text style={s.guideBody} numberOfLines={expanded ? undefined : 5}>
-            {guideText}
+        <Text style={s.guideEyebrow}>📌 FROM THE ORGANIZERS</Text>
+        <Text style={s.guideTitle}>{guideTitle}</Text>
+        <Text style={s.guideBody} numberOfLines={expanded ? undefined : 5}>
+          {guideText}
+        </Text>
+        <Pressable
+          onPress={() => setExpanded(e => !e)}
+          hitSlop={6}
+          style={s.guideToggle}
+          accessibilityLabel={expanded ? 'Collapse community rules' : 'Expand community rules'}>
+          <Text style={s.guideToggleText}>
+            {expanded ? 'Show less' : 'Read full rules'}
+            <Text style={s.guideChevron}>{expanded ? '  ⌃' : '  ⌄'}</Text>
           </Text>
-          <Pressable
-            onPress={() => setExpanded(e => !e)}
-            hitSlop={6}
-            style={s.guideToggle}
-            accessibilityLabel={expanded ? 'Collapse community rules' : 'Expand community rules'}>
-            <Text style={s.guideToggleText}>
-              {expanded ? 'Show less' : 'Read full rules'}
-              <Text style={s.guideChevron}>{expanded ? '  ⌃' : '  ⌄'}</Text>
-            </Text>
-          </Pressable>
-          <View style={s.guideFooter}>
-            <Text style={s.guideMeta}>{`Set by the organizers${updated}`}</Text>
-          </View>
+        </Pressable>
+        <View style={s.guideFooter}>
+          <Text style={s.guideMeta}>{`Set by the organizers${updated}`}</Text>
         </View>
       </View>
     </View>
@@ -845,23 +842,14 @@ const s = StyleSheet.create({
   // organizer card
   guideWrap: {paddingHorizontal: 14, paddingTop: 14, paddingBottom: 4},
   guideCard: {
-    flexDirection: 'row',
     backgroundColor: colors.surfaceAlt,
     borderWidth: 1,
     borderColor: colors.border,
-    borderRadius: 12,
-  },
-  // Blue accent spine — a 3px-wide child whose OWN top/bottom-left corners are rounded to 11
-  // (the card's 12px radius minus the 1px border), so its ends curve with the card corners.
-  // Rounding the element itself is reliable on Android; overflow-clipping a solid child is not.
-  guideAccent: {
-    width: 3,
-    backgroundColor: colors.accent,
-    borderTopLeftRadius: 11,
-    borderBottomLeftRadius: 11,
-  },
-  guideCardInner: {
-    flex: 1,
+    borderRadius: 8,
+    // Curved stiq-blue left accent: a 3px left border follows the rounded corners (same technique
+    // as the content-warning box), unifying this card with the other design-language boxes.
+    borderLeftWidth: 3,
+    borderLeftColor: colors.accent,
     paddingVertical: 14,
     paddingHorizontal: 15,
   },

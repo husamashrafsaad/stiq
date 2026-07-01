@@ -7,6 +7,7 @@
  */
 import React from 'react';
 import {Pressable, StyleSheet, Text, View} from 'react-native';
+import {paragraphAlign} from '../../../ui/textDirection';
 import {colors, ctType, ctWeight} from '../../tokens';
 
 export function QuotedReply({
@@ -30,7 +31,8 @@ export function QuotedReply({
         <View style={[s.bar, onAccent && s.barOnAccent]} />
         <View style={s.body}>
           <Text style={[s.name, onAccent && s.textOnAccent]} numberOfLines={1}>{name}</Text>
-          <Text style={[s.snippet, onAccent && s.snippetOnAccent]} numberOfLines={1}>{text || 'Message'}</Text>
+          {/* The quoted SNIPPET is user content → align it to its first-strong direction. */}
+          <Text style={[s.snippet, onAccent && s.snippetOnAccent, paragraphAlign(text)]} numberOfLines={1}>{text || 'Message'}</Text>
         </View>
       </Pressable>
       {onClose && (

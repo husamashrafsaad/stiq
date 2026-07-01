@@ -1,0 +1,486 @@
+// E2E encryption for PRIVATE NIP-29 groups, exercised through the real AppRuntime.
+//
+// Security-critical proofs:
+//  - A private group's outgoing message reaches the relay as CIPHERTEXT (incl. the author name).
+//  - The keyed creator decrypts its own messages on read.
+//  - A joiner who received the key via the invite fragment decrypts; a runtime WITHOUT the key sees
+//    the space minus the encrypted message (never ciphertext, never a crash).
+//  - Removing a member ROTATES the key (epoch+1) and delivers it only to remaining members.
+//  - Public + broadcast groups stay plaintext (byte-identical).
+jest.mock('@react-native-async-storage/async-storage', () =>
+  require('@react-native-async-storage/async-storage/jest/async-storage-mock'),
+);
+jest.mock('@notifee/react-native', () => ({}), {virtual: true});
+
+import type {Event} from 'nostr-tools/pure';
+import {AppRuntime} from './AppRuntime';
+import {InMemorySecureStorage} from '../keys/keystore';
+import {InMemoryEventStore} from '../nostr/store';
+import {Enrollment, type Session} from '../onboarding/enrollment';
+import {MockBlindRsa} from '../onboarding/blindrsa';
+import {GroupKind, messageEpoch} from '../channels/groups';
+import {Kind} from '../nostr/events';
+import {decodeNameHeader} from '../profile/displayName';
+import {parseInviteLink} from '../channels/invite';
+import {generateSecretKey, getPublicKey} from 'nostr-tools/pure';
+
+const community = {relayUrl: `ws://${'a'.repeat(56)}.onion`, issuerPublicKey: 'aXNz'};
+
+async function makeSession(): Promise<Session> {
+  const {enrollment} = await Enrollment.begin(community, new MockBlindRsa(), 'STIQ-TEST-0001');
+  const result = await enrollment.complete('stiq:cred-resp:1;AQIDBA==');
+  if (!result.ok) throw new Error('enrollment failed in setup');
+  return result.session;
+}
+
+interface Harness {
+  runtime: AppRuntime;
+  store: InMemoryEventStore;
+  published: Event[];
+}
+
+async function enrolledRuntime(): Promise<Harness> {
+  const store = new InMemoryEventStore();
+  const published: Event[] = [];
+  const runtime = new AppRuntime({
+    secureStorage: new InMemorySecureStorage(),
+    store,
+    hash: async (d: Uint8Array) => d,
+    autoLockMs: 60_000,
+    publish: async (e: Event) => {
+      published.push(e);
+      return {accepted: true, message: 'ok'};
+    },
+    subscribeGroup: () => {},
+    unsubscribeGroup: () => {},
+  });
+  await runtime.init();
+  await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+  await runtime.submitPin('1234');
+  return {runtime, store, published};
+}
+
+function lastOfKind(published: Event[], kind: number): Event | undefined {
+  return [...published].reverse().find(e => e.kind === kind);
+}
+
+/**
+ * Seed the relay-generated 39000 metadata + 39001 admins + 39002 member list so a group reads as
+ * private. The first member is treated as the owner+admin (mirrors the relay making the creator
+ * owner+admin) unless `owner` is given — this matters because the 30079 sender-auth check requires
+ * the delivery's sender to be the owner or an admin per this signed state.
+ */
+function seedPrivateGroup(
+  store: InMemoryEventStore,
+  groupId: string,
+  members: string[],
+  owner: string = members[0]!,
+  admins: string[] = [owner],
+): void {
+  const state = (kind: number, tags: string[][]): Event =>
+    ({
+      id: Math.random().toString(36).slice(2) + '0'.repeat(40),
+      pubkey: 'relay',
+      created_at: 1000,
+      kind,
+      tags,
+      content: '',
+      sig: '',
+    } as Event);
+  store.save(
+    state(GroupKind.Metadata, [
+      ['d', groupId],
+      ['name', 'Secret'],
+      ['owner', owner],
+      ['private'],
+      ['closed'],
+    ]),
+  );
+  store.save(state(GroupKind.Admins, [['d', groupId], ...admins.map(a => ['p', a])]));
+  store.save(state(GroupKind.Members, [['d', groupId], ...members.map(m => ['p', m])]));
+}
+
+/** Capture the exact invite link `inviteToGroup` produces by intercepting the outgoing DM text. */
+async function captureInviteLink(runtime: AppRuntime, groupId: string): Promise<string> {
+  let captured = '';
+  const rt = runtime as unknown as {sendDM: (pk: string, text: string) => Promise<void>};
+  const original = rt.sendDM.bind(rt);
+  rt.sendDM = async (_pk: string, text: string) => {
+    const m = text.match(/stiq:\/\/channel\/\S+/);
+    if (m) captured = m[0];
+  };
+  try {
+    await runtime.inviteToGroup(groupId, 'd'.repeat(64));
+  } finally {
+    rt.sendDM = original;
+  }
+  if (!captured) throw new Error('failed to capture invite link');
+  return captured;
+}
+
+describe('AppRuntime E2E: private group encryption', () => {
+  it('a private group message reaches the relay as ciphertext and decrypts on read', async () => {
+    const {runtime, store, published} = await enrolledRuntime();
+    await runtime.setMyDisplayName('Alice');
+    const groupId = (await runtime.createGroup({name: 'Secret', private: true, closed: true}))!;
+    const me = runtime.getSnapshot().currentUserPubkey!;
+    seedPrivateGroup(store, groupId, [me]);
+
+    await runtime.postToGroup(groupId, 'launch codes are 0000');
+
+    // What the relay actually receives:
+    const chat = lastOfKind(published, GroupKind.Chat)!;
+    expect(chat.content).not.toContain('launch codes'); // plaintext must NOT be on the wire
+    expect(chat.content).not.toContain('Alice'); // author name is encrypted too
+    expect(chat.tags).toContainEqual(['encrypted', 'nip44']);
+    expect(chat.tags).toContainEqual(['ke', '0']);
+    expect(messageEpoch(chat)).toBe(0);
+
+    // The optimistic event is in the store; open the space (hydrates keys) and read decrypts it.
+    runtime.openGroup(groupId);
+    await new Promise(r => setTimeout(r, 0)); // let hydrateSpaceKeys resolve
+    const mine = runtime.getGroupMessages(groupId).find(m => m.id === chat.id)!;
+    expect(mine).toBeDefined();
+    expect(decodeNameHeader(mine.content).text).toBe('launch codes are 0000');
+    expect(decodeNameHeader(mine.content).name).toBe('Alice');
+  });
+
+  it('a runtime WITHOUT the key sees the space minus the encrypted message (no crash, no ciphertext)', async () => {
+    const author = await enrolledRuntime();
+    await author.runtime.setMyDisplayName('Alice');
+    const groupId = (await author.runtime.createGroup({name: 'Secret', private: true}))!;
+    const authorPk = author.runtime.getSnapshot().currentUserPubkey!;
+    seedPrivateGroup(author.store, groupId, [authorPk]);
+    await author.runtime.postToGroup(groupId, 'top secret');
+    const encryptedChat = lastOfKind(author.published, GroupKind.Chat)!;
+
+    // A different runtime that never received the key; inject the same state + the encrypted message.
+    const outsider = await enrolledRuntime();
+    seedPrivateGroup(outsider.store, groupId, [authorPk]);
+    outsider.store.save(encryptedChat);
+    outsider.runtime.openGroup(groupId);
+    await new Promise(r => setTimeout(r, 0));
+
+    const msgs = outsider.runtime.getGroupMessages(groupId);
+    expect(msgs.find(m => m.id === encryptedChat.id)).toBeUndefined(); // hidden, not ciphertext
+    for (const m of msgs) expect(m.content).not.toBe(encryptedChat.content);
+  });
+
+  it('a joiner who got the key via the invite fragment can decrypt', async () => {
+    const author = await enrolledRuntime();
+    const groupId = (await author.runtime.createGroup({name: 'Secret', private: true}))!;
+    const authorPk = author.runtime.getSnapshot().currentUserPubkey!;
+    seedPrivateGroup(author.store, groupId, [authorPk]);
+    await author.runtime.postToGroup(groupId, 'members only');
+    const encryptedChat = lastOfKind(author.published, GroupKind.Chat)!;
+
+    // The author shares an invite link carrying the epoch-0 key in its URL fragment.
+    const inviteLink = await captureInviteLink(author.runtime, groupId);
+    expect(parseInviteLink(inviteLink)!.key).toBeDefined();
+
+    // A fresh joiner receives the same state + encrypted message, then taps the link.
+    const joiner = await enrolledRuntime();
+    seedPrivateGroup(joiner.store, groupId, [authorPk]);
+    joiner.store.save(encryptedChat);
+    await joiner.runtime.acceptInviteLink(inviteLink);
+    joiner.runtime.openGroup(groupId);
+    await new Promise(r => setTimeout(r, 0));
+
+    const got = joiner.runtime.getGroupMessages(groupId).find(m => m.id === encryptedChat.id);
+    expect(got).toBeDefined();
+    expect(decodeNameHeader(got!.content).text).toBe('members only');
+  });
+
+  it('removing a member rotates the key (epoch+1) and delivers it only to remaining members', async () => {
+    const {runtime, store, published} = await enrolledRuntime();
+    const me = runtime.getSnapshot().currentUserPubkey!;
+    // Real curve pubkeys — wrapKeyForMember derives an ECDH conversation key, which requires a
+    // valid x-only pubkey (a synthetic 'bbbb…' is not a point on secp256k1).
+    const bob = getPublicKey(generateSecretKey());
+    const carol = getPublicKey(generateSecretKey());
+    const groupId = (await runtime.createGroup({name: 'Secret', private: true, closed: true}))!;
+    seedPrivateGroup(store, groupId, [me, bob, carol]);
+
+    await runtime.kickGroupMember(groupId, bob);
+
+    const removal = lastOfKind(published, GroupKind.RemoveUser)!;
+    expect(removal.tags).toContainEqual(['p', bob]);
+
+    const deliveries = published.filter(e => e.kind === Kind.SpaceKeyDelivery);
+    expect(deliveries.length).toBe(1); // only carol (self is skipped — we store our own copy)
+    const delivery = deliveries[0]!;
+    expect(delivery.tags).toContainEqual(['p', carol]);
+    expect(delivery.tags).toContainEqual(['h', groupId]);
+    expect(delivery.tags).toContainEqual(['ke', '1']); // epoch advanced 0 → 1
+    expect(deliveries.some(d => d.tags.some(t => t[0] === 'p' && t[1] === bob))).toBe(false);
+
+    // New messages now use the rotated epoch (1).
+    published.length = 0;
+    await runtime.postToGroup(groupId, 'after the kick');
+    const chat = lastOfKind(published, GroupKind.Chat)!;
+    expect(chat.tags).toContainEqual(['ke', '1']);
+    expect(messageEpoch(chat)).toBe(1);
+    expect(chat.content).not.toContain('after the kick');
+  });
+
+  it('a remaining member ingests a rotated-key delivery and can then decrypt new-epoch messages', async () => {
+    // Organizer side: a private group; the organizer rotates after a kick and the delivery is
+    // addressed to the (real) member runtime.
+    const org = await enrolledRuntime();
+    const orgPk = org.runtime.getSnapshot().currentUserPubkey!;
+    const member = await enrolledRuntime();
+    const memberPk = member.runtime.getSnapshot().currentUserPubkey!;
+    const kicked = getPublicKey(generateSecretKey());
+
+    const groupId = (await org.runtime.createGroup({name: 'Secret', private: true, closed: true}))!;
+    seedPrivateGroup(org.store, groupId, [orgPk, memberPk, kicked]);
+    seedPrivateGroup(member.store, groupId, [orgPk, memberPk, kicked]);
+
+    // Organizer kicks → rotates to epoch 1 → one delivery addressed to the member.
+    await org.runtime.kickGroupMember(groupId, kicked);
+    const delivery = lastOfKind(org.published, Kind.SpaceKeyDelivery)!;
+    expect(delivery).toBeDefined();
+
+    // The member RECEIVES the delivery (handleIncomingEvent): unwrap with their sk + store epoch-1.
+    member.store.save(delivery);
+    member.runtime.handleIncomingEvent(delivery);
+    await new Promise(r => setTimeout(r, 10)); // let the async unwrap+store settle
+
+    // The organizer now posts a new-epoch (1) message; the member decrypts it via the delivered key.
+    await org.runtime.postToGroup(groupId, 'post-rotation secret');
+    const newChat = lastOfKind(org.published, GroupKind.Chat)!;
+    expect(newChat.tags).toContainEqual(['ke', '1']);
+
+    member.store.save(newChat);
+    member.runtime.openGroup(groupId);
+    await new Promise(r => setTimeout(r, 10));
+    const got = member.runtime.getGroupMessages(groupId).find(m => m.id === newChat.id);
+    expect(got).toBeDefined();
+    expect(decodeNameHeader(got!.content).text).toBe('post-rotation secret');
+  });
+
+  it('FAIL-CLOSED: a member without the key cannot post plaintext to a private group', async () => {
+    const {runtime, store, published} = await enrolledRuntime();
+    const me = runtime.getSnapshot().currentUserPubkey!;
+    // A private group whose key this runtime never obtained (state seeded, but no key cached).
+    const groupId = 'no-key-group-' + Math.random().toString(36).slice(2);
+    seedPrivateGroup(store, groupId, [me]);
+    runtime.openGroup(groupId);
+    await new Promise(r => setTimeout(r, 0));
+
+    const before = published.length;
+    await runtime.postToGroup(groupId, 'should never leak');
+    await runtime.editGroupMessage(groupId, 'x'.repeat(64), 'should never leak');
+    await runtime.replyToGroupMessage(groupId, 'y'.repeat(64), 'should never leak');
+
+    // NOTHING was published — the private-space-with-no-key send is blocked, never plaintext.
+    expect(published.length).toBe(before);
+    expect(published.some(e => e.content.includes('should never leak'))).toBe(false);
+  });
+
+  it('public + broadcast groups stay PLAINTEXT (byte-identical, no encryption tags)', async () => {
+    const {runtime, store, published} = await enrolledRuntime();
+
+    // Public group.
+    const pub = (await runtime.createGroup({name: 'Open'}))!;
+    store.save({
+      id: 'pubmeta' + '0'.repeat(50), pubkey: 'relay', created_at: 1, kind: GroupKind.Metadata,
+      tags: [['d', pub], ['name', 'Open'], ['public']], content: '', sig: '',
+    } as Event);
+    await runtime.postToGroup(pub, 'hello everyone');
+    const pubChat = lastOfKind(published, GroupKind.Chat)!;
+    expect(pubChat.content).toBe('hello everyone'); // no name set → exact literal
+    expect(pubChat.tags.some(t => t[0] === 'encrypted')).toBe(false);
+
+    // Broadcast group flagged private → still public by design, NOT encrypted.
+    const bc = (await runtime.createGroup({name: 'Loud', private: true, broadcast: true}))!;
+    store.save({
+      id: 'bcmeta' + '0'.repeat(50), pubkey: 'relay', created_at: 1, kind: GroupKind.Metadata,
+      tags: [['d', bc], ['name', 'Loud'], ['private'], ['broadcast']], content: '', sig: '',
+    } as Event);
+    await runtime.postToGroup(bc, 'to the world');
+    const bcChat = lastOfKind(published, GroupKind.Chat)!;
+    expect(bcChat.content).toBe('to the world');
+    expect(bcChat.tags.some(t => t[0] === 'encrypted')).toBe(false);
+  });
+});
+
+describe('AppRuntime E2E hardening: relay-independent privacy + sender-auth', () => {
+  // FIX 1: outgoingSeal must ENCRYPT whenever a key is cached, even with NO relay 39000 seeded
+  // (the create→send race) — the creator must never plaintext-send in that window.
+  it('FIX 1: encrypts in the create→send window (no 39000 seeded) — content is ciphertext, not the name', async () => {
+    const {runtime, published} = await enrolledRuntime();
+    await runtime.setMyDisplayName('Alice');
+    // Create a private group but DO NOT seed any relay state → isPrivateSpace would be false.
+    const groupId = (await runtime.createGroup({name: 'Secret', private: true, closed: true}))!;
+
+    await runtime.postToGroup(groupId, 'launch codes are 0000');
+
+    const chat = lastOfKind(published, GroupKind.Chat)!;
+    expect(chat).toBeDefined();
+    expect(chat.content).not.toContain('launch codes'); // plaintext must NOT be on the wire
+    expect(chat.content).not.toContain('Alice'); // author name encrypted too
+    expect(chat.tags).toContainEqual(['encrypted', 'nip44']);
+    expect(messageEpoch(chat)).toBe(0);
+  });
+
+  // FIX 1: even if the relay reports the space as PUBLIC (private flag stripped), a cached key forces
+  // encryption — a malicious relay can't coerce a plaintext send.
+  it('FIX 1: encrypts when the relay 39000 says PUBLIC but a key is cached (downgrade attempt)', async () => {
+    const {runtime, store, published} = await enrolledRuntime();
+    await runtime.setMyDisplayName('Alice');
+    const groupId = (await runtime.createGroup({name: 'Secret', private: true, closed: true}))!;
+    // Hostile relay: 39000 advertises the group as PUBLIC (no private flag).
+    store.save({
+      id: 'pubmeta' + '0'.repeat(50),
+      pubkey: 'relay',
+      created_at: 2000,
+      kind: GroupKind.Metadata,
+      tags: [['d', groupId], ['name', 'Secret'], ['public']],
+      content: '',
+      sig: '',
+    } as Event);
+    expect(runtime.getGroupState(groupId)?.private).toBeFalsy(); // relay says public
+
+    await runtime.postToGroup(groupId, 'still a secret');
+
+    const chat = lastOfKind(published, GroupKind.Chat)!;
+    expect(chat.content).not.toContain('still a secret'); // encrypted despite the relay's claim
+    expect(chat.tags).toContainEqual(['encrypted', 'nip44']);
+  });
+
+  // FIX 2: a 30079 delivery from a NON-owner/non-admin pubkey is rejected (key not stored, epoch not
+  // advanced); a delivery from the owner IS accepted.
+  it('FIX 2: rejects a 30079 from a non-admin pubkey; accepts one from the owner', async () => {
+    // Victim runtime is a member of a private group; the owner is a separate real key.
+    const victim = await enrolledRuntime();
+    const victimPk = victim.runtime.getSnapshot().currentUserPubkey!;
+    const ownerSk = generateSecretKey();
+    const ownerPk = getPublicKey(ownerSk);
+    const attackerSk = generateSecretKey();
+    const groupId = 'auth-test-' + Math.random().toString(36).slice(2);
+    // Seed state: owner = ownerPk, admins = [ownerPk]. Attacker is NOT owner/admin.
+    seedPrivateGroup(victim.store, groupId, [ownerPk, victimPk], ownerPk, [ownerPk]);
+
+    // Helper to build a REAL signed 30079 from an arbitrary sender to the victim for (groupId, epoch).
+    const { buildKeyDelivery } = require('../channels/groupCrypto');
+    const { finalizeEvent } = require('nostr-tools/pure');
+    const makeDelivery = (senderSk: Uint8Array, epoch: number): Event => {
+      const key = generateSecretKey(); // 32 random bytes = a space key
+      const unsigned = buildKeyDelivery(groupId, epoch, key, senderSk, victimPk);
+      return finalizeEvent(unsigned, senderSk) as Event;
+    };
+
+    // ── Attacker (not owner/admin) delivers epoch 0 → MUST be rejected.
+    const attackerDelivery = makeDelivery(attackerSk, 0);
+    victim.store.save(attackerDelivery);
+    victim.runtime.handleIncomingEvent(attackerDelivery);
+    await new Promise(r => setTimeout(r, 10));
+    // No key stored: opening the space + trying to post must BLOCK (fail-closed), not encrypt-and-send.
+    victim.runtime.openGroup(groupId);
+    await new Promise(r => setTimeout(r, 10));
+    const beforeAttackerPost = victim.published.length;
+    await victim.runtime.postToGroup(groupId, 'should be blocked');
+    expect(victim.published.length).toBe(beforeAttackerPost); // blocked — no key from the attacker
+
+    // ── Owner delivers epoch 0 → MUST be accepted; the victim can now encrypt+post.
+    const ownerDelivery = makeDelivery(ownerSk, 0);
+    victim.store.save(ownerDelivery);
+    victim.runtime.handleIncomingEvent(ownerDelivery);
+    await new Promise(r => setTimeout(r, 10));
+    const beforeOwnerPost = victim.published.length;
+    await victim.runtime.postToGroup(groupId, 'now i can post');
+    expect(victim.published.length).toBe(beforeOwnerPost + 1); // accepted — owner's key was stored
+    const chat = lastOfKind(victim.published, GroupKind.Chat)!;
+    expect(chat.content).not.toContain('now i can post'); // and it's encrypted
+    expect(chat.tags).toContainEqual(['encrypted', 'nip44']);
+    expect(messageEpoch(chat)).toBe(0);
+  });
+
+  // FIX 3: a private-space kind-9 whose `encrypted` tag was STRIPPED must render NOTHING (not the raw
+  // content as plaintext).
+  it('FIX 3: hides a private-space message whose encrypted tag was stripped', async () => {
+    const author = await enrolledRuntime();
+    await author.runtime.setMyDisplayName('Alice');
+    const groupId = (await author.runtime.createGroup({name: 'Secret', private: true}))!;
+    const authorPk = author.runtime.getSnapshot().currentUserPubkey!;
+    seedPrivateGroup(author.store, groupId, [authorPk]);
+    await author.runtime.postToGroup(groupId, 'real secret');
+    const encryptedChat = lastOfKind(author.published, GroupKind.Chat)!;
+
+    // A hostile relay strips the encrypted/ke tags, leaving the ciphertext as if it were plaintext.
+    const stripped: Event = {
+      ...encryptedChat,
+      id: 'stripped' + '0'.repeat(48),
+      tags: encryptedChat.tags.filter(t => t[0] !== 'encrypted' && t[0] !== 'ke'),
+    };
+    expect(messageEpoch(stripped)).toBeNull(); // tag gone
+
+    author.store.save(stripped);
+    author.runtime.openGroup(groupId);
+    await new Promise(r => setTimeout(r, 10));
+
+    const msgs = author.runtime.getGroupMessages(groupId);
+    expect(msgs.find(m => m.id === stripped.id)).toBeUndefined(); // hidden, not rendered as text
+    for (const m of msgs) expect(m.content).not.toBe(stripped.content); // no ciphertext leaked
+  });
+
+  // FIX 5: adding a member to a private group delivers the CURRENT-epoch key to them (a 30079).
+  it('FIX 5: addGroupMember on a private space delivers the current key to the new member', async () => {
+    const {runtime, store, published} = await enrolledRuntime();
+    const me = runtime.getSnapshot().currentUserPubkey!;
+    const newMember = getPublicKey(generateSecretKey());
+    const groupId = (await runtime.createGroup({name: 'Secret', private: true, closed: true}))!;
+    seedPrivateGroup(store, groupId, [me]);
+
+    published.length = 0;
+    await runtime.addGroupMember(groupId, newMember);
+
+    const deliveries = published.filter(e => e.kind === Kind.SpaceKeyDelivery);
+    expect(deliveries.length).toBe(1);
+    const d = deliveries[0]!;
+    expect(d.tags).toContainEqual(['p', newMember]);
+    expect(d.tags).toContainEqual(['h', groupId]);
+    expect(d.tags).toContainEqual(['ke', '0']); // current epoch
+  });
+
+  // FIX 5: approveJoin (which routes through addGroupMember) likewise keys the new member.
+  it('FIX 5: approveJoin on a private space delivers the current key to the approved member', async () => {
+    const {runtime, store, published} = await enrolledRuntime();
+    const me = runtime.getSnapshot().currentUserPubkey!;
+    const joiner = getPublicKey(generateSecretKey());
+    const groupId = (await runtime.createGroup({name: 'Secret', private: true, closed: true}))!;
+    seedPrivateGroup(store, groupId, [me]);
+
+    published.length = 0;
+    await runtime.approveJoin(groupId, joiner);
+
+    const deliveries = published.filter(e => e.kind === Kind.SpaceKeyDelivery);
+    expect(deliveries.length).toBe(1);
+    expect(deliveries[0]!.tags).toContainEqual(['p', joiner]);
+    expect(deliveries[0]!.tags).toContainEqual(['ke', '0']);
+  });
+
+  // FIX 5: denyJoin must NOT rotate the key (no new epoch, no key delivery) — the denied user never
+  // had the key.
+  it('FIX 5: denyJoin does NOT rotate the key (no delivery, no epoch advance)', async () => {
+    const {runtime, store, published} = await enrolledRuntime();
+    const me = runtime.getSnapshot().currentUserPubkey!;
+    const other = getPublicKey(generateSecretKey());
+    const denied = getPublicKey(generateSecretKey());
+    const groupId = (await runtime.createGroup({name: 'Secret', private: true, closed: true}))!;
+    seedPrivateGroup(store, groupId, [me, other]);
+
+    published.length = 0;
+    await runtime.denyJoin(groupId, denied);
+
+    // A 9001 remove was published (clears the pending entry) but NO key delivery (no rotation).
+    expect(published.some(e => e.kind === GroupKind.RemoveUser)).toBe(true);
+    expect(published.some(e => e.kind === Kind.SpaceKeyDelivery)).toBe(false);
+
+    // The outgoing epoch is unchanged (still 0): a post still uses ke=0.
+    await runtime.postToGroup(groupId, 'unchanged epoch');
+    const chat = lastOfKind(published, GroupKind.Chat)!;
+    expect(messageEpoch(chat)).toBe(0);
+  });
+});

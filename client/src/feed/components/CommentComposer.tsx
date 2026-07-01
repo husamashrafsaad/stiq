@@ -4,6 +4,7 @@
 import React, {useState} from 'react';
 import {Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
 import {colors, radius} from '../../ui/theme';
+import {dirAlign, firstStrongDir, splitParagraphs} from '../../ui/textDirection';
 
 export interface CommentComposerProps {
   onSubmit: (content: string) => void;
@@ -28,10 +29,15 @@ export function CommentComposer({
 
   const empty = !content.trim();
 
+  // Auto-flip the field to the FIRST paragraph's direction (per-paragraph, by its first strong
+  // character). RN cannot align individual paragraphs differently within one TextInput, so the
+  // whole field follows its first paragraph.
+  const inputDir = dirAlign(firstStrongDir(splitParagraphs(content)[0] ?? content));
+
   return (
     <View style={styles.root}>
       <TextInput
-        style={styles.input}
+        style={[styles.input, inputDir]}
         value={content}
         onChangeText={setContent}
         placeholder={placeholder}

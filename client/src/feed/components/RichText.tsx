@@ -18,6 +18,7 @@ import {VoicePlayer} from './VoicePlayer';
 import {extractInlineVoices, stripInlineVoices, hasInlineVoice} from '../voice';
 import {NostrLinkPreview, type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {decodeNameHeader} from '../../profile/displayName';
+import {dirAlign, firstStrongDir} from '../../ui/textDirection';
 import type {ImageMeta} from '../../nostr/imeta';
 
 /** NIP-21/27: a nostr:npub…/nprofile… mention → a short @handle for the chip. */
@@ -122,7 +123,9 @@ function renderLine(line: string, key: string, onLinkPress: (url: string, title:
   if (h) {
     const level = (h[1] ?? '#').length;
     const hStyle = level === 1 ? s.h1 : level === 2 ? s.h2 : s.h3;
-    return <Text style={hStyle}>{renderInline(h[2] ?? '', key, onLinkPress)}</Text>;
+    // A heading is its own <Text>, so it carries its own first-strong direction (Arabic heading
+    // right-aligns RTL, English heading stays LTR) independent of the surrounding paragraphs.
+    return <Text style={[hStyle, dirAlign(firstStrongDir(h[2] ?? ''))]}>{renderInline(h[2] ?? '', key, onLinkPress)}</Text>;
   }
   return renderInline(line, key, onLinkPress);
 }
@@ -293,26 +296,33 @@ export function RichText({
   let textBlock: React.ReactNode = null;
   if (hasText && asParagraphs) {
     const paras = text.split(/\n{2,}/).filter(p => p.trim().length > 0);
+    // PER-PARAGRAPH direction: each paragraph resolves its OWN first-strong direction so an Arabic
+    // paragraph right-aligns RTL while an adjacent English one stays LTR. The direction rides on the
+    // text style passed into renderBlock, so the inline runs (bold/link/mention) inherit it.
     textBlock = paras.map((para, pi) => {
       const blocks = groupBlocks(para.split('\n'));
       const wrapStyle = pi < paras.length - 1 ? {marginBottom: paragraphSpacing} : null;
+      const paraStyle = [style, dirAlign(firstStrongDir(para))];
       return (
         <View key={`p${pi}`} style={wrapStyle}>
-          {blocks.map((b, bi) => renderBlock(b, `p${pi}b${bi}`, style, onLinkPress))}
+          {blocks.map((b, bi) => renderBlock(b, `p${pi}b${bi}`, paraStyle, onLinkPress))}
         </View>
       );
     });
   } else if (hasText && asBlocks) {
     // Unclamped, unflowed body (full comment / detail): group line/block constructs so lists,
-    // quotes, and dividers render as blocks while plain paragraphs + headings render per-line.
+    // quotes, and dividers render as blocks. Direction from the body's first-strong char.
     const blocks = groupBlocks(text.split('\n'));
-    textBlock = <View>{blocks.map((b, bi) => renderBlock(b, `b${bi}`, style, onLinkPress))}</View>;
+    const blockStyle = [style, dirAlign(firstStrongDir(text))];
+    textBlock = <View>{blocks.map((b, bi) => renderBlock(b, `b${bi}`, blockStyle, onLinkPress))}</View>;
   } else if (hasText) {
     // A flowed preview collapses newlines into spaces so the teaser fills every line instead of
     // breaking early (matches the mockup's white-space:normal cards). Unflowed bodies keep breaks.
+    // This is a single collapsed <Text>, so it can carry only one direction — use the first
+    // paragraph's first-strong direction (the teaser's lead).
     const lines = (flow ? text.replace(/\s*\n+\s*/g, ' ') : text).split('\n');
     textBlock = (
-      <Text style={style} numberOfLines={numberOfLines}>
+      <Text style={[style, dirAlign(firstStrongDir(text))]} numberOfLines={numberOfLines}>
         {lines.map((line, li) => (
           <Text key={li}>{li > 0 ? '\n' : ''}{renderLine(line, `l${li}`, onLinkPress)}</Text>
         ))}

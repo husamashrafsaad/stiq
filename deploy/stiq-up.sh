@@ -446,6 +446,9 @@ Environment=STIQ_ENROLL_POW=${ENROLL_POW}
 Environment=STIQ_BIND=127.0.0.1
 Environment=STIQ_COMMUNITY_NAME=${COMMUNITY_NAME}
 Environment=STIQ_ORGANIZER_LABEL=${ORGANIZER_LABEL}
+# Lets the dashboard read/write the co-located relay's config to set the Safe Browsing API key
+# (a relay secret — not a Nostr event). The relay hot-reloads config.json; both run as 'stiq'.
+Environment=STIQ_RELAY_CONFIG=${RELAY_ETC}/config.json
 # Optional secrets (password + STIQ_REQUIRE_PASSWORD) — present only when the dashboard onion
 # is enabled. The leading '-' makes it non-fatal when absent.
 EnvironmentFile=-${ENVFILE}
@@ -457,7 +460,9 @@ NoNewPrivileges=true
 ProtectSystem=full
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=${PREFIX}
+# ${PREFIX} = dashboard state; ${RELAY_ETC} = relay config dir (so the Safe Browsing key can be
+# written to /etc/stiq-relay/config.json despite ProtectSystem=full making /etc read-only).
+ReadWritePaths=${PREFIX} ${RELAY_ETC}
 
 [Install]
 WantedBy=multi-user.target

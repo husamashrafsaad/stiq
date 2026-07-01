@@ -17,6 +17,7 @@ export function isPostLabel(value: string): boolean {
 }
 
 import {colors} from '../ui/theme';
+import {coercePostScope, type PostScope} from './postRules';
 
 /** Display metadata for the built-in seed labels (chip text + accent color). */
 export const LABEL_META: Record<(typeof POST_LABELS)[number], {text: string; color: string; bg: string}> = {
@@ -48,6 +49,8 @@ export interface LabelDef {
   /** Chip background; derived from `color` at low alpha when absent. */
   bg?: string;
   order: number;
+  /** Which post types may carry this label (composer-enforced). Default 'all'. */
+  appliesTo: PostScope;
 }
 
 export type LabelConfig = LabelDef[];
@@ -59,6 +62,7 @@ export const DEFAULT_LABELS: LabelConfig = POST_LABELS.map((id, i) => ({
   color: LABEL_META[id].color,
   bg: LABEL_META[id].bg,
   order: i,
+  appliesTo: 'all',
 }));
 
 /** Compact on-wire shape (kind-30078 content). */
@@ -68,13 +72,14 @@ interface LabelDefWire {
   c?: string;
   bg?: string;
   o?: number;
+  a?: string;
 }
 interface LabelsWire {
   lbls?: LabelDefWire[];
 }
 
 export function encodeLabels(labels: LabelConfig): LabelsWire {
-  return {lbls: labels.map(l => ({id: l.id, nm: l.name, c: l.color, bg: l.bg, o: l.order}))};
+  return {lbls: labels.map(l => ({id: l.id, nm: l.name, c: l.color, bg: l.bg, o: l.order, a: l.appliesTo}))};
 }
 
 export function parseLabels(raw: unknown): LabelConfig | null {
@@ -90,6 +95,7 @@ export function parseLabels(raw: unknown): LabelConfig | null {
       color: typeof l.c === 'string' && l.c ? l.c : FALLBACK_LABEL_COLOR,
       bg: typeof l.bg === 'string' && l.bg ? l.bg : undefined,
       order: typeof l.o === 'number' && Number.isFinite(l.o) ? l.o : out.length,
+      appliesTo: coercePostScope(l.a),
     });
   }
   out.sort((a, b) => a.order - b.order);

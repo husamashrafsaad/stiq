@@ -13,6 +13,7 @@ import {nip19} from 'nostr-tools';
 import {decodeNameHeader} from '../../profile/displayName';
 import {ensureSavedEmbedsLoaded, listSavedEmbeds, type SavedEmbed} from '../../channels/savedEmbeds';
 import {dmMuteId, isSourceMuted, toggleMute} from '../../notifications/notifications';
+import {blockPeer, unblockPeer, useBlocklist} from '../blocklist';
 import type {Conversation} from '../conversations';
 import type {DirectMessage} from '../dm';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
@@ -39,11 +40,20 @@ export interface ConversationViewProps {
    * the shared ChatBubble renders message bodies, so this is currently a no-op pass-through.
    */
   onGetEvent?: (id: string) => unknown;
-  /** Whether this peer is blocked. When true the composer is replaced by the blocked footer. */
+  /**
+   * Optional override for the blocked state. By default ConversationView reads the local DM
+   * blocklist module directly (the source of truth); pass this only to force the value.
+   */
   blocked?: boolean;
-  /** Block this peer. Optional — when omitted the Block action is hidden from the detail sheet. */
+  /**
+   * Optional override for the Block action. By default ConversationView blocks the peer in the
+   * local DM blocklist directly; pass this only to intercept/augment that behavior.
+   */
   onBlock?: () => void;
-  /** Unblock this peer. Optional — when omitted the Unblock controls are hidden. */
+  /**
+   * Optional override for the Unblock action. By default ConversationView unblocks the peer in the
+   * local DM blocklist directly; pass this only to intercept/augment that behavior.
+   */
   onUnblock?: () => void;
   /** Saved-embed handler for the composer 🔖 button. Optional — defaults to a visible no-op. */
   onOpenSaved?: () => void;
@@ -63,17 +73,26 @@ export function ConversationView({
   onSend,
   onBack,
   onGetEvent,
-  blocked = false,
-  onBlock,
-  onUnblock,
+  blocked: blockedProp,
+  onBlock: onBlockProp,
+  onUnblock: onUnblockProp,
   peerNpub,
   allowVoice,
   draftStore,
 }: ConversationViewProps): React.JSX.Element {
+  // Blocked state is read live from the local DM blocklist module (the source of truth) so the
+  // composer/footer flip the instant block/unblock runs. An explicit `blocked` prop overrides it.
+  const blockedFromModule = useBlocklist(conversation.peer);
+  const blocked = blockedProp ?? blockedFromModule;
   const [draft, setDraft] = useState('');
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [muted, setMuted] = useState(false);
   const [detailOpen, setDetailOpen] = useState(false);
+  // In-conversation search: the DM renders as a full-screen overlay that hides the app's global
+  // search icon, so it carries its own. Filters the transcript by decoded (visible) message text.
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchText, setSearchText] = useState('');
+  const toggleSearch = (): void => { setSearchOpen(o => !o); setSearchText(''); };
   /** When set, the composer is replying to this message (swipe-to-reply). */
   const [replyingTo, setReplyingTo] = useState<{id: string; name: string; text: string} | null>(null);
   /** DMs are bottom-anchored (newest at the bottom), like a messenger. */
@@ -127,6 +146,10 @@ export function ConversationView({
 
   const npub = peerNpub ?? conversation.peerNpub;
   const name = peerDisplayName ?? shortNpub(npub);
+  const searchQ = searchText.trim().toLowerCase();
+  const visibleMessages = searchOpen && searchQ
+    ? conversation.messages.filter(m => decodeNameHeader(m.text).text.toLowerCase().includes(searchQ))
+    : conversation.messages;
   const isEmpty = conversation.messages.length === 0;
   // Messages by id so a reply can resolve its quoted parent's text.
   const byId = useMemo(() => {
@@ -148,11 +171,14 @@ export function ConversationView({
 
   const handleBlock = (): void => {
     closeDetail();
-    onBlock?.();
+    // Persist to the local DM blocklist directly (default), or defer to a caller-provided override.
+    if (onBlockProp) onBlockProp();
+    else void blockPeer(conversation.peer);
   };
   const handleUnblock = (): void => {
     closeDetail();
-    onUnblock?.();
+    if (onUnblockProp) onUnblockProp();
+    else void unblockPeer(conversation.peer);
   };
 
   return (
@@ -171,10 +197,31 @@ export function ConversationView({
             <Text style={s.peerNpub} numberOfLines={1}>{shortNpub(npub)}</Text>
           </View>
         </Pressable>
+        <Pressable onPress={toggleSearch} hitSlop={8} style={s.searchBtn} accessibilityLabel="search-dm">
+          <Text style={[s.searchIcon, searchOpen && s.searchIconOn]}>🔍</Text>
+        </Pressable>
         <Pressable onPress={openDetail} hitSlop={8} style={s.moreBtn} accessibilityLabel="dm-menu">
           <Text style={s.moreDots}>⋯</Text>
         </Pressable>
       </View>
+
+      {/* In-conversation search bar (self-contained — see searchOpen). */}
+      {searchOpen && (
+        <View style={s.searchBar}>
+          <TextInput
+            style={s.searchInput}
+            value={searchText}
+            onChangeText={setSearchText}
+            placeholder="Search this conversation…"
+            placeholderTextColor={colors.textMuted}
+            autoFocus
+            returnKeyType="search"
+          />
+          <Pressable style={s.searchCancel} onPress={toggleSearch} hitSlop={6} accessibilityLabel="cancel-search">
+            <Text style={s.searchCancelText}>Cancel</Text>
+          </Pressable>
+        </View>
+      )}
 
       {/* Transcript — bottom-anchored (scrolls to the newest message on load + growth). */}
       <ScrollView
@@ -185,8 +232,10 @@ export function ConversationView({
           <Text style={s.emptyState}>
             🔒 This is the start of your encrypted conversation with {name}.
           </Text>
+        ) : visibleMessages.length === 0 ? (
+          <Text style={s.emptyState}>No messages match “{searchText.trim()}”.</Text>
         ) : (
-          conversation.messages.map(m => {
+          visibleMessages.map(m => {
             const mine = m.sender === selfPubkey;
             let quote: React.ReactNode;
             if (m.replyTo) {
@@ -325,15 +374,15 @@ export function ConversationView({
               />
             </View>
 
-            {blocked && onUnblock ? (
+            {blocked ? (
               <Pressable style={s.dangerRow} onPress={handleUnblock}>
                 <Text style={s.unblockLabel}>Unblock user</Text>
               </Pressable>
-            ) : !blocked && onBlock ? (
+            ) : (
               <Pressable style={s.dangerRow} onPress={handleBlock}>
                 <Text style={s.blockLabel}>🚫 Block user</Text>
               </Pressable>
-            ) : null}
+            )}
           </View>
         </View>
       </Modal>
@@ -393,6 +442,24 @@ const s = StyleSheet.create({
   peerNpub: {fontSize: 11, color: colors.link, fontFamily: 'monospace', lineHeight: 14},
   moreBtn: {paddingHorizontal: 6, paddingVertical: 2},
   moreDots: {fontSize: 20, lineHeight: 20, color: colors.textSecondary},
+  searchBtn: {paddingHorizontal: 6, paddingVertical: 2},
+  searchIcon: {fontSize: 15, opacity: 0.7},
+  searchIconOn: {opacity: 1},
+
+  // In-conversation search bar — matched to the app's global search bar.
+  searchBar: {
+    flexDirection: 'row', alignItems: 'center', gap: space.sm,
+    paddingHorizontal: space.md, paddingVertical: space.sm,
+    borderBottomWidth: 1, borderBottomColor: colors.border,
+  },
+  searchInput: {
+    flex: 1, backgroundColor: colors.surface, borderRadius: radius.md,
+    paddingHorizontal: space.md, paddingVertical: space.sm,
+    color: colors.textPrimary, fontSize: typeScale.body,
+    borderWidth: 1, borderColor: colors.borderLight,
+  },
+  searchCancel: {paddingHorizontal: space.sm},
+  searchCancelText: {color: colors.accent, fontSize: typeScale.body, fontWeight: weight.regular},
 
   // Transcript
   list: {paddingVertical: 14, paddingHorizontal: 12, flexGrow: 1},

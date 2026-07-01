@@ -28,8 +28,10 @@ import type {GradientSpec} from '../../media/gradient';
 import {gradientFromSeed} from '../../media/gradient';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
+import {Icon} from '../../ui/icons';
 import {isSourceMuted, toggleMute} from '../../notifications/notifications';
 import {GradientMaker} from '../../ui/GradientMaker';
+import {ReactionPicker} from './ReactionPicker';
 import {SpaceHeader, StatusPill, ChatBubble, ChannelComposer, QuotedReply, SwipeToReply, npubFor} from './primitives';
 import {BroadcastCard} from './BroadcastCard';
 import {ChannelEditorModal} from './ChannelEditorModal';
@@ -57,6 +59,9 @@ export interface GroupViewProps {
   gradient?: GradientSpec;
   /** Whether this group is a broadcast channel (only admins post top-level; others are audience). */
   broadcast?: boolean;
+  /** Admin-configured reaction emojis for this group's posts (from its parsed GroupMeta). When
+   * omitted/empty the view falls back to {@link GROUP_REACTION_EMOJIS}. */
+  reactions?: string[];
   members: string[];
   admins: string[];
   pending?: string[];
@@ -188,7 +193,7 @@ function EditGroupModal({
   onDelete,
 }: {
   visible: boolean;
-  initial: {name: string; about?: string; closed?: boolean; isPrivate?: boolean; gradient?: GradientSpec; seed: string};
+  initial: {name: string; about?: string; closed?: boolean; isPrivate?: boolean; gradient?: GradientSpec; reactions?: string[]; broadcast?: boolean; seed: string};
   isOwner?: boolean;
   onClose: () => void;
   onSave: (meta: GroupMeta) => void;
@@ -199,12 +204,22 @@ function EditGroupModal({
   const [closed, setClosed] = useState(initial.closed ?? false);
   const [isPrivate, setIsPrivate] = useState(initial.isPrivate ?? false);
   const [grad, setGrad] = useState<GradientSpec>(initial.gradient ?? gradientFromSeed(initial.seed));
+  const [reactions, setReactions] = useState<string[]>(initial.reactions ?? []);
   const [gradOpen, setGradOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const save = (): void => {
     if (!name.trim()) return;
-    onSave({name: name.trim(), about: about.trim() || undefined, closed, private: isPrivate, gradient: grad});
+    // Preserve broadcast (not exposed in this sheet) so editing other fields doesn't clear it.
+    onSave({
+      name: name.trim(),
+      about: about.trim() || undefined,
+      closed,
+      private: isPrivate,
+      gradient: grad,
+      broadcast: initial.broadcast,
+      reactions: reactions.length > 0 ? reactions : undefined,
+    });
     onClose();
   };
   return (
@@ -252,6 +267,17 @@ function EditGroupModal({
               <Text style={s.gradChevron}>›</Text>
             </Pressable>
           )}
+
+          {/* Reactions — the one-tap emoji set on every post in this group. */}
+          <View style={s.reactionBlock}>
+            <Text style={s.switchLabel}>Reactions</Text>
+            <Text style={s.switchHint}>
+              {reactions.length > 0 ? 'One-tap emoji shown on every post' : 'Reactions are off'}
+            </Text>
+            <View style={s.reactionPicker}>
+              <ReactionPicker value={reactions} onChange={setReactions} />
+            </View>
+          </View>
 
           <View style={s.sheetBtns}>
             <Pressable style={s.sheetCancel} onPress={onClose}>
@@ -439,7 +465,10 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     () => (channelFeed ? messages.slice().reverse() : messages),
     [messages, channelFeed],
   );
-  const reactionEmojis = props.reactionEmojis ?? GROUP_REACTION_EMOJIS;
+  // Prefer the group's admin-configured reaction set (parsed GroupMeta.reactions); fall back to an
+  // explicit reactionEmojis prop, then the standard default set for groups that never set one.
+  const configuredReactions = props.reactions && props.reactions.length > 0 ? props.reactions : undefined;
+  const reactionEmojis = configuredReactions ?? props.reactionEmojis ?? GROUP_REACTION_EMOJIS;
   // Comment counts + reaction tallies for the channel-card path, computed once per snapshot (mirrors
   // ChannelView). Cheap no-ops for plain group chats (channelFeed false → BroadcastCard not used).
   const commentCounts = useMemo(() => {
@@ -590,12 +619,20 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         }
       />
 
-      {/* Private channel banner (mockup: a sunken strip under the header) */}
+      {/* Private channel banner (mockup: a sunken strip under the header). A private, non-broadcast
+          space is END-TO-END ENCRYPTED — show the lock affordance so members know the relay can't
+          read it. (Broadcast spaces are public by design, so no lock.) */}
       {isPrivate && (
         <View style={s.privateBanner}>
           <Text style={s.privateBannerText}>
             🔐 Invite-only · {admins.length} admin{admins.length === 1 ? '' : 's'} · {members.length} member{members.length === 1 ? '' : 's'}
           </Text>
+          {!broadcast && (
+            <View style={s.encBadge} accessibilityLabel="encrypted-badge">
+              <Icon name="🔒" size={12} />
+              <Text style={s.encBadgeText}>Encrypted</Text>
+            </View>
+          )}
         </View>
       )}
 
@@ -843,7 +880,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
       {onEditGroup && (
         <EditGroupModal
           visible={editOpen}
-          initial={{name, about, closed, isPrivate, gradient, seed: groupId}}
+          initial={{name, about, closed, isPrivate, gradient, reactions: configuredReactions, broadcast, seed: groupId}}
           isOwner={isOwner}
           onClose={() => setEditOpen(false)}
           onSave={onEditGroup}
@@ -924,7 +961,9 @@ const s = StyleSheet.create({
   leaveBtn: {backgroundColor: colors.surface, borderRadius: radius.md, paddingVertical: 14, alignItems: 'center', borderWidth: 1, borderColor: colors.border},
   leaveBtnText: {color: colors.danger, fontSize: typeScale.body, fontWeight: weight.semibold},
   privateBanner: {flexDirection: 'row', alignItems: 'center', backgroundColor: colors.surfaceAlt, borderBottomWidth: 1, borderBottomColor: colors.border, paddingHorizontal: 16, paddingVertical: 9},
-  privateBannerText: {color: colors.textSecondary, fontSize: 12.5},
+  privateBannerText: {color: colors.textSecondary, fontSize: 12.5, flex: 1},
+  encBadge: {flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: colors.surface, borderRadius: radius.pill, paddingHorizontal: 8, paddingVertical: 3, borderWidth: 1, borderColor: colors.border},
+  encBadgeText: {color: colors.accent, fontSize: typeScale.micro, fontWeight: weight.bold},
   editingBar: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 14, paddingVertical: 8, backgroundColor: colors.surfaceAlt, borderTopWidth: 1, borderTopColor: colors.border},
   editingText: {fontSize: 13, color: colors.textSecondary, fontWeight: weight.semibold},
   editingCancel: {fontSize: 13, color: colors.accent, fontWeight: weight.semibold},
@@ -962,6 +1001,8 @@ const s = StyleSheet.create({
   switchRow: {flexDirection: 'row', alignItems: 'center', marginTop: space.md, gap: space.sm},
   switchLabel: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.semibold},
   switchHint: {color: colors.textMuted, fontSize: typeScale.caption, marginTop: 2},
+  reactionBlock: {marginTop: space.md},
+  reactionPicker: {marginTop: space.sm},
   gradRow: {flexDirection: 'row', alignItems: 'center', gap: space.sm, marginTop: space.md},
   gradChevron: {color: colors.textMuted, fontSize: 22, flexShrink: 0},
   gradEditor: {marginTop: space.md},

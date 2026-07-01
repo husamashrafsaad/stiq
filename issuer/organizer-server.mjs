@@ -12,7 +12,7 @@
  */
 
 import {createServer} from 'http';
-import {readFileSync, writeFileSync, existsSync} from 'fs';
+import {readFileSync, writeFileSync, existsSync, chmodSync, accessSync, constants as FS} from 'fs';
 import {fileURLToPath, pathToFileURL} from 'url';
 import {dirname, join} from 'path';
 import {timingSafeEqual, randomBytes} from 'crypto';
@@ -54,6 +54,20 @@ const RELAY_ONION  = resolveRelayOnion();
 // RELAY_WS to a directly-reachable ws (e.g. ws://127.0.0.1:3334 when co-located, or an SSH tunnel)
 // so the dashboard host — which has no Tor — can reach the relay.
 const RELAY_WS     = process.env.RELAY_WS || RELAY_ONION;
+// The co-located relay's config file — where its SECRETS live, incl. the Safe Browsing API key.
+// Both services run as the same 'stiq' user, so the dashboard rewrites it in place and the relay
+// hot-reloads it. This is a SECRET: it is written to the local config only, NEVER published to Nostr.
+const RELAY_CONFIG_PATH = process.env.STIQ_RELAY_CONFIG || '/etc/stiq-relay/config.json';
+function readRelayConfig() {
+  try { return JSON.parse(readFileSync(RELAY_CONFIG_PATH, 'utf8')); } catch { return null; }
+}
+function writeRelayConfig(cfg) {
+  writeFileSync(RELAY_CONFIG_PATH, JSON.stringify(cfg, null, 2) + '\n');
+  try { chmodSync(RELAY_CONFIG_PATH, 0o600); } catch { /* best-effort; mode may already be 600 */ }
+}
+function relayConfigWritable() {
+  try { accessSync(RELAY_CONFIG_PATH, FS.W_OK); return true; } catch { return false; }
+}
 const PEM_PATH     = join(__dirname, 'issuer_private.pem');
 const PUB_PATH     = join(__dirname, 'issuer_public.b64');
 const INVITES_PATH = join(__dirname, 'invites.json');
@@ -160,7 +174,7 @@ function saveMods(list) { writeFileSync(MODS_PATH, JSON.stringify(list, null, 2)
 
 // ── Tag policy ────────────────────────────────────────────────────────────────
 
-const DEFAULT_TAG_POLICY = {communityTags: [], pinCommunityTags: true, allowMemberTags: true};
+const DEFAULT_TAG_POLICY = {communityTags: [], pinCommunityTags: true, allowMemberTags: true, tagScopes: {}};
 
 function loadTagPolicy() {
   try { return existsSync(TAG_POLICY_PATH) ? JSON.parse(readFileSync(TAG_POLICY_PATH, 'utf8')) : DEFAULT_TAG_POLICY; }
@@ -195,25 +209,32 @@ function slug(s) {
 function hexColor(c, fallback) {
   return typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c) ? c : fallback;
 }
-/** Normalize a list of {id?,name,color} into unique-id'd entries (id derived from name when absent). */
-function sanitizeNamedColors(arr, fallbackName) {
+/** Coerce a post-type scope; anything unrecognized ⇒ 'all'. */
+function postScope(v) { return v === 'note' || v === 'article' ? v : 'all'; }
+/**
+ * Normalize a list of {id?,name,color} into unique-id'd entries (id derived from name when absent).
+ * When `withScope` is set (labels only), also carries a per-entry `appliesTo` post-type scope.
+ */
+function sanitizeNamedColors(arr, fallbackName, withScope) {
   const seen = new Set(), out = [];
   for (const x of Array.isArray(arr) ? arr : []) {
     const name = (typeof x?.name === 'string' && x.name.trim()) || fallbackName;
     let id = slug(x?.id) || slug(name) || fallbackName.toLowerCase();
     while (seen.has(id)) id += '-2';
     seen.add(id);
-    out.push({id, name, color: hexColor(x?.color, '#8a8f98')});
+    const entry = {id, name, color: hexColor(x?.color, '#8a8f98')};
+    if (withScope) entry.appliesTo = postScope(x?.appliesTo);
+    out.push(entry);
   }
   return out;
 }
 
 const DEFAULT_LABELS_CFG = [
-  {id: 'insight',    name: 'Insight',    color: '#6f90c0'},
-  {id: 'question',   name: 'Question',   color: '#9b8cc6'},
-  {id: 'discussion', name: 'Discussion', color: '#6fab90'},
-  {id: 'personal',   name: 'Personal',   color: '#c79583'},
-  {id: 'fun',        name: 'Fun',        color: '#bfa75e'},
+  {id: 'insight',    name: 'Insight',    color: '#6f90c0', appliesTo: 'all'},
+  {id: 'question',   name: 'Question',   color: '#9b8cc6', appliesTo: 'all'},
+  {id: 'discussion', name: 'Discussion', color: '#6fab90', appliesTo: 'all'},
+  {id: 'personal',   name: 'Personal',   color: '#c79583', appliesTo: 'all'},
+  {id: 'fun',        name: 'Fun',        color: '#bfa75e', appliesTo: 'all'},
 ];
 function loadLabels() {
   try { return existsSync(LABELS_PATH) ? JSON.parse(readFileSync(LABELS_PATH, 'utf8')) : DEFAULT_LABELS_CFG.slice(); }
@@ -224,6 +245,7 @@ function saveLabelsCfg(l) { writeFileSync(LABELS_PATH, JSON.stringify(l, null, 2
 const DEFAULT_POST_RULES_CFG = {
   note:    {min: 0, max: 280, labelRequired: false},
   article: {min: 0, max: 0,   labelRequired: false},
+  authorNoteMax: 280,
 };
 function ruleOf(o, dflt) {
   o = o || {};
@@ -231,9 +253,11 @@ function ruleOf(o, dflt) {
   return {min: n(o.min, dflt.min), max: n(o.max, dflt.max), labelRequired: o.labelRequired === true};
 }
 function sanitizePostRules(body) {
+  const anmx = body?.authorNoteMax;
   return {
     note:    ruleOf(body?.note,    DEFAULT_POST_RULES_CFG.note),
     article: ruleOf(body?.article, DEFAULT_POST_RULES_CFG.article),
+    authorNoteMax: Number.isFinite(anmx) && anmx >= 0 ? Math.floor(anmx) : DEFAULT_POST_RULES_CFG.authorNoteMax,
   };
 }
 function loadPostRules() {
@@ -630,19 +654,31 @@ const server = createServer(async (req, res) => {
   if (req.method === 'POST' && url.pathname === '/api/tag-policy') {
     try {
       const body = JSON.parse(await readBody(req));
+      const communityTags = (Array.isArray(body.communityTags) ? body.communityTags : [])
+        .filter(t => typeof t === 'string' && /^[a-z0-9_-]+$/i.test(t))
+        .map(t => t.toLowerCase());
+      // Per-tag post-type scope — only carry non-'all' entries, and only for current community tags.
+      const tagScopes = {};
+      if (body.tagScopes && typeof body.tagScopes === 'object') {
+        for (const t of communityTags) {
+          const s = postScope(body.tagScopes[t]);
+          if (s !== 'all') tagScopes[t] = s;
+        }
+      }
       const policy = {
-        communityTags: (Array.isArray(body.communityTags) ? body.communityTags : [])
-          .filter(t => typeof t === 'string' && /^[a-z0-9_-]+$/i.test(t))
-          .map(t => t.toLowerCase()),
+        communityTags,
         pinCommunityTags: body.pinCommunityTags !== false,
         allowMemberTags: body.allowMemberTags !== false,
         maxTags: Number.isFinite(body.maxTags) && body.maxTags > 0 ? Math.floor(body.maxTags) : 0,
+        tagScopes,
       };
       saveTagPolicy(policy);
       // Publish kind-30078 (d=stiq:tag-policy) so the relay enforces it and clients update live.
+      // `tsc` (per-tag scope) is ignored by the relay; the client uses it to scope composer chips.
       const event  = signConfig('stiq:tag-policy', [], JSON.stringify({
         ct: policy.communityTags, pin: policy.pinCommunityTags, mem: policy.allowMemberTags,
         max: policy.maxTags,
+        ...(Object.keys(tagScopes).length ? {tsc: tagScopes} : {}),
       }));
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, event});
@@ -674,10 +710,10 @@ const server = createServer(async (req, res) => {
   if (req.method === 'POST' && url.pathname === '/api/labels') {
     try {
       const body = JSON.parse(await readBody(req));
-      const labels = sanitizeNamedColors(body.labels, 'Label');
+      const labels = sanitizeNamedColors(body.labels, 'Label', true);
       saveLabelsCfg(labels);
       const event = signConfig('stiq:labels', [], JSON.stringify({
-        lbls: labels.map((l, i) => ({id: l.id, nm: l.name, c: l.color, o: i})),
+        lbls: labels.map((l, i) => ({id: l.id, nm: l.name, c: l.color, o: i, a: l.appliesTo})),
       }));
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, labels, event});
@@ -695,6 +731,7 @@ const server = createServer(async (req, res) => {
       const event = signConfig('stiq:post-rules', [], JSON.stringify({
         note:    {mn: rules.note.min,    mx: rules.note.max,    lr: rules.note.labelRequired},
         article: {mn: rules.article.min, mx: rules.article.max, lr: rules.article.labelRequired},
+        anmx: rules.authorNoteMax,
       }));
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, postRules: rules, event});
@@ -720,6 +757,37 @@ const server = createServer(async (req, res) => {
 
   // Permissions: GET current per-moderator scopes, POST to save + sign + publish kind-30078
   // stiq:permissions. signPermissions converts npubs → hex; the wire shape is {def, mods:{hex:[…]}}.
+  // Safe Browsing API key — a RELAY SECRET, NOT a signed Nostr event. Written straight into the
+  // co-located relay's config.json (same 'stiq' user); the relay hot-reloads it within ~10s. GET
+  // reports ONLY whether a key is set (never returns the key itself); POST sets or clears it.
+  if (req.method === 'GET' && url.pathname === '/api/safe-browsing') {
+    const cfg = readRelayConfig();
+    const key = cfg && typeof cfg.safe_browsing_api_key === 'string' ? cfg.safe_browsing_api_key : '';
+    return json(res, {
+      configured: key.length > 0,
+      hint: key ? `${key.slice(0, 4)}…${key.slice(-4)}` : '',
+      relayConfig: RELAY_CONFIG_PATH,
+      readable: cfg !== null,
+      writable: relayConfigWritable(),
+    });
+  }
+  if (req.method === 'POST' && url.pathname === '/api/safe-browsing') {
+    try {
+      const body = JSON.parse(await readBody(req));
+      const key = typeof body.key === 'string' ? body.key.trim() : '';
+      const cfg = readRelayConfig();
+      if (!cfg) {
+        return json(res, {error: `Can't read the relay config at ${RELAY_CONFIG_PATH}. Set STIQ_RELAY_CONFIG or check permissions.`}, 500);
+      }
+      if (key) cfg.safe_browsing_api_key = key;
+      else delete cfg.safe_browsing_api_key;
+      writeRelayConfig(cfg);
+      return json(res, {ok: true, configured: key.length > 0});
+    } catch (e) {
+      return json(res, {error: e.message}, e && e.code === 'EACCES' ? 500 : 400);
+    }
+  }
+
   if (req.method === 'GET' && url.pathname === '/api/permissions') {
     return json(res, loadPermissions());
   }

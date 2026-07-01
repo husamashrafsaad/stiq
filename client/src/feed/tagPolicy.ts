@@ -13,6 +13,8 @@
  *     (hard enforcement — events with out-of-policy tags are rejected at the relay).
  */
 
+import {coercePostScope, type PostScope} from './postRules';
+
 export const KIND_TAG_POLICY = 30078;
 export const TAG_POLICY_D_TAG = 'stiq:tag-policy';
 
@@ -25,6 +27,8 @@ export interface TagPolicy {
   allowMemberTags: boolean;
   /** Max `t` tags allowed on a single post. 0 = unlimited. Enforced client + relay side. */
   maxTags: number;
+  /** Per-community-tag post-type scope (composer-enforced). A tag absent from the map ⇒ 'all'. */
+  tagScopes: Record<string, PostScope>;
 }
 
 export const DEFAULT_TAG_POLICY: TagPolicy = {
@@ -32,6 +36,7 @@ export const DEFAULT_TAG_POLICY: TagPolicy = {
   pinCommunityTags: true,
   allowMemberTags: true,
   maxTags: 0,
+  tagScopes: {},
 };
 
 /** Compact on-wire shape (join code `tp` field + kind-30078 content). */
@@ -40,15 +45,34 @@ interface TagPolicyWire {
   pin?: boolean;
   mem?: boolean;
   max?: number;
+  /** Per-tag scope. Only non-'all' entries are carried (absent ⇒ 'all'). */
+  tsc?: Record<string, string>;
 }
 
 export function encodeTagPolicy(p: TagPolicy): TagPolicyWire {
-  return {ct: p.communityTags, pin: p.pinCommunityTags, mem: p.allowMemberTags, max: p.maxTags};
+  const tsc: Record<string, string> = {};
+  for (const [tag, scope] of Object.entries(p.tagScopes)) {
+    if (scope !== 'all') tsc[tag] = scope;
+  }
+  return {
+    ct: p.communityTags,
+    pin: p.pinCommunityTags,
+    mem: p.allowMemberTags,
+    max: p.maxTags,
+    ...(Object.keys(tsc).length ? {tsc} : {}),
+  };
 }
 
 export function parseTagPolicy(raw: unknown): TagPolicy | null {
   if (!raw || typeof raw !== 'object') return null;
   const w = raw as TagPolicyWire;
+  const tagScopes: Record<string, PostScope> = {};
+  if (w.tsc && typeof w.tsc === 'object') {
+    for (const [tag, scope] of Object.entries(w.tsc)) {
+      const s = coercePostScope(scope);
+      if (s !== 'all') tagScopes[tag] = s;
+    }
+  }
   return {
     communityTags: Array.isArray(w.ct)
       ? w.ct.filter((t): t is string => typeof t === 'string')
@@ -56,6 +80,7 @@ export function parseTagPolicy(raw: unknown): TagPolicy | null {
     pinCommunityTags: w.pin !== false,
     allowMemberTags: w.mem !== false,
     maxTags: typeof w.max === 'number' && w.max > 0 && Number.isFinite(w.max) ? Math.floor(w.max) : 0,
+    tagScopes,
   };
 }
 
