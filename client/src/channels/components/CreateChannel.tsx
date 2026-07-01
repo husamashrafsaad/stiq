@@ -16,6 +16,7 @@ import type {ChannelMetadata} from '../channels';
 import {GradientMaker} from '../../ui/GradientMaker';
 import {randomGradient, type GradientSpec} from '../../media/gradient';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
+import {ReactionPicker, DEFAULT_REACTION_PALETTE} from './ReactionPicker';
 import {colors, radius, type as typeScale, weight} from '../../ui/theme';
 
 export type NewSpaceKind = 'channel' | 'group';
@@ -80,12 +81,20 @@ export function CreateChannel({onCreate, managedAvailable = false, onBack}: Crea
   const [spaceType, setSpaceType] = useState<SpaceType>('public');
   const [broadcast, setBroadcast] = useState(false);
   const [grad, setGrad] = useState<GradientSpec>(() => randomGradient());
+  // Allowed one-tap reactions for the new space (the same set drives ChannelMetadata.reactions for
+  // channels and GroupMeta.reactions for groups). Pre-seeded with the full palette; deselect to trim.
+  const [reactions, setReactions] = useState<string[]>(() => [...DEFAULT_REACTION_PALETTE]);
 
   const selected = TYPES.find(t => t.type === spaceType) ?? TYPES[0]!;
 
   const create = (): void => {
     if (!name.trim()) return;
-    const meta: ChannelMetadata = {name: name.trim(), about: about.trim() || undefined, gradient: grad};
+    const meta: ChannelMetadata = {
+      name: name.trim(),
+      about: about.trim() || undefined,
+      gradient: grad,
+      reactions: reactions.length > 0 ? reactions : undefined,
+    };
     if (spaceType === 'public') {
       onCreate(meta, 'channel');
     } else if (spaceType === 'private') {
@@ -97,6 +106,7 @@ export function CreateChannel({onCreate, managedAvailable = false, onBack}: Crea
     setAbout('');
     setBroadcast(false);
     setGrad(randomGradient());
+    setReactions([...DEFAULT_REACTION_PALETTE]);
   };
 
   return (
@@ -167,6 +177,17 @@ export function CreateChannel({onCreate, managedAvailable = false, onBack}: Crea
         <Text style={s.eyebrow}>COLOUR</Text>
         <View style={s.card}>
           <GradientMaker value={grad} onChange={setGrad} previewSize={84} />
+        </View>
+
+        {/* Reactions — the one-tap emoji set members can add to every post here. */}
+        <Text style={s.eyebrow}>REACTIONS</Text>
+        <View style={s.card}>
+          <Text style={s.reactionHint}>
+            {reactions.length > 0
+              ? 'These emoji appear as one-tap reactions on every post.'
+              : 'Reactions are off — members can still comment.'}
+          </Text>
+          <ReactionPicker value={reactions} onChange={setReactions} />
         </View>
 
         {/* Name */}
@@ -262,6 +283,7 @@ const s = StyleSheet.create({
 
   // Colour / inputs
   card: {backgroundColor: colors.surface, borderRadius: 12, padding: 14, borderWidth: 1, borderColor: colors.border, marginBottom: 20},
+  reactionHint: {color: colors.textMuted, fontSize: 12.5, lineHeight: 18, marginBottom: 12},
   input: {color: colors.textPrimary, fontSize: 15, backgroundColor: colors.surface, borderRadius: 10, paddingVertical: 11, paddingHorizontal: 13, borderWidth: 1, borderColor: colors.border, marginBottom: 16},
   inputMultiline: {minHeight: 64, textAlignVertical: 'top'},
 

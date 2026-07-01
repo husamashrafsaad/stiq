@@ -9,6 +9,7 @@ import type {CommentNode} from '../../../feed/thread';
 import type {GradientSpec} from '../../../media/gradient';
 import {GradientAvatar} from '../../../ui/GradientAvatar';
 import {decodeNameHeader} from '../../../profile/displayName';
+import {paragraphAlign} from '../../../ui/textDirection';
 import {colors} from '../../tokens';
 import {npubFor, shortNpub, relTimeShort} from './format';
 
@@ -44,7 +45,8 @@ export function CommentThread({
                   <Text style={s.authorNpub} numberOfLines={1}>{shortNpub(npub, 10, 4)}</Text>
                   <Text style={s.time}>{relTimeShort(node.event.created_at)}</Text>
                 </View>
-                <Text style={s.content}>{body}</Text>
+                {/* Comment body is user content → align to its first-strong direction. */}
+                <Text style={[s.content, paragraphAlign(body)]}>{body}</Text>
               </View>
             </View>
             {canModerate && onModerate && (

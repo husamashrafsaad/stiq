@@ -28,7 +28,7 @@ export function AuthorHeader({
     <View style={s.row}>
       <GradientAvatar gradient={gradient} seed={npub} size={size} />
       {name ? <Text style={s.name} numberOfLines={1}>{name}</Text> : null}
-      <Text style={s.npub} numberOfLines={1}>{shortNpub(npub)}</Text>
+      <Text style={s.npub} numberOfLines={1} ellipsizeMode="middle">{shortNpub(npub)}</Text>
       {trailing ? <View style={s.trailing}>{trailing}</View> : null}
     </View>
   );

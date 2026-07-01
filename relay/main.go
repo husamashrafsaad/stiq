@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/stiq/relay/internal/config"
 	"github.com/stiq/relay/internal/relayapp"
@@ -97,25 +98,60 @@ func main() {
 		w.Header().Set("Content-Type", "text/plain")
 		fmt.Fprintln(w, "ok")
 	})
-	// Safe Browsing reputation proxy (POST /safebrowsing): only registered when an API key is
-	// configured (config.json safe_browsing_api_key or the SAFE_BROWSING_API_KEY env var). The
-	// relay forwards 4-byte URL-hash prefixes to Google over Tor's SOCKS port (STIQ_TOR_SOCKS,
-	// default 127.0.0.1:9050) — see internal/safebrowsing.
-	sbKey := cfg.SafeBrowsingAPIKey
-	if sbKey == "" {
-		sbKey = os.Getenv("SAFE_BROWSING_API_KEY")
+	// Safe Browsing reputation proxy (POST /safebrowsing). ALWAYS registered; it self-disables
+	// (503) until an API key is set. The key comes from config.json's safe_browsing_api_key (or the
+	// SAFE_BROWSING_API_KEY env var) and forwards 4-byte URL-hash prefixes to Google over Tor's
+	// SOCKS port (STIQ_TOR_SOCKS, default 127.0.0.1:9050). A background watcher hot-reloads the key
+	// when the organizer dashboard rewrites config.json — no relay restart needed.
+	socks := os.Getenv("STIQ_TOR_SOCKS")
+	if socks == "" {
+		socks = "127.0.0.1:9050"
 	}
-	if sbKey != "" {
-		socks := os.Getenv("STIQ_TOR_SOCKS")
-		if socks == "" {
-			socks = "127.0.0.1:9050"
-		}
-		mux.Handle("/safebrowsing", safebrowsing.New(sbKey, socks))
-	}
+	sbService := safebrowsing.New(resolveSafeBrowsingKey(cfg), socks)
+	mux.Handle("/safebrowsing", sbService)
+	go watchSafeBrowsingKey(path, sbService)
+
 	// Everything else (WebSocket upgrades + NIP-11 GET) goes to khatru.
 	mux.Handle("/", relay)
 
 	if err := http.ListenAndServe(cfg.Listen, mux); err != nil {
 		log.Fatal(err)
+	}
+}
+
+// resolveSafeBrowsingKey returns the Safe Browsing API key from config.json, falling back to the
+// SAFE_BROWSING_API_KEY env var. Empty means the feature is disabled.
+func resolveSafeBrowsingKey(cfg config.Config) string {
+	if cfg.SafeBrowsingAPIKey != "" {
+		return cfg.SafeBrowsingAPIKey
+	}
+	return os.Getenv("SAFE_BROWSING_API_KEY")
+}
+
+// watchSafeBrowsingKey polls the config file's mtime and hot-swaps the Safe Browsing key when it
+// changes, so the organizer dashboard can enable/disable/rotate the key by rewriting config.json
+// without a relay restart (the dashboard runs as the same user but is non-root and can't signal us).
+func watchSafeBrowsingKey(configPath string, svc *safebrowsing.Service) {
+	stat := func() (time.Time, bool) {
+		fi, err := os.Stat(configPath)
+		if err != nil {
+			return time.Time{}, false
+		}
+		return fi.ModTime(), true
+	}
+	last, _ := stat()
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		mod, ok := stat()
+		if !ok || !mod.After(last) {
+			continue
+		}
+		last = mod
+		newCfg, err := config.Load(configPath)
+		if err != nil {
+			continue
+		}
+		svc.SetKey(resolveSafeBrowsingKey(newCfg))
 	}
 }
