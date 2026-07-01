@@ -20,6 +20,7 @@ import {
 } from 'react-native';
 import {nip19} from 'nostr-tools';
 import {colors, radius, space, type as typeScale} from '../../ui/theme';
+import {paragraphAlign} from '../../ui/textDirection';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import type {GradientSpec} from '../../media/gradient';
 import type {DraftStoreApi, Draft} from '../drafts';
@@ -267,6 +268,9 @@ export function ComposerScreen({
   // The composer is an inline panel pinned atop the feed (No.3) — NOT a full page. It grows with
   // content up to a bounded height, then its body scrolls internally so the feed stays usable below.
   const maxPanelHeight = Math.round(Dimensions.get('window').height * 0.66);
+  // Auto-flip the short prose inputs (title, CW, tag) to their text's direction (first strong char).
+  // The body uses the WYSIWYG RichEditor, which manages its own input, so it isn't flipped here.
+  const titleDir = paragraphAlign(title);
   return (
     <View style={[s.inlineRoot, {maxHeight: maxPanelHeight}]}>
       {/* Header */}
@@ -312,7 +316,7 @@ export function ComposerScreen({
           {titleShown ? (
             <View style={s.titleRow}>
               <TextInput
-                style={s.titleInput}
+                style={[s.titleInput, titleDir]}
                 placeholder="Title…"
                 placeholderTextColor={colors.textMuted}
                 value={title}
@@ -406,7 +410,7 @@ export function ComposerScreen({
           {/* Content warning reason (NIP-36) */}
           {cwMode && (
             <TextInput
-              style={s.cwInput}
+              style={[s.cwInput, paragraphAlign(cwText)]}
               placeholder="Content warning reason (optional)…"
               placeholderTextColor={colors.textMuted}
               value={cwText}
@@ -471,7 +475,7 @@ export function ComposerScreen({
             {tagPolicy.allowMemberTags && (
               <View style={s.tagInputRow}>
                 <TextInput
-                  style={s.tagInput}
+                  style={[s.tagInput, paragraphAlign(tagDraft)]}
                   placeholder="Add a custom tag…"
                   placeholderTextColor={colors.textMuted}
                   value={tagDraft}
@@ -566,7 +570,7 @@ export function ComposerScreen({
             <Pressable style={s.linkDialog} onPress={() => {}}>
               <Text style={s.linkDialogTitle}>Insert link</Text>
               <TextInput
-                style={s.linkDialogInput}
+                style={[s.linkDialogInput, paragraphAlign(linkTitle)]}
                 placeholder="Title (shown in the post)"
                 placeholderTextColor={colors.textMuted}
                 value={linkTitle}

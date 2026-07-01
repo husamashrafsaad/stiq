@@ -29,6 +29,7 @@ import {safeNpubEncode} from '../../util/npub';
 import {relTimeShort} from '../../ui/relTime';
 import {colors, space, radius, type as typeScale, fontSerif, weight} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
+import {paragraphAlign, rtlVerticalFix} from '../../ui/textDirection';
 import {Icon} from '../../ui/icons';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import Clipboard from '@react-native-clipboard/clipboard';
@@ -271,6 +272,8 @@ export interface MainScreenProps {
   lockedPostIds?: readonly string[];
   /** Post ids a moderator has pinned to the top of the feed. */
   pinnedPostIds?: readonly string[];
+  /** Pull-to-refresh: re-run the NIP-77 feed reconciliation against the relay. Resolves when done. */
+  onRefreshFeed?: () => Promise<void>;
 }
 
 export function MainScreen({
@@ -385,24 +388,40 @@ export function MainScreen({
   onModeratorPin,
   lockedPostIds = [],
   pinnedPostIds = [],
+  onRefreshFeed,
 }: MainScreenProps): React.JSX.Element {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [keyBackupOpen, setKeyBackupOpen] = useState(false);
   const [tab, setTab] = useState<Tab>('feed');
   const feedListRef = useRef<FlatList<FeedItem>>(null);
   const feedScroll = useScrollChrome();
-  const [sort, setSort] = useState<SortMode>('hot');
-  // Persist the chosen sort across restarts (the chips never reorder — only the ✓ moves).
+  const [sort, setSort] = useState<SortMode>('new');
+  // Persist the chosen sort across restarts (the active mode is always the LEFT chip).
   useEffect(() => {
     void AsyncStorage.getItem(SORT_STORAGE_KEY).then(v => {
-      if (v === 'hot' || v === 'new' || v === 'top') setSort(v);
+      if (v === 'hot' || v === 'new') setSort(v);
     });
   }, []);
   const changeSort = useCallback((m: SortMode) => {
     setSort(m);
     void AsyncStorage.setItem(SORT_STORAGE_KEY, m);
   }, []);
+  // 'Top' is a SEARCH-ONLY sort: it lives in its own (non-persisted) state so it can never leak into
+  // the feed sort, which is constrained to New/Rising and remembered across restarts.
+  const [searchSort, setSearchSort] = useState<SortMode>('top');
   const [feedLimit, setFeedLimit] = useState(25);
+  // Pull-to-refresh spinner state: true while a manual NIP-77 feed resync is in flight.
+  const [refreshing, setRefreshing] = useState(false);
+  const handleRefresh = useCallback(() => {
+    setRefreshing(true);
+    void (async () => {
+      try {
+        await onRefreshFeed?.();
+      } finally {
+        setRefreshing(false);
+      }
+    })();
+  }, [onRefreshFeed]);
   // Multi-select tag filter (AND). Selected tags are kept in selection order and rendered first.
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
 
@@ -552,11 +571,14 @@ export function MainScreen({
   );
   const arranged = useMemo(() => {
     if (!onFeedTab) return searched;
-    const base = arrangeFeed(searched, {tags: selectedTags, sort}, undefined, ranking);
-    // Moderator-pinned posts float to the top regardless of the active hot/new sort.
+    // Feed bar sorts by New/Rising; while searching, the search bar's own sort (which may be Top)
+    // applies instead. Keeping them separate is what stops Top from leaking back into the feed.
+    const activeSort = searchActive ? searchSort : sort;
+    const base = arrangeFeed(searched, {tags: selectedTags, sort: activeSort}, undefined, ranking);
+    // Moderator-pinned posts float to the top regardless of the active sort.
     if (!pinnedSet.size) return base;
     return [...base.filter(i => pinnedSet.has(i.id)), ...base.filter(i => !pinnedSet.has(i.id))];
-  }, [onFeedTab, searched, selectedTags, sort, pinnedSet]);
+  }, [onFeedTab, searched, selectedTags, sort, searchSort, searchActive, pinnedSet]);
   // Paginated slice of arranged — default 25 items, "Load more" adds 25 at a time.
   const pagedItems = useMemo(() => arranged.slice(0, feedLimit), [arranged, feedLimit]);
   const hasMoreFeed = onFeedTab && arranged.length > feedLimit;
@@ -791,7 +813,7 @@ export function MainScreen({
         showsHorizontalScrollIndicator={false}
         style={styles.sortbar}
         contentContainerStyle={styles.sortbarContent}>
-        {(['hot', 'new'] as SortMode[]).map((mode: SortMode) => (
+        {((sort === 'new' ? ['new', 'hot'] : ['hot', 'new']) as SortMode[]).map((mode: SortMode) => (
           <Pressable
             key={mode}
             style={[styles.schip, sort === mode && styles.schipActive]}
@@ -1174,14 +1196,13 @@ export function MainScreen({
                 </Text>
               </Pressable>
               <View style={styles.filterSep} />
-              {(['hot', 'new', 'top'] as SortMode[])
-                .sort((a: SortMode) => (a === sort ? -1 : 1))
+              {[searchSort, ...(['hot', 'new', 'top'] as SortMode[]).filter(m => m !== searchSort)]
                 .map((mode: SortMode) => (
                   <Pressable
                     key={mode}
-                    style={[styles.sortChip, sort === mode && styles.sortChipActive]}
-                    onPress={() => changeSort(mode)}>
-                    <Text style={[styles.sortChipText, sort === mode && styles.sortChipTextActive]}>
+                    style={[styles.sortChip, searchSort === mode && styles.sortChipActive]}
+                    onPress={() => setSearchSort(mode)}>
+                    <Text style={[styles.sortChipText, searchSort === mode && styles.sortChipTextActive]}>
                       {mode === 'hot' ? 'Rising' : mode === 'new' ? 'New' : 'Top'}
                     </Text>
                   </Pressable>
@@ -1207,14 +1228,17 @@ export function MainScreen({
               })}
             </ScrollView>
           )}
-          {/* Sort + composer pinned above the scrolling feed (search mode swaps in its own chrome). */}
-          {!searchActive && feedChrome}
+          {/* FIX 5: the sort/tag bar + composer ride as the list header so they scroll AWAY with
+              content (and reappear at the top) instead of staying pinned. Search mode swaps in its
+              own chrome above, so the header is suppressed while searching. */}
           <FeedList
             ref={feedListRef}
             items={pagedItems}
             labels={labels}
-            header={null}
+            header={searchActive ? null : feedChrome}
             footer={loadMoreFooter}
+            refreshing={refreshing}
+            onRefresh={onRefreshFeed ? handleRefresh : undefined}
             sendStatus={sendStatus}
             onScroll={feedScroll.onScroll}
             onVote={onVote}
@@ -1313,18 +1337,25 @@ export function MainScreen({
             onMuteAuthor={() => { /* parity with the post menu; personal mute not yet wired */ }}
             onReportComment={ev => onReportPost?.(ev.id, ev.pubkey)}
             listHeader={(() => {
-              const isTweetPost = !openPost.title && !openPost.voice && openPost.content.length <= 140;
+              // FIX 4: openPost is a STALE snapshot captured when the post opened — voting updates
+              // the live `feed` array, not openPost, so the detail ✦/counters must read from the
+              // CURRENT item. Re-derive it each render (a cheap find; feed.items changes once per
+              // snapshot). Stable fields (id/authorPubkey/title) are identical, so falling back to
+              // openPost when the post has scrolled out of the cache is safe.
+              const livePost = feed.items.find(p => p.id === openPost.id) ?? openPost;
+              const isTweetPost = !livePost.title && !livePost.voice && livePost.content.length <= 140;
               const detailName = onGetProfile?.(openPost.authorPubkey)?.name?.trim();
               const detailGrad = onGetProfile?.(openPost.authorPubkey)?.gradient;
               const detailNpub = `${openPost.author.slice(0, 12)}…${openPost.author.slice(-4)}`;
               const detailWhen = relTimeShort(openPost.createdAt);
-              const lblMeta = openPost.label ? labelMetaFor(openPost.label, labels) : null;
+              const lblMeta = livePost.label ? labelMetaFor(livePost.label, labels) : null;
               const isAuthor = currentUserPubkey === openPost.authorPubkey;
               const noteText = pinnedHistory?.latest?.content?.trim();
               const openEmbed = openEmbedTarget;
-              // FIX 2D/5A: shared ✦ vote pill + 💬 reply counter for both detail layouts.
-              const detailVoted = openPost.myVote === 'up';
-              const detailScoreText = openPost.score > 0 ? `+${openPost.score}` : `${openPost.score}`;
+              // FIX 2D/5A/4: shared ✦ vote pill + 💬 reply counter for both detail layouts, read
+              // from the LIVE item so a tap immediately highlights ✦ and bumps the count.
+              const detailVoted = livePost.myVote === 'up';
+              const detailScoreText = livePost.score > 0 ? `+${livePost.score}` : `${livePost.score}`;
               const detailCounters = (
                 <View style={styles.detailCounters}>
                   <Pressable
@@ -1337,7 +1368,7 @@ export function MainScreen({
                   </Pressable>
                   <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
                     <Icon name="💬" size={14} />
-                    <Text style={styles.detailReplies}>{`${openPost.commentCount ?? 0}`}</Text>
+                    <Text style={styles.detailReplies}>{`${livePost.commentCount ?? 0}`}</Text>
                   </View>
                 </View>
               );
@@ -1371,7 +1402,7 @@ export function MainScreen({
                     </>
                   ) : (
                     <>
-                      {openPost.title ? <Text style={styles.pvTitle}>{openPost.title}</Text> : null}
+                      {livePost.title ? <Text style={[styles.pvTitle, paragraphAlign(livePost.title ?? ''), rtlVerticalFix(livePost.title ?? '')]}>{livePost.title}</Text> : null}
                       <Pressable
                         style={styles.byline}
                         onPress={() => onGetProfile && setOpenProfile(onGetProfile(openPost.authorPubkey))}
@@ -1460,7 +1491,7 @@ export function MainScreen({
                           )}
                         </View>
                         {noteText ? (
-                          <Text style={styles.noteBody}>{noteText}</Text>
+                          <Text style={[styles.noteBody, paragraphAlign(noteText)]}>{noteText}</Text>
                         ) : (
                           <Text style={styles.noteEmpty}>No note yet — add context, a correction, or an update for readers.</Text>
                         )}
@@ -1654,6 +1685,7 @@ export function MainScreen({
           isPrivate={onGetGroupState?.(openGroupId)?.private}
           gradient={onGetGroupState?.(openGroupId)?.gradient}
           broadcast={onGetGroupState?.(openGroupId)?.broadcast}
+          reactions={onGetGroupState?.(openGroupId)?.reactions}
           members={onGetGroupMembers?.(openGroupId) ?? []}
           admins={onGetGroupAdmins?.(openGroupId) ?? []}
           pending={onGetGroupPending?.(openGroupId) ?? []}
@@ -2309,10 +2341,10 @@ const styles = StyleSheet.create({
   noteWrap: {padding: 20},
   note: {
     backgroundColor: colors.surfaceAlt, borderWidth: 1, borderColor: colors.border,
-    borderLeftWidth: 3, borderLeftColor: colors.accent, borderRadius: 10,
+    borderLeftWidth: 3, borderLeftColor: colors.accent, borderRadius: 8,
     paddingHorizontal: 17, paddingTop: 15, paddingBottom: 16,
   },
-  noteEditing: {backgroundColor: colors.surface, borderColor: colors.accentSoft},
+  noteEditing: {backgroundColor: colors.surface, borderColor: colors.accentSoft, borderRadius: 8},
   noteTop: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 9},
   noteLabelRow: {flexDirection: 'row', alignItems: 'center', gap: 7},
   noteLabel: {fontSize: 11, fontWeight: '700', letterSpacing: 0.99, color: colors.accent},

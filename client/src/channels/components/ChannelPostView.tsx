@@ -22,6 +22,7 @@ import type {NostrEventSummary} from '../../ui/NostrLinkPreview';
 import type {GradientSpec} from '../../media/gradient';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {decodeNameHeader} from '../../profile/displayName';
+import {dirAlign, firstStrongDir, splitParagraphs} from '../../ui/textDirection';
 import {colors} from '../../ui/theme';
 import {MessageBody, ReactionChips} from './primitives';
 import {tallyEmojiReactions, type EmojiTally} from '../reactions';
@@ -201,7 +202,9 @@ function PostCommentComposer({
         <Text style={s.bookmarkGlyph}>🔖</Text>
       </Pressable>
       <TextInput
-        style={s.composerInput}
+        // Auto-flip the comment field to its FIRST paragraph's direction. RN can't align individual
+        // paragraphs differently within one TextInput, so the field follows its first paragraph.
+        style={[s.composerInput, dirAlign(firstStrongDir(splitParagraphs(draft)[0] ?? draft))]}
         value={draft}
         onChangeText={setDraft}
         placeholder="Add a comment…"

@@ -11,6 +11,7 @@ import {bytesToHex} from '../util/hex';
 import {KeyStore, type SecureKeyStore, type SecureStorage, type UnsignedEvent} from './keystore';
 import {createDmSeal, mineGiftWrap, readInbox, type DirectMessage} from '../dm/dm';
 import {DM_POW_DIFFICULTY} from '../config';
+import {buildKeyDelivery, unwrapKeyFromSender} from '../channels/groupCrypto';
 
 const RELAY_ITEM = 'stiq.identity.relay';
 const CRED_TOKEN_ITEM = 'stiq.identity.cred.token';
@@ -94,6 +95,31 @@ export class Identity {
    */
   exportPrivkey(): Promise<string> {
     return this.store.useSecretKey(sk => bytesToHex(sk));
+  }
+
+  /**
+   * Build a SIGNED private-space key-delivery event (kind 30079) wrapping `key` (epoch `epoch`) of
+   * space `spaceId` to one member. The secret key is used transiently to derive the NIP-44
+   * conversation key and is scrubbed afterwards (mirrors sealDM). Only the member's sk can unwrap.
+   */
+  async wrapSpaceKeyFor(
+    spaceId: string,
+    epoch: number,
+    key: Uint8Array,
+    memberPubkey: string,
+  ): Promise<Event> {
+    const unsigned = await this.store.useSecretKey(sk =>
+      buildKeyDelivery(spaceId, epoch, key, sk, memberPubkey),
+    );
+    return this.store.sign(unsigned);
+  }
+
+  /**
+   * Unwrap a space key a sender wrapped for us (from a kind-30079 delivery). Returns the 32-byte
+   * key; throws if not addressed to us or tampered. The secret key is transient + scrubbed.
+   */
+  unwrapSpaceKey(blob: string, senderPubkey: string): Promise<Uint8Array> {
+    return this.store.useSecretKey(sk => unwrapKeyFromSender(blob, sk, senderPubkey));
   }
 
   async reset(): Promise<void> {

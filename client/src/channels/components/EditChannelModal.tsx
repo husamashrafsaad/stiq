@@ -12,6 +12,7 @@ import React, {useState} from 'react';
 import {Modal, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {GradientMaker} from '../../ui/GradientMaker';
+import {ReactionPicker} from './ReactionPicker';
 import {gradientFromSeed, type GradientSpec} from '../../media/gradient';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 
@@ -22,6 +23,8 @@ export interface EditChannelValues {
   closed: boolean;
   private: boolean;
   gradient: GradientSpec;
+  /** Allowed one-tap reaction emojis (empty = none). */
+  reactions: string[];
 }
 
 export interface EditChannelModalProps {
@@ -34,6 +37,8 @@ export interface EditChannelModalProps {
     closed?: boolean;
     isPrivate?: boolean;
     gradient?: GradientSpec;
+    /** Currently-configured reaction emojis (pre-populates the picker). */
+    reactions?: string[];
     /** Seed for the fallback gradient when none is set yet. */
     seed: string;
   };
@@ -59,12 +64,13 @@ export function EditChannelModal({
   const [closed, setClosed] = useState(initial.closed ?? false);
   const [isPrivate, setIsPrivate] = useState(initial.isPrivate ?? false);
   const [grad, setGrad] = useState<GradientSpec>(initial.gradient ?? gradientFromSeed(initial.seed));
+  const [reactions, setReactions] = useState<string[]>(initial.reactions ?? []);
   const [gradOpen, setGradOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const save = (): void => {
     if (!name.trim()) return;
-    onSave({name: name.trim(), about: about.trim() || undefined, closed, private: isPrivate, gradient: grad});
+    onSave({name: name.trim(), about: about.trim() || undefined, closed, private: isPrivate, gradient: grad, reactions});
     onClose();
   };
 
@@ -133,6 +139,17 @@ export function EditChannelModal({
             </Pressable>
           )}
 
+          {/* Reactions — the one-tap emoji set on every post (all channel kinds). */}
+          <View style={s.reactionBlock}>
+            <Text style={s.switchLabel}>Reactions</Text>
+            <Text style={s.switchHint}>
+              {reactions.length > 0 ? 'One-tap emoji shown on every post' : 'Reactions are off'}
+            </Text>
+            <View style={s.reactionPicker}>
+              <ReactionPicker value={reactions} onChange={setReactions} />
+            </View>
+          </View>
+
           <View style={s.sheetBtns}>
             <Pressable style={s.sheetCancel} onPress={onClose}>
               <Text style={s.sheetCancelText}>Cancel</Text>
@@ -169,6 +186,8 @@ const s = StyleSheet.create({
   switchRow: {flexDirection: 'row', alignItems: 'center', marginTop: space.md, gap: space.sm},
   switchLabel: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.semibold},
   switchHint: {color: colors.textMuted, fontSize: typeScale.caption, marginTop: 2},
+  reactionBlock: {marginTop: space.md},
+  reactionPicker: {marginTop: space.sm},
   gradRow: {flexDirection: 'row', alignItems: 'center', gap: space.sm, marginTop: space.md},
   gradChevron: {color: colors.textMuted, fontSize: 22, flexShrink: 0},
   gradEditor: {marginTop: space.md},

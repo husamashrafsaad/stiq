@@ -9,6 +9,7 @@ import type {NostrEventSummary} from '../../../ui/NostrLinkPreview';
 import {RichText} from '../../../feed/components/RichText';
 import {LinkChip} from '../../../ui/LinkChip';
 import {decodeNameHeader} from '../../../profile/displayName';
+import {paragraphAlign} from '../../../ui/textDirection';
 import {colors, ctType} from '../../tokens';
 import {ReferencedCard} from './ReferencedCard';
 
@@ -50,7 +51,9 @@ export function MessageBody({
 
   return (
     <View>
-      {textOnly.trim().length > 0 && <RichText content={textOnly} style={s.text} />}
+      {/* RichText applies per-paragraph direction internally; we also pass the message's own
+          first-strong alignment so a single-line channel message aligns correctly. */}
+      {textOnly.trim().length > 0 && <RichText content={textOnly} style={[s.text, paragraphAlign(textOnly)]} />}
       {httpLinks.map((p, i) => (p.type === 'link' ? <LinkChip key={i} url={p.url} /> : null))}
       {nostrLinks.map((p, i) =>
         p.type === 'nostr' ? (

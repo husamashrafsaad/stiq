@@ -125,6 +125,15 @@ export class RelayClient {
   private negNeed: string[] = [];
   private negTimer?: ReturnType<typeof setTimeout>;
 
+  // ── Manual pull-to-refresh resync (separate from the connection-level initial sync) ──
+  /** Resolver for an in-flight resyncFeed() round; cleared (and called) when the round settles. */
+  private resyncResolve?: () => void;
+  /** Watchdog so a stalled resync round still resolves and releases the spinner. */
+  private resyncTimer?: ReturnType<typeof setTimeout>;
+  /** When the legacy (non-negentropy) resync REQ is in flight, the sub id awaiting its EOSE. */
+  private resyncEoseSubId?: string;
+  private resyncSeq = 0;
+
   constructor(
     private readonly socket: RelaySocket,
     private readonly store: EventStore,
@@ -363,6 +372,7 @@ export class RelayClient {
     if (this.pendingSubs.delete(this.negSubId) && this.pendingSubs.size === 0) {
       this.markSynced();
     }
+    this.settleResync(); // a manual resync round (if any) is now complete
   }
 
   /**
@@ -392,6 +402,7 @@ export class RelayClient {
     if (this.pendingSubs.delete(this.negSubId) && this.pendingSubs.size === 0) {
       this.markSynced();
     }
+    this.settleResync(); // release a manual resync round if one was driving this session
   }
 
   private clearNegTimer(): void {
@@ -406,6 +417,76 @@ export class RelayClient {
     this.clearNegTimer();
     this.neg = null;
     this.negNeed = [];
+  }
+
+  /** Resolve an in-flight resyncFeed() promise (if any) exactly once and clear its watchdog. */
+  private settleResync(): void {
+    if (this.resyncTimer !== undefined) {
+      clearTimeout(this.resyncTimer);
+      this.resyncTimer = undefined;
+    }
+    // Close the legacy resync REQ (if one is open) on BOTH normal completion AND watchdog timeout, so
+    // a slow relay that EOSEs after the watchdog fired can't leave the sub open in knownSubIds forever
+    // (each timed-out pull would otherwise leak one relay sub + ingest its EVENTs indefinitely).
+    const eoseSub = this.resyncEoseSubId;
+    this.resyncEoseSubId = undefined;
+    if (eoseSub !== undefined) {
+      this.knownSubIds.delete(eoseSub);
+      try { this.socket.send(closeMessage(eoseSub)); } catch { /* socket gone */ }
+    }
+    const resolve = this.resyncResolve;
+    this.resyncResolve = undefined;
+    resolve?.();
+  }
+
+  /**
+   * Manual pull-to-refresh: re-run the feed reconciliation against the relay NOW (independent of
+   * the automatic open/reconnect sync), resolving when the round completes. With NIP-77 enabled it
+   * re-opens a negentropy session on the feed sub and fetches the missing-id delta; otherwise it
+   * re-issues the legacy incremental feed REQ and resolves on its EOSE. A watchdog guarantees the
+   * promise always settles (so the spinner can't hang) even if the relay never replies.
+   *
+   * Coalesces: a resync requested while one is already in flight piggybacks on the same round.
+   */
+  resyncFeed(timeoutMs = 8_000): Promise<void> {
+    // Already running — share the in-flight round rather than opening a second session.
+    if (this.resyncResolve) {
+      return new Promise<void>(resolve => {
+        const prev = this.resyncResolve!;
+        this.resyncResolve = () => { prev(); resolve(); };
+      });
+    }
+    return new Promise<void>(resolve => {
+      this.resyncResolve = resolve;
+      // Watchdog: always release the spinner, even if the relay goes silent mid-round.
+      this.resyncTimer = setTimeout(() => this.settleResync(), timeoutMs);
+      (this.resyncTimer as {unref?: () => void}).unref?.();
+      try {
+        if (this.negOptions) {
+          // NIP-77 path. If a reconciliation round is ALREADY in flight (initial-connect sync, a
+          // reconnect sync, or a prior pull), piggyback on it: its finishNegentropy()/negFallback()
+          // calls settleResync(), which resolves this promise. Starting a second round here would
+          // re-open negSubId while the first is still live (double-open) and feed the first round's
+          // NEG-MSG replies into a fresh Negentropy instance, corrupting/aborting it. Only kick off a
+          // fresh round when none is active (a prior finished round already sent its NEG-CLOSE).
+          if (!this.negActive) {
+            this.clearNegentropy();
+            this.startNegentropy();
+          }
+        } else {
+          // Legacy path: re-issue the incremental feed REQ under a fresh sub id and resolve on EOSE.
+          // Reuse defaultPlan()'s incremental filter so the resync matches the connection's own sync.
+          const subId = `resync:${this.resyncSeq++}`;
+          this.resyncEoseSubId = subId;
+          this.knownSubIds.add(subId);
+          const filter = this.defaultPlan()[0]?.filter ?? {kinds: this.kinds};
+          this.socket.send(reqMessage(subId, [filter]));
+        }
+      } catch {
+        // Socket gone or send failed — release the spinner immediately.
+        this.settleResync();
+      }
+    });
   }
 
   private markSynced(): void {
@@ -429,6 +510,10 @@ export class RelayClient {
       }
     } else if (msg.type === 'EOSE' && this.fetchSubs.has(msg.subId)) {
       this.fetchSubs.get(msg.subId)?.();
+    } else if (msg.type === 'EOSE' && msg.subId === this.resyncEoseSubId) {
+      // The legacy (non-negentropy) manual resync REQ has replayed its backlog — round done.
+      // settleResync() closes the sub + removes it from knownSubIds (shared with the watchdog path).
+      this.settleResync();
     } else if (msg.type === 'OK') {
       const pending = this.pendingPublishes.get(msg.id);
       if (pending) {
