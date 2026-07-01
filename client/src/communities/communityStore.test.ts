@@ -67,4 +67,28 @@ describe('CommunityStore', () => {
     expect(await store.list()).toEqual([]);
     expect(await store.active()).toBeNull();
   });
+
+  it('repairs an old-shape persisted community (tagPolicy w/o tagScopes, labels w/o appliesTo)', async () => {
+    // Simulate a record written by an app version from before per-post-type scoping shipped: the
+    // stored tagPolicy has no `tagScopes` and labels have no `appliesTo`. Reading it raw crashed
+    // the composer at launch. The store must normalize both on read.
+    const storage = new InMemorySecureStorage();
+    const id = communityId(ONION_A);
+    const oldRecord = {
+      id,
+      relayUrl: ONION_A,
+      issuerPublicKey: 'KEYA',
+      tagPolicy: {communityTags: ['news'], pinCommunityTags: true, allowMemberTags: true, maxTags: 0},
+      labels: [{id: 'insight', name: 'Insight', color: '#6f90c0', order: 0}],
+    };
+    await storage.setItem('stiq.communities.list', JSON.stringify([oldRecord]));
+    await storage.setItem('stiq.communities.active', id);
+
+    const store = new CommunityStore(storage);
+    const active = await store.active();
+    expect(active?.tagPolicy?.tagScopes).toEqual({});
+    expect(active?.labels?.[0]?.appliesTo).toBe('all');
+    // The repaired policy no longer throws on the computed lookup that crashed render.
+    expect(() => active?.tagPolicy?.tagScopes['news']).not.toThrow();
+  });
 });

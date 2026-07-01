@@ -17,8 +17,8 @@
  */
 import type {SecureStorage} from '../keys/keystore';
 import type {Community} from '../onboarding/community';
-import type {TagPolicy} from '../feed/tagPolicy';
-import type {LabelConfig} from '../feed/labels';
+import {normalizeTagPolicy, type TagPolicy} from '../feed/tagPolicy';
+import {normalizeLabels, type LabelConfig} from '../feed/labels';
 import type {PostRules} from '../feed/postRules';
 import type {ReasonsConfig} from '../moderation/reasons';
 import type {RankingConfig} from '../feed/sort';
@@ -54,6 +54,23 @@ export function communityId(relayUrl: string): string {
   return host ? host.toLowerCase() : relayUrl.trim().toLowerCase();
 }
 
+/**
+ * Repair a persisted community whose organizer-config sub-objects may predate newer fields.
+ *
+ * A record written by an older app version can carry a `tagPolicy` without `tagScopes` or `labels`
+ * without `appliesTo` (both added with per-post-type scoping). Normalizing here — the single read
+ * boundary for all persisted communities — means every downstream consumer receives a well-formed
+ * object, and `upsert` writes the repaired shape back, so storage self-heals over time. Absent
+ * sub-objects stay absent so the runtime keeps its own defaults.
+ */
+export function normalizeEnrolledCommunity(c: EnrolledCommunity): EnrolledCommunity {
+  return {
+    ...c,
+    tagPolicy: c.tagPolicy ? normalizeTagPolicy(c.tagPolicy) : undefined,
+    labels: c.labels ? normalizeLabels(c.labels) : undefined,
+  };
+}
+
 /** Build an EnrolledCommunity descriptor from a parsed Community. */
 export function toEnrolledCommunity(c: Community): EnrolledCommunity {
   return {
@@ -77,7 +94,7 @@ export class CommunityStore {
     }
     try {
       const parsed = JSON.parse(raw) as EnrolledCommunity[];
-      return Array.isArray(parsed) ? parsed : [];
+      return Array.isArray(parsed) ? parsed.map(normalizeEnrolledCommunity) : [];
     } catch {
       return [];
     }

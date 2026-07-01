@@ -39,6 +39,31 @@ export const DEFAULT_TAG_POLICY: TagPolicy = {
   tagScopes: {},
 };
 
+/**
+ * Fill any missing fields of a (possibly old-shape / partial) TagPolicy from the defaults.
+ *
+ * A policy persisted by an older app version — or embedded in an older join code — can lack a
+ * field that was added later (notably `tagScopes`, added with per-post-type tag scoping). Reading
+ * such a record back and using `p.tagScopes[tag]` throws "Cannot convert undefined value to
+ * object". Normalizing at every boundary where a policy enters from storage/the wire guarantees a
+ * well-formed object regardless of when it was written. Unknown/malformed input ⇒ the defaults.
+ */
+export function normalizeTagPolicy(p: TagPolicy | null | undefined): TagPolicy {
+  if (!p || typeof p !== 'object') return DEFAULT_TAG_POLICY;
+  return {
+    communityTags: Array.isArray(p.communityTags)
+      ? p.communityTags.filter((t): t is string => typeof t === 'string')
+      : [],
+    pinCommunityTags: p.pinCommunityTags !== false,
+    allowMemberTags: p.allowMemberTags !== false,
+    maxTags:
+      typeof p.maxTags === 'number' && p.maxTags > 0 && Number.isFinite(p.maxTags)
+        ? Math.floor(p.maxTags)
+        : 0,
+    tagScopes: p.tagScopes && typeof p.tagScopes === 'object' ? p.tagScopes : {},
+  };
+}
+
 /** Compact on-wire shape (join code `tp` field + kind-30078 content). */
 interface TagPolicyWire {
   ct?: string[];
@@ -51,7 +76,8 @@ interface TagPolicyWire {
 
 export function encodeTagPolicy(p: TagPolicy): TagPolicyWire {
   const tsc: Record<string, string> = {};
-  for (const [tag, scope] of Object.entries(p.tagScopes)) {
+  // `?? {}` tolerates an old-shape policy that predates tagScopes (mirror of normalizeTagPolicy).
+  for (const [tag, scope] of Object.entries(p.tagScopes ?? {})) {
     if (scope !== 'all') tsc[tag] = scope;
   }
   return {

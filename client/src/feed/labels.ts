@@ -65,6 +65,27 @@ export const DEFAULT_LABELS: LabelConfig = POST_LABELS.map((id, i) => ({
   appliesTo: 'all',
 }));
 
+/**
+ * Fill any missing fields on a (possibly old-shape / partial) LabelConfig read from storage or an
+ * older join code. `appliesTo` was added with per-post-type label scoping; a label persisted before
+ * that lacks it, which would make `scopeAppliesTo(l.appliesTo, kind)` treat every label as scoped
+ * to neither type and hide the whole picker. Coercing each entry keeps old configs working. Returns
+ * `undefined` for non-array input so callers fall back to their own default set.
+ */
+export function normalizeLabels(labels: LabelConfig | null | undefined): LabelConfig | undefined {
+  if (!Array.isArray(labels)) return undefined;
+  return labels
+    .filter((l): l is LabelDef => !!l && typeof l.id === 'string' && l.id.length > 0)
+    .map((l, i) => ({
+      id: l.id,
+      name: typeof l.name === 'string' && l.name ? l.name : l.id,
+      color: typeof l.color === 'string' && l.color ? l.color : FALLBACK_LABEL_COLOR,
+      bg: typeof l.bg === 'string' && l.bg ? l.bg : undefined,
+      order: typeof l.order === 'number' && Number.isFinite(l.order) ? l.order : i,
+      appliesTo: coercePostScope(l.appliesTo),
+    }));
+}
+
 /** Compact on-wire shape (kind-30078 content). */
 interface LabelDefWire {
   id?: string;

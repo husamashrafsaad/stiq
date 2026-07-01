@@ -1,9 +1,11 @@
 import {
   DEFAULT_LABELS,
   encodeLabels,
+  normalizeLabels,
   parseLabels,
   parseLabelsEvent,
   labelMetaFor,
+  type LabelConfig,
 } from './labels';
 
 describe('label config', () => {
@@ -60,5 +62,42 @@ describe('label config', () => {
     expect(meta.text).toBe('GHOST');
     expect(meta.color).toBe('#8a8f98');
     expect(meta.bg).toBe('#8a8f9826');
+  });
+});
+
+describe('normalizeLabels (old-shape migration)', () => {
+  it('fills appliesTo on labels persisted before the field existed', () => {
+    // Older app version wrote labels with no `appliesTo`; without a default every label would be
+    // scoped to neither post type and the picker would render empty.
+    const old = [
+      {id: 'insight', name: 'Insight', color: '#111111', order: 0},
+      {id: 'tip', name: 'Tip', color: '#222222', order: 1},
+    ] as unknown as LabelConfig;
+    expect(normalizeLabels(old)?.map(l => l.appliesTo)).toEqual(['all', 'all']);
+  });
+
+  it('coerces an unrecognized appliesTo to all and preserves valid scopes', () => {
+    const messy = [
+      {id: 'a', name: 'A', color: '#111111', order: 0, appliesTo: 'article'},
+      {id: 'b', name: 'B', color: '#222222', order: 1, appliesTo: 'bogus'},
+    ] as unknown as LabelConfig;
+    expect(normalizeLabels(messy)?.map(l => l.appliesTo)).toEqual(['article', 'all']);
+  });
+
+  it('drops entries without a usable id', () => {
+    const messy = [
+      {id: '', name: 'blank', color: '#111', order: 0},
+      {id: 'ok', name: 'Ok', color: '#222', order: 1},
+    ] as unknown as LabelConfig;
+    expect(normalizeLabels(messy)?.map(l => l.id)).toEqual(['ok']);
+  });
+
+  it('returns undefined for non-array input so callers keep their default set', () => {
+    expect(normalizeLabels(undefined)).toBeUndefined();
+    expect(normalizeLabels(null)).toBeUndefined();
+  });
+
+  it('leaves a well-formed config unchanged', () => {
+    expect(normalizeLabels(DEFAULT_LABELS)).toEqual(DEFAULT_LABELS);
   });
 });

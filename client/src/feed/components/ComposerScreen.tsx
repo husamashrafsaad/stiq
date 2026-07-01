@@ -6,7 +6,7 @@
  * Draft autosave: the body + title are autosaved to DraftStore on every change;
  * resuming a draft pre-fills the form and deletes the draft on publish.
  */
-import React, {useCallback, useEffect, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   Alert,
   Dimensions,
@@ -27,7 +27,7 @@ import type {GradientSpec} from '../../media/gradient';
 import type {DraftStoreApi, Draft} from '../drafts';
 import {newDraftId} from '../drafts';
 import {normalizeTag} from '../tags';
-import {labelMetaFor, DEFAULT_LABELS, type PostLabel, type LabelConfig} from '../labels';
+import {labelMetaFor, normalizeLabels, DEFAULT_LABELS, type PostLabel, type LabelConfig} from '../labels';
 import {
   evaluatePost,
   violationMessage,
@@ -36,7 +36,7 @@ import {
   type PostRules,
   type PostKind,
 } from '../postRules';
-import {DEFAULT_TAG_POLICY, type TagPolicy} from '../tagPolicy';
+import {normalizeTagPolicy, type TagPolicy} from '../tagPolicy';
 import {RichEditor, type RichEditorHandle} from './RichEditor';
 import {VoiceComposer} from './VoiceComposer';
 import {encodeInlineVoice} from '../voice';
@@ -77,8 +77,8 @@ export function ComposerScreen({
   onSubmit,
   draftStore,
   initialDraft,
-  tagPolicy = DEFAULT_TAG_POLICY,
-  labels = DEFAULT_LABELS,
+  tagPolicy: tagPolicyProp,
+  labels: labelsProp,
   postRules = DEFAULT_POST_RULES,
   myGradient,
   savedPosts = [],
@@ -107,6 +107,14 @@ export function ComposerScreen({
   const [cwText, setCwText] = useState('');
   const draftId = useRef(initialDraft?.id ?? newDraftId());
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Normalize the organizer config once, at the boundary. A tagPolicy/labels set persisted by an
+  // older app version can lack fields added later (tagScopes, label appliesTo); reading them raw
+  // crashed render with "Cannot convert undefined value to object". Normalizing here makes every
+  // downstream use below safe regardless of the stored shape (defense-in-depth — the community
+  // store also repairs on read). Undefined props fall back to the built-in defaults.
+  const tagPolicy = useMemo(() => normalizeTagPolicy(tagPolicyProp), [tagPolicyProp]);
+  const labels = useMemo(() => normalizeLabels(labelsProp) ?? DEFAULT_LABELS, [labelsProp]);
 
   // Reset form when visibility flips on (new post, not resumed draft)
   useEffect(() => {
