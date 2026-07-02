@@ -81,7 +81,7 @@ type ReaderState =
   | {phase: 'ready'; article: ReadableArticle; finalUrl: string}
   | {phase: 'error'; reason: string};
 
-export function SafeWebView({url, onClose}: SafeWebViewProps): React.JSX.Element {
+function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
   // Full page over Tor is the primary renderer; reader-mode is the fallback (and the only iOS
   // mode). READER_MODE_DEFAULT forces reader-only when set.
   const [mode, setMode] = useState<Mode>(() =>
@@ -304,8 +304,7 @@ export function SafeWebView({url, onClose}: SafeWebViewProps): React.JSX.Element
   };
 
   return (
-    <Modal visible animationType="slide" onRequestClose={close}>
-      <View style={s.container}>
+    <View style={s.container}>
       {/* Nav bar */}
       <View style={s.navBar}>
         <Pressable style={s.closeBtn} onPress={close} hitSlop={8}>
@@ -461,8 +460,7 @@ export function SafeWebView({url, onClose}: SafeWebViewProps): React.JSX.Element
           </View>
         </View>
       )}
-      </View>
-    </Modal>
+    </View>
   );
 }
 
@@ -599,18 +597,69 @@ const s = StyleSheet.create({
 });
 
 /**
- * The single app-root host for the private browser. Mounted once in App.tsx (a sibling of AppShell),
- * so SafeWebView is never nested inside another screen's Modal — which is what made "Open link"
- * silently do nothing from channels/sheets. Driven by openSafeLink() from anywhere in the tree.
+ * Error boundary for the private-browser body, rendered INSIDE the always-mounted host Modal. If the
+ * body throws during render (e.g. a service unbound at open time), this shows a visible, dismissible
+ * error inside the Modal instead of a silent blank — so an open failure can never be invisible again.
  */
-export function SafeLinkHost(): React.JSX.Element | null {
+class SafeLinkErrorBoundary extends React.Component<
+  {onClose: () => void; children: React.ReactNode},
+  {message: string | null}
+> {
+  override state: {message: string | null} = {message: null};
+  static getDerivedStateFromError(error: unknown): {message: string} {
+    return {message: error instanceof Error ? error.message : 'Unknown error'};
+  }
+  override render(): React.ReactNode {
+    if (this.state.message !== null) {
+      return (
+        <View style={s.container}>
+          <View style={s.navBar}>
+            <Pressable style={s.closeBtn} onPress={this.props.onClose} hitSlop={8}>
+              <Text style={s.closeText}>✕</Text>
+            </Pressable>
+            <View style={s.domainPill}>
+              <Text style={s.domainText} numberOfLines={1}>Couldn’t open link</Text>
+            </View>
+            <View style={s.navSpacer} />
+          </View>
+          <View style={s.center}>
+            <Text style={s.errorText}>Something went wrong opening this link.</Text>
+            <Text style={s.hint}>{this.state.message}</Text>
+          </View>
+        </View>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+/**
+ * The single app-root host for the private browser. Mounted once in App.tsx (a sibling of AppShell)
+ * and driven by openSafeLink() from anywhere in the tree.
+ *
+ * CRITICAL (Android/Paper): the <Modal> is kept PERMANENTLY MOUNTED and only its `visible` prop (and
+ * the heavyweight body) toggles. On the old RN architecture each <Modal> is a separate Android Dialog
+ * window, and ReactModalHostView fires the native Dialog.show ONLY on a false→true `visible`
+ * transition observed after the host view is attached. The previous `url ? <SafeWebView/> : null`
+ * conditionally mounted the <Modal> element ALREADY visible, so that show was dropped — the Dialog was
+ * created but never shown, which is why "Open link" silently did nothing. Mount-once-and-toggle is the
+ * same shape RemovalSheet/BanSheet use, which presents reliably on this device. The body is keyed by
+ * `url` so its Tor/reader/Safe-Browsing effects run exactly once per open and tear down on close.
+ */
+export function SafeLinkHost(): React.JSX.Element {
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
-    registerSafeLinkHost(u => {
-      console.log('[safelink] host open', u);
-      setUrl(u);
-    });
+    registerSafeLinkHost(setUrl);
     return () => registerSafeLinkHost(null);
   }, []);
-  return url ? <SafeWebView url={url} onClose={() => setUrl(null)} /> : null;
+  const close = (): void => setUrl(null);
+  return (
+    <Modal visible={url != null} animationType="slide" onRequestClose={close}>
+      {url != null ? (
+        <SafeLinkErrorBoundary onClose={close}>
+          <SafeWebViewBody key={url} url={url} onClose={close} />
+        </SafeLinkErrorBoundary>
+      ) : null}
+    </Modal>
+  );
 }
