@@ -92,7 +92,7 @@ export function ComposerScreen({
   const [content, setContent] = useState(initialDraft?.content ?? '');
   const [tagDraft, setTagDraft] = useState('');
   const [tags, setTags] = useState<string[]>(initialDraft?.tags ?? []);
-  const [label, setLabel] = useState<PostLabel | undefined>(undefined);
+  const [label, setLabel] = useState<PostLabel | undefined>(initialDraft?.label);
   const [linkDialogOpen, setLinkDialogOpen] = useState(false);
   const [linkTitle, setLinkTitle] = useState('');
   const [linkUrl, setLinkUrl] = useState('');
@@ -132,7 +132,7 @@ export function ComposerScreen({
       setTitle(initialDraft.title);
       setContent(initialDraft.content);
       setTags(initialDraft.tags);
-      setLabel(undefined);
+      setLabel(initialDraft.label);
       draftId.current = initialDraft.id;
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -160,7 +160,7 @@ export function ComposerScreen({
   }, [postKind, tagPolicy]);
 
   const scheduleSave = useCallback(
-    (t: string, c: string, tgs: string[]) => {
+    (t: string, c: string, tgs: string[], lbl: PostLabel | undefined) => {
       if (!draftStore) return;
       if (saveTimer.current) clearTimeout(saveTimer.current);
       saveTimer.current = setTimeout(() => {
@@ -169,6 +169,7 @@ export function ComposerScreen({
           title: t,
           content: c,
           tags: tgs,
+          label: lbl,
           savedAt: Date.now(),
         });
       }, AUTOSAVE_DEBOUNCE_MS);
@@ -178,11 +179,16 @@ export function ComposerScreen({
 
   const handleTitleChange = (t: string): void => {
     setTitle(t);
-    scheduleSave(t, content, tags);
+    scheduleSave(t, content, tags, label);
   };
   const handleContentChange = (c: string): void => {
     setContent(c);
-    scheduleSave(title, c, tags);
+    scheduleSave(title, c, tags, label);
+  };
+  /** Choose/clear a label — persisted into the draft like every other composer field. */
+  const handleLabelChange = (l: PostLabel | undefined): void => {
+    setLabel(l);
+    scheduleSave(title, content, tags, l);
   };
 
   // Organizer-configured cap on tags per post (0 = unlimited). The relay also enforces this.
@@ -193,7 +199,7 @@ export function ComposerScreen({
     if (normalized && !tags.includes(normalized) && !atTagLimit) {
       const next = [...tags, normalized];
       setTags(next);
-      scheduleSave(title, content, next);
+      scheduleSave(title, content, next, label);
     }
     setTagDraft('');
   };
@@ -201,7 +207,7 @@ export function ComposerScreen({
   const removeTag = (tag: string): void => {
     const next = tags.filter(t => t !== tag);
     setTags(next);
-    scheduleSave(title, content, next);
+    scheduleSave(title, content, next, label);
   };
 
   /** Open the link dialog (collects title + URL); insertion is driven through the editor ref. */
@@ -276,6 +282,7 @@ export function ComposerScreen({
       title,
       content,
       tags,
+      label,
       savedAt: Date.now(),
     });
   };
@@ -412,7 +419,7 @@ export function ComposerScreen({
                   return (
                     <Pressable
                       key={l.id}
-                      onPress={() => setLabel(active ? undefined : l.id)}
+                      onPress={() => handleLabelChange(active ? undefined : l.id)}
                       style={[
                         s.labelChip,
                         {borderColor: meta.color},
@@ -522,7 +529,7 @@ export function ComposerScreen({
                         } else if (!atTagLimit) {
                           const next = [...tags, tag];
                           setTags(next);
-                          scheduleSave(title, content, next);
+                          scheduleSave(title, content, next, label);
                         }
                       }}>
                       <Text style={[s.tagChipText, active && s.tagChipActiveText]}>
