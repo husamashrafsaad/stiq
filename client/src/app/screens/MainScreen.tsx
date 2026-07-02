@@ -208,6 +208,12 @@ export interface MainScreenProps {
   onGetBlossomEndpoint?: () => string;
   /** Persist a new Blossom upload endpoint. */
   onSetBlossomEndpoint?: (url: string) => void;
+  /** Read the user's preferred external browser launch id ('' = none chosen). */
+  onGetPreferredBrowser?: () => string;
+  /** Persist the preferred external browser (package/scheme id; '' clears it). */
+  onSetPreferredBrowser?: (id: string) => void;
+  /** List installed browsers (for the Settings picker). */
+  onListBrowsers?: () => Promise<import('../../browser/browserData').InstalledBrowser[]>;
   /** Read the user's Tor connection preferences (mode + advanced). */
   onGetConnectionPrefs?: () => import('../../tor/torSettings').TorConnectionPrefs;
   /** Persist new Tor connection prefs AND reconnect under them. */
@@ -362,6 +368,9 @@ export function MainScreen({
   onAddIdentity,
   onGetBlossomEndpoint,
   onSetBlossomEndpoint,
+  onGetPreferredBrowser,
+  onSetPreferredBrowser,
+  onListBrowsers,
   onGetConnectionPrefs,
   onApplyConnectionPrefs,
   tagPolicy,
@@ -1074,6 +1083,9 @@ export function MainScreen({
         onAddIdentity={onAddIdentity}
         onGetBlossomEndpoint={onGetBlossomEndpoint}
         onSetBlossomEndpoint={onSetBlossomEndpoint}
+        onGetPreferredBrowser={onGetPreferredBrowser}
+        onSetPreferredBrowser={onSetPreferredBrowser}
+        onListBrowsers={onListBrowsers}
         connection={connection}
         onGetConnectionPrefs={onGetConnectionPrefs}
         onApplyConnectionPrefs={onApplyConnectionPrefs}

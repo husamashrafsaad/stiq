@@ -77,6 +77,7 @@ import {setForegroundOwnsTor} from './src/tor/foregroundLock';
 import type {Draft, DraftStoreApi} from './src/feed/drafts';
 import {setMediaService, createMediaService} from './src/media/mediaService';
 import {SafeLinkHost} from './src/ui/SafeWebView';
+import {listInstalledBrowsers} from './src/browser/browserData';
 import {setLinkChecker} from './src/safebrowsing/service';
 import {checkUrl} from './src/safebrowsing/check';
 import {setNotificationProvider} from './src/notifications/notifications';
@@ -1401,6 +1402,9 @@ function App(): React.JSX.Element {
       onAddIdentity={handleAddIdentity}
       onGetBlossomEndpoint={() => runtimeRef.current?.getBlossomEndpoint() ?? ''}
       onSetBlossomEndpoint={url => { void runtimeRef.current?.setBlossomEndpoint(url); }}
+      onGetPreferredBrowser={() => runtimeRef.current?.getPreferredBrowser() ?? ''}
+      onSetPreferredBrowser={id => { void runtimeRef.current?.setPreferredBrowser(id); }}
+      onListBrowsers={() => listInstalledBrowsers()}
       onGetConnectionPrefs={() => runtimeRef.current?.getTorConnectionPrefs() ?? DEFAULT_TOR_PREFS}
       onApplyConnectionPrefs={prefs => {
         void runtimeRef.current?.setTorConnectionPrefs(prefs);

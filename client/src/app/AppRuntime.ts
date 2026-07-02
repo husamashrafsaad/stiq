@@ -31,6 +31,8 @@ import {buildFeed, type Feed, type FeedItem} from '../feed/feed';
 import {publishPost, publishArticle} from '../feed/compose';
 import {MediaSettingsStore} from '../media/mediaSettings';
 import {TorSettingsStore, type TorConnectionPrefs} from '../tor/torSettings';
+import {BrowserSettingsStore} from '../browser/browserSettings';
+import {BrowserSessionStore} from '../browser/browserSession';
 import type {ImageMeta} from '../nostr/imeta';
 import type {PostLabel} from '../feed/labels';
 import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
@@ -385,6 +387,10 @@ export class AppRuntime {
   private readonly mediaSettings: MediaSettingsStore;
   /** User-configurable Tor connection mode (persisted; steers the connect cascade in App.tsx). */
   private readonly torSettings: TorSettingsStore;
+  /** Preferred external browser for the "Open in my browser" hand-off (persisted). */
+  private readonly browserSettings: BrowserSettingsStore;
+  /** In-app browser memory window (last-used timestamp; drives the ~1h wipe + identity rotation). */
+  private readonly browserSession: BrowserSessionStore;
 
   // ── Version-keyed caches ───────────────────────────────────────────────────────────────────────
   // These memoize expensive recomputes that run on every getSnapshot() call. Each cache is
@@ -464,6 +470,8 @@ export class AppRuntime {
     this.gradients = new GradientStore(deps.secureStorage);
     this.mediaSettings = new MediaSettingsStore(deps.secureStorage);
     this.torSettings = new TorSettingsStore(deps.secureStorage);
+    this.browserSettings = new BrowserSettingsStore(deps.secureStorage);
+    this.browserSession = new BrowserSessionStore(deps.secureStorage);
     // Wire private-space E2E keys to the hardware-backed secure storage (secrets — never AsyncStorage).
     // No-op when storage is absent (builds without the native keystore): private spaces just can't decrypt.
     setSpaceKeyStorage(deps.secureStorage);
@@ -545,6 +553,8 @@ export class AppRuntime {
     this._myIdentityAt = await this.loadIdentityAt();
     await this.mediaSettings.load();
     await this.torSettings.load();
+    await this.browserSettings.load();
+    await this.browserSession.load();
     await this.loadSentMessages();
     await this.loadDmReactions();
     this.joinedGroups = new Set(await loadJoinedGroups());
@@ -2988,6 +2998,17 @@ export class AppRuntime {
   async setTorConnectionPrefs(prefs: TorConnectionPrefs): Promise<void> {
     await this.torSettings.setPrefs(prefs);
     this.emit(); // refresh the Settings status row (mode label)
+  }
+
+  /** The user's preferred external browser launch id ('' = none chosen). */
+  getPreferredBrowser(): string {
+    return this.browserSettings.getPreferred();
+  }
+
+  /** Persist the preferred external browser (package id / scheme id; '' clears it). */
+  async setPreferredBrowser(id: string): Promise<void> {
+    await this.browserSettings.setPreferred(id);
+    this.emit(); // refresh the Settings row + the hand-off resolution
   }
 
   /**

@@ -26,6 +26,7 @@ import type {Profile} from '../../profile/profile';
 import type {EnrolledCommunity} from '../../communities/communityStore';
 import type {KeySlot} from '../../keys/keyRing';
 import {validateEndpoint} from '../../media/mediaSettings';
+import {isTorBrowserId, type InstalledBrowser} from '../../browser/browserData';
 import {describeConnection, type ConnectionState} from '../../connection';
 import {DEFAULT_TOR_PREFS, type TorConnectionPrefs} from '../../tor/torSettings';
 import {ConnectionSheet, MODE_LABEL} from './ConnectionSheet';
@@ -69,6 +70,12 @@ export interface SettingsScreenProps {
   onGetBlossomEndpoint?: () => string;
   /** Persist a new Blossom upload endpoint. */
   onSetBlossomEndpoint?: (url: string) => void;
+  /** Read the user's preferred external browser launch id ('' = none chosen). */
+  onGetPreferredBrowser?: () => string;
+  /** Persist the preferred external browser (package/scheme id; '' clears it). */
+  onSetPreferredBrowser?: (id: string) => void;
+  /** List installed browsers (for the picker). */
+  onListBrowsers?: () => Promise<InstalledBrowser[]>;
   /** Live Tor connection state (drives the CONNECTION status row). */
   connection?: ConnectionState;
   /** Read the user's Tor connection preferences (mode + advanced). */
@@ -101,6 +108,9 @@ export function SettingsScreen({
   onAddIdentity,
   onGetBlossomEndpoint,
   onSetBlossomEndpoint,
+  onGetPreferredBrowser,
+  onSetPreferredBrowser,
+  onListBrowsers,
   connection,
   onGetConnectionPrefs,
   onApplyConnectionPrefs,
@@ -117,6 +127,13 @@ export function SettingsScreen({
   // Blossom upload endpoint: input + "saved" confirmation, seeded when the modal opens.
   const [blossomInput, setBlossomInput] = useState('');
   const [blossomSaved, setBlossomSaved] = useState(false);
+
+  // Preferred external browser: the picker sheet + the installed-browser list, loaded on open.
+  const [browserSheetOpen, setBrowserSheetOpen] = useState(false);
+  const [preferredBrowser, setPreferredBrowser] = useState('');
+  const [browsers, setBrowsers] = useState<InstalledBrowser[]>([]);
+  // A Tor browser, when installed, always wins the hand-off (overrides the stored preference).
+  const torInstalledId = browsers.find(b => isTorBrowserId(b.id))?.id ?? null;
 
   // Connection mode sheet (opened from the CONNECTION row); prefs seeded when the modal opens.
   const [connectionSheetOpen, setConnectionSheetOpen] = useState(false);
@@ -143,6 +160,15 @@ export function SettingsScreen({
     setBlossomInput(onGetBlossomEndpoint?.() ?? '');
     setBlossomSaved(false);
   }, [visible, onGetBlossomEndpoint]);
+
+  // Seed the preferred browser + refresh the installed-browser list each time the modal opens.
+  useEffect(() => {
+    if (!visible) return;
+    setPreferredBrowser(onGetPreferredBrowser?.() ?? '');
+    if (onListBrowsers) {
+      void onListBrowsers().then(setBrowsers).catch(() => setBrowsers([]));
+    }
+  }, [visible, onGetPreferredBrowser, onListBrowsers]);
 
   // PIN verification dialog — shown when the user tries to disable PIN lock
   const [pinDialogVisible, setPinDialogVisible] = useState(false);
@@ -398,6 +424,25 @@ export function SettingsScreen({
             </>
           )}
 
+          {/* ── Browser (external hand-off default) ─────── */}
+          {onSetPreferredBrowser !== undefined && (
+            <>
+              <SectionHeader label="BROWSER" color={c.textMuted} />
+              <NavRow
+                label="Default browser"
+                value={
+                  torInstalledId
+                    ? 'Tor Browser'
+                    : preferredBrowser
+                      ? browsers.find(b => b.id === preferredBrowser)?.label ?? preferredBrowser
+                      : 'Not set'
+                }
+                onPress={() => setBrowserSheetOpen(true)}
+                c={c}
+              />
+            </>
+          )}
+
           {/* ── Storage ─────────────────────────────────── */}
           <SectionHeader label="STORAGE" color={c.textMuted} />
           <NavRow
@@ -520,6 +565,23 @@ export function SettingsScreen({
             setConnectionPrefs(prefs);
             onApplyConnectionPrefs(prefs);
             setConnectionSheetOpen(false);
+          }}
+        />
+      )}
+
+      {/* Default external browser picker — inline sheet over the Settings modal */}
+      {onSetPreferredBrowser !== undefined && (
+        <BrowserPickerSheet
+          visible={browserSheetOpen}
+          onClose={() => setBrowserSheetOpen(false)}
+          c={c}
+          browsers={browsers}
+          torInstalledId={torInstalledId}
+          preferred={preferredBrowser}
+          onApply={id => {
+            setPreferredBrowser(id);
+            onSetPreferredBrowser(id);
+            setBrowserSheetOpen(false);
           }}
         />
       )}
@@ -659,6 +721,109 @@ function IdentitySwitcherSheet({
   );
 }
 
+/**
+ * BrowserPickerSheet — choose the external browser the "Open in my browser" hand-off targets.
+ * When a Tor browser is installed it is shown locked (always used — the visit stays over Tor).
+ * Otherwise the user picks from installed browsers; non-Tor choices are flagged as leaving Tor.
+ */
+function BrowserPickerSheet({
+  visible,
+  onClose,
+  c,
+  browsers,
+  torInstalledId,
+  preferred,
+  onApply,
+}: {
+  visible: boolean;
+  onClose: () => void;
+  c: Palette;
+  browsers: InstalledBrowser[];
+  torInstalledId: string | null;
+  preferred: string;
+  onApply: (id: string) => void;
+}): React.JSX.Element {
+  return (
+    <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
+      <View style={s.identityOverlay}>
+        <View style={[s.identitySheet, {backgroundColor: c.bg, borderColor: c.border}]}>
+          <View style={[s.identityHeader, {borderBottomColor: c.border}]}>
+            <Text style={[s.identityTitle, {color: c.textPrimary}]}>Default browser</Text>
+            <Pressable onPress={onClose} hitSlop={10}>
+              <Text style={[s.identityClose, {color: c.accent}]}>Done</Text>
+            </Pressable>
+          </View>
+
+          <ScrollView style={s.identityList} showsVerticalScrollIndicator={false}>
+            {torInstalledId ? (
+              <>
+                <View style={[s.identityRow, {backgroundColor: c.surfaceAlt}]}>
+                  <Text style={s.browserGlyph}>🧅</Text>
+                  <View style={s.identityRowBody}>
+                    <Text style={[s.identityName, {color: c.textPrimary}]} numberOfLines={1}>
+                      {browsers.find(b => b.id === torInstalledId)?.label ?? 'Tor Browser'}
+                    </Text>
+                    <Text style={[s.rowSub, {color: c.textSecondary}]} numberOfLines={1}>
+                      Always used — stays anonymous over Tor
+                    </Text>
+                  </View>
+                  <Text style={[s.identityActive, {color: c.accent}]}>✓</Text>
+                </View>
+                <Text style={[s.identityEmpty, {color: c.textSecondary}]}>
+                  Tor Browser is installed, so links always open there. Uninstall it to pick another
+                  browser.
+                </Text>
+              </>
+            ) : browsers.length === 0 ? (
+              <Text style={[s.identityEmpty, {color: c.textSecondary}]}>
+                No browsers found. Install Tor Browser to open links privately.
+              </Text>
+            ) : (
+              <>
+                {browsers.map(b => {
+                  const isSel = b.id === preferred;
+                  const tor = isTorBrowserId(b.id);
+                  return (
+                    <Pressable
+                      key={b.id}
+                      style={[s.identityRow, {backgroundColor: c.surfaceAlt}]}
+                      onPress={() => onApply(b.id)}
+                      android_ripple={{color: '#ffffff10'}}>
+                      <Text style={s.browserGlyph}>{tor ? '🧅' : '🌐'}</Text>
+                      <View style={s.identityRowBody}>
+                        <Text style={[s.identityName, {color: c.textPrimary}]} numberOfLines={1}>
+                          {b.label}
+                          {tor ? '  ★' : ''}
+                        </Text>
+                        <Text
+                          style={[s.rowSub, {color: tor ? c.textSecondary : c.danger}]}
+                          numberOfLines={1}>
+                          {tor ? 'Stays over Tor' : 'Exits Tor via an exit node'}
+                        </Text>
+                      </View>
+                      {isSel ? <Text style={[s.identityActive, {color: c.accent}]}>✓</Text> : null}
+                    </Pressable>
+                  );
+                })}
+                {preferred ? (
+                  <Pressable
+                    style={[s.identityAddBtn, {borderColor: c.border}]}
+                    onPress={() => onApply('')}
+                    android_ripple={{color: '#ffffff08'}}>
+                    <Text style={[s.identityAddText, {color: c.textSecondary}]}>
+                      Clear — ask each time
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </>
+            )}
+          </ScrollView>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
 function NavRow({
   label,
   value,
@@ -747,6 +912,7 @@ const s = StyleSheet.create({
   rowValue: {fontSize: typeScale.caption, maxWidth: 120},
   rowChevron: {fontSize: 20},
   activeBadge: {fontSize: typeScale.caption, fontWeight: weight.semibold},
+  browserGlyph: {fontSize: 18},
 
   // Segmented control (Theme row)
   segmented: {

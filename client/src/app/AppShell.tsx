@@ -170,6 +170,12 @@ export interface AppShellProps {
   onGetBlossomEndpoint?: () => string;
   /** Persist a new Blossom upload endpoint. */
   onSetBlossomEndpoint?: (url: string) => void;
+  /** Read the user's preferred external browser launch id ('' = none chosen). */
+  onGetPreferredBrowser?: () => string;
+  /** Persist the preferred external browser (package/scheme id; '' clears it). */
+  onSetPreferredBrowser?: (id: string) => void;
+  /** List installed browsers (for the Settings picker). */
+  onListBrowsers?: () => Promise<import('../browser/browserData').InstalledBrowser[]>;
   /** Read the user's Tor connection preferences (mode + advanced). */
   onGetConnectionPrefs?: () => import('../tor/torSettings').TorConnectionPrefs;
   /** Persist new Tor connection prefs AND reconnect under them. */
@@ -336,6 +342,9 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onAddIdentity={props.onAddIdentity}
           onGetBlossomEndpoint={props.onGetBlossomEndpoint}
           onSetBlossomEndpoint={props.onSetBlossomEndpoint}
+          onGetPreferredBrowser={props.onGetPreferredBrowser}
+          onSetPreferredBrowser={props.onSetPreferredBrowser}
+          onListBrowsers={props.onListBrowsers}
           onGetConnectionPrefs={props.onGetConnectionPrefs}
           onApplyConnectionPrefs={props.onApplyConnectionPrefs}
           tagPolicy={props.tagPolicy}
