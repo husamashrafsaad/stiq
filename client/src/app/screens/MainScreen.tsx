@@ -2177,13 +2177,17 @@ function ChannelList({
   const groupRow = (g: GroupSummary, section: ChSection): ChRow => {
     const state = onGetGroupState?.(g.id);
     const isPrivate = state?.private ?? false;
+    const isBroadcast = state?.broadcast ?? false;
     const msgs = onGetGroupMessages?.(g.id) ?? [];
     const {text, at} = lastMsgPreview(msgs);
     return {
       rowKey: `group_${g.id}`,
       section,
       seed: g.id,
-      shape: isPrivate ? 'diamond' : 'hexagon',
+      // Shape must match GroupView: ONLY a broadcast+private space is a private channel (diamond).
+      // A non-broadcast group (group chat / private group) is a hexagon even though it's private —
+      // otherwise a group chat wrongly renders the private-channel diamond in the list.
+      shape: isBroadcast && isPrivate ? 'diamond' : isBroadcast ? 'octagon' : 'hexagon',
       name: g.name,
       preview: text || `${g.memberCount} member${g.memberCount === 1 ? '' : 's'}`,
       lastAt: at,
@@ -2218,9 +2222,13 @@ function ChannelList({
   const adminGroups   = groups.filter(g => g.isAdmin);
   const otherGroups   = groups.filter(g => !g.isAdmin);
   const groupVisible  = (g: GroupSummary): boolean => {
-    const isPrivate = onGetGroupState?.(g.id)?.private ?? false;
-    if (filter === 'group')   return showGroups && !isPrivate;
-    if (filter === 'private') return showPrivate && isPrivate;
+    // A "private channel" is broadcast+private; every other NIP-29 space (group chat / private group)
+    // belongs under the Group filter even though it's private — so a group chat isn't mis-sorted into
+    // the Private tab alongside actual private channels.
+    const st = onGetGroupState?.(g.id);
+    const isPrivateChannel = (st?.broadcast ?? false) && (st?.private ?? false);
+    if (filter === 'group')   return showGroups && !isPrivateChannel;
+    if (filter === 'private') return showPrivate && isPrivateChannel;
     return showGroups || showPrivate; // 'all' / non-group filters fall through to false below
   };
 

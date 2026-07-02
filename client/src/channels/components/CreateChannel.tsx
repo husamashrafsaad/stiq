@@ -17,7 +17,7 @@ import type {ChannelMetadata} from '../channels';
 import {GradientMaker} from '../../ui/GradientMaker';
 import {randomGradient, type GradientSpec} from '../../media/gradient';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
-import {ReactionField, DEFAULT_REACTION_PALETTE} from './ReactionPicker';
+import {ReactionPicker, DEFAULT_REACTION_PALETTE} from './ReactionPicker';
 import {colors, radius, type as typeScale, weight} from '../../ui/theme';
 
 export type NewSpaceKind = 'channel' | 'group';
@@ -190,9 +190,9 @@ export function CreateChannel({onCreate, managedAvailable = false, onBack}: Crea
             <Text style={s.eyebrow}>REACTIONS</Text>
             <View style={s.card}>
               <Text style={s.reactionHint}>
-                Type the emoji you want as one-tap reactions on every post. Leave empty for none.
+                Tap the emoji you want as one-tap reactions on every post. None selected = no reactions.
               </Text>
-              <ReactionField value={reactions} onChange={setReactions} />
+              <ReactionPicker value={reactions} onChange={setReactions} />
             </View>
           </>
         )}
