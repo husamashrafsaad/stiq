@@ -245,6 +245,26 @@ describe('AppRuntime channel + interaction actions', () => {
     expect(published.length).toBe(initialLen);
   });
 
+  it('editChannel preserves the open-community mode + admins across an edit that omits them', async () => {
+    const {runtime, store, published} = await enrolledRuntime();
+    const me = runtime.getSnapshot().currentUserPubkey!;
+    const admin = 'c'.repeat(64);
+    const d = 'open-community-d';
+    const channelId = `${Kind.LiveActivity}:${me}:${d}`;
+    // Seed the current open-community definition (owner = me) into the store.
+    store.save({
+      id: 'a'.repeat(64), pubkey: me, kind: Kind.LiveActivity, created_at: 1, sig: 's', content: '',
+      tags: [['d', d], ['title', 'Commons'], ['status', 'live'], ['mode', 'open'], ['p', admin, 'admin']],
+    } as Event);
+    // A rename that carries NEITHER the mode flag NOR the admin roster — both must survive, or a
+    // pin/rename would silently revert the open community to a plain public channel and drop admins.
+    await runtime.editChannel(channelId, {name: 'Renamed Commons'});
+    const editEv = lastOfKind(published, Kind.LiveActivity)!;
+    expect(editEv.tags).toContainEqual(['title', 'Renamed Commons']);
+    expect(editEv.tags).toContainEqual(['mode', 'open']);
+    expect(editEv.tags).toContainEqual(['p', admin, 'admin']);
+  });
+
   // ── setChannelInteractions ─────────────────────────────────────────────────
 
   it('setChannelInteractions publishes a kind-30078 with the correct d and flags', async () => {

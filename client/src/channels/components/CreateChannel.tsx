@@ -1,14 +1,15 @@
 /**
  * CreateChannel — the redesigned "New channel" flow (Channels design handoff, Screen 6).
  *
- * A live preview card sits atop three shape-coded TYPE rows (the shape tells the community what
+ * A live preview card sits atop four shape-coded TYPE rows (the shape tells the community what
  * kind of space it is, matching the channel-list avatars), then the gradient maker, name/about, a
  * contextual hint box, and a full-width accent pill. Type → protocol mapping:
- *   Public     → NIP-53 channel, owner broadcasts             (kind='channel')
- *   Private    → NIP-29 group, closed + private, admins run it (kind='group', closed, private)
- *   Group chat → NIP-29 group, everyone chats                  (kind='group')
- * A "Broadcast only" toggle (admins post) is preserved under Group chat when managed groups exist.
- * When the relay lacks NIP-29 only Public is selectable.
+ *   Public          → NIP-53 channel, owner-voiced broadcasts          (kind='channel')
+ *   Private         → NIP-29 group, closed + private + broadcast, E2E   (kind='group', closed, private, broadcast)
+ *   Open community  → NIP-53 channel, admins post + author identity     (kind='channel', openCommunity)
+ *   Group chat      → NIP-29 group, invite-only, everyone talks, E2E    (kind='group', closed, private)
+ * Public + Open community are NIP-53 (always available, discoverable via the firehose). Private +
+ * Group chat are NIP-29 managed groups — selectable only when the relay supports NIP-29.
  */
 import React, {useState} from 'react';
 import {Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
@@ -21,7 +22,7 @@ import {colors, radius, type as typeScale, weight} from '../../ui/theme';
 
 export type NewSpaceKind = 'channel' | 'group';
 
-type SpaceType = 'public' | 'privateChannel' | 'privateGroup' | 'group';
+type SpaceType = 'public' | 'private' | 'open' | 'group';
 
 export interface CreateChannelProps {
   onCreate: (
@@ -53,31 +54,31 @@ interface TypeSpec {
 
 const TYPES: TypeSpec[] = [
   {
-    type: 'public', shape: 'square', title: 'Public channel', label: 'Public channel',
-    desc: 'Anyone can find and follow it. You and admins broadcast; everyone reads.',
+    type: 'public', shape: 'square', title: 'Public', label: 'Public channel',
+    desc: 'Anyone in the community can find and follow it. Tied to your account.',
     hintIcon: '🌐',
-    hint: 'Public channels are tied to your account as owner. Anyone in the community can follow and read; only you and admins post.',
+    hint: 'A public channel is owner-voiced: anyone can follow and read, and you post the broadcasts. Discoverable to everyone.',
     iconGrad: {type: 'linear', angle: 135, stops: ['#7cb2ff', '#b89aff']},
   },
   {
-    type: 'privateChannel', shape: 'diamond', title: 'Private channel', label: 'Private channel',
-    desc: 'Members-only reading, admins-only posting. Join by invite or request.',
+    type: 'private', shape: 'diamond', title: 'Private', label: 'Private channel',
+    desc: 'Invite-only. Add co-admins to help you run it.',
     hintIcon: '🔒',
-    hint: 'Only members can read and only admins can post. People join by admin invite or by requesting approval. End-to-end encrypted.',
+    hint: 'Only members can read and only admins can post — each post is signed. People join by admin invite or by requesting approval. End-to-end encrypted.',
     iconGrad: {type: 'linear', angle: 135, stops: ['#b89aff', '#7c6cff']},
   },
   {
-    type: 'privateGroup', shape: 'hexagon', title: 'Private group', label: 'Private group',
-    desc: 'Members-only, everyone talks. Invite-only — no open joining.',
-    hintIcon: '🔐',
-    hint: 'All members can read and post. There is no join request — an admin must invite each member. End-to-end encrypted.',
-    iconGrad: {type: 'linear', angle: 135, stops: ['#f0abfc', '#c084fc']},
+    type: 'open', shape: 'octagon', title: 'Open community', label: 'Open community',
+    desc: 'Runs like a private channel — you and your admins post, identity shown — but anyone can find and join.',
+    hintIcon: '🌐',
+    hint: 'An open community is a public channel with more than one voice: you and your admins broadcast and every post is signed, but it stays discoverable and anyone can join without an invite.',
+    iconGrad: {type: 'linear', angle: 135, stops: ['#ffb088', '#ff8f6b']},
   },
   {
-    type: 'group', shape: 'circle', title: 'Group chat', label: 'Group chat',
-    desc: 'An open space where everyone you add can talk.',
+    type: 'group', shape: 'hexagon', title: 'Group chat', label: 'Group chat',
+    desc: 'A small space where everyone you add can talk.',
     hintIcon: '💬',
-    hint: 'Everyone can talk freely, like a shared thread. Best kept small.',
+    hint: 'Everyone you add can read and post, like a shared thread. Invite-only — an admin adds each member — and end-to-end encrypted. Best kept small.',
     iconGrad: {type: 'linear', angle: 135, stops: ['#34d399', '#3b82f6']},
   },
 ];
@@ -92,8 +93,9 @@ export function CreateChannel({onCreate, managedAvailable = false, onBack}: Crea
   const [reactions, setReactions] = useState<string[]>(() => [...DEFAULT_REACTION_PALETTE]);
 
   const selected = TYPES.find(t => t.type === spaceType) ?? TYPES[0]!;
-  // Only channels carry an admin-configured reaction set; hide the field for group types.
-  const isChannelType = spaceType === 'public' || spaceType === 'privateChannel';
+  // Channels + the private channel carry an admin-configured one-tap reaction set; the group chat
+  // reacts with any emoji from the ⋯ menu, so hide the field for it.
+  const isChannelType = spaceType !== 'group';
 
   const create = (): void => {
     if (!name.trim()) return;
@@ -105,14 +107,15 @@ export function CreateChannel({onCreate, managedAvailable = false, onBack}: Crea
     };
     if (spaceType === 'public') {
       onCreate(meta, 'channel');
-    } else if (spaceType === 'privateChannel') {
-      // private + broadcast (admins-only post) + closed (a request path exists; admins also invite).
+    } else if (spaceType === 'open') {
+      // Open community = NIP-53 channel (discoverable) where admins post + posts carry author identity.
+      onCreate({...meta, openCommunity: true}, 'channel');
+    } else if (spaceType === 'private') {
+      // private + broadcast (admins-only post) + closed (a request path exists; admins also invite). E2E.
       onCreate(meta, 'group', true, true, true);
-    } else if (spaceType === 'privateGroup') {
-      // private + closed (invite-only; the client hides the request button for a non-broadcast private space).
-      onCreate(meta, 'group', true, true, false);
     } else {
-      onCreate(meta, 'group', false, false, false);
+      // Group chat = private + closed (invite-only; everyone posts). E2E-encrypted, members managed.
+      onCreate(meta, 'group', true, true, false);
     }
     setName('');
     setAbout('');
@@ -149,7 +152,8 @@ export function CreateChannel({onCreate, managedAvailable = false, onBack}: Crea
         <Text style={s.eyebrow}>TYPE</Text>
         <View style={s.typeList}>
           {TYPES.map(t => {
-            const disabled = t.type !== 'public' && !managedAvailable;
+            // Public + Open community are NIP-53 (always available); Private + Group chat need NIP-29.
+            const disabled = t.type !== 'public' && t.type !== 'open' && !managedAvailable;
             const active = spaceType === t.type;
             return (
               <Pressable

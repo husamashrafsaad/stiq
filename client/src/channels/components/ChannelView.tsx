@@ -45,7 +45,7 @@ import {
   removeEmbed,
   type SavedEmbed,
 } from '../savedEmbeds';
-import {ChannelComposer, SpaceHeader, StatusPill} from './primitives';
+import {ChannelComposer, SpaceHeader, SpaceBackButton, StatusPill} from './primitives';
 import {BroadcastCard} from './BroadcastCard';
 import {colors as ct, ctType, ctTracking, ctRadius, ctSpace, ctWeight} from '../tokens';
 
@@ -65,6 +65,8 @@ export interface ChannelViewProps {
   /** Author edit of one of your broadcasts (position-preserving). Enables the ⋯ → Edit action. */
   onEditMessage?: (messageId: string, content: string) => void;
   onOpenDetail?: () => void;
+  /** §9: back control merged into the header row (the top chrome is hidden on sub-screens). */
+  onBack?: () => void;
   sendStatus?: ReadonlyMap<string, SendStatus>;
   onRetry?: (eventId: string) => void;
   onCancel?: (eventId: string) => void;
@@ -128,6 +130,7 @@ export function ChannelView({
   onBroadcast,
   onEditMessage,
   onOpenDetail,
+  onBack,
   sendStatus,
   onRetry,
   onCancel,
@@ -295,8 +298,29 @@ export function ChannelView({
     listRef.current?.scrollToOffset({offset: 0, animated: true});
   };
 
+  // Open community (Channels 2.0 §7): a public channel with more than one voice. It's discoverable +
+  // joinable like a public channel, but admins (not only the owner) post and every post carries its
+  // author's identity. `canPost` gates the composer; a plain public channel stays owner-voiced.
+  const isOpen = !!channel.openCommunity;
+  const adminSet = useMemo(
+    () => new Set<string>([channel.owner, ...(channel.admins ?? [])]),
+    [channel.owner, channel.admins],
+  );
+  const isAdmin = !!currentUserPubkey && adminSet.has(currentUserPubkey);
+  const canPost = isOpen ? isAdmin : isOwner;
+  const adminCount = (channel.admins?.length ?? 0) + 1;
+
   const headerTrailing = isOwner ? (
     <StatusPill label="Owner" />
+  ) : isOpen && isAdmin ? (
+    <StatusPill label="Admin" />
+  ) : isOpen ? (
+    <Pressable
+      style={[s.subBtn, subscribed && s.subBtnActive]}
+      hitSlop={6}
+      onPress={() => (subscribed ? onUnsubscribe?.() : onSubscribe?.())}>
+      <Text style={[s.subBtnText, subscribed && s.subBtnTextActive]}>{subscribed ? 'Joined' : 'Join'}</Text>
+    </Pressable>
   ) : onSubscribe || onUnsubscribe ? (
     <Pressable
       style={[s.subBtn, subscribed && s.subBtnActive]}
@@ -309,15 +333,27 @@ export function ChannelView({
   return (
     <View style={s.root}>
       <SpaceHeader
+        leading={onBack ? <SpaceBackButton onPress={onBack} /> : undefined}
         gradient={channel.gradient}
         seed={channel.id}
-        shape="square"
+        shape={isOpen ? 'octagon' : 'square'}
         avatarSize={44}
         name={channel.name}
-        subtitle={channel.about ? `${channel.about} ›` : 'Public · tap for details ›'}
+        subtitle={
+          isOpen
+            ? `Open community${channel.about ? ` · ${channel.about}` : ''} ›`
+            : channel.about ? `${channel.about} ›` : 'Public · tap for details ›'
+        }
         onPressBody={onOpenDetail}
         trailing={headerTrailing}
       />
+      {isOpen && (
+        <View style={s.openBanner}>
+          <Text style={s.openBannerText} numberOfLines={1}>
+            🌐 Open · anyone can join · {adminCount} admin{adminCount === 1 ? '' : 's'}
+          </Text>
+        </View>
+      )}
 
       {messages.length === 0 ? (
         <View style={s.empty}>
@@ -345,7 +381,10 @@ export function ChannelView({
               return (
                 <BroadcastCard
                   event={item}
-                  showAuthor={false}
+                  showAuthor={isOpen}
+                  authorName={isOpen ? getAuthorName?.(item.pubkey) : undefined}
+                  authorGradient={isOpen ? getAuthorGradient?.(item.pubkey) : undefined}
+                  authorTrailing={isOpen && adminSet.has(item.pubkey) ? <Text style={s.adminBadge}>ADMIN</Text> : undefined}
                   status={sendStatus?.get(item.id)}
                   onRetry={onRetry ? () => onRetry(item.id) : undefined}
                   onCancel={onCancel ? () => onCancel(item.id) : undefined}
@@ -384,7 +423,7 @@ export function ChannelView({
         </View>
       )}
 
-      {isOwner ? (
+      {canPost ? (
         <>
           {editingId && (
             <View style={s.editingBar}>
@@ -417,7 +456,11 @@ export function ChannelView({
         </>
       ) : (
         <View style={s.readOnlyFooter}>
-          <Text style={s.readOnlyText}>🔕 Only the owner can post here — you'll get every broadcast.</Text>
+          <Text style={s.readOnlyText}>
+            {isOpen
+              ? "🔒 Only admins can post here — you'll get every broadcast."
+              : "🔕 Only the owner can post here — you'll get every broadcast."}
+          </Text>
         </View>
       )}
 
@@ -460,8 +503,8 @@ export function ChannelView({
         </View>
       </Modal>
 
-      {/* No.8: the ⤢ expand button opens the full WYSIWYG editor over the same draft. */}
-      {isOwner && (
+      {/* §2: the `+` → Expand action opens the full WYSIWYG editor over the same draft. */}
+      {canPost && (
         <ChannelEditorModal
           visible={editorOpen}
           onClose={() => setEditorOpen(false)}
@@ -481,6 +524,22 @@ export function ChannelView({
 
 const s = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
+  // ── open-community banner (§7): sits under the header, above the posts ──
+  openBanner: {
+    paddingHorizontal: 16,
+    paddingVertical: 9,
+    backgroundColor: ct.surfaceAlt,
+    borderBottomWidth: 1,
+    borderBottomColor: ct.border,
+  },
+  openBannerText: {fontSize: 12.5, color: ct.textSecondary},
+  // ADMIN badge shown after an author's name on open-community posts.
+  adminBadge: {
+    fontSize: 9.5,
+    fontWeight: weight.bold,
+    letterSpacing: 0.5,
+    color: ct.textMuted,
+  },
   // ── pinned post: collapsed bar + expanded toggle row ──
   pinnedCollapsed: {
     flexDirection: 'row',

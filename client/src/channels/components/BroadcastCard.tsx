@@ -159,18 +159,19 @@ export const BroadcastCard = React.memo(function BroadcastCard({
           <Text style={s.pinnedChevron}>▴</Text>
         </Pressable>
       )}
-      <MessageBody content={event.content} onLookupEvent={onLookupEvent} onOpenRef={onOpenRef} />
       {promoted && (
-        /* No.2: no banner button — the accent frame IS the signal. A tiny eyebrow label (not a
-           tappable box) names it; the whole card taps through to the feed thread (openTarget). */
-        <Text style={s.promotedEyebrow}>💬 SHARED TO THE FEED</Text>
+        /* Channels 2.0 §4: the "✦ On the feed" frame is the reward for turning on replies. The accent
+           frame IS the signal; this small-caps eyebrow names it and the whole card taps through to the
+           feed thread (openTarget). Tags/label live on the feed post itself. */
+        <Text style={s.promotedEyebrow}>✦ On the feed</Text>
       )}
+      <MessageBody content={event.content} onLookupEvent={onLookupEvent} onOpenRef={onOpenRef} />
       <MessageFooter
-        time={relativeTime(event.created_at) + (edited ? ' · edited' : '')}
+        time={promoted ? 'view on feed ›' : relativeTime(event.created_at) + (edited ? ' · edited' : '')}
         leading={<ReactionChips inline reactions={reactions} onReact={onReact} />}
-        /* No.3: promoted posts carry a replies counter mirroring the feed post's — tap opens the thread. */
+        /* §4: promoted posts carry a ✦/💬 counter mirroring the feed post's — tap opens the thread. */
         comment={promoted ? {
-          label: `💬 ${promotedReplyCount} ${promotedReplyCount === 1 ? 'reply' : 'replies'}`,
+          label: `✦ · 💬 ${promotedReplyCount} ${promotedReplyCount === 1 ? 'reply' : 'replies'}`,
           onPress: () => onOpenPromoted?.(promoted),
         } : undefined}
         trailing={<SendProgress status={status} onRetry={onRetry} onCancel={onCancel} size={14} />}
@@ -198,7 +199,7 @@ export const BroadcastCard = React.memo(function BroadcastCard({
           {isMine && onEnableReplies && !promoted && (
             <Pressable style={s.menuRow} onPress={act(onEnableReplies)}>
               <Text style={s.menuIcon}>💬</Text>
-              <Text style={s.menuLabel}>Enable replies (post to the feed)</Text>
+              <Text style={s.menuLabel}>Turn on replies</Text>
             </Pressable>
           )}
           {onSaveToEmbed && (
@@ -316,12 +317,14 @@ const s = StyleSheet.create({
   menuIcon: {fontSize: 16, width: 22, textAlign: 'center'},
   menuLabel: {fontSize: 16, color: colors.textPrimary},
   menuDanger: {color: colors.danger},
-  // ── promoted-to-feed marker (No.2): a plain accent eyebrow — the card's accent frame is the signal ──
+  // ── "✦ On the feed" marker (§4): a small-caps accent eyebrow above the body — the accent frame is
+  //    the reward signal; this names it. ──
   promotedEyebrow: {
-    marginTop: space.sm,
+    marginBottom: space.xs,
     fontSize: 11,
     fontWeight: weight.bold,
     letterSpacing: 0.6,
+    textTransform: 'uppercase',
     color: colors.accent,
   },
 });

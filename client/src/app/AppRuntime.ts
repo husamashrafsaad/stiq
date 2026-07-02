@@ -1899,7 +1899,18 @@ export class AppRuntime {
     if (parts[1] !== this.myPubkey) return;
     const d = parts.slice(2).join(':');
     if (!d) return;
-    const event = await this.identity.sign(buildChannelEdit(d, meta));
+    // A 30311 edit REPLACES the whole tag set (addressable, latest-wins), so structural flags a
+    // metadata/pin edit doesn't carry — the open-community mode and the admin roster — must be
+    // preserved from the current definition, or a rename/pin would silently revert an open community
+    // to a plain public channel and wipe its admins. Explicit values in `meta` still win (e.g. an
+    // admin-roster edit passes `admins`).
+    const existing = this.listChannels().find(c => c.id === channelId);
+    const merged: ChannelMetadata = {
+      ...meta,
+      admins: meta.admins ?? existing?.admins,
+      openCommunity: meta.openCommunity ?? existing?.openCommunity,
+    };
+    const event = await this.identity.sign(buildChannelEdit(d, merged));
     await this.publishOptimistic(event);
   }
 

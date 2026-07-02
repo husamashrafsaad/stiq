@@ -1031,38 +1031,50 @@ export function MainScreen({
     [onGetGroupState],
   );
 
+  // Channels 2.0 §9 — denser sub-screens: the persistent top chrome (Stiq. wordmark + profile bar and
+  // the Feed/Channels/Log tabs) shows ONLY on an inbox. On any sub-screen (a channel, DM, post detail,
+  // create, new-message) it's hidden to reclaim ~85px of vertical space; each sub-screen carries its
+  // own back control in its header row.
+  const onSubScreen =
+    openProfile !== null ||
+    (tab === 'feed' && openPost !== null) ||
+    (tab === 'channels' &&
+      (openChannelId !== null || openGroupId !== null || openPeer !== null || showCreateChannel || showNewMessage));
+
   return (
     <SafeAreaView style={styles.root} onTouchStart={handleTouchStart}>
-      <View style={styles.header}>
-        <Pressable onPress={() => setSettingsOpen(true)} hitSlop={8}>
-          <Text style={styles.stiqTitle}>
-            Stiq<Text style={styles.stiqDot}>.</Text>
-          </Text>
-        </Pressable>
-        <View style={styles.headerActions}>
-          {searchAvailable && (
-            <Pressable
-              accessibilityLabel="Search"
-              style={styles.headerIconBtn}
-              hitSlop={8}
-              onPress={() => setSearchActive(true)}>
-              <View><Icon name="🔍" size={17}/></View>
-            </Pressable>
-          )}
-          {myProfile && (
-            <Pressable
-              accessibilityLabel="Your identity"
-              hitSlop={8}
-              onPress={() => setOpenProfile(myProfile)}>
-              <GradientAvatar
-                gradient={myProfile.gradient}
-                seed={myProfile.npub}
-                size={30}
-              />
-            </Pressable>
-          )}
+      {!onSubScreen && (
+        <View style={styles.header}>
+          <Pressable onPress={() => setSettingsOpen(true)} hitSlop={8}>
+            <Text style={styles.stiqTitle}>
+              Stiq<Text style={styles.stiqDot}>.</Text>
+            </Text>
+          </Pressable>
+          <View style={styles.headerActions}>
+            {searchAvailable && (
+              <Pressable
+                accessibilityLabel="Search"
+                style={styles.headerIconBtn}
+                hitSlop={8}
+                onPress={() => setSearchActive(true)}>
+                <View><Icon name="🔍" size={17}/></View>
+              </Pressable>
+            )}
+            {myProfile && (
+              <Pressable
+                accessibilityLabel="Your identity"
+                hitSlop={8}
+                onPress={() => setOpenProfile(myProfile)}>
+                <GradientAvatar
+                  gradient={myProfile.gradient}
+                  seed={myProfile.npub}
+                  size={30}
+                />
+              </Pressable>
+            )}
+          </View>
         </View>
-      </View>
+      )}
       <SettingsScreen
         visible={settingsOpen}
         onClose={() => setSettingsOpen(false)}
@@ -1154,11 +1166,13 @@ export function MainScreen({
           <Text style={styles.bannerText}>{describeConnection(connection)}  ·  Connection ›</Text>
         </Pressable>
       )}
-      <View style={styles.tabs}>
-        <TabButton label="Feed" active={tab === 'feed'} onPress={() => { cancelSearch(); setTab('feed'); setOpenPost(null); }} />
-        <TabButton label="Channels" active={tab === 'channels'} onPress={() => { cancelSearch(); setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); setShowNewMessage(false); setOpenGroupId(null); }} />
-        <TabButton label="Log" active={tab === 'log'} onPress={() => { cancelSearch(); setTab('log'); }} />
-      </View>
+      {!onSubScreen && (
+        <View style={styles.tabs}>
+          <TabButton label="Feed" active={tab === 'feed'} onPress={() => { cancelSearch(); setTab('feed'); setOpenPost(null); }} />
+          <TabButton label="Channels" active={tab === 'channels'} onPress={() => { cancelSearch(); setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); setShowNewMessage(false); setOpenGroupId(null); }} />
+          <TabButton label="Log" active={tab === 'log'} onPress={() => { cancelSearch(); setTab('log'); }} />
+        </View>
+      )}
 
       {/* ── Voice message recorder (organizer-gated) ── */}
       {allowVoice && onPostVoice && (
@@ -1839,7 +1853,21 @@ export function MainScreen({
             groups.forEach(g => onGetGroupMembers?.(g.id)?.forEach(add));
             return [...map.values()];
           })()}
+          channels={channels.map(c => ({
+            id: c.id,
+            name: c.name,
+            gradient: c.gradient,
+            openCommunity: c.openCommunity,
+            about: c.about,
+          }))}
           onSelect={pubkey => { setShowNewMessage(false); openDM(pubkey); }}
+          onSelectChannel={id => {
+            setShowNewMessage(false);
+            cancelSearch();
+            markSourceSeen(chSeenId(id), onGetChannelMessages(id));
+            setChannelDetailOpen(false);
+            setOpenChannelId(id);
+          }}
           onBack={() => setShowNewMessage(false)}
         />
       )}
@@ -1861,12 +1889,10 @@ export function MainScreen({
       )}
       {tab === 'channels' && openChannelId && openChannel && !channelDetailOpen && (
         <View style={styles.flex}>
-          <Pressable style={styles.backBtn} onPress={() => setOpenChannelId(null)}>
-            <Text style={styles.backText}>‹ Channels</Text>
-          </Pressable>
           {searchActive && renderSearchBar('Search messages…')}
           <ChannelView
             key={openChannel.id}
+            onBack={() => setOpenChannelId(null)}
             channel={openChannel}
             onEnableReplies={startEnableReplies}
             onOpenPromoted={openPromotedFeed}
@@ -1947,7 +1973,7 @@ export function MainScreen({
               channel={openChannel}
               isOwner={openChannel.owner === currentUserPubkey}
               canEdit={openChannel.owner === currentUserPubkey}
-              channelType="public"
+              channelType={openChannel.openCommunity ? 'open' : 'public'}
               relationship={
                 openChannel.owner === currentUserPubkey
                   ? 'owner'
@@ -2137,7 +2163,7 @@ function ChannelList({
       rowKey: `channel_${c.id}`,
       section,
       seed: c.id,
-      shape: 'square',
+      shape: c.openCommunity ? 'octagon' : 'square',
       name: c.name,
       preview: text || c.about || '',
       lastAt: at,
