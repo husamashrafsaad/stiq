@@ -145,6 +145,57 @@ describe('AppRuntime E2E: private group encryption', () => {
     expect(decodeNameHeader(mine.content).name).toBe('Alice');
   });
 
+  it('a private group REPLY (kind 12) is ciphertext on the wire and decrypts on read', async () => {
+    const {runtime, store, published} = await enrolledRuntime();
+    await runtime.setMyDisplayName('Alice');
+    const groupId = (await runtime.createGroup({name: 'Secret', private: true, closed: true}))!;
+    const me = runtime.getSnapshot().currentUserPubkey!;
+    seedPrivateGroup(store, groupId, [me]);
+
+    // A parent message, then a threaded (kind-12) reply to it.
+    await runtime.postToGroup(groupId, 'parent message');
+    const parent = lastOfKind(published, GroupKind.Chat)!;
+    await runtime.replyToGroupMessage(groupId, parent.id, 'the secret reply');
+
+    // What the relay receives: the kind-12 reply is sealed like a chat message, not plaintext.
+    const reply = lastOfKind(published, GroupKind.Reply)!;
+    expect(reply.content).not.toContain('the secret reply'); // plaintext must NOT be on the wire
+    expect(reply.content).not.toContain('Alice'); // author name is encrypted too
+    expect(reply.tags).toContainEqual(['encrypted', 'nip44']);
+    expect(messageEpoch(reply)).toBe(0);
+
+    // On read, getGroupReplies decrypts it under its parent (previously it rendered as ciphertext).
+    runtime.openGroup(groupId);
+    await new Promise(r => setTimeout(r, 0)); // let hydrateSpaceKeys resolve
+    const underParent = runtime.getGroupReplies(groupId).get(parent.id)!;
+    expect(underParent).toHaveLength(1);
+    expect(decodeNameHeader(underParent[0]!.content).text).toBe('the secret reply');
+    expect(decodeNameHeader(underParent[0]!.content).name).toBe('Alice');
+  });
+
+  it('a private group reply is HIDDEN (not ciphertext) for a member without the key', async () => {
+    const author = await enrolledRuntime();
+    const groupId = (await author.runtime.createGroup({name: 'Secret', private: true}))!;
+    const authorPk = author.runtime.getSnapshot().currentUserPubkey!;
+    seedPrivateGroup(author.store, groupId, [authorPk]);
+    await author.runtime.postToGroup(groupId, 'parent');
+    const parent = lastOfKind(author.published, GroupKind.Chat)!;
+    await author.runtime.replyToGroupMessage(groupId, parent.id, 'secret reply');
+    const encReply = lastOfKind(author.published, GroupKind.Reply)!;
+
+    // A different runtime that never received the key; inject the same state + the sealed reply.
+    const outsider = await enrolledRuntime();
+    seedPrivateGroup(outsider.store, groupId, [authorPk]);
+    outsider.store.save(parent);
+    outsider.store.save(encReply);
+    outsider.runtime.openGroup(groupId);
+    await new Promise(r => setTimeout(r, 0));
+
+    // No key → the reply is hidden entirely (bucket empty/absent), never rendered as ciphertext.
+    const bucket = outsider.runtime.getGroupReplies(groupId).get(parent.id);
+    expect(bucket === undefined || bucket.length === 0).toBe(true);
+  });
+
   it('a runtime WITHOUT the key sees the space minus the encrypted message (no crash, no ciphertext)', async () => {
     const author = await enrolledRuntime();
     await author.runtime.setMyDisplayName('Alice');
@@ -278,10 +329,10 @@ describe('AppRuntime E2E: private group encryption', () => {
     expect(published.some(e => e.content.includes('should never leak'))).toBe(false);
   });
 
-  it('public + broadcast groups stay PLAINTEXT (byte-identical, no encryption tags)', async () => {
+  it('PUBLIC groups (incl. a public broadcast) stay PLAINTEXT; a private CHANNEL is ENCRYPTED', async () => {
     const {runtime, store, published} = await enrolledRuntime();
 
-    // Public group.
+    // Public group (private:false) → plaintext.
     const pub = (await runtime.createGroup({name: 'Open'}))!;
     store.save({
       id: 'pubmeta' + '0'.repeat(50), pubkey: 'relay', created_at: 1, kind: GroupKind.Metadata,
@@ -292,16 +343,59 @@ describe('AppRuntime E2E: private group encryption', () => {
     expect(pubChat.content).toBe('hello everyone'); // no name set → exact literal
     expect(pubChat.tags.some(t => t[0] === 'encrypted')).toBe(false);
 
-    // Broadcast group flagged private → still public by design, NOT encrypted.
-    const bc = (await runtime.createGroup({name: 'Loud', private: true, broadcast: true}))!;
+    // PUBLIC broadcast (private:false, broadcast:true) → still plaintext (public reach by design).
+    const pbc = (await runtime.createGroup({name: 'Megaphone', broadcast: true}))!;
     store.save({
-      id: 'bcmeta' + '0'.repeat(50), pubkey: 'relay', created_at: 1, kind: GroupKind.Metadata,
-      tags: [['d', bc], ['name', 'Loud'], ['private'], ['broadcast']], content: '', sig: '',
+      id: 'pbcmeta' + '0'.repeat(49), pubkey: 'relay', created_at: 1, kind: GroupKind.Metadata,
+      tags: [['d', pbc], ['name', 'Megaphone'], ['public'], ['broadcast']], content: '', sig: '',
     } as Event);
-    await runtime.postToGroup(bc, 'to the world');
-    const bcChat = lastOfKind(published, GroupKind.Chat)!;
-    expect(bcChat.content).toBe('to the world');
-    expect(bcChat.tags.some(t => t[0] === 'encrypted')).toBe(false);
+    await runtime.postToGroup(pbc, 'to the world');
+    const pbcChat = lastOfKind(published, GroupKind.Chat)!;
+    expect(pbcChat.content).toBe('to the world');
+    expect(pbcChat.tags.some(t => t[0] === 'encrypted')).toBe(false);
+
+    // PRIVATE channel (private + broadcast: members read, admins write) → E2E-ENCRYPTED, NOT plaintext.
+    // This is the leak the audit closed: a private+broadcast space was previously sent in the clear.
+    const priv = (await runtime.createGroup({name: 'Loud', private: true, broadcast: true}))!;
+    store.save({
+      id: 'privmeta' + '0'.repeat(48), pubkey: 'relay', created_at: 1, kind: GroupKind.Metadata,
+      tags: [['d', priv], ['name', 'Loud'], ['private'], ['broadcast']], content: '', sig: '',
+    } as Event);
+    await runtime.postToGroup(priv, 'members of the channel only');
+    const privChat = lastOfKind(published, GroupKind.Chat)!;
+    expect(privChat.content).not.toContain('members of the channel only'); // sealed
+    expect(privChat.tags).toContainEqual(['encrypted', 'nip44']);
+  });
+
+  it('FAIL-CLOSED: a member without the key cannot post plaintext to a private CHANNEL', async () => {
+    const {runtime, store, published} = await enrolledRuntime();
+    // A private channel (private + broadcast) whose key this runtime never obtained — seed only 39000.
+    const gid = 'privchan' + '0'.repeat(48);
+    store.save({
+      id: 'pcmeta' + '0'.repeat(50), pubkey: 'relay', created_at: 1, kind: GroupKind.Metadata,
+      tags: [['d', gid], ['name', 'Secret channel'], ['private'], ['broadcast']], content: '', sig: '',
+    } as Event);
+    const before = published.length;
+    await runtime.postToGroup(gid, 'should never leak');
+    // The private-channel-with-no-key send is BLOCKED, never plaintext (same guard as a private group).
+    expect(published.length).toBe(before);
+    expect(published.some(e => e.content.includes('should never leak'))).toBe(false);
+  });
+
+  it('refuses to PROMOTE a private-space post to the public feed (publishes nothing)', async () => {
+    const {runtime, store, published} = await enrolledRuntime();
+    // A private channel we own (key minted at create → treated as encrypted).
+    const gid = (await runtime.createGroup({name: 'Inner', private: true, broadcast: true}))!;
+    store.save({
+      id: 'innermeta' + '0'.repeat(47), pubkey: 'relay', created_at: 1, kind: GroupKind.Metadata,
+      tags: [['d', gid], ['name', 'Inner'], ['private'], ['broadcast']], content: '', sig: '',
+    } as Event);
+    await runtime.postToGroup(gid, 'internal announcement');
+    const source = lastOfKind(published, GroupKind.Chat)!;
+    const before = published.length;
+    // Promoting a members-only post would publish it to the PUBLIC feed → refused entirely.
+    await runtime.promoteChannelPost(source, 'internal announcement');
+    expect(published.length).toBe(before); // neither the public kind-1 nor the in-place edit
   });
 });
 

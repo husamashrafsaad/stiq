@@ -810,7 +810,9 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
               canEdit={!!currentUserPubkey && item.pubkey === currentUserPubkey && !!onEditGroupMessage}
               quote={quote}
               onReply={!channelFeed && isMember ? () => beginReply(item) : undefined}
-              onEnableReplies={onEnableReplies}
+              // Promote publishes to the PUBLIC feed — never offer it in a PRIVATE space (members-only
+              // content must not be one-tap publishable to everyone).
+              onEnableReplies={isPrivate ? undefined : onEnableReplies}
               onOpenPromoted={onOpenPromoted}
               promotedReplyCount={promotedCounts.get(item.id)}
               onSaveToEmbed={() => handleSaveEmbed(item.id, item.pubkey, item.kind)}

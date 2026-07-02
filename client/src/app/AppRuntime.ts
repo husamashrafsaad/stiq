@@ -1842,13 +1842,18 @@ export class AppRuntime {
   // ── private-space E2E key cache (decrypt-on-read) ──────────────────────────────────────────────
 
   /**
-   * Whether a group is PRIVATE (E2E-encrypted). Broadcast groups are public by design, so even if
-   * flagged private they are NOT encrypted (the user picked broadcast = public reach). A NIP-53
-   * channel is never private today (no `private` flag), so this only ever returns true for groups.
+   * Whether a group is PRIVATE (E2E-encrypted) per the relay's 39000. A space is encrypted iff it is
+   * flagged `private` — this covers BOTH a private group (members read+write) and a private CHANNEL
+   * (private + broadcast: members read, admins write). `broadcast` governs only WHO may write top-
+   * level, NOT whether content is encrypted, so a private+broadcast space IS encrypted. Only a public
+   * space (private:false) — including a PUBLIC broadcast — stays plaintext. (This is a relay-dependent
+   * signal; `isEncryptedSpace` is the relay-independent local mark and holding a key is authoritative,
+   * so the seal/decrypt paths OR these together.) A NIP-53 channel is never private today (no
+   * `private` flag), so this only returns true for groups.
    */
   private isPrivateSpace(groupId: string): boolean {
     const st = groupStateOf(this.deps.store, groupId);
-    return !!st?.private && !st.broadcast;
+    return !!st?.private;
   }
 
   /** Put a key into the in-memory cache + track the highest epoch (synchronous side). */
@@ -1984,18 +1989,22 @@ export class AppRuntime {
    * the creator owner+admin, and emits the 39000-39003 state the client will fetch. Returns null
    * if not enrolled.
    *
-   * For a PRIVATE (non-broadcast) group, mint the shared E2E key at epoch 0 and store it so the
-   * creator can immediately encrypt/decrypt; it is later delivered to members via the invite link.
+   * For a PRIVATE space — a private group OR a private CHANNEL (any `private:true`) — mint the shared
+   * E2E key at epoch 0 and store it so the creator can immediately encrypt/decrypt; it is later
+   * delivered to members via the invite link. `broadcast` only sets who may WRITE, not whether the
+   * space is encrypted, so a private+broadcast channel is keyed here too.
    */
   async createGroup(meta: GroupMeta = {}): Promise<string | null> {
     if (!this.identity) return null;
     const groupId = newGroupId();
-    // Mint + store the space key for a private group (broadcast stays public/plaintext).
+    // Mint + store the space key for ANY private space (private group AND private+broadcast channel);
+    // both are "members-only reading" and E2E-encrypted. Only a genuinely PUBLIC space (private:false),
+    // including a public broadcast, stays plaintext.
     // CRITICAL: cache the key in memory + mark the space encrypted SYNCHRONOUSLY (before the first
     // await / any publish) so the creator can NEVER plaintext-send in the create→send window even if
     // the relay's 39000 hasn't arrived. cacheSpaceKeyInMemory is sync; the keystore write + the
     // AsyncStorage write are awaited but the in-memory state (cache + isEncryptedSpace) is set first.
-    if (meta.private && !meta.broadcast) {
+    if (meta.private) {
       const key = mintGroupKey();
       this.cacheSpaceKeyInMemory(groupId, 0, key); // synchronous — closes the create→send race
       void addEncryptedSpace(groupId); // in-memory mark is synchronous; persist best-effort
@@ -2263,9 +2272,19 @@ export class AppRuntime {
     return groupPendingOf(this.deps.store, groupId);
   }
 
-  /** Threaded replies for a group, keyed by parent message id. */
+  /** Threaded replies (kind 12) for a group, keyed by parent message id; decrypted for private spaces. */
   getGroupReplies(groupId: string): Map<string, Event[]> {
-    return groupRepliesByParent(this.deps.store, groupId);
+    const byParent = groupRepliesByParent(this.deps.store, groupId);
+    // Decrypt-on-read for a space we treat as encrypted (relay 39000 private OR locally marked):
+    // replace each sealed reply's content with plaintext and HIDE anything undecryptable (never render
+    // ciphertext), mirroring getGroupMessages. Public/broadcast groups are untouched (plaintext).
+    if (!(this.isPrivateSpace(groupId) || isEncryptedSpace(groupId))) return byParent;
+    const decrypted = new Map<string, Event[]>();
+    for (const [parentId, replies] of byParent) {
+      const visible = this.decryptSpaceMessages(replies, groupId);
+      if (visible.length > 0) decrypted.set(parentId, visible);
+    }
+    return decrypted;
   }
 
   /** Group metadata from cached relay state. */
@@ -3014,6 +3033,15 @@ export class AppRuntime {
     contentWarning?: string,
   ): Promise<void> {
     if (!this.identity) return;
+    // A PRIVATE/encrypted space's post must NOT be promotable to the PUBLIC feed: promotion publishes
+    // the body as a public kind-1 AND edits the source in place — for a members-only space that would
+    // publish members-only content in the clear, and the (unencrypted) edit-back would be a plaintext
+    // write into an E2E space (which decrypt-on-read then hides, making the post vanish). Refuse it
+    // here; the UI also hides the action for private spaces (defence in depth).
+    if (message.kind === GroupKind.Chat) {
+      const sourceGid = eventGroupId(message);
+      if (sourceGid && (this.isPrivateSpace(sourceGid) || isEncryptedSpace(sourceGid))) return;
+    }
     const body = this.withMyName(content);
     // 1) Publish the canonical feed thread (article if titled, else a plain note).
     const feedEvent = title
