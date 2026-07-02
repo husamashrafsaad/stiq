@@ -19,6 +19,7 @@ import type {Channel, ChannelMetadata} from '../channels';
 import {buildInviteLink} from '../invite';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
 import {GradientMaker} from '../../ui/GradientMaker';
+import {ReactionPicker} from './ReactionPicker';
 import {gradientFromSeed, type GradientSpec} from '../../media/gradient';
 import {colors, radius} from '../../ui/theme';
 
@@ -70,23 +71,6 @@ export interface ChannelDetailProps {
   onLeave?: () => void;
   /** Follow a channel you don't yet follow. */
   onFollow?: () => void;
-}
-
-/**
- * Split a string of emojis into individual reactions. Prefers grapheme segmentation (keeps
- * multi-codepoint emoji like ❤️ and ZWJ sequences intact); falls back to code-point splitting
- * on runtimes without Intl.Segmenter. Accepts both packed ("👍🔥🙏") and space-separated input.
- */
-function splitEmojis(input: string): string[] {
-  const trimmed = input.replace(/\s+/g, ' ').trim();
-  if (!trimmed) return [];
-  const Seg = (Intl as unknown as {Segmenter?: new (l?: string, o?: {granularity: string}) => {segment: (s: string) => Iterable<{segment: string}>}}).Segmenter;
-  if (Seg) {
-    return [...new Seg(undefined, {granularity: 'grapheme'}).segment(trimmed)]
-      .map(s => s.segment)
-      .filter(g => g.trim());
-  }
-  return Array.from(trimmed).filter(g => g.trim());
 }
 
 function shortNpub(pubkey: string): string {
@@ -141,7 +125,7 @@ export function ChannelDetail({
   const [name, setName] = useState(channel.name);
   const [about, setAbout] = useState(channel.about ?? '');
   const [grad, setGrad] = useState<GradientSpec>(channel.gradient ?? gradientFromSeed(channel.id));
-  const [reactionsText, setReactionsText] = useState((channel.reactions ?? []).join(' '));
+  const [reactions, setReactions] = useState<string[]>(channel.reactions ?? []);
   // Locally-tracked saved gradient so the header preview updates immediately on edit — the
   // `channel` prop stays stale until the republished 30311 round-trips back through the relay.
   const [savedGradient, setSavedGradient] = useState<GradientSpec | undefined>(channel.gradient);
@@ -166,7 +150,7 @@ export function ChannelDetail({
       name: name.trim() || channel.name,
       about: about.trim() || undefined,
       gradient: grad,
-      reactions: splitEmojis(reactionsText),
+      reactions,
       ...next,
     };
     onSaveChannel?.(meta);
@@ -174,7 +158,7 @@ export function ChannelDetail({
 
   const onNameChange = (v: string): void => { setName(v); pushEdit({name: v.trim() || channel.name}); };
   const onGradChange = (g: GradientSpec): void => { setGrad(g); setSavedGradient(g); pushEdit({gradient: g}); };
-  const onReactionsChange = (v: string): void => { setReactionsText(v); pushEdit({reactions: splitEmojis(v)}); };
+  const onReactionsChange = (next: string[]): void => { setReactions(next); pushEdit({reactions: next}); };
 
   const shareInvite = (): void => {
     void Share.share({message: inviteLink, title: `Join ${channel.name}`});
@@ -235,15 +219,7 @@ export function ChannelDetail({
               <GradientMaker value={grad} onChange={onGradChange} previewSize={76} />
 
               <Text style={[s.fieldLabel, s.fieldLabelGap]}>Reactions</Text>
-              <TextInput
-                style={[s.input, s.emojiInput]}
-                value={reactionsText}
-                onChangeText={onReactionsChange}
-                placeholder="Add emoji — e.g. 👍 ❤️ 🎉"
-                placeholderTextColor={colors.textMuted}
-                autoCapitalize="none"
-                autoCorrect={false}
-              />
+              <ReactionPicker value={reactions} onChange={onReactionsChange} />
               <Text style={s.helper}>
                 Each emoji becomes a reaction on every post in this channel. Leave empty for no reactions.
               </Text>

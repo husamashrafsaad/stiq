@@ -57,6 +57,7 @@ import {
   channelMessageEpoch,
   messageChannelId,
   parseChannel,
+  getChannel,
   type Channel,
   type ChannelMetadata,
 } from '../channels/channels';
@@ -96,6 +97,13 @@ import {
   type GroupState,
 } from '../channels/groups';
 import {withPromotedTag} from '../channels/promote';
+import {
+  getSpaceSettings as readSpaceSettingsDoc,
+  buildSpaceSettings,
+  DEFAULT_SPACE_RULE_SET,
+  type SpaceSettings,
+} from '../channels/spaceRules';
+import {spaceAutoHidden, type SpaceAutoModConfig} from '../moderation/spaceAutoModeration';
 import {loadJoinedGroups, saveJoinedGroups} from '../channels/groupMembership';
 import {
   loadEncryptedSpaces,
@@ -182,7 +190,7 @@ import {
 import {bannedAuthors, bannedMembers, type BannedMember} from '../moderation/bans';
 import {pendingReports, type PendingReport} from '../moderation/queue';
 import {moderatorHides, isModeratorHidden} from '../moderation/filter';
-import {buildModLog, type ModLogEntry} from '../moderation/modlog';
+import {buildModLog, type ModLogEntry, type SpaceAutoContext} from '../moderation/modlog';
 import {moderationOverlay, type ModerationOverlay} from '../moderation/modActions';
 import {buildMuteList, blockedPubkeys, ownerReportedIds, channelOwnerOf} from '../moderation/ownerComments';
 import {buildProfile, type Profile} from '../profile/profile';
@@ -1082,10 +1090,31 @@ export class AppRuntime {
 
   /** Full moderator-action log (newest first) for the searchable Moderation Log screen. */
   getModLog(): ModLogEntry[] {
-    return buildModLog(this.deps.store, this.moderatorNpubs(), {
-      postRules: this.postRules,
-      postRulesAt: this.postRulesAt,
-    });
+    return buildModLog(
+      this.deps.store,
+      this.moderatorNpubs(),
+      {postRules: this.postRules, postRulesAt: this.postRulesAt},
+      this.administeredSpaceAutoContexts(),
+    );
+  }
+
+  /**
+   * Auto-moderation contexts for the spaces the viewer administers (owner/admin), so their rule
+   * violations surface in the mod log. A space admin has mod power inside their own space.
+   */
+  private administeredSpaceAutoContexts(): SpaceAutoContext[] {
+    const me = this.myPubkey;
+    if (!me) return [];
+    const out: SpaceAutoContext[] = [];
+    for (const ch of this.listChannels()) {
+      if (ch.owner !== me && !(ch.admins ?? []).includes(me)) continue;
+      out.push({messages: channelMessages(this.deps.store, ch.id), cfg: this.spaceAutoCfg(ch.id, 'channel')});
+    }
+    for (const gid of this.joinedGroups) {
+      if (!groupAdminsOf(this.deps.store, gid).includes(me) && !isGroupOwnerOf(this.deps.store, gid, me)) continue;
+      out.push({messages: groupChatMessagesOf(this.deps.store, gid), cfg: this.spaceAutoCfg(gid, 'group')});
+    }
+    return out;
   }
 
   /**
@@ -1269,6 +1298,45 @@ export class AppRuntime {
     await this.publishOptimistic(event);
   }
 
+  /**
+   * The moderation authority for a space — owner + admins. Restore authority for space
+   * auto-moderation and the allowed signer set for the space's settings doc. Channels carry admins
+   * as owner-signed `['p', pk, 'admin']` tags on the 30311; groups use the relay's 39001 + 39000 owner.
+   */
+  private spaceAdmins(spaceId: string, kind: 'channel' | 'group'): Set<string> {
+    if (kind === 'channel') {
+      const ch = getChannel(this.deps.store, spaceId);
+      return ch ? new Set<string>([ch.owner, ...(ch.admins ?? [])]) : new Set<string>();
+    }
+    const admins = new Set<string>(groupAdminsOf(this.deps.store, spaceId));
+    const owner = groupStateOf(this.deps.store, spaceId)?.owner;
+    if (owner) admins.add(owner);
+    return admins;
+  }
+
+  /** Resolve a space's client-side auto-moderation config (rule set + retro cutoff + admin set). */
+  private spaceAutoCfg(spaceId: string, kind: 'channel' | 'group'): SpaceAutoModConfig {
+    const admins = this.spaceAdmins(spaceId, kind);
+    const found = readSpaceSettingsDoc(this.deps.store, spaceId, admins);
+    return {
+      rules: found ? found.settings.rules : DEFAULT_SPACE_RULE_SET,
+      rulesAt: found ? found.at : 0,
+      spaceAdmins: admins,
+    };
+  }
+
+  /** The current settings doc for a space (rules + reactions/pinned), or null if none published. */
+  getSpaceSettings(spaceId: string, kind: 'channel' | 'group'): {settings: SpaceSettings; at: number} | null {
+    return readSpaceSettingsDoc(this.deps.store, spaceId, this.spaceAdmins(spaceId, kind));
+  }
+
+  /** Publish a space's settings doc (admin/owner only — signed by the caller's identity). */
+  async setSpaceSettings(spaceId: string, settings: SpaceSettings): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildSpaceSettings(spaceId, settings));
+    await this.publishOptimistic(event);
+  }
+
   getChannelMessages(channelId: string): Event[] {
     let msgs = channelMessages(this.deps.store, channelId);
     // NIP-53 channels are public today (no `private` flag), so messages are plaintext. Defensive
@@ -1277,11 +1345,12 @@ export class AppRuntime {
     if (msgs.some(m => channelMessageEpoch(m) !== null)) {
       msgs = this.decryptSpaceMessages(msgs, channelId);
     }
-    // Honour the channel owner's hides within their own channel.
+    // Client-side space auto-moderation (admin rules → auto-remove) + the channel owner's own hides.
+    const auto = spaceAutoHidden(this.deps.store, msgs, this.spaceAutoCfg(channelId, 'channel'));
     const owner = channelOwnerOf(channelId);
-    if (!owner) return msgs;
-    const hidden = ownerReportedIds(this.deps.store, owner);
-    return hidden.size ? msgs.filter(m => !hidden.has(m.id)) : msgs;
+    const hidden = owner ? ownerReportedIds(this.deps.store, owner) : new Set<string>();
+    if (!auto.size && !hidden.size) return msgs;
+    return msgs.filter(m => !auto.has(m.id) && !hidden.has(m.id));
   }
 
   /**
@@ -2066,7 +2135,9 @@ export class AppRuntime {
     // Honour the organizer-rooted moderator roster: a message a community moderator hid (or whose
     // author they muted) must not render in a group/broadcast view.
     const hides = moderatorHides(this.deps.store, this.moderatorNpubs());
-    const visible = msgs.filter(m => !isModeratorHidden(m, hides));
+    // Plus the space's own admin-set content rules (client-side auto-remove → space mod log).
+    const auto = spaceAutoHidden(this.deps.store, msgs, this.spaceAutoCfg(groupId, 'group'));
+    const visible = msgs.filter(m => !isModeratorHidden(m, hides) && !auto.has(m.id));
     // Then decrypt-on-read for a space we treat as encrypted (relay 39000 private OR locally marked):
     // replace each encrypted message's content with plaintext and HIDE anything undecryptable.
     // Public/broadcast groups are untouched (plaintext pass-through).

@@ -207,6 +207,11 @@ export interface AppShellProps {
   onKickGroupMember?: (groupId: string, pubkey: string) => void;
   onAddGroupMember?: (groupId: string, pubkey: string, asAdmin: boolean) => void;
   onEditGroup?: (groupId: string, meta: import('../channels/groups').GroupMeta) => void;
+  onGetSpaceSettings?: (
+    spaceId: string,
+    kind: 'channel' | 'group',
+  ) => {settings: import('../channels/spaceRules').SpaceSettings; at: number} | null;
+  onSetSpaceSettings?: (spaceId: string, settings: import('../channels/spaceRules').SpaceSettings) => void;
   onApproveJoin?: (groupId: string, pubkey: string) => void;
   onDenyJoin?: (groupId: string, pubkey: string) => void;
   onDeleteGroup?: (groupId: string) => void;
@@ -351,6 +356,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onKickGroupMember={props.onKickGroupMember}
           onAddGroupMember={props.onAddGroupMember}
           onEditGroup={props.onEditGroup}
+          onGetSpaceSettings={props.onGetSpaceSettings}
+          onSetSpaceSettings={props.onSetSpaceSettings}
           onApproveJoin={props.onApproveJoin}
           onDenyJoin={props.onDenyJoin}
           onDeleteGroup={props.onDeleteGroup}
