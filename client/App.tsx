@@ -37,6 +37,7 @@ import type {SecureStorage} from './src/keys/keystore';
 import {RelayClient} from './src/nostr/RelayClient';
 import {createFeedAndDmPlan, buildFeedFilter, FEED_KINDS} from './src/nostr/subscriptionPlan';
 import {createTorRelaySocket} from './src/nostr/torSocket';
+import {getActiveCommunityKey} from './src/blind/communityKey';
 import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, RELAY_SUPPORTS_NIP29} from './src/config';
 import {DEFAULT_TAG_POLICY} from './src/feed/tagPolicy';
 import {DEFAULT_LABELS} from './src/feed/labels';
@@ -901,6 +902,35 @@ function App(): React.JSX.Element {
         }
       };
 
+      // Blind-posting token top-up: when this community uses relay-blind posts (a community key is
+      // loaded) and the wallet is running low, draw a fresh batch of posting tokens over a
+      // DEDICATED Tor socket (same pattern as the enrollment exchange, so it never clobbers the
+      // feed client's handler). No-op for v1/v2 communities (no community key) and when the wallet
+      // is already stocked. Best-effort — retried on the next relay connect.
+      const WALLET_LOW_WATERMARK = 5;
+      let drawingTokens = false;
+      const maybeDrawTokens = async (): Promise<void> => {
+        if (drawingTokens || getActiveCommunityKey() == null || !activeRelayUrl) {
+          return;
+        }
+        if ((await runtime.walletBalance()) >= WALLET_LOW_WATERMARK) {
+          return;
+        }
+        if (!(await waitForTor(60_000))) {
+          return;
+        }
+        drawingTokens = true;
+        const drawSocket = createTorRelaySocket(manager, activeRelayUrl);
+        try {
+          await runtime.drawTokens(drawSocket);
+        } catch {
+          // best-effort — the next relay connect retries
+        } finally {
+          try { drawSocket.close(); } catch { /* ignore */ }
+          drawingTokens = false;
+        }
+      };
+
       // Open the relay WebSocket through Tor and auto-retry if the socket closes.
       // The relay WS can fail during bootstrap (TorService broadcasts STATUS_ON when SOCKS
       // is ready, before 100% consensus is loaded) — the retry fires after Tor is fully up.
@@ -1044,6 +1074,9 @@ function App(): React.JSX.Element {
           // Retry the enrollment bind AND any posts that failed to send while offline, so a
           // post made before the relay was up still gets published once it connects.
           void runtime.onRelayConnected();
+          // Top up the blind-posting token wallet if this community is blind and it's low. Runs on
+          // the first connect after enrollment (empty wallet) and whenever the wallet runs down.
+          void maybeDrawTokens();
         } catch {
           // Native socket module not linked (non-Android build) — stays offline.
         }
