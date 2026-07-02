@@ -394,7 +394,16 @@ export class AppRuntime {
    * User action correctness: any post/vote/comment calls publishOptimistic → store.save →
    * feedVer bumps → cache miss → immediate recompute. Safe.
    */
-  private _feedCache: {feedVer: number; moderatorsKey: string; myPubkey: string | undefined; autoKey: string; feed: Feed} | undefined;
+  private _feedCache: {feedVer: number; moderatorsKey: string; myPubkey: string | undefined; autoKey: string; identityVersion: number; feed: Feed} | undefined;
+
+  /**
+   * Bumped whenever the viewer's OWN relay-blind identity (display name or gradient) changes.
+   * Those edits write no Nostr event, so versionOf(FEED_KINDS) doesn't move — folding this counter
+   * into the feed-cache key forces buildFeed to re-run so the viewer's own name/gradient re-renders
+   * across their feed posts. It also cascades to the composer/settings/header self-avatars: MainScreen
+   * memoizes `myProfile` on the feed reference, so a rebuilt feed hands it a fresh gradient too.
+   */
+  private _identityVersion = 0;
 
   /** Kinds that buildFeed (+ buildModeratedFeed) reads from the store. */
   private static readonly FEED_KINDS = [
@@ -933,20 +942,22 @@ export class AppRuntime {
       // Represent moderator identity as a sorted join of their npubs. Sorted so the key is
       // stable regardless of the order returned by moderatorNpubs().
       const moderatorsKey = [...moderators].sort().join('\0');
+      const identityVersion = this._identityVersion;
       const c = this._feedCache;
       if (
         c !== undefined &&
         c.feedVer === feedVer &&
         c.moderatorsKey === moderatorsKey &&
         c.myPubkey === this.myPubkey &&
-        c.autoKey === autoKey
+        c.autoKey === autoKey &&
+        c.identityVersion === identityVersion
       ) {
         // The overlay is derived purely from kind-1984 (in FEED_KINDS), so any overlay change
         // also bumps feedVer → this hit only happens when the overlay is unchanged too.
         return c.feed;
       }
       const feed = buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients, overlay, autoCfg);
-      this._feedCache = {feedVer, moderatorsKey, myPubkey: this.myPubkey, autoKey, feed};
+      this._feedCache = {feedVer, moderatorsKey, myPubkey: this.myPubkey, autoKey, identityVersion, feed};
       return feed;
     }
     // Fallback: versionOf unavailable — always recompute.
@@ -1322,6 +1333,7 @@ export class AppRuntime {
   /** Set the viewer's display name (local only — never published to the relay). */
   async setMyDisplayName(name: string): Promise<void> {
     await this.displayNames.setMyName(name);
+    this._identityVersion++; // no store event → force the feed cache to rebuild with the new name
     this.emit();
   }
 
@@ -1369,6 +1381,7 @@ export class AppRuntime {
   /** Set or change the viewer's identity gradient (relay-blind; rides their next authored content). */
   async setMyGradient(spec: GradientSpec): Promise<void> {
     await this.gradients.setMyGradient(spec);
+    this._identityVersion++; // no store event → force the feed cache to rebuild with the new gradient
     this.emit();
   }
 

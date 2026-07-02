@@ -61,6 +61,30 @@ describe('AppRuntime lifecycle', () => {
     runtime.dispose();
   });
 
+  it('changing my own gradient rebuilds the feed so my posts re-render with it', async () => {
+    const runtime = newRuntime();
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+
+    await runtime.post('my idea', []);
+    const before = runtime.getSnapshot();
+    const mineBefore = before.feed.items.find(i => i.content === 'my idea');
+    expect(mineBefore).toBeDefined();
+    expect(mineBefore!.authorGradient).toBeUndefined(); // no gradient set yet → seed default
+
+    // Changing the gradient writes NO Nostr event, so the feed-cache's version key doesn't move.
+    // The identity-version counter is what forces buildFeed to re-run.
+    const grad = {type: 'linear' as const, angle: 90, stops: ['#ff0000', '#00ff00']};
+    await runtime.setMyGradient(grad);
+
+    const after = runtime.getSnapshot();
+    expect(after.feed).not.toBe(before.feed); // cache invalidated → fresh feed reference
+    const mineAfter = after.feed.items.find(i => i.content === 'my idea');
+    expect(mineAfter!.authorGradient).toEqual(grad);
+    runtime.dispose();
+  });
+
   it('resolves to onboarding when no secure storage is available', async () => {
     const runtime = new AppRuntime({secureStorage: null, store: new InMemoryEventStore()});
     await runtime.init();
