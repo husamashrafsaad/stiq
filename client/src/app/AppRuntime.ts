@@ -77,6 +77,7 @@ import {
   broadcastToChannel as signChannelMessage,
   buildChannelMessageEdit,
   buildChannelEdit,
+  channelCoord,
   channelMessages,
   channelMessageEpoch,
   messageChannelId,
@@ -95,6 +96,7 @@ import {
 import {
   GroupKind,
   buildGroupCreate,
+  buildOptimisticGroupState,
   buildGroupChat,
   buildGroupChatEdit,
   buildGroupJoinRequest,
@@ -1878,13 +1880,19 @@ export class AppRuntime {
     await this.deliver(event);
   }
 
-  /** Create a channel owned by this account (§3.7), publish it, and cache it. */
-  async createChannel(meta: ChannelMetadata): Promise<void> {
+  /**
+   * Create a channel owned by this account (§3.7), publish it optimistically, and return its
+   * addressable coordinate so the caller can navigate straight into the just-created channel (it's
+   * already in the store via publishOptimistic, so its view renders immediately).
+   */
+  async createChannel(meta: ChannelMetadata): Promise<string | null> {
     if (!this.identity) {
-      return;
+      return null;
     }
     const event = await signChannelCreate(this.identity, meta);
     await this.publishOptimistic(event);
+    const d = event.tags.find(t => t[0] === 'd')?.[1];
+    return d ? channelCoord(event.pubkey, d) : null;
   }
 
   /** Broadcast a message into a channel you own. */
@@ -2036,13 +2044,17 @@ export class AppRuntime {
     this.reprocessPendingKeyDeliveries(spaceId);
     const top = await currentSpaceEpoch(spaceId);
     if (top < 0) return;
+    // Only re-render if we actually cached a NEW key. Emitting unconditionally here fed a render loop:
+    // opening a private space → this emit → MainScreen re-render → its open-group effect re-ran (its
+    // callback deps changed identity every render) → openGroup → hydrateSpaceKeys → this emit → … which
+    // froze the whole app. Guarding on `changed` (plus stabilizing that effect's deps) breaks it.
+    let changed = false;
     for (let e = 0; e <= top; e++) {
       if (this._spaceKeyCache.has(`${spaceId}:${e}`)) continue;
       const key = await loadSpaceKey(spaceId, e);
-      if (key) this.cacheSpaceKeyInMemory(spaceId, e, key);
+      if (key) { this.cacheSpaceKeyInMemory(spaceId, e, key); changed = true; }
     }
-    // Re-render now that the keys are in memory and messages can decrypt.
-    this.emit();
+    if (changed) this.emit();
   }
 
   /** The latest space key for OUTGOING messages, or undefined when none is cached (not a member). */
@@ -2164,8 +2176,19 @@ export class AppRuntime {
       await storeSpaceKey(groupId, 0, key); // persist the secret to the keystore
     }
     const event = await this.identity.sign(buildGroupCreate(groupId, meta));
+    // OPTIMISTIC state: a 9007 create alone gives the client no name/owner/members/admins/flags (those
+    // come from the relay's 39000-39003, which only arrive after a slow Tor round-trip) — so the new
+    // space would otherwise render as a nameless hexagon the creator can't even post in. Seed local,
+    // self-authored 39000/39001/39002 (creator = owner+admin+member) so it shows the right name, type
+    // (diamond/"Private channel"), encryption banner, and a working composer INSTANTLY. Stored locally
+    // only + tagged ['optimistic'] so the relay's authoritative state supersedes it on arrival.
+    if (this.myPubkey) {
+      for (const tmpl of buildOptimisticGroupState(groupId, meta, this.myPubkey)) {
+        this.deps.store.save(await this.identity.sign(tmpl));
+      }
+    }
     await this.publishOptimistic(event);
-    // Subscribe so the relay's emitted 39000-39003 state flows in and the group shows up.
+    // Subscribe so the relay's emitted 39000-39003 state flows in and supersedes the optimistic seed.
     await this.trackGroup(groupId);
     return groupId;
   }

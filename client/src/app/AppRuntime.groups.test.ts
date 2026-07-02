@@ -73,6 +73,54 @@ describe('AppRuntime NIP-29 group actions', () => {
     expect(create!.tags).toContainEqual(['closed']);
   });
 
+  it('createGroup seeds OPTIMISTIC local state so a private channel works before the relay replies', async () => {
+    const {runtime} = await enrolledRuntime();
+    const me = runtime.getSnapshot().currentUserPubkey!;
+    const groupId = (await runtime.createGroup({name: 'Secret Ops', private: true, broadcast: true, closed: true}))!;
+    // No relay 39000-39003 has arrived, yet the space renders correctly from the optimistic seed:
+    const state = runtime.getGroupState(groupId);
+    expect(state?.name).toBe('Secret Ops');
+    expect(state?.private).toBe(true);
+    expect(state?.broadcast).toBe(true);
+    expect(state?.owner).toBe(me);
+    // Creator is owner + admin + member immediately (so GroupView shows the composer, not "Join").
+    expect(runtime.getGroupMembers(groupId)).toEqual([me]);
+    expect(runtime.getGroupAdmins(groupId)).toEqual([me]);
+  });
+
+  it('createGroup publishes ONLY the 9007 create — the optimistic 39000-39003 are local-only', async () => {
+    const {runtime, published} = await enrolledRuntime();
+    await runtime.createGroup({name: 'X', private: true, broadcast: true});
+    // The relay rejects client-authored state, so it must never be sent; only the 9007 goes out.
+    const stateSent = published.filter(
+      e => e.kind === GroupKind.Metadata || e.kind === GroupKind.Admins || e.kind === GroupKind.Members,
+    );
+    expect(stateSent).toHaveLength(0);
+    expect(published.some(e => e.kind === GroupKind.Create)).toBe(true);
+  });
+
+  it('a relay-authoritative 39000 supersedes the optimistic seed regardless of timestamp', async () => {
+    const {runtime, store} = await enrolledRuntime();
+    const me = runtime.getSnapshot().currentUserPubkey!;
+    const groupId = (await runtime.createGroup({name: 'Draft Name', private: true, broadcast: true}))!;
+    // Relay emits authoritative metadata (NO ['optimistic'] tag) with an OLDER created_at:
+    store.save({
+      id: 'b'.repeat(64), pubkey: 'f'.repeat(64), kind: GroupKind.Metadata, created_at: 1, sig: 's', content: '',
+      tags: [['d', groupId], ['name', 'Relay Name'], ['private'], ['broadcast'], ['owner', me]],
+    } as Event);
+    // betterState prefers the relay copy even though the optimistic seed is newer.
+    expect(runtime.getGroupState(groupId)?.name).toBe('Relay Name');
+  });
+
+  it('createChannel returns the new coordinate and the open community is optimistically listed', async () => {
+    const {runtime} = await enrolledRuntime();
+    const me = runtime.getSnapshot().currentUserPubkey!;
+    const coord = await runtime.createChannel({name: 'Announcements', openCommunity: true});
+    expect(coord).toBe(`${Kind.LiveActivity}:${me}:${coord!.split(':')[2]}`);
+    const chans = runtime.getSnapshot().channels ?? [];
+    expect(chans.some(c => c.id === coord && c.openCommunity)).toBe(true);
+  });
+
   it('createGroup opens a scoped subscription so the new group becomes visible', async () => {
     const {runtime, subscribed} = await enrolledRuntime();
     const groupId = await runtime.createGroup({name: 'Visible'});

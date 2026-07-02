@@ -94,7 +94,7 @@ export interface AppShellProps {
   onSendDm: (peer: string, text: string, replyTo?: string) => void;
   onReactDm?: (peer: string, targetRumorId: string, emoji: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
-  onCreateChannel: (meta: ChannelMetadata) => void;
+  onCreateChannel: (meta: ChannelMetadata) => Promise<string | null> | void;
   onPostToChannel: (channelId: string, content: string) => void;
   /** Author: edit one of your broadcasts in place (position-preserving). */
   onEditChannelMessage?: (channelId: string, originalId: string, content: string) => void;
@@ -216,7 +216,7 @@ export interface AppShellProps {
   // ── NIP-29 managed groups ──
   groups?: import('../channels/groups').GroupSummary[];
   relaySupportsNip29?: boolean;
-  onCreateGroup?: (meta: ChannelMetadata, closed?: boolean, isPrivate?: boolean, broadcast?: boolean) => void;
+  onCreateGroup?: (meta: ChannelMetadata, closed?: boolean, isPrivate?: boolean, broadcast?: boolean) => Promise<string | null> | void;
   onJoinGroup?: (groupId: string) => void;
   onLeaveGroup?: (groupId: string) => void;
   onKickGroupMember?: (groupId: string, pubkey: string) => void;

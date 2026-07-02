@@ -1302,9 +1302,7 @@ function App(): React.JSX.Element {
       onVote={(postId, authorPubkey, direction) => {
         void runtimeRef.current?.vote(postId, authorPubkey, direction);
       }}
-      onCreateChannel={meta => {
-        void runtimeRef.current?.createChannel(meta);
-      }}
+      onCreateChannel={meta => runtimeRef.current?.createChannel(meta) ?? Promise.resolve(null)}
       onEditChannel={(id, meta) => { void runtimeRef.current?.editChannel(id, meta); }}
       onDeleteChannel={id => { void runtimeRef.current?.deleteChannel(id); }}
       onSetChannelPinned={(id, mid) => { void runtimeRef.current?.setChannelPinned(id, mid); }}
@@ -1335,9 +1333,8 @@ function App(): React.JSX.Element {
       }
       groups={snapshot.groups}
       relaySupportsNip29={RELAY_SUPPORTS_NIP29}
-      onCreateGroup={(meta, closed, isPrivate, broadcast) => {
-        void runtimeRef.current?.createGroup({name: meta.name, about: meta.about, closed, private: isPrivate, broadcast, gradient: meta.gradient});
-      }}
+      onCreateGroup={(meta, closed, isPrivate, broadcast) =>
+        runtimeRef.current?.createGroup({name: meta.name, about: meta.about, gradient: meta.gradient, reactions: meta.reactions, closed, private: isPrivate, broadcast}) ?? Promise.resolve(null)}
       onJoinGroup={groupId => { void runtimeRef.current?.joinGroup(groupId); }}
       onLeaveGroup={groupId => { void runtimeRef.current?.leaveGroup(groupId); }}
       onKickGroupMember={(groupId, pubkey) => { void runtimeRef.current?.kickGroupMember(groupId, pubkey); }}

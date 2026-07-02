@@ -119,7 +119,8 @@ export interface MainScreenProps {
   /** React to a DM message (by its shared rumor id) with an emoji. */
   onReactDm?: (peer: string, targetRumorId: string, emoji: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
-  onCreateChannel: (meta: ChannelMetadata) => void;
+  /** Create a channel; returns its coordinate so the create flow can navigate straight into it. */
+  onCreateChannel: (meta: ChannelMetadata) => Promise<string | null> | void;
   onPostToChannel: (channelId: string, content: string) => void;
   /** Author: edit one of your broadcasts in place (position-preserving). */
   onEditChannelMessage?: (channelId: string, originalId: string, content: string) => void;
@@ -236,7 +237,8 @@ export interface MainScreenProps {
   groups?: GroupSummary[];
   /** Whether the relay supports NIP-29 (shows the "Managed group" create option). */
   relaySupportsNip29?: boolean;
-  onCreateGroup?: (meta: ChannelMetadata, closed?: boolean, isPrivate?: boolean, broadcast?: boolean) => void;
+  /** Create a NIP-29 group/private channel; returns its group id for optimistic navigation. */
+  onCreateGroup?: (meta: ChannelMetadata, closed?: boolean, isPrivate?: boolean, broadcast?: boolean) => Promise<string | null> | void;
   onJoinGroup?: (groupId: string) => void;
   onLeaveGroup?: (groupId: string) => void;
   onKickGroupMember?: (groupId: string, pubkey: string) => void;
@@ -579,11 +581,19 @@ export function MainScreen({
   }, []);
   // Groups (NIP-29): open group view; subscribes to the group's scoped events while mounted.
   const [openGroupId, setOpenGroupId] = useState<string | null>(null);
+  // Hold the latest open/close callbacks in refs so the effect depends ONLY on openGroupId. The
+  // callbacks arrive as new inline arrows from App.tsx on every render, so depending on them made this
+  // effect re-fire on every relay emit (close→open→hydrateSpaceKeys→emit→…), a loop that froze the app
+  // for private (encrypted) spaces. Refs keep the subscribe/unsubscribe to exactly once per open.
+  const onOpenGroupRef = useRef(onOpenGroup);
+  onOpenGroupRef.current = onOpenGroup;
+  const onCloseGroupRef = useRef(onCloseGroup);
+  onCloseGroupRef.current = onCloseGroup;
   useEffect(() => {
     if (!openGroupId) return;
-    onOpenGroup?.(openGroupId);
-    return () => onCloseGroup?.(openGroupId);
-  }, [openGroupId, onOpenGroup, onCloseGroup]);
+    onOpenGroupRef.current?.(openGroupId);
+    return () => onCloseGroupRef.current?.(openGroupId);
+  }, [openGroupId]);
 
   // Tag chips: selected → pinned community tags → rest by frequency.
   // Gated on the feed tab AND memoised so feedTags()/sort/search never run while the user is on the
@@ -1877,12 +1887,19 @@ export function MainScreen({
             managedAvailable={relaySupportsNip29 && !!onCreateGroup}
             onBack={() => setShowCreateChannel(false)}
             onCreate={(meta, kind, closed, isPrivate, broadcast) => {
-              if (kind === 'group' && onCreateGroup) {
-                onCreateGroup(meta, closed, isPrivate, broadcast);
-              } else {
-                onCreateChannel(meta);
-              }
               setShowCreateChannel(false);
+              // Optimistic reveal: the created space is already in the store (publishOptimistic +
+              // optimistic group state), so navigate straight INTO it instead of dropping the user
+              // back in the list to hunt for it (which read as "it didn't generate").
+              if (kind === 'group' && onCreateGroup) {
+                void Promise.resolve(onCreateGroup(meta, closed, isPrivate, broadcast)).then(id => {
+                  if (id) { cancelSearch(); setOpenGroupId(id); }
+                });
+              } else {
+                void Promise.resolve(onCreateChannel(meta)).then(id => {
+                  if (id) { cancelSearch(); setChannelDetailOpen(false); setOpenChannelId(id); }
+                });
+              }
             }}
           />
         </View>
