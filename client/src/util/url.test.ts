@@ -116,3 +116,42 @@ describe('prettyDomain', () => {
     expect(prettyDomain('https://www.example.com/x')).toBe('example.com');
   });
 });
+
+// On-device (Hermes) the global URL constructor is a stub that THROWS for real links, which used to
+// make classifyUrl return {kind:'invalid'} — disabling the "Open link" button — and stripTrackingParams
+// return the URL untouched (leaking share tokens). These utilities must not touch `new URL` at all.
+describe('Hermes safety (no dependency on global URL)', () => {
+  let savedURL: typeof globalThis.URL;
+  beforeAll(() => {
+    savedURL = globalThis.URL;
+    // Simulate the Hermes stub: constructing throws "not implemented".
+    globalThis.URL = function BrokenURL() {
+      throw new Error('URL.prototype.href getter not implemented');
+    } as unknown as typeof globalThis.URL;
+  });
+  afterAll(() => {
+    globalThis.URL = savedURL;
+  });
+
+  it('classifyUrl still classifies a real clearnet link (button stays enabled)', () => {
+    const info = classifyUrl('https://www.instagram.com/p/DaOy5UZzSfv/');
+    expect(info.kind).toBe('clearnet');
+    expect(info.host).toBe('www.instagram.com');
+    expect(info.secure).toBe(true);
+  });
+
+  it('classifyUrl still recognises an onion host', () => {
+    expect(classifyUrl(`http://${V3}/x`).kind).toBe('onion');
+  });
+
+  it('classifyUrl still rejects non-http(s) schemes', () => {
+    expect(classifyUrl('javascript:alert(1)').kind).toBe('invalid');
+    expect(classifyUrl('myapp://open').kind).toBe('invalid');
+  });
+
+  it('stripTrackingParams still strips an instagram share token', () => {
+    expect(
+      stripTrackingParams('https://www.instagram.com/p/DaOy5UZzSfv/?igsh=MTI0bXZyb3c4ODdyYQ=='),
+    ).toBe('https://www.instagram.com/p/DaOy5UZzSfv/');
+  });
+});
