@@ -21,8 +21,18 @@ import React, {
 } from 'react';
 import {Platform, StyleSheet, View} from 'react-native';
 import WebView, {type WebViewMessageEvent, type WebViewProps} from 'react-native-webview';
+import Clipboard from '@react-native-clipboard/clipboard';
 import {colors} from '../../ui/theme';
 import {richEditorHtml, type RichEditorTheme} from './richEditorHtml';
+
+// Suppress the OS text-selection menu (the native copy/paste callout) so our in-editor bubble is the
+// ONLY selection UI. On Android, react-native-webview builds a custom selection ActionMode whenever
+// `menuItems` is a non-null array; an EMPTY array yields an ActionMode with zero items — the native
+// toolbar never renders. On iOS an empty custom menu suppresses the callout likewise (and #ed's
+// -webkit-touch-callout:none covers the long-press callout). Verified against RNCWebView 14.0.1
+// source (RNCWebView.java startActionMode + RNCWebViewManagerImpl.setMenuCustomItems). A module-level
+// constant keeps the prop referentially stable so it never triggers a native re-render.
+const EMPTY_MENU: {label: string; key: string}[] = [];
 
 // The package's default export is the `WebView` class declared with `P = undefined`, so its JSX
 // props resolve to `WebViewProps & undefined` (= `never`) and can't be written inline. Re-type it
@@ -53,6 +63,8 @@ export interface RichEditorHandle {
   insertToken(token: string): void;
   /** Insert a link [text](url) at the caret (call after resolving onRequestLink). */
   insertLink(text: string, url: string): void;
+  /** Read the OS clipboard and insert it as plain text at the caret (the Insert bar's Paste). */
+  paste(): void;
   /** Focus the editing surface. */
   focus(): void;
   /**
@@ -97,7 +109,8 @@ type PageMessage =
   | {type: 'change'; md: string}
   | {type: 'flushed'; md: string}
   | {type: 'height'; px: number}
-  | {type: 'linkRequest'};
+  | {type: 'linkRequest'}
+  | {type: 'clip'; op: 'copy' | 'cut' | 'paste'; text?: string};
 
 export const RichEditor = forwardRef<RichEditorHandle, RichEditorProps>(function RichEditor(
   {value, onChange, placeholder, minHeight = 120, maxHeight = 320, autoFocus, onRequestLink, theme},
@@ -178,11 +191,24 @@ export const RichEditor = forwardRef<RichEditorHandle, RichEditorProps>(function
         case 'linkRequest':
           onRequestLink?.();
           break;
+        case 'clip':
+          // Our bubble owns copy/cut/paste; the actual OS clipboard I/O happens here on the RN side
+          // (the WebView can't reliably read the clipboard). copy/cut carry the plain-text selection;
+          // paste reads the OS clipboard and feeds it back into the editor as plain text.
+          if (msg.op === 'paste') {
+            // Bubble Paste: replaces the active selection (the bubble only shows with one).
+            Clipboard.getString()
+              .then(t => { if (t) send({type: 'insertText', text: t}); })
+              .catch(() => {}); // a locked-down OEM clipboard can reject — fail silently, don't crash
+          } else if (msg.text) {
+            Clipboard.setString(msg.text);
+          }
+          break;
         default:
           break;
       }
     },
-    [autoFocus, maxHeight, minHeight, onChange, onRequestLink, placeholder, pushValue, value],
+    [autoFocus, maxHeight, minHeight, onChange, onRequestLink, placeholder, pushValue, send, value],
   );
 
   // Push the controlled value in whenever the parent changes it to something the editor isn't
@@ -205,6 +231,14 @@ export const RichEditor = forwardRef<RichEditorHandle, RichEditorProps>(function
       },
       insertLink(text: string, url: string): void {
         send({type: 'insertLink', text, url});
+      },
+      paste(): void {
+        // Read the OS clipboard on the RN side and insert it as plain text at the caret. Used by the
+        // composer's Insert-bar Paste, which must work with no selection (the bubble is hidden then).
+        // atCaret:true so a leftover non-collapsed selection is collapsed, not overwritten.
+        Clipboard.getString()
+          .then(t => { if (t) send({type: 'insertText', text: t, atCaret: true}); })
+          .catch(() => {});
       },
       focus(): void {
         send({type: 'focus'});
@@ -245,6 +279,10 @@ export const RichEditor = forwardRef<RichEditorHandle, RichEditorProps>(function
         allowUniversalAccessFromFileURLs={false}
         cacheEnabled={false}
         incognito
+        // Kill the OS text-selection callout (copy/paste bubble) — our in-editor bubble replaces it.
+        // An empty (non-null) menuItems array makes the WebView present a custom selection menu with
+        // zero items on both Android and iOS, so no native toolbar appears. See EMPTY_MENU above.
+        menuItems={EMPTY_MENU}
         scrollEnabled
         nestedScrollEnabled
         hideKeyboardAccessoryView

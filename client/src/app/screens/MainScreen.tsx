@@ -40,6 +40,8 @@ import {FeedList} from '../../feed/components/FeedList';
 import {RichText} from '../../feed/components/RichText';
 import {DEFAULT_SPACE_RULE_SET} from '../../channels/spaceRules';
 import {ComposerScreen} from '../../feed/components/ComposerScreen';
+import {DraftsScreen} from '../../feed/components/DraftsScreen';
+import {limitsFromRules} from '../../feed/editorRules';
 import {VoiceComposer} from '../../feed/components/VoiceComposer';
 import {searchFeed} from '../../feed/search';
 import {SearchTimeButton} from '../../ui/SearchTimeButton';
@@ -85,7 +87,7 @@ import type {ModScope} from '../../moderation/organizerConfig';
 import type {PendingReport} from '../../moderation/queue';
 import type {BannedMember} from '../../moderation/bans';
 import type {PinnedCommentHistory} from '../../feed/pinned';
-import {draftLocationLabel, type DraftStoreApi, type Draft} from '../../feed/drafts';
+import {type DraftStoreApi, type Draft} from '../../feed/drafts';
 import {labelMetaFor, DEFAULT_LABELS, type PostLabel, type LabelConfig} from '../../feed/labels';
 import {DEFAULT_POST_RULES, type PostRules} from '../../feed/postRules';
 
@@ -1183,39 +1185,24 @@ export function MainScreen({
         />
       )}
 
-      {/* ── Drafts list modal ── */}
-      <Modal visible={draftsOpen} animationType="slide" transparent onRequestClose={() => setDraftsOpen(false)}>
-        <Pressable style={styles.draftsOverlay} onPress={() => setDraftsOpen(false)}>
-          <Pressable style={styles.draftsSheet}>
-            <Text style={styles.draftsTitle}>Drafts</Text>
-            {draftList.length === 0 ? (
-              <Text style={styles.draftsEmpty}>No saved drafts.</Text>
-            ) : (
-              <ScrollView style={styles.draftsScroll}>
-                {draftList.map(d => (
-                  <Pressable key={d.id} style={styles.draftRow} onPress={() => resume(d)}>
-                    <Text style={styles.draftRowTitle} numberOfLines={1}>
-                      {d.title?.trim() || d.content.trim() || '(empty draft)'}
-                    </Text>
-                    <Text style={styles.draftRowMeta}>Draft · {draftLocationLabel(d.location)} · {new Date(d.savedAt).toLocaleString()}</Text>
-                    <Pressable
-                      hitSlop={8}
-                      onPress={() => {
-                        void draftStore?.delete(d.id);
-                        setDraftList(list => list.filter(x => x.id !== d.id));
-                      }}>
-                      <Text style={styles.draftDelete}>Delete</Text>
-                    </Pressable>
-                  </Pressable>
-                ))}
-              </ScrollView>
-            )}
-            <Pressable style={styles.draftsClose} onPress={() => setDraftsOpen(false)}>
-              <Text style={styles.draftsCloseText}>Close</Text>
-            </Pressable>
-          </Pressable>
-        </Pressable>
-      </Modal>
+      {/* ── Drafts screen — grouped/filtered list with rule-mirrored status chips + undo ── */}
+      <DraftsScreen
+        visible={draftsOpen}
+        drafts={draftList}
+        limits={limitsFromRules(postRules)}
+        labels={labels}
+        onClose={() => setDraftsOpen(false)}
+        onNew={() => { setDraftsOpen(false); startNewPost(); }}
+        onOpen={resume}
+        onDelete={id => {
+          void draftStore?.delete(id);
+          setDraftList(list => list.filter(x => x.id !== id));
+        }}
+        onDuplicate={copy => {
+          void draftStore?.save(copy);
+          setDraftList(list => [copy, ...list]);
+        }}
+      />
 
       {/* Full-page composer (No.1) — a slide-up editor. Its own Modal gates mounting, so it's cheap
           to keep at the root. `key` forces a clean remount when a different draft is resumed. */}

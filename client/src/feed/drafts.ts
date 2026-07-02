@@ -32,6 +32,13 @@ export interface Draft {
   savedAt: number;
   /** Where this draft belongs. Absent ⇒ feed (back-compat). */
   location?: DraftLocation;
+  /**
+   * Post-type label (NIP-32 id) chosen in the editor, if any. Articles need one to publish, so the
+   * Drafts status chip reads it to show "Add a label to publish". Absent on older drafts / notes.
+   */
+  label?: string | null;
+  /** Content-warning reason, when the author enabled CW. Absent ⇒ no content warning. */
+  contentWarning?: string;
 }
 
 /** A short, human label for a draft's location, shown in the unified drafts list. */

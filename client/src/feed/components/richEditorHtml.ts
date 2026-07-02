@@ -14,8 +14,15 @@
  *
  * Bridge protocol (window.ReactNativeWebView.postMessage(JSON.stringify(...))):
  *   → RN: {type:'ready'} | {type:'change', md} | {type:'height', px} | {type:'linkRequest'}
+ *         | {type:'clip', op:'copy'|'cut'|'paste', text?}   (copy/cut carry the plain-text selection;
+ *                                                            paste asks RN to read the OS clipboard)
  *   ← RN: {type:'setMarkdown', md} | {type:'cmd', name} | {type:'insertToken', token}
- *         | {type:'insertLink', text, url} | {type:'focus'}
+ *         | {type:'insertLink', text, url} | {type:'insertText', text} | {type:'focus'}
+ *
+ * Clipboard: the OS selection menu is suppressed (menuItems=[] native prop + -webkit-touch-callout
+ * on #ed); our bubble owns Copy/Cut/Paste. To dodge the WebView's blocked execCommand('paste') and
+ * clipboard-permission restrictions, ALL clipboard I/O is routed through RN's native clipboard: the
+ * page posts the selection for copy/cut and requests a paste, which RN fulfils via insertText.
  */
 
 export interface RichEditorTheme {
@@ -61,32 +68,47 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     display: flex; flex-direction: column; height: 100%;
     -webkit-text-size-adjust: 100%;
   }
-  /* No.7: the formatting bar is HIDDEN by default and only revealed while text is selected
-     (see selectionchange below). It's a fixed overlay pinned to the TOP edge — deliberately far
-     from the selection (which sits mid-text) so the OS's copy/paste bubble never covers it. */
+  /* The selection bubble is the ONLY formatting surface — HIDDEN by default, revealed only while
+     text is selected (see selectionchange below). It's a fixed overlay pinned to the TOP edge —
+     deliberately far from the selection (which sits mid-text) so the OS's copy/paste bubble never
+     covers it. Contents (left→right): Aa▾ block-style toggle · B I U · </> inline code · 🔗 link ·
+     and a prominent T✕ Clear (remove-formatting) pinned to the right. No PRE code block. */
   #bar {
-    display: none; flex-wrap: wrap; gap: 4px;
-    padding: 6px 8px; background: ${t.surface};
+    display: none; flex-wrap: wrap; align-items: center; gap: 4px;
+    padding: 7px 8px; background: ${t.surface};
     border-bottom: 1px solid ${t.border};
     position: fixed; top: 0; left: 0; right: 0; z-index: 5;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.35);
+    box-shadow: 0 2px 10px rgba(0,0,0,0.4);
   }
   #bar.sel { display: flex; }
   #bar button {
     min-width: 32px; height: 30px; padding: 0 8px;
-    border: 1px solid ${t.border}; border-radius: 7px;
+    border: 1px solid ${t.border}; border-radius: 8px;
     background: ${t.bg}; color: ${t.text};
     font-size: 14px; font-weight: 600; line-height: 1;
     display: inline-flex; align-items: center; justify-content: center;
     cursor: pointer; user-select: none; -webkit-user-select: none;
   }
   #bar button:active { background: ${t.surface}; border-color: ${t.accent}; }
+  /* Active inline mark / current block chip reflects the selection's state. */
+  #bar button.on { background: ${t.accent}; border-color: ${t.accent}; color: #fff; }
   #bar button.it { font-style: italic; }
   #bar button.un { text-decoration: underline; }
-  #bar .sep { width: 1px; align-self: stretch; background: ${t.border}; margin: 2px 2px; }
+  #bar .sep { width: 1px; height: 20px; background: ${t.border}; margin: 0 2px; }
+  #styleBtn { min-width: auto; padding: 0 10px; }
+  /* Clear = a labelled reset chip, muted by default, accent on press (never red — it's a reset). */
+  #clearBtn { margin-left: auto; padding: 0 10px; font-size: 12.5px; color: ${t.muted}; }
+  #clearBtn:active { color: ${t.accent}; border-color: ${t.accent}; background: ${t.bg}; }
+  /* Block-style row, revealed by Aa▾: Body · H2 · H3 · ❝ · • · 1. */
+  #blockRow { display: none; width: 100%; gap: 4px; margin-top: 5px; }
+  #bar.blocks-open #blockRow { display: flex; flex-wrap: wrap; }
   #ed {
     flex: 1 1 auto; overflow-y: auto; padding: 12px 14px;
     outline: none; -webkit-user-select: text; user-select: text;
+    /* Keep text SELECTABLE but kill the OS long-press callout (iOS) — our bubble replaces it.
+       The native selection ActionMode (Android) is suppressed natively via the WebView's empty
+       menuItems prop (see RichEditor.tsx); this handles the iOS callout + link long-press. */
+    -webkit-touch-callout: none;
     word-wrap: break-word; overflow-wrap: break-word;
   }
   #ed:empty::before {
@@ -124,21 +146,27 @@ export function richEditorHtml(theme: RichEditorTheme): string {
 </head>
 <body>
   <div id="bar">
-    <button data-cmd="h1" title="Heading 1">H1</button>
-    <button data-cmd="h2" title="Heading 2">H2</button>
-    <button data-cmd="h3" title="Heading 3">H3</button>
+    <button data-cmd="copy" title="Copy">Copy</button>
+    <button data-cmd="cut" title="Cut">Cut</button>
+    <button data-cmd="paste" title="Paste">Paste</button>
+    <button data-cmd="selectAll" title="Select all">All</button>
+    <span class="sep"></span>
+    <button id="styleBtn" data-role="style" title="Text style">Aa &#9662;</button>
     <span class="sep"></span>
     <button data-cmd="bold" title="Bold"><b>B</b></button>
     <button data-cmd="italic" class="it" title="Italic">I</button>
     <button data-cmd="underline" class="un" title="Underline">U</button>
-    <button data-cmd="code" title="Inline code">{}</button>
-    <span class="sep"></span>
-    <button data-cmd="bullet" title="Bullet list">&bull;</button>
-    <button data-cmd="number" title="Numbered list">1.</button>
-    <button data-cmd="quote" title="Quote">&#8220;</button>
-    <span class="sep"></span>
+    <button data-cmd="code" title="Inline code">&lt;/&gt;</button>
     <button data-cmd="link" title="Link">&#128279;</button>
-    <button data-cmd="divider" title="Divider">&mdash;</button>
+    <button id="clearBtn" data-cmd="clear" title="Remove formatting">T&#10005; Clear</button>
+    <div id="blockRow">
+      <button data-block="paragraph" title="Body">Body</button>
+      <button data-block="h2" title="Heading 2">H2</button>
+      <button data-block="h3" title="Heading 3">H3</button>
+      <button data-block="quote" title="Quote">&#10078;</button>
+      <button data-block="bullet" title="Bullet list">&bull;</button>
+      <button data-block="number" title="Numbered list">1.</button>
+    </div>
   </div>
   <div id="ed" contenteditable="true" data-ph=""></div>
 <script>
@@ -527,6 +555,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
       case 'italic': exec('italic'); break;
       case 'underline': exec('underline'); break;
       case 'code': toggleCode(); break;
+      case 'paragraph': exec('formatBlock', '<p>'); break;
       case 'h1': exec('formatBlock', '<h1>'); break;
       case 'h2': exec('formatBlock', '<h2>'); break;
       case 'h3': exec('formatBlock', '<h3>'); break;
@@ -534,10 +563,151 @@ export function richEditorHtml(theme: RichEditorTheme): string {
       case 'number': exec('insertOrderedList'); break;
       case 'quote': exec('formatBlock', '<blockquote>'); break;
       case 'divider': exec('insertHorizontalRule'); break;
+      case 'clear': clearFormatting(); break;
       case 'link': post({ type: 'linkRequest' }); return;
+      case 'selectAll': focusEd(); try { document.execCommand('selectAll'); } catch (e) {} refreshStates(); return;
+      case 'copy': clip('copy'); return;
+      case 'cut': clip('cut'); return;
+      case 'paste': post({ type: 'clip', op: 'paste' }); return;   // RN reads the OS clipboard → insertText
       default: return;
     }
+    refreshStates();
     scheduleChange();
+  }
+
+  // ── clipboard: route through RN's native clipboard (WebView execCommand('paste') is blocked and
+  //    navigator.clipboard is unreliable in a data: WebView). Copy/Cut SERIALIZE the selection to
+  //    markdown (via the same serializer the body uses) so inline marks AND embed/voice chip tokens
+  //    survive — chips carry their nostr:/[[voice:]] token only in a data-token attribute, so a
+  //    plain String(selection) would silently drop them (and Cut would then delete them for good).
+  //    Cut deletes the selection locally after capturing it. ──────────────────────────────────────
+  function clip(op) {
+    var sel = window.getSelection();
+    if (!sel || !sel.rangeCount || sel.isCollapsed) return;   // nothing selected → no-op
+    var r = sel.getRangeAt(0);
+    if (!ed.contains(r.commonAncestorContainer)) return;      // selection not in the editor
+    // cloneContents() + domToMarkdown captures marks, block breaks, and chip tokens losslessly.
+    var text = domToMarkdown(r.cloneContents());
+    if (!text) text = String(sel);                            // fallback for odd fragments
+    if (!text) return;
+    post({ type: 'clip', op: op, text: text });
+    if (op === 'cut') {
+      r.deleteContents();
+      sel.removeAllRanges();
+      scheduleChange();
+      reportHeight();
+    }
+  }
+  // Insert plain text at the caret (or over the selection), preserving line breaks as <br>. Text
+  // goes in via text nodes (never innerHTML), so pasted content can NEVER inject markup/script.
+  // atCaret=true (the Insert-bar Paste, which has no selection intent) collapses a lingering
+  // non-collapsed selection to its end first, so it inserts rather than overwriting it.
+  function insertText(text, atCaret) {
+    // Strip control chars (keep \\t and \\n) — a NUL would collide with the code-span placeholder
+    // sentinel used by markdownToHtml and corrupt re-parsing; other control chars are junk. Also
+    // clamp the length so a poisoned multi-megabyte OS clipboard can't freeze the JS thread.
+    var raw = String(text == null ? '' : text).replace(/[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f]/g, '');
+    if (raw.length > 100000) raw = raw.slice(0, 100000);
+    focusEd();
+    var sel = window.getSelection();
+    var range = sel && sel.rangeCount ? sel.getRangeAt(0) : null;
+    if (!range || !ed.contains(range.commonAncestorContainer)) {
+      range = document.createRange();
+      range.selectNodeContents(ed); range.collapse(false);
+    } else if (atCaret && !range.collapsed) {
+      range.collapse(false);   // don't clobber a leftover selection when pasting "at the caret"
+    }
+    range.deleteContents();
+    var frag = document.createDocumentFragment();
+    var lines = raw.replace(/\\r\\n?/g, '\\n').split('\\n');
+    var lastNode = null;
+    for (var i = 0; i < lines.length; i++) {
+      if (i > 0) { var br = document.createElement('br'); frag.appendChild(br); lastNode = br; }
+      if (lines[i] !== '') { var tn = document.createTextNode(lines[i]); frag.appendChild(tn); lastNode = tn; }
+    }
+    range.insertNode(frag);
+    if (lastNode) {
+      var after = document.createRange();
+      after.setStartAfter(lastNode); after.collapse(true);
+      sel.removeAllRanges(); sel.addRange(after);
+    }
+    scheduleChange();
+    reportHeight();
+  }
+
+  // ── the block the selection currently sits in (for the Aa label + clear) ─────
+  function currentBlock() {
+    var sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return null;
+    var node = sel.getRangeAt(0).startContainer;
+    node = node.nodeType === 1 ? node : node.parentNode;
+    while (node && node !== ed) {
+      var tag = node.tagName;
+      if (tag === 'UL' || tag === 'OL' || tag === 'BLOCKQUOTE' ||
+          tag === 'H1' || tag === 'H2' || tag === 'H3' || tag === 'P') return node;
+      node = node.parentNode;
+    }
+    return null;
+  }
+
+  // ── Clear (remove-formatting): strip the selection back to plain body text ───
+  // list → off, block → paragraph, removeFormat, unlink, and unwrap inline <code>.
+  function clearFormatting() {
+    focusEd();
+    var blk = currentBlock();
+    if (blk) {
+      if (blk.tagName === 'UL') { try { document.execCommand('insertUnorderedList'); } catch (e) {} }
+      else if (blk.tagName === 'OL') { try { document.execCommand('insertOrderedList'); } catch (e) {} }
+    }
+    try { document.execCommand('formatBlock', false, '<p>'); } catch (e) {}
+    try { document.execCommand('removeFormat'); } catch (e) {}
+    try { document.execCommand('unlink'); } catch (e) {}
+    // Unwrap any inline <code> intersecting the selection.
+    var sel = window.getSelection();
+    if (sel && sel.rangeCount) {
+      var range = sel.getRangeAt(0);
+      var codes = ed.querySelectorAll('code');
+      for (var i = 0; i < codes.length; i++) {
+        var c = codes[i];
+        if (range.intersectsNode ? range.intersectsNode(c) : true) {
+          var parent = c.parentNode;
+          while (c.firstChild) parent.insertBefore(c.firstChild, c);
+          parent.removeChild(c);
+        }
+      }
+    }
+  }
+
+  // ── reflect active inline marks + the current block onto the bubble ──────────
+  var styleBtn = null, blockRow = null;
+  function markOn(cmd, on) {
+    var b = bar.querySelector('button[data-cmd="' + cmd + '"]');
+    if (b) { if (on) b.classList.add('on'); else b.classList.remove('on'); }
+  }
+  function refreshStates() {
+    try {
+      markOn('bold', document.queryCommandState('bold'));
+      markOn('italic', document.queryCommandState('italic'));
+      markOn('underline', document.queryCommandState('underline'));
+    } catch (e) {}
+    var blk = currentBlock();
+    var tag = blk ? blk.tagName : 'P';
+    var label = 'Body';
+    if (tag === 'H2') label = 'H2';
+    else if (tag === 'H3') label = 'H3';
+    else if (tag === 'BLOCKQUOTE') label = 'Quote';
+    else if (tag === 'UL' || tag === 'OL') label = 'List';
+    if (styleBtn) styleBtn.innerHTML = label + ' \\u25BE';
+    // highlight the matching block-row button
+    if (blockRow) {
+      var want = tag === 'H2' ? 'h2' : tag === 'H3' ? 'h3' : tag === 'BLOCKQUOTE' ? 'quote'
+        : tag === 'UL' ? 'bullet' : tag === 'OL' ? 'number' : 'paragraph';
+      var bb = blockRow.querySelectorAll('button');
+      for (var i = 0; i < bb.length; i++) {
+        if (bb[i].getAttribute('data-block') === want) bb[i].classList.add('on');
+        else bb[i].classList.remove('on');
+      }
+    }
   }
 
   // Insert a chip (embed/voice token) at the caret.
@@ -614,6 +784,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
       case 'cmd': runCommand(msg.name); break;
       case 'insertToken': insertToken(msg.token || ''); break;
       case 'insertLink': insertLink(msg.text, msg.url); break;
+      case 'insertText': insertText(msg.text || '', !!msg.atCaret); break;
       case 'flush': flushNow(); break;
       case 'focus': focusEd(); break;
       default: break;
@@ -623,6 +794,8 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   document.addEventListener('message', onHostMessage);
 
   // ── local UI wiring ────────────────────────────────────────────────────────
+  styleBtn = document.getElementById('styleBtn');
+  blockRow = document.getElementById('blockRow');
   bar.addEventListener('mousedown', function (e) {
     var b = e.target && e.target.closest ? e.target.closest('button') : null;
     if (b) e.preventDefault(); // keep the editor selection while tapping the toolbar
@@ -631,6 +804,18 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     var b = e.target && e.target.closest ? e.target.closest('button') : null;
     if (!b) return;
     e.preventDefault();
+    // Three button kinds: Aa▾ toggles the block-style row; a block button applies + closes it;
+    // everything else is an inline/insert command.
+    if (b.getAttribute('data-role') === 'style') {
+      bar.classList.toggle('blocks-open');
+      return;
+    }
+    var block = b.getAttribute('data-block');
+    if (block) {
+      runCommand(block);
+      bar.classList.remove('blocks-open');
+      return;
+    }
     runCommand(b.getAttribute('data-cmd'));
   });
   ed.addEventListener('input', scheduleChange);
@@ -650,7 +835,8 @@ export function richEditorHtml(theme: RichEditorTheme): string {
         show = true;
       }
     }
-    if (show) { bar.classList.add('sel'); } else { bar.classList.remove('sel'); }
+    if (show) { bar.classList.add('sel'); refreshStates(); }
+    else { bar.classList.remove('sel'); bar.classList.remove('blocks-open'); }
   }
   // Drive visibility purely off selectionchange: collapsing the selection (tapping elsewhere in the
   // text) hides the bar. We deliberately do NOT hide on 'blur' — on touch WebViews a format-button
