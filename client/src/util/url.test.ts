@@ -1,11 +1,13 @@
 import {
   classifyUrl,
   detectHomograph,
+  getQueryParam,
   hasTrackingParams,
   isOnionHost,
   isV3OnionHost,
   prettyDomain,
   stripTrackingParams,
+  urlHost,
 } from './url';
 
 const V3 = '3uuljqeievngydytuwjxviz4wjf3pjajqpxjv722pnjtbym5jq7iayyd.onion';
@@ -117,6 +119,49 @@ describe('prettyDomain', () => {
   });
 });
 
+// The deep-link router (App.tsx handleDeepLink) routes stiq:// links by host and reads the join
+// code from `?c=`. These back that without the throwing global URL (see the Hermes block below).
+describe('urlHost', () => {
+  it('extracts the host of a custom-scheme deep link', () => {
+    expect(urlHost('stiq://join?c=ABC')).toBe('join');
+    expect(urlHost('stiq://channel/grp123#k=key')).toBe('channel');
+  });
+
+  it('extracts and lowercases the host of an http(s) URL', () => {
+    expect(urlHost('https://Example.COM/a?b=1')).toBe('example.com');
+  });
+
+  it('returns "" when there is no scheme://authority (e.g. a raw join code)', () => {
+    expect(urlHost('stiq:join:1:abc')).toBe('');
+    expect(urlHost('not a url')).toBe('');
+  });
+});
+
+describe('getQueryParam', () => {
+  it('reads a param and percent-decodes it, matching URLSearchParams.get', () => {
+    // The organizer builds the link as `stiq://join?c=` + encodeURIComponent(joinCode).
+    const code = 'stiq:join:1:eyJ2IjoxfQ';
+    expect(getQueryParam(`stiq://join?c=${encodeURIComponent(code)}`, 'c')).toBe(code);
+  });
+
+  it('returns null for an absent param and never reads the fragment', () => {
+    expect(getQueryParam('stiq://join?c=ABC', 'x')).toBeNull();
+    expect(getQueryParam('stiq://join#c=ABC', 'c')).toBeNull();
+    expect(getQueryParam('stiq://join', 'c')).toBeNull();
+  });
+
+  it('decodes + as space and takes the first occurrence', () => {
+    expect(getQueryParam('stiq://join?c=a+b', 'c')).toBe('a b');
+    expect(getQueryParam('stiq://join?c=first&c=second', 'c')).toBe('first');
+  });
+
+  it('yields "" for a valueless param and stops at the fragment', () => {
+    expect(getQueryParam('stiq://join?c', 'c')).toBe('');
+    expect(getQueryParam('stiq://join?c=&d=1', 'c')).toBe('');
+    expect(getQueryParam('stiq://join?c=code#frag', 'c')).toBe('code');
+  });
+});
+
 // On-device (Hermes) the global URL constructor is a stub that THROWS for real links, which used to
 // make classifyUrl return {kind:'invalid'} — disabling the "Open link" button — and stripTrackingParams
 // return the URL untouched (leaking share tokens). These utilities must not touch `new URL` at all.
@@ -153,5 +198,14 @@ describe('Hermes safety (no dependency on global URL)', () => {
     expect(
       stripTrackingParams('https://www.instagram.com/p/DaOy5UZzSfv/?igsh=MTI0bXZyb3c4ODdyYQ=='),
     ).toBe('https://www.instagram.com/p/DaOy5UZzSfv/');
+  });
+
+  it('urlHost/getQueryParam still route a join deep link (onboarding code prefills)', () => {
+    // This is the on-device failure the fix targets: `new URL(url).searchParams.get('c')` threw, so
+    // a scanned/tapped stiq://join link silently never prefilled the code. The string parsers don't.
+    const code = 'stiq:join:1:eyJ2IjoxfQ';
+    const link = `stiq://join?c=${encodeURIComponent(code)}`;
+    expect(urlHost(link)).toBe('join');
+    expect(getQueryParam(link, 'c')).toBe(code);
   });
 });

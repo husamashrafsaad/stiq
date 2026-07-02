@@ -12,17 +12,35 @@
 // Full WHATWG-compliant URL — the Hermes built-in URL class throws
 // "not implemented" for most property getters (protocol, pathname, search…).
 // whatwg-url is already in node_modules as a transitive dep; we replace
-// global.URL when the built-in is broken (detected by probing `.protocol`).
+// global.URL when the built-in is broken.
+//
+// The probe must exercise the GETTERS real code relies on, not just the constructor: Hermes ships a
+// URL whose constructor (and sometimes `.protocol`) succeeds while `.hostname` / `.pathname` /
+// `.search` / `.searchParams` throw "not implemented", so a constructor-only probe passes yet real
+// parsing still fails. We test each accessor and require the right value before trusting the built-in.
+// (The app's own parsers — src/util/url.ts, onboarding/join, channels/invite, App's deep-link router
+// — are string-based and never depend on this; this polyfill is defense-in-depth for library code.)
 (function () {
-  try {
-    var t = new URL('https://x.com/');
-    if (t.protocol !== 'https:') throw new Error('stub');
-  } catch (_) {
+  function urlIsUsable() {
     try {
-      var w = require('whatwg-url');
-      global.URL = w.URL;
+      var t = new URL('https://user@example.com:8443/a/b?x=1&y=2#z');
+      return (
+        t.protocol === 'https:' &&
+        t.hostname === 'example.com' &&
+        t.pathname === '/a/b' &&
+        t.search === '?x=1&y=2' &&
+        !!t.searchParams &&
+        t.searchParams.get('x') === '1'
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+  if (!urlIsUsable()) {
+    try {
+      global.URL = require('whatwg-url').URL;
     } catch (_2) {
-      // whatwg-url unavailable — classifyUrl will catch parse errors gracefully
+      // whatwg-url unavailable — the app's Hermes-safe string parsers handle URLs without it.
     }
   }
 })();

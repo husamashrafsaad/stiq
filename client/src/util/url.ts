@@ -100,6 +100,58 @@ export function classifyUrl(raw: string): UrlInfo {
   };
 }
 
+/**
+ * Host of any `scheme://host…` URL, INCLUDING custom app schemes (e.g. `stiq://join?c=…`), returned
+ * lowercased — or '' when the string has no `scheme://authority` prefix. This is the WHATWG
+ * `hostname`: for a custom-scheme deep link the authority segment is the "host" (`stiq://join` →
+ * "join"). Hermes-safe — it never touches the throwing global `URL` — so the deep-link router in
+ * App.tsx behaves identically on-device and under Jest. Distinct from `classifyUrl().host`, which is
+ * scoped to http(s) links; use this to route app deep links by their host.
+ */
+export function urlHost(raw: string): string {
+  return parseUrlParts(raw)?.host ?? '';
+}
+
+/**
+ * Decode one query token the way `URLSearchParams` does: `+`→space, then percent-decode. Falls back
+ * to the raw token on malformed percent-encoding (lenient, matching stripTrackingParams).
+ */
+function decodeQueryComponent(s: string): string {
+  try {
+    return decodeURIComponent(s.replace(/\+/g, ' '));
+  } catch {
+    return s;
+  }
+}
+
+/**
+ * First value of query parameter `name`, decoded like `URLSearchParams.get` — or null when absent.
+ * Hermes-safe replacement for `new URL(raw).searchParams.get(name)`: it slices the query out of the
+ * raw string (between the first '?' and the fragment) and scans the `&`-separated pairs, so it works
+ * for custom app schemes (`stiq://join?c=…`) and never depends on the throwing global `URL`. The
+ * organizer's join link is built with `encodeURIComponent`, so decoding here restores the raw code.
+ */
+export function getQueryParam(raw: string, name: string): string | null {
+  const qIdx = raw.indexOf('?');
+  if (qIdx === -1) {
+    return null;
+  }
+  const after = raw.slice(qIdx + 1);
+  const hIdx = after.indexOf('#');
+  const queryStr = hIdx === -1 ? after : after.slice(0, hIdx);
+  for (const pair of queryStr.split('&')) {
+    if (!pair) {
+      continue;
+    }
+    const eqIdx = pair.indexOf('=');
+    const key = decodeQueryComponent(eqIdx === -1 ? pair : pair.slice(0, eqIdx));
+    if (key === name) {
+      return decodeQueryComponent(eqIdx === -1 ? '' : pair.slice(eqIdx + 1));
+    }
+  }
+  return null;
+}
+
 export interface HomographResult {
   suspicious: boolean;
   /** Why it's flagged: a raw non-ASCII host, or an `xn--` (IDN) label. */

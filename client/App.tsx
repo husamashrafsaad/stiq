@@ -30,6 +30,7 @@ import {AppShell} from './src/app';
 import {SplashScreen} from './src/app/screens/SplashScreen';
 import {AppRuntime, type AppSnapshot} from './src/app/AppRuntime';
 import {MAX_JOIN_CODE_LEN} from './src/onboarding/join';
+import {urlHost, getQueryParam} from './src/util/url';
 import {InMemoryEventStore, PersistentEventStore} from './src/nostr/store';
 import {createEncryptedEventStore} from './src/nostr/sqliteFactory';
 import {createSecureStorage} from './src/keys';
@@ -195,13 +196,17 @@ function App(): React.JSX.Element {
       return;
     }
     try {
-      const parsed = new URL(url);
-      if (parsed.hostname === 'join') {
-        const code = parsed.searchParams.get('c');
+      // Parse with the Hermes-safe string helpers, NOT `new URL()`: on-device Hermes ships a URL
+      // whose `.hostname`/`.searchParams` getters throw "not implemented" (the whatwg-url polyfill
+      // does not reliably load), which silently dropped scanned/tapped join links — the code field
+      // never prefilled. urlHost/getQueryParam are pure string ops (see src/util/url.ts).
+      const host = urlHost(url);
+      if (host === 'join') {
+        const code = getQueryParam(url, 'c');
         if (code && code.length <= MAX_JOIN_CODE_LEN) {
           setIncomingJoinCode(code);
         }
-      } else if (parsed.hostname === 'channel') {
+      } else if (host === 'channel') {
         // A private-space invite link: stiq://channel/<id>#k=<key>&e=<epoch>. Pass the RAW url so
         // the runtime can split the fragment itself (the key never reaches a server) — it stores
         // any carried E2E key, then joins. No-op until the runtime is enrolled/ready.
