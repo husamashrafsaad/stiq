@@ -46,6 +46,15 @@ import {
 } from '../profile/displayName';
 import {GradientStore} from '../profile/gradientIdentity';
 import type {GradientSpec} from '../media/gradient';
+import {decodeGradient} from '../media/gradient';
+import {
+  buildIdentityBeacon,
+  encodeProfilePayload,
+  decodeProfilePayload,
+  hasIdentityToPublish,
+  D_IDENTITY_BEACON,
+  D_IDENTITY_PROFILE,
+} from '../profile/identityDoc';
 import {castVote, buildRetraction, buildGroupReaction, myVote as myVoteFor, reactionTarget, scoreReactions, type VoteDirection} from '../feed/voting';
 import {type EventRef} from '../feed/comments';
 import {
@@ -413,6 +422,15 @@ export class AppRuntime {
    */
   private _identityVersion = 0;
 
+  /**
+   * created_at (seconds) of the newest identity (name/gradient) WE have committed locally — either
+   * a local edit or an adopted encrypted profile from another device. Guards cross-device adoption:
+   * an incoming encrypted profile is adopted only when strictly newer, so a late/stale copy can
+   * never clobber a fresher local change. Persisted so the guard survives a restart.
+   */
+  private _myIdentityAt = 0;
+  private static readonly IDENTITY_AT_KEY = 'stiq.identity.self.at';
+
   /** Kinds that buildFeed (+ buildModeratedFeed) reads from the store. */
   private static readonly FEED_KINDS = [
     Kind.Post,       // 1  — posts + stiq-comment hybrid
@@ -521,6 +539,7 @@ export class AppRuntime {
     await this.outbox.load();
     await this.displayNames.load();
     await this.gradients.load();
+    this._myIdentityAt = await this.loadIdentityAt();
     await this.mediaSettings.load();
     await this.torSettings.load();
     await this.loadSentMessages();
@@ -1399,11 +1418,15 @@ export class AppRuntime {
     return this.displayNames.getMyName();
   }
 
-  /** Set the viewer's display name (local only — never published to the relay). */
+  /**
+   * Set the viewer's display name. Never published as plaintext kind-0 metadata; instead it is
+   * announced relay-blind via the identity beacon + encrypted-profile carriers (announceIdentity).
+   */
   async setMyDisplayName(name: string): Promise<void> {
     await this.displayNames.setMyName(name);
-    this._identityVersion++; // no store event → force the feed cache to rebuild with the new name
+    this._identityVersion++; // no feed-kind store event → force the feed cache to rebuild with the new name
     this.emit();
+    await this.announceIdentity();
   }
 
   /** Wrap outgoing authored content with the viewer's identity headers (display name + gradient). */
@@ -1447,11 +1470,106 @@ export class AppRuntime {
     return this.gradients.getMyGradient();
   }
 
-  /** Set or change the viewer's identity gradient (relay-blind; rides their next authored content). */
+  /**
+   * Set or change the viewer's identity gradient. Rides the viewer's next authored content AND is
+   * announced immediately (relay-blind) via the identity beacon + encrypted-profile (announceIdentity),
+   * so peers and the viewer's own other devices pick it up without waiting for a post.
+   */
   async setMyGradient(spec: GradientSpec): Promise<void> {
     await this.gradients.setMyGradient(spec);
-    this._identityVersion++; // no store event → force the feed cache to rebuild with the new gradient
+    this._identityVersion++; // no feed-kind store event → force the feed cache to rebuild with the new gradient
     this.emit();
+    await this.announceIdentity();
+  }
+
+  /**
+   * Publish the viewer's current identity (name + gradient) via two relay-blind carriers, so it
+   * propagates WITHOUT waiting for the viewer to author a post:
+   *   • identity beacon (kind-30078 d="identity") — SOH header the relay never interprets; peers
+   *     learn the new name/gradient off the firehose (same learn path as posts).
+   *   • encrypted profile (kind-30078 d="identity-enc") — NIP-44 self-ciphertext; the relay stores
+   *     only ciphertext and the viewer's OTHER devices decrypt + converge on it.
+   * Both are addressable (one per author, latest replaces). Best-effort: a locked key or offline
+   * relay just means publishOptimistic queues to the outbox and retries on reconnect.
+   */
+  private async announceIdentity(): Promise<void> {
+    if (!this.identity || !this.enrolled) return;
+    const name = this.displayNames.getMyName();
+    const wire = this.gradients.myWire();
+    if (!hasIdentityToPublish(name, wire)) return;
+    // Strictly-monotonic timestamp so each announce replaces the last and cross-device adoption
+    // always sees a newer created_at (guards against two edits in the same wall-clock second).
+    const at = Math.max(Math.floor(Date.now() / 1000), this._myIdentityAt + 1);
+    await this.setMyIdentityAt(at);
+    const beacon = buildIdentityBeacon(name, wire, at);
+    if (beacon) {
+      try {
+        await this.publishOptimistic(await this.identity.sign(beacon));
+      } catch {
+        // signing/publish failed (e.g. key locked) — the header still rides the next real post
+      }
+    }
+    try {
+      const profile = await this.identity.buildEncryptedProfile(encodeProfilePayload(name, wire), at);
+      await this.publishOptimistic(profile);
+    } catch {
+      // key locked / offline — the encrypted profile is best-effort; retried on the next change
+    }
+  }
+
+  /**
+   * Adopt one of OUR OWN encrypted-profile events (from another device) into local identity, but
+   * only when strictly newer than what we hold — so a stale copy can't clobber a fresher local
+   * edit. Adopts via the STORES directly (never announceIdentity), so this can't loop between
+   * devices. No-op when locked/undecryptable (retried when the event is re-ingested).
+   */
+  private async adoptEncryptedProfile(event: Event): Promise<void> {
+    if (!this.identity || event.created_at <= this._myIdentityAt) return;
+    let plaintext: string;
+    try {
+      plaintext = await this.identity.decryptSelfProfile(event.content);
+    } catch {
+      return; // locked or not decryptable — skip
+    }
+    const {n, g} = decodeProfilePayload(plaintext);
+    let changed = false;
+    if (typeof n === 'string' && n !== this.displayNames.getMyName()) {
+      await this.displayNames.setMyName(n);
+      changed = true;
+    }
+    if (typeof g === 'string') {
+      const spec = decodeGradient(g);
+      if (spec) {
+        await this.gradients.setMyGradient(spec);
+        changed = true;
+      }
+    }
+    await this.setMyIdentityAt(event.created_at);
+    if (changed) {
+      this._identityVersion++;
+      this.emit();
+    }
+  }
+
+  /** Load the persisted created_at of our newest committed identity (0 when never set/absent). */
+  private async loadIdentityAt(): Promise<number> {
+    try {
+      const raw = await this.deps.secureStorage?.getItem(AppRuntime.IDENTITY_AT_KEY);
+      const n = raw ? Number(raw) : 0;
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /** Record (in memory + persisted) the created_at of our newest committed identity. */
+  private async setMyIdentityAt(at: number): Promise<void> {
+    this._myIdentityAt = at;
+    try {
+      await this.deps.secureStorage?.setItem(AppRuntime.IDENTITY_AT_KEY, String(at));
+    } catch {
+      // best-effort — the in-memory value still guards this session
+    }
   }
 
   /** The crafted gradient known for `pubkey`, or undefined (renderer falls back to the seed). */
@@ -2664,6 +2782,26 @@ export class AppRuntime {
           if (active) void this.communities?.upsert({...active, ...patch});
         });
         this.emit();
+        return;
+      }
+    }
+
+    // Identity carriers (kind-30078, member d-tags — see profile/identityDoc). A peer's relay-blind
+    // beacon lets us learn their name/gradient without them posting; our OWN encrypted profile from
+    // another device converges our local identity across devices. Neither is a feed kind, so they
+    // never render as posts.
+    if (event.kind === Kind.AppData) {
+      const identityD = event.tags.find(t => t[0] === 'd')?.[1];
+      if (identityD === D_IDENTITY_BEACON) {
+        // Skip our own beacon: self identity renders from local storage, not the learned peer book.
+        if (event.pubkey !== this.myPubkey) {
+          this.learnNameFromContent(event.pubkey, event.content, event.created_at);
+          this.emit();
+        }
+        return;
+      }
+      if (identityD === D_IDENTITY_PROFILE) {
+        if (event.pubkey === this.myPubkey) void this.adoptEncryptedProfile(event);
         return;
       }
     }

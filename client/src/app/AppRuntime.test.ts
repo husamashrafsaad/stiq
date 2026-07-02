@@ -1,4 +1,4 @@
-import {generateSecretKey, getPublicKey} from 'nostr-tools/pure';
+import {generateSecretKey, getPublicKey, finalizeEvent} from 'nostr-tools/pure';
 import {AppRuntime} from './AppRuntime';
 import {InMemorySecureStorage} from '../keys/keystore';
 import {InMemoryEventStore} from '../nostr/store';
@@ -7,6 +7,10 @@ import {MockBlindRsa} from '../onboarding/blindrsa';
 import {sealDM} from '../dm/dm';
 import {resolveScreen} from './route';
 import type {Session} from '../onboarding/enrollment';
+import {Kind} from '../nostr/events';
+import {encodeGradient} from '../media/gradient';
+import {decodeGradientHeader} from '../profile/displayName';
+import {buildIdentityBeacon, encodeProfilePayload, D_IDENTITY_BEACON, D_IDENTITY_PROFILE} from '../profile/identityDoc';
 
 const identityHash = async (d: Uint8Array) => d;
 const community = {relayUrl: `ws://${'a'.repeat(56)}.onion`, issuerPublicKey: 'aXNz'};
@@ -82,6 +86,97 @@ describe('AppRuntime lifecycle', () => {
     expect(after.feed).not.toBe(before.feed); // cache invalidated → fresh feed reference
     const mineAfter = after.feed.items.find(i => i.content === 'my idea');
     expect(mineAfter!.authorGradient).toEqual(grad);
+    runtime.dispose();
+  });
+
+  it('announces identity via a relay-blind beacon + encrypted profile when the gradient changes', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+
+    const grad = {type: 'linear' as const, angle: 90, stops: ['#ff0000', '#00ff00']};
+    await runtime.setMyGradient(grad);
+
+    const appData = store.query({kinds: [Kind.AppData]});
+    const beacon = appData.find(e => e.tags.some(t => t[0] === 'd' && t[1] === D_IDENTITY_BEACON));
+    const profile = appData.find(e => e.tags.some(t => t[0] === 'd' && t[1] === D_IDENTITY_PROFILE));
+
+    // Beacon: relay-blind SOH header carrying the gradient (the relay never interprets it).
+    expect(beacon).toBeDefined();
+    expect(decodeGradientHeader(beacon!.content)).toBe(encodeGradient(grad));
+    // Encrypted profile: NIP-44 ciphertext — the plaintext gradient is NOT visible to the relay.
+    expect(profile).toBeDefined();
+    expect(profile!.content).not.toContain('ff0000');
+    expect(profile!.content).not.toBe(encodeProfilePayload('', encodeGradient(grad)));
+    runtime.dispose();
+  });
+
+  it('learns a peer’s name + gradient from their identity beacon (no post required)', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+
+    const peerSK = generateSecretKey();
+    const peerPub = getPublicKey(peerSK);
+    const peerGrad = {type: 'linear' as const, angle: 210, stops: ['#123456', '#abcdef']};
+    const beacon = finalizeEvent(buildIdentityBeacon('Peer', encodeGradient(peerGrad), 3000)!, peerSK);
+    store.save(beacon);
+    runtime.handleIncomingEvent(beacon);
+
+    const prof = runtime.getProfile(peerPub);
+    expect(prof.name).toBe('Peer');
+    // Compare via the wire form — that's exactly what propagates and is rendered.
+    expect(encodeGradient(prof.gradient!)).toBe(encodeGradient(peerGrad));
+    runtime.dispose();
+  });
+
+  it('adopts our own newer encrypted profile from another device, ignoring a stale one', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+
+    expect(runtime.getMyDisplayName()).toBe('');
+    expect(runtime.getMyGradient()).toBeNull();
+
+    // "Device B" (same key) publishes a newer encrypted profile; we adopt it across devices.
+    const identity = (runtime as unknown as {identity: {buildEncryptedProfile: (p: string, at: number) => Promise<import('nostr-tools/pure').Event>}}).identity;
+    const adopt = (e: import('nostr-tools/pure').Event): Promise<void> =>
+      (runtime as unknown as {adoptEncryptedProfile: (ev: import('nostr-tools/pure').Event) => Promise<void>}).adoptEncryptedProfile(e);
+
+    const grad = {type: 'linear' as const, angle: 45, stops: ['#010203', '#040506']};
+    const newer = await identity.buildEncryptedProfile(encodeProfilePayload('Roamer', encodeGradient(grad)), 5000);
+    await adopt(newer);
+    expect(runtime.getMyDisplayName()).toBe('Roamer');
+    expect(runtime.getMyGradient()).toEqual(grad);
+
+    // A stale copy (older created_at) must NOT clobber the fresher adopted identity.
+    const stale = await identity.buildEncryptedProfile(encodeProfilePayload('Old', ''), 1);
+    await adopt(stale);
+    expect(runtime.getMyDisplayName()).toBe('Roamer');
     runtime.dispose();
   });
 

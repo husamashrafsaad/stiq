@@ -5,13 +5,15 @@
  * duress/logout hook (Step 11) — it removes all three.
  */
 import {nip19} from 'nostr-tools';
-import type {Event} from 'nostr-tools/pure';
+import {getPublicKey, type Event} from 'nostr-tools/pure';
+import {v2 as nip44} from 'nostr-tools/nip44';
 import {bytesToBase64, base64ToBytes} from '../util/base64';
 import {bytesToHex} from '../util/hex';
 import {KeyStore, type SecureKeyStore, type SecureStorage, type UnsignedEvent} from './keystore';
 import {createDmSeal, mineGiftWrap, readInbox, type DirectMessage} from '../dm/dm';
 import {DM_POW_DIFFICULTY} from '../config';
 import {buildKeyDelivery, unwrapKeyFromSender} from '../channels/groupCrypto';
+import {buildEncryptedProfileEvent} from '../profile/identityDoc';
 
 const RELAY_ITEM = 'stiq.identity.relay';
 const CRED_TOKEN_ITEM = 'stiq.identity.cred.token';
@@ -120,6 +122,29 @@ export class Identity {
    */
   unwrapSpaceKey(blob: string, senderPubkey: string): Promise<Uint8Array> {
     return this.store.useSecretKey(sk => unwrapKeyFromSender(blob, sk, senderPubkey));
+  }
+
+  /**
+   * Build a SIGNED encrypted self-profile event (kind-30078, d="identity-enc"): `plaintext`
+   * NIP-44-encrypted to our OWN key so only our own devices can read it — the relay stores only
+   * ciphertext. The secret key is used transiently to derive the self conversation key (ECDH of the
+   * key with its own pubkey) and is scrubbed afterwards (mirrors sealDM / wrapSpaceKeyFor).
+   */
+  async buildEncryptedProfile(plaintext: string, createdAt: number): Promise<Event> {
+    const ciphertext = await this.store.useSecretKey(sk =>
+      nip44.encrypt(plaintext, nip44.utils.getConversationKey(sk, getPublicKey(sk))),
+    );
+    return this.store.sign(buildEncryptedProfileEvent(ciphertext, createdAt));
+  }
+
+  /**
+   * Decrypt one of OUR OWN encrypted self-profile events (content = NIP-44 self-ciphertext). Throws
+   * on a wrong key / tampered ciphertext — callers try/catch and skip. Transient key, scrubbed.
+   */
+  decryptSelfProfile(ciphertext: string): Promise<string> {
+    return this.store.useSecretKey(sk =>
+      nip44.decrypt(ciphertext, nip44.utils.getConversationKey(sk, getPublicKey(sk))),
+    );
   }
 
   async reset(): Promise<void> {
