@@ -1,7 +1,10 @@
 /**
  * URL safety utilities for opening links and referencing media (PLAN.md §3.2).
  *
- * Pure and dependency-free. Used by the link-opening UI and the Tor fetch layer to:
+ * Pure and dependency-free — in particular it NEVER calls the global `URL` constructor, which is a
+ * throwing stub on React Native's Hermes (the `whatwg-url` polyfill does not reliably load on
+ * device). All parsing is done with string ops so it behaves identically under Node and Hermes.
+ * Used by the link-opening UI and the Tor fetch layer to:
  *   - classify a destination as a Tor `.onion` (stays inside Tor) vs clearnet (egresses via
  *     an exit node), so the UI can warn appropriately;
  *   - flag IDN/punycode homograph domains that could spoof a trusted site;
@@ -36,25 +39,117 @@ export function isV3OnionHost(host: string): boolean {
   return ONION_V3_RE.test(host);
 }
 
+/**
+ * Parsed pieces of a `scheme://authority/path…` URL, extracted WITHOUT the global `URL`
+ * constructor. React Native's Hermes ships a `URL` stub whose getters throw "not implemented",
+ * and the `whatwg-url` polyfill does not reliably take effect on-device — so `new URL()` cannot be
+ * trusted here (it threw for real links, which silently disabled "Open link" and skipped tracking
+ * stripping). This is pure string parsing, so it behaves identically under Node (tests) and Hermes.
+ */
+interface UrlParts {
+  /** Lowercased scheme without the trailing ':' (e.g. "https"). */
+  scheme: string;
+  /** Lowercased hostname — no userinfo, no port. */
+  host: string;
+  /** Authority as written minus userinfo (host[:port]) — used to rebuild a URL. */
+  authority: string;
+  /** Path beginning with '/', or '' when absent. */
+  path: string;
+}
+
+/** Split an http(s)-style URL into pieces. Returns null unless it has a `scheme://` prefix. */
+function parseUrlParts(raw: string): UrlParts | null {
+  const m = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]*)([^?#]*)/.exec(raw.trim());
+  if (!m) {
+    return null;
+  }
+  const scheme = (m[1] ?? '').toLowerCase();
+  let authority = m[2] ?? '';
+  const path = m[3] ?? '';
+  const at = authority.lastIndexOf('@'); // strip userinfo (user:pass@)
+  if (at !== -1) {
+    authority = authority.slice(at + 1);
+  }
+  // Hostname without port. Bracketed IPv6 literals keep their brackets and carry no port.
+  let host: string;
+  if (authority.startsWith('[')) {
+    const end = authority.indexOf(']');
+    host = end === -1 ? authority : authority.slice(0, end + 1);
+  } else {
+    host = authority.replace(/:\d+$/, '');
+  }
+  return {scheme, host: host.toLowerCase(), authority, path};
+}
+
 /** Classify an http(s) URL. Non-http(s) schemes (javascript:, data:, app links) are invalid. */
 export function classifyUrl(raw: string): UrlInfo {
-  let u: URL;
-  try {
-    u = new URL(raw.trim());
-  } catch {
+  const parts = parseUrlParts(raw);
+  if (!parts) {
     return {kind: 'invalid', host: '', secure: false, href: raw};
   }
-  const proto = u.protocol.toLowerCase();
-  const host = u.hostname.toLowerCase();
-  if (proto !== 'http:' && proto !== 'https:') {
-    return {kind: 'invalid', host, secure: false, href: u.href};
+  const {scheme, host} = parts;
+  const href = raw.trim();
+  if ((scheme !== 'http' && scheme !== 'https') || !host) {
+    return {kind: 'invalid', host, secure: false, href};
   }
   return {
     kind: isOnionHost(host) ? 'onion' : 'clearnet',
     host,
-    secure: proto === 'https:',
-    href: u.href,
+    secure: scheme === 'https',
+    href,
   };
+}
+
+/**
+ * Host of any `scheme://host…` URL, INCLUDING custom app schemes (e.g. `stiq://join?c=…`), returned
+ * lowercased — or '' when the string has no `scheme://authority` prefix. This is the WHATWG
+ * `hostname`: for a custom-scheme deep link the authority segment is the "host" (`stiq://join` →
+ * "join"). Hermes-safe — it never touches the throwing global `URL` — so the deep-link router in
+ * App.tsx behaves identically on-device and under Jest. Distinct from `classifyUrl().host`, which is
+ * scoped to http(s) links; use this to route app deep links by their host.
+ */
+export function urlHost(raw: string): string {
+  return parseUrlParts(raw)?.host ?? '';
+}
+
+/**
+ * Decode one query token the way `URLSearchParams` does: `+`→space, then percent-decode. Falls back
+ * to the raw token on malformed percent-encoding (lenient, matching stripTrackingParams).
+ */
+function decodeQueryComponent(s: string): string {
+  try {
+    return decodeURIComponent(s.replace(/\+/g, ' '));
+  } catch {
+    return s;
+  }
+}
+
+/**
+ * First value of query parameter `name`, decoded like `URLSearchParams.get` — or null when absent.
+ * Hermes-safe replacement for `new URL(raw).searchParams.get(name)`: it slices the query out of the
+ * raw string (between the first '?' and the fragment) and scans the `&`-separated pairs, so it works
+ * for custom app schemes (`stiq://join?c=…`) and never depends on the throwing global `URL`. The
+ * organizer's join link is built with `encodeURIComponent`, so decoding here restores the raw code.
+ */
+export function getQueryParam(raw: string, name: string): string | null {
+  const qIdx = raw.indexOf('?');
+  if (qIdx === -1) {
+    return null;
+  }
+  const after = raw.slice(qIdx + 1);
+  const hIdx = after.indexOf('#');
+  const queryStr = hIdx === -1 ? after : after.slice(0, hIdx);
+  for (const pair of queryStr.split('&')) {
+    if (!pair) {
+      continue;
+    }
+    const eqIdx = pair.indexOf('=');
+    const key = decodeQueryComponent(eqIdx === -1 ? pair : pair.slice(0, eqIdx));
+    if (key === name) {
+      return decodeQueryComponent(eqIdx === -1 ? '' : pair.slice(eqIdx + 1));
+    }
+  }
+  return null;
 }
 
 export interface HomographResult {
@@ -122,18 +217,14 @@ function isTrackingKey(key: string, hostKeys: Set<string>): boolean {
  * stripped (so the result is byte-identical and `hasTrackingParams` is exact); returns a
  * normalized URL when at least one param was removed.
  *
- * Parses the query string from the raw string directly. Hermes does not implement
- * URL.search, URL.searchParams, URL.origin, or URL.pathname — only the constructor
- * (for validation) and URL.href/hostname/protocol are safe to call.
+ * Parses the query string (and the host, for host-specific keys) from the raw string directly via
+ * parseUrlParts — no `new URL()`, which throws on-device (Hermes) and previously made this return
+ * the raw string unchanged, leaking `?igsh=`/`?si=` share tokens.
  */
 export function stripTrackingParams(raw: string): string {
-  let hostKeys: Set<string>;
-  try {
-    // Validate, and read the host (Hermes-safe) to pick up host-specific share params.
-    hostKeys = hostTrackingKeys(new URL(raw).hostname);
-  } catch {
-    return raw;
-  }
+  // Host drives host-specific share params; a URL with no parseable host still gets global trackers
+  // (utm_*, igsh, fbclid…) stripped — better than returning it untouched.
+  const hostKeys = hostTrackingKeys(parseUrlParts(raw)?.host ?? '');
   const qIdx = raw.indexOf('?');
   if (qIdx === -1) {
     return raw;
@@ -178,8 +269,8 @@ export function hasTrackingParams(raw: string): boolean {
 
 /**
  * Resolve a redirect `Location` (which may be absolute, protocol-relative, root-relative, or
- * path-relative) against the request URL. Hand-rolled because React Native's `URL` polyfill
- * does not reliably support the two-argument `new URL(ref, base)` form.
+ * path-relative) against the request URL. Hand-rolled (no `new URL()`) because Hermes's URL does
+ * not reliably support the two-argument `new URL(ref, base)` form — and throws even for one-arg.
  */
 export function resolveRelativeUrl(base: string, ref: string): string {
   const r = ref.trim();
@@ -188,20 +279,19 @@ export function resolveRelativeUrl(base: string, ref: string): string {
   if (/^[a-z][a-z0-9+.-]*:/i.test(r)) {
     return r;
   }
-  let b: URL;
-  try {
-    b = new URL(base);
-  } catch {
+  const b = parseUrlParts(base);
+  if (!b) {
     return r;
   }
+  const root = `${b.scheme}://${b.authority}`;
   if (r.startsWith('//')) {
-    return `${b.protocol}${r}`;
+    return `${b.scheme}:${r}`;
   }
   if (r.startsWith('/')) {
-    return `${b.protocol}//${b.host}${r}`;
+    return `${root}${r}`;
   }
-  const dir = b.pathname.replace(/[^/]*$/, '');
-  return `${b.protocol}//${b.host}${dir}${r}`;
+  const dir = (b.path || '/').replace(/[^/]*$/, '');
+  return `${root}${dir}${r}`;
 }
 
 /** Display host without a leading `www.`; falls back to a trimmed raw string. */

@@ -9,7 +9,7 @@
  * membership model. This is the "+/- the feature differences" the two share.
  */
 import React, {useState} from 'react';
-import {Modal, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
+import {Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {GradientMaker} from '../../ui/GradientMaker';
 import {ReactionPicker} from './ReactionPicker';
@@ -29,8 +29,13 @@ export interface EditChannelValues {
 
 export interface EditChannelModalProps {
   visible: boolean;
-  /** 'group' adds the closed/private membership toggles; 'channel' is name/about/gradient only. */
+  /** Retained for labelling; type/privacy is immutable so no membership toggles are shown. */
   variant: 'group' | 'channel';
+  /** Space noun used in labels ("Edit {noun}", "Delete {noun}"). Defaults to 'channel'. */
+  noun?: string;
+  /** Show the reaction text field. CHANNELS only (public + private channel); groups/DMs react via
+   * the ⋯ any-emoji menu, so they hide it. Defaults to the channel variant. */
+  showReactions?: boolean;
   initial: {
     name: string;
     about?: string;
@@ -53,6 +58,8 @@ export interface EditChannelModalProps {
 export function EditChannelModal({
   visible,
   variant,
+  noun = 'channel',
+  showReactions = variant === 'channel',
   initial,
   isOwner,
   onClose,
@@ -61,16 +68,23 @@ export function EditChannelModal({
 }: EditChannelModalProps): React.JSX.Element {
   const [name, setName] = useState(initial.name);
   const [about, setAbout] = useState(initial.about ?? '');
-  const [closed, setClosed] = useState(initial.closed ?? false);
-  const [isPrivate, setIsPrivate] = useState(initial.isPrivate ?? false);
   const [grad, setGrad] = useState<GradientSpec>(initial.gradient ?? gradientFromSeed(initial.seed));
   const [reactions, setReactions] = useState<string[]>(initial.reactions ?? []);
   const [gradOpen, setGradOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
+  const Noun = noun.charAt(0).toUpperCase() + noun.slice(1);
   const save = (): void => {
     if (!name.trim()) return;
-    onSave({name: name.trim(), about: about.trim() || undefined, closed, private: isPrivate, gradient: grad, reactions});
+    // Type/privacy are immutable after creation — pass initial closed/private straight through.
+    onSave({
+      name: name.trim(),
+      about: about.trim() || undefined,
+      closed: initial.closed ?? false,
+      private: initial.isPrivate ?? false,
+      gradient: grad,
+      reactions,
+    });
     onClose();
   };
 
@@ -78,12 +92,12 @@ export function EditChannelModal({
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <Pressable style={s.overlay} onPress={onClose}>
         <Pressable style={s.sheet} onPress={e => e.stopPropagation()}>
-          <Text style={s.sheetTitle}>Edit channel</Text>
+          <Text style={s.sheetTitle}>Edit {noun}</Text>
           <TextInput
             style={s.sheetInput}
             value={name}
             onChangeText={setName}
-            placeholder="Channel name"
+            placeholder={`${Noun} name`}
             placeholderTextColor={colors.textMuted}
             accessibilityLabel="edit-channel-name"
           />
@@ -96,24 +110,7 @@ export function EditChannelModal({
             multiline
           />
 
-          {variant === 'group' && (
-            <>
-              <View style={s.switchRow}>
-                <View style={{flex: 1}}>
-                  <Text style={s.switchLabel}>Closed channel</Text>
-                  <Text style={s.switchHint}>{closed ? 'Joins need admin approval' : 'Anyone can join'}</Text>
-                </View>
-                <Switch value={closed} onValueChange={setClosed} accessibilityLabel="edit-closed-toggle" />
-              </View>
-              <View style={s.switchRow}>
-                <View style={{flex: 1}}>
-                  <Text style={s.switchLabel}>Private channel</Text>
-                  <Text style={s.switchHint}>{isPrivate ? 'Only members can read' : 'Anyone can read'}</Text>
-                </View>
-                <Switch value={isPrivate} onValueChange={setIsPrivate} accessibilityLabel="edit-private-toggle" />
-              </View>
-            </>
-          )}
+          {/* Type & privacy are fixed at creation and cannot be changed — no membership toggles here. */}
 
           {/* Identity gradient editor (mirrors ProfileScreen). */}
           {gradOpen ? (
@@ -133,22 +130,23 @@ export function EditChannelModal({
               <GradientAvatar gradient={grad} size={36} radius={radius.md} />
               <View style={{flex: 1}}>
                 <Text style={s.switchLabel}>Identity gradient</Text>
-                <Text style={s.switchHint}>Tap to edit how the community recognizes this channel</Text>
+                <Text style={s.switchHint}>Tap to edit how the community recognizes this {noun}</Text>
               </View>
               <Text style={s.gradChevron}>›</Text>
             </Pressable>
           )}
 
-          {/* Reactions — the one-tap emoji set on every post (all channel kinds). */}
+          {/* Reactions — CHANNELS only: the admin types the emoji set. Groups/DMs react via the ⋯
+              any-emoji menu, so the field is hidden for them. */}
+          {showReactions && (
           <View style={s.reactionBlock}>
             <Text style={s.switchLabel}>Reactions</Text>
-            <Text style={s.switchHint}>
-              {reactions.length > 0 ? 'One-tap emoji shown on every post' : 'Reactions are off'}
-            </Text>
+            <Text style={s.switchHint}>Tap the emoji you want as one-tap reactions on every post.</Text>
             <View style={s.reactionPicker}>
               <ReactionPicker value={reactions} onChange={setReactions} />
             </View>
           </View>
+          )}
 
           <View style={s.sheetBtns}>
             <Pressable style={s.sheetCancel} onPress={onClose}>
@@ -164,11 +162,11 @@ export function EditChannelModal({
                 style={s.deleteConfirm}
                 onPress={() => { onDelete(); onClose(); }}
                 accessibilityLabel="confirm-delete-channel">
-                <Text style={s.deleteConfirmText}>Tap again to permanently delete this channel</Text>
+                <Text style={s.deleteConfirmText}>Tap again to permanently delete this {noun}</Text>
               </Pressable>
             ) : (
               <Pressable style={s.deleteBtn} onPress={() => setConfirmDelete(true)} accessibilityLabel="delete-channel">
-                <Text style={s.deleteText}>Delete channel</Text>
+                <Text style={s.deleteText}>Delete {noun}</Text>
               </Pressable>
             )
           )}

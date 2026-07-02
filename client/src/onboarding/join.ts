@@ -123,6 +123,9 @@ export function encodeJoinCode(j: JoinCode): string {
   if (j.community.tagPolicy) {
     json.tp = encodeTagPolicy(j.community.tagPolicy);
   }
+  if (j.community.communityKey) {
+    json.ck = j.community.communityKey;
+  }
   const b64 = bytesToBase64(utf8Encode(JSON.stringify(json)));
   return `${JOIN_PREFIX}${JOIN_VERSION}:${toBase64Url(b64)}`;
 }

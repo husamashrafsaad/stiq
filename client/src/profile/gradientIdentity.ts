@@ -15,9 +15,13 @@
  */
 import type {SecureStorage} from '../keys/keystore';
 import {decodeGradient, encodeGradient, isValidGradient, type GradientSpec} from '../media/gradient';
+import {
+  LEGACY_GRADIENT_SELF,
+  LEGACY_GRADIENT_BOOK,
+  gradientSelfKey,
+  gradientBookKey,
+} from '../app/workspaceKeys';
 
-const MY_GRAD_KEY = 'stiq.gradient.self.v1';
-const BOOK_KEY = 'stiq.gradient.book.v1';
 const PERSIST_DEBOUNCE_MS = 1500;
 
 /** One pubkey's gradient claim: the compact wire form + the time it was authored. */
@@ -31,18 +35,38 @@ export class GradientStore {
   private byPubkey = new Map<string, GradClaim>();
   private myGradient: GradientSpec | null = null;
   private persistTimer?: ReturnType<typeof setTimeout>;
+  /** Storage key for MY gradient (per identity slot) and the learned phonebook (per community). */
+  private myGradKey: string;
+  private bookKey: string;
 
-  constructor(private readonly storage: SecureStorage | null) {}
+  constructor(private readonly storage: SecureStorage | null, slotId?: string, cid?: string) {
+    this.myGradKey = slotId ? gradientSelfKey(slotId) : LEGACY_GRADIENT_SELF;
+    this.bookKey = cid ? gradientBookKey(cid) : LEGACY_GRADIENT_BOOK;
+  }
+
+  /**
+   * Re-point at a different identity slot + community and reload (community switch). MY gradient is
+   * per-slot, the learned gradient phonebook is per-community; both swap together. Pending persist
+   * for the outgoing community is flushed first, then in-memory state is cleared.
+   */
+  async reload(slotId?: string, cid?: string): Promise<void> {
+    await this.flush();
+    this.byPubkey.clear();
+    this.myGradient = null;
+    this.myGradKey = slotId ? gradientSelfKey(slotId) : LEGACY_GRADIENT_SELF;
+    this.bookKey = cid ? gradientBookKey(cid) : LEGACY_GRADIENT_BOOK;
+    await this.load();
+  }
 
   async load(): Promise<void> {
     if (!this.storage) return;
     try {
-      const rawSelf = await this.storage.getItem(MY_GRAD_KEY);
+      const rawSelf = await this.storage.getItem(this.myGradKey);
       if (rawSelf) {
         const parsed = JSON.parse(rawSelf) as unknown;
         if (isValidGradient(parsed)) this.myGradient = parsed;
       }
-      const rawBook = await this.storage.getItem(BOOK_KEY);
+      const rawBook = await this.storage.getItem(this.bookKey);
       if (rawBook) {
         const obj = JSON.parse(rawBook) as Record<string, GradClaim>;
         for (const [pubkey, claim] of Object.entries(obj)) {
@@ -65,7 +89,7 @@ export class GradientStore {
   async setMyGradient(spec: GradientSpec): Promise<boolean> {
     if (!isValidGradient(spec)) return false;
     this.myGradient = spec;
-    await this.storage?.setItem(MY_GRAD_KEY, JSON.stringify(spec));
+    await this.storage?.setItem(this.myGradKey, JSON.stringify(spec));
     return true;
   }
 
@@ -122,7 +146,7 @@ export class GradientStore {
   private async persist(): Promise<void> {
     const obj: Record<string, GradClaim> = {};
     for (const [pubkey, claim] of this.byPubkey) obj[pubkey] = claim;
-    await this.storage?.setItem(BOOK_KEY, JSON.stringify(obj));
+    await this.storage?.setItem(this.bookKey, JSON.stringify(obj));
   }
 
   /** Ensure any pending persist is flushed immediately (e.g. on shutdown). */

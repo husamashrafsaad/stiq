@@ -18,7 +18,8 @@ import (
 //   list), 10003 (NIP-51 bookmark list / saved posts), 10009 (NIP-51 channel subscriptions),
 //   30023 (NIP-23 long-form),
 //   30023 (NIP-23 long-form), 30078 (NIP-78 organizer moderation config + tag policy), 30311
-//   (NIP-53 live activity / channel).
+//   (NIP-53 live activity / channel), 30079 (private-space E2E key delivery, PLAN.md §8 — an
+//   addressable, member-published NIP-44-wrapped key handoff; the relay only ever sees ciphertext).
 // NIP-29 relay-managed groups: 9/11/12 (group chat/threads), 9000-9007 + 9021/9022 (group
 //   management), 39000-39003 (relay-generated group state). Membership/role enforcement is
 //   applied by policy.GroupGuard; the 39000-39003 state is written only by the relay itself
@@ -35,7 +36,7 @@ const (
 )
 
 var DefaultAllowedKinds = []int{
-	0, 1, 7, 40, 41, 42, 1018, 1068, 1111, 1222, 1244, 1311, 1984, 10000, 10003, 10009, 30023, 30078, 30311,
+	0, 1, 7, 40, 41, 42, 1018, 1068, 1111, 1222, 1244, 1311, 1984, 10000, 10003, 10009, 30023, 30078, 30079, 30311,
 	9, 11, 12,
 	9000, 9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9009, 9021, 9022,
 	39000, 39001, 39002, 39003, 39004, 39005,

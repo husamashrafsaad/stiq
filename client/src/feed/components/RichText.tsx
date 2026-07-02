@@ -7,7 +7,7 @@
  * images render as blocks beneath the text.
  */
 import React, {useState} from 'react';
-import {Modal, Platform, Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
+import {Modal, Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
 import {nip19} from 'nostr-tools';
 import {colors, type as typeScale} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
@@ -257,18 +257,13 @@ export function RichText({
   const [dlg, setDlg] = useState<{url: string; title: string} | null>(null);
   const onLinkPress = (url: string, title: string): void => setDlg({url, title});
 
-  // Open a vetted link. Close the dialog, then hand the URL to the app-root private browser
-  // (openSafeLink → <SafeLinkHost/>). The browser renders at the app root, never nested inside this
-  // screen's Modal — channels/sheets are Modals, and a Modal nested in a Modal silently fails to
-  // present on Android, which is why "Open link" did nothing there. The short Android defer lets
-  // this dialog's window begin dismissing first so the two windows don't churn focus in one frame.
+  // Open a vetted link: close this dialog and hand the URL to the app-root private browser via
+  // openSafeLink() → <SafeLinkHost/>. The host keeps ONE always-mounted <Modal> and just toggles its
+  // visibility, so no timer/defer is needed — this dialog (visible→false) and the browser Modal
+  // (visible→true) are independent toggles on already-attached windows, not a create-mid-dismiss.
   const openExternal = (target: string): void => {
     setDlg(null);
-    if (Platform.OS === 'android') {
-      setTimeout(() => openSafeLink(target), 120);
-    } else {
-      openSafeLink(target);
-    }
+    openSafeLink(target);
   };
 
   const rawBody = decodeNameHeader(content).text;
@@ -376,7 +371,7 @@ export function RichText({
                 style={s.dlgBtn}
                 disabled={info?.kind === 'invalid'}
                 onPress={() => openExternal(cleaned)}>
-                <Text style={s.dlgOpenText}>Open link ↗</Text>
+                <Text style={s.dlgOpenText}>Open link</Text>
               </Pressable>
             </View>
           </Pressable>

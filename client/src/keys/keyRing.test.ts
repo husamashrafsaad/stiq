@@ -2,6 +2,7 @@ import {generateSecretKey, getPublicKey} from 'nostr-tools/pure';
 import {nip19} from 'nostr-tools';
 import {KeyStore, InMemorySecureStorage, namespacedSkItem} from './keystore';
 import {KeyRing, newSlotId, type KeySlot} from './keyRing';
+import {credTokenKey, credSigKey, identityRelayKey} from '../app/workspaceKeys';
 
 function makeSlot(over: Partial<KeySlot> = {}): KeySlot {
   const pubkey = getPublicKey(generateSecretKey());
@@ -114,5 +115,24 @@ describe('KeyRing', () => {
     await ring.clear();
     expect(await ring.listSlots()).toEqual([]);
     expect(await ring.getActiveSlotId()).toBeNull();
+  });
+
+  it('removeSlot wipes the slot secret key AND its credential + relay', async () => {
+    const storage = new InMemorySecureStorage();
+    const ring = new KeyRing(storage);
+    const slot = makeSlot();
+    // Seed the slot's namespaced secrets, as enrollment would.
+    await new KeyStore(storage, slot.id).enroll(generateSecretKey());
+    await storage.setItem(credTokenKey(slot.id), 'dG9rZW4=');
+    await storage.setItem(credSigKey(slot.id), 'c2ln');
+    await storage.setItem(identityRelayKey(slot.id), 'wss://relay.example.onion');
+    await ring.addSlot(slot);
+
+    await ring.removeSlot(slot.id);
+
+    expect(await storage.getItem(namespacedSkItem(slot.id))).toBeNull();
+    expect(await storage.getItem(credTokenKey(slot.id))).toBeNull();
+    expect(await storage.getItem(credSigKey(slot.id))).toBeNull();
+    expect(await storage.getItem(identityRelayKey(slot.id))).toBeNull();
   });
 });

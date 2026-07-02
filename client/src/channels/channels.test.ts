@@ -94,6 +94,20 @@ describe('buildChannelCreate', () => {
     const parsed = parseChannel({...ev, id: 'x', pubkey: 'abc', sig: '', created_at: 1} as never);
     expect(parsed?.pinnedMessageId).toBe('msg-abc');
   });
+
+  it('round-trips the open-community mode flag through build → parse', () => {
+    const ev = buildChannelCreate({name: 'Commons', openCommunity: true});
+    expect(ev.tags).toContainEqual(['mode', 'open']);
+    const parsed = parseChannel({...ev, id: 'x', pubkey: 'abc', sig: '', created_at: 1} as never);
+    expect(parsed?.openCommunity).toBe(true);
+  });
+
+  it('omits the mode tag for a plain public channel, parsing back as undefined', () => {
+    const ev = buildChannelCreate({name: 'Plain'});
+    expect(ev.tags.find(t => t[0] === 'mode')).toBeUndefined();
+    const parsed = parseChannel({...ev, id: 'x', pubkey: 'abc', sig: '', created_at: 1} as never);
+    expect(parsed?.openCommunity).toBeUndefined();
+  });
 });
 
 // ── buildChannelEdit ──────────────────────────────────────────────────────────

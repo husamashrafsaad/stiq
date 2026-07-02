@@ -15,9 +15,13 @@
  * Your OWN name always renders for yourself (getMyName), regardless of clashes.
  */
 import type {SecureStorage} from '../keys/keystore';
+import {
+  LEGACY_DISPLAYNAME_SELF,
+  LEGACY_DISPLAYNAME_BOOK,
+  displayNameSelfKey,
+  displayNameBookKey,
+} from '../app/workspaceKeys';
 
-const MY_NAME_KEY = 'stiq.displayName.self';
-const BOOK_KEY = 'stiq.displayName.book.v2';
 const PERSIST_DEBOUNCE_MS = 1500;
 
 /** Max name length, to keep the header small and avoid abuse. */
@@ -125,14 +129,36 @@ export class DisplayNameStore {
   private claimants = new Map<string, Map<string, number>>();
   private myName = '';
   private persistTimer?: ReturnType<typeof setTimeout>;
+  /** Storage key for MY name (per identity slot) and the learned phonebook (per community). */
+  private myNameKey: string;
+  private bookKey: string;
 
-  constructor(private readonly storage: SecureStorage | null) {}
+  constructor(private readonly storage: SecureStorage | null, slotId?: string, cid?: string) {
+    this.myNameKey = slotId ? displayNameSelfKey(slotId) : LEGACY_DISPLAYNAME_SELF;
+    this.bookKey = cid ? displayNameBookKey(cid) : LEGACY_DISPLAYNAME_BOOK;
+  }
+
+  /**
+   * Re-point this store at a different identity slot + community and reload from storage. Used by
+   * the community switch: MY name is per-slot, the learned name phonebook is per-community, so both
+   * must swap together. Any pending debounced persist for the OUTGOING community is flushed first so
+   * its last edit isn't lost, then the in-memory state is cleared before the new namespace loads.
+   */
+  async reload(slotId?: string, cid?: string): Promise<void> {
+    await this.flush();
+    this.byPubkey.clear();
+    this.claimants.clear();
+    this.myName = '';
+    this.myNameKey = slotId ? displayNameSelfKey(slotId) : LEGACY_DISPLAYNAME_SELF;
+    this.bookKey = cid ? displayNameBookKey(cid) : LEGACY_DISPLAYNAME_BOOK;
+    await this.load();
+  }
 
   async load(): Promise<void> {
     if (!this.storage) return;
     try {
-      this.myName = (await this.storage.getItem(MY_NAME_KEY)) ?? '';
-      const raw = await this.storage.getItem(BOOK_KEY);
+      this.myName = (await this.storage.getItem(this.myNameKey)) ?? '';
+      const raw = await this.storage.getItem(this.bookKey);
       if (raw) {
         const obj = JSON.parse(raw) as Record<string, Claim>;
         for (const [pubkey, claim] of Object.entries(obj)) {
@@ -140,7 +166,10 @@ export class DisplayNameStore {
             this.record(pubkey, claim.name, typeof claim.at === 'number' ? claim.at : 0);
           }
         }
-      } else {
+      } else if (this.bookKey === LEGACY_DISPLAYNAME_BOOK) {
+        // The v1→v2 migration only applies to the legacy global book. A per-community book that is
+        // simply empty must NOT pull in the old global names (that would leak names across
+        // communities); the global→per-community move is handled once by app/migration.ts.
         await this.migrateLegacy();
       }
     } catch {
@@ -169,7 +198,7 @@ export class DisplayNameStore {
 
   async setMyName(name: string): Promise<void> {
     this.myName = sanitizeName(name);
-    await this.storage?.setItem(MY_NAME_KEY, this.myName);
+    await this.storage?.setItem(this.myNameKey, this.myName);
   }
 
   /**
@@ -254,7 +283,7 @@ export class DisplayNameStore {
   private async persist(): Promise<void> {
     const obj: Record<string, Claim> = {};
     for (const [pubkey, claim] of this.byPubkey) obj[pubkey] = claim;
-    await this.storage?.setItem(BOOK_KEY, JSON.stringify(obj));
+    await this.storage?.setItem(this.bookKey, JSON.stringify(obj));
   }
 
   /** Ensure any pending persist is flushed immediately (e.g. on shutdown). */

@@ -6,7 +6,7 @@
  * Rendered as its own element (not inline text) so it reads as a clear, tappable object.
  */
 import React, {useState} from 'react';
-import {Modal, Platform, Pressable, StyleSheet, Text, View} from 'react-native';
+import {Modal, Pressable, StyleSheet, Text, View} from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {colors, radius, space, type as typeScale} from './theme';
 import {fonts} from './typography';
@@ -39,16 +39,11 @@ export function LinkChip({url, label}: LinkChipProps): React.JSX.Element {
         : {icon: '⚠', text: 'Unsupported link', style: s.badgeWarn};
 
   // Close the dialog, then hand the URL to the app-root private browser (openSafeLink →
-  // <SafeLinkHost/>), which renders SafeWebView at the app root, never nested inside this screen's
-  // Modal — a Modal nested in a Modal silently fails to present on Android. The short Android defer
-  // lets this dialog's window begin dismissing first so the two windows don't churn focus in one frame.
+  // <SafeLinkHost/>). The host keeps ONE always-mounted <Modal> and just toggles its visibility, so
+  // no timer/defer is needed to present it reliably on Android.
   const openWeb = (): void => {
     setDialog(false);
-    if (Platform.OS === 'android') {
-      setTimeout(() => openSafeLink(cleaned), 120);
-    } else {
-      openSafeLink(cleaned);
-    }
+    openSafeLink(cleaned);
   };
 
   return (
@@ -96,7 +91,7 @@ export function LinkChip({url, label}: LinkChipProps): React.JSX.Element {
                 style={[s.actionBtn, s.actionPrimary, info.kind === 'invalid' && s.actionDisabled]}
                 disabled={info.kind === 'invalid'}
                 onPress={openWeb}>
-                <Text style={s.actionPrimaryText}>Open ↗</Text>
+                <Text style={s.actionPrimaryText}>Open</Text>
               </Pressable>
             </View>
           </Pressable>

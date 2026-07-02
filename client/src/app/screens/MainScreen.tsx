@@ -38,6 +38,7 @@ import type {Feed, FeedItem} from '../../feed/feed';
 import {arrangeFeed, feedTags, DEFAULT_RANKING, type SortMode, type RankingConfig} from '../../feed/sort';
 import {FeedList} from '../../feed/components/FeedList';
 import {RichText} from '../../feed/components/RichText';
+import {DEFAULT_SPACE_RULE_SET} from '../../channels/spaceRules';
 import {ComposerScreen} from '../../feed/components/ComposerScreen';
 import {VoiceComposer} from '../../feed/components/VoiceComposer';
 import {searchFeed} from '../../feed/search';
@@ -124,8 +125,11 @@ export interface MainScreenProps {
   /** No.5: promote a channel post into a feed thread (publishes a feed post + marks the channel message). */
   onPromoteChannelPost?: (message: Event, content: string, tags: string[], title?: string, label?: PostLabel, contentWarning?: string) => void;
   onSendDm: (peer: string, text: string, replyTo?: string) => void;
+  /** React to a DM message (by its shared rumor id) with an emoji. */
+  onReactDm?: (peer: string, targetRumorId: string, emoji: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
-  onCreateChannel: (meta: ChannelMetadata) => void;
+  /** Create a channel; returns its coordinate so the create flow can navigate straight into it. */
+  onCreateChannel: (meta: ChannelMetadata) => Promise<string | null> | void;
   onPostToChannel: (channelId: string, content: string) => void;
   /** Author: edit one of your broadcasts in place (position-preserving). */
   onEditChannelMessage?: (channelId: string, originalId: string, content: string) => void;
@@ -204,6 +208,10 @@ export interface MainScreenProps {
   onLoadCommunities?: () => Promise<{list: import('../../communities/communityStore').EnrolledCommunity[]; activeId: string | null}>;
   /** Switch the active community (triggers relay reconnect). */
   onSwitchCommunity?: (id: string) => void;
+  /** Leave a community — wipes its identity + cached data on-device (irreversible). */
+  onRemoveCommunity?: (id: string) => void;
+  /** Start onboarding in ADD mode to join ANOTHER community (additive). */
+  onJoinAnotherCommunity?: () => void;
   /** Load the multi-identity key ring for the Settings identity switcher. */
   onLoadKeySlots?: () => Promise<{slots: import('../../keys/keyRing').KeySlot[]; activeId: string | null}>;
   /** Switch the active identity by key-ring slot id. */
@@ -214,6 +222,12 @@ export interface MainScreenProps {
   onGetBlossomEndpoint?: () => string;
   /** Persist a new Blossom upload endpoint. */
   onSetBlossomEndpoint?: (url: string) => void;
+  /** Read the user's preferred external browser launch id ('' = none chosen). */
+  onGetPreferredBrowser?: () => string;
+  /** Persist the preferred external browser (package/scheme id; '' clears it). */
+  onSetPreferredBrowser?: (id: string) => void;
+  /** List installed browsers (for the Settings picker). */
+  onListBrowsers?: () => Promise<import('../../browser/browserData').InstalledBrowser[]>;
   /** Read the user's Tor connection preferences (mode + advanced). */
   onGetConnectionPrefs?: () => import('../../tor/torSettings').TorConnectionPrefs;
   /** Persist new Tor connection prefs AND reconnect under them. */
@@ -232,7 +246,8 @@ export interface MainScreenProps {
   groups?: GroupSummary[];
   /** Whether the relay supports NIP-29 (shows the "Managed group" create option). */
   relaySupportsNip29?: boolean;
-  onCreateGroup?: (meta: ChannelMetadata, closed?: boolean, isPrivate?: boolean, broadcast?: boolean) => void;
+  /** Create a NIP-29 group/private channel; returns its group id for optimistic navigation. */
+  onCreateGroup?: (meta: ChannelMetadata, closed?: boolean, isPrivate?: boolean, broadcast?: boolean) => Promise<string | null> | void;
   onJoinGroup?: (groupId: string) => void;
   onLeaveGroup?: (groupId: string) => void;
   onKickGroupMember?: (groupId: string, pubkey: string) => void;
@@ -242,6 +257,13 @@ export interface MainScreenProps {
   onInviteToGroup?: (groupId: string, pubkey: string) => void;
   /** Admin action: edit a group's name/about/access (kind 9002). */
   onEditGroup?: (groupId: string, meta: import('../../channels/groups').GroupMeta) => void;
+  /** Read a space's settings doc (rules + reactions/pinned) — used for group pinned + rules. */
+  onGetSpaceSettings?: (
+    spaceId: string,
+    kind: 'channel' | 'group',
+  ) => {settings: import('../../channels/spaceRules').SpaceSettings; at: number} | null;
+  /** Admin: publish a space's settings doc (rules + reactions/pinned). */
+  onSetSpaceSettings?: (spaceId: string, settings: import('../../channels/spaceRules').SpaceSettings) => void;
   /** Admin: approve / deny a pending join request. */
   onApproveJoin?: (groupId: string, pubkey: string) => void;
   onDenyJoin?: (groupId: string, pubkey: string) => void;
@@ -311,6 +333,7 @@ export function MainScreen({
   onSubmit,
   onPromoteChannelPost,
   onSendDm,
+  onReactDm,
   onVote,
   onCreateChannel,
   onPostToChannel,
@@ -359,11 +382,16 @@ export function MainScreen({
   onPostChannelComment,
   onLoadCommunities,
   onSwitchCommunity,
+  onRemoveCommunity,
+  onJoinAnotherCommunity,
   onLoadKeySlots,
   onSwitchIdentity,
   onAddIdentity,
   onGetBlossomEndpoint,
   onSetBlossomEndpoint,
+  onGetPreferredBrowser,
+  onSetPreferredBrowser,
+  onListBrowsers,
   onGetConnectionPrefs,
   onApplyConnectionPrefs,
   tagPolicy,
@@ -378,6 +406,8 @@ export function MainScreen({
   onKickGroupMember,
   onAddGroupMember,
   onEditGroup,
+  onGetSpaceSettings,
+  onSetSpaceSettings,
   onApproveJoin,
   onDenyJoin,
   onDeleteGroup,
@@ -564,11 +594,19 @@ export function MainScreen({
   }, []);
   // Groups (NIP-29): open group view; subscribes to the group's scoped events while mounted.
   const [openGroupId, setOpenGroupId] = useState<string | null>(null);
+  // Hold the latest open/close callbacks in refs so the effect depends ONLY on openGroupId. The
+  // callbacks arrive as new inline arrows from App.tsx on every render, so depending on them made this
+  // effect re-fire on every relay emit (close→open→hydrateSpaceKeys→emit→…), a loop that froze the app
+  // for private (encrypted) spaces. Refs keep the subscribe/unsubscribe to exactly once per open.
+  const onOpenGroupRef = useRef(onOpenGroup);
+  onOpenGroupRef.current = onOpenGroup;
+  const onCloseGroupRef = useRef(onCloseGroup);
+  onCloseGroupRef.current = onCloseGroup;
   useEffect(() => {
     if (!openGroupId) return;
-    onOpenGroup?.(openGroupId);
-    return () => onCloseGroup?.(openGroupId);
-  }, [openGroupId, onOpenGroup, onCloseGroup]);
+    onOpenGroupRef.current?.(openGroupId);
+    return () => onCloseGroupRef.current?.(openGroupId);
+  }, [openGroupId]);
 
   // Tag chips: selected → pinned community tags → rest by frequency.
   // Gated on the feed tab AND memoised so feedTags()/sort/search never run while the user is on the
@@ -839,6 +877,7 @@ export function MainScreen({
         peerGradient={onGetProfile?.(openConversation.peer)?.gradient}
         peerNpub={openConversation.peerNpub}
         onSend={(text, replyTo) => onSendDm(openConversation.peer, text, replyTo)}
+        onReact={onReactDm ? (rid, emoji) => onReactDm(openConversation.peer, rid, emoji) : undefined}
         onBack={() => setOpenPeer(null)}
         onGetEvent={onGetEvent}
         blocked={peerBlocked}
@@ -1019,38 +1058,50 @@ export function MainScreen({
     [onGetGroupState],
   );
 
+  // Channels 2.0 §9 — denser sub-screens: the persistent top chrome (Stiq. wordmark + profile bar and
+  // the Feed/Channels/Log tabs) shows ONLY on an inbox. On any sub-screen (a channel, DM, post detail,
+  // create, new-message) it's hidden to reclaim ~85px of vertical space; each sub-screen carries its
+  // own back control in its header row.
+  const onSubScreen =
+    openProfile !== null ||
+    (tab === 'feed' && openPost !== null) ||
+    (tab === 'channels' &&
+      (openChannelId !== null || openGroupId !== null || openPeer !== null || showCreateChannel || showNewMessage));
+
   return (
     <SafeAreaView style={styles.root} onTouchStart={handleTouchStart}>
-      <View style={styles.header}>
-        <Pressable onPress={() => setSettingsOpen(true)} hitSlop={8}>
-          <Text style={styles.stiqTitle}>
-            Stiq<Text style={styles.stiqDot}>.</Text>
-          </Text>
-        </Pressable>
-        <View style={styles.headerActions}>
-          {searchAvailable && (
-            <Pressable
-              accessibilityLabel="Search"
-              style={styles.headerIconBtn}
-              hitSlop={8}
-              onPress={() => setSearchActive(true)}>
-              <View><Icon name="🔍" size={17}/></View>
-            </Pressable>
-          )}
-          {myProfile && (
-            <Pressable
-              accessibilityLabel="Your identity"
-              hitSlop={8}
-              onPress={() => setOpenProfile(myProfile)}>
-              <GradientAvatar
-                gradient={myProfile.gradient}
-                seed={myProfile.npub}
-                size={30}
-              />
-            </Pressable>
-          )}
+      {!onSubScreen && (
+        <View style={styles.header}>
+          <Pressable onPress={() => setSettingsOpen(true)} hitSlop={8}>
+            <Text style={styles.stiqTitle}>
+              Stiq<Text style={styles.stiqDot}>.</Text>
+            </Text>
+          </Pressable>
+          <View style={styles.headerActions}>
+            {searchAvailable && (
+              <Pressable
+                accessibilityLabel="Search"
+                style={styles.headerIconBtn}
+                hitSlop={8}
+                onPress={() => setSearchActive(true)}>
+                <View><Icon name="🔍" size={17}/></View>
+              </Pressable>
+            )}
+            {myProfile && (
+              <Pressable
+                accessibilityLabel="Your identity"
+                hitSlop={8}
+                onPress={() => setOpenProfile(myProfile)}>
+                <GradientAvatar
+                  gradient={myProfile.gradient}
+                  seed={myProfile.npub}
+                  size={30}
+                />
+              </Pressable>
+            )}
+          </View>
         </View>
-      </View>
+      )}
       <SettingsScreen
         visible={settingsOpen}
         onClose={() => setSettingsOpen(false)}
@@ -1072,11 +1123,16 @@ export function MainScreen({
         onWipe={onWipe}
         onLoadCommunities={onLoadCommunities}
         onSwitchCommunity={onSwitchCommunity}
+        onRemoveCommunity={onRemoveCommunity}
+        onJoinAnotherCommunity={onJoinAnotherCommunity}
         onLoadKeySlots={onLoadKeySlots}
         onSwitchIdentity={onSwitchIdentity}
         onAddIdentity={onAddIdentity}
         onGetBlossomEndpoint={onGetBlossomEndpoint}
         onSetBlossomEndpoint={onSetBlossomEndpoint}
+        onGetPreferredBrowser={onGetPreferredBrowser}
+        onSetPreferredBrowser={onSetPreferredBrowser}
+        onListBrowsers={onListBrowsers}
         connection={connection}
         onGetConnectionPrefs={onGetConnectionPrefs}
         onApplyConnectionPrefs={onApplyConnectionPrefs}
@@ -1134,11 +1190,13 @@ export function MainScreen({
           <Text style={styles.bannerText}>{describeConnection(connection)}  ·  Connection ›</Text>
         </Pressable>
       )}
-      <View style={styles.tabs}>
-        <TabButton label="Feed" active={tab === 'feed'} onPress={() => { cancelSearch(); setTab('feed'); setOpenPost(null); }} />
-        <TabButton label="Channels" active={tab === 'channels'} onPress={() => { cancelSearch(); setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); setShowNewMessage(false); setOpenGroupId(null); }} />
-        <TabButton label="Log" active={tab === 'log'} onPress={() => { cancelSearch(); setTab('log'); }} />
-      </View>
+      {!onSubScreen && (
+        <View style={styles.tabs}>
+          <TabButton label="Feed" active={tab === 'feed'} onPress={() => { cancelSearch(); setTab('feed'); setOpenPost(null); }} />
+          <TabButton label="Channels" active={tab === 'channels'} onPress={() => { cancelSearch(); setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); setShowNewMessage(false); setOpenGroupId(null); }} />
+          <TabButton label="Log" active={tab === 'log'} onPress={() => { cancelSearch(); setTab('log'); }} />
+        </View>
+      )}
 
       {/* ── Voice message recorder (organizer-gated) ── */}
       {allowVoice && onPostVoice && (
@@ -1742,7 +1800,7 @@ export function MainScreen({
           isPrivate={onGetGroupState?.(openGroupId)?.private}
           gradient={onGetGroupState?.(openGroupId)?.gradient}
           broadcast={onGetGroupState?.(openGroupId)?.broadcast}
-          reactions={onGetGroupState?.(openGroupId)?.reactions}
+          reactions={onGetSpaceSettings?.(openGroupId, 'group')?.settings.reactions ?? onGetGroupState?.(openGroupId)?.reactions}
           members={onGetGroupMembers?.(openGroupId) ?? []}
           admins={onGetGroupAdmins?.(openGroupId) ?? []}
           pending={onGetGroupPending?.(openGroupId) ?? []}
@@ -1760,6 +1818,23 @@ export function MainScreen({
           onAddMember={onAddGroupMember ? (pk, asAdmin) => onAddGroupMember(openGroupId, pk, asAdmin) : undefined}
           onInviteMember={onInviteToGroup ? pk => onInviteToGroup(openGroupId, pk) : undefined}
           onEditGroup={onEditGroup ? meta => onEditGroup(openGroupId, meta) : undefined}
+          pinnedMessageId={onGetSpaceSettings?.(openGroupId, 'group')?.settings.pinnedMessageId}
+          onSetPinned={onSetSpaceSettings ? mid => {
+            const cur = onGetSpaceSettings?.(openGroupId, 'group')?.settings;
+            onSetSpaceSettings(openGroupId, {
+              rules: cur?.rules ?? DEFAULT_SPACE_RULE_SET,
+              reactions: cur?.reactions,
+              pinnedMessageId: mid ?? undefined,
+            });
+          } : undefined}
+          onSaveReactions={onSetSpaceSettings ? reactions => {
+            const cur = onGetSpaceSettings?.(openGroupId, 'group')?.settings;
+            onSetSpaceSettings(openGroupId, {
+              rules: cur?.rules ?? DEFAULT_SPACE_RULE_SET,
+              reactions: reactions.length > 0 ? reactions : undefined,
+              pinnedMessageId: cur?.pinnedMessageId,
+            });
+          } : undefined}
           onApprove={onApproveJoin ? pk => onApproveJoin(openGroupId, pk) : undefined}
           onDeny={onDenyJoin ? pk => onDenyJoin(openGroupId, pk) : undefined}
           onDelete={onDeleteGroup ? () => { onDeleteGroup(openGroupId); setOpenGroupId(null); } : undefined}
@@ -1802,7 +1877,21 @@ export function MainScreen({
             groups.forEach(g => onGetGroupMembers?.(g.id)?.forEach(add));
             return [...map.values()];
           })()}
+          channels={channels.map(c => ({
+            id: c.id,
+            name: c.name,
+            gradient: c.gradient,
+            openCommunity: c.openCommunity,
+            about: c.about,
+          }))}
           onSelect={pubkey => { setShowNewMessage(false); openDM(pubkey); }}
+          onSelectChannel={id => {
+            setShowNewMessage(false);
+            cancelSearch();
+            markSourceSeen(chSeenId(id), onGetChannelMessages(id));
+            setChannelDetailOpen(false);
+            setOpenChannelId(id);
+          }}
           onBack={() => setShowNewMessage(false)}
         />
       )}
@@ -1812,24 +1901,29 @@ export function MainScreen({
             managedAvailable={relaySupportsNip29 && !!onCreateGroup}
             onBack={() => setShowCreateChannel(false)}
             onCreate={(meta, kind, closed, isPrivate, broadcast) => {
-              if (kind === 'group' && onCreateGroup) {
-                onCreateGroup(meta, closed, isPrivate, broadcast);
-              } else {
-                onCreateChannel(meta);
-              }
               setShowCreateChannel(false);
+              // Optimistic reveal: the created space is already in the store (publishOptimistic +
+              // optimistic group state), so navigate straight INTO it instead of dropping the user
+              // back in the list to hunt for it (which read as "it didn't generate").
+              if (kind === 'group' && onCreateGroup) {
+                void Promise.resolve(onCreateGroup(meta, closed, isPrivate, broadcast)).then(id => {
+                  if (id) { cancelSearch(); setOpenGroupId(id); }
+                });
+              } else {
+                void Promise.resolve(onCreateChannel(meta)).then(id => {
+                  if (id) { cancelSearch(); setChannelDetailOpen(false); setOpenChannelId(id); }
+                });
+              }
             }}
           />
         </View>
       )}
       {tab === 'channels' && openChannelId && openChannel && !channelDetailOpen && (
         <View style={styles.flex}>
-          <Pressable style={styles.backBtn} onPress={() => setOpenChannelId(null)}>
-            <Text style={styles.backText}>‹ Channels</Text>
-          </Pressable>
           {searchActive && renderSearchBar('Search messages…')}
           <ChannelView
             key={openChannel.id}
+            onBack={() => setOpenChannelId(null)}
             channel={openChannel}
             onEnableReplies={startEnableReplies}
             onOpenPromoted={openPromotedFeed}
@@ -1910,7 +2004,7 @@ export function MainScreen({
               channel={openChannel}
               isOwner={openChannel.owner === currentUserPubkey}
               canEdit={openChannel.owner === currentUserPubkey}
-              channelType="public"
+              channelType={openChannel.openCommunity ? 'open' : 'public'}
               relationship={
                 openChannel.owner === currentUserPubkey
                   ? 'owner'
@@ -2100,7 +2194,7 @@ function ChannelList({
       rowKey: `channel_${c.id}`,
       section,
       seed: c.id,
-      shape: 'square',
+      shape: c.openCommunity ? 'octagon' : 'square',
       name: c.name,
       preview: text || c.about || '',
       lastAt: at,
@@ -2114,13 +2208,17 @@ function ChannelList({
   const groupRow = (g: GroupSummary, section: ChSection): ChRow => {
     const state = onGetGroupState?.(g.id);
     const isPrivate = state?.private ?? false;
+    const isBroadcast = state?.broadcast ?? false;
     const msgs = onGetGroupMessages?.(g.id) ?? [];
     const {text, at} = lastMsgPreview(msgs);
     return {
       rowKey: `group_${g.id}`,
       section,
       seed: g.id,
-      shape: isPrivate ? 'diamond' : 'hexagon',
+      // Shape must match GroupView: ONLY a broadcast+private space is a private channel (diamond).
+      // A non-broadcast group (group chat / private group) is a hexagon even though it's private —
+      // otherwise a group chat wrongly renders the private-channel diamond in the list.
+      shape: isBroadcast && isPrivate ? 'diamond' : isBroadcast ? 'octagon' : 'hexagon',
       name: g.name,
       preview: text || `${g.memberCount} member${g.memberCount === 1 ? '' : 's'}`,
       lastAt: at,
@@ -2155,9 +2253,13 @@ function ChannelList({
   const adminGroups   = groups.filter(g => g.isAdmin);
   const otherGroups   = groups.filter(g => !g.isAdmin);
   const groupVisible  = (g: GroupSummary): boolean => {
-    const isPrivate = onGetGroupState?.(g.id)?.private ?? false;
-    if (filter === 'group')   return showGroups && !isPrivate;
-    if (filter === 'private') return showPrivate && isPrivate;
+    // A "private channel" is broadcast+private; every other NIP-29 space (group chat / private group)
+    // belongs under the Group filter even though it's private — so a group chat isn't mis-sorted into
+    // the Private tab alongside actual private channels.
+    const st = onGetGroupState?.(g.id);
+    const isPrivateChannel = (st?.broadcast ?? false) && (st?.private ?? false);
+    if (filter === 'group')   return showGroups && !isPrivateChannel;
+    if (filter === 'private') return showPrivate && isPrivateChannel;
     return showGroups || showPrivate; // 'all' / non-group filters fall through to false below
   };
 

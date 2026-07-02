@@ -5,17 +5,23 @@
  * duress/logout hook (Step 11) — it removes all three.
  */
 import {nip19} from 'nostr-tools';
-import type {Event} from 'nostr-tools/pure';
+import {getPublicKey, type Event} from 'nostr-tools/pure';
+import {v2 as nip44} from 'nostr-tools/nip44';
 import {bytesToBase64, base64ToBytes} from '../util/base64';
 import {bytesToHex} from '../util/hex';
 import {KeyStore, type SecureKeyStore, type SecureStorage, type UnsignedEvent} from './keystore';
-import {createDmSeal, mineGiftWrap, readInbox, type DirectMessage} from '../dm/dm';
+import {createDmSeal, createDmReactionSeal, mineGiftWrap, readInbox, type DirectMessage} from '../dm/dm';
 import {DM_POW_DIFFICULTY} from '../config';
 import {buildKeyDelivery, unwrapKeyFromSender} from '../channels/groupCrypto';
-
-const RELAY_ITEM = 'stiq.identity.relay';
-const CRED_TOKEN_ITEM = 'stiq.identity.cred.token';
-const CRED_SIG_ITEM = 'stiq.identity.cred.sig';
+import {buildEncryptedProfileEvent} from '../profile/identityDoc';
+import {
+  LEGACY_RELAY_ITEM,
+  LEGACY_CRED_TOKEN_ITEM,
+  LEGACY_CRED_SIG_ITEM,
+  identityRelayKey,
+  credTokenKey,
+  credSigKey,
+} from '../app/workspaceKeys';
 
 export interface Credential {
   token: Uint8Array;
@@ -30,9 +36,23 @@ export interface IdentityInfo {
 
 export class Identity {
   private readonly store: SecureKeyStore;
+  private readonly relayItem: string;
+  private readonly credTokenItem: string;
+  private readonly credSigItem: string;
 
-  constructor(private readonly storage: SecureStorage) {
-    this.store = new KeyStore(storage);
+  /**
+   * @param storage hardware-backed secure storage.
+   * @param slotId  optional KeyRing slot id. When set, the signing key, credential, and bound
+   *                relay are all namespaced to this identity (`stiq_privkey_<slotId>`,
+   *                `stiq_cred_token_<slotId>`, …) so several communities coexist in silo. Omitting
+   *                it targets the pre-silo global keys — used only for the un-enrolled bootstrap
+   *                and read by the one-time migration.
+   */
+  constructor(private readonly storage: SecureStorage, slotId?: string) {
+    this.store = new KeyStore(storage, slotId);
+    this.relayItem = slotId ? identityRelayKey(slotId) : LEGACY_RELAY_ITEM;
+    this.credTokenItem = slotId ? credTokenKey(slotId) : LEGACY_CRED_TOKEN_ITEM;
+    this.credSigItem = slotId ? credSigKey(slotId) : LEGACY_CRED_SIG_ITEM;
   }
 
   /** Persist the on-device key, bound relay, and membership credential. */
@@ -42,9 +62,9 @@ export class Identity {
     credential: Credential,
   ): Promise<IdentityInfo> {
     await this.store.enroll(secretKey);
-    await this.storage.setItem(RELAY_ITEM, relayUrl);
-    await this.storage.setItem(CRED_TOKEN_ITEM, bytesToBase64(credential.token));
-    await this.storage.setItem(CRED_SIG_ITEM, bytesToBase64(credential.signature));
+    await this.storage.setItem(this.relayItem, relayUrl);
+    await this.storage.setItem(this.credTokenItem, bytesToBase64(credential.token));
+    await this.storage.setItem(this.credSigItem, bytesToBase64(credential.signature));
     return this.info();
   }
 
@@ -54,14 +74,14 @@ export class Identity {
 
   async info(): Promise<IdentityInfo> {
     const pubkey = await this.store.publicKey();
-    const relayUrl = (await this.storage.getItem(RELAY_ITEM)) ?? '';
+    const relayUrl = (await this.storage.getItem(this.relayItem)) ?? '';
     return {pubkey, npub: nip19.npubEncode(pubkey), relayUrl};
   }
 
   /** The stored membership credential, used to (re)publish the binding event if needed. */
   async credential(): Promise<Credential | null> {
-    const token = await this.storage.getItem(CRED_TOKEN_ITEM);
-    const sig = await this.storage.getItem(CRED_SIG_ITEM);
+    const token = await this.storage.getItem(this.credTokenItem);
+    const sig = await this.storage.getItem(this.credSigItem);
     if (!token || !sig) {
       return null;
     }
@@ -86,8 +106,15 @@ export class Identity {
    * The sender key is used only to build the inner seal (transient + scrubbed); the outer
    * wrap is signed by an ephemeral key, so the PoW mine runs outside the key guard.
    */
-  async sealDM(peerPubkey: string, text: string, replyTo?: string): Promise<Event> {
-    const seal = await this.store.useSecretKey(sk => createDmSeal(sk, peerPubkey, text, replyTo));
+  async sealDM(peerPubkey: string, text: string, replyTo?: string): Promise<{wrap: Event; rumorId: string}> {
+    const {seal, rumorId} = await this.store.useSecretKey(sk => createDmSeal(sk, peerPubkey, text, replyTo));
+    const wrap = await mineGiftWrap(seal, peerPubkey, DM_POW_DIFFICULTY);
+    return {wrap, rumorId};
+  }
+
+  /** Seal + mine a DM REACTION (kind-7) to a peer, targeting a message by its shared rumor id. */
+  async sealDmReaction(peerPubkey: string, targetRumorId: string, emoji: string): Promise<Event> {
+    const {seal} = await this.store.useSecretKey(sk => createDmReactionSeal(sk, peerPubkey, targetRumorId, emoji));
     return mineGiftWrap(seal, peerPubkey, DM_POW_DIFFICULTY);
   }
 
@@ -131,10 +158,33 @@ export class Identity {
     return this.store.useSecretKey(sk => unwrapKeyFromSender(blob, sk, senderPubkey));
   }
 
+  /**
+   * Build a SIGNED encrypted self-profile event (kind-30078, d="identity-enc"): `plaintext`
+   * NIP-44-encrypted to our OWN key so only our own devices can read it — the relay stores only
+   * ciphertext. The secret key is used transiently to derive the self conversation key (ECDH of the
+   * key with its own pubkey) and is scrubbed afterwards (mirrors sealDM / wrapSpaceKeyFor).
+   */
+  async buildEncryptedProfile(plaintext: string, createdAt: number): Promise<Event> {
+    const ciphertext = await this.store.useSecretKey(sk =>
+      nip44.encrypt(plaintext, nip44.utils.getConversationKey(sk, getPublicKey(sk))),
+    );
+    return this.store.sign(buildEncryptedProfileEvent(ciphertext, createdAt));
+  }
+
+  /**
+   * Decrypt one of OUR OWN encrypted self-profile events (content = NIP-44 self-ciphertext). Throws
+   * on a wrong key / tampered ciphertext — callers try/catch and skip. Transient key, scrubbed.
+   */
+  decryptSelfProfile(ciphertext: string): Promise<string> {
+    return this.store.useSecretKey(sk =>
+      nip44.decrypt(ciphertext, nip44.utils.getConversationKey(sk, getPublicKey(sk))),
+    );
+  }
+
   async reset(): Promise<void> {
     await this.store.reset();
-    await this.storage.removeItem(RELAY_ITEM);
-    await this.storage.removeItem(CRED_TOKEN_ITEM);
-    await this.storage.removeItem(CRED_SIG_ITEM);
+    await this.storage.removeItem(this.relayItem);
+    await this.storage.removeItem(this.credTokenItem);
+    await this.storage.removeItem(this.credSigItem);
   }
 }

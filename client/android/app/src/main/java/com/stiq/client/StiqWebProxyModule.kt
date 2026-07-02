@@ -1,14 +1,19 @@
 package com.stiq.client
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.webkit.CookieManager
+import android.webkit.WebStorage
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
+import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.bridge.UiThreadUtil
 
 /**
  * StiqWebProxyModule — routes the (opt-in) full-page WebView through Tor's HTTPTunnelPort.
@@ -105,6 +110,57 @@ class StiqWebProxyModule(reactContext: ReactApplicationContext) :
             promise.resolve(true)
         } catch (e: Exception) {
             promise.reject("NO_APP", e.message ?: "no app to handle the link")
+        }
+    }
+
+    /**
+     * List installed browsers (any app that can handle an https ACTION_VIEW). Used to let the user
+     * pick a default external browser in Settings. The manifest <queries> declares the https VIEW
+     * intent, so this is visible on Android 11+. Returns [{package, label}], deduped by package.
+     */
+    @ReactMethod
+    fun listInstalledBrowsers(promise: Promise) {
+        try {
+            val pm = reactApplicationContext.packageManager
+            // A web ACTION_VIEW + BROWSABLE intent — the filter every browser registers. Without the
+            // BROWSABLE category some browsers (e.g. Tor Browser / Fenix) are NOT returned.
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"))
+            intent.addCategory(Intent.CATEGORY_BROWSABLE)
+            val resolved = pm.queryIntentActivities(intent, PackageManager.MATCH_ALL)
+            val seen = HashSet<String>()
+            val arr = Arguments.createArray()
+            for (ri in resolved) {
+                val pkg = ri.activityInfo?.packageName ?: continue
+                if (!seen.add(pkg)) continue
+                val label = ri.loadLabel(pm)?.toString() ?: pkg
+                val map = Arguments.createMap()
+                map.putString("package", pkg)
+                map.putString("label", label)
+                arr.pushMap(map)
+            }
+            promise.resolve(arr)
+        } catch (e: Exception) {
+            promise.reject("LIST_FAIL", e.message ?: "failed to list browsers")
+        }
+    }
+
+    /**
+     * Wipe on-device browsing data — cookies + web storage (localStorage/IndexedDB). Called at the
+     * browser memory-window rollover and on a manual "new identity" reset, so a logged-in session
+     * never outlives the ~1h window. Runs on the UI thread (WebStorage/CookieManager requirement).
+     */
+    @ReactMethod
+    fun clearBrowsingData(promise: Promise) {
+        UiThreadUtil.runOnUiThread {
+            try {
+                val cm = CookieManager.getInstance()
+                cm.removeAllCookies(null)
+                cm.flush()
+                WebStorage.getInstance().deleteAllData()
+                promise.resolve(null)
+            } catch (e: Exception) {
+                promise.reject("CLEAR_FAIL", e.message ?: "failed to clear browsing data")
+            }
         }
     }
 }

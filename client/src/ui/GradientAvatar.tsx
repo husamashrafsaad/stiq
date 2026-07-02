@@ -11,13 +11,14 @@ import {gradientFromSeed, normalizeHex, type GradientSpec} from '../media/gradie
 import {colors} from './theme';
 
 /**
- * Avatar shape variants matching the design spec:
- * - 'circle'   — DMs (perfect circle)
- * - 'square'   — Public NIP-53 channels (17% rounded square)
- * - 'hexagon'  — NIP-29 groups (pointy-top hexagon polygon)
- * - 'diamond'  — Private NIP-29 groups (72%-size rotated square, 26% radius)
+ * Avatar shape variants matching the design spec (the shape IS the type):
+ * - 'circle'   — people / DMs (perfect circle)
+ * - 'square'   — public NIP-53 channels (17% rounded square)
+ * - 'diamond'  — private channels (72%-size rotated square, 26% radius)
+ * - 'octagon'  — open communities (a public channel with admins — open on every side)
+ * - 'hexagon'  — group chats (pointy-top hexagon polygon)
  */
-export type AvatarShape = 'circle' | 'square' | 'hexagon' | 'diamond';
+export type AvatarShape = 'circle' | 'square' | 'hexagon' | 'diamond' | 'octagon';
 
 export interface GradientAvatarProps {
   /** Explicit gradient spec. Takes precedence over `seed`. */
@@ -64,6 +65,22 @@ function hexPoints(s: number): string {
     [s * 0.5,   s],
     [s * 0.067, s * 0.75],
     [s * 0.067, s * 0.25],
+  ];
+  return pts.map(([x, y]) => `${x},${y}`).join(' ');
+}
+
+// Octagon polygon points from the design spec (open community — a channel open on every side):
+// polygon(30% 0, 70% 0, 100% 30%, 100% 70%, 70% 100%, 30% 100%, 0 70%, 0 30%)
+function octPoints(s: number): string {
+  const pts: [number, number][] = [
+    [s * 0.3, 0],
+    [s * 0.7, 0],
+    [s,       s * 0.3],
+    [s,       s * 0.7],
+    [s * 0.7, s],
+    [s * 0.3, s],
+    [0,       s * 0.7],
+    [0,       s * 0.3],
   ];
   return pts.map(([x, y]) => `${x},${y}`).join(' ');
 }
@@ -122,13 +139,13 @@ export const GradientAvatar = React.memo(function GradientAvatar({
   );
 
   let svgContent: React.ReactNode;
-  if (shape === 'hexagon') {
+  if (shape === 'hexagon' || shape === 'octagon') {
     svgContent = (
       <>
         <Defs>
           {gradientDef}
           <ClipPath id={clipId}>
-            <Polygon points={hexPoints(size)} />
+            <Polygon points={shape === 'octagon' ? octPoints(size) : hexPoints(size)} />
           </ClipPath>
         </Defs>
         <Rect x={0} y={0} width={size} height={size} fill={`url(#${gid})`} clipPath={`url(#${clipId})`} />

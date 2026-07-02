@@ -48,6 +48,20 @@ describe('feed sorting', () => {
     expect(arrangeFeed(items, {tags: ['news'], sort: 'new'}, now).map(i => i.id)).toEqual(['c', 'a']);
   });
 
+  it('arrangeFeed intersects multiple selected tags (AND, not OR)', () => {
+    const items = [
+      item('both', 100, 1, ['news', 'local']), // carries BOTH → kept
+      item('newsOnly', 200, 1, ['news']),       // missing 'local' → dropped
+      item('localOnly', 300, 1, ['local']),     // missing 'news' → dropped
+      item('extra', 400, 1, ['news', 'local', 'sports']), // superset → kept
+    ];
+    // OR would return all four; AND returns only the two carrying every selected tag.
+    expect(arrangeFeed(items, {tags: ['news', 'local'], sort: 'new'}, now).map(i => i.id)).toEqual([
+      'extra',
+      'both',
+    ]);
+  });
+
   it('feedTags counts tags, most common first', () => {
     const items = [item('a', 1, 0, ['news', 'local']), item('b', 1, 0, ['news'])];
     expect(feedTags(items)).toEqual([

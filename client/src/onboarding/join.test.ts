@@ -26,6 +26,20 @@ describe('join code', () => {
     }
   });
 
+  it('round-trips a v3 join code carrying the shared community key (ck)', () => {
+    const ck = 'Y29tbXVuaXR5LWtleS1iYXNlNjQ=';
+    const text = encodeJoinCode({community: {...FULL, communityKey: ck}, inviteCode: INVITE});
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(parsed.join.community.communityKey).toBe(ck);
+  });
+
+  it('leaves communityKey undefined when the join code has no ck (legacy)', () => {
+    const text = encodeJoinCode({community: FULL, inviteCode: INVITE});
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok && parsed.join.community.communityKey).toBeUndefined();
+  });
+
   it('round-trips a minimal join code (no optional fields)', () => {
     const text = encodeJoinCode({
       community: {relayUrl: ONION, issuerPublicKey: ISSUER},

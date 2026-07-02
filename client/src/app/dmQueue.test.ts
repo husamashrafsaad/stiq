@@ -36,13 +36,15 @@ async function makeSession(): Promise<Session> {
  */
 function stubSeal(runtime: AppRuntime): void {
   const rt = runtime as unknown as {
-    identity: {sealDM: (pk: string, text: string, replyTo?: string) => Promise<Event>};
+    identity: {sealDM: (pk: string, text: string, replyTo?: string) => Promise<{wrap: Event; rumorId: string}>};
   };
-  rt.identity.sealDM = async (peerPk: string, text: string) =>
-    finalizeEvent(
+  rt.identity.sealDM = async (peerPk: string, text: string) => ({
+    wrap: finalizeEvent(
       {kind: Kind.GiftWrap, created_at: Math.floor(Date.now() / 1000), tags: [['p', peerPk]], content: text},
       generateSecretKey(),
-    );
+    ),
+    rumorId: 'r'.repeat(64),
+  });
 }
 
 /** The delivery status of our own sent DM with the given text, as the UI would read it. */

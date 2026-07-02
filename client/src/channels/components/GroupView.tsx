@@ -25,21 +25,26 @@ import {nip19} from 'nostr-tools';
 import type {GroupMeta} from '../groups';
 import type {PostInteractions} from '../interactions';
 import type {GradientSpec} from '../../media/gradient';
-import {gradientFromSeed} from '../../media/gradient';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
 import {JumpButton} from '../../ui/JumpButton';
 import {useReturnToLatest} from '../../ui/useReturnToLatest';
 import {Icon} from '../../ui/icons';
 import {isSourceMuted, toggleMute} from '../../notifications/notifications';
-import {GradientMaker} from '../../ui/GradientMaker';
-import {ReactionPicker} from './ReactionPicker';
-import {SpaceHeader, StatusPill, ChatBubble, ChannelComposer, QuotedReply, SwipeToReply, npubFor} from './primitives';
+import {SpaceHeader, SpaceBackButton, StatusPill, ChatBubble, ChannelComposer, QuotedReply, SwipeToReply, npubFor} from './primitives';
 import {BroadcastCard} from './BroadcastCard';
-import {ChannelEditorModal} from './ChannelEditorModal';
+import {ChannelEditorModal, type ChannelEditorEmbed} from './ChannelEditorModal';
+import {EditChannelModal} from './EditChannelModal';
+import {DEFAULT_SPACE_REACTIONS} from '../spaceRules';
+import {ensureSavedEmbedsLoaded, listSavedEmbeds, saveEmbed, removeEmbed, type SavedEmbed} from '../savedEmbeds';
+
+/** Stable fallback reaction set (shared default palette) — a module constant so it never changes
+ * identity across renders (keeps the reaction-tally useMemo dependencies stable). */
+const DEFAULT_REACTIONS_FALLBACK: string[] = [...DEFAULT_SPACE_REACTIONS];
 import {promotedFeedId} from '../promote';
 import {groupReplyParentId} from '../groups';
-import {tallyEmojiReactions, type EmojiTally} from '../reactions';
+import {tallyEmojiReactions, tallyAllReactions, type EmojiTally} from '../reactions';
+import {ReactionBar} from './ReactionPicker';
 import {decodeNameHeader} from '../../profile/displayName';
 import type {CommentNode} from '../../feed/thread';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
@@ -47,9 +52,6 @@ import {VoiceComposer} from '../../feed/components/VoiceComposer';
 import {encodeInlineVoice, inlineVoiceSummary} from '../../feed/voice';
 import type {DraftStoreApi, DraftLocation} from '../../feed/drafts';
 import {useInProgressDraft} from '../../feed/useInProgressDraft';
-
-/** Default reaction set for private/broadcast channels (NIP-29 carries no configured set). */
-const GROUP_REACTION_EMOJIS = ['👍', '❤️', '🎉'];
 
 export interface GroupViewProps {
   groupId: string;
@@ -80,6 +82,13 @@ export interface GroupViewProps {
   /** Admin action: invite a specific user (private channels) — DMs them the join link to accept. */
   onInviteMember?: (pubkey: string) => void;
   onEditGroup?: (meta: GroupMeta) => void;
+  /** Admin-pinned message id for this space (from the shared space-settings doc). */
+  pinnedMessageId?: string;
+  /** Admin action: pin/unpin a broadcast post (null = unpin). Parity with channels. */
+  onSetPinned?: (messageId: string | null) => void;
+  /** Admin: persist the reaction set to the space-settings doc (PRIVATE CHANNEL only — the relay
+   * drops reactions from NIP-29 metadata, so channels ride the client doc; groups use ⋯ any-emoji). */
+  onSaveReactions?: (reactions: string[]) => void;
   onApprove?: (pubkey: string) => void;
   onDeny?: (pubkey: string) => void;
   onDelete?: () => void;
@@ -185,129 +194,8 @@ function AddMemberModal({
   );
 }
 
-// ── Edit-group modal (name/about/closed/private + owner delete) ────────────────────────────────
-function EditGroupModal({
-  visible,
-  initial,
-  isOwner,
-  onClose,
-  onSave,
-  onDelete,
-}: {
-  visible: boolean;
-  initial: {name: string; about?: string; closed?: boolean; isPrivate?: boolean; gradient?: GradientSpec; reactions?: string[]; broadcast?: boolean; seed: string};
-  isOwner?: boolean;
-  onClose: () => void;
-  onSave: (meta: GroupMeta) => void;
-  onDelete?: () => void;
-}): React.JSX.Element {
-  const [name, setName] = useState(initial.name);
-  const [about, setAbout] = useState(initial.about ?? '');
-  const [closed, setClosed] = useState(initial.closed ?? false);
-  const [isPrivate, setIsPrivate] = useState(initial.isPrivate ?? false);
-  const [grad, setGrad] = useState<GradientSpec>(initial.gradient ?? gradientFromSeed(initial.seed));
-  const [reactions, setReactions] = useState<string[]>(initial.reactions ?? []);
-  const [gradOpen, setGradOpen] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-
-  const save = (): void => {
-    if (!name.trim()) return;
-    // Preserve broadcast (not exposed in this sheet) so editing other fields doesn't clear it.
-    onSave({
-      name: name.trim(),
-      about: about.trim() || undefined,
-      closed,
-      private: isPrivate,
-      gradient: grad,
-      broadcast: initial.broadcast,
-      reactions: reactions.length > 0 ? reactions : undefined,
-    });
-    onClose();
-  };
-  return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <Pressable style={s.overlay} onPress={onClose}>
-        <Pressable style={s.sheet} onPress={e => e.stopPropagation()}>
-          <Text style={s.sheetTitle}>Edit group</Text>
-          <TextInput style={s.sheetInput} value={name} onChangeText={setName} placeholder="Group name" placeholderTextColor={colors.textMuted} />
-          <TextInput style={[s.sheetInput, {marginTop: 8}]} value={about} onChangeText={setAbout} placeholder="About (optional)" placeholderTextColor={colors.textMuted} />
-          <View style={s.switchRow}>
-            <View style={{flex: 1}}>
-              <Text style={s.switchLabel}>Closed group</Text>
-              <Text style={s.switchHint}>{closed ? 'Joins need admin approval' : 'Anyone can join'}</Text>
-            </View>
-            <Switch value={closed} onValueChange={setClosed} />
-          </View>
-          <View style={s.switchRow}>
-            <View style={{flex: 1}}>
-              <Text style={s.switchLabel}>Private group</Text>
-              <Text style={s.switchHint}>{isPrivate ? 'Only members can read' : 'Anyone can read'}</Text>
-            </View>
-            <Switch value={isPrivate} onValueChange={setIsPrivate} accessibilityLabel="edit-private-toggle" />
-          </View>
-
-          {/* Identity gradient editor (mirrors ProfileScreen) */}
-          {gradOpen ? (
-            <View style={s.gradEditor}>
-              <View style={s.gradEditorHeader}>
-                <Text style={s.switchLabel}>Identity gradient</Text>
-                <Pressable hitSlop={8} onPress={() => setGradOpen(false)} accessibilityLabel="gradient-done">
-                  <Text style={s.gradDone}>Done</Text>
-                </Pressable>
-              </View>
-              <ScrollView style={{maxHeight: 360}} nestedScrollEnabled>
-                <GradientMaker value={grad} onChange={setGrad} previewSize={96} />
-              </ScrollView>
-            </View>
-          ) : (
-            <Pressable style={s.gradRow} onPress={() => setGradOpen(true)} accessibilityLabel="edit-gradient">
-              <GradientAvatar gradient={grad} size={36} radius={radius.md} />
-              <View style={{flex: 1}}>
-                <Text style={s.switchLabel}>Identity gradient</Text>
-                <Text style={s.switchHint}>Tap to edit how the community recognizes this group</Text>
-              </View>
-              <Text style={s.gradChevron}>›</Text>
-            </Pressable>
-          )}
-
-          {/* Reactions — the one-tap emoji set on every post in this group. */}
-          <View style={s.reactionBlock}>
-            <Text style={s.switchLabel}>Reactions</Text>
-            <Text style={s.switchHint}>
-              {reactions.length > 0 ? 'One-tap emoji shown on every post' : 'Reactions are off'}
-            </Text>
-            <View style={s.reactionPicker}>
-              <ReactionPicker value={reactions} onChange={setReactions} />
-            </View>
-          </View>
-
-          <View style={s.sheetBtns}>
-            <Pressable style={s.sheetCancel} onPress={onClose}>
-              <Text style={s.sheetCancelText}>Cancel</Text>
-            </Pressable>
-            <Pressable style={s.sheetConfirm} onPress={save}>
-              <Text style={s.sheetConfirmText}>Save</Text>
-            </Pressable>
-          </View>
-          {isOwner && onDelete && (
-            confirmDelete ? (
-              <Pressable
-                style={s.deleteConfirm}
-                onPress={() => { onDelete(); onClose(); }}
-                accessibilityLabel="confirm-delete-group">
-                <Text style={s.deleteConfirmText}>Tap again to permanently delete this group</Text>
-              </Pressable>
-            ) : (
-              <Pressable style={s.deleteBtn} onPress={() => setConfirmDelete(true)} accessibilityLabel="delete-group">
-                <Text style={s.deleteText}>Delete group</Text>
-              </Pressable>
-            )
-          )}
-        </Pressable>
-      </Pressable>
-    </Modal>
-  );
-}
+// Edit-group sheet is now the SHARED EditChannelModal (variant="group") — see the render below.
+// This removes the near-duplicate group editor so channels and groups edit through one component.
 
 // ── A single chat message + its threaded replies ──────────────────────────────────────────────
 function MessageItem({
@@ -334,6 +222,13 @@ function MessageItem({
   onEnableReplies,
   onOpenPromoted,
   promotedReplyCount,
+  onSaveToEmbed,
+  bubbleReactions,
+  onShowReactors,
+  isPinned,
+  onTogglePin,
+  pinnedExpanded,
+  onTogglePinExpand,
 }: {
   item: Event;
   adminSet: Set<string>;
@@ -367,6 +262,20 @@ function MessageItem({
   onOpenPromoted?: (feedId: string) => void;
   /** No.3: reply count of this post's feed thread when promoted. */
   promotedReplyCount?: number;
+  /** ⋯ → Save to embed later — bookmark this post to reference in a future post. */
+  onSaveToEmbed?: () => void;
+  /** Any-emoji reaction tallies for a group-chat bubble (non-broadcast). */
+  bubbleReactions?: EmojiTally[];
+  /** Long-press a reaction chip → open the "who reacted" list. */
+  onShowReactors?: () => void;
+  /** Whether this post is the space's pinned message. */
+  isPinned?: boolean;
+  /** Admin action: pin/unpin this post (shown on broadcast/private cards). */
+  onTogglePin?: () => void;
+  /** Whether the pinned bar is expanded. */
+  pinnedExpanded?: boolean;
+  /** Toggle the pinned-bar expand/collapse. */
+  onTogglePinExpand?: () => void;
 }): React.JSX.Element {
   const [menuOpen, setMenuOpen] = useState(false);
   const author = (pk: string): string =>
@@ -404,6 +313,11 @@ function MessageItem({
           onEnableReplies={onEnableReplies && isMine ? () => onEnableReplies(item) : undefined}
           onOpenPromoted={onOpenPromoted}
           promotedReplyCount={promotedReplyCount}
+          onSaveToEmbed={onSaveToEmbed}
+          isPinned={isPinned}
+          onTogglePin={onTogglePin}
+          pinnedExpanded={pinnedExpanded}
+          onTogglePinExpand={onTogglePinExpand}
         />
       </View>
     );
@@ -427,10 +341,18 @@ function MessageItem({
         senderSeed={npub}
         quote={quote}
         onMenu={() => setMenuOpen(true)}
+        reactions={bubbleReactions}
+        onReactEmoji={onReactEmoji ? emoji => onReactEmoji(item.id, item.pubkey, emoji) : undefined}
+        onShowReactors={onShowReactors}
       />
       <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
         <Pressable style={s.actionBackdrop} onPress={() => setMenuOpen(false)} />
         <View style={s.actionWrap}>
+          {onReactEmoji && (
+            <View style={s.reactBarCard}>
+              <ReactionBar onPick={emoji => { onReactEmoji(item.id, item.pubkey, emoji); setMenuOpen(false); }} />
+            </View>
+          )}
           <View style={s.actionCard}>
             <Pressable style={[s.actionRow, s.actionRowLast]} onPress={copyLink} accessibilityLabel={`copy-link-${item.id}`}>
               <Text style={s.actionIcon}>🔗</Text>
@@ -457,12 +379,19 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     onOpenMember, onGetDisplayName,
     onGetChannelThread, onPostChannelComment, onGetReactionsByTarget, onReactWithEmoji,
     getAuthorGradient, onEditGroupMessage, onLookupEvent, onOpenRef, onEnableReplies, onOpenPromoted,
-    getFeedReplyCount, allowVoice,
+    getFeedReplyCount, allowVoice, pinnedMessageId, onSetPinned, onSaveReactions,
     draftStore,
   } = props;
-  // Private/broadcast channels read like a feed (NEWEST FIRST, top-anchored); a plain group chat
-  // stays a bottom-anchored conversation. `messages` arrives oldest-first.
-  const channelFeed = broadcast || !!isPrivate;
+  // Type is fixed at creation. Derive the human label, avatar shape, and join model from the flags:
+  //   private + broadcast  = Private channel (members read, admins post; join by invite OR request)
+  //   private + !broadcast = Private group   (members read+write; INVITE-ONLY, no request)
+  //   !private (+/- bcast) = Group chat / Broadcast (open join)
+  const spaceLabel = broadcast && isPrivate ? 'Private channel' : isPrivate ? 'Private group' : broadcast ? 'Broadcast' : 'Group chat';
+  const inviteOnly = !!isPrivate && !broadcast; // private group: an admin must add each member
+  // A BROADCAST space (private channel / public broadcast) reads like a feed of authored cards
+  // (NEWEST FIRST, top-anchored); everything else — a group chat OR a private GROUP (members
+  // read+write) — is a bottom-anchored conversation of bubbles. `messages` arrives oldest-first.
+  const channelFeed = broadcast;
   const orderedMessages = useMemo(
     () => (channelFeed ? messages.slice().reverse() : messages),
     [messages, channelFeed],
@@ -470,7 +399,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   // Prefer the group's admin-configured reaction set (parsed GroupMeta.reactions); fall back to an
   // explicit reactionEmojis prop, then the standard default set for groups that never set one.
   const configuredReactions = props.reactions && props.reactions.length > 0 ? props.reactions : undefined;
-  const reactionEmojis = configuredReactions ?? props.reactionEmojis ?? GROUP_REACTION_EMOJIS;
+  const reactionEmojis = configuredReactions ?? props.reactionEmojis ?? DEFAULT_REACTIONS_FALLBACK;
   // Comment counts + reaction tallies for the channel-card path, computed once per snapshot (mirrors
   // ChannelView). Cheap no-ops for plain group chats (channelFeed false → BroadcastCard not used).
   const commentCounts = useMemo(() => {
@@ -489,6 +418,17 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     }
     return map;
   }, [channelFeed, messages, onGetReactionsByTarget, reactionEmojis, currentUserPubkey]);
+  // Group-chat bubbles react with ANY emoji (no configured set) — tally every emoji present.
+  const bubbleTallies = useMemo(() => {
+    const map = new Map<string, EmojiTally[]>();
+    if (channelFeed) return map; // authored cards use the configured-set tallies instead
+    const byTarget = onGetReactionsByTarget?.() ?? new Map<string, import('nostr-tools/pure').Event[]>();
+    for (const m of messages) {
+      const t = tallyAllReactions(byTarget.get(m.id) ?? [], currentUserPubkey);
+      if (t.length) map.set(m.id, t);
+    }
+    return map;
+  }, [channelFeed, messages, onGetReactionsByTarget, currentUserPubkey]);
   // No.3: reply count of each promoted post's feed thread (mirrors the feed post's own count).
   const promotedCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -536,6 +476,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     }
   };
   const [infoOpen, setInfoOpen] = useState(false);
+  const [pinnedExpanded, setPinnedExpanded] = useState(false);
+  const [reactorsSheet, setReactorsSheet] = useState<EmojiTally[] | null>(null);
   const [inviteNpub, setInviteNpub] = useState('');
   const [addMemberOpen, setAddMemberOpen] = useState(false);
   const sendInvite = (): void => {
@@ -552,6 +494,41 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     Alert.alert('Invite sent', 'They’ll get a private message with a link to join.');
   };
   const [editOpen, setEditOpen] = useState(false);
+  // Saved embeds (composer's 🔖 picker) — the same self-contained module ChannelView uses, so
+  // groups/broadcasts get the identical "save to embed later" + reference-insert affordance.
+  const [savedSheetOpen, setSavedSheetOpen] = useState(false);
+  const [savedVersion, setSavedVersion] = useState(0);
+  useEffect(() => { void ensureSavedEmbedsLoaded().then(() => setSavedVersion(v => v + 1)); }, []);
+  const savedEmbeds: SavedEmbed[] = useMemo(() => listSavedEmbeds().slice(), [savedVersion]);
+  const editorEmbeds: ChannelEditorEmbed[] = useMemo(
+    () => savedEmbeds.map(it => {
+      const summary = onLookupEvent?.(it.id);
+      return {
+        id: it.id,
+        pubkey: it.pubkey,
+        label: it.kind === 1111 ? 'REFERENCED COMMENT' : 'REFERENCED POST',
+        title: summary?.name?.trim() || 'Saved post',
+        snippet: decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim(),
+      };
+    }),
+    [savedEmbeds, onLookupEvent],
+  );
+  const handleSaveEmbed = (id: string, pubkey: string, kind: number): void => {
+    void saveEmbed({id, pubkey, kind}, Math.floor(Date.now() / 1000)).then(added => {
+      setSavedVersion(v => v + 1);
+      Alert.alert(added ? 'Saved to embed later' : 'Already saved');
+    });
+  };
+  const handleRemoveEmbed = (id: string): void => {
+    void removeEmbed(id).then(() => setSavedVersion(v => v + 1));
+  };
+  const embedSaved = (it: SavedEmbed): void => {
+    let uri: string;
+    try { uri = `nostr:${nip19.neventEncode({id: it.id, author: it.pubkey})}`; }
+    catch { uri = `nostr:${it.id}`; }
+    setDraft(prev => (prev.trim() ? `${prev.trimEnd()}\n${uri}` : uri));
+    setSavedSheetOpen(false);
+  };
   const listRef = useRef<FlatList<Event>>(null);
   // Return-to-latest: a channelFeed puts newest at the TOP (offset 0); a chat puts it at the
   // BOTTOM (scrollToEnd). The button anchors + points accordingly.
@@ -576,7 +553,9 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   }, []);
 
   const adminSet = useMemo(() => new Set(admins), [admins]);
-  const avatarShape: AvatarShape = isPrivate ? 'diamond' : 'hexagon';
+  // Shape encodes the type (Channels 2.0): private channel = diamond, a public broadcast reads like an
+  // open community = octagon, and everything else (group chat / private group) is a hexagon "group".
+  const avatarShape: AvatarShape = broadcast && isPrivate ? 'diamond' : broadcast ? 'octagon' : 'hexagon';
 
   // Group notification mute (info sheet toggle).
   const muteId = `grp:${groupId}`;
@@ -604,22 +583,20 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     <View style={s.root}>
       {/* Header */}
       <SpaceHeader
-        leading={
-          <Pressable onPress={onBack} hitSlop={8} accessibilityLabel="group-back">
-            <Text style={s.back}>‹</Text>
-          </Pressable>
-        }
+        leading={<SpaceBackButton onPress={onBack} />}
         gradient={gradient}
         seed={groupId}
         shape={avatarShape}
         avatarSize={40}
         name={name}
-        subtitle={`${isPrivate ? 'Private' : broadcast ? 'Broadcast' : 'Group chat'} · ${members.length} member${members.length === 1 ? '' : 's'} ›`}
+        subtitle={`${spaceLabel} · ${members.length} member${members.length === 1 ? '' : 's'} ›`}
         onPressBody={() => setInfoOpen(true)}
         bodyAccessibilityLabel="group-info"
         trailing={
           isMember ? (
             <StatusPill label="Joined" />
+          ) : inviteOnly ? (
+            <StatusPill label="Invite only" />
           ) : (
             <Pressable style={[s.pill, s.join]} onPress={onJoin} accessibilityLabel="join-group">
               <Text style={s.pillText}>{closed ? 'Request' : 'Join'}</Text>
@@ -634,14 +611,12 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
       {isPrivate && (
         <View style={s.privateBanner}>
           <Text style={s.privateBannerText}>
-            🔐 Invite-only · {admins.length} admin{admins.length === 1 ? '' : 's'} · {members.length} member{members.length === 1 ? '' : 's'}
+            🔐 {inviteOnly ? 'Invite-only' : 'Members-only'} · {admins.length} admin{admins.length === 1 ? '' : 's'} · {members.length} member{members.length === 1 ? '' : 's'}
           </Text>
-          {!broadcast && (
-            <View style={s.encBadge} accessibilityLabel="encrypted-badge">
-              <Icon name="🔒" size={12} />
-              <Text style={s.encBadgeText}>Encrypted</Text>
-            </View>
-          )}
+          <View style={s.encBadge} accessibilityLabel="encrypted-badge">
+            <Icon name="🔒" size={12} />
+            <Text style={s.encBadgeText}>Encrypted</Text>
+          </View>
         </View>
       )}
 
@@ -676,7 +651,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
               <GradientAvatar gradient={gradient} seed={groupId} size={72} shape={avatarShape} radius={radius.lg} />
               <Text style={s.sheetName}>{name}</Text>
               <Text style={s.sheetSub}>
-                {isPrivate ? 'Private' : broadcast ? 'Broadcast' : 'Group chat'} · {members.length} member{members.length === 1 ? '' : 's'}
+                {spaceLabel} · {members.length} member{members.length === 1 ? '' : 's'}
               </Text>
               {about ? <Text style={s.sheetAbout}>{about}</Text> : null}
             </View>
@@ -820,6 +795,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
               reactionEmojis={reactionEmojis}
               reactions={reactionTallies.get(item.id) ?? EMPTY_TALLIES}
               onReactEmoji={onReactWithEmoji}
+              bubbleReactions={bubbleTallies.get(item.id)}
+              onShowReactors={() => { const t = bubbleTallies.get(item.id); if (t && t.length) setReactorsSheet(t); }}
               commentCount={commentCounts.get(item.id) ?? 0}
               onGetThread={onGetChannelThread}
               onPostComment={onPostChannelComment}
@@ -831,9 +808,16 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
               canEdit={!!currentUserPubkey && item.pubkey === currentUserPubkey && !!onEditGroupMessage}
               quote={quote}
               onReply={!channelFeed && isMember ? () => beginReply(item) : undefined}
-              onEnableReplies={onEnableReplies}
+              // Promote publishes to the PUBLIC feed — never offer it in a PRIVATE space (members-only
+              // content must not be one-tap publishable to everyone).
+              onEnableReplies={isPrivate ? undefined : onEnableReplies}
               onOpenPromoted={onOpenPromoted}
               promotedReplyCount={promotedCounts.get(item.id)}
+              onSaveToEmbed={() => handleSaveEmbed(item.id, item.pubkey, item.kind)}
+              isPinned={item.id === pinnedMessageId}
+              onTogglePin={isAdmin && onSetPinned ? () => onSetPinned(item.id === pinnedMessageId ? null : item.id) : undefined}
+              pinnedExpanded={pinnedExpanded}
+              onTogglePinExpand={() => setPinnedExpanded(e => !e)}
             />
           );
         }}
@@ -869,6 +853,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
             onChangeText={v => { setDraft(v); if (!editingId) slot.persist(v); }}
             placeholder={editingId ? 'Edit your message…' : 'Message'}
             onSend={send}
+            onEmbed={() => setSavedSheetOpen(true)}
             onExpand={() => setEditorOpen(true)}
             onRecordVoice={allowVoice ? () => setVoiceOpen(true) : undefined}
             accessibilityInput="group-composer"
@@ -887,19 +872,38 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         </>
       ) : (
         <Text style={s.joinHint}>
-          {closed ? 'Request to join — an admin must approve you.' : 'Join this group to send messages.'}
+          {inviteOnly
+            ? '🔒 Invite only — an admin must add you to this group.'
+            : closed
+              ? 'Request to join — an admin must approve you.'
+              : 'Join this group to send messages.'}
         </Text>
       )}
 
       {/* Modals */}
       <AddMemberModal visible={addMemberOpen} onClose={() => setAddMemberOpen(false)} onAdd={(pk, a) => onAddMember?.(pk, a)} />
       {onEditGroup && (
-        <EditGroupModal
+        <EditChannelModal
           visible={editOpen}
-          initial={{name, about, closed, isPrivate, gradient, reactions: configuredReactions, broadcast, seed: groupId}}
+          variant="group"
+          noun={broadcast ? 'channel' : 'group'}
+          showReactions={broadcast}
+          initial={{name, about, closed, isPrivate, gradient, reactions: configuredReactions, seed: groupId}}
           isOwner={isOwner}
           onClose={() => setEditOpen(false)}
-          onSave={onEditGroup}
+          onSave={v => {
+            // Type/privacy are immutable — preserve the created closed/private/broadcast flags.
+            onEditGroup({
+              name: v.name,
+              about: v.about,
+              closed: v.closed,
+              private: v.private,
+              gradient: v.gradient,
+              broadcast,
+            });
+            // Private-channel reactions ride the client settings doc (the relay drops them from 9002).
+            if (broadcast) onSaveReactions?.(v.reactions);
+          }}
           onDelete={onDelete}
         />
       )}
@@ -914,7 +918,75 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         allowVoice={allowVoice}
         onChangeDraft={v => { setDraft(v); if (!editingId) slot.persist(v); }}
         onSubmit={sendText}
+        savedEmbeds={editorEmbeds}
+        onRemoveEmbed={handleRemoveEmbed}
       />
+
+      {/* Who reacted — long-press a reaction chip on a group-chat bubble. */}
+      <Modal visible={!!reactorsSheet} transparent animationType="fade" onRequestClose={() => setReactorsSheet(null)}>
+        <Pressable style={s.sheetBackdrop} onPress={() => setReactorsSheet(null)} />
+        <View style={s.savedSheetWrap}>
+          <View style={s.savedCard}>
+            <View style={s.savedHeader}>
+              <Text style={s.savedHeaderLabel}>WHO REACTED</Text>
+              <Text style={s.savedHeaderCount}>{reactorsSheet?.reduce((n, t) => n + t.count, 0) ?? 0}</Text>
+            </View>
+            <ScrollView style={s.savedList}>
+              {(reactorsSheet ?? []).flatMap(t =>
+                t.pubkeys.map(pk => (
+                  <View key={`${t.emoji}:${pk}`} style={s.reactorRow}>
+                    <GradientAvatar gradient={getAuthorGradient?.(pk)} seed={npubFor(pk)} size={28} radius={14} />
+                    <Text style={s.reactorName} numberOfLines={1}>{memberName(pk)}</Text>
+                    <Text style={s.reactorEmoji}>{t.emoji}</Text>
+                  </View>
+                )),
+              )}
+            </ScrollView>
+          </View>
+          <Pressable style={s.savedDoneBtn} onPress={() => setReactorsSheet(null)}>
+            <Text style={s.savedDoneText}>Done</Text>
+          </Pressable>
+        </View>
+      </Modal>
+
+      {/* SAVED · TAP TO EMBED sheet — the composer's 🔖 embed picker (parity with channels). */}
+      <Modal visible={savedSheetOpen} transparent animationType="slide" onRequestClose={() => setSavedSheetOpen(false)}>
+        <Pressable style={s.sheetBackdrop} onPress={() => setSavedSheetOpen(false)} />
+        <View style={s.savedSheetWrap}>
+          <View style={s.savedCard}>
+            <View style={s.savedHeader}>
+              <Text style={s.savedHeaderLabel}>SAVED · TAP TO EMBED</Text>
+              <Text style={s.savedHeaderCount}>{savedEmbeds.length} saved</Text>
+            </View>
+            {savedEmbeds.length === 0 ? (
+              <Text style={s.savedEmpty}>Nothing saved yet. Use a post's ⋯ → “Save to embed later”.</Text>
+            ) : (
+              <ScrollView style={s.savedList}>
+                {savedEmbeds.map(it => {
+                  const summary = onLookupEvent?.(it.id);
+                  const label = it.kind === 1111 ? 'REFERENCED COMMENT' : 'REFERENCED POST';
+                  const snippet = decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
+                  return (
+                    <View key={it.id} style={s.savedRow}>
+                      <Pressable style={s.savedRowBody} onPress={() => embedSaved(it)}>
+                        <Text style={s.savedRowLabel}>{label}</Text>
+                        <Text style={s.savedRowTitle} numberOfLines={1}>{summary?.name?.trim() || 'Saved post'}</Text>
+                        {snippet ? <Text style={s.savedRowSnippet} numberOfLines={2}>{snippet}</Text> : null}
+                      </Pressable>
+                      <Pressable hitSlop={8} onPress={() => handleRemoveEmbed(it.id)}>
+                        <Text style={s.savedRemove}>✕</Text>
+                      </Pressable>
+                    </View>
+                  );
+                })}
+              </ScrollView>
+            )}
+          </View>
+          <Pressable style={s.savedDoneBtn} onPress={() => setSavedSheetOpen(false)}>
+            <Text style={s.savedDoneText}>Done</Text>
+          </Pressable>
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -1002,6 +1074,7 @@ const s = StyleSheet.create({
   actionBackdrop: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.55)'},
   actionWrap: {position: 'absolute', left: 10, right: 10, bottom: 14},
   actionCard: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, overflow: 'hidden', marginBottom: 8},
+  reactBarCard: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, paddingHorizontal: 12, paddingVertical: 10, marginBottom: 8},
   actionRow: {flexDirection: 'row', alignItems: 'center', gap: 13, paddingHorizontal: 18, paddingVertical: 15, borderBottomWidth: 1, borderBottomColor: colors.border},
   actionRowLast: {borderBottomWidth: 0},
   actionIcon: {fontSize: 16, width: 22, textAlign: 'center'},
@@ -1035,4 +1108,23 @@ const s = StyleSheet.create({
   deleteText: {color: colors.danger, fontWeight: weight.bold},
   deleteConfirm: {marginTop: space.md, paddingVertical: 10, alignItems: 'center', borderRadius: radius.md, backgroundColor: colors.danger},
   deleteConfirmText: {color: '#fff', fontWeight: weight.bold, fontSize: typeScale.caption, textAlign: 'center'},
+  // ── SAVED · TAP TO EMBED sheet (composer 🔖 picker), parity with ChannelView ──
+  savedSheetWrap: {position: 'absolute', left: 10, right: 10, bottom: 14},
+  savedCard: {maxHeight: '70%', backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, overflow: 'hidden', marginBottom: 8},
+  savedHeader: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: colors.border},
+  savedHeaderLabel: {fontSize: 11, fontWeight: weight.bold, color: colors.textMuted, letterSpacing: 0.6},
+  savedHeaderCount: {fontSize: typeScale.caption, color: colors.textMuted},
+  savedEmpty: {color: colors.textMuted, fontSize: typeScale.label, padding: 18, textAlign: 'center'},
+  savedList: {maxHeight: 360},
+  savedRow: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 16, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: colors.border},
+  savedRowBody: {flex: 1, minWidth: 0},
+  savedRowLabel: {fontSize: 10, fontWeight: weight.bold, color: colors.accent, letterSpacing: 0.4, marginBottom: 3},
+  savedRowTitle: {fontSize: typeScale.label, color: colors.textPrimary, fontWeight: weight.semibold},
+  savedRowSnippet: {fontSize: typeScale.caption, color: colors.textSecondary, marginTop: 2},
+  savedRemove: {fontSize: 16, color: colors.textMuted, paddingHorizontal: 6},
+  savedDoneBtn: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, paddingVertical: 15, alignItems: 'center'},
+  savedDoneText: {fontSize: 16, color: colors.accent, fontWeight: weight.semibold},
+  reactorRow: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 16, paddingVertical: 9, borderBottomWidth: 1, borderBottomColor: colors.border},
+  reactorName: {flex: 1, minWidth: 0, color: colors.textPrimary, fontSize: typeScale.body},
+  reactorEmoji: {fontSize: 18},
 });

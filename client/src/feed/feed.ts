@@ -98,6 +98,16 @@ function npubOf(hex: string): string {
 // those; on a hit we reuse the existing object (stable reference) instead of rebuilding.
 const _itemCache = new Map<string, {key: string; item: FeedItem}>();
 
+/**
+ * Clear the module-level per-post FeedItem cache. Post ids are globally unique so entries can't
+ * literally collide across communities, but on a community switch the whole feed is replaced and
+ * the outgoing community's items are dead weight — dropping them keeps the map from carrying a
+ * second community's worth of stale objects. Called by AppRuntime.activateWorkspace().
+ */
+export function clearItemCache(): void {
+  _itemCache.clear();
+}
+
 function extractImageUrl(event: Event): string | undefined {
   // Prefer imeta tag (NIP-92)
   const imeta = event.tags.find(t => t[0] === 'imeta');

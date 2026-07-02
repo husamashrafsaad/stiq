@@ -100,8 +100,9 @@ export interface AppShellProps {
   /** No.5: promote a channel post into a feed thread (publishes a feed post + marks the channel message). */
   onPromoteChannelPost?: (message: import('nostr-tools/pure').Event, content: string, tags: string[], title?: string, label?: import('../feed/labels').PostLabel, contentWarning?: string) => void;
   onSendDm: (peer: string, text: string, replyTo?: string) => void;
+  onReactDm?: (peer: string, targetRumorId: string, emoji: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
-  onCreateChannel: (meta: ChannelMetadata) => void;
+  onCreateChannel: (meta: ChannelMetadata) => Promise<string | null> | void;
   onPostToChannel: (channelId: string, content: string) => void;
   /** Author: edit one of your broadcasts in place (position-preserving). */
   onEditChannelMessage?: (channelId: string, originalId: string, content: string) => void;
@@ -167,16 +168,30 @@ export interface AppShellProps {
   onLoadCommunities?: () => Promise<{list: import('../communities/communityStore').EnrolledCommunity[]; activeId: string | null}>;
   /** Switch the active community (updates the relay the app connects to). */
   onSwitchCommunity?: (id: string) => void;
+  /** Leave a community — wipes its identity + cached data on-device (irreversible). */
+  onRemoveCommunity?: (id: string) => void;
+  /** Start onboarding in ADD mode to join ANOTHER community (additive; keeps existing ones). */
+  onJoinAnotherCommunity?: () => void;
   /** Load the multi-identity key ring for the Settings identity switcher. */
   onLoadKeySlots?: () => Promise<{slots: import('../keys/keyRing').KeySlot[]; activeId: string | null}>;
   /** Switch the active identity by key-ring slot id. */
   onSwitchIdentity?: (slotId: string) => void;
   /** Start onboarding to add a new identity. */
   onAddIdentity?: () => void;
+  /** True while the "Join another community" flow runs onboarding over the live app. */
+  addCommunityMode?: boolean;
+  /** Dismiss the add-community onboarding overlay (called on cancel or after a successful join). */
+  onExitAddCommunity?: () => void;
   /** Read the user's configured Blossom upload endpoint ('' = uploads disabled). */
   onGetBlossomEndpoint?: () => string;
   /** Persist a new Blossom upload endpoint. */
   onSetBlossomEndpoint?: (url: string) => void;
+  /** Read the user's preferred external browser launch id ('' = none chosen). */
+  onGetPreferredBrowser?: () => string;
+  /** Persist the preferred external browser (package/scheme id; '' clears it). */
+  onSetPreferredBrowser?: (id: string) => void;
+  /** List installed browsers (for the Settings picker). */
+  onListBrowsers?: () => Promise<import('../browser/browserData').InstalledBrowser[]>;
   /** Read the user's Tor connection preferences (mode + advanced). */
   onGetConnectionPrefs?: () => import('../tor/torSettings').TorConnectionPrefs;
   /** Persist new Tor connection prefs AND reconnect under them. */
@@ -209,12 +224,17 @@ export interface AppShellProps {
   // ── NIP-29 managed groups ──
   groups?: import('../channels/groups').GroupSummary[];
   relaySupportsNip29?: boolean;
-  onCreateGroup?: (meta: ChannelMetadata, closed?: boolean, isPrivate?: boolean, broadcast?: boolean) => void;
+  onCreateGroup?: (meta: ChannelMetadata, closed?: boolean, isPrivate?: boolean, broadcast?: boolean) => Promise<string | null> | void;
   onJoinGroup?: (groupId: string) => void;
   onLeaveGroup?: (groupId: string) => void;
   onKickGroupMember?: (groupId: string, pubkey: string) => void;
   onAddGroupMember?: (groupId: string, pubkey: string, asAdmin: boolean) => void;
   onEditGroup?: (groupId: string, meta: import('../channels/groups').GroupMeta) => void;
+  onGetSpaceSettings?: (
+    spaceId: string,
+    kind: 'channel' | 'group',
+  ) => {settings: import('../channels/spaceRules').SpaceSettings; at: number} | null;
+  onSetSpaceSettings?: (spaceId: string, settings: import('../channels/spaceRules').SpaceSettings) => void;
   onApproveJoin?: (groupId: string, pubkey: string) => void;
   onDenyJoin?: (groupId: string, pubkey: string) => void;
   onDeleteGroup?: (groupId: string) => void;
@@ -289,6 +309,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onSubmit={props.onSubmit}
           onPromoteChannelPost={props.onPromoteChannelPost}
           onSendDm={props.onSendDm}
+          onReactDm={props.onReactDm}
           onVote={props.onVote}
           onCreateChannel={props.onCreateChannel}
           subscribedChannelIds={props.subscribedChannelIds}
@@ -336,11 +357,16 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onPostChannelComment={props.onPostChannelComment}
           onLoadCommunities={props.onLoadCommunities}
           onSwitchCommunity={props.onSwitchCommunity}
+          onRemoveCommunity={props.onRemoveCommunity}
+          onJoinAnotherCommunity={props.onJoinAnotherCommunity}
           onLoadKeySlots={props.onLoadKeySlots}
           onSwitchIdentity={props.onSwitchIdentity}
           onAddIdentity={props.onAddIdentity}
           onGetBlossomEndpoint={props.onGetBlossomEndpoint}
           onSetBlossomEndpoint={props.onSetBlossomEndpoint}
+          onGetPreferredBrowser={props.onGetPreferredBrowser}
+          onSetPreferredBrowser={props.onSetPreferredBrowser}
+          onListBrowsers={props.onListBrowsers}
           onGetConnectionPrefs={props.onGetConnectionPrefs}
           onApplyConnectionPrefs={props.onApplyConnectionPrefs}
           tagPolicy={props.tagPolicy}
@@ -363,6 +389,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onKickGroupMember={props.onKickGroupMember}
           onAddGroupMember={props.onAddGroupMember}
           onEditGroup={props.onEditGroup}
+          onGetSpaceSettings={props.onGetSpaceSettings}
+          onSetSpaceSettings={props.onSetSpaceSettings}
           onApproveJoin={props.onApproveJoin}
           onDenyJoin={props.onDenyJoin}
           onDeleteGroup={props.onDeleteGroup}
@@ -392,5 +420,29 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   // The active screen is rendered directly. Connection status is shown NON-BLOCKING by each
   // screen itself (onboarding's StatusRow/ConnectingStep; the feed's tappable offline banner), so
   // the user can browse the cached feed while Tor connects in the background.
-  return <>{renderScreen()}</>;
+  //
+  // "Join another community" runs onboarding in ADD mode as a full-screen overlay ABOVE the live
+  // feed (the user is already enrolled, so the normal enrolled→feed route can't reach onboarding).
+  // On finish (or cancel) it dismisses via onExitAddCommunity; a successful join has already
+  // switched the runtime to the new community, so the feed underneath is already the new one.
+  return (
+    <>
+      {renderScreen()}
+      {props.addCommunityMode && (
+        <OnboardingScreen
+          mode="add"
+          onDone={props.onExitAddCommunity}
+          connection={props.connection}
+          torBootstrap={props.torBootstrap}
+          onRetryTor={props.onRetryTor}
+          onEnroll={props.onEnroll}
+          onAutoExchange={props.onAutoExchange}
+          incomingJoinCode={props.incomingJoinCode}
+          onJoinCodeConsumed={props.onJoinCodeConsumed}
+          onGetConnectionPrefs={props.onGetConnectionPrefs}
+          onApplyConnectionPrefs={props.onApplyConnectionPrefs}
+        />
+      )}
+    </>
+  );
 }

@@ -12,6 +12,7 @@ import {GradientAvatar} from '../../../ui/GradientAvatar';
 import {decodeNameHeader} from '../../../profile/displayName';
 import {paragraphAlign} from '../../../ui/textDirection';
 import {colors, ctAvatar, ctWeight} from '../../tokens';
+import type {EmojiTally} from '../../reactions';
 
 const BODY = 15.5;
 const LINE = 21.7; // 15.5 × 1.4
@@ -28,6 +29,12 @@ export function ChatBubble({
   onPressSender,
   /** ⋯ More button beside the bubble. Omit to hide. */
   onMenu,
+  /** Reaction tallies shown under the bubble (any-emoji, groups/DMs). */
+  reactions,
+  /** Tap an existing reaction chip to add/remove that emoji. */
+  onReactEmoji,
+  /** Long-press a reaction chip to see who reacted. */
+  onShowReactors,
 }: {
   mine: boolean;
   content: string;
@@ -37,11 +44,32 @@ export function ChatBubble({
   quote?: React.ReactNode;
   onPressSender?: () => void;
   onMenu?: () => void;
+  reactions?: EmojiTally[];
+  onReactEmoji?: (emoji: string) => void;
+  onShowReactors?: () => void;
 }): React.JSX.Element {
   const more = onMenu ? (
     <Pressable style={s.more} hitSlop={6} onPress={onMenu} accessibilityLabel="message actions">
       <Text style={s.moreDots}>⋯</Text>
     </Pressable>
+  ) : null;
+
+  const chips = reactions && reactions.length > 0 ? (
+    <View style={[s.reactRow, mine && s.reactRowMine]}>
+      {reactions.map(r => (
+        <Pressable
+          key={r.emoji}
+          style={[s.reactChip, r.mine && s.reactChipMine]}
+          hitSlop={4}
+          disabled={!onReactEmoji && !onShowReactors}
+          onPress={onReactEmoji ? () => onReactEmoji(r.emoji) : undefined}
+          onLongPress={onShowReactors}
+          accessibilityLabel={`reaction-${r.emoji}-${r.count}`}>
+          <Text style={s.reactEmoji}>{r.emoji}</Text>
+          {r.count > 1 ? <Text style={s.reactCount}>{r.count}</Text> : null}
+        </Pressable>
+      ))}
+    </View>
   ) : null;
 
   // Align the TEXT inside the bubble to its own first-strong direction (decoded past the identity
@@ -53,9 +81,12 @@ export function ChatBubble({
     return (
       <View style={s.mineRow}>
         {more}
-        <View style={[s.bubble, s.mine]}>
-          {quote ? <View style={s.quote}>{quote}</View> : null}
-          <RichText content={content} style={[s.textMine, bodyAlign]} />
+        <View style={s.mineCol}>
+          <View style={[s.bubble, s.mine]}>
+            {quote ? <View style={s.quote}>{quote}</View> : null}
+            <RichText content={content} style={[s.textMine, bodyAlign]} />
+          </View>
+          {chips}
         </View>
       </View>
     );
@@ -73,6 +104,7 @@ export function ChatBubble({
           {quote ? <View style={s.quote}>{quote}</View> : null}
           <RichText content={content} style={[s.text, bodyAlign]} />
         </View>
+        {chips}
       </View>
       {more}
     </View>
@@ -92,4 +124,21 @@ const s = StyleSheet.create({
   textMine: {color: colors.onAccent, fontSize: BODY, lineHeight: LINE},
   more: {paddingHorizontal: 2, paddingBottom: 4},
   moreDots: {color: colors.textMuted, fontSize: 16, lineHeight: 16},
+  mineCol: {alignItems: 'flex-end', minWidth: 0, flexShrink: 1},
+  reactRow: {flexDirection: 'row', flexWrap: 'wrap', gap: 4, marginTop: 4},
+  reactRowMine: {justifyContent: 'flex-end'},
+  reactChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 999,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  reactChipMine: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
+  reactEmoji: {fontSize: 13},
+  reactCount: {fontSize: 11, color: colors.textSecondary, fontWeight: ctWeight.semibold},
 });

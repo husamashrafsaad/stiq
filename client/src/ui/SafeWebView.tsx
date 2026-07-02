@@ -8,17 +8,20 @@
  * cost of full rendering; the IP stays behind Tor.)
  *
  * FALLBACK: reader-mode. The page is fetched ONCE over Tor (MediaService.readPage) and only its
- * extracted text + title are shown — no live page, no subresource requests, no scripts. This is
- * the automatic fallback when the proxy is unavailable, and the ONLY mode on iOS (WKWebView can't
- * be SOCKS-proxied). The user can also switch to it manually.
+ * extracted text + title are shown — no live page, no subresource requests, no scripts. This is the
+ * AUTOMATIC fallback when the proxy is unavailable, and the ONLY mode on iOS (WKWebView can't be
+ * SOCKS-proxied). There is no manual reader toggle.
  *
- * HAND-OFF: "Open in my browser" hands the link to the system browser — the ONE sanctioned
- * clearnet exit, behind an explicit warning that it leaves Tor and reveals the real IP. Vetting
- * the page here does NOT make that hand-off anonymous; the two are orthogonal, so the warning
- * names the IP-exposure consequence rather than implying "safe".
+ * MEMORY: cookies/logins persist across opens for a short window (~1h, browserSession) so a site
+ * stays logged in; at rollover (or the manual ⟳ button) on-device data is wiped and the Tor exit
+ * identity rotated. Within a window the visits share one exit; across windows they don't.
  *
- * The nav bar always shows the TRUE final destination (after redirects) and whether it stays
- * inside Tor (onion) or egresses via an exit node (clearnet), plus a punycode warning.
+ * HAND-OFF: "Open in my browser" steers to Tor Browser. An installed Tor browser is used directly
+ * (stays over Tor); a chosen non-Tor default turns the button red and warns it leaves Tor before
+ * opening; with nothing set, a sheet offers to install Tor Browser or pick one in Settings.
+ *
+ * The nav bar always shows the TRUE final destination (after redirects) and whether it stays inside
+ * Tor (onion), plus a punycode/lookalike-domain warning.
  */
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {
@@ -44,24 +47,25 @@ import {buildAutofillJs, CAPTURE_JS, parseCaptureMessage, type CapturedCredentia
 import {getLinkChecker} from '../safebrowsing/service';
 import type {ThreatVerdict} from '../safebrowsing/check';
 import {registerSafeLinkHost} from './safeLink';
+import {getPreferredBrowser} from '../browser/browserSettings';
+import {noteBrowserOpen, resetBrowserWindow} from '../browser/browserSession';
+import {
+  installedTorBrowser,
+  openInBrowser,
+  clearBrowsingData,
+  rotateBrowserIdentity,
+} from '../browser/browserData';
 
 interface WebProxyNative {
   setProxy(host: string, port: number): Promise<boolean>;
   clearProxy(): Promise<void>;
-  /** Whether an external app (e.g. Tor Browser) is installed. */
-  isAppInstalled(pkg: string): Promise<boolean>;
-  /** Launch a URL in a specific external app (ACTION_VIEW + setPackage). */
-  openInApp(url: string, pkg: string): Promise<boolean>;
 }
 
-// Tor Browser for Android (stable + alpha). Opening a link there is the one external hand-off that
-// KEEPS the visit over Tor — the real IP stays hidden. (Orbot is a Tor VPN, not a browser.)
-const TOR_BROWSER_PACKAGES = ['org.torproject.torbrowser', 'org.torproject.torbrowser_alpha'];
-
 // react-native-webview types WebView as a plain FunctionComponent (no ref), but at runtime it
-// forwards a ref exposing injectJavaScript. Re-type it so we can drive autofill imperatively.
+// forwards a ref exposing injectJavaScript + reload. Re-type it so we can drive both imperatively.
 interface WebViewHandle {
   injectJavaScript(js: string): void;
+  reload(): void;
 }
 const RefWebView = WebView as unknown as React.ForwardRefExoticComponent<
   WebViewProps & React.RefAttributes<WebViewHandle>
@@ -81,7 +85,7 @@ type ReaderState =
   | {phase: 'ready'; article: ReadableArticle; finalUrl: string}
   | {phase: 'error'; reason: string};
 
-export function SafeWebView({url, onClose}: SafeWebViewProps): React.JSX.Element {
+function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
   // Full page over Tor is the primary renderer; reader-mode is the fallback (and the only iOS
   // mode). READER_MODE_DEFAULT forces reader-only when set.
   const [mode, setMode] = useState<Mode>(() =>
@@ -94,9 +98,13 @@ export function SafeWebView({url, onClose}: SafeWebViewProps): React.JSX.Element
   );
   const [reader, setReader] = useState<ReaderState>({phase: 'loading'});
   const [proxyReady, setProxyReady] = useState(false);
+  // Spinner over the WebView while the page itself is loading (distinct from the Tor-routing spinner).
+  const [webLoading, setWebLoading] = useState(true);
   const [finalUrl, setFinalUrl] = useState(url);
-  // The clearnet hand-off confirmation (opening in the system browser leaves Tor).
-  const [confirmExternal, setConfirmExternal] = useState(false);
+  // External hand-off overlay: 'warn' = leaving-Tor confirm (a non-Tor default is set); 'choose' =
+  // no browser chosen yet (install Tor / pick one in Settings). Null = no overlay.
+  const [handoff, setHandoff] = useState<null | 'warn' | 'choose'>(null);
+  const [showOtherTor, setShowOtherTor] = useState(false);
 
   // Password-vault autofill + Safe Browsing state.
   const webRef = useRef<WebViewHandle>(null);
@@ -106,12 +114,13 @@ export function SafeWebView({url, onClose}: SafeWebViewProps): React.JSX.Element
   const [fillMsg, setFillMsg] = useState('');
   const [verdict, setVerdict] = useState<ThreatVerdict | null>(null);
   const [threatDismissed, setThreatDismissed] = useState(false);
-  // Which Tor Browser package (if any) is installed — drives the external hand-off options.
+  // External browser resolution: an installed Tor browser (forced default, always wins) and/or the
+  // user's chosen non-Tor default from Settings.
   const [torBrowserPkg, setTorBrowserPkg] = useState<string | null>(null);
+  const preferredPkg = getPreferredBrowser();
 
   const info = classifyUrl(finalUrl);
   const homograph = detectHomograph(info.host);
-  const canFullPage = Platform.OS === 'android' && ALLOW_FULL_PAGE_WEBVIEW && info.kind !== 'invalid';
 
   // Reader-mode fetch over Tor.
   useEffect(() => {
@@ -196,25 +205,12 @@ export function SafeWebView({url, onClose}: SafeWebViewProps): React.JSX.Element
     };
   }, [url]);
 
-  // Detect Tor Browser so the external hand-off can offer to open there (stays over Tor).
+  // Detect an installed Tor browser so the hand-off can open there directly (stays over Tor).
   useEffect(() => {
-    const proxy = webProxy();
-    if (!proxy?.isAppInstalled) {
-      return;
-    }
     let live = true;
-    void (async () => {
-      for (const pkg of TOR_BROWSER_PACKAGES) {
-        try {
-          if (await proxy.isAppInstalled(pkg)) {
-            if (live) setTorBrowserPkg(pkg);
-            return;
-          }
-        } catch {
-          /* package not visible / not installed */
-        }
-      }
-    })();
+    void installedTorBrowser().then(id => {
+      if (live) setTorBrowserPkg(id);
+    });
     return () => {
       live = false;
     };
@@ -225,27 +221,43 @@ export function SafeWebView({url, onClose}: SafeWebViewProps): React.JSX.Element
     onClose();
   };
 
-  // External hand-off targets. Tor Browser keeps the visit over Tor (real IP hidden); the default
-  // browser reveals the real IP (the option says so). "Get Tor Browser" points at the Play listing,
-  // falling back to the download page.
-  const openInTorBrowser = (): void => {
-    setConfirmExternal(false);
-    const proxy = webProxy();
-    if (torBrowserPkg && proxy?.openInApp) {
-      proxy.openInApp(finalUrl, torBrowserPkg).catch(() => {
-        void Linking.openURL(finalUrl).catch(() => undefined);
-      });
+  // Manual reset: wipe on-device browsing data, rotate the Tor exit identity, restart the memory
+  // window, and reload the page fresh. Same effect as the automatic ~1h rollover, on demand.
+  const newIdentity = async (): Promise<void> => {
+    await clearBrowsingData();
+    rotateBrowserIdentity();
+    resetBrowserWindow(Date.now());
+    setWebLoading(true);
+    webRef.current?.reload();
+  };
+
+  // "Open in my browser" resolution. A Tor browser (if installed) always wins and opens directly. A
+  // chosen non-Tor default routes through an explicit "leaving Tor" warning. Nothing set → the
+  // choose sheet (install Tor / pick a browser in Settings).
+  const openExternalPress = (): void => {
+    if (torBrowserPkg) {
+      void openInBrowser(finalUrl, torBrowserPkg);
+    } else if (preferredPkg) {
+      setHandoff('warn');
+    } else {
+      setHandoff('choose');
     }
   };
-  const getTorBrowser = (): void => {
-    setConfirmExternal(false);
+  const confirmNonTor = (): void => {
+    setHandoff(null);
+    if (preferredPkg) void openInBrowser(finalUrl, preferredPkg);
+  };
+  const installTorBrowser = (): void => {
+    setHandoff(null);
     void Linking.openURL('market://details?id=org.torproject.torbrowser').catch(() =>
       Linking.openURL('https://www.torproject.org/download/').catch(() => undefined),
     );
   };
-  const openInDefaultBrowser = (): void => {
-    setConfirmExternal(false);
-    void Linking.openURL(finalUrl).catch(() => undefined);
+  const installTorAlpha = (): void => {
+    setHandoff(null);
+    void Linking.openURL('market://details?id=org.torproject.torbrowser_alpha').catch(() =>
+      Linking.openURL('https://www.torproject.org/download/alpha/').catch(() => undefined),
+    );
   };
 
   // Autofill a saved login if the vault is already unlocked (no prompt).
@@ -259,6 +271,7 @@ export function SafeWebView({url, onClose}: SafeWebViewProps): React.JSX.Element
   }, []);
 
   const handleLoadEnd = (e: {nativeEvent: {url?: string}}): void => {
+    setWebLoading(false);
     const host = classifyUrl(e.nativeEvent.url ?? finalUrl).host || navHost;
     setNavHost(host);
     tryAutofill(host);
@@ -304,8 +317,7 @@ export function SafeWebView({url, onClose}: SafeWebViewProps): React.JSX.Element
   };
 
   return (
-    <Modal visible animationType="slide" onRequestClose={close}>
-      <View style={s.container}>
+    <View style={s.container}>
       {/* Nav bar */}
       <View style={s.navBar}>
         <Pressable style={s.closeBtn} onPress={close} hitSlop={8}>
@@ -317,12 +329,19 @@ export function SafeWebView({url, onClose}: SafeWebViewProps): React.JSX.Element
           </Text>
           <Text style={s.modeText}>{mode === 'reader' ? 'reader' : 'full page'}</Text>
         </View>
-        <View style={s.navSpacer} />
+        {mode === 'fullpage' ? (
+          <Pressable style={s.closeBtn} onPress={() => void newIdentity()} hitSlop={8}>
+            <Text style={s.closeText}>⟳</Text>
+          </Pressable>
+        ) : (
+          <View style={s.navSpacer} />
+        )}
       </View>
 
-      {/* Destination warning banner */}
-      {info.kind === 'clearnet' && (
-        <Text style={s.warnBanner}>Leaves Tor via an exit node{homograph.suspicious ? ' · ⚠ lookalike domain' : ''}</Text>
+      {/* Only warn about a spoofable lookalike (punycode/IDN) domain — the routine clearnet banner
+          was removed. Onion destinations still get a positive "stays inside Tor" note. */}
+      {homograph.suspicious && (
+        <Text style={s.warnBanner}>⚠ Lookalike domain — this may impersonate another site</Text>
       )}
       {info.kind === 'onion' && <Text style={s.onionBanner}>Stays inside Tor (onion service)</Text>}
 
@@ -330,30 +349,38 @@ export function SafeWebView({url, onClose}: SafeWebViewProps): React.JSX.Element
       {mode === 'reader' ? (
         <ReaderBody state={reader} />
       ) : proxyReady ? (
-        <RefWebView
-          ref={webRef}
-          source={{uri: finalUrl}}
-          incognito
-          cacheEnabled={false}
-          cacheMode="LOAD_NO_CACHE"
-          javaScriptEnabled
-          domStorageEnabled
-          thirdPartyCookiesEnabled={false}
-          sharedCookiesEnabled={false}
-          allowFileAccess={false}
-          allowFileAccessFromFileURLs={false}
-          allowUniversalAccessFromFileURLs={false}
-          geolocationEnabled={false}
-          mediaPlaybackRequiresUserAction
-          originWhitelist={['https://*', 'http://*']}
-          setSupportMultipleWindows={false}
-          userAgent="Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0"
-          onShouldStartLoadWithRequest={(req: {url: string}) => /^https?:\/\//i.test(req.url)}
-          injectedJavaScript={CAPTURE_JS}
-          onMessage={handleMessage}
-          onLoadEnd={handleLoadEnd}
-          style={s.webview}
-        />
+        <View style={s.webview}>
+          <RefWebView
+            ref={webRef}
+            source={{uri: finalUrl}}
+            cacheEnabled={false}
+            cacheMode="LOAD_NO_CACHE"
+            javaScriptEnabled
+            domStorageEnabled
+            thirdPartyCookiesEnabled={false}
+            sharedCookiesEnabled={false}
+            allowFileAccess={false}
+            allowFileAccessFromFileURLs={false}
+            allowUniversalAccessFromFileURLs={false}
+            geolocationEnabled={false}
+            mediaPlaybackRequiresUserAction
+            originWhitelist={['https://*', 'http://*']}
+            setSupportMultipleWindows={false}
+            userAgent="Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0"
+            onShouldStartLoadWithRequest={(req: {url: string}) => /^https?:\/\//i.test(req.url)}
+            injectedJavaScript={CAPTURE_JS}
+            onMessage={handleMessage}
+            onLoadStart={() => setWebLoading(true)}
+            onLoadEnd={handleLoadEnd}
+            style={s.webview}
+          />
+          {webLoading && (
+            <View style={s.loadingOverlay}>
+              <ActivityIndicator color={colors.accent} size="large" />
+              <Text style={s.hint}>Loading…</Text>
+            </View>
+          )}
+        </View>
       ) : (
         <View style={s.center}>
           <ActivityIndicator color={colors.accent} size="large" />
@@ -385,22 +412,20 @@ export function SafeWebView({url, onClose}: SafeWebViewProps): React.JSX.Element
 
       {fillMsg ? <Text style={s.fillMsg}>{fillMsg}</Text> : null}
 
-      {/* Action bar: fill a saved login, switch renderer (full page ⇄ reader), clearnet hand-off. */}
+      {/* Action bar: fill a saved login + external hand-off. The hand-off button turns red when the
+          chosen default is a non-Tor browser (tapping it warns you're leaving Tor). */}
       <View style={s.actionBar}>
         {hasVault && mode === 'fullpage' && (
           <Pressable style={s.actionBtn} onPress={() => void handleFill()}>
             <Text style={s.actionText}>🔑 Fill</Text>
           </Pressable>
         )}
-        {canFullPage && (
-          <Pressable
-            style={s.actionBtn}
-            onPress={() => setMode(m => (m === 'reader' ? 'fullpage' : 'reader'))}>
-            <Text style={s.actionText}>{mode === 'reader' ? '🌐 Full page' : '📄 Reader view'}</Text>
-          </Pressable>
-        )}
-        <Pressable style={s.actionBtn} onPress={() => setConfirmExternal(true)}>
-          <Text style={s.actionText}>Open in my browser ↗</Text>
+        <Pressable
+          style={[s.actionBtn, !torBrowserPkg && preferredPkg ? s.actionBtnDanger : null]}
+          onPress={openExternalPress}>
+          <Text style={[s.actionText, !torBrowserPkg && preferredPkg ? s.actionTextDanger : null]}>
+            Open in my browser
+          </Text>
         </Pressable>
       </View>
 
@@ -427,42 +452,63 @@ export function SafeWebView({url, onClose}: SafeWebViewProps): React.JSX.Element
         </View>
       )}
 
-      {/* External hand-off. Tor Browser keeps the visit over Tor (real IP hidden); the default
-          browser reveals the real IP. Also an absolute-fill overlay, never a nested Modal. */}
-      {confirmExternal && (
+      {/* Leaving-Tor confirmation — shown when a NON-Tor default browser is set. */}
+      {handoff === 'warn' && (
+        <View style={s.sheetOverlay}>
+          <View style={s.confirmCard}>
+            <Text style={s.confirmTitle}>Leave Tor?</Text>
+            <Text style={s.confirmBody}>
+              Opening <Text style={s.confirmHost}>{prettyDomain(finalUrl)}</Text> in your chosen
+              browser leaves Tor — the site will see your real IP address.
+            </Text>
+            <View style={s.confirmActions}>
+              <Pressable style={s.confirmGo} onPress={() => setHandoff(null)}>
+                <Text style={s.confirmGoText}>Stay in stiq</Text>
+              </Pressable>
+              <Pressable style={[s.confirmStay, s.confirmStayDanger]} onPress={confirmNonTor}>
+                <Text style={s.confirmStayText}>Leave Tor</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      )}
+
+      {/* No external browser chosen yet — steer to Tor Browser; offer other Tor browsers + Settings. */}
+      {handoff === 'choose' && (
         <View style={s.sheetOverlay}>
           <View style={s.confirmCard}>
             <Text style={s.confirmTitle}>Open outside stiq</Text>
             <Text style={s.confirmBody}>
-              You're viewing <Text style={s.confirmHost}>{prettyDomain(finalUrl)}</Text> privately
-              inside stiq, over Tor. Where would you like to open it?
+              Install Tor Browser to open links without leaving Tor — your real IP stays hidden.
             </Text>
 
-            {torBrowserPkg ? (
-              <Pressable style={[s.extBtn, s.extBtnRec]} onPress={openInTorBrowser}>
-                <Text style={s.extBtnTitle}>🧅 Open in Tor Browser</Text>
-                <Text style={s.extBtnSub}>Recommended — stays anonymous over Tor.</Text>
-              </Pressable>
-            ) : (
-              <Pressable style={[s.extBtn, s.extBtnRec]} onPress={getTorBrowser}>
-                <Text style={s.extBtnTitle}>🧅 Get Tor Browser</Text>
-                <Text style={s.extBtnSub}>The anonymous browser — recommended for opening links.</Text>
+            <Pressable style={[s.extBtn, s.extBtnRec]} onPress={installTorBrowser}>
+              <Text style={s.extBtnTitle}>🧅 Install Tor Browser</Text>
+              <Text style={s.extBtnSub}>Recommended — keeps every visit anonymous over Tor.</Text>
+            </Pressable>
+
+            <Pressable style={s.extToggle} onPress={() => setShowOtherTor(v => !v)}>
+              <Text style={s.extToggleText}>{showOtherTor ? '▾' : '▸'} Other Tor browsers</Text>
+            </Pressable>
+            {showOtherTor && (
+              <Pressable style={s.extBtn} onPress={installTorAlpha}>
+                <Text style={s.extBtnTitle}>🧅 Tor Browser (Alpha)</Text>
+                <Text style={s.extBtnSub}>The alpha channel of Tor Browser for Android.</Text>
               </Pressable>
             )}
 
-            <Pressable style={s.extBtn} onPress={openInDefaultBrowser}>
-              <Text style={s.extBtnTitle}>Open in default browser</Text>
-              <Text style={[s.extBtnSub, s.extBtnWarn]}>⚠ Leaves Tor — the site sees your real IP.</Text>
+            <Pressable style={s.extBtn} onPress={() => { setHandoff(null); close(); }}>
+              <Text style={s.extBtnTitle}>Choose a browser in Settings</Text>
+              <Text style={s.extBtnSub}>Settings → Browser. Non-Tor browsers leave Tor.</Text>
             </Pressable>
 
-            <Pressable style={[s.confirmStay, s.extCancel]} onPress={() => setConfirmExternal(false)}>
+            <Pressable style={[s.confirmStay, s.extCancel]} onPress={() => setHandoff(null)}>
               <Text style={s.confirmStayText}>Stay in stiq</Text>
             </Pressable>
           </View>
         </View>
       )}
-      </View>
-    </Modal>
+    </View>
   );
 }
 
@@ -513,7 +559,7 @@ const s = StyleSheet.create({
     gap: space.sm,
   },
   closeBtn: {width: 32, height: 32, alignItems: 'center', justifyContent: 'center'},
-  closeText: {color: colors.textSecondary, fontSize: typeScale.body},
+  closeText: {color: colors.textSecondary, fontSize: 18, lineHeight: 32, textAlign: 'center', textAlignVertical: 'center'},
   domainPill: {
     flex: 1,
     backgroundColor: colors.surfaceAlt,
@@ -564,11 +610,12 @@ const s = StyleSheet.create({
     borderRadius: radius.pill,
     paddingVertical: 12,
     alignItems: 'center',
+    justifyContent: 'center',
     backgroundColor: colors.surfaceAlt,
     borderWidth: 1,
     borderColor: colors.border,
   },
-  actionText: {color: colors.textPrimary, fontSize: typeScale.caption, fontWeight: weight.semibold},
+  actionText: {color: colors.textPrimary, fontSize: typeScale.caption, fontWeight: weight.semibold, textAlign: 'center'},
 
   confirmBackdrop: {flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', alignItems: 'center', justifyContent: 'center', padding: space.lg},
   confirmCard: {width: '100%', maxWidth: 360, backgroundColor: colors.surface, borderRadius: radius.lg, padding: space.lg, borderWidth: 1, borderColor: colors.border},
@@ -596,21 +643,96 @@ const s = StyleSheet.create({
   extBtnSub: {color: colors.textMuted, fontSize: typeScale.caption, marginTop: 2},
   extBtnWarn: {color: colors.warning},
   extCancel: {marginTop: space.md},
+  extToggle: {paddingVertical: 8, paddingHorizontal: 4, marginTop: space.sm},
+  extToggleText: {color: colors.textSecondary, fontSize: typeScale.caption, fontWeight: weight.semibold},
+  loadingOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: space.sm,
+    backgroundColor: colors.bg,
+  },
+  actionBtnDanger: {borderColor: colors.danger},
+  actionTextDanger: {color: colors.danger},
+  confirmStayDanger: {backgroundColor: colors.danger},
 });
 
 /**
- * The single app-root host for the private browser. Mounted once in App.tsx (a sibling of AppShell),
- * so SafeWebView is never nested inside another screen's Modal — which is what made "Open link"
- * silently do nothing from channels/sheets. Driven by openSafeLink() from anywhere in the tree.
+ * Error boundary for the private-browser body, rendered INSIDE the always-mounted host Modal. If the
+ * body throws during render (e.g. a service unbound at open time), this shows a visible, dismissible
+ * error inside the Modal instead of a silent blank — so an open failure can never be invisible again.
  */
-export function SafeLinkHost(): React.JSX.Element | null {
+class SafeLinkErrorBoundary extends React.Component<
+  {onClose: () => void; children: React.ReactNode},
+  {message: string | null}
+> {
+  override state: {message: string | null} = {message: null};
+  static getDerivedStateFromError(error: unknown): {message: string} {
+    return {message: error instanceof Error ? error.message : 'Unknown error'};
+  }
+  override render(): React.ReactNode {
+    if (this.state.message !== null) {
+      return (
+        <View style={s.container}>
+          <View style={s.navBar}>
+            <Pressable style={s.closeBtn} onPress={this.props.onClose} hitSlop={8}>
+              <Text style={s.closeText}>✕</Text>
+            </Pressable>
+            <View style={s.domainPill}>
+              <Text style={s.domainText} numberOfLines={1}>Couldn’t open link</Text>
+            </View>
+            <View style={s.navSpacer} />
+          </View>
+          <View style={s.center}>
+            <Text style={s.errorText}>Something went wrong opening this link.</Text>
+            <Text style={s.hint}>{this.state.message}</Text>
+          </View>
+        </View>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+/**
+ * The single app-root host for the private browser. Mounted once in App.tsx (a sibling of AppShell)
+ * and driven by openSafeLink() from anywhere in the tree.
+ *
+ * CRITICAL (Android/Paper): the <Modal> is kept PERMANENTLY MOUNTED and only its `visible` prop (and
+ * the heavyweight body) toggles. On the old RN architecture each <Modal> is a separate Android Dialog
+ * window, and ReactModalHostView fires the native Dialog.show ONLY on a false→true `visible`
+ * transition observed after the host view is attached. The previous `url ? <SafeWebView/> : null`
+ * conditionally mounted the <Modal> element ALREADY visible, so that show was dropped — the Dialog was
+ * created but never shown, which is why "Open link" silently did nothing. Mount-once-and-toggle is the
+ * same shape RemovalSheet/BanSheet use, which presents reliably on this device. The body is keyed by
+ * `url` so its Tor/reader/Safe-Browsing effects run exactly once per open and tear down on close.
+ */
+export function SafeLinkHost(): React.JSX.Element {
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
+    // On each open, advance the ~1h browser memory window. When it has lapsed (rollover), wipe
+    // on-device browsing data and rotate the Tor exit identity BEFORE the new WebView mounts, so a
+    // fresh session starts clean. Within the window, cookies/logins are reused across opens.
     registerSafeLinkHost(u => {
-      console.log('[safelink] host open', u);
+      if (u != null && noteBrowserOpen(Date.now()).rollover) {
+        void clearBrowsingData().finally(() => {
+          rotateBrowserIdentity();
+          setUrl(u);
+        });
+        return;
+      }
       setUrl(u);
     });
     return () => registerSafeLinkHost(null);
   }, []);
-  return url ? <SafeWebView url={url} onClose={() => setUrl(null)} /> : null;
+  const close = (): void => setUrl(null);
+  return (
+    <Modal visible={url != null} animationType="slide" onRequestClose={close}>
+      {url != null ? (
+        <SafeLinkErrorBoundary onClose={close}>
+          <SafeWebViewBody key={url} url={url} onClose={close} />
+        </SafeLinkErrorBoundary>
+      ) : null}
+    </Modal>
+  );
 }

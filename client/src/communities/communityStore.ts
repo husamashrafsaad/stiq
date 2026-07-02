@@ -31,6 +31,13 @@ export interface EnrolledCommunity {
   organizerPubkey?: string;
   name?: string;
   organizerLabel?: string;
+  /**
+   * Shared community key (base64), community-code v3 only. The membership secret every member holds
+   * to attribute blind posts locally while the relay stays blind. Persisted per community (in the
+   * hardware-encrypted secure store, like the rest of this record) so it survives a switch; absent
+   * for v1/v2 communities. Consumed by the blind-posting layer (branch claude/unruffled-ritchie).
+   */
+  communityKey?: string;
   /** Tag policy set by the organizer (embedded in the join code; updated live via kind-30078). */
   tagPolicy?: TagPolicy;
   /** Organizer-defined post labels (updated live via kind-30078 d=stiq:labels). */
@@ -80,6 +87,7 @@ export function toEnrolledCommunity(c: Community): EnrolledCommunity {
     organizerPubkey: c.organizerPubkey,
     name: c.name,
     organizerLabel: c.organizerLabel,
+    communityKey: c.communityKey,
     tagPolicy: c.tagPolicy,
   };
 }

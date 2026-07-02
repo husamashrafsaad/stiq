@@ -25,8 +25,6 @@ import {BlindSigner} from '../blind/blindSigner';
 import {
   setCommunityKeyStorage,
   setActiveCommunityKey,
-  loadCommunityKey as loadStoredCommunityKey,
-  storeCommunityKey,
   decodeCommunityKey,
 } from '../blind/communityKey';
 import {clearAuthorCache, resolveAuthorPubkey} from '../blind/identity';
@@ -38,14 +36,29 @@ import type {RelaySocket} from '../nostr/socket';
 import {KeyStore, type SecureStorage} from '../keys/keystore';
 import {KeyRing, newSlotId, type KeySlot} from '../keys/keyRing';
 import {wipeEncryptedCache} from '../nostr/sqliteFactory';
-import type {EventStore} from '../nostr/store';
+import {SwappableEventStore, type EventStore} from '../nostr/store';
+import {migrateToSlots} from './migration';
+import {reloadBlocklistFor} from '../dm/blocklist';
+import {
+  LEGACY_DM_SENT,
+  LEGACY_DM_REACTIONS,
+  LEGACY_IDENTITY_AT_ITEM,
+  dmSentKey,
+  dmReactionsKey,
+  identityAtKey,
+  credTokenKey,
+  credSigKey,
+  identityRelayKey,
+} from './workspaceKeys';
 
 /** Narrow interface used to detect whether a store supports per-kind version counters. */
 type StoreWithVersion = {versionOf(kinds: readonly number[]): number};
-import {buildFeed, type Feed, type FeedItem} from '../feed/feed';
+import {buildFeed, clearItemCache, type Feed, type FeedItem} from '../feed/feed';
 import {publishPost, publishArticle, type Signer} from '../feed/compose';
 import {MediaSettingsStore} from '../media/mediaSettings';
 import {TorSettingsStore, type TorConnectionPrefs} from '../tor/torSettings';
+import {BrowserSettingsStore} from '../browser/browserSettings';
+import {BrowserSessionStore} from '../browser/browserSession';
 import type {ImageMeta} from '../nostr/imeta';
 import type {PostLabel} from '../feed/labels';
 import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
@@ -61,6 +74,15 @@ import {
 } from '../profile/displayName';
 import {GradientStore} from '../profile/gradientIdentity';
 import type {GradientSpec} from '../media/gradient';
+import {decodeGradient} from '../media/gradient';
+import {
+  buildIdentityBeacon,
+  encodeProfilePayload,
+  decodeProfilePayload,
+  hasIdentityToPublish,
+  D_IDENTITY_BEACON,
+  D_IDENTITY_PROFILE,
+} from '../profile/identityDoc';
 import {castVote, buildRetraction, buildGroupReaction, myVote as myVoteFor, reactionTarget, scoreReactions, type VoteDirection} from '../feed/voting';
 import {type EventRef} from '../feed/comments';
 import {
@@ -68,10 +90,12 @@ import {
   broadcastToChannel as signChannelMessage,
   buildChannelMessageEdit,
   buildChannelEdit,
+  channelCoord,
   channelMessages,
   channelMessageEpoch,
   messageChannelId,
   parseChannel,
+  getChannel,
   type Channel,
   type ChannelMetadata,
 } from '../channels/channels';
@@ -85,6 +109,7 @@ import {
 import {
   GroupKind,
   buildGroupCreate,
+  buildOptimisticGroupState,
   buildGroupChat,
   buildGroupChatEdit,
   buildGroupJoinRequest,
@@ -111,6 +136,13 @@ import {
   type GroupState,
 } from '../channels/groups';
 import {withPromotedTag} from '../channels/promote';
+import {
+  getSpaceSettings as readSpaceSettingsDoc,
+  buildSpaceSettings,
+  DEFAULT_SPACE_RULE_SET,
+  type SpaceSettings,
+} from '../channels/spaceRules';
+import {spaceAutoHidden, type SpaceAutoModConfig} from '../moderation/spaceAutoModeration';
 import {loadJoinedGroups, saveJoinedGroups} from '../channels/groupMembership';
 import {
   loadEncryptedSpaces,
@@ -129,7 +161,7 @@ import {
   type SpaceKey,
 } from '../channels/groupCrypto';
 import {Kind} from '../nostr/events';
-import {buildConversations, type Conversation} from '../dm/conversations';
+import {buildConversations, attachDmReactions, type Conversation, type DmReactionRecord} from '../dm/conversations';
 import type {DirectMessage} from '../dm/dm';
 import {nip19} from 'nostr-tools';
 import {MODERATOR_NPUBS, moderatorPubkeySet, isModerator} from '../moderation/moderators';
@@ -207,7 +239,7 @@ import {
 import {bannedAuthors, bannedMembers, type BannedMember} from '../moderation/bans';
 import {pendingReports, type PendingReport} from '../moderation/queue';
 import {moderatorHides, isModeratorHidden} from '../moderation/filter';
-import {buildModLog, type ModLogEntry} from '../moderation/modlog';
+import {buildModLog, type ModLogEntry, type SpaceAutoContext} from '../moderation/modlog';
 import {moderationOverlay, type ModerationOverlay} from '../moderation/modActions';
 import {buildMuteList, blockedPubkeys, ownerReportedIds, channelOwnerOf} from '../moderation/ownerComments';
 import {buildProfile, type Profile} from '../profile/profile';
@@ -259,6 +291,20 @@ export interface AppRuntimeDeps {
    * completes (NIP-77 negentropy or the legacy feed REQ). Absent / disconnected → no-op.
    */
   resyncFeed?: () => Promise<void>;
+  /**
+   * Build a fresh per-community event store for community `cid` (null = the un-enrolled default).
+   * Provided when `store` is a {@link SwappableEventStore}; the runtime calls this on init and on a
+   * community switch to open that community's own encrypted DB, then swaps it in. Absent → the
+   * single `store` is used as-is (tests, pre-native builds).
+   */
+  createStore?: (cid: string | null) => Promise<EventStore>;
+  /**
+   * Tear down the live relay socket + subscriptions and resolve once it's fully closed. Called at
+   * the START of a community switch — BEFORE the identity/store swap — so no in-flight relay write
+   * lands in the incoming community's store or gets signed with the new npub. The host reconnects
+   * to the new relay afterwards via its normal reconnect path.
+   */
+  onRelayTeardown?: () => Promise<void>;
 }
 
 export interface AppSnapshot {
@@ -302,7 +348,19 @@ export interface AppSnapshot {
 }
 
 export class AppRuntime {
-  private readonly identity: Identity | null;
+  /**
+   * The active identity. Reassigned on a community switch (each community binds its own KeyRing
+   * slot, and a slot's signing key + credential are bound at construction), so it is NOT readonly.
+   */
+  private identity: Identity | null;
+  /** Active KeyRing slot id + community id — the namespace every per-community store reloads under. */
+  private activeSlotId: string | undefined;
+  private activeCid: string | undefined;
+  /**
+   * True only while a community switch is mid-flight (identity/store/caches being swapped). Gates
+   * getSnapshot() and publishOptimistic() so no read or write lands against a half-swapped runtime.
+   */
+  private switching = false;
   private readonly pins: PinVault | null;
   private readonly vault: CredentialVault | null;
   private readonly vaultSession: VaultSession | null;
@@ -341,6 +399,8 @@ export class AppRuntime {
   private ranking: RankingConfig = DEFAULT_RANKING;
   /** Organizer Nostr pubkey for the active community — used to validate kind-30078 updates. */
   private activeOrganizerPubkey: string | undefined;
+  /** Active community's shared community key (base64, v3 only) — the per-community blind-post secret. */
+  private activeCommunityKey: string | undefined;
   private inbox: Conversation[] = [];
   /**
    * Messages WE sent, keyed by recipient pubkey. A sent DM is gift-wrapped to the recipient,
@@ -348,6 +408,9 @@ export class AppRuntime {
    * send status. (In memory for the session; survives relay-driven inbox refreshes.)
    */
   private readonly sentByPeer = new Map<string, DirectMessage[]>();
+  /** My own DM reactions (I never receive my own wraps back, so track them for optimistic display).
+   * Persisted via saveDmReactions() so they survive a restart; the peer's copy lives in the wrap cache. */
+  private readonly myDmReactions: {targetRumorId: string; emoji: string}[] = [];
   /**
    * Inbox decrypt cache (audit finding #2). Gift wraps are immutable and decryption (NIP-44
    * unwrap) is expensive, yet refreshInbox ran on every incoming wrap and re-decrypted the WHOLE
@@ -395,6 +458,10 @@ export class AppRuntime {
   private readonly mediaSettings: MediaSettingsStore;
   /** User-configurable Tor connection mode (persisted; steers the connect cascade in App.tsx). */
   private readonly torSettings: TorSettingsStore;
+  /** Preferred external browser for the "Open in my browser" hand-off (persisted). */
+  private readonly browserSettings: BrowserSettingsStore;
+  /** In-app browser memory window (last-used timestamp; drives the ~1h wipe + identity rotation). */
+  private readonly browserSession: BrowserSessionStore;
 
   // ── Version-keyed caches ───────────────────────────────────────────────────────────────────────
   // These memoize expensive recomputes that run on every getSnapshot() call. Each cache is
@@ -424,7 +491,37 @@ export class AppRuntime {
    * User action correctness: any post/vote/comment calls publishOptimistic → store.save →
    * feedVer bumps → cache miss → immediate recompute. Safe.
    */
-  private _feedCache: {feedVer: number; moderatorsKey: string; myPubkey: string | undefined; autoKey: string; feed: Feed} | undefined;
+  private _feedCache: {feedVer: number; moderatorsKey: string; myPubkey: string | undefined; autoKey: string; identityVersion: number; feed: Feed} | undefined;
+
+  /**
+   * Bumped whenever the viewer's OWN relay-blind identity (display name or gradient) changes.
+   * Those edits write no Nostr event, so versionOf(FEED_KINDS) doesn't move — folding this counter
+   * into the feed-cache key forces buildFeed to re-run so the viewer's own name/gradient re-renders
+   * across their feed posts. It also cascades to the composer/settings/header self-avatars: MainScreen
+   * memoizes `myProfile` on the feed reference, so a rebuilt feed hands it a fresh gradient too.
+   */
+  private _identityVersion = 0;
+
+  /**
+   * created_at (seconds) of the newest identity (name/gradient) WE have committed locally — either
+   * a local edit or an adopted encrypted profile from another device. Guards cross-device adoption:
+   * an incoming encrypted profile is adopted only when strictly newer, so a late/stale copy can
+   * never clobber a fresher local change. Persisted so the guard survives a restart.
+   */
+  private _myIdentityAt = 0;
+
+  // ── Per-identity-slot secure-storage keys (namespaced by the active slot; legacy global before
+  //    a slot is known / on a pre-silo install). These carry SECRETS or per-identity state, so they
+  //    must never bleed across communities. ──────────────────────────────────────────────────────
+  private identityAtItem(): string {
+    return this.activeSlotId ? identityAtKey(this.activeSlotId) : LEGACY_IDENTITY_AT_ITEM;
+  }
+  private sentDmsItem(): string {
+    return this.activeSlotId ? dmSentKey(this.activeSlotId) : LEGACY_DM_SENT;
+  }
+  private dmReactionsItem(): string {
+    return this.activeSlotId ? dmReactionsKey(this.activeSlotId) : LEGACY_DM_REACTIONS;
+  }
 
   /** Kinds that buildFeed (+ buildModeratedFeed) reads from the store. */
   private static readonly FEED_KINDS = [
@@ -449,6 +546,9 @@ export class AppRuntime {
    */
   private _refreshInboxTimer: ReturnType<typeof setTimeout> | undefined;
 
+  /** Last snapshot handed out — returned as-is while a community switch is mid-flight (see getSnapshot). */
+  private _lastSnapshot: AppSnapshot | undefined;
+
   constructor(private readonly deps: AppRuntimeDeps) {
     this.outbox = new Outbox(deps.secureStorage);
     this.drafts = new DraftStore(deps.secureStorage);
@@ -456,6 +556,8 @@ export class AppRuntime {
     this.gradients = new GradientStore(deps.secureStorage);
     this.mediaSettings = new MediaSettingsStore(deps.secureStorage);
     this.torSettings = new TorSettingsStore(deps.secureStorage);
+    this.browserSettings = new BrowserSettingsStore(deps.secureStorage);
+    this.browserSession = new BrowserSessionStore(deps.secureStorage);
     // Wire private-space E2E keys to the hardware-backed secure storage (secrets — never AsyncStorage).
     // No-op when storage is absent (builds without the native keystore): private spaces just can't decrypt.
     setSpaceKeyStorage(deps.secureStorage);
@@ -511,9 +613,18 @@ export class AppRuntime {
           extra: async () => {
             await vault.clear();
             vaultSession.lock();
+            // Delete EACH community's own encrypted event-cache DB file + key (not just the legacy
+            // one wiped via cacheFile above) — read the list before clearing it.
+            for (const community of await communities.list()) {
+              await wipeEncryptedCache(duressStorage, community.id);
+            }
             await communities.clear();
+            // Wipe every identity slot's secrets: signing key + credential + bound relay.
             for (const slot of await keyRing.listSlots()) {
               await new KeyStore(duressStorage, slot.id).reset();
+              await duressStorage.removeItem(credTokenKey(slot.id));
+              await duressStorage.removeItem(credSigKey(slot.id));
+              await duressStorage.removeItem(identityRelayKey(slot.id));
             }
             await keyRing.clear();
           },
@@ -533,31 +644,89 @@ export class AppRuntime {
 
   /** Read persisted state (enrollment + outbox) and publish the first snapshot. */
   async init(): Promise<void> {
-    this.enrolled = this.identity ? await this.identity.isEnrolled() : false;
+    // Migrate a pre-silo single-community install into the per-community slot model. Idempotent and
+    // copy-not-move, so this is safe on every launch and no-ops after the first run.
+    if (this.deps.secureStorage && this.keyRing && this.communities) {
+      await migrateToSlots(this.deps.secureStorage, this.keyRing, this.communities);
+    }
+    // Resolve which identity slot + community are active and bind the Identity to that slot's key.
+    await this.resolveActiveNamespace();
+    this.rebuildIdentity();
+
+    // Device-wide settings (NOT siloed — see workspaceKeys.ts): load once.
     this.pinEnabled = await loadPinEnabled();
-    await this.loadPubkey();
-    await this.loadActiveCommunityPolicy();
-    await this.loadCommunityKey();
-    await this.outbox.load();
-    await this.displayNames.load();
-    await this.gradients.load();
     await this.mediaSettings.load();
     await this.torSettings.load();
-    await this.loadSentMessages();
-    this.joinedGroups = new Set(await loadJoinedGroups());
-    // Hydrate the LOCAL "spaces I treat as encrypted" set so isEncryptedSpace() is synchronous and
-    // outgoingSeal is fail-closed from the first render — independent of the relay's 39000.
-    await loadEncryptedSpaces();
-    // Rebuild DM conversations from persisted gift wraps so messages survive a restart.
-    // (refreshInbox emits its own snapshot; falls through to emit() below when not enrolled.)
+    await this.browserSettings.load();
+    await this.browserSession.load();
+
+    // Open the active community's own event store, then hydrate every per-community/per-identity
+    // store under the active namespace.
+    await this.swapActiveStore();
+    await this.loadWorkspaceState();
+
+    // Rebuild DM conversations from the active store's persisted gift wraps so messages survive a
+    // restart. (refreshInbox emits its own snapshot; falls through to emit() below when not enrolled.)
     if (this.enrolled) {
       await this.refreshInbox();
     }
     this.emit();
   }
 
-  /** Secure-storage key for locally-echoed sent DMs (not recoverable from gift wraps). */
-  private static readonly SENT_DMS_KEY = 'stiq.dm.sent';
+  /** Read the active KeyRing slot id + community id into the in-memory namespace pointers. */
+  private async resolveActiveNamespace(): Promise<void> {
+    this.activeSlotId = (await this.keyRing?.getActiveSlotId()) ?? undefined;
+    this.activeCid = (await this.communities?.activeId()) ?? undefined;
+  }
+
+  /** (Re)bind the Identity to the active slot's namespaced key + credential (or legacy when none). */
+  private rebuildIdentity(): void {
+    this.identity = this.deps.secureStorage
+      ? new Identity(this.deps.secureStorage, this.activeSlotId)
+      : null;
+    // The blind content signer wraps the CURRENT identity; rebuild it in lock-step so a slot swap
+    // (enrollment / community switch) never leaves it signing with a stale, wrong-slot identity
+    // (which would read no key → "no key enrolled" on the next post).
+    this.contentSigner =
+      this.identity && this.wallet ? new BlindSigner(this.identity, this.wallet) : null;
+  }
+
+  /**
+   * Point the SwappableEventStore at the active community's own encrypted DB. No-op unless a
+   * `createStore` factory is wired AND `deps.store` is swappable — tests and pre-native builds pass
+   * a plain store and use it as-is.
+   */
+  private async swapActiveStore(): Promise<void> {
+    const {createStore, store} = this.deps;
+    if (createStore && store instanceof SwappableEventStore) {
+      store.setInner(await createStore(this.activeCid ?? null));
+    }
+  }
+
+  /**
+   * Hydrate every per-community / per-identity store under the CURRENT active namespace
+   * (`activeSlotId` / `activeCid`). Shared by init() and by activateWorkspace() after a switch, so a
+   * switch reloads exactly what a cold start would for the target community — nothing carries over.
+   */
+  private async loadWorkspaceState(): Promise<void> {
+    const slotId = this.activeSlotId;
+    const cid = this.activeCid;
+    this.enrolled = this.identity ? await this.identity.isEnrolled() : false;
+    await this.loadPubkey();
+    await this.loadActiveCommunityPolicy();
+    await this.outbox.reload(cid);
+    await this.displayNames.reload(slotId, cid);
+    await this.gradients.reload(slotId, cid);
+    this.drafts.reload(slotId);
+    await reloadBlocklistFor(slotId);
+    this._myIdentityAt = await this.loadIdentityAt();
+    await this.loadSentMessages();
+    await this.loadDmReactions();
+    this.joinedGroups = new Set(await loadJoinedGroups(cid));
+    // Hydrate the LOCAL "spaces I treat as encrypted" set so isEncryptedSpace() is synchronous and
+    // outgoingSeal is fail-closed from the first render — independent of the relay's 39000.
+    await loadEncryptedSpaces(cid);
+  }
 
   /** Persist the in-memory sent-message echoes so they survive an app restart. */
   private async saveSentMessages(): Promise<void> {
@@ -565,7 +734,7 @@ export class AppRuntime {
     try {
       const obj: Record<string, DirectMessage[]> = {};
       for (const [peer, msgs] of this.sentByPeer) obj[peer] = msgs;
-      await this.deps.secureStorage.setItem(AppRuntime.SENT_DMS_KEY, JSON.stringify(obj));
+      await this.deps.secureStorage.setItem(this.sentDmsItem(), JSON.stringify(obj));
     } catch {
       // best effort
     }
@@ -581,7 +750,7 @@ export class AppRuntime {
   private async loadSentMessages(): Promise<void> {
     if (!this.deps.secureStorage) return;
     try {
-      const raw = await this.deps.secureStorage.getItem(AppRuntime.SENT_DMS_KEY);
+      const raw = await this.deps.secureStorage.getItem(this.sentDmsItem());
       if (!raw) return;
       const obj = JSON.parse(raw) as Record<string, DirectMessage[]>;
       this.sentByPeer.clear();
@@ -594,14 +763,6 @@ export class AppRuntime {
     } catch {
       // ignore corrupt cache
     }
-  }
-
-  /** Load the shared community key into memory so the feed/moderation layers can synchronously
-   *  resolve blind-post authors. Absent key ⇒ blind posts read as anonymous (host's view). */
-  private async loadCommunityKey(): Promise<void> {
-    const key = await loadStoredCommunityKey();
-    setActiveCommunityKey(key);
-    clearAuthorCache();
   }
 
   /** The signer for blind-eligible content (feed posts, comments, reactions, polls, voice). It
@@ -657,6 +818,32 @@ export class AppRuntime {
     return this.wallet ? this.wallet.count() : 0;
   }
 
+  /** Persist my DM reactions so they survive a restart (the peer's copy lives in the wrap cache). */
+  private async saveDmReactions(): Promise<void> {
+    if (!this.deps.secureStorage) return;
+    try {
+      await this.deps.secureStorage.setItem(this.dmReactionsItem(), JSON.stringify(this.myDmReactions));
+    } catch {
+      // best effort
+    }
+  }
+
+  /** Restore my persisted DM reactions on startup. */
+  private async loadDmReactions(): Promise<void> {
+    if (!this.deps.secureStorage) return;
+    try {
+      const raw = await this.deps.secureStorage.getItem(this.dmReactionsItem());
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as {targetRumorId?: string; emoji?: string}[];
+      this.myDmReactions.length = 0;
+      for (const r of parsed) {
+        if (r?.targetRumorId && r?.emoji) this.myDmReactions.push({targetRumorId: r.targetRumorId, emoji: r.emoji});
+      }
+    } catch {
+      // ignore corrupt cache
+    }
+  }
+
   /** Cache the user's hex pubkey when enrolled; clear it otherwise. */
   private async loadPubkey(): Promise<void> {
     if (!this.identity || !this.enrolled) {
@@ -683,6 +870,15 @@ export class AppRuntime {
     return this.activeOrganizerPubkey;
   }
 
+  /**
+   * The active community's shared community key (base64), or undefined for a v1/v2 community.
+   * The blind-posting layer uses it to attribute posts locally while the relay stays blind; it is
+   * per-community (each silo carries its own), so it re-resolves on every community switch.
+   */
+  getActiveCommunityKey(): string | undefined {
+    return this.activeCommunityKey;
+  }
+
   /** Load organizer config (tag policy, labels, post rules, reasons) + pubkey from the active community. */
   private async loadActiveCommunityPolicy(): Promise<void> {
     if (!this.communities) return;
@@ -694,6 +890,14 @@ export class AppRuntime {
     if (active?.reasons) this.reasons = active.reasons;
     if (active?.ranking) this.ranking = active.ranking;
     this.activeOrganizerPubkey = active?.organizerPubkey;
+    // v3: the shared community key rides in the community record (per-community secret). Re-read it
+    // on every switch so a blind-posting consumer always sees the ACTIVE community's key.
+    this.activeCommunityKey = active?.communityKey;
+    // Keep the blind layer's synchronous in-memory key in lock-step with the ACTIVE community, so
+    // blind posts encrypt/attribute under the current community's key — never a stale one after a
+    // switch. (Replaces the pre-silo global loadCommunityKey(): master carries the key per-community.)
+    setActiveCommunityKey(active?.communityKey ? decodeCommunityKey(active.communityKey) : null);
+    clearAuthorCache();
   }
 
   /**
@@ -963,6 +1167,12 @@ export class AppRuntime {
   }
 
   getSnapshot(): AppSnapshot {
+    // While a community switch is mid-flight the identity/store/caches are being swapped; reading
+    // now could render a half-swapped mix. Return the last good snapshot until the switch settles
+    // (activateWorkspace emits a fresh one when done).
+    if (this.switching && this._lastSnapshot) {
+      return this._lastSnapshot;
+    }
     const moderators = this.moderatorNpubs();
     // Parse channels once and reuse for the subscribed-set (was parsed twice — audit finding #3).
     // listChannels() is itself version-cached on Kind.LiveActivity (see _channelsCache).
@@ -970,7 +1180,7 @@ export class AppRuntime {
     // Live moderator overlay (lock/re-tag/pin effects). Single pass over kind-1984; feeds both
     // the snapshot's locked/pinned sets and buildFeed's label-override + pin-float ordering.
     const overlay = this.enrolled ? moderationOverlay(this.deps.store, moderators) : undefined;
-    return {
+    const snapshot: AppSnapshot = {
       enrolled: this.enrolled,
       lock: this.autolock.getState(),
       pinEnabled: this.pinEnabled,
@@ -1006,6 +1216,8 @@ export class AppRuntime {
       lockedPostIds: overlay ? [...overlay.lockedPostIds] : [],
       pinnedPostIds: overlay ? [...overlay.pinnedPostIds] : [],
     };
+    this._lastSnapshot = snapshot;
+    return snapshot;
   }
 
   /**
@@ -1034,20 +1246,22 @@ export class AppRuntime {
       // Represent moderator identity as a sorted join of their npubs. Sorted so the key is
       // stable regardless of the order returned by moderatorNpubs().
       const moderatorsKey = [...moderators].sort().join('\0');
+      const identityVersion = this._identityVersion;
       const c = this._feedCache;
       if (
         c !== undefined &&
         c.feedVer === feedVer &&
         c.moderatorsKey === moderatorsKey &&
         c.myPubkey === this.myPubkey &&
-        c.autoKey === autoKey
+        c.autoKey === autoKey &&
+        c.identityVersion === identityVersion
       ) {
         // The overlay is derived purely from kind-1984 (in FEED_KINDS), so any overlay change
         // also bumps feedVer → this hit only happens when the overlay is unchanged too.
         return c.feed;
       }
       const feed = buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients, overlay, autoCfg);
-      this._feedCache = {feedVer, moderatorsKey, myPubkey: this.myPubkey, autoKey, feed};
+      this._feedCache = {feedVer, moderatorsKey, myPubkey: this.myPubkey, autoKey, identityVersion, feed};
       return feed;
     }
     // Fallback: versionOf unavailable — always recompute.
@@ -1212,10 +1426,31 @@ export class AppRuntime {
 
   /** Full moderator-action log (newest first) for the searchable Moderation Log screen. */
   getModLog(): ModLogEntry[] {
-    return buildModLog(this.deps.store, this.moderatorNpubs(), {
-      postRules: this.postRules,
-      postRulesAt: this.postRulesAt,
-    });
+    return buildModLog(
+      this.deps.store,
+      this.moderatorNpubs(),
+      {postRules: this.postRules, postRulesAt: this.postRulesAt},
+      this.administeredSpaceAutoContexts(),
+    );
+  }
+
+  /**
+   * Auto-moderation contexts for the spaces the viewer administers (owner/admin), so their rule
+   * violations surface in the mod log. A space admin has mod power inside their own space.
+   */
+  private administeredSpaceAutoContexts(): SpaceAutoContext[] {
+    const me = this.myPubkey;
+    if (!me) return [];
+    const out: SpaceAutoContext[] = [];
+    for (const ch of this.listChannels()) {
+      if (ch.owner !== me && !(ch.admins ?? []).includes(me)) continue;
+      out.push({messages: channelMessages(this.deps.store, ch.id), cfg: this.spaceAutoCfg(ch.id, 'channel')});
+    }
+    for (const gid of this.joinedGroups) {
+      if (!groupAdminsOf(this.deps.store, gid).includes(me) && !isGroupOwnerOf(this.deps.store, gid, me)) continue;
+      out.push({messages: groupChatMessagesOf(this.deps.store, gid), cfg: this.spaceAutoCfg(gid, 'group')});
+    }
+    return out;
   }
 
   /**
@@ -1425,6 +1660,45 @@ export class AppRuntime {
     await this.publishOptimistic(event);
   }
 
+  /**
+   * The moderation authority for a space — owner + admins. Restore authority for space
+   * auto-moderation and the allowed signer set for the space's settings doc. Channels carry admins
+   * as owner-signed `['p', pk, 'admin']` tags on the 30311; groups use the relay's 39001 + 39000 owner.
+   */
+  private spaceAdmins(spaceId: string, kind: 'channel' | 'group'): Set<string> {
+    if (kind === 'channel') {
+      const ch = getChannel(this.deps.store, spaceId);
+      return ch ? new Set<string>([ch.owner, ...(ch.admins ?? [])]) : new Set<string>();
+    }
+    const admins = new Set<string>(groupAdminsOf(this.deps.store, spaceId));
+    const owner = groupStateOf(this.deps.store, spaceId)?.owner;
+    if (owner) admins.add(owner);
+    return admins;
+  }
+
+  /** Resolve a space's client-side auto-moderation config (rule set + retro cutoff + admin set). */
+  private spaceAutoCfg(spaceId: string, kind: 'channel' | 'group'): SpaceAutoModConfig {
+    const admins = this.spaceAdmins(spaceId, kind);
+    const found = readSpaceSettingsDoc(this.deps.store, spaceId, admins);
+    return {
+      rules: found ? found.settings.rules : DEFAULT_SPACE_RULE_SET,
+      rulesAt: found ? found.at : 0,
+      spaceAdmins: admins,
+    };
+  }
+
+  /** The current settings doc for a space (rules + reactions/pinned), or null if none published. */
+  getSpaceSettings(spaceId: string, kind: 'channel' | 'group'): {settings: SpaceSettings; at: number} | null {
+    return readSpaceSettingsDoc(this.deps.store, spaceId, this.spaceAdmins(spaceId, kind));
+  }
+
+  /** Publish a space's settings doc (admin/owner only — signed by the caller's identity). */
+  async setSpaceSettings(spaceId: string, settings: SpaceSettings): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildSpaceSettings(spaceId, settings));
+    await this.publishOptimistic(event);
+  }
+
   getChannelMessages(channelId: string): Event[] {
     let msgs = channelMessages(this.deps.store, channelId);
     // NIP-53 channels are public today (no `private` flag), so messages are plaintext. Defensive
@@ -1433,11 +1707,12 @@ export class AppRuntime {
     if (msgs.some(m => channelMessageEpoch(m) !== null)) {
       msgs = this.decryptSpaceMessages(msgs, channelId);
     }
-    // Honour the channel owner's hides within their own channel.
+    // Client-side space auto-moderation (admin rules → auto-remove) + the channel owner's own hides.
+    const auto = spaceAutoHidden(this.deps.store, msgs, this.spaceAutoCfg(channelId, 'channel'));
     const owner = channelOwnerOf(channelId);
-    if (!owner) return msgs;
-    const hidden = ownerReportedIds(this.deps.store, owner);
-    return hidden.size ? msgs.filter(m => !hidden.has(m.id)) : msgs;
+    const hidden = owner ? ownerReportedIds(this.deps.store, owner) : new Set<string>();
+    if (!auto.size && !hidden.size) return msgs;
+    return msgs.filter(m => !auto.has(m.id) && !hidden.has(m.id));
   }
 
   /**
@@ -1475,10 +1750,15 @@ export class AppRuntime {
     return this.displayNames.getMyName();
   }
 
-  /** Set the viewer's display name (local only — never published to the relay). */
+  /**
+   * Set the viewer's display name. Never published as plaintext kind-0 metadata; instead it is
+   * announced relay-blind via the identity beacon + encrypted-profile carriers (announceIdentity).
+   */
   async setMyDisplayName(name: string): Promise<void> {
     await this.displayNames.setMyName(name);
+    this._identityVersion++; // no feed-kind store event → force the feed cache to rebuild with the new name
     this.emit();
+    await this.announceIdentity();
   }
 
   /** Wrap outgoing authored content with the viewer's identity headers (display name + gradient). */
@@ -1522,10 +1802,106 @@ export class AppRuntime {
     return this.gradients.getMyGradient();
   }
 
-  /** Set or change the viewer's identity gradient (relay-blind; rides their next authored content). */
+  /**
+   * Set or change the viewer's identity gradient. Rides the viewer's next authored content AND is
+   * announced immediately (relay-blind) via the identity beacon + encrypted-profile (announceIdentity),
+   * so peers and the viewer's own other devices pick it up without waiting for a post.
+   */
   async setMyGradient(spec: GradientSpec): Promise<void> {
     await this.gradients.setMyGradient(spec);
+    this._identityVersion++; // no feed-kind store event → force the feed cache to rebuild with the new gradient
     this.emit();
+    await this.announceIdentity();
+  }
+
+  /**
+   * Publish the viewer's current identity (name + gradient) via two relay-blind carriers, so it
+   * propagates WITHOUT waiting for the viewer to author a post:
+   *   • identity beacon (kind-30078 d="identity") — SOH header the relay never interprets; peers
+   *     learn the new name/gradient off the firehose (same learn path as posts).
+   *   • encrypted profile (kind-30078 d="identity-enc") — NIP-44 self-ciphertext; the relay stores
+   *     only ciphertext and the viewer's OTHER devices decrypt + converge on it.
+   * Both are addressable (one per author, latest replaces). Best-effort: a locked key or offline
+   * relay just means publishOptimistic queues to the outbox and retries on reconnect.
+   */
+  private async announceIdentity(): Promise<void> {
+    if (!this.identity || !this.enrolled) return;
+    const name = this.displayNames.getMyName();
+    const wire = this.gradients.myWire();
+    if (!hasIdentityToPublish(name, wire)) return;
+    // Strictly-monotonic timestamp so each announce replaces the last and cross-device adoption
+    // always sees a newer created_at (guards against two edits in the same wall-clock second).
+    const at = Math.max(Math.floor(Date.now() / 1000), this._myIdentityAt + 1);
+    await this.setMyIdentityAt(at);
+    const beacon = buildIdentityBeacon(name, wire, at);
+    if (beacon) {
+      try {
+        await this.publishOptimistic(await this.identity.sign(beacon));
+      } catch {
+        // signing/publish failed (e.g. key locked) — the header still rides the next real post
+      }
+    }
+    try {
+      const profile = await this.identity.buildEncryptedProfile(encodeProfilePayload(name, wire), at);
+      await this.publishOptimistic(profile);
+    } catch {
+      // key locked / offline — the encrypted profile is best-effort; retried on the next change
+    }
+  }
+
+  /**
+   * Adopt one of OUR OWN encrypted-profile events (from another device) into local identity, but
+   * only when strictly newer than what we hold — so a stale copy can't clobber a fresher local
+   * edit. Adopts via the STORES directly (never announceIdentity), so this can't loop between
+   * devices. No-op when locked/undecryptable (retried when the event is re-ingested).
+   */
+  private async adoptEncryptedProfile(event: Event): Promise<void> {
+    if (!this.identity || event.created_at <= this._myIdentityAt) return;
+    let plaintext: string;
+    try {
+      plaintext = await this.identity.decryptSelfProfile(event.content);
+    } catch {
+      return; // locked or not decryptable — skip
+    }
+    const {n, g} = decodeProfilePayload(plaintext);
+    let changed = false;
+    if (typeof n === 'string' && n !== this.displayNames.getMyName()) {
+      await this.displayNames.setMyName(n);
+      changed = true;
+    }
+    if (typeof g === 'string') {
+      const spec = decodeGradient(g);
+      if (spec) {
+        await this.gradients.setMyGradient(spec);
+        changed = true;
+      }
+    }
+    await this.setMyIdentityAt(event.created_at);
+    if (changed) {
+      this._identityVersion++;
+      this.emit();
+    }
+  }
+
+  /** Load the persisted created_at of our newest committed identity (0 when never set/absent). */
+  private async loadIdentityAt(): Promise<number> {
+    try {
+      const raw = await this.deps.secureStorage?.getItem(this.identityAtItem());
+      const n = raw ? Number(raw) : 0;
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /** Record (in memory + persisted) the created_at of our newest committed identity. */
+  private async setMyIdentityAt(at: number): Promise<void> {
+    this._myIdentityAt = at;
+    try {
+      await this.deps.secureStorage?.setItem(this.identityAtItem(), String(at));
+    } catch {
+      // best-effort — the in-memory value still guards this session
+    }
   }
 
   /** The crafted gradient known for `pubkey`, or undefined (renderer falls back to the seed). */
@@ -1659,13 +2035,19 @@ export class AppRuntime {
     await this.deliver(event);
   }
 
-  /** Create a channel owned by this account (§3.7), publish it, and cache it. */
-  async createChannel(meta: ChannelMetadata): Promise<void> {
+  /**
+   * Create a channel owned by this account (§3.7), publish it optimistically, and return its
+   * addressable coordinate so the caller can navigate straight into the just-created channel (it's
+   * already in the store via publishOptimistic, so its view renders immediately).
+   */
+  async createChannel(meta: ChannelMetadata): Promise<string | null> {
     if (!this.identity) {
-      return;
+      return null;
     }
     const event = await signChannelCreate(this.identity, meta);
     await this.publishOptimistic(event);
+    const d = event.tags.find(t => t[0] === 'd')?.[1];
+    return d ? channelCoord(event.pubkey, d) : null;
   }
 
   /** Broadcast a message into a channel you own. */
@@ -1694,7 +2076,18 @@ export class AppRuntime {
     if (parts[1] !== this.myPubkey) return;
     const d = parts.slice(2).join(':');
     if (!d) return;
-    const event = await this.identity.sign(buildChannelEdit(d, meta));
+    // A 30311 edit REPLACES the whole tag set (addressable, latest-wins), so structural flags a
+    // metadata/pin edit doesn't carry — the open-community mode and the admin roster — must be
+    // preserved from the current definition, or a rename/pin would silently revert an open community
+    // to a plain public channel and wipe its admins. Explicit values in `meta` still win (e.g. an
+    // admin-roster edit passes `admins`).
+    const existing = this.listChannels().find(c => c.id === channelId);
+    const merged: ChannelMetadata = {
+      ...meta,
+      admins: meta.admins ?? existing?.admins,
+      openCommunity: meta.openCommunity ?? existing?.openCommunity,
+    };
+    const event = await this.identity.sign(buildChannelEdit(d, merged));
     await this.publishOptimistic(event);
   }
 
@@ -1765,13 +2158,18 @@ export class AppRuntime {
   // ── private-space E2E key cache (decrypt-on-read) ──────────────────────────────────────────────
 
   /**
-   * Whether a group is PRIVATE (E2E-encrypted). Broadcast groups are public by design, so even if
-   * flagged private they are NOT encrypted (the user picked broadcast = public reach). A NIP-53
-   * channel is never private today (no `private` flag), so this only ever returns true for groups.
+   * Whether a group is PRIVATE (E2E-encrypted) per the relay's 39000. A space is encrypted iff it is
+   * flagged `private` — this covers BOTH a private group (members read+write) and a private CHANNEL
+   * (private + broadcast: members read, admins write). `broadcast` governs only WHO may write top-
+   * level, NOT whether content is encrypted, so a private+broadcast space IS encrypted. Only a public
+   * space (private:false) — including a PUBLIC broadcast — stays plaintext. (This is a relay-dependent
+   * signal; `isEncryptedSpace` is the relay-independent local mark and holding a key is authoritative,
+   * so the seal/decrypt paths OR these together.) A NIP-53 channel is never private today (no
+   * `private` flag), so this only returns true for groups.
    */
   private isPrivateSpace(groupId: string): boolean {
     const st = groupStateOf(this.deps.store, groupId);
-    return !!st?.private && !st.broadcast;
+    return !!st?.private;
   }
 
   /** Put a key into the in-memory cache + track the highest epoch (synchronous side). */
@@ -1801,13 +2199,17 @@ export class AppRuntime {
     this.reprocessPendingKeyDeliveries(spaceId);
     const top = await currentSpaceEpoch(spaceId);
     if (top < 0) return;
+    // Only re-render if we actually cached a NEW key. Emitting unconditionally here fed a render loop:
+    // opening a private space → this emit → MainScreen re-render → its open-group effect re-ran (its
+    // callback deps changed identity every render) → openGroup → hydrateSpaceKeys → this emit → … which
+    // froze the whole app. Guarding on `changed` (plus stabilizing that effect's deps) breaks it.
+    let changed = false;
     for (let e = 0; e <= top; e++) {
       if (this._spaceKeyCache.has(`${spaceId}:${e}`)) continue;
       const key = await loadSpaceKey(spaceId, e);
-      if (key) this.cacheSpaceKeyInMemory(spaceId, e, key);
+      if (key) { this.cacheSpaceKeyInMemory(spaceId, e, key); changed = true; }
     }
-    // Re-render now that the keys are in memory and messages can decrypt.
-    this.emit();
+    if (changed) this.emit();
   }
 
   /** The latest space key for OUTGOING messages, or undefined when none is cached (not a member). */
@@ -1907,26 +2309,41 @@ export class AppRuntime {
    * the creator owner+admin, and emits the 39000-39003 state the client will fetch. Returns null
    * if not enrolled.
    *
-   * For a PRIVATE (non-broadcast) group, mint the shared E2E key at epoch 0 and store it so the
-   * creator can immediately encrypt/decrypt; it is later delivered to members via the invite link.
+   * For a PRIVATE space — a private group OR a private CHANNEL (any `private:true`) — mint the shared
+   * E2E key at epoch 0 and store it so the creator can immediately encrypt/decrypt; it is later
+   * delivered to members via the invite link. `broadcast` only sets who may WRITE, not whether the
+   * space is encrypted, so a private+broadcast channel is keyed here too.
    */
   async createGroup(meta: GroupMeta = {}): Promise<string | null> {
     if (!this.identity) return null;
     const groupId = newGroupId();
-    // Mint + store the space key for a private group (broadcast stays public/plaintext).
+    // Mint + store the space key for ANY private space (private group AND private+broadcast channel);
+    // both are "members-only reading" and E2E-encrypted. Only a genuinely PUBLIC space (private:false),
+    // including a public broadcast, stays plaintext.
     // CRITICAL: cache the key in memory + mark the space encrypted SYNCHRONOUSLY (before the first
     // await / any publish) so the creator can NEVER plaintext-send in the create→send window even if
     // the relay's 39000 hasn't arrived. cacheSpaceKeyInMemory is sync; the keystore write + the
     // AsyncStorage write are awaited but the in-memory state (cache + isEncryptedSpace) is set first.
-    if (meta.private && !meta.broadcast) {
+    if (meta.private) {
       const key = mintGroupKey();
       this.cacheSpaceKeyInMemory(groupId, 0, key); // synchronous — closes the create→send race
       void addEncryptedSpace(groupId); // in-memory mark is synchronous; persist best-effort
       await storeSpaceKey(groupId, 0, key); // persist the secret to the keystore
     }
     const event = await this.identity.sign(buildGroupCreate(groupId, meta));
+    // OPTIMISTIC state: a 9007 create alone gives the client no name/owner/members/admins/flags (those
+    // come from the relay's 39000-39003, which only arrive after a slow Tor round-trip) — so the new
+    // space would otherwise render as a nameless hexagon the creator can't even post in. Seed local,
+    // self-authored 39000/39001/39002 (creator = owner+admin+member) so it shows the right name, type
+    // (diamond/"Private channel"), encryption banner, and a working composer INSTANTLY. Stored locally
+    // only + tagged ['optimistic'] so the relay's authoritative state supersedes it on arrival.
+    if (this.myPubkey) {
+      for (const tmpl of buildOptimisticGroupState(groupId, meta, this.myPubkey)) {
+        this.deps.store.save(await this.identity.sign(tmpl));
+      }
+    }
     await this.publishOptimistic(event);
-    // Subscribe so the relay's emitted 39000-39003 state flows in and the group shows up.
+    // Subscribe so the relay's emitted 39000-39003 state flows in and supersedes the optimistic seed.
     await this.trackGroup(groupId);
     return groupId;
   }
@@ -2186,9 +2603,19 @@ export class AppRuntime {
     return groupPendingOf(this.deps.store, groupId);
   }
 
-  /** Threaded replies for a group, keyed by parent message id. */
+  /** Threaded replies (kind 12) for a group, keyed by parent message id; decrypted for private spaces. */
   getGroupReplies(groupId: string): Map<string, Event[]> {
-    return groupRepliesByParent(this.deps.store, groupId);
+    const byParent = groupRepliesByParent(this.deps.store, groupId);
+    // Decrypt-on-read for a space we treat as encrypted (relay 39000 private OR locally marked):
+    // replace each sealed reply's content with plaintext and HIDE anything undecryptable (never render
+    // ciphertext), mirroring getGroupMessages. Public/broadcast groups are untouched (plaintext).
+    if (!(this.isPrivateSpace(groupId) || isEncryptedSpace(groupId))) return byParent;
+    const decrypted = new Map<string, Event[]>();
+    for (const [parentId, replies] of byParent) {
+      const visible = this.decryptSpaceMessages(replies, groupId);
+      if (visible.length > 0) decrypted.set(parentId, visible);
+    }
+    return decrypted;
   }
 
   /** Group metadata from cached relay state. */
@@ -2222,7 +2649,9 @@ export class AppRuntime {
     // Honour the organizer-rooted moderator roster: a message a community moderator hid (or whose
     // author they muted) must not render in a group/broadcast view.
     const hides = moderatorHides(this.deps.store, this.moderatorNpubs());
-    const visible = msgs.filter(m => !isModeratorHidden(m, hides));
+    // Plus the space's own admin-set content rules (client-side auto-remove → space mod log).
+    const auto = spaceAutoHidden(this.deps.store, msgs, this.spaceAutoCfg(groupId, 'group'));
+    const visible = msgs.filter(m => !isModeratorHidden(m, hides) && !auto.has(m.id));
     // Then decrypt-on-read for a space we treat as encrypted (relay 39000 private OR locally marked):
     // replace each encrypted message's content with plaintext and HIDE anything undecryptable.
     // Public/broadcast groups are untouched (plaintext pass-through).
@@ -2269,8 +2698,17 @@ export class AppRuntime {
         this.decryptedWraps.set(m.id, m);
       }
     }
-    const messages = [...this.decryptedWraps.values()];
-    this.inbox = this.mergeSent(buildConversations(messages));
+    const all = [...this.decryptedWraps.values()];
+    // Reactions (inner kind-7) are folded onto their target message, not rendered as messages.
+    const chat = all.filter(m => !m.reaction);
+    const reactions: DmReactionRecord[] = [];
+    for (const m of all) {
+      if (m.reaction) reactions.push({sender: m.sender, targetRumorId: m.reaction.targetRumorId, emoji: m.reaction.emoji});
+    }
+    // My own reactions never round-trip to me (I don't receive my own wraps) — add them optimistically.
+    const me = this.myPubkey ?? '';
+    for (const r of this.myDmReactions) reactions.push({sender: me, targetRumorId: r.targetRumorId, emoji: r.emoji});
+    this.inbox = attachDmReactions(this.mergeSent(buildConversations(chat)), reactions, me);
     this.emitDeferred();
   }
 
@@ -2338,6 +2776,7 @@ export class AppRuntime {
     // Optimistic local echo — we can't read our own outgoing wrap back, so track it ourselves.
     const echo: DirectMessage = {
       id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      rumorId: '', // filled from the seal below, so a reaction to my own message can target it
       sender: this.myPubkey ?? '',
       text,
       createdAt: Math.floor(Date.now() / 1000),
@@ -2354,7 +2793,9 @@ export class AppRuntime {
     try {
       // Embed our identity (display name + gradient, if set) inside the encrypted DM — relay-blind.
       const body = encodeIdentityHeader(text, this.displayNames.getMyName(), this.gradients.myWire());
-      wrap = await this.identity.sealDM(peerPubkey, body, replyTo); // mines PoW (can take a while)
+      const sealed = await this.identity.sealDM(peerPubkey, body, replyTo); // mines PoW (can take a while)
+      wrap = sealed.wrap;
+      echo.rumorId = sealed.rumorId;
     } catch {
       // Sealing / PoW mining failed before the message ever reached the relay — a genuine failure
       // (there is no wrap to queue), surfaced as ✕. NOT the offline-relay case handled below.
@@ -2374,6 +2815,33 @@ export class AppRuntime {
     await this.saveSentMessages();
     await this.outbox.add(wrap);
     await this.deliver(wrap);
+  }
+
+  /**
+   * React to a DM message (by its shared rumor id) with an emoji — a NIP-17 gift-wrapped kind-7 to
+   * the peer, PoW-mined like a message. Shown optimistically; the peer sees it after delivery.
+   */
+  async reactToDM(peerPubkey: string, targetRumorId: string, emoji: string): Promise<void> {
+    const e = emoji.trim();
+    if (!this.identity || !targetRumorId || !e) return;
+    // One reaction per (message, emoji) from me. I never receive my own wraps back, so record it
+    // locally for optimistic display.
+    if (this.myDmReactions.some(r => r.targetRumorId === targetRumorId && r.emoji === e)) return;
+    this.myDmReactions.push({targetRumorId, emoji: e});
+    await this.saveDmReactions();
+    await this.refreshInbox();
+    try {
+      const wrap = await this.identity.sealDmReaction(peerPubkey, targetRumorId, e); // mines PoW
+      this.deps.store.save(wrap);
+      await this.outbox.add(wrap);
+      await this.deliver(wrap);
+    } catch {
+      // Seal/mine failed before reaching the relay — roll back the optimistic reaction.
+      const i = this.myDmReactions.findIndex(r => r.targetRumorId === targetRumorId && r.emoji === e);
+      if (i >= 0) this.myDmReactions.splice(i, 1);
+      await this.saveDmReactions();
+      await this.refreshInbox();
+    }
   }
 
   /**
@@ -2421,13 +2889,16 @@ export class AppRuntime {
     return {list, activeId};
   }
 
-  /** Switch the active community (persists; caller is responsible for relay reconnect). */
+  /**
+   * Switch the active community. Resolves the identity slot bound to this community (a community's
+   * id IS its relay onion, and each slot records its relay) and activates that workspace — a
+   * complete silo swap of identity, event store, name/gradient, DMs, groups, and caches. The host
+   * reconnects the relay to the new community's onion afterwards (see activateWorkspace).
+   */
   async switchCommunity(id: string): Promise<void> {
-    await this.communities?.setActive(id);
-    // Re-load the new community's organizer + cached policy so moderation, labels, post rules,
-    // reasons and ranking switch with it (the organizer trust root is per-community).
-    await this.loadActiveCommunityPolicy();
-    this.emit();
+    const slots = (await this.keyRing?.listSlots()) ?? [];
+    const slot = slots.find(s => communityId(s.relayUrl) === id);
+    await this.activateWorkspace(id, slot?.id);
   }
 
   /** All identities in the key ring + which slot is active — for the Settings identity switcher. */
@@ -2441,14 +2912,9 @@ export class AppRuntime {
   }
 
   /**
-   * Switch the active identity (key-ring slot). Persists the new active slot, points the active
-   * community at the slot's relay so the existing relay-reconnect path picks up the new connection,
-   * and re-initialises the in-memory session state for the new identity.
-   *
-   * Re-initialisation: each identity has its own secret key (namespaced under the slot id) and its
-   * own DM inbox, so we clear the per-session DM/decrypt caches and rebuild from the new identity's
-   * persisted state via init(). The host additionally reconnects the relay after switchCommunity
-   * makes the slot's community active (same path the community switcher uses).
+   * Switch the active identity (key-ring slot). A slot is bound 1:1 to a community, so this is the
+   * same operation as switchCommunity viewed from the identity side — it activates the slot's
+   * workspace (its community id is the slot's relay onion).
    */
   async switchIdentity(slotId: string): Promise<void> {
     if (!this.keyRing) {
@@ -2459,19 +2925,114 @@ export class AppRuntime {
     if (!slot) {
       throw new Error(`no key-ring slot ${slotId}`);
     }
-    await this.keyRing.setActiveSlot(slotId);
-    // Point the active community at this identity's relay so the relay-reconnect path (driven by
-    // the host after switchCommunity) connects to the right place.
-    if (this.communities) {
-      await this.communities.setActive(communityId(slot.relayUrl));
+    await this.activateWorkspace(communityId(slot.relayUrl), slotId);
+  }
+
+  /**
+   * Activate a community+identity workspace — the complete silo swap that makes a switch change
+   * EVERYTHING (npub, name, gradient, feed, channels, DMs) with no bleed from the outgoing
+   * community. Ordered teardown → swap → rebuild:
+   *
+   *   1. FREEZE: gate reads/writes (`switching`), tear the relay down (via the host) so no in-flight
+   *      relay write lands in the incoming store or gets signed with the new npub, and flush the
+   *      outgoing workspace's dirty in-memory DM state under its CURRENT namespace.
+   *   2. SWAP: move the persisted active pointers (slot + community, in lockstep), repoint the
+   *      in-memory namespace, rebind the Identity to the new slot's key, clear all version-keyed and
+   *      DM caches, and swap the event store to the new community's own encrypted DB.
+   *   3. REBUILD: reload every per-community store under the new namespace, re-decrypt the new
+   *      store's DM inbox, emit a fresh snapshot. The host then reconnects the relay to the new
+   *      community's onion (its subscription plan reads the now-current pubkey/organizer).
+   */
+  private async activateWorkspace(cid: string, slotId: string | undefined): Promise<void> {
+    if (this.switching) return; // ignore re-entrant switches (e.g. a double-tap in the switcher)
+    this.switching = true;
+    try {
+      // 1. FREEZE — close the live relay first, then persist the outgoing DM echoes/reactions.
+      await this.deps.onRelayTeardown?.();
+      await this.saveSentMessages();
+      await this.saveDmReactions();
+      if (this.displayNames) await this.displayNames.flush();
+      if (this.gradients) await this.gradients.flush();
+
+      // 2. SWAP — persisted pointers (both, to hold the slot↔community invariant), then in-memory.
+      if (slotId) await this.keyRing?.setActiveSlot(slotId);
+      await this.communities?.setActive(cid);
+      this.activeSlotId = slotId;
+      this.activeCid = cid;
+      this.rebuildIdentity();
+      this.clearSwitchCaches();
+      await this.swapActiveStore();
+
+      // 3. REBUILD — hydrate the new workspace exactly as a cold start would, then rebuild the inbox.
+      await this.loadWorkspaceState();
+      if (this.enrolled) await this.refreshInbox();
+    } finally {
+      this.switching = false;
     }
-    // Reset per-session identity state, then re-initialise against the now-active slot's persisted
-    // data (inbox, pubkey, policy). This is the in-process equivalent of a restart for the switch.
+    this.emit();
+  }
+
+  /**
+   * Drop every in-memory cache that is scoped to the outgoing community, so nothing renders from it
+   * after a switch. Version-keyed caches (feed/channels/space keys) are cleared so they recompute
+   * against the new store; DM caches are cleared and then repopulated from the new slot's persisted
+   * keys by loadWorkspaceState()/refreshInbox().
+   */
+  private clearSwitchCaches(): void {
+    this._feedCache = undefined;
+    this._channelsCache = undefined;
+    this._identityVersion = 0;
+    clearItemCache();
+    this._spaceKeyCache.clear();
+    this._spaceEpoch.clear();
+    this._spaceKeyDeliveryMeta.clear();
+    this.uploadedMedia.clear();
+    this.requestedNaddrs.clear();
     this.sentByPeer.clear();
+    this.myDmReactions.length = 0;
     this.decryptedWraps.clear();
     this.seenWrapIds.clear();
     this.inbox = [];
-    await this.init();
+  }
+
+  /**
+   * Leave a community: activate a remaining one (or reset to un-enrolled), then WIPE the left
+   * community's on-device data — its identity slot (secret key + credential + relay), its encrypted
+   * event-cache DB file, and its per-community stores. Irreversible: the npub is gone, so rejoining
+   * makes a fresh identity. (User-confirmed "wipe everything on leave".)
+   */
+  async removeCommunity(id: string): Promise<void> {
+    if (!this.communities || !this.keyRing) return;
+    const slots = await this.keyRing.listSlots();
+    const slot = slots.find(s => communityId(s.relayUrl) === id);
+    const wasActive = (await this.communities.activeId()) === id;
+
+    // Switch away FIRST if we're leaving the active community, so the runtime is never pointed at a
+    // half-deleted workspace. Pick any other community; if none remain, drop to the un-enrolled state.
+    if (wasActive) {
+      const others = (await this.communities.list()).filter(c => c.id !== id);
+      const next = others[0];
+      if (next) {
+        const nextSlot = slots.find(s => communityId(s.relayUrl) === next.id);
+        await this.activateWorkspace(next.id, nextSlot?.id);
+      } else {
+        await this.deps.onRelayTeardown?.();
+        this.activeSlotId = undefined;
+        this.activeCid = undefined;
+        this.rebuildIdentity();
+        this.clearSwitchCaches();
+        this.enrolled = false;
+        this.myPubkey = undefined;
+        this.emit();
+      }
+    }
+
+    // Now delete the left community's data.
+    await this.communities.remove(id);
+    if (slot) await this.keyRing.removeSlot(slot.id);
+    if (this.deps.secureStorage) {
+      await wipeEncryptedCache(this.deps.secureStorage, id);
+    }
   }
 
   /** Finish onboarding: publish the binding event, store key + credential, set PINs. */
@@ -2484,44 +3045,54 @@ export class AppRuntime {
     if (!this.identity || !this.pins || !this.deps.secureStorage) {
       throw new Error('secure storage unavailable; cannot enroll on this build');
     }
+    // Whether the device already has an unlock PIN (i.e. this is an ADDITIONAL community joined via
+    // "add mode", not the first-run enrollment). Captured up front, before setPins could change it.
+    const isAddMode = await this.pins.isConfigured();
+
     // Persist the binding event before touching secure storage so that a crash
     // between here and publish can be retried automatically on reconnect.
     await storePendingBind(this.deps.secureStorage, session.bindingEvent);
-    await this.identity.enroll(session.secretKey, session.relayUrl, session.credential);
-    // Register this identity in the multi-identity key ring (one slot per enrolled key+community).
-    // The secret key is additionally written under the slot's namespace so a future switch can read
-    // it back; the legacy single-identity key (used by `Identity` today) is left untouched, so
-    // single-identity behaviour is unchanged.
-    if (this.keyRing) {
-      const slot: KeySlot = {
-        id: newSlotId(),
-        communityName: session.community.name ?? session.community.organizerLabel ?? 'Community',
-        relayUrl: session.relayUrl,
-        enrolledAt: Math.floor(Date.now() / 1000),
-        npub: session.npub,
-      };
-      await new KeyStore(this.deps.secureStorage, slot.id).enroll(session.secretKey);
-      await this.keyRing.addSlot(slot);
-    }
+
+    // Add mode joins while a relay for the CURRENT community is live. Tear it down before we swap
+    // the identity/store below, so no in-flight write lands in the new community's store or is
+    // signed with the new npub (the host reconnects to the new relay right after — see App.tsx
+    // onEnroll → forceRelayReconnectRef). Harmless on first-run enrollment (no live relay yet).
+    await this.deps.onRelayTeardown?.();
+
+    // Mint a fresh identity slot for this (key, community) pair and make it the active namespace
+    // BEFORE enrolling, so the key/credential/name/gradient all land under the slot's namespace —
+    // never the legacy globals. This is what makes joining a SECOND community additive (a new slot)
+    // rather than overwriting the first identity.
+    const slot: KeySlot = {
+      id: newSlotId(),
+      communityName: session.community.name ?? session.community.organizerLabel ?? 'Community',
+      relayUrl: session.relayUrl,
+      enrolledAt: Math.floor(Date.now() / 1000),
+      npub: session.npub,
+    };
+    this.activeSlotId = slot.id;
+    this.activeCid = communityId(session.relayUrl);
+    this.rebuildIdentity();
+    // Enroll writes the secret key + credential + relay under the slot's namespace.
+    await this.identity!.enroll(session.secretKey, session.relayUrl, session.credential);
+    await this.keyRing?.addSlot(slot); // registers the slot AND marks it active
     // Record the community (relay + organizer identity) and make it active, so the app talks
     // to this community's relay rather than the build-time default.
     await this.communities?.upsert(toEnrolledCommunity(session.community));
-    // Adopt the shared community key (community-code v3) so this member can attribute blind posts
-    // while the relay stays blind. Absent for v1/v2 communities (which don't use blind posts).
-    if (session.community.communityKey) {
-      const key = decodeCommunityKey(session.community.communityKey);
-      if (key) {
-        await storeCommunityKey(key);
-        setActiveCommunityKey(key);
-        clearAuthorCache();
-      }
+    // Open this community's own (empty) event store and hydrate the fresh workspace under the new
+    // namespace, so the just-enrolled identity's name/gradient/drafts/DMs read+write in silo. This
+    // also runs loadActiveCommunityPolicy(), which adopts this community's organizer as the
+    // moderation/config trust root AND syncs the blind layer's community key (v3) — so a member can
+    // attribute blind posts while the relay stays blind, keyed to the ACTIVE community.
+    await this.swapActiveStore();
+    await this.loadWorkspaceState();
+    // The unlock PIN is device-wide, not per-community. Only set it on the FIRST enrollment;
+    // joining an ADDITIONAL community (add mode) must never reset the PIN the user already has.
+    if (!isAddMode) {
+      await this.pins.setPins(standardPin, duressPin);
     }
-    // Adopt this community's organizer as the moderation/config trust root immediately (no restart):
-    // sets activeOrganizerPubkey so the relay subscription plan asks for THIS organizer's config and
-    // every organizer-config read resolves to it.
-    await this.loadActiveCommunityPolicy();
-    await this.pins.setPins(standardPin, duressPin);
     // Persist the identity gradient chosen during onboarding (editable later from the profile).
+    // Written after loadWorkspaceState so it lands under the new slot's gradient key.
     if (gradient) await this.gradients.setMyGradient(gradient);
 
     // Mark enrolled now — credentials are persisted. Even if publish fails below,
@@ -2529,7 +3100,10 @@ export class AppRuntime {
     this.sessions.clear();
     this.enrolled = true;
     await this.loadPubkey();
-    this.autolock.lock();
+    // First-run: lock so the member enters the PIN they just set (→ lock screen). Add mode: the app
+    // is already unlocked and in use — locking would bounce them to the lock screen for no reason,
+    // so keep them on the (now-active) new community's feed.
+    if (!isAddMode) this.autolock.lock();
     this.emit();
 
     // Publish the kind-9011 binding event so the relay registers this npub.
@@ -2560,7 +3134,9 @@ export class AppRuntime {
       this.decryptedWraps.clear(); // drop decrypted plaintext + seen-set with the wiped cache
       this.seenWrapIds.clear();
       this.sentByPeer.clear();
+      this.myDmReactions.length = 0;
       void this.saveSentMessages();
+      void this.saveDmReactions();
     }
     this.emit();
     return outcome;
@@ -2607,6 +3183,7 @@ export class AppRuntime {
     this.decryptedWraps.clear();
     this.seenWrapIds.clear();
     this.sentByPeer.clear();
+    this.myDmReactions.length = 0;
     this.emit();
   }
 
@@ -2750,6 +3327,26 @@ export class AppRuntime {
       }
     }
 
+    // Identity carriers (kind-30078, member d-tags — see profile/identityDoc). A peer's relay-blind
+    // beacon lets us learn their name/gradient without them posting; our OWN encrypted profile from
+    // another device converges our local identity across devices. Neither is a feed kind, so they
+    // never render as posts.
+    if (event.kind === Kind.AppData) {
+      const identityD = event.tags.find(t => t[0] === 'd')?.[1];
+      if (identityD === D_IDENTITY_BEACON) {
+        // Skip our own beacon: self identity renders from local storage, not the learned peer book.
+        if (event.pubkey !== this.myPubkey) {
+          this.learnNameFromContent(event.pubkey, event.content, event.created_at);
+          this.emit();
+        }
+        return;
+      }
+      if (identityD === D_IDENTITY_PROFILE) {
+        if (event.pubkey === this.myPubkey) void this.adoptEncryptedProfile(event);
+        return;
+      }
+    }
+
     // Private-space E2E key delivery (kind 30079) addressed to me: authenticate the sender, unwrap
     // with my secret key, and cache the key so the space's new-epoch messages start decrypting.
     if (event.kind === Kind.SpaceKeyDelivery) {
@@ -2839,6 +3436,17 @@ export class AppRuntime {
     this.emit(); // refresh the Settings status row (mode label)
   }
 
+  /** The user's preferred external browser launch id ('' = none chosen). */
+  getPreferredBrowser(): string {
+    return this.browserSettings.getPreferred();
+  }
+
+  /** Persist the preferred external browser (package id / scheme id; '' clears it). */
+  async setPreferredBrowser(id: string): Promise<void> {
+    await this.browserSettings.setPreferred(id);
+    this.emit(); // refresh the Settings row + the hand-off resolution
+  }
+
   /**
    * Upload an image (base64) over Tor to the configured Blossom host. Returns the NIP-94 imeta
    * (url + sha256 + BlurHash) and remembers it so a subsequent post() referencing the URL
@@ -2882,6 +3490,15 @@ export class AppRuntime {
     contentWarning?: string,
   ): Promise<void> {
     if (!this.identity) return;
+    // A PRIVATE/encrypted space's post must NOT be promotable to the PUBLIC feed: promotion publishes
+    // the body as a public kind-1 AND edits the source in place — for a members-only space that would
+    // publish members-only content in the clear, and the (unencrypted) edit-back would be a plaintext
+    // write into an E2E space (which decrypt-on-read then hides, making the post vanish). Refuse it
+    // here; the UI also hides the action for private spaces (defence in depth).
+    if (message.kind === GroupKind.Chat) {
+      const sourceGid = eventGroupId(message);
+      if (sourceGid && (this.isPrivateSpace(sourceGid) || isEncryptedSpace(sourceGid))) return;
+    }
     const body = this.withMyName(content);
     // 1) Publish the canonical feed thread (article if titled, else a plain note).
     const feedEvent = title

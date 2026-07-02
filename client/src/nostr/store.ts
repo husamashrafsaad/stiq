@@ -6,6 +6,7 @@
 import type {Event} from 'nostr-tools/pure';
 import {Kind} from './events';
 import type {SecureStorage} from '../keys/keystore';
+import {LEGACY_EVENTS_CACHE, eventsCacheKey} from '../app/workspaceKeys';
 
 export interface FeedQuery {
   kinds?: number[];
@@ -203,8 +204,6 @@ export class InMemoryEventStore implements EventStore {
   }
 }
 
-/** Secure-storage key holding the JSON-serialized event cache. */
-const EVENTS_CACHE_ITEM = 'stiq.events.cache';
 /** Cap the persisted blob: keep the newest N events so the file can't grow without bound. */
 const MAX_PERSISTED_EVENTS = 2000;
 /** Coalesce a burst of incoming events into one write. */
@@ -219,15 +218,24 @@ const FLUSH_DEBOUNCE_MS = 1500;
 export class PersistentEventStore extends InMemoryEventStore {
   private flushTimer?: ReturnType<typeof setTimeout>;
 
-  private constructor(private readonly storage: SecureStorage) {
+  private constructor(
+    private readonly storage: SecureStorage,
+    /** Secure-storage key holding this community's JSON-serialized event cache. */
+    private readonly cacheItem: string,
+  ) {
     super();
   }
 
-  /** Load any previously persisted events, then return a ready store. Never throws. */
-  static async create(storage: SecureStorage): Promise<PersistentEventStore> {
-    const store = new PersistentEventStore(storage);
+  /**
+   * Load community `cid`'s previously persisted events, then return a ready store. Each community
+   * gets its own encrypted cache blob (`stiq.events.cache.<cid>`) so switching communities never
+   * mixes their feeds/DMs; omitting `cid` targets the legacy global blob (pre-silo / un-enrolled).
+   * Never throws.
+   */
+  static async create(storage: SecureStorage, cid?: string): Promise<PersistentEventStore> {
+    const store = new PersistentEventStore(storage, cid ? eventsCacheKey(cid) : LEGACY_EVENTS_CACHE);
     try {
-      const raw = await storage.getItem(EVENTS_CACHE_ITEM);
+      const raw = await storage.getItem(store.cacheItem);
       if (raw) {
         const arr = JSON.parse(raw) as unknown;
         if (Array.isArray(arr)) {
@@ -265,7 +273,7 @@ export class PersistentEventStore extends InMemoryEventStore {
       clearTimeout(this.flushTimer);
       this.flushTimer = undefined;
     }
-    void this.storage.removeItem(EVENTS_CACHE_ITEM).catch(() => undefined);
+    void this.storage.removeItem(this.cacheItem).catch(() => undefined);
   }
 
   private scheduleFlush(): void {
@@ -281,9 +289,87 @@ export class PersistentEventStore extends InMemoryEventStore {
   private async flush(): Promise<void> {
     try {
       const newest = this.query({limit: MAX_PERSISTED_EVENTS});
-      await this.storage.setItem(EVENTS_CACHE_ITEM, JSON.stringify(newest));
+      await this.storage.setItem(this.cacheItem, JSON.stringify(newest));
     } catch {
       // best effort — the in-memory copy is still served this session
     }
+  }
+}
+
+/** The subset of the concrete store's version API that upstream cache-invalidation duck-types on. */
+interface VersionedStore {
+  version?(): number;
+  versionOf?(kinds: number[]): number;
+  kindVersion?(kind: number): number;
+}
+
+/**
+ * SwappableEventStore — an EventStore facade whose backing store can be swapped at runtime.
+ *
+ * The community switch replaces the ENTIRE event cache (each community has its own encrypted DB
+ * file). Both the AppRuntime and the RelayClient hold the store by reference, so rather than
+ * rebuild every consumer on a switch, they hold THIS wrapper and the switch just calls
+ * {@link setInner}. The relay writes and the feed reads then transparently follow the active
+ * community's store. (The switch tears the relay down before swapping and rebuilds it after, so no
+ * write is ever in flight across a swap.)
+ *
+ * The version counters (`version`/`versionOf`/`kindVersion`) that drive the feed/channel caches are
+ * passed through with a monotone base added, so a swap ALWAYS registers as a change upstream even
+ * though the incoming inner store's counters start at 0 — the cache can never mistake community B's
+ * fresh store for an unchanged community A.
+ */
+export class SwappableEventStore implements EventStore {
+  private base = 0;
+
+  constructor(private inner: EventStore) {}
+
+  /** The current backing store (e.g. to persist/flush it before a swap). */
+  get current(): EventStore {
+    return this.inner;
+  }
+
+  /** Swap the backing store (community switch). Advances the version base so caches recompute. */
+  setInner(inner: EventStore): void {
+    this.base = this.version() + 1;
+    this.inner = inner;
+  }
+
+  save(event: Event): boolean {
+    return this.inner.save(event);
+  }
+  has(id: string): boolean {
+    return this.inner.has(id);
+  }
+  getById(id: string): Event | undefined {
+    return this.inner.getById(id);
+  }
+  query(q: FeedQuery): Event[] {
+    return this.inner.query(q);
+  }
+  getPosts(limit?: number): Event[] {
+    return this.inner.getPosts(limit);
+  }
+  latestCreatedAt(kinds?: number[]): number | undefined {
+    return this.inner.latestCreatedAt(kinds);
+  }
+  size(): number {
+    return this.inner.size();
+  }
+  remove(id: string): boolean {
+    return this.inner.remove?.(id) ?? false;
+  }
+  clear(): void {
+    this.inner.clear();
+  }
+
+  // Version passthrough (+base) so duck-typed cache invalidation keeps working across swaps.
+  version(): number {
+    return this.base + ((this.inner as VersionedStore).version?.() ?? 0);
+  }
+  versionOf(kinds: number[]): number {
+    return this.base + ((this.inner as VersionedStore).versionOf?.(kinds) ?? 0);
+  }
+  kindVersion(kind: number): number {
+    return this.base + ((this.inner as VersionedStore).kindVersion?.(kind) ?? 0);
   }
 }

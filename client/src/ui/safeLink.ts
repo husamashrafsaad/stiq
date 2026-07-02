@@ -1,14 +1,15 @@
 /**
  * App-level safe-link opener.
  *
- * SafeWebView is a full-screen <Modal>. Rendering it INSIDE a screen that is itself a <Modal>
- * (channels, group views, sheets) nests a Modal inside a Modal — which Android silently fails to
- * present (the window is created but never gains focus, so "Open link" appeared to do nothing).
+ * Any component opens a link by calling openSafeLink(url); a SINGLE <SafeLinkHost/> mounted once at
+ * the app root (a sibling of AppShell) presents the one private browser.
  *
- * So links are never opened by rendering SafeWebView locally. Instead any component calls
- * openSafeLink(url); a SINGLE <SafeLinkHost/> mounted at the app root (a sibling of AppShell, never
- * nested) renders the one SafeWebView. This mirrors the setMediaService / RemovalSheet-at-root
- * patterns already used in this app for exactly this reason.
+ * The host keeps its <Modal> PERMANENTLY MOUNTED and only toggles `visible`. On the old RN
+ * architecture (Paper) each <Modal> is a separate Android Dialog window, and ReactModalHostView fires
+ * the native Dialog.show ONLY on a false→true `visible` transition observed after the view is
+ * attached; conditionally mounting the <Modal> element already-visible drops that show (the Dialog is
+ * created but never shown), which is what made "Open link" silently do nothing. Mount-once-and-toggle
+ * mirrors the always-mounted RemovalSheet/BanSheet host modals (and the setMediaService pattern).
  */
 type Listener = (url: string | null) => void;
 

@@ -14,8 +14,13 @@
  */
 import {useSyncExternalStore} from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import {LEGACY_DM_BLOCKLIST, dmBlocklistKey} from '../app/workspaceKeys';
 
-const KEY = 'stiq_dm_blocklist';
+// The storage key is per identity slot — a block is "hide this peer's DMs from ME", and each
+// enrolled community has its own npub/inbox, so blocks must not bleed across communities. The key
+// is mutable and repointed by reloadBlocklistFor() on a community switch. Defaults to the legacy
+// global key until a slot is known.
+let _key = LEGACY_DM_BLOCKLIST;
 
 let _loaded = false;
 let _loading: Promise<void> | null = null;
@@ -28,10 +33,25 @@ function emit(): void {
 
 async function persist(): Promise<void> {
   try {
-    await AsyncStorage.setItem(KEY, JSON.stringify([..._blocked]));
+    await AsyncStorage.setItem(_key, JSON.stringify([..._blocked]));
   } catch {
     /* best effort — a failed write just means the block isn't persisted across restarts */
   }
+}
+
+/**
+ * Re-point the blocklist at a different identity slot and reload it (community switch). The
+ * in-memory set is cleared and re-hydrated from the new slot's key, then subscribers are notified so
+ * the inbox/conversation views recompute. Blocks are intentionally NOT carried across communities —
+ * a fresh community starts with an empty blocklist.
+ */
+export async function reloadBlocklistFor(slotId?: string): Promise<void> {
+  _key = slotId ? dmBlocklistKey(slotId) : LEGACY_DM_BLOCKLIST;
+  _blocked.clear();
+  _loaded = false;
+  _loading = null;
+  await loadBlocklist();
+  emit();
 }
 
 /**
@@ -44,7 +64,7 @@ export async function loadBlocklist(): Promise<void> {
   if (_loading) return _loading;
   _loading = (async () => {
     try {
-      const raw = await AsyncStorage.getItem(KEY);
+      const raw = await AsyncStorage.getItem(_key);
       if (raw) {
         for (const pubkey of JSON.parse(raw) as string[]) {
           if (pubkey) _blocked.add(pubkey);

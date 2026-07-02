@@ -75,7 +75,8 @@ export interface GroupMeta {
   /** private = only members may read (vs public). */
   private?: boolean;
   gradient?: GradientSpec;
-  /** broadcast = messages in this group are forwarded to the open firehose. */
+  /** broadcast = only admins may post top-level messages (relay-enforced in policy/groups.go);
+   * members may still comment/react. This is an admins-only-posting flag, NOT firehose forwarding. */
   broadcast?: boolean;
   /** Emoji set admins enable as one-tap reactions on every post. Empty/absent = none.
    * Mirrors {@link ChannelMetadata.reactions} so the shared reactions tally works unchanged. */
@@ -138,6 +139,24 @@ export function buildGroupCreate(groupId: string, meta: GroupMeta = {}): Unsigne
     tags: [['h', groupId], ...metaTags(meta)],
     content: '',
   };
+}
+
+/**
+ * Local, self-authored OPTIMISTIC group state (39000 metadata + 39001 admins + 39002 members) so a
+ * freshly-created NIP-29 space renders correctly and IMMEDIATELY — right name/type/gradient, the
+ * creator recognized as owner+admin+member (so the composer + encryption banner show at once) — with
+ * no wait on the relay's authoritative 39000-39003 round-trip over Tor. Each carries an `['optimistic']`
+ * marker so any relay copy supersedes it on arrival ({@link betterState}). These are stored LOCALLY
+ * only (the relay rejects client-authored state), never published.
+ */
+export function buildOptimisticGroupState(groupId: string, meta: GroupMeta, owner: string): UnsignedEvent[] {
+  const created_at = nowSec();
+  const opt = ['optimistic'];
+  return [
+    {kind: GroupKind.Metadata, created_at, content: '', tags: [['d', groupId], ...metaTags(meta), ['owner', owner], opt]},
+    {kind: GroupKind.Admins,   created_at, content: '', tags: [['d', groupId], ['p', owner, ROLE_ADMIN], opt]},
+    {kind: GroupKind.Members,  created_at, content: '', tags: [['d', groupId], ['p', owner], opt]},
+  ];
 }
 
 export function buildGroupEditMetadata(groupId: string, meta: GroupMeta): UnsignedEvent {
@@ -313,11 +332,33 @@ export function parseGroupPubkeys(event: Event): string[] {
 
 // ── store selectors (latest replaceable state wins) ───────────────────────────────────────
 
+/**
+ * A locally-seeded OPTIMISTIC state event (see {@link buildOptimisticGroupState}) — written by the
+ * creator so a fresh NIP-29 space renders correctly at once, and ALWAYS superseded by any relay copy.
+ */
+function isOptimistic(ev: Event): boolean {
+  return ev.tags.some(t => t[0] === 'optimistic');
+}
+
+/**
+ * Pick the winning replaceable-state event: a relay (authoritative, non-optimistic) copy beats an
+ * optimistic seed regardless of timestamp (so the seed can never shadow real relay state, even under
+ * clock skew); among events of the same authority, the latest `created_at` wins.
+ */
+function betterState(prev: Event | undefined, ev: Event): Event {
+  if (!prev) return ev;
+  const pOpt = isOptimistic(prev);
+  const eOpt = isOptimistic(ev);
+  if (pOpt !== eOpt) return pOpt ? ev : prev;
+  return ev.created_at > prev.created_at ? ev : prev;
+}
+
 function latestStateByGroup(store: EventStore, kind: number, groupId: string): Event | undefined {
-  return store
-    .query({kinds: [kind]})
-    .filter(e => stateGroupId(e) === groupId)
-    .sort((a, b) => b.created_at - a.created_at)[0];
+  let best: Event | undefined;
+  for (const e of store.query({kinds: [kind]})) {
+    if (stateGroupId(e) === groupId) best = betterState(best, e);
+  }
+  return best;
 }
 
 export function groupState(store: EventStore, groupId: string): GroupState | null {
@@ -516,23 +557,18 @@ function _buildSummaries(
   const latestMembers = new Map<string, Event>();
   const latestAdmins = new Map<string, Event>();
 
+  // betterState: a relay copy supersedes an optimistic seed; otherwise latest created_at wins.
   for (const ev of store.query({kinds: [GroupKind.Metadata]})) {
     const gid = stateGroupId(ev);
-    if (!gid) continue;
-    const prev = latestMeta.get(gid);
-    if (!prev || ev.created_at > prev.created_at) latestMeta.set(gid, ev);
+    if (gid) latestMeta.set(gid, betterState(latestMeta.get(gid), ev));
   }
   for (const ev of store.query({kinds: [GroupKind.Members]})) {
     const gid = stateGroupId(ev);
-    if (!gid) continue;
-    const prev = latestMembers.get(gid);
-    if (!prev || ev.created_at > prev.created_at) latestMembers.set(gid, ev);
+    if (gid) latestMembers.set(gid, betterState(latestMembers.get(gid), ev));
   }
   for (const ev of store.query({kinds: [GroupKind.Admins]})) {
     const gid = stateGroupId(ev);
-    if (!gid) continue;
-    const prev = latestAdmins.get(gid);
-    if (!prev || ev.created_at > prev.created_at) latestAdmins.set(gid, ev);
+    if (gid) latestAdmins.set(gid, betterState(latestAdmins.get(gid), ev));
   }
 
   const out: GroupSummary[] = [];

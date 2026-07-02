@@ -8,7 +8,7 @@
  *   4. Storage     — delete rendered media, clear old cache
  *   5. Security    — disable PIN lock, kill switch
  */
-import React, {useEffect, useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 import {
   Alert,
   Modal,
@@ -23,9 +23,10 @@ import {
 import {colors, fontSerif, radius, space, type as typeScale, weight, type Palette} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import type {Profile} from '../../profile/profile';
-import type {EnrolledCommunity} from '../../communities/communityStore';
+import {communityId, type EnrolledCommunity} from '../../communities/communityStore';
 import type {KeySlot} from '../../keys/keyRing';
 import {validateEndpoint} from '../../media/mediaSettings';
+import {isTorBrowserId, type InstalledBrowser} from '../../browser/browserData';
 import {describeConnection, type ConnectionState} from '../../connection';
 import {DEFAULT_TOR_PREFS, type TorConnectionPrefs} from '../../tor/torSettings';
 import {ConnectionSheet, MODE_LABEL} from './ConnectionSheet';
@@ -59,6 +60,10 @@ export interface SettingsScreenProps {
   onLoadCommunities?: () => Promise<{list: EnrolledCommunity[]; activeId: string | null}>;
   /** Switch the active community (relay reconnects automatically). */
   onSwitchCommunity?: (id: string) => void;
+  /** Leave a community — wipes its identity + cached data on-device (irreversible). */
+  onRemoveCommunity?: (id: string) => void;
+  /** Start onboarding in ADD mode to join ANOTHER community (additive; keeps existing ones). */
+  onJoinAnotherCommunity?: () => void;
   /** Load the multi-identity key ring (async, called when the identity sheet opens). */
   onLoadKeySlots?: () => Promise<{slots: KeySlot[]; activeId: string | null}>;
   /** Switch the active identity by key-ring slot id. */
@@ -69,6 +74,12 @@ export interface SettingsScreenProps {
   onGetBlossomEndpoint?: () => string;
   /** Persist a new Blossom upload endpoint. */
   onSetBlossomEndpoint?: (url: string) => void;
+  /** Read the user's preferred external browser launch id ('' = none chosen). */
+  onGetPreferredBrowser?: () => string;
+  /** Persist the preferred external browser (package/scheme id; '' clears it). */
+  onSetPreferredBrowser?: (id: string) => void;
+  /** List installed browsers (for the picker). */
+  onListBrowsers?: () => Promise<InstalledBrowser[]>;
   /** Live Tor connection state (drives the CONNECTION status row). */
   connection?: ConnectionState;
   /** Read the user's Tor connection preferences (mode + advanced). */
@@ -96,11 +107,14 @@ export function SettingsScreen({
   onWipe,
   onLoadCommunities,
   onSwitchCommunity,
+  onRemoveCommunity,
+  onJoinAnotherCommunity,
   onLoadKeySlots,
-  onSwitchIdentity,
-  onAddIdentity,
   onGetBlossomEndpoint,
   onSetBlossomEndpoint,
+  onGetPreferredBrowser,
+  onSetPreferredBrowser,
+  onListBrowsers,
   connection,
   onGetConnectionPrefs,
   onApplyConnectionPrefs,
@@ -110,13 +124,20 @@ export function SettingsScreen({
   const [clearing, setClearing] = useState(false);
   const [communities, setCommunities] = useState<EnrolledCommunity[]>([]);
   const [activeCommunityId, setActiveCommunityId] = useState<string | null>(null);
-
-  // Multi-identity key-ring switcher (inline sheet, opened from the "Manage identities" row).
-  const [identitySheetOpen, setIdentitySheetOpen] = useState(false);
+  // Identity slots, keyed to communities by relay onion, so each community row can show ITS OWN
+  // on-device identity (npub + gradient) — the whole point of the silo is a different you per space.
+  const [slots, setSlots] = useState<KeySlot[]>([]);
 
   // Blossom upload endpoint: input + "saved" confirmation, seeded when the modal opens.
   const [blossomInput, setBlossomInput] = useState('');
   const [blossomSaved, setBlossomSaved] = useState(false);
+
+  // Preferred external browser: the picker sheet + the installed-browser list, loaded on open.
+  const [browserSheetOpen, setBrowserSheetOpen] = useState(false);
+  const [preferredBrowser, setPreferredBrowser] = useState('');
+  const [browsers, setBrowsers] = useState<InstalledBrowser[]>([]);
+  // A Tor browser, when installed, always wins the hand-off (overrides the stored preference).
+  const torInstalledId = browsers.find(b => isTorBrowserId(b.id))?.id ?? null;
 
   // Connection mode sheet (opened from the CONNECTION row); prefs seeded when the modal opens.
   const [connectionSheetOpen, setConnectionSheetOpen] = useState(false);
@@ -128,14 +149,26 @@ export function SettingsScreen({
     setConnectionPrefs(onGetConnectionPrefs?.() ?? DEFAULT_TOR_PREFS);
   }, [visible, onGetConnectionPrefs]);
 
-  // Load communities whenever the modal opens.
+  // Load communities + identity slots whenever the modal opens.
   useEffect(() => {
-    if (!visible || !onLoadCommunities) return;
-    void onLoadCommunities().then(({list, activeId}) => {
-      setCommunities(list);
-      setActiveCommunityId(activeId);
-    });
-  }, [visible, onLoadCommunities]);
+    if (!visible) return;
+    if (onLoadCommunities) {
+      void onLoadCommunities().then(({list, activeId}) => {
+        setCommunities(list);
+        setActiveCommunityId(activeId);
+      });
+    }
+    if (onLoadKeySlots) {
+      void onLoadKeySlots().then(({slots: list}) => setSlots(list));
+    }
+  }, [visible, onLoadCommunities, onLoadKeySlots]);
+
+  // Each community's on-device npub (its bound identity slot, matched by relay onion).
+  const npubByCommunity = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const slot of slots) map.set(communityId(slot.relayUrl), slot.npub);
+    return map;
+  }, [slots]);
 
   // Seed the Blossom field from the persisted value each time the modal opens.
   useEffect(() => {
@@ -143,6 +176,15 @@ export function SettingsScreen({
     setBlossomInput(onGetBlossomEndpoint?.() ?? '');
     setBlossomSaved(false);
   }, [visible, onGetBlossomEndpoint]);
+
+  // Seed the preferred browser + refresh the installed-browser list each time the modal opens.
+  useEffect(() => {
+    if (!visible) return;
+    setPreferredBrowser(onGetPreferredBrowser?.() ?? '');
+    if (onListBrowsers) {
+      void onListBrowsers().then(setBrowsers).catch(() => setBrowsers([]));
+    }
+  }, [visible, onGetPreferredBrowser, onListBrowsers]);
 
   // PIN verification dialog — shown when the user tries to disable PIN lock
   const [pinDialogVisible, setPinDialogVisible] = useState(false);
@@ -209,6 +251,26 @@ export function SettingsScreen({
     setActiveCommunityId(id);
     onSwitchCommunity?.(id);
     onClose();
+  };
+
+  const handleLeaveCommunity = (community: EnrolledCommunity): void => {
+    if (!onRemoveCommunity) return;
+    const name = community.name ?? 'this community';
+    Alert.alert(
+      `Leave ${name}?`,
+      'This permanently deletes this community’s identity (its npub) and all of its cached posts and messages from this device. You can’t undo this — rejoining later makes a brand-new identity.',
+      [
+        {text: 'Cancel', style: 'cancel'},
+        {
+          text: 'Leave & wipe',
+          style: 'destructive',
+          onPress: () => {
+            onRemoveCommunity(community.id);
+            setCommunities(prev => prev.filter(x => x.id !== community.id));
+          },
+        },
+      ],
+    );
   };
 
   const handleWipe = (): void => {
@@ -288,35 +350,57 @@ export function SettingsScreen({
             <Text style={[s.heroChevron, {color: c.textMuted}]}>›</Text>
           </Pressable>
 
-          {/* ── Communities ─────────────────────────────── */}
-          {communities.length > 0 && (
+          {/* ── Communities ──────────────────────────────────────────────────────────────
+              The single home for multi-community: each row is a distinct identity (its own npub +
+              gradient). Tap a community to switch to it (everything — feed, DMs, name, gradient —
+              changes); hold to leave (wipes it); "Join another community" adds one. */}
+          {(communities.length > 0 || onJoinAnotherCommunity) && (
             <>
               <SectionHeader label="COMMUNITIES" color={c.textMuted} />
               {communities.map(community => {
                 const isActive = community.id === activeCommunityId;
                 const label = community.name ?? community.id.slice(0, 20) + '…';
-                const sublabel = community.organizerLabel
-                  ? `via ${community.organizerLabel}`
-                  : community.relayUrl.replace(/^wss?:\/\//, '').slice(0, 28) + '…';
+                const npub = npubByCommunity.get(community.id);
+                const sublabel = npub
+                  ? `${npub.slice(0, 18)}…`
+                  : community.organizerLabel
+                    ? `via ${community.organizerLabel}`
+                    : community.relayUrl.replace(/^wss?:\/\//, '').slice(0, 24) + '…';
                 return (
                   <Pressable
                     key={community.id}
                     style={[s.row, {backgroundColor: c.surfaceAlt}]}
                     onPress={() => { if (!isActive) handleSwitchCommunity(community.id); }}
-                    android_ripple={{color: '#ffffff10'}}
-                    disabled={isActive}>
-                    <View style={s.rowBody}>
-                      <Text style={[s.rowLabel, {color: c.textPrimary}]}>{label}</Text>
-                      <Text style={[s.rowSub, {color: c.textSecondary}]}>{sublabel}</Text>
+                    onLongPress={() => handleLeaveCommunity(community)}
+                    android_ripple={{color: '#ffffff10'}}>
+                    <GradientAvatar seed={npub ?? community.id} size={38} ring={isActive} />
+                    <View style={[s.rowBody, {marginLeft: space.md}]}>
+                      <Text style={[s.rowLabel, {color: c.textPrimary}]} numberOfLines={1}>{label}</Text>
+                      <Text style={[s.rowSub, {color: c.textSecondary}]} numberOfLines={1}>
+                        {sublabel}{onRemoveCommunity ? '  ·  hold to leave' : ''}
+                      </Text>
                     </View>
                     {isActive ? (
                       <Text style={[s.activeBadge, {color: c.accent}]}>Active</Text>
                     ) : (
-                      <Text style={[s.rowChevron, {color: c.textMuted}]}>›</Text>
+                      <Text style={[s.rowChevron, {color: c.textMuted}]}>Switch ›</Text>
                     )}
                   </Pressable>
                 );
               })}
+              {onJoinAnotherCommunity && (
+                <Pressable
+                  style={[s.row, {backgroundColor: c.surfaceAlt}]}
+                  onPress={() => { onJoinAnotherCommunity(); onClose(); }}
+                  android_ripple={{color: '#ffffff10'}}>
+                  <View style={s.rowBody}>
+                    <Text style={[s.rowLabel, {color: c.accent}]}>＋ Join another community</Text>
+                    <Text style={[s.rowSub, {color: c.textSecondary}]}>
+                      A separate identity — new npub, name, and gradient — via another invite code
+                    </Text>
+                  </View>
+                </Pressable>
+              )}
             </>
           )}
 
@@ -341,14 +425,6 @@ export function SettingsScreen({
               label="Passwords"
               value="Saved logins"
               onPress={() => setPasswordsOpen(true)}
-              c={c}
-            />
-          )}
-          {onSwitchIdentity && (
-            <NavRow
-              label="Manage identities"
-              value="Switch · add"
-              onPress={() => setIdentitySheetOpen(true)}
               c={c}
             />
           )}
@@ -395,6 +471,25 @@ export function SettingsScreen({
                   </Text>
                 </Pressable>
               </View>
+            </>
+          )}
+
+          {/* ── Browser (external hand-off default) ─────── */}
+          {onSetPreferredBrowser !== undefined && (
+            <>
+              <SectionHeader label="BROWSER" color={c.textMuted} />
+              <NavRow
+                label="Default browser"
+                value={
+                  torInstalledId
+                    ? 'Tor Browser'
+                    : preferredBrowser
+                      ? browsers.find(b => b.id === preferredBrowser)?.label ?? preferredBrowser
+                      : 'Not set'
+                }
+                onPress={() => setBrowserSheetOpen(true)}
+                c={c}
+              />
             </>
           )}
 
@@ -490,24 +585,6 @@ export function SettingsScreen({
         </ScrollView>
       </View>
 
-      {/* Identity switcher — inline sheet over the Settings modal */}
-      <IdentitySwitcherSheet
-        visible={identitySheetOpen}
-        onClose={() => setIdentitySheetOpen(false)}
-        c={c}
-        onLoadKeySlots={onLoadKeySlots}
-        onSwitchIdentity={
-          onSwitchIdentity
-            ? id => { setIdentitySheetOpen(false); onSwitchIdentity(id); onClose(); }
-            : undefined
-        }
-        onAddIdentity={
-          onAddIdentity
-            ? () => { setIdentitySheetOpen(false); onAddIdentity(); onClose(); }
-            : undefined
-        }
-      />
-
       {/* Connection mode picker — inline sheet over the Settings modal */}
       {onApplyConnectionPrefs !== undefined && (
         <ConnectionSheet
@@ -520,6 +597,23 @@ export function SettingsScreen({
             setConnectionPrefs(prefs);
             onApplyConnectionPrefs(prefs);
             setConnectionSheetOpen(false);
+          }}
+        />
+      )}
+
+      {/* Default external browser picker — inline sheet over the Settings modal */}
+      {onSetPreferredBrowser !== undefined && (
+        <BrowserPickerSheet
+          visible={browserSheetOpen}
+          onClose={() => setBrowserSheetOpen(false)}
+          c={c}
+          browsers={browsers}
+          torInstalledId={torInstalledId}
+          preferred={preferredBrowser}
+          onApply={id => {
+            setPreferredBrowser(id);
+            onSetPreferredBrowser(id);
+            setBrowserSheetOpen(false);
           }}
         />
       )}
@@ -570,87 +664,100 @@ function SectionHeader({label, color}: {label: string; color: string}): React.JS
 }
 
 /**
- * IdentitySwitcherSheet — a minimal list of key-ring slots with an active indicator, plus an
- * "Add new identity" dashed button that starts onboarding. Loads slots lazily when shown.
+ * BrowserPickerSheet — choose the external browser the "Open in my browser" hand-off targets.
+ * When a Tor browser is installed it is shown locked (always used — the visit stays over Tor).
+ * Otherwise the user picks from installed browsers; non-Tor choices are flagged as leaving Tor.
  */
-function IdentitySwitcherSheet({
+function BrowserPickerSheet({
   visible,
   onClose,
   c,
-  onLoadKeySlots,
-  onSwitchIdentity,
-  onAddIdentity,
+  browsers,
+  torInstalledId,
+  preferred,
+  onApply,
 }: {
   visible: boolean;
   onClose: () => void;
   c: Palette;
-  onLoadKeySlots?: () => Promise<{slots: KeySlot[]; activeId: string | null}>;
-  onSwitchIdentity?: (slotId: string) => void;
-  onAddIdentity?: () => void;
+  browsers: InstalledBrowser[];
+  torInstalledId: string | null;
+  preferred: string;
+  onApply: (id: string) => void;
 }): React.JSX.Element {
-  const [slots, setSlots] = useState<KeySlot[]>([]);
-  const [activeId, setActiveId] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!visible || !onLoadKeySlots) return;
-    void onLoadKeySlots().then(({slots: list, activeId: active}) => {
-      setSlots(list);
-      setActiveId(active);
-    });
-  }, [visible, onLoadKeySlots]);
-
   return (
     <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
       <View style={s.identityOverlay}>
         <View style={[s.identitySheet, {backgroundColor: c.bg, borderColor: c.border}]}>
           <View style={[s.identityHeader, {borderBottomColor: c.border}]}>
-            <Text style={[s.identityTitle, {color: c.textPrimary}]}>Identities</Text>
+            <Text style={[s.identityTitle, {color: c.textPrimary}]}>Default browser</Text>
             <Pressable onPress={onClose} hitSlop={10}>
               <Text style={[s.identityClose, {color: c.accent}]}>Done</Text>
             </Pressable>
           </View>
 
           <ScrollView style={s.identityList} showsVerticalScrollIndicator={false}>
-            {slots.length === 0 ? (
+            {torInstalledId ? (
+              <>
+                <View style={[s.identityRow, {backgroundColor: c.surfaceAlt}]}>
+                  <Text style={s.browserGlyph}>🧅</Text>
+                  <View style={s.identityRowBody}>
+                    <Text style={[s.identityName, {color: c.textPrimary}]} numberOfLines={1}>
+                      {browsers.find(b => b.id === torInstalledId)?.label ?? 'Tor Browser'}
+                    </Text>
+                    <Text style={[s.rowSub, {color: c.textSecondary}]} numberOfLines={1}>
+                      Always used — stays anonymous over Tor
+                    </Text>
+                  </View>
+                  <Text style={[s.identityActive, {color: c.accent}]}>✓</Text>
+                </View>
+                <Text style={[s.identityEmpty, {color: c.textSecondary}]}>
+                  Tor Browser is installed, so links always open there. Uninstall it to pick another
+                  browser.
+                </Text>
+              </>
+            ) : browsers.length === 0 ? (
               <Text style={[s.identityEmpty, {color: c.textSecondary}]}>
-                No saved identities yet. Add one to switch between communities.
+                No browsers found. Install Tor Browser to open links privately.
               </Text>
             ) : (
-              slots.map(slot => {
-                const isActive = slot.id === activeId;
-                return (
-                  <View key={slot.id} style={[s.identityRow, {backgroundColor: c.surfaceAlt}]}>
-                    <GradientAvatar seed={slot.npub} size={40} ring />
-                    <View style={s.identityRowBody}>
-                      <Text style={[s.identityName, {color: c.textPrimary}]} numberOfLines={1}>
-                        {slot.communityName}
-                      </Text>
-                      <Text style={[s.identityNpub, {color: c.link}]} numberOfLines={1}>
-                        {slot.npub.slice(0, 18)}…
-                      </Text>
-                    </View>
-                    {isActive ? (
-                      <Text style={[s.identityActive, {color: c.accent}]}>Active</Text>
-                    ) : (
-                      <Pressable
-                        style={[s.identitySwitchBtn, {borderColor: c.border}]}
-                        onPress={() => onSwitchIdentity?.(slot.id)}
-                        android_ripple={{color: '#ffffff10'}}>
-                        <Text style={[s.identitySwitchText, {color: c.accent}]}>Switch</Text>
-                      </Pressable>
-                    )}
-                  </View>
-                );
-              })
-            )}
-
-            {onAddIdentity && (
-              <Pressable
-                style={[s.identityAddBtn, {borderColor: c.border}]}
-                onPress={onAddIdentity}
-                android_ripple={{color: '#ffffff08'}}>
-                <Text style={[s.identityAddText, {color: c.textSecondary}]}>+ Add new identity</Text>
-              </Pressable>
+              <>
+                {browsers.map(b => {
+                  const isSel = b.id === preferred;
+                  const tor = isTorBrowserId(b.id);
+                  return (
+                    <Pressable
+                      key={b.id}
+                      style={[s.identityRow, {backgroundColor: c.surfaceAlt}]}
+                      onPress={() => onApply(b.id)}
+                      android_ripple={{color: '#ffffff10'}}>
+                      <Text style={s.browserGlyph}>{tor ? '🧅' : '🌐'}</Text>
+                      <View style={s.identityRowBody}>
+                        <Text style={[s.identityName, {color: c.textPrimary}]} numberOfLines={1}>
+                          {b.label}
+                          {tor ? '  ★' : ''}
+                        </Text>
+                        <Text
+                          style={[s.rowSub, {color: tor ? c.textSecondary : c.danger}]}
+                          numberOfLines={1}>
+                          {tor ? 'Stays over Tor' : 'Exits Tor via an exit node'}
+                        </Text>
+                      </View>
+                      {isSel ? <Text style={[s.identityActive, {color: c.accent}]}>✓</Text> : null}
+                    </Pressable>
+                  );
+                })}
+                {preferred ? (
+                  <Pressable
+                    style={[s.identityAddBtn, {borderColor: c.border}]}
+                    onPress={() => onApply('')}
+                    android_ripple={{color: '#ffffff08'}}>
+                    <Text style={[s.identityAddText, {color: c.textSecondary}]}>
+                      Clear — ask each time
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </>
             )}
           </ScrollView>
         </View>
@@ -747,6 +854,7 @@ const s = StyleSheet.create({
   rowValue: {fontSize: typeScale.caption, maxWidth: 120},
   rowChevron: {fontSize: 20},
   activeBadge: {fontSize: typeScale.caption, fontWeight: weight.semibold},
+  browserGlyph: {fontSize: 18},
 
   // Segmented control (Theme row)
   segmented: {

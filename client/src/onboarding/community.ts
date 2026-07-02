@@ -5,9 +5,13 @@
  *
  *   v1: stiq:community:1;<relay-onion-ws-url>;<issuer-rsa-public-key-base64-DER>
  *   v2: stiq:community:2;<relay-onion-ws-url>;<issuer-rsa-public-key-base64-DER>;<organizer-npub>
+ *   v3: stiq:community:3;<relay-onion-ws-url>;<issuer-rsa-public-key-base64-DER>;<organizer-npub>;<community-key-base64>
  *
  * The organizer npub is the moderation root of trust: clients honor a dynamic moderator
  * roster and rate-limit policy only when signed by this key (see moderation/organizerConfig).
+ * v3 additionally carries the shared community key — the membership secret every member holds to
+ * attribute blind posts locally while the relay/host stays blind (see blind-posting, branch
+ * claude/unruffled-ritchie-32f612). It is NOT a signing key; it decrypts attribution only.
  */
 import {isOnionWsUrl} from '../util/onion';
 import type {TagPolicy} from '../feed/tagPolicy';
@@ -54,7 +58,7 @@ export type CommunityResult =
 
 export function encodeCommunity(c: Community): string {
   // v3 carries the community key (5th field); emit it only when both the organizer npub and the
-  // key are present, so the positional format stays unambiguous.
+  // key are present, so the positional format stays unambiguous. Otherwise emit a v2 code.
   if (c.organizerNpub && c.communityKey) {
     return `${COMMUNITY_PREFIX}3;${c.relayUrl};${c.issuerPublicKey};${c.organizerNpub};${c.communityKey}`;
   }

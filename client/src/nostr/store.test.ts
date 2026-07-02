@@ -1,4 +1,4 @@
-import {InMemoryEventStore} from './store';
+import {InMemoryEventStore, SwappableEventStore} from './store';
 import type {Event} from 'nostr-tools/pure';
 
 function ev(id: string, kind: number, createdAt: number): Event {
@@ -87,5 +87,38 @@ describe('InMemoryEventStore', () => {
     s.save(a);
     s.save(b);
     expect(s.query({kinds: [1], authors: ['bob']}).map(e => e.id)).toEqual(['b']);
+  });
+});
+
+describe('SwappableEventStore', () => {
+  it('delegates to the inner store and swaps it on setInner', () => {
+    const a = new InMemoryEventStore();
+    a.save(ev('a1', 1, 100));
+    const wrap = new SwappableEventStore(a);
+    expect(wrap.query({kinds: [1]}).map(e => e.id)).toEqual(['a1']);
+
+    const b = new InMemoryEventStore();
+    b.save(ev('b1', 1, 200));
+    wrap.setInner(b);
+    // Reads now come from B; A's events are no longer visible through the wrapper.
+    expect(wrap.query({kinds: [1]}).map(e => e.id)).toEqual(['b1']);
+    // A write through the wrapper lands in the current inner (B).
+    wrap.save(ev('b2', 1, 300));
+    expect(b.has('b2')).toBe(true);
+    expect(a.has('b2')).toBe(false);
+  });
+
+  it('version strictly increases across a swap so upstream caches invalidate', () => {
+    const a = new InMemoryEventStore();
+    a.save(ev('a1', 1, 100)); // bumps A's version
+    const wrap = new SwappableEventStore(a);
+    const before = wrap.version();
+    const beforeKind = wrap.versionOf([1]);
+
+    // A fresh inner store starts its own counters at 0, but the wrapper's base must keep the
+    // combined version moving forward so the feed cache can't mistake B for an unchanged A.
+    wrap.setInner(new InMemoryEventStore());
+    expect(wrap.version()).toBeGreaterThan(before);
+    expect(wrap.versionOf([1])).toBeGreaterThan(beforeKind);
   });
 });

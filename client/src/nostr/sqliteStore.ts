@@ -32,6 +32,16 @@ export interface SqliteDb {
 }
 
 export class SqliteEventStore implements EventStore {
+  // Per-kind + global version counters — the SAME O(1) mutation-tracking InMemoryEventStore exposes,
+  // so upstream feed/channel caches (AppRuntime._cachedBuildFeed keys on versionOf(FEED_KINDS)) can
+  // detect a change and recompute. WITHOUT these, versionOf is absent → SwappableEventStore's
+  // passthrough returns a constant `base`, feedVer never advances on save, and an optimistic post is
+  // silently swallowed by a stale feed-cache hit (renders only after a full reload). In-memory and
+  // reset per store instance: they track intra-session changes, and a fresh instance (app restart /
+  // community swap) always rebuilds the feed from scratch, so starting at 0 is correct.
+  private _globalVersion = 0;
+  private readonly _kindVersions = new Map<number, number>();
+
   constructor(private readonly db: SqliteDb) {
     this.db.execute(
       `CREATE TABLE IF NOT EXISTS events (
@@ -42,6 +52,29 @@ export class SqliteEventStore implements EventStore {
     this.db.execute(
       'CREATE INDEX IF NOT EXISTS idx_events_kind_created ON events(kind, created_at DESC);',
     );
+  }
+
+  /** Increment the per-kind + global counters for `kind`. O(1). */
+  private bumpKind(kind: number): void {
+    this._globalVersion++;
+    this._kindVersions.set(kind, (this._kindVersions.get(kind) ?? 0) + 1);
+  }
+
+  /** Monotonic global mutation counter (any kind). */
+  version(): number {
+    return this._globalVersion;
+  }
+
+  /** Current version for a single kind (0 if never mutated). */
+  kindVersion(kind: number): number {
+    return this._kindVersions.get(kind) ?? 0;
+  }
+
+  /** Combined counter that changes iff any of `kinds` was added/removed since the last read. */
+  versionOf(kinds: number[]): number {
+    let sum = 0;
+    for (const k of kinds) sum += this._kindVersions.get(k) ?? 0;
+    return sum;
   }
 
   save(event: Event): boolean {
@@ -59,7 +92,9 @@ export class SqliteEventStore implements EventStore {
         JSON.stringify(event),
       ],
     );
-    return res.rowsAffected > 0;
+    const changed = res.rowsAffected > 0;
+    if (changed) this.bumpKind(event.kind); // keep feed/channel caches invalidating on new events
+    return changed;
   }
 
   has(id: string): boolean {
@@ -113,5 +148,7 @@ export class SqliteEventStore implements EventStore {
 
   clear(): void {
     this.db.execute('DELETE FROM events;');
+    this._kindVersions.clear();
+    this._globalVersion++; // signal observers that the store changed
   }
 }

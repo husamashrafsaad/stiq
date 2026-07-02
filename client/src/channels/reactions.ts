@@ -28,6 +28,8 @@ export interface EmojiTally {
   count: number;
   /** Whether the viewer has this reaction on the message. */
   mine: boolean;
+  /** Hex pubkeys that reacted with this emoji (for a "who reacted" list). */
+  pubkeys: string[];
 }
 
 /**
@@ -53,9 +55,33 @@ export function tallyEmojiReactions(
     set.add(ev.pubkey);
     if (viewerPubkey && ev.pubkey === viewerPubkey) mine.add(emoji);
   }
-  return emojis.map(emoji => ({
-    emoji,
-    count: byEmoji.get(emoji)?.size ?? 0,
-    mine: mine.has(emoji),
-  }));
+  return emojis.map(emoji => {
+    const set = byEmoji.get(emoji);
+    return {emoji, count: set?.size ?? 0, mine: mine.has(emoji), pubkeys: set ? [...set] : []};
+  });
+}
+
+/**
+ * Tally kind-7 reactions for one message across ANY emoji present (no configured set) — used by
+ * groups and DMs, where members react with any emoji from the ⋯ menu. Most-used first; one reaction
+ * per (pubkey, emoji).
+ */
+export function tallyAllReactions(
+  events: ReadonlyArray<Event>,
+  viewerPubkey?: string | null,
+): EmojiTally[] {
+  const byEmoji = new Map<string, Set<string>>();
+  const mine = new Set<string>();
+  for (const ev of events) {
+    if (ev.kind !== Kind.Reaction) continue;
+    const emoji = ev.content.trim();
+    if (!emoji) continue;
+    let set = byEmoji.get(emoji);
+    if (!set) { set = new Set(); byEmoji.set(emoji, set); }
+    set.add(ev.pubkey);
+    if (viewerPubkey && ev.pubkey === viewerPubkey) mine.add(emoji);
+  }
+  return [...byEmoji.entries()]
+    .map(([emoji, set]) => ({emoji, count: set.size, mine: mine.has(emoji), pubkeys: [...set]}))
+    .sort((a, b) => b.count - a.count);
 }
