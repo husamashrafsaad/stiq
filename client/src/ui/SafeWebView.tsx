@@ -559,7 +559,7 @@ const s = StyleSheet.create({
     gap: space.sm,
   },
   closeBtn: {width: 32, height: 32, alignItems: 'center', justifyContent: 'center'},
-  closeText: {color: colors.textSecondary, fontSize: typeScale.body},
+  closeText: {color: colors.textSecondary, fontSize: 18, lineHeight: 32, textAlign: 'center', textAlignVertical: 'center'},
   domainPill: {
     flex: 1,
     backgroundColor: colors.surfaceAlt,
@@ -610,11 +610,12 @@ const s = StyleSheet.create({
     borderRadius: radius.pill,
     paddingVertical: 12,
     alignItems: 'center',
+    justifyContent: 'center',
     backgroundColor: colors.surfaceAlt,
     borderWidth: 1,
     borderColor: colors.border,
   },
-  actionText: {color: colors.textPrimary, fontSize: typeScale.caption, fontWeight: weight.semibold},
+  actionText: {color: colors.textPrimary, fontSize: typeScale.caption, fontWeight: weight.semibold, textAlign: 'center'},
 
   confirmBackdrop: {flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', alignItems: 'center', justifyContent: 'center', padding: space.lg},
   confirmCard: {width: '100%', maxWidth: 360, backgroundColor: colors.surface, borderRadius: radius.lg, padding: space.lg, borderWidth: 1, borderColor: colors.border},
