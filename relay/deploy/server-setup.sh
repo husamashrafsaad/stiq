@@ -88,13 +88,17 @@ print(json.dumps(pem))
 PYEOF
 )
 
+# NOTE: allowed_kinds is intentionally OMITTED so the relay uses config.DefaultAllowedKinds — the
+# single source of truth for every kind the app publishes (posts, votes, comments, polls, voice,
+# channels, groups, NIP-78 app data, private-space key delivery, …). Hardcoding a partial list here
+# once left fresh deploys silently rejecting most of the app's events; don't reintroduce it. To
+# restrict kinds for a specific deployment, add an explicit "allowed_kinds": [...] below.
 cat > /etc/stiq-relay/config.json <<JSONEOF
 {
   "listen": "127.0.0.1:3334",
   "issuer_public_keys": [
     ${PEM_JSON}
   ],
-  "allowed_kinds": [0, 1, 7, 40, 41, 42, 1111, 1984],
   "data_dir": "/var/lib/stiq-relay/data",
   "membership_file": "/var/lib/stiq-relay/membership.json",
   "pow_difficulty": 20

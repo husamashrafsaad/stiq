@@ -3,7 +3,7 @@
   "issuer_public_keys": [
     "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOC...REPLACE_WITH_REAL_ISSUER_RSA_PUBLIC_KEY...\n-----END PUBLIC KEY-----"
   ],
-  "allowed_kinds": [1, 7, 1111, 1984],
+  "_comment_allowed_kinds": "Omit allowed_kinds to accept every kind the app uses (config.DefaultAllowedKinds). Set an explicit list ONLY to restrict a deployment.",
   "data_dir": "/var/lib/stiq-relay/data",
   "membership_file": "/var/lib/stiq-relay/membership.json",
   "pow_difficulty": 20
