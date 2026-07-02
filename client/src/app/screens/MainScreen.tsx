@@ -116,6 +116,8 @@ export interface MainScreenProps {
   /** No.5: promote a channel post into a feed thread (publishes a feed post + marks the channel message). */
   onPromoteChannelPost?: (message: Event, content: string, tags: string[], title?: string, label?: PostLabel, contentWarning?: string) => void;
   onSendDm: (peer: string, text: string, replyTo?: string) => void;
+  /** React to a DM message (by its shared rumor id) with an emoji. */
+  onReactDm?: (peer: string, targetRumorId: string, emoji: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   onCreateChannel: (meta: ChannelMetadata) => void;
   onPostToChannel: (channelId: string, content: string) => void;
@@ -306,6 +308,7 @@ export function MainScreen({
   onSubmit,
   onPromoteChannelPost,
   onSendDm,
+  onReactDm,
   onVote,
   onCreateChannel,
   onPostToChannel,
@@ -832,6 +835,7 @@ export function MainScreen({
         peerGradient={onGetProfile?.(openConversation.peer)?.gradient}
         peerNpub={openConversation.peerNpub}
         onSend={(text, replyTo) => onSendDm(openConversation.peer, text, replyTo)}
+        onReact={onReactDm ? (rid, emoji) => onReactDm(openConversation.peer, rid, emoji) : undefined}
         onBack={() => setOpenPeer(null)}
         onGetEvent={onGetEvent}
         blocked={peerBlocked}
@@ -1738,7 +1742,7 @@ export function MainScreen({
           isPrivate={onGetGroupState?.(openGroupId)?.private}
           gradient={onGetGroupState?.(openGroupId)?.gradient}
           broadcast={onGetGroupState?.(openGroupId)?.broadcast}
-          reactions={onGetGroupState?.(openGroupId)?.reactions}
+          reactions={onGetSpaceSettings?.(openGroupId, 'group')?.settings.reactions ?? onGetGroupState?.(openGroupId)?.reactions}
           members={onGetGroupMembers?.(openGroupId) ?? []}
           admins={onGetGroupAdmins?.(openGroupId) ?? []}
           pending={onGetGroupPending?.(openGroupId) ?? []}
@@ -1763,6 +1767,14 @@ export function MainScreen({
               rules: cur?.rules ?? DEFAULT_SPACE_RULE_SET,
               reactions: cur?.reactions,
               pinnedMessageId: mid ?? undefined,
+            });
+          } : undefined}
+          onSaveReactions={onSetSpaceSettings ? reactions => {
+            const cur = onGetSpaceSettings?.(openGroupId, 'group')?.settings;
+            onSetSpaceSettings(openGroupId, {
+              rules: cur?.rules ?? DEFAULT_SPACE_RULE_SET,
+              reactions: reactions.length > 0 ? reactions : undefined,
+              pinnedMessageId: cur?.pinnedMessageId,
             });
           } : undefined}
           onApprove={onApproveJoin ? pk => onApproveJoin(openGroupId, pk) : undefined}

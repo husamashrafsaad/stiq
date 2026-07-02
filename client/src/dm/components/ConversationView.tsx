@@ -24,6 +24,7 @@ import {SearchTimeButton} from '../../ui/SearchTimeButton';
 import {TimeFrameSheet} from '../../ui/TimeFrameSheet';
 import {ALL_TIME, filterByTime, selectionToRange, type TimeSelection} from '../../ui/timeframe';
 import {ChatBubble, QuotedReply, SwipeToReply, shortNpub} from '../../channels/components/primitives';
+import {ReactionBar} from '../../channels/components/ReactionPicker';
 import {VoiceComposer} from '../../feed/components/VoiceComposer';
 import {encodeInlineVoice, inlineVoiceSummary} from '../../feed/voice';
 import type {DraftStoreApi, DraftLocation} from '../../feed/drafts';
@@ -37,8 +38,10 @@ export interface ConversationViewProps {
   peerDisplayName?: string;
   /** Resolved identity gradient for the peer (else derived from their npub). */
   peerGradient?: GradientSpec;
-  /** Send a message; `replyTo` is the gift-wrap id of the message being replied to (swipe-to-reply). */
+  /** Send a message; `replyTo` is the shared rumor id of the message being replied to (swipe-to-reply). */
   onSend: (text: string, replyTo?: string) => void;
+  /** React to a message by its shared rumor id with an emoji (⋯ → any emoji). */
+  onReact?: (targetRumorId: string, emoji: string) => void;
   onBack?: () => void;
   /**
    * Looks up a referenced Nostr event for inline previews. Retained for backward compatibility;
@@ -76,6 +79,7 @@ export function ConversationView({
   peerDisplayName,
   peerGradient,
   onSend,
+  onReact,
   onBack,
   onGetEvent,
   blocked: blockedProp,
@@ -102,6 +106,9 @@ export function ConversationView({
   const toggleSearch = (): void => { setSearchOpen(o => !o); setSearchText(''); setTimeSel(ALL_TIME); };
   /** When set, the composer is replying to this message (swipe-to-reply). */
   const [replyingTo, setReplyingTo] = useState<{id: string; name: string; text: string} | null>(null);
+  /** ⋯ reaction menu target / who-reacted sheet target (a message). */
+  const [reactMenuFor, setReactMenuFor] = useState<DirectMessage | null>(null);
+  const [whoFor, setWhoFor] = useState<DirectMessage | null>(null);
   /** DMs are bottom-anchored (newest at the bottom), like a messenger. */
   const scrollRef = useRef<ScrollView>(null);
   const jump = useReturnToLatest('bottom');
@@ -165,16 +172,17 @@ export function ConversationView({
       : timeFiltered;
   }, [searchOpen, conversation.messages, dmRange, searchQ]);
   const isEmpty = conversation.messages.length === 0;
-  // Messages by id so a reply can resolve its quoted parent's text.
+  // Messages keyed by the SHARED rumor id (not the per-recipient wrap id) so a reply resolves its
+  // quoted parent on BOTH sides. A just-sent echo has no rumor id yet, so it is skipped.
   const byId = useMemo(() => {
     const m = new Map<string, DirectMessage>();
-    for (const msg of conversation.messages) m.set(msg.id, msg);
+    for (const msg of conversation.messages) if (msg.rumorId) m.set(msg.rumorId, msg);
     return m;
   }, [conversation.messages]);
   const quoteName = (msg: DirectMessage): string => (msg.sender === selfPubkey ? 'You' : name);
   const beginReply = (msg: DirectMessage): void => {
     setReplyingTo({
-      id: msg.id,
+      id: msg.rumorId, // reference the parent by its shared rumor id (cross-party correct)
       name: quoteName(msg),
       text: inlineVoiceSummary(decodeNameHeader(msg.text).text),
     });
@@ -276,6 +284,9 @@ export function ConversationView({
                 mine={mine}
                 quote={quote}
                 onReply={blocked ? undefined : () => beginReply(m)}
+                onMenu={onReact && !blocked ? () => setReactMenuFor(m) : undefined}
+                onReact={onReact && !blocked ? emoji => onReact(m.rumorId, emoji) : undefined}
+                onShowReactors={m.reactions?.length ? () => setWhoFor(m) : undefined}
               />
             );
           })
@@ -371,6 +382,48 @@ export function ConversationView({
         </View>
       </Modal>
 
+      {/* ⋯ react — pick any emoji for this message. */}
+      <Modal visible={!!reactMenuFor} transparent animationType="fade" onRequestClose={() => setReactMenuFor(null)}>
+        <Pressable style={s.scrim} onPress={() => setReactMenuFor(null)} />
+        <View style={s.reactMenuWrap}>
+          <View style={s.reactMenuCard}>
+            <ReactionBar onPick={emoji => { if (reactMenuFor) onReact?.(reactMenuFor.rumorId, emoji); setReactMenuFor(null); }} />
+          </View>
+        </View>
+      </Modal>
+
+      {/* Who reacted — in a 1:1 DM the reactor is you or the peer. */}
+      <Modal visible={!!whoFor} transparent animationType="fade" onRequestClose={() => setWhoFor(null)}>
+        <Pressable style={s.scrim} onPress={() => setWhoFor(null)} />
+        <View style={s.reactMenuWrap}>
+          <View style={s.savedCard}>
+            <View style={s.savedHeader}>
+              <Text style={s.savedHeaderLabel}>WHO REACTED</Text>
+              <Text style={s.savedHeaderCount}>{whoFor?.reactions?.reduce((n, t) => n + t.count, 0) ?? 0}</Text>
+            </View>
+            <ScrollView style={s.savedList}>
+              {(whoFor?.reactions ?? []).flatMap(t =>
+                t.pubkeys.map(pk => (
+                  <View key={`${t.emoji}:${pk}`} style={s.reactorRow}>
+                    <GradientAvatar
+                      gradient={pk === selfPubkey ? undefined : peerGradient}
+                      seed={pk === selfPubkey ? selfPubkey : npub}
+                      size={26}
+                      shape="circle"
+                    />
+                    <Text style={s.reactorName} numberOfLines={1}>{pk === selfPubkey ? 'You' : name}</Text>
+                    <Text style={s.reactorEmoji}>{t.emoji}</Text>
+                  </View>
+                )),
+              )}
+            </ScrollView>
+          </View>
+          <Pressable style={s.savedDone} onPress={() => setWhoFor(null)}>
+            <Text style={s.savedDoneText}>Done</Text>
+          </Pressable>
+        </View>
+      </Modal>
+
       {/* Overlay B — DM detail sheet */}
       <Modal visible={detailOpen} transparent animationType="slide" onRequestClose={closeDetail}>
         <Pressable style={s.scrim} onPress={closeDetail} accessibilityLabel="close-dm-detail" />
@@ -430,11 +483,17 @@ const DmBubble = React.memo(function DmBubble({
   mine,
   quote,
   onReply,
+  onMenu,
+  onReact,
+  onShowReactors,
 }: {
   item: DirectMessage;
   mine: boolean;
   quote?: React.ReactNode;
   onReply?: () => void;
+  onMenu?: () => void;
+  onReact?: (emoji: string) => void;
+  onShowReactors?: () => void;
 }): React.JSX.Element {
   const statusIcon =
     item.status === 'sending' ? '·' :
@@ -443,7 +502,15 @@ const DmBubble = React.memo(function DmBubble({
   return (
     <SwipeToReply onReply={onReply ?? (() => {})} enabled={!!onReply}>
       <View>
-        <ChatBubble mine={mine} content={decodeNameHeader(item.text).text} quote={quote} />
+        <ChatBubble
+          mine={mine}
+          content={decodeNameHeader(item.text).text}
+          quote={quote}
+          onMenu={onMenu}
+          reactions={item.reactions}
+          onReactEmoji={onReact}
+          onShowReactors={onShowReactors}
+        />
         {mine && statusIcon ? (
           <Text style={[s.status, item.status === 'failed' && s.statusFailed]}>{statusIcon}</Text>
         ) : null}
@@ -544,6 +611,12 @@ const s = StyleSheet.create({
   savedRowSnippet: {fontSize: 13, color: colors.textSecondary, marginTop: 2},
   savedDone: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, paddingVertical: 15, alignItems: 'center'},
   savedDoneText: {fontSize: 16, color: colors.accent, fontWeight: weight.semibold},
+  // ⋯ reaction menu + who-reacted sheet
+  reactMenuWrap: {position: 'absolute', left: 10, right: 10, bottom: 14},
+  reactMenuCard: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, paddingHorizontal: 12, paddingVertical: 10},
+  reactorRow: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 16, paddingVertical: 9, borderBottomWidth: 1, borderBottomColor: colors.border},
+  reactorName: {flex: 1, minWidth: 0, color: colors.textPrimary, fontSize: 15},
+  reactorEmoji: {fontSize: 18},
   input: {
     flex: 1,
     backgroundColor: colors.surface,

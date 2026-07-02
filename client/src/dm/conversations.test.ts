@@ -6,7 +6,7 @@ const alice = getPublicKey(generateSecretKey());
 const bob = getPublicKey(generateSecretKey());
 
 function msg(id: string, sender: string, text: string, createdAt: number): DirectMessage {
-  return {id, sender, text, createdAt};
+  return {id, rumorId: `r${id}`, sender, text, createdAt};
 }
 
 describe('buildConversations', () => {

@@ -10,7 +10,7 @@ import {v2 as nip44} from 'nostr-tools/nip44';
 import {bytesToBase64, base64ToBytes} from '../util/base64';
 import {bytesToHex} from '../util/hex';
 import {KeyStore, type SecureKeyStore, type SecureStorage, type UnsignedEvent} from './keystore';
-import {createDmSeal, mineGiftWrap, readInbox, type DirectMessage} from '../dm/dm';
+import {createDmSeal, createDmReactionSeal, mineGiftWrap, readInbox, type DirectMessage} from '../dm/dm';
 import {DM_POW_DIFFICULTY} from '../config';
 import {buildKeyDelivery, unwrapKeyFromSender} from '../channels/groupCrypto';
 import {buildEncryptedProfileEvent} from '../profile/identityDoc';
@@ -79,8 +79,15 @@ export class Identity {
    * The sender key is used only to build the inner seal (transient + scrubbed); the outer
    * wrap is signed by an ephemeral key, so the PoW mine runs outside the key guard.
    */
-  async sealDM(peerPubkey: string, text: string, replyTo?: string): Promise<Event> {
-    const seal = await this.store.useSecretKey(sk => createDmSeal(sk, peerPubkey, text, replyTo));
+  async sealDM(peerPubkey: string, text: string, replyTo?: string): Promise<{wrap: Event; rumorId: string}> {
+    const {seal, rumorId} = await this.store.useSecretKey(sk => createDmSeal(sk, peerPubkey, text, replyTo));
+    const wrap = await mineGiftWrap(seal, peerPubkey, DM_POW_DIFFICULTY);
+    return {wrap, rumorId};
+  }
+
+  /** Seal + mine a DM REACTION (kind-7) to a peer, targeting a message by its shared rumor id. */
+  async sealDmReaction(peerPubkey: string, targetRumorId: string, emoji: string): Promise<Event> {
+    const {seal} = await this.store.useSecretKey(sk => createDmReactionSeal(sk, peerPubkey, targetRumorId, emoji));
     return mineGiftWrap(seal, peerPubkey, DM_POW_DIFFICULTY);
   }
 

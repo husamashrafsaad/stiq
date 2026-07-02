@@ -11,17 +11,17 @@
  * When the relay lacks NIP-29 only Public is selectable.
  */
 import React, {useState} from 'react';
-import {Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
+import {Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
 import type {ChannelMetadata} from '../channels';
 import {GradientMaker} from '../../ui/GradientMaker';
 import {randomGradient, type GradientSpec} from '../../media/gradient';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
-import {ReactionPicker, DEFAULT_REACTION_PALETTE} from './ReactionPicker';
+import {ReactionField, DEFAULT_REACTION_PALETTE} from './ReactionPicker';
 import {colors, radius, type as typeScale, weight} from '../../ui/theme';
 
 export type NewSpaceKind = 'channel' | 'group';
 
-type SpaceType = 'public' | 'private' | 'group';
+type SpaceType = 'public' | 'privateChannel' | 'privateGroup' | 'group';
 
 export interface CreateChannelProps {
   onCreate: (
@@ -53,24 +53,31 @@ interface TypeSpec {
 
 const TYPES: TypeSpec[] = [
   {
-    type: 'public', shape: 'square', title: 'Public', label: 'Public',
-    desc: 'Anyone in the community can find and follow it. Tied to your account.',
+    type: 'public', shape: 'square', title: 'Public channel', label: 'Public channel',
+    desc: 'Anyone can find and follow it. You and admins broadcast; everyone reads.',
     hintIcon: '🌐',
-    hint: 'Public channels are tied to your account as owner — posts come from you. Anyone in the community can follow.',
+    hint: 'Public channels are tied to your account as owner. Anyone in the community can follow and read; only you and admins post.',
     iconGrad: {type: 'linear', angle: 135, stops: ['#7cb2ff', '#b89aff']},
   },
   {
-    type: 'private', shape: 'diamond', title: 'Private', label: 'Private',
-    desc: 'Invite-only. Add co-admins to help you run it.',
-    hintIcon: '🔐',
-    hint: "You'll be the first admin. Add co-admins after creating so more than one person can post and moderate.",
+    type: 'privateChannel', shape: 'diamond', title: 'Private channel', label: 'Private channel',
+    desc: 'Members-only reading, admins-only posting. Join by invite or request.',
+    hintIcon: '🔒',
+    hint: 'Only members can read and only admins can post. People join by admin invite or by requesting approval. End-to-end encrypted.',
     iconGrad: {type: 'linear', angle: 135, stops: ['#b89aff', '#7c6cff']},
   },
   {
-    type: 'group', shape: 'hexagon', title: 'Group chat', label: 'Group chat',
-    desc: 'A small space where everyone you add can talk.',
+    type: 'privateGroup', shape: 'hexagon', title: 'Private group', label: 'Private group',
+    desc: 'Members-only, everyone talks. Invite-only — no open joining.',
+    hintIcon: '🔐',
+    hint: 'All members can read and post. There is no join request — an admin must invite each member. End-to-end encrypted.',
+    iconGrad: {type: 'linear', angle: 135, stops: ['#f0abfc', '#c084fc']},
+  },
+  {
+    type: 'group', shape: 'circle', title: 'Group chat', label: 'Group chat',
+    desc: 'An open space where everyone you add can talk.',
     hintIcon: '💬',
-    hint: 'Everyone you invite can talk freely, like a shared thread. Best kept small.',
+    hint: 'Everyone can talk freely, like a shared thread. Best kept small.',
     iconGrad: {type: 'linear', angle: 135, stops: ['#34d399', '#3b82f6']},
   },
 ];
@@ -79,13 +86,14 @@ export function CreateChannel({onCreate, managedAvailable = false, onBack}: Crea
   const [name, setName] = useState('');
   const [about, setAbout] = useState('');
   const [spaceType, setSpaceType] = useState<SpaceType>('public');
-  const [broadcast, setBroadcast] = useState(false);
   const [grad, setGrad] = useState<GradientSpec>(() => randomGradient());
-  // Allowed one-tap reactions for the new space (the same set drives ChannelMetadata.reactions for
-  // channels and GroupMeta.reactions for groups). Pre-seeded with the full palette; deselect to trim.
+  // Allowed one-tap reactions — CHANNELS only (public + private channel). Groups/DMs react with any
+  // emoji from the ⋯ menu, so this set is not used for them. Pre-seeded with the default palette.
   const [reactions, setReactions] = useState<string[]>(() => [...DEFAULT_REACTION_PALETTE]);
 
   const selected = TYPES.find(t => t.type === spaceType) ?? TYPES[0]!;
+  // Only channels carry an admin-configured reaction set; hide the field for group types.
+  const isChannelType = spaceType === 'public' || spaceType === 'privateChannel';
 
   const create = (): void => {
     if (!name.trim()) return;
@@ -93,18 +101,21 @@ export function CreateChannel({onCreate, managedAvailable = false, onBack}: Crea
       name: name.trim(),
       about: about.trim() || undefined,
       gradient: grad,
-      reactions: reactions.length > 0 ? reactions : undefined,
+      reactions: isChannelType && reactions.length > 0 ? reactions : undefined,
     };
     if (spaceType === 'public') {
       onCreate(meta, 'channel');
-    } else if (spaceType === 'private') {
-      onCreate(meta, 'group', true /* closed */, true /* private */, undefined);
+    } else if (spaceType === 'privateChannel') {
+      // private + broadcast (admins-only post) + closed (a request path exists; admins also invite).
+      onCreate(meta, 'group', true, true, true);
+    } else if (spaceType === 'privateGroup') {
+      // private + closed (invite-only; the client hides the request button for a non-broadcast private space).
+      onCreate(meta, 'group', true, true, false);
     } else {
-      onCreate(meta, 'group', false, false, broadcast || undefined);
+      onCreate(meta, 'group', false, false, false);
     }
     setName('');
     setAbout('');
-    setBroadcast(false);
     setGrad(randomGradient());
     setReactions([...DEFAULT_REACTION_PALETTE]);
   };
@@ -129,8 +140,8 @@ export function CreateChannel({onCreate, managedAvailable = false, onBack}: Crea
         <View style={s.preview}>
           <GradientAvatar gradient={grad} size={52} shape={selected.shape} radius={radius.md} />
           <View style={s.previewText}>
-            <Text style={s.previewName} numberOfLines={1}>{name.trim() || 'Channel name'}</Text>
-            <Text style={s.previewType}>{selected.label} channel</Text>
+            <Text style={s.previewName} numberOfLines={1}>{name.trim() || 'Name'}</Text>
+            <Text style={s.previewType}>{selected.label}</Text>
           </View>
         </View>
 
@@ -162,33 +173,25 @@ export function CreateChannel({onCreate, managedAvailable = false, onBack}: Crea
           })}
         </View>
 
-        {/* Broadcast toggle (group chat, managed only) */}
-        {spaceType === 'group' && managedAvailable && (
-          <View style={s.toggleRow}>
-            <View style={s.flex1}>
-              <Text style={s.toggleLabel}>Broadcast only</Text>
-              <Text style={s.toggleHint}>{broadcast ? 'Only admins post; members react & reply' : 'Everyone can post'}</Text>
-            </View>
-            <Switch value={broadcast} onValueChange={setBroadcast} accessibilityLabel="broadcast-toggle" />
-          </View>
-        )}
-
         {/* Colour */}
         <Text style={s.eyebrow}>COLOUR</Text>
         <View style={s.card}>
           <GradientMaker value={grad} onChange={setGrad} previewSize={84} />
         </View>
 
-        {/* Reactions — the one-tap emoji set members can add to every post here. */}
-        <Text style={s.eyebrow}>REACTIONS</Text>
-        <View style={s.card}>
-          <Text style={s.reactionHint}>
-            {reactions.length > 0
-              ? 'These emoji appear as one-tap reactions on every post.'
-              : 'Reactions are off — members can still comment.'}
-          </Text>
-          <ReactionPicker value={reactions} onChange={setReactions} />
-        </View>
+        {/* Reactions — CHANNELS only: the admin types the emoji set; members one-tap them on posts.
+            Groups/DMs react with any emoji from the ⋯ menu, so no set is configured here. */}
+        {isChannelType && (
+          <>
+            <Text style={s.eyebrow}>REACTIONS</Text>
+            <View style={s.card}>
+              <Text style={s.reactionHint}>
+                Type the emoji you want as one-tap reactions on every post. Leave empty for none.
+              </Text>
+              <ReactionField value={reactions} onChange={setReactions} />
+            </View>
+          </>
+        )}
 
         {/* Name */}
         <Text style={s.eyebrow}>NAME</Text>
@@ -222,7 +225,7 @@ export function CreateChannel({onCreate, managedAvailable = false, onBack}: Crea
           onPress={create}
           disabled={!name.trim()}
           accessibilityLabel="create-channel">
-          <Text style={s.buttonText}>Create channel</Text>
+          <Text style={s.buttonText}>Create {selected.label.toLowerCase()}</Text>
         </Pressable>
       </ScrollView>
     </View>

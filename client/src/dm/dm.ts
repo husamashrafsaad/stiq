@@ -17,6 +17,10 @@ import {sha256} from '@noble/hashes/sha2.js';
 import {utf8ToBytes} from '@noble/hashes/utils.js';
 import {NativeModules} from 'react-native';
 import {Kind} from '../nostr/events';
+import type {EmojiTally} from '../channels/reactions';
+
+/** Inner rumor kind for a DM reaction (NIP-25). Distinguishes it from a kind-14 chat message. */
+export const DM_REACTION_KIND = 7;
 
 interface PowNativeModule {
   minePow(serialized: string, nonceOffset: number, nonceWidth: number, difficulty: number): Promise<string>;
@@ -24,16 +28,30 @@ interface PowNativeModule {
 const StiqPow = (NativeModules as {StiqPow?: PowNativeModule}).StiqPow;
 
 export interface DirectMessage {
-  /** Gift-wrap event id (stable handle for the cached envelope). */
+  /** Gift-wrap event id (stable handle for the cached envelope) — differs per recipient. */
   id: string;
+  /**
+   * Inner RUMOR id — the ONLY identifier both parties share for the same message (each side holds
+   * its own gift wrap with a different `id`). Reactions and replies reference this so they associate
+   * across the two participants.
+   */
+  rumorId: string;
   /** Sender hex pubkey (recovered only by the recipient). */
   sender: string;
   text: string;
   createdAt: number;
   /** Delivery status slot — populated by the DM backend when available. */
   status?: 'sending' | 'sent' | 'failed';
-  /** Gift-wrap id of the message this one replies to (from the inner rumor's `e` tag), if any. */
+  /** Rumor id of the message this one replies to (from the inner rumor's `e` tag), if any. */
   replyTo?: string;
+  /**
+   * Present when this decrypted item is a REACTION (inner kind-7), not a chat message: the target
+   * message's rumor id + the emoji. The DM backend folds these onto the target message's `reactions`
+   * and does not render them as messages.
+   */
+  reaction?: {targetRumorId: string; emoji: string};
+  /** Reaction tallies attached to a chat message for display (who reacted). */
+  reactions?: EmojiTally[];
 }
 
 /** Seal a message to a recipient, returning the kind-1059 gift wrap to publish. */
@@ -58,13 +76,29 @@ export function createDmSeal(
   recipientPubkey: string,
   text: string,
   replyTo?: string,
-): Event {
+): {seal: Event; rumorId: string} {
   const tags: string[][] = [['p', recipientPubkey]];
-  // A reply quotes its parent via an `e` tag INSIDE the encrypted rumor, so the relay never
-  // learns the thread structure. The recipient resolves it against the gift-wrap id on decrypt.
+  // A reply quotes its parent via an `e` tag (the parent's RUMOR id) INSIDE the encrypted rumor, so
+  // the relay never learns the thread structure. The recipient resolves it on decrypt.
   if (replyTo) tags.push(['e', replyTo]);
   const rumor = createRumor({kind: KIND_CHAT, content: text, tags}, senderSecretKey);
-  return createSeal(rumor, senderSecretKey, recipientPubkey);
+  return {seal: createSeal(rumor, senderSecretKey, recipientPubkey), rumorId: rumor.id};
+}
+
+/**
+ * Build the inner seal for a DM REACTION (kind-7) targeting a message by its shared RUMOR id. Same
+ * gift-wrap transport as a chat message (sealed to the peer, PoW-mined), so the relay only ever sees
+ * an anonymous wrap. The recipient folds it onto the target message via {@link openDM}.
+ */
+export function createDmReactionSeal(
+  senderSecretKey: Uint8Array,
+  recipientPubkey: string,
+  targetRumorId: string,
+  emoji: string,
+): {seal: Event; rumorId: string} {
+  const tags: string[][] = [['p', recipientPubkey], ['e', targetRumorId]];
+  const rumor = createRumor({kind: DM_REACTION_KIND, content: emoji, tags}, senderSecretKey);
+  return {seal: createSeal(rumor, senderSecretKey, recipientPubkey), rumorId: rumor.id};
 }
 
 // Fixed-width zero-padded nonce so the serialized byte length never changes during mining —
@@ -168,13 +202,26 @@ export async function mineGiftWrap(
 /** Open a gift wrap addressed to us. Throws if it is not decryptable with our key. */
 export function openDM(wrap: Event, recipientSecretKey: Uint8Array): DirectMessage {
   const rumor = unwrapEvent(wrap, recipientSecretKey);
-  const replyTo = rumor.tags.find(t => t[0] === 'e' && t[1])?.[1];
+  const eTag = rumor.tags.find(t => t[0] === 'e' && t[1])?.[1];
+  // A kind-7 rumor is a REACTION targeting `eTag` (a rumor id); a kind-14 rumor is a chat message
+  // whose `eTag` (if any) is a reply reference.
+  if (rumor.kind === DM_REACTION_KIND) {
+    return {
+      id: wrap.id,
+      rumorId: rumor.id,
+      sender: rumor.pubkey,
+      text: '',
+      createdAt: rumor.created_at,
+      reaction: {targetRumorId: eTag ?? '', emoji: rumor.content},
+    };
+  }
   return {
     id: wrap.id,
+    rumorId: rumor.id,
     sender: rumor.pubkey,
     text: rumor.content,
     createdAt: rumor.created_at,
-    ...(replyTo ? {replyTo} : {}),
+    ...(eTag ? {replyTo: eTag} : {}),
   };
 }
 

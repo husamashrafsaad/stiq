@@ -92,6 +92,7 @@ export interface AppShellProps {
   /** No.5: promote a channel post into a feed thread (publishes a feed post + marks the channel message). */
   onPromoteChannelPost?: (message: import('nostr-tools/pure').Event, content: string, tags: string[], title?: string, label?: import('../feed/labels').PostLabel, contentWarning?: string) => void;
   onSendDm: (peer: string, text: string, replyTo?: string) => void;
+  onReactDm?: (peer: string, targetRumorId: string, emoji: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   onCreateChannel: (meta: ChannelMetadata) => void;
   onPostToChannel: (channelId: string, content: string) => void;
@@ -282,6 +283,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onSubmit={props.onSubmit}
           onPromoteChannelPost={props.onPromoteChannelPost}
           onSendDm={props.onSendDm}
+          onReactDm={props.onReactDm}
           onVote={props.onVote}
           onCreateChannel={props.onCreateChannel}
           subscribedChannelIds={props.subscribedChannelIds}

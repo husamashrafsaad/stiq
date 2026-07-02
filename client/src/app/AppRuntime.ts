@@ -131,7 +131,7 @@ import {
   type SpaceKey,
 } from '../channels/groupCrypto';
 import {Kind} from '../nostr/events';
-import {buildConversations, type Conversation} from '../dm/conversations';
+import {buildConversations, attachDmReactions, type Conversation, type DmReactionRecord} from '../dm/conversations';
 import type {DirectMessage} from '../dm/dm';
 import {nip19} from 'nostr-tools';
 import {MODERATOR_NPUBS, moderatorPubkeySet, isModerator} from '../moderation/moderators';
@@ -335,6 +335,9 @@ export class AppRuntime {
    * send status. (In memory for the session; survives relay-driven inbox refreshes.)
    */
   private readonly sentByPeer = new Map<string, DirectMessage[]>();
+  /** My own DM reactions (I never receive my own wraps back, so track them for optimistic display).
+   * Persisted via saveDmReactions() so they survive a restart; the peer's copy lives in the wrap cache. */
+  private readonly myDmReactions: {targetRumorId: string; emoji: string}[] = [];
   /**
    * Inbox decrypt cache (audit finding #2). Gift wraps are immutable and decryption (NIP-44
    * unwrap) is expensive, yet refreshInbox ran on every incoming wrap and re-decrypted the WHOLE
@@ -543,6 +546,7 @@ export class AppRuntime {
     await this.mediaSettings.load();
     await this.torSettings.load();
     await this.loadSentMessages();
+    await this.loadDmReactions();
     this.joinedGroups = new Set(await loadJoinedGroups());
     // Hydrate the LOCAL "spaces I treat as encrypted" set so isEncryptedSpace() is synchronous and
     // outgoingSeal is fail-closed from the first render — independent of the relay's 39000.
@@ -589,6 +593,35 @@ export class AppRuntime {
           if (m.status === 'sending' && !this.outbox.has(m.id)) m.status = 'failed';
         }
         this.sentByPeer.set(peer, msgs);
+      }
+    } catch {
+      // ignore corrupt cache
+    }
+  }
+
+  /** Secure-storage key for my own DM reactions (I never receive my own wraps to recover them). */
+  private static readonly SENT_DM_REACTIONS_KEY = 'stiq.dm.reactions';
+
+  /** Persist my DM reactions so they survive a restart (the peer's copy lives in the wrap cache). */
+  private async saveDmReactions(): Promise<void> {
+    if (!this.deps.secureStorage) return;
+    try {
+      await this.deps.secureStorage.setItem(AppRuntime.SENT_DM_REACTIONS_KEY, JSON.stringify(this.myDmReactions));
+    } catch {
+      // best effort
+    }
+  }
+
+  /** Restore my persisted DM reactions on startup. */
+  private async loadDmReactions(): Promise<void> {
+    if (!this.deps.secureStorage) return;
+    try {
+      const raw = await this.deps.secureStorage.getItem(AppRuntime.SENT_DM_REACTIONS_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as {targetRumorId?: string; emoji?: string}[];
+      this.myDmReactions.length = 0;
+      for (const r of parsed) {
+        if (r?.targetRumorId && r?.emoji) this.myDmReactions.push({targetRumorId: r.targetRumorId, emoji: r.emoji});
       }
     } catch {
       // ignore corrupt cache
@@ -2315,8 +2348,17 @@ export class AppRuntime {
         this.decryptedWraps.set(m.id, m);
       }
     }
-    const messages = [...this.decryptedWraps.values()];
-    this.inbox = this.mergeSent(buildConversations(messages));
+    const all = [...this.decryptedWraps.values()];
+    // Reactions (inner kind-7) are folded onto their target message, not rendered as messages.
+    const chat = all.filter(m => !m.reaction);
+    const reactions: DmReactionRecord[] = [];
+    for (const m of all) {
+      if (m.reaction) reactions.push({sender: m.sender, targetRumorId: m.reaction.targetRumorId, emoji: m.reaction.emoji});
+    }
+    // My own reactions never round-trip to me (I don't receive my own wraps) — add them optimistically.
+    const me = this.myPubkey ?? '';
+    for (const r of this.myDmReactions) reactions.push({sender: me, targetRumorId: r.targetRumorId, emoji: r.emoji});
+    this.inbox = attachDmReactions(this.mergeSent(buildConversations(chat)), reactions, me);
     this.emitDeferred();
   }
 
@@ -2384,6 +2426,7 @@ export class AppRuntime {
     // Optimistic local echo — we can't read our own outgoing wrap back, so track it ourselves.
     const echo: DirectMessage = {
       id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      rumorId: '', // filled from the seal below, so a reaction to my own message can target it
       sender: this.myPubkey ?? '',
       text,
       createdAt: Math.floor(Date.now() / 1000),
@@ -2400,7 +2443,9 @@ export class AppRuntime {
     try {
       // Embed our identity (display name + gradient, if set) inside the encrypted DM — relay-blind.
       const body = encodeIdentityHeader(text, this.displayNames.getMyName(), this.gradients.myWire());
-      wrap = await this.identity.sealDM(peerPubkey, body, replyTo); // mines PoW (can take a while)
+      const sealed = await this.identity.sealDM(peerPubkey, body, replyTo); // mines PoW (can take a while)
+      wrap = sealed.wrap;
+      echo.rumorId = sealed.rumorId;
     } catch {
       // Sealing / PoW mining failed before the message ever reached the relay — a genuine failure
       // (there is no wrap to queue), surfaced as ✕. NOT the offline-relay case handled below.
@@ -2420,6 +2465,33 @@ export class AppRuntime {
     await this.saveSentMessages();
     await this.outbox.add(wrap);
     await this.deliver(wrap);
+  }
+
+  /**
+   * React to a DM message (by its shared rumor id) with an emoji — a NIP-17 gift-wrapped kind-7 to
+   * the peer, PoW-mined like a message. Shown optimistically; the peer sees it after delivery.
+   */
+  async reactToDM(peerPubkey: string, targetRumorId: string, emoji: string): Promise<void> {
+    const e = emoji.trim();
+    if (!this.identity || !targetRumorId || !e) return;
+    // One reaction per (message, emoji) from me. I never receive my own wraps back, so record it
+    // locally for optimistic display.
+    if (this.myDmReactions.some(r => r.targetRumorId === targetRumorId && r.emoji === e)) return;
+    this.myDmReactions.push({targetRumorId, emoji: e});
+    await this.saveDmReactions();
+    await this.refreshInbox();
+    try {
+      const wrap = await this.identity.sealDmReaction(peerPubkey, targetRumorId, e); // mines PoW
+      this.deps.store.save(wrap);
+      await this.outbox.add(wrap);
+      await this.deliver(wrap);
+    } catch {
+      // Seal/mine failed before reaching the relay — roll back the optimistic reaction.
+      const i = this.myDmReactions.findIndex(r => r.targetRumorId === targetRumorId && r.emoji === e);
+      if (i >= 0) this.myDmReactions.splice(i, 1);
+      await this.saveDmReactions();
+      await this.refreshInbox();
+    }
   }
 
   /**
@@ -2514,6 +2586,7 @@ export class AppRuntime {
     // Reset per-session identity state, then re-initialise against the now-active slot's persisted
     // data (inbox, pubkey, policy). This is the in-process equivalent of a restart for the switch.
     this.sentByPeer.clear();
+    this.myDmReactions.length = 0;
     this.decryptedWraps.clear();
     this.seenWrapIds.clear();
     this.inbox = [];
@@ -2596,7 +2669,9 @@ export class AppRuntime {
       this.decryptedWraps.clear(); // drop decrypted plaintext + seen-set with the wiped cache
       this.seenWrapIds.clear();
       this.sentByPeer.clear();
+      this.myDmReactions.length = 0;
       void this.saveSentMessages();
+      void this.saveDmReactions();
     }
     this.emit();
     return outcome;
@@ -2643,6 +2718,7 @@ export class AppRuntime {
     this.decryptedWraps.clear();
     this.seenWrapIds.clear();
     this.sentByPeer.clear();
+    this.myDmReactions.length = 0;
     this.emit();
   }
 

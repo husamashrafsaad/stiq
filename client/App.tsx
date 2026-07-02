@@ -1241,6 +1241,9 @@ function App(): React.JSX.Element {
       onSendDm={(peer, text, replyTo) => {
         void runtimeRef.current?.sendDM(peer, text, replyTo);
       }}
+      onReactDm={(peer, targetRumorId, emoji) => {
+        void runtimeRef.current?.reactToDM(peer, targetRumorId, emoji);
+      }}
       onVote={(postId, authorPubkey, direction) => {
         void runtimeRef.current?.vote(postId, authorPubkey, direction);
       }}

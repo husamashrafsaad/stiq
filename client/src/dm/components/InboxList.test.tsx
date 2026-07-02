@@ -8,7 +8,7 @@ import {buildConversations} from '../conversations';
 it('renders conversations with previews', () => {
   const peer = getPublicKey(generateSecretKey());
   const conversations = buildConversations([
-    {id: '1', sender: peer, text: 'hello there', createdAt: 1},
+    {id: '1', rumorId: 'r1', sender: peer, text: 'hello there', createdAt: 1},
   ]);
 
   let tree: renderer.ReactTestRenderer | undefined;

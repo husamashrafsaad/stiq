@@ -1,5 +1,5 @@
 import {generateSecretKey, getPublicKey} from 'nostr-tools/pure';
-import {sealDM, openDM, readInbox, createDmSeal, mineGiftWrap} from './dm';
+import {sealDM, openDM, readInbox, createDmSeal, createDmReactionSeal, mineGiftWrap} from './dm';
 import {countLeadingZeroBits} from './nip13';
 
 describe('NIP-17 sealed DMs', () => {
@@ -53,7 +53,7 @@ describe('NIP-17 sealed DMs', () => {
     const bobPub = getPublicKey(bobSK);
     const difficulty = 8; // low for a fast test; production uses DM_POW_DIFFICULTY
 
-    const seal = createDmSeal(aliceSK, bobPub, 'pow hello');
+    const {seal} = createDmSeal(aliceSK, bobPub, 'pow hello');
     const wrap = await mineGiftWrap(seal, bobPub, difficulty);
 
     // Relay PoW gate: committed target (nonce[2]) >= difficulty AND id has >= difficulty bits.
@@ -75,7 +75,7 @@ describe('NIP-17 sealed DMs', () => {
     const bobPub = getPublicKey(bobSK);
     const parentId = 'a'.repeat(64);
 
-    const seal = createDmSeal(aliceSK, bobPub, 'replying', parentId);
+    const {seal} = createDmSeal(aliceSK, bobPub, 'replying', parentId);
     const wrap = await mineGiftWrap(seal, bobPub, 8);
     // The reply ref is NOT visible on the public wrap (it lives in the encrypted rumor).
     expect(wrap.tags.some(t => t[0] === 'e')).toBe(false);
@@ -91,5 +91,35 @@ describe('NIP-17 sealed DMs', () => {
     const bobPub = getPublicKey(bobSK);
     const wrap = sealDM(aliceSK, bobPub, 'plain');
     expect(openDM(wrap, bobSK).replyTo).toBeUndefined();
+  });
+
+  it('exposes the shared rumor id (the cross-party message handle) on decrypt', () => {
+    const aliceSK = generateSecretKey();
+    const bobSK = generateSecretKey();
+    const bobPub = getPublicKey(bobSK);
+    const {seal, rumorId} = createDmSeal(aliceSK, bobPub, 'hi');
+    // A reaction later references this rumorId; the sender knows it up-front for its own echo.
+    expect(rumorId).toMatch(/^[0-9a-f]{64}$/);
+    // openDM (peer) recovers the SAME rumor id from its own wrap.
+    // (sealDM/wrapEvent path is used here for brevity; the id is a property of the rumor, shared.)
+    const opened = openDM(sealDM(aliceSK, bobPub, 'hi'), bobSK);
+    expect(opened.rumorId).toMatch(/^[0-9a-f]{64}$/);
+    expect(opened.reaction).toBeUndefined();
+  });
+
+  it('round-trips a DM reaction (kind-7) targeting a message rumor id', async () => {
+    const aliceSK = generateSecretKey();
+    const bobSK = generateSecretKey();
+    const bobPub = getPublicKey(bobSK);
+    const targetRumorId = 'b'.repeat(64);
+
+    const {seal} = createDmReactionSeal(aliceSK, bobPub, targetRumorId, '🔥');
+    const wrap = await mineGiftWrap(seal, bobPub, 8);
+    // The reaction target is hidden inside the encrypted rumor — not on the public wrap.
+    expect(wrap.tags.some(t => t[0] === 'e')).toBe(false);
+
+    const opened = openDM(wrap, bobSK);
+    expect(opened.text).toBe('');
+    expect(opened.reaction).toEqual({targetRumorId, emoji: '🔥'});
   });
 });

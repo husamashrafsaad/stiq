@@ -6,6 +6,7 @@
 import {nip19} from 'nostr-tools';
 import {isBlocked} from './blocklist';
 import type {DirectMessage} from './dm';
+import type {EmojiTally} from '../channels/reactions';
 import {decodeNameHeader} from '../profile/displayName';
 import {inlineVoiceSummary} from '../feed/voice';
 
@@ -45,5 +46,46 @@ export function buildConversations(messages: DirectMessage[]): Conversation[] {
     });
   }
   conversations.sort((a, b) => b.lastAt - a.lastAt);
+  return conversations;
+}
+
+/** A decrypted DM reaction: who reacted, which message (shared rumor id), and the emoji. */
+export interface DmReactionRecord {
+  sender: string;
+  targetRumorId: string;
+  emoji: string;
+}
+
+/**
+ * Fold reactions onto each message's `reactions` tally, matched by the shared rumor id (the only
+ * id both parties agree on). `selfPubkey` flags the viewer's own reactions. Idempotent — recomputes
+ * `reactions` from scratch each call. In a 1:1 DM the reactor is always the viewer or the peer, so
+ * "who reacted" resolves to two known identities.
+ */
+export function attachDmReactions(
+  conversations: Conversation[],
+  reactions: DmReactionRecord[],
+  selfPubkey: string,
+): Conversation[] {
+  if (reactions.length === 0) return conversations;
+  // targetRumorId -> emoji -> set of reactor pubkeys.
+  const byTarget = new Map<string, Map<string, Set<string>>>();
+  for (const r of reactions) {
+    if (!r.targetRumorId || !r.emoji) continue;
+    let emojis = byTarget.get(r.targetRumorId);
+    if (!emojis) { emojis = new Map(); byTarget.set(r.targetRumorId, emojis); }
+    let who = emojis.get(r.emoji);
+    if (!who) { who = new Set(); emojis.set(r.emoji, who); }
+    who.add(r.sender);
+  }
+  for (const c of conversations) {
+    for (const msg of c.messages) {
+      const emojis = byTarget.get(msg.rumorId);
+      if (!emojis) continue;
+      msg.reactions = [...emojis.entries()]
+        .map(([emoji, who]): EmojiTally => ({emoji, count: who.size, mine: who.has(selfPubkey), pubkeys: [...who]}))
+        .sort((a, b) => b.count - a.count);
+    }
+  }
   return conversations;
 }
