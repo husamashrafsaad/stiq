@@ -17,10 +17,12 @@ import type {EventStore} from '../nostr/store';
 import {moderatorPubkeySet} from './moderators';
 import {isHideReport, reportedPostId} from './report';
 import {moderatorHides} from './filter';
+import {advisoryOverlay} from './advisory';
 import {bannedAuthors} from './bans';
 import {bucketMetaFor, type ReasonsConfig} from './reasons';
 import {isStiqComment} from '../feed/comments';
 import {decodeNameHeader} from '../profile/displayName';
+import {resolveAuthorPubkey} from '../blind/identity';
 
 /** One item awaiting moderator review, aggregated across every member who reported it. */
 export interface PendingReport {
@@ -64,6 +66,9 @@ export function pendingReports(
   const mods = moderatorPubkeySet(npubs);
   const hides = moderatorHides(store, npubs);
   const banned = bannedAuthors(store, npubs, nowSec);
+  // Advisory routing (mods remove nothing): a standing log-user or a single/batch log already
+  // sends the target to the mod log for everyone, so there is nothing left to review.
+  const advisory = advisoryOverlay(store.query({kinds: [Kind.Report]}), pk => mods.has(pk));
 
   interface Agg {
     reporters: Set<string>;
@@ -79,10 +84,15 @@ export function pendingReports(
     const id = reportedPostId(r);
     if (!id) continue;
     if (hides.reports.has(id)) continue; // a moderator already hid this target
+    if (advisory.loggedEvents.has(id)) continue; // routed to the log by a single/batch advisory
     const target = store.getById(id);
     if (target) {
-      if (hides.mutedAuthors.has(target.pubkey)) continue; // author globally muted by a moderator
-      if (banned.has(target.pubkey)) continue; // author already banned
+      // Match on the REAL author (recovered from a blind post's attribution), so a mute/ban/standing
+      // rule clears an author's reports across the throwaway key each blind post is signed with.
+      const author = resolveAuthorPubkey(target);
+      if (hides.mutedAuthors.has(author)) continue; // author globally muted by a moderator
+      if (banned.has(author)) continue; // author already banned
+      if (advisory.loggedAuthors.has(author)) continue; // author under a standing advisory rule
     }
     const agg = byTarget.get(id) ?? {reporters: new Set<string>(), reasonIds: new Set<string>(), notes: [], latestAt: 0};
     agg.reporters.add(r.pubkey);
@@ -102,7 +112,9 @@ export function pendingReports(
     out.push({
       targetId: id,
       targetType,
-      authorPubkey: target?.pubkey,
+      // The REAL author, so advisory log-user / log-batch (and the legacy ban path) target the
+      // author across every throwaway key their blind posts are signed with — not a one-off signer.
+      authorPubkey: target ? resolveAuthorPubkey(target) : undefined,
       snippet: target ? snippetOf(target) : '',
       reporterCount: agg.reporters.size,
       reasons: [...agg.reasonIds].map(rid => bucketMetaFor(rid, reasons)),

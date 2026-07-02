@@ -3,6 +3,7 @@ import {nip19} from 'nostr-tools';
 import {InMemoryEventStore} from '../nostr/store';
 import {pendingReports} from './queue';
 import {DEFAULT_REASONS, type ReasonsConfig} from './reasons';
+import {buildLogUser, buildUnlogUser, buildLogEvent} from './advisory';
 
 const modPub = getPublicKey(generateSecretKey());
 const mods = [nip19.npubEncode(modPub)];
@@ -33,6 +34,10 @@ function modHide(target: string, at: number): Event {
 }
 function modBan(pubkey: string, at: number): Event {
   return {id: `ban-${at}`, pubkey: modPub, created_at: at, kind: 1984, tags: [['p', pubkey], ['stiq-action', 'ban']], content: 'banned', sig: 's'};
+}
+/** A moderator-signed advisory directive (log-user / unlog-user / log), stamped so latest-wins is testable. */
+function modAdvisory(id: string, unsigned: {kind: number; tags: string[][]; content: string}, at: number): Event {
+  return {id, pubkey: modPub, created_at: at, kind: unsigned.kind, tags: unsigned.tags, content: unsigned.content, sig: 's'};
 }
 function storeWith(...events: Event[]): InMemoryEventStore {
   const s = new InMemoryEventStore();
@@ -73,6 +78,34 @@ describe('pendingReports', () => {
   it('excludes a target whose author is banned', () => {
     const s = storeWith(post('p1'), memberReport('p1', memberA, 200), modBan(AUTHOR, 300));
     expect(pendingReports(s, mods, DEFAULT_REASONS, 1000)).toHaveLength(0);
+  });
+
+  it('excludes a target whose author is under a standing advisory rule (log-user)', () => {
+    const s = storeWith(
+      post('p1'),
+      memberReport('p1', memberA, 200),
+      modAdvisory('adv-loguser', buildLogUser(AUTHOR), 300),
+    );
+    expect(pendingReports(s, mods, DEFAULT_REASONS, 1000)).toHaveLength(0);
+  });
+
+  it('excludes a single target routed to the log (log-event)', () => {
+    const s = storeWith(
+      post('p1'),
+      memberReport('p1', memberA, 200),
+      modAdvisory('adv-logev', buildLogEvent('p1', AUTHOR), 300),
+    );
+    expect(pendingReports(s, mods, DEFAULT_REASONS, 1000)).toHaveLength(0);
+  });
+
+  it('keeps the report when a standing rule was reversed (latest-wins)', () => {
+    const s = storeWith(
+      post('p1'),
+      memberReport('p1', memberA, 200),
+      modAdvisory('adv-loguser', buildLogUser(AUTHOR), 300),
+      modAdvisory('adv-unlog', buildUnlogUser(AUTHOR), 400), // newer reversal wins
+    );
+    expect(pendingReports(s, mods, DEFAULT_REASONS, 1000)).toHaveLength(1);
   });
 
   it('classifies a kind-1111 comment target as a comment', () => {

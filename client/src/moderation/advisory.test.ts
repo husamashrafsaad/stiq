@@ -6,6 +6,7 @@ import {
   buildLogUser,
   buildRestoreEvent,
   buildUnlogUser,
+  loggedAuthorsFrom,
 } from './advisory';
 
 const modSk = generateSecretKey();
@@ -58,5 +59,25 @@ describe('advisory moderation overlay', () => {
     const log = asMod(buildLogUser(author), 10);
     const {loggedAuthors} = advisoryOverlay([log], isMod);
     expect(loggedAuthors.has(author)).toBe(true);
+  });
+});
+
+describe('loggedAuthorsFrom (moderator console "Logged" tab source)', () => {
+  const a1 = getPublicKey(generateSecretKey());
+  const a2 = getPublicKey(generateSecretKey());
+
+  it('lists standing-rule authors newest first, with the issuing moderator + time', () => {
+    const older = asMod(buildLogUser(a1), 100);
+    const newer = asMod(buildLogUser(a2), 200);
+    const rows = loggedAuthorsFrom(advisoryOverlay([older, newer], isMod));
+    expect(rows.map(r => r.pubkey)).toEqual([a2, a1]); // newest first
+    expect(rows[0]).toMatchObject({pubkey: a2, since: 200, moderatorPubkey: modPk});
+    expect(rows[1]).toMatchObject({pubkey: a1, since: 100, moderatorPubkey: modPk});
+  });
+
+  it('omits an author whose standing rule was reversed', () => {
+    const log = asMod(buildLogUser(a1), 100);
+    const unlog = asMod(buildUnlogUser(a1), 200);
+    expect(loggedAuthorsFrom(advisoryOverlay([log, unlog], isMod))).toEqual([]);
   });
 });

@@ -29,7 +29,7 @@ import {
   storeCommunityKey,
   decodeCommunityKey,
 } from '../blind/communityKey';
-import {clearAuthorCache} from '../blind/identity';
+import {clearAuthorCache, resolveAuthorPubkey} from '../blind/identity';
 import {runTokenDraw} from '../blind/drawExchange';
 import {currentEpoch} from '../blind/protocol';
 import {RealBlindRsa} from '../onboarding/blindrsaReal';
@@ -194,7 +194,16 @@ import {
   buildUnban,
   stiqActionOf,
 } from '../moderation/report';
-import {buildLogUser, buildUnlogUser, buildLogEvent, buildLogBatch} from '../moderation/advisory';
+import {
+  buildLogUser,
+  buildUnlogUser,
+  buildLogEvent,
+  buildLogBatch,
+  advisoryOverlay,
+  advisoryActionOf,
+  loggedAuthorsFrom,
+  type LoggedAuthor,
+} from '../moderation/advisory';
 import {bannedAuthors, bannedMembers, type BannedMember} from '../moderation/bans';
 import {pendingReports, type PendingReport} from '../moderation/queue';
 import {moderatorHides, isModeratorHidden} from '../moderation/filter';
@@ -941,7 +950,10 @@ export class AppRuntime {
     let day = 0;
     let week = 0;
     for (const r of this.deps.store.query({kinds: [Kind.Report], authors: [this.myPubkey]})) {
-      if ((stiqActionOf(r) ?? 'hide') !== action) continue;
+      // Advisory directives (log-user/log/unlog-user/log-batch) carry their action in the same
+      // stiq-action tag but stiqActionOf doesn't recognize them, so consult advisoryActionOf first;
+      // otherwise they'd all mis-count as 'hide' and their organizer caps would never fire.
+      if ((advisoryActionOf(r) ?? stiqActionOf(r) ?? 'hide') !== action) continue;
       if (r.created_at >= nowSec - 7 * 86400) week++;
       if (r.created_at >= nowSec - 86400) day++;
     }
@@ -1223,6 +1235,32 @@ export class AppRuntime {
   /** Currently-banned members (active bans, newest first) for the moderator console. */
   getBannedMembers(): BannedMember[] {
     return bannedMembers(this.deps.store, this.moderatorNpubs(), Math.floor(Date.now() / 1000));
+  }
+
+  /**
+   * Authors currently under a standing advisory rule (`log-user`) — their posts render in the mod
+   * log, not the feed, until a moderator reverses it. Drives the moderator console's "Logged" tab.
+   * Matched on the REAL author, so a rule follows a blind author across every throwaway key.
+   */
+  getLoggedAuthors(): LoggedAuthor[] {
+    const overlay = advisoryOverlay(this.deps.store.query({kinds: [Kind.Report]}), pk =>
+      isModerator(pk, this.moderatorNpubs()),
+    );
+    return loggedAuthorsFrom(overlay);
+  }
+
+  /**
+   * Cached feed-post ids authored by `pubkey` (resolving each blind post's REAL author) — the set a
+   * moderator pulls into the log in one `log-batch` when logging an author "with their past posts".
+   * Mirrors buildModeratedFeed's post set (posts/articles/polls/voice, excluding hybrid comments).
+   */
+  getAuthorEventIds(pubkey: string): string[] {
+    const ids: string[] = [];
+    for (const ev of this.deps.store.query({kinds: [Kind.Post, Kind.Article, Kind.Poll, 1222]})) {
+      if (isStiqComment(ev)) continue;
+      if (resolveAuthorPubkey(ev) === pubkey) ids.push(ev.id);
+    }
+    return ids;
   }
 
   /**

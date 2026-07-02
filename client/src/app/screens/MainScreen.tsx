@@ -83,6 +83,7 @@ import {ModeratorConsole} from '../../moderation/components/ModeratorConsole';
 import type {ModScope} from '../../moderation/organizerConfig';
 import type {PendingReport} from '../../moderation/queue';
 import type {BannedMember} from '../../moderation/bans';
+import type {LoggedAuthor} from '../../moderation/advisory';
 import type {PinnedCommentHistory} from '../../feed/pinned';
 import {draftLocationLabel, type DraftStoreApi, type Draft} from '../../feed/drafts';
 import {labelMetaFor, DEFAULT_LABELS, type PostLabel, type LabelConfig} from '../../feed/labels';
@@ -102,8 +103,16 @@ export interface MainScreenProps {
   onGetPendingReports?: () => PendingReport[];
   /** Currently-banned members (moderator console). */
   onGetBannedMembers?: () => BannedMember[];
+  /** Authors under a standing advisory rule — their posts render in the mod log (moderator console). */
+  onGetLoggedAuthors?: () => LoggedAuthor[];
   /** Lift a ban on a user (moderator console). */
   onModeratorUnban?: (pubkey: string) => void;
+  /** Advisory: send an author to the mod log (standing rule); `includePast` also pulls past posts. */
+  onModeratorLogAuthor?: (pubkey: string, includePast: boolean) => void;
+  /** Advisory: reverse a standing rule — the author's posts return to the feed. */
+  onModeratorRestoreAuthor?: (pubkey: string) => void;
+  /** Advisory: send a single post/comment to the mod log (reversible). */
+  onModeratorLogPost?: (eventId: string, authorPubkey?: string) => void;
   /** Per-action moderator rate-limit pre-check (null = free to act). */
   onCheckModLimit?: (action: string) => string | null;
   sendStatus: ReadonlyMap<string, SendStatus>;
@@ -288,7 +297,11 @@ export function MainScreen({
   modScopes = [],
   onGetPendingReports,
   onGetBannedMembers,
+  onGetLoggedAuthors,
   onModeratorUnban,
+  onModeratorLogAuthor,
+  onModeratorRestoreAuthor,
+  onModeratorLogPost,
   onCheckModLimit,
   sendStatus,
   connection,
@@ -792,6 +805,10 @@ export function MainScreen({
     () => (tab === 'log' ? onGetBannedMembers?.() ?? [] : []),
     [tab, feed],
   );
+  const loggedAuthors = useMemo(
+    () => (tab === 'log' ? onGetLoggedAuthors?.() ?? [] : []),
+    [tab, feed],
+  );
   // The original post + thread behind the open mod-log entry (Overlay B). Resolved lazily.
   const logPost = useMemo(
     () => (logPostInfo && onGetLogPost ? onGetLogPost(logPostInfo.targetId) : null),
@@ -1073,24 +1090,21 @@ export function MainScreen({
       />
 
       {/* Moderator console — opened only from the Log tab's moderator-only entry, and only when
-          the organizer-signed roster makes this user a moderator. Uphold/Ban close the console and
-          hand off to the app-level reason/ban sheets; lift-ban acts in place. */}
+          the organizer-signed roster makes this user a moderator. Moderation here removes nothing:
+          the actions publish signed advisories that route an author's/post's content to the mod log
+          (reversible from the "Logged" tab). Lift-ban keeps the legacy hard-ban liftable. */}
       <ModeratorConsole
         visible={modConsoleOpen && isModerator}
         onClose={() => setModConsoleOpen(false)}
         scopes={modScopes}
         reports={pendingReports}
         bans={bannedMembers}
+        loggedAuthors={loggedAuthors}
         getProfile={onGetProfile}
         checkLimit={onCheckModLimit}
-        onUphold={(targetId, _targetType, author) => {
-          setModConsoleOpen(false);
-          onModeratePost?.(targetId, author ?? '', 'hide');
-        }}
-        onBan={pubkey => {
-          setModConsoleOpen(false);
-          onModeratePost?.('', pubkey, 'hideUser');
-        }}
+        onLogAuthor={(pubkey, includePast) => onModeratorLogAuthor?.(pubkey, includePast)}
+        onLogPost={(targetId, _targetType, author) => onModeratorLogPost?.(targetId, author)}
+        onRestoreAuthor={pubkey => onModeratorRestoreAuthor?.(pubkey)}
         onUnban={pubkey => onModeratorUnban?.(pubkey)}
         onViewPost={targetId => {
           setModConsoleOpen(false);

@@ -85,6 +85,32 @@ export function advisoryActionOf(ev: Event): AdvisoryAction | null {
   return null;
 }
 
+/**
+ * An author currently under an active standing `log-user` rule — their posts render in the mod log
+ * instead of the feed until a moderator reverses it. The moderator console's "Logged" tab lists
+ * these so a moderator (any moderator, or the same one) can restore them.
+ */
+export interface LoggedAuthor {
+  /** The author's REAL hex pubkey — the standing rule matches on this, across every throwaway key. */
+  pubkey: string;
+  /** When the standing rule was issued (unix seconds). */
+  since: number;
+  /** Hex pubkey of the moderator who issued it (for attribution). */
+  moderatorPubkey: string;
+}
+
+/**
+ * The authors under an active standing rule, newest first, from a folded overlay. A thin helper so
+ * callers (the runtime) don't reach into `authorReports` directly.
+ */
+export function loggedAuthorsFrom(overlay: AdvisoryOverlay): LoggedAuthor[] {
+  const out: LoggedAuthor[] = [];
+  for (const [pubkey, ev] of overlay.authorReports) {
+    out.push({pubkey, since: ev.created_at, moderatorPubkey: ev.pubkey});
+  }
+  return out.sort((a, b) => b.since - a.since);
+}
+
 /** The computed routing state: which authors and which events belong in the mod log. */
 export interface AdvisoryOverlay {
   /** Real author pubkeys under an active standing rule — all their posts route to the log. */

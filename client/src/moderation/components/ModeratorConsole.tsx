@@ -8,13 +8,18 @@
  * moderation events from anyone outside the roster — so this console is a convenience surface over
  * authority that already lives in the data model, never a back door to it.
  *
- * Two work queues:
- *   • Reports — member reports awaiting review. Uphold (remove, reason-gated), ban the author, or
- *     dismiss (a local "reviewed, no action" that re-surfaces only if the item is reported again).
- *   • Bans — currently-banned members, with one-tap lift.
+ * Moderation here REMOVES NOTHING (the user's locked "advisory" model). Every action publishes a
+ * signed directive that tells clients how to *render* content — "posts from npub X belong in the
+ * mod log, not the feed" — matched on the author's REAL npub (recovered from a blind post's
+ * encrypted attribution), so a standing rule follows an author across the throwaway key each blind
+ * post is signed with. Content always stays on the relay; every directive is public and reversible.
  *
- * Removing/banning hand off to the app-level RemovalSheet / BanSheet (reason + message capture);
- * restoring past removals lives in the Moderation Log (reachable from the same tab).
+ * Two work queues:
+ *   • Reports — member reports awaiting review. Send the author to the log (a standing rule, with an
+ *     optional pull of their past posts), log just the reported post, or dismiss (a local "reviewed,
+ *     no action" that re-surfaces only if the item is reported again).
+ *   • Logged — authors whose posts currently render in the mod log: those under an advisory standing
+ *     rule (restore returns them to the feed) plus any legacy hard-bans (one-tap lift).
  */
 import React, {useEffect, useMemo, useState} from 'react';
 import {Modal, Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
@@ -26,6 +31,7 @@ import type {GradientSpec} from '../../media/gradient';
 import type {ModScope} from '../organizerConfig';
 import type {PendingReport} from '../queue';
 import type {BannedMember} from '../bans';
+import type {LoggedAuthor} from '../advisory';
 
 const DISMISSED_KEY = 'stiq_mod_dismissed_reports';
 
@@ -36,20 +42,36 @@ export interface ModeratorConsoleProps {
   scopes: readonly ModScope[];
   /** Member reports awaiting review (computed by the runtime; newest/most-reported first). */
   reports: PendingReport[];
-  /** Currently-banned members (active bans, newest first). */
+  /** Legacy hard-bans still in effect (kept liftable; the advisory model supersedes issuing them). */
   bans: BannedMember[];
+  /** Authors under an active advisory standing rule (their posts render in the mod log). */
+  loggedAuthors: LoggedAuthor[];
   /** Resolve a peer's display name + gradient identity. */
   getProfile?: (pubkey: string) => {name?: string; gradient?: GradientSpec | null} | undefined;
-  /** Uphold a report → app opens the reason picker, then hides the target. */
-  onUphold: (targetId: string, targetType: 'post' | 'comment', authorPubkey?: string) => void;
-  /** Ban the author of a reported item → app opens the ban sheet. */
-  onBan: (pubkey: string) => void;
-  /** Lift an active ban. */
+  /** Advisory: send an author's posts to the mod log (standing rule). When `includePast` is set,
+   *  also route their existing posts there in one batch. Reversible from the Logged tab. */
+  onLogAuthor: (authorPubkey: string, includePast: boolean) => void;
+  /** Advisory: send a single reported post/comment to the mod log (reversible). */
+  onLogPost: (targetId: string, targetType: 'post' | 'comment', authorPubkey?: string) => void;
+  /** Advisory: reverse a standing rule — the author's posts return to the feed. */
+  onRestoreAuthor: (authorPubkey: string) => void;
+  /** Lift a legacy hard-ban. */
   onUnban: (pubkey: string) => void;
   /** Open the reported post/comment in context (optional). */
   onViewPost?: (targetId: string) => void;
   /** Per-action rate-limit message (null = free to act), e.g. checkModLimit('ban'). */
   checkLimit?: (action: string) => string | null;
+}
+
+/** A row in the "Logged" tab: an author whose posts render in the mod log, and by which mechanism. */
+interface LoggedRow {
+  pubkey: string;
+  /** Newest of (standing-rule time, ban time) — drives the sort + relative age. */
+  since: number;
+  /** An advisory standing rule (`log-user`) is active on this author. */
+  advisory: boolean;
+  /** A legacy hard-ban is active on this author (with its message/expiry), if any. */
+  ban?: BannedMember;
 }
 
 const SCOPE_LABELS: Record<ModScope, string> = {
@@ -76,7 +98,7 @@ function relTime(tsSeconds: number, nowMs: number): string {
   return `${Math.floor(hrs / 24)}d`;
 }
 
-type ConsoleTab = 'reports' | 'bans';
+type ConsoleTab = 'reports' | 'logged';
 
 export function ModeratorConsole({
   visible,
@@ -84,9 +106,11 @@ export function ModeratorConsole({
   scopes,
   reports,
   bans,
+  loggedAuthors,
   getProfile,
-  onUphold,
-  onBan,
+  onLogAuthor,
+  onLogPost,
+  onRestoreAuthor,
   onUnban,
   onViewPost,
   checkLimit,
@@ -94,8 +118,12 @@ export function ModeratorConsole({
   const [tab, setTab] = useState<ConsoleTab>('reports');
   // Locally-dismissed reports: target id → the unix-seconds at which this moderator dismissed it.
   // A dismissal sticks until a NEWER report on the same target arrives (latestAt > dismissedAt),
-  // so "reviewed, no action" doesn't bury a freshly re-reported item.
+  // so "reviewed, no action" doesn't bury a freshly re-reported item. Acting on a report (log the
+  // author or the post) dismisses it locally too, so it leaves the queue immediately.
   const [dismissed, setDismissed] = useState<Record<string, number>>({});
+  // Per-report "＋ past posts" toggle for the "Send to log" action (report target id → on). Keyed by
+  // target — not author — so two reports on the same author keep independent checkboxes.
+  const [includePast, setIncludePast] = useState<Record<string, boolean>>({});
   useEffect(() => {
     void AsyncStorage.getItem(DISMISSED_KEY).then(raw => {
       if (!raw) return;
@@ -110,7 +138,7 @@ export function ModeratorConsole({
 
   // One "now" per open so every relative time is consistent and stable across re-renders.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const nowMs = useMemo(() => Date.now(), [visible, reports, bans]);
+  const nowMs = useMemo(() => Date.now(), [visible, reports, bans, loggedAuthors]);
 
   const can = (scope: ModScope): boolean => scopes.includes(scope);
   const limitFor = (action: string): string | null => checkLimit?.(action) ?? null;
@@ -119,6 +147,25 @@ export function ModeratorConsole({
     () => reports.filter(r => (dismissed[r.targetId] ?? 0) < r.latestAt),
     [reports, dismissed],
   );
+
+  // Unified "Logged" list: authors under an advisory standing rule folded together with any legacy
+  // hard-bans, deduped by pubkey (an author can be both), newest first.
+  const loggedRows = useMemo<LoggedRow[]>(() => {
+    const byPubkey = new Map<string, LoggedRow>();
+    for (const a of loggedAuthors) {
+      byPubkey.set(a.pubkey, {pubkey: a.pubkey, since: a.since, advisory: true});
+    }
+    for (const b of bans) {
+      const row = byPubkey.get(b.pubkey);
+      if (row) {
+        row.ban = b;
+        row.since = Math.max(row.since, b.since);
+      } else {
+        byPubkey.set(b.pubkey, {pubkey: b.pubkey, since: b.since, advisory: false, ban: b});
+      }
+    }
+    return [...byPubkey.values()].sort((x, y) => y.since - x.since);
+  }, [loggedAuthors, bans]);
 
   const nameFor = (pubkey: string | undefined): string => {
     if (!pubkey) return 'a member';
@@ -131,6 +178,26 @@ export function ModeratorConsole({
       void AsyncStorage.setItem(DISMISSED_KEY, JSON.stringify(next));
       return next;
     });
+  };
+
+  const togglePast = (targetId: string): void =>
+    setIncludePast(prev => ({...prev, [targetId]: !prev[targetId]}));
+
+  // Send an author to the log (standing rule, optionally with past posts), then clear the reported
+  // item from this moderator's queue so acting on it gives immediate feedback.
+  const logAuthor = (pubkey: string, targetId: string): void => {
+    onLogAuthor(pubkey, !!includePast[targetId]);
+    dismiss(targetId);
+  };
+  const logPost = (r: PendingReport): void => {
+    onLogPost(r.targetId, r.targetType, r.authorPubkey);
+    dismiss(r.targetId);
+  };
+
+  // Restore a logged author to the feed: reverse whichever mechanism(s) apply.
+  const restoreRow = (row: LoggedRow): void => {
+    if (row.advisory) onRestoreAuthor(row.pubkey);
+    if (row.ban) onUnban(row.pubkey);
   };
 
   const grantedScopes = useMemo(
@@ -184,11 +251,11 @@ export function ModeratorConsole({
               </Text>
             </Pressable>
             <Pressable
-              onPress={() => setTab('bans')}
-              style={[s.segBtn, tab === 'bans' ? s.segActive : s.segInactive]}
-              accessibilityState={{selected: tab === 'bans'}}>
-              <Text style={[s.segText, tab === 'bans' ? s.segTextActive : s.segTextInactive]}>
-                Bans{bans.length ? ` · ${bans.length}` : ''}
+              onPress={() => setTab('logged')}
+              style={[s.segBtn, tab === 'logged' ? s.segActive : s.segInactive]}
+              accessibilityState={{selected: tab === 'logged'}}>
+              <Text style={[s.segText, tab === 'logged' ? s.segTextActive : s.segTextInactive]}>
+                Logged{loggedRows.length ? ` · ${loggedRows.length}` : ''}
               </Text>
             </Pressable>
           </View>
@@ -200,8 +267,12 @@ export function ModeratorConsole({
               <View style={s.list}>
                 {visibleReports.map(r => {
                   const hideScope: ModScope = r.targetType === 'comment' ? 'hide-comment' : 'hide-post';
-                  const hideLimit = can(hideScope) ? limitFor('hide') : null;
-                  const banLimit = can('ban') ? limitFor('ban') : null;
+                  const canLogPost = can(hideScope);
+                  const canLogAuthor = can('ban') && !!r.authorPubkey;
+                  // Rate-limit keys match the emitted stiq-action so an organizer's caps count them.
+                  const logPostLimit = canLogPost ? limitFor('log') : null;
+                  const logAuthorLimit = canLogAuthor ? limitFor('log-user') : null;
+                  const pastOn = !!includePast[r.targetId];
                   return (
                     <View key={r.targetId} style={s.card}>
                       <View style={s.cardTop}>
@@ -241,6 +312,20 @@ export function ModeratorConsole({
                         <Text style={s.note} numberOfLines={2}>“{r.notes[0]}”</Text>
                       )}
 
+                      {/* "＋ their past posts" — only meaningful with the standing-rule action. */}
+                      {canLogAuthor && (
+                        <Pressable
+                          style={s.checkRow}
+                          onPress={() => togglePast(r.targetId)}
+                          accessibilityRole="checkbox"
+                          accessibilityState={{checked: pastOn}}>
+                          <View style={[s.checkBox, pastOn && s.checkBoxOn]}>
+                            {pastOn && <Text style={s.checkMark}>✓</Text>}
+                          </View>
+                          <Text style={s.checkLabel}>Also move their past posts to the log</Text>
+                        </Pressable>
+                      )}
+
                       <View style={s.actionRow}>
                         {!!r.snippet && onViewPost && (
                           <Pressable style={s.ghostBtn} onPress={() => onViewPost(r.targetId)}>
@@ -251,66 +336,79 @@ export function ModeratorConsole({
                           <Text style={s.ghostText}>Dismiss</Text>
                         </Pressable>
                         <View style={s.flex1} />
-                        {can('ban') && r.authorPubkey && (
+                        {canLogPost && (
                           <Pressable
-                            style={[s.warnBtn, banLimit && s.btnDisabled]}
-                            disabled={!!banLimit}
-                            onPress={() => onBan(r.authorPubkey as string)}>
-                            <Text style={s.warnText}>Ban author</Text>
+                            style={[s.warnBtn, logPostLimit && s.btnDisabled]}
+                            disabled={!!logPostLimit}
+                            onPress={() => logPost(r)}>
+                            <Text style={s.warnText}>Log post</Text>
                           </Pressable>
                         )}
-                        {can(hideScope) && (
+                        {canLogAuthor && (
                           <Pressable
-                            style={[s.dangerBtn, hideLimit && s.btnDisabled]}
-                            disabled={!!hideLimit}
-                            onPress={() => onUphold(r.targetId, r.targetType, r.authorPubkey)}>
-                            <Text style={s.dangerText}>Remove</Text>
+                            style={[s.dangerBtn, logAuthorLimit && s.btnDisabled]}
+                            disabled={!!logAuthorLimit}
+                            onPress={() => logAuthor(r.authorPubkey as string, r.targetId)}>
+                            <Text style={s.dangerText}>Send to log</Text>
                           </Pressable>
                         )}
                       </View>
-                      {(hideLimit || banLimit) && (
-                        <Text style={s.limitNote}>{hideLimit || banLimit}</Text>
+                      {(logPostLimit || logAuthorLimit) && (
+                        <Text style={s.limitNote}>{logPostLimit || logAuthorLimit}</Text>
                       )}
-                      {!can(hideScope) && !can('ban') && (
-                        <Text style={s.limitNote}>Removing this needs a permission you don’t have. You can still dismiss it.</Text>
+                      {!canLogPost && !canLogAuthor && (
+                        <Text style={s.limitNote}>Logging this needs a permission you don’t have. You can still dismiss it.</Text>
                       )}
                     </View>
                   );
                 })}
               </View>
             )
-          ) : bans.length === 0 ? (
-            <Text style={s.empty}>No members are banned.</Text>
+          ) : loggedRows.length === 0 ? (
+            <Text style={s.empty}>No authors are in the moderation log.</Text>
           ) : (
             <View style={s.list}>
-              {bans.map(b => {
-                const unbanLimit = can('ban') ? limitFor('unban') : null;
+              {loggedRows.map(row => {
+                const restoreLimit = can('ban')
+                  ? limitFor(row.advisory ? 'unlog-user' : 'unban')
+                  : null;
                 return (
-                  <View key={b.pubkey} style={s.card}>
+                  <View key={row.pubkey} style={s.card}>
                     <View style={s.cardTop}>
-                      <GradientDot size={22} gradient={getProfile?.(b.pubkey)?.gradient} seed={b.pubkey} />
-                      <Text style={s.cardName} numberOfLines={1}>{nameFor(b.pubkey)}</Text>
+                      <GradientDot size={22} gradient={getProfile?.(row.pubkey)?.gradient} seed={row.pubkey} />
+                      <Text style={s.cardName} numberOfLines={1}>{nameFor(row.pubkey)}</Text>
                       <View style={s.flex1} />
-                      <Text style={s.cardAt}>{relTime(b.since, nowMs)}</Text>
+                      <Text style={s.cardAt}>{relTime(row.since, nowMs)}</Text>
                     </View>
                     <Text style={s.banMeta}>
-                      {b.until ? `Temporary · lifts ${relTime(b.until, nowMs)} from now` : 'Permanent'}
+                      {row.advisory
+                        ? 'Standing rule · posts render in the log'
+                        : 'Legacy ban'}
+                      {row.ban
+                        ? row.ban.until
+                          ? ` · lifts ${relTime(row.ban.until, nowMs)} from now`
+                          : row.advisory
+                            ? ' · also legacy-banned'
+                            : ' · permanent'
+                        : ''}
                     </Text>
-                    {!!b.message && <Text style={s.snippet} numberOfLines={3}>“{b.message}”</Text>}
+                    {!!row.ban?.message && (
+                      <Text style={s.snippet} numberOfLines={3}>“{row.ban.message}”</Text>
+                    )}
                     <View style={s.actionRow}>
                       <View style={s.flex1} />
                       {can('ban') ? (
                         <Pressable
-                          style={[s.ghostBtn, unbanLimit && s.btnDisabled]}
-                          disabled={!!unbanLimit}
-                          onPress={() => onUnban(b.pubkey)}>
-                          <Text style={s.ghostText}>Lift ban</Text>
+                          style={[s.ghostBtn, restoreLimit && s.btnDisabled]}
+                          disabled={!!restoreLimit}
+                          onPress={() => restoreRow(row)}>
+                          <Text style={s.ghostText}>Restore to feed</Text>
                         </Pressable>
                       ) : (
-                        <Text style={s.limitNote}>Managing bans isn’t in your permissions.</Text>
+                        <Text style={s.limitNote}>Restoring isn’t in your permissions.</Text>
                       )}
                     </View>
-                    {unbanLimit && <Text style={s.limitNote}>{unbanLimit}</Text>}
+                    {restoreLimit && <Text style={s.limitNote}>{restoreLimit}</Text>}
                   </View>
                 );
               })}
@@ -318,7 +416,8 @@ export function ModeratorConsole({
           )}
 
           <Text style={s.footer}>
-            🔒 Moderation is append-only and attributed. To review or restore past removals, open the Moderation Log.
+            🔒 Moderation removes nothing — every action publishes a signed, reversible directive that
+            routes content to this log. Open the Moderation Log to review the full history.
           </Text>
         </ScrollView>
       </View>
@@ -417,6 +516,21 @@ const s = StyleSheet.create({
   reasonDot: {width: 8, height: 8, borderRadius: 4},
   reasonText: {fontSize: 11.5, color: colors.textSecondary},
   note: {marginTop: 9, fontSize: 12.5, color: colors.textMuted, fontStyle: 'italic'},
+
+  // "＋ their past posts" checkbox row on a report card
+  checkRow: {flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 12},
+  checkBox: {
+    width: 18,
+    height: 18,
+    borderRadius: 5,
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  checkBoxOn: {backgroundColor: colors.accent, borderColor: colors.accent},
+  checkMark: {fontSize: 11, fontWeight: '800', color: '#ffffff', lineHeight: 14},
+  checkLabel: {fontSize: 12.5, color: colors.textSecondary, flexShrink: 1},
 
   actionRow: {flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 13},
   ghostBtn: {borderRadius: 8, borderWidth: 1, borderColor: colors.borderLight, paddingVertical: 7, paddingHorizontal: 12},

@@ -47,8 +47,16 @@ export interface AppShellProps {
   onGetPendingReports?: () => import('../moderation/queue').PendingReport[];
   /** Currently-banned members (moderator console). */
   onGetBannedMembers?: () => import('../moderation/bans').BannedMember[];
+  /** Authors under a standing advisory rule — their posts render in the mod log (moderator console). */
+  onGetLoggedAuthors?: () => import('../moderation/advisory').LoggedAuthor[];
   /** Lift a ban on a user (moderator console). */
   onModeratorUnban?: (pubkey: string) => void;
+  /** Advisory: send an author to the mod log (standing rule); `includePast` also pulls past posts. */
+  onModeratorLogAuthor?: (pubkey: string, includePast: boolean) => void;
+  /** Advisory: reverse a standing rule — the author's posts return to the feed. */
+  onModeratorRestoreAuthor?: (pubkey: string) => void;
+  /** Advisory: send a single post/comment to the mod log (reversible). */
+  onModeratorLogPost?: (eventId: string, authorPubkey?: string) => void;
   /** Per-action moderator rate-limit pre-check (null = free to act). */
   onCheckModLimit?: (action: string) => string | null;
   /** Per-event optimistic delivery status (sending/failed). */
@@ -267,7 +275,11 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           modScopes={props.modScopes}
           onGetPendingReports={props.onGetPendingReports}
           onGetBannedMembers={props.onGetBannedMembers}
+          onGetLoggedAuthors={props.onGetLoggedAuthors}
           onModeratorUnban={props.onModeratorUnban}
+          onModeratorLogAuthor={props.onModeratorLogAuthor}
+          onModeratorRestoreAuthor={props.onModeratorRestoreAuthor}
+          onModeratorLogPost={props.onModeratorLogPost}
           onCheckModLimit={props.onCheckModLimit}
           sendStatus={props.sendStatus}
           connection={props.connection}

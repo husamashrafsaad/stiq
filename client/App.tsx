@@ -1226,7 +1226,23 @@ function App(): React.JSX.Element {
       modScopes={snapshot.modScopes}
       onGetPendingReports={() => runtimeRef.current?.getPendingReports() ?? []}
       onGetBannedMembers={() => runtimeRef.current?.getBannedMembers() ?? []}
+      onGetLoggedAuthors={() => runtimeRef.current?.getLoggedAuthors() ?? []}
       onModeratorUnban={pubkey => { void runtimeRef.current?.moderatorUnban(pubkey); }}
+      onModeratorLogAuthor={(pubkey, includePast) => {
+        void (async () => {
+          const r = runtimeRef.current;
+          if (!r) return;
+          await r.moderatorLogUser(pubkey);
+          if (includePast) {
+            const ids = r.getAuthorEventIds(pubkey);
+            if (ids.length) await r.moderatorLogBatch(ids, pubkey);
+          }
+        })();
+      }}
+      onModeratorRestoreAuthor={pubkey => { void runtimeRef.current?.moderatorUnlogUser(pubkey); }}
+      onModeratorLogPost={(eventId, authorPubkey) => {
+        void runtimeRef.current?.moderatorLogEvent(eventId, authorPubkey);
+      }}
       onCheckModLimit={action => runtimeRef.current?.checkModLimit(action) ?? null}
       sendStatus={snapshot.sendStatus}
       incomingJoinCode={incomingJoinCode}

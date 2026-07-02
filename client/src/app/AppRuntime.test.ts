@@ -1,4 +1,4 @@
-import {generateSecretKey, getPublicKey} from 'nostr-tools/pure';
+import {finalizeEvent, generateSecretKey, getPublicKey} from 'nostr-tools/pure';
 import {AppRuntime} from './AppRuntime';
 import {InMemorySecureStorage} from '../keys/keystore';
 import {InMemoryEventStore} from '../nostr/store';
@@ -106,6 +106,36 @@ describe('AppRuntime lifecycle', () => {
     await runtime.init();
     await runtime.completeEnrollment(await makeSession(), '1234', '9999');
     expect(seen).toContain(true);
+    runtime.dispose();
+  });
+});
+
+describe('AppRuntime.getAuthorEventIds (log-batch source for the moderator console)', () => {
+  const kindPost = 1;
+  const kindArticle = 30023;
+
+  it("returns only the target author's feed-post ids across post kinds", () => {
+    const store = new InMemoryEventStore();
+    const skA = generateSecretKey();
+    const skB = generateSecretKey();
+    const pkA = getPublicKey(skA);
+
+    const p1 = finalizeEvent({kind: kindPost, created_at: 10, tags: [], content: 'a-post-1'}, skA);
+    const p2 = finalizeEvent({kind: kindPost, created_at: 20, tags: [], content: 'a-post-2'}, skA);
+    const art = finalizeEvent(
+      {kind: kindArticle, created_at: 30, tags: [['d', 'x']], content: 'a-article'},
+      skA,
+    );
+    const other = finalizeEvent({kind: kindPost, created_at: 40, tags: [], content: 'b-post'}, skB);
+    [p1, p2, art, other].forEach(e => store.save(e));
+
+    const runtime = new AppRuntime({secureStorage: new InMemorySecureStorage(), store});
+    const ids = runtime.getAuthorEventIds(pkA);
+
+    expect(ids).toContain(p1.id);
+    expect(ids).toContain(p2.id);
+    expect(ids).toContain(art.id);
+    expect(ids).not.toContain(other.id);
     runtime.dispose();
   });
 });
