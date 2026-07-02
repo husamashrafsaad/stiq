@@ -236,11 +236,24 @@ export function ComposerScreen({
     if (saveTimer.current) clearTimeout(saveTimer.current);
     // Flush the editor first so the final keystrokes (still inside the 120ms change debounce) make it
     // into the published body; then delete the draft and submit against the freshest markdown.
+    //
+    // The flush round-trips to the RichEditor WebView, which can (a) call back with an EMPTY body
+    // if the bridge is mid-race, or (b) never call back at all. Either would silently drop the post
+    // — no submit, no optimistic item, no loader. So: fall back to the last debounced editor state
+    // (`content`, already known non-empty by the guard above) when the flush is empty, and arm a
+    // timeout that publishes that same state if the callback never fires. A `settled` latch makes
+    // whichever path wins the only one that submits.
+    let settled = false;
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
     const finish = (body: string): void => {
-      if (!body.trim() && !title.trim()) return;
+      if (settled) return;
+      settled = true;
+      if (flushTimer) clearTimeout(flushTimer);
+      const finalBody = body.trim() ? body : content;
+      if (!finalBody.trim() && !title.trim()) return;
       void draftStore?.delete(draftId.current);
       onSubmit(
-        body,
+        finalBody,
         tags,
         title.trim() || undefined,
         label,
@@ -248,8 +261,12 @@ export function ComposerScreen({
       );
       onClose();
     };
-    if (edRef.current) edRef.current.requestMarkdown(finish);
-    else finish(content);
+    if (edRef.current) {
+      edRef.current.requestMarkdown(finish);
+      flushTimer = setTimeout(() => finish(content), 500);
+    } else {
+      finish(content);
+    }
   };
 
   const saveDraftNow = (): void => {

@@ -1288,7 +1288,15 @@ function App(): React.JSX.Element {
         // Long-form articles (title set) are not rate-limited; plain notes are.
         const notice = title ? null : runtimeRef.current?.checkLimit('posts');
         if (notice) { Alert.alert('Limit reached', notice); return; }
-        void runtimeRef.current?.post(content, tags, title, label, contentWarning);
+        // Surface a failed publish instead of swallowing it: a silent rejection here leaves the
+        // user with no post, no optimistic item and no error — it just looks like nothing happened.
+        void (async () => {
+          try {
+            await runtimeRef.current?.post(content, tags, title, label, contentWarning);
+          } catch (e) {
+            Alert.alert('Couldn’t post', e instanceof Error ? e.message : 'Something went wrong — please try again.');
+          }
+        })();
       }}
       onPromoteChannelPost={(message, content, tags, title, label, contentWarning) => {
         void runtimeRef.current?.promoteChannelPost(message, content, tags, title, label, contentWarning);
