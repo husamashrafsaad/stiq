@@ -6,6 +6,7 @@
  * The DraftStore is intentionally kept simple: at most a few dozen drafts.
  */
 import type {SecureStorage} from '../keys/keystore';
+import {LEGACY_DRAFTS, draftsKey} from '../app/workspaceKeys';
 
 /**
  * Where a draft belongs (No.7). A draft is either for the main feed, or for composing into a
@@ -53,8 +54,6 @@ export function inProgressDraftId(location?: DraftLocation): string {
   return `inprogress:${location.channelType}:${location.channelId}`;
 }
 
-const STORAGE_KEY = 'stiq:drafts';
-
 /** Structural draft API so callers (and the lazy App.tsx wrapper) don't depend on the class. */
 export interface DraftStoreApi {
   all(): Promise<Draft[]>;
@@ -63,12 +62,23 @@ export interface DraftStoreApi {
 }
 
 export class DraftStore implements DraftStoreApi {
-  constructor(private readonly storage: SecureStorage | null) {}
+  /** Storage key — per identity slot (an unsent draft belongs to the identity that wrote it). */
+  private key: string;
+
+  constructor(private readonly storage: SecureStorage | null, slotId?: string) {
+    this.key = slotId ? draftsKey(slotId) : LEGACY_DRAFTS;
+  }
+
+  /** Re-point at a different identity slot (community switch). Drafts are read on demand, so this
+   *  only swaps the key — no in-memory state to clear. */
+  reload(slotId?: string): void {
+    this.key = slotId ? draftsKey(slotId) : LEGACY_DRAFTS;
+  }
 
   async all(): Promise<Draft[]> {
     if (!this.storage) return [];
     try {
-      const raw = await this.storage.getItem(STORAGE_KEY);
+      const raw = await this.storage.getItem(this.key);
       if (!raw) return [];
       return JSON.parse(raw) as Draft[];
     } catch {
@@ -85,14 +95,14 @@ export class DraftStore implements DraftStoreApi {
     } else {
       drafts.push(draft);
     }
-    await this.storage.setItem(STORAGE_KEY, JSON.stringify(drafts));
+    await this.storage.setItem(this.key, JSON.stringify(drafts));
   }
 
   async delete(id: string): Promise<void> {
     if (!this.storage) return;
     const drafts = await this.all();
     const filtered = drafts.filter(d => d.id !== id);
-    await this.storage.setItem(STORAGE_KEY, JSON.stringify(filtered));
+    await this.storage.setItem(this.key, JSON.stringify(filtered));
   }
 }
 

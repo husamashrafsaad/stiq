@@ -13,6 +13,7 @@
  */
 import type {Event} from 'nostr-tools/pure';
 import type {SecureStorage} from '../keys/keystore';
+import {LEGACY_OUTBOX, outboxKey} from '../app/workspaceKeys';
 
 /**
  * Delivery lifecycle for an optimistic write, surfaced as a progress ring:
@@ -31,12 +32,25 @@ interface OutboxEntry {
   status: SendStatus;
 }
 
-const OUTBOX_KEY = 'stiq.outbox';
-
 export class Outbox {
   private entries = new Map<string, OutboxEntry>();
+  /** Storage key — per community (the outbox is a queue of sends to a specific relay). */
+  private key: string;
 
-  constructor(private readonly storage: SecureStorage | null = null) {}
+  constructor(private readonly storage: SecureStorage | null = null, cid?: string) {
+    this.key = cid ? outboxKey(cid) : LEGACY_OUTBOX;
+  }
+
+  /**
+   * Re-point at a different community and reload its persisted queue (community switch). The
+   * outbox is relay-scoped — a pending send belongs to the community whose relay it targets — so
+   * switching swaps the whole queue. In-memory entries are dropped before the new one loads.
+   */
+  async reload(cid?: string): Promise<void> {
+    this.entries = new Map();
+    this.key = cid ? outboxKey(cid) : LEGACY_OUTBOX;
+    await this.load();
+  }
 
   /** Rehydrate unacknowledged events persisted before a crash/restart. */
   async load(): Promise<void> {
@@ -44,7 +58,7 @@ export class Outbox {
       return;
     }
     try {
-      const json = await this.storage.getItem(OUTBOX_KEY);
+      const json = await this.storage.getItem(this.key);
       if (!json) {
         return;
       }
@@ -61,7 +75,7 @@ export class Outbox {
     if (!this.storage) {
       return;
     }
-    await this.storage.setItem(OUTBOX_KEY, JSON.stringify([...this.entries.values()]));
+    await this.storage.setItem(this.key, JSON.stringify([...this.entries.values()]));
   }
 
   /** Record a freshly published event as in-flight (2/5). */

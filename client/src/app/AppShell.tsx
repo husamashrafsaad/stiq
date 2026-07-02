@@ -160,12 +160,20 @@ export interface AppShellProps {
   onLoadCommunities?: () => Promise<{list: import('../communities/communityStore').EnrolledCommunity[]; activeId: string | null}>;
   /** Switch the active community (updates the relay the app connects to). */
   onSwitchCommunity?: (id: string) => void;
+  /** Leave a community — wipes its identity + cached data on-device (irreversible). */
+  onRemoveCommunity?: (id: string) => void;
+  /** Start onboarding in ADD mode to join ANOTHER community (additive; keeps existing ones). */
+  onJoinAnotherCommunity?: () => void;
   /** Load the multi-identity key ring for the Settings identity switcher. */
   onLoadKeySlots?: () => Promise<{slots: import('../keys/keyRing').KeySlot[]; activeId: string | null}>;
   /** Switch the active identity by key-ring slot id. */
   onSwitchIdentity?: (slotId: string) => void;
   /** Start onboarding to add a new identity. */
   onAddIdentity?: () => void;
+  /** True while the "Join another community" flow runs onboarding over the live app. */
+  addCommunityMode?: boolean;
+  /** Dismiss the add-community onboarding overlay (called on cancel or after a successful join). */
+  onExitAddCommunity?: () => void;
   /** Read the user's configured Blossom upload endpoint ('' = uploads disabled). */
   onGetBlossomEndpoint?: () => string;
   /** Persist a new Blossom upload endpoint. */
@@ -337,6 +345,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onPostChannelComment={props.onPostChannelComment}
           onLoadCommunities={props.onLoadCommunities}
           onSwitchCommunity={props.onSwitchCommunity}
+          onRemoveCommunity={props.onRemoveCommunity}
+          onJoinAnotherCommunity={props.onJoinAnotherCommunity}
           onLoadKeySlots={props.onLoadKeySlots}
           onSwitchIdentity={props.onSwitchIdentity}
           onAddIdentity={props.onAddIdentity}
@@ -398,5 +408,29 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   // The active screen is rendered directly. Connection status is shown NON-BLOCKING by each
   // screen itself (onboarding's StatusRow/ConnectingStep; the feed's tappable offline banner), so
   // the user can browse the cached feed while Tor connects in the background.
-  return <>{renderScreen()}</>;
+  //
+  // "Join another community" runs onboarding in ADD mode as a full-screen overlay ABOVE the live
+  // feed (the user is already enrolled, so the normal enrolled→feed route can't reach onboarding).
+  // On finish (or cancel) it dismisses via onExitAddCommunity; a successful join has already
+  // switched the runtime to the new community, so the feed underneath is already the new one.
+  return (
+    <>
+      {renderScreen()}
+      {props.addCommunityMode && (
+        <OnboardingScreen
+          mode="add"
+          onDone={props.onExitAddCommunity}
+          connection={props.connection}
+          torBootstrap={props.torBootstrap}
+          onRetryTor={props.onRetryTor}
+          onEnroll={props.onEnroll}
+          onAutoExchange={props.onAutoExchange}
+          incomingJoinCode={props.incomingJoinCode}
+          onJoinCodeConsumed={props.onJoinCodeConsumed}
+          onGetConnectionPrefs={props.onGetConnectionPrefs}
+          onApplyConnectionPrefs={props.onApplyConnectionPrefs}
+        />
+      )}
+    </>
+  );
 }

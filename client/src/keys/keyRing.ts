@@ -19,6 +19,7 @@
 import {randomBytes} from '../util/random';
 import {bytesToHex} from '../util/hex';
 import {KeyStore, type SecureStorage} from './keystore';
+import {credTokenKey, credSigKey, identityRelayKey} from '../app/workspaceKeys';
 
 export interface KeySlot {
   /** UUID, used as the namespace for this identity's SecureStorage keys. */
@@ -101,14 +102,20 @@ export class KeyRing {
   }
 
   /**
-   * Forget a slot AND wipe its private key (`stiq_privkey_<id>`). If the removed slot was active,
-   * the active pointer falls back to the first remaining slot, or is cleared when none remain.
+   * Forget a slot AND wipe its identity secrets — private key (`stiq_privkey_<id>`), membership
+   * credential (`stiq_cred_token_<id>` / `stiq_cred_sig_<id>`), and bound relay. If the removed slot
+   * was active, the active pointer falls back to the first remaining slot, or is cleared when none
+   * remain. (Per-community CONTENT — the event DB, outbox, groups, phonebooks — is wiped separately
+   * by AppRuntime.removeCommunity, which knows the community id.)
    */
   async removeSlot(id: string): Promise<void> {
     const slots = (await this.listSlots()).filter(s => s.id !== id);
     await this.storage.setItem(SLOTS_KEY, JSON.stringify(slots));
-    // Wipe the secret key held under this slot's namespace.
+    // Wipe the secret key + credential + relay held under this slot's namespace.
     await new KeyStore(this.storage, id).reset();
+    await this.storage.removeItem(credTokenKey(id));
+    await this.storage.removeItem(credSigKey(id));
+    await this.storage.removeItem(identityRelayKey(id));
     if ((await this.getActiveSlotId()) === id) {
       const next = slots[0]?.id;
       if (next) {

@@ -14,10 +14,14 @@ import {createDmSeal, createDmReactionSeal, mineGiftWrap, readInbox, type Direct
 import {DM_POW_DIFFICULTY} from '../config';
 import {buildKeyDelivery, unwrapKeyFromSender} from '../channels/groupCrypto';
 import {buildEncryptedProfileEvent} from '../profile/identityDoc';
-
-const RELAY_ITEM = 'stiq.identity.relay';
-const CRED_TOKEN_ITEM = 'stiq.identity.cred.token';
-const CRED_SIG_ITEM = 'stiq.identity.cred.sig';
+import {
+  LEGACY_RELAY_ITEM,
+  LEGACY_CRED_TOKEN_ITEM,
+  LEGACY_CRED_SIG_ITEM,
+  identityRelayKey,
+  credTokenKey,
+  credSigKey,
+} from '../app/workspaceKeys';
 
 export interface Credential {
   token: Uint8Array;
@@ -32,9 +36,23 @@ export interface IdentityInfo {
 
 export class Identity {
   private readonly store: SecureKeyStore;
+  private readonly relayItem: string;
+  private readonly credTokenItem: string;
+  private readonly credSigItem: string;
 
-  constructor(private readonly storage: SecureStorage) {
-    this.store = new KeyStore(storage);
+  /**
+   * @param storage hardware-backed secure storage.
+   * @param slotId  optional KeyRing slot id. When set, the signing key, credential, and bound
+   *                relay are all namespaced to this identity (`stiq_privkey_<slotId>`,
+   *                `stiq_cred_token_<slotId>`, …) so several communities coexist in silo. Omitting
+   *                it targets the pre-silo global keys — used only for the un-enrolled bootstrap
+   *                and read by the one-time migration.
+   */
+  constructor(private readonly storage: SecureStorage, slotId?: string) {
+    this.store = new KeyStore(storage, slotId);
+    this.relayItem = slotId ? identityRelayKey(slotId) : LEGACY_RELAY_ITEM;
+    this.credTokenItem = slotId ? credTokenKey(slotId) : LEGACY_CRED_TOKEN_ITEM;
+    this.credSigItem = slotId ? credSigKey(slotId) : LEGACY_CRED_SIG_ITEM;
   }
 
   /** Persist the on-device key, bound relay, and membership credential. */
@@ -44,9 +62,9 @@ export class Identity {
     credential: Credential,
   ): Promise<IdentityInfo> {
     await this.store.enroll(secretKey);
-    await this.storage.setItem(RELAY_ITEM, relayUrl);
-    await this.storage.setItem(CRED_TOKEN_ITEM, bytesToBase64(credential.token));
-    await this.storage.setItem(CRED_SIG_ITEM, bytesToBase64(credential.signature));
+    await this.storage.setItem(this.relayItem, relayUrl);
+    await this.storage.setItem(this.credTokenItem, bytesToBase64(credential.token));
+    await this.storage.setItem(this.credSigItem, bytesToBase64(credential.signature));
     return this.info();
   }
 
@@ -56,14 +74,14 @@ export class Identity {
 
   async info(): Promise<IdentityInfo> {
     const pubkey = await this.store.publicKey();
-    const relayUrl = (await this.storage.getItem(RELAY_ITEM)) ?? '';
+    const relayUrl = (await this.storage.getItem(this.relayItem)) ?? '';
     return {pubkey, npub: nip19.npubEncode(pubkey), relayUrl};
   }
 
   /** The stored membership credential, used to (re)publish the binding event if needed. */
   async credential(): Promise<Credential | null> {
-    const token = await this.storage.getItem(CRED_TOKEN_ITEM);
-    const sig = await this.storage.getItem(CRED_SIG_ITEM);
+    const token = await this.storage.getItem(this.credTokenItem);
+    const sig = await this.storage.getItem(this.credSigItem);
     if (!token || !sig) {
       return null;
     }
@@ -156,8 +174,8 @@ export class Identity {
 
   async reset(): Promise<void> {
     await this.store.reset();
-    await this.storage.removeItem(RELAY_ITEM);
-    await this.storage.removeItem(CRED_TOKEN_ITEM);
-    await this.storage.removeItem(CRED_SIG_ITEM);
+    await this.storage.removeItem(this.relayItem);
+    await this.storage.removeItem(this.credTokenItem);
+    await this.storage.removeItem(this.credSigItem);
   }
 }

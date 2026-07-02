@@ -31,7 +31,7 @@ import {SplashScreen} from './src/app/screens/SplashScreen';
 import {AppRuntime, type AppSnapshot} from './src/app/AppRuntime';
 import {MAX_JOIN_CODE_LEN} from './src/onboarding/join';
 import {urlHost, getQueryParam} from './src/util/url';
-import {InMemoryEventStore, PersistentEventStore} from './src/nostr/store';
+import {InMemoryEventStore, PersistentEventStore, SwappableEventStore, type EventStore} from './src/nostr/store';
 import {createEncryptedEventStore} from './src/nostr/sqliteFactory';
 import {createSecureStorage} from './src/keys';
 import type {SecureStorage} from './src/keys/keystore';
@@ -158,6 +158,9 @@ function App(): React.JSX.Element {
   // A member "Report" opens the same reason sheet so reports use the organizer's reason buckets.
   const [pendingReport, setPendingReport] = useState<{postId: string; authorPubkey: string} | null>(null);
   const [incomingJoinCode, setIncomingJoinCode] = useState<string | null>(null);
+  // True while "Join another community" is running the onboarding flow in ADD mode over the live
+  // app (the user is already enrolled; this is additive — a new identity slot + community).
+  const [addCommunityMode, setAddCommunityMode] = useState(false);
   const runtimeRef = useRef<AppRuntime | null>(null);
   // Mirrors snapshot.enrolled for the setup() closure (AppState handler) to read synchronously.
   // While NOT enrolled (onboarding), backgrounding must NOT tear Tor down — the user routinely
@@ -760,25 +763,49 @@ function App(): React.JSX.Element {
 
     // Async setup: build the persistent encrypted cache first, then wire the runtime + relay.
     const setup = async (): Promise<void> => {
-      // Persistent, SQLCipher-encrypted cache so the feed renders instantly offline and only
-      // deltas are fetched on reconnect. Falls back to RAM when the native SQLite module isn't
-      // linked (e.g. a non-Android build), so the app still runs without persistence.
-      // Prefer the SQLCipher store; if its native module isn't built in, fall back to the
-      // hardware-encrypted PersistentEventStore so the feed STILL survives a restart (only a
-      // build without any secure storage drops to RAM-only).
-      const store = secureStorage
-        ? ((await createEncryptedEventStore(secureStorage)) ??
-           (await PersistentEventStore.create(secureStorage)))
-        : new InMemoryEventStore();
+      let relay: RelayClient | null = null;
+      // Track the current relay socket so the community switcher can close it (→ reconnect).
+      let activeSocket: ReturnType<typeof createTorRelaySocket> | null = null;
+      // Suppresses the relay's auto-reconnect while a community switch tears the socket down on
+      // purpose — the runtime reconnects to the NEW community's relay right after the swap, so we
+      // must not let the down-handler race a reconnect to the OLD one.
+      let suppressReconnect = false;
+
+      // Per-community event store factory: each community gets its OWN SQLCipher-encrypted DB file
+      // (or its own hardware-encrypted blob when op-sqlite isn't linked), so switching communities
+      // never mixes their feeds/DMs. The runtime opens the active community's store on init() and
+      // swaps to the target's on every switch. RAM-only on a build without secure storage.
+      const makeStore = async (cid: string | null): Promise<EventStore> => {
+        if (!secureStorage) return new InMemoryEventStore();
+        return (
+          (await createEncryptedEventStore(secureStorage, cid ?? undefined)) ??
+          (await PersistentEventStore.create(secureStorage, cid ?? undefined))
+        );
+      };
+      // A swappable shell held by BOTH the runtime and every RelayClient, so a community switch only
+      // needs to swap the inner store (the runtime does this) and both sides follow. Starts empty;
+      // runtime.init() opens the active community's real store into it.
+      const store = new SwappableEventStore(new InMemoryEventStore());
       if (disposed) {
         return;
       }
 
-      let relay: RelayClient | null = null;
-
       const runtime = new AppRuntime({
         secureStorage,
         store,
+        // Lets the runtime open/swap each community's own encrypted store on init and on switch.
+        createStore: makeStore,
+        // Close the live relay BEFORE a switch swaps identity/store, so no in-flight write lands in
+        // the incoming community's store or gets signed with the new npub. The runtime reconnects
+        // afterwards via forceRelayReconnectRef (see handleSwitchCommunity).
+        onRelayTeardown: async () => {
+          suppressReconnect = true;
+          if (activeSocket) {
+            try { activeSocket.close(); } catch { /* ignore */ }
+          }
+          relay = null;
+          activeSocket = null;
+        },
         organizerNpub: ORGANIZER_NPUB || undefined,
         // Lazy publish: delegates to the relay once it's connected. When the relay socket isn't up
         // yet (Tor still building the onion circuit, or a dropped connection), report `offline` so
@@ -812,20 +839,21 @@ function App(): React.JSX.Element {
       // falling back to the build-time default before the user has joined anything.
       // `let` (not const) so the community switcher can update it mid-session.
       let activeRelayUrl = await runtime.activeRelayUrl(RELAY_ONION_WS);
-      // Track the current relay socket so the community switcher can close it (→ reconnect).
-      let activeSocket: ReturnType<typeof createTorRelaySocket> | null = null;
 
-      // Community switcher: update the URL and close the current socket so startRelay() picks
-      // up the new relay on the 3-second retry. Reset the failure streak so we don't immediately
-      // escalate to a more-evasive transport just because we intentionally changed relays.
+      // Community switcher: update the URL and connect to the new relay. When the runtime tore the
+      // old socket down for the switch (onRelayTeardown), there is no live socket, so connect now;
+      // otherwise close the current one (→ onRelayDown → reconnect). Clearing suppressReconnect
+      // re-enables the auto-retry path for the new relay. Reset the failure streak so an intentional
+      // relay change doesn't escalate to a more-evasive transport.
       forceRelayReconnectRef.current = (newUrl: string): void => {
         activeRelayUrl = newUrl;
         relayFailureStreak = 0;
+        suppressReconnect = false;
         if (activeSocket) {
           // Closing triggers onRelayDown → schedules startRelay() on the new URL.
           try { activeSocket.close(); } catch { /* ignore */ }
         } else {
-          // No live socket (e.g. just enrolled, or the un-enrolled app had no relay yet): connect
+          // No live socket (just switched/enrolled, or the un-enrolled app had no relay yet): connect
           // now so the feed relay comes up on the freshly-active community's URL without a restart.
           startRelay();
         }
@@ -951,6 +979,12 @@ function App(): React.JSX.Element {
             }
             relay = null;
             activeSocket = null;
+            // Intentional teardown for a community switch: the runtime will drive the reconnect to
+            // the NEW relay (forceRelayReconnectRef), so don't auto-retry or escalate here — that
+            // would race a connection to the OLD relay.
+            if (suppressReconnect) {
+              return;
+            }
             relayFailureStreak = receivedData ? 0 : relayFailureStreak + 1;
             // The onion was unreachable over this circuit — rotate to a fresh one before the
             // next attempt so we don't keep riding the same dead rendezvous circuit.
@@ -1143,10 +1177,15 @@ function App(): React.JSX.Element {
     return runtimeRef.current?.getCommunities() ?? {list: [], activeId: null};
   }, []);
 
+  // Switch the active community: the runtime does the full silo swap (identity/store/name/gradient/
+  // DMs/caches) then we reconnect the relay to the new community's onion. Honouring the user's
+  // "new Tor circuit on each switch" choice, request a fresh circuit (NEWNYM) so the two
+  // communities' relays aren't reached back-to-back on the same circuit.
   const handleSwitchCommunity = useCallback(async (id: string): Promise<void> => {
     const runtime = runtimeRef.current;
     if (!runtime) return;
     await runtime.switchCommunity(id);
+    requestNewTorCircuit();
     const newUrl = await runtime.activeRelayUrl(RELAY_ONION_WS);
     forceRelayReconnectRef.current?.(newUrl);
   }, []);
@@ -1155,24 +1194,34 @@ function App(): React.JSX.Element {
     return runtimeRef.current?.listKeySlots() ?? {slots: [], activeId: null};
   }, []);
 
-  // Switch the active identity (key-ring slot): re-init the runtime against the new slot, then
-  // reconnect the relay to that identity's community (same path as the community switcher).
+  // Switch the active identity (key-ring slot): the runtime activates that slot's workspace; then a
+  // fresh Tor circuit + reconnect to its community's relay (same path as the community switcher).
   const handleSwitchIdentity = useCallback(async (slotId: string): Promise<void> => {
     const runtime = runtimeRef.current;
     if (!runtime) return;
     await runtime.switchIdentity(slotId);
+    requestNewTorCircuit();
     const newUrl = await runtime.activeRelayUrl(RELAY_ONION_WS);
     forceRelayReconnectRef.current?.(newUrl);
   }, []);
 
-  // Adding a new identity means running onboarding again for a second community. The full in-app
-  // re-onboarding flow is out of scope here; surface the next step rather than no-op.
+  // Leave a community: the runtime switches away (if it was active) and WIPES its on-device data
+  // (identity key + credential + its encrypted event DB). Then reconnect to whatever community is
+  // now active (or nothing, if that was the last one).
+  const handleRemoveCommunity = useCallback(async (id: string): Promise<void> => {
+    const runtime = runtimeRef.current;
+    if (!runtime) return;
+    await runtime.removeCommunity(id);
+    requestNewTorCircuit();
+    const newUrl = await runtime.activeRelayUrl('');
+    if (newUrl) forceRelayReconnectRef.current?.(newUrl);
+  }, []);
+
+  // "Join another community" — run onboarding again in ADD mode, over the live app. It mints a new
+  // identity slot + community (additive; the current ones stay saved) and switches to it on finish.
   const handleAddIdentity = useCallback((): void => {
-    Alert.alert(
-      'Add a new identity',
-      'To join another community, sign out and run the join flow with that community’s invite code. Your current identities stay saved on this device.',
-      [{text: 'OK'}],
-    );
+    setIncomingJoinCode(null);
+    setAddCommunityMode(true);
   }, []);
 
   // Hold the splash until the runtime knows the real enrolled state, so onboarding never flashes
@@ -1402,9 +1451,13 @@ function App(): React.JSX.Element {
       onRefreshFeed={() => runtimeRef.current?.refreshFeed() ?? Promise.resolve()}
       onLoadCommunities={handleLoadCommunities}
       onSwitchCommunity={id => { void handleSwitchCommunity(id); }}
+      onRemoveCommunity={id => { void handleRemoveCommunity(id); }}
       onLoadKeySlots={handleLoadKeySlots}
       onSwitchIdentity={id => { void handleSwitchIdentity(id); }}
       onAddIdentity={handleAddIdentity}
+      onJoinAnotherCommunity={handleAddIdentity}
+      addCommunityMode={addCommunityMode}
+      onExitAddCommunity={() => setAddCommunityMode(false)}
       onGetBlossomEndpoint={() => runtimeRef.current?.getBlossomEndpoint() ?? ''}
       onSetBlossomEndpoint={url => { void runtimeRef.current?.setBlossomEndpoint(url); }}
       onGetPreferredBrowser={() => runtimeRef.current?.getPreferredBrowser() ?? ''}

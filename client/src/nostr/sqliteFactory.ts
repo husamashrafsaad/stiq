@@ -12,9 +12,20 @@ import {SqliteEventStore, type SqliteDb} from './sqliteStore';
 import type {SecureStorage} from '../keys/keystore';
 import {randomBytes} from '../util/random';
 import {bytesToHex} from '../util/hex';
+import {
+  LEGACY_SQLITE_DB,
+  LEGACY_SQLITE_DBKEY_ITEM,
+  sqliteDbFile,
+  sqliteDbKeyItem,
+} from '../app/workspaceKeys';
 
-export const DB_NAME = 'stiq-cache.db';
-export const CACHE_DB_KEY_ITEM = 'stiq.cache.dbkey';
+export const DB_NAME = LEGACY_SQLITE_DB;
+export const CACHE_DB_KEY_ITEM = LEGACY_SQLITE_DBKEY_ITEM;
+
+/** The DB file name for a community (its own encrypted cache), or the legacy shared file. */
+const dbFileFor = (cid?: string): string => (cid ? sqliteDbFile(cid) : LEGACY_SQLITE_DB);
+/** The secure-storage key item holding a community's SQLCipher key, or the legacy shared item. */
+const dbKeyItemFor = (cid?: string): string => (cid ? sqliteDbKeyItem(cid) : LEGACY_SQLITE_DBKEY_ITEM);
 
 /** op-sqlite's synchronous result; `rows` shape varies by version, so we normalize it. */
 interface OpSqliteResult {
@@ -52,31 +63,34 @@ function adapt(db: OpSqliteDb): SqliteDb {
   };
 }
 
-/** Read the existing SQLCipher key (hex), or mint and persist a fresh 256-bit one. */
-export async function ensureCacheKey(storage: SecureStorage): Promise<string> {
-  const existing = await storage.getItem(CACHE_DB_KEY_ITEM);
+/** Read community `cid`'s existing SQLCipher key (hex), or mint and persist a fresh 256-bit one. */
+export async function ensureCacheKey(storage: SecureStorage, cid?: string): Promise<string> {
+  const item = dbKeyItemFor(cid);
+  const existing = await storage.getItem(item);
   if (existing) {
     return existing;
   }
   const key = bytesToHex(randomBytes(32));
-  await storage.setItem(CACHE_DB_KEY_ITEM, key);
+  await storage.setItem(item, key);
   return key;
 }
 
 /**
- * Open the encrypted persistent event store, or return null when op-sqlite isn't available
- * (so the app degrades to the in-memory store instead of crashing).
+ * Open community `cid`'s encrypted persistent event store (its own DB file `stiq-cache-<cid>.db`),
+ * or return null when op-sqlite isn't available (so the app degrades to the in-memory store instead
+ * of crashing). Omitting `cid` opens the legacy shared file (pre-silo / un-enrolled).
  */
 export async function createEncryptedEventStore(
   storage: SecureStorage,
+  cid?: string,
 ): Promise<SqliteEventStore | null> {
   const op = loadOpSqlite();
   if (!op) {
     return null;
   }
   try {
-    const key = await ensureCacheKey(storage);
-    const db = op.open({name: DB_NAME, encryptionKey: key});
+    const key = await ensureCacheKey(storage, cid);
+    const db = op.open({name: dbFileFor(cid), encryptionKey: key});
     return new SqliteEventStore(adapt(db));
   } catch {
     return null;
@@ -84,12 +98,14 @@ export async function createEncryptedEventStore(
 }
 
 /**
- * Duress hook: drop the SQLCipher key and delete the cache file so the (encrypted) events
- * can't be recovered even forensically. Best-effort and never throws.
+ * Drop community `cid`'s SQLCipher key and delete its cache file so the (encrypted) events can't be
+ * recovered even forensically. Used by BOTH the duress wipe (omit `cid` → legacy file, plus the
+ * runtime iterates communities) and `removeCommunity` (leaving a single community). Best-effort;
+ * never throws.
  */
-export async function wipeEncryptedCache(storage: SecureStorage): Promise<void> {
+export async function wipeEncryptedCache(storage: SecureStorage, cid?: string): Promise<void> {
   try {
-    await storage.removeItem(CACHE_DB_KEY_ITEM);
+    await storage.removeItem(dbKeyItemFor(cid));
   } catch {
     // ignore
   }
@@ -100,7 +116,7 @@ export async function wipeEncryptedCache(storage: SecureStorage): Promise<void> 
   try {
     // Re-open is unnecessary: op-sqlite can delete a DB file by name. Open then delete to be
     // robust across versions that only expose instance-level delete().
-    const db = op.open({name: DB_NAME});
+    const db = op.open({name: dbFileFor(cid)});
     db.delete?.();
     db.close?.();
   } catch {

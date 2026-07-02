@@ -23,11 +23,24 @@ import {Identity} from '../keys/identity';
 import {KeyStore, type SecureStorage} from '../keys/keystore';
 import {KeyRing, newSlotId, type KeySlot} from '../keys/keyRing';
 import {wipeEncryptedCache} from '../nostr/sqliteFactory';
-import type {EventStore} from '../nostr/store';
+import {SwappableEventStore, type EventStore} from '../nostr/store';
+import {migrateToSlots} from './migration';
+import {reloadBlocklistFor} from '../dm/blocklist';
+import {
+  LEGACY_DM_SENT,
+  LEGACY_DM_REACTIONS,
+  LEGACY_IDENTITY_AT_ITEM,
+  dmSentKey,
+  dmReactionsKey,
+  identityAtKey,
+  credTokenKey,
+  credSigKey,
+  identityRelayKey,
+} from './workspaceKeys';
 
 /** Narrow interface used to detect whether a store supports per-kind version counters. */
 type StoreWithVersion = {versionOf(kinds: readonly number[]): number};
-import {buildFeed, type Feed, type FeedItem} from '../feed/feed';
+import {buildFeed, clearItemCache, type Feed, type FeedItem} from '../feed/feed';
 import {publishPost, publishArticle} from '../feed/compose';
 import {MediaSettingsStore} from '../media/mediaSettings';
 import {TorSettingsStore, type TorConnectionPrefs} from '../tor/torSettings';
@@ -253,6 +266,20 @@ export interface AppRuntimeDeps {
    * completes (NIP-77 negentropy or the legacy feed REQ). Absent / disconnected → no-op.
    */
   resyncFeed?: () => Promise<void>;
+  /**
+   * Build a fresh per-community event store for community `cid` (null = the un-enrolled default).
+   * Provided when `store` is a {@link SwappableEventStore}; the runtime calls this on init and on a
+   * community switch to open that community's own encrypted DB, then swaps it in. Absent → the
+   * single `store` is used as-is (tests, pre-native builds).
+   */
+  createStore?: (cid: string | null) => Promise<EventStore>;
+  /**
+   * Tear down the live relay socket + subscriptions and resolve once it's fully closed. Called at
+   * the START of a community switch — BEFORE the identity/store swap — so no in-flight relay write
+   * lands in the incoming community's store or gets signed with the new npub. The host reconnects
+   * to the new relay afterwards via its normal reconnect path.
+   */
+  onRelayTeardown?: () => Promise<void>;
 }
 
 export interface AppSnapshot {
@@ -296,7 +323,19 @@ export interface AppSnapshot {
 }
 
 export class AppRuntime {
-  private readonly identity: Identity | null;
+  /**
+   * The active identity. Reassigned on a community switch (each community binds its own KeyRing
+   * slot, and a slot's signing key + credential are bound at construction), so it is NOT readonly.
+   */
+  private identity: Identity | null;
+  /** Active KeyRing slot id + community id — the namespace every per-community store reloads under. */
+  private activeSlotId: string | undefined;
+  private activeCid: string | undefined;
+  /**
+   * True only while a community switch is mid-flight (identity/store/caches being swapped). Gates
+   * getSnapshot() and publishOptimistic() so no read or write lands against a half-swapped runtime.
+   */
+  private switching = false;
   private readonly pins: PinVault | null;
   private readonly vault: CredentialVault | null;
   private readonly vaultSession: VaultSession | null;
@@ -438,7 +477,19 @@ export class AppRuntime {
    * never clobber a fresher local change. Persisted so the guard survives a restart.
    */
   private _myIdentityAt = 0;
-  private static readonly IDENTITY_AT_KEY = 'stiq.identity.self.at';
+
+  // ── Per-identity-slot secure-storage keys (namespaced by the active slot; legacy global before
+  //    a slot is known / on a pre-silo install). These carry SECRETS or per-identity state, so they
+  //    must never bleed across communities. ──────────────────────────────────────────────────────
+  private identityAtItem(): string {
+    return this.activeSlotId ? identityAtKey(this.activeSlotId) : LEGACY_IDENTITY_AT_ITEM;
+  }
+  private sentDmsItem(): string {
+    return this.activeSlotId ? dmSentKey(this.activeSlotId) : LEGACY_DM_SENT;
+  }
+  private dmReactionsItem(): string {
+    return this.activeSlotId ? dmReactionsKey(this.activeSlotId) : LEGACY_DM_REACTIONS;
+  }
 
   /** Kinds that buildFeed (+ buildModeratedFeed) reads from the store. */
   private static readonly FEED_KINDS = [
@@ -462,6 +513,9 @@ export class AppRuntime {
    * User-initiated paths (sendDM) call refreshInbox directly and bypass this timer.
    */
   private _refreshInboxTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** Last snapshot handed out — returned as-is while a community switch is mid-flight (see getSnapshot). */
+  private _lastSnapshot: AppSnapshot | undefined;
 
   constructor(private readonly deps: AppRuntimeDeps) {
     this.outbox = new Outbox(deps.secureStorage);
@@ -521,9 +575,18 @@ export class AppRuntime {
           extra: async () => {
             await vault.clear();
             vaultSession.lock();
+            // Delete EACH community's own encrypted event-cache DB file + key (not just the legacy
+            // one wiped via cacheFile above) — read the list before clearing it.
+            for (const community of await communities.list()) {
+              await wipeEncryptedCache(duressStorage, community.id);
+            }
             await communities.clear();
+            // Wipe every identity slot's secrets: signing key + credential + bound relay.
             for (const slot of await keyRing.listSlots()) {
               await new KeyStore(duressStorage, slot.id).reset();
+              await duressStorage.removeItem(credTokenKey(slot.id));
+              await duressStorage.removeItem(credSigKey(slot.id));
+              await duressStorage.removeItem(identityRelayKey(slot.id));
             }
             await keyRing.clear();
           },
@@ -543,34 +606,84 @@ export class AppRuntime {
 
   /** Read persisted state (enrollment + outbox) and publish the first snapshot. */
   async init(): Promise<void> {
-    this.enrolled = this.identity ? await this.identity.isEnrolled() : false;
+    // Migrate a pre-silo single-community install into the per-community slot model. Idempotent and
+    // copy-not-move, so this is safe on every launch and no-ops after the first run.
+    if (this.deps.secureStorage && this.keyRing && this.communities) {
+      await migrateToSlots(this.deps.secureStorage, this.keyRing, this.communities);
+    }
+    // Resolve which identity slot + community are active and bind the Identity to that slot's key.
+    await this.resolveActiveNamespace();
+    this.rebuildIdentity();
+
+    // Device-wide settings (NOT siloed — see workspaceKeys.ts): load once.
     this.pinEnabled = await loadPinEnabled();
-    await this.loadPubkey();
-    await this.loadActiveCommunityPolicy();
-    await this.outbox.load();
-    await this.displayNames.load();
-    await this.gradients.load();
-    this._myIdentityAt = await this.loadIdentityAt();
     await this.mediaSettings.load();
     await this.torSettings.load();
     await this.browserSettings.load();
     await this.browserSession.load();
-    await this.loadSentMessages();
-    await this.loadDmReactions();
-    this.joinedGroups = new Set(await loadJoinedGroups());
-    // Hydrate the LOCAL "spaces I treat as encrypted" set so isEncryptedSpace() is synchronous and
-    // outgoingSeal is fail-closed from the first render — independent of the relay's 39000.
-    await loadEncryptedSpaces();
-    // Rebuild DM conversations from persisted gift wraps so messages survive a restart.
-    // (refreshInbox emits its own snapshot; falls through to emit() below when not enrolled.)
+
+    // Open the active community's own event store, then hydrate every per-community/per-identity
+    // store under the active namespace.
+    await this.swapActiveStore();
+    await this.loadWorkspaceState();
+
+    // Rebuild DM conversations from the active store's persisted gift wraps so messages survive a
+    // restart. (refreshInbox emits its own snapshot; falls through to emit() below when not enrolled.)
     if (this.enrolled) {
       await this.refreshInbox();
     }
     this.emit();
   }
 
-  /** Secure-storage key for locally-echoed sent DMs (not recoverable from gift wraps). */
-  private static readonly SENT_DMS_KEY = 'stiq.dm.sent';
+  /** Read the active KeyRing slot id + community id into the in-memory namespace pointers. */
+  private async resolveActiveNamespace(): Promise<void> {
+    this.activeSlotId = (await this.keyRing?.getActiveSlotId()) ?? undefined;
+    this.activeCid = (await this.communities?.activeId()) ?? undefined;
+  }
+
+  /** (Re)bind the Identity to the active slot's namespaced key + credential (or legacy when none). */
+  private rebuildIdentity(): void {
+    this.identity = this.deps.secureStorage
+      ? new Identity(this.deps.secureStorage, this.activeSlotId)
+      : null;
+  }
+
+  /**
+   * Point the SwappableEventStore at the active community's own encrypted DB. No-op unless a
+   * `createStore` factory is wired AND `deps.store` is swappable — tests and pre-native builds pass
+   * a plain store and use it as-is.
+   */
+  private async swapActiveStore(): Promise<void> {
+    const {createStore, store} = this.deps;
+    if (createStore && store instanceof SwappableEventStore) {
+      store.setInner(await createStore(this.activeCid ?? null));
+    }
+  }
+
+  /**
+   * Hydrate every per-community / per-identity store under the CURRENT active namespace
+   * (`activeSlotId` / `activeCid`). Shared by init() and by activateWorkspace() after a switch, so a
+   * switch reloads exactly what a cold start would for the target community — nothing carries over.
+   */
+  private async loadWorkspaceState(): Promise<void> {
+    const slotId = this.activeSlotId;
+    const cid = this.activeCid;
+    this.enrolled = this.identity ? await this.identity.isEnrolled() : false;
+    await this.loadPubkey();
+    await this.loadActiveCommunityPolicy();
+    await this.outbox.reload(cid);
+    await this.displayNames.reload(slotId, cid);
+    await this.gradients.reload(slotId, cid);
+    this.drafts.reload(slotId);
+    await reloadBlocklistFor(slotId);
+    this._myIdentityAt = await this.loadIdentityAt();
+    await this.loadSentMessages();
+    await this.loadDmReactions();
+    this.joinedGroups = new Set(await loadJoinedGroups(cid));
+    // Hydrate the LOCAL "spaces I treat as encrypted" set so isEncryptedSpace() is synchronous and
+    // outgoingSeal is fail-closed from the first render — independent of the relay's 39000.
+    await loadEncryptedSpaces(cid);
+  }
 
   /** Persist the in-memory sent-message echoes so they survive an app restart. */
   private async saveSentMessages(): Promise<void> {
@@ -578,7 +691,7 @@ export class AppRuntime {
     try {
       const obj: Record<string, DirectMessage[]> = {};
       for (const [peer, msgs] of this.sentByPeer) obj[peer] = msgs;
-      await this.deps.secureStorage.setItem(AppRuntime.SENT_DMS_KEY, JSON.stringify(obj));
+      await this.deps.secureStorage.setItem(this.sentDmsItem(), JSON.stringify(obj));
     } catch {
       // best effort
     }
@@ -594,7 +707,7 @@ export class AppRuntime {
   private async loadSentMessages(): Promise<void> {
     if (!this.deps.secureStorage) return;
     try {
-      const raw = await this.deps.secureStorage.getItem(AppRuntime.SENT_DMS_KEY);
+      const raw = await this.deps.secureStorage.getItem(this.sentDmsItem());
       if (!raw) return;
       const obj = JSON.parse(raw) as Record<string, DirectMessage[]>;
       this.sentByPeer.clear();
@@ -609,14 +722,11 @@ export class AppRuntime {
     }
   }
 
-  /** Secure-storage key for my own DM reactions (I never receive my own wraps to recover them). */
-  private static readonly SENT_DM_REACTIONS_KEY = 'stiq.dm.reactions';
-
   /** Persist my DM reactions so they survive a restart (the peer's copy lives in the wrap cache). */
   private async saveDmReactions(): Promise<void> {
     if (!this.deps.secureStorage) return;
     try {
-      await this.deps.secureStorage.setItem(AppRuntime.SENT_DM_REACTIONS_KEY, JSON.stringify(this.myDmReactions));
+      await this.deps.secureStorage.setItem(this.dmReactionsItem(), JSON.stringify(this.myDmReactions));
     } catch {
       // best effort
     }
@@ -626,7 +736,7 @@ export class AppRuntime {
   private async loadDmReactions(): Promise<void> {
     if (!this.deps.secureStorage) return;
     try {
-      const raw = await this.deps.secureStorage.getItem(AppRuntime.SENT_DM_REACTIONS_KEY);
+      const raw = await this.deps.secureStorage.getItem(this.dmReactionsItem());
       if (!raw) return;
       const parsed = JSON.parse(raw) as {targetRumorId?: string; emoji?: string}[];
       this.myDmReactions.length = 0;
@@ -941,6 +1051,12 @@ export class AppRuntime {
   }
 
   getSnapshot(): AppSnapshot {
+    // While a community switch is mid-flight the identity/store/caches are being swapped; reading
+    // now could render a half-swapped mix. Return the last good snapshot until the switch settles
+    // (activateWorkspace emits a fresh one when done).
+    if (this.switching && this._lastSnapshot) {
+      return this._lastSnapshot;
+    }
     const moderators = this.moderatorNpubs();
     // Parse channels once and reuse for the subscribed-set (was parsed twice — audit finding #3).
     // listChannels() is itself version-cached on Kind.LiveActivity (see _channelsCache).
@@ -948,7 +1064,7 @@ export class AppRuntime {
     // Live moderator overlay (lock/re-tag/pin effects). Single pass over kind-1984; feeds both
     // the snapshot's locked/pinned sets and buildFeed's label-override + pin-float ordering.
     const overlay = this.enrolled ? moderationOverlay(this.deps.store, moderators) : undefined;
-    return {
+    const snapshot: AppSnapshot = {
       enrolled: this.enrolled,
       lock: this.autolock.getState(),
       pinEnabled: this.pinEnabled,
@@ -984,6 +1100,8 @@ export class AppRuntime {
       lockedPostIds: overlay ? [...overlay.lockedPostIds] : [],
       pinnedPostIds: overlay ? [...overlay.pinnedPostIds] : [],
     };
+    this._lastSnapshot = snapshot;
+    return snapshot;
   }
 
   /**
@@ -1597,7 +1715,7 @@ export class AppRuntime {
   /** Load the persisted created_at of our newest committed identity (0 when never set/absent). */
   private async loadIdentityAt(): Promise<number> {
     try {
-      const raw = await this.deps.secureStorage?.getItem(AppRuntime.IDENTITY_AT_KEY);
+      const raw = await this.deps.secureStorage?.getItem(this.identityAtItem());
       const n = raw ? Number(raw) : 0;
       return Number.isFinite(n) && n > 0 ? n : 0;
     } catch {
@@ -1609,7 +1727,7 @@ export class AppRuntime {
   private async setMyIdentityAt(at: number): Promise<void> {
     this._myIdentityAt = at;
     try {
-      await this.deps.secureStorage?.setItem(AppRuntime.IDENTITY_AT_KEY, String(at));
+      await this.deps.secureStorage?.setItem(this.identityAtItem(), String(at));
     } catch {
       // best-effort — the in-memory value still guards this session
     }
@@ -2568,13 +2686,16 @@ export class AppRuntime {
     return {list, activeId};
   }
 
-  /** Switch the active community (persists; caller is responsible for relay reconnect). */
+  /**
+   * Switch the active community. Resolves the identity slot bound to this community (a community's
+   * id IS its relay onion, and each slot records its relay) and activates that workspace — a
+   * complete silo swap of identity, event store, name/gradient, DMs, groups, and caches. The host
+   * reconnects the relay to the new community's onion afterwards (see activateWorkspace).
+   */
   async switchCommunity(id: string): Promise<void> {
-    await this.communities?.setActive(id);
-    // Re-load the new community's organizer + cached policy so moderation, labels, post rules,
-    // reasons and ranking switch with it (the organizer trust root is per-community).
-    await this.loadActiveCommunityPolicy();
-    this.emit();
+    const slots = (await this.keyRing?.listSlots()) ?? [];
+    const slot = slots.find(s => communityId(s.relayUrl) === id);
+    await this.activateWorkspace(id, slot?.id);
   }
 
   /** All identities in the key ring + which slot is active — for the Settings identity switcher. */
@@ -2588,14 +2709,9 @@ export class AppRuntime {
   }
 
   /**
-   * Switch the active identity (key-ring slot). Persists the new active slot, points the active
-   * community at the slot's relay so the existing relay-reconnect path picks up the new connection,
-   * and re-initialises the in-memory session state for the new identity.
-   *
-   * Re-initialisation: each identity has its own secret key (namespaced under the slot id) and its
-   * own DM inbox, so we clear the per-session DM/decrypt caches and rebuild from the new identity's
-   * persisted state via init(). The host additionally reconnects the relay after switchCommunity
-   * makes the slot's community active (same path the community switcher uses).
+   * Switch the active identity (key-ring slot). A slot is bound 1:1 to a community, so this is the
+   * same operation as switchCommunity viewed from the identity side — it activates the slot's
+   * workspace (its community id is the slot's relay onion).
    */
   async switchIdentity(slotId: string): Promise<void> {
     if (!this.keyRing) {
@@ -2606,20 +2722,114 @@ export class AppRuntime {
     if (!slot) {
       throw new Error(`no key-ring slot ${slotId}`);
     }
-    await this.keyRing.setActiveSlot(slotId);
-    // Point the active community at this identity's relay so the relay-reconnect path (driven by
-    // the host after switchCommunity) connects to the right place.
-    if (this.communities) {
-      await this.communities.setActive(communityId(slot.relayUrl));
+    await this.activateWorkspace(communityId(slot.relayUrl), slotId);
+  }
+
+  /**
+   * Activate a community+identity workspace — the complete silo swap that makes a switch change
+   * EVERYTHING (npub, name, gradient, feed, channels, DMs) with no bleed from the outgoing
+   * community. Ordered teardown → swap → rebuild:
+   *
+   *   1. FREEZE: gate reads/writes (`switching`), tear the relay down (via the host) so no in-flight
+   *      relay write lands in the incoming store or gets signed with the new npub, and flush the
+   *      outgoing workspace's dirty in-memory DM state under its CURRENT namespace.
+   *   2. SWAP: move the persisted active pointers (slot + community, in lockstep), repoint the
+   *      in-memory namespace, rebind the Identity to the new slot's key, clear all version-keyed and
+   *      DM caches, and swap the event store to the new community's own encrypted DB.
+   *   3. REBUILD: reload every per-community store under the new namespace, re-decrypt the new
+   *      store's DM inbox, emit a fresh snapshot. The host then reconnects the relay to the new
+   *      community's onion (its subscription plan reads the now-current pubkey/organizer).
+   */
+  private async activateWorkspace(cid: string, slotId: string | undefined): Promise<void> {
+    if (this.switching) return; // ignore re-entrant switches (e.g. a double-tap in the switcher)
+    this.switching = true;
+    try {
+      // 1. FREEZE — close the live relay first, then persist the outgoing DM echoes/reactions.
+      await this.deps.onRelayTeardown?.();
+      await this.saveSentMessages();
+      await this.saveDmReactions();
+      if (this.displayNames) await this.displayNames.flush();
+      if (this.gradients) await this.gradients.flush();
+
+      // 2. SWAP — persisted pointers (both, to hold the slot↔community invariant), then in-memory.
+      if (slotId) await this.keyRing?.setActiveSlot(slotId);
+      await this.communities?.setActive(cid);
+      this.activeSlotId = slotId;
+      this.activeCid = cid;
+      this.rebuildIdentity();
+      this.clearSwitchCaches();
+      await this.swapActiveStore();
+
+      // 3. REBUILD — hydrate the new workspace exactly as a cold start would, then rebuild the inbox.
+      await this.loadWorkspaceState();
+      if (this.enrolled) await this.refreshInbox();
+    } finally {
+      this.switching = false;
     }
-    // Reset per-session identity state, then re-initialise against the now-active slot's persisted
-    // data (inbox, pubkey, policy). This is the in-process equivalent of a restart for the switch.
+    this.emit();
+  }
+
+  /**
+   * Drop every in-memory cache that is scoped to the outgoing community, so nothing renders from it
+   * after a switch. Version-keyed caches (feed/channels/space keys) are cleared so they recompute
+   * against the new store; DM caches are cleared and then repopulated from the new slot's persisted
+   * keys by loadWorkspaceState()/refreshInbox().
+   */
+  private clearSwitchCaches(): void {
+    this._feedCache = undefined;
+    this._channelsCache = undefined;
+    this._identityVersion = 0;
+    clearItemCache();
+    this._spaceKeyCache.clear();
+    this._spaceEpoch.clear();
+    this._spaceKeyDeliveryMeta.clear();
+    this.uploadedMedia.clear();
+    this.requestedNaddrs.clear();
     this.sentByPeer.clear();
     this.myDmReactions.length = 0;
     this.decryptedWraps.clear();
     this.seenWrapIds.clear();
     this.inbox = [];
-    await this.init();
+  }
+
+  /**
+   * Leave a community: activate a remaining one (or reset to un-enrolled), then WIPE the left
+   * community's on-device data — its identity slot (secret key + credential + relay), its encrypted
+   * event-cache DB file, and its per-community stores. Irreversible: the npub is gone, so rejoining
+   * makes a fresh identity. (User-confirmed "wipe everything on leave".)
+   */
+  async removeCommunity(id: string): Promise<void> {
+    if (!this.communities || !this.keyRing) return;
+    const slots = await this.keyRing.listSlots();
+    const slot = slots.find(s => communityId(s.relayUrl) === id);
+    const wasActive = (await this.communities.activeId()) === id;
+
+    // Switch away FIRST if we're leaving the active community, so the runtime is never pointed at a
+    // half-deleted workspace. Pick any other community; if none remain, drop to the un-enrolled state.
+    if (wasActive) {
+      const others = (await this.communities.list()).filter(c => c.id !== id);
+      const next = others[0];
+      if (next) {
+        const nextSlot = slots.find(s => communityId(s.relayUrl) === next.id);
+        await this.activateWorkspace(next.id, nextSlot?.id);
+      } else {
+        await this.deps.onRelayTeardown?.();
+        this.activeSlotId = undefined;
+        this.activeCid = undefined;
+        this.rebuildIdentity();
+        this.clearSwitchCaches();
+        this.enrolled = false;
+        this.myPubkey = undefined;
+        this.emit();
+      }
+    }
+
+    // Now delete the left community's data.
+    await this.communities.remove(id);
+    if (slot) await this.keyRing.removeSlot(slot.id);
+    if (this.deps.secureStorage) {
+      await wipeEncryptedCache(this.deps.secureStorage, id);
+    }
   }
 
   /** Finish onboarding: publish the binding event, store key + credential, set PINs. */
@@ -2632,34 +2842,51 @@ export class AppRuntime {
     if (!this.identity || !this.pins || !this.deps.secureStorage) {
       throw new Error('secure storage unavailable; cannot enroll on this build');
     }
+    // Whether the device already has an unlock PIN (i.e. this is an ADDITIONAL community joined via
+    // "add mode", not the first-run enrollment). Captured up front, before setPins could change it.
+    const isAddMode = await this.pins.isConfigured();
+
     // Persist the binding event before touching secure storage so that a crash
     // between here and publish can be retried automatically on reconnect.
     await storePendingBind(this.deps.secureStorage, session.bindingEvent);
-    await this.identity.enroll(session.secretKey, session.relayUrl, session.credential);
-    // Register this identity in the multi-identity key ring (one slot per enrolled key+community).
-    // The secret key is additionally written under the slot's namespace so a future switch can read
-    // it back; the legacy single-identity key (used by `Identity` today) is left untouched, so
-    // single-identity behaviour is unchanged.
-    if (this.keyRing) {
-      const slot: KeySlot = {
-        id: newSlotId(),
-        communityName: session.community.name ?? session.community.organizerLabel ?? 'Community',
-        relayUrl: session.relayUrl,
-        enrolledAt: Math.floor(Date.now() / 1000),
-        npub: session.npub,
-      };
-      await new KeyStore(this.deps.secureStorage, slot.id).enroll(session.secretKey);
-      await this.keyRing.addSlot(slot);
-    }
+
+    // Add mode joins while a relay for the CURRENT community is live. Tear it down before we swap
+    // the identity/store below, so no in-flight write lands in the new community's store or is
+    // signed with the new npub (the host reconnects to the new relay right after — see App.tsx
+    // onEnroll → forceRelayReconnectRef). Harmless on first-run enrollment (no live relay yet).
+    await this.deps.onRelayTeardown?.();
+
+    // Mint a fresh identity slot for this (key, community) pair and make it the active namespace
+    // BEFORE enrolling, so the key/credential/name/gradient all land under the slot's namespace —
+    // never the legacy globals. This is what makes joining a SECOND community additive (a new slot)
+    // rather than overwriting the first identity.
+    const slot: KeySlot = {
+      id: newSlotId(),
+      communityName: session.community.name ?? session.community.organizerLabel ?? 'Community',
+      relayUrl: session.relayUrl,
+      enrolledAt: Math.floor(Date.now() / 1000),
+      npub: session.npub,
+    };
+    this.activeSlotId = slot.id;
+    this.activeCid = communityId(session.relayUrl);
+    this.rebuildIdentity();
+    // Enroll writes the secret key + credential + relay under the slot's namespace.
+    await this.identity!.enroll(session.secretKey, session.relayUrl, session.credential);
+    await this.keyRing?.addSlot(slot); // registers the slot AND marks it active
     // Record the community (relay + organizer identity) and make it active, so the app talks
     // to this community's relay rather than the build-time default.
     await this.communities?.upsert(toEnrolledCommunity(session.community));
-    // Adopt this community's organizer as the moderation/config trust root immediately (no restart):
-    // sets activeOrganizerPubkey so the relay subscription plan asks for THIS organizer's config and
-    // every organizer-config read resolves to it.
-    await this.loadActiveCommunityPolicy();
-    await this.pins.setPins(standardPin, duressPin);
+    // Open this community's own (empty) event store and hydrate the fresh workspace under the new
+    // namespace, so the just-enrolled identity's name/gradient/drafts/DMs read+write in silo.
+    await this.swapActiveStore();
+    await this.loadWorkspaceState();
+    // The unlock PIN is device-wide, not per-community. Only set it on the FIRST enrollment;
+    // joining an ADDITIONAL community (add mode) must never reset the PIN the user already has.
+    if (!isAddMode) {
+      await this.pins.setPins(standardPin, duressPin);
+    }
     // Persist the identity gradient chosen during onboarding (editable later from the profile).
+    // Written after loadWorkspaceState so it lands under the new slot's gradient key.
     if (gradient) await this.gradients.setMyGradient(gradient);
 
     // Mark enrolled now — credentials are persisted. Even if publish fails below,
@@ -2667,7 +2894,10 @@ export class AppRuntime {
     this.sessions.clear();
     this.enrolled = true;
     await this.loadPubkey();
-    this.autolock.lock();
+    // First-run: lock so the member enters the PIN they just set (→ lock screen). Add mode: the app
+    // is already unlocked and in use — locking would bounce them to the lock screen for no reason,
+    // so keep them on the (now-active) new community's feed.
+    if (!isAddMode) this.autolock.lock();
     this.emit();
 
     // Publish the kind-9011 binding event so the relay registers this npub.

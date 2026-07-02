@@ -19,19 +19,24 @@
  * encrypted" reveals nothing the relay doesn't already imply.
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import {LEGACY_SPACES_ENCRYPTED, spacesEncryptedKey} from '../app/workspaceKeys';
 
-const KEY = 'stiq.spaces.encrypted';
+// Encrypted-space membership is per community (a space id belongs to one community's relay). The
+// key is mutable and repointed by loadEncryptedSpaces(cid) at init and on every community switch.
+let _key = LEGACY_SPACES_ENCRYPTED;
 
 /** In-memory mirror of the persisted set, hydrated by {@link loadEncryptedSpaces} at startup. */
 let _cache = new Set<string>();
 
 /**
- * Load the persisted encrypted-space ids into the in-memory cache (call once at app init, like
- * loadJoinedGroups). Returns the ids too, for symmetry with groupMembership. Never throws.
+ * Load the persisted encrypted-space ids for community `cid` into the in-memory cache (call at app
+ * init AND on every community switch, like loadJoinedGroups). Repoints the storage key and replaces
+ * the cache, so a switch never carries community A's encrypted-space set into B. Never throws.
  */
-export async function loadEncryptedSpaces(): Promise<string[]> {
+export async function loadEncryptedSpaces(cid?: string): Promise<string[]> {
+  _key = cid ? spacesEncryptedKey(cid) : LEGACY_SPACES_ENCRYPTED;
   try {
-    const raw = await AsyncStorage.getItem(KEY);
+    const raw = await AsyncStorage.getItem(_key);
     const parsed = raw ? (JSON.parse(raw) as unknown) : [];
     const ids = Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
     _cache = new Set(ids);
@@ -50,7 +55,7 @@ export async function addEncryptedSpace(id: string): Promise<void> {
   if (_cache.has(id)) return;
   _cache.add(id);
   try {
-    await AsyncStorage.setItem(KEY, JSON.stringify([..._cache]));
+    await AsyncStorage.setItem(_key, JSON.stringify([..._cache]));
   } catch {
     // best effort — the in-memory cache already reflects the change for this session
   }

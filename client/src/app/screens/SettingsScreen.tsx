@@ -8,7 +8,7 @@
  *   4. Storage     — delete rendered media, clear old cache
  *   5. Security    — disable PIN lock, kill switch
  */
-import React, {useEffect, useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 import {
   Alert,
   Modal,
@@ -23,7 +23,7 @@ import {
 import {colors, fontSerif, radius, space, type as typeScale, weight, type Palette} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import type {Profile} from '../../profile/profile';
-import type {EnrolledCommunity} from '../../communities/communityStore';
+import {communityId, type EnrolledCommunity} from '../../communities/communityStore';
 import type {KeySlot} from '../../keys/keyRing';
 import {validateEndpoint} from '../../media/mediaSettings';
 import {isTorBrowserId, type InstalledBrowser} from '../../browser/browserData';
@@ -60,6 +60,10 @@ export interface SettingsScreenProps {
   onLoadCommunities?: () => Promise<{list: EnrolledCommunity[]; activeId: string | null}>;
   /** Switch the active community (relay reconnects automatically). */
   onSwitchCommunity?: (id: string) => void;
+  /** Leave a community — wipes its identity + cached data on-device (irreversible). */
+  onRemoveCommunity?: (id: string) => void;
+  /** Start onboarding in ADD mode to join ANOTHER community (additive; keeps existing ones). */
+  onJoinAnotherCommunity?: () => void;
   /** Load the multi-identity key ring (async, called when the identity sheet opens). */
   onLoadKeySlots?: () => Promise<{slots: KeySlot[]; activeId: string | null}>;
   /** Switch the active identity by key-ring slot id. */
@@ -103,9 +107,9 @@ export function SettingsScreen({
   onWipe,
   onLoadCommunities,
   onSwitchCommunity,
+  onRemoveCommunity,
+  onJoinAnotherCommunity,
   onLoadKeySlots,
-  onSwitchIdentity,
-  onAddIdentity,
   onGetBlossomEndpoint,
   onSetBlossomEndpoint,
   onGetPreferredBrowser,
@@ -120,9 +124,9 @@ export function SettingsScreen({
   const [clearing, setClearing] = useState(false);
   const [communities, setCommunities] = useState<EnrolledCommunity[]>([]);
   const [activeCommunityId, setActiveCommunityId] = useState<string | null>(null);
-
-  // Multi-identity key-ring switcher (inline sheet, opened from the "Manage identities" row).
-  const [identitySheetOpen, setIdentitySheetOpen] = useState(false);
+  // Identity slots, keyed to communities by relay onion, so each community row can show ITS OWN
+  // on-device identity (npub + gradient) — the whole point of the silo is a different you per space.
+  const [slots, setSlots] = useState<KeySlot[]>([]);
 
   // Blossom upload endpoint: input + "saved" confirmation, seeded when the modal opens.
   const [blossomInput, setBlossomInput] = useState('');
@@ -145,14 +149,26 @@ export function SettingsScreen({
     setConnectionPrefs(onGetConnectionPrefs?.() ?? DEFAULT_TOR_PREFS);
   }, [visible, onGetConnectionPrefs]);
 
-  // Load communities whenever the modal opens.
+  // Load communities + identity slots whenever the modal opens.
   useEffect(() => {
-    if (!visible || !onLoadCommunities) return;
-    void onLoadCommunities().then(({list, activeId}) => {
-      setCommunities(list);
-      setActiveCommunityId(activeId);
-    });
-  }, [visible, onLoadCommunities]);
+    if (!visible) return;
+    if (onLoadCommunities) {
+      void onLoadCommunities().then(({list, activeId}) => {
+        setCommunities(list);
+        setActiveCommunityId(activeId);
+      });
+    }
+    if (onLoadKeySlots) {
+      void onLoadKeySlots().then(({slots: list}) => setSlots(list));
+    }
+  }, [visible, onLoadCommunities, onLoadKeySlots]);
+
+  // Each community's on-device npub (its bound identity slot, matched by relay onion).
+  const npubByCommunity = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const slot of slots) map.set(communityId(slot.relayUrl), slot.npub);
+    return map;
+  }, [slots]);
 
   // Seed the Blossom field from the persisted value each time the modal opens.
   useEffect(() => {
@@ -237,6 +253,26 @@ export function SettingsScreen({
     onClose();
   };
 
+  const handleLeaveCommunity = (community: EnrolledCommunity): void => {
+    if (!onRemoveCommunity) return;
+    const name = community.name ?? 'this community';
+    Alert.alert(
+      `Leave ${name}?`,
+      'This permanently deletes this community’s identity (its npub) and all of its cached posts and messages from this device. You can’t undo this — rejoining later makes a brand-new identity.',
+      [
+        {text: 'Cancel', style: 'cancel'},
+        {
+          text: 'Leave & wipe',
+          style: 'destructive',
+          onPress: () => {
+            onRemoveCommunity(community.id);
+            setCommunities(prev => prev.filter(x => x.id !== community.id));
+          },
+        },
+      ],
+    );
+  };
+
   const handleWipe = (): void => {
     Alert.alert(
       'Wipe all data?',
@@ -314,35 +350,57 @@ export function SettingsScreen({
             <Text style={[s.heroChevron, {color: c.textMuted}]}>›</Text>
           </Pressable>
 
-          {/* ── Communities ─────────────────────────────── */}
-          {communities.length > 0 && (
+          {/* ── Communities ──────────────────────────────────────────────────────────────
+              The single home for multi-community: each row is a distinct identity (its own npub +
+              gradient). Tap a community to switch to it (everything — feed, DMs, name, gradient —
+              changes); hold to leave (wipes it); "Join another community" adds one. */}
+          {(communities.length > 0 || onJoinAnotherCommunity) && (
             <>
               <SectionHeader label="COMMUNITIES" color={c.textMuted} />
               {communities.map(community => {
                 const isActive = community.id === activeCommunityId;
                 const label = community.name ?? community.id.slice(0, 20) + '…';
-                const sublabel = community.organizerLabel
-                  ? `via ${community.organizerLabel}`
-                  : community.relayUrl.replace(/^wss?:\/\//, '').slice(0, 28) + '…';
+                const npub = npubByCommunity.get(community.id);
+                const sublabel = npub
+                  ? `${npub.slice(0, 18)}…`
+                  : community.organizerLabel
+                    ? `via ${community.organizerLabel}`
+                    : community.relayUrl.replace(/^wss?:\/\//, '').slice(0, 24) + '…';
                 return (
                   <Pressable
                     key={community.id}
                     style={[s.row, {backgroundColor: c.surfaceAlt}]}
                     onPress={() => { if (!isActive) handleSwitchCommunity(community.id); }}
-                    android_ripple={{color: '#ffffff10'}}
-                    disabled={isActive}>
-                    <View style={s.rowBody}>
-                      <Text style={[s.rowLabel, {color: c.textPrimary}]}>{label}</Text>
-                      <Text style={[s.rowSub, {color: c.textSecondary}]}>{sublabel}</Text>
+                    onLongPress={() => handleLeaveCommunity(community)}
+                    android_ripple={{color: '#ffffff10'}}>
+                    <GradientAvatar seed={npub ?? community.id} size={38} ring={isActive} />
+                    <View style={[s.rowBody, {marginLeft: space.md}]}>
+                      <Text style={[s.rowLabel, {color: c.textPrimary}]} numberOfLines={1}>{label}</Text>
+                      <Text style={[s.rowSub, {color: c.textSecondary}]} numberOfLines={1}>
+                        {sublabel}{onRemoveCommunity ? '  ·  hold to leave' : ''}
+                      </Text>
                     </View>
                     {isActive ? (
                       <Text style={[s.activeBadge, {color: c.accent}]}>Active</Text>
                     ) : (
-                      <Text style={[s.rowChevron, {color: c.textMuted}]}>›</Text>
+                      <Text style={[s.rowChevron, {color: c.textMuted}]}>Switch ›</Text>
                     )}
                   </Pressable>
                 );
               })}
+              {onJoinAnotherCommunity && (
+                <Pressable
+                  style={[s.row, {backgroundColor: c.surfaceAlt}]}
+                  onPress={() => { onJoinAnotherCommunity(); onClose(); }}
+                  android_ripple={{color: '#ffffff10'}}>
+                  <View style={s.rowBody}>
+                    <Text style={[s.rowLabel, {color: c.accent}]}>＋ Join another community</Text>
+                    <Text style={[s.rowSub, {color: c.textSecondary}]}>
+                      A separate identity — new npub, name, and gradient — via another invite code
+                    </Text>
+                  </View>
+                </Pressable>
+              )}
             </>
           )}
 
@@ -367,14 +425,6 @@ export function SettingsScreen({
               label="Passwords"
               value="Saved logins"
               onPress={() => setPasswordsOpen(true)}
-              c={c}
-            />
-          )}
-          {onSwitchIdentity && (
-            <NavRow
-              label="Manage identities"
-              value="Switch · add"
-              onPress={() => setIdentitySheetOpen(true)}
               c={c}
             />
           )}
@@ -535,24 +585,6 @@ export function SettingsScreen({
         </ScrollView>
       </View>
 
-      {/* Identity switcher — inline sheet over the Settings modal */}
-      <IdentitySwitcherSheet
-        visible={identitySheetOpen}
-        onClose={() => setIdentitySheetOpen(false)}
-        c={c}
-        onLoadKeySlots={onLoadKeySlots}
-        onSwitchIdentity={
-          onSwitchIdentity
-            ? id => { setIdentitySheetOpen(false); onSwitchIdentity(id); onClose(); }
-            : undefined
-        }
-        onAddIdentity={
-          onAddIdentity
-            ? () => { setIdentitySheetOpen(false); onAddIdentity(); onClose(); }
-            : undefined
-        }
-      />
-
       {/* Connection mode picker — inline sheet over the Settings modal */}
       {onApplyConnectionPrefs !== undefined && (
         <ConnectionSheet
@@ -629,96 +661,6 @@ export function SettingsScreen({
 
 function SectionHeader({label, color}: {label: string; color: string}): React.JSX.Element {
   return <Text style={[s.sectionLabel, {color}]}>{label}</Text>;
-}
-
-/**
- * IdentitySwitcherSheet — a minimal list of key-ring slots with an active indicator, plus an
- * "Add new identity" dashed button that starts onboarding. Loads slots lazily when shown.
- */
-function IdentitySwitcherSheet({
-  visible,
-  onClose,
-  c,
-  onLoadKeySlots,
-  onSwitchIdentity,
-  onAddIdentity,
-}: {
-  visible: boolean;
-  onClose: () => void;
-  c: Palette;
-  onLoadKeySlots?: () => Promise<{slots: KeySlot[]; activeId: string | null}>;
-  onSwitchIdentity?: (slotId: string) => void;
-  onAddIdentity?: () => void;
-}): React.JSX.Element {
-  const [slots, setSlots] = useState<KeySlot[]>([]);
-  const [activeId, setActiveId] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!visible || !onLoadKeySlots) return;
-    void onLoadKeySlots().then(({slots: list, activeId: active}) => {
-      setSlots(list);
-      setActiveId(active);
-    });
-  }, [visible, onLoadKeySlots]);
-
-  return (
-    <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
-      <View style={s.identityOverlay}>
-        <View style={[s.identitySheet, {backgroundColor: c.bg, borderColor: c.border}]}>
-          <View style={[s.identityHeader, {borderBottomColor: c.border}]}>
-            <Text style={[s.identityTitle, {color: c.textPrimary}]}>Identities</Text>
-            <Pressable onPress={onClose} hitSlop={10}>
-              <Text style={[s.identityClose, {color: c.accent}]}>Done</Text>
-            </Pressable>
-          </View>
-
-          <ScrollView style={s.identityList} showsVerticalScrollIndicator={false}>
-            {slots.length === 0 ? (
-              <Text style={[s.identityEmpty, {color: c.textSecondary}]}>
-                No saved identities yet. Add one to switch between communities.
-              </Text>
-            ) : (
-              slots.map(slot => {
-                const isActive = slot.id === activeId;
-                return (
-                  <View key={slot.id} style={[s.identityRow, {backgroundColor: c.surfaceAlt}]}>
-                    <GradientAvatar seed={slot.npub} size={40} ring />
-                    <View style={s.identityRowBody}>
-                      <Text style={[s.identityName, {color: c.textPrimary}]} numberOfLines={1}>
-                        {slot.communityName}
-                      </Text>
-                      <Text style={[s.identityNpub, {color: c.link}]} numberOfLines={1}>
-                        {slot.npub.slice(0, 18)}…
-                      </Text>
-                    </View>
-                    {isActive ? (
-                      <Text style={[s.identityActive, {color: c.accent}]}>Active</Text>
-                    ) : (
-                      <Pressable
-                        style={[s.identitySwitchBtn, {borderColor: c.border}]}
-                        onPress={() => onSwitchIdentity?.(slot.id)}
-                        android_ripple={{color: '#ffffff10'}}>
-                        <Text style={[s.identitySwitchText, {color: c.accent}]}>Switch</Text>
-                      </Pressable>
-                    )}
-                  </View>
-                );
-              })
-            )}
-
-            {onAddIdentity && (
-              <Pressable
-                style={[s.identityAddBtn, {borderColor: c.border}]}
-                onPress={onAddIdentity}
-                android_ripple={{color: '#ffffff08'}}>
-                <Text style={[s.identityAddText, {color: c.textSecondary}]}>+ Add new identity</Text>
-              </Pressable>
-            )}
-          </ScrollView>
-        </View>
-      </View>
-    </Modal>
-  );
 }
 
 /**

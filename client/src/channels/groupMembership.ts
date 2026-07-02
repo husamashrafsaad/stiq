@@ -13,12 +13,15 @@
  * unlock to drive the subscription plan.
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import {LEGACY_GROUPS_JOINED, groupsJoinedKey} from '../app/workspaceKeys';
 
-const KEY = 'stiq.groups.joined';
+// The joined-group set is per community (a group id belongs to one community's relay). `cid` is the
+// active community id; omitting it targets the legacy global key (pre-silo / un-enrolled).
+const keyFor = (cid?: string): string => (cid ? groupsJoinedKey(cid) : LEGACY_GROUPS_JOINED);
 
-export async function loadJoinedGroups(): Promise<string[]> {
+export async function loadJoinedGroups(cid?: string): Promise<string[]> {
   try {
-    const raw = await AsyncStorage.getItem(KEY);
+    const raw = await AsyncStorage.getItem(keyFor(cid));
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
@@ -27,9 +30,9 @@ export async function loadJoinedGroups(): Promise<string[]> {
   }
 }
 
-export async function saveJoinedGroups(ids: string[]): Promise<void> {
+export async function saveJoinedGroups(ids: string[], cid?: string): Promise<void> {
   try {
-    await AsyncStorage.setItem(KEY, JSON.stringify([...new Set(ids)]));
+    await AsyncStorage.setItem(keyFor(cid), JSON.stringify([...new Set(ids)]));
   } catch {
     // best effort
   }

@@ -130,6 +130,15 @@ export interface OnboardingScreenProps {
    * still onboarding — before they could ever reach Settings, where these options otherwise live.
    */
   onApplyConnectionPrefs?: (prefs: TorConnectionPrefs) => void;
+  /**
+   * 'enroll' (default) is the first-run flow. 'add' runs the SAME flow over the live app to join
+   * ANOTHER community: it starts at the code step (skipping the Welcome intro), skips the device-PIN
+   * step (a PIN already exists), and calls {@link onDone} when finished instead of relying on the
+   * enrolled→feed route (the user is already enrolled).
+   */
+  mode?: 'enroll' | 'add';
+  /** Called in add mode after a successful join OR on cancel, to dismiss the overlay. */
+  onDone?: () => void;
 }
 
 export function OnboardingScreen({
@@ -142,8 +151,11 @@ export function OnboardingScreen({
   onJoinCodeConsumed,
   onGetConnectionPrefs,
   onApplyConnectionPrefs,
+  mode = 'enroll',
+  onDone,
 }: OnboardingScreenProps): React.JSX.Element {
-  const [step, setStep] = useState<Step>({kind: 'welcome'});
+  const addMode = mode === 'add';
+  const [step, setStep] = useState<Step>(addMode ? {kind: 'code'} : {kind: 'welcome'});
   const [code, setCode] = useState('');
   const [error, setError] = useState('');
 
@@ -204,7 +216,10 @@ export function OnboardingScreen({
     try {
       // Duress PIN is intentionally empty here — it is opt-in from Settings.
       await onEnroll(session, unlockPin, '', gradient, handle.trim());
-      // On success the app flips to the lock screen; this component unmounts.
+      // First-run: the app flips to the lock screen and this component unmounts. Add mode: the app
+      // is already enrolled (no route change), so explicitly dismiss the overlay — the runtime has
+      // already switched to the just-joined community underneath.
+      if (addMode) onDone?.();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Enrollment failed. Try again.');
     }
@@ -223,7 +238,14 @@ export function OnboardingScreen({
         <View style={s.chrome}>
           <View style={s.chromeSide}>
             {step.kind === 'code' && (
-              <Pressable hitSlop={10} onPress={() => { setError(''); setStep({kind: 'welcome'}); }}>
+              <Pressable
+                hitSlop={10}
+                onPress={() => {
+                  setError('');
+                  // Add mode has no Welcome step to go back to — the back arrow cancels the join.
+                  if (addMode) onDone?.();
+                  else setStep({kind: 'welcome'});
+                }}>
                 <Text style={s.back}>‹</Text>
               </Pressable>
             )}
@@ -278,7 +300,10 @@ export function OnboardingScreen({
           }}
           onHandle={setHandle}
           onSuggest={() => setHandle(HANDLE_SUGGESTIONS[Math.floor(Math.random() * HANDLE_SUGGESTIONS.length)]!)}
-          onContinue={() => setStep({kind: 'pin', session: step.session})}
+          // Add mode skips the device-PIN step (the user already has one) and goes straight to Done.
+          onContinue={() =>
+            setStep(addMode ? {kind: 'done', session: step.session} : {kind: 'pin', session: step.session})
+          }
         />
       )}
 

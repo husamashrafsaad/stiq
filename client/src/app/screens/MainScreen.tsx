@@ -198,6 +198,10 @@ export interface MainScreenProps {
   onLoadCommunities?: () => Promise<{list: import('../../communities/communityStore').EnrolledCommunity[]; activeId: string | null}>;
   /** Switch the active community (triggers relay reconnect). */
   onSwitchCommunity?: (id: string) => void;
+  /** Leave a community — wipes its identity + cached data on-device (irreversible). */
+  onRemoveCommunity?: (id: string) => void;
+  /** Start onboarding in ADD mode to join ANOTHER community (additive). */
+  onJoinAnotherCommunity?: () => void;
   /** Load the multi-identity key ring for the Settings identity switcher. */
   onLoadKeySlots?: () => Promise<{slots: import('../../keys/keyRing').KeySlot[]; activeId: string | null}>;
   /** Switch the active identity by key-ring slot id. */
@@ -363,6 +367,8 @@ export function MainScreen({
   onPostChannelComment,
   onLoadCommunities,
   onSwitchCommunity,
+  onRemoveCommunity,
+  onJoinAnotherCommunity,
   onLoadKeySlots,
   onSwitchIdentity,
   onAddIdentity,
@@ -1078,6 +1084,8 @@ export function MainScreen({
         onWipe={onWipe}
         onLoadCommunities={onLoadCommunities}
         onSwitchCommunity={onSwitchCommunity}
+        onRemoveCommunity={onRemoveCommunity}
+        onJoinAnotherCommunity={onJoinAnotherCommunity}
         onLoadKeySlots={onLoadKeySlots}
         onSwitchIdentity={onSwitchIdentity}
         onAddIdentity={onAddIdentity}
