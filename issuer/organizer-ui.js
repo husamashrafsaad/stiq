@@ -2,7 +2,7 @@ var communityCode = '';
 var mods = [];
 var communityTags = [];
 var communityTagScopes = {}; // tag -> 'article' | 'note' (absent ⇒ 'all')
-var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'labels', 'postrules', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'ranking', 'guide', 'safebrowsing'];
+var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'tokens', 'labels', 'postrules', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'ranking', 'guide', 'safebrowsing'];
 
 function switchTab(name) {
   var btns = document.querySelectorAll('#nav button');
@@ -14,6 +14,7 @@ function switchTab(name) {
   if (name === 'invites') loadInvites();
   if (name === 'tags') loadTagPolicy();
   if (name === 'limits') loadLimits();
+  if (name === 'tokens') loadTokens();
   if (name === 'labels') loadLabels();
   if (name === 'postrules') loadPostRules();
   if (name === 'reasons') loadReasons();
@@ -859,6 +860,44 @@ function publishRanking() {
   var sw = parseFloat(document.getElementById('rank-sw').value);
   var body = {hl: isNaN(hl) || hl <= 0 ? 3.85 : hl, sw: isNaN(sw) || sw < 0 ? 0.1 : sw};
   return publishConfig('/api/ranking', body, 'pub-ranking-btn', 'ranking-pub', 'ranking-err');
+}
+
+// ── Posting tokens (blind-posting quota) ─────────────────────────────────────────
+
+async function loadTokens() {
+  try {
+    var r = await fetch('/api/token-policy');
+    var d = await r.json();
+    document.getElementById('tok-per-epoch').value = d.tokensPerEpoch != null ? d.tokensPerEpoch : 50;
+    document.getElementById('tok-stats').textContent =
+      'This epoch (day ' + d.epoch + '): ' + (d.drawnThisEpoch || 0) + ' token' +
+      (d.drawnThisEpoch === 1 ? '' : 's') + ' drawn by ' + (d.activeMembers || 0) +
+      ' member' + (d.activeMembers === 1 ? '' : 's') + '.';
+  } catch (e) {
+    document.getElementById('tok-stats').textContent = 'Error: ' + e.message;
+  }
+}
+
+async function saveTokens() {
+  var errEl = document.getElementById('tokens-err'), okEl = document.getElementById('tokens-ok');
+  errEl.style.display = 'none'; okEl.style.display = 'none';
+  var n = parseInt(document.getElementById('tok-per-epoch').value, 10);
+  if (!(n >= 1)) {
+    errEl.textContent = 'Enter a positive whole number.'; errEl.style.display = 'block'; return;
+  }
+  try {
+    var r = await fetch('/api/token-policy', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({tokensPerEpoch: n}),
+    });
+    var d = await r.json();
+    if (!r.ok || d.error) throw new Error(d.error || 'save failed');
+    okEl.textContent = 'Saved — members may now draw ' + d.tokensPerEpoch + ' tokens/day. Takes effect immediately.';
+    okEl.style.display = 'block';
+    loadTokens();
+  } catch (e) {
+    errEl.textContent = e.message; errEl.style.display = 'block';
+  }
 }
 
 function esc(s) {

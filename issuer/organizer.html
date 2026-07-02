@@ -74,6 +74,7 @@ input.lim:focus{border-color:var(--acc)}
   <button onclick="switchTab('mods')">Moderators</button>
   <button onclick="switchTab('tags')">Tags</button>
   <button onclick="switchTab('limits')">Limits</button>
+  <button onclick="switchTab('tokens')">Tokens</button>
   <button onclick="switchTab('labels')">Labels</button>
   <button onclick="switchTab('postrules')">Post Rules</button>
   <button onclick="switchTab('reasons')">Reasons</button>
@@ -308,6 +309,20 @@ input.lim:focus{border-color:var(--acc)}
   </div>
   <div id="limits-err" class="err" style="display:none"></div>
   <div id="limits-pub" class="ok" style="display:none"></div>
+</section>
+
+<!-- TOKENS (blind posting) -->
+<section id="tab-tokens">
+  <h2>Posting Tokens</h2>
+  <p class="sub">Blind posts spend an anonymous <strong>token</strong> so the relay can limit spam without seeing who posted. This sets how many tokens each member may draw <strong>per epoch (1 day)</strong> — the anti-spam cap for blind posting. Tokens are blind-signed, so you can't link one to a member and there is <strong>no revoke</strong>: this only controls how many are handed out. Saved on this box (not published to the relay); takes effect immediately.</p>
+  <label style="margin-top:0">Tokens per member, per day <span style="color:var(--mu);font-size:11px">— default 50</span></label>
+  <input type="text" id="tok-per-epoch" style="width:120px;height:36px;padding:0 11px;font-size:13px">
+  <div class="row">
+    <button class="btn" id="save-tokens-btn" onclick="saveTokens()">Save token quota</button>
+  </div>
+  <p class="sub" id="tok-stats" style="margin-top:14px">—</p>
+  <div id="tokens-err" class="err" style="display:none"></div>
+  <div id="tokens-ok" class="ok" style="display:none"></div>
 </section>
 
 <!-- LABELS -->

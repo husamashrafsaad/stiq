@@ -29,6 +29,26 @@ const BIND = process.env.STIQ_BIND || '127.0.0.1';
 // client's ENROLL_POW_DIFFICULTY.
 const ENROLL_POW = parseInt(process.env.STIQ_ENROLL_POW ?? '12', 10);
 
+// Posting-token quota: how many blind posting tokens a member may draw per epoch — the anti-spam
+// knob for blind posts. Live-tunable from the dashboard Tokens panel (persisted to
+// token_policy.json); STIQ_TOKENS_PER_EPOCH is the initial default.
+const TOKEN_POLICY_PATH = join(__dirname, 'token_policy.json');
+function loadTokenPolicy() {
+  try {
+    if (existsSync(TOKEN_POLICY_PATH)) {
+      const p = JSON.parse(readFileSync(TOKEN_POLICY_PATH, 'utf8'));
+      if (Number.isInteger(p.tokensPerEpoch) && p.tokensPerEpoch > 0) return p.tokensPerEpoch;
+    }
+  } catch { /* fall through to env/default */ }
+  const n = parseInt(process.env.STIQ_TOKENS_PER_EPOCH ?? '50', 10);
+  return Number.isInteger(n) && n > 0 ? n : 50;
+}
+function saveTokenPolicy(n) {
+  writeFileSync(TOKEN_POLICY_PATH, JSON.stringify({tokensPerEpoch: n}, null, 2) + '\n');
+}
+// `let` so the Tokens panel can update it live without a restart.
+let TOKENS_PER_EPOCH = loadTokenPolicy();
+
 // The relay's Tor onion is generated fresh on each community's box (deploy/stiq-up.sh reads it
 // from /var/lib/tor/stiq-relay/hostname). Resolve it dynamically so the SAME dashboard code runs
 // for every community without editing this file:
@@ -694,6 +714,35 @@ const server = createServer(async (req, res) => {
         sigs.push(Buffer.from(sig).toString('base64'));
       }
       return json(res, {sigs});
+    } catch (e) {
+      return json(res, {error: e.message}, 400);
+    }
+  }
+
+  // Token policy: read the current per-member per-epoch quota + this epoch's draw activity.
+  if (req.method === 'GET' && url.pathname === '/api/token-policy') {
+    const epoch = Math.floor(Date.now() / 1000 / 86400);
+    const draws = loadDraws();
+    let drawnThisEpoch = 0;
+    let activeMembers = 0;
+    for (const perCred of Object.values(draws)) {
+      const n = perCred[String(epoch)] || 0;
+      if (n > 0) { drawnThisEpoch += n; activeMembers += 1; }
+    }
+    return json(res, {tokensPerEpoch: TOKENS_PER_EPOCH, epoch, drawnThisEpoch, activeMembers});
+  }
+
+  // Update the quota live (persisted; no relay publish — it's an issuer-side setting).
+  if (req.method === 'POST' && url.pathname === '/api/token-policy') {
+    try {
+      const {tokensPerEpoch} = JSON.parse(await readBody(req));
+      const n = parseInt(tokensPerEpoch, 10);
+      if (!Number.isInteger(n) || n < 1 || n > 100000) {
+        return json(res, {error: 'tokens per epoch must be a positive integer (1–100000)'}, 400);
+      }
+      TOKENS_PER_EPOCH = n;
+      saveTokenPolicy(n);
+      return json(res, {ok: true, tokensPerEpoch: n});
     } catch (e) {
       return json(res, {error: e.message}, 400);
     }
