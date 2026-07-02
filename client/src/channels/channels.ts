@@ -38,6 +38,13 @@ export interface ChannelMetadata {
    * groups get from the relay. The owner is always an admin implicitly (see {@link isChannelAdmin}).
    */
   admins?: string[];
+  /**
+   * Open community — a public channel that ANY admin (not just the owner) posts to and where every
+   * post carries its author's identity, but that stays discoverable + joinable by anyone (a public
+   * channel with multiple voices). Carried as a `['mode','open']` tag on the 30311; a plain public
+   * channel is owner-voiced. Rendered with the octagon identity shape.
+   */
+  openCommunity?: boolean;
 }
 
 export interface Channel {
@@ -54,6 +61,8 @@ export interface Channel {
   pinnedMessageId?: string;
   /** Owner-granted moderators of this channel (owner is implicitly an admin too). */
   admins?: string[];
+  /** Open community — admins (not only the owner) post, posts show author identity, octagon shape. */
+  openCommunity?: boolean;
 }
 
 /** NIP-01 addressable coordinate for a 30311 event. */
@@ -88,6 +97,8 @@ function buildChannelTags(d: string, meta: ChannelMetadata): string[][] {
   const reactions = (meta.reactions ?? []).map(e => e.trim()).filter(Boolean);
   if (reactions.length > 0) tags.push(['reactions', ...reactions]);
   if (meta.pinnedMessageId) tags.push(['pinned', meta.pinnedMessageId]);
+  // Open community marker (a public channel with admin voices + author identity). Absent = owner-voiced.
+  if (meta.openCommunity) tags.push(['mode', 'open']);
   // Per-space admins as NIP-29-shaped ['p', pubkey, 'admin'] tags (owner is always admin implicitly).
   for (const pk of (meta.admins ?? []).map(a => a.trim()).filter(Boolean)) {
     tags.push(['p', pk, 'admin']);
@@ -229,6 +240,7 @@ export function parseChannel(event: Event): Channel | null {
     reactions: reactions && reactions.length > 0 ? reactions : undefined,
     pinnedMessageId: tagValue(event, 'pinned'),
     admins: admins.length > 0 ? admins : undefined,
+    openCommunity: tagValue(event, 'mode') === 'open' || undefined,
   };
 }
 

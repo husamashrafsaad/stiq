@@ -14,6 +14,6 @@ export {PinnedBar} from './PinnedBar';
 export {QuotedReply} from './QuotedReply';
 export {ReactionChips} from './ReactionChips';
 export {ReferencedCard} from './ReferencedCard';
-export {SpaceHeader, StatusPill} from './SpaceHeader';
+export {SpaceHeader, StatusPill, SpaceBackButton} from './SpaceHeader';
 export {SwipeToReply} from './SwipeToReply';
 export {npubFor, shortNpub, relativeTime, relTimeShort} from './format';

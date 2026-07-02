@@ -31,7 +31,7 @@ import {JumpButton} from '../../ui/JumpButton';
 import {useReturnToLatest} from '../../ui/useReturnToLatest';
 import {Icon} from '../../ui/icons';
 import {isSourceMuted, toggleMute} from '../../notifications/notifications';
-import {SpaceHeader, StatusPill, ChatBubble, ChannelComposer, QuotedReply, SwipeToReply, npubFor} from './primitives';
+import {SpaceHeader, SpaceBackButton, StatusPill, ChatBubble, ChannelComposer, QuotedReply, SwipeToReply, npubFor} from './primitives';
 import {BroadcastCard} from './BroadcastCard';
 import {ChannelEditorModal, type ChannelEditorEmbed} from './ChannelEditorModal';
 import {EditChannelModal} from './EditChannelModal';
@@ -553,7 +553,9 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   }, []);
 
   const adminSet = useMemo(() => new Set(admins), [admins]);
-  const avatarShape: AvatarShape = broadcast && isPrivate ? 'diamond' : isPrivate ? 'hexagon' : 'circle';
+  // Shape encodes the type (Channels 2.0): private channel = diamond, a public broadcast reads like an
+  // open community = octagon, and everything else (group chat / private group) is a hexagon "group".
+  const avatarShape: AvatarShape = broadcast && isPrivate ? 'diamond' : broadcast ? 'octagon' : 'hexagon';
 
   // Group notification mute (info sheet toggle).
   const muteId = `grp:${groupId}`;
@@ -581,11 +583,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     <View style={s.root}>
       {/* Header */}
       <SpaceHeader
-        leading={
-          <Pressable onPress={onBack} hitSlop={8} accessibilityLabel="group-back">
-            <Text style={s.back}>‹</Text>
-          </Pressable>
-        }
+        leading={<SpaceBackButton onPress={onBack} />}
         gradient={gradient}
         seed={groupId}
         shape={avatarShape}

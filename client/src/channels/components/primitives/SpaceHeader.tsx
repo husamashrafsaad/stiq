@@ -68,6 +68,31 @@ const s = StyleSheet.create({
   sub: {color: colors.accent, fontSize: ctType.subtitle.fontSize, marginTop: 2},
 });
 
+/**
+ * The merged back control for a space header's `leading` slot (Channels 2.0 §9). A large `‹`
+ * hit-target that spans the full header height — the negative vertical margin cancels the row's
+ * padding so the touch area fills the bar, easy to hit without a separate "‹ Channels" back row.
+ */
+export function SpaceBackButton({onPress}: {onPress: () => void}): React.JSX.Element {
+  return (
+    <Pressable onPress={onPress} accessibilityLabel="back" style={back.btn} hitSlop={6}>
+      <Text style={back.glyph}>‹</Text>
+    </Pressable>
+  );
+}
+
+const back = StyleSheet.create({
+  btn: {
+    width: 40,
+    alignSelf: 'stretch',
+    marginVertical: -12,
+    marginLeft: -4,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  glyph: {color: colors.accent, fontSize: 30, marginTop: -2},
+});
+
 /** The grey pill used for the "Owner" / "Joined" status badge in a header's trailing slot. */
 export function StatusPill({label}: {label: string}): React.JSX.Element {
   return (

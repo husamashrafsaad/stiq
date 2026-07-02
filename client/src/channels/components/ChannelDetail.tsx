@@ -53,10 +53,10 @@ export interface ChannelDetailProps {
   onDeleteChannel?: () => void;
   /**
    * Channel kind — drives the avatar shape and the "{Type}" sub-line.
-   * 'public' → rounded square, 'private' → diamond, 'group' → hexagon.
+   * 'public' → rounded square, 'private' → diamond, 'open' → octagon, 'group' → hexagon.
    * Defaults to 'public'.
    */
-  channelType?: 'public' | 'private' | 'group';
+  channelType?: 'public' | 'private' | 'open' | 'group';
   /** Member roster — shown only for groups. */
   members?: ChannelMember[];
   /** Total member count for the header sub-line and the "Members · N" eyebrow. */
@@ -85,12 +85,14 @@ function shortNpub(pubkey: string): string {
 const SHAPE_BY_TYPE: Record<NonNullable<ChannelDetailProps['channelType']>, AvatarShape> = {
   public: 'square',
   private: 'diamond',
+  open: 'octagon',
   group: 'hexagon',
 };
 
 const TYPE_LABEL: Record<NonNullable<ChannelDetailProps['channelType']>, string> = {
   public: 'Public',
   private: 'Private',
+  open: 'Open community',
   group: 'Group chat',
 };
 
