@@ -1,6 +1,6 @@
 # Blind Posting + Advisory Moderation — Handoff
 
-_Last updated: 2026-07-02. Branch `claude/unruffled-ritchie-32f612` (worktree `unruffled-ritchie-32f612`). Commits NOT pushed._
+_Last updated: 2026-07-02 (latest commit `b8f7aae` — advisory moderator-console UI). Branch `claude/unruffled-ritchie-32f612` (worktree `unruffled-ritchie-32f612`). Commits NOT pushed._
 
 ---
 
@@ -66,6 +66,8 @@ Make the **relay blind to which npub authored a post**, while keeping strict per
 ## 4. Commits (branch `claude/unruffled-ritchie-32f612`, NOT pushed)
 
 ```
+b8f7aae client: advisory-only moderation in the moderator console  (§8 #2 — NOT in an APK yet)
+8e71e9f docs: blind-posting handoff (state, deploy, gotchas, next steps)
 1373bfb organizer: Tokens dashboard panel + fix undefined TOKENS_PER_EPOCH
 797baac client: auto-draw blind posting tokens on relay connect   (the "last hop")
 28b1ce9 fix(organizer): restore community-key mint + /api/sign-tokens
@@ -73,7 +75,7 @@ d2eef17 Blind posting + advisory-only moderation (relay-blind authorship)
 ```
 The main checkout `D:\stiq` (master) has the USER's unrelated uncommitted work (`channels/*`, `ui/GradientAvatar.tsx`) — **left untouched.** `client/android/local.properties` is untracked (machine-specific).
 
-**Verification:** `tsc` 0 errors, **jest 862 passing (116 suites)**, full **Go relay suite green** (incl. `blindpost_integration_test.go`: blind-post accept / double-spend / weight / draw-mailbox).
+**Verification (latest `b8f7aae`):** `tsc` 0 errors, **jest 868 passing (116 suites)**, full **Go relay suite green** (incl. `blindpost_integration_test.go`: blind-post accept / double-spend / weight / draw-mailbox). The console change is **not built into an APK yet** — the on-device APK is still the one from §3.
 
 ---
 
@@ -115,8 +117,9 @@ journalctl -u stiq-organizer.service --since "-15 min" | grep -iE "drew|draw|tok
 ## 8. What remains
 
 1. **On-device E2E with a CLEAN fresh v3 join** (the real test — see §0).
-2. **ModeratorConsole.tsx advisory BUTTONS** — the AppRuntime handlers (`moderatorLogUser`, etc.) + the `advisory.ts` engine exist and are tested, but there are no buttons in the mod console UI yet.
+2. ~~**ModeratorConsole.tsx advisory BUTTONS**~~ — **DONE (commit `b8f7aae`).** The console now issues the advisory directives: Reports tab has **"Send to log"** (standing `log-user` on the real author) + **"Also move their past posts"** (`log-batch`) + **"Log post"** (single `log-event`); the **"Bans" tab is now "Logged"** — a unified list of advisory standing-rule authors + legacy hard-bans, each with **"Restore to feed"** (`unlog-user` / `unban`). New `AppRuntime.getLoggedAuthors()`/`getAuthorEventIds()`, `advisory.loggedAuthorsFrom()`. **Everything matches on the REAL npub** (`resolveAuthorPubkey`). An adversarial review (8 findings, all confirmed + fixed) caught the critical bug that `PendingReport.authorPubkey` was a blind post's *throwaway* signer — fixed at the source in `queue.ts` (also fixes the latent legacy-ban case; makes `checkModLimit` count advisory actions; makes "Send to log" clear an author's other reports from every moderator's queue). tsc 0 / jest 868 (+6) / lint clean.
 3. **Cross-relay spent-set CRDT** (deferred; one relay for now).
 4. Consider **removing/reworking the kind-9011 binding** for blind members (currently a fresh enroll still publishes npub↔credential to the relay; posts are still blind, but the binding is more exposure than the pure model wants).
+5. **Post ⋯-menu "Hide user" still keys on `event.pubkey`** (a blind post's throwaway) — MainScreen `onModeratePost(ev.id, ev.pubkey, 'hideUser')`. Pre-existing; the console path is fixed, but the post-menu ban/hide should also resolve the real author for blind posts (route through the advisory model or `resolveAuthorPubkey`).
 
 Persistent memory: `stiq-blind-posting-advisory-moderation.md` (index in `MEMORY.md`).
