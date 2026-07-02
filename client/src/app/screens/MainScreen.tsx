@@ -86,7 +86,8 @@ import type {PendingReport} from '../../moderation/queue';
 import type {BannedMember} from '../../moderation/bans';
 import type {LoggedAuthor} from '../../moderation/advisory';
 import type {PinnedCommentHistory} from '../../feed/pinned';
-import {draftLocationLabel, type DraftStoreApi, type Draft} from '../../feed/drafts';
+import {newDraftId, type DraftStoreApi, type Draft} from '../../feed/drafts';
+import {DraftsScreen} from '../../feed/components/DraftsScreen';
 import {labelMetaFor, DEFAULT_LABELS, type PostLabel, type LabelConfig} from '../../feed/labels';
 import {DEFAULT_POST_RULES, type PostRules} from '../../feed/postRules';
 
@@ -1207,39 +1208,36 @@ export function MainScreen({
         />
       )}
 
-      {/* ── Drafts list modal ── */}
-      <Modal visible={draftsOpen} animationType="slide" transparent onRequestClose={() => setDraftsOpen(false)}>
-        <Pressable style={styles.draftsOverlay} onPress={() => setDraftsOpen(false)}>
-          <Pressable style={styles.draftsSheet}>
-            <Text style={styles.draftsTitle}>Drafts</Text>
-            {draftList.length === 0 ? (
-              <Text style={styles.draftsEmpty}>No saved drafts.</Text>
-            ) : (
-              <ScrollView style={styles.draftsScroll}>
-                {draftList.map(d => (
-                  <Pressable key={d.id} style={styles.draftRow} onPress={() => resume(d)}>
-                    <Text style={styles.draftRowTitle} numberOfLines={1}>
-                      {d.title?.trim() || d.content.trim() || '(empty draft)'}
-                    </Text>
-                    <Text style={styles.draftRowMeta}>Draft · {draftLocationLabel(d.location)} · {new Date(d.savedAt).toLocaleString()}</Text>
-                    <Pressable
-                      hitSlop={8}
-                      onPress={() => {
-                        void draftStore?.delete(d.id);
-                        setDraftList(list => list.filter(x => x.id !== d.id));
-                      }}>
-                      <Text style={styles.draftDelete}>Delete</Text>
-                    </Pressable>
-                  </Pressable>
-                ))}
-              </ScrollView>
-            )}
-            <Pressable style={styles.draftsClose} onPress={() => setDraftsOpen(false)}>
-              <Text style={styles.draftsCloseText}>Close</Text>
-            </Pressable>
-          </Pressable>
-        </Pressable>
-      </Modal>
+      {/* ── Drafts screen (design_handoff_drafts) — grouped, filterable, status-checked ── */}
+      <DraftsScreen
+        visible={draftsOpen}
+        drafts={draftList}
+        onClose={() => setDraftsOpen(false)}
+        onNew={() => { setDraftsOpen(false); startNewPost(); }}
+        onResume={resume}
+        onDelete={d => {
+          void draftStore?.delete(d.id);
+          setDraftList(list => list.filter(x => x.id !== d.id));
+        }}
+        onRestore={d => {
+          void draftStore?.save(d);
+          setDraftList(list => [...list, d]);
+        }}
+        onDuplicate={d => {
+          const copy: Draft = {...d, id: newDraftId(), savedAt: Date.now()};
+          void draftStore?.save(copy);
+          setDraftList(list => [copy, ...list]);
+        }}
+        postRules={postRules}
+        labels={labels}
+        locationGradient={loc =>
+          loc.channelType === 'public'
+            ? channels.find(c => c.id === loc.channelId)?.gradient ?? null
+            : loc.channelType === 'dm'
+              ? onGetProfile?.(loc.channelId)?.gradient ?? null
+              : onGetGroupState?.(loc.channelId)?.gradient ?? null
+        }
+      />
 
       {/* Full-page composer (No.1) — a slide-up editor. Its own Modal gates mounting, so it's cheap
           to keep at the root. `key` forces a clean remount when a different draft is resumed. */}
@@ -2730,19 +2728,6 @@ const styles = StyleSheet.create({
     color: colors.textMuted,
     fontSize: typeScale.caption,
   },
-
-  // Drafts sheet
-  draftsOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'flex-end'},
-  draftsSheet: {backgroundColor: colors.surface, borderTopLeftRadius: radius.lg, borderTopRightRadius: radius.lg, padding: space.lg, maxHeight: '70%'},
-  draftsTitle: {fontSize: typeScale.subheading, fontWeight: '700', color: colors.textPrimary, marginBottom: space.md},
-  draftsEmpty: {fontSize: typeScale.body, color: colors.textMuted, paddingVertical: space.lg, textAlign: 'center', fontWeight: '400'},
-  draftsScroll: {flexGrow: 0},
-  draftRow: {paddingVertical: space.md, borderBottomWidth: 1, borderBottomColor: colors.border},
-  draftRowTitle: {fontSize: typeScale.body, color: colors.textPrimary, fontWeight: '600'},
-  draftRowMeta: {fontSize: typeScale.caption, color: colors.textMuted, marginTop: 2, fontWeight: '400'},
-  draftDelete: {fontSize: typeScale.caption, color: colors.danger, marginTop: 4, fontWeight: '400'},
-  draftsClose: {marginTop: space.md, alignItems: 'center', paddingVertical: space.sm},
-  draftsCloseText: {fontSize: typeScale.body, color: colors.accent, fontWeight: '600'},
 
   linkDialogOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'center', alignItems: 'center'},
   linkDialog: {
