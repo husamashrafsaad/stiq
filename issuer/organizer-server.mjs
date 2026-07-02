@@ -99,8 +99,23 @@ const DEFAULT_LIMITS = {
 const issuerPubKeyB64 = readFileSync(PUB_PATH, 'utf8').trim();
 // Organizer Nostr key is the moderation trust root; generated + persisted on first run.
 const organizer       = organizerIdentity();
-// Community code v2 carries the organizer npub so members learn the moderation trust root.
-const communityCode   = 'stiq:community:2;' + RELAY_ONION + ';' + issuerPubKeyB64 + ';' + organizer.npub;
+
+// Shared community key (32 bytes, base64): every member holds it to decrypt blind-post
+// attribution, while a relay/host — lacking it — stays blind to who authored what. Minted once
+// and persisted; it is the community's membership secret. There is no revoke: it is handed to
+// members in the community/join code, exactly like posting tokens are publish-only.
+const COMMUNITY_KEY_PATH = join(__dirname, 'community_key.b64');
+function loadOrMintCommunityKey() {
+  try { if (existsSync(COMMUNITY_KEY_PATH)) return readFileSync(COMMUNITY_KEY_PATH, 'utf8').trim(); } catch {}
+  const key = randomBytes(32).toString('base64');
+  try { writeFileSync(COMMUNITY_KEY_PATH, key + '\n'); } catch {}
+  return key;
+}
+const communityKeyB64 = loadOrMintCommunityKey();
+
+// Community code v3 carries the organizer npub (moderation trust root) AND the community key
+// (so members can attribute blind posts). v1/v2 clients ignore the trailing field.
+const communityCode   = 'stiq:community:3;' + RELAY_ONION + ';' + issuerPubKeyB64 + ';' + organizer.npub + ';' + communityKeyB64;
 
 const pemText = readFileSync(PEM_PATH, 'utf8')
   .replace(/-----BEGIN PRIVATE KEY-----/, '')
@@ -658,6 +673,27 @@ const server = createServer(async (req, res) => {
       const {requestCode} = JSON.parse(await readBody(req));
       const result = await blindSign(requestCode.trim());
       return json(res, result);
+    } catch (e) {
+      return json(res, {error: e.message}, 400);
+    }
+  }
+
+  // Batch token issuance for a member's epoch wallet (manual/tooling path; the client normally
+  // draws over the Tor mailbox). Blind-signs an array of blinded tokens, capped at
+  // TOKENS_PER_EPOCH. There is deliberately NO revoke endpoint — blind-signed tokens can't be
+  // linked to an npub, so no one can selectively kill a member's ability to post.
+  if (req.method === 'POST' && url.pathname === '/api/sign-tokens') {
+    try {
+      const {blinded} = JSON.parse(await readBody(req));
+      if (!Array.isArray(blinded) || blinded.length === 0 || blinded.length > TOKENS_PER_EPOCH) {
+        return json(res, {error: `draw between 1 and ${TOKENS_PER_EPOCH} tokens per request`}, 400);
+      }
+      const sigs = [];
+      for (const b of blinded) {
+        const sig = await suite.blindSign(privateKey, Buffer.from(String(b), 'base64'));
+        sigs.push(Buffer.from(sig).toString('base64'));
+      }
+      return json(res, {sigs});
     } catch (e) {
       return json(res, {error: e.message}, 400);
     }
