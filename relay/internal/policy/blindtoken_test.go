@@ -1,0 +1,111 @@
+package policy
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/base64"
+	"testing"
+
+	"github.com/nbd-wtf/go-nostr"
+
+	"github.com/stiq/relay/internal/membership"
+)
+
+func testIssuer(t *testing.T) *rsa.PrivateKey {
+	t.Helper()
+	sk, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("gen issuer key: %v", err)
+	}
+	return sk
+}
+
+// mintCred runs the real blind flow to produce a credential the relay will accept.
+func mintCred(t *testing.T, sk *rsa.PrivateKey) membership.Credential {
+	t.Helper()
+	tok := make([]byte, 32)
+	if _, err := rand.Read(tok); err != nil {
+		t.Fatalf("rand token: %v", err)
+	}
+	cred, err := membership.RequestCredential(&sk.PublicKey, tok, membership.NewIssuer(sk).BlindSign)
+	if err != nil {
+		t.Fatalf("RequestCredential: %v", err)
+	}
+	return cred
+}
+
+// blindEvent builds a content event that carries a per-post token, as a client would. The
+// throwaway signature is verified by a separate hook (RequireValidSignature), not the token gate
+// under test, so an unsigned event with a placeholder pubkey is sufficient here.
+func blindEvent(kind int, cred membership.Credential) *nostr.Event {
+	return &nostr.Event{
+		Kind:    kind,
+		PubKey:  "throwaway",
+		Content: "hi",
+		Tags: nostr.Tags{
+			{"stiq_token", base64.StdEncoding.EncodeToString(cred.Token)},
+			{"stiq_sig", base64.StdEncoding.EncodeToString(cred.Signature)},
+		},
+	}
+}
+
+func newTokenMembership(sk *rsa.PrivateKey) *Membership {
+	return NewMembership([]*rsa.PublicKey{&sk.PublicKey}, membership.NewMemStore(), []int{1, 1111}, 8, 0)
+}
+
+func TestBlindPostAdmittedOnceThenReplayRejected(t *testing.T) {
+	sk := testIssuer(t)
+	m := newTokenMembership(sk)
+	cred := mintCred(t, sk)
+
+	if reject, msg := m.RejectEvent(context.Background(), blindEvent(1, cred)); reject {
+		t.Fatalf("first blind post should be admitted: %s", msg)
+	}
+	// Re-spending the same token must be rejected (double-spend / replay).
+	if reject, _ := m.RejectEvent(context.Background(), blindEvent(1, cred)); !reject {
+		t.Fatal("replayed token should be rejected")
+	}
+}
+
+func TestBlindPostFromWrongIssuerRejected(t *testing.T) {
+	sk := testIssuer(t)
+	other := testIssuer(t)
+	m := newTokenMembership(sk)
+	// A credential signed by a different issuer must not verify.
+	if reject, _ := m.RejectEvent(context.Background(), blindEvent(1, mintCred(t, other))); !reject {
+		t.Fatal("token from the wrong issuer should be rejected")
+	}
+}
+
+func TestBlindPostDisallowedKindRejected(t *testing.T) {
+	sk := testIssuer(t)
+	m := newTokenMembership(sk) // only kinds 1 and 1111 are allow-listed
+	if reject, _ := m.RejectEvent(context.Background(), blindEvent(9999, mintCred(t, sk))); !reject {
+		t.Fatal("a blind post of a non-allowed kind should be rejected")
+	}
+}
+
+func TestNonMemberWithoutTokenRejected(t *testing.T) {
+	sk := testIssuer(t)
+	m := newTokenMembership(sk)
+	ev := &nostr.Event{Kind: 1, PubKey: "stranger", Content: "spam", Tags: nostr.Tags{}}
+	if reject, _ := m.RejectEvent(context.Background(), ev); !reject {
+		t.Fatal("a non-member note carrying no token must be rejected")
+	}
+}
+
+// A blind post never binds an npub: the store records the token spent but no membership, so the
+// relay learns nothing about the author.
+func TestBlindPostBindsNoNpub(t *testing.T) {
+	sk := testIssuer(t)
+	store := membership.NewMemStore()
+	m := NewMembership([]*rsa.PublicKey{&sk.PublicKey}, store, []int{1}, 8, 0)
+	ev := blindEvent(1, mintCred(t, sk))
+	if reject, msg := m.RejectEvent(context.Background(), ev); reject {
+		t.Fatalf("blind post should be admitted: %s", msg)
+	}
+	if store.IsBound(ev.PubKey) {
+		t.Fatal("a blind post must not bind its throwaway pubkey")
+	}
+}

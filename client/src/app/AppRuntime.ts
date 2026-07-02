@@ -20,6 +20,21 @@ import {VaultSession} from '../vault/vaultSession';
 import {setVaultServices} from '../vault/vaultService';
 import {biometricAuth} from '../vault/biometric';
 import {Identity} from '../keys/identity';
+import {EpochWallet} from '../blind/wallet';
+import {BlindSigner} from '../blind/blindSigner';
+import {
+  setCommunityKeyStorage,
+  setActiveCommunityKey,
+  loadCommunityKey as loadStoredCommunityKey,
+  storeCommunityKey,
+  decodeCommunityKey,
+} from '../blind/communityKey';
+import {clearAuthorCache} from '../blind/identity';
+import {runTokenDraw} from '../blind/drawExchange';
+import {currentEpoch} from '../blind/protocol';
+import {RealBlindRsa} from '../onboarding/blindrsaReal';
+import {ENROLL_POW_DIFFICULTY} from '../config';
+import type {RelaySocket} from '../nostr/socket';
 import {KeyStore, type SecureStorage} from '../keys/keystore';
 import {KeyRing, newSlotId, type KeySlot} from '../keys/keyRing';
 import {wipeEncryptedCache} from '../nostr/sqliteFactory';
@@ -28,7 +43,7 @@ import type {EventStore} from '../nostr/store';
 /** Narrow interface used to detect whether a store supports per-kind version counters. */
 type StoreWithVersion = {versionOf(kinds: readonly number[]): number};
 import {buildFeed, type Feed, type FeedItem} from '../feed/feed';
-import {publishPost, publishArticle} from '../feed/compose';
+import {publishPost, publishArticle, type Signer} from '../feed/compose';
 import {MediaSettingsStore} from '../media/mediaSettings';
 import {TorSettingsStore, type TorConnectionPrefs} from '../tor/torSettings';
 import type {ImageMeta} from '../nostr/imeta';
@@ -179,6 +194,7 @@ import {
   buildUnban,
   stiqActionOf,
 } from '../moderation/report';
+import {buildLogUser, buildUnlogUser, buildLogEvent, buildLogBatch} from '../moderation/advisory';
 import {bannedAuthors, bannedMembers, type BannedMember} from '../moderation/bans';
 import {pendingReports, type PendingReport} from '../moderation/queue';
 import {moderatorHides, isModeratorHidden} from '../moderation/filter';
@@ -293,6 +309,11 @@ export class AppRuntime {
   // interaction path so syncing never competes with scrolling/taps.
   private readonly listeners = new Set<(snapshot: AppSnapshot, urgent: boolean) => void>();
   private readonly outbox: Outbox;
+  /** Blind-token wallet (per-post anti-spam tokens); null on builds without secure storage. */
+  private wallet: EpochWallet | null = null;
+  /** Signs blind-eligible content (feed posts/comments/reactions/polls/voice) as relay-blind when
+   *  the community is provisioned; falls back to plain npub signing otherwise. */
+  private contentSigner: BlindSigner | null = null;
   /** Persistent post drafts (autosave / resume). */
   readonly drafts: DraftStore;
   /** Relay-blind display names (own name + learned npub→name book). */
@@ -429,11 +450,17 @@ export class AppRuntime {
     // Wire private-space E2E keys to the hardware-backed secure storage (secrets — never AsyncStorage).
     // No-op when storage is absent (builds without the native keystore): private spaces just can't decrypt.
     setSpaceKeyStorage(deps.secureStorage);
+    // Wire the shared community key (lets members decrypt blind-post attribution; a host cannot).
+    setCommunityKeyStorage(deps.secureStorage);
     this.autolock = new AutoLock(deps.autoLockMs);
     this.autolock.onChange(() => this.emit());
 
     if (deps.secureStorage) {
       this.identity = new Identity(deps.secureStorage);
+      // Blind-posting wallet + signer. contentSigner falls back to plain npub signing until a
+      // community key is loaded, so this changes nothing until a community opts into blind posting.
+      this.wallet = new EpochWallet(deps.secureStorage);
+      this.contentSigner = new BlindSigner(this.identity, this.wallet);
       this.pins = new PinVault(deps.secureStorage, deps.hash);
       this.communities = new CommunityStore(deps.secureStorage);
       this.keyRing = new KeyRing(deps.secureStorage);
@@ -501,6 +528,7 @@ export class AppRuntime {
     this.pinEnabled = await loadPinEnabled();
     await this.loadPubkey();
     await this.loadActiveCommunityPolicy();
+    await this.loadCommunityKey();
     await this.outbox.load();
     await this.displayNames.load();
     await this.gradients.load();
@@ -557,6 +585,67 @@ export class AppRuntime {
     } catch {
       // ignore corrupt cache
     }
+  }
+
+  /** Load the shared community key into memory so the feed/moderation layers can synchronously
+   *  resolve blind-post authors. Absent key ⇒ blind posts read as anonymous (host's view). */
+  private async loadCommunityKey(): Promise<void> {
+    const key = await loadStoredCommunityKey();
+    setActiveCommunityKey(key);
+    clearAuthorCache();
+  }
+
+  /** The signer for blind-eligible content (feed posts, comments, reactions, polls, voice). It
+   *  posts relay-blind once a community key is loaded, else signs normally. Callers guard on
+   *  this.identity first, so the blind signer is always constructed here. */
+  private get feedSigner(): Signer {
+    return (this.contentSigner ?? this.identity)!;
+  }
+
+  /** How many blind posting tokens to draw per top-up. */
+  private static readonly DRAW_BATCH = 20;
+
+  /**
+   * Fill the blind-posting wallet for the current epoch by drawing tokens from the organizer over
+   * the given (Tor-routed) relay socket. Presents the member's anonymous credential as proof; the
+   * organizer never learns the npub. Safe to call opportunistically (post-enrollment, on a low
+   * wallet, or at epoch rollover); the caller supplies the dedicated socket, exactly like the
+   * enrollment exchange.
+   */
+  async drawTokens(socket: RelaySocket, count = AppRuntime.DRAW_BATCH): Promise<{ok: boolean; drawn: number; error?: string}> {
+    if (!this.identity || !this.wallet || !this.communities) {
+      return {ok: false, drawn: 0, error: 'not enrolled'};
+    }
+    const active = await this.communities.active();
+    if (!active?.organizerPubkey) {
+      return {ok: false, drawn: 0, error: 'this community has no organizer mailbox'};
+    }
+    const credential = await this.identity.credential();
+    if (!credential) {
+      return {ok: false, drawn: 0, error: 'no membership credential'};
+    }
+    const epoch = currentEpoch();
+    const res = await runTokenDraw({
+      socket,
+      community: {
+        relayUrl: active.relayUrl,
+        issuerPublicKey: active.issuerPublicKey,
+        organizerPubkey: active.organizerPubkey,
+      },
+      blindRsa: new RealBlindRsa(),
+      credential,
+      epoch,
+      count,
+      powDifficulty: ENROLL_POW_DIFFICULTY,
+    });
+    if (!res.ok) return {ok: false, drawn: 0, error: res.error};
+    await this.wallet.add(epoch, res.tokens);
+    return {ok: true, drawn: res.tokens.length};
+  }
+
+  /** How many unspent posting tokens the wallet holds (0 when not blind / not enrolled). */
+  async walletBalance(): Promise<number> {
+    return this.wallet ? this.wallet.count() : 0;
   }
 
   /** Cache the user's hex pubkey when enrolled; clear it otherwise. */
@@ -1026,6 +1115,35 @@ export class AppRuntime {
     if (!this.identity) return;
     const event = await this.identity.sign(buildUnban(pubkey));
     await this.publishOptimistic(event);
+  }
+
+  // ── Advisory-only moderation (blind posts): mods remove NOTHING; they broadcast signed
+  // directives that tell clients to RENDER an author's/event's posts in the mod log instead of the
+  // feed. Signed by the moderator's npub so the roster verifies them; content stays on the relay.
+
+  /** Moderator: standing rule — render every post from this npub in the mod log (reversible). */
+  async moderatorLogUser(pubkey: string): Promise<void> {
+    if (!this.identity) return;
+    await this.publishOptimistic(await this.identity.sign(buildLogUser(pubkey)));
+  }
+
+  /** Moderator: cancel a standing rule — the author's posts return to the feed. */
+  async moderatorUnlogUser(pubkey: string): Promise<void> {
+    if (!this.identity) return;
+    await this.publishOptimistic(await this.identity.sign(buildUnlogUser(pubkey)));
+  }
+
+  /** Moderator: render one event in the mod log (reverse with moderatorRestore). */
+  async moderatorLogEvent(eventId: string, authorPubkey?: string): Promise<void> {
+    if (!this.identity) return;
+    await this.publishOptimistic(await this.identity.sign(buildLogEvent(eventId, authorPubkey)));
+  }
+
+  /** Moderator: render a batch of an author's PAST events in the mod log (the "+ past posts"
+   *  option when banning an npub). */
+  async moderatorLogBatch(eventIds: string[], authorPubkey: string): Promise<void> {
+    if (!this.identity || eventIds.length === 0) return;
+    await this.publishOptimistic(await this.identity.sign(buildLogBatch(eventIds, authorPubkey)));
   }
 
   /** Moderator: hide a user globally (add them to the moderator's kind-10000 mute list). */
@@ -2350,6 +2468,16 @@ export class AppRuntime {
     // Record the community (relay + organizer identity) and make it active, so the app talks
     // to this community's relay rather than the build-time default.
     await this.communities?.upsert(toEnrolledCommunity(session.community));
+    // Adopt the shared community key (community-code v3) so this member can attribute blind posts
+    // while the relay stays blind. Absent for v1/v2 communities (which don't use blind posts).
+    if (session.community.communityKey) {
+      const key = decodeCommunityKey(session.community.communityKey);
+      if (key) {
+        await storeCommunityKey(key);
+        setActiveCommunityKey(key);
+        clearAuthorCache();
+      }
+    }
     // Adopt this community's organizer as the moderation/config trust root immediately (no restart):
     // sets activeOrganizerPubkey so the relay subscription plan asks for THIS organizer's config and
     // every organizer-config read resolves to it.
@@ -2696,8 +2824,8 @@ export class AppRuntime {
     // A title makes it a NIP-23 long-form article (kind 30023); otherwise a plain kind-1 note.
     const body = this.withMyName(content);
     const event = title
-      ? await publishArticle(this.identity, title, body, tags, undefined, label)
-      : await publishPost(this.identity, body, tags, this.mediaForContent(content), contentWarning, label);
+      ? await publishArticle(this.feedSigner, title, body, tags, undefined, label)
+      : await publishPost(this.feedSigner, body, tags, this.mediaForContent(content), contentWarning, label);
     await this.publishOptimistic(event);
   }
 
@@ -2719,8 +2847,8 @@ export class AppRuntime {
     const body = this.withMyName(content);
     // 1) Publish the canonical feed thread (article if titled, else a plain note).
     const feedEvent = title
-      ? await publishArticle(this.identity, title, body, tags, undefined, label)
-      : await publishPost(this.identity, body, tags, this.mediaForContent(content), contentWarning);
+      ? await publishArticle(this.feedSigner, title, body, tags, undefined, label)
+      : await publishPost(this.feedSigner, body, tags, this.mediaForContent(content), contentWarning);
     await this.publishOptimistic(feedEvent);
     // 2) Edit the source channel/group message in place: final text + the promoted marker.
     let editTemplate: ReturnType<typeof buildChannelMessageEdit> | null = null;
@@ -2744,7 +2872,7 @@ export class AppRuntime {
   async postVoice(voice: VoiceMessage, root?: VoiceRoot): Promise<void> {
     if (!this.identity) return;
     const unsigned = buildVoiceMessage(voice, Math.floor(Date.now() / 1000), root);
-    const event = await this.identity.sign(unsigned);
+    const event = await this.feedSigner.sign(unsigned);
     await this.publishOptimistic(event);
   }
 
@@ -2772,8 +2900,8 @@ export class AppRuntime {
         ? buildRetraction(postId, authorPubkey)
         : undefined;
     const event = unsigned
-      ? await this.identity.sign(unsigned)
-      : await castVote(this.identity, postId, authorPubkey, direction);
+      ? await this.feedSigner.sign(unsigned)
+      : await castVote(this.feedSigner, postId, authorPubkey, direction);
     await this.publishOptimistic(event);
   }
 
@@ -2782,7 +2910,7 @@ export class AppRuntime {
     if (!this.identity) return;
     const postRef: EventRef = {id: postId, pubkey: postAuthorPubkey, kind: postKind};
     const unsigned = buildPinnedComment(content, postRef);
-    const event = await this.identity.sign(unsigned);
+    const event = await this.feedSigner.sign(unsigned);
     await this.publishOptimistic(event);
   }
 
@@ -2796,7 +2924,7 @@ export class AppRuntime {
     if (!this.identity) {
       return;
     }
-    const event = await this.identity.sign(buildPostComment(this.withMyName(content), root, parent));
+    const event = await this.feedSigner.sign(buildPostComment(this.withMyName(content), root, parent));
     await this.publishOptimistic(event);
   }
 

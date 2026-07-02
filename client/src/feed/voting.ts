@@ -9,6 +9,7 @@ import {Kind} from '../nostr/events';
 import type {EventStore} from '../nostr/store';
 import type {UnsignedEvent} from '../keys/keystore';
 import type {Signer} from './compose';
+import {resolveAuthorPubkey} from '../blind/identity';
 
 export type VoteDirection = 'up' | 'down';
 
@@ -117,16 +118,20 @@ export function reactionTarget(event: Event): string | null {
   return null;
 }
 
-/** Aggregate a score, counting one (latest) vote per pubkey. */
+/** Aggregate a score, counting one (latest) vote per REAL voter. For blind reactions the signer
+ * is a throwaway key, so we dedup on the author resolved from the encrypted attribution — this
+ * keeps "one vote per person" even though each blind vote uses a fresh key. Non-blind reactions
+ * resolve to their own pubkey, so behaviour is unchanged. */
 export function scoreReactions(reactions: Event[]): Score {
   const latest = new Map<string, Event>();
   for (const reaction of reactions) {
     if (reaction.kind !== Kind.Reaction) {
       continue;
     }
-    const existing = latest.get(reaction.pubkey);
+    const voter = resolveAuthorPubkey(reaction);
+    const existing = latest.get(voter);
     if (!existing || reaction.created_at > existing.created_at) {
-      latest.set(reaction.pubkey, reaction);
+      latest.set(voter, reaction);
     }
   }
   let up = 0;
@@ -149,7 +154,9 @@ export function scoreReactions(reactions: Event[]): Score {
 export function myVote(reactions: Event[], viewerPubkey: string): VoteDirection | null {
   let latest: Event | undefined;
   for (const reaction of reactions) {
-    if (reaction.kind === Kind.Reaction && reaction.pubkey === viewerPubkey) {
+    // Match on the resolved real voter so a blind vote (throwaway-signed) is still recognized as
+    // the viewer's own.
+    if (reaction.kind === Kind.Reaction && resolveAuthorPubkey(reaction) === viewerPubkey) {
       if (!latest || reaction.created_at > latest.created_at) {
         latest = reaction;
       }

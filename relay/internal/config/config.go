@@ -25,6 +25,15 @@ import (
 //   (the guard rejects member-submitted state), so allow-listing them here is safe.
 // kind 1059 (DM gift wrap) goes through the PoW path, not this list. The membership-binding
 // kind is handled separately.
+// DefaultMaxEventBytes and DefaultMaxTagsPerEvent are the content-neutral weight caps applied
+// when the config leaves them unset (0). 64 KiB matches the gorilla/websocket read-frame limit,
+// so an oversized event is bounded before it can strain the parser; 1000 tags is far above any
+// legitimate post while still blocking a tag-flood.
+const (
+	DefaultMaxEventBytes   = 64 * 1024
+	DefaultMaxTagsPerEvent = 1000
+)
+
 var DefaultAllowedKinds = []int{
 	0, 1, 7, 40, 41, 42, 1018, 1068, 1111, 1222, 1244, 1311, 1984, 10000, 10003, 10009, 30023, 30078, 30311,
 	9, 11, 12,
@@ -63,6 +72,14 @@ type Config struct {
 	// DefaultLimit is applied to REQ filters that carry no limit at all. Prevents a single
 	// subscription from replaying unbounded history. 0 = let the storage backend decide.
 	DefaultLimit int `json:"default_limit"`
+	// MaxEventBytes caps the approximate serialized size (content + tags) of any stored event —
+	// the content-neutral "weight" half of the blind door (PLAN.md §3.4). It needs no identity,
+	// so it applies to blind posts and bound-member events alike. 0 in the file defaults to
+	// DefaultMaxEventBytes; set explicitly to tune. Advertised via NIP-11 max_content_length.
+	MaxEventBytes int `json:"max_event_bytes"`
+	// MaxTagsPerEvent caps the number of tags on any stored event (blocks tag-flood DoS). 0 in
+	// the file defaults to DefaultMaxTagsPerEvent. Advertised via NIP-11 max_event_tags.
+	MaxTagsPerEvent int `json:"max_tags_per_event"`
 	// SafeBrowsingAPIKey enables the relay-proxied Google Safe Browsing reputation endpoint
 	// (POST /safebrowsing). Empty disables it. Clients send only 4-byte URL-hash prefixes; the
 	// relay forwards them to Google over Tor's SOCKS port (STIQ_TOR_SOCKS, default
@@ -85,6 +102,12 @@ func Load(path string) (Config, error) {
 	}
 	if len(c.AllowedKinds) == 0 {
 		c.AllowedKinds = DefaultAllowedKinds
+	}
+	if c.MaxEventBytes == 0 {
+		c.MaxEventBytes = DefaultMaxEventBytes
+	}
+	if c.MaxTagsPerEvent == 0 {
+		c.MaxTagsPerEvent = DefaultMaxTagsPerEvent
 	}
 	return c, nil
 }

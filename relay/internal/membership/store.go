@@ -14,6 +14,10 @@ type Store interface {
 	IsSpent(tokenID string) bool
 	// Bind marks the token spent and the pubkey bound, atomically.
 	Bind(tokenID, pubkey string) error
+	// Spend marks a token spent WITHOUT binding an npub. Used by per-post blind tokens
+	// (PLAN.md §3.6 generalized), where each post spends one token signed by a throwaway key
+	// and there is no stable pubkey to bind. Callers check IsSpent first; Spend is idempotent.
+	Spend(tokenID string) error
 	// BoundAt returns the unix-second timestamp at which pubkey was bound, and whether a
 	// timestamp is known. A bound member missing a timestamp (e.g. a record persisted before
 	// timestamps were tracked) returns (0, false) — callers must treat that as "old enough" so
@@ -104,6 +108,17 @@ func (s *MemStore) Bind(tokenID, pubkey string) error {
 	s.spent[tokenID] = true
 	s.bound[pubkey] = true
 	s.boundAt[pubkey] = s.now().Unix()
+	return s.save()
+}
+
+// Spend marks a per-post blind token spent without binding any npub. See the Store interface.
+func (s *MemStore) Spend(tokenID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.spent[tokenID] {
+		return nil // already spent; caller's IsSpent check normally prevents reaching here
+	}
+	s.spent[tokenID] = true
 	return s.save()
 }
 

@@ -15,7 +15,7 @@ import {createServer} from 'http';
 import {readFileSync, writeFileSync, existsSync, chmodSync, accessSync, constants as FS} from 'fs';
 import {fileURLToPath, pathToFileURL} from 'url';
 import {dirname, join} from 'path';
-import {timingSafeEqual, randomBytes} from 'crypto';
+import {timingSafeEqual, randomBytes, createHash} from 'crypto';
 import QRCode from 'qrcode';
 import {startMailbox} from './mailbox.mjs';
 import {organizerIdentity, signConfig, signRoster, signLimits, signGuide, signPermissions, publish} from './organizer-nostr.mjs';
@@ -142,6 +142,7 @@ function buildJoinCode(inviteCode) {
     ik: issuerPubKeyB64,
     op: organizerPub,
     i: inviteCode,
+    ck: communityKeyB64, // shared community key — lets the member attribute blind posts
   };
   // Embed tag policy (compact keys) so new members get it from day one, before any relay sync.
   if (policy.communityTags.length > 0 || !policy.pinCommunityTags || !policy.allowMemberTags) {
@@ -424,6 +425,68 @@ async function blindSign(requestCode) {
   const responseCode = 'stiq:cred-resp:1;' + sigB64;
   const responseUrl  = 'stiq://cred-resp?data=' + encodeURIComponent(sigB64);
   return {responseCode, responseUrl};
+}
+
+// ── Epoch token draw (blind posting, PLAN.md §3.6) ──────────────────────────────
+// A member fills their posting-token wallet each epoch by presenting their (anonymous,
+// blind-signed) enrollment credential + a batch of blinded tokens. We verify the credential,
+// enforce a per-credential/per-epoch cap, and blind-sign the batch — never learning which member
+// drew, and (because posting tokens are blind too) never able to link a spent token to this draw.
+// Persisted so the cap survives restarts. There is NO revoke: this only PUBLISHES tokens.
+
+const DRAWS_PATH = join(__dirname, 'draws.json');
+function loadDraws() {
+  try { return existsSync(DRAWS_PATH) ? JSON.parse(readFileSync(DRAWS_PATH, 'utf8')) : {}; }
+  catch { return {}; }
+}
+function saveDraws(d) { try { writeFileSync(DRAWS_PATH, JSON.stringify(d, null, 2) + '\n'); } catch {} }
+
+// The issuer PUBLIC key, imported once to verify membership credentials (RFC 9474 RSA-PSS).
+const issuerVerifyKey = await crypto.subtle.importKey(
+  'spki', Buffer.from(issuerPubKeyB64, 'base64'),
+  {name: 'RSA-PSS', hash: 'SHA-384'}, false, ['verify'],
+);
+async function verifyCredential(tokenBuf, sigBuf) {
+  // RFC 9474 fixes the PSS salt length at the hash length (48); accept 0 too for robustness.
+  for (const saltLength of [48, 0]) {
+    try {
+      if (await crypto.subtle.verify({name: 'RSA-PSS', saltLength}, issuerVerifyKey, sigBuf, tokenBuf)) return true;
+    } catch { /* try the next salt length */ }
+  }
+  return false;
+}
+
+async function drawTokensForMember(payload) {
+  const {credToken, credSig, epoch, blinded} = payload || {};
+  if (!credToken || !credSig || !Array.isArray(blinded) || blinded.length === 0) {
+    return {error: 'malformed draw request'};
+  }
+  if (blinded.length > TOKENS_PER_EPOCH) {
+    return {error: `draw at most ${TOKENS_PER_EPOCH} tokens per request`};
+  }
+  const tokenBuf = Buffer.from(credToken, 'base64');
+  if (!(await verifyCredential(tokenBuf, Buffer.from(credSig, 'base64')))) {
+    return {error: 'invalid membership credential'};
+  }
+  // Per-credential, per-epoch cap. The credential is stable per member, so this caps how many
+  // tokens each member may draw each epoch (the anti-spam knob) without revealing who they are.
+  const credId = createHash('sha256').update(tokenBuf).digest('hex');
+  const ep = String(epoch);
+  const draws = loadDraws();
+  const perCred = draws[credId] || {};
+  const used = perCred[ep] || 0;
+  if (used + blinded.length > TOKENS_PER_EPOCH) {
+    return {error: `epoch token limit reached (${TOKENS_PER_EPOCH}/epoch)`};
+  }
+  const sigs = [];
+  for (const b of blinded) {
+    const sig = await suite.blindSign(privateKey, Buffer.from(String(b), 'base64'));
+    sigs.push(Buffer.from(sig).toString('base64'));
+  }
+  perCred[ep] = used + blinded.length;
+  draws[credId] = perCred;
+  saveDraws(draws);
+  return {sigs};
 }
 
 // ── HTTP helpers ──────────────────────────────────────────────────────────────
@@ -886,5 +949,6 @@ startMailbox({
   organizerSk,
   organizerPub,
   signToken,
+  drawTokens: drawTokensForMember,
   enrollPoW: ENROLL_POW,
 }).catch(e => console.error('[mailbox] failed to start:', e?.message || e));

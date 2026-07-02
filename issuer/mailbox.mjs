@@ -19,6 +19,8 @@ import {join} from 'path';
 
 const KIND_ENROLL_REQUEST = 9020;
 const KIND_ENROLL_RESPONSE = 9023;
+const KIND_DRAW_REQUEST = 9024;
+const KIND_DRAW_RESPONSE = 9025;
 const MAILBOX_TTL_SECONDS = 48 * 3600;
 
 /** Count leading zero bits of a hex event id (NIP-13 difficulty). */
@@ -98,12 +100,30 @@ export async function startMailbox(o) {
     }
   }
 
-  function sendResponse(ws, replyPubkey, body) {
+  // Handle an epoch-token DRAW request: the member proves membership with their (anonymous) blind
+  // credential + a batch of blinded tokens; o.drawTokens verifies the credential, enforces the
+  // per-credential/per-epoch quota, and blind-signs the batch — all without learning the npub.
+  async function handleDraw(ws, ev) {
+    let replyPubkey;
+    try {
+      const convKey = ntNip44.utils.getConversationKey(o.organizerSk, ev.pubkey);
+      const payload = JSON.parse(ntNip44.decrypt(ev.content, convKey));
+      replyPubkey = payload.replyPubkey;
+      const result = await o.drawTokens(payload); // {sigs?} | {error?}
+      sendResponse(ws, replyPubkey, result, KIND_DRAW_RESPONSE);
+      if (result.sigs) log('drew ' + result.sigs.length + ' tokens for epoch ' + payload.epoch);
+    } catch (e) {
+      if (replyPubkey) sendResponse(ws, replyPubkey, {error: e?.message || 'draw failed'}, KIND_DRAW_RESPONSE);
+      log('draw error: ' + (e?.message || e));
+    }
+  }
+
+  function sendResponse(ws, replyPubkey, body, kind = KIND_ENROLL_RESPONSE) {
     const now = Math.floor(Date.now() / 1000);
     const convKey = ntNip44.utils.getConversationKey(o.organizerSk, replyPubkey);
     const unsigned = {
       pubkey: o.organizerPub,
-      kind: KIND_ENROLL_RESPONSE,
+      kind,
       created_at: now,
       tags: [['p', replyPubkey], ['expiration', String(now + MAILBOX_TTL_SECONDS)]],
       content: ntNip44.encrypt(JSON.stringify(body), convKey),
@@ -126,16 +146,18 @@ export async function startMailbox(o) {
     ws = new WebSocket(o.relayUrl, wsOpts);
     const subId = 'org-mailbox';
 
+    // Subscribe to enrollment requests and — when a draw handler is wired — token-draw requests.
+    const kinds = o.drawTokens ? [KIND_ENROLL_REQUEST, KIND_DRAW_REQUEST] : [KIND_ENROLL_REQUEST];
     ws.on('open', () => {
-      log('connected to relay (' + (isOnion ? 'Tor' : 'direct') + '); listening for enrollment requests.');
-      ws.send(JSON.stringify(['REQ', subId, {kinds: [KIND_ENROLL_REQUEST], '#p': [o.organizerPub]}]));
+      log('connected to relay (' + (isOnion ? 'Tor' : 'direct') + '); listening for requests.');
+      ws.send(JSON.stringify(['REQ', subId, {kinds, '#p': [o.organizerPub]}]));
     });
     ws.on('message', data => {
       let msg;
       try { msg = JSON.parse(data.toString()); } catch { return; }
-      if (msg[0] === 'EVENT' && msg[1] === subId && msg[2]?.kind === KIND_ENROLL_REQUEST) {
-        void handleRequest(ws, msg[2]);
-      }
+      if (msg[0] !== 'EVENT' || msg[1] !== subId) return;
+      if (msg[2]?.kind === KIND_ENROLL_REQUEST) void handleRequest(ws, msg[2]);
+      else if (msg[2]?.kind === KIND_DRAW_REQUEST && o.drawTokens) void handleDraw(ws, msg[2]);
     });
     ws.on('close', () => { if (!stopped) scheduleReconnect(); });
     ws.on('error', err => { log('socket error: ' + (err?.message || err)); try { ws.close(); } catch {} });

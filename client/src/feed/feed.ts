@@ -21,6 +21,7 @@ import {decodeGradientHeader, decodeNameHeader, type DisplayNameStore} from '../
 import type {GradientStore} from '../profile/gradientIdentity';
 import type {GradientSpec} from '../media/gradient';
 import {parseVoiceMessage, type VoiceMessage} from './voice';
+import {resolveAuthor, resolveAuthorPubkey} from '../blind/identity';
 
 export interface FeedItem {
   id: string;
@@ -133,10 +134,14 @@ export function toFeedItem(
   authorName?: string,
   authorGradient?: GradientSpec,
 ): FeedItem {
+  // For a blind post the real author lives in the encrypted attribution, not event.pubkey (the
+  // throwaway signer). resolveAuthorPubkey returns the real npub for a decrypted blind post and
+  // event.pubkey for everything else, so non-blind posts are unaffected.
+  const authorPubkey = resolveAuthorPubkey(event);
   return {
     id: event.id,
-    authorPubkey: event.pubkey,
-    author: npubOf(event.pubkey),
+    authorPubkey,
+    author: npubOf(authorPubkey),
     authorName,
     authorGradient,
     kind: event.kind,
@@ -179,13 +184,16 @@ export function buildFeed(
   // ownership is correct regardless of feed order.
   if (names || grads) {
     for (const post of visible) {
+      // Blind posts carry name/gradient inside the encrypted attestation (keyed on the real
+      // author); non-blind posts carry them in the plaintext SOH header (keyed on event.pubkey).
+      const author = resolveAuthor(post);
       if (names) {
-        const {name} = decodeNameHeader(post.content);
-        if (name) void names.learn(post.pubkey, name, post.created_at);
+        const name = author.blind ? author.name : decodeNameHeader(post.content).name;
+        if (name) void names.learn(author.pubkey, name, post.created_at);
       }
       if (grads) {
-        const wire = decodeGradientHeader(post.content);
-        if (wire) void grads.learn(post.pubkey, wire, post.created_at);
+        const wire = author.blind ? author.gradient : decodeGradientHeader(post.content);
+        if (wire) void grads.learn(author.pubkey, wire, post.created_at);
       }
     }
   }
@@ -236,8 +244,9 @@ export function buildFeed(
       const scored = scoreReactions(reactions);
       const commentCount = countMap.get(post.id);
       const myVote = viewerPubkey ? myVoteFor(reactions, viewerPubkey) : undefined;
-      const name = resolveName(post.pubkey);
-      const gradient = resolveGradient(post.pubkey);
+      const authorPk = resolveAuthorPubkey(post);
+      const name = resolveName(authorPk);
+      const gradient = resolveGradient(authorPk);
 
       // Identity key: everything that affects how this (immutable) post renders. On a match we
       // return the cached object so its reference is stable and React.memo skips the PostCard.
@@ -276,8 +285,8 @@ export function buildFeed(
         undefined,
         undefined,
         undefined,
-        resolveName(entry.post.pubkey),
-        resolveGradient(entry.post.pubkey),
+        resolveName(resolveAuthorPubkey(entry.post)),
+        resolveGradient(resolveAuthorPubkey(entry.post)),
       ),
       moderatorNpub: entry.moderatorNpub,
     })),

@@ -64,6 +64,12 @@ func New(src Source) *Limiter {
 // RejectEvent admits an event only if it stays within the configured caps. It is the last
 // admission hook, so a non-reject here means the event is stored — we count it on admit.
 func (l *Limiter) RejectEvent(_ context.Context, event *nostr.Event) (reject bool, msg string) {
+	// Blind posts carry a per-post token and are signed by a throwaway key: the token gate
+	// already bounded them, and per-pubkey counting here would be useless (a fresh key per post
+	// never repeats) and a slow memory leak (one map entry per throwaway key). Skip them.
+	if isBlindPost(event) {
+		return false, ""
+	}
 	cat := categorize(event)
 	if cat == catNone {
 		return false, ""
@@ -215,6 +221,17 @@ func categorize(event *nostr.Event) category {
 	default:
 		return catNone
 	}
+}
+
+// isBlindPost reports whether the event carries a per-post anti-spam token (the stiq_token tag),
+// i.e. it was admitted by the membership token gate rather than as a bound-npub post.
+func isBlindPost(event *nostr.Event) bool {
+	for _, tag := range event.Tags {
+		if len(tag) >= 2 && tag[0] == "stiq_token" {
+			return true
+		}
+	}
+	return false
 }
 
 func hasTag(event *nostr.Event, name, value string) bool {

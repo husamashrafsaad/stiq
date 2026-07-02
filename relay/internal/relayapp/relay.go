@@ -68,15 +68,25 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	// field on incoming REQ filters so one subscription can't replay unbounded history.
 	// DefaultLimit applies when the client sends no limit at all. Both are silently clamped
 	// (OverwriteFilter), not rejected, so well-behaved clients aren't broken.
+	// Advertise the content-neutral weight caps (NIP-11) so clients know the size/tag limits
+	// before posting. These are always set (config defaults them), independent of the query
+	// limits below.
+	lim := &nip11.RelayLimitationDocument{}
+	if cfg.MaxEventBytes > 0 {
+		lim.MaxContentLength = cfg.MaxEventBytes
+	}
+	if cfg.MaxTagsPerEvent > 0 {
+		lim.MaxEventTags = cfg.MaxTagsPerEvent
+	}
+	relay.Info.Limitation = lim
+
 	if cfg.MaxLimit > 0 || cfg.DefaultLimit > 0 {
-		lim := &nip11.RelayLimitationDocument{}
 		if cfg.MaxLimit > 0 {
 			lim.MaxLimit = cfg.MaxLimit
 		}
 		if cfg.DefaultLimit > 0 {
 			lim.DefaultLimit = cfg.DefaultLimit
 		}
-		relay.Info.Limitation = lim
 
 		maxLimit := cfg.MaxLimit
 		defaultLimit := cfg.DefaultLimit
@@ -194,11 +204,18 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 		_ = saveEvent(context.Background(), e)
 	})
 
+	// The content-neutral weight gate: max event size + tag count. It consults no identity, so
+	// it is the only body-dependent admission check and runs early (right after the signature)
+	// to shed oversized events before the costlier RSA token verification.
+	weight := policy.NewWeightGate(cfg.MaxEventBytes, cfg.MaxTagsPerEvent)
+
 	// Order matters: verify the signature first (so a binding event's npub is authentic), then
-	// enforce membership (bound + kind allow-listed), then the organizer-config gate, then
-	// NIP-29 group role/membership rules, then per-user rate limits (counts on admit, so last).
+	// the weight gate (cheap, body-only), then enforce membership (bound npub OR a valid per-post
+	// blind token + kind allow-list), then the organizer-config gate, then NIP-29 group
+	// role/membership rules, then per-user rate limits (counts on admit, so last).
 	relay.RejectEvent = append(relay.RejectEvent,
 		policy.RequireValidSignature,
+		weight.RejectEvent,
 		m.RejectEvent,
 		holder.RejectEvent,
 		groupGuard.RejectEvent,

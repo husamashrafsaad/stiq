@@ -19,6 +19,8 @@ import {reportedPostId, reportAction, stiqActionOf} from './report';
 import {isStiqComment} from '../feed/comments';
 import {KIND_VOICE_MESSAGE} from '../feed/voice';
 import {autoHiddenPosts, type AutoModConfig} from './autoModeration';
+import {advisoryOverlay, type AdvisoryOverlay} from './advisory';
+import {resolveAuthorPubkey} from '../blind/identity';
 
 export interface ModerationEntry {
   /** The hidden post. */
@@ -128,9 +130,11 @@ export function moderatorHides(store: EventStore, npubs?: readonly string[]): Mo
   };
 }
 
-/** Whether a comment/post is hidden by a current moderator (reported, or author muted). */
+/** Whether a comment/post is hidden by a current moderator (reported, or author muted). Uses the
+ * REAL author (resolved from a blind post's attribution) for the mute check, so a ban follows an
+ * author across the throwaway keys their blind posts are signed with. */
 export function isModeratorHidden(event: Event, hides: ModeratorHides): boolean {
-  return hides.reports.has(event.id) || hides.mutedAuthors.has(event.pubkey);
+  return hides.reports.has(event.id) || hides.mutedAuthors.has(resolveAuthorPubkey(event));
 }
 
 function entryFor(post: Event, report: Event): ModerationEntry {
@@ -148,20 +152,36 @@ export function filterFeed(
   reports: Event[],
   npubs?: readonly string[],
   mutedAuthors?: Map<string, Event>,
+  advisory?: AdvisoryOverlay,
 ): ModeratedFeed {
   const reportsByPost = moderatorReportsByPost(reports, npubs);
   const visible: Event[] = [];
   const moderationLog: ModerationEntry[] = [];
 
   for (const post of posts) {
+    // Plain hide (kind-1984 with no stiq-action) targeting this event id.
     const report = reportsByPost.get(post.id);
     if (report) {
       moderationLog.push(entryFor(post, report));
       continue;
     }
-    const mute = mutedAuthors?.get(post.pubkey);
+    // Advisory "render this event in the log" (single directive or a past-batch member).
+    const evAdvisory = advisory?.eventReports.get(post.id);
+    if (evAdvisory) {
+      moderationLog.push(entryFor(post, evAdvisory));
+      continue;
+    }
+    // Ban / standing "render this author in the log" — matched on the REAL author, so it follows
+    // a blind author across the throwaway key each post is signed with.
+    const author = resolveAuthorPubkey(post);
+    const mute = mutedAuthors?.get(author);
     if (mute) {
       moderationLog.push(entryFor(post, mute));
+      continue;
+    }
+    const authorAdvisory = advisory?.authorReports.get(author);
+    if (authorAdvisory) {
+      moderationLog.push(entryFor(post, authorAdvisory));
       continue;
     }
     visible.push(post);
@@ -200,12 +220,15 @@ export function buildModeratedFeed(
   }
   posts.push(...latestArticle.values());
   const reports = store.query({kinds: [Kind.Report]});
-  const feed = filterFeed(posts, reports, npubs, moderatorMutedAuthors(store, npubs));
+  const advisory = advisoryOverlay(reports, pk => isModerator(pk, npubs));
+  const feed = filterFeed(posts, reports, npubs, moderatorMutedAuthors(store, npubs), advisory);
   if (autoCfg) {
     const auto = autoHiddenPosts(store, autoCfg, npubs);
     const banned = autoCfg.bannedAuthors;
     if (auto.size > 0 || (banned && banned.size > 0)) {
-      feed.visible = feed.visible.filter(p => !auto.has(p.id) && !banned?.has(p.pubkey));
+      feed.visible = feed.visible.filter(
+        p => !auto.has(p.id) && !banned?.has(resolveAuthorPubkey(p)),
+      );
     }
   }
   return feed;

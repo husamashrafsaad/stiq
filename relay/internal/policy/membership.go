@@ -43,6 +43,17 @@ const (
 	KindEnrollResponse = 9023
 )
 
+// KindDrawRequest / KindDrawResponse are the epoch-token-draw mailbox events (PLAN.md §3.6). A
+// member drops a draw request carrying their (blind, unlinkable) membership credential plus a
+// batch of blinded tokens, addressed to the organizer; the organizer drops the blind signatures
+// addressed to the member's ephemeral reply key. Both are ephemeral-signed and store-and-forward,
+// so — exactly like the enrollment mailbox — membership can't gate them and NIP-13 proof-of-work
+// does instead. The credential itself (not the relay) authenticates the draw at the organizer.
+const (
+	KindDrawRequest  = 9024
+	KindDrawResponse = 9025
+)
+
 const (
 	tagToken = "stiq_token"
 	tagSig   = "stiq_sig"
@@ -119,6 +130,18 @@ func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (rejec
 	if event.Kind == KindEnrollRequest || event.Kind == KindEnrollResponse {
 		return m.handlePoW(event, m.enrollDifficulty())
 	}
+	// Epoch-token-draw mailbox: same PoW-gated store-and-forward as enrollment.
+	if event.Kind == KindDrawRequest || event.Kind == KindDrawResponse {
+		return m.handlePoW(event, m.enrollDifficulty())
+	}
+	// Blind post (PLAN.md §3.6 generalized to all content): an allow-listed content kind signed
+	// by a throwaway key and carrying a per-post anti-spam token. Admit iff the token verifies
+	// and is unspent, then spend it. The relay never learns the author (that rides encrypted in
+	// the stiq_attr tag, which the relay ignores). This is the primary posting path; the
+	// organizer + bound-npub paths below remain for organizer config and migration.
+	if hasToken(event) {
+		return m.handleBlindPost(event)
+	}
 	// Organizer keys are privileged: admitted without a bound credential so the organizer can
 	// publish moderation config (roster, limits, tag policy). Still subject to the kind
 	// allow-list. The ConfigHolder gate (next in the reject chain) further restricts which
@@ -171,6 +194,39 @@ func committedDifficulty(event *nostr.Event) int {
 		}
 	}
 	return 0
+}
+
+// handleBlindPost admits a per-post blind token: verify the issuer signature, ensure the token
+// is unspent, then spend it. Unlike handleBinding it binds no npub — each post spends its own
+// token and is signed by a throwaway key, so posting cannot be rate-limited per-identity (the
+// token count is the limit) and the relay stays blind to the author.
+func (m *Membership) handleBlindPost(event *nostr.Event) (reject bool, msg string) {
+	if _, ok := m.kinds[event.Kind]; !ok {
+		return true, fmt.Sprintf("blocked: event kind %d not permitted", event.Kind)
+	}
+	cred, ok := extractCredential(event)
+	if !ok {
+		return true, "blocked: malformed blind-post token"
+	}
+	if !membership.VerifyAny(m.issuers, cred) {
+		return true, "blocked: invalid blind-post token"
+	}
+	id := membership.TokenID(cred.Token)
+	if m.store.IsSpent(id) {
+		return true, "blocked: token already spent"
+	}
+	if err := m.store.Spend(id); err != nil {
+		return true, "error: could not record token"
+	}
+	return false, ""
+}
+
+// hasToken reports whether the event carries a per-post anti-spam token tag. The kind-9011
+// binding event also carries this tag but is handled earlier in RejectEvent, so this only ever
+// classifies content events as blind posts.
+func hasToken(event *nostr.Event) bool {
+	_, ok := tagValue(event, tagToken)
+	return ok
 }
 
 func (m *Membership) handleBinding(event *nostr.Event) (reject bool, msg string) {

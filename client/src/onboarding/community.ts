@@ -13,9 +13,9 @@ import {isOnionWsUrl} from '../util/onion';
 import type {TagPolicy} from '../feed/tagPolicy';
 
 export const COMMUNITY_PREFIX = 'stiq:community:';
-/** Version emitted by encodeCommunity. Both v1 and v2 codes are accepted on parse. */
-export const COMMUNITY_VERSION = '2';
-const SUPPORTED_VERSIONS = new Set(['1', '2']);
+/** Version emitted by encodeCommunity. v1/v2/v3 codes are all accepted on parse. */
+export const COMMUNITY_VERSION = '3';
+const SUPPORTED_VERSIONS = new Set(['1', '2', '3']);
 
 export interface Community {
   relayUrl: string;
@@ -40,6 +40,12 @@ export interface Community {
   tagPolicy?: TagPolicy;
   /** Organizer npub (community-code v2 only). Moderation/limits trust root; absent for v1 codes. */
   organizerNpub?: string;
+  /**
+   * Shared community key (base64, 32 bytes), community-code v3 only. Every member holds it and
+   * uses it to decrypt blind-post attribution — so members attribute posts while the relay/host
+   * stays blind. It is the community's membership secret; absent for v1/v2 codes (no blind posts).
+   */
+  communityKey?: string;
 }
 
 export type CommunityResult =
@@ -47,7 +53,12 @@ export type CommunityResult =
   | {ok: false; error: string};
 
 export function encodeCommunity(c: Community): string {
-  const base = `${COMMUNITY_PREFIX}${COMMUNITY_VERSION};${c.relayUrl};${c.issuerPublicKey}`;
+  // v3 carries the community key (5th field); emit it only when both the organizer npub and the
+  // key are present, so the positional format stays unambiguous.
+  if (c.organizerNpub && c.communityKey) {
+    return `${COMMUNITY_PREFIX}3;${c.relayUrl};${c.issuerPublicKey};${c.organizerNpub};${c.communityKey}`;
+  }
+  const base = `${COMMUNITY_PREFIX}2;${c.relayUrl};${c.issuerPublicKey}`;
   return c.organizerNpub ? `${base};${c.organizerNpub}` : base;
 }
 
@@ -57,7 +68,7 @@ export function parseCommunity(text: string): CommunityResult {
     return {ok: false, error: 'not a stiq community code'};
   }
   const parts = trimmed.slice(COMMUNITY_PREFIX.length).split(';');
-  const [version, relayUrl, issuerPublicKey, organizerNpub] = parts;
+  const [version, relayUrl, issuerPublicKey, organizerNpub, communityKey] = parts;
   if (!SUPPORTED_VERSIONS.has(version ?? '')) {
     return {ok: false, error: `unsupported community version: ${version}`};
   }
@@ -76,6 +87,9 @@ export function parseCommunity(text: string): CommunityResult {
   const community: Community = {relayUrl, issuerPublicKey};
   if (organizerNpub) {
     community.organizerNpub = organizerNpub;
+  }
+  if (communityKey) {
+    community.communityKey = communityKey;
   }
   return {ok: true, community};
 }

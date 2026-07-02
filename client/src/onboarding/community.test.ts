@@ -18,6 +18,30 @@ describe('community bootstrap', () => {
     expect(parseCommunity('https://evil.example').ok).toBe(false);
   });
 
+  it('v3 round-trips the community key', () => {
+    const NPUB = 'npub1' + 'q'.repeat(58);
+    const CK = Buffer.from(new Uint8Array(32).fill(7)).toString('base64');
+    const text = encodeCommunity({
+      relayUrl: ONION,
+      issuerPublicKey: ISSUER,
+      organizerNpub: NPUB,
+      communityKey: CK,
+    });
+    expect(text.startsWith('stiq:community:3;')).toBe(true);
+    const parsed = parseCommunity(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.community.organizerNpub).toBe(NPUB);
+      expect(parsed.community.communityKey).toBe(CK);
+    }
+  });
+
+  it('v2 codes still parse (no community key)', () => {
+    const parsed = parseCommunity(`stiq:community:2;${ONION};${ISSUER}`);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(parsed.community.communityKey).toBeUndefined();
+  });
+
   it('rejects a clearnet relay', () => {
     expect(parseCommunity(`stiq:community:1;ws://relay.example.com;${ISSUER}`).ok).toBe(false);
   });

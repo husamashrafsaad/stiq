@@ -73,6 +73,15 @@ export class Identity {
   }
 
   /**
+   * Run `fn` with the raw secret key (transient — scrubbed immediately after). Used by the blind
+   * signer to produce the encrypted author attestation on a blind post, exactly as sealDM uses it
+   * for DMs. The key never leaves the callback.
+   */
+  useSecretKey<T>(fn: (sk: Uint8Array) => T): Promise<T> {
+    return this.store.useSecretKey(fn);
+  }
+
+  /**
    * Seal a DM to a peer (NIP-17) and mine the relay-required NIP-13 proof-of-work.
    * The sender key is used only to build the inner seal (transient + scrubbed); the outer
    * wrap is signed by an ephemeral key, so the PoW mine runs outside the key guard.

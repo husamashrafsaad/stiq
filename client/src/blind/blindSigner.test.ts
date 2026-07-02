@@ -1,0 +1,91 @@
+import {finalizeEvent, generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
+import {BlindSigner, BlindTokensExhausted, type BlindSignerDeps} from './blindSigner';
+import {setActiveCommunityKey} from './communityKey';
+import {readBlindAuthor, isBlindPost} from './blindPost';
+import {resolveAuthor, clearAuthorCache} from './identity';
+import {mintGroupKey} from '../channels/groupCrypto';
+import {encodeIdentityHeader} from '../profile/displayName';
+import {EpochWallet, type MintToken, type Token} from './wallet';
+import type {SecureStorage} from '../keys/keystore';
+import type {UnsignedEvent} from '../keys/keystore';
+
+class Mem implements SecureStorage {
+  private m = new Map<string, string>();
+  async setItem(k: string, v: string) {
+    this.m.set(k, v);
+  }
+  async getItem(k: string) {
+    return this.m.has(k) ? this.m.get(k)! : null;
+  }
+  async removeItem(k: string) {
+    this.m.delete(k);
+  }
+}
+
+const authorSk = generateSecretKey();
+const authorPk = getPublicKey(authorSk);
+const communityKey = mintGroupKey();
+
+const deps: BlindSignerDeps = {
+  // Fallback marks the event so we can tell a normal sign from a blind one.
+  sign: (u: UnsignedEvent) => Promise.resolve(finalizeEvent({...u, created_at: 1}, authorSk)),
+  useSecretKey: async <T>(fn: (sk: Uint8Array) => T) => fn(authorSk),
+};
+
+async function walletWith(n: number): Promise<EpochWallet> {
+  const w = new EpochWallet(new Mem());
+  let i = 0;
+  const mint: MintToken = async (): Promise<Token> => ({token: Uint8Array.of(i++), sig: Uint8Array.of(9)});
+  if (n > 0) await w.draw(1, n, mint);
+  return w;
+}
+
+describe('BlindSigner', () => {
+  afterEach(() => {
+    setActiveCommunityKey(null);
+    clearAuthorCache();
+  });
+
+  it('falls back to a normal npub event when the community is not blind', async () => {
+    const signer = new BlindSigner(deps, await walletWith(5));
+    const ev = await signer.sign({kind: 1, created_at: 0, tags: [], content: 'hi'});
+    expect(ev.pubkey).toBe(authorPk); // signed by the real npub
+    expect(isBlindPost(ev)).toBe(false);
+  });
+
+  it('produces a blind post spending a token when the community is blind', async () => {
+    setActiveCommunityKey(communityKey);
+    const wallet = await walletWith(2);
+    const signer = new BlindSigner(deps, wallet);
+
+    const content = encodeIdentityHeader('hello', 'alice', 'gradwire');
+    const ev = await signer.sign({kind: 1, created_at: 0, tags: [], content});
+
+    expect(ev.pubkey).not.toBe(authorPk); // throwaway signer
+    expect(isBlindPost(ev)).toBe(true);
+    expect(ev.content).toBe('hello'); // SOH header stripped from the plaintext body
+
+    // A member recovers the real author + name + gradient from the attestation.
+    const attr = readBlindAuthor(ev, communityKey);
+    expect(attr?.pubkey).toBe(authorPk);
+    expect(attr?.name).toBe('alice');
+    expect(attr?.gradient).toBe('gradwire');
+
+    expect(await wallet.count()).toBe(1); // one token spent
+  });
+
+  it('throws (never silently de-anonymizes) when blind but out of tokens', async () => {
+    setActiveCommunityKey(communityKey);
+    const signer = new BlindSigner(deps, await walletWith(0));
+    await expect(signer.sign({kind: 1, created_at: 0, tags: [], content: 'x'})).rejects.toBeInstanceOf(
+      BlindTokensExhausted,
+    );
+  });
+
+  it('the resulting event resolves back to the real author via the identity resolver', async () => {
+    setActiveCommunityKey(communityKey);
+    const signer = new BlindSigner(deps, await walletWith(1));
+    const ev = await signer.sign({kind: 1, created_at: 0, tags: [], content: 'hey'});
+    expect(resolveAuthor(ev).pubkey).toBe(authorPk);
+  });
+});
