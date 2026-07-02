@@ -51,4 +51,38 @@ describe('community bootstrap', () => {
   it('rejects a v2 organizer field that is not an npub', () => {
     expect(parseCommunity(`stiq:community:2;${ONION};${ISSUER};deadbeef`).ok).toBe(false);
   });
+
+  it('round-trips a v3 code carrying the shared community key', () => {
+    const npub = 'npub1' + 'q'.repeat(58);
+    const ck = 'Y29tbXVuaXR5LWtleS0zMi1ieXRlcy1iYXNlNjQ='; // opaque base64 community key
+    const text = encodeCommunity({
+      relayUrl: ONION,
+      issuerPublicKey: ISSUER,
+      organizerNpub: npub,
+      communityKey: ck,
+    });
+    expect(text.startsWith('stiq:community:3;')).toBe(true);
+    const parsed = parseCommunity(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.community.organizerNpub).toBe(npub);
+      expect(parsed.community.communityKey).toBe(ck);
+    }
+  });
+
+  it('parses a raw v3 code and extracts the community key (5th field)', () => {
+    const npub = 'npub1' + 'q'.repeat(58);
+    const ck = 'a2V5YjY0';
+    const parsed = parseCommunity(`stiq:community:3;${ONION};${ISSUER};${npub};${ck}`);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(parsed.community.communityKey).toBe(ck);
+  });
+
+  it('emits a v2 code (no key) when the community key is absent', () => {
+    const npub = 'npub1' + 'q'.repeat(58);
+    const text = encodeCommunity({relayUrl: ONION, issuerPublicKey: ISSUER, organizerNpub: npub});
+    expect(text.startsWith('stiq:community:2;')).toBe(true);
+    const parsed = parseCommunity(text);
+    expect(parsed.ok && parsed.community.communityKey).toBeFalsy();
+  });
 });

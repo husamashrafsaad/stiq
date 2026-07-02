@@ -369,6 +369,8 @@ export class AppRuntime {
   private ranking: RankingConfig = DEFAULT_RANKING;
   /** Organizer Nostr pubkey for the active community — used to validate kind-30078 updates. */
   private activeOrganizerPubkey: string | undefined;
+  /** Active community's shared community key (base64, v3 only) — the per-community blind-post secret. */
+  private activeCommunityKey: string | undefined;
   private inbox: Conversation[] = [];
   /**
    * Messages WE sent, keyed by recipient pubkey. A sent DM is gift-wrapped to the recipient,
@@ -774,6 +776,15 @@ export class AppRuntime {
     return this.activeOrganizerPubkey;
   }
 
+  /**
+   * The active community's shared community key (base64), or undefined for a v1/v2 community.
+   * The blind-posting layer uses it to attribute posts locally while the relay stays blind; it is
+   * per-community (each silo carries its own), so it re-resolves on every community switch.
+   */
+  getActiveCommunityKey(): string | undefined {
+    return this.activeCommunityKey;
+  }
+
   /** Load organizer config (tag policy, labels, post rules, reasons) + pubkey from the active community. */
   private async loadActiveCommunityPolicy(): Promise<void> {
     if (!this.communities) return;
@@ -785,6 +796,9 @@ export class AppRuntime {
     if (active?.reasons) this.reasons = active.reasons;
     if (active?.ranking) this.ranking = active.ranking;
     this.activeOrganizerPubkey = active?.organizerPubkey;
+    // v3: the shared community key rides in the community record (per-community secret). Re-read it
+    // on every switch so a blind-posting consumer always sees the ACTIVE community's key.
+    this.activeCommunityKey = active?.communityKey;
   }
 
   /**

@@ -77,6 +77,8 @@ interface JoinJson {
   op?: string;
   /** Tag policy (compact: {ct, pin, mem}). Absent = use community defaults. */
   tp?: {ct?: string[]; pin?: boolean; mem?: boolean};
+  /** Shared community key (base64) — lets the member attribute blind posts. Absent for legacy. */
+  ck?: string;
 }
 
 interface TextCodec {
@@ -120,6 +122,9 @@ export function encodeJoinCode(j: JoinCode): string {
   }
   if (j.community.tagPolicy) {
     json.tp = encodeTagPolicy(j.community.tagPolicy);
+  }
+  if (j.community.communityKey) {
+    json.ck = j.community.communityKey;
   }
   const b64 = bytesToBase64(utf8Encode(JSON.stringify(json)));
   return `${JOIN_PREFIX}${JOIN_VERSION}:${toBase64Url(b64)}`;
@@ -195,6 +200,10 @@ export function parseJoinCode(text: string): JoinResult {
   if (json.tp) {
     const policy = parseTagPolicy(json.tp);
     if (policy) community.tagPolicy = policy;
+  }
+  // Shared community key (base64) — lets the member attribute blind posts (relay stays blind).
+  if (typeof json.ck === 'string' && json.ck) {
+    community.communityKey = json.ck;
   }
   return {ok: true, join: {community, inviteCode}};
 }
