@@ -371,7 +371,7 @@ export function RichText({
                 style={s.dlgBtn}
                 disabled={info?.kind === 'invalid'}
                 onPress={() => openExternal(cleaned)}>
-                <Text style={s.dlgOpenText}>Open link ↗</Text>
+                <Text style={s.dlgOpenText}>Open link</Text>
               </Pressable>
             </View>
           </Pressable>

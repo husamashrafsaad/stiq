@@ -424,7 +424,7 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
           style={[s.actionBtn, !torBrowserPkg && preferredPkg ? s.actionBtnDanger : null]}
           onPress={openExternalPress}>
           <Text style={[s.actionText, !torBrowserPkg && preferredPkg ? s.actionTextDanger : null]}>
-            Open in my browser ↗
+            Open in my browser
           </Text>
         </Pressable>
       </View>
@@ -466,7 +466,7 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
                 <Text style={s.confirmGoText}>Stay in stiq</Text>
               </Pressable>
               <Pressable style={[s.confirmStay, s.confirmStayDanger]} onPress={confirmNonTor}>
-                <Text style={s.confirmStayText}>Leave Tor ↗</Text>
+                <Text style={s.confirmStayText}>Leave Tor</Text>
               </Pressable>
             </View>
           </View>

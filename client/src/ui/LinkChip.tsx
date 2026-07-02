@@ -91,7 +91,7 @@ export function LinkChip({url, label}: LinkChipProps): React.JSX.Element {
                 style={[s.actionBtn, s.actionPrimary, info.kind === 'invalid' && s.actionDisabled]}
                 disabled={info.kind === 'invalid'}
                 onPress={openWeb}>
-                <Text style={s.actionPrimaryText}>Open ↗</Text>
+                <Text style={s.actionPrimaryText}>Open</Text>
               </Pressable>
             </View>
           </Pressable>
