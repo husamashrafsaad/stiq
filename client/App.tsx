@@ -1285,6 +1285,8 @@ function App(): React.JSX.Element {
       onKickGroupMember={(groupId, pubkey) => { void runtimeRef.current?.kickGroupMember(groupId, pubkey); }}
       onAddGroupMember={(groupId, pubkey, asAdmin) => { void runtimeRef.current?.addGroupMember(groupId, pubkey, asAdmin); }}
       onEditGroup={(groupId, meta) => { void runtimeRef.current?.editGroup(groupId, meta); }}
+      onGetSpaceSettings={(spaceId, kind) => runtimeRef.current?.getSpaceSettings(spaceId, kind) ?? null}
+      onSetSpaceSettings={(spaceId, settings) => { void runtimeRef.current?.setSpaceSettings(spaceId, settings); }}
       onApproveJoin={(groupId, pubkey) => { void runtimeRef.current?.approveJoin(groupId, pubkey); }}
       onDenyJoin={(groupId, pubkey) => { void runtimeRef.current?.denyJoin(groupId, pubkey); }}
       onDeleteGroup={groupId => { void runtimeRef.current?.deleteGroup(groupId); }}

@@ -43,8 +43,12 @@ function labelOf(ev: Event): string | null {
   return null;
 }
 
-/** Ids whose LATEST moderator visibility action is a restore — these override an auto-hide. */
-function restoredIds(store: EventStore, mods: ReadonlySet<string>): Set<string> {
+/**
+ * Ids whose LATEST visibility action (by an authorized pubkey) is a restore — these override an
+ * auto-hide. Exported so per-space auto-moderation reuses the identical restore-override logic,
+ * passing the space's admin set instead of the community moderator roster.
+ */
+export function restoredIds(store: EventStore, mods: ReadonlySet<string>): Set<string> {
   const latest = new Map<string, {ts: number; restore: boolean}>();
   for (const r of store.query({kinds: [Kind.Report]})) {
     if (!mods.has(r.pubkey)) continue;

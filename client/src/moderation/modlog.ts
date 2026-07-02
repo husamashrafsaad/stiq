@@ -16,6 +16,7 @@ import type {PostLabel} from '../feed/labels';
 import {LABEL_NAMESPACE, isPostLabel} from '../feed/labels';
 import {isStiqComment} from '../feed/comments';
 import {autoHiddenPosts, autoHideReason, type AutoModConfig} from './autoModeration';
+import {spaceAutoHidden, spaceAutoHideReason, type SpaceAutoModConfig} from './spaceAutoModeration';
 import {messageChannelId, getChannel} from '../channels/channels';
 import {eventGroupId, groupState, GroupKind} from '../channels/groups';
 import {safeNpubEncode} from '../util/npub';
@@ -95,13 +96,24 @@ function retagLabel(report: Event): PostLabel | undefined {
 }
 
 /**
+ * A space (channel/group) whose admin-set content rules feed the mod log. `messages` is the space's
+ * resolved message list (as the read path computes it) and `cfg` its auto-moderation config.
+ */
+export interface SpaceAutoContext {
+  messages: readonly Event[];
+  cfg: SpaceAutoModConfig;
+}
+
+/**
  * Build the full moderation-action log (newest first) from the cache. Includes only actions
- * signed by a current moderator (per `npubs`).
+ * signed by a current moderator (per `npubs`). `spaceAuto` adds per-space automatic hides (a space
+ * admin's content rules) so they surface in the log exactly like feed auto-hides.
  */
 export function buildModLog(
   store: EventStore,
   npubs?: readonly string[],
   autoCfg?: AutoModConfig,
+  spaceAuto?: readonly SpaceAutoContext[],
 ): ModLogEntry[] {
   const mods = moderatorPubkeySet(npubs);
   const entries: ModLogEntry[] = [];
@@ -207,6 +219,31 @@ export function buildModLog(
         where: resolveWhere(store, ev),
         auto: true,
       });
+    }
+  }
+
+  // 4. Automatic SPACE hides — a space admin's content rules auto-remove a message (no event
+  // written; verdict is derived, like block 3). Surfaced as "Automatic" with the space name.
+  if (spaceAuto) {
+    for (const ctx of spaceAuto) {
+      for (const [id, hide] of spaceAutoHidden(store, ctx.messages, ctx.cfg)) {
+        const ev = store.getById(id);
+        entries.push({
+          key: `space-auto:${id}`,
+          action: 'hide',
+          targetType: 'post',
+          target: id,
+          targetAuthorPubkey: ev?.pubkey,
+          targetContent: ev?.content,
+          moderatorPubkey: '',
+          moderatorNpub: '',
+          timestamp: ev?.created_at ?? 0,
+          reason: spaceAutoHideReason(hide.code),
+          reportType: hide.code,
+          where: resolveWhere(store, ev),
+          auto: true,
+        });
+      }
     }
   }
 

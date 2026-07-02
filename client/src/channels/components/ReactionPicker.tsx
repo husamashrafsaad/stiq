@@ -1,7 +1,7 @@
 /**
  * ReactionPicker — the shared emoji-set control for configuring a space's allowed one-tap
- * reactions. Used by CreateChannel and the edit sheets (EditChannelModal + GroupView's
- * EditGroupModal) so every space type (public/private channel, group, broadcast) gets the same
+ * reactions. Used by CreateChannel, the shared EditChannelModal (channels + groups), and
+ * ChannelDetail so every space type (public/private channel, group, broadcast) gets the same
  * picker. The chosen emojis become `ChannelMetadata.reactions` / `GroupMeta.reactions`, which
  * the cards render via {@link ReactionChips} (RC-1).
  *
@@ -10,9 +10,11 @@
 import React from 'react';
 import {Pressable, StyleSheet, Text, View} from 'react-native';
 import {colors, radius, weight} from '../../ui/theme';
+import {DEFAULT_SPACE_REACTIONS} from '../spaceRules';
 
-/** The default palette offered when configuring a space's reactions. */
-export const DEFAULT_REACTION_PALETTE = ['👍', '❤️', '🔥', '😂', '🙏', '🎉', '👀'];
+/** The default palette offered when configuring a space's reactions. Single source of truth lives in
+ * spaceRules (model layer) so the create/edit UI and the group fallback all agree. */
+export const DEFAULT_REACTION_PALETTE: string[] = [...DEFAULT_SPACE_REACTIONS];
 
 export function ReactionPicker({
   value,

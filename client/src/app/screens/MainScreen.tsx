@@ -38,6 +38,7 @@ import type {Feed, FeedItem} from '../../feed/feed';
 import {arrangeFeed, feedTags, DEFAULT_RANKING, type SortMode, type RankingConfig} from '../../feed/sort';
 import {FeedList} from '../../feed/components/FeedList';
 import {RichText} from '../../feed/components/RichText';
+import {DEFAULT_SPACE_RULE_SET} from '../../channels/spaceRules';
 import {ComposerScreen} from '../../feed/components/ComposerScreen';
 import {VoiceComposer} from '../../feed/components/VoiceComposer';
 import {searchFeed} from '../../feed/search';
@@ -233,6 +234,13 @@ export interface MainScreenProps {
   onInviteToGroup?: (groupId: string, pubkey: string) => void;
   /** Admin action: edit a group's name/about/access (kind 9002). */
   onEditGroup?: (groupId: string, meta: import('../../channels/groups').GroupMeta) => void;
+  /** Read a space's settings doc (rules + reactions/pinned) — used for group pinned + rules. */
+  onGetSpaceSettings?: (
+    spaceId: string,
+    kind: 'channel' | 'group',
+  ) => {settings: import('../../channels/spaceRules').SpaceSettings; at: number} | null;
+  /** Admin: publish a space's settings doc (rules + reactions/pinned). */
+  onSetSpaceSettings?: (spaceId: string, settings: import('../../channels/spaceRules').SpaceSettings) => void;
   /** Admin: approve / deny a pending join request. */
   onApproveJoin?: (groupId: string, pubkey: string) => void;
   onDenyJoin?: (groupId: string, pubkey: string) => void;
@@ -365,6 +373,8 @@ export function MainScreen({
   onKickGroupMember,
   onAddGroupMember,
   onEditGroup,
+  onGetSpaceSettings,
+  onSetSpaceSettings,
   onApproveJoin,
   onDenyJoin,
   onDeleteGroup,
@@ -1746,6 +1756,15 @@ export function MainScreen({
           onAddMember={onAddGroupMember ? (pk, asAdmin) => onAddGroupMember(openGroupId, pk, asAdmin) : undefined}
           onInviteMember={onInviteToGroup ? pk => onInviteToGroup(openGroupId, pk) : undefined}
           onEditGroup={onEditGroup ? meta => onEditGroup(openGroupId, meta) : undefined}
+          pinnedMessageId={onGetSpaceSettings?.(openGroupId, 'group')?.settings.pinnedMessageId}
+          onSetPinned={onSetSpaceSettings ? mid => {
+            const cur = onGetSpaceSettings?.(openGroupId, 'group')?.settings;
+            onSetSpaceSettings(openGroupId, {
+              rules: cur?.rules ?? DEFAULT_SPACE_RULE_SET,
+              reactions: cur?.reactions,
+              pinnedMessageId: mid ?? undefined,
+            });
+          } : undefined}
           onApprove={onApproveJoin ? pk => onApproveJoin(openGroupId, pk) : undefined}
           onDeny={onDenyJoin ? pk => onDenyJoin(openGroupId, pk) : undefined}
           onDelete={onDeleteGroup ? () => { onDeleteGroup(openGroupId); setOpenGroupId(null); } : undefined}

@@ -31,6 +31,8 @@ export interface EditChannelModalProps {
   visible: boolean;
   /** 'group' adds the closed/private membership toggles; 'channel' is name/about/gradient only. */
   variant: 'group' | 'channel';
+  /** Space noun used in labels ("Edit {noun}", "Delete {noun}"). Defaults to 'channel'. */
+  noun?: string;
   initial: {
     name: string;
     about?: string;
@@ -53,6 +55,7 @@ export interface EditChannelModalProps {
 export function EditChannelModal({
   visible,
   variant,
+  noun = 'channel',
   initial,
   isOwner,
   onClose,
@@ -68,6 +71,7 @@ export function EditChannelModal({
   const [gradOpen, setGradOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
+  const Noun = noun.charAt(0).toUpperCase() + noun.slice(1);
   const save = (): void => {
     if (!name.trim()) return;
     onSave({name: name.trim(), about: about.trim() || undefined, closed, private: isPrivate, gradient: grad, reactions});
@@ -78,12 +82,12 @@ export function EditChannelModal({
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <Pressable style={s.overlay} onPress={onClose}>
         <Pressable style={s.sheet} onPress={e => e.stopPropagation()}>
-          <Text style={s.sheetTitle}>Edit channel</Text>
+          <Text style={s.sheetTitle}>Edit {noun}</Text>
           <TextInput
             style={s.sheetInput}
             value={name}
             onChangeText={setName}
-            placeholder="Channel name"
+            placeholder={`${Noun} name`}
             placeholderTextColor={colors.textMuted}
             accessibilityLabel="edit-channel-name"
           />
@@ -100,15 +104,15 @@ export function EditChannelModal({
             <>
               <View style={s.switchRow}>
                 <View style={{flex: 1}}>
-                  <Text style={s.switchLabel}>Closed channel</Text>
+                  <Text style={s.switchLabel}>Closed {noun}</Text>
                   <Text style={s.switchHint}>{closed ? 'Joins need admin approval' : 'Anyone can join'}</Text>
                 </View>
                 <Switch value={closed} onValueChange={setClosed} accessibilityLabel="edit-closed-toggle" />
               </View>
               <View style={s.switchRow}>
                 <View style={{flex: 1}}>
-                  <Text style={s.switchLabel}>Private channel</Text>
-                  <Text style={s.switchHint}>{isPrivate ? 'Only members can read' : 'Anyone can read'}</Text>
+                  <Text style={s.switchLabel}>Private {noun}</Text>
+                  <Text style={s.switchHint}>{isPrivate ? 'Only members can read (end-to-end encrypted)' : 'Anyone can read'}</Text>
                 </View>
                 <Switch value={isPrivate} onValueChange={setIsPrivate} accessibilityLabel="edit-private-toggle" />
               </View>
@@ -133,7 +137,7 @@ export function EditChannelModal({
               <GradientAvatar gradient={grad} size={36} radius={radius.md} />
               <View style={{flex: 1}}>
                 <Text style={s.switchLabel}>Identity gradient</Text>
-                <Text style={s.switchHint}>Tap to edit how the community recognizes this channel</Text>
+                <Text style={s.switchHint}>Tap to edit how the community recognizes this {noun}</Text>
               </View>
               <Text style={s.gradChevron}>›</Text>
             </Pressable>
@@ -164,11 +168,11 @@ export function EditChannelModal({
                 style={s.deleteConfirm}
                 onPress={() => { onDelete(); onClose(); }}
                 accessibilityLabel="confirm-delete-channel">
-                <Text style={s.deleteConfirmText}>Tap again to permanently delete this channel</Text>
+                <Text style={s.deleteConfirmText}>Tap again to permanently delete this {noun}</Text>
               </Pressable>
             ) : (
               <Pressable style={s.deleteBtn} onPress={() => setConfirmDelete(true)} accessibilityLabel="delete-channel">
-                <Text style={s.deleteText}>Delete channel</Text>
+                <Text style={s.deleteText}>Delete {noun}</Text>
               </Pressable>
             )
           )}

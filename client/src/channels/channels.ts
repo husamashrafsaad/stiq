@@ -31,6 +31,13 @@ export interface ChannelMetadata {
   reactions?: string[];
   /** Event id of the broadcast the owner has pinned to the top, if any. */
   pinnedMessageId?: string;
+  /**
+   * Hex pubkeys the owner has granted moderation power in this channel. NIP-53 channels have no
+   * relay roster, so admin authority is carried as owner-signed `['p', <pubkey>, 'admin']` tags on
+   * the 30311 (same `['p', pk, role]` shape as NIP-29), giving channels the per-space admin model
+   * groups get from the relay. The owner is always an admin implicitly (see {@link isChannelAdmin}).
+   */
+  admins?: string[];
 }
 
 export interface Channel {
@@ -45,6 +52,8 @@ export interface Channel {
   reactions?: string[];
   /** Event id of the owner's pinned broadcast, surfaced in the channel's PINNED bar. */
   pinnedMessageId?: string;
+  /** Owner-granted moderators of this channel (owner is implicitly an admin too). */
+  admins?: string[];
 }
 
 /** NIP-01 addressable coordinate for a 30311 event. */
@@ -79,6 +88,10 @@ function buildChannelTags(d: string, meta: ChannelMetadata): string[][] {
   const reactions = (meta.reactions ?? []).map(e => e.trim()).filter(Boolean);
   if (reactions.length > 0) tags.push(['reactions', ...reactions]);
   if (meta.pinnedMessageId) tags.push(['pinned', meta.pinnedMessageId]);
+  // Per-space admins as NIP-29-shaped ['p', pubkey, 'admin'] tags (owner is always admin implicitly).
+  for (const pk of (meta.admins ?? []).map(a => a.trim()).filter(Boolean)) {
+    tags.push(['p', pk, 'admin']);
+  }
   return tags;
 }
 
@@ -203,6 +216,9 @@ export function parseChannel(event: Event): Channel | null {
   if (!d) return null;
   const reactionsTag = event.tags.find(t => t[0] === 'reactions');
   const reactions = reactionsTag ? reactionsTag.slice(1).filter(Boolean) : undefined;
+  const admins = event.tags
+    .filter(t => t[0] === 'p' && t[2] === 'admin' && !!t[1])
+    .map(t => t[1] as string);
   return {
     id: channelCoord(event.pubkey, d),
     owner: event.pubkey,
@@ -212,7 +228,16 @@ export function parseChannel(event: Event): Channel | null {
     gradient: decodeGradient(tagValue(event, 'gradient') ?? ''),
     reactions: reactions && reactions.length > 0 ? reactions : undefined,
     pinnedMessageId: tagValue(event, 'pinned'),
+    admins: admins.length > 0 ? admins : undefined,
   };
+}
+
+/**
+ * Whether `pubkey` may moderate this channel — the owner, or an owner-granted admin. The channel
+ * analogue of {@link isGroupAdmin}; feeds the per-space restore authority in space auto-moderation.
+ */
+export function isChannelAdmin(channel: Channel, pubkey: string): boolean {
+  return channel.owner === pubkey || (channel.admins?.includes(pubkey) ?? false);
 }
 
 /** The channel coordinate a kind-1311 message targets (its `a` tag), or null. */

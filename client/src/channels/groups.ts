@@ -75,7 +75,8 @@ export interface GroupMeta {
   /** private = only members may read (vs public). */
   private?: boolean;
   gradient?: GradientSpec;
-  /** broadcast = messages in this group are forwarded to the open firehose. */
+  /** broadcast = only admins may post top-level messages (relay-enforced in policy/groups.go);
+   * members may still comment/react. This is an admins-only-posting flag, NOT firehose forwarding. */
   broadcast?: boolean;
   /** Emoji set admins enable as one-tap reactions on every post. Empty/absent = none.
    * Mirrors {@link ChannelMetadata.reactions} so the shared reactions tally works unchanged. */
