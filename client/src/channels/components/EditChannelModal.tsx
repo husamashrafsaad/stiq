@@ -12,7 +12,7 @@ import React, {useState} from 'react';
 import {Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {GradientMaker} from '../../ui/GradientMaker';
-import {ReactionField} from './ReactionPicker';
+import {ReactionPicker} from './ReactionPicker';
 import {gradientFromSeed, type GradientSpec} from '../../media/gradient';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 
@@ -141,9 +141,9 @@ export function EditChannelModal({
           {showReactions && (
           <View style={s.reactionBlock}>
             <Text style={s.switchLabel}>Reactions</Text>
-            <Text style={s.switchHint}>Type the emoji you want as one-tap reactions on every post.</Text>
+            <Text style={s.switchHint}>Tap the emoji you want as one-tap reactions on every post.</Text>
             <View style={s.reactionPicker}>
-              <ReactionField value={reactions} onChange={setReactions} />
+              <ReactionPicker value={reactions} onChange={setReactions} />
             </View>
           </View>
           )}

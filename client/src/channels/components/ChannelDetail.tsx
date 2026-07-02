@@ -11,7 +11,7 @@
  * delete, open owner, share invite). New optional props (channelType, members, relationship,
  * onLeave/onFollow, canEdit) are backward-compatible and default to the prior behavior.
  */
-import React, {useEffect, useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {Alert, Pressable, ScrollView, Share, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
 import {chMuteId, isSourceMuted, toggleMute} from '../../notifications/notifications';
 import {nip19} from 'nostr-tools';
@@ -19,7 +19,7 @@ import type {Channel, ChannelMetadata} from '../channels';
 import {buildInviteLink} from '../invite';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
 import {GradientMaker} from '../../ui/GradientMaker';
-import {ReactionField} from './ReactionPicker';
+import {ReactionPicker} from './ReactionPicker';
 import {gradientFromSeed, type GradientSpec} from '../../media/gradient';
 import {colors, radius} from '../../ui/theme';
 
@@ -82,6 +82,17 @@ function shortNpub(pubkey: string): string {
   }
 }
 
+/** Accept an npub OR a raw 64-hex pubkey; returns the hex pubkey, or null if unparseable. */
+function decodePubkey(input: string): string | null {
+  const s = input.trim();
+  if (/^[0-9a-f]{64}$/i.test(s)) return s.toLowerCase();
+  try {
+    const d = nip19.decode(s);
+    if (d.type === 'npub') return d.data as string;
+  } catch { /* invalid */ }
+  return null;
+}
+
 const SHAPE_BY_TYPE: Record<NonNullable<ChannelDetailProps['channelType']>, AvatarShape> = {
   public: 'square',
   private: 'diamond',
@@ -125,15 +136,19 @@ export function ChannelDetail({
 
   // Editable fields (owner/admin only). Seeded from the (possibly stale) channel prop.
   const [name, setName] = useState(channel.name);
-  const [about, setAbout] = useState(channel.about ?? '');
   const [grad, setGrad] = useState<GradientSpec>(channel.gradient ?? gradientFromSeed(channel.id));
   const [reactions, setReactions] = useState<string[]>(channel.reactions ?? []);
+  const [admins, setAdmins] = useState<string[]>(channel.admins ?? []);
+  const [adminDraft, setAdminDraft] = useState('');
   // Locally-tracked saved gradient so the header preview updates immediately on edit — the
   // `channel` prop stays stale until the republished 30311 round-trips back through the relay.
   const [savedGradient, setSavedGradient] = useState<GradientSpec | undefined>(channel.gradient);
 
   const editable = canEdit ?? !!isOwner;
   const showEdit = editable && !!onSaveChannel;
+  // Owner-only admin management (the admin roster lives on the owner-signed 30311, so only the owner
+  // can change it). Shown for channels — most useful for an open community where admins also post.
+  const showAdmins = !!isOwner && !!onSaveChannel && channelType !== 'group';
   // The edit form (name + colour picker + reactions) is tall, so it collapses by default to keep
   // the detail sheet compact — tap the eyebrow to expand. Available for every editable channel type.
   const [editExpanded, setEditExpanded] = useState(false);
@@ -145,22 +160,45 @@ export function ChannelDetail({
   const count = memberCount ?? (members.length || undefined);
   const headerSub = count != null ? `${TYPE_LABEL[channelType]} · ${count} members` : TYPE_LABEL[channelType];
 
-  // Persist edits immediately on change so the sheet has no separate Save button (matching the
-  // handoff, where edits are live overrides). Pushes the full current metadata each time.
-  const pushEdit = (next: Partial<ChannelMetadata>): void => {
-    const meta: ChannelMetadata = {
-      name: name.trim() || channel.name,
-      about: about.trim() || undefined,
-      gradient: grad,
-      reactions,
-      ...next,
-    };
-    onSaveChannel?.(meta);
+  // Edits are live overrides (no Save button) — but republishing the 30311 on EVERY keystroke floods
+  // the relay with a signed publish per character (laggy + racy: "not responding properly"). So
+  // coalesce: `draftRef` always holds the latest metadata (updated synchronously per change) and a
+  // single debounced commit republishes ~500ms after the last edit. `admins`/`openCommunity` aren't
+  // in the draft — AppRuntime.editChannel preserves them — except when the admin roster is edited,
+  // which sets draftRef.admins explicitly so it round-trips.
+  const draftRef = useRef<ChannelMetadata>({
+    name: channel.name,
+    about: channel.about,
+    gradient: channel.gradient ?? grad,
+    reactions: channel.reactions ?? [],
+  });
+  const saveRef = useRef(onSaveChannel);
+  saveRef.current = onSaveChannel;
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dirtyRef = useRef(false);
+  const commitNow = (): void => {
+    if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
+    if (dirtyRef.current) { dirtyRef.current = false; saveRef.current?.({...draftRef.current}); }
   };
+  const schedule = (): void => {
+    dirtyRef.current = true;
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(commitNow, 500);
+  };
+  // Flush any pending edit when the sheet unmounts (closes) so a just-typed change isn't dropped.
+  useEffect(() => () => { commitNow(); }, []);
 
-  const onNameChange = (v: string): void => { setName(v); pushEdit({name: v.trim() || channel.name}); };
-  const onGradChange = (g: GradientSpec): void => { setGrad(g); setSavedGradient(g); pushEdit({gradient: g}); };
-  const onReactionsChange = (next: string[]): void => { setReactions(next); pushEdit({reactions: next}); };
+  const onNameChange = (v: string): void => { setName(v); draftRef.current.name = v.trim() || channel.name; schedule(); };
+  const onGradChange = (g: GradientSpec): void => { setGrad(g); setSavedGradient(g); draftRef.current.gradient = g; schedule(); };
+  const onReactionsChange = (next: string[]): void => { setReactions(next); draftRef.current.reactions = next; schedule(); };
+  const commitAdmins = (next: string[]): void => { setAdmins(next); draftRef.current.admins = next; schedule(); };
+  const addAdmin = (): void => {
+    const hex = decodePubkey(adminDraft);
+    setAdminDraft('');
+    if (!hex || hex === channel.owner || admins.includes(hex)) return;
+    commitAdmins([...admins, hex]);
+  };
+  const removeAdmin = (pk: string): void => commitAdmins(admins.filter(a => a !== pk));
 
   const shareInvite = (): void => {
     void Share.share({message: inviteLink, title: `Join ${channel.name}`});
@@ -221,12 +259,60 @@ export function ChannelDetail({
               <GradientMaker value={grad} onChange={onGradChange} previewSize={76} />
 
               <Text style={[s.fieldLabel, s.fieldLabelGap]}>Reactions</Text>
-              <ReactionField value={reactions} onChange={onReactionsChange} />
+              <ReactionPicker value={reactions} onChange={onReactionsChange} />
               <Text style={s.helper}>
-                Type the emoji you want — each becomes a one-tap reaction on every post in this channel. Leave empty for no reactions.
+                Tap the emoji you want as one-tap reactions on every post in this channel. None selected = no reactions.
               </Text>
             </View>
           )}
+        </View>
+      )}
+
+      {/* ── Admins (owner-only; channels) — promote by npub / demote with ✕ ── */}
+      {showAdmins && (
+        <View style={s.card}>
+          <Text style={s.eyebrow}>ADMINS · {admins.length + 1}</Text>
+          <Text style={s.helper}>
+            {channelType === 'open'
+              ? 'Admins post to this community and help moderate it. Add one by npub; ✕ to remove.'
+              : 'Admins help moderate this channel. Add one by npub; ✕ to remove.'}
+          </Text>
+          <View style={[s.roster, s.adminRoster]}>
+            <View style={s.memberRow}>
+              <GradientAvatar gradient={channel.gradient} seed={channel.owner} size={32} shape="circle" style={s.memberAvatar} />
+              <View style={s.memberText}>
+                <Text style={s.memberName} numberOfLines={1}>{shortNpub(channel.owner)}</Text>
+              </View>
+              <Text style={s.rolePill}>Owner</Text>
+            </View>
+            {admins.map(pk => (
+              <View key={pk} style={s.memberRow}>
+                <GradientAvatar seed={pk} size={32} shape="circle" style={s.memberAvatar} />
+                <View style={s.memberText}>
+                  <Text style={s.memberName} numberOfLines={1}>{shortNpub(pk)}</Text>
+                </View>
+                <Text style={s.rolePill}>Admin</Text>
+                <Pressable hitSlop={8} onPress={() => removeAdmin(pk)} accessibilityLabel={`demote-admin-${pk}`}>
+                  <Text style={s.adminRemove}>✕</Text>
+                </Pressable>
+              </View>
+            ))}
+          </View>
+          <View style={s.adminAddRow}>
+            <TextInput
+              style={[s.input, s.adminAddInput]}
+              value={adminDraft}
+              onChangeText={setAdminDraft}
+              placeholder="npub1… to promote"
+              placeholderTextColor={colors.textMuted}
+              autoCapitalize="none"
+              autoCorrect={false}
+              accessibilityLabel="add-admin-npub"
+            />
+            <Pressable style={s.adminAddBtn} onPress={addAdmin} accessibilityLabel="add-admin">
+              <Text style={s.adminAddBtnText}>Add</Text>
+            </Pressable>
+          </View>
         </View>
       )}
 
@@ -358,6 +444,12 @@ const s = StyleSheet.create({
 
   // Members roster
   roster: {gap: 12},
+  adminRoster: {marginTop: 10},
+  adminRemove: {color: colors.danger, fontSize: 16, fontWeight: '700', paddingHorizontal: 4, flexShrink: 0},
+  adminAddRow: {flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 12},
+  adminAddInput: {flex: 1, fontFamily: 'monospace', fontSize: 13},
+  adminAddBtn: {backgroundColor: colors.accent, borderRadius: 9, paddingHorizontal: 16, paddingVertical: 10, flexShrink: 0},
+  adminAddBtnText: {color: colors.onAccent, fontWeight: '700', fontSize: 14},
   memberRow: {flexDirection: 'row', alignItems: 'center', gap: 10},
   memberAvatar: {flexShrink: 0},
   memberText: {flex: 1, minWidth: 0},
