@@ -13,6 +13,8 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
 import java.security.SecureRandom
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -46,6 +48,12 @@ class StiqSocketModule(private val reactContext: ReactApplicationContext) :
     private val connId = AtomicInteger(0)
     private val writeLock = Any()
 
+    // Per-connection single-thread writer. All frame masking + blocking socket writes run here
+    // instead of on the shared NativeModules bridge thread, so a slow/backpressured Tor circuit
+    // can't freeze every other native module call. Single-threaded ⇒ frames keep FIFO order per
+    // connection (a WebSocket invariant). Guarded by writeLock alongside socket/out.
+    private var writer: ExecutorService? = null
+
     @ReactMethod
     fun connect(url: String, socksHost: String, socksPort: Int, promise: Promise) {
         val id = connId.incrementAndGet()
@@ -69,7 +77,13 @@ class StiqSocketModule(private val reactContext: ReactApplicationContext) :
                 wsHandshake(input, output, host, port, path)
 
                 if (connId.get() != id) { try { s.close() } catch (_: Exception) {}; return@Thread }
-                synchronized(writeLock) { socket = s; out = output }
+                synchronized(writeLock) {
+                    socket = s
+                    out = output
+                    writer = Executors.newSingleThreadExecutor { r ->
+                        Thread(r, "StiqSocket-write").apply { isDaemon = true }
+                    }
+                }
                 emit("open", null)
                 promise.resolve(null)
 
@@ -85,11 +99,40 @@ class StiqSocketModule(private val reactContext: ReactApplicationContext) :
 
     @ReactMethod
     fun send(message: String, promise: Promise) {
+        val id = connId.get()
+        val exec: ExecutorService
+        val o: OutputStream
+        synchronized(writeLock) {
+            val w = writer
+            val cur = out
+            if (w == null || cur == null) { promise.reject("WS_CLOSED", "socket not open"); return }
+            exec = w
+            o = cur
+        }
+        // Enqueue the mask+write on the per-connection writer thread (preserves frame order) and
+        // resolve immediately. The blocking socket write no longer stalls the bridge thread; a
+        // write failure surfaces through the existing error/close event path, exactly as a dead
+        // socket already does — the JS side ignores the send() resolution and reacts to events.
         try {
-            val o = out ?: run { promise.reject("WS_CLOSED", "socket not open"); return }
-            writeFrame(o, 0x1, message.toByteArray(Charsets.UTF_8))
+            exec.execute {
+                try {
+                    writeFrame(o, 0x1, message.toByteArray(Charsets.UTF_8))
+                } catch (e: Exception) {
+                    if (connId.get() == id) {
+                        emit("error", e.message ?: "send failed")
+                        // We're ON the writer thread — tear the socket down directly rather than
+                        // via closeSocketQuietly() (which would awaitTermination on ourselves).
+                        synchronized(writeLock) {
+                            try { socket?.close() } catch (_: Exception) {}
+                            socket = null
+                            out = null
+                        }
+                    }
+                }
+            }
             promise.resolve(null)
         } catch (e: Exception) {
+            // Executor rejected (already shut down between the guard and here) → socket is gone.
             promise.reject("WS_CLOSED", e.message ?: "send failed")
         }
     }
@@ -233,6 +276,18 @@ class StiqSocketModule(private val reactContext: ReactApplicationContext) :
     }
 
     private fun closeSocketQuietly() {
+        // Detach the writer under the lock, then drain it OUTSIDE the lock so queued frames
+        // (masked + written on the writer thread, which also grabs writeLock) aren't lost and can't
+        // deadlock against us. Only after the queue drains do we close the underlying socket.
+        val w: ExecutorService?
+        synchronized(writeLock) {
+            w = writer
+            writer = null
+        }
+        if (w != null) {
+            w.shutdown() // no new frames accepted; already-queued frames still run
+            try { w.awaitTermination(2, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Exception) {}
+        }
         synchronized(writeLock) {
             try { socket?.close() } catch (_: Exception) {}
             socket = null
