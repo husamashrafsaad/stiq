@@ -8,12 +8,22 @@
 import {NativeModules, PermissionsAndroid, Platform} from 'react-native';
 import {MAX_VOICE_BYTES, MAX_VOICE_SECONDS, base64ByteLength, type VoiceMessage} from '../feed/voice';
 
+interface ImportedAudio {
+  base64: string;
+  mime: string;
+  durationSec: number;
+  size: number;
+}
+
 interface StiqAudioNative {
   startRecording(): Promise<void>;
   stopRecording(): Promise<{base64: string; mime: string; durationSec: number; size: number}>;
   cancelRecording(): Promise<void>;
   playBase64(base64: string): Promise<void>;
   stopPlayback(): Promise<void>;
+  /** Open the system audio picker; resolves the chosen clip, or null when the user cancels. Absent
+   *  on native builds that predate the upload feature (feature-detect via voiceImportSupported). */
+  importAudio?(): Promise<ImportedAudio | null>;
 }
 
 function native(): StiqAudioNative | undefined {
@@ -23,6 +33,11 @@ function native(): StiqAudioNative | undefined {
 /** True when the native audio module is linked (voice can be recorded/played on this build). */
 export function voiceSupported(): boolean {
   return !!native();
+}
+
+/** True when this build's native module can import an audio file (upload-a-clip is offered only then). */
+export function voiceImportSupported(): boolean {
+  return typeof native()?.importAudio === 'function';
 }
 
 /** Ask for microphone permission (Android runtime). Returns true when granted. */
@@ -66,6 +81,25 @@ export async function stopRecording(): Promise<VoiceMessage> {
     throw new Error(`clip too long — keep it under ${MAX_VOICE_SECONDS}s`);
   }
   return {audioBase64: base64, mimeType: mime, durationSec};
+}
+
+/**
+ * Let the user pick an audio file from the device and return it as a VoiceMessage, or null if they
+ * cancel. Rejects (with a message safe to surface) if the clip exceeds the inline size cap — the
+ * caller should show it and let the user pick a shorter clip.
+ */
+export async function importVoiceFile(): Promise<VoiceMessage | null> {
+  const mod = native();
+  if (!mod || typeof mod.importAudio !== 'function') {
+    throw new Error('audio import is not available on this build');
+  }
+  const res = await mod.importAudio();
+  if (!res) return null; // cancelled
+  if (base64ByteLength(res.base64) > MAX_VOICE_BYTES) {
+    throw new Error(`that file is too long — keep voice clips under ~${Math.round(MAX_VOICE_BYTES / 1024)} KB`);
+  }
+  const mime = res.mime && res.mime.startsWith('audio/') ? res.mime : 'audio/mp4';
+  return {audioBase64: res.base64, mimeType: mime, durationSec: Math.max(0, Math.round(res.durationSec || 0))};
 }
 
 /** Discard an in-progress recording. */

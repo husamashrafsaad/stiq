@@ -8,6 +8,11 @@ const THEME: RichEditorTheme = {
   accent: '#4f8eec',
   border: '#2c2c2e',
   code: '#9ec6ff',
+  surfaceAlt: '#161618',
+  accentSoft: 'rgba(79,142,236,0.18)',
+  link: '#9ec6ff',
+  onAccent: '#ffffff',
+  textSecondary: '#98989e',
   padX: 14,
   padY: 12,
 };
@@ -121,6 +126,26 @@ describe('richEditorHtml', () => {
     expect(css).toContain('#ed ul, #ed ol { margin: 0 0 0.6em; padding-inline-start: 1.4em; }');
     expect(css).toContain('border-inline-start: 3px solid');
     expect(css).not.toMatch(/#ed ul, #ed ol \{[^}]*padding-left/);
+  });
+
+  it('renders inline media chips per-type so the composer preview echoes the published (feed) chip', () => {
+    // The single muted pill is gone: a chip now carries a type class + inner structure that mirrors
+    // its feed renderer — a picture = accent-soft tile + ▦ + label (PictureChip); a voice clip = an
+    // accent disc with a border-drawn play triangle + a mini waveform + duration (VoicePlayer).
+    expect(html).toContain('function chipParts');
+    expect(html).toContain("span.className = 'chip ' + p.type;");
+    expect(html).toContain('function fmtDur'); // voice duration, parsed from the token
+    // Per-type CSS hooks.
+    expect(html).toContain('#ed .chip.pic .ci');
+    expect(html).toContain('#ed .chip.voice .ci');
+    expect(html).toContain('#ed .chip.voice .tri'); // play triangle drawn from borders (centered)
+    expect(html).toContain('#ed .chip.voice .wf');  // mini waveform
+    // The chip ground is the feed surface (surfaceAlt), laid out as an icon+label row — not the old
+    // baseline pill on `surface` with muted text. Its internal order is pinned LTR (RTL-safe).
+    const css = html.slice(0, html.indexOf('</style>')).replace(/\s+/g, ' ');
+    expect(css).toMatch(/#ed \.chip \{[^}]*display: inline-flex;[^}]*direction: ltr;[^}]*background: #161618;/);
+    // chipHtml (markdown→html path) also emits the type class + structure, not a bare label pill.
+    expect(html).toContain('<span class="chip \' + p.type + \'"');
   });
 
   it('the embedded page script parses (guards the WebView editor against a syntax error)', () => {
