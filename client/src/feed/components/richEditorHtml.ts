@@ -75,47 +75,52 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     display: flex; flex-direction: column; height: 100%;
     -webkit-text-size-adjust: 100%;
   }
-  /* The selection bubble is the ONLY formatting surface — HIDDEN by default, revealed only while
-     text is selected (see selectionchange below). It's a fixed overlay pinned to the TOP edge —
-     deliberately far from the selection (which sits mid-text) so the OS's copy/paste bubble never
-     covers it. Two rows: a clipboard row (Copy · Cut · Paste · Select all) that replaces the OS
-     menu, and a formatting row (Body▾ · B I U · </> · 🔗 · T✕ Clear). No PRE, no strikethrough. */
+  /* The selection bubble is the ONLY formatting surface, and it FLOATS over the selected text —
+     exactly where the OS copy/paste bubble used to appear (that native toolbar is now suppressed, so
+     nothing collides with it). Hidden by default; on a non-empty selection, positionBubble() shows it
+     centered just ABOVE the selection (flipping BELOW when there's no headroom) by setting left/top
+     inline. A single compact ICON row, grouped by hairline separators:
+       clipboard (Copy Cut Paste) . B I U . Clear (T-x) . H2 H3 quote
+     No strikethrough (the dialect has no ~~), no PRE. */
   #bar {
-    display: none; flex-direction: column; align-items: stretch; gap: 5px;
-    padding: 7px 8px; background: ${t.surface};
-    border-bottom: 1px solid ${t.border};
-    position: fixed; top: 0; left: 0; right: 0; z-index: 5;
-    box-shadow: 0 2px 10px rgba(0,0,0,0.4);
+    display: none; position: fixed; top: 0; left: 0; z-index: 30;
+    flex-direction: row; align-items: center; gap: 0;
+    padding: 4px; background: ${t.surface};
+    border: 1px solid ${t.border}; border-radius: 12px;
+    box-shadow: 0 6px 20px rgba(0,0,0,0.45);
+    max-width: calc(100vw - 12px);
+    overflow-x: auto; overflow-y: hidden; white-space: nowrap;
+    -webkit-overflow-scrolling: touch;
   }
   #bar.sel { display: flex; }
-  #clipRow, #fmtRow { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+  #bar::-webkit-scrollbar { height: 0; width: 0; }
   #bar button {
-    min-width: 32px; height: 30px; padding: 0 8px;
-    border: 1px solid ${t.border}; border-radius: 8px;
-    background: ${t.bg}; color: ${t.text};
-    font-size: 14px; font-weight: 600; line-height: 1;
+    flex: none; min-width: 32px; height: 34px; padding: 0 6px; margin: 0;
+    border: none; border-radius: 8px;
+    background: transparent; color: ${t.text};
+    font-size: 15px; font-weight: 600; line-height: 1;
     display: inline-flex; align-items: center; justify-content: center;
     cursor: pointer; user-select: none; -webkit-user-select: none;
   }
-  #bar button:active { background: ${t.surface}; border-color: ${t.accent}; }
-  /* Active inline mark / current block chip reflects the selection's state. */
-  #bar button.on { background: ${t.accent}; border-color: ${t.accent}; color: #fff; }
-  #bar button.it { font-style: italic; }
-  #bar button.un { text-decoration: underline; }
-  #bar .sep { width: 1px; height: 20px; background: ${t.border}; margin: 0 2px; }
-  #styleBtn { min-width: auto; padding: 0 10px; }
-  /* Clear = a labelled reset chip, muted by default, accent on press (never red — it's a reset). */
-  #clearBtn { margin-left: auto; padding: 0 10px; font-size: 12.5px; color: ${t.muted}; }
-  #clearBtn:active { color: ${t.accent}; border-color: ${t.accent}; background: ${t.bg}; }
-  /* Block-style row, revealed by Body▾: Body · H2 · H3 · ❝ · • · 1. */
-  #blockRow { display: none; gap: 4px; }
-  #bar.blocks-open #blockRow { display: flex; flex-wrap: wrap; }
+  #bar button:active { background: ${t.bg}; }
+  /* Active inline mark / current block reflects the selection's state. */
+  #bar button.on { background: ${t.accent}; color: #fff; }
+  #bar button.b { font-weight: 800; }
+  #bar button.i { font-style: italic; }
+  #bar button.u { text-decoration: underline; }
+  #bar button.blk { font-size: 13px; }
+  #bar button.q { font-size: 19px; }
+  /* Clear = a monochrome T-with-x glyph (remove-formatting): an icon, not a word, between marks + blocks. */
+  #bar button.clr .cf { position: relative; font-weight: 800; }
+  #bar button.clr .cfx { font-size: 9px; font-weight: 700; vertical-align: super; margin-left: 0.5px; }
+  #bar .sep { flex: none; width: 1px; height: 20px; background: ${t.border}; margin: 0 3px; }
   #ed {
     flex: 1 1 auto; overflow-y: auto; padding: ${py}px ${px}px;
     outline: none; -webkit-user-select: text; user-select: text;
-    /* Keep text SELECTABLE but kill the OS long-press callout (iOS) — our bubble replaces it.
-       The native selection ActionMode (Android) is suppressed natively via the WebView's empty
-       menuItems prop (see RichEditor.tsx); this handles the iOS callout + link long-press. */
+    /* Keep text SELECTABLE but kill the OS long-press callout (iOS) — our floating bubble replaces
+       it. The Android selection ActionMode (Cut/Copy/Paste) is killed natively by the wrapping
+       StiqNoCabView, which returns null from startActionModeForChild (see RichEditor.tsx /
+       NoCabView.kt); this rule handles the iOS callout + link long-press. */
     -webkit-touch-callout: none;
     word-wrap: break-word; overflow-wrap: break-word;
   }
@@ -153,31 +158,20 @@ export function richEditorHtml(theme: RichEditorTheme): string {
 </style>
 </head>
 <body>
-  <div id="bar">
-    <div id="clipRow">
-      <button data-cmd="copy" title="Copy">Copy</button>
-      <button data-cmd="cut" title="Cut">Cut</button>
-      <button data-cmd="paste" title="Paste">Paste</button>
-      <button data-cmd="selectAll" title="Select all">Select all</button>
-    </div>
-    <div id="fmtRow">
-      <button id="styleBtn" data-role="style" title="Text style">Body &#9662;</button>
-      <span class="sep"></span>
-      <button data-cmd="bold" title="Bold"><b>B</b></button>
-      <button data-cmd="italic" class="it" title="Italic">I</button>
-      <button data-cmd="underline" class="un" title="Underline">U</button>
-      <button data-cmd="code" title="Inline code">&lt;/&gt;</button>
-      <button data-cmd="link" title="Link">&#128279;</button>
-      <button id="clearBtn" data-cmd="clear" title="Remove formatting">T&#10005; Clear</button>
-    </div>
-    <div id="blockRow">
-      <button data-block="paragraph" title="Body">Body</button>
-      <button data-block="h2" title="Heading 2">H2</button>
-      <button data-block="h3" title="Heading 3">H3</button>
-      <button data-block="quote" title="Quote">&#10078;</button>
-      <button data-block="bullet" title="Bullet list">&bull;</button>
-      <button data-block="number" title="Numbered list">1.</button>
-    </div>
+  <div id="bar" role="toolbar" aria-label="Formatting">
+    <button class="clip" data-cmd="copy" title="Copy" aria-label="Copy">&#128203;</button>
+    <button class="clip" data-cmd="cut" title="Cut" aria-label="Cut">&#9986;&#65039;</button>
+    <button class="clip" data-cmd="paste" title="Paste" aria-label="Paste">&#128229;</button>
+    <span class="sep"></span>
+    <button class="b" data-cmd="bold" title="Bold" aria-label="Bold">B</button>
+    <button class="i" data-cmd="italic" title="Italic" aria-label="Italic">I</button>
+    <button class="u" data-cmd="underline" title="Underline" aria-label="Underline">U</button>
+    <span class="sep"></span>
+    <button class="clr" data-cmd="clear" title="Clear formatting" aria-label="Clear formatting"><span class="cf">T<span class="cfx">&#10005;</span></span></button>
+    <span class="sep"></span>
+    <button class="blk" data-block="h2" title="Heading 2" aria-label="Heading 2">H2</button>
+    <button class="blk" data-block="h3" title="Heading 3" aria-label="Heading 3">H3</button>
+    <button class="blk q" data-block="quote" title="Quote" aria-label="Quote">&#10077;</button>
   </div>
   <div id="ed" contenteditable="true" data-ph=""></div>
 <script>
@@ -582,8 +576,10 @@ export function richEditorHtml(theme: RichEditorTheme): string {
       case 'paste': post({ type: 'clip', op: 'paste' }); return;   // RN reads the OS clipboard → insertText
       default: return;
     }
-    refreshStates();
+    // Reposition after the edit: Clear can turn a heading/list back into Body, reflowing the line the
+    // floating bubble is anchored to. updateToolbar() re-measures (and refreshes the active states).
     scheduleChange();
+    updateToolbar();
   }
 
   // ── clipboard: route through RN's native clipboard (WebView execCommand('paste') is blocked and
@@ -690,9 +686,12 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   }
 
   // ── reflect active inline marks + the current block onto the bubble ──────────
-  var styleBtn = null, blockRow = null;
   function markOn(cmd, on) {
     var b = bar.querySelector('button[data-cmd="' + cmd + '"]');
+    if (b) { if (on) b.classList.add('on'); else b.classList.remove('on'); }
+  }
+  function blockOn(name, on) {
+    var b = bar.querySelector('button[data-block="' + name + '"]');
     if (b) { if (on) b.classList.add('on'); else b.classList.remove('on'); }
   }
   function refreshStates() {
@@ -701,24 +700,26 @@ export function richEditorHtml(theme: RichEditorTheme): string {
       markOn('italic', document.queryCommandState('italic'));
       markOn('underline', document.queryCommandState('underline'));
     } catch (e) {}
+    // Light up whichever block button (H2 / H3 / quote) the selection currently sits in.
     var blk = currentBlock();
     var tag = blk ? blk.tagName : 'P';
-    var label = 'Body';
-    if (tag === 'H2') label = 'H2';
-    else if (tag === 'H3') label = 'H3';
-    else if (tag === 'BLOCKQUOTE') label = 'Quote';
-    else if (tag === 'UL' || tag === 'OL') label = 'List';
-    if (styleBtn) styleBtn.innerHTML = label + ' \\u25BE';
-    // highlight the matching block-row button
-    if (blockRow) {
-      var want = tag === 'H2' ? 'h2' : tag === 'H3' ? 'h3' : tag === 'BLOCKQUOTE' ? 'quote'
-        : tag === 'UL' ? 'bullet' : tag === 'OL' ? 'number' : 'paragraph';
-      var bb = blockRow.querySelectorAll('button');
-      for (var i = 0; i < bb.length; i++) {
-        if (bb[i].getAttribute('data-block') === want) bb[i].classList.add('on');
-        else bb[i].classList.remove('on');
-      }
-    }
+    blockOn('h2', tag === 'H2');
+    blockOn('h3', tag === 'H3');
+    blockOn('quote', tag === 'BLOCKQUOTE');
+  }
+
+  // Apply/toggle a block style from the bubble. Tapping the button for the block the caret is
+  // already in reverts to Body — a real toggle, like the inline marks (plain formatBlock never
+  // toggles back on its own). Then re-measure so the floating bubble tracks the reflowed line.
+  function applyBlock(name) {
+    var target = name === 'h2' ? 'H2' : name === 'h3' ? 'H3' : name === 'quote' ? 'BLOCKQUOTE' : 'P';
+    var blk = currentBlock();
+    var cur = blk ? blk.tagName : 'P';
+    if (cur === target) { exec('formatBlock', '<p>'); }
+    else if (name === 'quote') { exec('formatBlock', '<blockquote>'); }
+    else { exec('formatBlock', '<' + name + '>'); }
+    scheduleChange();
+    updateToolbar();
   }
 
   // Insert a chip (embed/voice token) at the caret.
@@ -805,8 +806,6 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   document.addEventListener('message', onHostMessage);
 
   // ── local UI wiring ────────────────────────────────────────────────────────
-  styleBtn = document.getElementById('styleBtn');
-  blockRow = document.getElementById('blockRow');
   bar.addEventListener('mousedown', function (e) {
     var b = e.target && e.target.closest ? e.target.closest('button') : null;
     if (b) e.preventDefault(); // keep the editor selection while tapping the toolbar
@@ -815,44 +814,68 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     var b = e.target && e.target.closest ? e.target.closest('button') : null;
     if (!b) return;
     e.preventDefault();
-    // Three button kinds: Aa▾ toggles the block-style row; a block button applies + closes it;
-    // everything else is an inline/insert command.
-    if (b.getAttribute('data-role') === 'style') {
-      bar.classList.toggle('blocks-open');
-      return;
-    }
+    // Two button kinds: a block button (H2/H3/quote) toggles that block style; everything else is an
+    // inline mark (B/I/U/clear) or a clipboard action (copy/cut/paste).
     var block = b.getAttribute('data-block');
-    if (block) {
-      runCommand(block);
-      bar.classList.remove('blocks-open');
-      return;
-    }
+    if (block) { applyBlock(block); return; }
     runCommand(b.getAttribute('data-cmd'));
   });
   ed.addEventListener('input', scheduleChange);
   ed.addEventListener('keyup', function () { reportHeight(); });
   window.addEventListener('resize', reportHeight);
 
-  // No.7: the formatting bar is shown ONLY while a non-empty selection is active inside the editor,
-  // and hidden the moment the selection collapses or focus leaves. The bar's mousedown handler above
-  // preventDefaults, so tapping a format button keeps the selection (and the bar) alive.
+  // Float the bubble centered just ABOVE the selection, flipping BELOW when there's no headroom and
+  // clamping within the viewport — the geometry the OS bubble used. Coordinates are viewport px
+  // (getBoundingClientRect) and the bar is position:fixed, so both share one frame; #ed scrolling is
+  // handled by re-running updateToolbar on scroll. Must run AFTER the bar is display:flex so its
+  // measured width/height are real.
+  function positionBubble(r) {
+    var rect = r.getBoundingClientRect();
+    if (!rect || (!rect.width && !rect.height)) return false;
+    var bw = bar.offsetWidth, bh = bar.offsetHeight;
+    var vw = document.documentElement.clientWidth || window.innerWidth || 0;
+    var vh = document.documentElement.clientHeight || window.innerHeight || 0;
+    var left = rect.left + rect.width / 2 - bw / 2;
+    if (left > vw - bw - 6) left = vw - bw - 6;
+    if (left < 6) left = 6;                       // also wins when bw > viewport (pinned left, scrolls)
+    var top = rect.top - bh - 8;                  // above the selection…
+    if (top < 6) top = rect.bottom + 8;           // …or below it when the top is too tight
+    if (top > vh - bh - 6) top = Math.max(6, vh - bh - 6);
+    bar.style.left = left + 'px';
+    bar.style.top = top + 'px';
+    return true;
+  }
+
+  // The bubble is shown ONLY while a non-empty selection is active inside the editor, and hidden the
+  // moment the selection collapses or focus leaves. The bar's mousedown handler above preventDefaults,
+  // so tapping a format button keeps the selection (and the bar) alive.
   function updateToolbar() {
-    var show = false;
     var sel = window.getSelection();
+    var r = null;
     if (sel && sel.rangeCount && !sel.isCollapsed) {
-      var r = sel.getRangeAt(0);
-      if (ed.contains(r.startContainer) && ed.contains(r.endContainer) &&
+      var rr = sel.getRangeAt(0);
+      if (ed.contains(rr.startContainer) && ed.contains(rr.endContainer) &&
           String(sel).replace(/\\s/g, '').length > 0) {
-        show = true;
+        r = rr;
       }
     }
-    if (show) { bar.classList.add('sel'); refreshStates(); }
-    else { bar.classList.remove('sel'); bar.classList.remove('blocks-open'); }
+    if (r) {
+      bar.classList.add('sel');   // display:flex first so positionBubble can measure the bar
+      refreshStates();
+      if (!positionBubble(r)) bar.classList.remove('sel');
+    } else {
+      bar.classList.remove('sel');
+    }
   }
-  // Drive visibility purely off selectionchange: collapsing the selection (tapping elsewhere in the
-  // text) hides the bar. We deliberately do NOT hide on 'blur' — on touch WebViews a format-button
-  // tap can transiently blur the editor, and hiding the bar mid-tap would swallow the button press.
+  // Drive visibility off selectionchange: collapsing the selection (tapping elsewhere in the text)
+  // hides the bar. We deliberately do NOT hide on 'blur' — on touch WebViews a format-button tap can
+  // transiently blur the editor, and hiding the bar mid-tap would swallow the button press. Also
+  // reposition as the editor or window scrolls so the bubble stays glued to the selected text.
   document.addEventListener('selectionchange', updateToolbar);
+  function repositionIfShown() { if (bar.classList.contains('sel')) updateToolbar(); }
+  ed.addEventListener('scroll', repositionIfShown);
+  window.addEventListener('scroll', repositionIfShown, true);
+  window.addEventListener('resize', repositionIfShown);
 
   // ── ready ──────────────────────────────────────────────────────────────────
   lastMd = '';

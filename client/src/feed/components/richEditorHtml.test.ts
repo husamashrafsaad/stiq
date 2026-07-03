@@ -15,40 +15,57 @@ const THEME: RichEditorTheme = {
 describe('richEditorHtml', () => {
   const html = richEditorHtml(THEME);
 
-  it('embeds the reworked selection bubble: Aa block toggle, Clear, no PRE/H1 buttons', () => {
-    expect(html).toContain('id="styleBtn"');
-    expect(html).toContain('id="clearBtn"');
-    expect(html).toContain('id="blockRow"');
+  it('is a single compact icon row: clipboard · B I U · Clear · H2 H3 quote (no PRE/strike/lists)', () => {
+    // Inline marks + Clear.
+    expect(html).toContain('data-cmd="bold"');
+    expect(html).toContain('data-cmd="italic"');
+    expect(html).toContain('data-cmd="underline"');
     expect(html).toContain('data-cmd="clear"');
-    // The block-style row offers Body/H2/H3/quote/bullet/number — but never a PRE code block.
-    expect(html).toContain('data-block="paragraph"');
+    // Block toggles are DIRECT icon buttons now (H2 / H3 / quote) — no Body▾ dropdown, no lists.
+    expect(html).toContain('data-block="h2"');
+    expect(html).toContain('data-block="h3"');
+    expect(html).toContain('data-block="quote"');
+    expect(html).not.toContain('data-block="bullet"');
+    expect(html).not.toContain('data-block="number"');
+    // The old two-row / Body▾ scaffolding is gone.
+    expect(html).not.toContain('id="styleBtn"');
+    expect(html).not.toContain('id="clipRow"');
+    expect(html).not.toContain('id="fmtRow"');
+    expect(html).not.toContain('id="blockRow"');
+    // Strikethrough stays absent (the dialect has no ~~); the editor never emits a PRE code block.
+    expect(html).not.toContain('data-cmd="strike"');
     expect(html).not.toContain('&lt;pre&gt;');
-    expect(html).not.toContain('data-cmd="divider"'); // divider dropped from the bubble
   });
 
-  it('bubble is two clean rows (clipboard + formatting), no strikethrough', () => {
-    // Row 1 = clipboard actions, Row 2 = formatting — a deliberate two-row menu, not a wrap.
-    expect(html).toContain('id="clipRow"');
-    expect(html).toContain('id="fmtRow"');
-    // Strikethrough is intentionally absent (the app's Markdown dialect has no ~~).
-    expect(html).not.toContain('data-cmd="strike"');
+  it('the bubble FLOATS over the selection (fixed, JS-positioned) instead of pinning to the top', () => {
+    // position:fixed + inline left/top set by positionBubble() = a bubble that tracks the selection.
+    expect(html.replace(/\s+/g, ' ')).toContain('#bar { display: none; position: fixed;');
+    expect(html).toContain('function positionBubble');
+    expect(html).toContain('.sel { display: flex; }');
+    // Toggle-aware block styling: tapping the current block reverts to Body (a real toggle).
+    expect(html).toContain('function applyBlock');
+    // Repositions as the editor scrolls so it stays glued to the selected text.
+    expect(html).toContain("ed.addEventListener('scroll'");
+  });
+
+  it('carries the clipboard trio as icons and routes I/O through RN (Copy/Cut/Paste)', () => {
+    expect(html).toContain('data-cmd="copy"');
+    expect(html).toContain('data-cmd="cut"');
+    expect(html).toContain('data-cmd="paste"');
+    // Select-all was dropped from the compact bubble (not in the spec).
+    expect(html).not.toContain('data-cmd="selectAll"');
+    // Clipboard I/O is routed to RN (page posts a 'clip' message; RN answers paste via 'insertText').
+    expect(html).toContain("type: 'clip'");
+    expect(html).toContain("case 'insertText':");
   });
 
   it('editor padding is themeable so the composer body can align to the title gutter (no box)', () => {
     expect(richEditorHtml({...THEME, padX: 0}).replace(/\s+/g, ' ')).toContain('padding: 12px 0px');
   });
 
-  it('replaces the OS copy/paste menu: our bubble carries Copy/Cut/Paste/Select-all + callout suppressed', () => {
-    expect(html).toContain('data-cmd="copy"');
-    expect(html).toContain('data-cmd="cut"');
-    expect(html).toContain('data-cmd="paste"');
-    expect(html).toContain('data-cmd="selectAll"');
-    // The iOS long-press callout is suppressed on the editing surface; text stays selectable.
+  it('keeps text selectable while the OS callout is suppressed on the editing surface', () => {
     expect(html).toContain('-webkit-touch-callout: none');
     expect(html).toContain('user-select: text');
-    // Clipboard I/O is routed to RN (page posts a 'clip' message; RN answers paste via 'insertText').
-    expect(html).toContain("type: 'clip'");
-    expect(html).toContain("case 'insertText':");
   });
 
   it('clipboard hardening: chip-safe copy/cut, control-char strip, paste size clamp, at-caret collapse', () => {
