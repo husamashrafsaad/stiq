@@ -10,6 +10,7 @@
  * Mirrored in memory after first load so the picker can read synchronously while rendering.
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import {nip19} from 'nostr-tools';
 
 const KEY = 'stiq.savedEmbeds';
 const MAX = 50; // newest-first cap so the picker stays small
@@ -49,6 +50,21 @@ export function listSavedEmbeds(): SavedEmbed[] {
 
 export function isEmbedSaved(id: string): boolean {
   return _list.some(e => e.id === id);
+}
+
+/**
+ * The `nostr:nevent…` URI for a saved reference — appended to a draft, it renders as a REFERENCED
+ * card (via NostrLinkPreview). Falls back to a bare `nostr:<id>` if nevent encoding throws. Shared by
+ * every composer surface so "embed a post" behaves identically in channels, groups, DMs, and comments.
+ */
+export function savedEmbedUri(item: Pick<SavedEmbed, 'id' | 'pubkey'>): string {
+  try { return `nostr:${nip19.neventEncode({id: item.id, author: item.pubkey})}`; }
+  catch { return `nostr:${item.id}`; }
+}
+
+/** Uppercase row label for a saved reference (REFERENCED COMMENT for kind-1111, else REFERENCED POST). */
+export function savedEmbedLabel(item: Pick<SavedEmbed, 'kind'>): string {
+  return item.kind === 1111 ? 'REFERENCED COMMENT' : 'REFERENCED POST';
 }
 
 /** Save a reference (no-op if already saved). Returns true if it was newly added. */

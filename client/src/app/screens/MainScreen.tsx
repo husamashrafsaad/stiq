@@ -1618,6 +1618,7 @@ export function MainScreen({
               <CommentComposer
                 placeholder={replyTarget ? `Reply to comment…` : 'Add a comment…'}
                 submitLabel={replyTarget ? 'Reply' : 'Comment'}
+                onGetEvent={onGetEvent}
                 onSubmit={text => {
                   const parent = replyTarget
                     ? {id: replyTarget.event.id, pubkey: replyTarget.event.pubkey, kind: replyTarget.event.kind}

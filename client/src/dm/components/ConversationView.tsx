@@ -8,10 +8,10 @@
  * `ChatBubble` primitive so DMs and group chats share exactly one bubble implementation.
  */
 import React, {useEffect, useMemo, useRef, useState} from 'react';
-import {Alert, Modal, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
+import {Modal, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
 import {nip19} from 'nostr-tools';
 import {decodeNameHeader} from '../../profile/displayName';
-import {ensureSavedEmbedsLoaded, listSavedEmbeds, type SavedEmbed} from '../../channels/savedEmbeds';
+import {ensureSavedEmbedsLoaded, listSavedEmbeds, savedEmbedLabel, type SavedEmbed} from '../../channels/savedEmbeds';
 import {dmMuteId, isSourceMuted, toggleMute} from '../../notifications/notifications';
 import {blockPeer, unblockPeer, useBlocklist} from '../blocklist';
 import type {Conversation} from '../conversations';
@@ -26,6 +26,8 @@ import {ALL_TIME, filterByTime, selectionToRange, type TimeSelection} from '../.
 import {ChatBubble, QuotedReply, SwipeToReply, shortNpub} from '../../channels/components/primitives';
 import {ReactionBar} from '../../channels/components/ReactionPicker';
 import {VoiceComposer} from '../../feed/components/VoiceComposer';
+import {MessageComposer} from '../../feed/components/MessageComposer';
+import {FullMessageEditor, type FullMessageEditorEmbed} from '../../feed/components/FullMessageEditor';
 import {encodeInlineVoice, inlineVoiceSummary} from '../../feed/voice';
 import type {DraftStoreApi, DraftLocation} from '../../feed/drafts';
 import {useInProgressDraft} from '../../feed/useInProgressDraft';
@@ -113,6 +115,7 @@ export function ConversationView({
   const scrollRef = useRef<ScrollView>(null);
   const jump = useReturnToLatest('bottom');
   const [savedOpen, setSavedOpen] = useState(false);
+  const [editorOpen, setEditorOpen] = useState(false);
   const [savedVer, setSavedVer] = useState(0);
   useEffect(() => { void ensureSavedEmbedsLoaded().then(() => setSavedVer(v => v + 1)); }, []);
   const saved: SavedEmbed[] = useMemo(() => listSavedEmbeds().slice(), [savedVer, savedOpen]);
@@ -123,6 +126,20 @@ export function ConversationView({
     setDraft(prev => (prev.trim() ? `${prev.trimEnd()}\n${uri}` : uri));
     setSavedOpen(false);
   };
+  // The same saved posts, shaped for the full editor's embed picker (`+` → Expand to editor).
+  const editorEmbeds: FullMessageEditorEmbed[] = useMemo(
+    () => saved.map(item => {
+      const summary = onGetEvent?.(item.id) as {name?: string; content?: string} | null | undefined;
+      return {
+        id: item.id,
+        pubkey: item.pubkey,
+        label: savedEmbedLabel(item),
+        title: summary?.name?.trim() || 'Saved post',
+        snippet: decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim(),
+      };
+    }),
+    [saved, onGetEvent],
+  );
   const muteId = dmMuteId(conversation.peer);
 
   useEffect(() => {
@@ -310,31 +327,17 @@ export function ConversationView({
             <QuotedReply name={replyingTo.name} text={replyingTo.text} onClose={() => setReplyingTo(null)} />
           </View>
         )}
-        <View style={s.composer}>
-          <Pressable
-            style={s.savedBtn}
-            onPress={() => setSavedOpen(true)}
-            accessibilityLabel="embed-saved">
-            <Text style={s.savedBtnText}>🔖</Text>
-          </Pressable>
-          <TextInput
-            style={s.input}
-            value={draft}
-            onChangeText={v => { setDraft(v); slot.persist(v); }}
-            placeholder="Message…"
-            placeholderTextColor={colors.textMuted}
-            multiline
-            blurOnSubmit={false}
-          />
-          {allowVoice && (
-            <Pressable style={s.savedBtn} onPress={() => setVoiceOpen(true)} accessibilityLabel="record voice message">
-              <Text style={s.savedBtnText}>🎙️</Text>
-            </Pressable>
-          )}
-          <Pressable style={s.sendBtn} onPress={send} accessibilityLabel="send-dm">
-            <Text style={s.sendBtnText}>↑</Text>
-          </Pressable>
-        </View>
+        <MessageComposer
+          value={draft}
+          onChangeText={v => { setDraft(v); slot.persist(v); }}
+          placeholder="Message…"
+          onSend={send}
+          onEmbed={() => setSavedOpen(true)}
+          onExpand={() => setEditorOpen(true)}
+          onRecordVoice={allowVoice ? () => setVoiceOpen(true) : undefined}
+          accessibilitySend="send-dm"
+          accessibilityVoice="record voice message"
+        />
         {allowVoice && (
           <VoiceComposer
             visible={voiceOpen}
@@ -345,6 +348,16 @@ export function ConversationView({
             }}
           />
         )}
+        <FullMessageEditor
+          visible={editorOpen}
+          onClose={() => setEditorOpen(false)}
+          title={name}
+          value={draft}
+          allowVoice={allowVoice}
+          onChangeDraft={v => { setDraft(v); slot.persist(v); }}
+          onSubmit={text => { onSend(text, replyingTo?.id); setReplyingTo(null); slot.clear(); setDraft(''); }}
+          savedEmbeds={editorEmbeds}
+        />
         </View>
       )}
 
@@ -578,25 +591,6 @@ const s = StyleSheet.create({
 
   // Composer
   replyBar: {paddingHorizontal: 12, paddingTop: 8, borderTopWidth: 1, borderTopColor: colors.border},
-  composer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: space.sm,
-    padding: space.sm,
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
-  },
-  savedBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.borderLight,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  savedBtnText: {fontSize: 16},
   // ── saved-embed picker (two cards over a scrim, 16px radius) ──
   savedWrap: {position: 'absolute', left: 10, right: 10, bottom: 14},
   savedCard: {maxHeight: '70%', backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, overflow: 'hidden', marginBottom: 8},
@@ -617,26 +611,6 @@ const s = StyleSheet.create({
   reactorRow: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 16, paddingVertical: 9, borderBottomWidth: 1, borderBottomColor: colors.border},
   reactorName: {flex: 1, minWidth: 0, color: colors.textPrimary, fontSize: 15},
   reactorEmoji: {fontSize: 18},
-  input: {
-    flex: 1,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radius.pill,
-    paddingVertical: 9,
-    paddingHorizontal: 14,
-    color: colors.textPrimary,
-    fontSize: 15,
-  },
-  sendBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: colors.accent,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  sendBtnText: {color: colors.onAccent, fontSize: 18, fontWeight: weight.bold},
 
   // Blocked footer
   blockedFooter: {

@@ -45,6 +45,9 @@ export {VoteBar, type VoteBarProps} from './components/VoteBar';
 export {CommentItem, type CommentItemProps} from './components/CommentItem';
 export {ThreadView, type ThreadViewProps} from './components/ThreadView';
 export {CommentComposer, type CommentComposerProps} from './components/CommentComposer';
+export {MessageComposer, type MessageComposerProps} from './components/MessageComposer';
+export {SavedEmbedSheet} from './components/SavedEmbedSheet';
+export {FullMessageEditor, type FullMessageEditorEmbed} from './components/FullMessageEditor';
 export {
   sortFeed,
   arrangeFeed,
