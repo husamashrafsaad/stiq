@@ -619,12 +619,7 @@ export function ComposerScreen({
                     <Icon name="🔖" size={15} />
                     <Text style={s.insertChipText}>Embed</Text>
                   </Pressable>
-                  {/* Paste at the caret — reachable with no selection (the selection bubble is hidden
-                      then). Reads the OS clipboard on the RN side and inserts it as plain text. */}
-                  <Pressable style={s.insertChip} onPress={() => edRef.current?.paste()}>
-                    <Icon name="📋" size={15} />
-                    <Text style={s.insertChipText}>Paste</Text>
-                  </Pressable>
+                  {/* Paste lives in the selection bubble (Copy/Cut/Paste), not here. */}
                   {allowVoice && (
                     <Pressable style={s.insertChip} onPress={() => setVoiceOpen(true)}>
                       <Icon name="🎙️" size={15} />

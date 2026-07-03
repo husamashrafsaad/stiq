@@ -144,11 +144,14 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   #ed h2 { font-size: 1.25em; font-weight: 700; margin: 0.4em 0 0.3em; }
   #ed h3 { font-size: 1.08em; font-weight: 600; margin: 0.4em 0 0.3em; }
   #ed p { margin: 0 0 0.6em; }
-  #ed ul, #ed ol { margin: 0 0 0.6em; padding-left: 1.4em; }
+  /* Logical (inline-start) padding/border so lists + quotes flip with each block's dir="auto"
+     direction (set by syncDir): Arabic bullets/numbers and the quote bar sit on the RIGHT, English
+     on the LEFT. Physical padding-left/border-left would strand them on the left in RTL. */
+  #ed ul, #ed ol { margin: 0 0 0.6em; padding-inline-start: 1.4em; }
   #ed li { margin: 0.1em 0; }
   #ed blockquote {
-    margin: 0 0 0.6em; padding: 2px 0 2px 12px;
-    border-left: 3px solid ${t.accent}; color: ${t.muted};
+    margin: 0 0 0.6em; padding: 2px 0; padding-inline-start: 12px;
+    border-inline-start: 3px solid ${t.accent}; color: ${t.muted};
   }
   #ed hr {
     border: none; border-top: 1px solid ${t.border};
@@ -218,8 +221,24 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     lastMd = md;
     post({ type: 'change', md: md });
   }
+  // Arabic RTL for the block chrome that unicode-bidi:plaintext CAN'T fix: list bullets/numbers and
+  // the blockquote bar. Those follow the element's CSS direction, which plaintext leaves as ltr, so we
+  // set dir="auto" on the list/quote CONTAINERS to make direction follow their first strong character
+  // (Arabic → rtl → markers/bar on the RIGHT; English → ltr → left). Text alignment of ordinary
+  // paragraphs/headings/list-items is already handled by plaintext, so they get NO dir here — and that
+  // is deliberate: HTML's dir=auto ignores the subtree of any descendant that itself carries a dir
+  // attribute, so dir-ing a container's own text child (a <li>, or the <p> markdownToHtml nests inside
+  // a <blockquote>) would starve the container of strong characters and leave it stuck LTR. Only the
+  // containers get dir; their text children inherit direction from them.
+  function syncDir(root) {
+    var blocks = root.querySelectorAll('ul, ol, blockquote');
+    for (var i = 0; i < blocks.length; i++) {
+      if (blocks[i].getAttribute('dir') !== 'auto') blocks[i].setAttribute('dir', 'auto');
+    }
+  }
   function scheduleChange() {
     if (applying) return;
+    syncDir(ed);            // keep block dirs current as the user types (cheap; a handful of blocks)
     if (changeTimer) clearTimeout(changeTimer);
     changeTimer = setTimeout(function () {
       changeTimer = 0; emitChange(); reportHeight();
@@ -624,25 +643,39 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     updateToolbar();
   }
 
-  // ── clipboard: route through RN's native clipboard (WebView execCommand('paste') is blocked and
-  //    navigator.clipboard is unreliable in a data: WebView). Copy/Cut SERIALIZE the selection to
-  //    markdown (via the same serializer the body uses) so inline marks AND embed/voice chip tokens
-  //    survive — chips carry their nostr:/[[voice:]] token only in a data-token attribute, so a
-  //    plain String(selection) would silently drop them (and Cut would then delete them for good).
-  //    Cut deletes the selection locally after capturing it. ──────────────────────────────────────
+  // ── clipboard: routed through RN's native clipboard (WebView execCommand('copy'|'cut'|'paste') is
+  //    unreliable/blocked in a data: WebView, and navigator.clipboard needs a permission we can't get
+  //    there). Copy/Cut put the selection's VISIBLE PLAIN TEXT on the OS clipboard — sel.toString() is
+  //    exactly what's on screen, so pasting into another app (or back here) is clean, with NO markdown
+  //    markers and no whitespace-trimming surprises. (Earlier this serialized to markdown to preserve
+  //    chip tokens, but that made an ordinary copy→paste round-trip show literal ** _ etc. — plain
+  //    text is what the user picked and what "just works".) Cut also removes the selection locally.
+  //    chipTokensIn() appends any embed/voice tokens in the selection so a copied reference still
+  //    carries its nostr:/[[voice:]] payload as plain text rather than only its human label. ─────────
+  function chipTokensIn(range) {
+    var frag = range.cloneContents();
+    var chips = frag.querySelectorAll ? frag.querySelectorAll('.chip') : [];
+    var toks = [];
+    for (var i = 0; i < chips.length; i++) {
+      var t = chips[i].getAttribute('data-token');
+      if (t) toks.push(t);
+    }
+    return toks;
+  }
   function clip(op) {
     var sel = window.getSelection();
     if (!sel || !sel.rangeCount || sel.isCollapsed) return;   // nothing selected → no-op
     var r = sel.getRangeAt(0);
     if (!ed.contains(r.commonAncestorContainer)) return;      // selection not in the editor
-    // cloneContents() + domToMarkdown captures marks, block breaks, and chip tokens losslessly.
-    var text = domToMarkdown(r.cloneContents());
-    if (!text) text = String(sel);                            // fallback for odd fragments
+    var text = sel.toString();                                // visible plain text (what the user sees)
+    var toks = chipTokensIn(r);
+    if (toks.length) text = (text ? text + '\\n' : '') + toks.join('\\n');
     if (!text) return;
     post({ type: 'clip', op: op, text: text });
     if (op === 'cut') {
       r.deleteContents();
       sel.removeAllRanges();
+      heldRange = null;   // the snapshot now points at removed nodes
       scheduleChange();
       reportHeight();
     }
@@ -652,6 +685,10 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   // atCaret=true (the Insert-bar Paste, which has no selection intent) collapses a lingering
   // non-collapsed selection to its end first, so it inserts rather than overwriting it.
   function insertText(text, atCaret) {
+    // Bubble Paste replaces the selection. The tap→RN-clipboard→insertText round-trip is async, so the
+    // live selection may have collapsed in the gap; restore the snapshot first so we overwrite the
+    // intended text (never for the caret-insert path, which deliberately keeps the caret where it is).
+    if (!atCaret) restoreHeld();
     // Strip control chars (keep \\t and \\n) — a NUL would collide with the code-span placeholder
     // sentinel used by markdownToHtml and corrupt re-parsing; other control chars are junk. Also
     // clamp the length so a poisoned multi-megabyte OS clipboard can't freeze the JS thread.
@@ -680,6 +717,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
       after.setStartAfter(lastNode); after.collapse(true);
       sel.removeAllRanges(); sel.addRange(after);
     }
+    heldRange = null;   // snapshot consumed by this paste
     scheduleChange();
     reportHeight();
   }
@@ -813,6 +851,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     try {
       // markdownToHtml only ever returns the safe element set; text is escaped within.
       ed.innerHTML = markdownToHtml(md);
+      syncDir(ed); // tag the freshly-parsed blocks (incl. lists/quotes from a draft) with dir="auto"
     } finally {
       applying = false;
     }

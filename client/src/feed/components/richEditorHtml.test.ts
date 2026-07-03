@@ -77,15 +77,21 @@ describe('richEditorHtml', () => {
     expect(html).toContain('user-select: text');
   });
 
-  it('clipboard hardening: chip-safe copy/cut, control-char strip, paste size clamp, at-caret collapse', () => {
-    // Copy/Cut serialize the selection (so embed/voice chip tokens survive) instead of String(sel).
-    expect(html).toContain('domToMarkdown(r.cloneContents())');
+  it('clipboard: plain-text copy/cut, chip tokens preserved, control-char strip, paste size clamp', () => {
+    // Copy/Cut put the VISIBLE plain text on the OS clipboard (no markdown markers, no trimming) so a
+    // copy→paste round-trip is clean — NOT the old markdown serialization.
+    expect(html).toContain('sel.toString()');
+    expect(html).not.toContain('domToMarkdown(r.cloneContents())');
+    // …but any embed/voice chip tokens in the selection are appended so a copied reference keeps its
+    // nostr:/[[voice:]] payload as plain text.
+    expect(html).toContain('function chipTokensIn');
+    // Bubble Paste restores the held selection first (the RN round-trip can collapse it) so it replaces
+    // the selection rather than inserting at a stray caret.
+    expect(html).toMatch(/function insertText\(text, atCaret\) \{\s*\/\/[^]*?if \(!atCaret\) restoreHeld\(\);/);
     // Pasted text is stripped of control chars (NUL would collide with the code-span sentinel)…
     expect(html).toContain('\\u0000-\\u0008');
     // …and clamped so a poisoned multi-MB clipboard can't freeze the JS thread.
     expect(html).toContain('slice(0, 100000)');
-    // Insert-bar paste passes an at-caret flag so a leftover selection isn't overwritten.
-    expect(html).toContain('atCaret');
   });
 
   it('auto-directions each paragraph by its first strong character (Arabic/bilingual RTL)', () => {
@@ -96,6 +102,22 @@ describe('richEditorHtml', () => {
     const css = html.slice(0, html.indexOf('</style>')).replace(/\s+/g, ' ');
     expect(css).toMatch(/#ed \{[^}]*unicode-bidi: plaintext; text-align: start;/);
     expect(css).toContain('#ed p, #ed div, #ed h1, #ed h2, #ed h3, #ed li, #ed blockquote { unicode-bidi: plaintext; text-align: start; }');
+  });
+
+  it('lists and quotes flip fully in Arabic: dir="auto" on containers + logical padding/border', () => {
+    // plaintext can't move a list marker or the quote bar (those follow the element's `direction`),
+    // so syncDir tags the CONTAINERS (ul/ol/blockquote — never <li> / inner <p>, which would starve
+    // the container via HTML's dir=auto skip rule) so their direction follows the first strong char.
+    expect(html).toContain('function syncDir');
+    expect(html).toContain("querySelectorAll('ul, ol, blockquote')");
+    // Called live on input AND after a draft/markdown load repopulates the body.
+    expect(html).toMatch(/if \(applying\) return;\s*syncDir\(ed\);/);
+    expect(html).toMatch(/ed\.innerHTML = markdownToHtml\(md\);\s*syncDir\(ed\);/);
+    // Logical (inline-start) box so the marker/bar sit on the RIGHT in RTL, LEFT in LTR.
+    const css = html.slice(0, html.indexOf('</style>')).replace(/\s+/g, ' ');
+    expect(css).toContain('#ed ul, #ed ol { margin: 0 0 0.6em; padding-inline-start: 1.4em; }');
+    expect(css).toContain('border-inline-start: 3px solid');
+    expect(css).not.toMatch(/#ed ul, #ed ol \{[^}]*padding-left/);
   });
 
   it('the embedded page script parses (guards the WebView editor against a syntax error)', () => {
