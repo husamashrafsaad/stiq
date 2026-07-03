@@ -8,9 +8,22 @@ inline voice). Every surface (feed, comments, DM, channels, groups) renders it a
 that decodes on tap; a fullscreen viewer holds the only **Save PNG**. It's a composer option "just
 like adding an embed or a link" — **Add ≠ Post** (it drops a token into what you're writing).
 
-**Status:** fully implemented + merged to **master** (latest: commit `607066d`). APK built and
-installed on the test phone (`R5CW41A60JP`). `tsc` 0, lint 0 errors, full jest **1141 pass**.
-**Two things remain — see "What remains / next steps" at the bottom.**
+**Status:** fully implemented, merged to **master** (latest: commit `3dda475`), **dashboard deployed
+to the server**, and APK reinstalled on the test phone (`R5CW41A60JP`). `tsc` 0, lint 0 errors, full
+jest green. The only thing left is a final on-device eyeball of the new quality tuning (below).
+
+### Quality tuning (2026-07-04, commit `3dda475`)
+On-device the framed picture looked "pixelated before the crop/zoom" — quality fell off as you
+zoomed in. The engine order was already crop→pixelate (`transformDownsample` frames first, `quantise`
+pixelates second), so this was **source resolution + sampling**, not an order bug:
+- The native decoder scaled the WHOLE photo to a **512px** longer side *before* the JS cropper, so
+  zooming had no fine detail left to sample. Bumped `WORK` 512→**1024** in `PictureComposer.tsx` (a
+  4:3 photo then keeps ~768 shorter-side source px, ≥1:1 even at max zoom 3× / res 256²). Native
+  already clamps `maxSide` to 1..2048, so this is **JS-only** — no Kotlin change.
+- `transformDownsample` averaged a fixed **2×2** footprint; a large downsample (512→48) leaves each
+  output pixel covering ~10×10 source px, so 2×2 aliases. Added an **AUTO** mode: pass `supersample<=0`
+  → `n = clamp(round(visSide/res), 1, 4)`. The settled preview and the final Add render pass `0`
+  (auto); the live drag frame keeps `1` for responsiveness.
 
 ---
 
@@ -91,19 +104,24 @@ returns the config.
 
 ## What remains / next steps
 
-1. **Deploy the updated dashboard** — the picture controls are in the code + on master, but the
-   **running org-dashboard is stale** (pre-`8085a35`), which is why the Pictures tab isn't visible
-   there yet. The dashboard runs as the `stiq-organizer` systemd service on the community server
-   (`root@43.98.175.213`, key `id_stiq`), files under `/opt/stiq/organizer/`. To deploy:
+1. ~~**Deploy the updated dashboard**~~ — **DONE (2026-07-04).** The dashboard runs as the
+   `stiq-organizer` systemd service (`root@43.98.175.213`, key `~/.ssh/id_stiq`). **Real path is
+   `/opt/stiq-organizer/issuer/`** (the old handoff said `/opt/stiq/organizer/` — wrong), it runs as
+   user `stiq`, binds `127.0.0.1:7799`, and gates on **`STIQ_ORG_PASSWORD`** from
+   `dashboard_auth/env` (not `ORG_PASSWORD`). The 3 files were scp'd (a `.bak-<ts>` was taken first),
+   `chown stiq:stiq`, then `systemctl restart stiq-organizer`. **Verified end-to-end:** `POST
+   /api/login` → 200, `GET /api/picture-rules` → `{allow:true, allowanceBytes:131072, periodHours:24,
+   maxBytesPerPicture:49152, maxRes:256, maxColours:64}`, authed `GET /` now carries the Pictures tab.
+   `serveFile` reads `organizer.html` fresh from disk each request, so the login-gated dashboard
+   serves the new file. Redeploy recipe:
    ```sh
-   # from a stiq checkout on master
-   scp -i <id_stiq> issuer/organizer.html issuer/organizer-ui.js issuer/organizer-server.mjs \
-       root@43.98.175.213:/opt/stiq/organizer/
-   ssh -i <id_stiq> root@43.98.175.213 'systemctl restart stiq-organizer'
-   # then reload the dashboard onion — the "Pictures" tab appears in the nav
+   scp -i ~/.ssh/id_stiq issuer/organizer.html issuer/organizer-ui.js issuer/organizer-server.mjs \
+       root@43.98.175.213:/opt/stiq-organizer/issuer/
+   ssh -i ~/.ssh/id_stiq root@43.98.175.213 \
+       'cd /opt/stiq-organizer/issuer && chown stiq:stiq organizer.* && systemctl restart stiq-organizer'
    ```
-   (Set the organizer's picture limits there, hit "Save & publish picture limits" → the client picks
-   up the kind-30078 `stiq:picture-limits` doc and enforces it.)
 
-2. **On-device E2E** — pick a real photo → frame/crop/zoom → adjust size & quality → Add → verify the
-   chip loads on tap across feed/DM/channel and Save PNG works. (APK is already installed.)
+2. **On-device E2E of the quality tuning** — the fixed APK is installed on `R5CW41A60JP`. Pick a real
+   photo → zoom in and confirm the framed picture now holds detail (no "pixelated before the crop")
+   → adjust size & quality → Add → verify the chip loads on tap across feed/DM/channel and Save PNG
+   works.
