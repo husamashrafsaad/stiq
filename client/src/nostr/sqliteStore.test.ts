@@ -1,5 +1,6 @@
 import type {Event} from 'nostr-tools/pure';
 import {SqliteEventStore, type SqliteDb} from './sqliteStore';
+import {SwappableEventStore} from './store';
 
 /**
  * A minimal fake of the native SQLite driver — enough to exercise the store's version counters
@@ -68,5 +69,19 @@ describe('SqliteEventStore version counters (feed-cache invalidation)', () => {
     const g = store.version();
     store.clear();
     expect(store.version()).toBeGreaterThan(g);
+  });
+
+  // The on-device wiring: makeStore wraps the sqlite store in SwappableEventStore, and
+  // AppRuntime._cachedBuildFeed keys on wrap.versionOf(FEED_KINDS). This is the composition
+  // that regressed — the wrapper's passthrough returned a constant when the inner had no
+  // versionOf — so pin it end to end.
+  it('advances versionOf through SwappableEventStore with a sqlite inner', () => {
+    const wrap = new SwappableEventStore(new SqliteEventStore(new FakeSqliteDb()));
+    const v0 = wrap.versionOf([1]);
+    expect(wrap.save(ev('a', 1))).toBe(true);
+    expect(wrap.versionOf([1])).toBeGreaterThan(v0); // feed cache key moves → feed rebuilds
+    const v1 = wrap.versionOf([1]);
+    expect(wrap.save(ev('a', 1))).toBe(false); // duplicate is ignored…
+    expect(wrap.versionOf([1])).toBe(v1); // …and does not thrash the cache
   });
 });
