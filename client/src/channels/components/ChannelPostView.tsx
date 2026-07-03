@@ -25,6 +25,7 @@ import {decodeNameHeader} from '../../profile/displayName';
 import {dirAlign, firstStrongDir, splitParagraphs} from '../../ui/textDirection';
 import {colors} from '../../ui/theme';
 import {MessageBody, ReactionChips} from './primitives';
+import {promotedFeedId} from '../promote';
 import {tallyEmojiReactions, type EmojiTally} from '../reactions';
 
 function npubFor(pubkey: string): string {
@@ -279,6 +280,8 @@ export function ChannelPostView({
   const name = getAuthorName?.(message.pubkey)?.trim();
   const gradient = getAuthorGradient?.(message.pubkey);
   const tallies: EmojiTally[] = tallyEmojiReactions(reactionEvents, reactionEmojis, currentUserPubkey);
+  // Once a post is ON THE FEED, engagement moves to the feed post — drop the in-channel reaction UI.
+  const promoted = promotedFeedId(message) !== undefined;
   const isPinned = message.tags.some(t => t[0] === 'pinned' || (t[0] === 't' && t[1] === 'pinned'));
   const commentCount = countComments(thread);
 
@@ -306,7 +309,7 @@ export function ChannelPostView({
           )}
 
           <MessageBody content={message.content} onLookupEvent={onGetEvent} />
-          <ReactionChips reactions={tallies} onReact={onReact} />
+          {!promoted && <ReactionChips reactions={tallies} onReact={onReact} />}
           <Text style={s.time}>{relativeTime(message.created_at)}</Text>
         </View>
 
