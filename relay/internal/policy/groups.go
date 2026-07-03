@@ -23,11 +23,13 @@ import (
 // It runs AFTER the signature + membership checks, so by the time an event reaches here it is a
 // validly-signed event from a bound relay member.
 type GroupGuard struct {
-	store     *groups.Store
-	relaySK   string
-	relayPK   string
-	saveEvent func(*nostr.Event)
-	now       func() nostr.Timestamp
+	store       *groups.Store
+	relaySK     string
+	relayPK     string
+	saveEvent   func(*nostr.Event)
+	queryEvents func(context.Context, nostr.Filter) (chan *nostr.Event, error)
+	deleteEvent func(context.Context, *nostr.Event) error
+	now         func() nostr.Timestamp
 
 	// emitMu guards the per-group emit bookkeeping below. emitState is only reached on accepted
 	// management events (infrequent), so a single mutex is ample and keeps concurrent management
@@ -47,17 +49,23 @@ type GroupGuard struct {
 }
 
 // NewGroupGuard builds a guard. saveEvent stores a relay-generated state event via the same
-// backend as member events (called for each 39000-39003 emit). relaySK/relayPK may be empty in
-// degraded setups, in which case state emission is skipped but enforcement still applies.
-func NewGroupGuard(store *groups.Store, relaySK, relayPK string, saveEvent func(*nostr.Event)) *GroupGuard {
+// backend as member events (called for each 39000-39003 emit). queryEvents/deleteEvent give the
+// guard read+delete access to that backend so a deleted group's state events can be purged;
+// either may be nil, in which case purging is skipped. relaySK/relayPK may be empty in degraded
+// setups, in which case state emission is skipped but enforcement still applies.
+func NewGroupGuard(store *groups.Store, relaySK, relayPK string, saveEvent func(*nostr.Event),
+	queryEvents func(context.Context, nostr.Filter) (chan *nostr.Event, error),
+	deleteEvent func(context.Context, *nostr.Event) error) *GroupGuard {
 	return &GroupGuard{
-		store:     store,
-		relaySK:   relaySK,
-		relayPK:   relayPK,
-		saveEvent: saveEvent,
-		now:       nostr.Now,
-		lastState: map[string]map[string]string{},
-		lastEmit:  map[string]nostr.Timestamp{},
+		store:       store,
+		relaySK:     relaySK,
+		relayPK:     relayPK,
+		saveEvent:   saveEvent,
+		queryEvents: queryEvents,
+		deleteEvent: deleteEvent,
+		now:         nostr.Now,
+		lastState:   map[string]map[string]string{},
+		lastEmit:    map[string]nostr.Timestamp{},
 	}
 }
 
@@ -72,7 +80,14 @@ func (gg *GroupGuard) RejectEvent(_ context.Context, event *nostr.Event) (reject
 	case groups.IsManagementKind(event.Kind):
 		reject, msg = gg.store.Apply(event)
 		if !reject {
-			gg.emitState(groups.GroupID(event))
+			if event.Kind == groups.KindDeleteGroup {
+				// The group is gone from the store, so StateEvents returns nil and a re-emit
+				// can't overwrite anything — actively purge its 39000-39005 events instead,
+				// or they'd be served forever for a group that no longer exists.
+				gg.purgeState(groups.GroupID(event))
+			} else {
+				gg.emitState(groups.GroupID(event))
+			}
 		}
 		return reject, msg
 
@@ -221,6 +236,51 @@ func stateFingerprint(e *nostr.Event) string {
 
 func itoa(n int) string {
 	return strconv.Itoa(n)
+}
+
+// purgeState deletes the group's relay-generated 39000-39005 state events from the backend
+// after the group itself has been deleted (best-effort). 39000-39004 carry the group id in
+// their `d` tag; the per-post 39005 events use `d` = "<group>:<post>" but always carry the
+// group id in an `h` tag, so two filters cover all six kinds.
+func (gg *GroupGuard) purgeState(groupID string) {
+	if groupID == "" {
+		return
+	}
+	// Drop the emit caches for this group: a later recreate with the same id must re-emit all
+	// its state events from scratch (they've been purged from the backend), not diff against the
+	// fingerprints of the now-deleted events and skip them as "unchanged".
+	gg.emitMu.Lock()
+	delete(gg.lastState, groupID)
+	delete(gg.lastEmit, groupID)
+	gg.emitMu.Unlock()
+
+	if gg.queryEvents == nil || gg.deleteEvent == nil {
+		return
+	}
+	ctx := context.Background()
+	filters := []nostr.Filter{
+		{
+			Kinds: []int{groups.KindMetadata, groups.KindAdmins, groups.KindMembers,
+				groups.KindRoles, groups.KindPending},
+			Tags: nostr.TagMap{"d": []string{groupID}},
+		},
+		{
+			Kinds: []int{groups.KindPostState},
+			Tags:  nostr.TagMap{"h": []string{groupID}},
+		},
+	}
+	for _, filter := range filters {
+		ch, err := gg.queryEvents(ctx, filter)
+		if err != nil {
+			log.Printf("groups: purgeState query kinds %v failed: %v (stale state may linger)", filter.Kinds, err)
+			continue
+		}
+		for ev := range ch {
+			if err := gg.deleteEvent(ctx, ev); err != nil {
+				log.Printf("groups: purgeState delete kind-%d %s failed: %v", ev.Kind, ev.ID, err)
+			}
+		}
+	}
 }
 
 // groupQueryKinds are the kinds whose REQ filters must be scoped to a specific group (or
