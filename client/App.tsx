@@ -1250,6 +1250,18 @@ function App(): React.JSX.Element {
     if (newUrl) forceRelayReconnectRef.current?.(newUrl);
   }, []);
 
+  // Leave a single IDENTITY (key-ring slot): wipes just that identity; the runtime switches to
+  // another identity first (if it was active) and only drops the community when it was the last
+  // identity in it. Then reconnect to whatever's now active.
+  const handleRemoveIdentity = useCallback(async (slotId: string): Promise<void> => {
+    const runtime = runtimeRef.current;
+    if (!runtime) return;
+    await runtime.removeIdentity(slotId);
+    requestNewTorCircuit();
+    const newUrl = await runtime.activeRelayUrl('');
+    if (newUrl) forceRelayReconnectRef.current?.(newUrl);
+  }, []);
+
   // "Join another community" — run onboarding again in ADD mode, over the live app. It mints a new
   // identity slot + community (additive; the current ones stay saved) and switches to it on finish.
   const handleAddIdentity = useCallback((): void => {
@@ -1508,6 +1520,7 @@ function App(): React.JSX.Element {
       onRemoveCommunity={id => { void handleRemoveCommunity(id); }}
       onLoadKeySlots={handleLoadKeySlots}
       onSwitchIdentity={id => { void handleSwitchIdentity(id); }}
+      onRemoveIdentity={id => { void handleRemoveIdentity(id); }}
       onAddIdentity={handleAddIdentity}
       onJoinAnotherCommunity={handleAddIdentity}
       addCommunityMode={addCommunityMode}

@@ -64,10 +64,13 @@ export interface SettingsScreenProps {
   onRemoveCommunity?: (id: string) => void;
   /** Start onboarding in ADD mode to join ANOTHER community (additive; keeps existing ones). */
   onJoinAnotherCommunity?: () => void;
-  /** Load the multi-identity key ring (async, called when the identity sheet opens). */
+  /** Load the multi-identity key ring (async, called on modal open). */
   onLoadKeySlots?: () => Promise<{slots: KeySlot[]; activeId: string | null}>;
   /** Switch the active identity by key-ring slot id. */
   onSwitchIdentity?: (slotId: string) => void;
+  /** Leave a single identity (key-ring slot) — wipes that identity (drops the community only when
+   *  it was the last identity in it). Irreversible. */
+  onRemoveIdentity?: (slotId: string) => void;
   /** Start onboarding to add a new identity (the only action behind "Add new identity"). */
   onAddIdentity?: () => void;
   /** Read the user's configured Blossom upload endpoint ('' = uploads disabled). */
@@ -106,10 +109,10 @@ export function SettingsScreen({
   onVerifyPin,
   onWipe,
   onLoadCommunities,
-  onSwitchCommunity,
-  onRemoveCommunity,
   onJoinAnotherCommunity,
   onLoadKeySlots,
+  onSwitchIdentity,
+  onRemoveIdentity,
   onGetBlossomEndpoint,
   onSetBlossomEndpoint,
   onGetPreferredBrowser,
@@ -123,10 +126,12 @@ export function SettingsScreen({
 }: SettingsScreenProps): React.JSX.Element {
   const [clearing, setClearing] = useState(false);
   const [communities, setCommunities] = useState<EnrolledCommunity[]>([]);
-  const [activeCommunityId, setActiveCommunityId] = useState<string | null>(null);
-  // Identity slots, keyed to communities by relay onion, so each community row can show ITS OWN
-  // on-device identity (npub + gradient) — the whole point of the silo is a different you per space.
+  // Identity slots ARE the switcher rows: one per (community, on-device identity) pair. A member can
+  // hold several identities in the same community (joined twice), so we list per identity — not per
+  // community — otherwise a second identity would hide the first. Each row shows its own npub +
+  // gradient; the community name is looked up by relay onion.
   const [slots, setSlots] = useState<KeySlot[]>([]);
+  const [activeSlotId, setActiveSlotId] = useState<string | null>(null);
 
   // Blossom upload endpoint: input + "saved" confirmation, seeded when the modal opens.
   const [blossomInput, setBlossomInput] = useState('');
@@ -149,26 +154,27 @@ export function SettingsScreen({
     setConnectionPrefs(onGetConnectionPrefs?.() ?? DEFAULT_TOR_PREFS);
   }, [visible, onGetConnectionPrefs]);
 
-  // Load communities + identity slots whenever the modal opens.
+  // Load communities (for name lookup) + identity slots (the rows) whenever the modal opens.
   useEffect(() => {
     if (!visible) return;
     if (onLoadCommunities) {
-      void onLoadCommunities().then(({list, activeId}) => {
-        setCommunities(list);
-        setActiveCommunityId(activeId);
-      });
+      void onLoadCommunities().then(({list}) => setCommunities(list));
     }
     if (onLoadKeySlots) {
-      void onLoadKeySlots().then(({slots: list}) => setSlots(list));
+      void onLoadKeySlots().then(({slots: list, activeId}) => {
+        // Stable, deterministic order so rows don't jump between opens.
+        setSlots([...list].sort((a, b) => a.enrolledAt - b.enrolledAt));
+        setActiveSlotId(activeId);
+      });
     }
   }, [visible, onLoadCommunities, onLoadKeySlots]);
 
-  // Each community's on-device npub (its bound identity slot, matched by relay onion).
-  const npubByCommunity = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const slot of slots) map.set(communityId(slot.relayUrl), slot.npub);
+  // Community descriptor by id (relay onion), for showing each identity's community name.
+  const communityById = useMemo(() => {
+    const map = new Map<string, EnrolledCommunity>();
+    for (const c of communities) map.set(c.id, c);
     return map;
-  }, [slots]);
+  }, [communities]);
 
   // Seed the Blossom field from the persisted value each time the modal opens.
   useEffect(() => {
@@ -247,30 +253,34 @@ export function SettingsScreen({
     }
   };
 
-  const handleSwitchCommunity = (id: string): void => {
-    setActiveCommunityId(id);
-    onSwitchCommunity?.(id);
+  const handleSwitchIdentity = (slot: KeySlot): void => {
+    setActiveSlotId(slot.id);
+    onSwitchIdentity?.(slot.id);
     onClose();
   };
 
-  const handleLeaveCommunity = (community: EnrolledCommunity): void => {
-    if (!onRemoveCommunity) return;
-    const name = community.name ?? 'this community';
-    Alert.alert(
-      `Leave ${name}?`,
-      'This permanently deletes this community’s identity (its npub) and all of its cached posts and messages from this device. You can’t undo this — rejoining later makes a brand-new identity.',
-      [
-        {text: 'Cancel', style: 'cancel'},
-        {
-          text: 'Leave & wipe',
-          style: 'destructive',
-          onPress: () => {
-            onRemoveCommunity(community.id);
-            setCommunities(prev => prev.filter(x => x.id !== community.id));
-          },
-        },
-      ],
+  const handleLeaveIdentity = (slot: KeySlot): void => {
+    if (!onRemoveIdentity) return;
+    const name = communityById.get(communityId(slot.relayUrl))?.name ?? slot.communityName ?? 'this community';
+    // Whether this is the only identity left in its community changes the wording (wiping the last
+    // one removes the whole community + its cached posts; a non-last one leaves siblings intact).
+    const siblings = slots.filter(
+      s => s.id !== slot.id && communityId(s.relayUrl) === communityId(slot.relayUrl),
     );
+    const body = siblings.length
+      ? `This permanently deletes this identity (its npub) from ${name}. Your other identity there stays. You can’t undo this.`
+      : `This permanently deletes this identity (its npub) and all of ${name}’s cached posts and messages from this device. You can’t undo this — rejoining later makes a brand-new identity.`;
+    Alert.alert(`Leave ${name}?`, body, [
+      {text: 'Cancel', style: 'cancel'},
+      {
+        text: 'Leave & wipe',
+        style: 'destructive',
+        onPress: () => {
+          onRemoveIdentity(slot.id);
+          setSlots(prev => prev.filter(x => x.id !== slot.id));
+        },
+      },
+    ]);
   };
 
   const handleWipe = (): void => {
@@ -351,33 +361,30 @@ export function SettingsScreen({
           </Pressable>
 
           {/* ── Communities ──────────────────────────────────────────────────────────────
-              The single home for multi-community: each row is a distinct identity (its own npub +
-              gradient). Tap a community to switch to it (everything — feed, DMs, name, gradient —
-              changes); hold to leave (wipes it); "Join another community" adds one. */}
-          {(communities.length > 0 || onJoinAnotherCommunity) && (
+              The single home for multi-community. Each row is a distinct IDENTITY (key-ring slot):
+              its own npub + gradient + community. Listing per identity (not per community) means a
+              second identity in the SAME community shows as its own row instead of hiding the first.
+              Tap to switch (everything — feed, DMs, name, gradient — changes); hold to leave (wipes
+              just that identity); "Join another community" adds one. */}
+          {(slots.length > 0 || onJoinAnotherCommunity) && (
             <>
               <SectionHeader label="COMMUNITIES" color={c.textMuted} />
-              {communities.map(community => {
-                const isActive = community.id === activeCommunityId;
-                const label = community.name ?? community.id.slice(0, 20) + '…';
-                const npub = npubByCommunity.get(community.id);
-                const sublabel = npub
-                  ? `${npub.slice(0, 18)}…`
-                  : community.organizerLabel
-                    ? `via ${community.organizerLabel}`
-                    : community.relayUrl.replace(/^wss?:\/\//, '').slice(0, 24) + '…';
+              {slots.map(slot => {
+                const isActive = slot.id === activeSlotId;
+                const community = communityById.get(communityId(slot.relayUrl));
+                const label = community?.name ?? slot.communityName ?? communityId(slot.relayUrl).slice(0, 20) + '…';
                 return (
                   <Pressable
-                    key={community.id}
+                    key={slot.id}
                     style={[s.row, {backgroundColor: c.surfaceAlt}]}
-                    onPress={() => { if (!isActive) handleSwitchCommunity(community.id); }}
-                    onLongPress={() => handleLeaveCommunity(community)}
+                    onPress={() => { if (!isActive) handleSwitchIdentity(slot); }}
+                    onLongPress={() => handleLeaveIdentity(slot)}
                     android_ripple={{color: '#ffffff10'}}>
-                    <GradientAvatar seed={npub ?? community.id} size={38} ring={isActive} />
+                    <GradientAvatar seed={slot.npub} size={38} ring={isActive} />
                     <View style={[s.rowBody, {marginLeft: space.md}]}>
                       <Text style={[s.rowLabel, {color: c.textPrimary}]} numberOfLines={1}>{label}</Text>
                       <Text style={[s.rowSub, {color: c.textSecondary}]} numberOfLines={1}>
-                        {sublabel}{onRemoveCommunity ? '  ·  hold to leave' : ''}
+                        {slot.npub.slice(0, 18)}…{onRemoveIdentity ? '  ·  hold to leave' : ''}
                       </Text>
                     </View>
                     {isActive ? (

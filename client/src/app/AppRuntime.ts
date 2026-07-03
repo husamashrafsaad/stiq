@@ -3035,6 +3035,53 @@ export class AppRuntime {
     }
   }
 
+  /**
+   * Leave a single IDENTITY (key-ring slot). A member can hold more than one identity in the same
+   * community (e.g. joined twice with different invites), so leaving is per-identity, not per
+   * community: wipe just this slot's secret key + credential. Only when it was the LAST identity for
+   * its community do we also drop the community entry + its shared event-cache DB. If the removed
+   * slot was active, switch to another identity first (preferring one in the same community) or drop
+   * to the un-enrolled state when none remain. Irreversible.
+   */
+  async removeIdentity(slotId: string): Promise<void> {
+    if (!this.communities || !this.keyRing) return;
+    const slots = await this.keyRing.listSlots();
+    const slot = slots.find(s => s.id === slotId);
+    if (!slot) return;
+    const cid = communityId(slot.relayUrl);
+    const wasActive = (await this.keyRing.getActiveSlotId()) === slotId;
+    const siblingsSameCid = slots.filter(s => s.id !== slotId && communityId(s.relayUrl) === cid);
+    const othersAny = slots.filter(s => s.id !== slotId);
+
+    // Switch away FIRST if this identity is active, so we never sit on a half-deleted workspace.
+    // Prefer another identity in the SAME community (its store/community entry survive), else any.
+    if (wasActive) {
+      const next = siblingsSameCid[0] ?? othersAny[0];
+      if (next) {
+        await this.activateWorkspace(communityId(next.relayUrl), next.id);
+      } else {
+        await this.deps.onRelayTeardown?.();
+        this.activeSlotId = undefined;
+        this.activeCid = undefined;
+        this.rebuildIdentity();
+        this.clearSwitchCaches();
+        this.enrolled = false;
+        this.myPubkey = undefined;
+        this.emit();
+      }
+    }
+
+    // Wipe this identity's secret key + credential.
+    await this.keyRing.removeSlot(slotId);
+    // Only when no other identity uses this community do we remove the community + its shared DB.
+    if (siblingsSameCid.length === 0) {
+      await this.communities.remove(cid);
+      if (this.deps.secureStorage) {
+        await wipeEncryptedCache(this.deps.secureStorage, cid);
+      }
+    }
+  }
+
   /** Finish onboarding: publish the binding event, store key + credential, set PINs. */
   async completeEnrollment(
     session: Session,

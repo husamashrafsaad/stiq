@@ -217,6 +217,9 @@ export interface MainScreenProps {
   onLoadKeySlots?: () => Promise<{slots: import('../../keys/keyRing').KeySlot[]; activeId: string | null}>;
   /** Switch the active identity by key-ring slot id. */
   onSwitchIdentity?: (slotId: string) => void;
+  /** Leave a single identity (key-ring slot) — wipes that identity (drops the community only when
+   *  it was the last identity in it). */
+  onRemoveIdentity?: (slotId: string) => void;
   /** Start onboarding to add a new identity. */
   onAddIdentity?: () => void;
   /** Read the user's configured Blossom upload endpoint ('' = disabled). */
@@ -387,6 +390,7 @@ export function MainScreen({
   onJoinAnotherCommunity,
   onLoadKeySlots,
   onSwitchIdentity,
+  onRemoveIdentity,
   onAddIdentity,
   onGetBlossomEndpoint,
   onSetBlossomEndpoint,
@@ -1128,6 +1132,7 @@ export function MainScreen({
         onJoinAnotherCommunity={onJoinAnotherCommunity}
         onLoadKeySlots={onLoadKeySlots}
         onSwitchIdentity={onSwitchIdentity}
+        onRemoveIdentity={onRemoveIdentity}
         onAddIdentity={onAddIdentity}
         onGetBlossomEndpoint={onGetBlossomEndpoint}
         onSetBlossomEndpoint={onSetBlossomEndpoint}
