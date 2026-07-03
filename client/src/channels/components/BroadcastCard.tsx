@@ -167,13 +167,13 @@ export const BroadcastCard = React.memo(function BroadcastCard({
       )}
       <MessageBody content={event.content} onLookupEvent={onLookupEvent} onOpenRef={onOpenRef} />
       <MessageFooter
-        /* §4: a promoted post mirrors the feed post's ✦/💬 counter. It rides on the RIGHT (with the
-           "on the feed" affordance — the whole card taps through) so it never crowds the reaction
-           chips off the left; the chips stay visible + tappable even after turning on replies. */
+        /* §4: once a post is ON THE FEED, engagement moves there — the card drops its in-channel
+           reaction chips (for EVERYONE, author and viewers alike, since this is the one shared card)
+           and instead mirrors the feed post's ✦/💬 counter on the right, tapping through to the feed. */
         time={promoted
           ? `✦ · 💬 ${promotedReplyCount} · on the feed ›`
           : relativeTime(event.created_at) + (edited ? ' · edited' : '')}
-        leading={<ReactionChips inline reactions={reactions} onReact={onReact} />}
+        leading={promoted ? undefined : <ReactionChips inline reactions={reactions} onReact={onReact} />}
         trailing={<SendProgress status={status} onRetry={onRetry} onCancel={onCancel} size={14} />}
         onMenu={() => setMenuOpen(true)}
       />
