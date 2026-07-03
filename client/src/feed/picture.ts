@@ -204,5 +204,5 @@ export function hasInlinePicture(body: string): boolean {
 export function inlinePictureSummary(text: string): string {
   const stripped = stripInlinePictures(text).replace(/\s+/g, ' ').trim();
   if (stripped) return stripped;
-  return hasInlinePicture(text) ? '▦ Picture' : '';
+  return hasInlinePicture(text) ? '🖼️ Picture' : '';
 }

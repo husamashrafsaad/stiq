@@ -75,7 +75,7 @@ export interface ConversationViewProps {
   peerNpub?: string;
   /** Organizer allows voice — shows the 🎙️ in the composer to embed a clip inline (No.9). */
   allowVoice?: boolean;
-  /** Organizer picture limits — shows the ▦ "Add picture" option + enforces the allowance. */
+  /** Organizer picture limits — shows the 🖼️ "Add picture" option + enforces the allowance. */
   pictureRules?: PictureRules;
   /** Picture token bytes the member has spent this period (allowance gate). */
   picturesSpentBytes?: number;

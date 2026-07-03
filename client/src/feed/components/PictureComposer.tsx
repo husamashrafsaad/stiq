@@ -480,7 +480,7 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
             <Text style={s.doneTitle}>Added</Text>
             <View style={s.doneChip}>
               <View style={s.doneChipIc}>
-                <Text style={s.doneChipIcText}>▦</Text>
+                <Text style={s.doneChipIcText}>🖼️</Text>
               </View>
               <Text style={s.doneChipLbl} numberOfLines={1}>{added.label}</Text>
               <Text style={s.doneChipDim}> · tap to load</Text>
@@ -788,7 +788,7 @@ const s = StyleSheet.create({
     paddingHorizontal: 11,
   },
   doneChipIc: {width: 26, height: 26, borderRadius: 7, backgroundColor: colors.accentSoft, alignItems: 'center', justifyContent: 'center'},
-  doneChipIcText: {color: colors.link, fontSize: 13},
+  doneChipIcText: {color: colors.link, fontSize: 14, textAlign: 'center', includeFontPadding: false},
   doneChipLbl: {fontSize: 13, fontWeight: fweight.semibold, color: colors.textPrimary, flexShrink: 1},
   doneChipDim: {fontSize: 13, fontWeight: fweight.medium, color: colors.textMuted},
   doneCopy: {color: colors.textSecondary, fontSize: 13.5, lineHeight: 20, maxWidth: 260, textAlign: 'center', marginBottom: 22},
