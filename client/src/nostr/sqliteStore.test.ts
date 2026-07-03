@@ -10,19 +10,42 @@ import {SwappableEventStore} from './store';
  * INSERT OR IGNORE dedupe and reports rowsAffected accordingly; queries are irrelevant here.
  */
 class FakeSqliteDb implements SqliteDb {
-  private ids = new Set<string>();
+  protected ids = new Set<string>();
   execute(sql: string, params: unknown[] = []): {rows: {_array: unknown[]}; rowsAffected: number} {
+    // SELECT 1 FROM events WHERE id = ? — the indexed existence check save()/has() now rely on.
+    if (sql.startsWith('SELECT 1 FROM events WHERE id')) {
+      const id = params[0] as string;
+      return {rows: {_array: this.ids.has(id) ? [{'1': 1}] : []}, rowsAffected: 0};
+    }
     if (sql.includes('INSERT OR IGNORE')) {
       const id = params[0] as string;
       const isNew = !this.ids.has(id);
       if (isNew) this.ids.add(id);
-      return {rows: {_array: []}, rowsAffected: isNew ? 1 : 0};
+      return {rows: {_array: []}, rowsAffected: this.insertRowsAffected(isNew)};
     }
     if (sql.startsWith('DELETE FROM events')) {
       this.ids.clear();
       return {rows: {_array: []}, rowsAffected: 0};
     }
     return {rows: {_array: []}, rowsAffected: 0}; // CREATE TABLE/INDEX and everything else
+  }
+  /** rowsAffected a faithful driver reports for an INSERT OR IGNORE (1 new / 0 dup). Overridable. */
+  protected insertRowsAffected(isNew: boolean): number {
+    return isNew ? 1 : 0;
+  }
+}
+
+/**
+ * A driver that ALWAYS reports rowsAffected: 0 for an INSERT — the on-device failure mode that
+ * killed optimistic UI globally. Before the fix, save() gated its version bump on rowsAffected > 0,
+ * so a driver like this (op-sqlite executeSync under SQLCipher, or the adapter's `?? 0` fallback
+ * when the field is missing) meant NO bump → versionOf(FEED_KINDS) never moved → the feed cache
+ * kept serving a stale reference → the new post/vote rendered only after a full reload. The store
+ * must now decide "new row" from an indexed PK existence check, independent of what the driver says.
+ */
+class RowsAffectedZeroSqliteDb extends FakeSqliteDb {
+  protected override insertRowsAffected(): number {
+    return 0; // pretend the driver never reports affected rows for inserts
   }
 }
 
@@ -61,6 +84,35 @@ describe('SqliteEventStore version counters (feed-cache invalidation)', () => {
     expect(store.versionOf([1])).toBe(feedV); // kind-1 (feed) view is unchanged
     expect(store.kindVersion(7)).toBe(1);
     expect(store.versionOf([1, 7])).toBe(feedV + 1); // combined view sees the reaction
+  });
+
+  // The on-device regression: op-sqlite's executeSync returned rowsAffected 0 (or the adapter's
+  // `?? 0` fell back) for the INSERT, so the old `rowsAffected > 0` bump gate never fired and
+  // optimistic UI died EVERYWHERE. save() must now bump from an indexed PK check, not the driver's
+  // report, so it's correct even against a driver that never reports affected rows for inserts.
+  describe('with a driver that reports rowsAffected: 0 for INSERTs (the device failure mode)', () => {
+    it('STILL bumps versionOf and returns true for a genuinely new id', () => {
+      const store = new SqliteEventStore(new RowsAffectedZeroSqliteDb());
+      const v0 = store.versionOf([1]);
+      expect(store.save(ev('a', 1))).toBe(true); // new id → optimistic insert
+      expect(store.versionOf([1])).toBe(v0 + 1); // feed cache key MOVES → feed rebuilds
+      expect(store.version()).toBeGreaterThan(0);
+    });
+
+    it('STILL returns false and does NOT bump for a duplicate id', () => {
+      const store = new SqliteEventStore(new RowsAffectedZeroSqliteDb());
+      store.save(ev('a', 1));
+      const v = store.versionOf([1]);
+      expect(store.save(ev('a', 1))).toBe(false); // dedupe by PK existence, not rowsAffected
+      expect(store.versionOf([1])).toBe(v); // no cache thrash on a relay echo of our own event
+    });
+
+    it('drives optimistic feed invalidation end to end through SwappableEventStore', () => {
+      const wrap = new SwappableEventStore(new SqliteEventStore(new RowsAffectedZeroSqliteDb()));
+      const v0 = wrap.versionOf([1]);
+      expect(wrap.save(ev('a', 1))).toBe(true);
+      expect(wrap.versionOf([1])).toBeGreaterThan(v0); // AppRuntime._cachedBuildFeed would rebuild
+    });
   });
 
   it('signals a change on clear()', () => {

@@ -78,18 +78,28 @@ export function normalizeEnrolledCommunity(c: EnrolledCommunity): EnrolledCommun
   };
 }
 
-/** Build an EnrolledCommunity descriptor from a parsed Community. */
+/**
+ * Build an EnrolledCommunity descriptor from a parsed Community.
+ *
+ * Optional fields are OMITTED when the source lacks them rather than emitted as `undefined`. This
+ * matters on a re-join: {@link CommunityStore.upsert} merges `{...old, ...new}`, so an explicit
+ * `undefined` would ERASE a value already stored/learned for this community — e.g. a v2/dashboard
+ * join code lacking `ck` would wipe the blind-posting shared key (silently downgrading every future
+ * post to non-blind), and a code lacking `tagPolicy`/organizer would drop a live-learned policy.
+ * Absent-stays-absent keeps the merge additive.
+ */
 export function toEnrolledCommunity(c: Community): EnrolledCommunity {
-  return {
+  const out: EnrolledCommunity = {
     id: communityId(c.relayUrl),
     relayUrl: c.relayUrl,
     issuerPublicKey: c.issuerPublicKey,
-    organizerPubkey: c.organizerPubkey,
-    name: c.name,
-    organizerLabel: c.organizerLabel,
-    communityKey: c.communityKey,
-    tagPolicy: c.tagPolicy,
   };
+  if (c.organizerPubkey !== undefined) out.organizerPubkey = c.organizerPubkey;
+  if (c.name !== undefined) out.name = c.name;
+  if (c.organizerLabel !== undefined) out.organizerLabel = c.organizerLabel;
+  if (c.communityKey !== undefined) out.communityKey = c.communityKey;
+  if (c.tagPolicy !== undefined) out.tagPolicy = c.tagPolicy;
+  return out;
 }
 
 export class CommunityStore {
@@ -138,7 +148,17 @@ export class CommunityStore {
     if (idx === -1) {
       list.push(community);
     } else {
-      list[idx] = {...list[idx], ...community};
+      const existing = list[idx]!;
+      const merged = {...existing, ...community};
+      // Defence in depth: never let an incoming record ERASE the shared community key we already
+      // hold. `ck` is an irrecoverable membership secret — losing it silently downgrades this
+      // community's blind posts to non-blind for every identity in it. toEnrolledCommunity already
+      // omits an absent key so the spread preserves it; this also guards a caller that passes an
+      // explicit `communityKey: undefined`.
+      if (community.communityKey === undefined && existing.communityKey !== undefined) {
+        merged.communityKey = existing.communityKey;
+      }
+      list[idx] = merged;
     }
     await this.storage.setItem(LIST_KEY, JSON.stringify(list));
     await this.setActive(community.id);

@@ -684,9 +684,19 @@ export class AppRuntime {
     this.identity = this.deps.secureStorage
       ? new Identity(this.deps.secureStorage, this.activeSlotId)
       : null;
-    // The blind content signer wraps the CURRENT identity; rebuild it in lock-step so a slot swap
-    // (enrollment / community switch) never leaves it signing with a stale, wrong-slot identity
-    // (which would read no key → "no key enrolled" on the next post).
+    // The blind-token wallet is PER-COMMUNITY: each token is blind-signed by a specific community's
+    // issuer and is valid ONLY at that community's relay. Rebind the wallet to the active community
+    // (namespaced by its cid) in lock-step with the identity, so a switch/enroll never (a) spends
+    // community A's tokens on a B post — B's relay would reject the wrong-issuer credential — nor
+    // (b) lets A's balance suppress B's own low-watermark top-up (which would leave B unable to post
+    // blind at all). A pre-silo user's legacy global wallet (namespace '') is simply re-drawn on the
+    // next relay connect; unspent tokens there are cheap to reissue.
+    this.wallet = this.deps.secureStorage
+      ? new EpochWallet(this.deps.secureStorage, this.activeCid ?? '')
+      : null;
+    // The blind content signer wraps the CURRENT identity + wallet; rebuild it in lock-step so a slot
+    // swap (enrollment / community switch) never leaves it signing with a stale, wrong-slot identity
+    // (which would read no key → "no key enrolled" on the next post) or spending the wrong wallet.
     this.contentSigner =
       this.identity && this.wallet ? new BlindSigner(this.identity, this.wallet) : null;
   }

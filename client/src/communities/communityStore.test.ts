@@ -68,6 +68,48 @@ describe('CommunityStore', () => {
     expect(await store.active()).toBeNull();
   });
 
+  it('a re-join whose code lacks communityKey does NOT erase a stored shared key', async () => {
+    // First join carried the v3 shared community key…
+    const store = new CommunityStore(new InMemorySecureStorage());
+    await store.upsert(toEnrolledCommunity({...COMM_A, communityKey: 'CKBASE64=='}));
+    expect((await store.active())?.communityKey).toBe('CKBASE64==');
+    // …a later re-join of the SAME community with a code that carried NO key (v2/dashboard) must NOT
+    // wipe it — losing the key silently downgrades every blind post to non-blind (reported Bug 1).
+    await store.upsert(toEnrolledCommunity({...COMM_A})); // COMM_A has no communityKey
+    expect((await store.active())?.communityKey).toBe('CKBASE64==');
+  });
+
+  it('a re-join lacking tagPolicy does NOT erase a live-learned tagPolicy', async () => {
+    const store = new CommunityStore(new InMemorySecureStorage());
+    await store.upsert(
+      toEnrolledCommunity({
+        ...COMM_A,
+        tagPolicy: {communityTags: ['news'], pinCommunityTags: true, allowMemberTags: true, maxTags: 5, tagScopes: {}},
+      }),
+    );
+    await store.upsert(toEnrolledCommunity({...COMM_A})); // no tagPolicy on the re-join code
+    expect((await store.active())?.tagPolicy?.maxTags).toBe(5);
+  });
+
+  it('an explicit communityKey: undefined on upsert cannot erase a stored key (guard)', async () => {
+    const store = new CommunityStore(new InMemorySecureStorage());
+    await store.upsert(toEnrolledCommunity({...COMM_A, communityKey: 'SECRET=='}));
+    // A hand-built record with an explicit undefined (bypassing toEnrolledCommunity's omission).
+    await store.upsert({id: communityId(ONION_A), relayUrl: ONION_A, issuerPublicKey: 'KEYA', communityKey: undefined});
+    expect((await store.active())?.communityKey).toBe('SECRET==');
+  });
+
+  it('toEnrolledCommunity omits absent optional fields (no undefined keys to clobber with)', () => {
+    const minimal = toEnrolledCommunity({relayUrl: ONION_A, issuerPublicKey: 'KEYA'});
+    expect('communityKey' in minimal).toBe(false);
+    expect('tagPolicy' in minimal).toBe(false);
+    expect('organizerPubkey' in minimal).toBe(false);
+    // Present fields are still carried.
+    const full = toEnrolledCommunity({...COMM_A, communityKey: 'CK=='});
+    expect(full.communityKey).toBe('CK==');
+    expect(full.organizerPubkey).toBe('a'.repeat(64));
+  });
+
   it('repairs an old-shape persisted community (tagPolicy w/o tagScopes, labels w/o appliesTo)', async () => {
     // Simulate a record written by an app version from before per-post-type scoping shipped: the
     // stored tagPolicy has no `tagScopes` and labels have no `appliesTo`. Reading it raw crashed
