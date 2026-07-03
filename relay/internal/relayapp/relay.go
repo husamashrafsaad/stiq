@@ -103,8 +103,10 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	var closeFn func()
 	var queryFn func(context.Context, nostr.Filter) (chan *nostr.Event, error)
 	// saveEvent stores a relay-generated event (NIP-29 group state) through the same backend
-	// as member events, bypassing the RejectEvent path.
+	// as member events, bypassing the RejectEvent path. deleteEvent removes one (used to purge
+	// a deleted group's state events).
 	var saveEvent func(context.Context, *nostr.Event) error
+	var deleteEvent func(context.Context, *nostr.Event) error
 	if cfg.DataDir != "" {
 		db := &badger.BadgerBackend{Path: cfg.DataDir}
 		if err := db.Init(); err != nil {
@@ -118,6 +120,7 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 		relay.CountEvents = append(relay.CountEvents, db.CountEvents)
 		queryFn = db.QueryEvents
 		saveEvent = db.SaveEvent
+		deleteEvent = db.DeleteEvent
 		// Periodic Badger value-log GC: reclaims space from deleted/overwritten events.
 		// 0.5 = run GC only if ≥50% of value-log bytes are reclaimable (Badger default).
 		gcTicker := time.NewTicker(15 * time.Minute)
@@ -148,6 +151,7 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 		relay.CountEvents = append(relay.CountEvents, db.CountEvents)
 		queryFn = db.QueryEvents
 		saveEvent = db.SaveEvent
+		deleteEvent = db.DeleteEvent
 		closeFn = func() { db.Close() }
 	}
 
@@ -202,7 +206,7 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	}
 	groupGuard := policy.NewGroupGuard(groupStore, relaySK, relayPK, func(e *nostr.Event) {
 		_ = saveEvent(context.Background(), e)
-	})
+	}, queryFn, deleteEvent)
 
 	// The content-neutral weight gate: max event size + tag count. It consults no identity, so
 	// it is the only body-dependent admission check and runs early (right after the signature)

@@ -26,7 +26,7 @@ func newGuard() (*GroupGuard, *[]nostr.Event) {
 	emitted := &[]nostr.Event{}
 	g := NewGroupGuard(groups.NewStore(), sk, pk, func(e *nostr.Event) {
 		*emitted = append(*emitted, *e)
-	})
+	}, nil, nil)
 	return g, emitted
 }
 
