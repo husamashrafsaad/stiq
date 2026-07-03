@@ -468,6 +468,15 @@ export class AppRuntime {
   private readonly _spaceKeyCache = new Map<string, Uint8Array>();
   private readonly _spaceEpoch = new Map<string, number>();
   /**
+   * Decrypted-PLAINTEXT cache for private-space messages (finding #4), keyed by event id. A NIP-44
+   * decrypt of an immutable event always yields the same plaintext, so we run decryptForSpace at most
+   * ONCE per message per session — every subsequent render (each MainScreen snapshot, each search
+   * keystroke) is an O(1) Map hit with zero crypto. MEMORY-ONLY, NEVER persisted (mirrors the DM
+   * `decryptedWraps` rule: decrypted content must never touch disk); cleared with the space keys on
+   * community switch and on duress / emergency wipe.
+   */
+  private readonly _spacePlaintextCache = new Map<string, string>();
+  /**
    * Provenance of each cached epoch key delivered via kind-30079 (keyed `<spaceId>:<epoch>`):
    * whether it came from the group owner, and the delivery's created_at. Used to decide whether a
    * later authorized delivery for the SAME epoch should replace the cached key (owner-wins, else
@@ -2581,10 +2590,20 @@ export class AppRuntime {
         if (!encrypted) out.push(ev);
         continue;
       }
+      // Decrypt-once: an event's plaintext is immutable, so serve a prior decrypt straight from the
+      // per-session cache (finding #4). This is what makes a repeat render / search keystroke over an
+      // open private space do ZERO NIP-44 work.
+      const cachedPlain = this._spacePlaintextCache.get(ev.id);
+      if (cachedPlain !== undefined) {
+        this.learnNameFromContent(ev.pubkey, cachedPlain, ev.created_at);
+        out.push({...ev, content: cachedPlain});
+        continue;
+      }
       const key = this._spaceKeyCache.get(`${spaceId}:${epoch}`);
       if (!key) continue; // no key for this epoch — hide
       try {
         const plaintext = decryptForSpace(ev.content, key);
+        this._spacePlaintextCache.set(ev.id, plaintext); // memory-only; never persisted
         // Learn the author's name/gradient from the DECRYPTED header (the raw ciphertext was skipped
         // in learnNameFrom to avoid poisoning displayNames — see FIX 4).
         this.learnNameFromContent(ev.pubkey, plaintext, ev.created_at);
@@ -2940,8 +2959,9 @@ export class AppRuntime {
     // Version-cache the derived, hidden-filtered list (edit-folding + moderator hides + space
     // auto-moderation) on the kinds it reads: chat (9), moderator/space reports (1984), mute lists
     // (10000), space settings (30078); plus roster identity (moderatorHides is roster-gated). The
-    // decrypt step below is deliberately LEFT OUT of the cache — a later agent owns the decrypted-
-    // plaintext cache — so private spaces still re-decrypt per call, but skip the store scans/fold.
+    // decrypt step below is version-independent (it reads only the message ciphertext) and is itself
+    // cached per event id in _spacePlaintextCache (finding #4), so a private space decrypts each
+    // message at most once per session even though this pre-decrypt list is re-derived on version bumps.
     const moderators = this.moderatorNpubs();
     const ver = this.storeVersionOf([GroupKind.Chat, Kind.Report, Kind.MuteList, Kind.AppData]);
     const modKey = this.moderatorsKeyOf(moderators);
@@ -3386,6 +3406,7 @@ export class AppRuntime {
     clearItemCache();
     this._spaceKeyCache.clear();
     this._spaceEpoch.clear();
+    this._spacePlaintextCache.clear(); // drop decrypted private-space plaintext with the space keys
     this._spaceKeyDeliveryMeta.clear();
     this.uploadedMedia.clear();
     this.requestedNaddrs.clear();
@@ -3588,6 +3609,7 @@ export class AppRuntime {
       this.inbox = []; // DM wraps are wiped with the cache
       this.decryptedWraps.clear(); // drop decrypted plaintext + seen-set with the wiped cache
       this.seenWrapIds.clear();
+      this._spacePlaintextCache.clear(); // drop decrypted private-space plaintext on duress
       this.failedWrapIds.clear(); // wipe the persisted negative decrypt cache (finding #4 security)
       this.convKeyCache?.clear(); // drop every derived per-peer conversation key
       this.sentByPeer.clear();
@@ -3640,6 +3662,7 @@ export class AppRuntime {
     this.inbox = [];
     this.decryptedWraps.clear();
     this.seenWrapIds.clear();
+    this._spacePlaintextCache.clear(); // drop decrypted private-space plaintext on emergency wipe
     this.failedWrapIds.clear(); // wipe the persisted negative decrypt cache (finding #4 security)
     this.convKeyCache?.clear();
     this.sentByPeer.clear();
