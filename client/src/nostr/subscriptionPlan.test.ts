@@ -4,12 +4,19 @@ import {Kind} from './events';
 import {
   createFeedAndDmPlan,
   decoyPool,
+  groupChatSince,
   highWaterSince,
   FEED_KINDS,
 } from './subscriptionPlan';
 
 function postBy(sk: Uint8Array, createdAt: number): Event {
   return finalizeEvent({kind: Kind.Post, created_at: createdAt, tags: [], content: 'x'}, sk);
+}
+
+/** A NIP-29 group chat message (kind 9) tagged with its group id via `#h`. */
+function groupChat(groupId: string, createdAt: number, kind = 9): Event {
+  const sk = generateSecretKey();
+  return finalizeEvent({kind, created_at: createdAt, tags: [['h', groupId]], content: 'gm'}, sk);
 }
 
 function giftWrap(createdAt: number): Event {
@@ -41,6 +48,33 @@ describe('decoyPool', () => {
     store.save(postBy(me, 4));
     const pool = decoyPool(store, getPublicKey(me));
     expect(pool.sort()).toEqual([getPublicKey(a), getPublicKey(b)].sort());
+  });
+});
+
+describe('groupChatSince', () => {
+  it('is undefined for a group we hold no chat for (fresh device gets full history)', () => {
+    const store = new InMemoryEventStore();
+    expect(groupChatSince(store, 'groupA', 300)).toBeUndefined();
+    // Chat for a DIFFERENT group must not seed groupA's since.
+    store.save(groupChat('groupB', 10_000));
+    expect(groupChatSince(store, 'groupA', 300)).toBeUndefined();
+  });
+
+  it('is the group-scoped high-water mark minus overlap when warm', () => {
+    const store = new InMemoryEventStore();
+    store.save(groupChat('groupA', 9_000, 9));
+    store.save(groupChat('groupA', 10_000, 11)); // thread root, newer
+    store.save(groupChat('groupA', 9_500, 12)); // reply, older
+    expect(groupChatSince(store, 'groupA', 300)).toBe(9_700);
+  });
+
+  it('is per-group: a quiet group does not inherit an active group newer HWM', () => {
+    const store = new InMemoryEventStore();
+    store.save(groupChat('quiet', 5_000));
+    store.save(groupChat('active', 50_000));
+    // `quiet` must resolve from its own newest message, not `active`'s.
+    expect(groupChatSince(store, 'quiet', 300)).toBe(4_700);
+    expect(groupChatSince(store, 'active', 300)).toBe(49_700);
   });
 });
 
@@ -123,6 +157,34 @@ describe('createFeedAndDmPlan', () => {
     expect(ps).toContain(me);
     expect(ps.length).toBeGreaterThanOrEqual(2);
     ps.forEach(p => expect(allowed.has(p)).toBe(true));
+  });
+
+  it('caches the decoy pool across reconnects, re-scanning only when a new post arrives', () => {
+    const store = new InMemoryEventStore();
+    const authors = [generateSecretKey(), generateSecretKey(), generateSecretKey()];
+    authors.forEach((sk, i) => store.save(postBy(sk, i + 1)));
+    const me = getPublicKey(generateSecretKey());
+
+    // Count kind-1 (Post) scans: decoyPool queries {kinds:[Kind.Post]}.
+    const realQuery = store.query.bind(store);
+    let postScans = 0;
+    jest.spyOn(store, 'query').mockImplementation(q => {
+      if (q.kinds?.length === 1 && q.kinds[0] === Kind.Post) postScans++;
+      return realQuery(q);
+    });
+
+    const plan = createFeedAndDmPlan({store, getMyPubkey: () => me, decoyCount: 4, sample: takeFirst});
+
+    plan(); // first connect — scans once, caches keyed on the kind-1 version
+    plan(); // reconnect, no new post — must serve from cache (no re-scan)
+    expect(postScans).toBe(1);
+
+    store.save(postBy(generateSecretKey(), 100)); // a new post bumps the kind-1 version
+    plan(); // reconnect — cache is now stale, re-scans exactly once
+    expect(postScans).toBe(2);
+
+    plan(); // and back to cached
+    expect(postScans).toBe(2);
   });
 
   it('DM since reaches back past the NIP-17 timestamp-fuzz window', () => {

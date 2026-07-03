@@ -88,6 +88,12 @@ export interface PublishResult {
 const DEFAULT_PUBLISH_TIMEOUT_MS = 60_000;
 /** Default incremental overlap: re-request the last 5 minutes to cover relay lag. */
 const DEFAULT_OVERLAP_SECONDS = 300;
+/**
+ * Max ids per id-scoped fetch REQ. Bounds the outbound Tor frame size and lets a cold-cache
+ * negentropy delta (potentially thousands of ids) drain as independent chunks instead of one
+ * giant REQ that can't complete within the per-fetch cleanup window.
+ */
+const FETCH_CHUNK_SIZE = 100;
 
 export class RelayClient {
   private readonly subId: string;
@@ -244,19 +250,41 @@ export class RelayClient {
   }
 
   /**
-   * Fetch specific events by id (e.g. a quoted post / NIP-18 embed not in the cache). Opens a
-   * short, id-scoped REQ; matching events ingest into the store and the sub closes on EOSE.
-   * No-ops for ids already requested this session.
+   * Fetch specific events by id (e.g. a quoted post / NIP-18 embed not in the cache, or the
+   * missing-id delta from a NIP-77 reconciliation). Opens short, id-scoped REQs; matching events
+   * ingest into the store and each sub closes on EOSE. No-ops for ids already requested this session.
+   *
+   * The need-list is CHUNKED (a cold-cache reconciliation can produce hundreds-to-thousands of ids,
+   * and one giant `{ids:[…]}` REQ frame both bloats a single Tor frame and can't drain within the
+   * cleanup window). Each chunk gets its own sub + timeout, so a slow chunk can't starve the others.
+   *
+   * Un-blacklist on cleanup: an id is added to fetchedIds up front (so re-renders don't re-request an
+   * in-flight id), but at cleanup any requested id whose event never actually arrived (`!store.has`)
+   * is REMOVED from fetchedIds. Otherwise a backlog truncated by the timeout over a slow Tor circuit
+   * would be blacklisted for the whole session — every later reconnect recomputes it as "need" but
+   * fetchById silently skips it, so the missing feed content never arrives until an app restart. Now
+   * the next connect/resync re-requests exactly the ids that didn't make it.
    */
   fetchById(ids: string[]): void {
     const want = ids.filter(id => id && !this.fetchedIds.has(id));
     if (want.length === 0) return;
+    for (let i = 0; i < want.length; i += FETCH_CHUNK_SIZE) {
+      this.fetchChunk(want.slice(i, i + FETCH_CHUNK_SIZE));
+    }
+  }
+
+  /** Open one id-scoped REQ for a bounded chunk of ids, un-blacklisting any that never arrive. */
+  private fetchChunk(want: string[]): void {
     for (const id of want) this.fetchedIds.add(id);
     const subId = `fetch:${this.fetchSeq++}`;
     this.knownSubIds.add(subId);
     const cleanup = (): void => {
       if (!this.fetchSubs.delete(subId)) return;
       this.knownSubIds.delete(subId);
+      // Retry-on-next-connect: drop ids that never ingested so they aren't blacklisted for the session.
+      for (const id of want) {
+        if (!this.store.has(id)) this.fetchedIds.delete(id);
+      }
       try { this.socket.send(closeMessage(subId)); } catch { /* socket gone */ }
     };
     this.fetchSubs.set(subId, cleanup);
@@ -540,6 +568,24 @@ export class RelayClient {
     if (!this.kinds.includes(event.kind) && !GROUP_KINDS.includes(event.kind)) {
       return false;
     }
+    // Dedupe BEFORE verifying. The sync design deliberately re-delivers events we already hold —
+    // the DM sub replays a 2-day gift-wrap window, org-config/self-lists carry no `since`, group
+    // resubs replay history, and every optimistic publish is echoed back by the relay. Re-running
+    // a full pure-JS schnorr verify (several ms on Hermes) just to drop the event as a duplicate
+    // one line later is wasted CPU precisely during reconnect/refresh bursts.
+    //
+    // SECURITY INVARIANT preserved: an event is only skipped here when store.has(id) — i.e. a copy
+    // is ALREADY stored, and (since the id IS the event hash and events only enter the store via the
+    // verify-then-save path below) that stored copy was signature-verified on first sight. We never
+    // store or hand an unverified event to a store-changing listener. Known ids still fire the
+    // "seen" listeners so echo-confirmation and liveness keep working; they never re-save or reach
+    // the `eventListeners`, matching the store.save()-dedupe behaviour they had before.
+    if (this.store.has(event.id)) {
+      for (const listener of this.seenListeners) {
+        listener(event);
+      }
+      return false; // known id — already verified on first ingest; skip re-verify + re-save
+    }
     if (!this.verify(event)) {
       return false;
     }
@@ -552,7 +598,7 @@ export class RelayClient {
       listener(event);
     }
     if (!this.store.save(event)) {
-      return false; // duplicate — already notified "seen" above
+      return false; // duplicate — already notified "seen" above (rare: raced concurrent ingest)
     }
     for (const listener of this.eventListeners) {
       listener(event);

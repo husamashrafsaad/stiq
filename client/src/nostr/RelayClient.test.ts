@@ -121,6 +121,77 @@ describe('RelayClient', () => {
     expect(store.size()).toBe(0);
   });
 
+  it('dedupes a known id BEFORE verifying, but still fires onSeen (echo-confirmation)', () => {
+    const socket = new FakeRelaySocket();
+    const store = new InMemoryEventStore();
+    const post = makePost('optimistic write echoed by relay', 1000);
+    store.save(post); // e.g. saved optimistically on publish, before the relay echoes it back
+
+    let verifyCalls = 0;
+    const client = new RelayClient(socket, store, {
+      verify: () => {
+        verifyCalls++;
+        return true;
+      },
+    });
+    const seen: string[] = [];
+    const stored: string[] = [];
+    client.onSeen(e => seen.push(e.id));
+    client.onEvent(e => stored.push(e.id));
+
+    socket.simulateOpen();
+    socket.emitEvent('feed', post); // relay echo of an event already in the store
+
+    // Signature verification is SKIPPED for the known id (its stored copy was verified on first
+    // sight) — the whole point of dedupe-before-verify.
+    expect(verifyCalls).toBe(0);
+    // But onSeen still fires so optimistic-write echo-confirmation / liveness keep working, while
+    // onEvent (store-changing) does not, matching the prior store.save()-dedupe behaviour.
+    expect(seen).toEqual([post.id]);
+    expect(stored).toEqual([]);
+    expect(store.size()).toBe(1);
+  });
+
+  it('verifies exactly once for a genuinely new id, then skips re-verify on the echo', () => {
+    const socket = new FakeRelaySocket();
+    const store = new InMemoryEventStore();
+    let verifyCalls = 0;
+    // eslint-disable-next-line no-new -- constructor wires socket.onMessage; driven via the socket
+    new RelayClient(socket, store, {
+      verify: () => {
+        verifyCalls++;
+        return true;
+      },
+    });
+    socket.simulateOpen();
+
+    const post = makePost('new then echoed', 1000);
+    socket.emitEvent('feed', post); // first sight — must verify
+    socket.emitEvent('feed', post); // duplicate — must NOT re-verify (now in store)
+    socket.emitEvent('feed', post); // and again
+
+    expect(verifyCalls).toBe(1);
+    expect(store.size()).toBe(1);
+  });
+
+  it('never stores an unverified event even when its id is unknown', () => {
+    const socket = new FakeRelaySocket();
+    const store = new InMemoryEventStore();
+    // Fails verification: the security invariant is that an unknown id must be verified before store.
+    const client = new RelayClient(socket, store, {verify: () => false});
+    const stored: string[] = [];
+    const seen: string[] = [];
+    client.onEvent(e => stored.push(e.id));
+    client.onSeen(e => seen.push(e.id));
+    socket.simulateOpen();
+
+    socket.emitEvent('feed', makePost('forged', 1000));
+
+    expect(store.size()).toBe(0);
+    expect(stored).toEqual([]);
+    expect(seen).toEqual([]); // an unverified unknown id fires NOTHING
+  });
+
   it('marks synced on EOSE', () => {
     const socket = new FakeRelaySocket();
     const client = new RelayClient(socket, new InMemoryEventStore());
@@ -321,6 +392,62 @@ describe('RelayClient NIP-77 reconciliation', () => {
       expect(frames).toContainEqual(['REQ', 'feed', {kinds: FEED_KINDS, since: 4700}]);
       socket.emitEose('feed');
       expect(synced).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe('RelayClient fetchById (chunking + un-blacklist on cleanup)', () => {
+  const idsOf = (frame: unknown): string[] => {
+    // ['REQ', subId, {ids: [...]}]
+    const f = frame as [string, string, {ids?: string[]}];
+    return f[0] === 'REQ' && f[2]?.ids ? f[2].ids : [];
+  };
+
+  it('chunks a large need-list into bounded id-scoped REQs', () => {
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, new InMemoryEventStore());
+    socket.simulateOpen();
+    socket.sent.length = 0; // drop the initial subscribe frame
+
+    const ids = Array.from({length: 250}, (_, i) => `id${i}`.padStart(8, '0'));
+    client.fetchById(ids);
+
+    const reqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
+    // 250 ids / 100 per chunk = 3 REQs of 100/100/50.
+    expect(reqs.map(idsOf).map(a => a.length)).toEqual([100, 100, 50]);
+    // Every id appears exactly once across the chunks.
+    expect(reqs.flatMap(idsOf).sort()).toEqual([...ids].sort());
+  });
+
+  it('re-requests ids that never arrived after the fetch cleanup fires (no permanent blacklist)', () => {
+    jest.useFakeTimers();
+    try {
+      const store = new InMemoryEventStore();
+      const socket = new FakeRelaySocket();
+      const client = new RelayClient(socket, store);
+      socket.simulateOpen();
+      socket.sent.length = 0;
+
+      const arrived = makePost('this one shows up', 1000);
+      client.fetchById([arrived.id, 'missing-id-that-never-arrives']);
+      // The requested-but-uncached id must not be re-requested while the fetch is still in flight.
+      socket.sent.length = 0;
+      client.fetchById(['missing-id-that-never-arrives']);
+      expect(socket.sent).toHaveLength(0);
+
+      // One of the two ids ingests; the other never does.
+      socket.emitEvent('fetch:0', arrived);
+
+      // Cleanup fires (12s). The arrived id stays blacklisted (it's in the store); the missing id is
+      // dropped from the blacklist so a later reconnect/resync can re-request it.
+      jest.advanceTimersByTime(12_001);
+      socket.sent.length = 0;
+
+      client.fetchById([arrived.id, 'missing-id-that-never-arrives']);
+      const reqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
+      expect(reqs.flatMap(idsOf)).toEqual(['missing-id-that-never-arrives']);
     } finally {
       jest.useRealTimers();
     }
