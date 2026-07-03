@@ -176,6 +176,8 @@ import {
   type ModScope,
   type CommunityConfig,
   type Governance,
+  type Limits,
+  type Permissions,
 } from '../moderation/organizerConfig';
 import {quotaFor, limitMessage, type LimitCategory} from '../moderation/limits';
 import {SessionManager} from '../onboarding/session';
@@ -501,6 +503,48 @@ export class AppRuntime {
    * memoizes `myProfile` on the feed reference, so a rebuilt feed hands it a fresh gradient too.
    */
   private _identityVersion = 0;
+
+  // ── Snapshot-scoped derived-value caches (findings #10/#11/#12/#13) ────────────────────────────
+  // getSnapshot() ran ~6-8 full-bucket store scans per emit (moderator roster, overlay, banned set,
+  // org config, bookmarks, subscriptions) even when nothing changed. Each is now version-keyed on the
+  // kind bucket(s) it reads, so a cache-hit snapshot does ZERO store queries for them, and the arrays
+  // keep a stable identity (killing MainScreen's per-emit arrangeFeed churn). Correctness is by
+  // version bump: store.save(kind) bumps versionOf([kind]) → the relevant cache misses immediately.
+  // Every cache degrades to recompute-every-time when the store lacks versionOf (see storeVersionOf).
+
+  /** moderatorNpubs() — the resolved roster, keyed on versionOf([AppData]) + organizer. */
+  private _rosterCache: {ver: number; org: string | undefined; npubs: readonly string[]} | undefined;
+  /** moderationOverlay() — keyed on versionOf([Report]) + roster identity. */
+  private _overlayCache: {ver: number; modKey: string; overlay: ModerationOverlay} | undefined;
+  /** Locked/pinned id arrays derived from the overlay — stable identity while the overlay is unchanged. */
+  private _overlayIdCache: {overlay: ModerationOverlay | undefined; locked: string[]; pinned: string[]} | undefined;
+  /** bannedAuthors() key-set — keyed on versionOf([Report]) + roster identity. */
+  private _bannedCache: {ver: number; modKey: string; banned: Set<string>} | undefined;
+  /** currentLimits() — keyed on versionOf([AppData]) + organizer. */
+  private _limitsCache: {ver: number; org: string | undefined; limits: Limits | undefined} | undefined;
+  /** currentPermissions() — keyed on versionOf([AppData]) + organizer. */
+  private _permsCache: {ver: number; org: string | undefined; perms: Permissions | undefined} | undefined;
+  /** bookmarkedPostIds() — keyed on versionOf([Bookmarks]) + myPubkey; stable array identity. */
+  private _bookmarksCache: {ver: number; myPubkey: string | undefined; ids: string[]} | undefined;
+  /** subscribedChannelSet() — keyed on versionOf([ChannelSubscriptions]) + channels version + myPubkey. */
+  private _subsCache: {ver: number; chVer: number; myPubkey: string | undefined; ids: string[]} | undefined;
+  /** getEventScore() reaction tally — one bucketed pass keyed on versionOf([Reaction]) + myPubkey. */
+  private _scoreCache: {ver: number; byTarget: Map<string, Event[]>} | undefined;
+  /** Per-channel derived (folded + auto-moderated) message list, keyed on the kinds it reads + id. */
+  private readonly _channelMsgCache = new Map<string, {ver: number; msgs: Event[]}>();
+  /** Per-group derived (folded + hidden-filtered, PRE-decryption) message list, keyed on kinds + id. */
+  private readonly _groupMsgCache = new Map<string, {ver: number; visible: Event[]}>();
+
+  /**
+   * Read the store's per-kind version sum, or `undefined` when the store has no version counters
+   * (dev/legacy stores) — in which case every version-keyed cache falls back to recomputing each
+   * call, preserving correctness. The SwappableEventStore always defines versionOf, so on-device and
+   * in jest (PersistentEventStore extends the versioned InMemoryEventStore) this returns a number.
+   */
+  private storeVersionOf(kinds: readonly number[]): number | undefined {
+    const s = this.deps.store as Partial<StoreWithVersion>;
+    return typeof s.versionOf === 'function' ? s.versionOf(kinds) : undefined;
+  }
 
   /**
    * created_at (seconds) of the newest identity (name/gradient) WE have committed locally — either
@@ -1103,19 +1147,99 @@ export class AppRuntime {
 
   /**
    * Current moderator roster: the organizer's dynamically published roster when present
-   * (community-code v2), otherwise the build-time fallback. Recomputed on each read so a
-   * freshly-received grant/withdraw takes effect without restart.
+   * (community-code v2), otherwise the build-time fallback. Version-cached on versionOf([AppData])
+   * + organizer so a freshly-received grant/withdraw (a new kind-30078 roster) takes effect on the
+   * next snapshot, while a firehose of non-config events reuses the cached array.
    */
   private moderatorNpubs(): readonly string[] {
     const org = this.organizerNpub();
+    const ver = this.storeVersionOf([Kind.AppData]);
+    const c = this._rosterCache;
+    if (ver !== undefined && c && c.ver === ver && c.org === org) return c.npubs;
     const base =
       currentModerators(this.deps.store, org) ??
       this.deps.moderators ??
       MODERATOR_NPUBS;
     // The organizer is the moderation trust root — always an admin (gets mod actions and may
     // author the community guide), even when not explicitly listed in their own roster.
-    if (!org) return base;
-    return base.includes(org) ? base : [org, ...base];
+    const npubs = !org ? base : base.includes(org) ? base : [org, ...base];
+    if (ver !== undefined) this._rosterCache = {ver, org, npubs};
+    return npubs;
+  }
+
+  /** Stable string key for a roster (order-independent), used to key roster-dependent caches. */
+  private moderatorsKeyOf(npubs: readonly string[]): string {
+    return [...npubs].sort().join('\0');
+  }
+
+  /** Version-cached moderation overlay (kind-1984 lock/pin/retag effects). Keyed on
+   * versionOf([Report]) + roster identity (the roster gates which reports count). */
+  private cachedOverlay(moderators: readonly string[]): ModerationOverlay {
+    const ver = this.storeVersionOf([Kind.Report]);
+    const modKey = this.moderatorsKeyOf(moderators);
+    const c = this._overlayCache;
+    if (ver !== undefined && c && c.ver === ver && c.modKey === modKey) return c.overlay;
+    const overlay = moderationOverlay(this.deps.store, moderators);
+    if (ver !== undefined) this._overlayCache = {ver, modKey, overlay};
+    return overlay;
+  }
+
+  /** Version-cached banned-author key set (kind-1984 ban/unban). Keyed on versionOf([Report]) +
+   * roster identity. Time-based ban expiry is not a store event, so — matching the prior _feedCache
+   * autoKey — it is intentionally not part of the key. */
+  private cachedBannedSet(moderators: readonly string[], nowSec: number): Set<string> {
+    const ver = this.storeVersionOf([Kind.Report]);
+    const modKey = this.moderatorsKeyOf(moderators);
+    const c = this._bannedCache;
+    if (ver !== undefined && c && c.ver === ver && c.modKey === modKey) return c.banned;
+    const banned = new Set(bannedAuthors(this.deps.store, moderators, nowSec).keys());
+    if (ver !== undefined) this._bannedCache = {ver, modKey, banned};
+    return banned;
+  }
+
+  /** Version-cached organizer rate-limit policy. Keyed on versionOf([AppData]) + organizer. */
+  private cachedLimits(): Limits | undefined {
+    const org = this.organizerNpub();
+    const ver = this.storeVersionOf([Kind.AppData]);
+    const c = this._limitsCache;
+    if (ver !== undefined && c && c.ver === ver && c.org === org) return c.limits;
+    const limits = currentLimits(this.deps.store, org);
+    if (ver !== undefined) this._limitsCache = {ver, org, limits};
+    return limits;
+  }
+
+  /** Version-cached organizer per-mod permission doc. Keyed on versionOf([AppData]) + organizer. */
+  private cachedPermissions(): Permissions | undefined {
+    const org = this.organizerNpub();
+    const ver = this.storeVersionOf([Kind.AppData]);
+    const c = this._permsCache;
+    if (ver !== undefined && c && c.ver === ver && c.org === org) return c.perms;
+    const perms = currentPermissions(this.deps.store, org);
+    if (ver !== undefined) this._permsCache = {ver, org, perms};
+    return perms;
+  }
+
+  /** Version-cached bookmark ids (kind-10003). Keyed on versionOf([Bookmarks]) + myPubkey; returns
+   * the SAME array reference while unchanged so MainScreen's memo deps stop churning. */
+  private cachedBookmarkedPostIds(): string[] {
+    const ver = this.storeVersionOf([Kind.Bookmarks]);
+    const c = this._bookmarksCache;
+    if (ver !== undefined && c && c.ver === ver && c.myPubkey === this.myPubkey) return c.ids;
+    const ids = bookmarkedPostIds(this.deps.store, this.myPubkey);
+    if (ver !== undefined) this._bookmarksCache = {ver, myPubkey: this.myPubkey, ids};
+    return ids;
+  }
+
+  /** Locked/pinned id arrays from the overlay, with STABLE identity while the overlay object is
+   * unchanged (the overlay is itself version-cached, so identical inputs → identical arrays). This
+   * stops MainScreen's pinnedSet/arrangeFeed memos from re-firing every emit. */
+  private overlayIdArrays(overlay: ModerationOverlay | undefined): {locked: string[]; pinned: string[]} {
+    const c = this._overlayIdCache;
+    if (c && c.overlay === overlay) return {locked: c.locked, pinned: c.pinned};
+    const locked = overlay ? [...overlay.lockedPostIds] : [];
+    const pinned = overlay ? [...overlay.pinnedPostIds] : [];
+    this._overlayIdCache = {overlay, locked, pinned};
+    return {locked, pinned};
   }
 
   /**
@@ -1184,7 +1308,10 @@ export class AppRuntime {
     const channels = this.enrolled ? this.listChannels() : [];
     // Live moderator overlay (lock/re-tag/pin effects). Single pass over kind-1984; feeds both
     // the snapshot's locked/pinned sets and buildFeed's label-override + pin-float ordering.
-    const overlay = this.enrolled ? moderationOverlay(this.deps.store, moderators) : undefined;
+    // Version-cached on versionOf([Report]) + roster so a firehose of non-report events reuses it.
+    const overlay = this.enrolled ? this.cachedOverlay(moderators) : undefined;
+    // Locked/pinned arrays keep a stable identity while `overlay` is unchanged (finding #11).
+    const {locked: lockedPostIds, pinned: pinnedPostIds} = this.overlayIdArrays(overlay);
     const snapshot: AppSnapshot = {
       enrolled: this.enrolled,
       lock: this.autolock.getState(),
@@ -1206,7 +1333,7 @@ export class AppRuntime {
           : false,
       modScopes:
         this.enrolled && this.myPubkey && isModerator(this.myPubkey, moderators)
-          ? scopesFor(this.myPubkey, currentPermissions(this.deps.store, this.organizerNpub()))
+          ? scopesFor(this.myPubkey, this.cachedPermissions())
           : [],
       sendStatus: this.outbox.statuses(),
       tagPolicy: this.tagPolicy,
@@ -1214,12 +1341,10 @@ export class AppRuntime {
       postRules: this.postRules,
       reasons: this.reasons,
       ranking: this.ranking,
-      allowVoice:
-        this.enrolled &&
-        currentLimits(this.deps.store, this.organizerNpub())?.allowVoice === true,
-      bookmarkedPostIds: this.enrolled ? bookmarkedPostIds(this.deps.store, this.myPubkey) : [],
-      lockedPostIds: overlay ? [...overlay.lockedPostIds] : [],
-      pinnedPostIds: overlay ? [...overlay.pinnedPostIds] : [],
+      allowVoice: this.enrolled && this.cachedLimits()?.allowVoice === true,
+      bookmarkedPostIds: this.enrolled ? this.cachedBookmarkedPostIds() : [],
+      lockedPostIds,
+      pinnedPostIds,
     };
     this._lastSnapshot = snapshot;
     return snapshot;
@@ -1241,7 +1366,7 @@ export class AppRuntime {
     // The rule signature is part of the cache key so a policy change re-runs the build (the
     // posts themselves bump feedVer; the rules don't, so they need their own key component).
     const nowSec = Math.floor(Date.now() / 1000);
-    const banned = new Set(bannedAuthors(this.deps.store, moderators, nowSec).keys());
+    const banned = this.cachedBannedSet(moderators, nowSec);
     const autoCfg = {postRules: this.postRules, postRulesAt: this.postRulesAt, bannedAuthors: banned};
     const r = this.postRules;
     const autoKey = `${this.postRulesAt}|${r.note.max}|${r.note.labelRequired}|${r.article.max}|${r.article.labelRequired}|${[...banned].sort().join(',')}`;
@@ -1610,10 +1735,32 @@ export class AppRuntime {
 
   /** Aggregate reaction score + the viewer's own vote for any event (used by comment likes). */
   getEventScore(id: string): {score: number; myVote: VoteDirection | null} {
-    const reactions = this.deps.store.query({kinds: [Kind.Reaction]}).filter(r => reactionTarget(r) === id);
+    // Serve from the version-cached target→reactions map (one bucketed pass per kind-7 version)
+    // instead of a full store scan+filter per call. ThreadView calls this per visible comment on
+    // every render, so this turns O(comments × reactions) back into O(reactions) once per version
+    // (findings #12/#14). Signature unchanged, so App.tsx's inline closure + LogPostView are untouched.
+    const reactions = this.reactionTally().get(id) ?? [];
     const {score} = scoreReactions(reactions);
     const mine = this.myPubkey ? myVoteFor(reactions, this.myPubkey) : null;
     return {score, myVote: mine};
+  }
+
+  /** Reaction bucket map (target id → its kind-7 reactions), version-cached on versionOf([Reaction]).
+   * Shared by getEventScore (per-comment likes) and getReactionsByTarget (channel tallies). */
+  private reactionTally(): Map<string, Event[]> {
+    const ver = this.storeVersionOf([Kind.Reaction]);
+    const c = this._scoreCache;
+    if (ver !== undefined && c && c.ver === ver) return c.byTarget;
+    const byTarget = new Map<string, Event[]>();
+    for (const r of this.deps.store.query({kinds: [Kind.Reaction]})) {
+      const target = reactionTarget(r);
+      if (!target) continue;
+      const bucket = byTarget.get(target);
+      if (bucket) bucket.push(r);
+      else byTarget.set(target, [r]);
+    }
+    if (ver !== undefined) this._scoreCache = {ver, byTarget};
+    return byTarget;
   }
 
   /**
@@ -1705,6 +1852,14 @@ export class AppRuntime {
   }
 
   getChannelMessages(channelId: string): Event[] {
+    // Version-cache the fully-derived (folded + auto-moderated) list on the kinds it reads: channel
+    // broadcasts (1311), space settings (30078), and restore/owner reports (1984). ChannelList calls
+    // this per channel per render, so an unchanged store now returns the cached array (finding #13).
+    // Channels are plaintext today; the encrypted branch below runs only if the guard trips, and the
+    // decrypt is version-keyed too since a new encrypted message bumps the 1311 version.
+    const ver = this.storeVersionOf([Kind.LiveChat, Kind.AppData, Kind.Report]);
+    const cached = ver !== undefined ? this._channelMsgCache.get(channelId) : undefined;
+    if (cached && cached.ver === ver) return cached.msgs;
     let msgs = channelMessages(this.deps.store, channelId);
     // NIP-53 channels are public today (no `private` flag), so messages are plaintext. Defensive
     // E2E guard: if any channel message ever carries the encrypted marker, decrypt it with this
@@ -1716,8 +1871,9 @@ export class AppRuntime {
     const auto = spaceAutoHidden(this.deps.store, msgs, this.spaceAutoCfg(channelId, 'channel'));
     const owner = channelOwnerOf(channelId);
     const hidden = owner ? ownerReportedIds(this.deps.store, owner) : new Set<string>();
-    if (!auto.size && !hidden.size) return msgs;
-    return msgs.filter(m => !auto.has(m.id) && !hidden.has(m.id));
+    const result = !auto.size && !hidden.size ? msgs : msgs.filter(m => !auto.has(m.id) && !hidden.has(m.id));
+    if (ver !== undefined) this._channelMsgCache.set(channelId, {ver, msgs: result});
+    return result;
   }
 
   /**
@@ -1726,15 +1882,7 @@ export class AppRuntime {
    * per-message store scan). Mirrors the feed's reaction bucketing.
    */
   getReactionsByTarget(): Map<string, Event[]> {
-    const map = new Map<string, Event[]>();
-    for (const r of this.deps.store.query({kinds: [Kind.Reaction]})) {
-      const target = reactionTarget(r);
-      if (!target) continue;
-      const bucket = map.get(target);
-      if (bucket) bucket.push(r);
-      else map.set(target, [r]);
-    }
-    return map;
+    return this.reactionTally();
   }
 
   getProfile(pubkey: string): Profile {
@@ -1977,13 +2125,25 @@ export class AppRuntime {
    * (an owner is implicitly subscribed to their own channel).
    */
   private subscribedChannelSet(channels: Channel[] = this.listChannels()): string[] {
+    // Keyed on the subscription-list bucket (10009) AND the channel-list bucket (30311/5, since a
+    // channel WE own is implicitly subscribed) + myPubkey. Returns the SAME array reference while
+    // unchanged (finding #11) — and drops the redundant second sort the audit found (there is none
+    // to add here; the Set already dedupes without sorting).
+    const ver = this.storeVersionOf([Kind.ChannelSubscriptions]);
+    const chVer = this.storeVersionOf([Kind.LiveActivity, Kind.Delete]) ?? 0;
+    const c = this._subsCache;
+    if (ver !== undefined && c && c.ver === ver && c.chVer === chVer && c.myPubkey === this.myPubkey) {
+      return c.ids;
+    }
     const subscribed = new Set(subscribedChannelIds(this.deps.store, this.myPubkey));
     if (this.myPubkey) {
       for (const ch of channels) {
         if (ch.owner === this.myPubkey) subscribed.add(ch.id);
       }
     }
-    return [...subscribed];
+    const ids = [...subscribed];
+    if (ver !== undefined) this._subsCache = {ver, chVer, myPubkey: this.myPubkey, ids};
+    return ids;
   }
 
   /** Whether the user is subscribed to (or owns) a channel. */
@@ -2650,13 +2810,29 @@ export class AppRuntime {
 
   /** Group chat messages (kind 9), oldest first, minus moderator hides; decrypted for private spaces. */
   getGroupMessages(groupId: string): Event[] {
-    const msgs = groupChatMessagesOf(this.deps.store, groupId);
-    // Honour the organizer-rooted moderator roster: a message a community moderator hid (or whose
-    // author they muted) must not render in a group/broadcast view.
-    const hides = moderatorHides(this.deps.store, this.moderatorNpubs());
-    // Plus the space's own admin-set content rules (client-side auto-remove → space mod log).
-    const auto = spaceAutoHidden(this.deps.store, msgs, this.spaceAutoCfg(groupId, 'group'));
-    const visible = msgs.filter(m => !isModeratorHidden(m, hides) && !auto.has(m.id));
+    // Version-cache the derived, hidden-filtered list (edit-folding + moderator hides + space
+    // auto-moderation) on the kinds it reads: chat (9), moderator/space reports (1984), mute lists
+    // (10000), space settings (30078); plus roster identity (moderatorHides is roster-gated). The
+    // decrypt step below is deliberately LEFT OUT of the cache — a later agent owns the decrypted-
+    // plaintext cache — so private spaces still re-decrypt per call, but skip the store scans/fold.
+    const moderators = this.moderatorNpubs();
+    const ver = this.storeVersionOf([GroupKind.Chat, Kind.Report, Kind.MuteList, Kind.AppData]);
+    const modKey = this.moderatorsKeyOf(moderators);
+    const cacheKey = `${groupId}\0${modKey}`;
+    const cached = ver !== undefined ? this._groupMsgCache.get(cacheKey) : undefined;
+    let visible: Event[];
+    if (cached && cached.ver === ver) {
+      visible = cached.visible;
+    } else {
+      const msgs = groupChatMessagesOf(this.deps.store, groupId);
+      // Honour the organizer-rooted moderator roster: a message a community moderator hid (or whose
+      // author they muted) must not render in a group/broadcast view.
+      const hides = moderatorHides(this.deps.store, moderators);
+      // Plus the space's own admin-set content rules (client-side auto-remove → space mod log).
+      const auto = spaceAutoHidden(this.deps.store, msgs, this.spaceAutoCfg(groupId, 'group'));
+      visible = msgs.filter(m => !isModeratorHidden(m, hides) && !auto.has(m.id));
+      if (ver !== undefined) this._groupMsgCache.set(cacheKey, {ver, visible});
+    }
     // Then decrypt-on-read for a space we treat as encrypted (relay 39000 private OR locally marked):
     // replace each encrypted message's content with plaintext and HIDE anything undecryptable.
     // Public/broadcast groups are untouched (plaintext pass-through).
@@ -2987,6 +3163,20 @@ export class AppRuntime {
     this._feedCache = undefined;
     this._channelsCache = undefined;
     this._identityVersion = 0;
+    // Snapshot-scoped derived-value caches (findings #10/#11/#12/#13). The SwappableEventStore's
+    // version base advances on swap so version keys can never collide across communities, but we drop
+    // these anyway so no stale object survives the switch (matching _feedCache/_channelsCache).
+    this._rosterCache = undefined;
+    this._overlayCache = undefined;
+    this._overlayIdCache = undefined;
+    this._bannedCache = undefined;
+    this._limitsCache = undefined;
+    this._permsCache = undefined;
+    this._bookmarksCache = undefined;
+    this._subsCache = undefined;
+    this._scoreCache = undefined;
+    this._channelMsgCache.clear();
+    this._groupMsgCache.clear();
     clearItemCache();
     this._spaceKeyCache.clear();
     this._spaceEpoch.clear();
