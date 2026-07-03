@@ -11,7 +11,7 @@
  */
 import React, {useEffect, useState} from 'react';
 import {Linking, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
-import {colors, radius, space, type as typeScale, weight, type Palette} from '../../ui/theme';
+import {radius, space, type as typeScale, weight, type Palette} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
 import {describeConnection, type ConnectionState} from '../../connection';
 import type {TransportType} from '../../tor/types';

@@ -204,7 +204,7 @@ export function LogPostView({
         </View>
       </View>
     ),
-    [banner, label, title, authorName, authorNpub, authorGradient, authorSeed, at, body, score, commentCount],
+    [banner, label, labels, title, authorName, authorNpub, authorGradient, authorSeed, at, body, score, commentCount],
   );
 
   return (

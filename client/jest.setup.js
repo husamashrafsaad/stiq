@@ -1,3 +1,4 @@
+/* eslint-env jest */
 // Jest environment shims for React Native native modules that have no native
 // backing under Jest and would otherwise throw at import time.
 

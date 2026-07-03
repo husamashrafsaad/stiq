@@ -108,7 +108,7 @@ describe('NIP-17 sealed DMs', () => {
     const aliceSK = generateSecretKey();
     const bobSK = generateSecretKey();
     const bobPub = getPublicKey(bobSK);
-    const {seal, rumorId} = createDmSeal(aliceSK, bobPub, 'hi');
+    const {rumorId} = createDmSeal(aliceSK, bobPub, 'hi');
     // A reaction later references this rumorId; the sender knows it up-front for its own echo.
     expect(rumorId).toMatch(/^[0-9a-f]{64}$/);
     // openDM (peer) recovers the SAME rumor id from its own wrap.
