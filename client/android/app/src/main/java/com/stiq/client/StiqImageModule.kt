@@ -79,30 +79,28 @@ class StiqImageModule(reactContext: ReactApplicationContext) :
     }
 
     /**
-     * Decode an image and return a square res×res RGBA buffer for the Stiq Pictures pixel engine.
-     * Center-crops to the largest square (cover, no stretch distortion) then area-scales to res.
-     * This replaces the design pipeline's canvas drawSquare→getImageData with a native decode; the
-     * median-cut/dither run in pure JS on the returned bytes. Nothing leaves the device.
+     * Decode an image and return the WHOLE photo as a width×height RGBA buffer for the Stiq Pictures
+     * pixel engine (scaled down so the longer side ≤ maxSide — NO crop; the JS cropper frames it, so
+     * the user can pan the full photo within the square viewport). This replaces the design pipeline's
+     * canvas drawSquare→getImageData with a native decode; the median-cut/dither run in pure JS on the
+     * returned bytes. Nothing leaves the device.
      */
     @ReactMethod
-    fun pixels(bytesBase64: String, res: Int, promise: Promise) {
+    fun pixels(bytesBase64: String, maxSide: Int, promise: Promise) {
         Thread {
             try {
                 val input = Base64.decode(bytesBase64, Base64.DEFAULT)
                 val src = BitmapFactory.decodeByteArray(input, 0, input.size)
                     ?: throw Exception("input is not a decodable image")
 
-                val dim = if (res in 1..1024) res else 384
-                // Center-crop to the largest square, then scale to dim×dim (cover).
-                val side = minOf(src.width, src.height)
-                val sx = (src.width - side) / 2
-                val sy = (src.height - side) / 2
-                val cropped = Bitmap.createBitmap(src, sx, sy, side, side)
-                val square = Bitmap.createScaledBitmap(cropped, dim, dim, true)
+                val limit = if (maxSide in 1..2048) maxSide else 512
+                val scaled = scaleWithin(src, limit) // whole photo, longer side ≤ limit
+                val w = scaled.width
+                val h = scaled.height
 
-                val px = IntArray(dim * dim)
-                square.getPixels(px, 0, dim, 0, 0, dim, dim)
-                val rgba = ByteArray(dim * dim * 4)
+                val px = IntArray(w * h)
+                scaled.getPixels(px, 0, w, 0, 0, w, h)
+                val rgba = ByteArray(w * h * 4)
                 for (i in px.indices) {
                     val p = px[i]
                     rgba[i * 4] = ((p shr 16) and 0xff).toByte()     // R
@@ -112,7 +110,8 @@ class StiqImageModule(reactContext: ReactApplicationContext) :
                 }
 
                 val result = WritableNativeMap().apply {
-                    putInt("size", dim)
+                    putInt("width", w)
+                    putInt("height", h)
                     putString("rgbaBase64", Base64.encodeToString(rgba, Base64.NO_WRAP))
                 }
                 promise.resolve(result)

@@ -28,7 +28,7 @@ import {
 import {launchCamera, launchImageLibrary} from 'react-native-image-picker';
 import Svg, {Circle} from 'react-native-svg';
 import {colors, radius, space, weight as fweight} from '../../ui/theme';
-import {getMediaService, type RgbaSquare} from '../../media/mediaService';
+import {getMediaService, type RgbaImage} from '../../media/mediaService';
 import {indexedPngDataUri} from '../../media/png';
 import {
   DITHER_NAME,
@@ -37,6 +37,7 @@ import {
   IDENTITY_TRANSFORM,
   fmtKB,
   pixelate,
+  pixelateWithPalette,
   weight as pictureWeight,
   type Dither,
   type Transform,
@@ -44,8 +45,8 @@ import {
 import {encodeInlinePicture} from '../picture';
 import {evaluatePicture, pictureViolationMessage, type PictureRules} from '../pictureRules';
 
-/** Working source size the native decoder returns (matches the design's 384px working canvas). */
-const WORK = 384;
+/** Longer-side cap the native decoder scales the picked photo to (whole photo, no crop). */
+const WORK = 512;
 
 export interface PictureComposerProps {
   visible: boolean;
@@ -70,8 +71,21 @@ function sizeLabel(res: number): string {
   return res <= 64 ? 'Small' : res <= 128 ? 'Standard' : 'High';
 }
 
+/** Clamp a transform's pan to the range where the viewport square still fits inside the photo. */
+function clampPan(t: Transform, s: RgbaImage | null): Transform {
+  if (!s) return t;
+  const visSide = Math.min(s.width, s.height) / Math.max(1, t.zoom);
+  const maxFx = Math.max(0, (s.width - visSide) / (2 * s.width));
+  const maxFy = Math.max(0, (s.height - visSide) / (2 * s.height));
+  return {
+    ...t,
+    panX: Math.max(-maxFx, Math.min(maxFx, t.panX)),
+    panY: Math.max(-maxFy, Math.min(maxFy, t.panY)),
+  };
+}
+
 export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: PictureComposerProps): React.JSX.Element {
-  const [src, setSrc] = useState<RgbaSquare | null>(null);
+  const [src, setSrc] = useState<RgbaImage | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [transform, setTransform] = useState<Transform>(IDENTITY_TRANSFORM);
@@ -88,11 +102,18 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
   const raf = useRef<ReturnType<typeof requestAnimationFrame> | null>(null);
   const transformRef = useRef(transform);
   transformRef.current = transform;
+  const srcRef = useRef(src);
+  srcRef.current = src;
   // The pan/zoom responders are created ONCE, so they must call the LATEST render closure (fresh
   // src/res/colours/dither) via a ref rather than a stale captured one; transform is read live from
   // transformRef, which we update synchronously in the gesture handlers.
   const renderRef = useRef<(fast: boolean) => void>(() => {});
   const panBase = useRef({x: 0, y: 0});
+  const frameWidthRef = useRef(320); // on-screen frame px (measured), for 1:1 pan gearing
+  // Palette from the last SETTLED render, reused during a drag so each frame skips median-cut.
+  const paletteRef = useRef<number[][] | null>(null);
+  // Debounce timer for the (expensive) settled render on control changes.
+  const fullTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Offered sizes/colours are clamped by the organizer's caps.
   const offeredRes = useMemo(() => RES.filter(r => r <= rules.maxRes), [rules.maxRes]);
@@ -121,14 +142,35 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
   const violations = evaluatePicture(framedWeight, spentBytes, rules);
   const over = violations.length > 0;
   const remaining = rules.allowanceBytes > 0 ? Math.max(0, rules.allowanceBytes - spentBytes) : Infinity;
+  // Panning does something only when the viewport is smaller than the photo: zoomed in, or a
+  // non-square photo (which overflows the square viewport on its long axis at base zoom). Gate the
+  // "drag to reposition" affordance on this so the user is never invited to a no-op drag.
+  const canPan = !!src && (transform.zoom > 1 || (src.width !== src.height));
 
-  // ── render the live preview (fast path caps res during a gesture) ──
+  // ── render the live preview ──
+  // Two paths, tuned so dragging/zooming stays smooth on device:
+  //  • fast (during a gesture): low res, supersample 1, REUSE the cached palette (no median-cut), and
+  //    encode the PNG at 1× (a tiny buffer — RN's <Image> upscales it) so we don't build a ~1MB
+  //    base64 string every frame.
+  //  • settled (gesture end / control change): true-ish res, fresh median-cut palette (cached for the
+  //    next drag), and a crisp integer-upscaled PNG.
   const renderPreview = (fast: boolean): void => {
     const source = src;
     if (!source) return;
-    const previewRes = fast ? Math.min(res, 64) : Math.min(res, 160);
-    const result = pixelate(source.rgba, source.size, transformRef.current, previewRes, colours, dither, fast ? 1 : 2);
-    setPreviewUri(indexedPngDataUri(result.indices, result.palette, result.res, Math.max(1, Math.round(300 / previewRes))));
+    // Error-diffusion dithers (Floyd/Atkinson) are a serial per-pixel pass — too heavy per drag
+    // frame; the drag preview substitutes a cheap ordered dither, the settled render uses the real one.
+    const drawDither: Dither = fast && (dither === 'diffusion' || dither === 'atkinson') ? 'ordered' : dither;
+    if (fast && paletteRef.current && paletteRef.current.length === colours) {
+      const previewRes = Math.min(res, 72);
+      const result = pixelateWithPalette(source.rgba, source.width, source.height, transformRef.current, previewRes, paletteRef.current, drawDither, 1);
+      setPreviewUri(indexedPngDataUri(result.indices, result.palette, result.res, 1));
+      return;
+    }
+    // Settled preview goes higher (up to 160) so the top resolution steps show more detail than 128.
+    const previewRes = fast ? Math.min(res, 72) : Math.min(res, 160);
+    const result = pixelate(source.rgba, source.width, source.height, transformRef.current, previewRes, colours, drawDither, fast ? 1 : 2);
+    paletteRef.current = result.palette; // cache for the next drag frame
+    setPreviewUri(indexedPngDataUri(result.indices, result.palette, result.res, fast ? 1 : Math.max(1, Math.round(340 / previewRes))));
   };
   renderRef.current = renderPreview; // always point at the freshest closure (fresh src/res/colours/dither)
 
@@ -140,34 +182,69 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
     });
   };
 
-  // Re-render on any control change (res / colours / dither / new source).
+  // Debounced settled render — coalesces rapid control taps (res/colours/dither) into one heavy pass.
+  const scheduleFull = (): void => {
+    if (fullTimer.current) clearTimeout(fullTimer.current);
+    fullTimer.current = setTimeout(() => renderRef.current(false), 90);
+  };
+
+  // A control change invalidates the cached palette (colours) and re-renders (debounced). A NEW
+  // source renders immediately.
+  const prevSrc = useRef(src);
   useEffect(() => {
-    if (src) renderPreview(false);
+    if (!src) return;
+    paletteRef.current = null; // force a fresh palette for the new res/colours/dither/source
+    if (prevSrc.current !== src) {
+      prevSrc.current = src;
+      renderPreview(false); // new photo → paint now, no debounce
+    } else {
+      scheduleFull();
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [src, res, colours, dither]);
 
+  useEffect(() => () => { if (fullTimer.current) clearTimeout(fullTimer.current); }, []);
+
   // Pan the frame (clamped inside pixelEngine.transformDownsample). gestureState.dx is cumulative
-  // from the grant, so we pan from the grant-time base rather than adding each frame (which would
-  // accelerate). transformRef is updated synchronously so the render reads the latest pan.
+  // from the grant, so we pan from the grant-time base rather than adding each frame. transformRef is
+  // updated synchronously so the render reads the latest pan; we AVOID setTransform during the move
+  // (it would re-render the whole sheet every gesture event) and sync it on release. Capture guards
+  // stop the parent ScrollView from stealing the drag.
   const pan = useRef(
     PanResponder.create({
       onStartShouldSetPanResponder: () => true,
+      onStartShouldSetPanResponderCapture: () => true,
       onMoveShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponderCapture: () => true,
+      onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: () => {
         panBase.current = {x: transformRef.current.panX, y: transformRef.current.panY};
         setDragging(true);
       },
       onPanResponderMove: (_e, g) => {
-        const next = {...transformRef.current, panX: panBase.current.x + g.dx / 2000, panY: panBase.current.y + g.dy / 2000};
-        transformRef.current = next;
-        setTransform(next);
+        // 1:1-ish feel: a finger drag of one frame-width moves the crop ~one frame-width of photo,
+        // finer as you zoom in. `panX` is a fraction of the photo; the engine clamps it to the photo.
+        // Sign is negative so the image follows the finger (drag right → reveal the left).
+        const gear = frameWidthRef.current * Math.max(1, transformRef.current.zoom);
+        transformRef.current = clampPan(
+          {...transformRef.current, panX: panBase.current.x - g.dx / gear, panY: panBase.current.y - g.dy / gear},
+          srcRef.current,
+        );
         scheduleRender(true);
       },
       onPanResponderRelease: () => {
         setDragging(false);
+        setTransform(transformRef.current); // sync state after the gesture
+        // Cancel the in-flight fast frame so it can't fire AFTER (and clobber) the crisp settled render.
+        if (raf.current) { cancelAnimationFrame(raf.current); raf.current = null; }
         renderRef.current(false);
       },
-      onPanResponderTerminate: () => setDragging(false),
+      onPanResponderTerminate: () => {
+        setDragging(false);
+        setTransform(transformRef.current);
+        if (raf.current) { cancelAnimationFrame(raf.current); raf.current = null; }
+        renderRef.current(false);
+      },
     }),
   ).current;
 
@@ -199,7 +276,7 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
   const add = (): void => {
     if (!src || over) return;
     // Render at full resolution for the final token (the preview was capped for responsiveness).
-    const result = pixelate(src.rgba, src.size, transformRef.current, res, colours, dither, 2);
+    const result = pixelate(src.rgba, src.width, src.height, transformRef.current, res, colours, dither, 2);
     const token = encodeInlinePicture(result, dither, label);
     // Token length ≈ weight(); report the exact encoded length so the allowance stays accurate.
     const b64 = /;([A-Za-z0-9+/=]+)\]\]$/.exec(token);
@@ -225,10 +302,12 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
     renderRef.current(false);
   };
   const setZoom = (z: number): void => {
-    const next = {...transformRef.current, zoom: Math.max(1, Math.min(3, z))};
+    // Re-clamp pan for the new zoom (zooming out shrinks the pannable range).
+    const next = clampPan({...transformRef.current, zoom: Math.max(1, Math.min(3, z))}, srcRef.current);
     transformRef.current = next;
     setTransform(next);
-    scheduleRender(true);
+    scheduleRender(true); // smooth low-res update now
+    scheduleFull(); // crisp render ~90ms after the last zoom change
   };
 
   const picked = !!src;
@@ -275,15 +354,18 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
         ) : (
           // ── Edit / Frame ──
           <>
-            <ScrollView contentContainerStyle={s.editBody} keyboardShouldPersistTaps="handled">
-              <View style={s.frame} {...pan.panHandlers}>
+            <ScrollView contentContainerStyle={s.editBody} keyboardShouldPersistTaps="handled" scrollEnabled={!dragging}>
+              <View
+                style={s.frame}
+                onLayout={e => { frameWidthRef.current = e.nativeEvent.layout.width; }}
+                {...pan.panHandlers}>
                 {previewUri ? (
                   <Image source={{uri: previewUri}} style={s.frameImg} resizeMode="cover" />
                 ) : (
                   <ActivityIndicator color="#fff" />
                 )}
-                {/* Rule-of-thirds grid, visible while dragging (design .grid3). */}
-                {dragging && (
+                {/* Rule-of-thirds grid, visible while dragging when there's room to pan (design .grid3). */}
+                {dragging && canPan && (
                   <View style={s.grid3} pointerEvents="none">
                     <View style={[s.gridV, {left: '33.33%'}]} />
                     <View style={[s.gridV, {left: '66.66%'}]} />
@@ -291,9 +373,11 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
                     <View style={[s.gridH, {top: '66.66%'}]} />
                   </View>
                 )}
-                <View style={s.frameHint}>
-                  <Text style={s.frameHintText}>drag to reposition</Text>
-                </View>
+                {canPan && (
+                  <View style={s.frameHint}>
+                    <Text style={s.frameHintText}>drag to reposition</Text>
+                  </View>
+                )}
               </View>
 
               <View style={s.tools}>
@@ -444,22 +528,44 @@ function Segmented<T extends string | number>({
   );
 }
 
-/** A minimal zoom slider (1..3) — no slider dependency in the tree, so it's hand-rolled. */
+/**
+ * A minimal zoom slider (1..3) — no slider dependency in the tree, so it's hand-rolled. The
+ * PanResponder is created ONCE (recreating it per render drops the in-flight gesture); it reads live
+ * width / callback via refs and computes the touch x from gestureState (robust regardless of which
+ * child the finger lands on) with the parent ScrollView blocked from stealing the horizontal drag.
+ */
 function ZoomSlider({value, onChange}: {value: number; onChange: (v: number) => void}): React.JSX.Element {
-  const [width, setWidth] = useState(1);
-  // Map a touch x to 1..3 across the track width.
-  const responder = PanResponder.create({
-    onStartShouldSetPanResponder: () => true,
-    onMoveShouldSetPanResponder: () => true,
-    onPanResponderGrant: e => onChange(1 + (Math.max(0, Math.min(width, e.nativeEvent.locationX)) / width) * 2),
-    onPanResponderMove: e => onChange(1 + (Math.max(0, Math.min(width, e.nativeEvent.locationX)) / width) * 2),
-  });
+  const widthRef = useRef(1);
+  const leftRef = useRef(0);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+  const setFromX = (x: number): void => {
+    const w = widthRef.current || 1;
+    onChangeRef.current(1 + (Math.max(0, Math.min(w, x)) / w) * 2);
+  };
+  const setFromXRef = useRef(setFromX);
+  setFromXRef.current = setFromX;
+  const responder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onStartShouldSetPanResponderCapture: () => true,
+      onMoveShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponderCapture: () => true,
+      onPanResponderTerminationRequest: () => false,
+      onPanResponderGrant: (e, g) => {
+        // page-left of the track = touch page-x minus its offset within the track.
+        leftRef.current = g.x0 - e.nativeEvent.locationX;
+        setFromXRef.current(e.nativeEvent.locationX);
+      },
+      onPanResponderMove: (_e, g) => setFromXRef.current(g.moveX - leftRef.current),
+    }),
+  ).current;
   const pct = ((value - 1) / 2) * 100;
   return (
-    <View style={s.slider} onLayout={e => setWidth(e.nativeEvent.layout.width)} {...responder.panHandlers}>
-      <View style={s.sliderTrack} />
-      <View style={[s.sliderFill, {width: `${pct}%`}]} />
-      <View style={[s.sliderThumb, {left: `${pct}%`}]} />
+    <View style={s.slider} onLayout={e => { widthRef.current = e.nativeEvent.layout.width; }} {...responder.panHandlers}>
+      <View style={s.sliderTrack} pointerEvents="none" />
+      <View style={[s.sliderFill, {width: `${pct}%`}]} pointerEvents="none" />
+      <View style={[s.sliderThumb, {left: `${pct}%`}]} pointerEvents="none" />
     </View>
   );
 }
