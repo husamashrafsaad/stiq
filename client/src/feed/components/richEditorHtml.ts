@@ -125,9 +125,20 @@ export function richEditorHtml(theme: RichEditorTheme): string {
        NoCabView.kt); this rule handles the iOS callout + link long-press. */
     -webkit-touch-callout: none;
     word-wrap: break-word; overflow-wrap: break-word;
+    /* Arabic / bilingual: each paragraph takes its OWN base direction from its first strong
+       character (Unicode P2/P3 — the same rule firstStrongDir() applies everywhere else in the
+       app), live as you type, so an Arabic line right-aligns RTL while an adjacent English line
+       stays LTR. unicode-bidi is NOT inherited, so it's re-declared on every block element below. */
+    unicode-bidi: plaintext; text-align: start;
   }
   #ed:empty::before {
     content: attr(data-ph); color: ${t.muted}; pointer-events: none;
+  }
+  /* Per-paragraph first-strong direction for every block the editor can contain (contenteditable
+     also spawns bare <div> lines). Verified in headless Chromium (= Android WebView): Arabic and
+     digit-led-Arabic paragraphs align RIGHT, English LEFT. */
+  #ed p, #ed div, #ed h1, #ed h2, #ed h3, #ed li, #ed blockquote {
+    unicode-bidi: plaintext; text-align: start;
   }
   #ed h1 { font-size: 1.5em; font-weight: 700; margin: 0.4em 0 0.3em; }
   #ed h2 { font-size: 1.25em; font-weight: 700; margin: 0.4em 0 0.3em; }

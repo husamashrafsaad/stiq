@@ -88,6 +88,16 @@ describe('richEditorHtml', () => {
     expect(html).toContain('atCaret');
   });
 
+  it('auto-directions each paragraph by its first strong character (Arabic/bilingual RTL)', () => {
+    // unicode-bidi: plaintext is the CSS form of firstStrongDir()'s per-paragraph rule — an Arabic
+    // line right-aligns RTL while an adjacent English line stays LTR, live as typed. It is applied to
+    // the editing surface AND (since unicode-bidi is not inherited) to every block it can contain.
+    // Alignment verified visually in headless Chromium, which is Android's WebView engine.
+    const css = html.slice(0, html.indexOf('</style>')).replace(/\s+/g, ' ');
+    expect(css).toMatch(/#ed \{[^}]*unicode-bidi: plaintext; text-align: start;/);
+    expect(css).toContain('#ed p, #ed div, #ed h1, #ed h2, #ed h3, #ed li, #ed blockquote { unicode-bidi: plaintext; text-align: start; }');
+  });
+
   it('the embedded page script parses (guards the WebView editor against a syntax error)', () => {
     const m = html.match(/<script>([\s\S]*?)<\/script>/);
     expect(m).toBeTruthy();
