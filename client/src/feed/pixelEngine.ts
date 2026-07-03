@@ -99,7 +99,14 @@ export function transformDownsample(
   // stays inside the photo — this is what lets you slide along the overflowing axis at zoom 1.
   const cx = Math.max(halfV, Math.min(srcW - halfV, srcW / 2 + t.panX * srcW));
   const cy = Math.max(halfV, Math.min(srcH - halfV, srcH / 2 + t.panY * srcH));
-  const n = Math.max(1, Math.floor(supersample));
+  // Supersample count: `supersample <= 0` means AUTO — pick ~one sample per source pixel the output
+  // pixel covers (visSide/res), capped, so a large downsample is properly area-averaged instead of
+  // point-sampled (which aliases into a noisy/degraded pixel-art). Callers pass 1 for the fast drag
+  // path and 0 (auto) for the settled/final render.
+  const n =
+    supersample <= 0
+      ? Math.max(1, Math.min(4, Math.round(visSide / res)))
+      : Math.max(1, Math.floor(supersample));
   const step = 1 / n;
   for (let oy = 0; oy < res; oy++) {
     for (let ox = 0; ox < res; ox++) {

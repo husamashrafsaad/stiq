@@ -45,8 +45,14 @@ import {
 import {encodeInlinePicture} from '../picture';
 import {evaluatePicture, pictureViolationMessage, type PictureRules} from '../pictureRules';
 
-/** Longer-side cap the native decoder scales the picked photo to (whole photo, no crop). */
-const WORK = 512;
+/**
+ * Longer-side cap the native decoder scales the picked photo to (whole photo, no crop). Kept high
+ * enough that zooming in still has real source detail to sample: at max zoom (3×) and max res (256²)
+ * the framed square needs ~768 source px on its shorter side to stay ≥1:1, so a 4:3 photo wants a
+ * ~1024 longer side. Anything less and zoom just reveals the pre-scale blur — the "it pixelated
+ * before I cropped" complaint. (Native clamps maxSide to 1..2048; this stays JS-only.)
+ */
+const WORK = 1024;
 
 export interface PictureComposerProps {
   visible: boolean;
@@ -168,7 +174,9 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
     }
     // Settled preview goes higher (up to 160) so the top resolution steps show more detail than 128.
     const previewRes = fast ? Math.min(res, 72) : Math.min(res, 160);
-    const result = pixelate(source.rgba, source.width, source.height, transformRef.current, previewRes, colours, drawDither, fast ? 1 : 2);
+    // Settled render uses supersample 0 = AUTO (area-average ~one sample per covered source px), so a
+    // large downsample stays clean instead of aliasing; the fast drag frame keeps 1 for speed.
+    const result = pixelate(source.rgba, source.width, source.height, transformRef.current, previewRes, colours, drawDither, fast ? 1 : 0);
     paletteRef.current = result.palette; // cache for the next drag frame
     setPreviewUri(indexedPngDataUri(result.indices, result.palette, result.res, fast ? 1 : Math.max(1, Math.round(340 / previewRes))));
   };
@@ -276,7 +284,8 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
   const add = (): void => {
     if (!src || over) return;
     // Render at full resolution for the final token (the preview was capped for responsiveness).
-    const result = pixelate(src.rgba, src.width, src.height, transformRef.current, res, colours, dither, 2);
+    // supersample 0 = AUTO area-average — the highest-quality path, run once on Add.
+    const result = pixelate(src.rgba, src.width, src.height, transformRef.current, res, colours, dither, 0);
     const token = encodeInlinePicture(result, dither, label);
     // Token length ≈ weight(); report the exact encoded length so the allowance stays accurate.
     const b64 = /;([A-Za-z0-9+/=]+)\]\]$/.exec(token);
