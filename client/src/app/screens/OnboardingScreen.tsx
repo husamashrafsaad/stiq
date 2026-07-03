@@ -167,7 +167,12 @@ export function OnboardingScreen({
   // The chosen unlock PIN, held only in a ref between the PIN step and the Done step's "Enter"
   // action so it never lands in React state, props, or logs.
   const pinRef = useRef('');
-  const codeValid = useMemo(() => parseJoinCode(code.trim()).ok, [code]);
+  // Parse the join code ONCE per keystroke. Both the Connect-button gate (codeValid) and the
+  // "you're about to join" preview derive from this single result — previously each was its own
+  // useMemo calling parseJoinCode, so every keystroke parsed the code twice.
+  const parsedCode = useMemo(() => parseJoinCode(code.trim()), [code]);
+  const codeValid = parsedCode.ok;
+  const previewCommunity = parsedCode.ok ? parsedCode.join.community : null;
 
   // A join code arriving via deep link jumps straight to the code step, prefilled.
   useEffect(() => {
@@ -265,6 +270,7 @@ export function OnboardingScreen({
         <CodeStep
           code={code}
           codeValid={codeValid}
+          previewCommunity={previewCommunity}
           error={error}
           onChange={t => { setCode(t); setError(''); }}
           onPaste={handlePaste}
@@ -399,23 +405,23 @@ function shortOnion(relayUrl: string): string {
 }
 
 function CodeStep({
-  code, codeValid, error, onChange, onPaste, onConnect,
+  code, codeValid, previewCommunity, error, onChange, onPaste, onConnect,
 }: {
   code: string;
   codeValid: boolean;
+  /**
+   * The community resolved from the current code (or null), parsed ONCE by the parent. Shown so the
+   * member sees WHICH community / organizer / relay they're about to join before tapping Connect — a
+   * join code can arrive from an untrusted channel (a stiq://join link any web page can fire), so
+   * this turns the Connect tap into an informed confirmation, not a blind hand-off into enrollment.
+   */
+  previewCommunity: Community | null;
   error: string;
   onChange: (t: string) => void;
   onPaste: () => void;
   onConnect: () => void;
 }): React.JSX.Element {
-  // Resolve the code so the member sees WHICH community / organizer / relay they're about to
-  // join before tapping Connect. A join code can arrive from an untrusted channel (a stiq://join
-  // link any web page can fire), so this turns the Connect tap into an informed confirmation,
-  // not a blind hand-off into enrollment.
-  const preview = useMemo(() => {
-    const r = parseJoinCode(code.trim());
-    return r.ok ? r.join.community : null;
-  }, [code]);
+  const preview = previewCommunity;
   return (
     <KeyboardAvoidingView style={s.flex} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
       <ScrollView contentContainerStyle={s.scrollPad} keyboardShouldPersistTaps="handled">

@@ -8,6 +8,7 @@
 import React from 'react';
 import {Pressable, StyleSheet, Text, View} from 'react-native';
 import {nip19} from 'nostr-tools';
+import {shortenNpub} from '../../util/npub';
 import {colors} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import type {GradientSpec} from '../../media/gradient';
@@ -31,10 +32,9 @@ export interface RefEmbedView {
 
 function shortNpub(pubkey: string): string {
   try {
-    const npub = nip19.npubEncode(pubkey);
-    return `${npub.slice(0, 10)}…`;
+    return shortenNpub(nip19.npubEncode(pubkey), {lead: 10, tail: 0});
   } catch {
-    return `${pubkey.slice(0, 8)}…`;
+    return shortenNpub(pubkey, {lead: 8, tail: 0});
   }
 }
 

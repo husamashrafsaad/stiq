@@ -13,7 +13,6 @@
  */
 import React, {useState} from 'react';
 import {Alert, Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
-import {nip19} from 'nostr-tools';
 import type {Event} from 'nostr-tools/pure';
 import type {CommentNode} from '../../feed/thread';
 import {countComments} from '../../feed/thread';
@@ -23,24 +22,13 @@ import {GradientAvatar} from '../../ui/GradientAvatar';
 import {decodeNameHeader} from '../../profile/displayName';
 import {colors} from '../../ui/theme';
 import {CommentComposer} from '../../feed/components/CommentComposer';
-import {MessageBody, ReactionChips} from './primitives';
+import {MessageBody, ReactionChips, npubFor, shortNpub} from './primitives';
+import {relTime} from '../../ui/relTime';
 import {promotedFeedId} from '../promote';
 import {tallyEmojiReactions, type EmojiTally} from '../reactions';
 
-function npubFor(pubkey: string): string {
-  try { return nip19.npubEncode(pubkey); } catch { return pubkey; }
-}
-
-function shortNpub(npub: string): string {
-  return `${npub.slice(0, 12)}…${npub.slice(-4)}`;
-}
-
 function relativeTime(ts: number): string {
-  const diff = Math.floor(Date.now() / 1000) - ts;
-  if (diff < 60) return 'just now';
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-  return `${Math.floor(diff / 86400)}d ago`;
+  return relTime(ts, 'ago');
 }
 
 export interface ChannelPostViewProps {
@@ -94,7 +82,7 @@ function Comment({
   const [expanded, setExpanded] = useState(false);
   const pubkey = node.event.pubkey;
   const npub = npubFor(pubkey);
-  const name = getAuthorName?.(pubkey)?.trim() || shortNpub(npub);
+  const name = getAuthorName?.(pubkey)?.trim() || shortNpub(npub, 12, 4);
   const gradient = getAuthorGradient?.(pubkey);
   const isAuthor = pubkey === postAuthor;
   const text = decodeNameHeader(node.event.content).text;
@@ -212,7 +200,7 @@ export function ChannelPostView({
               <GradientAvatar gradient={gradient} seed={npub} size={30} shape="circle" style={s.avatar} />
               <View style={s.authorText}>
                 {name ? <Text style={s.authorName} numberOfLines={1}>{name}</Text> : null}
-                <Text style={s.authorNpub} numberOfLines={1}>{shortNpub(npub)}</Text>
+                <Text style={s.authorNpub} numberOfLines={1}>{shortNpub(npub, 12, 4)}</Text>
               </View>
             </View>
           )}

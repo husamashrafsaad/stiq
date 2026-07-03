@@ -49,7 +49,14 @@ export const FEED_KINDS = [
  * NIP-17 lets a gift wrap's `created_at` be back-dated up to ~2 days to obscure timing, so a
  * `since` derived from stored wraps must reach back at least that far or it would miss
  * legitimately-recent DMs. We subtract this fuzz window (plus the caller's overlap) for the DM
- * subscription only. Re-requested wraps dedupe on id.
+ * subscription only.
+ *
+ * This window CANNOT safely shrink: because a wrap's timestamp is randomized, a genuinely-new DM
+ * can arrive with a created_at up to 2 days old, and a narrower `since` would skip it. The cost of
+ * re-streaming the window on every reconnect is now bandwidth-only, not CPU: RelayClient.ingest()
+ * dedupes on store.has(id) BEFORE the schnorr verify (audit #17), so a re-delivered wrap already in
+ * the cache is dropped without re-verifying. (A full NIP-77 reconciliation of kind 1059 would remove
+ * even the bandwidth cost, but that is out of scope here.)
  */
 const DM_TIMESTAMP_FUZZ_SECONDS = 2 * 24 * 60 * 60;
 
@@ -94,6 +101,38 @@ export function highWaterSince(
     return undefined;
   }
   return Math.max(0, latest - overlapSeconds);
+}
+
+/**
+ * NIP-29 group chat kinds (message / thread root / reply). Reactions (kind 7) are intentionally
+ * EXCLUDED from the high-water calculation: kind 7 is shared with the feed, so the store's global
+ * kind-7 high-water mark is polluted by feed reactions and would produce a `since` far newer than
+ * the group's own reaction history — silently dropping older group reactions on resubscribe.
+ */
+const GROUP_CHAT_KINDS = [9, 11, 12];
+
+/**
+ * Incremental `since` for a single group's chat resubscription: the newest cached chat message
+ * (kinds 9/11/12) tagged with this `#h` group id, minus `overlapSeconds`, or undefined when we
+ * hold no chat for it yet (a fresh device must still receive the full history). Computed PER GROUP
+ * (not a global chat high-water mark) so a quiet group can't inherit an active group's newer HWM
+ * and miss its own backlog. Re-requested messages within the overlap dedupe on id in ingest().
+ */
+export function groupChatSince(
+  store: EventStore,
+  groupId: string,
+  overlapSeconds: number,
+): number | undefined {
+  let latest: number | undefined;
+  for (const kind of GROUP_CHAT_KINDS) {
+    for (const ev of store.query({kinds: [kind]})) {
+      // `#h` scopes the event to its group; skip chat belonging to other joined groups.
+      if (ev.tags.some(t => t[0] === 'h' && t[1] === groupId)) {
+        if (latest === undefined || ev.created_at > latest) latest = ev.created_at;
+      }
+    }
+  }
+  return latest === undefined ? undefined : Math.max(0, latest - overlapSeconds);
 }
 
 /**
@@ -143,6 +182,26 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
   const decoyCount = opts.decoyCount ?? DEFAULT_DECOY_COUNT;
   const sample = opts.sample ?? pickRandom;
 
+  // Memoize the DISTINCT-author decoy pool across reconnects, keyed on the kind-1 bucket version
+  // (O(1)). The pool only changes when a new post arrives; the plan runs on every socket open, and
+  // decoyPool iterates the whole (uncapped) kind-1 bucket each call. Decoy SELECTION still re-rolls
+  // per call (sample() below), so cover traffic keeps rotating — only the scan is skipped. When the
+  // store predates the version API (no kindVersion), fall back to recomputing every call.
+  const versionedStore = opts.store as {kindVersion?: (kind: number) => number};
+  let cachedPool: string[] | undefined;
+  let cachedPoolVersion: number | undefined;
+  let cachedPoolMe: string | undefined;
+  const cachedDecoyPool = (me: string): string[] => {
+    const v = versionedStore.kindVersion?.(Kind.Post);
+    if (v === undefined) return decoyPool(opts.store, me); // no version counter — can't memoize
+    if (cachedPool === undefined || v !== cachedPoolVersion || me !== cachedPoolMe) {
+      cachedPool = decoyPool(opts.store, me); // excludes `me`, so re-derive if `me` changed too
+      cachedPoolVersion = v;
+      cachedPoolMe = me;
+    }
+    return cachedPool;
+  };
+
   return () => {
     const subs: Subscription[] = [];
 
@@ -159,7 +218,7 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
       if (dmSince !== undefined) {
         dmFilter.since = dmSince;
       }
-      const pool = decoyPool(opts.store, me);
+      const pool = cachedDecoyPool(me);
       if (pool.length >= MIN_DECOY_POOL && decoyCount > 0) {
         // Vary the decoy count (half..full) so the cover set size isn't a constant either.
         const jittered = decoyCount - Math.floor(Math.random() * Math.ceil(decoyCount / 2));

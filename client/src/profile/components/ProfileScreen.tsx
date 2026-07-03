@@ -4,7 +4,6 @@
  */
 import React, {useState} from 'react';
 import {
-  Clipboard,
   FlatList,
   Pressable,
   SafeAreaView,
@@ -15,9 +14,11 @@ import {
   ToastAndroid,
   View,
 } from 'react-native';
+import Clipboard from '@react-native-clipboard/clipboard';
 import type {Profile} from '../profile';
 import type {FeedItem} from '../../feed/feed';
 import {MAX_DISPLAY_NAME} from '../displayName';
+import {shortenNpub} from '../../util/npub';
 import {gradientFromSeed, type GradientSpec} from '../../media/gradient';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {GradientMaker} from '../../ui/GradientMaker';
@@ -37,7 +38,7 @@ export interface ProfileScreenProps {
 }
 
 function shortNpub(npub: string): string {
-  return npub.length > 24 ? `${npub.slice(0, 10)}…${npub.slice(-8)}` : npub;
+  return shortenNpub(npub, {lead: 10, tail: 8, minLen: 24});
 }
 
 function NpubChip({npub}: {npub: string}): React.JSX.Element {

@@ -199,16 +199,19 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   // Unanchored forms — used for scanning tokens WITHIN a line (chipLabel / the TOKEN splitter).
   var EMBED_RE = /nostr:(?:nevent1|note1|naddr1)[a-z0-9]+/;
   var VOICE_RE = /\\[\\[voice:[^\\]]+\\]\\]/;
+  var PIC_RE = /\\[\\[pic:[^\\]]+\\]\\]/;
   // Anchored forms — used to VALIDATE a host-supplied token: it must be exactly one clean token
   // with no surrounding markup, whitespace, or trailing junk. Rejects e.g.
   // "x<script>[[voice:audio/mp4;1;AAAA]]" or " nostr:note1abc " or "nostr:note1abc<b>".
   var EMBED_ANCHOR = /^nostr:(?:nevent1|note1|naddr1)[a-z0-9]+$/;
   var VOICE_ANCHOR = /^\\[\\[voice:[^\\]]+\\]\\]$/;
+  var PIC_ANCHOR = /^\\[\\[pic:[^\\]]+\\]\\]$/;
   function isChipToken(tok) {
-    return EMBED_ANCHOR.test(tok) || VOICE_ANCHOR.test(tok);
+    return EMBED_ANCHOR.test(tok) || VOICE_ANCHOR.test(tok) || PIC_ANCHOR.test(tok);
   }
   function chipLabel(tok) {
     if (VOICE_RE.test(tok)) return '\\uD83C\\uDF99 Voice clip';
+    if (PIC_RE.test(tok)) return '\\u25A6 Picture';
     return '\\uD83D\\uDD17 Referenced post';
   }
   // Build a chip element WITHOUT innerHTML (token stored as a data attribute, label as text).
@@ -379,7 +382,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   }
   // Split a single line into escaped-text + chip placeholders, then style the text segments.
   function lineToHtml(line) {
-    var TOKEN = /(nostr:(?:nevent1|note1|naddr1)[a-z0-9]+|\\[\\[voice:[^\\]]+\\]\\])/g;
+    var TOKEN = /(nostr:(?:nevent1|note1|naddr1)[a-z0-9]+|\\[\\[voice:[^\\]]+\\]\\]|\\[\\[pic:[^\\]]+\\]\\])/g;
     var out = '';
     var last = 0; var m;
     TOKEN.lastIndex = 0;

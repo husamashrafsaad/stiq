@@ -7,7 +7,7 @@
  * the per-message ⋯ action sheet, the expandable reply thread, the format toolbar, and the saved-
  * embed picker.
  */
-import React, {useEffect, useMemo, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   Alert,
   FlatList,
@@ -27,10 +27,14 @@ import type {CommentNode} from '../../feed/thread';
 import {JumpButton} from '../../ui/JumpButton';
 import {VoiceComposer} from '../../feed/components/VoiceComposer';
 import {encodeInlineVoice} from '../../feed/voice';
+import {PictureComposer} from '../../feed/components/PictureComposer';
+import {extractInlinePictures} from '../../feed/picture';
+import {DEFAULT_PICTURE_RULES, type PictureRules} from '../../feed/pictureRules';
 import {ChannelEditorModal, type ChannelEditorEmbed} from './ChannelEditorModal';
 import {promotedFeedId} from '../promote';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {decodeNameHeader} from '../../profile/displayName';
+import {inlineMediaSummary} from '../../feed/inlineMedia';
 import type {GradientSpec} from '../../media/gradient';
 import type {DraftStoreApi, DraftLocation} from '../../feed/drafts';
 import {useInProgressDraft} from '../../feed/useInProgressDraft';
@@ -114,6 +118,10 @@ export interface ChannelViewProps {
   getFeedReplyCount?: (feedId: string) => number;
   /** Organizer allows voice — shows the 🎙️ in the composer to embed a clip inline (No.9). */
   allowVoice?: boolean;
+  /** Organizer picture limits — gates the "Add picture" option + enforces size/allowance in the UI. */
+  pictureRules?: PictureRules;
+  /** Picture token bytes the member has already spent this period (for the allowance gate). */
+  picturesSpentBytes?: number;
   /** Persists the in-progress broadcast so an unsent draft is restored on reopen (No.7). */
   draftStore?: DraftStoreApi;
 }
@@ -155,11 +163,14 @@ export function ChannelView({
   onOpenPromoted,
   getFeedReplyCount,
   allowVoice,
+  pictureRules,
+  picturesSpentBytes,
   draftStore,
 }: ChannelViewProps): React.JSX.Element {
   const [pinnedExpanded, setPinnedExpanded] = useState(false);
   const [draft, setDraft] = useState('');
   const [voiceOpen, setVoiceOpen] = useState(false);
+  const [pictureOpen, setPictureOpen] = useState(false);
   /** No.8: the full-screen WYSIWYG editor (opened by the composer's ⤢ expand button). */
   const [editorOpen, setEditorOpen] = useState(false);
   /** When set, the composer is editing this broadcast (its raw text is loaded into the draft). */
@@ -194,7 +205,7 @@ export function ChannelView({
         pubkey: item.pubkey,
         label: item.kind === 1111 ? 'REFERENCED COMMENT' : 'REFERENCED POST',
         title: summary?.name?.trim() || 'Saved post',
-        snippet: decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim(),
+        snippet: inlineMediaSummary(decodeNameHeader(summary?.content ?? '').text),
       };
     }),
     [savedEmbeds, onGetEvent],
@@ -330,6 +341,68 @@ export function ChannelView({
     </Pressable>
   ) : null;
 
+  // BroadcastCard is React.memo'd, but an inline renderItem re-created every render (e.g. on every
+  // composer keystroke, since `draft` lives at this component's root) hands each card fresh closure
+  // props and defeats the memo, re-rendering every visible card. Stabilise renderItem with
+  // useCallback so its identity only changes when a value it actually reads changes — NOT on a
+  // keystroke. The handful of volatile handlers it needs (startEdit/handleSaveEmbed/setPinnedExpanded)
+  // are reached through a ref so they don't have to be memo deps.
+  const cardHandlersRef = useRef({startEdit, handleSaveEmbed, setPinnedExpanded});
+  cardHandlersRef.current = {startEdit, handleSaveEmbed, setPinnedExpanded};
+  const renderCard = useCallback(
+    ({item}: {item: Event}) => {
+      const h = cardHandlersRef.current;
+      return (
+        <BroadcastCard
+          event={item}
+          showAuthor={isOpen}
+          authorName={isOpen ? getAuthorName?.(item.pubkey) : undefined}
+          authorGradient={isOpen ? getAuthorGradient?.(item.pubkey) : undefined}
+          authorTrailing={isOpen && adminSet.has(item.pubkey) ? <Text style={s.adminBadge}>ADMIN</Text> : undefined}
+          status={sendStatus?.get(item.id)}
+          onRetry={onRetry ? () => onRetry(item.id) : undefined}
+          onCancel={onCancel ? () => onCancel(item.id) : undefined}
+          reactionEmojis={reactionEmojis}
+          reactions={reactionTallies.get(item.id) ?? EMPTY_TALLIES}
+          onReact={onReactToMessage ? emoji => onReactToMessage(item.id, item.pubkey, emoji) : undefined}
+          commentsEnabled={(getMessageInteractions?.(item.id)?.comments ?? false) || isOwner}
+          commentCount={commentCounts.get(item.id) ?? 0}
+          onGetThread={onGetChannelThread}
+          onPostComment={onPostChannelComment ? c => onPostChannelComment(item.id, item.pubkey, item.kind, c) : undefined}
+          getCommentAuthorName={getAuthorName}
+          getCommentAuthorGradient={getAuthorGradient}
+          canModerate={canModerate}
+          onModerate={onModerate}
+          onLookupEvent={onGetEvent}
+          onOpenRef={onOpenRef}
+          onOpenMessage={onOpenMessage ? () => onOpenMessage(item.id) : undefined}
+          isMine={!!currentUserPubkey && item.pubkey === currentUserPubkey}
+          edited={item.tags.some(t => t[0] === 'edited')}
+          onEdit={onEditMessage ? () => h.startEdit(item.id, item.content) : undefined}
+          isPinned={item.id === pinnedMessageId}
+          onTogglePin={isOwner && onSetPinned ? () => onSetPinned(item.id === pinnedMessageId ? null : item.id) : undefined}
+          pinnedExpanded={pinnedExpanded}
+          onTogglePinExpand={() => h.setPinnedExpanded(e => !e)}
+          onEnableReplies={onEnableReplies && !!currentUserPubkey && item.pubkey === currentUserPubkey ? () => onEnableReplies(item) : undefined}
+          onOpenPromoted={onOpenPromoted}
+          promotedReplyCount={promotedCounts.get(item.id) ?? 0}
+          onSaveToEmbed={() => h.handleSaveEmbed(item.id, item.pubkey, item.kind)}
+          onMuteAuthor={onMuteAuthor ? () => onMuteAuthor(item.pubkey) : undefined}
+          onReport={onReportMessage ? () => onReportMessage(item.id, item.pubkey) : undefined}
+        />
+      );
+    },
+    // NOTE: `draft`/typing state is deliberately NOT a dependency — that is the whole point (a
+    // keystroke must not re-create renderItem and churn the cards). Volatile handlers ride the ref.
+    [
+      getMessageInteractions, isOpen, getAuthorName, getAuthorGradient, adminSet, sendStatus,
+      onRetry, onCancel, reactionEmojis, reactionTallies, onReactToMessage, isOwner, commentCounts,
+      onGetChannelThread, onPostChannelComment, canModerate, onModerate, onGetEvent, onOpenRef,
+      onOpenMessage, currentUserPubkey, onEditMessage, pinnedMessageId, onSetPinned, pinnedExpanded,
+      onEnableReplies, onOpenPromoted, promotedCounts, onMuteAuthor, onReportMessage,
+    ],
+  );
+
   return (
     <View style={s.root}>
       <SpaceHeader
@@ -376,48 +449,7 @@ export function ChannelView({
             windowSize={11}
             initialNumToRender={10}
             onContentSizeChange={() => setInitialScrollDone(true)}
-            renderItem={({item}) => {
-              const interactions = getMessageInteractions?.(item.id) ?? {comments: false, reactions: false};
-              return (
-                <BroadcastCard
-                  event={item}
-                  showAuthor={isOpen}
-                  authorName={isOpen ? getAuthorName?.(item.pubkey) : undefined}
-                  authorGradient={isOpen ? getAuthorGradient?.(item.pubkey) : undefined}
-                  authorTrailing={isOpen && adminSet.has(item.pubkey) ? <Text style={s.adminBadge}>ADMIN</Text> : undefined}
-                  status={sendStatus?.get(item.id)}
-                  onRetry={onRetry ? () => onRetry(item.id) : undefined}
-                  onCancel={onCancel ? () => onCancel(item.id) : undefined}
-                  reactionEmojis={reactionEmojis}
-                  reactions={reactionTallies.get(item.id) ?? EMPTY_TALLIES}
-                  onReact={onReactToMessage ? emoji => onReactToMessage(item.id, item.pubkey, emoji) : undefined}
-                  commentsEnabled={interactions.comments || isOwner}
-                  commentCount={commentCounts.get(item.id) ?? 0}
-                  onGetThread={onGetChannelThread}
-                  onPostComment={onPostChannelComment ? c => onPostChannelComment(item.id, item.pubkey, item.kind, c) : undefined}
-                  getCommentAuthorName={getAuthorName}
-                  getCommentAuthorGradient={getAuthorGradient}
-                  canModerate={canModerate}
-                  onModerate={onModerate}
-                  onLookupEvent={onGetEvent}
-                  onOpenRef={onOpenRef}
-                  onOpenMessage={onOpenMessage ? () => onOpenMessage(item.id) : undefined}
-                  isMine={!!currentUserPubkey && item.pubkey === currentUserPubkey}
-                  edited={item.tags.some(t => t[0] === 'edited')}
-                  onEdit={onEditMessage ? () => startEdit(item.id, item.content) : undefined}
-                  isPinned={item.id === pinnedMessageId}
-                  onTogglePin={isOwner && onSetPinned ? () => onSetPinned(item.id === pinnedMessageId ? null : item.id) : undefined}
-                  pinnedExpanded={pinnedExpanded}
-                  onTogglePinExpand={() => setPinnedExpanded(e => !e)}
-                  onEnableReplies={onEnableReplies && !!currentUserPubkey && item.pubkey === currentUserPubkey ? () => onEnableReplies(item) : undefined}
-                  onOpenPromoted={onOpenPromoted}
-                  promotedReplyCount={promotedCounts.get(item.id) ?? 0}
-                  onSaveToEmbed={() => handleSaveEmbed(item.id, item.pubkey, item.kind)}
-                  onMuteAuthor={onMuteAuthor ? () => onMuteAuthor(item.pubkey) : undefined}
-                  onReport={onReportMessage ? () => onReportMessage(item.id, item.pubkey) : undefined}
-                />
-              );
-            }}
+            renderItem={renderCard}
           />
           <JumpButton visible={showJump} direction="up" onPress={scrollToLatest} />
         </View>
@@ -441,6 +473,7 @@ export function ChannelView({
             onEmbed={() => setSavedSheetOpen(true)}
             onExpand={() => setEditorOpen(true)}
             onRecordVoice={allowVoice ? () => setVoiceOpen(true) : undefined}
+            onAddPicture={pictureRules?.allow ? () => setPictureOpen(true) : undefined}
             accessibilitySend="broadcast"
           />
           {allowVoice && (
@@ -453,6 +486,14 @@ export function ChannelView({
               }}
             />
           )}
+          <PictureComposer
+            visible={pictureOpen}
+            onClose={() => setPictureOpen(false)}
+            rules={pictureRules ?? DEFAULT_PICTURE_RULES}
+            // Include pictures already staged in this draft so one message can't exceed the allowance.
+            spentBytes={(picturesSpentBytes ?? 0) + extractInlinePictures(draft).reduce((n, p) => n + p.weightBytes, 0)}
+            onAdd={token => setDraft(d => `${d}${d && !/\s$/.test(d) ? ' ' : ''}${token} `)}
+          />
         </>
       ) : (
         <View style={s.readOnlyFooter}>
@@ -480,7 +521,7 @@ export function ChannelView({
               {savedEmbeds.map(item => {
                 const summary = onGetEvent?.(item.id);
                 const label = item.kind === 1111 ? 'REFERENCED COMMENT' : 'REFERENCED POST';
-                const snippet = decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
+                const snippet = inlineMediaSummary(decodeNameHeader(summary?.content ?? '').text);
                 return (
                   <View key={item.id} style={s.savedRow}>
                     <Pressable style={s.savedRowBody} onPress={() => embedSaved(item)}>
@@ -512,6 +553,8 @@ export function ChannelView({
           editing={!!editingId}
           value={draft}
           allowVoice={allowVoice}
+          pictureRules={pictureRules}
+          picturesSpentBytes={picturesSpentBytes}
           onChangeDraft={v => { setDraft(v); if (!editingId) slot.persist(v); }}
           onSubmit={sendText}
           savedEmbeds={editorEmbeds}

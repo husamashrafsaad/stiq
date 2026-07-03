@@ -7,8 +7,8 @@
  * footer, and the DM detail sheet (mute / block / unblock). Messages render through the shared
  * `ChatBubble` primitive so DMs and group chats share exactly one bubble implementation.
  */
-import React, {useEffect, useMemo, useRef, useState} from 'react';
-import {Modal, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {FlatList, Modal, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
 import {nip19} from 'nostr-tools';
 import {decodeNameHeader} from '../../profile/displayName';
 import {ensureSavedEmbedsLoaded, listSavedEmbeds, savedEmbedLabel, type SavedEmbed} from '../../channels/savedEmbeds';
@@ -28,7 +28,11 @@ import {ReactionBar} from '../../channels/components/ReactionPicker';
 import {VoiceComposer} from '../../feed/components/VoiceComposer';
 import {MessageComposer} from '../../feed/components/MessageComposer';
 import {FullMessageEditor, type FullMessageEditorEmbed} from '../../feed/components/FullMessageEditor';
-import {encodeInlineVoice, inlineVoiceSummary} from '../../feed/voice';
+import {encodeInlineVoice} from '../../feed/voice';
+import {inlineMediaSummary} from '../../feed/inlineMedia';
+import {PictureComposer} from '../../feed/components/PictureComposer';
+import {extractInlinePictures} from '../../feed/picture';
+import {DEFAULT_PICTURE_RULES, type PictureRules} from '../../feed/pictureRules';
 import type {DraftStoreApi, DraftLocation} from '../../feed/drafts';
 import {useInProgressDraft} from '../../feed/useInProgressDraft';
 import type {GradientSpec} from '../../media/gradient';
@@ -71,6 +75,10 @@ export interface ConversationViewProps {
   peerNpub?: string;
   /** Organizer allows voice — shows the 🎙️ in the composer to embed a clip inline (No.9). */
   allowVoice?: boolean;
+  /** Organizer picture limits — shows the ▦ "Add picture" option + enforces the allowance. */
+  pictureRules?: PictureRules;
+  /** Picture token bytes the member has spent this period (allowance gate). */
+  picturesSpentBytes?: number;
   /** Persists the in-progress message so an unsent draft is restored on reopen (No.7). */
   draftStore?: DraftStoreApi;
 }
@@ -89,14 +97,14 @@ export function ConversationView({
   onUnblock: onUnblockProp,
   peerNpub,
   allowVoice,
+  pictureRules,
+  picturesSpentBytes,
   draftStore,
 }: ConversationViewProps): React.JSX.Element {
   // Blocked state is read live from the local DM blocklist module (the source of truth) so the
   // composer/footer flip the instant block/unblock runs. An explicit `blocked` prop overrides it.
   const blockedFromModule = useBlocklist(conversation.peer);
   const blocked = blockedProp ?? blockedFromModule;
-  const [draft, setDraft] = useState('');
-  const [voiceOpen, setVoiceOpen] = useState(false);
   const [muted, setMuted] = useState(false);
   const [detailOpen, setDetailOpen] = useState(false);
   // In-conversation search: the DM renders as a full-screen overlay that hides the app's global
@@ -111,22 +119,33 @@ export function ConversationView({
   /** ⋯ reaction menu target / who-reacted sheet target (a message). */
   const [reactMenuFor, setReactMenuFor] = useState<DirectMessage | null>(null);
   const [whoFor, setWhoFor] = useState<DirectMessage | null>(null);
-  /** DMs are bottom-anchored (newest at the bottom), like a messenger. */
-  const scrollRef = useRef<ScrollView>(null);
-  const jump = useReturnToLatest('bottom');
+  // DMs are bottom-anchored (newest at the bottom), like a messenger. The transcript is an INVERTED
+  // FlatList: data is newest-first and index 0 sits at the visual bottom, so the newest message is
+  // pinned to the bottom without any manual scroll-to-end, and long histories are windowed (only
+  // on-screen bubbles mount). For an inverted list the "latest" edge is contentOffset.y === 0, which
+  // is exactly the 'top' anchor's distance math — so useReturnToLatest('top') drives the FAB here.
+  const listRef = useRef<FlatList<DirectMessage>>(null);
+  const jump = useReturnToLatest('top');
+  const scrollToLatest = useCallback(() => {
+    listRef.current?.scrollToOffset({offset: 0, animated: true});
+  }, []);
   const [savedOpen, setSavedOpen] = useState(false);
-  const [editorOpen, setEditorOpen] = useState(false);
-  const [savedVer, setSavedVer] = useState(0);
-  useEffect(() => { void ensureSavedEmbedsLoaded().then(() => setSavedVer(v => v + 1)); }, []);
-  const saved: SavedEmbed[] = useMemo(() => listSavedEmbeds().slice(), [savedVer, savedOpen]);
+  // Pending saved embed to splice into the composer draft: the composer owns its own draft state (so
+  // a keystroke re-renders only the composer, not the transcript), so the saved-embed picker hands
+  // the encoded URI down through a prop the composer consumes and clears.
+  const [pendingEmbed, setPendingEmbed] = useState<string | null>(null);
+  const [saved, setSaved] = useState<SavedEmbed[]>(() => listSavedEmbeds().slice());
+  useEffect(() => { void ensureSavedEmbedsLoaded().then(() => setSaved(listSavedEmbeds().slice())); }, []);
+  // Refresh the saved list whenever the picker opens (it may have changed since mount).
+  useEffect(() => { if (savedOpen) setSaved(listSavedEmbeds().slice()); }, [savedOpen]);
   const embedSaved = (item: SavedEmbed): void => {
     let uri: string;
     try { uri = `nostr:${nip19.neventEncode({id: item.id, author: item.pubkey})}`; }
     catch { uri = `nostr:${item.id}`; }
-    setDraft(prev => (prev.trim() ? `${prev.trimEnd()}\n${uri}` : uri));
+    setPendingEmbed(uri);
     setSavedOpen(false);
   };
-  // The same saved posts, shaped for the full editor's embed picker (`+` → Expand to editor).
+  // The saved posts, shaped for the full editor's embed picker (`+` → Expand to editor).
   const editorEmbeds: FullMessageEditorEmbed[] = useMemo(
     () => saved.map(item => {
       const summary = onGetEvent?.(item.id) as {name?: string; content?: string} | null | undefined;
@@ -162,19 +181,6 @@ export function ConversationView({
     [conversation.peer, conversation.peerNpub, peerDisplayName, peerNpub],
   );
   const slot = useInProgressDraft(draftStore, draftLoc);
-  useEffect(() => {
-    void slot.load().then(c => { if (c != null) setDraft(c); });
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const send = (): void => {
-    if (draft.trim()) {
-      onSend(draft, replyingTo?.id);
-      setReplyingTo(null);
-      slot.clear();
-      setDraft('');
-    }
-  };
 
   const npub = peerNpub ?? conversation.peerNpub;
   const name = peerDisplayName ?? shortNpub(npub);
@@ -188,6 +194,8 @@ export function ConversationView({
       ? timeFiltered.filter(m => decodeNameHeader(m.text).text.toLowerCase().includes(searchQ))
       : timeFiltered;
   }, [searchOpen, conversation.messages, dmRange, searchQ]);
+  // Inverted FlatList data is newest-first (index 0 = visual bottom). Reverse once per snapshot.
+  const invertedData = useMemo(() => [...visibleMessages].reverse(), [visibleMessages]);
   const isEmpty = conversation.messages.length === 0;
   // Messages keyed by the SHARED rumor id (not the per-recipient wrap id) so a reply resolves its
   // quoted parent on BOTH sides. A just-sent echo has no rumor id yet, so it is skipped.
@@ -196,14 +204,21 @@ export function ConversationView({
     for (const msg of conversation.messages) if (msg.rumorId) m.set(msg.rumorId, msg);
     return m;
   }, [conversation.messages]);
-  const quoteName = (msg: DirectMessage): string => (msg.sender === selfPubkey ? 'You' : name);
-  const beginReply = (msg: DirectMessage): void => {
+  const quoteName = useCallback(
+    (msg: DirectMessage): string => (msg.sender === selfPubkey ? 'You' : name),
+    [selfPubkey, name],
+  );
+  // Per-message handlers are STABLE (useCallback) so the memoized DmRow's props don't change every
+  // render — a composer keystroke (draft now lives in <Composer/>) no longer re-renders the bubbles.
+  const beginReply = useCallback((msg: DirectMessage): void => {
     setReplyingTo({
       id: msg.rumorId, // reference the parent by its shared rumor id (cross-party correct)
       name: quoteName(msg),
-      text: inlineVoiceSummary(decodeNameHeader(msg.text).text),
+      text: inlineMediaSummary(decodeNameHeader(msg.text).text),
     });
-  };
+  }, [quoteName]);
+  const openReactMenu = useCallback((msg: DirectMessage): void => setReactMenuFor(msg), []);
+  const showReactors = useCallback((msg: DirectMessage): void => setWhoFor(msg), []);
 
   const openDetail = (): void => setDetailOpen(true);
   const closeDetail = (): void => setDetailOpen(false);
@@ -263,56 +278,50 @@ export function ConversationView({
         </View>
       )}
 
-      {/* Transcript — bottom-anchored (scrolls to the newest message on load + growth). */}
+      {/* Transcript — an INVERTED FlatList (newest at the visual bottom). Inverting windows the list
+          (only on-screen bubbles mount) AND pins the newest message to the bottom with no manual
+          scroll-to-end, on open and as messages arrive. */}
       <View style={s.transcriptWrap}>
-      <ScrollView
-        ref={scrollRef}
-        style={s.transcript}
-        contentContainerStyle={s.list}
-        onScroll={jump.onScroll}
-        onMomentumScrollEnd={jump.onScroll}
-        onScrollEndDrag={jump.onScroll}
-        scrollEventThrottle={16}
-        onContentSizeChange={() => scrollRef.current?.scrollToEnd({animated: false})}>
-        {isEmpty ? (
-          <Text style={s.emptyState}>
-            🔒 This is the start of your encrypted conversation with {name}.
-          </Text>
-        ) : visibleMessages.length === 0 ? (
-          <Text style={s.emptyState}>No messages match “{searchText.trim()}”.</Text>
-        ) : (
-          visibleMessages.map(m => {
-            const mine = m.sender === selfPubkey;
-            let quote: React.ReactNode;
-            if (m.replyTo) {
-              const parent = byId.get(m.replyTo);
-              quote = (
-                <QuotedReply
-                  tone={mine ? 'onAccent' : 'default'}
-                  name={parent ? quoteName(parent) : 'Message'}
-                  text={parent ? inlineVoiceSummary(decodeNameHeader(parent.text).text) : ''}
-                />
-              );
-            }
-            return (
-              <DmBubble
-                key={m.id}
-                item={m}
-                mine={mine}
-                quote={quote}
-                onReply={blocked ? undefined : () => beginReply(m)}
-                onMenu={onReact && !blocked ? () => setReactMenuFor(m) : undefined}
-                onReact={onReact && !blocked ? emoji => onReact(m.rumorId, emoji) : undefined}
-                onShowReactors={m.reactions?.length ? () => setWhoFor(m) : undefined}
-              />
-            );
-          })
-        )}
-      </ScrollView>
-        <JumpButton visible={jump.showJump} direction="down" onPress={() => scrollRef.current?.scrollToEnd({animated: true})} />
+      {isEmpty ? (
+        <Text style={s.emptyState}>
+          🔒 This is the start of your encrypted conversation with {name}.
+        </Text>
+      ) : invertedData.length === 0 ? (
+        <Text style={s.emptyState}>No messages match “{searchText.trim()}”.</Text>
+      ) : (
+        <FlatList
+          ref={listRef}
+          inverted
+          data={invertedData}
+          keyExtractor={dmKey}
+          style={s.transcript}
+          contentContainerStyle={s.list}
+          onScroll={jump.onScroll}
+          onMomentumScrollEnd={jump.onScroll}
+          onScrollEndDrag={jump.onScroll}
+          scrollEventThrottle={16}
+          maxToRenderPerBatch={8}
+          windowSize={11}
+          initialNumToRender={12}
+          renderItem={({item}) => (
+            <DmRow
+              item={item}
+              mine={item.sender === selfPubkey}
+              parent={item.replyTo ? byId.get(item.replyTo) : undefined}
+              quoteName={quoteName}
+              onBeginReply={blocked ? undefined : beginReply}
+              onOpenMenu={onReact && !blocked ? openReactMenu : undefined}
+              onReactTo={onReact && !blocked ? onReact : undefined}
+              onShowReactors={showReactors}
+            />
+          )}
+        />
+      )}
+        <JumpButton visible={jump.showJump} direction="down" onPress={scrollToLatest} />
       </View>
 
-      {/* Composer (hidden when blocked) */}
+      {/* Composer (hidden when blocked). Its draft state lives INSIDE <Composer/> so a keystroke
+          re-renders only the composer, not the (potentially long) transcript above. */}
       {blocked ? (
         <View style={s.blockedFooter}>
           <Text style={s.blockedText}>🚫 You blocked this user. </Text>
@@ -321,44 +330,20 @@ export function ConversationView({
           </Pressable>
         </View>
       ) : (
-        <View>
-        {replyingTo && (
-          <View style={s.replyBar}>
-            <QuotedReply name={replyingTo.name} text={replyingTo.text} onClose={() => setReplyingTo(null)} />
-          </View>
-        )}
-        <MessageComposer
-          value={draft}
-          onChangeText={v => { setDraft(v); slot.persist(v); }}
-          placeholder="Message…"
-          onSend={send}
-          onEmbed={() => setSavedOpen(true)}
-          onExpand={() => setEditorOpen(true)}
-          onRecordVoice={allowVoice ? () => setVoiceOpen(true) : undefined}
-          accessibilitySend="send-dm"
-          accessibilityVoice="record voice message"
-        />
-        {allowVoice && (
-          <VoiceComposer
-            visible={voiceOpen}
-            onClose={() => setVoiceOpen(false)}
-            onSend={voice => {
-              setDraft(d => `${d}${d && !/\s$/.test(d) ? ' ' : ''}${encodeInlineVoice(voice)} `);
-              setVoiceOpen(false);
-            }}
-          />
-        )}
-        <FullMessageEditor
-          visible={editorOpen}
-          onClose={() => setEditorOpen(false)}
-          title={name}
-          value={draft}
+        <Composer
+          slot={slot}
+          peerName={name}
+          replyingTo={replyingTo}
+          onClearReply={() => setReplyingTo(null)}
+          onSend={onSend}
+          onOpenSavedPicker={() => setSavedOpen(true)}
+          pendingEmbed={pendingEmbed}
+          onEmbedConsumed={() => setPendingEmbed(null)}
+          editorEmbeds={editorEmbeds}
           allowVoice={allowVoice}
-          onChangeDraft={v => { setDraft(v); slot.persist(v); }}
-          onSubmit={text => { onSend(text, replyingTo?.id); setReplyingTo(null); slot.clear(); setDraft(''); }}
-          savedEmbeds={editorEmbeds}
+          pictureRules={pictureRules}
+          picturesSpentBytes={picturesSpentBytes}
         />
-        </View>
       )}
 
       {/* SAVED · TAP TO EMBED picker — embeds a saved post/comment into the message. */}
@@ -487,6 +472,56 @@ export function ConversationView({
   );
 }
 
+/** Stable keyExtractor (module-level, so its identity never changes across renders). */
+const dmKey = (m: DirectMessage): string => m.id;
+
+/**
+ * DmRow — the FlatList cell. It is React.memo'd and receives STABLE callbacks (the per-message
+ * binding — `() => onBeginReply(item)` etc. — happens INSIDE the memo boundary, so its props are
+ * value-stable across a parent re-render). A composer keystroke re-renders only the composer, and a
+ * relay snapshot re-renders only the rows whose message object actually changed. It also builds the
+ * quoted-reply element from the resolved `parent`, so the parent render body allocates no elements.
+ */
+const DmRow = React.memo(function DmRow({
+  item,
+  mine,
+  parent,
+  quoteName,
+  onBeginReply,
+  onOpenMenu,
+  onReactTo,
+  onShowReactors,
+}: {
+  item: DirectMessage;
+  mine: boolean;
+  /** The message this one replies to (resolved by shared rumor id), if any. */
+  parent?: DirectMessage;
+  quoteName: (msg: DirectMessage) => string;
+  onBeginReply?: (msg: DirectMessage) => void;
+  onOpenMenu?: (msg: DirectMessage) => void;
+  onReactTo?: (targetRumorId: string, emoji: string) => void;
+  onShowReactors?: (msg: DirectMessage) => void;
+}): React.JSX.Element {
+  const quote = item.replyTo ? (
+    <QuotedReply
+      tone={mine ? 'onAccent' : 'default'}
+      name={parent ? quoteName(parent) : 'Message'}
+      text={parent ? inlineMediaSummary(decodeNameHeader(parent.text).text) : ''}
+    />
+  ) : undefined;
+  return (
+    <DmBubble
+      item={item}
+      mine={mine}
+      quote={quote}
+      onReply={onBeginReply ? () => onBeginReply(item) : undefined}
+      onMenu={onOpenMenu ? () => onOpenMenu(item) : undefined}
+      onReact={onReactTo ? emoji => onReactTo(item.rumorId, emoji) : undefined}
+      onShowReactors={onShowReactors && item.reactions?.length ? () => onShowReactors(item) : undefined}
+    />
+  );
+});
+
 /**
  * DmBubble — wraps the shared ChatBubble and appends the delivery-status glyph on your own
  * messages (· sending, ✓ sent, ✕ failed). DMs are 1:1, so no senderName/avatar/⋯ is passed.
@@ -531,6 +566,123 @@ const DmBubble = React.memo(function DmBubble({
     </SwipeToReply>
   );
 });
+
+/**
+ * Composer — the message input, self-contained so a keystroke re-renders ONLY this subtree and
+ * never the transcript above. Owns its own `draft` state and the voice sheet; loads/persists the
+ * in-progress draft via the passed-in {@link DraftStoreApi} slot. Saved-embed insertion arrives as
+ * the `pendingEmbed` prop (the picker lives in the parent) and is spliced in via an effect.
+ */
+function Composer({
+  slot,
+  peerName,
+  replyingTo,
+  onClearReply,
+  onSend,
+  onOpenSavedPicker,
+  pendingEmbed,
+  onEmbedConsumed,
+  editorEmbeds,
+  allowVoice,
+  pictureRules,
+  picturesSpentBytes,
+}: {
+  slot: ReturnType<typeof useInProgressDraft>;
+  /** Peer display name — titles the full editor opened from `+` → Expand. */
+  peerName: string;
+  replyingTo: {id: string; name: string; text: string} | null;
+  onClearReply: () => void;
+  onSend: (text: string, replyTo?: string) => void;
+  onOpenSavedPicker: () => void;
+  pendingEmbed: string | null;
+  onEmbedConsumed: () => void;
+  editorEmbeds: FullMessageEditorEmbed[];
+  allowVoice?: boolean;
+  pictureRules?: PictureRules;
+  picturesSpentBytes?: number;
+}): React.JSX.Element {
+  const [draft, setDraft] = useState('');
+  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [pictureOpen, setPictureOpen] = useState(false);
+  const [editorOpen, setEditorOpen] = useState(false);
+
+  // Restore the persisted in-progress draft once on mount.
+  useEffect(() => {
+    void slot.load().then(c => { if (c != null) setDraft(c); });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Splice a picked saved-embed URI into the draft when the parent hands one down, then clear it.
+  useEffect(() => {
+    if (pendingEmbed == null) return;
+    setDraft(prev => (prev.trim() ? `${prev.trimEnd()}\n${pendingEmbed}` : pendingEmbed));
+    onEmbedConsumed();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingEmbed]);
+
+  const send = (): void => {
+    if (draft.trim()) {
+      onSend(draft, replyingTo?.id);
+      onClearReply();
+      slot.clear();
+      setDraft('');
+    }
+  };
+
+  return (
+    <View>
+      {replyingTo && (
+        <View style={s.replyBar}>
+          <QuotedReply name={replyingTo.name} text={replyingTo.text} onClose={onClearReply} />
+        </View>
+      )}
+      <MessageComposer
+        value={draft}
+        onChangeText={v => { setDraft(v); slot.persist(v); }}
+        placeholder="Message…"
+        onSend={send}
+        onEmbed={onOpenSavedPicker}
+        onExpand={() => setEditorOpen(true)}
+        onAddPicture={pictureRules?.allow ? () => setPictureOpen(true) : undefined}
+        onRecordVoice={allowVoice ? () => setVoiceOpen(true) : undefined}
+        accessibilitySend="send-dm"
+        accessibilityVoice="record voice message"
+      />
+      {allowVoice && (
+        <VoiceComposer
+          visible={voiceOpen}
+          onClose={() => setVoiceOpen(false)}
+          onSend={voice => {
+            setDraft(d => `${d}${d && !/\s$/.test(d) ? ' ' : ''}${encodeInlineVoice(voice)} `);
+            setVoiceOpen(false);
+          }}
+        />
+      )}
+      {pictureRules?.allow && (
+        <PictureComposer
+          visible={pictureOpen}
+          onClose={() => setPictureOpen(false)}
+          rules={pictureRules ?? DEFAULT_PICTURE_RULES}
+          // Include pictures already staged in this draft so one message can't exceed the allowance.
+          spentBytes={(picturesSpentBytes ?? 0) + extractInlinePictures(draft).reduce((n, p) => n + p.weightBytes, 0)}
+          onAdd={token => setDraft(d => `${d}${d && !/\s$/.test(d) ? ' ' : ''}${token} `)}
+        />
+      )}
+      <FullMessageEditor
+        visible={editorOpen}
+        onClose={() => setEditorOpen(false)}
+        title={peerName}
+        value={draft}
+        allowVoice={allowVoice}
+        pictureRules={pictureRules}
+        picturesSpentBytes={picturesSpentBytes}
+        onChangeDraft={v => { setDraft(v); slot.persist(v); }}
+        onSubmit={text => { onSend(text, replyingTo?.id); onClearReply(); slot.clear(); setDraft(''); }}
+        savedEmbeds={editorEmbeds}
+      />
+    </View>
+  );
+}
 
 const s = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},

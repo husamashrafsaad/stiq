@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/nbd-wtf/go-nostr"
@@ -65,6 +67,39 @@ func TestBlindPostAdmittedOnceThenReplayRejected(t *testing.T) {
 	// Re-spending the same token must be rejected (double-spend / replay).
 	if reject, _ := m.RejectEvent(context.Background(), blindEvent(1, cred)); !reject {
 		t.Fatal("replayed token should be rejected")
+	}
+}
+
+// TestConcurrentBlindPostSpentOnce drives the full policy path under contention: N goroutines
+// submit the same token concurrently through RejectEvent. Exactly one must be admitted; the rest
+// must be rejected. This is the end-to-end double-spend guard — the store's compare-and-set plus
+// the policy layer mapping ErrTokenSpent to a rejection must let a token through exactly once.
+func TestConcurrentBlindPostSpentOnce(t *testing.T) {
+	const n = 48
+	sk := testIssuer(t)
+	m := newTokenMembership(sk)
+	cred := mintCred(t, sk)
+
+	var (
+		wg       sync.WaitGroup
+		start    = make(chan struct{})
+		admitted atomic.Int64
+	)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if reject, _ := m.RejectEvent(context.Background(), blindEvent(1, cred)); !reject {
+				admitted.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if got := admitted.Load(); got != 1 {
+		t.Fatalf("expected the token to be admitted exactly once, got %d", got)
 	}
 }
 

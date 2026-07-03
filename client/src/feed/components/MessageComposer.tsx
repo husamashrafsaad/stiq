@@ -51,6 +51,8 @@ export interface MessageComposerProps {
   onEmbed?: () => void;
   /** `+` → "Expand to editor": open the full WYSIWYG editor. Omit to hide the action. */
   onExpand?: () => void;
+  /** `+` → "Add picture": open the pixel-picture composer and embed it inline. Omit to hide. */
+  onAddPicture?: () => void;
   /**
    * Record a voice note. When provided, the trailing button becomes a 🎙️ mic while the box is empty
    * (tap to record); it returns to the ↑ send arrow as soon as there's text. Omit for no voice.
@@ -69,6 +71,7 @@ export function MessageComposer({
   onSend,
   onEmbed,
   onExpand,
+  onAddPicture,
   onRecordVoice,
   accessibilityInput,
   accessibilitySend = 'send',
@@ -91,6 +94,7 @@ export function MessageComposer({
   if (onEmbed) items.push({icon: '🚀', label: 'Embed a post', onPress: onEmbed});
   items.push({icon: '🔗', label: 'Add a link', onPress: () => { setLinkDraft(''); setLinkOpen(true); }});
   if (onExpand) items.push({icon: '✏️', label: 'Expand to editor', onPress: onExpand});
+  if (onAddPicture) items.push({icon: '▦', label: 'Add picture', onPress: onAddPicture});
 
   const attachLink = (): void => {
     const url = normalizeLink(linkDraft);

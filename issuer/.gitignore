@@ -8,3 +8,4 @@ dashboard_auth/
 tag_policy.json
 guide.json
 invites.json
+mailbox_seen.json

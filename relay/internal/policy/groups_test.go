@@ -26,7 +26,7 @@ func newGuard() (*GroupGuard, *[]nostr.Event) {
 	emitted := &[]nostr.Event{}
 	g := NewGroupGuard(groups.NewStore(), sk, pk, func(e *nostr.Event) {
 		*emitted = append(*emitted, *e)
-	})
+	}, nil, nil)
 	return g, emitted
 }
 
@@ -49,6 +49,98 @@ func TestCreateGroupEmitsSignedState(t *testing.T) {
 		if ok, _ := e.CheckSignature(); !ok {
 			t.Fatal("emitted state event signature must verify")
 		}
+	}
+}
+
+// countKinds tallies emitted state events by kind.
+func countKinds(events []nostr.Event) map[int]int {
+	out := map[int]int{}
+	for _, e := range events {
+		out[e.Kind]++
+	}
+	return out
+}
+
+// TestEmitStateOnlyReSignsChangedKinds proves finding #59's fix: a management event that changes
+// only the member set re-emits only the member-related state kinds (39002 members, and 39004
+// pending since add clears a pending entry), not the unrelated metadata/admins/roles events.
+func TestEmitStateOnlyReSignsChangedKinds(t *testing.T) {
+	g, emitted := newGuard()
+
+	// Create → all 5 base state kinds emitted once.
+	reject(g, &nostr.Event{Kind: groups.KindCreateGroup, PubKey: gOwner, Tags: nostr.Tags{tag("h", "g1"), tag("closed")}})
+	if got := countKinds(*emitted); got[groups.KindMetadata] != 1 || len(*emitted) != 5 {
+		t.Fatalf("create should emit the 5 base state kinds once, got %v", got)
+	}
+	*emitted = nil
+
+	// A join to a closed group only adds a pending entry → only 39004 (pending) changes.
+	reject(g, &nostr.Event{Kind: groups.KindJoinRequest, PubKey: gMember, Tags: nostr.Tags{tag("h", "g1")}})
+	got := countKinds(*emitted)
+	if got[groups.KindPending] != 1 {
+		t.Fatalf("join should re-emit the pending list (39004), got %v", got)
+	}
+	for _, unchanged := range []int{groups.KindMetadata, groups.KindAdmins, groups.KindRoles} {
+		if got[unchanged] != 0 {
+			t.Fatalf("kind %d must NOT be re-emitted by an unrelated join, got %v", unchanged, got)
+		}
+	}
+	*emitted = nil
+
+	// Admin adds the pending member → members(39002) gains a p tag AND pending(39004) loses it;
+	// metadata/admins/roles are still unchanged and must not re-emit.
+	reject(g, &nostr.Event{Kind: groups.KindAddUser, PubKey: gOwner, Tags: nostr.Tags{tag("h", "g1"), tag("p", gMember)}})
+	got = countKinds(*emitted)
+	if got[groups.KindMembers] != 1 || got[groups.KindPending] != 1 {
+		t.Fatalf("add-user should re-emit members + pending, got %v", got)
+	}
+	if got[groups.KindMetadata] != 0 || got[groups.KindAdmins] != 0 || got[groups.KindRoles] != 0 {
+		t.Fatalf("add-user must not re-emit metadata/admins/roles, got %v", got)
+	}
+}
+
+// TestSetInteractionsReEmitsOnlyOnePostState proves the O(N²) fix: toggling one post's gate
+// re-emits only that post's 39005, not one 39005 per previously-gated post.
+func TestSetInteractionsReEmitsOnlyOnePostState(t *testing.T) {
+	g, emitted := newGuard()
+	reject(g, &nostr.Event{Kind: groups.KindCreateGroup, PubKey: gOwner, Tags: nostr.Tags{tag("h", "g1"), tag("broadcast")}})
+
+	// Open comments on three distinct posts.
+	for _, post := range []string{"postA", "postB", "postC"} {
+		reject(g, &nostr.Event{Kind: groups.KindSetInteractions, PubKey: gOwner, Tags: nostr.Tags{tag("h", "g1"), tag("e", post), tag("comments", "1"), tag("reactions", "0")}})
+	}
+	*emitted = nil
+
+	// Re-toggle only postB → exactly one 39005 should re-emit (not three).
+	reject(g, &nostr.Event{Kind: groups.KindSetInteractions, PubKey: gOwner, Tags: nostr.Tags{tag("h", "g1"), tag("e", "postB"), tag("comments", "0"), tag("reactions", "1")}})
+	got := countKinds(*emitted)
+	if got[groups.KindPostState] != 1 {
+		t.Fatalf("re-toggling one post must re-emit exactly one 39005, got %d (all: %v)", got[groups.KindPostState], got)
+	}
+}
+
+// TestEmitStateMonotonicTimestamps proves same-second emissions still strictly increase per
+// group, so ReplaceEvent (which breaks CreatedAt ties by id) never drops the newer state.
+func TestEmitStateMonotonicTimestamps(t *testing.T) {
+	g, emitted := newGuard()
+	// Freeze the clock so both emissions want the same CreatedAt.
+	g.now = func() nostr.Timestamp { return 1000 }
+
+	reject(g, &nostr.Event{Kind: groups.KindCreateGroup, PubKey: gOwner, Tags: nostr.Tags{tag("h", "g1"), tag("open")}})
+	reject(g, &nostr.Event{Kind: groups.KindJoinRequest, PubKey: gMember, Tags: nostr.Tags{tag("h", "g1")}})
+
+	var members []nostr.Event
+	for _, e := range *emitted {
+		if e.Kind == groups.KindMembers {
+			members = append(members, e)
+		}
+	}
+	if len(members) < 2 {
+		t.Fatalf("expected the member list to be re-emitted after the join, got %d", len(members))
+	}
+	first, second := members[0].CreatedAt, members[len(members)-1].CreatedAt
+	if second <= first {
+		t.Fatalf("second emission must have a strictly greater CreatedAt (got %d then %d)", first, second)
 	}
 }
 

@@ -58,12 +58,69 @@ require('react-native-get-random-values');
 // than a native module: react-native-quick-crypto 0.7.9 leaves RSA-PSS verify unimplemented (so
 // finalize() would throw) and its OpenSSL .so collides with op-sqlite's. The shim is pure JS, so it
 // behaves identically here and under Jest, where it is round-trip tested against Node's WebCrypto.
+//
+// LAZY: the shim is a 449-line module that pulls in 3 @noble hash modules, yet it is ONLY exercised
+// during credential enrollment (its sole consumer is onboarding/blindrsaReal.ts). Loading it at every
+// app launch is pure startup cost for the >99% of launches that never enroll. So instead of requiring
+// it eagerly, we install a one-shot GETTER on global.crypto.subtle: the shim module is require()d the
+// first time anything reads crypto.subtle (Metro supports inline require), then the getter is replaced
+// with the resolved value so later reads are direct. A host that already provides a real SubtleCrypto
+// (e.g. Node under Jest) is left untouched — same guard the shim's installWebCryptoShim() applied.
 // Must run after react-native-get-random-values (above) so global.crypto.getRandomValues exists.
-try {
-  require('./onboarding/webcryptoShim').installWebCryptoShim();
-} catch (e) {
-  // Leave the get-random-values crypto in place; blind-RSA enrollment will surface a clear error.
-}
+(function () {
+  var g = global;
+  if (!g.crypto) {
+    try {
+      g.crypto = {};
+    } catch (_e) {
+      return; // frozen global with no crypto — nothing we can do; enrollment will error clearly.
+    }
+  }
+  if (g.crypto.subtle) {
+    return; // a real SubtleCrypto is already available (Node/Jest, or a future native impl).
+  }
+  var resolved; // memoized shim, loaded on first access.
+  function loadSubtle() {
+    if (resolved === undefined) {
+      // Fall back to `null` on failure so we require() at most once and blind-RSA surfaces a clear
+      // "importKey of null" rather than re-throwing the module-load error on every access.
+      try {
+        resolved = require('./onboarding/webcryptoShim').webCryptoShimSubtle;
+      } catch (_e) {
+        resolved = null;
+      }
+    }
+    return resolved;
+  }
+  try {
+    Object.defineProperty(g.crypto, 'subtle', {
+      configurable: true,
+      enumerable: true,
+      get: function () {
+        var s = loadSubtle();
+        // Collapse the accessor to a plain value so subsequent reads skip the getter entirely.
+        try {
+          Object.defineProperty(g.crypto, 'subtle', {
+            value: s,
+            configurable: true,
+            writable: true,
+            enumerable: true,
+          });
+        } catch (_e) {
+          /* leave the getter in place if redefinition is blocked */
+        }
+        return s;
+      },
+    });
+  } catch (_e) {
+    // crypto exists but is non-extensible — fall back to eager install so enrollment still works.
+    try {
+      g.crypto.subtle = require('./onboarding/webcryptoShim').webCryptoShimSubtle;
+    } catch (_e2) {
+      /* enrollment will surface a clear error */
+    }
+  }
+})();
 
 // RFC 3629 UTF-8 decode (all Unicode planes including surrogates).
 if (typeof TextDecoder === 'undefined') {
@@ -100,31 +157,48 @@ if (typeof TextDecoder === 'undefined') {
 }
 
 // RFC 3629 UTF-8 encode (all Unicode planes).
+//
+// This is the hottest crypto path in the app — every event hash / sign / verify / PoW attempt
+// runs a string through here — so write bytes straight into a Uint8Array instead of building a
+// boxed-number JS array and copying it (the old `bytes.push(...)` → `new Uint8Array(bytes)`).
+// Two passes over the string: first sizes the buffer, second fills it. Same RFC 3629 output.
 if (typeof TextEncoder === 'undefined') {
   global.TextEncoder = class TextEncoder {
     encode(str) {
-      const bytes = [];
+      // Pass 1: compute the exact UTF-8 byte length so we allocate once, no growth/copy.
+      let len = 0;
+      for (let i = 0; i < str.length; ) {
+        let c = str.charCodeAt(i++);
+        if (c >= 0xd800 && c <= 0xdbff) {
+          c = 0x10000 + ((c - 0xd800) << 10) + (str.charCodeAt(i++) - 0xdc00);
+        }
+        len += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+      }
+      // Pass 2: emit directly into the typed array.
+      const out = new Uint8Array(len);
+      let j = 0;
       for (let i = 0; i < str.length; ) {
         let c = str.charCodeAt(i++);
         if (c >= 0xd800 && c <= 0xdbff) {
           c = 0x10000 + ((c - 0xd800) << 10) + (str.charCodeAt(i++) - 0xdc00);
         }
         if (c < 0x80) {
-          bytes.push(c);
+          out[j++] = c;
         } else if (c < 0x800) {
-          bytes.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+          out[j++] = 0xc0 | (c >> 6);
+          out[j++] = 0x80 | (c & 0x3f);
         } else if (c < 0x10000) {
-          bytes.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+          out[j++] = 0xe0 | (c >> 12);
+          out[j++] = 0x80 | ((c >> 6) & 0x3f);
+          out[j++] = 0x80 | (c & 0x3f);
         } else {
-          bytes.push(
-            0xf0 | (c >> 18),
-            0x80 | ((c >> 12) & 0x3f),
-            0x80 | ((c >> 6) & 0x3f),
-            0x80 | (c & 0x3f),
-          );
+          out[j++] = 0xf0 | (c >> 18);
+          out[j++] = 0x80 | ((c >> 12) & 0x3f);
+          out[j++] = 0x80 | ((c >> 6) & 0x3f);
+          out[j++] = 0x80 | (c & 0x3f);
         }
       }
-      return new Uint8Array(bytes);
+      return out;
     }
   };
 }

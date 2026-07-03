@@ -1,6 +1,7 @@
 import {generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
 import {nip19} from 'nostr-tools';
 import {filterFeed, buildModeratedFeed} from './filter';
+import * as moderatorsModule from './moderators';
 import {InMemoryEventStore} from '../nostr/store';
 
 function post(id: string, createdAt: number): Event {
@@ -128,5 +129,29 @@ describe('buildModeratedFeed', () => {
     const {visible, moderationLog} = buildModeratedFeed(store, mods);
     expect(visible.map(p => p.id)).toEqual(['A']);
     expect(moderationLog.map(e => e.post.id)).toEqual(['B']);
+  });
+});
+
+describe('moderatorReportsByPost roster-decode memoization (finding #42)', () => {
+  it('builds the decoded moderator set at most once per rebuild, not once per report', () => {
+    // A UNIQUE roster (never decoded before) so the module-level memo starts cold for this identity.
+    const uniqueMod = getPublicKey(generateSecretKey());
+    const uniqueRoster = [nip19.npubEncode(uniqueMod)];
+    // Many reports from that same moderator — the pre-fix code rebuilt the decoded set once PER report
+    // (isModerator(pubkey, npubs) re-decodes the entire roster on every call).
+    const reports = Array.from({length: 25}, (_, i) => report(uniqueMod, `P${i}`, 100 + i));
+
+    const spy = jest.spyOn(moderatorsModule, 'moderatorPubkeySet');
+    filterFeed([], reports, uniqueRoster);
+    // Hoisted + memoized: the decoded set is built at most once for this rebuild — NOT 25 times.
+    expect(spy.mock.calls.length).toBeLessThanOrEqual(1);
+    // Correctness is preserved: all 25 reports are still recognised as moderator hides.
+    const {moderationLog} = filterFeed(
+      reports.map((_, i) => post(`P${i}`, 100 + i)),
+      reports,
+      uniqueRoster,
+    );
+    expect(moderationLog).toHaveLength(25);
+    spy.mockRestore();
   });
 });

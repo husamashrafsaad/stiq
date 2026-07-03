@@ -60,6 +60,7 @@ function adapt(db: OpSqliteDb): SqliteDb {
       const _array = Array.isArray(raw) ? raw : (raw?._array ?? []);
       return {rows: {_array}, rowsAffected: res.rowsAffected ?? 0};
     },
+    close: db.close ? () => db.close?.() : undefined,
   };
 }
 

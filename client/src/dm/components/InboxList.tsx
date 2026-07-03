@@ -8,9 +8,10 @@ import type {Conversation} from '../conversations';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import type {GradientSpec} from '../../media/gradient';
+import {shortenNpub} from '../../util/npub';
 
 function shortNpub(npub: string): string {
-  return npub.length > 24 ? `${npub.slice(0, 12)}…${npub.slice(-4)}` : npub;
+  return shortenNpub(npub, {lead: 12, tail: 4, minLen: 24});
 }
 
 export interface InboxListProps {
