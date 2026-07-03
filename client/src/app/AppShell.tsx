@@ -4,6 +4,7 @@
  * dumb. State (enrollment, lock, connection, feed) is supplied by App.tsx.
  */
 import React from 'react';
+import {Modal} from 'react-native';
 import type {Event} from 'nostr-tools/pure';
 import type {ConnectionState} from '../connection';
 import type {LockState} from '../lock/autolock';
@@ -177,6 +178,9 @@ export interface AppShellProps {
   onLoadKeySlots?: () => Promise<{slots: import('../keys/keyRing').KeySlot[]; activeId: string | null}>;
   /** Switch the active identity by key-ring slot id. */
   onSwitchIdentity?: (slotId: string) => void;
+  /** Leave a single identity (key-ring slot) — wipes that identity; drops the community only when
+   *  it was the last identity in it. */
+  onRemoveIdentity?: (slotId: string) => void;
   /** Start onboarding to add a new identity. */
   onAddIdentity?: () => void;
   /** True while the "Join another community" flow runs onboarding over the live app. */
@@ -366,6 +370,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onJoinAnotherCommunity={props.onJoinAnotherCommunity}
           onLoadKeySlots={props.onLoadKeySlots}
           onSwitchIdentity={props.onSwitchIdentity}
+          onRemoveIdentity={props.onRemoveIdentity}
           onAddIdentity={props.onAddIdentity}
           onGetBlossomEndpoint={props.onGetBlossomEndpoint}
           onSetBlossomEndpoint={props.onSetBlossomEndpoint}
@@ -435,7 +440,13 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   return (
     <>
       {renderScreen()}
-      {props.addCommunityMode && (
+      {/* Presented in a full-screen Modal so it covers the feed edge-to-edge; rendered as a bare
+          fragment sibling it would share the flex column with MainScreen and get squeezed. */}
+      <Modal
+        visible={!!props.addCommunityMode}
+        animationType="slide"
+        onRequestClose={props.onExitAddCommunity}
+        presentationStyle="fullScreen">
         <OnboardingScreen
           mode="add"
           onDone={props.onExitAddCommunity}
@@ -449,7 +460,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetConnectionPrefs={props.onGetConnectionPrefs}
           onApplyConnectionPrefs={props.onApplyConnectionPrefs}
         />
-      )}
+      </Modal>
     </>
   );
 }

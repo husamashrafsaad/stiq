@@ -8,12 +8,13 @@
  * onToggleReplies, onPostComment, …) — this component never branches on protocol.
  */
 import React, {useState} from 'react';
-import {Alert, Clipboard, Modal, Pressable, StyleSheet, Text, View} from 'react-native';
+import {Alert, Modal, Pressable, StyleSheet, Text, View} from 'react-native';
+import Clipboard from '@react-native-clipboard/clipboard';
 import type {Event} from 'nostr-tools/pure';
 import {nip19} from 'nostr-tools';
 import type {SendStatus} from '../../nostr/outbox';
 import type {CommentNode} from '../../feed/thread';
-import type {GradientSpec} from '../../media/gradient';
+import {gradientSpecEqual, type GradientSpec} from '../../media/gradient';
 import type {EmojiTally} from '../reactions';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {SendProgress} from '../../feed/components/SendProgress';
@@ -167,13 +168,13 @@ export const BroadcastCard = React.memo(function BroadcastCard({
       )}
       <MessageBody content={event.content} onLookupEvent={onLookupEvent} onOpenRef={onOpenRef} />
       <MessageFooter
-        /* §4: a promoted post mirrors the feed post's ✦/💬 counter. It rides on the RIGHT (with the
-           "on the feed" affordance — the whole card taps through) so it never crowds the reaction
-           chips off the left; the chips stay visible + tappable even after turning on replies. */
+        /* §4: once a post is ON THE FEED, engagement moves there — the card drops its in-channel
+           reaction chips (for EVERYONE, author and viewers alike, since this is the one shared card)
+           and instead mirrors the feed post's ✦/💬 counter on the right, tapping through to the feed. */
         time={promoted
           ? `✦ · 💬 ${promotedReplyCount} · on the feed ›`
           : relativeTime(event.created_at) + (edited ? ' · edited' : '')}
-        leading={<ReactionChips inline reactions={reactions} onReact={onReact} />}
+        leading={promoted ? undefined : <ReactionChips inline reactions={reactions} onReact={onReact} />}
         trailing={<SendProgress status={status} onRetry={onRetry} onCancel={onCancel} size={14} />}
         onMenu={() => setMenuOpen(true)}
       />
@@ -236,12 +237,7 @@ export const BroadcastCard = React.memo(function BroadcastCard({
     </MessageCard>
   );
 }, (prev, next) => {
-  const a = prev.authorGradient;
-  const b = next.authorGradient;
-  const gradSame =
-    (!a && !b) ||
-    (!!a && !!b && a.type === b.type && a.angle === b.angle &&
-      a.stops.length === b.stops.length && a.stops.every((st, i) => st === b.stops[i]));
+  const gradSame = gradientSpecEqual(prev.authorGradient, next.authorGradient);
   const reactSame =
     prev.reactions.length === next.reactions.length &&
     prev.reactions.every((r, i) => {

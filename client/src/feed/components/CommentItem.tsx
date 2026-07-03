@@ -16,15 +16,13 @@ import {RichText} from './RichText';
 import {Icon} from '../../ui/icons';
 import {decodeNameHeader} from '../../profile/displayName';
 import {paragraphAlign} from '../../ui/textDirection';
-import type {GradientSpec} from '../../media/gradient';
+import {gradientSpecEqual, type GradientSpec} from '../../media/gradient';
 import type {NostrEventSummary} from '../../ui/NostrLinkPreview';
+import {relTime} from '../../ui/relTime';
+import {safeNpubEncode, shortenNpub} from '../../util/npub';
 
 function relativeTime(ts: number): string {
-  const diff = Math.floor(Date.now() / 1000) - ts;
-  if (diff < 60) return 'now';
-  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
-  return `${Math.floor(diff / 86400)}d`;
+  return relTime(ts, 'short-days');
 }
 
 const READ_MORE_CHARS = 240;
@@ -87,11 +85,8 @@ export const CommentItem = React.memo(function CommentItem({
   const [expanded, setExpanded] = useState(false);
   const replyCount = node.children.length;
   const isReply = node.depth > 0;
-  const npubFull = (() => {
-    try { return nip19.npubEncode(node.event.pubkey); }
-    catch { return node.event.pubkey; }
-  })();
-  const name = authorName?.trim() || `${npubFull.slice(0, 10)}…${npubFull.slice(-4)}`;
+  const npubFull = safeNpubEncode(node.event.pubkey);
+  const name = authorName?.trim() || shortenNpub(npubFull, {lead: 10, tail: 4});
   const long = node.event.content.length > READ_MORE_CHARS;
 
   const copyLink = (): void => {
@@ -220,12 +215,7 @@ export const CommentItem = React.memo(function CommentItem({
     </View>
   );
 }, (prev, next) => {
-  const a = prev.authorGradient;
-  const b = next.authorGradient;
-  const gradSame =
-    (!a && !b) ||
-    (!!a && !!b && a.type === b.type && a.angle === b.angle &&
-      a.stops.length === b.stops.length && a.stops.every((s, i) => s === b.stops[i]));
+  const gradSame = gradientSpecEqual(prev.authorGradient, next.authorGradient);
   return (
     prev.node.event.id === next.node.event.id &&
     prev.node.children.length === next.node.children.length &&
@@ -296,7 +286,7 @@ const styles = StyleSheet.create({
   sheetItemLast: {borderBottomWidth: 0},
   sheetIcon: {width: 16, alignItems: 'center'},
   sheetText: {fontSize: 16, fontWeight: '500', color: colors.textPrimary},
-  sheetDanger: {color: '#e5837a'},
+  sheetDanger: {color: colors.danger},
   sheetCancel: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, paddingVertical: 15, alignItems: 'center'},
   sheetCancelText: {fontSize: 16, fontWeight: '600', color: colors.accent},
 });

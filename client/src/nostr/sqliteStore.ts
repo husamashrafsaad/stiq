@@ -22,6 +22,15 @@
  *  - This cache holds ONLY public events and gift-wrapped (encrypted) DMs. Decrypted DM
  *    plaintext is never written here (PLAN.md §4.1 / Step 16), and the whole cache is wiped
  *    by the duress flow (Step 11).
+ *
+ * MEMORY-FIRST (perf): SQLite is the durable write-behind, but reads are served from an
+ * in-memory per-kind index (the same shape InMemoryEventStore keeps). Previously every
+ * query() ran a synchronous SELECT and JSON.parse'd the `raw` of EVERY matching row on
+ * EVERY call — and AppRuntime.getSnapshot fires ~6+ full-bucket queries per emit (up to
+ * 4/s during sync) while buildFeed fires ~9 kind queries per rebuild, so thousands of
+ * redundant JSON.parse allocations/sec churned the single JS thread's GC. Now each kind's
+ * bucket is SELECT'd + parsed ONCE (lazily, on first touch) and thereafter served parse-free
+ * from RAM. Communities are hundreds-to-low-thousands of events, so a full mirror is cheap.
  */
 import type {Event} from 'nostr-tools/pure';
 import type {EventStore, FeedQuery} from './store';
@@ -29,6 +38,8 @@ import type {EventStore, FeedQuery} from './store';
 // The minimal surface we need from the native SQLite driver.
 export interface SqliteDb {
   execute(sql: string, params?: unknown[]): {rows: {_array: unknown[]}; rowsAffected: number};
+  /** Release the underlying native handle. Optional — absent on the jest/in-memory adapter. */
+  close?(): void;
 }
 
 export class SqliteEventStore implements EventStore {
@@ -42,6 +53,18 @@ export class SqliteEventStore implements EventStore {
   private _globalVersion = 0;
   private readonly _kindVersions = new Map<number, number>();
 
+  // ---------------------------------------------------------------------------
+  // In-memory mirror (parse-free reads). `byKind` mirrors the durable rows; a kind's bucket is
+  // populated lazily the first time it is touched (SELECT + parse once), then `_warm` marks it so
+  // subsequent reads never hit SQLite. `byId` is the union of every warm bucket plus every event
+  // saved this session, used by getById's fast path. `_size` tracks the durable COUNT(*) so size()
+  // stays correct without re-querying (bootstrapped once, maintained incrementally on save/clear).
+  // ---------------------------------------------------------------------------
+  private readonly byKind = new Map<number, Map<string, Event>>();
+  private readonly byId = new Map<string, Event>();
+  private readonly _warm = new Set<number>();
+  private _size = 0;
+
   constructor(private readonly db: SqliteDb) {
     this.db.execute(
       `CREATE TABLE IF NOT EXISTS events (
@@ -52,6 +75,38 @@ export class SqliteEventStore implements EventStore {
     this.db.execute(
       'CREATE INDEX IF NOT EXISTS idx_events_kind_created ON events(kind, created_at DESC);',
     );
+    // Bootstrap the durable row count once so size() is correct even for a reopened file that
+    // already holds rows. Maintained incrementally by save()/clear() thereafter.
+    const row = this.db.execute('SELECT COUNT(*) AS n FROM events;').rows._array[0] as
+      | {n: number}
+      | undefined;
+    this._size = row?.n ?? 0;
+  }
+
+  /** Insert `event` into the in-memory mirror (id-keyed Maps dedupe). */
+  private index(event: Event): void {
+    this.byId.set(event.id, event);
+    let bucket = this.byKind.get(event.kind);
+    if (!bucket) {
+      bucket = new Map();
+      this.byKind.set(event.kind, bucket);
+    }
+    bucket.set(event.id, event);
+  }
+
+  /**
+   * Ensure kind `k`'s bucket is loaded from SQLite. Runs exactly one SELECT+parse per kind for the
+   * store's lifetime; a warm kind is served entirely from RAM afterwards. Events saved this session
+   * are already in the bucket via index(); the id-keyed Map dedupes them against the loaded rows, so
+   * warming after saves neither double-counts nor loses a local write.
+   */
+  private warmKind(k: number): void {
+    if (this._warm.has(k)) return;
+    const rows = this.db.execute('SELECT raw FROM events WHERE kind = ?;', [k]).rows._array as {
+      raw: string;
+    }[];
+    for (const r of rows) this.index(JSON.parse(r.raw) as Event);
+    this._warm.add(k);
   }
 
   /** Increment the per-kind + global counters for `kind`. O(1). */
@@ -77,6 +132,16 @@ export class SqliteEventStore implements EventStore {
     return sum;
   }
 
+  /**
+   * Release the native SQLCipher connection. Called on a community switch when this store is swapped
+   * out (AppRuntime.swapActiveStore) so op-sqlite handles don't leak one-per-switch, and by the
+   * headless background sync when its task ends. No-op when the driver doesn't expose close
+   * (jest/in-memory). The in-memory mirror is dropped with the instance — nothing references it after.
+   */
+  close(): void {
+    this.db.close?.();
+  }
+
   save(event: Event): boolean {
     const res = this.db.execute(
       `INSERT OR IGNORE INTO events (id, pubkey, created_at, kind, tags, content, sig, raw)
@@ -93,15 +158,61 @@ export class SqliteEventStore implements EventStore {
       ],
     );
     const changed = res.rowsAffected > 0;
-    if (changed) this.bumpKind(event.kind); // keep feed/channel caches invalidating on new events
+    if (changed) {
+      this._size++;
+      this.index(event); // keep the in-memory mirror in lockstep with the durable row
+      this.bumpKind(event.kind); // keep feed/channel caches invalidating on new events
+    }
     return changed;
   }
 
+  /**
+   * Delete one event by id: durable SQL DELETE + in-memory mirror removal + version bump, so upstream
+   * caches invalidate exactly as they do on save(). Used to prune permanently-undecryptable gift wraps
+   * that have aged past the NIP-59 backdating window (AppRuntime.pruneStaleWraps, finding #3). Returns
+   * false when the id wasn't present. A cold (un-warmed) kind still deletes AND invalidates correctly:
+   * the kind is resolved with a single-row SELECT before the DELETE, because versionOf() sums PER-KIND
+   * counters only — a global-only bump would silently leave every versionOf-keyed cache (feed/overlay/
+   * channels) serving the removed event. `_size` is kept accurate only when the row actually existed
+   * (rowsAffected), so a reopened file's count never drifts.
+   */
+  remove(id: string): boolean {
+    // Resolve the kind BEFORE deleting: from the RAM mirror when warm, else a single-row lookup.
+    const cached = this.byId.get(id);
+    let kind = cached?.kind;
+    if (kind === undefined) {
+      const row = this.db.execute('SELECT kind FROM events WHERE id = ?;', [id]).rows._array[0] as
+        | {kind: number}
+        | undefined;
+      kind = row?.kind;
+    }
+    const res = this.db.execute('DELETE FROM events WHERE id = ?;', [id]);
+    const removed = res.rowsAffected > 0;
+    if (!removed) return false;
+    this._size = Math.max(0, this._size - 1);
+    this.byId.delete(id);
+    if (kind !== undefined) {
+      this.byKind.get(kind)?.delete(id);
+      this.bumpKind(kind); // per-kind bump — the counter versionOf() actually reads
+    } else {
+      // Defensive: unreachable when rowsAffected > 0 (the pre-DELETE lookup must have seen the row),
+      // but never let a successful delete go completely unsignalled.
+      this._globalVersion++;
+    }
+    return true;
+  }
+
   has(id: string): boolean {
+    if (this.byId.has(id)) return true;
     return this.db.execute('SELECT 1 FROM events WHERE id = ?;', [id]).rows._array.length > 0;
   }
 
   getById(id: string): Event | undefined {
+    // Fast path: any warmed bucket (or an event saved this session) already holds it in RAM.
+    const cached = this.byId.get(id);
+    if (cached) return cached;
+    // Cold fall-through: getById must work for kinds not yet warmed. A single-row lookup is cheaper
+    // than warming the whole containing bucket for one id.
     const row = this.db.execute('SELECT raw FROM events WHERE id = ?;', [id]).rows._array[0] as
       | {raw: string}
       | undefined;
@@ -109,23 +220,36 @@ export class SqliteEventStore implements EventStore {
   }
 
   query(q: FeedQuery): Event[] {
-    const where: string[] = [];
-    const params: unknown[] = [];
+    let events: Event[];
     if (q.kinds?.length) {
-      where.push(`kind IN (${q.kinds.map(() => '?').join(',')})`);
-      params.push(...q.kinds);
+      // Warm each requested kind once, then gather from RAM — no SELECT, no parse on the hot path.
+      events = [];
+      for (const kind of q.kinds) {
+        this.warmKind(kind);
+        const bucket = this.byKind.get(kind);
+        if (bucket) {
+          for (const e of bucket.values()) events.push(e);
+        }
+      }
+    } else {
+      // No kinds filter: semantics require ALL events. Warm every kind present in the durable store
+      // (DISTINCT kind is a cheap index scan), then serve the union from RAM.
+      const kinds = this.db.execute('SELECT DISTINCT kind FROM events;').rows._array as {
+        kind: number;
+      }[];
+      for (const {kind} of kinds) this.warmKind(kind);
+      events = [...this.byId.values()];
     }
     if (q.authors?.length) {
-      where.push(`pubkey IN (${q.authors.map(() => '?').join(',')})`);
-      params.push(...q.authors);
+      // Set membership avoids an O(authors) scan per event for multi-author queries.
+      const authors = q.authors.length > 3 ? new Set(q.authors) : null;
+      events = events.filter(e => (authors ? authors.has(e.pubkey) : q.authors!.includes(e.pubkey)));
     }
-    const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
-    const limit = q.limit != null ? `LIMIT ${Math.trunc(q.limit)}` : '';
-    const rows = this.db.execute(
-      `SELECT raw FROM events ${clause} ORDER BY created_at DESC ${limit};`,
-      params,
-    ).rows._array as {raw: string}[];
-    return rows.map(r => JSON.parse(r.raw) as Event);
+    events.sort((a, b) => b.created_at - a.created_at); // preserve created_at DESC ordering
+    if (q.limit != null) {
+      events = events.slice(0, Math.trunc(q.limit));
+    }
+    return events;
   }
 
   getPosts(limit?: number): Event[] {
@@ -133,21 +257,35 @@ export class SqliteEventStore implements EventStore {
   }
 
   latestCreatedAt(kinds?: number[]): number | undefined {
-    const clause = kinds?.length ? `WHERE kind IN (${kinds.map(() => '?').join(',')})` : '';
-    const row = this.db.execute(
-      `SELECT MAX(created_at) AS m FROM events ${clause};`,
-      kinds ?? [],
-    ).rows._array[0] as {m: number | null} | undefined;
+    let max: number | undefined;
+    if (kinds?.length) {
+      for (const kind of kinds) {
+        this.warmKind(kind);
+        const bucket = this.byKind.get(kind);
+        if (!bucket) continue;
+        for (const e of bucket.values()) {
+          if (max === undefined || e.created_at > max) max = e.created_at;
+        }
+      }
+      return max;
+    }
+    // No kinds filter: a single MAX() aggregate is cheaper than warming the whole store.
+    const row = this.db.execute('SELECT MAX(created_at) AS m FROM events;').rows._array[0] as
+      | {m: number | null}
+      | undefined;
     return row && row.m != null ? row.m : undefined;
   }
 
   size(): number {
-    const row = this.db.execute('SELECT COUNT(*) AS n FROM events;').rows._array[0] as {n: number};
-    return row.n;
+    return this._size;
   }
 
   clear(): void {
     this.db.execute('DELETE FROM events;');
+    this.byKind.clear();
+    this.byId.clear();
+    this._warm.clear();
+    this._size = 0;
     this._kindVersions.clear();
     this._globalVersion++; // signal observers that the store changed
   }

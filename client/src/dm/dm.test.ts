@@ -1,5 +1,14 @@
 import {generateSecretKey, getPublicKey} from 'nostr-tools/pure';
-import {sealDM, openDM, readInbox, createDmSeal, createDmReactionSeal, mineGiftWrap} from './dm';
+import {v2 as nip44} from 'nostr-tools/nip44';
+import {
+  sealDM,
+  openDM,
+  readInbox,
+  makeConversationKeyCache,
+  createDmSeal,
+  createDmReactionSeal,
+  mineGiftWrap,
+} from './dm';
 import {countLeadingZeroBits} from './nip13';
 
 describe('NIP-17 sealed DMs', () => {
@@ -41,9 +50,11 @@ describe('NIP-17 sealed DMs', () => {
     const forBob2 = sealDM(aliceSK, bobPub, 'second');
     const forEve = sealDM(aliceSK, evePub, 'not for bob');
 
-    const inbox = readInbox([forBob1, forEve, forBob2], bobSK);
-    expect(inbox.map(m => m.text).sort()).toEqual(['first', 'second']);
-    expect(inbox).toHaveLength(2);
+    const {messages, failedIds} = readInbox([forBob1, forEve, forBob2], bobSK);
+    expect(messages.map(m => m.text).sort()).toEqual(['first', 'second']);
+    expect(messages).toHaveLength(2);
+    // The wrap addressed to Eve is undecryptable for Bob → reported for age-based pruning.
+    expect(failedIds).toEqual([forEve.id]);
   });
 
   it('mines a relay-acceptable PoW gift wrap that still round-trips', async () => {
@@ -121,5 +132,64 @@ describe('NIP-17 sealed DMs', () => {
     const opened = openDM(wrap, bobSK);
     expect(opened.text).toBe('');
     expect(opened.reaction).toEqual({targetRumorId, emoji: '🔥'});
+  });
+});
+
+describe('conversation-key cache (finding #2)', () => {
+  it('derives one inner-seal conversation key per distinct sender across a batch', () => {
+    const bobSK = generateSecretKey();
+    const bobPub = getPublicKey(bobSK);
+    const aliceSK = generateSecretKey();
+    const carolSK = generateSecretKey();
+
+    // 3 wraps from Alice + 2 from Carol, all to Bob.
+    const wraps = [
+      sealDM(aliceSK, bobPub, 'a1'),
+      sealDM(aliceSK, bobPub, 'a2'),
+      sealDM(carolSK, bobPub, 'c1'),
+      sealDM(aliceSK, bobPub, 'a3'),
+      sealDM(carolSK, bobPub, 'c2'),
+    ];
+
+    const spy = jest.spyOn(nip44.utils, 'getConversationKey');
+    const cache = makeConversationKeyCache();
+    const {messages} = readInbox(wraps, bobSK, cache);
+    expect(messages).toHaveLength(5);
+
+    // Each unwrap derives the OUTER (ephemeral) key fresh — 5 wraps → 5 outer derivations. The INNER
+    // seal key is cached per sender, so 2 distinct senders → 2 inner derivations (not 5). Total = 7,
+    // versus 10 (2 per wrap) with no cache.
+    expect(spy).toHaveBeenCalledTimes(7);
+    expect(cache.size).toBe(2); // Alice + Carol
+    spy.mockRestore();
+  });
+
+  it('reuses cached sender keys across separate readInbox calls (same cache instance)', () => {
+    const bobSK = generateSecretKey();
+    const bobPub = getPublicKey(bobSK);
+    const aliceSK = generateSecretKey();
+    const cache = makeConversationKeyCache();
+
+    readInbox([sealDM(aliceSK, bobPub, 'first')], bobSK, cache);
+    expect(cache.size).toBe(1);
+
+    const spy = jest.spyOn(nip44.utils, 'getConversationKey');
+    // A later message from the same sender: only the outer (ephemeral) key is derived; the inner
+    // seal key is served from the cache seeded by the earlier call.
+    readInbox([sealDM(aliceSK, bobPub, 'second')], bobSK, cache);
+    expect(spy).toHaveBeenCalledTimes(1); // outer only — inner was a cache hit
+    expect(cache.size).toBe(1);
+    spy.mockRestore();
+  });
+
+  it('clear() drops derived keys so a wiped identity re-derives from scratch', () => {
+    const bobSK = generateSecretKey();
+    const bobPub = getPublicKey(bobSK);
+    const aliceSK = generateSecretKey();
+    const cache = makeConversationKeyCache();
+    readInbox([sealDM(aliceSK, bobPub, 'x')], bobSK, cache);
+    expect(cache.size).toBe(1);
+    cache.clear();
+    expect(cache.size).toBe(0);
   });
 });

@@ -6,7 +6,7 @@
  * Open/Cancel dialog — matching the design `.link-chip` + `.dlg`. Quoted-post embeds (nostr:) and
  * images render as blocks beneath the text.
  */
-import React, {useState} from 'react';
+import React, {useMemo, useState} from 'react';
 import {Modal, Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
 import {nip19} from 'nostr-tools';
 import {colors, type as typeScale} from '../../ui/theme';
@@ -246,28 +246,31 @@ function renderBlock(
   }
 }
 
-export function RichText({
-  content,
-  style,
-  numberOfLines,
-  onLookupEvent,
-  onOpenNostrPost,
-  imageMetas,
-  paragraphSpacing,
-  flow,
-}: RichTextProps): React.JSX.Element {
-  const [dlg, setDlg] = useState<{url: string; title: string} | null>(null);
-  const onLinkPress = (url: string, title: string): void => setDlg({url, title});
+/** The pure product of parsing a body: what to render, independent of styling & callbacks. */
+export interface ParsedRichText {
+  /** Body text with identity headers, voice tokens, embeds, and image URLs stripped out. */
+  text: string;
+  /** Whether {@link text} has any visible content. */
+  hasText: boolean;
+  /** Extracted inline voice clips, rendered as player blocks. */
+  voices: ReturnType<typeof extractInlineVoices>;
+  /** Extracted inline pictures, rendered as lazy chips. */
+  pics: ReturnType<typeof extractInlinePictures>;
+  /** Extracted quoted-post embed URIs (nostr:nevent/note/naddr), rendered as cards. */
+  embeds: string[];
+  /** Merged image list (NIP-94 imeta + bare/markdown image URLs from the body). */
+  imageList: ImageMeta[];
+}
 
-  // Open a vetted link: close this dialog and hand the URL to the app-root private browser via
-  // openSafeLink() → <SafeLinkHost/>. The host keeps ONE always-mounted <Modal> and just toggles its
-  // visibility, so no timer/defer is needed — this dialog (visible→false) and the browser Modal
-  // (visible→true) are independent toggles on already-attached windows, not a create-mid-dismiss.
-  const openExternal = (target: string): void => {
-    setDlg(null);
-    openSafeLink(target);
-  };
-
+/**
+ * Parse a body into its renderable pieces — a pure function of the input text and image metadata,
+ * so it can be memoized on those alone (styling, clamping, and link callbacks don't affect it).
+ * This is the expensive part of a render: decodeNameHeader + several full-body regex passes
+ * (embeds, images, links, whitespace collapse). Memoizing it (see {@link RichText}) means a host
+ * re-render that only changes styles/callbacks — e.g. a composer keystroke re-rendering a whole
+ * transcript — no longer re-parses every message body. Exported for tests.
+ */
+export function parseRichText(content: string, imageMetas?: ImageMeta[]): ParsedRichText {
   const rawBody = decodeNameHeader(content).text;
   // Inline voice clips (No.9) + inline pictures: pull embedded media tokens out as blocks, like
   // images/embeds. Both are stripped from the text so a raw base64 token never renders as prose.
@@ -297,6 +300,44 @@ export function RichText({
   const imageList: ImageMeta[] = [...(imageMetas ?? [])];
   const seen = new Set(imageList.map(m => m.url));
   for (const url of images) if (!seen.has(url)) { seen.add(url); imageList.push({url}); }
+
+  return {text, hasText, voices, pics, embeds, imageList};
+}
+
+export function RichText({
+  content,
+  style,
+  numberOfLines,
+  onLookupEvent,
+  onOpenNostrPost,
+  imageMetas,
+  paragraphSpacing,
+  flow,
+}: RichTextProps): React.JSX.Element {
+  const [dlg, setDlg] = useState<{url: string; title: string} | null>(null);
+  const onLinkPress = (url: string, title: string): void => setDlg({url, title});
+
+  // Open a vetted link: close this dialog and hand the URL to the app-root private browser via
+  // openSafeLink() → <SafeLinkHost/>. The host keeps ONE always-mounted <Modal> and just toggles its
+  // visibility, so no timer/defer is needed — this dialog (visible→false) and the browser Modal
+  // (visible→true) are independent toggles on already-attached windows, not a create-mid-dismiss.
+  const openExternal = (target: string): void => {
+    setDlg(null);
+    openSafeLink(target);
+  };
+
+  // Memoize the expensive parse (decodeNameHeader + several whole-body regex passes) on its ONLY
+  // inputs — the content string and image metadata. Everything below (styling, clamping, link
+  // callbacks) is cheap element assembly. This is prop-driven, not a module cache, so it can't leak
+  // across posts: a different content string is a different memo. Result: a host that re-renders
+  // for unrelated reasons (a composer keystroke re-rendering the whole transcript) reuses the parse.
+  const metaKey = imageMetas ? imageMetas.map(m => m.url).join('|') : '';
+  const {text, hasText, voices, pics, embeds, imageList} = useMemo(
+    () => parseRichText(content, imageMetas),
+    // metaKey is the stable derived key for imageMetas (parse depends only on the image URLs).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [content, metaKey],
+  );
 
   // Paragraph blocks (real 15px gaps) only when unclamped AND a spacing is requested; otherwise a
   // single clamp-friendly Text.

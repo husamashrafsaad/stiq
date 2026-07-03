@@ -19,7 +19,7 @@ import {finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event}
 import {v2 as nip44} from 'nostr-tools/nip44';
 import type {BlindRsaClient} from '../onboarding/blindrsa';
 import type {Community} from '../onboarding/community';
-import {mineEvent} from '../dm/nip13';
+import {mineEventPow} from '../dm/nip13';
 import {bytesToBase64, base64ToBytes} from '../util/base64';
 import {randomBytes} from '../util/random';
 import type {RelaySocket} from '../nostr/socket';
@@ -104,7 +104,10 @@ export async function runTokenDraw(opts: DrawOptions): Promise<DrawResult> {
   };
   const reqConvKey = nip44.utils.getConversationKey(reqSk, organizerPubkey);
   const now = Math.floor(Date.now() / 1000);
-  const mined = mineEvent(
+  // Async miner (native StiqPow when present; chunked-yield JS fallback otherwise). The token
+  // top-up runs right after relay connect — a laggy moment — so we must NOT busy-loop the JS thread
+  // here. Identical nonce-tag/difficulty semantics to the old sync mineEvent (see nip13.ts).
+  const mined = await mineEventPow(
     {
       pubkey: getPublicKey(reqSk),
       kind: KIND_DRAW_REQUEST,

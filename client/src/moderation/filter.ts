@@ -39,6 +39,21 @@ export interface ModeratedFeed {
   moderationLog: ModerationEntry[];
 }
 
+// Memoize the decoded moderator hex set on the roster identity (its joined string), so the common
+// case — the same roster re-passed across many reports and across successive feed rebuilds — decodes
+// each npub via nip19 exactly once instead of once per report (audit finding #42). One-entry cache:
+// the roster is a single stable list for the whole app, so this collapses to a hit on nearly every call.
+let _rosterKey: string | undefined;
+let _rosterSet: Set<string> | undefined;
+function moderatorPubkeySetCached(npubs?: readonly string[]): Set<string> {
+  const key = (npubs ?? []).join('\0');
+  if (_rosterSet && _rosterKey === key) return _rosterSet;
+  const set = moderatorPubkeySet(npubs);
+  _rosterKey = key;
+  _rosterSet = set;
+  return set;
+}
+
 /** Moderator-global hide context, reusable for both the feed and thread views. */
 export interface ModeratorHides {
   /** target id -> the (earliest) moderator report currently hiding it. */
@@ -58,8 +73,12 @@ export function moderatorReportsByPost(
 ): Map<string, Event> {
   const earliestHide = new Map<string, Event>();
   const latestAction = new Map<string, {ts: number; action: string}>();
+  // Decode the roster npubs → hex ONCE (memoized on the roster identity), then test membership with
+  // an O(1) Set lookup per report — instead of isModerator() re-bech32-decoding the whole roster per
+  // report (O(reports × roster) nip19 decodes per feed rebuild — audit finding #42).
+  const mods = moderatorPubkeySetCached(npubs);
   for (const report of reports) {
-    if (report.kind !== Kind.Report || !isModerator(report.pubkey, npubs)) {
+    if (report.kind !== Kind.Report || !mods.has(report.pubkey)) {
       continue;
     }
     const id = reportedPostId(report);
@@ -103,7 +122,7 @@ export function moderatorMutedAuthors(
   store: EventStore,
   npubs?: readonly string[],
 ): Map<string, Event> {
-  const mods = moderatorPubkeySet(npubs);
+  const mods = moderatorPubkeySetCached(npubs);
   const latestPerMod = new Map<string, Event>();
   for (const ev of store.query({kinds: [Kind.MuteList]})) {
     if (!mods.has(ev.pubkey)) continue;

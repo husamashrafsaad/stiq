@@ -36,6 +36,7 @@ export const LEGACY_GRADIENT_BOOK = 'stiq.gradient.book.v1';
 export const LEGACY_DRAFTS = 'stiq:drafts';
 export const LEGACY_DM_SENT = 'stiq.dm.sent';
 export const LEGACY_DM_REACTIONS = 'stiq.dm.reactions';
+export const LEGACY_DM_FAILED_WRAPS = 'stiq.dm.failedWraps';
 export const LEGACY_DM_BLOCKLIST = 'stiq_dm_blocklist';
 export const LEGACY_OUTBOX = 'stiq.outbox';
 export const LEGACY_GROUPS_JOINED = 'stiq.groups.joined';
@@ -54,6 +55,8 @@ export const gradientSelfKey = (slotId: string): string => `stiq.gradient.self.v
 export const draftsKey = (slotId: string): string => `stiq:drafts:${slotId}`;
 export const dmSentKey = (slotId: string): string => `stiq.dm.sent.${slotId}`;
 export const dmReactionsKey = (slotId: string): string => `stiq.dm.reactions.${slotId}`;
+/** SLOT-namespaced negative decrypt cache (undecryptable gift-wrap ids). Public ids only — no plaintext. */
+export const dmFailedWrapsKey = (slotId: string): string => `stiq.dm.failedWraps.${slotId}`;
 export const dmBlocklistKey = (slotId: string): string => `stiq_dm_blocklist.${slotId}`;
 
 // ── CID-namespaced keys (per community / relay). ─────────────────────────────────────────

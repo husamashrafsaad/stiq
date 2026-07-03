@@ -7,7 +7,7 @@
  * the per-message ⋯ action sheet, the expandable reply thread, the format toolbar, and the saved-
  * embed picker.
  */
-import React, {useEffect, useMemo, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   Alert,
   FlatList,
@@ -341,6 +341,68 @@ export function ChannelView({
     </Pressable>
   ) : null;
 
+  // BroadcastCard is React.memo'd, but an inline renderItem re-created every render (e.g. on every
+  // composer keystroke, since `draft` lives at this component's root) hands each card fresh closure
+  // props and defeats the memo, re-rendering every visible card. Stabilise renderItem with
+  // useCallback so its identity only changes when a value it actually reads changes — NOT on a
+  // keystroke. The handful of volatile handlers it needs (startEdit/handleSaveEmbed/setPinnedExpanded)
+  // are reached through a ref so they don't have to be memo deps.
+  const cardHandlersRef = useRef({startEdit, handleSaveEmbed, setPinnedExpanded});
+  cardHandlersRef.current = {startEdit, handleSaveEmbed, setPinnedExpanded};
+  const renderCard = useCallback(
+    ({item}: {item: Event}) => {
+      const h = cardHandlersRef.current;
+      return (
+        <BroadcastCard
+          event={item}
+          showAuthor={isOpen}
+          authorName={isOpen ? getAuthorName?.(item.pubkey) : undefined}
+          authorGradient={isOpen ? getAuthorGradient?.(item.pubkey) : undefined}
+          authorTrailing={isOpen && adminSet.has(item.pubkey) ? <Text style={s.adminBadge}>ADMIN</Text> : undefined}
+          status={sendStatus?.get(item.id)}
+          onRetry={onRetry ? () => onRetry(item.id) : undefined}
+          onCancel={onCancel ? () => onCancel(item.id) : undefined}
+          reactionEmojis={reactionEmojis}
+          reactions={reactionTallies.get(item.id) ?? EMPTY_TALLIES}
+          onReact={onReactToMessage ? emoji => onReactToMessage(item.id, item.pubkey, emoji) : undefined}
+          commentsEnabled={(getMessageInteractions?.(item.id)?.comments ?? false) || isOwner}
+          commentCount={commentCounts.get(item.id) ?? 0}
+          onGetThread={onGetChannelThread}
+          onPostComment={onPostChannelComment ? c => onPostChannelComment(item.id, item.pubkey, item.kind, c) : undefined}
+          getCommentAuthorName={getAuthorName}
+          getCommentAuthorGradient={getAuthorGradient}
+          canModerate={canModerate}
+          onModerate={onModerate}
+          onLookupEvent={onGetEvent}
+          onOpenRef={onOpenRef}
+          onOpenMessage={onOpenMessage ? () => onOpenMessage(item.id) : undefined}
+          isMine={!!currentUserPubkey && item.pubkey === currentUserPubkey}
+          edited={item.tags.some(t => t[0] === 'edited')}
+          onEdit={onEditMessage ? () => h.startEdit(item.id, item.content) : undefined}
+          isPinned={item.id === pinnedMessageId}
+          onTogglePin={isOwner && onSetPinned ? () => onSetPinned(item.id === pinnedMessageId ? null : item.id) : undefined}
+          pinnedExpanded={pinnedExpanded}
+          onTogglePinExpand={() => h.setPinnedExpanded(e => !e)}
+          onEnableReplies={onEnableReplies && !!currentUserPubkey && item.pubkey === currentUserPubkey ? () => onEnableReplies(item) : undefined}
+          onOpenPromoted={onOpenPromoted}
+          promotedReplyCount={promotedCounts.get(item.id) ?? 0}
+          onSaveToEmbed={() => h.handleSaveEmbed(item.id, item.pubkey, item.kind)}
+          onMuteAuthor={onMuteAuthor ? () => onMuteAuthor(item.pubkey) : undefined}
+          onReport={onReportMessage ? () => onReportMessage(item.id, item.pubkey) : undefined}
+        />
+      );
+    },
+    // NOTE: `draft`/typing state is deliberately NOT a dependency — that is the whole point (a
+    // keystroke must not re-create renderItem and churn the cards). Volatile handlers ride the ref.
+    [
+      getMessageInteractions, isOpen, getAuthorName, getAuthorGradient, adminSet, sendStatus,
+      onRetry, onCancel, reactionEmojis, reactionTallies, onReactToMessage, isOwner, commentCounts,
+      onGetChannelThread, onPostChannelComment, canModerate, onModerate, onGetEvent, onOpenRef,
+      onOpenMessage, currentUserPubkey, onEditMessage, pinnedMessageId, onSetPinned, pinnedExpanded,
+      onEnableReplies, onOpenPromoted, promotedCounts, onMuteAuthor, onReportMessage,
+    ],
+  );
+
   return (
     <View style={s.root}>
       <SpaceHeader
@@ -387,48 +449,7 @@ export function ChannelView({
             windowSize={11}
             initialNumToRender={10}
             onContentSizeChange={() => setInitialScrollDone(true)}
-            renderItem={({item}) => {
-              const interactions = getMessageInteractions?.(item.id) ?? {comments: false, reactions: false};
-              return (
-                <BroadcastCard
-                  event={item}
-                  showAuthor={isOpen}
-                  authorName={isOpen ? getAuthorName?.(item.pubkey) : undefined}
-                  authorGradient={isOpen ? getAuthorGradient?.(item.pubkey) : undefined}
-                  authorTrailing={isOpen && adminSet.has(item.pubkey) ? <Text style={s.adminBadge}>ADMIN</Text> : undefined}
-                  status={sendStatus?.get(item.id)}
-                  onRetry={onRetry ? () => onRetry(item.id) : undefined}
-                  onCancel={onCancel ? () => onCancel(item.id) : undefined}
-                  reactionEmojis={reactionEmojis}
-                  reactions={reactionTallies.get(item.id) ?? EMPTY_TALLIES}
-                  onReact={onReactToMessage ? emoji => onReactToMessage(item.id, item.pubkey, emoji) : undefined}
-                  commentsEnabled={interactions.comments || isOwner}
-                  commentCount={commentCounts.get(item.id) ?? 0}
-                  onGetThread={onGetChannelThread}
-                  onPostComment={onPostChannelComment ? c => onPostChannelComment(item.id, item.pubkey, item.kind, c) : undefined}
-                  getCommentAuthorName={getAuthorName}
-                  getCommentAuthorGradient={getAuthorGradient}
-                  canModerate={canModerate}
-                  onModerate={onModerate}
-                  onLookupEvent={onGetEvent}
-                  onOpenRef={onOpenRef}
-                  onOpenMessage={onOpenMessage ? () => onOpenMessage(item.id) : undefined}
-                  isMine={!!currentUserPubkey && item.pubkey === currentUserPubkey}
-                  edited={item.tags.some(t => t[0] === 'edited')}
-                  onEdit={onEditMessage ? () => startEdit(item.id, item.content) : undefined}
-                  isPinned={item.id === pinnedMessageId}
-                  onTogglePin={isOwner && onSetPinned ? () => onSetPinned(item.id === pinnedMessageId ? null : item.id) : undefined}
-                  pinnedExpanded={pinnedExpanded}
-                  onTogglePinExpand={() => setPinnedExpanded(e => !e)}
-                  onEnableReplies={onEnableReplies && !!currentUserPubkey && item.pubkey === currentUserPubkey ? () => onEnableReplies(item) : undefined}
-                  onOpenPromoted={onOpenPromoted}
-                  promotedReplyCount={promotedCounts.get(item.id) ?? 0}
-                  onSaveToEmbed={() => handleSaveEmbed(item.id, item.pubkey, item.kind)}
-                  onMuteAuthor={onMuteAuthor ? () => onMuteAuthor(item.pubkey) : undefined}
-                  onReport={onReportMessage ? () => onReportMessage(item.id, item.pubkey) : undefined}
-                />
-              );
-            }}
+            renderItem={renderCard}
           />
           <JumpButton visible={showJump} direction="up" onPress={scrollToLatest} />
         </View>

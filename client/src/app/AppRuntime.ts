@@ -42,9 +42,11 @@ import {reloadBlocklistFor} from '../dm/blocklist';
 import {
   LEGACY_DM_SENT,
   LEGACY_DM_REACTIONS,
+  LEGACY_DM_FAILED_WRAPS,
   LEGACY_IDENTITY_AT_ITEM,
   dmSentKey,
   dmReactionsKey,
+  dmFailedWrapsKey,
   identityAtKey,
   credTokenKey,
   credSigKey,
@@ -162,7 +164,7 @@ import {
 } from '../channels/groupCrypto';
 import {Kind} from '../nostr/events';
 import {buildConversations, attachDmReactions, type Conversation, type DmReactionRecord} from '../dm/conversations';
-import type {DirectMessage} from '../dm/dm';
+import type {DirectMessage, ConversationKeyCache} from '../dm/dm';
 import {nip19} from 'nostr-tools';
 import {MODERATOR_NPUBS, moderatorPubkeySet, isModerator} from '../moderation/moderators';
 import {
@@ -176,6 +178,8 @@ import {
   type ModScope,
   type CommunityConfig,
   type Governance,
+  type Limits,
+  type Permissions,
 } from '../moderation/organizerConfig';
 import {quotaFor, limitMessage, type LimitCategory} from '../moderation/limits';
 import {SessionManager} from '../onboarding/session';
@@ -264,6 +268,15 @@ const ECHOES_BACK = new Set<number>([Kind.Post, Kind.Reaction, Kind.Comment, Kin
 
 /** How long the completed (5/5) ring lingers before the entry is dropped. */
 const CONFIRM_LINGER_MS = 1500;
+
+/**
+ * Age at which a permanently-undecryptable gift wrap becomes safe to prune from the store (finding
+ * #3). NIP-59 back-dates a wrap's created_at up to 2 days to hide send time, so a genuine wrap can
+ * legitimately arrive with a timestamp up to 2 days old; we add a 1-day safety margin (3 days total)
+ * so a real, recently-received wrap is never pruned mid-decode. Since keys never rotate, a wrap that
+ * failed to decrypt is alien forever — only its age gates removal.
+ */
+const DM_WRAP_PRUNE_AGE_SECONDS = 3 * 24 * 60 * 60;
 
 export interface AppRuntimeDeps {
   /** Hardware-backed secure storage, or null when unavailable (→ onboarding). */
@@ -434,6 +447,22 @@ export class AppRuntime {
    */
   private readonly decryptedWraps = new Map<string, DirectMessage>();
   private readonly seenWrapIds = new Set<string>();
+  /**
+   * Per-identity NIP-44 conversation-key cache (finding #2): a repeat sender's inner-seal key is
+   * derived once, not per wrap. Holds only derived per-peer keys (never the raw secret key), so it is
+   * safe to keep across refreshes; cleared with the rest of the DM caches on switch / duress.
+   */
+  private convKeyCache: ConversationKeyCache | undefined;
+  /**
+   * Persisted NEGATIVE decrypt cache (finding #4): wrap ids proven undecryptable-for-us (decoy /
+   * not-addressed-to-us). Wrap ids are public, so persisting them does NOT leak DM plaintext
+   * (PLAN.md §4.1) — only which wraps we skipped. Seeded into seenWrapIds on launch so we never
+   * re-attempt the (permanent, since keys never rotate) full-ECDH unwrap of the same alien wraps
+   * every cold start. Debounced-persisted; wiped on duress / leave.
+   */
+  private readonly failedWrapIds = new Set<string>();
+  private _failedWrapsDirty = false;
+  private _failedWrapsTimer: ReturnType<typeof setTimeout> | undefined;
   /** Cached hex pubkey, so the relay subscription plan can read it synchronously. */
   private myPubkey: string | undefined;
   /**
@@ -452,6 +481,15 @@ export class AppRuntime {
    */
   private readonly _spaceKeyCache = new Map<string, Uint8Array>();
   private readonly _spaceEpoch = new Map<string, number>();
+  /**
+   * Decrypted-PLAINTEXT cache for private-space messages (finding #4), keyed by event id. A NIP-44
+   * decrypt of an immutable event always yields the same plaintext, so we run decryptForSpace at most
+   * ONCE per message per session — every subsequent render (each MainScreen snapshot, each search
+   * keystroke) is an O(1) Map hit with zero crypto. MEMORY-ONLY, NEVER persisted (mirrors the DM
+   * `decryptedWraps` rule: decrypted content must never touch disk); cleared with the space keys on
+   * community switch and on duress / emergency wipe.
+   */
+  private readonly _spacePlaintextCache = new Map<string, string>();
   /**
    * Provenance of each cached epoch key delivered via kind-30079 (keyed `<spaceId>:<epoch>`):
    * whether it came from the group owner, and the delivery's created_at. Used to decide whether a
@@ -518,6 +556,48 @@ export class AppRuntime {
    */
   private _identityVersion = 0;
 
+  // ── Snapshot-scoped derived-value caches (findings #10/#11/#12/#13) ────────────────────────────
+  // getSnapshot() ran ~6-8 full-bucket store scans per emit (moderator roster, overlay, banned set,
+  // org config, bookmarks, subscriptions) even when nothing changed. Each is now version-keyed on the
+  // kind bucket(s) it reads, so a cache-hit snapshot does ZERO store queries for them, and the arrays
+  // keep a stable identity (killing MainScreen's per-emit arrangeFeed churn). Correctness is by
+  // version bump: store.save(kind) bumps versionOf([kind]) → the relevant cache misses immediately.
+  // Every cache degrades to recompute-every-time when the store lacks versionOf (see storeVersionOf).
+
+  /** moderatorNpubs() — the resolved roster, keyed on versionOf([AppData]) + organizer. */
+  private _rosterCache: {ver: number; org: string | undefined; npubs: readonly string[]} | undefined;
+  /** moderationOverlay() — keyed on versionOf([Report]) + roster identity. */
+  private _overlayCache: {ver: number; modKey: string; overlay: ModerationOverlay} | undefined;
+  /** Locked/pinned id arrays derived from the overlay — stable identity while the overlay is unchanged. */
+  private _overlayIdCache: {overlay: ModerationOverlay | undefined; locked: string[]; pinned: string[]} | undefined;
+  /** bannedAuthors() key-set — keyed on versionOf([Report]) + roster identity. */
+  private _bannedCache: {ver: number; modKey: string; banned: Set<string>} | undefined;
+  /** currentLimits() — keyed on versionOf([AppData]) + organizer. */
+  private _limitsCache: {ver: number; org: string | undefined; limits: Limits | undefined} | undefined;
+  /** currentPermissions() — keyed on versionOf([AppData]) + organizer. */
+  private _permsCache: {ver: number; org: string | undefined; perms: Permissions | undefined} | undefined;
+  /** bookmarkedPostIds() — keyed on versionOf([Bookmarks]) + myPubkey; stable array identity. */
+  private _bookmarksCache: {ver: number; myPubkey: string | undefined; ids: string[]} | undefined;
+  /** subscribedChannelSet() — keyed on versionOf([ChannelSubscriptions]) + channels version + myPubkey. */
+  private _subsCache: {ver: number; chVer: number; myPubkey: string | undefined; ids: string[]} | undefined;
+  /** getEventScore() reaction tally — one bucketed pass keyed on versionOf([Reaction]) + myPubkey. */
+  private _scoreCache: {ver: number; byTarget: Map<string, Event[]>} | undefined;
+  /** Per-channel derived (folded + auto-moderated) message list, keyed on the kinds it reads + id. */
+  private readonly _channelMsgCache = new Map<string, {ver: number; msgs: Event[]}>();
+  /** Per-group derived (folded + hidden-filtered, PRE-decryption) message list, keyed on kinds + id. */
+  private readonly _groupMsgCache = new Map<string, {ver: number; visible: Event[]}>();
+
+  /**
+   * Read the store's per-kind version sum, or `undefined` when the store has no version counters
+   * (dev/legacy stores) — in which case every version-keyed cache falls back to recomputing each
+   * call, preserving correctness. The SwappableEventStore always defines versionOf, so on-device and
+   * in jest (PersistentEventStore extends the versioned InMemoryEventStore) this returns a number.
+   */
+  private storeVersionOf(kinds: readonly number[]): number | undefined {
+    const s = this.deps.store as Partial<StoreWithVersion>;
+    return typeof s.versionOf === 'function' ? s.versionOf(kinds) : undefined;
+  }
+
   /**
    * created_at (seconds) of the newest identity (name/gradient) WE have committed locally — either
    * a local edit or an adopted encrypted profile from another device. Guards cross-device adoption:
@@ -537,6 +617,9 @@ export class AppRuntime {
   }
   private dmReactionsItem(): string {
     return this.activeSlotId ? dmReactionsKey(this.activeSlotId) : LEGACY_DM_REACTIONS;
+  }
+  private dmFailedWrapsItem(): string {
+    return this.activeSlotId ? dmFailedWrapsKey(this.activeSlotId) : LEGACY_DM_FAILED_WRAPS;
   }
 
   /** Kinds that buildFeed (+ buildModeratedFeed) reads from the store. */
@@ -561,6 +644,11 @@ export class AppRuntime {
    * User-initiated paths (sendDM) call refreshInbox directly and bypass this timer.
    */
   private _refreshInboxTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** Debounce window for the coalesced sent-DM / failed-wrap persists (finding #4/#5). */
+  private static readonly DM_PERSIST_DEBOUNCE_MS = 400;
+  private _sentDmsDirty = false;
+  private _sentDmsTimer: ReturnType<typeof setTimeout> | undefined;
 
   /** Last snapshot handed out — returned as-is while a community switch is mid-flight (see getSnapshot). */
   private _lastSnapshot: AppSnapshot | undefined;
@@ -683,12 +771,25 @@ export class AppRuntime {
     await this.swapActiveStore();
     await this.loadWorkspaceState();
 
-    // Rebuild DM conversations from the active store's persisted gift wraps so messages survive a
-    // restart. (refreshInbox emits its own snapshot; falls through to emit() below when not enrolled.)
-    if (this.enrolled) {
-      await this.refreshInbox();
-    }
+    // Emit the first snapshot IMMEDIATELY — do NOT block it on the historical DM decrypt (finding #1).
+    // A large persisted gift-wrap backlog is seconds of pure-JS ECDH on the single Hermes thread; the
+    // feed/lock/onboarding UI must not wait for it. refreshInbox chunks the decrypt, yields between
+    // chunks, and re-emits as conversations materialise, so DMs stream in shortly after the app is
+    // interactive. The returned promise is retained so shutdown/tests can await full completion.
     this.emit();
+    if (this.enrolled) {
+      this._inboxReady = this.refreshInbox();
+      void this._inboxReady;
+    }
+  }
+
+  /** Resolves when the most recently kicked-off historical DM decrypt has fully drained. Tests and
+   *  the shutdown path await this to observe the complete inbox; normal UI does not need to. */
+  private _inboxReady: Promise<void> = Promise.resolve();
+
+  /** Await the in-flight (or last) historical inbox decrypt kicked off by init()/activateWorkspace(). */
+  whenInboxReady(): Promise<void> {
+    return this._inboxReady;
   }
 
   /** Read the active KeyRing slot id + community id into the in-memory namespace pointers. */
@@ -717,7 +818,12 @@ export class AppRuntime {
   private async swapActiveStore(): Promise<void> {
     const {createStore, store} = this.deps;
     if (createStore && store instanceof SwappableEventStore) {
+      // Build the incoming store BEFORE touching the live one, so a factory failure leaves the
+      // current store active. Then close the outgoing inner to release its native op-sqlite
+      // (SQLCipher) handle — without this, every community switch leaked a connection.
+      const previous = store.current as {close?: () => void};
       store.setInner(await createStore(this.activeCid ?? null));
+      previous.close?.();
     }
   }
 
@@ -740,14 +846,41 @@ export class AppRuntime {
     this._myIdentityAt = await this.loadIdentityAt();
     await this.loadSentMessages();
     await this.loadDmReactions();
+    await this.loadFailedWraps();
+    // Fresh conversation-key cache for the newly-active identity (finding #2). A slot's keys never
+    // decrypt another slot's DMs, so it starts empty here and is repopulated as wraps decrypt.
+    this.convKeyCache = this.identity ? this.identity.newConversationKeyCache() : undefined;
     this.joinedGroups = new Set(await loadJoinedGroups(cid));
     // Hydrate the LOCAL "spaces I treat as encrypted" set so isEncryptedSpace() is synchronous and
     // outgoingSeal is fail-closed from the first render — independent of the relay's 39000.
     await loadEncryptedSpaces(cid);
   }
 
-  /** Persist the in-memory sent-message echoes so they survive an app restart. */
-  private async saveSentMessages(): Promise<void> {
+  /**
+   * Persist the in-memory sent-message echoes so they survive an app restart — DEBOUNCED (finding #5).
+   * A single sendDM previously rewrote the ENTIRE (unbounded) sent-DM history to the hardware keystore
+   * three times (optimistic echo, wrap-id adoption, delivery-status flip), plus once per later status
+   * change. The keystore write is slow and the history is rewritten whole each time, so we coalesce a
+   * burst into ONE write on a short timer. Callers that must guarantee durability before proceeding
+   * (shutdown, community switch, duress) call {@link flushSentMessages} to force it out immediately.
+   */
+  private saveSentMessages(): void {
+    this._sentDmsDirty = true;
+    if (this._sentDmsTimer !== undefined) return; // a write is already pending — coalesce
+    this._sentDmsTimer = setTimeout(() => {
+      this._sentDmsTimer = undefined;
+      void this.flushSentMessages();
+    }, AppRuntime.DM_PERSIST_DEBOUNCE_MS);
+  }
+
+  /** Force any pending debounced sent-message write out now (shutdown / switch / duress). */
+  private async flushSentMessages(): Promise<void> {
+    if (this._sentDmsTimer !== undefined) {
+      clearTimeout(this._sentDmsTimer);
+      this._sentDmsTimer = undefined;
+    }
+    if (!this._sentDmsDirty) return;
+    this._sentDmsDirty = false;
     if (!this.deps.secureStorage) return;
     try {
       const obj: Record<string, DirectMessage[]> = {};
@@ -780,6 +913,58 @@ export class AppRuntime {
       }
     } catch {
       // ignore corrupt cache
+    }
+  }
+
+  /**
+   * Restore the persisted negative decrypt cache (finding #4): wrap ids we already proved
+   * undecryptable-for-us. Keys never rotate in this design, so "undecryptable for me" is permanent —
+   * seed these into seenWrapIds so refreshInbox never re-runs the (full-ECDH) unwrap attempt on the
+   * same alien decoy wraps every launch. Public ids only; no plaintext (PLAN.md §4.1).
+   */
+  private async loadFailedWraps(): Promise<void> {
+    this.failedWrapIds.clear();
+    if (!this.deps.secureStorage) return;
+    try {
+      const raw = await this.deps.secureStorage.getItem(this.dmFailedWrapsItem());
+      if (!raw) return;
+      const ids = JSON.parse(raw) as unknown;
+      if (Array.isArray(ids)) {
+        for (const id of ids) {
+          if (typeof id === 'string') {
+            this.failedWrapIds.add(id);
+            this.seenWrapIds.add(id); // never re-attempt a known-undecryptable wrap
+          }
+        }
+      }
+    } catch {
+      // ignore corrupt cache
+    }
+  }
+
+  /** Persist the negative decrypt cache — DEBOUNCED, coalesced with the sent-DM write burst. */
+  private saveFailedWraps(): void {
+    this._failedWrapsDirty = true;
+    if (this._failedWrapsTimer !== undefined) return;
+    this._failedWrapsTimer = setTimeout(() => {
+      this._failedWrapsTimer = undefined;
+      void this.flushFailedWraps();
+    }, AppRuntime.DM_PERSIST_DEBOUNCE_MS);
+  }
+
+  /** Force any pending negative-cache write out now (shutdown / switch / duress). */
+  private async flushFailedWraps(): Promise<void> {
+    if (this._failedWrapsTimer !== undefined) {
+      clearTimeout(this._failedWrapsTimer);
+      this._failedWrapsTimer = undefined;
+    }
+    if (!this._failedWrapsDirty) return;
+    this._failedWrapsDirty = false;
+    if (!this.deps.secureStorage) return;
+    try {
+      await this.deps.secureStorage.setItem(this.dmFailedWrapsItem(), JSON.stringify([...this.failedWrapIds]));
+    } catch {
+      // best effort
     }
   }
 
@@ -1118,19 +1303,99 @@ export class AppRuntime {
 
   /**
    * Current moderator roster: the organizer's dynamically published roster when present
-   * (community-code v2), otherwise the build-time fallback. Recomputed on each read so a
-   * freshly-received grant/withdraw takes effect without restart.
+   * (community-code v2), otherwise the build-time fallback. Version-cached on versionOf([AppData])
+   * + organizer so a freshly-received grant/withdraw (a new kind-30078 roster) takes effect on the
+   * next snapshot, while a firehose of non-config events reuses the cached array.
    */
   private moderatorNpubs(): readonly string[] {
     const org = this.organizerNpub();
+    const ver = this.storeVersionOf([Kind.AppData]);
+    const c = this._rosterCache;
+    if (ver !== undefined && c && c.ver === ver && c.org === org) return c.npubs;
     const base =
       currentModerators(this.deps.store, org) ??
       this.deps.moderators ??
       MODERATOR_NPUBS;
     // The organizer is the moderation trust root — always an admin (gets mod actions and may
     // author the community guide), even when not explicitly listed in their own roster.
-    if (!org) return base;
-    return base.includes(org) ? base : [org, ...base];
+    const npubs = !org ? base : base.includes(org) ? base : [org, ...base];
+    if (ver !== undefined) this._rosterCache = {ver, org, npubs};
+    return npubs;
+  }
+
+  /** Stable string key for a roster (order-independent), used to key roster-dependent caches. */
+  private moderatorsKeyOf(npubs: readonly string[]): string {
+    return [...npubs].sort().join('\0');
+  }
+
+  /** Version-cached moderation overlay (kind-1984 lock/pin/retag effects). Keyed on
+   * versionOf([Report]) + roster identity (the roster gates which reports count). */
+  private cachedOverlay(moderators: readonly string[]): ModerationOverlay {
+    const ver = this.storeVersionOf([Kind.Report]);
+    const modKey = this.moderatorsKeyOf(moderators);
+    const c = this._overlayCache;
+    if (ver !== undefined && c && c.ver === ver && c.modKey === modKey) return c.overlay;
+    const overlay = moderationOverlay(this.deps.store, moderators);
+    if (ver !== undefined) this._overlayCache = {ver, modKey, overlay};
+    return overlay;
+  }
+
+  /** Version-cached banned-author key set (kind-1984 ban/unban). Keyed on versionOf([Report]) +
+   * roster identity. Time-based ban expiry is not a store event, so — matching the prior _feedCache
+   * autoKey — it is intentionally not part of the key. */
+  private cachedBannedSet(moderators: readonly string[], nowSec: number): Set<string> {
+    const ver = this.storeVersionOf([Kind.Report]);
+    const modKey = this.moderatorsKeyOf(moderators);
+    const c = this._bannedCache;
+    if (ver !== undefined && c && c.ver === ver && c.modKey === modKey) return c.banned;
+    const banned = new Set(bannedAuthors(this.deps.store, moderators, nowSec).keys());
+    if (ver !== undefined) this._bannedCache = {ver, modKey, banned};
+    return banned;
+  }
+
+  /** Version-cached organizer rate-limit policy. Keyed on versionOf([AppData]) + organizer. */
+  private cachedLimits(): Limits | undefined {
+    const org = this.organizerNpub();
+    const ver = this.storeVersionOf([Kind.AppData]);
+    const c = this._limitsCache;
+    if (ver !== undefined && c && c.ver === ver && c.org === org) return c.limits;
+    const limits = currentLimits(this.deps.store, org);
+    if (ver !== undefined) this._limitsCache = {ver, org, limits};
+    return limits;
+  }
+
+  /** Version-cached organizer per-mod permission doc. Keyed on versionOf([AppData]) + organizer. */
+  private cachedPermissions(): Permissions | undefined {
+    const org = this.organizerNpub();
+    const ver = this.storeVersionOf([Kind.AppData]);
+    const c = this._permsCache;
+    if (ver !== undefined && c && c.ver === ver && c.org === org) return c.perms;
+    const perms = currentPermissions(this.deps.store, org);
+    if (ver !== undefined) this._permsCache = {ver, org, perms};
+    return perms;
+  }
+
+  /** Version-cached bookmark ids (kind-10003). Keyed on versionOf([Bookmarks]) + myPubkey; returns
+   * the SAME array reference while unchanged so MainScreen's memo deps stop churning. */
+  private cachedBookmarkedPostIds(): string[] {
+    const ver = this.storeVersionOf([Kind.Bookmarks]);
+    const c = this._bookmarksCache;
+    if (ver !== undefined && c && c.ver === ver && c.myPubkey === this.myPubkey) return c.ids;
+    const ids = bookmarkedPostIds(this.deps.store, this.myPubkey);
+    if (ver !== undefined) this._bookmarksCache = {ver, myPubkey: this.myPubkey, ids};
+    return ids;
+  }
+
+  /** Locked/pinned id arrays from the overlay, with STABLE identity while the overlay object is
+   * unchanged (the overlay is itself version-cached, so identical inputs → identical arrays). This
+   * stops MainScreen's pinnedSet/arrangeFeed memos from re-firing every emit. */
+  private overlayIdArrays(overlay: ModerationOverlay | undefined): {locked: string[]; pinned: string[]} {
+    const c = this._overlayIdCache;
+    if (c && c.overlay === overlay) return {locked: c.locked, pinned: c.pinned};
+    const locked = overlay ? [...overlay.lockedPostIds] : [];
+    const pinned = overlay ? [...overlay.pinnedPostIds] : [];
+    this._overlayIdCache = {overlay, locked, pinned};
+    return {locked, pinned};
   }
 
   /**
@@ -1199,7 +1464,10 @@ export class AppRuntime {
     const channels = this.enrolled ? this.listChannels() : [];
     // Live moderator overlay (lock/re-tag/pin effects). Single pass over kind-1984; feeds both
     // the snapshot's locked/pinned sets and buildFeed's label-override + pin-float ordering.
-    const overlay = this.enrolled ? moderationOverlay(this.deps.store, moderators) : undefined;
+    // Version-cached on versionOf([Report]) + roster so a firehose of non-report events reuses it.
+    const overlay = this.enrolled ? this.cachedOverlay(moderators) : undefined;
+    // Locked/pinned arrays keep a stable identity while `overlay` is unchanged (finding #11).
+    const {locked: lockedPostIds, pinned: pinnedPostIds} = this.overlayIdArrays(overlay);
     const snapshot: AppSnapshot = {
       enrolled: this.enrolled,
       lock: this.autolock.getState(),
@@ -1221,7 +1489,7 @@ export class AppRuntime {
           : false,
       modScopes:
         this.enrolled && this.myPubkey && isModerator(this.myPubkey, moderators)
-          ? scopesFor(this.myPubkey, currentPermissions(this.deps.store, this.organizerNpub()))
+          ? scopesFor(this.myPubkey, this.cachedPermissions())
           : [],
       sendStatus: this.outbox.statuses(),
       tagPolicy: this.tagPolicy,
@@ -1229,14 +1497,12 @@ export class AppRuntime {
       postRules: this.postRules,
       reasons: this.reasons,
       ranking: this.ranking,
-      allowVoice:
-        this.enrolled &&
-        currentLimits(this.deps.store, this.organizerNpub())?.allowVoice === true,
+      allowVoice: this.enrolled && this.cachedLimits()?.allowVoice === true,
       pictureRules: this.pictureRules,
       picturesSpentBytes: picturesSpentThisPeriod(),
-      bookmarkedPostIds: this.enrolled ? bookmarkedPostIds(this.deps.store, this.myPubkey) : [],
-      lockedPostIds: overlay ? [...overlay.lockedPostIds] : [],
-      pinnedPostIds: overlay ? [...overlay.pinnedPostIds] : [],
+      bookmarkedPostIds: this.enrolled ? this.cachedBookmarkedPostIds() : [],
+      lockedPostIds,
+      pinnedPostIds,
     };
     this._lastSnapshot = snapshot;
     return snapshot;
@@ -1258,7 +1524,7 @@ export class AppRuntime {
     // The rule signature is part of the cache key so a policy change re-runs the build (the
     // posts themselves bump feedVer; the rules don't, so they need their own key component).
     const nowSec = Math.floor(Date.now() / 1000);
-    const banned = new Set(bannedAuthors(this.deps.store, moderators, nowSec).keys());
+    const banned = this.cachedBannedSet(moderators, nowSec);
     const autoCfg = {postRules: this.postRules, postRulesAt: this.postRulesAt, bannedAuthors: banned};
     const r = this.postRules;
     const autoKey = `${this.postRulesAt}|${r.note.max}|${r.note.labelRequired}|${r.article.max}|${r.article.labelRequired}|${[...banned].sort().join(',')}`;
@@ -1627,10 +1893,32 @@ export class AppRuntime {
 
   /** Aggregate reaction score + the viewer's own vote for any event (used by comment likes). */
   getEventScore(id: string): {score: number; myVote: VoteDirection | null} {
-    const reactions = this.deps.store.query({kinds: [Kind.Reaction]}).filter(r => reactionTarget(r) === id);
+    // Serve from the version-cached target→reactions map (one bucketed pass per kind-7 version)
+    // instead of a full store scan+filter per call. ThreadView calls this per visible comment on
+    // every render, so this turns O(comments × reactions) back into O(reactions) once per version
+    // (findings #12/#14). Signature unchanged, so App.tsx's inline closure + LogPostView are untouched.
+    const reactions = this.reactionTally().get(id) ?? [];
     const {score} = scoreReactions(reactions);
     const mine = this.myPubkey ? myVoteFor(reactions, this.myPubkey) : null;
     return {score, myVote: mine};
+  }
+
+  /** Reaction bucket map (target id → its kind-7 reactions), version-cached on versionOf([Reaction]).
+   * Shared by getEventScore (per-comment likes) and getReactionsByTarget (channel tallies). */
+  private reactionTally(): Map<string, Event[]> {
+    const ver = this.storeVersionOf([Kind.Reaction]);
+    const c = this._scoreCache;
+    if (ver !== undefined && c && c.ver === ver) return c.byTarget;
+    const byTarget = new Map<string, Event[]>();
+    for (const r of this.deps.store.query({kinds: [Kind.Reaction]})) {
+      const target = reactionTarget(r);
+      if (!target) continue;
+      const bucket = byTarget.get(target);
+      if (bucket) bucket.push(r);
+      else byTarget.set(target, [r]);
+    }
+    if (ver !== undefined) this._scoreCache = {ver, byTarget};
+    return byTarget;
   }
 
   /**
@@ -1723,6 +2011,14 @@ export class AppRuntime {
   }
 
   getChannelMessages(channelId: string): Event[] {
+    // Version-cache the fully-derived (folded + auto-moderated) list on the kinds it reads: channel
+    // broadcasts (1311), space settings (30078), and restore/owner reports (1984). ChannelList calls
+    // this per channel per render, so an unchanged store now returns the cached array (finding #13).
+    // Channels are plaintext today; the encrypted branch below runs only if the guard trips, and the
+    // decrypt is version-keyed too since a new encrypted message bumps the 1311 version.
+    const ver = this.storeVersionOf([Kind.LiveChat, Kind.AppData, Kind.Report]);
+    const cached = ver !== undefined ? this._channelMsgCache.get(channelId) : undefined;
+    if (cached && cached.ver === ver) return cached.msgs;
     let msgs = channelMessages(this.deps.store, channelId);
     // NIP-53 channels are public today (no `private` flag), so messages are plaintext. Defensive
     // E2E guard: if any channel message ever carries the encrypted marker, decrypt it with this
@@ -1734,8 +2030,9 @@ export class AppRuntime {
     const auto = spaceAutoHidden(this.deps.store, msgs, this.spaceAutoCfg(channelId, 'channel'));
     const owner = channelOwnerOf(channelId);
     const hidden = owner ? ownerReportedIds(this.deps.store, owner) : new Set<string>();
-    if (!auto.size && !hidden.size) return msgs;
-    return msgs.filter(m => !auto.has(m.id) && !hidden.has(m.id));
+    const result = !auto.size && !hidden.size ? msgs : msgs.filter(m => !auto.has(m.id) && !hidden.has(m.id));
+    if (ver !== undefined) this._channelMsgCache.set(channelId, {ver, msgs: result});
+    return result;
   }
 
   /**
@@ -1744,15 +2041,7 @@ export class AppRuntime {
    * per-message store scan). Mirrors the feed's reaction bucketing.
    */
   getReactionsByTarget(): Map<string, Event[]> {
-    const map = new Map<string, Event[]>();
-    for (const r of this.deps.store.query({kinds: [Kind.Reaction]})) {
-      const target = reactionTarget(r);
-      if (!target) continue;
-      const bucket = map.get(target);
-      if (bucket) bucket.push(r);
-      else map.set(target, [r]);
-    }
-    return map;
+    return this.reactionTally();
   }
 
   getProfile(pubkey: string): Profile {
@@ -2006,13 +2295,25 @@ export class AppRuntime {
    * (an owner is implicitly subscribed to their own channel).
    */
   private subscribedChannelSet(channels: Channel[] = this.listChannels()): string[] {
+    // Keyed on the subscription-list bucket (10009) AND the channel-list bucket (30311/5, since a
+    // channel WE own is implicitly subscribed) + myPubkey. Returns the SAME array reference while
+    // unchanged (finding #11) — and drops the redundant second sort the audit found (there is none
+    // to add here; the Set already dedupes without sorting).
+    const ver = this.storeVersionOf([Kind.ChannelSubscriptions]);
+    const chVer = this.storeVersionOf([Kind.LiveActivity, Kind.Delete]) ?? 0;
+    const c = this._subsCache;
+    if (ver !== undefined && c && c.ver === ver && c.chVer === chVer && c.myPubkey === this.myPubkey) {
+      return c.ids;
+    }
     const subscribed = new Set(subscribedChannelIds(this.deps.store, this.myPubkey));
     if (this.myPubkey) {
       for (const ch of channels) {
         if (ch.owner === this.myPubkey) subscribed.add(ch.id);
       }
     }
-    return [...subscribed];
+    const ids = [...subscribed];
+    if (ver !== undefined) this._subsCache = {ver, chVer, myPubkey: this.myPubkey, ids};
+    return ids;
   }
 
   /** Whether the user is subscribed to (or owns) a channel. */
@@ -2324,10 +2625,20 @@ export class AppRuntime {
         if (!encrypted) out.push(ev);
         continue;
       }
+      // Decrypt-once: an event's plaintext is immutable, so serve a prior decrypt straight from the
+      // per-session cache (finding #4). This is what makes a repeat render / search keystroke over an
+      // open private space do ZERO NIP-44 work.
+      const cachedPlain = this._spacePlaintextCache.get(ev.id);
+      if (cachedPlain !== undefined) {
+        this.learnNameFromContent(ev.pubkey, cachedPlain, ev.created_at);
+        out.push({...ev, content: cachedPlain});
+        continue;
+      }
       const key = this._spaceKeyCache.get(`${spaceId}:${epoch}`);
       if (!key) continue; // no key for this epoch — hide
       try {
         const plaintext = decryptForSpace(ev.content, key);
+        this._spacePlaintextCache.set(ev.id, plaintext); // memory-only; never persisted
         // Learn the author's name/gradient from the DECRYPTED header (the raw ciphertext was skipped
         // in learnNameFrom to avoid poisoning displayNames — see FIX 4).
         this.learnNameFromContent(ev.pubkey, plaintext, ev.created_at);
@@ -2681,13 +2992,30 @@ export class AppRuntime {
 
   /** Group chat messages (kind 9), oldest first, minus moderator hides; decrypted for private spaces. */
   getGroupMessages(groupId: string): Event[] {
-    const msgs = groupChatMessagesOf(this.deps.store, groupId);
-    // Honour the organizer-rooted moderator roster: a message a community moderator hid (or whose
-    // author they muted) must not render in a group/broadcast view.
-    const hides = moderatorHides(this.deps.store, this.moderatorNpubs());
-    // Plus the space's own admin-set content rules (client-side auto-remove → space mod log).
-    const auto = spaceAutoHidden(this.deps.store, msgs, this.spaceAutoCfg(groupId, 'group'));
-    const visible = msgs.filter(m => !isModeratorHidden(m, hides) && !auto.has(m.id));
+    // Version-cache the derived, hidden-filtered list (edit-folding + moderator hides + space
+    // auto-moderation) on the kinds it reads: chat (9), moderator/space reports (1984), mute lists
+    // (10000), space settings (30078); plus roster identity (moderatorHides is roster-gated). The
+    // decrypt step below is version-independent (it reads only the message ciphertext) and is itself
+    // cached per event id in _spacePlaintextCache (finding #4), so a private space decrypts each
+    // message at most once per session even though this pre-decrypt list is re-derived on version bumps.
+    const moderators = this.moderatorNpubs();
+    const ver = this.storeVersionOf([GroupKind.Chat, Kind.Report, Kind.MuteList, Kind.AppData]);
+    const modKey = this.moderatorsKeyOf(moderators);
+    const cacheKey = `${groupId}\0${modKey}`;
+    const cached = ver !== undefined ? this._groupMsgCache.get(cacheKey) : undefined;
+    let visible: Event[];
+    if (cached && cached.ver === ver) {
+      visible = cached.visible;
+    } else {
+      const msgs = groupChatMessagesOf(this.deps.store, groupId);
+      // Honour the organizer-rooted moderator roster: a message a community moderator hid (or whose
+      // author they muted) must not render in a group/broadcast view.
+      const hides = moderatorHides(this.deps.store, moderators);
+      // Plus the space's own admin-set content rules (client-side auto-remove → space mod log).
+      const auto = spaceAutoHidden(this.deps.store, msgs, this.spaceAutoCfg(groupId, 'group'));
+      visible = msgs.filter(m => !isModeratorHidden(m, hides) && !auto.has(m.id));
+      if (ver !== undefined) this._groupMsgCache.set(cacheKey, {ver, visible});
+    }
     // Then decrypt-on-read for a space we treat as encrypted (relay 39000 private OR locally marked):
     // replace each encrypted message's content with plaintext and HIDE anything undecryptable.
     // Public/broadcast groups are untouched (plaintext pass-through).
@@ -2709,31 +3037,68 @@ export class AppRuntime {
     this.deps.unsubscribeGroup?.(groupId);
   }
 
-  /** Decrypt cached gift wraps into conversations (plaintext stays in memory). */
+  /**
+   * Decrypt cached gift wraps into conversations (plaintext stays in memory). The heavy work — a
+   * pure-JS ECDH-per-wrap unwrap on the single Hermes thread — is CHUNKED and yields the event loop
+   * between chunks (finding #1), and each chunk re-emits so conversations stream in rather than the
+   * app freezing on a large historical backlog. A repeat sender's inner-seal key is derived once via
+   * the persistent conversation-key cache (finding #2). Wraps that will never decrypt for us (decoy /
+   * not-addressed-to-us) are recorded in a persisted negative cache and pruned from the store once
+   * they age past the NIP-59 backdating window (findings #3/#4).
+   */
   async refreshInbox(): Promise<void> {
     if (!this.identity || !this.enrolled) {
       this.inbox = [];
       return;
     }
+    const cache = (this.convKeyCache ??= this.identity.newConversationKeyCache());
     // Only decrypt wraps we haven't seen before — decryption is the expensive step, and wraps are
-    // immutable, so a wrap decrypted once never needs re-decrypting (audit finding #2).
+    // immutable, so a wrap decrypted once never needs re-decrypting. seenWrapIds is seeded with the
+    // persisted negative cache on load, so known-alien decoys are skipped without any ECDH.
     const wraps = this.deps.store.query({kinds: [Kind.GiftWrap]});
     const fresh = wraps.filter(w => !this.seenWrapIds.has(w.id));
     if (fresh.length > 0) {
-      const newMessages = await this.identity.readInbox(fresh);
-      // Mark every fresh wrap seen — including undecryptable ones (not in newMessages), so we
-      // never attempt them again.
+      // Rebuild + emit as chunks land, so a large backlog materialises progressively (finding #1).
+      const onChunk = (soFar: DirectMessage[]): void => {
+        this.ingestDecrypted(soFar);
+        this.rebuildInboxFromCache();
+        this.emitDeferred();
+      };
+      const {messages, failedIds} = await this.identity.readInbox(fresh, cache, onChunk);
+      // Mark every fresh wrap seen — including undecryptable ones — so we never attempt them again.
       for (const w of fresh) this.seenWrapIds.add(w.id);
-      // Strip the relay-blind identity headers, learning each sender's name + gradient (once).
-      for (const m of newMessages) {
-        const wire = decodeGradientHeader(m.text);
-        if (wire) await this.gradients.learn(m.sender, wire, m.createdAt);
-        const {name, text} = decodeNameHeader(m.text);
-        if (name) await this.displayNames.learn(m.sender, name);
-        m.text = text;
-        this.decryptedWraps.set(m.id, m);
+      this.ingestDecrypted(messages);
+      // Persist the undecryptable ids (finding #4) and prune those aged past the backdating window
+      // (finding #3). Both operate on public wrap ids only — no plaintext leaves memory.
+      if (failedIds.length > 0) {
+        for (const id of failedIds) this.failedWrapIds.add(id);
+        this.saveFailedWraps();
       }
+      this.pruneStaleWraps();
     }
+    this.rebuildInboxFromCache();
+    this.emitDeferred();
+  }
+
+  /**
+   * Fold a batch of freshly-decrypted messages into {@link decryptedWraps}, stripping each relay-blind
+   * identity header (display name + gradient) and learning it once. Idempotent per wrap id, so a
+   * progressive `onChunk` batch and the final batch can overlap without double-processing.
+   */
+  private ingestDecrypted(messages: DirectMessage[]): void {
+    for (const m of messages) {
+      if (this.decryptedWraps.has(m.id)) continue;
+      const wire = decodeGradientHeader(m.text);
+      if (wire) void this.gradients.learn(m.sender, wire, m.createdAt);
+      const {name, text} = decodeNameHeader(m.text);
+      if (name) void this.displayNames.learn(m.sender, name);
+      m.text = text;
+      this.decryptedWraps.set(m.id, m);
+    }
+  }
+
+  /** Rebuild {@link inbox} from the decrypted-wrap cache + local sent echoes + DM reactions. */
+  private rebuildInboxFromCache(): void {
     const all = [...this.decryptedWraps.values()];
     // Reactions (inner kind-7) are folded onto their target message, not rendered as messages.
     const chat = all.filter(m => !m.reaction);
@@ -2745,7 +3110,39 @@ export class AppRuntime {
     const me = this.myPubkey ?? '';
     for (const r of this.myDmReactions) reactions.push({sender: me, targetRumorId: r.targetRumorId, emoji: r.emoji});
     this.inbox = attachDmReactions(this.mergeSent(buildConversations(chat)), reactions, me);
-    this.emitDeferred();
+  }
+
+  /**
+   * Remove gift wraps that (a) we have proven undecryptable-for-us and (b) are older than the NIP-59
+   * backdating window plus a safety margin, from the event store (finding #3). Keys never rotate, so
+   * an undecryptable wrap is permanently alien; deleting the aged ones caps the unbounded decoy /
+   * foreign-ciphertext growth that every inbox refresh and the persisted cache otherwise keep paying
+   * for. We NEVER prune a wrap newer than the backdating window (a genuine wrap could still be
+   * back-dated within it), and we drop the pruned ids from the negative cache since the store no
+   * longer holds them.
+   */
+  private pruneStaleWraps(): void {
+    if (this.failedWrapIds.size === 0 || !this.deps.store.remove) return;
+    // NIP-59 back-dates created_at up to 2 days; require an extra day of margin before we treat an
+    // undecryptable wrap as safely prunable.
+    const cutoff = Math.floor(Date.now() / 1000) - (DM_WRAP_PRUNE_AGE_SECONDS);
+    let pruned = false;
+    for (const id of this.failedWrapIds) {
+      const wrap = this.deps.store.getById(id);
+      if (!wrap) {
+        // Already gone from the store — stop tracking it.
+        this.failedWrapIds.delete(id);
+        pruned = true;
+        continue;
+      }
+      if (wrap.created_at <= cutoff) {
+        this.deps.store.remove(id);
+        this.failedWrapIds.delete(id);
+        this.seenWrapIds.delete(id); // it's gone; if it ever re-arrives it can be re-attempted
+        pruned = true;
+      }
+    }
+    if (pruned) this.saveFailedWraps();
   }
 
   /**
@@ -2822,7 +3219,10 @@ export class AppRuntime {
     const bucket = this.sentByPeer.get(peerPubkey);
     if (bucket) bucket.push(echo);
     else this.sentByPeer.set(peerPubkey, [echo]);
-    await this.saveSentMessages();
+    // Debounced persist (finding #5): the three writes in one send burst (this optimistic echo, the
+    // wrap-id adoption below, and the delivery-status flip in syncDmEcho) coalesce into ONE keystore
+    // write. dispose()/switch/duress flush it; the outbox independently persists the wrap itself.
+    this.saveSentMessages();
     await this.refreshInbox(); // show it right away
 
     let wrap: Event;
@@ -2836,7 +3236,7 @@ export class AppRuntime {
       // Sealing / PoW mining failed before the message ever reached the relay — a genuine failure
       // (there is no wrap to queue), surfaced as ✕. NOT the offline-relay case handled below.
       echo.status = 'failed';
-      await this.saveSentMessages();
+      this.saveSentMessages();
       await this.refreshInbox();
       return;
     }
@@ -2848,7 +3248,7 @@ export class AppRuntime {
     // drives the echo's final status through syncDmEcho().
     this.deps.store.save(wrap); // optimistic local copy; dedupes if the relay ever echoes it back
     echo.id = wrap.id;
-    await this.saveSentMessages();
+    this.saveSentMessages();
     await this.outbox.add(wrap);
     await this.deliver(wrap);
     this.accountPictures(text);
@@ -2892,7 +3292,7 @@ export class AppRuntime {
     const echo = this.findSentEcho(event.id);
     if (!echo || echo.status === status) return;
     echo.status = status;
-    await this.saveSentMessages();
+    this.saveSentMessages();
     await this.refreshInbox();
   }
 
@@ -2984,9 +3384,11 @@ export class AppRuntime {
     if (this.switching) return; // ignore re-entrant switches (e.g. a double-tap in the switcher)
     this.switching = true;
     try {
-      // 1. FREEZE — close the live relay first, then persist the outgoing DM echoes/reactions.
+      // 1. FREEZE — close the live relay first, then FLUSH the outgoing DM echoes/reactions + negative
+      // cache (force the debounced writes out before we swap the active-slot storage keys underneath).
       await this.deps.onRelayTeardown?.();
-      await this.saveSentMessages();
+      await this.flushSentMessages();
+      await this.flushFailedWraps();
       await this.saveDmReactions();
       if (this.displayNames) await this.displayNames.flush();
       if (this.gradients) await this.gradients.flush();
@@ -3001,8 +3403,13 @@ export class AppRuntime {
       await this.swapActiveStore();
 
       // 3. REBUILD — hydrate the new workspace exactly as a cold start would, then rebuild the inbox.
+      // The historical decrypt is kicked off NON-BLOCKING (finding #1): it chunks + yields + re-emits,
+      // so the switch completes and the new community renders without waiting on the full DM backlog.
       await this.loadWorkspaceState();
-      if (this.enrolled) await this.refreshInbox();
+      if (this.enrolled) {
+        this._inboxReady = this.refreshInbox();
+        void this._inboxReady;
+      }
     } finally {
       this.switching = false;
     }
@@ -3019,9 +3426,24 @@ export class AppRuntime {
     this._feedCache = undefined;
     this._channelsCache = undefined;
     this._identityVersion = 0;
+    // Snapshot-scoped derived-value caches (findings #10/#11/#12/#13). The SwappableEventStore's
+    // version base advances on swap so version keys can never collide across communities, but we drop
+    // these anyway so no stale object survives the switch (matching _feedCache/_channelsCache).
+    this._rosterCache = undefined;
+    this._overlayCache = undefined;
+    this._overlayIdCache = undefined;
+    this._bannedCache = undefined;
+    this._limitsCache = undefined;
+    this._permsCache = undefined;
+    this._bookmarksCache = undefined;
+    this._subsCache = undefined;
+    this._scoreCache = undefined;
+    this._channelMsgCache.clear();
+    this._groupMsgCache.clear();
     clearItemCache();
     this._spaceKeyCache.clear();
     this._spaceEpoch.clear();
+    this._spacePlaintextCache.clear(); // drop decrypted private-space plaintext with the space keys
     this._spaceKeyDeliveryMeta.clear();
     this.uploadedMedia.clear();
     this.requestedNaddrs.clear();
@@ -3029,6 +3451,13 @@ export class AppRuntime {
     this.myDmReactions.length = 0;
     this.decryptedWraps.clear();
     this.seenWrapIds.clear();
+    // Per-identity DM caches: dropped here, then re-seeded for the new slot by loadWorkspaceState
+    // (loadFailedWraps + a fresh conversation-key cache). Never let one identity's keys/negative-set
+    // survive into another.
+    this.failedWrapIds.clear();
+    this._failedWrapsDirty = false;
+    this.convKeyCache?.clear();
+    this.convKeyCache = undefined;
     this.inbox = [];
   }
 
@@ -3069,6 +3498,53 @@ export class AppRuntime {
     if (slot) await this.keyRing.removeSlot(slot.id);
     if (this.deps.secureStorage) {
       await wipeEncryptedCache(this.deps.secureStorage, id);
+    }
+  }
+
+  /**
+   * Leave a single IDENTITY (key-ring slot). A member can hold more than one identity in the same
+   * community (e.g. joined twice with different invites), so leaving is per-identity, not per
+   * community: wipe just this slot's secret key + credential. Only when it was the LAST identity for
+   * its community do we also drop the community entry + its shared event-cache DB. If the removed
+   * slot was active, switch to another identity first (preferring one in the same community) or drop
+   * to the un-enrolled state when none remain. Irreversible.
+   */
+  async removeIdentity(slotId: string): Promise<void> {
+    if (!this.communities || !this.keyRing) return;
+    const slots = await this.keyRing.listSlots();
+    const slot = slots.find(s => s.id === slotId);
+    if (!slot) return;
+    const cid = communityId(slot.relayUrl);
+    const wasActive = (await this.keyRing.getActiveSlotId()) === slotId;
+    const siblingsSameCid = slots.filter(s => s.id !== slotId && communityId(s.relayUrl) === cid);
+    const othersAny = slots.filter(s => s.id !== slotId);
+
+    // Switch away FIRST if this identity is active, so we never sit on a half-deleted workspace.
+    // Prefer another identity in the SAME community (its store/community entry survive), else any.
+    if (wasActive) {
+      const next = siblingsSameCid[0] ?? othersAny[0];
+      if (next) {
+        await this.activateWorkspace(communityId(next.relayUrl), next.id);
+      } else {
+        await this.deps.onRelayTeardown?.();
+        this.activeSlotId = undefined;
+        this.activeCid = undefined;
+        this.rebuildIdentity();
+        this.clearSwitchCaches();
+        this.enrolled = false;
+        this.myPubkey = undefined;
+        this.emit();
+      }
+    }
+
+    // Wipe this identity's secret key + credential.
+    await this.keyRing.removeSlot(slotId);
+    // Only when no other identity uses this community do we remove the community + its shared DB.
+    if (siblingsSameCid.length === 0) {
+      await this.communities.remove(cid);
+      if (this.deps.secureStorage) {
+        await wipeEncryptedCache(this.deps.secureStorage, cid);
+      }
     }
   }
 
@@ -3170,9 +3646,13 @@ export class AppRuntime {
       this.inbox = []; // DM wraps are wiped with the cache
       this.decryptedWraps.clear(); // drop decrypted plaintext + seen-set with the wiped cache
       this.seenWrapIds.clear();
+      this._spacePlaintextCache.clear(); // drop decrypted private-space plaintext on duress
+      this.failedWrapIds.clear(); // wipe the persisted negative decrypt cache (finding #4 security)
+      this.convKeyCache?.clear(); // drop every derived per-peer conversation key
       this.sentByPeer.clear();
       this.myDmReactions.length = 0;
-      void this.saveSentMessages();
+      void this.flushSentMessages();
+      void this.flushFailedWraps();
       void this.saveDmReactions();
     }
     this.emit();
@@ -3219,8 +3699,16 @@ export class AppRuntime {
     this.inbox = [];
     this.decryptedWraps.clear();
     this.seenWrapIds.clear();
+    this._spacePlaintextCache.clear(); // drop decrypted private-space plaintext on emergency wipe
+    this.failedWrapIds.clear(); // wipe the persisted negative decrypt cache (finding #4 security)
+    this.convKeyCache?.clear();
     this.sentByPeer.clear();
     this.myDmReactions.length = 0;
+    // Remove the persisted DM caches from secure storage so an emergency wipe leaves nothing behind.
+    void this.deps.secureStorage.removeItem(this.dmFailedWrapsItem()).catch(() => undefined);
+    void this.deps.secureStorage.removeItem(this.sentDmsItem()).catch(() => undefined);
+    this._failedWrapsDirty = false;
+    this._sentDmsDirty = false;
     this.emit();
   }
 
@@ -3642,6 +4130,8 @@ export class AppRuntime {
       this._refreshInboxTimer = undefined;
     }
     // Flush any pending debounced persists so nothing is lost on shutdown.
+    void this.flushSentMessages();
+    void this.flushFailedWraps();
     void this.displayNames.flush();
     void this.gradients.flush();
   }

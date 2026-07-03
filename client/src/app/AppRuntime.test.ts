@@ -1,4 +1,6 @@
-import {finalizeEvent, generateSecretKey, getPublicKey} from 'nostr-tools/pure';
+import {finalizeEvent, generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
+import {nip19} from 'nostr-tools';
+import {v2 as nip44} from 'nostr-tools/nip44';
 import {AppRuntime} from './AppRuntime';
 import {InMemorySecureStorage} from '../keys/keystore';
 import {InMemoryEventStore} from '../nostr/store';
@@ -255,6 +257,290 @@ describe('AppRuntime.getAuthorEventIds (log-batch source for the moderator conso
     expect(ids).toContain(p2.id);
     expect(ids).toContain(art.id);
     expect(ids).not.toContain(other.id);
+    runtime.dispose();
+  });
+});
+
+// ── Version-keyed derived-value caches in getSnapshot (findings #10/#11/#12/#13) ──────────────────
+describe('AppRuntime getSnapshot() version-keyed derived caches', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  // An organizer whose signed 30078/1984 events are honoured (the organizer is always a moderator).
+  const orgSK = generateSecretKey();
+  const orgHex = getPublicKey(orgSK);
+  const orgNpub = nip19.npubEncode(orgHex);
+
+  async function enrolledRuntime(store: InMemoryEventStore) {
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      organizerNpub: orgNpub,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    return runtime;
+  }
+
+  /** Organizer-signed kind-1984 stiq-action on an event id (lock/pin/hide/…). */
+  const modAction = (targetId: string, action: string, at: number) =>
+    finalizeEvent({kind: Kind.Report, created_at: at, tags: [['e', targetId], ['stiq-action', action]], content: ''}, orgSK);
+  /** Organizer-signed kind-1984 ban on an author pubkey. */
+  const banAction = (authorHex: string, at: number) =>
+    finalizeEvent({kind: Kind.Report, created_at: at, tags: [['p', authorHex], ['stiq-action', 'ban']], content: 'banned'}, orgSK);
+  /** Organizer-signed kind-30078 limits doc. */
+  const limitsDoc = (allowVoice: boolean, at: number) =>
+    finalizeEvent({kind: Kind.AppData, created_at: at, tags: [['d', 'stiq:limits']], content: JSON.stringify({allow_voice: allowVoice})}, orgSK);
+
+  it('a cache-hit snapshot (no intervening save) issues ZERO store.query calls', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    runtime.getSnapshot(); // warm every version-keyed cache (roster, overlay, banned, limits, perms,
+    // bookmarks, subscriptions, feed, channels, groups)
+    const spy = jest.spyOn(store, 'query');
+    runtime.getSnapshot();
+    expect(spy).not.toHaveBeenCalled(); // all derived values served from cache — no bucket scans
+    spy.mockRestore();
+    runtime.dispose();
+  });
+
+  it('a new kind-1984 lock report invalidates the moderation overlay on the next snapshot', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    const before = runtime.getSnapshot();
+    expect(before.lockedPostIds).not.toContain('post-1');
+
+    store.save(modAction('post-1', 'lock', 1000)); // organizer locks a post
+    const after = runtime.getSnapshot();
+    expect(after.lockedPostIds).toContain('post-1'); // overlay recomputed → lock visible
+    expect(after.lockedPostIds).not.toBe(before.lockedPostIds); // fresh array identity on real change
+    runtime.dispose();
+  });
+
+  it('a new kind-1984 ban invalidates the banned-author set (feed rebuilds)', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    const bannedSK = generateSecretKey();
+    const bannedHex = getPublicKey(bannedSK);
+    // A visible post by the soon-to-be-banned author.
+    store.save(finalizeEvent({kind: Kind.Post, created_at: 900, tags: [], content: 'from-banned'}, bannedSK));
+    const before = runtime.getSnapshot();
+    expect(before.feed.items.some(i => i.content === 'from-banned')).toBe(true);
+
+    store.save(banAction(bannedHex, 1000)); // organizer bans the author
+    const after = runtime.getSnapshot();
+    expect(after.feed.items.some(i => i.content === 'from-banned')).toBe(false); // banned → dropped
+    runtime.dispose();
+  });
+
+  it('a new kind-30078 limits doc invalidates the cached limits (allowVoice flips)', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    expect(runtime.getSnapshot().allowVoice).toBe(false); // no limits doc yet
+
+    store.save(limitsDoc(true, 1000)); // organizer enables voice
+    expect(runtime.getSnapshot().allowVoice).toBe(true); // cache invalidated by the 30078 version bump
+    runtime.dispose();
+  });
+
+  it('a new kind-30078 roster invalidates the moderator roster (isModerator reflects it)', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    const me = runtime.getSnapshot().currentUserPubkey!;
+    expect(runtime.getSnapshot().isModerator).toBe(false); // not on any roster yet
+
+    // Organizer publishes a roster that names me as a moderator.
+    store.save(
+      finalizeEvent(
+        {kind: Kind.AppData, created_at: 1000, tags: [['d', 'stiq:moderators'], ['p', me]], content: ''},
+        orgSK,
+      ),
+    );
+    expect(runtime.getSnapshot().isModerator).toBe(true); // roster cache invalidated
+    runtime.dispose();
+  });
+
+  it('bookmarkedPostIds / lockedPostIds keep a STABLE array identity when nothing relevant changes', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    const a = runtime.getSnapshot();
+    const b = runtime.getSnapshot();
+    expect(b.bookmarkedPostIds).toBe(a.bookmarkedPostIds); // same reference — memo deps stop churning
+    expect(b.lockedPostIds).toBe(a.lockedPostIds);
+    expect(b.pinnedPostIds).toBe(a.pinnedPostIds);
+    expect(b.subscribedChannelIds).toBe(a.subscribedChannelIds);
+    runtime.dispose();
+  });
+
+  it('bookmarkedPostIds array identity CHANGES when a bookmark lands', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    store.save(finalizeEvent({kind: Kind.Post, created_at: 900, tags: [], content: 'savable'}, generateSecretKey()));
+    const before = runtime.getSnapshot();
+    const postId = before.feed.items.find(i => i.content === 'savable')!.id;
+
+    await runtime.toggleBookmark(postId);
+    const after = runtime.getSnapshot();
+    expect(after.bookmarkedPostIds).not.toBe(before.bookmarkedPostIds); // fresh identity on real change
+    expect(after.bookmarkedPostIds).toContain(postId);
+    runtime.dispose();
+  });
+
+  it('getEventScore serves from a version-cached reaction tally and invalidates on a new reaction', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    const voterSK = generateSecretKey();
+    const upvote = (at: number) =>
+      finalizeEvent({kind: Kind.Reaction, created_at: at, tags: [['e', 'target-x']], content: '+'}, voterSK);
+
+    store.save(upvote(1000));
+    runtime.getEventScore('target-x'); // warm the tally
+    const spy = jest.spyOn(store, 'query');
+    // Two more score reads without a new reaction: served from the cached map, no re-scan.
+    expect(runtime.getEventScore('target-x').score).toBe(1);
+    expect(runtime.getEventScore('target-x').score).toBe(1);
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+
+    // A second reaction (different signer) bumps the kind-7 version → tally rebuilds.
+    store.save(finalizeEvent({kind: Kind.Reaction, created_at: 1001, tags: [['e', 'target-x']], content: '+'}, generateSecretKey()));
+    expect(runtime.getEventScore('target-x').score).toBe(2);
+    runtime.dispose();
+  });
+});
+
+// ── DM decrypt efficiency: chunk-yield, per-peer key cache, negative-cache persistence, pruning,
+//    and debounced sent-DM persistence (findings #1–#5) ─────────────────────────────────────────
+describe('AppRuntime DM decrypt efficiency', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  const enroll = async (secure: InMemorySecureStorage, store: InMemoryEventStore) => {
+    const runtime = new AppRuntime({
+      secureStorage: secure,
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    return runtime;
+  };
+
+  /** A syntactically-valid but permanently-undecryptable-for-us kind-1059 wrap with a chosen age. */
+  const alienWrap = (createdAt: number): Event =>
+    finalizeEvent(
+      {kind: Kind.GiftWrap, created_at: createdAt, tags: [['p', getPublicKey(generateSecretKey())]], content: 'not-nip44'},
+      generateSecretKey(),
+    );
+
+  it('chunks the historical decrypt and yields the JS thread between chunks (finding #1)', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enroll(new InMemorySecureStorage(), store);
+    // More than one DECRYPT_CHUNK (32) of undecryptable wraps → the decrypt must span ≥2 chunks and
+    // yield a macrotask in between.
+    const now = Math.floor(Date.now() / 1000);
+    for (let i = 0; i < 80; i++) store.save(alienWrap(now));
+
+    let done = false;
+    const p = runtime.refreshInbox().then(() => {
+      done = true;
+    });
+    // The loop yielded via setTimeout(0) after the first chunk — without advancing timers it cannot
+    // have finished all 80 wraps.
+    await Promise.resolve();
+    expect(done).toBe(false);
+
+    await jest.runAllTimersAsync();
+    await p;
+    expect(done).toBe(true);
+    runtime.dispose();
+  });
+
+  it('persists the negative decrypt cache and honours it on relaunch (finding #4)', async () => {
+    const secure = new InMemorySecureStorage();
+    const decoy = alienWrap(Math.floor(Date.now() / 1000));
+
+    // Session 1: an undecryptable decoy wrap is attempted once, fails, and is remembered.
+    const store1 = new InMemoryEventStore();
+    const rt1 = await enroll(secure, store1);
+    store1.save(decoy);
+    await rt1.refreshInbox();
+    await jest.runOnlyPendingTimersAsync(); // let the debounced negative-cache write flush
+    // The decoy id is now in the persisted negative cache (some stiq.dm.failedWraps.* key).
+    const persisted = [...(secure as unknown as {map: Map<string, string>}).map.entries()]
+      .find(([k]) => k.startsWith('stiq.dm.failedWraps'));
+    expect(persisted).toBeDefined();
+    expect(JSON.parse(persisted![1]) as string[]).toContain(decoy.id);
+    rt1.dispose();
+
+    // Session 2: a fresh runtime over the SAME storage + a fresh store that still holds the decoy.
+    const store2 = new InMemoryEventStore();
+    store2.save(decoy);
+    const rt2 = new AppRuntime({
+      secureStorage: secure,
+      store: store2,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await rt2.init();
+    await rt2.submitPin('1234');
+    // The seeded negative cache means refreshInbox must NOT re-derive any conversation key for the
+    // known-alien decoy.
+    const spy = jest.spyOn(nip44.utils, 'getConversationKey');
+    await rt2.whenInboxReady();
+    await rt2.refreshInbox();
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+    rt2.dispose();
+  });
+
+  it('prunes undecryptable wraps only once they age past the backdating window (finding #3)', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enroll(new InMemorySecureStorage(), store);
+    const now = Math.floor(Date.now() / 1000);
+    const oldWrap = alienWrap(now - 4 * 24 * 60 * 60); // 4 days old — safely past the 3-day window
+    const recentWrap = alienWrap(now - 60 * 60); // 1 hour old — still inside the window
+    store.save(oldWrap);
+    store.save(recentWrap);
+
+    await runtime.refreshInbox();
+    await jest.runOnlyPendingTimersAsync();
+
+    // The aged alien wrap is deleted from the store; the recent one is retained (could still be a
+    // legitimately back-dated genuine wrap).
+    expect(store.has(oldWrap.id)).toBe(false);
+    expect(store.has(recentWrap.id)).toBe(true);
+    runtime.dispose();
+  });
+
+  it('coalesces the three sent-DM persists of one send burst into a single keystore write (finding #5)', async () => {
+    const secure = new InMemorySecureStorage();
+    const store = new InMemoryEventStore();
+    const runtime = await enroll(secure, store);
+    // Replace the slow PoW mine with a fast well-formed wrap (mirrors dmQueue.test.ts).
+    (runtime as unknown as {identity: {sealDM: (pk: string, text: string) => Promise<{wrap: Event; rumorId: string}>}}).identity.sealDM =
+      async (pk: string, text: string) => ({
+        wrap: finalizeEvent({kind: Kind.GiftWrap, created_at: Math.floor(Date.now() / 1000), tags: [['p', pk]], content: text}, generateSecretKey()),
+        rumorId: 'r'.repeat(64),
+      });
+
+    const setItem = jest.spyOn(secure, 'setItem');
+    const sentWrites = () => setItem.mock.calls.filter(([k]) => k.startsWith('stiq.dm.sent')).length;
+
+    await runtime.sendDM(getPublicKey(generateSecretKey()), 'one burst');
+    await jest.runOnlyPendingTimersAsync(); // fire the debounced write + any deliver() follow-ups
+    // sendDM writes the sent echo three times logically (optimistic, wrap-id adoption, status flip),
+    // but the debounce collapses the burst to ONE keystore write.
+    expect(sentWrites()).toBe(1);
+    setItem.mockRestore();
     runtime.dispose();
   });
 });

@@ -73,7 +73,12 @@ export function createTorRelaySocket(manager: TorManager, onionUrl: string): Rel
         onCloseCb?.();
         break;
       case 'close':
+        // A remote close means this socket is dead; App.tsx's onClose handler spins up a fresh
+        // socket (with its own listener on the same global native channel). Remove THIS listener
+        // here too — the 'error' case and close() already do — or every past reconnect's stale
+        // listener keeps dispatching each incoming frame, re-processing every relay event N+1×.
         isOpen = false;
+        sub.remove();
         onCloseCb?.();
         break;
     }

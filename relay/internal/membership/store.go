@@ -2,21 +2,32 @@ package membership
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 )
+
+// ErrTokenSpent is returned by Bind/Spend when the token was already spent. It lets the policy
+// layer distinguish a lost double-spend race (reject the event) from a real persistence failure.
+// Bind/Spend re-check spent-ness under the write lock, so exactly one of two concurrent callers
+// wins and the loser gets this error — a credential can never mint two accounts.
+var ErrTokenSpent = errors.New("membership: token already spent")
 
 // Store tracks which tokens have been spent and which npubs are bound. Binding a token is
 // one-shot: a credential can mint exactly one account (PLAN.md §3.3).
 type Store interface {
 	IsBound(pubkey string) bool
 	IsSpent(tokenID string) bool
-	// Bind marks the token spent and the pubkey bound, atomically.
+	// Bind marks the token spent and the pubkey bound, atomically. It re-checks spent-ness under
+	// the write lock (compare-and-set): if the token was already spent it makes no change and
+	// returns ErrTokenSpent, so two concurrent binds of one credential yield exactly one account.
 	Bind(tokenID, pubkey string) error
-	// Spend marks a token spent WITHOUT binding an npub. Used by per-post blind tokens
-	// (PLAN.md §3.6 generalized), where each post spends one token signed by a throwaway key
-	// and there is no stable pubkey to bind. Callers check IsSpent first; Spend is idempotent.
+	// Spend marks a per-post blind token spent WITHOUT binding an npub (PLAN.md §3.6 generalized),
+	// where each post spends one token signed by a throwaway key and there is no stable pubkey to
+	// bind. Like Bind it re-checks under the lock and returns ErrTokenSpent if the token was
+	// already spent, so a token is honored exactly once even under a concurrent double-spend.
 	Spend(tokenID string) error
 	// BoundAt returns the unix-second timestamp at which pubkey was bound, and whether a
 	// timestamp is known. A bound member missing a timestamp (e.g. a record persisted before
@@ -105,6 +116,13 @@ func (s *MemStore) BoundAt(pubkey string) (int64, bool) {
 func (s *MemStore) Bind(tokenID, pubkey string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Compare-and-set under the write lock closes the check-then-bind race: khatru serves events
+	// concurrently, so the policy layer's IsSpent check is only advisory. If two binds of the same
+	// credential race here, the second sees it spent and is rejected — the credential mints one
+	// account, never two.
+	if s.spent[tokenID] {
+		return ErrTokenSpent
+	}
 	s.spent[tokenID] = true
 	s.bound[pubkey] = true
 	s.boundAt[pubkey] = s.now().Unix()
@@ -115,8 +133,10 @@ func (s *MemStore) Bind(tokenID, pubkey string) error {
 func (s *MemStore) Spend(tokenID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Same compare-and-set as Bind: the token is honored exactly once even if two posts race to
+	// spend it, so the per-post anti-spam count can't be exceeded by concurrent replays.
 	if s.spent[tokenID] {
-		return nil // already spent; caller's IsSpent check normally prevents reaching here
+		return ErrTokenSpent
 	}
 	s.spent[tokenID] = true
 	return s.save()
@@ -142,5 +162,37 @@ func (s *MemStore) save() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.path, data, 0o600)
+	return writeFileAtomic(s.path, data, 0o600)
+}
+
+// writeFileAtomic writes data to a temp file in the target's directory, fsyncs it, then renames
+// it over the target. os.WriteFile truncates-then-writes in place, so a crash mid-write leaves a
+// half-written membership.json that bricks relay startup; rename is atomic on POSIX (the relay
+// deploys to Linux), so a reader ever sees either the old file or the complete new one.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	// Best-effort cleanup: if we return before the rename, drop the temp file.
+	defer func() { _ = os.Remove(tmpName) }()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }

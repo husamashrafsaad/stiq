@@ -3,7 +3,9 @@ package policy
 import (
 	"context"
 	"log"
-	"time"
+	"strconv"
+	"strings"
+	"sync"
 
 	"github.com/nbd-wtf/go-nostr"
 
@@ -26,6 +28,22 @@ type GroupGuard struct {
 	relayPK   string
 	saveEvent func(*nostr.Event)
 	now       func() nostr.Timestamp
+
+	// emitMu guards the per-group emit bookkeeping below. emitState is only reached on accepted
+	// management events (infrequent), so a single mutex is ample and keeps concurrent management
+	// events from racing on the caches.
+	emitMu sync.Mutex
+	// lastState[groupID][stateAddr] is the content fingerprint (tags+content, CreatedAt excluded)
+	// of the state event last emitted for that addressable coordinate. A management event only
+	// re-signs+re-stores the state events whose fingerprint changed, instead of re-emitting all
+	// 5 + one-per-gated-post every time (finding #59: 9009 touches one 39005, a join touches
+	// 39002/39004, yet the old code re-signed everything → O(N²) over N gated posts).
+	lastState map[string]map[string]string
+	// lastEmit[groupID] is the CreatedAt of this group's most recent emission. Emissions are
+	// clamped to strictly increase per group so two management events in the same wall-clock
+	// second still produce a state event that ReplaceEvent accepts as newer (IsOlder breaks
+	// CreatedAt ties by id, which would otherwise drop ~half of same-second updates).
+	lastEmit map[string]nostr.Timestamp
 }
 
 // NewGroupGuard builds a guard. saveEvent stores a relay-generated state event via the same
@@ -38,6 +56,8 @@ func NewGroupGuard(store *groups.Store, relaySK, relayPK string, saveEvent func(
 		relayPK:   relayPK,
 		saveEvent: saveEvent,
 		now:       nostr.Now,
+		lastState: map[string]map[string]string{},
+		lastEmit:  map[string]nostr.Timestamp{},
 	}
 }
 
@@ -116,23 +136,91 @@ func (gg *GroupGuard) guardGroupEvent(event *nostr.Event) (reject bool, msg stri
 	return false, ""
 }
 
-// emitState signs and stores the group's current 39000-39003 state (best-effort).
+// emitState re-signs and stores only the group state events whose content actually changed
+// since the last emission for this group (best-effort). It runs on the admission path, so it
+// avoids re-signing all 5 + one-per-gated-post state events on every management event.
 func (gg *GroupGuard) emitState(groupID string) {
 	if groupID == "" || gg.relaySK == "" || gg.saveEvent == nil {
 		return
 	}
-	for _, tmpl := range gg.store.StateEvents(groupID, gg.now()) {
+
+	gg.emitMu.Lock()
+	defer gg.emitMu.Unlock()
+
+	// Strictly-monotonic per-group timestamp: two management events in the same second would
+	// otherwise share a CreatedAt, and badger's ReplaceEvent (IsOlder) breaks that tie by id —
+	// dropping the newer event ~half the time. Bump past the last emission so the replacement
+	// always wins.
+	ts := gg.now()
+	if last, ok := gg.lastEmit[groupID]; ok && ts <= last {
+		ts = last + 1
+	}
+
+	templates := gg.store.StateEvents(groupID, ts)
+	if templates == nil {
+		// Group was deleted (or never existed): nothing to emit. Keep the caches so a recreated
+		// group with the same id still diffs against the last-known state.
+		return
+	}
+
+	prev := gg.lastState[groupID]
+	next := make(map[string]string, len(templates))
+	emittedAny := false
+
+	for _, tmpl := range templates {
+		addr := stateAddr(&tmpl)
+		fp := stateFingerprint(&tmpl)
+		next[addr] = fp
+		if prev != nil && prev[addr] == fp {
+			// Unchanged since last emission — skip the sign + store entirely.
+			continue
+		}
+
 		e := tmpl
 		if err := e.Sign(gg.relaySK); err != nil {
-			log.Printf("groups: emitState kind-%d sign failed: %v — retrying", e.Kind, err)
-			time.Sleep(500 * time.Millisecond)
-			if err2 := e.Sign(gg.relaySK); err2 != nil {
-				log.Printf("groups: emitState kind-%d retry failed: %v (state may be stale)", e.Kind, err2)
-				continue
-			}
+			// Sign only fails on a malformed relay key, which a retry cannot fix, so we log and
+			// skip rather than sleeping on the admission path (the old 500ms sleep-retry stalled
+			// the publisher's goroutine for a case that never recovers). Do NOT record this addr
+			// in `next` so the next management event retries it.
+			log.Printf("groups: emitState kind-%d sign failed: %v (state may be stale)", e.Kind, err)
+			delete(next, addr)
+			continue
 		}
 		gg.saveEvent(&e)
+		emittedAny = true
 	}
+
+	gg.lastState[groupID] = next
+	if emittedAny {
+		gg.lastEmit[groupID] = ts
+	}
+}
+
+// stateAddr is the addressable coordinate (kind + d-tag) that ReplaceEvent keys on. State kinds
+// carry a unique d-tag per (kind, and per-post for 39005), so this uniquely identifies each
+// replaceable state event within a group.
+func stateAddr(e *nostr.Event) string {
+	return strings.Join([]string{itoa(e.Kind), e.Tags.GetD()}, ":")
+}
+
+// stateFingerprint is a content identity for a state template, excluding CreatedAt (which changes
+// on every emission and would defeat the diff). Two emissions with the same fingerprint produce
+// byte-identical stored state modulo timestamp, so re-signing them is pure waste.
+func stateFingerprint(e *nostr.Event) string {
+	var b strings.Builder
+	b.WriteString(e.Content)
+	for _, tag := range e.Tags {
+		b.WriteByte('\x1e') // record separator, cannot appear in hex pubkeys/flags
+		for _, v := range tag {
+			b.WriteByte('\x1f') // unit separator
+			b.WriteString(v)
+		}
+	}
+	return b.String()
+}
+
+func itoa(n int) string {
+	return strconv.Itoa(n)
 }
 
 // groupQueryKinds are the kinds whose REQ filters must be scoped to a specific group (or

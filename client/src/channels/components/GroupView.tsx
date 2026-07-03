@@ -9,7 +9,6 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
   Alert,
-  Clipboard,
   FlatList,
   Modal,
   Pressable,
@@ -20,6 +19,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import Clipboard from '@react-native-clipboard/clipboard';
 import type {Event} from 'nostr-tools/pure';
 import {nip19} from 'nostr-tools';
 import type {GroupMeta} from '../groups';
@@ -32,6 +32,7 @@ import {useReturnToLatest} from '../../ui/useReturnToLatest';
 import {Icon} from '../../ui/icons';
 import {isSourceMuted, toggleMute} from '../../notifications/notifications';
 import {SpaceHeader, SpaceBackButton, StatusPill, ChatBubble, ChannelComposer, QuotedReply, SwipeToReply, npubFor} from './primitives';
+import {shortenNpub} from '../../util/npub';
 import {BroadcastCard} from './BroadcastCard';
 import {ChannelEditorModal, type ChannelEditorEmbed} from './ChannelEditorModal';
 import {EditChannelModal} from './EditChannelModal';
@@ -147,7 +148,7 @@ export interface GroupViewProps {
 }
 
 function short(pubkey: string): string {
-  return `${pubkey.slice(0, 8)}…${pubkey.slice(-4)}`;
+  return shortenNpub(pubkey, {lead: 8, tail: 4});
 }
 
 // ── Add-member modal ────────────────────────────────────────────────────────────────────────
@@ -451,10 +452,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   const EMPTY_TALLIES: EmojiTally[] = [];
   const memberName = (pk: string): string =>
     pk === currentUserPubkey ? 'You' : (onGetDisplayName?.(pk)?.trim() || short(pk));
-  const npubShort = (pk: string): string => {
-    const n = npubFor(pk);
-    return `${n.slice(0, 11)}…${n.slice(-3)}`;
-  };
+  const npubShort = (pk: string): string => shortenNpub(npubFor(pk), {lead: 11, tail: 3});
   const [draft, setDraft] = useState('');
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [pictureOpen, setPictureOpen] = useState(false);

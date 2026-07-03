@@ -1,7 +1,8 @@
 import 'react-native';
 import React from 'react';
 import renderer, {act} from 'react-test-renderer';
-import {RichText, groupBlocks} from './RichText';
+import {RichText, groupBlocks, parseRichText} from './RichText';
+import * as displayName from '../../profile/displayName';
 
 /** Render a RichText body and return its JSON tree as a searchable string. */
 function renderBody(content: string, props: Partial<React.ComponentProps<typeof RichText>> = {}): string {
@@ -88,6 +89,47 @@ describe('RichText block rendering', () => {
     const text = renderBody('- this is **strong**');
     expect(text).toContain('strong');
     expect(text).toContain('700'); // bold fontWeight
+  });
+});
+
+describe('parseRichText (pure parse)', () => {
+  it('strips the identity header, pulls out embeds/images, and keeps the visible text', () => {
+    const parsed = parseRichText('hello world ![alt](https://x.test/a.png)');
+    expect(parsed.text).toBe('hello world');
+    expect(parsed.hasText).toBe(true);
+    expect(parsed.imageList.map(m => m.url)).toEqual(['https://x.test/a.png']);
+  });
+
+  it('merges NIP-94 imeta with bare image URLs, de-duplicating', () => {
+    const parsed = parseRichText('see https://x.test/b.jpg', [{url: 'https://x.test/b.jpg'}]);
+    expect(parsed.imageList.map(m => m.url)).toEqual(['https://x.test/b.jpg']);
+  });
+});
+
+describe('RichText memoization', () => {
+  it('parses a body ONCE and does not re-parse when an unrelated prop changes (same content)', () => {
+    // decodeNameHeader is the first step of the (memoized) parse pipeline. Spying on it counts
+    // parses: with the useMemo keyed on content, an unrelated re-render must not re-invoke it.
+    const spy = jest.spyOn(displayName, 'decodeNameHeader');
+    let tree: renderer.ReactTestRenderer | undefined;
+    act(() => {
+      tree = renderer.create(<RichText content="stable body text" numberOfLines={2} />);
+    });
+    const afterMount = spy.mock.calls.length;
+    expect(afterMount).toBeGreaterThan(0);
+
+    // Re-render with the SAME content but a changed unrelated prop — must reuse the memoized parse.
+    act(() => {
+      tree!.update(<RichText content="stable body text" numberOfLines={4} />);
+    });
+    expect(spy.mock.calls.length).toBe(afterMount);
+
+    // A genuinely different content string DOES re-parse (memo is prop-driven, not a global cache).
+    act(() => {
+      tree!.update(<RichText content="a different body" numberOfLines={4} />);
+    });
+    expect(spy.mock.calls.length).toBeGreaterThan(afterMount);
+    spy.mockRestore();
   });
 });
 

@@ -25,8 +25,8 @@ import {
 } from 'react-native';
 import {useScrollChrome} from '../../ui/useScrollChrome';
 import {JumpButton} from '../../ui/JumpButton';
-import {safeNpubEncode} from '../../util/npub';
-import {relTimeShort} from '../../ui/relTime';
+import {safeNpubEncode, shortenNpub} from '../../util/npub';
+import {relTime, relTimeShort} from '../../ui/relTime';
 import {colors, space, radius, type as typeScale, fontSerif, weight} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
 import {paragraphAlign, rtlVerticalFix} from '../../ui/textDirection';
@@ -222,6 +222,9 @@ export interface MainScreenProps {
   onLoadKeySlots?: () => Promise<{slots: import('../../keys/keyRing').KeySlot[]; activeId: string | null}>;
   /** Switch the active identity by key-ring slot id. */
   onSwitchIdentity?: (slotId: string) => void;
+  /** Leave a single identity (key-ring slot) — wipes that identity (drops the community only when
+   *  it was the last identity in it). */
+  onRemoveIdentity?: (slotId: string) => void;
   /** Start onboarding to add a new identity. */
   onAddIdentity?: () => void;
   /** Read the user's configured Blossom upload endpoint ('' = disabled). */
@@ -394,6 +397,7 @@ export function MainScreen({
   onJoinAnotherCommunity,
   onLoadKeySlots,
   onSwitchIdentity,
+  onRemoveIdentity,
   onAddIdentity,
   onGetBlossomEndpoint,
   onSetBlossomEndpoint,
@@ -669,7 +673,7 @@ export function MainScreen({
     // Moderator-pinned posts float to the top regardless of the active sort.
     if (!pinnedSet.size) return base;
     return [...base.filter(i => pinnedSet.has(i.id)), ...base.filter(i => !pinnedSet.has(i.id))];
-  }, [onFeedTab, searched, selectedTags, sort, searchSort, searchActive, pinnedSet]);
+  }, [onFeedTab, searched, selectedTags, sort, searchSort, searchActive, pinnedSet, ranking]);
   // Paginated slice of arranged — default 25 items, "Load more" adds 25 at a time.
   const pagedItems = useMemo(() => arranged.slice(0, feedLimit), [arranged, feedLimit]);
   const hasMoreFeed = onFeedTab && arranged.length > feedLimit;
@@ -765,22 +769,19 @@ export function MainScreen({
   }, []);
   // `showTimeFrame` is off for the channel/people *list* search (rows have no single timestamp to
   // filter on); it's on for post/message searches (feed, open channel, open group).
+  const openTimeSheet = useCallback(() => setTimeSheetOpen(true), []);
   const renderSearchBar = (placeholder: string, showTimeFrame = true): React.JSX.Element => (
-    <View style={styles.searchBar}>
-      <TextInput
-        style={styles.searchInput}
-        placeholder={placeholder}
-        placeholderTextColor={colors.textMuted}
-        value={searchQuery}
-        onChangeText={setSearchQuery}
-        autoFocus
-        returnKeyType="search"
-      />
-      {showTimeFrame && <SearchTimeButton selection={timeSel} onPress={() => setTimeSheetOpen(true)} />}
-      <Pressable style={styles.searchClose} onPress={cancelSearch} hitSlop={8} accessibilityLabel="cancel-search">
-        <Text style={styles.searchCloseText}>✕</Text>
-      </Pressable>
-    </View>
+    // Keyed on searchActive so a fresh open re-seeds the leaf's draft from the (empty) committed query.
+    <SearchBar
+      key={searchActive ? 'open' : 'closed'}
+      placeholder={placeholder}
+      showTimeFrame={showTimeFrame}
+      initialQuery={searchQuery}
+      timeSel={timeSel}
+      onCommit={setSearchQuery}
+      onOpenTimeSheet={openTimeSheet}
+      onCancel={cancelSearch}
+    />
   );
   // Filter cached messages by their decoded body text (empty query → unchanged). Works for channel
   // and group Events (via .content) and DM messages (via .text).
@@ -828,6 +829,39 @@ export function MainScreen({
     () => (openChannelId ? onGetChannelMessages(openChannelId) : []),
     [openChannelId, feed],
   );
+  // Open-group prop cluster (finding #4). Each of these is a full store scan and, for a PRIVATE
+  // group, a NIP-44 decrypt of the whole history — so computing them inline on every MainScreen
+  // render (composer keystrokes, search keystrokes, expand/collapse) re-decrypted the group each
+  // time. Memoise on [openGroupId, feed] exactly like channelMsgs so they recompute only once per
+  // relay snapshot. groupState is read ~6× at the call site; resolve it once here.
+  const openGroupMsgs = useMemo(
+    () => (openGroupId ? onGetGroupMessages?.(openGroupId) ?? [] : []),
+    [openGroupId, feed],
+  );
+  const openGroupState = useMemo(
+    () => (openGroupId ? onGetGroupState?.(openGroupId) ?? undefined : undefined),
+    [openGroupId, feed],
+  );
+  const openGroupSettings = useMemo(
+    () => (openGroupId ? onGetSpaceSettings?.(openGroupId, 'group')?.settings : undefined),
+    [openGroupId, feed],
+  );
+  const openGroupMembers = useMemo(
+    () => (openGroupId ? onGetGroupMembers?.(openGroupId) ?? [] : []),
+    [openGroupId, feed],
+  );
+  const openGroupAdmins = useMemo(
+    () => (openGroupId ? onGetGroupAdmins?.(openGroupId) ?? [] : []),
+    [openGroupId, feed],
+  );
+  const openGroupPending = useMemo(
+    () => (openGroupId ? onGetGroupPending?.(openGroupId) ?? [] : []),
+    [openGroupId, feed],
+  );
+  const openGroupReplies = useMemo(
+    () => (openGroupId ? onGetGroupReplies?.(openGroupId) : undefined),
+    [openGroupId, feed],
+  );
   const threadNodes: CommentNode[] = useMemo(
     () => (openPost ? onGetThread(openPost.id) : []),
     [openPost, feed],
@@ -865,6 +899,60 @@ export function MainScreen({
   const myProfile = useMemo(
     () => (currentUserPubkey && onGetProfile ? onGetProfile(currentUserPubkey) : undefined),
     [currentUserPubkey, feed],
+  );
+  // ComposerScreen's saved-posts list (finding #4): a feed scan per bookmark id, previously rebuilt on
+  // EVERY MainScreen render even while the composer was closed. Compute only when the composer is open,
+  // once per snapshot. bookmarkedPostIds is in deps because toggling a bookmark must refresh the list.
+  const savedPosts = useMemo(
+    () =>
+      !composerOpen
+        ? []
+        : bookmarkedPostIds
+            .map(id => feed.items.find(f => f.id === id))
+            .filter((f): f is FeedItem => !!f)
+            .map(f => ({
+              id: f.id,
+              title: f.title || f.content.replace(/\s+/g, ' ').trim().slice(0, 80) || 'post',
+              snippet: inlineMediaSummary(f.summary || f.content).slice(0, 100),
+              name: f.authorName,
+              gradient: f.authorGradient,
+            })),
+    [composerOpen, feed, bookmarkedPostIds],
+  );
+  // NewMessageScreen contact/channel lists (finding #5): bech32 encode + profile store scan per
+  // contact and a group-member store scan per group — previously rebuilt inline on every render while
+  // the modal was open. Compute only when it's open, once per snapshot.
+  const newMessageContacts = useMemo<Contact[]>(() => {
+    if (!showNewMessage) return [];
+    // Phone book = everyone you can recognise: people you DM, channel owners, and group members —
+    // deduped by pubkey, you excluded.
+    const map = new Map<string, Contact>();
+    const add = (pk?: string | null): void => {
+      if (!pk || pk === currentUserPubkey || map.has(pk)) return;
+      map.set(pk, {
+        pubkey: pk,
+        npub: safeNpubEncode(pk),
+        name: onGetDisplayName?.(pk) ?? undefined,
+        gradient: onGetProfile?.(pk)?.gradient ?? null,
+      });
+    };
+    inbox.forEach(c => add(c.peer));
+    channels.forEach(c => add(c.owner));
+    groups.forEach(g => onGetGroupMembers?.(g.id)?.forEach(add));
+    return [...map.values()];
+  }, [showNewMessage, feed, inbox, channels, groups, currentUserPubkey]);
+  const newMessageChannels = useMemo(
+    () =>
+      !showNewMessage
+        ? []
+        : channels.map(c => ({
+            id: c.id,
+            name: c.name,
+            gradient: c.gradient,
+            openCommunity: c.openCommunity,
+            about: c.about,
+          })),
+    [showNewMessage, channels],
   );
 
   // Memoised tab *elements*: when a relay snapshot re-renders MainScreen, these keep the same element
@@ -1137,6 +1225,7 @@ export function MainScreen({
         onJoinAnotherCommunity={onJoinAnotherCommunity}
         onLoadKeySlots={onLoadKeySlots}
         onSwitchIdentity={onSwitchIdentity}
+        onRemoveIdentity={onRemoveIdentity}
         onAddIdentity={onAddIdentity}
         onGetBlossomEndpoint={onGetBlossomEndpoint}
         onSetBlossomEndpoint={onSetBlossomEndpoint}
@@ -1268,16 +1357,7 @@ export function MainScreen({
         labels={labels}
         postRules={postRules}
         myGradient={myProfile?.gradient}
-        savedPosts={bookmarkedPostIds
-          .map(id => feed.items.find(f => f.id === id))
-          .filter((f): f is FeedItem => !!f)
-          .map(f => ({
-            id: f.id,
-            title: f.title || f.content.replace(/\s+/g, ' ').trim().slice(0, 80) || 'post',
-            snippet: inlineMediaSummary(f.summary || f.content).slice(0, 100),
-            name: f.authorName,
-            gradient: f.authorGradient,
-          }))}
+        savedPosts={savedPosts}
         onRemoveSaved={onToggleBookmark}
       />
 
@@ -1418,7 +1498,7 @@ export function MainScreen({
               const isTweetPost = !livePost.title && !livePost.voice && livePost.content.length <= 140;
               const detailName = onGetProfile?.(openPost.authorPubkey)?.name?.trim();
               const detailGrad = onGetProfile?.(openPost.authorPubkey)?.gradient;
-              const detailNpub = `${openPost.author.slice(0, 8)}…${openPost.author.slice(-4)}`;
+              const detailNpub = shortenNpub(openPost.author, {lead: 8, tail: 4});
               const detailWhen = relTimeShort(openPost.createdAt);
               const lblMeta = livePost.label ? labelMetaFor(livePost.label, labels) : null;
               const isAuthor = currentUserPubkey === openPost.authorPubkey;
@@ -1747,9 +1827,10 @@ export function MainScreen({
             currentUserPubkey={currentUserPubkey}
             subscribedIds={subscribedChannelIds}
             readVersion={readVersion}
+            feedToken={feed}
             onGetChannelMessages={onGetChannelMessages}
             onGetGroupMessages={onGetGroupMessages}
-            onGetGroupState={onGetGroupState ? id => onGetGroupState(id) ?? undefined : undefined}
+            onGetGroupState={channelListGetGroupState}
             onOpenChannel={id => {
               cancelSearch();
               markSourceSeen(chSeenId(id), onGetChannelMessages(id));
@@ -1767,7 +1848,7 @@ export function MainScreen({
               if (conv) void markSeen(dmSeenId(peer), conv.lastAt).then(adv => { if (adv) setReadVersion(v => v + 1); });
               setOpenPeer(peer);
             }}
-            onGetDisplayName={onGetDisplayName ? p => onGetDisplayName(p) ?? null : undefined}
+            onGetDisplayName={channelListGetDisplayName}
             onGetProfile={onGetProfile}
           />
 
@@ -1805,31 +1886,31 @@ export function MainScreen({
           pictureRules={pictureRules}
           picturesSpentBytes={picturesSpentBytes}
           draftStore={draftStore}
-          name={onGetGroupState?.(openGroupId)?.name ?? groups.find(g => g.id === openGroupId)?.name ?? 'group'}
-          about={onGetGroupState?.(openGroupId)?.about}
-          closed={onGetGroupState?.(openGroupId)?.closed}
-          isPrivate={onGetGroupState?.(openGroupId)?.private}
-          gradient={onGetGroupState?.(openGroupId)?.gradient}
-          broadcast={onGetGroupState?.(openGroupId)?.broadcast}
-          reactions={onGetSpaceSettings?.(openGroupId, 'group')?.settings.reactions ?? onGetGroupState?.(openGroupId)?.reactions}
-          members={onGetGroupMembers?.(openGroupId) ?? []}
-          admins={onGetGroupAdmins?.(openGroupId) ?? []}
-          pending={onGetGroupPending?.(openGroupId) ?? []}
+          name={openGroupState?.name ?? groups.find(g => g.id === openGroupId)?.name ?? 'group'}
+          about={openGroupState?.about}
+          closed={openGroupState?.closed}
+          isPrivate={openGroupState?.private}
+          gradient={openGroupState?.gradient}
+          broadcast={openGroupState?.broadcast}
+          reactions={openGroupSettings?.reactions ?? openGroupState?.reactions}
+          members={openGroupMembers}
+          admins={openGroupAdmins}
+          pending={openGroupPending}
           messages={searchActive
-            ? filterMessages(onGetGroupMessages?.(openGroupId) ?? [], m => m.content, m => m.created_at)
-            : (onGetGroupMessages?.(openGroupId) ?? [])}
-          repliesByParent={onGetGroupReplies?.(openGroupId)}
+            ? filterMessages(openGroupMsgs, m => m.content, m => m.created_at)
+            : openGroupMsgs}
+          repliesByParent={openGroupReplies}
           currentUserPubkey={currentUserPubkey ?? undefined}
-          isMember={!!currentUserPubkey && (onGetGroupMembers?.(openGroupId) ?? []).includes(currentUserPubkey)}
-          isAdmin={!!currentUserPubkey && (onGetGroupAdmins?.(openGroupId) ?? []).includes(currentUserPubkey)}
-          isOwner={!!currentUserPubkey && onGetGroupState?.(openGroupId)?.owner === currentUserPubkey}
+          isMember={!!currentUserPubkey && openGroupMembers.includes(currentUserPubkey)}
+          isAdmin={!!currentUserPubkey && openGroupAdmins.includes(currentUserPubkey)}
+          isOwner={!!currentUserPubkey && openGroupState?.owner === currentUserPubkey}
           onJoin={() => onJoinGroup?.(openGroupId)}
           onLeave={() => { onLeaveGroup?.(openGroupId); setOpenGroupId(null); }}
           onKick={pubkey => onKickGroupMember?.(openGroupId, pubkey)}
           onAddMember={onAddGroupMember ? (pk, asAdmin) => onAddGroupMember(openGroupId, pk, asAdmin) : undefined}
           onInviteMember={onInviteToGroup ? pk => onInviteToGroup(openGroupId, pk) : undefined}
           onEditGroup={onEditGroup ? meta => onEditGroup(openGroupId, meta) : undefined}
-          pinnedMessageId={onGetSpaceSettings?.(openGroupId, 'group')?.settings.pinnedMessageId}
+          pinnedMessageId={openGroupSettings?.pinnedMessageId}
           onSetPinned={onSetSpaceSettings ? mid => {
             const cur = onGetSpaceSettings?.(openGroupId, 'group')?.settings;
             onSetSpaceSettings(openGroupId, {
@@ -1851,6 +1932,7 @@ export function MainScreen({
           onDelete={onDeleteGroup ? () => { onDeleteGroup(openGroupId); setOpenGroupId(null); } : undefined}
           onTransfer={onTransferGroupOwner ? pk => onTransferGroupOwner(openGroupId, pk) : undefined}
           onPostChat={(text, replyTo) => onPostToGroup?.(openGroupId, text, replyTo)}
+          onReply={onReplyToGroup ? (parentId, text) => onReplyToGroup(openGroupId, parentId, text) : undefined}
           getMessageInteractions={mid => getGroupPostInteractions?.(openGroupId, mid) ?? {comments: false, reactions: false}}
           onSetMessageInteractions={(mid, perm) => onSetGroupInteractions?.(openGroupId, mid, perm)}
           onReactToMessage={(mid, pk) => onReactToGroupMessage?.(openGroupId, mid, pk)}
@@ -1870,31 +1952,8 @@ export function MainScreen({
       )}
       {tab === 'channels' && showNewMessage && (
         <NewMessageScreen
-          contacts={(() => {
-            // Phone book = everyone you can recognise: people you DM, channel owners, and group
-            // members — deduped by pubkey, you excluded.
-            const map = new Map<string, Contact>();
-            const add = (pk?: string | null): void => {
-              if (!pk || pk === currentUserPubkey || map.has(pk)) return;
-              map.set(pk, {
-                pubkey: pk,
-                npub: safeNpubEncode(pk),
-                name: onGetDisplayName?.(pk) ?? undefined,
-                gradient: onGetProfile?.(pk)?.gradient ?? null,
-              });
-            };
-            inbox.forEach(c => add(c.peer));
-            channels.forEach(c => add(c.owner));
-            groups.forEach(g => onGetGroupMembers?.(g.id)?.forEach(add));
-            return [...map.values()];
-          })()}
-          channels={channels.map(c => ({
-            id: c.id,
-            name: c.name,
-            gradient: c.gradient,
-            openCommunity: c.openCommunity,
-            about: c.about,
-          }))}
+          contacts={newMessageContacts}
+          channels={newMessageChannels}
           onSelect={pubkey => { setShowNewMessage(false); openDM(pubkey); }}
           onSelectChannel={id => {
             setShowNewMessage(false);
@@ -2059,7 +2118,7 @@ export function MainScreen({
       {logPostInfo && (() => {
         const item = logPost?.item ?? null;
         const npub = item?.author ?? '';
-        const shortNpub = npub ? `${npub.slice(0, 12)}…${npub.slice(-4)}` : '';
+        const shortNpub = npub ? shortenNpub(npub, {lead: 12, tail: 4}) : '';
         const authorName =
           (item && onGetProfile?.(item.authorPubkey)?.name?.trim()) || item?.authorName || shortNpub || 'Unknown';
         return (
@@ -2134,14 +2193,6 @@ interface ChRow {
 
 type ChListItem = {_kind: 'header'; label: string} | ({_kind: 'row'} & ChRow);
 
-function relativeTime(ts: number): string {
-  const diff = Math.floor((Date.now() / 1000) - ts);
-  if (diff < 60)       return 'now';
-  if (diff < 3600)     return `${Math.floor(diff / 60)}m`;
-  if (diff < 86400)    return `${Math.floor(diff / 3600)}h`;
-  return `${Math.floor(diff / 86400)}d`;
-}
-
 /** Newest message's preview text + timestamp for a channel/group row — identity name header
  * stripped, bare nostr:/http references collapsed to a readable token (so a post that is only an
  * embed shows "↗ post" instead of a raw `nostr:nevent1…`), whitespace collapsed to a single line. */
@@ -2157,7 +2208,7 @@ function lastMsgPreview(msgs: Event[]): {text: string; at: number} {
   return {text, at: newest.created_at};
 }
 
-function ChannelList({
+const ChannelList = React.memo(function ChannelList({
   channels,
   groups,
   inbox,
@@ -2165,6 +2216,7 @@ function ChannelList({
   currentUserPubkey,
   subscribedIds,
   readVersion,
+  feedToken,
   onGetChannelMessages,
   onGetGroupMessages,
   onGetGroupState,
@@ -2182,6 +2234,9 @@ function ChannelList({
   subscribedIds?: string[];
   /** Bumps when read-state changes so unread counts recompute. */
   readVersion: number;
+  /** Per-snapshot store token (the feed object). Changes once per relay snapshot; drives the row
+   * useMemo so per-row store scans + private-group decryption run once per snapshot, not per render. */
+  feedToken: unknown;
   onGetChannelMessages: (channelId: string) => Event[];
   onGetGroupMessages?: (groupId: string) => Event[];
   onGetGroupState?: (id: string) => GroupState | undefined;
@@ -2191,13 +2246,21 @@ function ChannelList({
   onGetDisplayName?: (pubkey: string) => string | null;
   onGetProfile?: (pubkey: string) => {gradient?: GradientSpec | null} | null;
 }): React.JSX.Element {
-  const subs = new Set(subscribedIds ?? []);
   const me = currentUserPubkey;
 
   const showDms     = filter === 'all' || filter === 'dms';
   const showPublic  = filter === 'all' || filter === 'public';
   const showGroups  = filter === 'all' || filter === 'group';
   const showPrivate = filter === 'all' || filter === 'private';
+
+  // Resolve the entire list — per-row store scans and (for private groups) NIP-44 decryption — in one
+  // useMemo (finding #5). Keyed on the row inputs plus feedToken (per-snapshot store identity) so the
+  // whole list rebuilds only when the sources, filter, read-state or store actually change — NOT on
+  // every MainScreen render (relay snapshots on other tabs, search keystrokes, unrelated state).
+  // Callbacks are intentionally excluded: they delegate to the current runtime and feedToken already
+  // captures the store snapshot they read from.
+  const items = useMemo<ChListItem[]>(() => {
+  const subs = new Set(subscribedIds ?? []);
 
   // ── Row builders (each resolves preview / time / unread up front) ───────────
   const channelRow = (c: Channel, section: ChSection): ChRow => {
@@ -2287,15 +2350,18 @@ function ChannelList({
     ...otherGroups.filter(groupVisible).map(g => groupRow(g, 'recent')),
   ].sort((a, b) => b.lastAt - a.lastAt); // most-recent activity first
 
-  const items: ChListItem[] = [];
+  const rows: ChListItem[] = [];
   if (runRows.length > 0) {
-    items.push({_kind: 'header', label: '📌 CHANNELS YOU RUN'});
-    items.push(...runRows.map(r => ({_kind: 'row' as const, ...r})));
+    rows.push({_kind: 'header', label: '📌 CHANNELS YOU RUN'});
+    rows.push(...runRows.map(r => ({_kind: 'row' as const, ...r})));
   }
   if (recentRows.length > 0) {
-    items.push({_kind: 'header', label: 'RECENT'});
-    items.push(...recentRows.map(r => ({_kind: 'row' as const, ...r})));
+    rows.push({_kind: 'header', label: 'RECENT'});
+    rows.push(...recentRows.map(r => ({_kind: 'row' as const, ...r})));
   }
+  return rows;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [channels, groups, inbox, filter, me, subscribedIds, readVersion, feedToken]);
 
   if (items.length === 0) {
     return (
@@ -2340,11 +2406,11 @@ function ChannelList({
                   {item.badge ? (
                     <View style={styles.ownerBadge}><Text style={styles.ownerBadgeText}>{item.badge}</Text></View>
                   ) : null}
-                  {item.lastAt > 0 ? <Text style={styles.channelTime}>{relativeTime(item.lastAt)}</Text> : null}
+                  {item.lastAt > 0 ? <Text style={styles.channelTime}>{relTime(item.lastAt, 'short-days')}</Text> : null}
                 </>
               ) : (
                 <>
-                  {item.lastAt > 0 ? <Text style={styles.channelTime}>{relativeTime(item.lastAt)}</Text> : null}
+                  {item.lastAt > 0 ? <Text style={styles.channelTime}>{relTime(item.lastAt, 'short-days')}</Text> : null}
                   {item.unread > 0 ? (
                     <View style={styles.unreadBadge}>
                       <Text style={styles.unreadBadgeText}>{item.unread > 99 ? '99+' : item.unread}</Text>
@@ -2358,7 +2424,7 @@ function ChannelList({
       }}
     />
   );
-}
+});
 
 function TabButton({
   label,
@@ -2373,6 +2439,63 @@ function TabButton({
     <Pressable style={[styles.tab, active && styles.tabActive]} onPress={onPress}>
       <Text style={[styles.tabText, active && styles.tabTextActive]}>{label}</Text>
     </Pressable>
+  );
+}
+
+// ── SearchBar ──────────────────────────────────────────────────────────────────
+// The search TextInput owns its own draft (finding #15): each keystroke re-renders ONLY this leaf,
+// not the whole 2700-line MainScreen. The committed query is pushed up debounced (~180ms), so the
+// expensive derived work at the root (arrangeFeed re-sort, ChannelList row rebuild, message
+// filtering) runs a few times per second instead of once per keystroke. Behaviour/appearance are
+// unchanged — same markup, same live filtering, just coalesced.
+const SEARCH_DEBOUNCE_MS = 180;
+function SearchBar({
+  placeholder,
+  showTimeFrame,
+  initialQuery,
+  timeSel,
+  onCommit,
+  onOpenTimeSheet,
+  onCancel,
+}: {
+  placeholder: string;
+  showTimeFrame: boolean;
+  /** Committed query at mount — seeds the local draft so re-opening search preserves any live term. */
+  initialQuery: string;
+  timeSel: TimeSelection;
+  onCommit: (q: string) => void;
+  onOpenTimeSheet: () => void;
+  onCancel: () => void;
+}): React.JSX.Element {
+  const [draft, setDraft] = useState(initialQuery);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const onCommitRef = useRef(onCommit);
+  onCommitRef.current = onCommit;
+  useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, []);
+  const change = (v: string): void => {
+    setDraft(v);
+    if (timer.current) clearTimeout(timer.current);
+    // Empty ("cleared") commits immediately so results reappear without lag; non-empty is debounced.
+    if (v === '') { onCommitRef.current(''); return; }
+    timer.current = setTimeout(() => onCommitRef.current(v), SEARCH_DEBOUNCE_MS);
+  };
+  return (
+    <View style={styles.searchBar}>
+      <TextInput
+        style={styles.searchInput}
+        placeholder={placeholder}
+        placeholderTextColor={colors.textMuted}
+        value={draft}
+        onChangeText={change}
+        autoFocus
+        returnKeyType="search"
+        onSubmitEditing={() => { if (timer.current) clearTimeout(timer.current); onCommitRef.current(draft); }}
+      />
+      {showTimeFrame && <SearchTimeButton selection={timeSel} onPress={onOpenTimeSheet} />}
+      <Pressable style={styles.searchClose} onPress={onCancel} hitSlop={8} accessibilityLabel="cancel-search">
+        <Text style={styles.searchCloseText}>✕</Text>
+      </Pressable>
+    </View>
   );
 }
 
@@ -2575,7 +2698,7 @@ const styles = StyleSheet.create({
   aSheetItemLast: {borderBottomWidth: 0},
   aSheetIcon: {width: 16, alignItems: 'center'},
   aSheetText: {fontSize: 16, fontWeight: '500', color: colors.textPrimary},
-  aSheetDanger: {color: '#e5837a'},
+  aSheetDanger: {color: colors.danger},
   aSheetCancel: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, paddingVertical: 15, alignItems: 'center'},
   aSheetCancelText: {fontSize: 16, fontWeight: '600', color: colors.accent},
 

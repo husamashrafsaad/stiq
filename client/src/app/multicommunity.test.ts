@@ -1,3 +1,4 @@
+import {nip19} from 'nostr-tools';
 import {AppRuntime} from './AppRuntime';
 import {InMemorySecureStorage} from '../keys/keystore';
 import {InMemoryEventStore, SwappableEventStore, type EventStore} from '../nostr/store';
@@ -117,6 +118,46 @@ describe('AppRuntime multi-community silo', () => {
     expect(list[0]!.id).toBe(communityId(RELAY_A));
     expect(activeId).toBe(communityId(RELAY_A));
     expect((await runtime.listKeySlots()).slots).toHaveLength(1);
+
+    runtime.dispose();
+  });
+
+  it('joining the SAME community twice keeps BOTH identities (the first is not lost)', async () => {
+    const {runtime} = newSiloRuntime();
+    await runtime.init();
+
+    // First identity in community A.
+    await runtime.completeEnrollment(await makeSessionFor(RELAY_A), '1234', '9999');
+    await runtime.submitPin('1234');
+    const npub1 = runtime.getSnapshot().currentUserPubkey;
+
+    // Join the SAME community again with a different invite → a SECOND identity.
+    await runtime.completeEnrollment(await makeSessionFor(RELAY_A), '1234', '');
+    const npub2 = runtime.getSnapshot().currentUserPubkey;
+    expect(npub2).not.toBe(npub1);
+
+    // Two identity slots exist, but only ONE community entry (same relay onion).
+    const {slots} = await runtime.listKeySlots();
+    expect(slots).toHaveLength(2);
+    expect((await runtime.getCommunities()).list).toHaveLength(1);
+
+    // The FIRST identity is still reachable — switching back restores its npub (it was not lost).
+    const slot1 = slots.find(s => s.npub === nip19.npubEncode(npub1!))!;
+    expect(slot1).toBeDefined();
+    await runtime.switchIdentity(slot1.id);
+    expect(runtime.getSnapshot().currentUserPubkey).toBe(npub1);
+
+    // Leaving the second identity keeps the first + the community (not the last identity there).
+    const slot2 = (await runtime.listKeySlots()).slots.find(s => s.npub === nip19.npubEncode(npub2!))!;
+    await runtime.removeIdentity(slot2.id);
+    expect((await runtime.listKeySlots()).slots).toHaveLength(1);
+    expect((await runtime.getCommunities()).list).toHaveLength(1);
+    expect(runtime.getSnapshot().currentUserPubkey).toBe(npub1);
+
+    // Leaving the last identity removes the community too.
+    await runtime.removeIdentity(slot1.id);
+    expect((await runtime.listKeySlots()).slots).toHaveLength(0);
+    expect((await runtime.getCommunities()).list).toHaveLength(0);
 
     runtime.dispose();
   });

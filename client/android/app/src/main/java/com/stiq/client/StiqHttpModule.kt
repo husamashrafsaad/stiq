@@ -14,6 +14,9 @@ import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
+import java.util.concurrent.Executors
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPInputStream
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLSocket
@@ -45,9 +48,17 @@ class StiqHttpModule(reactContext: ReactApplicationContext) :
 
     override fun getName(): String = "StiqHttp"
 
+    // Shared bounded worker pool instead of an unbounded thread-per-request. Requests are
+    // independent (each gets its own Tor circuit via SOCKS auth), so ordering is irrelevant and
+    // concurrency is fine; the cap keeps a burst of link/image fetches from spawning dozens of
+    // threads that each block for the full Tor timeout. Idle threads are reaped after 30s.
+    private val pool = ThreadPoolExecutor(
+        0, 4, 30L, TimeUnit.SECONDS, java.util.concurrent.LinkedBlockingQueue(),
+    ) { r -> Thread(r, "StiqHttp").apply { isDaemon = true } }
+
     @ReactMethod
     fun request(opts: ReadableMap, promise: Promise) {
-        Thread {
+        pool.execute {
             var socket: Socket? = null
             try {
                 val method = opts.getString("method") ?: "GET"
@@ -126,7 +137,7 @@ class StiqHttpModule(reactContext: ReactApplicationContext) :
             } finally {
                 try { socket?.close() } catch (_: Exception) {}
             }
-        }.start()
+        }
     }
 
     // ── SOCKS5 (RFC 1928) + optional username/password auth (RFC 1929) ──────────────────────
@@ -244,23 +255,29 @@ class StiqHttpModule(reactContext: ReactApplicationContext) :
 
     private fun readBody(input: InputStream, headers: Map<String, String>, maxBytes: Int): ByteArray {
         val chunked = headers["transfer-encoding"]?.contains("chunked", true) == true
-        val raw = ByteArrayOutputStream()
-        if (chunked) {
-            while (true) {
-                val sizeLine = readLine(input).trim()
-                val size = sizeLine.split(";")[0].toIntOrNull(16) ?: break
-                if (size == 0) break
-                if (raw.size() + size > maxBytes) throw Exception("response exceeds $maxBytes bytes")
-                raw.write(readFully(input, size))
-                readLine(input) // trailing CRLF after each chunk
-            }
+        val len = headers["content-length"]?.toIntOrNull()
+        val gzip = headers["content-encoding"]?.contains("gzip", true) == true
+
+        // Fast path: a known Content-Length and no chunked framing lets us read straight into a
+        // single right-sized buffer — no ByteArrayOutputStream growth-and-copy round-trip. This is
+        // the common case for images and reader-mode pages.
+        val bytes: ByteArray
+        if (!chunked && len != null) {
+            if (len > maxBytes) throw Exception("response exceeds $maxBytes bytes")
+            bytes = if (len > 0) readFully(input, len) else ByteArray(0)
         } else {
-            val len = headers["content-length"]?.toIntOrNull()
-            if (len != null) {
-                if (len > maxBytes) throw Exception("response exceeds $maxBytes bytes")
-                if (len > 0) raw.write(readFully(input, len))
+            val raw = ByteArrayOutputStream()
+            if (chunked) {
+                while (true) {
+                    val sizeLine = readLine(input).trim()
+                    val size = sizeLine.split(";")[0].toIntOrNull(16) ?: break
+                    if (size == 0) break
+                    if (raw.size() + size > maxBytes) throw Exception("response exceeds $maxBytes bytes")
+                    raw.write(readFully(input, size))
+                    readLine(input) // trailing CRLF after each chunk
+                }
             } else {
-                // Read until close, capped.
+                // No length and not chunked: read until close, capped.
                 val buf = ByteArray(8192)
                 while (true) {
                     val r = input.read(buf)
@@ -269,11 +286,13 @@ class StiqHttpModule(reactContext: ReactApplicationContext) :
                     raw.write(buf, 0, r)
                 }
             }
+            bytes = raw.toByteArray()
         }
-        var bytes = raw.toByteArray()
-        if (headers["content-encoding"]?.contains("gzip", true) == true) {
-            bytes = GZIPInputStream(bytes.inputStream()).readBytes()
-            if (bytes.size > maxBytes) throw Exception("decompressed response exceeds $maxBytes bytes")
+
+        if (gzip) {
+            val inflated = GZIPInputStream(bytes.inputStream()).readBytes()
+            if (inflated.size > maxBytes) throw Exception("decompressed response exceeds $maxBytes bytes")
+            return inflated
         }
         return bytes
     }
