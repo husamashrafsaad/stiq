@@ -10,7 +10,7 @@ import {
   base64ByteLength,
   MAX_PICTURE_BYTES,
 } from './picture';
-import {pixelate, quantise, weight, type PixelResult} from './pixelEngine';
+import {pixelate, pixelateWithPalette, quantise, quantiseWithPalette, medianCut, transformDownsample, weight, type PixelResult} from './pixelEngine';
 
 /** A tiny synthetic source square (a 4×4 red/blue checker) for deterministic tests. */
 function checkerSource(size: number): Uint8Array {
@@ -29,7 +29,7 @@ function checkerSource(size: number): Uint8Array {
 }
 
 function sampleResult(res = 16, colours = 16): PixelResult {
-  return pixelate(checkerSource(32), 32, {zoom: 1, panX: 0, panY: 0, rot: 0}, res, colours, 'none');
+  return pixelate(checkerSource(32), 32, 32, {zoom: 1, panX: 0, panY: 0, rot: 0}, res, colours, 'none');
 }
 
 describe('picture token codec', () => {
@@ -108,5 +108,85 @@ describe('picture token codec', () => {
     const r = quantise(data, 32, 16, 'ordered');
     expect(r.palette.length).toBeLessThanOrEqual(16);
     for (const idx of r.indices) expect(idx).toBeLessThan(r.palette.length);
+  });
+
+  it('quantiseWithPalette (drag fast path) matches quantise given the same palette', () => {
+    // The composer reuses a cached palette during a drag to skip median-cut; that path must produce
+    // the SAME indices as the full quantise would for the same palette + data.
+    const data = new Uint8ClampedArray(checkerSource(24));
+    const pal = medianCut(data, 16);
+    const full = quantiseWithPalette(data, 24, pal, 'ordered');
+    const viaQuantise = quantise(data, 24, 16, 'ordered'); // its own median-cut = same deterministic pal
+    expect(viaQuantise.palette).toEqual(pal);
+    expect(Array.from(full.indices)).toEqual(Array.from(viaQuantise.indices));
+  });
+
+  it('pans a non-square photo at base zoom (cover-with-pan cropper)', () => {
+    // A 2:1 photo, left half red / right half blue. At zoom 1 the square viewport shows a centred
+    // square; panning left vs right must reveal DIFFERENT halves → different average colour.
+    const w = 64;
+    const h = 32;
+    const src = new Uint8Array(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 4;
+        const left = x < w / 2;
+        src[o] = left ? 255 : 0;
+        src[o + 1] = 0;
+        src[o + 2] = left ? 0 : 255;
+        src[o + 3] = 255;
+      }
+    }
+    const avg = (t: {zoom: number; panX: number; panY: number; rot: number}): [number, number] => {
+      const d = transformDownsample(src, w, h, t, 16, 1);
+      let r = 0;
+      let b = 0;
+      for (let i = 0; i < d.length; i += 4) {
+        r += d[i]!;
+        b += d[i + 2]!;
+      }
+      return [r, b];
+    };
+    const [lr, lb] = avg({zoom: 1, panX: -0.3, panY: 0, rot: 0}); // reveal the (red) left
+    const [rr, rb] = avg({zoom: 1, panX: 0.3, panY: 0, rot: 0}); // reveal the (blue) right
+    expect(lr).toBeGreaterThan(rr); // more red when panned toward the left half
+    expect(rb).toBeGreaterThan(lb); // more blue when panned toward the right half
+  });
+
+  it('rotates the framed image (180° flips top↔bottom)', () => {
+    // Square photo: top half red, bottom half blue.
+    const n = 32;
+    const src = new Uint8Array(n * n * 4);
+    for (let y = 0; y < n; y++) {
+      for (let x = 0; x < n; x++) {
+        const o = (y * n + x) * 4;
+        const top = y < n / 2;
+        src[o] = top ? 255 : 0;
+        src[o + 2] = top ? 0 : 255;
+        src[o + 3] = 255;
+      }
+    }
+    const topRow = (rot: number): number => {
+      const d = transformDownsample(src, n, n, {zoom: 1, panX: 0, panY: 0, rot}, 16, 1);
+      // average red of the top output row
+      let r = 0;
+      for (let x = 0; x < 16; x++) r += d[x * 4]!;
+      return r;
+    };
+    expect(topRow(0)).toBeGreaterThan(topRow(2)); // rot 0 → top is red; rot 2 (180°) → top is blue
+  });
+
+  it('clamps pan to nothing for a square photo at zoom 1', () => {
+    const src = checkerSource(32);
+    const a = transformDownsample(src, 32, 32, {zoom: 1, panX: 0, panY: 0, rot: 0}, 16, 1);
+    const b = transformDownsample(src, 32, 32, {zoom: 1, panX: 0.4, panY: 0.4, rot: 0}, 16, 1);
+    expect(Array.from(b)).toEqual(Array.from(a)); // no overflow → pan clamped to identical crop
+  });
+
+  it('pixelateWithPalette produces in-bounds indices', () => {
+    const src = checkerSource(48);
+    const pal = medianCut(new Uint8ClampedArray(src), 32);
+    const r = pixelateWithPalette(src, 48, 48, {zoom: 1, panX: 0, panY: 0, rot: 0}, 32, pal, 'ordered', 1);
+    for (const idx of r.indices) expect(idx).toBeLessThan(pal.length);
   });
 });

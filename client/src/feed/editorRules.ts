@@ -14,6 +14,7 @@
  *     hard `article.max` in PostRules — that ceiling is relay-enforced, so we must block on it too.
  */
 import {DEFAULT_POST_RULES, wordCount, type PostKind, type PostRules} from './postRules';
+import {bodyForMeasure} from './inlineMedia';
 
 /** A non-breaking space (U+00A0). Built from a char code so the source stays plain ASCII. */
 const NBSP = String.fromCharCode(0xa0);
@@ -181,6 +182,9 @@ export function draftStatus(
 
 /** Convenience: measure a body + title into the numbers `draftStatus` wants. */
 export function measureBody(title: string, body: string): {kind: Mode; chars: number; words: number} {
-  const t = body.split(NBSP).join(' ').trim();
-  return {kind: modeOf(title), chars: t.length, words: wordCount(body)};
+  // Strip inline media tokens (voice/picture base64) first so they don't inflate the char/word count
+  // against the length rules — a picture is not prose.
+  const measured = bodyForMeasure(body);
+  const t = measured.split(NBSP).join(' ').trim();
+  return {kind: modeOf(title), chars: t.length, words: wordCount(measured)};
 }

@@ -2,7 +2,7 @@ var communityCode = '';
 var mods = [];
 var communityTags = [];
 var communityTagScopes = {}; // tag -> 'article' | 'note' (absent ⇒ 'all')
-var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'tokens', 'labels', 'postrules', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'ranking', 'guide', 'safebrowsing'];
+var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'tokens', 'labels', 'postrules', 'pictures', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'ranking', 'guide', 'safebrowsing'];
 
 function switchTab(name) {
   var btns = document.querySelectorAll('#nav button');

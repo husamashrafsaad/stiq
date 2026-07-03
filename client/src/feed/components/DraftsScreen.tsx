@@ -22,6 +22,7 @@ import {GradientAvatar} from '../../ui/GradientAvatar';
 import {labelMetaFor, normalizeLabels, DEFAULT_LABELS, type LabelConfig} from '../labels';
 import {DEFAULT_LIMITS, draftStatus, measureBody, modeOf, type Limits} from '../editorRules';
 import {newDraftId, type Draft} from '../drafts';
+import {labelInlineMedia} from '../inlineMedia';
 
 type Filter = 'all' | 'note' | 'article' | 'channel';
 type Bucket = 'Today' | 'This week' | 'Older';
@@ -207,7 +208,7 @@ export function DraftsScreen({
                 <View style={s.sheetPeek}>
                   <Text style={s.sheetPeekKind}>{modeOf(sheetFor.title) === 'article' ? 'ARTICLE' : 'NOTE'}</Text>
                   <Text style={s.sheetPeekTitle} numberOfLines={1}>
-                    {sheetFor.title.trim() || sheetFor.content.trim() || '(empty draft)'}
+                    {sheetFor.title.trim() || labelInlineMedia(sheetFor.content).trim() || '(empty draft)'}
                   </Text>
                 </View>
               )}
@@ -275,7 +276,7 @@ function DraftCard({
         <Text style={s.cardTitle} numberOfLines={1}>{draft.title.trim()}</Text>
       )}
       <Text style={s.cardSnippet} numberOfLines={2}>
-        {draft.content.replace(/\s+/g, ' ').trim() || '(empty draft)'}
+        {labelInlineMedia(draft.content).replace(/\s+/g, ' ').trim() || '(empty draft)'}
       </Text>
 
       {draft.tags.length > 0 && (

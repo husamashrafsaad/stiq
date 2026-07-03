@@ -10,7 +10,6 @@ import {
   buildGroupAddUser,
   buildGroupRemoveUser,
   buildGroupChat,
-  buildGroupChatEdit,
   groupEditTargetId,
   groupReplyParentId,
   buildGroupReply,
@@ -35,7 +34,7 @@ import {
   supportsNip29,
   fetchRelaySupportsNip29,
 } from './groups';
-import {encodeGradient, decodeGradient} from '../media/gradient';
+import {encodeGradient} from '../media/gradient';
 import type {GradientSpec} from '../media/gradient';
 
 const RELAY = 'relaypubkey00000000000000000000000000000000000000000000000000000';

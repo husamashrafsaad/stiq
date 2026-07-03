@@ -1,19 +1,23 @@
 /**
- * PictureComposer — the "Add a picture" flow (Choose → Frame → Add).
+ * PictureComposer — the "Add a picture" flow (Choose → Frame → Pixelate → Add).
  *
- * Mirrors the design handoff: pick a photo (never uploaded — it stays on device), frame it (pan /
- * zoom / rotate) on a live pixel-art preview, set an optional short label + dither, and (behind a
- * progressive disclosure) resolution + colours. Adding does NOT post — it hands an inline picture
- * token back to whatever is being written (like the Voice / Link inserts), so the primary button
- * reads "Add picture", not Post.
+ * Two deliberate levels, so cropping never fights the pixel engine:
+ *  1. FRAME (crop & zoom) — pan / zoom / rotate on the REAL photo. This is a plain GPU-composited
+ *     `Animated` transform (translate + scale + rotate); NO pixelation runs, so it's buttery even on
+ *     a large photo. The framing is stored as the engine `Transform` (zoom / panX / panY / rot).
+ *  2. PIXELATE — freeze the frame and play with resolution / colours / dither on the pixel-art
+ *     preview. Pan/zoom is locked here. "Re-crop" drops back to level 1 and the pixel-art disappears
+ *     until you pixelate again — you're never in both processes at once.
  *
- * Organizer enforcement lives here: the Add button disables when the framed picture's weight exceeds
- * the per-picture cap or the member's remaining per-period allowance (pictureRules). A live meter
- * shows spent · this picture · remaining.
+ * Adding does NOT post — it hands an inline picture token back to whatever is being written (like the
+ * Voice / Link inserts), so the primary button reads "Add picture", not Post. Organizer enforcement
+ * lives here: the Add button disables when the framed picture's weight exceeds the per-picture cap or
+ * the member's remaining per-period allowance (pictureRules).
  */
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
   ActivityIndicator,
+  Animated,
   Image,
   Modal,
   PanResponder,
@@ -28,7 +32,7 @@ import {
 import {launchCamera, launchImageLibrary} from 'react-native-image-picker';
 import Svg, {Circle} from 'react-native-svg';
 import {colors, radius, space, weight as fweight} from '../../ui/theme';
-import {getMediaService, type RgbaSquare} from '../../media/mediaService';
+import {getMediaService, type RgbaImage} from '../../media/mediaService';
 import {indexedPngDataUri} from '../../media/png';
 import {
   DITHER_NAME,
@@ -44,8 +48,17 @@ import {
 import {encodeInlinePicture} from '../picture';
 import {evaluatePicture, pictureViolationMessage, type PictureRules} from '../pictureRules';
 
-/** Working source size the native decoder returns (matches the design's 384px working canvas). */
-const WORK = 384;
+/**
+ * Longer-side cap the native decoder scales the picked photo to (whole photo, no crop). Kept high
+ * enough that zooming in still has real source detail to sample: at max zoom (3×) and max res (256²)
+ * the framed square needs ~768 source px on its shorter side to stay ≥1:1, so a 4:3 photo wants a
+ * ~1024 longer side. Anything less and zoom just reveals the pre-scale blur. (Native clamps maxSide
+ * to 1..2048; this stays JS-only.)
+ */
+const WORK = 1024;
+
+/** Which level of the composer we're in once a photo is picked. */
+type Stage = 'frame' | 'pixelate';
 
 export interface PictureComposerProps {
   visible: boolean;
@@ -70,8 +83,40 @@ function sizeLabel(res: number): string {
   return res <= 64 ? 'Small' : res <= 128 ? 'Standard' : 'High';
 }
 
+/** Clamp a transform's pan to the range where the viewport square still fits inside the photo. */
+function clampPan(t: Transform, s: RgbaImage | null): Transform {
+  if (!s) return t;
+  const visSide = Math.min(s.width, s.height) / Math.max(1, t.zoom);
+  const maxFx = Math.max(0, (s.width - visSide) / (2 * s.width));
+  const maxFy = Math.max(0, (s.height - visSide) / (2 * s.height));
+  return {
+    ...t,
+    panX: Math.max(-maxFx, Math.min(maxFx, t.panX)),
+    panY: Math.max(-maxFy, Math.min(maxFy, t.panY)),
+  };
+}
+
+/**
+ * Screen-space transform for the FRAME preview that reproduces `transformDownsample`'s cover-with-pan
+ * geometry exactly, so what you frame is what gets pixelated. The photo is drawn centred at its cover
+ * size (shorter side = frame width F); `scale` is the zoom, and the translate slides the viewport
+ * centre (source cx,cy) to the frame centre. Because cx maps to F/2, rotation about the frame centre
+ * equals the engine's rotation about the viewport centre.
+ */
+function frameGeom(t: Transform, s: RgbaImage, F: number): {baseW: number; baseH: number; tx: number; ty: number} {
+  const coverS = F / Math.min(s.width, s.height);
+  return {
+    baseW: s.width * coverS,
+    baseH: s.height * coverS,
+    tx: -t.panX * s.width * coverS * t.zoom,
+    ty: -t.panY * s.height * coverS * t.zoom,
+  };
+}
+
 export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: PictureComposerProps): React.JSX.Element {
-  const [src, setSrc] = useState<RgbaSquare | null>(null);
+  const [src, setSrc] = useState<RgbaImage | null>(null);
+  const [photoUri, setPhotoUri] = useState<string | null>(null);
+  const [stage, setStage] = useState<Stage>('frame');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [transform, setTransform] = useState<Transform>(IDENTITY_TRANSFORM);
@@ -82,17 +127,25 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
   const [adjustOpen, setAdjustOpen] = useState(false);
   const [previewUri, setPreviewUri] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
+  // Cover size of the real photo inside the square frame (recomputed when src / frame width change).
+  const [baseSize, setBaseSize] = useState<{w: number; h: number} | null>(null);
   // After Add: a confirmation overlay (design "Added" screen) with a preview + "Add another".
   const [added, setAdded] = useState<{uri: string; label: string} | null>(null);
 
-  const raf = useRef<ReturnType<typeof requestAnimationFrame> | null>(null);
   const transformRef = useRef(transform);
   transformRef.current = transform;
-  // The pan/zoom responders are created ONCE, so they must call the LATEST render closure (fresh
-  // src/res/colours/dither) via a ref rather than a stale captured one; transform is read live from
-  // transformRef, which we update synchronously in the gesture handlers.
-  const renderRef = useRef<(fast: boolean) => void>(() => {});
+  const srcRef = useRef(src);
+  srcRef.current = src;
+  const stageRef = useRef(stage);
+  stageRef.current = stage;
   const panBase = useRef({x: 0, y: 0});
+  const frameWidthRef = useRef(320); // on-screen frame px (measured)
+  // Debounce timer for the pixelate render on control changes.
+  const fullTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Animated transform for the FRAME photo — driven imperatively by gestures (no React re-render).
+  const animTX = useRef(new Animated.Value(0)).current;
+  const animTY = useRef(new Animated.Value(0)).current;
+  const animScale = useRef(new Animated.Value(1)).current;
 
   // Offered sizes/colours are clamped by the organizer's caps.
   const offeredRes = useMemo(() => RES.filter(r => r <= rules.maxRes), [rules.maxRes]);
@@ -102,6 +155,8 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
   useEffect(() => {
     if (!visible) {
       setSrc(null);
+      setPhotoUri(null);
+      setStage('frame');
       setBusy(false);
       setError(null);
       setTransform(IDENTITY_TRANSFORM);
@@ -112,62 +167,117 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
       setAdjustOpen(false);
       setPreviewUri(null);
       setDragging(false);
+      setBaseSize(null);
       setAdded(null);
     }
   }, [visible, rules.maxRes, rules.maxColours]);
 
-  // ── framed-picture weight + allowance gate ──
+  // ── framed-picture weight + allowance gate (only meaningful in the pixelate stage) ──
   const framedWeight = pictureWeight(res, colours);
   const violations = evaluatePicture(framedWeight, spentBytes, rules);
   const over = violations.length > 0;
   const remaining = rules.allowanceBytes > 0 ? Math.max(0, rules.allowanceBytes - spentBytes) : Infinity;
+  // Panning does something only when the viewport is smaller than the photo: zoomed in, or a
+  // non-square photo (which overflows the square viewport on its long axis at base zoom).
+  const canPan = !!src && (transform.zoom > 1 || (src.width !== src.height));
 
-  // ── render the live preview (fast path caps res during a gesture) ──
-  const renderPreview = (fast: boolean): void => {
-    const source = src;
-    if (!source) return;
-    const previewRes = fast ? Math.min(res, 64) : Math.min(res, 160);
-    const result = pixelate(source.rgba, source.size, transformRef.current, previewRes, colours, dither, fast ? 1 : 2);
-    setPreviewUri(indexedPngDataUri(result.indices, result.palette, result.res, Math.max(1, Math.round(300 / previewRes))));
-  };
-  renderRef.current = renderPreview; // always point at the freshest closure (fresh src/res/colours/dither)
-
-  const scheduleRender = (fast: boolean): void => {
-    if (raf.current) return;
-    raf.current = requestAnimationFrame(() => {
-      raf.current = null;
-      renderRef.current(fast);
-    });
+  // Keep the cover size in sync with the current photo + measured frame width.
+  const recomputeBase = (): void => {
+    const s = srcRef.current;
+    const F = frameWidthRef.current;
+    if (!s || F <= 0) return;
+    const coverS = F / Math.min(s.width, s.height);
+    setBaseSize({w: s.width * coverS, h: s.height * coverS});
   };
 
-  // Re-render on any control change (res / colours / dither / new source).
+  // Push the current framing transform onto the Animated values (used on mount / zoom / rotate /
+  // re-crop / new photo; gestures update them directly for smoothness).
+  const syncAnim = (t: Transform): void => {
+    const s = srcRef.current;
+    const F = frameWidthRef.current;
+    if (!s || F <= 0) return;
+    const g = frameGeom(t, s, F);
+    animTX.setValue(g.tx);
+    animTY.setValue(g.ty);
+    animScale.setValue(t.zoom);
+  };
+
+  // New photo → recompute cover + reset the animated framing.
   useEffect(() => {
-    if (src) renderPreview(false);
+    if (!src) return;
+    recomputeBase();
+    syncAnim(transformRef.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [src, res, colours, dither]);
+  }, [src]);
 
-  // Pan the frame (clamped inside pixelEngine.transformDownsample). gestureState.dx is cumulative
-  // from the grant, so we pan from the grant-time base rather than adding each frame (which would
-  // accelerate). transformRef is updated synchronously so the render reads the latest pan.
+  // Programmatic framing changes (zoom / rotate / re-crop) re-sync the animated values.
+  useEffect(() => {
+    if (src && stage === 'frame') syncAnim(transform);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [transform, stage]);
+
+  // ── pixelate render (settled, single pass — pan/zoom is frozen in this stage) ──
+  const renderPixelate = (): void => {
+    const source = srcRef.current;
+    if (!source) return;
+    // Cap the preview res for encode cost; supersample 0 = AUTO area-average (crisp downsample).
+    const previewRes = Math.min(res, 160);
+    const result = pixelate(source.rgba, source.width, source.height, transformRef.current, previewRes, colours, dither, 0);
+    setPreviewUri(indexedPngDataUri(result.indices, result.palette, result.res, Math.max(1, Math.round(340 / previewRes))));
+  };
+
+  // Re-pixelate (debounced) whenever a pixel control changes while in the pixelate stage, or on entry.
+  useEffect(() => {
+    if (stage !== 'pixelate' || !src) return;
+    if (fullTimer.current) clearTimeout(fullTimer.current);
+    fullTimer.current = setTimeout(renderPixelate, 60);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [res, colours, dither, stage, src]);
+
+  useEffect(() => () => { if (fullTimer.current) clearTimeout(fullTimer.current); }, []);
+
+  // ── FRAME pan gesture — updates the engine transform + animated values, NO pixelation ──
+  // gestureState.dx is cumulative from the grant, so we pan from the grant-time base. Gearing is a
+  // true 1:1 map of finger px → photo px on screen (per-axis, since a non-square photo scales
+  // differently on each axis), so the real photo tracks the finger exactly. Capture guards stop the
+  // parent ScrollView from stealing the drag.
   const pan = useRef(
     PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onMoveShouldSetPanResponder: () => true,
+      onStartShouldSetPanResponder: () => stageRef.current === 'frame',
+      onStartShouldSetPanResponderCapture: () => stageRef.current === 'frame',
+      onMoveShouldSetPanResponder: () => stageRef.current === 'frame',
+      onMoveShouldSetPanResponderCapture: () => stageRef.current === 'frame',
+      onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: () => {
         panBase.current = {x: transformRef.current.panX, y: transformRef.current.panY};
         setDragging(true);
       },
       onPanResponderMove: (_e, g) => {
-        const next = {...transformRef.current, panX: panBase.current.x + g.dx / 2000, panY: panBase.current.y + g.dy / 2000};
-        transformRef.current = next;
-        setTransform(next);
-        scheduleRender(true);
+        const s = srcRef.current;
+        const F = frameWidthRef.current;
+        if (!s || F <= 0) return;
+        const coverS = F / Math.min(s.width, s.height);
+        const z = transformRef.current.zoom;
+        const gearX = s.width * coverS * z;
+        const gearY = s.height * coverS * z;
+        // Sign is negative so the image follows the finger (drag right → reveal the left).
+        const nt = clampPan(
+          {...transformRef.current, panX: panBase.current.x - g.dx / gearX, panY: panBase.current.y - g.dy / gearY},
+          s,
+        );
+        transformRef.current = nt;
+        const geo = frameGeom(nt, s, F);
+        animTX.setValue(geo.tx);
+        animTY.setValue(geo.ty);
       },
       onPanResponderRelease: () => {
         setDragging(false);
-        renderRef.current(false);
+        setTransform(transformRef.current); // persist after the gesture (one re-render)
       },
-      onPanResponderTerminate: () => setDragging(false),
+      onPanResponderTerminate: () => {
+        setDragging(false);
+        setTransform(transformRef.current);
+      },
     }),
   ).current;
 
@@ -188,6 +298,11 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
       if (!svc) throw new Error('image module unavailable');
       const square = await svc.getPixels(asset.base64, WORK);
       setTransform(IDENTITY_TRANSFORM);
+      transformRef.current = IDENTITY_TRANSFORM;
+      setStage('frame');
+      setPreviewUri(null);
+      // Prefer the native uri (light); fall back to a data URI so the real photo can be displayed.
+      setPhotoUri(asset.uri ?? `data:${asset.type ?? 'image/jpeg'};base64,${asset.base64}`);
       setSrc(square);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not process that photo.');
@@ -196,10 +311,25 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
     }
   };
 
+  /** Freeze the frame and enter the pixelate level. */
+  const goPixelate = (): void => {
+    if (!src) return;
+    setStage('pixelate');
+    renderPixelate(); // paint immediately (the debounce effect handles later control changes)
+  };
+
+  /** Drop back to crop/zoom — the pixel-art is discarded until they pixelate again. */
+  const backToCrop = (): void => {
+    if (fullTimer.current) clearTimeout(fullTimer.current);
+    setPreviewUri(null);
+    setStage('frame');
+  };
+
   const add = (): void => {
     if (!src || over) return;
     // Render at full resolution for the final token (the preview was capped for responsiveness).
-    const result = pixelate(src.rgba, src.size, transformRef.current, res, colours, dither, 2);
+    // supersample 0 = AUTO area-average — the highest-quality path, run once on Add.
+    const result = pixelate(src.rgba, src.width, src.height, transformRef.current, res, colours, dither, 0);
     const token = encodeInlinePicture(result, dither, label);
     // Token length ≈ weight(); report the exact encoded length so the allowance stays accurate.
     const b64 = /;([A-Za-z0-9+/=]+)\]\]$/.exec(token);
@@ -212,23 +342,25 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
   const addAnother = (): void => {
     setAdded(null);
     setSrc(null);
+    setPhotoUri(null);
+    setStage('frame');
     setTransform(IDENTITY_TRANSFORM);
     setLabel('');
     setPreviewUri(null);
     setAdjustOpen(false);
+    setBaseSize(null);
   };
 
   const rotate = (): void => {
-    const next = {...transformRef.current, rot: (transformRef.current.rot + 1) % 4};
+    const next = clampPan({...transformRef.current, rot: (transformRef.current.rot + 1) % 4}, srcRef.current);
     transformRef.current = next;
     setTransform(next);
-    renderRef.current(false);
   };
   const setZoom = (z: number): void => {
-    const next = {...transformRef.current, zoom: Math.max(1, Math.min(3, z))};
+    // Re-clamp pan for the new zoom (zooming out shrinks the pannable range).
+    const next = clampPan({...transformRef.current, zoom: Math.max(1, Math.min(3, z))}, srcRef.current);
     transformRef.current = next;
     setTransform(next);
-    scheduleRender(true);
   };
 
   const picked = !!src;
@@ -240,14 +372,20 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
           <Pressable onPress={onClose} hitSlop={8}>
             <Text style={s.cancel}>Cancel</Text>
           </Pressable>
-          <Text style={s.headerTitle}>Add picture</Text>
-          <Pressable
-            style={[s.addPill, (!picked || over) && s.addPillDisabled]}
-            onPress={add}
-            disabled={!picked || over}
-            hitSlop={8}>
-            <Text style={s.addPillText}>Add</Text>
-          </Pressable>
+          <Text style={s.headerTitle}>{!picked ? 'Add picture' : stage === 'frame' ? 'Crop & zoom' : 'Pixelate'}</Text>
+          {picked ? (
+            stage === 'frame' ? (
+              <Pressable style={s.addPill} onPress={goPixelate} hitSlop={8}>
+                <Text style={s.addPillText}>Pixelate</Text>
+              </Pressable>
+            ) : (
+              <Pressable style={[s.addPill, over && s.addPillDisabled]} onPress={add} disabled={over} hitSlop={8}>
+                <Text style={s.addPillText}>Add</Text>
+              </Pressable>
+            )
+          ) : (
+            <View style={s.headerSpacer} />
+          )}
         </View>
 
         {error && <Text style={s.error}>{error}</Text>}
@@ -273,17 +411,38 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
             {!rules.allow && <Text style={s.error}>Pictures are turned off in this community.</Text>}
           </ScrollView>
         ) : (
-          // ── Edit / Frame ──
+          // ── Frame / Pixelate ──
           <>
-            <ScrollView contentContainerStyle={s.editBody} keyboardShouldPersistTaps="handled">
-              <View style={s.frame} {...pan.panHandlers}>
-                {previewUri ? (
+            <ScrollView contentContainerStyle={s.editBody} keyboardShouldPersistTaps="handled" scrollEnabled={!dragging}>
+              <View
+                style={s.frame}
+                onLayout={e => { frameWidthRef.current = e.nativeEvent.layout.width; recomputeBase(); syncAnim(transformRef.current); }}
+                {...(stage === 'frame' ? pan.panHandlers : {})}>
+                {stage === 'frame' ? (
+                  photoUri && baseSize ? (
+                    <Animated.Image
+                      source={{uri: photoUri}}
+                      style={{
+                        width: baseSize.w,
+                        height: baseSize.h,
+                        transform: [
+                          {translateX: animTX},
+                          {translateY: animTY},
+                          {scale: animScale},
+                          {rotate: `${-transform.rot * 90}deg`},
+                        ],
+                      }}
+                    />
+                  ) : (
+                    <ActivityIndicator color="#fff" />
+                  )
+                ) : previewUri ? (
                   <Image source={{uri: previewUri}} style={s.frameImg} resizeMode="cover" />
                 ) : (
                   <ActivityIndicator color="#fff" />
                 )}
-                {/* Rule-of-thirds grid, visible while dragging (design .grid3). */}
-                {dragging && (
+                {/* Rule-of-thirds grid, visible while dragging when there's room to pan (design .grid3). */}
+                {stage === 'frame' && dragging && canPan && (
                   <View style={s.grid3} pointerEvents="none">
                     <View style={[s.gridV, {left: '33.33%'}]} />
                     <View style={[s.gridV, {left: '66.66%'}]} />
@@ -291,86 +450,114 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
                     <View style={[s.gridH, {top: '66.66%'}]} />
                   </View>
                 )}
-                <View style={s.frameHint}>
-                  <Text style={s.frameHintText}>drag to reposition</Text>
-                </View>
+                {stage === 'frame' && canPan && (
+                  <View style={s.frameHint} pointerEvents="none">
+                    <Text style={s.frameHintText}>drag to reposition</Text>
+                  </View>
+                )}
+                {stage === 'pixelate' && (
+                  <View style={s.frameHint} pointerEvents="none">
+                    <Text style={s.frameHintText}>{res}² · {colours} colours</Text>
+                  </View>
+                )}
               </View>
 
-              <View style={s.tools}>
-                <Pressable onPress={() => setZoom(transform.zoom - 0.25)} hitSlop={8}>
-                  <Text style={s.toolGlyph}>⊖</Text>
-                </Pressable>
-                <ZoomSlider value={transform.zoom} onChange={setZoom} />
-                <Pressable onPress={() => setZoom(transform.zoom + 0.25)} hitSlop={8}>
-                  <Text style={s.toolGlyph}>⊕</Text>
-                </Pressable>
-                <Pressable style={s.rotateBtn} onPress={rotate} hitSlop={8}>
-                  <Text style={s.rotateGlyph}>↻</Text>
-                </Pressable>
-              </View>
+              {stage === 'frame' ? (
+                // ── Level 1: crop & zoom (smooth, no pixelation) ──
+                <>
+                  <View style={s.tools}>
+                    <Pressable onPress={() => setZoom(transform.zoom - 0.25)} hitSlop={8}>
+                      <Text style={s.toolGlyph}>⊖</Text>
+                    </Pressable>
+                    <ZoomSlider value={transform.zoom} onChange={setZoom} />
+                    <Pressable onPress={() => setZoom(transform.zoom + 0.25)} hitSlop={8}>
+                      <Text style={s.toolGlyph}>⊕</Text>
+                    </Pressable>
+                    <Pressable style={s.rotateBtn} onPress={rotate} hitSlop={8}>
+                      <Text style={s.rotateGlyph}>↻</Text>
+                    </Pressable>
+                  </View>
 
-              {/* Label */}
-              <View style={s.labelBlock}>
-                <Text style={s.blockLabel}>
-                  LABEL <Text style={s.blockHint}>optional · shown on the chip before it loads</Text>
-                </Text>
-                <TextInput
-                  style={s.labelInput}
-                  value={label}
-                  onChangeText={setLabel}
-                  maxLength={48}
-                  placeholder="e.g. Dusk from the roof"
-                  placeholderTextColor={colors.textMuted}
-                  autoCorrect={false}
-                />
-              </View>
-
-              <Pressable style={s.changeBtn} onPress={() => void pickFrom(false)}>
-                <Text style={s.changeText}>Change picture</Text>
-              </Pressable>
-
-              {/* Progressive disclosure: Size & quality */}
-              <Pressable style={s.adjustHead} onPress={() => setAdjustOpen(o => !o)}>
-                <View>
-                  <Text style={s.adjustTitle}>Size &amp; quality</Text>
-                  <Text style={s.adjustSum}>{sizeLabel(res)} · ≈{fmtKB(framedWeight)}</Text>
-                </View>
-                <Text style={s.chev}>{adjustOpen ? '⌃' : '⌄'}</Text>
-              </Pressable>
-              {adjustOpen && (
-                <View style={s.adjustBody}>
-                  <Text style={s.adjustNote}>
-                    Stiq pictures are deliberately light so they stay private and cheap. Smaller pictures let you post more per period.
+                  <Text style={s.stageNote}>
+                    Position and zoom your photo — this stays smooth. When it's framed, tap Pixelate to
+                    turn it into a tiny pixel-art picture.
                   </Text>
-                  <Field label="Resolution" value={`${res}²`}>
-                    <Segmented options={offeredRes.map(r => ({key: r, label: String(r)}))} value={res} onChange={setRes} />
+
+                  <Pressable style={s.changeBtn} onPress={() => void pickFrom(false)}>
+                    <Text style={s.changeText}>Change picture</Text>
+                  </Pressable>
+                </>
+              ) : (
+                // ── Level 2: pixelate (params; framing is frozen) ──
+                <>
+                  <Pressable style={s.recropBtn} onPress={backToCrop}>
+                    <Text style={s.recropText}>‹ Re-crop</Text>
+                  </Pressable>
+
+                  {/* Label */}
+                  <View style={s.labelBlock}>
+                    <Text style={s.blockLabel}>
+                      LABEL <Text style={s.blockHint}>optional · shown on the chip before it loads</Text>
+                    </Text>
+                    <TextInput
+                      style={s.labelInput}
+                      value={label}
+                      onChangeText={setLabel}
+                      maxLength={48}
+                      placeholder="e.g. Dusk from the roof"
+                      placeholderTextColor={colors.textMuted}
+                      autoCorrect={false}
+                    />
+                  </View>
+
+                  {/* Progressive disclosure: Size & quality */}
+                  <Pressable style={s.adjustHead} onPress={() => setAdjustOpen(o => !o)}>
+                    <View>
+                      <Text style={s.adjustTitle}>Size &amp; quality</Text>
+                      <Text style={s.adjustSum}>{sizeLabel(res)} · ≈{fmtKB(framedWeight)}</Text>
+                    </View>
+                    <Text style={s.chev}>{adjustOpen ? '⌃' : '⌄'}</Text>
+                  </Pressable>
+                  {adjustOpen && (
+                    <View style={s.adjustBody}>
+                      <Text style={s.adjustNote}>
+                        Stiq pictures are deliberately light so they stay private and cheap. Smaller pictures let you post more per period.
+                      </Text>
+                      <Field label="Resolution" value={`${res}²`}>
+                        <Segmented options={offeredRes.map(r => ({key: r, label: String(r)}))} value={res} onChange={setRes} />
+                      </Field>
+                      <Field label="Colours" value={String(colours)}>
+                        <Segmented options={offeredColours.map(c => ({key: c, label: String(c)}))} value={colours} onChange={setColours} />
+                      </Field>
+                      <AllowanceMeter weight={framedWeight} spent={spentBytes} allowance={rules.allowanceBytes} over={over} remaining={remaining} />
+                    </View>
+                  )}
+
+                  {/* Dither — always visible in the pixelate stage */}
+                  <Field label="Dither" value={DITHER_NAME[dither]}>
+                    <Segmented
+                      options={DITHER_LABELS.map(([k, l]) => ({key: k, label: l}))}
+                      value={dither}
+                      onChange={setDither}
+                    />
+                    <Text style={s.ditherNote}>How the limited palette is blended — changes the look, not the byte size.</Text>
                   </Field>
-                  <Field label="Colours" value={String(colours)}>
-                    <Segmented options={offeredColours.map(c => ({key: c, label: String(c)}))} value={colours} onChange={setColours} />
-                  </Field>
-                  <AllowanceMeter weight={framedWeight} spent={spentBytes} allowance={rules.allowanceBytes} over={over} remaining={remaining} />
-                </View>
+
+                  {over && <Text style={s.reason}>{pictureViolationMessage(violations[0]!, rules)}</Text>}
+                </>
               )}
-
-              {/* Dither — always visible */}
-              <Field label="Dither" value={DITHER_NAME[dither]}>
-                <Segmented
-                  options={DITHER_LABELS.map(([k, l]) => ({key: k, label: l}))}
-                  value={dither}
-                  onChange={d => {
-                    setDither(d);
-                  }}
-                />
-                <Text style={s.ditherNote}>How the limited palette is blended — changes the look, not the byte size.</Text>
-              </Field>
-
-              {over && <Text style={s.reason}>{pictureViolationMessage(violations[0]!, rules)}</Text>}
             </ScrollView>
 
             <View style={s.postbar}>
-              <Pressable style={[s.addBtn, over && s.addBtnDisabled]} onPress={add} disabled={over}>
-                <Text style={s.addBtnText}>Add picture</Text>
-              </Pressable>
+              {stage === 'frame' ? (
+                <Pressable style={s.addBtn} onPress={goPixelate}>
+                  <Text style={s.addBtnText}>Pixelate →</Text>
+                </Pressable>
+              ) : (
+                <Pressable style={[s.addBtn, over && s.addBtnDisabled]} onPress={add} disabled={over}>
+                  <Text style={s.addBtnText}>Add picture</Text>
+                </Pressable>
+              )}
             </View>
           </>
         )}
@@ -444,22 +631,44 @@ function Segmented<T extends string | number>({
   );
 }
 
-/** A minimal zoom slider (1..3) — no slider dependency in the tree, so it's hand-rolled. */
+/**
+ * A minimal zoom slider (1..3) — no slider dependency in the tree, so it's hand-rolled. The
+ * PanResponder is created ONCE (recreating it per render drops the in-flight gesture); it reads live
+ * width / callback via refs and computes the touch x from gestureState (robust regardless of which
+ * child the finger lands on) with the parent ScrollView blocked from stealing the horizontal drag.
+ */
 function ZoomSlider({value, onChange}: {value: number; onChange: (v: number) => void}): React.JSX.Element {
-  const [width, setWidth] = useState(1);
-  // Map a touch x to 1..3 across the track width.
-  const responder = PanResponder.create({
-    onStartShouldSetPanResponder: () => true,
-    onMoveShouldSetPanResponder: () => true,
-    onPanResponderGrant: e => onChange(1 + (Math.max(0, Math.min(width, e.nativeEvent.locationX)) / width) * 2),
-    onPanResponderMove: e => onChange(1 + (Math.max(0, Math.min(width, e.nativeEvent.locationX)) / width) * 2),
-  });
+  const widthRef = useRef(1);
+  const leftRef = useRef(0);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+  const setFromX = (x: number): void => {
+    const w = widthRef.current || 1;
+    onChangeRef.current(1 + (Math.max(0, Math.min(w, x)) / w) * 2);
+  };
+  const setFromXRef = useRef(setFromX);
+  setFromXRef.current = setFromX;
+  const responder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onStartShouldSetPanResponderCapture: () => true,
+      onMoveShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponderCapture: () => true,
+      onPanResponderTerminationRequest: () => false,
+      onPanResponderGrant: (e, g) => {
+        // page-left of the track = touch page-x minus its offset within the track.
+        leftRef.current = g.x0 - e.nativeEvent.locationX;
+        setFromXRef.current(e.nativeEvent.locationX);
+      },
+      onPanResponderMove: (_e, g) => setFromXRef.current(g.moveX - leftRef.current),
+    }),
+  ).current;
   const pct = ((value - 1) / 2) * 100;
   return (
-    <View style={s.slider} onLayout={e => setWidth(e.nativeEvent.layout.width)} {...responder.panHandlers}>
-      <View style={s.sliderTrack} />
-      <View style={[s.sliderFill, {width: `${pct}%`}]} />
-      <View style={[s.sliderThumb, {left: `${pct}%`}]} />
+    <View style={s.slider} onLayout={e => { widthRef.current = e.nativeEvent.layout.width; }} {...responder.panHandlers}>
+      <View style={s.sliderTrack} pointerEvents="none" />
+      <View style={[s.sliderFill, {width: `${pct}%`}]} pointerEvents="none" />
+      <View style={[s.sliderThumb, {left: `${pct}%`}]} pointerEvents="none" />
     </View>
   );
 }
@@ -528,6 +737,7 @@ const s = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
   },
+  headerSpacer: {width: 64},
   cancel: {color: colors.textSecondary, fontSize: 16},
   headerTitle: {color: colors.textPrimary, fontSize: 16, fontWeight: fweight.semibold},
   addPill: {backgroundColor: colors.accent, borderRadius: radius.pill, paddingHorizontal: 16, paddingVertical: 7},
@@ -573,6 +783,10 @@ const s = StyleSheet.create({
   toolGlyph: {color: colors.textSecondary, fontSize: 20},
   rotateBtn: {width: 42, height: 36, borderRadius: 9, backgroundColor: colors.surface, alignItems: 'center', justifyContent: 'center'},
   rotateGlyph: {color: colors.textPrimary, fontSize: 18},
+
+  stageNote: {color: colors.textMuted, fontSize: 12.5, lineHeight: 18},
+  recropBtn: {alignSelf: 'flex-start'},
+  recropText: {color: colors.accent, fontSize: 14, fontWeight: fweight.semibold},
 
   slider: {flex: 1, height: 32, justifyContent: 'center'},
   sliderTrack: {height: 4, borderRadius: 2, backgroundColor: colors.border},

@@ -73,54 +73,59 @@ export function fmtKB(bytes: number): string {
 
 // ── transform + downsample: sample a cached RGBA source square into a res×res RGBA buffer ─────────
 //
-// Replaces the design's drawSquare→getImageData. `src` is a `srcSize`×`srcSize` RGBA buffer (the
-// photo stretched to a square by the native decoder). We map each output pixel back through the
-// inverse frame transform and sample the source; `supersample` averages an N×N footprint for a
-// cheap area-downsample (N=1 is the fast path used during live dragging).
+// Replaces the design's drawSquare→getImageData. `src` is the FULL photo as a srcW×srcH RGBA buffer
+// (the native decoder scales the whole photo down, no crop — the framing happens here). It's a real
+// cover-with-pan cropper: at zoom 1 the square viewport shows a centred square that COVERS (the
+// photo's shorter side fills), and pan (`panX`/`panY`, a fraction of the photo) slides that square
+// along the overflowing longer axis; zoom tightens the viewport further. `supersample` averages an
+// N×N footprint for a cheap area-downsample (N=1 is the fast path used during live dragging).
 export function transformDownsample(
   src: Uint8Array,
-  srcSize: number,
+  srcW: number,
+  srcH: number,
   t: Transform,
   res: number,
   supersample = 2,
 ): Uint8ClampedArray {
   const out = new Uint8ClampedArray(res * res * 4);
   const zoom = t.zoom > 0 ? t.zoom : 1;
-  const theta = ((t.rot % 4) * Math.PI) / 2;
+  const theta = ((((t.rot % 4) + 4) % 4) * Math.PI) / 2;
   const cos = Math.round(Math.cos(theta));
   const sin = Math.round(Math.sin(theta));
-  // Pan is clamped to the same bound the design uses: (zoom-1)·V·0.5, expressed in output space.
-  const maxPan = ((zoom - 1) * res) / 2;
-  const px = Math.max(-maxPan, Math.min(maxPan, t.panX * res));
-  const py = Math.max(-maxPan, Math.min(maxPan, t.panY * res));
-  const n = Math.max(1, Math.floor(supersample));
+  // Visible source square side (source px): shorter side at zoom 1, tighter as you zoom in.
+  const visSide = Math.min(srcW, srcH) / zoom;
+  const halfV = visSide / 2;
+  // Viewport centre in source px, driven by pan (a fraction of the photo), clamped so the square
+  // stays inside the photo — this is what lets you slide along the overflowing axis at zoom 1.
+  const cx = Math.max(halfV, Math.min(srcW - halfV, srcW / 2 + t.panX * srcW));
+  const cy = Math.max(halfV, Math.min(srcH - halfV, srcH / 2 + t.panY * srcH));
+  // Supersample count: `supersample <= 0` means AUTO — pick ~one sample per source pixel the output
+  // pixel covers (visSide/res), capped, so a large downsample is properly area-averaged instead of
+  // point-sampled (which aliases into a noisy/degraded pixel-art). Callers pass 1 for the fast drag
+  // path and 0 (auto) for the settled/final render.
+  const n =
+    supersample <= 0
+      ? Math.max(1, Math.min(4, Math.round(visSide / res)))
+      : Math.max(1, Math.floor(supersample));
   const step = 1 / n;
-  const half = res / 2;
   for (let oy = 0; oy < res; oy++) {
     for (let ox = 0; ox < res; ox++) {
       let ar = 0;
       let ag = 0;
       let ab = 0;
       let hit = 0;
-      for (let sy = 0; sy < n; sy++) {
-        for (let sx = 0; sx < n; sx++) {
-          // Output canvas coordinate (pixel-centred within the supersample grid).
-          const cx = ox + (sx + 0.5) * step;
-          const cy = oy + (sy + 0.5) * step;
-          // Undo translate(center+pan) → rotate(θ) → scale(zoom), then map to source UV.
-          let lx = cx - half - px;
-          let ly = cy - half - py;
-          // inverse rotation R(-θ): [cos, sin; -sin, cos]
-          const rx = cos * lx + sin * ly;
-          const ry = -sin * lx + cos * ly;
-          lx = rx / zoom;
-          ly = ry / zoom;
-          const u = lx / res + 0.5;
-          const v = ly / res + 0.5;
-          if (u < 0 || u >= 1 || v < 0 || v >= 1) continue; // outside → black (design fills black)
-          const sxp = Math.min(srcSize - 1, (u * srcSize) | 0);
-          const syp = Math.min(srcSize - 1, (v * srcSize) | 0);
-          const so = (syp * srcSize + sxp) * 4;
+      for (let syi = 0; syi < n; syi++) {
+        for (let sxi = 0; sxi < n; sxi++) {
+          // Normalised offset within the viewport square: -0.5 … +0.5.
+          const nu = (ox + (sxi + 0.5) * step) / res - 0.5;
+          const nv = (oy + (syi + 0.5) * step) / res - 0.5;
+          // Rotate the sample offset (90° steps), then map into source px.
+          const ru = cos * nu - sin * nv;
+          const rv = sin * nu + cos * nv;
+          const sxp = cx + ru * visSide;
+          const syp = cy + rv * visSide;
+          if (sxp < 0 || sxp >= srcW || syp < 0 || syp >= srcH) continue; // outside → black
+          const so = ((syp | 0) * srcW + (sxp | 0)) * 4;
           ar += src[so]!;
           ag += src[so + 1]!;
           ab += src[so + 2]!;
@@ -129,8 +134,6 @@ export function transformDownsample(
       }
       const o = (oy * res + ox) * 4;
       if (hit > 0) {
-        // Only in-bounds sub-samples contribute; a pixel straddling the edge blends toward the black
-        // it was seeded with, matching the canvas reference's black backdrop bleeding into edges.
         out[o] = ar / hit;
         out[o + 1] = ag / hit;
         out[o + 2] = ab / hit;
@@ -243,7 +246,17 @@ function diffuse(buf: Float32Array, res: number, x: number, y: number, er: numbe
  * reference `pixelate()` minus the canvas draw/read. Returns the palette + per-pixel indices.
  */
 export function quantise(data: Uint8ClampedArray | Uint8Array, res: number, colours: number, mode: Dither): PixelResult {
-  const pal = medianCut(data, colours);
+  return quantiseWithPalette(data, res, medianCut(data, colours), mode);
+}
+
+/**
+ * Dither a res×res RGBA buffer against a PROVIDED palette (skips median-cut). Used on the composer's
+ * interactive path: during a pan/zoom gesture we reuse the palette from the last settled render, so
+ * every drag frame avoids the costly median-cut and only re-maps pixels. The palette is refreshed
+ * when the gesture settles or a control changes.
+ */
+export function quantiseWithPalette(data: Uint8ClampedArray | Uint8Array, res: number, pal: number[][], mode: Dither): PixelResult {
+  const colours = pal.length;
   const idx = new Uint8Array(res * res);
   let x: number;
   let y: number;
@@ -311,16 +324,32 @@ export function quantise(data: Uint8ClampedArray | Uint8Array, res: number, colo
   return {res, colours, palette: pal, indices: idx};
 }
 
-/** Full pipeline: source RGBA square → framed, downsampled, quantised, dithered indexed image. */
+/** Full pipeline: full photo RGBA → framed, downsampled, quantised, dithered indexed image. */
 export function pixelate(
   src: Uint8Array,
-  srcSize: number,
+  srcW: number,
+  srcH: number,
   t: Transform,
   res: number,
   colours: number,
   mode: Dither,
   supersample = 2,
 ): PixelResult {
-  const data = transformDownsample(src, srcSize, t, res, supersample);
+  const data = transformDownsample(src, srcW, srcH, t, res, supersample);
   return quantise(data, res, colours, mode);
+}
+
+/** Like `pixelate` but against a fixed palette (skips median-cut) — the interactive drag fast path. */
+export function pixelateWithPalette(
+  src: Uint8Array,
+  srcW: number,
+  srcH: number,
+  t: Transform,
+  res: number,
+  pal: number[][],
+  mode: Dither,
+  supersample = 1,
+): PixelResult {
+  const data = transformDownsample(src, srcW, srcH, t, res, supersample);
+  return quantiseWithPalette(data, res, pal, mode);
 }

@@ -1,4 +1,4 @@
-import {finalizeEvent, generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
+import {finalizeEvent, generateSecretKey, getPublicKey} from 'nostr-tools/pure';
 import {BlindSigner, BlindTokensExhausted, type BlindSignerDeps} from './blindSigner';
 import {setActiveCommunityKey} from './communityKey';
 import {setBytesPerToken} from './tokenCost';

@@ -1245,6 +1245,10 @@ function App(): React.JSX.Element {
       }
       void manager.disconnect();
     };
+  // Mount-once bootstrap: owns the in-process Tor daemon and every app-lifetime subscription.
+  // handleDeepLink is a stable useCallback([]) read at subscribe time; deliberately not a dep so
+  // this effect can never re-run (a re-run would tear down and restart Tor mid-session).
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleLoadCommunities = useCallback(async () => {

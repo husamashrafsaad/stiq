@@ -31,15 +31,16 @@ interface StiqImageNative {
     sha256: string;
     thumb: {width: number; height: number; rgbaBase64: string};
   }>;
-  /** Decode + center-crop-cover + area-scale to a square res×res RGBA buffer (Stiq Pictures). */
-  pixels(base64: string, res: number): Promise<{size: number; rgbaBase64: string}>;
+  /** Decode + scale the WHOLE photo (no crop) to a width×height RGBA buffer (Stiq Pictures). */
+  pixels(base64: string, maxSide: number): Promise<{width: number; height: number; rgbaBase64: string}>;
   /** Save a base64 PNG to the device Pictures collection (Stiq Pictures viewer "Save PNG"). */
   savePng(pngBase64: string, name: string): Promise<boolean>;
 }
 
-/** A square RGBA source buffer for the pixel engine. */
-export interface RgbaSquare {
-  size: number;
+/** A full-photo RGBA source buffer for the pixel engine (framed by the JS cropper). */
+export interface RgbaImage {
+  width: number;
+  height: number;
   rgba: Uint8Array;
 }
 
@@ -55,8 +56,8 @@ export interface MediaService {
   canUpload(): boolean;
   /** Sanitize + re-encode + hash + BlurHash an image (native StiqImage). */
   processImage(base64: string): Promise<ProcessedImage>;
-  /** Decode a picked photo to a square RGBA buffer for the Stiq Pictures pixel engine. */
-  getPixels(base64: string, res: number): Promise<RgbaSquare>;
+  /** Decode a picked photo to a full-photo RGBA buffer for the Stiq Pictures pixel engine. */
+  getPixels(base64: string, maxSide: number): Promise<RgbaImage>;
   /** Save a base64 PNG to the device Pictures collection; resolves true on success. */
   savePng(pngBase64: string, name: string): Promise<boolean>;
   /** Process then upload to the configured Blossom host over Tor; returns NIP-94 imeta. */
@@ -101,13 +102,13 @@ export function createMediaService(manager: TorManager): MediaService {
     };
   };
 
-  const getPixels = async (base64: string, res: number): Promise<RgbaSquare> => {
+  const getPixels = async (base64: string, maxSide: number): Promise<RgbaImage> => {
     const native = stiqImage();
     if (!native) {
       throw new Error('StiqImage native module not linked');
     }
-    const r = await native.pixels(base64, res);
-    return {size: r.size, rgba: base64ToBytes(r.rgbaBase64)};
+    const r = await native.pixels(base64, maxSide);
+    return {width: r.width, height: r.height, rgba: base64ToBytes(r.rgbaBase64)};
   };
 
   const savePng = async (pngBase64: string, name: string): Promise<boolean> => {

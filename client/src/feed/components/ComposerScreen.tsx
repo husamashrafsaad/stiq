@@ -423,8 +423,26 @@ export function ComposerScreen({
       return;
     }
     if (saveTimer.current) clearTimeout(saveTimer.current);
-    if (edRef.current) edRef.current.requestMarkdown(doPublish);
-    else doPublish(content);
+    // The flush round-trips to the RichEditor WebView, which can (a) call back with an EMPTY body
+    // if the bridge is mid-race, or (b) never call back at all. Either would silently drop the post
+    // — no submit, no Posting overlay. So: fall back to the last debounced editor state (`content`,
+    // already known non-empty by the step-1 gate) when the flush is empty, and arm a timeout that
+    // publishes that same state if the callback never fires. A `settled` latch makes whichever path
+    // wins the only one that submits.
+    let settled = false;
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (body: string): void => {
+      if (settled) return;
+      settled = true;
+      if (flushTimer) clearTimeout(flushTimer);
+      doPublish(body.trim() ? body : content);
+    };
+    if (edRef.current) {
+      edRef.current.requestMarkdown(finish);
+      flushTimer = setTimeout(() => finish(content), 500);
+    } else {
+      finish(content);
+    }
   };
 
   const resetToFresh = (): void => {
@@ -590,33 +608,25 @@ export function ComposerScreen({
                   </Text>
                 </Animated.View>
 
-                {/* Insert bar — Link / Embed (and optional Voice, CW) reachable without a selection. */}
+                {/* Insert bar — ICON-ONLY chips (Link · Embed · Audio · Picture) so the audio and
+                    picture options stay clear and all fit one row without wrapping off-screen. Paste
+                    lives in the selection bubble (Copy/Cut/Paste), not here. */}
                 <View style={s.insertBar}>
                   <Text style={s.insertLabel}>Insert</Text>
-                  <Pressable style={s.insertChip} onPress={openLinkDialog}>
-                    <Icon name="🔗" size={15} />
-                    <Text style={s.insertChipText}>Link</Text>
+                  <Pressable style={s.insertChip} accessibilityLabel="Insert link" onPress={openLinkDialog}>
+                    <Icon name="🔗" size={19} />
                   </Pressable>
-                  <Pressable style={s.insertChip} onPress={() => setSavedPickerOpen(true)}>
-                    <Icon name="🔖" size={15} />
-                    <Text style={s.insertChipText}>Embed</Text>
-                  </Pressable>
-                  {/* Paste at the caret — reachable with no selection (the selection bubble is hidden
-                      then). Reads the OS clipboard on the RN side and inserts it as plain text. */}
-                  <Pressable style={s.insertChip} onPress={() => edRef.current?.paste()}>
-                    <Icon name="📋" size={15} />
-                    <Text style={s.insertChipText}>Paste</Text>
+                  <Pressable style={s.insertChip} accessibilityLabel="Embed a saved post" onPress={() => setSavedPickerOpen(true)}>
+                    <Icon name="🔖" size={19} />
                   </Pressable>
                   {allowVoice && (
-                    <Pressable style={s.insertChip} onPress={() => setVoiceOpen(true)}>
-                      <Icon name="🎙️" size={15} />
-                      <Text style={s.insertChipText}>Voice</Text>
+                    <Pressable style={s.insertChip} accessibilityLabel="Record audio" onPress={() => setVoiceOpen(true)}>
+                      <Icon name="🎙️" size={19} />
                     </Pressable>
                   )}
                   {pictureRules.allow && (
-                    <Pressable style={s.insertChip} onPress={() => setPictureOpen(true)}>
-                      <Icon name="🖼️" size={15} />
-                      <Text style={s.insertChipText}>Picture</Text>
+                    <Pressable style={s.insertChip} accessibilityLabel="Add picture" onPress={() => setPictureOpen(true)}>
+                      <Icon name="🖼️" size={19} />
                     </Pressable>
                   )}
                 </View>
@@ -978,18 +988,18 @@ const s = StyleSheet.create({
     backgroundColor: colors.surface,
   },
   insertLabel: {fontSize: 10, fontWeight: '700', letterSpacing: 0.9, color: colors.textMuted, marginRight: 2},
+  // Icon-only chips: square-ish, centered, comfortable 36px touch target.
   insertChip: {
-    flexDirection: 'row',
+    minWidth: 44,
+    height: 36,
     alignItems: 'center',
-    gap: 7,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
+    justifyContent: 'center',
+    paddingHorizontal: 10,
     borderRadius: radius.md,
     backgroundColor: colors.surfaceAlt,
     borderWidth: 1,
     borderColor: colors.border,
   },
-  insertChipText: {color: colors.textSecondary, fontSize: 14, fontWeight: '500'},
 
   // Details step
   detailsScroll: {paddingHorizontal: 16, paddingTop: 12, paddingBottom: 48},
