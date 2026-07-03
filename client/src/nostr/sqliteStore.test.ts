@@ -26,6 +26,10 @@ class FakeSqliteDb implements SqliteDb {
       this.rows.set(id, JSON.parse(params[7] as string) as Event); // params[7] = raw event JSON
       return {rows: {_array: []}, rowsAffected: 1};
     }
+    if (sql.startsWith('DELETE FROM events WHERE id')) {
+      const removed = this.rows.delete(params[0] as string);
+      return {rows: {_array: []}, rowsAffected: removed ? 1 : 0};
+    }
     if (sql.startsWith('DELETE FROM events')) {
       this.rows.clear();
       return none;
@@ -43,6 +47,10 @@ class FakeSqliteDb implements SqliteDb {
     }
     if (sql.includes('SELECT 1 FROM events WHERE id')) {
       return {rows: {_array: this.rows.has(params[0] as string) ? [{}] : []}, rowsAffected: 0};
+    }
+    if (sql.includes('SELECT kind FROM events WHERE id')) {
+      const e = this.rows.get(params[0] as string);
+      return {rows: {_array: e ? [{kind: e.kind}] : []}, rowsAffected: 0};
     }
     if (sql.includes('WHERE id = ?')) {
       const e = this.rows.get(params[0] as string);
@@ -245,5 +253,61 @@ describe('SqliteEventStore memory-first mirror', () => {
     expect(db.closed).toBe(false);
     store.close();
     expect(db.closed).toBe(true);
+  });
+});
+
+describe('SqliteEventStore.remove (gift-wrap pruning, finding #3)', () => {
+  it('removes a WARM event: durable row + RAM mirror gone, versionOf bumps, size shrinks', () => {
+    const db = new FakeSqliteDb();
+    const store = new SqliteEventStore(db);
+    store.save(ev('a', 1059));
+    store.save(ev('b', 1059));
+    store.query({kinds: [1059]}); // warm the bucket so 'a' is in the RAM mirror
+    const v = store.versionOf([1059]);
+
+    expect(store.remove('a')).toBe(true);
+    expect(store.versionOf([1059])).toBe(v + 1); // per-kind counter moved → caches recompute
+    expect(store.has('a')).toBe(false);
+    expect(store.getById('a')).toBeUndefined();
+    expect(store.query({kinds: [1059]}).map(e => e.id)).toEqual(['b']); // mirror updated, no re-SELECT
+    expect(store.size()).toBe(1);
+  });
+
+  it('removes a COLD event (kind never warmed): resolves the kind first so versionOf STILL bumps', () => {
+    // Seed the durable file, then reopen with a FRESH store that has warmed nothing — the event is
+    // only on disk, not in the RAM mirror. remove() must look the kind up before deleting, because
+    // versionOf() sums per-kind counters ONLY: a global-only bump would leave every versionOf-keyed
+    // cache (feed/overlay/channels) serving the removed event forever.
+    const db = new FakeSqliteDb();
+    const seed = new SqliteEventStore(db);
+    seed.save(ev('a', 1059));
+
+    const store = new SqliteEventStore(db); // cold: byId/byKind empty, nothing warmed
+    const v = store.versionOf([1059]);
+
+    expect(store.remove('a')).toBe(true);
+    expect(store.versionOf([1059])).toBe(v + 1); // the cold path still bumps the PER-KIND counter
+    expect(store.has('a')).toBe(false);
+    expect(store.query({kinds: [1059]})).toEqual([]); // a later warm doesn't resurrect it
+    expect(store.size()).toBe(0);
+  });
+
+  it('returns false (and bumps nothing) for a missing id', () => {
+    const store = new SqliteEventStore(new FakeSqliteDb());
+    store.save(ev('a', 1059));
+    const v = store.versionOf([1059]);
+    const g = store.version();
+    expect(store.remove('nope')).toBe(false);
+    expect(store.versionOf([1059])).toBe(v);
+    expect(store.version()).toBe(g);
+    expect(store.size()).toBe(1);
+  });
+
+  it('propagates through SwappableEventStore so wrapped versionOf advances on remove', () => {
+    const wrap = new SwappableEventStore(new SqliteEventStore(new FakeSqliteDb()));
+    wrap.save(ev('a', 1059));
+    const v = wrap.versionOf([1059]);
+    expect(wrap.remove('a')).toBe(true);
+    expect(wrap.versionOf([1059])).toBeGreaterThan(v); // the on-device composition invalidates too
   });
 });

@@ -166,6 +166,42 @@ export class SqliteEventStore implements EventStore {
     return changed;
   }
 
+  /**
+   * Delete one event by id: durable SQL DELETE + in-memory mirror removal + version bump, so upstream
+   * caches invalidate exactly as they do on save(). Used to prune permanently-undecryptable gift wraps
+   * that have aged past the NIP-59 backdating window (AppRuntime.pruneStaleWraps, finding #3). Returns
+   * false when the id wasn't present. A cold (un-warmed) kind still deletes AND invalidates correctly:
+   * the kind is resolved with a single-row SELECT before the DELETE, because versionOf() sums PER-KIND
+   * counters only — a global-only bump would silently leave every versionOf-keyed cache (feed/overlay/
+   * channels) serving the removed event. `_size` is kept accurate only when the row actually existed
+   * (rowsAffected), so a reopened file's count never drifts.
+   */
+  remove(id: string): boolean {
+    // Resolve the kind BEFORE deleting: from the RAM mirror when warm, else a single-row lookup.
+    const cached = this.byId.get(id);
+    let kind = cached?.kind;
+    if (kind === undefined) {
+      const row = this.db.execute('SELECT kind FROM events WHERE id = ?;', [id]).rows._array[0] as
+        | {kind: number}
+        | undefined;
+      kind = row?.kind;
+    }
+    const res = this.db.execute('DELETE FROM events WHERE id = ?;', [id]);
+    const removed = res.rowsAffected > 0;
+    if (!removed) return false;
+    this._size = Math.max(0, this._size - 1);
+    this.byId.delete(id);
+    if (kind !== undefined) {
+      this.byKind.get(kind)?.delete(id);
+      this.bumpKind(kind); // per-kind bump — the counter versionOf() actually reads
+    } else {
+      // Defensive: unreachable when rowsAffected > 0 (the pre-DELETE lookup must have seen the row),
+      // but never let a successful delete go completely unsignalled.
+      this._globalVersion++;
+    }
+    return true;
+  }
+
   has(id: string): boolean {
     if (this.byId.has(id)) return true;
     return this.db.execute('SELECT 1 FROM events WHERE id = ?;', [id]).rows._array.length > 0;

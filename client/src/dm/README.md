@@ -5,9 +5,15 @@ wrap (kind 1059) is signed by an **ephemeral** key, so the relay and any observe
 the sender — only the recipient's key opens it.
 
 - `dm.ts` — `sealDM(senderSK, recipientPub, text)` → kind-1059 wrap; `openDM(wrap, mySK)` →
-  `{sender, text}`; `readInbox(wraps, mySK)` decrypts only our wraps (others throw and are
-  skipped). Decrypted plaintext is **never persisted** — only the sealed wraps live in the
-  cache (PLAN.md §4.1); they decrypt in memory on demand.
+  `{sender, text}`; `readInbox(wraps, mySK, cache?)` decrypts only our wraps (others are
+  reported in `failedIds` for age-based pruning, not thrown) and returns `{messages, failedIds}`.
+  A `ConversationKeyCache` (`makeConversationKeyCache()`) memoises the per-sender NIP-44 inner-seal
+  conversation key so a repeat sender derives its ECDH once, not per wrap (efficiency finding #2);
+  the outer wrap key stays per-wrap (ephemeral). Production drives `decryptInboxChunk` directly so
+  it can re-enter the key guard and yield the JS thread between 32-wrap chunks (finding #1).
+  Decrypted plaintext is **never persisted** — only the sealed wraps live in the cache (PLAN.md
+  §4.1); they decrypt in memory on demand. The persisted *negative* cache holds only public wrap
+  ids proven undecryptable-for-us (finding #4), never plaintext.
 - `nip13.ts` — `mineEvent(event, difficulty)` mines a `nonce` tag to the target leading-zero
   bits; `countLeadingZeroBits`. This is how a sender pays the relay's DM proof-of-work gate
   (the §4.1 resolution; the relay verifies it in `relay/internal/membership/pow.go`).

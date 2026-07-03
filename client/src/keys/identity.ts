@@ -10,7 +10,15 @@ import {v2 as nip44} from 'nostr-tools/nip44';
 import {bytesToBase64, base64ToBytes} from '../util/base64';
 import {bytesToHex} from '../util/hex';
 import {KeyStore, type SecureKeyStore, type SecureStorage, type UnsignedEvent} from './keystore';
-import {createDmSeal, createDmReactionSeal, mineGiftWrap, readInbox, type DirectMessage} from '../dm/dm';
+import {
+  createDmSeal,
+  createDmReactionSeal,
+  mineGiftWrap,
+  decryptInboxChunk,
+  makeConversationKeyCache,
+  type ConversationKeyCache,
+  type InboxDecryptResult,
+} from '../dm/dm';
 import {DM_POW_DIFFICULTY} from '../config';
 import {buildKeyDelivery, unwrapKeyFromSender} from '../channels/groupCrypto';
 import {buildEncryptedProfileEvent} from '../profile/identityDoc';
@@ -118,9 +126,39 @@ export class Identity {
     return mineGiftWrap(seal, peerPubkey, DM_POW_DIFFICULTY);
   }
 
-  /** Decrypt the gift wraps addressed to us into messages. Plaintext stays in memory. */
-  readInbox(wraps: Event[]): Promise<DirectMessage[]> {
-    return this.store.useSecretKey(sk => readInbox(wraps, sk));
+  /**
+   * Decrypt the gift wraps addressed to us into messages (plaintext stays in memory). Chunked to keep
+   * the single JS thread responsive (finding #1): the raw secret key is read + scrubbed ONCE PER CHUNK
+   * (via useSecretKey) and the loop yields the event loop between chunks, so the key is never resident
+   * across a yield and a large historical backlog no longer freezes startup. `onChunk`, if given,
+   * fires with the messages so far after each chunk so conversations can stream in. `cache` (a
+   * per-identity {@link ConversationKeyCache}) is reused across chunks and across calls so repeat
+   * senders derive their inner-seal key once (finding #2).
+   */
+  async readInbox(
+    wraps: Event[],
+    cache: ConversationKeyCache,
+    onChunk?: (messagesSoFar: InboxDecryptResult['messages']) => void,
+  ): Promise<InboxDecryptResult> {
+    const out: InboxDecryptResult = {messages: [], failedIds: []};
+    let i = 0;
+    while (i < wraps.length) {
+      // One key-guard entry per chunk: sk lives only for this synchronous slice, then is scrubbed.
+      i = await this.store.useSecretKey(sk => decryptInboxChunk(wraps, i, sk, cache, out));
+      if (i < wraps.length) {
+        if (onChunk) onChunk([...out.messages].sort((a, b) => b.createdAt - a.createdAt));
+        await new Promise<void>(resolve => setTimeout(resolve, 0)); // yield between chunks
+      }
+    }
+    out.messages.sort((a, b) => b.createdAt - a.createdAt);
+    return out;
+  }
+
+  /** A fresh conversation-key cache for {@link readInbox}. Holds only derived per-peer keys (never the
+   *  raw secret key), so the caller may retain it across refreshes and MUST clear() it on identity
+   *  change / duress. */
+  newConversationKeyCache(): ConversationKeyCache {
+    return makeConversationKeyCache();
   }
 
   /**

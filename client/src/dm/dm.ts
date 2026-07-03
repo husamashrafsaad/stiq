@@ -8,7 +8,7 @@
  * Decrypted plaintext is never persisted (PLAN.md §4.1): only the sealed gift wraps live in
  * the cache; `readInbox` decrypts them in memory on demand.
  */
-import {wrapEvent, unwrapEvent} from 'nostr-tools/nip17';
+import {wrapEvent} from 'nostr-tools/nip17';
 import {createRumor, createSeal} from 'nostr-tools/nip59';
 import {finalizeEvent, generateSecretKey, getPublicKey} from 'nostr-tools/pure';
 import type {Event} from 'nostr-tools/pure';
@@ -199,15 +199,87 @@ export async function mineGiftWrap(
   return finalizeEvent(unsigned, ephemeralSecretKey);
 }
 
-/** Open a gift wrap addressed to us. Throws if it is not decryptable with our key. */
-export function openDM(wrap: Event, recipientSecretKey: Uint8Array): DirectMessage {
-  const rumor = unwrapEvent(wrap, recipientSecretKey);
+/** The two nested rumor/seal shapes we recover from an unwrap, as nostr-tools' nip44Decrypt yields. */
+interface UnsignedRumor {
+  id: string;
+  pubkey: string;
+  created_at: number;
+  kind: number;
+  tags: string[][];
+  content: string;
+}
+
+/**
+ * NIP-44 conversation-key cache (audit finding #2). Deriving a conversation key is one pure-JS
+ * secp256k1 ECDH — the single slowest step of a DM unwrap on Hermes. Under NIP-59 the OUTER wrap is
+ * signed by a throwaway ephemeral key (unique per wrap → uncacheable), but the INNER seal is signed
+ * by the sender's REAL pubkey, which recurs across every message from that peer. Caching the seal's
+ * `getConversationKey(mySecKey, senderPubkey)` collapses a busy thread's per-message ECDH down to one
+ * per distinct sender.
+ *
+ * The cache holds ONLY derived per-peer conversation keys — never the raw identity secret key, so it
+ * is safe to hold in memory across the transient key guard (the sk is passed in per lookup and
+ * scrubbed by the guard as usual). It is keyed by sender pubkey and bound to one identity; callers
+ * MUST {@link clear} it when the identity changes (community switch / duress) so no key derived under
+ * one identity ever survives into another. Reuse the same instance across refreshes for the cache to
+ * actually hit.
+ */
+export class ConversationKeyCache {
+  private readonly keys = new Map<string, Uint8Array>();
+
+  /**
+   * Conversation key for `peerPubkey`: derived once via ECDH with `sk` (which the caller holds
+   * transiently under the key guard), then served from the map. Passing `sk` per call — rather than
+   * retaining it — keeps the raw key out of this long-lived object.
+   */
+  get(peerPubkey: string, sk: Uint8Array): Uint8Array {
+    let key = this.keys.get(peerPubkey);
+    if (!key) {
+      key = nip44.utils.getConversationKey(sk, peerPubkey);
+      this.keys.set(peerPubkey, key);
+    }
+    return key;
+  }
+
+  /** Number of distinct peer keys derived so far — lets tests assert the cache is doing its job. */
+  get size(): number {
+    return this.keys.size;
+  }
+
+  /** Drop every derived key (identity change / wipe). */
+  clear(): void {
+    this.keys.clear();
+  }
+}
+
+/** A fresh, empty conversation-key cache. */
+export function makeConversationKeyCache(): ConversationKeyCache {
+  return new ConversationKeyCache();
+}
+
+/**
+ * Unwrap a NIP-59 gift wrap using a shared conversation-key cache. Mirrors nostr-tools' unwrapEvent
+ * (outer wrap decrypt → seal → inner rumor decrypt) but reuses the SENDER's cached conversation key
+ * for the inner seal decrypt (finding #2). The outer decrypt still derives a fresh key per wrap
+ * because the wrap pubkey is ephemeral. Throws (like unwrapEvent) if not addressed to us.
+ */
+function unwrapWithCache(wrap: Event, cache: ConversationKeyCache, sk: Uint8Array): UnsignedRumor {
+  // Outer: ephemeral wrap pubkey — one-shot, never cached.
+  const outerKey = nip44.utils.getConversationKey(sk, wrap.pubkey);
+  const seal = JSON.parse(nip44.decrypt(wrap.content, outerKey)) as UnsignedRumor;
+  // Inner: seal is signed by the sender's real pubkey — cache the conversation key per sender.
+  const innerKey = cache.get(seal.pubkey, sk);
+  return JSON.parse(nip44.decrypt(seal.content, innerKey)) as UnsignedRumor;
+}
+
+/** Turn a decrypted rumor + its wrap id into a DirectMessage (reaction vs chat message). */
+function rumorToMessage(rumor: UnsignedRumor, wrapId: string): DirectMessage {
   const eTag = rumor.tags.find(t => t[0] === 'e' && t[1])?.[1];
   // A kind-7 rumor is a REACTION targeting `eTag` (a rumor id); a kind-14 rumor is a chat message
   // whose `eTag` (if any) is a reply reference.
   if (rumor.kind === DM_REACTION_KIND) {
     return {
-      id: wrap.id,
+      id: wrapId,
       rumorId: rumor.id,
       sender: rumor.pubkey,
       text: '',
@@ -216,7 +288,7 @@ export function openDM(wrap: Event, recipientSecretKey: Uint8Array): DirectMessa
     };
   }
   return {
-    id: wrap.id,
+    id: wrapId,
     rumorId: rumor.id,
     sender: rumor.pubkey,
     text: rumor.content,
@@ -225,19 +297,71 @@ export function openDM(wrap: Event, recipientSecretKey: Uint8Array): DirectMessa
   };
 }
 
-/** Decrypt every gift wrap meant for us; silently skip those that are not. Newest first. */
-export function readInbox(wraps: Event[], recipientSecretKey: Uint8Array): DirectMessage[] {
-  const messages: DirectMessage[] = [];
-  for (const wrap of wraps) {
-    if (wrap.kind !== Kind.GiftWrap) {
-      continue;
-    }
+/** Open a gift wrap addressed to us. Throws if it is not decryptable with our key. */
+export function openDM(wrap: Event, recipientSecretKey: Uint8Array): DirectMessage {
+  return rumorToMessage(unwrapWithCache(wrap, new ConversationKeyCache(), recipientSecretKey), wrap.id);
+}
+
+/** Result of a decryption attempt, so callers can prune wraps that will never decrypt (finding #3). */
+export interface InboxDecryptResult {
+  /** Successfully decrypted messages, newest first. */
+  messages: DirectMessage[];
+  /** Wrap ids that threw on decrypt (not addressed to us / undecryptable) — safe to prune by age. */
+  failedIds: string[];
+}
+
+/**
+ * How many wraps to decrypt per key-guard entry. The caller (Identity) re-reads + scrubs the secret
+ * key once per chunk and yields the JS thread between chunks (finding #1), so this bounds both how
+ * long the raw key stays resident in RAM and how long the single Hermes thread is blocked before it
+ * can service a touch/render. 32 unwraps (≈64 ECDH) is a small, sub-frame slice on-device.
+ */
+export const DECRYPT_CHUNK = 32;
+
+/**
+ * Decrypt ONE synchronous slice of gift wraps with the raw secret key already in hand (finding #1's
+ * per-chunk key-guard re-entry; never yields, so the caller scrubs the key right after). Appends
+ * successes to `out.messages` and undecryptable ids to `out.failedIds`, and shares `cache` across
+ * chunks so a repeat sender derives its inner-seal conversation key once (finding #2). Returns the
+ * index just past the last wrap consumed (its own kind-filtered scan makes it resumable).
+ */
+export function decryptInboxChunk(
+  wraps: Event[],
+  start: number,
+  recipientSecretKey: Uint8Array,
+  cache: ConversationKeyCache,
+  out: InboxDecryptResult,
+): number {
+  let processed = 0;
+  let i = start;
+  for (; i < wraps.length && processed < DECRYPT_CHUNK; i++) {
+    const wrap = wraps[i]!;
+    if (wrap.kind !== Kind.GiftWrap) continue;
+    processed++;
     try {
-      messages.push(openDM(wrap, recipientSecretKey));
+      out.messages.push(rumorToMessage(unwrapWithCache(wrap, cache, recipientSecretKey), wrap.id));
     } catch {
-      // not addressed to us (or undecryptable) — ignore
+      // not addressed to us (or undecryptable) — record for age-based pruning, then ignore
+      out.failedIds.push(wrap.id);
     }
   }
-  messages.sort((a, b) => b.createdAt - a.createdAt);
-  return messages;
+  return i;
+}
+
+/**
+ * Decrypt every gift wrap meant for us; silently skip those that are not. Single-shot (no yielding) —
+ * used by tests and by {@link openDM}. Production DM refresh drives {@link decryptInboxChunk} directly
+ * so it can re-enter the key guard and yield between chunks; this convenience wrapper decrypts the
+ * whole batch under one already-held key. Returns messages newest-first plus the undecryptable ids.
+ */
+export function readInbox(
+  wraps: Event[],
+  recipientSecretKey: Uint8Array,
+  cache: ConversationKeyCache = new ConversationKeyCache(),
+): InboxDecryptResult {
+  const out: InboxDecryptResult = {messages: [], failedIds: []};
+  let i = 0;
+  while (i < wraps.length) i = decryptInboxChunk(wraps, i, recipientSecretKey, cache, out);
+  out.messages.sort((a, b) => b.createdAt - a.createdAt);
+  return out;
 }

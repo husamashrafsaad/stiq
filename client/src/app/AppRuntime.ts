@@ -42,9 +42,11 @@ import {reloadBlocklistFor} from '../dm/blocklist';
 import {
   LEGACY_DM_SENT,
   LEGACY_DM_REACTIONS,
+  LEGACY_DM_FAILED_WRAPS,
   LEGACY_IDENTITY_AT_ITEM,
   dmSentKey,
   dmReactionsKey,
+  dmFailedWrapsKey,
   identityAtKey,
   credTokenKey,
   credSigKey,
@@ -162,7 +164,7 @@ import {
 } from '../channels/groupCrypto';
 import {Kind} from '../nostr/events';
 import {buildConversations, attachDmReactions, type Conversation, type DmReactionRecord} from '../dm/conversations';
-import type {DirectMessage} from '../dm/dm';
+import type {DirectMessage, ConversationKeyCache} from '../dm/dm';
 import {nip19} from 'nostr-tools';
 import {MODERATOR_NPUBS, moderatorPubkeySet, isModerator} from '../moderation/moderators';
 import {
@@ -257,6 +259,15 @@ const ECHOES_BACK = new Set<number>([Kind.Post, Kind.Reaction, Kind.Comment, Kin
 
 /** How long the completed (5/5) ring lingers before the entry is dropped. */
 const CONFIRM_LINGER_MS = 1500;
+
+/**
+ * Age at which a permanently-undecryptable gift wrap becomes safe to prune from the store (finding
+ * #3). NIP-59 back-dates a wrap's created_at up to 2 days to hide send time, so a genuine wrap can
+ * legitimately arrive with a timestamp up to 2 days old; we add a 1-day safety margin (3 days total)
+ * so a real, recently-received wrap is never pruned mid-decode. Since keys never rotate, a wrap that
+ * failed to decrypt is alien forever — only its age gates removal.
+ */
+const DM_WRAP_PRUNE_AGE_SECONDS = 3 * 24 * 60 * 60;
 
 export interface AppRuntimeDeps {
   /** Hardware-backed secure storage, or null when unavailable (→ onboarding). */
@@ -422,6 +433,22 @@ export class AppRuntime {
    */
   private readonly decryptedWraps = new Map<string, DirectMessage>();
   private readonly seenWrapIds = new Set<string>();
+  /**
+   * Per-identity NIP-44 conversation-key cache (finding #2): a repeat sender's inner-seal key is
+   * derived once, not per wrap. Holds only derived per-peer keys (never the raw secret key), so it is
+   * safe to keep across refreshes; cleared with the rest of the DM caches on switch / duress.
+   */
+  private convKeyCache: ConversationKeyCache | undefined;
+  /**
+   * Persisted NEGATIVE decrypt cache (finding #4): wrap ids proven undecryptable-for-us (decoy /
+   * not-addressed-to-us). Wrap ids are public, so persisting them does NOT leak DM plaintext
+   * (PLAN.md §4.1) — only which wraps we skipped. Seeded into seenWrapIds on launch so we never
+   * re-attempt the (permanent, since keys never rotate) full-ECDH unwrap of the same alien wraps
+   * every cold start. Debounced-persisted; wiped on duress / leave.
+   */
+  private readonly failedWrapIds = new Set<string>();
+  private _failedWrapsDirty = false;
+  private _failedWrapsTimer: ReturnType<typeof setTimeout> | undefined;
   /** Cached hex pubkey, so the relay subscription plan can read it synchronously. */
   private myPubkey: string | undefined;
   /**
@@ -566,6 +593,9 @@ export class AppRuntime {
   private dmReactionsItem(): string {
     return this.activeSlotId ? dmReactionsKey(this.activeSlotId) : LEGACY_DM_REACTIONS;
   }
+  private dmFailedWrapsItem(): string {
+    return this.activeSlotId ? dmFailedWrapsKey(this.activeSlotId) : LEGACY_DM_FAILED_WRAPS;
+  }
 
   /** Kinds that buildFeed (+ buildModeratedFeed) reads from the store. */
   private static readonly FEED_KINDS = [
@@ -589,6 +619,11 @@ export class AppRuntime {
    * User-initiated paths (sendDM) call refreshInbox directly and bypass this timer.
    */
   private _refreshInboxTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** Debounce window for the coalesced sent-DM / failed-wrap persists (finding #4/#5). */
+  private static readonly DM_PERSIST_DEBOUNCE_MS = 400;
+  private _sentDmsDirty = false;
+  private _sentDmsTimer: ReturnType<typeof setTimeout> | undefined;
 
   /** Last snapshot handed out — returned as-is while a community switch is mid-flight (see getSnapshot). */
   private _lastSnapshot: AppSnapshot | undefined;
@@ -709,12 +744,25 @@ export class AppRuntime {
     await this.swapActiveStore();
     await this.loadWorkspaceState();
 
-    // Rebuild DM conversations from the active store's persisted gift wraps so messages survive a
-    // restart. (refreshInbox emits its own snapshot; falls through to emit() below when not enrolled.)
-    if (this.enrolled) {
-      await this.refreshInbox();
-    }
+    // Emit the first snapshot IMMEDIATELY — do NOT block it on the historical DM decrypt (finding #1).
+    // A large persisted gift-wrap backlog is seconds of pure-JS ECDH on the single Hermes thread; the
+    // feed/lock/onboarding UI must not wait for it. refreshInbox chunks the decrypt, yields between
+    // chunks, and re-emits as conversations materialise, so DMs stream in shortly after the app is
+    // interactive. The returned promise is retained so shutdown/tests can await full completion.
     this.emit();
+    if (this.enrolled) {
+      this._inboxReady = this.refreshInbox();
+      void this._inboxReady;
+    }
+  }
+
+  /** Resolves when the most recently kicked-off historical DM decrypt has fully drained. Tests and
+   *  the shutdown path await this to observe the complete inbox; normal UI does not need to. */
+  private _inboxReady: Promise<void> = Promise.resolve();
+
+  /** Await the in-flight (or last) historical inbox decrypt kicked off by init()/activateWorkspace(). */
+  whenInboxReady(): Promise<void> {
+    return this._inboxReady;
   }
 
   /** Read the active KeyRing slot id + community id into the in-memory namespace pointers. */
@@ -771,14 +819,41 @@ export class AppRuntime {
     this._myIdentityAt = await this.loadIdentityAt();
     await this.loadSentMessages();
     await this.loadDmReactions();
+    await this.loadFailedWraps();
+    // Fresh conversation-key cache for the newly-active identity (finding #2). A slot's keys never
+    // decrypt another slot's DMs, so it starts empty here and is repopulated as wraps decrypt.
+    this.convKeyCache = this.identity ? this.identity.newConversationKeyCache() : undefined;
     this.joinedGroups = new Set(await loadJoinedGroups(cid));
     // Hydrate the LOCAL "spaces I treat as encrypted" set so isEncryptedSpace() is synchronous and
     // outgoingSeal is fail-closed from the first render — independent of the relay's 39000.
     await loadEncryptedSpaces(cid);
   }
 
-  /** Persist the in-memory sent-message echoes so they survive an app restart. */
-  private async saveSentMessages(): Promise<void> {
+  /**
+   * Persist the in-memory sent-message echoes so they survive an app restart — DEBOUNCED (finding #5).
+   * A single sendDM previously rewrote the ENTIRE (unbounded) sent-DM history to the hardware keystore
+   * three times (optimistic echo, wrap-id adoption, delivery-status flip), plus once per later status
+   * change. The keystore write is slow and the history is rewritten whole each time, so we coalesce a
+   * burst into ONE write on a short timer. Callers that must guarantee durability before proceeding
+   * (shutdown, community switch, duress) call {@link flushSentMessages} to force it out immediately.
+   */
+  private saveSentMessages(): void {
+    this._sentDmsDirty = true;
+    if (this._sentDmsTimer !== undefined) return; // a write is already pending — coalesce
+    this._sentDmsTimer = setTimeout(() => {
+      this._sentDmsTimer = undefined;
+      void this.flushSentMessages();
+    }, AppRuntime.DM_PERSIST_DEBOUNCE_MS);
+  }
+
+  /** Force any pending debounced sent-message write out now (shutdown / switch / duress). */
+  private async flushSentMessages(): Promise<void> {
+    if (this._sentDmsTimer !== undefined) {
+      clearTimeout(this._sentDmsTimer);
+      this._sentDmsTimer = undefined;
+    }
+    if (!this._sentDmsDirty) return;
+    this._sentDmsDirty = false;
     if (!this.deps.secureStorage) return;
     try {
       const obj: Record<string, DirectMessage[]> = {};
@@ -811,6 +886,58 @@ export class AppRuntime {
       }
     } catch {
       // ignore corrupt cache
+    }
+  }
+
+  /**
+   * Restore the persisted negative decrypt cache (finding #4): wrap ids we already proved
+   * undecryptable-for-us. Keys never rotate in this design, so "undecryptable for me" is permanent —
+   * seed these into seenWrapIds so refreshInbox never re-runs the (full-ECDH) unwrap attempt on the
+   * same alien decoy wraps every launch. Public ids only; no plaintext (PLAN.md §4.1).
+   */
+  private async loadFailedWraps(): Promise<void> {
+    this.failedWrapIds.clear();
+    if (!this.deps.secureStorage) return;
+    try {
+      const raw = await this.deps.secureStorage.getItem(this.dmFailedWrapsItem());
+      if (!raw) return;
+      const ids = JSON.parse(raw) as unknown;
+      if (Array.isArray(ids)) {
+        for (const id of ids) {
+          if (typeof id === 'string') {
+            this.failedWrapIds.add(id);
+            this.seenWrapIds.add(id); // never re-attempt a known-undecryptable wrap
+          }
+        }
+      }
+    } catch {
+      // ignore corrupt cache
+    }
+  }
+
+  /** Persist the negative decrypt cache — DEBOUNCED, coalesced with the sent-DM write burst. */
+  private saveFailedWraps(): void {
+    this._failedWrapsDirty = true;
+    if (this._failedWrapsTimer !== undefined) return;
+    this._failedWrapsTimer = setTimeout(() => {
+      this._failedWrapsTimer = undefined;
+      void this.flushFailedWraps();
+    }, AppRuntime.DM_PERSIST_DEBOUNCE_MS);
+  }
+
+  /** Force any pending negative-cache write out now (shutdown / switch / duress). */
+  private async flushFailedWraps(): Promise<void> {
+    if (this._failedWrapsTimer !== undefined) {
+      clearTimeout(this._failedWrapsTimer);
+      this._failedWrapsTimer = undefined;
+    }
+    if (!this._failedWrapsDirty) return;
+    this._failedWrapsDirty = false;
+    if (!this.deps.secureStorage) return;
+    try {
+      await this.deps.secureStorage.setItem(this.dmFailedWrapsItem(), JSON.stringify([...this.failedWrapIds]));
+    } catch {
+      // best effort
     }
   }
 
@@ -2854,31 +2981,68 @@ export class AppRuntime {
     this.deps.unsubscribeGroup?.(groupId);
   }
 
-  /** Decrypt cached gift wraps into conversations (plaintext stays in memory). */
+  /**
+   * Decrypt cached gift wraps into conversations (plaintext stays in memory). The heavy work — a
+   * pure-JS ECDH-per-wrap unwrap on the single Hermes thread — is CHUNKED and yields the event loop
+   * between chunks (finding #1), and each chunk re-emits so conversations stream in rather than the
+   * app freezing on a large historical backlog. A repeat sender's inner-seal key is derived once via
+   * the persistent conversation-key cache (finding #2). Wraps that will never decrypt for us (decoy /
+   * not-addressed-to-us) are recorded in a persisted negative cache and pruned from the store once
+   * they age past the NIP-59 backdating window (findings #3/#4).
+   */
   async refreshInbox(): Promise<void> {
     if (!this.identity || !this.enrolled) {
       this.inbox = [];
       return;
     }
+    const cache = (this.convKeyCache ??= this.identity.newConversationKeyCache());
     // Only decrypt wraps we haven't seen before — decryption is the expensive step, and wraps are
-    // immutable, so a wrap decrypted once never needs re-decrypting (audit finding #2).
+    // immutable, so a wrap decrypted once never needs re-decrypting. seenWrapIds is seeded with the
+    // persisted negative cache on load, so known-alien decoys are skipped without any ECDH.
     const wraps = this.deps.store.query({kinds: [Kind.GiftWrap]});
     const fresh = wraps.filter(w => !this.seenWrapIds.has(w.id));
     if (fresh.length > 0) {
-      const newMessages = await this.identity.readInbox(fresh);
-      // Mark every fresh wrap seen — including undecryptable ones (not in newMessages), so we
-      // never attempt them again.
+      // Rebuild + emit as chunks land, so a large backlog materialises progressively (finding #1).
+      const onChunk = (soFar: DirectMessage[]): void => {
+        this.ingestDecrypted(soFar);
+        this.rebuildInboxFromCache();
+        this.emitDeferred();
+      };
+      const {messages, failedIds} = await this.identity.readInbox(fresh, cache, onChunk);
+      // Mark every fresh wrap seen — including undecryptable ones — so we never attempt them again.
       for (const w of fresh) this.seenWrapIds.add(w.id);
-      // Strip the relay-blind identity headers, learning each sender's name + gradient (once).
-      for (const m of newMessages) {
-        const wire = decodeGradientHeader(m.text);
-        if (wire) await this.gradients.learn(m.sender, wire, m.createdAt);
-        const {name, text} = decodeNameHeader(m.text);
-        if (name) await this.displayNames.learn(m.sender, name);
-        m.text = text;
-        this.decryptedWraps.set(m.id, m);
+      this.ingestDecrypted(messages);
+      // Persist the undecryptable ids (finding #4) and prune those aged past the backdating window
+      // (finding #3). Both operate on public wrap ids only — no plaintext leaves memory.
+      if (failedIds.length > 0) {
+        for (const id of failedIds) this.failedWrapIds.add(id);
+        this.saveFailedWraps();
       }
+      this.pruneStaleWraps();
     }
+    this.rebuildInboxFromCache();
+    this.emitDeferred();
+  }
+
+  /**
+   * Fold a batch of freshly-decrypted messages into {@link decryptedWraps}, stripping each relay-blind
+   * identity header (display name + gradient) and learning it once. Idempotent per wrap id, so a
+   * progressive `onChunk` batch and the final batch can overlap without double-processing.
+   */
+  private ingestDecrypted(messages: DirectMessage[]): void {
+    for (const m of messages) {
+      if (this.decryptedWraps.has(m.id)) continue;
+      const wire = decodeGradientHeader(m.text);
+      if (wire) void this.gradients.learn(m.sender, wire, m.createdAt);
+      const {name, text} = decodeNameHeader(m.text);
+      if (name) void this.displayNames.learn(m.sender, name);
+      m.text = text;
+      this.decryptedWraps.set(m.id, m);
+    }
+  }
+
+  /** Rebuild {@link inbox} from the decrypted-wrap cache + local sent echoes + DM reactions. */
+  private rebuildInboxFromCache(): void {
     const all = [...this.decryptedWraps.values()];
     // Reactions (inner kind-7) are folded onto their target message, not rendered as messages.
     const chat = all.filter(m => !m.reaction);
@@ -2890,7 +3054,39 @@ export class AppRuntime {
     const me = this.myPubkey ?? '';
     for (const r of this.myDmReactions) reactions.push({sender: me, targetRumorId: r.targetRumorId, emoji: r.emoji});
     this.inbox = attachDmReactions(this.mergeSent(buildConversations(chat)), reactions, me);
-    this.emitDeferred();
+  }
+
+  /**
+   * Remove gift wraps that (a) we have proven undecryptable-for-us and (b) are older than the NIP-59
+   * backdating window plus a safety margin, from the event store (finding #3). Keys never rotate, so
+   * an undecryptable wrap is permanently alien; deleting the aged ones caps the unbounded decoy /
+   * foreign-ciphertext growth that every inbox refresh and the persisted cache otherwise keep paying
+   * for. We NEVER prune a wrap newer than the backdating window (a genuine wrap could still be
+   * back-dated within it), and we drop the pruned ids from the negative cache since the store no
+   * longer holds them.
+   */
+  private pruneStaleWraps(): void {
+    if (this.failedWrapIds.size === 0 || !this.deps.store.remove) return;
+    // NIP-59 back-dates created_at up to 2 days; require an extra day of margin before we treat an
+    // undecryptable wrap as safely prunable.
+    const cutoff = Math.floor(Date.now() / 1000) - (DM_WRAP_PRUNE_AGE_SECONDS);
+    let pruned = false;
+    for (const id of this.failedWrapIds) {
+      const wrap = this.deps.store.getById(id);
+      if (!wrap) {
+        // Already gone from the store — stop tracking it.
+        this.failedWrapIds.delete(id);
+        pruned = true;
+        continue;
+      }
+      if (wrap.created_at <= cutoff) {
+        this.deps.store.remove(id);
+        this.failedWrapIds.delete(id);
+        this.seenWrapIds.delete(id); // it's gone; if it ever re-arrives it can be re-attempted
+        pruned = true;
+      }
+    }
+    if (pruned) this.saveFailedWraps();
   }
 
   /**
@@ -2967,7 +3163,10 @@ export class AppRuntime {
     const bucket = this.sentByPeer.get(peerPubkey);
     if (bucket) bucket.push(echo);
     else this.sentByPeer.set(peerPubkey, [echo]);
-    await this.saveSentMessages();
+    // Debounced persist (finding #5): the three writes in one send burst (this optimistic echo, the
+    // wrap-id adoption below, and the delivery-status flip in syncDmEcho) coalesce into ONE keystore
+    // write. dispose()/switch/duress flush it; the outbox independently persists the wrap itself.
+    this.saveSentMessages();
     await this.refreshInbox(); // show it right away
 
     let wrap: Event;
@@ -2981,7 +3180,7 @@ export class AppRuntime {
       // Sealing / PoW mining failed before the message ever reached the relay — a genuine failure
       // (there is no wrap to queue), surfaced as ✕. NOT the offline-relay case handled below.
       echo.status = 'failed';
-      await this.saveSentMessages();
+      this.saveSentMessages();
       await this.refreshInbox();
       return;
     }
@@ -2993,7 +3192,7 @@ export class AppRuntime {
     // drives the echo's final status through syncDmEcho().
     this.deps.store.save(wrap); // optimistic local copy; dedupes if the relay ever echoes it back
     echo.id = wrap.id;
-    await this.saveSentMessages();
+    this.saveSentMessages();
     await this.outbox.add(wrap);
     await this.deliver(wrap);
   }
@@ -3036,7 +3235,7 @@ export class AppRuntime {
     const echo = this.findSentEcho(event.id);
     if (!echo || echo.status === status) return;
     echo.status = status;
-    await this.saveSentMessages();
+    this.saveSentMessages();
     await this.refreshInbox();
   }
 
@@ -3128,9 +3327,11 @@ export class AppRuntime {
     if (this.switching) return; // ignore re-entrant switches (e.g. a double-tap in the switcher)
     this.switching = true;
     try {
-      // 1. FREEZE — close the live relay first, then persist the outgoing DM echoes/reactions.
+      // 1. FREEZE — close the live relay first, then FLUSH the outgoing DM echoes/reactions + negative
+      // cache (force the debounced writes out before we swap the active-slot storage keys underneath).
       await this.deps.onRelayTeardown?.();
-      await this.saveSentMessages();
+      await this.flushSentMessages();
+      await this.flushFailedWraps();
       await this.saveDmReactions();
       if (this.displayNames) await this.displayNames.flush();
       if (this.gradients) await this.gradients.flush();
@@ -3145,8 +3346,13 @@ export class AppRuntime {
       await this.swapActiveStore();
 
       // 3. REBUILD — hydrate the new workspace exactly as a cold start would, then rebuild the inbox.
+      // The historical decrypt is kicked off NON-BLOCKING (finding #1): it chunks + yields + re-emits,
+      // so the switch completes and the new community renders without waiting on the full DM backlog.
       await this.loadWorkspaceState();
-      if (this.enrolled) await this.refreshInbox();
+      if (this.enrolled) {
+        this._inboxReady = this.refreshInbox();
+        void this._inboxReady;
+      }
     } finally {
       this.switching = false;
     }
@@ -3187,6 +3393,13 @@ export class AppRuntime {
     this.myDmReactions.length = 0;
     this.decryptedWraps.clear();
     this.seenWrapIds.clear();
+    // Per-identity DM caches: dropped here, then re-seeded for the new slot by loadWorkspaceState
+    // (loadFailedWraps + a fresh conversation-key cache). Never let one identity's keys/negative-set
+    // survive into another.
+    this.failedWrapIds.clear();
+    this._failedWrapsDirty = false;
+    this.convKeyCache?.clear();
+    this.convKeyCache = undefined;
     this.inbox = [];
   }
 
@@ -3375,9 +3588,12 @@ export class AppRuntime {
       this.inbox = []; // DM wraps are wiped with the cache
       this.decryptedWraps.clear(); // drop decrypted plaintext + seen-set with the wiped cache
       this.seenWrapIds.clear();
+      this.failedWrapIds.clear(); // wipe the persisted negative decrypt cache (finding #4 security)
+      this.convKeyCache?.clear(); // drop every derived per-peer conversation key
       this.sentByPeer.clear();
       this.myDmReactions.length = 0;
-      void this.saveSentMessages();
+      void this.flushSentMessages();
+      void this.flushFailedWraps();
       void this.saveDmReactions();
     }
     this.emit();
@@ -3424,8 +3640,15 @@ export class AppRuntime {
     this.inbox = [];
     this.decryptedWraps.clear();
     this.seenWrapIds.clear();
+    this.failedWrapIds.clear(); // wipe the persisted negative decrypt cache (finding #4 security)
+    this.convKeyCache?.clear();
     this.sentByPeer.clear();
     this.myDmReactions.length = 0;
+    // Remove the persisted DM caches from secure storage so an emergency wipe leaves nothing behind.
+    void this.deps.secureStorage.removeItem(this.dmFailedWrapsItem()).catch(() => undefined);
+    void this.deps.secureStorage.removeItem(this.sentDmsItem()).catch(() => undefined);
+    this._failedWrapsDirty = false;
+    this._sentDmsDirty = false;
     this.emit();
   }
 
@@ -3838,6 +4061,8 @@ export class AppRuntime {
       this._refreshInboxTimer = undefined;
     }
     // Flush any pending debounced persists so nothing is lost on shutdown.
+    void this.flushSentMessages();
+    void this.flushFailedWraps();
     void this.displayNames.flush();
     void this.gradients.flush();
   }
