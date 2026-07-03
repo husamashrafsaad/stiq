@@ -35,6 +35,7 @@ import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {describeConnection, isOnline, type ConnectionState} from '../../connection';
 import type {Feed, FeedItem} from '../../feed/feed';
+import {resolveAuthorPubkey} from '../../blind/identity';
 import {arrangeFeed, feedTags, DEFAULT_RANKING, type SortMode, type RankingConfig} from '../../feed/sort';
 import {FeedList} from '../../feed/components/FeedList';
 import {RichText} from '../../feed/components/RichText';
@@ -1462,15 +1463,23 @@ export function MainScreen({
             onAuthorPress={onGetProfile ? pubkey => setOpenProfile(onGetProfile(pubkey)) : undefined}
             isModerator={isModerator}
             onModeratorHide={ev => {
+              // Resolve the REAL author: a blind comment is signed by a throwaway key, so ev.pubkey is
+              // NOT the person — the removal report must carry the decrypted author (matches the feed
+              // menu + moderator console, which already resolve).
+              const author = resolveAuthorPubkey(ev);
               Alert.alert('Hide this comment?', 'It will be hidden community-wide and logged in the mod log.', [
                 {text: 'Cancel', style: 'cancel'},
-                {text: 'Hide', style: 'destructive', onPress: () => onModeratePost?.(ev.id, ev.pubkey, 'hide')},
+                {text: 'Hide', style: 'destructive', onPress: () => onModeratePost?.(ev.id, author, 'hide')},
               ]);
             }}
             onModeratorHideUser={ev => {
+              // MUST resolve the real author: banning ev.pubkey would ban the per-post throwaway key,
+              // so the real author keeps posting under fresh throwaways. resolveAuthorPubkey decrypts
+              // the attribution to the actual npub (falls back to ev.pubkey for a non-blind comment).
+              const author = resolveAuthorPubkey(ev);
               Alert.alert('Hide this user?', 'All of their content will be hidden community-wide.', [
                 {text: 'Cancel', style: 'cancel'},
-                {text: 'Hide user', style: 'destructive', onPress: () => onModeratePost?.(ev.id, ev.pubkey, 'hideUser')},
+                {text: 'Hide user', style: 'destructive', onPress: () => onModeratePost?.(ev.id, author, 'hideUser')},
               ]);
             }}
             onSaveComment={ev => onToggleBookmark?.(ev.id)}
