@@ -27,10 +27,41 @@ const SALT_BYTES = 16;
 export const webcryptoSha256: HashFn = async data => sha256(data);
 
 export class PinVault {
+  /**
+   * Session cache of the stored `salt:hash` blobs, keyed by slot item. This lets a lock-screen
+   * session avoid a hardware-keystore read per PIN attempt AND stop probing a duress slot that was
+   * never configured (a `null` is cached and short-circuits {@link matches}). The PinVault is a
+   * long-lived singleton (one per AppRuntime), so the cache lives exactly for the lock session.
+   *
+   * SECURITY: this caches ONLY the already-at-hand verification blob (a salted SHA-256 of the PIN,
+   * NOT the PIN and NOT reversible), which the previous code already loaded into the JS heap on every
+   * attempt — the change is residency (whole session vs. per-attempt), not exposure of new material.
+   * No PIN, salt-less hash, or raw key is ever cached. The cache is invalidated whenever the stored
+   * blobs change ({@link setPins}, {@link clear}) so a rotated/removed PIN never verifies from stale
+   * state, and cleared on {@link forgetCached} for callers that want to drop it early.
+   */
+  private readonly storedCache = new Map<string, string | null>();
+
   constructor(
     private readonly storage: SecureStorage,
     private readonly hash: HashFn = webcryptoSha256,
   ) {}
+
+  /** Read a slot's stored blob, serving from (and populating) the session cache. */
+  private async readStored(item: string): Promise<string | null> {
+    const cached = this.storedCache.get(item);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const stored = await this.storage.getItem(item);
+    this.storedCache.set(item, stored);
+    return stored;
+  }
+
+  /** Drop the session cache (e.g. on lock, so the next unlock re-reads from the keystore). */
+  forgetCached(): void {
+    this.storedCache.clear();
+  }
 
   /**
    * Register the standard (unlock) PIN, and OPTIONALLY a distinct duress PIN.
@@ -40,20 +71,22 @@ export class PinVault {
    * when it is omitted, any previously-stored duress slot is cleared so no stale value lingers.
    */
   async setPins(standardPin: string, duressPin?: string): Promise<void> {
+    if (duressPin && standardPin === duressPin) {
+      throw new Error('standard and duress PINs must differ');
+    }
     await this.storage.setItem(STANDARD_ITEM, await this.seal(standardPin));
     if (duressPin) {
-      if (standardPin === duressPin) {
-        throw new Error('standard and duress PINs must differ');
-      }
       await this.storage.setItem(DURESS_ITEM, await this.seal(duressPin));
     } else {
       await this.storage.removeItem(DURESS_ITEM);
     }
+    // The stored blobs changed — drop any cached copies so verify() re-reads the new values.
+    this.storedCache.clear();
   }
 
   /** True once an unlock PIN exists. The duress slot is optional and not required here. */
   async isConfigured(): Promise<boolean> {
-    return (await this.storage.getItem(STANDARD_ITEM)) !== null;
+    return (await this.readStored(STANDARD_ITEM)) !== null;
   }
 
   /** Classify an entered PIN. No side effects. */
@@ -70,6 +103,7 @@ export class PinVault {
   async clear(): Promise<void> {
     await this.storage.removeItem(STANDARD_ITEM);
     await this.storage.removeItem(DURESS_ITEM);
+    this.storedCache.clear();
   }
 
   private async seal(pin: string): Promise<string> {
@@ -79,7 +113,7 @@ export class PinVault {
   }
 
   private async matches(item: string, pin: string): Promise<boolean> {
-    const stored = await this.storage.getItem(item);
+    const stored = await this.readStored(item);
     if (!stored) {
       return false;
     }

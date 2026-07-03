@@ -8,12 +8,13 @@
  * onToggleReplies, onPostComment, …) — this component never branches on protocol.
  */
 import React, {useState} from 'react';
-import {Alert, Clipboard, Modal, Pressable, StyleSheet, Text, View} from 'react-native';
+import {Alert, Modal, Pressable, StyleSheet, Text, View} from 'react-native';
+import Clipboard from '@react-native-clipboard/clipboard';
 import type {Event} from 'nostr-tools/pure';
 import {nip19} from 'nostr-tools';
 import type {SendStatus} from '../../nostr/outbox';
 import type {CommentNode} from '../../feed/thread';
-import type {GradientSpec} from '../../media/gradient';
+import {gradientSpecEqual, type GradientSpec} from '../../media/gradient';
 import type {EmojiTally} from '../reactions';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {SendProgress} from '../../feed/components/SendProgress';
@@ -29,7 +30,7 @@ import {
   relativeTime,
 } from './primitives';
 import {promotedFeedId} from '../promote';
-import {inlineVoiceSummary} from '../../feed/voice';
+import {inlineMediaSummary} from '../../feed/inlineMedia';
 
 export interface BroadcastCardProps {
   event: Event;
@@ -134,7 +135,7 @@ export const BroadcastCard = React.memo(function BroadcastCard({
 
   // The pinned post collapses to a compact bar until tapped (only the pinned post collapses).
   if (isPinned && !pinnedExpanded) {
-    const preview = inlineVoiceSummary(decodeNameHeader(event.content).text);
+    const preview = inlineMediaSummary(decodeNameHeader(event.content).text);
     return (
       <Pressable style={s.pinnedCollapsed} onPress={onTogglePinExpand}>
         <Text style={s.pinnedLabel}>📌 Pinned</Text>
@@ -236,12 +237,7 @@ export const BroadcastCard = React.memo(function BroadcastCard({
     </MessageCard>
   );
 }, (prev, next) => {
-  const a = prev.authorGradient;
-  const b = next.authorGradient;
-  const gradSame =
-    (!a && !b) ||
-    (!!a && !!b && a.type === b.type && a.angle === b.angle &&
-      a.stops.length === b.stops.length && a.stops.every((st, i) => st === b.stops[i]));
+  const gradSame = gradientSpecEqual(prev.authorGradient, next.authorGradient);
   const reactSame =
     prev.reactions.length === next.reactions.length &&
     prev.reactions.every((r, i) => {

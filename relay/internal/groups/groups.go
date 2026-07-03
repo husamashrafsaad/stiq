@@ -13,6 +13,7 @@ package groups
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 
@@ -156,7 +157,39 @@ func (s *Store) save() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.path, data, 0o600)
+	return writeFileAtomic(s.path, data, 0o600)
+}
+
+// writeFileAtomic writes data to a temp file in the target's directory, fsyncs it, then renames
+// it over the target. os.WriteFile truncates-then-writes in place, so a crash mid-write leaves a
+// half-written groups.json that bricks relay startup; rename is atomic on POSIX (the relay deploys
+// to Linux), so a reader ever sees either the old file or the complete new one. (Mirrors the same
+// helper in package membership — kept package-local to avoid a shared util dependency for two files.)
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }
 
 // ── queries (used by Phase D enforcement) ──────────────────────────────────────────────────

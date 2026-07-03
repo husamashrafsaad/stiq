@@ -1,0 +1,685 @@
+/**
+ * PictureComposer — the "Add a picture" flow (Choose → Frame → Add).
+ *
+ * Mirrors the design handoff: pick a photo (never uploaded — it stays on device), frame it (pan /
+ * zoom / rotate) on a live pixel-art preview, set an optional short label + dither, and (behind a
+ * progressive disclosure) resolution + colours. Adding does NOT post — it hands an inline picture
+ * token back to whatever is being written (like the Voice / Link inserts), so the primary button
+ * reads "Add picture", not Post.
+ *
+ * Organizer enforcement lives here: the Add button disables when the framed picture's weight exceeds
+ * the per-picture cap or the member's remaining per-period allowance (pictureRules). A live meter
+ * shows spent · this picture · remaining.
+ */
+import React, {useEffect, useMemo, useRef, useState} from 'react';
+import {
+  ActivityIndicator,
+  Image,
+  Modal,
+  PanResponder,
+  Pressable,
+  SafeAreaView,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import {launchCamera, launchImageLibrary} from 'react-native-image-picker';
+import Svg, {Circle} from 'react-native-svg';
+import {colors, radius, space, weight as fweight} from '../../ui/theme';
+import {getMediaService, type RgbaSquare} from '../../media/mediaService';
+import {indexedPngDataUri} from '../../media/png';
+import {
+  DITHER_NAME,
+  RES,
+  COLOURS,
+  IDENTITY_TRANSFORM,
+  fmtKB,
+  pixelate,
+  weight as pictureWeight,
+  type Dither,
+  type Transform,
+} from '../pixelEngine';
+import {encodeInlinePicture} from '../picture';
+import {evaluatePicture, pictureViolationMessage, type PictureRules} from '../pictureRules';
+
+/** Working source size the native decoder returns (matches the design's 384px working canvas). */
+const WORK = 384;
+
+export interface PictureComposerProps {
+  visible: boolean;
+  onClose: () => void;
+  /** Called with the finished inline token + its weight (token bytes) when the user taps Add. */
+  onAdd: (token: string, weightBytes: number) => void;
+  /** Organizer picture limits (allow / caps / allowance). */
+  rules: PictureRules;
+  /** Token bytes the member has already spent this period. */
+  spentBytes: number;
+}
+
+const DITHER_LABELS: [Dither, string][] = [
+  ['ordered', 'Ordered'],
+  ['diffusion', 'Floyd'],
+  ['atkinson', 'Atkinson'],
+  ['halftone', 'Halftone'],
+  ['none', 'Off'],
+];
+
+function sizeLabel(res: number): string {
+  return res <= 64 ? 'Small' : res <= 128 ? 'Standard' : 'High';
+}
+
+export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: PictureComposerProps): React.JSX.Element {
+  const [src, setSrc] = useState<RgbaSquare | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [transform, setTransform] = useState<Transform>(IDENTITY_TRANSFORM);
+  const [res, setRes] = useState(128);
+  const [colours, setColours] = useState(32);
+  const [dither, setDither] = useState<Dither>('ordered');
+  const [label, setLabel] = useState('');
+  const [adjustOpen, setAdjustOpen] = useState(false);
+  const [previewUri, setPreviewUri] = useState<string | null>(null);
+  const [dragging, setDragging] = useState(false);
+  // After Add: a confirmation overlay (design "Added" screen) with a preview + "Add another".
+  const [added, setAdded] = useState<{uri: string; label: string} | null>(null);
+
+  const raf = useRef<ReturnType<typeof requestAnimationFrame> | null>(null);
+  const transformRef = useRef(transform);
+  transformRef.current = transform;
+  // The pan/zoom responders are created ONCE, so they must call the LATEST render closure (fresh
+  // src/res/colours/dither) via a ref rather than a stale captured one; transform is read live from
+  // transformRef, which we update synchronously in the gesture handlers.
+  const renderRef = useRef<(fast: boolean) => void>(() => {});
+  const panBase = useRef({x: 0, y: 0});
+
+  // Offered sizes/colours are clamped by the organizer's caps.
+  const offeredRes = useMemo(() => RES.filter(r => r <= rules.maxRes), [rules.maxRes]);
+  const offeredColours = useMemo(() => COLOURS.filter(c => c <= rules.maxColours), [rules.maxColours]);
+
+  // Reset when the sheet is dismissed.
+  useEffect(() => {
+    if (!visible) {
+      setSrc(null);
+      setBusy(false);
+      setError(null);
+      setTransform(IDENTITY_TRANSFORM);
+      setRes(Math.min(128, rules.maxRes));
+      setColours(Math.min(32, rules.maxColours));
+      setDither('ordered');
+      setLabel('');
+      setAdjustOpen(false);
+      setPreviewUri(null);
+      setDragging(false);
+      setAdded(null);
+    }
+  }, [visible, rules.maxRes, rules.maxColours]);
+
+  // ── framed-picture weight + allowance gate ──
+  const framedWeight = pictureWeight(res, colours);
+  const violations = evaluatePicture(framedWeight, spentBytes, rules);
+  const over = violations.length > 0;
+  const remaining = rules.allowanceBytes > 0 ? Math.max(0, rules.allowanceBytes - spentBytes) : Infinity;
+
+  // ── render the live preview (fast path caps res during a gesture) ──
+  const renderPreview = (fast: boolean): void => {
+    const source = src;
+    if (!source) return;
+    const previewRes = fast ? Math.min(res, 64) : Math.min(res, 160);
+    const result = pixelate(source.rgba, source.size, transformRef.current, previewRes, colours, dither, fast ? 1 : 2);
+    setPreviewUri(indexedPngDataUri(result.indices, result.palette, result.res, Math.max(1, Math.round(300 / previewRes))));
+  };
+  renderRef.current = renderPreview; // always point at the freshest closure (fresh src/res/colours/dither)
+
+  const scheduleRender = (fast: boolean): void => {
+    if (raf.current) return;
+    raf.current = requestAnimationFrame(() => {
+      raf.current = null;
+      renderRef.current(fast);
+    });
+  };
+
+  // Re-render on any control change (res / colours / dither / new source).
+  useEffect(() => {
+    if (src) renderPreview(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [src, res, colours, dither]);
+
+  // Pan the frame (clamped inside pixelEngine.transformDownsample). gestureState.dx is cumulative
+  // from the grant, so we pan from the grant-time base rather than adding each frame (which would
+  // accelerate). transformRef is updated synchronously so the render reads the latest pan.
+  const pan = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: () => true,
+      onPanResponderGrant: () => {
+        panBase.current = {x: transformRef.current.panX, y: transformRef.current.panY};
+        setDragging(true);
+      },
+      onPanResponderMove: (_e, g) => {
+        const next = {...transformRef.current, panX: panBase.current.x + g.dx / 2000, panY: panBase.current.y + g.dy / 2000};
+        transformRef.current = next;
+        setTransform(next);
+        scheduleRender(true);
+      },
+      onPanResponderRelease: () => {
+        setDragging(false);
+        renderRef.current(false);
+      },
+      onPanResponderTerminate: () => setDragging(false),
+    }),
+  ).current;
+
+  const pickFrom = async (camera: boolean): Promise<void> => {
+    setError(null);
+    try {
+      const resp = camera
+        ? await launchCamera({mediaType: 'photo', includeBase64: true, quality: 0.9})
+        : await launchImageLibrary({mediaType: 'photo', includeBase64: true, quality: 0.9, selectionLimit: 1});
+      if (resp.didCancel) return;
+      const asset = resp.assets?.[0];
+      if (!asset?.base64) {
+        setError(resp.errorMessage ?? 'Could not read that photo.');
+        return;
+      }
+      setBusy(true);
+      const svc = getMediaService();
+      if (!svc) throw new Error('image module unavailable');
+      const square = await svc.getPixels(asset.base64, WORK);
+      setTransform(IDENTITY_TRANSFORM);
+      setSrc(square);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not process that photo.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const add = (): void => {
+    if (!src || over) return;
+    // Render at full resolution for the final token (the preview was capped for responsiveness).
+    const result = pixelate(src.rgba, src.size, transformRef.current, res, colours, dither, 2);
+    const token = encodeInlinePicture(result, dither, label);
+    // Token length ≈ weight(); report the exact encoded length so the allowance stays accurate.
+    const b64 = /;([A-Za-z0-9+/=]+)\]\]$/.exec(token);
+    onAdd(token, b64 ? b64[1]!.length : framedWeight);
+    // Show the "Added" confirmation (the token is already in the body); parent keeps the modal open.
+    setAdded({uri: indexedPngDataUri(result.indices, result.palette, result.res, Math.max(1, Math.min(8, Math.round(300 / result.res)))), label: label.trim() || 'Picture'});
+  };
+
+  /** Reset back to Choose for "Add another". */
+  const addAnother = (): void => {
+    setAdded(null);
+    setSrc(null);
+    setTransform(IDENTITY_TRANSFORM);
+    setLabel('');
+    setPreviewUri(null);
+    setAdjustOpen(false);
+  };
+
+  const rotate = (): void => {
+    const next = {...transformRef.current, rot: (transformRef.current.rot + 1) % 4};
+    transformRef.current = next;
+    setTransform(next);
+    renderRef.current(false);
+  };
+  const setZoom = (z: number): void => {
+    const next = {...transformRef.current, zoom: Math.max(1, Math.min(3, z))};
+    transformRef.current = next;
+    setTransform(next);
+    scheduleRender(true);
+  };
+
+  const picked = !!src;
+
+  return (
+    <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
+      <SafeAreaView style={s.page}>
+        <View style={s.header}>
+          <Pressable onPress={onClose} hitSlop={8}>
+            <Text style={s.cancel}>Cancel</Text>
+          </Pressable>
+          <Text style={s.headerTitle}>Add picture</Text>
+          <Pressable
+            style={[s.addPill, (!picked || over) && s.addPillDisabled]}
+            onPress={add}
+            disabled={!picked || over}
+            hitSlop={8}>
+            <Text style={s.addPillText}>Add</Text>
+          </Pressable>
+        </View>
+
+        {error && <Text style={s.error}>{error}</Text>}
+
+        {!picked ? (
+          // ── Choose ──
+          <ScrollView contentContainerStyle={s.chooseBody}>
+            <Text style={s.chooseTitle}>Add a picture</Text>
+            <Text style={s.chooseSub}>
+              Your photo never leaves this device. Stiq attaches a tiny, private version that only loads when someone taps it.
+            </Text>
+            <View style={s.srcRow}>
+              <Pressable style={s.srcBtn} onPress={() => void pickFrom(true)} disabled={busy}>
+                <Text style={s.srcGlyph}>📷</Text>
+                <Text style={s.srcLabel}>Camera</Text>
+              </Pressable>
+              <Pressable style={s.srcBtn} onPress={() => void pickFrom(false)} disabled={busy}>
+                <Text style={s.srcGlyph}>🖼️</Text>
+                <Text style={s.srcLabel}>Library</Text>
+              </Pressable>
+            </View>
+            {busy && <ActivityIndicator style={{marginTop: space.xl}} color={colors.accent} />}
+            {!rules.allow && <Text style={s.error}>Pictures are turned off in this community.</Text>}
+          </ScrollView>
+        ) : (
+          // ── Edit / Frame ──
+          <>
+            <ScrollView contentContainerStyle={s.editBody} keyboardShouldPersistTaps="handled">
+              <View style={s.frame} {...pan.panHandlers}>
+                {previewUri ? (
+                  <Image source={{uri: previewUri}} style={s.frameImg} resizeMode="cover" />
+                ) : (
+                  <ActivityIndicator color="#fff" />
+                )}
+                {/* Rule-of-thirds grid, visible while dragging (design .grid3). */}
+                {dragging && (
+                  <View style={s.grid3} pointerEvents="none">
+                    <View style={[s.gridV, {left: '33.33%'}]} />
+                    <View style={[s.gridV, {left: '66.66%'}]} />
+                    <View style={[s.gridH, {top: '33.33%'}]} />
+                    <View style={[s.gridH, {top: '66.66%'}]} />
+                  </View>
+                )}
+                <View style={s.frameHint}>
+                  <Text style={s.frameHintText}>drag to reposition</Text>
+                </View>
+              </View>
+
+              <View style={s.tools}>
+                <Pressable onPress={() => setZoom(transform.zoom - 0.25)} hitSlop={8}>
+                  <Text style={s.toolGlyph}>⊖</Text>
+                </Pressable>
+                <ZoomSlider value={transform.zoom} onChange={setZoom} />
+                <Pressable onPress={() => setZoom(transform.zoom + 0.25)} hitSlop={8}>
+                  <Text style={s.toolGlyph}>⊕</Text>
+                </Pressable>
+                <Pressable style={s.rotateBtn} onPress={rotate} hitSlop={8}>
+                  <Text style={s.rotateGlyph}>↻</Text>
+                </Pressable>
+              </View>
+
+              {/* Label */}
+              <View style={s.labelBlock}>
+                <Text style={s.blockLabel}>
+                  LABEL <Text style={s.blockHint}>optional · shown on the chip before it loads</Text>
+                </Text>
+                <TextInput
+                  style={s.labelInput}
+                  value={label}
+                  onChangeText={setLabel}
+                  maxLength={48}
+                  placeholder="e.g. Dusk from the roof"
+                  placeholderTextColor={colors.textMuted}
+                  autoCorrect={false}
+                />
+              </View>
+
+              <Pressable style={s.changeBtn} onPress={() => void pickFrom(false)}>
+                <Text style={s.changeText}>Change picture</Text>
+              </Pressable>
+
+              {/* Progressive disclosure: Size & quality */}
+              <Pressable style={s.adjustHead} onPress={() => setAdjustOpen(o => !o)}>
+                <View>
+                  <Text style={s.adjustTitle}>Size &amp; quality</Text>
+                  <Text style={s.adjustSum}>{sizeLabel(res)} · ≈{fmtKB(framedWeight)}</Text>
+                </View>
+                <Text style={s.chev}>{adjustOpen ? '⌃' : '⌄'}</Text>
+              </Pressable>
+              {adjustOpen && (
+                <View style={s.adjustBody}>
+                  <Text style={s.adjustNote}>
+                    Stiq pictures are deliberately light so they stay private and cheap. Smaller pictures let you post more per period.
+                  </Text>
+                  <Field label="Resolution" value={`${res}²`}>
+                    <Segmented options={offeredRes.map(r => ({key: r, label: String(r)}))} value={res} onChange={setRes} />
+                  </Field>
+                  <Field label="Colours" value={String(colours)}>
+                    <Segmented options={offeredColours.map(c => ({key: c, label: String(c)}))} value={colours} onChange={setColours} />
+                  </Field>
+                  <AllowanceMeter weight={framedWeight} spent={spentBytes} allowance={rules.allowanceBytes} over={over} remaining={remaining} />
+                </View>
+              )}
+
+              {/* Dither — always visible */}
+              <Field label="Dither" value={DITHER_NAME[dither]}>
+                <Segmented
+                  options={DITHER_LABELS.map(([k, l]) => ({key: k, label: l}))}
+                  value={dither}
+                  onChange={d => {
+                    setDither(d);
+                  }}
+                />
+                <Text style={s.ditherNote}>How the limited palette is blended — changes the look, not the byte size.</Text>
+              </Field>
+
+              {over && <Text style={s.reason}>{pictureViolationMessage(violations[0]!, rules)}</Text>}
+            </ScrollView>
+
+            <View style={s.postbar}>
+              <Pressable style={[s.addBtn, over && s.addBtnDisabled]} onPress={add} disabled={over}>
+                <Text style={s.addBtnText}>Add picture</Text>
+              </Pressable>
+            </View>
+          </>
+        )}
+
+        {/* "Added" confirmation overlay (design .done) — the token is already in your message. */}
+        {added && (
+          <View style={s.done}>
+            <View style={s.doneArt}>
+              <Image source={{uri: added.uri}} style={s.doneArtImg} resizeMode="cover" />
+              <View style={s.doneChk}>
+                <Text style={s.doneChkIcon}>✓</Text>
+              </View>
+            </View>
+            <Text style={s.doneTitle}>Added</Text>
+            <View style={s.doneChip}>
+              <View style={s.doneChipIc}>
+                <Text style={s.doneChipIcText}>▦</Text>
+              </View>
+              <Text style={s.doneChipLbl} numberOfLines={1}>{added.label}</Text>
+              <Text style={s.doneChipDim}> · tap to load</Text>
+            </View>
+            <Text style={s.doneCopy}>It's added to what you're writing — a quiet chip that stays hidden until someone taps to load it.</Text>
+            <View style={s.doneActions}>
+              <Pressable style={s.doneAgain} onPress={addAnother}>
+                <Text style={s.doneAgainText}>Add another</Text>
+              </Pressable>
+              <Pressable style={s.doneDone} onPress={onClose}>
+                <Text style={s.doneDoneText}>Done</Text>
+              </Pressable>
+            </View>
+          </View>
+        )}
+      </SafeAreaView>
+    </Modal>
+  );
+}
+
+// ── little building blocks ──────────────────────────────────────────────────────────────────────
+function Field({label, value, children}: {label: string; value: string; children: React.ReactNode}): React.JSX.Element {
+  return (
+    <View style={s.field}>
+      <View style={s.fieldLab}>
+        <Text style={s.fieldH}>{label}</Text>
+        <Text style={s.fieldV}>{value}</Text>
+      </View>
+      {children}
+    </View>
+  );
+}
+
+function Segmented<T extends string | number>({
+  options,
+  value,
+  onChange,
+}: {
+  options: {key: T; label: string}[];
+  value: T;
+  onChange: (v: T) => void;
+}): React.JSX.Element {
+  return (
+    <View style={s.seg}>
+      {options.map(o => {
+        const on = o.key === value;
+        return (
+          <Pressable key={String(o.key)} style={[s.segBtn, on && s.segBtnOn]} onPress={() => onChange(o.key)}>
+            <Text style={[s.segText, on && s.segTextOn]}>{o.label}</Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+/** A minimal zoom slider (1..3) — no slider dependency in the tree, so it's hand-rolled. */
+function ZoomSlider({value, onChange}: {value: number; onChange: (v: number) => void}): React.JSX.Element {
+  const [width, setWidth] = useState(1);
+  // Map a touch x to 1..3 across the track width.
+  const responder = PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onMoveShouldSetPanResponder: () => true,
+    onPanResponderGrant: e => onChange(1 + (Math.max(0, Math.min(width, e.nativeEvent.locationX)) / width) * 2),
+    onPanResponderMove: e => onChange(1 + (Math.max(0, Math.min(width, e.nativeEvent.locationX)) / width) * 2),
+  });
+  const pct = ((value - 1) / 2) * 100;
+  return (
+    <View style={s.slider} onLayout={e => setWidth(e.nativeEvent.layout.width)} {...responder.panHandlers}>
+      <View style={s.sliderTrack} />
+      <View style={[s.sliderFill, {width: `${pct}%`}]} />
+      <View style={[s.sliderThumb, {left: `${pct}%`}]} />
+    </View>
+  );
+}
+
+/** The conic weight ring (design .weigh .ring): spent · this picture · remaining, as a donut. */
+function Ring({pctSpent, pctW, over}: {pctSpent: number; pctW: number; over: boolean}): React.JSX.Element {
+  const size = 24;
+  const sw = 5; // 5px stroke → 14px inner hole (design inset:5px)
+  const r = (size - sw) / 2;
+  const c = 2 * Math.PI * r;
+  const a = (pctSpent / 100) * c;
+  const b = (pctW / 100) * c;
+  const pend = over ? colors.danger : colors.accentTint;
+  const rot = `rotate(-90 ${size / 2} ${size / 2})`;
+  return (
+    <Svg width={size} height={size}>
+      <Circle cx={size / 2} cy={size / 2} r={r} stroke={colors.borderLight} strokeWidth={sw} fill="none" />
+      <Circle cx={size / 2} cy={size / 2} r={r} stroke={colors.accent} strokeWidth={sw} fill="none" strokeDasharray={`${a} ${c}`} transform={rot} />
+      <Circle cx={size / 2} cy={size / 2} r={r} stroke={pend} strokeWidth={sw} fill="none" strokeDasharray={`${b} ${c}`} strokeDashoffset={-a} transform={rot} />
+    </Svg>
+  );
+}
+
+function AllowanceMeter({
+  weight,
+  spent,
+  allowance,
+  over,
+  remaining,
+}: {
+  weight: number;
+  spent: number;
+  allowance: number;
+  over: boolean;
+  remaining: number;
+}): React.JSX.Element {
+  if (allowance <= 0) {
+    return (
+      <View style={s.weigh}>
+        <Text style={s.weighW}>≈{fmtKB(weight)}</Text>
+        <Text style={s.weighSep}>·</Text>
+        <Text style={s.weighLeft}>no period limit</Text>
+      </View>
+    );
+  }
+  const pctSpent = Math.min(100, (spent / allowance) * 100);
+  const pctW = Math.min(100 - pctSpent, (weight / allowance) * 100);
+  return (
+    <View style={s.weigh}>
+      <Ring pctSpent={pctSpent} pctW={pctW} over={over} />
+      <Text style={[s.weighW, over && s.weighOver]}>≈{fmtKB(weight)}</Text>
+      <Text style={s.weighSep}>·</Text>
+      <Text style={[s.weighLeft, over && s.weighOver]}>{over ? 'over allowance' : `${fmtKB(remaining)} left this period`}</Text>
+    </View>
+  );
+}
+
+const s = StyleSheet.create({
+  page: {flex: 1, backgroundColor: colors.bg},
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+  },
+  cancel: {color: colors.textSecondary, fontSize: 16},
+  headerTitle: {color: colors.textPrimary, fontSize: 16, fontWeight: fweight.semibold},
+  addPill: {backgroundColor: colors.accent, borderRadius: radius.pill, paddingHorizontal: 16, paddingVertical: 7},
+  addPillDisabled: {backgroundColor: colors.surfaceHover},
+  addPillText: {color: colors.onAccent, fontWeight: fweight.semibold, fontSize: 14},
+  error: {color: colors.danger, fontSize: 13, paddingHorizontal: 20, paddingTop: 10},
+
+  // Choose
+  chooseBody: {padding: 20},
+  chooseTitle: {color: colors.textPrimary, fontSize: 22, fontWeight: fweight.bold, letterSpacing: -0.2},
+  chooseSub: {color: colors.textSecondary, fontSize: 13, lineHeight: 19, marginTop: 8},
+  srcRow: {flexDirection: 'row', gap: 9, marginTop: 20},
+  srcBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    paddingVertical: 12,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+    borderRadius: 11,
+  },
+  srcGlyph: {fontSize: 15},
+  srcLabel: {color: colors.textPrimary, fontSize: 13, fontWeight: fweight.semibold},
+
+  // Edit
+  editBody: {padding: 16, paddingBottom: 24, gap: 14},
+  frame: {aspectRatio: 1, borderRadius: 16, backgroundColor: '#000', overflow: 'hidden', alignItems: 'center', justifyContent: 'center'},
+  frameImg: {width: '100%', height: '100%'},
+  frameHint: {
+    position: 'absolute',
+    bottom: 10,
+    alignSelf: 'center',
+    backgroundColor: 'rgba(0,0,0,0.55)',
+    borderRadius: radius.pill,
+    paddingHorizontal: 11,
+    paddingVertical: 4,
+  },
+  frameHintText: {color: 'rgba(255,255,255,0.9)', fontSize: 10.5},
+  tools: {flexDirection: 'row', alignItems: 'center', gap: 12},
+  toolGlyph: {color: colors.textSecondary, fontSize: 20},
+  rotateBtn: {width: 42, height: 36, borderRadius: 9, backgroundColor: colors.surface, alignItems: 'center', justifyContent: 'center'},
+  rotateGlyph: {color: colors.textPrimary, fontSize: 18},
+
+  slider: {flex: 1, height: 32, justifyContent: 'center'},
+  sliderTrack: {height: 4, borderRadius: 2, backgroundColor: colors.border},
+  sliderFill: {position: 'absolute', height: 4, borderRadius: 2, backgroundColor: colors.accent},
+  sliderThumb: {position: 'absolute', width: 18, height: 18, borderRadius: 9, backgroundColor: colors.accent, marginLeft: -9},
+
+  labelBlock: {gap: 6},
+  blockLabel: {color: colors.textSecondary, fontSize: 10, fontWeight: fweight.bold, letterSpacing: 0.6},
+  blockHint: {color: colors.textMuted, fontWeight: fweight.regular, letterSpacing: 0},
+  labelInput: {
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 11,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    color: colors.textPrimary,
+    fontSize: 14,
+  },
+  changeBtn: {alignSelf: 'flex-start'},
+  changeText: {color: colors.accent, fontSize: 13, fontWeight: fweight.semibold},
+
+  adjustHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+  },
+  adjustTitle: {color: colors.textPrimary, fontSize: 15, fontWeight: fweight.semibold},
+  adjustSum: {color: colors.textMuted, fontSize: 12, marginTop: 2},
+  chev: {color: colors.textSecondary, fontSize: 16},
+  adjustBody: {gap: 14, paddingTop: 4},
+  adjustNote: {color: colors.textMuted, fontSize: 12, lineHeight: 17},
+
+  field: {gap: 8},
+  fieldLab: {flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center'},
+  fieldH: {color: colors.textSecondary, fontSize: 13, fontWeight: fweight.semibold},
+  fieldV: {color: colors.textMuted, fontSize: 13, fontVariant: ['tabular-nums']},
+  seg: {flexDirection: 'row', backgroundColor: colors.surfaceAlt, borderRadius: 9, padding: 3, gap: 3},
+  segBtn: {flex: 1, alignItems: 'center', paddingVertical: 8, borderRadius: 7},
+  segBtnOn: {backgroundColor: colors.accent},
+  segText: {color: colors.textSecondary, fontSize: 13, fontWeight: fweight.medium},
+  segTextOn: {color: colors.onAccent},
+  ditherNote: {color: colors.textMuted, fontSize: 11.5, lineHeight: 16},
+
+  // Weight ring row (design .weigh).
+  weigh: {flexDirection: 'row', alignItems: 'center', gap: 10},
+  weighW: {color: colors.textPrimary, fontSize: 12.5, fontWeight: fweight.semibold, fontVariant: ['tabular-nums']},
+  weighSep: {color: colors.textMuted, fontSize: 12.5},
+  weighLeft: {color: colors.textMuted, fontSize: 12.5, fontVariant: ['tabular-nums']},
+  weighOver: {color: colors.danger},
+
+  reason: {color: colors.danger, fontSize: 12.5, lineHeight: 17},
+
+  postbar: {padding: 16, borderTopWidth: 1, borderTopColor: colors.border, backgroundColor: colors.surfaceAlt},
+  addBtn: {backgroundColor: colors.accent, borderRadius: radius.pill, paddingVertical: 14, alignItems: 'center'},
+  addBtnDisabled: {backgroundColor: colors.surfaceHover},
+  addBtnText: {color: colors.onAccent, fontSize: 15, fontWeight: fweight.semibold},
+
+  // Rule-of-thirds grid (design .grid3).
+  grid3: {position: 'absolute', top: 0, left: 0, right: 0, bottom: 0},
+  gridV: {position: 'absolute', top: 0, bottom: 0, width: 1, backgroundColor: 'rgba(255,255,255,0.28)'},
+  gridH: {position: 'absolute', left: 0, right: 0, height: 1, backgroundColor: 'rgba(255,255,255,0.28)'},
+
+  // "Added" overlay (design .done).
+  done: {position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: colors.bg, alignItems: 'center', justifyContent: 'center', padding: 24},
+  doneArt: {width: 150, height: 150, borderRadius: 18, overflow: 'hidden', marginBottom: 22},
+  doneArtImg: {width: '100%', height: '100%'},
+  doneChk: {
+    position: 'absolute',
+    right: -6,
+    bottom: 16,
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: colors.success,
+    borderWidth: 3,
+    borderColor: colors.bg,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  doneChkIcon: {color: '#fff', fontSize: 18, fontWeight: fweight.bold},
+  doneTitle: {fontSize: 22, fontWeight: fweight.bold, color: colors.textPrimary, letterSpacing: -0.2, marginBottom: 7},
+  doneChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+    maxWidth: 290,
+    marginBottom: 16,
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.pill,
+    paddingVertical: 7,
+    paddingHorizontal: 11,
+  },
+  doneChipIc: {width: 26, height: 26, borderRadius: 7, backgroundColor: colors.accentSoft, alignItems: 'center', justifyContent: 'center'},
+  doneChipIcText: {color: colors.link, fontSize: 13},
+  doneChipLbl: {fontSize: 13, fontWeight: fweight.semibold, color: colors.textPrimary, flexShrink: 1},
+  doneChipDim: {fontSize: 13, fontWeight: fweight.medium, color: colors.textMuted},
+  doneCopy: {color: colors.textSecondary, fontSize: 13.5, lineHeight: 20, maxWidth: 260, textAlign: 'center', marginBottom: 22},
+  doneActions: {flexDirection: 'row', gap: 10},
+  doneAgain: {backgroundColor: colors.surfaceAlt, borderRadius: 12, paddingVertical: 13, paddingHorizontal: 22},
+  doneAgainText: {color: colors.textPrimary, fontSize: 14, fontWeight: fweight.semibold},
+  doneDone: {backgroundColor: colors.accent, borderRadius: 12, paddingVertical: 13, paddingHorizontal: 28},
+  doneDoneText: {color: colors.onAccent, fontSize: 14, fontWeight: fweight.semibold},
+});

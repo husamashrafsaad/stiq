@@ -8,15 +8,18 @@
  */
 import type {Draft} from './drafts';
 import {evaluatePost, wordCount, type PostKind, type PostRules} from './postRules';
+import {bodyForMeasure} from './inlineMedia';
 
 /** Title present ⇒ article (kind-30023); otherwise a note (kind-1). Same rule as the composer. */
 export function draftKind(d: Pick<Draft, 'title'>): PostKind {
   return d.title.trim() ? 'article' : 'note';
 }
 
-/** The measured length shown on the card: words for articles, characters for notes. */
+/** The measured length shown on the card: words for articles, characters for notes. Inline media
+ * tokens (voice/picture base64) are stripped first so they don't inflate the count. */
 export function draftMeasure(d: Pick<Draft, 'title' | 'content'>): number {
-  return draftKind(d) === 'article' ? wordCount(d.content) : d.content.length;
+  const body = bodyForMeasure(d.content);
+  return draftKind(d) === 'article' ? wordCount(body) : body.length;
 }
 
 /** "436 words" / "104 chars" — the card's footer count. */
@@ -43,7 +46,7 @@ export function draftStatus(d: Draft, rules: PostRules): DraftStatus {
   }
   const kind = draftKind(d);
   const isChannelDraft = d.location?.kind === 'channel';
-  let violations = evaluatePost({kind, body: d.content, label: d.label ?? null}, rules);
+  let violations = evaluatePost({kind, body: bodyForMeasure(d.content), label: d.label ?? null}, rules);
   if (isChannelDraft) violations = violations.filter(v => v !== 'label-required');
   const rule = kind === 'article' ? rules.article : rules.note;
   const measure = draftMeasure(d);
@@ -133,6 +136,8 @@ export function groupDrafts(
 /** One-line plain-text preview of a draft body (markdown markers stripped, whitespace collapsed). */
 export function draftSnippet(content: string): string {
   return content
+    .replace(/\[\[pic:[^\]]+\]\]/g, '▦ picture')
+    .replace(/\[\[voice:[^\]]+\]\]/g, '🎙 voice')
     .replace(/nostr:[a-z0-9]+/gi, '[reference]')
     .replace(/!\[[^\]]*\]\([^)]*\)/g, '[image]')
     .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')

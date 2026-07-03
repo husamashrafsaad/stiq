@@ -97,6 +97,7 @@ const TAG_POLICY_PATH = join(__dirname, 'tag_policy.json');
 const GUIDE_PATH      = join(__dirname, 'guide.json');
 const LABELS_PATH     = join(__dirname, 'labels.json');
 const POST_RULES_PATH = join(__dirname, 'post_rules.json');
+const PICTURE_RULES_PATH = join(__dirname, 'picture_rules.json');
 const REASONS_PATH    = join(__dirname, 'reasons.json');
 const PERMISSIONS_PATH = join(__dirname, 'permissions.json');
 const MOD_LIMITS_PATH  = join(__dirname, 'mod_limits.json');
@@ -301,6 +302,36 @@ function loadPostRules() {
   catch { return {...DEFAULT_POST_RULES_CFG}; }
 }
 function savePostRules(r) { writeFileSync(POST_RULES_PATH, JSON.stringify(r, null, 2) + '\n'); }
+
+// Picture limits (Stiq Pictures). allow / caps / per-period byte allowance. The per-period allowance
+// + res/colour caps + on/off are CLIENT-enforced (relay-blind posts can't be attributed per member);
+// maxBytesPerPicture is backstopped by the relay's content-neutral max_event_bytes cap. Keep
+// maxBytesPerPicture <= relay max_event_bytes so a picture never trips the generic size gate.
+const DEFAULT_PICTURE_RULES_CFG = {
+  allow: true,
+  allowanceBytes: 128 * 1024,
+  periodHours: 24,
+  maxBytesPerPicture: 48 * 1024,
+  maxRes: 256,
+  maxColours: 64,
+};
+function sanitizePictureRules(body) {
+  const nn = (v, d) => (Number.isFinite(v) && v >= 0 ? Math.floor(v) : d);
+  const pos = (v, d) => (Number.isFinite(v) && v > 0 ? Math.floor(v) : d);
+  return {
+    allow: body?.allow === true,
+    allowanceBytes: nn(body?.allowanceBytes, DEFAULT_PICTURE_RULES_CFG.allowanceBytes),
+    periodHours: pos(body?.periodHours, DEFAULT_PICTURE_RULES_CFG.periodHours),
+    maxBytesPerPicture: pos(body?.maxBytesPerPicture, DEFAULT_PICTURE_RULES_CFG.maxBytesPerPicture),
+    maxRes: pos(body?.maxRes, DEFAULT_PICTURE_RULES_CFG.maxRes),
+    maxColours: pos(body?.maxColours, DEFAULT_PICTURE_RULES_CFG.maxColours),
+  };
+}
+function loadPictureRules() {
+  try { return existsSync(PICTURE_RULES_PATH) ? JSON.parse(readFileSync(PICTURE_RULES_PATH, 'utf8')) : {...DEFAULT_PICTURE_RULES_CFG}; }
+  catch { return {...DEFAULT_PICTURE_RULES_CFG}; }
+}
+function savePictureRules(r) { writeFileSync(PICTURE_RULES_PATH, JSON.stringify(r, null, 2) + '\n'); }
 
 const DEFAULT_REASONS_CFG = {
   buckets: [
@@ -883,6 +914,42 @@ const server = createServer(async (req, res) => {
       }));
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, postRules: rules, event});
+    } catch (e) { return json(res, {error: e.message}, 400); }
+  }
+
+  // Picture limits: GET current, POST to save + sign + publish kind-30078 stiq:picture-limits.
+  if (req.method === 'GET' && url.pathname === '/api/picture-rules') {
+    return json(res, {pictureRules: loadPictureRules()});
+  }
+  if (req.method === 'POST' && url.pathname === '/api/picture-rules') {
+    try {
+      const rules = sanitizePictureRules(JSON.parse(await readBody(req)));
+      savePictureRules(rules);
+      const event = signConfig('stiq:picture-limits', [], JSON.stringify({
+        al: rules.allow,
+        ab: rules.allowanceBytes,
+        ph: rules.periodHours,
+        mbp: rules.maxBytesPerPicture,
+        mr: rules.maxRes,
+        mc: rules.maxColours,
+      }));
+      const result = await publish(event, RELAY_WS);
+      // Leak-free relay backstop: align the relay's CONTENT-NEUTRAL event-size cap so a picture at
+      // the new per-picture limit (+ headroom for the surrounding post text/tags) never trips the
+      // generic "event too large" gate. Raise-only — never shrink an operator-set cap. The relay
+      // still enforces only a size number; it never learns an event contains a picture.
+      let relayNote = '';
+      const cfg = readRelayConfig();
+      if (cfg && relayConfigWritable()) {
+        const needed = rules.maxBytesPerPicture + 16 * 1024;
+        const current = cfg.max_event_bytes || 0;
+        if (current < needed) {
+          cfg.max_event_bytes = needed;
+          writeRelayConfig(cfg);
+          relayNote = ` Relay max_event_bytes raised to ${needed} so pictures fit (restart the relay to apply).`;
+        }
+      }
+      return json(res, {ok: result.ok, message: (result.message || '') + relayNote, pictureRules: rules, event});
     } catch (e) { return json(res, {error: e.message}, 400); }
   }
 

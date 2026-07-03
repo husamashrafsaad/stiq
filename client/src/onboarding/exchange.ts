@@ -24,7 +24,7 @@ import {v2 as nip44} from 'nostr-tools/nip44';
 import {Enrollment, RESP_PREFIX, type Session} from './enrollment';
 import type {BlindRsaClient} from './blindrsa';
 import type {Community} from './community';
-import {mineEvent} from '../dm/nip13';
+import {mineEventPow} from '../dm/nip13';
 import {bytesToBase64} from '../util/base64';
 import type {RelaySocket} from '../nostr/socket';
 import {reqMessage, eventMessage, closeMessage, parseRelayMessage} from '../nostr/protocol';
@@ -96,7 +96,10 @@ export async function runCredentialExchange(opts: ExchangeOptions): Promise<Exch
   };
   const reqConvKey = nip44.utils.getConversationKey(reqSk, organizerPubkey);
   const now = Math.floor(Date.now() / 1000);
-  const mined = mineEvent(
+  // Mine the enroll PoW through the native hardware miner when available (sub-second, off the JS
+  // thread), falling back to the chunked-yield pure-JS miner otherwise — same difficulty/tag
+  // semantics as the old synchronous mineEvent, just no longer freezing the JS thread on-device.
+  const mined = await mineEventPow(
     {
       pubkey: getPublicKey(reqSk),
       kind: KIND_ENROLL_REQUEST,

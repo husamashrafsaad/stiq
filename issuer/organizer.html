@@ -77,6 +77,7 @@ input.lim:focus{border-color:var(--acc)}
   <button onclick="switchTab('tokens')">Tokens</button>
   <button onclick="switchTab('labels')">Labels</button>
   <button onclick="switchTab('postrules')">Post Rules</button>
+  <button onclick="switchTab('pictures')">Pictures</button>
   <button onclick="switchTab('reasons')">Reasons</button>
   <button onclick="switchTab('perms')">Permissions</button>
   <button onclick="switchTab('modlimits')">Mod Limits</button>
@@ -366,6 +367,35 @@ input.lim:focus{border-color:var(--acc)}
   </div>
   <div id="postrules-err" class="err" style="display:none"></div>
   <div id="postrules-pub" class="ok" style="display:none"></div>
+</section>
+
+<!-- PICTURES -->
+<section id="tab-pictures">
+  <h2>Pictures</h2>
+  <p class="sub">Limits for the Pictures modality (tiny, private, load-on-tap pixel-art posts). The per-period allowance, resolution/colour caps, and on/off are <strong>enforced in the app</strong> as members compose (posts are relay-blind, so a member's cumulative picture bytes can't be attributed at the relay). The per-picture cap is additionally backstopped by the relay's content-neutral event-size limit — keep it ≤ the relay's <code>max_event_bytes</code>. Publishing signs a kind-30078 stiq:picture-limits event.</p>
+  <label style="margin-bottom:14px">
+    <input type="checkbox" id="pic-allow" style="width:auto"> Allow pictures — when off, the "Add picture" option is hidden in every composer
+  </label>
+  <table>
+    <thead><tr><th>Setting</th><th>Value</th></tr></thead>
+    <tbody>
+      <tr><td>Per-period allowance <span style="color:var(--mu);font-size:11px">(KB, 0 = unlimited)</span></td>
+        <td><input type="text" id="pic-allowance-kb" class="lim"></td></tr>
+      <tr><td>Allowance period <span style="color:var(--mu);font-size:11px">(hours)</span></td>
+        <td><input type="text" id="pic-period-hours" class="lim"></td></tr>
+      <tr><td>Max per picture <span style="color:var(--mu);font-size:11px">(KB)</span></td>
+        <td><input type="text" id="pic-maxbytes-kb" class="lim"></td></tr>
+      <tr><td>Max resolution <span style="color:var(--mu);font-size:11px">(px: 48–256)</span></td>
+        <td><input type="text" id="pic-maxres" class="lim"></td></tr>
+      <tr><td>Max colours <span style="color:var(--mu);font-size:11px">(16–64)</span></td>
+        <td><input type="text" id="pic-maxcolours" class="lim"></td></tr>
+    </tbody>
+  </table>
+  <div class="row">
+    <button class="btn" id="pub-pictures-btn" onclick="publishPictureRules()">⇪ Save &amp; publish picture limits</button>
+  </div>
+  <div id="pictures-err" class="err" style="display:none"></div>
+  <div id="pictures-pub" class="ok" style="display:none"></div>
 </section>
 
 <!-- REASONS -->

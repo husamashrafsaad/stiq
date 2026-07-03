@@ -6,7 +6,7 @@
  * Open/Cancel dialog — matching the design `.link-chip` + `.dlg`. Quoted-post embeds (nostr:) and
  * images render as blocks beneath the text.
  */
-import React, {useState} from 'react';
+import React, {useMemo, useState} from 'react';
 import {Modal, Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
 import {nip19} from 'nostr-tools';
 import {colors, type as typeScale} from '../../ui/theme';
@@ -16,6 +16,8 @@ import {classifyUrl, prettyDomain, stripTrackingParams} from '../../util/url';
 import {ImagePlaceholderCard} from './ImagePlaceholderCard';
 import {VoicePlayer} from './VoicePlayer';
 import {extractInlineVoices, stripInlineVoices, hasInlineVoice} from '../voice';
+import {PictureChip} from './PictureChip';
+import {extractInlinePictures, stripInlinePictures, hasInlinePicture} from '../picture';
 import {NostrLinkPreview, type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {decodeNameHeader} from '../../profile/displayName';
 import {dirAlign, firstStrongDir} from '../../ui/textDirection';
@@ -244,6 +246,64 @@ function renderBlock(
   }
 }
 
+/** The pure product of parsing a body: what to render, independent of styling & callbacks. */
+export interface ParsedRichText {
+  /** Body text with identity headers, voice tokens, embeds, and image URLs stripped out. */
+  text: string;
+  /** Whether {@link text} has any visible content. */
+  hasText: boolean;
+  /** Extracted inline voice clips, rendered as player blocks. */
+  voices: ReturnType<typeof extractInlineVoices>;
+  /** Extracted inline pictures, rendered as lazy chips. */
+  pics: ReturnType<typeof extractInlinePictures>;
+  /** Extracted quoted-post embed URIs (nostr:nevent/note/naddr), rendered as cards. */
+  embeds: string[];
+  /** Merged image list (NIP-94 imeta + bare/markdown image URLs from the body). */
+  imageList: ImageMeta[];
+}
+
+/**
+ * Parse a body into its renderable pieces — a pure function of the input text and image metadata,
+ * so it can be memoized on those alone (styling, clamping, and link callbacks don't affect it).
+ * This is the expensive part of a render: decodeNameHeader + several full-body regex passes
+ * (embeds, images, links, whitespace collapse). Memoizing it (see {@link RichText}) means a host
+ * re-render that only changes styles/callbacks — e.g. a composer keystroke re-rendering a whole
+ * transcript — no longer re-parses every message body. Exported for tests.
+ */
+export function parseRichText(content: string, imageMetas?: ImageMeta[]): ParsedRichText {
+  const rawBody = decodeNameHeader(content).text;
+  // Inline voice clips (No.9) + inline pictures: pull embedded media tokens out as blocks, like
+  // images/embeds. Both are stripped from the text so a raw base64 token never renders as prose.
+  const voices = hasInlineVoice(rawBody) ? extractInlineVoices(rawBody) : [];
+  const pics = hasInlinePicture(rawBody) ? extractInlinePictures(rawBody) : [];
+  let body = rawBody;
+  if (voices.length > 0) body = stripInlineVoices(body);
+  if (pics.length > 0) body = stripInlinePictures(body);
+  // Always pull quoted-post embeds (nostr:nevent/note/naddr) out of the body so the raw URI never
+  // renders as plain text. They show as embed-card blocks below; without a resolver the card is a
+  // minimal "Referenced post · Tap to open" chip rather than a long bech32 string.
+  const embeds: string[] = [];
+  const withoutEmbeds = body.replace(EMBED_RE, m => { embeds.push(m); return ''; });
+  // Pull images (markdown + bare image URLs) out as blocks.
+  const images: string[] = [];
+  let work = withoutEmbeds.replace(IMAGE_MD, (_m, url: string) => { images.push(url); return ''; });
+  work = work.replace(LINK_RE, (full, _md: string | undefined, _mdUrl: string | undefined, bareUrl: string | undefined) => {
+    if (bareUrl && IMAGE_EXT.test(bareUrl)) { images.push(bareUrl); return ''; }
+    return full;
+  });
+
+  // Collapse runs, and trim leading/trailing blank lines so a body that starts with newlines
+  // doesn't render an empty gap above the first line (avatar stays top-aligned beside it).
+  const text = work.replace(/\n{3,}/g, '\n\n').replace(/[ \t]{2,}/g, ' ').replace(/^\s+|\s+$/g, '');
+  const hasText = text.trim().length > 0;
+
+  const imageList: ImageMeta[] = [...(imageMetas ?? [])];
+  const seen = new Set(imageList.map(m => m.url));
+  for (const url of images) if (!seen.has(url)) { seen.add(url); imageList.push({url}); }
+
+  return {text, hasText, voices, pics, embeds, imageList};
+}
+
 export function RichText({
   content,
   style,
@@ -266,31 +326,18 @@ export function RichText({
     openSafeLink(target);
   };
 
-  const rawBody = decodeNameHeader(content).text;
-  // Inline voice clips (No.9): pull embedded voice tokens out as player blocks, like images/embeds.
-  const voices = hasInlineVoice(rawBody) ? extractInlineVoices(rawBody) : [];
-  const body = voices.length > 0 ? stripInlineVoices(rawBody) : rawBody;
-  // Always pull quoted-post embeds (nostr:nevent/note/naddr) out of the body so the raw URI never
-  // renders as plain text. They show as embed-card blocks below; without a resolver the card is a
-  // minimal "Referenced post · Tap to open" chip rather than a long bech32 string.
-  const embeds: string[] = [];
-  const withoutEmbeds = body.replace(EMBED_RE, m => { embeds.push(m); return ''; });
-  // Pull images (markdown + bare image URLs) out as blocks.
-  const images: string[] = [];
-  let work = withoutEmbeds.replace(IMAGE_MD, (_m, url: string) => { images.push(url); return ''; });
-  work = work.replace(LINK_RE, (full, _md: string | undefined, _mdUrl: string | undefined, bareUrl: string | undefined) => {
-    if (bareUrl && IMAGE_EXT.test(bareUrl)) { images.push(bareUrl); return ''; }
-    return full;
-  });
-
-  // Collapse runs, and trim leading/trailing blank lines so a body that starts with newlines
-  // doesn't render an empty gap above the first line (avatar stays top-aligned beside it).
-  const text = work.replace(/\n{3,}/g, '\n\n').replace(/[ \t]{2,}/g, ' ').replace(/^\s+|\s+$/g, '');
-  const hasText = text.trim().length > 0;
-
-  const imageList: ImageMeta[] = [...(imageMetas ?? [])];
-  const seen = new Set(imageList.map(m => m.url));
-  for (const url of images) if (!seen.has(url)) { seen.add(url); imageList.push({url}); }
+  // Memoize the expensive parse (decodeNameHeader + several whole-body regex passes) on its ONLY
+  // inputs — the content string and image metadata. Everything below (styling, clamping, link
+  // callbacks) is cheap element assembly. This is prop-driven, not a module cache, so it can't leak
+  // across posts: a different content string is a different memo. Result: a host that re-renders
+  // for unrelated reasons (a composer keystroke re-rendering the whole transcript) reuses the parse.
+  const metaKey = imageMetas ? imageMetas.map(m => m.url).join('|') : '';
+  const {text, hasText, voices, pics, embeds, imageList} = useMemo(
+    () => parseRichText(content, imageMetas),
+    // metaKey is the stable derived key for imageMetas (parse depends only on the image URLs).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [content, metaKey],
+  );
 
   // Paragraph blocks (real 15px gaps) only when unclamped AND a spacing is requested; otherwise a
   // single clamp-friendly Text.
@@ -346,6 +393,9 @@ export function RichText({
       {textBlock}
       {voices.map((v, i) => (
         <VoicePlayer key={`voice-${i}`} voice={v} />
+      ))}
+      {pics.map((p, i) => (
+        <PictureChip key={`pic-${i}`} picture={p} />
       ))}
       {imageList.map((m, i) => (
         <ImagePlaceholderCard key={`img-${i}`} meta={m} />

@@ -10,7 +10,6 @@ export {CommentThread} from './CommentThread';
 export {MessageBody} from './MessageBody';
 export {MessageCard, cardChrome} from './MessageCard';
 export {MessageFooter} from './MessageFooter';
-export {PinnedBar} from './PinnedBar';
 export {QuotedReply} from './QuotedReply';
 export {ReactionChips} from './ReactionChips';
 export {ReferencedCard} from './ReferencedCard';

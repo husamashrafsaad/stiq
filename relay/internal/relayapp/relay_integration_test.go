@@ -216,6 +216,51 @@ func signedTags(t *testing.T, sk string, kind int, tags nostr.Tags) *nostr.Event
 	return ev
 }
 
+// TestDeleteGroupPurgesStateEvents is the regression test for the lingering-state bug: deleting
+// a group (kind 9008) removed it from the groups store BEFORE state emission ran, so its
+// relay-generated 39000-39005 events were never deleted from the backend and kept being served
+// for a group that no longer existed.
+func TestDeleteGroupPurgesStateEvents(t *testing.T) {
+	issuerSK, issuerPEM := issuerKeyPEM(t)
+	ws := newTestRelayPersistent(t, issuerPEM)
+
+	ownerSK, _ := bindMember(t, ws, issuerSK)
+	gid := "group-doomed-1"
+	if ok, msg := publish(t, ws, signedTags(t, ownerSK, 9007, nostr.Tags{{"h", gid}, {"name", "Doomed"}, {"open"}})); !ok {
+		t.Fatalf("create group should succeed: %q", msg)
+	}
+	// Open interactions on a post so a per-post 39005 state event exists too.
+	if ok, msg := publish(t, ws, signedTags(t, ownerSK, 9009, nostr.Tags{
+		{"h", gid}, {"e", "post1"}, {"comments", "1"}, {"reactions", "1"},
+	})); !ok {
+		t.Fatalf("set interactions should succeed: %q", msg)
+	}
+
+	coreFilter := map[string]any{"kinds": []int{39000, 39001, 39002, 39003, 39004}, "#d": []string{gid}}
+	postFilter := map[string]any{"kinds": []int{39005}, "#h": []string{gid}}
+	if got := reqEvents(t, ws, coreFilter); len(got) == 0 {
+		t.Fatal("expected 39000-39004 state events to be served before deletion")
+	}
+	if got := reqEvents(t, ws, postFilter); len(got) == 0 {
+		t.Fatal("expected a 39005 post-state event to be served before deletion")
+	}
+
+	if ok, msg := publish(t, ws, signedTags(t, ownerSK, 9008, nostr.Tags{{"h", gid}})); !ok {
+		t.Fatalf("delete group should succeed: %q", msg)
+	}
+
+	if got := reqEvents(t, ws, coreFilter); len(got) != 0 {
+		kinds := make([]int, 0, len(got))
+		for _, e := range got {
+			kinds = append(kinds, e.Kind)
+		}
+		t.Fatalf("deleted group's 39000-39004 state events still served: kinds %v", kinds)
+	}
+	if got := reqEvents(t, ws, postFilter); len(got) != 0 {
+		t.Fatalf("deleted group's 39005 post-state events still served: %d events", len(got))
+	}
+}
+
 // newTestRelayWithReloader is like newTestRelay but returns the Reloader for hot-reload tests.
 func newTestRelayWithReloader(t *testing.T, issuerPEM string) (wsURL string, reloader *Reloader) {
 	t.Helper()
@@ -396,6 +441,121 @@ func mustPub(t *testing.T, sk string) string {
 		t.Fatalf("GetPublicKey: %v", err)
 	}
 	return pk
+}
+
+// newTestRelayPersistent builds a relay backed by a real badger store in a temp DataDir, so the
+// replaceable-event path (db.ReplaceEvent) that production uses for group state is exercised.
+func newTestRelayPersistent(t *testing.T, issuerPEM string) string {
+	t.Helper()
+	cfg := config.Config{
+		Listen:           "127.0.0.1:0",
+		IssuerPublicKeys: []string{issuerPEM},
+		AllowedKinds:     config.DefaultAllowedKinds,
+		DataDir:          t.TempDir(),
+	}
+	relay, closeStore, _, err := New(cfg)
+	if err != nil {
+		t.Fatalf("build relay: %v", err)
+	}
+	t.Cleanup(closeStore)
+	srv := httptest.NewServer(relay)
+	t.Cleanup(srv.Close)
+	return "ws" + strings.TrimPrefix(srv.URL, "http")
+}
+
+// reqEvents sends one REQ and collects every EVENT frame the relay returns before EOSE. This is
+// exactly how a REQ is served, so counting the results tells us how many stored copies of a
+// (kind, d) coordinate actually exist.
+func reqEvents(t *testing.T, wsURL string, filter map[string]any) []nostr.Event {
+	t.Helper()
+	c, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c.Close()
+
+	payload, err := json.Marshal([]any{"REQ", "sub1", filter})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if err := c.WriteMessage(websocket.TextMessage, payload); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	var events []nostr.Event
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for {
+		_, data, err := c.ReadMessage()
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		var frame []json.RawMessage
+		if err := json.Unmarshal(data, &frame); err != nil || len(frame) < 2 {
+			continue
+		}
+		var typ string
+		_ = json.Unmarshal(frame[0], &typ)
+		switch typ {
+		case "EVENT":
+			if len(frame) >= 3 {
+				var ev nostr.Event
+				if err := json.Unmarshal(frame[2], &ev); err == nil {
+					events = append(events, ev)
+				}
+			}
+		case "EOSE":
+			return events
+		case "CLOSED":
+			t.Fatalf("REQ unexpectedly CLOSED: %s", string(data))
+		}
+	}
+}
+
+// TestGroupStateReplacesNotAccumulates is the finding #26 regression: publishing multiple
+// versions of the same group-state coordinate (kind, d) must leave exactly one stored copy,
+// because the relay routes relay-generated state through ReplaceEvent (addressable kinds).
+func TestGroupStateReplacesNotAccumulates(t *testing.T) {
+	issuerSK, issuerPEM := issuerKeyPEM(t)
+	ws := newTestRelayPersistent(t, issuerPEM)
+
+	ownerSK, _ := bindMember(t, ws, issuerSK)
+	gid := "grp-replace-1"
+
+	// Create the group, then perform several management events that each re-emit the member list
+	// (39002) with a NEW created_at (hence a new event id): joins by three distinct members.
+	if ok, msg := publish(t, ws, signedTags(t, ownerSK, 9007, nostr.Tags{{"h", gid}, {"name", "G"}, {"open"}})); !ok {
+		t.Fatalf("create should succeed: %q", msg)
+	}
+	for i := 0; i < 3; i++ {
+		mSK, _ := bindMember(t, ws, issuerSK)
+		if ok, msg := publish(t, ws, signedTags(t, mSK, 9021, nostr.Tags{{"h", gid}})); !ok {
+			t.Fatalf("join %d should succeed: %q", i, msg)
+		}
+	}
+
+	// The member list (39002) has been re-emitted several times. Query it the way a REQ serves it.
+	members := reqEvents(t, ws, map[string]any{"kinds": []int{39002}, "#d": []string{gid}})
+	if len(members) != 1 {
+		t.Fatalf("expected exactly ONE stored 39002 member list after repeated re-emission, got %d "+
+			"(raw SaveEvent would accumulate one per management event)", len(members))
+	}
+	// And it must be the newest one (all four members: owner + 3 joiners).
+	var pCount int
+	for _, tag := range members[0].Tags {
+		if len(tag) >= 2 && tag[0] == "p" {
+			pCount++
+		}
+	}
+	if pCount != 4 {
+		t.Fatalf("the single retained member list must be the newest (4 members), got %d p-tags", pCount)
+	}
+
+	// The base metadata (39000) likewise has exactly one copy.
+	meta := reqEvents(t, ws, map[string]any{"kinds": []int{39000}, "#d": []string{gid}})
+	if len(meta) != 1 {
+		t.Fatalf("expected exactly one stored 39000 metadata event, got %d", len(meta))
+	}
 }
 
 func TestRelayRejectsUnscopedDiscovery(t *testing.T) {

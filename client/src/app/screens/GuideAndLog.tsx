@@ -14,8 +14,10 @@
  * the in-memory cache (read-only). If none is found, the card is hidden. The mod log is built from
  * cached events by moderation/modlog and is visible to everyone.
  */
-import React, {useMemo, useState} from 'react';
+import React, {useCallback, useMemo, useState} from 'react';
 import {
+  FlatList,
+  type ListRenderItem,
   Modal,
   Pressable,
   ScrollView,
@@ -24,7 +26,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import {safeNpubEncode} from '../../util/npub';
+import {safeNpubEncode, shortenNpub} from '../../util/npub';
 import {
   type ModLogEntry,
   type ModAction,
@@ -34,6 +36,7 @@ import {decodeNameHeader} from '../../profile/displayName';
 import type {GradientSpec} from '../../media/gradient';
 import {GradientDot} from '../../ui/GradientDot';
 import {colors} from '../../ui/theme';
+import {relTime as relTimeStyled} from '../../ui/relTime';
 
 // ── Exported types ────────────────────────────────────────────────────────────
 
@@ -90,17 +93,12 @@ export interface GuideAndLogProps {
 // ── Pure helpers ─────────────────────────────────────────────────────────────
 
 function shortNpub(npub: string): string {
-  return npub.length > 16 ? `${npub.slice(0, 12)}…${npub.slice(-4)}` : npub;
+  return shortenNpub(npub, {lead: 12, tail: 4, minLen: 16});
 }
 
 /** Relative age, design-style: "25m" / "1h" / "3h" / "2d". */
 function relTime(tsSeconds: number, nowMs: number): string {
-  const mins = Math.max(0, Math.round((nowMs / 1000 - tsSeconds) / 60));
-  if (mins < 1) return 'now';
-  if (mins < 60) return `${mins}m`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h`;
-  return `${Math.floor(hrs / 24)}d`;
+  return relTimeStyled(tsSeconds, 'log', nowMs);
 }
 
 /** Day bucket from age, matching the design's Today / Yesterday / Earlier grouping. */
@@ -199,19 +197,36 @@ function deriveTags(reportType: string | undefined, reason: string | undefined):
   return [...tags].slice(0, 3);
 }
 
-function buildRows(
+/**
+ * Build the display rows for the mod log. Exported for unit testing the per-snapshot profile
+ * memoization (each distinct pubkey resolves its — expensive — profile at most once).
+ */
+export function buildRows(
   entries: ModLogEntry[],
   getProfile: GuideAndLogProps['getProfile'],
   nowMs: number,
 ): Row[] {
+  // getProfile is AppRuntime.getProfile → buildProfile, which runs several full store scans and
+  // maps every post the author ever wrote through toFeedItem — an expensive call we only mine for
+  // {name, gradient}. Distinct pubkeys recur heavily across the log (the same handful of moderators,
+  // repeat-offending authors), so resolve each pubkey at most once per snapshot instead of the naive
+  // 2 calls per entry.
+  const profileCache = new Map<string, ReturnType<NonNullable<typeof getProfile>>>();
+  const profileOf = (pubkey: string): ReturnType<NonNullable<typeof getProfile>> => {
+    if (profileCache.has(pubkey)) return profileCache.get(pubkey);
+    const p = getProfile?.(pubkey);
+    profileCache.set(pubkey, p);
+    return p;
+  };
+
   return entries.map(e => {
     const shape = actionShape(e.action, e.targetType);
-    const modProfile = getProfile?.(e.moderatorPubkey);
+    const modProfile = profileOf(e.moderatorPubkey);
     const modName = e.auto ? 'Automatic' : modProfile?.name?.trim() || shortNpub(e.moderatorNpub);
 
     // For user targets the "author" is the removed member; their pubkey is the target itself.
     const authorPubkey = e.targetAuthorPubkey ?? (e.targetType === 'user' ? e.target : undefined);
-    const authorProfile = authorPubkey ? getProfile?.(authorPubkey) : undefined;
+    const authorProfile = authorPubkey ? profileOf(authorPubkey) : undefined;
     const authorName =
       authorProfile?.name?.trim() || (authorPubkey ? shortNpub(safeNpubEncode(authorPubkey)) : 'a member');
 
@@ -588,6 +603,38 @@ function LayoutToggle({
   );
 }
 
+// ── Flattened list model (for FlatList virtualization) ────────────────────────
+
+/**
+ * The mod log is virtualized via FlatList. Both layouts flatten to a single typed row stream so
+ * the list windows instead of mounting every EntryCard/TimelineEntry at once (the log is an
+ * unbounded, community-lifetime scan). The grouped layout interleaves day-label markers; per-item
+ * spacing carries the exact margins the old nested `View`s produced (groupItems gap 9 / marginBottom
+ * 16; timeline cards already own their marginBottom), so the rendered layout is pixel-identical.
+ */
+type ListItem =
+  | {type: 'group-label'; key: string; label: string}
+  | {type: 'entry'; key: string; row: Row; layout: Layout; lastInGroup: boolean};
+
+/** Flatten grouped/timeline rows into one virtualizable stream, preserving order and spacing. */
+function buildListData(
+  layout: Layout,
+  rows: Row[],
+  groups: {label: string; items: Row[]}[],
+): ListItem[] {
+  if (layout === 'timeline') {
+    return rows.map(r => ({type: 'entry' as const, key: r.key, row: r, layout, lastInGroup: false}));
+  }
+  const out: ListItem[] = [];
+  for (const g of groups) {
+    out.push({type: 'group-label', key: `label:${g.label}`, label: g.label.toUpperCase()});
+    g.items.forEach((r, i) =>
+      out.push({type: 'entry', key: r.key, row: r, layout, lastInGroup: i === g.items.length - 1}),
+    );
+  }
+  return out;
+}
+
 // ── Screen ───────────────────────────────────────────────────────────────────
 
 export function GuideAndLog({
@@ -647,123 +694,135 @@ export function GuideAndLog({
 
   const openRow = openKey ? allRows.find(r => r.key === openKey) ?? null : null;
 
+  // Flattened, virtualizable row stream (day-label markers + entries) for the FlatList body.
+  const listData = useMemo(() => buildListData(layout, rows, groups), [layout, rows, groups]);
+
+  const keyExtractor = useCallback((it: ListItem) => it.key, []);
+
+  const renderItem = useCallback<ListRenderItem<ListItem>>(
+    ({item}) => {
+      if (item.type === 'group-label') {
+        return <Text style={s.groupLabelRow}>{item.label}</Text>;
+      }
+      const open = (): void => setOpenKey(item.row.key);
+      if (item.layout === 'timeline') {
+        // timelineCard already carries its own marginBottom; just pad it into the list gutter.
+        return (
+          <View style={s.timelineItem}>
+            <TimelineEntry row={item.row} onOpen={open} />
+          </View>
+        );
+      }
+      // Grouped: 9px between siblings (groupItems gap), 16px after the last entry of a group.
+      return (
+        <View style={[s.groupedItem, item.lastInGroup ? s.groupedItemLast : s.groupedItemMid]}>
+          <EntryCard row={item.row} onOpen={open} />
+        </View>
+      );
+    },
+    [],
+  );
+
+  const listHeader = (
+    <>
+      {/* moderator-only entry to the console — present only when the organizer-signed roster
+          makes this viewer a moderator (the integrator passes onOpenModTools only then). */}
+      {isModerator && onOpenModTools && (
+        <Pressable style={s.modToolsCard} onPress={onOpenModTools} accessibilityLabel="Open moderator tools">
+          <View style={s.modToolsIcon}>
+            <Text style={s.modToolsGlyph}>🛡️</Text>
+          </View>
+          <View style={s.flex1}>
+            <Text style={s.modToolsTitle}>Moderator tools</Text>
+            <Text style={s.modToolsSub}>Review reports &amp; manage bans</Text>
+          </View>
+          {pendingReportCount > 0 && (
+            <View style={s.modToolsBadge}>
+              <Text style={s.modToolsBadgeText}>{pendingReportCount}</Text>
+            </View>
+          )}
+          <Text style={s.modToolsChevron}>›</Text>
+        </Pressable>
+      )}
+      {/* organizer announcement — an ephemeral notice, separate from the standing rules */}
+      {!!announcementText && (
+        <View style={s.announcement}>
+          <Text style={s.announcementText}>📣 {announcementText}</Text>
+        </View>
+      )}
+      {/* organizer standing rules */}
+      {!!guideText && (
+        <GuideCard
+          guideText={guideText}
+          guideTitle={guideTitle}
+          guideUpdatedAt={guideUpdatedAt}
+          nowMs={nowMs}
+        />
+      )}
+
+      {/* mod log header + count + layout toggle */}
+      <View style={s.logHeader}>
+        <Text style={s.logHeading}>MODERATION LOG</Text>
+        <Text style={s.logCount}>{countLabel}</Text>
+        <View style={s.flex1} />
+        <LayoutToggle layout={layout} onChange={setLayout} />
+      </View>
+
+      {/* search */}
+      <View style={s.searchWrap}>
+        <View style={s.searchBox}>
+          <Text style={s.searchIcon}>🔍</Text>
+          <TextInput
+            style={s.searchInput}
+            placeholder="Search removals, tags, moderators…"
+            placeholderTextColor={colors.textMuted}
+            value={query}
+            onChangeText={setQuery}
+            autoCapitalize="none"
+            autoCorrect={false}
+          />
+        </View>
+      </View>
+
+      {/* filter chips */}
+      <View style={s.chipRow}>
+        {CHIPS.map(c => {
+          const active = filter === c.id;
+          return (
+            <Pressable
+              key={c.id}
+              onPress={() => setFilter(c.id)}
+              style={[s.chip, active ? s.chipActive : s.chipInactive]}
+              accessibilityLabel={`Filter by ${c.label}`}
+              accessibilityState={{selected: active}}>
+              <Text style={[s.chipText, active ? s.chipTextActive : s.chipTextInactive]}>
+                {c.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    </>
+  );
+
   return (
     <View style={s.root}>
-      <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={s.scroll}>
-        {/* moderator-only entry to the console — present only when the organizer-signed roster
-            makes this viewer a moderator (the integrator passes onOpenModTools only then). */}
-        {isModerator && onOpenModTools && (
-          <Pressable style={s.modToolsCard} onPress={onOpenModTools} accessibilityLabel="Open moderator tools">
-            <View style={s.modToolsIcon}>
-              <Text style={s.modToolsGlyph}>🛡️</Text>
-            </View>
-            <View style={s.flex1}>
-              <Text style={s.modToolsTitle}>Moderator tools</Text>
-              <Text style={s.modToolsSub}>Review reports &amp; manage bans</Text>
-            </View>
-            {pendingReportCount > 0 && (
-              <View style={s.modToolsBadge}>
-                <Text style={s.modToolsBadgeText}>{pendingReportCount}</Text>
-              </View>
-            )}
-            <Text style={s.modToolsChevron}>›</Text>
-          </Pressable>
-        )}
-        {/* organizer announcement — an ephemeral notice, separate from the standing rules */}
-        {!!announcementText && (
-          <View
-            style={{
-              backgroundColor: 'rgba(79,142,236,0.12)',
-              borderColor: 'rgba(79,142,236,0.35)',
-              borderWidth: 1,
-              borderRadius: 10,
-              padding: 12,
-              marginBottom: 12,
-            }}>
-            <Text style={{color: '#9ecbff', fontSize: 14, fontWeight: '600'}}>📣 {announcementText}</Text>
-          </View>
-        )}
-        {/* organizer standing rules */}
-        {!!guideText && (
-          <GuideCard
-            guideText={guideText}
-            guideTitle={guideTitle}
-            guideUpdatedAt={guideUpdatedAt}
-            nowMs={nowMs}
-          />
-        )}
-
-        {/* mod log header + count + layout toggle */}
-        <View style={s.logHeader}>
-          <Text style={s.logHeading}>MODERATION LOG</Text>
-          <Text style={s.logCount}>{countLabel}</Text>
-          <View style={s.flex1} />
-          <LayoutToggle layout={layout} onChange={setLayout} />
-        </View>
-
-        {/* search */}
-        <View style={s.searchWrap}>
-          <View style={s.searchBox}>
-            <Text style={s.searchIcon}>🔍</Text>
-            <TextInput
-              style={s.searchInput}
-              placeholder="Search removals, tags, moderators…"
-              placeholderTextColor={colors.textMuted}
-              value={query}
-              onChangeText={setQuery}
-              autoCapitalize="none"
-              autoCorrect={false}
-            />
-          </View>
-        </View>
-
-        {/* filter chips */}
-        <View style={s.chipRow}>
-          {CHIPS.map(c => {
-            const active = filter === c.id;
-            return (
-              <Pressable
-                key={c.id}
-                onPress={() => setFilter(c.id)}
-                style={[s.chip, active ? s.chipActive : s.chipInactive]}
-                accessibilityLabel={`Filter by ${c.label}`}
-                accessibilityState={{selected: active}}>
-                <Text style={[s.chipText, active ? s.chipTextActive : s.chipTextInactive]}>
-                  {c.label}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
-
-        {/* entry list — Grouped or Timeline */}
-        {rows.length === 0 ? (
+      <FlatList
+        data={listData}
+        keyExtractor={keyExtractor}
+        renderItem={renderItem}
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={s.scroll}
+        ListHeaderComponent={listHeader}
+        // Trailing gutter that matches the old list container's paddingBottom (16/18px). Only shown
+        // when rows are present, so the empty state keeps its own generous padding.
+        ListFooterComponent={listData.length > 0 ? <View style={s.listFooterPad} /> : null}
+        ListEmptyComponent={
           <Text style={s.empty}>
             {total === 0 ? 'Nothing has been moderated yet.' : 'Nothing matches your search.'}
           </Text>
-        ) : layout === 'grouped' ? (
-          /* ── Grouped layout ── */
-          <View style={s.list}>
-            {groups.map(g => (
-              <View key={g.label}>
-                <Text style={s.groupLabel}>{g.label.toUpperCase()}</Text>
-                <View style={s.groupItems}>
-                  {g.items.map(r => (
-                    <EntryCard key={r.key} row={r} onOpen={() => setOpenKey(r.key)} />
-                  ))}
-                </View>
-              </View>
-            ))}
-          </View>
-        ) : (
-          /* ── Timeline layout ── */
-          <View style={s.timelineList}>
-            {rows.map(r => (
-              <TimelineEntry key={r.key} row={r} onOpen={() => setOpenKey(r.key)} />
-            ))}
-          </View>
-        )}
-      </ScrollView>
+        }
+      />
 
       {openRow && (
         <DetailSheet
@@ -838,6 +897,17 @@ const s = StyleSheet.create({
   },
   modToolsBadgeText: {color: '#ffffff', fontSize: 12, fontWeight: '700'},
   modToolsChevron: {fontSize: 20, color: colors.textMuted, marginLeft: 4},
+
+  // organizer announcement banner
+  announcement: {
+    backgroundColor: 'rgba(79,142,236,0.12)',
+    borderColor: 'rgba(79,142,236,0.35)',
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 12,
+    marginBottom: 12,
+  },
+  announcementText: {color: '#9ecbff', fontSize: 14, fontWeight: '600'},
 
   // organizer card
   guideWrap: {paddingHorizontal: 14, paddingTop: 14, paddingBottom: 4},
@@ -914,18 +984,25 @@ const s = StyleSheet.create({
   chipTextActive: {color: '#ffffff'},
   chipTextInactive: {color: colors.textSecondary},
 
-  // grouped list
-  list: {paddingHorizontal: 14, paddingBottom: 18},
-  groupLabel: {
+  // grouped list — day label + per-item gutters that reproduce the old nested-View spacing under
+  // FlatList (which has no `gap`): 14px horizontal list padding, 9px between siblings, 16px after
+  // the last entry of a group; the day label keeps its old 2px inset inside the 14px gutter (→16).
+  groupLabelRow: {
     fontSize: 11,
     color: colors.textMuted,
     fontWeight: '700',
     letterSpacing: 0.88,
     paddingTop: 6,
-    paddingHorizontal: 2,
+    paddingHorizontal: 16,
     paddingBottom: 9,
   },
-  groupItems: {gap: 9, marginBottom: 16},
+  groupedItem: {paddingHorizontal: 14},
+  groupedItemMid: {marginBottom: 9},
+  groupedItemLast: {marginBottom: 16},
+  timelineItem: {paddingHorizontal: 14},
+  // Trailing gutter matching the old list container's paddingBottom (the inner list View sat inside
+  // the scroll's paddingBottom:32, which is preserved on contentContainerStyle).
+  listFooterPad: {height: 18},
   empty: {textAlign: 'center', color: colors.textMuted, fontSize: 14, paddingVertical: 30, paddingHorizontal: 24},
 
   // entry card (grouped layout)
@@ -982,7 +1059,6 @@ const s = StyleSheet.create({
   tagPillText: {fontSize: 11, color: colors.textSecondary},
 
   // timeline layout
-  timelineList: {paddingHorizontal: 14, paddingBottom: 18},
   timelineRow: {flexDirection: 'row', gap: 0},
   timelineRail: {
     width: 30,

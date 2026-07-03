@@ -25,10 +25,11 @@ import {SendProgress} from './SendProgress';
 import {labelMetaFor, DEFAULT_LABELS, type LabelConfig, type PostLabel} from '../labels';
 import {VoicePlayer} from './VoicePlayer';
 import {relTimeShort} from '../../ui/relTime';
+import {shortenNpub} from '../../util/npub';
 import {paragraphAlign, rtlVerticalFix} from '../../ui/textDirection';
 
 function shortNpub(npub: string): string {
-  return npub.length > 16 ? `${npub.slice(0, 8)}…${npub.slice(-4)}` : npub;
+  return shortenNpub(npub, {lead: 8, tail: 4, minLen: 16});
 }
 
 /** A post is "tweet-like" when it has no title, no special body, and reads short. */
@@ -442,7 +443,7 @@ const s = StyleSheet.create({
   sheetItemLast: {borderBottomWidth: 0},
   sheetIcon: {width: 16, alignItems: 'center'},
   sheetText: {fontSize: 16, fontWeight: '500', color: colors.textPrimary},
-  sheetDanger: {color: '#e5837a'},
+  sheetDanger: {color: colors.danger},
   sheetCancel: {
     backgroundColor: colors.surface,
     borderWidth: 1,

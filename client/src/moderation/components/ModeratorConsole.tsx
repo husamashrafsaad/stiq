@@ -24,10 +24,11 @@
 import React, {useEffect, useMemo, useState} from 'react';
 import {Modal, Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import {safeNpubEncode} from '../../util/npub';
+import {safeNpubEncode, shortenNpub} from '../../util/npub';
 import {GradientDot} from '../../ui/GradientDot';
 import {colors} from '../../ui/theme';
 import type {GradientSpec} from '../../media/gradient';
+import {relTime as relTimeStyled} from '../../ui/relTime';
 import type {ModScope} from '../organizerConfig';
 import type {PendingReport} from '../queue';
 import type {BannedMember} from '../bans';
@@ -85,17 +86,12 @@ const SCOPE_LABELS: Record<ModScope, string> = {
 };
 
 function shortNpub(npub: string): string {
-  return npub.length > 16 ? `${npub.slice(0, 12)}…${npub.slice(-4)}` : npub;
+  return shortenNpub(npub, {lead: 12, tail: 4, minLen: 16});
 }
 
 /** Relative age, design-style: "now" / "25m" / "3h" / "2d". */
 function relTime(tsSeconds: number, nowMs: number): string {
-  const mins = Math.max(0, Math.round((nowMs / 1000 - tsSeconds) / 60));
-  if (mins < 1) return 'now';
-  if (mins < 60) return `${mins}m`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h`;
-  return `${Math.floor(hrs / 24)}d`;
+  return relTimeStyled(tsSeconds, 'log', nowMs);
 }
 
 type ConsoleTab = 'reports' | 'logged';

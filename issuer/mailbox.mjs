@@ -16,12 +16,65 @@
  */
 import {pathToFileURL} from 'url';
 import {join} from 'path';
+import {readFileSync, writeFileSync, existsSync} from 'fs';
 
 const KIND_ENROLL_REQUEST = 9020;
 const KIND_ENROLL_RESPONSE = 9023;
 const KIND_DRAW_REQUEST = 9024;
 const KIND_DRAW_RESPONSE = 9025;
 const MAILBOX_TTL_SECONDS = 48 * 3600;
+
+// Requests carry an `expiration` tag of now + MAILBOX_TTL_SECONDS, so an event older than the TTL
+// can never be answered anyway. We keep the processed-id memory (and the subscription `since`
+// floor) to a window a bit wider than that TTL: old enough events are dropped from the relay's
+// own replay and from our dedupe set, keeping both bounded over months of uptime.
+const SEEN_WINDOW_SECONDS = MAILBOX_TTL_SECONDS + 6 * 3600;
+// Reach back this far before the newest processed event when (re)subscribing, so requests that
+// landed on the relay during a reconnect gap (slightly older created_at than what we already
+// processed) are still delivered. Dedupe-before-decrypt then discards the ones we already answered.
+const SINCE_OVERLAP_SECONDS = 3 * 3600;
+
+/**
+ * Decide whether a just-received request event is new work or a replay we've already handled.
+ * Pure + exported so it can be unit-tested without a live relay. Consulted BEFORE any decrypt or
+ * PoW mining, which is the whole point: stale replays cost nothing.
+ *
+ * @param {{id?:string, created_at?:number}} ev  the incoming event
+ * @param {Set<string>} seen                     ids we've already processed (mutated on accept)
+ * @param {number} nowSec                        current unix time in seconds
+ * @returns {boolean} true if the caller should process ev (and it's now recorded as seen)
+ */
+export function shouldProcess(ev, seen, nowSec) {
+  const id = ev?.id;
+  if (typeof id !== 'string' || id.length === 0) return false; // malformed — nothing to dedupe on
+  if (seen.has(id)) return false;                              // already answered on a prior pass
+  const createdAt = ev?.created_at;
+  // Drop events older than the memory window outright: they're past the mailbox TTL, so even a
+  // fresh one is unanswerable, and admitting them would let an old replay grow `seen` unbounded.
+  if (typeof createdAt === 'number' && createdAt < nowSec - SEEN_WINDOW_SECONDS) return false;
+  seen.add(id);
+  return true;
+}
+
+// Clock-skew allowance when advancing the subscription high-water mark from an event's
+// created_at. Anything further ahead is treated as "now": a single malicious/mistimed request
+// with a far-future created_at must NOT push highWater — and with it the next REQ's `since`
+// floor — past the present, or every genuinely new request would be silently excluded forever,
+// with the poison persisting via the sidecar.
+const HIGHWATER_SKEW_SECONDS = 900; // 15 min
+
+/**
+ * The timestamp an accepted event contributes to the high-water mark: its created_at, clamped so
+ * a missing/bogus/far-future value counts as `nowSec`. Pure + exported for unit tests.
+ *
+ * @param {number|undefined} createdAt  the event's created_at (seconds) — may be absent or bogus
+ * @param {number} nowSec               current unix time in seconds
+ * @returns {number} the clamped timestamp to fold into highWater
+ */
+export function clampHighWater(createdAt, nowSec) {
+  if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) return nowSec;
+  return createdAt > nowSec + HIGHWATER_SKEW_SECONDS ? nowSec : createdAt;
+}
 
 /** Count leading zero bits of a hex event id (NIP-13 difficulty). */
 function leadingZeroBits(idHex) {
@@ -56,6 +109,62 @@ function leadingZeroBits(idHex) {
 export async function startMailbox(o) {
   const log = o.log || (m => console.log('[mailbox] ' + m));
   const socks = o.socks || process.env.STIQ_TOR_SOCKS || 'socks5h://127.0.0.1:9050';
+
+  // Replay guard. The relay resends every stored request on each (re)subscribe; without this the
+  // mailbox would re-decrypt + PoW-mine an error for every stale event on every reconnect —
+  // unbounded rework that can wedge the single JS thread. We remember processed ids (checked
+  // before decrypt) and the newest created_at we've handled, both persisted to a small JSON
+  // sidecar so a restart doesn't replay either. `since` on the subscription keeps the relay from
+  // resending most history in the first place; dedupe covers the reconnect-gap overlap window.
+  const SEEN_PATH = join(o.dirname, 'mailbox_seen.json');
+  const seen = new Set();       // processed ids — the O(1) dedupe check consulted before decrypt
+  const seenAt = new Map();     // id -> created_at, so the sidecar can be pruned by age on write
+  let highWater = 0;            // newest created_at we've processed (seconds)
+  try {
+    if (existsSync(SEEN_PATH)) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const saved = JSON.parse(readFileSync(SEEN_PATH, 'utf8'));
+      // Clamp on load too: a future `high` (pre-clamp sidecar or hand-edit) must not poison `since`.
+      const high = Number(saved?.high) || 0;
+      highWater = high > 0 ? clampHighWater(high, nowSec) : 0;
+      // Only rehydrate ids still inside the window; drop expired ones so the set stays bounded.
+      for (const [id, createdAt] of Object.entries(saved?.seen || {})) {
+        const ca = Number(createdAt);
+        if (Number.isFinite(ca) && ca >= nowSec - SEEN_WINDOW_SECONDS) { seen.add(id); seenAt.set(id, ca); }
+      }
+    }
+  } catch (e) { log('could not read ' + SEEN_PATH + ' (' + (e?.message || e) + '); starting fresh.'); }
+
+  // Write the sidecar and prune expired ids from memory in one pass. Synchronous so stop() can
+  // flush immediately; debounced via persistSeen() on the hot path.
+  function flushSeen() {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const out = {};
+    for (const [id, createdAt] of seenAt) {
+      if (createdAt >= nowSec - SEEN_WINDOW_SECONDS) out[id] = createdAt;
+      else { seen.delete(id); seenAt.delete(id); } // prune expired from memory too
+    }
+    try { writeFileSync(SEEN_PATH, JSON.stringify({high: highWater, seen: out}, null, 2) + '\n'); }
+    catch (e) { log('could not write ' + SEEN_PATH + ' (' + (e?.message || e) + ').'); }
+  }
+
+  let persistTimer = null;
+  function persistSeen() {
+    if (persistTimer) return; // debounce — a burst of requests writes once
+    persistTimer = setTimeout(() => { persistTimer = null; flushSeen(); }, 2000);
+    persistTimer.unref?.(); // don't keep the process alive just for a pending flush
+  }
+
+  // Record a just-accepted event's created_at and advance the high-water mark, then schedule a
+  // persist. Called only after shouldProcess() has admitted the event. The clamp (see
+  // clampHighWater) stops a far-future created_at from poisoning the `since` floor; it also
+  // bounds seenAt so a far-future id still ages out of the prune window normally.
+  function noteProcessed(ev) {
+    const createdAt = clampHighWater(ev?.created_at, Math.floor(Date.now() / 1000));
+    seenAt.set(ev.id, createdAt);
+    if (createdAt > highWater) highWater = createdAt;
+    persistSeen();
+  }
 
   let WebSocket, SocksProxyAgent, ntPure, ntNip44;
   try {
@@ -150,14 +259,24 @@ export async function startMailbox(o) {
     const kinds = o.drawTokens ? [KIND_ENROLL_REQUEST, KIND_DRAW_REQUEST] : [KIND_ENROLL_REQUEST];
     ws.on('open', () => {
       log('connected to relay (' + (isOnion ? 'Tor' : 'direct') + '); listening for requests.');
-      ws.send(JSON.stringify(['REQ', subId, {kinds, '#p': [o.organizerPub]}]));
+      // Ask the relay only for events newer than (highWater - overlap): it stops replaying most
+      // history, and the overlap keeps requests that arrived during a reconnect gap. Fresh install
+      // (highWater 0) omits `since` entirely so nothing is missed on first run.
+      const filter = {kinds, '#p': [o.organizerPub]};
+      if (highWater > 0) filter.since = Math.max(0, highWater - SINCE_OVERLAP_SECONDS);
+      ws.send(JSON.stringify(['REQ', subId, filter]));
     });
     ws.on('message', data => {
       let msg;
       try { msg = JSON.parse(data.toString()); } catch { return; }
       if (msg[0] !== 'EVENT' || msg[1] !== subId) return;
-      if (msg[2]?.kind === KIND_ENROLL_REQUEST) void handleRequest(ws, msg[2]);
-      else if (msg[2]?.kind === KIND_DRAW_REQUEST && o.drawTokens) void handleDraw(ws, msg[2]);
+      const ev = msg[2];
+      // Dedupe BEFORE decrypt/PoW: stale replays (from the overlap window or a since-less relay)
+      // cost one Set lookup, not a full decrypt + mined error response.
+      if (!shouldProcess(ev, seen, Math.floor(Date.now() / 1000))) return;
+      noteProcessed(ev);
+      if (ev.kind === KIND_ENROLL_REQUEST) void handleRequest(ws, ev);
+      else if (ev.kind === KIND_DRAW_REQUEST && o.drawTokens) void handleDraw(ws, ev);
     });
     ws.on('close', () => { if (!stopped) scheduleReconnect(); });
     ws.on('error', err => { log('socket error: ' + (err?.message || err)); try { ws.close(); } catch {} });
@@ -173,6 +292,7 @@ export async function startMailbox(o) {
     stop() {
       stopped = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; flushSeen(); }
       try { ws?.close(); } catch {}
     },
   };

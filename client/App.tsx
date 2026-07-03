@@ -36,13 +36,16 @@ import {createEncryptedEventStore} from './src/nostr/sqliteFactory';
 import {createSecureStorage} from './src/keys';
 import type {SecureStorage} from './src/keys/keystore';
 import {RelayClient} from './src/nostr/RelayClient';
-import {createFeedAndDmPlan, buildFeedFilter, FEED_KINDS} from './src/nostr/subscriptionPlan';
+import type {ReqFilter} from './src/nostr/protocol';
+import {relayBackoffMs, shouldRotateCircuit} from './src/nostr/reconnectBackoff';
+import {createFeedAndDmPlan, buildFeedFilter, FEED_KINDS, groupChatSince} from './src/nostr/subscriptionPlan';
 import {createTorRelaySocket} from './src/nostr/torSocket';
 import {getActiveCommunityKey} from './src/blind/communityKey';
 import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, RELAY_SUPPORTS_NIP29} from './src/config';
 import {DEFAULT_TAG_POLICY} from './src/feed/tagPolicy';
 import {DEFAULT_LABELS} from './src/feed/labels';
 import {DEFAULT_POST_RULES} from './src/feed/postRules';
+import {DEFAULT_PICTURE_RULES} from './src/feed/pictureRules';
 import {DEFAULT_REASONS} from './src/moderation/reasons';
 import {DEFAULT_RANKING} from './src/feed/sort';
 import {RemovalSheet} from './src/moderation/components/RemovalSheet';
@@ -134,6 +137,8 @@ const INITIAL: AppSnapshot = {
   reasons: DEFAULT_REASONS,
   ranking: DEFAULT_RANKING,
   allowVoice: false,
+  pictureRules: DEFAULT_PICTURE_RULES,
+  picturesSpentBytes: 0,
   bookmarkedPostIds: [],
   lockedPostIds: [],
   pinnedPostIds: [],
@@ -823,12 +828,22 @@ function App(): React.JSX.Element {
         // NIP-29: open a group-scoped subscription (chat by #h, relay state by #d) while a
         // group view is on screen. Both filters are scoped, satisfying the relay's group query
         // rule. Closed when the view unmounts.
-        subscribeGroup: groupId =>
+        subscribeGroup: groupId => {
+          // Incremental chat resub: only pull messages/reactions newer than this group's cached
+          // high-water mark (minus a 300s overlap for relay lag). Without this, every reconnect —
+          // and resubscribeGroups() re-opens EVERY joined group on every reconnect — re-streamed the
+          // whole chat history of every group over Tor and re-verified each event. `since` is left
+          // off (full history) on a fresh device with no cached chat for the group. State kinds
+          // (39000-39005) are replaceable/addressable, so the relay only returns their latest.
+          const chatFilter: ReqFilter = {kinds: [9, 11, 12, 7], '#h': [groupId]};
+          const since = groupChatSince(store, groupId, 300);
+          if (since !== undefined) chatFilter.since = since;
           relay?.subscribeScoped(`group:${groupId}`, [
-            {kinds: [9, 11, 12, 7], '#h': [groupId]},
+            chatFilter,
             {kinds: [39000, 39001, 39002, 39003, 39004], '#d': [groupId]},
             {kinds: [39005], '#h': [groupId]},
-          ]),
+          ]);
+        },
         unsubscribeGroup: groupId => relay?.closeSub(`group:${groupId}`),
         // Pull-to-refresh: re-run the relay's feed reconciliation. Resolves immediately when the
         // relay isn't connected yet so the spinner never hangs.
@@ -1016,9 +1031,11 @@ function App(): React.JSX.Element {
               return;
             }
             relayFailureStreak = receivedData ? 0 : relayFailureStreak + 1;
-            // The onion was unreachable over this circuit — rotate to a fresh one before the
-            // next attempt so we don't keep riding the same dead rendezvous circuit.
-            if (!receivedData) {
+            // The onion was unreachable over this circuit — rotate to a fresh one before the next
+            // attempt so we don't keep riding the same dead rendezvous circuit. Only every Nth
+            // failure, though: Tor rate-limits NEWNYM to ~once/10s, so asking on every fast failure
+            // wasted the rotation (Tor ignored it) and churned half-built circuits.
+            if (!receivedData && shouldRotateCircuit(relayFailureStreak)) {
               requestNewTorCircuit();
             }
             // Escalation: if rotating circuits still can't reach the onion after several tries,
@@ -1044,8 +1061,10 @@ function App(): React.JSX.Element {
               })();
               return;
             }
-            // Quick retry: NEWNYM takes a moment to provision fresh circuits.
-            setTimeout(startRelay, 3_000);
+            // Capped exponential backoff (5s→60s) keyed on the failure streak, so a persistent
+            // outage stops hammering the relay/circuits and settles into an infrequent poll. A
+            // successful connect resets the streak (markRelayAlive), restoring a fast first retry.
+            setTimeout(startRelay, relayBackoffMs(relayFailureStreak));
           };
 
           // A WS that opens but never carries a single frame must count as a failure, or we'd
@@ -1076,6 +1095,12 @@ function App(): React.JSX.Element {
               ? {
                   subId: 'feed',
                   filter: {kinds: FEED_KINDS},
+                  // getItems only extracts {id, created_at} from the feed buckets. This once
+                  // JSON.parsed every raw feed row on every connect/pull-to-refresh, but the store
+                  // is now memory-first (sqliteStore.ts, 455fe0b): query() serves warm buckets from
+                  // RAM with no SELECT/parse. The residual is a RAM gather + one sort per call —
+                  // trivial at community scale and confined to spinner-covered (re)connect/refresh
+                  // moments — so a dedicated id/created_at accessor isn't worth the extra store API.
                   getItems: () =>
                     store
                       .query({kinds: FEED_KINDS})
@@ -1504,6 +1529,8 @@ function App(): React.JSX.Element {
       postRules={snapshot.postRules}
       ranking={snapshot.ranking}
       allowVoice={snapshot.allowVoice}
+      pictureRules={snapshot.pictureRules}
+      picturesSpentBytes={snapshot.picturesSpentBytes}
       onPostVoice={voice => runtimeRef.current?.postVoice(voice) ?? Promise.resolve()}
       bookmarkedPostIds={snapshot.bookmarkedPostIds}
       lockedPostIds={snapshot.lockedPostIds}

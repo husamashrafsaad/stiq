@@ -39,7 +39,11 @@ import {
 import {normalizeTagPolicy, type TagPolicy} from '../tagPolicy';
 import {RichEditor, type RichEditorHandle} from './RichEditor';
 import {VoiceComposer} from './VoiceComposer';
+import {PictureComposer} from './PictureComposer';
 import {encodeInlineVoice} from '../voice';
+import {DEFAULT_PICTURE_RULES, type PictureRules} from '../pictureRules';
+import {extractInlinePictures} from '../picture';
+import {bodyForMeasure} from '../inlineMedia';
 import {Icon} from '../../ui/icons';
 
 export interface ComposerScreenProps {
@@ -65,6 +69,10 @@ export interface ComposerScreenProps {
   promoteNote?: string;
   /** No.9: when set, shows a 🎙️ button that records an inline voice clip embedded into the body. */
   allowVoice?: boolean;
+  /** Organizer picture limits — gates the "Add picture" option + enforces size/allowance in the UI. */
+  pictureRules?: PictureRules;
+  /** Picture token bytes the member has already spent this period (for the allowance gate). */
+  pictureSpentBytes?: number;
   /** Open the drafts list from inside the editor so a saved draft can be resumed (No.5). */
   onOpenDrafts?: () => void;
 }
@@ -85,6 +93,8 @@ export function ComposerScreen({
   onRemoveSaved,
   promoteNote,
   allowVoice,
+  pictureRules = DEFAULT_PICTURE_RULES,
+  pictureSpentBytes = 0,
   onOpenDrafts,
 }: ComposerScreenProps): React.JSX.Element {
   const [savedPickerOpen, setSavedPickerOpen] = useState(false);
@@ -97,6 +107,7 @@ export function ComposerScreen({
   const [linkTitle, setLinkTitle] = useState('');
   const [linkUrl, setLinkUrl] = useState('');
   const [voiceOpen, setVoiceOpen] = useState(false);
+  const [pictureOpen, setPictureOpen] = useState(false);
   // The RichEditor manages its own selection/toolbar; the host drives it imperatively (link/embeds/voice).
   const edRef = useRef<RichEditorHandle>(null);
   // Progressive disclosure (No.3): a titleless post follows tweet-like rules; tapping "Add a title"
@@ -317,7 +328,14 @@ export function ComposerScreen({
 
   // Soft enforcement of the organizer's per-post-type rules (min/max length + label-required).
   // postKind is declared above (drives the drop-on-type-flip effects); polls were removed.
-  const violations = evaluatePost({kind: postKind, body: content, label: label ?? null}, postRules);
+  const violations = evaluatePost({kind: postKind, body: bodyForMeasure(content), label: label ?? null}, postRules);
+
+  // Picture bytes already in THIS unsent body — added to the member's period spend so the allowance
+  // gate accounts for pictures already dropped into the post (and self-corrects if one is deleted).
+  const pendingPicBytes = useMemo(
+    () => extractInlinePictures(content).reduce((n, p) => n + p.weightBytes, 0),
+    [content],
+  );
 
   const canPublish = Boolean(content.trim() || title.trim()) && violations.length === 0;
 
@@ -466,6 +484,14 @@ export function ComposerScreen({
                 </View>
               </Pressable>
             )}
+            {pictureRules.allow && (
+              <Pressable style={s.linkInsertBtn} onPress={() => setPictureOpen(true)}>
+                <View style={{flexDirection: 'row', alignItems: 'center', gap: 7}}>
+                  <Text style={s.picInsertGlyph}>▦</Text>
+                  <Text style={s.linkInsertText}>Picture</Text>
+                </View>
+              </Pressable>
+            )}
             <Pressable style={[s.linkInsertBtn, cwMode && s.linkInsertBtnActive]} onPress={() => setCwMode(p => !p)}>
               <View style={{flexDirection: 'row', alignItems: 'center', gap: 7}}>
                 <Icon name="⚠️" size={15} />
@@ -581,6 +607,17 @@ export function ComposerScreen({
               edRef.current?.insertToken(encodeInlineVoice(voice));
               setVoiceOpen(false);
             }}
+          />
+        )}
+
+        {/* Add-a-picture flow — the framed picture embeds as an inline chip in the body. */}
+        {pictureRules.allow && (
+          <PictureComposer
+            visible={pictureOpen}
+            onClose={() => setPictureOpen(false)}
+            rules={pictureRules}
+            spentBytes={pictureSpentBytes + pendingPicBytes}
+            onAdd={token => edRef.current?.insertToken(token)}
           />
         )}
 
@@ -755,6 +792,7 @@ const s = StyleSheet.create({
   linkInsertBtn: {flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 10},
   linkInsertBtnActive: {backgroundColor: colors.accentSoft},
   linkInsertText: {color: colors.textSecondary, fontSize: 14, fontWeight: '500'},
+  picInsertGlyph: {color: colors.textSecondary, fontSize: 15},
   linkInsertActive: {color: colors.textPrimary},
   cwInput: {
     marginHorizontal: space.md,

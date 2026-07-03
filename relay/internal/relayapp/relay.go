@@ -103,8 +103,13 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	var closeFn func()
 	var queryFn func(context.Context, nostr.Filter) (chan *nostr.Event, error)
 	// saveEvent stores a relay-generated event (NIP-29 group state) through the same backend
-	// as member events, bypassing the RejectEvent path.
+	// as member events, bypassing the RejectEvent path. The 39000-39005 state kinds are all
+	// addressable (30000-39999), so they route through ReplaceEvent: each emission deletes the
+	// prior version for the same (kind, relay-author, d-tag) instead of appending forever
+	// (finding #26 — raw SaveEvent let superseded state accumulate in badger unbounded).
+	// deleteEvent removes one outright (used to purge a deleted group's state events).
 	var saveEvent func(context.Context, *nostr.Event) error
+	var deleteEvent func(context.Context, *nostr.Event) error
 	if cfg.DataDir != "" {
 		db := &badger.BadgerBackend{Path: cfg.DataDir}
 		if err := db.Init(); err != nil {
@@ -117,7 +122,8 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 		// over Tor. Setting CountEvents also makes khatru advertise NIP-45 in its NIP-11 doc.
 		relay.CountEvents = append(relay.CountEvents, db.CountEvents)
 		queryFn = db.QueryEvents
-		saveEvent = db.SaveEvent
+		saveEvent = db.ReplaceEvent
+		deleteEvent = db.DeleteEvent
 		// Periodic Badger value-log GC: reclaims space from deleted/overwritten events.
 		// 0.5 = run GC only if ≥50% of value-log bytes are reclaimable (Badger default).
 		gcTicker := time.NewTicker(15 * time.Minute)
@@ -147,7 +153,8 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 		relay.DeleteEvent = append(relay.DeleteEvent, db.DeleteEvent)
 		relay.CountEvents = append(relay.CountEvents, db.CountEvents)
 		queryFn = db.QueryEvents
-		saveEvent = db.SaveEvent
+		saveEvent = db.ReplaceEvent
+		deleteEvent = db.DeleteEvent
 		closeFn = func() { db.Close() }
 	}
 
@@ -202,7 +209,7 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	}
 	groupGuard := policy.NewGroupGuard(groupStore, relaySK, relayPK, func(e *nostr.Event) {
 		_ = saveEvent(context.Background(), e)
-	})
+	}, queryFn, deleteEvent)
 
 	// The content-neutral weight gate: max event size + tag count. It consults no identity, so
 	// it is the only body-dependent admission check and runs early (right after the signature)
