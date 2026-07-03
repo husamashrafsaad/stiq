@@ -32,6 +32,7 @@ import {
 import {launchCamera, launchImageLibrary} from 'react-native-image-picker';
 import Svg, {Circle} from 'react-native-svg';
 import {colors, radius, space, weight as fweight} from '../../ui/theme';
+import {Icon} from '../../ui/icons';
 import {getMediaService, type RgbaImage} from '../../media/mediaService';
 import {indexedPngDataUri} from '../../media/png';
 import {
@@ -574,7 +575,7 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
             <Text style={s.doneTitle}>Added</Text>
             <View style={s.doneChip}>
               <View style={s.doneChipIc}>
-                <Text style={s.doneChipIcText}>🖼️</Text>
+                <Icon name="🖼️" size={14} />
               </View>
               <Text style={s.doneChipLbl} numberOfLines={1}>{added.label}</Text>
               <Text style={s.doneChipDim}> · tap to load</Text>
@@ -887,7 +888,6 @@ const s = StyleSheet.create({
     paddingHorizontal: 11,
   },
   doneChipIc: {width: 26, height: 26, borderRadius: 7, backgroundColor: colors.accentSoft, alignItems: 'center', justifyContent: 'center'},
-  doneChipIcText: {color: colors.link, fontSize: 14, textAlign: 'center', includeFontPadding: false},
   doneChipLbl: {fontSize: 13, fontWeight: fweight.semibold, color: colors.textPrimary, flexShrink: 1},
   doneChipDim: {fontSize: 13, fontWeight: fweight.medium, color: colors.textMuted},
   doneCopy: {color: colors.textSecondary, fontSize: 13.5, lineHeight: 20, maxWidth: 260, textAlign: 'center', marginBottom: 22},

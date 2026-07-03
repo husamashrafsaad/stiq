@@ -37,6 +37,13 @@ describe('richEditorHtml', () => {
     expect(html).not.toContain('&lt;pre&gt;');
   });
 
+  it('labels the inline picture chip with the framed-image emoji, not the retired ▦ glyph', () => {
+    // chipLabel() emits 🖼️ (U+1F5BC) for [[pic:…]] tokens, matching the framed-image icon used
+    // app-wide, and no longer the ▦ crosshatch (U+25A6).
+    expect(html).toContain('\\uDDBC'); // low surrogate of 🖼️ (U+1F5BC)
+    expect(html).not.toContain('\\u25A6'); // the retired ▦ crosshatch
+  });
+
   it('the bubble FLOATS over the selection (fixed, JS-positioned) instead of pinning to the top', () => {
     // position:fixed + inline left/top set by positionBubble() = a bubble that tracks the selection.
     expect(html.replace(/\s+/g, ' ')).toContain('#bar { display: none; position: fixed;');

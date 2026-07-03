@@ -29,6 +29,7 @@ import {
   type TextInputSelectionChangeEventData,
 } from 'react-native';
 import {colors} from '../../ui/theme';
+import {Icon, hasIcon} from '../../ui/icons';
 import {dirAlign, firstStrongDir, splitParagraphs} from '../../ui/textDirection';
 
 /** Accent trailing round-button metrics (＋ and send/mic), matching the Channels mockup. */
@@ -155,7 +156,11 @@ export function MessageComposer({
               style={[s.menuRow, i === items.length - 1 && s.menuRowLast]}
               accessibilityLabel={`composer-add-${it.label}`}
               onPress={() => { setMenuOpen(false); it.onPress(); }}>
-              <Text style={s.menuIcon}>{it.icon}</Text>
+              {/* Functional emoji render as flat Twemoji SVG via <Icon> (identical on every device,
+                  matching the Expand editor's insert bar); a glyph with no Twemoji falls back to text. */}
+              <View style={s.menuIcon}>
+                {hasIcon(it.icon) ? <Icon name={it.icon} size={16} /> : <Text style={s.menuIconTxt}>{it.icon}</Text>}
+              </View>
               <Text style={s.menuLabel}>{it.label}</Text>
             </Pressable>
           ))}
@@ -277,7 +282,8 @@ const s = StyleSheet.create({
     borderBottomColor: colors.border,
   },
   menuRowLast: {borderBottomWidth: 0},
-  menuIcon: {fontSize: 15, width: 20, textAlign: 'center'},
+  menuIcon: {width: 22, alignItems: 'center', justifyContent: 'center'},
+  menuIconTxt: {fontSize: 15, textAlign: 'center'},
   menuLabel: {fontSize: 15, color: colors.textPrimary},
 
   // "Add a link" prompt (centered card)

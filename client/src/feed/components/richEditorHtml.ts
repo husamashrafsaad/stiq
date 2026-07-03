@@ -279,7 +279,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   }
   function chipLabel(tok) {
     if (VOICE_RE.test(tok)) return '\\uD83C\\uDF99 Voice clip';
-    if (PIC_RE.test(tok)) return '\\u25A6 Picture';
+    if (PIC_RE.test(tok)) return '\\uD83D\\uDDBC\\uFE0F Picture';
     return '\\uD83D\\uDD17 Referenced post';
   }
   // Build a chip element WITHOUT innerHTML (token stored as a data attribute, label as text).
