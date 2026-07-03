@@ -4,31 +4,48 @@
  * Hermes does not ship a reliable global TextDecoder, so we decode by hand. Malformed
  * sequences are replaced with U+FFFD rather than throwing.
  */
+// fromCharCode.apply chokes on very large argument arrays under Hermes; stringify in bounded chunks.
+const CHUNK = 8192;
+const REPLACEMENT = 0xfffd; // U+FFFD REPLACEMENT CHARACTER (was the literal '�')
+
 export function utf8Decode(bytes: Uint8Array): string {
-  let out = '';
-  let i = 0;
   const n = bytes.length;
+  // Collect UTF-16 code units into a densely-appended array, then stringify in bounded chunks.
+  // This replaces the old per-char `out += String.fromCharCode(...)` which reallocated the growing
+  // output on every append — O(n) copies that froze the JS thread on ~5MB reader-mode pages.
+  const units: number[] = [];
+  let i = 0;
   while (i < n) {
     const b0 = bytes[i++]!;
     if (b0 < 0x80) {
-      out += String.fromCharCode(b0);
+      units.push(b0);
     } else if (b0 >= 0xc0 && b0 < 0xe0 && i < n) {
       const b1 = bytes[i++]!;
-      out += String.fromCharCode(((b0 & 0x1f) << 6) | (b1 & 0x3f));
+      units.push(((b0 & 0x1f) << 6) | (b1 & 0x3f));
     } else if (b0 >= 0xe0 && b0 < 0xf0 && i + 1 < n) {
       const b1 = bytes[i++]!;
       const b2 = bytes[i++]!;
-      out += String.fromCharCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
+      units.push(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
     } else if (b0 >= 0xf0 && i + 2 < n) {
       const b1 = bytes[i++]!;
       const b2 = bytes[i++]!;
       const b3 = bytes[i++]!;
       let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
       cp -= 0x10000;
-      out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+      units.push(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
     } else {
-      out += '�';
+      units.push(REPLACEMENT);
     }
+  }
+  // fromCharCode.apply chokes on very large argument arrays under Hermes; emit in bounded chunks.
+  // A surrogate pair is pushed as two adjacent units, so a chunk split between them still produces
+  // the correct concatenated string (fromCharCode never re-combines pairs).
+  if (units.length <= CHUNK) {
+    return String.fromCharCode.apply(null, units);
+  }
+  let out = '';
+  for (let p = 0; p < units.length; p += CHUNK) {
+    out += String.fromCharCode.apply(null, units.slice(p, p + CHUNK));
   }
   return out;
 }
