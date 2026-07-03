@@ -423,8 +423,26 @@ export function ComposerScreen({
       return;
     }
     if (saveTimer.current) clearTimeout(saveTimer.current);
-    if (edRef.current) edRef.current.requestMarkdown(doPublish);
-    else doPublish(content);
+    // The flush round-trips to the RichEditor WebView, which can (a) call back with an EMPTY body
+    // if the bridge is mid-race, or (b) never call back at all. Either would silently drop the post
+    // — no submit, no Posting overlay. So: fall back to the last debounced editor state (`content`,
+    // already known non-empty by the step-1 gate) when the flush is empty, and arm a timeout that
+    // publishes that same state if the callback never fires. A `settled` latch makes whichever path
+    // wins the only one that submits.
+    let settled = false;
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (body: string): void => {
+      if (settled) return;
+      settled = true;
+      if (flushTimer) clearTimeout(flushTimer);
+      doPublish(body.trim() ? body : content);
+    };
+    if (edRef.current) {
+      edRef.current.requestMarkdown(finish);
+      flushTimer = setTimeout(() => finish(content), 500);
+    } else {
+      finish(content);
+    }
   };
 
   const resetToFresh = (): void => {

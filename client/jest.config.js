@@ -7,6 +7,10 @@ module.exports = {
   // reliably broken under --runInBand when the old setupFiles jest.mock lost the race).
   moduleNameMapper: {
     '^react-native-webview$': '<rootDir>/__mocks__/react-native-webview.js',
+    // Same race: the clipboard package throws on its missing native module at import
+    // time whenever the setupFiles jest.mock loses the registry race under parallel
+    // workers (RichEditor imports it at module scope, so App/MainScreen chains hit it).
+    '^@react-native-clipboard/clipboard$': '<rootDir>/__mocks__/react-native-clipboard.js',
   },
   // nostr-tools and its @noble/@scure crypto deps ship ESM that Jest must transform.
   // (Verified: although nostr-tools/pure itself resolves to a prebuilt CJS bundle, it `require`s
