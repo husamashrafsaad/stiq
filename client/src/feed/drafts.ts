@@ -30,6 +30,8 @@ export interface Draft {
   content: string;
   tags: string[];
   savedAt: number;
+  /** The post-type label chosen in the composer, if any (shown + readiness-checked in Drafts). */
+  label?: string;
   /** Where this draft belongs. Absent ⇒ feed (back-compat). */
   location?: DraftLocation;
 }
