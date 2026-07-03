@@ -41,6 +41,8 @@ import {FeedList} from '../../feed/components/FeedList';
 import {RichText} from '../../feed/components/RichText';
 import {DEFAULT_SPACE_RULE_SET} from '../../channels/spaceRules';
 import {ComposerScreen} from '../../feed/components/ComposerScreen';
+import {DraftsScreen} from '../../feed/components/DraftsScreen';
+import {limitsFromRules} from '../../feed/editorRules';
 import {VoiceComposer} from '../../feed/components/VoiceComposer';
 import {searchFeed} from '../../feed/search';
 import {SearchTimeButton} from '../../ui/SearchTimeButton';
@@ -88,8 +90,7 @@ import type {PendingReport} from '../../moderation/queue';
 import type {BannedMember} from '../../moderation/bans';
 import type {LoggedAuthor} from '../../moderation/advisory';
 import type {PinnedCommentHistory} from '../../feed/pinned';
-import {newDraftId, type DraftStoreApi, type Draft} from '../../feed/drafts';
-import {DraftsScreen} from '../../feed/components/DraftsScreen';
+import {type DraftStoreApi, type Draft} from '../../feed/drafts';
 import {labelMetaFor, DEFAULT_LABELS, type PostLabel, type LabelConfig} from '../../feed/labels';
 import {DEFAULT_POST_RULES, type PostRules} from '../../feed/postRules';
 
@@ -1307,35 +1308,23 @@ export function MainScreen({
         />
       )}
 
-      {/* ── Drafts screen (design_handoff_drafts) — grouped, filterable, status-checked ── */}
+      {/* ── Drafts screen — grouped/filtered list with rule-mirrored status chips + undo ── */}
       <DraftsScreen
         visible={draftsOpen}
         drafts={draftList}
+        limits={limitsFromRules(postRules)}
+        labels={labels}
         onClose={() => setDraftsOpen(false)}
         onNew={() => { setDraftsOpen(false); startNewPost(); }}
-        onResume={resume}
-        onDelete={d => {
-          void draftStore?.delete(d.id);
-          setDraftList(list => list.filter(x => x.id !== d.id));
+        onOpen={resume}
+        onDelete={id => {
+          void draftStore?.delete(id);
+          setDraftList(list => list.filter(x => x.id !== id));
         }}
-        onRestore={d => {
-          void draftStore?.save(d);
-          setDraftList(list => [...list, d]);
-        }}
-        onDuplicate={d => {
-          const copy: Draft = {...d, id: newDraftId(), savedAt: Date.now()};
+        onDuplicate={copy => {
           void draftStore?.save(copy);
           setDraftList(list => [copy, ...list]);
         }}
-        postRules={postRules}
-        labels={labels}
-        locationGradient={loc =>
-          loc.channelType === 'public'
-            ? channels.find(c => c.id === loc.channelId)?.gradient ?? null
-            : loc.channelType === 'dm'
-              ? onGetProfile?.(loc.channelId)?.gradient ?? null
-              : onGetGroupState?.(loc.channelId)?.gradient ?? null
-        }
       />
 
       {/* Full-page composer (No.1) — a slide-up editor. Its own Modal gates mounting, so it's cheap

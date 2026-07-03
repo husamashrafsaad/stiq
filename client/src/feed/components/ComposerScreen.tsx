@@ -1,26 +1,41 @@
 /**
- * ComposerScreen — full-screen "New Post" modal (picture 3).
+ * ComposerScreen — the reworked full-screen Post Editor (design_handoff_post_editor).
  *
- * An optional Title field makes the post a NIP-23 article (kind 30023).
- * Without a title it publishes as a plain kind-1 note.
- * Draft autosave: the body + title are autosaved to DraftStore on every change;
- * resuming a draft pre-fills the form and deletes the draft on publish.
+ * A two-step flow: **Write** (title + rich-text body, gated by a live size-rule meter) → **Details**
+ * (label, tags, content warning) → **Publish**. One idea drives everything: a post is a Note or an
+ * Article, and which one it is follows only from whether you give it a title (`modeOf`). That single
+ * distinction cascades into the header, the body placeholder, the meter rule, and whether a Label is
+ * required.
+ *
+ * The meter (Write step) and the Drafts status chip share one rule set — `editorRules.ts` — so the
+ * live editor and a saved draft can never disagree. Required fields are *calm*: neutral grey guidance
+ * that turns green when satisfied, and a blocked Next/Publish shakes the offending region rather than
+ * reddening it.
+ *
+ * The rich-text body reuses the existing sandboxed WebView editor (RichEditor); formatting is
+ * selection-only (its bubble), and Link/Embed are a persistent Insert bar here in RN.
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   Alert,
+  Animated,
   Dimensions,
+  Easing,
+  Keyboard,
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
   SafeAreaView,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
 } from 'react-native';
 import {nip19} from 'nostr-tools';
-import {colors, radius, space, type as typeScale} from '../../ui/theme';
+import {colors, radius} from '../../ui/theme';
 import {paragraphAlign} from '../../ui/textDirection';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import type {GradientSpec} from '../../media/gradient';
@@ -28,19 +43,20 @@ import type {DraftStoreApi, Draft} from '../drafts';
 import {newDraftId} from '../drafts';
 import {normalizeTag} from '../tags';
 import {labelMetaFor, normalizeLabels, DEFAULT_LABELS, type PostLabel, type LabelConfig} from '../labels';
+import {scopeAppliesTo, DEFAULT_POST_RULES, type PostRules} from '../postRules';
 import {
-  evaluatePost,
-  violationMessage,
-  scopeAppliesTo,
-  DEFAULT_POST_RULES,
-  type PostRules,
-  type PostKind,
-} from '../postRules';
+  countStats,
+  limitsFromRules,
+  modeOf,
+  validateDetails,
+  validateWrite,
+  type WriteState,
+} from '../editorRules';
 import {normalizeTagPolicy, type TagPolicy} from '../tagPolicy';
 import {RichEditor, type RichEditorHandle} from './RichEditor';
 import {VoiceComposer} from './VoiceComposer';
-import {PictureComposer} from './PictureComposer';
 import {encodeInlineVoice} from '../voice';
+import {PictureComposer} from './PictureComposer';
 import {DEFAULT_PICTURE_RULES, type PictureRules} from '../pictureRules';
 import {extractInlinePictures} from '../picture';
 import {bodyForMeasure} from '../inlineMedia';
@@ -57,27 +73,58 @@ export interface ComposerScreenProps {
   tagPolicy?: TagPolicy;
   /** Organizer-defined post labels — the chips shown in the label picker. */
   labels?: LabelConfig;
-  /** Organizer-defined per-post-type length/label rules (soft composer guardrail). */
+  /** Organizer-defined per-post-type length/label rules — the source of the meter's size rules. */
   postRules?: PostRules;
-  /** The viewer's gradient identity, for the "Posting to the community" context row. */
+  /** The viewer's gradient identity, for the "Posting to the community" byline. */
   myGradient?: GradientSpec | null;
-  /** Saved (bookmarked) posts the author can embed as a reference via the 🔖 Saved button. */
+  /** Saved (bookmarked) posts the author can embed as a reference via the 🔖 Embed button. */
   savedPosts?: {id: string; title: string; snippet: string; name?: string; gradient?: GradientSpec | null}[];
-  /** Remove a post from the saved list (the ✕ on a Saved-picker row). */
+  /** Remove a post from the saved list (the ✕ on an Embed-picker row). */
   onRemoveSaved?: (id: string) => void;
-  /** No.5: when set, the composer is promoting a channel post to the feed — shows this banner. */
+  /** When set, the composer is promoting a channel post to the feed — shows this banner. */
   promoteNote?: string;
-  /** No.9: when set, shows a 🎙️ button that records an inline voice clip embedded into the body. */
+  /** When set, shows a 🎙️ Voice insert that records an inline voice clip embedded into the body. */
   allowVoice?: boolean;
-  /** Organizer picture limits — gates the "Add picture" option + enforces size/allowance in the UI. */
+  /** Open the drafts list from the byline so a saved draft can be resumed. */
+  onOpenDrafts?: () => void;
+  /** Organizer picture limits — gates the "Add picture" insert + enforces size/allowance in the UI. */
   pictureRules?: PictureRules;
   /** Picture token bytes the member has already spent this period (for the allowance gate). */
   pictureSpentBytes?: number;
-  /** Open the drafts list from inside the editor so a saved draft can be resumed (No.5). */
-  onOpenDrafts?: () => void;
 }
 
 const AUTOSAVE_DEBOUNCE_MS = 800;
+const SLIDE_MS = 260;
+const POST_DELAY_MS = 900;
+
+/** True when the body carries an inserted reference/voice embed (so an embed-only body isn't "empty"). */
+function bodyHasEmbed(md: string): boolean {
+  return /nostr:(?:nevent1|note1|naddr1)[a-z0-9]+/i.test(md) || /\[\[voice:[^\]]+\]\]/.test(md);
+}
+
+/** A light plain-text reduction of the markdown body for the Details preview snippet. */
+function previewText(md: string): string {
+  return md
+    .replace(/\[\[voice:[^\]]+\]\]/g, '🎙 voice clip')
+    .replace(/nostr:(?:nevent1|note1|naddr1)[a-z0-9]+/gi, '🔗 referenced post')
+    .replace(/^#{1,3}\s+/gm, '')
+    .replace(/^>\s?/gm, '')
+    .replace(/^[-*]\s+/gm, '• ')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/[*_`]/g, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\n{2,}/g, '\n')
+    .trim();
+}
+
+const METER_TRACK: Record<WriteState, string> = {
+  empty: colors.borderLight,
+  ok: colors.success,
+  under: colors.accent,
+  over: colors.danger,
+  long: colors.warning,
+};
 
 export function ComposerScreen({
   visible,
@@ -93,43 +140,59 @@ export function ComposerScreen({
   onRemoveSaved,
   promoteNote,
   allowVoice,
+  onOpenDrafts,
   pictureRules = DEFAULT_PICTURE_RULES,
   pictureSpentBytes = 0,
-  onOpenDrafts,
 }: ComposerScreenProps): React.JSX.Element {
+  const [step, setStep] = useState<1 | 2>(1);
   const [savedPickerOpen, setSavedPickerOpen] = useState(false);
   const [title, setTitle] = useState(initialDraft?.title ?? '');
   const [content, setContent] = useState(initialDraft?.content ?? '');
   const [tagDraft, setTagDraft] = useState('');
   const [tags, setTags] = useState<string[]>(initialDraft?.tags ?? []);
-  const [label, setLabel] = useState<PostLabel | undefined>(initialDraft?.label);
+  const [label, setLabel] = useState<PostLabel | undefined>(initialDraft?.label ?? undefined);
   const [linkDialogOpen, setLinkDialogOpen] = useState(false);
   const [linkTitle, setLinkTitle] = useState('');
   const [linkUrl, setLinkUrl] = useState('');
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [pictureOpen, setPictureOpen] = useState(false);
-  // The RichEditor manages its own selection/toolbar; the host drives it imperatively (link/embeds/voice).
-  const edRef = useRef<RichEditorHandle>(null);
-  // Progressive disclosure (No.3): a titleless post follows tweet-like rules; tapping "Add a title"
-  // promotes the inline box into the article editor (title + label) without it becoming a full page.
-  const [titleShown, setTitleShown] = useState(Boolean(initialDraft?.title));
+  const [titleFocused, setTitleFocused] = useState(false);
   // Content warning (NIP-36): when enabled, adds a content-warning tag and the reason text.
-  const [cwMode, setCwMode] = useState(false);
-  const [cwText, setCwText] = useState('');
+  const [cwMode, setCwMode] = useState(Boolean(initialDraft?.contentWarning));
+  const [cwText, setCwText] = useState(initialDraft?.contentWarning ?? '');
+  // Publish overlay phase: idle (hidden) → posting (spinner) → done (recap card).
+  const [publishPhase, setPublishPhase] = useState<'idle' | 'posting' | 'done'>('idle');
+
+  const edRef = useRef<RichEditorHandle>(null);
   const draftId = useRef(initialDraft?.id ?? newDraftId());
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const postTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Normalize the organizer config once, at the boundary. A tagPolicy/labels set persisted by an
-  // older app version can lack fields added later (tagScopes, label appliesTo); reading them raw
-  // crashed render with "Cannot convert undefined value to object". Normalizing here makes every
-  // downstream use below safe regardless of the stored shape (defense-in-depth — the community
-  // store also repairs on read). Undefined props fall back to the built-in defaults.
+  const W = Dimensions.get('window').width;
+  const slide = useRef(new Animated.Value(0)).current; // 0 = Write, 1 = Details
+  const meterShake = useRef(new Animated.Value(0)).current;
+  const labelShake = useRef(new Animated.Value(0)).current;
+  const tagsShake = useRef(new Animated.Value(0)).current;
+
   const tagPolicy = useMemo(() => normalizeTagPolicy(tagPolicyProp), [tagPolicyProp]);
   const labels = useMemo(() => normalizeLabels(labelsProp) ?? DEFAULT_LABELS, [labelsProp]);
+  const limits = useMemo(() => limitsFromRules(postRules), [postRules]);
 
-  // Reset form when visibility flips on (new post, not resumed draft)
+  // Reset the whole form whenever the composer opens (fresh post, or a resumed draft).
   useEffect(() => {
-    if (visible && !initialDraft) {
+    if (!visible) return;
+    setStep(1);
+    slide.setValue(0);
+    setPublishPhase('idle');
+    if (initialDraft) {
+      setTitle(initialDraft.title);
+      setContent(initialDraft.content);
+      setTags(initialDraft.tags);
+      setLabel(initialDraft.label ?? undefined);
+      setCwMode(Boolean(initialDraft.contentWarning));
+      setCwText(initialDraft.contentWarning ?? '');
+      draftId.current = initialDraft.id;
+    } else {
       setTitle('');
       setContent('');
       setTags([]);
@@ -139,30 +202,29 @@ export function ComposerScreen({
       setCwText('');
       draftId.current = newDraftId();
     }
-    if (visible && initialDraft) {
-      setTitle(initialDraft.title);
-      setContent(initialDraft.content);
-      setTags(initialDraft.tags);
-      setLabel(initialDraft.label);
-      draftId.current = initialDraft.id;
-    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible]);
 
-  // Whether the post is currently an article (has a title) or a note — drives which labels and
-  // community tags the organizer offers, plus the per-type length/label rules.
-  const postKind: PostKind = title.trim() ? 'article' : 'note';
+  useEffect(
+    () => () => {
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+      if (postTimer.current) clearTimeout(postTimer.current);
+    },
+    [],
+  );
 
-  // Drop a chosen label when the organizer removes it from the set, or when it is scoped to the
-  // OTHER post type (e.g. an article-only label after the title is cleared back to a note).
+  // Note vs Article — derived from the title, never a toggle. Everything downstream keys off this.
+  const postKind = modeOf(title);
+
+  // Drop a chosen label when it stops being offered for the current post type (e.g. an article-only
+  // label after the title is cleared back to a note).
   useEffect(() => {
     if (!label) return;
     const def = labels.find(l => l.id === label);
     if (!def || !scopeAppliesTo(def.appliesTo, postKind)) setLabel(undefined);
   }, [label, labels, postKind]);
 
-  // Drop selected community tags scoped to the other post type when the type flips. Free-text
-  // member tags (absent from tagScopes) are always kept.
+  // Drop community tags scoped to the other post type when the type flips (free-text tags are kept).
   useEffect(() => {
     setTags(prev => {
       const next = prev.filter(t => scopeAppliesTo(tagPolicy.tagScopes[t] ?? 'all', postKind));
@@ -171,7 +233,7 @@ export function ComposerScreen({
   }, [postKind, tagPolicy]);
 
   const scheduleSave = useCallback(
-    (t: string, c: string, tgs: string[], lbl: PostLabel | undefined) => {
+    (t: string, c: string, tgs: string[], lbl: PostLabel | undefined, cw: string | undefined) => {
       if (!draftStore) return;
       if (saveTimer.current) clearTimeout(saveTimer.current);
       saveTimer.current = setTimeout(() => {
@@ -180,110 +242,202 @@ export function ComposerScreen({
           title: t,
           content: c,
           tags: tgs,
-          label: lbl,
+          label: lbl ?? null,
+          contentWarning: cw,
           savedAt: Date.now(),
         });
       }, AUTOSAVE_DEBOUNCE_MS);
     },
     [draftStore],
   );
+  const save = useCallback(
+    (over: Partial<{title: string; content: string; tags: string[]; label: PostLabel | undefined; cw: string | undefined}>) => {
+      scheduleSave(
+        over.title ?? title,
+        over.content ?? content,
+        over.tags ?? tags,
+        'label' in over ? over.label : label,
+        'cw' in over ? over.cw : cwMode && cwText.trim() ? cwText : undefined,
+      );
+    },
+    [scheduleSave, title, content, tags, label, cwMode, cwText],
+  );
 
   const handleTitleChange = (t: string): void => {
     setTitle(t);
-    scheduleSave(t, content, tags, label);
+    save({title: t});
   };
   const handleContentChange = (c: string): void => {
     setContent(c);
-    scheduleSave(title, c, tags, label);
-  };
-  /** Choose/clear a label — persisted into the draft like every other composer field. */
-  const handleLabelChange = (l: PostLabel | undefined): void => {
-    setLabel(l);
-    scheduleSave(title, content, tags, l);
+    save({content: c});
   };
 
-  // Organizer-configured cap on tags per post (0 = unlimited). The relay also enforces this.
+  // ── size-rule meter + step gates ────────────────────────────────────────────
+  // Measure the body with inline media (embeds / voice / pictures) stripped, so a chip never counts
+  // toward the note/article size rule; an embed- or picture-only body still counts as non-empty.
+  const stats = useMemo(
+    () =>
+      countStats(
+        bodyForMeasure(content),
+        bodyHasEmbed(content) || extractInlinePictures(content).length > 0,
+      ),
+    [content],
+  );
+  // Picture bytes already in THIS unsent body — added to the member's period spend so the allowance
+  // gate accounts for pictures already dropped into the post (and self-corrects if one is deleted).
+  const pendingPicBytes = useMemo(
+    () => extractInlinePictures(content).reduce((n, p) => n + p.weightBytes, 0),
+    [content],
+  );
+  const write = useMemo(() => validateWrite(postKind, stats, limits), [postKind, stats, limits]);
+
+  const visibleLabels = useMemo(
+    () => labels.filter(l => scopeAppliesTo(l.appliesTo, postKind)),
+    [labels, postKind],
+  );
+  const labelRequired = postKind === 'article' && visibleLabels.length > 0;
+  const details = validateDetails(postKind, tags, label ?? null, labelRequired);
+
+  const shake = useCallback((v: Animated.Value): void => {
+    v.setValue(0);
+    Animated.sequence([
+      Animated.timing(v, {toValue: 1, duration: 50, useNativeDriver: true}),
+      Animated.timing(v, {toValue: -1, duration: 50, useNativeDriver: true}),
+      Animated.timing(v, {toValue: 0.6, duration: 50, useNativeDriver: true}),
+      Animated.timing(v, {toValue: 0, duration: 50, useNativeDriver: true}),
+    ]).start();
+  }, []);
+
+  const goToStep = useCallback(
+    (next: 1 | 2): void => {
+      Keyboard.dismiss();
+      setStep(next);
+      Animated.timing(slide, {
+        toValue: next === 2 ? 1 : 0,
+        duration: SLIDE_MS,
+        easing: Easing.bezier(0.3, 0.85, 0.3, 1),
+        useNativeDriver: true,
+      }).start();
+    },
+    [slide],
+  );
+
+  const handleNext = (): void => {
+    if (write.ok) {
+      goToStep(2);
+    } else {
+      shake(meterShake);
+    }
+  };
+
+  const handleBack = (): void => goToStep(1);
+
+  // ── tags ────────────────────────────────────────────────────────────────────
   const atTagLimit = tagPolicy.maxTags > 0 && tags.length >= tagPolicy.maxTags;
-
-  const addTag = (): void => {
-    const normalized = normalizeTag(tagDraft);
+  const addTagValue = (raw: string): void => {
+    const normalized = normalizeTag(raw);
     if (normalized && !tags.includes(normalized) && !atTagLimit) {
       const next = [...tags, normalized];
       setTags(next);
-      scheduleSave(title, content, next, label);
+      save({tags: next});
     }
+  };
+  const addTagFromInput = (): void => {
+    addTagValue(tagDraft);
     setTagDraft('');
   };
-
   const removeTag = (tag: string): void => {
     const next = tags.filter(t => t !== tag);
     setTags(next);
-    scheduleSave(title, content, next, label);
+    save({tags: next});
+  };
+  const onTagKeyPress = (key: string): void => {
+    const last = tags[tags.length - 1];
+    if (key === 'Backspace' && tagDraft === '' && last) removeTag(last);
+  };
+  // Suggested tags = the organizer's community tags for this post type that aren't already added.
+  const suggestions = useMemo(
+    () =>
+      tagPolicy.communityTags.filter(
+        t => scopeAppliesTo(tagPolicy.tagScopes[t] ?? 'all', postKind) && !tags.includes(t),
+      ),
+    [tagPolicy, postKind, tags],
+  );
+
+  const setLabelChoice = (id: PostLabel): void => {
+    const next = label === id ? undefined : id;
+    setLabel(next);
+    save({label: next});
+  };
+  const setCw = (on: boolean): void => {
+    setCwMode(on);
+    save({cw: on && cwText.trim() ? cwText : undefined});
   };
 
-  /** Open the link dialog (collects title + URL); insertion is driven through the editor ref. */
+  // ── inserts ─────────────────────────────────────────────────────────────────
   const openLinkDialog = (): void => {
     setLinkTitle('');
     setLinkUrl('');
     setLinkDialogOpen(true);
   };
-
   const insertLink = (): void => {
     let url = linkUrl.trim();
     if (!url) return;
-    if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
-    const linkLabel = linkTitle.trim() || url;
-    edRef.current?.insertLink(linkLabel, url);
+    if (!/^(https?:\/\/|stiq:)/i.test(url)) url = `https://${url}`;
+    edRef.current?.insertLink(linkTitle.trim() || url, url);
     setLinkDialogOpen(false);
     setLinkTitle('');
     setLinkUrl('');
   };
-
-  /** Insert a reference embed to a saved post: a nostr:nevent the editor renders as an atomic chip. */
   const insertSavedEmbed = (postId: string): void => {
     let uri: string;
-    try { uri = `nostr:${nip19.neventEncode({id: postId})}`; }
-    catch { setSavedPickerOpen(false); return; }
+    try {
+      uri = `nostr:${nip19.neventEncode({id: postId})}`;
+    } catch {
+      setSavedPickerOpen(false);
+      return;
+    }
     edRef.current?.insertToken(uri);
     setSavedPickerOpen(false);
   };
 
+  // ── publish ─────────────────────────────────────────────────────────────────
+  const doPublish = (body: string): void => {
+    if (!body.trim() && !title.trim()) return;
+    void draftStore?.delete(draftId.current);
+    onSubmit(
+      body,
+      tags,
+      title.trim() || undefined,
+      label,
+      cwMode && cwText.trim() ? cwText.trim() : undefined,
+    );
+    setPublishPhase('posting');
+    postTimer.current = setTimeout(() => setPublishPhase('done'), POST_DELAY_MS);
+  };
+
   const handlePublish = (): void => {
-    if (!content.trim() && !title.trim()) return;
-    if (saveTimer.current) clearTimeout(saveTimer.current);
-    // Flush the editor first so the final keystrokes (still inside the 120ms change debounce) make it
-    // into the published body; then delete the draft and submit against the freshest markdown.
-    //
-    // The flush round-trips to the RichEditor WebView, which can (a) call back with an EMPTY body
-    // if the bridge is mid-race, or (b) never call back at all. Either would silently drop the post
-    // — no submit, no optimistic item, no loader. So: fall back to the last debounced editor state
-    // (`content`, already known non-empty by the guard above) when the flush is empty, and arm a
-    // timeout that publishes that same state if the callback never fires. A `settled` latch makes
-    // whichever path wins the only one that submits.
-    let settled = false;
-    let flushTimer: ReturnType<typeof setTimeout> | undefined;
-    const finish = (body: string): void => {
-      if (settled) return;
-      settled = true;
-      if (flushTimer) clearTimeout(flushTimer);
-      const finalBody = body.trim() ? body : content;
-      if (!finalBody.trim() && !title.trim()) return;
-      void draftStore?.delete(draftId.current);
-      onSubmit(
-        finalBody,
-        tags,
-        title.trim() || undefined,
-        label,
-        cwMode && cwText.trim() ? cwText.trim() : undefined,
-      );
-      onClose();
-    };
-    if (edRef.current) {
-      edRef.current.requestMarkdown(finish);
-      flushTimer = setTimeout(() => finish(content), 500);
-    } else {
-      finish(content);
+    if (!details.ok) {
+      if (!details.tagsOk) shake(tagsShake);
+      if (details.labelNeeded && !details.labelOk) shake(labelShake);
+      return;
     }
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    if (edRef.current) edRef.current.requestMarkdown(doPublish);
+    else doPublish(content);
+  };
+
+  const resetToFresh = (): void => {
+    setTitle('');
+    setContent('');
+    setTags([]);
+    setTagDraft('');
+    setLabel(undefined);
+    setCwMode(false);
+    setCwText('');
+    setPublishPhase('idle');
+    draftId.current = newDraftId();
+    goToStep(1);
   };
 
   const saveDraftNow = (): void => {
@@ -293,26 +447,21 @@ export function ComposerScreen({
       title,
       content,
       tags,
-      label,
+      label: label ?? null,
+      contentWarning: cwMode && cwText.trim() ? cwText.trim() : undefined,
       savedAt: Date.now(),
     });
   };
 
-  const handleSaveDraft = (): void => {
-    saveDraftNow();
-    onClose();
-  };
-
   const handleCancel = (): void => {
     const dirty = title.trim().length > 0 || content.trim().length > 0;
-    // Nothing typed, or no place to save → just close.
     if (!dirty || !draftStore) {
       if (saveTimer.current) clearTimeout(saveTimer.current);
       onClose();
       return;
     }
-    Alert.alert('Discard post?', 'Save it as a draft or discard it.', [
-      {text: 'Save as draft', onPress: handleSaveDraft},
+    Alert.alert('Discard this post?', 'Save it as a draft or discard it.', [
+      {text: 'Save as draft', onPress: () => { saveDraftNow(); onClose(); }},
       {
         text: 'Discard',
         style: 'destructive',
@@ -322,283 +471,333 @@ export function ComposerScreen({
           onClose();
         },
       },
-      {text: 'Keep editing', style: 'cancel'},
+      {text: 'Keep writing', style: 'cancel'},
     ]);
   };
 
-  // Soft enforcement of the organizer's per-post-type rules (min/max length + label-required).
-  // postKind is declared above (drives the drop-on-type-flip effects); polls were removed.
-  const violations = evaluatePost({kind: postKind, body: bodyForMeasure(content), label: label ?? null}, postRules);
-
-  // Picture bytes already in THIS unsent body — added to the member's period spend so the allowance
-  // gate accounts for pictures already dropped into the post (and self-corrects if one is deleted).
-  const pendingPicBytes = useMemo(
-    () => extractInlinePictures(content).reduce((n, p) => n + p.weightBytes, 0),
-    [content],
-  );
-
-  const canPublish = Boolean(content.trim() || title.trim()) && violations.length === 0;
-
-  // No.1: the composer is a FULL-PAGE editor again (a slide-up modal), not an inline panel atop the
-  // feed. The Modal gates mounting (its WebView editor is created only while open) — no early return.
-  // Auto-flip the short prose inputs (title, CW, tag) to their text's direction (first strong char).
-  // The body uses the WYSIWYG RichEditor, which manages its own input, so it isn't flipped here.
   const titleDir = paragraphAlign(title);
-  // Labels and community tags the organizer offers for the CURRENT post type (the "enforced at
-  // local level" part of per-type rules — the other type's chips simply aren't shown).
-  const visibleLabels = labels.filter(l => scopeAppliesTo(l.appliesTo, postKind));
-  const visibleCommunityTags = tagPolicy.communityTags.filter(t =>
-    scopeAppliesTo(tagPolicy.tagScopes[t] ?? 'all', postKind),
-  );
+  const rightEnabled = step === 1 ? write.ok : details.ok;
+
   return (
-   <Modal visible={visible} animationType="slide" onRequestClose={handleCancel}>
-    <SafeAreaView style={s.page}>
-      {/* Header */}
-      <View style={s.header}>
-        <Pressable onPress={handleCancel} hitSlop={8}>
-          <Text style={s.headerCancel}>Cancel</Text>
-        </Pressable>
-        <Text style={s.headerTitle}>{promoteNote ? 'Enable replies' : postKind === 'article' ? 'New article' : 'New post'}</Text>
-        <View style={s.headerActions}>
-          {draftStore && (
-            <Pressable onPress={handleSaveDraft} hitSlop={8} disabled={!canPublish}>
-              <Text style={[s.headerSave, !canPublish && s.headerPublishDisabled]}>Save draft</Text>
+    <Modal visible={visible} animationType="slide" onRequestClose={step === 1 ? handleCancel : handleBack}>
+      <SafeAreaView style={s.page}>
+        {/* ── Nav bar: one left button, a centered title, one right pill ── */}
+        <View style={s.header}>
+          <Pressable onPress={step === 1 ? handleCancel : handleBack} hitSlop={10} style={s.headerSide}>
+            <Text style={s.headerLeft}>{step === 1 ? 'Cancel' : '‹ Back'}</Text>
+          </Pressable>
+          <Text style={s.headerTitle}>
+            {step === 2 ? 'Post details' : postKind === 'article' ? 'New article' : 'New post'}
+          </Text>
+          <View style={[s.headerSide, s.headerRight]}>
+            <Pressable
+              style={[s.pill, !rightEnabled && s.pillDisabled]}
+              onPress={step === 1 ? handleNext : handlePublish}
+              hitSlop={10}>
+              <Text style={s.pillText}>{step === 1 ? 'Next' : 'Publish'}</Text>
+            </Pressable>
+          </View>
+        </View>
+
+        {/* ── Byline: who & where + a Drafts entry ── */}
+        <View style={s.byline}>
+          <GradientAvatar gradient={myGradient} seed="me" size={28} />
+          <Text style={s.bylineText} numberOfLines={1}>
+            Posting to <Text style={s.bylineStrong}>the community</Text> · anonymously
+          </Text>
+          <View style={s.flex} />
+          {onOpenDrafts && draftStore && (
+            <Pressable onPress={onOpenDrafts} hitSlop={8} accessibilityLabel="view drafts">
+              <Text style={s.draftsLink}>Drafts</Text>
             </Pressable>
           )}
-          <Pressable
-            style={[s.publishBtn, !canPublish && s.publishBtnDisabled]}
-            onPress={handlePublish}
-            disabled={!canPublish}
-            hitSlop={8}>
-            <Text style={s.headerPublish}>Publish</Text>
-          </Pressable>
         </View>
-      </View>
 
-      {/* Posting context — who & where + a Drafts entry (No.5) */}
-      <View style={s.context}>
-        <GradientAvatar gradient={myGradient} seed="me" size={26} />
-        <Text style={s.contextText}>
-          Posting to <Text style={s.contextStrong}>the community</Text> · anonymously
-        </Text>
-        <View style={{flex: 1}} />
-        {onOpenDrafts && draftStore && (
-          <Pressable onPress={onOpenDrafts} hitSlop={8} accessibilityLabel="view drafts">
-            <Text style={s.draftsLink}>🗂 Drafts</Text>
-          </Pressable>
+        {promoteNote && (
+          <View style={s.promoteNote}>
+            <Text style={s.promoteNoteText}>💬 {promoteNote}</Text>
+          </View>
         )}
-      </View>
 
-      {promoteNote && (
-        <View style={s.promoteNote}>
-          <Text style={s.promoteNoteText}>💬 {promoteNote}</Text>
-        </View>
-      )}
+        {/* ── The two steps in a 200%-wide track that slides horizontally ── */}
+        <View style={s.stepsClip}>
+          <Animated.View
+            style={[
+              s.stepsTrack,
+              {width: W * 2, transform: [{translateX: slide.interpolate({inputRange: [0, 1], outputRange: [0, -W]})}]},
+            ]}>
+            {/* ── Step 1 — Write ── */}
+            <View style={{width: W}}>
+              <KeyboardAvoidingView
+                style={s.flex}
+                behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+                <ScrollView
+                  style={s.flex}
+                  contentContainerStyle={s.writeScroll}
+                  keyboardShouldPersistTaps="handled">
+                  <TextInput
+                    style={[s.titleInput, titleDir]}
+                    placeholder="Title"
+                    placeholderTextColor={colors.textMuted}
+                    value={title}
+                    onChangeText={handleTitleChange}
+                    onFocus={() => setTitleFocused(true)}
+                    onBlur={() => setTitleFocused(false)}
+                    returnKeyType="next"
+                  />
+                  {postKind === 'note' && titleFocused && (
+                    <Text style={s.titleHint}>Leave blank for a quick note — type a title to write an article.</Text>
+                  )}
+                  <RichEditor
+                    ref={edRef}
+                    value={content}
+                    onChange={handleContentChange}
+                    placeholder={postKind === 'article' ? 'Write your article…' : 'Share an idea with the community…'}
+                    minHeight={220}
+                    maxHeight={Math.round(Dimensions.get('window').height * 0.5)}
+                    onRequestLink={openLinkDialog}
+                    // Chromeless body (no box) with the text aligned to the title's gutter — the
+                    // ScrollView already provides the 16px left inset, so the editor pads 0 on X.
+                    bordered={false}
+                    theme={{padX: 0}}
+                  />
+                </ScrollView>
 
-      <ScrollView style={s.body} contentContainerStyle={s.bodyContent} keyboardShouldPersistTaps="handled">
-        <View style={s.editorCard}>
-          {/* Title (No.3): hidden in tweet mode; an "Add a title" affordance promotes the box into
-              the article editor in place. A titleless post follows the tweet-like rules. */}
-          {titleShown ? (
-            <View style={s.titleRow}>
-              <TextInput
-                style={[s.titleInput, titleDir]}
-                placeholder="Title…"
-                placeholderTextColor={colors.textMuted}
-                value={title}
-                onChangeText={handleTitleChange}
-                returnKeyType="next"
-                autoFocus
-              />
-              <Pressable
-                hitSlop={8}
-                onPress={() => { setTitleShown(false); if (title) handleTitleChange(''); }}
-                accessibilityLabel="remove-title">
-                <Text style={s.titleRemove}>✕</Text>
-              </Pressable>
-            </View>
-          ) : (
-            <Pressable style={s.addTitleBtn} onPress={() => setTitleShown(true)}>
-              <Text style={s.addTitleText}>＋ Add a title — write an article</Text>
-            </Pressable>
-          )}
-
-          {/* Post-type labels (organizer-defined), scoped to the current post type. The organizer
-              chooses which labels apply to articles, tweet-like notes, or both. */}
-          {visibleLabels.length > 0 && (
-            <View style={s.labelSection}>
-              <Text style={s.labelHint}>
-                Label{postRules[postKind].labelRequired ? ' (required)' : ' (optional)'}
-              </Text>
-              <View style={s.labelRow}>
-                {visibleLabels.map(l => {
-                  const meta = labelMetaFor(l.id, labels);
-                  const active = label === l.id;
-                  return (
-                    <Pressable
-                      key={l.id}
-                      onPress={() => handleLabelChange(active ? undefined : l.id)}
+                {/* Size-rule meter — pinned under the writing area, gates Next. */}
+                <Animated.View
+                  style={[
+                    s.meter,
+                    {transform: [{translateX: meterShake.interpolate({inputRange: [-1, 1], outputRange: [-6, 6]})}]},
+                  ]}>
+                  <View style={s.meterChip}>
+                    <Text style={s.meterChipText}>{postKind === 'article' ? 'ARTICLE' : 'NOTE'}</Text>
+                  </View>
+                  <View style={s.meterTrack}>
+                    <View
                       style={[
-                        s.labelChip,
-                        {borderColor: meta.color},
-                        active && {backgroundColor: meta.bg},
-                      ]}>
-                      <Text style={[s.labelChipText, {color: meta.color}]}>{meta.text}</Text>
+                        s.meterFill,
+                        {width: `${Math.round(Math.max(0, Math.min(1, write.ratio)) * 100)}%`, backgroundColor: METER_TRACK[write.state]},
+                      ]}
+                    />
+                  </View>
+                  <Text
+                    style={[s.meterMsg, write.state !== 'empty' && {color: METER_TRACK[write.state]}]}
+                    numberOfLines={1}>
+                    {write.msg}
+                  </Text>
+                  <Text style={[s.meterCount, write.state === 'over' && {color: colors.danger}]}>
+                    <Text style={s.meterCountNum}>{write.count}</Text> / {write.denom}
+                  </Text>
+                </Animated.View>
+
+                {/* Insert bar — Link / Embed (and optional Voice, CW) reachable without a selection. */}
+                <View style={s.insertBar}>
+                  <Text style={s.insertLabel}>Insert</Text>
+                  <Pressable style={s.insertChip} onPress={openLinkDialog}>
+                    <Icon name="🔗" size={15} />
+                    <Text style={s.insertChipText}>Link</Text>
+                  </Pressable>
+                  <Pressable style={s.insertChip} onPress={() => setSavedPickerOpen(true)}>
+                    <Icon name="🔖" size={15} />
+                    <Text style={s.insertChipText}>Embed</Text>
+                  </Pressable>
+                  {/* Paste at the caret — reachable with no selection (the selection bubble is hidden
+                      then). Reads the OS clipboard on the RN side and inserts it as plain text. */}
+                  <Pressable style={s.insertChip} onPress={() => edRef.current?.paste()}>
+                    <Icon name="📋" size={15} />
+                    <Text style={s.insertChipText}>Paste</Text>
+                  </Pressable>
+                  {allowVoice && (
+                    <Pressable style={s.insertChip} onPress={() => setVoiceOpen(true)}>
+                      <Icon name="🎙️" size={15} />
+                      <Text style={s.insertChipText}>Voice</Text>
                     </Pressable>
-                  );
-                })}
-              </View>
-            </View>
-          )}
-
-          {/* Per-post-type rule hints (length / required label) — only once the user starts. */}
-          {(content.trim() || title.trim()) && violations.length > 0 ? (
-            <View style={s.ruleHints}>
-              {violations.map(v => (
-                <Text key={v} style={s.labelInsightHint}>
-                  {violationMessage(v, postKind, postRules)}
-                </Text>
-              ))}
-            </View>
-          ) : null}
-
-          {/* Insert toolbar: link, saved embed, voice (optional), content warning */}
-          <View style={s.insertRow}>
-            <Pressable style={s.linkInsertBtn} onPress={openLinkDialog}>
-              <View style={{flexDirection: 'row', alignItems: 'center', gap: 7}}>
-                <Icon name="🔗" size={15} />
-                <Text style={s.linkInsertText}>Link</Text>
-              </View>
-            </Pressable>
-            <Pressable style={s.linkInsertBtn} onPress={() => setSavedPickerOpen(true)}>
-              <View style={{flexDirection: 'row', alignItems: 'center', gap: 7}}>
-                <Icon name="🔖" size={15} />
-                <Text style={s.linkInsertText}>Saved</Text>
-              </View>
-            </Pressable>
-            {allowVoice && (
-              <Pressable style={s.linkInsertBtn} onPress={() => setVoiceOpen(true)}>
-                <View style={{flexDirection: 'row', alignItems: 'center', gap: 7}}>
-                  <Icon name="🎙️" size={15} />
-                  <Text style={s.linkInsertText}>Voice</Text>
-                </View>
-              </Pressable>
-            )}
-            {pictureRules.allow && (
-              <Pressable style={s.linkInsertBtn} onPress={() => setPictureOpen(true)}>
-                <View style={{flexDirection: 'row', alignItems: 'center', gap: 7}}>
-                  <Text style={s.picInsertGlyph}>▦</Text>
-                  <Text style={s.linkInsertText}>Picture</Text>
-                </View>
-              </Pressable>
-            )}
-            <Pressable style={[s.linkInsertBtn, cwMode && s.linkInsertBtnActive]} onPress={() => setCwMode(p => !p)}>
-              <View style={{flexDirection: 'row', alignItems: 'center', gap: 7}}>
-                <Icon name="⚠️" size={15} />
-                <Text style={[s.linkInsertText, cwMode && s.linkInsertActive]}>CW</Text>
-              </View>
-            </Pressable>
-            <View style={{flex: 1}} />
-          </View>
-
-          {/* Content warning reason (NIP-36) */}
-          {cwMode && (
-            <TextInput
-              style={[s.cwInput, paragraphAlign(cwText)]}
-              placeholder="Content warning reason (optional)…"
-              placeholderTextColor={colors.textMuted}
-              value={cwText}
-              onChangeText={setCwText}
-              returnKeyType="done"
-            />
-          )}
-
-          {/* Body — WYSIWYG editor with its own formatting toolbar; serializes to Markdown into `content`. */}
-          <RichEditor
-            ref={edRef}
-            value={content}
-            onChange={handleContentChange}
-            placeholder={titleShown ? 'Write your article…' : 'Share an idea…'}
-            minHeight={titleShown ? 200 : 110}
-            maxHeight={Math.round(Dimensions.get('window').height * 0.45)}
-            onRequestLink={openLinkDialog}
-          />
-          </View>
-
-          {/* Tags */}
-          <View style={s.tagSection}>
-            <Text style={s.tagEyebrow}>Tags</Text>
-            {tagPolicy.maxTags > 0 && (
-              <Text style={s.tagLimitHint}>
-                {`${tags.length}/${tagPolicy.maxTags} tags${atTagLimit ? ' — limit reached' : ''}`}
-              </Text>
-            )}
-            {/* No.1: the organizer's standard tags ARE the picker — tap to add, no type-box.
-                Scoped to the current post type (article/tweet/all). */}
-            {visibleCommunityTags.length > 0 ? (
-              <Text style={s.tagPickHint}>Tap to add a tag</Text>
-            ) : !tagPolicy.allowMemberTags ? (
-              <Text style={s.tagPickHint}>No tags available — your organizer hasn't set any yet.</Text>
-            ) : null}
-            {/* Community-vetted tag chips (tap to toggle), scoped to the current post type */}
-            {visibleCommunityTags.length > 0 && (
-              <View style={s.tagRow}>
-                {visibleCommunityTags.map(tag => {
-                  const active = tags.includes(tag);
-                  return (
-                    <Pressable
-                      key={tag}
-                      style={[s.tagChip, active ? s.tagChipActive : s.tagChipCommunity]}
-                      onPress={() => {
-                        if (active) {
-                          removeTag(tag);
-                        } else if (!atTagLimit) {
-                          const next = [...tags, tag];
-                          setTags(next);
-                          scheduleSave(title, content, next, label);
-                        }
-                      }}>
-                      <Text style={[s.tagChipText, active && s.tagChipActiveText]}>
-                        {active ? '✓ ' : ''}{tag}
-                      </Text>
+                  )}
+                  {pictureRules.allow && (
+                    <Pressable style={s.insertChip} onPress={() => setPictureOpen(true)}>
+                      <Icon name="🖼️" size={15} />
+                      <Text style={s.insertChipText}>Picture</Text>
                     </Pressable>
-                  );
-                })}
+                  )}
+                </View>
+              </KeyboardAvoidingView>
+            </View>
+
+            {/* ── Step 2 — Details ── */}
+            <View style={{width: W}}>
+              <ScrollView style={s.flex} contentContainerStyle={s.detailsScroll} keyboardShouldPersistTaps="handled">
+                {/* Preview recap card */}
+                <View style={s.preview}>
+                  <Text style={s.previewEyebrow}>{postKind === 'article' ? 'ARTICLE' : 'NOTE'}</Text>
+                  {postKind === 'article' && !!title.trim() && (
+                    <Text style={[s.previewTitle, titleDir]} numberOfLines={2}>{title.trim()}</Text>
+                  )}
+                  <Text style={s.previewSnippet} numberOfLines={3}>
+                    {previewText(content) || 'Your post preview appears here.'}
+                  </Text>
+                </View>
+
+                {/* Label — hidden for Notes; shown & required for Articles. */}
+                {postKind === 'article' && visibleLabels.length > 0 && (
+                  <Animated.View
+                    style={[
+                      s.det,
+                      {transform: [{translateX: labelShake.interpolate({inputRange: [-1, 1], outputRange: [-6, 6]})}]},
+                    ]}>
+                    <View style={s.detHead}>
+                      <Text style={s.detEyebrow}>LABEL</Text>
+                      <Text style={[s.detReq, label ? s.detOk : null]}>{label ? '✓ Labelled' : 'Required'}</Text>
+                    </View>
+                    <View style={s.chipWrap}>
+                      {visibleLabels.map(l => {
+                        const meta = labelMetaFor(l.id, labels);
+                        const active = label === l.id;
+                        const dim = !!label && !active;
+                        return (
+                          <Pressable
+                            key={l.id}
+                            onPress={() => setLabelChoice(l.id)}
+                            style={[
+                              s.labelChip,
+                              {borderColor: meta.color},
+                              active && {backgroundColor: meta.bg, borderColor: meta.color},
+                              dim && s.chipDim,
+                            ]}>
+                            <Text style={[s.labelChipText, {color: meta.color}]}>{meta.text}</Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                    {!label && (
+                      <Text style={s.detHint}>Articles need a label so readers know what kind of post this is.</Text>
+                    )}
+                  </Animated.View>
+                )}
+
+                {/* Tags — always required (≥1), with tap-to-add suggestions. */}
+                <Animated.View
+                  style={[
+                    s.det,
+                    {transform: [{translateX: tagsShake.interpolate({inputRange: [-1, 1], outputRange: [-6, 6]})}]},
+                  ]}>
+                  <View style={s.detHead}>
+                    <Text style={s.detEyebrow}>TAGS</Text>
+                    <Text style={[s.detReq, details.tagsOk ? s.detOk : null]}>
+                      {details.tagsOk ? '✓ Tagged' : 'Required · at least one'}
+                    </Text>
+                  </View>
+                  {tags.length > 0 && (
+                    <View style={s.chipWrap}>
+                      {tags.map(tag => (
+                        <Pressable key={tag} style={s.tagChip} onPress={() => removeTag(tag)} accessibilityLabel={`remove ${tag}`}>
+                          <Text style={s.tagChipText}>#{tag}</Text>
+                          <Text style={s.tagChipX}>✕</Text>
+                        </Pressable>
+                      ))}
+                    </View>
+                  )}
+                  {(tagPolicy.allowMemberTags || tags.length === 0) && (
+                    <View style={s.tagInputRow}>
+                      <TextInput
+                        style={[s.tagInput, paragraphAlign(tagDraft)]}
+                        placeholder="Add a tag…"
+                        placeholderTextColor={colors.textMuted}
+                        value={tagDraft}
+                        onChangeText={setTagDraft}
+                        onSubmitEditing={addTagFromInput}
+                        onKeyPress={e => onTagKeyPress(e.nativeEvent.key)}
+                        editable={tagPolicy.allowMemberTags && !atTagLimit}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        returnKeyType="done"
+                      />
+                      <Pressable
+                        style={[s.tagAdd, (!tagPolicy.allowMemberTags || atTagLimit) && s.pillDisabled]}
+                        onPress={addTagFromInput}
+                        disabled={!tagPolicy.allowMemberTags || atTagLimit}
+                        accessibilityLabel="add tag">
+                        <Text style={s.tagAddText}>+</Text>
+                      </Pressable>
+                    </View>
+                  )}
+                  {suggestions.length > 0 && (
+                    <>
+                      <Text style={s.suggestLabel}>SUGGESTED</Text>
+                      <View style={s.chipWrap}>
+                        {suggestions.map(tag => (
+                          <Pressable key={tag} style={s.suggestChip} onPress={() => addTagValue(tag)} disabled={atTagLimit}>
+                            <Text style={s.suggestChipText}>+ {tag}</Text>
+                          </Pressable>
+                        ))}
+                      </View>
+                    </>
+                  )}
+                  {!details.tagsOk && (
+                    <Text style={s.detHint}>Add at least one topic tag so people can find this post.</Text>
+                  )}
+                </Animated.View>
+
+                {/* Content warning */}
+                <View style={s.cwRow}>
+                  <View style={s.flex}>
+                    <Text style={s.cwTitle}>⚠️ Content warning</Text>
+                    <Text style={s.cwSub}>Blur this post behind a tap-to-reveal notice.</Text>
+                  </View>
+                  <Switch
+                    value={cwMode}
+                    onValueChange={setCw}
+                    trackColor={{false: colors.surfaceHover, true: colors.accent}}
+                    thumbColor={colors.onAccent}
+                    accessibilityRole="switch"
+                  />
+                </View>
+                {cwMode && (
+                  <TextInput
+                    style={[s.cwInput, paragraphAlign(cwText)]}
+                    placeholder="Describe the warning (e.g. spoilers)"
+                    placeholderTextColor={colors.textMuted}
+                    value={cwText}
+                    onChangeText={t => { setCwText(t); save({cw: t.trim() ? t : undefined}); }}
+                    returnKeyType="done"
+                  />
+                )}
+              </ScrollView>
+            </View>
+          </Animated.View>
+        </View>
+
+        {/* ── Publish result overlay: Posting… → Posted ── */}
+        {publishPhase !== 'idle' && (
+          <View style={s.resultOverlay}>
+            {publishPhase === 'posting' ? (
+              <View style={s.resultCard}>
+                <Text style={s.resultSpinner}>◌</Text>
+                <Text style={s.resultPosting}>Posting to the community…</Text>
               </View>
-            )}
-            {/* Free-text custom tag — secondary affordance, only when the organizer allows member tags */}
-            {tagPolicy.allowMemberTags && (
-              <View style={s.tagInputRow}>
-                <TextInput
-                  style={[s.tagInput, paragraphAlign(tagDraft)]}
-                  placeholder="Add a custom tag…"
-                  placeholderTextColor={colors.textMuted}
-                  value={tagDraft}
-                  onChangeText={setTagDraft}
-                  onSubmitEditing={addTag}
-                  autoCapitalize="none"
-                  returnKeyType="done"
-                />
-                <Pressable style={s.tagAddBtn} onPress={addTag}>
-                  <Text style={s.tagAddBtnText}>+</Text>
+            ) : (
+              <View style={s.resultCard}>
+                <Text style={s.resultCheck}>✓</Text>
+                <Text style={s.resultDone}>Posted</Text>
+                <Text style={s.resultSub}>Your post is live in the community feed.</Text>
+                <View style={s.recap}>
+                  <Text style={s.recapKind}>{postKind === 'article' ? 'ARTICLE' : 'NOTE'}</Text>
+                  {postKind === 'article' && !!title.trim() && (
+                    <Text style={s.recapTitle} numberOfLines={1}>{title.trim()}</Text>
+                  )}
+                  <Text style={s.recapSnippet} numberOfLines={2}>{previewText(content)}</Text>
+                </View>
+                <Pressable style={s.resultPrimary} onPress={onClose}>
+                  <Text style={s.resultPrimaryText}>View in feed</Text>
+                </Pressable>
+                <Pressable style={s.resultSecondary} onPress={resetToFresh}>
+                  <Text style={s.resultSecondaryText}>Write another</Text>
                 </Pressable>
               </View>
             )}
-            {/* Member-added tags (free-text, shown below community chips) */}
-            {tags.filter(t => !tagPolicy.communityTags.includes(t)).length > 0 && (
-              <View style={s.tagRow}>
-                {tags.filter(t => !tagPolicy.communityTags.includes(t)).map(tag => (
-                  <Pressable key={tag} style={s.memberTagChip} onPress={() => removeTag(tag)}>
-                    <Text style={s.memberTagChipText}>{tag}</Text>
-                    <Text style={s.memberTagChipRemove}>✕</Text>
-                  </Pressable>
-                ))}
-              </View>
-            )}
           </View>
-        </ScrollView>
+        )}
 
-        {/* No.9: inline voice recorder — the sent clip embeds as an atomic chip in the body. */}
+        {/* ── Inline voice recorder — the sent clip embeds as an atomic chip in the body. ── */}
         {allowVoice && (
           <VoiceComposer
             visible={voiceOpen}
@@ -610,7 +809,7 @@ export function ComposerScreen({
           />
         )}
 
-        {/* Add-a-picture flow — the framed picture embeds as an inline chip in the body. */}
+        {/* ── Add-a-picture flow — the framed pixel-art embeds as an atomic chip in the body. ── */}
         {pictureRules.allow && (
           <PictureComposer
             visible={pictureOpen}
@@ -621,16 +820,12 @@ export function ComposerScreen({
           />
         )}
 
-        {/* Saved picker — tap a saved post to embed it as a reference */}
-        <Modal
-          visible={savedPickerOpen}
-          transparent
-          animationType="fade"
-          onRequestClose={() => setSavedPickerOpen(false)}>
+        {/* ── Embed picker — tap a saved post to insert it as a reference ── */}
+        <Modal visible={savedPickerOpen} transparent animationType="fade" onRequestClose={() => setSavedPickerOpen(false)}>
           <Pressable style={s.savedBack} onPress={() => setSavedPickerOpen(false)}>
             <Pressable style={s.savedSheet} onPress={() => {}}>
               <View style={s.savedHead}>
-                <Text style={s.savedHeadTitle}>SAVED · TAP TO EMBED</Text>
+                <Text style={s.savedHeadTitle}>EMBED · TAP A SAVED POST</Text>
                 <Text style={s.savedHeadNum}>{savedPosts.length ? `${savedPosts.length} saved` : ''}</Text>
               </View>
               <ScrollView style={s.savedList}>
@@ -645,11 +840,7 @@ export function ComposerScreen({
                         <Text style={s.savedSnip} numberOfLines={1}>{sp.snippet}</Text>
                       </Pressable>
                       {onRemoveSaved && (
-                        <Pressable
-                          style={s.savedRemove}
-                          hitSlop={8}
-                          onPress={() => onRemoveSaved(sp.id)}
-                          accessibilityLabel="remove-saved">
+                        <Pressable style={s.savedRemove} hitSlop={8} onPress={() => onRemoveSaved(sp.id)} accessibilityLabel="remove-saved">
                           <Text style={s.savedRemoveText}>✕</Text>
                         </Pressable>
                       )}
@@ -664,265 +855,305 @@ export function ComposerScreen({
           </Pressable>
         </Modal>
 
-        {/* Insert-link dialog: title + URL */}
-        <Modal
-          visible={linkDialogOpen}
-          transparent
-          animationType="fade"
-          onRequestClose={() => setLinkDialogOpen(false)}>
-          <Pressable style={s.linkDialogOverlay} onPress={() => setLinkDialogOpen(false)}>
+        {/* ── Link dialog: URL + optional text ── */}
+        <Modal visible={linkDialogOpen} transparent animationType="fade" onRequestClose={() => setLinkDialogOpen(false)}>
+          <Pressable style={s.linkOverlay} onPress={() => setLinkDialogOpen(false)}>
             <Pressable style={s.linkDialog} onPress={() => {}}>
-              <Text style={s.linkDialogTitle}>Insert link</Text>
-              <TextInput
-                style={[s.linkDialogInput, paragraphAlign(linkTitle)]}
-                placeholder="Title (shown in the post)"
-                placeholderTextColor={colors.textMuted}
-                value={linkTitle}
-                onChangeText={setLinkTitle}
-              />
+              <Text style={s.linkDialogTitle}>Add link</Text>
               <TextInput
                 style={s.linkDialogInput}
-                placeholder="https://example.com"
+                placeholder="https://…  or  stiq:…"
                 placeholderTextColor={colors.textMuted}
                 value={linkUrl}
                 onChangeText={setLinkUrl}
+                autoFocus
                 autoCapitalize="none"
                 autoCorrect={false}
                 keyboardType="url"
               />
-              <View style={s.linkDialogActions}>
-                <Pressable style={[s.linkDialogBtn, s.linkDialogCancel]} onPress={() => setLinkDialogOpen(false)}>
-                  <Text style={s.linkDialogCancelText}>Cancel</Text>
+              <TextInput
+                style={[s.linkDialogInput, paragraphAlign(linkTitle)]}
+                placeholder="Text (optional) — what it says"
+                placeholderTextColor={colors.textMuted}
+                value={linkTitle}
+                onChangeText={setLinkTitle}
+              />
+              <View style={s.linkActions}>
+                <Pressable style={[s.linkBtn, s.linkCancel]} onPress={() => setLinkDialogOpen(false)}>
+                  <Text style={s.linkCancelText}>Cancel</Text>
                 </Pressable>
-                <Pressable
-                  style={[s.linkDialogBtn, s.linkDialogInsert, !linkUrl.trim() && s.linkDialogInsertDisabled]}
-                  disabled={!linkUrl.trim()}
-                  onPress={insertLink}>
-                  <Text style={s.linkDialogInsertText}>Insert</Text>
+                <Pressable style={[s.linkBtn, s.linkAdd, !linkUrl.trim() && s.pillDisabled]} disabled={!linkUrl.trim()} onPress={insertLink}>
+                  <Text style={s.linkAddText}>Add link</Text>
                 </Pressable>
               </View>
             </Pressable>
           </Pressable>
         </Modal>
-    </SafeAreaView>
-   </Modal>
+      </SafeAreaView>
+    </Modal>
   );
 }
 
 const s = StyleSheet.create({
-  // Full-page editor (No.1): a slide-up modal surface that fills the screen.
-  page: {
-    flex: 1,
-    backgroundColor: colors.bg,
-  },
-  draftsLink: {fontSize: 13, fontWeight: '600', color: colors.accent},
-  titleRow: {flexDirection: 'row', alignItems: 'center', gap: 8},
-  titleRemove: {fontSize: 16, color: colors.textMuted, paddingHorizontal: 4},
-  addTitleBtn: {alignSelf: 'flex-start', paddingTop: 12, paddingBottom: 6},
-  addTitleText: {fontSize: 14, fontWeight: '600', color: colors.accent},
-  promoteNote: {
-    marginHorizontal: 20,
-    marginTop: 10,
-    paddingVertical: 9,
-    paddingHorizontal: 12,
-    borderRadius: radius.sm,
-    backgroundColor: colors.accentSoft,
-    borderWidth: 1,
-    borderColor: colors.accent,
-  },
-  promoteNoteText: {fontSize: 13, color: colors.textSecondary, lineHeight: 18},
+  page: {flex: 1, backgroundColor: colors.bg},
+  flex: {flex: 1},
+
+  // Nav bar
   header: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
     paddingHorizontal: 12,
     paddingVertical: 10,
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
   },
-  headerCancel: {fontSize: 16, fontWeight: '400', color: colors.textSecondary},
-  headerTitle: {fontSize: 16, fontWeight: '600', color: colors.textPrimary},
-  headerActions: {flexDirection: 'row', alignItems: 'center', gap: 6},
-  headerSave: {fontSize: 13, fontWeight: '400', color: colors.textMuted},
-  headerPublish: {fontSize: 14, fontWeight: '600', color: colors.onAccent},
-  headerPublishDisabled: {opacity: 0.35},
-  publishBtn: {
-    backgroundColor: colors.accent,
-    borderRadius: radius.pill,
-    paddingHorizontal: 17,
+  headerSide: {minWidth: 78, justifyContent: 'center'},
+  headerRight: {alignItems: 'flex-end'},
+  headerLeft: {fontSize: 16, fontWeight: '400', color: colors.textSecondary},
+  headerTitle: {flex: 1, textAlign: 'center', fontSize: 16, fontWeight: '600', color: colors.textPrimary},
+  pill: {backgroundColor: colors.accent, borderRadius: radius.pill, paddingHorizontal: 18, paddingVertical: 8},
+  pillDisabled: {backgroundColor: colors.surfaceHover, opacity: 0.65},
+  pillText: {fontSize: 14, fontWeight: '600', color: colors.onAccent},
+
+  // Byline
+  byline: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 16, paddingTop: 12, paddingBottom: 4},
+  bylineText: {fontSize: 14, color: colors.textMuted, flexShrink: 1},
+  bylineStrong: {color: colors.textSecondary, fontWeight: '600'},
+  draftsLink: {fontSize: 14, fontWeight: '600', color: colors.accent},
+
+  promoteNote: {
+    marginHorizontal: 16,
+    marginTop: 8,
     paddingVertical: 9,
-  },
-  publishBtnDisabled: {opacity: 0.4},
-  labelSection: {marginBottom: space.sm},
-  labelHint: {fontSize: typeScale.caption, fontWeight: '400', color: colors.textMuted, marginBottom: space.xs, letterSpacing: 0.3},
-  labelRow: {flexDirection: 'row', flexWrap: 'wrap', gap: space.xs},
-  labelChip: {
+    paddingHorizontal: 12,
+    borderRadius: radius.md,
+    backgroundColor: colors.accentSoft,
     borderWidth: 1,
+    borderColor: colors.accent,
+  },
+  promoteNoteText: {fontSize: 13, color: colors.textSecondary, lineHeight: 18},
+
+  // Steps track
+  stepsClip: {flex: 1, overflow: 'hidden'},
+  stepsTrack: {flexDirection: 'row', flex: 1},
+
+  // Write step
+  writeScroll: {paddingHorizontal: 16, paddingTop: 6, paddingBottom: 12},
+  titleInput: {fontSize: 25, fontWeight: '700', lineHeight: 31, color: colors.textPrimary, paddingTop: 10, paddingBottom: 8},
+  titleHint: {fontSize: 12.5, color: colors.textMuted, marginBottom: 8, lineHeight: 17},
+
+  // Meter
+  meter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+    backgroundColor: colors.surfaceAlt,
+  },
+  meterChip: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: radius.sm,
+    backgroundColor: colors.surfaceHover,
+  },
+  meterChipText: {fontSize: 9.5, fontWeight: '800', letterSpacing: 0.8, color: colors.textSecondary},
+  meterTrack: {width: 64, height: 4, borderRadius: 2, backgroundColor: colors.surfaceHover, overflow: 'hidden'},
+  meterFill: {height: 4, borderRadius: 2},
+  meterMsg: {flex: 1, fontSize: 11.5, color: colors.textMuted},
+  meterCount: {fontSize: 12.5, color: colors.textSecondary},
+  meterCountNum: {fontWeight: '700', color: colors.textPrimary},
+
+  // Insert bar
+  insertBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+    backgroundColor: colors.surface,
+  },
+  insertLabel: {fontSize: 10, fontWeight: '700', letterSpacing: 0.9, color: colors.textMuted, marginRight: 2},
+  insertChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: radius.md,
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  insertChipText: {color: colors.textSecondary, fontSize: 14, fontWeight: '500'},
+
+  // Details step
+  detailsScroll: {paddingHorizontal: 16, paddingTop: 12, paddingBottom: 48},
+  preview: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.lg,
+    backgroundColor: colors.surfaceAlt,
+    padding: 14,
+    marginBottom: 20,
+  },
+  previewEyebrow: {fontSize: 10, fontWeight: '800', letterSpacing: 0.9, color: colors.textMuted},
+  previewTitle: {fontSize: 17, fontWeight: '700', color: colors.textPrimary, marginTop: 6, lineHeight: 22},
+  previewSnippet: {fontSize: 13.5, color: colors.textSecondary, marginTop: 6, lineHeight: 19},
+
+  det: {marginBottom: 22},
+  detHead: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10},
+  detEyebrow: {fontSize: 11, fontWeight: '700', letterSpacing: 0.9, color: colors.textSecondary},
+  detReq: {fontSize: 12, fontWeight: '500', color: colors.textMuted},
+  detOk: {color: colors.success, fontWeight: '600'},
+  detHint: {fontSize: 12, color: colors.textMuted, marginTop: 10, lineHeight: 17},
+
+  chipWrap: {flexDirection: 'row', flexWrap: 'wrap', gap: 8},
+  chipDim: {opacity: 0.4},
+  labelChip: {borderWidth: 1, borderRadius: radius.pill, paddingHorizontal: 12, paddingVertical: 6},
+  labelChipText: {fontSize: 11, fontWeight: '700', letterSpacing: 0.5},
+
+  tagChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: colors.tagBg,
     borderRadius: radius.pill,
-    paddingHorizontal: space.md,
+    paddingLeft: 11,
+    paddingRight: 8,
     paddingVertical: 5,
   },
-  labelChipText: {fontSize: typeScale.micro + 1, fontWeight: '700', letterSpacing: 0.5},
-  labelInsightHint: {fontSize: typeScale.micro + 1, fontWeight: '400', color: colors.textMuted, marginTop: space.xs, fontStyle: 'italic'},
-  ruleHints: {marginTop: space.xs, marginBottom: space.sm, gap: 2},
-  // Posting context row (design .np-context)
-  context: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 20, paddingTop: 12},
-  contextText: {fontSize: 14, fontWeight: '400', color: colors.textMuted, flexShrink: 1},
-  contextStrong: {color: colors.textSecondary, fontWeight: '600'},
-  body: {flex: 1},
-  bodyContent: {paddingBottom: space.xxl},
-  editorCard: {
-    paddingHorizontal: 20,
-    paddingTop: space.xs,
-    paddingBottom: space.md,
-  },
-  titleInput: {
+  tagChipText: {fontSize: 13.5, fontWeight: '500', color: colors.link},
+  tagChipX: {fontSize: 11, color: colors.link, opacity: 0.8},
+  tagInputRow: {flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 10},
+  tagInput: {
     flex: 1,
-    fontSize: 24,
-    fontWeight: '700',
-    lineHeight: 30,
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+    borderRadius: radius.md,
+    backgroundColor: colors.surfaceAlt,
     color: colors.textPrimary,
-    paddingTop: 14,
-    paddingBottom: 12,
+    fontSize: 15,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
   },
-  insertRow: {
-    flexDirection: 'row', alignItems: 'center', gap: 2, marginTop: space.sm,
-    paddingBottom: 12, borderBottomWidth: 1, borderBottomColor: colors.border,
+  tagAdd: {
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: radius.md,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
   },
-  linkInsertBtn: {flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 10},
-  linkInsertBtnActive: {backgroundColor: colors.accentSoft},
-  linkInsertText: {color: colors.textSecondary, fontSize: 14, fontWeight: '500'},
-  picInsertGlyph: {color: colors.textSecondary, fontSize: 15},
-  linkInsertActive: {color: colors.textPrimary},
+  tagAddText: {fontSize: 22, fontWeight: '400', color: colors.textSecondary, lineHeight: 24},
+  suggestLabel: {fontSize: 10, fontWeight: '700', letterSpacing: 0.9, color: colors.textMuted, marginTop: 14, marginBottom: 8},
+  suggestChip: {
+    borderWidth: 1,
+    borderStyle: 'dashed',
+    borderColor: colors.borderLight,
+    borderRadius: radius.pill,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+  },
+  suggestChipText: {fontSize: 13, color: colors.textSecondary},
+
+  cwRow: {flexDirection: 'row', alignItems: 'center', gap: 12, marginTop: 4},
+  cwTitle: {fontSize: 15, fontWeight: '500', color: colors.textPrimary},
+  cwSub: {fontSize: 12.5, color: colors.textMuted, marginTop: 2},
   cwInput: {
-    marginHorizontal: space.md,
-    marginTop: space.sm,
-    paddingHorizontal: space.md,
-    paddingVertical: 8,
-    borderRadius: 8,
+    marginTop: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: radius.md,
     backgroundColor: colors.surfaceAlt,
     borderWidth: 1,
     borderColor: colors.warning,
     color: colors.textPrimary,
     fontSize: 14,
-    fontWeight: '400',
   },
-  linkDialogOverlay: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.55)',
+
+  // Publish result overlay
+  resultOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(10,10,11,0.92)',
     alignItems: 'center',
     justifyContent: 'center',
-    padding: space.lg,
+    padding: 24,
   },
-  linkDialog: {
-    width: '100%',
-    maxWidth: 360,
-    backgroundColor: colors.surface,
-    borderRadius: 16,
+  resultCard: {width: '100%', maxWidth: 340, alignItems: 'center'},
+  resultSpinner: {fontSize: 40, color: colors.accent},
+  resultPosting: {fontSize: 16, fontWeight: '600', color: colors.textPrimary, marginTop: 14},
+  resultCheck: {
+    fontSize: 30,
+    fontWeight: '700',
+    color: colors.onAccent,
+    width: 60,
+    height: 60,
+    lineHeight: 60,
+    textAlign: 'center',
+    borderRadius: 30,
+    overflow: 'hidden',
+    backgroundColor: colors.success,
+  },
+  resultDone: {fontSize: 22, fontWeight: '700', color: colors.textPrimary, marginTop: 16},
+  resultSub: {fontSize: 13.5, color: colors.textMuted, marginTop: 6, textAlign: 'center'},
+  recap: {
+    alignSelf: 'stretch',
     borderWidth: 1,
     borderColor: colors.border,
-    padding: space.lg,
-    gap: space.sm,
-  },
-  linkDialogTitle: {fontSize: typeScale.body, fontWeight: '600', color: colors.textPrimary},
-  linkDialogInput: {
-    borderWidth: 1,
-    borderColor: colors.borderLight,
-    borderRadius: radius.sm,
+    borderRadius: radius.lg,
     backgroundColor: colors.surfaceAlt,
-    color: colors.textPrimary,
-    fontSize: typeScale.body,
-    fontWeight: '400',
-    paddingHorizontal: space.md,
-    paddingVertical: space.sm,
+    padding: 14,
+    marginTop: 20,
+    marginBottom: 20,
   },
-  linkDialogActions: {flexDirection: 'row', gap: space.sm, marginTop: space.sm},
-  linkDialogBtn: {flex: 1, borderRadius: radius.pill, paddingVertical: 10, alignItems: 'center', justifyContent: 'center'},
-  linkDialogCancel: {backgroundColor: colors.surfaceAlt, borderWidth: 1, borderColor: colors.border},
-  linkDialogCancelText: {color: colors.textPrimary, fontSize: typeScale.caption, fontWeight: '600'},
-  linkDialogInsert: {backgroundColor: colors.accent},
-  linkDialogInsertDisabled: {opacity: 0.5},
-  linkDialogInsertText: {color: colors.onAccent, fontSize: typeScale.caption, fontWeight: '600'},
-  tagSection: {marginTop: space.lg, paddingBottom: space.xxl},
-  tagEyebrow: {fontSize: 11, fontWeight: '700', letterSpacing: 0.99, textTransform: 'uppercase', color: colors.textSecondary, marginBottom: 10},
-  tagLimitHint: {fontSize: typeScale.caption, fontWeight: '400', color: colors.textMuted, marginBottom: space.sm},
-  tagPickHint: {fontSize: typeScale.caption, fontWeight: '400', color: colors.textMuted, marginBottom: space.xs},
-  tagInputRow: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
-  tagInput: {
-    flex: 1,
-    borderWidth: 1,
-    borderColor: colors.borderLight,
-    borderRadius: radius.sm,
-    backgroundColor: colors.surfaceAlt,
-    color: colors.textPrimary,
-    fontSize: typeScale.body,
-    fontWeight: '400',
-    paddingHorizontal: space.md,
-    paddingVertical: space.sm,
-  },
-  tagAddBtn: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.sm,
-    paddingHorizontal: space.md,
-    paddingVertical: space.sm,
-  },
-  tagAddBtnText: {fontSize: typeScale.heading, fontWeight: '400', color: colors.textSecondary},
-  tagRow: {flexDirection: 'row', flexWrap: 'wrap', marginTop: space.sm, gap: 6},
-  tagChipCommunity: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.pill,
-    paddingHorizontal: space.sm,
-    paddingVertical: 4,
-    borderWidth: 1,
-    borderColor: colors.accent,
-  },
-  tagChipActive: {
+  recapKind: {fontSize: 10, fontWeight: '800', letterSpacing: 0.9, color: colors.textMuted},
+  recapTitle: {fontSize: 15, fontWeight: '700', color: colors.textPrimary, marginTop: 5},
+  recapSnippet: {fontSize: 13, color: colors.textSecondary, marginTop: 4, lineHeight: 18},
+  resultPrimary: {
+    alignSelf: 'stretch',
     backgroundColor: colors.accent,
     borderRadius: radius.pill,
-    paddingHorizontal: space.sm,
-    paddingVertical: 4,
-  },
-  tagChipActiveText: {color: colors.onAccent},
-  tagChip: {
-    backgroundColor: colors.tagBg,
-    borderRadius: radius.pill,
-    paddingHorizontal: space.sm,
-    paddingVertical: 4,
-  },
-  tagChipRemovable: {flexDirection: 'row', alignItems: 'center', gap: 3},
-  tagChipText: {fontSize: typeScale.caption, fontWeight: '400', color: colors.link},
-  tagChipRemove: {fontSize: typeScale.caption, fontWeight: '400', color: colors.link},
-  memberTagChip: {
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.borderLight,
-    borderRadius: 999,
-    paddingTop: 5,
-    paddingBottom: 5,
-    paddingLeft: 11,
-    paddingRight: 6,
-    flexDirection: 'row',
+    paddingVertical: 13,
     alignItems: 'center',
-    gap: 3,
   },
-  memberTagChipText: {fontSize: 14, fontWeight: '500', color: colors.textPrimary},
-  memberTagChipRemove: {fontSize: 12, color: colors.textMuted},
+  resultPrimaryText: {fontSize: 15, fontWeight: '600', color: colors.onAccent},
+  resultSecondary: {alignSelf: 'stretch', paddingVertical: 13, alignItems: 'center', marginTop: 4},
+  resultSecondaryText: {fontSize: 15, fontWeight: '600', color: colors.accent},
 
-  // ── Saved picker (embed a saved post) ──
+  // Embed picker
   savedBack: {flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end'},
   savedSheet: {paddingHorizontal: 10, paddingBottom: 12},
   savedHead: {
-    flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
-    paddingHorizontal: 18, paddingTop: 14, paddingBottom: 10,
-    backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border,
-    borderTopLeftRadius: 16, borderTopRightRadius: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 18,
+    paddingTop: 14,
+    paddingBottom: 10,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderTopLeftRadius: 16,
+    borderTopRightRadius: 16,
   },
   savedHeadTitle: {fontSize: 11, fontWeight: '700', letterSpacing: 0.88, color: colors.textMuted},
   savedHeadNum: {fontSize: 11, fontWeight: '700', color: colors.textMuted},
   savedList: {
-    maxHeight: 320, backgroundColor: colors.surface,
-    borderLeftWidth: 1, borderRightWidth: 1, borderColor: colors.border,
-    borderBottomLeftRadius: 16, borderBottomRightRadius: 16, overflow: 'hidden',
+    maxHeight: 320,
+    backgroundColor: colors.surface,
+    borderLeftWidth: 1,
+    borderRightWidth: 1,
+    borderColor: colors.border,
+    borderBottomLeftRadius: 16,
+    borderBottomRightRadius: 16,
+    overflow: 'hidden',
   },
   savedRow: {flexDirection: 'row', alignItems: 'stretch', borderTopWidth: 1, borderTopColor: colors.border},
   savedRowMain: {flex: 1, minWidth: 0, paddingLeft: 18, paddingRight: 8, paddingVertical: 13},
@@ -931,12 +1162,46 @@ const s = StyleSheet.create({
   savedKind: {fontSize: 10, fontWeight: '700', letterSpacing: 0.6, color: colors.accent, textTransform: 'uppercase'},
   savedWhere: {color: colors.textMuted, fontWeight: '600', letterSpacing: 0},
   savedTitle: {fontSize: 14.5, fontWeight: '600', color: colors.textPrimary, marginTop: 4},
-  savedSnip: {fontSize: 12.5, fontWeight: '400', color: colors.textSecondary, marginTop: 2, lineHeight: 18},
-  savedEmpty: {paddingVertical: 26, paddingHorizontal: 20, fontSize: 13.5, fontWeight: '400', lineHeight: 20, color: colors.textMuted, textAlign: 'center'},
+  savedSnip: {fontSize: 12.5, color: colors.textSecondary, marginTop: 2, lineHeight: 18},
+  savedEmpty: {paddingVertical: 26, paddingHorizontal: 20, fontSize: 13.5, lineHeight: 20, color: colors.textMuted, textAlign: 'center'},
   savedDone: {
-    marginTop: 8, borderRadius: 16,
-    backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border,
-    paddingVertical: 15, alignItems: 'center',
+    marginTop: 8,
+    borderRadius: 16,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    paddingVertical: 15,
+    alignItems: 'center',
   },
   savedDoneText: {fontSize: 16, fontWeight: '600', color: colors.accent},
+
+  // Link dialog
+  linkOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', alignItems: 'center', justifyContent: 'center', padding: 16},
+  linkDialog: {
+    width: '100%',
+    maxWidth: 360,
+    backgroundColor: colors.surface,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: colors.border,
+    padding: 16,
+    gap: 8,
+  },
+  linkDialogTitle: {fontSize: 17, fontWeight: '600', color: colors.textPrimary},
+  linkDialogInput: {
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+    borderRadius: radius.sm,
+    backgroundColor: colors.surfaceAlt,
+    color: colors.textPrimary,
+    fontSize: 15,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  linkActions: {flexDirection: 'row', gap: 8, marginTop: 6},
+  linkBtn: {flex: 1, borderRadius: radius.pill, paddingVertical: 11, alignItems: 'center', justifyContent: 'center'},
+  linkCancel: {backgroundColor: colors.surfaceAlt, borderWidth: 1, borderColor: colors.border},
+  linkCancelText: {color: colors.textPrimary, fontSize: 13, fontWeight: '600'},
+  linkAdd: {backgroundColor: colors.accent},
+  linkAddText: {color: colors.onAccent, fontSize: 13, fontWeight: '600'},
 });

@@ -30,10 +30,15 @@ export interface Draft {
   content: string;
   tags: string[];
   savedAt: number;
-  /** The post-type label chosen in the composer, if any (shown + readiness-checked in Drafts). */
-  label?: string;
+  /**
+   * Post-type label (NIP-32 id) chosen in the composer, if any. Articles need one to publish, so the
+   * Drafts status chip reads it ("Add a label to publish"). Absent on older drafts / notes.
+   */
+  label?: string | null;
   /** Where this draft belongs. Absent ⇒ feed (back-compat). */
   location?: DraftLocation;
+  /** Content-warning reason, when the author enabled CW. Absent ⇒ no content warning. */
+  contentWarning?: string;
 }
 
 /** A short, human label for a draft's location, shown in the unified drafts list. */
