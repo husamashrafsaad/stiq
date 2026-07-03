@@ -88,6 +88,9 @@ export interface RichEditorProps {
   onRequestLink?: () => void;
   /** Override individual theme colors; the rest default from the app palette. */
   theme?: Partial<RichEditorTheme>;
+  /** Draw a hairline border + rounded card around the surface. Default true; the Post Editor sets
+   *  false so the body is chromeless (the design has no box around the writing area). */
+  bordered?: boolean;
 }
 
 /** Map the app palette → the editor's flat theme; callers may override any key. */
@@ -100,6 +103,8 @@ function mergeTheme(override?: Partial<RichEditorTheme>): RichEditorTheme {
     accent: colors.accent,
     border: colors.border,
     code: colors.link,
+    padX: 14,
+    padY: 12,
     ...override,
   };
 }
@@ -113,7 +118,7 @@ type PageMessage =
   | {type: 'clip'; op: 'copy' | 'cut' | 'paste'; text?: string};
 
 export const RichEditor = forwardRef<RichEditorHandle, RichEditorProps>(function RichEditor(
-  {value, onChange, placeholder, minHeight = 120, maxHeight = 320, autoFocus, onRequestLink, theme},
+  {value, onChange, placeholder, minHeight = 120, maxHeight = 320, autoFocus, onRequestLink, theme, bordered = true},
   ref,
 ) {
   const webRef = useRef<WebView>(null);
@@ -266,7 +271,7 @@ export const RichEditor = forwardRef<RichEditorHandle, RichEditorProps>(function
   );
 
   return (
-    <View style={[s.wrap, {height}]}>
+    <View style={[s.wrap, bordered && s.wrapBordered, {height}]}>
       <Web
         ref={webRef}
         source={{html}}
@@ -310,11 +315,14 @@ export const RichEditor = forwardRef<RichEditorHandle, RichEditorProps>(function
 const s = StyleSheet.create({
   wrap: {
     width: '100%',
-    borderRadius: 12,
     overflow: 'hidden',
+    backgroundColor: colors.bg,
+  },
+  // The hairline card around the surface — on by default, off for the chromeless Post Editor body.
+  wrapBordered: {
+    borderRadius: 12,
     borderWidth: 1,
     borderColor: colors.border,
-    backgroundColor: colors.bg,
   },
   web: {flex: 1, backgroundColor: 'transparent'},
 });

@@ -530,6 +530,10 @@ export function ComposerScreen({
                     minHeight={220}
                     maxHeight={Math.round(Dimensions.get('window').height * 0.5)}
                     onRequestLink={openLinkDialog}
+                    // Chromeless body (no box) with the text aligned to the title's gutter — the
+                    // ScrollView already provides the 16px left inset, so the editor pads 0 on X.
+                    bordered={false}
+                    theme={{padX: 0}}
                   />
                 </ScrollView>
 

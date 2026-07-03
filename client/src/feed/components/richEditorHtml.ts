@@ -33,6 +33,10 @@ export interface RichEditorTheme {
   accent: string;
   border: string;
   code: string;
+  /** Inner padding of the writing surface (px). The composer uses padX 0 so the body text aligns
+   *  with the title gutter (the design has no box around the body). */
+  padX: number;
+  padY: number;
 }
 
 /** JSON-escape a color/string so it can't break out of the inline CSS/JS string context. */
@@ -51,6 +55,9 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     border: safe(theme.border),
     code: safe(theme.code),
   };
+  // Writing-surface padding — numeric, clamped to a safe integer (no injection risk).
+  const px = Math.max(0, Math.min(64, Math.floor(Number(theme.padX))) || 0);
+  const py = Math.max(0, Math.min(64, Math.floor(Number(theme.padY))) || 0);
 
   // The page script is a single template; the dialect logic (domToMarkdown / markdownToHtml) is
   // the core. Kept in one string so the document is self-contained.
@@ -71,16 +78,17 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   /* The selection bubble is the ONLY formatting surface — HIDDEN by default, revealed only while
      text is selected (see selectionchange below). It's a fixed overlay pinned to the TOP edge —
      deliberately far from the selection (which sits mid-text) so the OS's copy/paste bubble never
-     covers it. Contents (left→right): Aa▾ block-style toggle · B I U · </> inline code · 🔗 link ·
-     and a prominent T✕ Clear (remove-formatting) pinned to the right. No PRE code block. */
+     covers it. Two rows: a clipboard row (Copy · Cut · Paste · Select all) that replaces the OS
+     menu, and a formatting row (Body▾ · B I U · </> · 🔗 · T✕ Clear). No PRE, no strikethrough. */
   #bar {
-    display: none; flex-wrap: wrap; align-items: center; gap: 4px;
+    display: none; flex-direction: column; align-items: stretch; gap: 5px;
     padding: 7px 8px; background: ${t.surface};
     border-bottom: 1px solid ${t.border};
     position: fixed; top: 0; left: 0; right: 0; z-index: 5;
     box-shadow: 0 2px 10px rgba(0,0,0,0.4);
   }
   #bar.sel { display: flex; }
+  #clipRow, #fmtRow { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
   #bar button {
     min-width: 32px; height: 30px; padding: 0 8px;
     border: 1px solid ${t.border}; border-radius: 8px;
@@ -99,11 +107,11 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   /* Clear = a labelled reset chip, muted by default, accent on press (never red — it's a reset). */
   #clearBtn { margin-left: auto; padding: 0 10px; font-size: 12.5px; color: ${t.muted}; }
   #clearBtn:active { color: ${t.accent}; border-color: ${t.accent}; background: ${t.bg}; }
-  /* Block-style row, revealed by Aa▾: Body · H2 · H3 · ❝ · • · 1. */
-  #blockRow { display: none; width: 100%; gap: 4px; margin-top: 5px; }
+  /* Block-style row, revealed by Body▾: Body · H2 · H3 · ❝ · • · 1. */
+  #blockRow { display: none; gap: 4px; }
   #bar.blocks-open #blockRow { display: flex; flex-wrap: wrap; }
   #ed {
-    flex: 1 1 auto; overflow-y: auto; padding: 12px 14px;
+    flex: 1 1 auto; overflow-y: auto; padding: ${py}px ${px}px;
     outline: none; -webkit-user-select: text; user-select: text;
     /* Keep text SELECTABLE but kill the OS long-press callout (iOS) — our bubble replaces it.
        The native selection ActionMode (Android) is suppressed natively via the WebView's empty
@@ -146,19 +154,22 @@ export function richEditorHtml(theme: RichEditorTheme): string {
 </head>
 <body>
   <div id="bar">
-    <button data-cmd="copy" title="Copy">Copy</button>
-    <button data-cmd="cut" title="Cut">Cut</button>
-    <button data-cmd="paste" title="Paste">Paste</button>
-    <button data-cmd="selectAll" title="Select all">All</button>
-    <span class="sep"></span>
-    <button id="styleBtn" data-role="style" title="Text style">Aa &#9662;</button>
-    <span class="sep"></span>
-    <button data-cmd="bold" title="Bold"><b>B</b></button>
-    <button data-cmd="italic" class="it" title="Italic">I</button>
-    <button data-cmd="underline" class="un" title="Underline">U</button>
-    <button data-cmd="code" title="Inline code">&lt;/&gt;</button>
-    <button data-cmd="link" title="Link">&#128279;</button>
-    <button id="clearBtn" data-cmd="clear" title="Remove formatting">T&#10005; Clear</button>
+    <div id="clipRow">
+      <button data-cmd="copy" title="Copy">Copy</button>
+      <button data-cmd="cut" title="Cut">Cut</button>
+      <button data-cmd="paste" title="Paste">Paste</button>
+      <button data-cmd="selectAll" title="Select all">Select all</button>
+    </div>
+    <div id="fmtRow">
+      <button id="styleBtn" data-role="style" title="Text style">Body &#9662;</button>
+      <span class="sep"></span>
+      <button data-cmd="bold" title="Bold"><b>B</b></button>
+      <button data-cmd="italic" class="it" title="Italic">I</button>
+      <button data-cmd="underline" class="un" title="Underline">U</button>
+      <button data-cmd="code" title="Inline code">&lt;/&gt;</button>
+      <button data-cmd="link" title="Link">&#128279;</button>
+      <button id="clearBtn" data-cmd="clear" title="Remove formatting">T&#10005; Clear</button>
+    </div>
     <div id="blockRow">
       <button data-block="paragraph" title="Body">Body</button>
       <button data-block="h2" title="Heading 2">H2</button>

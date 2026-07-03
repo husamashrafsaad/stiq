@@ -8,6 +8,8 @@ const THEME: RichEditorTheme = {
   accent: '#4f8eec',
   border: '#2c2c2e',
   code: '#9ec6ff',
+  padX: 14,
+  padY: 12,
 };
 
 describe('richEditorHtml', () => {
@@ -22,6 +24,18 @@ describe('richEditorHtml', () => {
     expect(html).toContain('data-block="paragraph"');
     expect(html).not.toContain('&lt;pre&gt;');
     expect(html).not.toContain('data-cmd="divider"'); // divider dropped from the bubble
+  });
+
+  it('bubble is two clean rows (clipboard + formatting), no strikethrough', () => {
+    // Row 1 = clipboard actions, Row 2 = formatting — a deliberate two-row menu, not a wrap.
+    expect(html).toContain('id="clipRow"');
+    expect(html).toContain('id="fmtRow"');
+    // Strikethrough is intentionally absent (the app's Markdown dialect has no ~~).
+    expect(html).not.toContain('data-cmd="strike"');
+  });
+
+  it('editor padding is themeable so the composer body can align to the title gutter (no box)', () => {
+    expect(richEditorHtml({...THEME, padX: 0}).replace(/\s+/g, ' ')).toContain('padding: 12px 0px');
   });
 
   it('replaces the OS copy/paste menu: our bubble carries Copy/Cut/Paste/Select-all + callout suppressed', () => {
