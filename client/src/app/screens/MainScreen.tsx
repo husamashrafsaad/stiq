@@ -43,7 +43,6 @@ import {DEFAULT_SPACE_RULE_SET} from '../../channels/spaceRules';
 import {ComposerScreen} from '../../feed/components/ComposerScreen';
 import {DraftsScreen} from '../../feed/components/DraftsScreen';
 import {limitsFromRules} from '../../feed/editorRules';
-import {VoiceComposer} from '../../feed/components/VoiceComposer';
 import {searchFeed} from '../../feed/search';
 import {SearchTimeButton} from '../../ui/SearchTimeButton';
 import {TimeFrameSheet} from '../../ui/TimeFrameSheet';
@@ -360,7 +359,6 @@ export function MainScreen({
   allowVoice,
   pictureRules,
   picturesSpentBytes,
-  onPostVoice,
   subscribedChannelIds,
   onSubscribeChannel,
   onUnsubscribeChannel,
@@ -509,7 +507,6 @@ export function MainScreen({
   const [timeSheetOpen, setTimeSheetOpen] = useState(false);
   const searchTimeRange = useMemo(() => selectionToRange(timeSel), [timeSel]);
   const [composerOpen, setComposerOpen] = useState(false);
-  const [voiceOpen, setVoiceOpen] = useState(false);
   const [resumeDraft, setResumeDraft] = useState<Draft | undefined>(undefined);
   /** No.5: the channel post being promoted into a feed thread ("enable replies"), or null. */
   const [promoteTarget, setPromoteTarget] = useState<Event | null>(null);
@@ -1076,14 +1073,6 @@ export function MainScreen({
         <GradientAvatar gradient={myProfile?.gradient} seed={currentUserPubkey ?? ''} size={30} />
         <View style={styles.cfield}>
           <Text style={styles.ctext} numberOfLines={1}>Share an idea…</Text>
-          {allowVoice && onPostVoice ? (
-            <Pressable
-              accessibilityLabel="record voice message"
-              onPress={() => setVoiceOpen(true)}
-              hitSlop={8}>
-              <View><Icon name="🎙️" size={15}/></View>
-            </Pressable>
-          ) : null}
           <Text style={{fontSize: 15, color: colors.textMuted}}>✎</Text>
         </View>
       </Pressable>
@@ -1297,15 +1286,6 @@ export function MainScreen({
           <TabButton label="Channels" active={tab === 'channels'} onPress={() => { cancelSearch(); setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); setShowNewMessage(false); setOpenGroupId(null); }} />
           <TabButton label="Log" active={tab === 'log'} onPress={() => { cancelSearch(); setTab('log'); }} />
         </View>
-      )}
-
-      {/* ── Voice message recorder (organizer-gated) ── */}
-      {allowVoice && onPostVoice && (
-        <VoiceComposer
-          visible={voiceOpen}
-          onClose={() => setVoiceOpen(false)}
-          onSend={onPostVoice}
-        />
       )}
 
       {/* ── Drafts screen — grouped/filtered list with rule-mirrored status chips + undo ── */}
