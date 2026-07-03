@@ -63,6 +63,8 @@ stiq-server-key
 stiq-server-key.pub
 # Issuer-issued invite codes
 issuer/invites.json
+# Shared community keys (blind-posting attribution secrets)
+issuer/*.b64
 
 # Local artifacts — not source, never commit
 *.tgz
