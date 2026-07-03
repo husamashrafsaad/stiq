@@ -22,9 +22,12 @@ class FakeSqliteDb implements SqliteDb {
 
     if (sql.includes('INSERT OR IGNORE')) {
       const id = params[0] as string;
-      if (this.rows.has(id)) return none; // INSERT OR IGNORE dedupe → rowsAffected 0
-      this.rows.set(id, JSON.parse(params[7] as string) as Event); // params[7] = raw event JSON
-      return {rows: {_array: []}, rowsAffected: 1};
+      const isNew = !this.rows.has(id);
+      // Store the row even when the fake reports rowsAffected 0 (the device failure mode): the store's
+      // has()-based dedupe must still see it. insertRowsAffected lets a subclass simulate a driver that
+      // never reports affected rows for an INSERT.
+      if (isNew) this.rows.set(id, JSON.parse(params[7] as string) as Event); // params[7] = raw event JSON
+      return {rows: {_array: []}, rowsAffected: this.insertRowsAffected(isNew)};
     }
     if (sql.startsWith('DELETE FROM events WHERE id')) {
       const removed = this.rows.delete(params[0] as string);
@@ -72,6 +75,24 @@ class FakeSqliteDb implements SqliteDb {
   bucketSelects(): number {
     return this.log.filter(s => s.includes('WHERE kind = ?')).length;
   }
+  /** rowsAffected a faithful driver reports for an INSERT OR IGNORE (1 new / 0 dup). Overridable. */
+  protected insertRowsAffected(isNew: boolean): number {
+    return isNew ? 1 : 0;
+  }
+}
+
+/**
+ * A driver that ALWAYS reports rowsAffected: 0 for an INSERT — the on-device failure mode that
+ * killed optimistic UI globally. Before the fix, save() gated its version bump on rowsAffected > 0,
+ * so a driver like this (op-sqlite executeSync under SQLCipher, or the adapter's `?? 0` fallback
+ * when the field is missing) meant NO bump → versionOf(FEED_KINDS) never moved → the feed cache
+ * kept serving a stale reference → the new post/vote rendered only after a full reload. The store
+ * must now decide "new row" from an indexed PK existence check, independent of what the driver says.
+ */
+class RowsAffectedZeroSqliteDb extends FakeSqliteDb {
+  protected override insertRowsAffected(): number {
+    return 0; // pretend the driver never reports affected rows for inserts
+  }
 }
 
 const ev = (id: string, kind: number, created_at = 1): Event => ({
@@ -111,12 +132,72 @@ describe('SqliteEventStore version counters (feed-cache invalidation)', () => {
     expect(store.versionOf([1, 7])).toBe(feedV + 1); // combined view sees the reaction
   });
 
+  // The on-device regression: op-sqlite's executeSync returned rowsAffected 0 (or the adapter's
+  // `?? 0` fell back) for the INSERT, so the old `rowsAffected > 0` bump gate never fired and
+  // optimistic UI died EVERYWHERE. save() must now bump from an indexed PK check, not the driver's
+  // report, so it's correct even against a driver that never reports affected rows for inserts.
+  describe('with a driver that reports rowsAffected: 0 for INSERTs (the device failure mode)', () => {
+    it('STILL bumps versionOf and returns true for a genuinely new id', () => {
+      const store = new SqliteEventStore(new RowsAffectedZeroSqliteDb());
+      const v0 = store.versionOf([1]);
+      expect(store.save(ev('a', 1))).toBe(true); // new id → optimistic insert
+      expect(store.versionOf([1])).toBe(v0 + 1); // feed cache key MOVES → feed rebuilds
+      expect(store.version()).toBeGreaterThan(0);
+    });
+
+    it('STILL returns false and does NOT bump for a duplicate id', () => {
+      const store = new SqliteEventStore(new RowsAffectedZeroSqliteDb());
+      store.save(ev('a', 1));
+      const v = store.versionOf([1]);
+      expect(store.save(ev('a', 1))).toBe(false); // dedupe by PK existence, not rowsAffected
+      expect(store.versionOf([1])).toBe(v); // no cache thrash on a relay echo of our own event
+    });
+
+    it('drives optimistic feed invalidation end to end through SwappableEventStore', () => {
+      const wrap = new SwappableEventStore(new SqliteEventStore(new RowsAffectedZeroSqliteDb()));
+      const v0 = wrap.versionOf([1]);
+      expect(wrap.save(ev('a', 1))).toBe(true);
+      expect(wrap.versionOf([1])).toBeGreaterThan(v0); // AppRuntime._cachedBuildFeed would rebuild
+    });
+  });
+
   it('signals a change on clear()', () => {
     const store = new SqliteEventStore(new FakeSqliteDb());
     store.save(ev('a', 1));
     const g = store.version();
     store.clear();
     expect(store.version()).toBeGreaterThan(g);
+  });
+
+  // remove() lets cancelSend drop a user-cancelled optimistic write from the on-device cache. Before
+  // this, SqliteEventStore had NO remove, so SwappableEventStore.remove()->inner.remove?.() was a
+  // no-op: a cancelled post lingered in the encrypted DB and on the feed until a reload.
+  describe('remove() (cancelSend on the sqlite store)', () => {
+    it('deletes the row and bumps the kind version so the feed drops it', () => {
+      const store = new SqliteEventStore(new FakeSqliteDb());
+      store.save(ev('a', 1));
+      const v = store.versionOf([1]);
+      expect(store.remove('a')).toBe(true);
+      expect(store.has('a')).toBe(false);
+      expect(store.versionOf([1])).toBe(v + 1); // feed cache invalidates → cancelled post disappears
+    });
+
+    it('returns false and does not bump for an id that is not present', () => {
+      const store = new SqliteEventStore(new FakeSqliteDb());
+      store.save(ev('a', 1));
+      const v = store.versionOf([1]);
+      expect(store.remove('missing')).toBe(false);
+      expect(store.versionOf([1])).toBe(v);
+    });
+
+    it('bumps the REMOVED event’s own kind, not kind-1', () => {
+      const store = new SqliteEventStore(new FakeSqliteDb());
+      store.save(ev('r', 7)); // a reaction
+      const feedV = store.versionOf([1]);
+      expect(store.remove('r')).toBe(true);
+      expect(store.kindVersion(7)).toBe(2); // save + remove both bumped kind 7
+      expect(store.versionOf([1])).toBe(feedV); // kind-1 feed view untouched
+    });
   });
 
   // The on-device wiring: makeStore wraps the sqlite store in SwappableEventStore, and

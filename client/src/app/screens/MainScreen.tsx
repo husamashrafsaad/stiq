@@ -35,11 +35,14 @@ import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {describeConnection, isOnline, type ConnectionState} from '../../connection';
 import type {Feed, FeedItem} from '../../feed/feed';
+import {resolveAuthorPubkey} from '../../blind/identity';
 import {arrangeFeed, feedTags, DEFAULT_RANKING, type SortMode, type RankingConfig} from '../../feed/sort';
 import {FeedList} from '../../feed/components/FeedList';
 import {RichText} from '../../feed/components/RichText';
 import {DEFAULT_SPACE_RULE_SET} from '../../channels/spaceRules';
 import {ComposerScreen} from '../../feed/components/ComposerScreen';
+import {DraftsScreen} from '../../feed/components/DraftsScreen';
+import {limitsFromRules} from '../../feed/editorRules';
 import {VoiceComposer} from '../../feed/components/VoiceComposer';
 import {searchFeed} from '../../feed/search';
 import {SearchTimeButton} from '../../ui/SearchTimeButton';
@@ -87,8 +90,7 @@ import type {PendingReport} from '../../moderation/queue';
 import type {BannedMember} from '../../moderation/bans';
 import type {LoggedAuthor} from '../../moderation/advisory';
 import type {PinnedCommentHistory} from '../../feed/pinned';
-import {newDraftId, type DraftStoreApi, type Draft} from '../../feed/drafts';
-import {DraftsScreen} from '../../feed/components/DraftsScreen';
+import {type DraftStoreApi, type Draft} from '../../feed/drafts';
 import {labelMetaFor, DEFAULT_LABELS, type PostLabel, type LabelConfig} from '../../feed/labels';
 import {DEFAULT_POST_RULES, type PostRules} from '../../feed/postRules';
 
@@ -1306,35 +1308,23 @@ export function MainScreen({
         />
       )}
 
-      {/* ── Drafts screen (design_handoff_drafts) — grouped, filterable, status-checked ── */}
+      {/* ── Drafts screen — grouped/filtered list with rule-mirrored status chips + undo ── */}
       <DraftsScreen
         visible={draftsOpen}
         drafts={draftList}
+        limits={limitsFromRules(postRules)}
+        labels={labels}
         onClose={() => setDraftsOpen(false)}
         onNew={() => { setDraftsOpen(false); startNewPost(); }}
-        onResume={resume}
-        onDelete={d => {
-          void draftStore?.delete(d.id);
-          setDraftList(list => list.filter(x => x.id !== d.id));
+        onOpen={resume}
+        onDelete={id => {
+          void draftStore?.delete(id);
+          setDraftList(list => list.filter(x => x.id !== id));
         }}
-        onRestore={d => {
-          void draftStore?.save(d);
-          setDraftList(list => [...list, d]);
-        }}
-        onDuplicate={d => {
-          const copy: Draft = {...d, id: newDraftId(), savedAt: Date.now()};
+        onDuplicate={copy => {
           void draftStore?.save(copy);
           setDraftList(list => [copy, ...list]);
         }}
-        postRules={postRules}
-        labels={labels}
-        locationGradient={loc =>
-          loc.channelType === 'public'
-            ? channels.find(c => c.id === loc.channelId)?.gradient ?? null
-            : loc.channelType === 'dm'
-              ? onGetProfile?.(loc.channelId)?.gradient ?? null
-              : onGetGroupState?.(loc.channelId)?.gradient ?? null
-        }
       />
 
       {/* Full-page composer (No.1) — a slide-up editor. Its own Modal gates mounting, so it's cheap
@@ -1473,15 +1463,23 @@ export function MainScreen({
             onAuthorPress={onGetProfile ? pubkey => setOpenProfile(onGetProfile(pubkey)) : undefined}
             isModerator={isModerator}
             onModeratorHide={ev => {
+              // Resolve the REAL author: a blind comment is signed by a throwaway key, so ev.pubkey is
+              // NOT the person — the removal report must carry the decrypted author (matches the feed
+              // menu + moderator console, which already resolve).
+              const author = resolveAuthorPubkey(ev);
               Alert.alert('Hide this comment?', 'It will be hidden community-wide and logged in the mod log.', [
                 {text: 'Cancel', style: 'cancel'},
-                {text: 'Hide', style: 'destructive', onPress: () => onModeratePost?.(ev.id, ev.pubkey, 'hide')},
+                {text: 'Hide', style: 'destructive', onPress: () => onModeratePost?.(ev.id, author, 'hide')},
               ]);
             }}
             onModeratorHideUser={ev => {
+              // MUST resolve the real author: banning ev.pubkey would ban the per-post throwaway key,
+              // so the real author keeps posting under fresh throwaways. resolveAuthorPubkey decrypts
+              // the attribution to the actual npub (falls back to ev.pubkey for a non-blind comment).
+              const author = resolveAuthorPubkey(ev);
               Alert.alert('Hide this user?', 'All of their content will be hidden community-wide.', [
                 {text: 'Cancel', style: 'cancel'},
-                {text: 'Hide user', style: 'destructive', onPress: () => onModeratePost?.(ev.id, ev.pubkey, 'hideUser')},
+                {text: 'Hide user', style: 'destructive', onPress: () => onModeratePost?.(ev.id, author, 'hideUser')},
               ]);
             }}
             onSaveComment={ev => onToggleBookmark?.(ev.id)}
@@ -1704,6 +1702,7 @@ export function MainScreen({
               <CommentComposer
                 placeholder={replyTarget ? `Reply to comment…` : 'Add a comment…'}
                 submitLabel={replyTarget ? 'Reply' : 'Comment'}
+                onGetEvent={onGetEvent}
                 onSubmit={text => {
                   const parent = replyTarget
                     ? {id: replyTarget.event.id, pubkey: replyTarget.event.pubkey, kind: replyTarget.event.kind}

@@ -4,7 +4,6 @@
  * directory or search (enforced at the relay by RequireScopedDiscovery).
  */
 import {nip19} from 'nostr-tools';
-import type {Event} from 'nostr-tools/pure';
 import {Kind} from '../nostr/events';
 import type {EventStore} from '../nostr/store';
 import {toFeedItem, type FeedItem} from '../feed/feed';

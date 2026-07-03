@@ -506,6 +506,9 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   const [savedSheetOpen, setSavedSheetOpen] = useState(false);
   const [savedVersion, setSavedVersion] = useState(0);
   useEffect(() => { void ensureSavedEmbedsLoaded().then(() => setSavedVersion(v => v + 1)); }, []);
+  // savedVersion is a deliberate invalidation counter, not a data dependency: the callback reads
+  // the module-level saved-embeds cache synchronously, and the bump forces a re-read after load.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   const savedEmbeds: SavedEmbed[] = useMemo(() => listSavedEmbeds().slice(), [savedVersion]);
   const editorEmbeds: ChannelEditorEmbed[] = useMemo(
     () => savedEmbeds.map(it => {

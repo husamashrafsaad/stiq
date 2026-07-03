@@ -1,19 +1,13 @@
 /**
- * DraftsScreen — the full-page Drafts surface (design_handoff_drafts).
+ * DraftsScreen — the companion to the Post Editor (design_handoff_post_editor / Stiq Drafts.html).
  *
- * The list of posts you started but didn't publish: grouped by recency (Today · This week ·
- * Older), filterable by type (All · Notes · Articles · Channels), each card carrying a
- * readiness status computed with the SAME rules the composer enforces (draftStatus →
- * evaluatePost), so a draft and the editor never disagree about publishability.
- *
- * Reached from the composer's Drafts link (and Settings). ‹ Back / New / tapping a card all
- * return to the composer; ⋯ opens an action sheet (Continue editing · Duplicate · Delete);
- * Delete fades the card out and offers a 3.6s Undo toast.
+ * A grouped, filterable list of the posts you started but didn't publish. Each card's status chip is
+ * computed from the SAME rule set as the live composer meter (`editorRules.draftStatus`), so a draft
+ * and the editor can never disagree about whether it's ready. Deleting a draft fades the card and
+ * shows an Undo toast; the store deletion only commits after the undo window closes.
  */
-import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
-  Animated,
-  Easing,
   Modal,
   Pressable,
   SafeAreaView,
@@ -22,262 +16,213 @@ import {
   Text,
   View,
 } from 'react-native';
-import {colors} from '../../ui/theme';
+import {colors, radius} from '../../ui/theme';
+import {relTimeAgo} from '../../ui/relTime';
 import {GradientAvatar} from '../../ui/GradientAvatar';
-import type {GradientSpec} from '../../media/gradient';
-import type {Draft, DraftLocation} from '../drafts';
-import {DEFAULT_LABELS, labelMetaFor, normalizeLabels, type LabelConfig} from '../labels';
-import {DEFAULT_POST_RULES, type PostRules} from '../postRules';
-import {
-  draftCountLabel,
-  draftKind,
-  draftSnippet,
-  draftStatus,
-  draftWhen,
-  filterDrafts,
-  groupDrafts,
-  type DraftFilter,
-} from '../draftStatus';
+import {labelMetaFor, normalizeLabels, DEFAULT_LABELS, type LabelConfig} from '../labels';
+import {DEFAULT_LIMITS, draftStatus, measureBody, modeOf, type Limits} from '../editorRules';
+import {newDraftId, type Draft} from '../drafts';
+
+type Filter = 'all' | 'note' | 'article' | 'channel';
+type Bucket = 'Today' | 'This week' | 'Older';
 
 export interface DraftsScreenProps {
   visible: boolean;
   drafts: Draft[];
-  onClose: () => void;
-  /** "New" → the composer (a fresh post). */
-  onNew: () => void;
-  /** Card tap / "Continue editing" → open the draft in its composer/home surface. */
-  onResume: (draft: Draft) => void;
-  /** Remove the draft from the store + list (the card has already faded out). */
-  onDelete: (draft: Draft) => void;
-  /** Undo a delete: re-insert the draft (same id + savedAt). */
-  onRestore: (draft: Draft) => void;
-  /** Duplicate: caller deep-copies with a new id and savedAt = now (lands at the top of Today). */
-  onDuplicate: (draft: Draft) => void;
-  /** Organizer post rules — drives the per-card readiness status. */
-  postRules?: PostRules;
-  /** Organizer label set — resolves a draft's label chip color/name. */
+  /** Organizer size rules, so the status chip matches the composer meter. */
+  limits?: Limits;
+  /** Organizer label set, to render the label chip on a card. */
   labels?: LabelConfig;
-  /** Resolve the identity gradient of a draft's channel destination (chip on the card). */
-  locationGradient?: (loc: DraftLocation & {kind: 'channel'}) => GradientSpec | null | undefined;
+  onClose: () => void;
+  /** Start a fresh post (New). */
+  onNew: () => void;
+  /** Open a draft in the editor. */
+  onOpen: (draft: Draft) => void;
+  /** Commit a delete to the store (called after the undo window closes). */
+  onDelete: (id: string) => void;
+  /** Persist a duplicated draft to the store. */
+  onDuplicate?: (draft: Draft) => void;
 }
 
-const FILTERS: {id: DraftFilter; label: string}[] = [
-  {id: 'all', label: 'All'},
-  {id: 'note', label: 'Notes'},
-  {id: 'article', label: 'Articles'},
-  {id: 'channel', label: 'Channels'},
+const FILTERS: {key: Filter; label: string}[] = [
+  {key: 'all', label: 'All'},
+  {key: 'note', label: 'Notes'},
+  {key: 'article', label: 'Articles'},
+  {key: 'channel', label: 'Channels'},
 ];
 
-const UNDO_TOAST_MS = 3600;
-const SHEET_EASING = Easing.bezier(0.3, 0.85, 0.3, 1);
+const DAY = 86400_000;
+
+function bucketOf(savedAt: number, now: number): Bucket {
+  const startOfToday = new Date(now).setHours(0, 0, 0, 0);
+  if (savedAt >= startOfToday) return 'Today';
+  if (savedAt >= now - 7 * DAY) return 'This week';
+  return 'Older';
+}
 
 export function DraftsScreen({
   visible,
   drafts,
+  limits = DEFAULT_LIMITS,
+  labels: labelsProp,
   onClose,
   onNew,
-  onResume,
+  onOpen,
   onDelete,
-  onRestore,
   onDuplicate,
-  postRules = DEFAULT_POST_RULES,
-  labels: labelsProp,
-  locationGradient,
 }: DraftsScreenProps): React.JSX.Element {
-  const [filter, setFilter] = useState<DraftFilter>('all');
-  /** Draft whose ⋯ action sheet is open, or null. */
-  const [sheetDraft, setSheetDraft] = useState<Draft | null>(null);
-  /** Draft currently fading out ahead of deletion, or null. */
-  const [removingId, setRemovingId] = useState<string | null>(null);
-  /** Last deleted draft — the Undo toast's payload; null hides the toast. */
-  const [undoDraft, setUndoDraft] = useState<Draft | null>(null);
-  const toastAnim = useRef(new Animated.Value(0)).current; // 0 = hidden, 1 = shown
-  const undoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-
   const labels = useMemo(() => normalizeLabels(labelsProp) ?? DEFAULT_LABELS, [labelsProp]);
+  // Local, optimistic copy so delete can animate + be undone before it commits to the store.
+  const [items, setItems] = useState<Draft[]>(drafts);
+  const [filter, setFilter] = useState<Filter>('all');
+  const [sheetFor, setSheetFor] = useState<Draft | null>(null);
+  const [undo, setUndo] = useState<{item: Draft; index: number} | null>(null);
+  const commitTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Reset transient UI whenever the screen reopens.
+  // Re-seed the local list only when the screen (re)opens, so an in-flight undo isn't clobbered.
   useEffect(() => {
-    if (visible) return;
-    setFilter('all');
-    setSheetDraft(null);
-    setRemovingId(null);
-    setUndoDraft(null);
-    toastAnim.setValue(0);
-    if (undoTimer.current) clearTimeout(undoTimer.current);
-  }, [visible, toastAnim]);
-  useEffect(() => () => { if (undoTimer.current) clearTimeout(undoTimer.current); }, []);
+    if (visible) {
+      setItems(drafts);
+      setFilter('all');
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible]);
 
-  const filtered = useMemo(() => filterDrafts(drafts, filter), [drafts, filter]);
-  const groups = useMemo(() => groupDrafts(filtered), [filtered]);
+  useEffect(() => () => { if (commitTimer.current) clearTimeout(commitTimer.current); }, []);
 
-  const hideToast = useCallback((): void => {
-    if (undoTimer.current) clearTimeout(undoTimer.current);
-    Animated.timing(toastAnim, {
-      toValue: 0,
-      duration: 260,
-      easing: SHEET_EASING,
-      useNativeDriver: true,
-    }).start(({finished}) => { if (finished) setUndoDraft(null); });
-  }, [toastAnim]);
-
-  const showToast = useCallback((d: Draft): void => {
-    if (undoTimer.current) clearTimeout(undoTimer.current);
-    setUndoDraft(d);
-    Animated.timing(toastAnim, {
-      toValue: 1,
-      duration: 260,
-      easing: SHEET_EASING,
-      useNativeDriver: true,
-    }).start();
-    undoTimer.current = setTimeout(hideToast, UNDO_TOAST_MS);
-  }, [toastAnim, hideToast]);
-
-  /** Sheet "Delete draft": close the sheet and start the card's fade-out. */
-  const requestDelete = (d: Draft): void => {
-    setSheetDraft(null);
-    setRemovingId(d.id);
-  };
-  /** Card fade finished → actually delete, then offer Undo. */
-  const finishDelete = useCallback((d: Draft): void => {
-    setRemovingId(null);
-    onDelete(d);
-    showToast(d);
-  }, [onDelete, showToast]);
-
-  const undo = (): void => {
-    if (undoDraft) onRestore(undoDraft);
-    hideToast();
+  const commitPendingNow = (): void => {
+    if (commitTimer.current) clearTimeout(commitTimer.current);
+    setUndo(prev => {
+      if (prev) onDelete(prev.item.id);
+      return null;
+    });
   };
 
-  const toastTranslate = toastAnim.interpolate({inputRange: [0, 1], outputRange: [96, 0]});
+  const deleteDraft = (d: Draft): void => {
+    // If a delete is already pending its undo window, commit it before starting a new one.
+    commitPendingNow();
+    const index = items.findIndex(x => x.id === d.id);
+    setItems(list => list.filter(x => x.id !== d.id));
+    setUndo({item: d, index: index < 0 ? 0 : index});
+    commitTimer.current = setTimeout(() => {
+      onDelete(d.id);
+      setUndo(null);
+    }, 3600);
+  };
+
+  const undoDelete = (): void => {
+    if (commitTimer.current) clearTimeout(commitTimer.current);
+    setUndo(cur => {
+      if (cur) setItems(list => [...list.slice(0, cur.index), cur.item, ...list.slice(cur.index)]);
+      return null;
+    });
+  };
+
+  const duplicate = (d: Draft): void => {
+    const copy: Draft = {...d, id: newDraftId(), savedAt: Date.now()};
+    setItems(list => [copy, ...list]);
+    onDuplicate?.(copy);
+  };
+
+  const now = Date.now();
+  const filtered = items.filter(d => {
+    if (filter === 'all') return true;
+    if (filter === 'channel') return d.location?.kind === 'channel';
+    return modeOf(d.title) === filter;
+  });
+  const groups: {bucket: Bucket; rows: Draft[]}[] = (['Today', 'This week', 'Older'] as Bucket[])
+    .map(bucket => ({bucket, rows: filtered.filter(d => bucketOf(d.savedAt, now) === bucket)}))
+    .filter(g => g.rows.length > 0);
 
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
       <SafeAreaView style={s.page}>
-        {/* Top bar: ‹ Back · Drafts · New */}
-        <View style={s.topbar}>
-          <Pressable onPress={onClose} hitSlop={10} accessibilityLabel="back">
-            <Text style={s.topbarBtn}>‹ Back</Text>
+        <View style={s.header}>
+          <Pressable onPress={onClose} hitSlop={10} style={s.headerSide}>
+            <Text style={s.headerLeft}>‹ Back</Text>
           </Pressable>
-          <Text style={s.topbarTitle}>Drafts</Text>
-          <Pressable onPress={onNew} hitSlop={10} accessibilityLabel="new post">
-            <Text style={[s.topbarBtn, s.topbarNew]}>New</Text>
+          <Text style={s.headerTitle}>Drafts</Text>
+          <Pressable onPress={onNew} hitSlop={10} style={[s.headerSide, s.headerRight]}>
+            <Text style={s.headerNew}>New</Text>
           </Pressable>
         </View>
 
-        {/* Subhead: H1 + total count (always the full count, not the filtered subset) */}
-        <View style={s.subhead}>
+        <View style={s.titleRow}>
           <Text style={s.h1}>Drafts</Text>
-          <Text style={s.saved}>{`${drafts.length} saved`}</Text>
+          <Text style={s.savedCount}>{items.length} saved</Text>
         </View>
 
-        {/* Filter chips */}
-        <View style={s.filters}>
+        <View style={s.filterRow}>
           {FILTERS.map(f => {
-            const active = filter === f.id;
+            const active = filter === f.key;
             return (
-              <Pressable
-                key={f.id}
-                style={[s.fchip, active && s.fchipActive]}
-                onPress={() => setFilter(f.id)}
-                accessibilityRole="button"
-                accessibilityState={{selected: active}}>
-                <Text style={[s.fchipText, active && s.fchipTextActive]}>{f.label}</Text>
+              <Pressable key={f.key} onPress={() => setFilter(f.key)} style={[s.filterChip, active && s.filterChipActive]}>
+                <Text style={[s.filterText, active && s.filterTextActive]}>{f.label}</Text>
               </Pressable>
             );
           })}
         </View>
 
-        {/* Grouped list / empty state */}
-        <ScrollView style={s.scroll} contentContainerStyle={s.scrollContent}>
-          {groups.length === 0 ? (
-            <View style={s.empty}>
-              <Text style={s.emptyGlyph}>✎</Text>
-              <Text style={s.emptyTitle}>No drafts here</Text>
-              <Text style={s.emptySub}>Drafts you don't publish will wait for you here.</Text>
-            </View>
-          ) : (
-            groups.map((g, gi) => (
-              <View key={g.bucket}>
-                <Text style={[s.groupH, gi === 0 && s.groupHFirst]}>{g.bucket.toUpperCase()}</Text>
-                {g.drafts.map(d => (
+        {groups.length === 0 ? (
+          <View style={s.empty}>
+            <Text style={s.emptyTitle}>No drafts here</Text>
+            <Text style={s.emptySub}>Drafts you don't publish will wait for you here.</Text>
+          </View>
+        ) : (
+          <ScrollView style={s.flex} contentContainerStyle={s.listContent}>
+            {groups.map(g => (
+              <View key={g.bucket} style={s.group}>
+                <Text style={s.groupLabel}>{g.bucket}</Text>
+                {g.rows.map(d => (
                   <DraftCard
                     key={d.id}
                     draft={d}
-                    rules={postRules}
                     labels={labels}
-                    gradient={
-                      d.location?.kind === 'channel'
-                        ? locationGradient?.(d.location) ?? null
-                        : null
-                    }
-                    removing={removingId === d.id}
-                    onPress={() => onResume(d)}
-                    onMore={() => setSheetDraft(d)}
-                    onRemoved={() => finishDelete(d)}
+                    limits={limits}
+                    now={now}
+                    onPress={() => onOpen(d)}
+                    onMenu={() => setSheetFor(d)}
                   />
                 ))}
               </View>
-            ))
-          )}
-        </ScrollView>
-
-        {/* Undo toast */}
-        {undoDraft && (
-          <Animated.View style={[s.toast, {transform: [{translateY: toastTranslate}], opacity: toastAnim}]}>
-            <Text style={s.toastText}>Draft deleted</Text>
-            <Pressable onPress={undo} hitSlop={10}>
-              <Text style={s.toastUndo}>Undo</Text>
-            </Pressable>
-          </Animated.View>
+            ))}
+          </ScrollView>
         )}
 
-        {/* ⋯ action sheet */}
-        <Modal
-          visible={sheetDraft !== null}
-          transparent
-          animationType="slide"
-          onRequestClose={() => setSheetDraft(null)}>
-          <Pressable style={s.scrim} onPress={() => setSheetDraft(null)}>
-            <Pressable style={s.sheetWrap} onPress={() => {}}>
-              {sheetDraft && (
-                <>
-                  <View style={s.sheetCard}>
-                    <View style={s.sheetPeek}>
-                      <Text style={s.sheetPeekKind}>
-                        {draftKind(sheetDraft) === 'article' ? 'Article' : 'Note'}
-                      </Text>
-                      <Text style={s.sheetPeekTitle} numberOfLines={1}>
-                        {sheetDraft.title.trim() || draftSnippet(sheetDraft.content) || 'Empty draft'}
-                      </Text>
-                    </View>
-                    <Pressable
-                      style={s.sheetAct}
-                      onPress={() => { const d = sheetDraft; setSheetDraft(null); onResume(d); }}>
-                      <Text style={s.sheetGlyph}>✐</Text>
-                      <Text style={s.sheetActText}>Continue editing</Text>
-                    </Pressable>
-                    {/* A channel draft IS its space's single in-progress slot — a copy would be
-                        unreachable from that space, so Duplicate is feed-drafts-only. */}
-                    {sheetDraft.location?.kind !== 'channel' && (
-                      <Pressable
-                        style={s.sheetAct}
-                        onPress={() => { const d = sheetDraft; setSheetDraft(null); onDuplicate(d); }}>
-                        <Text style={s.sheetGlyph}>⧉</Text>
-                        <Text style={s.sheetActText}>Duplicate</Text>
-                      </Pressable>
-                    )}
-                    <Pressable style={s.sheetAct} onPress={() => requestDelete(sheetDraft)}>
-                      <Text style={s.sheetGlyph}>🗑</Text>
-                      <Text style={[s.sheetActText, s.sheetDanger]}>Delete draft</Text>
-                    </Pressable>
-                  </View>
-                  <Pressable style={s.sheetCancel} onPress={() => setSheetDraft(null)}>
-                    <Text style={s.sheetCancelText}>Cancel</Text>
-                  </Pressable>
-                </>
+        {/* ── Undo toast ── */}
+        {undo && (
+          <View style={s.toast}>
+            <Text style={s.toastText}>Draft deleted</Text>
+            <Pressable onPress={undoDelete} hitSlop={8}>
+              <Text style={s.toastUndo}>Undo</Text>
+            </Pressable>
+          </View>
+        )}
+
+        {/* ── Action sheet ── */}
+        <Modal visible={!!sheetFor} transparent animationType="fade" onRequestClose={() => setSheetFor(null)}>
+          <Pressable style={s.sheetBack} onPress={() => setSheetFor(null)}>
+            <Pressable style={s.sheet} onPress={() => {}}>
+              {sheetFor && (
+                <View style={s.sheetPeek}>
+                  <Text style={s.sheetPeekKind}>{modeOf(sheetFor.title) === 'article' ? 'ARTICLE' : 'NOTE'}</Text>
+                  <Text style={s.sheetPeekTitle} numberOfLines={1}>
+                    {sheetFor.title.trim() || sheetFor.content.trim() || '(empty draft)'}
+                  </Text>
+                </View>
               )}
+              <Pressable style={s.sheetItem} onPress={() => { const d = sheetFor; setSheetFor(null); if (d) onOpen(d); }}>
+                <Text style={s.sheetItemText}>Continue editing</Text>
+              </Pressable>
+              <Pressable style={s.sheetItem} onPress={() => { const d = sheetFor; setSheetFor(null); if (d) duplicate(d); }}>
+                <Text style={s.sheetItemText}>Duplicate</Text>
+              </Pressable>
+              <Pressable style={s.sheetItem} onPress={() => { const d = sheetFor; setSheetFor(null); if (d) deleteDraft(d); }}>
+                <Text style={[s.sheetItemText, s.sheetDanger]}>Delete draft</Text>
+              </Pressable>
+              <Pressable style={[s.sheetItem, s.sheetCancel]} onPress={() => setSheetFor(null)}>
+                <Text style={s.sheetItemText}>Cancel</Text>
+              </Pressable>
             </Pressable>
           </Pressable>
         </Modal>
@@ -286,229 +231,143 @@ export function DraftsScreen({
   );
 }
 
-// ── Draft card ───────────────────────────────────────────────────────────────
-
-interface DraftCardProps {
-  draft: Draft;
-  rules: PostRules;
-  labels: LabelConfig;
-  gradient: GradientSpec | null | undefined;
-  /** True while the card is fading out ahead of deletion. */
-  removing: boolean;
-  onPress: () => void;
-  onMore: () => void;
-  /** Fade-out finished — commit the delete. */
-  onRemoved: () => void;
-}
-
 function DraftCard({
   draft,
-  rules,
   labels,
-  gradient,
-  removing,
+  limits,
+  now,
   onPress,
-  onMore,
-  onRemoved,
-}: DraftCardProps): React.JSX.Element {
-  const anim = useRef(new Animated.Value(1)).current;
-  useEffect(() => {
-    if (!removing) return;
-    Animated.timing(anim, {toValue: 0, duration: 200, useNativeDriver: true}).start(
-      ({finished}) => { if (finished) onRemoved(); },
-    );
-  }, [removing, anim, onRemoved]);
-
-  const kind = draftKind(draft);
-  const status = draftStatus(draft, rules);
-  const snippet = draftSnippet(draft.content);
-  const labelMeta = draft.label ? labelMetaFor(draft.label, labels) : null;
+  onMenu,
+}: {
+  draft: Draft;
+  labels: LabelConfig;
+  limits: Limits;
+  now: number;
+  onPress: () => void;
+  onMenu: () => void;
+}): React.JSX.Element {
+  const {kind, chars, words} = measureBody(draft.title, draft.content);
+  const status = draftStatus(kind, chars, words, draft.label ?? null, limits);
+  const meta = draft.label ? labelMetaFor(draft.label, labels) : null;
   const channel = draft.location?.kind === 'channel' ? draft.location : null;
+  const count = kind === 'article' ? `${words.toLocaleString()} words` : `${chars} chars`;
 
   return (
-    <Animated.View
-      style={{
-        opacity: anim,
-        transform: [{scale: anim.interpolate({inputRange: [0, 1], outputRange: [0.96, 1]})}],
-      }}>
-      <Pressable
-        style={({pressed}) => [s.card, pressed && s.cardPressed]}
-        onPress={onPress}
-        accessibilityRole="button"
-        accessibilityLabel={`draft: ${draft.title.trim() || snippet || 'empty draft'}`}>
-        {/* Top row: kind eyebrow · channel chip · label chip · time */}
-        <View style={s.cardTop}>
-          <Text style={s.kindEyebrow}>{kind === 'article' ? 'ARTICLE' : 'NOTE'}</Text>
-          {channel && (
-            <View style={s.chanChip}>
-              <GradientAvatar gradient={gradient} seed={channel.channelId} size={12} radius={4} />
-              <Text style={s.chanName} numberOfLines={1}>{channel.channelName}</Text>
-            </View>
-          )}
-          {labelMeta && (
-            <View style={[s.labelChip, {backgroundColor: labelMeta.bg}]}>
-              <Text style={[s.labelChipText, {color: labelMeta.color}]}>{labelMeta.text}</Text>
-            </View>
-          )}
-          <View style={s.spacer} />
-          <Text style={s.when}>{draftWhen(draft.savedAt)}</Text>
-        </View>
-
-        {/* Body */}
-        {kind === 'article' && <Text style={s.title}>{draft.title.trim()}</Text>}
-        {snippet ? (
-          <Text style={s.snip} numberOfLines={2}>{snippet}</Text>
-        ) : (
-          <Text style={[s.snip, s.snipEmpty]} numberOfLines={2}>Nothing written yet.</Text>
-        )}
-        {draft.tags.length > 0 && (
-          <View style={s.tagsRow}>
-            {draft.tags.map((t, i) => (
-              <React.Fragment key={t}>
-                {i > 0 && <Text style={s.tagDot}>·</Text>}
-                <Text style={s.tag}>{t}</Text>
-              </React.Fragment>
-            ))}
+    <Pressable style={s.card} onPress={onPress} accessibilityRole="button">
+      <View style={s.cardTopRow}>
+        <Text style={s.cardEyebrow}>{kind === 'article' ? 'ARTICLE' : 'NOTE'}</Text>
+        {channel && (
+          <View style={s.cardChannel}>
+            <GradientAvatar seed={channel.channelId} size={14} />
+            <Text style={s.cardChannelName} numberOfLines={1}>{channel.channelName}</Text>
           </View>
         )}
+        {meta && (
+          <View style={[s.cardLabel, {backgroundColor: meta.bg}]}>
+            <Text style={[s.cardLabelText, {color: meta.color}]}>{meta.text}</Text>
+          </View>
+        )}
+        <View style={s.flex} />
+        <Text style={s.cardTime}>{relTimeAgo(Math.floor(draft.savedAt / 1000), now)}</Text>
+      </View>
 
-        {/* Footer: status dot + message · count · ⋯ */}
-        <View style={s.foot}>
-          <View
-            style={[
-              s.statusDot,
-              {backgroundColor: status.level === 'ok' ? colors.success : colors.warning},
-            ]}
-          />
-          <Text style={s.statusText}>{status.message}</Text>
-          <Text style={s.count}> · {draftCountLabel(draft)}</Text>
-          <View style={s.spacer} />
-          <Pressable
-            style={s.moreBtn}
-            onPress={onMore}
-            hitSlop={8}
-            accessibilityLabel="Draft actions">
-            <Text style={s.moreText}>⋯</Text>
-          </Pressable>
+      {kind === 'article' && !!draft.title.trim() && (
+        <Text style={s.cardTitle} numberOfLines={1}>{draft.title.trim()}</Text>
+      )}
+      <Text style={s.cardSnippet} numberOfLines={2}>
+        {draft.content.replace(/\s+/g, ' ').trim() || '(empty draft)'}
+      </Text>
+
+      {draft.tags.length > 0 && (
+        <Text style={s.cardTags} numberOfLines={1}>
+          {draft.tags.map(t => `#${t}`).join('  ·  ')}
+        </Text>
+      )}
+
+      <View style={s.cardFooter}>
+        <View style={s.cardStatus}>
+          <View style={[s.statusDot, {backgroundColor: status.cls === 'ok' ? colors.success : colors.warning}]} />
+          <Text style={[s.statusMsg, {color: status.cls === 'ok' ? colors.success : colors.warning}]}>{status.msg}</Text>
         </View>
-      </Pressable>
-    </Animated.View>
+        <Text style={s.cardCount}>{count}</Text>
+        <Pressable hitSlop={10} onPress={onMenu} accessibilityLabel="Draft actions" style={s.cardMenu}>
+          <Text style={s.cardMenuDots}>⋯</Text>
+        </Pressable>
+      </View>
+    </Pressable>
   );
 }
 
-// ── Styles (transcribed from the design reference) ───────────────────────────
-
 const s = StyleSheet.create({
   page: {flex: 1, backgroundColor: colors.bg},
+  flex: {flex: 1},
 
-  topbar: {
+  header: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 16,
+    paddingHorizontal: 12,
     paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
   },
-  topbarBtn: {fontSize: 16, fontWeight: '400', color: colors.accent},
-  topbarNew: {fontWeight: '600'},
-  topbarTitle: {fontSize: 16, fontWeight: '600', color: colors.textPrimary},
+  headerSide: {minWidth: 64, justifyContent: 'center'},
+  headerRight: {alignItems: 'flex-end'},
+  headerLeft: {fontSize: 16, color: colors.textSecondary},
+  headerTitle: {flex: 1, textAlign: 'center', fontSize: 16, fontWeight: '600', color: colors.textPrimary},
+  headerNew: {fontSize: 16, fontWeight: '600', color: colors.accent},
 
-  subhead: {
-    flexDirection: 'row',
-    alignItems: 'baseline',
-    gap: 8,
-    paddingHorizontal: 16,
-    paddingTop: 2,
-    paddingBottom: 10,
-  },
-  h1: {fontSize: 28, fontWeight: '800', color: colors.textPrimary, letterSpacing: -0.3},
-  saved: {fontSize: 13, fontWeight: '400', color: colors.textMuted},
+  titleRow: {flexDirection: 'row', alignItems: 'flex-end', gap: 10, paddingHorizontal: 16, paddingTop: 14, paddingBottom: 6},
+  h1: {fontSize: 27, fontWeight: '700', color: colors.textPrimary},
+  savedCount: {fontSize: 13, color: colors.textMuted, paddingBottom: 4},
 
-  filters: {
-    flexDirection: 'row',
-    gap: 8,
-    paddingLeft: 16,
-    paddingRight: 16,
-    paddingTop: 4,
-    paddingBottom: 12,
-  },
-  fchip: {
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: 'transparent',
-    borderRadius: 999,
-    paddingHorizontal: 15,
-    paddingVertical: 8,
-  },
-  fchipActive: {backgroundColor: colors.accent},
-  fchipText: {fontSize: 13, fontWeight: '600', color: colors.textSecondary},
-  fchipTextActive: {color: colors.onAccent},
-
-  scroll: {flex: 1},
-  scrollContent: {paddingHorizontal: 14, paddingBottom: 40},
-
-  groupH: {
-    fontSize: 11,
-    fontWeight: '700',
-    letterSpacing: 0.9,
-    color: colors.textMuted,
-    paddingTop: 16,
-    paddingBottom: 9,
-    paddingHorizontal: 4,
-  },
-  groupHFirst: {paddingTop: 6},
-
-  card: {
-    backgroundColor: colors.surface,
+  filterRow: {flexDirection: 'row', gap: 8, paddingHorizontal: 16, paddingVertical: 10},
+  filterChip: {
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceAlt,
     borderWidth: 1,
     borderColor: colors.border,
-    borderRadius: 15,
-    paddingTop: 14,
-    paddingHorizontal: 15,
-    paddingBottom: 13,
+  },
+  filterChipActive: {backgroundColor: colors.accent, borderColor: colors.accent},
+  filterText: {fontSize: 13, fontWeight: '500', color: colors.textSecondary},
+  filterTextActive: {color: colors.onAccent},
+
+  listContent: {paddingHorizontal: 16, paddingBottom: 40},
+  group: {marginTop: 10},
+  groupLabel: {fontSize: 11, fontWeight: '700', letterSpacing: 0.8, color: colors.textMuted, marginBottom: 8, marginTop: 8},
+
+  card: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.lg,
+    backgroundColor: colors.surface,
+    padding: 14,
     marginBottom: 10,
   },
-  cardPressed: {transform: [{scale: 0.992}], borderColor: colors.borderLight},
-  cardTop: {flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 8},
-  kindEyebrow: {fontSize: 10, fontWeight: '700', letterSpacing: 0.7, color: colors.textMuted},
-  chanChip: {flexDirection: 'row', alignItems: 'center', gap: 5, flexShrink: 1},
-  chanName: {fontSize: 12, fontWeight: '600', color: colors.textSecondary, flexShrink: 1},
-  labelChip: {borderRadius: 6, paddingHorizontal: 8, paddingVertical: 3},
-  labelChipText: {fontSize: 10, fontWeight: '700', letterSpacing: 0.5},
-  spacer: {flex: 1},
-  when: {fontSize: 12, fontWeight: '400', color: colors.textMuted},
+  cardTopRow: {flexDirection: 'row', alignItems: 'center', gap: 8},
+  cardEyebrow: {fontSize: 10, fontWeight: '800', letterSpacing: 0.8, color: colors.textMuted},
+  cardChannel: {flexDirection: 'row', alignItems: 'center', gap: 5, maxWidth: 130},
+  cardChannelName: {fontSize: 11.5, fontWeight: '600', color: colors.textSecondary},
+  cardLabel: {borderRadius: radius.sm, paddingHorizontal: 7, paddingVertical: 2},
+  cardLabelText: {fontSize: 9.5, fontWeight: '700', letterSpacing: 0.5},
+  cardTime: {fontSize: 12, color: colors.textMuted},
 
-  title: {
-    fontSize: 16.5,
-    fontWeight: '700',
-    lineHeight: 21,
-    letterSpacing: -0.16,
-    color: colors.textPrimary,
-    marginBottom: 4,
-  },
-  snip: {fontSize: 13.5, fontWeight: '400', lineHeight: 20, color: colors.textSecondary},
-  snipEmpty: {fontStyle: 'italic', color: colors.textMuted},
-  tagsRow: {flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', marginTop: 9},
-  tag: {fontSize: 12, fontWeight: '500', color: colors.textMuted},
-  tagDot: {fontSize: 12, color: colors.textMuted, opacity: 0.55, marginHorizontal: 7},
+  cardTitle: {fontSize: 16, fontWeight: '700', color: colors.textPrimary, marginTop: 8},
+  cardSnippet: {fontSize: 13.5, color: colors.textSecondary, marginTop: 6, lineHeight: 19},
+  cardTags: {fontSize: 12, color: colors.textMuted, marginTop: 8},
 
-  foot: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginTop: 12,
-    paddingTop: 11,
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
-  },
-  statusDot: {width: 7, height: 7, borderRadius: 4, marginRight: 7},
-  statusText: {fontSize: 12.5, fontWeight: '600', color: colors.textSecondary},
-  count: {fontSize: 12, fontWeight: '400', color: colors.textMuted, fontVariant: ['tabular-nums']},
-  moreBtn: {width: 32, height: 32, borderRadius: 8, alignItems: 'center', justifyContent: 'center'},
-  moreText: {fontSize: 19, color: colors.textMuted, lineHeight: 22},
+  cardFooter: {flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 12},
+  cardStatus: {flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 0},
+  statusDot: {width: 7, height: 7, borderRadius: 4},
+  statusMsg: {fontSize: 12.5, fontWeight: '500', flexShrink: 1},
+  cardCount: {fontSize: 12, color: colors.textMuted},
+  cardMenu: {paddingHorizontal: 6},
+  cardMenuDots: {fontSize: 20, color: colors.textSecondary, lineHeight: 20},
 
-  empty: {alignItems: 'center', paddingVertical: 60, paddingHorizontal: 30},
-  emptyGlyph: {fontSize: 30, color: colors.textMuted, marginBottom: 10},
-  emptyTitle: {fontSize: 15, fontWeight: '600', color: colors.textSecondary, marginBottom: 4},
-  emptySub: {fontSize: 13, fontWeight: '400', lineHeight: 19.5, color: colors.textMuted, textAlign: 'center'},
+  empty: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 40, paddingBottom: 60},
+  emptyTitle: {fontSize: 17, fontWeight: '600', color: colors.textSecondary},
+  emptySub: {fontSize: 13.5, color: colors.textMuted, marginTop: 8, textAlign: 'center', lineHeight: 19},
 
   toast: {
     position: 'absolute',
@@ -521,49 +380,34 @@ const s = StyleSheet.create({
     backgroundColor: colors.surfaceHover,
     borderWidth: 1,
     borderColor: colors.borderLight,
-    borderRadius: 12,
-    paddingVertical: 13,
+    borderRadius: radius.md,
     paddingHorizontal: 16,
-    shadowColor: '#000',
-    shadowOffset: {width: 0, height: 10},
-    shadowOpacity: 0.5,
-    shadowRadius: 30,
-    elevation: 8,
+    paddingVertical: 14,
   },
-  toastText: {fontSize: 14, fontWeight: '400', color: colors.textPrimary},
+  toastText: {fontSize: 14, color: colors.textPrimary},
   toastUndo: {fontSize: 14, fontWeight: '700', color: colors.accent},
 
-  scrim: {flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end'},
-  sheetWrap: {paddingHorizontal: 8, paddingBottom: 8},
-  sheetCard: {
+  sheetBack: {flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end'},
+  sheet: {padding: 10, paddingBottom: 16, gap: 8},
+  sheetPeek: {
     backgroundColor: colors.surface,
     borderWidth: 1,
-    borderColor: colors.borderLight,
-    borderRadius: 16,
-    overflow: 'hidden',
-  },
-  sheetPeek: {paddingHorizontal: 16, paddingTop: 14, paddingBottom: 12},
-  sheetPeekKind: {fontSize: 12, fontWeight: '400', color: colors.textMuted},
-  sheetPeekTitle: {fontSize: 15, fontWeight: '600', color: colors.textPrimary, marginTop: 2},
-  sheetAct: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: 15,
+    borderColor: colors.border,
+    borderRadius: radius.md,
     paddingHorizontal: 16,
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
+    paddingVertical: 12,
   },
-  sheetGlyph: {width: 22, marginRight: 10, fontSize: 16, color: colors.textSecondary, textAlign: 'center'},
-  sheetActText: {fontSize: 16, fontWeight: '500', color: colors.textPrimary},
-  sheetDanger: {color: colors.danger},
-  sheetCancel: {
-    marginTop: 8,
+  sheetPeekKind: {fontSize: 10, fontWeight: '800', letterSpacing: 0.8, color: colors.textMuted},
+  sheetPeekTitle: {fontSize: 14.5, fontWeight: '600', color: colors.textPrimary, marginTop: 4},
+  sheetItem: {
     backgroundColor: colors.surface,
     borderWidth: 1,
-    borderColor: colors.borderLight,
-    borderRadius: 16,
+    borderColor: colors.border,
+    borderRadius: radius.md,
     paddingVertical: 15,
     alignItems: 'center',
   },
-  sheetCancelText: {fontSize: 16, fontWeight: '700', color: colors.accent},
+  sheetItemText: {fontSize: 16, fontWeight: '600', color: colors.textPrimary},
+  sheetDanger: {color: colors.danger},
+  sheetCancel: {marginTop: 4},
 });

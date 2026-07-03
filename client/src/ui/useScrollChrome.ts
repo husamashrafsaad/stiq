@@ -38,7 +38,6 @@ export function useScrollChrome(): ScrollChrome {
   const [chromeMounted, setChromeMounted] = useState(true);
   const [showJump, setShowJump] = useState(false);
 
-  const lastY = useRef(0);
   const visibleRef = useRef(true);
 
   const setChrome = useCallback(
@@ -73,7 +72,6 @@ export function useScrollChrome(): ScrollChrome {
   const onScroll = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>): void => {
       const y = e.nativeEvent.contentOffset.y;
-      const prev = lastY.current;
 
       // Chrome (compose bar) is only shown at the very top of the feed.
       // Scrolling up mid-feed does NOT bring it back — the user must reach the top.
@@ -85,8 +83,6 @@ export function useScrollChrome(): ScrollChrome {
 
       const jump = y > JUMP_AFTER;
       setShowJump(s => (s === jump ? s : jump));
-
-      lastY.current = y;
     },
     [setChrome],
   );

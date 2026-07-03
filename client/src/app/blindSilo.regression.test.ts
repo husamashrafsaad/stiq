@@ -1,0 +1,227 @@
+/**
+ * Regression suite for blind posting × multi-community silo (from the fresh-v3-join E2E handoff).
+ *
+ * Covers three confirmed defects and their fixes:
+ *  1. Bug 1 — a no-ck re-join of the SAME community used to CLOBBER the stored shared community key
+ *     (toEnrolledCommunity emitted `communityKey: undefined`, upsert's `{...old,...new}` merge erased
+ *     it), nulling the module key so the next blind post silently went out non-blind. Fixed by making
+ *     toEnrolledCommunity omit absent fields (+ an upsert secret guard).
+ *  2. Re-join field clobber — the same mechanism erased a live-learned tagPolicy on re-join.
+ *  3. Shared wallet — AppRuntime used ONE un-namespaced EpochWallet for every community, so tokens
+ *     drawn under community A's issuer bled into community B (wrong-issuer → rejected at B's relay,
+ *     and A's balance suppressed B's top-up). Fixed by namespacing the wallet per community and
+ *     rebuilding it in rebuildIdentity().
+ */
+import {AppRuntime} from './AppRuntime';
+import {InMemorySecureStorage} from '../keys/keystore';
+import {InMemoryEventStore, SwappableEventStore, type EventStore} from '../nostr/store';
+import {Enrollment, type Session} from '../onboarding/enrollment';
+import {MockBlindRsa} from '../onboarding/blindrsa';
+import {communityId} from '../communities/communityStore';
+import {EpochWallet} from '../blind/wallet';
+import {getActiveCommunityKey as moduleActiveKey} from '../blind/communityKey';
+import type {Community} from '../onboarding/community';
+import type {TagPolicy} from '../feed/tagPolicy';
+import {finalizeEvent, getPublicKey, type Event} from 'nostr-tools/pure';
+
+const identityHash = async (d: Uint8Array) => d;
+const RELAY_A = `ws://${'a'.repeat(56)}.onion`;
+const RELAY_B = `ws://${'b'.repeat(56)}.onion`;
+const CK_A = Buffer.from(new Uint8Array(32).fill(3)).toString('base64');
+const CK_B = Buffer.from(new Uint8Array(32).fill(9)).toString('base64');
+// Fixed organizer keys so we can sign a kind-30078 config event AS the active organizer.
+const ORG_SK_A = new Uint8Array(32).fill(11);
+const ORG_PUB_A = getPublicKey(ORG_SK_A);
+const ORG_PUB_B = 'b'.repeat(64);
+
+const LIVE_TAG_POLICY = {
+  communityTags: ['news', 'ask'],
+  pinCommunityTags: true,
+  allowMemberTags: true,
+  maxTags: 9,
+  tagScopes: {},
+} as unknown as TagPolicy;
+
+async function makeSession(community: Community): Promise<Session> {
+  const {enrollment} = await Enrollment.begin(community, new MockBlindRsa(), 'STIQ-TEST-0001');
+  const result = await enrollment.complete('stiq:cred-resp:1;AQIDBA==');
+  if (!result.ok) throw new Error('enrollment failed in setup');
+  return result.session;
+}
+
+const v3 = (relayUrl: string, ck: string, org: string): Community => ({
+  relayUrl,
+  issuerPublicKey: 'aXNz',
+  organizerPubkey: org,
+  communityKey: ck,
+});
+const noCk = (relayUrl: string, org: string): Community => ({
+  relayUrl,
+  issuerPublicKey: 'aXNz',
+  organizerPubkey: org,
+});
+
+function newSiloRuntime() {
+  const secure = new InMemorySecureStorage();
+  const stores = new Map<string, EventStore>();
+  const makeStore = async (cid: string | null): Promise<EventStore> => {
+    const key = cid ?? '__none__';
+    let store = stores.get(key);
+    if (!store) {
+      store = new InMemoryEventStore();
+      stores.set(key, store);
+    }
+    return store;
+  };
+  const published: Event[] = [];
+  const store = new SwappableEventStore(new InMemoryEventStore());
+  const runtime = new AppRuntime({
+    secureStorage: secure,
+    store,
+    createStore: makeStore,
+    hash: identityHash,
+    autoLockMs: 60_000,
+    publish: async (e: Event) => {
+      published.push(e);
+      return {accepted: true, message: 'ok'};
+    },
+  });
+  return {runtime, secure, published};
+}
+
+const isBlind = (e: Event): boolean => e.tags.some(t => t[0] === 'stiq_token' && !!t[1]);
+
+/** Seed the ACTIVE community's wallet (namespaced by cid after the silo split). */
+async function seedWalletFor(secure: InMemorySecureStorage, relayUrl: string, n = 5): Promise<void> {
+  const wallet = new EpochWallet(secure, communityId(relayUrl));
+  const tokens = Array.from({length: n}, () => ({token: new Uint8Array(32), sig: new Uint8Array(32)}));
+  await wallet.add(0, tokens);
+}
+
+/** A valid kind-30078 tag-policy config event signed by an organizer secret key. */
+function orgConfigEvent(orgSk: Uint8Array): Event {
+  return finalizeEvent(
+    {
+      kind: 30078,
+      created_at: Math.floor(Date.now() / 1000),
+      tags: [['d', 'stiq:tag-policy']],
+      content: JSON.stringify({communityTags: ['live'], pinCommunityTags: true, allowMemberTags: true, maxTags: 3, tagScopes: {}}),
+    },
+    orgSk,
+  );
+}
+
+/** Drain the fire-and-forget promise chain (handleIncomingEvent's .then(upsert)). */
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+}
+
+describe('blind posting × multi-community silo — defect regressions', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  it('a no-ck re-join of the SAME community PRESERVES the shared key and keeps posting blind (Bug 1)', async () => {
+    const {runtime, secure, published} = newSiloRuntime();
+    await runtime.init();
+
+    // Full v3 enroll: the shared community key is live.
+    await runtime.completeEnrollment(await makeSession(v3(RELAY_A, CK_A, ORG_PUB_A)), '1234', '9999');
+    expect(await runtime.submitPin('1234')).toBe('unlocked');
+    expect(runtime.getActiveCommunityKey()).toBe(CK_A);
+
+    // Re-join the SAME community (same relay onion) in add mode with a code that carried NO ck —
+    // the confounded on-device scenario. This must NOT wipe the previously-learned key.
+    await runtime.completeEnrollment(await makeSession(noCk(RELAY_A, ORG_PUB_A)), '1234', '');
+    expect(runtime.getActiveCommunityKey()).toBe(CK_A); // preserved (was: undefined → non-blind)
+    expect(moduleActiveKey()).not.toBeNull();
+
+    await seedWalletFor(secure, RELAY_A);
+    published.length = 0;
+    await runtime.post('should still be blind');
+    const post = published.find(e => e.kind === 1);
+    expect(post).toBeDefined();
+    expect(isBlind(post!)).toBe(true);
+    runtime.dispose();
+  });
+
+  it('a re-join lacking tagPolicy PRESERVES the live-learned tagPolicy on the record', async () => {
+    const {runtime} = newSiloRuntime();
+    await runtime.init();
+    await runtime.completeEnrollment(
+      await makeSession({...v3(RELAY_A, CK_A, ORG_PUB_A), tagPolicy: LIVE_TAG_POLICY}),
+      '1234',
+      '9999',
+    );
+    expect(await runtime.submitPin('1234')).toBe('unlocked');
+
+    // Re-join without a tagPolicy (a real join code never carries the live policy).
+    await runtime.completeEnrollment(await makeSession(v3(RELAY_A, CK_A, ORG_PUB_A)), '1234', '');
+
+    const active = await (runtime as unknown as {communities: {active(): Promise<{tagPolicy?: TagPolicy}>}}).communities.active();
+    expect((active?.tagPolicy as unknown as {maxTags: number})?.maxTags).toBe(9); // preserved
+    runtime.dispose();
+  });
+
+  it('a live organizer config after a v3 enroll does NOT null the community key', async () => {
+    const {runtime, secure, published} = newSiloRuntime();
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(v3(RELAY_A, CK_A, ORG_PUB_A)), '1234', '9999');
+    expect(moduleActiveKey()).not.toBeNull();
+
+    // The fire-and-forget upsert({...active, ...patch}) must preserve ck.
+    runtime.handleIncomingEvent(orgConfigEvent(ORG_SK_A));
+    await flushMicrotasks();
+    expect(runtime.getActiveCommunityKey()).toBe(CK_A);
+
+    await seedWalletFor(secure, RELAY_A);
+    published.length = 0;
+    await runtime.post('after live config');
+    expect(isBlind(published.find(e => e.kind === 1)!)).toBe(true);
+    runtime.dispose();
+  });
+
+  it('each community keeps its OWN token wallet — no cross-issuer bleed across the silo', async () => {
+    const {runtime, secure} = newSiloRuntime();
+    await runtime.init();
+
+    // Enroll A, seed A's (namespaced) wallet.
+    await runtime.completeEnrollment(await makeSession(v3(RELAY_A, CK_A, ORG_PUB_A)), '1234', '9999');
+    expect(await runtime.submitPin('1234')).toBe('unlocked');
+    await seedWalletFor(secure, RELAY_A, 3);
+    expect(await runtime.walletBalance()).toBe(3);
+
+    // Join + switch to a DIFFERENT community B. Its wallet is isolated → starts empty.
+    await runtime.completeEnrollment(await makeSession(v3(RELAY_B, CK_B, ORG_PUB_B)), '1234', '');
+    await runtime.switchCommunity(communityId(RELAY_B));
+    expect(await runtime.walletBalance()).toBe(0); // was 3 (bug: shared pool bled A's tokens into B)
+
+    // Seed B's own wallet; A's stays untouched across the switch back.
+    await seedWalletFor(secure, RELAY_B, 2);
+    expect(await runtime.walletBalance()).toBe(2);
+    await runtime.switchCommunity(communityId(RELAY_A));
+    expect(await runtime.walletBalance()).toBe(3); // A's pool intact, unaffected by B
+    runtime.dispose();
+  });
+
+  it('B posts blind with its OWN tokens, leaving A’s wallet untouched', async () => {
+    const {runtime, secure, published} = newSiloRuntime();
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(v3(RELAY_A, CK_A, ORG_PUB_A)), '1234', '9999');
+    expect(await runtime.submitPin('1234')).toBe('unlocked');
+    await seedWalletFor(secure, RELAY_A, 2);
+
+    await runtime.completeEnrollment(await makeSession(v3(RELAY_B, CK_B, ORG_PUB_B)), '1234', '');
+    await runtime.switchCommunity(communityId(RELAY_B));
+    await seedWalletFor(secure, RELAY_B, 2);
+
+    published.length = 0;
+    await runtime.post('hello from B');
+    expect(isBlind(published.find(e => e.kind === 1)!)).toBe(true);
+    expect(await runtime.walletBalance()).toBe(1); // spent one of B's own tokens
+
+    // A's wallet was never touched.
+    await runtime.switchCommunity(communityId(RELAY_A));
+    expect(await runtime.walletBalance()).toBe(2);
+    runtime.dispose();
+  });
+});

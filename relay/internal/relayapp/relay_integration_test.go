@@ -216,6 +216,51 @@ func signedTags(t *testing.T, sk string, kind int, tags nostr.Tags) *nostr.Event
 	return ev
 }
 
+// TestDeleteGroupPurgesStateEvents is the regression test for the lingering-state bug: deleting
+// a group (kind 9008) removed it from the groups store BEFORE state emission ran, so its
+// relay-generated 39000-39005 events were never deleted from the backend and kept being served
+// for a group that no longer existed.
+func TestDeleteGroupPurgesStateEvents(t *testing.T) {
+	issuerSK, issuerPEM := issuerKeyPEM(t)
+	ws := newTestRelayPersistent(t, issuerPEM)
+
+	ownerSK, _ := bindMember(t, ws, issuerSK)
+	gid := "group-doomed-1"
+	if ok, msg := publish(t, ws, signedTags(t, ownerSK, 9007, nostr.Tags{{"h", gid}, {"name", "Doomed"}, {"open"}})); !ok {
+		t.Fatalf("create group should succeed: %q", msg)
+	}
+	// Open interactions on a post so a per-post 39005 state event exists too.
+	if ok, msg := publish(t, ws, signedTags(t, ownerSK, 9009, nostr.Tags{
+		{"h", gid}, {"e", "post1"}, {"comments", "1"}, {"reactions", "1"},
+	})); !ok {
+		t.Fatalf("set interactions should succeed: %q", msg)
+	}
+
+	coreFilter := map[string]any{"kinds": []int{39000, 39001, 39002, 39003, 39004}, "#d": []string{gid}}
+	postFilter := map[string]any{"kinds": []int{39005}, "#h": []string{gid}}
+	if got := reqEvents(t, ws, coreFilter); len(got) == 0 {
+		t.Fatal("expected 39000-39004 state events to be served before deletion")
+	}
+	if got := reqEvents(t, ws, postFilter); len(got) == 0 {
+		t.Fatal("expected a 39005 post-state event to be served before deletion")
+	}
+
+	if ok, msg := publish(t, ws, signedTags(t, ownerSK, 9008, nostr.Tags{{"h", gid}})); !ok {
+		t.Fatalf("delete group should succeed: %q", msg)
+	}
+
+	if got := reqEvents(t, ws, coreFilter); len(got) != 0 {
+		kinds := make([]int, 0, len(got))
+		for _, e := range got {
+			kinds = append(kinds, e.Kind)
+		}
+		t.Fatalf("deleted group's 39000-39004 state events still served: kinds %v", kinds)
+	}
+	if got := reqEvents(t, ws, postFilter); len(got) != 0 {
+		t.Fatalf("deleted group's 39005 post-state events still served: %d events", len(got))
+	}
+}
+
 // newTestRelayWithReloader is like newTestRelay but returns the Reloader for hot-reload tests.
 func newTestRelayWithReloader(t *testing.T, issuerPEM string) (wsURL string, reloader *Reloader) {
 	t.Helper()

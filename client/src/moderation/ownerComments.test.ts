@@ -1,6 +1,5 @@
 import {buildMuteList, blockedPubkeys} from './ownerComments';
 import {InMemoryEventStore} from '../nostr/store';
-import {Kind} from '../nostr/events';
 import type {Event} from '../nostr/events';
 
 function ev(p: Partial<Event> & {kind: number; pubkey: string; tags: string[][]; created_at: number}): Event {

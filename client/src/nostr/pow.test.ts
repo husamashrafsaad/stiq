@@ -1,5 +1,5 @@
 import {createPoWSigner} from './pow';
-import {getPublicKey, getEventHash, type Event} from 'nostr-tools/pure';
+import {getEventHash, type Event} from 'nostr-tools/pure';
 import {countLeadingZeroBits} from '../dm/nip13';
 import type {SecureKeyStore, UnsignedEvent} from '../keys/keystore';
 

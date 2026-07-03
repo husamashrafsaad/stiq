@@ -11,10 +11,8 @@
  * that the shared primitive does not implement, and that primitive is owned by another stream — so
  * the spec'd layout lives here rather than mutating shared code.
  */
-import React, {useEffect, useMemo, useState} from 'react';
-import {Alert, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
-import {ensureSavedEmbedsLoaded, listSavedEmbeds, type SavedEmbed} from '../savedEmbeds';
-import {nip19} from 'nostr-tools';
+import React, {useState} from 'react';
+import {Alert, Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
 import type {Event} from 'nostr-tools/pure';
 import type {CommentNode} from '../../feed/thread';
 import {countComments} from '../../feed/thread';
@@ -22,8 +20,8 @@ import type {NostrEventSummary} from '../../ui/NostrLinkPreview';
 import type {GradientSpec} from '../../media/gradient';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {decodeNameHeader} from '../../profile/displayName';
-import {dirAlign, firstStrongDir, splitParagraphs} from '../../ui/textDirection';
 import {colors} from '../../ui/theme';
+import {CommentComposer} from '../../feed/components/CommentComposer';
 import {MessageBody, ReactionChips, npubFor, shortNpub} from './primitives';
 import {relTime} from '../../ui/relTime';
 import {promotedFeedId} from '../promote';
@@ -156,96 +154,6 @@ function Comment({
   );
 }
 
-// ── Composer: 🔖 embed · pill input · ↑ send ─────────────────────────────────
-
-function PostCommentComposer({
-  onSubmit,
-  onGetEvent,
-}: {
-  onSubmit: (content: string) => void;
-  onGetEvent?: (id: string) => NostrEventSummary | null;
-}): React.JSX.Element {
-  const [draft, setDraft] = useState('');
-  const [savedOpen, setSavedOpen] = useState(false);
-  const [savedVer, setSavedVer] = useState(0);
-  useEffect(() => { void ensureSavedEmbedsLoaded().then(() => setSavedVer(v => v + 1)); }, []);
-  const saved: SavedEmbed[] = useMemo(() => listSavedEmbeds().slice(), [savedVer, savedOpen]);
-
-  const send = (): void => {
-    if (draft.trim()) {
-      onSubmit(draft);
-      setDraft('');
-    }
-  };
-  // Tap a saved item → append its nostr:nevent reference to the draft (renders as a REFERENCED card).
-  const embed = (item: SavedEmbed): void => {
-    let uri: string;
-    try { uri = `nostr:${nip19.neventEncode({id: item.id, author: item.pubkey})}`; }
-    catch { uri = `nostr:${item.id}`; }
-    setDraft(prev => (prev.trim() ? `${prev.trimEnd()}\n${uri}` : uri));
-    setSavedOpen(false);
-  };
-
-  return (
-    <View style={s.composer}>
-      <Pressable style={s.bookmark} onPress={() => setSavedOpen(true)} accessibilityLabel="embed-saved">
-        <Text style={s.bookmarkGlyph}>🔖</Text>
-      </Pressable>
-      <TextInput
-        // Auto-flip the comment field to its FIRST paragraph's direction. RN can't align individual
-        // paragraphs differently within one TextInput, so the field follows its first paragraph.
-        style={[s.composerInput, dirAlign(firstStrongDir(splitParagraphs(draft)[0] ?? draft))]}
-        value={draft}
-        onChangeText={setDraft}
-        placeholder="Add a comment…"
-        placeholderTextColor={colors.textMuted}
-        multiline
-      />
-      <Pressable
-        style={[s.send, !draft.trim() && s.sendDisabled]}
-        onPress={send}
-        disabled={!draft.trim()}
-        accessibilityLabel="submit-comment">
-        <Text style={s.sendGlyph}>↑</Text>
-      </Pressable>
-
-      {/* SAVED · TAP TO EMBED picker — embeds a saved post/comment into the reply. */}
-      <Modal visible={savedOpen} transparent animationType="slide" onRequestClose={() => setSavedOpen(false)}>
-        <Pressable style={s.sheetBackdrop} onPress={() => setSavedOpen(false)} />
-        <View style={s.sheetWrap}>
-          <View style={s.savedCard}>
-            <View style={s.savedHeader}>
-              <Text style={s.savedHeaderLabel}>SAVED · TAP TO EMBED</Text>
-              <Text style={s.savedHeaderCount}>{saved.length} saved</Text>
-            </View>
-            {saved.length === 0 ? (
-              <Text style={s.savedEmpty}>Nothing saved yet. Use a post's ⋯ → “Save to embed later”.</Text>
-            ) : (
-              <ScrollView style={s.savedList}>
-                {saved.map(item => {
-                  const summary = onGetEvent?.(item.id);
-                  const label = item.kind === 1111 ? 'REFERENCED COMMENT' : 'REFERENCED POST';
-                  const snippet = decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
-                  return (
-                    <Pressable key={item.id} style={s.savedRow} onPress={() => embed(item)}>
-                      <Text style={s.savedRowLabel}>{label}</Text>
-                      <Text style={s.savedRowTitle} numberOfLines={1}>{summary?.name?.trim() || 'Saved post'}</Text>
-                      {snippet ? <Text style={s.savedRowSnippet} numberOfLines={2}>{snippet}</Text> : null}
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
-            )}
-          </View>
-          <Pressable style={s.sheetCancel} onPress={() => setSavedOpen(false)}>
-            <Text style={s.sheetCancelText}>Done</Text>
-          </Pressable>
-        </View>
-      </Modal>
-    </View>
-  );
-}
-
 export function ChannelPostView({
   channelName,
   message,
@@ -332,7 +240,14 @@ export function ChannelPostView({
         )}
       </ScrollView>
 
-      {repliesEnabled && onPostComment && <PostCommentComposer onSubmit={onPostComment} onGetEvent={onGetEvent} />}
+      {repliesEnabled && onPostComment && (
+        <CommentComposer
+          onSubmit={onPostComment}
+          onGetEvent={onGetEvent}
+          placeholder="Add a comment…"
+          submitLabel="Comment"
+        />
+      )}
     </View>
   );
 }
@@ -388,28 +303,4 @@ const s = StyleSheet.create({
 
   // Nested replies (left rule)
   replies: {marginTop: 12, paddingLeft: 14, borderLeftWidth: 2, borderLeftColor: colors.border, gap: 13},
-
-  // Composer
-  composer: {flexDirection: 'row', alignItems: 'center', gap: 8, padding: 8, borderTopWidth: 1, borderTopColor: colors.border, backgroundColor: colors.bg},
-  bookmark: {width: 36, height: 36, borderRadius: 18, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.borderLight, alignItems: 'center', justifyContent: 'center'},
-  bookmarkGlyph: {fontSize: 16},
-  // ── saved-embed picker (two cards over a scrim, 16px radius) ──
-  sheetBackdrop: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.55)'},
-  sheetWrap: {position: 'absolute', left: 10, right: 10, bottom: 14},
-  savedCard: {maxHeight: '70%', backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, overflow: 'hidden', marginBottom: 8},
-  savedHeader: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: colors.border},
-  savedHeaderLabel: {fontSize: 11, fontWeight: '700', color: colors.textMuted, letterSpacing: 0.6},
-  savedHeaderCount: {fontSize: 11, fontWeight: '700', color: colors.textMuted},
-  savedEmpty: {color: colors.textMuted, fontSize: 14, padding: 18, textAlign: 'center'},
-  savedList: {maxHeight: 320},
-  savedRow: {paddingHorizontal: 16, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: colors.border},
-  savedRowLabel: {fontSize: 10, fontWeight: '700', color: colors.accent, letterSpacing: 0.4, marginBottom: 3},
-  savedRowTitle: {fontSize: 15, color: colors.textPrimary, fontWeight: '600'},
-  savedRowSnippet: {fontSize: 13, color: colors.textSecondary, marginTop: 2},
-  sheetCancel: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, paddingVertical: 15, alignItems: 'center'},
-  sheetCancelText: {fontSize: 16, color: colors.accent, fontWeight: '600'},
-  composerInput: {flex: 1, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 999, paddingHorizontal: 14, paddingVertical: 9, color: colors.textPrimary, fontSize: 15, maxHeight: 100},
-  send: {width: 36, height: 36, borderRadius: 18, backgroundColor: colors.accent, alignItems: 'center', justifyContent: 'center'},
-  sendDisabled: {opacity: 0.4},
-  sendGlyph: {color: colors.onAccent, fontSize: 18, fontWeight: '700', lineHeight: 20},
 });

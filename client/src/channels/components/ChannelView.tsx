@@ -195,6 +195,9 @@ export function ChannelView({
   const [savedSheetOpen, setSavedSheetOpen] = useState(false);
   const [savedVersion, setSavedVersion] = useState(0);
   useEffect(() => { void ensureSavedEmbedsLoaded().then(() => setSavedVersion(v => v + 1)); }, []);
+  // savedVersion is a deliberate invalidation counter, not a data dependency: the callback reads
+  // the module-level saved-embeds cache synchronously, and the bump forces a re-read after load.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   const savedEmbeds: SavedEmbed[] = useMemo(() => listSavedEmbeds().slice(), [savedVersion]);
   // The same saved posts, shaped for the full editor's embed picker (No.8).
   const editorEmbeds: ChannelEditorEmbed[] = useMemo(

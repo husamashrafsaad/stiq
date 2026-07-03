@@ -1,3 +1,4 @@
+/* eslint-env jest */
 // Jest environment shims for React Native native modules that have no native
 // backing under Jest and would otherwise throw at import time.
 
@@ -5,15 +6,9 @@ jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'),
 );
 
-jest.mock('@react-native-clipboard/clipboard', () => ({
-  __esModule: true,
-  default: {
-    getString: jest.fn(() => Promise.resolve('')),
-    setString: jest.fn(),
-  },
-}));
-
-// react-native-webview is stubbed deterministically via moduleNameMapper (see jest.config.js).
+// react-native-webview and @react-native-clipboard/clipboard are stubbed
+// deterministically via moduleNameMapper (see jest.config.js) — a jest.mock here
+// can lose the module-registry race under parallel workers.
 
 // @notifee/react-native: no native module in Jest; stub to a no-op.
 jest.mock('@notifee/react-native', () => ({
