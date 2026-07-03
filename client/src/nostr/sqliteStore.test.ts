@@ -49,6 +49,34 @@ class RowsAffectedZeroSqliteDb extends FakeSqliteDb {
   }
 }
 
+/**
+ * A fake that actually STORES rows (id -> raw JSON), so getById / remove round-trip. The minimal
+ * FakeSqliteDb above only tracks ids for the version-counter tests; remove() needs the real row to
+ * read its kind before deleting.
+ */
+class StoringFakeSqliteDb implements SqliteDb {
+  private rows = new Map<string, string>(); // id -> raw event JSON
+  execute(sql: string, params: unknown[] = []): {rows: {_array: unknown[]}; rowsAffected: number} {
+    const id = params[0] as string;
+    if (sql.startsWith('SELECT 1 FROM events WHERE id')) {
+      return {rows: {_array: this.rows.has(id) ? [{'1': 1}] : []}, rowsAffected: 0};
+    }
+    if (sql.startsWith('SELECT raw FROM events WHERE id')) {
+      const raw = this.rows.get(id);
+      return {rows: {_array: raw ? [{raw}] : []}, rowsAffected: 0};
+    }
+    if (sql.includes('INSERT OR IGNORE')) {
+      if (!this.rows.has(id)) this.rows.set(id, params[7] as string); // params[7] = full event JSON
+      return {rows: {_array: []}, rowsAffected: 0}; // never reports affected rows (device failure mode)
+    }
+    if (sql.startsWith('DELETE FROM events WHERE id')) {
+      this.rows.delete(id);
+      return {rows: {_array: []}, rowsAffected: 0};
+    }
+    return {rows: {_array: []}, rowsAffected: 0};
+  }
+}
+
 const ev = (id: string, kind: number): Event => ({
   id,
   pubkey: 'p',
@@ -121,6 +149,37 @@ describe('SqliteEventStore version counters (feed-cache invalidation)', () => {
     const g = store.version();
     store.clear();
     expect(store.version()).toBeGreaterThan(g);
+  });
+
+  // remove() lets cancelSend drop a user-cancelled optimistic write from the on-device cache. Before
+  // this, SqliteEventStore had NO remove, so SwappableEventStore.remove()->inner.remove?.() was a
+  // no-op: a cancelled post lingered in the encrypted DB and on the feed until a reload.
+  describe('remove() (cancelSend on the sqlite store)', () => {
+    it('deletes the row and bumps the kind version so the feed drops it', () => {
+      const store = new SqliteEventStore(new StoringFakeSqliteDb());
+      store.save(ev('a', 1));
+      const v = store.versionOf([1]);
+      expect(store.remove('a')).toBe(true);
+      expect(store.has('a')).toBe(false);
+      expect(store.versionOf([1])).toBe(v + 1); // feed cache invalidates → cancelled post disappears
+    });
+
+    it('returns false and does not bump for an id that is not present', () => {
+      const store = new SqliteEventStore(new StoringFakeSqliteDb());
+      store.save(ev('a', 1));
+      const v = store.versionOf([1]);
+      expect(store.remove('missing')).toBe(false);
+      expect(store.versionOf([1])).toBe(v);
+    });
+
+    it('bumps the REMOVED event’s own kind, not kind-1', () => {
+      const store = new SqliteEventStore(new StoringFakeSqliteDb());
+      store.save(ev('r', 7)); // a reaction
+      const feedV = store.versionOf([1]);
+      expect(store.remove('r')).toBe(true);
+      expect(store.kindVersion(7)).toBe(2); // save + remove both bumped kind 7
+      expect(store.versionOf([1])).toBe(feedV); // kind-1 feed view untouched
+    });
   });
 
   // The on-device wiring: makeStore wraps the sqlite store in SwappableEventStore, and

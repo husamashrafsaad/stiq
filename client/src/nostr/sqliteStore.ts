@@ -117,6 +117,22 @@ export class SqliteEventStore implements EventStore {
     return row ? (JSON.parse(row.raw) as Event) : undefined;
   }
 
+  /**
+   * Remove one cached event (a user-cancelled optimistic write, cancelSend). Without this override,
+   * SwappableEventStore.remove -> inner.remove?.() was a no-op on the on-device sqlite store: a
+   * cancelled failed post stayed in the encrypted cache AND its kind version never bumped, so it
+   * lingered on the feed until a reload. We read the kind BEFORE deleting so the right per-kind
+   * counter advances (invalidating the feed cache), matching InMemoryEventStore.remove. Existence is
+   * decided by getById, not the driver's rowsAffected (same reason as save()).
+   */
+  remove(id: string): boolean {
+    const existing = this.getById(id);
+    if (!existing) return false;
+    this.db.execute('DELETE FROM events WHERE id = ?;', [id]);
+    this.bumpKind(existing.kind);
+    return true;
+  }
+
   query(q: FeedQuery): Event[] {
     const where: string[] = [];
     const params: unknown[] = [];
