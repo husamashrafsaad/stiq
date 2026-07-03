@@ -24,6 +24,7 @@ import type {DraftStoreApi} from '../feed/drafts';
 import type {TagPolicy} from '../feed/tagPolicy';
 import type {LabelConfig} from '../feed/labels';
 import type {PostRules} from '../feed/postRules';
+import type {PictureRules} from '../feed/pictureRules';
 import type {RankingConfig} from '../feed/sort';
 import type {ModScope} from '../moderation/organizerConfig';
 
@@ -206,6 +207,10 @@ export interface AppShellProps {
   ranking?: RankingConfig;
   /** Whether the organizer allows NIP-A0 voice messages. */
   allowVoice?: boolean;
+  /** Organizer picture limits (allow / caps / per-period allowance). */
+  pictureRules?: PictureRules;
+  /** Picture token bytes the member has spent this period. */
+  picturesSpentBytes?: number;
   /** Publish a recorded voice message. */
   onPostVoice?: (voice: import('../feed/voice').VoiceMessage) => Promise<void> | void;
   /** Post IDs bookmarked by the current user. */
@@ -374,6 +379,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           postRules={props.postRules}
           ranking={props.ranking}
           allowVoice={props.allowVoice}
+          pictureRules={props.pictureRules}
+          picturesSpentBytes={props.picturesSpentBytes}
           onPostVoice={props.onPostVoice}
           bookmarkedPostIds={props.bookmarkedPostIds}
           lockedPostIds={props.lockedPostIds}

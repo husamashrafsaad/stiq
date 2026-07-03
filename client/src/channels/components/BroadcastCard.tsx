@@ -29,7 +29,7 @@ import {
   relativeTime,
 } from './primitives';
 import {promotedFeedId} from '../promote';
-import {inlineVoiceSummary} from '../../feed/voice';
+import {inlineMediaSummary} from '../../feed/inlineMedia';
 
 export interface BroadcastCardProps {
   event: Event;
@@ -134,7 +134,7 @@ export const BroadcastCard = React.memo(function BroadcastCard({
 
   // The pinned post collapses to a compact bar until tapped (only the pinned post collapses).
   if (isPinned && !pinnedExpanded) {
-    const preview = inlineVoiceSummary(decodeNameHeader(event.content).text);
+    const preview = inlineMediaSummary(decodeNameHeader(event.content).text);
     return (
       <Pressable style={s.pinnedCollapsed} onPress={onTogglePinExpand}>
         <Text style={s.pinnedLabel}>📌 Pinned</Text>

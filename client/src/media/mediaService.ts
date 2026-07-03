@@ -31,6 +31,16 @@ interface StiqImageNative {
     sha256: string;
     thumb: {width: number; height: number; rgbaBase64: string};
   }>;
+  /** Decode + center-crop-cover + area-scale to a square res×res RGBA buffer (Stiq Pictures). */
+  pixels(base64: string, res: number): Promise<{size: number; rgbaBase64: string}>;
+  /** Save a base64 PNG to the device Pictures collection (Stiq Pictures viewer "Save PNG"). */
+  savePng(pngBase64: string, name: string): Promise<boolean>;
+}
+
+/** A square RGBA source buffer for the pixel engine. */
+export interface RgbaSquare {
+  size: number;
+  rgba: Uint8Array;
 }
 
 export interface MediaService {
@@ -45,6 +55,10 @@ export interface MediaService {
   canUpload(): boolean;
   /** Sanitize + re-encode + hash + BlurHash an image (native StiqImage). */
   processImage(base64: string): Promise<ProcessedImage>;
+  /** Decode a picked photo to a square RGBA buffer for the Stiq Pictures pixel engine. */
+  getPixels(base64: string, res: number): Promise<RgbaSquare>;
+  /** Save a base64 PNG to the device Pictures collection; resolves true on success. */
+  savePng(pngBase64: string, name: string): Promise<boolean>;
   /** Process then upload to the configured Blossom host over Tor; returns NIP-94 imeta. */
   uploadImage(base64: string, signAuth: AuthSigner): Promise<ImageMeta>;
 }
@@ -87,6 +101,23 @@ export function createMediaService(manager: TorManager): MediaService {
     };
   };
 
+  const getPixels = async (base64: string, res: number): Promise<RgbaSquare> => {
+    const native = stiqImage();
+    if (!native) {
+      throw new Error('StiqImage native module not linked');
+    }
+    const r = await native.pixels(base64, res);
+    return {size: r.size, rgba: base64ToBytes(r.rgbaBase64)};
+  };
+
+  const savePng = async (pngBase64: string, name: string): Promise<boolean> => {
+    const native = stiqImage();
+    if (!native) {
+      throw new Error('StiqImage native module not linked');
+    }
+    return native.savePng(pngBase64, name);
+  };
+
   return {
     isConnected: () => manager.getSocksProxy() !== null,
     fetchImage: (meta, opts) => fetchImage(manager, meta, opts),
@@ -102,6 +133,8 @@ export function createMediaService(manager: TorManager): MediaService {
     },
     canUpload: () => Boolean(getBlossomEndpoint()) && Boolean(stiqImage()),
     processImage,
+    getPixels,
+    savePng,
     uploadImage: async (base64, signAuth) => {
       const processed = await processImage(base64);
       return uploadToBlossom(manager, getBlossomEndpoint(), processed, signAuth);

@@ -43,6 +43,7 @@ import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, 
 import {DEFAULT_TAG_POLICY} from './src/feed/tagPolicy';
 import {DEFAULT_LABELS} from './src/feed/labels';
 import {DEFAULT_POST_RULES} from './src/feed/postRules';
+import {DEFAULT_PICTURE_RULES} from './src/feed/pictureRules';
 import {DEFAULT_REASONS} from './src/moderation/reasons';
 import {DEFAULT_RANKING} from './src/feed/sort';
 import {RemovalSheet} from './src/moderation/components/RemovalSheet';
@@ -134,6 +135,8 @@ const INITIAL: AppSnapshot = {
   reasons: DEFAULT_REASONS,
   ranking: DEFAULT_RANKING,
   allowVoice: false,
+  pictureRules: DEFAULT_PICTURE_RULES,
+  picturesSpentBytes: 0,
   bookmarkedPostIds: [],
   lockedPostIds: [],
   pinnedPostIds: [],
@@ -1492,6 +1495,8 @@ function App(): React.JSX.Element {
       postRules={snapshot.postRules}
       ranking={snapshot.ranking}
       allowVoice={snapshot.allowVoice}
+      pictureRules={snapshot.pictureRules}
+      picturesSpentBytes={snapshot.picturesSpentBytes}
       onPostVoice={voice => runtimeRef.current?.postVoice(voice) ?? Promise.resolve()}
       bookmarkedPostIds={snapshot.bookmarkedPostIds}
       lockedPostIds={snapshot.lockedPostIds}

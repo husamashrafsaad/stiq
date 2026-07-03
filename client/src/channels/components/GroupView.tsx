@@ -49,7 +49,11 @@ import {decodeNameHeader} from '../../profile/displayName';
 import type {CommentNode} from '../../feed/thread';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {VoiceComposer} from '../../feed/components/VoiceComposer';
-import {encodeInlineVoice, inlineVoiceSummary} from '../../feed/voice';
+import {encodeInlineVoice} from '../../feed/voice';
+import {inlineMediaSummary} from '../../feed/inlineMedia';
+import {PictureComposer} from '../../feed/components/PictureComposer';
+import {extractInlinePictures} from '../../feed/picture';
+import {DEFAULT_PICTURE_RULES, type PictureRules} from '../../feed/pictureRules';
 import type {DraftStoreApi, DraftLocation} from '../../feed/drafts';
 import {useInProgressDraft} from '../../feed/useInProgressDraft';
 
@@ -129,6 +133,10 @@ export interface GroupViewProps {
   getFeedReplyCount?: (feedId: string) => number;
   /** Organizer allows voice — shows the 🎙️ in the composer to embed a clip inline (No.9). */
   allowVoice?: boolean;
+  /** Organizer picture limits — gates the "Add picture" option + enforces size/allowance in the UI. */
+  pictureRules?: PictureRules;
+  /** Picture token bytes the member has already spent this period (for the allowance gate). */
+  picturesSpentBytes?: number;
   /** Resolve a referenced nostr: event for inline REFERENCED cards. */
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   /** Tap a REFERENCED card → open that event. */
@@ -379,7 +387,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     onOpenMember, onGetDisplayName,
     onGetChannelThread, onPostChannelComment, onGetReactionsByTarget, onReactWithEmoji,
     getAuthorGradient, onEditGroupMessage, onLookupEvent, onOpenRef, onEnableReplies, onOpenPromoted,
-    getFeedReplyCount, allowVoice, pinnedMessageId, onSetPinned, onSaveReactions,
+    getFeedReplyCount, allowVoice, pictureRules, picturesSpentBytes, pinnedMessageId, onSetPinned, onSaveReactions,
     draftStore,
   } = props;
   // Type is fixed at creation. Derive the human label, avatar shape, and join model from the flags:
@@ -449,6 +457,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   };
   const [draft, setDraft] = useState('');
   const [voiceOpen, setVoiceOpen] = useState(false);
+  const [pictureOpen, setPictureOpen] = useState(false);
   /** No.8: the full-screen WYSIWYG editor (opened by the composer's ⤢ expand button). */
   const [editorOpen, setEditorOpen] = useState(false);
   /** When set, the composer is editing this channel post (its raw text loaded into the draft). */
@@ -466,7 +475,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     setReplyingTo({
       id: ev.id,
       name: memberName(ev.pubkey),
-      text: inlineVoiceSummary(decodeNameHeader(ev.content).text),
+      text: inlineMediaSummary(decodeNameHeader(ev.content).text),
     });
   };
   const jumpTo = (id: string): void => {
@@ -775,7 +784,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
                 <QuotedReply
                   tone={item.pubkey === currentUserPubkey ? 'onAccent' : 'default'}
                   name={parent ? memberName(parent.pubkey) : 'Message'}
-                  text={parent ? inlineVoiceSummary(decodeNameHeader(parent.content).text) : ''}
+                  text={parent ? inlineMediaSummary(decodeNameHeader(parent.content).text) : ''}
                   onPress={() => jumpTo(parentId)}
                 />
               );
@@ -856,6 +865,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
             onEmbed={() => setSavedSheetOpen(true)}
             onExpand={() => setEditorOpen(true)}
             onRecordVoice={allowVoice ? () => setVoiceOpen(true) : undefined}
+            onAddPicture={pictureRules?.allow ? () => setPictureOpen(true) : undefined}
             accessibilityInput="group-composer"
             accessibilitySend="group-send"
           />
@@ -869,6 +879,14 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
               }}
             />
           )}
+          <PictureComposer
+            visible={pictureOpen}
+            onClose={() => setPictureOpen(false)}
+            rules={pictureRules ?? DEFAULT_PICTURE_RULES}
+            // Include pictures already staged in this draft so one message can't exceed the allowance.
+            spentBytes={(picturesSpentBytes ?? 0) + extractInlinePictures(draft).reduce((n, p) => n + p.weightBytes, 0)}
+            onAdd={token => setDraft(d => `${d}${d && !/\s$/.test(d) ? ' ' : ''}${token} `)}
+          />
         </>
       ) : (
         <Text style={s.joinHint}>
@@ -916,6 +934,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         editing={!!editingId}
         value={draft}
         allowVoice={allowVoice}
+        pictureRules={pictureRules}
+        picturesSpentBytes={picturesSpentBytes}
         onChangeDraft={v => { setDraft(v); if (!editingId) slot.persist(v); }}
         onSubmit={sendText}
         savedEmbeds={editorEmbeds}

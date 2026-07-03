@@ -25,6 +25,9 @@ import {Icon} from '../../ui/icons';
 import {RichEditor, type RichEditorHandle} from '../../feed/components/RichEditor';
 import {VoiceComposer} from '../../feed/components/VoiceComposer';
 import {encodeInlineVoice} from '../../feed/voice';
+import {PictureComposer} from '../../feed/components/PictureComposer';
+import {extractInlinePictures} from '../../feed/picture';
+import {DEFAULT_PICTURE_RULES, type PictureRules} from '../../feed/pictureRules';
 
 /** A saved post/comment the author can embed into a channel message (renders as a REFERENCED card). */
 export interface ChannelEditorEmbed {
@@ -42,6 +45,8 @@ export function ChannelEditorModal({
   value,
   editing,
   allowVoice,
+  pictureRules,
+  picturesSpentBytes,
   onChangeDraft,
   onSubmit,
   savedEmbeds,
@@ -56,6 +61,10 @@ export function ChannelEditorModal({
   /** Editing an existing message (changes the send button to "Save"). */
   editing?: boolean;
   allowVoice?: boolean;
+  /** Organizer picture limits — gates the "Picture" insert + enforces size/allowance in the UI. */
+  pictureRules?: PictureRules;
+  /** Picture token bytes the member has already spent this period (for the allowance gate). */
+  picturesSpentBytes?: number;
   /** Fires on every edit with the serialized markdown — the parent persists it as the draft. */
   onChangeDraft: (md: string) => void;
   /** Publish/send the message with the given text, then close. */
@@ -66,6 +75,7 @@ export function ChannelEditorModal({
 }): React.JSX.Element {
   const edRef = useRef<RichEditorHandle>(null);
   const [voiceOpen, setVoiceOpen] = useState(false);
+  const [pictureOpen, setPictureOpen] = useState(false);
   const [savedOpen, setSavedOpen] = useState(false);
   const [linkOpen, setLinkOpen] = useState(false);
   const [linkTitle, setLinkTitle] = useState('');
@@ -131,6 +141,11 @@ export function ChannelEditorModal({
               <Icon name="🎙️" size={15} /><Text style={s.insertLabel}>Voice</Text>
             </Pressable>
           )}
+          {pictureRules?.allow && (
+            <Pressable style={s.insertBtn} onPress={() => setPictureOpen(true)}>
+              <Text style={s.picGlyph}>▦</Text><Text style={s.insertLabel}>Picture</Text>
+            </Pressable>
+          )}
         </View>
 
         <ScrollView style={s.body} contentContainerStyle={s.bodyContent} keyboardShouldPersistTaps="handled">
@@ -153,6 +168,17 @@ export function ChannelEditorModal({
               edRef.current?.insertToken(encodeInlineVoice(voice));
               setVoiceOpen(false);
             }}
+          />
+        )}
+
+        {pictureRules?.allow && (
+          <PictureComposer
+            visible={pictureOpen}
+            onClose={() => setPictureOpen(false)}
+            rules={pictureRules ?? DEFAULT_PICTURE_RULES}
+            // Include pictures already in the editor body so one message can't exceed the allowance.
+            spentBytes={(picturesSpentBytes ?? 0) + extractInlinePictures(value).reduce((n, p) => n + p.weightBytes, 0)}
+            onAdd={token => edRef.current?.insertToken(token)}
           />
         )}
 
@@ -251,6 +277,7 @@ const s = StyleSheet.create({
   },
   insertBtn: {flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 10},
   insertLabel: {color: colors.textSecondary, fontSize: 14, fontWeight: '500'},
+  picGlyph: {color: colors.textSecondary, fontSize: 15},
   body: {flex: 1},
   bodyContent: {padding: 16},
 

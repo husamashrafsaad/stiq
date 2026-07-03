@@ -27,10 +27,14 @@ import type {CommentNode} from '../../feed/thread';
 import {JumpButton} from '../../ui/JumpButton';
 import {VoiceComposer} from '../../feed/components/VoiceComposer';
 import {encodeInlineVoice} from '../../feed/voice';
+import {PictureComposer} from '../../feed/components/PictureComposer';
+import {extractInlinePictures} from '../../feed/picture';
+import {DEFAULT_PICTURE_RULES, type PictureRules} from '../../feed/pictureRules';
 import {ChannelEditorModal, type ChannelEditorEmbed} from './ChannelEditorModal';
 import {promotedFeedId} from '../promote';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {decodeNameHeader} from '../../profile/displayName';
+import {inlineMediaSummary} from '../../feed/inlineMedia';
 import type {GradientSpec} from '../../media/gradient';
 import type {DraftStoreApi, DraftLocation} from '../../feed/drafts';
 import {useInProgressDraft} from '../../feed/useInProgressDraft';
@@ -114,6 +118,10 @@ export interface ChannelViewProps {
   getFeedReplyCount?: (feedId: string) => number;
   /** Organizer allows voice — shows the 🎙️ in the composer to embed a clip inline (No.9). */
   allowVoice?: boolean;
+  /** Organizer picture limits — gates the "Add picture" option + enforces size/allowance in the UI. */
+  pictureRules?: PictureRules;
+  /** Picture token bytes the member has already spent this period (for the allowance gate). */
+  picturesSpentBytes?: number;
   /** Persists the in-progress broadcast so an unsent draft is restored on reopen (No.7). */
   draftStore?: DraftStoreApi;
 }
@@ -155,11 +163,14 @@ export function ChannelView({
   onOpenPromoted,
   getFeedReplyCount,
   allowVoice,
+  pictureRules,
+  picturesSpentBytes,
   draftStore,
 }: ChannelViewProps): React.JSX.Element {
   const [pinnedExpanded, setPinnedExpanded] = useState(false);
   const [draft, setDraft] = useState('');
   const [voiceOpen, setVoiceOpen] = useState(false);
+  const [pictureOpen, setPictureOpen] = useState(false);
   /** No.8: the full-screen WYSIWYG editor (opened by the composer's ⤢ expand button). */
   const [editorOpen, setEditorOpen] = useState(false);
   /** When set, the composer is editing this broadcast (its raw text is loaded into the draft). */
@@ -194,7 +205,7 @@ export function ChannelView({
         pubkey: item.pubkey,
         label: item.kind === 1111 ? 'REFERENCED COMMENT' : 'REFERENCED POST',
         title: summary?.name?.trim() || 'Saved post',
-        snippet: decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim(),
+        snippet: inlineMediaSummary(decodeNameHeader(summary?.content ?? '').text),
       };
     }),
     [savedEmbeds, onGetEvent],
@@ -441,6 +452,7 @@ export function ChannelView({
             onEmbed={() => setSavedSheetOpen(true)}
             onExpand={() => setEditorOpen(true)}
             onRecordVoice={allowVoice ? () => setVoiceOpen(true) : undefined}
+            onAddPicture={pictureRules?.allow ? () => setPictureOpen(true) : undefined}
             accessibilitySend="broadcast"
           />
           {allowVoice && (
@@ -453,6 +465,14 @@ export function ChannelView({
               }}
             />
           )}
+          <PictureComposer
+            visible={pictureOpen}
+            onClose={() => setPictureOpen(false)}
+            rules={pictureRules ?? DEFAULT_PICTURE_RULES}
+            // Include pictures already staged in this draft so one message can't exceed the allowance.
+            spentBytes={(picturesSpentBytes ?? 0) + extractInlinePictures(draft).reduce((n, p) => n + p.weightBytes, 0)}
+            onAdd={token => setDraft(d => `${d}${d && !/\s$/.test(d) ? ' ' : ''}${token} `)}
+          />
         </>
       ) : (
         <View style={s.readOnlyFooter}>
@@ -480,7 +500,7 @@ export function ChannelView({
               {savedEmbeds.map(item => {
                 const summary = onGetEvent?.(item.id);
                 const label = item.kind === 1111 ? 'REFERENCED COMMENT' : 'REFERENCED POST';
-                const snippet = decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
+                const snippet = inlineMediaSummary(decodeNameHeader(summary?.content ?? '').text);
                 return (
                   <View key={item.id} style={s.savedRow}>
                     <Pressable style={s.savedRowBody} onPress={() => embedSaved(item)}>
@@ -512,6 +532,8 @@ export function ChannelView({
           editing={!!editingId}
           value={draft}
           allowVoice={allowVoice}
+          pictureRules={pictureRules}
+          picturesSpentBytes={picturesSpentBytes}
           onChangeDraft={v => { setDraft(v); if (!editingId) slot.persist(v); }}
           onSubmit={sendText}
           savedEmbeds={editorEmbeds}

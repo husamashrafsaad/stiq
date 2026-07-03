@@ -17,6 +17,7 @@ function switchTab(name) {
   if (name === 'tokens') loadTokens();
   if (name === 'labels') loadLabels();
   if (name === 'postrules') loadPostRules();
+  if (name === 'pictures') loadPictureRules();
   if (name === 'reasons') loadReasons();
   if (name === 'perms') loadPermissions();
   if (name === 'modlimits') loadModLimits();
@@ -650,6 +651,30 @@ function publishPostRules() {
   return publishConfig('/api/post-rules', body, 'pub-postrules-btn', 'postrules-pub', 'postrules-err');
 }
 
+async function loadPictureRules() {
+  var r = await fetch('/api/picture-rules');
+  var d = await r.json();
+  var p = d.pictureRules || {};
+  document.getElementById('pic-allow').checked = p.allow !== false;
+  document.getElementById('pic-allowance-kb').value = Math.round((p.allowanceBytes === undefined ? 131072 : p.allowanceBytes) / 1024);
+  document.getElementById('pic-period-hours').value = (p.periodHours === undefined ? 24 : p.periodHours);
+  document.getElementById('pic-maxbytes-kb').value = Math.round((p.maxBytesPerPicture === undefined ? 49152 : p.maxBytesPerPicture) / 1024);
+  document.getElementById('pic-maxres').value = (p.maxRes === undefined ? 256 : p.maxRes);
+  document.getElementById('pic-maxcolours').value = (p.maxColours === undefined ? 64 : p.maxColours);
+}
+
+function publishPictureRules() {
+  var body = {
+    allow: document.getElementById('pic-allow').checked,
+    allowanceBytes: numOr0(document.getElementById('pic-allowance-kb').value) * 1024,
+    periodHours: numOr0(document.getElementById('pic-period-hours').value),
+    maxBytesPerPicture: numOr0(document.getElementById('pic-maxbytes-kb').value) * 1024,
+    maxRes: numOr0(document.getElementById('pic-maxres').value),
+    maxColours: numOr0(document.getElementById('pic-maxcolours').value),
+  };
+  return publishConfig('/api/picture-rules', body, 'pub-pictures-btn', 'pictures-pub', 'pictures-err');
+}
+
 // Reason buckets
 var reasonDefs = [];
 
@@ -921,6 +946,7 @@ loadMods();
 loadTagPolicy();
 loadLabels();
 loadPostRules();
+loadPictureRules();
 loadReasons();
 loadModLimits();
 loadGov();

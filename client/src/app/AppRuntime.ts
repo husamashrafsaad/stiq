@@ -201,6 +201,15 @@ import {
   type PostRules,
 } from '../feed/postRules';
 import {
+  PICTURE_RULES_D_TAG,
+  DEFAULT_PICTURE_RULES,
+  parsePictureRulesEvent,
+  normalizePictureRules,
+  type PictureRules,
+} from '../feed/pictureRules';
+import {PictureAllowanceStore, picturesSpentThisPeriod, setPicturePeriodHours} from '../media/pictureAllowance';
+import {extractInlinePictures} from '../feed/picture';
+import {
   REASONS_D_TAG,
   DEFAULT_REASONS,
   parseReasonsEvent,
@@ -339,6 +348,10 @@ export interface AppSnapshot {
   ranking: RankingConfig;
   /** Whether the organizer permits NIP-A0 voice messages (gates the voice UI). */
   allowVoice: boolean;
+  /** Organizer picture limits (allow / size caps / per-period allowance). */
+  pictureRules: PictureRules;
+  /** Picture token bytes the member has spent this period (drives the composer allowance gate). */
+  picturesSpentBytes: number;
   /** NIP-51 kind-10003 bookmarked post ids for the current user. */
   bookmarkedPostIds: readonly string[];
   /** Post ids a moderator has locked (comment composer is closed on these). */
@@ -395,6 +408,7 @@ export class AppRuntime {
   private labels: LabelConfig = DEFAULT_LABELS;
   private postRules: PostRules = DEFAULT_POST_RULES;
   private postRulesAt = 0;
+  private pictureRules: PictureRules = DEFAULT_PICTURE_RULES;
   private reasons: ReasonsConfig = DEFAULT_REASONS;
   private ranking: RankingConfig = DEFAULT_RANKING;
   /** Organizer Nostr pubkey for the active community — used to validate kind-30078 updates. */
@@ -456,6 +470,8 @@ export class AppRuntime {
   private readonly requestedNaddrs = new Set<string>();
   /** User-configurable Blossom upload endpoint (persisted; overrides the build default). */
   private readonly mediaSettings: MediaSettingsStore;
+  /** Per-period picture-allowance spend (persisted; enforced client-side — see pictureAllowance.ts). */
+  private readonly pictureAllowance: PictureAllowanceStore;
   /** User-configurable Tor connection mode (persisted; steers the connect cascade in App.tsx). */
   private readonly torSettings: TorSettingsStore;
   /** Preferred external browser for the "Open in my browser" hand-off (persisted). */
@@ -555,6 +571,7 @@ export class AppRuntime {
     this.displayNames = new DisplayNameStore(deps.secureStorage);
     this.gradients = new GradientStore(deps.secureStorage);
     this.mediaSettings = new MediaSettingsStore(deps.secureStorage);
+    this.pictureAllowance = new PictureAllowanceStore(deps.secureStorage);
     this.torSettings = new TorSettingsStore(deps.secureStorage);
     this.browserSettings = new BrowserSettingsStore(deps.secureStorage);
     this.browserSession = new BrowserSessionStore(deps.secureStorage);
@@ -656,6 +673,7 @@ export class AppRuntime {
     // Device-wide settings (NOT siloed — see workspaceKeys.ts): load once.
     this.pinEnabled = await loadPinEnabled();
     await this.mediaSettings.load();
+    await this.pictureAllowance.load(this.pictureRules.periodHours);
     await this.torSettings.load();
     await this.browserSettings.load();
     await this.browserSession.load();
@@ -887,6 +905,8 @@ export class AppRuntime {
     if (active?.labels) this.labels = active.labels;
     if (active?.postRules) this.postRules = active.postRules;
     this.postRulesAt = active?.postRulesAt ?? 0;
+    this.pictureRules = normalizePictureRules(active?.pictureRules);
+    setPicturePeriodHours(this.pictureRules.periodHours);
     if (active?.reasons) this.reasons = active.reasons;
     if (active?.ranking) this.ranking = active.ranking;
     this.activeOrganizerPubkey = active?.organizerPubkey;
@@ -1212,6 +1232,8 @@ export class AppRuntime {
       allowVoice:
         this.enrolled &&
         currentLimits(this.deps.store, this.organizerNpub())?.allowVoice === true,
+      pictureRules: this.pictureRules,
+      picturesSpentBytes: picturesSpentThisPeriod(),
       bookmarkedPostIds: this.enrolled ? bookmarkedPostIds(this.deps.store, this.myPubkey) : [],
       lockedPostIds: overlay ? [...overlay.lockedPostIds] : [],
       pinnedPostIds: overlay ? [...overlay.pinnedPostIds] : [],
@@ -1658,6 +1680,7 @@ export class AppRuntime {
     const unsigned = buildChannelComment(this.withMyName(content), root, root);
     const event = await this.identity.sign(unsigned);
     await this.publishOptimistic(event);
+    this.accountPictures(content);
   }
 
   /**
@@ -1764,6 +1787,17 @@ export class AppRuntime {
   /** Wrap outgoing authored content with the viewer's identity headers (display name + gradient). */
   private withMyName(content: string): string {
     return encodeIdentityHeader(content, this.displayNames.getMyName(), this.gradients.myWire());
+  }
+
+  /**
+   * Add any inline-picture bytes in a freshly-composed body to the member's per-period allowance
+   * spend (client-side; the blind relay can't attribute picture bytes to a member — see
+   * pictureAllowance.ts). Called once per user-initiated publish, not from publishOptimistic
+   * (which also runs on outbox retries and would double-count).
+   */
+  private accountPictures(body: string): void {
+    const bytes = extractInlinePictures(body).reduce((n, p) => n + p.weightBytes, 0);
+    if (bytes > 0) void this.pictureAllowance.add(bytes);
   }
 
   /** Learn an author's embedded display name + gradient from any plaintext authored content. */
@@ -2058,6 +2092,7 @@ export class AppRuntime {
     // Carry the broadcaster's relay-blind identity (name + gradient) inside the message, like posts.
     const event = await signChannelMessage(this.identity, channelId, this.withMyName(content));
     await this.publishOptimistic(event);
+    this.accountPictures(content);
   }
 
   /** Author edit of one of your broadcasts — position-preserving (folds over the original). */
@@ -2572,6 +2607,7 @@ export class AppRuntime {
       buildGroupChat(groupId, this.withMyName(content), replyTo, enc),
     );
     await this.publishOptimistic(event);
+    this.accountPictures(content);
   }
 
   /** Author edit of one of your group messages — position-preserving (folds over the original). */
@@ -2815,6 +2851,7 @@ export class AppRuntime {
     await this.saveSentMessages();
     await this.outbox.add(wrap);
     await this.deliver(wrap);
+    this.accountPictures(text);
   }
 
   /**
@@ -3222,6 +3259,13 @@ export class AppRuntime {
         this.postRulesAt = createdAt;
         return {postRules: v, postRulesAt: createdAt};
       }
+      case PICTURE_RULES_D_TAG: {
+        const v = parsePictureRulesEvent(content);
+        if (!v) return null;
+        this.pictureRules = v;
+        setPicturePeriodHours(v.periodHours);
+        return {pictureRules: v};
+      }
       case REASONS_D_TAG: {
         const v = parseReasonsEvent(content);
         if (!v) return null;
@@ -3473,6 +3517,7 @@ export class AppRuntime {
       ? await publishArticle(this.feedSigner, title, body, tags, undefined, label)
       : await publishPost(this.feedSigner, body, tags, this.mediaForContent(content), contentWarning, label);
     await this.publishOptimistic(event);
+    this.accountPictures(content);
   }
 
   /**
@@ -3581,6 +3626,7 @@ export class AppRuntime {
     }
     const event = await this.feedSigner.sign(buildPostComment(this.withMyName(content), root, parent));
     await this.publishOptimistic(event);
+    this.accountPictures(content);
   }
 
   dispose(): void {

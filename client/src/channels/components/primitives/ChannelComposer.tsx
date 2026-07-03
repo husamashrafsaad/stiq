@@ -27,6 +27,7 @@ export function ChannelComposer({
   onEmbed,
   onExpand,
   onRecordVoice,
+  onAddPicture,
   accessibilityInput,
   accessibilitySend = 'send',
 }: {
@@ -41,6 +42,8 @@ export function ChannelComposer({
   onExpand?: () => void;
   /** `+` → "Record a voice note": record a clip and embed it inline. Omit to hide the action. */
   onRecordVoice?: () => void;
+  /** `+` → "Add picture": open the pixel-picture composer and embed it inline. Omit to hide. */
+  onAddPicture?: () => void;
   accessibilityInput?: string;
   accessibilitySend?: string;
 }): React.JSX.Element {
@@ -59,6 +62,7 @@ export function ChannelComposer({
   items.push({icon: '🔗', label: 'Add a link', onPress: () => { setLinkDraft(''); setLinkOpen(true); }});
   if (onExpand) items.push({icon: '✏️', label: 'Expand to editor', onPress: onExpand});
   if (onRecordVoice) items.push({icon: '🎙️', label: 'Record a voice note', onPress: onRecordVoice});
+  if (onAddPicture) items.push({icon: '▦', label: 'Add picture', onPress: onAddPicture});
 
   const attachLink = (): void => {
     const url = normalizeLink(linkDraft);

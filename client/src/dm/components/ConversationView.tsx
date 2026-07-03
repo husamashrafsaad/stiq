@@ -26,7 +26,11 @@ import {ALL_TIME, filterByTime, selectionToRange, type TimeSelection} from '../.
 import {ChatBubble, QuotedReply, SwipeToReply, shortNpub} from '../../channels/components/primitives';
 import {ReactionBar} from '../../channels/components/ReactionPicker';
 import {VoiceComposer} from '../../feed/components/VoiceComposer';
-import {encodeInlineVoice, inlineVoiceSummary} from '../../feed/voice';
+import {encodeInlineVoice} from '../../feed/voice';
+import {inlineMediaSummary} from '../../feed/inlineMedia';
+import {PictureComposer} from '../../feed/components/PictureComposer';
+import {extractInlinePictures} from '../../feed/picture';
+import {DEFAULT_PICTURE_RULES, type PictureRules} from '../../feed/pictureRules';
 import type {DraftStoreApi, DraftLocation} from '../../feed/drafts';
 import {useInProgressDraft} from '../../feed/useInProgressDraft';
 import type {GradientSpec} from '../../media/gradient';
@@ -69,6 +73,10 @@ export interface ConversationViewProps {
   peerNpub?: string;
   /** Organizer allows voice — shows the 🎙️ in the composer to embed a clip inline (No.9). */
   allowVoice?: boolean;
+  /** Organizer picture limits — gates the "Add picture" option + enforces size/allowance in the UI. */
+  pictureRules?: PictureRules;
+  /** Picture token bytes the member has already spent this period (for the allowance gate). */
+  picturesSpentBytes?: number;
   /** Persists the in-progress message so an unsent draft is restored on reopen (No.7). */
   draftStore?: DraftStoreApi;
 }
@@ -87,6 +95,8 @@ export function ConversationView({
   onUnblock: onUnblockProp,
   peerNpub,
   allowVoice,
+  pictureRules,
+  picturesSpentBytes,
   draftStore,
 }: ConversationViewProps): React.JSX.Element {
   // Blocked state is read live from the local DM blocklist module (the source of truth) so the
@@ -95,6 +105,7 @@ export function ConversationView({
   const blocked = blockedProp ?? blockedFromModule;
   const [draft, setDraft] = useState('');
   const [voiceOpen, setVoiceOpen] = useState(false);
+  const [pictureOpen, setPictureOpen] = useState(false);
   const [muted, setMuted] = useState(false);
   const [detailOpen, setDetailOpen] = useState(false);
   // In-conversation search: the DM renders as a full-screen overlay that hides the app's global
@@ -184,7 +195,7 @@ export function ConversationView({
     setReplyingTo({
       id: msg.rumorId, // reference the parent by its shared rumor id (cross-party correct)
       name: quoteName(msg),
-      text: inlineVoiceSummary(decodeNameHeader(msg.text).text),
+      text: inlineMediaSummary(decodeNameHeader(msg.text).text),
     });
   };
 
@@ -273,7 +284,7 @@ export function ConversationView({
                 <QuotedReply
                   tone={mine ? 'onAccent' : 'default'}
                   name={parent ? quoteName(parent) : 'Message'}
-                  text={parent ? inlineVoiceSummary(decodeNameHeader(parent.text).text) : ''}
+                  text={parent ? inlineMediaSummary(decodeNameHeader(parent.text).text) : ''}
                 />
               );
             }
@@ -331,6 +342,11 @@ export function ConversationView({
               <Text style={s.savedBtnText}>🎙️</Text>
             </Pressable>
           )}
+          {pictureRules?.allow && (
+            <Pressable style={s.savedBtn} onPress={() => setPictureOpen(true)} accessibilityLabel="add picture">
+              <Text style={s.savedBtnText}>▦</Text>
+            </Pressable>
+          )}
           <Pressable style={s.sendBtn} onPress={send} accessibilityLabel="send-dm">
             <Text style={s.sendBtnText}>↑</Text>
           </Pressable>
@@ -345,6 +361,15 @@ export function ConversationView({
             }}
           />
         )}
+        <PictureComposer
+          visible={pictureOpen}
+          onClose={() => setPictureOpen(false)}
+          rules={pictureRules ?? DEFAULT_PICTURE_RULES}
+          // Count pictures already staged in this unsent draft against the allowance, so several
+          // pictures in one message can't collectively exceed the period budget (mirrors the feed).
+          spentBytes={(picturesSpentBytes ?? 0) + extractInlinePictures(draft).reduce((n, p) => n + p.weightBytes, 0)}
+          onAdd={token => setDraft(d => `${d}${d && !/\s$/.test(d) ? ' ' : ''}${token} `)}
+        />
         </View>
       )}
 

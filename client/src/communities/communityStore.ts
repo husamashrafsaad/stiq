@@ -20,6 +20,7 @@ import type {Community} from '../onboarding/community';
 import {normalizeTagPolicy, type TagPolicy} from '../feed/tagPolicy';
 import {normalizeLabels, type LabelConfig} from '../feed/labels';
 import type {PostRules} from '../feed/postRules';
+import {normalizePictureRules, type PictureRules} from '../feed/pictureRules';
 import type {ReasonsConfig} from '../moderation/reasons';
 import type {RankingConfig} from '../feed/sort';
 
@@ -46,6 +47,8 @@ export interface EnrolledCommunity {
   postRules?: PostRules;
   /** created_at of the active post-rules doc (auto-moderation retroactivity boundary). */
   postRulesAt?: number;
+  /** Organizer picture limits (updated live via kind-30078 d=stiq:picture-limits). */
+  pictureRules?: PictureRules;
   /** Organizer-defined moderation reason buckets (updated live via kind-30078 d=stiq:reasons). */
   reasons?: ReasonsConfig;
   /** Organizer-tuned Rising ranking (updated live via kind-30078 d=stiq:ranking). */
@@ -75,6 +78,7 @@ export function normalizeEnrolledCommunity(c: EnrolledCommunity): EnrolledCommun
     ...c,
     tagPolicy: c.tagPolicy ? normalizeTagPolicy(c.tagPolicy) : undefined,
     labels: c.labels ? normalizeLabels(c.labels) : undefined,
+    pictureRules: c.pictureRules ? normalizePictureRules(c.pictureRules) : undefined,
   };
 }
 

@@ -16,6 +16,8 @@ import {classifyUrl, prettyDomain, stripTrackingParams} from '../../util/url';
 import {ImagePlaceholderCard} from './ImagePlaceholderCard';
 import {VoicePlayer} from './VoicePlayer';
 import {extractInlineVoices, stripInlineVoices, hasInlineVoice} from '../voice';
+import {PictureChip} from './PictureChip';
+import {extractInlinePictures, stripInlinePictures, hasInlinePicture} from '../picture';
 import {NostrLinkPreview, type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {decodeNameHeader} from '../../profile/displayName';
 import {dirAlign, firstStrongDir} from '../../ui/textDirection';
@@ -267,9 +269,13 @@ export function RichText({
   };
 
   const rawBody = decodeNameHeader(content).text;
-  // Inline voice clips (No.9): pull embedded voice tokens out as player blocks, like images/embeds.
+  // Inline voice clips (No.9) + inline pictures: pull embedded media tokens out as blocks, like
+  // images/embeds. Both are stripped from the text so a raw base64 token never renders as prose.
   const voices = hasInlineVoice(rawBody) ? extractInlineVoices(rawBody) : [];
-  const body = voices.length > 0 ? stripInlineVoices(rawBody) : rawBody;
+  const pics = hasInlinePicture(rawBody) ? extractInlinePictures(rawBody) : [];
+  let body = rawBody;
+  if (voices.length > 0) body = stripInlineVoices(body);
+  if (pics.length > 0) body = stripInlinePictures(body);
   // Always pull quoted-post embeds (nostr:nevent/note/naddr) out of the body so the raw URI never
   // renders as plain text. They show as embed-card blocks below; without a resolver the card is a
   // minimal "Referenced post · Tap to open" chip rather than a long bech32 string.
@@ -346,6 +352,9 @@ export function RichText({
       {textBlock}
       {voices.map((v, i) => (
         <VoicePlayer key={`voice-${i}`} voice={v} />
+      ))}
+      {pics.map((p, i) => (
+        <PictureChip key={`pic-${i}`} picture={p} />
       ))}
       {imageList.map((m, i) => (
         <ImagePlaceholderCard key={`img-${i}`} meta={m} />

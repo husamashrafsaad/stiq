@@ -77,6 +77,7 @@ import {
   dmSeenId,
 } from '../../notifications/readState';
 import {decodeNameHeader} from '../../profile/displayName';
+import {labelInlineMedia, inlineMediaSummary} from '../../feed/inlineMedia';
 import type {GradientSpec} from '../../media/gradient';
 import {GuideAndLog, type LogPostOpenInfo} from './GuideAndLog';
 import {LogPostView} from './LogPostView';
@@ -149,6 +150,10 @@ export interface MainScreenProps {
   getChannelMessageInteractions?: (channelId: string, messageId: string) => import('../../channels/interactions').PostInteractions;
   /** Whether the organizer allows NIP-A0 voice messages (gates the mic button). */
   allowVoice?: boolean;
+  /** Organizer picture limits (gates + enforces the "Add picture" option build-wide). */
+  pictureRules?: import('../../feed/pictureRules').PictureRules;
+  /** Picture token bytes the member has spent this period (allowance gate). */
+  picturesSpentBytes?: number;
   /** Publish a recorded voice message. */
   onPostVoice?: (voice: import('../../feed/voice').VoiceMessage) => Promise<void> | void;
   /** Channel ids the user subscribes to (NIP-51). */
@@ -348,6 +353,8 @@ export function MainScreen({
   onGetReactionsByTarget,
   getChannelMessageInteractions,
   allowVoice,
+  pictureRules,
+  picturesSpentBytes,
   onPostVoice,
   subscribedChannelIds,
   onSubscribeChannel,
@@ -873,6 +880,8 @@ export function MainScreen({
         key={openConversation.peer}
         conversation={openConversation}
         allowVoice={allowVoice}
+        pictureRules={pictureRules}
+        picturesSpentBytes={picturesSpentBytes}
         selfPubkey={currentUserPubkey ?? ''}
         peerDisplayName={onGetDisplayName ? onGetDisplayName(openConversation.peer) : undefined}
         peerGradient={onGetProfile?.(openConversation.peer)?.gradient}
@@ -1245,6 +1254,8 @@ export function MainScreen({
         key={resumeDraft?.id ?? 'new'}
         visible={composerOpen}
         allowVoice={allowVoice}
+        pictureRules={pictureRules}
+        pictureSpentBytes={picturesSpentBytes}
         onClose={() => { setComposerOpen(false); setResumeDraft(undefined); setPromoteTarget(null); }}
         onSubmit={promoteTarget && onPromoteChannelPost
           ? (content, tags, title, label, contentWarning) => { onPromoteChannelPost(promoteTarget, content, tags, title, label, contentWarning); setPromoteTarget(null); }
@@ -1263,7 +1274,7 @@ export function MainScreen({
           .map(f => ({
             id: f.id,
             title: f.title || f.content.replace(/\s+/g, ' ').trim().slice(0, 80) || 'post',
-            snippet: (f.summary || f.content).replace(/\s+/g, ' ').trim().slice(0, 100),
+            snippet: inlineMediaSummary(f.summary || f.content).slice(0, 100),
             name: f.authorName,
             gradient: f.authorGradient,
           }))}
@@ -1687,13 +1698,13 @@ export function MainScreen({
                       <Text style={styles.histTsCurrent}>
                         CURRENT · {new Date(pinnedHistory.latest.created_at * 1000).toLocaleString()}
                       </Text>
-                      <Text style={styles.histText}>{pinnedHistory.latest.content}</Text>
+                      <Text style={styles.histText}>{labelInlineMedia(pinnedHistory.latest.content)}</Text>
                     </View>
                   )}
                   {[...(pinnedHistory?.history ?? [])].reverse().map(ev => (
                     <View key={ev.id} style={styles.histItem}>
                       <Text style={styles.histTs}>{new Date(ev.created_at * 1000).toLocaleString()}</Text>
-                      <Text style={styles.histText}>{ev.content}</Text>
+                      <Text style={styles.histText}>{labelInlineMedia(ev.content)}</Text>
                     </View>
                   ))}
                 </ScrollView>
@@ -1791,6 +1802,8 @@ export function MainScreen({
           onOpenPromoted={openPromotedFeed}
           getFeedReplyCount={getFeedReplyCount}
           allowVoice={allowVoice}
+          pictureRules={pictureRules}
+          picturesSpentBytes={picturesSpentBytes}
           draftStore={draftStore}
           name={onGetGroupState?.(openGroupId)?.name ?? groups.find(g => g.id === openGroupId)?.name ?? 'group'}
           about={onGetGroupState?.(openGroupId)?.about}
@@ -1927,6 +1940,8 @@ export function MainScreen({
             onOpenPromoted={openPromotedFeed}
             getFeedReplyCount={getFeedReplyCount}
             allowVoice={allowVoice}
+            pictureRules={pictureRules}
+            picturesSpentBytes={picturesSpentBytes}
             draftStore={draftStore}
             messages={searchActive ? filterMessages(channelMsgs, m => m.content, m => m.created_at) : channelMsgs}
             isOwner={openChannel.owner === currentUserPubkey}
