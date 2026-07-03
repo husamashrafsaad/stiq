@@ -8,7 +8,7 @@
  *   4. Storage     — delete rendered media, clear old cache
  *   5. Security    — disable PIN lock, kill switch
  */
-import React, {useEffect, useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
   Alert,
   Modal,
@@ -150,25 +150,49 @@ export function SettingsScreen({
   const [passwordsOpen, setPasswordsOpen] = useState(false);
   const hasVault = getVaultServices() !== null;
   const [connectionPrefs, setConnectionPrefs] = useState<TorConnectionPrefs>(DEFAULT_TOR_PREFS);
+
+  // The parent (App) recreates these getter/loader props as fresh inline arrows on every render, and
+  // App re-renders on every runtime emit (up to ~4x/s during a relay sync) while this modal stays
+  // mounted. Keying the seed effects below on those callbacks would re-run them per emit — wiping the
+  // Blossom field the user is mid-edit, re-firing the native browser enumeration, and re-issuing the
+  // async community/key-slot loads. These are open-time seeds, so we hold the latest callbacks in a
+  // ref (refreshed every render, no re-run) and drive each effect off `visible` alone.
+  const cbs = useRef({
+    onGetConnectionPrefs,
+    onLoadCommunities,
+    onLoadKeySlots,
+    onGetBlossomEndpoint,
+    onGetPreferredBrowser,
+    onListBrowsers,
+  });
+  cbs.current = {
+    onGetConnectionPrefs,
+    onLoadCommunities,
+    onLoadKeySlots,
+    onGetBlossomEndpoint,
+    onGetPreferredBrowser,
+    onListBrowsers,
+  };
+
   useEffect(() => {
     if (!visible) return;
-    setConnectionPrefs(onGetConnectionPrefs?.() ?? DEFAULT_TOR_PREFS);
-  }, [visible, onGetConnectionPrefs]);
+    setConnectionPrefs(cbs.current.onGetConnectionPrefs?.() ?? DEFAULT_TOR_PREFS);
+  }, [visible]);
 
   // Load communities (for name lookup) + identity slots (the rows) whenever the modal opens.
   useEffect(() => {
     if (!visible) return;
-    if (onLoadCommunities) {
-      void onLoadCommunities().then(({list}) => setCommunities(list));
+    if (cbs.current.onLoadCommunities) {
+      void cbs.current.onLoadCommunities().then(({list}) => setCommunities(list));
     }
-    if (onLoadKeySlots) {
-      void onLoadKeySlots().then(({slots: list, activeId}) => {
+    if (cbs.current.onLoadKeySlots) {
+      void cbs.current.onLoadKeySlots().then(({slots: list, activeId}) => {
         // Stable, deterministic order so rows don't jump between opens.
         setSlots([...list].sort((a, b) => a.enrolledAt - b.enrolledAt));
         setActiveSlotId(activeId);
       });
     }
-  }, [visible, onLoadCommunities, onLoadKeySlots]);
+  }, [visible]);
 
   // Community descriptor by id (relay onion), for showing each identity's community name.
   const communityById = useMemo(() => {
@@ -180,18 +204,18 @@ export function SettingsScreen({
   // Seed the Blossom field from the persisted value each time the modal opens.
   useEffect(() => {
     if (!visible) return;
-    setBlossomInput(onGetBlossomEndpoint?.() ?? '');
+    setBlossomInput(cbs.current.onGetBlossomEndpoint?.() ?? '');
     setBlossomSaved(false);
-  }, [visible, onGetBlossomEndpoint]);
+  }, [visible]);
 
   // Seed the preferred browser + refresh the installed-browser list each time the modal opens.
   useEffect(() => {
     if (!visible) return;
-    setPreferredBrowser(onGetPreferredBrowser?.() ?? '');
-    if (onListBrowsers) {
-      void onListBrowsers().then(setBrowsers).catch(() => setBrowsers([]));
+    setPreferredBrowser(cbs.current.onGetPreferredBrowser?.() ?? '');
+    if (cbs.current.onListBrowsers) {
+      void cbs.current.onListBrowsers().then(setBrowsers).catch(() => setBrowsers([]));
     }
-  }, [visible, onGetPreferredBrowser, onListBrowsers]);
+  }, [visible]);
 
   // PIN verification dialog — shown when the user tries to disable PIN lock
   const [pinDialogVisible, setPinDialogVisible] = useState(false);
