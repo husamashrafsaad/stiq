@@ -23,6 +23,7 @@ import {
 import {colors, fontSerif, radius, space, type as typeScale, weight, type Palette} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import type {Profile} from '../../profile/profile';
+import {shortenNpub} from '../../util/npub';
 import {communityId, type EnrolledCommunity} from '../../communities/communityStore';
 import type {KeySlot} from '../../keys/keyRing';
 import {validateEndpoint} from '../../media/mediaSettings';
@@ -334,7 +335,7 @@ export function SettingsScreen({
           : c.textSecondary;
 
   const displayName = profile?.name?.trim() || 'Anonymous member';
-  const npubShort = profile ? `${profile.npub.slice(0, 20)}…` : '';
+  const npubShort = profile ? shortenNpub(profile.npub, {lead: 20, tail: 0}) : '';
 
   // The identity currently in use (the switcher's entry point + the per-community leave target).
   const activeSlot = slots.find(s => s.id === activeSlotId) ?? slots[0];
@@ -392,7 +393,7 @@ export function SettingsScreen({
                     {communityNameOf(activeSlot)}
                   </Text>
                   <Text style={[s.communitySub, {color: c.textSecondary}]} numberOfLines={1}>
-                    {activeSlot.npub.slice(0, 22)}…
+                    {shortenNpub(activeSlot.npub, {lead: 22, tail: 0})}
                   </Text>
                 </View>
                 <Text style={[s.communityChevron, {color: c.textMuted}]}>›</Text>
@@ -431,7 +432,7 @@ export function SettingsScreen({
           )}
           <NavRow
             label="Your npub"
-            value={profile ? profile.npub.slice(0, 16) + '…' : '—'}
+            value={profile ? shortenNpub(profile.npub, {lead: 16, tail: 0}) : '—'}
             onPress={() => { onOpenProfile?.(); onClose(); }}
             c={c}
           />
@@ -619,7 +620,7 @@ export function SettingsScreen({
                         {communityNameOf(slot)}
                       </Text>
                       <Text style={[s.identityNpub, {color: c.link}]} numberOfLines={1}>
-                        {slot.npub.slice(0, 18)}…
+                        {shortenNpub(slot.npub, {lead: 18, tail: 0})}
                       </Text>
                     </View>
                     {isActive ? (

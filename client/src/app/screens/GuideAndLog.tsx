@@ -26,7 +26,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import {safeNpubEncode} from '../../util/npub';
+import {safeNpubEncode, shortenNpub} from '../../util/npub';
 import {
   type ModLogEntry,
   type ModAction,
@@ -36,6 +36,7 @@ import {decodeNameHeader} from '../../profile/displayName';
 import type {GradientSpec} from '../../media/gradient';
 import {GradientDot} from '../../ui/GradientDot';
 import {colors} from '../../ui/theme';
+import {relTime as relTimeStyled} from '../../ui/relTime';
 
 // ── Exported types ────────────────────────────────────────────────────────────
 
@@ -92,17 +93,12 @@ export interface GuideAndLogProps {
 // ── Pure helpers ─────────────────────────────────────────────────────────────
 
 function shortNpub(npub: string): string {
-  return npub.length > 16 ? `${npub.slice(0, 12)}…${npub.slice(-4)}` : npub;
+  return shortenNpub(npub, {lead: 12, tail: 4, minLen: 16});
 }
 
 /** Relative age, design-style: "25m" / "1h" / "3h" / "2d". */
 function relTime(tsSeconds: number, nowMs: number): string {
-  const mins = Math.max(0, Math.round((nowMs / 1000 - tsSeconds) / 60));
-  if (mins < 1) return 'now';
-  if (mins < 60) return `${mins}m`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h`;
-  return `${Math.floor(hrs / 24)}d`;
+  return relTimeStyled(tsSeconds, 'log', nowMs);
 }
 
 /** Day bucket from age, matching the design's Today / Yesterday / Earlier grouping. */
