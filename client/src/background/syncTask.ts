@@ -19,6 +19,7 @@
 import {NativeModules} from 'react-native';
 import {createTorManager} from '../tor';
 import {InMemoryEventStore} from '../nostr/store';
+import type {SqliteEventStore} from '../nostr/sqliteStore';
 import {createEncryptedEventStore} from '../nostr/sqliteFactory';
 import {
   loadCachedBridges,
@@ -30,6 +31,8 @@ import {createTorRelaySocket} from '../nostr/torSocket';
 import {RelayClient} from '../nostr/RelayClient';
 import {createFeedAndDmPlan} from '../nostr/subscriptionPlan';
 import {createSecureStorage} from '../keys';
+import {KeyRing} from '../keys/keyRing';
+import {Identity} from '../keys/identity';
 import {CommunityStore} from '../communities/communityStore';
 import {RELAY_ONION_WS} from '../config';
 import {foregroundOwnsTorNow} from '../tor/foregroundLock';
@@ -57,17 +60,42 @@ export async function runBackgroundSync(): Promise<void> {
 
   const secureStorage = trySecureStorage();
 
-  const store =
-    (secureStorage && (await createEncryptedEventStore(secureStorage))) ??
-    new InMemoryEventStore();
-
-  // Talk to the active community's relay (set at enrollment). Nothing community-specific is baked
+  // Resolve the active community + relay (set at enrollment). Nothing community-specific is baked
   // in, so an un-enrolled device has no relay — bail rather than bring Tor up for nothing.
-  const relayUrl = secureStorage
-    ? await new CommunityStore(secureStorage).activeRelayUrl(RELAY_ONION_WS)
+  const communities = secureStorage ? new CommunityStore(secureStorage) : null;
+  const activeCid = (await communities?.activeId()) ?? undefined;
+  const relayUrl = communities
+    ? await communities.activeRelayUrl(RELAY_ONION_WS)
     : RELAY_ONION_WS;
   if (!relayUrl) {
     return;
+  }
+
+  // Open the ACTIVE community's own encrypted cache file (`stiq-cache-<cid>.db`) — the exact file
+  // the foreground reads on that community (App.tsx makeStore). Passing no cid would open the legacy
+  // shared DB the enrolled app never reads, so the warm-feed backlog would be downloaded to a file
+  // nothing consumes. Un-enrolled (no cid) falls back to a throwaway RAM store below.
+  const encrypted =
+    secureStorage && activeCid
+      ? await createEncryptedEventStore(secureStorage, activeCid)
+      : null;
+  const store = encrypted ?? new InMemoryEventStore();
+
+  // Active identity's pubkey, so the plan can subscribe to the user's NIP-17 gift wraps (kind 1059)
+  // — the highest-value background payload. Bound to the active KeyRing slot exactly as the
+  // foreground binds Identity (rebuildIdentity), so it reads the right namespaced key. Best-effort:
+  // a locked/absent key just yields no pubkey and the DM sub is skipped.
+  let myPubkey: string | undefined;
+  if (secureStorage) {
+    try {
+      const slotId = (await new KeyRing(secureStorage).getActiveSlotId()) ?? undefined;
+      const identity = new Identity(secureStorage, slotId);
+      if (await identity.isEnrolled()) {
+        myPubkey = (await identity.info()).pubkey;
+      }
+    } catch {
+      myPubkey = undefined;
+    }
   }
 
   const manager = createTorManager({transport: 'webtunnel', bootstrapTimeoutMs: 5 * 60_000});
@@ -128,7 +156,7 @@ export async function runBackgroundSync(): Promise<void> {
       try {
         const socket = createTorRelaySocket(manager, relayUrl);
         relayRef.current = new RelayClient(socket, store, {
-          plan: createFeedAndDmPlan({store, getMyPubkey: () => undefined}),
+          plan: createFeedAndDmPlan({store, getMyPubkey: () => myPubkey}),
         });
         relayRef.current.onSynced(() => {
           clearTimeout(t);
@@ -145,6 +173,8 @@ export async function runBackgroundSync(): Promise<void> {
     });
   } finally {
     relayRef.current?.close();
+    // Release the native SQLite handle so the task leaves no open DB file behind.
+    (store as Partial<SqliteEventStore>).close?.();
     // Only stop Tor if this task started it — otherwise we'd stopTor() on a daemon owned elsewhere.
     if (connected) {
       await manager.disconnect();

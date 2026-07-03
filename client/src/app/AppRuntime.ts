@@ -699,7 +699,12 @@ export class AppRuntime {
   private async swapActiveStore(): Promise<void> {
     const {createStore, store} = this.deps;
     if (createStore && store instanceof SwappableEventStore) {
+      // Build the incoming store BEFORE touching the live one, so a factory failure leaves the
+      // current store active. Then close the outgoing inner to release its native op-sqlite
+      // (SQLCipher) handle — without this, every community switch leaked a connection.
+      const previous = store.current as {close?: () => void};
       store.setInner(await createStore(this.activeCid ?? null));
+      previous.close?.();
     }
   }
 

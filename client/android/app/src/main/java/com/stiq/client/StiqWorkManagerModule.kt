@@ -36,7 +36,9 @@ class StiqWorkManagerModule(private val reactContext: ReactApplicationContext) :
         val request = PeriodicWorkRequestBuilder<SyncWorker>(interval, TimeUnit.MINUTES, flex, TimeUnit.MINUTES)
             .setConstraints(
                 Constraints.Builder()
-                    .setRequiredNetworkType(NetworkType.NOT_REQUIRED)
+                    // A sync needs the network (Tor bootstrap + relay). Without this, WorkManager fires
+                    // with zero connectivity and wastes a full RN context + Tor bootstrap attempt.
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
                     .build()
             )
             .build()

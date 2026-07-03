@@ -1,0 +1,165 @@
+/**
+ * Background-sync wiring tests. The heavy edges (Tor daemon, sockets, bridge network) are mocked;
+ * we assert the two efficiency-critical decisions the task makes before it opens a socket:
+ *   1. it opens the ACTIVE community's own encrypted cache file (per-cid), not the legacy shared DB;
+ *   2. when enrolled, its subscription plan includes the user's NIP-17 gift-wrap (kind 1059) sub.
+ * Plus: it closes the store handle when the task ends.
+ */
+import {generateSecretKey, getPublicKey} from 'nostr-tools/pure';
+import type {SubscriptionPlan} from '../nostr/RelayClient';
+import {Kind} from '../nostr/events';
+import {Identity} from '../keys/identity';
+import {communityId} from '../communities/communityStore';
+
+const RELAY_URL = 'wss://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion';
+const OTHER_RELAY = 'wss://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.onion';
+
+// Shared mutable capture state, referenced from inside the (hoisted) jest.mock factories. The
+// `mock` name prefix is what babel-plugin-jest-hoist whitelists for out-of-scope factory refs.
+const mockState: {
+  storageMap: Map<string, string>;
+  capturedPlan?: SubscriptionPlan;
+  triggerSynced?: () => void;
+  relayClose: jest.Mock;
+  storeClose: jest.Mock;
+  createStore: jest.Mock;
+} = {
+  storageMap: new Map(),
+  relayClose: jest.fn(),
+  storeClose: jest.fn(),
+  createStore: jest.fn(),
+};
+
+const storage = {
+  setItem: (k: string, v: string) => {
+    mockState.storageMap.set(k, v);
+    return Promise.resolve();
+  },
+  getItem: (k: string) => Promise.resolve(mockState.storageMap.get(k) ?? null),
+  removeItem: (k: string) => {
+    mockState.storageMap.delete(k);
+    return Promise.resolve();
+  },
+};
+
+// ── Mocks for the network edges (no real Tor / sockets in jest) ────────────────────────────────
+jest.mock('../keys', () => ({createSecureStorage: () => storage}));
+jest.mock('../tor/foregroundLock', () => ({foregroundOwnsTorNow: () => false}));
+jest.mock('../tor', () => ({
+  createTorManager: () => ({
+    connect: jest.fn(() => Promise.resolve('connected')),
+    disconnect: jest.fn(() => Promise.resolve()),
+  }),
+}));
+jest.mock('../tor/bridgeCache', () => ({
+  loadCachedBridges: () => Promise.resolve({transport: 'webtunnel', bridgeLines: ['x']}),
+  saveCachedBridges: () => Promise.resolve(),
+  clearCachedBridges: () => Promise.resolve(),
+}));
+jest.mock('../tor/bridgeFetch', () => ({fetchFreshBridges: () => Promise.resolve([])}));
+jest.mock('../nostr/torSocket', () => ({
+  createTorRelaySocket: () => ({onClose: jest.fn(), close: jest.fn()}),
+}));
+jest.mock('../nostr/RelayClient', () => ({
+  RelayClient: jest.fn((_socket: unknown, _store: unknown, opts: {plan: SubscriptionPlan}) => {
+    mockState.capturedPlan = opts.plan;
+    return {
+      onSynced: (cb: () => void) => {
+        mockState.triggerSynced = cb;
+      },
+      close: mockState.relayClose,
+    };
+  }),
+}));
+jest.mock('../nostr/sqliteFactory', () => ({
+  createEncryptedEventStore: (...args: unknown[]) => mockState.createStore(...args),
+}));
+
+// eslint-disable-next-line import/first
+import {InMemoryEventStore} from '../nostr/store';
+// eslint-disable-next-line import/first
+import {runBackgroundSync} from './syncTask';
+
+const {relayClose, storeClose} = mockState;
+const createEncryptedEventStore = mockState.createStore;
+
+/** Run the task and fire onSynced on the next tick so the EOSE drain resolves promptly. */
+async function runAndSync(): Promise<void> {
+  const p = runBackgroundSync();
+  await new Promise(r => setImmediate(r));
+  mockState.triggerSynced?.();
+  await p;
+}
+
+beforeEach(() => {
+  mockState.capturedPlan = undefined;
+  mockState.triggerSynced = undefined;
+  relayClose.mockClear();
+  storeClose.mockClear();
+  createEncryptedEventStore.mockReset();
+  createEncryptedEventStore.mockImplementation(() => {
+    const inner = new InMemoryEventStore() as InMemoryEventStore & {close: () => void};
+    inner.close = storeClose;
+    return Promise.resolve(inner);
+  });
+});
+
+async function enroll(relayUrl: string): Promise<string> {
+  // A KeyRing slot + community, so the task resolves an active cid AND an active identity.
+  const sk = generateSecretKey();
+  await storage.setItem('stiq.communities.active', communityId(relayUrl));
+  await storage.setItem(
+    'stiq.communities.list',
+    JSON.stringify([{id: communityId(relayUrl), relayUrl, issuerPublicKey: 'x'}]),
+  );
+  await storage.setItem('stiq_active_slot', 'slot-1');
+  await new Identity(storage, 'slot-1').enroll(sk, relayUrl, {
+    token: new Uint8Array([1]),
+    signature: new Uint8Array([2]),
+  });
+  return getPublicKey(sk);
+}
+
+describe('runBackgroundSync', () => {
+  afterEach(async () => {
+    // Reset persisted state between cases.
+    for (const k of [
+      'stiq.communities.active',
+      'stiq.communities.list',
+      'stiq_active_slot',
+    ]) {
+      await storage.removeItem(k);
+    }
+  });
+
+  it('opens the ACTIVE community per-cid cache, not the legacy shared DB', async () => {
+    await enroll(RELAY_URL);
+    await runAndSync();
+
+    expect(createEncryptedEventStore).toHaveBeenCalledTimes(1);
+    // 2nd arg is the cid — must be the active community's onion, never undefined (legacy file).
+    expect(createEncryptedEventStore.mock.calls[0][1]).toBe(communityId(RELAY_URL));
+  });
+
+  it('subscribes to the user gift-wrap (kind 1059) DM sub when enrolled', async () => {
+    await enroll(RELAY_URL);
+    await runAndSync();
+
+    const subs = mockState.capturedPlan!();
+    const dm = subs.find(s => s.subId === 'dm');
+    expect(dm).toBeDefined();
+    expect(dm!.filter.kinds).toEqual([Kind.GiftWrap]);
+  });
+
+  it('closes the store handle when the task ends', async () => {
+    await enroll(RELAY_URL);
+    await runAndSync();
+    expect(storeClose).toHaveBeenCalled();
+  });
+
+  it('tracks whichever community is active (per-cid, follows a switch)', async () => {
+    await enroll(OTHER_RELAY);
+    await runAndSync();
+    expect(createEncryptedEventStore.mock.calls[0][1]).toBe(communityId(OTHER_RELAY));
+  });
+});
