@@ -175,6 +175,9 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	}
 
 	m := policy.NewMembership(issuers, memStore, cfg.AllowedKinds, cfg.PoWDifficulty, cfg.EnrollPoW)
+	// Weight-priced tokens: 0 (default) keeps one-token-per-event (dark); >0 charges by size. See
+	// config.BytesPerToken — turning it on is a deliberate clients-first migration.
+	m.SetBytesPerToken(cfg.BytesPerToken)
 
 	// Organizer moderation config (PLAN.md §3.4): the holder gates `stiq:` kind-30078 events
 	// to the organizer key and tracks the latest roster + rate-limit policy. Organizers are

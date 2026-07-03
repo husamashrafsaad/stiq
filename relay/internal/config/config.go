@@ -81,6 +81,15 @@ type Config struct {
 	// MaxTagsPerEvent caps the number of tags on any stored event (blocks tag-flood DoS). 0 in
 	// the file defaults to DefaultMaxTagsPerEvent. Advertised via NIP-11 max_event_tags.
 	MaxTagsPerEvent int `json:"max_tags_per_event"`
+	// BytesPerToken turns on WEIGHT-PRICED anti-spam tokens: a blind post must carry one token per
+	// bytesPerToken of its chargeable weight (content + non-token tags), floored at one. This makes
+	// pictures/audio (which ride inline as base64 in content) cost proportionally more tokens with
+	// no content-type awareness on the relay, so the per-epoch token cap becomes a single un-gameable
+	// data budget. 0 (the default) DISABLES it — every event costs exactly one token, byte-identical
+	// to the legacy behaviour. Flipping it on (>0) rejects single-token posts from un-upgraded
+	// clients, so it is a deliberate clients-first migration and MUST stay 0 until the community's
+	// apps are updated. NOT auto-defaulted (0 is a valid, meaningful value).
+	BytesPerToken int `json:"bytes_per_token"`
 	// SafeBrowsingAPIKey enables the relay-proxied Google Safe Browsing reputation endpoint
 	// (POST /safebrowsing). Empty disables it. Clients send only 4-byte URL-hash prefixes; the
 	// relay forwards them to Google over Tor's SOCKS port (STIQ_TOR_SOCKS, default

@@ -107,6 +107,21 @@ export class EpochWallet {
     return {token: base64ToBytes(next.t), sig: base64ToBytes(next.s)};
   }
 
+  /**
+   * Remove and return `n` tokens (FIFO) for a weight-priced post, or null if the wallet holds fewer
+   * than `n` — spending NONE in that case. All-or-nothing mirrors the relay's SpendAll: a
+   * weight-priced event must pay its full cost or not at all, so a partial spend can never strand
+   * tokens on an event the relay will reject.
+   */
+  async spendMany(n: number): Promise<Token[] | null> {
+    if (n <= 0) return [];
+    const held = await this.load();
+    if (held.length < n) return null;
+    const taken = held.splice(0, n);
+    await this.save(held);
+    return taken.map(t => ({token: base64ToBytes(t.t), sig: base64ToBytes(t.s)}));
+  }
+
   /** Wipe the wallet (duress reset / re-enroll). */
   async clear(): Promise<void> {
     await this.storage.removeItem(this.walletKey);

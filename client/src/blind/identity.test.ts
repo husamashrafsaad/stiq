@@ -19,7 +19,7 @@ const modSk = generateSecretKey();
 const modNpub = nip19.npubEncode(getPublicKey(modSk));
 
 function blindPostBy(sk: Uint8Array, content: string): Event {
-  return toBlindEvent({kind: 1, created_at: 1000, tags: [], content}, token, sk, communityKey, {
+  return toBlindEvent({kind: 1, created_at: 1000, tags: [], content}, [token], sk, communityKey, {
     name: 'alice',
   });
 }

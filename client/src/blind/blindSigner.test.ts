@@ -1,6 +1,7 @@
 import {finalizeEvent, generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
 import {BlindSigner, BlindTokensExhausted, type BlindSignerDeps} from './blindSigner';
 import {setActiveCommunityKey} from './communityKey';
+import {setBytesPerToken} from './tokenCost';
 import {readBlindAuthor, isBlindPost} from './blindPost';
 import {resolveAuthor, clearAuthorCache} from './identity';
 import {mintGroupKey} from '../channels/groupCrypto';
@@ -43,6 +44,7 @@ async function walletWith(n: number): Promise<EpochWallet> {
 describe('BlindSigner', () => {
   afterEach(() => {
     setActiveCommunityKey(null);
+    setBytesPerToken(0);
     clearAuthorCache();
   });
 
@@ -80,6 +82,25 @@ describe('BlindSigner', () => {
     await expect(signer.sign({kind: 1, created_at: 0, tags: [], content: 'x'})).rejects.toBeInstanceOf(
       BlindTokensExhausted,
     );
+  });
+
+  it('spends MORE tokens for a heavier event and attaches one pair per token (weight-priced)', async () => {
+    setActiveCommunityKey(communityKey);
+    setBytesPerToken(16); // 16 bytes per token
+    const wallet = await walletWith(100);
+    const signer = new BlindSigner(deps, wallet);
+
+    const before = await wallet.count();
+    const ev = await signer.sign({kind: 1, created_at: 0, tags: [], content: 'x'.repeat(200)});
+    const spent = before - (await wallet.count());
+
+    expect(isBlindPost(ev)).toBe(true);
+    expect(spent).toBeGreaterThan(1); // a 200-byte event costs several tokens, not the flat 1
+    // The event carries exactly `spent` token pairs (relay requires that many distinct tokens).
+    expect(ev.tags.filter(t => t[0] === 'stiq_token')).toHaveLength(spent);
+    expect(ev.tags.filter(t => t[0] === 'stiq_sig')).toHaveLength(spent);
+    // Still recovers the real author from the (single) attribution.
+    expect(readBlindAuthor(ev, communityKey)?.pubkey).toBe(authorPk);
   });
 
   it('the resulting event resolves back to the real author via the identity resolver', async () => {

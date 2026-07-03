@@ -4,18 +4,28 @@
  * It implements the same `sign(unsigned) => Promise<Event>` contract as the identity keystore, so
  * it can be dropped in wherever a post/comment/channel message is published without touching the
  * call sites. When the community is provisioned for blind posting (a community key is loaded), it
- * spends one wallet token and signs with a fresh throwaway key, moving the author's display-name/
+ * spends wallet tokens and signs with a fresh throwaway key, moving the author's display-name/
  * gradient header out of the plaintext content and into the encrypted attestation. Otherwise it
  * falls back to a normal npub-signed event, so nothing changes until a community opts in.
  *
+ * WEIGHT-PRICED tokens: the number of tokens spent is `tokenCost` of the event (one per
+ * `bytesPerToken` of chargeable weight, floored at one) — computed identically to the relay so a
+ * bigger event (an inline picture / voice clip) transparently spends more tokens. With weight-pricing
+ * disabled (bytesPerToken=0, the default) this is exactly one token per post, unchanged. The
+ * attribution is built BEFORE pricing so its bytes (which the relay counts) are included in the cost.
+ *
  * Out-of-tokens is deliberately a hard error, not a silent fallback: once a community is blind, a
- * post must never quietly go out under the real npub — the UI prompts a top-up instead.
+ * post must never quietly go out under the real npub — the caller draws more / surfaces a neutral
+ * message instead.
  */
-import type {Event} from 'nostr-tools/pure';
+import {generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
 import type {UnsignedEvent} from '../keys/keystore';
 import {decodeGradientHeader, decodeNameHeader} from '../profile/displayName';
 import {getActiveCommunityKey} from './communityKey';
-import {toBlindEvent} from './blindPost';
+import {buildAttribution} from './attribution';
+import {assembleBlindEvent} from './blindPost';
+import {tokenCost, getBytesPerToken} from './tokenCost';
+import {TAG_ATTR} from './protocol';
 import type {EpochWallet} from './wallet';
 
 /** Thrown when the community is blind but the wallet has no tokens left to spend. */
@@ -46,8 +56,6 @@ export class BlindSigner {
     if (!communityKey) {
       return this.deps.sign(unsigned); // community not blind yet → unchanged behaviour
     }
-    const token = await this.wallet.spend();
-    if (!token) throw new BlindTokensExhausted();
 
     // Lift the display-name / gradient header out of the plaintext body into the (encrypted)
     // attestation, so the relay can't even link posts by name.
@@ -55,6 +63,21 @@ export class BlindSigner {
     const gradient = decodeGradientHeader(unsigned.content);
     const clean: UnsignedEvent = {...unsigned, content: text};
     const meta = {...(name ? {name} : {}), ...(gradient ? {gradient} : {})};
-    return this.deps.useSecretKey(sk => toBlindEvent(clean, token, sk, communityKey, meta));
+
+    // Fresh per-post signing key. It becomes the event's public pubkey, so it is NOT secret material
+    // and is safe to generate outside the keystore guard.
+    const throwaway = generateSecretKey();
+    const throwawayPub = getPublicKey(throwaway);
+    // Build the encrypted attribution FIRST (needs the real key, under the guard). Its byte size is
+    // part of the event weight the relay prices, so it must be known before we compute the cost.
+    const attr = await this.deps.useSecretKey(sk =>
+      buildAttribution(sk, throwawayPub, communityKey, meta),
+    );
+    // Weight-priced cost over EXACTLY what the relay charges: clean content + all non-token tags,
+    // INCLUDING the attribution. bytesPerToken=0 (default) → exactly one token (ships dark).
+    const need = tokenCost(clean.content, [...clean.tags, [TAG_ATTR, attr]], getBytesPerToken());
+    const tokens = await this.wallet.spendMany(need);
+    if (!tokens) throw new BlindTokensExhausted();
+    return assembleBlindEvent(clean, tokens, throwaway, attr);
   }
 }
