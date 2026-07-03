@@ -30,7 +30,7 @@ export const MAX_GRADIENT_STOPS = 3;
 
 /**
  * Structural equality for two (possibly undefined) gradient specs. Used by the
- * `React.memo` comparators on avatar-bearing list rows (CommentItem, ChannelView)
+ * `React.memo` comparators on avatar-bearing list rows (CommentItem, BroadcastCard)
  * to skip re-renders when a row's gradient is unchanged.
  */
 export function gradientSpecEqual(a: GradientSpec | undefined, b: GradientSpec | undefined): boolean {
