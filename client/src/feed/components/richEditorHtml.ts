@@ -645,7 +645,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
 
   // ── clipboard: routed through RN's native clipboard (WebView execCommand('copy'|'cut'|'paste') is
   //    unreliable/blocked in a data: WebView, and navigator.clipboard needs a permission we can't get
-  //    there). Copy/Cut put the selection's VISIBLE PLAIN TEXT on the OS clipboard — sel.toString() is
+  //    there). Copy/Cut put the selection's VISIBLE PLAIN TEXT on the OS clipboard — the range's text is
   //    exactly what's on screen, so pasting into another app (or back here) is clean, with NO markdown
   //    markers and no whitespace-trimming surprises. (Earlier this serialized to markdown to preserve
   //    chip tokens, but that made an ordinary copy→paste round-trip show literal ** _ etc. — plain
@@ -663,17 +663,23 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     return toks;
   }
   function clip(op) {
+    // Source of truth = the live selection if it's still a real in-editor range, else the snapshot
+    // captured the instant the bubble press began (captureHeld). On touch the tap can collapse the
+    // live selection before this runs, so the snapshot is what makes copy/cut reliable. Range.toString()
+    // reads the plain text straight from the range — no live selection needed.
     var sel = window.getSelection();
-    if (!sel || !sel.rangeCount || sel.isCollapsed) return;   // nothing selected → no-op
-    var r = sel.getRangeAt(0);
-    if (!ed.contains(r.commonAncestorContainer)) return;      // selection not in the editor
-    var text = sel.toString();                                // visible plain text (what the user sees)
+    var live = sel && sel.rangeCount && !sel.isCollapsed &&
+      ed.contains(sel.getRangeAt(0).commonAncestorContainer) ? sel.getRangeAt(0) : null;
+    var r = live || heldRange;
+    if (!r || r.collapsed || !ed.contains(r.commonAncestorContainer)) return;   // nothing usable
+    var text = r.toString();                                   // visible plain text of the range
     var toks = chipTokensIn(r);
     if (toks.length) text = (text ? text + '\\n' : '') + toks.join('\\n');
     if (!text) return;
-    post({ type: 'clip', op: op, text: text });
+    post({ type: 'clip', op: op, text: text });                // RN writes it to the OS clipboard
     if (op === 'cut') {
-      r.deleteContents();
+      try { sel.removeAllRanges(); sel.addRange(r); } catch (e) {}   // ensure the doc selection is r…
+      r.deleteContents();                                            // …then remove it
       sel.removeAllRanges();
       heldRange = null;   // the snapshot now points at removed nodes
       scheduleChange();

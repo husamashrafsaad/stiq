@@ -79,8 +79,11 @@ describe('richEditorHtml', () => {
 
   it('clipboard: plain-text copy/cut, chip tokens preserved, control-char strip, paste size clamp', () => {
     // Copy/Cut put the VISIBLE plain text on the OS clipboard (no markdown markers, no trimming) so a
-    // copy→paste round-trip is clean — NOT the old markdown serialization.
-    expect(html).toContain('sel.toString()');
+    // copy→paste round-trip is clean — NOT the old markdown serialization. Range.toString() reads it
+    // straight from the range, and the range falls back to the captured snapshot so a tap that collapses
+    // the live selection can't make copy/cut grab nothing.
+    expect(html).toContain('r.toString()');
+    expect(html).toContain('var r = live || heldRange;');
     expect(html).not.toContain('domToMarkdown(r.cloneContents())');
     // …but any embed/voice chip tokens in the selection are appended so a copied reference keeps its
     // nostr:/[[voice:]] payload as plain text.

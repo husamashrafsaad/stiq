@@ -608,28 +608,25 @@ export function ComposerScreen({
                   </Text>
                 </Animated.View>
 
-                {/* Insert bar — Link / Embed (and optional Voice, CW) reachable without a selection. */}
+                {/* Insert bar — ICON-ONLY chips (Link · Embed · Audio · Picture) so the audio and
+                    picture options stay clear and all fit one row without wrapping off-screen. Paste
+                    lives in the selection bubble (Copy/Cut/Paste), not here. */}
                 <View style={s.insertBar}>
                   <Text style={s.insertLabel}>Insert</Text>
-                  <Pressable style={s.insertChip} onPress={openLinkDialog}>
-                    <Icon name="🔗" size={15} />
-                    <Text style={s.insertChipText}>Link</Text>
+                  <Pressable style={s.insertChip} accessibilityLabel="Insert link" onPress={openLinkDialog}>
+                    <Icon name="🔗" size={19} />
                   </Pressable>
-                  <Pressable style={s.insertChip} onPress={() => setSavedPickerOpen(true)}>
-                    <Icon name="🔖" size={15} />
-                    <Text style={s.insertChipText}>Embed</Text>
+                  <Pressable style={s.insertChip} accessibilityLabel="Embed a saved post" onPress={() => setSavedPickerOpen(true)}>
+                    <Icon name="🔖" size={19} />
                   </Pressable>
-                  {/* Paste lives in the selection bubble (Copy/Cut/Paste), not here. */}
                   {allowVoice && (
-                    <Pressable style={s.insertChip} onPress={() => setVoiceOpen(true)}>
-                      <Icon name="🎙️" size={15} />
-                      <Text style={s.insertChipText}>Voice</Text>
+                    <Pressable style={s.insertChip} accessibilityLabel="Record audio" onPress={() => setVoiceOpen(true)}>
+                      <Icon name="🎙️" size={19} />
                     </Pressable>
                   )}
                   {pictureRules.allow && (
-                    <Pressable style={s.insertChip} onPress={() => setPictureOpen(true)}>
-                      <Icon name="🖼️" size={15} />
-                      <Text style={s.insertChipText}>Picture</Text>
+                    <Pressable style={s.insertChip} accessibilityLabel="Add picture" onPress={() => setPictureOpen(true)}>
+                      <Icon name="🖼️" size={19} />
                     </Pressable>
                   )}
                 </View>
@@ -991,18 +988,18 @@ const s = StyleSheet.create({
     backgroundColor: colors.surface,
   },
   insertLabel: {fontSize: 10, fontWeight: '700', letterSpacing: 0.9, color: colors.textMuted, marginRight: 2},
+  // Icon-only chips: square-ish, centered, comfortable 36px touch target.
   insertChip: {
-    flexDirection: 'row',
+    minWidth: 44,
+    height: 36,
     alignItems: 'center',
-    gap: 7,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
+    justifyContent: 'center',
+    paddingHorizontal: 10,
     borderRadius: radius.md,
     backgroundColor: colors.surfaceAlt,
     borderWidth: 1,
     borderColor: colors.border,
   },
-  insertChipText: {color: colors.textSecondary, fontSize: 14, fontWeight: '500'},
 
   // Details step
   detailsScroll: {paddingHorizontal: 16, paddingTop: 12, paddingBottom: 48},
