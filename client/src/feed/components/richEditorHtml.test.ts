@@ -48,6 +48,15 @@ describe('richEditorHtml', () => {
     expect(html).toContain("ed.addEventListener('scroll'");
   });
 
+  it('keeps the selection + bubble alive across a bubble-button tap (capture/restore the range)', () => {
+    // The range is snapshotted when a bubble press begins (touchstart, before the WebView can
+    // collapse it) and restored before the command runs, so tapping B/I/U/H2/… never drops the text.
+    expect(html).toContain('function captureHeld');
+    expect(html).toContain('function restoreHeld');
+    expect(html).toContain("bar.addEventListener('touchstart'");
+    expect(html).toContain('restoreHeld();'); // called at the top of runCommand + applyBlock
+  });
+
   it('carries the clipboard trio as icons and routes I/O through RN (Copy/Cut/Paste)', () => {
     expect(html).toContain('data-cmd="copy"');
     expect(html).toContain('data-cmd="cut"');

@@ -85,7 +85,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   #bar {
     display: none; position: fixed; top: 0; left: 0; z-index: 30;
     flex-direction: row; align-items: center; gap: 0;
-    padding: 4px; background: ${t.surface};
+    padding: 3px; background: ${t.surface};
     border: 1px solid ${t.border}; border-radius: 12px;
     box-shadow: 0 6px 20px rgba(0,0,0,0.45);
     max-width: calc(100vw - 12px);
@@ -95,7 +95,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   #bar.sel { display: flex; }
   #bar::-webkit-scrollbar { height: 0; width: 0; }
   #bar button {
-    flex: none; min-width: 32px; height: 34px; padding: 0 6px; margin: 0;
+    flex: none; min-width: 28px; height: 34px; padding: 0 3px; margin: 0;
     border: none; border-radius: 8px;
     background: transparent; color: ${t.text};
     font-size: 15px; font-weight: 600; line-height: 1;
@@ -105,6 +105,8 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   #bar button:active { background: ${t.bg}; }
   /* Active inline mark / current block reflects the selection's state. */
   #bar button.on { background: ${t.accent}; color: #fff; }
+  /* Clipboard emoji sit a touch smaller so the 10-button row fits a phone width without clipping. */
+  #bar button.clip { font-size: 14px; }
   #bar button.b { font-weight: 800; }
   #bar button.i { font-style: italic; }
   #bar button.u { text-decoration: underline; }
@@ -113,7 +115,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   /* Clear = a monochrome T-with-x glyph (remove-formatting): an icon, not a word, between marks + blocks. */
   #bar button.clr .cf { position: relative; font-weight: 800; }
   #bar button.clr .cfx { font-size: 9px; font-weight: 700; vertical-align: super; margin-left: 0.5px; }
-  #bar .sep { flex: none; width: 1px; height: 20px; background: ${t.border}; margin: 0 3px; }
+  #bar .sep { flex: none; width: 1px; height: 20px; background: ${t.border}; margin: 0 2px; }
   #ed {
     flex: 1 1 auto; overflow-y: auto; padding: ${py}px ${px}px;
     outline: none; -webkit-user-select: text; user-select: text;
@@ -182,6 +184,9 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   var applying = false;       // true while setMarkdown is rewriting the DOM (suppress 'change')
   var lastMd = null;          // last markdown we emitted, to avoid echo loops
   var changeTimer = 0;
+  var heldRange = null;       // selection snapshot taken when a bubble button press BEGINS, so a
+                              // command can restore it if the tap collapsed the live selection
+                              // (Android WebViews collapse on a touch outside the selection).
 
   // ── messaging ──────────────────────────────────────────────────────────────
   function post(obj) {
@@ -514,6 +519,28 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     focusEd();
     try { document.execCommand(cmd, false, val); } catch (e) {}
   }
+  // ── keep the selection alive across a bubble-button tap ──────────────────────
+  // A tap on the floating bubble is a touch OUTSIDE the selection; Android WebViews collapse the
+  // selection on such a touch (and can transiently blur), which would drop the highlight and hide
+  // the bubble mid-command. We snapshot the range the instant a press begins (captureHeld, wired on
+  // touchstart+mousedown) and, if the live selection was lost by the time the command runs, put it
+  // back (restoreHeld) so the command targets the intended text and the bubble persists.
+  function captureHeld() {
+    var sel = window.getSelection();
+    if (sel && sel.rangeCount) {
+      var r = sel.getRangeAt(0);
+      if (!r.collapsed && ed.contains(r.commonAncestorContainer)) { heldRange = r.cloneRange(); }
+    }
+  }
+  function restoreHeld() {
+    if (!heldRange) return;
+    var sel = window.getSelection();
+    var cur = sel && sel.rangeCount ? sel.getRangeAt(0) : null;
+    var lost = !cur || cur.collapsed || !ed.contains(cur.commonAncestorContainer);
+    if (lost) {
+      try { ed.focus(); sel.removeAllRanges(); sel.addRange(heldRange); } catch (e) {}
+    }
+  }
   // Inline code has no execCommand — wrap/unwrap the selection in <code> manually.
   function toggleCode() {
     focusEd();
@@ -555,6 +582,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     scheduleChange();
   }
   function runCommand(name) {
+    restoreHeld();   // put the selection back if the bubble tap collapsed it
     switch (name) {
       case 'bold': exec('bold'); break;
       case 'italic': exec('italic'); break;
@@ -712,6 +740,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   // already in reverts to Body — a real toggle, like the inline marks (plain formatBlock never
   // toggles back on its own). Then re-measure so the floating bubble tracks the reflowed line.
   function applyBlock(name) {
+    restoreHeld();   // put the selection back if the bubble tap collapsed it
     var target = name === 'h2' ? 'H2' : name === 'h3' ? 'H3' : name === 'quote' ? 'BLOCKQUOTE' : 'P';
     var blk = currentBlock();
     var cur = blk ? blk.tagName : 'P';
@@ -806,9 +835,16 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   document.addEventListener('message', onHostMessage);
 
   // ── local UI wiring ────────────────────────────────────────────────────────
+  // Snapshot the selection the instant a bubble press BEGINS — touchstart fires before the WebView
+  // reacts to the touch, so we capture the live range before anything can collapse it. mousedown
+  // also preventDefaults (desktop + as a second line of defence) to keep the caret while tapping.
+  bar.addEventListener('touchstart', function (e) {
+    var b = e.target && e.target.closest ? e.target.closest('button') : null;
+    if (b) captureHeld();
+  }, {passive: true});
   bar.addEventListener('mousedown', function (e) {
     var b = e.target && e.target.closest ? e.target.closest('button') : null;
-    if (b) e.preventDefault(); // keep the editor selection while tapping the toolbar
+    if (b) { captureHeld(); e.preventDefault(); } // keep the editor selection while tapping the toolbar
   });
   bar.addEventListener('click', function (e) {
     var b = e.target && e.target.closest ? e.target.closest('button') : null;
