@@ -10,6 +10,9 @@ import type {SubscriptionPlan} from '../nostr/RelayClient';
 import {Kind} from '../nostr/events';
 import {Identity} from '../keys/identity';
 import {communityId} from '../communities/communityStore';
+import {InMemoryEventStore} from '../nostr/store';
+// jest.mock calls below are hoisted above ALL imports, so importing the task here is safe.
+import {runBackgroundSync} from './syncTask';
 
 const RELAY_URL = 'wss://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion';
 const OTHER_RELAY = 'wss://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.onion';
@@ -74,11 +77,6 @@ jest.mock('../nostr/RelayClient', () => ({
 jest.mock('../nostr/sqliteFactory', () => ({
   createEncryptedEventStore: (...args: unknown[]) => mockState.createStore(...args),
 }));
-
-// eslint-disable-next-line import/first
-import {InMemoryEventStore} from '../nostr/store';
-// eslint-disable-next-line import/first
-import {runBackgroundSync} from './syncTask';
 
 const {relayClose, storeClose} = mockState;
 const createEncryptedEventStore = mockState.createStore;
