@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rsa"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strconv"
 	"sync"
@@ -215,7 +216,13 @@ func (m *Membership) handleBlindPost(event *nostr.Event) (reject bool, msg strin
 	if m.store.IsSpent(id) {
 		return true, "blocked: token already spent"
 	}
+	// Spend re-checks spent-ness under its write lock and returns ErrTokenSpent if it lost the race
+	// with a concurrent post spending the same token — treat that as a double-spend rejection, not
+	// a server error, so the token is honored exactly once even when khatru serves both concurrently.
 	if err := m.store.Spend(id); err != nil {
+		if errors.Is(err, membership.ErrTokenSpent) {
+			return true, "blocked: token already spent"
+		}
 		return true, "error: could not record token"
 	}
 	return false, ""
@@ -241,7 +248,13 @@ func (m *Membership) handleBinding(event *nostr.Event) (reject bool, msg string)
 	if m.store.IsSpent(id) {
 		return true, "blocked: membership credential already used"
 	}
+	// Bind re-checks spent-ness under its write lock and returns ErrTokenSpent if it lost the race
+	// with a concurrent binding of the same credential — treat that as "already used", not a server
+	// error, so one credential can never mint two accounts (the double-spend race, PLAN.md §3.3).
 	if err := m.store.Bind(id, event.PubKey); err != nil {
+		if errors.Is(err, membership.ErrTokenSpent) {
+			return true, "blocked: membership credential already used"
+		}
 		return true, "error: could not record membership"
 	}
 	return false, ""
