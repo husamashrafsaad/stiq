@@ -19,10 +19,37 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import {Platform, StyleSheet, View} from 'react-native';
+import {
+  Platform,
+  StyleSheet,
+  UIManager,
+  View,
+  requireNativeComponent,
+  type HostComponent,
+  type StyleProp,
+  type ViewStyle,
+} from 'react-native';
 import WebView, {type WebViewMessageEvent, type WebViewProps} from 'react-native-webview';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {colors} from '../../ui/theme';
+
+// ── Selection-toolbar suppressor ────────────────────────────────────────────
+// Android's OS text-selection toolbar (Cut/Copy/Paste/Translate) is unreliable to suppress for a
+// contenteditable WebView via react-native-webview's menuItems prop (issue #3774). We instead nest
+// the WebView in a native ViewGroup (StiqNoCabView / NoCabView.kt) that overrides
+// startActionModeForChild → null, so the toolbar can never be created. Our in-editor bubble replaces
+// it. On iOS (or any build where the native manager isn't registered) this falls back to a plain
+// View — iOS relies on the WebView's menuItems/suppressMenuItems props instead.
+type FrameProps = {style?: StyleProp<ViewStyle>; children?: React.ReactNode};
+const NO_CAB = 'StiqNoCabView';
+const NoCabNative: HostComponent<FrameProps> | null =
+  Platform.OS === 'android' && UIManager.getViewManagerConfig?.(NO_CAB) != null
+    ? requireNativeComponent<FrameProps>(NO_CAB)
+    : null;
+function EditorFrame({style, children}: FrameProps): React.JSX.Element {
+  if (NoCabNative) return <NoCabNative style={style}>{children}</NoCabNative>;
+  return <View style={style}>{children}</View>;
+}
 import {richEditorHtml, type RichEditorTheme} from './richEditorHtml';
 
 // Suppress the OS text-selection menu (the native copy/paste callout) so our in-editor bubble is the
@@ -271,7 +298,7 @@ export const RichEditor = forwardRef<RichEditorHandle, RichEditorProps>(function
   );
 
   return (
-    <View style={[s.wrap, bordered && s.wrapBordered, {height}]}>
+    <EditorFrame style={[s.wrap, bordered && s.wrapBordered, {height}]}>
       <Web
         ref={webRef}
         source={{html}}
@@ -308,7 +335,7 @@ export const RichEditor = forwardRef<RichEditorHandle, RichEditorProps>(function
         // Accessibility placeholder is rendered in-page via data-ph; expose it for clarity.
         accessibilityLabel={placeholder}
       />
-    </View>
+    </EditorFrame>
   );
 });
 
