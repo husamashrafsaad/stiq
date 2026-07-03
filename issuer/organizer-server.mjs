@@ -29,9 +29,13 @@ const BIND = process.env.STIQ_BIND || '127.0.0.1';
 // client's ENROLL_POW_DIFFICULTY.
 const ENROLL_POW = parseInt(process.env.STIQ_ENROLL_POW ?? '12', 10);
 
-// Posting-token quota: how many blind posting tokens a member may draw per epoch — the anti-spam
-// knob for blind posts. Live-tunable from the dashboard Tokens panel (persisted to
-// token_policy.json); STIQ_TOKENS_PER_EPOCH is the initial default.
+// Posting-token quota: how many blind posting tokens a member may draw per epoch (1 day) — the
+// anti-spam knob for blind posts. The client spends one token per post, comment AND reaction/vote
+// and draws them silently in the background, so this default is deliberately HIGH: it must sit well
+// above anything a well-meaning member does in a day (a heavy user posts+reacts maybe a few hundred
+// times) and only bite an automated spammer. Live-tunable from the dashboard Tokens panel (persisted
+// to token_policy.json); STIQ_TOKENS_PER_EPOCH overrides the default.
+const DEFAULT_TOKENS_PER_EPOCH = 1000;
 const TOKEN_POLICY_PATH = join(__dirname, 'token_policy.json');
 function loadTokenPolicy() {
   try {
@@ -40,8 +44,8 @@ function loadTokenPolicy() {
       if (Number.isInteger(p.tokensPerEpoch) && p.tokensPerEpoch > 0) return p.tokensPerEpoch;
     }
   } catch { /* fall through to env/default */ }
-  const n = parseInt(process.env.STIQ_TOKENS_PER_EPOCH ?? '50', 10);
-  return Number.isInteger(n) && n > 0 ? n : 50;
+  const n = parseInt(process.env.STIQ_TOKENS_PER_EPOCH ?? String(DEFAULT_TOKENS_PER_EPOCH), 10);
+  return Number.isInteger(n) && n > 0 ? n : DEFAULT_TOKENS_PER_EPOCH;
 }
 function saveTokenPolicy(n) {
   writeFileSync(TOKEN_POLICY_PATH, JSON.stringify({tokensPerEpoch: n}, null, 2) + '\n');
