@@ -9,6 +9,14 @@ export {
   buildStartConfig,
 } from './bridges';
 export {TorManager, requireTorTransport, type TorManagerOptions} from './TorManager';
+export {
+  deriveOnionAuth,
+  getActiveOnionAuth,
+  setActiveOnionAuth,
+  isValidAuthKeyBase32,
+  onionHostOf,
+  type OnionAuth,
+} from './onionAuth';
 export type {TorBackend} from './backend';
 
 import {TorManager, type TorManagerOptions} from './TorManager';

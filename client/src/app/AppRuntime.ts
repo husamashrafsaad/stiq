@@ -59,6 +59,7 @@ import {buildFeed, clearItemCache, toFeedItem, type Feed, type FeedItem} from '.
 import {publishPost, publishArticle, type Signer} from '../feed/compose';
 import {MediaSettingsStore} from '../media/mediaSettings';
 import {TorSettingsStore, type TorConnectionPrefs} from '../tor/torSettings';
+import {deriveOnionAuth, setActiveOnionAuth} from '../tor/onionAuth';
 import {BrowserSettingsStore} from '../browser/browserSettings';
 import {BrowserSessionStore} from '../browser/browserSession';
 import type {ImageMeta} from '../nostr/imeta';
@@ -1177,6 +1178,10 @@ export class AppRuntime {
     // blind posts encrypt/attribute under the current community's key — never a stale one after a
     // switch. (Replaces the pre-silo global loadCommunityKey(): master carries the key per-community.)
     setActiveCommunityKey(active?.communityKey ? decodeCommunityKey(active.communityKey) : null);
+    // Keep the active onion-auth reach credential (lever 2) in lock-step with the ACTIVE community
+    // too, so the Tor manager reconnects to the members-only onion with the current community's key.
+    // Null for a public onion. App.tsx reads getActiveOnionAuth() before (re)connecting.
+    setActiveOnionAuth(active ? deriveOnionAuth(active.relayUrl, active.onionAuthKey) : null);
     clearAuthorCache();
   }
 

@@ -138,9 +138,18 @@ function loadOrMintCommunityKey() {
 }
 const communityKeyB64 = loadOrMintCommunityKey();
 
-// Community code v3 carries the organizer npub (moderation trust root) AND the community key
-// (so members can attribute blind posts). v1/v2 clients ignore the trailing field.
-const communityCode   = 'stiq:community:3;' + RELAY_ONION + ';' + issuerPubKeyB64 + ';' + organizer.npub + ';' + communityKeyB64;
+// Shared Tor v3 onion client-auth private key (lever 2): the credential a member's device needs to
+// REACH the auth-gated relay onion. Provisioned by deploy/stiq-up.sh (RELAY_ONION_AUTH=1) and
+// passed in as env; empty ⇒ a public onion, so we emit a v3 code and no reach credential.
+const onionAuthKeyB32 = (process.env.STIQ_ONION_AUTH_KEY || '').trim();
+const hasOnionAuth = /^[A-Z2-7]{52}$/.test(onionAuthKeyB32);
+
+// Community code v3 carries the organizer npub (moderation trust root) AND the community key (so
+// members can attribute blind posts). v4 additionally carries the onion client-auth key (reach
+// credential). Older clients ignore trailing fields they don't understand.
+const communityCode = hasOnionAuth
+  ? 'stiq:community:4;' + RELAY_ONION + ';' + issuerPubKeyB64 + ';' + organizer.npub + ';' + communityKeyB64 + ';' + onionAuthKeyB32
+  : 'stiq:community:3;' + RELAY_ONION + ';' + issuerPubKeyB64 + ';' + organizer.npub + ';' + communityKeyB64;
 
 const pemText = readFileSync(PEM_PATH, 'utf8')
   .replace(/-----BEGIN PRIVATE KEY-----/, '')
@@ -184,6 +193,8 @@ function buildJoinCode(inviteCode) {
     i: inviteCode,
     ck: communityKeyB64, // shared community key — lets the member attribute blind posts
   };
+  // Onion client-auth reach credential (lever 2), present only when the relay onion is auth-gated.
+  if (hasOnionAuth) json.oa = onionAuthKeyB32;
   // Embed tag policy (compact keys) so new members get it from day one, before any relay sync.
   if (policy.communityTags.length > 0 || !policy.pinCommunityTags || !policy.allowMemberTags) {
     json.tp = {ct: policy.communityTags, pin: policy.pinCommunityTags, mem: policy.allowMemberTags};

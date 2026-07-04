@@ -109,4 +109,44 @@ describe('community bootstrap', () => {
     const parsed = parseCommunity(text);
     expect(parsed.ok && parsed.community.communityKey).toBeFalsy();
   });
+
+  it('v4 round-trips the shared onion client-auth key', () => {
+    const npub = 'npub1' + 'q'.repeat(58);
+    const ck = 'a2V5YjY0';
+    const authKey = 'A'.repeat(52); // 52-char base32 x25519 key
+    const text = encodeCommunity({
+      relayUrl: ONION,
+      issuerPublicKey: ISSUER,
+      organizerNpub: npub,
+      communityKey: ck,
+      onionAuthKey: authKey,
+    });
+    expect(text.startsWith('stiq:community:4;')).toBe(true);
+    const parsed = parseCommunity(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.community.communityKey).toBe(ck);
+      expect(parsed.community.onionAuthKey).toBe(authKey);
+    }
+  });
+
+  it('falls back to a v3 code when the auth key is absent', () => {
+    const npub = 'npub1' + 'q'.repeat(58);
+    const ck = 'a2V5YjY0';
+    const text = encodeCommunity({
+      relayUrl: ONION,
+      issuerPublicKey: ISSUER,
+      organizerNpub: npub,
+      communityKey: ck,
+    });
+    expect(text.startsWith('stiq:community:3;')).toBe(true);
+    expect(parseCommunity(text).ok).toBe(true);
+  });
+
+  it('rejects a v4 code whose onion auth key is malformed', () => {
+    const npub = 'npub1' + 'q'.repeat(58);
+    const ck = 'a2V5YjY0';
+    const parsed = parseCommunity(`stiq:community:4;${ONION};${ISSUER};${npub};${ck};not-base32`);
+    expect(parsed.ok).toBe(false);
+  });
 });
