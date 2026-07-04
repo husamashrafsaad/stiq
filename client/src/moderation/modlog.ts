@@ -22,11 +22,15 @@ import {eventGroupId, groupState, GroupKind} from '../channels/groups';
 import {safeNpubEncode} from '../util/npub';
 import {filterFeed, moderatorMutedAuthors} from './filter';
 import {advisoryActionOf, advisoryOverlay} from './advisory';
-import {resolveAuthorPubkey} from '../blind/identity';
+import {resolveAuthorPubkey, isUnattributedBlindPost} from '../blind/identity';
 import {KIND_VOICE_MESSAGE} from '../feed/voice';
 
 export type ModAction = 'hide' | 'restore' | 'lock' | 'unlock' | 'retag' | 'pin' | 'unpin' | 'ban' | 'unban';
 export type ModTargetType = 'post' | 'comment' | 'user';
+
+export const UNATTRIBUTED_REASON = 'Auto-removed: no member signature (unattributable)';
+/** reportType flair; a STRUCTURAL removal (no member to reinstate) → detail sheet hides Restore. */
+export const UNATTRIBUTED_REPORT_TYPE = 'unattributable';
 
 export interface ModLogEntry {
   /** Stable id for list keys (the action event id + target). */
@@ -269,6 +273,32 @@ export function buildModLog(
     if (seen.has(m.post.id)) continue;
     seen.add(m.post.id);
     entries.push(hiddenContentEntry(store, m.post, m.report));
+  }
+
+  // 6. Unattributable blind posts/comments — a token was spent but no valid, member-signed
+  // attestation backs the event (patched client stripping/forging `stiq_attr` to evade ban-author).
+  // Conforming clients hide these from the feed/thread; surface them here as automatic (no-moderator)
+  // hides so a moderator can still see the content. Structural removal — NO targetAuthorPubkey (the
+  // absence of a resolvable author is the point) and no member to reinstate. Only judged once the
+  // community key is loaded (isUnattributedBlindPost defers otherwise).
+  for (const ev of candidates) {
+    if (seen.has(ev.id)) continue;
+    if (!isUnattributedBlindPost(ev)) continue;
+    seen.add(ev.id);
+    entries.push({
+      key: `unattr:${ev.id}`,
+      action: 'hide',
+      targetType: ev.kind === Kind.Comment || isStiqComment(ev) ? 'comment' : 'post',
+      target: ev.id,
+      targetContent: ev.content,
+      moderatorPubkey: '',
+      moderatorNpub: '',
+      timestamp: ev.created_at,
+      reason: UNATTRIBUTED_REASON,
+      reportType: UNATTRIBUTED_REPORT_TYPE,
+      where: resolveWhere(store, ev),
+      auto: true,
+    });
   }
 
   entries.sort((a, b) => b.timestamp - a.timestamp);

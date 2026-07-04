@@ -27,7 +27,7 @@ import {
   setActiveCommunityKey,
   decodeCommunityKey,
 } from '../blind/communityKey';
-import {clearAuthorCache, resolveAuthorPubkey} from '../blind/identity';
+import {clearAuthorCache, resolveAuthorPubkey, isUnattributedBlindPost} from '../blind/identity';
 import {runTokenDraw} from '../blind/drawExchange';
 import {currentEpoch} from '../blind/protocol';
 import {RealBlindRsa} from '../onboarding/blindrsaReal';
@@ -1689,7 +1689,7 @@ export class AppRuntime {
   private moderatedThread(rootId: string): {visible: CommentNode[]; hidden: CommentNode[]} {
     const tree = buildThread(this.deps.store, rootId);
     const modHides = moderatorHides(this.deps.store, this.moderatorNpubs());
-    return partitionThread(tree, ev => isModeratorHidden(ev, modHides));
+    return partitionThread(tree, ev => isModeratorHidden(ev, modHides) || isUnattributedBlindPost(ev));
   }
 
   // ── Moderator-global actions (Phase C) ────────────────────────────────────────────────

@@ -2,7 +2,17 @@ import {generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
 import {nip19} from 'nostr-tools';
 import {InMemoryEventStore} from '../nostr/store';
 import {clearAuthorCache} from '../blind/identity';
-import {buildModLog, filterModLog, moderatorsInLog} from './modlog';
+import {
+  buildModLog,
+  filterModLog,
+  moderatorsInLog,
+  UNATTRIBUTED_REASON,
+  UNATTRIBUTED_REPORT_TYPE,
+} from './modlog';
+import {toBlindEvent, assembleBlindEvent} from '../blind/blindPost';
+import {mintGroupKey} from '../channels/groupCrypto';
+import {setActiveCommunityKey} from '../blind/communityKey';
+import type {Token} from '../blind/wallet';
 
 const modPub = getPublicKey(generateSecretKey());
 const modNpub = nip19.npubEncode(modPub);
@@ -393,5 +403,51 @@ describe('filterModLog — new action types', () => {
 
     const log = buildModLog(store, mods);
     expect(filterModLog(log, {search: 'insight'}).map(e => e.target)).toEqual(['P3']);
+  });
+});
+
+describe('buildModLog — unattributable blind posts (anonymization enforcement)', () => {
+  const communityKey = mintGroupKey();
+  const token: Token = {token: Uint8Array.of(1), sig: Uint8Array.of(2)};
+  const authorSk = generateSecretKey();
+
+  beforeEach(() => setActiveCommunityKey(communityKey));
+  afterEach(() => setActiveCommunityKey(null));
+
+  function unattrBlind(content: string, kind = 1): Event {
+    return assembleBlindEvent({kind, created_at: 100, tags: [], content}, [token], generateSecretKey(), 'garbage');
+  }
+
+  it('surfaces an unattributable post as an automatic structural hide', () => {
+    const store = new InMemoryEventStore();
+    const ev = unattrBlind('anonymous spoof');
+    store.save(ev);
+
+    const entry = buildModLog(store, mods).find(e => e.target === ev.id);
+    expect(entry).toBeDefined();
+    expect(entry?.auto).toBe(true);
+    expect(entry?.action).toBe('hide');
+    expect(entry?.reason).toBe(UNATTRIBUTED_REASON);
+    expect(entry?.reportType).toBe(UNATTRIBUTED_REPORT_TYPE);
+    expect(entry?.targetContent).toBe('anonymous spoof');
+    expect(entry?.moderatorNpub).toBe('');
+    // The absence of a resolvable author is the point — no targetAuthorPubkey.
+    expect(entry?.targetAuthorPubkey).toBeUndefined();
+  });
+
+  it('classifies an unattributable kind-1111 as a comment', () => {
+    const store = new InMemoryEventStore();
+    const ev = unattrBlind('anon comment', 1111);
+    store.save(ev);
+    expect(buildModLog(store, mods).find(e => e.target === ev.id)?.targetType).toBe('comment');
+  });
+
+  it('does NOT list a properly attributed blind post', () => {
+    const store = new InMemoryEventStore();
+    const ev = toBlindEvent({kind: 1, created_at: 100, tags: [], content: 'legit'}, [token], authorSk, communityKey, {
+      name: 'alice',
+    });
+    store.save(ev);
+    expect(buildModLog(store, mods).find(e => e.target === ev.id)).toBeUndefined();
   });
 });

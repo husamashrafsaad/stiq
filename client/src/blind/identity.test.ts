@@ -1,8 +1,8 @@
 import {generateSecretKey, getPublicKey} from 'nostr-tools/pure';
 import {nip19} from 'nostr-tools';
-import {resolveAuthor, resolveAuthorPubkey, clearAuthorCache} from './identity';
+import {resolveAuthor, resolveAuthorPubkey, clearAuthorCache, isUnattributedBlindPost} from './identity';
 import {setActiveCommunityKey} from './communityKey';
-import {toBlindEvent} from './blindPost';
+import {toBlindEvent, assembleBlindEvent} from './blindPost';
 import {mintGroupKey} from '../channels/groupCrypto';
 import {advisoryOverlay, buildLogUser} from '../moderation/advisory';
 import {filterFeed} from '../moderation/filter';
@@ -69,5 +69,54 @@ describe('blind-post identity resolution + moderation', () => {
     const {moderationLog} = filterFeed([p1], [logUser], [modNpub], undefined, overlay);
     // The post is not dropped — it is present, just in the log rather than the feed.
     expect(moderationLog.map(e => e.post.id)).toContain(p1.id);
+  });
+});
+
+describe('isUnattributedBlindPost — patched-client anonymization enforcement', () => {
+  beforeEach(() => {
+    clearAuthorCache();
+    setActiveCommunityKey(communityKey);
+  });
+  afterAll(() => setActiveCommunityKey(null));
+
+  /** A blind post spending a token but carrying a garbage (undecryptable) attribution. */
+  function garbageAttrPost(content: string): Event {
+    return assembleBlindEvent(
+      {kind: 1, created_at: 1000, tags: [], content},
+      [token],
+      generateSecretKey(),
+      'garbage',
+    );
+  }
+
+  it('a valid member-signed attestation is NOT flagged', () => {
+    const ev = blindPostBy(authorSk, 'legit');
+    expect(isUnattributedBlindPost(ev)).toBe(false);
+  });
+
+  it('a garbage stiq_attr IS flagged', () => {
+    expect(isUnattributedBlindPost(garbageAttrPost('spoof'))).toBe(true);
+  });
+
+  it('a stripped stiq_attr (no attribution tag at all) IS flagged', () => {
+    const ev = assembleBlindEvent(
+      {kind: 1, created_at: 1000, tags: [], content: 'no attr'},
+      [token],
+      generateSecretKey(),
+      '',
+    );
+    expect(isUnattributedBlindPost(ev)).toBe(true);
+  });
+
+  it('a non-token (non-blind) post is NOT flagged', () => {
+    const plain = finalizeEvent({kind: 1, created_at: 1000, tags: [], content: 'plain'}, authorSk);
+    expect(isUnattributedBlindPost(plain)).toBe(false);
+  });
+
+  it('defers (returns false) when the community key is not loaded', () => {
+    const ev = garbageAttrPost('spoof');
+    clearAuthorCache();
+    setActiveCommunityKey(null);
+    expect(isUnattributedBlindPost(ev)).toBe(false);
   });
 });

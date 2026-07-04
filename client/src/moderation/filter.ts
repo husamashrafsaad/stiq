@@ -20,7 +20,7 @@ import {isStiqComment} from '../feed/comments';
 import {KIND_VOICE_MESSAGE} from '../feed/voice';
 import {autoHiddenPosts, type AutoModConfig} from './autoModeration';
 import {advisoryOverlay, type AdvisoryOverlay} from './advisory';
-import {resolveAuthorPubkey} from '../blind/identity';
+import {resolveAuthorPubkey, isUnattributedBlindPost} from '../blind/identity';
 
 export interface ModerationEntry {
   /** The hidden post. */
@@ -241,6 +241,10 @@ export function buildModeratedFeed(
   const reports = store.query({kinds: [Kind.Report]});
   const advisory = advisoryOverlay(reports, pk => isModerator(pk, npubs));
   const feed = filterFeed(posts, reports, npubs, moderatorMutedAuthors(store, npubs), advisory);
+  // Drop unattributable blind posts (token spent but no member-signed attestation) — a patched
+  // client evading ban-author. They surface in the Mod Log via buildModLog. Deferred when the
+  // community key isn't loaded (isUnattributedBlindPost returns false), so a legit feed isn't emptied.
+  feed.visible = feed.visible.filter(p => !isUnattributedBlindPost(p));
   if (autoCfg) {
     const auto = autoHiddenPosts(store, autoCfg, npubs);
     const banned = autoCfg.bannedAuthors;

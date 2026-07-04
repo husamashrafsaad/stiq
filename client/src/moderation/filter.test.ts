@@ -3,6 +3,11 @@ import {nip19} from 'nostr-tools';
 import {filterFeed, buildModeratedFeed} from './filter';
 import * as moderatorsModule from './moderators';
 import {InMemoryEventStore} from '../nostr/store';
+import {toBlindEvent, assembleBlindEvent} from '../blind/blindPost';
+import {mintGroupKey} from '../channels/groupCrypto';
+import {setActiveCommunityKey} from '../blind/communityKey';
+import {clearAuthorCache} from '../blind/identity';
+import type {Token} from '../blind/wallet';
 
 function post(id: string, createdAt: number): Event {
   return {id, pubkey: 'author', created_at: createdAt, kind: 1, tags: [], content: id, sig: 's'};
@@ -129,6 +134,60 @@ describe('buildModeratedFeed', () => {
     const {visible, moderationLog} = buildModeratedFeed(store, mods);
     expect(visible.map(p => p.id)).toEqual(['A']);
     expect(moderationLog.map(e => e.post.id)).toEqual(['B']);
+  });
+});
+
+describe('buildModeratedFeed — unattributable blind posts (anonymization enforcement)', () => {
+  const communityKey = mintGroupKey();
+  const token: Token = {token: Uint8Array.of(1), sig: Uint8Array.of(2)};
+  const authorSk = generateSecretKey();
+
+  afterEach(() => {
+    clearAuthorCache();
+    setActiveCommunityKey(null);
+  });
+
+  it('drops an unattributable blind post, keeps attributed + plain ones', () => {
+    clearAuthorCache();
+    setActiveCommunityKey(communityKey);
+    const store = new InMemoryEventStore();
+    const plain = post('P', 300);
+    const attributed = toBlindEvent(
+      {kind: 1, created_at: 200, tags: [], content: 'legit'},
+      [token],
+      authorSk,
+      communityKey,
+      {name: 'alice'},
+    );
+    const unattr = assembleBlindEvent(
+      {kind: 1, created_at: 100, tags: [], content: 'spoof'},
+      [token],
+      generateSecretKey(),
+      'garbage',
+    );
+    store.save(plain);
+    store.save(attributed);
+    store.save(unattr);
+    const {visible} = buildModeratedFeed(store, mods);
+    const ids = visible.map(p => p.id);
+    expect(ids).toContain('P');
+    expect(ids).toContain(attributed.id);
+    expect(ids).not.toContain(unattr.id);
+  });
+
+  it('keeps the unattributable post when the community key is unloaded (defer)', () => {
+    clearAuthorCache();
+    setActiveCommunityKey(null);
+    const store = new InMemoryEventStore();
+    const unattr = assembleBlindEvent(
+      {kind: 1, created_at: 100, tags: [], content: 'spoof'},
+      [token],
+      generateSecretKey(),
+      'garbage',
+    );
+    store.save(unattr);
+    const {visible} = buildModeratedFeed(store, mods);
+    expect(visible.map(p => p.id)).toContain(unattr.id);
   });
 });
 

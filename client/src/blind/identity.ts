@@ -62,6 +62,21 @@ export function resolveAuthorPubkey(event: {id: string; pubkey: string; tags: st
   return resolveAuthor(event).pubkey;
 }
 
+/**
+ * True iff `event` is a blind post (it spent a token) whose attribution does NOT resolve to a real
+ * member — a token was spent but no valid, member-signed attestation backs the post. That is a
+ * patched client publishing under a throwaway key with the `stiq_attr` tag stripped or forged, so the
+ * post can't be tied to (or moderated by) any npub. Conforming clients hide such content + log it.
+ *
+ * ONLY judged once the active community key is loaded: without it we can't tell a stripped attribution
+ * from one we simply can't decrypt yet, so return false (defer) rather than wrongly flag a legit post.
+ */
+export function isUnattributedBlindPost(event: {id: string; pubkey: string; tags: string[][]}): boolean {
+  if (!isBlindPost(event)) return false;
+  if (!getActiveCommunityKey()) return false;
+  return !resolveAuthor(event).blind;
+}
+
 /** Clear the resolver cache (e.g. after the community key changes on re-enrollment). */
 export function clearAuthorCache(): void {
   _cache.clear();

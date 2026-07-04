@@ -31,6 +31,7 @@ import {
   type ModLogEntry,
   type ModAction,
   type ModTargetType,
+  UNATTRIBUTED_REPORT_TYPE,
 } from '../../moderation/modlog';
 import {decodeNameHeader} from '../../profile/displayName';
 import type {GradientSpec} from '../../media/gradient';
@@ -147,6 +148,8 @@ interface Row {
   targetType: ModTargetType;
   targetAuthorPubkey?: string;
   action: ModAction;
+  /** Structural removal (no member-signed attestation) — no member to reinstate, so hide Restore. */
+  unattributable: boolean;
 }
 
 /** Map an action + target type to its glyph, human label, filter category and status. */
@@ -267,6 +270,7 @@ export function buildRows(
       targetType: e.targetType,
       targetAuthorPubkey: e.targetAuthorPubkey,
       action: e.action,
+      unattributable: e.reportType === UNATTRIBUTED_REPORT_TYPE,
     };
   });
 }
@@ -582,7 +586,7 @@ function DetailSheetBody({
               <Text style={s.modCardName}>{row.modName}</Text>
               <Text style={s.modCardSub}>{`Moderator · ${row.at} ago`}</Text>
             </View>
-            {isModerator && onRestore && row.action === 'hide' && (
+            {isModerator && onRestore && row.action === 'hide' && !row.unattributable && (
               <Pressable
                 hitSlop={8}
                 onPress={() => onRestore(row.target, row.targetType, row.targetAuthorPubkey)}
