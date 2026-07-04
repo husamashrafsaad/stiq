@@ -549,11 +549,16 @@ async function drawTokensForMember(payload) {
   if (!credToken || !credSig || !Array.isArray(blinded) || blinded.length === 0) {
     return {error: 'malformed draw request'};
   }
+  // Absolute per-request cap — checked BEFORE the per-entry base64 scan so an oversized `blinded`
+  // array can't force O(n) validation work. `cap` names the largest batch a client may request right
+  // now: an up-to-date client re-draws that many instead of failing, so lowering TOKENS_PER_EPOCH
+  // (e.g. below the client's DRAW_BATCH) shrinks the draw rather than BRICKING the wallet. Older
+  // clients ignore the extra field and see only the error, exactly as before.
+  if (blinded.length > TOKENS_PER_EPOCH) {
+    return {error: `draw at most ${TOKENS_PER_EPOCH} tokens per request`, cap: TOKENS_PER_EPOCH};
+  }
   if (!blinded.every(b => typeof b === 'string' && b.length > 0 && b.length <= 8192 && BASE64_RE.test(b))) {
     return {error: 'malformed draw request'};
-  }
-  if (blinded.length > TOKENS_PER_EPOCH) {
-    return {error: `draw at most ${TOKENS_PER_EPOCH} tokens per request`};
   }
   const tokenBuf = Buffer.from(credToken, 'base64');
   if (!(await verifyCredential(tokenBuf, Buffer.from(credSig, 'base64')))) {
@@ -576,7 +581,13 @@ async function drawTokensForMember(payload) {
   const state = epState(perCred[ep]);
   const already = state.seen.includes(reqHash);
   if (!already && state.used + blinded.length > TOKENS_PER_EPOCH) {
-    return {error: `epoch token limit reached (${TOKENS_PER_EPOCH}/epoch)`};
+    // Report how many tokens this credential may STILL draw this epoch (0 once the quota is spent).
+    // A cap-aware client re-draws exactly `cap` and stops when it hits 0 — so a member who already
+    // drew part of their allowance tops up the remainder instead of getting a hard rejection.
+    return {
+      error: `epoch token limit reached (${TOKENS_PER_EPOCH}/epoch)`,
+      cap: Math.max(0, TOKENS_PER_EPOCH - state.used),
+    };
   }
   // Deterministic: re-signing an already-answered request yields the identical signatures.
   const sigs = [];

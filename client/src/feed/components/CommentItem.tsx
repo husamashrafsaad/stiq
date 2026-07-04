@@ -8,7 +8,7 @@
 import React, {useState} from 'react';
 import {Modal, Pressable, StyleSheet, Text, View} from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
-import {nip19} from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 import type {CommentNode} from '../thread';
 import {colors} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';

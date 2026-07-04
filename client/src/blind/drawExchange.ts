@@ -25,6 +25,12 @@
  *     so it processes (and charges the quota for) the draw exactly once no matter how many times we
  *     resend.
  *
+ * QUOTA CAP: if the organizer's per-epoch allowance is smaller than the batch we asked for (an
+ * operator lowered the community's token quota below the draw batch), it replies with a `cap` — the
+ * largest batch this credential may still draw. We re-blind that many and retry, so a low quota
+ * shrinks the draw instead of BRICKING the wallet; a cap of 0 (allowance spent) resolves to an empty
+ * draw, never an error.
+ *
  * Mirrors onboarding/exchange.ts (same dedicated-socket + PoW + NIP-44 mailbox pattern).
  */
 import {finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event} from 'nostr-tools/pure';
@@ -96,6 +102,10 @@ interface DrawRequestPayload {
 interface DrawResponsePayload {
   sigs?: string[]; // base64 blind signatures, aligned with `blinded`
   error?: string;
+  // Set alongside `error` when the request exceeded the per-epoch allowance: the largest batch this
+  // credential may still draw right now. The client re-draws `cap` tokens instead of failing, so
+  // lowering the community's token quota below the draw batch can never brick the wallet.
+  cap?: number;
 }
 
 /** One blinded token plus the state needed to unblind the organizer's signature. */
@@ -122,7 +132,27 @@ interface DrawSession {
 type AttemptOutcome =
   | {kind: 'ok'; tokens: Token[]}
   | {kind: 'error'; error: string} // fatal (organizer rejected / relay rejected) — stop retrying
-  | {kind: 'retry'; error: string}; // transient (timeout / socket died) — try a fresh socket
+  | {kind: 'retry'; error: string} // transient (timeout / socket died) — try a fresh socket
+  | {kind: 'cap'; cap: number}; // organizer's per-epoch allowance — re-blind a smaller batch, retry
+
+/**
+ * When the organizer rejects a draw for exceeding the per-epoch quota, recover the allowance so we
+ * can re-draw a smaller batch instead of failing. Prefer the structured `cap` field; fall back to
+ * the integer in the legacy error text so an up-to-date client self-heals even against an organizer
+ * that predates the field (federated communities run mixed versions). Returns null for any other
+ * error — a real failure (bad credential, malformed request) that a smaller re-draw can't fix.
+ */
+function capFromResponse(data: DrawResponsePayload): number | null {
+  if (typeof data.cap === 'number' && Number.isFinite(data.cap)) return Math.max(0, Math.floor(data.cap));
+  const msg = data.error ?? '';
+  // "draw at most N tokens per request" (absolute cap) or "epoch token limit reached (N/epoch)".
+  const m = /at most (\d+)/.exec(msg) ?? /\((\d+)\/epoch\)/.exec(msg);
+  if (m) {
+    const n = parseInt(m[1]!, 10);
+    if (Number.isFinite(n)) return Math.max(0, n);
+  }
+  return null;
+}
 
 /** Blind `count` tokens and mine one signed draw request; reused verbatim by every attempt. */
 async function prepareSession(opts: DrawOptions, organizerPubkey: string): Promise<DrawSession> {
@@ -209,8 +239,12 @@ function runOneAttempt(session: DrawSession, socket: RelaySocket, timeoutMs: num
       } catch {
         return; // not addressed to us / undecryptable — keep waiting
       }
-      // An organizer-signed error (bad credential, epoch cap) won't change on retry — surface it.
-      if (data.error) return done({kind: 'error', error: data.error});
+      // An organizer-signed error won't change on a same-size retry. A per-epoch CAP, though, is
+      // recoverable: re-blind a smaller batch (handled by runTokenDraw). Any other error is fatal.
+      if (data.error) {
+        const cap = capFromResponse(data);
+        return done(cap !== null ? {kind: 'cap', cap} : {kind: 'error', error: data.error});
+      }
       const sigs = data.sigs;
       if (!sigs || sigs.length !== session.items.length) return; // malformed — keep waiting
       try {
@@ -258,34 +292,58 @@ export async function runTokenDraw(opts: DrawOptions): Promise<DrawResult> {
   const attempts = Math.max(1, opts.attempts ?? DEFAULT_ATTEMPTS);
   const backoffMs = opts.backoffMs ?? DEFAULT_BACKOFF_MS;
 
-  // Build the request + reply key ONCE; every attempt replays them (see the module header).
-  const session = await prepareSession(opts, organizerPubkey);
+  // The batch shrinks if the organizer reports a smaller per-epoch allowance (`cap`): we re-blind and
+  // retry at the permitted size rather than fail, so lowering the community's token quota below the
+  // draw batch can never permanently empty a member's wallet. Bounded (each shrink is strict, capped
+  // at MAX_CAP_ADJUSTMENTS) so a legacy or misbehaving organizer can't spin this loop.
+  const MAX_CAP_ADJUSTMENTS = 3;
+  let count = opts.count;
 
-  let lastError = 'the organizer did not respond in time';
-  for (let i = 0; i < attempts; i++) {
-    let socket: RelaySocket;
-    try {
-      socket = opts.connect();
-    } catch (e) {
-      // Tor dropped between attempts — treat as transient and give the next attempt a chance.
-      lastError = `could not open a relay connection: ${(e as Error)?.message ?? e}`;
-      if (i < attempts - 1) await sleep(backoffMs);
-      continue;
-    }
-    let outcome: AttemptOutcome;
-    try {
-      outcome = await runOneAttempt(session, socket, timeoutMs);
-    } finally {
+  for (let capAdjustments = 0; ; capAdjustments++) {
+    // Build the request + reply key ONCE per batch size; every socket attempt replays them (header).
+    const session = await prepareSession({...opts, count}, organizerPubkey);
+
+    let lastError = 'the organizer did not respond in time';
+    let cap: number | null = null;
+    for (let i = 0; i < attempts; i++) {
+      let socket: RelaySocket;
       try {
-        socket.close();
-      } catch {
-        /* already closed */
+        socket = opts.connect();
+      } catch (e) {
+        // Tor dropped between attempts — treat as transient and give the next attempt a chance.
+        lastError = `could not open a relay connection: ${(e as Error)?.message ?? e}`;
+        if (i < attempts - 1) await sleep(backoffMs);
+        continue;
       }
+      let outcome: AttemptOutcome;
+      try {
+        outcome = await runOneAttempt(session, socket, timeoutMs);
+      } finally {
+        try {
+          socket.close();
+        } catch {
+          /* already closed */
+        }
+      }
+      if (outcome.kind === 'ok') return {ok: true, tokens: outcome.tokens};
+      if (outcome.kind === 'error') return {ok: false, error: outcome.error};
+      if (outcome.kind === 'cap') {
+        cap = outcome.cap; // no point retrying the same over-quota batch — re-blind a smaller one
+        break;
+      }
+      lastError = outcome.error;
+      if (i < attempts - 1) await sleep(backoffMs);
     }
-    if (outcome.kind === 'ok') return {ok: true, tokens: outcome.tokens};
-    if (outcome.kind === 'error') return {ok: false, error: outcome.error};
-    lastError = outcome.error;
-    if (i < attempts - 1) await sleep(backoffMs);
+
+    if (cap === null) return {ok: false, error: lastError, timedOut: true};
+
+    // Draw only what the epoch allowance permits. Nothing left (quota spent) — or a cap that can't
+    // shrink the batch, or too many adjustments — resolves to an empty draw: a valid result, NOT a
+    // failure the caller should surface or endlessly retry.
+    const newCount = Math.min(count, Math.max(0, cap));
+    if (newCount <= 0 || newCount >= count || capAdjustments >= MAX_CAP_ADJUSTMENTS) {
+      return {ok: true, tokens: []};
+    }
+    count = newCount; // loop: re-blind `count` tokens and try again at the permitted size
   }
-  return {ok: false, error: lastError, timedOut: true};
 }

@@ -17,7 +17,8 @@ import type {ChannelMetadata} from '../channels';
 import {GradientMaker} from '../../ui/GradientMaker';
 import {randomGradient, type GradientSpec} from '../../media/gradient';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
-import {ReactionPicker, DEFAULT_REACTION_PALETTE} from './ReactionPicker';
+import {BackButton} from '../../ui/BackButton';
+import {ReactionSlots} from './ReactionPicker';
 import {colors, radius, type as typeScale, weight} from '../../ui/theme';
 
 export type NewSpaceKind = 'channel' | 'group';
@@ -89,8 +90,8 @@ export function CreateChannel({onCreate, managedAvailable = false, onBack}: Crea
   const [spaceType, setSpaceType] = useState<SpaceType>('public');
   const [grad, setGrad] = useState<GradientSpec>(() => randomGradient());
   // Allowed one-tap reactions — CHANNELS only (public + private channel). Groups/DMs react with any
-  // emoji from the ⋯ menu, so this set is not used for them. Pre-seeded with the default palette.
-  const [reactions, setReactions] = useState<string[]>(() => [...DEFAULT_REACTION_PALETTE]);
+  // emoji from the ⋯ menu, so this set is not used for them. Starts empty — the admin fills the slots.
+  const [reactions, setReactions] = useState<string[]>([]);
 
   const selected = TYPES.find(t => t.type === spaceType) ?? TYPES[0]!;
   // Channels + the private channel carry an admin-configured one-tap reaction set; the group chat
@@ -120,16 +121,14 @@ export function CreateChannel({onCreate, managedAvailable = false, onBack}: Crea
     setName('');
     setAbout('');
     setGrad(randomGradient());
-    setReactions([...DEFAULT_REACTION_PALETTE]);
+    setReactions([]);
   };
 
   return (
     <View style={s.flex}>
       {onBack && (
         <View style={s.backBar}>
-          <Pressable onPress={onBack} accessibilityLabel="back-to-channels" hitSlop={6}>
-            <Text style={s.backLink}>‹ Channels</Text>
-          </Pressable>
+          <BackButton label="Channels" onPress={onBack} size="sm" style={s.backNav} />
         </View>
       )}
 
@@ -183,16 +182,16 @@ export function CreateChannel({onCreate, managedAvailable = false, onBack}: Crea
           <GradientMaker value={grad} onChange={setGrad} previewSize={84} />
         </View>
 
-        {/* Reactions — CHANNELS only: the admin types the emoji set; members one-tap them on posts.
+        {/* Reactions — CHANNELS only: the admin fills the emoji slots; members one-tap them on posts.
             Groups/DMs react with any emoji from the ⋯ menu, so no set is configured here. */}
         {isChannelType && (
           <>
             <Text style={s.eyebrow}>REACTIONS</Text>
             <View style={s.card}>
               <Text style={s.reactionHint}>
-                Tap the emoji you want as one-tap reactions on every post. None selected = no reactions.
+                Fill a slot with any emoji to offer it as a one-tap reaction on every post. Empty slots = no reactions.
               </Text>
-              <ReactionPicker value={reactions} onChange={setReactions} />
+              <ReactionSlots value={reactions} onChange={setReactions} />
             </View>
           </>
         )}
@@ -239,7 +238,7 @@ export function CreateChannel({onCreate, managedAvailable = false, onBack}: Crea
 const s = StyleSheet.create({
   flex: {flex: 1},
   backBar: {borderBottomWidth: 1, borderBottomColor: colors.border},
-  backLink: {color: colors.accent, fontSize: 14, fontWeight: weight.semibold, paddingVertical: 9, paddingHorizontal: 12},
+  backNav: {paddingVertical: 8, paddingHorizontal: 12},
 
   root: {padding: 16, paddingBottom: 28, gap: 0},
   title: {color: colors.textPrimary, fontSize: 21, fontWeight: weight.bold, marginBottom: 4},

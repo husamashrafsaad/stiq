@@ -6,7 +6,7 @@
  * Tapping the card calls onOpen with the resolved event ID.
  */
 import React from 'react';
-import {nip19} from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 import {RefEmbed, embedFromSummary} from '../feed/components/RefEmbed';
 
 export interface NostrEventSummary {

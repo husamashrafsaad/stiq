@@ -112,9 +112,11 @@ export function arrangeFeed(
   ranking?: RankingConfig,
 ): FeedItem[] {
   const selected = view.tags ?? [];
+  // OR semantics: a post is kept when it carries ANY of the selected tags (a union), not all of
+  // them. Selecting more tags widens the feed rather than narrowing it to the intersection.
   const filtered =
     selected.length > 0
-      ? items.filter(item => selected.every(t => item.tags.includes(t)))
+      ? items.filter(item => selected.some(t => item.tags.includes(t)))
       : items;
   return sortFeed(filtered, view.sort, now, ranking);
 }

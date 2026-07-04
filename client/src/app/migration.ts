@@ -17,7 +17,7 @@
  *    non-reconstructable state — ARE migrated.)
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import {nip19} from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 import {KeyStore, type SecureStorage} from '../keys/keystore';
 import {namespacedSkItem} from '../keys/keystore';
 import {KeyRing, newSlotId} from '../keys/keyRing';

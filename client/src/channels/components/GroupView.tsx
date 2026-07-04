@@ -21,7 +21,7 @@ import {
 } from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
 import type {Event} from 'nostr-tools/pure';
-import {nip19} from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 import type {GroupMeta} from '../groups';
 import type {PostInteractions} from '../interactions';
 import type {GradientSpec} from '../../media/gradient';

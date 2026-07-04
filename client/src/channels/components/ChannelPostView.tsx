@@ -19,6 +19,7 @@ import {countComments} from '../../feed/thread';
 import type {NostrEventSummary} from '../../ui/NostrLinkPreview';
 import type {GradientSpec} from '../../media/gradient';
 import {GradientAvatar} from '../../ui/GradientAvatar';
+import {BackButton} from '../../ui/BackButton';
 import {decodeNameHeader} from '../../profile/displayName';
 import {colors} from '../../ui/theme';
 import {CommentComposer} from '../../feed/components/CommentComposer';
@@ -185,9 +186,7 @@ export function ChannelPostView({
   return (
     <View style={s.root}>
       <View style={s.backRow}>
-        <Pressable onPress={onBack} hitSlop={8}>
-          <Text style={s.backText}>‹ {channelName}</Text>
-        </Pressable>
+        <BackButton label={channelName} onPress={onBack} size="sm" style={s.backNav} />
       </View>
 
       <ScrollView style={s.flex} contentContainerStyle={s.content}>
@@ -259,7 +258,7 @@ const s = StyleSheet.create({
 
   // Back link
   backRow: {borderBottomWidth: 1, borderBottomColor: colors.border},
-  backText: {color: colors.accent, fontSize: 14, fontWeight: '600', paddingHorizontal: 12, paddingTop: 9, paddingBottom: 8},
+  backNav: {paddingHorizontal: 12, paddingVertical: 8},
 
   // The post
   post: {paddingHorizontal: 16, paddingVertical: 15, borderBottomWidth: 1, borderBottomColor: colors.border},

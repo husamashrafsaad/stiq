@@ -6,7 +6,7 @@
  *
  * Pure functions over the EventStore — no UI, fully unit-testable.
  */
-import {nip19} from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 import type {Event} from 'nostr-tools/pure';
 import {Kind} from '../nostr/events';
 import type {EventStore} from '../nostr/store';

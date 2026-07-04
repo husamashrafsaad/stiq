@@ -12,7 +12,7 @@ import React, {useState} from 'react';
 import {Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {GradientMaker} from '../../ui/GradientMaker';
-import {ReactionPicker} from './ReactionPicker';
+import {ReactionSlots} from './ReactionPicker';
 import {gradientFromSeed, type GradientSpec} from '../../media/gradient';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 
@@ -136,14 +136,14 @@ export function EditChannelModal({
             </Pressable>
           )}
 
-          {/* Reactions — CHANNELS only: the admin types the emoji set. Groups/DMs react via the ⋯
+          {/* Reactions — CHANNELS only: the admin fills the emoji slots. Groups/DMs react via the ⋯
               any-emoji menu, so the field is hidden for them. */}
           {showReactions && (
           <View style={s.reactionBlock}>
             <Text style={s.switchLabel}>Reactions</Text>
-            <Text style={s.switchHint}>Tap the emoji you want as one-tap reactions on every post.</Text>
+            <Text style={s.switchHint}>Fill a slot with any emoji to use as a one-tap reaction on every post.</Text>
             <View style={s.reactionPicker}>
-              <ReactionPicker value={reactions} onChange={setReactions} />
+              <ReactionSlots value={reactions} onChange={setReactions} />
             </View>
           </View>
           )}

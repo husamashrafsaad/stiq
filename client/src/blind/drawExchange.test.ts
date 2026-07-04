@@ -59,6 +59,29 @@ function craftResponse(orgSk: Uint8Array, request: any, firstSigByte = 100) {
   return {payload, event};
 }
 
+/** Craft an organizer error/cap response (an over-quota rejection) addressed to the reply key. */
+function craftErrorResponse(orgSk: Uint8Array, request: any, body: {error: string; cap?: number}) {
+  const reqConvKey = nip44.utils.getConversationKey(orgSk, request.pubkey);
+  const payload = JSON.parse(nip44.decrypt(request.content, reqConvKey)) as {replyPubkey: string};
+  const respConvKey = nip44.utils.getConversationKey(orgSk, payload.replyPubkey);
+  return finalizeEvent(
+    {
+      kind: KIND_DRAW_RESPONSE,
+      created_at: Math.floor(Date.now() / 1000),
+      tags: [['p', payload.replyPubkey]],
+      content: nip44.encrypt(JSON.stringify(body), respConvKey),
+    },
+    orgSk,
+  );
+}
+
+/** How many blinded tokens a draw request carries (decrypts the request as the organizer would). */
+function readBlindedCount(orgSk: Uint8Array, request: any): number {
+  const reqConvKey = nip44.utils.getConversationKey(orgSk, request.pubkey);
+  const payload = JSON.parse(nip44.decrypt(request.content, reqConvKey)) as {blinded: string[]};
+  return payload.blinded.length;
+}
+
 describe('runTokenDraw', () => {
   it('draws a batch of tokens and returns them for the wallet', async () => {
     const org = organizer();
@@ -245,5 +268,138 @@ describe('runTokenDraw', () => {
       expect(result.tokens).toHaveLength(2);
       expect(result.tokens[0]!.sig[0]).toBe(50);
     }
+  });
+
+  it('re-draws a smaller batch when the organizer caps the per-epoch allowance', async () => {
+    // The wallet asks for 10 but the community's quota only permits 4 more this epoch. The organizer
+    // returns a `cap`; the client re-blinds a batch of exactly 4 (never bricking on the low quota).
+    const org = organizer();
+    const sockets: FakeRelaySocket[] = [];
+    const resultP = runTokenDraw({
+      connect: () => { const s = new FakeRelaySocket(); sockets.push(s); return s; },
+      attempts: 2,
+      backoffMs: 5,
+      timeoutMs: 5_000,
+      community: community(org.pub),
+      blindRsa: new MockBlindRsa(),
+      credential,
+      epoch: 9,
+      count: 10,
+      powDifficulty: 0,
+    });
+
+    // Attempt 1 (batch of 10): organizer rejects, allowance is only 4.
+    await waitFor(() => sockets.length >= 1);
+    sockets[0]!.simulateOpen();
+    await tick();
+    const {subId: sub0, request: req0} = readSent(sockets[0]!);
+    expect(readBlindedCount(org.sk, req0)).toBe(10);
+    sockets[0]!.emitEvent(sub0, craftErrorResponse(org.sk, req0, {error: 'epoch token limit reached (100/epoch)', cap: 4}));
+
+    // Fresh socket, re-blinded batch of 4 — the organizer signs it.
+    await waitFor(() => sockets.length >= 2);
+    sockets[1]!.simulateOpen();
+    await tick();
+    const {subId: sub1, request: req1} = readSent(sockets[1]!);
+    expect(readBlindedCount(org.sk, req1)).toBe(4);
+    sockets[1]!.emitEvent(sub1, craftResponse(org.sk, req1, 70).event);
+
+    const result = await resultP;
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.tokens).toHaveLength(4);
+      expect(result.tokens[0]!.sig[0]).toBe(70);
+    }
+  });
+
+  it('returns an empty draw (not an error) when the allowance is already spent (cap 0)', async () => {
+    // The member already drew their full epoch quota: cap 0 means "nothing more to draw" — a valid
+    // empty result, so the caller neither surfaces an error nor spins retrying.
+    const org = organizer();
+    let opened = 0;
+    const socket = new FakeRelaySocket();
+    const resultP = runTokenDraw({
+      connect: () => { opened += 1; return socket; },
+      attempts: 3,
+      community: community(org.pub),
+      blindRsa: new MockBlindRsa(),
+      credential,
+      epoch: 3,
+      count: 8,
+      powDifficulty: 0,
+      timeoutMs: 5_000,
+    });
+    await tick();
+    socket.simulateOpen();
+    await tick();
+    const {subId, request} = readSent(socket);
+    socket.emitEvent(subId, craftErrorResponse(org.sk, request, {error: 'epoch token limit reached (8/epoch)', cap: 0}));
+
+    const result = await resultP;
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.tokens).toHaveLength(0);
+    expect(opened).toBe(1); // cap 0 → no re-blind, no wasteful re-attempts
+  });
+
+  it('self-heals from the legacy error text when the organizer sends no cap field', async () => {
+    // A federated community may run an organizer that predates the `cap` field. The client recovers
+    // the allowance from the "draw at most N" message so it still shrinks the batch instead of failing.
+    const org = organizer();
+    const sockets: FakeRelaySocket[] = [];
+    const resultP = runTokenDraw({
+      connect: () => { const s = new FakeRelaySocket(); sockets.push(s); return s; },
+      attempts: 2,
+      backoffMs: 5,
+      timeoutMs: 5_000,
+      community: community(org.pub),
+      blindRsa: new MockBlindRsa(),
+      credential,
+      epoch: 11,
+      count: 9,
+      powDifficulty: 0,
+    });
+    await waitFor(() => sockets.length >= 1);
+    sockets[0]!.simulateOpen();
+    await tick();
+    const {subId: sub0, request: req0} = readSent(sockets[0]!);
+    sockets[0]!.emitEvent(sub0, craftErrorResponse(org.sk, req0, {error: 'draw at most 3 tokens per request'}));
+
+    await waitFor(() => sockets.length >= 2);
+    sockets[1]!.simulateOpen();
+    await tick();
+    const {subId: sub1, request: req1} = readSent(sockets[1]!);
+    expect(readBlindedCount(org.sk, req1)).toBe(3);
+    sockets[1]!.emitEvent(sub1, craftResponse(org.sk, req1, 80).event);
+
+    const result = await resultP;
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.tokens).toHaveLength(3);
+  });
+
+  it('surfaces a non-cap organizer error as fatal (does not retry)', async () => {
+    const org = organizer();
+    let opened = 0;
+    const socket = new FakeRelaySocket();
+    const resultP = runTokenDraw({
+      connect: () => { opened += 1; return socket; },
+      attempts: 4,
+      community: community(org.pub),
+      blindRsa: new MockBlindRsa(),
+      credential,
+      epoch: 1,
+      count: 2,
+      powDifficulty: 0,
+      timeoutMs: 5_000,
+    });
+    await tick();
+    socket.simulateOpen();
+    await tick();
+    const {subId, request} = readSent(socket);
+    socket.emitEvent(subId, craftErrorResponse(org.sk, request, {error: 'invalid membership credential'}));
+
+    const result = await resultP;
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain('invalid membership credential');
+    expect(opened).toBe(1); // a non-cap error is permanent — no re-attempts
   });
 });

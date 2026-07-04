@@ -3,7 +3,7 @@
  * the channels they own (kind 40). Reached only by tapping a post author — there is no
  * directory or search (enforced at the relay by RequireScopedDiscovery).
  */
-import {nip19} from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 import {Kind} from '../nostr/events';
 import type {EventStore} from '../nostr/store';
 import {toFeedItem, type FeedItem} from '../feed/feed';
