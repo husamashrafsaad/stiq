@@ -60,6 +60,7 @@ import {PictureComposer} from './PictureComposer';
 import {DEFAULT_PICTURE_RULES, type PictureRules} from '../pictureRules';
 import {extractInlinePictures} from '../picture';
 import {bodyForMeasure} from '../inlineMedia';
+import {MediaRefs} from '../mediaRefs';
 import {Icon} from '../../ui/icons';
 
 export interface ComposerScreenProps {
@@ -106,6 +107,7 @@ function bodyHasEmbed(md: string): boolean {
 function previewText(md: string): string {
   return md
     .replace(/\[\[voice:[^\]]+\]\]/g, '🎙 voice clip')
+    .replace(/\[\[pic:[^\]]+\]\]/g, '🖼 picture')
     .replace(/nostr:(?:nevent1|note1|naddr1)[a-z0-9]+/gi, '🔗 referenced post')
     .replace(/^#{1,3}\s+/gm, '')
     .replace(/^>\s?/gm, '')
@@ -144,10 +146,17 @@ export function ComposerScreen({
   pictureRules = DEFAULT_PICTURE_RULES,
   pictureSpentBytes = 0,
 }: ComposerScreenProps): React.JSX.Element {
+  // Inline media (picture/voice) tokens carry multi-KB base64 that must NOT cross the RichEditor
+  // WebView bridge — it silently drops large payloads, so a media note fails to post (see
+  // INLINE_MEDIA_POST_FAILURE.md §0). The editor holds only a compact placeholder token; the full
+  // token lives here and is reassembled at the publish / draft-save boundary. `content` therefore holds
+  // PLACEHOLDER tokens throughout; it is reassembled to real base64 only when leaving this screen.
+  const mediaRefs = useRef(new MediaRefs());
+
   const [step, setStep] = useState<1 | 2>(1);
   const [savedPickerOpen, setSavedPickerOpen] = useState(false);
   const [title, setTitle] = useState(initialDraft?.title ?? '');
-  const [content, setContent] = useState(initialDraft?.content ?? '');
+  const [content, setContent] = useState(() => mediaRefs.current.ingest(initialDraft?.content ?? ''));
   const [tagDraft, setTagDraft] = useState('');
   const [tags, setTags] = useState<string[]>(initialDraft?.tags ?? []);
   const [label, setLabel] = useState<PostLabel | undefined>(initialDraft?.label ?? undefined);
@@ -184,9 +193,15 @@ export function ComposerScreen({
     setStep(1);
     slide.setValue(0);
     setPublishPhase('idle');
+    // Cancel any autosave still pending from a previous session BEFORE swapping the media map, so a
+    // stale debounced save can't fire against the fresh (empty) map and persist a dangling placeholder.
+    if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
+    // Fresh media map per open; ingest a resumed draft's real base64 tokens into placeholders so the
+    // editor bridge only ever carries the compact form.
+    mediaRefs.current = new MediaRefs();
     if (initialDraft) {
       setTitle(initialDraft.title);
-      setContent(initialDraft.content);
+      setContent(mediaRefs.current.ingest(initialDraft.content));
       setTags(initialDraft.tags);
       setLabel(initialDraft.label ?? undefined);
       setCwMode(Boolean(initialDraft.contentWarning));
@@ -237,10 +252,19 @@ export function ComposerScreen({
       if (!draftStore) return;
       if (saveTimer.current) clearTimeout(saveTimer.current);
       saveTimer.current = setTimeout(() => {
+        saveTimer.current = null;
+        // Persist the REAL media tokens, not the editor's placeholders (which reference this session's
+        // in-memory map and would be dangling on resume).
+        const savedContent = mediaRefs.current.reassemble(c);
+        // Refuse to persist a DANGLING placeholder: if the media map was swapped out from under this
+        // debounced save (composer reopened / "Write another" fired within the debounce window),
+        // reassemble can't resolve the ref and would overwrite the draft with an un-decodable token,
+        // silently losing the real media. Skip the write rather than corrupt the draft.
+        if (mediaRefs.current.hasUnresolvedRef(savedContent)) return;
         void draftStore.save({
           id: draftId.current,
           title: t,
-          content: c,
+          content: savedContent,
           tags: tgs,
           label: lbl ?? null,
           contentWarning: cw,
@@ -285,8 +309,9 @@ export function ComposerScreen({
   );
   // Picture bytes already in THIS unsent body — added to the member's period spend so the allowance
   // gate accounts for pictures already dropped into the post (and self-corrects if one is deleted).
+  // Reassemble first so the REAL base64 weight is counted, not the compact placeholder's.
   const pendingPicBytes = useMemo(
-    () => extractInlinePictures(content).reduce((n, p) => n + p.weightBytes, 0),
+    () => extractInlinePictures(mediaRefs.current.reassemble(content)).reduce((n, p) => n + p.weightBytes, 0),
     [content],
   );
   const write = useMemo(() => validateWrite(postKind, stats, limits), [postKind, stats, limits]);
@@ -402,9 +427,15 @@ export function ComposerScreen({
   };
 
   // ── publish ─────────────────────────────────────────────────────────────────
-  const doPublish = (body: string): void => {
+  const doPublish = (rawBody: string): void => {
+    // Reassemble the editor's placeholders back into real base64 media tokens for the published event.
+    const body = mediaRefs.current.reassemble(rawBody);
     if (!body.trim() && !title.trim()) return;
     void draftStore?.delete(draftId.current);
+    // The editor's flush ('flushed') fires onChange BEFORE this runs, which re-arms the debounced
+    // autosave — cancel it now so the just-published (and just-deleted) draft can't be resurrected,
+    // and a stale save can't later fire against a swapped media map and persist a dangling placeholder.
+    if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
     onSubmit(
       body,
       tags,
@@ -446,6 +477,9 @@ export function ComposerScreen({
   };
 
   const resetToFresh = (): void => {
+    // Cancel any pending autosave before swapping the map (else it reassembles against an empty map).
+    if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
+    mediaRefs.current = new MediaRefs(); // drop the previous post's media map
     setTitle('');
     setContent('');
     setTags([]);
@@ -463,7 +497,7 @@ export function ComposerScreen({
     void draftStore?.save({
       id: draftId.current,
       title,
-      content,
+      content: mediaRefs.current.reassemble(content),
       tags,
       label: label ?? null,
       contentWarning: cwMode && cwText.trim() ? cwText.trim() : undefined,
@@ -817,7 +851,7 @@ export function ComposerScreen({
             visible={voiceOpen}
             onClose={() => setVoiceOpen(false)}
             onSend={voice => {
-              edRef.current?.insertToken(encodeInlineVoice(voice));
+              edRef.current?.insertToken(mediaRefs.current.toPlaceholder(encodeInlineVoice(voice)));
               setVoiceOpen(false);
             }}
           />
@@ -830,7 +864,7 @@ export function ComposerScreen({
             onClose={() => setPictureOpen(false)}
             rules={pictureRules}
             spentBytes={pictureSpentBytes + pendingPicBytes}
-            onAdd={token => edRef.current?.insertToken(token)}
+            onAdd={token => edRef.current?.insertToken(mediaRefs.current.toPlaceholder(token))}
           />
         )}
 

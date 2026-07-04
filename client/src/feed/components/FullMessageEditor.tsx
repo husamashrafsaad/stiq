@@ -9,7 +9,7 @@
  * so channels, DMs, and comments can all import it. `channels/components/ChannelEditorModal` is a
  * thin backward-compatible re-export of this component.
  */
-import React, {useRef, useState} from 'react';
+import React, {useMemo, useRef, useState} from 'react';
 import {
   Dimensions,
   Modal,
@@ -29,6 +29,7 @@ import {VoiceComposer} from './VoiceComposer';
 import {encodeInlineVoice} from '../voice';
 import {PictureComposer} from './PictureComposer';
 import {extractInlinePictures} from '../picture';
+import {MediaRefs} from '../mediaRefs';
 import {DEFAULT_PICTURE_RULES, type PictureRules} from '../pictureRules';
 
 /** A saved post/comment the author can embed into a message (renders as a REFERENCED card). */
@@ -76,6 +77,13 @@ export function FullMessageEditor({
   onRemoveEmbed?: (id: string) => void;
 }): React.JSX.Element {
   const edRef = useRef<RichEditorHandle>(null);
+  // Inline media (picture/voice) base64 must NOT cross the RichEditor WebView bridge — it silently
+  // drops large payloads (see INLINE_MEDIA_POST_FAILURE.md §0). The editor holds only compact
+  // PLACEHOLDER tokens; the parent draft (`value`) keeps the real base64. Ingest full→placeholder on
+  // the way in, reassemble placeholder→full on change/submit. The map lives for the component's
+  // lifetime (idempotent per token), so a full-token draft handed in is always resolvable.
+  const mediaRefs = useRef(new MediaRefs());
+  const editorValue = useMemo(() => mediaRefs.current.ingest(value), [value]);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [pictureOpen, setPictureOpen] = useState(false);
   const [savedOpen, setSavedOpen] = useState(false);
@@ -102,10 +110,12 @@ export function FullMessageEditor({
   const canSend = value.trim().length > 0;
   const submit = (): void => {
     if (!canSend) return;
-    // Flush the editor so the final keystrokes (still inside the 120ms change debounce) aren't lost.
+    // Flush the editor so the final keystrokes (still inside the 120ms change debounce) aren't lost,
+    // then reassemble the editor's placeholder tokens back into real base64 for the published message.
     const publish = (text: string): void => {
-      if (!text.trim()) return;
-      onSubmit(text);
+      const full = mediaRefs.current.reassemble(text);
+      if (!full.trim()) return;
+      onSubmit(full);
       onClose();
     };
     if (edRef.current) edRef.current.requestMarkdown(publish);
@@ -156,8 +166,8 @@ export function FullMessageEditor({
         <ScrollView style={s.body} contentContainerStyle={s.bodyContent} keyboardShouldPersistTaps="handled">
           <RichEditor
             ref={edRef}
-            value={value}
-            onChange={onChangeDraft}
+            value={editorValue}
+            onChange={md => onChangeDraft(mediaRefs.current.reassemble(md))}
             placeholder="Write a message…"
             minHeight={220}
             maxHeight={Math.round(Dimensions.get('window').height * 0.5)}
@@ -170,7 +180,7 @@ export function FullMessageEditor({
             visible={voiceOpen}
             onClose={() => setVoiceOpen(false)}
             onSend={voice => {
-              edRef.current?.insertToken(encodeInlineVoice(voice));
+              edRef.current?.insertToken(mediaRefs.current.toPlaceholder(encodeInlineVoice(voice)));
               setVoiceOpen(false);
             }}
           />
@@ -183,7 +193,7 @@ export function FullMessageEditor({
             rules={pictureRules ?? DEFAULT_PICTURE_RULES}
             // Include pictures already in the editor body so one message can't exceed the allowance.
             spentBytes={(picturesSpentBytes ?? 0) + extractInlinePictures(value).reduce((n, p) => n + p.weightBytes, 0)}
-            onAdd={token => edRef.current?.insertToken(token)}
+            onAdd={token => edRef.current?.insertToken(mediaRefs.current.toPlaceholder(token))}
           />
         )}
 
