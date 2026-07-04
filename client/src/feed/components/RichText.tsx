@@ -15,9 +15,10 @@ import {openSafeLink} from '../../ui/safeLink';
 import {classifyUrl, prettyDomain, stripTrackingParams} from '../../util/url';
 import {ImagePlaceholderCard} from './ImagePlaceholderCard';
 import {VoicePlayer} from './VoicePlayer';
-import {extractInlineVoices, stripInlineVoices, hasInlineVoice} from '../voice';
+import {stripInlineVoices, hasInlineVoice, type VoiceMessage} from '../voice';
 import {PictureChip} from './PictureChip';
-import {extractInlinePictures, stripInlinePictures, hasInlinePicture} from '../picture';
+import {stripInlinePictures, hasInlinePicture, type InlinePicture} from '../picture';
+import {segmentInlineMedia, type BodySegment} from '../inlineMedia';
 import {NostrLinkPreview, type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {decodeNameHeader} from '../../profile/displayName';
 import {dirAlign, firstStrongDir} from '../../ui/textDirection';
@@ -252,14 +253,25 @@ export interface ParsedRichText {
   text: string;
   /** Whether {@link text} has any visible content. */
   hasText: boolean;
-  /** Extracted inline voice clips, rendered as player blocks. */
-  voices: ReturnType<typeof extractInlineVoices>;
-  /** Extracted inline pictures, rendered as lazy chips. */
-  pics: ReturnType<typeof extractInlinePictures>;
+  /** Inline voice clips (document order), rendered as player blocks. */
+  voices: VoiceMessage[];
+  /** Inline pictures (document order), rendered as lazy chips. */
+  pics: InlinePicture[];
+  /**
+   * The body split into ordered text runs + inline media (pictures/voice), so a FULL view can render
+   * each media chip exactly where it occurs in the text. Previews ignore this and collect the media
+   * at the bottom instead (see {@link RichText}).
+   */
+  segments: BodySegment[];
   /** Extracted quoted-post embed URIs (nostr:nevent/note/naddr), rendered as cards. */
   embeds: string[];
   /** Merged image list (NIP-94 imeta + bare/markdown image URLs from the body). */
   imageList: ImageMeta[];
+}
+
+/** Normalize a text chunk for rendering: collapse blank-line runs + repeated spaces, trim edges. */
+function cleanChunk(s: string): string {
+  return s.replace(/\n{3,}/g, '\n\n').replace(/[ \t]{2,}/g, ' ').replace(/^\s+|\s+$/g, '');
 }
 
 /**
@@ -272,19 +284,11 @@ export interface ParsedRichText {
  */
 export function parseRichText(content: string, imageMetas?: ImageMeta[]): ParsedRichText {
   const rawBody = decodeNameHeader(content).text;
-  // Inline voice clips (No.9) + inline pictures: pull embedded media tokens out as blocks, like
-  // images/embeds. Both are stripped from the text so a raw base64 token never renders as prose.
-  const voices = hasInlineVoice(rawBody) ? extractInlineVoices(rawBody) : [];
-  const pics = hasInlinePicture(rawBody) ? extractInlinePictures(rawBody) : [];
-  let body = rawBody;
-  if (voices.length > 0) body = stripInlineVoices(body);
-  if (pics.length > 0) body = stripInlinePictures(body);
-  // Always pull quoted-post embeds (nostr:nevent/note/naddr) out of the body so the raw URI never
-  // renders as plain text. They show as embed-card blocks below; without a resolver the card is a
-  // minimal "Referenced post · Tap to open" chip rather than a long bech32 string.
+  // Pull quoted-post embeds (nostr:nevent/note/naddr) + image URLs OUT of the body (they render as
+  // trailing cards, never as raw text) — but KEEP inline picture/voice tokens in place so they can be
+  // positioned within the text (embeds/images don't overlap the `[[…]]` media tokens).
   const embeds: string[] = [];
-  const withoutEmbeds = body.replace(EMBED_RE, m => { embeds.push(m); return ''; });
-  // Pull images (markdown + bare image URLs) out as blocks.
+  const withoutEmbeds = rawBody.replace(EMBED_RE, m => { embeds.push(m); return ''; });
   const images: string[] = [];
   let work = withoutEmbeds.replace(IMAGE_MD, (_m, url: string) => { images.push(url); return ''; });
   work = work.replace(LINK_RE, (full, _md: string | undefined, _mdUrl: string | undefined, bareUrl: string | undefined) => {
@@ -292,16 +296,27 @@ export function parseRichText(content: string, imageMetas?: ImageMeta[]): Parsed
     return full;
   });
 
-  // Collapse runs, and trim leading/trailing blank lines so a body that starts with newlines
-  // doesn't render an empty gap above the first line (avatar stays top-aligned beside it).
-  const text = work.replace(/\n{3,}/g, '\n\n').replace(/[ \t]{2,}/g, ' ').replace(/^\s+|\s+$/g, '');
+  // Split the remaining body into an ordered run of text + inline media (No.9 voice + pictures), so a
+  // full view can place each chip where it actually sits in the prose.
+  const segments: BodySegment[] =
+    hasInlineVoice(work) || hasInlinePicture(work)
+      ? segmentInlineMedia(work)
+      : [{type: 'text', value: work}];
+  const voices: VoiceMessage[] = segments.flatMap(seg => (seg.type === 'voice' ? [seg.voice] : []));
+  const pics: InlinePicture[] = segments.flatMap(seg => (seg.type === 'pic' ? [seg.pic] : []));
+
+  // Prose-only text (media tokens stripped) for previews + the hasText gate. Collapse runs and trim
+  // leading/trailing blank lines so a body that starts with newlines doesn't render an empty gap.
+  const stripped =
+    voices.length > 0 || pics.length > 0 ? stripInlineVoices(stripInlinePictures(work)) : work;
+  const text = cleanChunk(stripped);
   const hasText = text.trim().length > 0;
 
   const imageList: ImageMeta[] = [...(imageMetas ?? [])];
   const seen = new Set(imageList.map(m => m.url));
   for (const url of images) if (!seen.has(url)) { seen.add(url); imageList.push({url}); }
 
-  return {text, hasText, voices, pics, embeds, imageList};
+  return {text, hasText, voices, pics, segments, embeds, imageList};
 }
 
 export function RichText({
@@ -332,7 +347,7 @@ export function RichText({
   // across posts: a different content string is a different memo. Result: a host that re-renders
   // for unrelated reasons (a composer keystroke re-rendering the whole transcript) reuses the parse.
   const metaKey = imageMetas ? imageMetas.map(m => m.url).join('|') : '';
-  const {text, hasText, voices, pics, embeds, imageList} = useMemo(
+  const {text, hasText, voices, pics, segments, embeds, imageList} = useMemo(
     () => parseRichText(content, imageMetas),
     // metaKey is the stable derived key for imageMetas (parse depends only on the image URLs).
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -342,41 +357,58 @@ export function RichText({
   // Paragraph blocks (real 15px gaps) only when unclamped AND a spacing is requested; otherwise a
   // single clamp-friendly Text.
   const asParagraphs = !numberOfLines && !!paragraphSpacing;
-  // Lists / quotes / dividers render as their own block elements (accent bars, indents, sequential
-  // numbers) — impossible inside one flowing Text. Group them everywhere the body is unclamped and
-  // not collapsed into a single flowed line; clamped/flowed teasers keep a single Text so
-  // numberOfLines can clamp and white-space:normal cards fill every line.
-  const asBlocks = !numberOfLines && !flow;
+  // A FULL body (post detail, comment, chat bubble) is unclamped and not collapsed into one flowed
+  // line. There, lists / quotes / dividers render as their own block elements (accent bars, indents,
+  // sequential numbers), AND inline media (pictures / voice) is placed EXACTLY where it sits in the
+  // prose. A clamped/flowed teaser (feed card) instead keeps a single Text so numberOfLines can clamp
+  // and white-space:normal cards fill every line, and collects its media at the bottom (below).
+  const full = !numberOfLines && !flow;
 
-  let textBlock: React.ReactNode = null;
-  if (hasText && asParagraphs) {
-    const paras = text.split(/\n{2,}/).filter(p => p.trim().length > 0);
-    // PER-PARAGRAPH direction: each paragraph resolves its OWN first-strong direction so an Arabic
-    // paragraph right-aligns RTL while an adjacent English one stays LTR. The direction rides on the
-    // text style passed into renderBlock, so the inline runs (bold/link/mention) inherit it.
-    textBlock = paras.map((para, pi) => {
-      const blocks = groupBlocks(para.split('\n'));
-      const wrapStyle = pi < paras.length - 1 ? {marginBottom: paragraphSpacing} : null;
-      const paraStyle = [style, dirAlign(firstStrongDir(para))];
-      return (
-        <View key={`p${pi}`} style={wrapStyle}>
-          {blocks.map((b, bi) => renderBlock(b, `p${pi}b${bi}`, paraStyle, onLinkPress))}
-        </View>
-      );
+  // Render one text chunk (a run of prose between inline media) as paragraphs-with-spacing or grouped
+  // blocks. Returns null for an empty/whitespace-only chunk so media that abuts media leaves no gap.
+  const renderTextChunk = (chunk: string, keyBase: string): React.ReactNode => {
+    const t = cleanChunk(chunk);
+    if (!t) return null;
+    if (asParagraphs) {
+      // PER-PARAGRAPH direction: each paragraph resolves its OWN first-strong direction so an Arabic
+      // paragraph right-aligns RTL while an adjacent English one stays LTR. The direction rides on the
+      // text style passed into renderBlock, so the inline runs (bold/link/mention) inherit it.
+      const paras = t.split(/\n{2,}/).filter(p => p.trim().length > 0);
+      return paras.map((para, pi) => {
+        const blocks = groupBlocks(para.split('\n'));
+        const wrapStyle = pi < paras.length - 1 ? {marginBottom: paragraphSpacing} : null;
+        const paraStyle = [style, dirAlign(firstStrongDir(para))];
+        return (
+          <View key={`${keyBase}p${pi}`} style={wrapStyle}>
+            {blocks.map((b, bi) => renderBlock(b, `${keyBase}p${pi}b${bi}`, paraStyle, onLinkPress))}
+          </View>
+        );
+      });
+    }
+    // Group line/block constructs (lists, quotes, dividers) as blocks. Direction from first-strong.
+    const blocks = groupBlocks(t.split('\n'));
+    const blockStyle = [style, dirAlign(firstStrongDir(t))];
+    return (
+      <View key={keyBase}>{blocks.map((b, bi) => renderBlock(b, `${keyBase}b${bi}`, blockStyle, onLinkPress))}</View>
+    );
+  };
+
+  let bodyContent: React.ReactNode = null;
+  if (full) {
+    // Interleave text + media in document order: a picture/voice chip renders right where it was
+    // inserted, not appended after the whole body.
+    bodyContent = segments.map((seg, i) => {
+      if (seg.type === 'pic') return <PictureChip key={`seg${i}`} picture={seg.pic} />;
+      if (seg.type === 'voice') return <VoicePlayer key={`seg${i}`} voice={seg.voice} />;
+      return renderTextChunk(seg.value, `seg${i}`);
     });
-  } else if (hasText && asBlocks) {
-    // Unclamped, unflowed body (full comment / detail): group line/block constructs so lists,
-    // quotes, and dividers render as blocks. Direction from the body's first-strong char.
-    const blocks = groupBlocks(text.split('\n'));
-    const blockStyle = [style, dirAlign(firstStrongDir(text))];
-    textBlock = <View>{blocks.map((b, bi) => renderBlock(b, `b${bi}`, blockStyle, onLinkPress))}</View>;
   } else if (hasText) {
     // A flowed preview collapses newlines into spaces so the teaser fills every line instead of
     // breaking early (matches the mockup's white-space:normal cards). Unflowed bodies keep breaks.
     // This is a single collapsed <Text>, so it can carry only one direction — use the first
     // paragraph's first-strong direction (the teaser's lead).
     const lines = (flow ? text.replace(/\s*\n+\s*/g, ' ') : text).split('\n');
-    textBlock = (
+    bodyContent = (
       <Text style={[style, dirAlign(firstStrongDir(text))]} numberOfLines={numberOfLines}>
         {lines.map((line, li) => (
           <Text key={li}>{li > 0 ? '\n' : ''}{renderLine(line, `l${li}`, onLinkPress)}</Text>
@@ -390,11 +422,13 @@ export function RichText({
 
   return (
     <View>
-      {textBlock}
-      {voices.map((v, i) => (
+      {bodyContent}
+      {/* PREVIEW/teaser only: voice + picture chips collect at the bottom of the card (so a picture
+          added at the START of a post shows UNDER the teaser). In FULL mode they're already inline. */}
+      {!full && voices.map((v, i) => (
         <VoicePlayer key={`voice-${i}`} voice={v} />
       ))}
-      {pics.map((p, i) => (
+      {!full && pics.map((p, i) => (
         <PictureChip key={`pic-${i}`} picture={p} />
       ))}
       {imageList.map((m, i) => (

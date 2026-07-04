@@ -160,3 +160,32 @@ describe('RichText regression — existing behavior preserved', () => {
     expect(text).not.toContain('[[voice:');
   });
 });
+
+describe('RichText inline media positioning (Goal 2)', () => {
+  const PIC = '[[pic:2;2;AAAA]]';
+
+  it('FULL view: a picture renders WHERE it sits in the text (between the two runs)', () => {
+    // No flow / numberOfLines → full view. The chip must appear between "before" and "after".
+    const out = renderBody(`before ${PIC} after`);
+    const iBefore = out.indexOf('before');
+    const iChip = out.indexOf('tap to load'); // idle PictureChip label
+    const iAfter = out.indexOf('after');
+    expect(iBefore).toBeGreaterThanOrEqual(0);
+    expect(iChip).toBeGreaterThan(iBefore);
+    expect(iAfter).toBeGreaterThan(iChip);
+    expect(out).not.toContain('[[pic:'); // raw token never leaks
+  });
+
+  it('FULL view: a LEADING picture renders ABOVE the text', () => {
+    const out = renderBody(`${PIC}the caption`);
+    expect(out.indexOf('tap to load')).toBeLessThan(out.indexOf('the caption'));
+  });
+
+  it('PREVIEW (feed card): a LEADING picture collects at the BOTTOM, under the teaser', () => {
+    // flow + numberOfLines → teaser. Even though the picture is first in the body, its chip renders
+    // AFTER the text (at the bottom of the card).
+    const out = renderBody(`${PIC}the caption`, {flow: true, numberOfLines: 3});
+    expect(out.indexOf('the caption')).toBeLessThan(out.indexOf('tap to load'));
+    expect(out).not.toContain('[[pic:');
+  });
+});

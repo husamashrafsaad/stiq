@@ -123,7 +123,11 @@ export function validateWrite(mode: Mode, s: CountStats, L: Limits): WriteValida
   }
   const cmax = L.noteMax;
   const c = s.chars;
-  if (s.empty || c === 0) {
+  // A note is publishable once it has ANY content. Media (picture/voice/embed) counts as content:
+  // `s.empty` is false when the body carries an inline picture, voice clip, or embed even with zero
+  // prose characters (the base64 token is excluded from `c` upstream via bodyForMeasure). So a
+  // caption-less picture — a "tweet" that is only an image — is valid; only a truly blank note is not.
+  if (s.empty) {
     return {ok: false, state: 'empty', count: 0, denom: cmax, ratio: 0, msg: `Up to ${cmax} characters`};
   }
   if (c > cmax) {

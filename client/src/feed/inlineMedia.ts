@@ -8,8 +8,8 @@
  *   - LENGTH MEASUREMENT (composer length gate, draft readiness, auto-moderation) must not count a
  *     base64 token's thousands of characters against a note's character limit → `bodyForMeasure`.
  */
-import {stripInlineVoices, hasInlineVoice} from './voice';
-import {stripInlinePictures, hasInlinePicture} from './picture';
+import {stripInlineVoices, hasInlineVoice, extractInlineVoices, type VoiceMessage} from './voice';
+import {stripInlinePictures, hasInlinePicture, extractInlinePictures, type InlinePicture} from './picture';
 
 /**
  * Replace inline media tokens with short placeholders IN PLACE, preserving surrounding text and
@@ -26,6 +26,54 @@ export function bodyForMeasure(body: string): string {
   if (hasInlineVoice(out)) out = stripInlineVoices(out);
   if (hasInlinePicture(out)) out = stripInlinePictures(out);
   return out;
+}
+
+/**
+ * One piece of a body split around its inline media, in document order: either a run of prose text
+ * or a single decoded media clip. {@link segmentInlineMedia} produces these so a renderer can place a
+ * picture/voice chip EXACTLY where it sits in the text (rather than collecting all media at the end).
+ */
+export type BodySegment =
+  | {type: 'text'; value: string}
+  | {type: 'pic'; pic: InlinePicture}
+  | {type: 'voice'; voice: VoiceMessage};
+
+// Loose scan for either media token; each candidate is then validated by the strict extractor below
+// (`[[ ]]` never occurs in base64/markdown, and neither token body can contain `]`, so this is safe).
+const MEDIA_TOKEN_RE = /\[\[pic:[^\]]+\]\]|\[\[voice:[^\]]+\]\]/g;
+
+/**
+ * Split a body into an ordered list of text runs and inline media (pictures + voice clips), so a
+ * renderer can interleave the chips at their real position instead of appending them all at the end.
+ * A token that fails strict validation (malformed / oversized) is left in the surrounding text run —
+ * exactly what the strip/extract helpers already do — so nothing changes for such tokens.
+ *
+ * Only pictures and voice clips are segmented; nostr embeds and image URLs are NOT touched here (the
+ * caller pulls those out separately and renders them as trailing cards).
+ */
+export function segmentInlineMedia(body: string): BodySegment[] {
+  const segments: BodySegment[] = [];
+  let last = 0;
+  for (const m of body.matchAll(MEDIA_TOKEN_RE)) {
+    const tok = m[0];
+    const at = m.index ?? 0;
+    // Validate the candidate with the same strict extractor the renderer trusts elsewhere. A single
+    // clean token yields exactly one item; anything else (garbage/oversized) is treated as plain text.
+    let parsed: BodySegment | null = null;
+    if (tok.startsWith('[[pic:')) {
+      const pics = extractInlinePictures(tok);
+      if (pics.length === 1) parsed = {type: 'pic', pic: pics[0]!};
+    } else {
+      const voices = extractInlineVoices(tok);
+      if (voices.length === 1) parsed = {type: 'voice', voice: voices[0]!};
+    }
+    if (!parsed) continue; // leave the malformed token inside the next text run (don't advance `last`)
+    if (at > last) segments.push({type: 'text', value: body.slice(last, at)});
+    segments.push(parsed);
+    last = at + tok.length;
+  }
+  if (last < body.length) segments.push({type: 'text', value: body.slice(last)});
+  return segments;
 }
 
 /**
