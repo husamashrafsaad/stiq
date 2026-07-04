@@ -55,7 +55,7 @@ import {
 
 /** Narrow interface used to detect whether a store supports per-kind version counters. */
 type StoreWithVersion = {versionOf(kinds: readonly number[]): number};
-import {buildFeed, clearItemCache, type Feed, type FeedItem} from '../feed/feed';
+import {buildFeed, clearItemCache, toFeedItem, type Feed, type FeedItem} from '../feed/feed';
 import {publishPost, publishArticle, type Signer} from '../feed/compose';
 import {MediaSettingsStore} from '../media/mediaSettings';
 import {TorSettingsStore, type TorConnectionPrefs} from '../tor/torSettings';
@@ -1651,11 +1651,31 @@ export class AppRuntime {
     const item =
       feed.items.find(i => i.id === rootId) ??
       feed.log.find(l => l.item.id === rootId)?.item ??
-      null;
+      // Auto-hidden posts (organizer rules) are dropped from the feed AND aren't in the moderation
+      // log's routed set, so resolve them straight from the store — otherwise the log entry opens an
+      // empty view and its removed-content card looks dead.
+      this.feedItemFor(rootId);
     // The mod-log post view is a moderation INSPECTION surface: show the FULL thread (including the
     // comments moderators hid), not the reader-facing `getThread` which filters hidden ones out — so
     // clicking a removed comment actually renders it in context rather than silently dropping it.
     return {item, thread: buildThread(this.deps.store, rootId)};
+  }
+
+  /**
+   * Resolve a single event id to a FeedItem straight from the store — for posts that live OUTSIDE
+   * the visible feed and the routed moderation log (e.g. an organizer auto-hidden post). Lets the
+   * mod-log view and the saved-embeds picker render any post the user can reference. Enriches with
+   * the same vote score + display name/gradient the feed would compute.
+   */
+  feedItemFor(id: string): FeedItem | null {
+    const ev = this.deps.store.getById(id);
+    if (!ev) return null;
+    const {score, myVote} = this.getEventScore(id);
+    const author = resolveAuthorPubkey(ev);
+    const isMe = author === this.myPubkey;
+    const name = (isMe ? this.displayNames?.getMyName() : this.displayNames?.nameFor(author)) || undefined;
+    const gradient = (isMe ? this.gradients?.getMyGradient() : this.gradients?.gradientFor(author)) ?? undefined;
+    return toFeedItem(ev, score, undefined, myVote, undefined, name, gradient);
   }
 
   /**

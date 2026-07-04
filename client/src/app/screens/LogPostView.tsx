@@ -90,6 +90,12 @@ export interface LogPostViewProps {
   composer:
     | {mode: 'closed'; text: string}
     | {mode: 'open'; onSubmit: (text: string) => void};
+
+  // ── Save / embed ─────────────────────────────────────────────────────────
+  /** Whether this post is currently bookmarked — drives the header save toggle. */
+  saved?: boolean;
+  /** Toggle the bookmark. A saved log post can be inserted as an embed like any other post. */
+  onToggleSave?: () => void;
 }
 
 // ── Post label chip ───────────────────────────────────────────────────────────
@@ -125,6 +131,8 @@ export function LogPostView({
   getAuthorGradient,
   onAuthorPress,
   composer,
+  saved,
+  onToggleSave,
 }: LogPostViewProps): React.JSX.Element {
   // ── Build the static "above the fold" content that goes into ThreadView's
   //    listHeader so the entire page scrolls as a single FlatList, not two
@@ -219,8 +227,20 @@ export function LogPostView({
         <Text style={s.headerTitle} numberOfLines={1}>
           {kindLabel}
         </Text>
-        {/* 34px right spacer balances the chevron area */}
-        <View style={s.headerSpacer} />
+        {/* Save toggle — a saved log post can be inserted as an embed like any other post. Falls
+            back to a 34px spacer (to keep the title centred) when saving isn't available. */}
+        {onToggleSave ? (
+          <Pressable
+            onPress={onToggleSave}
+            hitSlop={8}
+            style={s.saveBtn}
+            accessibilityLabel={saved ? 'Remove from saved' : 'Save post to embed later'}
+            accessibilityState={{selected: !!saved}}>
+            <Text style={[s.saveIcon, saved && s.saveIconOn]}>{saved ? '🔖' : '📑'}</Text>
+          </Pressable>
+        ) : (
+          <View style={s.headerSpacer} />
+        )}
       </View>
 
       {/* ── Scrollable body: ThreadView owns the scroll; static content lives
@@ -301,6 +321,20 @@ const s = StyleSheet.create({
   // truly centred (same trick used in the DC: a <span style="width:34px">).
   headerSpacer: {
     width: 34,
+  },
+  // Save toggle — same 34px right zone as the spacer so the title stays centred.
+  saveBtn: {
+    width: 34,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 2,
+  },
+  saveIcon: {
+    fontSize: 17,
+    opacity: 0.55,
+  },
+  saveIconOn: {
+    opacity: 1,
   },
 
   // ── State banner ───────────────────────────────────────────────────────────

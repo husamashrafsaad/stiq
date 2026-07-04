@@ -178,6 +178,9 @@ export interface MainScreenProps {
   onGetModLog?: () => import('../../moderation/modlog').ModLogEntry[];
   /** Resolve the original post + thread behind a mod-log entry (for the Log's full-post view). */
   onGetLogPost?: (targetId: string) => {item: import('../../feed/feed').FeedItem | null; thread: CommentNode[]};
+  /** Resolve any post id to a FeedItem straight from the store (incl. auto-hidden / logged posts),
+   *  so a saved log post can appear in the embed picker even though it's not in the visible feed. */
+  onGetPostItem?: (id: string) => FeedItem | null;
   /** Moderator action on a feed post (hide it, or hide its author globally). */
   onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
   /** Block / unblock a DM peer (the viewer's own kind-10000 mute list); query current block state. */
@@ -376,6 +379,7 @@ export function MainScreen({
   onGetAnnouncement,
   onGetModLog,
   onGetLogPost,
+  onGetPostItem,
   onModeratePost,
   onBlockUser,
   onUnblockUser,
@@ -932,7 +936,9 @@ export function MainScreen({
       !composerOpen
         ? []
         : bookmarkedPostIds
-            .map(id => feed.items.find(f => f.id === id))
+            // A bookmarked post that isn't in the visible feed (e.g. one saved from the mod log) is
+            // resolved straight from the store, so it's still offered as a saved embed.
+            .map(id => feed.items.find(f => f.id === id) ?? onGetPostItem?.(id) ?? null)
             .filter((f): f is FeedItem => !!f)
             .map(f => ({
               id: f.id,
@@ -2157,6 +2163,8 @@ export function MainScreen({
                       onComment(text, item.id, item.authorPubkey, item.kind, item.id, item.authorPubkey, item.kind),
                   }
             }
+            saved={item ? bookmarkedSet.has(item.id) : false}
+            onToggleSave={item && onToggleBookmark ? () => onToggleBookmark(item.id) : undefined}
           />
         );
       })()}

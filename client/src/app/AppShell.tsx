@@ -143,6 +143,7 @@ export interface AppShellProps {
   onGetModLog?: () => import('../moderation/modlog').ModLogEntry[];
   /** Resolve the original post + thread behind a mod-log entry (for the Log's full-post view). */
   onGetLogPost?: (targetId: string) => {item: import('../feed/feed').FeedItem | null; thread: import('../feed/thread').CommentNode[]};
+  onGetPostItem?: (id: string) => import('../feed/feed').FeedItem | null;
   onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
   /** Block / unblock a DM peer (the viewer's own kind-10000 mute list). */
   onBlockUser?: (pubkey: string) => void;
@@ -344,6 +345,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetAnnouncement={props.onGetAnnouncement}
           onGetModLog={props.onGetModLog}
           onGetLogPost={props.onGetLogPost}
+          onGetPostItem={props.onGetPostItem}
           onModeratePost={props.onModeratePost}
           onBlockUser={props.onBlockUser}
           onUnblockUser={props.onUnblockUser}

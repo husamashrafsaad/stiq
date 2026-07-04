@@ -67,6 +67,24 @@ describe('AppRuntime lifecycle', () => {
     runtime.dispose();
   });
 
+  it('feedItemFor resolves a post from the store, for logged/auto-hidden posts + saved embeds', async () => {
+    const runtime = newRuntime();
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    await runtime.post('logged post body', ['news']);
+    const id = runtime.getSnapshot().feed.items.find(i => i.content === 'logged post body')!.id;
+
+    // feedItemFor reads straight from the store (getById), independent of feed visibility — so an
+    // auto-hidden post (dropped from the feed) still resolves for the mod-log view + embed picker.
+    const item = runtime.feedItemFor(id);
+    expect(item?.id).toBe(id);
+    expect(item?.content).toBe('logged post body');
+    // An id that isn't cached resolves to null (nothing to show / save).
+    expect(runtime.feedItemFor('0'.repeat(64))).toBeNull();
+    runtime.dispose();
+  });
+
   it('changing my own gradient rebuilds the feed so my posts re-render with it', async () => {
     const runtime = newRuntime();
     await runtime.init();
