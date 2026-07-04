@@ -973,16 +973,27 @@ function App(): React.JSX.Element {
         if (drawInFlight) return drawInFlight;
         drawInFlight = (async (): Promise<boolean> => {
           try {
-            if (getActiveCommunityKey() == null || !activeRelayUrl) return false;
+            // Snapshot the target relay up front: a community switch mid-draw must NOT redirect this
+            // draw's retries to the new relay (the connect factory below would otherwise read the
+            // mutated activeRelayUrl and send this community's request to the wrong onion).
+            const relayUrl = activeRelayUrl;
+            if (getActiveCommunityKey() == null || !relayUrl) return false;
             if (!force && (await runtime.walletBalance()) >= WALLET_LOW_WATERMARK) return false;
             if (!(await waitForTor(60_000))) return false;
-            const drawSocket = createTorRelaySocket(manager, activeRelayUrl);
-            try {
-              const res = await runtime.drawTokens(drawSocket);
-              return !!res?.ok && (res.drawn ?? 0) > 0;
-            } finally {
-              try { drawSocket.close(); } catch { /* ignore */ }
-            }
+            // runTokenDraw owns the socket lifecycle now: it opens a FRESH dedicated Tor socket per
+            // attempt and retries (reusing one signed request + reply key), so a response lost over a
+            // flaky circuit is recovered from the relay's stored copy instead of re-drawing — which
+            // would waste epoch quota. Force (the on-demand path, a post waiting on an empty wallet)
+            // uses a tighter per-attempt budget so the post fails fast to a neutral message instead of
+            // hanging; the proactive background path stays patient (longer attempts) to stock quietly.
+            const connect = (): ReturnType<typeof createTorRelaySocket> =>
+              createTorRelaySocket(manager, relayUrl);
+            const res = await runtime.drawTokens(
+              connect,
+              undefined,
+              force ? {attempts: 2, timeoutMs: 22_000} : undefined,
+            );
+            return !!res?.ok && (res.drawn ?? 0) > 0;
           } catch {
             return false; // best-effort — a later trigger retries
           } finally {
@@ -991,8 +1002,29 @@ function App(): React.JSX.Element {
         })();
         return drawInFlight;
       };
-      // Proactive top-up (relay-connect): only draws when below the watermark.
-      const maybeDrawTokens = (): void => { void drawTokens(false); };
+      // Proactive top-up: draw when below the watermark, and — since a well-meaning member should
+      // never see an empty wallet — keep quietly re-trying in the background if a draw can't complete
+      // over a bad Tor circuit, until the wallet is stocked or a small attempt budget is spent. The
+      // budget resets on each fresh relay connect (see startRelay) and is torn down on disconnect.
+      const PROACTIVE_RETRY_MS = 30_000;
+      const MAX_PROACTIVE_RETRIES = 5;
+      let proactiveRetries = 0;
+      let proactiveTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearProactiveTimer = (): void => {
+        if (proactiveTimer) { clearTimeout(proactiveTimer); proactiveTimer = null; }
+      };
+      const maybeDrawTokens = (): void => {
+        void (async () => {
+          await drawTokens(false);
+          // No community key / no relay: nothing to stock. Otherwise reschedule while still low.
+          if (getActiveCommunityKey() == null || !activeRelayUrl) { proactiveRetries = 0; return; }
+          if ((await runtime.walletBalance()) >= WALLET_LOW_WATERMARK) { proactiveRetries = 0; return; }
+          if (proactiveRetries >= MAX_PROACTIVE_RETRIES) return; // give up until next connect/foreground
+          proactiveRetries += 1;
+          clearProactiveTimer();
+          proactiveTimer = setTimeout(() => { proactiveTimer = null; maybeDrawTokens(); }, PROACTIVE_RETRY_MS);
+        })();
+      };
       // The runtime forces a draw through this when a write finds the wallet empty (invisible retry).
       doDrawTokens = () => drawTokens(true);
 
@@ -1040,6 +1072,8 @@ function App(): React.JSX.Element {
             }
             relay = null;
             activeSocket = null;
+            // Stop any pending background token top-up: it would open a socket to a dead/old relay.
+            clearProactiveTimer();
             // Intentional teardown for a community switch: the runtime will drive the reconnect to
             // the NEW relay (forceRelayReconnectRef), so don't auto-retry or escalate here — that
             // would race a connection to the OLD relay.
@@ -1157,6 +1191,9 @@ function App(): React.JSX.Element {
           void runtime.onRelayConnected();
           // Top up the blind-posting token wallet if this community is blind and it's low. Runs on
           // the first connect after enrollment (empty wallet) and whenever the wallet runs down.
+          // Fresh connect ⇒ fresh background-retry budget for the top-up.
+          proactiveRetries = 0;
+          clearProactiveTimer();
           void maybeDrawTokens();
         } catch {
           // Native socket module not linked (non-Android build) — stays offline.
@@ -1200,6 +1237,7 @@ function App(): React.JSX.Element {
       const unsubscribeRuntime = runtime.subscribe(setSnapshot);
 
       cleanups.push(() => {
+        clearProactiveTimer();
         relay?.close();
         relay = null;
         unsubscribeTor();

@@ -1027,13 +1027,20 @@ export class AppRuntime {
   private static readonly DRAW_BATCH = 100;
 
   /**
-   * Fill the blind-posting wallet for the current epoch by drawing tokens from the organizer over
-   * the given (Tor-routed) relay socket. Presents the member's anonymous credential as proof; the
-   * organizer never learns the npub. Safe to call opportunistically (post-enrollment, on a low
-   * wallet, or at epoch rollover); the caller supplies the dedicated socket, exactly like the
-   * enrollment exchange.
+   * Fill the blind-posting wallet for the current epoch by drawing tokens from the organizer over a
+   * (Tor-routed) relay socket. Presents the member's anonymous credential as proof; the organizer
+   * never learns the npub. Safe to call opportunistically (post-enrollment, on a low wallet, or at
+   * epoch rollover). The caller supplies a `connect` factory that opens a fresh dedicated socket —
+   * runTokenDraw retries across several of them (recovering a lost response from the relay's stored
+   * copy), so the top-up completes over a flaky Tor circuit without re-drawing or burning quota.
+   * The on-demand path (a post finding the wallet empty) passes a smaller `attempts` budget so a
+   * post never hangs; the proactive path is patient because it runs invisibly in the background.
    */
-  async drawTokens(socket: RelaySocket, count = AppRuntime.DRAW_BATCH): Promise<{ok: boolean; drawn: number; error?: string}> {
+  async drawTokens(
+    connect: () => RelaySocket,
+    count = AppRuntime.DRAW_BATCH,
+    opts?: {attempts?: number; timeoutMs?: number},
+  ): Promise<{ok: boolean; drawn: number; error?: string}> {
     if (!this.identity || !this.wallet || !this.communities) {
       return {ok: false, drawn: 0, error: 'not enrolled'};
     }
@@ -1047,7 +1054,7 @@ export class AppRuntime {
     }
     const epoch = currentEpoch();
     const res = await runTokenDraw({
-      socket,
+      connect,
       community: {
         relayUrl: active.relayUrl,
         issuerPublicKey: active.issuerPublicKey,
@@ -1058,6 +1065,8 @@ export class AppRuntime {
       epoch,
       count,
       powDifficulty: ENROLL_POW_DIFFICULTY,
+      attempts: opts?.attempts,
+      timeoutMs: opts?.timeoutMs,
     });
     if (!res.ok) return {ok: false, drawn: 0, error: res.error};
     await this.wallet.add(epoch, res.tokens);

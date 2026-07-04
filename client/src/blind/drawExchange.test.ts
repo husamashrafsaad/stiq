@@ -10,6 +10,13 @@ import type {Community} from '../onboarding/community';
 
 const ONION = `ws://${'a'.repeat(56)}.onion`;
 const tick = () => new Promise<void>(r => setTimeout(r, 0));
+async function waitFor(cond: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const start = Date.now();
+  while (!cond()) {
+    if (Date.now() - start > timeoutMs) throw new Error('waitFor timed out');
+    await new Promise<void>(r => setTimeout(r, 5));
+  }
+}
 
 function organizer() {
   const sk = generateSecretKey();
@@ -31,12 +38,34 @@ function readSent(socket: FakeRelaySocket) {
   return {subId, request};
 }
 
+/** Craft the organizer's blind-signed response for a request, mock-signing each blinded token. */
+function craftResponse(orgSk: Uint8Array, request: any, firstSigByte = 100) {
+  const reqConvKey = nip44.utils.getConversationKey(orgSk, request.pubkey);
+  const payload = JSON.parse(nip44.decrypt(request.content, reqConvKey)) as {
+    blinded: string[];
+    replyPubkey: string;
+  };
+  const sigs = payload.blinded.map((_, i) => bytesToBase64(Uint8Array.of(firstSigByte + i)));
+  const respConvKey = nip44.utils.getConversationKey(orgSk, payload.replyPubkey);
+  const event = finalizeEvent(
+    {
+      kind: KIND_DRAW_RESPONSE,
+      created_at: Math.floor(Date.now() / 1000),
+      tags: [['p', payload.replyPubkey]],
+      content: nip44.encrypt(JSON.stringify({sigs}), respConvKey),
+    },
+    orgSk,
+  );
+  return {payload, event};
+}
+
 describe('runTokenDraw', () => {
   it('draws a batch of tokens and returns them for the wallet', async () => {
     const org = organizer();
     const socket = new FakeRelaySocket();
     const resultP = runTokenDraw({
-      socket,
+      connect: () => socket,
+      attempts: 1,
       community: community(org.pub),
       blindRsa: new MockBlindRsa(),
       credential,
@@ -68,18 +97,7 @@ describe('runTokenDraw', () => {
     expect(payload.blinded).toHaveLength(3);
 
     // Organizer blind-signs each blinded token and replies (mock: sign = pass-through bytes).
-    const sigs = payload.blinded.map((_, i) => bytesToBase64(Uint8Array.of(100 + i)));
-    const respConvKey = nip44.utils.getConversationKey(org.sk, payload.replyPubkey);
-    const response = finalizeEvent(
-      {
-        kind: KIND_DRAW_RESPONSE,
-        created_at: Math.floor(Date.now() / 1000),
-        tags: [['p', payload.replyPubkey]],
-        content: nip44.encrypt(JSON.stringify({sigs}), respConvKey),
-      },
-      org.sk,
-    );
-    socket.emitEvent(subId, response);
+    socket.emitEvent(subId, craftResponse(org.sk, request).event);
 
     const result = await resultP;
     expect(result.ok).toBe(true);
@@ -98,7 +116,8 @@ describe('runTokenDraw', () => {
     const socket = new FakeRelaySocket();
     const difficulty = 8; // small so the JS fallback finishes fast, but > 0 so it actually mines.
     const resultP = runTokenDraw({
-      socket,
+      connect: () => socket,
+      attempts: 1,
       community: community(org.pub),
       blindRsa: new MockBlindRsa(),
       credential,
@@ -122,23 +141,7 @@ describe('runTokenDraw', () => {
     expect(countLeadingZeroBits(getEventHash(request))).toBeGreaterThanOrEqual(difficulty);
 
     // The mined event still round-trips to a real draw (the PoW carried through finalizeEvent).
-    const reqConvKey = nip44.utils.getConversationKey(org.sk, request.pubkey);
-    const payload = JSON.parse(nip44.decrypt(request.content, reqConvKey)) as {
-      blinded: string[];
-      replyPubkey: string;
-    };
-    const sigs = payload.blinded.map((_, i) => bytesToBase64(Uint8Array.of(100 + i)));
-    const respConvKey = nip44.utils.getConversationKey(org.sk, payload.replyPubkey);
-    const response = finalizeEvent(
-      {
-        kind: KIND_DRAW_RESPONSE,
-        created_at: Math.floor(Date.now() / 1000),
-        tags: [['p', payload.replyPubkey]],
-        content: nip44.encrypt(JSON.stringify({sigs}), respConvKey),
-      },
-      org.sk,
-    );
-    socket.emitEvent(readSent(socket).subId, response);
+    socket.emitEvent(readSent(socket).subId, craftResponse(org.sk, request).event);
 
     const result = await resultP;
     expect(result.ok).toBe(true);
@@ -149,7 +152,8 @@ describe('runTokenDraw', () => {
     const org = organizer();
     const socket = new FakeRelaySocket();
     const resultP = runTokenDraw({
-      socket,
+      connect: () => socket,
+      attempts: 1,
       community: community(org.pub),
       blindRsa: new MockBlindRsa(),
       credential,
@@ -165,11 +169,16 @@ describe('runTokenDraw', () => {
     if (!result.ok) expect(result.timedOut).toBe(true);
   });
 
-  it('surfaces a relay rejection of the draw request', async () => {
+  it('surfaces a relay rejection of the draw request (fatal — does not retry)', async () => {
     const org = organizer();
+    let opened = 0;
     const socket = new FakeRelaySocket();
     const resultP = runTokenDraw({
-      socket,
+      connect: () => {
+        opened += 1;
+        return socket;
+      },
+      attempts: 4,
       community: community(org.pub),
       blindRsa: new MockBlindRsa(),
       credential,
@@ -186,5 +195,55 @@ describe('runTokenDraw', () => {
     const result = await resultP;
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error).toContain('insufficient proof-of-work');
+    expect(opened).toBe(1); // a relay rejection is permanent — no wasteful re-attempts
+  });
+
+  it('recovers a response the organizer already stored, on a later attempt with the same reply key', async () => {
+    // Attempt 1 sends the request but the 9025 is "lost" (never delivered); the organizer, though,
+    // has already signed + stored it. Attempt 2 opens a FRESH socket and re-subscribes with the same
+    // reply key — the relay replays the stored response, so the draw completes WITHOUT re-drawing.
+    const org = organizer();
+    const sockets: FakeRelaySocket[] = [];
+    const resultP = runTokenDraw({
+      connect: () => {
+        const s = new FakeRelaySocket();
+        sockets.push(s);
+        return s;
+      },
+      attempts: 3,
+      backoffMs: 5,
+      timeoutMs: 50,
+      community: community(org.pub),
+      blindRsa: new MockBlindRsa(),
+      credential,
+      epoch: 5,
+      count: 2,
+      powDifficulty: 0,
+    });
+
+    // Attempt 1: open + send, but deliver NO response → it times out.
+    await waitFor(() => sockets.length >= 1);
+    sockets[0]!.simulateOpen();
+    await tick();
+    const {request: req1} = readSent(sockets[0]!);
+    expect(req1).toBeDefined();
+    // The relay would have this stored 9025 addressed to the (fixed) reply key.
+    const stored = craftResponse(org.sk, req1, 50).event;
+
+    // Attempt 2: a fresh socket opens and re-subscribes; the relay replays the stored response.
+    await waitFor(() => sockets.length >= 2);
+    const s2 = sockets[1]!;
+    s2.simulateOpen();
+    await tick();
+    const {subId: sub2, request: req2} = readSent(s2);
+    expect(req2.id).toBe(req1.id); // SAME signed request — the organizer would dedupe by id (no double charge)
+    s2.emitEvent(sub2, stored);
+
+    const result = await resultP;
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.tokens).toHaveLength(2);
+      expect(result.tokens[0]!.sig[0]).toBe(50);
+    }
   });
 });

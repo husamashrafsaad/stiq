@@ -511,6 +511,19 @@ function loadDraws() {
 }
 function saveDraws(d) { try { writeFileSync(DRAWS_PATH, JSON.stringify(d, null, 2) + '\n'); } catch {} }
 
+// Per-epoch draw state is {used:<count>, seen:[<requestHash>...]}. `seen` makes a repeated draw
+// (a client retry after a lost response) idempotent: we re-sign the same blinded tokens — RSA
+// blind-signing is deterministic, so the member gets identical tokens — but charge the quota once.
+// Tolerate the legacy numeric shape (older draws.json where an epoch mapped straight to a count).
+function epUsed(v) {
+  if (typeof v === 'number') return v;
+  return v && typeof v.used === 'number' ? v.used : 0;
+}
+function epState(v) {
+  if (typeof v === 'number') return {used: v, seen: []};
+  return v && typeof v.used === 'number' ? {used: v.used, seen: Array.isArray(v.seen) ? v.seen : []} : {used: 0, seen: []};
+}
+
 // The issuer PUBLIC key, imported once to verify membership credentials (RFC 9474 RSA-PSS).
 const issuerVerifyKey = await crypto.subtle.importKey(
   'spki', Buffer.from(issuerPubKeyB64, 'base64'),
@@ -526,9 +539,17 @@ async function verifyCredential(tokenBuf, sigBuf) {
   return false;
 }
 
+// Clean base64 only. Rejecting junk also closes a delimiter-injection: a blinded entry containing
+// a separator byte could otherwise let two DISTINCT requests hash to one idempotency key, skip the
+// quota check, and mint tokens for free. (RSA-blinded tokens are ~256+ base64 chars; cap generously.)
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
 async function drawTokensForMember(payload) {
-  const {credToken, credSig, epoch, blinded} = payload || {};
+  const {credToken, credSig, blinded} = payload || {};
   if (!credToken || !credSig || !Array.isArray(blinded) || blinded.length === 0) {
+    return {error: 'malformed draw request'};
+  }
+  if (!blinded.every(b => typeof b === 'string' && b.length > 0 && b.length <= 8192 && BASE64_RE.test(b))) {
     return {error: 'malformed draw request'};
   }
   if (blinded.length > TOKENS_PER_EPOCH) {
@@ -538,24 +559,40 @@ async function drawTokensForMember(payload) {
   if (!(await verifyCredential(tokenBuf, Buffer.from(credSig, 'base64')))) {
     return {error: 'invalid membership credential'};
   }
-  // Per-credential, per-epoch cap. The credential is stable per member, so this caps how many
-  // tokens each member may draw each epoch (the anti-spam knob) without revealing who they are.
+  // Per-credential, per-epoch cap — the core anti-spam knob. The epoch is derived from OUR clock,
+  // NEVER the client's: a request that named its own epoch could otherwise mint TOKENS_PER_EPOCH per
+  // made-up value (epoch=1,2,3,…) from a single credential and defeat the cap entirely. Day-number,
+  // matching the client's currentEpoch(); the blind tokens themselves are epoch-agnostic so the
+  // client keying its wallet by its own epoch is unaffected.
+  const epoch = Math.floor(Date.now() / 1000 / 86400);
   const credId = createHash('sha256').update(tokenBuf).digest('hex');
   const ep = String(epoch);
+  // Fingerprint the exact request via an UNAMBIGUOUS encoding (JSON, not a delimiter join). A client
+  // retry after a lost response resends the SAME blinded set, so if we've already answered it we must
+  // NOT charge the quota again — else a few dropped Tor round-trips would drain a member's allowance.
+  const reqHash = createHash('sha256').update(JSON.stringify(blinded)).digest('hex');
   const draws = loadDraws();
   const perCred = draws[credId] || {};
-  const used = perCred[ep] || 0;
-  if (used + blinded.length > TOKENS_PER_EPOCH) {
+  const state = epState(perCred[ep]);
+  const already = state.seen.includes(reqHash);
+  if (!already && state.used + blinded.length > TOKENS_PER_EPOCH) {
     return {error: `epoch token limit reached (${TOKENS_PER_EPOCH}/epoch)`};
   }
+  // Deterministic: re-signing an already-answered request yields the identical signatures.
   const sigs = [];
   for (const b of blinded) {
-    const sig = await suite.blindSign(privateKey, Buffer.from(String(b), 'base64'));
+    const sig = await suite.blindSign(privateKey, Buffer.from(b, 'base64'));
     sigs.push(Buffer.from(sig).toString('base64'));
   }
-  perCred[ep] = used + blinded.length;
-  draws[credId] = perCred;
-  saveDraws(draws);
+  if (!already) {
+    state.used += blinded.length;
+    state.seen.push(reqHash);
+    perCred[ep] = state;
+    // Prune stale epochs (day-numbers) so draws.json stays bounded over months of uptime.
+    for (const k of Object.keys(perCred)) { if (Number(k) < epoch - 1) delete perCred[k]; }
+    draws[credId] = perCred;
+    saveDraws(draws);
+  }
   return {sigs};
 }
 
@@ -761,7 +798,7 @@ const server = createServer(async (req, res) => {
     let drawnThisEpoch = 0;
     let activeMembers = 0;
     for (const perCred of Object.values(draws)) {
-      const n = perCred[String(epoch)] || 0;
+      const n = epUsed(perCred[String(epoch)]);
       if (n > 0) { drawnThisEpoch += n; activeMembers += 1; }
     }
     return json(res, {tokensPerEpoch: TOKENS_PER_EPOCH, epoch, drawnThisEpoch, activeMembers});
