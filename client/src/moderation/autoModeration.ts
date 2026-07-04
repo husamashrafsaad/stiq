@@ -20,6 +20,7 @@ import {moderatorPubkeySet} from './moderators';
 import {reportedPostId, stiqActionOf} from './report';
 import {isStiqComment} from '../feed/comments';
 import {evaluatePost, type PostRules} from '../feed/postRules';
+import {bodyForMeasure} from '../feed/inlineMedia';
 import {LABEL_NAMESPACE} from '../feed/labels';
 
 export interface AutoModConfig {
@@ -88,7 +89,13 @@ export function autoHiddenPosts(
     if (restored.has(ev.id)) continue;
     if (ev.kind === Kind.Post && isStiqComment(ev)) continue; // comments aren't feed posts
     const postKind = ev.kind === Kind.Article ? 'article' : 'note';
-    const violations = evaluatePost({kind: postKind, body: ev.content, label: labelOf(ev)}, cfg.postRules);
+    // Measure PROSE only — strip inline picture/voice tokens so a base64 blob's thousands of chars
+    // don't count against the note limit (matches the composer's bodyForMeasure gate). Otherwise a
+    // perfectly normal picture post trips "too-long" and is auto-hidden to the log.
+    const violations = evaluatePost(
+      {kind: postKind, body: bodyForMeasure(ev.content), label: labelOf(ev)},
+      cfg.postRules,
+    );
     // Min-length is a compose-time guardrail only; over-max + missing-required-label auto-hide.
     if (violations.includes('label-required')) out.set(ev.id, {code: 'label-required'});
     else if (violations.includes('too-long')) out.set(ev.id, {code: 'too-long'});

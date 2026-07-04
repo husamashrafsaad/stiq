@@ -58,6 +58,13 @@ describe('spaceAutoHidden — length', () => {
     const hidden = spaceAutoHidden(store, [msg('x'.repeat(999))], cfg(DEFAULT_SPACE_RULE_SET));
     expect(hidden.size).toBe(0);
   });
+
+  it('does not count an inline picture token against the length limit', () => {
+    const store = new InMemoryEventStore();
+    const pic = msg(`[[pic:16;4;${'A'.repeat(500)}]]`);
+    const rules: SpaceRuleSet = {...DEFAULT_SPACE_RULE_SET, message: {min: 0, max: 20, labelRequired: false}};
+    expect(spaceAutoHidden(store, [pic], cfg(rules)).has(pic.id)).toBe(false);
+  });
 });
 
 describe('spaceAutoHidden — links', () => {

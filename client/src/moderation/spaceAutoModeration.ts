@@ -18,6 +18,7 @@
 import type {Event} from 'nostr-tools/pure';
 import type {EventStore} from '../nostr/store';
 import {restoredIds} from './autoModeration';
+import {bodyForMeasure} from '../feed/inlineMedia';
 import type {SpaceRuleSet} from '../channels/spaceRules';
 
 export interface SpaceAutoModConfig {
@@ -68,11 +69,14 @@ export function spaceAutoHidden(
       continue;
     }
     if (isEncrypted(ev)) continue; // ciphertext — content rules are composer-enforced for private spaces
-    if (cfg.rules.message.max > 0 && ev.content.length > cfg.rules.message.max) {
+    // Measure/scan PROSE only — strip inline picture/voice tokens so a base64 blob doesn't trip the
+    // length limit (a normal picture message would otherwise be auto-removed to the log).
+    const body = bodyForMeasure(ev.content);
+    if (cfg.rules.message.max > 0 && body.length > cfg.rules.message.max) {
       out.set(ev.id, {code: 'too-long'});
       continue;
     }
-    if (!cfg.rules.allowLinks && URL_RE.test(ev.content)) {
+    if (!cfg.rules.allowLinks && URL_RE.test(body)) {
       out.set(ev.id, {code: 'link-blocked'});
       continue;
     }

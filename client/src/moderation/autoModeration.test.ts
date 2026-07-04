@@ -89,4 +89,22 @@ describe('autoHiddenPosts', () => {
     // No moderators configured → the restore doesn't count → still hidden.
     expect(autoHiddenPosts(s, c, []).has('A')).toBe(true);
   });
+
+  // Regression: a picture note carries its pixel data as a long inline [[pic:…]] token. That base64
+  // must NOT count against the note char limit (the composer already excludes it via bodyForMeasure),
+  // or every normal picture post trips "too-long" and is auto-hidden to the mod log.
+  it('does NOT auto-hide a picture note whose inline media exceeds the char limit', () => {
+    const pic = `[[pic:16;4;${'A'.repeat(500)}]]`;
+    const s = storeWith(note('PIC', pic, 1000), note('LONG', 'x'.repeat(500), 1000));
+    const hidden = autoHiddenPosts(s, cfg(rules({note: {min: 0, max: 280, labelRequired: false}})));
+    expect(hidden.has('PIC')).toBe(false); // media stripped before measuring → within the limit
+    expect(hidden.has('LONG')).toBe(true); // genuinely long prose is still caught
+  });
+
+  it('still auto-hides a picture note whose PROSE (excluding media) is over the limit', () => {
+    const pic = `[[pic:16;4;${'A'.repeat(500)}]]`;
+    const s = storeWith(note('PIC', `${'x'.repeat(300)}${pic}`, 1000));
+    const hidden = autoHiddenPosts(s, cfg(rules({note: {min: 0, max: 280, labelRequired: false}})));
+    expect(hidden.get('PIC')?.code).toBe('too-long'); // 300 chars of real prose is still over 280
+  });
 });
