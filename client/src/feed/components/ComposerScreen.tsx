@@ -608,9 +608,10 @@ export function ComposerScreen({
                   </Text>
                 </Animated.View>
 
-                {/* Insert bar — ICON-ONLY chips (Link · Embed · Audio · Picture) so the audio and
-                    picture options stay clear and all fit one row without wrapping off-screen. Paste
-                    lives in the selection bubble (Copy/Cut/Paste), not here. */}
+                {/* Insert bar — ICON-ONLY chips (Link · Embed · Paste · Audio · Picture) so the
+                    options stay clear and all fit one row without wrapping off-screen. Paste reads the
+                    OS clipboard and drops it in at the caret (the selection bubble still has
+                    Copy/Cut/Paste too, but that needs an existing selection — this works any time). */}
                 <View style={s.insertBar}>
                   <Text style={s.insertLabel}>Insert</Text>
                   <Pressable style={s.insertChip} accessibilityLabel="Insert link" onPress={openLinkDialog}>
@@ -618,6 +619,9 @@ export function ComposerScreen({
                   </Pressable>
                   <Pressable style={s.insertChip} accessibilityLabel="Embed a saved post" onPress={() => setSavedPickerOpen(true)}>
                     <Icon name="🔖" size={19} />
+                  </Pressable>
+                  <Pressable style={s.insertChip} accessibilityLabel="Paste from clipboard" onPress={() => edRef.current?.paste()}>
+                    <Icon name="📋" size={19} />
                   </Pressable>
                   {allowVoice && (
                     <Pressable style={s.insertChip} accessibilityLabel="Record audio" onPress={() => setVoiceOpen(true)}>

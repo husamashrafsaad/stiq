@@ -37,6 +37,22 @@ const COMMENT_BUBBLE_SVG =
   '9.75575 23.8894 4 16.0278 4Z"/></svg>';
 SVG[strip('💬')] = COMMENT_BUBBLE_SVG;
 
+// Clipboard (📋) — the paste affordance for the editor Insert bar. Twemoji doesn't bundle 1f4cb in
+// our subset, so we draw a clean clipboard in Twemoji's own palette (board #99AAB5, paper #E1E8ED,
+// clip #66757F) — crisp and pixel-identical on every device, matching the colourful chips beside it.
+const CLIPBOARD_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36">' +
+  '<rect x="6.5" y="6" width="23" height="27" rx="3" fill="#99AAB5"/>' +
+  '<rect x="9.5" y="11" width="17" height="19" rx="1.5" fill="#E1E8ED"/>' +
+  '<rect x="11.5" y="16" width="13" height="1.8" rx="0.9" fill="#AAB8C2"/>' +
+  '<rect x="11.5" y="20" width="13" height="1.8" rx="0.9" fill="#AAB8C2"/>' +
+  '<rect x="11.5" y="24" width="8" height="1.8" rx="0.9" fill="#AAB8C2"/>' +
+  '<rect x="11" y="4" width="14" height="6.5" rx="3.25" fill="#66757F"/>' +
+  '<circle cx="18" cy="5" r="2.3" fill="#66757F"/>' +
+  '<circle cx="18" cy="5" r="1" fill="#CCD6DD"/>' +
+  '</svg>';
+SVG[strip('📋')] = CLIPBOARD_SVG;
+
 export interface IconProps {
   /** The emoji character to render (e.g. "💬"). */
   name: string;
