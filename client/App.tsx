@@ -27,6 +27,7 @@ import {ErrorBoundary} from './src/app/ErrorBoundary';
 import {createTorManager} from './src/tor';
 import type {ConnectionState} from './src/connection';
 import {AppShell} from './src/app';
+import {StiqAlertHost} from './src/ui/StiqAlert';
 import {SplashScreen} from './src/app/screens/SplashScreen';
 import {AppRuntime, type AppSnapshot} from './src/app/AppRuntime';
 import {MAX_JOIN_CODE_LEN} from './src/onboarding/join';
@@ -1352,6 +1353,24 @@ function App(): React.JSX.Element {
     setAddCommunityMode(true);
   }, []);
 
+  // Give feedback when a fire-and-forget write actually fails, instead of a dead tap. Master makes
+  // vote/reaction/pinned/DM writes swallow silently; we surface them so nothing vanishes without a
+  // trace. Mirrors the composer/comment wording: the blind-posting token is an invisible detail, so
+  // a failure after the runtime's transparent top-up reads as a transient connectivity hiccup —
+  // NEVER a "draw more tokens" prompt. No-op when the runtime isn't ready (undefined promise).
+  const runWrite = useCallback((p: Promise<unknown> | null | undefined): void => {
+    if (!p) return;
+    void p.catch((e: unknown) => {
+      const offlineish = e instanceof Error && e.name === 'BlindTokensExhausted';
+      Alert.alert(
+        'Couldn’t do that',
+        offlineish
+          ? 'We couldn’t reach your community — check your connection and try again in a moment.'
+          : e instanceof Error ? e.message : 'Something went wrong — please try again.',
+      );
+    });
+  }, []);
+
   // Hold the splash until the runtime knows the real enrolled state, so onboarding never flashes
   // for an already-enrolled user on cold start. By the time init() settles it has already emitted
   // the real snapshot, so the splash hands off directly to the lock screen (or onboarding).
@@ -1453,25 +1472,25 @@ function App(): React.JSX.Element {
         })();
       }}
       onPromoteChannelPost={(message, content, tags, title, label, contentWarning) => {
-        void runtimeRef.current?.promoteChannelPost(message, content, tags, title, label, contentWarning);
+        runWrite(runtimeRef.current?.promoteChannelPost(message, content, tags, title, label, contentWarning));
       }}
       onSendDm={(peer, text, replyTo) => {
-        void runtimeRef.current?.sendDM(peer, text, replyTo);
+        runWrite(runtimeRef.current?.sendDM(peer, text, replyTo));
       }}
       onReactDm={(peer, targetRumorId, emoji) => {
-        void runtimeRef.current?.reactToDM(peer, targetRumorId, emoji);
+        runWrite(runtimeRef.current?.reactToDM(peer, targetRumorId, emoji));
       }}
       onVote={(postId, authorPubkey, direction) => {
-        // Blind writes refill tokens behind the scenes; a rare offline exhaustion just no-ops a tap
-        // (swallowed so it's never an unhandled rejection — and never a token prompt).
-        void runtimeRef.current?.vote(postId, authorPubkey, direction)?.catch(() => {});
+        // Blind writes refill tokens transparently; if a ✦ tap still fails (offline / mint down),
+        // runWrite surfaces the neutral connectivity message so it is never a silent no-op.
+        runWrite(runtimeRef.current?.vote(postId, authorPubkey, direction));
       }}
       onCreateChannel={meta => runtimeRef.current?.createChannel(meta) ?? Promise.resolve(null)}
       onEditChannel={(id, meta) => { void runtimeRef.current?.editChannel(id, meta); }}
       onDeleteChannel={id => { void runtimeRef.current?.deleteChannel(id); }}
       onSetChannelPinned={(id, mid) => { void runtimeRef.current?.setChannelPinned(id, mid); }}
       onSetChannelInteractions={(mid, perm) => { void runtimeRef.current?.setChannelInteractions(mid, perm); }}
-      onReactToChannelMessage={(mid, pk, emoji) => { void runtimeRef.current?.reactToChannelMessage(mid, pk, emoji); }}
+      onReactToChannelMessage={(mid, pk, emoji) => { runWrite(runtimeRef.current?.reactToChannelMessage(mid, pk, emoji)); }}
       onGetReactionsByTarget={() => runtimeRef.current?.getReactionsByTarget() ?? new Map()}
       getChannelMessageInteractions={(cid, mid) =>
         runtimeRef.current?.getChannelMessageInteractions(cid, mid) ?? {comments: false, reactions: false}
@@ -1479,7 +1498,7 @@ function App(): React.JSX.Element {
       onPostToChannel={(channelId, content) => {
         const notice = runtimeRef.current?.checkLimit('channel');
         if (notice) { Alert.alert('Limit reached', notice); return; }
-        void runtimeRef.current?.postToChannel(channelId, content);
+        runWrite(runtimeRef.current?.postToChannel(channelId, content));
       }}
       onEditChannelMessage={(channelId, originalId, content) => {
         void runtimeRef.current?.editChannelMessage(channelId, originalId, content);
@@ -1511,14 +1530,14 @@ function App(): React.JSX.Element {
       onDeleteGroup={groupId => { void runtimeRef.current?.deleteGroup(groupId); }}
       onTransferGroupOwner={(groupId, pubkey) => { void runtimeRef.current?.transferGroupOwner(groupId, pubkey); }}
       onSetGroupInteractions={(gid, mid, perm) => { void runtimeRef.current?.setGroupInteractions(gid, mid, perm); }}
-      onReactToGroupMessage={(gid, mid, pk, emoji) => { void runtimeRef.current?.reactToGroupMessage(gid, mid, pk, emoji); }}
+      onReactToGroupMessage={(gid, mid, pk, emoji) => { runWrite(runtimeRef.current?.reactToGroupMessage(gid, mid, pk, emoji)); }}
       getGroupPostInteractions={(gid, mid) =>
         runtimeRef.current?.getGroupPostInteractions(gid, mid) ?? {comments: false, reactions: false}
       }
-      onPostToGroup={(groupId, content, replyTo) => { void runtimeRef.current?.postToGroup(groupId, content, replyTo); }}
+      onPostToGroup={(groupId, content, replyTo) => { runWrite(runtimeRef.current?.postToGroup(groupId, content, replyTo)); }}
       onInviteToGroup={(groupId, pubkey) => { void runtimeRef.current?.inviteToGroup(groupId, pubkey); }}
       onEditGroupMessage={(gid, mid, content) => { void runtimeRef.current?.editGroupMessage(gid, mid, content); }}
-      onReplyToGroup={(groupId, parentId, content) => { void runtimeRef.current?.replyToGroupMessage(groupId, parentId, content); }}
+      onReplyToGroup={(groupId, parentId, content) => { runWrite(runtimeRef.current?.replyToGroupMessage(groupId, parentId, content)); }}
       onGetGroupState={groupId => runtimeRef.current?.getGroupState(groupId) ?? null}
       onGetGroupMembers={groupId => runtimeRef.current?.getGroupMembers(groupId) ?? []}
       onGetGroupAdmins={groupId => runtimeRef.current?.getGroupAdmins(groupId) ?? []}
@@ -1553,7 +1572,7 @@ function App(): React.JSX.Element {
         });
       }}
       onSetPinnedComment={(postId, postAuthorPubkey, postKind, content) => {
-        void runtimeRef.current?.setPinnedComment(postId, postAuthorPubkey, postKind, content)?.catch(() => {});
+        runWrite(runtimeRef.current?.setPinnedComment(postId, postAuthorPubkey, postKind, content));
       }}
       onGetProfile={pubkey => runtimeRef.current?.getProfile(pubkey) ?? {
         pubkey, npub: '', channels: [], posts: [], ideaCount: 0,
@@ -1685,6 +1704,9 @@ function App(): React.JSX.Element {
         a screen's Modal (which is why "Open link" did nothing from channels/sheets). Any component
         opens links via openSafeLink(); this renders the one SafeWebView. */}
     <SafeLinkHost />
+    {/* The single themed alert surface: every Alert.alert(...) routes here (installStiqAlert),
+        rendered last so a dialog floats above every screen, sheet and the private browser. */}
+    <StiqAlertHost />
     </>
   );
 }

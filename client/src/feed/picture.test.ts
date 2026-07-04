@@ -65,7 +65,7 @@ describe('picture token codec', () => {
   it('strips tokens from a body and summarises a picture-only body', () => {
     const token = encodeInlinePicture(sampleResult(), 'none', 'roof');
     expect(stripInlinePictures(`hi ${token} bye`).trim()).toBe('hi  bye'.trim());
-    expect(inlinePictureSummary(token)).toBe('▦ Picture');
+    expect(inlinePictureSummary(token)).toBe('🖼️ Picture');
     expect(inlinePictureSummary(`caption ${token}`)).toBe('caption');
     expect(inlinePictureSummary('no picture here')).toBe('no picture here');
     // A picture-only body never leaks its base64 into a one-line preview.

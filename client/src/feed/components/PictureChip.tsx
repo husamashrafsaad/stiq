@@ -2,7 +2,7 @@
  * PictureChip — renders an inline Stiq Picture (feed / comments / DM / channel), matching the
  * design's in-context spec.
  *
- * Idle: a quiet chip "▦ Label · tap to load" — no size, no specs. Tapping expands the chip into a
+ * Idle: a quiet chip "🖼️ Label · tap to load" — no size, no specs. Tapping expands the chip into a
  * square stage (.38s cubic-bezier) with a cheap blocky placeholder + spinner + "Fetching over Tor…",
  * then paints the pixel-art. The bytes rode inline with the post (synced over Tor like everything);
  * a short deliberate delay preserves the load-on-tap feel. Once loaded, a ⤢ button appears and a
@@ -12,6 +12,7 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {Animated, Easing, Image, Modal, Pressable, StyleSheet, Text, View} from 'react-native';
 import {colors, radius, weight as fweight} from '../../ui/theme';
+import {Icon} from '../../ui/icons';
 import {getMediaService} from '../../media/mediaService';
 import {indexedPngDataUri} from '../../media/png';
 import {fmtKB, weight as pictureWeight} from '../pixelEngine';
@@ -119,7 +120,7 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
         accessibilityLabel="picture-chip"
         disabled={failed}>
         <View style={s.tile}>
-          <Text style={s.tileIcon}>▦</Text>
+          <Icon name="🖼️" size={17} />
         </View>
         <Text style={s.chipLabel} numberOfLines={1}>
           {failed ? "Couldn't load picture" : label}
@@ -238,7 +239,6 @@ const s = StyleSheet.create({
     marginTop: 4,
   },
   tile: {width: 30, height: 30, borderRadius: 8, backgroundColor: colors.accentSoft, alignItems: 'center', justifyContent: 'center'},
-  tileIcon: {color: colors.link, fontSize: 15},
   chipLabel: {flex: 1, color: colors.textPrimary, fontSize: 13.5, fontWeight: fweight.semibold},
   chipDim: {color: colors.textMuted, fontWeight: fweight.medium},
   go: {width: 26, height: 26, borderRadius: 13, backgroundColor: colors.surfaceHover, alignItems: 'center', justifyContent: 'center'},

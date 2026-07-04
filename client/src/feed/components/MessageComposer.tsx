@@ -5,15 +5,16 @@
  * outside it. Because every surface renders this same component, a change here updates the editor on
  * all of them at once.
  *
- * The `+` popover carries the standard attach actions, identical on every surface: **Embed a post ·
- * Add a link · Expand to editor** (each shown only when the caller wires it, except "Add a link"
- * which is always available since it just appends a URL to the draft).
+ * The `+` popover carries the standard attach actions: **Embed a post · Add a link · Add picture ·
+ * Record voice · Expand to editor** (each shown only when the caller wires it, except "Add a link"
+ * which is always available since it just appends a URL to the draft). Where every action is enabled
+ * the menu is identical on all surfaces.
  *
- * Voice is the one per-surface twist and it never clutters the `+`: when a caller passes
- * `onRecordVoice` AND the box is empty, the trailing button shows a 🎙️ mic (tap to record) instead
- * of the ↑ arrow. The moment there's text to send it flips back to ↑. So DMs (and any voice-enabled
- * channel/group) get voice "on the arrow when the box is empty", while their `+` menu stays exactly
- * the same as everyone else's.
+ * Voice has TWO entry points, both gated on the same permission — whenever the caller passes
+ * `onRecordVoice` (organizer-enabled on channels/groups, always on in DMs): pick **Record voice**
+ * from the `+` to attach a clip at any time (even after typing text), OR — when the box is empty —
+ * tap the trailing button, which shows a 🎙️ mic instead of the ↑ arrow (WhatsApp/Telegram style) and
+ * flips back to ↑ the moment there's text to send.
  */
 import React, {useState} from 'react';
 import {
@@ -28,6 +29,7 @@ import {
   type TextInputSelectionChangeEventData,
 } from 'react-native';
 import {colors} from '../../ui/theme';
+import {Icon, hasIcon} from '../../ui/icons';
 import {dirAlign, firstStrongDir, splitParagraphs} from '../../ui/textDirection';
 
 /** Accent trailing round-button metrics (＋ and send/mic), matching the Channels mockup. */
@@ -88,13 +90,16 @@ export function MessageComposer({
   // Empty box + voice enabled → the trailing button records instead of sending.
   const voiceMode = !!onRecordVoice && !value.trim();
 
-  // Standard `+` actions — identical on every surface. "Add a link" is always offered (it just
-  // appends a URL to the draft); Embed/Expand appear only when the caller wires them.
+  // Standard `+` actions. "Add a link" is always offered (it just appends a URL to the draft); the
+  // rest appear only when the caller wires them, so the menu matches everywhere they're all enabled.
+  // "Record voice" is gated on the SAME condition as the empty-box mic (onRecordVoice), so voice is
+  // reachable both ways: tap the mic on an empty box, or pick it here to attach one after typing.
   const items: {icon: string; label: string; onPress: () => void}[] = [];
   if (onEmbed) items.push({icon: '🚀', label: 'Embed a post', onPress: onEmbed});
   items.push({icon: '🔗', label: 'Add a link', onPress: () => { setLinkDraft(''); setLinkOpen(true); }});
+  if (onAddPicture) items.push({icon: '🖼️', label: 'Add picture', onPress: onAddPicture});
+  if (onRecordVoice) items.push({icon: '🎙️', label: 'Record voice', onPress: onRecordVoice});
   if (onExpand) items.push({icon: '✏️', label: 'Expand to editor', onPress: onExpand});
-  if (onAddPicture) items.push({icon: '▦', label: 'Add picture', onPress: onAddPicture});
 
   const attachLink = (): void => {
     const url = normalizeLink(linkDraft);
@@ -151,7 +156,11 @@ export function MessageComposer({
               style={[s.menuRow, i === items.length - 1 && s.menuRowLast]}
               accessibilityLabel={`composer-add-${it.label}`}
               onPress={() => { setMenuOpen(false); it.onPress(); }}>
-              <Text style={s.menuIcon}>{it.icon}</Text>
+              {/* Functional emoji render as flat Twemoji SVG via <Icon> (identical on every device,
+                  matching the Expand editor's insert bar); a glyph with no Twemoji falls back to text. */}
+              <View style={s.menuIcon}>
+                {hasIcon(it.icon) ? <Icon name={it.icon} size={16} /> : <Text style={s.menuIconTxt}>{it.icon}</Text>}
+              </View>
               <Text style={s.menuLabel}>{it.label}</Text>
             </Pressable>
           ))}
@@ -273,7 +282,8 @@ const s = StyleSheet.create({
     borderBottomColor: colors.border,
   },
   menuRowLast: {borderBottomWidth: 0},
-  menuIcon: {fontSize: 15, width: 20, textAlign: 'center'},
+  menuIcon: {width: 22, alignItems: 'center', justifyContent: 'center'},
+  menuIconTxt: {fontSize: 15, textAlign: 'center'},
   menuLabel: {fontSize: 15, color: colors.textPrimary},
 
   // "Add a link" prompt (centered card)

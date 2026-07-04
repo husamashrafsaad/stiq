@@ -145,7 +145,7 @@ export function FullMessageEditor({
           )}
           {pictureRules?.allow && (
             <Pressable style={s.insertBtn} onPress={() => setPictureOpen(true)}>
-              <Text style={s.picGlyph}>▦</Text><Text style={s.insertLabel}>Picture</Text>
+              <Icon name="🖼️" size={15} /><Text style={s.insertLabel}>Picture</Text>
             </Pressable>
           )}
         </View>
@@ -279,7 +279,6 @@ const s = StyleSheet.create({
   },
   insertBtn: {flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 10},
   insertLabel: {color: colors.textSecondary, fontSize: 14, fontWeight: '500'},
-  picGlyph: {color: colors.textSecondary, fontSize: 15},
   body: {flex: 1},
   bodyContent: {padding: 16},
 
