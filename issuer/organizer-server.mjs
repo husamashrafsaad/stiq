@@ -18,6 +18,7 @@ import {dirname, join} from 'path';
 import {timingSafeEqual, randomBytes, createHash} from 'crypto';
 import QRCode from 'qrcode';
 import {startMailbox} from './mailbox.mjs';
+import {createContentKeyCustody} from './contentEpochKeys.mjs';
 import {organizerIdentity, signConfig, signRoster, signLimits, signGuide, signPermissions, publish} from './organizer-nostr.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -175,9 +176,18 @@ function loadOrMintCommunityKey() {
 }
 const communityKeyB64 = loadOrMintCommunityKey();
 
-// Community code v3 carries the organizer npub (moderation trust root) AND the community key
-// (so members can attribute blind posts). v1/v2 clients ignore the trailing field.
-const communityCode   = 'stiq:community:3;' + RELAY_ONION + ';' + issuerPubKeyB64 + ';' + organizer.npub + ';' + communityKeyB64;
+// Shared Tor v3 onion client-auth private key (lever 2): the credential a member's device needs to
+// REACH the auth-gated relay onion. Provisioned by deploy/stiq-up.sh (RELAY_ONION_AUTH=1) and
+// passed in as env; empty ⇒ a public onion, so we emit a v3 code and no reach credential.
+const onionAuthKeyB32 = (process.env.STIQ_ONION_AUTH_KEY || '').trim();
+const hasOnionAuth = /^[A-Z2-7]{52}$/.test(onionAuthKeyB32);
+
+// Community code v3 carries the organizer npub (moderation trust root) AND the community key (so
+// members can attribute blind posts). v4 additionally carries the onion client-auth key (reach
+// credential). Older clients ignore trailing fields they don't understand.
+const communityCode = hasOnionAuth
+  ? 'stiq:community:4;' + RELAY_ONION + ';' + issuerPubKeyB64 + ';' + organizer.npub + ';' + communityKeyB64 + ';' + onionAuthKeyB32
+  : 'stiq:community:3;' + RELAY_ONION + ';' + issuerPubKeyB64 + ';' + organizer.npub + ';' + communityKeyB64;
 
 const pemText = readFileSync(PEM_PATH, 'utf8')
   .replace(/-----BEGIN PRIVATE KEY-----/, '')
@@ -221,6 +231,8 @@ function buildJoinCode(inviteCode) {
     i: inviteCode,
     ck: communityKeyB64, // shared community key — lets the member attribute blind posts
   };
+  // Onion client-auth reach credential (lever 2), present only when the relay onion is auth-gated.
+  if (hasOnionAuth) json.oa = onionAuthKeyB32;
   // Embed tag policy (compact keys) so new members get it from day one, before any relay sync.
   if (policy.communityTags.length > 0 || !policy.pinCommunityTags || !policy.allowMemberTags) {
     json.tp = {ct: policy.communityTags, pin: policy.pinCommunityTags, mem: policy.allowMemberTags};
@@ -577,6 +589,19 @@ async function verifyCredential(tokenBuf, sigBuf) {
   }
   return false;
 }
+
+// Content epoch key custody (lever 1 read meter). Custodies the rotating K_E that seal blind-post
+// bodies and hands one to a member who SPENDS a valid blind read-token (mailbox kind 9026). A
+// read-token is the same blind-RSA object as a posting token, so verifyCredential is the verifier;
+// the read spent-set (separate from the relay's posting spent-set) enforces one epoch unlock per
+// token. rotateEvery bounds a leaked K_E's blast radius. SHIPS DARK until the client requests
+// unlocks + the recordPost/publish-epoch wires below are driven (see ANONYMIZATION handoff).
+const CONTENT_ROTATE_EVERY = Math.max(1, parseInt(process.env.STIQ_CONTENT_ROTATE_EVERY || '500', 10) || 500);
+const contentCustody = createContentKeyCustody({
+  rotateEvery: CONTENT_ROTATE_EVERY,
+  statePath: join(__dirname, 'content_epochs.json'),
+  verifyToken: verifyCredential,
+});
 
 // Clean base64 only. Rejecting junk also closes a delimiter-injection: a blinded entry containing
 // a separator byte could otherwise let two DISTINCT requests hash to one idempotency key, skip the
@@ -1225,6 +1250,9 @@ startMailbox({
   organizerPub,
   signToken,
   drawTokens: drawTokensForMember,
+  // Read-token → content epoch key redemption (lever 1 meter). Verifies + spends the token and
+  // returns K_E, all blind to the npub. See contentCustody above.
+  unlockEpoch: contentCustody.unlockEpoch,
   enrollPoW: ENROLL_POW,
   // Live getter so the dashboard's Draw-protection control tunes the in-flight ceiling without a
   // restart. 0 = unlimited. Shed requests are simply not answered; the client retries.

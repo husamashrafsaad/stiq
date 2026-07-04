@@ -29,6 +29,16 @@ export const TAG_SIG = 'stiq_sig';
 export const TAG_ATTR = 'stiq_attr';
 
 /**
+ * Content-encryption markers on a blind post whose BODY is sealed under a content epoch key (see
+ * ./contentKey). `['encrypted','nip44']` marks the content as NIP-44 ciphertext and `['ke', E]`
+ * names the epoch key needed to decrypt it — matching the private-space convention so the relay
+ * cannot tell a members-only post apart from any other encrypted event. Absent on a plaintext post.
+ */
+export const TAG_ENC = 'encrypted';
+export const ENC_NIP44 = 'nip44';
+export const TAG_KE = 'ke';
+
+/**
  * Kind of the internal author "attestation" that lives ENCRYPTED inside a `stiq_attr` tag. It is
  * a normal Nostr event signed by the author's real key, but it is NEVER published to a relay on
  * its own — it only ever travels as ciphertext, so its kind is arbitrary and outside every

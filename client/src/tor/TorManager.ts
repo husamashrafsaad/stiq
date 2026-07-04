@@ -11,7 +11,7 @@ import {ALLOW_CLEARNET_FALLBACK} from '../config';
 import type {ConnectionState} from '../connection';
 import type {TorBackend} from './backend';
 import {buildStartConfig} from './bridges';
-import type {BootstrapProgress, SocksProxy, TorBackendEvent, TransportType} from './types';
+import type {BootstrapProgress, SocksProxy, TorBackendEvent, TorStartConfig, TransportType} from './types';
 
 export interface TorManagerOptions {
   transport?: TransportType;
@@ -20,6 +20,13 @@ export interface TorManagerOptions {
   dataDir?: string;
   /** Bootstrap deadline; on expiry the manager goes offline (no fallback). */
   bootstrapTimeoutMs?: number;
+  /** v3 onion client-auth reach credential for a members-only relay onion (lever 2). Threaded
+   *  straight through to the native start config; absent → a public onion. See ./onionAuth. */
+  onionAuth?: TorStartConfig['onionAuth'];
+  /** Resolver pulled at EACH connect for the current onion-auth credential — so the manager always
+   *  reaches the ACTIVE community's onion without the caller re-wiring on every switch. Overrides
+   *  the static `onionAuth`; a set setOnionAuth() value still wins over this. */
+  resolveOnionAuth?: () => TorStartConfig['onionAuth'] | null;
 }
 
 const DEFAULT_BOOTSTRAP_TIMEOUT_MS = 60_000;
@@ -58,6 +65,10 @@ export class TorManager {
   // Resolver for the in-flight connect() promise, so a superseding connect/disconnect can
   // release it instead of leaving the caller awaiting forever.
   private releaseInFlight?: (state: ConnectionState) => void;
+  // Late-bound onion-auth reach credential (lever 2). Undefined = use options.onionAuth; a set
+  // value (incl. null) overrides it. Applied on the NEXT connect, so the app sets it when a
+  // members-only community becomes active and it takes effect on the ensuing (re)connect.
+  private onionAuthOverride?: TorStartConfig['onionAuth'] | null;
 
   constructor(
     private readonly backend: TorBackend,
@@ -71,6 +82,16 @@ export class TorManager {
 
   getState(): ConnectionState {
     return this.state;
+  }
+
+  /**
+   * Set (or clear, with null) the v3 onion client-auth reach credential for a members-only relay
+   * onion (lever 2). Takes effect on the NEXT connect() — call it before reconnecting when the
+   * active community changes. Passing null forces a public-onion connect even if options carried
+   * an auth credential.
+   */
+  setOnionAuth(auth: TorStartConfig['onionAuth'] | null): void {
+    this.onionAuthOverride = auth;
   }
 
   /** The active SOCKS proxy, or null. Non-null ONLY while connected. */
@@ -131,6 +152,14 @@ export class TorManager {
     }
     if (overrides?.bridgeLines && overrides.bridgeLines.length > 0) {
       merged.bridgeLines = overrides.bridgeLines;
+    }
+    // Resolve the onion-auth reach credential fresh for THIS attempt (lever 2). Precedence:
+    // explicit setOnionAuth() override > per-connect resolver (active community) > static option.
+    if (this.options.resolveOnionAuth) {
+      merged.onionAuth = this.options.resolveOnionAuth() ?? undefined;
+    }
+    if (this.onionAuthOverride !== undefined) {
+      merged.onionAuth = this.onionAuthOverride ?? undefined;
     }
     const config = buildStartConfig(merged);
 

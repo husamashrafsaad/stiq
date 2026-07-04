@@ -1,0 +1,140 @@
+/**
+ * Content epoch key custody (organizer side) — the server half of lever 1's read meter.
+ *
+ * The organizer mints the rotating content epoch keys K_E that seal blind-post bodies (see the
+ * client's blind/contentKey.ts + blind/blindSigner.ts), and hands K_E to a member only when they
+ * SPEND a valid blind read-token (mailbox kind 9026 → this module's unlockEpoch). It:
+ *
+ *   • custodies the keys (one 32-byte key per epoch), persisted to a JSON sidecar;
+ *   • ROTATES volume-based — a fresh epoch key every `rotateEvery` posts, so a single unlocked K_E
+ *     exposes at most that many posts (bounds a leaked-key blast radius);
+ *   • enforces the read meter with a spent-set keyed on the token bytes: one epoch unlock per token,
+ *     so a member's finite read-token budget caps how much reading they (or anyone they share tokens
+ *     with) can unlock.
+ *
+ * Anonymity: token verification is blind (the injected `verifyToken` checks the issuer signature
+ * over the opaque token; the organizer never learns which npub is reading). Retry-idempotency is
+ * handled UPSTREAM by the mailbox's event-id dedupe + the relay replaying the stored 9027, so the
+ * spent-set here only ever blocks a genuinely DISTINCT reuse of the same token.
+ *
+ * Pure-ish + injectable: pass `load`/`save` (defaults: fs JSON sidecar at `statePath`) and
+ * `verifyToken` so the rotation + spent-set logic is unit-testable without fs or a real issuer.
+ */
+import {randomBytes, createHash} from 'crypto';
+import {readFileSync, writeFileSync, existsSync} from 'fs';
+
+/** 32-byte content epoch key, base64 — used directly as a NIP-44 v2 conversation key by clients. */
+function mintKeyB64() {
+  return randomBytes(32).toString('base64');
+}
+
+function defaultLoad(statePath) {
+  return () => {
+    try {
+      if (statePath && existsSync(statePath)) return JSON.parse(readFileSync(statePath, 'utf8'));
+    } catch {
+      /* corrupt sidecar — start fresh rather than crash the organizer */
+    }
+    return null;
+  };
+}
+
+function defaultSave(statePath) {
+  return state => {
+    if (!statePath) return;
+    try {
+      writeFileSync(statePath, JSON.stringify(state));
+    } catch {
+      /* best-effort persistence; an unwritable disk must not take the mailbox down */
+    }
+  };
+}
+
+/**
+ * @param {object} opts
+ * @param {number} opts.rotateEvery   posts per epoch before a fresh key is minted (volume rotation)
+ * @param {string} [opts.statePath]   JSON sidecar path (default persistence)
+ * @param {() => any} [opts.load]     injected loader (tests)
+ * @param {(s:any) => void} [opts.save] injected saver (tests)
+ * @param {(token:Buffer, sig:Buffer) => Promise<boolean>} opts.verifyToken  blind read-token check
+ */
+export function createContentKeyCustody(opts) {
+  const rotateEvery = Math.max(1, Number(opts.rotateEvery) || 500);
+  const load = opts.load || defaultLoad(opts.statePath);
+  const save = opts.save || defaultSave(opts.statePath);
+  const verifyToken = opts.verifyToken || (async () => false);
+
+  const state = load() || {current: 0, postsInEpoch: 0, keys: {}, spent: []};
+  if (!state.keys || typeof state.keys !== 'object') state.keys = {};
+  if (!state.keys[state.current]) state.keys[state.current] = mintKeyB64();
+  const spent = new Set(Array.isArray(state.spent) ? state.spent : []);
+
+  function persist() {
+    state.spent = [...spent];
+    save(state);
+  }
+  // Mint the initial epoch key on first run.
+  persist();
+
+  function currentEpoch() {
+    return state.current;
+  }
+  /** The key new posts are sealed under (the newest epoch) — base64. */
+  function currentKey() {
+    return state.keys[state.current];
+  }
+  function keyFor(epoch) {
+    return Object.prototype.hasOwnProperty.call(state.keys, epoch) ? state.keys[epoch] : null;
+  }
+
+  /**
+   * Record one observed post; rotate to a fresh epoch key once `rotateEvery` posts have accrued.
+   * Returns the (possibly advanced) current epoch and whether a rotation happened.
+   */
+  function recordPost() {
+    state.postsInEpoch += 1;
+    let rotated = false;
+    if (state.postsInEpoch >= rotateEvery) {
+      state.current += 1;
+      state.postsInEpoch = 0;
+      state.keys[state.current] = mintKeyB64();
+      rotated = true;
+    }
+    persist();
+    return {epoch: state.current, rotated};
+  }
+
+  /**
+   * Redeem one blind read-token for a content epoch key. Verifies the token's issuer signature,
+   * enforces one-unlock-per-token via the spent-set, and returns the requested K_E. Shape mirrors
+   * o.drawTokens: resolves to `{key, epoch}` on success or `{error}` on refusal (never throws).
+   */
+  async function unlockEpoch(payload) {
+    const epoch = payload && payload.epoch;
+    if (!Number.isInteger(epoch) || epoch < 0) return {error: 'bad epoch'};
+    const key = keyFor(epoch);
+    if (!key) return {error: 'unknown content epoch'};
+    if (typeof payload.token !== 'string' || typeof payload.sig !== 'string') {
+      return {error: 'missing read-token'};
+    }
+    let tokenBuf, sigBuf;
+    try {
+      tokenBuf = Buffer.from(payload.token, 'base64');
+      sigBuf = Buffer.from(payload.sig, 'base64');
+    } catch {
+      return {error: 'malformed read-token'};
+    }
+    const ok = await verifyToken(tokenBuf, sigBuf);
+    if (!ok) return {error: 'invalid read-token'};
+    // One epoch unlock per token. Keyed on the token bytes so the meter is enforced regardless of
+    // which epoch was requested; genuine retries are deduped upstream (mailbox event-id + relay
+    // replay), so this only blocks a distinct reuse.
+    const id = createHash('sha256').update(tokenBuf).digest('hex');
+    if (spent.has(id)) return {error: 'read-token already spent'};
+    spent.add(id);
+    persist();
+    return {key, epoch};
+  }
+
+  return {currentEpoch, currentKey, keyFor, recordPost, unlockEpoch, spentCount: () => spent.size};
+}

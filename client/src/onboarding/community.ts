@@ -6,20 +6,29 @@
  *   v1: stiq:community:1;<relay-onion-ws-url>;<issuer-rsa-public-key-base64-DER>
  *   v2: stiq:community:2;<relay-onion-ws-url>;<issuer-rsa-public-key-base64-DER>;<organizer-npub>
  *   v3: stiq:community:3;<relay-onion-ws-url>;<issuer-rsa-public-key-base64-DER>;<organizer-npub>;<community-key-base64>
+ *   v4: stiq:community:4;<relay>;<issuer>;<organizer-npub>;<community-key-base64>;<onion-auth-key-base32>
  *
  * The organizer npub is the moderation root of trust: clients honor a dynamic moderator
  * roster and rate-limit policy only when signed by this key (see moderation/organizerConfig).
  * v3 additionally carries the shared community key — the membership secret every member holds to
  * attribute blind posts locally while the relay/host stays blind (see blind-posting, branch
  * claude/unruffled-ritchie-32f612). It is NOT a signing key; it decrypts attribution only.
+ * v4 additionally carries the community's shared Tor v3 onion client-auth PRIVATE key (lever 2):
+ * the credential a member's device needs to REACH the relay onion at all, so an outsider who only
+ * learns the `.onion` address cannot connect (see ../tor/onionAuth, deploy/stiq-up.sh). Like the
+ * community key it is a shared membership secret, not a per-member/signing key.
+ *
+ * NOTE: from v3 on the community code carries secret key material — it is a membership credential,
+ * not a public QR. Treat it as a secret (deliver it over the enrollment mailbox / a private channel).
  */
 import {isOnionWsUrl} from '../util/onion';
+import {isValidAuthKeyBase32} from '../tor/onionAuth';
 import type {TagPolicy} from '../feed/tagPolicy';
 
 export const COMMUNITY_PREFIX = 'stiq:community:';
-/** Version emitted by encodeCommunity. v1/v2/v3 codes are all accepted on parse. */
-export const COMMUNITY_VERSION = '3';
-const SUPPORTED_VERSIONS = new Set(['1', '2', '3']);
+/** Version emitted by encodeCommunity. v1–v4 codes are all accepted on parse. */
+export const COMMUNITY_VERSION = '4';
+const SUPPORTED_VERSIONS = new Set(['1', '2', '3', '4']);
 
 export interface Community {
   relayUrl: string;
@@ -50,6 +59,14 @@ export interface Community {
    * stays blind. It is the community's membership secret; absent for v1/v2 codes (no blind posts).
    */
   communityKey?: string;
+  /**
+   * Shared Tor v3 onion client-auth PRIVATE key (unpadded uppercase base32, 52 chars),
+   * community-code v4 only. The credential every member's device uses to REACH the relay onion;
+   * without it the onion descriptor won't even resolve, so a non-member who only knows the address
+   * cannot connect (see ../tor/onionAuth). A shared, npub-blind reach credential — absent for
+   * v1–v3 codes (public onion).
+   */
+  onionAuthKey?: string;
 }
 
 export type CommunityResult =
@@ -57,6 +74,11 @@ export type CommunityResult =
   | {ok: false; error: string};
 
 export function encodeCommunity(c: Community): string {
+  // v4 additionally carries the onion client-auth key (6th field); emit it only when the organizer
+  // npub, community key AND auth key are all present so the positional format stays unambiguous.
+  if (c.organizerNpub && c.communityKey && c.onionAuthKey) {
+    return `${COMMUNITY_PREFIX}4;${c.relayUrl};${c.issuerPublicKey};${c.organizerNpub};${c.communityKey};${c.onionAuthKey}`;
+  }
   // v3 carries the community key (5th field); emit it only when both the organizer npub and the
   // key are present, so the positional format stays unambiguous. Otherwise emit a v2 code.
   if (c.organizerNpub && c.communityKey) {
@@ -72,7 +94,7 @@ export function parseCommunity(text: string): CommunityResult {
     return {ok: false, error: 'not a stiq community code'};
   }
   const parts = trimmed.slice(COMMUNITY_PREFIX.length).split(';');
-  const [version, relayUrl, issuerPublicKey, organizerNpub, communityKey] = parts;
+  const [version, relayUrl, issuerPublicKey, organizerNpub, communityKey, onionAuthKey] = parts;
   if (!SUPPORTED_VERSIONS.has(version ?? '')) {
     return {ok: false, error: `unsupported community version: ${version}`};
   }
@@ -88,12 +110,18 @@ export function parseCommunity(text: string): CommunityResult {
   if (organizerNpub !== undefined && organizerNpub !== '' && !organizerNpub.startsWith('npub1')) {
     return {ok: false, error: 'community organizer key is not an npub'};
   }
+  if (onionAuthKey !== undefined && onionAuthKey !== '' && !isValidAuthKeyBase32(onionAuthKey)) {
+    return {ok: false, error: 'community onion auth key is malformed'};
+  }
   const community: Community = {relayUrl, issuerPublicKey};
   if (organizerNpub) {
     community.organizerNpub = organizerNpub;
   }
   if (communityKey) {
     community.communityKey = communityKey;
+  }
+  if (onionAuthKey) {
+    community.onionAuthKey = onionAuthKey;
   }
   return {ok: true, community};
 }
