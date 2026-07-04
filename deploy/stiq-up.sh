@@ -329,6 +329,11 @@ fi
 # 9. Relay config + binary + service
 # ---------------------------------------------------------------------------
 say "Writing the relay config (${RELAY_ETC}/config.json)..."
+# max_event_bytes caps stored event content (NIP-11 max_content_length). Inline media rides as
+# base64 IN the content (voice up to ~267KB base64, pictures up to ~65KB), so this must clear the
+# largest media note or the relay rejects it ("failed / Retry"). 512KB clears every allowed clip;
+# note khatru's WS frame cap (MaxMessageSize, 500KB) is the true ceiling — still ~1.8x the largest
+# audio note (~275KB). Override with MAX_EVENT_BYTES=… before running.
 # Embed the issuer public PEM as a JSON string (python3 handles newline escaping).
 PEM_JSON="$(python3 - "$ISSUER_PUB_PEM" <<'PY'
 import sys, json
@@ -345,7 +350,8 @@ cat > "${RELAY_ETC}/config.json" <<JSON
   "data_dir": "${RELAY_LIB}/data",
   "membership_file": "${RELAY_LIB}/membership.json",
   "enroll_pow": ${ENROLL_POW},
-  "pow_difficulty": ${DM_POW}
+  "pow_difficulty": ${DM_POW},
+  "max_event_bytes": ${MAX_EVENT_BYTES:-524288}
 }
 JSON
 python3 -c "import json,sys; json.load(open('${RELAY_ETC}/config.json'))" \
