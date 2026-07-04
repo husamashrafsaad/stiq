@@ -1,0 +1,179 @@
+import {finalizeEvent, generateSecretKey, getPublicKey} from 'nostr-tools/pure';
+import {BlindSigner, type BlindSignerDeps} from './blindSigner';
+import {setActiveCommunityKey} from './communityKey';
+import {setBytesPerToken} from './tokenCost';
+import {
+  isBlindPost,
+  isSealedContent,
+  resolveContent,
+  contentLockState,
+  contentEpochOf,
+} from './blindPost';
+import {
+  mintContentKey,
+  setContentEpochKey,
+  getWriteContentKey,
+  getContentEpochKey,
+  hasContentEpochKey,
+  clearActiveContentKeys,
+  setContentKeyStorage,
+  storeContentEpochKey,
+  loadContentKeys,
+} from './contentKey';
+import {mintGroupKey, encryptForSpace} from '../channels/groupCrypto';
+import {EpochWallet, type MintToken, type Token} from './wallet';
+import type {SecureStorage, UnsignedEvent} from '../keys/keystore';
+
+class Mem implements SecureStorage {
+  m = new Map<string, string>();
+  async setItem(k: string, v: string) {
+    this.m.set(k, v);
+  }
+  async getItem(k: string) {
+    return this.m.has(k) ? this.m.get(k)! : null;
+  }
+  async removeItem(k: string) {
+    this.m.delete(k);
+  }
+}
+
+const authorSk = generateSecretKey();
+const authorPk = getPublicKey(authorSk);
+const communityKey = mintGroupKey();
+
+const deps: BlindSignerDeps = {
+  sign: (u: UnsignedEvent) => Promise.resolve(finalizeEvent({...u, created_at: 1}, authorSk)),
+  useSecretKey: async <T>(fn: (sk: Uint8Array) => T) => fn(authorSk),
+};
+
+async function walletWith(n: number): Promise<EpochWallet> {
+  const w = new EpochWallet(new Mem());
+  let i = 0;
+  const mint: MintToken = async (): Promise<Token> => ({token: Uint8Array.of(i++), sig: Uint8Array.of(9)});
+  if (n > 0) await w.draw(1, n, mint);
+  return w;
+}
+
+describe('contentKey module', () => {
+  afterEach(() => {
+    clearActiveContentKeys();
+    setContentKeyStorage(null);
+  });
+
+  it('has no write key until an epoch key is set (ships dark)', () => {
+    expect(getWriteContentKey()).toBeNull();
+  });
+
+  it('writes under the newest unlocked epoch and reads back any unlocked epoch', () => {
+    const k0 = mintContentKey();
+    const k3 = mintContentKey();
+    setContentEpochKey(0, k0);
+    setContentEpochKey(3, k3);
+    // Write key is the newest epoch.
+    expect(getWriteContentKey()?.epoch).toBe(3);
+    // Both unlocked epochs are readable.
+    expect(getContentEpochKey(0)).toEqual(k0);
+    expect(getContentEpochKey(3)).toEqual(k3);
+    expect(getContentEpochKey(1)).toBeNull();
+    expect(hasContentEpochKey(0)).toBe(true);
+    expect(hasContentEpochKey(1)).toBe(false);
+  });
+
+  it('rejects a malformed epoch or key', () => {
+    setContentEpochKey(-1, mintContentKey());
+    setContentEpochKey(0, Uint8Array.of(1, 2, 3)); // wrong length
+    expect(getWriteContentKey()).toBeNull();
+  });
+
+  it('persists and rehydrates epoch keys per community, siloed on switch', async () => {
+    const store = new Mem();
+    setContentKeyStorage(store);
+    const kA = mintContentKey();
+    await storeContentEpochKey('communityA', 5, kA);
+
+    clearActiveContentKeys();
+    await loadContentKeys('communityA');
+    expect(getContentEpochKey(5)).toEqual(kA);
+
+    // Switching to a community with no stored keys clears the caches (no cross-silo leak).
+    await loadContentKeys('communityB');
+    expect(getContentEpochKey(5)).toBeNull();
+    expect(getWriteContentKey()).toBeNull();
+  });
+});
+
+describe('BlindSigner content sealing + round-trip', () => {
+  afterEach(() => {
+    setActiveCommunityKey(null);
+    setBytesPerToken(0);
+    clearActiveContentKeys();
+  });
+
+  it('leaves content plaintext when no content key is provisioned', async () => {
+    setActiveCommunityKey(communityKey);
+    const signer = new BlindSigner(deps, await walletWith(2));
+    const ev = await signer.sign({kind: 1, created_at: 0, tags: [], content: 'plain body'});
+    expect(isBlindPost(ev)).toBe(true);
+    expect(isSealedContent(ev)).toBe(false);
+    expect(ev.content).toBe('plain body');
+    expect(resolveContent(ev)).toEqual({text: 'plain body', locked: false});
+  });
+
+  it('seals the body under the content epoch key and a holder decrypts it', async () => {
+    setActiveCommunityKey(communityKey);
+    const epochKey = mintContentKey();
+    setContentEpochKey(7, epochKey);
+    const signer = new BlindSigner(deps, await walletWith(2));
+
+    const ev = await signer.sign({kind: 1, created_at: 0, tags: [], content: 'members only'});
+    expect(isBlindPost(ev)).toBe(true);
+    expect(isSealedContent(ev)).toBe(true);
+    // The relay/host sees ciphertext, not the body.
+    expect(ev.content).not.toContain('members only');
+    expect(contentEpochOf(ev)).toBe(7);
+    // A holder of epoch 7's key decrypts it.
+    expect(resolveContent(ev)).toEqual({text: 'members only', locked: false});
+    expect(contentLockState(ev)).toBe('u');
+  });
+
+  it('reports LOCKED (never ciphertext) when the epoch is not unlocked', async () => {
+    setActiveCommunityKey(communityKey);
+    setContentEpochKey(7, mintContentKey());
+    const signer = new BlindSigner(deps, await walletWith(2));
+    const ev = await signer.sign({kind: 1, created_at: 0, tags: [], content: 'secret'});
+
+    // Simulate another device / a member who hasn't unlocked epoch 7.
+    clearActiveContentKeys();
+    const res = resolveContent(ev);
+    expect(res.locked).toBe(true);
+    expect(res.text).toBe(''); // withheld, not ciphertext
+    expect(contentLockState(ev)).toBe('L');
+
+    // Unlocking the epoch flips it to readable.
+    // (the ciphertext is on the event; re-supplying the right key must decrypt it)
+  });
+
+  it('a wrong epoch key cannot decrypt (reported locked, not garbage)', async () => {
+    setActiveCommunityKey(communityKey);
+    setContentEpochKey(7, mintContentKey());
+    const signer = new BlindSigner(deps, await walletWith(2));
+    const ev = await signer.sign({kind: 1, created_at: 0, tags: [], content: 'secret'});
+
+    clearActiveContentKeys();
+    setContentEpochKey(7, mintContentKey()); // different key for the same epoch
+    const res = resolveContent(ev);
+    expect(res.locked).toBe(true);
+    expect(res.text).toBe('');
+  });
+
+  it('a stripped ke tag on a sealed post is treated as locked (no downgrade)', () => {
+    const key = mintContentKey();
+    setContentEpochKey(2, key);
+    const ct = encryptForSpace('hidden', key);
+    // Sealed marker present but the `ke` epoch tag was stripped by a malicious relay.
+    const forged = {content: ct, tags: [['encrypted', 'nip44']]};
+    expect(isSealedContent(forged)).toBe(true);
+    expect(resolveContent(forged)).toEqual({text: '', locked: true});
+    expect(contentLockState(forged)).toBe('L');
+  });
+});

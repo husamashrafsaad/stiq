@@ -12,9 +12,11 @@
 import {finalizeEvent, generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
 import type {UnsignedEvent} from '../keys/keystore';
 import {bytesToBase64} from '../util/base64';
+import {decryptForSpace} from '../channels/groupCrypto';
 import {buildAttribution, parseAttribution, type Attribution, type AttributionMeta} from './attribution';
+import {getContentEpochKey, hasContentEpochKey} from './contentKey';
 import type {Token} from './wallet';
-import {TAG_ATTR, TAG_SIG, TAG_TOKEN} from './protocol';
+import {TAG_ATTR, TAG_SIG, TAG_TOKEN, TAG_ENC, ENC_NIP44, TAG_KE} from './protocol';
 
 /**
  * Assemble a signed blind post from already-built parts: the caller's throwaway key, the N spent
@@ -90,4 +92,58 @@ export function readBlindAuthor(
 ): Attribution | null {
   const attr = event.tags.find(t => t[0] === TAG_ATTR && t[1])?.[1];
   return parseAttribution(attr, event.pubkey, communityKey);
+}
+
+/** How a blind post's body resolved for rendering. */
+export interface ResolvedContent {
+  /** The plaintext body — '' when the body is sealed and this device hasn't unlocked its epoch. */
+  text: string;
+  /** True when the body is sealed under a content epoch key this device has not unlocked. */
+  locked: boolean;
+}
+
+/** True if `event`'s body is sealed under a content epoch key (carries the NIP-44 marker). */
+export function isSealedContent(event: {tags: string[][]}): boolean {
+  return event.tags.some(t => t[0] === TAG_ENC && t[1] === ENC_NIP44);
+}
+
+/** The epoch named by a sealed post's `ke` tag, or null when absent/malformed. */
+export function contentEpochOf(event: {tags: string[][]}): number | null {
+  const keRaw = event.tags.find(t => t[0] === TAG_KE && t[1])?.[1];
+  if (keRaw === undefined) return null;
+  const epoch = Number(keRaw);
+  return Number.isInteger(epoch) && epoch >= 0 ? epoch : null;
+}
+
+/**
+ * Cheap (no-decrypt) lock classification for cache keys: '' for a plaintext post, 'u' when the
+ * body is sealed and this device has unlocked its epoch, 'L' when sealed and still locked. Feeding
+ * this into a per-post render cache key makes a later unlock (L→u) rebuild the item.
+ */
+export function contentLockState(event: {tags: string[][]}): '' | 'u' | 'L' {
+  if (!isSealedContent(event)) return '';
+  const epoch = contentEpochOf(event);
+  if (epoch === null) return 'L';
+  return hasContentEpochKey(epoch) ? 'u' : 'L';
+}
+
+/**
+ * Resolve a blind post's body for rendering. A plaintext post (no `['encrypted','nip44']` marker)
+ * passes through unchanged. A sealed post is decrypted with the content epoch key named by its
+ * `ke` tag when this device has unlocked that epoch; otherwise it is reported LOCKED — never
+ * rendered as ciphertext — so the UI can offer to spend a read-token and unlock the window.
+ */
+export function resolveContent(event: {content: string; tags: string[][]}): ResolvedContent {
+  if (!isSealedContent(event)) return {text: event.content, locked: false};
+  const keRaw = event.tags.find(t => t[0] === TAG_KE && t[1])?.[1];
+  const epoch = keRaw === undefined ? NaN : Number(keRaw);
+  if (!Number.isInteger(epoch) || epoch < 0) return {text: '', locked: true};
+  const key = getContentEpochKey(epoch);
+  if (!key) return {text: '', locked: true};
+  try {
+    return {text: decryptForSpace(event.content, key), locked: false};
+  } catch {
+    // undecryptable (tampered / wrong key) — treat as locked rather than render ciphertext
+    return {text: '', locked: true};
+  }
 }
