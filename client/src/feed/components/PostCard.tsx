@@ -188,10 +188,6 @@ export const PostCard = React.memo(function PostCard({
                 <Icon name="💬" size={14} />
                 <Text style={s.replies}>{`${ideasN}`}</Text>
               </View>
-              {/* Tags float centred between the reply counter and the timestamp: a flex spacer on
-                  each side pushes them to the middle of the gap (and, when there are no tags, the
-                  pair simply collapses to keep the right-hand cluster right-aligned). */}
-              <View style={s.spacer} />
               {tagsTopics}
               <View style={s.spacer} />
               <SendProgress status={status} onRetry={onRetry} onCancel={onCancel} />
