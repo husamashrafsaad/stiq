@@ -39,7 +39,7 @@ import type {GradientSpec} from '../../media/gradient';
 import type {DraftStoreApi, DraftLocation} from '../../feed/drafts';
 import {useInProgressDraft} from '../../feed/useInProgressDraft';
 import type {PostInteractions} from '../interactions';
-import {nip19} from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 import {tallyEmojiReactions, type EmojiTally} from '../reactions';
 import {

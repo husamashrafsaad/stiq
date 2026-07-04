@@ -14,7 +14,7 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {Alert, Pressable, ScrollView, Share, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
 import {chMuteId, isSourceMuted, toggleMute} from '../../notifications/notifications';
-import {nip19} from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 import {shortenNpub} from '../../util/npub';
 import type {Channel, ChannelMetadata} from '../channels';
 import {buildInviteLink} from '../invite';

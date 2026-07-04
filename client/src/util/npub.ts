@@ -1,4 +1,4 @@
-import {nip19} from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 
 /**
  * Encode a hex pubkey as an `npub…`, falling back to the raw input when the hex is

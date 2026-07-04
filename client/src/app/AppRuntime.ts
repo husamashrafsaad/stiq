@@ -165,7 +165,7 @@ import {
 import {Kind} from '../nostr/events';
 import {buildConversations, attachDmReactions, type Conversation, type DmReactionRecord} from '../dm/conversations';
 import type {DirectMessage, ConversationKeyCache} from '../dm/dm';
-import {nip19} from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 import {MODERATOR_NPUBS, moderatorPubkeySet, isModerator} from '../moderation/moderators';
 import {
   currentModerators,
@@ -767,13 +767,19 @@ export class AppRuntime {
     await this.resolveActiveNamespace();
     this.rebuildIdentity();
 
-    // Device-wide settings (NOT siloed — see workspaceKeys.ts): load once.
-    this.pinEnabled = await loadPinEnabled();
-    await this.mediaSettings.load();
-    await this.pictureAllowance.load(this.pictureRules.periodHours);
-    await this.torSettings.load();
-    await this.browserSettings.load();
-    await this.browserSession.load();
+    // Device-wide settings (NOT siloed — see workspaceKeys.ts): six independent keystore/AsyncStorage
+    // reads, each writing a disjoint accessor, with no cross-dependency. Load them concurrently rather
+    // than as six serial awaits so they dispatch back-to-back instead of stalling the JS thread between
+    // each. (pictureAllowance.load takes periodHours as an ARGUMENT — the pre-policy default, exactly as
+    // before loadActiveCommunityPolicy finalises pictureRules — so parallelizing changes nothing.)
+    await Promise.all([
+      loadPinEnabled().then(v => { this.pinEnabled = v; }),
+      this.mediaSettings.load(),
+      this.pictureAllowance.load(this.pictureRules.periodHours),
+      this.torSettings.load(),
+      this.browserSettings.load(),
+      this.browserSession.load(),
+    ]);
 
     // Open the active community's own event store, then hydrate every per-community/per-identity
     // store under the active namespace.
@@ -854,25 +860,37 @@ export class AppRuntime {
   private async loadWorkspaceState(): Promise<void> {
     const slotId = this.activeSlotId;
     const cid = this.activeCid;
+    // enrolled must resolve FIRST — loadPubkey() below guards on this.enrolled.
     this.enrolled = this.identity ? await this.identity.isEnrolled() : false;
-    await this.loadPubkey();
-    await this.loadActiveCommunityPolicy();
-    await this.outbox.reload(cid);
-    await this.displayNames.reload(slotId, cid);
-    await this.gradients.reload(slotId, cid);
+    // drafts.reload is synchronous (no keystore await) and order-free — fire it now.
     this.drafts.reload(slotId);
-    await reloadBlocklistFor(slotId);
-    this._myIdentityAt = await this.loadIdentityAt();
-    await this.loadSentMessages();
-    await this.loadDmReactions();
-    await this.loadFailedWraps();
+    // The remaining ~11 hydrations read disjoint keystore keys into disjoint in-memory fields, so run
+    // them concurrently instead of as a serial await chain (the splash is held for this whole block via
+    // init()'s first emit()). Two real ordering constraints are preserved:
+    //   • enrolled (above) resolves before loadPubkey();
+    //   • outbox.reload() completes before loadSentMessages() — it reconciles a still-'sending' echo
+    //     against this.outbox.has() (see loadSentMessages).
+    // Under old-arch RN the native decrypts still dispatch one-at-a-time, but this removes the per-read
+    // JS await/microtask gaps and lets them run back-to-back. No security/ordering semantics change —
+    // same keys, same values, same identity/wallet already rebound above.
+    await Promise.all([
+      this.loadPubkey(),
+      this.loadActiveCommunityPolicy(),
+      this.displayNames.reload(slotId, cid),
+      this.gradients.reload(slotId, cid),
+      reloadBlocklistFor(slotId),
+      this.loadIdentityAt().then(v => { this._myIdentityAt = v; }),
+      this.loadDmReactions(),
+      this.loadFailedWraps(),
+      loadJoinedGroups(cid).then(g => { this.joinedGroups = new Set(g); }),
+      // Hydrate the LOCAL "spaces I treat as encrypted" set so isEncryptedSpace() is synchronous and
+      // outgoingSeal is fail-closed from the first render — independent of the relay's 39000.
+      loadEncryptedSpaces(cid),
+      this.outbox.reload(cid).then(() => this.loadSentMessages()),
+    ]);
     // Fresh conversation-key cache for the newly-active identity (finding #2). A slot's keys never
     // decrypt another slot's DMs, so it starts empty here and is repopulated as wraps decrypt.
     this.convKeyCache = this.identity ? this.identity.newConversationKeyCache() : undefined;
-    this.joinedGroups = new Set(await loadJoinedGroups(cid));
-    // Hydrate the LOCAL "spaces I treat as encrypted" set so isEncryptedSpace() is synchronous and
-    // outgoingSeal is fail-closed from the first render — independent of the relay's 39000.
-    await loadEncryptedSpaces(cid);
   }
 
   /**

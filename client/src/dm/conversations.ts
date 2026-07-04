@@ -3,7 +3,7 @@
  * conversations by peer. Decryption happens upstream (Identity.readInbox) so plaintext is
  * never persisted; this is pure grouping over in-memory messages.
  */
-import {nip19} from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 import {isBlocked} from './blocklist';
 import type {DirectMessage} from './dm';
 import type {EmojiTally} from '../channels/reactions';

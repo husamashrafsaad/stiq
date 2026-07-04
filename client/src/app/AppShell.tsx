@@ -312,6 +312,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onCheckModLimit={props.onCheckModLimit}
           sendStatus={props.sendStatus}
           connection={props.connection}
+          torBootstrap={props.torBootstrap}
           onUserActivity={props.onUserActivity}
           onRetry={props.onRetry}
           onCancelSend={props.onCancelSend}

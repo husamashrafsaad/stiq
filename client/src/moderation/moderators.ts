@@ -6,7 +6,7 @@
  *
  * Fill MODERATOR_NPUBS per community deployment with the organizers' moderator npubs.
  */
-import {nip19} from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 
 export const MODERATOR_NPUBS: readonly string[] = [
   // 'npub1...'  // add moderator npubs here at build time

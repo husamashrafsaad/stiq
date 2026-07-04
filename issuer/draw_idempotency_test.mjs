@@ -7,10 +7,11 @@
  * daily allowance for zero usable tokens. This test pins both:
  *   1. RSA blind-signing is DETERMINISTIC → re-signing a repeat yields byte-identical tokens.
  *   2. The seen-hash accounting counts a repeated request once, a distinct one again, caps at the
- *      quota, and prunes stale epochs.
+ *      quota, reports the remaining allowance on an over-quota draw (so a cap-aware client re-draws
+ *      the remainder instead of bricking when the quota is lowered), and prunes stale epochs.
  */
 import {RSABSSA} from '../client/node_modules/@cloudflare/blindrsa-ts/lib/src/index.js';
-import {readFileSync} from 'fs';
+import {readFileSync, existsSync} from 'fs';
 import {fileURLToPath} from 'url';
 import {dirname} from 'path';
 import {createHash} from 'crypto';
@@ -20,22 +21,30 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const suite = RSABSSA.SHA384.PSS.Deterministic();
 
 // ── 1. blindSign is deterministic (the whole re-sign-on-retry premise) ──────────
-const pubB64 = readFileSync(`${__dirname}/issuer_public.b64`, 'utf8').trim();
-const publicKey = await crypto.subtle.importKey(
-  'spki', Buffer.from(pubB64, 'base64'), {name: 'RSA-PSS', hash: 'SHA-384'}, true, ['verify'],
-);
-const pem = readFileSync(`${__dirname}/issuer_private.pem`, 'utf8')
-  .replace(/-----BEGIN PRIVATE KEY-----/, '').replace(/-----END PRIVATE KEY-----/, '').replace(/\s+/g, '');
-const privateKey = await crypto.subtle.importKey(
-  'pkcs8', Buffer.from(pem, 'base64'), {name: 'RSA-PSS', hash: 'SHA-384'}, true, ['sign'],
-);
+// Needs the gitignored issuer_private.pem, so it only runs from a checkout that holds the keys
+// (e.g. the deployed organizer). In a worktree without them, skip THIS check and still run the pure
+// accounting/collision invariants below (sections 2–3), which is where the draw logic lives.
+const PEM_PATH = `${__dirname}/issuer_private.pem`;
+if (existsSync(PEM_PATH)) {
+  const pubB64 = readFileSync(`${__dirname}/issuer_public.b64`, 'utf8').trim();
+  const publicKey = await crypto.subtle.importKey(
+    'spki', Buffer.from(pubB64, 'base64'), {name: 'RSA-PSS', hash: 'SHA-384'}, true, ['verify'],
+  );
+  const pem = readFileSync(PEM_PATH, 'utf8')
+    .replace(/-----BEGIN PRIVATE KEY-----/, '').replace(/-----END PRIVATE KEY-----/, '').replace(/\s+/g, '');
+  const privateKey = await crypto.subtle.importKey(
+    'pkcs8', Buffer.from(pem, 'base64'), {name: 'RSA-PSS', hash: 'SHA-384'}, true, ['sign'],
+  );
 
-const token = crypto.getRandomValues(new Uint8Array(32));
-const {blindedMsg} = await suite.blind(publicKey, suite.prepare(token));
-const sigA = Buffer.from(await suite.blindSign(privateKey, blindedMsg));
-const sigB = Buffer.from(await suite.blindSign(privateKey, blindedMsg));
-assert.ok(sigA.equals(sigB), 'blindSign must be deterministic so a retry re-issues identical tokens');
-console.log('✓ blindSign is deterministic (retry re-issues identical tokens)');
+  const token = crypto.getRandomValues(new Uint8Array(32));
+  const {blindedMsg} = await suite.blind(publicKey, suite.prepare(token));
+  const sigA = Buffer.from(await suite.blindSign(privateKey, blindedMsg));
+  const sigB = Buffer.from(await suite.blindSign(privateKey, blindedMsg));
+  assert.ok(sigA.equals(sigB), 'blindSign must be deterministic so a retry re-issues identical tokens');
+  console.log('✓ blindSign is deterministic (retry re-issues identical tokens)');
+} else {
+  console.log('· blindSign determinism SKIPPED (no issuer_private.pem — run from a keyed checkout)');
+}
 
 // ── 2. seen-hash accounting: count once per distinct request, cap, prune ────────
 // Mirror of organizer-server.mjs epState/drawTokensForMember accounting (kept in lockstep).
@@ -49,7 +58,11 @@ function draw(perCred, epoch, blinded, cap) {
   const reqHash = createHash('sha256').update(JSON.stringify(blinded)).digest('hex');
   const state = epState(perCred[ep]);
   const already = state.seen.includes(reqHash);
-  if (!already && state.used + blinded.length > cap) return {error: 'cap'};
+  // Mirror organizer-server.mjs: an over-quota draw reports how many tokens the credential may STILL
+  // draw this epoch, so a cap-aware client re-draws the remaining allowance instead of bricking.
+  if (!already && state.used + blinded.length > cap) {
+    return {error: 'cap', cap: Math.max(0, cap - state.used)};
+  }
   if (!already) {
     state.used += blinded.length;
     state.seen.push(reqHash);
@@ -78,7 +91,11 @@ assert.deepStrictEqual([second.used, second.charged], [40, true], 'a distinct ba
 // Legacy numeric epoch state migrates in place and still de-dupes/charges correctly.
 const legacy = {'20637': 90};
 const overCap = draw(legacy, 20637, batch, CAP); // 90 + 20 > 100
-assert.deepStrictEqual(overCap, {error: 'cap'}, 'cap enforced across the legacy numeric shape');
+assert.deepStrictEqual(overCap, {error: 'cap', cap: 10}, 'over-quota reports the remaining allowance (100 - 90), not a bare error');
+// A cap-aware client re-draws exactly the reported allowance — which tops the credential up to the
+// quota (the fix for lowering TOKENS_PER_EPOCH below the client draw batch, which used to brick draws).
+const topUp = draw(legacy, 20637, batch.slice(0, overCap.cap), CAP);
+assert.deepStrictEqual([topUp.used, topUp.charged], [100, true], 're-drawing the reported cap fills to the quota');
 
 // Stale epochs prune when a newer epoch is touched.
 const aged = {'20000': {used: 5, seen: ['x']}, '20637': {used: 5, seen: ['y']}};

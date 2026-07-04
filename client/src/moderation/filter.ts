@@ -10,7 +10,7 @@
  * The Moderation Log inverts this — it shows exactly the hidden items, attributed to the
  * moderator that hid each. Actions from non-moderators are ignored.
  */
-import {nip19} from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 import type {Event} from 'nostr-tools/pure';
 import {Kind} from '../nostr/events';
 import type {EventStore} from '../nostr/store';
