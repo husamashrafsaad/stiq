@@ -74,6 +74,29 @@ func TestLimitsParsed(t *testing.T) {
 	}
 }
 
+func TestDefaultLimitsAppliedBeforeOrganizerConfig(t *testing.T) {
+	h := NewConfigHolder([]string{orgPK})
+	// A fresh holder must expose the non-zero DEFAULT, not the wide-open zero value.
+	if l := h.Limits(); l == (Limits{}) {
+		t.Fatal("a fresh holder must be bounded (DefaultLimits), not the unlimited zero value")
+	}
+	if h.Limits().Posts.Daily != DefaultLimits.Posts.Daily {
+		t.Fatalf("fresh holder should equal DefaultLimits, got %+v", h.Limits())
+	}
+	// A published stiq:limits fully REPLACES the default: posts.daily is overridden and an explicit
+	// 0 for a category still means unlimited (it must not fall back to the default).
+	body := `{"posts":{"daily":5},"comments":{"daily":0}}`
+	if reject, msg := h.RejectEvent(context.Background(), appData(orgPK, dLimits, body)); reject {
+		t.Fatalf("limits event rejected: %s", msg)
+	}
+	if got := h.Limits().Posts.Daily; got != 5 {
+		t.Fatalf("published posts.daily should override the default, got %d", got)
+	}
+	if got := h.Limits().Comments.Daily; got != 0 {
+		t.Fatalf("published comments.daily=0 (unlimited) must replace the default 100, got %d", got)
+	}
+}
+
 func TestNoOrganizerConfigured(t *testing.T) {
 	h := NewConfigHolder(nil)
 	// With no organizer, a stiq config event from anyone is rejected (no trust root).

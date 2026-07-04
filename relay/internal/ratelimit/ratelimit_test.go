@@ -42,6 +42,28 @@ func TestPostDailyCap(t *testing.T) {
 	}
 }
 
+func TestDefaultLimitsBoundBoundNpubButNotBlind(t *testing.T) {
+	// A limiter reading a fresh ConfigHolder (no stiq:limits published yet) must apply the non-zero
+	// DEFAULT to bound-npub posts, so an unconfigured relay is not wide open — and must still NOT
+	// limit blind posts (they carry a token and are bounded by TOKENS_PER_EPOCH instead).
+	l := New(policy.NewConfigHolder([]string{"org"}))
+	dailyCap := policy.DefaultLimits.Posts.Daily
+	for i := 0; i < dailyCap; i++ {
+		if reject, msg := l.RejectEvent(context.Background(), ev(1, "alice")); reject {
+			t.Fatalf("bound-npub post %d should be within the default cap: %s", i, msg)
+		}
+	}
+	if reject, _ := l.RejectEvent(context.Background(), ev(1, "alice")); !reject {
+		t.Fatal("the post past the default daily cap should be rejected")
+	}
+	// Blind posts skip the limiter entirely, regardless of the default.
+	for i := 0; i < dailyCap*3; i++ {
+		if reject, _ := l.RejectEvent(context.Background(), ev(1, "throwaway", nostr.Tag{"stiq_token", "x"})); reject {
+			t.Fatal("a blind post (carries stiq_token) must never be rate-limited")
+		}
+	}
+}
+
 func TestWeeklyCapAcrossDays(t *testing.T) {
 	now := time.Unix(7*secondsPerDay, 0)
 	src := &fakeSource{limits: policy.Limits{Posts: policy.Window{Weekly: 3}}}

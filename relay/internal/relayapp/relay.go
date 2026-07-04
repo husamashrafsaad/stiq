@@ -40,6 +40,9 @@ type Reloader struct {
 func (r *Reloader) Apply(cfg config.Config) {
 	r.holder.UpdateOrganizers(cfg.OrganizerPubkeys)
 	r.m.UpdateOrganizers(r.holder.Organizers())
+	// blind_required is a static config.json flag (not organizer-published), so apply it on reload
+	// too — an operator can flip the bound-npub bypass closed via SIGHUP without a full restart.
+	r.m.UpdateBlindRequired(cfg.BlindRequired)
 }
 
 // New builds a khatru relay with the signature + membership policies and storage wired in.
@@ -165,11 +168,25 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 
 	var memStore membership.Store
 	if cfg.MembershipFile != "" {
-		ms, err := membership.LoadMemStore(cfg.MembershipFile)
+		var ms *membership.MemStore
+		var err error
+		if cfg.DataDir != "" {
+			// Persistent relay: keep the small bound/boundAt state in the JSON file but back the
+			// unbounded spent-token set with its own badger DB (no O(n) full-file rewrite per spend).
+			ms, err = membership.LoadMemStoreWithBadgerSpent(cfg.MembershipFile, filepath.Join(cfg.DataDir, "spent"))
+		} else {
+			ms, err = membership.LoadMemStore(cfg.MembershipFile)
+		}
 		if err != nil {
 			return nil, nil, nil, err
 		}
 		memStore = ms
+		// Chain the spent-set close onto the storage closeFn (built above for the event store).
+		prevClose := closeFn
+		closeFn = func() {
+			prevClose()
+			_ = ms.Close()
+		}
 	} else {
 		memStore = membership.NewMemStore()
 	}
@@ -178,6 +195,9 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	// Weight-priced tokens: 0 (default) keeps one-token-per-event (dark); >0 charges by size. See
 	// config.BytesPerToken — turning it on is a deliberate clients-first migration.
 	m.SetBytesPerToken(cfg.BytesPerToken)
+	// Close the bound-npub content bypass when the community is blind. Ships dark (false) — see
+	// config.BlindRequired.
+	m.SetBlindRequired(cfg.BlindRequired)
 
 	// Organizer moderation config (PLAN.md §3.4): the holder gates `stiq:` kind-30078 events
 	// to the organizer key and tracks the latest roster + rate-limit policy. Organizers are

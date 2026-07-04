@@ -90,6 +90,14 @@ type Config struct {
 	// clients, so it is a deliberate clients-first migration and MUST stay 0 until the community's
 	// apps are updated. NOT auto-defaulted (0 is a valid, meaningful value).
 	BytesPerToken int `json:"bytes_per_token"`
+	// BlindRequired closes the bound-npub bypass: when true, the relay REQUIRES the blind token path
+	// for blind-eligible content kinds (notes, reactions, comments, articles, polls, voice), so a
+	// bound npub can no longer publish those tokenless (which would re-link authors and skip the
+	// per-post anti-spam budget). Channels, groups, profiles, reports, lists, DMs, config, and the
+	// one-time membership binding are unaffected. false (the default) ships DARK — byte-identical to
+	// before — so it is a deliberate clients-first flip, enabled only once the community's apps
+	// blind-post all content (the current client already does). NOT auto-defaulted.
+	BlindRequired bool `json:"blind_required"`
 	// SafeBrowsingAPIKey enables the relay-proxied Google Safe Browsing reputation endpoint
 	// (POST /safebrowsing). Empty disables it. Clients send only 4-byte URL-hash prefixes; the
 	// relay forwards them to Google over Tor's SOCKS port (STIQ_TOR_SOCKS, default

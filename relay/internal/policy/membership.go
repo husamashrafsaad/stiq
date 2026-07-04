@@ -61,6 +61,31 @@ const (
 	tagNonce = "nonce"
 )
 
+// blindContentKinds are the content kinds that, once a community is blind (BlindRequired), MUST
+// ride the blind token path — a throwaway signature plus an unspent per-post token — rather than a
+// bound npub. This is exactly the set the current client always blind-posts (client protocol.ts /
+// BlindSigner): notes, reactions, comments, articles, polls, and voice.
+//
+// It deliberately EXCLUDES the NIP-28/53 channel + live-chat kinds (42, 1311) and every NIP-29
+// group kind: those are signed by the bound npub ON PURPOSE and gated on role by GroupGuard, so
+// requiring a token there would break channels/groups. Profiles, reports, NIP-51 lists, and E2E
+// key delivery are likewise author-scoped and stay on their existing (bound-npub) path.
+var blindContentKinds = map[int]struct{}{
+	1:     {}, // note / feed post
+	7:     {}, // reaction / vote
+	1111:  {}, // NIP-22 comment
+	1018:  {}, // poll response
+	1068:  {}, // poll
+	1222:  {}, // voice message
+	1244:  {}, // voice comment
+	30023: {}, // NIP-23 long-form article
+}
+
+func isBlindContentKind(kind int) bool {
+	_, ok := blindContentKinds[kind]
+	return ok
+}
+
 // Membership replaces the static allow list: a pubkey is accepted only after it binds a
 // valid, unspent credential. The relay never learns which member is behind an npub.
 type Membership struct {
@@ -75,6 +100,11 @@ type Membership struct {
 	// bytesPerToken drives weight-priced tokens (0 = disabled, one token per event). Guarded by mu
 	// so it can be hot-reloaded (SetBytesPerToken) alongside the organizer set.
 	bytesPerToken int
+	// blindRequired, when true, forces every blindContentKind onto the token path: a bound npub (or
+	// organizer) may no longer publish those kinds tokenless. Ships DARK (false) so the change
+	// deploys with zero behaviour change; flip on only once the community's clients blind-post all
+	// content (the current client already does). Guarded by mu for hot-reload.
+	blindRequired bool
 }
 
 func NewMembership(issuers []*rsa.PublicKey, store membership.Store, kinds []int, minPoW, enrollPoW int) *Membership {
@@ -121,6 +151,18 @@ func (m *Membership) SetBytesPerToken(n int) {
 // UpdateBytesPerToken is an alias used on SIGHUP hot-reload.
 func (m *Membership) UpdateBytesPerToken(n int) { m.SetBytesPerToken(n) }
 
+// SetBlindRequired toggles whether blind-eligible content kinds (see blindContentKinds) must carry
+// a per-post token. false (the default) preserves the legacy bound-npub content path; true closes
+// the bound-npub bypass. Safe at construction and on hot-reload.
+func (m *Membership) SetBlindRequired(v bool) {
+	m.mu.Lock()
+	m.blindRequired = v
+	m.mu.Unlock()
+}
+
+// UpdateBlindRequired is an alias used on SIGHUP hot-reload.
+func (m *Membership) UpdateBlindRequired(v bool) { m.SetBlindRequired(v) }
+
 // enrollDifficulty is the PoW required on the credential-exchange mailbox kinds. A typically
 // lower bar than DMs so a phone can mine an enrollment request in pure JS; falls back to the
 // gift-wrap difficulty when unset.
@@ -157,6 +199,19 @@ func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (rejec
 	// organizer + bound-npub paths below remain for organizer config and migration.
 	if hasToken(event) {
 		return m.handleBlindPost(event)
+	}
+	// Once the community is blind, a blind-eligible content kind MUST carry a token (handled just
+	// above). A tokenless one reaching here is a patched client trying to post under a re-linkable
+	// bound npub and skip the per-post anti-spam budget — reject it. This runs BEFORE the organizer
+	// and bound-npub branches, so config kinds (30078), reports, lists, profiles, DMs, the one-time
+	// binding, and all channel/group kinds (deliberately excluded from blindContentKinds) still flow
+	// through unchanged. Organizers are NOT exempt: an organizer's own note blind-posts like any
+	// member — only their non-content config kinds pass. Ships dark (blindRequired defaults false).
+	m.mu.RLock()
+	blindReq := m.blindRequired
+	m.mu.RUnlock()
+	if blindReq && isBlindContentKind(event.Kind) {
+		return true, "blocked: this community requires a posting token for this content"
 	}
 	// Organizer keys are privileged: admitted without a bound credential so the organizer can
 	// publish moderation config (roster, limits, tag policy). Still subject to the kind

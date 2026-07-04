@@ -91,6 +91,22 @@ type Limits struct {
 	AllowVoice bool
 }
 
+// DefaultLimits is the fallback rate-limit policy for a relay whose organizer has not yet published
+// a stiq:limits event. Without it a fresh/unconfigured relay is the Go zero value Limits{} = every
+// window unlimited, so the bound-npub path is wide open until the organizer clicks Save. These
+// numbers mirror the organizer dashboard's DEFAULT_LIMITS (issuer/organizer-server.mjs) so relay
+// and organizer agree. They bound the BOUND-NPUB path (config/channel/legacy content) and the
+// global DM cap; BLIND posts skip the limiter entirely (ratelimit.isBlindPost) and are bounded by
+// TOKENS_PER_EPOCH instead. A published stiq:limits fully REPLACES this (an explicit 0 there still
+// means unlimited for that category), so the organizer can still raise or remove any cap.
+var DefaultLimits = Limits{
+	Posts:            Window{Daily: 20, Weekly: 100, Monthly: 300},
+	Comments:         Window{Daily: 100, Weekly: 500, Monthly: 1500},
+	Channel:          Window{Daily: 50, Weekly: 250, Monthly: 750},
+	DMGlobalPerMin:   60,
+	ExemptModerators: true,
+}
+
 // ConfigHolder holds the organizer-published moderation config (roster + limits). It is the
 // relay's trust root: kind-30078 events with a `stiq:` `d` tag are accepted only from the
 // configured organizer key(s), and applied here so the rate limiter can read the latest
@@ -145,6 +161,7 @@ func NewConfigHolder(organizerPubkeys []string) *ConfigHolder {
 	h := &ConfigHolder{
 		organizers:     make(map[string]struct{}, len(organizerPubkeys)),
 		moderators:     make(map[string]struct{}),
+		limits:         DefaultLimits, // bounded, not unlimited, until the organizer publishes stiq:limits
 		tagCommunity:   make(map[string]struct{}),
 		tagAllowMember: true,
 		modActions:     make(map[string]*modActionCounter),

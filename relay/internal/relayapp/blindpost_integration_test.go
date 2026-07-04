@@ -3,6 +3,7 @@ package relayapp
 import (
 	"encoding/base64"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -91,6 +92,53 @@ func TestRelayRejectsDoubleSpentBlindToken(t *testing.T) {
 	}
 	if !strings.Contains(msg, "already spent") {
 		t.Fatalf("expected an already-spent message, got %q", msg)
+	}
+}
+
+// TestRelayBadgerSpentSetSurvivesRestart: with a DataDir + MembershipFile (the production layout),
+// the per-post spent-token set lives in its own badger DB. A token spent before a relay restart must
+// still be rejected after it — proving the badger spent-set persists and the New()/closeFn wiring is
+// correct end-to-end (not just the in-memory membership store the other integration tests use).
+func TestRelayBadgerSpentSetSurvivesRestart(t *testing.T) {
+	issuerSK, issuerPEM := issuerKeyPEM(t)
+	dir := t.TempDir()
+	cfg := config.Config{
+		Listen:           "127.0.0.1:0",
+		IssuerPublicKeys: []string{issuerPEM},
+		AllowedKinds:     config.DefaultAllowedKinds,
+		DataDir:          dir,
+		MembershipFile:   filepath.Join(dir, "membership.json"),
+	}
+	cred := makeCredential(t, issuerSK)
+
+	// Boot 1: spend the token, then shut the relay down cleanly (closes the badger spent DB).
+	relay1, close1, _, err := New(cfg)
+	if err != nil {
+		t.Fatalf("build relay: %v", err)
+	}
+	srv1 := httptest.NewServer(relay1)
+	tw1, _ := keypair(t)
+	if ok, m := publish(t, "ws"+strings.TrimPrefix(srv1.URL, "http"), blindPostEvent(t, tw1, cred, "first")); !ok {
+		t.Fatalf("first spend should succeed: %q", m)
+	}
+	srv1.Close()
+	close1()
+
+	// Boot 2: same DataDir + MembershipFile — the spent token must still be rejected.
+	relay2, close2, _, err := New(cfg)
+	if err != nil {
+		t.Fatalf("rebuild relay: %v", err)
+	}
+	defer close2()
+	srv2 := httptest.NewServer(relay2)
+	defer srv2.Close()
+	tw2, _ := keypair(t)
+	accepted, msg := publish(t, "ws"+strings.TrimPrefix(srv2.URL, "http"), blindPostEvent(t, tw2, cred, "replay after restart"))
+	if accepted {
+		t.Fatal("a token spent before the restart must still be rejected after it (badger persistence)")
+	}
+	if !strings.Contains(msg, "already spent") {
+		t.Fatalf("expected an already-spent message after restart, got %q", msg)
 	}
 }
 

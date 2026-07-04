@@ -48,14 +48,21 @@ type MemStore struct {
 	mu      sync.RWMutex
 	bound   map[string]bool
 	boundAt map[string]int64 // pubkey → unix-second bind time (for newcomer enforcement)
-	spent   map[string]bool
+	spent   map[string]bool  // inline spent set (mu-guarded, JSON-persisted); used when spentDB is nil
+	// spentDB, when set (persistent relay with a DataDir), is the AUTHORITATIVE spent-set: the
+	// unbounded, hot-path spent tokens live in their own Badger DB (O(1) point-writes instead of a
+	// full-file JSON rewrite per spend, and TTL-prunable once tokens expire) rather than the inline
+	// map + membership.json. bound/boundAt always stay in the JSON file regardless.
+	spentDB *badgerSpentSet
 	now     func() time.Time
-	path    string // "" disables persistence
+	path    string // "" disables bound/boundAt JSON persistence
 }
 
 type persisted struct {
 	Bound []string `json:"bound"`
-	Spent []string `json:"spent"`
+	// Spent is LEGACY: it is READ on load to import a pre-badger spent set, but no longer WRITTEN
+	// (omitempty + save() never populates it) — the spent set now lives in the badger spent-set.
+	Spent []string `json:"spent,omitempty"`
 	// BoundAt records each pubkey's bind time (unix seconds). Kept alongside the legacy Bound
 	// slice for back-compat: an entry present in Bound but absent here predates timestamping.
 	BoundAt map[string]int64 `json:"bound_at,omitempty"`
@@ -70,20 +77,49 @@ func NewMemStore() *MemStore {
 	}
 }
 
-// LoadMemStore loads (or creates) a persistent store at path.
+// LoadMemStore loads (or creates) a store whose bound/boundAt AND spent sets persist to the JSON
+// file at path (the inline spent map is rewritten on each change — fine for the small in-memory /
+// DataDir-less relay and for tests). The persistent relay uses LoadMemStoreWithBadgerSpent instead.
 func LoadMemStore(path string) (*MemStore, error) {
 	s := NewMemStore()
-	s.path = path
-	data, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return s, nil
+	if err := s.loadFrom(path); err != nil {
+		return nil, err
 	}
+	return s, nil
+}
+
+// LoadMemStoreWithBadgerSpent keeps the (small) bound/boundAt npub state in the JSON file at
+// jsonPath but backs the unbounded, hot-path spent-token set with a dedicated Badger DB at
+// spentDir. A legacy membership.json `spent` array is imported into badger once on load; subsequent
+// saves no longer rewrite it (removing the O(n) hot path). The caller must Close() the store.
+func LoadMemStoreWithBadgerSpent(jsonPath, spentDir string) (*MemStore, error) {
+	bset, err := openBadgerSpentSet(spentDir)
 	if err != nil {
 		return nil, err
 	}
+	s := NewMemStore()
+	s.spentDB = bset
+	if err := s.loadFrom(jsonPath); err != nil {
+		_ = bset.close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// loadFrom reads bound/boundAt from the JSON file and imports any legacy `spent` array into the
+// authoritative spent-set. A missing file starts empty. Sets s.path so future binds persist.
+func (s *MemStore) loadFrom(path string) error {
+	s.path = path
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	var p persisted
 	if err := json.Unmarshal(data, &p); err != nil {
-		return nil, err
+		return err
 	}
 	for _, b := range p.Bound {
 		s.bound[b] = true
@@ -92,10 +128,17 @@ func LoadMemStore(path string) (*MemStore, error) {
 		s.bound[pk] = true // a timestamped pubkey is bound even if absent from the legacy slice
 		s.boundAt[pk] = ts
 	}
+	// Import legacy spent ids (a mix of used binding credentials + per-post tokens). Into badger they
+	// go as PERMANENT (ttl 0) — over-retaining a few is harmless, whereas dropping a used binding
+	// credential's record would let it re-bind.
 	for _, t := range p.Spent {
-		s.spent[t] = true
+		if s.spentDB != nil {
+			_ = s.spentDB.spend([]string{t}, 0)
+		} else {
+			s.spent[t] = true
+		}
 	}
-	return s, nil
+	return nil
 }
 
 func (s *MemStore) IsBound(pubkey string) bool {
@@ -105,6 +148,9 @@ func (s *MemStore) IsBound(pubkey string) bool {
 }
 
 func (s *MemStore) IsSpent(tokenID string) bool {
+	if s.spentDB != nil {
+		return s.spentDB.isSpent(tokenID)
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.spent[tokenID]
@@ -120,12 +166,22 @@ func (s *MemStore) BoundAt(pubkey string) (int64, bool) {
 }
 
 func (s *MemStore) Bind(tokenID, pubkey string) error {
+	// Marking the binding credential spent is the one-account-per-credential authority. Compare-and-set
+	// (khatru serves events concurrently, so the policy layer's IsSpent pre-check is only advisory): if
+	// two binds of the same credential race, exactly one wins and the loser gets ErrTokenSpent. The
+	// binding token is PERMANENT (never TTL-pruned) — a credential must never become reusable.
+	if s.spentDB != nil {
+		if err := s.spentDB.spend([]string{tokenID}, 0); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.bound[pubkey] = true
+		s.boundAt[pubkey] = s.now().Unix()
+		return s.save()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Compare-and-set under the write lock closes the check-then-bind race: khatru serves events
-	// concurrently, so the policy layer's IsSpent check is only advisory. If two binds of the same
-	// credential race here, the second sees it spent and is rejected — the credential mints one
-	// account, never two.
 	if s.spent[tokenID] {
 		return ErrTokenSpent
 	}
@@ -137,10 +193,11 @@ func (s *MemStore) Bind(tokenID, pubkey string) error {
 
 // Spend marks a per-post blind token spent without binding any npub. See the Store interface.
 func (s *MemStore) Spend(tokenID string) error {
+	if s.spentDB != nil {
+		return s.spentDB.spend([]string{tokenID}, s.postingTTL())
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Same compare-and-set as Bind: the token is honored exactly once even if two posts race to
-	// spend it, so the per-post anti-spam count can't be exceeded by concurrent replays.
 	if s.spent[tokenID] {
 		return ErrTokenSpent
 	}
@@ -148,10 +205,13 @@ func (s *MemStore) Spend(tokenID string) error {
 	return s.save()
 }
 
-// SpendAll marks every id spent atomically. See the Store interface. It first validates the WHOLE
-// batch (no duplicate within the batch, none already spent) and only then mutates, so a rejection
-// leaves the spent-set untouched — an event never half-pays. Saves once.
+// SpendAll marks every id spent atomically (all-or-nothing, no intra-batch duplicate). This is what
+// makes weight-pricing un-gameable: an event needing N tokens can't satisfy its cost with the same
+// token N times, nor half-spend on a concurrent double-spend race.
 func (s *MemStore) SpendAll(tokenIDs []string) error {
+	if s.spentDB != nil {
+		return s.spentDB.spend(tokenIDs, s.postingTTL())
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	seen := make(map[string]struct{}, len(tokenIDs))
@@ -170,6 +230,20 @@ func (s *MemStore) SpendAll(tokenIDs []string) error {
 	return s.save()
 }
 
+// postingTTL is the self-prune lifetime for a PER-POST token's spent-record (badger only). It is 0
+// (permanent, no pruning) until posting tokens are epoch-bound (per-epoch issuer keys): pruning a
+// spent-record while its token can still be presented would re-open a double-spend, so it stays off
+// until a token provably expires. Isolated here so enabling pruning later is a one-line change.
+func (s *MemStore) postingTTL() time.Duration { return 0 }
+
+// Close releases the badger spent-set when present. Safe on any MemStore (no-op for the inline map).
+func (s *MemStore) Close() error {
+	if s.spentDB != nil {
+		return s.spentDB.close()
+	}
+	return nil
+}
+
 // save writes the store to disk. Caller holds the lock.
 func (s *MemStore) save() error {
 	if s.path == "" {
@@ -183,8 +257,13 @@ func (s *MemStore) save() error {
 	for pk, ts := range s.boundAt {
 		p.BoundAt[pk] = ts
 	}
-	for t := range s.spent {
-		p.Spent = append(p.Spent, t)
+	// The badger-backed spent-set persists itself, so we do NOT rewrite the spent array (that O(n)
+	// per-bind rewrite is exactly what badger removes). The inline (DataDir-less) spent map is still
+	// written here for back-compat. Legacy `spent` arrays are READ on load either way (loadFrom).
+	if s.spentDB == nil {
+		for t := range s.spent {
+			p.Spent = append(p.Spent, t)
+		}
 	}
 	data, err := json.Marshal(p)
 	if err != nil {
