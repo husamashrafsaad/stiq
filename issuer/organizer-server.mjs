@@ -524,7 +524,16 @@ function saveRankingCfg(r) { writeFileSync(RANKING_PATH, JSON.stringify(r, null,
  */
 async function signToken(inviteCode, blindedBytes) {
   const inv = loadInvites();
-  if (!inv[inviteCode])     throw new Error('Invite code not found: ' + inviteCode);
+  if (!inv[inviteCode]) {
+    // A code that doesn't exist at all is almost always a credential-less enrollment flood (random
+    // bogus codes), not a real member — mark it drop-eligible so the mailbox can withhold the
+    // mined+signed reply when dropInvalid is on (same defence the draw path already has). A code that
+    // EXISTS but is spent ("already used") is a real member retrying, so it is NOT drop-eligible and
+    // still gets an explanatory reply. The manual HTTP /api/sign path ignores the `.drop` property.
+    const e = new Error('Invite code not found: ' + inviteCode);
+    e.drop = mailboxPolicy.dropInvalid;
+    throw e;
+  }
   if (inv[inviteCode].used) throw new Error('Invite code already used');
   inv[inviteCode].used   = true;
   inv[inviteCode].usedAt = new Date().toISOString();

@@ -209,7 +209,10 @@ export async function startMailbox(o) {
       sendResponse(ws, replyPubkey, {blindSig: Buffer.from(sig).toString('base64')});
       log('signed enrollment for invite ' + payload.inviteCode);
     } catch (e) {
-      // Tell the member why (e.g. "invite already used") if we got far enough to know their key.
+      // A drop-eligible error (an invite code that doesn't exist — a credential-less flood) gets NO
+      // reply, removing the mined+signed response an attacker could otherwise force per request. A
+      // real member's error (e.g. "invite already used") is not drop-eligible, so they still hear why.
+      if (e?.drop) { log('dropped invalid enrollment (no response sent)'); return; }
       if (replyPubkey) sendResponse(ws, replyPubkey, {error: e?.message || 'enrollment failed'});
       log('request error: ' + (e?.message || e));
     }
