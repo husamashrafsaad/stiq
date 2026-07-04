@@ -21,4 +21,22 @@ const config = {
   ...(isJunctioned ? {watchFolders: [realNodeModules]} : {}),
 };
 
-module.exports = mergeConfig(getDefaultConfig(__dirname), config);
+const merged = mergeConfig(getDefaultConfig(__dirname), config);
+
+// Never crawl or watch compiled native build outputs (android/build, .gradle, .cxx). Metro wires
+// resolver.blockList into the file-map's ignore, so this keeps its crawler/watcher out of those
+// volatile directories. It matters most when node_modules is a junction into a checkout that ALSO
+// builds native libraries there during `assembleDebug` — otherwise Metro's Windows file watcher
+// races on those dirs mid-build (fs.watch ENOENT) and crashes createBundleDebugJsAndAssets.
+const ignoreNativeBuild = /[/\\](?:android[/\\]build|\.gradle|\.cxx)[/\\]/;
+const existingBlockList = merged.resolver.blockList;
+const blockSources = [];
+if (existingBlockList instanceof RegExp) {
+  blockSources.push(existingBlockList.source);
+} else if (Array.isArray(existingBlockList)) {
+  for (const r of existingBlockList) if (r instanceof RegExp) blockSources.push(r.source);
+}
+blockSources.push(ignoreNativeBuild.source);
+merged.resolver.blockList = new RegExp(blockSources.join('|'));
+
+module.exports = merged;
