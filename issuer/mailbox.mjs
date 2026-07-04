@@ -22,6 +22,8 @@ const KIND_ENROLL_REQUEST = 9020;
 const KIND_ENROLL_RESPONSE = 9023;
 const KIND_DRAW_REQUEST = 9024;
 const KIND_DRAW_RESPONSE = 9025;
+const KIND_UNLOCK_REQUEST = 9026;
+const KIND_UNLOCK_RESPONSE = 9027;
 const MAILBOX_TTL_SECONDS = 48 * 3600;
 
 // Requests carry an `expiration` tag of now + MAILBOX_TTL_SECONDS, so an event older than the TTL
@@ -227,6 +229,25 @@ export async function startMailbox(o) {
     }
   }
 
+  // Handle a read-token UNLOCK request (lever 1 meter): the member spends one blind read-token to
+  // obtain a content epoch key. o.unlockEpoch verifies the token's issuer signature, records it in
+  // the read spent-set (one epoch unlock per token), and returns the requested K_E — all without
+  // learning the npub (the token is blind-signed; the request rides a throwaway key).
+  async function handleUnlock(ws, ev) {
+    let replyPubkey;
+    try {
+      const convKey = ntNip44.utils.getConversationKey(o.organizerSk, ev.pubkey);
+      const payload = JSON.parse(ntNip44.decrypt(ev.content, convKey));
+      replyPubkey = payload.replyPubkey;
+      const result = await o.unlockEpoch(payload); // {key?} | {error?}
+      sendResponse(ws, replyPubkey, result, KIND_UNLOCK_RESPONSE);
+      if (result.key) log('unlocked content epoch ' + payload.epoch);
+    } catch (e) {
+      if (replyPubkey) sendResponse(ws, replyPubkey, {error: e?.message || 'unlock failed'}, KIND_UNLOCK_RESPONSE);
+      log('unlock error: ' + (e?.message || e));
+    }
+  }
+
   function sendResponse(ws, replyPubkey, body, kind = KIND_ENROLL_RESPONSE) {
     const now = Math.floor(Date.now() / 1000);
     const convKey = ntNip44.utils.getConversationKey(o.organizerSk, replyPubkey);
@@ -255,8 +276,11 @@ export async function startMailbox(o) {
     ws = new WebSocket(o.relayUrl, wsOpts);
     const subId = 'org-mailbox';
 
-    // Subscribe to enrollment requests and — when a draw handler is wired — token-draw requests.
-    const kinds = o.drawTokens ? [KIND_ENROLL_REQUEST, KIND_DRAW_REQUEST] : [KIND_ENROLL_REQUEST];
+    // Subscribe to enrollment requests and — when the handlers are wired — token-draw and
+    // content-unlock requests.
+    const kinds = [KIND_ENROLL_REQUEST];
+    if (o.drawTokens) kinds.push(KIND_DRAW_REQUEST);
+    if (o.unlockEpoch) kinds.push(KIND_UNLOCK_REQUEST);
     ws.on('open', () => {
       log('connected to relay (' + (isOnion ? 'Tor' : 'direct') + '); listening for requests.');
       // Ask the relay only for events newer than (highWater - overlap): it stops replaying most
@@ -277,6 +301,7 @@ export async function startMailbox(o) {
       noteProcessed(ev);
       if (ev.kind === KIND_ENROLL_REQUEST) void handleRequest(ws, ev);
       else if (ev.kind === KIND_DRAW_REQUEST && o.drawTokens) void handleDraw(ws, ev);
+      else if (ev.kind === KIND_UNLOCK_REQUEST && o.unlockEpoch) void handleUnlock(ws, ev);
     });
     ws.on('close', () => { if (!stopped) scheduleReconnect(); });
     ws.on('error', err => { log('socket error: ' + (err?.message || err)); try { ws.close(); } catch {} });

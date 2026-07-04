@@ -18,6 +18,7 @@ import {dirname, join} from 'path';
 import {timingSafeEqual, randomBytes, createHash} from 'crypto';
 import QRCode from 'qrcode';
 import {startMailbox} from './mailbox.mjs';
+import {createContentKeyCustody} from './contentEpochKeys.mjs';
 import {organizerIdentity, signConfig, signRoster, signLimits, signGuide, signPermissions, publish} from './organizer-nostr.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -549,6 +550,19 @@ async function verifyCredential(tokenBuf, sigBuf) {
   }
   return false;
 }
+
+// Content epoch key custody (lever 1 read meter). Custodies the rotating K_E that seal blind-post
+// bodies and hands one to a member who SPENDS a valid blind read-token (mailbox kind 9026). A
+// read-token is the same blind-RSA object as a posting token, so verifyCredential is the verifier;
+// the read spent-set (separate from the relay's posting spent-set) enforces one epoch unlock per
+// token. rotateEvery bounds a leaked K_E's blast radius. SHIPS DARK until the client requests
+// unlocks + the recordPost/publish-epoch wires below are driven (see ANONYMIZATION handoff).
+const CONTENT_ROTATE_EVERY = Math.max(1, parseInt(process.env.STIQ_CONTENT_ROTATE_EVERY || '500', 10) || 500);
+const contentCustody = createContentKeyCustody({
+  rotateEvery: CONTENT_ROTATE_EVERY,
+  statePath: join(__dirname, 'content_epochs.json'),
+  verifyToken: verifyCredential,
+});
 
 // Clean base64 only. Rejecting junk also closes a delimiter-injection: a blinded entry containing
 // a separator byte could otherwise let two DISTINCT requests hash to one idempotency key, skip the
@@ -1165,5 +1179,8 @@ startMailbox({
   organizerPub,
   signToken,
   drawTokens: drawTokensForMember,
+  // Read-token → content epoch key redemption (lever 1 meter). Verifies + spends the token and
+  // returns K_E, all blind to the npub. See contentCustody above.
+  unlockEpoch: contentCustody.unlockEpoch,
   enrollPoW: ENROLL_POW,
 }).catch(e => console.error('[mailbox] failed to start:', e?.message || e));
