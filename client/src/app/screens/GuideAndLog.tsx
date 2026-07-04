@@ -14,7 +14,7 @@
  * the in-memory cache (read-only). If none is found, the card is hidden. The mod log is built from
  * cached events by moderation/modlog and is visible to everyone.
  */
-import React, {useCallback, useMemo, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useState} from 'react';
 import {
   FlatList,
   type ListRenderItem,
@@ -441,7 +441,54 @@ function buildLogPostInfo(row: Row): LogPostOpenInfo {
   };
 }
 
+/**
+ * Detail sheet. Android's `<Modal>` reliably presents only when it stays mounted and its `visible`
+ * prop toggles false→true — a conditionally-mounted `<Modal visible>` frequently fails to appear on
+ * Android (the app-wide "always-mount + toggle visible" rule that every other shipped sheet follows).
+ * So the Modal stays mounted at all times, driven by `visible`, and the last row is retained through
+ * the slide-out so the sheet keeps its content while closing.
+ */
 function DetailSheet({
+  visible,
+  row,
+  isModerator,
+  onClose,
+  onOpenPost,
+  onOpenLogPost,
+  onRestore,
+}: {
+  visible: boolean;
+  row: Row | null;
+  isModerator: boolean;
+  onClose: () => void;
+  onOpenPost?: (targetId: string) => void;
+  onOpenLogPost?: (info: LogPostOpenInfo) => void;
+  onRestore?: (targetId: string, targetType: ModTargetType, authorPubkey?: string) => void;
+}): React.JSX.Element {
+  // Retain the last non-null row so the slide-out still renders content after `row` clears on close.
+  const [lastRow, setLastRow] = useState<Row | null>(row);
+  useEffect(() => {
+    if (row) setLastRow(row);
+  }, [row]);
+  const shown = row ?? lastRow;
+  return (
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+      {shown && (
+        <DetailSheetBody
+          row={shown}
+          isModerator={isModerator}
+          onClose={onClose}
+          onOpenPost={onOpenPost}
+          onOpenLogPost={onOpenLogPost}
+          onRestore={onRestore}
+        />
+      )}
+    </Modal>
+  );
+}
+
+/** The inner surface of the detail sheet — only rendered with a non-null row. */
+function DetailSheetBody({
   row,
   isModerator,
   onClose,
@@ -474,87 +521,85 @@ function DetailSheet({
   const whereTime = `${row.where ? row.where + ' · ' : ''}${row.at} ago`;
 
   return (
-    <Modal visible transparent animationType="slide" onRequestClose={onClose}>
-      <View style={s.sheetRoot}>
-        <Pressable style={s.scrim} onPress={onClose} accessibilityLabel="Close details" />
-        <View style={s.sheet}>
-          <View style={s.sheetHandleWrap}>
-            <View style={s.sheetHandle} />
+    <View style={s.sheetRoot}>
+      <Pressable style={s.scrim} onPress={onClose} accessibilityLabel="Close details" />
+      <View style={s.sheet}>
+        <View style={s.sheetHandleWrap}>
+          <View style={s.sheetHandle} />
+        </View>
+        <ScrollView contentContainerStyle={s.sheetContent} showsVerticalScrollIndicator={false}>
+          {/* header */}
+          <View style={s.sheetHeader}>
+            <View style={s.sheetGlyphTile}>
+              <Text style={s.sheetGlyph}>{row.glyph}</Text>
+            </View>
+            <View style={s.flex1}>
+              <Text style={s.sheetTitle}>{row.actionLabel}</Text>
+              <Text style={s.sheetWhere}>{whereTime}</Text>
+            </View>
           </View>
-          <ScrollView contentContainerStyle={s.sheetContent} showsVerticalScrollIndicator={false}>
-            {/* header */}
-            <View style={s.sheetHeader}>
-              <View style={s.sheetGlyphTile}>
-                <Text style={s.sheetGlyph}>{row.glyph}</Text>
-              </View>
-              <View style={s.flex1}>
-                <Text style={s.sheetTitle}>{row.actionLabel}</Text>
-                <Text style={s.sheetWhere}>{whereTime}</Text>
+
+          {row.tags.length > 0 && (
+            <View style={s.sheetTags}>
+              {row.tags.map(t => (
+                <View key={t} style={s.sheetTagPill}>
+                  <Text style={s.sheetTagText}>{t}</Text>
+                </View>
+              ))}
+            </View>
+          )}
+
+          {/* removed content */}
+          <Text style={s.sheetEyebrow}>REMOVED CONTENT</Text>
+          <Pressable
+            style={s.removedCard}
+            onPress={canOpenPost ? handleOpenPost : undefined}
+            accessibilityLabel={canOpenPost ? row.viewLabel : 'Removed content'}>
+            <View style={s.removedAuthorRow}>
+              <GradientDot size={24} gradient={row.authorGradient} seed={row.authorSeed} />
+              <Text style={s.removedAuthorName}>{row.authorName}</Text>
+              <View style={s.flex1} />
+              <View style={[s.statusTag, {backgroundColor: sc.bg}]}>
+                <Text style={[s.statusTagText, {color: sc.fg}]}>{row.status.toUpperCase()}</Text>
               </View>
             </View>
-
-            {row.tags.length > 0 && (
-              <View style={s.sheetTags}>
-                {row.tags.map(t => (
-                  <View key={t} style={s.sheetTagPill}>
-                    <Text style={s.sheetTagText}>{t}</Text>
-                  </View>
-                ))}
+            <Text style={s.removedSnippet}>{row.snippet}</Text>
+            {canOpenPost && (onOpenLogPost || onOpenPost) && (
+              <View style={s.removedViewRow}>
+                <Text style={s.removedViewText}>{`${row.viewLabel} ›`}</Text>
               </View>
             )}
+          </Pressable>
 
-            {/* removed content */}
-            <Text style={s.sheetEyebrow}>REMOVED CONTENT</Text>
-            <Pressable
-              style={s.removedCard}
-              onPress={canOpenPost ? handleOpenPost : undefined}
-              accessibilityLabel={canOpenPost ? row.viewLabel : 'Removed content'}>
-              <View style={s.removedAuthorRow}>
-                <GradientDot size={24} gradient={row.authorGradient} seed={row.authorSeed} />
-                <Text style={s.removedAuthorName}>{row.authorName}</Text>
-                <View style={s.flex1} />
-                <View style={[s.statusTag, {backgroundColor: sc.bg}]}>
-                  <Text style={[s.statusTagText, {color: sc.fg}]}>{row.status.toUpperCase()}</Text>
-                </View>
-              </View>
-              <Text style={s.removedSnippet}>{row.snippet}</Text>
-              {canOpenPost && (onOpenLogPost || onOpenPost) && (
-                <View style={s.removedViewRow}>
-                  <Text style={s.removedViewText}>{`${row.viewLabel} ›`}</Text>
-                </View>
-              )}
-            </Pressable>
+          {/* reason */}
+          <Text style={s.sheetEyebrow}>REASON</Text>
+          <Text style={s.reasonText}>{row.reason}</Text>
 
-            {/* reason */}
-            <Text style={s.sheetEyebrow}>REASON</Text>
-            <Text style={s.reasonText}>{row.reason}</Text>
-
-            {/* moderator */}
-            <View style={s.modCard}>
-              <GradientDot size={30} gradient={row.modGradient} seed={row.modSeed} />
-              <View style={s.flex1}>
-                <Text style={s.modCardName}>{row.modName}</Text>
-                <Text style={s.modCardSub}>{`Moderator · ${row.at} ago`}</Text>
-              </View>
-              {isModerator && onRestore && row.action === 'hide' && (
-                <Pressable
-                  hitSlop={8}
-                  onPress={() => onRestore(row.target, row.targetType, row.targetAuthorPubkey)}
-                  accessibilityLabel={row.targetType === 'user' ? 'Unhide this member' : 'Restore this content'}>
-                  <Text style={s.restoreBtn}>
-                    {row.targetType === 'user' ? 'Unhide' : 'Restore'}
-                  </Text>
-                </Pressable>
-              )}
+          {/* moderator */}
+          <View style={s.modCard}>
+            <GradientDot size={30} gradient={row.modGradient} seed={row.modSeed} />
+            <View style={s.flex1}>
+              <Text style={s.modCardName}>{row.modName}</Text>
+              <Text style={s.modCardSub}>{`Moderator · ${row.at} ago`}</Text>
             </View>
+            {isModerator && onRestore && row.action === 'hide' && (
+              <Pressable
+                hitSlop={8}
+                onPress={() => onRestore(row.target, row.targetType, row.targetAuthorPubkey)}
+                accessibilityLabel={row.targetType === 'user' ? 'Unhide this member' : 'Restore this content'}>
+                <Text style={s.restoreBtn}>
+                  {row.targetType === 'user' ? 'Unhide' : 'Restore'}
+                </Text>
+              </Pressable>
+            )}
+          </View>
 
-            <Text style={s.sheetFooter}>
-              🔒 Removed content stays hidden from the feed but is kept in this append-only log.
-            </Text>
-          </ScrollView>
-        </View>
+          <Text style={s.sheetFooter}>
+            🔒 Removed content stays hidden from the feed but is kept in this append-only log.
+          </Text>
+        </ScrollView>
       </View>
-    </Modal>
+    </View>
   );
 }
 
@@ -824,30 +869,31 @@ export function GuideAndLog({
         }
       />
 
-      {openRow && (
-        <DetailSheet
-          row={openRow}
-          isModerator={isModerator}
-          onClose={() => setOpenKey(null)}
-          onOpenPost={
-            onOpenPost
-              ? targetId => {
-                  setOpenKey(null);
-                  onOpenPost(targetId);
-                }
-              : undefined
-          }
-          onOpenLogPost={
-            onOpenLogPost
-              ? info => {
-                  setOpenKey(null);
-                  onOpenLogPost(info);
-                }
-              : undefined
-          }
-          onRestore={onRestore}
-        />
-      )}
+      {/* Always mounted — Android only reliably shows a Modal when `visible` toggles false→true,
+          not when a `<Modal visible>` is conditionally mounted. Driven by whether a row is open. */}
+      <DetailSheet
+        visible={!!openRow}
+        row={openRow}
+        isModerator={isModerator}
+        onClose={() => setOpenKey(null)}
+        onOpenPost={
+          onOpenPost
+            ? targetId => {
+                setOpenKey(null);
+                onOpenPost(targetId);
+              }
+            : undefined
+        }
+        onOpenLogPost={
+          onOpenLogPost
+            ? info => {
+                setOpenKey(null);
+                onOpenLogPost(info);
+              }
+            : undefined
+        }
+        onRestore={onRestore}
+      />
     </View>
   );
 }
