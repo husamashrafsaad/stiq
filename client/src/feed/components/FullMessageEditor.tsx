@@ -133,6 +133,9 @@ export function FullMessageEditor({
           <Pressable style={s.insertBtn} onPress={openLink}>
             <Icon name="🔗" size={15} /><Text style={s.insertLabel}>Link</Text>
           </Pressable>
+          <Pressable style={s.insertBtn} onPress={() => edRef.current?.paste()}>
+            <Icon name="📋" size={15} /><Text style={s.insertLabel}>Paste</Text>
+          </Pressable>
           {savedEmbeds && (
             <Pressable style={s.insertBtn} onPress={() => setSavedOpen(true)}>
               <Icon name="🔖" size={15} /><Text style={s.insertLabel}>Saved</Text>

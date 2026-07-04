@@ -30,6 +30,7 @@ import type {Event} from 'nostr-tools/pure';
 
 import type {CommentNode} from '../../feed/thread';
 import type {GradientSpec} from '../../media/gradient';
+import type {PictureRules} from '../../feed/pictureRules';
 import {labelMetaFor, DEFAULT_LABELS, type PostLabel, type LabelConfig} from '../../feed/labels';
 
 import {GradientDot} from '../../ui/GradientDot';
@@ -89,7 +90,16 @@ export interface LogPostViewProps {
    */
   composer:
     | {mode: 'closed'; text: string}
-    | {mode: 'open'; onSubmit: (text: string) => void};
+    | {
+        mode: 'open';
+        onSubmit: (text: string) => void;
+        /** Organizer picture limits — gives the composer's `+` an "Add picture" action. */
+        pictureRules?: PictureRules;
+        /** Picture token bytes already spent this period (allowance gate). */
+        picturesSpentBytes?: number;
+        /** Organizer-allowed voice — gives the composer's `+` a "Record voice" action. */
+        allowVoice?: boolean;
+      };
 
   // ── Save / embed ─────────────────────────────────────────────────────────
   /** Whether this post is currently bookmarked — drives the header save toggle. */
@@ -267,6 +277,9 @@ export function LogPostView({
           onSubmit={composer.onSubmit}
           placeholder="Add a comment…"
           submitLabel="Comment"
+          allowVoice={composer.allowVoice}
+          pictureRules={composer.pictureRules}
+          picturesSpentBytes={composer.picturesSpentBytes}
         />
       )}
     </View>

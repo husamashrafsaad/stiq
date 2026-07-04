@@ -23,6 +23,7 @@ import {BackButton} from '../../ui/BackButton';
 import {decodeNameHeader} from '../../profile/displayName';
 import {colors} from '../../ui/theme';
 import {CommentComposer} from '../../feed/components/CommentComposer';
+import type {PictureRules} from '../../feed/pictureRules';
 import {MessageBody, ReactionChips, npubFor, shortNpub} from './primitives';
 import {relTime} from '../../ui/relTime';
 import {promotedFeedId} from '../promote';
@@ -49,6 +50,12 @@ export interface ChannelPostViewProps {
   /** The reply thread (kind-1111 comments) under this broadcast. */
   thread: CommentNode[];
   onPostComment?: (content: string) => void;
+  /** Organizer picture limits — gives the comment composer's `+` an "Add picture" action. */
+  pictureRules?: PictureRules;
+  /** Picture token bytes already spent this period (for the comment composer's allowance gate). */
+  picturesSpentBytes?: number;
+  /** Organizer-allowed voice — gives the comment composer's `+` a "Record voice" action. */
+  allowVoice?: boolean;
   canModerate?: boolean;
   onModerate?: (id: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
   getAuthorName?: (pubkey: string) => string | undefined;
@@ -168,6 +175,9 @@ export function ChannelPostView({
   onReact,
   thread,
   onPostComment,
+  pictureRules,
+  picturesSpentBytes,
+  allowVoice,
   canModerate,
   onModerate,
   getAuthorName,
@@ -245,6 +255,9 @@ export function ChannelPostView({
           onGetEvent={onGetEvent}
           placeholder="Add a comment…"
           submitLabel="Comment"
+          allowVoice={allowVoice}
+          pictureRules={pictureRules}
+          picturesSpentBytes={picturesSpentBytes}
         />
       )}
     </View>

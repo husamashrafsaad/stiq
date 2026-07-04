@@ -643,7 +643,6 @@ function Composer({
         onAddPicture={pictureRules?.allow ? () => setPictureOpen(true) : undefined}
         onRecordVoice={allowVoice ? () => setVoiceOpen(true) : undefined}
         accessibilitySend="send-dm"
-        accessibilityVoice="record voice message"
       />
       {allowVoice && (
         <VoiceComposer

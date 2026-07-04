@@ -55,6 +55,13 @@ describe('validateWrite — Note (character cap, hard)', () => {
     expect(v).toMatchObject({ok: false, state: 'over', count: 359});
     expect(v.msg).toBe('79 over the 280 limit — shorten, or add a title');
   });
+  it('media-only (0 chars but a picture/voice/embed) → publishable, not "empty"', () => {
+    // hasEmbed=true models a body whose only content is an inline picture/voice/embed token — the
+    // base64 is excluded from the char count upstream (bodyForMeasure). A caption-less picture tweet
+    // must be postable, so the note is OK even with 0 prose characters.
+    const v = validateWrite('note', countStats('', true), L);
+    expect(v).toMatchObject({ok: true, state: 'ok', count: 0, denom: 280});
+  });
 });
 
 describe('validateWrite — Article (word floor hard, ceiling soft)', () => {
@@ -147,5 +154,11 @@ describe('measureBody', () => {
   it('derives kind from the title and measures chars/words of the body', () => {
     expect(measureBody('', 'hello there')).toEqual({kind: 'note', chars: 11, words: 2});
     expect(measureBody('T', 'one two three')).toEqual({kind: 'article', chars: 13, words: 3});
+  });
+  it('excludes an inline picture token from the char/word count (a picture is not prose)', () => {
+    // The multi-KB base64 of a picture must never count against the note limit.
+    expect(measureBody('', 'hi [[pic:2;2;AAAA]]')).toEqual({kind: 'note', chars: 2, words: 1});
+    // A picture-only body measures as zero prose (validateWrite treats it as media, not empty).
+    expect(measureBody('', '[[pic:2;2;AAAA]]')).toEqual({kind: 'note', chars: 0, words: 0});
   });
 });

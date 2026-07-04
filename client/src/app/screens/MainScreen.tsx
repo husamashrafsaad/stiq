@@ -1717,6 +1717,9 @@ export function MainScreen({
                 placeholder={replyTarget ? `Reply to comment…` : 'Add a comment…'}
                 submitLabel={replyTarget ? 'Reply' : 'Comment'}
                 onGetEvent={onGetEvent}
+                allowVoice={allowVoice}
+                pictureRules={pictureRules}
+                picturesSpentBytes={picturesSpentBytes}
                 onSubmit={text => {
                   const parent = replyTarget
                     ? {id: replyTarget.event.id, pubkey: replyTarget.event.pubkey, kind: replyTarget.event.kind}
@@ -2067,6 +2070,9 @@ export function MainScreen({
               onReact={onReactToChannelMessage ? emoji => onReactToChannelMessage(post.id, post.pubkey, emoji) : undefined}
               thread={onGetChannelThread?.(post.id) ?? []}
               onPostComment={onPostChannelComment ? content => onPostChannelComment(post.id, post.pubkey, post.kind, content) : undefined}
+              allowVoice={allowVoice}
+              pictureRules={pictureRules}
+              picturesSpentBytes={picturesSpentBytes}
               canModerate={isChOwner}
               onModerate={(id, authorPubkey) => onChannelOwnerHide?.(id, authorPubkey)}
               getAuthorName={pubkey => onGetProfile?.(pubkey)?.name}
@@ -2161,6 +2167,9 @@ export function MainScreen({
                     mode: 'open',
                     onSubmit: text =>
                       onComment(text, item.id, item.authorPubkey, item.kind, item.id, item.authorPubkey, item.kind),
+                    allowVoice,
+                    pictureRules,
+                    picturesSpentBytes,
                   }
             }
             saved={item ? bookmarkedSet.has(item.id) : false}

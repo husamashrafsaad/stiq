@@ -10,11 +10,9 @@
  * which is always available since it just appends a URL to the draft). Where every action is enabled
  * the menu is identical on all surfaces.
  *
- * Voice has TWO entry points, both gated on the same permission — whenever the caller passes
- * `onRecordVoice` (organizer-enabled on channels/groups, always on in DMs): pick **Record voice**
- * from the `+` to attach a clip at any time (even after typing text), OR — when the box is empty —
- * tap the trailing button, which shows a 🎙️ mic instead of the ↑ arrow (WhatsApp/Telegram style) and
- * flips back to ↑ the moment there's text to send.
+ * The trailing accent button is ALWAYS the ↑ send arrow — it never morphs into a mic. Voice has a
+ * single home: **Record voice** in the `+` menu (shown whenever the caller passes `onRecordVoice`),
+ * so the send button's meaning is unambiguous and the mic lives with the other attach actions.
  */
 import React, {useState} from 'react';
 import {
@@ -56,13 +54,12 @@ export interface MessageComposerProps {
   /** `+` → "Add picture": open the pixel-picture composer and embed it inline. Omit to hide. */
   onAddPicture?: () => void;
   /**
-   * Record a voice note. When provided, the trailing button becomes a 🎙️ mic while the box is empty
-   * (tap to record); it returns to the ↑ send arrow as soon as there's text. Omit for no voice.
+   * Record a voice note. When provided, a **Record voice** action appears in the `+` menu. Omit for
+   * no voice. (The trailing send button is always ↑ — it never becomes a mic.)
    */
   onRecordVoice?: () => void;
   accessibilityInput?: string;
   accessibilitySend?: string;
-  accessibilityVoice?: string;
 }
 
 export function MessageComposer({
@@ -77,7 +74,6 @@ export function MessageComposer({
   onRecordVoice,
   accessibilityInput,
   accessibilitySend = 'send',
-  accessibilityVoice = 'record-voice',
 }: MessageComposerProps): React.JSX.Element {
   const [menuOpen, setMenuOpen] = useState(false);
   const [linkOpen, setLinkOpen] = useState(false);
@@ -87,13 +83,9 @@ export function MessageComposer({
   // can't align individual paragraphs differently within one TextInput, so it follows paragraph 1.
   const inputDir = dirAlign(firstStrongDir(splitParagraphs(value)[0] ?? value));
 
-  // Empty box + voice enabled → the trailing button records instead of sending.
-  const voiceMode = !!onRecordVoice && !value.trim();
-
   // Standard `+` actions. "Add a link" is always offered (it just appends a URL to the draft); the
   // rest appear only when the caller wires them, so the menu matches everywhere they're all enabled.
-  // "Record voice" is gated on the SAME condition as the empty-box mic (onRecordVoice), so voice is
-  // reachable both ways: tap the mic on an empty box, or pick it here to attach one after typing.
+  // "Record voice" is the ONLY entry point for voice (the trailing send button never becomes a mic).
   const items: {icon: string; label: string; onPress: () => void}[] = [];
   if (onEmbed) items.push({icon: '🚀', label: 'Embed a post', onPress: onEmbed});
   items.push({icon: '🔗', label: 'Add a link', onPress: () => { setLinkDraft(''); setLinkOpen(true); }});
@@ -130,19 +122,15 @@ export function MessageComposer({
         />
         <Pressable
           style={[s.roundBtn, s.sendBtn]}
-          onPress={voiceMode ? onRecordVoice : onSend}
-          accessibilityLabel={voiceMode ? accessibilityVoice : accessibilitySend}>
-          {voiceMode ? (
-            <Text style={s.micText}>🎙️</Text>
-          ) : (
-            // Geometric ↑ (stem + rotated chevron) rather than a font glyph, so it's provably
-            // centered in the accent circle regardless of font metrics (verified: ink center is
-            // within 0.01px of the circle center on both axes).
-            <View style={s.arrow}>
-              <View style={s.arrowStem} />
-              <View style={s.arrowHead} />
-            </View>
-          )}
+          onPress={onSend}
+          accessibilityLabel={accessibilitySend}>
+          {/* Always the ↑ send arrow — geometric (stem + rotated chevron) rather than a font glyph,
+              so it's provably centered in the accent circle regardless of font metrics (verified: ink
+              center is within 0.01px of the circle center on both axes). */}
+          <View style={s.arrow}>
+            <View style={s.arrowStem} />
+            <View style={s.arrowHead} />
+          </View>
         </Pressable>
       </View>
 
@@ -245,13 +233,6 @@ const s = StyleSheet.create({
     position: 'absolute', left: 6, top: 4.8, width: 10, height: 10,
     borderTopWidth: 2.6, borderRightWidth: 2.6, borderColor: colors.onAccent,
     transform: [{rotate: '-45deg'}],
-  },
-  micText: {
-    fontSize: 17,
-    lineHeight: 19,
-    textAlign: 'center',
-    textAlignVertical: 'center',
-    includeFontPadding: false,
   },
 
   // `+` popover

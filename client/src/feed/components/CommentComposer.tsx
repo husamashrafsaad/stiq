@@ -1,9 +1,9 @@
 /**
  * CommentComposer — write a comment or reply. It is a thin wrapper over the shared
  * {@link MessageComposer}, so comments use the EXACT same bubble, `+` menu, and send button as
- * channels, group chat, and DMs. Commenters get the full standard `+`: Embed a post · Add a link ·
- * Expand to editor (the last two are built in / self-contained here). Voice is intentionally not
- * wired for comments.
+ * channels, group chat, and DMs. Commenters get the FULL standard `+`: Embed a post · Add a link ·
+ * Add picture · Record voice · Expand to editor — the same set channels/DMs offer (picture and voice
+ * appear only when the organizer allows them, exactly as on the other surfaces).
  */
 import React, {useEffect, useState} from 'react';
 import {decodeNameHeader} from '../../profile/displayName';
@@ -16,6 +16,11 @@ import {
 import {MessageComposer} from './MessageComposer';
 import {SavedEmbedSheet} from './SavedEmbedSheet';
 import {FullMessageEditor, type FullMessageEditorEmbed} from './FullMessageEditor';
+import {VoiceComposer} from './VoiceComposer';
+import {PictureComposer} from './PictureComposer';
+import {encodeInlineVoice} from '../voice';
+import {extractInlinePictures} from '../picture';
+import {DEFAULT_PICTURE_RULES, type PictureRules} from '../pictureRules';
 
 export interface CommentComposerProps {
   onSubmit: (content: string) => void;
@@ -24,6 +29,12 @@ export interface CommentComposerProps {
   submitLabel?: string;
   /** Looks up a referenced event so embeds show its name/snippet. Optional (generic titles without it). */
   onGetEvent?: (id: string) => {name?: string; content?: string} | null | undefined;
+  /** Organizer picture limits — gates the "Add picture" action (same as channels/DMs). Omit → no picture. */
+  pictureRules?: PictureRules;
+  /** Picture token bytes the member has already spent this period (for the allowance gate). */
+  picturesSpentBytes?: number;
+  /** Organizer-allowed voice — gates the "Record voice" action. Omit/false → no voice. */
+  allowVoice?: boolean;
 }
 
 export function CommentComposer({
@@ -31,10 +42,15 @@ export function CommentComposer({
   placeholder = 'Add a comment…',
   submitLabel = 'Reply',
   onGetEvent,
+  pictureRules,
+  picturesSpentBytes,
+  allowVoice,
 }: CommentComposerProps): React.JSX.Element {
   const [content, setContent] = useState('');
   const [savedOpen, setSavedOpen] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
+  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [pictureOpen, setPictureOpen] = useState(false);
   // Bump a version counter once the async load finishes so the synchronously-read list re-renders.
   const [, setSavedVer] = useState(0);
   useEffect(() => { void ensureSavedEmbedsLoaded().then(() => setSavedVer(v => v + 1)); }, []);
@@ -48,6 +64,9 @@ export function CommentComposer({
 
   const appendEmbed = (uri: string): void =>
     setContent(prev => (prev.trim() ? `${prev.trimEnd()}\n${uri}` : uri));
+  // Append an inline media token (picture/voice), space-joined — matches the channel/DM composers.
+  const appendToken = (token: string): void =>
+    setContent(prev => `${prev}${prev && !/\s$/.test(prev) ? ' ' : ''}${token} `);
 
   // The saved posts, shaped for the full editor's embed picker.
   const editorEmbeds: FullMessageEditorEmbed[] = listSavedEmbeds().map(item => {
@@ -70,6 +89,8 @@ export function CommentComposer({
         onSend={submit}
         onEmbed={() => setSavedOpen(true)}
         onExpand={() => setEditorOpen(true)}
+        onAddPicture={pictureRules?.allow ? () => setPictureOpen(true) : undefined}
+        onRecordVoice={allowVoice ? () => setVoiceOpen(true) : undefined}
         accessibilitySend="submit-comment"
       />
       <SavedEmbedSheet
@@ -78,11 +99,31 @@ export function CommentComposer({
         getSummary={onGetEvent}
         onPick={item => { appendEmbed(savedEmbedUri(item)); setSavedOpen(false); }}
       />
+      {allowVoice && (
+        <VoiceComposer
+          visible={voiceOpen}
+          onClose={() => setVoiceOpen(false)}
+          onSend={voice => { appendToken(encodeInlineVoice(voice)); setVoiceOpen(false); }}
+        />
+      )}
+      {pictureRules?.allow && (
+        <PictureComposer
+          visible={pictureOpen}
+          onClose={() => setPictureOpen(false)}
+          rules={pictureRules ?? DEFAULT_PICTURE_RULES}
+          // Include pictures already staged in this draft so one comment can't exceed the allowance.
+          spentBytes={(picturesSpentBytes ?? 0) + extractInlinePictures(content).reduce((n, p) => n + p.weightBytes, 0)}
+          onAdd={token => appendToken(token)}
+        />
+      )}
       <FullMessageEditor
         visible={editorOpen}
         onClose={() => setEditorOpen(false)}
         title={submitLabel}
         value={content}
+        allowVoice={allowVoice}
+        pictureRules={pictureRules}
+        picturesSpentBytes={picturesSpentBytes}
         onChangeDraft={setContent}
         onSubmit={text => { onSubmit(text); setContent(''); }}
         savedEmbeds={editorEmbeds}
