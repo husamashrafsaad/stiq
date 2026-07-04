@@ -102,8 +102,15 @@ export interface ResolvedContent {
   locked: boolean;
 }
 
-/** True if `event`'s body is sealed under a content epoch key (carries the NIP-44 marker). */
+/**
+ * True if `event`'s body is sealed under a content epoch key. Requires BOTH the NIP-44 marker AND
+ * that the event is a blind post (carries a token): a content seal is only ever produced by
+ * BlindSigner on a blind post, and the marker itself is shared with private-space encryption
+ * (channels/groupCrypto). Gating on isBlindPost makes this predicate immune to that collision, so a
+ * private-space message that ever reached this render path can never be mis-read as a sealed body.
+ */
 export function isSealedContent(event: {tags: string[][]}): boolean {
+  if (!isBlindPost(event)) return false;
   return event.tags.some(t => t[0] === TAG_ENC && t[1] === ENC_NIP44);
 }
 

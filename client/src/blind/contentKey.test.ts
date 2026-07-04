@@ -170,10 +170,20 @@ describe('BlindSigner content sealing + round-trip', () => {
     const key = mintContentKey();
     setContentEpochKey(2, key);
     const ct = encryptForSpace('hidden', key);
-    // Sealed marker present but the `ke` epoch tag was stripped by a malicious relay.
-    const forged = {content: ct, tags: [['encrypted', 'nip44']]};
+    // A real sealed BLIND post (carries a token) whose `ke` epoch tag was stripped by a malicious
+    // relay: still detected as sealed (via the token + marker) and reported LOCKED, never plaintext.
+    const forged = {content: ct, tags: [['stiq_token', 'AA'], ['encrypted', 'nip44']]};
     expect(isSealedContent(forged)).toBe(true);
     expect(resolveContent(forged)).toEqual({text: '', locked: true});
     expect(contentLockState(forged)).toBe('L');
+  });
+
+  it('does NOT treat a private-space message (nip44 marker, no token) as a sealed body', () => {
+    // Same ['encrypted','nip44'] marker private channels/groups use, but not a blind post → must be
+    // left alone (plaintext passthrough), never mis-decrypted with a content epoch key.
+    const spaceMsg = {content: 'ciphertext', tags: [['encrypted', 'nip44'], ['ke', '0']]};
+    expect(isSealedContent(spaceMsg)).toBe(false);
+    expect(resolveContent(spaceMsg)).toEqual({text: 'ciphertext', locked: false});
+    expect(contentLockState(spaceMsg)).toBe('');
   });
 });

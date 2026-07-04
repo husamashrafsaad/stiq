@@ -54,6 +54,12 @@ All three **ship dark** (no behavior change until provisioned) and are typecheck
   `locked`); lock state is in the per-post cache key so an unlock (L→u) rebuilds the card.
 
 **REMAINING to make it live on the client:**
+0. **Wire contentKey storage (REQUIRED — currently unwired):** `setContentKeyStorage(secureStorage)`
+   is never called at app init, and `loadContentKeys(communityId)` is never called on community
+   activation. Until both are wired, unlocked epoch keys live in memory only (lost on restart) and
+   never hydrate. Wire `setContentKeyStorage` next to `setCommunityKeyStorage` in `App.tsx`/init, and
+   call `loadContentKeys(activeCid)` in `AppRuntime.loadActiveCommunityPolicy` (next to
+   `setActiveCommunityKey`), plus `clearActiveContentKeys()` on duress/logout.
 1. **Current-epoch tracking:** the client must learn the organizer's *current* content epoch number
    (to know which epoch to write/read under). Publish it as an organizer kind-30078 config
    (e.g. `d=stiq:content-epoch`, signed by the organizer key) and read it in `AppRuntime` alongside
@@ -68,11 +74,21 @@ All three **ship dark** (no behavior change until provisioned) and are typecheck
    (lock state is already in the cache key).
 4. **Provisioning/UX:** a "Unlock to read" affordance on locked cards; auto-unlock the current epoch
    on community activation if a read-token is available.
-5. **Media/tags:** a sealed post still leaks `imeta`/URL media tags + article `title`/`summary` tags
+5. **Only the MAIN FEED decrypt-path is wired.** `resolveContent` is called only in `feed.ts`
+   `toFeedItem`. The **thread/comment** render path (kind 1111 + stiq-comments), article body view,
+   saved-embeds (`AppRuntime.feedItemFor`/`getLogPost`), and search all still read `event.content`
+   raw — they'd show ciphertext (or nothing) for a sealed post once sealing is live. Route each
+   through `resolveContent` before wiring the write path to seal comments too. (Comments are signed,
+   not blind today — decide whether comments get sealed at all.)
+6. **Media/tags:** a sealed post still leaks `imeta`/URL media tags + article `title`/`summary` tags
    (plaintext on the wire). `toFeedItem` withholds them when locked, but to hide them from the relay
    they must be encrypted too (or moved into the sealed body). Follow-up.
-6. **Moderation/search:** the mod log + search only see unlocked content (they run over plaintext).
+7. **Moderation/search:** the mod log + search only see unlocked content (they run over plaintext).
    Decide whether moderators auto-unlock (spend read-tokens) or get a separate mod capability.
+
+**Robustness note:** `isSealedContent` is intentionally gated on `isBlindPost` so the shared
+`['encrypted','nip44']` marker (also used by private spaces) can never make a space message be
+mis-read as a sealed body if it ever reaches the feed render path.
 
 ---
 
