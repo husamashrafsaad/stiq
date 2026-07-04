@@ -1634,7 +1634,10 @@ export class AppRuntime {
       feed.items.find(i => i.id === rootId) ??
       feed.log.find(l => l.item.id === rootId)?.item ??
       null;
-    return {item, thread: this.getThread(rootId)};
+    // The mod-log post view is a moderation INSPECTION surface: show the FULL thread (including the
+    // comments moderators hid), not the reader-facing `getThread` which filters hidden ones out — so
+    // clicking a removed comment actually renders it in context rather than silently dropping it.
+    return {item, thread: buildThread(this.deps.store, rootId)};
   }
 
   /**

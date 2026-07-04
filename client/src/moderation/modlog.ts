@@ -10,7 +10,7 @@ import {nip19} from 'nostr-tools';
 import type {Event} from 'nostr-tools/pure';
 import {Kind} from '../nostr/events';
 import type {EventStore} from '../nostr/store';
-import {moderatorPubkeySet} from './moderators';
+import {isModerator, moderatorPubkeySet} from './moderators';
 import {contentSnapshotOf, reportedPostId, stiqActionOf} from './report';
 import type {PostLabel} from '../feed/labels';
 import {LABEL_NAMESPACE, isPostLabel} from '../feed/labels';
@@ -20,6 +20,10 @@ import {spaceAutoHidden, spaceAutoHideReason, type SpaceAutoModConfig} from './s
 import {messageChannelId, getChannel} from '../channels/channels';
 import {eventGroupId, groupState, GroupKind} from '../channels/groups';
 import {safeNpubEncode} from '../util/npub';
+import {filterFeed, moderatorMutedAuthors} from './filter';
+import {advisoryActionOf, advisoryOverlay} from './advisory';
+import {resolveAuthorPubkey} from '../blind/identity';
+import {KIND_VOICE_MESSAGE} from '../feed/voice';
 
 export type ModAction = 'hide' | 'restore' | 'lock' | 'unlock' | 'retag' | 'pin' | 'unpin' | 'ban' | 'unban';
 export type ModTargetType = 'post' | 'comment' | 'user';
@@ -117,9 +121,10 @@ export function buildModLog(
 ): ModLogEntry[] {
   const mods = moderatorPubkeySet(npubs);
   const entries: ModLogEntry[] = [];
+  const reports = store.query({kinds: [Kind.Report]});
 
   // 1. kind-1984 reports/restores on posts & comments.
-  for (const r of store.query({kinds: [Kind.Report]})) {
+  for (const r of reports) {
     if (!mods.has(r.pubkey)) continue;
     const stiqAction = stiqActionOf(r);
 
@@ -247,8 +252,57 @@ export function buildModLog(
     }
   }
 
+  // 5. Comprehensive currently-hidden content — every post/comment the advisory model routes to the
+  // mod log that the e-tag-driven blocks above can't see: a `log-user` STANDING rule carries only a
+  // `p` tag (no `e`, so block 1 skips it entirely), a `log-batch` names many events but block 1 reads
+  // only the first, and a mute list routes an author's every post/comment (block 2 records only the
+  // "member" action). Reuse the FEED'S EXACT routing (filterFeed) over posts AND comments so the log
+  // lists precisely what is hidden, and dedupe by target id against everything recorded above.
+  const seen = new Set(entries.map(e => e.target));
+  const advisory = advisoryOverlay(reports, pk => isModerator(pk, npubs));
+  const muted = moderatorMutedAuthors(store, npubs);
+  const candidates = store.query({
+    kinds: [Kind.Post, Kind.Article, Kind.Poll, KIND_VOICE_MESSAGE, Kind.Comment],
+  });
+  const {moderationLog} = filterFeed(candidates, reports, npubs, muted, advisory);
+  for (const m of moderationLog) {
+    if (seen.has(m.post.id)) continue;
+    seen.add(m.post.id);
+    entries.push(hiddenContentEntry(store, m.post, m.report));
+  }
+
   entries.sort((a, b) => b.timestamp - a.timestamp);
   return entries;
+}
+
+/**
+ * Build a log entry for a post/comment routed to the mod log by the advisory model (a single `log`
+ * directive, a `log-batch`, a `log-user` standing rule, or a mute list). The routing `report` is the
+ * signed moderator event that hid it; the full body is taken from the cached post (it stays on the
+ * relay — advisory moderation never deletes it).
+ */
+function hiddenContentEntry(store: EventStore, post: Event, report: Event): ModLogEntry {
+  const isComment = post.kind === Kind.Comment || isStiqComment(post);
+  // A plain kind-1984 hide carries a reason bucket / note; advisory directives and mute lists don't.
+  const plainHide =
+    report.kind === Kind.Report && stiqActionOf(report) === null && advisoryActionOf(report) === null;
+  return {
+    key: `${report.id}:${post.id}`,
+    action: 'hide',
+    targetType: isComment ? 'comment' : 'post',
+    target: post.id,
+    targetAuthorPubkey: resolveAuthorPubkey(post),
+    // The body is live (the post is still on the relay); fall back to a report snapshot if present.
+    targetContent: post.content || contentSnapshotOf(report),
+    moderatorPubkey: report.pubkey,
+    moderatorNpub: nip19.npubEncode(report.pubkey),
+    // A per-event hide happens after the post exists; a standing rule can predate an author's later
+    // posts — use whichever is later so the row reads as "moderated" at a sensible time.
+    timestamp: Math.max(report.created_at, post.created_at),
+    reason: report.content || (plainHide ? reportTypeOf(report) : undefined) || undefined,
+    reportType: plainHide ? reportTypeOf(report) : undefined,
+    where: resolveWhere(store, post),
+  };
 }
 
 function reportTypeOf(report: Event): string | undefined {

@@ -1,11 +1,17 @@
 import {generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
 import {nip19} from 'nostr-tools';
 import {InMemoryEventStore} from '../nostr/store';
+import {clearAuthorCache} from '../blind/identity';
 import {buildModLog, filterModLog, moderatorsInLog} from './modlog';
 
 const modPub = getPublicKey(generateSecretKey());
 const modNpub = nip19.npubEncode(modPub);
 const mods = [modNpub];
+
+// buildModLog now resolves each post's real author (advisory routing). resolveAuthor memoizes by
+// event id — harmless in production (ids are unique hashes) but these suites deliberately reuse ids
+// like "P1" with different authors, so clear the resolver between tests to avoid stale attributions.
+beforeEach(() => clearAuthorCache());
 
 function post(id: string, pubkey = 'author', content = 'hello'): Event {
   return {id, pubkey, created_at: 10, kind: 1, tags: [], content, sig: 's'};
@@ -137,6 +143,100 @@ describe('moderatorsInLog', () => {
     store.save(report('P1', 100));
     const found = moderatorsInLog(buildModLog(store, mods));
     expect(found).toEqual([{pubkey: modPub, npub: modNpub}]);
+  });
+});
+
+// ── advisory routing: everything blocked by the mods (posts + comments) shows in the log ──────────
+
+/** A kind-1984 advisory directive (log-user / log / log-batch / unlog-user), by the test moderator. */
+function advisoryReport(
+  action: string,
+  createdAt: number,
+  eTags: string[][],
+  pTag?: string,
+): Event {
+  const tags: string[][] = [...eTags];
+  if (pTag) tags.push(['p', pTag]);
+  tags.push(['stiq-action', action]);
+  return {
+    id: `adv-${action}-${createdAt}`,
+    pubkey: modPub,
+    created_at: createdAt,
+    kind: 1984,
+    tags,
+    content: '',
+    sig: 's',
+  };
+}
+
+describe('buildModLog — advisory content routing', () => {
+  it('logs every post AND comment of an author under a log-user standing rule', () => {
+    const store = new InMemoryEventStore();
+    store.save(post('P1', 'baddie', 'first spam'));
+    store.save(post('P2', 'baddie', 'second spam'));
+    store.save(comment('C1', 'baddie'));
+    store.save(post('P3', 'gooduser', 'perfectly fine'));
+    store.save(advisoryReport('log-user', 200, [], 'baddie'));
+
+    const log = buildModLog(store, mods);
+    const hidden = log.filter(e => e.action === 'hide').map(e => e.target).sort();
+    expect(hidden).toEqual(['C1', 'P1', 'P2']);
+    // Full body is preserved (the post stays on the relay) so the row + click-through can render it.
+    expect(log.find(e => e.target === 'P1')?.targetContent).toBe('first spam');
+    expect(log.find(e => e.target === 'C1')?.targetType).toBe('comment');
+    // An unaffected author's post never enters the log.
+    expect(log.find(e => e.target === 'P3')).toBeUndefined();
+  });
+
+  it('logs EVERY event in a log-batch, not just the first', () => {
+    const store = new InMemoryEventStore();
+    store.save(post('P1', 'baddie'));
+    store.save(post('P2', 'baddie'));
+    store.save(post('P3', 'baddie'));
+    store.save(advisoryReport('log-batch', 300, [['e', 'P1'], ['e', 'P2'], ['e', 'P3']], 'baddie'));
+
+    const log = buildModLog(store, mods);
+    expect(log.filter(e => e.action === 'hide').map(e => e.target).sort()).toEqual(['P1', 'P2', 'P3']);
+  });
+
+  it('logs a muted author’s individual posts, alongside the "member" entry', () => {
+    const store = new InMemoryEventStore();
+    store.save(post('P1', 'spammer', 'buy now'));
+    store.save(muteList(['spammer'], 130));
+
+    const log = buildModLog(store, mods);
+    expect(log.find(e => e.targetType === 'user' && e.target === 'spammer')).toBeDefined();
+    expect(log.find(e => e.targetType === 'post' && e.target === 'P1')?.targetContent).toBe('buy now');
+  });
+
+  it('records a single log directive as a clickable hide entry', () => {
+    const store = new InMemoryEventStore();
+    store.save(post('P1', 'author', 'logged once'));
+    store.save(advisoryReport('log', 400, [['e', 'P1']]));
+
+    const log = buildModLog(store, mods);
+    const entry = log.find(e => e.target === 'P1');
+    expect(entry?.action).toBe('hide');
+    expect(entry?.targetContent).toBe('logged once');
+  });
+
+  it('drops the author out of the log once a standing rule is reversed (unlog-user)', () => {
+    const store = new InMemoryEventStore();
+    store.save(post('P1', 'baddie'));
+    store.save(advisoryReport('log-user', 200, [], 'baddie'));
+    store.save(advisoryReport('unlog-user', 300, [], 'baddie'));
+
+    const log = buildModLog(store, mods);
+    expect(log.find(e => e.target === 'P1')).toBeUndefined();
+  });
+
+  it('does not double-count a post that is both directly hidden and clickable', () => {
+    const store = new InMemoryEventStore();
+    store.save(post('P1', 'author', 'hello'));
+    store.save(report('P1', 100, 'off-topic'));
+
+    const log = buildModLog(store, mods);
+    expect(log.filter(e => e.target === 'P1')).toHaveLength(1);
   });
 });
 
