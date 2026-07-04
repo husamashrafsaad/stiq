@@ -4,7 +4,7 @@
  * Stores the on-device key, the bound relay, and the membership credential. reset() is the
  * duress/logout hook (Step 11) — it removes all three.
  */
-import {nip19} from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 import {getPublicKey, type Event} from 'nostr-tools/pure';
 import {v2 as nip44} from 'nostr-tools/nip44';
 import {bytesToBase64, base64ToBytes} from '../util/base64';

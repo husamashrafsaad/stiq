@@ -10,7 +10,7 @@
  * Mirrored in memory after first load so the picker can read synchronously while rendering.
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import {nip19} from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 
 const KEY = 'stiq.savedEmbeds';
 const MAX = 50; // newest-first cap so the picker stays small

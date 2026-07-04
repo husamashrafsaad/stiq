@@ -8,7 +8,7 @@
  *    signed by the on-device key. Organizers never see the npub or the token.
  */
 import {finalizeEvent, generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
-import {nip19} from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 import {randomBytes} from '../util/random';
 import {bytesToBase64, base64ToBytes} from '../util/base64';
 import type {BlindRsaClient} from './blindrsa';

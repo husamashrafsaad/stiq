@@ -34,7 +34,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import {nip19} from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 import {colors, radius} from '../../ui/theme';
 import {paragraphAlign} from '../../ui/textDirection';
 import {GradientAvatar} from '../../ui/GradientAvatar';

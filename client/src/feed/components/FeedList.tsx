@@ -4,6 +4,7 @@
 import React, {forwardRef, useCallback, useMemo} from 'react';
 import {FlatList, RefreshControl, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {colors} from '../../ui/theme';
+import {isOnline, type ConnectionState} from '../../connection';
 import type {FeedItem} from '../feed';
 import type {VoteDirection} from '../voting';
 import type {SendStatus} from '../../nostr/outbox';
@@ -41,10 +42,38 @@ export interface FeedListProps {
   refreshing?: boolean;
   /** Pull-to-refresh: invoked when the user pulls down at the top of the feed. */
   onRefresh?: () => void;
+  /** Live Tor connection state — drives the empty state: skeleton placeholders while still connecting
+   *  (e.g. a fresh download with an empty cache during the 30-90s Tor bootstrap), honest "quiet"
+   *  copy once connected. Omitted → treated as connected (the plain empty copy). */
+  connection?: ConnectionState;
+}
+
+/**
+ * Empty-feed placeholder shown while Tor is still connecting (fresh download = empty cache + a slow
+ * first sync). Static, dimmed post silhouettes — NO shimmer animation, because the single Hermes JS
+ * thread is busy bootstrapping Tor at this moment and a JS-driven animation would jank. Reads as
+ * "content is on the way" instead of a bare "No posts yet." on a slow first run.
+ */
+function FeedSkeleton(): React.JSX.Element {
+  return (
+    <View style={styles.skeleton} pointerEvents="none">
+      {[0, 1, 2].map(i => (
+        <View key={i} style={styles.skelCard}>
+          <View style={styles.skelHeaderRow}>
+            <View style={styles.skelAvatar} />
+            <View style={styles.skelName} />
+          </View>
+          <View style={styles.skelLineWide} />
+          <View style={styles.skelLine} />
+          <View style={styles.skelLineShort} />
+        </View>
+      ))}
+    </View>
+  );
 }
 
 export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function FeedList(
-  {items, labels = DEFAULT_LABELS, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onEndReached, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, header, footer, refreshing, onRefresh},
+  {items, labels = DEFAULT_LABELS, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onEndReached, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, header, footer, refreshing, onRefresh, connection},
   ref,
 ): React.JSX.Element {
   const bookmarkedSet = useMemo(() => new Set(bookmarkedPostIds), [bookmarkedPostIds]);
@@ -114,9 +143,11 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
           : undefined
       }
       ListEmptyComponent={
-        <View style={styles.empty}>
-          <Text style={styles.emptyText}>No posts yet.</Text>
-        </View>
+        connection !== undefined && !isOnline(connection)
+          ? <FeedSkeleton />
+          : <View style={styles.empty}>
+              <Text style={styles.emptyText}>Your community is quiet right now.</Text>
+            </View>
       }
       renderItem={renderItem}
       // Centring the just-read post on Back can target an index not yet measured (no
@@ -140,4 +171,20 @@ const styles = StyleSheet.create({
   content: {paddingBottom: 28},
   empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24},
   emptyText: {color: '#8a8a8a', fontSize: 14, fontWeight: '400'},
+  // Static loading silhouettes (see FeedSkeleton) — dimmed neutral blocks, no animation.
+  skeleton: {paddingTop: 8},
+  skelCard: {
+    backgroundColor: colors.surface,
+    borderRadius: 14,
+    marginHorizontal: 14,
+    marginTop: 12,
+    padding: 16,
+    opacity: 0.5,
+  },
+  skelHeaderRow: {flexDirection: 'row', alignItems: 'center', marginBottom: 14},
+  skelAvatar: {width: 34, height: 34, borderRadius: 17, backgroundColor: '#ffffff1f'},
+  skelName: {width: 120, height: 12, borderRadius: 6, backgroundColor: '#ffffff1f', marginLeft: 12},
+  skelLineWide: {height: 12, borderRadius: 6, backgroundColor: '#ffffff17', marginBottom: 10},
+  skelLine: {height: 12, borderRadius: 6, backgroundColor: '#ffffff17', marginBottom: 10, width: '92%'},
+  skelLineShort: {height: 12, borderRadius: 6, backgroundColor: '#ffffff17', width: '55%'},
 });

@@ -3,7 +3,7 @@
  * applying the moderation filter (Step 9). The same source feeds the main list and the
  * Moderation Log.
  */
-import {nip19} from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 import type {Event} from 'nostr-tools/pure';
 import type {EventStore} from '../nostr/store';
 import {buildModeratedFeed} from '../moderation/filter';
@@ -148,6 +148,12 @@ export function toFeedItem(
   // throwaway signer). resolveAuthorPubkey returns the real npub for a decrypted blind post and
   // event.pubkey for everything else, so non-blind posts are unaffected.
   const authorPubkey = resolveAuthorPubkey(event);
+  // `identifier` (a nip19 bech32 nevent encode) is read ONLY when the user taps share/copy-link
+  // (PostCard/MainScreen handlers), never during list render — yet the cold-start buildFeed computed
+  // it eagerly for EVERY visible post. Make it a memoized lazy getter so the first feed paint skips N
+  // bech32 encodes; the whole FeedItem is cached in _itemCache and reused across snapshots, so the
+  // memo persists (and each item's identifier is still computed at most once, on first actual use).
+  let _identifier: string | undefined;
   return {
     id: event.id,
     authorPubkey,
@@ -155,7 +161,9 @@ export function toFeedItem(
     authorName,
     authorGradient,
     kind: event.kind,
-    identifier: postIdentifier(event),
+    get identifier(): string {
+      return (_identifier ??= postIdentifier(event));
+    },
     title: extractTitle(event),
     summary: extractSummary(event),
     label: extractLabel(event),

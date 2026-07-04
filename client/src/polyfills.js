@@ -37,10 +37,48 @@
     }
   }
   if (!urlIsUsable()) {
+    // LAZY (mirrors the crypto.subtle one-shot getter below): whatwg-url drags in a ~260KB tr46 IDNA
+    // mapping table (JSON.parsed at module load) + punycode. NOTHING on the launch/connect path reads
+    // global.URL — the app's own parsers (util/url.ts, onboarding/join, channels/invite, the deep-link
+    // router) are all pure string ops — so require()ing it eagerly was pure per-launch startup cost for
+    // defense-in-depth that most launches never exercise. Install a one-shot getter that loads whatwg-url
+    // only on the FIRST read of global.URL and then collapses to the resolved constructor, so the table
+    // loads solely if some library actually touches URL. Byte-identical for any consumer that does.
+    var builtinURL = global.URL;
+    var loadWhatwgUrl = function () {
+      try {
+        return require('whatwg-url').URL;
+      } catch (_2) {
+        return builtinURL; // whatwg-url unavailable — keep the built-in stub, exactly as the eager path did.
+      }
+    };
     try {
-      global.URL = require('whatwg-url').URL;
-    } catch (_2) {
-      // whatwg-url unavailable — the app's Hermes-safe string parsers handle URLs without it.
+      Object.defineProperty(global, 'URL', {
+        configurable: true,
+        enumerable: true,
+        get: function () {
+          var U = loadWhatwgUrl();
+          // Collapse the accessor to a plain value so later reads skip the getter entirely.
+          try {
+            Object.defineProperty(global, 'URL', {
+              value: U,
+              configurable: true,
+              writable: true,
+              enumerable: true,
+            });
+          } catch (_e) {
+            /* leave the getter in place if redefinition is blocked */
+          }
+          return U;
+        },
+      });
+    } catch (_e2) {
+      // global.URL is non-configurable — fall back to the eager assignment (correct, just not lazy).
+      try {
+        global.URL = loadWhatwgUrl();
+      } catch (_e3) {
+        /* whatwg-url unavailable — the app's Hermes-safe string parsers handle URLs without it. */
+      }
     }
   }
 })();

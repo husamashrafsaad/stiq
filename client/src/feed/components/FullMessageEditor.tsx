@@ -21,7 +21,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import {nip19} from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 import {colors, space, radius} from '../../ui/theme';
 import {Icon} from '../../ui/icons';
 import {RichEditor, type RichEditorHandle} from './RichEditor';

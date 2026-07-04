@@ -18,12 +18,29 @@ cd client/android
 #   export JAVA_HOME="/c/Program Files/Android/Android Studio/jbr"   (git-bash)
 #   $env:JAVA_HOME="C:\Program Files\Android\Android Studio\jbr"     (PowerShell)
 ./gradlew assembleDebug          # or gradlew.bat on Windows
-# output → client/android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Key gradle flags already set in `gradle.properties`: `bundleInDebug=true`, `hermesEnabled=true`,
-`newArchEnabled=false`, all four ABIs. SDK path is in `android/local.properties`.
-Install: `adb install -r app/build/outputs/apk/debug/app-debug.apk`.
+**APK outputs (per-ABI splits are enabled — see below):** the build now emits, under
+`client/android/app/build/outputs/apk/debug/`:
+- `app-arm64-v8a-debug.apk`   ← **install this on any modern phone** (a fraction of the old size)
+- `app-armeabi-v7a-debug.apk` ← only for old 32-bit ARM devices
+- `app-universal-debug.apk`   ← all ABIs in one (the old `app-debug.apk`); for CI / unknown targets
+
+```sh
+# Install the slim arm64 APK on a physical phone (use -d if plain -r errors, per the handoffs):
+adb install -r app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
+```
+
+Key gradle flags in `gradle.properties`: `bundleInDebug=true`, `hermesEnabled=true`,
+`newArchEnabled=false`. **ABIs** are now `armeabi-v7a,arm64-v8a` only — the emulator-only `x86`/`x86_64`
+slices were dropped (they roughly doubled the ~290 MB fat APK for code no real phone runs). An x86_64
+emulator dev overrides per-build: `./gradlew assembleDebug -PreactNativeArchitectures=x86_64`. Per-ABI
+splits (`app/build.gradle → splits.abi`) then emit one slim APK per ABI so a device ships only its own
+`.so`. SDK path is in `android/local.properties`.
+
+For a real distribution build, produce a minified **release** (`assembleRelease`: R8 + `shrinkResources`
++ non-debuggable in-place native libs) with a real signing key — see `LAUNCH_PERF_AUDIT_2026-07-04.md`
+(P6). The release variant has not yet been smoke-tested; keep `assembleDebug` for field builds until it is.
 
 ## THE @noble/hashes trap (this WILL silently break onboarding if ignored)
 

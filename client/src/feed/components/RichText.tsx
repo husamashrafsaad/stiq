@@ -8,7 +8,7 @@
  */
 import React, {useMemo, useState} from 'react';
 import {Modal, Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
-import {nip19} from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 import {colors, type as typeScale} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
 import {openSafeLink} from '../../ui/safeLink';

@@ -6,7 +6,7 @@
  *   - kind 1 (note)    → `nevent…` (event id + author + relay hint kind)
  *   - kind 30023 (article, NIP-23) → `naddr…` (addressable: kind + pubkey + `d` identifier)
  */
-import {nip19} from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 import type {Event} from 'nostr-tools/pure';
 import {Kind} from '../nostr/events';
 

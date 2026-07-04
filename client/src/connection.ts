@@ -29,6 +29,24 @@ export function describeConnection(state: ConnectionState): string {
   }
 }
 
+/**
+ * Banner label that folds Tor's live bootstrap percentage into the two actively-connecting states,
+ * so a returning user on a slow network sees forward progress ("Connecting through Tor · 45%") instead
+ * of a static, alarming "Starting Tor…"/"Offline". The terminal states (offline/disconnected) keep the
+ * honest flat wording — App.tsx clears the bootstrap percent when the daemon genuinely gives up, so a
+ * dead circuit must NOT read as "connecting".
+ */
+export function connectionLabel(state: ConnectionState, percent?: number | null): string {
+  if (
+    (state === 'starting-tor' || state === 'connecting-bridge') &&
+    typeof percent === 'number' &&
+    percent > 0
+  ) {
+    return `Connecting through Tor · ${Math.max(0, Math.min(100, Math.round(percent)))}%`;
+  }
+  return describeConnection(state);
+}
+
 /** Whether the main feed may render. Only a live Tor circuit unlocks the UI. */
 export function isOnline(state: ConnectionState): boolean {
   return state === 'connected';

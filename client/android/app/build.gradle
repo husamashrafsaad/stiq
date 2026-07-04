@@ -110,9 +110,34 @@ android {
             // see https://reactnative.dev/docs/signed-apk-android.
             signingConfig signingConfigs.debug
             minifyEnabled enableProguardInReleaseBuilds
+            // Strip unused resources (drawables/layouts/strings) from androidx (webkit/biometric/
+            // work-runtime/localbroadcastmanager), RN, svg and webview. Piggybacks on the code
+            // shrinking already enabled above; only runs on release, so dev/debug builds are
+            // untouched. See proguard-rules.pro for the reflection/JNI keeps R8 can't infer.
+            shrinkResources true
             proguardFiles getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro"
         }
     }
+
+    // Per-ABI APK splits: instead of one universal APK carrying every ABI's copy of the (heavy) Tor,
+    // IPtProxy, SQLCipher/OpenSSL, Hermes and RN native libraries, emit a slim APK per ABI so a device
+    // downloads only the .so it can actually run. Distribute app-arm64-v8a-<variant>.apk to modern
+    // phones (arm64) — it is a fraction of the universal APK's native payload. universalApk stays true
+    // so the all-ABI app-<variant>.apk still exists for convenience/CI and matches older docs.
+    splits {
+        abi {
+            enable true
+            reset()
+            include 'armeabi-v7a', 'arm64-v8a'
+            universalApk true
+        }
+    }
+
+    // NOTE: deliberately NOT setting `packaging { jniLibs { useLegacyPackaging = false } }`. Storing
+    // the native libs UNCOMPRESSED would save a one-time first-launch extraction, but it makes the APK
+    // itself bigger to DOWNLOAD — and this app is sideloaded over Tor, where download bytes are the
+    // expensive resource. Legacy (compressed-in-APK) packaging keeps the download small; the extraction
+    // cost it trades for is single-digit seconds, dwarfed by the 30-90s Tor bootstrap anyway.
 
     packagingOptions {
         // @op-engineering/op-sqlite (SQLCipher) and info.guardianproject:tor-android both bundle an

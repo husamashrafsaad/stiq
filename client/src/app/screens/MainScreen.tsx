@@ -33,7 +33,7 @@ import {paragraphAlign, rtlVerticalFix} from '../../ui/textDirection';
 import {Icon} from '../../ui/icons';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import Clipboard from '@react-native-clipboard/clipboard';
-import {describeConnection, isOnline, type ConnectionState} from '../../connection';
+import {connectionLabel, isOnline, type ConnectionState} from '../../connection';
 import type {Feed, FeedItem} from '../../feed/feed';
 import {resolveAuthorPubkey} from '../../blind/identity';
 import {arrangeFeed, feedTags, DEFAULT_RANKING, type SortMode, type RankingConfig} from '../../feed/sort';
@@ -121,6 +121,8 @@ export interface MainScreenProps {
   onCheckModLimit?: (action: string) => string | null;
   sendStatus: ReadonlyMap<string, SendStatus>;
   connection: ConnectionState;
+  /** Live Tor bootstrap progress (real percent), so the offline banner can show forward progress. */
+  torBootstrap?: import('../../tor/types').BootstrapProgress | null;
   onUserActivity?: () => void;
   onRetry?: (eventId: string) => void;
   onCancelSend?: (eventId: string) => void;
@@ -321,6 +323,7 @@ export interface MainScreenProps {
 }
 
 export function MainScreen({
+  torBootstrap,
   feed,
   inbox,
   channels,
@@ -517,6 +520,27 @@ export function MainScreen({
   const [logPostInfo, setLogPostInfo] = useState<LogPostOpenInfo | null>(null);
   /** Whether the moderator console (reports queue + bans) is open — moderators only. */
   const [modConsoleOpen, setModConsoleOpen] = useState(false);
+
+  // Lazy-mount the heavy modal sub-screens. Each renders a large Modal subtree (Settings ~1.1k LOC,
+  // Composer ~1.2k LOC incl. a RichEditor WEBVIEW, ModeratorConsole/Drafts/KeyBackup/TimeFrameSheet)
+  // that stays closed on the very first feed paint and during early scrolling — yet React still
+  // executes each body + builds its (discarded) element tree on every MainScreen render. Gate the
+  // MOUNT on "has this ever been opened": until first open the tree is never constructed; after first
+  // open the component STAYS mounted so its Modal still plays the normal slide/fade EXIT animation on
+  // close (unmounting on close would make it vanish instantly). Refs, not state: latching during
+  // render is a pure idempotent assignment and triggers no extra re-render.
+  const settingsMounted = useRef(false);
+  settingsMounted.current ||= settingsOpen;
+  const keyBackupMounted = useRef(false);
+  keyBackupMounted.current ||= keyBackupOpen;
+  const modConsoleMounted = useRef(false);
+  modConsoleMounted.current ||= modConsoleOpen && isModerator;
+  const timeSheetMounted = useRef(false);
+  timeSheetMounted.current ||= timeSheetOpen;
+  const draftsMounted = useRef(false);
+  draftsMounted.current ||= draftsOpen;
+  const composerMounted = useRef(false);
+  composerMounted.current ||= composerOpen;
 
   const openDrafts = async (): Promise<void> => {
     if (!draftStore) return;
@@ -1191,7 +1215,7 @@ export function MainScreen({
           </View>
         </View>
       )}
-      <SettingsScreen
+      {settingsMounted.current && <SettingsScreen
         visible={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         profile={myProfile}
@@ -1226,20 +1250,20 @@ export function MainScreen({
         connection={connection}
         onGetConnectionPrefs={onGetConnectionPrefs}
         onApplyConnectionPrefs={onApplyConnectionPrefs}
-      />
+      />}
 
-      <KeyBackupScreen
+      {keyBackupMounted.current && <KeyBackupScreen
         visible={keyBackupOpen}
         onClose={() => setKeyBackupOpen(false)}
         onVerifyPin={onVerifyPin}
         onExportPrivkey={onExportPrivkey}
-      />
+      />}
 
       {/* Moderator console — opened only from the Log tab's moderator-only entry, and only when
           the organizer-signed roster makes this user a moderator. Moderation here removes nothing:
           the actions publish signed advisories that route an author's/post's content to the mod log
           (reversible from the "Logged" tab). Lift-ban keeps the legacy hard-ban liftable. */}
-      <ModeratorConsole
+      {modConsoleMounted.current && <ModeratorConsole
         visible={modConsoleOpen && isModerator}
         onClose={() => setModConsoleOpen(false)}
         scopes={modScopes}
@@ -1260,15 +1284,15 @@ export function MainScreen({
             setOpenPost(item);
           }
         }}
-      />
+      />}
 
       {/* Search time-frame picker — feed, channels and groups share this single instance. */}
-      <TimeFrameSheet
+      {timeSheetMounted.current && <TimeFrameSheet
         visible={timeSheetOpen}
         value={timeSel}
         onClose={() => setTimeSheetOpen(false)}
         onApply={setTimeSel}
-      />
+      />}
 
       {/* Connection banner only when NOT fully online (no banner when connected). Non-blocking —
           the cached feed stays scrollable while Tor connects; tap to open Connection settings. */}
@@ -1277,7 +1301,7 @@ export function MainScreen({
           style={[styles.banner, styles.bannerOff]}
           onPress={() => setSettingsOpen(true)}
           android_ripple={{color: '#ffffff14'}}>
-          <Text style={styles.bannerText}>{describeConnection(connection)}  ·  Connection ›</Text>
+          <Text style={styles.bannerText}>{connectionLabel(connection, torBootstrap?.percent)}  ·  Connection ›</Text>
         </Pressable>
       )}
       {!onSubScreen && (
@@ -1289,7 +1313,7 @@ export function MainScreen({
       )}
 
       {/* ── Drafts screen — grouped/filtered list with rule-mirrored status chips + undo ── */}
-      <DraftsScreen
+      {draftsMounted.current && <DraftsScreen
         visible={draftsOpen}
         drafts={draftList}
         limits={limitsFromRules(postRules)}
@@ -1305,11 +1329,12 @@ export function MainScreen({
           void draftStore?.save(copy);
           setDraftList(list => [copy, ...list]);
         }}
-      />
+      />}
 
-      {/* Full-page composer (No.1) — a slide-up editor. Its own Modal gates mounting, so it's cheap
-          to keep at the root. `key` forces a clean remount when a different draft is resumed. */}
-      <ComposerScreen
+      {/* Full-page composer (No.1) — a slide-up editor. Lazy-mounted on first open (its RichEditor
+          WebView subtree is the heaviest element here), then kept mounted so the slide-down close
+          animation still plays. `key` forces a clean remount when a different draft is resumed. */}
+      {composerMounted.current && <ComposerScreen
         key={resumeDraft?.id ?? 'new'}
         visible={composerOpen}
         allowVoice={allowVoice}
@@ -1329,7 +1354,7 @@ export function MainScreen({
         myGradient={myProfile?.gradient}
         savedPosts={savedPosts}
         onRemoveSaved={onToggleBookmark}
-      />
+      />}
 
       {/* ── Feed tab ── */}
       {tab === 'feed' && (
@@ -1356,6 +1381,7 @@ export function MainScreen({
             ref={feedListRef}
             items={pagedItems}
             labels={labels}
+            connection={connection}
             header={searchActive ? null : feedChrome}
             footer={loadMoreFooter}
             onEndReached={loadMore}
