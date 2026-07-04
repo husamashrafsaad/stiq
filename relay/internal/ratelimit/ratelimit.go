@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fiatjaf/khatru"
 	"github.com/nbd-wtf/go-nostr"
 
 	"github.com/stiq/relay/internal/policy"
@@ -22,6 +23,21 @@ const (
 	secondsPerDay     = 86400
 	// retainDays bounds per-user memory: monthly windows need 30 days, keep a little slack.
 	retainDays = 31
+	// mailboxRequestKinds are the credential-exchange REQUEST kinds the relay throttles (enroll +
+	// draw). Only requests are capped; the organizer's RESPONSES (9023/9025) ride different kinds
+	// and are never limited.
+	kindEnrollRequest = 9020
+	kindDrawRequest   = 9024
+	// connIdleEvict drops a per-connection counter after this long with no mailbox traffic, so
+	// closed/idle connections don't accumulate. Longer than the 1-minute window so an active
+	// connection is never evicted mid-use.
+	connIdleEvict = 5 * time.Minute
+	// connSweepThreshold skips the sweep entirely while the map is small (nothing worth iterating).
+	connSweepThreshold = 512
+	// connSweepInterval runs the idle-connection sweep once every N mailbox requests, regardless of
+	// whether they were admitted or rejected — so a flood that saturates the GLOBAL cap (and thus
+	// never reaches the record path) still gets its per-connection map pruned.
+	connSweepInterval = 256
 )
 
 // Source supplies the live policy the limiter enforces.
@@ -38,6 +54,10 @@ const (
 	catComment
 	catChannel
 	catDM
+	// catMailbox is enroll/draw REQUESTS. Like catDM it is ephemeral-signed and unattributable, so
+	// it is handled by global + per-connection windows, never the per-user counters — it must stay
+	// out of the userCounters array (sized by catChannel).
+	catMailbox
 )
 
 // userCounters holds per-day event counts per category for one pubkey.
@@ -46,24 +66,58 @@ type userCounters struct {
 	days map[int64]*[catChannel + 1]int
 }
 
+// connWindow is one connection's recent mailbox-request timestamps plus a last-seen stamp used to
+// evict idle/closed connections.
+type connWindow struct {
+	hits     []int64
+	lastSeen int64
+}
+
 // Limiter is a khatru RejectEvent hook enforcing the organizer's rate-limit policy.
 type Limiter struct {
 	src Source
 	now func() time.Time
+	// connKey extracts a per-connection key from the request context (the khatru *WebSocket, unique
+	// per connection). Pluggable so tests can simulate distinct connections without a live relay; the
+	// default returns nil for a context with no connection (e.g. internal calls), skipping the
+	// per-connection cap.
+	connKey func(ctx context.Context) any
 
-	mu    sync.Mutex
-	users map[string]*userCounters
-	dm    []int64 // unix-second timestamps of recent DM gift wraps (global sliding window)
+	mu      sync.Mutex
+	users   map[string]*userCounters
+	dm      []int64 // unix-second timestamps of recent DM gift wraps (global sliding window)
+	mailbox []int64 // unix-second timestamps of recent mailbox requests (global sliding window)
+	// mailboxConn holds each connection's recent mailbox-request window, keyed on the connection
+	// object. Swept for idle entries so it can't grow without bound under a many-connection flood.
+	mailboxConn map[any]*connWindow
+	// mailboxCalls counts admitMailbox invocations to drive the periodic idle-connection sweep.
+	mailboxCalls int
 }
 
 // New builds a limiter reading its caps from src.
 func New(src Source) *Limiter {
-	return &Limiter{src: src, now: time.Now, users: make(map[string]*userCounters)}
+	return &Limiter{
+		src:         src,
+		now:         time.Now,
+		connKey:     khatruConnKey,
+		users:       make(map[string]*userCounters),
+		mailboxConn: make(map[any]*connWindow),
+	}
+}
+
+// khatruConnKey returns the per-connection key for a live relay: the *khatru.WebSocket, which is
+// unique per connection and stable for its lifetime. Returns nil when there is no connection on the
+// context (internal calls / tests), so the per-connection cap is simply skipped there.
+func khatruConnKey(ctx context.Context) any {
+	if c := khatru.GetConnection(ctx); c != nil {
+		return c
+	}
+	return nil
 }
 
 // RejectEvent admits an event only if it stays within the configured caps. It is the last
 // admission hook, so a non-reject here means the event is stored — we count it on admit.
-func (l *Limiter) RejectEvent(_ context.Context, event *nostr.Event) (reject bool, msg string) {
+func (l *Limiter) RejectEvent(ctx context.Context, event *nostr.Event) (reject bool, msg string) {
 	// Blind posts carry a per-post token and are signed by a throwaway key: the token gate
 	// already bounded them, and per-pubkey counting here would be useless (a fresh key per post
 	// never repeats) and a slow memory leak (one map entry per throwaway key). Skip them.
@@ -76,6 +130,12 @@ func (l *Limiter) RejectEvent(_ context.Context, event *nostr.Event) (reject boo
 	}
 	limits := l.src.Limits()
 	now := l.now()
+
+	// Mailbox requests (enroll/draw) are unattributable, so they get global + per-connection caps —
+	// the backstop that protects the single-threaded organizer mailbox from a forwarded-request flood.
+	if cat == catMailbox {
+		return l.admitMailbox(ctx, now, limits)
+	}
 
 	if cat == catDM {
 		return l.admitDM(now, limits)
@@ -143,6 +203,102 @@ func (l *Limiter) admitDM(now time.Time, limits policy.Limits) (bool, string) {
 	}
 	l.dm = append(l.dm, now.Unix())
 	return false, ""
+}
+
+// admitMailbox enforces the per-connection then global mailbox-request caps. It checks both
+// windows WITHOUT recording a hit first, and only records once BOTH pass — so a request rejected by
+// one cap doesn't inflate the other. A nil connection key (internal call / test) skips the
+// per-connection cap. 0 for either cap disables it.
+func (l *Limiter) admitMailbox(ctx context.Context, now time.Time, limits policy.Limits) (bool, string) {
+	perConn := limits.MailboxPerConnPerMin
+	global := limits.MailboxPerMin
+	if perConn <= 0 && global <= 0 {
+		return false, "" // mailbox throttling disabled
+	}
+
+	var key any
+	if perConn > 0 {
+		key = l.connKey(ctx)
+	}
+
+	nowSec := now.Unix()
+	cutoff := now.Add(-time.Minute).Unix()
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	// Periodic idle-connection sweep, driven by a call counter so it runs on EVERY request — even one
+	// rejected by the global cap below (a saturating flood would otherwise never reach the record path
+	// where the map is pruned).
+	l.mailboxCalls++
+	if l.mailboxCalls%connSweepInterval == 0 {
+		l.sweepConns(nowSec)
+	}
+
+	// Per-connection window (the primary lever). Keyed on the connection object; a nil key means we
+	// couldn't identify the connection, so only the global cap applies. We only LOOK UP an existing
+	// entry here to test its cap — we do NOT create one for a brand-new connection — so a fresh
+	// connection that the GLOBAL cap below is about to reject never allocates a map entry that would
+	// then linger until the idle sweep. The entry is created lazily only once the request is admitted.
+	var cw *connWindow
+	if perConn > 0 && key != nil {
+		if cw = l.mailboxConn[key]; cw != nil {
+			cw.lastSeen = nowSec // stamp so an active connection is never swept mid-use
+			cw.hits = pruneTimestamps(cw.hits, cutoff)
+			if len(cw.hits) >= perConn {
+				return true, "blocked: mailbox request rate limit reached on this connection, try again shortly"
+			}
+		}
+	}
+
+	// Global window (community-wide backstop).
+	if global > 0 {
+		l.mailbox = pruneTimestamps(l.mailbox, cutoff)
+		if len(l.mailbox) >= global {
+			return true, "blocked: community mailbox rate limit reached, try again shortly"
+		}
+	}
+
+	// Admitted — record the hit, creating the per-connection entry lazily now that we know the request
+	// passed BOTH caps (so a globally-rejected fresh connection leaves nothing behind to sweep).
+	if perConn > 0 && key != nil {
+		if cw == nil {
+			cw = &connWindow{}
+			l.mailboxConn[key] = cw
+		}
+		cw.lastSeen = nowSec
+		cw.hits = append(cw.hits, nowSec)
+	}
+	if global > 0 {
+		l.mailbox = append(l.mailbox, nowSec)
+	}
+	return false, ""
+}
+
+// pruneTimestamps returns ts with all entries older than cutoff removed, reusing the backing array.
+func pruneTimestamps(ts []int64, cutoff int64) []int64 {
+	kept := ts[:0]
+	for _, t := range ts {
+		if t >= cutoff {
+			kept = append(kept, t)
+		}
+	}
+	return kept
+}
+
+// sweepConns evicts per-connection counters idle longer than connIdleEvict (closed or quiet
+// connections), keeping the map bounded. Runs only once the map is large enough to matter, so the
+// O(n) sweep can't dominate under a many-connection flood. Caller holds l.mu.
+func (l *Limiter) sweepConns(nowSec int64) {
+	if len(l.mailboxConn) < connSweepThreshold {
+		return
+	}
+	evictBefore := nowSec - int64(connIdleEvict/time.Second)
+	for key, cw := range l.mailboxConn {
+		if cw.lastSeen < evictBefore {
+			delete(l.mailboxConn, key)
+		}
+	}
 }
 
 // exceeds reports whether admitting one more (count+1) would break a cap. limit 0 = unlimited.
@@ -218,6 +374,8 @@ func categorize(event *nostr.Event) category {
 		return catChannel
 	case 1059:
 		return catDM
+	case kindEnrollRequest, kindDrawRequest:
+		return catMailbox
 	default:
 		return catNone
 	}

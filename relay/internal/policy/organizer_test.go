@@ -97,6 +97,43 @@ func TestDefaultLimitsAppliedBeforeOrganizerConfig(t *testing.T) {
 	}
 }
 
+func TestMailboxCapsParsedFromPublishedLimits(t *testing.T) {
+	h := NewConfigHolder([]string{orgPK})
+	// The dashboard publishes the mailbox flood caps inside stiq:limits; the relay must apply them.
+	body := `{"posts":{"daily":20},"mailbox_per_min":90,"mailbox_per_conn_per_min":5}`
+	if reject, msg := h.RejectEvent(context.Background(), appData(orgPK, dLimits, body)); reject {
+		t.Fatalf("limits event rejected: %s", msg)
+	}
+	l := h.Limits()
+	if l.MailboxPerMin != 90 || l.MailboxPerConnPerMin != 5 {
+		t.Fatalf("published mailbox caps not applied: %+v", l)
+	}
+	// An explicit 0 disables a cap (organizer opting out), and must NOT fall back to the default.
+	if reject, _ := h.RejectEvent(context.Background(), appData(orgPK, dLimits, `{"mailbox_per_min":0,"mailbox_per_conn_per_min":0}`)); reject {
+		t.Fatal("limits event rejected")
+	}
+	if l := h.Limits(); l.MailboxPerMin != 0 || l.MailboxPerConnPerMin != 0 {
+		t.Fatalf("explicit 0 must disable the caps, got %+v", l)
+	}
+}
+
+func TestMailboxCapsFallBackForLegacyLimits(t *testing.T) {
+	h := NewConfigHolder([]string{orgPK})
+	// A stiq:limits event published BEFORE the mailbox caps existed omits those fields. They must
+	// fall back to the protective DefaultLimits — never parse as 0 (unlimited) and silently disable
+	// the flood protection.
+	if reject, msg := h.RejectEvent(context.Background(), appData(orgPK, dLimits, `{"posts":{"daily":7}}`)); reject {
+		t.Fatalf("limits event rejected: %s", msg)
+	}
+	l := h.Limits()
+	if l.Posts.Daily != 7 {
+		t.Fatalf("posts.daily should be overridden, got %d", l.Posts.Daily)
+	}
+	if l.MailboxPerMin != DefaultLimits.MailboxPerMin || l.MailboxPerConnPerMin != DefaultLimits.MailboxPerConnPerMin {
+		t.Fatalf("absent mailbox caps must fall back to DefaultLimits, got %+v", l)
+	}
+}
+
 func TestNoOrganizerConfigured(t *testing.T) {
 	h := NewConfigHolder(nil)
 	// With no organizer, a stiq config event from anyone is rejected (no trust root).

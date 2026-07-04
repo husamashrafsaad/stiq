@@ -435,6 +435,8 @@ async function loadLimits() {
     }
   }
   document.getElementById('lim-dm').value = l.dm_global_per_min || 0;
+  document.getElementById('lim-mailbox').value = l.mailbox_per_min != null ? l.mailbox_per_min : 240;
+  document.getElementById('lim-mailbox-conn').value = l.mailbox_per_conn_per_min != null ? l.mailbox_per_conn_per_min : 12;
   document.getElementById('lim-exempt').checked = l.exempt_moderators !== false;
   document.getElementById('lim-voice').checked = l.allow_voice === true;
 }
@@ -449,6 +451,8 @@ function readLimits() {
     }
   }
   out.dm_global_per_min = numOr0(document.getElementById('lim-dm').value);
+  out.mailbox_per_min = numOr0(document.getElementById('lim-mailbox').value);
+  out.mailbox_per_conn_per_min = numOr0(document.getElementById('lim-mailbox-conn').value);
   out.exempt_moderators = document.getElementById('lim-exempt').checked;
   out.allow_voice = document.getElementById('lim-voice').checked;
   return out;
@@ -900,6 +904,39 @@ async function loadTokens() {
       ' member' + (d.activeMembers === 1 ? '' : 's') + '.';
   } catch (e) {
     document.getElementById('tok-stats').textContent = 'Error: ' + e.message;
+  }
+  loadMailboxPolicy();
+}
+
+async function loadMailboxPolicy() {
+  try {
+    var r = await fetch('/api/mailbox-policy');
+    var d = await r.json();
+    document.getElementById('mbx-maxdraws').value = d.maxDrawsPerEpoch != null ? d.maxDrawsPerEpoch : 16;
+    document.getElementById('mbx-maxconc').value = d.maxConcurrent != null ? d.maxConcurrent : 4;
+    document.getElementById('mbx-dropinvalid').checked = d.dropInvalid !== false;
+  } catch (e) { /* leave fields as-is on error */ }
+}
+
+async function saveMailboxPolicy() {
+  var errEl = document.getElementById('mbx-err'), okEl = document.getElementById('mbx-ok');
+  errEl.style.display = 'none'; okEl.style.display = 'none';
+  var body = {
+    maxDrawsPerEpoch: numOr0(document.getElementById('mbx-maxdraws').value),
+    maxConcurrent: numOr0(document.getElementById('mbx-maxconc').value),
+    dropInvalid: document.getElementById('mbx-dropinvalid').checked,
+  };
+  try {
+    var r = await fetch('/api/mailbox-policy', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    });
+    var d = await r.json();
+    if (!r.ok || d.error) throw new Error(d.error || 'save failed');
+    okEl.textContent = 'Saved — draw protection updated. Takes effect immediately.';
+    okEl.style.display = 'block';
+  } catch (e) {
+    errEl.textContent = e.message; errEl.style.display = 'block';
   }
 }
 

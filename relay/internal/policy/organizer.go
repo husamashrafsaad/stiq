@@ -89,6 +89,18 @@ type Limits struct {
 	// AllowVoice gates NIP-A0 voice messages community-wide. Default false — voice is off until
 	// the organizer enables it.
 	AllowVoice bool
+	// MailboxPerMin caps how many credential-exchange mailbox REQUESTS (kind 9020 enroll + 9024
+	// draw) the relay admits community-wide per minute. These are ephemeral-signed and can't be
+	// attributed to a member (exactly like DMs), so — like DMGlobalPerMin — the only workable
+	// throttle is a global one. It exists to protect the single-threaded organizer mailbox
+	// downstream from a flood of forwarded requests. 0 = unlimited.
+	MailboxPerMin int
+	// MailboxPerConnPerMin caps mailbox requests per WebSocket connection per minute. Over Tor
+	// every connection shares 127.0.0.1, so the relay keys this on the connection itself, not the
+	// IP. This is the primary lever: a legitimate client sends ~1 request per connection, so a
+	// tight per-connection cap throttles a single flooding circuit hard while barely touching real
+	// members (who each ride their own circuit). 0 = unlimited.
+	MailboxPerConnPerMin int
 }
 
 // DefaultLimits is the fallback rate-limit policy for a relay whose organizer has not yet published
@@ -105,6 +117,12 @@ var DefaultLimits = Limits{
 	Channel:          Window{Daily: 50, Weekly: 250, Monthly: 750},
 	DMGlobalPerMin:   60,
 	ExemptModerators: true,
+	// Mailbox flood caps default ON (a fresh/unconfigured relay is protected from the start). A
+	// global 240/min sits far above any real community's refill traffic — draws are staggered and
+	// idempotent — while a per-connection 12/min is generous for a client that normally sends one
+	// request per socket, yet forces a single-circuit flooder to keep opening fresh Tor circuits.
+	MailboxPerMin:        240,
+	MailboxPerConnPerMin: 12,
 }
 
 // ConfigHolder holds the organizer-published moderation config (roster + limits). It is the
@@ -696,7 +714,9 @@ type windowJSON struct {
 	Monthly int `json:"monthly"`
 }
 
-func (w windowJSON) toWindow() Window { return Window{Daily: w.Daily, Weekly: w.Weekly, Monthly: w.Monthly} }
+func (w windowJSON) toWindow() Window {
+	return Window{Daily: w.Daily, Weekly: w.Weekly, Monthly: w.Monthly}
+}
 
 type limitsJSON struct {
 	Posts            windowJSON `json:"posts"`
@@ -705,15 +725,31 @@ type limitsJSON struct {
 	DMGlobalPerMin   int        `json:"dm_global_per_min"`
 	ExemptModerators bool       `json:"exempt_moderators"`
 	AllowVoice       bool       `json:"allow_voice"`
+	// Mailbox caps are pointers so an OLD stiq:limits event (published before these existed) leaves
+	// them nil and falls back to the protective DefaultLimits, rather than parsing an absent field as
+	// 0 (= unlimited) and silently disabling the flood cap. An organizer who genuinely wants them off
+	// publishes an explicit 0.
+	MailboxPerMin        *int `json:"mailbox_per_min"`
+	MailboxPerConnPerMin *int `json:"mailbox_per_conn_per_min"`
 }
 
 func (l limitsJSON) toLimits() Limits {
-	return Limits{
+	lim := Limits{
 		Posts:            l.Posts.toWindow(),
 		Comments:         l.Comments.toWindow(),
 		Channel:          l.Channel.toWindow(),
 		DMGlobalPerMin:   l.DMGlobalPerMin,
 		ExemptModerators: l.ExemptModerators,
 		AllowVoice:       l.AllowVoice,
+		// Absent (nil) ⇒ keep the protective default; present ⇒ honor it (explicit 0 = unlimited).
+		MailboxPerMin:        DefaultLimits.MailboxPerMin,
+		MailboxPerConnPerMin: DefaultLimits.MailboxPerConnPerMin,
 	}
+	if l.MailboxPerMin != nil {
+		lim.MailboxPerMin = nonNeg(*l.MailboxPerMin)
+	}
+	if l.MailboxPerConnPerMin != nil {
+		lim.MailboxPerConnPerMin = nonNeg(*l.MailboxPerConnPerMin)
+	}
+	return lim
 }

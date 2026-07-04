@@ -104,6 +104,41 @@ assert.ok(!('20000' in aged), 'stale epoch pruned');
 assert.ok('20637' in aged && '20638' in aged, 'current + previous epoch kept');
 console.log('✓ draw accounting: retry once, distinct re-charges, cap enforced, stale epochs pruned');
 
+// ── 2b. per-credential request-count cap (mailbox flood defence) ─────────────────
+// Mirror of the maxDrawsPerEpoch gate in drawTokensForMember: it bounds the number of DISTINCT
+// draw requests a credential may make per epoch (on top of the token quota), while a RETRY of an
+// already-seen request is idempotent and never counts. Over the cap it returns cap:0 so a cap-aware
+// client stops (empty draw) instead of issuing yet another request. 0 = unlimited.
+function drawCapped(perCred, epoch, blinded, tokenCap, maxDraws) {
+  const ep = String(epoch);
+  const reqHash = createHash('sha256').update(JSON.stringify(blinded)).digest('hex');
+  const state = epState(perCred[ep]);
+  const already = state.seen.includes(reqHash);
+  if (!already && maxDraws > 0 && state.seen.length >= maxDraws) {
+    return {error: 'request-cap', cap: 0};
+  }
+  if (!already && state.used + blinded.length > tokenCap) {
+    return {error: 'token-cap', cap: Math.max(0, tokenCap - state.used)};
+  }
+  if (!already) { state.used += blinded.length; state.seen.push(reqHash); perCred[ep] = state; }
+  return {used: state.used, requests: state.seen.length, charged: !already};
+}
+
+const MAX_DRAWS = 2;
+const rc = {};
+const b1 = ['r1-a', 'r1-b'], b2 = ['r2-a', 'r2-b'], b3 = ['r3-a', 'r3-b'];
+assert.strictEqual(drawCapped(rc, 20637, b1, 1000, MAX_DRAWS).charged, true, '1st distinct request allowed');
+// Retrying the 1st request does NOT consume a request slot.
+assert.strictEqual(drawCapped(rc, 20637, b1, 1000, MAX_DRAWS).charged, false, 'retry of request 1 is idempotent');
+assert.strictEqual(drawCapped(rc, 20637, b2, 1000, MAX_DRAWS).charged, true, '2nd distinct request allowed');
+// The 3rd distinct request exceeds the cap → cap:0 (client stops), and it is NOT recorded.
+assert.deepStrictEqual(drawCapped(rc, 20637, b3, 1000, MAX_DRAWS), {error: 'request-cap', cap: 0}, '3rd distinct request hits the request cap with cap:0');
+// A retry of an ALREADY-seen request still succeeds even at the cap (idempotent, no new work).
+assert.strictEqual(drawCapped(rc, 20637, b1, 1000, MAX_DRAWS).charged, false, 'a seen request still re-issues at the cap');
+// Next epoch starts fresh.
+assert.strictEqual(drawCapped(rc, 20638, b3, 1000, MAX_DRAWS).charged, true, 'the cap resets each epoch');
+console.log('✓ per-credential request-count cap: distinct requests bounded, retries exempt, resets per epoch');
+
 // ── 3. no delimiter-injection collision, and base64 validation rejects the vector ──
 // ['ab','cd'] and ['ab\ncd'] both join to "ab\ncd"; JSON.stringify keeps them distinct.
 const hJoin = a => createHash('sha256').update(a.join('\n')).digest('hex');

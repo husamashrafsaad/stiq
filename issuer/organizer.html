@@ -299,6 +299,14 @@ input.lim:focus{border-color:var(--acc)}
   </table>
   <label>Community-wide DM rate (gift wraps per minute — per-user DM caps aren't possible since senders are anonymous)</label>
   <input type="text" id="lim-dm" style="width:120px;height:36px;padding:0 11px;font-size:13px">
+  <div class="divider"></div>
+  <h3 style="margin:0 0 4px;font-size:14px">Mailbox flood protection</h3>
+  <p class="sub" style="margin-top:0">Caps on credential-exchange requests (enrollment + token draws) the relay forwards to your organizer mailbox. These requests are anonymous, so — like DMs — they can only be capped globally and per-connection. They shield the single-threaded mailbox from a request flood. A real member sends about one request per connection, so the per-connection cap can be tight. <strong>0 = unlimited.</strong> Published with the limits below.</p>
+  <label>Mailbox requests — community-wide per minute <span style="color:var(--mu);font-size:11px">— default 240</span></label>
+  <input type="text" id="lim-mailbox" style="width:120px;height:36px;padding:0 11px;font-size:13px">
+  <label style="margin-top:12px">Mailbox requests — per connection per minute <span style="color:var(--mu);font-size:11px">— default 12</span></label>
+  <input type="text" id="lim-mailbox-conn" style="width:120px;height:36px;padding:0 11px;font-size:13px">
+  <div class="divider"></div>
   <label style="display:flex;align-items:center;gap:8px;margin-top:16px;cursor:pointer">
     <input type="checkbox" id="lim-exempt" style="width:auto"> Exempt moderators from these caps
   </label>
@@ -324,6 +332,22 @@ input.lim:focus{border-color:var(--acc)}
   <p class="sub" id="tok-stats" style="margin-top:14px">—</p>
   <div id="tokens-err" class="err" style="display:none"></div>
   <div id="tokens-ok" class="ok" style="display:none"></div>
+
+  <div class="divider"></div>
+  <h3 style="margin:0 0 4px;font-size:14px">Draw protection</h3>
+  <p class="sub" style="margin-top:0">Defence-in-depth for the mailbox on <strong>this box</strong> (not published to the relay), complementing the relay's mailbox rate caps in the Limits tab. Takes effect immediately.</p>
+  <label style="margin-top:0">Max draw requests per member, per day <span style="color:var(--mu);font-size:11px">— distinct requests, not tokens; keep it well above (daily token quota ÷ 100), or a member's tokens strand mid-day; 0 = unlimited</span></label>
+  <input type="text" id="mbx-maxdraws" style="width:120px;height:36px;padding:0 11px;font-size:13px">
+  <label style="margin-top:12px">Max concurrent mailbox requests <span style="color:var(--mu);font-size:11px">— excess are shed; the client retries; 0 = unlimited</span></label>
+  <input type="text" id="mbx-maxconc" style="width:120px;height:36px;padding:0 11px;font-size:13px">
+  <label style="display:flex;align-items:center;gap:8px;margin-top:14px;cursor:pointer">
+    <input type="checkbox" id="mbx-dropinvalid" style="width:auto"> Silently drop draws with an invalid credential (send no reply — removes the work a credential-less flood forces)
+  </label>
+  <div class="row">
+    <button class="btn" id="save-mbx-btn" onclick="saveMailboxPolicy()">Save draw protection</button>
+  </div>
+  <div id="mbx-err" class="err" style="display:none"></div>
+  <div id="mbx-ok" class="ok" style="display:none"></div>
 </section>
 
 <!-- LABELS -->

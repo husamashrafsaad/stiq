@@ -133,6 +133,142 @@ func TestDMGlobalCap(t *testing.T) {
 	}
 }
 
+// connTestKey carries a fake per-connection identity on the context so the per-connection mailbox
+// cap can be exercised without a live khatru WebSocket.
+type connTestKey struct{}
+
+func connCtx(id string) context.Context {
+	return context.WithValue(context.Background(), connTestKey{}, id)
+}
+
+// withTestConnKey points the limiter at the context-carried fake connection id.
+func withTestConnKey(l *Limiter) {
+	l.connKey = func(ctx context.Context) any {
+		if v := ctx.Value(connTestKey{}); v != nil {
+			return v
+		}
+		return nil
+	}
+}
+
+func TestMailboxGlobalCap(t *testing.T) {
+	now := time.Unix(1000, 0)
+	// Per-connection cap off so this isolates the global window; both draw (9024) and enroll (9020)
+	// requests count against the one community-wide bucket.
+	src := &fakeSource{limits: policy.Limits{MailboxPerMin: 2}}
+	l := New(src)
+	l.now = func() time.Time { return now }
+	draw := func() (bool, string) { return l.RejectEvent(context.Background(), ev(9024, "ephemeral")) }
+
+	if reject, _ := draw(); reject {
+		t.Fatal("1st mailbox request should pass")
+	}
+	// An enroll request shares the same global bucket.
+	if reject, _ := l.RejectEvent(context.Background(), ev(9020, "ephemeral2")); reject {
+		t.Fatal("2nd mailbox request (enroll) should pass")
+	}
+	if reject, _ := draw(); !reject {
+		t.Fatal("3rd mailbox request in a minute should hit the global cap")
+	}
+	// After a minute the window clears.
+	now = now.Add(61 * time.Second)
+	if reject, _ := draw(); reject {
+		t.Fatal("mailbox request should be admitted after the minute window clears")
+	}
+}
+
+func TestMailboxPerConnectionCap(t *testing.T) {
+	now := time.Unix(1000, 0)
+	// Global cap high; per-connection cap of 2 is the lever under test.
+	src := &fakeSource{limits: policy.Limits{MailboxPerMin: 1000, MailboxPerConnPerMin: 2}}
+	l := New(src)
+	l.now = func() time.Time { return now }
+	withTestConnKey(l)
+
+	drawOn := func(conn string) (bool, string) {
+		return l.RejectEvent(connCtx(conn), ev(9024, "ephemeral"))
+	}
+
+	// Connection A may send 2, then is throttled.
+	if reject, _ := drawOn("A"); reject {
+		t.Fatal("A request 1 should pass")
+	}
+	if reject, _ := drawOn("A"); reject {
+		t.Fatal("A request 2 should pass")
+	}
+	if reject, _ := drawOn("A"); !reject {
+		t.Fatal("A request 3 should hit the per-connection cap")
+	}
+	// A different connection has its own independent budget — a single flooder can't starve others.
+	if reject, _ := drawOn("B"); reject {
+		t.Fatal("connection B must not be limited by A's flood")
+	}
+	// After the window clears, A can send again.
+	now = now.Add(61 * time.Second)
+	if reject, _ := drawOn("A"); reject {
+		t.Fatal("A should be admitted after its per-connection window clears")
+	}
+}
+
+func TestMailboxUnlimitedWhenZero(t *testing.T) {
+	// Both caps 0 ⇒ mailbox throttling disabled; requests always pass.
+	src := &fakeSource{limits: policy.Limits{}}
+	l := New(src)
+	withTestConnKey(l)
+	for i := 0; i < 50; i++ {
+		if reject, _ := l.RejectEvent(connCtx("A"), ev(9024, "ephemeral")); reject {
+			t.Fatal("mailbox requests must never be limited when both caps are 0")
+		}
+	}
+}
+
+func TestMailboxIdleConnectionsSwept(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	// Per-connection cap high (so no request is rejected for rate) and global off, to isolate the
+	// per-connection map's growth + eviction.
+	src := &fakeSource{limits: policy.Limits{MailboxPerConnPerMin: 1_000_000}}
+	l := New(src)
+	l.now = func() time.Time { return now }
+	withTestConnKey(l)
+
+	// A burst of distinct connections (above the sweep threshold) each send one request.
+	const conns = 600
+	for i := 0; i < conns; i++ {
+		if reject, _ := l.RejectEvent(connCtx("flood-"+itoa(i)), ev(9024, "ephemeral")); reject {
+			t.Fatalf("connection %d should be admitted", i)
+		}
+	}
+	if got := len(l.mailboxConn); got != conns {
+		t.Fatalf("expected %d tracked connections, got %d", conns, got)
+	}
+
+	// All those connections go idle; advance well past the eviction horizon.
+	now = now.Add(6 * time.Minute)
+	// One live connection keeps sending; its requests drive the periodic sweep, which evicts the now-
+	// idle flood entries. Enough calls to cross a connSweepInterval boundary from the current count.
+	for i := 0; i < 2*connSweepInterval; i++ {
+		l.RejectEvent(connCtx("live"), ev(9024, "ephemeral"))
+	}
+	if got := len(l.mailboxConn); got > 2 {
+		t.Fatalf("idle connection entries should have been swept; still tracking %d", got)
+	}
+}
+
+// itoa is a tiny int→string helper so the test needs no extra import.
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [20]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
+}
+
 func TestUncappedCategoryAndPrune(t *testing.T) {
 	src := &fakeSource{limits: policy.Limits{}} // everything unlimited
 	l := New(src)

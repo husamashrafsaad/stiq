@@ -102,6 +102,10 @@ function leadingZeroBits(idHex) {
  * @param {string} o.organizerPub       organizer Nostr public key (hex)
  * @param {(invite:string, blinded:Buffer)=>Promise<Uint8Array>} o.signToken  blind-sign core
  * @param {number} o.enrollPoW          NIP-13 difficulty to mine on responses (match relay)
+ * @param {(invite:string, blinded:Buffer)=>Promise<object>} [o.drawTokens]  epoch-token draw handler;
+ *   returns {sigs} | {error, cap?} | {drop:true} (drop ⇒ send no response)
+ * @param {()=>number} [o.maxConcurrent]  live getter for the in-flight handler ceiling (0 = unlimited);
+ *   excess requests are shed (unanswered) so a burst can't pile up unbounded work on the event loop
  * @param {string} [o.socks]            socks proxy URL (default socks5h://127.0.0.1:9050)
  * @param {(msg:string)=>void} [o.log]
  * @returns {Promise<{stop:()=>void}>}
@@ -218,9 +222,13 @@ export async function startMailbox(o) {
       const convKey = ntNip44.utils.getConversationKey(o.organizerSk, ev.pubkey);
       const payload = JSON.parse(ntNip44.decrypt(ev.content, convKey));
       replyPubkey = payload.replyPubkey;
-      const result = await o.drawTokens(payload); // {sigs?} | {error?}
-      sendResponse(ws, replyPubkey, result, KIND_DRAW_RESPONSE);
-      if (result.sigs) log('drew ' + result.sigs.length + ' tokens for epoch ' + payload.epoch);
+      // {sigs?} | {error?, cap?} | {drop?}. `drop` marks an unauthenticated/malformed request the
+      // policy says to answer with silence — strip it and send NOTHING, so a credential-less flood
+      // can't force a mined + signed reply per request. `body` is the client-facing payload.
+      const {drop, ...body} = (await o.drawTokens(payload)) || {};
+      if (drop) { log('dropped invalid draw request (no response sent)'); return; }
+      sendResponse(ws, replyPubkey, body, KIND_DRAW_RESPONSE);
+      if (body.sigs) log('drew ' + body.sigs.length + ' tokens for epoch ' + payload.epoch);
     } catch (e) {
       if (replyPubkey) sendResponse(ws, replyPubkey, {error: e?.message || 'draw failed'}, KIND_DRAW_RESPONSE);
       log('draw error: ' + (e?.message || e));
@@ -244,6 +252,9 @@ export async function startMailbox(o) {
   let ws = null;
   let stopped = false;
   let reconnectTimer = null;
+  // In-flight mailbox handlers, for the optional concurrency ceiling (o.maxConcurrent). Persists
+  // across reconnects so a mid-flood reconnect doesn't reset the count.
+  let inFlight = 0;
 
   function connect() {
     if (stopped) return;
@@ -271,12 +282,24 @@ export async function startMailbox(o) {
       try { msg = JSON.parse(data.toString()); } catch { return; }
       if (msg[0] !== 'EVENT' || msg[1] !== subId) return;
       const ev = msg[2];
+      // Pick the handler by kind up front so unknown kinds cost nothing.
+      let handler = null;
+      if (ev.kind === KIND_ENROLL_REQUEST) handler = handleRequest;
+      else if (ev.kind === KIND_DRAW_REQUEST && o.drawTokens) handler = handleDraw;
+      if (!handler) return;
+      // Shed under load BEFORE marking the event seen, so a shed request's later resend can still be
+      // processed once capacity frees (marking it seen here would dedupe the retry away forever).
+      const maxConc = o.maxConcurrent ? o.maxConcurrent() : 0;
+      if (maxConc > 0 && inFlight >= maxConc) {
+        log('shed mailbox request (at concurrency cap ' + maxConc + ')');
+        return;
+      }
       // Dedupe BEFORE decrypt/PoW: stale replays (from the overlap window or a since-less relay)
       // cost one Set lookup, not a full decrypt + mined error response.
       if (!shouldProcess(ev, seen, Math.floor(Date.now() / 1000))) return;
       noteProcessed(ev);
-      if (ev.kind === KIND_ENROLL_REQUEST) void handleRequest(ws, ev);
-      else if (ev.kind === KIND_DRAW_REQUEST && o.drawTokens) void handleDraw(ws, ev);
+      inFlight++;
+      void handler(ws, ev).finally(() => { inFlight--; });
     });
     ws.on('close', () => { if (!stopped) scheduleReconnect(); });
     ws.on('error', err => { log('socket error: ' + (err?.message || err)); try { ws.close(); } catch {} });

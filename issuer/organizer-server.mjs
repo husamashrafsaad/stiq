@@ -53,6 +53,38 @@ function saveTokenPolicy(n) {
 // `let` so the Tokens panel can update it live without a restart.
 let TOKENS_PER_EPOCH = loadTokenPolicy();
 
+// ── Mailbox / draw protection (issuer-side; not published to the relay) ─────────
+// Defence-in-depth for THIS process (the single-threaded credential-exchange mailbox), complementing
+// the relay's mailbox rate caps. Live-tunable from the dashboard Tokens panel (persisted to
+// mailbox_policy.json); takes effect immediately without a restart.
+//   maxDrawsPerEpoch — per-credential cap on the number of DISTINCT draw requests per epoch (a
+//     retry of the same request is idempotent and doesn't count). Bounds per-request overhead
+//     (decrypt + RSA verify + draws.json rewrite) on top of the token quota. 0 = unlimited.
+//   dropInvalid — when true, a draw whose credential is invalid or whose payload is malformed gets
+//     NO response: we skip mining + signing a reply for an unauthenticated request, removing the
+//     attacker-controlled work that made a credential-less flood cheap. A real member never trips
+//     this (their credential is valid); the client simply times out and retries if it somehow does.
+//   maxConcurrent — ceiling on in-flight mailbox handlers; excess requests are shed (the client
+//     retries) so a burst can't pile up unbounded promises + file writes on the event loop.
+const MAILBOX_POLICY_PATH = join(__dirname, 'mailbox_policy.json');
+const DEFAULT_MAILBOX_POLICY = {maxDrawsPerEpoch: 16, dropInvalid: true, maxConcurrent: 4};
+function sanitizeMailboxPolicy(p) {
+  const n = (v, d) => (Number.isInteger(v) && v >= 0 ? v : d);
+  return {
+    maxDrawsPerEpoch: n(p?.maxDrawsPerEpoch, DEFAULT_MAILBOX_POLICY.maxDrawsPerEpoch),
+    dropInvalid: p?.dropInvalid !== false, // default true
+    maxConcurrent: n(p?.maxConcurrent, DEFAULT_MAILBOX_POLICY.maxConcurrent),
+  };
+}
+function loadMailboxPolicy() {
+  try { if (existsSync(MAILBOX_POLICY_PATH)) return sanitizeMailboxPolicy(JSON.parse(readFileSync(MAILBOX_POLICY_PATH, 'utf8'))); }
+  catch { /* fall through to defaults */ }
+  return {...DEFAULT_MAILBOX_POLICY};
+}
+function saveMailboxPolicy(p) { writeFileSync(MAILBOX_POLICY_PATH, JSON.stringify(p, null, 2) + '\n'); }
+// `let` so the dashboard can update it live; drawTokensForMember + the mailbox read it at call time.
+let mailboxPolicy = loadMailboxPolicy();
+
 // The relay's Tor onion is generated fresh on each community's box (deploy/stiq-up.sh reads it
 // from /var/lib/tor/stiq-relay/hostname). Resolve it dynamically so the SAME dashboard code runs
 // for every community without editing this file:
@@ -109,7 +141,10 @@ const GOV_PATH         = join(__dirname, 'gov.json');
 const COMMUNITY_CFG_PATH = join(__dirname, 'community.json');
 const RANKING_PATH       = join(__dirname, 'ranking.json');
 
-// Default rate-limit policy (0 = unlimited). Tunable in the Limits panel.
+// Default rate-limit policy (0 = unlimited). Tunable in the Limits panel. Mirrors the relay's
+// policy.DefaultLimits so relay and organizer agree before the first publish. mailbox_per_min /
+// mailbox_per_conn_per_min throttle the credential-exchange mailbox request kinds (enroll 9020 +
+// draw 9024) at the relay, shielding this single-threaded process from a forwarded-request flood.
 const DEFAULT_LIMITS = {
   posts:    {daily: 20,  weekly: 100, monthly: 300},
   comments: {daily: 100, weekly: 500, monthly: 1500},
@@ -117,6 +152,8 @@ const DEFAULT_LIMITS = {
   dm_global_per_min: 60,
   exempt_moderators: true,
   allow_voice: false,
+  mailbox_per_min: 240,
+  mailbox_per_conn_per_min: 12,
 };
 
 // ── Keys ──────────────────────────────────────────────────────────────────────
@@ -226,7 +263,9 @@ function saveTagPolicy(p) { writeFileSync(TAG_POLICY_PATH, JSON.stringify(p, nul
 // ── Limits ────────────────────────────────────────────────────────────────────
 
 function loadLimits() {
-  try { return existsSync(LIMITS_PATH) ? JSON.parse(readFileSync(LIMITS_PATH, 'utf8')) : {...DEFAULT_LIMITS}; }
+  // Merge over the defaults so a limits.json written before the mailbox caps existed still surfaces
+  // (and, once re-saved, publishes) them — otherwise those fields would read as blank/0 in the panel.
+  try { return existsSync(LIMITS_PATH) ? {...DEFAULT_LIMITS, ...JSON.parse(readFileSync(LIMITS_PATH, 'utf8'))} : {...DEFAULT_LIMITS}; }
   catch { return {...DEFAULT_LIMITS}; }
 }
 function saveLimits(l) { writeFileSync(LIMITS_PATH, JSON.stringify(l, null, 2) + '\n'); }
@@ -547,7 +586,7 @@ const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 async function drawTokensForMember(payload) {
   const {credToken, credSig, blinded} = payload || {};
   if (!credToken || !credSig || !Array.isArray(blinded) || blinded.length === 0) {
-    return {error: 'malformed draw request'};
+    return {error: 'malformed draw request', drop: mailboxPolicy.dropInvalid};
   }
   // Absolute per-request cap — checked BEFORE the per-entry base64 scan so an oversized `blinded`
   // array can't force O(n) validation work. `cap` names the largest batch a client may request right
@@ -558,11 +597,13 @@ async function drawTokensForMember(payload) {
     return {error: `draw at most ${TOKENS_PER_EPOCH} tokens per request`, cap: TOKENS_PER_EPOCH};
   }
   if (!blinded.every(b => typeof b === 'string' && b.length > 0 && b.length <= 8192 && BASE64_RE.test(b))) {
-    return {error: 'malformed draw request'};
+    return {error: 'malformed draw request', drop: mailboxPolicy.dropInvalid};
   }
   const tokenBuf = Buffer.from(credToken, 'base64');
   if (!(await verifyCredential(tokenBuf, Buffer.from(credSig, 'base64')))) {
-    return {error: 'invalid membership credential'};
+    // Unauthenticated request: optionally send NO reply (dropInvalid), so an outside flooder can't
+    // force a mined + signed error response per request.
+    return {error: 'invalid membership credential', drop: mailboxPolicy.dropInvalid};
   }
   // Per-credential, per-epoch cap — the core anti-spam knob. The epoch is derived from OUR clock,
   // NEVER the client's: a request that named its own epoch could otherwise mint TOKENS_PER_EPOCH per
@@ -580,6 +621,15 @@ async function drawTokensForMember(payload) {
   const perCred = draws[credId] || {};
   const state = epState(perCred[ep]);
   const already = state.seen.includes(reqHash);
+  // Per-credential request-count cap (distinct requests, not tokens): bounds how many separate
+  // signing batches + draws.json rewrites one credential can force per epoch, on top of the token
+  // quota. A retry of an already-seen request (`already`) is idempotent and never counts. cap:0 tells
+  // a cap-aware client to STOP (resolves to an empty draw, not a surfaced error) instead of re-drawing
+  // and issuing yet another request. 0 = unlimited.
+  const maxDraws = mailboxPolicy.maxDrawsPerEpoch;
+  if (!already && maxDraws > 0 && state.seen.length >= maxDraws) {
+    return {error: `draw request limit reached this epoch (${maxDraws}/epoch)`, cap: 0};
+  }
   if (!already && state.used + blinded.length > TOKENS_PER_EPOCH) {
     // Report how many tokens this credential may STILL draw this epoch (0 once the quota is spent).
     // A cap-aware client re-draws exactly `cap` and stops when it hits 0 — so a member who already
@@ -831,6 +881,22 @@ const server = createServer(async (req, res) => {
     }
   }
 
+  // Mailbox / draw protection (issuer-side, not published). GET the current policy; POST to update
+  // it live. Read by drawTokensForMember + the mailbox loop at call time, so changes apply at once.
+  if (req.method === 'GET' && url.pathname === '/api/mailbox-policy') {
+    return json(res, mailboxPolicy);
+  }
+  if (req.method === 'POST' && url.pathname === '/api/mailbox-policy') {
+    try {
+      const body = JSON.parse(await readBody(req));
+      mailboxPolicy = sanitizeMailboxPolicy(body);
+      saveMailboxPolicy(mailboxPolicy);
+      return json(res, {ok: true, ...mailboxPolicy});
+    } catch (e) {
+      return json(res, {error: e.message}, 400);
+    }
+  }
+
   if (req.method === 'GET' && url.pathname === '/api/moderators') {
     return json(res, {moderators: loadMods()});
   }
@@ -870,6 +936,11 @@ const server = createServer(async (req, res) => {
   if (req.method === 'POST' && url.pathname === '/api/limits') {
     try {
       const limits = JSON.parse(await readBody(req));
+      // Coerce the mailbox flood caps to non-negative ints (0 = unlimited); fall back to the
+      // defaults if the field is absent/garbage so a published event never disables them by accident.
+      const intOr = (v, d) => (Number.isInteger(v) && v >= 0 ? v : (Number.isInteger(parseInt(v, 10)) && parseInt(v, 10) >= 0 ? parseInt(v, 10) : d));
+      limits.mailbox_per_min = intOr(limits.mailbox_per_min, DEFAULT_LIMITS.mailbox_per_min);
+      limits.mailbox_per_conn_per_min = intOr(limits.mailbox_per_conn_per_min, DEFAULT_LIMITS.mailbox_per_conn_per_min);
       saveLimits(limits);
       const event  = signLimits(limits);
       const result = await publish(event, RELAY_WS);
@@ -1155,4 +1226,7 @@ startMailbox({
   signToken,
   drawTokens: drawTokensForMember,
   enrollPoW: ENROLL_POW,
+  // Live getter so the dashboard's Draw-protection control tunes the in-flight ceiling without a
+  // restart. 0 = unlimited. Shed requests are simply not answered; the client retries.
+  maxConcurrent: () => mailboxPolicy.maxConcurrent,
 }).catch(e => console.error('[mailbox] failed to start:', e?.message || e));
