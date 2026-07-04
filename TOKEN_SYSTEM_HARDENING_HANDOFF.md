@@ -163,12 +163,17 @@ skips the private-key determinism check when `issuer_private.pem` is absent, so 
 run in a worktree); `node --check organizer-server.mjs` clean. Only 4 files touched:
 `drawExchange.ts`, `drawExchange.test.ts`, `organizer-server.mjs`, `draw_idempotency_test.mjs`.
 
-**NOT yet deployed.** To roll out (both are additive/back-compat; deploy in either order — client-only
-already fixes the main brick, organizer makes near-quota top-ups exact):
-1. **Organizer:** `scp issuer/organizer-server.mjs` to `/opt/stiq-organizer/issuer/` +
-   `systemctl restart stiq-organizer` (back up the current `.mjs` first — see §6).
-2. **Client APK:** `cd client && npm run verify-deps` (hard gate), then `assembleDebug` (see §6) +
-   `adb install -r`. Kill Metro + clear `adb reverse` before any on-device test (§3).
+**SHIPPED 2026-07-04** (commit `279a51f`, merged to master + pushed, ff `75aaeac..279a51f`):
+1. **Organizer — DEPLOYED.** `scp`'d `organizer-server.mjs` to `/opt/stiq-organizer/issuer/` +
+   `systemctl restart stiq-organizer` → `active`, NRestarts=0, clean startup
+   (`running at http://127.0.0.1:7799` + `mailbox connected to relay`). Backup:
+   `organizer-server.mjs.bak-20260704-175744`. (GOTCHA re-confirmed: `node --check` rejects a `.new`
+   extension — validate the deployed `.mjs`, which parsed clean.)
+2. **Client APK — BUILT, NOT installed.** `npm run verify-deps` ✓, `assembleDebug` BUILD SUCCESSFUL
+   (`app-debug.apk`, 279M). **Not installed / not on-device-verified — no device was connected**
+   (`adb devices` empty). To finish: `adb install -r app-debug.apk`; kill Metro + clear `adb reverse`
+   before any on-device test (§3). Client-only already fixes the main brick, so the deployed organizer
+   + a fresh APK install is the complete rollout.
 
 Lowering the quota is now a **valid** configuration (members simply draw fewer tokens), so no
 dashboard warning is needed. (One residual quirk, non-blocking: a quota set below the client's
