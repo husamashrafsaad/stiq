@@ -33,6 +33,14 @@ export interface RichEditorTheme {
   accent: string;
   border: string;
   code: string;
+  /** Extra tokens used to render inline media chips so they echo their published (feed) form:
+   *  surfaceAlt = chip ground, accentSoft = picture icon tile, link = picture glyph, onAccent =
+   *  the play triangle on the voice disc, textSecondary = the dim duration/secondary text. */
+  surfaceAlt: string;
+  accentSoft: string;
+  link: string;
+  onAccent: string;
+  textSecondary: string;
   /** Inner padding of the writing surface (px). The composer uses padX 0 so the body text aligns
    *  with the title gutter (the design has no box around the body). */
   padX: number;
@@ -54,6 +62,11 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     accent: safe(theme.accent),
     border: safe(theme.border),
     code: safe(theme.code),
+    surfaceAlt: safe(theme.surfaceAlt),
+    accentSoft: safe(theme.accentSoft),
+    link: safe(theme.link),
+    onAccent: safe(theme.onAccent),
+    textSecondary: safe(theme.textSecondary),
   };
   // Writing-surface padding — numeric, clamped to a safe integer (no injection risk).
   const px = Math.max(0, Math.min(64, Math.floor(Number(theme.padX))) || 0);
@@ -163,14 +176,38 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     font-size: 0.92em; color: ${t.code};
     background: ${t.surface}; border-radius: 4px; padding: 1px 4px;
   }
+  /* Inline media chips echo their PUBLISHED (feed) form so the composer preview matches what ships:
+     a picture chip = accent-soft tile + 🖼️ + label (like PictureChip); a voice chip = an accent disc
+     with a play triangle + a mini waveform + duration (like VoicePlayer); a referenced post = a quiet
+     tile + label. Each is ONE atomic contenteditable=false unit that still serializes back to its
+     exact data-token (nodeInline reads data-token, not the inner DOM). Its internal order is pinned
+     LTR so an RTL paragraph never reverses the icon/label. */
   #ed .chip {
-    display: inline-block; vertical-align: baseline;
-    margin: 0 2px; padding: 1px 8px;
-    border: 1px solid ${t.border}; border-radius: 999px;
-    background: ${t.surface}; color: ${t.muted};
-    font-size: 0.85em; white-space: nowrap; user-select: none;
-    -webkit-user-select: none; cursor: default;
+    display: inline-flex; align-items: center; vertical-align: middle; direction: ltr;
+    gap: 6px; margin: 1px 2px; padding: 3px 10px 3px 3px;
+    border: 1px solid ${t.border}; border-radius: 11px;
+    background: ${t.surfaceAlt}; color: ${t.text};
+    font-size: 0.86em; line-height: 1.1; white-space: nowrap;
+    user-select: none; -webkit-user-select: none; cursor: default;
   }
+  #ed .chip .ci {
+    display: inline-flex; align-items: center; justify-content: center;
+    flex: 0 0 auto; width: 22px; height: 22px; font-size: 12px; line-height: 1;
+  }
+  #ed .chip.pic .ci { border-radius: 6px; background: ${t.accentSoft}; color: ${t.link}; }
+  #ed .chip.ref .ci { border-radius: 6px; background: ${t.surface}; color: ${t.textSecondary}; }
+  #ed .chip.voice .ci { border-radius: 999px; background: ${t.accent}; }
+  #ed .chip .cl { font-weight: 600; color: ${t.text}; }
+  #ed .chip .cd { color: ${t.muted}; font-weight: 500; }
+  /* Play triangle drawn from borders so it is optically centered in the disc (a ▶ glyph is not). */
+  #ed .chip.voice .tri {
+    width: 0; height: 0; margin-left: 2px;
+    border-top: 5px solid transparent; border-bottom: 5px solid transparent;
+    border-left: 8px solid ${t.onAccent};
+  }
+  /* Mini static waveform — the visual body VoicePlayer gives a clip, compacted for the chip. */
+  #ed .chip.voice .wf { display: inline-flex; align-items: center; gap: 2px; height: 15px; }
+  #ed .chip.voice .wf i { width: 2px; border-radius: 1px; background: ${t.accent}; opacity: 0.55; }
 </style>
 </head>
 <body>
@@ -277,18 +314,53 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   function isChipToken(tok) {
     return EMBED_ANCHOR.test(tok) || VOICE_ANCHOR.test(tok) || PIC_ANCHOR.test(tok);
   }
-  function chipLabel(tok) {
-    if (VOICE_RE.test(tok)) return '\\uD83C\\uDF99 Voice clip';
-    if (PIC_RE.test(tok)) return '\\uD83D\\uDDBC\\uFE0F Picture';
-    return '\\uD83D\\uDD17 Referenced post';
+  // Static waveform bar heights (px) for the compact voice chip — a fixed pattern that reads as an
+  // audio clip without decoding the payload (the feed's VoicePlayer draws the live one).
+  var WF = [5, 9, 13, 8, 15, 11, 6, 12, 8, 10, 6];
+  function fmtDur(sec) {
+    var s = sec > 0 ? (sec | 0) : 0;
+    return Math.floor(s / 60) + ':' + ('0' + (s % 60)).slice(-2);
   }
-  // Build a chip element WITHOUT innerHTML (token stored as a data attribute, label as text).
+  // Classify a token + pull the bits a chip shows: a picture's label, a voice clip's duration.
+  function chipParts(tok) {
+    if (VOICE_RE.test(tok)) {
+      var dm = /\\[\\[voice:[^;]+;(\\d+)/.exec(tok);
+      return { type: 'voice', dur: dm ? (parseInt(dm[1], 10) || 0) : 0 };
+    }
+    if (PIC_RE.test(tok)) {
+      var label = 'Picture';
+      var lm = /;l=([^;\\]]*)/.exec(tok);
+      if (lm && lm[1]) { try { label = decodeURIComponent(lm[1]); } catch (e) { label = lm[1]; } }
+      return { type: 'pic', label: label };
+    }
+    return { type: 'ref', label: 'Referenced post' };
+  }
+  // Build a chip element WITHOUT innerHTML — the token lives in data-token; the visible structure is
+  // assembled from createElement + textContent (user text never becomes markup). Mirrors chipHtml().
   function chipEl(tok) {
     var span = document.createElement('span');
-    span.className = 'chip';
     span.setAttribute('contenteditable', 'false');
     span.setAttribute('data-token', tok);
-    span.textContent = chipLabel(tok);
+    var p = chipParts(tok);
+    span.className = 'chip ' + p.type;
+    var ci = document.createElement('span');
+    ci.className = 'ci';
+    if (p.type === 'voice') {
+      var tri = document.createElement('span'); tri.className = 'tri'; ci.appendChild(tri);
+      span.appendChild(ci);
+      var wf = document.createElement('span'); wf.className = 'wf';
+      for (var i = 0; i < WF.length; i++) {
+        var b = document.createElement('i'); b.style.height = WF[i] + 'px'; wf.appendChild(b);
+      }
+      span.appendChild(wf);
+      var d = document.createElement('span'); d.className = 'cd'; d.textContent = fmtDur(p.dur);
+      span.appendChild(d);
+    } else {
+      ci.textContent = p.type === 'pic' ? '\\uD83D\\uDDBC\\uFE0F' : '\\uD83D\\uDD17';
+      span.appendChild(ci);
+      var l = document.createElement('span'); l.className = 'cl'; l.textContent = p.label;
+      span.appendChild(l);
+    }
     return span;
   }
 
@@ -462,10 +534,23 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     if (last < line.length) out += inlineMd(esc(line.slice(last)));
     return out;
   }
-  // Chip as an escaped, attribute-safe span string (token escaped for the attribute context).
+  // String form of chipEl() for markdownToHtml(): identical structure + classes. Every dynamic value
+  // (token, label, duration) is esc()'d; the glyphs/bars are static — safe against markup injection.
   function chipHtml(tok) {
-    return '<span class="chip" contenteditable="false" data-token="' + esc(tok) + '">' +
-           esc(chipLabel(tok)) + '</span>';
+    var p = chipParts(tok);
+    var inner;
+    if (p.type === 'voice') {
+      var bars = '';
+      for (var i = 0; i < WF.length; i++) bars += '<i style="height:' + WF[i] + 'px"></i>';
+      inner = '<span class="ci"><span class="tri"></span></span>' +
+              '<span class="wf">' + bars + '</span>' +
+              '<span class="cd">' + esc(fmtDur(p.dur)) + '</span>';
+    } else {
+      var glyph = p.type === 'pic' ? '\\uD83D\\uDDBC\\uFE0F' : '\\uD83D\\uDD17';
+      inner = '<span class="ci">' + glyph + '</span><span class="cl">' + esc(p.label) + '</span>';
+    }
+    return '<span class="chip ' + p.type + '" contenteditable="false" data-token="' + esc(tok) + '">' +
+           inner + '</span>';
   }
 
   function markdownToHtml(md) {

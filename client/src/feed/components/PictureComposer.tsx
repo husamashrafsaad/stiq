@@ -575,10 +575,15 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
             <Text style={s.doneTitle}>Added</Text>
             <View style={s.doneChip}>
               <View style={s.doneChipIc}>
-                <Icon name="🖼️" size={14} />
+                <Icon name="🖼️" size={17} />
               </View>
-              <Text style={s.doneChipLbl} numberOfLines={1}>{added.label}</Text>
-              <Text style={s.doneChipDim}> · tap to load</Text>
+              <Text style={s.doneChipLbl} numberOfLines={1}>
+                {added.label}
+                <Text style={s.doneChipDim}> · tap to load</Text>
+              </Text>
+              <View style={s.doneChipGo}>
+                <Text style={s.doneChipGoIcon}>↓</Text>
+              </View>
             </View>
             <Text style={s.doneCopy}>It's added to what you're writing — a quiet chip that stays hidden until someone taps to load it.</Text>
             <View style={s.doneActions}>
@@ -874,22 +879,25 @@ const s = StyleSheet.create({
   },
   doneChkIcon: {color: '#fff', fontSize: 18, fontWeight: fweight.bold},
   doneTitle: {fontSize: 22, fontWeight: fweight.bold, color: colors.textPrimary, letterSpacing: -0.2, marginBottom: 7},
+  // Mirrors the feed PictureChip idle style so the "Added" preview looks exactly like what publishes.
   doneChip: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 9,
+    gap: 11,
     maxWidth: 290,
     marginBottom: 16,
     backgroundColor: colors.surfaceAlt,
     borderWidth: 1,
     borderColor: colors.border,
-    borderRadius: radius.pill,
-    paddingVertical: 7,
-    paddingHorizontal: 11,
+    borderRadius: 12,
+    paddingVertical: 11,
+    paddingHorizontal: 13,
   },
-  doneChipIc: {width: 26, height: 26, borderRadius: 7, backgroundColor: colors.accentSoft, alignItems: 'center', justifyContent: 'center'},
-  doneChipLbl: {fontSize: 13, fontWeight: fweight.semibold, color: colors.textPrimary, flexShrink: 1},
-  doneChipDim: {fontSize: 13, fontWeight: fweight.medium, color: colors.textMuted},
+  doneChipIc: {width: 30, height: 30, borderRadius: 8, backgroundColor: colors.accentSoft, alignItems: 'center', justifyContent: 'center'},
+  doneChipLbl: {flex: 1, fontSize: 13.5, fontWeight: fweight.semibold, color: colors.textPrimary},
+  doneChipDim: {color: colors.textMuted, fontWeight: fweight.medium},
+  doneChipGo: {width: 26, height: 26, borderRadius: 13, backgroundColor: colors.surfaceHover, alignItems: 'center', justifyContent: 'center'},
+  doneChipGoIcon: {color: colors.textSecondary, fontSize: 13, fontWeight: fweight.bold},
   doneCopy: {color: colors.textSecondary, fontSize: 13.5, lineHeight: 20, maxWidth: 260, textAlign: 'center', marginBottom: 22},
   doneActions: {flexDirection: 'row', gap: 10},
   doneAgain: {backgroundColor: colors.surfaceAlt, borderRadius: 12, paddingVertical: 13, paddingHorizontal: 22},

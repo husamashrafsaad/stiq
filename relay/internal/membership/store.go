@@ -29,6 +29,12 @@ type Store interface {
 	// bind. Like Bind it re-checks under the lock and returns ErrTokenSpent if the token was
 	// already spent, so a token is honored exactly once even under a concurrent double-spend.
 	Spend(tokenID string) error
+	// SpendAll marks a SET of per-post tokens spent ATOMICALLY (all-or-nothing) under one write lock
+	// with a single save. It returns ErrTokenSpent — changing NOTHING — if any id is already spent OR
+	// if the batch contains a duplicate id. This is what makes weight-pricing un-gameable: an event
+	// that must carry N tokens cannot satisfy its cost by presenting the SAME token N times (the
+	// duplicate check rejects that), nor can it half-spend on a concurrent double-spend race.
+	SpendAll(tokenIDs []string) error
 	// BoundAt returns the unix-second timestamp at which pubkey was bound, and whether a
 	// timestamp is known. A bound member missing a timestamp (e.g. a record persisted before
 	// timestamps were tracked) returns (0, false) — callers must treat that as "old enough" so
@@ -139,6 +145,28 @@ func (s *MemStore) Spend(tokenID string) error {
 		return ErrTokenSpent
 	}
 	s.spent[tokenID] = true
+	return s.save()
+}
+
+// SpendAll marks every id spent atomically. See the Store interface. It first validates the WHOLE
+// batch (no duplicate within the batch, none already spent) and only then mutates, so a rejection
+// leaves the spent-set untouched — an event never half-pays. Saves once.
+func (s *MemStore) SpendAll(tokenIDs []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seen := make(map[string]struct{}, len(tokenIDs))
+	for _, id := range tokenIDs {
+		if _, dup := seen[id]; dup {
+			return ErrTokenSpent // the same token presented twice in one event — counts as spent
+		}
+		seen[id] = struct{}{}
+		if s.spent[id] {
+			return ErrTokenSpent
+		}
+	}
+	for id := range seen {
+		s.spent[id] = true
+	}
 	return s.save()
 }
 

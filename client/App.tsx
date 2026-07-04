@@ -796,11 +796,18 @@ function App(): React.JSX.Element {
         return;
       }
 
+      // Set once the token-draw orchestration is defined below; lets the runtime force a fresh token
+      // draw on demand (empty wallet at write time) so posting/voting never blocks on the invisible
+      // anti-spam token. Until then it's a no-op.
+      let doDrawTokens: (() => Promise<boolean>) | null = null;
+
       const runtime = new AppRuntime({
         secureStorage,
         store,
         // Lets the runtime open/swap each community's own encrypted store on init and on switch.
         createStore: makeStore,
+        // Transparent on-demand token top-up: called when a blind write finds the wallet empty.
+        drawTokensNow: () => doDrawTokens?.() ?? Promise.resolve(false),
         // Close the live relay BEFORE a switch swaps identity/store, so no in-flight write lands in
         // the incoming community's store or gets signed with the new npub. The runtime reconnects
         // afterwards via forceRelayReconnectRef (see handleSwitchCommunity).
@@ -952,33 +959,42 @@ function App(): React.JSX.Element {
       };
 
       // Blind-posting token top-up: when this community uses relay-blind posts (a community key is
-      // loaded) and the wallet is running low, draw a fresh batch of posting tokens over a
-      // DEDICATED Tor socket (same pattern as the enrollment exchange, so it never clobbers the
-      // feed client's handler). No-op for v1/v2 communities (no community key) and when the wallet
-      // is already stocked. Best-effort — retried on the next relay connect.
-      const WALLET_LOW_WATERMARK = 5;
-      let drawingTokens = false;
-      const maybeDrawTokens = async (): Promise<void> => {
-        if (drawingTokens || getActiveCommunityKey() == null || !activeRelayUrl) {
-          return;
-        }
-        if ((await runtime.walletBalance()) >= WALLET_LOW_WATERMARK) {
-          return;
-        }
-        if (!(await waitForTor(60_000))) {
-          return;
-        }
-        drawingTokens = true;
-        const drawSocket = createTorRelaySocket(manager, activeRelayUrl);
-        try {
-          await runtime.drawTokens(drawSocket);
-        } catch {
-          // best-effort — the next relay connect retries
-        } finally {
-          try { drawSocket.close(); } catch { /* ignore */ }
-          drawingTokens = false;
-        }
+      // loaded), keep the wallet generously stocked over a DEDICATED Tor socket (same pattern as the
+      // enrollment exchange, so it never clobbers the feed client's handler). Every post, comment AND
+      // reaction/vote spends one token, so the watermark/batch are large — the whole point is that a
+      // well-meaning member never notices the wallet. No-op for v1/v2 communities (no community key).
+      const WALLET_LOW_WATERMARK = 40;
+      // One in-flight draw shared by every trigger (relay-connect, and the runtime's on-demand top-up)
+      // so concurrent requests coalesce into a SINGLE Tor round-trip instead of racing.
+      let drawInFlight: Promise<boolean> | null = null;
+      // Draw a batch; `force` skips the watermark (the on-demand path, when the wallet is truly empty).
+      // Resolves true when ≥1 token landed. Best-effort — never throws.
+      const drawTokens = (force: boolean): Promise<boolean> => {
+        if (drawInFlight) return drawInFlight;
+        drawInFlight = (async (): Promise<boolean> => {
+          try {
+            if (getActiveCommunityKey() == null || !activeRelayUrl) return false;
+            if (!force && (await runtime.walletBalance()) >= WALLET_LOW_WATERMARK) return false;
+            if (!(await waitForTor(60_000))) return false;
+            const drawSocket = createTorRelaySocket(manager, activeRelayUrl);
+            try {
+              const res = await runtime.drawTokens(drawSocket);
+              return !!res?.ok && (res.drawn ?? 0) > 0;
+            } finally {
+              try { drawSocket.close(); } catch { /* ignore */ }
+            }
+          } catch {
+            return false; // best-effort — a later trigger retries
+          } finally {
+            drawInFlight = null;
+          }
+        })();
+        return drawInFlight;
       };
+      // Proactive top-up (relay-connect): only draws when below the watermark.
+      const maybeDrawTokens = (): void => { void drawTokens(false); };
+      // The runtime forces a draw through this when a write finds the wallet empty (invisible retry).
+      doDrawTokens = () => drawTokens(true);
 
       // Open the relay WebSocket through Tor and auto-retry if the socket closes.
       // The relay WS can fail during bootstrap (TorService broadcasts STATUS_ON when SOCKS
@@ -1384,7 +1400,17 @@ function App(): React.JSX.Element {
           try {
             await runtimeRef.current?.post(content, tags, title, label, contentWarning);
           } catch (e) {
-            Alert.alert('Couldn’t post', e instanceof Error ? e.message : 'Something went wrong — please try again.');
+            // The blind-posting anti-spam token is an invisible background detail — NEVER surface it.
+            // If a write still fails after the runtime's transparent on-demand top-up, the wallet
+            // couldn't be refilled (offline, or the per-epoch cap was genuinely hit — i.e. a spammer),
+            // so frame it as a transient connectivity hiccup, not "draw more tokens".
+            const tokenExhausted = e instanceof Error && e.name === 'BlindTokensExhausted';
+            Alert.alert(
+              'Couldn’t post right now',
+              tokenExhausted
+                ? 'We couldn’t reach your community — check your connection and try again in a moment.'
+                : e instanceof Error ? e.message : 'Something went wrong — please try again.',
+            );
           }
         })();
       }}
@@ -1398,7 +1424,9 @@ function App(): React.JSX.Element {
         void runtimeRef.current?.reactToDM(peer, targetRumorId, emoji);
       }}
       onVote={(postId, authorPubkey, direction) => {
-        void runtimeRef.current?.vote(postId, authorPubkey, direction);
+        // Blind writes refill tokens behind the scenes; a rare offline exhaustion just no-ops a tap
+        // (swallowed so it's never an unhandled rejection — and never a token prompt).
+        void runtimeRef.current?.vote(postId, authorPubkey, direction)?.catch(() => {});
       }}
       onCreateChannel={meta => runtimeRef.current?.createChannel(meta) ?? Promise.resolve(null)}
       onEditChannel={(id, meta) => { void runtimeRef.current?.editChannel(id, meta); }}
@@ -1474,10 +1502,20 @@ function App(): React.JSX.Element {
           content,
           {id: rootId, pubkey: rootPubkey, kind: rootKind},
           {id: parentId, pubkey: parentPubkey, kind: parentKind},
-        );
+        )?.catch(e => {
+          // A comment is typed content, so give feedback like the composer does — but NEVER mention
+          // tokens; a failed background refill reads as a transient connectivity hiccup.
+          const offlineish = e instanceof Error && e.name === 'BlindTokensExhausted';
+          Alert.alert(
+            'Couldn’t post your comment',
+            offlineish
+              ? 'We couldn’t reach your community — check your connection and try again in a moment.'
+              : e instanceof Error ? e.message : 'Something went wrong — please try again.',
+          );
+        });
       }}
       onSetPinnedComment={(postId, postAuthorPubkey, postKind, content) => {
-        void runtimeRef.current?.setPinnedComment(postId, postAuthorPubkey, postKind, content);
+        void runtimeRef.current?.setPinnedComment(postId, postAuthorPubkey, postKind, content)?.catch(() => {});
       }}
       onGetProfile={pubkey => runtimeRef.current?.getProfile(pubkey) ?? {
         pubkey, npub: '', channels: [], posts: [], ideaCount: 0,
@@ -1535,7 +1573,7 @@ function App(): React.JSX.Element {
       allowVoice={snapshot.allowVoice}
       pictureRules={snapshot.pictureRules}
       picturesSpentBytes={snapshot.picturesSpentBytes}
-      onPostVoice={voice => runtimeRef.current?.postVoice(voice) ?? Promise.resolve()}
+      onPostVoice={voice => (runtimeRef.current?.postVoice(voice) ?? Promise.resolve()).catch(() => {})}
       bookmarkedPostIds={snapshot.bookmarkedPostIds}
       lockedPostIds={snapshot.lockedPostIds}
       pinnedPostIds={snapshot.pinnedPostIds}

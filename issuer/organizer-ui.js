@@ -893,7 +893,7 @@ async function loadTokens() {
   try {
     var r = await fetch('/api/token-policy');
     var d = await r.json();
-    document.getElementById('tok-per-epoch').value = d.tokensPerEpoch != null ? d.tokensPerEpoch : 50;
+    document.getElementById('tok-per-epoch').value = d.tokensPerEpoch != null ? d.tokensPerEpoch : 1000;
     document.getElementById('tok-stats').textContent =
       'This epoch (day ' + d.epoch + '): ' + (d.drawnThisEpoch || 0) + ' token' +
       (d.drawnThisEpoch === 1 ? '' : 's') + ' drawn by ' + (d.activeMembers || 0) +

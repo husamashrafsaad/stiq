@@ -8,7 +8,7 @@ import React, {useEffect, useRef, useState} from 'react';
 import {ActivityIndicator, Pressable, StyleSheet, Text, View} from 'react-native';
 import type {VoiceMessage} from '../voice';
 import {playVoice, stopPlayback} from '../../media/voiceRecorder';
-import {colors, radius, space, type as typeScale, weight} from '../../ui/theme';
+import {colors, radius, space, type as typeScale} from '../../ui/theme';
 
 export interface VoicePlayerProps {
   voice: VoiceMessage;
@@ -70,8 +70,12 @@ export function VoicePlayer({voice}: VoicePlayerProps): React.JSX.Element {
       <Pressable style={s.playBtn} onPress={toggle} hitSlop={8}>
         {busy ? (
           <ActivityIndicator size="small" color={colors.bg} />
+        ) : playing ? (
+          // A crisp geometric ▮ / ▶ drawn from Views, not a font glyph, so the ink is provably
+          // centered in the accent disc (a ▶/■ glyph carries its own side-bearing and sits off-centre).
+          <View style={s.stopShape} />
         ) : (
-          <Text style={s.playIcon}>{playing ? '■' : '▶'}</Text>
+          <View style={s.playTri} />
         )}
       </Pressable>
       <View style={s.waveform}>
@@ -102,7 +106,20 @@ const s = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  playIcon: {color: colors.bg, fontSize: 15, fontWeight: weight.bold},
+  // Right-pointing play triangle (CSS-triangle from borders). A triangle's visual mass sits toward
+  // its base, so a tiny marginLeft nudges the optical centre onto the disc centre.
+  playTri: {
+    width: 0,
+    height: 0,
+    borderTopWidth: 7,
+    borderBottomWidth: 7,
+    borderLeftWidth: 12,
+    borderTopColor: 'transparent',
+    borderBottomColor: 'transparent',
+    borderLeftColor: colors.bg,
+    marginLeft: 3,
+  },
+  stopShape: {width: 12, height: 12, borderRadius: 2, backgroundColor: colors.bg},
   waveform: {flex: 1, flexDirection: 'row', alignItems: 'center', gap: 2, height: 28},
   bar: {flex: 1, backgroundColor: colors.accent, opacity: 0.55, borderRadius: 1},
   duration: {fontSize: typeScale.caption, color: colors.textSecondary, minWidth: 34, textAlign: 'right'},

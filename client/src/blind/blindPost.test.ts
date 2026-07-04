@@ -18,7 +18,7 @@ describe('toBlindEvent', () => {
   it('signs with a throwaway key, not the author npub', () => {
     const authorSk = generateSecretKey();
     const authorPk = getPublicKey(authorSk);
-    const ev = toBlindEvent(unsigned, token, authorSk, communityKey, {name: 'alice'});
+    const ev = toBlindEvent(unsigned, [token], authorSk, communityKey, {name: 'alice'});
 
     expect(verifyEvent(ev)).toBe(true);
     expect(ev.pubkey).not.toBe(authorPk); // relay never sees the real npub
@@ -28,7 +28,7 @@ describe('toBlindEvent', () => {
   });
 
   it('carries the token, sig and encrypted attribution tags', () => {
-    const ev = toBlindEvent(unsigned, token, generateSecretKey(), communityKey);
+    const ev = toBlindEvent(unsigned, [token], generateSecretKey(), communityKey);
     expect(isBlindPost(ev)).toBe(true);
     expect(ev.tags.find(t => t[0] === TAG_TOKEN)?.[1]).toBeTruthy();
     expect(ev.tags.find(t => t[0] === TAG_SIG)?.[1]).toBeTruthy();
@@ -38,7 +38,7 @@ describe('toBlindEvent', () => {
   it('lets a member recover the real author; a host cannot', () => {
     const authorSk = generateSecretKey();
     const authorPk = getPublicKey(authorSk);
-    const ev = toBlindEvent(unsigned, token, authorSk, communityKey, {
+    const ev = toBlindEvent(unsigned, [token], authorSk, communityKey, {
       name: 'alice',
       gradient: 'grad1',
     });

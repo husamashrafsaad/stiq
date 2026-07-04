@@ -2,12 +2,15 @@ package com.stiq.client
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.util.Base64
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.WritableNativeMap
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 
@@ -90,8 +93,14 @@ class StiqImageModule(reactContext: ReactApplicationContext) :
         Thread {
             try {
                 val input = Base64.decode(bytesBase64, Base64.DEFAULT)
-                val src = BitmapFactory.decodeByteArray(input, 0, input.size)
+                val decoded = BitmapFactory.decodeByteArray(input, 0, input.size)
                     ?: throw Exception("input is not a decodable image")
+                // Apply EXIF orientation so the RGBA handed to the pixel engine is UPRIGHT — the same
+                // orientation RN's <Image> shows for the picked photo (Fresco auto-applies EXIF).
+                // Without this, the framing preview (uri, upright) and the pixelated output (raw
+                // decode, EXIF-ignored) disagree, and a portrait photo's width/height come out
+                // swapped so the square crop can't be panned across the whole image.
+                val src = applyExifOrientation(decoded, input)
 
                 val limit = if (maxSide in 1..2048) maxSide else 512
                 val scaled = scaleWithin(src, limit) // whole photo, longer side ≤ limit
@@ -149,6 +158,33 @@ class StiqImageModule(reactContext: ReactApplicationContext) :
                 promise.reject("SAVE_ERROR", e.message ?: "could not save image")
             }
         }.start()
+    }
+
+    /**
+     * Rotate/flip a decoded bitmap per its EXIF orientation tag (JPEG). BitmapFactory ignores EXIF,
+     * but RN's image view (Fresco) applies it, so the pixel engine must too or the framing preview
+     * and the pixelated result won't match. A missing/normal tag is a no-op.
+     */
+    private fun applyExifOrientation(bmp: Bitmap, bytes: ByteArray): Bitmap {
+        return try {
+            val exif = ExifInterface(ByteArrayInputStream(bytes))
+            val m = Matrix()
+            when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> m.postRotate(90f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> m.postRotate(180f)
+                ExifInterface.ORIENTATION_ROTATE_270 -> m.postRotate(270f)
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.postScale(-1f, 1f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> m.postScale(1f, -1f)
+                ExifInterface.ORIENTATION_TRANSPOSE -> { m.postRotate(90f); m.postScale(-1f, 1f) }
+                ExifInterface.ORIENTATION_TRANSVERSE -> { m.postRotate(-90f); m.postScale(-1f, 1f) }
+                else -> return bmp
+            }
+            val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+            if (rotated != bmp) bmp.recycle()
+            rotated
+        } catch (e: Exception) {
+            bmp
+        }
     }
 
     private fun scaleWithin(src: Bitmap, maxDim: Int): Bitmap {

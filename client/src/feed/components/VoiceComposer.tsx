@@ -8,7 +8,13 @@ import React, {useEffect, useRef, useState} from 'react';
 import {ActivityIndicator, Modal, Pressable, StyleSheet, Text, View} from 'react-native';
 import type {VoiceMessage} from '../voice';
 import {MAX_VOICE_SECONDS} from '../voice';
-import {startRecording, stopRecording, cancelRecording} from '../../media/voiceRecorder';
+import {
+  startRecording,
+  stopRecording,
+  cancelRecording,
+  importVoiceFile,
+  voiceImportSupported,
+} from '../../media/voiceRecorder';
 import {VoicePlayer} from './VoicePlayer';
 import {colors, radius, space, type as typeScale} from '../../ui/theme';
 import {Icon} from '../../ui/icons';
@@ -26,7 +32,11 @@ export function VoiceComposer({visible, onClose, onSend}: VoiceComposerProps): R
   const [elapsed, setElapsed] = useState(0);
   const [clip, setClip] = useState<VoiceMessage | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // How the current clip was obtained — labels the "redo" button (Re-record vs Choose another).
+  const [source, setSource] = useState<'record' | 'upload'>('record');
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Only offer file upload when the native module supports it (older builds record-only).
+  const canUpload = voiceImportSupported();
 
   const clearTimer = (): void => {
     if (timer.current) {
@@ -44,6 +54,7 @@ export function VoiceComposer({visible, onClose, onSend}: VoiceComposerProps): R
       setElapsed(0);
       setClip(null);
       setError(null);
+      setSource('record');
     }
   }, [visible]);
 
@@ -59,8 +70,22 @@ export function VoiceComposer({visible, onClose, onSend}: VoiceComposerProps): R
     }
   };
 
+  const chooseFile = async (): Promise<void> => {
+    setError(null);
+    try {
+      const voice = await importVoiceFile();
+      if (!voice) return; // user cancelled the picker
+      setClip(voice);
+      setSource('upload');
+      setPhase('recorded');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'could not import that file');
+    }
+  };
+
   const beginRecording = async (): Promise<void> => {
     setError(null);
+    setSource('record');
     try {
       await startRecording();
       setPhase('recording');
@@ -114,15 +139,27 @@ export function VoiceComposer({visible, onClose, onSend}: VoiceComposerProps): R
             </View>
           )}
 
-          {(phase === 'idle' || phase === 'sending') && phase !== 'sending' && (
-            <Text style={s.hint}>Tap the mic to record a short voice note.</Text>
+          {phase === 'idle' && (
+            <Text style={s.hint}>
+              {canUpload
+                ? 'Record a short voice note, or upload an audio file.'
+                : 'Tap the mic to record a short voice note.'}
+            </Text>
           )}
 
           <View style={s.actions}>
             {phase === 'idle' && (
-              <Pressable style={s.micBtn} onPress={beginRecording}>
-                <Icon name="🎙️" size={28}/>
-              </Pressable>
+              <View style={s.idleCol}>
+                <Pressable style={s.micBtn} onPress={beginRecording} accessibilityLabel="voice-record">
+                  <Icon name="🎙️" size={28} />
+                </Pressable>
+                {canUpload && (
+                  <Pressable style={s.uploadBtn} onPress={chooseFile} accessibilityLabel="voice-upload">
+                    <Icon name="📁" size={18} />
+                    <Text style={s.uploadText}>Upload a file</Text>
+                  </Pressable>
+                )}
+              </View>
             )}
             {phase === 'recording' && (
               <Pressable style={[s.micBtn, s.stopBtn]} onPress={finish}>
@@ -131,8 +168,10 @@ export function VoiceComposer({visible, onClose, onSend}: VoiceComposerProps): R
             )}
             {phase === 'recorded' && (
               <View style={s.recordedActions}>
-                <Pressable style={[s.btn, s.ghost]} onPress={beginRecording}>
-                  <Text style={s.ghostText}>Re-record</Text>
+                <Pressable
+                  style={[s.btn, s.ghost]}
+                  onPress={source === 'upload' ? chooseFile : beginRecording}>
+                  <Text style={s.ghostText}>{source === 'upload' ? 'Choose another' : 'Re-record'}</Text>
                 </Pressable>
                 <Pressable style={s.btn} onPress={send}>
                   <Text style={s.btnText}>Send</Text>
@@ -164,6 +203,7 @@ const s = StyleSheet.create({
   hint: {fontSize: typeScale.caption, fontWeight: '400', color: colors.textSecondary, textAlign: 'center', paddingVertical: space.sm},
   previewBox: {paddingVertical: space.sm},
   actions: {alignItems: 'center', marginTop: space.md},
+  idleCol: {alignItems: 'center', gap: space.md},
   micBtn: {
     width: 64,
     height: 64,
@@ -172,6 +212,18 @@ const s = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  uploadBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.sm,
+    paddingHorizontal: space.lg,
+    paddingVertical: space.sm,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surfaceAlt,
+  },
+  uploadText: {color: colors.textPrimary, fontSize: typeScale.label, fontWeight: '600'},
   stopBtn: {backgroundColor: colors.danger},
   stopIcon: {color: '#fff', fontSize: 24, fontWeight: '700'},
   recordedActions: {flexDirection: 'row', gap: space.md},

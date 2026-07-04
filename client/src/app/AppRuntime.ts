@@ -21,7 +21,7 @@ import {setVaultServices} from '../vault/vaultService';
 import {biometricAuth} from '../vault/biometric';
 import {Identity} from '../keys/identity';
 import {EpochWallet} from '../blind/wallet';
-import {BlindSigner} from '../blind/blindSigner';
+import {BlindSigner, BlindTokensExhausted} from '../blind/blindSigner';
 import {
   setCommunityKeyStorage,
   setActiveCommunityKey,
@@ -327,6 +327,15 @@ export interface AppRuntimeDeps {
    * to the new relay afterwards via its normal reconnect path.
    */
   onRelayTeardown?: () => Promise<void>;
+  /**
+   * Draw a fresh batch of blind-posting tokens NOW over a dedicated Tor socket, resolving `true` when
+   * at least one token landed. Provided by the host (which owns the Tor manager). The runtime calls
+   * it as a transparent last resort when a blind-eligible write (post/vote/comment/voice) finds the
+   * wallet empty, so the anti-spam token machinery stays invisible: the user never sees a
+   * "draw tokens" prompt and is never blocked — the write just waits for the auto top-up. Absent in
+   * tests / non-blind builds (the write then surfaces the exhaustion as before).
+   */
+  drawTokensNow?: () => Promise<boolean>;
 }
 
 export interface AppSnapshot {
@@ -980,13 +989,42 @@ export class AppRuntime {
 
   /** The signer for blind-eligible content (feed posts, comments, reactions, polls, voice). It
    *  posts relay-blind once a community key is loaded, else signs normally. Callers guard on
-   *  this.identity first, so the blind signer is always constructed here. */
+   *  this.identity first, so the blind signer is always constructed here.
+   *
+   *  Wrapped so that an empty wallet NEVER blocks or surfaces to the user: if the blind signer throws
+   *  BlindTokensExhausted, we transparently draw a fresh batch (host-provided drawTokensNow) and retry
+   *  once. Drawing is normally proactive (on connect/foreground), so this on-demand path is a rare
+   *  safety net — but it's what makes the anti-spam token an invisible background detail rather than a
+   *  "draw tokens" prompt. If no draw capability is wired or the draw fails, the original error
+   *  propagates (tests / offline). */
   private get feedSigner(): Signer {
-    return (this.contentSigner ?? this.identity)!;
+    const inner = (this.contentSigner ?? this.identity)!;
+    const drawNow = this.deps.drawTokensNow;
+    // Only the blind signer can exhaust tokens; plain npub signing (no contentSigner) never does.
+    if (!this.contentSigner || !drawNow) return inner;
+    return {
+      sign: async unsigned => {
+        try {
+          return await inner.sign(unsigned);
+        } catch (e) {
+          if (!(e instanceof BlindTokensExhausted)) throw e;
+          // Top up behind the scenes, then retry exactly once. A second exhaustion (draw yielded
+          // nothing — offline, or the organizer's per-epoch cap is genuinely hit) propagates.
+          const drew = await drawNow();
+          if (!drew) throw e;
+          return inner.sign(unsigned);
+        }
+      },
+    };
   }
 
-  /** How many blind posting tokens to draw per top-up. */
-  private static readonly DRAW_BATCH = 20;
+  /**
+   * How many blind posting tokens to draw per top-up. Deliberately generous: every post, comment,
+   * AND reaction/vote spends one token, so an active member burns them fast, and the whole point is
+   * that a well-meaning user never notices the wallet. Kept at or below the organizer's per-epoch cap
+   * (a larger request is clamped/rejected there).
+   */
+  private static readonly DRAW_BATCH = 100;
 
   /**
    * Fill the blind-posting wallet for the current epoch by drawing tokens from the organizer over

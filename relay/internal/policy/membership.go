@@ -72,6 +72,9 @@ type Membership struct {
 
 	mu         sync.RWMutex
 	organizers map[string]struct{} // privileged keys exempt from the membership gate; guarded by mu
+	// bytesPerToken drives weight-priced tokens (0 = disabled, one token per event). Guarded by mu
+	// so it can be hot-reloaded (SetBytesPerToken) alongside the organizer set.
+	bytesPerToken int
 }
 
 func NewMembership(issuers []*rsa.PublicKey, store membership.Store, kinds []int, minPoW, enrollPoW int) *Membership {
@@ -105,6 +108,18 @@ func (m *Membership) SetOrganizers(pubkeys []string) {
 
 // UpdateOrganizers is an alias for SetOrganizers used on SIGHUP hot-reload.
 func (m *Membership) UpdateOrganizers(pubkeys []string) { m.SetOrganizers(pubkeys) }
+
+// SetBytesPerToken sets the weight-pricing rate (see config.BytesPerToken): a blind post must carry
+// one token per bytesPerToken of chargeable weight, floored at one. 0 disables weight-pricing (one
+// token per event). Safe to call at construction and on hot-reload.
+func (m *Membership) SetBytesPerToken(n int) {
+	m.mu.Lock()
+	m.bytesPerToken = n
+	m.mu.Unlock()
+}
+
+// UpdateBytesPerToken is an alias used on SIGHUP hot-reload.
+func (m *Membership) UpdateBytesPerToken(n int) { m.SetBytesPerToken(n) }
 
 // enrollDifficulty is the PoW required on the credential-exchange mailbox kinds. A typically
 // lower bar than DMs so a phone can mine an enrollment request in pure JS; falls back to the
@@ -205,27 +220,77 @@ func (m *Membership) handleBlindPost(event *nostr.Event) (reject bool, msg strin
 	if _, ok := m.kinds[event.Kind]; !ok {
 		return true, fmt.Sprintf("blocked: event kind %d not permitted", event.Kind)
 	}
-	cred, ok := extractCredential(event)
-	if !ok {
+	m.mu.RLock()
+	bytesPerToken := m.bytesPerToken
+	m.mu.RUnlock()
+	need := TokenCost(event, bytesPerToken)
+
+	creds := extractCredentials(event)
+	if len(creds) == 0 {
 		return true, "blocked: malformed blind-post token"
 	}
-	if !membership.VerifyAny(m.issuers, cred) {
-		return true, "blocked: invalid blind-post token"
+	// Verify EVERY presented (token, sig) pair — a forged pair ANYWHERE is a hard reject, so an
+	// attacker can't pad `need` with junk. Collect the DISTINCT valid token ids: a token repeated to
+	// fake the count is deduped here, so it can pay for exactly one unit of weight, never N. This
+	// dedup + the all-or-nothing SpendAll below is what makes "pay by size" un-gameable.
+	ids := make([]string, 0, len(creds))
+	seen := make(map[string]struct{}, len(creds))
+	for _, cred := range creds {
+		if !membership.VerifyAny(m.issuers, cred) {
+			return true, "blocked: invalid blind-post token"
+		}
+		id := membership.TokenID(cred.Token)
+		if _, dup := seen[id]; dup {
+			continue // the same valid token twice counts once toward the cost
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
 	}
-	id := membership.TokenID(cred.Token)
-	if m.store.IsSpent(id) {
-		return true, "blocked: token already spent"
+	if len(ids) < need {
+		return true, fmt.Sprintf("blocked: event needs %d tokens, has %d", need, len(ids))
 	}
-	// Spend re-checks spent-ness under its write lock and returns ErrTokenSpent if it lost the race
-	// with a concurrent post spending the same token — treat that as a double-spend rejection, not
-	// a server error, so the token is honored exactly once even when khatru serves both concurrently.
-	if err := m.store.Spend(id); err != nil {
+	// Spend exactly `need` distinct tokens, all-or-nothing: a concurrent double-spend of ANY of them
+	// rejects the whole event (none consumed), so a token is still honored exactly once even when
+	// khatru serves concurrent posts. Extra distinct tokens beyond `need` are left unspent.
+	if err := m.store.SpendAll(ids[:need]); err != nil {
 		if errors.Is(err, membership.ErrTokenSpent) {
 			return true, "blocked: token already spent"
 		}
 		return true, "error: could not record token"
 	}
 	return false, ""
+}
+
+// extractCredentials returns every (stiq_token, stiq_sig) pair carried by the event, paired
+// positionally (the i-th token with the i-th sig). A weight-priced event carries N pairs; a plain
+// post carries one. Each pair is verified in handleBlindPost — a wrong pairing simply fails
+// verification, so positional pairing needs no cross-check here.
+func extractCredentials(event *nostr.Event) []membership.Credential {
+	var tokens, sigs [][]byte
+	for _, tag := range event.Tags {
+		if len(tag) < 2 {
+			continue
+		}
+		switch tag[0] {
+		case tagToken:
+			if b, err := base64.StdEncoding.DecodeString(tag[1]); err == nil {
+				tokens = append(tokens, b)
+			}
+		case tagSig:
+			if b, err := base64.StdEncoding.DecodeString(tag[1]); err == nil {
+				sigs = append(sigs, b)
+			}
+		}
+	}
+	n := len(tokens)
+	if len(sigs) < n {
+		n = len(sigs)
+	}
+	creds := make([]membership.Credential, 0, n)
+	for i := 0; i < n; i++ {
+		creds = append(creds, membership.Credential{Token: tokens[i], Signature: sigs[i]})
+	}
+	return creds
 }
 
 // hasToken reports whether the event carries a per-post anti-spam token tag. The kind-9011

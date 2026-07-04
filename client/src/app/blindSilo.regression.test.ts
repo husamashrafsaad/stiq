@@ -225,3 +225,82 @@ describe('blind posting × multi-community silo — defect regressions', () => {
     runtime.dispose();
   });
 });
+
+describe('empty wallet never blocks a post — transparent on-demand token draw', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  /** A runtime whose drawTokensNow is built from its own secure store (so a draw can seed the wallet). */
+  function runtimeWithDraw(makeDraw: (secure: InMemorySecureStorage) => () => Promise<boolean>) {
+    const secure = new InMemorySecureStorage();
+    const stores = new Map<string, EventStore>();
+    const makeStore = async (cid: string | null): Promise<EventStore> => {
+      const key = cid ?? '__none__';
+      let s = stores.get(key);
+      if (!s) { s = new InMemoryEventStore(); stores.set(key, s); }
+      return s;
+    };
+    const published: Event[] = [];
+    const runtime = new AppRuntime({
+      secureStorage: secure,
+      store: new SwappableEventStore(new InMemoryEventStore()),
+      createStore: makeStore,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async (e: Event) => { published.push(e); return {accepted: true, message: 'ok'}; },
+      drawTokensNow: makeDraw(secure),
+    });
+    return {runtime, published};
+  }
+
+  it('draws on demand when the wallet is empty at post time, then posts BLIND (no error, no prompt)', async () => {
+    let drawCalls = 0;
+    const {runtime, published} = runtimeWithDraw(secure => async () => {
+      drawCalls++;
+      // Mimic the host topping up the ACTIVE community's wallet over Tor.
+      await new EpochWallet(secure, communityId(RELAY_A)).add(0, [{token: new Uint8Array(32), sig: new Uint8Array(32)}]);
+      return true;
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(v3(RELAY_A, CK_A, ORG_PUB_A)), '1234', '9999');
+    expect(await runtime.submitPin('1234')).toBe('unlocked');
+    expect(await runtime.walletBalance()).toBe(0); // starts empty (nothing drawn yet)
+
+    published.length = 0;
+    await runtime.post('should just work'); // must NOT throw — the runtime tops up behind the scenes
+    expect(drawCalls).toBe(1);
+    const post = published.find(e => e.kind === 1);
+    expect(post).toBeDefined();
+    expect(isBlind(post!)).toBe(true); // went out blind, using the freshly-drawn token
+    runtime.dispose();
+  });
+
+  it('votes also recover via the on-demand draw (every reaction spends a token)', async () => {
+    let drawCalls = 0;
+    const {runtime, published} = runtimeWithDraw(secure => async () => {
+      drawCalls++;
+      await new EpochWallet(secure, communityId(RELAY_A)).add(0, [{token: new Uint8Array(32), sig: new Uint8Array(32)}]);
+      return true;
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(v3(RELAY_A, CK_A, ORG_PUB_A)), '1234', '9999');
+    await runtime.submitPin('1234');
+    published.length = 0;
+    await runtime.vote('some-post-id', 'f'.repeat(64), 'up'); // empty wallet → draws, then reacts blind
+    expect(drawCalls).toBe(1);
+    const reaction = published.find(e => e.kind === 7);
+    expect(reaction).toBeDefined();
+    expect(isBlind(reaction!)).toBe(true);
+    runtime.dispose();
+  });
+
+  it('propagates the exhaustion when the on-demand draw cannot refill (offline / cap hit)', async () => {
+    const {runtime} = runtimeWithDraw(() => async () => false); // draw yields nothing
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(v3(RELAY_A, CK_A, ORG_PUB_A)), '1234', '9999');
+    await runtime.submitPin('1234');
+    // post() rejects so the composer can frame it as a transient hiccup — never a "draw tokens" prompt.
+    await expect(runtime.post('nope')).rejects.toThrow();
+    runtime.dispose();
+  });
+});

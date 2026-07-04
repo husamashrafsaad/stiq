@@ -50,6 +50,23 @@ describe('EpochWallet', () => {
     expect(await w.spend()).toBeNull();
   });
 
+  it('spendMany takes N tokens FIFO, all-or-nothing', async () => {
+    const w = new EpochWallet(new InMemoryStorage());
+    await w.draw(1, 5, countingMint());
+
+    const three = await w.spendMany(3);
+    expect(three).toHaveLength(3);
+    expect(three!.map(t => t.token[0])).toEqual([0, 1, 2]); // oldest three, in order
+    expect(await w.count()).toBe(2);
+
+    // Asking for more than held spends NONE (all-or-nothing, mirrors the relay's SpendAll).
+    expect(await w.spendMany(3)).toBeNull();
+    expect(await w.count()).toBe(2); // unchanged
+
+    expect(await w.spendMany(0)).toEqual([]); // zero is a no-op
+    expect(await w.count()).toBe(2);
+  });
+
   it('persists across instances (survives app restart)', async () => {
     const storage = new InMemoryStorage();
     await new EpochWallet(storage).draw(2, 4, countingMint());
