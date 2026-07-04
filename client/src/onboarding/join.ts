@@ -21,6 +21,7 @@
 import {bytesToBase64, base64ToBytes} from '../util/base64';
 import {isOnionWsUrl} from '../util/onion';
 import type {Community} from './community';
+import {isValidAuthKeyBase32} from '../tor/onionAuth';
 import {encodeTagPolicy, parseTagPolicy} from '../feed/tagPolicy';
 
 export const JOIN_PREFIX = 'stiq:join:';
@@ -79,6 +80,9 @@ interface JoinJson {
   tp?: {ct?: string[]; pin?: boolean; mem?: boolean};
   /** Shared community key (base64) — lets the member attribute blind posts. Absent for legacy. */
   ck?: string;
+  /** Shared Tor v3 onion client-auth key (base32) — reach credential for an auth-gated relay onion
+   *  (lever 2). Absent for a public onion. */
+  oa?: string;
 }
 
 interface TextCodec {
@@ -125,6 +129,9 @@ export function encodeJoinCode(j: JoinCode): string {
   }
   if (j.community.communityKey) {
     json.ck = j.community.communityKey;
+  }
+  if (j.community.onionAuthKey) {
+    json.oa = j.community.onionAuthKey;
   }
   const b64 = bytesToBase64(utf8Encode(JSON.stringify(json)));
   return `${JOIN_PREFIX}${JOIN_VERSION}:${toBase64Url(b64)}`;
@@ -204,6 +211,10 @@ export function parseJoinCode(text: string): JoinResult {
   // Shared community key (base64) — lets the member attribute blind posts (relay stays blind).
   if (typeof json.ck === 'string' && json.ck) {
     community.communityKey = json.ck;
+  }
+  // Shared onion client-auth key (base32) — reach credential for an auth-gated relay onion.
+  if (typeof json.oa === 'string' && isValidAuthKeyBase32(json.oa)) {
+    community.onionAuthKey = json.oa;
   }
   return {ok: true, join: {community, inviteCode}};
 }

@@ -33,6 +33,18 @@ export interface TorStartConfig {
   socksPort: number;
   /** App-private directory for Tor's state. */
   dataDir?: string;
+  /**
+   * v3 onion client authorization to REACH a members-only relay onion (lever 2). When present, the
+   * native module writes `<onionHost>.auth_private` into a ClientOnionAuthDir and adds the torrc
+   * line before boot, so Tor can resolve the auth-gated descriptor. Absent → a public onion (no
+   * auth). See ./onionAuth.
+   */
+  onionAuth?: {
+    /** Relay onion host WITHOUT the `.onion` suffix (the 56-char v3 base32 address). */
+    onionHost: string;
+    /** Community shared x25519 client-auth PRIVATE key, unpadded uppercase base32 (52 chars). */
+    privKeyBase32: string;
+  };
 }
 
 /**

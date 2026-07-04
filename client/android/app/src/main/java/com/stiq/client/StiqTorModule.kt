@@ -337,7 +337,24 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 if (transport != "direct" && (bridgeLines == null || bridgeLines.size() == 0)) {
                     throw IllegalArgumentException("bridgeLines is required for $transport")
                 }
-                val torrc = buildTorrc(transport, ptPort, torDataDir.absolutePath, bridgeLines)
+
+                // v3 onion client authorization (lever 2): if the community provisioned a shared
+                // reach credential, materialize <onion_auth>/<host>.auth_private BEFORE boot so Tor
+                // can resolve the members-only relay's auth-gated descriptor. The JS layer
+                // (src/tor/onionAuth.ts) has already validated the host + key shape.
+                val onionAuthDir: String? = config.getMap("onionAuth")?.let { auth ->
+                    val host = auth.getString("onionHost")
+                    val key = auth.getString("privKeyBase32")
+                    if (host.isNullOrBlank() || key.isNullOrBlank()) {
+                        null
+                    } else {
+                        val dir = File(torServiceDir, "onion_auth").also { it.mkdirs(); it.setReadable(false, false); it.setReadable(true, true); it.setExecutable(true, true) }
+                        File(dir, "$host.auth_private").writeText("$host:descriptor:x25519:$key\n")
+                        dir.absolutePath
+                    }
+                }
+
+                val torrc = buildTorrc(transport, ptPort, torDataDir.absolutePath, bridgeLines, onionAuthDir)
                 File(torServiceDir, "torrc").writeText(torrc)
 
                 // Start monitoring the control socket BEFORE binding (it waits for the socket
@@ -542,8 +559,15 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         ptPort: Int,
         dataDir: String,
         bridgeLines: ReadableArray?,
+        onionAuthDir: String?,
     ): String = buildString {
         appendLine("DataDirectory $dataDir")
+        // v3 onion client authorization (lever 2): point Tor at the dir holding the community's
+        // <host>.auth_private credential so it can resolve the members-only relay's auth-gated
+        // descriptor. Absent → a public onion, unchanged. See src/tor/onionAuth.ts.
+        if (onionAuthDir != null) {
+            appendLine("ClientOnionAuthDir $onionAuthDir")
+        }
         // 'auto' lets Tor pick a free ephemeral port instead of a fixed 9050. Critical on a
         // device where the app is cloned (Samsung Dual Messenger / Secure Folder): all app
         // copies share the 127.0.0.1 namespace, so a hardcoded 9050 means the second copy's

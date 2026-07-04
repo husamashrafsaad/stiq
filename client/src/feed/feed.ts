@@ -22,6 +22,7 @@ import type {GradientStore} from '../profile/gradientIdentity';
 import type {GradientSpec} from '../media/gradient';
 import {parseVoiceMessage, type VoiceMessage} from './voice';
 import {resolveAuthor, resolveAuthorPubkey} from '../blind/identity';
+import {resolveContent, isSealedContent, contentLockState} from '../blind/blindPost';
 
 export interface FeedItem {
   id: string;
@@ -62,6 +63,9 @@ export interface FeedItem {
   contentWarning?: string;
   /** Present when the event is a NIP-A0 voice message (kind 1222). Drives the voice player. */
   voice?: VoiceMessage;
+  /** True when this post's body is sealed under a content epoch key this device hasn't unlocked.
+   * The body (and any media) is withheld and the UI offers to spend a read-token to unlock it. */
+  locked?: boolean;
 }
 
 export interface ModeratedLogItem {
@@ -148,6 +152,15 @@ export function toFeedItem(
   // throwaway signer). resolveAuthorPubkey returns the real npub for a decrypted blind post and
   // event.pubkey for everything else, so non-blind posts are unaffected.
   const authorPubkey = resolveAuthorPubkey(event);
+  // Members-only body: a sealed post's content lives as NIP-44 ciphertext until its epoch is
+  // unlocked. Resolve it up front so every content-derived field (image, voice, name header) reads
+  // PLAINTEXT — never ciphertext. When still locked, the body is withheld (empty) and media is
+  // suppressed so nothing leaks; the `locked` flag drives the unlock affordance. Plaintext posts
+  // (the dark-ship default) pass through with viewEvent === event.
+  const sealed = isSealedContent(event);
+  const resolved = resolveContent(event);
+  const locked = sealed && resolved.locked;
+  const viewEvent = sealed ? {...event, content: locked ? '' : resolved.text} : event;
   // `identifier` (a nip19 bech32 nevent encode) is read ONLY when the user taps share/copy-link
   // (PostCard/MainScreen handlers), never during list render — yet the cold-start buildFeed computed
   // it eagerly for EVERY visible post. Make it a memoized lazy getter so the first feed paint skips N
@@ -168,17 +181,19 @@ export function toFeedItem(
     summary: extractSummary(event),
     label: extractLabel(event),
     // Strip the relay-blind display-name header so it never leaks into body text / search.
-    content: decodeNameHeader(event.content).text,
+    content: decodeNameHeader(viewEvent.content).text,
     tags: postTags(event),
     createdAt: event.created_at,
     score,
     commentCount,
     myVote,
-    imageUrl: extractImageUrl(event),
-    images: imageMetaFromEvent(event),
+    // Withhold media on a locked post — imeta/URLs would otherwise leak from the plaintext tags.
+    imageUrl: locked ? undefined : extractImageUrl(viewEvent),
+    images: locked ? undefined : imageMetaFromEvent(event),
     voteTimestamps,
-    voice: parseVoiceMessage(event) ?? undefined,
+    voice: locked ? undefined : parseVoiceMessage(viewEvent) ?? undefined,
     contentWarning: event.tags.find(t => t[0] === 'content-warning')?.[1],
+    ...(locked ? {locked: true} : {}),
   };
 }
 
@@ -273,7 +288,8 @@ export function buildFeed(
       const modLabel = modOverlay?.modLabels.get(post.id);
 
       const gradKey = gradient ? `${gradient.type}${gradient.angle}${gradient.stops.join('')}` : '';
-      const key = `${scored.score}|${commentCount ?? ''}|${myVote ?? ''}|${name ?? ''}|${gradKey}|${modLabel ?? ''}`;
+      // Lock state is part of the key so unlocking a sealed post's epoch (L→u) rebuilds its card.
+      const key = `${scored.score}|${commentCount ?? ''}|${myVote ?? ''}|${name ?? ''}|${gradKey}|${modLabel ?? ''}|${contentLockState(post)}`;
       const cached = _itemCache.get(post.id);
       if (cached && cached.key === key) {
         return cached.item;

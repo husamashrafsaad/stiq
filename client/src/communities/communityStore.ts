@@ -39,6 +39,13 @@ export interface EnrolledCommunity {
    * for v1/v2 communities. Consumed by the blind-posting layer (branch claude/unruffled-ritchie).
    */
   communityKey?: string;
+  /**
+   * Shared Tor v3 onion client-auth key (base32), community-code v4 only. The reach credential every
+   * member's device uses to resolve/connect the auth-gated relay onion (lever 2). Persisted per
+   * community (secure store) so it survives a switch; absent for a public onion. Consumed by the
+   * Tor manager wiring (see ../tor/onionAuth deriveOnionAuth / getActiveOnionAuth).
+   */
+  onionAuthKey?: string;
   /** Tag policy set by the organizer (embedded in the join code; updated live via kind-30078). */
   tagPolicy?: TagPolicy;
   /** Organizer-defined post labels (updated live via kind-30078 d=stiq:labels). */
@@ -102,6 +109,7 @@ export function toEnrolledCommunity(c: Community): EnrolledCommunity {
   if (c.name !== undefined) out.name = c.name;
   if (c.organizerLabel !== undefined) out.organizerLabel = c.organizerLabel;
   if (c.communityKey !== undefined) out.communityKey = c.communityKey;
+  if (c.onionAuthKey !== undefined) out.onionAuthKey = c.onionAuthKey;
   if (c.tagPolicy !== undefined) out.tagPolicy = c.tagPolicy;
   return out;
 }
@@ -161,6 +169,10 @@ export class CommunityStore {
       // explicit `communityKey: undefined`.
       if (community.communityKey === undefined && existing.communityKey !== undefined) {
         merged.communityKey = existing.communityKey;
+      }
+      // Same defence for the onion-auth reach credential — never let an incoming record erase it.
+      if (community.onionAuthKey === undefined && existing.onionAuthKey !== undefined) {
+        merged.onionAuthKey = existing.onionAuthKey;
       }
       list[idx] = merged;
     }

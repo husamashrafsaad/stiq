@@ -22,6 +22,15 @@ UseBridges 1
 Bridge {{BRIDGE_LINE_1}}
 # Bridge {{BRIDGE_LINE_2}} ...
 
+# [native] v3 onion client authorization (lever 2 — npub-blind relay-reach restriction).
+#          Present ONLY when the community code carried a shared onion-auth key (community-code v4).
+#          The native module writes {{ONION_AUTH_DIR}}/<host>.auth_private containing the single line
+#          `<host>:descriptor:x25519:<BASE32 privkey>` (see src/tor/onionAuth.ts) and adds:
+# ClientOnionAuthDir {{ONION_AUTH_DIR}}
+#          Without it a non-member who only knows the .onion address cannot resolve the descriptor,
+#          so cannot connect at all. The whole community shares one keypair, so reach stays
+#          npub-blind (the relay never learns which member connected).
+
 # Quietness on the client side too: do not write verbose logs to disk.
 Log err stderr
 SafeLogging 1

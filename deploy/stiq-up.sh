@@ -52,6 +52,16 @@ GO_VERSION="${STIQ_GO_VERSION:-1.24.4}" # Go to install if the relay must be bui
 DASHBOARD_ONION="${DASHBOARD_ONION:-1}"
 ORG_PASSWORD="${STIQ_ORG_PASSWORD:-}"   # dashboard login password; generated if empty when onion on
 
+# Members-only relay reach (lever 2 — npub-blind relay-reach restriction). When 1, the RELAY onion
+# is provisioned with Tor v3 client authorization: its descriptor is published encrypted to a shared
+# community auth key, so an outsider who only learns the .onion address cannot connect at all. The
+# shared auth private key is emitted into the v4 community code every member holds.
+#   ⚠ OPT-IN / SHIP DARK (default 0): enabling this LOCKS OUT any client that isn't yet carrying the
+#   auth key. Flip to 1 ONLY after the app rollout (community-code v4 + ClientOnionAuthDir) has
+#   reached your members, then reissue the join code. Rotating it re-locks removed members' reach.
+RELAY_ONION_AUTH="${RELAY_ONION_AUTH:-0}"
+RELAY_AUTH_DIR="${ORG_DIR}/relay_auth"  # community onion-auth private key (0600), when RELAY_ONION_AUTH=1
+
 PREFIX="/opt/stiq"                      # everything the organizer needs, co-located here
 ORG_DIR="${PREFIX}/organizer"           # the issuer/ tree (dashboard + keys)
 CLIENT_DIR="${PREFIX}/client"           # node_modules the organizer imports (../client/node_modules)
@@ -242,11 +252,44 @@ HiddenServicePort 22 127.0.0.1:22
 SSHBLK
 fi
 
+# --- Members-only relay reach: Tor v3 client authorization on the RELAY onion (lever 2) ----------
+# Provision a SHARED community client-auth keypair, drop its PUBLIC key into the relay HS dir's
+# authorized_clients/, and carry the PRIVATE key into the v4 community code (via the organizer env
+# below). Presence of any authorized_clients/*.auth makes tor enforce auth on the relay onion.
+RELAY_AUTH_PRIV_B32=""
+if [[ "$RELAY_ONION_AUTH" == "1" ]]; then
+  say "Provisioning members-only relay reach (Tor v3 client-auth on the relay onion)..."
+  install -d -o stiq -g stiq -m 0700 "$RELAY_AUTH_DIR"
+  # Persist the community auth private key so re-runs keep the SAME key (reissuing the join code is
+  # a member-facing event; don't churn it on every deploy). Delete this file to rotate reach.
+  RELAY_AUTH_KEY="${RELAY_AUTH_DIR}/community_priv.pem"
+  if [[ ! -f "$RELAY_AUTH_KEY" ]]; then
+    openssl genpkey -algorithm x25519 -out "$RELAY_AUTH_KEY" 2>/dev/null
+    chown stiq:stiq "$RELAY_AUTH_KEY"; chmod 600 "$RELAY_AUTH_KEY"
+  fi
+  # Raw 32-byte keys are the tail of the DER encodings; Tor wants unpadded uppercase base32 (52 ch).
+  RELAY_AUTH_PRIV_B32="$(openssl pkey -in "$RELAY_AUTH_KEY" -outform DER 2>/dev/null        | tail -c 32 | base32 | tr -d '=')"
+  RELAY_AUTH_PUB_B32="$(openssl pkey -in "$RELAY_AUTH_KEY" -pubout -outform DER 2>/dev/null | tail -c 32 | base32 | tr -d '=')"
+  [[ "${#RELAY_AUTH_PRIV_B32}" -eq 52 && "${#RELAY_AUTH_PUB_B32}" -eq 52 ]] \
+    || die "relay client-auth key derivation produced wrong length (priv=${#RELAY_AUTH_PRIV_B32} pub=${#RELAY_AUTH_PUB_B32}, expected 52)."
+  # Pre-create the authorized_clients entry. Tor generates/keeps the onion keys in this dir and
+  # enforces auth from authorized_clients/*.auth. (One shared entry → npub-blind collective reach.)
+  mkdir -p "${TOR_HS_DIR}/authorized_clients"
+  printf 'descriptor:x25519:%s\n' "$RELAY_AUTH_PUB_B32" > "${TOR_HS_DIR}/authorized_clients/community.auth"
+  chmod 600 "${TOR_HS_DIR}/authorized_clients/community.auth"
+  say "  relay reach is now members-only — reissue the v4 join code to your members."
+else
+  # Opt-out (default): make sure no stale authorized_clients entry keeps the onion locked after a
+  # deliberate rollback to a public onion.
+  rm -f "${TOR_HS_DIR}/authorized_clients/community.auth" 2>/dev/null || true
+fi
+
 # Assert the relay HS dir is tor-owned and 0700 (tor refuses to load a HiddenServiceDir that is
 # group/other-accessible). Heals any permission drift before the restart below brings it up.
 if [[ -d "${TOR_HS_DIR}" ]]; then
   chown -R "${TOR_USER}:${TOR_USER}" "${TOR_HS_DIR}" 2>/dev/null || true
   chmod 700 "${TOR_HS_DIR}" 2>/dev/null || true
+  [[ -d "${TOR_HS_DIR}/authorized_clients" ]] && chmod 700 "${TOR_HS_DIR}/authorized_clients" 2>/dev/null || true
 fi
 
 # --- Dashboard onion with v3 client authorization (optional) --------------------------------
@@ -446,6 +489,9 @@ WorkingDirectory=${ORG_DIR}
 Environment=RELAY_WS=ws://127.0.0.1:3334
 # The community's own onion (shown in join/community codes).
 Environment=STIQ_RELAY_ONION=${RELAY_ONION_WS}
+# Shared Tor v3 onion client-auth PRIVATE key (lever 2), emitted into the v4 community code so a
+# member's device can REACH the auth-gated relay onion. Empty unless RELAY_ONION_AUTH=1.
+Environment=STIQ_ONION_AUTH_KEY=${RELAY_AUTH_PRIV_B32}
 # NIP-13 difficulty mined on enroll responses — MUST equal the relay's enroll_pow and the client.
 Environment=STIQ_ENROLL_POW=${ENROLL_POW}
 # Dashboard binds loopback only; a Tor onion (with client auth) or SSH tunnel fronts it.

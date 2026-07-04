@@ -21,11 +21,13 @@
 import {generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
 import type {UnsignedEvent} from '../keys/keystore';
 import {decodeGradientHeader, decodeNameHeader} from '../profile/displayName';
+import {encryptForSpace} from '../channels/groupCrypto';
 import {getActiveCommunityKey} from './communityKey';
+import {getWriteContentKey} from './contentKey';
 import {buildAttribution} from './attribution';
 import {assembleBlindEvent} from './blindPost';
 import {tokenCost, getBytesPerToken} from './tokenCost';
-import {TAG_ATTR} from './protocol';
+import {TAG_ATTR, TAG_ENC, ENC_NIP44, TAG_KE} from './protocol';
 import type {EpochWallet} from './wallet';
 
 /** Thrown when the community is blind but the wallet has no tokens left to spend. */
@@ -64,6 +66,19 @@ export class BlindSigner {
     const clean: UnsignedEvent = {...unsigned, content: text};
     const meta = {...(name ? {name} : {}), ...(gradient ? {gradient} : {})};
 
+    // Seal the BODY under the current content epoch key when the community provisions one, so the
+    // relay/host (and anyone who merely reaches the relay) sees ciphertext, not the post text. The
+    // attribution is a SEPARATE key (always member-readable), so authorship survives even when the
+    // reader hasn't unlocked this epoch. Ships dark: no content key → plaintext, unchanged.
+    const wk = getWriteContentKey();
+    const sealed: UnsignedEvent = wk
+      ? {
+          ...clean,
+          content: encryptForSpace(clean.content, wk.key),
+          tags: [...clean.tags, [TAG_ENC, ENC_NIP44], [TAG_KE, String(wk.epoch)]],
+        }
+      : clean;
+
     // Fresh per-post signing key. It becomes the event's public pubkey, so it is NOT secret material
     // and is safe to generate outside the keystore guard.
     const throwaway = generateSecretKey();
@@ -73,11 +88,12 @@ export class BlindSigner {
     const attr = await this.deps.useSecretKey(sk =>
       buildAttribution(sk, throwawayPub, communityKey, meta),
     );
-    // Weight-priced cost over EXACTLY what the relay charges: clean content + all non-token tags,
-    // INCLUDING the attribution. bytesPerToken=0 (default) → exactly one token (ships dark).
-    const need = tokenCost(clean.content, [...clean.tags, [TAG_ATTR, attr]], getBytesPerToken());
+    // Weight-priced cost over EXACTLY what the relay charges: the wire content (ciphertext when
+    // sealed) + all non-token tags, INCLUDING the attribution. bytesPerToken=0 (default) → exactly
+    // one token (ships dark).
+    const need = tokenCost(sealed.content, [...sealed.tags, [TAG_ATTR, attr]], getBytesPerToken());
     const tokens = await this.wallet.spendMany(need);
     if (!tokens) throw new BlindTokensExhausted();
-    return assembleBlindEvent(clean, tokens, throwaway, attr);
+    return assembleBlindEvent(sealed, tokens, throwaway, attr);
   }
 }

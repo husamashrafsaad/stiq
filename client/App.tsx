@@ -24,7 +24,7 @@ const requestNewTorCircuit = (): void => {
   }
 };
 import {ErrorBoundary} from './src/app/ErrorBoundary';
-import {createTorManager} from './src/tor';
+import {createTorManager, getActiveOnionAuth} from './src/tor';
 import type {ConnectionState} from './src/connection';
 import {AppShell} from './src/app';
 import {StiqAlertHost} from './src/ui/StiqAlert';
@@ -250,7 +250,14 @@ function App(): React.JSX.Element {
     // Default per-attempt deadline (used by the cold bridge attempts). 90s: long enough for a
     // live bridge to load the consensus, short enough that a dead-bridge stall fails fast and
     // we retry instead of hanging for minutes.
-    const manager = createTorManager({transport: 'webtunnel', bootstrapTimeoutMs: 90_000});
+    // resolveOnionAuth is pulled at each connect so the manager always reaches the ACTIVE
+    // community's onion (lever 2). Null until a members-only (community-code v4) community is
+    // active, so a public onion is unaffected.
+    const manager = createTorManager({
+      transport: 'webtunnel',
+      bootstrapTimeoutMs: 90_000,
+      resolveOnionAuth: () => getActiveOnionAuth(),
+    });
 
     // Bind the media service to this manager so images and links fetch over Tor (never the OS
     // network stack). Torn down on unmount so a stale manager can't be used.
