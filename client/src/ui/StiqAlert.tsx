@@ -73,8 +73,14 @@ export function installStiqAlert(): void {
  * The single always-mounted dialog surface. Renders the front of the queue as a STIQ-styled modal.
  * Mount once, high in the tree (App root), so alerts float above every screen.
  */
-export function StiqAlertHost(): React.JSX.Element | null {
+export function StiqAlertHost(): React.JSX.Element {
   const [, force] = useState(0);
+  const req = queue[0];
+  // Retain the last request so the fade-out still renders content after the queue drains. The Modal
+  // stays mounted at ALL times and is driven by `visible`: Android presents a Modal only on a
+  // `visible` false→true transition, so a conditionally-mounted `<Modal visible>` (returning null
+  // when idle) frequently never appears — the same bug fixed in GuideAndLog's detail sheet.
+  const [lastReq, setLastReq] = useState<AlertRequest | undefined>(req);
   useEffect(() => {
     const rerender = (): void => force(n => n + 1);
     listeners.add(rerender);
@@ -82,55 +88,67 @@ export function StiqAlertHost(): React.JSX.Element | null {
       listeners.delete(rerender);
     };
   }, []);
+  useEffect(() => {
+    if (req) setLastReq(req);
+  }, [req]);
 
-  const req = queue[0];
-  if (!req) return null;
+  const shown = req ?? lastReq;
 
   const choose = (btn: AlertButton): void => {
+    if (!req) return; // ignore taps landing during the fade-out after the queue drained
     shift();
     btn.onPress?.();
   };
   const onDismiss = (): void => {
-    if (req.options?.cancelable === false) return;
+    if (!req || req.options?.cancelable === false) return;
     shift();
     req.options?.onDismiss?.();
   };
 
   // Stack vertically for 3+ buttons or long labels; otherwise a tidy side-by-side row.
-  const stack = req.buttons.length > 2 || req.buttons.some(b => (b.text?.length ?? 0) > 11);
+  const stack =
+    !!shown &&
+    (shown.buttons.length > 2 || shown.buttons.some(b => (b.text?.length ?? 0) > 11));
 
   return (
-    <Modal visible transparent animationType="fade" statusBarTranslucent onRequestClose={onDismiss}>
-      <View style={s.backdrop}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={onDismiss} accessibilityLabel="dismiss-dialog" />
-        <View style={s.card}>
-          <Text style={s.title}>{req.title}</Text>
-          {req.message ? <Text style={s.message}>{req.message}</Text> : null}
-          <View style={[s.actions, stack && s.actionsStack]}>
-            {req.buttons.map((b, i) => {
-              const isPrimary = b.style !== 'cancel' && b.style !== 'destructive';
-              return (
-                <Pressable
-                  key={`${b.text ?? 'ok'}-${i}`}
-                  style={[s.btn, stack ? s.btnStack : s.btnRow, isPrimary && s.btnPrimary]}
-                  hitSlop={4}
-                  accessibilityRole="button"
-                  onPress={() => choose(b)}>
-                  <Text
-                    style={[
-                      s.btnText,
-                      isPrimary && s.btnPrimaryText,
-                      b.style === 'cancel' && s.btnCancelText,
-                      b.style === 'destructive' && s.btnDangerText,
-                    ]}>
-                    {b.text ?? 'OK'}
-                  </Text>
-                </Pressable>
-              );
-            })}
+    <Modal
+      visible={!!req}
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      onRequestClose={onDismiss}>
+      {shown && (
+        <View style={s.backdrop}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={onDismiss} accessibilityLabel="dismiss-dialog" />
+          <View style={s.card}>
+            <Text style={s.title}>{shown.title}</Text>
+            {shown.message ? <Text style={s.message}>{shown.message}</Text> : null}
+            <View style={[s.actions, stack && s.actionsStack]}>
+              {shown.buttons.map((b, i) => {
+                const isPrimary = b.style !== 'cancel' && b.style !== 'destructive';
+                return (
+                  <Pressable
+                    key={`${b.text ?? 'ok'}-${i}`}
+                    style={[s.btn, stack ? s.btnStack : s.btnRow, isPrimary && s.btnPrimary]}
+                    hitSlop={4}
+                    accessibilityRole="button"
+                    onPress={() => choose(b)}>
+                    <Text
+                      style={[
+                        s.btnText,
+                        isPrimary && s.btnPrimaryText,
+                        b.style === 'cancel' && s.btnCancelText,
+                        b.style === 'destructive' && s.btnDangerText,
+                      ]}>
+                      {b.text ?? 'OK'}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
           </View>
         </View>
-      </View>
+      )}
     </Modal>
   );
 }
