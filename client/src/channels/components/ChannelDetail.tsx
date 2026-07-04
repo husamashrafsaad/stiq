@@ -20,7 +20,7 @@ import type {Channel, ChannelMetadata} from '../channels';
 import {buildInviteLink} from '../invite';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
 import {GradientMaker} from '../../ui/GradientMaker';
-import {ReactionPicker} from './ReactionPicker';
+import {ReactionSlots} from './ReactionPicker';
 import {gradientFromSeed, type GradientSpec} from '../../media/gradient';
 import {colors, radius} from '../../ui/theme';
 
@@ -259,9 +259,9 @@ export function ChannelDetail({
               <GradientMaker value={grad} onChange={onGradChange} previewSize={76} />
 
               <Text style={[s.fieldLabel, s.fieldLabelGap]}>Reactions</Text>
-              <ReactionPicker value={reactions} onChange={onReactionsChange} />
+              <ReactionSlots value={reactions} onChange={onReactionsChange} />
               <Text style={s.helper}>
-                Tap the emoji you want as one-tap reactions on every post in this channel. None selected = no reactions.
+                Fill a slot with any emoji to offer it as a one-tap reaction on every post in this channel. Empty slots = no reaction.
               </Text>
             </View>
           )}

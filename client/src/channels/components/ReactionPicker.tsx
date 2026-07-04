@@ -1,13 +1,12 @@
 /**
  * Reaction controls.
  *
- * CHANNELS (public + private channel) configure their allowed one-tap reaction set via
- * {@link ReactionField} — a plain text field where the admin TYPES the emojis they want; whatever
- * they enter becomes the channel's reactions (rendered as one-tap chips on every post card).
+ * CHANNELS (public + private channel) configure their one-tap reaction set via {@link ReactionSlots}
+ * — a row of blank slots the admin fills with any emoji they like (one per slot). The filled slots
+ * become the channel's reactions (rendered as one-tap chips on every post card).
  *
  * GROUPS + DMs don't configure a set — members react with ANY emoji from the ⋯ message menu (see
- * {@link ReactionBar}). {@link ReactionPicker} (tap-to-toggle chips) remains for any surface that
- * still wants a bounded chooser.
+ * {@link ReactionBar}). {@link ReactionField} (free-text emoji entry) remains available too.
  */
 import React, {useState} from 'react';
 import {Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
@@ -109,59 +108,73 @@ export function ReactionBar({
   );
 }
 
-export function ReactionPicker({
+/**
+ * ReactionSlots — the channel reaction control: a fixed row of blank slots, each holding EXACTLY one
+ * emoji. The admin types whatever emoji they want into each slot (any emoji — not a fixed palette to
+ * pick from); the filled slots become the channel's one-tap reaction set. Empty slots are ignored.
+ */
+export function ReactionSlots({
   value,
   onChange,
-  /** Extra emojis already on the space but outside the default palette are shown too, so editing
-   * a space configured elsewhere never silently drops them. */
-  palette = DEFAULT_REACTION_PALETTE,
+  count = 4,
 }: {
   value: string[];
   onChange: (next: string[]) => void;
-  palette?: string[];
+  /** How many slots to offer (default 4). */
+  count?: number;
 }): React.JSX.Element {
-  const selected = new Set(value);
-  // Union of the palette and anything already selected, preserving palette order then extras.
-  const extras = value.filter(e => !palette.includes(e));
-  const all = [...palette, ...extras];
-  const toggle = (emoji: string): void => {
-    if (selected.has(emoji)) onChange(value.filter(e => e !== emoji));
-    else onChange([...value, emoji]);
+  // Positional slots, seeded once from the incoming value (any extras beyond `count` are dropped).
+  // The slots own their layout so an emoji typed into slot 3 STAYS in slot 3 — we only compact to a
+  // dense array when reporting the value upward.
+  const [slots, setSlots] = useState<string[]>(() =>
+    Array.from({length: count}, (_, i) => value[i] ?? ''),
+  );
+  const update = (i: number, raw: string): void => {
+    const emoji = splitEmojis(raw)[0] ?? ''; // clamp to a single grapheme
+    const next = slots.slice();
+    next[i] = emoji;
+    setSlots(next);
+    // Compact + de-dupe so empty slots don't leak through and downstream keys stay unique.
+    const out: string[] = [];
+    for (const e of next) if (e && !out.includes(e)) out.push(e);
+    onChange(out);
   };
   return (
-    <View style={s.row}>
-      {all.map(emoji => {
-        const on = selected.has(emoji);
-        return (
-          <Pressable
-            key={emoji}
-            style={[s.chip, on && s.chipOn]}
-            hitSlop={4}
-            onPress={() => toggle(emoji)}
-            accessibilityLabel={`reaction-emoji-${emoji}`}
-            accessibilityState={{selected: on}}>
-            <Text style={s.emoji}>{emoji}</Text>
-          </Pressable>
-        );
-      })}
+    <View style={s.slots}>
+      {slots.map((emoji, i) => (
+        <TextInput
+          key={i}
+          style={[s.slot, emoji ? s.slotFilled : null]}
+          value={emoji}
+          onChangeText={t => update(i, t)}
+          placeholder="＋"
+          placeholderTextColor={colors.textMuted}
+          autoCapitalize="none"
+          autoCorrect={false}
+          textAlign="center"
+          accessibilityLabel={`reaction-slot-${i + 1}`}
+        />
+      ))}
     </View>
   );
 }
 
 const s = StyleSheet.create({
-  row: {flexDirection: 'row', flexWrap: 'wrap', gap: 8},
-  chip: {
-    minWidth: 40,
-    alignItems: 'center',
-    justifyContent: 'center',
+  // ReactionSlots (channel one-tap reaction slots) — four blank single-emoji fields.
+  slots: {flexDirection: 'row', flexWrap: 'wrap', gap: 10},
+  slot: {
+    width: 54,
+    height: 54,
+    textAlign: 'center',
     backgroundColor: colors.surfaceAlt,
     borderWidth: 1.5,
     borderColor: colors.border,
     borderRadius: radius.md,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
+    color: colors.textPrimary,
+    fontSize: 24,
+    padding: 0,
   },
-  chipOn: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
+  slotFilled: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
   emoji: {fontSize: 20, fontWeight: weight.regular},
   // ReactionField (channel reaction text entry)
   field: {

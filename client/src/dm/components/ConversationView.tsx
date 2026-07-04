@@ -19,6 +19,7 @@ import type {DirectMessage} from '../dm';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {JumpButton} from '../../ui/JumpButton';
+import {BackButton} from '../../ui/BackButton';
 import {useReturnToLatest} from '../../ui/useReturnToLatest';
 import {SearchTimeButton} from '../../ui/SearchTimeButton';
 import {TimeFrameSheet} from '../../ui/TimeFrameSheet';
@@ -239,11 +240,7 @@ export function ConversationView({
     <View style={s.root}>
       {/* Header — back chevron + tappable identity block + ⋯, both open the detail sheet */}
       <View style={s.header}>
-        {onBack && (
-          <Pressable onPress={onBack} hitSlop={8} style={s.backBtn} accessibilityLabel="back">
-            <Text style={s.backChevron}>‹</Text>
-          </Pressable>
-        )}
+        {onBack && <BackButton onPress={onBack} style={s.backBtn} />}
         <Pressable style={s.identity} onPress={openDetail} accessibilityLabel="open-dm-detail">
           <GradientAvatar gradient={peerGradient} seed={npub} size={32} shape="circle" />
           <View style={s.peerText}>

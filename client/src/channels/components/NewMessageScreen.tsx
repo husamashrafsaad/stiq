@@ -9,6 +9,7 @@ import React, {useMemo, useState} from 'react';
 import {FlatList, Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
 import type {GradientSpec} from '../../media/gradient';
 import {GradientAvatar} from '../../ui/GradientAvatar';
+import {BackButton} from '../../ui/BackButton';
 import {colors, ctType, ctRadius, ctWeight} from '../tokens';
 import {shortNpub} from './primitives';
 
@@ -70,9 +71,7 @@ export function NewMessageScreen({
   return (
     <View style={s.root}>
       <View style={s.backBar}>
-        <Pressable onPress={onBack} hitSlop={8} accessibilityLabel="new-message-back">
-          <Text style={s.back}>‹ Channels</Text>
-        </Pressable>
+        <BackButton label="Channels" onPress={onBack} size="sm" style={s.backNav} />
       </View>
 
       <View style={s.head}>
@@ -169,7 +168,7 @@ const s = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
   flex: {flex: 1},
   backBar: {borderBottomWidth: 1, borderBottomColor: colors.border},
-  back: {color: colors.accent, fontSize: 14, fontWeight: ctWeight.semibold, paddingHorizontal: 12, paddingTop: 9, paddingBottom: 8},
+  backNav: {paddingHorizontal: 12, paddingVertical: 8},
   head: {paddingHorizontal: 14, paddingTop: 12, paddingBottom: 6},
   title: {fontSize: 19, fontWeight: ctWeight.bold, color: colors.textPrimary, marginBottom: 10},
   // Segmented toggle

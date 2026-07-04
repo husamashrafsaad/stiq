@@ -25,6 +25,7 @@ import {
 } from 'react-native';
 import {useScrollChrome} from '../../ui/useScrollChrome';
 import {JumpButton} from '../../ui/JumpButton';
+import {BackButton} from '../../ui/BackButton';
 import {safeNpubEncode, shortenNpub} from '../../util/npub';
 import {relTime, relTimeShort} from '../../ui/relTime';
 import {colors, space, radius, type as typeScale, fontSerif, weight} from '../../ui/theme';
@@ -480,7 +481,7 @@ export function MainScreen({
       }
     })();
   }, [onRefreshFeed]);
-  // Multi-select tag filter (AND). Selected tags are kept in selection order and rendered first.
+  // Multi-select tag filter (OR/union). Selected tags are kept in selection order and rendered first.
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
 
   // Persist tag selection across restarts
@@ -1107,11 +1108,7 @@ export function MainScreen({
     if (!openProfile) return null;
     return (
       <View style={[styles.flex, styles.profileOverlay]}>
-        <Pressable style={styles.backBtn} onPress={() => setOpenProfile(null)}>
-          <View style={styles.backRow}>
-            <Text style={styles.backText}>← Back</Text>
-          </View>
-        </Pressable>
+        <BackButton label="Back" onPress={() => setOpenProfile(null)} style={styles.backBtn} />
         <ProfileScreen
           profile={openProfile}
           ideaCount={openProfile.ideaCount}
@@ -1393,10 +1390,7 @@ export function MainScreen({
         {openPost && (
         <View style={[styles.flex, styles.threadOverlay]}>
           <View style={styles.appbar}>
-            <Pressable style={styles.appbarBack} onPress={() => { setOpenPost(null); setReplyTarget(null); }} hitSlop={6}>
-              <Text style={{fontSize: 20, color: colors.accent}}>←</Text>
-              <Text style={styles.appbarBackText}>Back</Text>
-            </Pressable>
+            <BackButton label="Back" onPress={() => { setOpenPost(null); setReplyTarget(null); }} />
             <View style={styles.appbarRight}>
               <Pressable
                 style={styles.jumpBtn}
@@ -1533,6 +1527,14 @@ export function MainScreen({
                           </View>
                         )}
                       </View>
+                      {/* Tags sit under the body — same chip treatment as the article layout. */}
+                      {openPost.tags.length > 0 && (
+                        <View style={styles.pvTags}>
+                          {openPost.tags.map(t => (
+                            <Text key={t} style={styles.pvTag}>{t}</Text>
+                          ))}
+                        </View>
+                      )}
                     </>
                   ) : (
                     <>
