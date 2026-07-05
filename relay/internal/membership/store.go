@@ -15,6 +15,9 @@ import (
 // wins and the loser gets this error — a credential can never mint two accounts.
 var ErrTokenSpent = errors.New("membership: token already spent")
 
+// ErrInvalidEventID rejects retry-safe spending without a signed event identity.
+var ErrInvalidEventID = errors.New("membership: invalid event id")
+
 // Store tracks which tokens have been spent and which npubs are bound. Binding a token is
 // one-shot: a credential can mint exactly one account (PLAN.md §3.3).
 type Store interface {
@@ -35,6 +38,9 @@ type Store interface {
 	// that must carry N tokens cannot satisfy its cost by presenting the SAME token N times (the
 	// duplicate check rejects that), nor can it half-spend on a concurrent double-spend race.
 	SpendAll(tokenIDs []string) error
+	// SpendAllForEvent atomically spends tokens for one signed event. An exact retry with the same
+	// event ID succeeds; reuse by a different event or a partial/duplicate batch fails closed.
+	SpendAllForEvent(tokenIDs []string, eventID string) error
 	// BoundAt returns the unix-second timestamp at which pubkey was bound, and whether a
 	// timestamp is known. A bound member missing a timestamp (e.g. a record persisted before
 	// timestamps were tracked) returns (0, false) — callers must treat that as "old enough" so
@@ -47,8 +53,8 @@ type Store interface {
 type MemStore struct {
 	mu      sync.RWMutex
 	bound   map[string]bool
-	boundAt map[string]int64 // pubkey → unix-second bind time (for newcomer enforcement)
-	spent   map[string]bool  // inline spent set (mu-guarded, JSON-persisted); used when spentDB is nil
+	boundAt map[string]int64  // pubkey → unix-second bind time (for newcomer enforcement)
+	spent   map[string]string // token ID -> owning event ID; empty means strict/legacy spend
 	// spentDB, when set (persistent relay with a DataDir), is the AUTHORITATIVE spent-set: the
 	// unbounded, hot-path spent tokens live in their own Badger DB (O(1) point-writes instead of a
 	// full-file JSON rewrite per spend, and TTL-prunable once tokens expire) rather than the inline
@@ -66,13 +72,16 @@ type persisted struct {
 	// BoundAt records each pubkey's bind time (unix seconds). Kept alongside the legacy Bound
 	// slice for back-compat: an entry present in Bound but absent here predates timestamping.
 	BoundAt map[string]int64 `json:"bound_at,omitempty"`
+	// SpentByEvent preserves retry ownership for DataDir-less relays. Legacy Spent records remain
+	// strict and can never become retryable after an upgrade.
+	SpentByEvent map[string]string `json:"spent_by_event,omitempty"`
 }
 
 func NewMemStore() *MemStore {
 	return &MemStore{
 		bound:   map[string]bool{},
 		boundAt: map[string]int64{},
-		spent:   map[string]bool{},
+		spent:   map[string]string{},
 		now:     time.Now,
 	}
 }
@@ -133,9 +142,23 @@ func (s *MemStore) loadFrom(path string) error {
 	// credential's record would let it re-bind.
 	for _, t := range p.Spent {
 		if s.spentDB != nil {
-			_ = s.spentDB.spend([]string{t}, 0)
+			if err := s.spentDB.spend([]string{t}, 0); err != nil && !errors.Is(err, ErrTokenSpent) {
+				return err
+			}
 		} else {
-			s.spent[t] = true
+			s.spent[t] = ""
+		}
+	}
+	for tokenID, eventID := range p.SpentByEvent {
+		if eventID == "" {
+			continue
+		}
+		if s.spentDB != nil {
+			if err := s.spentDB.spendForEvent([]string{tokenID}, eventID, 0); err != nil && !errors.Is(err, ErrTokenSpent) {
+				return err
+			}
+		} else if _, strictOrLegacy := s.spent[tokenID]; !strictOrLegacy {
+			s.spent[tokenID] = eventID
 		}
 	}
 	return nil
@@ -153,7 +176,8 @@ func (s *MemStore) IsSpent(tokenID string) bool {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.spent[tokenID]
+	_, ok := s.spent[tokenID]
+	return ok
 }
 
 // BoundAt returns pubkey's bind time (unix seconds) and whether one is recorded. A bound
@@ -182,10 +206,10 @@ func (s *MemStore) Bind(tokenID, pubkey string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.spent[tokenID] {
+	if _, exists := s.spent[tokenID]; exists {
 		return ErrTokenSpent
 	}
-	s.spent[tokenID] = true
+	s.spent[tokenID] = ""
 	s.bound[pubkey] = true
 	s.boundAt[pubkey] = s.now().Unix()
 	return s.save()
@@ -198,10 +222,10 @@ func (s *MemStore) Spend(tokenID string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.spent[tokenID] {
+	if _, exists := s.spent[tokenID]; exists {
 		return ErrTokenSpent
 	}
-	s.spent[tokenID] = true
+	s.spent[tokenID] = ""
 	return s.save()
 }
 
@@ -220,12 +244,51 @@ func (s *MemStore) SpendAll(tokenIDs []string) error {
 			return ErrTokenSpent // the same token presented twice in one event — counts as spent
 		}
 		seen[id] = struct{}{}
-		if s.spent[id] {
+		if _, exists := s.spent[id]; exists {
 			return ErrTokenSpent
 		}
 	}
 	for id := range seen {
-		s.spent[id] = true
+		s.spent[id] = ""
+	}
+	return s.save()
+}
+
+// SpendAllForEvent spends a token batch for one specific event while making an exact transport
+// retry idempotent. A partial existing batch is never completed later, preserving all-or-nothing
+// weight pricing even if state was imported or externally modified.
+func (s *MemStore) SpendAllForEvent(tokenIDs []string, eventID string) error {
+	if eventID == "" {
+		return ErrInvalidEventID
+	}
+	if s.spentDB != nil {
+		return s.spentDB.spendForEvent(tokenIDs, eventID, s.postingTTL())
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	seen := make(map[string]struct{}, len(tokenIDs))
+	owned := 0
+	for _, id := range tokenIDs {
+		if _, dup := seen[id]; dup {
+			return ErrTokenSpent
+		}
+		seen[id] = struct{}{}
+		if owner, exists := s.spent[id]; exists {
+			if owner != eventID {
+				return ErrTokenSpent
+			}
+			owned++
+		}
+	}
+	if owned == len(seen) {
+		return nil
+	}
+	if owned != 0 {
+		return ErrTokenSpent
+	}
+	for id := range seen {
+		s.spent[id] = eventID
 	}
 	return s.save()
 }
@@ -261,8 +324,15 @@ func (s *MemStore) save() error {
 	// per-bind rewrite is exactly what badger removes). The inline (DataDir-less) spent map is still
 	// written here for back-compat. Legacy `spent` arrays are READ on load either way (loadFrom).
 	if s.spentDB == nil {
-		for t := range s.spent {
-			p.Spent = append(p.Spent, t)
+		for tokenID, eventID := range s.spent {
+			if eventID == "" {
+				p.Spent = append(p.Spent, tokenID)
+				continue
+			}
+			if p.SpentByEvent == nil {
+				p.SpentByEvent = make(map[string]string)
+			}
+			p.SpentByEvent[tokenID] = eventID
 		}
 	}
 	data, err := json.Marshal(p)

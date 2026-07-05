@@ -304,10 +304,10 @@ func (m *Membership) handleBlindPost(event *nostr.Event) (reject bool, msg strin
 	if len(ids) < need {
 		return true, fmt.Sprintf("blocked: event needs %d tokens, has %d", need, len(ids))
 	}
-	// Spend exactly `need` distinct tokens, all-or-nothing: a concurrent double-spend of ANY of them
-	// rejects the whole event (none consumed), so a token is still honored exactly once even when
-	// khatru serves concurrent posts. Extra distinct tokens beyond `need` are left unspent.
-	if err := m.store.SpendAll(ids[:need]); err != nil {
+	// Spend exactly `need` distinct tokens, all-or-nothing, and bind them to this event ID. A retry
+	// of the exact signed event is idempotent (important when the OK frame is lost after admission);
+	// a different event reusing any token is rejected. Extra tokens beyond `need` stay unspent.
+	if err := m.store.SpendAllForEvent(ids[:need], event.ID); err != nil {
 		if errors.Is(err, membership.ErrTokenSpent) {
 			return true, "blocked: token already spent"
 		}

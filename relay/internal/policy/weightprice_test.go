@@ -22,7 +22,9 @@ func blindEventN(kind int, content string, creds ...membership.Credential) *nost
 			nostr.Tag{"stiq_sig", base64.StdEncoding.EncodeToString(c.Signature)},
 		)
 	}
-	return &nostr.Event{Kind: kind, PubKey: "throwaway", Content: content, Tags: tags}
+	event := &nostr.Event{Kind: kind, PubKey: "throwaway", Content: content, Tags: tags}
+	event.ID = event.GetID()
+	return event
 }
 
 // TestChargeableParity pins the exact UTF-8 byte counts SHARED with the client parity test
@@ -36,12 +38,12 @@ func TestChargeableParity(t *testing.T) {
 		want    int
 	}{
 		{"hi", nil, 2},
-		{"café", nil, 5},                                       // é = 2 bytes
-		{"😀", nil, 4},                                          // emoji = 4 bytes
-		{"مرحبا", nil, 10},                                     // 5 Arabic letters × 2 bytes
-		{"", nostr.Tags{{"t", "news"}}, 7},                     // (1+1)+(4+1)
+		{"café", nil, 5},                   // é = 2 bytes
+		{"😀", nil, 4},                      // emoji = 4 bytes
+		{"مرحبا", nil, 10},                 // 5 Arabic letters × 2 bytes
+		{"", nostr.Tags{{"t", "news"}}, 7}, // (1+1)+(4+1)
 		{"x", nostr.Tags{{"stiq_token", "AAAA"}, {"stiq_sig", "BBBB"}, {"t", "hi"}}, 6}, // token tags excluded
-		{"مرحبا😀", nostr.Tags{{"stiq_attr", "zz"}}, 27},        // (10+4)+((9+1)+(2+1))
+		{"مرحبا😀", nostr.Tags{{"stiq_attr", "zz"}}, 27},                                 // (10+4)+((9+1)+(2+1))
 	}
 	for i, c := range cases {
 		if got := chargeableSize(&nostr.Event{Content: c.content, Tags: c.tags}); got != c.want {

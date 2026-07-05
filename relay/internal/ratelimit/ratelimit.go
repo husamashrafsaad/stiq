@@ -73,6 +73,15 @@ type connWindow struct {
 	lastSeen int64
 }
 
+// Snapshot contains limiter cardinalities only; it is safe to expose on the loopback diagnostics
+// endpoint because it contains no pubkeys, event IDs, timestamps, or tokens.
+type Snapshot struct {
+	Users              int `json:"users"`
+	DMHits             int `json:"dm_hits"`
+	MailboxHits        int `json:"mailbox_hits"`
+	MailboxConnections int `json:"mailbox_connections"`
+}
+
 // Limiter is a khatru RejectEvent hook enforcing the organizer's rate-limit policy.
 type Limiter struct {
 	src Source
@@ -88,7 +97,8 @@ type Limiter struct {
 	dm      []int64 // unix-second timestamps of recent DM gift wraps (global sliding window)
 	mailbox []int64 // unix-second timestamps of recent mailbox requests (global sliding window)
 	// mailboxConn holds each connection's recent mailbox-request window, keyed on the connection
-	// object. Swept for idle entries so it can't grow without bound under a many-connection flood.
+	// object. ForgetConnection removes it as soon as Khatru closes the socket; the idle sweep is a
+	// fallback for callers that do not wire the disconnect hook.
 	mailboxConn map[any]*connWindow
 	// mailboxCalls counts admitMailbox invocations to drive the periodic idle-connection sweep.
 	mailboxCalls int
@@ -113,6 +123,32 @@ func khatruConnKey(ctx context.Context) any {
 		return c
 	}
 	return nil
+}
+
+// ForgetConnection releases the rate-limit state for a closed WebSocket immediately. Khatru's
+// *WebSocket owns the underlying connection, request, cancellation tree, and negentropy sessions,
+// so retaining it as a map key for the five-minute idle fallback can retain far more than this
+// limiter's tiny timestamp slice. The relay wires this method into OnDisconnect.
+func (l *Limiter) ForgetConnection(ctx context.Context) {
+	key := l.connKey(ctx)
+	if key == nil {
+		return
+	}
+	l.mu.Lock()
+	delete(l.mailboxConn, key)
+	l.mu.Unlock()
+}
+
+// Diagnostics returns current in-memory cardinalities for leak diagnosis.
+func (l *Limiter) Diagnostics() Snapshot {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return Snapshot{
+		Users:              len(l.users),
+		DMHits:             len(l.dm),
+		MailboxHits:        len(l.mailbox),
+		MailboxConnections: len(l.mailboxConn),
+	}
 }
 
 // RejectEvent admits an event only if it stays within the configured caps. It is the last

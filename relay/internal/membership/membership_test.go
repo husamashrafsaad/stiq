@@ -240,6 +240,79 @@ func TestConcurrentSpendOnce(t *testing.T) {
 	}
 }
 
+func TestEventSpendAllowsExactRetryOnly(t *testing.T) {
+	s := NewMemStore()
+	tokens := []string{"tok-a", "tok-b"}
+
+	if err := s.SpendAllForEvent(tokens, "event-a"); err != nil {
+		t.Fatalf("first event spend: %v", err)
+	}
+	if err := s.SpendAllForEvent(tokens, "event-a"); err != nil {
+		t.Fatalf("exact event retry: %v", err)
+	}
+	if err := s.SpendAllForEvent(tokens, "event-b"); !errors.Is(err, ErrTokenSpent) {
+		t.Fatalf("different event should be ErrTokenSpent, got %v", err)
+	}
+	if err := s.SpendAllForEvent([]string{"tok-a", "tok-c"}, "event-a"); !errors.Is(err, ErrTokenSpent) {
+		t.Fatalf("partial owned batch should be ErrTokenSpent, got %v", err)
+	}
+	if s.IsSpent("tok-c") {
+		t.Fatal("rejected partial batch must not spend new tokens")
+	}
+	if err := s.SpendAllForEvent([]string{"tok-d"}, ""); !errors.Is(err, ErrInvalidEventID) {
+		t.Fatalf("empty event ID should be ErrInvalidEventID, got %v", err)
+	}
+}
+
+func TestEventSpendOwnershipPersistsInJSON(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "membership.json")
+	s1, err := LoadMemStore(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if err := s1.SpendAllForEvent([]string{"persist-event-token"}, "event-a"); err != nil {
+		t.Fatalf("first event spend: %v", err)
+	}
+
+	s2, err := LoadMemStore(path)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if err := s2.SpendAllForEvent([]string{"persist-event-token"}, "event-a"); err != nil {
+		t.Fatalf("exact retry after reload: %v", err)
+	}
+	if err := s2.SpendAllForEvent([]string{"persist-event-token"}, "event-b"); !errors.Is(err, ErrTokenSpent) {
+		t.Fatalf("different event after reload should be ErrTokenSpent, got %v", err)
+	}
+}
+
+func TestConcurrentExactEventSpendsAreIdempotent(t *testing.T) {
+	const n = 64
+	s := NewMemStore()
+	var (
+		wg        sync.WaitGroup
+		start     = make(chan struct{})
+		successes atomic.Int64
+	)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if err := s.SpendAllForEvent([]string{"same-event-token"}, "event-a"); err == nil {
+				successes.Add(1)
+			} else {
+				t.Errorf("exact concurrent retry failed: %v", err)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if got := successes.Load(); got != n {
+		t.Fatalf("all exact retries should succeed, got %d of %d", got, n)
+	}
+}
+
 // TestSaveIsAtomic proves the temp-file+rename write leaves no half-written file behind: after a
 // bind, the on-disk membership.json is complete and reloads, and no leftover temp file remains in
 // the directory. (We can't easily inject a mid-write crash in-process, so we assert the invariant

@@ -210,6 +210,61 @@ func TestMailboxPerConnectionCap(t *testing.T) {
 	}
 }
 
+func TestMailboxDisconnectDropsConnectionState(t *testing.T) {
+	now := time.Unix(1000, 0)
+	src := &fakeSource{limits: policy.Limits{MailboxPerConnPerMin: 2}}
+	l := New(src)
+	l.now = func() time.Time { return now }
+	withTestConnKey(l)
+
+	ctxA := connCtx("A")
+	ctxB := connCtx("B")
+	if reject, msg := l.RejectEvent(ctxA, ev(9024, "ephemeral-a")); reject {
+		t.Fatalf("A request rejected: %s", msg)
+	}
+	if reject, msg := l.RejectEvent(ctxB, ev(9024, "ephemeral-b")); reject {
+		t.Fatalf("B request rejected: %s", msg)
+	}
+	if got := len(l.mailboxConn); got != 2 {
+		t.Fatalf("expected two live connection counters, got %d", got)
+	}
+
+	l.ForgetConnection(ctxA)
+	if got := len(l.mailboxConn); got != 1 {
+		t.Fatalf("disconnect must release A immediately; still tracking %d connections", got)
+	}
+	if _, ok := l.mailboxConn["A"]; ok {
+		t.Fatal("disconnected connection A is still retained")
+	}
+	if _, ok := l.mailboxConn["B"]; !ok {
+		t.Fatal("disconnect cleanup removed unrelated live connection B")
+	}
+
+	// Reusing the test id after disconnect represents a fresh connection and gets a fresh window.
+	if reject, msg := l.RejectEvent(ctxA, ev(9024, "ephemeral-a2")); reject {
+		t.Fatalf("fresh A connection should get a fresh window: %s", msg)
+	}
+}
+
+func TestMailboxDisconnectCleanupBoundsConnectionChurn(t *testing.T) {
+	src := &fakeSource{limits: policy.Limits{MailboxPerConnPerMin: 1_000_000}}
+	l := New(src)
+	withTestConnKey(l)
+
+	// This models the production failure mode: many one-request sockets that close immediately.
+	// The map must stay empty without waiting for the periodic five-minute idle sweep.
+	for i := 0; i < 10_000; i++ {
+		ctx := connCtx("churn-" + itoa(i))
+		if reject, msg := l.RejectEvent(ctx, ev(9024, "ephemeral")); reject {
+			t.Fatalf("connection %d rejected: %s", i, msg)
+		}
+		l.ForgetConnection(ctx)
+	}
+	if got := len(l.mailboxConn); got != 0 {
+		t.Fatalf("closed connection churn retained %d counters", got)
+	}
+}
+
 func TestMailboxUnlimitedWhenZero(t *testing.T) {
 	// Both caps 0 ⇒ mailbox throttling disabled; requests always pass.
 	src := &fakeSource{limits: policy.Limits{}}

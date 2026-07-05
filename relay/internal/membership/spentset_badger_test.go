@@ -37,6 +37,32 @@ func TestBadgerSpentSpendOnceThenReplayRejected(t *testing.T) {
 	}
 }
 
+func TestBadgerEventSpendAllowsExactRetryOnly(t *testing.T) {
+	b := newBadger(t)
+	tokens := []string{"event-tok-a", "event-tok-b"}
+	if err := b.spendForEvent(tokens, "event-a", 0); err != nil {
+		t.Fatalf("first event spend: %v", err)
+	}
+	if err := b.spendForEvent(tokens, "event-a", 0); err != nil {
+		t.Fatalf("exact event retry: %v", err)
+	}
+	if err := b.spendForEvent(tokens, "event-b", 0); !errors.Is(err, ErrTokenSpent) {
+		t.Fatalf("different event should be ErrTokenSpent, got %v", err)
+	}
+	if err := b.spendForEvent([]string{"event-tok-a", "new-token"}, "event-a", 0); !errors.Is(err, ErrTokenSpent) {
+		t.Fatalf("partial owned batch should be ErrTokenSpent, got %v", err)
+	}
+	if b.isSpent("new-token") {
+		t.Fatal("rejected partial batch must not spend its new token")
+	}
+	if err := b.spend([]string{"legacy-token"}, 0); err != nil {
+		t.Fatalf("legacy spend: %v", err)
+	}
+	if err := b.spendForEvent([]string{"legacy-token"}, "event-a", 0); !errors.Is(err, ErrTokenSpent) {
+		t.Fatalf("strict legacy record must not become retryable, got %v", err)
+	}
+}
+
 // SpendAll must be all-or-nothing: a batch containing an already-spent id (or an intra-batch
 // duplicate) changes nothing, so an event never half-pays — the un-gameability guarantee.
 func TestBadgerSpentSpendAllAtomic(t *testing.T) {
@@ -90,6 +116,33 @@ func TestBadgerSpentConcurrentOneWinner(t *testing.T) {
 	}
 }
 
+func TestBadgerConcurrentExactEventSpendsAreIdempotent(t *testing.T) {
+	const n = 64
+	b := newBadger(t)
+	var (
+		wg        sync.WaitGroup
+		start     = make(chan struct{})
+		successes atomic.Int64
+	)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if err := b.spendForEvent([]string{"same-event-token"}, "event-a", 0); err == nil {
+				successes.Add(1)
+			} else {
+				t.Errorf("exact concurrent retry failed: %v", err)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if got := successes.Load(); got != n {
+		t.Fatalf("all exact retries should succeed, got %d of %d", got, n)
+	}
+}
+
 func TestBadgerSpentSurvivesRestart(t *testing.T) {
 	dir := t.TempDir()
 	b1, err := openBadgerSpentSet(dir)
@@ -109,6 +162,32 @@ func TestBadgerSpentSurvivesRestart(t *testing.T) {
 	defer b2.close()
 	if !b2.isSpent("persist") {
 		t.Fatal("spent record must survive a restart")
+	}
+}
+
+func TestBadgerEventSpendOwnershipSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	b1, err := openBadgerSpentSet(dir)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if err := b1.spendForEvent([]string{"persist-owned"}, "event-a", 0); err != nil {
+		t.Fatalf("spend: %v", err)
+	}
+	if err := b1.close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	b2, err := openBadgerSpentSet(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer b2.close()
+	if err := b2.spendForEvent([]string{"persist-owned"}, "event-a", 0); err != nil {
+		t.Fatalf("exact retry after restart: %v", err)
+	}
+	if err := b2.spendForEvent([]string{"persist-owned"}, "event-b", 0); !errors.Is(err, ErrTokenSpent) {
+		t.Fatalf("different event after restart should be ErrTokenSpent, got %v", err)
 	}
 }
 

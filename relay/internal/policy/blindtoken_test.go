@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -41,7 +42,7 @@ func mintCred(t *testing.T, sk *rsa.PrivateKey) membership.Credential {
 // throwaway signature is verified by a separate hook (RequireValidSignature), not the token gate
 // under test, so an unsigned event with a placeholder pubkey is sufficient here.
 func blindEvent(kind int, cred membership.Credential) *nostr.Event {
-	return &nostr.Event{
+	event := &nostr.Event{
 		Kind:    kind,
 		PubKey:  "throwaway",
 		Content: "hi",
@@ -50,23 +51,32 @@ func blindEvent(kind int, cred membership.Credential) *nostr.Event {
 			{"stiq_sig", base64.StdEncoding.EncodeToString(cred.Signature)},
 		},
 	}
+	event.ID = event.GetID()
+	return event
 }
 
 func newTokenMembership(sk *rsa.PrivateKey) *Membership {
 	return NewMembership([]*rsa.PublicKey{&sk.PublicKey}, membership.NewMemStore(), []int{1, 1111}, 8, 0)
 }
 
-func TestBlindPostAdmittedOnceThenReplayRejected(t *testing.T) {
+func TestBlindPostExactRetryAdmittedButTokenReuseRejected(t *testing.T) {
 	sk := testIssuer(t)
 	m := newTokenMembership(sk)
 	cred := mintCred(t, sk)
+	event := blindEvent(1, cred)
 
-	if reject, msg := m.RejectEvent(context.Background(), blindEvent(1, cred)); reject {
+	if reject, msg := m.RejectEvent(context.Background(), event); reject {
 		t.Fatalf("first blind post should be admitted: %s", msg)
 	}
-	// Re-spending the same token must be rejected (double-spend / replay).
-	if reject, _ := m.RejectEvent(context.Background(), blindEvent(1, cred)); !reject {
-		t.Fatal("replayed token should be rejected")
+	if reject, msg := m.RejectEvent(context.Background(), event); reject {
+		t.Fatalf("the exact event must be retryable after a lost OK frame: %s", msg)
+	}
+
+	different := blindEvent(1, cred)
+	different.Content = "different post"
+	different.ID = different.GetID()
+	if reject, _ := m.RejectEvent(context.Background(), different); !reject {
+		t.Fatal("the same token must not pay for a different event")
 	}
 }
 
@@ -79,6 +89,41 @@ func TestConcurrentBlindPostSpentOnce(t *testing.T) {
 	sk := testIssuer(t)
 	m := newTokenMembership(sk)
 	cred := mintCred(t, sk)
+	events := make([]*nostr.Event, n)
+	for i := range events {
+		events[i] = blindEvent(1, cred)
+		events[i].Content = strconv.Itoa(i)
+		events[i].ID = events[i].GetID()
+	}
+
+	var (
+		wg       sync.WaitGroup
+		start    = make(chan struct{})
+		admitted atomic.Int64
+	)
+	for i := range events {
+		wg.Add(1)
+		go func(event *nostr.Event) {
+			defer wg.Done()
+			<-start
+			if reject, _ := m.RejectEvent(context.Background(), event); !reject {
+				admitted.Add(1)
+			}
+		}(events[i])
+	}
+	close(start)
+	wg.Wait()
+
+	if got := admitted.Load(); got != 1 {
+		t.Fatalf("expected the token to be admitted exactly once, got %d", got)
+	}
+}
+
+func TestConcurrentExactBlindPostRetriesAllAdmitted(t *testing.T) {
+	const n = 48
+	sk := testIssuer(t)
+	m := newTokenMembership(sk)
+	event := blindEvent(1, mintCred(t, sk))
 
 	var (
 		wg       sync.WaitGroup
@@ -90,7 +135,7 @@ func TestConcurrentBlindPostSpentOnce(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			if reject, _ := m.RejectEvent(context.Background(), blindEvent(1, cred)); !reject {
+			if reject, _ := m.RejectEvent(context.Background(), event); !reject {
 				admitted.Add(1)
 			}
 		}()
@@ -98,8 +143,8 @@ func TestConcurrentBlindPostSpentOnce(t *testing.T) {
 	close(start)
 	wg.Wait()
 
-	if got := admitted.Load(); got != 1 {
-		t.Fatalf("expected the token to be admitted exactly once, got %d", got)
+	if got := admitted.Load(); got != n {
+		t.Fatalf("all exact retries should be admitted, got %d of %d", got, n)
 	}
 }
 

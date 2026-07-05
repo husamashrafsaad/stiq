@@ -9,11 +9,15 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/signal"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -42,6 +46,9 @@ func main() {
 		if err := config.LoopbackOnly(cfg.Listen); err != nil {
 			log.Fatalf("config: %v (set STIQ_RELAY_ALLOW_PUBLIC_BIND=1 only for isolated testing)", err)
 		}
+	}
+	if err := startDiagnosticsServer(os.Getenv("STIQ_RELAY_DIAGNOSTICS_ADDR")); err != nil {
+		log.Fatalf("diagnostics: %v", err)
 	}
 
 	relay, closeStore, reloader, err := relayapp.New(cfg)
@@ -117,6 +124,60 @@ func main() {
 	if err := http.ListenAndServe(cfg.Listen, mux); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// diagnosticsMux exposes Go's standard profiling endpoints plus a small JSON runtime snapshot.
+// It is served on a separate listener so profiling can never compete for routing with relay traffic.
+func diagnosticsMux() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	mux.HandleFunc("/debug/runtime", func(w http.ResponseWriter, _ *http.Request) {
+		var mem runtime.MemStats
+		runtime.ReadMemStats(&mem)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(struct {
+			Time       time.Time                   `json:"time"`
+			Goroutines int                         `json:"goroutines"`
+			Memory     runtime.MemStats            `json:"memory"`
+			Relay      relayapp.DiagnosticSnapshot `json:"relay"`
+		}{
+			Time:       time.Now().UTC(),
+			Goroutines: runtime.NumGoroutine(),
+			Memory:     mem,
+			Relay:      relayapp.Diagnostics(),
+		})
+	})
+	return mux
+}
+
+// startDiagnosticsServer enables opt-in production diagnostics. Heap profiles may contain process
+// memory, so the endpoint is rejected unless it binds to loopback.
+func startDiagnosticsServer(addr string) error {
+	if addr == "" {
+		return nil
+	}
+	if err := config.LoopbackOnly(addr); err != nil {
+		return fmt.Errorf("refusing non-loopback bind %q: %w", addr, err)
+	}
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	server := &http.Server{
+		Handler:           diagnosticsMux(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
+			log.Printf("diagnostics server stopped: %v", err)
+		}
+	}()
+	log.Printf("diagnostics listening on %s (loopback only)", addr)
+	return nil
 }
 
 // resolveSafeBrowsingKey returns the Safe Browsing API key from config.json, falling back to the

@@ -11,11 +11,11 @@ import (
 	"time"
 
 	"github.com/fiatjaf/eventstore/badger"
-	"github.com/fiatjaf/eventstore/slicestore"
 	"github.com/fiatjaf/khatru"
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip11"
 
+	"github.com/stiq/relay/internal/badgeropts"
 	"github.com/stiq/relay/internal/config"
 	"github.com/stiq/relay/internal/groups"
 	"github.com/stiq/relay/internal/membership"
@@ -114,7 +114,10 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	var saveEvent func(context.Context, *nostr.Event) error
 	var deleteEvent func(context.Context, *nostr.Event) error
 	if cfg.DataDir != "" {
-		db := &badger.BadgerBackend{Path: cfg.DataDir}
+		db := &badger.BadgerBackend{
+			Path:                  cfg.DataDir,
+			BadgerOptionsModifier: badgeropts.EventStore,
+		}
 		if err := db.Init(); err != nil {
 			return nil, nil, nil, err
 		}
@@ -147,7 +150,7 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 			db.Close()
 		}
 	} else {
-		db := &slicestore.SliceStore{}
+		db := &lockedSliceStore{}
 		if err := db.Init(); err != nil {
 			return nil, nil, nil, err
 		}
@@ -212,6 +215,11 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	// Per-user / global rate limiting (PLAN.md §3.4): bounds how much each member can write so
 	// the relay can't grow without limit. Reads its caps live from the organizer's policy.
 	limiter := ratelimit.New(holder)
+	// Drop per-connection mailbox counters at the exact end of the WebSocket lifetime. Without this,
+	// the limiter's idle fallback retained Khatru's heavy *WebSocket objects for five minutes; a
+	// connection churn flood could therefore pin enough closed sockets to OOM a small relay host.
+	relay.OnDisconnect = append(relay.OnDisconnect, limiter.ForgetConnection)
+	enableRelayDiagnostics(relay, limiter)
 
 	// NIP-29 relay-managed groups. State is persisted alongside the membership data; the relay
 	// signs the 39000-39003 state events with a stable per-relay identity key (generated once
@@ -243,14 +251,16 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	// the weight gate (cheap, body-only), then enforce membership (bound npub OR a valid per-post
 	// blind token + kind allow-list), then the organizer-config gate, then NIP-29 group
 	// role/membership rules, then per-user rate limits (counts on admit, so last).
+	eventDiagnostics := os.Getenv("STIQ_RELAY_EVENT_DIAGNOSTICS") == "1"
 	relay.RejectEvent = append(relay.RejectEvent,
-		policy.RequireValidSignature,
-		weight.RejectEvent,
-		m.RejectEvent,
-		holder.RejectEvent,
-		groupGuard.RejectEvent,
-		limiter.RejectEvent,
+		diagnosticRejectHook(eventDiagnostics, "signature", policy.RequireValidSignature),
+		diagnosticRejectHook(eventDiagnostics, "weight", weight.RejectEvent),
+		diagnosticRejectHook(eventDiagnostics, "membership", m.RejectEvent),
+		diagnosticRejectHook(eventDiagnostics, "organizer", holder.RejectEvent),
+		diagnosticRejectHook(eventDiagnostics, "group", groupGuard.RejectEvent),
+		diagnosticRejectHook(eventDiagnostics, "ratelimit", limiter.RejectEvent),
 	)
+	enableEventDiagnostics(relay)
 	// Anti-enumeration: discovery (profile/channel) and group queries must be scoped (§3.8).
 	relay.RejectFilter = append(relay.RejectFilter,
 		policy.RequireScopedDiscovery,
