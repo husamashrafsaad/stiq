@@ -166,7 +166,8 @@ mkdir -p "${ORG_DIR}" "${CLIENT_DIR}" "${RELAY_ETC}" "${RELAY_LIB}"
 say "Staging the organizer dashboard into ${ORG_DIR}..."
 # Copy the dashboard source/UI/config (never overwrite live keys or state on re-run).
 for f in organizer-server.mjs organizer-nostr.mjs organizer-ui.js organizer.html \
-         mailbox.mjs issuer.js publish-config.mjs verify_enroll.mjs package.json; do
+         mailbox.mjs invite-issuance.mjs contentEpochKeys.mjs \
+         issuer.js publish-config.mjs verify_enroll.mjs package.json; do
   install -m 0644 "${REPO}/issuer/${f}" "${ORG_DIR}/${f}"
 done
 

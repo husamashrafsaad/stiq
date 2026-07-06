@@ -75,6 +75,10 @@ export interface FeedAndDmPlanOptions {
   overlapSeconds?: number;
   /** Target number of decoy recipients mixed into the DM request (cover traffic). */
   decoyCount?: number;
+  /** Maximum gift wraps delivered in one history page. */
+  dmPageSize?: number;
+  /** Cooperative pause between older gift-wrap pages. */
+  dmPageDelayMs?: number;
   /** Test seam for deterministic decoy selection. Defaults to pickRandom. */
   sample?: <T>(arr: readonly T[], n: number) => T[];
   /**
@@ -87,6 +91,8 @@ export interface FeedAndDmPlanOptions {
 const DEFAULT_OVERLAP_SECONDS = 300;
 const DEFAULT_DECOY_COUNT = 4;
 const DEFAULT_FEED_LIMIT = 500;
+const DEFAULT_DM_PAGE_SIZE = 25;
+const DEFAULT_DM_PAGE_DELAY_MS = 50;
 
 /**
  * Newest cached `created_at` for `kinds` minus `overlap`, or undefined for a cold cache.
@@ -180,6 +186,8 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
   const overlap = opts.overlapSeconds ?? DEFAULT_OVERLAP_SECONDS;
   const feedLimit = opts.feedLimit ?? DEFAULT_FEED_LIMIT;
   const decoyCount = opts.decoyCount ?? DEFAULT_DECOY_COUNT;
+  const dmPageSize = Math.max(1, Math.trunc(opts.dmPageSize ?? DEFAULT_DM_PAGE_SIZE));
+  const dmPageDelayMs = Math.max(0, Math.trunc(opts.dmPageDelayMs ?? DEFAULT_DM_PAGE_DELAY_MS));
   const sample = opts.sample ?? pickRandom;
 
   // Memoize the DISTINCT-author decoy pool across reconnects, keyed on the kind-1 bucket version
@@ -213,7 +221,7 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
     // 2. DMs: only when we know who we are.
     const me = opts.getMyPubkey();
     if (me) {
-      const dmFilter: Subscription['filter'] = {kinds: [Kind.GiftWrap]};
+      const dmFilter: Subscription['filter'] = {kinds: [Kind.GiftWrap], limit: dmPageSize};
       const dmSince = highWaterSince(opts.store, [Kind.GiftWrap], overlap + DM_TIMESTAMP_FUZZ_SECONDS);
       if (dmSince !== undefined) {
         dmFilter.since = dmSince;
@@ -227,7 +235,14 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
         dmFilter['#p'] = sample([me, ...decoys], decoys.length + 1);
       }
       // else: too few members to hide among — leave #p unset (privacy-preserving firehose).
-      subs.push({subId: 'dm', filter: dmFilter});
+      // RelayClient keeps the bounded root subscription live for new wraps and backfills older
+      // history with short-lived pages. This preserves privacy and eventual completeness without
+      // dumping the relay's entire mailbox archive onto the JS thread in one burst.
+      subs.push({
+        subId: 'dm',
+        filter: dmFilter,
+        pagination: {pageSize: dmPageSize, delayMs: dmPageDelayMs},
+      });
     }
 
     // 3. Self lists: fetch the user's own NIP-51 list events (bookmarks, subscriptions, mutes)

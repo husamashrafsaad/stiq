@@ -106,6 +106,17 @@ const ev = (id: string, kind: number, created_at = 1): Event => ({
 });
 
 describe('SqliteEventStore version counters (feed-cache invalidation)', () => {
+  it('saveNew skips the duplicate SELECT after RelayClient already checked has()', () => {
+    const db = new FakeSqliteDb();
+    const store = new SqliteEventStore(db);
+    db.log.length = 0; // ignore schema/count bootstrap
+
+    expect(store.saveNew(ev('known-new', 1))).toBe(true);
+    expect(db.log.filter(sql => sql.includes('SELECT 1 FROM events WHERE id'))).toHaveLength(0);
+    expect(db.log.filter(sql => sql.includes('INSERT OR IGNORE'))).toHaveLength(1);
+    expect(store.getById('known-new')).toEqual(ev('known-new', 1));
+  });
+
   it('bumps versionOf on a new save so upstream caches recompute', () => {
     const store = new SqliteEventStore(new FakeSqliteDb());
     const v0 = store.versionOf([1]);

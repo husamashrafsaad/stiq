@@ -102,7 +102,15 @@ export class Enrollment {
       return {ok: false, error: 'malformed response code'};
     }
 
-    const signature = await this.blindRsa.finalize(this.state, blindSignature);
+    let signature: Uint8Array;
+    try {
+      signature = await this.blindRsa.finalize(this.state, blindSignature);
+    } catch (e) {
+      return {
+        ok: false,
+        error: `could not verify credential: ${e instanceof Error ? e.message : String(e)}`,
+      };
+    }
     const credential: Credential = {token: this.prepared, signature};
 
     const bindingEvent = finalizeEvent(

@@ -17,6 +17,11 @@ export interface FeedQuery {
 export interface EventStore {
   /** Store an event. Returns false if it was already present (deduped by id). */
   save(event: Event): boolean;
+  /**
+   * Optional fast path for a caller that synchronously confirmed `has(id) === false`.
+   * Implementations may skip their own duplicate lookup; semantics otherwise match save().
+   */
+  saveNew?(event: Event): boolean;
   has(id: string): boolean;
   getById(id: string): Event | undefined;
   /** Matching events, newest first. */
@@ -336,6 +341,9 @@ export class SwappableEventStore implements EventStore {
 
   save(event: Event): boolean {
     return this.inner.save(event);
+  }
+  saveNew(event: Event): boolean {
+    return this.inner.saveNew?.(event) ?? this.inner.save(event);
   }
   has(id: string): boolean {
     return this.inner.has(id);

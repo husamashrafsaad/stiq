@@ -13,294 +13,354 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * StiqSocketModule — WebSocket tunnelled through Tor's SOCKS5 proxy (PLAN.md Step 5).
+ * Raw WebSockets routed through Tor's SOCKS5 proxy.
  *
- * JS contract (client/src/nostr/torSocket.ts):
- *   connect(url, socksHost, socksPort) → Promise<void>   resolves on open
- *   send(message)                       → Promise<void>
- *   close()                             → Promise<void>
- *
- * Emits "StiqSocket" events: {type:"open"} / {type:"message",data} / {type:"error",data} / {type:"close"}.
- *
- * IMPLEMENTATION NOTE — why a hand-rolled WebSocket and not OkHttp:
- *   OkHttp's WebSocket, when run over a Proxy.Type.SOCKS proxy to a .onion, completes the HTTP
- *   101 upgrade but then never surfaces a single data frame — its post-handshake read/write
- *   over the proxied onion socket is broken (verified on-device: app gets onOpen then 0 frames,
- *   while a raw java.net.Socket through the SAME Tor SOCKS port streams events fine). So we do
- *   the SOCKS5 CONNECT and the WebSocket framing by hand on a raw socket. The .onion hostname is
- *   sent to the proxy for remote resolution (SOCKS5 ATYP=domain) — never resolved locally, so no
- *   DNS leak.
+ * The React Native module is process-global, but STIQ uses a long-lived feed socket alongside
+ * short-lived enrollment and token-draw sockets. Every JS wrapper therefore supplies a socketId;
+ * native state and emitted events are isolated by that id.
  */
 class StiqSocketModule(private val reactContext: ReactApplicationContext) :
     ReactContextBaseJavaModule(reactContext) {
 
     override fun getName(): String = "StiqSocket"
 
-    private var socket: Socket? = null
-    private var out: OutputStream? = null
     private val rng = SecureRandom()
-    // Bumps on every connect()/close() so a stale reader thread can't emit after we move on.
-    private val connId = AtomicInteger(0)
-    private val writeLock = Any()
 
-    // Per-connection single-thread writer. All frame masking + blocking socket writes run here
-    // instead of on the shared NativeModules bridge thread, so a slow/backpressured Tor circuit
-    // can't freeze every other native module call. Single-threaded ⇒ frames keep FIFO order per
-    // connection (a WebSocket invariant). Guarded by writeLock alongside socket/out.
-    private var writer: ExecutorService? = null
+    private class Connection {
+        val writeLock = Any()
+        @Volatile var closed = false
+        var socket: Socket? = null
+        var out: OutputStream? = null
+        var writer: ExecutorService? = null
+    }
+
+    private val connections = ConcurrentHashMap<String, Connection>()
 
     @ReactMethod
-    fun connect(url: String, socksHost: String, socksPort: Int, promise: Promise) {
-        val id = connId.incrementAndGet()
-        closeSocketQuietly()
+    fun connect(socketId: String, url: String, socksHost: String, socksPort: Int, promise: Promise) {
+        val connection = Connection()
+        connections.put(socketId, connection)?.let(::closeConnection)
 
         Thread {
             try {
                 val uri = URI(url)
-                val host = uri.host
+                val host = uri.host ?: throw Exception("WebSocket URL has no host")
                 val port = if (uri.port > 0) uri.port else 80
                 val path = if (uri.rawPath.isNullOrEmpty()) "/" else uri.rawPath
 
-                // Raw TCP to the local Tor SOCKS port, then a manual SOCKS5 CONNECT to the onion.
-                val s = Socket()
-                s.connect(InetSocketAddress(socksHost, socksPort), 30_000)
-                s.soTimeout = 0 // persistent WebSocket: block on read indefinitely
-                val input = BufferedInputStream(s.getInputStream())
-                val output = s.getOutputStream()
+                val socket = Socket()
+                synchronized(connection.writeLock) {
+                    if (connection.closed || connections[socketId] !== connection) {
+                        try { socket.close() } catch (_: Exception) {}
+                        return@Thread
+                    }
+                    connection.socket = socket
+                }
+
+                socket.connect(InetSocketAddress(socksHost, socksPort), 30_000)
+                socket.soTimeout = 0
+                val input = BufferedInputStream(socket.getInputStream())
+                val output = socket.getOutputStream()
 
                 socks5Connect(input, output, host, port)
                 wsHandshake(input, output, host, port, path)
 
-                if (connId.get() != id) { try { s.close() } catch (_: Exception) {}; return@Thread }
-                synchronized(writeLock) {
-                    socket = s
-                    out = output
-                    writer = Executors.newSingleThreadExecutor { r ->
-                        Thread(r, "StiqSocket-write").apply { isDaemon = true }
+                synchronized(connection.writeLock) {
+                    if (connection.closed || connections[socketId] !== connection) {
+                        try { socket.close() } catch (_: Exception) {}
+                        return@Thread
+                    }
+                    connection.out = output
+                    connection.writer = Executors.newSingleThreadExecutor { runnable ->
+                        Thread(runnable, "StiqSocket-write-$socketId").apply { isDaemon = true }
                     }
                 }
-                emit("open", null)
-                promise.resolve(null)
 
-                readLoop(input, id)
+                emit(socketId, "open", null)
+                promise.resolve(null)
+                readLoop(input, socketId, connection)
             } catch (e: Exception) {
-                if (connId.get() == id) {
-                    emit("error", e.message ?: "connect failed")
+                if (connections.remove(socketId, connection)) {
+                    emit(socketId, "error", e.message ?: "connect failed")
                 }
-                try { promise.reject("WS_ERROR", e.message ?: "connect failed") } catch (_: Exception) {}
+                closeConnection(connection)
+                try {
+                    promise.reject("WS_ERROR", e.message ?: "connect failed")
+                } catch (_: Exception) {
+                    // The JS promise may already have been abandoned by a local close.
+                }
             }
         }.start()
     }
 
     @ReactMethod
-    fun send(message: String, promise: Promise) {
-        val id = connId.get()
-        val exec: ExecutorService
-        val o: OutputStream
-        synchronized(writeLock) {
-            val w = writer
-            val cur = out
-            if (w == null || cur == null) { promise.reject("WS_CLOSED", "socket not open"); return }
-            exec = w
-            o = cur
+    fun send(socketId: String, message: String, promise: Promise) {
+        val connection = connections[socketId]
+        if (connection == null || connection.closed) {
+            promise.reject("WS_CLOSED", "socket not open")
+            return
         }
-        // Enqueue the mask+write on the per-connection writer thread (preserves frame order) and
-        // resolve immediately. The blocking socket write no longer stalls the bridge thread; a
-        // write failure surfaces through the existing error/close event path, exactly as a dead
-        // socket already does — the JS side ignores the send() resolution and reacts to events.
+
+        val writer: ExecutorService
+        val output: OutputStream
+        synchronized(connection.writeLock) {
+            val currentWriter = connection.writer
+            val currentOutput = connection.out
+            if (connection.closed || currentWriter == null || currentOutput == null) {
+                promise.reject("WS_CLOSED", "socket not open")
+                return
+            }
+            writer = currentWriter
+            output = currentOutput
+        }
+
         try {
-            exec.execute {
+            writer.execute {
                 try {
-                    writeFrame(o, 0x1, message.toByteArray(Charsets.UTF_8))
-                } catch (e: Exception) {
-                    if (connId.get() == id) {
-                        emit("error", e.message ?: "send failed")
-                        // We're ON the writer thread — tear the socket down directly rather than
-                        // via closeSocketQuietly() (which would awaitTermination on ourselves).
-                        synchronized(writeLock) {
-                            try { socket?.close() } catch (_: Exception) {}
-                            socket = null
-                            out = null
+                    synchronized(connection.writeLock) {
+                        if (
+                            connection.closed ||
+                            connections[socketId] !== connection ||
+                            connection.out !== output
+                        ) {
+                            return@execute
                         }
+                        writeFrame(output, 0x1, message.toByteArray(Charsets.UTF_8))
                     }
+                } catch (e: Exception) {
+                    if (connections.remove(socketId, connection)) {
+                        emit(socketId, "error", e.message ?: "send failed")
+                    }
+                    closeConnection(connection)
                 }
             }
+            // Match the old bridge contract: queueing is success; I/O failures arrive as events.
             promise.resolve(null)
         } catch (e: Exception) {
-            // Executor rejected (already shut down between the guard and here) → socket is gone.
             promise.reject("WS_CLOSED", e.message ?: "send failed")
         }
     }
 
     @ReactMethod
-    fun close(promise: Promise) {
-        connId.incrementAndGet()
-        closeSocketQuietly()
+    fun close(socketId: String, promise: Promise) {
+        connections.remove(socketId)?.let(::closeConnection)
         promise.resolve(null)
     }
 
-    @ReactMethod fun addListener(@Suppress("UNUSED_PARAMETER") eventName: String) {}
-    @ReactMethod fun removeListeners(@Suppress("UNUSED_PARAMETER") count: Int) {}
+    @ReactMethod
+    fun addListener(@Suppress("UNUSED_PARAMETER") eventName: String) {}
 
-    // ── SOCKS5 + WebSocket handshake ─────────────────────────────────────────────────────────
+    @ReactMethod
+    fun removeListeners(@Suppress("UNUSED_PARAMETER") count: Int) {}
 
     private fun socks5Connect(input: InputStream, output: OutputStream, host: String, port: Int) {
-        output.write(byteArrayOf(0x05, 0x01, 0x00)) // VER, 1 method, NO-AUTH
+        output.write(byteArrayOf(0x05, 0x01, 0x00))
         output.flush()
-        val sel = readFully(input, 2)
-        if (sel[0].toInt() != 0x05 || sel[1].toInt() != 0x00) throw Exception("SOCKS auth refused")
+        val selected = readFully(input, 2)
+        if (selected[0].toInt() != 0x05 || selected[1].toInt() != 0x00) {
+            throw Exception("SOCKS auth refused")
+        }
 
-        val h = host.toByteArray(Charsets.US_ASCII)
-        val req = ByteArray(4 + 1 + h.size + 2)
-        req[0] = 0x05; req[1] = 0x01; req[2] = 0x00; req[3] = 0x03 // CONNECT, ATYP=domain
-        req[4] = h.size.toByte()
-        System.arraycopy(h, 0, req, 5, h.size)
-        req[5 + h.size] = ((port shr 8) and 0xff).toByte()
-        req[6 + h.size] = (port and 0xff).toByte()
-        output.write(req); output.flush()
+        val hostBytes = host.toByteArray(Charsets.US_ASCII)
+        val request = ByteArray(5 + hostBytes.size + 2)
+        request[0] = 0x05
+        request[1] = 0x01
+        request[2] = 0x00
+        request[3] = 0x03
+        request[4] = hostBytes.size.toByte()
+        System.arraycopy(hostBytes, 0, request, 5, hostBytes.size)
+        request[5 + hostBytes.size] = ((port shr 8) and 0xff).toByte()
+        request[6 + hostBytes.size] = (port and 0xff).toByte()
+        output.write(request)
+        output.flush()
 
-        val rep = readFully(input, 4) // VER, REP, RSV, ATYP
-        if (rep[1].toInt() != 0x00) throw Exception("SOCKS connect failed rep=${rep[1].toInt()}")
-        when (rep[3].toInt()) {
-            0x01 -> readFully(input, 6)                              // IPv4 + port
-            0x04 -> readFully(input, 18)                             // IPv6 + port
-            0x03 -> { val l = readFully(input, 1)[0].toInt() and 0xff; readFully(input, l + 2) }
+        val reply = readFully(input, 4)
+        if (reply[1].toInt() != 0x00) {
+            throw Exception("SOCKS connect failed rep=${reply[1].toInt()}")
+        }
+        when (reply[3].toInt()) {
+            0x01 -> readFully(input, 6)
+            0x04 -> readFully(input, 18)
+            0x03 -> {
+                val length = readFully(input, 1)[0].toInt() and 0xff
+                readFully(input, length + 2)
+            }
             else -> throw Exception("SOCKS bad ATYP")
         }
     }
 
-    private fun wsHandshake(input: InputStream, output: OutputStream, host: String, port: Int, path: String) {
+    private fun wsHandshake(
+        input: InputStream,
+        output: OutputStream,
+        host: String,
+        port: Int,
+        path: String,
+    ) {
         val key = ByteArray(16).also { rng.nextBytes(it) }
         val keyB64 = android.util.Base64.encodeToString(key, android.util.Base64.NO_WRAP)
         val hostHeader = if (port == 80) host else "$host:$port"
-        val req = "GET $path HTTP/1.1\r\n" +
+        val request = "GET $path HTTP/1.1\r\n" +
             "Host: $hostHeader\r\n" +
             "Upgrade: websocket\r\n" +
             "Connection: Upgrade\r\n" +
             "Sec-WebSocket-Key: $keyB64\r\n" +
             "Sec-WebSocket-Version: 13\r\n\r\n"
-        output.write(req.toByteArray(Charsets.US_ASCII)); output.flush()
+        output.write(request.toByteArray(Charsets.US_ASCII))
+        output.flush()
 
-        // Read response headers up to CRLFCRLF.
-        val sb = StringBuilder()
-        while (!sb.endsWith("\r\n\r\n")) {
-            val b = input.read()
-            if (b == -1) throw Exception("WS handshake EOF")
-            sb.append(b.toChar())
+        val headers = StringBuilder()
+        while (!headers.endsWith("\r\n\r\n")) {
+            val next = input.read()
+            if (next == -1) throw Exception("WS handshake EOF")
+            headers.append(next.toChar())
         }
-        val status = sb.lineSequence().firstOrNull() ?: ""
+        val status = headers.lineSequence().firstOrNull() ?: ""
         if (!status.contains("101")) throw Exception("WS upgrade failed: $status")
     }
 
-    // ── Frame I/O ────────────────────────────────────────────────────────────────────────────
-
-    private fun readLoop(input: InputStream, id: Int) {
+    private fun readLoop(input: InputStream, socketId: String, connection: Connection) {
         val message = java.io.ByteArrayOutputStream()
         try {
-            while (connId.get() == id) {
-                val b0 = input.read()
-                if (b0 == -1) break
-                val opcode = b0 and 0x0F
-                val fin = (b0 and 0x80) != 0
-                val b1 = input.read()
-                if (b1 == -1) break
-                val masked = (b1 and 0x80) != 0
-                var len = (b1 and 0x7F).toLong()
-                if (len == 126L) {
-                    val e = readFully(input, 2); len = ((e[0].toInt() and 0xff).toLong() shl 8) or (e[1].toInt() and 0xff).toLong()
-                } else if (len == 127L) {
-                    val e = readFully(input, 8); len = 0; for (i in 0 until 8) len = (len shl 8) or (e[i].toInt() and 0xff).toLong()
+            while (!connection.closed && connections[socketId] === connection) {
+                val byte0 = input.read()
+                if (byte0 == -1) break
+                val opcode = byte0 and 0x0f
+                val final = (byte0 and 0x80) != 0
+                val byte1 = input.read()
+                if (byte1 == -1) break
+                val masked = (byte1 and 0x80) != 0
+                var length = (byte1 and 0x7f).toLong()
+                if (length == 126L) {
+                    val extended = readFully(input, 2)
+                    length =
+                        ((extended[0].toInt() and 0xff).toLong() shl 8) or
+                        (extended[1].toInt() and 0xff).toLong()
+                } else if (length == 127L) {
+                    val extended = readFully(input, 8)
+                    length = 0
+                    for (value in extended) {
+                        length = (length shl 8) or (value.toInt() and 0xff).toLong()
+                    }
                 }
+                if (length > Int.MAX_VALUE) throw Exception("WS frame too large")
                 val mask = if (masked) readFully(input, 4) else null
-                val payload = readFully(input, len.toInt())
-                if (mask != null) for (i in payload.indices) payload[i] = (payload[i].toInt() xor mask[i % 4].toInt()).toByte()
+                val payload = readFully(input, length.toInt())
+                if (mask != null) {
+                    for (index in payload.indices) {
+                        payload[index] =
+                            (payload[index].toInt() xor mask[index % 4].toInt()).toByte()
+                    }
+                }
 
                 when (opcode) {
                     0x1, 0x0 -> {
                         message.write(payload)
-                        if (fin) {
+                        if (final) {
                             val text = message.toString("UTF-8")
                             message.reset()
-                            if (connId.get() == id) emit("message", text)
+                            if (!connection.closed && connections[socketId] === connection) {
+                                emit(socketId, "message", text)
+                            }
                         }
                     }
-                    0x9 -> writeFrame(out ?: break, 0xA, payload) // ping → pong
-                    0x8 -> break                                  // close
-                    // 0xA pong: ignore
+                    0x9 -> synchronized(connection.writeLock) {
+                        val output = connection.out
+                        if (
+                            output != null &&
+                            !connection.closed &&
+                            connections[socketId] === connection
+                        ) {
+                            writeFrame(output, 0x0a, payload)
+                        }
+                    }
+                    0x8 -> break
+                    // Pong and unknown control frames need no action.
                 }
             }
         } catch (_: Exception) {
-            // fall through to close
+            // A read failure is reported as a close, matching the existing JS reconnect path.
         }
-        if (connId.get() == id) {
-            emit("close", null)
-            closeSocketQuietly()
+
+        if (connections.remove(socketId, connection)) {
+            emit(socketId, "close", null)
         }
+        closeConnection(connection)
     }
 
-    /** Write a client frame (always masked, single FIN frame). */
-    private fun writeFrame(o: OutputStream, opcode: Int, payload: ByteArray) {
-        synchronized(writeLock) {
-            val header = java.io.ByteArrayOutputStream()
-            header.write(0x80 or opcode)
-            val len = payload.size
-            when {
-                len < 126 -> header.write(0x80 or len)
-                len < 65536 -> { header.write(0x80 or 126); header.write((len shr 8) and 0xff); header.write(len and 0xff) }
-                else -> { header.write(0x80 or 127); for (i in 7 downTo 0) header.write(((len.toLong() shr (8 * i)) and 0xff).toInt()) }
+    /** Write one masked client frame. Caller holds this connection's writeLock. */
+    private fun writeFrame(output: OutputStream, opcode: Int, payload: ByteArray) {
+        val header = java.io.ByteArrayOutputStream()
+        header.write(0x80 or opcode)
+        val length = payload.size
+        when {
+            length < 126 -> header.write(0x80 or length)
+            length < 65536 -> {
+                header.write(0x80 or 126)
+                header.write((length shr 8) and 0xff)
+                header.write(length and 0xff)
             }
-            val mask = ByteArray(4).also { rng.nextBytes(it) }
-            header.write(mask)
-            val masked = ByteArray(len)
-            for (i in 0 until len) masked[i] = (payload[i].toInt() xor mask[i % 4].toInt()).toByte()
-            o.write(header.toByteArray())
-            o.write(masked)
-            o.flush()
+            else -> {
+                header.write(0x80 or 127)
+                for (index in 7 downTo 0) {
+                    header.write(((length.toLong() shr (8 * index)) and 0xff).toInt())
+                }
+            }
+        }
+        val mask = ByteArray(4).also { rng.nextBytes(it) }
+        header.write(mask)
+        val masked = ByteArray(length)
+        for (index in 0 until length) {
+            masked[index] =
+                (payload[index].toInt() xor mask[index % 4].toInt()).toByte()
+        }
+        output.write(header.toByteArray())
+        output.write(masked)
+        output.flush()
+    }
+
+    private fun readFully(input: InputStream, length: Int): ByteArray {
+        val buffer = ByteArray(length)
+        var offset = 0
+        while (offset < length) {
+            val read = input.read(buffer, offset, length - offset)
+            if (read == -1) throw Exception("EOF")
+            offset += read
+        }
+        return buffer
+    }
+
+    private fun closeConnection(connection: Connection) {
+        val writer: ExecutorService?
+        val socket: Socket?
+        synchronized(connection.writeLock) {
+            if (connection.closed) return
+            connection.closed = true
+            writer = connection.writer
+            socket = connection.socket
+            connection.writer = null
+            connection.socket = null
+            connection.out = null
+        }
+        writer?.shutdownNow()
+        try {
+            socket?.close()
+        } catch (_: Exception) {
+            // Best-effort teardown.
         }
     }
 
-    private fun readFully(input: InputStream, n: Int): ByteArray {
-        val buf = ByteArray(n)
-        var off = 0
-        while (off < n) {
-            val r = input.read(buf, off, n - off)
-            if (r == -1) throw Exception("EOF")
-            off += r
-        }
-        return buf
-    }
-
-    private fun closeSocketQuietly() {
-        // Detach the writer under the lock, then drain it OUTSIDE the lock so queued frames
-        // (masked + written on the writer thread, which also grabs writeLock) aren't lost and can't
-        // deadlock against us. Only after the queue drains do we close the underlying socket.
-        val w: ExecutorService?
-        synchronized(writeLock) {
-            w = writer
-            writer = null
-        }
-        if (w != null) {
-            w.shutdown() // no new frames accepted; already-queued frames still run
-            try { w.awaitTermination(2, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Exception) {}
-        }
-        synchronized(writeLock) {
-            try { socket?.close() } catch (_: Exception) {}
-            socket = null
-            out = null
-        }
-    }
-
-    private fun emit(type: String, data: String?) {
-        val map = WritableNativeMap()
-        map.putString("type", type)
-        if (data != null) map.putString("data", data)
+    private fun emit(socketId: String, type: String, data: String?) {
+        val event = WritableNativeMap()
+        event.putString("socketId", socketId)
+        event.putString("type", type)
+        if (data != null) event.putString("data", data)
         reactContext
             .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
-            .emit("StiqSocket", map)
+            .emit("StiqSocket", event)
     }
 }

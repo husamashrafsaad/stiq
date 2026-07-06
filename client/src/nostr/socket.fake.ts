@@ -10,6 +10,7 @@ export class FakeRelaySocket implements RelaySocket {
   private msgCb?: (data: string) => void;
   private openCb?: () => void;
   private closeCb?: () => void;
+  private isOpen = false;
 
   send(data: string): void {
     this.sent.push(data);
@@ -19,17 +20,25 @@ export class FakeRelaySocket implements RelaySocket {
   }
   onOpen(cb: () => void): void {
     this.openCb = cb;
+    if (this.isOpen) {
+      cb();
+    }
   }
   onClose(cb: () => void): void {
     this.closeCb = cb;
+    if (this.closed) {
+      cb();
+    }
   }
   close(): void {
     this.closed = true;
+    this.isOpen = false;
     this.closeCb?.();
   }
 
   // --- test drivers ---
   simulateOpen(): void {
+    this.isOpen = true;
     this.openCb?.();
   }
   emit(raw: string): void {

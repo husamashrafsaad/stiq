@@ -512,11 +512,18 @@ function ConnectingStep({
   const [slow, setSlow] = useState(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
 
-  // Advance to the exchange the instant Tor has a live circuit. It never falls back to 'tor' on a
-  // later blip — a dropped circuit surfaces as an exchange failure with its own retry.
+  // Advance to the exchange only while Tor has a live circuit. If the daemon drops before the
+  // credential arrives, return to the Tor phase; that cancels the in-flight exchange effect and
+  // automatically starts a fresh one after the cascade reaches 100% again. Keeping phase='exchange'
+  // through an offline transition made onboarding show "Verifying…" for up to 150 seconds while
+  // there was no usable transport.
   useEffect(() => {
-    if (connection === 'connected') setPhase('exchange');
-  }, [connection]);
+    if (connection === 'connected') {
+      setPhase('exchange');
+    } else if (!success) {
+      setPhase('tor');
+    }
+  }, [connection, success]);
 
   // While still waiting on Tor, flag a slow network after a grace period so the connection options
   // (and a manual restart) get a nudge. Reset whenever we (re)enter the Tor phase or restart Tor.

@@ -31,6 +31,7 @@ import java.io.File
 import java.io.InputStreamReader
 import java.io.PrintWriter
 import java.io.OutputStreamWriter
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * StiqTorModule — bundled Tor daemon + obfs4/Snowflake via IPtProxy 5.x (PLAN.md Step 4).
@@ -56,13 +57,18 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
 
     private var ptController: Controller? = null
     private var startPromise: Promise? = null
+    private var startPromiseGeneration = 0L
+    // Every start/stop gets a generation. A control-monitor thread may outlive stopService()
+    // briefly; generation checks prevent that stale thread from mutating or resolving the next
+    // cascade attempt.
+    private val lifecycleGeneration = AtomicLong(0)
+    private val controlMonitorGeneration = AtomicLong(0)
     private val fixedSocksPort = 9050
     private var lastSocksPort = fixedSocksPort
     // Tor's HTTPTunnelPort (an HTTP CONNECT proxy) — used to route an opt-in full-page WebView
     // through Tor on Android. 0 until the control-socket monitor learns the real port.
     @Volatile private var lastHttpPort = 0
     private var receiverRegistered = false
-    @Volatile private var controlSocketActive = false
     // Default-network monitor: nudges the JS layer to reconnect promptly when the device switches
     // networks (Wi-Fi↔cellular, roaming). Best-effort — absent on any failure (e.g. missing
     // ACCESS_NETWORK_STATE) so it can only ever help recovery, never break a connection.
@@ -86,6 +92,10 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     }
 
     private fun handleBroadcastStatus(status: String) {
+        // Broadcasts carry no attempt id and can arrive late from the service we just stopped.
+        // Use them only as cosmetic progress for the currently pending start. Readiness and death
+        // are authoritative on the generation-bound control socket below.
+        if (!hasPendingStart(lifecycleGeneration.get())) return
         when {
             status == TorService.STATUS_ON -> {
                 // STATUS_ON fires when SOCKS is ready, which can be well before BOOTSTRAP=100.
@@ -95,7 +105,9 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 emitBootstrapping(95, "Finalising…")
             }
             status == TorService.STATUS_STARTING -> emitBootstrapping(50, "Connecting…")
-            status == TorService.STATUS_OFF || status == "STOPPING" -> emitStopped()
+            // OFF/STOPPING is intentionally ignored here: explicit stopTor emits stopped itself,
+            // while an unexpected daemon death is reported by the control monitor. Accepting an
+            // untagged late OFF from attempt N would tear down attempt N+1.
         }
     }
 
@@ -125,9 +137,9 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         }
     }
 
-    private fun startControlSocketMonitor(torDataDir: File) {
-        if (controlSocketActive) return
-        controlSocketActive = true
+    private fun startControlSocketMonitor(torDataDir: File, generation: Long) {
+        if (lifecycleGeneration.get() != generation) return
+        controlMonitorGeneration.set(generation)
 
         Thread {
             val socketFile = File(torDataDir, "ControlSocket")
@@ -156,7 +168,7 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 return reply
             }
 
-            while (controlSocketActive && System.currentTimeMillis() < deadline) {
+            while (isMonitorCurrent(generation) && System.currentTimeMillis() < deadline) {
                 if (!socketFile.exists()) {
                     try { Thread.sleep(300) } catch (_: InterruptedException) { return@Thread }
                     continue
@@ -191,9 +203,12 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 try { Thread.sleep(300) } catch (_: InterruptedException) { return@Thread }
             }
 
-            if (localSock == null || !controlSocketActive) {
-                android.util.Log.e("StiqTor", "monitor: could not connect/auth to ControlSocket within deadline")
-                controlSocketActive = false
+            if (localSock == null || !isMonitorCurrent(generation)) {
+                if (isMonitorCurrent(generation)) {
+                    android.util.Log.e("StiqTor", "monitor: could not connect/auth to ControlSocket within deadline")
+                    failStart(generation, "Tor control connection unavailable")
+                }
+                controlMonitorGeneration.compareAndSet(generation, 0)
                 return@Thread
             }
             android.util.Log.i("StiqTor", "monitor: authenticated")
@@ -227,11 +242,7 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                     if (phase != null) {
                         val pct = Regex("PROGRESS=(\\d+)").find(phase)?.groupValues?.get(1)?.toIntOrNull() ?: 0
                         if (pct >= 100) {
-                            if (startPromise != null) {
-                                emitConnected(lastSocksPort)
-                                startPromise?.resolve(null)
-                                startPromise = null
-                            }
+                            completeStart(generation, lastSocksPort)
                         } else if (pct > 0) {
                             emitBootstrapping(pct, "Connecting")
                         }
@@ -244,13 +255,16 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 // detected and reported. Without this the monitor exited at 100% and nothing
                 // watched Tor afterwards, so JS kept showing a stale "connected" and never
                 // reconnected.
-                while (controlSocketActive) {
+                while (isMonitorCurrent(generation)) {
                     val line = inBuf!!.readLine()
                     if (line == null) {
                         // null = the control socket closed = the Tor process is gone. Only
-                        // report it if we didn't ask for the stop ourselves (stopTor clears
-                        // controlSocketActive first), so JS goes offline and reconnects.
-                        if (controlSocketActive) emitError("tor control connection lost")
+                        // report it if we didn't ask for the stop ourselves (stopTor invalidates
+                        // this generation first), so JS goes offline and reconnects.
+                        if (isMonitorCurrent(generation)) {
+                            emitError("tor control connection lost")
+                            resolveStart(generation)
+                        }
                         break
                     }
                     // 650 STATUS_CLIENT NOTICE BOOTSTRAP PROGRESS=100 TAG=done SUMMARY=Done
@@ -258,11 +272,7 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                     val pct = Regex("PROGRESS=(\\d+)").find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
                     val summary = Regex("SUMMARY=(.+)").find(line)?.groupValues?.get(1)?.trimEnd() ?: "Connecting"
                     if (pct >= 100) {
-                        if (startPromise != null) {
-                            emitConnected(lastSocksPort)
-                            startPromise?.resolve(null)
-                            startPromise = null
-                        }
+                        completeStart(generation, lastSocksPort)
                         // Do NOT break — stay connected to the control socket so we notice if
                         // Tor dies later.
                     } else if (pct > 0) {
@@ -271,10 +281,15 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 }
 
                 try { out?.print("QUIT\r\n"); out?.flush() } catch (_: Exception) {}
-                try { localSock?.close() } catch (_: Exception) {}
-            } catch (_: Exception) {}
+                try { localSock.close() } catch (_: Exception) {}
+            } catch (e: Exception) {
+                if (isMonitorCurrent(generation)) {
+                    android.util.Log.e("StiqTor", "monitor failed", e)
+                    failStart(generation, e.message ?: "Tor control monitor failed")
+                }
+            }
 
-            controlSocketActive = false
+            controlMonitorGeneration.compareAndSet(generation, 0)
         }.start()
     }
 
@@ -283,7 +298,7 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     @ReactMethod
     fun startTor(config: ReadableMap, promise: Promise) {
         android.util.Log.i("StiqTor", "startTor() called transport=${config.getString("transport")}")
-        startPromise = promise
+        val generation = beginStart(promise)
         emitStarting()
         registerNetworkMonitor()
 
@@ -318,6 +333,7 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                     android.util.Log.i("StiqTor", "startTor: waiting for prior tor to exit…")
                     try { Thread.sleep(200) } catch (_: InterruptedException) { return@Thread }
                 }
+                if (lifecycleGeneration.get() != generation) return@Thread
 
                 // Always start a pluggable transport, even in 'direct' mode where the torrc
                 // won't reference it. Skipping it made the FIRST TorService bind of the
@@ -327,6 +343,14 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 // lightweight default used purely for this warm-up.)
                 val ptTransport = if (transport == "direct") "obfs4" else transport
                 val ptPort = startPt(ptTransport, ptStateDir.absolutePath)
+                if (lifecycleGeneration.get() != generation) {
+                    try {
+                        ptController?.stop(IPtProxy.Obfs4)
+                        ptController?.stop(IPtProxy.Snowflake)
+                        ptController?.stop(IPtProxy.Webtunnel)
+                    } catch (_: Exception) {}
+                    return@Thread
+                }
                 android.util.Log.i(
                     "StiqTor",
                     if (transport == "direct") "direct mode (pt warmed port=$ptPort); binding TorService"
@@ -355,17 +379,20 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 }
 
                 val torrc = buildTorrc(transport, ptPort, torDataDir.absolutePath, bridgeLines, onionAuthDir)
-                File(torServiceDir, "torrc").writeText(torrc)
+                if (!writeTorrcIfCurrent(generation, File(torServiceDir, "torrc"), torrc)) {
+                    return@Thread
+                }
 
                 // Start monitoring the control socket BEFORE binding (it waits for the socket
                 // file to appear, so the ordering doesn't matter).
-                startControlSocketMonitor(torDataDir)
+                startControlSocketMonitor(torDataDir, generation)
 
                 val intent = Intent(reactContext, TorService::class.java)
                     .putExtra("org.torproject.android.intent.extra.PACKAGE_NAME", reactContext.packageName)
                     .putExtra("org.torproject.android.intent.extra.SERVICE_PACKAGE_NAME", reactContext.packageName)
 
                 Handler(Looper.getMainLooper()).post {
+                    if (lifecycleGeneration.get() != generation) return@post
                     // Register the global broadcast receiver as a fast path.
                     if (!receiverRegistered) {
                         try {
@@ -393,17 +420,13 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                     try {
                         reactContext.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
                     } catch (e: Exception) {
-                        emitError("service bind failed: ${e.message}")
-                        startPromise?.resolve(null)
-                        startPromise = null
+                        failStart(generation, "service bind failed: ${e.message}")
                     }
                 }
 
             } catch (e: Throwable) {
                 android.util.Log.e("StiqTor", "startTor failed", e)
-                emitError(e.message ?: "startTor failed")
-                promise.resolve(null)
-                startPromise = null
+                failStart(generation, e.message ?: "startTor failed")
             }
         }.start()
     }
@@ -411,7 +434,9 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     @ReactMethod
     fun stopTor(promise: Promise) {
         android.util.Log.i("StiqTor", "stopTor() called")
-        controlSocketActive = false
+        lifecycleGeneration.incrementAndGet()
+        controlMonitorGeneration.set(0)
+        resolveAnyStart()
         unregisterNetworkMonitor()
         if (receiverRegistered) {
             try { reactContext.unregisterReceiver(globalStatusReceiver) } catch (_: Exception) {}
@@ -526,6 +551,65 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     @ReactMethod fun removeListeners(@Suppress("UNUSED_PARAMETER") count: Int) {}
 
     // ── Private helpers ────────────────────────────────────────────────────────────────────
+
+    @Synchronized
+    private fun beginStart(promise: Promise): Long {
+        val generation = lifecycleGeneration.incrementAndGet()
+        // Invalidate the old monitor immediately, even if its blocking read has not returned yet.
+        controlMonitorGeneration.set(generation)
+        startPromise?.resolve(null)
+        startPromise = promise
+        startPromiseGeneration = generation
+        return generation
+    }
+
+    @Synchronized
+    private fun hasPendingStart(generation: Long): Boolean =
+        startPromise != null &&
+            startPromiseGeneration == generation &&
+            lifecycleGeneration.get() == generation
+
+    private fun isMonitorCurrent(generation: Long): Boolean =
+        lifecycleGeneration.get() == generation &&
+            controlMonitorGeneration.get() == generation
+
+    @Synchronized
+    private fun writeTorrcIfCurrent(generation: Long, file: File, torrc: String): Boolean {
+        if (lifecycleGeneration.get() != generation) return false
+        file.writeText(torrc)
+        return true
+    }
+
+    @Synchronized
+    private fun completeStart(generation: Long, socksPort: Int) {
+        if (!hasPendingStart(generation)) return
+        emitConnected(socksPort)
+        startPromise?.resolve(null)
+        startPromise = null
+        startPromiseGeneration = 0
+    }
+
+    @Synchronized
+    private fun resolveStart(generation: Long) {
+        if (startPromiseGeneration != generation) return
+        startPromise?.resolve(null)
+        startPromise = null
+        startPromiseGeneration = 0
+    }
+
+    @Synchronized
+    private fun resolveAnyStart() {
+        startPromise?.resolve(null)
+        startPromise = null
+        startPromiseGeneration = 0
+    }
+
+    private fun failStart(generation: Long, message: String) {
+        if (lifecycleGeneration.get() != generation) return
+        controlMonitorGeneration.compareAndSet(generation, 0)
+        emitError(message)
+        resolveStart(generation)
+    }
 
     private fun startPt(transport: String, stateDir: String): Int {
         // Reuse the single process-wide Controller. IPtProxy/gomobile only permits one

@@ -8,6 +8,15 @@ import type {Community} from './community';
 
 const ONION = `ws://${'a'.repeat(56)}.onion`;
 const tick = () => new Promise<void>(r => setTimeout(r, 0));
+async function waitFor(cond: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const start = Date.now();
+  while (!cond()) {
+    if (Date.now() - start > timeoutMs) {
+      throw new Error('waitFor timed out');
+    }
+    await new Promise<void>(r => setTimeout(r, 5));
+  }
+}
 
 function organizer() {
   const sk = generateSecretKey();
@@ -35,6 +44,102 @@ function readSent(socket: FakeRelaySocket) {
 }
 
 describe('runCredentialExchange', () => {
+  it('sends the request when the relay socket opened before crypto preparation finished', async () => {
+    const org = organizer();
+    const socket = new FakeRelaySocket();
+    socket.simulateOpen(); // fast onion handshake wins the race with Enrollment.begin/PoW
+
+    const pending = runCredentialExchange({
+      socket,
+      community: community(org.pub),
+      inviteCode: 'STIQ-ABCD-2345-MNPQ',
+      blindRsa: new MockBlindRsa(),
+      powDifficulty: 0,
+      timeoutMs: 30,
+    });
+    await tick();
+    await tick();
+
+    expect(readSent(socket).request).toBeDefined();
+    await pending; // let the short test timeout clear its timer/listener state
+  });
+
+  it('fails promptly when the onion socket died before handlers were registered', async () => {
+    const org = organizer();
+    const socket = new FakeRelaySocket();
+    socket.close();
+
+    const result = await runCredentialExchange({
+      socket,
+      community: community(org.pub),
+      inviteCode: 'STIQ-ABCD-2345-MNPQ',
+      blindRsa: new MockBlindRsa(),
+      powDifficulty: 0,
+      timeoutMs: 5_000,
+    });
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.timedOut).toBeUndefined();
+      expect(result.error).toContain('connection closed');
+    }
+  });
+
+  it('reuses one signed request and reply mailbox across fresh sockets after a circuit loss', async () => {
+    const org = organizer();
+    const sockets = [new FakeRelaySocket(), new FakeRelaySocket()];
+    let connects = 0;
+
+    const resultP = runCredentialExchange({
+      connect: () => sockets[connects++]!,
+      attempts: 2,
+      backoffMs: 0,
+      community: community(org.pub),
+      inviteCode: 'STIQ-ABCD-2345-MNPQ',
+      blindRsa: new MockBlindRsa(),
+      powDifficulty: 0,
+      timeoutMs: 1_000,
+    });
+
+    await waitFor(() => connects === 1);
+    sockets[0]!.simulateOpen();
+    await waitFor(() => readSent(sockets[0]!).request !== undefined);
+    const first = readSent(sockets[0]!);
+    sockets[0]!.close();
+
+    await waitFor(() => connects === 2);
+    sockets[1]!.simulateOpen();
+    await waitFor(() => readSent(sockets[1]!).request !== undefined);
+    const second = readSent(sockets[1]!);
+
+    expect(second.request.id).toBe(first.request.id);
+    const firstPayload = JSON.parse(
+      nip44.decrypt(first.request.content, nip44.utils.getConversationKey(org.sk, first.request.pubkey)),
+    );
+    const secondPayload = JSON.parse(
+      nip44.decrypt(second.request.content, nip44.utils.getConversationKey(org.sk, second.request.pubkey)),
+    );
+    expect(secondPayload.replyPubkey).toBe(firstPayload.replyPubkey);
+    expect(secondPayload.blindedToken).toBe(firstPayload.blindedToken);
+
+    const blindSig = bytesToBase64(new Uint8Array([1, 2, 3, 4]));
+    const response = finalizeEvent(
+      {
+        kind: KIND_ENROLL_RESPONSE,
+        created_at: Math.floor(Date.now() / 1000),
+        tags: [['p', secondPayload.replyPubkey]],
+        content: nip44.encrypt(
+          JSON.stringify({blindSig}),
+          nip44.utils.getConversationKey(org.sk, secondPayload.replyPubkey),
+        ),
+      },
+      org.sk,
+    );
+    sockets[1]!.emitEvent(second.subId, response);
+
+    await expect(resultP).resolves.toMatchObject({ok: true});
+  });
+
   it('completes the round-trip and returns an enrolled session', async () => {
     const org = organizer();
     const socket = new FakeRelaySocket();
@@ -140,6 +245,87 @@ describe('runCredentialExchange', () => {
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.error).toContain('insufficient proof-of-work');
+    }
+  });
+
+  it('keeps waiting when a retry publish is reported as an already-stored duplicate', async () => {
+    const org = organizer();
+    const socket = new FakeRelaySocket();
+    const resultP = runCredentialExchange({
+      socket,
+      community: community(org.pub),
+      inviteCode: 'STIQ-ABCD-2345-MNPQ',
+      blindRsa: new MockBlindRsa(),
+      powDifficulty: 0,
+      timeoutMs: 1_000,
+    });
+    await tick();
+    socket.simulateOpen();
+    await waitFor(() => readSent(socket).request !== undefined);
+    const {subId, request} = readSent(socket);
+    socket.emit(JSON.stringify(['OK', request.id, false, 'duplicate: already have this event']));
+
+    const reqConvKey = nip44.utils.getConversationKey(org.sk, request.pubkey);
+    const payload = JSON.parse(nip44.decrypt(request.content, reqConvKey));
+    const response = finalizeEvent(
+      {
+        kind: KIND_ENROLL_RESPONSE,
+        created_at: Math.floor(Date.now() / 1000),
+        tags: [['p', payload.replyPubkey]],
+        content: nip44.encrypt(
+          JSON.stringify({blindSig: bytesToBase64(Uint8Array.of(1, 2, 3))}),
+          nip44.utils.getConversationKey(org.sk, payload.replyPubkey),
+        ),
+      },
+      org.sk,
+    );
+    socket.emitEvent(subId, response);
+    await expect(resultP).resolves.toMatchObject({ok: true});
+  });
+
+  it('fails explicitly instead of timing out when an authenticated response cannot be unblinded', async () => {
+    const org = organizer();
+    const socket = new FakeRelaySocket();
+    const mock = new MockBlindRsa();
+    const resultP = runCredentialExchange({
+      socket,
+      community: community(org.pub),
+      inviteCode: 'STIQ-ABCD-2345-MNPQ',
+      blindRsa: {
+        blind: (key, token) => mock.blind(key, token),
+        finalize: async () => {
+          throw new Error('blind signature verification failed');
+        },
+      },
+      powDifficulty: 0,
+      timeoutMs: 100,
+    });
+
+    await tick();
+    socket.simulateOpen();
+    await waitFor(() => readSent(socket).request !== undefined);
+    const {subId, request} = readSent(socket);
+    const reqConvKey = nip44.utils.getConversationKey(org.sk, request.pubkey);
+    const payload = JSON.parse(nip44.decrypt(request.content, reqConvKey));
+    const response = finalizeEvent(
+      {
+        kind: KIND_ENROLL_RESPONSE,
+        created_at: Math.floor(Date.now() / 1000),
+        tags: [['p', payload.replyPubkey]],
+        content: nip44.encrypt(
+          JSON.stringify({blindSig: bytesToBase64(Uint8Array.of(9, 9, 9))}),
+          nip44.utils.getConversationKey(org.sk, payload.replyPubkey),
+        ),
+      },
+      org.sk,
+    );
+    socket.emitEvent(subId, response);
+
+    const result = await resultP;
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.timedOut).toBeUndefined();
+      expect(result.error).toContain('blind signature verification failed');
     }
   });
 });

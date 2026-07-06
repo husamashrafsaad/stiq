@@ -25,6 +25,90 @@ const KIND_DRAW_RESPONSE = 9025;
 const KIND_UNLOCK_REQUEST = 9026;
 const KIND_UNLOCK_RESPONSE = 9027;
 const MAILBOX_TTL_SECONDS = 48 * 3600;
+const RESPONSE_ACK_TIMEOUT_MS = 15_000;
+
+/**
+ * Track response EVENT publishes until the relay sends their matching NIP-01 OK frame. A successful
+ * `ws.send()` only means bytes reached the kernel; without OK, the organizer must not consume the
+ * request or assume the encrypted response was admitted and stored.
+ *
+ * Exported as a small dependency-free unit so the delivery contract can be regression-tested.
+ */
+export function createResponsePublisher(timeoutMs = RESPONSE_ACK_TIMEOUT_MS) {
+  const pending = new Map(); // event id -> {ws, promise, resolve, reject, timer}
+
+  function deliveryError(error) {
+    const wrapped = error instanceof Error ? error : new Error(String(error));
+    wrapped.mailboxDelivery = true;
+    return wrapped;
+  }
+
+  function settle(id, entry, error) {
+    if (pending.get(id) !== entry) return;
+    pending.delete(id);
+    clearTimeout(entry.timer);
+    if (error) entry.reject(deliveryError(error));
+    else entry.resolve();
+  }
+
+  return {
+    publish(ws, event) {
+      const existing = pending.get(event?.id);
+      if (existing) {
+        if (existing.ws === ws) return existing.promise;
+        return Promise.reject(new Error('mailbox response id is already pending on another socket'));
+      }
+
+      let resolve;
+      let reject;
+      const promise = new Promise((ok, fail) => {
+        resolve = ok;
+        reject = fail;
+      });
+      const entry = {ws, promise, resolve, reject, timer: null};
+      entry.timer = setTimeout(
+        () =>
+          settle(
+            event.id,
+            entry,
+            new Error('relay did not acknowledge the mailbox response in time'),
+        ),
+        Math.max(1, timeoutMs),
+      );
+      pending.set(event.id, entry);
+
+      try {
+        // The callback catches local write failures. Relay admission is confirmed separately by OK.
+        ws.send(JSON.stringify(['EVENT', event]), error => {
+          if (error) settle(event.id, entry, error);
+        });
+      } catch (error) {
+        settle(event.id, entry, error);
+      }
+      return promise;
+    },
+
+    handleMessage(ws, msg) {
+      if (!Array.isArray(msg) || msg[0] !== 'OK' || typeof msg[1] !== 'string') return false;
+      const entry = pending.get(msg[1]);
+      if (!entry || entry.ws !== ws) return false;
+      settle(
+        msg[1],
+        entry,
+        msg[2] === true
+          ? null
+          : new Error('relay rejected mailbox response: ' + (msg[3] || 'rejected')),
+      );
+      return true;
+    },
+
+    failSocket(ws, error = new Error('relay socket closed before acknowledging the mailbox response')) {
+      for (const [id, entry] of pending) {
+        if (entry.ws === ws) settle(id, entry, error);
+      }
+    },
+  };
+}
 
 // Requests carry an `expiration` tag of now + MAILBOX_TTL_SECONDS, so an event older than the TTL
 // can never be answered anyway. We keep the processed-id memory (and the subscription `since`
@@ -186,6 +270,7 @@ export async function startMailbox(o) {
   }
 
   const {finalizeEvent, getEventHash} = ntPure;
+  const responsePublisher = createResponsePublisher();
 
   /** Mine a `nonce` tag so the (unsigned) event id has >= difficulty leading zero bits. */
   function mine(unsigned, difficulty) {
@@ -206,14 +291,15 @@ export async function startMailbox(o) {
       replyPubkey = payload.replyPubkey;
       const blinded = Buffer.from(payload.blindedToken, 'base64');
       const sig = await o.signToken(payload.inviteCode, blinded);
-      sendResponse(ws, replyPubkey, {blindSig: Buffer.from(sig).toString('base64')});
+      await sendResponse(ws, replyPubkey, {blindSig: Buffer.from(sig).toString('base64')});
       log('signed enrollment for invite ' + payload.inviteCode);
     } catch (e) {
       // A drop-eligible error (an invite code that doesn't exist — a credential-less flood) gets NO
       // reply, removing the mined+signed response an attacker could otherwise force per request. A
       // real member's error (e.g. "invite already used") is not drop-eligible, so they still hear why.
       if (e?.drop) { log('dropped invalid enrollment (no response sent)'); return; }
-      if (replyPubkey) sendResponse(ws, replyPubkey, {error: e?.message || 'enrollment failed'});
+      if (e?.mailboxDelivery) throw e;
+      if (replyPubkey) await sendResponse(ws, replyPubkey, {error: e?.message || 'enrollment failed'});
       log('request error: ' + (e?.message || e));
     }
   }
@@ -232,10 +318,11 @@ export async function startMailbox(o) {
       // can't force a mined + signed reply per request. `body` is the client-facing payload.
       const {drop, ...body} = (await o.drawTokens(payload)) || {};
       if (drop) { log('dropped invalid draw request (no response sent)'); return; }
-      sendResponse(ws, replyPubkey, body, KIND_DRAW_RESPONSE);
+      await sendResponse(ws, replyPubkey, body, KIND_DRAW_RESPONSE);
       if (body.sigs) log('drew ' + body.sigs.length + ' tokens for epoch ' + payload.epoch);
     } catch (e) {
-      if (replyPubkey) sendResponse(ws, replyPubkey, {error: e?.message || 'draw failed'}, KIND_DRAW_RESPONSE);
+      if (e?.mailboxDelivery) throw e;
+      if (replyPubkey) await sendResponse(ws, replyPubkey, {error: e?.message || 'draw failed'}, KIND_DRAW_RESPONSE);
       log('draw error: ' + (e?.message || e));
     }
   }
@@ -251,15 +338,16 @@ export async function startMailbox(o) {
       const payload = JSON.parse(ntNip44.decrypt(ev.content, convKey));
       replyPubkey = payload.replyPubkey;
       const result = await o.unlockEpoch(payload); // {key?} | {error?}
-      sendResponse(ws, replyPubkey, result, KIND_UNLOCK_RESPONSE);
+      await sendResponse(ws, replyPubkey, result, KIND_UNLOCK_RESPONSE);
       if (result.key) log('unlocked content epoch ' + payload.epoch);
     } catch (e) {
-      if (replyPubkey) sendResponse(ws, replyPubkey, {error: e?.message || 'unlock failed'}, KIND_UNLOCK_RESPONSE);
+      if (e?.mailboxDelivery) throw e;
+      if (replyPubkey) await sendResponse(ws, replyPubkey, {error: e?.message || 'unlock failed'}, KIND_UNLOCK_RESPONSE);
       log('unlock error: ' + (e?.message || e));
     }
   }
 
-  function sendResponse(ws, replyPubkey, body, kind = KIND_ENROLL_RESPONSE) {
+  async function sendResponse(ws, replyPubkey, body, kind = KIND_ENROLL_RESPONSE) {
     const now = Math.floor(Date.now() / 1000);
     const convKey = ntNip44.utils.getConversationKey(o.organizerSk, replyPubkey);
     const unsigned = {
@@ -270,7 +358,7 @@ export async function startMailbox(o) {
       content: ntNip44.encrypt(JSON.stringify(body), convKey),
     };
     const event = finalizeEvent(mine(unsigned, o.enrollPoW), o.organizerSk);
-    ws.send(JSON.stringify(['EVENT', event]));
+    await responsePublisher.publish(ws, event);
   }
 
   let ws = null;
@@ -287,7 +375,8 @@ export async function startMailbox(o) {
     // mailbox. The transport is chosen purely from the URL.
     const isOnion = /\.onion(?::\d+)?(?:\/|$)/i.test(o.relayUrl);
     const wsOpts = isOnion ? {agent: new SocksProxyAgent(socks)} : {};
-    ws = new WebSocket(o.relayUrl, wsOpts);
+    const socket = new WebSocket(o.relayUrl, wsOpts);
+    ws = socket;
     const subId = 'org-mailbox';
 
     // Subscribe to enrollment requests and — when the handlers are wired — token-draw and
@@ -295,18 +384,19 @@ export async function startMailbox(o) {
     const kinds = [KIND_ENROLL_REQUEST];
     if (o.drawTokens) kinds.push(KIND_DRAW_REQUEST);
     if (o.unlockEpoch) kinds.push(KIND_UNLOCK_REQUEST);
-    ws.on('open', () => {
+    socket.on('open', () => {
       log('connected to relay (' + (isOnion ? 'Tor' : 'direct') + '); listening for requests.');
       // Ask the relay only for events newer than (highWater - overlap): it stops replaying most
       // history, and the overlap keeps requests that arrived during a reconnect gap. Fresh install
       // (highWater 0) omits `since` entirely so nothing is missed on first run.
       const filter = {kinds, '#p': [o.organizerPub]};
       if (highWater > 0) filter.since = Math.max(0, highWater - SINCE_OVERLAP_SECONDS);
-      ws.send(JSON.stringify(['REQ', subId, filter]));
+      socket.send(JSON.stringify(['REQ', subId, filter]));
     });
-    ws.on('message', data => {
+    socket.on('message', data => {
       let msg;
       try { msg = JSON.parse(data.toString()); } catch { return; }
+      if (responsePublisher.handleMessage(socket, msg)) return;
       if (msg[0] !== 'EVENT' || msg[1] !== subId) return;
       const ev = msg[2];
       // Pick the handler by kind up front so unknown kinds cost nothing.
@@ -325,12 +415,27 @@ export async function startMailbox(o) {
       // Dedupe BEFORE decrypt/PoW: stale replays (from the overlap window or a since-less relay)
       // cost one Set lookup, not a full decrypt + mined error response.
       if (!shouldProcess(ev, seen, Math.floor(Date.now() / 1000))) return;
-      noteProcessed(ev);
       inFlight++;
-      void handler(ws, ev).finally(() => { inFlight--; });
+      void handler(socket, ev)
+        .then(() => {
+          // Persist dedupe/high-water only after the response was accepted by the relay (or the
+          // request was intentionally dropped). A local ws.send() is not proof of delivery.
+          noteProcessed(ev);
+        })
+        .catch(error => {
+          // shouldProcess() claimed the id while it was in flight. Release that claim so the
+          // client's exact-event retry can safely recover after a lost organizer connection/OK.
+          seen.delete(ev.id);
+          seenAt.delete(ev.id);
+          log('mailbox response not delivered; request remains retryable (' + (error?.message || error) + ')');
+        })
+        .finally(() => { inFlight--; });
     });
-    ws.on('close', () => { if (!stopped) scheduleReconnect(); });
-    ws.on('error', err => { log('socket error: ' + (err?.message || err)); try { ws.close(); } catch {} });
+    socket.on('close', () => {
+      responsePublisher.failSocket(socket);
+      if (!stopped) scheduleReconnect();
+    });
+    socket.on('error', err => { log('socket error: ' + (err?.message || err)); try { socket.close(); } catch {} });
   }
 
   function scheduleReconnect() {

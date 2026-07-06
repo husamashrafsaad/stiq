@@ -6,7 +6,8 @@
   "description": "Stiq community organizer tools",
   "scripts": {
     "organizer": "node organizer-server.mjs",
-    "sign": "node issuer.js"
+    "sign": "node issuer.js",
+    "test": "node mailbox_dedupe_test.mjs && node mailbox_publish_test.mjs && node invite-issuance_test.mjs && node contentEpochKeys_test.mjs"
   },
   "engines": {
     "node": ">=18"
