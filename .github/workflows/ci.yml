@@ -24,6 +24,22 @@ jobs:
       - run: npm test -- --ci
 
   # No-telemetry guard (PLAN.md §3.2): fail if a known analytics/crash SDK is added.
+  issuer:
+    name: Issuer mailbox (test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: issuer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: issuer/package-lock.json
+      - run: npm ci
+      - run: npm test
+
   no-telemetry:
     name: No telemetry guard
     runs-on: ubuntu-latest

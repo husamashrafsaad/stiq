@@ -34,10 +34,16 @@ import type {EventStore} from './store';
 export interface NegentropySyncOptions {
   /** Sub id for the reconciliation session and its fallback REQ. Defaults to 'feed'. */
   subId?: string;
-  /** Filter describing the full feed set to reconcile (e.g. feed kinds, optional limit). */
-  filter: ReqFilter;
-  /** Snapshot of locally-cached {id, timestamp} for the feed kinds, taken at connect time. */
-  getItems: () => NegItem[];
+  /**
+   * Filter describing the feed window to reconcile. A factory is preferred so a cold cache can
+   * use a bounded `limit`, while later rounds use the current incremental `since` window.
+   */
+  filter: ReqFilter | (() => ReqFilter);
+  /**
+   * Snapshot of locally-cached {id, timestamp} inside the resolved reconciliation filter.
+   * The resolved filter is passed in so both sides reconcile the same bounded window.
+   */
+  getItems: (filter: ReqFilter) => NegItem[];
   /** The legacy incremental feed REQ to fall back to on any reconciliation error. */
   fallbackFilter: () => ReqFilter;
   /** Outbound frame-size cap in bytes (0 = unlimited). */
@@ -50,6 +56,14 @@ export interface NegentropySyncOptions {
 export interface Subscription {
   subId: string;
   filter: ReqFilter;
+  /**
+   * Page older stored history through short-lived companion subscriptions instead of allowing
+   * one REQ to flood the JS thread. The root subscription remains open for live events.
+   */
+  pagination?: {
+    pageSize: number;
+    delayMs?: number;
+  };
 }
 
 /**
@@ -77,6 +91,13 @@ export interface RelayClientOptions {
   publishTimeoutMs?: number;
   /** Enable NIP-77 feed reconciliation (with automatic fallback). Absent = legacy sync. */
   negentropy?: NegentropySyncOptions;
+  /**
+   * Process at most this many inbound relay frames per macrotask. Zero (the default) preserves
+   * synchronous behaviour for tests; production enables it so touch handling can run during sync.
+   */
+  inboundBatchSize?: number;
+  /** Stop an inbound batch after this much JS time even if `inboundBatchSize` was not reached. */
+  inboundTimeSliceMs?: number;
 }
 
 /** Relay response to a published event (the OK frame). */
@@ -93,7 +114,27 @@ const DEFAULT_OVERLAP_SECONDS = 300;
  * negentropy delta (potentially thousands of ids) drain as independent chunks instead of one
  * giant REQ that can't complete within the per-fetch cleanup window.
  */
-const FETCH_CHUNK_SIZE = 100;
+const FETCH_CHUNK_SIZE = 25;
+/** Briefly yield between missing-id chunks so rendering and touch dispatch get a turn. */
+const FETCH_NEXT_CHUNK_DELAY_MS = 25;
+const DEFAULT_INBOUND_TIME_SLICE_MS = 8;
+const MAX_PAGINATION_PAGE_SIZE = 500;
+
+interface PagedBackfillState {
+  rootSubId: string;
+  baseFilter: ReqFilter;
+  pageSize: number;
+  currentLimit: number;
+  delayMs: number;
+  pageIndex: number;
+  currentSubId: string;
+  currentUntil?: number;
+  received: number;
+  oldestCreatedAt?: number;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+type IngestResult = 'stored' | 'known' | 'rejected';
 
 export class RelayClient {
   private readonly subId: string;
@@ -111,15 +152,25 @@ export class RelayClient {
   /** One-off id-scoped fetches (e.g. quoted posts). subId → cleanup. */
   private readonly fetchSubs = new Map<string, () => void>();
   private fetchSeq = 0;
+  /** Missing-id chunks drain one at a time; opening all chunks together recreates a firehose. */
+  private readonly fetchQueue: string[][] = [];
+  private activeIdFetchSubId?: string;
   /** Ids already fetched/in-flight so we don't re-request the same quoted post. */
   private readonly fetchedIds = new Set<string>();
   /** Filter keys already fetched/in-flight so we don't re-request the same addressable (naddr). */
   private readonly fetchedFilters = new Set<string>();
   private readonly publishTimeoutMs: number;
+  private readonly inboundBatchSize: number;
+  private readonly inboundTimeSliceMs: number;
+  private readonly inboundQueue: string[] = [];
+  private inboundHead = 0;
+  private inboundTimer?: ReturnType<typeof setTimeout>;
   /** Sub ids opened by the last plan (used to route EVENT/EOSE for any of them). */
   private knownSubIds = new Set<string>();
   /** Sub ids still awaiting their EOSE; synced once empty. */
   private pendingSubs = new Set<string>();
+  /** Root/page sub ids point to their shared historical pagination state. */
+  private readonly pagedSubs = new Map<string, PagedBackfillState>();
   private synced = false;
 
   // ── NIP-77 feed reconciliation (optional; falls back to a normal feed REQ on any error) ──
@@ -129,6 +180,8 @@ export class RelayClient {
   private neg: Negentropy | null = null;
   private negActive = false;
   private negNeed: string[] = [];
+  /** Keep the NIP-77 sync slot pending until its sequential missing-id queue has drained. */
+  private negFetchPending = false;
   private negTimer?: ReturnType<typeof setTimeout>;
 
   // ── Manual pull-to-refresh resync (separate from the connection-level initial sync) ──
@@ -152,11 +205,16 @@ export class RelayClient {
     this.overlapSeconds = options.overlapSeconds ?? DEFAULT_OVERLAP_SECONDS;
     this.plan = options.plan ?? (() => this.defaultPlan());
     this.publishTimeoutMs = options.publishTimeoutMs ?? DEFAULT_PUBLISH_TIMEOUT_MS;
+    this.inboundBatchSize = Math.max(0, Math.trunc(options.inboundBatchSize ?? 0));
+    this.inboundTimeSliceMs = Math.max(
+      1,
+      Math.trunc(options.inboundTimeSliceMs ?? DEFAULT_INBOUND_TIME_SLICE_MS),
+    );
     this.negOptions = options.negentropy;
     this.negSubId = options.negentropy?.subId ?? 'feed';
     this.negTimeoutMs = options.negentropy?.timeoutMs ?? 30_000;
     this.socket.onOpen(() => this.sendSubscribe());
-    this.socket.onMessage(data => this.handleMessage(data));
+    this.socket.onMessage(data => this.receiveMessage(data));
   }
 
   /**
@@ -256,7 +314,8 @@ export class RelayClient {
    *
    * The need-list is CHUNKED (a cold-cache reconciliation can produce hundreds-to-thousands of ids,
    * and one giant `{ids:[…]}` REQ frame both bloats a single Tor frame and can't drain within the
-   * cleanup window). Each chunk gets its own sub + timeout, so a slow chunk can't starve the others.
+   * cleanup window). Each chunk gets its own sub + timeout and drains sequentially, so one delta
+   * cannot recreate the same event storm as the original giant request.
    *
    * Un-blacklist on cleanup: an id is added to fetchedIds up front (so re-renders don't re-request an
    * in-flight id), but at cleanup any requested id whose event never actually arrived (`!store.has`)
@@ -269,14 +328,20 @@ export class RelayClient {
     const want = ids.filter(id => id && !this.fetchedIds.has(id));
     if (want.length === 0) return;
     for (let i = 0; i < want.length; i += FETCH_CHUNK_SIZE) {
-      this.fetchChunk(want.slice(i, i + FETCH_CHUNK_SIZE));
+      const chunk = want.slice(i, i + FETCH_CHUNK_SIZE);
+      for (const id of chunk) this.fetchedIds.add(id);
+      this.fetchQueue.push(chunk);
     }
+    this.pumpFetchQueue();
   }
 
-  /** Open one id-scoped REQ for a bounded chunk of ids, un-blacklisting any that never arrive. */
-  private fetchChunk(want: string[]): void {
-    for (const id of want) this.fetchedIds.add(id);
+  /** Open the next id-scoped chunk only after the prior chunk reached EOSE/timeout. */
+  private pumpFetchQueue(): void {
+    if (this.activeIdFetchSubId !== undefined) return;
+    const want = this.fetchQueue.shift();
+    if (!want) return;
     const subId = `fetch:${this.fetchSeq++}`;
+    this.activeIdFetchSubId = subId;
     this.knownSubIds.add(subId);
     const cleanup = (): void => {
       if (!this.fetchSubs.delete(subId)) return;
@@ -286,9 +351,19 @@ export class RelayClient {
         if (!this.store.has(id)) this.fetchedIds.delete(id);
       }
       try { this.socket.send(closeMessage(subId)); } catch { /* socket gone */ }
+      if (this.activeIdFetchSubId === subId) {
+        this.activeIdFetchSubId = undefined;
+        if (this.fetchQueue.length === 0) {
+          this.completeNegentropyFetch();
+        } else {
+          const timer = setTimeout(() => this.pumpFetchQueue(), FETCH_NEXT_CHUNK_DELAY_MS);
+          (timer as {unref?: () => void}).unref?.();
+        }
+      }
     };
     this.fetchSubs.set(subId, cleanup);
-    setTimeout(cleanup, 12_000);
+    const timer = setTimeout(cleanup, 12_000);
+    (timer as {unref?: () => void}).unref?.();
     try {
       this.socket.send(reqMessage(subId, [{ids: want}]));
     } catch {
@@ -327,6 +402,7 @@ export class RelayClient {
     const subs = this.plan();
     this.synced = false;
     this.clearNegentropy(); // drop any half-open session from a previous connection
+    this.clearPagedBackfills();
     const subIds = subs.map(s => s.subId);
     // With NIP-77 enabled the feed is reconciled on `negSubId` (the injected plan omits the
     // feed sub); that session still counts toward "synced" so onSynced waits for it.
@@ -338,8 +414,25 @@ export class RelayClient {
       this.markSynced();
       return;
     }
-    for (const {subId, filter} of subs) {
-      this.socket.send(reqMessage(subId, [filter]));
+    for (const {subId, filter, pagination} of subs) {
+      if (pagination) {
+        const pageSize = Math.max(1, Math.trunc(pagination.pageSize));
+        const boundedFilter = {...filter, limit: pageSize};
+        this.pagedSubs.set(subId, {
+          rootSubId: subId,
+          baseFilter: boundedFilter,
+          pageSize,
+          currentLimit: pageSize,
+          delayMs: Math.max(0, Math.trunc(pagination.delayMs ?? 50)),
+          pageIndex: 0,
+          currentSubId: subId,
+          currentUntil: boundedFilter.until,
+          received: 0,
+        });
+        this.socket.send(reqMessage(subId, [boundedFilter]));
+      } else {
+        this.socket.send(reqMessage(subId, [filter]));
+      }
     }
     if (useNeg) {
       this.startNegentropy();
@@ -350,12 +443,13 @@ export class RelayClient {
   private startNegentropy(): void {
     const opts = this.negOptions;
     if (!opts) return;
+    this.negNeed = [];
+    this.negActive = true;
     try {
-      const storage = NegentropyStorage.fromItems(opts.getItems());
+      const filter = typeof opts.filter === 'function' ? opts.filter() : opts.filter;
+      const storage = NegentropyStorage.fromItems(opts.getItems(filter));
       this.neg = new Negentropy(storage, opts.frameSizeLimit ?? 0);
-      this.negNeed = [];
-      this.negActive = true;
-      this.socket.send(negOpenMessage(this.negSubId, opts.filter, this.neg.initiate()));
+      this.socket.send(negOpenMessage(this.negSubId, filter, this.neg.initiate()));
       this.negTimer = setTimeout(() => this.negFallback(), this.negTimeoutMs);
       // Don't let the fallback timer keep a Node process (tests) alive; no-op on RN.
       (this.negTimer as {unref?: () => void}).unref?.();
@@ -390,13 +484,33 @@ export class RelayClient {
       return;
     }
     this.negActive = false;
+    this.negFetchPending = false;
     this.clearNegTimer();
     this.neg = null;
     try { this.socket.send(negCloseMessage(this.negSubId)); } catch { /* socket gone */ }
     if (this.negNeed.length > 0) {
-      this.fetchById(this.negNeed); // missing events stream in via short id-scoped REQs
+      this.negFetchPending = true;
+      this.fetchById(this.negNeed); // missing events stream in via sequential id-scoped REQs
       this.negNeed = [];
+      this.completeNegentropyFetch(); // handles a need-list already fetched/in-flight elsewhere
+    } else {
+      this.completeNegentropySlot();
     }
+  }
+
+  private completeNegentropyFetch(): void {
+    if (
+      !this.negFetchPending ||
+      this.activeIdFetchSubId !== undefined ||
+      this.fetchQueue.length > 0
+    ) {
+      return;
+    }
+    this.negFetchPending = false;
+    this.completeNegentropySlot();
+  }
+
+  private completeNegentropySlot(): void {
     if (this.pendingSubs.delete(this.negSubId) && this.pendingSubs.size === 0) {
       this.markSynced();
     }
@@ -413,6 +527,7 @@ export class RelayClient {
       return;
     }
     this.negActive = false;
+    this.negFetchPending = false;
     this.clearNegTimer();
     this.neg = null;
     this.negNeed = [];
@@ -442,6 +557,7 @@ export class RelayClient {
 
   private clearNegentropy(): void {
     this.negActive = false;
+    this.negFetchPending = false;
     this.clearNegTimer();
     this.neg = null;
     this.negNeed = [];
@@ -497,7 +613,12 @@ export class RelayClient {
           // re-open negSubId while the first is still live (double-open) and feed the first round's
           // NEG-MSG replies into a fresh Negentropy instance, corrupting/aborting it. Only kick off a
           // fresh round when none is active (a prior finished round already sent its NEG-CLOSE).
-          if (!this.negActive) {
+          if (!this.negActive && !this.negFetchPending) {
+            // Re-add the feed slot for this manual round. Initial sync removed it from pendingSubs;
+            // without restoring it, an error fallback's EOSE is ignored and the refresh spinner
+            // waits for its watchdog despite the relay having completed normally.
+            this.knownSubIds.add(this.negSubId);
+            this.pendingSubs.add(this.negSubId);
             this.clearNegentropy();
             this.startNegentropy();
           }
@@ -527,14 +648,158 @@ export class RelayClient {
     }
   }
 
+  /**
+   * The native bridge can deliver hundreds of WebSocket messages without giving React Native's
+   * touch queue a turn. Production opts into a small cooperative batch; tests retain synchronous
+   * delivery by leaving inboundBatchSize at zero.
+   */
+  private receiveMessage(data: string): void {
+    if (this.inboundBatchSize === 0) {
+      this.handleMessage(data);
+      return;
+    }
+    this.inboundQueue.push(data);
+    this.scheduleInboundDrain();
+  }
+
+  private scheduleInboundDrain(): void {
+    if (this.inboundTimer !== undefined) return;
+    this.inboundTimer = setTimeout(() => this.drainInboundQueue(), 0);
+    (this.inboundTimer as {unref?: () => void}).unref?.();
+  }
+
+  private drainInboundQueue(): void {
+    this.inboundTimer = undefined;
+    const started = Date.now();
+    let processed = 0;
+    while (
+      this.inboundHead < this.inboundQueue.length &&
+      processed < this.inboundBatchSize &&
+      (processed === 0 || Date.now() - started < this.inboundTimeSliceMs)
+    ) {
+      this.handleMessage(this.inboundQueue[this.inboundHead++]!);
+      processed++;
+    }
+    if (this.inboundHead === this.inboundQueue.length) {
+      this.inboundQueue.length = 0;
+      this.inboundHead = 0;
+    } else {
+      // Avoid retaining already-processed strings forever during a sustained relay stream.
+      if (this.inboundHead >= 1_024 && this.inboundHead * 2 >= this.inboundQueue.length) {
+        this.inboundQueue.splice(0, this.inboundHead);
+        this.inboundHead = 0;
+      }
+      this.scheduleInboundDrain();
+    }
+  }
+
+  /** Count valid events in the active page and remember the cursor for the next older page. */
+  private recordPagedEvent(subId: string, event: Event, result: IngestResult): void {
+    if (result === 'rejected') return;
+    const state = this.pagedSubs.get(subId);
+    if (!state || state.currentSubId !== subId) return;
+    state.received++;
+    if (state.oldestCreatedAt === undefined || event.created_at < state.oldestCreatedAt) {
+      state.oldestCreatedAt = event.created_at;
+    }
+  }
+
+  /**
+   * Advance a paginated history subscription after EOSE. The root sub remains live; older pages
+   * use unique short-lived ids so backfilling never replaces the live subscription.
+   */
+  private handlePagedEose(subId: string): boolean {
+    const state = this.pagedSubs.get(subId);
+    if (!state || state.currentSubId !== subId) return false;
+
+    this.pendingSubs.delete(subId);
+    if (subId !== state.rootSubId) {
+      this.pagedSubs.delete(subId);
+      this.knownSubIds.delete(subId);
+      try { this.socket.send(closeMessage(subId)); } catch { /* socket gone */ }
+    }
+
+    let nextUntil: number | undefined;
+    let nextLimit = state.pageSize;
+    if (state.received >= state.currentLimit && state.oldestCreatedAt !== undefined) {
+      // Keep the boundary inclusive so events sharing the oldest second are not skipped. If a
+      // whole page has that same boundary again, widen just that page until the cursor can move.
+      nextUntil = state.oldestCreatedAt;
+      if (state.baseFilter.until !== undefined) {
+        nextUntil = Math.min(nextUntil, state.baseFilter.until);
+      }
+      if (state.currentUntil !== undefined && nextUntil >= state.currentUntil) {
+        if (
+          nextUntil === state.currentUntil &&
+          state.currentLimit < MAX_PAGINATION_PAGE_SIZE
+        ) {
+          nextLimit = Math.min(MAX_PAGINATION_PAGE_SIZE, state.currentLimit * 2);
+        } else {
+          nextUntil = undefined;
+        }
+      }
+      if (
+        nextUntil !== undefined &&
+        (nextUntil < 0 ||
+          (state.baseFilter.since !== undefined && nextUntil < state.baseFilter.since))
+      ) {
+        nextUntil = undefined;
+      }
+    }
+
+    if (nextUntil === undefined) {
+      this.pagedSubs.delete(state.rootSubId);
+      if (this.pendingSubs.size === 0) this.markSynced();
+      return true;
+    }
+
+    const pageSubId = `page:${state.rootSubId}:${++state.pageIndex}`;
+    state.currentSubId = pageSubId;
+    state.currentUntil = nextUntil;
+    state.currentLimit = nextLimit;
+    state.received = 0;
+    state.oldestCreatedAt = undefined;
+    this.pagedSubs.set(pageSubId, state);
+    this.knownSubIds.add(pageSubId);
+    this.pendingSubs.add(pageSubId);
+
+    state.timer = setTimeout(() => {
+      state.timer = undefined;
+      if (!this.pendingSubs.has(pageSubId)) return;
+      try {
+        this.socket.send(
+          reqMessage(pageSubId, [{...state.baseFilter, until: nextUntil, limit: state.currentLimit}]),
+        );
+      } catch {
+        this.pagedSubs.delete(pageSubId);
+        this.pagedSubs.delete(state.rootSubId);
+        this.knownSubIds.delete(pageSubId);
+        this.pendingSubs.delete(pageSubId);
+        if (this.pendingSubs.size === 0) this.markSynced();
+      }
+    }, state.delayMs);
+    (state.timer as {unref?: () => void}).unref?.();
+    return true;
+  }
+
+  private clearPagedBackfills(): void {
+    for (const state of new Set(this.pagedSubs.values())) {
+      if (state.timer !== undefined) clearTimeout(state.timer);
+    }
+    this.pagedSubs.clear();
+  }
+
   private handleMessage(data: string): void {
     const msg = parseRelayMessage(data);
     if (msg.type === 'EVENT' && this.knownSubIds.has(msg.subId)) {
-      this.ingest(msg.event);
+      const result = this.ingestEvent(msg.event);
+      this.recordPagedEvent(msg.subId, msg.event, result);
     } else if (msg.type === 'EOSE' && this.pendingSubs.has(msg.subId)) {
-      this.pendingSubs.delete(msg.subId);
-      if (this.pendingSubs.size === 0) {
-        this.markSynced();
+      if (!this.handlePagedEose(msg.subId)) {
+        this.pendingSubs.delete(msg.subId);
+        if (this.pendingSubs.size === 0) {
+          this.markSynced();
+        }
       }
     } else if (msg.type === 'EOSE' && this.fetchSubs.has(msg.subId)) {
       this.fetchSubs.get(msg.subId)?.();
@@ -563,10 +828,14 @@ export class RelayClient {
 
   /** Validate, dedupe, store, and notify. Returns true when newly stored. */
   ingest(event: Event): boolean {
+    return this.ingestEvent(event) === 'stored';
+  }
+
+  private ingestEvent(event: Event): IngestResult {
     // Accept the firehose kinds plus NIP-29 group kinds (which only arrive on an explicitly
     // opened, group-scoped subscription — never the firehose).
     if (!this.kinds.includes(event.kind) && !GROUP_KINDS.includes(event.kind)) {
-      return false;
+      return 'rejected';
     }
     // Dedupe BEFORE verifying. The sync design deliberately re-delivers events we already hold —
     // the DM sub replays a 2-day gift-wrap window, org-config/self-lists carry no `since`, group
@@ -584,10 +853,10 @@ export class RelayClient {
       for (const listener of this.seenListeners) {
         listener(event);
       }
-      return false; // known id — already verified on first ingest; skip re-verify + re-save
+      return 'known'; // already verified on first ingest; skip re-verify + re-save
     }
     if (!this.verify(event)) {
-      return false;
+      return 'rejected';
     }
     // Notify "seen" listeners for EVERY valid received event — even a duplicate. This is how a
     // freshly published optimistic write gets confirmed: the relay echoes our own event back, but
@@ -597,13 +866,14 @@ export class RelayClient {
     for (const listener of this.seenListeners) {
       listener(event);
     }
-    if (!this.store.save(event)) {
-      return false; // duplicate — already notified "seen" above (rare: raced concurrent ingest)
+    const stored = this.store.saveNew?.(event) ?? this.store.save(event);
+    if (!stored) {
+      return 'known'; // duplicate — already notified "seen" above (rare: raced concurrent ingest)
     }
     for (const listener of this.eventListeners) {
       listener(event);
     }
-    return true;
+    return 'stored';
   }
 
   /** Fires for every newly-stored event (drives feed re-render). */
@@ -644,6 +914,14 @@ export class RelayClient {
   }
 
   close(): void {
+    if (this.inboundTimer !== undefined) {
+      clearTimeout(this.inboundTimer);
+      this.inboundTimer = undefined;
+    }
+    this.inboundQueue.length = 0;
+    this.inboundHead = 0;
+    this.fetchQueue.length = 0;
+    this.clearPagedBackfills();
     this.socket.close();
   }
 }

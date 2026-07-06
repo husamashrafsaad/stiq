@@ -52,7 +52,12 @@ import {DEFAULT_RANKING} from './src/feed/sort';
 import {RemovalSheet} from './src/moderation/components/RemovalSheet';
 import {BanSheet} from './src/moderation/components/BanSheet';
 import type {PostLabel} from './src/feed/labels';
-import {runCredentialExchange, type ExchangeResult} from './src/onboarding/exchange';
+import {
+  prepareCredentialExchange,
+  runCredentialExchange,
+  type ExchangeResult,
+  type PreparedCredentialExchange,
+} from './src/onboarding/exchange';
 import {RealBlindRsa} from './src/onboarding/realBlindRsa';
 import type {Community} from './src/onboarding/community';
 import {fetchFreshBridges} from './src/tor/bridgeFetch';
@@ -335,13 +340,31 @@ function App(): React.JSX.Element {
 
     // Pre-fetch fresh WebTunnel bridges into memory (not the verified persistent cache) so a
     // later cold fallback doesn't pay the moat round-trip. Runs in the background.
+    let bridgePrimeInFlight: Promise<void> | null = null;
     const primeFreshBridges = async (): Promise<void> => {
-      if (freshBridgesRef.current.length > 0) {
-        return;
-      }
-      const wt = await fetchFreshBridges('webtunnel');
-      if (wt.length > 0) {
-        freshBridgesRef.current = wt;
+      if (freshBridgesRef.current.length > 0) return;
+      if (bridgePrimeInFlight) return bridgePrimeInFlight;
+
+      bridgePrimeInFlight = (async () => {
+        const cached = secureStorage
+          ? await loadFetchedBridges(secureStorage, 'webtunnel')
+          : null;
+        if (cached && cached.length > 0) {
+          freshBridgesRef.current = cached;
+          return;
+        }
+        const fresh = await fetchFreshBridges('webtunnel');
+        if (fresh.length > 0) {
+          freshBridgesRef.current = fresh;
+          if (secureStorage) {
+            await saveFetchedBridges(secureStorage, 'webtunnel', fresh);
+          }
+        }
+      })();
+      try {
+        await bridgePrimeInFlight;
+      } finally {
+        bridgePrimeInFlight = null;
       }
     };
 
@@ -380,22 +403,8 @@ function App(): React.JSX.Element {
         return [...DEFAULT_SNOWFLAKE_BRIDGES];
       }
       if (transport === 'webtunnel') {
-        if (freshBridgesRef.current.length > 0) {
-          return freshBridgesRef.current;
-        }
-        const cached = secureStorage ? await loadFetchedBridges(secureStorage, 'webtunnel') : null;
-        if (cached && cached.length > 0) {
-          freshBridgesRef.current = cached;
-          return cached;
-        }
-        const fresh = await fetchFreshBridges('webtunnel');
-        if (fresh.length > 0) {
-          freshBridgesRef.current = fresh;
-          if (secureStorage) {
-            await saveFetchedBridges(secureStorage, 'webtunnel', fresh);
-          }
-        }
-        return fresh;
+        await primeFreshBridges();
+        return freshBridgesRef.current;
       }
       // obfs4. Balance two failure modes: too many bridges (40+) overloads Tor's 32-circuit
       // limit and stalls at 45-50%; too few RANDOM bundled bridges can be all-dead and stall at
@@ -695,6 +704,13 @@ function App(): React.JSX.Element {
         return;
       }
       cascadeRunning = true;
+      // Most open networks finish direct Tor quickly and never need a bridge fetch. If direct is
+      // still working after a short grace period, warm WebTunnel bridges in parallel so a blocked
+      // direct attempt can fall through immediately instead of then paying another 30s of moat
+      // time. primeFreshBridges is single-flight, so bridge-first modes safely coalesce with it.
+      const bridgePrimeTimer = setTimeout(() => {
+        void primeFreshBridges();
+      }, 5_000);
       try {
         do {
           rerunRequested = false;
@@ -708,6 +724,7 @@ function App(): React.JSX.Element {
       } catch {
         // Swallow — the onChange 'offline' handler reschedules a retry.
       } finally {
+        clearTimeout(bridgePrimeTimer);
         cascadeRunning = false;
       }
     };
@@ -944,26 +961,102 @@ function App(): React.JSX.Element {
         })();
       };
 
-      // Automated credential exchange (onboarding): opens a dedicated Tor-routed socket to the
-      // community's OWN relay (from the join code, which may differ from `relayUrl`), runs the
-      // blinded round-trip, then closes it. A dedicated socket avoids clobbering the feed
-      // client's single message handler.
-      exchangeFnRef.current = async (community, inviteCode): Promise<ExchangeResult> => {
-        if (!(await waitForTor(150_000))) {
-          return {ok: false, timedOut: true, error: 'Tor is still connecting. Try again in a moment.'};
+      // Keep one cryptographic enrollment prepared across transport/UI retries. This matters because
+      // the invite is one-shot: if Tor drops after the organizer signs but before the phone receives
+      // the reply, generating a new blinded token would make the already-issued response impossible
+      // to recover. The same reply key lets a fresh subscription replay it from relay storage.
+      type PendingEnrollment = {
+        key: string;
+        blindRsa: RealBlindRsa;
+        prepared: Promise<PreparedCredentialExchange>;
+      };
+      let pendingEnrollment: PendingEnrollment | null = null;
+      let exchangeFlight: {key: string; promise: Promise<ExchangeResult>} | null = null;
+      let completedEnrollment: {key: string; result: Extract<ExchangeResult, {ok: true}>} | null = null;
+
+      // Open a dedicated socket to the community's OWN relay (from the join code, which may differ
+      // from the active feed relay). Calls for the same invite are single-flight: a Tor state blip
+      // can remount the exchange phase, but it must attach to the existing round-trip instead of
+      // launching a second request while the first may already have consumed the invite.
+      exchangeFnRef.current = (community, inviteCode): Promise<ExchangeResult> => {
+        const key = `${community.relayUrl}\u0000${community.organizerPubkey ?? ''}\u0000${inviteCode}`;
+        // The screen intentionally leaves the exchange phase when Tor reports a drop. A response can
+        // still win that race just before the socket closes; retain it so the remounted phase consumes
+        // the successful session instead of generating a doomed second request for the spent invite.
+        if (completedEnrollment?.key === key) {
+          return Promise.resolve(completedEnrollment.result);
         }
-        const exchangeSocket = createTorRelaySocket(manager, community.relayUrl);
-        try {
-          return await runCredentialExchange({
-            socket: exchangeSocket,
+        if (exchangeFlight?.key === key) {
+          return exchangeFlight.promise;
+        }
+
+        const promise = (async (): Promise<ExchangeResult> => {
+          if (pendingEnrollment?.key !== key) {
+            const blindRsa = new RealBlindRsa();
+            const entry: PendingEnrollment = {
+              key,
+              blindRsa,
+              prepared: prepareCredentialExchange({
+                community,
+                inviteCode,
+                blindRsa,
+                powDifficulty: ENROLL_POW_DIFFICULTY,
+              }),
+            };
+            pendingEnrollment = entry;
+          }
+          const entry = pendingEnrollment;
+          if (!entry) {
+            return {ok: false, error: 'could not prepare the credential exchange'};
+          }
+
+          let prepared: PreparedCredentialExchange;
+          try {
+            prepared = await entry.prepared;
+          } catch (e) {
+            if (pendingEnrollment === entry) {
+              pendingEnrollment = null;
+            }
+            throw e;
+          }
+
+          const result = await runCredentialExchange({
+            connect: async () => {
+              // Tor may drop between attempts. Wait for the daemon's real 100% state before opening
+              // each fresh onion stream; the onboarding screen can show its Tor phase meanwhile.
+              if (!(await waitForTor(150_000))) {
+                throw new Error('Tor is still connecting');
+              }
+              return createTorRelaySocket(manager, community.relayUrl);
+            },
             community,
             inviteCode,
-            blindRsa: new RealBlindRsa(),
+            blindRsa: entry.blindRsa,
             powDifficulty: ENROLL_POW_DIFFICULTY,
+            prepared,
           });
-        } finally {
-          exchangeSocket.close();
-        }
+          if (result.ok && pendingEnrollment === entry) {
+            pendingEnrollment = null;
+            completedEnrollment = {key, result};
+          }
+          return result;
+        })();
+
+        const flight = {key, promise};
+        exchangeFlight = flight;
+        promise.then(
+          () => {
+            if (exchangeFlight === flight) {
+              exchangeFlight = null;
+            }
+          },
+          () => {
+            if (exchangeFlight === flight) {
+              exchangeFlight = null;
+            }
+          },
+        );
+        return promise;
       };
 
       // Blind-posting token top-up: when this community uses relay-blind posts (a community key is
@@ -1143,6 +1236,10 @@ function App(): React.JSX.Element {
           // feed sub (negentropy owns it) and any reconciliation error falls back to the legacy
           // incremental feed REQ — so flag OFF is byte-identical to the previous behaviour.
           relay = new RelayClient(socket, store, {
+            // Native WebSocket events arrive on the old-architecture JS thread. Drain a few frames
+            // per macrotask so taps/navigation can run while a first-sync backlog is being verified.
+            inboundBatchSize: 4,
+            inboundTimeSliceMs: 8,
             plan: createFeedAndDmPlan({
               store,
               getMyPubkey: () => runtime.getPubkey(),
@@ -1152,17 +1249,29 @@ function App(): React.JSX.Element {
             negentropy: NEGENTROPY_SYNC
               ? {
                   subId: 'feed',
-                  filter: {kinds: FEED_KINDS},
+                  // Keep NIP-77 inside the same bounded/incremental window as the legacy REQ.
+                  // The previous all-history filter defeated buildFeedFilter's cold limit and
+                  // produced a thousands-of-events first-connect delta.
+                  filter: () => buildFeedFilter(store),
                   // getItems only extracts {id, created_at} from the feed buckets. This once
                   // JSON.parsed every raw feed row on every connect/pull-to-refresh, but the store
                   // is now memory-first (sqliteStore.ts, 455fe0b): query() serves warm buckets from
                   // RAM with no SELECT/parse. The residual is a RAM gather + one sort per call —
                   // trivial at community scale and confined to spinner-covered (re)connect/refresh
                   // moments — so a dedicated id/created_at accessor isn't worth the extra store API.
-                  getItems: () =>
-                    store
-                      .query({kinds: FEED_KINDS})
-                      .map(e => ({id: e.id, timestamp: e.created_at})),
+                  getItems: filter => {
+                    let events = store.query({kinds: FEED_KINDS});
+                    if (filter.since !== undefined) {
+                      events = events.filter(e => e.created_at >= filter.since!);
+                    }
+                    if (filter.until !== undefined) {
+                      events = events.filter(e => e.created_at <= filter.until!);
+                    }
+                    if (filter.limit !== undefined) {
+                      events = events.slice(0, Math.max(0, Math.trunc(filter.limit)));
+                    }
+                    return events.map(e => ({id: e.id, timestamp: e.created_at}));
+                  },
                   fallbackFilter: () => buildFeedFilter(store),
                 }
               : undefined,
@@ -1182,7 +1291,13 @@ function App(): React.JSX.Element {
               dataWatchdog = undefined;
             }
           };
-          relay.onSynced(markRelayAlive);
+          relay.onSynced(() => {
+            markRelayAlive();
+            // Proactive blind-token draws open another Tor socket and do crypto work. Keep that
+            // useful background task out of the initial relay history burst; on-demand draws still
+            // run immediately if the user posts before sync finishes.
+            maybeDrawTokens();
+          });
           // EVERY received event (incl. a duplicate echo of our own optimistic write) proves the
           // circuit is alive AND confirms delivery. Keyed off onSeen, NOT onEvent: our own post is
           // already in the store, so the relay's echo dedupes and never reaches onEvent — which is
@@ -1202,7 +1317,6 @@ function App(): React.JSX.Element {
           // Fresh connect ⇒ fresh background-retry budget for the top-up.
           proactiveRetries = 0;
           clearProactiveTimer();
-          void maybeDrawTokens();
         } catch {
           // Native socket module not linked (non-Android build) — stays offline.
         }

@@ -18,6 +18,7 @@ import {dirname, join} from 'path';
 import {timingSafeEqual, randomBytes, createHash} from 'crypto';
 import QRCode from 'qrcode';
 import {startMailbox} from './mailbox.mjs';
+import {issueInviteCredential} from './invite-issuance.mjs';
 import {createContentKeyCustody} from './contentEpochKeys.mjs';
 import {organizerIdentity, signConfig, signRoster, signLimits, signGuide, signPermissions, publish} from './organizer-nostr.mjs';
 
@@ -523,22 +524,16 @@ function saveRankingCfg(r) { writeFileSync(RANKING_PATH, JSON.stringify(r, null,
  * manual HTTP path AND the automated Tor mailbox. Returns raw blind-signature bytes.
  */
 async function signToken(inviteCode, blindedBytes) {
-  const inv = loadInvites();
-  if (!inv[inviteCode]) {
-    // A code that doesn't exist at all is almost always a credential-less enrollment flood (random
-    // bogus codes), not a real member — mark it drop-eligible so the mailbox can withhold the
-    // mined+signed reply when dropInvalid is on (same defence the draw path already has). A code that
-    // EXISTS but is spent ("already used") is a real member retrying, so it is NOT drop-eligible and
-    // still gets an explanatory reply. The manual HTTP /api/sign path ignores the `.drop` property.
-    const e = new Error('Invite code not found: ' + inviteCode);
-    e.drop = mailboxPolicy.dropInvalid;
-    throw e;
-  }
-  if (inv[inviteCode].used) throw new Error('Invite code already used');
-  inv[inviteCode].used   = true;
-  inv[inviteCode].usedAt = new Date().toISOString();
-  saveInvites(inv);
-  return suite.blindSign(privateKey, blindedBytes);
+  return issueInviteCredential({
+    inviteCode,
+    blindedBytes,
+    loadInvites,
+    saveInvites,
+    signBlinded: blinded => suite.blindSign(privateKey, blinded),
+    // Random/nonexistent codes stay drop-eligible, preserving the mailbox's anti-amplification
+    // behavior. A retry of the exact valid request instead replays its persisted blind signature.
+    dropInvalid: mailboxPolicy.dropInvalid,
+  });
 }
 
 async function blindSign(requestCode) {

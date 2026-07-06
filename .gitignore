@@ -34,6 +34,12 @@ issuer_private.pem
 coverage/
 client/coverage/
 
+# Graphify machine-local state
+graphify-out/.graphify_python
+graphify-out/.graphify_root
+graphify-out/cost.json
+graphify-out/cache/
+
 # Metro / RN
 .metro-health-check*
 client/.metro/

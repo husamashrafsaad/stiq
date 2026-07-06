@@ -253,6 +253,122 @@ describe('RelayClient', () => {
     expect(result.message).toMatch(/not a member/);
     expect(store.has(event.id)).toBe(false);
   });
+
+  it('cooperatively drains inbound frames in bounded JS-thread batches', () => {
+    jest.useFakeTimers();
+    try {
+      const socket = new FakeRelaySocket();
+      const store = new InMemoryEventStore();
+      new RelayClient(socket, store, {
+        inboundBatchSize: 2,
+        inboundTimeSliceMs: 1_000,
+      });
+      socket.simulateOpen();
+      const posts = Array.from({length: 5}, (_, i) => makePost(`queued-${i}`, i + 1));
+      posts.forEach(post => socket.emitEvent('feed', post));
+
+      expect(store.size()).toBe(0); // native callbacks only enqueue
+      jest.runOnlyPendingTimers();
+      expect(store.size()).toBe(2);
+      jest.runOnlyPendingTimers();
+      expect(store.size()).toBe(4);
+      jest.runOnlyPendingTimers();
+      expect(store.size()).toBe(5);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('paginates stored history without replacing the root live subscription', () => {
+    jest.useFakeTimers();
+    try {
+      const socket = new FakeRelaySocket();
+      const store = new InMemoryEventStore();
+      const client = new RelayClient(socket, store, {
+        plan: () => [{
+          subId: 'history',
+          filter: {kinds: [1]},
+          pagination: {pageSize: 2, delayMs: 10},
+        }],
+      });
+      let synced = false;
+      client.onSynced(() => (synced = true));
+      socket.simulateOpen();
+      expect(JSON.parse(socket.sent[0]!)).toEqual(['REQ', 'history', {kinds: [1], limit: 2}]);
+
+      socket.emitEvent('history', makePost('newest', 500));
+      socket.emitEvent('history', makePost('next', 400));
+      socket.emitEose('history');
+      expect(synced).toBe(false);
+
+      jest.advanceTimersByTime(10);
+      let pageReqs = socket.sent
+        .map(s => JSON.parse(s))
+        .filter(f => f[0] === 'REQ' && String(f[1]).startsWith('page:history:'));
+      expect(pageReqs[0]).toEqual([
+        'REQ',
+        'page:history:1',
+        {kinds: [1], limit: 2, until: 400},
+      ]);
+
+      socket.emitEvent('page:history:1', makePost('older', 300));
+      socket.emitEvent('page:history:1', makePost('older still', 200));
+      socket.emitEose('page:history:1');
+      jest.advanceTimersByTime(10);
+      pageReqs = socket.sent
+        .map(s => JSON.parse(s))
+        .filter(f => f[0] === 'REQ' && String(f[1]).startsWith('page:history:'));
+      expect(pageReqs[1]).toEqual([
+        'REQ',
+        'page:history:2',
+        {kinds: [1], limit: 2, until: 200},
+      ]);
+
+      socket.emitEvent('page:history:2', makePost('oldest', 100));
+      socket.emitEose('page:history:2'); // short final page: pagination is complete
+      expect(synced).toBe(true);
+      expect(store.size()).toBe(5);
+      expect(socket.sent.map(s => JSON.parse(s))).not.toContainEqual(['CLOSE', 'history']);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('widens a saturated timestamp boundary instead of skipping same-second events', () => {
+    jest.useFakeTimers();
+    try {
+      const socket = new FakeRelaySocket();
+      new RelayClient(socket, new InMemoryEventStore(), {
+        plan: () => [{
+          subId: 'history',
+          filter: {kinds: [1]},
+          pagination: {pageSize: 2, delayMs: 1},
+        }],
+      });
+      const a = makePost('same-second-a', 500);
+      const b = makePost('same-second-b', 500);
+      socket.simulateOpen();
+      socket.emitEvent('history', a);
+      socket.emitEvent('history', b);
+      socket.emitEose('history');
+      jest.advanceTimersByTime(1);
+
+      // The inclusive boundary deliberately repeats these two events on the first older page.
+      socket.emitEvent('page:history:1', a);
+      socket.emitEvent('page:history:1', b);
+      socket.emitEose('page:history:1');
+      jest.advanceTimersByTime(1);
+
+      const requests = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
+      expect(requests).toContainEqual([
+        'REQ',
+        'page:history:2',
+        {kinds: [1], limit: 4, until: 500},
+      ]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });
 
 describe('RelayClient NIP-77 reconciliation', () => {
@@ -317,6 +433,10 @@ describe('RelayClient NIP-77 reconciliation', () => {
     expect(new Set(idReq[2].ids)).toEqual(new Set(extras.map(e => e.id)));
     // No legacy since-based feed REQ was opened (the fallback did not fire).
     expect(frames.some(f => f[0] === 'REQ' && f[2] && 'since' in f[2])).toBe(false);
+    // Reconciliation itself is done, but "synced" waits for the missing-id chunk to drain so
+    // background work (token draws, queued publishes) does not pile onto the initial ingest burst.
+    expect(synced).toBe(false);
+    socket.emitEose(idReq[1]);
     expect(synced).toBe(true);
   });
 
@@ -344,6 +464,51 @@ describe('RelayClient NIP-77 reconciliation', () => {
     expect(synced).toBe(true);
   });
 
+  it('resolves the reconciliation filter per round and snapshots the same bounded window', () => {
+    const store = new InMemoryEventStore();
+    const local = makePost('local', 10_000);
+    store.save(local);
+    const filter = {kinds: FEED_KINDS, since: 9_700, limit: 500};
+    const filterFactory = jest.fn(() => filter);
+    const getItems = jest.fn(() => [{id: local.id, timestamp: local.created_at}]);
+    const socket = new FakeRelaySocket();
+    new RelayClient(socket, store, {
+      plan: () => [],
+      negentropy: {
+        subId: 'feed',
+        filter: filterFactory,
+        getItems,
+        fallbackFilter: () => filter,
+      },
+    });
+
+    socket.simulateOpen();
+
+    expect(filterFactory).toHaveBeenCalledTimes(1);
+    expect(getItems).toHaveBeenCalledWith(filter);
+    expect(JSON.parse(socket.sent[0]!)[2]).toEqual(filter);
+  });
+
+  it('falls back cleanly when preparing the reconciliation window throws', () => {
+    const socket = new FakeRelaySocket();
+    const fallback = {kinds: FEED_KINDS, limit: 500};
+    new RelayClient(socket, new InMemoryEventStore(), {
+      plan: () => [],
+      negentropy: {
+        subId: 'feed',
+        filter: () => {
+          throw new Error('store unavailable');
+        },
+        getItems: () => [],
+        fallbackFilter: () => fallback,
+      },
+    });
+
+    socket.simulateOpen();
+
+    expect(socket.sent.map(s => JSON.parse(s))).toContainEqual(['REQ', 'feed', fallback]);
+  });
+
   it('falls back to the legacy feed REQ when the relay returns NEG-ERROR', () => {
     const store = new InMemoryEventStore();
     store.save(makePost('a', 5000));
@@ -369,6 +534,34 @@ describe('RelayClient NIP-77 reconciliation', () => {
 
     socket.emitEose('feed');
     expect(synced).toBe(true);
+  });
+
+  it('settles a manual resync when its negentropy fallback reaches EOSE', async () => {
+    const store = new InMemoryEventStore();
+    const local = makePost('already cached', 5_000);
+    store.save(local);
+    const server = new Negentropy(
+      NegentropyStorage.fromItems([{id: local.id, timestamp: local.created_at}]),
+    );
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, store, {
+      plan: () => [],
+      negentropy: negOptions(store, () => ({kinds: FEED_KINDS, since: 4_700})),
+    });
+    socket.simulateOpen();
+    driveRelay(socket, server);
+    expect(client.isSynced()).toBe(true);
+
+    const pending = client.resyncFeed(1_000);
+    socket.emit(JSON.stringify(['NEG-ERROR', 'feed', 'retry with REQ']));
+    expect(socket.sent.map(s => JSON.parse(s))).toContainEqual([
+      'REQ',
+      'feed',
+      {kinds: FEED_KINDS, since: 4_700},
+    ]);
+    socket.emitEose('feed');
+
+    await expect(pending).resolves.toBeUndefined();
   });
 
   it('falls back when reconciliation does not finish before the timeout', () => {
@@ -405,20 +598,33 @@ describe('RelayClient fetchById (chunking + un-blacklist on cleanup)', () => {
     return f[0] === 'REQ' && f[2]?.ids ? f[2].ids : [];
   };
 
-  it('chunks a large need-list into bounded id-scoped REQs', () => {
-    const socket = new FakeRelaySocket();
-    const client = new RelayClient(socket, new InMemoryEventStore());
-    socket.simulateOpen();
-    socket.sent.length = 0; // drop the initial subscribe frame
+  it('drains a large need-list as sequential bounded chunks with a yield between them', () => {
+    jest.useFakeTimers();
+    try {
+      const socket = new FakeRelaySocket();
+      const client = new RelayClient(socket, new InMemoryEventStore());
+      socket.simulateOpen();
+      socket.sent.length = 0; // drop the initial subscribe frame
 
-    const ids = Array.from({length: 250}, (_, i) => `id${i}`.padStart(8, '0'));
-    client.fetchById(ids);
+      const ids = Array.from({length: 60}, (_, i) => `id${i}`.padStart(8, '0'));
+      client.fetchById(ids);
 
-    const reqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
-    // 250 ids / 100 per chunk = 3 REQs of 100/100/50.
-    expect(reqs.map(idsOf).map(a => a.length)).toEqual([100, 100, 50]);
-    // Every id appears exactly once across the chunks.
-    expect(reqs.flatMap(idsOf).sort()).toEqual([...ids].sort());
+      let reqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
+      expect(reqs.map(idsOf).map(a => a.length)).toEqual([25]);
+
+      socket.emitEose(reqs[0]![1]);
+      jest.advanceTimersByTime(25);
+      reqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
+      expect(reqs.map(idsOf).map(a => a.length)).toEqual([25, 25]);
+
+      socket.emitEose(reqs[1]![1]);
+      jest.advanceTimersByTime(25);
+      reqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
+      expect(reqs.map(idsOf).map(a => a.length)).toEqual([25, 25, 10]);
+      expect(reqs.flatMap(idsOf).sort()).toEqual([...ids].sort());
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('re-requests ids that never arrived after the fetch cleanup fires (no permanent blacklist)', () => {

@@ -1,25 +1,18 @@
 /**
- * Automated credential exchange over Tor (PLAN.md §3.3, smoother-onboarding).
+ * Automated, unlinkable credential exchange over a Tor-routed relay mailbox.
  *
- * Replaces the manual "copy the request code to the organizer, paste their response" dance
- * with a store-and-forward mailbox on the relay:
- *
- *   member ──kind 9020 (blinded token, NIP-44 to organizer)──▶ relay mailbox
- *   organizer ◀──pickup── blind-signs ──kind 9021 (sig, NIP-44 to reply key)──▶ relay mailbox
- *   member ◀──pickup── unblind ──▶ credential
- *
- * Unlinkability (same guarantees as the manual flow):
- *  - the token is blinded the whole way — the organizer never sees it;
- *  - the request is signed by a throwaway EPHEMERAL key and the reply is addressed to a second
- *    throwaway key, neither of which is the member's posting npub;
- *  - binding is still deferred + timestamp-jittered + user-paced (pendingBind / enrollment.ts),
- *    so the moment a new npub appears on the relay stays decorrelated from issuance.
- *
- * This drives a *dedicated* RelaySocket (so it never clobbers the feed client's single message
- * handler). In production the caller hands it a fresh Tor-routed socket to the community relay;
- * tests inject the in-memory fake.
+ * Reliability is part of the protocol: one blinded request and one reply key are prepared once,
+ * then replayed over fresh sockets. If a Tor stream drops after the organizer answers, a later
+ * subscription to the same reply key recovers the stored response. Re-minting either value on
+ * retry would strand the one-shot invite.
  */
-import {finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event} from 'nostr-tools/pure';
+import {
+  finalizeEvent,
+  generateSecretKey,
+  getPublicKey,
+  verifyEvent,
+  type Event,
+} from 'nostr-tools/pure';
 import {v2 as nip44} from 'nostr-tools/nip44';
 import {Enrollment, RESP_PREFIX, type Session} from './enrollment';
 import type {BlindRsaClient} from './blindrsa';
@@ -27,68 +20,112 @@ import type {Community} from './community';
 import {mineEventPow} from '../dm/nip13';
 import {bytesToBase64} from '../util/base64';
 import type {RelaySocket} from '../nostr/socket';
-import {reqMessage, eventMessage, closeMessage, parseRelayMessage} from '../nostr/protocol';
+import {
+  reqMessage,
+  eventMessage,
+  closeMessage,
+  parseRelayMessage,
+} from '../nostr/protocol';
 
 export const KIND_ENROLL_REQUEST = 9020;
 export const KIND_ENROLL_RESPONSE = 9023;
 
 /** NIP-40 expiration: the relay may drop the mailbox event after this, so it self-purges. */
 const MAILBOX_TTL_SECONDS = 48 * 3600;
-const DEFAULT_TIMEOUT_MS = 90_000;
+/** Per-socket wait. A retry opens a fresh Tor stream but reuses the same cryptographic request. */
+const DEFAULT_ATTEMPT_TIMEOUT_MS = 60_000;
+const DEFAULT_ATTEMPTS = 3;
+const DEFAULT_BACKOFF_MS = 2_000;
+
+const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
 export type ExchangeResult =
   | {ok: true; session: Session}
   | {ok: false; error: string; timedOut?: boolean};
 
 export interface ExchangeOptions {
-  /** A dedicated, (production: Tor-routed) socket to the community relay. */
-  socket: RelaySocket;
+  /**
+   * A single dedicated socket. Kept for tests/manual callers; production should pass `connect` so
+   * a dropped onion circuit can be retried over a fresh stream without minting another request.
+   */
+  socket?: RelaySocket;
+  /** Opens a fresh Tor-routed socket for each attempt. May wait asynchronously for Tor recovery. */
+  connect?: () => RelaySocket | Promise<RelaySocket>;
   /** Parsed community — MUST carry `organizerPubkey` (the mailbox recipient). */
   community: Community;
   inviteCode: string;
   blindRsa: BlindRsaClient;
   /** NIP-13 difficulty to mine on the request (must meet the relay's enroll PoW). */
   powDifficulty: number;
-  /** Overall deadline before falling back to the manual exchange. */
+  /** Per-socket deadline before trying a fresh stream. */
   timeoutMs?: number;
+  /** Number of fresh socket attempts. Defaults to 3 with `connect`, 1 with `socket`. */
+  attempts?: number;
+  /** Pause between fresh socket attempts. */
+  backoffMs?: number;
+  /**
+   * Reuse a previously prepared enrollment after a UI/Tor retry. The posting key, blinded token,
+   * request event, and reply mailbox stay identical, so an already-stored response remains useful.
+   */
+  prepared?: PreparedCredentialExchange;
 }
 
 /** Request payload (NIP-44 encrypted to the organizer). */
 interface EnrollRequestPayload {
   inviteCode: string;
-  blindedToken: string; // base64
-  replyPubkey: string; // hex — where the organizer addresses the response
+  blindedToken: string;
+  replyPubkey: string;
 }
 
 /** Response payload (NIP-44 encrypted to the reply key). */
 interface EnrollResponsePayload {
-  blindSig?: string; // base64
+  blindSig?: string;
   error?: string;
 }
 
 /**
- * Run the full round-trip and resolve with the enrolled session, or a typed failure the UI can
- * turn into a "use manual exchange" fallback (`timedOut` distinguishes "no organizer" from a
- * hard error).
+ * Sensitive in-memory state that must remain fixed across transport retries. Callers should discard
+ * it after success or when the user switches to a different invite/community.
  */
-export async function runCredentialExchange(opts: ExchangeOptions): Promise<ExchangeResult> {
-  const {socket, community, inviteCode, blindRsa, powDifficulty} = opts;
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+export interface PreparedCredentialExchange {
+  enrollment: Enrollment;
+  requestEvent: Event;
+  replyPubkey: string;
+  respConvKey: Uint8Array;
+  organizerPubkey: string;
+}
+
+type AttemptOutcome =
+  | {kind: 'ok'; session: Session}
+  | {kind: 'error'; error: string}
+  | {kind: 'retry'; error: string; timedOut?: boolean};
+
+type PrepareOptions = Pick<
+  ExchangeOptions,
+  'community' | 'inviteCode' | 'blindRsa' | 'powDifficulty'
+>;
+
+/**
+ * Perform the expensive/key-generating half exactly once. Reusing this object lets the organizer
+ * make a one-shot invite idempotent for this exact blinded request without enabling a second
+ * credential.
+ */
+export async function prepareCredentialExchange(
+  opts: PrepareOptions,
+): Promise<PreparedCredentialExchange> {
+  const {community, inviteCode, blindRsa, powDifficulty} = opts;
   const organizerPubkey = community.organizerPubkey;
   if (!organizerPubkey) {
-    return {ok: false, error: 'this community has no organizer mailbox — use manual exchange'};
+    throw new Error('this community has no organizer mailbox');
   }
 
-  // 1. On-device key + blinded token (the same machinery the manual flow uses).
+  // On-device account key + blinded credential token.
   const {enrollment, blinded} = await Enrollment.begin(community, blindRsa, inviteCode);
 
-  // 2. Throwaway mailbox keys — NEVER the posting key. One signs the request; the other is the
-  //    address the organizer encrypts the response to and we listen on.
+  // Two unlinkable throwaway keys: one signs the request; one receives the response.
   const reqSk = generateSecretKey();
   const replySk = generateSecretKey();
   const replyPubkey = getPublicKey(replySk);
-
-  // 3. Encrypt the request to the organizer and mine the kind-9020 envelope.
   const payload: EnrollRequestPayload = {
     inviteCode,
     blindedToken: bytesToBase64(blinded),
@@ -96,9 +133,8 @@ export async function runCredentialExchange(opts: ExchangeOptions): Promise<Exch
   };
   const reqConvKey = nip44.utils.getConversationKey(reqSk, organizerPubkey);
   const now = Math.floor(Date.now() / 1000);
-  // Mine the enroll PoW through the native hardware miner when available (sub-second, off the JS
-  // thread), falling back to the chunked-yield pure-JS miner otherwise — same difficulty/tag
-  // semantics as the old synchronous mineEvent, just no longer freezing the JS thread on-device.
+
+  // Mine once. Every retry sends this exact event id; changing it would defeat organizer dedupe.
   const mined = await mineEventPow(
     {
       pubkey: getPublicKey(reqSk),
@@ -117,13 +153,31 @@ export async function runCredentialExchange(opts: ExchangeOptions): Promise<Exch
     reqSk,
   );
 
-  // 4. Subscribe for the response, publish the request, await the round-trip.
-  const respConvKey = nip44.utils.getConversationKey(replySk, organizerPubkey);
-  return new Promise<ExchangeResult>(resolve => {
-    let settled = false;
-    const subId = `enroll:${replyPubkey.slice(0, 16)}`;
+  return {
+    enrollment,
+    requestEvent,
+    replyPubkey,
+    respConvKey: nip44.utils.getConversationKey(replySk, organizerPubkey),
+    organizerPubkey,
+  };
+}
 
-    const finish = (r: ExchangeResult): void => {
+/** A duplicate request publish is expected on retry; keep waiting for the stored response replay. */
+function isDuplicateRejection(message: string): boolean {
+  return /duplicate|already (?:have|stored)|event already exists/i.test(message);
+}
+
+/** Run one subscribe+publish round-trip over one dedicated socket. */
+function runOneAttempt(
+  prepared: PreparedCredentialExchange,
+  socket: RelaySocket,
+  timeoutMs: number,
+): Promise<AttemptOutcome> {
+  return new Promise<AttemptOutcome>(resolve => {
+    let settled = false;
+    const subId = `enroll:${prepared.replyPubkey.slice(0, 16)}`;
+
+    const finish = (outcome: AttemptOutcome): void => {
       if (settled) {
         return;
       }
@@ -134,51 +188,181 @@ export async function runCredentialExchange(opts: ExchangeOptions): Promise<Exch
       } catch {
         /* socket already gone */
       }
-      resolve(r);
+      resolve(outcome);
     };
 
     const timer = setTimeout(
-      () => finish({ok: false, error: 'the organizer did not respond in time', timedOut: true}),
+      () =>
+        finish({
+          kind: 'retry',
+          error: 'the organizer did not respond in time',
+          timedOut: true,
+        }),
       timeoutMs,
     );
 
     const handleResponse = async (event: Event): Promise<void> => {
-      // Authenticate the responder: a valid signature from the organizer's own key.
-      if (!verifyEvent(event) || event.pubkey !== organizerPubkey) {
+      // Authenticate the responder before attempting potentially attacker-controlled decoding.
+      if (settled || !verifyEvent(event) || event.pubkey !== prepared.organizerPubkey) {
         return;
       }
+
       let data: EnrollResponsePayload;
       try {
-        data = JSON.parse(nip44.decrypt(event.content, respConvKey)) as EnrollResponsePayload;
+        data = JSON.parse(
+          nip44.decrypt(event.content, prepared.respConvKey),
+        ) as EnrollResponsePayload;
       } catch {
         return; // not addressed to us / undecryptable — keep waiting
       }
       if (data.error) {
-        finish({ok: false, error: data.error});
+        finish({kind: 'error', error: data.error});
         return;
       }
       if (!data.blindSig) {
         return;
       }
-      const result = await enrollment.complete(RESP_PREFIX + data.blindSig);
-      finish(result.ok ? {ok: true, session: result.session} : {ok: false, error: result.error});
+
+      try {
+        const result = await prepared.enrollment.complete(RESP_PREFIX + data.blindSig);
+        finish(
+          result.ok
+            ? {kind: 'ok', session: result.session}
+            : {kind: 'error', error: result.error},
+        );
+      } catch (e) {
+        finish({
+          kind: 'error',
+          error: `could not verify the organizer credential: ${
+            e instanceof Error ? e.message : String(e)
+          }`,
+        });
+      }
     };
 
     socket.onMessage(raw => {
       const msg = parseRelayMessage(raw);
-      if (msg.type === 'EVENT' && msg.subId === subId && msg.event.kind === KIND_ENROLL_RESPONSE) {
-        void handleResponse(msg.event);
-      } else if (msg.type === 'OK' && msg.id === requestEvent.id && !msg.accepted) {
-        finish({ok: false, error: `relay rejected the enrollment request: ${msg.message}`});
+      if (
+        msg.type === 'EVENT' &&
+        msg.subId === subId &&
+        msg.event.kind === KIND_ENROLL_RESPONSE
+      ) {
+        handleResponse(msg.event).catch(e => {
+          finish({
+            kind: 'error',
+            error: `could not process the organizer response: ${
+              e instanceof Error ? e.message : String(e)
+            }`,
+          });
+        });
+      } else if (
+        msg.type === 'OK' &&
+        msg.id === prepared.requestEvent.id &&
+        !msg.accepted &&
+        !isDuplicateRejection(msg.message)
+      ) {
+        finish({
+          kind: 'error',
+          error: `relay rejected the enrollment request: ${msg.message}`,
+        });
       }
     });
 
-    const send = (): void => {
-      socket.send(reqMessage(subId, [{kinds: [KIND_ENROLL_RESPONSE], '#p': [replyPubkey]}]));
-      socket.send(eventMessage(requestEvent));
-    };
-    // Send once the socket is open. If it is already open the caller will have nothing to fire
-    // onOpen, so also send immediately is unsafe (double send); rely on onOpen for ordering.
-    socket.onOpen(send);
+    socket.onClose(() => {
+      finish({
+        kind: 'retry',
+        error: 'the Tor relay connection closed before enrollment completed',
+      });
+    });
+
+    socket.onOpen(() => {
+      try {
+        // Subscribe first. WebSocket frame ordering installs the response filter before the request.
+        socket.send(
+          reqMessage(subId, [
+            {kinds: [KIND_ENROLL_RESPONSE], '#p': [prepared.replyPubkey]},
+          ]),
+        );
+        socket.send(eventMessage(prepared.requestEvent));
+      } catch (e) {
+        finish({
+          kind: 'retry',
+          error: `could not send the enrollment request: ${
+            e instanceof Error ? e.message : String(e)
+          }`,
+        });
+      }
+    });
   });
+}
+
+/**
+ * Run the full round-trip. Factory-created sockets are retried and owned by this function; a
+ * directly supplied socket is a one-shot, caller-owned compatibility path.
+ */
+export async function runCredentialExchange(opts: ExchangeOptions): Promise<ExchangeResult> {
+  if (!opts.community.organizerPubkey) {
+    return {ok: false, error: 'this community has no organizer mailbox — use manual exchange'};
+  }
+  if (!opts.socket && !opts.connect) {
+    return {ok: false, error: 'no relay connection was provided for enrollment'};
+  }
+
+  const prepared = opts.prepared ?? (await prepareCredentialExchange(opts));
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS;
+  const attempts = Math.max(1, opts.attempts ?? (opts.connect ? DEFAULT_ATTEMPTS : 1));
+  const backoffMs = Math.max(0, opts.backoffMs ?? DEFAULT_BACKOFF_MS);
+  let last: Extract<AttemptOutcome, {kind: 'retry'}> = {
+    kind: 'retry',
+    error: 'the organizer did not respond in time',
+    timedOut: true,
+  };
+
+  for (let i = 0; i < attempts; i++) {
+    let socket: RelaySocket;
+    try {
+      socket = opts.connect ? await opts.connect() : opts.socket!;
+    } catch (e) {
+      last = {
+        kind: 'retry',
+        error: `could not open the Tor relay connection: ${
+          e instanceof Error ? e.message : String(e)
+        }`,
+      };
+      if (i < attempts - 1) {
+        await sleep(backoffMs);
+      }
+      continue;
+    }
+
+    let outcome: AttemptOutcome;
+    try {
+      outcome = await runOneAttempt(prepared, socket, timeoutMs);
+    } finally {
+      if (opts.connect) {
+        try {
+          socket.close();
+        } catch {
+          /* already closed */
+        }
+      }
+    }
+
+    if (outcome.kind === 'ok') {
+      return {ok: true, session: outcome.session};
+    }
+    if (outcome.kind === 'error') {
+      return {ok: false, error: outcome.error};
+    }
+    last = outcome;
+    if (i < attempts - 1) {
+      await sleep(backoffMs);
+    }
+  }
+
+  return {
+    ok: false,
+    error: last.error,
+    ...(last.timedOut || opts.connect ? {timedOut: true} : {}),
+  };
 }

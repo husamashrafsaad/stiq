@@ -130,13 +130,15 @@ describe('createFeedAndDmPlan', () => {
     expect(feed.filter).toEqual({kinds: FEED_KINDS, since: 9_700});
   });
 
-  it('enrolled but too few members: DM sub is an unscoped firehose (no #p)', () => {
+  it('enrolled but too few members: DM history stays private and is delivered in bounded pages', () => {
     const store = new InMemoryEventStore();
     const me = getPublicKey(generateSecretKey());
     const plan = createFeedAndDmPlan({store, getMyPubkey: () => me, decoyCount: 4});
     const dm = plan().find(s => s.subId === 'dm')!;
     expect(dm.filter.kinds).toEqual([Kind.GiftWrap]);
     expect(dm.filter['#p']).toBeUndefined();
+    expect(dm.filter.limit).toBe(25);
+    expect(dm.pagination).toEqual({pageSize: 25, delayMs: 50});
   });
 
   it('enrolled with enough members: DM sub mixes the user with real decoys', () => {

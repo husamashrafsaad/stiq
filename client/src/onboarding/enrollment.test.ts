@@ -64,6 +64,24 @@ describe('Enrollment — code-based flow', () => {
     expect((await enrollment.complete('stiq:cred-resp:1;!!!invalid-base64')).ok).toBe(false);
   });
 
+  it('returns a typed failure when the organizer blind signature cannot be verified', async () => {
+    const mock = new MockBlindRsa();
+    const {enrollment} = await Enrollment.begin(
+      community,
+      {
+        blind: (key, token) => mock.blind(key, token),
+        finalize: async () => {
+          throw new Error('signature verification failed');
+        },
+      },
+      TEST_INVITE,
+    );
+    const result = await enrollment.complete(
+      encodeIssuanceResponse(new Uint8Array([1, 2, 3, 4])),
+    );
+    expect(result).toEqual({ok: false, error: 'could not verify credential: signature verification failed'});
+  });
+
   it('full simulation: invite → request code → organizer mock-signs → complete', async () => {
     const blindRsa = new MockBlindRsa();
     const {enrollment, requestQr: requestCode} = await Enrollment.begin(community, blindRsa, TEST_INVITE);

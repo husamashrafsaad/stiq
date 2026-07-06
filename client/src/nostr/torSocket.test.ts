@@ -15,9 +15,10 @@ type Handler = (event: unknown) => void;
 interface MockState {
   listeners: Set<Handler>;
   removeCalls: number;
+  socketIds: string[];
 }
 const mockGlobal = globalThis as unknown as {__stiqSocketMock: MockState};
-mockGlobal.__stiqSocketMock = {listeners: new Set(), removeCalls: 0};
+mockGlobal.__stiqSocketMock = {listeners: new Set(), removeCalls: 0, socketIds: []};
 
 jest.mock('react-native', () => {
   // Read the shared state lazily (per call) — the factory is hoisted and may run before the
@@ -27,7 +28,10 @@ jest.mock('react-native', () => {
   return {
     NativeModules: {
       StiqSocket: {
-        connect: jest.fn().mockResolvedValue(undefined),
+        connect: jest.fn((socketId: string) => {
+          getState().socketIds.push(socketId);
+          return Promise.resolve();
+        }),
         send: jest.fn().mockResolvedValue(undefined),
         close: jest.fn().mockResolvedValue(undefined),
       },
@@ -52,8 +56,11 @@ import {createTorRelaySocket} from './torSocket';
 const state = mockGlobal.__stiqSocketMock;
 
 /** Fire a native 'StiqSocket' event to every registered listener (what the emitter would do). */
-function emitNative(event: unknown): void {
-  for (const h of [...state.listeners]) h(event);
+function emitNative(
+  event: Record<string, unknown>,
+  socketId = state.socketIds[state.socketIds.length - 1]!,
+): void {
+  for (const h of [...state.listeners]) h({socketId, ...event});
 }
 
 const fakeManager = {
@@ -66,9 +73,31 @@ const ONION = `ws://${'a'.repeat(56)}.onion`;
 beforeEach(() => {
   state.listeners.clear();
   state.removeCalls = 0;
+  state.socketIds.length = 0;
+  jest.clearAllMocks();
 });
 
 describe('createTorRelaySocket listener lifecycle', () => {
+  it('notifies an onOpen subscriber that registers after a fast native handshake', () => {
+    const socket = createTorRelaySocket(fakeManager, ONION);
+    emitNative({type: 'open'});
+
+    let opened = 0;
+    socket.onOpen(() => opened++);
+
+    expect(opened).toBe(1);
+  });
+
+  it('notifies an onClose subscriber that registers after an early onion failure', () => {
+    const socket = createTorRelaySocket(fakeManager, ONION);
+    emitNative({type: 'error', data: 'SOCKS connect failed'});
+
+    let closed = 0;
+    socket.onClose(() => closed++);
+
+    expect(closed).toBe(1);
+  });
+
   it('removes the native listener on a remote close (the routine flaky-Tor drop)', () => {
     const socket = createTorRelaySocket(fakeManager, ONION);
     let closed = false;
@@ -119,5 +148,36 @@ describe('createTorRelaySocket listener lifecycle', () => {
     const socket = createTorRelaySocket(fakeManager, ONION);
     socket.close();
     expect(state.listeners.size).toBe(0);
+  });
+
+  it('keeps the feed socket alive while a dedicated token-draw socket opens and closes', () => {
+    const native = jest.requireMock('react-native').NativeModules.StiqSocket as {
+      send: jest.Mock;
+      close: jest.Mock;
+    };
+    const received: string[] = [];
+
+    const feed = createTorRelaySocket(fakeManager, ONION);
+    const feedId = state.socketIds[0]!;
+    feed.onMessage(data => received.push(`feed:${data}`));
+    emitNative({type: 'open'}, feedId);
+
+    const draw = createTorRelaySocket(fakeManager, ONION);
+    const drawId = state.socketIds[1]!;
+    draw.onMessage(data => received.push(`draw:${data}`));
+    emitNative({type: 'open'}, drawId);
+
+    emitNative({type: 'message', data: 'draw-response'}, drawId);
+    feed.send('feed-publish');
+    draw.send('draw-request');
+    draw.close();
+
+    emitNative({type: 'message', data: 'feed-event'}, feedId);
+    expect(received).toEqual(['draw:draw-response', 'feed:feed-event']);
+    expect(native.close).toHaveBeenCalledWith(drawId);
+    expect(native.close).not.toHaveBeenCalledWith(feedId);
+    expect(native.send).toHaveBeenCalledWith(feedId, 'feed-publish');
+    expect(native.send).toHaveBeenCalledWith(drawId, 'draw-request');
+    expect(state.listeners.size).toBe(1);
   });
 });

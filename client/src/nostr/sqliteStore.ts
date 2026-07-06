@@ -142,17 +142,7 @@ export class SqliteEventStore implements EventStore {
     this.db.close?.();
   }
 
-  save(event: Event): boolean {
-    // Decide "is this a NEW row?" with an indexed PRIMARY-KEY existence check BEFORE the insert,
-    // NOT from the driver's rowsAffected. This is the linchpin of ALL optimistic UI: a new save must
-    // bumpKind so AppRuntime._cachedBuildFeed's versionOf(FEED_KINDS) advances and the feed rebuilds
-    // (post/vote appear immediately). Gating the bump on `res.rowsAffected > 0` made that whole chain
-    // hostage to the native driver reporting affected rows for an INSERT OR IGNORE — if op-sqlite's
-    // executeSync ever returns rowsAffected 0/undefined for an insert (driver/SQLCipher/host-object
-    // quirk, or the factory adapter's `?? 0` fallback), every optimistic render silently dies until a
-    // cold reload. `has()` is an O(1) lookup on the id PK index, so this stays cheap and is correct
-    // regardless of what the driver reports.
-    const existed = this.has(event.id);
+  private insert(event: Event): void {
     this.db.execute(
       `INSERT OR IGNORE INTO events (id, pubkey, created_at, kind, tags, content, sig, raw)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
@@ -167,12 +157,39 @@ export class SqliteEventStore implements EventStore {
         JSON.stringify(event),
       ],
     );
+  }
+
+  save(event: Event): boolean {
+    // Decide "is this a NEW row?" with an indexed PRIMARY-KEY existence check BEFORE the insert,
+    // NOT from the driver's rowsAffected. This is the linchpin of ALL optimistic UI: a new save must
+    // bumpKind so AppRuntime._cachedBuildFeed's versionOf(FEED_KINDS) advances and the feed rebuilds
+    // (post/vote appear immediately). Gating the bump on `res.rowsAffected > 0` made that whole chain
+    // hostage to the native driver reporting affected rows for an INSERT OR IGNORE — if op-sqlite's
+    // executeSync ever returns rowsAffected 0/undefined for an insert (driver/SQLCipher/host-object
+    // quirk, or the factory adapter's `?? 0` fallback), every optimistic render silently dies until a
+    // cold reload. `has()` is an O(1) lookup on the id PK index, so this stays cheap and is correct
+    // regardless of what the driver reports.
+    const existed = this.has(event.id);
+    this.insert(event);
     if (!existed) {
       this._size++;
       this.index(event); // keep the in-memory mirror in lockstep with the durable row
       this.bumpKind(event.kind); // keep feed/channel caches invalidating on new events
     }
     return !existed;
+  }
+
+  /**
+   * RelayClient already performs the indexed existence check before signature verification. Since
+   * that check and this synchronous call cannot interleave on JS, avoid repeating the same SELECT
+   * inside save() for every first-sync event.
+   */
+  saveNew(event: Event): boolean {
+    this.insert(event);
+    this._size++;
+    this.index(event);
+    this.bumpKind(event.kind);
+    return true;
   }
 
   /**

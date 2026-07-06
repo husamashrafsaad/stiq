@@ -1,0 +1,134 @@
+// Reliability/security tests for one-shot invite issuance.
+// Run: node invite-issuance_test.mjs
+import {issueInviteCredential} from './invite-issuance.mjs';
+
+let failures = 0;
+function check(label, condition) {
+  console.log((condition ? '  ok   ' : '  FAIL ') + label);
+  if (!condition) failures += 1;
+}
+async function rejects(label, fn, pattern) {
+  try {
+    await fn();
+    check(label, false);
+  } catch (e) {
+    check(label, pattern.test(e?.message || String(e)));
+    return e;
+  }
+}
+function memoryStore(initial) {
+  let value = structuredClone(initial);
+  return {
+    load: () => structuredClone(value),
+    save: next => {
+      value = structuredClone(next);
+    },
+    read: () => structuredClone(value),
+  };
+}
+
+// The exact blinded request is idempotent and returns the persisted signature without signing twice.
+{
+  const store = memoryStore({'STIQ-AAAA-BBBB': {createdAt: 'before'}});
+  let signs = 0;
+  const opts = {
+    inviteCode: 'STIQ-AAAA-BBBB',
+    blindedBytes: Buffer.from('first blinded request'),
+    loadInvites: store.load,
+    saveInvites: store.save,
+    signBlinded: async () => {
+      signs += 1;
+      return Buffer.from('signature one');
+    },
+    now: () => 'now',
+  };
+  const first = await issueInviteCredential(opts);
+  const retry = await issueInviteCredential(opts);
+  const saved = store.read()['STIQ-AAAA-BBBB'];
+  check('first issuance returns the blind signature', Buffer.from(first).toString() === 'signature one');
+  check('same blinded request replays the same signature', Buffer.from(retry).equals(Buffer.from(first)));
+  check('same blinded request is signed only once', signs === 1);
+  check('invite records the exact request hash and signature', saved.used && saved.credentialRequestHash && saved.blindSignature);
+  await rejects(
+    'same invite cannot mint a different blinded credential',
+    () => issueInviteCredential({...opts, blindedBytes: Buffer.from('different request')}),
+    /already used/i,
+  );
+}
+
+// A signer failure rolls back only its own reservation, so a valid retry is not permanently bricked.
+{
+  const store = memoryStore({'STIQ-CCCC-DDDD': {}});
+  let fail = true;
+  const opts = {
+    inviteCode: 'STIQ-CCCC-DDDD',
+    blindedBytes: Buffer.from('request'),
+    loadInvites: store.load,
+    saveInvites: store.save,
+    signBlinded: async () => {
+      if (fail) throw new Error('signer unavailable');
+      return Buffer.from('recovered signature');
+    },
+  };
+  await rejects('signer failure is surfaced', () => issueInviteCredential(opts), /signer unavailable/);
+  check('failed signing does not leave the invite consumed', store.read()['STIQ-CCCC-DDDD'].used !== true);
+  fail = false;
+  const recovered = await issueInviteCredential(opts);
+  check('the same invite can recover after signer failure', Buffer.from(recovered).toString() === 'recovered signature');
+}
+
+// Reservation happens before asynchronous signing, closing the two-different-credentials race.
+{
+  const store = memoryStore({'STIQ-EEEE-FFFF': {}});
+  let release;
+  const gate = new Promise(resolve => {
+    release = resolve;
+  });
+  const first = issueInviteCredential({
+    inviteCode: 'STIQ-EEEE-FFFF',
+    blindedBytes: Buffer.from('winner'),
+    loadInvites: store.load,
+    saveInvites: store.save,
+    signBlinded: async () => {
+      await gate;
+      return Buffer.from('winner signature');
+    },
+  });
+  await Promise.resolve();
+  await rejects(
+    'a concurrent different request loses to the reservation',
+    () =>
+      issueInviteCredential({
+        inviteCode: 'STIQ-EEEE-FFFF',
+        blindedBytes: Buffer.from('loser'),
+        loadInvites: store.load,
+        saveInvites: store.save,
+        signBlinded: async () => Buffer.from('loser signature'),
+      }),
+    /already used/i,
+  );
+  release();
+  await first;
+}
+
+// Unknown random codes remain drop-eligible for the mailbox anti-amplification policy.
+{
+  const store = memoryStore({});
+  const error = await rejects(
+    'unknown invite is rejected',
+    () =>
+      issueInviteCredential({
+        inviteCode: 'STIQ-NOT-FOUND',
+        blindedBytes: Buffer.from('request'),
+        loadInvites: store.load,
+        saveInvites: store.save,
+        signBlinded: async () => Buffer.from('nope'),
+        dropInvalid: true,
+      }),
+    /not found/i,
+  );
+  check('unknown invite remains silently droppable', error?.drop === true);
+}
+
+console.log(failures === 0 ? '\nall invite issuance tests passed' : `\n${failures} invite issuance test(s) FAILED`);
+if (failures > 0) process.exit(1);
