@@ -1,8 +1,8 @@
 import {finalizeEvent, generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
 import {nip19} from 'nostr-tools';
 import {v2 as nip44} from 'nostr-tools/nip44';
-import {AppRuntime} from './AppRuntime';
-import {InMemorySecureStorage} from '../keys/keystore';
+import {AppRuntime, type AppSnapshot} from './AppRuntime';
+import {InMemorySecureStorage, namespacedSkItem} from '../keys/keystore';
 import {InMemoryEventStore} from '../nostr/store';
 import {Enrollment} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
@@ -65,6 +65,86 @@ describe('AppRuntime lifecycle', () => {
     expect(runtime.getSnapshot().enrolled).toBe(false);
     expect(resolveScreen(runtime.getSnapshot())).toBe('onboarding');
     runtime.dispose();
+  });
+
+  // ── A1: LOCK GATING — a locked snapshot builds nothing and never touches the store ──────────────
+  it('a locked (PIN-screen) snapshot returns empty heavy fields and issues ZERO store.query', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    // A cached post exists but the user is still on the lock screen (PIN set, never unlocked).
+    store.save(finalizeEvent({kind: Kind.Post, created_at: 900, tags: [], content: 'withheld-while-locked'}, generateSecretKey()));
+    // Let the deferred-heavy macrotask fire so ONLY the lock gate remains in effect.
+    await jest.runOnlyPendingTimersAsync();
+    expect(resolveScreen(runtime.getSnapshot())).toBe('lock');
+
+    const spy = jest.spyOn(store, 'query');
+    const snap = runtime.getSnapshot();
+    expect(spy).not.toHaveBeenCalled(); // locked → no bucket warmed, no SqliteEventStore.warmKind
+    expect(snap.feed.items).toEqual([]); // heavy fields empty behind the lock
+    expect(snap.channels).toEqual([]);
+    expect(snap.bookmarkedPostIds).toEqual([]);
+    spy.mockRestore();
+    runtime.dispose();
+  });
+
+  it('unlocking lifts the gate and the very next emit builds the full (cached) feed', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    store.save(finalizeEvent({kind: Kind.Post, created_at: 900, tags: [], content: 'cached-while-locked'}, generateSecretKey()));
+    await jest.runOnlyPendingTimersAsync();
+    expect(runtime.getSnapshot().feed.items).toEqual([]); // locked → withheld
+
+    let emitted: AppSnapshot | undefined;
+    const unsub = runtime.subscribe(s => { emitted = s; });
+    expect(await runtime.submitPin('1234')).toBe('unlocked');
+    // The unlock emit built the real feed (structural pass is synchronous; scores follow later).
+    expect(emitted!.feed.items.some(i => i.content === 'cached-while-locked')).toBe(true);
+    expect(runtime.getSnapshot().feed.items.some(i => i.content === 'cached-while-locked')).toBe(true);
+    unsub();
+    runtime.dispose();
+  });
+
+  // ── A2: SPLASH HANDOFF — init's first emit is cheap; the real build lands on the next macrotask ──
+  it('defers the heavy feed build off init and lands it on the next macrotask (splash handoff)', async () => {
+    const secure = new InMemorySecureStorage();
+    const store = new InMemoryEventStore(); // shared across "relaunch" to stand in for the persisted cache
+    const mk = () =>
+      new AppRuntime({secureStorage: secure, store, hash: identityHash, autoLockMs: 60_000, publish: async () => ({accepted: true, message: 'ok'})});
+
+    // Session 1: enroll, unlock, disable the PIN screen so a relaunch routes straight to the feed.
+    const rt1 = mk();
+    await rt1.init();
+    await rt1.completeEnrollment(await makeSession(), '1234', '9999');
+    await rt1.submitPin('1234');
+    await rt1.setPinEnabled(false);
+    store.save(finalizeEvent({kind: Kind.Post, created_at: 900, tags: [], content: 'off-critical-path'}, generateSecretKey()));
+    rt1.dispose();
+
+    // Session 2 (relaunch): init must NOT build the heavy feed synchronously behind the splash.
+    const rt2 = mk();
+    await rt2.init();
+    expect(rt2.getSnapshot().pinEnabled).toBe(false); // routes straight to the feed (no lock gate)
+    expect(rt2.getSnapshot().feed.items).toEqual([]); // heavy build still deferred right after init
+    // The deferred macrotask lands the real build.
+    await jest.runOnlyPendingTimersAsync();
+    expect(rt2.getSnapshot().feed.items.some(i => i.content === 'off-critical-path')).toBe(true);
+    rt2.dispose();
   });
 
   it('feedItemFor resolves a post from the store, for logged/auto-hidden posts + saved embeds', async () => {
@@ -247,6 +327,37 @@ describe('AppRuntime lifecycle', () => {
     expect(seen).toContain(true);
     runtime.dispose();
   });
+
+  // ── A8: loadPubkey fast path — decode the persisted npub instead of reading the secret key ──────
+  it('loadPubkey resolves the hex pubkey from the persisted npub, without a second secret-key read', async () => {
+    const secure = new InMemorySecureStorage();
+    const runtime = newRuntime(secure);
+    await runtime.init();
+    const session = await makeSession();
+    await runtime.completeEnrollment(session, '1234', '9999');
+    await runtime.submitPin('1234');
+    expect(runtime.getSnapshot().currentUserPubkey).toBe(session.pubkey);
+    const {slots} = await runtime.listKeySlots();
+    expect(slots).toHaveLength(1);
+    const skItem = namespacedSkItem(slots[0]!.id);
+    runtime.dispose();
+
+    // "Relaunch" against the same storage and count reads of the raw secret-key entry during init().
+    const getItemSpy = jest.spyOn(secure, 'getItem');
+    const runtime2 = newRuntime(secure);
+    await runtime2.init();
+
+    // The pubkey resolves correctly — byte-identical to the original enrollment...
+    expect(runtime2.getSnapshot().currentUserPubkey).toBe(session.pubkey);
+    // ...and the secret key is read exactly ONCE during boot, by KeyStore.isEnrolled()'s presence
+    // check. The OLD loadPubkey (identity.info() → store.publicKey()) read it a SECOND time — plus ran
+    // secp256k1 getPublicKey() — purely to learn the pubkey; the new npub-decode fast path never does.
+    const skReads = getItemSpy.mock.calls.filter(call => call[0] === skItem).length;
+    expect(skReads).toBe(1);
+
+    getItemSpy.mockRestore();
+    runtime2.dispose();
+  });
 });
 
 describe('AppRuntime.getAuthorEventIds (log-batch source for the moderator console)', () => {
@@ -427,6 +538,27 @@ describe('AppRuntime getSnapshot() version-keyed derived caches', () => {
     // A second reaction (different signer) bumps the kind-7 version → tally rebuilds.
     store.save(finalizeEvent({kind: Kind.Reaction, created_at: 1001, tags: [['e', 'target-x']], content: '+'}, generateSecretKey()));
     expect(runtime.getEventScore('target-x').score).toBe(2);
+    runtime.dispose();
+  });
+
+  // ── A2: POSTS-FIRST SCORING — the structural feed lands first (score 0), a follow-up pass fills in
+  //    the kind-7 reaction scores and re-emits. ────────────────────────────────────────────────────
+  it('shows the posts-first feed with score 0, then fills reaction scores in on a follow-up pass', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    const post = finalizeEvent({kind: Kind.Post, created_at: 900, tags: [], content: 'scored-post'}, generateSecretKey());
+    store.save(post);
+    store.save(finalizeEvent({kind: Kind.Reaction, created_at: 1000, tags: [['e', post.id]], content: '+'}, generateSecretKey()));
+
+    // Posts-first: the post is present (structural pass), but its score is still 0 (kind-7 not bucketed).
+    const before = runtime.getSnapshot().feed.items.find(i => i.id === post.id)!;
+    expect(before).toBeDefined();
+    expect(before.score).toBe(0);
+
+    // The scored follow-up pass runs on the next macrotask and re-emits WITH the real reaction score.
+    await jest.runOnlyPendingTimersAsync();
+    const after = runtime.getSnapshot().feed.items.find(i => i.id === post.id)!;
+    expect(after.score).toBe(1);
     runtime.dispose();
   });
 });

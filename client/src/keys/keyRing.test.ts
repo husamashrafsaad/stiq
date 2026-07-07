@@ -16,6 +16,20 @@ function makeSlot(over: Partial<KeySlot> = {}): KeySlot {
   };
 }
 
+describe('KeySlot.npub', () => {
+  it('bech32-decodes back to the exact same hex pubkey getPublicKey(sk) derives (A8 fast-path invariant)', () => {
+    // AppRuntime.loadPubkey's fast path decodes the persisted npub instead of reading the secret key
+    // and running secp256k1 getPublicKey() on every launch. This proves the invariant it relies on:
+    // nip19.decode(slot.npub).data is byte-identical to getPublicKey(sk) for the key that produced it.
+    const sk = generateSecretKey();
+    const pubkey = getPublicKey(sk);
+    const slot = makeSlot({npub: nip19.npubEncode(pubkey)});
+    const decoded = nip19.decode(slot.npub);
+    expect(decoded.type).toBe('npub');
+    expect(decoded.data).toBe(pubkey);
+  });
+});
+
 describe('newSlotId', () => {
   it('produces RFC-4122 v4 UUIDs that are unique', () => {
     const a = newSlotId();

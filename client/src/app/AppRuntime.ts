@@ -34,6 +34,7 @@ import {RealBlindRsa} from '../onboarding/blindrsaReal';
 import {ENROLL_POW_DIFFICULTY} from '../config';
 import type {RelaySocket} from '../nostr/socket';
 import {KeyStore, type SecureStorage} from '../keys/keystore';
+import {multiGet} from '../keys/nativeKeystore';
 import {KeyRing, newSlotId, type KeySlot} from '../keys/keyRing';
 import {wipeEncryptedCache} from '../nostr/sqliteFactory';
 import {SwappableEventStore, type EventStore} from '../nostr/store';
@@ -263,6 +264,15 @@ import {loadPinEnabled, savePinEnabled} from '../lock/pinPrefs';
 import {notifyDm, notifyChannel, notifyComment} from '../notifications/notifications';
 
 const EMPTY_FEED: Feed = {items: [], log: []};
+// Stable empty constants for the idle snapshot returned while the app is locked behind the PIN screen
+// or while init has deferred the heavy build off the splash (see buildIdleSnapshot). Shared frozen
+// references so a locked-idle re-emit keeps stable array identities (no MainScreen memo churn). Never
+// mutated.
+const EMPTY_IDS: string[] = [];
+const EMPTY_CONVERSATIONS: Conversation[] = [];
+const EMPTY_CHANNELS: Channel[] = [];
+const EMPTY_GROUPS: GroupSummary[] = [];
+const EMPTY_SCOPES: readonly ModScope[] = [];
 
 /** Event kinds the firehose echoes back to the sender (so we can confirm 5/5 on receipt). */
 const ECHOES_BACK = new Set<number>([Kind.Post, Kind.Reaction, Kind.Comment, Kind.Report]);
@@ -566,6 +576,28 @@ export class AppRuntime {
    */
   private _identityVersion = 0;
 
+  // ── Splash / lock handoff (A1) ─────────────────────────────────────────────────────────────────
+  /**
+   * While true, getSnapshot() returns cheap empty heavy fields (feed/channels/groups/moderation/
+   * bookmarks) WITHOUT touching the store, so init()'s first emit can hand off to the splash before
+   * the whole cached history is parsed behind it. Set at the start of init(); cleared on the next
+   * macrotask after init resolves (scheduleDeferredHeavy) — i.e. AFTER the splash hands off — and on
+   * the first unlock (the autolock onChange handler), so the real build always lands.
+   */
+  private _deferHeavy = false;
+  private _deferHeavyTimer: ReturnType<typeof setTimeout> | undefined;
+
+  // ── Posts-first scoring (A2) ───────────────────────────────────────────────────────────────────
+  /**
+   * False until the first reaction-scored feed pass has run. The first heavy feed build skips the
+   * kind-7 reaction bucketing (structure only — scores default to 0); scheduleScorePass() then runs a
+   * follow-up that recomputes WITH scores and re-emits. Once flipped, every build is fully scored.
+   * Reset on a community switch so the incoming (cold) store also builds posts-first.
+   */
+  private _feedScored = false;
+  private _scorePassScheduled = false;
+  private _scorePassTimer: ReturnType<typeof setTimeout> | undefined;
+
   // ── Snapshot-scoped derived-value caches (findings #10/#11/#12/#13) ────────────────────────────
   // getSnapshot() ran ~6-8 full-bucket store scans per emit (moderator roster, overlay, banned set,
   // org config, bookmarks, subscriptions) even when nothing changed. Each is now version-keyed on the
@@ -679,7 +711,14 @@ export class AppRuntime {
     // Wire the shared community key (lets members decrypt blind-post attribution; a host cannot).
     setCommunityKeyStorage(deps.secureStorage);
     this.autolock = new AutoLock(deps.autoLockMs);
-    this.autolock.onChange(() => this.emit());
+    this.autolock.onChange(state => {
+      // Unlock lifts the heavy-build gate: the user is now in, so this very emit must render the real
+      // feed (a locked snapshot withholds it). On device the deferred macrotask has usually cleared
+      // this already; clearing it here also covers the unlock-before-macrotask ordering (and the
+      // fake-timer test path, where that macrotask has not run).
+      if (state === 'unlocked') this._deferHeavy = false;
+      this.emit();
+    });
 
     if (deps.secureStorage) {
       this.identity = new Identity(deps.secureStorage);
@@ -759,6 +798,11 @@ export class AppRuntime {
 
   /** Read persisted state (enrollment + outbox) and publish the first snapshot. */
   async init(): Promise<void> {
+    // Defer the heavy feed/channels/moderation build off the splash critical path: every snapshot
+    // emitted DURING init resolves its store-derived fields empty (see getSnapshot), so init's first
+    // emit hands off to the splash without synchronously parsing the whole cached history behind it.
+    // scheduleDeferredHeavy() below lifts this on the next macrotask (after init resolves).
+    this._deferHeavy = true;
     // Migrate a pre-silo single-community install into the per-community slot model. Idempotent and
     // copy-not-move, so this is safe on every launch and no-ops after the first run.
     if (this.deps.secureStorage && this.keyRing && this.communities) {
@@ -773,7 +817,14 @@ export class AppRuntime {
     // than as six serial awaits so they dispatch back-to-back instead of stalling the JS thread between
     // each. (pictureAllowance.load takes periodHours as an ARGUMENT — the pre-policy default, exactly as
     // before loadActiveCommunityPolicy finalises pictureRules — so parallelizing changes nothing.)
+    //
+    // Open the active community's own event store CONCURRENTLY with those reads: swapActiveStore()'s
+    // SQLCipher open needs only the namespace resolved above, and the settings loads touch neither the
+    // store nor one another — so the store handle comes up in parallel instead of after six serial
+    // setting reads. loadWorkspaceState() (which reads from the store) runs only once BOTH have
+    // settled, preserving the required namespace→swap→hydrate order.
     await Promise.all([
+      this.swapActiveStore(),
       loadPinEnabled().then(v => { this.pinEnabled = v; }),
       this.mediaSettings.load(),
       this.pictureAllowance.load(this.pictureRules.periodHours),
@@ -782,9 +833,7 @@ export class AppRuntime {
       this.browserSession.load(),
     ]);
 
-    // Open the active community's own event store, then hydrate every per-community/per-identity
-    // store under the active namespace.
-    await this.swapActiveStore();
+    // Hydrate every per-community/per-identity store under the active namespace.
     await this.loadWorkspaceState();
 
     // Emit the first snapshot IMMEDIATELY — do NOT block it on the historical DM decrypt (finding #1).
@@ -797,6 +846,26 @@ export class AppRuntime {
       this._inboxReady = this.refreshInbox();
       void this._inboxReady;
     }
+    // Hand the heavy build OFF the splash: clear _deferHeavy on the next macrotask (after init resolves
+    // and the splash hands off) and re-emit so the real feed builds without ever blocking first paint.
+    // This deferral path always ends in a real emit → no permanent empty-feed state (a PIN user's real
+    // build instead lands on unlock, which lifts the same gate).
+    this.scheduleDeferredHeavy();
+  }
+
+  /**
+   * Lift the splash-handoff heavy-build gate on the next macrotask (setTimeout 0), then emit so the
+   * real feed/channels/moderation build runs AFTER init resolves and the splash has handed off. Idempotent.
+   */
+  private scheduleDeferredHeavy(): void {
+    if (this._deferHeavyTimer !== undefined) return;
+    this._deferHeavyTimer = setTimeout(() => {
+      this._deferHeavyTimer = undefined;
+      this._deferHeavy = false;
+      this.emit();
+    }, 0);
+    // Don't let this off-critical-path handoff keep the process alive (mirrors scheduleRetentionPrune).
+    (this._deferHeavyTimer as unknown as {unref?: () => void}).unref?.();
   }
 
   /** Resolves when the most recently kicked-off historical DM decrypt has fully drained. Tests and
@@ -880,9 +949,10 @@ export class AppRuntime {
       this.displayNames.reload(slotId, cid),
       this.gradients.reload(slotId, cid),
       reloadBlocklistFor(slotId),
-      this.loadIdentityAt().then(v => { this._myIdentityAt = v; }),
-      this.loadDmReactions(),
-      this.loadFailedWraps(),
+      // Batch the three plain single-key per-slot secure reads (identityAt / DM-reactions /
+      // failed-wraps) into ONE native round-trip via multiGet, then run each hydration's parse
+      // verbatim (see hydratePerSlotSecureReads) — collapsing three serial bridge hops into one.
+      this.hydratePerSlotSecureReads(),
       loadJoinedGroups(cid).then(g => { this.joinedGroups = new Set(g); }),
       // Hydrate the LOCAL "spaces I treat as encrypted" set so isEncryptedSpace() is synchronous and
       // outgoingSeal is fail-closed from the first render — independent of the relay's 39000.
@@ -892,6 +962,27 @@ export class AppRuntime {
     // Fresh conversation-key cache for the newly-active identity (finding #2). A slot's keys never
     // decrypt another slot's DMs, so it starts empty here and is repopulated as wraps decrypt.
     this.convKeyCache = this.identity ? this.identity.newConversationKeyCache() : undefined;
+  }
+
+  /**
+   * Hydrate the three plain single-key per-slot secure reads — identityAt, DM reactions, and the
+   * failed-wrap negative cache — with ONE batched multiGet instead of three serial getItem bridge
+   * hops (init issues these on the native single-thread executor, where each hop is a serialized
+   * round-trip). Each raw value is handed to the SAME parse/normalize the individual loaders used, so
+   * the end state is identical; only the number of native round-trips changes. On a stale native
+   * binary or the test mock (no multiGet), the helper transparently falls back to per-key getItem.
+   */
+  private async hydratePerSlotSecureReads(): Promise<void> {
+    const storage = this.deps.secureStorage;
+    const idKey = this.identityAtItem();
+    const rxKey = this.dmReactionsItem();
+    const fwKey = this.dmFailedWrapsItem();
+    const raw = storage
+      ? await multiGet([idKey, rxKey, fwKey], storage)
+      : {[idKey]: null, [rxKey]: null, [fwKey]: null};
+    this._myIdentityAt = this.parseIdentityAt(raw[idKey]);
+    this.applyDmReactions(raw[rxKey]);
+    this.applyFailedWraps(raw[fwKey]);
   }
 
   /**
@@ -960,12 +1051,12 @@ export class AppRuntime {
    * seed these into seenWrapIds so refreshInbox never re-runs the (full-ECDH) unwrap attempt on the
    * same alien decoy wraps every launch. Public ids only; no plaintext (PLAN.md §4.1).
    */
-  private async loadFailedWraps(): Promise<void> {
+  private applyFailedWraps(raw: string | null | undefined): void {
+    // Parse-only (no I/O): always clears failedWrapIds first — as the old loadFailedWraps did, even
+    // with no storage — then applies the batched-read value. Fed by hydratePerSlotSecureReads.
     this.failedWrapIds.clear();
-    if (!this.deps.secureStorage) return;
+    if (!raw) return;
     try {
-      const raw = await this.deps.secureStorage.getItem(this.dmFailedWrapsItem());
-      if (!raw) return;
       const ids = JSON.parse(raw) as unknown;
       if (Array.isArray(ids)) {
         for (const id of ids) {
@@ -1108,11 +1199,11 @@ export class AppRuntime {
   }
 
   /** Restore my persisted DM reactions on startup. */
-  private async loadDmReactions(): Promise<void> {
-    if (!this.deps.secureStorage) return;
+  private applyDmReactions(raw: string | null | undefined): void {
+    // Parse-only (no I/O): mirrors the old loadDmReactions exactly — an empty/absent value leaves the
+    // current list untouched, a present value replaces it. Fed by hydratePerSlotSecureReads.
+    if (!raw) return;
     try {
-      const raw = await this.deps.secureStorage.getItem(this.dmReactionsItem());
-      if (!raw) return;
       const parsed = JSON.parse(raw) as {targetRumorId?: string; emoji?: string}[];
       this.myDmReactions.length = 0;
       for (const r of parsed) {
@@ -1123,11 +1214,35 @@ export class AppRuntime {
     }
   }
 
-  /** Cache the user's hex pubkey when enrolled; clear it otherwise. */
+  /**
+   * Cache the user's hex pubkey when enrolled; clear it otherwise.
+   *
+   * Fast path: the key ring persists each slot's npub as plaintext metadata at enrollment time
+   * (`KeySlot.npub` — no secret material). Bech32-decoding that npub yields the exact same hex pubkey
+   * as reading the secret key and running secp256k1 `getPublicKey()`, but skips BOTH the secret-key
+   * keystore read and the EC scalar-mult on every single launch. Falls back to the secret-key path
+   * (via `identity.info()`) when there is no active slot (pre-silo legacy identity) or the persisted
+   * npub is missing/undecodable — so a corrupt/older record never leaves myPubkey unset.
+   */
   private async loadPubkey(): Promise<void> {
     if (!this.identity || !this.enrolled) {
       this.myPubkey = undefined;
       return;
+    }
+    if (this.activeSlotId && this.keyRing) {
+      try {
+        const slots = await this.keyRing.listSlots();
+        const npub = slots.find(s => s.id === this.activeSlotId)?.npub;
+        if (npub) {
+          const decoded = nip19.decode(npub);
+          if (decoded.type === 'npub' && typeof decoded.data === 'string') {
+            this.myPubkey = decoded.data;
+            return;
+          }
+        }
+      } catch {
+        // fall through to the secret-key path below
+      }
     }
     try {
       this.myPubkey = (await this.identity.info()).pubkey;
@@ -1538,6 +1653,17 @@ export class AppRuntime {
     if (this.switching && this._lastSnapshot) {
       return this._lastSnapshot;
     }
+    const lock = this.autolock.getState();
+    // Skip the ENTIRE heavy build — feed, channels, groups, moderation overlay, banned set, bookmarks,
+    // subscriptions — and return cheap constants WITHOUT touching the store (no SqliteEventStore.warmKind)
+    // when either (a) the app is locked behind the PIN screen (none of it is on screen), or (b) init has
+    // deferred the build off the splash critical path. Both paths always end in a real build: unlock
+    // lifts (a) via the autolock emit; the scheduled macrotask lifts (b).
+    if (this._deferHeavy || (lock === 'locked' && this.pinEnabled)) {
+      const idle = this.buildIdleSnapshot(lock);
+      this._lastSnapshot = idle;
+      return idle;
+    }
     const moderators = this.moderatorNpubs();
     // Parse channels once and reuse for the subscribed-set (was parsed twice — audit finding #3).
     // listChannels() is itself version-cached on Kind.LiveActivity (see _channelsCache).
@@ -1589,6 +1715,42 @@ export class AppRuntime {
   }
 
   /**
+   * Cheap snapshot with every store-derived heavy field empty — returned while the app is locked
+   * behind the PIN screen or while init has deferred the heavy build off the splash. Touches ZERO
+   * store buckets (no warmKind / no query), so the splash and lock screen never pay to parse the
+   * cached history. Only in-memory state is read: enrollment, lock state, the already-loaded organizer
+   * policy (tag/labels/rules/reasons/ranking/pictureRules), the pubkey, and the outbox status map.
+   * Heavy fields use shared empty constants so a locked-idle re-emit keeps stable array identities.
+   */
+  private buildIdleSnapshot(lock: LockState): AppSnapshot {
+    return {
+      enrolled: this.enrolled,
+      lock,
+      pinEnabled: this.pinEnabled,
+      feed: EMPTY_FEED,
+      inbox: EMPTY_CONVERSATIONS,
+      channels: EMPTY_CHANNELS,
+      subscribedChannelIds: EMPTY_IDS,
+      groups: EMPTY_GROUPS,
+      currentUserPubkey: this.enrolled ? (this.myPubkey ?? null) : null,
+      isModerator: false,
+      modScopes: EMPTY_SCOPES,
+      sendStatus: this.outbox.statuses(),
+      tagPolicy: this.tagPolicy,
+      labels: this.labels,
+      postRules: this.postRules,
+      reasons: this.reasons,
+      ranking: this.ranking,
+      allowVoice: false,
+      pictureRules: this.pictureRules,
+      picturesSpentBytes: picturesSpentThisPeriod(),
+      bookmarkedPostIds: EMPTY_IDS,
+      lockedPostIds: EMPTY_IDS,
+      pinnedPostIds: EMPTY_IDS,
+    };
+  }
+
+  /**
    * Return a memoized buildFeed result. Re-runs only when the set of feed-kind events or the
    * moderator roster changes. buildFeed's own _itemCache (per-post FeedItem memoization) is
    * additive on top of this outer guard: the outer guard skips building even the FeedItem array
@@ -1608,6 +1770,13 @@ export class AppRuntime {
     const autoCfg = {postRules: this.postRules, postRulesAt: this.postRulesAt, bannedAuthors: banned};
     const r = this.postRules;
     const autoKey = `${this.postRulesAt}|${r.note.max}|${r.note.labelRequired}|${r.article.max}|${r.article.labelRequired}|${[...banned].sort().join(',')}`;
+    // POSTS-FIRST (A2): the first heavy feed build skips the kind-7 reaction bucketing (the largest
+    // bucket) so the structural feed paints without warming/parsing every cached reaction; a scored
+    // follow-up pass then recomputes and re-emits. Once that pass has run (_feedScored), every build
+    // is fully scored. The score values live in FeedItem.score/myVote/voteTimestamps — the shape is
+    // identical, only the derived values differ — so buildFeed's version-keyed cache stays correct.
+    const skipScores = !this._feedScored;
+    const opts = skipScores ? {skipScores: true} : undefined;
     if ('versionOf' in this.deps.store && typeof (this.deps.store as StoreWithVersion).versionOf === 'function') {
       const storeV = this.deps.store as StoreWithVersion;
       const feedVer = storeV.versionOf(AppRuntime.FEED_KINDS);
@@ -1625,15 +1794,41 @@ export class AppRuntime {
         c.identityVersion === identityVersion
       ) {
         // The overlay is derived purely from kind-1984 (in FEED_KINDS), so any overlay change
-        // also bumps feedVer → this hit only happens when the overlay is unchanged too.
+        // also bumps feedVer → this hit only happens when the overlay is unchanged too. When the
+        // cached feed is still unscored, scheduleScorePass() (queued when it was built) will drop
+        // this entry and re-emit scored — so a cache hit here never leaves scores permanently at 0.
         return c.feed;
       }
-      const feed = buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients, overlay, autoCfg);
+      const feed = buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients, overlay, autoCfg, opts);
       this._feedCache = {feedVer, moderatorsKey, myPubkey: this.myPubkey, autoKey, identityVersion, feed};
+      if (skipScores) this.scheduleScorePass();
       return feed;
     }
     // Fallback: versionOf unavailable — always recompute.
-    return buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients, overlay, autoCfg);
+    const feed = buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients, overlay, autoCfg, opts);
+    if (skipScores) this.scheduleScorePass();
+    return feed;
+  }
+
+  /**
+   * Queue the posts-first scored follow-up (A2): on the next macrotask, mark scoring live, drop the
+   * unscored feed cache, and re-emit so the next getSnapshot rebuilds the feed WITH kind-7 reaction
+   * scores. Idempotent while pending; after it fires every build is fully scored. If it fires while
+   * the app is locked/deferred, the emit yields a cheap idle snapshot (harmless) and the eventual
+   * unlock/defer-lift build is fully scored — no unscored feed is ever shown to the user.
+   */
+  private scheduleScorePass(): void {
+    if (this._scorePassScheduled) return;
+    this._scorePassScheduled = true;
+    this._scorePassTimer = setTimeout(() => {
+      this._scorePassTimer = undefined;
+      this._scorePassScheduled = false;
+      this._feedScored = true;
+      this._feedCache = undefined; // force a scored rebuild on the next getSnapshot
+      this.emit();
+    }, 0);
+    // Don't let the off-critical-path scored pass keep the process alive (mirrors scheduleRetentionPrune).
+    (this._scorePassTimer as unknown as {unref?: () => void}).unref?.();
   }
 
   /** Visible thread for a root, with community-moderator hides removed. */
@@ -2310,9 +2505,10 @@ export class AppRuntime {
   }
 
   /** Load the persisted created_at of our newest committed identity (0 when never set/absent). */
-  private async loadIdentityAt(): Promise<number> {
+  private parseIdentityAt(raw: string | null | undefined): number {
+    // Parse-only (no I/O): normalize the persisted identityAt into a positive finite created_at, else
+    // 0. Byte-for-byte the old loadIdentityAt's normalize; fed by hydratePerSlotSecureReads.
     try {
-      const raw = await this.deps.secureStorage?.getItem(this.identityAtItem());
       const n = raw ? Number(raw) : 0;
       return Number.isFinite(n) && n > 0 ? n : 0;
     } catch {
@@ -3529,6 +3725,14 @@ export class AppRuntime {
     this._feedCache = undefined;
     this._channelsCache = undefined;
     this._identityVersion = 0;
+    // Rebuild the incoming (cold) community posts-first too: reset the score latch and drop any
+    // pending scored pass so the switch's first feed build skips the new store's kind-7 warm.
+    this._feedScored = false;
+    this._scorePassScheduled = false;
+    if (this._scorePassTimer !== undefined) {
+      clearTimeout(this._scorePassTimer);
+      this._scorePassTimer = undefined;
+    }
     // Snapshot-scoped derived-value caches (findings #10/#11/#12/#13). The SwappableEventStore's
     // version base advances on swap so version keys can never collide across communities, but we drop
     // these anyway so no stale object survives the switch (matching _feedCache/_channelsCache).
@@ -4227,6 +4431,14 @@ export class AppRuntime {
     if (this._deferredTimer !== undefined) {
       clearTimeout(this._deferredTimer);
       this._deferredTimer = undefined;
+    }
+    if (this._deferHeavyTimer !== undefined) {
+      clearTimeout(this._deferHeavyTimer);
+      this._deferHeavyTimer = undefined;
+    }
+    if (this._scorePassTimer !== undefined) {
+      clearTimeout(this._scorePassTimer);
+      this._scorePassTimer = undefined;
     }
     if (this._refreshInboxTimer !== undefined) {
       clearTimeout(this._refreshInboxTimer);

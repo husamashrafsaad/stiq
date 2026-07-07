@@ -1,19 +1,54 @@
 import React from 'react';
 import {SafeAreaView, ScrollView, StyleSheet, Text, Pressable} from 'react-native';
+import {log} from '../util/log';
+
+interface Props {
+  children: React.ReactNode;
+  /** Labels this boundary in the local crash record (e.g. "thread-detail", "dm-conversation") so a
+   *  nested surface's crash can be told apart from the root boundary's. Defaults to 'root'. */
+  scope?: string;
+  /** Called in addition to clearing local error state when the user taps "Try again" — lets the
+   *  host reset whatever state led to the crash (e.g. close the overlay that broke). */
+  onReset?: () => void;
+}
 
 interface State {
   error: Error | null;
 }
 
-export class ErrorBoundary extends React.Component<
-  {children: React.ReactNode},
-  State
-> {
+// Keep the recorded stacks short: this is a debugging breadcrumb in a bounded in-memory ring
+// (see util/log.ts), not a full report — a few lines is enough to identify where a render broke.
+const STACK_HEAD_LINES = 5;
+
+/** First few lines of a stack trace/componentStack. Never touches disk or network — purely local. */
+function headLines(text: string | null | undefined, n: number): string {
+  if (!text) return '';
+  return text.split('\n').slice(0, n).join('\n');
+}
+
+export class ErrorBoundary extends React.Component<Props, State> {
   override state: State = {error: null};
 
   static getDerivedStateFromError(error: Error): State {
     return {error};
   }
+
+  override componentDidCatch(error: Error, info: React.ErrorInfo): void {
+    // Memory-only ring buffer (util/log.ts) — never leaves the device, so recording this stays
+    // privacy-correct for an anonymous app: it's local debugging context only.
+    log.error('boundary', {
+      scope: this.props.scope ?? 'root',
+      message: error.message,
+      stack: headLines(error.stack, STACK_HEAD_LINES),
+      componentStack: headLines(info.componentStack, STACK_HEAD_LINES),
+      ts: Date.now(),
+    });
+  }
+
+  private reset = (): void => {
+    this.setState({error: null});
+    this.props.onReset?.();
+  };
 
   override render() {
     if (this.state.error) {
@@ -23,7 +58,7 @@ export class ErrorBoundary extends React.Component<
             <Text style={s.title}>Something went wrong</Text>
             <Text style={s.msg}>{this.state.error.message}</Text>
             <Text style={s.stack}>{this.state.error.stack}</Text>
-            <Pressable style={s.btn} onPress={() => this.setState({error: null})}>
+            <Pressable style={s.btn} onPress={this.reset}>
               <Text style={s.btnText}>Try again</Text>
             </Pressable>
           </ScrollView>

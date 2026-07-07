@@ -110,6 +110,63 @@ describe('CommunityStore', () => {
     expect(full.organizerPubkey).toBe('a'.repeat(64));
   });
 
+  it('memoizes list()/activeId() within a session — repeat calls do not re-read storage', async () => {
+    const storage = new InMemorySecureStorage();
+    const store = new CommunityStore(storage);
+    await store.upsert(toEnrolledCommunity(COMM_A));
+
+    const getItemSpy = jest.spyOn(storage, 'getItem');
+    // Several reads with nothing mutating storage in between — only the FIRST of each should hit storage.
+    await store.list();
+    await store.list();
+    await store.activeId();
+    await store.activeId();
+    await store.active(); // active() composes activeId()+list(), both already warm
+    expect(getItemSpy).toHaveBeenCalledTimes(2); // one list() read + one activeId() read, both memoized after
+
+    getItemSpy.mockRestore();
+  });
+
+  it('a mutation invalidates the memo — the very next read observes the write', async () => {
+    const storage = new InMemorySecureStorage();
+    const store = new CommunityStore(storage);
+    await store.upsert(toEnrolledCommunity(COMM_A));
+    // Warm the memo.
+    expect((await store.list()).length).toBe(1);
+    expect(await store.activeId()).toBe(communityId(ONION_A));
+
+    // upsert a second community — must invalidate both memos.
+    await store.upsert(toEnrolledCommunity({relayUrl: ONION_B, issuerPublicKey: 'KEYB'}));
+    expect((await store.list()).length).toBe(2);
+    expect(await store.activeId()).toBe(communityId(ONION_B));
+
+    // setActive alone invalidates just the id memo, without touching the list memo's content.
+    await store.setActive(communityId(ONION_A));
+    expect(await store.activeId()).toBe(communityId(ONION_A));
+    expect((await store.active())?.relayUrl).toBe(ONION_A);
+
+    // remove invalidates both; clear resets to the fresh-instance state.
+    await store.remove(communityId(ONION_B));
+    expect((await store.list()).length).toBe(1);
+    await store.clear();
+    expect(await store.list()).toEqual([]);
+    expect(await store.activeId()).toBeNull();
+  });
+
+  it('upsert never mutates a previously-returned list() reference (no shared-array aliasing)', async () => {
+    const storage = new InMemorySecureStorage();
+    const store = new CommunityStore(storage);
+    await store.upsert(toEnrolledCommunity(COMM_A));
+    const first = await store.list(); // memoized reference
+    expect(first.length).toBe(1);
+
+    await store.upsert(toEnrolledCommunity({relayUrl: ONION_B, issuerPublicKey: 'KEYB'}));
+
+    // The array a caller captured before the mutation must be unaffected by it.
+    expect(first.length).toBe(1);
+    expect((await store.list()).length).toBe(2);
+  });
+
   it('repairs an old-shape persisted community (tagPolicy w/o tagScopes, labels w/o appliesTo)', async () => {
     // Simulate a record written by an app version from before per-post-type scoping shipped: the
     // stored tagPolicy has no `tagScopes` and labels have no `appliesTo`. Reading it raw crashed

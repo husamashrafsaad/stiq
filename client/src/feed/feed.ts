@@ -209,7 +209,16 @@ export function buildFeed(
   modOverlay?: ModerationOverlay,
   /** Organizer rule config; when present, posts the rules auto-hide are dropped from the feed. */
   autoCfg?: AutoModConfig,
+  /**
+   * POSTS-FIRST: when `skipScores` is set, the (largest) kind-7 reaction bucket is NOT queried at
+   * all, so the structural feed (posts/comments/articles) builds without warming + parsing every
+   * cached reaction. Every item's `score` defaults to 0, `myVote` to null, and `voteTimestamps` to
+   * empty until a follow-up scored pass (skipScores off) recomputes and re-emits. The item shape is
+   * identical either way; only the derived vote values differ.
+   */
+  opts?: {skipScores?: boolean},
 ): Feed {
+  const skipScores = opts?.skipScores === true;
   const {visible, moderationLog} = buildModeratedFeed(store, npubs, autoCfg);
 
   // Pass 1: learn every author's embedded display name + gradient (claim time = event created_at)
@@ -239,15 +248,19 @@ export function buildFeed(
     return pubkey === viewerPubkey ? grads.getMyGradient() ?? undefined : grads.gradientFor(pubkey);
   };
 
-  // One pass over all reactions, bucketed by target post. Always done (not gated on
-  // viewerPubkey) so vote timestamps are available for velocity-based Rising sort.
+  // One pass over all reactions, bucketed by target post (not gated on viewerPubkey so vote
+  // timestamps are available for velocity-based Rising sort). POSTS-FIRST: skipped entirely under
+  // `skipScores` so the reaction bucket — the largest kind — is never warmed/parsed on the critical
+  // path; a follow-up scored pass fills the scores in and re-emits.
   const reactionsByPost = new Map<string, Event[]>();
-  for (const r of store.query({kinds: [Kind.Reaction]})) {
-    const target = reactionTarget(r);
-    if (!target) continue;
-    const bucket = reactionsByPost.get(target);
-    if (bucket) bucket.push(r);
-    else reactionsByPost.set(target, [r]);
+  if (!skipScores) {
+    for (const r of store.query({kinds: [Kind.Reaction]})) {
+      const target = reactionTarget(r);
+      if (!target) continue;
+      const bucket = reactionsByPost.get(target);
+      if (bucket) bucket.push(r);
+      else reactionsByPost.set(target, [r]);
+    }
   }
 
   // Build a post→commentCount map across BOTH comment forms: kind-1111 and hybrid
@@ -289,7 +302,9 @@ export function buildFeed(
 
       const gradKey = gradient ? `${gradient.type}${gradient.angle}${gradient.stops.join('')}` : '';
       // Lock state is part of the key so unlocking a sealed post's epoch (L→u) rebuilds its card.
-      const key = `${scored.score}|${commentCount ?? ''}|${myVote ?? ''}|${name ?? ''}|${gradKey}|${modLabel ?? ''}|${contentLockState(post)}`;
+      // The `skipScores` marker guarantees the scored follow-up pass rebuilds every item — even the
+      // equal-up/down edge where `score` stays 0 but `voteTimestamps` must fill in for Rising sort.
+      const key = `${scored.score}|${commentCount ?? ''}|${myVote ?? ''}|${name ?? ''}|${gradKey}|${modLabel ?? ''}|${contentLockState(post)}${skipScores ? '|ns' : ''}`;
       const cached = _itemCache.get(post.id);
       if (cached && cached.key === key) {
         return cached.item;

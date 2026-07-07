@@ -117,21 +117,49 @@ export function toEnrolledCommunity(c: Community): EnrolledCommunity {
 export class CommunityStore {
   constructor(private readonly storage: SecureStorage) {}
 
+  /**
+   * Session-level memo of the parsed community list + active id.
+   *
+   * `list()` / `activeId()` / `active()` are each called several times per boot (loadActiveCommunityPolicy,
+   * resolveActiveNamespace, listChannels-adjacent reads, …) with nothing mutating storage in between —
+   * every one of those calls used to re-read the raw string, `JSON.parse` it, and re-normalize the WHOLE
+   * list from scratch. The memo makes repeat reads free; every mutating method below (upsert/remove/
+   * setActive/clear — the only ones that write LIST_KEY/ACTIVE_KEY) invalidates it so a write is always
+   * visible on the very next read. Storage stays the single source of truth across restarts: a fresh
+   * instance (the next app launch, or the separate short-lived CommunityStore the headless background
+   * sync task constructs) starts with an empty memo and reads storage exactly as before.
+   *
+   * `undefined` is the "not cached this session" sentinel for both fields (a real active id can itself
+   * be `null`, so `_activeIdCache` distinguishes "unread" from "read and absent").
+   */
+  private _listCache: EnrolledCommunity[] | undefined;
+  private _activeIdCache: string | null | undefined;
+
   async list(): Promise<EnrolledCommunity[]> {
+    if (this._listCache !== undefined) {
+      return this._listCache;
+    }
     const raw = await this.storage.getItem(LIST_KEY);
-    if (!raw) {
-      return [];
+    let list: EnrolledCommunity[] = [];
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as EnrolledCommunity[];
+        list = Array.isArray(parsed) ? parsed.map(normalizeEnrolledCommunity) : [];
+      } catch {
+        list = [];
+      }
     }
-    try {
-      const parsed = JSON.parse(raw) as EnrolledCommunity[];
-      return Array.isArray(parsed) ? parsed.map(normalizeEnrolledCommunity) : [];
-    } catch {
-      return [];
-    }
+    this._listCache = list;
+    return list;
   }
 
   async activeId(): Promise<string | null> {
-    return this.storage.getItem(ACTIVE_KEY);
+    if (this._activeIdCache !== undefined) {
+      return this._activeIdCache;
+    }
+    const id = await this.storage.getItem(ACTIVE_KEY);
+    this._activeIdCache = id;
+    return id;
   }
 
   async active(): Promise<EnrolledCommunity | null> {
@@ -151,11 +179,14 @@ export class CommunityStore {
 
   async setActive(id: string): Promise<void> {
     await this.storage.setItem(ACTIVE_KEY, id);
+    this._activeIdCache = undefined; // invalidate: next activeId() re-reads storage
   }
 
   /** Add or update a community (matched by id) and make it active. */
   async upsert(community: EnrolledCommunity): Promise<void> {
-    const list = await this.list();
+    // Copy rather than mutate the (possibly memoized/shared) array returned by list() — a concurrent
+    // caller holding that same reference across an await must never observe this in-progress write.
+    const list = [...(await this.list())];
     const idx = list.findIndex(c => c.id === community.id);
     if (idx === -1) {
       list.push(community);
@@ -177,18 +208,23 @@ export class CommunityStore {
       list[idx] = merged;
     }
     await this.storage.setItem(LIST_KEY, JSON.stringify(list));
+    // Invalidate rather than adopt `list` directly: the next read re-parses + re-normalizes from
+    // storage, exactly matching the un-memoized behaviour this replaces (byte-identical result).
+    this._listCache = undefined;
     await this.setActive(community.id);
   }
 
   async remove(id: string): Promise<void> {
     const list = (await this.list()).filter(c => c.id !== id);
     await this.storage.setItem(LIST_KEY, JSON.stringify(list));
+    this._listCache = undefined;
     if ((await this.activeId()) === id) {
       const next = list[0]?.id;
       if (next) {
         await this.setActive(next);
       } else {
         await this.storage.removeItem(ACTIVE_KEY);
+        this._activeIdCache = undefined;
       }
     }
   }
@@ -197,5 +233,7 @@ export class CommunityStore {
   async clear(): Promise<void> {
     await this.storage.removeItem(LIST_KEY);
     await this.storage.removeItem(ACTIVE_KEY);
+    this._listCache = undefined;
+    this._activeIdCache = undefined;
   }
 }

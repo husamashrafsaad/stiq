@@ -32,6 +32,7 @@ import {SplashScreen} from './src/app/screens/SplashScreen';
 import {AppRuntime, type AppSnapshot} from './src/app/AppRuntime';
 import {MAX_JOIN_CODE_LEN} from './src/onboarding/join';
 import {urlHost, getQueryParam} from './src/util/url';
+import {log} from './src/util/log';
 import {InMemoryEventStore, PersistentEventStore, SwappableEventStore, type EventStore} from './src/nostr/store';
 import {createEncryptedEventStore} from './src/nostr/sqliteFactory';
 import {createSecureStorage} from './src/keys';
@@ -1368,7 +1369,13 @@ function App(): React.JSX.Element {
         runtimeRef.current = null;
       });
 
-      await requestNotificationPermission();
+      // Fire the notification-permission request WITHOUT awaiting it. On Android 13+ the OS
+      // POST_NOTIFICATIONS dialog would otherwise block here until the user answers, stalling
+      // runtime.init() (and the whole first paint) behind a modal on first launch. Nothing below has a
+      // true dependency on the grant — notifee.createChannel works regardless, and the Tor
+      // foreground-service notification simply appears once/if it's granted — so kick it off in
+      // parallel and press on. (The disposed check still catches an unmount during the awaits above.)
+      void requestNotificationPermission();
       if (disposed) {
         return;
       }
@@ -1385,8 +1392,13 @@ function App(): React.JSX.Element {
 
       void runCascade();
       // init() sets the real enrolled state (keystore read) and emits before it resolves; flip
-      // `hydrated` once it settles so the splash hands off straight to the correct screen.
-      void runtime.init().finally(() => { if (!disposed) setHydrated(true); });
+      // `hydrated` once it settles so the splash hands off straight to the correct screen. A failed
+      // init still flips `hydrated` (so the UI leaves the splash), and the failure is recorded in the
+      // local in-memory ring buffer (never the network) so it's visible in on-device diagnostics.
+      void runtime
+        .init()
+        .catch(e => log.error('init', e))
+        .finally(() => { if (!disposed) setHydrated(true); });
     };
     void setup();
 

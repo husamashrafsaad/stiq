@@ -13,6 +13,7 @@ const TAGS_STORAGE_KEY = 'stiq_selected_tags';
 const SORT_STORAGE_KEY = 'stiq_sort_mode';
 import {
   Alert,
+  BackHandler,
   FlatList,
   Modal,
   Pressable,
@@ -85,6 +86,7 @@ import type {GradientSpec} from '../../media/gradient';
 import {GuideAndLog, type LogPostOpenInfo} from './GuideAndLog';
 import {LogPostView} from './LogPostView';
 import {ModeratorConsole} from '../../moderation/components/ModeratorConsole';
+import {ErrorBoundary} from '../ErrorBoundary';
 import type {ModScope} from '../../moderation/organizerConfig';
 import type {PendingReport} from '../../moderation/queue';
 import type {BannedMember} from '../../moderation/bans';
@@ -507,8 +509,16 @@ export function MainScreen({
     });
   const [searchQuery, setSearchQuery] = useState('');
   const [searchActive, setSearchActive] = useState(false);
-  // Reset feed pagination whenever search/sort/tags change (declared after searchActive/searchQuery).
-  useEffect(() => { setFeedLimit(25); }, [sort, searchActive, searchQuery, selectedTags]);
+  // Reset feed pagination whenever the sort / search / tags change — during render (the prev-value
+  // pattern) rather than in an effect, so the fresh 25-item window is sliced in the SAME commit. The
+  // effect version first committed the previous (larger) window against the newly-sorted feed and only
+  // then re-rendered down to 25 — an extra render pass this avoids.
+  const feedPageKey = JSON.stringify([sort, searchActive, searchQuery, selectedTags]);
+  const [prevFeedPageKey, setPrevFeedPageKey] = useState(feedPageKey);
+  if (feedPageKey !== prevFeedPageKey) {
+    setPrevFeedPageKey(feedPageKey);
+    setFeedLimit(25);
+  }
   // Search time-frame: one selection drives filtering on the feed, channels and groups. The sheet
   // (opened from the search bar) edits it; `searchTimeRange` is the concrete window it resolves to.
   const [timeSel, setTimeSel] = useState<TimeSelection>(ALL_TIME);
@@ -602,15 +612,20 @@ export function MainScreen({
   // Last known scroll offset of the thread list — drives the label so it stays correct even when
   // the user scrolls manually (not just via the button).
   const detailScrollYRef = useRef(0);
-  // Reset the per-post detail UI whenever a different post opens.
-  useEffect(() => {
+  // Reset the per-post detail UI whenever a different post opens — during render (the prev-value
+  // pattern) rather than in an effect, so the reset lands in the SAME commit as the new post. The
+  // effect version reset AFTER commit, causing an extra render pass that briefly showed the previous
+  // post's inline editor / action-sheet / jump state under the new post.
+  const [prevDetailPostId, setPrevDetailPostId] = useState<string | null>(openPost?.id ?? null);
+  if ((openPost?.id ?? null) !== prevDetailPostId) {
+    setPrevDetailPostId(openPost?.id ?? null);
     setNoteEditing(false);
     setDetailMenuOpen(false);
     setJumpDir('down');
     setHistoryModalOpen(false);
     detailHeaderHeightRef.current = 0;
     detailScrollYRef.current = 0;
-  }, [openPost]);
+  }
   // Profile: open from tapped author
   const [openProfile, setOpenProfile] = useState<Profile | null>(null);
 
@@ -922,12 +937,38 @@ export function MainScreen({
     () => (logPostInfo && onGetLogPost ? onGetLogPost(logPostInfo.targetId) : null),
     [logPostInfo, feed],
   );
-  // The viewer's own profile (a store scan) is read by the header avatar AND the settings sheet.
-  // Build it once per snapshot instead of 3× per render.
-  const myProfile = useMemo(
-    () => (currentUserPubkey && onGetProfile ? onGetProfile(currentUserPubkey) : undefined),
-    [currentUserPubkey, feed],
-  );
+  // The viewer's own identity. The full buildProfile() is an expensive per-snapshot store scan, but
+  // the feed chrome (compose bar + header avatar + composer) needs ONLY the crafted gradient — which
+  // is already resolved cheaply (and cached via the gradients identity module) onto any feed item the
+  // viewer authored. Read the gradient from there so the scroll-critical path never runs buildProfile;
+  // a ref remembers the last known value so it survives snapshots where no self-authored item is
+  // visible. GradientAvatar.resolveSpec falls back to the npub seed when there's no crafted gradient —
+  // identical to buildProfile returning gradient: undefined, so appearance is unchanged.
+  const myGradientRef = useRef<GradientSpec | undefined>(undefined);
+  const myGradient = useMemo(() => {
+    if (!currentUserPubkey) return undefined;
+    const own = feed.items.find(i => i.authorPubkey === currentUserPubkey)?.authorGradient;
+    if (own) myGradientRef.current = own;
+    return own ?? myGradientRef.current;
+  }, [currentUserPubkey, feed]);
+  // The FULL profile (posts / channels / idea-count) is read ONLY by the Settings surface and the
+  // viewer's own profile overlay. Build it lazily — never on the plain feed path. While Settings is
+  // open we rebuild per snapshot (not the scroll-critical path); a ref preserves the value through the
+  // modal's close animation and also captures the freshest crafted gradient for the header avatar.
+  const myProfileRef = useRef<Profile | undefined>(undefined);
+  const myProfile = useMemo(() => {
+    if (settingsOpen && currentUserPubkey && onGetProfile) {
+      const built = onGetProfile(currentUserPubkey);
+      myProfileRef.current = built;
+      if (built.gradient) myGradientRef.current = built.gradient;
+    }
+    return myProfileRef.current;
+  }, [settingsOpen, currentUserPubkey, feed]);
+  // Build the viewer's full profile on demand (avatar tap) so the store scan runs only when the
+  // profile overlay actually opens.
+  const openMyProfile = useCallback(() => {
+    if (currentUserPubkey && onGetProfile) setOpenProfile(onGetProfile(currentUserPubkey));
+  }, [currentUserPubkey]);
   // ComposerScreen's saved-posts list (finding #4): a feed scan per bookmark id, previously rebuilt on
   // EVERY MainScreen render even while the composer was closed. Compute only when the composer is open,
   // once per snapshot. bookmarkedPostIds is in deps because toggling a bookmark must refresh the list.
@@ -1101,7 +1142,7 @@ export function MainScreen({
       {renderQuietBar(['hot', 'new'], sort, changeSort)}
       {/* Inline composer (pinned) — opens the full composer on tap */}
       <Pressable style={styles.composer} onPress={startNewPost}>
-        <GradientAvatar gradient={myProfile?.gradient} seed={currentUserPubkey ?? ''} size={30} />
+        <GradientAvatar gradient={myGradient} seed={currentUserPubkey ?? ''} size={30} />
         <View style={styles.cfield}>
           <Text style={styles.ctext} numberOfLines={1}>Share an idea…</Text>
           <Text style={{fontSize: 15, color: colors.textMuted}}>✎</Text>
@@ -1184,6 +1225,36 @@ export function MainScreen({
     (tab === 'channels' &&
       (openChannelId !== null || openGroupId !== null || openPeer !== null || showCreateChannel || showNewMessage));
 
+  // ── Android hardware BACK ────────────────────────────────────────────────────
+  // One app-level listener closes the INNERMOST open overlay (deepest first) and returns true to
+  // swallow the press, mirroring each sub-screen's on-screen back button. Only the plain-View overlays
+  // MainScreen manages are handled here: native <Modal>s (Settings, KeyBackup, Composer, Drafts,
+  // TimeFrame, ModeratorConsole, the detail action-sheet / history dialog, channel detail) register
+  // their OWN hardware-back handler while visible and consume the press before this one runs, so they
+  // are intentionally absent. Overlays that render ABOVE the base tab body are checked first; search is
+  // a mode embedded in the base view, so it closes just before the view it filters. When nothing is
+  // open we return false and the OS default runs (the app backgrounds). The closure is rebuilt every
+  // render and reached through a ref, so the listener registers exactly once yet never goes stale.
+  const closeInnermostOverlay = (): boolean => {
+    if (openProfile !== null) { setOpenProfile(null); return true; }
+    if (logPostInfo !== null) { setLogPostInfo(null); return true; }
+    if (openPeer !== null) { setOpenPeer(null); return true; }
+    if (tab === 'channels' && openChannelPostId !== null) { setOpenChannelPostId(null); return true; }
+    if (tab === 'feed' && openPost !== null) { setOpenPost(null); setReplyTarget(null); return true; }
+    if (searchActive) { cancelSearch(); return true; }
+    if (tab === 'channels' && openChannelId !== null) { setOpenChannelId(null); return true; }
+    if (tab === 'channels' && openGroupId !== null) { setOpenGroupId(null); return true; }
+    if (tab === 'channels' && showNewMessage) { setShowNewMessage(false); return true; }
+    if (tab === 'channels' && showCreateChannel) { setShowCreateChannel(false); return true; }
+    return false;
+  };
+  const closeInnermostOverlayRef = useRef(closeInnermostOverlay);
+  closeInnermostOverlayRef.current = closeInnermostOverlay;
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => closeInnermostOverlayRef.current());
+    return () => sub.remove();
+  }, []);
+
   return (
     <SafeAreaView style={styles.root} onTouchStart={handleTouchStart}>
       {!onSubScreen && (
@@ -1203,14 +1274,14 @@ export function MainScreen({
                 <View><Icon name="🔍" size={17}/></View>
               </Pressable>
             )}
-            {myProfile && (
+            {currentUserPubkey && (
               <Pressable
                 accessibilityLabel="Your identity"
                 hitSlop={8}
-                onPress={() => setOpenProfile(myProfile)}>
+                onPress={openMyProfile}>
                 <GradientAvatar
-                  gradient={myProfile.gradient}
-                  seed={myProfile.npub}
+                  gradient={myGradient}
+                  seed={safeNpubEncode(currentUserPubkey)}
                   size={30}
                 />
               </Pressable>
@@ -1266,28 +1337,32 @@ export function MainScreen({
           the organizer-signed roster makes this user a moderator. Moderation here removes nothing:
           the actions publish signed advisories that route an author's/post's content to the mod log
           (reversible from the "Logged" tab). Lift-ban keeps the legacy hard-ban liftable. */}
-      {modConsoleMounted.current && <ModeratorConsole
-        visible={modConsoleOpen && isModerator}
-        onClose={() => setModConsoleOpen(false)}
-        scopes={modScopes}
-        reports={pendingReports}
-        bans={bannedMembers}
-        loggedAuthors={loggedAuthors}
-        getProfile={onGetProfile}
-        checkLimit={onCheckModLimit}
-        onLogAuthor={(pubkey, includePast) => onModeratorLogAuthor?.(pubkey, includePast)}
-        onLogPost={(targetId, _targetType, author) => onModeratorLogPost?.(targetId, author)}
-        onRestoreAuthor={pubkey => onModeratorRestoreAuthor?.(pubkey)}
-        onUnban={pubkey => onModeratorUnban?.(pubkey)}
-        onViewPost={targetId => {
-          setModConsoleOpen(false);
-          const item = feed.items.find(f => f.id === targetId) ?? onGetLogPost?.(targetId)?.item ?? null;
-          if (item) {
-            setTab('feed');
-            setOpenPost(item);
-          }
-        }}
-      />}
+      {modConsoleMounted.current && (
+        <ErrorBoundary scope="moderator-console" onReset={() => setModConsoleOpen(false)}>
+          <ModeratorConsole
+            visible={modConsoleOpen && isModerator}
+            onClose={() => setModConsoleOpen(false)}
+            scopes={modScopes}
+            reports={pendingReports}
+            bans={bannedMembers}
+            loggedAuthors={loggedAuthors}
+            getProfile={onGetProfile}
+            checkLimit={onCheckModLimit}
+            onLogAuthor={(pubkey, includePast) => onModeratorLogAuthor?.(pubkey, includePast)}
+            onLogPost={(targetId, _targetType, author) => onModeratorLogPost?.(targetId, author)}
+            onRestoreAuthor={pubkey => onModeratorRestoreAuthor?.(pubkey)}
+            onUnban={pubkey => onModeratorUnban?.(pubkey)}
+            onViewPost={targetId => {
+              setModConsoleOpen(false);
+              const item = feed.items.find(f => f.id === targetId) ?? onGetLogPost?.(targetId)?.item ?? null;
+              if (item) {
+                setTab('feed');
+                setOpenPost(item);
+              }
+            }}
+          />
+        </ErrorBoundary>
+      )}
 
       {/* Search time-frame picker — feed, channels and groups share this single instance. */}
       {timeSheetMounted.current && <TimeFrameSheet
@@ -1354,7 +1429,7 @@ export function MainScreen({
         tagPolicy={tagPolicy}
         labels={labels}
         postRules={postRules}
-        myGradient={myProfile?.gradient}
+        myGradient={myGradient}
         savedPosts={savedPosts}
         onRemoveSaved={onToggleBookmark}
       />}
@@ -1420,6 +1495,7 @@ export function MainScreen({
           />
         </View>
         {openPost && (
+        <ErrorBoundary scope="thread-detail" onReset={() => setOpenPost(null)}>
         <View style={[styles.flex, styles.threadOverlay]}>
           <View style={styles.appbar}>
             <BackButton label="Back" onPress={() => { setOpenPost(null); setReplyTarget(null); }} />
@@ -1811,6 +1887,7 @@ export function MainScreen({
             </Pressable>
           </Modal>
         </View>
+        </ErrorBoundary>
         )}
       </>
       )}
@@ -1890,6 +1967,7 @@ export function MainScreen({
         </View>
       )}
       {tab === 'channels' && openGroupId && (
+        <ErrorBoundary scope="group-view" onReset={() => setOpenGroupId(null)}>
         <View style={styles.flex}>
           {searchActive && renderSearchBar('Search messages…')}
           <GroupView
@@ -1965,6 +2043,7 @@ export function MainScreen({
           onBack={() => setOpenGroupId(null)}
           />
         </View>
+        </ErrorBoundary>
       )}
       {tab === 'channels' && showNewMessage && (
         <NewMessageScreen
@@ -2005,6 +2084,7 @@ export function MainScreen({
         </View>
       )}
       {tab === 'channels' && openChannelId && openChannel && !channelDetailOpen && (
+        <ErrorBoundary scope="channel-view" onReset={() => setOpenChannelId(null)}>
         <View style={styles.flex}>
           {searchActive && renderSearchBar('Search messages…')}
           <ChannelView
@@ -2049,6 +2129,7 @@ export function MainScreen({
             onReportMessage={onReportPost}
           />
         </View>
+        </ErrorBoundary>
       )}
       {tab === 'channels' && openChannelId && openChannel && openChannelPostId && (() => {
         const post = channelMsgs.find(m => m.id === openChannelPostId);
@@ -2122,9 +2203,11 @@ export function MainScreen({
 
       {/* ── DM overlay (accessed via Profile → Message, not a dedicated tab) ── */}
       {messagesContent && (
+        <ErrorBoundary scope="dm-conversation" onReset={() => setOpenPeer(null)}>
         <View style={styles.dmOverlay}>
           {messagesContent}
         </View>
+        </ErrorBoundary>
       )}
 
       {/* ── Profile overlay ── */}
@@ -2387,6 +2470,52 @@ const ChannelList = React.memo(function ChannelList({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [channels, groups, inbox, filter, me, subscribedIds, readVersion, feedToken]);
 
+  // Named, stable renderItem (declared before the early return to satisfy the rules of hooks). It
+  // closes over nothing volatile — only module-level styles + the pure `relTime`/GradientAvatar — so an
+  // empty dep list is correct and each visible row keeps a stable render function across list updates.
+  const renderRow = useCallback(({item}: {item: ChListItem}): React.JSX.Element => {
+    if (item._kind === 'header') {
+      return (
+        <View style={styles.channelSection}>
+          <Text style={styles.channelSectionText}>{item.label}</Text>
+        </View>
+      );
+    }
+    const isRun = item.section === 'run';
+    return (
+      <Pressable
+        style={[styles.channelRow, isRun && styles.channelRowRun]}
+        onPress={item.onPress}>
+        <GradientAvatar gradient={item.gradient} seed={item.seed} size={44} shape={item.shape} />
+        <View style={styles.channelRowBody}>
+          <Text style={styles.channelName} numberOfLines={1}>{item.name}</Text>
+          {item.preview ? (
+            <Text style={styles.channelAbout} numberOfLines={1}>{item.preview}</Text>
+          ) : null}
+        </View>
+        <View style={styles.channelRowRight}>
+          {isRun ? (
+            <>
+              {item.badge ? (
+                <View style={styles.ownerBadge}><Text style={styles.ownerBadgeText}>{item.badge}</Text></View>
+              ) : null}
+              {item.lastAt > 0 ? <Text style={styles.channelTime}>{relTime(item.lastAt, 'short-days')}</Text> : null}
+            </>
+          ) : (
+            <>
+              {item.lastAt > 0 ? <Text style={styles.channelTime}>{relTime(item.lastAt, 'short-days')}</Text> : null}
+              {item.unread > 0 ? (
+                <View style={styles.unreadBadge}>
+                  <Text style={styles.unreadBadgeText}>{item.unread > 99 ? '99+' : item.unread}</Text>
+                </View>
+              ) : null}
+            </>
+          )}
+        </View>
+      </Pressable>
+    );
+  }, []);
+
   if (items.length === 0) {
     return (
       <View style={styles.empty}>
@@ -2404,48 +2533,13 @@ const ChannelList = React.memo(function ChannelList({
       extraData={readVersion}
       data={items}
       keyExtractor={(item, i) => (item._kind === 'header' ? `h_${i}` : item.rowKey)}
-      renderItem={({item}) => {
-        if (item._kind === 'header') {
-          return (
-            <View style={styles.channelSection}>
-              <Text style={styles.channelSectionText}>{item.label}</Text>
-            </View>
-          );
-        }
-        const isRun = item.section === 'run';
-        return (
-          <Pressable
-            style={[styles.channelRow, isRun && styles.channelRowRun]}
-            onPress={item.onPress}>
-            <GradientAvatar gradient={item.gradient} seed={item.seed} size={44} shape={item.shape} />
-            <View style={styles.channelRowBody}>
-              <Text style={styles.channelName} numberOfLines={1}>{item.name}</Text>
-              {item.preview ? (
-                <Text style={styles.channelAbout} numberOfLines={1}>{item.preview}</Text>
-              ) : null}
-            </View>
-            <View style={styles.channelRowRight}>
-              {isRun ? (
-                <>
-                  {item.badge ? (
-                    <View style={styles.ownerBadge}><Text style={styles.ownerBadgeText}>{item.badge}</Text></View>
-                  ) : null}
-                  {item.lastAt > 0 ? <Text style={styles.channelTime}>{relTime(item.lastAt, 'short-days')}</Text> : null}
-                </>
-              ) : (
-                <>
-                  {item.lastAt > 0 ? <Text style={styles.channelTime}>{relTime(item.lastAt, 'short-days')}</Text> : null}
-                  {item.unread > 0 ? (
-                    <View style={styles.unreadBadge}>
-                      <Text style={styles.unreadBadgeText}>{item.unread > 99 ? '99+' : item.unread}</Text>
-                    </View>
-                  ) : null}
-                </>
-              )}
-            </View>
-          </Pressable>
-        );
-      }}
+      // Windowing consistent with FeedList — mount only what's near the viewport so a long channel/DM
+      // list doesn't build every row up front.
+      removeClippedSubviews
+      maxToRenderPerBatch={4}
+      windowSize={7}
+      initialNumToRender={5}
+      renderItem={renderRow}
     />
   );
 });

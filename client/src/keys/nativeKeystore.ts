@@ -40,15 +40,22 @@ export function getNativeKeystore(): StiqKeystoreNative | undefined {
  * return the SAME shape: a record of key -> decrypted-value, with null for any absent/unreadable
  * key (mirroring getItem, which resolves null rather than throwing when a key is missing).
  */
-export async function multiGet(keys: string[]): Promise<Record<string, string | null>> {
-  const native = getNativeKeystore();
+export async function multiGet(
+  keys: string[],
+  storage?: Pick<StiqKeystoreNative, 'getItem' | 'multiGet'>,
+): Promise<Record<string, string | null>> {
+  // Default to the native keystore, but accept an explicit storage instance so a caller that already
+  // holds one (e.g. AppRuntime's injected secureStorage — the SAME native keystore on device, an
+  // in-memory mock under test) gets the identical batch-with-per-item-fallback against THAT instance
+  // instead of this module re-resolving NativeModules (which a test harness may not have installed).
+  const native = storage ?? getNativeKeystore();
   if (!native) {
     throw new Error('hardware-backed secure storage unavailable (StiqKeystore not installed)');
   }
   if (typeof native.multiGet === 'function') {
     return native.multiGet(keys);
   }
-  // Fallback: same native getItem, one bridge hop per key, assembled into the identical shape.
+  // Fallback: same getItem, one bridge hop per key, assembled into the identical shape.
   const out: Record<string, string | null> = {};
   await Promise.all(
     keys.map(async (key) => {
