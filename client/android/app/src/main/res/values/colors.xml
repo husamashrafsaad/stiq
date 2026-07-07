@@ -1,0 +1,6 @@
+<resources>
+    <!-- Matches `darkColors.bg` in src/ui/theme.ts — the background the JS SplashScreen paints.
+         The app is dark-only (no light palette, no theme toggle), so this is the single source
+         of truth for both the native launch window and the JS splash beneath it. -->
+    <color name="splash_background">#111111</color>
+</resources>

@@ -1,4 +1,11 @@
-import {InMemoryEventStore, SwappableEventStore} from './store';
+import {
+  InMemoryEventStore,
+  SwappableEventStore,
+  PersistentEventStore,
+  serializeEventsCooperatively,
+} from './store';
+import type {SecureStorage} from '../keys/keystore';
+import {InMemorySecureStorage} from '../keys/keystore';
 import type {Event} from 'nostr-tools/pure';
 
 function ev(id: string, kind: number, createdAt: number): Event {
@@ -120,5 +127,96 @@ describe('SwappableEventStore', () => {
     wrap.setInner(new InMemoryEventStore());
     expect(wrap.version()).toBeGreaterThan(before);
     expect(wrap.versionOf([1])).toBeGreaterThan(beforeKind);
+  });
+});
+
+describe('serializeEventsCooperatively', () => {
+  it('produces output byte-identical to JSON.stringify, including across the yield boundary', async () => {
+    for (const n of [0, 1, 3, 249, 250, 251, 500, 501]) {
+      const events = Array.from({length: n}, (_, i) => ev(`id${i}`, 1, i));
+      const expected = JSON.stringify(events);
+      const actual = await serializeEventsCooperatively(events);
+      expect(actual).toBe(expected);
+    }
+  });
+});
+
+describe('PersistentEventStore flush', () => {
+  it('single-flight: a flush requested while one is running marks dirty and re-runs once after it completes, instead of overlapping', async () => {
+    // Fake timers so save()'s debounced scheduleFlush() never fires a real 1500ms timer in the
+    // background (this test drives `flush()` directly and doesn't need the debounce at all).
+    jest.useFakeTimers();
+    try {
+      const written: string[] = [];
+      let releaseFirstWrite: (() => void) | undefined;
+      const firstWriteGate = new Promise<void>(resolve => {
+        releaseFirstWrite = resolve;
+      });
+
+      const storage: SecureStorage = {
+        async setItem(_key: string, value: string) {
+          written.push(value);
+          if (written.length === 1) {
+            await firstWriteGate; // hold the first write open until the test releases it
+          }
+        },
+        async getItem() {
+          return null;
+        },
+        async removeItem() {},
+      };
+
+      const store = await PersistentEventStore.create(storage);
+      const flush = (store as unknown as {flush(): Promise<void>}).flush.bind(store);
+
+      store.save(ev('a', 1, 100));
+      const firstFlush = flush(); // begins writing (contains 'a'), then blocks on firstWriteGate
+
+      // Let the first write actually start before a second flush is requested.
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(written.length).toBe(1);
+
+      // A second event lands, and a second flush is requested, while the first is still in flight.
+      store.save(ev('b', 1, 200));
+      const secondFlush = flush();
+
+      // The second call must NOT start a second concurrent write — it only marks the flush dirty.
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(written.length).toBe(1);
+
+      // Release the first write; the dirty flag must cause exactly one more write, capturing 'b'.
+      releaseFirstWrite!();
+      await firstFlush;
+      await secondFlush;
+
+      expect(written.length).toBe(2);
+      expect(JSON.parse(written[1]!).map((e: Event) => e.id)).toEqual(['b', 'a']);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('persists the newest events, byte-identical to a direct JSON.stringify, after the debounce fires', async () => {
+    jest.useFakeTimers();
+    try {
+      const storage = new InMemorySecureStorage();
+      const store = await PersistentEventStore.create(storage);
+      store.save(ev('a', 1, 100));
+      store.save(ev('b', 1, 200));
+
+      await jest.advanceTimersByTimeAsync(1500);
+      // Allow any additional microtask/timer turns the (non-yielding, small) flush needs.
+      await jest.advanceTimersByTimeAsync(0);
+
+      const cacheItem = (store as unknown as {cacheItem: string}).cacheItem;
+      const raw = await storage.getItem(cacheItem);
+      expect(raw).not.toBeNull();
+      const parsed = JSON.parse(raw!) as Event[];
+      expect(parsed.map(e => e.id).sort()).toEqual(['a', 'b']);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

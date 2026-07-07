@@ -136,6 +136,29 @@ interface PagedBackfillState {
 
 type IngestResult = 'stored' | 'known' | 'rejected';
 
+/** Bounds for the fetchedIds/fetchedFilters dedupe Sets (see addBoundedDedupe below). */
+const DEDUPE_SET_CAP = 4096;
+const DEDUPE_SET_EVICT_BATCH = 512;
+
+/**
+ * Add `value` to a de-dupe Set, evicting the oldest entries once it grows past its cap. Sets
+ * iterate in insertion order, so the front of the iterator is always the oldest entry — this
+ * keeps `fetchedIds`/`fetchedFilters` from growing unbounded over a long-lived session (a busy
+ * feed can accumulate far more quoted/naddr ids than any one session will ever re-request).
+ */
+function addBoundedDedupe(set: Set<string>, value: string): void {
+  set.add(value);
+  if (set.size <= DEDUPE_SET_CAP) {
+    return;
+  }
+  let toEvict = DEDUPE_SET_EVICT_BATCH;
+  for (const oldest of set) {
+    if (toEvict <= 0) break;
+    set.delete(oldest);
+    toEvict--;
+  }
+}
+
 export class RelayClient {
   private readonly subId: string;
   private readonly kinds: number[];
@@ -165,6 +188,12 @@ export class RelayClient {
   private readonly inboundQueue: string[] = [];
   private inboundHead = 0;
   private inboundTimer?: ReturnType<typeof setTimeout>;
+  /**
+   * Frames dropped because processing them threw (malformed shape past the protocol parser, a
+   * throwing verify()/listener, etc.). The socket/session and the inbound drain loop are never
+   * killed by a bad frame — it's counted here and skipped so later valid frames still ingest.
+   */
+  private droppedFrames = 0;
   /** Sub ids opened by the last plan (used to route EVENT/EOSE for any of them). */
   private knownSubIds = new Set<string>();
   /** Sub ids still awaiting their EOSE; synced once empty. */
@@ -329,7 +358,7 @@ export class RelayClient {
     if (want.length === 0) return;
     for (let i = 0; i < want.length; i += FETCH_CHUNK_SIZE) {
       const chunk = want.slice(i, i + FETCH_CHUNK_SIZE);
-      for (const id of chunk) this.fetchedIds.add(id);
+      for (const id of chunk) addBoundedDedupe(this.fetchedIds, id);
       this.fetchQueue.push(chunk);
     }
     this.pumpFetchQueue();
@@ -381,7 +410,7 @@ export class RelayClient {
     if (filters.length === 0) return;
     const key = JSON.stringify(filters);
     if (this.fetchedFilters.has(key)) return;
-    this.fetchedFilters.add(key);
+    addBoundedDedupe(this.fetchedFilters, key);
     const subId = `fetch:${this.fetchSeq++}`;
     this.knownSubIds.add(subId);
     const cleanup = (): void => {
@@ -789,7 +818,23 @@ export class RelayClient {
     this.pagedSubs.clear();
   }
 
+  /**
+   * Trust-boundary firewall: this is the sole entry point for relay-originated frames reaching
+   * `ingestEvent` (directly from `receiveMessage`, or looped over by `drainInboundQueue`). The
+   * relay is untrusted input — a throwing verify(), a listener bug, or any other unexpected
+   * failure on ONE frame must never kill the socket/session or abort the batched drain loop, so
+   * every frame is processed inside this per-frame try/catch. A frame that throws is simply
+   * dropped (counted, not re-thrown) and the next frame is unaffected.
+   */
   private handleMessage(data: string): void {
+    try {
+      this.handleMessageUnsafe(data);
+    } catch {
+      this.droppedFrames++;
+    }
+  }
+
+  private handleMessageUnsafe(data: string): void {
     const msg = parseRelayMessage(data);
     if (msg.type === 'EVENT' && this.knownSubIds.has(msg.subId)) {
       const result = this.ingestEvent(msg.event);
@@ -900,6 +945,11 @@ export class RelayClient {
 
   isSynced(): boolean {
     return this.synced;
+  }
+
+  /** Count of inbound frames dropped because processing them threw (diagnostics/tests only). */
+  droppedFrameCount(): number {
+    return this.droppedFrames;
   }
 
   /** The feed served from cache — works offline, independent of the connection. */

@@ -8,7 +8,7 @@
  * `ChatBubble` primitive so DMs and group chats share exactly one bubble implementation.
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {FlatList, Modal, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
+import {Alert, FlatList, Modal, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
 import * as nip19 from 'nostr-tools/nip19';
 import {decodeNameHeader} from '../../profile/displayName';
 import {ensureSavedEmbedsLoaded, listSavedEmbeds, savedEmbedLabel, type SavedEmbed} from '../../channels/savedEmbeds';
@@ -167,7 +167,13 @@ export function ConversationView({
   }, [muteId]);
 
   const handleMuteToggle = (): void => {
-    void toggleMute(muteId).then(setMuted);
+    void toggleMute(muteId)
+      .then(setMuted)
+      .catch(() => {
+        // toggleMute already reverted its in-memory mute-set on a failed write, and `muted` was
+        // never optimistically flipped here — just tell the user it didn't take.
+        Alert.alert('Could not update mute setting', 'Please try again.');
+      });
   };
 
   // In-progress message autosave (No.7): an unsent draft persists per DM peer and is restored on
@@ -358,7 +364,7 @@ export function ConversationView({
               <ScrollView style={s.savedList}>
                 {saved.map(item => {
                   const summary = onGetEvent?.(item.id) as {content?: string; name?: string} | null | undefined;
-                  const label = item.kind === 1111 ? 'REFERENCED COMMENT' : 'REFERENCED POST';
+                  const label = savedEmbedLabel(item);
                   const snippet = decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
                   return (
                     <Pressable key={item.id} style={s.savedRow} onPress={() => embedSaved(item)}>

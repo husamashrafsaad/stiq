@@ -1,11 +1,23 @@
 ﻿package com.stiq.client
 
+import android.os.Bundle
 import com.facebook.react.ReactActivity
 import com.facebook.react.ReactActivityDelegate
 import com.facebook.react.defaults.DefaultNewArchitectureEntryPoint.fabricEnabled
 import com.facebook.react.defaults.DefaultReactActivityDelegate
 
 class MainActivity : ReactActivity() {
+
+  /**
+   * The manifest points this Activity at LaunchTheme (a solid #111111 windowBackground matching
+   * the JS SplashScreen — see values/styles.xml) so the process-start window isn't a flash of
+   * the default white background. Once the Activity is actually alive, swap back to the normal
+   * AppTheme immediately before super.onCreate() runs so window inflation uses the real theme.
+   */
+  override fun onCreate(savedInstanceState: Bundle?) {
+    setTheme(R.style.AppTheme)
+    super.onCreate(savedInstanceState)
+  }
 
   /**
    * Returns the name of the main component registered from JavaScript. This is used to schedule

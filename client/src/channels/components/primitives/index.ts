@@ -15,4 +15,4 @@ export {ReactionChips} from './ReactionChips';
 export {ReferencedCard} from './ReferencedCard';
 export {SpaceHeader, StatusPill, SpaceBackButton} from './SpaceHeader';
 export {SwipeToReply} from './SwipeToReply';
-export {npubFor, shortNpub, relativeTime, relTimeShort} from './format';
+export {npubFor, shortNpub, relativeTime, relTimeShort, referencedLabel} from './format';

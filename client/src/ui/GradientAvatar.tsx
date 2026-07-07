@@ -107,6 +107,21 @@ export const GradientAvatar = React.memo(function GradientAvatar({
     ));
   }, [spec.stops]);
 
+  // Hoisted so the container/ring style objects and the hex/octagon polygon path string are not
+  // reallocated on every render — only recomputed when the inputs that actually affect them change.
+  // (GradientAvatar is already React.memo'd with stable props end-to-end on the feed-card path, so
+  // in steady state this component doesn't re-render at all; this just keeps the occasional
+  // re-render — e.g. a size change — from redoing work unrelated to what changed.)
+  const sizeStyle = useMemo(() => ({width: size, height: size}), [size]);
+  const ringStyle = useMemo(
+    () => ({width: size + 6, height: size + 6, borderRadius: (size + 6) / 2}),
+    [size],
+  );
+  const polygonPoints = useMemo(
+    () => (shape === 'octagon' ? octPoints(size) : shape === 'hexagon' ? hexPoints(size) : ''),
+    [shape, size],
+  );
+
   // Linear axis from the CSS-style angle (0° = up, clockwise), projected onto the unit box.
   const rad = ((spec.angle ?? 135) * Math.PI) / 180;
   const dx = Math.sin(rad);
@@ -145,7 +160,7 @@ export const GradientAvatar = React.memo(function GradientAvatar({
         <Defs>
           {gradientDef}
           <ClipPath id={clipId}>
-            <Polygon points={shape === 'octagon' ? octPoints(size) : hexPoints(size)} />
+            <Polygon points={polygonPoints} />
           </ClipPath>
         </Defs>
         <Rect x={0} y={0} width={size} height={size} fill={`url(#${gid})`} clipPath={`url(#${clipId})`} />
@@ -177,7 +192,7 @@ export const GradientAvatar = React.memo(function GradientAvatar({
   }
 
   const avatar = (
-    <View style={[{width: size, height: size}, style]} accessibilityLabel="identity gradient">
+    <View style={[sizeStyle, style]} accessibilityLabel="identity gradient">
       <Svg width={size} height={size}>
         {svgContent}
       </Svg>
@@ -187,11 +202,7 @@ export const GradientAvatar = React.memo(function GradientAvatar({
   if (!ring) return avatar;
 
   return (
-    <View
-      style={[
-        styles.ring,
-        {width: size + 6, height: size + 6, borderRadius: (size + 6) / 2},
-      ]}>
+    <View style={[styles.ring, ringStyle]}>
       {avatar}
     </View>
   );

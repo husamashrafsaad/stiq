@@ -29,10 +29,19 @@ describe('NIP-01 framing', () => {
   });
 
   it('parses EVENT / EOSE / OK / NOTICE / CLOSED', () => {
-    const ev = {id: 'abc', kind: 1} as never;
-    expect(parseRelayMessage(JSON.stringify(['EVENT', 'feed', ev]))).toMatchObject({
+    const ev = {
+      id: 'a'.repeat(64),
+      pubkey: 'b'.repeat(64),
+      sig: 'c'.repeat(128),
+      kind: 1,
+      created_at: 1_700_000_000,
+      content: 'hello',
+      tags: [['t', 'general']],
+    };
+    expect(parseRelayMessage(JSON.stringify(['EVENT', 'feed', ev]))).toEqual({
       type: 'EVENT',
       subId: 'feed',
+      event: ev,
     });
     expect(parseRelayMessage(JSON.stringify(['EOSE', 'feed']))).toEqual({
       type: 'EOSE',
@@ -88,5 +97,84 @@ describe('NIP-01 framing', () => {
       subId: 'feed',
       reason: 'closed',
     });
+  });
+});
+
+describe('EVENT structural validation (relay ingest trust boundary)', () => {
+  const validEvent = {
+    id: 'a'.repeat(64),
+    pubkey: 'b'.repeat(64),
+    sig: 'c'.repeat(128),
+    kind: 1,
+    created_at: 1_700_000_000,
+    content: 'hello',
+    tags: [['t', 'general']],
+  };
+
+  it('accepts a structurally sound event', () => {
+    const parsed = parseRelayMessage(JSON.stringify(['EVENT', 'feed', validEvent]));
+    expect(parsed).toEqual({type: 'EVENT', subId: 'feed', event: validEvent});
+  });
+
+  it('accepts other kinds unchanged — validation is structural only, never semantic', () => {
+    // Gift wraps (1059), ephemeral blind-token kinds (9020-9027), and NIP-29 group-state kinds
+    // (39000-39005) must never be filtered by kind or content — only by shape.
+    for (const kind of [1059, 9020, 9024, 9027, 39000, 39005]) {
+      const ev = {...validEvent, kind};
+      const parsed = parseRelayMessage(JSON.stringify(['EVENT', 'feed', ev]));
+      expect(parsed.type).toBe('EVENT');
+      if (parsed.type === 'EVENT') {
+        expect(parsed.event.kind).toBe(kind);
+      }
+    }
+  });
+
+  it('treats tags-not-an-array as a malformed (UNKNOWN) frame', () => {
+    const bad = {...validEvent, tags: 'not-an-array'};
+    const parsed = parseRelayMessage(JSON.stringify(['EVENT', 'feed', bad]));
+    expect(parsed.type).toBe('UNKNOWN');
+  });
+
+  it('treats a tag entry that is not an array-of-strings as malformed', () => {
+    const bad = {...validEvent, tags: [['t', 'ok'], ['e', 123]]};
+    const parsed = parseRelayMessage(JSON.stringify(['EVENT', 'feed', bad]));
+    expect(parsed.type).toBe('UNKNOWN');
+  });
+
+  it('treats numeric content as malformed', () => {
+    const bad = {...validEvent, content: 12345};
+    const parsed = parseRelayMessage(JSON.stringify(['EVENT', 'feed', bad]));
+    expect(parsed.type).toBe('UNKNOWN');
+  });
+
+  it('treats a truncated event (missing sig/pubkey) as malformed', () => {
+    const truncated = {id: validEvent.id, kind: 1, created_at: 1000, content: '', tags: []};
+    const parsed = parseRelayMessage(JSON.stringify(['EVENT', 'feed', truncated]));
+    expect(parsed.type).toBe('UNKNOWN');
+  });
+
+  it('treats a non-64-hex id as malformed', () => {
+    const bad = {...validEvent, id: 'not-hex'};
+    const parsed = parseRelayMessage(JSON.stringify(['EVENT', 'feed', bad]));
+    expect(parsed.type).toBe('UNKNOWN');
+  });
+
+  it('treats a non-integer kind as malformed', () => {
+    const bad = {...validEvent, kind: 1.5};
+    const parsed = parseRelayMessage(JSON.stringify(['EVENT', 'feed', bad]));
+    expect(parsed.type).toBe('UNKNOWN');
+  });
+
+  it('treats a non-finite created_at as malformed', () => {
+    const bad = {...validEvent, created_at: Infinity};
+    const parsed = parseRelayMessage(JSON.stringify(['EVENT', 'feed', bad]));
+    expect(parsed.type).toBe('UNKNOWN');
+  });
+
+  it('treats a null/undefined event payload as malformed rather than throwing', () => {
+    expect(() => parseRelayMessage(JSON.stringify(['EVENT', 'feed', null]))).not.toThrow();
+    expect(parseRelayMessage(JSON.stringify(['EVENT', 'feed', null])).type).toBe('UNKNOWN');
+    expect(() => parseRelayMessage(JSON.stringify(['EVENT', 'feed']))).not.toThrow();
+    expect(parseRelayMessage(JSON.stringify(['EVENT', 'feed'])).type).toBe('UNKNOWN');
   });
 });

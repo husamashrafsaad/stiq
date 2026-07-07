@@ -11,6 +11,7 @@ import {name as appName} from './app.json';
 import {runBackgroundSync} from './src/background/syncTask';
 import {installTextDefaults} from './src/ui/typography';
 import {installStiqAlert} from './src/ui/StiqAlert';
+import {log} from './src/util/log';
 
 // Pin Inter + kill Android's includeFontPadding on every <Text>/<TextInput> before any UI
 // renders, so vertical rhythm matches the design's CSS line-box model app-wide.
@@ -19,6 +20,48 @@ installTextDefaults();
 // Reroute every Alert.alert(...) through the STIQ-themed dialog (StiqAlertHost) instead of the
 // bare native OS box, app-wide, before any alert can fire. Zero per-call-site changes needed.
 installStiqAlert();
+
+// Local-only crash/rejection breadcrumbs: record into the in-memory ring buffer (log.ts) so a
+// future "copy diagnostics" screen has something to show, then fall through to whatever handler
+// was already installed (RN's own dev redbox / release-mode reporting). Never sends anything off
+// the device — see log.ts. Wrapped defensively so a missing/odd global never blocks startup.
+try {
+  const prevHandler = global.ErrorUtils && global.ErrorUtils.getGlobalHandler
+    ? global.ErrorUtils.getGlobalHandler()
+    : null;
+  if (global.ErrorUtils && typeof global.ErrorUtils.setGlobalHandler === 'function') {
+    global.ErrorUtils.setGlobalHandler((error, isFatal) => {
+      try {
+        log.error('uncaught', isFatal ? 'fatal' : 'nonfatal', error);
+      } catch {
+        // logging must never be the reason a crash handler itself throws
+      }
+      if (prevHandler) {
+        prevHandler(error, isFatal);
+      }
+    });
+  }
+} catch {
+  // best-effort only — never block app startup over diagnostics wiring
+}
+
+// Unhandled promise rejection tracking, if the polyfill is present in this tree (it ships with
+// react-native's own dependency graph today, but stay defensive — this must never crash startup
+// or add meaningful cost if it's ever absent).
+try {
+  require('promise/setimmediate/rejection-tracking').enable({
+    allRejections: true,
+    onUnhandled: (id, error) => {
+      try {
+        log.error('unhandledRejection', String(id), error);
+      } catch {
+        // logging must never be the reason this handler itself throws
+      }
+    },
+  });
+} catch {
+  // module not present in this tree — skip silently, no functional loss beyond the breadcrumb
+}
 
 AppRegistry.registerComponent(appName, () => App);
 

@@ -41,6 +41,7 @@ import {colors, radius, space, type as typeScale, weight} from './theme';
 import {getMediaService} from '../media/mediaService';
 import type {ReadableArticle} from '../reader/readerMode';
 import {classifyUrl, detectHomograph, prettyDomain} from '../util/url';
+import {log} from '../util/log';
 import {ALLOW_FULL_PAGE_WEBVIEW, READER_MODE_DEFAULT} from '../config';
 import {getVaultSession, getVaultServices} from '../vault/vaultService';
 import {buildAutofillJs, CAPTURE_JS, parseCaptureMessage, type CapturedCredential} from '../vault/autofill';
@@ -168,7 +169,7 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
     (async () => {
       try {
         const port = (await service?.httpTunnelPort()) ?? 0;
-        console.log('[safelink] httpTunnelPort', port);
+        log.info('safelink', 'httpTunnelPort', port);
         if (!proxy || port <= 0) {
           throw new Error('Tor HTTP proxy unavailable');
         }
@@ -177,7 +178,7 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
           setProxyReady(true);
         }
       } catch (e) {
-        console.log('[safelink] proxy setup failed → reader fallback', String(e));
+        log.info('safelink', 'proxy setup failed → reader fallback', String(e));
         if (active) {
           setMode('reader'); // fall back to the leak-free path
         }

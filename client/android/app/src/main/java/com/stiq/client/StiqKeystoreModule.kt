@@ -2,10 +2,13 @@ package com.stiq.client
 
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.bridge.ReadableArray
+import com.facebook.react.bridge.WritableMap
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -106,6 +109,52 @@ class StiqKeystoreModule(private val reactContext: ReactApplicationContext) :
                 cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, iv))
                 val plain = cipher.doFinal(ct).toString(Charsets.UTF_8)
                 promise.resolve(plain)
+            } catch (e: Exception) {
+                promise.reject("KEYSTORE_ERROR", e.message, e)
+            }
+        }
+    }
+
+    // Read + decrypt a single stored item. Mirrors getItem's read+decrypt path exactly (same
+    // file layout, same cachedKey via getOrCreateKey, same AES_GCM cipher init), but NEVER throws:
+    // a missing / malformed / undecryptable item returns null instead. multiGet relies on this so
+    // one bad key can't fail an entire batch — matching getItem's own per-item null-on-absence.
+    private fun readItem(key: String): String? {
+        return try {
+            val file = File(storageDir(), sanitize(key))
+            if (!file.exists()) return null
+            val blob = file.readText(Charsets.UTF_8)
+            val parts = blob.split(":", limit = 2)
+            if (parts.size != 2) return null
+            val iv = Base64.decode(parts[0], Base64.NO_WRAP)
+            val ct = Base64.decode(parts[1], Base64.NO_WRAP)
+            val secretKey = getOrCreateKey()
+            val cipher = Cipher.getInstance(AES_GCM)
+            cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+            cipher.doFinal(ct).toString(Charsets.UTF_8)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Batched read: decrypt many keys in ONE task on the single-thread io executor, so app init's
+     * ~25-30 secure-storage reads cost a single bridge round-trip + a single serialized run instead
+     * of that many. Each key is read via readItem (identical cipher path to getItem, cachedKey
+     * reused), and a failed item resolves as null rather than failing the batch. Resolves a map of
+     * key -> value-or-null.
+     */
+    @ReactMethod
+    fun multiGet(keys: ReadableArray, promise: Promise) {
+        io.execute {
+            try {
+                val out: WritableMap = Arguments.createMap()
+                for (i in 0 until keys.size()) {
+                    val key = keys.getString(i) ?: continue
+                    val value = readItem(key)
+                    if (value == null) out.putNull(key) else out.putString(key, value)
+                }
+                promise.resolve(out)
             } catch (e: Exception) {
                 promise.reject("KEYSTORE_ERROR", e.message, e)
             }

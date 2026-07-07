@@ -1,6 +1,6 @@
 import type {Event} from 'nostr-tools/pure';
 import type {UnsignedEvent, SecureKeyStore} from '../keys/keystore';
-import {mineEvent} from '../dm/nip13';
+import {mineEventPow} from '../dm/nip13';
 
 /** A subset of SecureKeyStore needed for signing. */
 export interface Signer {
@@ -28,8 +28,8 @@ export function createPoWSigner(keystore: SecureKeyStore, targetDifficulty: numb
         tags: unsigned.tags,
         content: unsigned.content,
       };
-      
-      const mined = mineEvent(minable, targetDifficulty);
+
+      const mined = await mineEventPow(minable, targetDifficulty);
       
       // Pass the mined tags back to the keystore for actual signing
       return keystore.sign({

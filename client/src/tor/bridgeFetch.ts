@@ -41,6 +41,7 @@ function moatBody(transport: TransportType): string {
 async function moatPost(
   url: string,
   body: string,
+  timeoutMs: number,
   hostOverride?: string,
 ): Promise<string[]> {
   const headers: Record<string, string> = {
@@ -50,16 +51,25 @@ async function moatPost(
   if (hostOverride) {
     headers['Host'] = hostOverride;
   }
-  const resp = await fetch(url, {method: 'POST', headers, body});
-  if (!resp.ok) throw new Error(`moat HTTP ${resp.status}`);
-  const json = (await resp.json()) as {
-    data?: Array<{settings?: {bridges?: {bridge_strings?: string[]}}}>;
-  };
-  const lines = json?.data?.[0]?.settings?.bridges?.bridge_strings;
-  if (!Array.isArray(lines) || lines.length === 0) {
-    throw new Error('moat: empty bridge list');
+  // Same abort-on-timeout pattern as fetchOneGithubObfs4 below: without this, a losing
+  // attempt's fetch keeps running in the background after we move on to the next fallback,
+  // and a censored-network retry loop accumulates leaked in-flight requests over time.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, {method: 'POST', headers, body, signal: controller.signal});
+    if (!resp.ok) throw new Error(`moat HTTP ${resp.status}`);
+    const json = (await resp.json()) as {
+      data?: Array<{settings?: {bridges?: {bridge_strings?: string[]}}}>;
+    };
+    const lines = json?.data?.[0]?.settings?.bridges?.bridge_strings;
+    if (!Array.isArray(lines) || lines.length === 0) {
+      throw new Error('moat: empty bridge list');
+    }
+    return lines;
+  } finally {
+    clearTimeout(timer);
   }
-  return lines;
 }
 
 function shuffleSlice(arr: string[], n: number): string[] {
@@ -116,24 +126,17 @@ export async function fetchFreshBridges(
   transport: TransportType = 'webtunnel',
 ): Promise<string[]> {
   const body = moatBody(transport);
-  const timeout = (ms: number) =>
-    new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error('timeout')), ms),
-    );
 
   // 1. Direct
   try {
-    return await Promise.race([moatPost(MOAT_DIRECT, body), timeout(15_000)]);
+    return await moatPost(MOAT_DIRECT, body, 15_000);
   } catch {
     // blocked or slow — try domain-fronted
   }
 
   // 2. Domain-fronted via CDN77 (Host header routes to bridges.torproject.org)
   try {
-    return await Promise.race([
-      moatPost(MOAT_FRONTED, body, 'bridges.torproject.org'),
-      timeout(15_000),
-    ]);
+    return await moatPost(MOAT_FRONTED, body, 15_000, 'bridges.torproject.org');
   } catch {
     // both moat endpoints failed
   }

@@ -213,6 +213,32 @@ export class InMemoryEventStore implements EventStore {
 const MAX_PERSISTED_EVENTS = 2000;
 /** Coalesce a burst of incoming events into one write. */
 const FLUSH_DEBOUNCE_MS = 1500;
+/**
+ * Yield back to the JS event loop after serializing this many events, so flushing a large
+ * (up to MAX_PERSISTED_EVENTS) cache never stalls the thread in one synchronous burst.
+ */
+const SERIALIZE_YIELD_EVERY = 250;
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, 0));
+}
+
+/**
+ * Serialize `events` to exactly the JSON text `JSON.stringify(events)` would produce, but
+ * incrementally — one event at a time, yielding back to the event loop every
+ * {@link SERIALIZE_YIELD_EVERY} events — so a large flush doesn't block the JS thread in a
+ * single synchronous stall. Exported for the equivalence test.
+ */
+export async function serializeEventsCooperatively(events: Event[]): Promise<string> {
+  const parts: string[] = new Array(events.length);
+  for (let i = 0; i < events.length; i++) {
+    parts[i] = JSON.stringify(events[i]);
+    if ((i + 1) % SERIALIZE_YIELD_EVERY === 0) {
+      await yieldToEventLoop();
+    }
+  }
+  return `[${parts.join(',')}]`;
+}
 
 /**
  * Persistent event cache backed by the hardware-encrypted SecureStorage (one AES-256-GCM
@@ -222,6 +248,14 @@ const FLUSH_DEBOUNCE_MS = 1500;
  */
 export class PersistentEventStore extends InMemoryEventStore {
   private flushTimer?: ReturnType<typeof setTimeout>;
+  /** True while a flush (serialize + storage write) is in flight. */
+  private flushRunning = false;
+  /**
+   * Set when a flush is requested while one is already running, so the in-flight flush
+   * re-serializes and re-writes exactly once more after it finishes instead of a second
+   * flush overlapping the first (which could otherwise write torn/interleaved state).
+   */
+  private flushDirty = false;
 
   private constructor(
     private readonly storage: SecureStorage,
@@ -292,11 +326,26 @@ export class PersistentEventStore extends InMemoryEventStore {
   }
 
   private async flush(): Promise<void> {
+    if (this.flushRunning) {
+      // A flush is already serializing/writing; mark dirty so it re-runs once more after it
+      // completes rather than a second write racing (and possibly interleaving with) the first.
+      this.flushDirty = true;
+      return;
+    }
+    this.flushRunning = true;
     try {
-      const newest = this.query({limit: MAX_PERSISTED_EVENTS});
-      await this.storage.setItem(this.cacheItem, JSON.stringify(newest));
-    } catch {
-      // best effort — the in-memory copy is still served this session
+      do {
+        this.flushDirty = false;
+        try {
+          const newest = this.query({limit: MAX_PERSISTED_EVENTS});
+          const serialized = await serializeEventsCooperatively(newest);
+          await this.storage.setItem(this.cacheItem, serialized);
+        } catch {
+          // best effort — the in-memory copy is still served this session
+        }
+      } while (this.flushDirty);
+    } finally {
+      this.flushRunning = false;
     }
   }
 }

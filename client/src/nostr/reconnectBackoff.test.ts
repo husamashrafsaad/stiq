@@ -6,30 +6,89 @@ import {
 } from './reconnectBackoff';
 
 describe('relayBackoffMs', () => {
-  it('doubles from the base delay and caps at the max', () => {
-    // streak: 1→5s, 2→10s, 3→20s, 4→40s, 5→60s(cap), 6+→60s.
-    expect(relayBackoffMs(1)).toBe(5_000);
-    expect(relayBackoffMs(2)).toBe(10_000);
-    expect(relayBackoffMs(3)).toBe(20_000);
-    expect(relayBackoffMs(4)).toBe(40_000);
-    expect(relayBackoffMs(5)).toBe(RELAY_BACKOFF_MAX_MS);
-    expect(relayBackoffMs(6)).toBe(RELAY_BACKOFF_MAX_MS);
-    expect(relayBackoffMs(20)).toBe(RELAY_BACKOFF_MAX_MS);
+  it('doubles from the base delay and caps at the max (deterministic with fixed rng)', () => {
+    // With rng() = 0.5 (middle of jitter range), the formula is:
+    // final = MIN(MAX, base * (0.8 + 0.4 * 0.5)) = MIN(MAX, base * 1.0) = base (no jitter effect).
+    // So we get the deterministic schedule: streak 1→5s, 2→10s, 3→20s, 4→40s, 5→60s(cap), 6+→60s.
+    const fixed = () => 0.5;
+    expect(relayBackoffMs(1, fixed)).toBe(5_000);
+    expect(relayBackoffMs(2, fixed)).toBe(10_000);
+    expect(relayBackoffMs(3, fixed)).toBe(20_000);
+    expect(relayBackoffMs(4, fixed)).toBe(40_000);
+    expect(relayBackoffMs(5, fixed)).toBe(RELAY_BACKOFF_MAX_MS);
+    expect(relayBackoffMs(6, fixed)).toBe(RELAY_BACKOFF_MAX_MS);
+    expect(relayBackoffMs(20, fixed)).toBe(RELAY_BACKOFF_MAX_MS);
   });
 
-  it('yields the base delay for a reset (0 / negative) streak — fast first retry after success', () => {
-    expect(relayBackoffMs(0)).toBe(RELAY_BACKOFF_BASE_MS);
-    expect(relayBackoffMs(-3)).toBe(RELAY_BACKOFF_BASE_MS);
+  it('applies +/-20% jitter around each base delay', () => {
+    // Jitter range is [base * 0.8, base * 1.2] (from the formula 0.8 + 0.4 * [0, 1)).
+    // rng=0 gives min (0.8x), rng=1 would give 1.2x (but unreachable since rng < 1).
+    const rngMin = () => 0;
+    const rngMax = () => 0.99999;
+
+    // Streak 1: base 5000ms, range [4000, 6000).
+    expect(relayBackoffMs(1, rngMin)).toBe(4_000);
+    expect(relayBackoffMs(1, rngMax)).toBeLessThan(6_000);
+    expect(relayBackoffMs(1, rngMax)).toBeGreaterThan(5_999); // very close to 6000
+
+    // Streak 2: base 10000ms, range [8000, 12000).
+    expect(relayBackoffMs(2, rngMin)).toBe(8_000);
+    expect(relayBackoffMs(2, rngMax)).toBeLessThan(12_000);
+
+    // Streak 3: base 20000ms, range [16000, 24000).
+    expect(relayBackoffMs(3, rngMin)).toBe(16_000);
+    expect(relayBackoffMs(3, rngMax)).toBeLessThan(24_000);
+
+    // Streak 4: base 40000ms, range [32000, 48000).
+    expect(relayBackoffMs(4, rngMin)).toBe(32_000);
+    expect(relayBackoffMs(4, rngMax)).toBeLessThan(48_000);
   });
 
-  it('never exceeds the cap and is monotonically non-decreasing', () => {
+  it('caps jitter at RELAY_BACKOFF_MAX_MS when the base is already capped', () => {
+    // Streak 5+: base is capped at 60000ms, so jitter range is [48000, 60000).
+    const rngMin = () => 0;
+    const rngMax = () => 0.99999;
+
+    expect(relayBackoffMs(5, rngMin)).toBe(48_000);
+    expect(relayBackoffMs(5, rngMax)).toBeLessThanOrEqual(RELAY_BACKOFF_MAX_MS);
+
+    expect(relayBackoffMs(6, rngMin)).toBe(48_000);
+    expect(relayBackoffMs(6, rngMax)).toBeLessThanOrEqual(RELAY_BACKOFF_MAX_MS);
+
+    expect(relayBackoffMs(20, rngMin)).toBe(48_000);
+    expect(relayBackoffMs(20, rngMax)).toBeLessThanOrEqual(RELAY_BACKOFF_MAX_MS);
+  });
+
+  it('yields the base delay (with jitter) for a reset (0 / negative) streak — fast first retry after success', () => {
+    // Base for streak 0/negative is RELAY_BACKOFF_BASE_MS = 5000.
+    // With rng 0.5, we get 5000 * 1.0 = 5000 (middle of jitter).
+    const fixed = () => 0.5;
+    expect(relayBackoffMs(0, fixed)).toBe(RELAY_BACKOFF_BASE_MS);
+    expect(relayBackoffMs(-3, fixed)).toBe(RELAY_BACKOFF_BASE_MS);
+
+    // With jitter: rng=0 gives 4000, rng~1 gives ~6000.
+    const rngMin = () => 0;
+    const rngMax = () => 0.99999;
+    expect(relayBackoffMs(0, rngMin)).toBe(4_000);
+    expect(relayBackoffMs(0, rngMax)).toBeLessThan(6_000);
+  });
+
+  it('never exceeds the cap and jitter preserves monotonic non-decreasing tendency', () => {
+    const rngMid = () => 0.5; // deterministic middle value
     let prev = 0;
     for (let streak = 1; streak <= 12; streak++) {
-      const d = relayBackoffMs(streak);
+      const d = relayBackoffMs(streak, rngMid);
       expect(d).toBeGreaterThanOrEqual(prev);
       expect(d).toBeLessThanOrEqual(RELAY_BACKOFF_MAX_MS);
       prev = d;
     }
+  });
+
+  it('defaults to Math.random when rng is not provided', () => {
+    // Call without rng parameter; should not throw and return a value in valid range.
+    const d = relayBackoffMs(1);
+    expect(d).toBeGreaterThanOrEqual(4_000); // 5000 * 0.8
+    expect(d).toBeLessThanOrEqual(6_000); // 5000 * 1.2
   });
 });
 

@@ -14,9 +14,15 @@ export const RELAY_BACKOFF_MAX_MS = 60_000;
  * Delay before the next reconnect attempt given the current consecutive-failure `streak` (1 = the
  * first failure). Doubles from BASE up to MAX: 5s, 10s, 20s, 40s, 60s (capped), 60s, …
  * A streak of 0 (or less) — i.e. right after a success — yields the base delay.
+ *
+ * To avoid thundering-herd reconnections (all clients reconnecting simultaneously after a relay
+ * outage), the delay includes +/-20% jitter: final = MIN(MAX, base * (0.8 + 0.4 * rng())).
+ * The optional `rng` parameter is a function returning [0, 1) for testability; it defaults to
+ * Math.random() for production.
  */
-export function relayBackoffMs(streak: number): number {
-  return Math.min(RELAY_BACKOFF_MAX_MS, RELAY_BACKOFF_BASE_MS * 2 ** Math.max(0, streak - 1));
+export function relayBackoffMs(streak: number, rng: () => number = Math.random): number {
+  const base = Math.min(RELAY_BACKOFF_MAX_MS, RELAY_BACKOFF_BASE_MS * 2 ** Math.max(0, streak - 1));
+  return Math.min(RELAY_BACKOFF_MAX_MS, base * (0.8 + 0.4 * rng()));
 }
 
 /**

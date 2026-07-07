@@ -35,6 +35,61 @@
 import type {Event} from 'nostr-tools/pure';
 import type {EventStore, FeedQuery} from './store';
 
+// ─── Bounded retention (off-boot prune) ──────────────────────────────────────────────────────────
+// The durable cache was unbounded and unpruned, so cold start scaled with app age: warmKind() runs
+// SELECT+JSON.parse over EVERY row of a kind on first touch, and kind-7 reactions accumulate fastest,
+// so a months-old install parsed tens of thousands of rows before first paint. A one-shot prune
+// (scheduled OFF the boot critical path — see scheduleRetentionPrune) trims the OLDEST rows of the
+// high-volume timeline kinds down to the caps below, keeping the newest, so warmKind() stays cheap
+// forever. Caps are GENEROUS BY DESIGN: this is an offline-first client, so a user must keep a deep
+// local scrollback of the history they'd actually scroll to even after weeks offline.
+
+/** Reactions (NIP-25 kind 7) accumulate fastest — one per vote — so they get the largest bucket. */
+export const REACTION_RETENTION = 8000;
+/** Every other prunable (non-exempt) timeline kind: posts, comments, channel/group messages, etc. */
+export const TIMELINE_RETENTION = 3000;
+
+/** Delay before the one-shot retention prune fires, so it never competes with first paint / warm. */
+const PRUNE_DELAY_MS = 5000;
+
+/**
+ * Kinds the prune NEVER touches, because losing one loses a DM or a piece of durable STATE — both
+ * unacceptable (a lost DM is irrecoverable; a lost state event resurrects moderated content, drops a
+ * channel/group definition, or forgets a config/list). The policy is intentionally conservative:
+ * "when in doubt, exempt." The number RANGES in {@link isRetentionExempt} cover the replaceable /
+ * addressable families wholesale; this Set names the sub-10000 kinds THIS app persists that carry
+ * state or DMs and would otherwise fall into the prunable bucket:
+ *   0    profile metadata (NIP-01)
+ *   3    contacts / follow list (NIP-02)
+ *   5    deletion request (NIP-09) — control event; dropping it could resurrect deleted content
+ *   13   NIP-17 seal / 14 NIP-17 chat rumor — decrypted DM plaintext is never persisted here, but
+ *        exempt defensively so a DM inner-kind never falls into the prunable path
+ *   40   channel create (NIP-28) / 41 channel metadata — a channel's DEFINITION
+ *   1059 gift-wrap DM envelope (NIP-59) — the ONLY DM form stored; dropping one loses a message
+ *   1984 report (NIP-56) — moderation state; the mod filter re-derives hide/restore/ban from these,
+ *        so a pruned report would un-hide moderated content (moderation/filter.ts)
+ *   9009 per-post interaction preferences — durable per-post config state
+ */
+const PRUNE_EXEMPT_KINDS = new Set<number>([0, 3, 5, 13, 14, 40, 41, 1059, 1984, 9009]);
+
+/**
+ * True when kind `k` must never be pruned (see {@link PRUNE_EXEMPT_KINDS}). STRUCTURAL — decides on
+ * the kind NUMBER alone, never on event content — so it can't mis-drop an encrypted DM or state event.
+ */
+function isRetentionExempt(k: number): boolean {
+  return (
+    PRUNE_EXEMPT_KINDS.has(k) ||
+    (k >= 10000 && k <= 19999) || // NIP-51 replaceable lists (mutes, bookmarks, subscriptions…)
+    (k >= 30000 && k <= 39999) //   addressable / parameterized-replaceable state (articles,
+    //                              community/group config, relay PostState, space-key delivery…)
+  );
+}
+
+/** Retention cap for a prunable kind: reactions get the larger bucket, everything else the default. */
+function retentionCapFor(k: number): number {
+  return k === 7 ? REACTION_RETENTION : TIMELINE_RETENTION; // kind 7 = NIP-25 reaction
+}
+
 // The minimal surface we need from the native SQLite driver.
 export interface SqliteDb {
   execute(sql: string, params?: unknown[]): {rows: {_array: unknown[]}; rowsAffected: number};
@@ -65,6 +120,12 @@ export class SqliteEventStore implements EventStore {
   private readonly _warm = new Set<number>();
   private _size = 0;
 
+  // Handle for the one-shot retention prune (scheduleRetentionPrune), so close()/clear() can cancel a
+  // pending run before the DB handle is released. `_closed` short-circuits a prune that fires (or is
+  // mid-yield) after the store is torn down, so it never touches a released native handle.
+  private _pruneTimer: ReturnType<typeof setTimeout> | undefined;
+  private _closed = false;
+
   constructor(private readonly db: SqliteDb) {
     this.db.execute(
       `CREATE TABLE IF NOT EXISTS events (
@@ -81,6 +142,7 @@ export class SqliteEventStore implements EventStore {
       | {n: number}
       | undefined;
     this._size = row?.n ?? 0;
+    this.scheduleRetentionPrune();
   }
 
   /** Insert `event` into the in-memory mirror (id-keyed Maps dedupe). */
@@ -139,7 +201,89 @@ export class SqliteEventStore implements EventStore {
    * (jest/in-memory). The in-memory mirror is dropped with the instance — nothing references it after.
    */
   close(): void {
+    this._closed = true;
+    if (this._pruneTimer !== undefined) {
+      clearTimeout(this._pruneTimer);
+      this._pruneTimer = undefined;
+    }
     this.db.close?.();
+  }
+
+  /**
+   * Arm the one-shot retention prune. It runs {@link PRUNE_DELAY_MS} AFTER construction — deliberately
+   * OFF the boot critical path — so a long-lived cache never makes cold start scale with app age, yet
+   * first paint and the initial warm never wait on it. Fire-and-forget: a cache is best-effort, so any
+   * failure (e.g. the DB closed underneath it) is swallowed. `unref` (present under Node/jest) keeps
+   * the pending timer from holding the process open; on-device setTimeout has no unref and the prune
+   * simply fires. Tests drive pruneRetention() directly instead of waiting on this timer.
+   */
+  private scheduleRetentionPrune(): void {
+    const timer = setTimeout(() => {
+      this._pruneTimer = undefined;
+      void this.pruneRetention().catch(() => {});
+    }, PRUNE_DELAY_MS);
+    (timer as unknown as {unref?: () => void}).unref?.();
+    this._pruneTimer = timer;
+  }
+
+  /**
+   * Trim the OLDEST rows of every high-volume, non-exempt timeline kind down to its retention cap
+   * ({@link retentionCapFor}), keeping the newest. Exempt kinds — DMs plus all durable state, see
+   * {@link isRetentionExempt} — are never touched. Runs entirely off the durable store using ids +
+   * counts only (NO `raw`, NO JSON.parse), so it never pays the warm cost it exists to shrink; YIELDS
+   * to the event loop between kinds so trimming a huge bucket can't jank a frame; and keeps the
+   * in-memory mirror, `_size` and the per-kind version counters in lockstep so downstream feed/channel
+   * caches invalidate exactly as they do on save()/remove(). Returns the number of rows pruned. Public
+   * so tests can drive it deterministically (the constructor otherwise schedules it on a timer).
+   */
+  async pruneRetention(): Promise<number> {
+    if (this._closed) return 0;
+    // One cheap index-only scan for the per-kind population — no rows are materialized or parsed.
+    const counts = this.db.execute('SELECT kind, COUNT(*) AS n FROM events GROUP BY kind;').rows
+      ._array as {kind: number; n: number}[];
+    let pruned = 0;
+    for (const {kind, n} of counts) {
+      if (this._closed) break;
+      if (isRetentionExempt(kind)) continue;
+      const cap = retentionCapFor(kind);
+      if (n <= cap) continue;
+      const dropped = this.pruneKind(kind, cap);
+      if (dropped > 0) {
+        pruned += dropped;
+        // Yield between kinds so a big prune can't block a touch/frame in one synchronous burst.
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+      }
+    }
+    return pruned;
+  }
+
+  /**
+   * Delete kind `k`'s rows older than the newest `cap`, then bring the RAM mirror, `_size` and the
+   * per-kind version counter back in step. Selects only the doomed ids (never `raw`), and DELETEs via
+   * the SAME ordered-window subquery rather than an id list — so it stays within SQLite's bound-
+   * variable limit no matter how many rows are trimmed. Returns how many rows were removed.
+   */
+  private pruneKind(k: number, cap: number): number {
+    // The oldest rows beyond the newest `cap` (LIMIT -1 = "no limit", OFFSET skips the kept newest).
+    const doomed = this.db.execute(
+      'SELECT id FROM events WHERE kind = ? ORDER BY created_at DESC LIMIT -1 OFFSET ?;',
+      [k, cap],
+    ).rows._array as {id: string}[];
+    if (doomed.length === 0) return 0;
+    this.db.execute(
+      'DELETE FROM events WHERE kind = ? AND id IN (SELECT id FROM events WHERE kind = ? ORDER BY created_at DESC LIMIT -1 OFFSET ?);',
+      [k, k, cap],
+    );
+    // Drop the trimmed ids from the mirror. `bucket` is present only when the kind is warm (or has
+    // session saves); a cold kind's mirror never held these rows, so the deletes are no-ops there.
+    const bucket = this.byKind.get(k);
+    for (const {id} of doomed) {
+      this.byId.delete(id);
+      bucket?.delete(id);
+    }
+    this._size = Math.max(0, this._size - doomed.length);
+    this.bumpKind(k); // invalidate downstream feed/channel caches, exactly like save()/remove()
+    return doomed.length;
   }
 
   private insert(event: Event): void {

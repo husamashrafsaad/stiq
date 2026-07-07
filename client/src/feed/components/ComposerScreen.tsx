@@ -448,6 +448,9 @@ export function ComposerScreen({
   };
 
   const handlePublish = (): void => {
+    // Guard against double-publish: if a publish is already in flight, return immediately.
+    if (publishPhase !== 'idle') return;
+
     if (!details.ok) {
       if (!details.tagsOk) shake(tagsShake);
       if (details.labelNeeded && !details.labelOk) shake(labelShake);
@@ -528,7 +531,7 @@ export function ComposerScreen({
   };
 
   const titleDir = paragraphAlign(title);
-  const rightEnabled = step === 1 ? write.ok : details.ok;
+  const rightEnabled = step === 1 ? write.ok : details.ok && publishPhase === 'idle';
 
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={step === 1 ? handleCancel : handleBack}>
@@ -545,6 +548,7 @@ export function ComposerScreen({
             <Pressable
               style={[s.pill, !rightEnabled && s.pillDisabled]}
               onPress={step === 1 ? handleNext : handlePublish}
+              disabled={!rightEnabled}
               hitSlop={10}>
               <Text style={s.pillText}>{step === 1 ? 'Next' : 'Publish'}</Text>
             </Pressable>

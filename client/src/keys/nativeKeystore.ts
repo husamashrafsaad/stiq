@@ -18,10 +18,44 @@ interface StiqKeystoreNative {
   setItem(key: string, value: string): Promise<void>;
   getItem(key: string): Promise<string | null>;
   removeItem(key: string): Promise<void>;
+  /**
+   * Optional batched read — decrypts every key in ONE task on the native single-thread executor
+   * (one bridge round-trip). Optional because a device may be running a native binary built before
+   * this method existed; callers must feature-detect (see multiGet below).
+   */
+  multiGet?(keys: string[]): Promise<Record<string, string | null>>;
 }
 
 export function getNativeKeystore(): StiqKeystoreNative | undefined {
   return (NativeModules as {StiqKeystore?: StiqKeystoreNative}).StiqKeystore;
+}
+
+/**
+ * Batched secure-storage read. App init issues ~25-30 reads; each plain getItem is one serialized
+ * async bridge round-trip through the native single-thread executor, so doing them one-by-one
+ * dominates cold start. multiGet collapses them into a single native task.
+ *
+ * FEATURE DETECTION: if the native module lacks multiGet (stale native binary that predates it, or
+ * a jest mock), transparently fall back to Promise.all of individual getItem calls. Both paths
+ * return the SAME shape: a record of key -> decrypted-value, with null for any absent/unreadable
+ * key (mirroring getItem, which resolves null rather than throwing when a key is missing).
+ */
+export async function multiGet(keys: string[]): Promise<Record<string, string | null>> {
+  const native = getNativeKeystore();
+  if (!native) {
+    throw new Error('hardware-backed secure storage unavailable (StiqKeystore not installed)');
+  }
+  if (typeof native.multiGet === 'function') {
+    return native.multiGet(keys);
+  }
+  // Fallback: same native getItem, one bridge hop per key, assembled into the identical shape.
+  const out: Record<string, string | null> = {};
+  await Promise.all(
+    keys.map(async (key) => {
+      out[key] = await native.getItem(key);
+    }),
+  );
+  return out;
 }
 
 /**

@@ -245,7 +245,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
       if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
         window.ReactNativeWebView.postMessage(JSON.stringify(obj));
       }
-    } catch (e) {}
+    } catch (e) {}   // postMessage can throw if the RN bridge isn't ready; failure is cosmetic (message just drops)
   }
   function reportHeight() {
     var px = Math.max(ed.scrollHeight, document.body.scrollHeight) | 0;
@@ -635,7 +635,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   }
   function exec(cmd, val) {
     focusEd();
-    try { document.execCommand(cmd, false, val); } catch (e) {}
+    try { document.execCommand(cmd, false, val); } catch (e) {}   // execCommand can throw for unsupported/no-op commands; failure is cosmetic (formatting simply doesn't apply)
   }
   // ── keep the selection alive across a bubble-button tap ──────────────────────
   // A tap on the floating bubble is a touch OUTSIDE the selection; Android WebViews collapse the
@@ -656,7 +656,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     var cur = sel && sel.rangeCount ? sel.getRangeAt(0) : null;
     var lost = !cur || cur.collapsed || !ed.contains(cur.commonAncestorContainer);
     if (lost) {
-      try { ed.focus(); sel.removeAllRanges(); sel.addRange(heldRange); } catch (e) {}
+      try { ed.focus(); sel.removeAllRanges(); sel.addRange(heldRange); } catch (e) {}   // selection API can throw if heldRange's nodes were since removed from the doc; failure is cosmetic (selection just stays lost)
     }
   }
   // Inline code has no execCommand — wrap/unwrap the selection in <code> manually.
@@ -716,7 +716,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
       case 'divider': exec('insertHorizontalRule'); break;
       case 'clear': clearFormatting(); break;
       case 'link': post({ type: 'linkRequest' }); return;
-      case 'selectAll': focusEd(); try { document.execCommand('selectAll'); } catch (e) {} refreshStates(); return;
+      case 'selectAll': focusEd(); try { document.execCommand('selectAll'); } catch (e) {} /* execCommand throw is cosmetic — a no-op selection */ refreshStates(); return;
       case 'copy': clip('copy'); return;
       case 'cut': clip('cut'); return;
       case 'paste': post({ type: 'clip', op: 'paste' }); return;   // RN reads the OS clipboard → insertText
@@ -763,7 +763,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     if (!text) return;
     post({ type: 'clip', op: op, text: text });                // RN writes it to the OS clipboard
     if (op === 'cut') {
-      try { sel.removeAllRanges(); sel.addRange(r); } catch (e) {}   // ensure the doc selection is r…
+      try { sel.removeAllRanges(); sel.addRange(r); } catch (e) {}   // ensure the doc selection is r matches before deleting; selection API can throw on a stale range, which is cosmetic (falls through to deleteContents on r regardless)
       r.deleteContents();                                            // …then remove it
       sel.removeAllRanges();
       heldRange = null;   // the snapshot now points at removed nodes
@@ -834,9 +834,12 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     focusEd();
     var blk = currentBlock();
     if (blk) {
+      // execCommand toggles the list off; it can throw for an unsupported/no-op state, which is cosmetic (list just stays as-is)
       if (blk.tagName === 'UL') { try { document.execCommand('insertUnorderedList'); } catch (e) {} }
       else if (blk.tagName === 'OL') { try { document.execCommand('insertOrderedList'); } catch (e) {} }
     }
+    // Each of these execCommand calls can throw for an unsupported/no-op state; every failure is
+    // cosmetic (that particular formatting step is simply skipped) so clearFormatting keeps going.
     try { document.execCommand('formatBlock', false, '<p>'); } catch (e) {}
     try { document.execCommand('removeFormat'); } catch (e) {}
     try { document.execCommand('unlink'); } catch (e) {}
@@ -870,7 +873,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
       markOn('bold', document.queryCommandState('bold'));
       markOn('italic', document.queryCommandState('italic'));
       markOn('underline', document.queryCommandState('underline'));
-    } catch (e) {}
+    } catch (e) {}   // queryCommandState can throw for an unsupported command; failure is cosmetic (toolbar just doesn't light up)
     // Light up whichever block button (H2 / H3 / quote) the selection currently sits in.
     var blk = currentBlock();
     var tag = blk ? blk.tagName : 'P';

@@ -49,7 +49,7 @@ import {
   removeEmbed,
   type SavedEmbed,
 } from '../savedEmbeds';
-import {ChannelComposer, SpaceHeader, SpaceBackButton, StatusPill} from './primitives';
+import {ChannelComposer, SpaceHeader, SpaceBackButton, StatusPill, referencedLabel} from './primitives';
 import {BroadcastCard} from './BroadcastCard';
 import {colors as ct, ctType, ctTracking, ctRadius, ctSpace, ctWeight} from '../tokens';
 
@@ -206,7 +206,7 @@ export function ChannelView({
       return {
         id: item.id,
         pubkey: item.pubkey,
-        label: item.kind === 1111 ? 'REFERENCED COMMENT' : 'REFERENCED POST',
+        label: referencedLabel(item.kind),
         title: summary?.name?.trim() || 'Saved post',
         snippet: inlineMediaSummary(decodeNameHeader(summary?.content ?? '').text),
       };
@@ -216,13 +216,23 @@ export function ChannelView({
 
   // ⋯ "Save to embed later" — bookmark a broadcast so it can be referenced from a future post.
   const handleSaveEmbed = (id: string, pubkey: string, kind: number): void => {
-    void saveEmbed({id, pubkey, kind}, Math.floor(Date.now() / 1000)).then(added => {
-      setSavedVersion(v => v + 1);
-      Alert.alert(added ? 'Saved to embed later' : 'Already saved');
-    });
+    void saveEmbed({id, pubkey, kind}, Math.floor(Date.now() / 1000))
+      .then(added => {
+        setSavedVersion(v => v + 1);
+        Alert.alert(added ? 'Saved to embed later' : 'Already saved');
+      })
+      .catch(() => {
+        // saveEmbed already reverted its in-memory list on a failed write, so there's nothing to
+        // undo here — just surface the failure instead of letting it vanish silently.
+        Alert.alert('Could not save', 'Please try again.');
+      });
   };
   const handleRemoveEmbed = (id: string): void => {
-    void removeEmbed(id).then(() => setSavedVersion(v => v + 1));
+    void removeEmbed(id)
+      .then(() => setSavedVersion(v => v + 1))
+      .catch(() => {
+        Alert.alert('Could not remove', 'Please try again.');
+      });
   };
   // Tap a saved item → append its nostr:nevent reference to the draft (renders as a REFERENCED card).
   const embedSaved = (item: SavedEmbed): void => {
@@ -523,7 +533,7 @@ export function ChannelView({
             <ScrollView style={s.savedList}>
               {savedEmbeds.map(item => {
                 const summary = onGetEvent?.(item.id);
-                const label = item.kind === 1111 ? 'REFERENCED COMMENT' : 'REFERENCED POST';
+                const label = referencedLabel(item.kind);
                 const snippet = inlineMediaSummary(decodeNameHeader(summary?.content ?? '').text);
                 return (
                   <View key={item.id} style={s.savedRow}>

@@ -147,10 +147,19 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
   const animTX = useRef(new Animated.Value(0)).current;
   const animTY = useRef(new Animated.Value(0)).current;
   const animScale = useRef(new Animated.Value(1)).current;
+  // Guard for async handlers (pickFrom, etc) to prevent state updates after unmount when awaiting
+  // native UI (unbounded duration).
+  const isMountedRef = useRef(true);
 
   // Offered sizes/colours are clamped by the organizer's caps.
   const offeredRes = useMemo(() => RES.filter(r => r <= rules.maxRes), [rules.maxRes]);
   const offeredColours = useMemo(() => COLOURS.filter(c => c <= rules.maxColours), [rules.maxColours]);
+
+  // Track mount state for unmount guard on async handlers.
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => { isMountedRef.current = false; };
+  }, []);
 
   // Reset when the sheet is dismissed.
   useEffect(() => {
@@ -288,6 +297,10 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
       const resp = camera
         ? await launchCamera({mediaType: 'photo', includeBase64: true, quality: 0.9})
         : await launchImageLibrary({mediaType: 'photo', includeBase64: true, quality: 0.9, selectionLimit: 1});
+
+      // Guard after first await: native UI duration is unbounded
+      if (!isMountedRef.current) return;
+
       if (resp.didCancel) return;
       const asset = resp.assets?.[0];
       if (!asset?.base64) {
@@ -298,6 +311,10 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
       const svc = getMediaService();
       if (!svc) throw new Error('image module unavailable');
       const square = await svc.getPixels(asset.base64, WORK);
+
+      // Guard after second await: image processing duration is significant
+      if (!isMountedRef.current) return;
+
       setTransform(IDENTITY_TRANSFORM);
       transformRef.current = IDENTITY_TRANSFORM;
       setStage('frame');
@@ -306,8 +323,10 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
       setPhotoUri(asset.uri ?? `data:${asset.type ?? 'image/jpeg'};base64,${asset.base64}`);
       setSrc(square);
     } catch (e) {
+      if (!isMountedRef.current) return;
       setError(e instanceof Error ? e.message : 'Could not process that photo.');
     } finally {
+      if (!isMountedRef.current) return;
       setBusy(false);
     }
   };

@@ -659,3 +659,217 @@ describe('RelayClient fetchById (chunking + un-blacklist on cleanup)', () => {
     }
   });
 });
+
+describe('RelayClient ingest trust boundary (malformed/throwing frames never kill the session)', () => {
+  it('drops a raw frame with tags-not-an-array without throwing, and still ingests later valid frames', () => {
+    const socket = new FakeRelaySocket();
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(socket, store);
+    socket.simulateOpen();
+
+    const malformed = {
+      id: 'a'.repeat(64),
+      pubkey: 'b'.repeat(64),
+      sig: 'c'.repeat(128),
+      kind: 1,
+      created_at: 1000,
+      content: 'hi',
+      tags: 'not-an-array',
+    };
+    expect(() => socket.emit(JSON.stringify(['EVENT', 'feed', malformed]))).not.toThrow();
+    expect(store.size()).toBe(0);
+
+    const good = makePost('still ingests after malformed frame', 2000);
+    socket.emitEvent('feed', good);
+    expect(store.has(good.id)).toBe(true);
+  });
+
+  it('drops a raw frame with numeric content without throwing, and still ingests later valid frames', () => {
+    const socket = new FakeRelaySocket();
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(socket, store);
+    socket.simulateOpen();
+
+    const malformed = {
+      id: 'a'.repeat(64),
+      pubkey: 'b'.repeat(64),
+      sig: 'c'.repeat(128),
+      kind: 1,
+      created_at: 1000,
+      content: 12345,
+      tags: [],
+    };
+    expect(() => socket.emit(JSON.stringify(['EVENT', 'feed', malformed]))).not.toThrow();
+    expect(store.size()).toBe(0);
+
+    const good = makePost('still ingests after malformed frame', 2000);
+    socket.emitEvent('feed', good);
+    expect(store.has(good.id)).toBe(true);
+  });
+
+  it('drops a truncated event (missing fields) without throwing, and still ingests later valid frames', () => {
+    const socket = new FakeRelaySocket();
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(socket, store);
+    socket.simulateOpen();
+
+    const truncated = {id: 'a'.repeat(64), kind: 1, created_at: 1000, content: '', tags: []};
+    expect(() => socket.emit(JSON.stringify(['EVENT', 'feed', truncated]))).not.toThrow();
+    expect(store.size()).toBe(0);
+
+    const good = makePost('still ingests after truncated frame', 2000);
+    socket.emitEvent('feed', good);
+    expect(store.has(good.id)).toBe(true);
+  });
+
+  it('drops a frame that throws mid-processing (private counter), never killing the drain loop', () => {
+    const socket = new FakeRelaySocket();
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(socket, store, {
+      verify: event => {
+        if (event.content === 'boom') {
+          throw new Error('verify exploded');
+        }
+        return true;
+      },
+    });
+    socket.simulateOpen();
+
+    const bad = makePost('boom', 1000);
+    const good = makePost('fine', 2000);
+
+    expect(client.droppedFrameCount()).toBe(0);
+    expect(() => socket.emitEvent('feed', bad)).not.toThrow();
+    expect(client.droppedFrameCount()).toBe(1);
+    expect(store.has(bad.id)).toBe(false);
+
+    // The socket/session is unaffected — a subsequent valid frame still ingests normally.
+    socket.emitEvent('feed', good);
+    expect(store.has(good.id)).toBe(true);
+    expect(client.droppedFrameCount()).toBe(1);
+  });
+
+  it('keeps draining the batched inbound queue past a throwing frame in the middle', () => {
+    jest.useFakeTimers();
+    try {
+      const socket = new FakeRelaySocket();
+      const store = new InMemoryEventStore();
+      const client = new RelayClient(socket, store, {
+        inboundBatchSize: 10,
+        inboundTimeSliceMs: 1_000,
+        verify: event => {
+          if (event.content === 'boom') {
+            throw new Error('verify exploded');
+          }
+          return true;
+        },
+      });
+      socket.simulateOpen();
+
+      const before = makePost('before', 1);
+      const boom = makePost('boom', 2);
+      const after = makePost('after', 3);
+      socket.emitEvent('feed', before);
+      socket.emitEvent('feed', boom);
+      socket.emitEvent('feed', after);
+
+      expect(store.size()).toBe(0); // batched — only enqueued so far
+      jest.runOnlyPendingTimers();
+
+      expect(store.has(before.id)).toBe(true);
+      expect(store.has(boom.id)).toBe(false);
+      expect(store.has(after.id)).toBe(true); // drain continued past the throwing frame
+      expect(client.droppedFrameCount()).toBe(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe('RelayClient dedupe Set eviction (fetchedIds/fetchedFilters bounded growth)', () => {
+  it('evicts the oldest fetchedFilters entries once the dedupe cap is exceeded', () => {
+    // fetchByFilter opens a real 12s cleanup timer per call; use fake timers so driving it 4000+
+    // times in this test doesn't leave a pile of live real-clock timers behind.
+    jest.useFakeTimers();
+    try {
+      const socket = new FakeRelaySocket();
+      const client = new RelayClient(socket, new InMemoryEventStore());
+      socket.simulateOpen();
+      socket.sent.length = 0;
+
+      const firstFilter = [{kinds: [30023], authors: ['author-first'], '#d': ['first']}];
+      client.fetchByFilter(firstFilter);
+      expect(socket.sent).toHaveLength(1);
+
+      // Re-requesting the SAME filter immediately is deduped (no new REQ).
+      socket.sent.length = 0;
+      client.fetchByFilter(firstFilter);
+      expect(socket.sent).toHaveLength(0);
+
+      // Push the dedupe set past its ~4096 cap with distinct filters so the oldest entries
+      // (including `firstFilter`, inserted before all of these) get evicted.
+      for (let i = 0; i < 4096; i++) {
+        client.fetchByFilter([{kinds: [30023], authors: [`author-${i}`], '#d': [`d${i}`]}]);
+      }
+
+      // firstFilter was among the oldest and should have been evicted — re-requesting it now
+      // sends a fresh REQ instead of being silently deduped forever.
+      socket.sent.length = 0;
+      client.fetchByFilter(firstFilter);
+      expect(socket.sent).toHaveLength(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('evicts the oldest fetchedIds entries once the dedupe cap is exceeded, even for an id already in the store', () => {
+    jest.useFakeTimers();
+    try {
+      const socket = new FakeRelaySocket();
+      const store = new InMemoryEventStore();
+      const client = new RelayClient(socket, store);
+      socket.simulateOpen();
+      socket.sent.length = 0;
+
+      // `first` arrives and is stored — normally this permanently dedupes it in fetchedIds (the
+      // "un-blacklist on cleanup" path only removes ids that never made it to the store).
+      const first = makePost('first fetched by id', 1_000);
+      client.fetchById([first.id]);
+      let reqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
+      expect(reqs).toHaveLength(1);
+      const firstSubId = reqs[0]![1];
+      socket.emitEvent(firstSubId, first);
+      socket.emitEose(firstSubId);
+      expect(store.has(first.id)).toBe(true);
+
+      // Push the dedupe set past its cap with 4096 distinct filler ids (all added to fetchedIds
+      // synchronously by this single fetchById call, regardless of chunk draining).
+      const filler = Array.from({length: 4096}, (_, i) => `filler${i}`.padStart(64, '0'));
+      client.fetchById(filler);
+
+      // Drain every filler id-fetch chunk (none of them arrive, so their un-blacklist cleanup
+      // removes them from fetchedIds anyway — irrelevant to this test, which is about `first`).
+      const drained = new Set<string>();
+      for (let guard = 0; guard < 400; guard++) {
+        const frames = socket.sent.map(s => JSON.parse(s));
+        const next = frames.find(
+          f => f[0] === 'REQ' && Array.isArray(f[2]?.ids) && !drained.has(f[1]),
+        );
+        if (!next) break;
+        drained.add(next[1]);
+        socket.emitEose(next[1]);
+        jest.advanceTimersByTime(25);
+      }
+
+      // `first.id` is still in the store, so if fetchedIds were unbounded it would stay deduped
+      // forever. Once the cap evicted it (it was the oldest entry), re-requesting it by id must
+      // send a fresh REQ rather than silently no-op.
+      socket.sent.length = 0;
+      client.fetchById([first.id]);
+      const refetchReqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
+      expect(refetchReqs.some(f => (f[2]?.ids ?? []).includes(first.id))).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});

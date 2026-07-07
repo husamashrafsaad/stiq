@@ -1,5 +1,11 @@
 import {EpochWallet, type Token, type MintToken} from './wallet';
 import type {SecureStorage} from '../keys/keystore';
+import {bytesToBase64, base64ToBytes} from '../util/base64';
+
+// The raw storage keys the wallet persists under (default namespace). Tests read these directly to
+// assert the *persisted* state, and to plant legacy data in the exact on-disk format.
+const WALLET_KEY = 'stiq.wallet.tokens';
+const EPOCH_KEY = 'stiq.wallet.epoch';
 
 class InMemoryStorage implements SecureStorage {
   private m = new Map<string, string>();
@@ -10,6 +16,31 @@ class InMemoryStorage implements SecureStorage {
     return this.m.has(k) ? this.m.get(k)! : null;
   }
   async removeItem(k: string): Promise<void> {
+    this.m.delete(k);
+  }
+}
+
+/**
+ * A storage whose reads/writes each resolve on a later macrotask, forcing overlapping operations to
+ * truly interleave. Under a naive load→mutate→save wallet this lets two concurrent calls both read
+ * the same snapshot before either writes, so the second save clobbers the first (the lost update the
+ * refactor fixes). The in-memory-first wallet must survive it with both mutations landing.
+ */
+class SlowStorage implements SecureStorage {
+  private m = new Map<string, string>();
+  private tick(): Promise<void> {
+    return new Promise(resolve => setTimeout(resolve, 0));
+  }
+  async setItem(k: string, v: string): Promise<void> {
+    await this.tick();
+    this.m.set(k, v);
+  }
+  async getItem(k: string): Promise<string | null> {
+    await this.tick();
+    return this.m.has(k) ? this.m.get(k)! : null;
+  }
+  async removeItem(k: string): Promise<void> {
+    await this.tick();
     this.m.delete(k);
   }
 }
@@ -116,5 +147,85 @@ describe('EpochWallet', () => {
     await w.clear();
     expect(await w.count()).toBe(0);
     expect(await w.lastEpoch()).toBe(-1);
+  });
+
+  // Regression for the bearer-value lost-update race: wallet.add() (fires on every relay connect)
+  // and wallet.spendMany() (fires on every post) overlap constantly. With a load→mutate→save wallet
+  // one clobbers the other — spent tokens resurrect or drawn ones vanish. Interleaving them over a
+  // storage that forces reads/writes to overlap must leave BOTH mutations in the persisted state.
+  it('does not lose an add() or a spendMany() when they run concurrently', async () => {
+    const storage = new SlowStorage();
+    const w = new EpochWallet(storage);
+    await w.draw(1, 5, countingMint()); // seed t0..t4
+
+    const deposit: Token[] = [
+      {token: Uint8Array.of(100), sig: Uint8Array.of(200)},
+      {token: Uint8Array.of(101), sig: Uint8Array.of(201)},
+    ];
+    const [addTotal, spent] = await Promise.all([w.add(1, deposit), w.spendMany(3)]);
+
+    // The spend took the three oldest tokens (0,1,2), regardless of which op ran first.
+    expect(spent).not.toBeNull();
+    expect(spent!.map(t => t.token[0]).sort((a, b) => a! - b!)).toEqual([0, 1, 2]);
+    // add()'s return reflects the shared live list at the moment it ran, so it is 7 (it appended
+    // before the spend) or 4 (it appended after) — both legal interleavings, never a lost update.
+    // The authoritative check is the persisted state below: exactly 5 - 3 + 2 = 4.
+    expect([4, 7]).toContain(addTotal);
+
+    // Assert the PERSISTED state (a fresh instance re-reads storage) — no lost update either way:
+    // the two deposited tokens are present AND the three spent tokens are gone.
+    const reopened = new EpochWallet(storage);
+    expect(await reopened.count()).toBe(4);
+    const drained: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      const t = await reopened.spend();
+      drained.push(t!.token[0]!);
+    }
+    expect(drained).toEqual([3, 4, 100, 101]); // survivors, FIFO; spent 0,1,2 absent
+    expect(await reopened.count()).toBe(0);
+  });
+
+  it('leaves no spent token in the persisted state after spendMany', async () => {
+    const storage = new InMemoryStorage();
+    const w = new EpochWallet(storage);
+    await w.draw(1, 4, countingMint()); // t0..t3
+
+    const taken = await w.spendMany(2);
+    expect(taken!.map(t => t.token[0])).toEqual([0, 1]);
+
+    // Read the raw persisted blob and decode: the two spent tokens must be gone, only t2,t3 remain.
+    const raw = await storage.getItem(WALLET_KEY);
+    const persisted = (JSON.parse(raw!) as {t: string; s: string; e: number}[]).map(
+      x => base64ToBytes(x.t)[0],
+    );
+    expect(persisted).toEqual([2, 3]);
+    expect(persisted).not.toContain(0);
+    expect(persisted).not.toContain(1);
+  });
+
+  it('round-trips a wallet persisted in the legacy on-disk format', async () => {
+    const storage = new InMemoryStorage();
+    // Exactly what the pre-refactor code wrote: a JSON array of {t,s,e} base64 records plus a numeric
+    // epoch string under the same keys. The refactored wallet must load it without migration.
+    const legacy = [
+      {t: bytesToBase64(Uint8Array.of(9)), s: bytesToBase64(Uint8Array.of(90)), e: 3},
+      {t: bytesToBase64(Uint8Array.of(8)), s: bytesToBase64(Uint8Array.of(80)), e: 3},
+    ];
+    await storage.setItem(WALLET_KEY, JSON.stringify(legacy));
+    await storage.setItem(EPOCH_KEY, '3');
+
+    const w = new EpochWallet(storage);
+    expect(await w.count()).toBe(2);
+    expect(await w.lastEpoch()).toBe(3);
+
+    const first = await w.spend();
+    expect(first!.token[0]).toBe(9); // FIFO: oldest legacy token first
+    expect(first!.sig[0]).toBe(90);
+
+    // A mutation re-persists in the identical format — same keys, same {t,s,e} record shape.
+    const raw = await storage.getItem(WALLET_KEY);
+    expect(JSON.parse(raw!)).toEqual([
+      {t: bytesToBase64(Uint8Array.of(8)), s: bytesToBase64(Uint8Array.of(80)), e: 3},
+    ]);
   });
 });

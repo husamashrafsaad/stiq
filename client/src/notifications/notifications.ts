@@ -69,14 +69,28 @@ async function saveHwm(): Promise<void> {
 
 export async function muteSource(id: string): Promise<void> {
   await ensureLoaded();
+  const already = _muteSet.has(id);
   _muteSet.add(id);
-  await AsyncStorage.setItem(MUTE_KEY, JSON.stringify([..._muteSet]));
+  try {
+    await AsyncStorage.setItem(MUTE_KEY, JSON.stringify([..._muteSet]));
+  } catch (err) {
+    // Revert the in-memory mutation so callers observe the pre-toggle state, then rethrow so a
+    // failed write is never silently treated as success (the fire-and-forget bug this guards against).
+    if (!already) _muteSet.delete(id);
+    throw err;
+  }
 }
 
 export async function unmuteSource(id: string): Promise<void> {
   await ensureLoaded();
+  const wasMuted = _muteSet.has(id);
   _muteSet.delete(id);
-  await AsyncStorage.setItem(MUTE_KEY, JSON.stringify([..._muteSet]));
+  try {
+    await AsyncStorage.setItem(MUTE_KEY, JSON.stringify([..._muteSet]));
+  } catch (err) {
+    if (wasMuted) _muteSet.add(id);
+    throw err;
+  }
 }
 
 export async function isSourceMuted(id: string): Promise<boolean> {

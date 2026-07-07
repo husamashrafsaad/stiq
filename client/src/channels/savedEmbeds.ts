@@ -11,6 +11,7 @@
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as nip19 from 'nostr-tools/nip19';
+import {referencedLabel} from './components/primitives/format';
 
 const KEY = 'stiq.savedEmbeds';
 const MAX = 50; // newest-first cap so the picker stays small
@@ -30,7 +31,7 @@ let _loaded = false;
 let _list: SavedEmbed[] = [];
 
 async function persist(): Promise<void> {
-  try { await AsyncStorage.setItem(KEY, JSON.stringify(_list)); } catch { /* best effort */ }
+  await AsyncStorage.setItem(KEY, JSON.stringify(_list));
 }
 
 /** Load saved embeds into memory once. Safe to await repeatedly. */
@@ -64,23 +65,37 @@ export function savedEmbedUri(item: Pick<SavedEmbed, 'id' | 'pubkey'>): string {
 
 /** Uppercase row label for a saved reference (REFERENCED COMMENT for kind-1111, else REFERENCED POST). */
 export function savedEmbedLabel(item: Pick<SavedEmbed, 'kind'>): string {
-  return item.kind === 1111 ? 'REFERENCED COMMENT' : 'REFERENCED POST';
+  return referencedLabel(item.kind);
 }
 
 /** Save a reference (no-op if already saved). Returns true if it was newly added. */
 export async function saveEmbed(item: Omit<SavedEmbed, 'savedAt'>, savedAt: number): Promise<boolean> {
   await ensureSavedEmbedsLoaded();
   if (_list.some(e => e.id === item.id)) return false;
-  _list = [{...item, savedAt}, ..._list].slice(0, MAX);
-  await persist();
+  const prev = _list;
+  _list = [{...item, savedAt}, ...prev].slice(0, MAX);
+  try {
+    await persist();
+  } catch (err) {
+    // Revert so the caller's in-memory view (and any re-read of listSavedEmbeds()) matches what's
+    // actually on disk, then rethrow so a failed write isn't silently treated as "saved".
+    _list = prev;
+    throw err;
+  }
   return true;
 }
 
 /** Remove a saved reference by id. */
 export async function removeEmbed(id: string): Promise<void> {
   await ensureSavedEmbedsLoaded();
-  const next = _list.filter(e => e.id !== id);
-  if (next.length === _list.length) return;
+  const prev = _list;
+  const next = prev.filter(e => e.id !== id);
+  if (next.length === prev.length) return;
   _list = next;
-  await persist();
+  try {
+    await persist();
+  } catch (err) {
+    _list = prev;
+    throw err;
+  }
 }

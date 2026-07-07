@@ -127,8 +127,8 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       removeClippedSubviews
       maxToRenderPerBatch={4}
       updateCellsBatchingPeriod={60}
-      windowSize={11}
-      initialNumToRender={8}
+      windowSize={7}
+      initialNumToRender={5}
       ListHeaderComponent={header ?? null}
       ListFooterComponent={footer ?? null}
       refreshControl={

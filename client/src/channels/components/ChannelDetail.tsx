@@ -132,7 +132,15 @@ export function ChannelDetail({
   const muteId = chMuteId(channel.id);
   const [muted, setMuted] = useState(false);
   useEffect(() => { void isSourceMuted(muteId).then(setMuted); }, [muteId]);
-  const handleMuteToggle = (): void => { void toggleMute(muteId).then(setMuted); };
+  const handleMuteToggle = (): void => {
+    void toggleMute(muteId)
+      .then(setMuted)
+      .catch(() => {
+        // toggleMute already reverted its in-memory mute-set on a failed write, and `muted` was
+        // never optimistically flipped here — just tell the user it didn't take.
+        Alert.alert('Could not update mute setting', 'Please try again.');
+      });
+  };
 
   // Editable fields (owner/admin only). Seeded from the (possibly stale) channel prop.
   const [name, setName] = useState(channel.name);

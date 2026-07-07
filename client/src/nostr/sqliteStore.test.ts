@@ -1,5 +1,10 @@
 import type {Event} from 'nostr-tools/pure';
-import {SqliteEventStore, type SqliteDb} from './sqliteStore';
+import {
+  SqliteEventStore,
+  REACTION_RETENTION,
+  TIMELINE_RETENTION,
+  type SqliteDb,
+} from './sqliteStore';
 import {SwappableEventStore} from './store';
 
 /**
@@ -28,6 +33,24 @@ class FakeSqliteDb implements SqliteDb {
       // never reports affected rows for an INSERT.
       if (isNew) this.rows.set(id, JSON.parse(params[7] as string) as Event); // params[7] = raw event JSON
       return {rows: {_array: []}, rowsAffected: this.insertRowsAffected(isNew)};
+    }
+    // ── Retention-prune statements (checked before the generic COUNT/kind/DELETE branches) ──────
+    // Per-kind population for the prune's one enumeration scan: SELECT kind, COUNT(*) ... GROUP BY kind.
+    if (sql.includes('GROUP BY kind')) {
+      const counts = new Map<number, number>();
+      for (const e of this.rows.values()) counts.set(e.kind, (counts.get(e.kind) ?? 0) + 1);
+      return {rows: {_array: [...counts].map(([kind, n]) => ({kind, n}))}, rowsAffected: 0};
+    }
+    // The doomed window: ids of a kind's rows OLDER than the newest `offset` (created_at DESC).
+    if (sql.startsWith('SELECT id FROM events WHERE kind')) {
+      const ids = this.doomedIds(params[0] as number, params[1] as number);
+      return {rows: {_array: ids.map(id => ({id}))}, rowsAffected: 0};
+    }
+    // Bulk trim: DELETE the same doomed window (kind = ?, IN (subquery ... OFFSET ?)).
+    if (sql.startsWith('DELETE FROM events WHERE kind')) {
+      const ids = this.doomedIds(params[0] as number, params[2] as number);
+      for (const id of ids) this.rows.delete(id);
+      return {rows: {_array: []}, rowsAffected: ids.length};
     }
     if (sql.startsWith('DELETE FROM events WHERE id')) {
       const removed = this.rows.delete(params[0] as string);
@@ -71,9 +94,24 @@ class FakeSqliteDb implements SqliteDb {
     this.closed = true;
   }
 
-  /** SELECT statements that read a kind's bucket, i.e. the parse-heavy path memory-first eliminates. */
+  /** SELECT statements that read a kind's RAW bucket, i.e. the parse-heavy path memory-first
+   * eliminates. Matches only the warm load (`SELECT raw ...`), not the prune's id-only window scan. */
   bucketSelects(): number {
-    return this.log.filter(s => s.includes('WHERE kind = ?')).length;
+    return this.log.filter(s => s.includes('SELECT raw FROM events WHERE kind = ?')).length;
+  }
+
+  /** Rows of `kind` OLDER than the newest `offset`, created_at DESC — the prune's doomed set. */
+  private doomedIds(kind: number, offset: number): string[] {
+    return [...this.rows.values()]
+      .filter(e => e.kind === kind)
+      .sort((a, b) => b.created_at - a.created_at)
+      .slice(offset)
+      .map(e => e.id);
+  }
+
+  /** How many rows the fake currently holds (for asserting prune outcomes against the durable table). */
+  rowCount(): number {
+    return this.rows.size;
   }
   /** rowsAffected a faithful driver reports for an INSERT OR IGNORE (1 new / 0 dup). Overridable. */
   protected insertRowsAffected(isNew: boolean): number {
@@ -401,5 +439,166 @@ describe('SqliteEventStore.remove (gift-wrap pruning, finding #3)', () => {
     const v = wrap.versionOf([1059]);
     expect(wrap.remove('a')).toBe(true);
     expect(wrap.versionOf([1059])).toBeGreaterThan(v); // the on-device composition invalidates too
+  });
+});
+
+// The store's internal PRUNE_DELAY_MS is not exported; the scheduling test only needs to advance PAST
+// it, so mirror the value here (kept in sync with sqliteStore.ts).
+const PRUNE_DELAY_MS_TEST = 5000;
+
+// Bounded retention (off-boot prune). The durable cache was unbounded/unpruned, so cold start scaled
+// with app age: warmKind SELECT+JSON.parse's EVERY row of a kind on first touch, and kind-7 reactions
+// accumulate worst. A one-shot prune (scheduled ~5s off the boot critical path) trims the OLDEST rows
+// of high-volume timeline kinds to generous caps, keeping the newest, while NEVER touching DMs or any
+// durable state event.
+describe('SqliteEventStore bounded retention prune', () => {
+  /** Save `count` events of `kind` with created_at = i (so i is also its recency rank). id = pfx+i. */
+  const seedKind = (store: SqliteEventStore, kind: number, count: number, pfx: string): void => {
+    for (let i = 0; i < count; i++) store.save(ev(`${pfx}${i}`, kind, i));
+  };
+
+  it(
+    'trims kind-7 to REACTION_RETENTION and other timeline kinds to TIMELINE_RETENTION, keeping the newest',
+    async () => {
+      const db = new FakeSqliteDb();
+      const store = new SqliteEventStore(db);
+      seedKind(store, 7, REACTION_RETENTION + 5, 'r'); // reactions: 5 over the (larger) cap
+      seedKind(store, 1, TIMELINE_RETENTION + 4, 'p'); // posts: 4 over the timeline cap
+      const reactV = store.versionOf([7]);
+      const postV = store.versionOf([1]);
+
+      const pruned = await store.pruneRetention();
+      expect(pruned).toBe(5 + 4); // exactly the overflow rows of both kinds
+
+      // Reactions capped, oldest dropped, newest survive.
+      expect(store.query({kinds: [7]})).toHaveLength(REACTION_RETENTION);
+      expect(store.has('r0')).toBe(false); // oldest 5 (created_at 0..4) pruned
+      expect(store.has('r4')).toBe(false);
+      expect(store.has('r5')).toBe(true); // newest REACTION_RETENTION kept
+      expect(store.has(`r${REACTION_RETENTION + 4}`)).toBe(true);
+
+      // Posts capped the same way at the smaller cap.
+      expect(store.query({kinds: [1]})).toHaveLength(TIMELINE_RETENTION);
+      expect(store.has('p0')).toBe(false);
+      expect(store.has('p3')).toBe(false); // oldest 4 (created_at 0..3) pruned
+      expect(store.has('p4')).toBe(true);
+      expect(store.has(`p${TIMELINE_RETENTION + 3}`)).toBe(true);
+
+      // Durable table and size() both reflect the trim, and both kinds' version counters bumped once
+      // so downstream feed/channel caches recompute.
+      expect(db.rowCount()).toBe(REACTION_RETENTION + TIMELINE_RETENTION);
+      expect(store.size()).toBe(REACTION_RETENTION + TIMELINE_RETENTION);
+      expect(store.versionOf([7])).toBe(reactV + 1);
+      expect(store.versionOf([1])).toBe(postV + 1);
+    },
+    20000,
+  );
+
+  it('NEVER prunes exempt kinds even far past the cap (DMs + all durable state)', async () => {
+    const db = new FakeSqliteDb();
+    const store = new SqliteEventStore(db);
+    // One representative from each exempt family, each OVER the timeline cap so a naive prune would
+    // trim it: gift-wrap DMs (1059), reports (1984 — moderation state), replaceable list (10000),
+    // addressable state (30078). Losing any of these is unacceptable.
+    const exemptKinds = [1059, 1984, 10000, 30078];
+    for (const k of exemptKinds) seedKind(store, k, TIMELINE_RETENTION + 2, `k${k}_`);
+    const versions = exemptKinds.map(k => store.versionOf([k]));
+
+    const pruned = await store.pruneRetention();
+    expect(pruned).toBe(0); // nothing trimmed
+
+    exemptKinds.forEach((k, i) => {
+      expect(store.query({kinds: [k]})).toHaveLength(TIMELINE_RETENTION + 2); // fully retained
+      expect(store.has(`k${k}_0`)).toBe(true); // even the OLDEST row of an exempt kind survives
+      expect(store.versionOf([k])).toBe(versions[i]); // no bump — the kind was never touched
+    });
+    expect(db.rowCount()).toBe(exemptKinds.length * (TIMELINE_RETENTION + 2));
+  });
+
+  it('does nothing when every kind is under its cap', async () => {
+    const store = new SqliteEventStore(new FakeSqliteDb());
+    seedKind(store, 7, 10, 'r');
+    seedKind(store, 1, 10, 'p');
+    const g = store.version();
+    expect(await store.pruneRetention()).toBe(0);
+    expect(store.version()).toBe(g); // no version churn when nothing is pruned
+    expect(store.size()).toBe(20);
+  });
+
+  it('prunes a COLD store (durable-only) without warming/parsing any bucket', async () => {
+    // Seed the durable file via one store, then reopen a FRESH store that has warmed nothing — the
+    // overflow rows exist only on disk, not in the RAM mirror. The prune must trim the durable table
+    // using id + count scans ONLY (no SELECT raw / JSON.parse), so it never pays the warm cost it
+    // exists to shrink.
+    const db = new FakeSqliteDb();
+    const seed = new SqliteEventStore(db);
+    seedKind(seed, 1, TIMELINE_RETENTION + 3, 'p');
+
+    const store = new SqliteEventStore(db); // cold: byId/byKind empty, nothing warmed
+    expect(db.bucketSelects()).toBe(0);
+    const pruned = await store.pruneRetention();
+    expect(pruned).toBe(3);
+    expect(db.bucketSelects()).toBe(0); // prune warmed nothing — no raw-bucket SELECT
+
+    expect(store.size()).toBe(TIMELINE_RETENTION);
+    expect(db.rowCount()).toBe(TIMELINE_RETENTION);
+    // A later query warms from the ALREADY-trimmed durable rows and sees only the newest, oldest first.
+    const posts = store.query({kinds: [1]});
+    expect(db.bucketSelects()).toBe(1);
+    expect(posts).toHaveLength(TIMELINE_RETENTION);
+    expect(posts[0]!.id).toBe(`p${TIMELINE_RETENTION + 2}`); // newest survivor
+    expect(store.has('p0')).toBe(false); // oldest 3 pruned on disk, never resurrected
+  });
+
+  it('keeps the warm RAM mirror consistent with the durable table after a prune', async () => {
+    const db = new FakeSqliteDb();
+    const store = new SqliteEventStore(db);
+    seedKind(store, 1, TIMELINE_RETENTION + 2, 'p');
+    store.query({kinds: [1]}); // warm the bucket so the mirror holds all rows
+    const selectsAfterWarm = db.bucketSelects();
+
+    await store.pruneRetention();
+    // Served straight from the (now-trimmed) mirror — no extra warming SELECT.
+    const posts = store.query({kinds: [1]});
+    expect(db.bucketSelects()).toBe(selectsAfterWarm);
+    expect(posts).toHaveLength(TIMELINE_RETENTION);
+    expect(posts.some(p => p.id === 'p0')).toBe(false); // pruned row gone from the mirror too
+    expect(store.getById('p0')).toBeUndefined();
+  });
+
+  it('propagates the prune bump through SwappableEventStore', async () => {
+    const inner = new SqliteEventStore(new FakeSqliteDb());
+    const wrap = new SwappableEventStore(inner);
+    for (let i = 0; i < TIMELINE_RETENTION + 1; i++) wrap.save(ev(`p${i}`, 1, i));
+    const v = wrap.versionOf([1]);
+    await inner.pruneRetention();
+    expect(wrap.versionOf([1])).toBeGreaterThan(v); // the on-device composition invalidates too
+  });
+
+  it('schedules the prune ~5s off the boot path, and close() cancels a pending one', () => {
+    jest.useFakeTimers();
+    try {
+      const spy = jest
+        .spyOn(SqliteEventStore.prototype, 'pruneRetention')
+        .mockResolvedValue(0);
+
+      // Fires on its own ~5s after construction — never on the critical path.
+      const store = new SqliteEventStore(new FakeSqliteDb());
+      expect(spy).not.toHaveBeenCalled();
+      jest.advanceTimersByTime(PRUNE_DELAY_MS_TEST);
+      expect(spy).toHaveBeenCalledTimes(1);
+      store.close();
+
+      // close() before the timer fires cancels it (so it can't touch a released DB handle).
+      spy.mockClear();
+      const closedEarly = new SqliteEventStore(new FakeSqliteDb());
+      closedEarly.close();
+      jest.advanceTimersByTime(PRUNE_DELAY_MS_TEST * 3);
+      expect(spy).not.toHaveBeenCalled();
+
+      spy.mockRestore();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

@@ -31,7 +31,7 @@ import {JumpButton} from '../../ui/JumpButton';
 import {useReturnToLatest} from '../../ui/useReturnToLatest';
 import {Icon} from '../../ui/icons';
 import {isSourceMuted, toggleMute} from '../../notifications/notifications';
-import {SpaceHeader, SpaceBackButton, StatusPill, ChatBubble, ChannelComposer, QuotedReply, SwipeToReply, npubFor} from './primitives';
+import {SpaceHeader, SpaceBackButton, StatusPill, ChatBubble, ChannelComposer, QuotedReply, SwipeToReply, npubFor, referencedLabel} from './primitives';
 import {shortenNpub} from '../../util/npub';
 import {BroadcastCard} from './BroadcastCard';
 import {ChannelEditorModal, type ChannelEditorEmbed} from './ChannelEditorModal';
@@ -516,7 +516,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
       return {
         id: it.id,
         pubkey: it.pubkey,
-        label: it.kind === 1111 ? 'REFERENCED COMMENT' : 'REFERENCED POST',
+        label: referencedLabel(it.kind),
         title: summary?.name?.trim() || 'Saved post',
         snippet: decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim(),
       };
@@ -524,13 +524,22 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     [savedEmbeds, onLookupEvent],
   );
   const handleSaveEmbed = (id: string, pubkey: string, kind: number): void => {
-    void saveEmbed({id, pubkey, kind}, Math.floor(Date.now() / 1000)).then(added => {
-      setSavedVersion(v => v + 1);
-      Alert.alert(added ? 'Saved to embed later' : 'Already saved');
-    });
+    void saveEmbed({id, pubkey, kind}, Math.floor(Date.now() / 1000))
+      .then(added => {
+        setSavedVersion(v => v + 1);
+        Alert.alert(added ? 'Saved to embed later' : 'Already saved');
+      })
+      .catch(() => {
+        // saveEmbed already reverted its in-memory list on a failed write — just surface it.
+        Alert.alert('Could not save', 'Please try again.');
+      });
   };
   const handleRemoveEmbed = (id: string): void => {
-    void removeEmbed(id).then(() => setSavedVersion(v => v + 1));
+    void removeEmbed(id)
+      .then(() => setSavedVersion(v => v + 1))
+      .catch(() => {
+        Alert.alert('Could not remove', 'Please try again.');
+      });
   };
   const embedSaved = (it: SavedEmbed): void => {
     let uri: string;
@@ -571,7 +580,15 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   const muteId = `grp:${groupId}`;
   const [muted, setMuted] = useState(false);
   useEffect(() => { void isSourceMuted(muteId).then(setMuted); }, [muteId]);
-  const handleMuteToggle = (): void => { void toggleMute(muteId).then(setMuted); };
+  const handleMuteToggle = (): void => {
+    void toggleMute(muteId)
+      .then(setMuted)
+      .catch(() => {
+        // toggleMute already reverted its in-memory mute-set on a failed write, and `muted` was
+        // never optimistically flipped here — just tell the user it didn't take.
+        Alert.alert('Could not update mute setting', 'Please try again.');
+      });
+  };
 
   const sendText = (raw: string): void => {
     const text = raw.trim();
@@ -985,7 +1002,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
               <ScrollView style={s.savedList}>
                 {savedEmbeds.map(it => {
                   const summary = onLookupEvent?.(it.id);
-                  const label = it.kind === 1111 ? 'REFERENCED COMMENT' : 'REFERENCED POST';
+                  const label = referencedLabel(it.kind);
                   const snippet = decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
                   return (
                     <View key={it.id} style={s.savedRow}>
