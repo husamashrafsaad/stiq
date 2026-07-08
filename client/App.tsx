@@ -48,6 +48,7 @@ import type {ReqFilter} from './src/nostr/protocol';
 import {relayBackoffMs, shouldRotateCircuit} from './src/nostr/reconnectBackoff';
 import {createFeedAndDmPlan, buildFeedFilter, FEED_KINDS, groupChatSince} from './src/nostr/subscriptionPlan';
 import {createTorRelaySocket} from './src/nostr/torSocket';
+import {torFetchText} from './src/media/torHttp';
 import {getActiveCommunityKey} from './src/blind/communityKey';
 import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, RELAY_SUPPORTS_NIP29} from './src/config';
 import {DEFAULT_TAG_POLICY} from './src/feed/tagPolicy';
@@ -997,6 +998,19 @@ function App(): React.JSX.Element {
         // Pull-to-refresh: re-run the relay's feed reconciliation. Resolves immediately when the
         // relay isn't connected yet so the spinner never hangs.
         resyncFeed: () => relay?.resyncFeed() ?? Promise.resolve(),
+        // Negotiate what the relay actually enforces: fetch its NIP-11 information document OVER TOR
+        // (never clearnet — the same onion host as the relay socket, ws(s):// → http(s)://), with
+        // the NIP-11 Accept header. Returns the parsed JSON doc for AppRuntime to fold into its
+        // RelayCapabilities; the runtime keeps its constant fallback if this throws (offline /
+        // non-JSON / older relay). Reads the live `activeRelayUrl` so it follows a community switch.
+        fetchRelayInfo: async () => {
+          const infoUrl = activeRelayUrl.replace(/^ws/, 'http');
+          const {text} = await torFetchText(manager, {
+            url: infoUrl,
+            headers: {Accept: 'application/nostr+json'},
+          });
+          return JSON.parse(text) as unknown;
+        },
       });
       runtimeRef.current = runtime;
 
@@ -1883,7 +1897,7 @@ function App(): React.JSX.Element {
         runtimeRef.current?.getChannelMessages(channelId) ?? []
       }
       groups={snapshot.groups}
-      relaySupportsNip29={RELAY_SUPPORTS_NIP29}
+      relaySupportsNip29={runtimeRef.current?.relayCapabilities().supportedNips.includes(29) ?? RELAY_SUPPORTS_NIP29}
       onCreateGroup={(meta, closed, isPrivate, broadcast) =>
         runtimeRef.current?.createGroup({name: meta.name, about: meta.about, gradient: meta.gradient, reactions: meta.reactions, closed, private: isPrivate, broadcast}) ?? Promise.resolve(null)}
       onJoinGroup={groupId => { void runtimeRef.current?.joinGroup(groupId); }}

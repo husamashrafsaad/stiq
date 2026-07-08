@@ -33,6 +33,12 @@ import {currentEpoch} from '../blind/protocol';
 import {RealBlindRsa} from '../onboarding/blindrsaReal';
 import {ENROLL_POW_DIFFICULTY} from '../config';
 import type {RelaySocket} from '../nostr/socket';
+import {
+  defaultRelayCapabilities,
+  parseRelayCapabilities,
+  type RelayCapabilities,
+} from '../nostr/capabilities';
+import {log} from '../util/log';
 import {KeyStore, type SecureStorage} from '../keys/keystore';
 import {multiGet} from '../keys/nativeKeystore';
 import {KeyRing, newSlotId, type KeySlot} from '../keys/keyRing';
@@ -366,6 +372,14 @@ export interface AppRuntimeDeps {
    * tests / non-blind builds (the write then surfaces the exhaustion as before).
    */
   drawTokensNow?: () => Promise<boolean>;
+  /**
+   * Fetch the active relay's NIP-11 information document (parsed JSON) over Tor. Provided by the
+   * host, which owns the Tor manager + the active relay URL and converts it to the http(s) NIP-11
+   * endpoint (`Accept: application/nostr+json`). The runtime calls it ONCE per relay (re)connect to
+   * negotiate {@link RelayCapabilities}; any rejection keeps the constant-derived fallback so a
+   * capability fetch never breaks connect. Absent in tests / non-Tor builds (→ fallback stands).
+   */
+  fetchRelayInfo?: () => Promise<unknown>;
 }
 
 export interface AppSnapshot {
@@ -740,6 +754,13 @@ export class AppRuntime {
 
   /** Last snapshot handed out — returned as-is while a community switch is mid-flight (see getSnapshot). */
   private _lastSnapshot: AppSnapshot | undefined;
+
+  /**
+   * The negotiated view of what the relay actually enforces (NIP-11 + stiq-capabilities). Starts as
+   * the constant-derived fallback (behaviour == today's build constants) and is refreshed once per
+   * relay (re)connect from onRelayConnected; a failed fetch keeps the last-known/fallback value.
+   */
+  private _relayCaps: RelayCapabilities = defaultRelayCapabilities();
 
   constructor(private readonly deps: AppRuntimeDeps) {
     this.outbox = new Outbox(deps.secureStorage);
@@ -1306,6 +1327,17 @@ export class AppRuntime {
   }
 
   /**
+   * The negotiated relay capabilities (what the relay actually enforces). Always defined: returns
+   * the constant-derived fallback before the first successful NIP-11 fetch, or if the relay
+   * advertises no stiq-capabilities block, so callers never special-case "unknown". Refreshed once
+   * per relay (re)connect. Currently drives the NIP-29 managed-group gate; PoW/domain-sep/kinds are
+   * intentionally NOT consumed yet (later waves).
+   */
+  relayCapabilities(): RelayCapabilities {
+    return this._relayCaps;
+  }
+
+  /**
    * The active community's shared community key (base64), or undefined for a v1/v2 community.
    * The blind-posting layer uses it to attribute posts locally while the relay stays blind; it is
    * per-community (each silo carries its own), so it re-resolves on every community switch.
@@ -1385,6 +1417,18 @@ export class AppRuntime {
     //    so without this the relay never re-streams our groups' 39002 member lists and they
     //    vanish from the UI after a reconnect/restart.
     this.resubscribeGroups();
+
+    // 4. Negotiate the relay's advertised capabilities (NIP-11 + stiq-capabilities) ONCE per
+    //    connect, so cross-process invariants (today the NIP-29 gate; later PoW/domain-sep/kinds)
+    //    come from what the relay actually enforces rather than a build constant. Fetched over Tor
+    //    by the host; on ANY failure the previous/fallback caps stand so connect is never blocked.
+    if (this.deps.fetchRelayInfo) {
+      try {
+        this._relayCaps = parseRelayCapabilities(await this.deps.fetchRelayInfo());
+      } catch (err) {
+        log.warn('caps', 'relay capability fetch failed; keeping fallback', err);
+      }
+    }
   }
 
   /**

@@ -1,0 +1,220 @@
+/**
+ * Relay capability negotiation — one runtime-held view of what the relay actually enforces.
+ *
+ * The client used to hardcode cross-process invariants (PoW difficulty, NIP-29 support, kind
+ * lists) as build constants that had to be flipped in lock-step with the relay. Instead the relay
+ * advertises them in its NIP-11 information document — the standard `supported_nips` + `limitation`
+ * fields plus a stiq-specific `stiq-capabilities` block — and the client negotiates a single
+ * {@link RelayCapabilities} view once per (re)connect (see AppRuntime.onRelayConnected).
+ *
+ * Everything here PARSES DEFENSIVELY: every field degrades to a build-constant fallback and NOTHING
+ * ever throws on a malformed/absent document. That is what makes this safe to ship AHEAD of any
+ * relay that advertises the block — an older relay (or a failed fetch) yields the constant fallback,
+ * byte-for-byte today's behaviour, with no coordinated flip.
+ *
+ * This module is a LEAF: it imports only build constants and the contract kind lists, never a Tor
+ * transport or app state, so it stays trivially unit-testable. The host supplies the HTTP-over-Tor
+ * getter (see `fetchRelayCapabilities`); the anonymity-critical fetch lives at that call site.
+ */
+import {DM_POW_DIFFICULTY, ENROLL_POW_DIFFICULTY, RELAY_SUPPORTS_NIP29} from '../config';
+import {GROUP_KINDS, SUBSCRIBED_KINDS} from '../contracts';
+
+export interface RelayCapabilities {
+  /** stiq-capabilities schema version (0 when the block is absent). */
+  schemaVersion: number;
+  /** NIP-13 PoW bits the relay requires on an enroll (kind 9020) mailbox request. */
+  enrollPow: number;
+  /** NIP-13 PoW bits the relay requires on a DM gift wrap (kind 1059). */
+  dmPow: number;
+  /** Hard-enforced protocol switches the relay applies. */
+  enforcedFlags: {
+    /** Content kinds must carry a valid blind token (relay is author-blind). */
+    blindRequired: boolean;
+    /** Private-group reads require a read-auth token. */
+    privateGroupReadAuth: boolean;
+    /** Token weight pricing: bytes charged per token (0 = pricing off). */
+    bytesPerToken: number;
+  };
+  /** Fingerprints of the relay's purpose keys (base64/hex), when advertised. */
+  purposeKeyFingerprints: {
+    posting?: string;
+    binding?: string;
+    read?: string;
+  };
+  /** Kinds the relay accepts (advertised allow-list, else the client's own kind union). */
+  allowedKinds: number[];
+  /** Standard NIP-11 `limitation` sub-fields the client cares about. */
+  limitation: {
+    maxContentLength?: number;
+    maxEventTags?: number;
+    maxLimit?: number;
+  };
+  /** NIP-11 `supported_nips` (negotiated; drives the NIP-29 managed-group gate). */
+  supportedNips: number[];
+}
+
+/** Every kind the client publishes or ingests, de-duplicated — the fallback allow-list. */
+const CLIENT_KINDS: number[] = Array.from(new Set([...SUBSCRIBED_KINDS, ...GROUP_KINDS]));
+
+/**
+ * RelayCapabilities built purely from this build's constants — the fallback returned when the relay
+ * advertises no `stiq-capabilities` block (older relay) or the NIP-11 fetch fails. Ships safely
+ * ahead of the relay: byte-for-byte today's behaviour (NIP-29 gate = RELAY_SUPPORTS_NIP29, PoW =
+ * the config constants, token pricing off, allow-list = the client's own kind union).
+ */
+export function defaultRelayCapabilities(): RelayCapabilities {
+  return {
+    schemaVersion: 0,
+    enrollPow: ENROLL_POW_DIFFICULTY,
+    dmPow: DM_POW_DIFFICULTY,
+    enforcedFlags: {
+      blindRequired: false,
+      privateGroupReadAuth: false,
+      bytesPerToken: 0,
+    },
+    purposeKeyFingerprints: {},
+    allowedKinds: [...CLIENT_KINDS],
+    limitation: {},
+    supportedNips: RELAY_SUPPORTS_NIP29 ? [29] : [],
+  };
+}
+
+// ── Defensive readers (missing/malformed → fallback, never throw) ──────────────────────────────
+
+function isObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+/** A finite number, else the fallback. Rejects NaN, strings, booleans, objects. */
+function numOr(v: unknown, fallback: number): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+function boolOr(v: unknown, fallback: boolean): boolean {
+  return typeof v === 'boolean' ? v : fallback;
+}
+
+/** A non-empty string, else undefined. */
+function strOrUndef(v: unknown): string | undefined {
+  return typeof v === 'string' && v.length > 0 ? v : undefined;
+}
+
+/** Filter to finite numbers, or undefined when the value is not an array. */
+function numArrayOrUndef(v: unknown): number[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  return v.filter((n): n is number => typeof n === 'number' && Number.isFinite(n));
+}
+
+/** Extract supported_nips from a parsed NIP-11 relay information document. */
+export function parseSupportedNips(doc: unknown): number[] {
+  if (!isObject(doc)) return [];
+  const nips = doc.supported_nips;
+  if (!Array.isArray(nips)) return [];
+  return nips.filter((n): n is number => typeof n === 'number');
+}
+
+/** Whether a NIP-11 document advertises NIP-29. */
+export function supportsNip29(doc: unknown): boolean {
+  return parseSupportedNips(doc).includes(29);
+}
+
+/** Parse the standard NIP-11 `limitation` object (only the fields the client uses). */
+function parseLimitation(v: unknown): RelayCapabilities['limitation'] {
+  if (!isObject(v)) return {};
+  const out: RelayCapabilities['limitation'] = {};
+  if (typeof v.max_content_length === 'number' && Number.isFinite(v.max_content_length)) {
+    out.maxContentLength = v.max_content_length;
+  }
+  if (typeof v.max_event_tags === 'number' && Number.isFinite(v.max_event_tags)) {
+    out.maxEventTags = v.max_event_tags;
+  }
+  if (typeof v.max_limit === 'number' && Number.isFinite(v.max_limit)) {
+    out.maxLimit = v.max_limit;
+  }
+  return out;
+}
+
+/**
+ * Parse a fetched NIP-11 information document into a {@link RelayCapabilities}. Starts from the
+ * constant fallback and overlays whatever the document actually advertises; every field degrades
+ * gracefully so a malformed or partial document can never throw and never regresses below today's
+ * behaviour. Accepts either the hyphen (`stiq-capabilities`) or underscore (`stiq_capabilities`)
+ * spelling of the stiq block.
+ */
+export function parseRelayCapabilities(doc: unknown): RelayCapabilities {
+  const caps = defaultRelayCapabilities();
+  if (!isObject(doc)) return caps;
+
+  // Standard NIP-11: supported_nips (drives the NIP-29 gate). Keep the constant fallback when the
+  // relay advertises nothing, so the gate is unchanged until a relay actually lists its NIPs.
+  const nips = parseSupportedNips(doc);
+  if (nips.length > 0) caps.supportedNips = nips;
+
+  // Standard NIP-11: limitation object.
+  caps.limitation = parseLimitation(doc.limitation);
+
+  // stiq-capabilities block (either spelling). Absent/malformed → the constant fallback stands.
+  const stiq = doc['stiq-capabilities'] ?? doc['stiq_capabilities'];
+  if (isObject(stiq)) {
+    caps.schemaVersion = numOr(stiq.schema_version, caps.schemaVersion);
+    caps.enrollPow = numOr(stiq.enroll_pow, caps.enrollPow);
+    caps.dmPow = numOr(stiq.dm_pow, caps.dmPow);
+
+    if (isObject(stiq.enforced)) {
+      const enforced = stiq.enforced;
+      caps.enforcedFlags = {
+        blindRequired: boolOr(enforced.blind_required, caps.enforcedFlags.blindRequired),
+        privateGroupReadAuth: boolOr(
+          enforced.private_group_read_auth,
+          caps.enforcedFlags.privateGroupReadAuth,
+        ),
+        bytesPerToken: numOr(enforced.bytes_per_token, caps.enforcedFlags.bytesPerToken),
+      };
+    }
+
+    if (isObject(stiq.purpose_key_fingerprints)) {
+      const fps = stiq.purpose_key_fingerprints;
+      caps.purposeKeyFingerprints = {
+        posting: strOrUndef(fps.posting),
+        binding: strOrUndef(fps.binding),
+        read: strOrUndef(fps.read),
+      };
+    }
+
+    const allowed = numArrayOrUndef(stiq.allowed_kinds);
+    if (allowed) caps.allowedKinds = allowed;
+  }
+
+  return caps;
+}
+
+/**
+ * Fetch + parse the relay's capabilities via an injected NIP-11 getter (the host supplies the
+ * HTTP-over-Tor transport — see AppRuntimeDeps.fetchRelayInfo). Any error — offline, non-JSON,
+ * malformed — resolves to the constant fallback, so a capability fetch can never break connect.
+ */
+export async function fetchRelayCapabilities(
+  getNip11: () => Promise<unknown>,
+): Promise<RelayCapabilities> {
+  try {
+    return parseRelayCapabilities(await getNip11());
+  } catch {
+    return defaultRelayCapabilities();
+  }
+}
+
+/**
+ * Fetch the relay's NIP-11 document via an injected getter and report NIP-29 support. The getter
+ * is injected because reaching the onion relay requires an HTTP-over-Tor transport supplied by the
+ * host; returns false (capability absent) on any error. Kept for back-compat with the original
+ * `channels/groups` API (which now re-exports it).
+ */
+export async function fetchRelaySupportsNip29(
+  getNip11: () => Promise<unknown>,
+): Promise<boolean> {
+  try {
+    return supportsNip29(await getNip11());
+  } catch {
+    return false;
+  }
+}

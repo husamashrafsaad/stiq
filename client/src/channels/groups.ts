@@ -598,31 +598,7 @@ function _buildSummaries(
 }
 
 // ── NIP-11 capability gate ────────────────────────────────────────────────────────────────
-
-/** Extract supported_nips from a parsed NIP-11 relay information document. */
-export function parseSupportedNips(doc: unknown): number[] {
-  if (!doc || typeof doc !== 'object') return [];
-  const nips = (doc as {supported_nips?: unknown}).supported_nips;
-  if (!Array.isArray(nips)) return [];
-  return nips.filter((n): n is number => typeof n === 'number');
-}
-
-/** Whether a NIP-11 document advertises NIP-29. */
-export function supportsNip29(doc: unknown): boolean {
-  return parseSupportedNips(doc).includes(29);
-}
-
-/**
- * Fetch the relay's NIP-11 document via an injected getter and report NIP-29 support. The getter
- * is injected because reaching the onion relay requires an HTTP-over-Tor transport supplied by
- * the host; returns false (capability absent) on any error.
- */
-export async function fetchRelaySupportsNip29(
-  getNip11: () => Promise<unknown>,
-): Promise<boolean> {
-  try {
-    return supportsNip29(await getNip11());
-  } catch {
-    return false;
-  }
-}
+// The NIP-11 capability parsing moved to `nostr/capabilities.ts`, where it was generalised into the
+// full RelayCapabilities negotiation. These thin re-exports keep existing importers (this module's
+// tests, and any NIP-29 gate reader) resolving them from `channels/groups` unchanged.
+export {parseSupportedNips, supportsNip29, fetchRelaySupportsNip29} from '../nostr/capabilities';
