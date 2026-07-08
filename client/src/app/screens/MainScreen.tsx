@@ -324,6 +324,9 @@ export interface MainScreenProps {
   onReportPost?: (postId: string, authorPubkey: string) => void;
   /** Mute an author locally (device-only; filters their content, publishes nothing). */
   onMuteAuthor?: (authorPubkey: string) => void;
+  /** Spend a read-token to unlock a locked post's content epoch (C7 content-encryption meter; ships
+   *  dark — no feed item is ever locked until content encryption is live). */
+  onUnlockContent?: (epoch: number) => void;
   /** Moderator: lock/unlock a thread (no new comments while locked). */
   onModeratorLock?: (postId: string, authorPubkey: string, lock: boolean) => void;
   /** Moderator: re-tag a post's type label. */
@@ -467,6 +470,7 @@ export function MainScreen({
   onToggleBookmark,
   onReportPost,
   onMuteAuthor,
+  onUnlockContent,
   onModeratorLock,
   onModeratorRetag,
   onModeratorPin,
@@ -1511,6 +1515,7 @@ export function MainScreen({
             onToggleBookmark={onToggleBookmark}
             onReportPost={onReportPost}
             onMuteAuthor={onMuteAuthor}
+            onUnlockContent={onUnlockContent}
           />
           <JumpButton
             visible={feedScroll.showJump}

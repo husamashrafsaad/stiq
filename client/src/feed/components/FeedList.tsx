@@ -40,6 +40,9 @@ export interface FeedListProps {
   onReportPost?: (postId: string, authorPubkey: string) => void;
   /** Mute this author LOCALLY (device-only; publishes nothing). Threaded to each card's ⋯ menu. */
   onMuteAuthor?: (authorPubkey: string) => void;
+  /** Spend a read-token to unlock a locked post's content epoch (C7; ships dark — no item is locked
+   *  until content encryption is live). Wired to a card only when it is locked with a known epoch. */
+  onUnlockContent?: (epoch: number) => void;
   header?: React.ReactElement | null;
   footer?: React.ReactElement | null;
   /** Pull-to-refresh: whether the resync spinner is showing. */
@@ -77,7 +80,7 @@ function FeedSkeleton(): React.JSX.Element {
 }
 
 export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function FeedList(
-  {items, labels = DEFAULT_LABELS, sendStatus, sendReasons, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onEndReached, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, onMuteAuthor, header, footer, refreshing, onRefresh, connection},
+  {items, labels = DEFAULT_LABELS, sendStatus, sendReasons, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onEndReached, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, onMuteAuthor, onUnlockContent, header, footer, refreshing, onRefresh, connection},
   ref,
 ): React.JSX.Element {
   const bookmarkedSet = useMemo(() => new Set(bookmarkedPostIds), [bookmarkedPostIds]);
@@ -111,8 +114,13 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       onToggleBookmark={onToggleBookmark ? () => onToggleBookmark(item.id) : undefined}
       onReportPost={onReportPost ? () => onReportPost(item.id, item.authorPubkey) : undefined}
       onMuteAuthor={onMuteAuthor ? () => onMuteAuthor(item.authorPubkey) : undefined}
+      onUnlockContent={
+        onUnlockContent && item.locked && item.lockedEpoch !== undefined
+          ? () => onUnlockContent(item.lockedEpoch!)
+          : undefined
+      }
     />
-  ), [bookmarkedSet, labels, sendStatus, sendReasons, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, onToggleBookmark, onReportPost, onMuteAuthor]);
+  ), [bookmarkedSet, labels, sendStatus, sendReasons, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, onToggleBookmark, onReportPost, onMuteAuthor, onUnlockContent]);
 
   return (
     <FlatList

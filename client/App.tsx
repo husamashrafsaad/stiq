@@ -248,6 +248,12 @@ function App(): React.JSX.Element {
   const freshBridgesRef = useRef<string[]>([]);
   // Set during setup() — closes the current relay socket so startRelay() reconnects to the new URL.
   const forceRelayReconnectRef = useRef<((newUrl: string) => void) | null>(null);
+  // Set during startRelay() — spends a read-token over a fresh dedicated Tor socket to unlock a
+  // locked post's content epoch (C7 content-encryption meter). SHIPS DARK: no feed item is ever
+  // locked until the relay advertises content encryption AND the organizer seals posts, so this is
+  // never invoked today. Mirrors the doDrawTokens bridge (the connect factory + active relay live
+  // inside the relay effect, not the render scope).
+  const unlockContentRef = useRef<((epoch: number) => Promise<boolean>) | null>(null);
   // Set during setup() — reconnect the feed relay to the now-ACTIVE community, restarting the Tor
   // daemon first if that community's onion client-auth key isn't loaded (a plain socket bounce can't
   // reach an onion whose credential the running daemon was never started with). Used by the community/
@@ -1324,6 +1330,19 @@ function App(): React.JSX.Element {
       // The runtime forces a draw through this when a write finds the wallet empty (invisible retry).
       doDrawTokens = () => drawTokens(true);
 
+      // Read-meter unlock bridge (C7, ships dark): the tapped locked-post affordance calls this to
+      // spend a read-token and unlock its content epoch over a FRESH dedicated Tor socket (same
+      // isolation as the token draw). The runtime owns the draw+unlock+persist flow; here we only
+      // supply the connect factory bound to the ACTIVE relay, snapshotted so a mid-flight community
+      // switch can't redirect the unlock to the wrong onion. Inert today — nothing is ever locked.
+      unlockContentRef.current = (epoch: number): Promise<boolean> => {
+        const relayUrl = activeRelayUrl;
+        if (getActiveCommunityKey() == null || !relayUrl) return Promise.resolve(false);
+        const connect = (): ReturnType<typeof createTorRelaySocket> =>
+          createTorRelaySocket(manager, relayUrl);
+        return runtime.unlockContentEpoch(connect, epoch).then(r => r.ok).catch(() => false);
+      };
+
       // Open the relay WebSocket through Tor and auto-retry if the socket closes.
       // The relay WS can fail during bootstrap (TorService broadcasts STATUS_ON when SOCKS
       // is ready, before 100% consensus is loaded) — the retry fires after Tor is fully up.
@@ -2026,6 +2045,7 @@ function App(): React.JSX.Element {
         void runtimeRef.current?.moderatorPin(postId, pin, authorPubkey);
       }}
       onMuteAuthor={pk => { void runtimeRef.current?.muteAuthor(pk); }}
+      onUnlockContent={epoch => { void unlockContentRef.current?.(epoch); }}
       onBlockUser={pubkey => { void runtimeRef.current?.moderatorHideUser(pubkey); }}
       onUnblockUser={pubkey => { void runtimeRef.current?.moderatorUnhideUser(pubkey); }}
       isUserBlocked={pubkey => runtimeRef.current?.isUserBlocked(pubkey) ?? false}

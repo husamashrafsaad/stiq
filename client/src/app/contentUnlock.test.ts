@@ -1,0 +1,248 @@
+/**
+ * C7 content-encryption READ METER — the population loop wired into AppRuntime (SHIPS DARK).
+ *
+ * Proves:
+ *  • DORMANT (fallback caps, flag OFF): unlockContentEpoch is a no-op — no read draw, no organizer
+ *    round-trip, no content key set, _writeEpoch never advances; and posts publish PLAINTEXT.
+ *  • ACTIVE (relay advertises enforced.content_encryption): unlockContentEpoch spends/draws a read
+ *    token, runs runReadUnlock, sets + PERSISTS the epoch key (loadContentKeys round-trips), emits.
+ *
+ * Uses the same in-memory enrollment harness as capabilityConsumers.test.ts, and mocks the Tor
+ * round-trips (runReadUnlock / runTokenDraw) exactly as the existing blind tests do.
+ */
+import {AppRuntime} from './AppRuntime';
+import * as readUnlockMod from '../blind/readUnlock';
+import * as drawMod from '../blind/drawExchange';
+import {InMemorySecureStorage} from '../keys/keystore';
+import {KeyRing} from '../keys/keyRing';
+import {InMemoryEventStore, SwappableEventStore, type EventStore} from '../nostr/store';
+import {Enrollment, type Session} from '../onboarding/enrollment';
+import {MockBlindRsa} from '../onboarding/blindrsa';
+import {communityId} from '../communities/communityStore';
+import {EpochWallet, walletKeyFingerprint} from '../blind/wallet';
+import {ReadWallet} from '../blind/readWallet';
+import {isSealedContent} from '../blind/blindPost';
+import {
+  mintContentKey,
+  hasContentEpochKey,
+  getContentEpochKey,
+  getWriteContentKey,
+  clearActiveContentKeys,
+  loadContentKeys,
+  setContentKeyStorage,
+} from '../blind/contentKey';
+import {setBytesPerToken} from '../blind/tokenCost';
+import type {Community} from '../onboarding/community';
+import {getPublicKey, type Event} from 'nostr-tools/pure';
+
+const identityHash = async (d: Uint8Array) => d;
+const RELAY = `ws://${'a'.repeat(56)}.onion`;
+const CK = Buffer.from(new Uint8Array(32).fill(3)).toString('base64');
+const ORG_SK = new Uint8Array(32).fill(11);
+const ORG_PUB = getPublicKey(ORG_SK);
+const ISSUER = 'aXNz';
+const ISSUER_FP = walletKeyFingerprint(ISSUER);
+
+const v3 = (): Community => ({relayUrl: RELAY, issuerPublicKey: ISSUER, organizerPubkey: ORG_PUB, communityKey: CK});
+
+async function makeSession(): Promise<Session> {
+  const {enrollment} = await Enrollment.begin(v3(), new MockBlindRsa(), 'STIQ-TEST-0001');
+  const result = await enrollment.complete('stiq:cred-resp:1;AQIDBA==');
+  if (!result.ok) throw new Error('enrollment failed in setup');
+  return result.session;
+}
+
+function newRuntime(relayInfo: () => unknown) {
+  const secure = new InMemorySecureStorage();
+  const stores = new Map<string, EventStore>();
+  const makeStore = async (cid: string | null): Promise<EventStore> => {
+    const key = cid ?? '__none__';
+    let store = stores.get(key);
+    if (!store) {
+      store = new InMemoryEventStore();
+      stores.set(key, store);
+    }
+    return store;
+  };
+  const published: Event[] = [];
+  const runtime = new AppRuntime({
+    secureStorage: secure,
+    store: new SwappableEventStore(new InMemoryEventStore()),
+    createStore: makeStore,
+    hash: identityHash,
+    autoLockMs: 60_000,
+    publish: async (e: Event) => {
+      published.push(e);
+      return {accepted: true, message: 'ok'};
+    },
+    fetchRelayInfo: async () => relayInfo(),
+  });
+  return {runtime, secure, published};
+}
+
+async function slotIdFor(secure: InMemorySecureStorage): Promise<string> {
+  const ring = new KeyRing(secure);
+  return (await ring.getActiveSlotId()) ?? communityId(RELAY);
+}
+
+/** Seed the active community's POSTING wallet so a real post can spend a token. */
+async function seedPostWallet(secure: InMemorySecureStorage, n = 5): Promise<void> {
+  const wallet = new EpochWallet(secure, await slotIdFor(secure), ISSUER_FP);
+  await wallet.add(0, Array.from({length: n}, () => ({token: new Uint8Array(32), sig: new Uint8Array(32)})));
+}
+
+/** Seed the active account's READ wallet (unbound, matching the runtime's rk-less read wallet). */
+async function seedReadWallet(secure: InMemorySecureStorage, n = 3): Promise<void> {
+  const wallet = new ReadWallet(secure, await slotIdFor(secure));
+  await wallet.add(0, Array.from({length: n}, () => ({token: new Uint8Array(8), sig: new Uint8Array(4)})));
+}
+
+async function enrolled(relayInfo: () => unknown) {
+  const h = newRuntime(relayInfo);
+  await h.runtime.init();
+  await h.runtime.completeEnrollment(await makeSession(), '1234', '9999');
+  expect(await h.runtime.submitPin('1234')).toBe('unlocked');
+  return h;
+}
+
+const capsDoc = (stiq: Record<string, unknown>) => ({'stiq-capabilities': stiq});
+const ON = capsDoc({enforced: {content_encryption: true}});
+const noConnect = () => ({}) as never; // runReadUnlock/runTokenDraw are mocked → connect unused
+
+afterEach(() => {
+  jest.restoreAllMocks();
+  setBytesPerToken(0);
+  clearActiveContentKeys();
+  setContentKeyStorage(null);
+});
+
+describe('unlockContentEpoch — DORMANT at fallback caps (flag OFF, ships dark)', () => {
+  it('is a no-op: no read draw, no unlock round-trip, no content key, _writeEpoch untouched', async () => {
+    const {runtime} = await enrolled(() => ({})); // relay advertises nothing → contentEncryption false
+    await runtime.onRelayConnected();
+    const unlockSpy = jest.spyOn(readUnlockMod, 'runReadUnlock');
+    const drawSpy = jest.spyOn(drawMod, 'runTokenDraw');
+
+    const res = await runtime.unlockContentEpoch(noConnect, 5);
+
+    expect(res).toEqual({ok: false, error: 'content encryption not enabled'});
+    expect(unlockSpy).not.toHaveBeenCalled();
+    expect(drawSpy).not.toHaveBeenCalled();
+    expect(hasContentEpochKey(5)).toBe(false);
+    expect(getWriteContentKey()).toBeNull(); // write side never activated → posts stay plaintext
+    runtime.dispose();
+  });
+
+  it('posts publish PLAINTEXT while the flag is off (byte-identical dark behaviour)', async () => {
+    const {runtime, secure, published} = await enrolled(() => ({}));
+    await runtime.onRelayConnected();
+    await seedPostWallet(secure);
+    published.length = 0;
+
+    await expect(runtime.post('hello world')).resolves.toBeUndefined();
+    const note = published.find(e => e.kind === 1)!;
+    expect(note).toBeDefined();
+    // Blind (throwaway-signed, carries a token) but the BODY is plaintext — not sealed under a
+    // content epoch key. No ['encrypted','nip44'] / ['ke'] tags.
+    expect(note.tags.some(t => t[0] === 'stiq_token')).toBe(true);
+    expect(isSealedContent(note)).toBe(false);
+    expect(note.tags.some(t => t[0] === 'ke')).toBe(false);
+    expect(note.content).toContain('hello world');
+    runtime.dispose();
+  });
+});
+
+describe('unlockContentEpoch — ACTIVE when the relay advertises content encryption (flag ON)', () => {
+  it('spends a seeded read token, runs runReadUnlock, sets + persists the epoch key, and emits', async () => {
+    const {runtime, secure} = await enrolled(() => ON);
+    await runtime.onRelayConnected(); // negotiate caps → contentEncryption true
+    await seedReadWallet(secure); // wallet has read tokens → spend path (no draw)
+
+    const key = mintContentKey();
+    const unlockSpy = jest
+      .spyOn(readUnlockMod, 'runReadUnlock')
+      .mockResolvedValue({ok: true, epoch: 9, key});
+    const drawSpy = jest.spyOn(drawMod, 'runTokenDraw');
+
+    // Observe the emit: subscribe fires once immediately, then again on the unlock's emit().
+    let emits = 0;
+    const unsub = runtime.subscribe(() => {
+      emits++;
+    });
+    emits = 0;
+
+    const res = await runtime.unlockContentEpoch(noConnect, 9);
+
+    expect(res).toEqual({ok: true});
+    expect(drawSpy).not.toHaveBeenCalled(); // seeded wallet → no draw needed
+    expect(unlockSpy).toHaveBeenCalledWith(
+      expect.objectContaining({organizerPubkey: ORG_PUB, epoch: 9}),
+    );
+    // The unlocked key is cached in-memory for the synchronous feed decrypt path.
+    expect(hasContentEpochKey(9)).toBe(true);
+    expect(getContentEpochKey(9)).toEqual(key);
+    expect(emits).toBeGreaterThanOrEqual(1); // feed re-render fired
+
+    // PERSISTED (content-key storage was wired at init): a fresh hydrate round-trips the key.
+    clearActiveContentKeys();
+    expect(hasContentEpochKey(9)).toBe(false);
+    await loadContentKeys(await slotIdFor(secure));
+    expect(getContentEpochKey(9)).toEqual(key);
+
+    unsub();
+    runtime.dispose();
+  });
+
+  it('draws a read batch over Tor when the wallet is empty, then unlocks', async () => {
+    const {runtime} = await enrolled(() => ON);
+    await runtime.onRelayConnected();
+    // Read wallet empty → unlockContentEpoch must draw a purpose:'read' batch first.
+    const drawSpy = jest
+      .spyOn(drawMod, 'runTokenDraw')
+      .mockResolvedValue({ok: true, tokens: [{token: new Uint8Array(8), sig: new Uint8Array(4)}]});
+    const key = mintContentKey();
+    const unlockSpy = jest
+      .spyOn(readUnlockMod, 'runReadUnlock')
+      .mockResolvedValue({ok: true, epoch: 3, key});
+
+    const res = await runtime.unlockContentEpoch(noConnect, 3);
+
+    expect(res).toEqual({ok: true});
+    expect(drawSpy).toHaveBeenCalledWith(expect.objectContaining({purpose: 'read'}));
+    expect(unlockSpy).toHaveBeenCalledTimes(1);
+    expect(getContentEpochKey(3)).toEqual(key);
+    runtime.dispose();
+  });
+
+  it('surfaces the unlock error and stores nothing when runReadUnlock fails', async () => {
+    const {runtime, secure} = await enrolled(() => ON);
+    await runtime.onRelayConnected();
+    await seedReadWallet(secure);
+    jest
+      .spyOn(readUnlockMod, 'runReadUnlock')
+      .mockResolvedValue({ok: false, error: 'the organizer did not respond in time', timedOut: true});
+
+    const res = await runtime.unlockContentEpoch(noConnect, 2);
+
+    expect(res.ok).toBe(false);
+    expect(res.error).toMatch(/organizer/);
+    expect(hasContentEpochKey(2)).toBe(false);
+    runtime.dispose();
+  });
+
+  it('is idempotent: a re-unlock of an already-open epoch spends no token', async () => {
+    const {runtime, secure} = await enrolled(() => ON);
+    await runtime.onRelayConnected();
+    await seedReadWallet(secure);
+    const key = mintContentKey();
+    const unlockSpy = jest
+      .spyOn(readUnlockMod, 'runReadUnlock')
+      .mockResolvedValue({ok: true, epoch: 6, key});
+
+    expect((await runtime.unlockContentEpoch(noConnect, 6)).ok).toBe(true);
+    // Second call short-circuits on hasContentEpochKey — no second round-trip.
+    expect((await runtime.unlockContentEpoch(noConnect, 6)).ok).toBe(true);
+    expect(unlockSpy).toHaveBeenCalledTimes(1);
+    runtime.dispose();
+  });
+});

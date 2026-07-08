@@ -19,7 +19,7 @@ describe('parseRelayCapabilities', () => {
         schema_version: 3,
         enroll_pow: 16,
         dm_pow: 22,
-        enforced: {blind_required: true, private_group_read_auth: true, bytes_per_token: 256},
+        enforced: {blind_required: true, private_group_read_auth: true, bytes_per_token: 256, content_encryption: true},
         purpose_key_fingerprints: {posting: 'aaa', binding: 'bbb', read: 'ccc'},
         allowed_kinds: [1, 7, 1111],
       },
@@ -32,6 +32,7 @@ describe('parseRelayCapabilities', () => {
       blindRequired: true,
       privateGroupReadAuth: true,
       bytesPerToken: 256,
+      contentEncryption: true,
     });
     expect(caps.purposeKeyFingerprints).toEqual({posting: 'aaa', binding: 'bbb', read: 'ccc'});
     expect(caps.allowedKinds).toEqual([1, 7, 1111]);
@@ -61,6 +62,8 @@ describe('parseRelayCapabilities', () => {
     expect(caps.enforcedFlags.bytesPerToken).toBe(0);
     expect(caps.enforcedFlags.blindRequired).toBe(false);
     expect(caps.enforcedFlags.privateGroupReadAuth).toBe(false);
+    // C7 read meter ships dark: absent block → contentEncryption false (subsystem inert).
+    expect(caps.enforcedFlags.contentEncryption).toBe(false);
     expect(caps.purposeKeyFingerprints).toEqual({});
     expect(caps.allowedKinds).toEqual(def.allowedKinds);
     // supported_nips WAS advertised (and omits 29) → honoured over the constant.
@@ -118,6 +121,30 @@ describe('parseRelayCapabilities', () => {
       expect(() => parseRelayCapabilities(bad)).not.toThrow();
       expect(parseRelayCapabilities(bad)).toEqual(defaultRelayCapabilities());
     }
+  });
+
+  describe('C7 content-encryption read-meter flag (SHIPS DARK)', () => {
+    it('defaults OFF in the constant fallback so the whole subsystem is inert', () => {
+      expect(defaultRelayCapabilities().enforcedFlags.contentEncryption).toBe(false);
+    });
+
+    it('activates only when the relay explicitly advertises enforced.content_encryption: true', () => {
+      expect(
+        parseRelayCapabilities({'stiq-capabilities': {enforced: {content_encryption: true}}})
+          .enforcedFlags.contentEncryption,
+      ).toBe(true);
+    });
+
+    it('stays OFF for a malformed value or an enforced block that omits it', () => {
+      expect(
+        parseRelayCapabilities({'stiq-capabilities': {enforced: {content_encryption: 'yes'}}})
+          .enforcedFlags.contentEncryption,
+      ).toBe(false);
+      expect(
+        parseRelayCapabilities({'stiq-capabilities': {enforced: {blind_required: true}}})
+          .enforcedFlags.contentEncryption,
+      ).toBe(false);
+    });
   });
 });
 

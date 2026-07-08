@@ -67,6 +67,11 @@ export interface PostCardProps {
   onReportPost?: () => void;
   /** Mute this post's author. Optional — falls back to a no-op that just closes the sheet. */
   onMuteAuthor?: () => void;
+  /** Spend a read-token to unlock this post's sealed content epoch (C7 content-encryption meter).
+   *  Present only for a `locked` item with a known epoch; SHIPS DARK — no item is ever locked until
+   *  the relay advertises content encryption AND the organizer seals posts, so this never renders
+   *  today. Tapping the members-only placeholder invokes it. */
+  onUnlockContent?: () => void;
 }
 
 export const PostCard = React.memo(function PostCard({
@@ -86,6 +91,7 @@ export const PostCard = React.memo(function PostCard({
   onToggleBookmark,
   onReportPost,
   onMuteAuthor,
+  onUnlockContent,
 }: PostCardProps): React.JSX.Element {
   const labelMeta = item.label ? labelMetaFor(item.label, labels) : null;
   const [menuOpen, setMenuOpen] = useState(false);
@@ -105,7 +111,7 @@ export const PostCard = React.memo(function PostCard({
   };
 
   const hasSpecialBody =
-    Boolean(item.voice) || Boolean(item.contentWarning && !cwRevealed);
+    Boolean(item.locked) || Boolean(item.voice) || Boolean(item.contentWarning && !cwRevealed);
   const isTweet = !item.title && !hasSpecialBody && item.content.length <= TWEET_MAX_CHARS;
   const voted = item.myVote === 'up';
   const scoreText = item.score > 0 ? `+${item.score}` : `${item.score}`;
@@ -116,6 +122,20 @@ export const PostCard = React.memo(function PostCard({
 
   // ── Shared body renderer (voice / poll / content-warning / rich text) ──
   const renderBody = useCallback((numberOfLines?: number, textStyle?: object): React.ReactNode => {
+    // Members-only sealed body (C7): the plaintext is withheld until this device spends a read-token
+    // to unlock its content epoch. Show a tappable placeholder instead of the (empty) body. Ships
+    // dark — no item carries `locked` until content encryption is live, so this branch never renders.
+    if (item.locked) {
+      return (
+        <Pressable style={s.lockedBanner} onPress={onUnlockContent} disabled={!onUnlockContent}>
+          <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
+            <Icon name="🔒" size={14} />
+            <Text style={s.lockedLabel}>Members-only content</Text>
+          </View>
+          {onUnlockContent ? <Text style={s.lockedTap}>Tap to unlock</Text> : null}
+        </Pressable>
+      );
+    }
     if (item.contentWarning && !cwRevealed) {
       return (
         <Pressable style={s.cwBanner} onPress={() => setCwRevealed(true)}>
@@ -139,7 +159,7 @@ export const PostCard = React.memo(function PostCard({
         onOpenNostrPost={onOpenNostrPost}
       />
     );
-  }, [item, cwRevealed, onLookupEvent, onOpenNostrPost]);
+  }, [item, cwRevealed, onLookupEvent, onOpenNostrPost, onUnlockContent]);
 
   // ── Shared footer pieces ──
   const votePill = (
@@ -424,6 +444,20 @@ const s = StyleSheet.create({
   },
   cwLabel: {fontSize: 13, fontWeight: '600', color: colors.textSecondary},
   cwTap: {fontSize: 11.5, color: colors.textMuted, marginTop: 2, fontWeight: '400'},
+
+  // ── Members-only sealed body (C7 content-encryption read meter; ships dark) ──
+  lockedBanner: {
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderLeftWidth: 3,
+    borderLeftColor: colors.accent,
+  },
+  lockedLabel: {fontSize: 13, fontWeight: '600', color: colors.textSecondary},
+  lockedTap: {fontSize: 11.5, color: colors.accent, marginTop: 2, fontWeight: '500'},
 
   // ── Action sheet ──
   sheetBack: {flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end'},

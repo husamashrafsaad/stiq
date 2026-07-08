@@ -34,6 +34,16 @@ export interface RelayCapabilities {
     privateGroupReadAuth: boolean;
     /** Token weight pricing: bytes charged per token (0 = pricing off). */
     bytesPerToken: number;
+    /**
+     * Content-encryption read meter (C7) is live: the relay advertises that community posts may be
+     * sealed under a rotating content epoch key and read via the blind read-token meter. This is the
+     * SINGLE MASTER SWITCH for the whole read-meter subsystem in the client: every C7 activation
+     * (read-token draws, {@link AppRuntime.unlockContentEpoch}, the locked-body tap affordance) is
+     * gated on this flag being true. DEFAULT false — with today's fallback caps the entire subsystem
+     * is inert and behaviour is byte-identical (posts publish PLAINTEXT, no read draws, no locked
+     * items). It can only turn on once a relay advertises `enforced.content_encryption: true`.
+     */
+    contentEncryption: boolean;
   };
   /** Fingerprints of the relay's purpose keys (base64/hex), when advertised. */
   purposeKeyFingerprints: {
@@ -106,6 +116,10 @@ export function defaultRelayCapabilities(): RelayCapabilities {
       blindRequired: false,
       privateGroupReadAuth: false,
       bytesPerToken: 0,
+      // Content-encryption read meter OFF by default: the C7 subsystem ships dark until a relay
+      // advertises the capability. See the field doc — this is the master gate that keeps posts
+      // plaintext and the read meter dormant with today's fallback caps.
+      contentEncryption: false,
     },
     purposeKeyFingerprints: {},
     allowedKinds: [...CLIENT_KINDS],
@@ -204,6 +218,9 @@ export function parseRelayCapabilities(doc: unknown): RelayCapabilities {
           caps.enforcedFlags.privateGroupReadAuth,
         ),
         bytesPerToken: numOr(enforced.bytes_per_token, caps.enforcedFlags.bytesPerToken),
+        // Absent/malformed → the constant fallback (false) stands, so the read meter stays dark until
+        // a relay explicitly advertises `enforced.content_encryption: true`.
+        contentEncryption: boolOr(enforced.content_encryption, caps.enforcedFlags.contentEncryption),
       };
     }
 

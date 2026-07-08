@@ -22,7 +22,7 @@ import type {GradientStore} from '../profile/gradientIdentity';
 import type {GradientSpec} from '../media/gradient';
 import {parseVoiceMessage, type VoiceMessage} from './voice';
 import {resolveAuthor, resolveAuthorPubkey} from '../blind/identity';
-import {resolveContent, isSealedContent, contentLockState} from '../blind/blindPost';
+import {resolveContent, isSealedContent, contentLockState, contentEpochOf} from '../blind/blindPost';
 
 export interface FeedItem {
   id: string;
@@ -66,6 +66,10 @@ export interface FeedItem {
   /** True when this post's body is sealed under a content epoch key this device hasn't unlocked.
    * The body (and any media) is withheld and the UI offers to spend a read-token to unlock it. */
   locked?: boolean;
+  /** The content epoch a locked post is sealed under (its `ke` tag) — the argument the unlock tap
+   * passes to AppRuntime.unlockContentEpoch. Present only when `locked` and the epoch is well-formed;
+   * a locked post with a stripped/malformed `ke` has no epoch to unlock, so no affordance is offered. */
+  lockedEpoch?: number;
 }
 
 export interface ModeratedLogItem {
@@ -160,6 +164,8 @@ export function toFeedItem(
   const sealed = isSealedContent(event);
   const resolved = resolveContent(event);
   const locked = sealed && resolved.locked;
+  // The epoch a locked post is sealed under (null for a stripped/malformed `ke` → nothing to unlock).
+  const lockedEpoch = locked ? contentEpochOf(event) : null;
   const viewEvent = sealed ? {...event, content: locked ? '' : resolved.text} : event;
   // `identifier` (a nip19 bech32 nevent encode) is read ONLY when the user taps share/copy-link
   // (PostCard/MainScreen handlers), never during list render — yet the cold-start buildFeed computed
@@ -193,7 +199,9 @@ export function toFeedItem(
     voteTimestamps,
     voice: locked ? undefined : parseVoiceMessage(viewEvent) ?? undefined,
     contentWarning: event.tags.find(t => t[0] === 'content-warning')?.[1],
-    ...(locked ? {locked: true} : {}),
+    // Locked marker + the epoch to unlock. lockedEpoch is null for a stripped/malformed `ke`, in
+    // which case there is nothing to unlock and it is left undefined (no affordance offered).
+    ...(locked ? {locked: true, ...(lockedEpoch !== null ? {lockedEpoch} : {})} : {}),
   };
 }
 

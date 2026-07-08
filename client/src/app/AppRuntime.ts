@@ -21,14 +21,24 @@ import {setVaultServices} from '../vault/vaultService';
 import {biometricAuth} from '../vault/biometric';
 import {Identity} from '../keys/identity';
 import {EpochWallet, walletKeyFingerprint, walletStorageKeys} from '../blind/wallet';
+import {ReadWallet, readWalletStorageKeys} from '../blind/readWallet';
 import {BlindSigner, BlindTokensExhausted} from '../blind/blindSigner';
 import {
   setActiveCommunityKey,
   decodeCommunityKey,
 } from '../blind/communityKey';
-import {clearStoredContentKeys, clearActiveContentKeys} from '../blind/contentKey';
+import {
+  clearStoredContentKeys,
+  clearActiveContentKeys,
+  setContentKeyStorage,
+  loadContentKeys,
+  setContentEpochKey,
+  storeContentEpochKey,
+  hasContentEpochKey,
+} from '../blind/contentKey';
 import {clearAuthorCache, resolveAuthorPubkey, isUnattributedBlindPost} from '../blind/identity';
 import {runTokenDraw} from '../blind/drawExchange';
+import {runReadUnlock} from '../blind/readUnlock';
 import {setBytesPerToken} from '../blind/tokenCost';
 import {currentEpoch} from '../blind/protocol';
 import {FEED_STORE_READ_KINDS} from '../contracts';
@@ -466,6 +476,10 @@ export class AppRuntime {
   private readonly outbox: Outbox;
   /** Blind-token wallet (per-post anti-spam tokens); null on builds without secure storage. */
   private wallet: EpochWallet | null = null;
+  /** Blind READ-token wallet (content-encryption meter, C7 — SHIPS DARK). A separate metered budget
+   *  from the posting wallet; only drawn/spent by unlockContentEpoch once the caps flag is on. Null
+   *  on builds without secure storage. */
+  private readWallet: ReadWallet | null = null;
   /** Signs blind-eligible content (feed posts/comments/reactions/polls/voice) as relay-blind when
    *  the community is provisioned; falls back to plain npub signing otherwise. */
   private contentSigner: BlindSigner | null = null;
@@ -808,6 +822,12 @@ export class AppRuntime {
     // No-op when storage is absent (builds without the native keystore): private spaces just can't decrypt.
     // The per-account namespace is bound later in rebuildIdentity, once the active slot is resolved.
     setSpaceKeyStorage(deps.secureStorage);
+    // Wire the content-epoch key store (C7 read meter) to the same hardware-backed secure storage.
+    // Safe to do UNCONDITIONALLY and independent of the caps flag: it merely enables PERSISTENCE of
+    // keys that are only ever populated by unlockContentEpoch, which is itself gated on the caps flag.
+    // Until then nothing writes a content key, so this changes nothing (ships dark). The per-account
+    // namespace is applied later via loadContentKeys(slotId) once the active slot is resolved.
+    setContentKeyStorage(deps.secureStorage);
     this.autolock = new AutoLock(deps.autoLockMs);
     this.autolock.onChange(state => {
       // Unlock lifts the heavy-build gate: the user is now in, so this very emit must render the real
@@ -823,6 +843,10 @@ export class AppRuntime {
       // Blind-posting wallet + signer. contentSigner falls back to plain npub signing until a
       // community key is loaded, so this changes nothing until a community opts into blind posting.
       this.wallet = new EpochWallet(deps.secureStorage);
+      // Read-token wallet for the C7 content-encryption meter (ships dark). Rebound per-slot in
+      // rebuildIdentity in lock-step with the posting wallet; only ever drawn/spent by
+      // unlockContentEpoch, which is gated on the caps content-encryption flag.
+      this.readWallet = new ReadWallet(deps.secureStorage);
       this.contentSigner = new BlindSigner(this.identity, this.wallet);
       this.pins = new PinVault(deps.secureStorage, deps.hash);
       this.communities = new CommunityStore(deps.secureStorage);
@@ -1003,6 +1027,13 @@ export class AppRuntime {
     // because nothing spends between here and loadWorkspaceState.
     this.wallet = this.deps.secureStorage
       ? new EpochWallet(this.deps.secureStorage, this.activeSlotId ?? '')
+      : null;
+    // The C7 read-token wallet is per-account for the same reasons (each account holds its own metered
+    // read budget; two accounts in one community must not share it). Rebind it to the active slot in
+    // lock-step with the posting wallet; its K_read fingerprint is bound later in
+    // loadActiveCommunityPolicy (the single point where the active community's read key is resolved).
+    this.readWallet = this.deps.secureStorage
+      ? new ReadWallet(this.deps.secureStorage, this.activeSlotId ?? '')
       : null;
     // Bind the private-space E2E key store to the active ACCOUNT too, so store/load/hydrate of space
     // keys read the current slot's namespace — an account never decrypts a private space that a sibling
@@ -1327,6 +1358,107 @@ export class AppRuntime {
     return this.wallet ? this.wallet.count() : 0;
   }
 
+  /**
+   * How many read tokens to draw per read-wallet top-up. Smaller than the posting batch because a
+   * member unlocks content windows far less often than they post/vote — but still enough to unlock
+   * many epochs from one Tor round-trip. Kept at/below the organizer's per-epoch read allowance.
+   */
+  private static readonly READ_DRAW_BATCH = 25;
+
+  /**
+   * Read-meter unlock (content-encryption, C7 — SHIPS DARK). Spend one blind READ token to obtain the
+   * content epoch key K_E for `epoch` from the organizer over Tor, then cache + persist it so the feed
+   * decrypts that window's sealed bodies and re-renders (the feed's `contentLockState` cache key forces
+   * the locked→unlocked rebuild), and emit.
+   *
+   * MASTER GATE: this is a NO-OP unless `caps.enforcedFlags.contentEncryption === true`. With today's
+   * fallback caps (flag false) it returns immediately WITHOUT drawing a read token, contacting the
+   * organizer, or touching any content key — so the whole read-meter subsystem is inert and behaviour
+   * is byte-identical. And because nothing seals a body until the flag is on AND the organizer
+   * advertises an epoch, no locked feed item ever exists to tap today, so this is doubly dormant.
+   *
+   * ANONYMITY: the read-token draw and the unlock both ride Tor exactly like the posting-token draw —
+   * throwaway request/reply keys, blind (unlinkable) tokens, organizer mailbox — so the npub is never
+   * revealed and blind posting is untouched. `connect` opens a fresh dedicated Tor socket, supplied by
+   * the host (which owns the Tor manager), mirroring {@link drawTokens}.
+   *
+   * A failed unlock consumes the read token by design: the read meter is a finite per-member budget
+   * (that is the whole point — see ../blind/readUnlock), so a burned token merely costs one budget
+   * unit and runReadUnlock already retries internally to recover a response lost over a flaky circuit.
+   */
+  async unlockContentEpoch(
+    connect: () => RelaySocket,
+    epoch: number,
+  ): Promise<{ok: boolean; error?: string}> {
+    // Dark-ship master gate — inert until a relay advertises the content-encryption capability.
+    if (!this._relayCaps.enforcedFlags.contentEncryption) {
+      return {ok: false, error: 'content encryption not enabled'};
+    }
+    if (!Number.isInteger(epoch) || epoch < 0) return {ok: false, error: 'invalid content epoch'};
+    // Already unlocked (or unlocked by a concurrent tap) — idempotent success, no token burned.
+    if (hasContentEpochKey(epoch)) return {ok: true};
+    if (!this.identity || !this.readWallet || !this.communities) {
+      return {ok: false, error: 'not enrolled'};
+    }
+    const active = await this.communities.active();
+    if (!active?.organizerPubkey) {
+      return {ok: false, error: 'this community has no organizer mailbox'};
+    }
+
+    // One read token: spend from the wallet, drawing a fresh batch over Tor when it is empty (the
+    // read wallet is stocked lazily on first unlock, unlike the posting wallet's proactive top-up).
+    let token = await this.readWallet.spend();
+    if (!token) {
+      const credential = await this.identity.credential();
+      if (!credential) return {ok: false, error: 'no membership credential'};
+      const drawEpoch = currentEpoch();
+      const drawn = await runTokenDraw({
+        connect,
+        // Read-token draw: blinds under K_read (readIssuerPublicKey) when the community carries it,
+        // else falls back to the single issuer key. The credential presented stays the K_enroll one.
+        community: {
+          relayUrl: active.relayUrl,
+          issuerPublicKey: active.issuerPublicKey,
+          organizerPubkey: active.organizerPubkey,
+          postIssuerPublicKey: active.postIssuerPublicKey,
+          readIssuerPublicKey: active.readIssuerPublicKey,
+        },
+        purpose: 'read',
+        // C5 read-gate: fail cleanly if the relay advertises a read fingerprint but this invite has no
+        // `rk` (would otherwise mis-blind under the enroll/posting key). Absent → no gate (dark path).
+        readFingerprint: this._relayCaps.purposeKeyFingerprints.read,
+        blindRsa: new RealBlindRsa(),
+        credential,
+        epoch: drawEpoch,
+        count: AppRuntime.READ_DRAW_BATCH,
+        powDifficulty: this._relayCaps.enrollPow,
+        capsSchemaVersion: this._relayCaps.schemaVersion,
+      });
+      if (!drawn.ok) return {ok: false, error: drawn.error};
+      await this.readWallet.add(drawEpoch, drawn.tokens);
+      token = await this.readWallet.spend();
+      if (!token) return {ok: false, error: 'no read tokens available (organizer allowance spent)'};
+    }
+
+    const res = await runReadUnlock({
+      connect,
+      organizerPubkey: active.organizerPubkey,
+      token,
+      epoch,
+      // The unlock request is an organizer-mailbox event (kind 9026) like the draw request (kind
+      // 9024), so it mines to the relay's advertised enroll PoW — same as drawTokens.
+      powDifficulty: this._relayCaps.enrollPow,
+    });
+    if (!res.ok) return {ok: false, error: res.error};
+
+    // Cache in-memory for the synchronous feed decrypt path AND persist under the active account's
+    // namespace so the window stays unlocked across restarts. The feed rebuilds on emit (L→u).
+    setContentEpochKey(res.epoch, res.key);
+    await storeContentEpochKey(this.activeSlotId ?? '', res.epoch, res.key);
+    this.emit();
+    return {ok: true};
+  }
+
   /** Persist my DM reactions so they survive a restart (the peer's copy lives in the wrap cache). */
   private async saveDmReactions(): Promise<void> {
     if (!this.deps.secureStorage) return;
@@ -1459,11 +1591,21 @@ export class AppRuntime {
     // from onRelayConnected once caps arrive, since the first resolution runs before the NIP-11 fetch.)
     const readKey = active?.readIssuerPublicKey;
     this.activeReadKeyFp = readKey ? walletKeyFingerprint(readKey) : undefined;
+    // Bind the read wallet to the active community's K_read fingerprint so a K_read rotation /
+    // domain-sep cutover self-heals the same way the posting wallet does (discard the stale batch,
+    // redraw on the next unlock). Absent read key ⇒ undefined ⇒ reconciliation disabled. (Dark today.)
+    this.readWallet?.setKeyFingerprint(this.activeReadKeyFp);
     this.verifyCommunityProvisioning();
     // Keep the blind layer's synchronous in-memory key in lock-step with the ACTIVE community, so
     // blind posts encrypt/attribute under the current community's key — never a stale one after a
     // switch. (Replaces the pre-silo global loadCommunityKey(): master carries the key per-community.)
     setActiveCommunityKey(active?.communityKey ? decodeCommunityKey(active.communityKey) : null);
+    // Rehydrate the per-account content-epoch keys (C7 read meter) for the active slot from secure
+    // storage, in lock-step with the community key. loadContentKeys clears the previous slot's
+    // in-memory keys FIRST, so a switch never leaks an unlocked content window across the silo
+    // boundary. Ships dark: the store is empty until unlockContentEpoch persists a key (caps-gated),
+    // so today this loads nothing and _writeEpoch stays -1 (BlindSigner keeps posts plaintext).
+    await loadContentKeys(this.activeSlotId ?? '');
     // Keep the active onion-auth reach credential (lever 2) in lock-step with the ACTIVE community
     // too, so the Tor manager reconnects to the members-only onion with the current community's key.
     // Null for a public onion. App.tsx reads getActiveOnionAuth() before (re)connecting.
@@ -4369,6 +4511,11 @@ export class AppRuntime {
     await rm(w.tokens);
     await rm(w.epoch);
     await rm(w.keyfp);
+    // Blind READ-token wallet (C7 content-encryption meter, ships dark — usually empty).
+    const rw = readWalletStorageKeys(slotId);
+    await rm(rw.tokens);
+    await rm(rw.epoch);
+    await rm(rw.keyfp);
     await rm(outboxKey(slotId)); // pending optimistic sends
     await rm(pictureSpendKey(slotId)); // picture-allowance spend
     await rm(identityAtKey(slotId)); // self-profile timestamp
@@ -4439,6 +4586,7 @@ export class AppRuntime {
     // community. Clear defensively so any stray state under this slot id is gone before the
     // post-enrollment top-up draws a fresh batch under the new credential.
     await this.wallet?.clear();
+    await this.readWallet?.clear(); // read-token budget (C7, dark) — never inherit a sibling's stash
     // Enroll writes the secret key + credential + relay under the slot's namespace.
     await this.identity!.enroll(session.secretKey, session.relayUrl, session.credential);
     await this.keyRing?.addSlot(slot); // registers the slot AND marks it active

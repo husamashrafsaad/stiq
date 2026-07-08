@@ -46,6 +46,27 @@ const EPOCH_ITEM = 'stiq.wallet.epoch';
 const KEYFP_ITEM = 'stiq.wallet.keyfp';
 
 /**
+ * The three SecureStorage item BASES a wallet persists under (before the per-slot namespace suffix):
+ * the held tokens, the last-drawn epoch, and the issuer-key fingerprint stamp. Parameterizing these
+ * lets a SECOND wallet of the identical shape live in the same store without colliding — specifically
+ * the C7 read-token wallet (see ./readWallet), whose blind READ tokens are a separate metered budget
+ * from the posting tokens and MUST NOT share a token pool. The default is the posting-token base, so
+ * every existing `new EpochWallet(...)` call is byte-identical (same keys, same on-disk format).
+ */
+export interface WalletItemBase {
+  tokens: string;
+  epoch: string;
+  keyfp: string;
+}
+
+/** The posting-token wallet's item base — the historical default (kept byte-identical). */
+export const POST_WALLET_ITEMS: WalletItemBase = {
+  tokens: WALLET_ITEM,
+  epoch: EPOCH_ITEM,
+  keyfp: KEYFP_ITEM,
+};
+
+/**
  * Short, stable fingerprint of the posting-token ISSUER KEY a wallet drew under: a 64-bit
  * (16 hex char) sha256 prefix of the issuer public key. Every held token is blind-signed by exactly
  * one issuer key — K_post (`postIssuerPublicKey`), or K_enroll (`issuerPublicKey`) before token
@@ -76,9 +97,12 @@ export function walletKeyFingerprint(issuerPublicKey: string): string {
  * without instantiating a wallet or moving token secrets through app code. Must stay byte-identical to
  * the constructor's key derivation below.
  */
-export function walletStorageKeys(namespace: string): {tokens: string; epoch: string; keyfp: string} {
+export function walletStorageKeys(
+  namespace: string,
+  base: WalletItemBase = POST_WALLET_ITEMS,
+): {tokens: string; epoch: string; keyfp: string} {
   const suffix = namespace ? `.${namespace}` : '';
-  return {tokens: WALLET_ITEM + suffix, epoch: EPOCH_ITEM + suffix, keyfp: KEYFP_ITEM + suffix};
+  return {tokens: base.tokens + suffix, epoch: base.epoch + suffix, keyfp: base.keyfp + suffix};
 }
 
 /**
@@ -116,11 +140,19 @@ export class EpochWallet {
   // in mutation order and can never interleave. A failed write does not wedge the chain.
   private writeChain: Promise<void> = Promise.resolve();
 
-  constructor(private readonly storage: SecureStorage, namespace = '', keyFingerprint?: string) {
+  constructor(
+    private readonly storage: SecureStorage,
+    namespace = '',
+    keyFingerprint?: string,
+    // The item base defaults to the posting-token keys, so every existing caller is byte-identical.
+    // The C7 read wallet (./readWallet) passes a distinct base so its blind READ tokens live in the
+    // same store as a SEPARATE metered budget — never sharing the posting-token pool.
+    itemBase: WalletItemBase = POST_WALLET_ITEMS,
+  ) {
     const suffix = namespace ? `.${namespace}` : '';
-    this.walletKey = WALLET_ITEM + suffix;
-    this.epochKey = EPOCH_ITEM + suffix;
-    this.fpKey = KEYFP_ITEM + suffix;
+    this.walletKey = itemBase.tokens + suffix;
+    this.epochKey = itemBase.epoch + suffix;
+    this.fpKey = itemBase.keyfp + suffix;
     this.keyFp = keyFingerprint;
   }
 

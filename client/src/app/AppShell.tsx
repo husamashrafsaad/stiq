@@ -238,6 +238,8 @@ export interface AppShellProps {
   onReportPost?: (postId: string, authorPubkey: string) => void;
   /** Mute an author locally (device-only; filters their content, publishes nothing). */
   onMuteAuthor?: (authorPubkey: string) => void;
+  /** Spend a read-token to unlock a locked post's content epoch (C7 read meter; ships dark). */
+  onUnlockContent?: (epoch: number) => void;
   /** Pull-to-refresh: re-run the NIP-77 feed reconciliation against the relay. */
   onRefreshFeed?: () => Promise<void>;
 
@@ -410,6 +412,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onToggleBookmark={props.onToggleBookmark}
           onReportPost={props.onReportPost}
           onMuteAuthor={props.onMuteAuthor}
+          onUnlockContent={props.onUnlockContent}
           onRefreshFeed={props.onRefreshFeed}
           groups={props.groups}
           relaySupportsNip29={props.relaySupportsNip29}
