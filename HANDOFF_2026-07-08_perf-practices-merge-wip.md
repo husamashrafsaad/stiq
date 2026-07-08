@@ -1,8 +1,8 @@
 # Handoff — perf/practices merge + auth-gated-onion WIP integration (2026-07-08)
 
 **Branch:** `claude/client-perf-code-practices-e44607` — **fast-forwarded into `master`**
-**master HEAD:** `1dd6fe7` — **NOT pushed to origin.**
-**Gate:** `tsc` clean · `jest` **162 suites / 1408 tests** green.
+**master HEAD:** `0c1ee3e` (the auth-gated-switch fix) + docs — **NOT pushed to origin.**
+**Gate:** `tsc` clean · `jest` **162 suites / 1409 tests** green.
 
 This handoff covers what now sits on `master` after three separate pieces of work were
 reconciled: (A) a perf/practices overhaul, (B) an in-flight security audit that landed on
@@ -109,7 +109,7 @@ release logs — the one "integrate into the new design" adjustment.
 
 ## 4. Git state / stashes
 
-- `master` = `1dd6fe7`, working tree clean, **not pushed**.
+- `master` = `0c1ee3e` (+ docs commits), working tree clean, **not pushed**.
 - The integrated onboarding/Tor stash was **dropped** after it landed in `1dd6fe7`.
 - **4 older, unrelated stashes remain untouched** (`97126fb` emoji/types, NIP-29/77 revert,
   pre-merge patches, Step 40 invite codes) — pre-existing, not part of this session.
