@@ -20,6 +20,7 @@ import QRCode from 'qrcode';
 import {startMailbox} from './mailbox.mjs';
 import {issueInviteCredential} from './invite-issuance.mjs';
 import {createContentKeyCustody} from './contentEpochKeys.mjs';
+import {startContentEpochWatcher} from './contentEpochWatcher.mjs';
 import {organizerIdentity, signConfig, signRoster, signLimits, signGuide, signPermissions, publish} from './organizer-nostr.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -1611,6 +1612,16 @@ async function publishContentEpoch() {
   const result = await publish(event, RELAY_WS);
   if (!result.ok) console.error('[organizer] content-epoch publish failed:', result.message);
 }
+
+// Drive epoch rotation from the relay firehose: count sealed posts and roll K_E every
+// CONTENT_ROTATE_EVERY, re-publishing stiq:content-epoch so writers move to the new key. Best-effort
+// and fully isolated (its own ws; never touches the enrollment mailbox); dormant until sealing is
+// live (no sealed posts => no rotation). Fire-and-forget: a failure here never blocks startup.
+startContentEpochWatcher({
+  relayUrl: RELAY_WS,
+  custody: contentCustody,
+  onRotate: () => publishContentEpoch(),
+}).catch(e => console.error('[organizer] content-epoch watcher failed to start:', e?.message || e));
 
 // ── Graceful shutdown + last-resort process handlers ────────────────────────────
 // On SIGTERM/SIGINT (systemd stop, Ctrl-C) stop accepting HTTP, then stop the mailbox — its stop()
