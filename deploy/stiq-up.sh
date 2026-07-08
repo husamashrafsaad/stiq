@@ -683,6 +683,31 @@ PY
   [[ "$RECHECK_OK" == "1" ]] \
     || die "post-wiring check failed: organizer reports domainSeparation but ${CONFIG_PATH} still lacks posting_issuer_public_keys."
   say "Token domain separation verified: relay + organizer agree on the posting key."
+else
+  # Reverse-transition guard. TOKEN_DOMAIN_SEP defaults to 0 every run, but the T5 config merge
+  # deliberately PRESERVES an existing posting_issuer_public_keys. So a re-run on a box that already
+  # has domain separation enabled — without re-passing STIQ_TOKEN_DOMAIN_SEP=1 — would restart the
+  # organizer signing posting tokens under K_enroll while the relay still verifies ONLY against K_post,
+  # silently bricking every post (the WS/enrollment smoke tests don't exercise ordinary posting, so
+  # nothing would catch it). Refuse to proceed rather than silently revert.
+  if [[ -f "$CONFIG_PATH" ]] && STIQ_INSTALLER_CONFIG_PATH="$CONFIG_PATH" python3 - <<'PY'
+import json, os, sys
+try:
+    cfg = json.load(open(os.environ['STIQ_INSTALLER_CONFIG_PATH']))
+except Exception:
+    sys.exit(1)
+sys.exit(0 if cfg.get('posting_issuer_public_keys') else 1)
+PY
+  then
+    die "$(cat <<EOM
+${CONFIG_PATH} already has posting_issuer_public_keys set (token domain separation is ENABLED on this
+box), but STIQ_TOKEN_DOMAIN_SEP is not 1 for this run. Proceeding would restart the organizer signing
+posting tokens under K_enroll while the relay keeps verifying against K_post — silently bricking ALL
+posting. Re-run with STIQ_TOKEN_DOMAIN_SEP=1 to keep domain separation, or intentionally disable it by
+removing posting_issuer_public_keys/binding_issuer_public_keys from ${CONFIG_PATH} first.
+EOM
+)"
+  fi
 fi
 
 # Relay loopback smoke test (WebSocket upgrade → 101).
@@ -717,7 +742,6 @@ import json,sys
 try: print(json.loads(sys.argv[1]).get('code',''))
 except Exception: pass
 " "$INVITE_JSON" 2>/dev/null || true)"
-  rm -f "$COOKIE_JAR"
   if [[ -n "$INVITE_CODE" ]]; then
     VERIFY_LOG="$(mktemp)"
     if ( cd "$ORG_DIR" && RELAY_WS="ws://127.0.0.1:3334" STIQ_ENROLL_POW="$ENROLL_POW" \
@@ -729,6 +753,13 @@ except Exception: pass
   else
     warn "enrollment smoke test: could not mint a throwaway invite via the organizer API (${INVITE_JSON:-<empty response>})."
   fi
+  # Clean up the throwaway invite so re-runs don't accumulate 'used' invites in the dashboard audit
+  # view. (The throwaway bound member left in the relay membership store has no simple removal API —
+  # a known minor artifact tracked as a follow-up.)
+  if [[ -n "$INVITE_CODE" ]]; then
+    curl -fsS -b "$COOKIE_JAR" -X DELETE "http://127.0.0.1:${DASH_PORT}/api/invite/${INVITE_CODE}" >/dev/null 2>&1 || true
+  fi
+  rm -f "$COOKIE_JAR"
   if [[ "$SMOKE_OK" == "1" ]]; then
     say "Enrollment smoke test PASS (throwaway invite drawn, blind-signed, unblinded, and bound)."
   else

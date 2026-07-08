@@ -215,6 +215,13 @@ func startDiagnosticsServer(addr string) error {
 		return fmt.Errorf("refusing to start diagnostics on %q without STIQ_RELAY_DIAGNOSTICS_TOKEN "+
 			"(pprof/heap can leak the API key and event material to any local process)", addr)
 	}
+	// The shipped diagnostics drop-in carries this literal placeholder; a real, unguessable token is
+	// required. Refusing it (same fail-closed path as an empty token) stops an operator from leaving
+	// the endpoint protected by a secret readable straight out of the repo.
+	if token == "REPLACE_WITH_A_LONG_RANDOM_SECRET" {
+		return fmt.Errorf("refusing to start diagnostics on %q: STIQ_RELAY_DIAGNOSTICS_TOKEN is still "+
+			"the placeholder — set a real random secret (openssl rand -hex 32)", addr)
+	}
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err

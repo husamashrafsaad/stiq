@@ -202,8 +202,9 @@ func (s *MemStore) Bind(tokenID, pubkey string) error {
 		// pubkey → spendForEvent returns nil), and the bound state is persisted on the retry. A DIFFERENT
 		// device presenting the same credential still loses — spendForEvent returns ErrTokenSpent — so
 		// double-spend protection is unchanged. ttl 0: the record is permanent (a credential must never
-		// become reusable). Because the owner is the pubkey, boot can also reconcile the binding from the
-		// spent-set alone if the JSON bound state was ever lost.
+		// become reusable). Recovery is by idempotent re-bind on retry (above), not a boot-time scan:
+		// loadFrom reads only the JSON bound state; the spent-set is the double-spend authority, not a
+		// bound-state backup.
 		if err := s.spentDB.spendForEvent([]string{tokenID}, pubkey, 0); err != nil {
 			return err
 		}

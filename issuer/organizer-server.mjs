@@ -1617,5 +1617,10 @@ process.on('unhandledRejection', reason => {
   console.error('[organizer] unhandledRejection:', reason instanceof Error ? (reason.stack || reason.message) : reason);
 });
 process.on('uncaughtException', err => {
-  console.error('[organizer] uncaughtException:', err?.stack || err?.message || err);
+  // An uncaught exception leaves the process in an undefined state (Node docs warn it is unsafe to
+  // resume). Log with context, then exit so systemd (Restart=on-failure) restarts into a clean
+  // state instead of letting the mailbox/dashboard limp along wedged.
+  console.error('[organizer] FATAL uncaughtException — exiting for a clean restart:',
+    err?.stack || err?.message || err);
+  process.exit(1);
 });

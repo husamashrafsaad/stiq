@@ -610,12 +610,12 @@ func (h *ConfigHolder) hasModScope(pubkey, scope string) bool {
 // modActionPermitted maps a moderator action (the stiq-action value; "hide" when absent) to the
 // scope it requires and reports whether pubkey holds it. A "hide" may target a post OR a comment and
 // the relay can't resolve the target's type in this hook, so it admits a hide when the moderator holds
-// EITHER hide scope (the client enforces the finer hide-post/hide-comment split). An action with no
-// scope mapping (advisory log-* directives, unknown values) is not scope-gated here. (T7)
+// EITHER hide scope (the client enforces the finer hide-post/hide-comment split). Genuine advisory
+// log directives are ungated; any UNKNOWN stiq-action is treated as a hide — clients render an
+// unrecognized value as a hide (stiqActionOf → null → hide), so gating only the literal "hide" would
+// let a mod without hide scope hide content via a bogus action string. (T7)
 func (h *ConfigHolder) modActionPermitted(pubkey, action string) bool {
 	switch action {
-	case "hide":
-		return h.hasModScope(pubkey, "hide-post") || h.hasModScope(pubkey, "hide-comment")
 	case "ban", "unban":
 		return h.hasModScope(pubkey, "ban")
 	case "restore":
@@ -626,8 +626,13 @@ func (h *ConfigHolder) modActionPermitted(pubkey, action string) bool {
 		return h.hasModScope(pubkey, "retag")
 	case "pin", "unpin":
 		return h.hasModScope(pubkey, "pin")
+	case "log", "log-user", "unlog-user", "log-batch":
+		// Advisory log directives only route content into the mod log; they don't hide or ban,
+		// so they are deliberately not scope-gated.
+		return true
 	default:
-		return true // unmapped action (advisory log directives, unknown) — not scope-gated
+		// "hide" and every unrecognized value (which clients render as a hide) require hide scope.
+		return h.hasModScope(pubkey, "hide-post") || h.hasModScope(pubkey, "hide-comment")
 	}
 }
 
