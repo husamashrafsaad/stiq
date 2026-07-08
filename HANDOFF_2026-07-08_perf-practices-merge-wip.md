@@ -1,8 +1,16 @@
 # Handoff — perf/practices merge + auth-gated-onion WIP integration (2026-07-08)
 
 **Branch:** `claude/client-perf-code-practices-e44607` — **fast-forwarded into `master`**
-**master HEAD:** `0c1ee3e` (the auth-gated-switch fix) + docs — **NOT pushed to origin.**
-**Gate:** `tsc` clean · `jest` **162 suites / 1409 tests** green.
+**master HEAD:** `d22230b` — **NOT pushed to origin.**
+**Gate:** `tsc` clean · `jest` **162 suites / 1409 tests** green · **release APK device-verified**
+(R5CW41A60JP): launches clean across 10 rapid cold starts, 0 FATAL exceptions.
+
+Device smoke-test also caught + fixed a **pre-existing** crash (`d22230b`, from Step 48, not
+this session's work): `StiqSyncService` is a `HeadlessJsTaskService` with
+`allowedInForeground=false` — but that flag makes RN's `startTask()` **throw** (not skip) when the
+app is foregrounded, so WorkManager's periodic `SyncWorker` firing during a cold launch crashed the
+process (`IllegalStateException: Tried to start task StiqBackgroundSync while in foreground`). Fixed
+by catching it in `onStartCommand` → `stopSelf` + skip that one run (its intended behavior).
 
 This handoff covers what now sits on `master` after three separate pieces of work were
 reconciled: (A) a perf/practices overhaul, (B) an in-flight security audit that landed on
