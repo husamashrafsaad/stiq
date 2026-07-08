@@ -22,7 +22,25 @@ class StiqSyncService : HeadlessJsTaskService() {
             "StiqBackgroundSync",
             Arguments.createMap(),
             90_000L,  // hard wall — JS task self-enforces same limit
-            false,    // skip when app is foregrounded (main loop is live)
+            false,    // not allowed in foreground (main loop is live) — see onStartCommand
         )
+    }
+
+    /**
+     * `allowedInForeground = false` does NOT make RN silently skip the task: React Native's
+     * HeadlessJsTaskService.startTask() THROWS IllegalStateException ("Tried to start task ... while
+     * in foreground, but this is not allowed.") when the app is foregrounded. WorkManager's periodic
+     * SyncWorker can fire in the exact window the app is (re)entering the foreground — e.g. right at
+     * cold launch, before App.tsx's workManager.cancelSync() lands — so that throw would crash the
+     * whole process. The foreground main connection loop already syncs, so swallow it and stop: skip
+     * this one background run instead of taking the app down.
+     */
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        return try {
+            super.onStartCommand(intent, flags, startId)
+        } catch (e: IllegalStateException) {
+            stopSelf(startId)
+            START_NOT_STICKY
+        }
     }
 }
