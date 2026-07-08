@@ -1400,6 +1400,9 @@ export class AppRuntime {
     if (!this.identity || !this.readWallet || !this.communities) {
       return {ok: false, error: 'not enrolled'};
     }
+    // Capture the paying account BEFORE the long Tor round-trips below, so an account switch mid-unlock
+    // can't file this slot's purchased content-epoch key under a sibling slot (per-account siloing).
+    const slot = this.activeSlotId;
     const active = await this.communities.active();
     if (!active?.organizerPubkey) {
       return {ok: false, error: 'this community has no organizer mailbox'};
@@ -1451,11 +1454,15 @@ export class AppRuntime {
     });
     if (!res.ok) return {ok: false, error: res.error};
 
-    // Cache in-memory for the synchronous feed decrypt path AND persist under the active account's
-    // namespace so the window stays unlocked across restarts. The feed rebuilds on emit (L→u).
-    setContentEpochKey(res.epoch, res.key);
-    await storeContentEpochKey(this.activeSlotId ?? '', res.epoch, res.key);
-    this.emit();
+    // Persist under the account that PAID (captured at entry) so an account switch during the long Tor
+    // unlock can't file this key under a sibling slot — a cross-silo leak of a metered read capability.
+    // Only inject into the process-global in-memory key map + emit when that account is STILL active; if
+    // the user switched away, the key stays on disk and loadContentKeys rehydrates it on return.
+    await storeContentEpochKey(slot ?? '', res.epoch, res.key);
+    if (this.activeSlotId === slot) {
+      setContentEpochKey(res.epoch, res.key);
+      this.emit();
+    }
     return {ok: true};
   }
 
