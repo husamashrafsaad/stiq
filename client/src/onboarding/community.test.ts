@@ -152,6 +152,20 @@ describe('community bootstrap', () => {
     const parsed = parseCommunity(`stiq:community:4;${ONION};${ISSUER};${npub};${ck};not-base32`);
     expect(parsed.ok).toBe(false);
   });
+
+  // Token domain separation (#3/#4/#29): the purpose keys pk (K_post) / rk (K_read) ride the JOIN
+  // code (see ./join), NOT the positional community code — mirroring how organizerPubkey/tagPolicy
+  // are join-code-only. So a parsed community code always leaves them undefined, and the token draw
+  // falls back to `issuerPublicKey`, exactly as before domain separation existed.
+  it('leaves postIssuerPublicKey/readIssuerPublicKey undefined (they ride the join code)', () => {
+    const npub = 'npub1' + 'q'.repeat(58);
+    const parsed = parseCommunity(`stiq:community:4;${ONION};${ISSUER};${npub};${CK32};${'A'.repeat(52)}`);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.community.postIssuerPublicKey).toBeUndefined();
+      expect(parsed.community.readIssuerPublicKey).toBeUndefined();
+    }
+  });
 });
 
 // #76 hardening: parseCommunity mirrors parseJoinCode's bounds (T8) — a community code can also

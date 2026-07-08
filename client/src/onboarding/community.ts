@@ -76,6 +76,24 @@ export interface Community {
    * v1–v3 codes (public onion).
    */
   onionAuthKey?: string;
+  /**
+   * Posting-token issuer RSA public key (K_post), base64 SPKI — token domain separation (#3/#4/#29).
+   * When the organizer runs distinct purpose keys (STIQ_TOKEN_DOMAIN_SEP), per-post tokens are
+   * blind-signed under K_post (NOT the enrollment key K_enroll = `issuerPublicKey`), so a drawn
+   * posting token can never be replayed as a membership-binding credential. Same format/bound as
+   * `issuerPublicKey` (validated with `isPlausibleIssuerKey`). Surfaced by the organizer as the join
+   * code's `pk` field (see ./join); the positional community code does not carry it, mirroring how
+   * `organizerPubkey`/`tagPolicy` are join-code-only. ABSENT ⇒ the draw falls back to `issuerPublicKey`
+   * (single-key deployment), byte-identical to the pre-domain-separation behaviour.
+   */
+  postIssuerPublicKey?: string;
+  /**
+   * Read-token issuer RSA public key (K_read), base64 SPKI — the read half of token domain
+   * separation (#29). Read-unlock tokens (spent at kind 9026, see ../blind/readUnlock) are
+   * blind-signed under K_read so a posting token or membership credential can't satisfy the read
+   * meter. Surfaced as the join code's `rk` field. ABSENT ⇒ read draws fall back to `issuerPublicKey`.
+   */
+  readIssuerPublicKey?: string;
 }
 
 export type CommunityResult =

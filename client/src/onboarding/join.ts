@@ -87,6 +87,12 @@ interface JoinJson {
   /** Shared Tor v3 onion client-auth key (base32) — reach credential for an auth-gated relay onion
    *  (lever 2). Absent for a public onion. */
   oa?: string;
+  /** Posting-token issuer public key (K_post, base64 SPKI) — token domain separation (#3/#4/#29).
+   *  Absent when the organizer runs a single issuer key. */
+  pk?: string;
+  /** Read-token issuer public key (K_read, base64 SPKI) — read half of token domain separation.
+   *  Absent when the organizer runs a single issuer key. */
+  rk?: string;
 }
 
 interface TextCodec {
@@ -136,6 +142,14 @@ export function encodeJoinCode(j: JoinCode): string {
   }
   if (j.community.onionAuthKey) {
     json.oa = j.community.onionAuthKey;
+  }
+  // Purpose-specific issuer keys (token domain separation, #3/#4/#29). Emitted only when present so
+  // a single-issuer-key community's code is byte-identical to before.
+  if (j.community.postIssuerPublicKey) {
+    json.pk = j.community.postIssuerPublicKey;
+  }
+  if (j.community.readIssuerPublicKey) {
+    json.rk = j.community.readIssuerPublicKey;
   }
   const b64 = bytesToBase64(utf8Encode(JSON.stringify(json)));
   return `${JOIN_PREFIX}${JOIN_VERSION}:${toBase64Url(b64)}`;
@@ -223,6 +237,22 @@ export function parseJoinCode(text: string): JoinResult {
   // Shared onion client-auth key (base32) — reach credential for an auth-gated relay onion.
   if (typeof json.oa === 'string' && isValidAuthKeyBase32(json.oa)) {
     community.onionAuthKey = json.oa;
+  }
+  // Purpose-specific issuer keys (token domain separation, #3/#4/#29). Validated with the SAME bound
+  // as `ik` (isPlausibleIssuerKey) and rejected when malformed, so a crafted code can't smuggle a bad
+  // key into the blind-RSA import. Absent ⇒ the token draws fall back to `issuerPublicKey`, so an
+  // older code (or a single-issuer-key community) behaves exactly as today.
+  if (typeof json.pk === 'string' && json.pk) {
+    if (!isPlausibleIssuerKey(json.pk)) {
+      return err('join code posting issuer key is malformed');
+    }
+    community.postIssuerPublicKey = json.pk;
+  }
+  if (typeof json.rk === 'string' && json.rk) {
+    if (!isPlausibleIssuerKey(json.rk)) {
+      return err('join code read issuer key is malformed');
+    }
+    community.readIssuerPublicKey = json.rk;
   }
   return {ok: true, join: {community, inviteCode}};
 }

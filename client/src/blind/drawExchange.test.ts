@@ -82,6 +82,24 @@ function readBlindedCount(orgSk: Uint8Array, request: any): number {
   return payload.blinded.length;
 }
 
+/** Decrypt a draw request as the organizer would, exposing purpose + credential + blinded batch. */
+function readPayload(
+  orgSk: Uint8Array,
+  request: any,
+): {purpose?: string; credToken: string; credSig: string; blinded: string[]} {
+  const reqConvKey = nip44.utils.getConversationKey(orgSk, request.pubkey);
+  return JSON.parse(nip44.decrypt(request.content, reqConvKey));
+}
+
+/** MockBlindRsa that records WHICH issuer key each token was blinded under (token domain separation). */
+class RecordingBlindRsa extends MockBlindRsa {
+  readonly blindedUnder: string[] = [];
+  override async blind(issuerPublicKey: string, token: Uint8Array) {
+    this.blindedUnder.push(issuerPublicKey);
+    return super.blind(issuerPublicKey, token);
+  }
+}
+
 describe('runTokenDraw', () => {
   it('draws a batch of tokens and returns them for the wallet', async () => {
     const org = organizer();
@@ -401,5 +419,177 @@ describe('runTokenDraw', () => {
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error).toContain('invalid membership credential');
     expect(opened).toBe(1); // a non-cap error is permanent — no re-attempts
+  });
+});
+
+// Token domain separation (#3/#4/#29): the tokens a draw MINTS are blinded under a purpose key
+// (K_post for posts, K_read for reads) while the membership credential that AUTHORIZES the draw stays
+// the K_enroll enrollment credential. When the community carries no purpose key, both fall back to
+// `issuerPublicKey`, so a single-key deployment is byte-identical to before.
+describe('runTokenDraw — token domain separation (#3/#4/#29)', () => {
+  const withKeys = (organizerPubkey: string): Community => ({
+    relayUrl: ONION,
+    issuerPublicKey: 'K_ENROLL',
+    organizerPubkey,
+    postIssuerPublicKey: 'K_POST',
+    readIssuerPublicKey: 'K_READ',
+  });
+  const singleKey = (organizerPubkey: string): Community => ({
+    relayUrl: ONION,
+    issuerPublicKey: 'K_ENROLL',
+    organizerPubkey,
+  });
+
+  it('blinds posting tokens under K_post and sends purpose:post', async () => {
+    const org = organizer();
+    const socket = new FakeRelaySocket();
+    const rec = new RecordingBlindRsa();
+    const resultP = runTokenDraw({
+      connect: () => socket,
+      attempts: 1,
+      community: withKeys(org.pub),
+      blindRsa: rec,
+      credential,
+      epoch: 1,
+      count: 3,
+      powDifficulty: 0,
+      timeoutMs: 5_000,
+    });
+    await tick();
+    socket.simulateOpen();
+    await tick();
+
+    const {subId, request} = readSent(socket);
+    // Every token was blinded under K_post — never the enrollment or read key.
+    expect(rec.blindedUnder).toEqual(['K_POST', 'K_POST', 'K_POST']);
+    const payload = readPayload(org.sk, request);
+    expect(payload.purpose).toBe('post');
+    // The membership credential is presented verbatim (K_enroll), unchanged by domain separation.
+    expect(payload.credToken).toBe(bytesToBase64(credential.token));
+    expect(payload.credSig).toBe(bytesToBase64(credential.signature));
+
+    socket.emitEvent(subId, craftResponse(org.sk, request).event);
+    expect((await resultP).ok).toBe(true);
+  });
+
+  it('falls back to the enrollment key for a post draw when K_post is absent (single-key)', async () => {
+    const org = organizer();
+    const socket = new FakeRelaySocket();
+    const rec = new RecordingBlindRsa();
+    const resultP = runTokenDraw({
+      connect: () => socket,
+      attempts: 1,
+      community: singleKey(org.pub),
+      blindRsa: rec,
+      credential,
+      epoch: 1,
+      count: 2,
+      powDifficulty: 0,
+      timeoutMs: 5_000,
+    });
+    await tick();
+    socket.simulateOpen();
+    await tick();
+
+    const {subId, request} = readSent(socket);
+    expect(rec.blindedUnder).toEqual(['K_ENROLL', 'K_ENROLL']); // fallback to issuerPublicKey
+    expect(readPayload(org.sk, request).purpose).toBe('post');
+    socket.emitEvent(subId, craftResponse(org.sk, request).event);
+    expect((await resultP).ok).toBe(true);
+  });
+
+  it('blinds read tokens under K_read and sends purpose:read', async () => {
+    const org = organizer();
+    const socket = new FakeRelaySocket();
+    const rec = new RecordingBlindRsa();
+    const resultP = runTokenDraw({
+      connect: () => socket,
+      attempts: 1,
+      community: withKeys(org.pub),
+      blindRsa: rec,
+      credential,
+      epoch: 1,
+      count: 2,
+      powDifficulty: 0,
+      timeoutMs: 5_000,
+      purpose: 'read',
+    });
+    await tick();
+    socket.simulateOpen();
+    await tick();
+
+    const {subId, request} = readSent(socket);
+    expect(rec.blindedUnder).toEqual(['K_READ', 'K_READ']);
+    expect(readPayload(org.sk, request).purpose).toBe('read');
+    socket.emitEvent(subId, craftResponse(org.sk, request).event);
+    expect((await resultP).ok).toBe(true);
+  });
+
+  it('falls back to the enrollment key for a read draw when K_read is absent', async () => {
+    const org = organizer();
+    const socket = new FakeRelaySocket();
+    const rec = new RecordingBlindRsa();
+    const resultP = runTokenDraw({
+      connect: () => socket,
+      attempts: 1,
+      community: singleKey(org.pub),
+      blindRsa: rec,
+      credential,
+      epoch: 1,
+      count: 1,
+      powDifficulty: 0,
+      timeoutMs: 5_000,
+      purpose: 'read',
+    });
+    await tick();
+    socket.simulateOpen();
+    await tick();
+
+    const {subId, request} = readSent(socket);
+    expect(rec.blindedUnder).toEqual(['K_ENROLL']); // fallback, but still purpose:read on the wire
+    expect(readPayload(org.sk, request).purpose).toBe('read');
+    socket.emitEvent(subId, craftResponse(org.sk, request).event);
+    expect((await resultP).ok).toBe(true);
+  });
+
+  it('presents the SAME K_enroll credential for a post and a read draw (credential unchanged)', async () => {
+    const org = organizer();
+
+    async function drawAndReadRequest(purpose: 'post' | 'read', rec: RecordingBlindRsa) {
+      const socket = new FakeRelaySocket();
+      const resultP = runTokenDraw({
+        connect: () => socket,
+        attempts: 1,
+        community: withKeys(org.pub),
+        blindRsa: rec,
+        credential,
+        epoch: 4,
+        count: 1,
+        powDifficulty: 0,
+        timeoutMs: 5_000,
+        purpose,
+      });
+      await tick();
+      socket.simulateOpen();
+      await tick();
+      const {subId, request} = readSent(socket);
+      socket.emitEvent(subId, craftResponse(org.sk, request).event);
+      await resultP;
+      return readPayload(org.sk, request);
+    }
+
+    const postRec = new RecordingBlindRsa();
+    const readRec = new RecordingBlindRsa();
+    const postReq = await drawAndReadRequest('post', postRec);
+    const readReq = await drawAndReadRequest('read', readRec);
+
+    // The MINTING key differs by purpose…
+    expect(postRec.blindedUnder).toEqual(['K_POST']);
+    expect(readRec.blindedUnder).toEqual(['K_READ']);
+    // …but the credential that AUTHORIZES both draws is the identical K_enroll credential.
+    expect(postReq.credToken).toBe(bytesToBase64(credential.token));
+    expect(postReq.credSig).toBe(bytesToBase64(credential.signature));
+    expect(readReq.credToken).toBe(postReq.credToken);
+    expect(readReq.credSig).toBe(postReq.credSig);
   });
 });

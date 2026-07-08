@@ -203,8 +203,10 @@ describe('createTorRelaySocket listener lifecycle', () => {
 
   // ── Anonymity finding #1: with publish-circuit isolation enabled, the feed socket can spawn a
   //    dedicated sibling socket (its own socketId ⇒ its own Tor circuit) for a blind-post publish. ──
-  it('does not expose openPublishCircuit when isolation is disabled (the safe default)', () => {
-    const socket = createTorRelaySocket(fakeManager, ONION);
+  it('does not expose openPublishCircuit when isolation is disabled', () => {
+    // Explicit override so the test pins the disabled behaviour regardless of the module default
+    // (ISOLATE_BLIND_PUBLISH_CIRCUIT is enabled by default now, under on-device validation).
+    const socket = createTorRelaySocket(fakeManager, ONION, {isolatePublishCircuit: false});
     expect((socket as Partial<IsolatingRelaySocket>).openPublishCircuit).toBeUndefined();
     socket.close();
   });

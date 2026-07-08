@@ -1057,10 +1057,15 @@ export class AppRuntime {
     const epoch = currentEpoch();
     const res = await runTokenDraw({
       connect,
+      // Posting-token draw: blinds under K_post (postIssuerPublicKey) when the community carries it
+      // (token domain separation, #3/#4/#29), else falls back to the single issuer key. purpose
+      // defaults to 'post'. The credential presented for authorization stays the K_enroll credential.
       community: {
         relayUrl: active.relayUrl,
         issuerPublicKey: active.issuerPublicKey,
         organizerPubkey: active.organizerPubkey,
+        postIssuerPublicKey: active.postIssuerPublicKey,
+        readIssuerPublicKey: active.readIssuerPublicKey,
       },
       blindRsa: new RealBlindRsa(),
       credential,

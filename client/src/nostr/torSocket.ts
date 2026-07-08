@@ -44,13 +44,14 @@ let nextSocketId = 0;
  * (its own socketId ⇒ its own SOCKS-auth credential ⇒ its own Tor circuit — IsolateSOCKSAuth) for a
  * single blind-post publish, so the blind EVENT never rides the identity circuit.
  *
- * DEFAULT OFF — the SAFE default for not breaking posting. Real onion-circuit behaviour (a fresh
- * rendezvous per blind post is slower and more failure-prone than reusing the warm feed circuit)
- * cannot be exercised here; it needs on-device Tor validation. Flag OFF keeps the returned socket
- * byte-identical to today's single-circuit publish. Flip this const (or pass
- * `{isolatePublishCircuit: true}`) to validate on a device, then make it the default once proven.
+ * ENABLED (audit #1 full deanonymization closure): blind-post publishes ride a dedicated Tor circuit
+ * distinct from the identity-scoped REQ circuit. A fresh rendezvous per blind post is slower and more
+ * failure-prone than reusing the warm feed circuit, so this is under on-device Tor validation — if it
+ * proves unreliable on a real device, revert this const to `false` (byte-identical to the previous
+ * single-circuit publish) and add the periodic-retry follow-up. Per-call `{isolatePublishCircuit}`
+ * still overrides for tests.
  */
-export const ISOLATE_BLIND_PUBLISH_CIRCUIT = false;
+export const ISOLATE_BLIND_PUBLISH_CIRCUIT = true;
 
 /**
  * A relay socket that can, on demand, open a dedicated circuit-isolated sibling socket for a single
