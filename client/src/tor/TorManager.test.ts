@@ -192,4 +192,39 @@ describe('TorManager', () => {
     expect(manager.getState()).toBe('disconnected');
     expect(manager.getSocksProxy()).toBeNull();
   });
+
+  it('distinguishes a bootstrapped Tor daemon from one configured for the requested onion auth', async () => {
+    const auth = {
+      onionHost: 'a'.repeat(56),
+      privKeyBase32: 'A'.repeat(52),
+    };
+    const otherAuth = {
+      onionHost: 'b'.repeat(56),
+      privKeyBase32: 'B'.repeat(52),
+    };
+    const backend = new ScriptedTorBackend([
+      {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
+    ]);
+    let resolvedAuth: typeof auth | null = null;
+    const manager = new TorManager(backend, {
+      bootstrapTimeoutMs: 1000,
+      resolveOnionAuth: () => resolvedAuth,
+    });
+
+    await manager.connect();
+
+    expect(manager.isOnionAuthActive(null)).toBe(true);
+    expect(manager.isOnionAuthActive(auth)).toBe(false);
+
+    await manager.disconnect();
+    resolvedAuth = auth;
+    await manager.connect();
+
+    expect(manager.isOnionAuthActive(auth)).toBe(true);
+    expect(manager.isOnionAuthActive(otherAuth)).toBe(false);
+    expect(manager.isOnionAuthActive(null)).toBe(false);
+
+    await manager.disconnect();
+    expect(manager.isOnionAuthActive(auth)).toBe(false);
+  });
 });

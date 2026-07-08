@@ -1097,12 +1097,18 @@ const server = createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && url.pathname === '/api/invites') {
-    // Ensure every entry carries its full join code; rebuild it for legacy invites stored
-    // before join codes were persisted (best-effort, from the current config).
+    // Always rebuild UNUSED invite join codes from the live bootstrap config. The invite token is
+    // stable, but relay onion/auth, issuer, organizer, community key, or tag policy may have changed
+    // since it was minted. Returning the persisted stale code can make a valid unused invite
+    // permanently unable to reach the auth-gated relay after a deployment or key rotation.
+    // Used entries retain their historical code for the organizer's audit view.
     const inv = loadInvites();
     const out = {};
     for (const [code, info] of Object.entries(inv)) {
-      out[code] = {...info, joinCode: info.joinCode || buildJoinCode(code)};
+      out[code] = {
+        ...info,
+        joinCode: info.used && info.joinCode ? info.joinCode : buildJoinCode(code),
+      };
     }
     return json(res, {invites: out});
   }

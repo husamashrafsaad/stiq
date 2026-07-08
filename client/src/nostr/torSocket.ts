@@ -11,6 +11,7 @@
 import {NativeEventEmitter, NativeModules, type NativeModule} from 'react-native';
 import {requireTorTransport, type TorManager} from '../tor';
 import {isOnionWsUrl} from '../util/onion';
+import {log} from '../util/log';
 import type {RelaySocket} from './socket';
 
 interface StiqSocketNativeModule {
@@ -113,6 +114,9 @@ function openTorSocket(manager: TorManager, onionUrl: string): RelaySocket {
 
   sub = emitter.addListener('StiqSocket', (event: SocketEvent) => {
     if (event.socketId !== socketId) return;
+    // Privacy-safe transport trace: event type + local socket sequence only, never payload data.
+    // Through the app's leveled logger (dev-console + bounded ring), so it doesn't spam release logs.
+    log.info('torsocket', socketId, event.type);
     switch (event.type) {
       case 'open':
         isOpen = true;

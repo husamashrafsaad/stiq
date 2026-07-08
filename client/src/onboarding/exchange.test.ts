@@ -89,11 +89,13 @@ describe('runCredentialExchange', () => {
     const org = organizer();
     const sockets = [new FakeRelaySocket(), new FakeRelaySocket()];
     let connects = 0;
+    const onRetry = jest.fn();
 
     const resultP = runCredentialExchange({
       connect: () => sockets[connects++]!,
       attempts: 2,
       backoffMs: 0,
+      onRetry,
       community: community(org.pub),
       inviteCode: 'STIQ-ABCD-2345-MNPQ',
       blindRsa: new MockBlindRsa(),
@@ -108,6 +110,7 @@ describe('runCredentialExchange', () => {
     sockets[0]!.close();
 
     await waitFor(() => connects === 2);
+    expect(onRetry).toHaveBeenCalledWith(2, expect.stringContaining('connection closed'));
     sockets[1]!.simulateOpen();
     await waitFor(() => readSent(sockets[1]!).request !== undefined);
     const second = readSent(sockets[1]!);

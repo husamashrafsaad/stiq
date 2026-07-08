@@ -60,12 +60,12 @@ ORG_PASSWORD="${STIQ_ORG_PASSWORD:-}"   # dashboard login password; generated if
 #   auth key. Flip to 1 ONLY after the app rollout (community-code v4 + ClientOnionAuthDir) has
 #   reached your members, then reissue the join code. Rotating it re-locks removed members' reach.
 RELAY_ONION_AUTH="${RELAY_ONION_AUTH:-0}"
-RELAY_AUTH_DIR="${ORG_DIR}/relay_auth"  # community onion-auth private key (0600), when RELAY_ONION_AUTH=1
 
 PREFIX="/opt/stiq"                      # everything the organizer needs, co-located here
 ORG_DIR="${PREFIX}/organizer"           # the issuer/ tree (dashboard + keys)
 CLIENT_DIR="${PREFIX}/client"           # node_modules the organizer imports (../client/node_modules)
 AUTH_DIR="${ORG_DIR}/dashboard_auth"    # client-auth private key + password + access card (0600)
+RELAY_AUTH_DIR="${ORG_DIR}/relay_auth"  # community onion-auth private key (0600), when RELAY_ONION_AUTH=1
 RELAY_ETC="/etc/stiq-relay"
 RELAY_LIB="/var/lib/stiq-relay"
 RELAY_BIN="/usr/local/bin/stiq-relay"
@@ -539,8 +539,13 @@ UNIT
 # ---------------------------------------------------------------------------
 say "Starting services..."
 systemctl daemon-reload
-systemctl enable --now stiq-relay.service >/dev/null 2>&1
-systemctl enable --now stiq-organizer.service >/dev/null 2>&1
+# `enable --now` is a no-op for an already-active unit. Re-runs can change the relay binary,
+# organizer code, PoW settings, relay onion, and (critically) STIQ_ONION_AUTH_KEY, so explicitly
+# restart both processes after installing their units. Otherwise Tor may enforce the newly written
+# authorized-client key while the organizer keeps issuing join codes from its stale environment.
+systemctl enable stiq-relay.service stiq-organizer.service >/dev/null 2>&1
+systemctl restart stiq-relay.service
+systemctl restart stiq-organizer.service
 systemctl enable stiq.target >/dev/null 2>&1 || true
 
 sleep 2

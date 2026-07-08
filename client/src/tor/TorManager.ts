@@ -31,6 +31,16 @@ export interface TorManagerOptions {
 
 const DEFAULT_BOOTSTRAP_TIMEOUT_MS = 60_000;
 
+function sameOnionAuth(
+  a: TorStartConfig['onionAuth'] | null | undefined,
+  b: TorStartConfig['onionAuth'] | null | undefined,
+): boolean {
+  if (!a || !b) {
+    return !a && !b;
+  }
+  return a.onionHost === b.onionHost && a.privKeyBase32 === b.privKeyBase32;
+}
+
 function eventToState(event: TorBackendEvent): ConnectionState {
   switch (event.kind) {
     case 'stopped':
@@ -69,6 +79,10 @@ export class TorManager {
   // value (incl. null) overrides it. Applied on the NEXT connect, so the app sets it when a
   // members-only community becomes active and it takes effect on the ensuing (re)connect.
   private onionAuthOverride?: TorStartConfig['onionAuth'] | null;
+  // Credential actually passed to the currently running Tor backend. Tor can be 100% bootstrapped
+  // without being able to resolve an auth-gated onion, so callers must be able to distinguish
+  // "Tor is connected" from "Tor was started with the key for this onion".
+  private configuredOnionAuth: TorStartConfig['onionAuth'] | null = null;
 
   constructor(
     private readonly backend: TorBackend,
@@ -92,6 +106,15 @@ export class TorManager {
    */
   setOnionAuth(auth: TorStartConfig['onionAuth'] | null): void {
     this.onionAuthOverride = auth;
+  }
+
+  /**
+   * True only when the live Tor daemon was started with exactly this onion credential.
+   * A different key (or a public-onion config) requires a daemon restart because Tor reads
+   * ClientOnionAuthDir at startup.
+   */
+  isOnionAuthActive(auth: TorStartConfig['onionAuth'] | null): boolean {
+    return this.state === 'connected' && sameOnionAuth(this.configuredOnionAuth, auth);
   }
 
   /** The active SOCKS proxy, or null. Non-null ONLY while connected. */
@@ -162,6 +185,7 @@ export class TorManager {
       merged.onionAuth = this.onionAuthOverride ?? undefined;
     }
     const config = buildStartConfig(merged);
+    this.configuredOnionAuth = merged.onionAuth ?? null;
 
     return new Promise<ConnectionState>(resolve => {
       this.releaseInFlight = resolve;

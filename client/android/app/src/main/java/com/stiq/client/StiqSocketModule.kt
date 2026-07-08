@@ -35,6 +35,7 @@ class StiqSocketModule(private val reactContext: ReactApplicationContext) :
 
     override fun getName(): String = "StiqSocket"
 
+    private val logTag = "StiqSocket"
     private val rng = SecureRandom()
 
     private class Connection {
@@ -59,6 +60,7 @@ class StiqSocketModule(private val reactContext: ReactApplicationContext) :
     ) {
         val connection = Connection()
         connections.put(socketId, connection)?.let(::closeConnection)
+        android.util.Log.i(logTag, "$socketId connect start")
 
         Thread {
             try {
@@ -95,10 +97,12 @@ class StiqSocketModule(private val reactContext: ReactApplicationContext) :
                     }
                 }
 
+                android.util.Log.i(logTag, "$socketId websocket open")
                 emit(socketId, "open", null)
                 promise.resolve(null)
                 readLoop(input, socketId, connection)
             } catch (e: Exception) {
+                android.util.Log.e(logTag, "$socketId connect failed", e)
                 if (connections.remove(socketId, connection)) {
                     emit(socketId, "error", e.message ?: "connect failed")
                 }
@@ -144,9 +148,14 @@ class StiqSocketModule(private val reactContext: ReactApplicationContext) :
                         ) {
                             return@execute
                         }
+                        android.util.Log.d(
+                            logTag,
+                            "$socketId send ${nostrMessageType(message)} bytes=${message.toByteArray(Charsets.UTF_8).size}",
+                        )
                         writeFrame(output, 0x1, message.toByteArray(Charsets.UTF_8))
                     }
                 } catch (e: Exception) {
+                    android.util.Log.e(logTag, "$socketId send failed", e)
                     if (connections.remove(socketId, connection)) {
                         emit(socketId, "error", e.message ?: "send failed")
                     }
@@ -308,6 +317,10 @@ class StiqSocketModule(private val reactContext: ReactApplicationContext) :
                             val text = message.toString("UTF-8")
                             message.reset()
                             if (!connection.closed && connections[socketId] === connection) {
+                                android.util.Log.d(
+                                    logTag,
+                                    "$socketId recv ${nostrMessageType(text)} bytes=${text.toByteArray(Charsets.UTF_8).size}",
+                                )
                                 emit(socketId, "message", text)
                             }
                         }
@@ -326,11 +339,13 @@ class StiqSocketModule(private val reactContext: ReactApplicationContext) :
                     // Pong and unknown control frames need no action.
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            android.util.Log.e(logTag, "$socketId read failed", e)
             // A read failure is reported as a close, matching the existing JS reconnect path.
         }
 
         if (connections.remove(socketId, connection)) {
+            android.util.Log.i(logTag, "$socketId websocket closed")
             emit(socketId, "close", null)
         }
         closeConnection(connection)
@@ -397,6 +412,14 @@ class StiqSocketModule(private val reactContext: ReactApplicationContext) :
             // Best-effort teardown.
         }
     }
+
+    /** Return only the Nostr envelope type for diagnostics; never log event content or identifiers. */
+    private fun nostrMessageType(message: String): String =
+        Regex("""^\s*\[\s*"([A-Z-]+)"""")
+            .find(message)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?: "UNKNOWN"
 
     private fun emit(socketId: String, type: String, data: String?) {
         val event = WritableNativeMap()

@@ -24,7 +24,12 @@ const requestNewTorCircuit = (): void => {
   }
 };
 import {ErrorBoundary} from './src/app/ErrorBoundary';
-import {createTorManager, getActiveOnionAuth} from './src/tor';
+import {
+  createTorManager,
+  deriveOnionAuth,
+  getActiveOnionAuth,
+  type OnionAuth,
+} from './src/tor';
 import type {ConnectionState} from './src/connection';
 import {AppShell} from './src/app';
 import {StiqAlertHost} from './src/ui/StiqAlert';
@@ -183,6 +188,9 @@ function App(): React.JSX.Element {
   const exchangeFnRef = useRef<
     ((community: Community, inviteCode: string) => Promise<ExchangeResult>) | null
   >(null);
+  // Releases the temporary join-code onion credential after enrollment completes, or restores the
+  // active community's credential when an additive join is cancelled.
+  const releaseOnboardingTorRef = useRef<((restoreActive: boolean) => void) | null>(null);
   // Lazy draft store: delegates to the runtime's DraftStore once it exists. Stable identity so
   // the composer's autosave effect doesn't churn.
   const draftStoreRef = useRef<DraftStoreApi>({
@@ -253,6 +261,11 @@ function App(): React.JSX.Element {
     // Created once and shared by the bridge cache, the encrypted store, and the runtime.
     const secureStorage = tryCreateSecureStorage();
 
+    // A fresh/additive join may target an auth-gated onion that is not active yet. While that
+    // exchange is pending, its join-code credential must win over the active-community resolver.
+    // `undefined` means no onboarding override; `null` deliberately selects a public onion.
+    let onboardingOnionAuth: OnionAuth | null | undefined;
+
     // Default per-attempt deadline (used by the cold bridge attempts). 90s: long enough for a
     // live bridge to load the consensus, short enough that a dead-bridge stall fails fast and
     // we retry instead of hanging for minutes.
@@ -262,7 +275,8 @@ function App(): React.JSX.Element {
     const manager = createTorManager({
       transport: 'webtunnel',
       bootstrapTimeoutMs: 90_000,
-      resolveOnionAuth: () => getActiveOnionAuth(),
+      resolveOnionAuth: () =>
+        onboardingOnionAuth !== undefined ? onboardingOnionAuth : getActiveOnionAuth(),
     });
 
     // Bind the media service to this manager so images and links fetch over Tor (never the OS
@@ -948,6 +962,24 @@ function App(): React.JSX.Element {
         });
       };
 
+      releaseOnboardingTorRef.current = (restoreActive: boolean): void => {
+        onboardingOnionAuth = undefined;
+        if (!restoreActive) {
+          return;
+        }
+        const activeAuth = getActiveOnionAuth();
+        if (manager.isOnionAuthActive(activeAuth)) {
+          return;
+        }
+        // Cancelling "Join another community" must put the daemon back on the still-active
+        // community's credential. Reuse the normal single-flight cascade and transport preference.
+        rerunRequested = cascadeRunning;
+        void (async () => {
+          await manager.disconnect();
+          void runCascade();
+        })();
+      };
+
       // Default-network change (Wi-Fi↔cellular): the native layer fires StiqTorNetworkChange when
       // the device's default network switches. The live Tor circuits + relay socket are then dead,
       // but a blocking read won't notice for up to the ~90s watchdog — so if we're connected, bounce
@@ -1011,6 +1043,24 @@ function App(): React.JSX.Element {
         }
 
         const promise = (async (): Promise<ExchangeResult> => {
+          const requestedAuth = deriveOnionAuth(community.relayUrl, community.onionAuthKey);
+          onboardingOnionAuth = requestedAuth;
+          if (!manager.isOnionAuthActive(requestedAuth)) {
+            // Tor's network bootstrap can be complete while this onion is still unreachable: v3
+            // client authorization is loaded only when the daemon starts. Restart once with the
+            // pending join code's key before opening the credential mailbox socket.
+            rerunRequested = cascadeRunning;
+            await manager.disconnect();
+            void runCascade();
+            if (!(await waitForTor(150_000))) {
+              return {
+                ok: false,
+                timedOut: true,
+                error: 'Tor could not restart with this community credential',
+              };
+            }
+          }
+
           if (pendingEnrollment?.key !== key) {
             const blindRsa = new RealBlindRsa();
             const entry: PendingEnrollment = {
@@ -1054,6 +1104,9 @@ function App(): React.JSX.Element {
             blindRsa: entry.blindRsa,
             powDifficulty: ENROLL_POW_DIFFICULTY,
             prepared,
+            // A new WebSocket can otherwise reuse the same failed onion rendezvous circuit.
+            // Rotate before attempts 2/3; runCredentialExchange's backoff gives NEWNYM time to land.
+            onRetry: () => requestNewTorCircuit(),
           });
           if (result.ok && pendingEnrollment === entry) {
             pendingEnrollment = null;
@@ -1434,6 +1487,7 @@ function App(): React.JSX.Element {
       for (const cleanup of cleanups) {
         cleanup();
       }
+      releaseOnboardingTorRef.current = null;
       void manager.disconnect();
     };
   // Mount-once bootstrap: owns the in-process Tor daemon and every app-lifetime subscription.
@@ -1574,6 +1628,9 @@ function App(): React.JSX.Element {
       }
       onEnroll={async (session, pin, duressPin, gradient, handle) => {
         await runtimeRef.current?.completeEnrollment(session, pin, duressPin, gradient);
+        // The just-enrolled community is active now, so its normal resolver owns the same onion
+        // credential. Drop the temporary onboarding override before any later community switch.
+        releaseOnboardingTorRef.current?.(false);
         // Connect the feed relay to the just-joined community's relay (now the active community).
         // Nothing community-specific is baked in, so before enrollment there was no feed relay —
         // this is what brings it up and publishes the pending kind-9011 binding event.
@@ -1803,7 +1860,10 @@ function App(): React.JSX.Element {
       onAddIdentity={handleAddIdentity}
       onJoinAnotherCommunity={handleAddIdentity}
       addCommunityMode={addCommunityMode}
-      onExitAddCommunity={() => setAddCommunityMode(false)}
+      onExitAddCommunity={() => {
+        releaseOnboardingTorRef.current?.(true);
+        setAddCommunityMode(false);
+      }}
       onGetBlossomEndpoint={() => runtimeRef.current?.getBlossomEndpoint() ?? ''}
       onSetBlossomEndpoint={url => { void runtimeRef.current?.setBlossomEndpoint(url); }}
       onGetPreferredBrowser={() => runtimeRef.current?.getPreferredBrowser() ?? ''}

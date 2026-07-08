@@ -19,6 +19,7 @@ import type {BlindRsaClient} from './blindrsa';
 import type {Community} from './community';
 import {mineEventPow} from '../dm/nip13';
 import {bytesToBase64} from '../util/base64';
+import {log} from '../util/log';
 import type {RelaySocket} from '../nostr/socket';
 import {
   reqMessage,
@@ -63,6 +64,8 @@ export interface ExchangeOptions {
   attempts?: number;
   /** Pause between fresh socket attempts. */
   backoffMs?: number;
+  /** Best-effort transport recovery before opening the next socket (production requests NEWNYM). */
+  onRetry?: (nextAttempt: number, error: string) => void | Promise<void>;
   /**
    * Reuse a previously prepared enrollment after a UI/Tor retry. The posting key, blinded token,
    * request event, and reply mailbox stay identical, so an already-stored response remains useful.
@@ -247,6 +250,7 @@ function runOneAttempt(
 
     socket.onMessage(raw => {
       const msg = parseRelayMessage(raw);
+      log.info('enroll', 'relay', msg.type);
       if (
         msg.type === 'EVENT' &&
         msg.subId === subId &&
@@ -335,6 +339,11 @@ export async function runCredentialExchange(opts: ExchangeOptions): Promise<Exch
         }`,
       };
       if (i < attempts - 1) {
+        try {
+          await opts.onRetry?.(i + 2, last.error);
+        } catch {
+          // Circuit rotation is best-effort; the next socket may still recover on its own.
+        }
         await sleep(backoffMs);
       }
       continue;
@@ -361,6 +370,11 @@ export async function runCredentialExchange(opts: ExchangeOptions): Promise<Exch
     }
     last = outcome;
     if (i < attempts - 1) {
+      try {
+        await opts.onRetry?.(i + 2, last.error);
+      } catch {
+        // Circuit rotation is best-effort; the next socket may still recover on its own.
+      }
       await sleep(backoffMs);
     }
   }
