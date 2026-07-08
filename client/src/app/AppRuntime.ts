@@ -35,6 +35,7 @@ import {FEED_STORE_READ_KINDS} from '../contracts';
 import {RealBlindRsa} from '../onboarding/blindrsaReal';
 import type {RelaySocket} from '../nostr/socket';
 import {
+  CAPS_SCHEMA_PURPOSE_FINGERPRINTS,
   defaultRelayCapabilities,
   parseRelayCapabilities,
   type RelayCapabilities,
@@ -1420,26 +1421,64 @@ export class AppRuntime {
 
   /**
    * C5 — domain-separation verification. Compare the active community's posting/read issuer-key
-   * fingerprints against the relay's ADVERTISED purpose-key fingerprints and flag a mismatch. Runs at
-   * the two points where either input can change: community resolution (loadActiveCommunityPolicy) and
-   * a caps refresh (onRelayConnected).
+   * fingerprints against the relay's ADVERTISED purpose-key fingerprints and flag a mis-provisioned
+   * invite. Runs at the two points where either input can change: community resolution
+   * (loadActiveCommunityPolicy) and a caps refresh (onRelayConnected).
    *
-   * SHIP-AHEAD SAFETY: the check only fires when caps actually CARRY the relevant fingerprint (relay
-   * advertised it). At caps fallback, purposeKeyFingerprints is empty, so `_communityKeyError` stays
-   * undefined and posting behaves exactly as today. A missing local key is left to the drawExchange
-   * read-gate (a read draw with no `rk`), so a community that simply doesn't do read-metering isn't
-   * flagged here. ANONYMITY: this only compares PUBLIC issuer-key fingerprints — it never touches the
-   * blind-posting secret, the community key, or which key blinds/signs a token.
+   * FINGERPRINT WIRE-FORMAT CONTRACT (see CLIENT_C5_FINGERPRINT_CONTRACT.md): the relay's advertised
+   * `purpose_key_fingerprints.{posting,read,binding}` MUST equal
+   *   sha256_hex( utf8( base64_standard_DER_SPKI_string_of_the_issuer_public_key ) )[:16]
+   * i.e. the relay must base64-encode its DER-SPKI issuer key EXACTLY as the join/community code
+   * carries it (standard base64, with padding, no newlines) and hash THAT string — the same bytes
+   * {@link walletKeyFingerprint} hashes on this side. If the relay instead advertised fingerprints
+   * hashed over PEM text or raw DER bytes, EVERY member would mismatch. That is precisely why the
+   * HARD block below is schema-gated: it cannot fire until the relay advertises a schemaVersion that
+   * GUARANTEES this format.
+   *
+   * SCHEMA GATE / SHIP-AHEAD SAFETY: a fingerprint mismatch (or a read-metered relay + rk-less invite)
+   * only sets `_communityKeyError` — and thus only blocks posting — when
+   * `caps.schemaVersion >= CAPS_SCHEMA_PURPOSE_FINGERPRINTS`. Below that threshold (which includes
+   * today's fallback `schemaVersion` 0) the same condition is ADVISORY only: a `log.warn`, never a
+   * block. And at caps fallback `purposeKeyFingerprints` is empty anyway, so the check finds nothing
+   * and `_communityKeyError` stays undefined — posting behaves byte-for-byte as today. This makes a
+   * premature, relay-triggered posting outage impossible: enforcement can't activate until the relay
+   * pins the format via its advertised schema.
+   *
+   * ANONYMITY: this only compares PUBLIC issuer-key fingerprints — it never touches the blind-posting
+   * secret, the community key, or which key blinds/signs a token.
    */
   private verifyCommunityProvisioning(): void {
     const fps = this._relayCaps.purposeKeyFingerprints;
-    let err: string | undefined;
+    const enforce = this._relayCaps.schemaVersion >= CAPS_SCHEMA_PURPOSE_FINGERPRINTS;
+    // The specific mis-provisioning found, if any (undefined = correctly provisioned).
+    let reason: string | undefined;
     if (fps.posting && this.activePostKeyFp && this.activePostKeyFp !== fps.posting) {
-      err = AppRuntime.COMMUNITY_MISPROVISIONED;
+      reason = `posting-key fingerprint mismatch (invite ${this.activePostKeyFp} != relay ${fps.posting})`;
     } else if (fps.read && this.activeReadKeyFp && this.activeReadKeyFp !== fps.read) {
-      err = AppRuntime.COMMUNITY_MISPROVISIONED;
+      reason = `read-key fingerprint mismatch (invite ${this.activeReadKeyFp} != relay ${fps.read})`;
+    } else if (fps.read && this.activeReadKeyFp === undefined) {
+      // Trap 2 — the relay advertises read metering (fps.read) but THIS invite carries no `rk`, so
+      // there is no read key to compare and nothing downstream flags it (the drawExchange read-gate
+      // isn't wired until C7). Catch the mis-provisioning here: the invite needs updating.
+      reason = 'relay advertises read metering but this invite carries no read key (rk)';
     }
-    this._communityKeyError = err;
+
+    if (!reason) {
+      this._communityKeyError = undefined;
+      return;
+    }
+    if (enforce) {
+      this._communityKeyError = AppRuntime.COMMUNITY_MISPROVISIONED;
+    } else {
+      // Below the schema threshold the relay does not yet GUARANTEE the pinned fingerprint format, so
+      // a mismatch is more likely a format skew than a real mis-provisioning. Advise only — NEVER
+      // block posting (ship-ahead safety).
+      this._communityKeyError = undefined;
+      log.warn(
+        'caps',
+        `C5 provisioning advisory (schemaVersion ${this._relayCaps.schemaVersion} < ${CAPS_SCHEMA_PURPOSE_FINGERPRINTS}; advisory only, not blocking): ${reason}`,
+      );
+    }
   }
 
   /**

@@ -17,6 +17,8 @@ import {MockBlindRsa} from '../onboarding/blindrsa';
 import {communityId} from '../communities/communityStore';
 import {EpochWallet, walletKeyFingerprint} from '../blind/wallet';
 import {getBytesPerToken, setBytesPerToken} from '../blind/tokenCost';
+import {CAPS_SCHEMA_PURPOSE_FINGERPRINTS} from '../nostr/capabilities';
+import {clearRecentLogs, getRecentLogs} from '../util/log';
 import {DM_POW_DIFFICULTY, ENROLL_POW_DIFFICULTY} from '../config';
 import type {Community} from '../onboarding/community';
 import {finalizeEvent, generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
@@ -138,17 +140,67 @@ describe('C4 — capability-driven PoW', () => {
 });
 
 describe('C5 — domain-separation verification', () => {
-  it('MISMATCH: relay advertises a posting fingerprint the community key does not match → post fails loudly', async () => {
+  // The schema at/above which a fingerprint mismatch HARD-blocks; below it, advisory only. Kept in
+  // step with CAPS_SCHEMA_PURPOSE_FINGERPRINTS in ../nostr/capabilities.
+  const AT = CAPS_SCHEMA_PURPOSE_FINGERPRINTS;
+  const BELOW = CAPS_SCHEMA_PURPOSE_FINGERPRINTS - 1;
+
+  it('MISMATCH at/above schema threshold: posting fingerprint the community key does not match → post fails loudly', async () => {
     const wrongFp = walletKeyFingerprint('SOME-OTHER-KEY');
-    const {runtime} = await enrolled(() => capsDoc({purpose_key_fingerprints: {posting: wrongFp}}));
-    await runtime.onRelayConnected(); // negotiate caps → mismatch flagged
+    const {runtime} = await enrolled(() =>
+      capsDoc({schema_version: AT, purpose_key_fingerprints: {posting: wrongFp}}),
+    );
+    await runtime.onRelayConnected(); // negotiate caps → mismatch flagged (schema guarantees format)
     await expect(runtime.post('should be blocked')).rejects.toThrow('community mis-provisioned — update your invite');
     runtime.dispose();
   });
 
-  it('MATCH: relay advertises the community’s own posting fingerprint → posting proceeds (blind)', async () => {
+  it('MISMATCH below schema threshold: ADVISORY only — no block, posting still works (format not yet pinned)', async () => {
+    const wrongFp = walletKeyFingerprint('SOME-OTHER-KEY');
     const {runtime, secure, published} = await enrolled(() =>
-      capsDoc({purpose_key_fingerprints: {posting: ISSUER_FP}}),
+      capsDoc({schema_version: BELOW, purpose_key_fingerprints: {posting: wrongFp}}),
+    );
+    clearRecentLogs();
+    await runtime.onRelayConnected(); // caps say schema < threshold → do NOT enforce
+    await seedWallet(secure);
+    published.length = 0;
+    // Posting is NOT blocked — a mismatch below the pinned-format schema can't brick the community.
+    await expect(runtime.post('still posts')).resolves.toBeUndefined();
+    expect(isBlind(published.find(e => e.kind === 1)!)).toBe(true);
+    // But it IS surfaced as an advisory warning (not silently swallowed).
+    expect(
+      getRecentLogs().some(l => l.level === 'warn' && /C5 provisioning advisory/.test(l.msg)),
+    ).toBe(true);
+    runtime.dispose();
+  });
+
+  it('READ-HALF (Trap 2) at/above threshold: relay advertises read metering but invite has no rk → blocks', async () => {
+    // v3 community carries NO readIssuerPublicKey (no `rk`), so activeReadKeyFp is undefined.
+    const {runtime} = await enrolled(() =>
+      capsDoc({schema_version: AT, purpose_key_fingerprints: {read: walletKeyFingerprint('READ-KEY')}}),
+    );
+    await runtime.onRelayConnected();
+    await expect(runtime.post('needs updated invite')).rejects.toThrow(
+      'community mis-provisioned — update your invite',
+    );
+    runtime.dispose();
+  });
+
+  it('READ-HALF below threshold: rk-less invite + read metering advertised → advisory only, posting works', async () => {
+    const {runtime, secure, published} = await enrolled(() =>
+      capsDoc({schema_version: BELOW, purpose_key_fingerprints: {read: walletKeyFingerprint('READ-KEY')}}),
+    );
+    await runtime.onRelayConnected();
+    await seedWallet(secure);
+    published.length = 0;
+    await expect(runtime.post('still posts')).resolves.toBeUndefined();
+    expect(isBlind(published.find(e => e.kind === 1)!)).toBe(true);
+    runtime.dispose();
+  });
+
+  it('MATCH at/above threshold: relay advertises the community’s own posting fingerprint → posting proceeds (blind)', async () => {
+    const {runtime, secure, published} = await enrolled(() =>
+      capsDoc({schema_version: AT, purpose_key_fingerprints: {posting: ISSUER_FP}}),
     );
     await runtime.onRelayConnected();
     await seedWallet(secure);

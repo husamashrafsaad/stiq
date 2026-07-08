@@ -1,4 +1,5 @@
 import {
+  CAPS_SCHEMA_PURPOSE_FINGERPRINTS,
   defaultRelayCapabilities,
   fetchRelayCapabilities,
   fetchRelaySupportsNip29,
@@ -36,6 +37,13 @@ describe('parseRelayCapabilities', () => {
     expect(caps.allowedKinds).toEqual([1, 7, 1111]);
     expect(caps.limitation).toEqual({maxContentLength: 8000, maxEventTags: 100, maxLimit: 500});
     expect(caps.supportedNips).toEqual([1, 11, 29, 77]);
+  });
+
+  it('C5 ship-ahead safety: fallback schemaVersion is BELOW the purpose-fingerprint enforcement threshold', () => {
+    // The C5 hard block only activates at/above CAPS_SCHEMA_PURPOSE_FINGERPRINTS. Today's fallback
+    // caps (older relay / failed fetch) MUST report a schema below it, so enforcement can never
+    // trigger a posting outage until a relay advertises a schema that pins the fingerprint format.
+    expect(defaultRelayCapabilities().schemaVersion).toBeLessThan(CAPS_SCHEMA_PURPOSE_FINGERPRINTS);
   });
 
   it('accepts the underscore spelling stiq_capabilities', () => {

@@ -54,6 +54,16 @@ const KEYFP_ITEM = 'stiq.wallet.keyfp';
  * re-enrollment) and discard the now-unspendable batch rather than spend it FIFO into relay
  * rejections. Computed identically to how drawExchange picks the blinding key:
  * `postIssuerPublicKey ?? issuerPublicKey`.
+ *
+ * WIRE-FORMAT CONTRACT (do NOT change this function — it is ALSO the local wallet-siloing key and
+ * must stay stable): `issuerPublicKey` is the base64-standard DER-SPKI string carried by the
+ * join/community code (standard base64, with padding, no newlines). C5's cross-process check
+ * (AppRuntime.verifyCommunityProvisioning) compares THIS value against the relay's advertised
+ * `purpose_key_fingerprints`, so the relay MUST produce the SAME fingerprint from the SAME string:
+ *   fingerprint = sha256_hex( utf8( base64_standard_DER_SPKI_string ) )[:16]
+ * The relay must base64-encode its DER-SPKI issuer key EXACTLY as the code carries it and hash THAT
+ * string — NOT the PEM text and NOT the raw DER bytes. See CLIENT_C5_FINGERPRINT_CONTRACT.md for a
+ * concrete test vector the relay must reproduce.
  */
 export function walletKeyFingerprint(issuerPublicKey: string): string {
   return sha256Hex(utf8ToBytes(issuerPublicKey)).slice(0, 16);

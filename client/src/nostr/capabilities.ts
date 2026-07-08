@@ -53,6 +53,23 @@ export interface RelayCapabilities {
   supportedNips: number[];
 }
 
+/**
+ * The `caps.schemaVersion` at/above which the relay GUARANTEES it advertises
+ * `purpose_key_fingerprints` in the pinned wire-format (see CLIENT_C5_FINGERPRINT_CONTRACT.md):
+ * each fingerprint MUST equal `sha256_hex(utf8(base64_standard_DER_SPKI_string))[:16]` — i.e. the
+ * relay base64-encodes its DER-SPKI issuer key EXACTLY as the join/community code carries it and
+ * hashes THAT string, matching the client's {@link walletKeyFingerprint} byte-for-byte.
+ *
+ * The C5 domain-separation check (AppRuntime.verifyCommunityProvisioning) only HARD-BLOCKS posting
+ * on a fingerprint mismatch at/above this schema; below it a mismatch is advisory-only (`log.warn`),
+ * because the wire-format isn't yet guaranteed and a mismatch is more likely a harmless format skew
+ * than a real mis-provisioning. Today's fallback caps report schemaVersion 0 (< this threshold), so
+ * enforcement cannot activate until a relay advertises a schema that pins the format — this is what
+ * makes a premature, relay-triggered posting outage impossible. Bump in lock-step with the relay
+ * only once the relay's advertised format is frozen.
+ */
+export const CAPS_SCHEMA_PURPOSE_FINGERPRINTS = 1;
+
 /** Every kind the client publishes or ingests, de-duplicated — the fallback allow-list. */
 const CLIENT_KINDS: number[] = Array.from(new Set([...SUBSCRIBED_KINDS, ...GROUP_KINDS]));
 
