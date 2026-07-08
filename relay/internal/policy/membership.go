@@ -55,6 +55,18 @@ const (
 	KindDrawResponse = 9025
 )
 
+// KindUnlockRequest / KindUnlockResponse are the encrypted-content read-meter mailbox events
+// (content-encryption + read-token metering). A member drops an unlock request (blind read-token,
+// unlinkable) addressed to the organizer; the organizer drops the unlock response (the rotating
+// content key K_E, or a per-epoch grant) addressed to the member's ephemeral reply key. Both are
+// ephemeral-signed store-and-forward, so — exactly like the enroll/draw mailbox — membership can't
+// gate them and NIP-13 proof-of-work does instead. Without an admission branch, 9026 would fall to
+// "not a member" and 9027 to "kind not permitted", so the read-meter could never complete.
+const (
+	KindUnlockRequest  = 9026
+	KindUnlockResponse = 9027
+)
+
 const (
 	tagToken = "stiq_token"
 	tagSig   = "stiq_sig"
@@ -240,6 +252,14 @@ func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (rejec
 	}
 	// Epoch-token-draw mailbox: same PoW-gated store-and-forward as enrollment.
 	if event.Kind == KindDrawRequest || event.Kind == KindDrawResponse {
+		return m.handlePoW(event, m.enrollDifficulty())
+	}
+	// Read-meter unlock mailbox: same PoW-gated store-and-forward as the enroll/draw mailbox. The
+	// request (9026) and the response (9027) are both ephemeral-signed (the organizer answers from a
+	// dedicated mailbox key, not its config key), so membership can't gate them — enroll-PoW does.
+	// Without this branch 9026 fell to "not a member" and 9027 to "kind not permitted", so the
+	// read-meter could never complete end-to-end.
+	if event.Kind == KindUnlockRequest || event.Kind == KindUnlockResponse {
 		return m.handlePoW(event, m.enrollDifficulty())
 	}
 	// Blind post (PLAN.md §3.6 generalized to all content): an allow-listed content kind signed
@@ -432,12 +452,18 @@ func (m *Membership) handleBinding(event *nostr.Event) (reject bool, msg string)
 		return true, "blocked: invalid membership credential"
 	}
 	id := membership.TokenID(cred.Token)
-	if m.store.IsSpent(id) {
-		return true, "blocked: membership credential already used"
+	// Idempotent fast-path: this device already completed its binding (e.g. an earlier attempt whose OK
+	// frame was lost in transit). It is already a member, so admit without touching the spent-set.
+	if m.store.IsBound(event.PubKey) {
+		return false, ""
 	}
-	// Bind re-checks spent-ness under its write lock and returns ErrTokenSpent if it lost the race
-	// with a concurrent binding of the same credential — treat that as "already used", not a server
-	// error, so one credential can never mint two accounts (the double-spend race, PLAN.md §3.3).
+	// Bind is the authoritative double-spend guard: it re-checks spent-ness under its write lock and
+	// binds the credential's spent-record to THIS pubkey, returning ErrTokenSpent only when a DIFFERENT
+	// device already owns it (the double-spend race, PLAN.md §3.3). We deliberately do NOT short-circuit
+	// on a bare IsSpent(id) here: store.Bind binds the record to the owning pubkey, so a credential whose
+	// spend persisted but whose bound-state save() failed must stay completable by the SAME device — a
+	// stale IsSpent short-circuit would lock that member out permanently (finding R2). ErrTokenSpent from
+	// Bind is treated as "already used", not a server error, so one credential can never mint two accounts.
 	if err := m.store.Bind(id, event.PubKey); err != nil {
 		if errors.Is(err, membership.ErrTokenSpent) {
 			return true, "blocked: membership credential already used"

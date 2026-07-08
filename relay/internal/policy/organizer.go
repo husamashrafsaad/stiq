@@ -33,6 +33,9 @@ const (
 	dGov = "stiq:gov"
 	// dModLimits carries per-action daily/weekly caps on a moderator's kind-1984 actions.
 	dModLimits = "stiq:mod-limits"
+	// dPermissions carries per-moderator action scopes (separation of powers). The relay hard-enforces
+	// that a rostered moderator may only take an action its granted scope set includes.
+	dPermissions = "stiq:permissions"
 	// stiqConfigPrefix scopes the organizer-only `d` tags. Any kind-30078 event whose `d`
 	// starts with this is reserved to the organizer key; bound members may still publish
 	// their own app data under other `d` tags.
@@ -44,7 +47,14 @@ const (
 const (
 	kindNote     = 1
 	kindLongform = 30023
+	// kindComment is a NIP-22 comment (1111). An author-note pinned comment carries the pinMarkerTag
+	// and is subject to the organizer's author-note max-length rule.
+	kindComment = 1111
 )
+
+// pinMarkerTag flags a kind-1111 comment as the post author's pinned author-note (see client
+// feed/pinned.ts). Only these comments are length-checked against the author-note rule.
+const pinMarkerTag = "stiq-pin"
 
 // kindModAction is a NIP-56 report (1984); a moderator's report is a moderation action whose
 // rate the organizer can cap. kindCreateGroup is the NIP-29 group/channel-create event (9007).
@@ -152,6 +162,9 @@ type ConfigHolder struct {
 	tagAllowMember bool
 	// tagMax caps the number of `t` tags on a post. 0 = unlimited.
 	tagMax int
+	// tagScopes maps a `t` tag to the post type it may appear on ("note" or "article"), from the
+	// tag-policy `tsc` field. A tag absent here is allowed on any type (backward compatible).
+	tagScopes map[string]string
 	// postRules holds per-post-type length rules (from stiq:post-rules). Only max length is
 	// hard-enforced here; nil ⇒ unconfigured (no length enforcement).
 	postRules *postRules
@@ -159,6 +172,13 @@ type ConfigHolder struct {
 	gov govRules
 	// modLimits holds per-action caps on a moderator's kind-1984 actions (from stiq:mod-limits).
 	modLimits map[string]Window
+	// permissions (from stiq:permissions): per-moderator action scopes. permsSet is false until a
+	// permissions doc is applied; while false every rostered moderator holds every scope (backward-
+	// compatible with the flat roster / client ALL_MOD_SCOPES fallback). permDefault is the scope set
+	// for a moderator not listed in permMods; permMods holds per-hexpubkey overrides. Guarded by mu.
+	permsSet    bool
+	permDefault map[string]struct{}
+	permMods    map[string]map[string]struct{}
 	// member reads bind age for newcomer enforcement; nil disables newcomer checks.
 	member MemberInfo
 	// modActions tracks each moderator's per-day action counts for mod-limit enforcement.
@@ -179,8 +199,9 @@ type appliedVersion struct {
 
 // postRules is the parsed per-post-type length policy. mx == 0 ⇒ unlimited.
 type postRules struct {
-	noteMax    int // kind-1: max characters
-	articleMax int // kind-30023: max words
+	noteMax       int // kind-1: max characters
+	articleMax    int // kind-30023: max words
+	authorNoteMax int // kind-1111 pinned author-note: max characters (runes); 0 ⇒ unlimited
 }
 
 // govRules is the parsed governance policy. channelCreate ∈ {"", "any", "mods", "org"}.
@@ -305,6 +326,11 @@ func (h *ConfigHolder) RejectEvent(_ context.Context, event *nostr.Event) (rejec
 		}
 		return false, ""
 	}
+	// A kind-1111 comment carrying the pin marker is the post author's author-note; enforce its
+	// max length. Ordinary comments are unaffected.
+	if event.Kind == kindComment {
+		return h.checkAuthorNote(event)
+	}
 	// Every channel-creation path the app supports is subject to the gov channel-create rule: NIP-29
 	// group create (9007), NIP-28 channel create (40), and NIP-53 live-activity create (30311). Gating
 	// only 9007 let a member bypass "only org/mods may create channels" via kind 40 / 30311. (#72)
@@ -336,6 +362,7 @@ func (h *ConfigHolder) checkTags(event *nostr.Event) (reject bool, msg string) {
 	allowMember := h.tagAllowMember
 	community := h.tagCommunity
 	maxTags := h.tagMax
+	tagScopes := h.tagScopes
 	h.mu.RUnlock()
 	// Organizers curate the policy and are exempt from it.
 	if h.IsOrganizer(event.PubKey) {
@@ -353,6 +380,22 @@ func (h *ConfigHolder) checkTags(event *nostr.Event) (reject bool, msg string) {
 			return true, fmt.Sprintf("blocked: too many tags (%d); this community allows at most %d", count, maxTags)
 		}
 	}
+	// Per-tag post-type scope (tsc): a tag mapped to a scope may appear only on the matching post
+	// type — "note" on kind-1, "article" on kind-30023. A tag with no mapping is allowed on any type,
+	// so an absent/empty tsc is fully backward-compatible. Enforced independently of member-tag policy.
+	if len(tagScopes) > 0 {
+		postType := "note"
+		if event.Kind == kindLongform {
+			postType = "article"
+		}
+		for _, tag := range event.Tags {
+			if len(tag) >= 2 && tag[0] == "t" {
+				if sc, ok := tagScopes[tag[1]]; ok && sc != "" && sc != postType {
+					return true, fmt.Sprintf("blocked: tag %q is only allowed on %s posts", tag[1], sc)
+				}
+			}
+		}
+	}
 	if allowMember {
 		return false, ""
 	}
@@ -362,6 +405,29 @@ func (h *ConfigHolder) checkTags(event *nostr.Event) (reject bool, msg string) {
 				return true, fmt.Sprintf("blocked: tag %q is not permitted in this community", tag[1])
 			}
 		}
+	}
+	return false, ""
+}
+
+// checkAuthorNote enforces the organizer's author-note max length on a kind-1111 pinned author-note
+// (a comment carrying the pin marker). Measured in runes, matching the client composer. Organizers
+// are exempt; an unconfigured rule (nil postRules or anmx == 0) is unenforced. Ordinary comments
+// (no pin marker) are never length-checked here.
+func (h *ConfigHolder) checkAuthorNote(event *nostr.Event) (reject bool, msg string) {
+	if h.IsOrganizer(event.PubKey) {
+		return false, ""
+	}
+	if _, ok := tagValue(event, pinMarkerTag); !ok {
+		return false, ""
+	}
+	h.mu.RLock()
+	rules := h.postRules
+	h.mu.RUnlock()
+	if rules == nil || rules.authorNoteMax <= 0 {
+		return false, ""
+	}
+	if n := len([]rune(event.Content)); n > rules.authorNoteMax {
+		return true, fmt.Sprintf("blocked: author note is %d characters; this community allows at most %d", n, rules.authorNoteMax)
 	}
 	return false, ""
 }
@@ -478,6 +544,12 @@ func (h *ConfigHolder) checkModAction(event *nostr.Event) (reject bool, msg stri
 		return false, "" // ordinary member report, not a moderator action
 	}
 	action := modActionName(event)
+	// Separation of powers: a rostered moderator may take an action only if its granted scope set (from
+	// stiq:permissions) includes it. Checked BEFORE the rate-limit counters so a scope-denied action
+	// never consumes quota. Defaults permissive when no permissions doc is published. (T7)
+	if !h.modActionPermitted(event.PubKey, action) {
+		return true, "blocked: your moderator role does not permit this action"
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	win, ok := h.modLimits[action]
@@ -518,6 +590,47 @@ func modActionName(event *nostr.Event) string {
 	return "hide"
 }
 
+// hasModScope reports whether moderator pubkey holds scope under the organizer's stiq:permissions
+// doc. When no permissions doc has been published (permsSet == false), every rostered moderator holds
+// every scope — backward-compatible with the flat roster and the client's ALL_MOD_SCOPES fallback.
+func (h *ConfigHolder) hasModScope(pubkey, scope string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if !h.permsSet {
+		return true
+	}
+	set, ok := h.permMods[pubkey]
+	if !ok {
+		set = h.permDefault
+	}
+	_, has := set[scope]
+	return has
+}
+
+// modActionPermitted maps a moderator action (the stiq-action value; "hide" when absent) to the
+// scope it requires and reports whether pubkey holds it. A "hide" may target a post OR a comment and
+// the relay can't resolve the target's type in this hook, so it admits a hide when the moderator holds
+// EITHER hide scope (the client enforces the finer hide-post/hide-comment split). An action with no
+// scope mapping (advisory log-* directives, unknown values) is not scope-gated here. (T7)
+func (h *ConfigHolder) modActionPermitted(pubkey, action string) bool {
+	switch action {
+	case "hide":
+		return h.hasModScope(pubkey, "hide-post") || h.hasModScope(pubkey, "hide-comment")
+	case "ban", "unban":
+		return h.hasModScope(pubkey, "ban")
+	case "restore":
+		return h.hasModScope(pubkey, "restore")
+	case "lock", "unlock":
+		return h.hasModScope(pubkey, "lock")
+	case "retag":
+		return h.hasModScope(pubkey, "retag")
+	case "pin", "unpin":
+		return h.hasModScope(pubkey, "pin")
+	default:
+		return true // unmapped action (advisory log directives, unknown) — not scope-gated
+	}
+}
+
 // sums returns the daily (today) and weekly (7-day) counts for an action.
 func (mc *modActionCounter) sums(action string, today int64) (daily, weekly int) {
 	for day, bucket := range mc.days {
@@ -552,7 +665,7 @@ func (h *ConfigHolder) LoadFrom(ctx context.Context, query func(context.Context,
 		return
 	}
 	authors := h.Organizers()
-	for _, d := range []string{dModerators, dLimits, dTagPolicy, dPostRules, dGov, dModLimits} {
+	for _, d := range []string{dModerators, dLimits, dTagPolicy, dPostRules, dGov, dModLimits, dPermissions} {
 		ch, err := query(ctx, nostr.Filter{
 			Kinds:   []int{KindAppData},
 			Authors: authors,
@@ -642,17 +755,27 @@ func (h *ConfigHolder) apply(event *nostr.Event, d string) {
 		if raw.Max != nil && *raw.Max > 0 {
 			maxTags = *raw.Max
 		}
+		var scopes map[string]string
+		if len(raw.Tsc) > 0 {
+			scopes = make(map[string]string, len(raw.Tsc))
+			for t, sc := range raw.Tsc {
+				if t != "" && (sc == "note" || sc == "article") {
+					scopes[t] = sc
+				}
+			}
+		}
 		h.mu.Lock()
 		h.tagCommunity = community
 		h.tagAllowMember = raw.Mem == nil || *raw.Mem // absent ⇒ permissive
 		h.tagMax = maxTags
+		h.tagScopes = scopes
 		h.mu.Unlock()
 	case dPostRules:
 		var raw postRulesJSON
 		if err := json.Unmarshal([]byte(event.Content), &raw); err != nil {
 			return
 		}
-		pr := &postRules{noteMax: raw.Note.max(), articleMax: raw.Article.max()}
+		pr := &postRules{noteMax: raw.Note.max(), articleMax: raw.Article.max(), authorNoteMax: nonNeg(raw.Anmx)}
 		h.mu.Lock()
 		h.postRules = pr
 		h.mu.Unlock()
@@ -678,6 +801,23 @@ func (h *ConfigHolder) apply(event *nostr.Event, d string) {
 		h.mu.Lock()
 		h.modLimits = raw.toMap()
 		h.mu.Unlock()
+	case dPermissions:
+		var raw permissionsJSON
+		if err := json.Unmarshal([]byte(event.Content), &raw); err != nil {
+			return
+		}
+		def := scopeSet(raw.Def)
+		mods := make(map[string]map[string]struct{}, len(raw.Mods))
+		for pk, sc := range raw.Mods {
+			if pk != "" {
+				mods[pk] = scopeSet(sc)
+			}
+		}
+		h.mu.Lock()
+		h.permsSet = true
+		h.permDefault = def
+		h.permMods = mods
+		h.mu.Unlock()
 	}
 }
 
@@ -696,6 +836,9 @@ type tagPolicyJSON struct {
 	Pin *bool    `json:"pin"`
 	Mem *bool    `json:"mem"`
 	Max *int     `json:"max"`
+	// Tsc maps a community tag to the post type it may appear on ("note" or "article"). Absent ⇒ the
+	// tag is allowed on any type (relay previously ignored this field; now enforced, T8).
+	Tsc map[string]string `json:"tsc"`
 }
 
 // postRulesJSON is the compact wire form of stiq:post-rules. Only max length (mx) is
@@ -703,6 +846,8 @@ type tagPolicyJSON struct {
 type postRulesJSON struct {
 	Note    typeRuleJSON `json:"note"`
 	Article typeRuleJSON `json:"article"`
+	// Anmx is the author-note (pinned comment) max length in runes. 0/absent ⇒ unenforced (T8).
+	Anmx int `json:"anmx"`
 }
 
 type typeRuleJSON struct {
@@ -763,6 +908,26 @@ func (m modLimitsJSON) toMap() map[string]Window {
 	add("pin", m.Pin)
 	add("unpin", m.Unpin)
 	return out
+}
+
+// permissionsJSON is the compact wire form of stiq:permissions (shared with the client + dashboard):
+// def = scopes for any moderator not explicitly listed; mods = per-hexpubkey scope overrides. Scopes
+// are a subset of {hide-post, hide-comment, ban, retag, pin, lock, restore}.
+type permissionsJSON struct {
+	Def  []string            `json:"def"`
+	Mods map[string][]string `json:"mods"`
+}
+
+// scopeSet builds a set from a scope list, dropping empties. Unknown scope strings are kept as-is
+// (harmless: membership is only ever tested against the known action→scope mapping).
+func scopeSet(scopes []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(scopes))
+	for _, s := range scopes {
+		if s != "" {
+			set[s] = struct{}{}
+		}
+	}
+	return set
 }
 
 func dTag(event *nostr.Event) string {

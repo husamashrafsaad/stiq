@@ -101,9 +101,13 @@ cat > /etc/stiq-relay/config.json <<JSONEOF
   ],
   "data_dir": "/var/lib/stiq-relay/data",
   "membership_file": "/var/lib/stiq-relay/membership.json",
-  "pow_difficulty": 20
+  "pow_difficulty": 20,
+  "enroll_pow": 12
 }
 JSONEOF
+# NOTE: enroll_pow is set explicitly (12) to match the shipped client's ENROLL_POW_DIFFICULTY and
+# the organizer's mailbox mining difficulty. enroll_pow falls back to pow_difficulty (20) when
+# omitted, which the shipped app never mines -- leaving it out silently breaks every enrollment.
 
 chown stiq:stiq /etc/stiq-relay/config.json
 chmod 600 /etc/stiq-relay/config.json

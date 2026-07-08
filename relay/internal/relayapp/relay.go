@@ -39,15 +39,19 @@ type Reloader struct {
 
 // Apply atomically updates the organizer pubkeys in both the ConfigHolder and the Membership
 // guard. Rate limits and tag policy are applied live whenever the organizer republishes their
-// kind-30078 events; no extra action is needed here for those. The only config.json fields
-// that affect live behaviour and need explicit Apply are organizer_pubkeys (which control who
-// can publish those kind-30078 events in the first place).
+// kind-30078 events; no extra action is needed here for those. The config.json fields that affect
+// live behaviour and need explicit Apply are the STATIC (not organizer-published) ones:
+// organizer_pubkeys (who may publish kind-30078 at all), blind_required, and bytes_per_token.
 func (r *Reloader) Apply(cfg config.Config) {
 	r.holder.UpdateOrganizers(cfg.OrganizerPubkeys)
 	r.m.UpdateOrganizers(r.holder.Organizers())
 	// blind_required is a static config.json flag (not organizer-published), so apply it on reload
 	// too — an operator can flip the bound-npub bypass closed via SIGHUP without a full restart.
 	r.m.UpdateBlindRequired(cfg.BlindRequired)
+	// bytes_per_token is likewise a static config.json flag (weight-priced anti-spam), so reload it
+	// on SIGHUP for the same reason — an operator can tune the per-byte token price without a full
+	// restart, consistent with blind_required above. 0 keeps one-token-per-event (dark).
+	r.m.UpdateBytesPerToken(cfg.BytesPerToken)
 }
 
 // New builds a khatru relay with the signature + membership policies and storage wired in.

@@ -195,7 +195,16 @@ func (s *MemStore) Bind(tokenID, pubkey string) error {
 	// two binds of the same credential race, exactly one wins and the loser gets ErrTokenSpent. The
 	// binding token is PERMANENT (never TTL-pruned) — a credential must never become reusable.
 	if s.spentDB != nil {
-		if err := s.spentDB.spend([]string{tokenID}, 0); err != nil {
+		// Bind the spent-record to the OWNING pubkey (spendForEvent) rather than a strict one-shot spend.
+		// This makes a save() failure RECOVERABLE instead of permanently burning the credential: the
+		// durable spend lands first, but if the subsequent bound/boundAt save() fails, a retry by the
+		// SAME device re-runs Bind, the spend converges idempotently (the token is already owned by this
+		// pubkey → spendForEvent returns nil), and the bound state is persisted on the retry. A DIFFERENT
+		// device presenting the same credential still loses — spendForEvent returns ErrTokenSpent — so
+		// double-spend protection is unchanged. ttl 0: the record is permanent (a credential must never
+		// become reusable). Because the owner is the pubkey, boot can also reconcile the binding from the
+		// spent-set alone if the JSON bound state was ever lost.
+		if err := s.spentDB.spendForEvent([]string{tokenID}, pubkey, 0); err != nil {
 			return err
 		}
 		s.mu.Lock()

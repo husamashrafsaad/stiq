@@ -9,6 +9,7 @@
 package main
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
@@ -56,7 +57,6 @@ func main() {
 	if err != nil {
 		log.Fatalf("relay: %v", err)
 	}
-	defer closeStore()
 
 	if os.Getenv("STIQ_RELAY_DEBUG_LOG") == "1" {
 		storage := "in-memory (ephemeral)"
@@ -133,8 +133,38 @@ func main() {
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	if err := server.ListenAndServe(); err != nil {
+
+	// Graceful shutdown on SIGINT/SIGTERM. ListenAndServe blocks and its error path is log.Fatal
+	// (which os.Exit's, skipping every deferred cleanup), so a `defer closeStore()` never runs on a
+	// real termination signal — the badger event store and spent-set would close uncleanly. Instead we
+	// serve in a goroutine and, on a termination signal, drain in-flight requests within a bounded
+	// window and then close the store EXPLICITLY. SIGHUP keeps its hot-reload semantics (its own
+	// goroutine above); it is intentionally NOT in this set, so a reload never triggers a shutdown.
+	serveErr := make(chan error, 1)
+	go func() {
+		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			serveErr <- err
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	select {
+	case err := <-serveErr:
+		// The listener failed to bind/serve — nothing to drain. Close the store, then exit non-zero.
+		closeStore()
 		log.Fatal(err)
+	case sig := <-stop:
+		if os.Getenv("STIQ_RELAY_DEBUG_LOG") == "1" {
+			log.Printf("stiq-relay shutting down on %s", sig)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := server.Shutdown(ctx); err != nil {
+			log.Printf("graceful shutdown: %v", err)
+		}
+		// Close the store on the clean path so badger flushes and releases its locks before we exit.
+		closeStore()
 	}
 }
 

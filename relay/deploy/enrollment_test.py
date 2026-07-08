@@ -86,7 +86,7 @@ def check_organizer():
             return True
     except Exception:
         print(f"Organizer dashboard: NOT running at {ORGANIZER_URL}")
-        print("  Start it with: relay\\organizer.exe --key relay\\issuer_private.pem")
+        print("  Start it with: cd issuer && node organizer-server.mjs")
         return False
 
 def generate_invite():

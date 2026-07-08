@@ -272,14 +272,22 @@ export async function startMailbox(o) {
   const {finalizeEvent, getEventHash} = ntPure;
   const responsePublisher = createResponsePublisher();
 
-  /** Mine a `nonce` tag so the (unsigned) event id has >= difficulty leading zero bits. */
-  function mine(unsigned, difficulty) {
+  /**
+   * Mine a `nonce` tag so the (unsigned) event id has >= difficulty leading zero bits.
+   * Async + periodically yields to the event loop: this runs on the SHARED loop that also serves the
+   * dashboard, so an unyielding loop (a high difficulty, or a burst of responses) would wedge the
+   * single JS thread and stall HTTP. Yielding every YIELD_EVERY tries keeps the process responsive
+   * while leaving the mined result (same difficulty, same hash convention) byte-identical.
+   */
+  async function mine(unsigned, difficulty) {
+    const YIELD_EVERY = 4096;
     let nonce = 0;
     for (;;) {
       const tags = [...unsigned.tags.filter(t => t[0] !== 'nonce'), ['nonce', String(nonce), String(difficulty)]];
       const candidate = {...unsigned, tags};
       if (leadingZeroBits(getEventHash(candidate)) >= difficulty) return candidate;
       nonce += 1;
+      if (nonce % YIELD_EVERY === 0) await new Promise(setImmediate);
     }
   }
 
@@ -361,7 +369,7 @@ export async function startMailbox(o) {
       tags: [['p', replyPubkey], ['expiration', String(now + MAILBOX_TTL_SECONDS)]],
       content: ntNip44.encrypt(JSON.stringify(body), convKey),
     };
-    const event = finalizeEvent(mine(unsigned, o.enrollPoW), o.organizerSk);
+    const event = finalizeEvent(await mine(unsigned, o.enrollPoW), o.organizerSk);
     await responsePublisher.publish(ws, event);
   }
 
