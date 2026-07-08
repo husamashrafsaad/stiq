@@ -87,18 +87,16 @@ release logs — the one "integrate into the new design" adjustment.
 
 ## 3. Open follow-ups (NOT blockers; found during review)
 
-1. **`handleSwitchCommunity` daemon restart (pre-existing lever-2 bug, real).**
-   `App.tsx` `handleSwitchCommunity` updates `setActiveOnionAuth` and bounces the relay socket but
-   **does not restart the Tor daemon**. Because Tor reads `ClientOnionAuthDir` only at startup,
-   *switching* to an auth-gated community whose credential is **not already loaded** in the running
-   daemon can leave it unreachable — worst case when the daemon was last started with no onion-auth
-   (previous community was a public onion). Recovery only happens opportunistically via the
-   relay-down transport-escalation path, and not at the bottom transport tier. The WIP correctly
-   handles this for **join**; **switch** should get the same treatment (restart the daemon, or gate
-   on `manager.isOnionAuthActive()` like the join path). This is audit/lever-2 code, out of the
-   WIP's scope — hence left as a follow-up.
-2. **`TorManager.setOnionAuth()` / `onionAuthOverride` is dead code** (zero call sites). The WIP
-   used a `resolveOnionAuth` closure override instead. Safe to remove, or repurpose it for #1.
+1. **~~`handleSwitchCommunity` daemon restart~~ — FIXED (`0c1ee3e`).**
+   `App.tsx` now has `reconnectActiveRelayRef`: on a community/identity switch or community removal,
+   if `manager.isOnionAuthActive(getActiveOnionAuth())` is false for the now-active community it
+   restarts the daemon (disconnect + single-flight `runCascade`) so Tor loads that community's onion
+   client-auth key, and the relay comes up on the new URL via the Tor-connected → `startRelay` path.
+   When the credential is already loaded (or the onion is public) it defers to `forceRelayReconnectRef`
+   (a plain socket bounce — unchanged). The network-change path still uses `forceRelayReconnectRef`.
+2. **~~`TorManager.setOnionAuth()` / `onionAuthOverride` dead code~~ — REMOVED (`0c1ee3e`).**
+   The setter, the field, and its dead `connect()` branch are gone; the live path is
+   `options.resolveOnionAuth` (the `App.tsx` closure).
 3. **16 KB page-alignment (deferred by owner earlier this session).** 13/18 native libs are 4 KB.
    From-source libs (op-sqlite + STL) need `-Wl,-z,max-page-size=16384`; the 8 RN-0.76.5 prebuilts
    need a React Native → 0.77.3 upgrade. Not mandatory at targetSdk 34 + sideloaded. Full plan and
