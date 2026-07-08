@@ -39,7 +39,13 @@ import {KeyRing, newSlotId, type KeySlot} from '../keys/keyRing';
 import {wipeEncryptedCache} from '../nostr/sqliteFactory';
 import {SwappableEventStore, type EventStore} from '../nostr/store';
 import {migrateToSlots, migrateCidToSlot, wipeLegacyGlobals} from './migration';
-import {reloadBlocklistFor} from '../dm/blocklist';
+import {
+  reloadBlocklistFor,
+  blockPeer as blocklistBlockPeer,
+  unblockPeer as blocklistUnblockPeer,
+  localDecision as blocklistLocalDecision,
+  localBlockedAt as blocklistLocalBlockedAt,
+} from '../dm/blocklist';
 import {
   LEGACY_DM_SENT,
   LEGACY_DM_REACTIONS,
@@ -271,7 +277,7 @@ import {
 } from '../moderation/advisory';
 import {bannedAuthors, bannedMembers, type BannedMember} from '../moderation/bans';
 import {pendingReports, type PendingReport} from '../moderation/queue';
-import {moderatorHides, isModeratorHidden} from '../moderation/filter';
+import {moderatorHides, isModeratorHidden, moderatorMutedAuthors} from '../moderation/filter';
 import {buildModLog, type ModLogEntry, type SpaceAutoContext} from '../moderation/modlog';
 import {moderationOverlay, type ModerationOverlay} from '../moderation/modActions';
 import {buildMuteList, blockedPubkeys, ownerReportedIds, channelOwnerOf} from '../moderation/ownerComments';
@@ -2035,10 +2041,73 @@ export class AppRuntime {
     await this.publishOptimistic(event);
   }
 
-  /** Whether the viewer has blocked (muted, kind-10000) this pubkey — drives the DM block state. */
+  /**
+   * Whether this peer's DMs are effectively blocked for the viewer — drives the DM block footer and
+   * inbox hiding. Purely local + device-scoped: a local decision (block/allow) layered over any
+   * MODERATOR removal (a moderator's kind-10000 mute list). NOTHING is published to the relay for a
+   * DM block; the moderator mute is the moderator's own already-published event. Precedence: an
+   * explicit local decision always wins (so a user can un-block a moderator-removed peer), otherwise
+   * the peer follows the moderator mute.
+   */
   isUserBlocked(pubkey: string): boolean {
-    if (!this.myPubkey) return false;
-    return blockedPubkeys(this.deps.store, this.myPubkey).has(pubkey);
+    return this.effectiveDmBlocked(pubkey);
+  }
+
+  /** Effective DM block state = local decision ⊕ moderator auto-block (see {@link isUserBlocked}). */
+  effectiveDmBlocked(pubkey: string): boolean {
+    const decision = blocklistLocalDecision(pubkey);
+    if (decision === 'allow') return false; // explicit local override wins over a moderator mute
+    if (decision === 'block') return true;
+    return this.dmModMuted().has(pubkey); // moderator-removed → auto-blocked on every client
+  }
+
+  /**
+   * The instant (epoch seconds) from which this peer is effectively blocked, or undefined if not
+   * blocked. DMs received before it are kept history (hidden, restorable on unblock); DMs after it
+   * are deleted on arrival ({@link dropBlockedArrivals}). A local block uses its own recorded time; a
+   * moderator auto-block uses the mute list's created_at.
+   */
+  private dmBlockSince(pubkey: string): number | undefined {
+    const decision = blocklistLocalDecision(pubkey);
+    if (decision === 'allow') return undefined;
+    if (decision === 'block') return blocklistLocalBlockedAt(pubkey);
+    return this.dmModMuted().get(pubkey)?.created_at;
+  }
+
+  /** Version-cached map of moderator-muted pubkey -> the mute-list event, for DM auto-blocking.
+   *  Keyed on versionOf([MuteList, AppData]) + roster identity (the roster gates which mute lists
+   *  count), matching the other moderator-selector caches. */
+  private _dmMuteCache?: {ver: number; modKey: string; muted: Map<string, Event>};
+  private dmModMuted(): Map<string, Event> {
+    const mods = this.moderatorNpubs();
+    const ver = this.storeVersionOf([Kind.MuteList, Kind.AppData]);
+    const modKey = this.moderatorsKeyOf(mods);
+    const c = this._dmMuteCache;
+    if (ver !== undefined && c && c.ver === ver && c.modKey === modKey) return c.muted;
+    const muted = moderatorMutedAuthors(this.deps.store, mods);
+    if (ver !== undefined) this._dmMuteCache = {ver, modKey, muted};
+    return muted;
+  }
+
+  /**
+   * Block a DM peer LOCALLY (device-only; nothing published to the relay — an identity-signed mute
+   * would deanonymise the mute relationship). Their conversation drops out of the inbox immediately,
+   * their kept history stays (hidden, restored on unblock), and DMs arriving after now are deleted on
+   * arrival. This is distinct from the moderator "hide user" action ({@link moderatorHideUser}),
+   * which is a relay-published community-wide moderation event.
+   */
+  async blockDmPeer(pubkey: string): Promise<void> {
+    await blocklistBlockPeer(pubkey);
+    this.rebuildInboxFromCache();
+    this.emit(); // user action — reflect immediately
+  }
+
+  /** Unblock a DM peer locally by recording an explicit allow (which also overrides a moderator
+   *  auto-block). Their kept history reappears in the inbox and future DMs render again. */
+  async unblockDmPeer(pubkey: string): Promise<void> {
+    await blocklistUnblockPeer(pubkey);
+    this.rebuildInboxFromCache();
+    this.emit();
   }
 
   /** Full moderator-action log (newest first) for the searchable Moderation Log screen. */
@@ -3398,6 +3467,10 @@ export class AppRuntime {
       // Mark every fresh wrap seen — including undecryptable ones — so we never attempt them again.
       for (const w of fresh) this.seenWrapIds.add(w.id);
       this.ingestDecrypted(messages);
+      // Delete-on-arrival: a blocked peer's newly-received DMs are removed from the store + cache
+      // (their pre-block history is left untouched, just hidden). Runs after ingest so it also
+      // evicts any that a progressive onChunk already cached.
+      this.dropBlockedArrivals(messages);
       // Persist the undecryptable ids (finding #4) and prune those aged past the backdating window
       // (finding #3). Both operate on public wrap ids only — no plaintext leaves memory.
       if (failedIds.length > 0) {
@@ -3439,7 +3512,32 @@ export class AppRuntime {
     // My own reactions never round-trip to me (I don't receive my own wraps) — add them optimistically.
     const me = this.myPubkey ?? '';
     for (const r of this.myDmReactions) reactions.push({sender: me, targetRumorId: r.targetRumorId, emoji: r.emoji});
-    this.inbox = attachDmReactions(this.mergeSent(buildConversations(chat)), reactions, me);
+    this.inbox = attachDmReactions(
+      this.mergeSent(buildConversations(chat, peer => this.effectiveDmBlocked(peer))),
+      reactions,
+      me,
+    );
+  }
+
+  /**
+   * Delete-on-arrival for blocked peers: drop freshly-decrypted DMs from an effectively-blocked
+   * sender out of the store and the decrypt cache, so a blocked peer's NEW messages never persist.
+   * Only messages received after the block instant are deleted ({@link dmBlockSince}); anything
+   * older is the user's kept history, left in place so unblocking restores it. Reactions from a
+   * blocked sender are dropped the same way. No-op when the store can't remove (in-memory fake).
+   */
+  private dropBlockedArrivals(messages: DirectMessage[]): void {
+    const remove = this.deps.store.remove;
+    if (!remove) return;
+    for (const m of messages) {
+      if (!this.effectiveDmBlocked(m.sender)) continue;
+      const since = this.dmBlockSince(m.sender);
+      if (since === undefined || m.createdAt < since) continue; // pre-block history — keep + hide
+      remove.call(this.deps.store, m.id);
+      this.decryptedWraps.delete(m.id);
+      // The id stays in seenWrapIds (already marked) so it's never re-decrypted; it's gone from the
+      // store regardless, so it won't be re-queried.
+    }
   }
 
   /**
@@ -4489,6 +4587,16 @@ export class AppRuntime {
     if (event.kind === GroupKind.Metadata || event.kind === GroupKind.Admins) {
       const sid = event.tags.find(t => t[0] === 'd')?.[1];
       if (sid) this.reprocessPendingKeyDeliveries(sid);
+    }
+
+    // A moderator's mute list (kind-10000) may newly remove a DM peer → auto-block. Regroup the
+    // inbox so their conversation hides immediately; their already-received history is kept (hidden,
+    // restorable if the user un-blocks), and future DMs are deleted on arrival by refreshInbox. No
+    // decrypt needed — just re-run the grouping over the cache. Falls through so the feed/thread
+    // moderation caches (keyed on versionOf) also refresh. The map read below is version-cached.
+    if (event.kind === Kind.MuteList && this.enrolled) {
+      this.rebuildInboxFromCache();
+      this.emitDeferred();
     }
 
     if (event.kind === Kind.GiftWrap) {

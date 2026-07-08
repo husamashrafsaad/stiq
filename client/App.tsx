@@ -1856,8 +1856,8 @@ function App(): React.JSX.Element {
       onModeratorPin={(postId, authorPubkey, pin) => {
         void runtimeRef.current?.moderatorPin(postId, pin, authorPubkey);
       }}
-      onBlockUser={pubkey => { void runtimeRef.current?.moderatorHideUser(pubkey); }}
-      onUnblockUser={pubkey => { void runtimeRef.current?.moderatorUnhideUser(pubkey); }}
+      onBlockUser={pubkey => { void runtimeRef.current?.blockDmPeer(pubkey); }}
+      onUnblockUser={pubkey => { void runtimeRef.current?.unblockDmPeer(pubkey); }}
       isUserBlocked={pubkey => runtimeRef.current?.isUserBlocked(pubkey) ?? false}
       draftStore={draftStoreRef.current}
       onSetDisplayName={name => { void runtimeRef.current?.setMyDisplayName(name); }}

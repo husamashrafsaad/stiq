@@ -145,7 +145,7 @@ export interface AppShellProps {
   onGetLogPost?: (targetId: string) => {item: import('../feed/feed').FeedItem | null; thread: import('../feed/thread').CommentNode[]};
   onGetPostItem?: (id: string) => import('../feed/feed').FeedItem | null;
   onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
-  /** Block / unblock a DM peer (the viewer's own kind-10000 mute list). */
+  /** Block / unblock a DM peer LOCALLY (device-only; nothing published to the relay). */
   onBlockUser?: (pubkey: string) => void;
   onUnblockUser?: (pubkey: string) => void;
   isUserBlocked?: (pubkey: string) => boolean;
