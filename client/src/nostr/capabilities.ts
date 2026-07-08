@@ -64,21 +64,28 @@ export interface RelayCapabilities {
 }
 
 /**
- * The `caps.schemaVersion` at/above which the relay GUARANTEES it advertises
- * `purpose_key_fingerprints` in the pinned wire-format (see CLIENT_C5_FINGERPRINT_CONTRACT.md):
- * each fingerprint MUST equal `sha256_hex(utf8(base64_standard_DER_SPKI_string))[:16]` — i.e. the
- * relay base64-encodes its DER-SPKI issuer key EXACTLY as the join/community code carries it and
- * hashes THAT string, matching the client's {@link walletKeyFingerprint} byte-for-byte.
+ * The `caps.schemaVersion` at/above which the relay GUARANTEES it advertises its issuer-key
+ * fingerprints in a FROZEN wire-format (see CLIENT_C5_FINGERPRINT_CONTRACT.md). The live relay
+ * advertises them under `issuer_key_fingerprints` as `["sha256:<hex>"]` arrays, where `<hex>` is the
+ * FULL `sha256_hex(utf8(base64_standard_DER_SPKI_string))` of the issuer key — i.e. the relay hashes
+ * the SAME base64-DER-SPKI string the join/community code carries, so the client's truncated
+ * {@link walletKeyFingerprint} (`…[:16]`) is a PREFIX of the relay's full hash. verifyCommunityProvisioning
+ * therefore compares by prefix, not by exact equality.
  *
- * The C5 domain-separation check (AppRuntime.verifyCommunityProvisioning) only HARD-BLOCKS posting
- * on a fingerprint mismatch at/above this schema; below it a mismatch is advisory-only (`log.warn`),
- * because the wire-format isn't yet guaranteed and a mismatch is more likely a harmless format skew
- * than a real mis-provisioning. Today's fallback caps report schemaVersion 0 (< this threshold), so
- * enforcement cannot activate until a relay advertises a schema that pins the format — this is what
- * makes a premature, relay-triggered posting outage impossible. Bump in lock-step with the relay
- * only once the relay's advertised format is frozen.
+ * The C5 domain-separation check (AppRuntime.verifyCommunityProvisioning) only HARD-BLOCKS posting on
+ * a fingerprint mismatch at/above this schema; below it a mismatch is advisory-only (`log.warn`),
+ * because the format isn't yet CONTRACTUALLY frozen and a mismatch is more likely a harmless skew than
+ * a real mis-provisioning.
+ *
+ * CRITICAL SHIP-AHEAD INVARIANT — this threshold MUST stay strictly ABOVE the schema the live relay
+ * advertises. The production relay is already at `schema_version: 1`; if this threshold were 1 the
+ * hard block would be ARMED against every current member, and a community-wide posting outage would be
+ * one parser bug away. It is pinned at 2 (> the live 1) so enforcement is provably dormant against
+ * today's relay — the fallback caps (schemaVersion 0) and the live relay (1) are both below it. Only
+ * raise it in lock-step with a relay that has FROZEN and bumped its advertised schema, and keep a
+ * regression test asserting `parseRelayCapabilities(<live NIP-11>).schemaVersion < this`.
  */
-export const CAPS_SCHEMA_PURPOSE_FINGERPRINTS = 1;
+export const CAPS_SCHEMA_PURPOSE_FINGERPRINTS = 2;
 
 /**
  * The `caps.schemaVersion` at/above which the relay (and its organizer) GUARANTEE machine-readable
@@ -143,15 +150,27 @@ function boolOr(v: unknown, fallback: boolean): boolean {
   return typeof v === 'boolean' ? v : fallback;
 }
 
-/** A non-empty string, else undefined. */
-function strOrUndef(v: unknown): string | undefined {
-  return typeof v === 'string' && v.length > 0 ? v : undefined;
-}
-
 /** Filter to finite numbers, or undefined when the value is not an array. */
 function numArrayOrUndef(v: unknown): number[] | undefined {
   if (!Array.isArray(v)) return undefined;
   return v.filter((n): n is number => typeof n === 'number' && Number.isFinite(n));
+}
+
+/**
+ * Normalize one advertised issuer/purpose-key fingerprint to bare lowercase hex.
+ *
+ * The live relay advertises each fingerprint as a NON-EMPTY ARRAY of algorithm-prefixed strings —
+ * `["sha256:<64-hex>"]` — where `<hex>` is the FULL sha256 of the same base64-DER-SPKI string the
+ * community/join code carries. Older/synthetic docs use a bare string. Accept either: take the first
+ * string of an array, strip a leading `algo:` prefix, and lowercase. The client's
+ * {@link walletKeyFingerprint} is a 16-hex TRUNCATION of that same hash, so verifyCommunityProvisioning
+ * compares by PREFIX — a full-length relay hash still matches. Returns undefined for anything else.
+ */
+function normFingerprint(v: unknown): string | undefined {
+  const s = Array.isArray(v) ? v.find(x => typeof x === 'string' && x.length > 0) : v;
+  if (typeof s !== 'string' || s.length === 0) return undefined;
+  const colon = s.indexOf(':');
+  return (colon >= 0 ? s.slice(colon + 1) : s).toLowerCase();
 }
 
 /** Extract supported_nips from a parsed NIP-11 relay information document. */
@@ -206,8 +225,11 @@ export function parseRelayCapabilities(doc: unknown): RelayCapabilities {
   const stiq = doc['stiq-capabilities'] ?? doc['stiq_capabilities'];
   if (isObject(stiq)) {
     caps.schemaVersion = numOr(stiq.schema_version, caps.schemaVersion);
-    caps.enrollPow = numOr(stiq.enroll_pow, caps.enrollPow);
-    caps.dmPow = numOr(stiq.dm_pow, caps.dmPow);
+    // PoW: the live relay advertises a nested `pow: {enroll, dm}` object; older/synthetic docs use the
+    // flat `enroll_pow`/`dm_pow` spelling. Prefer nested, fall back to flat, then the build constant.
+    const pow = isObject(stiq.pow) ? stiq.pow : undefined;
+    caps.enrollPow = numOr(pow?.enroll, numOr(stiq.enroll_pow, caps.enrollPow));
+    caps.dmPow = numOr(pow?.dm, numOr(stiq.dm_pow, caps.dmPow));
 
     if (isObject(stiq.enforced)) {
       const enforced = stiq.enforced;
@@ -224,12 +246,16 @@ export function parseRelayCapabilities(doc: unknown): RelayCapabilities {
       };
     }
 
-    if (isObject(stiq.purpose_key_fingerprints)) {
-      const fps = stiq.purpose_key_fingerprints;
+    // Issuer-key fingerprints: the live relay advertises them under `issuer_key_fingerprints`
+    // (keys posting/binding/enroll, values `["sha256:<hex>"]` arrays); older/synthetic docs use
+    // `purpose_key_fingerprints` with bare strings. Accept either container; normFingerprint reconciles
+    // the shape. The client only verifies `posting` and `read` (the relay carries no `read` key yet).
+    const fpBlock = stiq.issuer_key_fingerprints ?? stiq.purpose_key_fingerprints;
+    if (isObject(fpBlock)) {
       caps.purposeKeyFingerprints = {
-        posting: strOrUndef(fps.posting),
-        binding: strOrUndef(fps.binding),
-        read: strOrUndef(fps.read),
+        posting: normFingerprint(fpBlock.posting),
+        binding: normFingerprint(fpBlock.binding),
+        read: normFingerprint(fpBlock.read),
       };
     }
 

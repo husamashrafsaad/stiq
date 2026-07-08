@@ -1651,11 +1651,17 @@ export class AppRuntime {
   private verifyCommunityProvisioning(): void {
     const fps = this._relayCaps.purposeKeyFingerprints;
     const enforce = this._relayCaps.schemaVersion >= CAPS_SCHEMA_PURPOSE_FINGERPRINTS;
+    // The relay advertises the FULL sha256 hex of the issuer key; walletKeyFingerprint (activePostKeyFp /
+    // activeReadKeyFp) is the same hash TRUNCATED to 16 hex. So the client fingerprint must be a PREFIX
+    // of the relay's — never exact-equal for the live 64-hex form. (An older relay that advertised a
+    // 16-hex value compares as full equality, since the client fp is then the whole string.)
+    const fpMismatch = (relay: string, client: string): boolean =>
+      relay.slice(0, client.length) !== client;
     // The specific mis-provisioning found, if any (undefined = correctly provisioned).
     let reason: string | undefined;
-    if (fps.posting && this.activePostKeyFp && this.activePostKeyFp !== fps.posting) {
+    if (fps.posting && this.activePostKeyFp && fpMismatch(fps.posting, this.activePostKeyFp)) {
       reason = `posting-key fingerprint mismatch (invite ${this.activePostKeyFp} != relay ${fps.posting})`;
-    } else if (fps.read && this.activeReadKeyFp && this.activeReadKeyFp !== fps.read) {
+    } else if (fps.read && this.activeReadKeyFp && fpMismatch(fps.read, this.activeReadKeyFp)) {
       reason = `read-key fingerprint mismatch (invite ${this.activeReadKeyFp} != relay ${fps.read})`;
     } else if (fps.read && this.activeReadKeyFp === undefined) {
       // Trap 2 — the relay advertises read metering (fps.read) but THIS invite carries no `rk`, so

@@ -2,18 +2,41 @@
 
 The STIQ client's C5 domain-separation check (`verifyCommunityProvisioning` in
 `client/src/app/AppRuntime.ts`) compares the active community's **posting / read** issuer-key
-fingerprints against the relay's advertised `stiq-capabilities.purpose_key_fingerprints`. For this
-cross-process check to be sound, the client and the Go relay must derive the **same fingerprint from
-the same bytes**. This document pins that format so the relay can reproduce it exactly — mirroring
-how `tokenCost` pins `bytes_per_token` against the relay's weight-price.
+fingerprints against the relay's advertised fingerprints. For this cross-process check to be sound,
+the client and the Go relay must derive the **same fingerprint from the same bytes**. This document
+pins that format so the relay can reproduce it exactly — mirroring how `tokenCost` pins
+`bytes_per_token` against the relay's weight-price.
 
-## The contract
+## Wire format (as the live relay actually serves it, captured 2026-07-09)
 
-For each purpose key (`posting`, `read`, `binding`):
+The relay advertises fingerprints in its NIP-11 `stiq-capabilities` block under the key
+**`issuer_key_fingerprints`** (the client also accepts the legacy name `purpose_key_fingerprints`):
+
+```json
+"issuer_key_fingerprints": {
+  "posting": ["sha256:660093783235c521fbf2bc9551853971c8ac1f5e01700d77a13ed363060a9fef"],
+  "binding": ["sha256:81794a5d1532737e35df67b6d32b909819f2ae5c13dc185765a03285acaf6b25"],
+  "enroll":  ["sha256:81794a5d1532737e35df67b6d32b909819f2ae5c13dc185765a03285acaf6b25"]
+}
+```
+
+- Each value is a **JSON array** of algorithm-prefixed strings; the client reads the **first** entry.
+- Each string is `"sha256:" + <hex>` where `<hex>` is the **FULL** (64-char) lowercase sha256 hex.
+- The client normalizes by stripping the `sha256:` prefix and lowercasing, then compares its own
+  **16-hex** `walletKeyFingerprint` as a **PREFIX** of the relay's full hash (`relay[:16] == client`).
+  So the underlying hash must match; the client's truncation length is not part of the wire format.
+- The relay currently advertises `posting`, `binding`, `enroll`. The client verifies `posting` and
+  (once relays carry it) `read`; `binding`/`enroll` are informational.
+
+## The hash contract
+
+For each purpose key, the hex the relay puts after `sha256:` is:
 
 ```
-fingerprint = sha256_hex( utf8( base64_standard_DER_SPKI_string_of_the_issuer_public_key ) )[:16]
+<hex> = sha256_hex( utf8( base64_standard_DER_SPKI_string_of_the_issuer_public_key ) )
 ```
+
+(the client's `walletKeyFingerprint` is that same value truncated to its first 16 characters)
 
 Precisely:
 
@@ -93,16 +116,26 @@ printf %s 'aXNz' | openssl dgst -sha256 -r | cut -c1-16   # -> 7d8bfd74a49541a4
 
 The client only turns a fingerprint mismatch into a **hard posting block** when the relay advertises
 `stiq-capabilities.schema_version >= CAPS_SCHEMA_PURPOSE_FINGERPRINTS`
-(`= 1`, in `client/src/nostr/capabilities.ts`) — the schema at/above which the relay **guarantees**
-it advertises `purpose_key_fingerprints` in the format pinned above.
+(`= 2`, in `client/src/nostr/capabilities.ts`) — the schema at/above which the relay **guarantees**
+it has FROZEN the fingerprint format pinned above.
 
-- **Below** that schema (including today's fallback `schema_version = 0`): a mismatch — or a
-  read-metered relay facing an `rk`-less invite — is **advisory only** (`log.warn`), never a block.
-- **At caps fallback** (older relay or a failed NIP-11 fetch): `purpose_key_fingerprints` is empty,
-  so the check finds nothing and posting behaves byte-for-byte as today.
+- **Below** that schema (which includes the **live relay's current `schema_version: 1`** and the
+  fallback `0`): a mismatch — or a read-metered relay facing an `rk`-less invite — is **advisory only**
+  (`log.warn`), never a block.
+- **At caps fallback** (older relay or a failed NIP-11 fetch): the fingerprint map is empty, so the
+  check finds nothing and posting behaves byte-for-byte as today.
 
-**Relay rollout order:** first advertise `purpose_key_fingerprints` using the format above **while
-keeping `schema_version` below `1`** (advisory phase — clients log but never block). Confirm advertised
-fingerprints match members' invites in the field, then bump `schema_version` to `1` to switch clients
-into hard enforcement. Bumping the schema **before** the format is confirmed correct would block every
-member's posts with "community mis-provisioned — update your invite".
+> ⚠️ **CRITICAL INVARIANT:** `CAPS_SCHEMA_PURPOSE_FINGERPRINTS` **must stay strictly ABOVE the schema
+> the live relay advertises.** The production relay already serves `schema_version: 1` — so the
+> threshold was moved from `1` to `2`. Had it stayed at `1`, the hard block would be **armed against
+> every current member**, and any parse/format discrepancy (e.g. the client historically read the
+> wrong field name) would be a **community-wide posting outage**. A regression test in
+> `capabilities.test.ts` asserts `parseRelayCapabilities(<live NIP-11>).schemaVersion < CAPS_SCHEMA_PURPOSE_FINGERPRINTS`.
+
+**Relay rollout order to enable hard enforcement:** the relay is already advertising the format above
+at `schema_version: 1` (advisory phase — clients parse and log but never block). (1) Confirm in the
+field that advertised `posting` fingerprints prefix-match members' invites; (2) FREEZE the wire format;
+(3) bump the relay's `schema_version` to `2` **and** raise the client's `CAPS_SCHEMA_PURPOSE_FINGERPRINTS`
+to `3` in the same coordinated release, keeping the threshold above the relay. Bumping the relay to the
+client's current threshold **before** the format is confirmed would block every member's posts with
+"community mis-provisioned — update your invite".

@@ -210,6 +210,34 @@ describe('C5 — domain-separation verification', () => {
     runtime.dispose();
   });
 
+  it('REAL relay wire format (issuer_key_fingerprints array + sha256: prefix, full hash) MATCHES via prefix compare', async () => {
+    // The production relay advertises the posting key as a full-length sha256 hex inside a
+    // `["sha256:<hex>"]` array; the client fingerprint (ISSUER_FP) is its 16-hex prefix.
+    // verifyCommunityProvisioning must unwrap the array, strip `sha256:`, and prefix-match — NOT block.
+    const relayFull = `sha256:${ISSUER_FP}${'0'.repeat(48)}`;
+    const {runtime, secure, published} = await enrolled(() =>
+      capsDoc({schema_version: AT, issuer_key_fingerprints: {posting: [relayFull], enroll: [relayFull]}}),
+    );
+    await runtime.onRelayConnected();
+    await seedWallet(secure);
+    published.length = 0;
+    await expect(runtime.post('should post')).resolves.toBeUndefined();
+    expect(isBlind(published.find(e => e.kind === 1)!)).toBe(true);
+    runtime.dispose();
+  });
+
+  it('REAL relay wire format MISMATCH at/above threshold → post blocked loudly', async () => {
+    const wrongFull = `sha256:${walletKeyFingerprint('SOME-OTHER-KEY')}${'0'.repeat(48)}`;
+    const {runtime} = await enrolled(() =>
+      capsDoc({schema_version: AT, issuer_key_fingerprints: {posting: [wrongFull]}}),
+    );
+    await runtime.onRelayConnected();
+    await expect(runtime.post('should be blocked')).rejects.toThrow(
+      'community mis-provisioned — update your invite',
+    );
+    runtime.dispose();
+  });
+
   it('NO fingerprints (caps fallback): no check, posting behaves exactly as today', async () => {
     const {runtime, secure, published} = await enrolled(() => ({})); // relay advertises nothing
     await runtime.onRelayConnected();

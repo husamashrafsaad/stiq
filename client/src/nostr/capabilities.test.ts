@@ -148,6 +148,71 @@ describe('parseRelayCapabilities', () => {
   });
 });
 
+describe('live relay NIP-11 wire format (backend compatibility, captured 2026-07-09)', () => {
+  // The EXACT `stiq-capabilities` block the production relay serves. Field names/shapes here are the
+  // contract: nested `pow`, `issuer_key_fingerprints` as `["sha256:<hex>"]` arrays. If the relay's
+  // format drifts from this, these assertions fail and force a lock-step parser update.
+  const LIVE = {
+    limitation: {max_event_tags: 1000, max_content_length: 524288},
+    'stiq-capabilities': {
+      allowed_kinds: [0, 1, 7, 1111, 9021, 9022, 30078, 39000],
+      enforced: {blind_required: false, bytes_per_token: 0, private_group_read_auth: false},
+      issuer_key_fingerprints: {
+        binding: ['sha256:81794a5d1532737e35df67b6d32b909819f2ae5c13dc185765a03285acaf6b25'],
+        enroll: ['sha256:81794a5d1532737e35df67b6d32b909819f2ae5c13dc185765a03285acaf6b25'],
+        posting: ['sha256:660093783235c521fbf2bc9551853971c8ac1f5e01700d77a13ed363060a9fef'],
+      },
+      pow: {dm: 20, enroll: 12},
+      reject_codes_version: 1,
+      schema_version: 1,
+      token_domain_sep: true,
+    },
+    supported_nips: [1, 11, 40, 42, 70, 86, 29, 53, 9, 45, 77],
+  };
+
+  it('reads the nested pow object (pow.enroll / pow.dm), not the flat spelling', () => {
+    const caps = parseRelayCapabilities(LIVE);
+    expect(caps.enrollPow).toBe(12);
+    expect(caps.dmPow).toBe(20);
+  });
+
+  it('normalizes issuer_key_fingerprints arrays to bare lowercase hex (sha256: stripped)', () => {
+    const caps = parseRelayCapabilities(LIVE);
+    expect(caps.purposeKeyFingerprints.posting).toBe(
+      '660093783235c521fbf2bc9551853971c8ac1f5e01700d77a13ed363060a9fef',
+    );
+    expect(caps.purposeKeyFingerprints.binding).toBe(
+      '81794a5d1532737e35df67b6d32b909819f2ae5c13dc185765a03285acaf6b25',
+    );
+    // The relay advertises no `read` key yet → undefined (never falsely trips the read-metering trap).
+    expect(caps.purposeKeyFingerprints.read).toBeUndefined();
+  });
+
+  it('client walletKeyFingerprint (16-hex) is a PREFIX of the relay full hash (prefix compare is valid)', () => {
+    const relayPosting = parseRelayCapabilities(LIVE).purposeKeyFingerprints.posting!;
+    // The comparison verifyCommunityProvisioning performs: relay.slice(0, 16) for a matching community.
+    expect(relayPosting.slice(0, 16)).toBe('660093783235c521');
+    expect(relayPosting.length).toBe(64); // full sha256 hex, not truncated
+  });
+
+  it('reads enforced flags + limitation + supported_nips from the live doc', () => {
+    const caps = parseRelayCapabilities(LIVE);
+    expect(caps.enforcedFlags.blindRequired).toBe(false);
+    expect(caps.enforcedFlags.bytesPerToken).toBe(0);
+    expect(caps.enforcedFlags.contentEncryption).toBe(false); // read meter stays dark
+    expect(caps.limitation).toEqual({maxContentLength: 524288, maxEventTags: 1000});
+    expect(caps.supportedNips).toContain(29);
+    expect(caps.allowedKinds).toContain(9021);
+  });
+
+  it('CRITICAL ship-ahead invariant: the live relay schema is BELOW the C5 enforcement threshold', () => {
+    // If this ever fails, the C5 hard block is armed against the production relay and a single
+    // fingerprint-parse discrepancy becomes a community-wide posting outage. The threshold MUST stay
+    // strictly above whatever the live relay advertises (today schema_version 1).
+    expect(parseRelayCapabilities(LIVE).schemaVersion).toBeLessThan(CAPS_SCHEMA_PURPOSE_FINGERPRINTS);
+  });
+});
+
 describe('parseSupportedNips / supportsNip29 (back-compat)', () => {
   it('extracts supported_nips', () => {
     expect(parseSupportedNips({supported_nips: [1, 29, 77]})).toEqual([1, 29, 77]);
