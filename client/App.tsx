@@ -1507,6 +1507,12 @@ function App(): React.JSX.Element {
           relay.onEvent(ev => {
             runtime.handleIncomingEvent(ev);
           });
+          // C2/C3 consumers: surface a relay CLOSED reason (auth-required/restricted → the user may
+          // need to re-auth/re-join) and route every NOTICE into diagnostics. Registered on this
+          // RelayClient instance; both are released when the relay is closed + nulled below (offline/
+          // disconnected handler and the effect cleanup), exactly like onSynced/onSeen/onEvent.
+          relay.onSubError(err => runtime.handleSubError(err));
+          relay.onNotice(msg => runtime.handleNotice(msg));
           // Retry the enrollment bind AND any posts that failed to send while offline, so a
           // post made before the relay was up still gets published once it connects.
           void runtime.onRelayConnected();

@@ -27,7 +27,7 @@ it('renders a composed tagged post as a feed card', async () => {
   expect(text).toContain('local');
 });
 
-it('surfaces the relay rejection reason on a rejected post, keeping Retry/Cancel', async () => {
+it('surfaces the relay rejection reason on a rejected post, with Cancel only (no Retry)', async () => {
   const unsigned = buildPost('rejected body', []);
   const item = toFeedItem({...unsigned, id: 'post2', pubkey: 'a'.repeat(64), sig: 's'});
 
@@ -47,6 +47,24 @@ it('surfaces the relay rejection reason on a rejected post, keeping Retry/Cancel
   const text = JSON.stringify(tree!.toJSON());
   expect(text).toContain('failed'); // shown like a failure…
   expect(text).toContain('blocked: rejected'); // …but no longer opaque — the reason is visible
-  expect(text).toContain('Retry'); // manual retry stays available
+  // A permanent 'rejected' is terminal: re-sending the same signed event is futile (C3), so no Retry.
+  expect(text).not.toContain('Retry');
+  expect(text).toContain('Cancel'); // dismiss / stop showing it stays available
+});
+
+it('keeps Retry (and Cancel) on a retryable failed post', async () => {
+  const unsigned = buildPost('failed body', []);
+  const item = toFeedItem({...unsigned, id: 'post3', pubkey: 'a'.repeat(64), sig: 's'});
+
+  let tree: renderer.ReactTestRenderer | undefined;
+  await act(async () => {
+    tree = renderer.create(
+      <PostCard item={item} status="failed" onRetry={() => {}} onCancel={() => {}} />,
+    );
+  });
+
+  const text = JSON.stringify(tree!.toJSON());
+  expect(text).toContain('failed');
+  expect(text).toContain('Retry'); // an ambiguous/transient failure may still land on a fresh attempt
   expect(text).toContain('Cancel');
 });

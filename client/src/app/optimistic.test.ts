@@ -111,6 +111,43 @@ describe('optimistic writes', () => {
     runtime.dispose();
   });
 
+  it('keeps a TRANSIENT OK-rejection retryable (failed + auto-resent) — not terminal like a permanent one', async () => {
+    // The relay returned an OK frame saying no, but with a transient reason (rate-limit): a fresh
+    // attempt may well land, so classifyRejection marks it retryable → 'failed' (stays in unsent(),
+    // auto-resent on reconnect + Retry live), NOT terminal 'rejected'.
+    const published: string[] = [];
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store: new InMemoryEventStore(),
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async event => {
+        published.push(event.id);
+        return {accepted: false, message: 'rate-limited: slow down'};
+      },
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+
+    await runtime.post('rate limited post', []);
+    await flush();
+
+    const snap = runtime.getSnapshot();
+    const item = snap.feed.items.find(i => i.content === 'rate limited post');
+    expect(item).toBeDefined();
+    expect(snap.sendStatus.get(item!.id)).toBe('failed'); // transient → retryable, NOT 'rejected'
+
+    const before = published.filter(id => id === item!.id).length;
+    // A reconnect + resend sweep DOES re-upload a transient failure (unlike a permanent rejection).
+    await runtime.onRelayConnected();
+    await runtime.resendUnsent();
+    await flush();
+    expect(published.filter(id => id === item!.id).length).toBeGreaterThan(before); // auto-resent
+
+    runtime.dispose();
+  });
+
   it('keeps an ambiguous timeout retryable (failed + auto-resent) — only a real OK-rejection is terminal', async () => {
     // A publishShared timeout returns {accepted:false, message:'timeout'} with no OK frame: we don't
     // know if the relay got it, so it must stay 'failed' (retryable + auto-resent), NOT terminal.

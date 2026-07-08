@@ -130,6 +130,73 @@ export interface PublishResult {
 }
 
 /**
+ * A relay OK-frame rejection reason (`OK(accepted=false, message)`), classified for the outbox's
+ * retry policy (C3). `code` is the NIP-01 machine-readable prefix (the text before the first `:`,
+ * e.g. `blocked`, `invalid`, `rate-limited`); `retryable` decides whether re-sending the SAME signed
+ * event could ever succeed.
+ */
+export interface RejectionClass {
+  code: string;
+  retryable: boolean;
+}
+
+/** Prefixes whose rejection is PERMANENT: re-sending the same signed event just earns the same "no". */
+const NON_RETRYABLE_CODES: ReadonlySet<string> = new Set([
+  'blocked', // relay policy block
+  'invalid', // malformed / invalid event
+  'auth-required', // needs NIP-42 authentication
+  'restricted', // needs membership / not permitted
+  'pow', // insufficient PoW — the SAME event carries the SAME insufficient PoW, so it re-rejects
+]);
+
+/**
+ * Substrings marking a TRANSIENT refusal — the relay is momentarily saying "not now" (load / rate /
+ * an event it already holds), so a later attempt or a reconnect may well land. `duplicate` means the
+ * relay already stored this event, which a retry harmlessly de-dupes rather than a terminal failure.
+ */
+const TRANSIENT_SUBSTRINGS: readonly string[] = [
+  'rate-limit',
+  'too many',
+  'slow down',
+  'try again',
+  'temporarily',
+  'duplicate',
+];
+
+/**
+ * Classify a relay OK-frame rejection `message` into `{code, retryable}` (C3). Keyed off the known
+ * relay prose prefixes:
+ *   • `blocked:` / `invalid:` / `auth-required:` / `restricted:` / `pow:` → NON-retryable (permanent).
+ *   • a known-transient class (`rate-limit`, `too many`, `slow down`, `try again`, `temporarily`,
+ *     `duplicate`) → RETRYABLE.
+ *   • DEFAULT (an unknown/unclassified reason) → NON-retryable. This preserves B1's core win: an
+ *     unclassified rejection stays terminal and is never infinitely re-uploaded over Tor.
+ *
+ * The permanent-prefix check runs FIRST, so `blocked: too many tags` classifies as a policy block
+ * (non-retryable) even though its human text contains "too many" — the machine prefix wins.
+ *
+ * Schema-forward: at/above {@link import('./capabilities').CAPS_SCHEMA_ERROR_CODES} the relay
+ * guarantees this prefix is a stable machine code (and could carry a dedicated `code` field on the
+ * wire), so the heuristic becomes authoritative rather than best-effort. Until a relay advertises
+ * that schema there is no separate machine field in the OK frame, so this parses the message prefix —
+ * which maps today's relay prose exactly, i.e. no behaviour change for anything the relay sends now.
+ */
+export function classifyRejection(message: string): RejectionClass {
+  const msg = (message ?? '').trim();
+  const lower = msg.toLowerCase();
+  const prefix = /^([a-z][a-z-]*):/.exec(lower);
+  const code = prefix ? prefix[1]! : '';
+
+  if (NON_RETRYABLE_CODES.has(code)) {
+    return {code, retryable: false};
+  }
+  if (TRANSIENT_SUBSTRINGS.some(t => lower.includes(t))) {
+    return {code: code || 'transient', retryable: true};
+  }
+  return {code: code || 'unknown', retryable: false};
+}
+
+/**
  * A transport that can spin up a fresh, circuit-isolated sibling socket for a single blind-post
  * publish (see torSocket's IsolatingRelaySocket). Detected by duck-typing so RelayClient stays free
  * of any concrete transport import and remains testable with a plain fake socket. When the injected

@@ -3,6 +3,7 @@ import {v2 as nip44} from 'nostr-tools/nip44';
 import {NativeModules} from 'react-native';
 import {bytesToBase64} from '../util/base64';
 import {runTokenDraw, KIND_DRAW_REQUEST, KIND_DRAW_RESPONSE} from './drawExchange';
+import {CAPS_SCHEMA_ERROR_CODES} from '../nostr/capabilities';
 import {countLeadingZeroBits} from '../dm/nip13';
 import {MockBlindRsa} from '../onboarding/blindrsa';
 import {FakeRelaySocket} from '../nostr/socket.fake';
@@ -419,6 +420,109 @@ describe('runTokenDraw', () => {
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error).toContain('invalid membership credential');
     expect(opened).toBe(1); // a non-cap error is permanent — no re-attempts
+  });
+
+  // capFromResponse's LEGACY prose scrape (`/at most N/`) is schema-gated (C3): below
+  // CAPS_SCHEMA_ERROR_CODES it self-heals from the error text; at/above it the organizer guarantees
+  // the structured `cap` field, so a cap-less error is fatal instead of prose-scraped. The structured
+  // `cap` is always preferred either way.
+  describe('capFromResponse schema gate (C3)', () => {
+    it('AT/ABOVE schema: a cap-LESS "at most N" prose error is fatal — NO prose scrape, no re-blind', async () => {
+      const org = organizer();
+      const sockets: FakeRelaySocket[] = [];
+      const resultP = runTokenDraw({
+        connect: () => { const s = new FakeRelaySocket(); sockets.push(s); return s; },
+        attempts: 2,
+        backoffMs: 5,
+        timeoutMs: 5_000,
+        community: community(org.pub),
+        blindRsa: new MockBlindRsa(),
+        credential,
+        epoch: 12,
+        count: 9,
+        powDifficulty: 0,
+        capsSchemaVersion: CAPS_SCHEMA_ERROR_CODES,
+      });
+      await waitFor(() => sockets.length >= 1);
+      sockets[0]!.simulateOpen();
+      await tick();
+      const {subId: sub0, request: req0} = readSent(sockets[0]!);
+      sockets[0]!.emitEvent(sub0, craftErrorResponse(org.sk, req0, {error: 'draw at most 3 tokens per request'}));
+
+      const result = await resultP;
+      expect(result.ok).toBe(false); // machine `cap` guaranteed → cap-less error is a genuine failure
+      if (!result.ok) expect(result.error).toContain('draw at most 3');
+      expect(sockets.length).toBe(1); // never re-blinded a smaller batch (no scraped cap)
+    });
+
+    it('AT/ABOVE schema: the STRUCTURED `cap` field is still honoured (re-blinds the smaller batch)', async () => {
+      const org = organizer();
+      const sockets: FakeRelaySocket[] = [];
+      const resultP = runTokenDraw({
+        connect: () => { const s = new FakeRelaySocket(); sockets.push(s); return s; },
+        attempts: 2,
+        backoffMs: 5,
+        timeoutMs: 5_000,
+        community: community(org.pub),
+        blindRsa: new MockBlindRsa(),
+        credential,
+        epoch: 13,
+        count: 10,
+        powDifficulty: 0,
+        capsSchemaVersion: CAPS_SCHEMA_ERROR_CODES,
+      });
+      await waitFor(() => sockets.length >= 1);
+      sockets[0]!.simulateOpen();
+      await tick();
+      const {subId: sub0, request: req0} = readSent(sockets[0]!);
+      // Prose says "at most 3" but the structured cap says 4 — the structured field must win.
+      sockets[0]!.emitEvent(sub0, craftErrorResponse(org.sk, req0, {error: 'draw at most 3 tokens per request', cap: 4}));
+
+      await waitFor(() => sockets.length >= 2);
+      sockets[1]!.simulateOpen();
+      await tick();
+      const {subId: sub1, request: req1} = readSent(sockets[1]!);
+      expect(readBlindedCount(org.sk, req1)).toBe(4); // re-blinds `cap`, NOT the prose "3"
+      sockets[1]!.emitEvent(sub1, craftResponse(org.sk, req1, 90).event);
+
+      const result = await resultP;
+      expect(result.ok).toBe(true);
+      if (result.ok) expect(result.tokens).toHaveLength(4);
+    });
+
+    it('BELOW schema (default 0): the legacy prose scrape still self-heals the batch', async () => {
+      const org = organizer();
+      const sockets: FakeRelaySocket[] = [];
+      const resultP = runTokenDraw({
+        connect: () => { const s = new FakeRelaySocket(); sockets.push(s); return s; },
+        attempts: 2,
+        backoffMs: 5,
+        timeoutMs: 5_000,
+        community: community(org.pub),
+        blindRsa: new MockBlindRsa(),
+        credential,
+        epoch: 14,
+        count: 9,
+        powDifficulty: 0,
+        // capsSchemaVersion omitted → 0 → below the gate → prose scrape active (byte-identical to before).
+      });
+      await waitFor(() => sockets.length >= 1);
+      sockets[0]!.simulateOpen();
+      await tick();
+      const {subId: sub0, request: req0} = readSent(sockets[0]!);
+      sockets[0]!.emitEvent(sub0, craftErrorResponse(org.sk, req0, {error: 'draw at most 3 tokens per request'}));
+
+      await waitFor(() => sockets.length >= 2);
+      sockets[1]!.simulateOpen();
+      await tick();
+      const {subId: sub1, request: req1} = readSent(sockets[1]!);
+      expect(readBlindedCount(org.sk, req1)).toBe(3); // scraped the "at most 3" allowance
+      sockets[1]!.emitEvent(sub1, craftResponse(org.sk, req1, 80).event);
+
+      const result = await resultP;
+      expect(result.ok).toBe(true);
+      if (result.ok) expect(result.tokens).toHaveLength(3);
+    });
   });
 });
 

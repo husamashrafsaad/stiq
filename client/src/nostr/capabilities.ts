@@ -70,6 +70,24 @@ export interface RelayCapabilities {
  */
 export const CAPS_SCHEMA_PURPOSE_FINGERPRINTS = 1;
 
+/**
+ * The `caps.schemaVersion` at/above which the relay (and its organizer) GUARANTEE machine-readable
+ * error codes in a frozen wire format — i.e. an OK-frame rejection carries a stable machine prefix
+ * (`blocked:`/`invalid:`/`rate-limited:`/…) and an over-quota draw response carries the structured
+ * integer `cap` field rather than only prose. Two consumers gate on it:
+ *   • {@link classifyRejection} (RelayClient) — below this the prose-prefix heuristic is best-effort;
+ *     at/above it the prefix IS the machine code and is authoritative.
+ *   • drawExchange's `capFromResponse` — at/above this a cap-less error is taken at face value (a
+ *     genuine fatal error, NOT a low quota) instead of being prose-scraped for "at most N".
+ *
+ * A FUTURE threshold, deliberately set ABOVE {@link CAPS_SCHEMA_PURPOSE_FINGERPRINTS} so that no
+ * relay advertising today's schemas can activate it: today's fallback caps report schemaVersion 0
+ * (and the fingerprint contract pins schema 1), both below this, so the legacy prose heuristic /
+ * regex self-heal stay active — byte-identical to before. Bump in lock-step with the relay only once
+ * its machine-code/`cap` wire format is frozen.
+ */
+export const CAPS_SCHEMA_ERROR_CODES = 2;
+
 /** Every kind the client publishes or ingests, de-duplicated — the fallback allow-list. */
 const CLIENT_KINDS: number[] = Array.from(new Set([...SUBSCRIBED_KINDS, ...GROUP_KINDS]));
 

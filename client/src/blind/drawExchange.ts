@@ -55,6 +55,7 @@ import {
   MAILBOX_TTL_SECONDS,
   TOKEN_BYTES,
 } from '../contracts';
+import {CAPS_SCHEMA_ERROR_CODES} from '../nostr/capabilities';
 import type {Token} from './wallet';
 
 // Draw request/response kinds are owned by the contract module; re-exported for existing importers.
@@ -117,6 +118,13 @@ export interface DrawOptions {
   attempts?: number;
   /** Backoff between attempts (ms). Default 3s. */
   backoffMs?: number;
+  /**
+   * The relay's advertised `caps.schemaVersion`. Gates the over-quota recovery in `capFromResponse`:
+   * at/above {@link CAPS_SCHEMA_ERROR_CODES} the organizer guarantees the structured `cap` field, so a
+   * cap-less error is taken at face value (fatal) instead of prose-scraped; below it (default 0 — caps
+   * fallback) the legacy `/at most N/` self-heal stays active. Absent → 0 → byte-identical to before.
+   */
+  capsSchemaVersion?: number;
 }
 
 export type DrawResult =
@@ -173,13 +181,20 @@ type AttemptOutcome =
 
 /**
  * When the organizer rejects a draw for exceeding the per-epoch quota, recover the allowance so we
- * can re-draw a smaller batch instead of failing. Prefer the structured `cap` field; fall back to
- * the integer in the legacy error text so an up-to-date client self-heals even against an organizer
- * that predates the field (federated communities run mixed versions). Returns null for any other
- * error — a real failure (bad credential, malformed request) that a smaller re-draw can't fix.
+ * can re-draw a smaller batch instead of failing. Always prefer the structured `cap` field.
+ *
+ * The legacy PROSE SCRAPE (`/at most N/`, `(N/epoch)`) is now SCHEMA-GATED: it only runs below
+ * {@link CAPS_SCHEMA_ERROR_CODES}. At/above that schema the organizer GUARANTEES the machine `cap`
+ * field, so a cap-less error is authoritative — a genuine fatal error (bad credential, malformed
+ * request), NOT a low quota — and must not be prose-scraped. Below it (an older/federated organizer
+ * that predates the field, or caps fallback where `schemaVersion` is 0) we still self-heal from the
+ * error text so a mixed-version community keeps working. Returns null for any error a smaller re-draw
+ * can't fix. Today's relays advertise schema < CAPS_SCHEMA_ERROR_CODES, so the scrape stays active —
+ * byte-identical to before.
  */
-function capFromResponse(data: DrawResponsePayload): number | null {
+function capFromResponse(data: DrawResponsePayload, schemaVersion: number): number | null {
   if (typeof data.cap === 'number' && Number.isFinite(data.cap)) return Math.max(0, Math.floor(data.cap));
+  if (schemaVersion >= CAPS_SCHEMA_ERROR_CODES) return null; // machine `cap` guaranteed → no prose scrape
   const msg = data.error ?? '';
   // "draw at most N tokens per request" (absolute cap) or "epoch token limit reached (N/epoch)".
   const m = /at most (\d+)/.exec(msg) ?? /\((\d+)\/epoch\)/.exec(msg);
@@ -257,7 +272,12 @@ async function prepareSession(opts: DrawOptions, organizerPubkey: string): Promi
  * request, the socket closing, or the timeout. A 'retry' outcome means "try a fresh socket"; the
  * relay replays any response the organizer already stored, so a lost response still lands.
  */
-function runOneAttempt(session: DrawSession, socket: RelaySocket, timeoutMs: number): Promise<AttemptOutcome> {
+function runOneAttempt(
+  session: DrawSession,
+  socket: RelaySocket,
+  timeoutMs: number,
+  schemaVersion: number,
+): Promise<AttemptOutcome> {
   return new Promise<AttemptOutcome>(resolve => {
     let settled = false;
     const subId = `draw:${session.replyPubkey.slice(0, 16)}`;
@@ -290,7 +310,7 @@ function runOneAttempt(session: DrawSession, socket: RelaySocket, timeoutMs: num
       // An organizer-signed error won't change on a same-size retry. A per-epoch CAP, though, is
       // recoverable: re-blind a smaller batch (handled by runTokenDraw). Any other error is fatal.
       if (data.error) {
-        const cap = capFromResponse(data);
+        const cap = capFromResponse(data, schemaVersion);
         return done(cap !== null ? {kind: 'cap', cap} : {kind: 'error', error: data.error});
       }
       const sigs = data.sigs;
@@ -347,6 +367,7 @@ export async function runTokenDraw(opts: DrawOptions): Promise<DrawResult> {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS;
   const attempts = Math.max(1, opts.attempts ?? DEFAULT_ATTEMPTS);
   const backoffMs = opts.backoffMs ?? DEFAULT_BACKOFF_MS;
+  const schemaVersion = opts.capsSchemaVersion ?? 0; // gates capFromResponse's legacy prose scrape
 
   // The batch shrinks if the organizer reports a smaller per-epoch allowance (`cap`): we re-blind and
   // retry at the permitted size rather than fail, so lowering the community's token quota below the
@@ -373,7 +394,7 @@ export async function runTokenDraw(opts: DrawOptions): Promise<DrawResult> {
       }
       let outcome: AttemptOutcome;
       try {
-        outcome = await runOneAttempt(session, socket, timeoutMs);
+        outcome = await runOneAttempt(session, socket, timeoutMs, schemaVersion);
       } finally {
         try {
           socket.close();

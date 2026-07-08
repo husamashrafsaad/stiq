@@ -1,5 +1,5 @@
 import {finalizeEvent, generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
-import {RelayClient, warnKindDrift, type NegentropySyncOptions} from './RelayClient';
+import {RelayClient, warnKindDrift, classifyRejection, type NegentropySyncOptions} from './RelayClient';
 import {InMemoryEventStore} from './store';
 import {FakeRelaySocket} from './socket.fake';
 import {Negentropy, NegentropyStorage} from './negentropy';
@@ -613,6 +613,42 @@ describe('RelayClient CLOSED/NOTICE frames', () => {
 
     socket.emitEose('feed');
     expect(synced).toBe(true);
+  });
+});
+
+describe('classifyRejection — relay OK-frame reason → {code, retryable} (C3)', () => {
+  it('maps every known PERMANENT prefix to non-retryable', () => {
+    // These will never succeed on a re-send of the SAME signed event, so they must stay terminal.
+    expect(classifyRejection('blocked: banned author')).toEqual({code: 'blocked', retryable: false});
+    expect(classifyRejection('invalid: bad signature')).toEqual({code: 'invalid', retryable: false});
+    expect(classifyRejection('auth-required: please authenticate')).toEqual({
+      code: 'auth-required',
+      retryable: false,
+    });
+    expect(classifyRejection('restricted: not a member')).toEqual({code: 'restricted', retryable: false});
+    // Same event carries the same insufficient PoW — re-sending just re-rejects.
+    expect(classifyRejection('pow: 24 bits needed')).toEqual({code: 'pow', retryable: false});
+  });
+
+  it('maps every known TRANSIENT class to retryable', () => {
+    expect(classifyRejection('rate-limited: slow down').retryable).toBe(true);
+    expect(classifyRejection('error: too many events').retryable).toBe(true);
+    expect(classifyRejection('please slow down').retryable).toBe(true);
+    expect(classifyRejection('try again later').retryable).toBe(true);
+    expect(classifyRejection('temporarily unavailable').retryable).toBe(true);
+    // The relay already holds this event — a retry harmlessly de-dupes rather than fails terminally.
+    expect(classifyRejection('duplicate: have this event').retryable).toBe(true);
+  });
+
+  it('defaults an UNKNOWN / unclassified reason to non-retryable (preserves B1 terminal-rejected)', () => {
+    expect(classifyRejection('some brand new relay message')).toEqual({code: 'unknown', retryable: false});
+    expect(classifyRejection('')).toEqual({code: 'unknown', retryable: false});
+    expect(classifyRejection('mystery: not a known code')).toEqual({code: 'mystery', retryable: false});
+  });
+
+  it('lets a PERMANENT prefix win even when its human text contains a transient phrase', () => {
+    // 'blocked:' is a policy block; the trailing "too many tags" must NOT flip it to retryable.
+    expect(classifyRejection('blocked: too many tags')).toEqual({code: 'blocked', retryable: false});
   });
 });
 

@@ -4,9 +4,11 @@
  * Two visible states, by design:
  *   in flight (sending / accepted) → a thin indeterminate progress bar
  *   confirmed                      → a brief ✓ that fades out (post is simply there afterwards)
- *   failed / rejected              → red "failed" with Retry and Cancel (Cancel = stop retrying).
- *                                    'rejected' (the relay returned an OK frame saying no) also shows
- *                                    the relay's reason as muted subtext so the failure isn't opaque.
+ *   failed (ambiguous/transient)   → red "failed" with Retry and Cancel (Cancel = stop retrying).
+ *   rejected (permanent relay "no")→ red "failed" with Cancel ONLY — retrying the same signed event
+ *                                    is futile (C3), so no Retry is offered. Both 'failed' and
+ *                                    'rejected' show the relay's reason as muted subtext (when present)
+ *                                    so the failure isn't opaque.
  *
  * There is intentionally no cancel control while a send is in flight; cancelling is only offered
  * after a failure. No SVG dependency — the bar is a clipped track with a sliding segment.
@@ -69,14 +71,17 @@ export function SendProgress({status, reason, onRetry, onCancel, size = 16}: Sen
 
   if (!status) return null;
 
-  // 'rejected' (a genuine relay OK-frame refusal) is shown like 'failed', plus the relay's reason so
-  // the failure isn't opaque. It is NOT auto-retried (see outbox.unsent), but manual Retry stays.
+  // 'failed' (ambiguous/transient) and 'rejected' (a permanent relay OK-frame refusal) both render as
+  // red "failed" with the relay's reason so the failure isn't opaque. Retry is offered ONLY for
+  // 'failed': a permanent 'rejected' is terminal (see outbox.unsent) and re-sending the SAME signed
+  // event just earns the same "no" (C3), so it shows Cancel only.
   if (status === 'failed' || status === 'rejected') {
+    const canRetry = status === 'failed';
     return (
       <View style={s.failedWrap}>
         <View style={s.failedRow}>
           <Text style={s.failedText}>failed</Text>
-          {onRetry && (
+          {canRetry && onRetry && (
             <Pressable onPress={onRetry} hitSlop={8}>
               <Text style={s.retry}>Retry</Text>
             </Pressable>

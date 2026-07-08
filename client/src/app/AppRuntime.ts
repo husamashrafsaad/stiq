@@ -286,7 +286,7 @@ import {buildMuteList, blockedPubkeys, ownerReportedIds, channelOwnerOf} from '.
 import {buildProfile, type Profile} from '../profile/profile';
 import {storePendingBind, loadPendingBind, clearPendingBind} from '../onboarding/pendingBind';
 import {Outbox, type SendStatus} from '../nostr/outbox';
-import {PUBLISH_TIMEOUT_MESSAGE} from '../nostr/RelayClient';
+import {PUBLISH_TIMEOUT_MESSAGE, classifyRejection} from '../nostr/RelayClient';
 import {loadPinEnabled, savePinEnabled} from '../lock/pinPrefs';
 import {notifyDm, notifyChannel, notifyComment} from '../notifications/notifications';
 
@@ -1262,6 +1262,10 @@ export class AppRuntime {
       // can raise it without shipping a new client. Falls back to ENROLL_POW_DIFFICULTY via the caps
       // constant fallback (relay hasn't advertised) → byte-identical to before.
       powDifficulty: this._relayCaps.enrollPow,
+      // Schema-gates capFromResponse's legacy prose scrape (C3): at/above CAPS_SCHEMA_ERROR_CODES the
+      // relay guarantees the structured `cap` field so a cap-less error is fatal, not prose-scraped.
+      // Today's caps report schemaVersion < that threshold, so the self-heal stays active — unchanged.
+      capsSchemaVersion: this._relayCaps.schemaVersion,
       attempts: opts?.attempts,
       timeoutMs: opts?.timeoutMs,
     });
@@ -1615,12 +1619,19 @@ export class AppRuntime {
         await this.outbox.markSending(event.id);
         await this.syncDmEcho(event, 'sending');
       } else if (result && result.accepted === false && result.message !== PUBLISH_TIMEOUT_MESSAGE) {
-        // The relay was reachable and returned an OK frame REJECTING this event (a policy block,
-        // stale/duplicate blind token, PoW, …). This is TERMINAL: the same signed event carries the
-        // same now-stale token, so re-sending it on every reconnect just earns the same "no" and burns
-        // Tor bandwidth (the B1 defect). markRejected keeps the optimistic copy with its reason and
-        // drops it from the auto-resend set — Retry stays available for a user-initiated re-send.
-        await this.outbox.markRejected(event.id, result.message);
+        // The relay was reachable and returned an OK frame REJECTING this event. Classify the reason
+        // (C3): a known-TRANSIENT refusal (rate-limit / "try again" / duplicate / …) is treated like an
+        // ambiguous miss — markFailed keeps it in unsent() so it auto-retries on reconnect and Retry
+        // stays live, since a fresh attempt may well land. Everything else (blocked/invalid/auth/pow,
+        // AND any unclassified reason — the B1 terminal-rejected win) is PERMANENT: the same signed
+        // event carries the same now-stale token, so re-sending it just earns the same "no" and burns
+        // Tor bandwidth. markRejected keeps the optimistic copy with its reason and drops it from the
+        // auto-resend set — a user-initiated Retry stays available.
+        if (classifyRejection(result.message).retryable) {
+          await this.outbox.markFailed(event.id);
+        } else {
+          await this.outbox.markRejected(event.id, result.message);
+        }
         await this.syncDmEcho(event, 'failed');
       } else {
         // Ambiguous: the publish timed out with no OK frame (we don't know if the relay got it). Keep
@@ -1652,6 +1663,34 @@ export class AppRuntime {
     if (this.outbox.has(eventId)) {
       void this.confirmDelivery(eventId);
     }
+  }
+
+  /**
+   * C2/C3 consumer: the relay CLOSED one of our subscriptions (wired from RelayClient.onSubError).
+   * `auth-required:`/`restricted:` mean the relay refused to serve this sub without authentication /
+   * membership — a non-fatal condition the user may need to act on (re-auth, re-join). There is no
+   * dedicated app-level banner surface today, so this routes into the on-device diagnostics `log`
+   * ring; THIS is the single hook point where a future "this space needs re-authentication" banner
+   * would read from. Any other CLOSED reason is logged too — a relay refusal is never silently
+   * dropped. Never throws (a listener bug must not kill the relay session).
+   */
+  handleSubError(err: {subId: string; message: string}): void {
+    const {code} = classifyRejection(err.message);
+    if (code === 'auth-required' || code === 'restricted') {
+      // TODO(ui): surface an app-level "space needs re-auth / membership" banner from here.
+      log.warn('relay', `subscription "${err.subId}" needs auth/membership: ${err.message}`);
+    } else {
+      log.warn('relay', `subscription "${err.subId}" closed by relay: ${err.message}`);
+    }
+  }
+
+  /**
+   * C2 consumer: a relay NOTICE frame (wired from RelayClient.onNotice) — a human-readable relay
+   * message not tied to any subscription. Routed into the diagnostics `log` facade so it is observable
+   * (e.g. a future "copy diagnostics" screen) rather than silently dropped. Never throws.
+   */
+  handleNotice(message: string): void {
+    log.info('relay', `NOTICE: ${message}`);
   }
 
   /** Cancel a still-unsent (e.g. failed) write: stop retrying it and drop the local copy. */
