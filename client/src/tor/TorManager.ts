@@ -25,7 +25,7 @@ export interface TorManagerOptions {
   onionAuth?: TorStartConfig['onionAuth'];
   /** Resolver pulled at EACH connect for the current onion-auth credential — so the manager always
    *  reaches the ACTIVE community's onion without the caller re-wiring on every switch. Overrides
-   *  the static `onionAuth`; a set setOnionAuth() value still wins over this. */
+   *  the static `onionAuth`. */
   resolveOnionAuth?: () => TorStartConfig['onionAuth'] | null;
 }
 
@@ -75,10 +75,6 @@ export class TorManager {
   // Resolver for the in-flight connect() promise, so a superseding connect/disconnect can
   // release it instead of leaving the caller awaiting forever.
   private releaseInFlight?: (state: ConnectionState) => void;
-  // Late-bound onion-auth reach credential (lever 2). Undefined = use options.onionAuth; a set
-  // value (incl. null) overrides it. Applied on the NEXT connect, so the app sets it when a
-  // members-only community becomes active and it takes effect on the ensuing (re)connect.
-  private onionAuthOverride?: TorStartConfig['onionAuth'] | null;
   // Credential actually passed to the currently running Tor backend. Tor can be 100% bootstrapped
   // without being able to resolve an auth-gated onion, so callers must be able to distinguish
   // "Tor is connected" from "Tor was started with the key for this onion".
@@ -96,16 +92,6 @@ export class TorManager {
 
   getState(): ConnectionState {
     return this.state;
-  }
-
-  /**
-   * Set (or clear, with null) the v3 onion client-auth reach credential for a members-only relay
-   * onion (lever 2). Takes effect on the NEXT connect() — call it before reconnecting when the
-   * active community changes. Passing null forces a public-onion connect even if options carried
-   * an auth credential.
-   */
-  setOnionAuth(auth: TorStartConfig['onionAuth'] | null): void {
-    this.onionAuthOverride = auth;
   }
 
   /**
@@ -177,12 +163,9 @@ export class TorManager {
       merged.bridgeLines = overrides.bridgeLines;
     }
     // Resolve the onion-auth reach credential fresh for THIS attempt (lever 2). Precedence:
-    // explicit setOnionAuth() override > per-connect resolver (active community) > static option.
+    // per-connect resolver (active community) > static option.
     if (this.options.resolveOnionAuth) {
       merged.onionAuth = this.options.resolveOnionAuth() ?? undefined;
-    }
-    if (this.onionAuthOverride !== undefined) {
-      merged.onionAuth = this.onionAuthOverride ?? undefined;
     }
     const config = buildStartConfig(merged);
     this.configuredOnionAuth = merged.onionAuth ?? null;

@@ -202,6 +202,11 @@ function App(): React.JSX.Element {
   const freshBridgesRef = useRef<string[]>([]);
   // Set during setup() — closes the current relay socket so startRelay() reconnects to the new URL.
   const forceRelayReconnectRef = useRef<((newUrl: string) => void) | null>(null);
+  // Set during setup() — reconnect the feed relay to the now-ACTIVE community, restarting the Tor
+  // daemon first if that community's onion client-auth key isn't loaded (a plain socket bounce can't
+  // reach an onion whose credential the running daemon was never started with). Used by the community/
+  // identity switchers and community-remove, where the active onion may change.
+  const reconnectActiveRelayRef = useRef<((newUrl: string) => void) | null>(null);
   // Set during setup() — a FULL Tor restart under the freshly-saved connection prefs (used when the
   // user changes mode in Settings, or hits Retry on the connecting overlay).
   const applyTorPrefsRef = useRef<(() => void) | null>(null);
@@ -941,6 +946,30 @@ function App(): React.JSX.Element {
         }
       };
 
+      // Reconnect to the now-active community after a community/identity switch or a community removal.
+      // The active onion-auth may have CHANGED, so unlike forceRelayReconnectRef (a pure socket bounce)
+      // this checks whether the running Tor daemon already carries the active community's onion
+      // client-auth key. Tor reads ClientOnionAuthDir only at startup, so if the credential isn't
+      // loaded a socket bounce would loop forever on an unreachable rendezvous — restart the daemon so
+      // it loads the key, then the relay comes up on the new URL via the Tor-connected → startRelay
+      // path (manager.onChange). When the credential IS already loaded (or the onion is public), a
+      // bounce is enough, so defer to forceRelayReconnectRef.
+      reconnectActiveRelayRef.current = (newUrl: string): void => {
+        if (manager.isOnionAuthActive(getActiveOnionAuth())) {
+          forceRelayReconnectRef.current?.(newUrl);
+          return;
+        }
+        activeRelayUrl = newUrl;
+        relayFailureStreak = 0;
+        suppressReconnect = false;
+        // If a cascade is mid-flight, ask it to re-loop rather than dropping a fresh runCascade().
+        rerunRequested = cascadeRunning;
+        void (async () => {
+          await manager.disconnect();
+          void runCascade();
+        })();
+      };
+
       // Resolve once Tor has a live circuit, or false on timeout. The onboarding "Connecting"
       // step calls the exchange the moment the member taps Connect — Tor is usually still
       // bootstrapping in the background — and createTorRelaySocket throws when Tor is offline.
@@ -1510,7 +1539,7 @@ function App(): React.JSX.Element {
     await runtime.switchCommunity(id);
     requestNewTorCircuit();
     const newUrl = await runtime.activeRelayUrl(RELAY_ONION_WS);
-    forceRelayReconnectRef.current?.(newUrl);
+    reconnectActiveRelayRef.current?.(newUrl);
   }, []);
 
   const handleLoadKeySlots = useCallback(async () => {
@@ -1525,7 +1554,7 @@ function App(): React.JSX.Element {
     await runtime.switchIdentity(slotId);
     requestNewTorCircuit();
     const newUrl = await runtime.activeRelayUrl(RELAY_ONION_WS);
-    forceRelayReconnectRef.current?.(newUrl);
+    reconnectActiveRelayRef.current?.(newUrl);
   }, []);
 
   // Leave a community: the runtime switches away (if it was active) and WIPES its on-device data
@@ -1537,7 +1566,7 @@ function App(): React.JSX.Element {
     await runtime.removeCommunity(id);
     requestNewTorCircuit();
     const newUrl = await runtime.activeRelayUrl('');
-    if (newUrl) forceRelayReconnectRef.current?.(newUrl);
+    if (newUrl) reconnectActiveRelayRef.current?.(newUrl);
   }, []);
 
   // Leave a single IDENTITY (key-ring slot): wipes just that identity; the runtime switches to
