@@ -1,4 +1,4 @@
-import {finalizeEvent, generateSecretKey, getPublicKey} from 'nostr-tools/pure';
+import {finalizeEvent, generateSecretKey} from 'nostr-tools/pure';
 import {BlindSigner, type BlindSignerDeps} from './blindSigner';
 import {setActiveCommunityKey} from './communityKey';
 import {setBytesPerToken} from './tokenCost';
@@ -38,7 +38,6 @@ class Mem implements SecureStorage {
 }
 
 const authorSk = generateSecretKey();
-const authorPk = getPublicKey(authorSk);
 const communityKey = mintGroupKey();
 
 const deps: BlindSignerDeps = {

@@ -12,7 +12,6 @@
  */
 import {AppRuntime} from './AppRuntime';
 import {InMemorySecureStorage} from '../keys/keystore';
-import {KeyRing} from '../keys/keyRing';
 import {InMemoryEventStore, SwappableEventStore, type EventStore} from '../nostr/store';
 import {Enrollment, type Session} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';

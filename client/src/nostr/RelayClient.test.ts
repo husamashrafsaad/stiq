@@ -909,7 +909,7 @@ describe('RelayClient ingest trust boundary (malformed/throwing frames never kil
   it('drops a raw frame with tags-not-an-array without throwing, and still ingests later valid frames', () => {
     const socket = new FakeRelaySocket();
     const store = new InMemoryEventStore();
-    const client = new RelayClient(socket, store);
+    new RelayClient(socket, store); // constructed for its socket->store wiring side-effect
     socket.simulateOpen();
 
     const malformed = {
@@ -932,7 +932,7 @@ describe('RelayClient ingest trust boundary (malformed/throwing frames never kil
   it('drops a raw frame with numeric content without throwing, and still ingests later valid frames', () => {
     const socket = new FakeRelaySocket();
     const store = new InMemoryEventStore();
-    const client = new RelayClient(socket, store);
+    new RelayClient(socket, store); // constructed for its socket->store wiring side-effect
     socket.simulateOpen();
 
     const malformed = {
@@ -955,7 +955,7 @@ describe('RelayClient ingest trust boundary (malformed/throwing frames never kil
   it('drops a truncated event (missing fields) without throwing, and still ingests later valid frames', () => {
     const socket = new FakeRelaySocket();
     const store = new InMemoryEventStore();
-    const client = new RelayClient(socket, store);
+    new RelayClient(socket, store); // constructed for its socket->store wiring side-effect
     socket.simulateOpen();
 
     const truncated = {id: 'a'.repeat(64), kind: 1, created_at: 1000, content: '', tags: []};
