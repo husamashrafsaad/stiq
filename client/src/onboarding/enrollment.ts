@@ -11,11 +11,13 @@ import {finalizeEvent, generateSecretKey, getPublicKey, type Event} from 'nostr-
 import * as nip19 from 'nostr-tools/nip19';
 import {randomBytes} from '../util/random';
 import {bytesToBase64, base64ToBytes} from '../util/base64';
+import {KIND_MEMBERSHIP_BINDING, TOKEN_BYTES, TAG_TOKEN, TAG_SIG} from '../contracts';
 import type {BlindRsaClient} from './blindrsa';
 import type {Community} from './community';
 
-export const KIND_MEMBERSHIP_BINDING = 9011;
-export const TOKEN_BYTES = 32;
+// The binding kind and token width are owned by the contract module (single source of truth,
+// shared with the relay verifier); re-exported so existing importers/tests keep resolving them here.
+export {KIND_MEMBERSHIP_BINDING, TOKEN_BYTES};
 
 const REQ_PREFIX = 'stiq:cred-req:1;';
 /** Wire prefix for the issuer's blind-signature response (manual QR and mailbox payloads). */
@@ -123,8 +125,8 @@ export class Enrollment {
         kind: KIND_MEMBERSHIP_BINDING,
         created_at: jitteredTimestamp(),
         tags: [
-          ['stiq_token', bytesToBase64(credential.token)],
-          ['stiq_sig', bytesToBase64(credential.signature)],
+          [TAG_TOKEN, bytesToBase64(credential.token)],
+          [TAG_SIG, bytesToBase64(credential.signature)],
         ],
         content: '',
       },

@@ -27,12 +27,13 @@ import {
   closeMessage,
   parseRelayMessage,
 } from '../nostr/protocol';
+import {KIND_ENROLL_REQUEST, KIND_ENROLL_RESPONSE, MAILBOX_TTL_SECONDS} from '../contracts';
 
-export const KIND_ENROLL_REQUEST = 9020;
-export const KIND_ENROLL_RESPONSE = 9023;
+// Enroll request/response kinds and the NIP-40 mailbox TTL are owned by the contract module (the
+// relay may drop the mailbox event after MAILBOX_TTL_SECONDS, so it self-purges). Re-exported so
+// existing importers/tests keep resolving the kinds via this module.
+export {KIND_ENROLL_REQUEST, KIND_ENROLL_RESPONSE};
 
-/** NIP-40 expiration: the relay may drop the mailbox event after this, so it self-purges. */
-const MAILBOX_TTL_SECONDS = 48 * 3600;
 /** Per-socket wait. A retry opens a fresh Tor stream but reuses the same cryptographic request. */
 const DEFAULT_ATTEMPT_TIMEOUT_MS = 60_000;
 const DEFAULT_ATTEMPTS = 3;

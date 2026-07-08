@@ -45,4 +45,34 @@ describe('Outbox', () => {
     expect(reloaded.statuses().get('a')).toBe('failed');
     expect(reloaded.unsent().map(e => e.id)).toEqual(['a']);
   });
+
+  it('treats a relay rejection as terminal: kept + reason exposed, but dropped from the retry set', async () => {
+    const box = new Outbox();
+    await box.add(evt('a'));
+    await box.markRejected('a', 'blocked: rejected');
+
+    // Status flips to 'rejected' and the reason is surfaced for the UI…
+    expect(box.statuses().get('a')).toBe('rejected');
+    expect(box.reasons().get('a')).toBe('blocked: rejected');
+    // …the entry is KEPT (optimistic copy + failed/Retry/Cancel still render)…
+    expect(box.has('a')).toBe(true);
+    expect(box.eventFor('a')?.id).toBe('a'); // still retrievable for a manual retry
+    // …but it is EXCLUDED from the auto-resend set, so reconnect never re-uploads it.
+    expect(box.unsent()).toEqual([]);
+  });
+
+  it('only exposes reasons for rejected entries, and persists the reason across a reload', async () => {
+    const storage = new InMemorySecureStorage();
+    const box = new Outbox(storage);
+    await box.add(evt('a')); // still sending — no reason
+    await box.add(evt('b'));
+    await box.markRejected('b', 'pow: difficulty 20 required');
+    expect([...box.reasons().keys()]).toEqual(['b']);
+
+    const reloaded = new Outbox(storage);
+    await reloaded.load();
+    expect(reloaded.statuses().get('b')).toBe('rejected');
+    expect(reloaded.reasons().get('b')).toBe('pow: difficulty 20 required');
+    expect(reloaded.unsent().map(e => e.id)).toEqual(['a']); // rejected 'b' not re-sent; 'a' still is
+  });
 });

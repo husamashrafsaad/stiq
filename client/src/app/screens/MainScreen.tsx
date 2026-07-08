@@ -123,6 +123,8 @@ export interface MainScreenProps {
   /** Per-action moderator rate-limit pre-check (null = free to act). */
   onCheckModLimit?: (action: string) => string | null;
   sendStatus: ReadonlyMap<string, SendStatus>;
+  /** Per-event relay rejection reason (only rejected ids) — shown next to "failed". */
+  sendReasons?: ReadonlyMap<string, string>;
   connection: ConnectionState;
   /** Live Tor bootstrap progress (real percent), so the offline banner can show forward progress. */
   torBootstrap?: import('../../tor/types').BootstrapProgress | null;
@@ -160,8 +162,6 @@ export interface MainScreenProps {
   pictureRules?: import('../../feed/pictureRules').PictureRules;
   /** Picture token bytes the member has spent this period (allowance gate). */
   picturesSpentBytes?: number;
-  /** Publish a recorded voice message. */
-  onPostVoice?: (voice: import('../../feed/voice').VoiceMessage) => Promise<void> | void;
   /** Channel ids the user subscribes to (NIP-51). */
   subscribedChannelIds?: string[];
   onSubscribeChannel?: (channelId: string) => void;
@@ -314,6 +314,8 @@ export interface MainScreenProps {
   onToggleBookmark?: (postId: string) => void;
   /** Submit a user report (kind-1984) for a post to the relay/organizers. Shows reason prompt. */
   onReportPost?: (postId: string, authorPubkey: string) => void;
+  /** Mute an author locally (device-only; filters their content, publishes nothing). */
+  onMuteAuthor?: (authorPubkey: string) => void;
   /** Moderator: lock/unlock a thread (no new comments while locked). */
   onModeratorLock?: (postId: string, authorPubkey: string, lock: boolean) => void;
   /** Moderator: re-tag a post's type label. */
@@ -345,6 +347,7 @@ export function MainScreen({
   onModeratorLogPost,
   onCheckModLimit,
   sendStatus,
+  sendReasons,
   connection,
   onUserActivity,
   onRetry,
@@ -451,6 +454,7 @@ export function MainScreen({
   bookmarkedPostIds = [],
   onToggleBookmark,
   onReportPost,
+  onMuteAuthor,
   onModeratorLock,
   onModeratorRetag,
   onModeratorPin,
@@ -1468,6 +1472,7 @@ export function MainScreen({
             refreshing={refreshing}
             onRefresh={onRefreshFeed ? handleRefresh : undefined}
             sendStatus={sendStatus}
+            sendReasons={sendReasons}
             onScroll={feedScroll.onScroll}
             onVote={onVote}
             onLookupEvent={onGetEvent}
@@ -1489,6 +1494,7 @@ export function MainScreen({
             bookmarkedPostIds={bookmarkedPostIds}
             onToggleBookmark={onToggleBookmark}
             onReportPost={onReportPost}
+            onMuteAuthor={onMuteAuthor}
           />
           <JumpButton
             visible={feedScroll.showJump}
@@ -1568,7 +1574,7 @@ export function MainScreen({
             }}
             onSaveComment={ev => onToggleBookmark?.(ev.id)}
             getCommentSaved={id => bookmarkedSet.has(id)}
-            onMuteAuthor={() => { /* parity with the post menu; personal mute not yet wired */ }}
+            onMuteAuthor={ev => onMuteAuthor?.(resolveAuthorPubkey(ev))}
             onReportComment={ev => onReportPost?.(ev.id, ev.pubkey)}
             listHeader={(() => {
               // FIX 4: openPost is a STALE snapshot captured when the post opened — voting updates

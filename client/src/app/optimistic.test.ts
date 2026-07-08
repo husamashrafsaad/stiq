@@ -6,6 +6,7 @@
 import {AppRuntime} from './AppRuntime';
 import {InMemorySecureStorage} from '../keys/keystore';
 import {InMemoryEventStore} from '../nostr/store';
+import {PUBLISH_TIMEOUT_MESSAGE} from '../nostr/RelayClient';
 import {Enrollment} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
 import type {Session} from '../onboarding/enrollment';
@@ -64,14 +65,20 @@ describe('optimistic writes', () => {
     runtime.dispose();
   });
 
-  it('keeps a post visible and marks it failed when the relay rejects', async () => {
+  it('marks a relay-rejected write terminal: kept with its reason, no auto-resend, manual retry still fires', async () => {
+    // The relay was reachable and returned an OK frame saying no (a genuine rejection). Re-sending the
+    // same signed event with its stale blind token just earns the same "no" — the B1 defect where a
+    // rejected post got re-uploaded over Tor on every reconnect. It must become TERMINAL 'rejected'.
+    const published: string[] = [];
     const runtime = new AppRuntime({
       secureStorage: new InMemorySecureStorage(),
       store: new InMemoryEventStore(),
       hash: identityHash,
       autoLockMs: 60_000,
-      // Relay reachable, but it says no (a policy block): a genuine, retryable failure.
-      publish: async () => ({accepted: false, message: 'blocked: rejected'}),
+      publish: async event => {
+        published.push(event.id);
+        return {accepted: false, message: 'blocked: rejected'};
+      },
     });
     await runtime.init();
     await runtime.completeEnrollment(await makeSession(), '1234', '9999');
@@ -82,8 +89,58 @@ describe('optimistic writes', () => {
 
     const snap = runtime.getSnapshot();
     const item = snap.feed.items.find(i => i.content === 'rejected post');
-    expect(item).toBeDefined(); // still shown
-    expect(snap.sendStatus.get(item!.id)).toBe('failed'); // retryable
+    expect(item).toBeDefined(); // optimistic copy kept
+    expect(snap.sendStatus.get(item!.id)).toBe('rejected'); // terminal, not 'failed'
+    expect(snap.sendReasons.get(item!.id)).toBe('blocked: rejected'); // reason surfaced to the UI
+
+    const postPublishes = () => published.filter(id => id === item!.id).length;
+    expect(postPublishes()).toBe(1);
+
+    // A reconnect + resend sweep must NOT re-upload a rejected write (the Tor-bandwidth bug).
+    await runtime.onRelayConnected();
+    await runtime.resendUnsent();
+    await flush();
+    expect(postPublishes()).toBe(1); // unchanged — excluded from the auto-resend set
+    expect(runtime.getSnapshot().sendStatus.get(item!.id)).toBe('rejected');
+
+    // …but a user-initiated Retry still re-sends it (retry() looks it up by id, not via unsent()).
+    await runtime.retry(item!.id);
+    await flush();
+    expect(postPublishes()).toBe(2);
+
+    runtime.dispose();
+  });
+
+  it('keeps an ambiguous timeout retryable (failed + auto-resent) — only a real OK-rejection is terminal', async () => {
+    // A publishShared timeout returns {accepted:false, message:'timeout'} with no OK frame: we don't
+    // know if the relay got it, so it must stay 'failed' (retryable + auto-resent), NOT terminal.
+    const published: string[] = [];
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store: new InMemoryEventStore(),
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async event => {
+        published.push(event.id);
+        return {accepted: false, message: PUBLISH_TIMEOUT_MESSAGE};
+      },
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+
+    await runtime.post('timed out post', []);
+    await flush();
+
+    const snap = runtime.getSnapshot();
+    const item = snap.feed.items.find(i => i.content === 'timed out post');
+    expect(snap.sendStatus.get(item!.id)).toBe('failed'); // ambiguous, not 'rejected'
+    expect(snap.sendReasons.has(item!.id)).toBe(false); // no rejection reason for a timeout
+
+    const before = published.filter(id => id === item!.id).length;
+    await runtime.resendUnsent();
+    await flush();
+    expect(published.filter(id => id === item!.id).length).toBe(before + 1); // auto-resent
 
     runtime.dispose();
   });

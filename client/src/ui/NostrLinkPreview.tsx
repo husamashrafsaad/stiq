@@ -39,6 +39,13 @@ export function decodeNostrUri(uri: string): string | null {
     const decoded = nip19.decode(ref);
     if (decoded.type === 'nevent') return decoded.data.id;
     if (decoded.type === 'note') return decoded.data as string;
+    if (decoded.type === 'naddr') {
+      // Addressable event (e.g. a NIP-23 article) — there's no single event id to return, so
+      // resolve to its {kind,pubkey,d-tag} coordinate instead (the same `kind:pubkey:identifier`
+      // format the runtime's naddr lookup/fetch path keys on), rather than dropping the ref.
+      const {kind, pubkey, identifier} = decoded.data;
+      return `${kind}:${pubkey}:${identifier}`;
+    }
     return null;
   } catch {
     return null;
@@ -47,7 +54,8 @@ export function decodeNostrUri(uri: string): string | null {
 
 export function NostrLinkPreview({uri, onLookup, onOpen}: NostrLinkPreviewProps): React.JSX.Element {
   // Resolve straight from the URI so addressable refs (naddr / articles) work too — the resolver
-  // returns the event's hex id for navigation. Fall back to the id decodable from a nevent/note.
+  // returns the event's hex id for navigation. Fall back to the id/coordinate decodable directly
+  // from a nevent/note/naddr URI (used when the ref hasn't resolved through onLookup yet).
   const summary = onLookup ? onLookup(uri) : null;
   const id = summary?.id ?? decodeNostrUri(uri);
   const view = embedFromSummary(summary) ?? {

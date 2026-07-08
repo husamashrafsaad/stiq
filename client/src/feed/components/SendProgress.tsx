@@ -4,7 +4,9 @@
  * Two visible states, by design:
  *   in flight (sending / accepted) → a thin indeterminate progress bar
  *   confirmed                      → a brief ✓ that fades out (post is simply there afterwards)
- *   failed                         → red "failed" with Retry and Cancel (Cancel = stop retrying)
+ *   failed / rejected              → red "failed" with Retry and Cancel (Cancel = stop retrying).
+ *                                    'rejected' (the relay returned an OK frame saying no) also shows
+ *                                    the relay's reason as muted subtext so the failure isn't opaque.
  *
  * There is intentionally no cancel control while a send is in flight; cancelling is only offered
  * after a failure. No SVG dependency — the bar is a clipped track with a sliding segment.
@@ -16,6 +18,8 @@ import type {SendStatus} from '../../nostr/outbox';
 
 export interface SendProgressProps {
   status?: SendStatus;
+  /** Relay's rejection reason (when status is 'rejected'); shown as muted subtext under "failed". */
+  reason?: string;
   onRetry?: () => void;
   /** Stop retrying / dismiss after a failure. */
   onCancel?: () => void;
@@ -23,7 +27,7 @@ export interface SendProgressProps {
   size?: number;
 }
 
-export function SendProgress({status, onRetry, onCancel, size = 16}: SendProgressProps): React.JSX.Element | null {
+export function SendProgress({status, reason, onRetry, onCancel, size = 16}: SendProgressProps): React.JSX.Element | null {
   const trackWidth = Math.round(size * 2.6);
   const segWidth = Math.round(trackWidth * 0.4);
   const slide = useRef(new Animated.Value(0)).current;
@@ -65,20 +69,27 @@ export function SendProgress({status, onRetry, onCancel, size = 16}: SendProgres
 
   if (!status) return null;
 
-  if (status === 'failed') {
+  // 'rejected' (a genuine relay OK-frame refusal) is shown like 'failed', plus the relay's reason so
+  // the failure isn't opaque. It is NOT auto-retried (see outbox.unsent), but manual Retry stays.
+  if (status === 'failed' || status === 'rejected') {
     return (
-      <View style={s.failedRow}>
-        <Text style={s.failedText}>failed</Text>
-        {onRetry && (
-          <Pressable onPress={onRetry} hitSlop={8}>
-            <Text style={s.retry}>Retry</Text>
-          </Pressable>
-        )}
-        {onCancel && (
-          <Pressable onPress={onCancel} hitSlop={8}>
-            <Text style={s.cancel}>Cancel</Text>
-          </Pressable>
-        )}
+      <View style={s.failedWrap}>
+        <View style={s.failedRow}>
+          <Text style={s.failedText}>failed</Text>
+          {onRetry && (
+            <Pressable onPress={onRetry} hitSlop={8}>
+              <Text style={s.retry}>Retry</Text>
+            </Pressable>
+          )}
+          {onCancel && (
+            <Pressable onPress={onCancel} hitSlop={8}>
+              <Text style={s.cancel}>Cancel</Text>
+            </Pressable>
+          )}
+        </View>
+        {reason ? (
+          <Text style={s.reason} numberOfLines={2}>{reason}</Text>
+        ) : null}
       </View>
     );
   }
@@ -109,8 +120,10 @@ const s = StyleSheet.create({
   },
   segment: {height: 3, borderRadius: 1.5, backgroundColor: colors.accent},
   check: {color: colors.accent, fontSize: typeScale.caption, fontWeight: weight.semibold},
+  failedWrap: {alignItems: 'flex-end', gap: 2},
   failedRow: {flexDirection: 'row', alignItems: 'center', gap: 8},
   failedText: {fontSize: typeScale.micro + 1, color: colors.danger, fontWeight: weight.semibold},
+  reason: {fontSize: typeScale.micro, color: colors.textMuted, textAlign: 'right', maxWidth: 200},
   retry: {fontSize: typeScale.micro + 1, color: colors.accent, fontWeight: weight.semibold},
   cancel: {fontSize: typeScale.micro + 1, color: colors.textMuted, fontWeight: weight.semibold},
 });

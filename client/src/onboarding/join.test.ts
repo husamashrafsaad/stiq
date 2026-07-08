@@ -1,5 +1,6 @@
 import {encodeJoinCode, parseJoinCode, isInviteCode, JOIN_PREFIX} from './join';
 import type {Community} from './community';
+import {log} from '../util/log';
 
 const ONION = `ws://${'a'.repeat(56)}.onion`;
 const ISSUER = 'TUlJQklqQU5CZ2tx'; // opaque base64-ish issuer key
@@ -101,12 +102,40 @@ describe('join code', () => {
     expect(parseJoinCode(bad).ok).toBe(false);
   });
 
-  it('rejects an unsupported version', () => {
+  it('rejects a below-minimum join code version', () => {
+    const text = encodeJoinCode({
+      community: {relayUrl: ONION, issuerPublicKey: ISSUER},
+      inviteCode: INVITE,
+    }).replace(`${JOIN_PREFIX}1:`, `${JOIN_PREFIX}0:`);
+    expect(parseJoinCode(text).ok).toBe(false);
+  });
+
+  it('rejects a malformed (non-numeric) join code version', () => {
+    const text = encodeJoinCode({
+      community: {relayUrl: ONION, issuerPublicKey: ISSUER},
+      inviteCode: INVITE,
+    }).replace(`${JOIN_PREFIX}1:`, `${JOIN_PREFIX}abc:`);
+    expect(parseJoinCode(text).ok).toBe(false);
+  });
+
+  // Forward-compat (Architecture Component 8): a join code from a newer client/organizer is no
+  // longer an outright reject — the envelope is JSON, so unknown keys are already harmless; the
+  // known fields still parse and we just warn instead of bricking the un-upgraded client.
+  it('accepts a newer-than-known join code version, parsing known fields and warning', () => {
+    const warnSpy = jest.spyOn(log, 'warn').mockImplementation(() => {});
     const text = encodeJoinCode({
       community: {relayUrl: ONION, issuerPublicKey: ISSUER},
       inviteCode: INVITE,
     }).replace(`${JOIN_PREFIX}1:`, `${JOIN_PREFIX}2:`);
-    expect(parseJoinCode(text).ok).toBe(false);
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.join.inviteCode).toBe(INVITE);
+      expect(parsed.join.community.relayUrl).toBe(ONION);
+      expect(parsed.join.community.issuerPublicKey).toBe(ISSUER);
+    }
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
   });
 });
 

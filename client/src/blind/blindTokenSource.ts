@@ -9,11 +9,14 @@
  */
 import {randomBytes} from '../util/random';
 import {bytesToBase64, base64ToBytes} from '../util/base64';
+import {TOKEN_BYTES} from '../contracts';
 import type {BlindRsaClient} from '../onboarding/blindrsa';
 import type {MintToken, Token} from './wallet';
 
-/** Random token width — matches enrollment's TOKEN_BYTES so the relay verifier is unchanged. */
-export const TOKEN_BYTES = 32;
+// Random token width — owned by the contract module and shared with enrollment + the relay verifier,
+// so a single-source change keeps the mint, the credential, and the verifier byte-compatible.
+// Re-exported for existing importers (e.g. drawExchange) that reference it via this module.
+export {TOKEN_BYTES};
 
 /** Blind-signs a base64 blinded message and returns the base64 blind signature (the issuer). */
 export type BlindSign = (blindedB64: string) => Promise<string>;

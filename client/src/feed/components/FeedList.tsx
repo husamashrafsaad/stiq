@@ -16,6 +16,8 @@ export interface FeedListProps {
   /** Organizer-defined labels for chip rendering + the moderator re-tag picker. */
   labels?: LabelConfig;
   sendStatus?: ReadonlyMap<string, SendStatus>;
+  /** Per-event relay rejection reason (only rejected ids) — shown next to "failed". */
+  sendReasons?: ReadonlyMap<string, string>;
   onVote?: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   onItemPress?: (item: FeedItem) => void;
   onRetry?: (eventId: string) => void;
@@ -36,6 +38,8 @@ export interface FeedListProps {
   bookmarkedPostIds?: readonly string[];
   onToggleBookmark?: (postId: string) => void;
   onReportPost?: (postId: string, authorPubkey: string) => void;
+  /** Mute this author LOCALLY (device-only; publishes nothing). Threaded to each card's ⋯ menu. */
+  onMuteAuthor?: (authorPubkey: string) => void;
   header?: React.ReactElement | null;
   footer?: React.ReactElement | null;
   /** Pull-to-refresh: whether the resync spinner is showing. */
@@ -73,7 +77,7 @@ function FeedSkeleton(): React.JSX.Element {
 }
 
 export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function FeedList(
-  {items, labels = DEFAULT_LABELS, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onEndReached, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, header, footer, refreshing, onRefresh, connection},
+  {items, labels = DEFAULT_LABELS, sendStatus, sendReasons, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onEndReached, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, onMuteAuthor, header, footer, refreshing, onRefresh, connection},
   ref,
 ): React.JSX.Element {
   const bookmarkedSet = useMemo(() => new Set(bookmarkedPostIds), [bookmarkedPostIds]);
@@ -82,6 +86,7 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       item={item}
       labels={labels}
       status={sendStatus?.get(item.id)}
+      statusReason={sendReasons?.get(item.id)}
       onVote={onVote ? dir => onVote(item.id, item.authorPubkey, dir) : undefined}
       onPress={onItemPress ? () => onItemPress(item) : undefined}
       onRetry={onRetry ? () => onRetry(item.id) : undefined}
@@ -105,8 +110,9 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       isBookmarked={bookmarkedSet.has(item.id)}
       onToggleBookmark={onToggleBookmark ? () => onToggleBookmark(item.id) : undefined}
       onReportPost={onReportPost ? () => onReportPost(item.id, item.authorPubkey) : undefined}
+      onMuteAuthor={onMuteAuthor ? () => onMuteAuthor(item.authorPubkey) : undefined}
     />
-  ), [bookmarkedSet, labels, sendStatus, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, onToggleBookmark, onReportPost]);
+  ), [bookmarkedSet, labels, sendStatus, sendReasons, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, onToggleBookmark, onReportPost, onMuteAuthor]);
 
   return (
     <FlatList

@@ -28,8 +28,10 @@ import {
   groupsJoinedKey,
   spacesEncryptedKey,
   pictureSpendKey,
+  mutedAuthorsKey,
 } from './workspaceKeys';
 import {walletStorageKeys} from '../blind/wallet';
+import {buildComment, refOf} from '../feed/comments';
 
 /**
  * InMemorySecureStorage that also records every key ever written, so the M3 wipe-completeness test
@@ -821,5 +823,108 @@ describe('AppRuntime DM decrypt efficiency', () => {
     expect(sentWrites()).toBe(1);
     setItem.mockRestore();
     runtime.dispose();
+  });
+});
+
+// ── Fix 1: LOCAL feed author mute — device-only; filters feed + comments; PUBLISHES NOTHING ────────
+// The feed "Mute this author" must never publish (no kind-10000 mute list, no event) so it leaks
+// nothing to the relay and can't be correlated — distinct from the moderator's PUBLISHED mute list.
+describe('AppRuntime local author mute (device-only)', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  /** Enrolled runtime with a SPY on the relay publish fn, so a test can prove muting publishes nothing. */
+  async function mutedRuntime() {
+    const secure = new InMemorySecureStorage();
+    const store = new InMemoryEventStore();
+    const publish = jest.fn(async () => ({accepted: true, message: 'ok'}));
+    const runtime = new AppRuntime({secureStorage: secure, store, hash: identityHash, autoLockMs: 60_000, publish});
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    return {runtime, store, secure, publish};
+  }
+
+  it('filters a muted author out of the feed and restores them on unmute — WITHOUT publishing anything', async () => {
+    const {runtime, store, publish} = await mutedRuntime();
+    const spamSK = generateSecretKey();
+    const spamPub = getPublicKey(spamSK);
+    store.save(finalizeEvent({kind: Kind.Post, created_at: 900, tags: [], content: 'noisy-post'}, spamSK));
+    store.save(finalizeEvent({kind: Kind.Post, created_at: 901, tags: [], content: 'kept-post'}, generateSecretKey()));
+    expect(runtime.getSnapshot().feed.items.some(i => i.content === 'noisy-post')).toBe(true);
+
+    const publishesBefore = publish.mock.calls.length;
+    const sizeBefore = store.size();
+    await runtime.muteAuthor(spamPub);
+
+    // The muted author's post is gone; everyone else stays.
+    const muted = runtime.getSnapshot();
+    expect(muted.feed.items.some(i => i.content === 'noisy-post')).toBe(false);
+    expect(muted.feed.items.some(i => i.content === 'kept-post')).toBe(true);
+    expect(runtime.isAuthorMuted(spamPub)).toBe(true);
+    expect(muted.mutedAuthorPubkeys).toContain(spamPub);
+
+    // CRITICAL (anonymity): muting is purely local — no relay publish, no new event of any kind.
+    expect(publish.mock.calls.length).toBe(publishesBefore);
+    expect(store.size()).toBe(sizeBefore);
+
+    // Unmute brings the author back — again with no publish.
+    await runtime.unmuteAuthor(spamPub);
+    expect(runtime.getSnapshot().feed.items.some(i => i.content === 'noisy-post')).toBe(true);
+    expect(publish.mock.calls.length).toBe(publishesBefore);
+    runtime.dispose();
+  });
+
+  it('prunes a muted author from comment threads too (device-only)', async () => {
+    const {runtime, store} = await mutedRuntime();
+    const post = finalizeEvent({kind: Kind.Post, created_at: 900, tags: [], content: 'root-post'}, generateSecretKey());
+    store.save(post);
+    const spamSK = generateSecretKey();
+    const spamPub = getPublicKey(spamSK);
+    const goodComment = finalizeEvent(buildComment('nice one', refOf(post), refOf(post)), generateSecretKey());
+    const spamComment = finalizeEvent(buildComment('buy my coin', refOf(post), refOf(post)), spamSK);
+    store.save(goodComment);
+    store.save(spamComment);
+
+    const before = runtime.getThread(post.id).map(n => n.event.id);
+    expect(before).toEqual(expect.arrayContaining([goodComment.id, spamComment.id]));
+
+    await runtime.muteAuthor(spamPub);
+    const after = runtime.getThread(post.id).map(n => n.event.id);
+    expect(after).toContain(goodComment.id);
+    expect(after).not.toContain(spamComment.id);
+    runtime.dispose();
+  });
+
+  it('persists the mute per identity slot and re-applies it on relaunch (local storage only)', async () => {
+    const secure = new InMemorySecureStorage();
+    const store = new InMemoryEventStore();
+    const publish = jest.fn(async () => ({accepted: true, message: 'ok'}));
+    const rt1 = new AppRuntime({secureStorage: secure, store, hash: identityHash, autoLockMs: 60_000, publish});
+    await rt1.init();
+    await rt1.completeEnrollment(await makeSession(), '1234', '9999');
+    await rt1.submitPin('1234');
+    const slotId = (await rt1.listKeySlots()).slots[0]!.id;
+
+    const spamSK = generateSecretKey();
+    const spamPub = getPublicKey(spamSK);
+    store.save(finalizeEvent({kind: Kind.Post, created_at: 900, tags: [], content: 'from-spammer'}, spamSK));
+    const publishesBefore = publish.mock.calls.length; // enrollment already published a binding event
+    await rt1.muteAuthor(spamPub);
+
+    // Persisted under the per-slot AsyncStorage key — and the mute itself published NOTHING to the relay.
+    const raw = await AsyncStorage.getItem(mutedAuthorsKey(slotId));
+    expect(JSON.parse(raw!) as string[]).toContain(spamPub);
+    expect(publish.mock.calls.length).toBe(publishesBefore);
+    rt1.dispose();
+
+    // Relaunch over the SAME storage + store: the mute hydrates during init and still filters.
+    const rt2 = new AppRuntime({secureStorage: secure, store, hash: identityHash, autoLockMs: 60_000, publish});
+    await rt2.init();
+    await rt2.submitPin('1234');
+    await jest.runOnlyPendingTimersAsync(); // land the deferred heavy build
+    expect(rt2.isAuthorMuted(spamPub)).toBe(true);
+    expect(rt2.getSnapshot().feed.items.some(i => i.content === 'from-spammer')).toBe(false);
+    rt2.dispose();
   });
 });

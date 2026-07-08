@@ -26,3 +26,27 @@ it('renders a composed tagged post as a feed card', async () => {
   expect(text).toContain('news');
   expect(text).toContain('local');
 });
+
+it('surfaces the relay rejection reason on a rejected post, keeping Retry/Cancel', async () => {
+  const unsigned = buildPost('rejected body', []);
+  const item = toFeedItem({...unsigned, id: 'post2', pubkey: 'a'.repeat(64), sig: 's'});
+
+  let tree: renderer.ReactTestRenderer | undefined;
+  await act(async () => {
+    tree = renderer.create(
+      <PostCard
+        item={item}
+        status="rejected"
+        statusReason="blocked: rejected"
+        onRetry={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+  });
+
+  const text = JSON.stringify(tree!.toJSON());
+  expect(text).toContain('failed'); // shown like a failure…
+  expect(text).toContain('blocked: rejected'); // …but no longer opaque — the reason is visible
+  expect(text).toContain('Retry'); // manual retry stays available
+  expect(text).toContain('Cancel');
+});

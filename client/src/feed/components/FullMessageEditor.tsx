@@ -95,7 +95,10 @@ export function FullMessageEditor({
   const insertLink = (): void => {
     let url = linkUrl.trim();
     if (!url) return;
-    if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
+    // A bare `stiq:` deep link (stiq://join…, stiq://channel/…) must pass through untouched — only a
+    // schemeless host/path (no recognized prefix) gets https:// prepended. Matches ComposerScreen's
+    // insertLink so "Add a link" behaves identically everywhere it appears.
+    if (!/^(https?:\/\/|stiq:)/i.test(url)) url = `https://${url}`;
     edRef.current?.insertLink(linkTitle.trim() || url, url);
     setLinkOpen(false);
   };
@@ -246,7 +249,7 @@ export function FullMessageEditor({
               />
               <TextInput
                 style={s.linkInput}
-                placeholder="https://example.com"
+                placeholder="https://…  or  stiq:…"
                 placeholderTextColor={colors.textMuted}
                 value={linkUrl}
                 onChangeText={setLinkUrl}

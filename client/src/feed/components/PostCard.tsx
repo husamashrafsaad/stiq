@@ -41,6 +41,8 @@ export interface PostCardProps {
   labels?: LabelConfig;
   /** Optimistic delivery status (drives the progress ring). */
   status?: SendStatus;
+  /** Relay's rejection reason (when status is 'rejected') — shown next to "failed". */
+  statusReason?: string;
   /** Cast / retract the viewer's vote on this post. */
   onVote?: (direction: VoteDirection) => void;
   onPress?: () => void;
@@ -71,6 +73,7 @@ export const PostCard = React.memo(function PostCard({
   item,
   labels = DEFAULT_LABELS,
   status,
+  statusReason,
   onVote,
   onPress,
   onRetry,
@@ -191,7 +194,7 @@ export const PostCard = React.memo(function PostCard({
               </View>
               {tagsTopics}
               <View style={s.spacer} />
-              <SendProgress status={status} onRetry={onRetry} onCancel={onCancel} />
+              <SendProgress status={status} reason={statusReason} onRetry={onRetry} onCancel={onCancel} />
               <Text style={s.when}>{relTimeShort(item.createdAt)}</Text>
               {moreBtn}
             </View>
@@ -231,7 +234,7 @@ export const PostCard = React.memo(function PostCard({
             <Text style={s.replies}>{`${ideasN} ${ideasN === 1 ? 'idea' : 'ideas'}`}</Text>
           </View>
           <View style={s.spacer} />
-          <SendProgress status={status} onRetry={onRetry} onCancel={onCancel} />
+          <SendProgress status={status} reason={statusReason} onRetry={onRetry} onCancel={onCancel} />
           {labelChip}
           <Text style={s.when}>{relTimeShort(item.createdAt)}</Text>
           {moreBtn}
@@ -259,7 +262,7 @@ export const PostCard = React.memo(function PostCard({
                   <Text style={s.sheetText}>{isBookmarked ? 'Saved · tap to remove' : 'Save'}</Text>
                 </Pressable>
               )}
-              <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); onMuteAuthor?.(); /* TODO wire mute */ }}>
+              <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); onMuteAuthor?.(); }}>
                 <View style={s.sheetIcon}><Icon name="🔕" size={16} /></View>
                 <Text style={s.sheetText}>Mute this author</Text>
               </Pressable>
@@ -338,6 +341,7 @@ export const PostCard = React.memo(function PostCard({
 }, (prev, next) =>
   prev.item === next.item &&
   prev.status === next.status &&
+  prev.statusReason === next.statusReason &&
   (prev.moderator != null) === (next.moderator != null) &&
   prev.moderator?.hidden === next.moderator?.hidden &&
   prev.moderator?.locked === next.moderator?.locked &&

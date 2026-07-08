@@ -24,9 +24,16 @@ import type {Community} from './community';
 import {isValidAuthKeyBase32} from '../tor/onionAuth';
 import {encodeTagPolicy, parseTagPolicy} from '../feed/tagPolicy';
 import {decodeCommunityKey} from '../blind/communityKey';
+import {log} from '../util/log';
 
 export const JOIN_PREFIX = 'stiq:join:';
 export const JOIN_VERSION = 1;
+/**
+ * Oldest join-code version this client still accepts. There is no version below JOIN_VERSION
+ * today (the base64url-JSON envelope started at v1) — the constant exists so a future retirement
+ * of an old version has somewhere to live instead of a magic number in the parser.
+ */
+export const MIN_JOIN_VERSION = 1;
 
 /**
  * Hard caps on inbound join-code material. A join code reaches us from attacker-controllable
@@ -173,8 +180,19 @@ export function parseJoinCode(text: string): JoinResult {
     return err('malformed join code');
   }
   const version = body.slice(0, sep);
-  if (version !== String(JOIN_VERSION)) {
+  if (!/^\d+$/.test(version)) {
+    return err(`malformed join code version: ${version}`);
+  }
+  const versionNum = Number(version);
+  if (versionNum < MIN_JOIN_VERSION) {
     return err(`unsupported join code version: ${version}`);
+  }
+  // Forward-compat: a code from a newer organizer/client may carry a version we don't fully know
+  // yet. The envelope is JSON (see file header), so unknown keys are already harmless to parse —
+  // just warn and continue reading the fields this client does know, rather than bricking on
+  // every version bump the organizer makes.
+  if (versionNum > JOIN_VERSION) {
+    log.warn('join', `join code is v${versionNum}, newer than this client's v${JOIN_VERSION}; parsing known fields only`);
   }
 
   let json: JoinJson;

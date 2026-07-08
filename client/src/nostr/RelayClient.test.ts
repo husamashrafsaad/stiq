@@ -503,6 +503,116 @@ describe('RelayClient', () => {
   });
 });
 
+describe('RelayClient CLOSED/NOTICE frames', () => {
+  it('a CLOSED sub is removed from pending tracking and drives markSynced when it was the last one', () => {
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, new InMemoryEventStore(), {kinds: [1]});
+    let synced = false;
+    client.onSynced(() => (synced = true));
+    socket.simulateOpen();
+    expect(client.isSynced()).toBe(false);
+
+    // The relay refuses the sub (e.g. NIP-42 auth-required) instead of ever sending an EOSE. Without
+    // CLOSED handling this sub stays in pendingSubs forever and onSynced never fires (the hang this
+    // fix closes).
+    socket.emit(JSON.stringify(['CLOSED', 'feed', 'auth-required: please authenticate']));
+
+    expect(synced).toBe(true);
+    expect(client.isSynced()).toBe(true);
+  });
+
+  it('a CLOSED sub only drives markSynced once every other pending sub has also settled', () => {
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, new InMemoryEventStore(), {
+      plan: () => [
+        {subId: 'feed', filter: {kinds: [1]}},
+        {subId: 'dm', filter: {kinds: [1059]}},
+      ],
+    });
+    let synced = false;
+    client.onSynced(() => (synced = true));
+    socket.simulateOpen();
+
+    socket.emit(JSON.stringify(['CLOSED', 'dm', 'restricted: not a member']));
+    expect(synced).toBe(false); // feed is still pending
+
+    socket.emitEose('feed');
+    expect(synced).toBe(true);
+  });
+
+  it('a subsequent EVENT for a CLOSED sub id is ignored (the sub was dropped from knownSubIds)', () => {
+    const socket = new FakeRelaySocket();
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(socket, store, {kinds: [1]});
+    const received: string[] = [];
+    client.onEvent(e => received.push(e.id));
+    socket.simulateOpen();
+
+    socket.emit(JSON.stringify(['CLOSED', 'feed', 'auth-required: please authenticate']));
+    const post = makePost('after close', 1000);
+    socket.emitEvent('feed', post);
+
+    expect(received).toEqual([]);
+    expect(store.size()).toBe(0);
+  });
+
+  it('emits a structured sub-error to onSubError listeners for a CLOSED frame', () => {
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, new InMemoryEventStore(), {kinds: [1]});
+    const errors: {subId: string; message: string}[] = [];
+    client.onSubError(err => errors.push(err));
+    socket.simulateOpen();
+
+    socket.emit(JSON.stringify(['CLOSED', 'feed', 'auth-required: please authenticate']));
+
+    expect(errors).toEqual([{subId: 'feed', message: 'auth-required: please authenticate'}]);
+  });
+
+  it('onSubError unsubscribe stops further delivery', () => {
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, new InMemoryEventStore(), {
+      plan: () => [
+        {subId: 'feed', filter: {kinds: [1]}},
+        {subId: 'dm', filter: {kinds: [1059]}},
+      ],
+    });
+    const errors: {subId: string; message: string}[] = [];
+    const unsub = client.onSubError(err => errors.push(err));
+    socket.simulateOpen();
+    socket.emit(JSON.stringify(['CLOSED', 'feed', 'first']));
+    unsub();
+    socket.emit(JSON.stringify(['CLOSED', 'dm', 'second']));
+
+    expect(errors).toEqual([{subId: 'feed', message: 'first'}]);
+  });
+
+  it('a NOTICE frame is delivered to onNotice listeners instead of being silently dropped', () => {
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, new InMemoryEventStore(), {kinds: [1]});
+    const notices: string[] = [];
+    client.onNotice(n => notices.push(n));
+    socket.simulateOpen();
+
+    socket.emit(JSON.stringify(['NOTICE', 'rate-limited: slow down']));
+
+    expect(notices).toEqual(['rate-limited: slow down']);
+  });
+
+  it('a NOTICE frame does not disturb sub tracking or throw', () => {
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, new InMemoryEventStore(), {kinds: [1]});
+    let synced = false;
+    client.onSynced(() => (synced = true));
+    socket.simulateOpen();
+
+    expect(() => socket.emit(JSON.stringify(['NOTICE', 'just fyi']))).not.toThrow();
+    expect(synced).toBe(false); // feed sub still pending — untouched by the NOTICE
+
+    socket.emitEose('feed');
+    expect(synced).toBe(true);
+  });
+});
+
 describe('RelayClient NIP-77 reconciliation', () => {
   const FEED_KINDS = [1, 7, 1111, 1984];
 

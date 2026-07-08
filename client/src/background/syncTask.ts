@@ -50,9 +50,11 @@ function trySecureStorage() {
 }
 
 export async function runBackgroundSync(): Promise<void> {
-  // The foreground app owns the single in-process Tor daemon: if it's alive, do NOT touch Tor — a
-  // stop/start here races the foreground connection on the one native TorService and crashes tor's
-  // in-process re-init. The foreground's live loop is already syncing, so there's nothing to do.
+  // Guard against racing the foreground driver on the single in-process Tor daemon (see
+  // foregroundLock.ts for the full contract): this is true only while the app is genuinely
+  // foregrounded and active — never merely "process still alive but backgrounded", which is
+  // exactly when this task is meant to run. Delivery here is best-effort regardless: Android's
+  // Doze/App-Standby/WorkManager throttling can delay or skip this task outright, guard or not.
   if (foregroundOwnsTorNow()) {
     return;
   }

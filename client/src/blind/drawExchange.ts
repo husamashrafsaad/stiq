@@ -49,13 +49,17 @@ import {bytesToBase64, base64ToBytes} from '../util/base64';
 import {randomBytes} from '../util/random';
 import type {RelaySocket} from '../nostr/socket';
 import {reqMessage, eventMessage, closeMessage, parseRelayMessage} from '../nostr/protocol';
-import {TOKEN_BYTES} from './blindTokenSource';
+import {
+  KIND_DRAW_REQUEST,
+  KIND_DRAW_RESPONSE,
+  MAILBOX_TTL_SECONDS,
+  TOKEN_BYTES,
+} from '../contracts';
 import type {Token} from './wallet';
 
-export const KIND_DRAW_REQUEST = 9024;
-export const KIND_DRAW_RESPONSE = 9025;
+// Draw request/response kinds are owned by the contract module; re-exported for existing importers.
+export {KIND_DRAW_REQUEST, KIND_DRAW_RESPONSE};
 
-const MAILBOX_TTL_SECONDS = 48 * 3600;
 /** Per-attempt wait for the organizer's response before we open a fresh socket and try again. */
 const DEFAULT_ATTEMPT_TIMEOUT_MS = 45_000;
 /** How many socket attempts before giving up. Each reuses the SAME signed request + reply key. */

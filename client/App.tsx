@@ -12,7 +12,7 @@
  * the app resolves to onboarding — driven by real logic (see AppRuntime tests).
  */
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {Alert, AppState, DeviceEventEmitter, Linking, NativeModules, PermissionsAndroid, Platform} from 'react-native';
+import {Alert, AppState, DeviceEventEmitter, Linking, NativeModules, PermissionsAndroid, Platform, Pressable, SafeAreaView, StyleSheet, Text, View} from 'react-native';
 
 // Ask Tor for fresh circuits. Onion rendezvous circuits are per-circuit flaky on a throttling
 // network, so the relay-retry path rotates the circuit instead of reusing the dead one.
@@ -34,6 +34,7 @@ import type {ConnectionState} from './src/connection';
 import {AppShell} from './src/app';
 import {StiqAlertHost} from './src/ui/StiqAlert';
 import {SplashScreen} from './src/app/screens/SplashScreen';
+import {colors, radius, space, type as typeScale, weight} from './src/ui/theme';
 import {AppRuntime, type AppSnapshot} from './src/app/AppRuntime';
 import {MAX_JOIN_CODE_LEN} from './src/onboarding/join';
 import {urlHost, getQueryParam} from './src/util/url';
@@ -143,6 +144,7 @@ const INITIAL: AppSnapshot = {
   isModerator: false,
   modScopes: [],
   sendStatus: new Map(),
+  sendReasons: new Map(),
   tagPolicy: DEFAULT_TAG_POLICY,
   labels: DEFAULT_LABELS,
   postRules: DEFAULT_POST_RULES,
@@ -156,6 +158,42 @@ const INITIAL: AppSnapshot = {
   pinnedPostIds: [],
 };
 
+/**
+ * Shown when `runtime.init()` blows past the timeout raced against it in the App effect (see
+ * `attemptInit`) — e.g. a corrupt/locked per-community SQLCipher DB whose open() never resolves.
+ * Deliberately NOT the normal feed/lock chrome: the runtime may be only half set up (identity/
+ * store unresolved), so routing there risks rendering over broken state. Retry re-runs the same
+ * init()-vs-timeout race; if init later finishes on its own (just slow, not permanently stuck),
+ * the effect's own completion handler clears this screen and hands off to the real UI with no
+ * user action needed.
+ */
+function InitRecoveryScreen({onRetry}: {onRetry: () => void}): React.JSX.Element {
+  return (
+    <SafeAreaView style={recoveryStyles.root}>
+      <View style={recoveryStyles.card}>
+        <Text style={recoveryStyles.title}>Couldn’t finish loading</Text>
+        <Text style={recoveryStyles.body}>
+          Stiq is taking longer than expected to start. This can happen if a local database is
+          locked or damaged. Try again — if it keeps happening, give it a moment and reopen the
+          app.
+        </Text>
+        <Pressable style={recoveryStyles.btn} onPress={onRetry}>
+          <Text style={recoveryStyles.btnText}>Retry</Text>
+        </Pressable>
+      </View>
+    </SafeAreaView>
+  );
+}
+
+const recoveryStyles = StyleSheet.create({
+  root: {flex: 1, backgroundColor: colors.bg, alignItems: 'center', justifyContent: 'center', padding: space.xl},
+  card: {maxWidth: 360, alignItems: 'center'},
+  title: {fontSize: typeScale.heading, fontWeight: weight.bold, color: colors.textPrimary, marginBottom: space.md, textAlign: 'center'},
+  body: {fontSize: typeScale.body, color: colors.textSecondary, textAlign: 'center', lineHeight: 22, marginBottom: space.xl},
+  btn: {backgroundColor: colors.accent, borderRadius: radius.md, paddingVertical: space.md, paddingHorizontal: space.xl},
+  btnText: {color: colors.onAccent, fontSize: typeScale.label, fontWeight: weight.semibold},
+});
+
 function App(): React.JSX.Element {
   const [connection, setConnection] = useState<ConnectionState>('disconnected');
   // Live Tor bootstrap progress (real percent + Tor's own summary), surfaced so the onboarding
@@ -167,6 +205,12 @@ function App(): React.JSX.Element {
   // initial snapshot defaults to enrolled:false, so without this gate an already-enrolled user
   // would see a flash of the onboarding welcome on every cold start before the lock screen appears.
   const [hydrated, setHydrated] = useState(false);
+  // True once runtime.init() has blown past its timeout (see attemptInit in the mount effect) —
+  // e.g. a corrupt/locked per-community DB whose open() never resolves. `hydrated` still flips
+  // true so the splash hands off, but to a dedicated recovery screen instead of the normal
+  // feed/lock (which would render over a half-initialized runtime). Cleared automatically if the
+  // same init() later finishes on its own, or by a Retry that re-runs the race.
+  const [initTimedOut, setInitTimedOut] = useState(false);
   // A moderator/channel-owner hide is pending a reason pick (drives the RemovalSheet).
   const [pendingRemoval, setPendingRemoval] = useState<
     {kind: 'post' | 'channel'; targetId: string; authorPubkey?: string} | null
@@ -210,6 +254,9 @@ function App(): React.JSX.Element {
   // Set during setup() — a FULL Tor restart under the freshly-saved connection prefs (used when the
   // user changes mode in Settings, or hits Retry on the connecting overlay).
   const applyTorPrefsRef = useRef<(() => void) | null>(null);
+  // Set during setup() once `runtime` exists — re-runs the init()-vs-timeout race (attemptInit) so
+  // the recovery screen's Retry button can recover from a hung init() without a full remount.
+  const retryInitRef = useRef<() => void>(() => {});
 
   // Deep-link handler: a scanned join-code QR (stiq://join?c=<code>) launches the app and
   // prefills the onboarding code field. (The credential response travels inside the automatic
@@ -342,6 +389,33 @@ function App(): React.JSX.Element {
     // mode). This makes "apply mode" take effect promptly without a second overlapping cascade.
     let rerunRequested = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
+
+    // Deep links that arrive before runtime.init() has actually completed must not be processed
+    // immediately: identity/store aren't hydrated yet, so e.g. acceptInviteLink's join silently
+    // no-ops (AppRuntime `if (!this.identity) return`) — a cold-start `stiq://channel/...` or
+    // `stiq://join?...` tap would be silently dropped. Queue the URL instead; attemptInit()'s
+    // completion handler (below, once `runtime` exists in setup()) replays it exactly once init is
+    // genuinely ready. Deliberately gated on real init completion, NOT `hydrated` — `hydrated` can
+    // flip true early via the init timeout below while the runtime is still not ready.
+    let initComplete = false;
+    let pendingDeepLink: string | null = null;
+    const deliverDeepLink = (url: string): void => {
+      if (initComplete) {
+        handleDeepLink(url);
+      } else {
+        pendingDeepLink = url;
+      }
+    };
+
+    // Bounds runtime.init(): none of its internal awaits (SQLCipher open, keystore reads,
+    // per-community DB migrate) carry their own timeout, so a corrupt/locked per-community DB can
+    // hang forever — pinning the splash with no way out. attemptInit() (defined in setup(), once
+    // `runtime` exists) races init() against this deadline; retryInitRef lets the recovery screen's
+    // Retry button re-run the same race.
+    const INIT_TIMEOUT_MS = 25_000;
+    let initAttempt = 0;
+    let currentInitTimer: ReturnType<typeof setTimeout> | undefined;
+
     // Transport fallback ladder position (PLAN.md §3.2). The cascade walks DOWN BRIDGE_LADDER
     // (webtunnel → obfs4 → snowflake) as onion rendezvous keeps failing on the active transport:
     //
@@ -771,11 +845,15 @@ function App(): React.JSX.Element {
       }, ms);
     };
 
-    // Handle deep links that arrive while the app is running.
-    const linkingSub = Linking.addEventListener('url', ({url}) => handleDeepLink(url));
+    // Handle deep links that arrive while the app is running. Routed through deliverDeepLink so one
+    // that arrives before init() has actually finished is queued instead of processed early (see
+    // deliverDeepLink above).
+    const linkingSub = Linking.addEventListener('url', ({url}) => deliverDeepLink(url));
     cleanups.push(() => linkingSub.remove());
-    // Handle deep links that launched the app cold.
-    void Linking.getInitialURL().then(url => { if (url) handleDeepLink(url); });
+    // Handle deep links that launched the app cold. This is the racy path (bug): getInitialURL()'s
+    // native round-trip routinely resolves before runtime.init() does, so this must go through the
+    // same queue rather than calling handleDeepLink directly.
+    void Linking.getInitialURL().then(url => { if (url) deliverDeepLink(url); });
 
     // AppState: schedule the WorkManager periodic sync when we go to background; cancel it
     // when we return to foreground (the live connection loop handles sync there). Jittered
@@ -1496,10 +1574,43 @@ function App(): React.JSX.Element {
       // `hydrated` once it settles so the splash hands off straight to the correct screen. A failed
       // init still flips `hydrated` (so the UI leaves the splash), and the failure is recorded in the
       // local in-memory ring buffer (never the network) so it's visible in on-device diagnostics.
-      void runtime
-        .init()
-        .catch(e => log.error('init', e))
-        .finally(() => { if (!disposed) setHydrated(true); });
+      //
+      // Races init() against INIT_TIMEOUT_MS: none of init()'s internal awaits (SQLCipher open,
+      // keystore reads, per-community DB migrate) carry their own timeout, so a corrupt/locked
+      // per-community DB can hang forever and pin the splash with no way out. Past the deadline we
+      // hand off to the dedicated recovery screen instead — never the normal feed/lock. The
+      // `attempt` counter guards against cross-talk between an old hung call and a newer Retry
+      // attempt. `retryInitRef` lets the recovery screen re-run this same race; if the original
+      // init() later finishes on its own (just slow, not stuck), this same completion handler
+      // self-heals back to the normal UI.
+      const attemptInit = (): void => {
+        const attempt = ++initAttempt;
+        currentInitTimer = setTimeout(() => {
+          if (disposed || attempt !== initAttempt) return;
+          setInitTimedOut(true);
+          setHydrated(true);
+        }, INIT_TIMEOUT_MS);
+
+        void runtime
+          .init()
+          .catch(e => log.error('init', e))
+          .finally(() => {
+            clearTimeout(currentInitTimer);
+            if (disposed || attempt !== initAttempt) return;
+            // The runtime is genuinely ready now — replay any deep link that arrived while it
+            // wasn't (bug 2; see deliverDeepLink above).
+            initComplete = true;
+            if (pendingDeepLink) {
+              const url = pendingDeepLink;
+              pendingDeepLink = null;
+              handleDeepLink(url);
+            }
+            setInitTimedOut(false);
+            setHydrated(true);
+          });
+      };
+      retryInitRef.current = attemptInit;
+      attemptInit();
     };
     void setup();
 
@@ -1512,6 +1623,10 @@ function App(): React.JSX.Element {
       if (retryTimer !== undefined) {
         clearTimeout(retryTimer);
         retryTimer = undefined;
+      }
+      if (currentInitTimer !== undefined) {
+        clearTimeout(currentInitTimer);
+        currentInitTimer = undefined;
       }
       for (const cleanup of cleanups) {
         cleanup();
@@ -1606,11 +1721,25 @@ function App(): React.JSX.Element {
     });
   }, []);
 
+  // Retry from the init-timeout recovery screen: drop back to the splash and re-run the
+  // init()-vs-timeout race (attemptInit, set on retryInitRef during setup()).
+  const handleRetryInit = useCallback((): void => {
+    setInitTimedOut(false);
+    setHydrated(false);
+    retryInitRef.current();
+  }, []);
+
   // Hold the splash until the runtime knows the real enrolled state, so onboarding never flashes
   // for an already-enrolled user on cold start. By the time init() settles it has already emitted
   // the real snapshot, so the splash hands off directly to the lock screen (or onboarding).
   if (!hydrated) {
     return <SplashScreen />;
+  }
+
+  // init() blew past its timeout (see attemptInit) — the runtime may be only half set up, so this
+  // dedicated recovery screen replaces the normal feed/lock rather than risking rendering over it.
+  if (initTimedOut) {
+    return <InitRecoveryScreen onRetry={handleRetryInit} />;
   }
 
   return (
@@ -1649,6 +1778,7 @@ function App(): React.JSX.Element {
       }}
       onCheckModLimit={action => runtimeRef.current?.checkModLimit(action) ?? null}
       sendStatus={snapshot.sendStatus}
+      sendReasons={snapshot.sendReasons}
       incomingJoinCode={incomingJoinCode}
       onJoinCodeConsumed={() => setIncomingJoinCode(null)}
       onAutoExchange={(community, inviteCode) =>
@@ -1856,6 +1986,7 @@ function App(): React.JSX.Element {
       onModeratorPin={(postId, authorPubkey, pin) => {
         void runtimeRef.current?.moderatorPin(postId, pin, authorPubkey);
       }}
+      onMuteAuthor={pk => { void runtimeRef.current?.muteAuthor(pk); }}
       onBlockUser={pubkey => { void runtimeRef.current?.moderatorHideUser(pubkey); }}
       onUnblockUser={pubkey => { void runtimeRef.current?.moderatorUnhideUser(pubkey); }}
       isUserBlocked={pubkey => runtimeRef.current?.isUserBlocked(pubkey) ?? false}
@@ -1869,7 +2000,6 @@ function App(): React.JSX.Element {
       allowVoice={snapshot.allowVoice}
       pictureRules={snapshot.pictureRules}
       picturesSpentBytes={snapshot.picturesSpentBytes}
-      onPostVoice={voice => (runtimeRef.current?.postVoice(voice) ?? Promise.resolve()).catch(() => {})}
       bookmarkedPostIds={snapshot.bookmarkedPostIds}
       lockedPostIds={snapshot.lockedPostIds}
       pinnedPostIds={snapshot.pinnedPostIds}

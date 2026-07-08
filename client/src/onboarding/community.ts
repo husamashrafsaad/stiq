@@ -26,11 +26,30 @@ import {isValidAuthKeyBase32} from '../tor/onionAuth';
 import type {TagPolicy} from '../feed/tagPolicy';
 import {isPlausibleIssuerKey} from './join';
 import {decodeCommunityKey} from '../blind/communityKey';
+import {log} from '../util/log';
 
 export const COMMUNITY_PREFIX = 'stiq:community:';
 /** Version emitted by encodeCommunity. v1–v4 codes are all accepted on parse. */
 export const COMMUNITY_VERSION = '4';
-const SUPPORTED_VERSIONS = new Set(['1', '2', '3', '4']);
+/**
+ * Oldest community-code version this client still accepts. There is no version below v1 today;
+ * the constant exists so a future retirement of an old version has somewhere to live.
+ */
+const MIN_SUPPORTED_VERSION = 1;
+/**
+ * Newest version whose fields this client fully understands — the 6 known positional slots
+ * (version;relay;issuer;organizer-npub;community-key;onion-auth-key). This is a RANGE check, not
+ * an exact-set membership check: a code with a version ABOVE this, or with EXTRA positional fields
+ * past onion-auth-key, still parses — the known leading positions are read and everything past
+ * them is ignored — rather than being rejected, so the organizer can bump the format without
+ * bricking clients that haven't upgraded. Below MIN_SUPPORTED_VERSION (or a non-numeric version)
+ * is still rejected as unsupported/malformed.
+ *
+ * future: converge the community code onto the join-code base64url-JSON envelope (./join), which
+ * is already field-forward-compatible by construction — that needs a coordinated organizer change
+ * so it's out of scope for this client-only widening.
+ */
+const MAX_KNOWN_VERSION = 4;
 
 /**
  * Hard cap on the whole `stiq:community:…` string. Like a join code (see ./join), a community
@@ -123,10 +142,20 @@ export function parseCommunity(text: string): CommunityResult {
   if (!trimmed.startsWith(COMMUNITY_PREFIX)) {
     return {ok: false, error: 'not a stiq community code'};
   }
+  // Known leading positions only (v1's relay/issuer through v4's onion-auth-key). Destructuring a
+  // longer `parts` array simply leaves anything past onionAuthKey unread, so a newer code with
+  // extra trailing positional fields is tolerated (forward-compat) rather than rejected.
   const parts = trimmed.slice(COMMUNITY_PREFIX.length).split(';');
-  const [version, relayUrl, issuerPublicKey, organizerNpub, communityKey, onionAuthKey] = parts;
-  if (!SUPPORTED_VERSIONS.has(version ?? '')) {
-    return {ok: false, error: `unsupported community version: ${version}`};
+  const [versionStr, relayUrl, issuerPublicKey, organizerNpub, communityKey, onionAuthKey] = parts;
+  if (!versionStr || !/^\d+$/.test(versionStr)) {
+    return {ok: false, error: `malformed community version: ${versionStr ?? ''}`};
+  }
+  const version = Number(versionStr);
+  if (version < MIN_SUPPORTED_VERSION) {
+    return {ok: false, error: `unsupported community version: ${versionStr}`};
+  }
+  if (version > MAX_KNOWN_VERSION) {
+    log.warn('community', `community code is v${version}, newer than known v${MAX_KNOWN_VERSION}; parsing known fields only`);
   }
   if (relayUrl === undefined || issuerPublicKey === undefined) {
     return {ok: false, error: 'malformed community code'};

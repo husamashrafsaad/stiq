@@ -47,7 +47,13 @@ const storage = {
 
 // ── Mocks for the network edges (no real Tor / sockets in jest) ────────────────────────────────
 jest.mock('../keys', () => ({createSecureStorage: () => storage}));
-jest.mock('../tor/foregroundLock', () => ({foregroundOwnsTorNow: () => false}));
+// Controllable per-test: defaults to false (the "backgrounded, headless task should proceed" case).
+// mockForegroundOwnsTorNow is read lazily inside the factory so individual tests can flip it with
+// mockReturnValueOnce without needing jest.resetModules().
+const mockForegroundOwnsTorNow = jest.fn(() => false);
+jest.mock('../tor/foregroundLock', () => ({
+  foregroundOwnsTorNow: () => mockForegroundOwnsTorNow(),
+}));
 jest.mock('../tor', () => ({
   createTorManager: () => ({
     connect: jest.fn(() => Promise.resolve('connected')),
@@ -100,6 +106,8 @@ beforeEach(() => {
     inner.close = storeClose;
     return Promise.resolve(inner);
   });
+  mockForegroundOwnsTorNow.mockReset();
+  mockForegroundOwnsTorNow.mockReturnValue(false);
 });
 
 async function enroll(relayUrl: string): Promise<string> {
@@ -159,5 +167,23 @@ describe('runBackgroundSync', () => {
     await enroll(OTHER_RELAY);
     await runAndSync();
     expect(createEncryptedEventStore.mock.calls[0][1]).toBe(communityId(OTHER_RELAY));
+  });
+
+  describe('foreground/Tor-ownership guard', () => {
+    it('runs the sync when the foreground does not own Tor (e.g. app is backgrounded)', async () => {
+      mockForegroundOwnsTorNow.mockReturnValue(false);
+      await enroll(RELAY_URL);
+      await runAndSync();
+      // Proves the task does NOT early-return in the backgrounded case — it reaches all the way
+      // through to opening the per-community store, exactly like the "no guard" tests above.
+      expect(createEncryptedEventStore).toHaveBeenCalledTimes(1);
+    });
+
+    it('early-returns without touching Tor/the store when the foreground genuinely owns it', async () => {
+      mockForegroundOwnsTorNow.mockReturnValue(true);
+      await enroll(RELAY_URL);
+      await runBackgroundSync();
+      expect(createEncryptedEventStore).not.toHaveBeenCalled();
+    });
   });
 });

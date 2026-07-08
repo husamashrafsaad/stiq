@@ -74,6 +74,11 @@ export const dmReactionsKey = (slotId: string): string => `stiq.dm.reactions.${s
 /** SLOT-namespaced negative decrypt cache (undecryptable gift-wrap ids). Public ids only — no plaintext. */
 export const dmFailedWrapsKey = (slotId: string): string => `stiq.dm.failedWraps.${slotId}`;
 export const dmBlocklistKey = (slotId: string): string => `stiq_dm_blocklist.${slotId}`;
+/** LOCAL, device-only feed author-mute set — per ACCOUNT (a mute is "hide this author from ME").
+ *  PURELY local: nothing is ever published to the relay (no kind-10000 mute list, no event of any
+ *  kind), so it leaks nothing and never touches relay-blindness. Namespaced per slot so a mute in
+ *  one account never bleeds into a sibling account, mirroring the DM blocklist. */
+export const mutedAuthorsKey = (slotId: string): string => `stiq.feed.mutedAuthors.${slotId}`;
 /** Outbox (pending optimistic sends) — per ACCOUNT: the events are signed by this slot's npub, so a
  *  sibling account in the same community must never republish them (attribution leak). */
 export const outboxKey = (slotId: string): string => `stiq.outbox.slot.${slotId}`;

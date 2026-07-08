@@ -14,7 +14,7 @@
  * Inline audio keeps clips small by design. `MAX_VOICE_BYTES` bounds the decoded size so a
  * single event can't bloat the relay DB; the recorder caps duration to stay under it.
  */
-import type {Event, EventTemplate} from 'nostr-tools/pure';
+import type {Event} from 'nostr-tools/pure';
 
 export const KIND_VOICE_MESSAGE = 1222;
 export const KIND_VOICE_COMMENT = 1244;
@@ -35,13 +35,6 @@ export interface VoiceMessage {
   waveform?: number[];
 }
 
-/** A reference to the event a voice comment replies to (NIP-22 style). */
-export interface VoiceRoot {
-  id: string;
-  pubkey: string;
-  kind: number;
-}
-
 const DATA_URI_RE = /^data:([^;]+);base64,(.*)$/s;
 
 /** Approximate decoded byte length of a base64 string (without allocating it). */
@@ -50,40 +43,6 @@ export function base64ByteLength(b64: string): number {
   if (len === 0) return 0;
   const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
   return Math.floor((len * 3) / 4) - padding;
-}
-
-/**
- * Build an unsigned voice event. `root` present ⇒ a voice comment (1244) tagged onto its root;
- * absent ⇒ a standalone voice message (1222). Throws if the payload exceeds MAX_VOICE_BYTES.
- */
-export function buildVoiceMessage(
-  voice: VoiceMessage,
-  createdAt: number,
-  root?: VoiceRoot,
-): EventTemplate {
-  if (base64ByteLength(voice.audioBase64) > MAX_VOICE_BYTES) {
-    throw new Error('voice clip too large — record a shorter message');
-  }
-  const tags: string[][] = [
-    // NIP-92 imeta describing the inline audio (mime + duration); `url` is the data URI.
-    ['imeta', `url data:${voice.mimeType};base64,${voice.audioBase64}`, `m ${voice.mimeType}`],
-    ['duration', String(Math.max(0, Math.round(voice.durationSec)))],
-  ];
-  if (voice.waveform && voice.waveform.length > 0) {
-    tags.push(['waveform', ...voice.waveform.map(n => n.toFixed(2))]);
-  }
-  if (root) {
-    // NIP-22 uppercase tags address the root; lowercase address the immediate parent (= root here).
-    tags.push(['E', root.id, '', root.pubkey], ['K', String(root.kind)], ['P', root.pubkey]);
-    tags.push(['e', root.id, '', root.pubkey], ['k', String(root.kind)], ['p', root.pubkey]);
-  }
-  return {
-    kind: root ? KIND_VOICE_COMMENT : KIND_VOICE_MESSAGE,
-    created_at: createdAt,
-    tags,
-    // Content carries the data URI too, so a reader that ignores imeta still finds the audio.
-    content: `data:${voice.mimeType};base64,${voice.audioBase64}`,
-  };
 }
 
 /** Parse a voice event back into a VoiceMessage, or null if it isn't a well-formed one. */

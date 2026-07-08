@@ -30,13 +30,13 @@ import {mineEventPow} from '../dm/nip13';
 import {bytesToBase64, base64ToBytes} from '../util/base64';
 import type {RelaySocket} from '../nostr/socket';
 import {reqMessage, eventMessage, closeMessage, parseRelayMessage} from '../nostr/protocol';
+import {KIND_UNLOCK_REQUEST, KIND_UNLOCK_RESPONSE, MAILBOX_TTL_SECONDS} from '../contracts';
 import {CONTENT_KEY_BYTES} from './contentKey';
 import type {Token} from './wallet';
 
-export const KIND_UNLOCK_REQUEST = 9026;
-export const KIND_UNLOCK_RESPONSE = 9027;
+// Unlock request/response kinds are owned by the contract module; re-exported for existing importers.
+export {KIND_UNLOCK_REQUEST, KIND_UNLOCK_RESPONSE};
 
-const MAILBOX_TTL_SECONDS = 48 * 3600;
 const DEFAULT_ATTEMPT_TIMEOUT_MS = 45_000;
 const DEFAULT_ATTEMPTS = 4;
 const DEFAULT_BACKOFF_MS = 3_000;

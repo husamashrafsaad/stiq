@@ -24,6 +24,7 @@ import {Negentropy, NegentropyStorage, type Item as NegItem} from './negentropy'
 import type {RelaySocket} from './socket';
 import type {EventStore} from './store';
 import {TAG_TOKEN} from '../blind/protocol';
+import {log} from '../util/log';
 
 /**
  * NIP-77 set-reconciliation for the feed, an alternative to the incremental-`since` REQ. When
@@ -102,6 +103,14 @@ export interface RelayClientOptions {
 }
 
 /** Relay response to a published event (the OK frame). */
+/**
+ * Sentinel `message` for a publish that never got an OK frame back before the timer fired. The
+ * outbox treats this as an AMBIGUOUS failure (retry on reconnect), distinct from a relay OK frame
+ * carrying accepted=false — a genuine rejection that must NOT be auto-resent. Exported so the outbox
+ * consumer (AppRuntime.deliver) can tell the two apart without string-coupling to a bare literal.
+ */
+export const PUBLISH_TIMEOUT_MESSAGE = 'timeout';
+
 export interface PublishResult {
   accepted: boolean;
   message: string;
@@ -198,6 +207,10 @@ export class RelayClient {
   private readonly eventListeners = new Set<(event: Event) => void>();
   private readonly seenListeners = new Set<(event: Event) => void>();
   private readonly syncListeners = new Set<() => void>();
+  /** Fires when the relay CLOSEs a subscription (e.g. `auth-required:`/`restricted:`). */
+  private readonly subErrorListeners = new Set<(err: {subId: string; message: string}) => void>();
+  /** Fires for every relay NOTICE frame (NIP-01) — never silently dropped. */
+  private readonly noticeListeners = new Set<(message: string) => void>();
   private readonly pendingPublishes = new Map<string, (result: PublishResult) => void>();
   private readonly pendingCounts = new Map<string, (count: number) => void>();
   private countSeq = 0;
@@ -323,7 +336,7 @@ export class RelayClient {
     return new Promise<PublishResult>(resolve => {
       const timer = setTimeout(() => {
         this.pendingPublishes.delete(event.id);
-        resolve({accepted: false, message: 'timeout'});
+        resolve({accepted: false, message: PUBLISH_TIMEOUT_MESSAGE});
       }, this.publishTimeoutMs);
 
       this.pendingPublishes.set(event.id, result => {
@@ -378,7 +391,7 @@ export class RelayClient {
         // A fresh onion rendezvous per blind post can be slow; treat a no-OK timeout as a transient
         // miss to retry (offline), not a hard failure, matching the app's "queued while connecting"
         // handling rather than flashing a misleading "failed" badge.
-        () => finish({accepted: false, message: 'timeout', offline: true}),
+        () => finish({accepted: false, message: PUBLISH_TIMEOUT_MESSAGE, offline: true}),
         this.publishTimeoutMs,
       );
       (timer as {unref?: () => void}).unref?.();
@@ -782,6 +795,32 @@ export class RelayClient {
   }
 
   /**
+   * The relay CLOSED a subscription outright — e.g. NIP-42 `auth-required:`/`restricted:`, or any
+   * other relay-side refusal — instead of ever sending it an EOSE. Clean up exactly like that sub
+   * reached a normal EOSE/CLOSE round-trip (same knownSubIds/pendingSubs bookkeeping as the EOSE
+   * branch above) so a hard CLOSED can never leave onSynced waiting forever on a sub that will now
+   * never reply. The reason is surfaced as a structured sub-error; wiring a consumer (e.g. AppRuntime
+   * prompting re-auth on `auth-required:`) is a follow-up — this only guarantees it's observable.
+   */
+  private handleClosed(subId: string, message: string): void {
+    this.knownSubIds.delete(subId);
+    if (this.pendingSubs.delete(subId) && this.pendingSubs.size === 0) {
+      this.markSynced();
+    }
+    for (const listener of this.subErrorListeners) {
+      listener({subId, message});
+    }
+  }
+
+  /** NIP-01 NOTICE: a human-readable relay message not tied to any subscription. Observed, not dropped. */
+  private handleNotice(message: string): void {
+    log.warn('relay', 'NOTICE', message);
+    for (const listener of this.noticeListeners) {
+      listener(message);
+    }
+  }
+
+  /**
    * The native bridge can deliver hundreds of WebSocket messages without giving React Native's
    * touch queue a turn. Production opts into a small cooperative batch; tests retain synchronous
    * delivery by leaving inboundBatchSize at zero.
@@ -956,6 +995,10 @@ export class RelayClient {
       // The legacy (non-negentropy) manual resync REQ has replayed its backlog — round done.
       // settleResync() closes the sub + removes it from knownSubIds (shared with the watchdog path).
       this.settleResync();
+    } else if (msg.type === 'CLOSED') {
+      this.handleClosed(msg.subId, msg.message);
+    } else if (msg.type === 'NOTICE') {
+      this.handleNotice(msg.message);
     } else if (msg.type === 'OK') {
       const pending = this.pendingPublishes.get(msg.id);
       if (pending) {
@@ -1045,6 +1088,21 @@ export class RelayClient {
   onSynced(cb: () => void): () => void {
     this.syncListeners.add(cb);
     return () => this.syncListeners.delete(cb);
+  }
+
+  /**
+   * Fires when the relay CLOSEs a subscription (e.g. `auth-required:`/`restricted:`) with the sub
+   * id and the relay's reason string.
+   */
+  onSubError(cb: (err: {subId: string; message: string}) => void): () => void {
+    this.subErrorListeners.add(cb);
+    return () => this.subErrorListeners.delete(cb);
+  }
+
+  /** Fires for every relay NOTICE frame (NIP-01) — never silently dropped. */
+  onNotice(cb: (message: string) => void): () => void {
+    this.noticeListeners.add(cb);
+    return () => this.noticeListeners.delete(cb);
   }
 
   isSynced(): boolean {

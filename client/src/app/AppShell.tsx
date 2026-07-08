@@ -61,8 +61,10 @@ export interface AppShellProps {
   onModeratorLogPost?: (eventId: string, authorPubkey?: string) => void;
   /** Per-action moderator rate-limit pre-check (null = free to act). */
   onCheckModLimit?: (action: string) => string | null;
-  /** Per-event optimistic delivery status (sending/failed). */
+  /** Per-event optimistic delivery status (sending/failed/rejected). */
   sendStatus: ReadonlyMap<string, SendStatus>;
+  /** Per-event relay rejection reason (only rejected ids) — shown next to "failed". */
+  sendReasons?: ReadonlyMap<string, string>;
   /** Retry a failed optimistic write. */
   onRetry?: (eventId: string) => void;
   /** Cancel an unsent write (stop retrying + drop the local copy). */
@@ -216,8 +218,6 @@ export interface AppShellProps {
   pictureRules?: PictureRules;
   /** Picture token bytes the member has spent this period. */
   picturesSpentBytes?: number;
-  /** Publish a recorded voice message. */
-  onPostVoice?: (voice: import('../feed/voice').VoiceMessage) => Promise<void> | void;
   /** Post IDs bookmarked by the current user. */
   bookmarkedPostIds?: readonly string[];
   /** Post ids a moderator has locked (composer closed). */
@@ -228,6 +228,8 @@ export interface AppShellProps {
   onToggleBookmark?: (postId: string) => void;
   /** Report a post to the organizers. */
   onReportPost?: (postId: string, authorPubkey: string) => void;
+  /** Mute an author locally (device-only; filters their content, publishes nothing). */
+  onMuteAuthor?: (authorPubkey: string) => void;
   /** Pull-to-refresh: re-run the NIP-77 feed reconciliation against the relay. */
   onRefreshFeed?: () => Promise<void>;
 
@@ -312,6 +314,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onModeratorLogPost={props.onModeratorLogPost}
           onCheckModLimit={props.onCheckModLimit}
           sendStatus={props.sendStatus}
+          sendReasons={props.sendReasons}
           connection={props.connection}
           torBootstrap={props.torBootstrap}
           onUserActivity={props.onUserActivity}
@@ -389,12 +392,12 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           allowVoice={props.allowVoice}
           pictureRules={props.pictureRules}
           picturesSpentBytes={props.picturesSpentBytes}
-          onPostVoice={props.onPostVoice}
           bookmarkedPostIds={props.bookmarkedPostIds}
           lockedPostIds={props.lockedPostIds}
           pinnedPostIds={props.pinnedPostIds}
           onToggleBookmark={props.onToggleBookmark}
           onReportPost={props.onReportPost}
+          onMuteAuthor={props.onMuteAuthor}
           onRefreshFeed={props.onRefreshFeed}
           groups={props.groups}
           relaySupportsNip29={props.relaySupportsNip29}

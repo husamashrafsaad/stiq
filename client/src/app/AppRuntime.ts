@@ -49,6 +49,7 @@ import {
   dmReactionsKey,
   dmFailedWrapsKey,
   dmBlocklistKey,
+  mutedAuthorsKey,
   identityAtKey,
   credTokenKey,
   credSigKey,
@@ -246,7 +247,6 @@ import {
   type RankingConfig,
 } from '../feed/sort';
 import {buildThread, partitionThread, type CommentNode} from '../feed/thread';
-import {buildVoiceMessage, type VoiceMessage, type VoiceRoot} from '../feed/voice';
 import {
   buildRemoveReport,
   buildRestore,
@@ -278,6 +278,7 @@ import {buildMuteList, blockedPubkeys, ownerReportedIds, channelOwnerOf} from '.
 import {buildProfile, type Profile} from '../profile/profile';
 import {storePendingBind, loadPendingBind, clearPendingBind} from '../onboarding/pendingBind';
 import {Outbox, type SendStatus} from '../nostr/outbox';
+import {PUBLISH_TIMEOUT_MESSAGE} from '../nostr/RelayClient';
 import {loadPinEnabled, savePinEnabled} from '../lock/pinPrefs';
 import {notifyDm, notifyChannel, notifyComment} from '../notifications/notifications';
 
@@ -385,8 +386,10 @@ export interface AppSnapshot {
   isModerator: boolean;
   /** The current user's granted moderator scopes (empty when not a moderator). */
   modScopes: readonly ModScope[];
-  /** Per-event delivery status for optimistic writes (sending/failed indicators). */
+  /** Per-event delivery status for optimistic writes (sending/failed/rejected indicators). */
   sendStatus: ReadonlyMap<string, SendStatus>;
+  /** Per-event relay rejection reason (only ids the relay rejected) — shown next to "failed". */
+  sendReasons: ReadonlyMap<string, string>;
   /** Active community's tag policy (organizer-defined). */
   tagPolicy: TagPolicy;
   /** Organizer-defined post labels (drives composer + feed chips). */
@@ -405,6 +408,10 @@ export interface AppSnapshot {
   picturesSpentBytes: number;
   /** NIP-51 kind-10003 bookmarked post ids for the current user. */
   bookmarkedPostIds: readonly string[];
+  /** Author pubkeys the viewer has LOCALLY muted (device-only; never published to the relay). Their
+   *  posts + comments are already filtered out of `feed`/threads — exposed for an unmute UI. Optional
+   *  so existing hand-written snapshot literals stay valid; the runtime always populates it. */
+  mutedAuthorPubkeys?: readonly string[];
   /** Post ids a moderator has locked (comment composer is closed on these). */
   lockedPostIds: readonly string[];
   /** Post ids a moderator has pinned to the top of the feed. */
@@ -652,6 +659,21 @@ export class AppRuntime {
   private readonly _channelMsgCache = new Map<string, {ver: number; msgs: Event[]}>();
   /** Per-group derived (folded + hidden-filtered, PRE-decryption) message list, keyed on kinds + id. */
   private readonly _groupMsgCache = new Map<string, {ver: number; visible: Event[]}>();
+
+  // ── Local, device-only feed author mute (Fix 1) ────────────────────────────────────────────────
+  // "Mute this author" from a feed/comment ⋯ menu hides that author's posts + comments on THIS
+  // device only. It is PURELY LOCAL: muteAuthor/unmuteAuthor touch only this in-memory set +
+  // AsyncStorage — they NEVER sign or publish anything (no kind-10000 mute list, no event), so a
+  // mute leaks nothing to the relay and never affects relay-blindness/anonymity. The set is
+  // per-identity-slot (hydrated in loadWorkspaceState, wiped in wipePerSlotState), mirroring the DM
+  // blocklist. `_mutedVersion` bumps on every change so the muted-feed cache invalidates.
+  private mutedAuthors = new Set<string>();
+  private _mutedVersion = 0;
+  /** visibleFeed() — the mute-filtered feed, keyed on the raw feed identity + _mutedVersion so the
+   *  filtered array keeps a stable identity (React.memo) until either the feed or the mute set changes. */
+  private _visibleFeedCache: {raw: Feed; mutedVer: number; feed: Feed} | undefined;
+  /** mutedAuthorPubkeys() snapshot array — keyed on _mutedVersion for stable identity between emits. */
+  private _mutedListCache: {ver: number; ids: readonly string[]} | undefined;
 
   /**
    * Read the store's per-kind version sum, or `undefined` when the store has no version counters
@@ -960,6 +982,8 @@ export class AppRuntime {
       this.displayNames.reload(slotId, cid),
       this.gradients.reload(slotId, cid),
       reloadBlocklistFor(slotId),
+      // Local, device-only feed author-mute set (per ACCOUNT). Purely local — never published.
+      this.loadMutedAuthors(slotId),
       // Batch the three plain single-key per-slot secure reads (identityAt / DM-reactions /
       // failed-wraps) into ONE native round-trip via multiGet, then run each hydration's parse
       // verbatim (see hydratePerSlotSecureReads) — collapsing three serial bridge hops into one.
@@ -1445,10 +1469,18 @@ export class AppRuntime {
         // failed here is exactly what made a post composed during "Connecting…" look broken.
         await this.outbox.markSending(event.id);
         await this.syncDmEcho(event, 'sending');
+      } else if (result && result.accepted === false && result.message !== PUBLISH_TIMEOUT_MESSAGE) {
+        // The relay was reachable and returned an OK frame REJECTING this event (a policy block,
+        // stale/duplicate blind token, PoW, …). This is TERMINAL: the same signed event carries the
+        // same now-stale token, so re-sending it on every reconnect just earns the same "no" and burns
+        // Tor bandwidth (the B1 defect). markRejected keeps the optimistic copy with its reason and
+        // drops it from the auto-resend set — Retry stays available for a user-initiated re-send.
+        await this.outbox.markRejected(event.id, result.message);
+        await this.syncDmEcho(event, 'failed');
       } else {
-        // The relay was reachable and rejected the event (e.g. a policy block), or the publish
-        // timed out: a genuine failure surfaced per-item as "failed / Retry / Cancel" on the post
-        // itself — there is no global error banner.
+        // Ambiguous: the publish timed out with no OK frame (we don't know if the relay got it). Keep
+        // it retryable ("failed / Retry / Cancel") and let a reconnect auto-resend, since a fresh
+        // attempt may well land — unlike a genuine rejection above.
         await this.outbox.markFailed(event.id);
         await this.syncDmEcho(event, 'failed');
       }
@@ -1484,9 +1516,13 @@ export class AppRuntime {
     this.emit();
   }
 
-  /** Manually retry a failed (or still in-flight) optimistic write. */
+  /**
+   * Manually retry a failed / rejected / still-in-flight optimistic write. Looks the event up by id
+   * (not via unsent(), which now excludes the terminal 'rejected' state) so a user-initiated Retry
+   * still works on a relay-rejected send — the automatic reconnect resend is what we stopped, not this.
+   */
   async retry(eventId: string): Promise<void> {
-    const event = this.outbox.unsent().find(e => e.id === eventId);
+    const event = this.outbox.eventFor(eventId);
     if (event) {
       await this.deliver(event);
     }
@@ -1709,7 +1745,7 @@ export class AppRuntime {
       enrolled: this.enrolled,
       lock: this.autolock.getState(),
       pinEnabled: this.pinEnabled,
-      feed: this.enrolled ? this._cachedBuildFeed(moderators, overlay) : EMPTY_FEED,
+      feed: this.enrolled ? this.visibleFeed(moderators, overlay) : EMPTY_FEED,
       inbox: this.enrolled ? this.inbox : [],
       channels,
       subscribedChannelIds: this.enrolled ? this.subscribedChannelSet(channels) : [],
@@ -1729,6 +1765,7 @@ export class AppRuntime {
           ? scopesFor(this.myPubkey, this.cachedPermissions())
           : [],
       sendStatus: this.outbox.statuses(),
+      sendReasons: this.outbox.reasons(),
       tagPolicy: this.tagPolicy,
       labels: this.labels,
       postRules: this.postRules,
@@ -1738,6 +1775,7 @@ export class AppRuntime {
       pictureRules: this.pictureRules,
       picturesSpentBytes: picturesSpentThisPeriod(),
       bookmarkedPostIds: this.enrolled ? this.cachedBookmarkedPostIds() : [],
+      mutedAuthorPubkeys: this.enrolled ? this.cachedMutedAuthorPubkeys() : EMPTY_IDS,
       lockedPostIds,
       pinnedPostIds,
     };
@@ -1767,6 +1805,7 @@ export class AppRuntime {
       isModerator: false,
       modScopes: EMPTY_SCOPES,
       sendStatus: this.outbox.statuses(),
+      sendReasons: this.outbox.reasons(),
       tagPolicy: this.tagPolicy,
       labels: this.labels,
       postRules: this.postRules,
@@ -1776,6 +1815,7 @@ export class AppRuntime {
       pictureRules: this.pictureRules,
       picturesSpentBytes: picturesSpentThisPeriod(),
       bookmarkedPostIds: EMPTY_IDS,
+      mutedAuthorPubkeys: EMPTY_IDS,
       lockedPostIds: EMPTY_IDS,
       pinnedPostIds: EMPTY_IDS,
     };
@@ -1862,9 +1902,91 @@ export class AppRuntime {
     (this._scorePassTimer as unknown as {unref?: () => void}).unref?.();
   }
 
-  /** Visible thread for a root, with community-moderator hides removed. */
+  /** Visible thread for a root, with community-moderator hides removed and the viewer's locally
+   *  muted authors pruned (a muted comment takes its subtree with it, mirroring a moderator hide).
+   *  The mute is device-only — see muteAuthor(). */
   getThread(postId: string): CommentNode[] {
-    return this.moderatedThread(postId).visible;
+    const visible = this.moderatedThread(postId).visible;
+    if (this.mutedAuthors.size === 0) return visible;
+    return partitionThread(visible, ev => this.mutedAuthors.has(resolveAuthorPubkey(ev))).visible;
+  }
+
+  // ── Local, device-only feed author mute (Fix 1) ────────────────────────────────────────────────
+  // muteAuthor/unmuteAuthor/isAuthorMuted operate on an in-memory Set persisted to AsyncStorage per
+  // identity slot. They publish NOTHING to the relay — no kind-10000 mute list, no event — so they
+  // leak nothing and keep the relay fully blind (contrast moderatorHideUser, which signs+publishes a
+  // NIP-51 mute list). The mute only filters what THIS device renders (visibleFeed + getThread).
+
+  /** Hydrate the local muted-author set for the active slot. Purely local; [] on any error. */
+  private async loadMutedAuthors(slotId: string | undefined): Promise<void> {
+    this.mutedAuthors = new Set(slotId ? await this.readAsyncSet(mutedAuthorsKey(slotId)) : []);
+    this._mutedVersion++;
+    this._visibleFeedCache = undefined;
+    this._mutedListCache = undefined;
+  }
+
+  /** Persist the muted-author set to this slot's AsyncStorage key. Best-effort (local convenience). */
+  private async persistMutedAuthors(): Promise<void> {
+    const key = this.activeSlotId ? mutedAuthorsKey(this.activeSlotId) : undefined;
+    if (!key) return;
+    try {
+      await AsyncStorage.setItem(key, JSON.stringify([...this.mutedAuthors]));
+    } catch {
+      /* best-effort — a failed write just means the mute isn't persisted across restarts */
+    }
+  }
+
+  /**
+   * Mute a feed author LOCALLY (device-only). Their posts + comments stop rendering on this device
+   * until unmuted. Publishes NOTHING — no relay event of any kind. Idempotent.
+   */
+  async muteAuthor(pubkey: string): Promise<void> {
+    if (!pubkey || this.mutedAuthors.has(pubkey)) return;
+    this.mutedAuthors.add(pubkey);
+    this._mutedVersion++;
+    this._visibleFeedCache = undefined;
+    this._mutedListCache = undefined;
+    this.emit();
+    await this.persistMutedAuthors();
+  }
+
+  /** Un-mute a locally-muted author (device-only). Publishes NOTHING. Idempotent. */
+  async unmuteAuthor(pubkey: string): Promise<void> {
+    if (!this.mutedAuthors.delete(pubkey)) return;
+    this._mutedVersion++;
+    this._visibleFeedCache = undefined;
+    this._mutedListCache = undefined;
+    this.emit();
+    await this.persistMutedAuthors();
+  }
+
+  /** Whether the viewer has locally muted this author (device-only). Synchronous. */
+  isAuthorMuted(pubkey: string): boolean {
+    return this.mutedAuthors.has(pubkey);
+  }
+
+  /** Snapshot-stable array of locally-muted author pubkeys (drives any unmute UI, e.g. Settings). */
+  private cachedMutedAuthorPubkeys(): readonly string[] {
+    const c = this._mutedListCache;
+    if (c && c.ver === this._mutedVersion) return c.ids;
+    const ids = [...this.mutedAuthors];
+    this._mutedListCache = {ver: this._mutedVersion, ids};
+    return ids;
+  }
+
+  /**
+   * The feed with locally-muted authors removed. Memoized on the raw feed's identity + _mutedVersion
+   * so the filtered array keeps a stable reference (React.memo on PostCard) across emits that change
+   * neither. Zero-cost passthrough when nothing is muted (returns the raw feed as-is).
+   */
+  private visibleFeed(moderators: readonly string[], overlay?: ModerationOverlay): Feed {
+    const raw = this._cachedBuildFeed(moderators, overlay);
+    if (this.mutedAuthors.size === 0) return raw;
+    const c = this._visibleFeedCache;
+    if (c && c.raw === raw && c.mutedVer === this._mutedVersion) return c.feed;
+    const feed: Feed = {items: raw.items.filter(i => !this.mutedAuthors.has(i.authorPubkey)), log: raw.log};
+    this._visibleFeedCache = {raw, mutedVer: this._mutedVersion, feed};
+    return feed;
   }
 
   /**
@@ -4018,6 +4140,7 @@ export class AppRuntime {
     await rm(dmReactionsKey(slotId)); // my DM reactions
     await rm(dmFailedWrapsKey(slotId)); // negative decrypt cache
     await rmAsync(dmBlocklistKey(slotId)); // DM blocklist (AsyncStorage)
+    await rmAsync(mutedAuthorsKey(slotId)); // local feed author-mute set (AsyncStorage)
     await rmAsync(groupsJoinedKey(slotId)); // joined NIP-29 groups (AsyncStorage)
     await rmAsync(spacesEncryptedKey(slotId)); // encrypted-space id set (AsyncStorage)
   }
@@ -4648,18 +4771,6 @@ export class AppRuntime {
     if (!editTemplate) return;
     const promoteEdit = await this.identity.sign(withPromotedTag(editTemplate, feedEvent.id));
     await this.publishOptimistic(promoteEdit);
-  }
-
-  /**
-   * Publish a NIP-A0 voice message (inline audio). `root` present ⇒ a voice reply (kind 1244);
-   * absent ⇒ a standalone voice post (kind 1222). The relay rejects these unless the organizer
-   * has enabled voice, so the UI gates the recorder on snapshot.allowVoice.
-   */
-  async postVoice(voice: VoiceMessage, root?: VoiceRoot): Promise<void> {
-    if (!this.identity) return;
-    const unsigned = buildVoiceMessage(voice, Math.floor(Date.now() / 1000), root);
-    const event = await this.feedSigner.sign(unsigned);
-    await this.publishOptimistic(event);
   }
 
   async vote(postId: string, authorPubkey: string, direction: VoteDirection): Promise<void> {

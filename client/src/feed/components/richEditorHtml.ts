@@ -502,9 +502,10 @@ export function richEditorHtml(theme: RichEditorTheme): string {
       codes.push(c);
       return '\\u0000C' + idx + '\\u0000';
     });
-    // 2) links [text](url) — url restricted to http(s)/nostr-ish, escaped already
+    // 2) links [text](url) — url restricted to http(s)/nostr-ish/stiq: (our own deep-link scheme),
+    // escaped already
     s = s.replace(/\\[([^\\]]+)\\]\\(([^)\\s]+)\\)/g, function (_m, txt, url) {
-      if (!/^(https?:|nostr:)/i.test(url.replace(/&amp;/g, '&'))) return txt;
+      if (!/^(https?:|nostr:|stiq:)/i.test(url.replace(/&amp;/g, '&'))) return txt;
       return '<a href="' + url + '">' + txt + '</a>';
     });
     // 3) bold **x**
@@ -918,9 +919,11 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     scheduleChange();
   }
 
-  // Insert a link [text](url) at the caret (from RN's link sheet).
+  // Insert a link [text](url) at the caret (from RN's link sheet). stiq: is the app's own deep-link
+  // scheme (stiq://join…, stiq://channel/…) — accepted alongside http(s)/nostr: so join/invite links
+  // can be shared inline; javascript:/data:/etc. remain rejected.
   function insertLink(text, url) {
-    if (!/^(https?:|nostr:)/i.test(String(url || ''))) return;
+    if (!/^(https?:|nostr:|stiq:)/i.test(String(url || ''))) return;
     focusEd();
     var sel = window.getSelection();
     var range = sel.rangeCount ? sel.getRangeAt(0) : null;

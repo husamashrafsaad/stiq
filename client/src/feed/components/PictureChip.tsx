@@ -38,11 +38,18 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
   const [open, setOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [width, setWidth] = useState(0);
+  // Whether the stage is actively resizing (see `load` below) — used to scope a hardware texture to
+  // JUST the resize, never left dangling once it settles (design gotcha: a stale rasterized layer
+  // left on an Android view after a layout-changing animation renders it — and, since it sits inside
+  // a FlatList row, the whole on-screen viewport — blurry until scroll forces recycling to redraw).
+  const [resizing, setResizing] = useState(false);
 
   const stageH = useRef(new Animated.Value(0)).current;
   const hintOpacity = useRef(new Animated.Value(0)).current;
   const lastTap = useRef(0);
   const timers = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const stageAnim = useRef<Animated.CompositeAnimation | null>(null);
+  const mounted = useRef(true);
 
   const label = picture.label && picture.label.trim() ? picture.label.trim() : 'Picture';
 
@@ -50,7 +57,11 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
     // timers.current is a stable array (only pushed to, never reassigned), so capturing it here and
     // clearing it on unmount drains every timer added over the component's life.
     const t = timers.current;
-    return () => t.forEach(clearTimeout);
+    return () => {
+      mounted.current = false;
+      t.forEach(clearTimeout);
+      stageAnim.current?.stop();
+    };
   }, []);
 
   const thumbUri = decoded ? indexedPngDataUri(decoded.indices, decoded.palette, decoded.res, scaleFor(decoded.res, 640)) : null;
@@ -67,8 +78,16 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
     }
     setDecoded(d);
     setState('loading');
-    // Expand the stage to a square over .38s (design cubic-bezier(.2,0,0,1)).
-    Animated.timing(stageH, {toValue: width, duration: 380, easing: Easing.bezier(0.2, 0, 0, 1), useNativeDriver: false}).start();
+    // Expand the stage to a square over .38s (design cubic-bezier(.2,0,0,1)). `height` can't ride the
+    // native driver, so this is JS-driven — it re-lays-out the row every frame. `resizing` rasterizes
+    // JUST the stage to a hardware texture for that window (cheap repeated redraw of otherwise-static
+    // content while it's being resized/clipped), and the `.start()` callback drops it the instant the
+    // animation finishes — never left stuck on, which is what left neighbouring cards blurry.
+    setResizing(true);
+    stageAnim.current = Animated.timing(stageH, {toValue: width, duration: 380, easing: Easing.bezier(0.2, 0, 0, 1), useNativeDriver: false});
+    stageAnim.current.start(() => {
+      if (mounted.current) setResizing(false);
+    });
     // A short deliberate delay keeps load-on-tap intentional (design 780 + random·480 ms).
     const t = setTimeout(() => {
       setState('loaded');
@@ -136,7 +155,7 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
   // ── loading / loaded stage (design .pic-stage) ──
   return (
     <View style={s.picWrap} onLayout={e => setWidth(e.nativeEvent.layout.width)}>
-      <Animated.View style={[s.stage, {height: stageH}]}>
+      <Animated.View style={[s.stage, {height: stageH}]} renderToHardwareTextureAndroid={resizing}>
         {/* Blocky placeholder while loading (design .pic-blur). */}
         {state === 'loading' && placeholderUri && (
           <Image source={{uri: placeholderUri}} style={s.stageImg} resizeMode="cover" blurRadius={12} />

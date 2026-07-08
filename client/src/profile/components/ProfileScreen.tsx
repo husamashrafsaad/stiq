@@ -2,7 +2,7 @@
  * ProfileScreen — redesigned with avatar, copyable npub chip, card posts,
  * pill channel badges, and a full-width blue Message button.
  */
-import React, {useState} from 'react';
+import React, {useEffect, useState} from 'react';
 import {
   FlatList,
   Pressable,
@@ -75,16 +75,31 @@ export function ProfileScreen({
   // The gradient editor stays collapsed until the user taps to open it.
   const [gradOpen, setGradOpen] = useState(false);
   const [nameDraft, setNameDraft] = useState(profile.name ?? '');
-  // The gradient currently saved for this identity (own profile: updated locally on save, since the
-  // captured profile prop is stale after a change). Falls back to the deterministic seed gradient.
+  // The name + gradient currently shown for this identity. On the viewer's OWN profile the captured
+  // `profile` prop is a stale snapshot (the parent doesn't re-pass it when the runtime emits after a
+  // Save), so both are echoed locally on save so the header reflects the change immediately — for
+  // the own profile the echoed value equals what the runtime committed (self name/gradient are
+  // never overridden by the longest-held-wins reconcile). See the sync effect below for reopen.
+  const [savedName, setSavedName] = useState(profile.name ?? '');
   const [savedGradient, setSavedGradient] = useState<GradientSpec | undefined>(profile.gradient);
   // The working copy being edited in the maker.
   const [gradDraft, setGradDraft] = useState<GradientSpec>(
     () => profile.gradient ?? gradientFromSeed(profile.npub),
   );
 
+  // Re-derive the shown name/gradient from the incoming profile whenever it actually changes — a
+  // fresh snapshot (reopen / navigating to another member / a parent that DOES re-pass live identity
+  // on emit). Keyed on the concrete values, not object identity, so a stable same-identity re-render
+  // never clobbers the just-saved local echo (those deps are unchanged until the prop truly updates).
+  useEffect(() => {
+    setSavedName(profile.name ?? '');
+    setSavedGradient(profile.gradient);
+  }, [profile.pubkey, profile.npub, profile.name, profile.gradient]);
+
   const saveName = (): void => {
-    onSaveName?.(nameDraft.trim());
+    const next = nameDraft.trim();
+    onSaveName?.(next);
+    setSavedName(next); // reflect immediately; the captured `profile` prop won't refresh on its own
     setEditing(false);
   };
 
@@ -153,7 +168,7 @@ export function ProfileScreen({
                   </View>
                 ) : (
                   <View style={s.nameRow}>
-                    <Text style={s.name}>{profile.name?.trim() || 'Anonymous member'}</Text>
+                    <Text style={s.name}>{savedName.trim() || 'Anonymous member'}</Text>
                   </View>
                 )}
 
@@ -186,7 +201,7 @@ export function ProfileScreen({
                   <View style={s.actionsRow}>
                     <Pressable
                       style={[s.actionBtn, s.actionBtnPrimary]}
-                      onPress={() => { setNameDraft(profile.name ?? ''); setEditing(true); }}>
+                      onPress={() => { setNameDraft(savedName); setEditing(true); }}>
                       <Text style={s.actionBtnPrimaryText}>Edit profile</Text>
                     </Pressable>
                     <Pressable style={[s.actionBtn, s.actionBtnSecondary]} onPress={() => {

@@ -1,4 +1,5 @@
 import {encodeCommunity, parseCommunity} from './community';
+import {log} from '../util/log';
 
 const ONION = `ws://${'a'.repeat(56)}.onion`;
 const ISSUER = 'TUlJQklqQU5CZ2tx'; // opaque base64-ish issuer key
@@ -53,8 +54,45 @@ describe('community bootstrap', () => {
     expect(parseCommunity(`stiq:community:1;${ONION};`).ok).toBe(false);
   });
 
-  it('rejects an unsupported version', () => {
-    expect(parseCommunity(`stiq:community:9;${ONION};${ISSUER}`).ok).toBe(false);
+  it('rejects a below-minimum community version', () => {
+    expect(parseCommunity(`stiq:community:0;${ONION};${ISSUER}`).ok).toBe(false);
+  });
+
+  it('rejects a malformed (non-numeric) community version', () => {
+    expect(parseCommunity(`stiq:community:abc;${ONION};${ISSUER}`).ok).toBe(false);
+  });
+
+  // Forward-compat (Architecture Component 8): a version higher than this client knows about is
+  // no longer an outright reject — the known leading positions still parse, so the organizer can
+  // bump the community-code format without bricking un-upgraded clients.
+  it('accepts a newer-than-known community version, parsing known fields and warning', () => {
+    const warnSpy = jest.spyOn(log, 'warn').mockImplementation(() => {});
+    const parsed = parseCommunity(`stiq:community:9;${ONION};${ISSUER}`);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.community.relayUrl).toBe(ONION);
+      expect(parsed.community.issuerPublicKey).toBe(ISSUER);
+    }
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
+  });
+
+  // Structural blocker fix: a newer version may append further positional fields past the known
+  // 6 slots (version;relay;issuer;organizer-npub;community-key;onion-auth-key). They must be
+  // ignored, not cause a reject, so an un-upgraded client can still enroll into the community.
+  it('tolerates extra trailing positional fields on a newer version', () => {
+    const npub = 'npub1' + 'q'.repeat(58);
+    const authKey = 'A'.repeat(52);
+    const text = `stiq:community:5;${ONION};${ISSUER};${npub};${CK32};${authKey};future-field-1;future-field-2`;
+    const parsed = parseCommunity(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.community.relayUrl).toBe(ONION);
+      expect(parsed.community.issuerPublicKey).toBe(ISSUER);
+      expect(parsed.community.organizerNpub).toBe(npub);
+      expect(parsed.community.communityKey).toBe(CK32);
+      expect(parsed.community.onionAuthKey).toBe(authKey);
+    }
   });
 
   it('parses a v1 code with no organizer (back-compat)', () => {

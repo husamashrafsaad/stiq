@@ -32,28 +32,19 @@ import type {EventStore} from './store';
 import type {Subscription, SubscriptionPlan} from './RelayClient';
 import type {ReqFilter} from './protocol';
 import {Kind} from './events';
+import {FEED_KINDS} from '../contracts';
 import {KIND_TAG_POLICY} from '../feed/tagPolicy';
 
 /**
- * Feed kinds pulled incrementally on the main subscription (DMs handled separately). This MUST
- * cover every kind a member can publish as visible community content — otherwise one user's
+ * Feed content kinds pulled incrementally on the main subscription (DMs handled separately). This
+ * MUST cover every kind a member can publish as visible community content — otherwise one user's
  * posts of that kind never reach anyone else (the relay stores them, but no one ever REQs them).
- * Kept in sync with the render set in AppRuntime.FEED_KINDS and the ingest gate SUBSCRIBED_KINDS.
- * Voice kinds are kept as literals to avoid a feed/ → nostr/ import cycle (same as AppRuntime).
+ * The canonical list now lives in the contract module ({@link ../contracts}); the ingest gate
+ * SUBSCRIBED_KINDS is derived from it there, and the render/store-read set AppRuntime.FEED_KINDS is
+ * being reconciled to it separately. Re-exported here so existing importers keep referencing it via
+ * this module.
  */
-export const FEED_KINDS = [
-  Kind.Post, //          1     — notes + stiq-comment hybrid
-  Kind.Reaction, //      7     — up/down votes + reactions
-  Kind.Comment, //       1111  — NIP-22 comments
-  Kind.Report, //        1984  — moderation reports / hides
-  Kind.Article, //       30023 — titled long-form posts
-  Kind.Poll, //          1068  — NIP-88 polls
-  Kind.PollResponse, //  1018  — NIP-88 poll votes
-  1222, //                     — KIND_VOICE_MESSAGE (NIP-A0) voice note
-  1244, //                     — KIND_VOICE_COMMENT (NIP-A0) voice reply
-  Kind.LiveChat, //      1311  — NIP-53 channel messages
-  Kind.LiveActivity, //  30311 — NIP-53 channel definitions (open/visible by design)
-];
+export {FEED_KINDS};
 
 /**
  * NIP-17 lets a gift wrap's `created_at` be back-dated up to ~2 days to obscure timing, so a

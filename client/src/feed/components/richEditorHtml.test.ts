@@ -155,6 +155,32 @@ describe('richEditorHtml', () => {
     expect(html).toContain('<span class="chip \' + p.type + \'"');
   });
 
+  it('the link scheme allowlist accepts stiq: deep links at BOTH the insert-time guard and the ' +
+    'markdown-parse (round-trip) guard, and still rejects javascript:/data:', () => {
+    // The exact scheme guard shipped in richEditorHtml.ts, used by both:
+    //   - insertLink(text, url) — applies an "Add a link" insert coming from RN in real time;
+    //   - inlineMd()'s markdown→HTML link regex — re-parses a link every time markdown is pushed
+    //     back into the editor (setMarkdown), e.g. reopening a draft or an echoed `onChange`.
+    // Before the fix this literal was `/^(https?:|nostr:)/i`, which silently dropped `stiq:` at
+    // both sites (see the composer's insertLink() drop point in FullMessageEditor.tsx/
+    // ComposerScreen.tsx and RichEditor.tsx's postMessage bridge that carries the URL in). Asserting
+    // the exact source text appears exactly twice ties this test to both real call sites, not a copy.
+    const GUARD_SRC = '/^(https?:|nostr:|stiq:)/i';
+    const occurrences = html.split(GUARD_SRC).length - 1;
+    expect(occurrences).toBe(2);
+
+    // eslint-disable-next-line no-eval -- reconstruct the exact shipped regex literal from source
+    const guard = eval(GUARD_SRC) as RegExp;
+    expect(guard.test('stiq://join?c=abc123')).toBe(true);
+    expect(guard.test('stiq://channel/xyz')).toBe(true);
+    expect(guard.test('https://example.com')).toBe(true);
+    expect(guard.test('http://example.com')).toBe(true);
+    expect(guard.test('nostr:nevent1qqq')).toBe(true);
+    expect(guard.test('javascript:alert(1)')).toBe(false);
+    expect(guard.test('data:text/html,<script>alert(1)</script>')).toBe(false);
+    expect(guard.test('vbscript:msgbox(1)')).toBe(false);
+  });
+
   it('the embedded page script parses (guards the WebView editor against a syntax error)', () => {
     const m = html.match(/<script>([\s\S]*?)<\/script>/);
     expect(m).toBeTruthy();

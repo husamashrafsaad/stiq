@@ -52,7 +52,16 @@ export class BlindSigner {
     private readonly wallet: EpochWallet,
   ) {}
 
-  /** Sign `unsigned` as a blind post when provisioned, else as a normal npub event. */
+  /**
+   * Sign `unsigned` as a blind post when provisioned, else as a normal npub event.
+   *
+   * NOTE: this is gated ONLY on whether a community key is loaded — there is no kind allow-list
+   * here or anywhere else in the client. It is the CALLER's job to decide whether a given piece of
+   * content should go through this signer at all (e.g. AppRuntime's `feedSigner` wraps this for
+   * feed posts/comments/reactions/polls/voice, while channel/live-chat broadcasts are signed with
+   * the bound npub directly, matching the relay's own exclusion of those kinds from its blind
+   * content set). See ./protocol for the fuller rationale.
+   */
   async sign(unsigned: UnsignedEvent): Promise<Event> {
     const communityKey = getActiveCommunityKey();
     if (!communityKey) {
