@@ -20,8 +20,11 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as nip19 from 'nostr-tools/nip19';
 import {KeyStore, type SecureStorage} from '../keys/keystore';
 import {namespacedSkItem} from '../keys/keystore';
-import {KeyRing, newSlotId} from '../keys/keyRing';
+import {KeyRing, newSlotId, type KeySlot} from '../keys/keyRing';
 import {CommunityStore, communityId} from '../communities/communityStore';
+import {walletStorageKeys} from '../blind/wallet';
+import {migrateContentKeys} from '../blind/contentKey';
+import {migrateSpaceKeysToSlot} from '../channels/groupCrypto';
 import {
   LEGACY_SK_ITEM,
   LEGACY_RELAY_ITEM,
@@ -42,6 +45,11 @@ import {
   LEGACY_EVENTS_CACHE,
   LEGACY_GROUPS_JOINED,
   LEGACY_SPACES_ENCRYPTED,
+  LEGACY_PICTURE_SPEND,
+  LEGACY_COMMUNITY_KEY,
+  PREV_OUTBOX_CID,
+  PREV_GROUPS_JOINED_CID,
+  PREV_SPACES_ENCRYPTED_CID,
   credTokenKey,
   credSigKey,
   identityRelayKey,
@@ -53,11 +61,15 @@ import {
   draftsKey,
   dmSentKey,
   dmReactionsKey,
+  outboxKey,
   groupsJoinedKey,
   spacesEncryptedKey,
+  pictureSpendKey,
 } from './workspaceKeys';
 
 const MIGRATED_FLAG = 'stiq.migrated.v1';
+/** Second migration flag: per-CID/global identity-bound items → per-SLOT (account) namespace. */
+const SLOT_MIGRATED_FLAG = 'stiq.migrated.slot.v2';
 
 /** Copy `from`→`to` in SecureStorage only when `to` is absent (skip-if-present, so it's idempotent). */
 async function copyIfAbsent(storage: SecureStorage, from: string, to: string): Promise<void> {
@@ -144,17 +156,103 @@ export async function migrateToSlots(
     await copyIfAbsent(storage, LEGACY_DM_SENT, dmSentKey(slotId));
     await copyIfAbsent(storage, LEGACY_DM_REACTIONS, dmReactionsKey(slotId));
 
-    // Backfill the per-community (relay-scoped) values.
+    // Backfill the per-community (relay-scoped) PUBLIC phonebooks.
     await copyIfAbsent(storage, LEGACY_DISPLAYNAME_BOOK, displayNameBookKey(cid));
     await copyIfAbsent(storage, LEGACY_GRADIENT_BOOK, gradientBookKey(cid));
-    await copyAsyncIfAbsent(LEGACY_GROUPS_JOINED, groupsJoinedKey(cid));
-    await copyAsyncIfAbsent(LEGACY_SPACES_ENCRYPTED, spacesEncryptedKey(cid));
+    // Joined groups + encrypted-spaces sets are now per ACCOUNT (slot) — backfill under the slot.
+    await copyAsyncIfAbsent(LEGACY_GROUPS_JOINED, groupsJoinedKey(slotId));
+    await copyAsyncIfAbsent(LEGACY_SPACES_ENCRYPTED, spacesEncryptedKey(slotId));
     // Note: the outbox (pending sends) intentionally stays on the legacy key until reload — a stale
     // pending send is low-value and will simply not resend; the event cache re-syncs from the relay.
 
     await storage.setItem(MIGRATED_FLAG, '1');
   } catch {
     // Never brick startup on a migration error. Legacy keys are untouched, so a later launch retries.
+  }
+}
+
+/** Read a persisted AsyncStorage string-array set (joined groups / encrypted spaces); [] on any error. */
+async function readAsyncSet(key: string): Promise<string[]> {
+  try {
+    const raw = await AsyncStorage.getItem(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Second one-time migration: identity-bound state that USED to be per-community (or global) → the
+ * per-ACCOUNT (identity slot) namespace, so two accounts sharing a community no longer share a wallet,
+ * outbox, joined-groups/encrypted-spaces set, private-space keys, content keys, or picture-allowance
+ * spend. Runs AFTER {@link migrateToSlots} (which already backfilled a pre-silo install into the active
+ * slot). One slot per community today ⇒ the per-community items map unambiguously into that slot.
+ *
+ * Guarantees mirror migrateToSlots: copy-not-move, skip-if-present (idempotent), never throws.
+ */
+export async function migrateCidToSlot(
+  storage: SecureStorage,
+  keyRing: KeyRing,
+): Promise<void> {
+  try {
+    if ((await storage.getItem(SLOT_MIGRATED_FLAG)) === '1') return;
+    const slots = await keyRing.listSlots();
+    const activeSlotId = await keyRing.getActiveSlotId();
+
+    // Group slots by community id; pick a single target slot per community (the active one if it lives
+    // in this community, else the first) so the per-community items map into exactly one account. With
+    // one slot per community today this is unambiguous; the tie-break only matters for a future multi-
+    // account install upgrading, where the not-chosen sibling simply starts fresh (tokens re-drawn, etc).
+    const byCid = new Map<string, KeySlot[]>();
+    for (const s of slots) {
+      const cid = communityId(s.relayUrl);
+      const list = byCid.get(cid) ?? [];
+      list.push(s);
+      byCid.set(cid, list);
+    }
+
+    for (const [cid, cidSlots] of byCid) {
+      const target = cidSlots.find(s => s.id === activeSlotId) ?? cidSlots[0];
+      if (!target) continue;
+      const sid = target.id;
+
+      // Wallet (tokens + last-drawn epoch + issuer-key fingerprint stamp): per-cid → per-slot.
+      const from = walletStorageKeys(cid);
+      const to = walletStorageKeys(sid);
+      await copyIfAbsent(storage, from.tokens, to.tokens);
+      await copyIfAbsent(storage, from.epoch, to.epoch);
+      await copyIfAbsent(storage, from.keyfp, to.keyfp);
+
+      // Outbox (pending optimistic sends signed by this account's npub): per-cid → per-slot.
+      await copyIfAbsent(storage, PREV_OUTBOX_CID(cid), outboxKey(sid));
+
+      // Joined-groups + encrypted-spaces sets (AsyncStorage): per-cid → per-slot.
+      await copyAsyncIfAbsent(PREV_GROUPS_JOINED_CID(cid), groupsJoinedKey(sid));
+      await copyAsyncIfAbsent(PREV_SPACES_ENCRYPTED_CID(cid), spacesEncryptedKey(sid));
+
+      // Content-epoch keys (dark feature): per-cid namespace → per-slot namespace.
+      await migrateContentKeys(storage, cid, sid);
+
+      // Private-space E2E keys were GLOBAL (`spacekey:<spaceId>:<epoch>`). Move each space this account
+      // belongs to (its joined-groups ∪ encrypted-spaces sets, now populated per-slot above + by
+      // migrateToSlots) into the slot namespace, so it keeps decrypting its private spaces.
+      const spaceIds = new Set<string>([
+        ...(await readAsyncSet(groupsJoinedKey(sid))),
+        ...(await readAsyncSet(spacesEncryptedKey(sid))),
+      ]);
+      await migrateSpaceKeysToSlot(storage, sid, spaceIds);
+    }
+
+    // Picture-allowance spend was a single GLOBAL value — it belongs to the active account.
+    if (activeSlotId) {
+      await copyIfAbsent(storage, LEGACY_PICTURE_SPEND, pictureSpendKey(activeSlotId));
+    }
+
+    await storage.setItem(SLOT_MIGRATED_FLAG, '1');
+  } catch {
+    // Never brick startup on a migration error. Sources are untouched, so a later launch retries.
   }
 }
 
@@ -183,8 +281,11 @@ export async function wipeLegacyGlobals(storage: SecureStorage): Promise<void> {
     LEGACY_DM_REACTIONS,
     LEGACY_DM_FAILED_WRAPS,
     LEGACY_OUTBOX,
+    LEGACY_PICTURE_SPEND, // pre-slot global picture-allowance spend
+    LEGACY_COMMUNITY_KEY, // pre-slot global community-key mirror (dropped; wipe any leftover)
     LEGACY_SQLITE_DBKEY_ITEM,
     MIGRATED_FLAG,
+    SLOT_MIGRATED_FLAG,
   ];
   for (const key of secureKeys) {
     try {

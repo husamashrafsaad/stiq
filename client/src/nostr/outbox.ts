@@ -34,21 +34,22 @@ interface OutboxEntry {
 
 export class Outbox {
   private entries = new Map<string, OutboxEntry>();
-  /** Storage key — per community (the outbox is a queue of sends to a specific relay). */
+  /** Storage key — per ACCOUNT (identity slot): the queued events are signed by this slot's npub, so
+   *  a sibling account in the same community must never adopt and republish them. */
   private key: string;
 
-  constructor(private readonly storage: SecureStorage | null = null, cid?: string) {
-    this.key = cid ? outboxKey(cid) : LEGACY_OUTBOX;
+  constructor(private readonly storage: SecureStorage | null = null, slotId?: string) {
+    this.key = slotId ? outboxKey(slotId) : LEGACY_OUTBOX;
   }
 
   /**
-   * Re-point at a different community and reload its persisted queue (community switch). The
-   * outbox is relay-scoped — a pending send belongs to the community whose relay it targets — so
+   * Re-point at a different account (identity slot) and reload its persisted queue (community/account
+   * switch). The outbox is identity-scoped — a pending send was signed by one slot's npub — so
    * switching swaps the whole queue. In-memory entries are dropped before the new one loads.
    */
-  async reload(cid?: string): Promise<void> {
+  async reload(slotId?: string): Promise<void> {
     this.entries = new Map();
-    this.key = cid ? outboxKey(cid) : LEGACY_OUTBOX;
+    this.key = slotId ? outboxKey(slotId) : LEGACY_OUTBOX;
     await this.load();
   }
 

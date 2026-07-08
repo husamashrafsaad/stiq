@@ -91,19 +91,21 @@ export function mintContentKey(): Uint8Array {
 
 // ── persistence (SecureStorage) ────────────────────────────────────────────────────────────────
 //
-// Keys are SECRETS: stored only in the hardware-backed store, one item per (community, epoch), plus
-// a small index of unlocked epochs so loadContentKeys() can rehydrate the in-memory caches at start.
+// Keys are SECRETS: stored only in the hardware-backed store, one item per (account, epoch), plus a
+// small index of unlocked epochs so loadContentKeys() can rehydrate the in-memory caches at start.
+// The `ns` namespace is the ACCOUNT (identity slot) — a read-unlock is a per-member metered budget,
+// so a sibling account in the same community must unlock (and pay for) content windows independently.
 
-function keyItem(communityId: string, epoch: number): string {
-  return `stiq.content.key:${communityId}:${epoch}`;
+function keyItem(ns: string, epoch: number): string {
+  return `stiq.content.key:${ns}:${epoch}`;
 }
-function indexItem(communityId: string): string {
-  return `stiq.content.key:${communityId}:epochs`;
+function indexItem(ns: string): string {
+  return `stiq.content.key:${ns}:epochs`;
 }
 
-/** Persist an unlocked epoch key and record it in the community's unlocked-epoch index. */
+/** Persist an unlocked epoch key and record it in the account's unlocked-epoch index. */
 export async function storeContentEpochKey(
-  communityId: string,
+  ns: string,
   epoch: number,
   key: Uint8Array,
 ): Promise<void> {
@@ -111,25 +113,25 @@ export async function storeContentEpochKey(
   if (key.length !== CONTENT_KEY_BYTES) {
     throw new Error('refusing to store a malformed content epoch key');
   }
-  await _storage.setItem(keyItem(communityId, epoch), bytesToHex(key));
-  const epochs = await readEpochIndex(communityId);
+  await _storage.setItem(keyItem(ns, epoch), bytesToHex(key));
+  const epochs = await readEpochIndex(ns);
   if (!epochs.includes(epoch)) {
     epochs.push(epoch);
-    await _storage.setItem(indexItem(communityId), epochs.join(','));
+    await _storage.setItem(indexItem(ns), epochs.join(','));
   }
 }
 
 /**
- * Rehydrate the in-memory content-key caches for a community from secure storage (app start /
- * community switch). Clears any previously-loaded keys first so switching communities can't leak a
- * key across the silo boundary. No-op when storage is unwired.
+ * Rehydrate the in-memory content-key caches for an account from secure storage (app start /
+ * account switch). Clears any previously-loaded keys first so switching accounts can't leak a key
+ * across the silo boundary. No-op when storage is unwired.
  */
-export async function loadContentKeys(communityId: string): Promise<void> {
+export async function loadContentKeys(ns: string): Promise<void> {
   clearActiveContentKeys();
   if (!_storage) return;
-  for (const epoch of await readEpochIndex(communityId)) {
+  for (const epoch of await readEpochIndex(ns)) {
     try {
-      const hex = await _storage.getItem(keyItem(communityId, epoch));
+      const hex = await _storage.getItem(keyItem(ns, epoch));
       if (!hex) continue;
       const key = hexToBytes(hex);
       if (key.length === CONTENT_KEY_BYTES) setContentEpochKey(epoch, key);
@@ -139,19 +141,49 @@ export async function loadContentKeys(communityId: string): Promise<void> {
   }
 }
 
-/** Wipe every stored content key for a community (duress reset / leave). */
-export async function clearStoredContentKeys(communityId: string): Promise<void> {
+/** Wipe every stored content key for an account (duress reset / leave). */
+export async function clearStoredContentKeys(ns: string): Promise<void> {
   if (!_storage) return;
-  for (const epoch of await readEpochIndex(communityId)) {
-    await _storage.removeItem(keyItem(communityId, epoch));
+  for (const epoch of await readEpochIndex(ns)) {
+    await _storage.removeItem(keyItem(ns, epoch));
   }
-  await _storage.removeItem(indexItem(communityId));
+  await _storage.removeItem(indexItem(ns));
 }
 
-async function readEpochIndex(communityId: string): Promise<number[]> {
+/**
+ * Copy every stored content key from the `fromNs` namespace into `toNs`, skip-if-present. Used by the
+ * per-slot migration to move an existing member's content keys from the former per-community namespace
+ * into their account's per-slot namespace. Best-effort; no-op without storage. (The feature ships dark,
+ * so in practice there is usually nothing to copy — this just guarantees no loss if it was provisioned.)
+ */
+export async function migrateContentKeys(
+  storage: SecureStorage,
+  fromNs: string,
+  toNs: string,
+): Promise<void> {
+  try {
+    const raw = await storage.getItem(indexItem(fromNs));
+    if (!raw) return;
+    const epochs = raw.split(',').map(s => Number(s)).filter(n => Number.isInteger(n) && n >= 0);
+    if (epochs.length === 0) return;
+    for (const epoch of epochs) {
+      const to = keyItem(toNs, epoch);
+      if ((await storage.getItem(to)) !== null) continue;
+      const hex = await storage.getItem(keyItem(fromNs, epoch));
+      if (hex !== null) await storage.setItem(to, hex);
+    }
+    if ((await storage.getItem(indexItem(toNs))) === null) {
+      await storage.setItem(indexItem(toNs), epochs.join(','));
+    }
+  } catch {
+    // best effort — a content-key that fails to migrate is simply re-unlocked on the next read-token
+  }
+}
+
+async function readEpochIndex(ns: string): Promise<number[]> {
   if (!_storage) return [];
   try {
-    const raw = await _storage.getItem(indexItem(communityId));
+    const raw = await _storage.getItem(indexItem(ns));
     if (!raw) return [];
     return raw
       .split(',')

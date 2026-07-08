@@ -10,6 +10,8 @@
  * never logged). This module is PURE (no React) — storage and the token-mint are injected.
  */
 import {bytesToBase64, base64ToBytes} from '../util/base64';
+import {sha256Hex} from '../util/hash';
+import {utf8ToBytes} from '@noble/hashes/utils.js';
 import type {SecureStorage} from '../keys/keystore';
 
 /** A drawn credential ready to spend: the (prepared) token and the issuer's signature over it. */
@@ -30,19 +32,70 @@ export type MintToken = () => Promise<Token>;
 
 const WALLET_ITEM = 'stiq.wallet.tokens';
 const EPOCH_ITEM = 'stiq.wallet.epoch';
+const KEYFP_ITEM = 'stiq.wallet.keyfp';
+
+/**
+ * Short, stable fingerprint of the posting-token ISSUER KEY a wallet drew under: a 64-bit
+ * (16 hex char) sha256 prefix of the issuer public key. Every held token is blind-signed by exactly
+ * one issuer key — K_post (`postIssuerPublicKey`), or K_enroll (`issuerPublicKey`) before token
+ * domain separation — and the relay rejects a token signed by any OTHER key. The wallet records this
+ * fingerprint next to its tokens so it can detect an issuer-key rotation / domain-sep cutover (or any
+ * re-enrollment) and discard the now-unspendable batch rather than spend it FIFO into relay
+ * rejections. Computed identically to how drawExchange picks the blinding key:
+ * `postIssuerPublicKey ?? issuerPublicKey`.
+ */
+export function walletKeyFingerprint(issuerPublicKey: string): string {
+  return sha256Hex(utf8ToBytes(issuerPublicKey)).slice(0, 16);
+}
+
+/**
+ * The three SecureStorage keys an {@link EpochWallet} uses under a given namespace (its tokens, the
+ * last-drawn epoch, and the issuer-key fingerprint stamp). Exposed so the one-time per-slot migration
+ * can copy a wallet from its former per-community namespace into the account's per-slot namespace
+ * without instantiating a wallet or moving token secrets through app code. Must stay byte-identical to
+ * the constructor's key derivation below.
+ */
+export function walletStorageKeys(namespace: string): {tokens: string; epoch: string; keyfp: string} {
+  const suffix = namespace ? `.${namespace}` : '';
+  return {tokens: WALLET_ITEM + suffix, epoch: EPOCH_ITEM + suffix, keyfp: KEYFP_ITEM + suffix};
+}
 
 /**
  * The member's blind-token wallet. Construct once with the app's SecureStorage; an optional
  * namespace isolates wallets across enrolled communities (mirrors KeyStore's per-slot namespace).
+ *
+ * The wallet is also SILOED TO ONE ISSUER KEY: pass the current community's posting-key
+ * `keyFingerprint` (or bind it later via {@link setKeyFingerprint}) and the wallet self-heals across
+ * issuer-key rotations. Held tokens are stamped with the fingerprint of the key they were drawn
+ * under; when the current fingerprint differs — a domain-sep cutover, an operator key rotation, or a
+ * legacy wallet that carries NO stamp (unknown provenance) — the stale tokens are discarded on the
+ * next load so the normal top-up redraws a fresh, spendable batch under the current key. Unspent
+ * tokens are cheap to reissue, so discarding on mismatch is safe. With no fingerprint bound
+ * (the transient un-enrolled wallet / storage-only tests) reconciliation is disabled and the wallet
+ * behaves as a plain token store.
  */
 export class EpochWallet {
   private readonly walletKey: string;
   private readonly epochKey: string;
+  private readonly fpKey: string;
+  private keyFp: string | undefined;
 
-  constructor(private readonly storage: SecureStorage, namespace = '') {
+  constructor(private readonly storage: SecureStorage, namespace = '', keyFingerprint?: string) {
     const suffix = namespace ? `.${namespace}` : '';
     this.walletKey = WALLET_ITEM + suffix;
     this.epochKey = EPOCH_ITEM + suffix;
+    this.fpKey = KEYFP_ITEM + suffix;
+    this.keyFp = keyFingerprint;
+  }
+
+  /**
+   * Bind (or update) the posting-token issuer-key fingerprint this wallet's tokens must match. The
+   * runtime calls this once the active community's posting key is resolved (see AppRuntime), so a
+   * later issuer-key rotation / domain-sep cutover is caught on the next load and the stale batch is
+   * discarded. Passing `undefined` disables reconciliation (the transient un-enrolled wallet).
+   */
+  setKeyFingerprint(keyFingerprint: string | undefined): void {
+    this.keyFp = keyFingerprint;
   }
 
   /** Number of unspent tokens currently held. */
@@ -126,17 +179,53 @@ export class EpochWallet {
   async clear(): Promise<void> {
     await this.storage.removeItem(this.walletKey);
     await this.storage.removeItem(this.epochKey);
+    await this.storage.removeItem(this.fpKey);
   }
 
   private async load(): Promise<StoredToken[]> {
+    let tokens: StoredToken[];
     try {
       const raw = await this.storage.getItem(this.walletKey);
-      if (!raw) return [];
-      const parsed = JSON.parse(raw) as StoredToken[];
-      return Array.isArray(parsed) ? parsed.filter(isStoredToken) : [];
+      const parsed = raw ? (JSON.parse(raw) as StoredToken[]) : [];
+      tokens = Array.isArray(parsed) ? parsed.filter(isStoredToken) : [];
     } catch {
-      return [];
+      tokens = [];
     }
+    return this.reconcileKey(tokens);
+  }
+
+  /**
+   * Discard tokens that were drawn under a DIFFERENT posting issuer key than the one now bound.
+   *
+   * This is the wallet's self-heal on an issuer-key rotation / domain-sep cutover: the held tokens
+   * are blind-signed by a specific key, so once the community's posting key changes they are dead
+   * weight the relay will reject ("invalid blind-post token"). Left in place they would be spent FIFO
+   * into silent rejections AND — because the wallet still looks non-empty — suppress both the
+   * low-watermark top-up and the on-exhaustion redraw, permanently bricking posting. Dropping them
+   * makes the wallet read empty so the normal draw refills under the current key with no re-enroll.
+   *
+   * A wallet holding tokens but carrying NO stamp (a batch drawn by a build that predates this
+   * mechanism — unknown provenance) is treated as stale too: it is discarded on first load rather
+   * than trusted. No-op when no fingerprint is bound (reconciliation disabled).
+   */
+  private async reconcileKey(tokens: StoredToken[]): Promise<StoredToken[]> {
+    const current = this.keyFp;
+    if (!current) return tokens; // no key context bound → reconciliation disabled
+    let stored: string | null;
+    try {
+      stored = await this.storage.getItem(this.fpKey);
+    } catch {
+      stored = null;
+    }
+    if (stored === current) return tokens; // held tokens are under the current key → keep
+    // Rotated/unknown key: the held tokens can't be spent under the current key. Drop them (only the
+    // tokens+epoch; keep going below to adopt the current-key stamp) so the top-up redraws afresh.
+    if (tokens.length > 0) {
+      await this.storage.removeItem(this.walletKey);
+      await this.storage.removeItem(this.epochKey);
+    }
+    await this.storage.setItem(this.fpKey, current); // stamp so the fresh batch is recognised as ours
+    return [];
   }
 
   private async save(tokens: StoredToken[]): Promise<void> {

@@ -1,10 +1,11 @@
 import {AppRuntime} from './AppRuntime';
 import {InMemorySecureStorage} from '../keys/keystore';
+import {KeyRing} from '../keys/keyRing';
 import {InMemoryEventStore, SwappableEventStore, type EventStore} from '../nostr/store';
 import {Enrollment, type Session} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
 import {communityId} from '../communities/communityStore';
-import {EpochWallet} from '../blind/wallet';
+import {EpochWallet, walletKeyFingerprint} from '../blind/wallet';
 import {getActiveCommunityKey as moduleActiveKey} from '../blind/communityKey';
 import type {Event} from 'nostr-tools/pure';
 
@@ -59,9 +60,19 @@ function isBlind(e: Event): boolean {
   return e.tags.some(t => t[0] === 'stiq_token' && !!t[1]);
 }
 
-/** Put spendable tokens in the ACTIVE community's wallet (namespaced by cid after the silo split). */
+/**
+ * Put spendable tokens in the ACTIVE account's wallet (namespaced by the identity slot after the
+ * per-account silo split). Called right after making the target community active, so the active slot
+ * is the one the runtime will spend from. `relayUrl` is kept for the pre-active fallback.
+ */
 async function seedWallet(secure: InMemorySecureStorage, relayUrl: string, n = 5): Promise<void> {
-  const wallet = new EpochWallet(secure, communityId(relayUrl));
+  const ring = new KeyRing(secure);
+  const slotId =
+    (await ring.getActiveSlotId()) ??
+    (await ring.listSlots()).find(s => communityId(s.relayUrl) === communityId(relayUrl))?.id ??
+    communityId(relayUrl);
+  // Stamp the issuer-key fingerprint the runtime's key-siloed wallet expects (matches a real draw).
+  const wallet = new EpochWallet(secure, slotId, walletKeyFingerprint('aXNz'));
   const tokens = Array.from({length: n}, () => ({token: new Uint8Array(32), sig: new Uint8Array(32)}));
   await wallet.add(0, tokens);
 }
@@ -115,6 +126,22 @@ describe('v3 blind enrollment → active community key + blind posting', () => {
     await runtime.post('hello again');
     const post = published.find(e => e.kind === 1);
     expect(isBlind(post!)).toBe(true);
+    runtime.dispose();
+  });
+
+  it('(d) a re-enroll of the SAME community CLEARS its wallet — no tokens inherited from the prior account', async () => {
+    const {runtime, secure} = newSiloRuntime();
+    await runtime.init();
+    await runtime.completeEnrollment(await makeV3Session(RELAY_A), '1234', '9999');
+    expect(await runtime.submitPin('1234')).toBe('unlocked');
+    await seedWallet(secure, RELAY_A, 5);
+    expect(await runtime.walletBalance()).toBe(5);
+
+    // Re-enroll the SAME community (a fresh membership credential). Even though the issuer key is
+    // unchanged (so the fingerprint self-heal wouldn't fire), the prior account's tokens must not
+    // carry over — completeEnrollment wipes the cid's wallet.
+    await runtime.completeEnrollment(await makeV3Session(RELAY_A), '1234', '');
+    expect(await runtime.walletBalance()).toBe(0);
     runtime.dispose();
   });
 

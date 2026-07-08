@@ -7,11 +7,12 @@
  */
 import {AppRuntime} from './AppRuntime';
 import {InMemorySecureStorage} from '../keys/keystore';
+import {KeyRing} from '../keys/keyRing';
 import {InMemoryEventStore, SwappableEventStore, type EventStore} from '../nostr/store';
 import {Enrollment, type Session} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
 import {communityId} from '../communities/communityStore';
-import {EpochWallet} from '../blind/wallet';
+import {EpochWallet, walletKeyFingerprint} from '../blind/wallet';
 import type {Community} from '../onboarding/community';
 import {type Event} from 'nostr-tools/pure';
 
@@ -62,7 +63,12 @@ function newRuntime() {
 }
 
 async function seedWallet(secure: InMemorySecureStorage, n = 5): Promise<void> {
-  const wallet = new EpochWallet(secure, communityId(RELAY_A));
+  // The wallet is namespaced by the ACTIVE identity slot (per-account silo); this runs right after
+  // enrollment, so the active slot is the one the runtime spends from.
+  const ring = new KeyRing(secure);
+  const slotId = (await ring.getActiveSlotId()) ?? communityId(RELAY_A);
+  // Stamp the issuer-key fingerprint the runtime's key-siloed wallet expects (matches a real draw).
+  const wallet = new EpochWallet(secure, slotId, walletKeyFingerprint('aXNz'));
   await wallet.add(0, Array.from({length: n}, () => ({token: new Uint8Array(32), sig: new Uint8Array(32)})));
 }
 

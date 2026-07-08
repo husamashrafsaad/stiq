@@ -27,7 +27,9 @@ import {
   gradientBookKey,
   groupsJoinedKey,
   spacesEncryptedKey,
+  pictureSpendKey,
 } from './workspaceKeys';
+import {walletStorageKeys} from '../blind/wallet';
 
 /**
  * InMemorySecureStorage that also records every key ever written, so the M3 wipe-completeness test
@@ -142,8 +144,11 @@ describe('AppRuntime lifecycle', () => {
     const slotId = (await new KeyRing(secure).listSlots())[0]!.id;
     const cid = communityId(community.relayUrl);
 
-    // Seed the LIVE per-slot / per-community namespaced state the enrolled app uses — the keys the
-    // pre-M3 wipe loop skipped (only sk+cred+relay were removed per slot). SecureStorage-backed:
+    // Seed the LIVE per-account (slot) / per-community namespaced state the enrolled app uses — the
+    // keys the pre-M3 wipe loop skipped (only sk+cred+relay were removed per slot). SecureStorage-backed.
+    // The wallet/outbox/picture-spend are now per-ACCOUNT (slot), joined only by the per-community
+    // PUBLIC layer (event cache DB + name/gradient phonebooks) that stays per-CID by design.
+    const wallet = walletStorageKeys(slotId);
     const secureNamespaced = [
       namespacedSkItem(slotId),
       credTokenKey(slotId),
@@ -156,15 +161,19 @@ describe('AppRuntime lifecycle', () => {
       dmSentKey(slotId),
       dmReactionsKey(slotId),
       dmFailedWrapsKey(slotId),
-      sqliteDbKeyItem(cid),
+      wallet.tokens, // blind-token wallet (bearer secrets) — per account
+      wallet.epoch,
+      wallet.keyfp,
+      outboxKey(slotId), // pending optimistic sends — per account
+      pictureSpendKey(slotId), // picture-allowance spend — per account
+      sqliteDbKeyItem(cid), // per-community PUBLIC layer (kept per-CID)
       eventsCacheKey(cid),
-      outboxKey(cid),
       displayNameBookKey(cid),
       gradientBookKey(cid),
     ];
     for (const k of secureNamespaced) await secure.setItem(k, 'sentinel');
     // AsyncStorage-backed — SecureStorage.removeItem on these would be a SILENT NO-OP (finding M3):
-    const asyncNamespaced = [dmBlocklistKey(slotId), groupsJoinedKey(cid), spacesEncryptedKey(cid)];
+    const asyncNamespaced = [dmBlocklistKey(slotId), groupsJoinedKey(slotId), spacesEncryptedKey(slotId)];
     for (const k of asyncNamespaced) await AsyncStorage.setItem(k, 'sentinel');
 
     await runtime.wipeAllData();
