@@ -1191,7 +1191,7 @@ function App(): React.JSX.Element {
                 community,
                 inviteCode,
                 blindRsa,
-                powDifficulty: ENROLL_POW_DIFFICULTY,
+                powDifficulty: runtimeRef.current?.relayCapabilities().enrollPow ?? ENROLL_POW_DIFFICULTY,
               }),
             };
             pendingEnrollment = entry;
@@ -1223,7 +1223,7 @@ function App(): React.JSX.Element {
             community,
             inviteCode,
             blindRsa: entry.blindRsa,
-            powDifficulty: ENROLL_POW_DIFFICULTY,
+            powDifficulty: runtimeRef.current?.relayCapabilities().enrollPow ?? ENROLL_POW_DIFFICULTY,
             prepared,
             // A new WebSocket can otherwise reuse the same failed onion rendezvous circuit.
             // Rotate before attempts 2/3; runCredentialExchange's backoff gives NEWNYM time to land.
@@ -1434,11 +1434,15 @@ function App(): React.JSX.Element {
             // per macrotask so taps/navigation can run while a first-sync backlog is being verified.
             inboundBatchSize: 4,
             inboundTimeSliceMs: 8,
+            // C6 allow-list lockstep: warn (never reject) on drift from the relay's advertised kinds.
+            // A live getter — caps are negotiated per (re)connect, after this client is built.
+            getAllowedKinds: () => runtime.relayCapabilities().allowedKinds,
             plan: createFeedAndDmPlan({
               store,
               getMyPubkey: () => runtime.getPubkey(),
               getOrganizerPubkey: () => runtime.getOrganizerPubkey(),
               omitFeed: NEGENTROPY_SYNC,
+              getAllowedKinds: () => runtime.relayCapabilities().allowedKinds,
             }),
             negentropy: NEGENTROPY_SYNC
               ? {

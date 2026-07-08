@@ -33,6 +33,7 @@ import {
   Kind,
   PostState,
   FEED_KINDS,
+  FEED_STORE_READ_KINDS,
   SUBSCRIBED_KINDS,
   isSubscribedKind,
   GROUP_KINDS,
@@ -132,6 +133,29 @@ describe('contract kind lists — no membership change', () => {
 
   it('GROUP_KINDS is exactly the pre-consolidation group ingest allow-list', () => {
     expect(GROUP_KINDS).toEqual([9, 11, 12, 39000, 39001, 39002, 39003, 39004, 7, 9009, 39005]);
+  });
+
+  it('FEED_STORE_READ_KINDS === AppRuntime.FEED_KINDS old literal (C9 store-read set, unchanged)', () => {
+    // Byte-identical MEMBERSHIP to the historical private AppRuntime.FEED_KINDS literal that this
+    // export replaced: [Post, Article, Poll, VoiceMessage, Reaction, Comment, PollResponse, Report, MuteList].
+    expect(FEED_STORE_READ_KINDS).toEqual([1, 30023, 1068, 1222, 7, 1111, 1018, 1984, 10000]);
+  });
+
+  it('FEED_STORE_READ_KINDS = FEED_KINDS + MuteList − {voice-reply 1244, LiveChat 1311, LiveActivity 30311}', () => {
+    // The store-read set is a DIFFERENT job from the feed REQ: it ADDS MuteList and OMITS the NIP-53
+    // live kinds + the voice reply. Prove that relationship as a set so it can't silently drift into
+    // (or out of) the feed REQ list.
+    const set = new Set(FEED_STORE_READ_KINDS);
+    expect(set.has(Kind.MuteList)).toBe(true); // added vs FEED_KINDS
+    for (const omitted of [KIND_VOICE_COMMENT, Kind.LiveChat, Kind.LiveActivity]) {
+      expect(set.has(omitted)).toBe(false); // 1244 / 1311 / 30311 omitted
+      expect(FEED_KINDS).toContain(omitted); // ...but each IS on the feed REQ list
+    }
+    const expected = new Set([...FEED_KINDS, Kind.MuteList]);
+    expected.delete(KIND_VOICE_COMMENT);
+    expected.delete(Kind.LiveChat);
+    expected.delete(Kind.LiveActivity);
+    expect([...set].sort((a, b) => a - b)).toEqual([...expected].sort((a, b) => a - b));
   });
 });
 

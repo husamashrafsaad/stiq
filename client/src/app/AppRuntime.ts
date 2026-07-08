@@ -29,9 +29,10 @@ import {
 import {clearStoredContentKeys, clearActiveContentKeys} from '../blind/contentKey';
 import {clearAuthorCache, resolveAuthorPubkey, isUnattributedBlindPost} from '../blind/identity';
 import {runTokenDraw} from '../blind/drawExchange';
+import {setBytesPerToken} from '../blind/tokenCost';
 import {currentEpoch} from '../blind/protocol';
+import {FEED_STORE_READ_KINDS} from '../contracts';
 import {RealBlindRsa} from '../onboarding/blindrsaReal';
-import {ENROLL_POW_DIFFICULTY} from '../config';
 import type {RelaySocket} from '../nostr/socket';
 import {
   defaultRelayCapabilities,
@@ -493,6 +494,18 @@ export class AppRuntime {
    * issuer key (a domain-sep cutover / key rotation) and self-heals instead of bricking posting.
    */
   private activePostKeyFp: string | undefined;
+  /** Fingerprint of the active community's READ-token issuer key (`readIssuerPublicKey`), if any. Only
+   *  compared against the relay's advertised read fingerprint (C5); undefined when the community has no
+   *  read key or read metering is off. */
+  private activeReadKeyFp: string | undefined;
+  /**
+   * Set (by verifyCommunityProvisioning) when the relay ADVERTISED a purpose-key fingerprint that the
+   * active community's posting/read key does not match — a stale/mis-provisioned invite (C5). While
+   * set, feedSigner refuses to sign so posting fails LOUDLY with this message instead of every blind
+   * post silently failing at the relay. Undefined whenever caps advertise no fingerprints (fallback),
+   * so today's behaviour is byte-identical until a relay actually advertises domain separation.
+   */
+  private _communityKeyError: string | undefined;
   private inbox: Conversation[] = [];
   /**
    * Messages WE sent, keyed by recipient pubkey. A sent DM is gift-wrapped to the recipient,
@@ -724,18 +737,13 @@ export class AppRuntime {
     return this.activeSlotId ? dmFailedWrapsKey(this.activeSlotId) : LEGACY_DM_FAILED_WRAPS;
   }
 
-  /** Kinds that buildFeed (+ buildModeratedFeed) reads from the store. */
-  private static readonly FEED_KINDS = [
-    Kind.Post,       // 1  — posts + stiq-comment hybrid
-    Kind.Article,    // 30023
-    Kind.Poll,       // 1068
-    1222,            // KIND_VOICE_MESSAGE (NIP-A0) — avoids importing the constant
-    Kind.Reaction,   // 7
-    Kind.Comment,    // 1111
-    Kind.PollResponse, // 1018
-    Kind.Report,     // 1984
-    Kind.MuteList,   // 10000
-  ] as const;
+  /**
+   * Kinds that buildFeed (+ buildModeratedFeed) reads from the store. Now the shared contract export
+   * FEED_STORE_READ_KINDS (C9's deferred TODO) — membership is byte-identical to the old inline literal
+   * (adds MuteList/10000; omits LiveChat/1311, LiveActivity/30311, voice-reply/1244). This is the
+   * STORE-READ set only; it must never feed the feed REQ (that would stream every member's mute list).
+   */
+  private static readonly FEED_KINDS: readonly number[] = FEED_STORE_READ_KINDS;
 
   /**
    * Pending refreshInbox coalescing timer. A burst of incoming gift wraps triggers one
@@ -761,6 +769,11 @@ export class AppRuntime {
    * relay (re)connect from onRelayConnected; a failed fetch keeps the last-known/fallback value.
    */
   private _relayCaps: RelayCapabilities = defaultRelayCapabilities();
+
+  /** User-facing message when the active community's keys don't match the relay's advertised
+   *  fingerprints (C5). Kept as one constant so the pre-check (feedSigner) and any future surface
+   *  read the same wording. */
+  private static readonly COMMUNITY_MISPROVISIONED = 'community mis-provisioned — update your invite';
 
   constructor(private readonly deps: AppRuntimeDeps) {
     this.outbox = new Outbox(deps.secureStorage);
@@ -1167,6 +1180,14 @@ export class AppRuntime {
   private get feedSigner(): Signer {
     const inner = (this.contentSigner ?? this.identity)!;
     const drawNow = this.deps.drawTokensNow;
+    // C5 — refuse to sign a blind-eligible write when the relay advertised a purpose-key fingerprint
+    // this community's key doesn't match (a stale/mis-provisioned invite). Otherwise the wallet blinds
+    // tokens under a key the relay rejects and EVERY post silently fails at the relay; here it fails
+    // LOUDLY with a clear message the composer surfaces. Undefined at caps fallback → unchanged.
+    if (this._communityKeyError) {
+      const message = this._communityKeyError;
+      return {sign: () => Promise.reject(new Error(message))};
+    }
     // Only the blind signer can exhaust tokens; plain npub signing (no contentSigner) never does.
     if (!this.contentSigner || !drawNow) return inner;
     return {
@@ -1236,7 +1257,10 @@ export class AppRuntime {
       credential,
       epoch,
       count,
-      powDifficulty: ENROLL_POW_DIFFICULTY,
+      // Capability-driven PoW (C4): mine to the relay's advertised enroll difficulty so an operator
+      // can raise it without shipping a new client. Falls back to ENROLL_POW_DIFFICULTY via the caps
+      // constant fallback (relay hasn't advertised) → byte-identical to before.
+      powDifficulty: this._relayCaps.enrollPow,
       attempts: opts?.attempts,
       timeoutMs: opts?.timeoutMs,
     });
@@ -1376,6 +1400,13 @@ export class AppRuntime {
     const postKey = active?.postIssuerPublicKey ?? active?.issuerPublicKey;
     this.activePostKeyFp = postKey ? walletKeyFingerprint(postKey) : undefined;
     this.wallet?.setKeyFingerprint(this.activePostKeyFp);
+    // C5 — remember the READ-token issuer-key fingerprint too, then verify BOTH against the relay's
+    // advertised purpose-key fingerprints. This is the single authoritative point where the active
+    // community's keys are resolved, so it's where a stale/mis-provisioned invite is caught. (Re-checked
+    // from onRelayConnected once caps arrive, since the first resolution runs before the NIP-11 fetch.)
+    const readKey = active?.readIssuerPublicKey;
+    this.activeReadKeyFp = readKey ? walletKeyFingerprint(readKey) : undefined;
+    this.verifyCommunityProvisioning();
     // Keep the blind layer's synchronous in-memory key in lock-step with the ACTIVE community, so
     // blind posts encrypt/attribute under the current community's key — never a stale one after a
     // switch. (Replaces the pre-silo global loadCommunityKey(): master carries the key per-community.)
@@ -1385,6 +1416,30 @@ export class AppRuntime {
     // Null for a public onion. App.tsx reads getActiveOnionAuth() before (re)connecting.
     setActiveOnionAuth(active ? deriveOnionAuth(active.relayUrl, active.onionAuthKey) : null);
     clearAuthorCache();
+  }
+
+  /**
+   * C5 — domain-separation verification. Compare the active community's posting/read issuer-key
+   * fingerprints against the relay's ADVERTISED purpose-key fingerprints and flag a mismatch. Runs at
+   * the two points where either input can change: community resolution (loadActiveCommunityPolicy) and
+   * a caps refresh (onRelayConnected).
+   *
+   * SHIP-AHEAD SAFETY: the check only fires when caps actually CARRY the relevant fingerprint (relay
+   * advertised it). At caps fallback, purposeKeyFingerprints is empty, so `_communityKeyError` stays
+   * undefined and posting behaves exactly as today. A missing local key is left to the drawExchange
+   * read-gate (a read draw with no `rk`), so a community that simply doesn't do read-metering isn't
+   * flagged here. ANONYMITY: this only compares PUBLIC issuer-key fingerprints — it never touches the
+   * blind-posting secret, the community key, or which key blinds/signs a token.
+   */
+  private verifyCommunityProvisioning(): void {
+    const fps = this._relayCaps.purposeKeyFingerprints;
+    let err: string | undefined;
+    if (fps.posting && this.activePostKeyFp && this.activePostKeyFp !== fps.posting) {
+      err = AppRuntime.COMMUNITY_MISPROVISIONED;
+    } else if (fps.read && this.activeReadKeyFp && this.activeReadKeyFp !== fps.read) {
+      err = AppRuntime.COMMUNITY_MISPROVISIONED;
+    }
+    this._communityKeyError = err;
   }
 
   /**
@@ -1425,6 +1480,13 @@ export class AppRuntime {
     if (this.deps.fetchRelayInfo) {
       try {
         this._relayCaps = parseRelayCapabilities(await this.deps.fetchRelayInfo());
+        // Weight-pricing (client half): activate token weight-pricing at the relay's advertised rate.
+        // bytes_per_token = 0 (caps fallback / relay didn't advertise) → pricing off → every post costs
+        // exactly one token, unchanged. Must MATCH the relay's identical chargeableSize computation.
+        setBytesPerToken(this._relayCaps.enforcedFlags.bytesPerToken);
+        // C5 — re-verify domain separation now that caps are known (the first resolution ran before
+        // this fetch, so this is where a mis-provisioned invite is actually caught on cold start).
+        this.verifyCommunityProvisioning();
       } catch (err) {
         log.warn('caps', 'relay capability fetch failed; keeping fallback', err);
       }
@@ -3725,7 +3787,8 @@ export class AppRuntime {
     try {
       // Embed our identity (display name + gradient, if set) inside the encrypted DM — relay-blind.
       const body = encodeIdentityHeader(text, this.displayNames.getMyName(), this.gradients.myWire());
-      const sealed = await this.identity.sealDM(peerPubkey, body, replyTo); // mines PoW (can take a while)
+      // Capability-driven DM PoW (C4): mine to the relay's advertised dm_pow (caps fallback = DM_POW_DIFFICULTY).
+      const sealed = await this.identity.sealDM(peerPubkey, body, replyTo, this._relayCaps.dmPow); // mines PoW (can take a while)
       wrap = sealed.wrap;
       echo.rumorId = sealed.rumorId;
     } catch {
@@ -3764,7 +3827,7 @@ export class AppRuntime {
     await this.saveDmReactions();
     await this.refreshInbox();
     try {
-      const wrap = await this.identity.sealDmReaction(peerPubkey, targetRumorId, e); // mines PoW
+      const wrap = await this.identity.sealDmReaction(peerPubkey, targetRumorId, e, this._relayCaps.dmPow); // mines PoW (C4 capability-driven)
       this.deps.store.save(wrap);
       await this.outbox.add(wrap);
       await this.deliver(wrap);
@@ -3950,6 +4013,12 @@ export class AppRuntime {
       // 1. FREEZE — close the live relay first, then FLUSH the outgoing DM echoes/reactions + negative
       // cache (force the debounced writes out before we swap the active-slot storage keys underneath).
       await this.deps.onRelayTeardown?.();
+      // Drop the OUTGOING relay's advertised capabilities: they described a DIFFERENT relay and must
+      // not be applied to the incoming community (e.g. a stale purpose-key fingerprint would spuriously
+      // flag the new community as mis-provisioned, or an old weight-pricing rate would misprice its
+      // posts). Back to the constant fallback until the new relay's onRelayConnected re-negotiates.
+      this._relayCaps = defaultRelayCapabilities();
+      setBytesPerToken(this._relayCaps.enforcedFlags.bytesPerToken);
       await this.flushSentMessages();
       await this.flushFailedWraps();
       await this.saveDmReactions();

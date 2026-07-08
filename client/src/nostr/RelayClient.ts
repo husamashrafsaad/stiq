@@ -100,6 +100,13 @@ export interface RelayClientOptions {
   inboundBatchSize?: number;
   /** Stop an inbound batch after this much JS time even if `inboundBatchSize` was not reached. */
   inboundTimeSliceMs?: number;
+  /**
+   * The relay's advertised allow-list (`caps.allowedKinds`). A GETTER because caps are negotiated
+   * once per (re)connect, after this client is built. Used only to WARN (never reject) when an event
+   * of an accepted kind isn't in the relay's advertised allow-list (C6). Absent / caps fallback → no
+   * warning; ingest accept/reject is unchanged.
+   */
+  getAllowedKinds?: () => readonly number[];
 }
 
 /** Relay response to a published event (the OK frame). */
@@ -174,6 +181,30 @@ interface PagedBackfillState {
 
 type IngestResult = 'stored' | 'known' | 'rejected';
 
+/**
+ * Allowed-kinds lockstep check (C6): WARN — never reject — when any of the client's `subscribed`
+ * kinds is absent from the relay's advertised `allowedKinds`, i.e. the client asks for / accepts a
+ * kind the relay says it won't serve. A benign kind-list drift must not break the app, so this only
+ * logs (via the leaf `log` facade). No-op when `allowedKinds` is empty (the relay advertised none) or
+ * when every subscribed kind is allowed. SHIP-AHEAD SAFE: at caps fallback `allowedKinds` is the
+ * client's own kind union (a superset of everything it subscribes to), so no drift is ever reported —
+ * byte-identical to today's silence. `alreadyWarned`, when supplied, de-dupes so a hot path (per-event
+ * ingest) warns each drifted kind at most once. Shared with subscriptionPlan's plan-time check.
+ */
+export function warnKindDrift(
+  subscribed: readonly number[],
+  allowedKinds: readonly number[],
+  where: string,
+  alreadyWarned?: Set<number>,
+): void {
+  if (allowedKinds.length === 0) return; // relay advertised no allow-list — nothing to check against
+  const allowed = new Set(allowedKinds);
+  const drift = subscribed.filter(k => !allowed.has(k) && !alreadyWarned?.has(k));
+  if (drift.length === 0) return;
+  if (alreadyWarned) for (const k of drift) alreadyWarned.add(k);
+  log.warn('caps', `${where}: subscribed kind(s) not in relay allow-list: ${drift.join(',')}`);
+}
+
 /** Bounds for the fetchedIds/fetchedFilters dedupe Sets (see addBoundedDedupe below). */
 const DEDUPE_SET_CAP = 4096;
 const DEDUPE_SET_EVICT_BATCH = 512;
@@ -200,6 +231,10 @@ function addBoundedDedupe(set: Set<string>, value: string): void {
 export class RelayClient {
   private readonly subId: string;
   private readonly kinds: number[];
+  /** Live getter for the relay's advertised allow-list (C6 drift warning); undefined = no check. */
+  private readonly getAllowedKinds?: () => readonly number[];
+  /** Kinds already warned about as allow-list drift, so the per-event hot path warns each once. */
+  private readonly warnedDriftKinds = new Set<number>();
   private readonly verify: (event: Event) => boolean;
   private readonly limit?: number;
   private readonly overlapSeconds: number;
@@ -271,6 +306,7 @@ export class RelayClient {
   ) {
     this.subId = options.subId ?? 'feed';
     this.kinds = options.kinds ?? SUBSCRIBED_KINDS;
+    this.getAllowedKinds = options.getAllowedKinds;
     this.verify = options.verify ?? verifyEvent;
     this.limit = options.limit;
     this.overlapSeconds = options.overlapSeconds ?? DEFAULT_OVERLAP_SECONDS;
@@ -1028,6 +1064,12 @@ export class RelayClient {
     // opened, group-scoped subscription — never the firehose).
     if (!this.kinds.includes(event.kind) && !GROUP_KINDS.includes(event.kind)) {
       return 'rejected';
+    }
+    // C6 allow-list lockstep: this kind IS accepted by the client — warn (never reject) if the relay's
+    // advertised allow-list doesn't carry it, once per kind. At caps fallback the advertised list is a
+    // superset of every accepted kind, so this stays silent; ingest accept/reject is never changed here.
+    if (this.getAllowedKinds) {
+      warnKindDrift([event.kind], this.getAllowedKinds(), 'ingest', this.warnedDriftKinds);
     }
     // Dedupe BEFORE verifying. The sync design deliberately re-delivers events we already hold —
     // the DM sub replays a 2-day gift-wrap window, org-config/self-lists carry no `since`, group

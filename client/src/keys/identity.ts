@@ -114,16 +114,31 @@ export class Identity {
    * The sender key is used only to build the inner seal (transient + scrubbed); the outer
    * wrap is signed by an ephemeral key, so the PoW mine runs outside the key guard.
    */
-  async sealDM(peerPubkey: string, text: string, replyTo?: string): Promise<{wrap: Event; rumorId: string}> {
+  async sealDM(
+    peerPubkey: string,
+    text: string,
+    replyTo?: string,
+    powDifficulty: number = DM_POW_DIFFICULTY,
+  ): Promise<{wrap: Event; rumorId: string}> {
     const {seal, rumorId} = await this.store.useSecretKey(sk => createDmSeal(sk, peerPubkey, text, replyTo));
-    const wrap = await mineGiftWrap(seal, peerPubkey, DM_POW_DIFFICULTY);
+    const wrap = await mineGiftWrap(seal, peerPubkey, powDifficulty);
     return {wrap, rumorId};
   }
 
-  /** Seal + mine a DM REACTION (kind-7) to a peer, targeting a message by its shared rumor id. */
-  async sealDmReaction(peerPubkey: string, targetRumorId: string, emoji: string): Promise<Event> {
+  /**
+   * Seal + mine a DM REACTION (kind-7) to a peer, targeting a message by its shared rumor id.
+   * `powDifficulty` defaults to the build constant; AppRuntime passes the relay-advertised `dmPow`
+   * (capability-driven PoW, C4) so an operator can raise it without shipping a new client. This
+   * module stays runtime-free — the difficulty is supplied by the caller, not imported from state.
+   */
+  async sealDmReaction(
+    peerPubkey: string,
+    targetRumorId: string,
+    emoji: string,
+    powDifficulty: number = DM_POW_DIFFICULTY,
+  ): Promise<Event> {
     const {seal} = await this.store.useSecretKey(sk => createDmReactionSeal(sk, peerPubkey, targetRumorId, emoji));
-    return mineGiftWrap(seal, peerPubkey, DM_POW_DIFFICULTY);
+    return mineGiftWrap(seal, peerPubkey, powDifficulty);
   }
 
   /**

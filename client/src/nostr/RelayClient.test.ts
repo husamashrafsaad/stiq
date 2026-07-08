@@ -1,8 +1,11 @@
 import {finalizeEvent, generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
-import {RelayClient, type NegentropySyncOptions} from './RelayClient';
+import {RelayClient, warnKindDrift, type NegentropySyncOptions} from './RelayClient';
 import {InMemoryEventStore} from './store';
 import {FakeRelaySocket} from './socket.fake';
 import {Negentropy, NegentropyStorage} from './negentropy';
+import {defaultRelayCapabilities} from './capabilities';
+import {SUBSCRIBED_KINDS} from '../contracts';
+import {clearRecentLogs, getRecentLogs} from '../util/log';
 
 function makePost(content: string, createdAt: number): Event {
   const sk = generateSecretKey();
@@ -1113,5 +1116,81 @@ describe('RelayClient dedupe Set eviction (fetchedIds/fetchedFilters bounded gro
     } finally {
       jest.useRealTimers();
     }
+  });
+});
+
+describe('RelayClient — allowed-kinds lockstep (C6)', () => {
+  beforeEach(() => clearRecentLogs());
+  const capsWarns = () => getRecentLogs().filter(e => e.level === 'warn' && e.scope === 'caps');
+
+  it('WARNS but still STORES an accepted event whose kind is missing from the relay allow-list', () => {
+    const store = new InMemoryEventStore();
+    // Relay advertises only kind 7, but the client accepts kind 1 (getAllowedKinds omits it).
+    const client = new RelayClient(new FakeRelaySocket(), store, {kinds: [1, 7], getAllowedKinds: () => [7]});
+    const post = makePost('drifted kind', 1000);
+    expect(client.ingest(post)).toBe(true); // NOT rejected — accept/reject is unchanged
+    expect(store.has(post.id)).toBe(true);
+    const w = capsWarns();
+    expect(w).toHaveLength(1);
+    expect(w[0]!.msg).toContain('ingest');
+    expect(w[0]!.msg).toContain('1');
+  });
+
+  it('warns each drifted kind at most once across repeated ingests', () => {
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(new FakeRelaySocket(), store, {kinds: [1, 7], getAllowedKinds: () => [7]});
+    client.ingest(makePost('a', 1000));
+    client.ingest(makePost('b', 1001));
+    expect(capsWarns()).toHaveLength(1); // kind 1 warned once, not twice
+  });
+
+  it('stays silent when the relay allow-list carries the accepted kind (no drift / fallback)', () => {
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(new FakeRelaySocket(), store, {kinds: [1, 7], getAllowedKinds: () => [1, 7]});
+    expect(client.ingest(makePost('allowed', 1000))).toBe(true);
+    expect(capsWarns()).toHaveLength(0);
+  });
+
+  it('does nothing when getAllowedKinds is not wired (default) — byte-identical to before', () => {
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(new FakeRelaySocket(), store, {kinds: [1, 7]});
+    expect(client.ingest(makePost('no getter', 1000))).toBe(true);
+    expect(capsWarns()).toHaveLength(0);
+  });
+});
+
+describe('warnKindDrift (shared C6 helper)', () => {
+  beforeEach(() => clearRecentLogs());
+  const warns = () => getRecentLogs().filter(e => e.level === 'warn' && e.scope === 'caps');
+
+  it('WARNS (never throws) when a subscribed kind is absent from the relay allow-list', () => {
+    expect(() => warnKindDrift([1, 7, 9999], [1, 7], 'ingest')).not.toThrow();
+    const w = warns();
+    expect(w).toHaveLength(1);
+    expect(w[0]!.msg).toContain('9999');
+    expect(w[0]!.msg).toContain('ingest');
+  });
+
+  it('stays silent when every subscribed kind is allowed (no drift)', () => {
+    warnKindDrift([1, 7], [1, 7, 30023], 'feed-plan');
+    expect(warns()).toHaveLength(0);
+  });
+
+  it('is a no-op when the relay advertised no allow-list (empty) — ship-ahead fallback', () => {
+    warnKindDrift([1, 7, 9999], [], 'feed-plan');
+    expect(warns()).toHaveLength(0);
+  });
+
+  it('at caps fallback (allowedKinds ⊇ SUBSCRIBED_KINDS) the firehose set never warns', () => {
+    warnKindDrift(SUBSCRIBED_KINDS, defaultRelayCapabilities().allowedKinds, 'feed-plan');
+    expect(warns()).toHaveLength(0);
+  });
+
+  it('de-dupes with the alreadyWarned set: each drifted kind warns at most once', () => {
+    const seen = new Set<number>();
+    warnKindDrift([9999], [1], 'ingest', seen);
+    warnKindDrift([9999], [1], 'ingest', seen); // same kind again → suppressed
+    expect(warns()).toHaveLength(1);
+    expect(seen.has(9999)).toBe(true);
   });
 });

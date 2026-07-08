@@ -440,6 +440,79 @@ describe('runTokenDraw — token domain separation (#3/#4/#29)', () => {
     organizerPubkey,
   });
 
+  it('C5 read-gate: purpose:read + no rk + advertised read fingerprint → errors, never blinds/connects', async () => {
+    const org = organizer();
+    const rec = new RecordingBlindRsa();
+    const result = await runTokenDraw({
+      // A connect that throws proves the gate returns BEFORE any socket is opened / token blinded.
+      connect: () => {
+        throw new Error('read-gate must not open a socket');
+      },
+      attempts: 1,
+      community: singleKey(org.pub), // no readIssuerPublicKey (`rk`)
+      blindRsa: rec,
+      credential,
+      epoch: 1,
+      count: 3,
+      purpose: 'read',
+      readFingerprint: 'FP_READ_ADVERTISED', // relay advertised a read fingerprint → domain sep known
+      powDifficulty: 0,
+      timeoutMs: 5_000,
+    });
+    expect(result).toEqual({ok: false, error: 'community mis-provisioned — update your invite'});
+    expect(rec.blindedUnder).toEqual([]); // nothing was blinded under the enroll/posting key
+  });
+
+  it('C5 read-gate: NO advertised read fingerprint (caps fallback) → falls back to K_enroll blinding, unchanged', async () => {
+    const org = organizer();
+    const socket = new FakeRelaySocket();
+    const rec = new RecordingBlindRsa();
+    const resultP = runTokenDraw({
+      connect: () => socket,
+      attempts: 1,
+      community: singleKey(org.pub), // no rk
+      blindRsa: rec,
+      credential,
+      epoch: 1,
+      count: 2,
+      purpose: 'read',
+      // readFingerprint omitted (relay advertised none) → gate off; today's fallback stands.
+      powDifficulty: 0,
+      timeoutMs: 30, // settle fast (no response) so no timer leaks past the test
+    });
+    await tick();
+    socket.simulateOpen();
+    await tick();
+    const {request} = readSent(socket);
+    expect(request).toBeDefined(); // it DID proceed to send a request
+    expect(rec.blindedUnder).toEqual(['K_ENROLL', 'K_ENROLL']); // fell back to the single issuer key
+    await expect(resultP).resolves.toEqual(expect.objectContaining({ok: false})); // round-trip times out
+  });
+
+  it('C5 read-gate: read fingerprint advertised AND rk present → no gate, blinds under K_read', async () => {
+    const org = organizer();
+    const socket = new FakeRelaySocket();
+    const rec = new RecordingBlindRsa();
+    const resultP = runTokenDraw({
+      connect: () => socket,
+      attempts: 1,
+      community: withKeys(org.pub), // carries readIssuerPublicKey = 'K_READ'
+      blindRsa: rec,
+      credential,
+      epoch: 1,
+      count: 2,
+      purpose: 'read',
+      readFingerprint: 'FP_READ_ADVERTISED',
+      powDifficulty: 0,
+      timeoutMs: 30, // settle fast (no response) so no timer leaks past the test
+    });
+    await tick();
+    socket.simulateOpen();
+    await tick();
+    expect(rec.blindedUnder).toEqual(['K_READ', 'K_READ']); // proceeded normally under K_read
+    await expect(resultP).resolves.toEqual(expect.objectContaining({ok: false}));
+  });
+
   it('blinds posting tokens under K_post and sends purpose:post', async () => {
     const org = organizer();
     const socket = new FakeRelaySocket();

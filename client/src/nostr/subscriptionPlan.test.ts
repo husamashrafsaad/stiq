@@ -8,6 +8,8 @@ import {
   highWaterSince,
   FEED_KINDS,
 } from './subscriptionPlan';
+import {SUBSCRIBED_KINDS} from '../contracts';
+import {clearRecentLogs, getRecentLogs} from '../util/log';
 
 function postBy(sk: Uint8Array, createdAt: number): Event {
   return finalizeEvent({kind: Kind.Post, created_at: createdAt, tags: [], content: 'x'}, sk);
@@ -98,6 +100,34 @@ describe('FEED_KINDS', () => {
         Kind.LiveActivity,
       ]),
     );
+  });
+});
+
+describe('createFeedAndDmPlan — allowed-kinds lockstep (C6)', () => {
+  beforeEach(() => clearRecentLogs());
+  const capsWarns = () => getRecentLogs().filter(e => e.level === 'warn' && e.scope === 'caps');
+
+  it('WARNS (never drops a sub) when a subscribed kind is missing from the relay allow-list', () => {
+    const store = new InMemoryEventStore();
+    const me = getPublicKey(generateSecretKey());
+    // Advertise every subscribed kind EXCEPT the feed post kind → drift on kind 1.
+    const allowed = SUBSCRIBED_KINDS.filter(k => k !== 1);
+    const plan = createFeedAndDmPlan({store, getMyPubkey: () => me, getAllowedKinds: () => allowed});
+    const subs = plan();
+    expect(subs.find(s => s.subId === 'feed')).toBeDefined(); // subs unchanged — never rejected
+    const w = capsWarns();
+    expect(w).toHaveLength(1);
+    expect(w[0]!.msg).toContain('feed-plan');
+    expect(w[0]!.msg).toContain('1');
+  });
+
+  it('stays silent at caps fallback (allowedKinds ⊇ SUBSCRIBED_KINDS) and when no getter is wired', () => {
+    const store = new InMemoryEventStore();
+    const me = getPublicKey(generateSecretKey());
+    // Fallback allow-list (client kind union) — superset of SUBSCRIBED_KINDS → no drift.
+    createFeedAndDmPlan({store, getMyPubkey: () => me, getAllowedKinds: () => [...SUBSCRIBED_KINDS]})();
+    createFeedAndDmPlan({store, getMyPubkey: () => me})(); // no getter at all
+    expect(capsWarns()).toHaveLength(0);
   });
 });
 

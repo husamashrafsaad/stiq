@@ -92,6 +92,15 @@ export interface DrawOptions {
    * `issuerPublicKey`, so a single-key deployment draws byte-identically to before.
    */
   purpose?: 'post' | 'read';
+  /**
+   * The relay's advertised READ purpose-key fingerprint (`caps.purposeKeyFingerprints.read`), when it
+   * advertised one (domain separation is known to be ON). Supplied only for a `purpose:'read'` draw so
+   * this leaf never reaches into runtime state. When present AND this community carries no `rk`
+   * (readIssuerPublicKey), the read draw would silently fall back to blinding under the enroll/posting
+   * key — tokens the relay's read meter rejects — so the draw errors cleanly instead (C5). Absent (caps
+   * fallback, or a posting draw) → no gate, byte-identical to before.
+   */
+  readFingerprint?: string;
   /** The client blind-RSA (blind/finalize). */
   blindRsa: BlindRsaClient;
   /** The member's enrollment credential (proves membership without revealing the npub). */
@@ -324,6 +333,14 @@ export async function runTokenDraw(opts: DrawOptions): Promise<DrawResult> {
   const organizerPubkey = opts.community.organizerPubkey;
   if (!organizerPubkey) {
     return {ok: false, error: 'this community has no organizer mailbox'};
+  }
+  // C5 read-gate: the relay advertised a read fingerprint (domain separation known ON) but this
+  // community has no read key, so a 'read' draw would silently blind under the enroll/posting key and
+  // mint tokens the relay's read meter rejects. Fail cleanly rather than quietly mis-blinding. Only
+  // fires for purpose:'read' with a supplied readFingerprint and no `rk`; posting draws + caps fallback
+  // are untouched.
+  if ((opts.purpose ?? 'post') === 'read' && opts.readFingerprint && !opts.community.readIssuerPublicKey) {
+    return {ok: false, error: 'community mis-provisioned — update your invite'};
   }
   if (opts.count <= 0) return {ok: true, tokens: []};
 

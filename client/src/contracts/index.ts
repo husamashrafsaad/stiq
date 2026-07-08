@@ -172,6 +172,30 @@ export const FEED_KINDS: number[] = [
 ];
 
 /**
+ * Store-READ kind set that AppRuntime.buildFeed (+ buildModeratedFeed) scans from the local cache.
+ * This is NOT a subscription/REQ list — it is the third of the "three lists, three jobs" above and
+ * differs from FEED_KINDS on purpose:
+ *   • ADDS MuteList (10000) — buildFeed reads content owners' commenter block lists from the store.
+ *   • OMITS LiveChat (1311), LiveActivity (30311), and voice-reply (1244) — the feed builder does not
+ *     render those from the store scan.
+ * Its membership MUST stay byte-identical to AppRuntime's historical private FEED_KINDS literal (it is
+ * imported there verbatim). C9 WARNING: this must NEVER be fed into the feed REQ — pulling MuteList
+ * over the firehose would stream every member's mute list to every client. Kept here (not inlined in
+ * AppRuntime) only so the store-read set has ONE declared home alongside the other kind lists.
+ */
+export const FEED_STORE_READ_KINDS: number[] = [
+  Kind.Post, //           1     — posts + stiq-comment hybrid
+  Kind.Article, //        30023 — titled long-form posts
+  Kind.Poll, //           1068  — NIP-88 polls
+  KIND_VOICE_MESSAGE, //  1222  — NIP-A0 voice note
+  Kind.Reaction, //       7     — up/down votes + reactions
+  Kind.Comment, //        1111  — NIP-22 comments
+  Kind.PollResponse, //   1018  — NIP-88 poll votes
+  Kind.Report, //         1984  — moderation reports / hides
+  Kind.MuteList, //       10000 — content owners' commenter block lists (store-read only)
+];
+
+/**
  * Kinds the client accepts on the FIREHOSE feed (one broad, unscoped REQ) — the ingest gate. This
  * is FEED_KINDS plus the kinds that ALSO arrive on that connection but are not feed content:
  *   • GiftWrap (1059)         — DM inbox (Step 16/17) over the same connection.

@@ -29,10 +29,10 @@
  * feed-author pool grows (the decoy candidate pool is frozen — S6).
  */
 import type {EventStore} from './store';
-import type {Subscription, SubscriptionPlan} from './RelayClient';
+import {warnKindDrift, type Subscription, type SubscriptionPlan} from './RelayClient';
 import type {ReqFilter} from './protocol';
 import {Kind} from './events';
-import {FEED_KINDS} from '../contracts';
+import {FEED_KINDS, SUBSCRIBED_KINDS} from '../contracts';
 import {KIND_TAG_POLICY} from '../feed/tagPolicy';
 
 /**
@@ -119,6 +119,13 @@ export interface FeedAndDmPlanOptions {
    * plan returns only the DM sub (the feed is synced via RelayClient's negentropy path).
    */
   omitFeed?: boolean;
+  /**
+   * The relay's advertised allow-list (`caps.allowedKinds`). A GETTER because caps are negotiated
+   * once per (re)connect — after this plan is built — so it must be read live when the plan runs. Used
+   * only to WARN (never reject) when the client's firehose kinds drift from what the relay serves
+   * (C6). Absent / caps fallback (a superset of the client's kinds) → no warning, unchanged behaviour.
+   */
+  getAllowedKinds?: () => readonly number[];
 }
 
 const DEFAULT_OVERLAP_SECONDS = 300;
@@ -317,8 +324,18 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
     return snapshot;
   };
 
+  // Allowed-kinds lockstep (C6): warn once per drifted kind for the life of this plan (App rebuilds
+  // the plan per reconnect, so the set resets then). Compares the canonical firehose kind set — NOT
+  // the self-scoped list kinds (10000/10003/10009), which the relay's content allow-list needn't carry.
+  const warnedPlanKinds = new Set<number>();
+
   return () => {
     const subs: Subscription[] = [];
+
+    // 0. Warn (never reject) when the relay's advertised allow-list omits a kind we subscribe to.
+    if (opts.getAllowedKinds) {
+      warnKindDrift(SUBSCRIBED_KINDS, opts.getAllowedKinds(), 'feed-plan', warnedPlanKinds);
+    }
 
     // 1. Feed: incremental since, or bounded on a cold cache (unless NIP-77 owns the feed).
     if (!opts.omitFeed) {
