@@ -647,6 +647,23 @@ export class AppRuntime {
   private _deferHeavy = false;
   private _deferHeavyTimer: ReturnType<typeof setTimeout> | undefined;
 
+  // ── init() reentrancy guard ────────────────────────────────────────────────────────────────────
+  /**
+   * Guards init() against concurrent/repeat invocation on the same instance. App.tsx races init()
+   * against a timeout and lets a Retry re-invoke init() while the original (hung) call may still be
+   * in flight — without this, both calls would run the full init body (migrations, store swap,
+   * workspace hydration, first emit) a second time concurrently, a reentrancy hazard (double
+   * deep-link replay, double emit, or a half-swapped store race). While set, init() returns this SAME
+   * promise instead of starting a second run. Cleared once the run settles (success OR failure); see
+   * `_initSucceeded` for what happens next.
+   */
+  private _initPromise: Promise<void> | null = null;
+  /** Set once init() has resolved successfully. Makes a repeat init() call a cheap no-op — the
+   *  runtime is already live, so re-running the body would redo migrations/hydration/emits for no
+   *  reason. Deliberately NOT set on failure, so a genuinely failed/abandoned init leaves the door
+   *  open for a fresh attempt (e.g. a Retry after the in-flight promise itself rejected). */
+  private _initSucceeded = false;
+
   // ── Posts-first scoring (A2) ───────────────────────────────────────────────────────────────────
   /**
    * False until the first reaction-scored feed pass has run. The first heavy feed build skips the
@@ -847,8 +864,38 @@ export class AppRuntime {
     }
   }
 
-  /** Read persisted state (enrollment + outbox) and publish the first snapshot. */
-  async init(): Promise<void> {
+  /**
+   * Read persisted state (enrollment + outbox) and publish the first snapshot.
+   *
+   * Idempotent/reentrant-safe (see `_initPromise`/`_initSucceeded` above): an init already in flight
+   * is deduped to the SAME promise; a completed success makes a repeat call a no-op; a completed
+   * FAILURE clears the guard so a fresh call actually re-runs the body. This method itself does not
+   * change what a single init does — it only decides whether `_doInit()` runs at all.
+   *
+   * Deliberately NOT `async`: an `async` method would wrap every call's return in a brand-new Promise
+   * object even when delegating to `_initPromise`, so two overlapping callers (App.tsx's Retry calling
+   * init() again while the original is still in flight) would each get a distinct-but-equivalent
+   * promise instead of the literal same one. Returning `_initPromise` directly keeps them identical.
+   */
+  init(): Promise<void> {
+    if (this._initSucceeded) {
+      return Promise.resolve(); // already live — re-running would redo migrations/hydration/emits
+    }
+    if (this._initPromise) {
+      return this._initPromise; // in-flight — dedupe callers onto the one real run
+    }
+    this._initPromise = this._doInit()
+      .then(() => {
+        this._initSucceeded = true;
+      })
+      .finally(() => {
+        this._initPromise = null;
+      });
+    return this._initPromise;
+  }
+
+  /** The actual init body (see `init()` for the reentrancy guard wrapping this). */
+  private async _doInit(): Promise<void> {
     // Defer the heavy feed/channels/moderation build off the splash critical path: every snapshot
     // emitted DURING init resolves its store-derived fields empty (see getSnapshot), so init's first
     // emit hands off to the splash without synchronously parsing the whole cached history behind it.

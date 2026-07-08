@@ -1054,3 +1054,60 @@ describe('AppRuntime cache deletion', () => {
     runtime.dispose();
   });
 });
+
+// ── init() reentrancy guard ─────────────────────────────────────────────────────────────────────
+// App.tsx's attemptInit() can call runtime.init() again (a Retry) while an earlier call is still
+// in flight, or after it already settled. These pin down AppRuntime's side of the contract: an
+// in-flight call is deduped onto the SAME run, a completed success is a cheap no-op, and a
+// completed FAILURE does not permanently wedge the runtime — a fresh init() actually re-runs.
+describe('AppRuntime.init() reentrancy guard', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  it('concurrent init() calls dedupe onto one real run and both callers resolve', async () => {
+    const runtime = newRuntime();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const spy = jest.spyOn(runtime as any, '_doInit');
+
+    const p1 = runtime.init();
+    const p2 = runtime.init();
+    // Both calls land on the exact same in-flight promise — no second run was even started.
+    expect(p2).toBe(p1);
+    await Promise.all([p1, p2]);
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(resolveScreen(runtime.getSnapshot())).toBe('onboarding'); // the one real run actually completed
+    spy.mockRestore();
+    runtime.dispose();
+  });
+
+  it('a repeat init() call after success is a cheap no-op (does not re-run the body)', async () => {
+    const runtime = newRuntime();
+    await runtime.init();
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const spy = jest.spyOn(runtime as any, '_doInit');
+    await runtime.init();
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+    runtime.dispose();
+  });
+
+  it('after a rejected init(), a fresh init() call actually re-runs the body (not permanently blocked)', async () => {
+    const runtime = newRuntime();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const spy = jest.spyOn(runtime as any, '_doInit');
+    spy.mockRejectedValueOnce(new Error('boom'));
+
+    await expect(runtime.init()).rejects.toThrow('boom');
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    // The rejected attempt must not wedge the guard: a fresh call re-runs the real body and succeeds.
+    await runtime.init();
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(resolveScreen(runtime.getSnapshot())).toBe('onboarding');
+
+    spy.mockRestore();
+    runtime.dispose();
+  });
+});

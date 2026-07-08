@@ -36,6 +36,7 @@ import {StiqAlertHost} from './src/ui/StiqAlert';
 import {SplashScreen} from './src/app/screens/SplashScreen';
 import {colors, radius, space, type as typeScale, weight} from './src/ui/theme';
 import {AppRuntime, type AppSnapshot} from './src/app/AppRuntime';
+import {isCurrentInitAttempt} from './src/app/initAttempt';
 import {MAX_JOIN_CODE_LEN} from './src/onboarding/join';
 import {urlHost, getQueryParam} from './src/util/url';
 import {log} from './src/util/log';
@@ -1604,23 +1605,37 @@ function App(): React.JSX.Element {
       // per-community DB can hang forever and pin the splash with no way out. Past the deadline we
       // hand off to the dedicated recovery screen instead — never the normal feed/lock. The
       // `attempt` counter guards against cross-talk between an old hung call and a newer Retry
-      // attempt. `retryInitRef` lets the recovery screen re-run this same race; if the original
+      // attempt: isCurrentInitAttempt() (pure, unit-tested in initAttempt.test.ts) gates EVERY side
+      // effect of both the timeout and the init().finally() below, so a stale/late settlement of an
+      // abandoned attempt (e.g. the ORIGINAL hung init() finally resolving after a Retry already
+      // started a new one) is a no-op instead of double-applying (double deep-link replay, double
+      // hydrate/timeout flips) on top of the current attempt — the reentrancy hazard this guards
+      // against. `retryInitRef` lets the recovery screen re-run this same race; if the original
       // init() later finishes on its own (just slow, not stuck), this same completion handler
       // self-heals back to the normal UI.
+      //
+      // Note: AppRuntime.init() itself is ALSO reentrancy-safe (in-flight calls dedupe onto the same
+      // promise) — so if this Retry's runtime.init() call lands while the original is still pending,
+      // both attempts settle off the SAME underlying run, and only the current one's handler below
+      // acts on it.
       const attemptInit = (): void => {
         const attempt = ++initAttempt;
-        currentInitTimer = setTimeout(() => {
-          if (disposed || attempt !== initAttempt) return;
+        // Captured locally (not just the shared `currentInitTimer`) so THIS attempt's finally handler
+        // below clears only ITS OWN timer — never a newer attempt's still-pending one. `currentInitTimer`
+        // is still updated for the effect's unmount cleanup, which always wants the latest attempt's timer.
+        const myTimer = setTimeout(() => {
+          if (!isCurrentInitAttempt(attempt, initAttempt, disposed)) return;
           setInitTimedOut(true);
           setHydrated(true);
         }, INIT_TIMEOUT_MS);
+        currentInitTimer = myTimer;
 
         void runtime
           .init()
           .catch(e => log.error('init', e))
           .finally(() => {
-            clearTimeout(currentInitTimer);
-            if (disposed || attempt !== initAttempt) return;
+            clearTimeout(myTimer);
+            if (!isCurrentInitAttempt(attempt, initAttempt, disposed)) return;
             // The runtime is genuinely ready now — replay any deep link that arrived while it
             // wasn't (bug 2; see deliverDeepLink above).
             initComplete = true;
