@@ -337,9 +337,13 @@ export async function startMailbox(o) {
       const convKey = ntNip44.utils.getConversationKey(o.organizerSk, ev.pubkey);
       const payload = JSON.parse(ntNip44.decrypt(ev.content, convKey));
       replyPubkey = payload.replyPubkey;
-      const result = await o.unlockEpoch(payload); // {key?} | {error?}
-      await sendResponse(ws, replyPubkey, result, KIND_UNLOCK_RESPONSE);
-      if (result.key) log('unlocked content epoch ' + payload.epoch);
+      // {key?} | {error?} | {drop?}. `drop` marks an unauthenticated/malformed request the policy says
+      // to answer with silence — strip it and send NOTHING, so a junk-9026 flood can't force a mined +
+      // signed reply per request (mirrors handleDraw). `body` is the client-facing payload.
+      const {drop, ...body} = (await o.unlockEpoch(payload)) || {};
+      if (drop) { log('dropped invalid unlock request (no response sent)'); return; }
+      await sendResponse(ws, replyPubkey, body, KIND_UNLOCK_RESPONSE);
+      if (body.key) log('unlocked content epoch ' + payload.epoch);
     } catch (e) {
       if (e?.mailboxDelivery) throw e;
       if (replyPubkey) await sendResponse(ws, replyPubkey, {error: e?.message || 'unlock failed'}, KIND_UNLOCK_RESPONSE);

@@ -14,19 +14,19 @@ import type {Event} from 'nostr-tools/pure';
 import {AutoLock, type LockState} from '../lock/autolock';
 import {PinVault, type HashFn} from '../lock/pin';
 import {LockController, type UnlockOutcome} from '../lock/controller';
-import {performDuressWipe} from '../lock/duress';
+import {performDuressWipe, type DuressTargets} from '../lock/duress';
 import {CredentialVault} from '../vault/credentialVault';
 import {VaultSession} from '../vault/vaultSession';
 import {setVaultServices} from '../vault/vaultService';
 import {biometricAuth} from '../vault/biometric';
 import {Identity} from '../keys/identity';
-import {EpochWallet} from '../blind/wallet';
+import {EpochWallet, walletKeyFingerprint, walletStorageKeys} from '../blind/wallet';
 import {BlindSigner, BlindTokensExhausted} from '../blind/blindSigner';
 import {
-  setCommunityKeyStorage,
   setActiveCommunityKey,
   decodeCommunityKey,
 } from '../blind/communityKey';
+import {clearStoredContentKeys, clearActiveContentKeys} from '../blind/contentKey';
 import {clearAuthorCache, resolveAuthorPubkey, isUnattributedBlindPost} from '../blind/identity';
 import {runTokenDraw} from '../blind/drawExchange';
 import {currentEpoch} from '../blind/protocol';
@@ -38,7 +38,7 @@ import {multiGet} from '../keys/nativeKeystore';
 import {KeyRing, newSlotId, type KeySlot} from '../keys/keyRing';
 import {wipeEncryptedCache} from '../nostr/sqliteFactory';
 import {SwappableEventStore, type EventStore} from '../nostr/store';
-import {migrateToSlots} from './migration';
+import {migrateToSlots, migrateCidToSlot, wipeLegacyGlobals} from './migration';
 import {reloadBlocklistFor} from '../dm/blocklist';
 import {
   LEGACY_DM_SENT,
@@ -48,11 +48,27 @@ import {
   dmSentKey,
   dmReactionsKey,
   dmFailedWrapsKey,
+  dmBlocklistKey,
   identityAtKey,
   credTokenKey,
   credSigKey,
   identityRelayKey,
+  displayNameSelfKey,
+  gradientSelfKey,
+  draftsKey,
+  eventsCacheKey,
+  outboxKey,
+  displayNameBookKey,
+  gradientBookKey,
+  groupsJoinedKey,
+  spacesEncryptedKey,
+  pictureSpendKey,
+  COMMUNITY_ACTIVE_SLOT_MAP,
+  PREV_OUTBOX_CID,
+  PREV_GROUPS_JOINED_CID,
+  PREV_SPACES_ENCRYPTED_CID,
 } from './workspaceKeys';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 
 /** Narrow interface used to detect whether a store supports per-kind version counters. */
 type StoreWithVersion = {versionOf(kinds: readonly number[]): number};
@@ -159,9 +175,11 @@ import {
   mintGroupKey,
   parseKeyDelivery,
   setSpaceKeyStorage,
+  setSpaceKeyNamespace,
   storeSpaceKey,
   loadSpaceKey,
   currentEpoch as currentSpaceEpoch,
+  clearSpaceKeysForSlot,
   type SpaceKey,
 } from '../channels/groupCrypto';
 import {Kind} from '../nostr/events';
@@ -448,6 +466,12 @@ export class AppRuntime {
   private activeOrganizerPubkey: string | undefined;
   /** Active community's shared community key (base64, v3 only) — the per-community blind-post secret. */
   private activeCommunityKey: string | undefined;
+  /**
+   * Fingerprint of the active community's POSTING-token issuer key (`postIssuerPublicKey ??
+   * issuerPublicKey`). Bound onto the per-community wallet so it discards tokens drawn under a prior
+   * issuer key (a domain-sep cutover / key rotation) and self-heals instead of bricking posting.
+   */
+  private activePostKeyFp: string | undefined;
   private inbox: Conversation[] = [];
   /**
    * Messages WE sent, keyed by recipient pubkey. A sent DM is gift-wrapped to the recipient,
@@ -707,9 +731,8 @@ export class AppRuntime {
     this.browserSession = new BrowserSessionStore(deps.secureStorage);
     // Wire private-space E2E keys to the hardware-backed secure storage (secrets — never AsyncStorage).
     // No-op when storage is absent (builds without the native keystore): private spaces just can't decrypt.
+    // The per-account namespace is bound later in rebuildIdentity, once the active slot is resolved.
     setSpaceKeyStorage(deps.secureStorage);
-    // Wire the shared community key (lets members decrypt blind-post attribution; a host cannot).
-    setCommunityKeyStorage(deps.secureStorage);
     this.autolock = new AutoLock(deps.autoLockMs);
     this.autolock.onChange(state => {
       // Unlock lifts the heavy-build gate: the user is now in, so this very emit must render the real
@@ -729,9 +752,6 @@ export class AppRuntime {
       this.pins = new PinVault(deps.secureStorage, deps.hash);
       this.communities = new CommunityStore(deps.secureStorage);
       this.keyRing = new KeyRing(deps.secureStorage);
-      const duressStorage = deps.secureStorage;
-      const communities = this.communities;
-      const keyRing = this.keyRing;
 
       // Password vault: biometric-or-PIN unlock, time-boxed session, duress-wiped. Reads come
       // from the hardware-backed secure store; the session caches decrypted entries in memory only
@@ -744,7 +764,6 @@ export class AppRuntime {
         now: () => Date.now(),
       });
       setVaultServices({vault: this.vault, session: this.vaultSession});
-      const vault = this.vault;
       const vaultSession = this.vaultSession;
       // Lock the vault (drop decrypted logins from memory) whenever the app locks.
       this.autolock.onChange(state => {
@@ -753,36 +772,10 @@ export class AppRuntime {
         }
       });
 
+      // Both the duress-PIN path and the Settings emergency kill switch (wipeAllData) run the SAME
+      // full wipe via duressWipeTargets(), so they can never drift (security findings #8/#10/#18).
       this.lockController = new LockController(this.pins, this.autolock, () =>
-        performDuressWipe({
-          identity: this.identity!,
-          pins: this.pins!,
-          cache: this.deps.store,
-          // Drop the SQLCipher key + delete the cache file so the encrypted events can't be
-          // forensically recovered (no-op on builds without the native store).
-          cacheFile: {wipe: () => wipeEncryptedCache(duressStorage)},
-          session: this.sessions,
-          // Wipe the joined-community list, every key-ring slot (incl. each slot's secret key),
-          // and the password vault, so duress leaves a true fresh-install state.
-          extra: async () => {
-            await vault.clear();
-            vaultSession.lock();
-            // Delete EACH community's own encrypted event-cache DB file + key (not just the legacy
-            // one wiped via cacheFile above) — read the list before clearing it.
-            for (const community of await communities.list()) {
-              await wipeEncryptedCache(duressStorage, community.id);
-            }
-            await communities.clear();
-            // Wipe every identity slot's secrets: signing key + credential + bound relay.
-            for (const slot of await keyRing.listSlots()) {
-              await new KeyStore(duressStorage, slot.id).reset();
-              await duressStorage.removeItem(credTokenKey(slot.id));
-              await duressStorage.removeItem(credSigKey(slot.id));
-              await duressStorage.removeItem(identityRelayKey(slot.id));
-            }
-            await keyRing.clear();
-          },
-        }),
+        performDuressWipe(this.duressWipeTargets()),
       );
     } else {
       this.identity = null;
@@ -803,31 +796,33 @@ export class AppRuntime {
     // emit hands off to the splash without synchronously parsing the whole cached history behind it.
     // scheduleDeferredHeavy() below lifts this on the next macrotask (after init resolves).
     this._deferHeavy = true;
-    // Migrate a pre-silo single-community install into the per-community slot model. Idempotent and
-    // copy-not-move, so this is safe on every launch and no-ops after the first run.
+    // Migrate a pre-silo single-community install into the per-community slot model, THEN re-key the
+    // identity-bound state (wallet/outbox/groups/spaces/space-keys/content-keys/picture-spend) from
+    // per-community/global into the per-account (slot) namespace. Both are idempotent + copy-not-move,
+    // so this is safe on every launch and no-ops after the first run.
     if (this.deps.secureStorage && this.keyRing && this.communities) {
       await migrateToSlots(this.deps.secureStorage, this.keyRing, this.communities);
+      await migrateCidToSlot(this.deps.secureStorage, this.keyRing);
     }
     // Resolve which identity slot + community are active and bind the Identity to that slot's key.
     await this.resolveActiveNamespace();
     this.rebuildIdentity();
 
-    // Device-wide settings (NOT siloed — see workspaceKeys.ts): six independent keystore/AsyncStorage
+    // Device-wide settings (NOT siloed — see workspaceKeys.ts): five independent keystore/AsyncStorage
     // reads, each writing a disjoint accessor, with no cross-dependency. Load them concurrently rather
-    // than as six serial awaits so they dispatch back-to-back instead of stalling the JS thread between
-    // each. (pictureAllowance.load takes periodHours as an ARGUMENT — the pre-policy default, exactly as
-    // before loadActiveCommunityPolicy finalises pictureRules — so parallelizing changes nothing.)
+    // than as serial awaits so they dispatch back-to-back instead of stalling the JS thread between each.
+    // (The per-account picture-allowance spend is loaded inside loadWorkspaceState instead — it needs the
+    // active slot id + the community's finalised pictureRules.periodHours.)
     //
     // Open the active community's own event store CONCURRENTLY with those reads: swapActiveStore()'s
     // SQLCipher open needs only the namespace resolved above, and the settings loads touch neither the
-    // store nor one another — so the store handle comes up in parallel instead of after six serial
+    // store nor one another — so the store handle comes up in parallel instead of after the serial
     // setting reads. loadWorkspaceState() (which reads from the store) runs only once BOTH have
     // settled, preserving the required namespace→swap→hydrate order.
     await Promise.all([
       this.swapActiveStore(),
       loadPinEnabled().then(v => { this.pinEnabled = v; }),
       this.mediaSettings.load(),
-      this.pictureAllowance.load(this.pictureRules.periodHours),
       this.torSettings.load(),
       this.browserSettings.load(),
       this.browserSession.load(),
@@ -888,16 +883,26 @@ export class AppRuntime {
     this.identity = this.deps.secureStorage
       ? new Identity(this.deps.secureStorage, this.activeSlotId)
       : null;
-    // The blind-token wallet is PER-COMMUNITY: each token is blind-signed by a specific community's
-    // issuer and is valid ONLY at that community's relay. Rebind the wallet to the active community
-    // (namespaced by its cid) in lock-step with the identity, so a switch/enroll never (a) spends
-    // community A's tokens on a B post — B's relay would reject the wrong-issuer credential — nor
-    // (b) lets A's balance suppress B's own low-watermark top-up (which would leave B unable to post
-    // blind at all). A pre-silo user's legacy global wallet (namespace '') is simply re-drawn on the
-    // next relay connect; unspent tokens there are cheap to reissue.
+    // The blind-token wallet is PER-ACCOUNT (identity slot): each token is blind-signed by a specific
+    // community's issuer and is valid ONLY at that community's relay, and TWO accounts in the SAME
+    // community must not share a token pool (one account draining or suppressing the other). Rebind the
+    // wallet to the active slot in lock-step with the identity, so a switch/enroll never (a) spends
+    // account A's tokens on account B's post — B's relay would reject the wrong-credential token — nor
+    // (b) lets A's balance suppress B's own low-watermark top-up (leaving B unable to post blind). A
+    // pre-silo/un-enrolled wallet (namespace '') is simply re-drawn on the next relay connect.
+    //
+    // The wallet is ALSO siloed to one issuer key: its posting-key fingerprint is bound just below in
+    // loadActiveCommunityPolicy (the single point where the active community's posting key is resolved),
+    // NOT here — passing a possibly-stale in-memory fingerprint during a switch would wrongly wipe the
+    // incoming account's fresh tokens. Until then it stays unbound (reconciliation off), which is safe
+    // because nothing spends between here and loadWorkspaceState.
     this.wallet = this.deps.secureStorage
-      ? new EpochWallet(this.deps.secureStorage, this.activeCid ?? '')
+      ? new EpochWallet(this.deps.secureStorage, this.activeSlotId ?? '')
       : null;
+    // Bind the private-space E2E key store to the active ACCOUNT too, so store/load/hydrate of space
+    // keys read the current slot's namespace — an account never decrypts a private space that a sibling
+    // account (or a prior identity) joined. Cleared to the legacy layout when un-enrolled.
+    setSpaceKeyNamespace(this.activeSlotId);
     // The blind content signer wraps the CURRENT identity + wallet; rebuild it in lock-step so a slot
     // swap (enrollment / community switch) never leaves it signing with a stale, wrong-slot identity
     // (which would read no key → "no key enrolled" on the next post) or spending the wrong wallet.
@@ -945,7 +950,13 @@ export class AppRuntime {
     // same keys, same values, same identity/wallet already rebound above.
     await Promise.all([
       this.loadPubkey(),
-      this.loadActiveCommunityPolicy(),
+      // Load the active community policy, THEN reload this ACCOUNT's picture-allowance spend under the
+      // now-finalised period + the slot namespace. Chained (not a sibling of the Promise.all) so it sees
+      // the community's real pictureRules.periodHours rather than racing loadActiveCommunityPolicy, and
+      // so switching accounts never leaves the previous account's spend in the module accessor.
+      this.loadActiveCommunityPolicy().then(() =>
+        this.pictureAllowance.load(this.pictureRules.periodHours, slotId),
+      ),
       this.displayNames.reload(slotId, cid),
       this.gradients.reload(slotId, cid),
       reloadBlocklistFor(slotId),
@@ -953,11 +964,12 @@ export class AppRuntime {
       // failed-wraps) into ONE native round-trip via multiGet, then run each hydration's parse
       // verbatim (see hydratePerSlotSecureReads) — collapsing three serial bridge hops into one.
       this.hydratePerSlotSecureReads(),
-      loadJoinedGroups(cid).then(g => { this.joinedGroups = new Set(g); }),
+      // Joined groups are per-ACCOUNT (slot) namespaced (security-audit siloing), not per-community.
+      loadJoinedGroups(slotId).then(g => { this.joinedGroups = new Set(g); }),
       // Hydrate the LOCAL "spaces I treat as encrypted" set so isEncryptedSpace() is synchronous and
       // outgoingSeal is fail-closed from the first render — independent of the relay's 39000.
-      loadEncryptedSpaces(cid),
-      this.outbox.reload(cid).then(() => this.loadSentMessages()),
+      loadEncryptedSpaces(slotId),
+      this.outbox.reload(slotId).then(() => this.loadSentMessages()),
     ]);
     // Fresh conversation-key cache for the newly-active identity (finding #2). A slot's keys never
     // decrypt another slot's DMs, so it starts empty here and is repopulated as wraps decrypt.
@@ -1165,10 +1177,15 @@ export class AppRuntime {
     const epoch = currentEpoch();
     const res = await runTokenDraw({
       connect,
+      // Posting-token draw: blinds under K_post (postIssuerPublicKey) when the community carries it
+      // (token domain separation, #3/#4/#29), else falls back to the single issuer key. purpose
+      // defaults to 'post'. The credential presented for authorization stays the K_enroll credential.
       community: {
         relayUrl: active.relayUrl,
         issuerPublicKey: active.issuerPublicKey,
         organizerPubkey: active.organizerPubkey,
+        postIssuerPublicKey: active.postIssuerPublicKey,
+        readIssuerPublicKey: active.readIssuerPublicKey,
       },
       blindRsa: new RealBlindRsa(),
       credential,
@@ -1277,18 +1294,32 @@ export class AppRuntime {
   private async loadActiveCommunityPolicy(): Promise<void> {
     if (!this.communities) return;
     const active = await this.communities.active();
-    if (active?.tagPolicy) this.tagPolicy = active.tagPolicy;
-    if (active?.labels) this.labels = active.labels;
-    if (active?.postRules) this.postRules = active.postRules;
+    // RESET each organizer-config field to its default BEFORE applying the active community's values,
+    // so a community that omits a field (or switching to one that never set it) can never inherit the
+    // PREVIOUS community's tagPolicy/labels/postRules/reasons/ranking (a cross-community config leak).
+    // pictureRules already normalises absent→default; the rest now mirror it.
+    this.tagPolicy = active?.tagPolicy ?? DEFAULT_TAG_POLICY;
+    this.labels = active?.labels ?? DEFAULT_LABELS;
+    this.postRules = active?.postRules ?? DEFAULT_POST_RULES;
     this.postRulesAt = active?.postRulesAt ?? 0;
     this.pictureRules = normalizePictureRules(active?.pictureRules);
     setPicturePeriodHours(this.pictureRules.periodHours);
-    if (active?.reasons) this.reasons = active.reasons;
-    if (active?.ranking) this.ranking = active.ranking;
+    this.reasons = active?.reasons ?? DEFAULT_REASONS;
+    this.ranking = active?.ranking ?? DEFAULT_RANKING;
     this.activeOrganizerPubkey = active?.organizerPubkey;
     // v3: the shared community key rides in the community record (per-community secret). Re-read it
     // on every switch so a blind-posting consumer always sees the ACTIVE community's key.
     this.activeCommunityKey = active?.communityKey;
+    // Bind the active community's posting-token issuer-key fingerprint onto the (already-rebuilt)
+    // wallet. This is the SINGLE authoritative point where the active community — and thus its
+    // posting key — is resolved for every entry path (cold init, community switch, enroll), so it's
+    // where the wallet learns which issuer key its tokens must match. A domain-sep cutover or key
+    // rotation changes this fingerprint, and the wallet then discards the now-unspendable batch on
+    // its next load so the normal top-up redraws under the current key. Absent community ⇒ undefined
+    // ⇒ reconciliation disabled (nothing to post against).
+    const postKey = active?.postIssuerPublicKey ?? active?.issuerPublicKey;
+    this.activePostKeyFp = postKey ? walletKeyFingerprint(postKey) : undefined;
+    this.wallet?.setKeyFingerprint(this.activePostKeyFp);
     // Keep the blind layer's synchronous in-memory key in lock-step with the ACTIVE community, so
     // blind posts encrypt/attribute under the current community's key — never a stale one after a
     // switch. (Replaces the pre-silo global loadCommunityKey(): master carries the key per-community.)
@@ -1361,7 +1392,7 @@ export class AppRuntime {
   private async trackGroup(groupId: string): Promise<void> {
     if (!this.joinedGroups.has(groupId)) {
       this.joinedGroups.add(groupId);
-      await saveJoinedGroups([...this.joinedGroups]);
+      await saveJoinedGroups([...this.joinedGroups], this.activeSlotId);
     }
     this.deps.subscribeGroup?.(groupId);
     this.emit(); // group appears in the list immediately (placeholder until state streams in)
@@ -1375,7 +1406,7 @@ export class AppRuntime {
    */
   private async untrackGroup(groupId: string): Promise<void> {
     if (this.joinedGroups.delete(groupId)) {
-      await saveJoinedGroups([...this.joinedGroups]);
+      await saveJoinedGroups([...this.joinedGroups], this.activeSlotId);
     }
     this.deps.unsubscribeGroup?.(groupId);
     this.emit();
@@ -3626,15 +3657,82 @@ export class AppRuntime {
   }
 
   /**
-   * Switch the active community. Resolves the identity slot bound to this community (a community's
-   * id IS its relay onion, and each slot records its relay) and activates that workspace — a
-   * complete silo swap of identity, event store, name/gradient, DMs, groups, and caches. The host
-   * reconnects the relay to the new community's onion afterwards (see activateWorkspace).
+   * Switch the active community. A community can hold MULTIPLE accounts (identity slots), so this
+   * restores the LAST account used in that community (persisted per-community, see resolveSlotForCid)
+   * rather than an arbitrary first match, then activates that workspace — a complete silo swap of
+   * identity, event store, name/gradient, DMs, groups, wallet, and caches. The host reconnects the
+   * relay to the new community's onion afterwards (see activateWorkspace).
    */
   async switchCommunity(id: string): Promise<void> {
     const slots = (await this.keyRing?.listSlots()) ?? [];
-    const slot = slots.find(s => communityId(s.relayUrl) === id);
+    const slot = await this.resolveSlotForCid(id, slots);
     await this.activateWorkspace(id, slot?.id);
+  }
+
+  // ── per-community last-active account (slot) map ────────────────────────────────────────────────
+  // Persisted device-global index cid → slotId, so switchCommunity(cid) reopens the account the user
+  // last used there instead of a first-match slot. NOT siloed (it's an index, holds no secret).
+
+  /** Read the persisted cid→slotId map (best-effort; {} on any error / no storage). */
+  private async readCommunitySlotMap(): Promise<Record<string, string>> {
+    const s = this.deps.secureStorage;
+    if (!s) return {};
+    try {
+      const raw = await s.getItem(COMMUNITY_ACTIVE_SLOT_MAP);
+      const parsed = raw ? (JSON.parse(raw) as unknown) : {};
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, string>) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private async writeCommunitySlotMap(map: Record<string, string>): Promise<void> {
+    try {
+      await this.deps.secureStorage?.setItem(COMMUNITY_ACTIVE_SLOT_MAP, JSON.stringify(map));
+    } catch {
+      // best effort — a missing map just falls back to first-match slot selection
+    }
+  }
+
+  /** Remember `slotId` as the account last active in community `cid`. */
+  private async rememberActiveSlot(cid: string, slotId: string): Promise<void> {
+    const map = await this.readCommunitySlotMap();
+    if (map[cid] === slotId) return;
+    map[cid] = slotId;
+    await this.writeCommunitySlotMap(map);
+  }
+
+  /** Drop the map entry for a community (leaving it entirely). */
+  private async forgetCommunityActiveSlot(cid: string): Promise<void> {
+    const map = await this.readCommunitySlotMap();
+    if (!(cid in map)) return;
+    delete map[cid];
+    await this.writeCommunitySlotMap(map);
+  }
+
+  /** Drop any map entry pointing at a removed slot (so a stale pointer never resurrects a wiped account). */
+  private async forgetSlotEverywhere(slotId: string): Promise<void> {
+    const map = await this.readCommunitySlotMap();
+    let changed = false;
+    for (const cid of Object.keys(map)) {
+      if (map[cid] === slotId) {
+        delete map[cid];
+        changed = true;
+      }
+    }
+    if (changed) await this.writeCommunitySlotMap(map);
+  }
+
+  /**
+   * The account (slot) to activate for community `cid`: its remembered last-active slot when that
+   * slot still exists in the community, else the first slot in the community, else undefined. `slots`
+   * is passed in so callers can filter out slots being removed.
+   */
+  private async resolveSlotForCid(cid: string, slots: KeySlot[]): Promise<KeySlot | undefined> {
+    const cidSlots = slots.filter(s => communityId(s.relayUrl) === cid);
+    if (cidSlots.length === 0) return undefined;
+    const remembered = (await this.readCommunitySlotMap())[cid];
+    return cidSlots.find(s => s.id === remembered) ?? cidSlots[0];
   }
 
   /** All identities in the key ring + which slot is active — for the Settings identity switcher. */
@@ -3694,6 +3792,7 @@ export class AppRuntime {
 
       // 2. SWAP — persisted pointers (both, to hold the slot↔community invariant), then in-memory.
       if (slotId) await this.keyRing?.setActiveSlot(slotId);
+      if (slotId) await this.rememberActiveSlot(cid, slotId); // this account is now cid's last-active
       await this.communities?.setActive(cid);
       this.activeSlotId = slotId;
       this.activeCid = cid;
@@ -3770,23 +3869,30 @@ export class AppRuntime {
 
   /**
    * Leave a community: activate a remaining one (or reset to un-enrolled), then WIPE the left
-   * community's on-device data — its identity slot (secret key + credential + relay), its encrypted
-   * event-cache DB file, and its per-community stores. Irreversible: the npub is gone, so rejoining
-   * makes a fresh identity. (User-confirmed "wipe everything on leave".)
+   * community's on-device data. Leaving a community leaves it for EVERY account enrolled in it, so
+   * this removes ALL of that community's identity slots (not just the first) plus each slot's
+   * per-account residue, and finally the shared per-community stores (the encrypted event-cache DB).
+   * Iterating every slot is what stops a sibling account from being orphaned (its key left behind
+   * while its community + DB are gone). Irreversible: the npubs are gone, so rejoining makes fresh
+   * identities. (User-confirmed "wipe everything on leave".)
    */
   async removeCommunity(id: string): Promise<void> {
     if (!this.communities || !this.keyRing) return;
     const slots = await this.keyRing.listSlots();
-    const slot = slots.find(s => communityId(s.relayUrl) === id);
+    const cidSlots = slots.filter(s => communityId(s.relayUrl) === id);
     const wasActive = (await this.communities.activeId()) === id;
 
     // Switch away FIRST if we're leaving the active community, so the runtime is never pointed at a
-    // half-deleted workspace. Pick any other community; if none remain, drop to the un-enrolled state.
+    // half-deleted workspace. Pick any other community (never a slot being removed); if none remain,
+    // drop to the un-enrolled state.
     if (wasActive) {
       const others = (await this.communities.list()).filter(c => c.id !== id);
       const next = others[0];
       if (next) {
-        const nextSlot = slots.find(s => communityId(s.relayUrl) === next.id);
+        const nextSlot = await this.resolveSlotForCid(
+          next.id,
+          slots.filter(s => communityId(s.relayUrl) !== id),
+        );
         await this.activateWorkspace(next.id, nextSlot?.id);
       } else {
         await this.deps.onRelayTeardown?.();
@@ -3800,9 +3906,15 @@ export class AppRuntime {
       }
     }
 
-    // Now delete the left community's data.
+    // Now delete the left community's data. Remove the community entry, then EACH of its accounts'
+    // slots + per-account residue, then the shared per-community stores it owned.
     await this.communities.remove(id);
-    if (slot) await this.keyRing.removeSlot(slot.id);
+    await this.forgetCommunityActiveSlot(id);
+    for (const s of cidSlots) {
+      await this.keyRing.removeSlot(s.id); // secret key + credential + relay
+      await this.wipePerSlotState(s.id); // wallet/outbox/groups/spaces/DMs/… for this account
+      await this.forgetSlotEverywhere(s.id);
+    }
     if (this.deps.secureStorage) {
       await wipeEncryptedCache(this.deps.secureStorage, id);
     }
@@ -3844,14 +3956,81 @@ export class AppRuntime {
       }
     }
 
-    // Wipe this identity's secret key + credential.
+    // Wipe this identity's secret key + credential, then its per-account residue (wallet, outbox,
+    // joined-groups/encrypted-spaces + their space keys, DM caches, drafts, self name/gradient,
+    // picture-spend). A sibling account in the same community keeps its own — this is per-account.
     await this.keyRing.removeSlot(slotId);
+    await this.wipePerSlotState(slotId);
+    await this.forgetSlotEverywhere(slotId);
     // Only when no other identity uses this community do we remove the community + its shared DB.
     if (siblingsSameCid.length === 0) {
       await this.communities.remove(cid);
+      await this.forgetCommunityActiveSlot(cid);
       if (this.deps.secureStorage) {
         await wipeEncryptedCache(this.deps.secureStorage, cid);
       }
+    }
+  }
+
+  /**
+   * Wipe one account's (identity slot's) per-account residue — everything namespaced by the slot that
+   * KeyRing.removeSlot does NOT already clear (it wipes only the signing key + credential + relay).
+   * Used by both leave paths (removeCommunity / removeIdentity). Best-effort per key so one failure
+   * can't strand the rest; a sibling account in the same community is untouched (per-account keys).
+   */
+  private async wipePerSlotState(slotId: string): Promise<void> {
+    const storage = this.deps.secureStorage;
+    if (!storage) return;
+    const rm = async (key: string): Promise<void> => {
+      try {
+        await storage.removeItem(key);
+      } catch {
+        /* best effort */
+      }
+    };
+    const rmAsync = async (key: string): Promise<void> => {
+      try {
+        await AsyncStorage.removeItem(key);
+      } catch {
+        /* best effort */
+      }
+    };
+    // Private-space E2E keys FIRST — read the slot's space-id sets (joined groups ∪ encrypted spaces)
+    // before dropping those sets, since SecureStorage can't be enumerated.
+    const spaceIds = new Set<string>([
+      ...(await loadJoinedGroups(slotId)),
+      ...(await this.readAsyncSet(spacesEncryptedKey(slotId))),
+    ]);
+    await clearSpaceKeysForSlot(storage, slotId, spaceIds);
+    await clearStoredContentKeys(slotId); // content-epoch keys (dark feature)
+    // Blind-token wallet (tokens + last-drawn epoch + issuer-key fingerprint).
+    const w = walletStorageKeys(slotId);
+    await rm(w.tokens);
+    await rm(w.epoch);
+    await rm(w.keyfp);
+    await rm(outboxKey(slotId)); // pending optimistic sends
+    await rm(pictureSpendKey(slotId)); // picture-allowance spend
+    await rm(identityAtKey(slotId)); // self-profile timestamp
+    await rm(displayNameSelfKey(slotId)); // self display name
+    await rm(gradientSelfKey(slotId)); // self gradient
+    await rm(draftsKey(slotId)); // plaintext unsent drafts
+    await rm(dmSentKey(slotId)); // sent-DM echoes
+    await rm(dmReactionsKey(slotId)); // my DM reactions
+    await rm(dmFailedWrapsKey(slotId)); // negative decrypt cache
+    await rmAsync(dmBlocklistKey(slotId)); // DM blocklist (AsyncStorage)
+    await rmAsync(groupsJoinedKey(slotId)); // joined NIP-29 groups (AsyncStorage)
+    await rmAsync(spacesEncryptedKey(slotId)); // encrypted-space id set (AsyncStorage)
+  }
+
+  /** Read a persisted AsyncStorage string-array set (encrypted spaces); [] on any error. */
+  private async readAsyncSet(key: string): Promise<string[]> {
+    try {
+      const raw = await AsyncStorage.getItem(key);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as unknown;
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+    } catch {
+      return [];
     }
   }
 
@@ -3893,9 +4072,18 @@ export class AppRuntime {
     this.activeSlotId = slot.id;
     this.activeCid = communityId(session.relayUrl);
     this.rebuildIdentity();
+    // The wallet is namespaced by the freshly-minted slot (rebuildIdentity re-pointed it above), so it
+    // is already empty — a NEW account can never inherit a sibling account's tokens even in the SAME
+    // community. Clear defensively so any stray state under this slot id is gone before the
+    // post-enrollment top-up draws a fresh batch under the new credential.
+    await this.wallet?.clear();
     // Enroll writes the secret key + credential + relay under the slot's namespace.
     await this.identity!.enroll(session.secretKey, session.relayUrl, session.credential);
     await this.keyRing?.addSlot(slot); // registers the slot AND marks it active
+    // Additive: joining an EXISTING community adds this NEW account and makes it that community's
+    // active slot (a sibling account in the same community is never replaced), so a later
+    // switchCommunity(cid) reopens whichever account was last active there.
+    await this.rememberActiveSlot(this.activeCid, slot.id);
     // Record the community (relay + organizer identity) and make it active, so the app talks
     // to this community's relay rather than the build-time default.
     await this.communities?.upsert(toEnrolledCommunity(session.community));
@@ -3940,6 +4128,19 @@ export class AppRuntime {
   /** Reset the inactivity timer — call on any user interaction. */
   touch(): void {
     this.autolock.touch();
+  }
+
+  /**
+   * Lock the app immediately — call when the app is backgrounded so a resumed app always re-prompts
+   * for the PIN/biometric rather than relying on the (unreliable, throttled) inactivity timer to fire
+   * while backgrounded (security finding #22). No-op when unenrolled or when the user has turned the
+   * PIN lock off, so it never traps a user who opted out of the lock screen. Locking also drops the
+   * unlocked vault session via the autolock listener wired in the constructor.
+   */
+  lock(): void {
+    if (!this.enrolled || !this.pinEnabled) return;
+    this.pins?.forgetCached();
+    this.autolock.lock();
   }
 
   async submitPin(pin: string): Promise<UnlockOutcome> {
@@ -3989,18 +4190,108 @@ export class AppRuntime {
   }
 
   /**
+   * Build the FULL wipe target set shared by the duress-PIN path (LockController) and the Settings
+   * emergency kill switch ({@link wipeAllData}), so the two can never drift (security findings
+   * #8/#10/#18). Both must leave a true fresh-install state, clearing:
+   *   - every identity slot's (ACCOUNT's) secret signing key + credential + bound relay (not just the
+   *     active one), PLUS its complete per-account residue via {@link wipePerSlotState}: the
+   *     self-profile timestamp, self display-name/gradient, drafts (plaintext unsent posts), the DM
+   *     sent/reactions/failed-wraps caches + DM blocklist, the blind-token wallet, the outbox, the
+   *     joined-groups / encrypted-spaces sets + their private-space E2E keys, the content-epoch keys,
+   *     and the picture-allowance spend — all per-account (finding M3),
+   *   - the community key — the in-memory active copy (setActiveCommunityKey(null)) + every
+   *     per-community list record's embedded base64 key (communities.clear) + any pre-slot global
+   *     `stiq.community.key` leftover (wipeLegacyGlobals) — the membership secret that deanonymises
+   *     every member's blind posts,
+   *   - every community's encrypted event-cache DB + non-sqlite fallback cache blob + learned
+   *     name/gradient phonebooks (the per-community PUBLIC layer), and any migration-leftover per-CID
+   *     outbox/groups/spaces,
+   *   - the per-community last-active-account index,
+   *   - the password vault (all saved third-party logins),
+   *   - the pre-silo LEGACY_* globals the migration copies but never moves (incl. the raw
+   *     `stiq.identity.sk` private key and the AsyncStorage-backed legacy DM blocklist),
+   *   - the two PINs + the brute-force attempt counter (via PinVault.clear).
+   */
+  private duressWipeTargets(): DuressTargets {
+    const storage = this.deps.secureStorage!;
+    const communities = this.communities!;
+    const keyRing = this.keyRing!;
+    const vault = this.vault!;
+    const vaultSession = this.vaultSession!;
+    return {
+      identity: this.identity!,
+      pins: this.pins!,
+      cache: this.deps.store,
+      // Drop the SQLCipher key + delete the legacy cache file so the encrypted events can't be
+      // forensically recovered (no-op on builds without the native store).
+      cacheFile: {wipe: () => wipeEncryptedCache(storage)},
+      session: this.sessions,
+      extra: async () => {
+        // Best-effort per-key removal so one failure can't strand later keys (finding M3): the
+        // "true fresh-install state" guarantee requires EVERY namespaced item to go, not just the
+        // first few. removeSecure hits the hardware keystore; removeAsync hits AsyncStorage — the
+        // wrong backend is a silent no-op, so each key must use the API that actually stores it.
+        const removeSecure = async (key: string): Promise<void> => {
+          try {
+            await storage.removeItem(key);
+          } catch {
+            /* best effort — keep wiping the rest */
+          }
+        };
+        const removeAsync = async (key: string): Promise<void> => {
+          try {
+            await AsyncStorage.removeItem(key);
+          } catch {
+            /* best effort — keep wiping the rest */
+          }
+        };
+        await vault.clear();
+        vaultSession.lock();
+        // Community key (the "who" secret): drop the in-memory active copy. There is no separate stored
+        // global mirror anymore — the key at rest lives only in the per-community list record (cleared
+        // by communities.clear below) + any pre-slot leftover (wiped by wipeLegacyGlobals).
+        setActiveCommunityKey(null);
+        // Per-community PUBLIC layer, before clearing the list (each record embeds the community's
+        // base64 key): the encrypted cache DB + non-sqlite fallback blob + learned name/gradient
+        // phonebooks. Also purge any migration-leftover per-CID outbox/groups/spaces (copy-not-move).
+        for (const community of await communities.list()) {
+          const cid = community.id;
+          await wipeEncryptedCache(storage, cid);
+          await removeSecure(eventsCacheKey(cid)); // non-sqlite fallback event cache blob
+          await removeSecure(displayNameBookKey(cid)); // learned npub→name phonebook
+          await removeSecure(gradientBookKey(cid)); // learned npub→gradient phonebook
+          await removeSecure(PREV_OUTBOX_CID(cid)); // migration-leftover per-CID outbox
+          await removeAsync(PREV_GROUPS_JOINED_CID(cid)); // migration-leftover per-CID joined groups
+          await removeAsync(PREV_SPACES_ENCRYPTED_CID(cid)); // migration-leftover per-CID encrypted spaces
+        }
+        clearActiveContentKeys();
+        await communities.clear();
+        await removeSecure(COMMUNITY_ACTIVE_SLOT_MAP); // per-community last-active-account index
+        // Every identity slot (ACCOUNT): signing key + credential + bound relay, then its COMPLETE
+        // per-account residue (wallet, outbox, groups/spaces + space keys, content keys, DM caches,
+        // drafts, self name/gradient, picture-spend) via the shared per-account wipe.
+        for (const slot of await keyRing.listSlots()) {
+          const sid = slot.id;
+          await new KeyStore(storage, sid).reset(); // stiq_privkey_<sid>
+          await removeSecure(credTokenKey(sid));
+          await removeSecure(credSigKey(sid));
+          await removeSecure(identityRelayKey(sid));
+          await this.wipePerSlotState(sid);
+        }
+        await keyRing.clear();
+        // Pre-silo legacy globals the migration copies but never moves (incl. raw stiq.identity.sk).
+        await wipeLegacyGlobals(storage);
+      },
+    };
+  }
+
+  /**
    * Emergency kill switch: wipes all local data exactly as the duress PIN would.
    * Resets to fresh-install state. Use from Settings → Security.
    */
   async wipeAllData(): Promise<void> {
     if (!this.identity || !this.pins || !this.deps.secureStorage) return;
-    await performDuressWipe({
-      identity: this.identity,
-      pins: this.pins,
-      cache: this.deps.store,
-      cacheFile: {wipe: () => wipeEncryptedCache(this.deps.secureStorage!)},
-      session: this.sessions,
-    });
+    await performDuressWipe(this.duressWipeTargets());
     this.enrolled = false;
     this.myPubkey = undefined;
     this.inbox = [];

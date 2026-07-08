@@ -9,3 +9,9 @@ tag_policy.json
 guide.json
 invites.json
 mailbox_seen.json
+
+# Token domain-separation purpose keys (minted when STIQ_TOKEN_DOMAIN_SEP=1) — NEVER commit
+post_token_key_private.pem
+post_token_key_public.b64
+read_token_key_private.pem
+read_token_key_public.b64

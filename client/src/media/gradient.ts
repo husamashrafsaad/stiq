@@ -19,7 +19,11 @@ export type GradientType = 'linear' | 'radial';
 /** A gradient identity: 2–3 hex stops, a kind, and (for linear) an angle in degrees. */
 export interface GradientSpec {
   type: GradientType;
-  /** CSS-style angle in degrees (0 = up, clockwise). Linear only; ignored for radial. */
+  /**
+   * CSS-style angle in degrees (0 = up, clockwise). For a linear gradient it is the direction of
+   * the colour sweep; for a radial gradient it is the direction the off-centre highlight points
+   * (0 = highlight at top, 90 = right, 180 = bottom, 270 = left).
+   */
   angle: number;
   /** Lower-case `#rrggbb` colour stops, evenly spaced. Length 2–3. */
   stops: string[];
@@ -27,6 +31,32 @@ export interface GradientSpec {
 
 /** Max stops a gradient may carry (keeps the header tiny and the picker simple). */
 export const MAX_GRADIENT_STOPS = 3;
+
+/** Default direction for a linear gradient when none is specified (down-right, matches the design). */
+export const DEFAULT_LINEAR_ANGLE = 135;
+/**
+ * Default direction for a radial highlight when none is specified. 315° (up-left) reproduces the
+ * classic off-centre `at 30% 28%` highlight the design shipped, so legacy radial wire forms that
+ * carried no angle keep their original look.
+ */
+export const DEFAULT_RADIAL_ANGLE = 315;
+
+/** How far a radial gradient's highlight sits from the centre (0 = centre, 0.5 ≈ edge). */
+const RADIAL_OFFSET = 0.3;
+
+/**
+ * The off-centre focus point (in the unit box, 0..1) of a radial gradient for a given angle.
+ * 0° puts the highlight at the top and it rotates clockwise, mirroring the linear angle convention
+ * so a single `angle` control reads the same for both gradient kinds. Shared by every render path
+ * (SVG avatar + sampled grid) so they never drift.
+ */
+export function radialFocus(angle: number | undefined): {x: number; y: number} {
+  const rad = ((angle ?? DEFAULT_RADIAL_ANGLE) * Math.PI) / 180;
+  return {
+    x: 0.5 + RADIAL_OFFSET * Math.sin(rad),
+    y: 0.5 - RADIAL_OFFSET * Math.cos(rad),
+  };
+}
 
 /**
  * Structural equality for two (possibly undefined) gradient specs. Used by the
@@ -180,7 +210,8 @@ export function randomGradient(rand: () => number = Math.random): GradientSpec {
   }
   return {
     type: rand() < 0.7 ? 'linear' : 'radial',
-    angle: Math.floor(rand() * 24) * 15,
+    // Snap to the same 8 anchors (0,45,…,315) the picker's angle slider offers.
+    angle: Math.floor(rand() * 8) * 45,
     stops,
   };
 }
@@ -190,10 +221,9 @@ export function randomGradient(rand: () => number = Math.random): GradientSpec {
 /** Position [0,1] of a normalised point (x,y in [0,1], y down) along the gradient. */
 function samplePosition(spec: GradientSpec, x: number, y: number): number {
   if (spec.type === 'radial') {
-    // CSS `radial-gradient(circle at 30% 28%, …)` — distance from the off-centre focus,
-    // normalised by the distance to the farthest corner.
-    const cx = 0.3;
-    const cy = 0.28;
+    // Distance from the (angle-driven) off-centre focus, normalised by the distance to the
+    // farthest corner. The focus rotates with `spec.angle` — see radialFocus.
+    const {x: cx, y: cy} = radialFocus(spec.angle);
     const dx = x - cx;
     const dy = y - cy;
     const dist = Math.sqrt(dx * dx + dy * dy);
@@ -243,7 +273,9 @@ export function encodeGradient(spec: GradientSpec | null | undefined): string {
     .slice(0, MAX_GRADIENT_STOPS)
     .map(s => normalizeHex(s).slice(1))
     .join(',');
-  const head = spec.type === 'radial' ? 'R' : `L${Math.round(spec.angle ?? 135) % 360}`;
+  const defAngle = spec.type === 'radial' ? DEFAULT_RADIAL_ANGLE : DEFAULT_LINEAR_ANGLE;
+  const angle = Math.round(spec.angle ?? defAngle) % 360;
+  const head = `${spec.type === 'radial' ? 'R' : 'L'}${angle}`;
   return `${head}:${stops}`;
 }
 
@@ -257,9 +289,13 @@ export function decodeGradient(wire: string): GradientSpec | undefined {
     .filter(Boolean)
     .map(h => normalizeHex(h));
   if (stops.length < 2 || stops.length > MAX_GRADIENT_STOPS) return undefined;
+  const isRadial = m[1] === 'R';
+  // An empty angle field is a legacy wire form → fall back to the kind's default. A present "0"
+  // must stay 0 (the old `parseInt(...) || 135` collapsed a real 0° to 135°).
+  const rawAngle = m[2] ? parseInt(m[2], 10) : isRadial ? DEFAULT_RADIAL_ANGLE : DEFAULT_LINEAR_ANGLE;
   return {
-    type: m[1] === 'R' ? 'radial' : 'linear',
-    angle: m[1] === 'R' ? 135 : (parseInt(m[2] || '135', 10) || 135) % 360,
+    type: isRadial ? 'radial' : 'linear',
+    angle: ((rawAngle % 360) + 360) % 360,
     stops,
   };
 }

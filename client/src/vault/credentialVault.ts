@@ -1,8 +1,11 @@
 /**
  * CredentialVault — an in-app password manager for third-party site logins (PLAN.md §3.2,
  * link-handling). Entries are stored as a single JSON blob in the hardware-backed SecureStorage
- * (`StiqKeystore`: Android Keystore AES-256-GCM with setUserAuthenticationRequired, iOS Keychain
- * + Secure Enclave), so they are encrypted at rest and reading them is gated by device auth.
+ * (`StiqKeystore`: Android Keystore AES-256-GCM, StrongBox-backed when available; iOS Keychain +
+ * Secure Enclave), so they are encrypted at rest with a non-exportable hardware key. NOTE: the
+ * master key is bound to the hardware but NOT to per-operation user-authentication (see
+ * StiqKeystoreModule / finding #7) — the read gate is the app-level [[vaultSession]] biometric/PIN
+ * window, not the keystore key itself.
  *
  * The vault holds users' *other* passwords, so it raises the stakes of device compromise — which is
  * why a [[vaultSession]] gates access behind biometric/PIN and a time-boxed window, and why the
@@ -35,11 +38,18 @@ export function normalizeHost(host: string): string {
  * Whether a saved entry should autofill on the page host. Conservative: the page must BE the saved
  * host or a sub-domain of it (`instagram.com` fills on `www.`/`m.instagram.com`, never on
  * `evil-instagram.com`, and a sub-domain entry never leaks up to the apex).
+ *
+ * A saved bare TLD / single label (e.g. `com`) is rejected for sub-domain matching (security finding
+ * #56) so one entry can't autofill across every `*.com` site. This is a PSL-free heuristic — a saved
+ * multi-label public suffix (`co.uk`) is still treated as registrable; the complete fix needs a
+ * public-suffix list and deriving the save host from the RN-verified navHost (SafeWebView).
  */
 export function hostMatches(pageHost: string, savedHost: string): boolean {
   const p = normalizeHost(pageHost);
   const s = normalizeHost(savedHost);
-  return p === s || p.endsWith(`.${s}`);
+  if (!p || !s) return false;
+  if (p === s) return true;
+  return s.includes('.') && p.endsWith(`.${s}`);
 }
 
 export class CredentialVault {

@@ -9,6 +9,7 @@
 package main
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -121,7 +122,18 @@ func main() {
 	// Everything else (WebSocket upgrades + NIP-11 GET) goes to khatru.
 	mux.Handle("/", relay)
 
-	if err := http.ListenAndServe(cfg.Listen, mux); err != nil {
+	// Bound the pre-upgrade header-read and idle-keepalive phases so a peer can't pin a goroutine +
+	// FD by dribbling headers one byte at a time (slow-loris) from behind Tor with no address to
+	// attribute. ReadHeaderTimeout and IdleTimeout do NOT truncate an already-upgraded WebSocket
+	// (khatru owns the hijacked conn and applies its own PongWait deadlines), so long-lived relay
+	// connections are unaffected. Mirrors the diagnostics server below. (findings #33/#42)
+	server := &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	if err := server.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -155,7 +167,12 @@ func diagnosticsMux() http.Handler {
 }
 
 // startDiagnosticsServer enables opt-in production diagnostics. Heap profiles may contain process
-// memory, so the endpoint is rejected unless it binds to loopback.
+// memory (including the in-memory Safe Browsing API key and cached event material), so the endpoint
+// is rejected unless it binds to loopback AND is protected by a bearer token. The relay shares its
+// host with the organizer dashboard/mailbox, so loopback binding alone is not a trust boundary
+// against other local processes — a co-located service could otherwise scrape /debug/pprof/heap.
+// The token comes from STIQ_RELAY_DIAGNOSTICS_TOKEN; without it the server refuses to start (fail
+// closed) rather than exposing pprof unauthenticated. (finding #70)
 func startDiagnosticsServer(addr string) error {
 	if addr == "" {
 		return nil
@@ -163,12 +180,17 @@ func startDiagnosticsServer(addr string) error {
 	if err := config.LoopbackOnly(addr); err != nil {
 		return fmt.Errorf("refusing non-loopback bind %q: %w", addr, err)
 	}
+	token := os.Getenv("STIQ_RELAY_DIAGNOSTICS_TOKEN")
+	if token == "" {
+		return fmt.Errorf("refusing to start diagnostics on %q without STIQ_RELAY_DIAGNOSTICS_TOKEN "+
+			"(pprof/heap can leak the API key and event material to any local process)", addr)
+	}
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
 	server := &http.Server{
-		Handler:           diagnosticsMux(),
+		Handler:           requireBearer(token, diagnosticsMux()),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {
@@ -176,8 +198,24 @@ func startDiagnosticsServer(addr string) error {
 			log.Printf("diagnostics server stopped: %v", err)
 		}
 	}()
-	log.Printf("diagnostics listening on %s (loopback only)", addr)
+	log.Printf("diagnostics listening on %s (loopback only, token-gated)", addr)
 	return nil
+}
+
+// requireBearer wraps h so every request must present Authorization: Bearer <token>. The compare is
+// constant-time so a co-located process can't recover the token by timing. Applied to the
+// diagnostics (pprof) listener even though it is loopback-bound (finding #70).
+func requireBearer(token string, h http.Handler) http.Handler {
+	want := []byte("Bearer " + token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got := []byte(r.Header.Get("Authorization"))
+		if subtle.ConstantTimeCompare(got, want) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 // resolveSafeBrowsingKey returns the Safe Browsing API key from config.json, falling back to the

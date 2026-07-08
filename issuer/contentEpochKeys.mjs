@@ -57,12 +57,15 @@ function defaultSave(statePath) {
  * @param {() => any} [opts.load]     injected loader (tests)
  * @param {(s:any) => void} [opts.save] injected saver (tests)
  * @param {(token:Buffer, sig:Buffer) => Promise<boolean>} opts.verifyToken  blind read-token check
+ * @param {() => boolean} [opts.dropInvalid]  when it returns true, invalid/absent/malformed unlock
+ *   requests resolve with `{drop:true}` so the mailbox sends NO mined+signed reply (anti-amplification)
  */
 export function createContentKeyCustody(opts) {
   const rotateEvery = Math.max(1, Number(opts.rotateEvery) || 500);
   const load = opts.load || defaultLoad(opts.statePath);
   const save = opts.save || defaultSave(opts.statePath);
   const verifyToken = opts.verifyToken || (async () => false);
+  const dropInvalid = typeof opts.dropInvalid === 'function' ? opts.dropInvalid : () => false;
 
   const state = load() || {current: 0, postsInEpoch: 0, keys: {}, spent: []};
   if (!state.keys || typeof state.keys !== 'object') state.keys = {};
@@ -110,22 +113,27 @@ export function createContentKeyCustody(opts) {
    * o.drawTokens: resolves to `{key, epoch}` on success or `{error}` on refusal (never throws).
    */
   async function unlockEpoch(payload) {
+    // A request that is malformed or carries an invalid/absent token is unauthenticated junk: mark it
+    // `drop` so the mailbox skips the mined+signed 9027 reply, removing the attacker-forced PoW work a
+    // 9026 flood could otherwise wedge the single JS thread with (#31). A VALID-but-refused request
+    // (already-spent token) is authenticated, so it still gets a reply telling the member why.
+    const drop = dropInvalid() === true;
     const epoch = payload && payload.epoch;
-    if (!Number.isInteger(epoch) || epoch < 0) return {error: 'bad epoch'};
+    if (!Number.isInteger(epoch) || epoch < 0) return {error: 'bad epoch', drop};
     const key = keyFor(epoch);
-    if (!key) return {error: 'unknown content epoch'};
+    if (!key) return {error: 'unknown content epoch', drop};
     if (typeof payload.token !== 'string' || typeof payload.sig !== 'string') {
-      return {error: 'missing read-token'};
+      return {error: 'missing read-token', drop};
     }
     let tokenBuf, sigBuf;
     try {
       tokenBuf = Buffer.from(payload.token, 'base64');
       sigBuf = Buffer.from(payload.sig, 'base64');
     } catch {
-      return {error: 'malformed read-token'};
+      return {error: 'malformed read-token', drop};
     }
     const ok = await verifyToken(tokenBuf, sigBuf);
-    if (!ok) return {error: 'invalid read-token'};
+    if (!ok) return {error: 'invalid read-token', drop};
     // One epoch unlock per token. Keyed on the token bytes so the meter is enforced regardless of
     // which epoch was requested; genuine retries are deduped upstream (mailbox event-id + relay
     // replay), so this only blocks a distinct reuse.

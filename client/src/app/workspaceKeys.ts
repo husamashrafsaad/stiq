@@ -7,20 +7,26 @@
  * no state from community A ever bleeds into community B. That silo is implemented by namespacing
  * every persisted value under one of two axes:
  *
- *   • SLOT  — the KeyRing slot id (a UUID, one per enrolled identity). Used for identity-bound
- *             SECRETS and per-identity state: the credential, the self display name/gradient, the
- *             DM sent/reaction/blocklist caches, drafts, the self-profile timestamp. The secret
- *             signing key itself is already slot-namespaced by KeyStore (`stiq_privkey_<slotId>`,
- *             see keystore.ts:namespacedSkItem).
- *   • CID   — the community id (the relay onion host, `communityId(relayUrl)`). Used for
- *             RELAY-SCOPED CONTENT: the event cache (its own encrypted DB file per community),
- *             the outbox, joined groups, encrypted-space keys, and the name/gradient "phonebook"
- *             of OTHER members (which is relay-local, not identity-local).
+ *   • SLOT  — the KeyRing slot id (a UUID, one per enrolled identity = one ACCOUNT). Used for every
+ *             identity-bound SECRET and per-account state: the credential, the self display
+ *             name/gradient, the DM sent/reaction/blocklist caches, drafts, the self-profile
+ *             timestamp, the blind-token wallet, the outbox (events signed by this account's npub),
+ *             joined groups + encrypted-space membership (NIP-29 membership is per-npub), and the
+ *             per-period picture-allowance spend. These MUST NOT bleed between accounts even when two
+ *             accounts share one community, so they are namespaced by the account's slot. The secret
+ *             signing key itself is already slot-namespaced by KeyStore (`stiq_privkey_<slotId>`, see
+ *             keystore.ts:namespacedSkItem).
+ *   • CID   — the community id (the relay onion host, `communityId(relayUrl)`). Used ONLY for the
+ *             per-community PUBLIC layer: the event cache (its own encrypted DB file per community)
+ *             and the name/gradient "phonebook" of OTHER members. These cache relay-PUBLIC content
+ *             (the shared community feed + learned npub→name/gradient), so sharing them across the
+ *             accounts of one community links nothing private and per-slot duplication would be pure
+ *             storage/resync cost. This is the intentional per-community public layer.
  *
- * A slot maps 1:1 to a community in normal use, but the two axes are kept distinct so the model
- * stays correct if that ever changes. The `LEGACY_*` constants below are the pre-silo global keys;
- * they exist so the one-time migration (app/migration.ts) can copy an existing single-community
- * user's data into slot 0 without loss.
+ * Multiple accounts (slots) can be enrolled in the SAME community, so the two axes are genuinely
+ * distinct. The `LEGACY_*` constants are the pre-silo GLOBAL keys, and the `PREV_*_CID` helpers are
+ * the earlier per-CID locations of the now-per-slot items; both exist so the one-time migrations
+ * (app/migration.ts) can copy an existing user's data into the current slot's namespace without loss.
  */
 
 // ── Legacy (pre-silo) global keys — read only by the migration, never written after v1. ──
@@ -44,6 +50,16 @@ export const LEGACY_SPACES_ENCRYPTED = 'stiq.spaces.encrypted';
 export const LEGACY_EVENTS_CACHE = 'stiq.events.cache';
 export const LEGACY_SQLITE_DB = 'stiq-cache.db';
 export const LEGACY_SQLITE_DBKEY_ITEM = 'stiq.cache.dbkey';
+/** Pre-slot GLOBAL picture-allowance spend (media/pictureAllowance.ts) — migrated into the active slot. */
+export const LEGACY_PICTURE_SPEND = 'stiq.pictures.spend';
+/** Pre-slot GLOBAL community-key mirror (blind/communityKey.ts) — dropped; wiped by the migration/duress. */
+export const LEGACY_COMMUNITY_KEY = 'stiq.community.key';
+
+// ── PREVIOUS per-CID locations (v1 silo) of items now namespaced per SLOT — read ONLY by the
+//    per-slot migration (migrateCidToSlot); never written after. ─────────────────────────────────
+export const PREV_OUTBOX_CID = (cid: string): string => `stiq.outbox.${cid}`;
+export const PREV_GROUPS_JOINED_CID = (cid: string): string => `stiq.groups.joined.${cid}`;
+export const PREV_SPACES_ENCRYPTED_CID = (cid: string): string => `stiq.spaces.encrypted.${cid}`;
 
 // ── SLOT-namespaced keys (per identity). ────────────────────────────────────────────────
 export const credTokenKey = (slotId: string): string => `stiq_cred_token_${slotId}`;
@@ -58,15 +74,27 @@ export const dmReactionsKey = (slotId: string): string => `stiq.dm.reactions.${s
 /** SLOT-namespaced negative decrypt cache (undecryptable gift-wrap ids). Public ids only — no plaintext. */
 export const dmFailedWrapsKey = (slotId: string): string => `stiq.dm.failedWraps.${slotId}`;
 export const dmBlocklistKey = (slotId: string): string => `stiq_dm_blocklist.${slotId}`;
+/** Outbox (pending optimistic sends) — per ACCOUNT: the events are signed by this slot's npub, so a
+ *  sibling account in the same community must never republish them (attribution leak). */
+export const outboxKey = (slotId: string): string => `stiq.outbox.slot.${slotId}`;
+/** Joined NIP-29 group ids — per ACCOUNT (group membership is per-npub). */
+export const groupsJoinedKey = (slotId: string): string => `stiq.groups.joined.slot.${slotId}`;
+/** Encrypted-space id set — per ACCOUNT (only the account that joined a space may treat it encrypted). */
+export const spacesEncryptedKey = (slotId: string): string => `stiq.spaces.encrypted.slot.${slotId}`;
+/** Per-period picture-allowance spend — per ACCOUNT (a metered budget belongs to one npub). */
+export const pictureSpendKey = (slotId: string): string => `stiq.pictures.spend.${slotId}`;
 
-// ── CID-namespaced keys (per community / relay). ─────────────────────────────────────────
+// ── CID-namespaced keys — the intentional per-community PUBLIC layer (see the header note). These
+//    cache relay-PUBLIC content (the shared feed + learned npub→name/gradient), so they are shared
+//    across the accounts of one community by design; they link nothing private. ──────────────────
 export const eventsCacheKey = (cid: string): string => `stiq.events.cache.${cid}`;
 export const sqliteDbKeyItem = (cid: string): string => `stiq.cache.dbkey.${cid}`;
-export const outboxKey = (cid: string): string => `stiq.outbox.${cid}`;
 export const displayNameBookKey = (cid: string): string => `stiq.displayName.book.v2.${cid}`;
 export const gradientBookKey = (cid: string): string => `stiq.gradient.book.v1.${cid}`;
-export const groupsJoinedKey = (cid: string): string => `stiq.groups.joined.${cid}`;
-export const spacesEncryptedKey = (cid: string): string => `stiq.spaces.encrypted.${cid}`;
+
+// ── Device-global index (NOT siloed): which account slot was last active in each community, so a
+//    community switch restores the last account used there rather than an arbitrary first match. ──
+export const COMMUNITY_ACTIVE_SLOT_MAP = 'stiq.community.activeSlot';
 
 /**
  * Per-community SQLCipher database FILE name. The community id is an onion host

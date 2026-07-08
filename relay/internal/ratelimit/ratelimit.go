@@ -23,11 +23,14 @@ const (
 	secondsPerDay     = 86400
 	// retainDays bounds per-user memory: monthly windows need 30 days, keep a little slack.
 	retainDays = 31
-	// mailboxRequestKinds are the credential-exchange REQUEST kinds the relay throttles (enroll +
-	// draw). Only requests are capped; the organizer's RESPONSES (9023/9025) ride different kinds
-	// and are never limited.
+	// mailboxRequestKinds are the credential-exchange REQUEST kinds the relay throttles (enroll,
+	// draw, content-unlock). Only requests are capped; the organizer's RESPONSES (9023/9025/9027)
+	// ride different kinds and are never limited. All are ephemeral-signed / unattributable exactly
+	// like DMs, so the same global + per-connection mailbox caps must protect the single-threaded
+	// organizer mailbox from a forwarded-request flood on ANY of them. (finding #43 adds 9026)
 	kindEnrollRequest = 9020
 	kindDrawRequest   = 9024
+	kindUnlockRequest = 9026
 	// connIdleEvict drops a per-connection counter after this long with no mailbox traffic, so
 	// closed/idle connections don't accumulate. Longer than the 1-minute window so an active
 	// connection is never evicted mid-use.
@@ -408,9 +411,16 @@ func categorize(event *nostr.Event) category {
 		return catComment
 	case 42, 1311:
 		return catChannel
+	// NIP-29 group management + creation (9000-9009, 9021/9022): each accepted event rewrites the
+	// whole groups.json (marshal + fsync) and re-signs group state, yet none were rate-limited (they
+	// returned catNone). Cap them with the per-user channel window so a single bound member can't
+	// spam edit-metadata / join-leave / group-create to starve disk I/O or grow state unbounded.
+	// These are signed by bound npubs, so per-user attribution applies. (finding #40)
+	case 9000, 9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9009, 9021, 9022:
+		return catChannel
 	case 1059:
 		return catDM
-	case kindEnrollRequest, kindDrawRequest:
+	case kindEnrollRequest, kindDrawRequest, kindUnlockRequest:
 		return catMailbox
 	default:
 		return catNone

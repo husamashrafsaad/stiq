@@ -9,32 +9,27 @@
  *
  * This mirrors channels/groupCrypto's shared-space-key model (a random 32-byte value used
  * directly as a NIP-44 conversation key) but scoped to the whole community rather than one space.
- * PURE module: the SecureStorage is injected once at app init.
+ *
+ * STORAGE MODEL: the key at rest lives ONLY in the per-community list record (`EnrolledCommunity.
+ * communityKey`, base64, hardware-encrypted) — there is NO separate global `stiq.community.key`
+ * mirror, which used to survive a community switch as a cross-account leak of the "who" secret. This
+ * module holds just the IN-MEMORY active key for the synchronous hot path; AppRuntime sets it per
+ * active community (loadActiveCommunityPolicy) from that record and clears it on duress/switch. PURE
+ * module (no persistence, no React).
  */
 import {generateSecretKey} from 'nostr-tools/pure';
-import {bytesToHex, hexToBytes} from '../util/hex';
 import {bytesToBase64, base64ToBytes} from '../util/base64';
-import type {SecureStorage} from '../keys/keystore';
 
 /** Community key width — the NIP-44 v2 conversation-key size. */
 export const COMMUNITY_KEY_BYTES = 32;
 
-const COMMUNITY_KEY_ITEM = 'stiq.community.key';
-
-let _storage: SecureStorage | null = null;
-
-/** Wire the secure storage backing the community key (app init). Idempotent. */
-export function setCommunityKeyStorage(storage: SecureStorage | null): void {
-  _storage = storage;
-}
-
 // In-memory active key so the hot feed/moderation path can resolve blind-post authors
-// synchronously (mirrors the way space keys are cached in memory). Set once after loadCommunityKey
-// resolves at app start, and updated on (re-)enrollment. null until loaded → posts resolve to
+// synchronously (mirrors the way space keys are cached in memory). Set per active community after
+// loadActiveCommunityPolicy resolves, and on (re-)enrollment. null until loaded → posts resolve to
 // their throwaway signer, exactly as a non-member/host sees them.
 let _activeKey: Uint8Array | null = null;
 
-/** Publish the loaded community key for synchronous readers. Pass null to clear (duress/logout). */
+/** Publish the loaded community key for synchronous readers. Pass null to clear (duress/logout/switch). */
 export function setActiveCommunityKey(key: Uint8Array | null): void {
   _activeKey = key;
 }
@@ -62,32 +57,4 @@ export function decodeCommunityKey(b64: string): Uint8Array | null {
   } catch {
     return null;
   }
-}
-
-/** Persist the community key received at enrollment. No-op if storage is unwired. */
-export async function storeCommunityKey(key: Uint8Array): Promise<void> {
-  if (!_storage) return;
-  if (key.length !== COMMUNITY_KEY_BYTES) {
-    throw new Error('refusing to store a malformed community key');
-  }
-  await _storage.setItem(COMMUNITY_KEY_ITEM, bytesToHex(key));
-}
-
-/** Load the community key, or null when absent / no storage / corrupt. */
-export async function loadCommunityKey(): Promise<Uint8Array | null> {
-  if (!_storage) return null;
-  try {
-    const hex = await _storage.getItem(COMMUNITY_KEY_ITEM);
-    if (!hex) return null;
-    const key = hexToBytes(hex);
-    return key.length === COMMUNITY_KEY_BYTES ? key : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Wipe the community key (duress reset / re-enroll). */
-export async function clearCommunityKey(): Promise<void> {
-  if (!_storage) return;
-  await _storage.removeItem(COMMUNITY_KEY_ITEM);
 }

@@ -6,22 +6,32 @@
  *     high-water mark, so a warm cache replays nothing it already holds. A cold cache falls
  *     back to a bounded `limit` instead.
  *
- *  2. DM metadata privacy (PLAN.md §4): NIP-17 gift wraps (kind 1059) are tagged with the
- *     recipient's pubkey in `#p`. Asking the relay for `#p = me` is cheap but tells the relay
- *     which npub is checking its inbox. The hybrid plan scopes to the user's pubkey but mixes
- *     in rotating DECOY `#p` values — real member pubkeys harvested from feed authors, so each
- *     decoy returns plausible envelopes and the relay can't isolate the real query. When too
- *     few members are known to camouflage (cold start), it falls back to the unscoped firehose,
- *     which leaks nothing about the recipient.
+ *  2. Identity-scoped privacy (PLAN.md §4): several subscriptions are inherently tied to the
+ *     member's real npub — the DM inbox (gift wraps, kind 1059, tagged `#p == me`), the NIP-51
+ *     self-lists (`authors == me`), and private-space key deliveries (kind 30079, `#p == me`).
+ *     Asking the relay for any of these unscoped-to-me tells it which npub is behind the
+ *     connection — and this is the SAME connection blind posts are published on, so the relay
+ *     could otherwise link a member's real identity to their throwaway-key posts (audit #1).
+ *     Every such subscription therefore carries a SHARED per-identity DECOY cover set: `me` mixed
+ *     with member pubkeys harvested from feed authors, so `me` is one of k+1 candidates. The set
+ *     is DETERMINISTIC per identity (not re-rolled per connection), so a relay logging the
+ *     #p/authors arrays across reconnects sees a constant set and cannot isolate `me` by
+ *     intersection (audit #19); it uses no Math.random, so there is no PRNG state to reconstruct
+ *     and replay (audit #25). The decoy CANDIDATE pool is also FROZEN per identity (S6): decoys are
+ *     ranked over a one-time snapshot, never the live (growing) feed-author set, so cover-set
+ *     membership can't drift as new authors arrive — otherwise a relay intersecting the arrays
+ *     across pool growth could subtract the drifting decoys and re-isolate the invariant `me`. When
+ *     too few members are known to camouflage (cold start), each sub falls back to a form that still
+ *     never pins `me` (unscoped firehose, or omitted).
  *
  * Pure and synchronous so it can run inside RelayClient's onOpen and be unit-tested without a
- * socket. Decoys re-roll on every call, so the cover set rotates per connection.
+ * socket. The cover set is stable across reconnects for a given identity AND as the live
+ * feed-author pool grows (the decoy candidate pool is frozen — S6).
  */
 import type {EventStore} from './store';
 import type {Subscription, SubscriptionPlan} from './RelayClient';
 import type {ReqFilter} from './protocol';
 import {Kind} from './events';
-import {pickRandom} from '../tor/bridges';
 import {KIND_TAG_POLICY} from '../feed/tagPolicy';
 
 /**
@@ -63,6 +73,22 @@ const DM_TIMESTAMP_FUZZ_SECONDS = 2 * 24 * 60 * 60;
 /** Minimum real members needed before scoped+decoy cover is safe; below this, use firehose. */
 const MIN_DECOY_POOL = 3;
 
+/**
+ * Largest FROZEN decoy candidate snapshot kept per identity (S6). Decoys are ranked/selected from
+ * this frozen snapshot rather than the live feed-author set, so cover-set membership can't drift as
+ * new authors arrive. Capped so a large warm cache doesn't freeze (or persist) thousands of pubkeys;
+ * the relay only ever sees the `count` selected decoys, so a bigger frozen pool buys no extra cover.
+ */
+const FROZEN_DECOY_POOL_MAX = 32;
+
+/**
+ * Module-scoped fallback store for the frozen per-identity decoy snapshot (S6), keyed by `me`. Lives
+ * in module scope so the snapshot outlives the fresh plan closure App.tsx builds on every RelayClient
+ * reconnect (each reconnect calls createFeedAndDmPlan anew). Callers can pass `frozenDecoyStore` to
+ * extend stability across app restarts via secure/local storage.
+ */
+const frozenDecoyPools = new Map<string, readonly string[]>();
+
 export interface FeedAndDmPlanOptions {
   store: EventStore;
   /** The user's hex pubkey, or undefined when locked / not enrolled (then no DM sub). */
@@ -79,8 +105,24 @@ export interface FeedAndDmPlanOptions {
   dmPageSize?: number;
   /** Cooperative pause between older gift-wrap pages. */
   dmPageDelayMs?: number;
-  /** Test seam for deterministic decoy selection. Defaults to pickRandom. */
+  /**
+   * Test seam for decoy selection. When set, it selects both the decoys and the array order; the
+   * production default is a deterministic, per-identity keyed selection (no Math.random, stable
+   * across reconnects — see buildCoverSet).
+   */
   sample?: <T>(arr: readonly T[], n: number) => T[];
+  /**
+   * Persistence seam for the FROZEN per-identity decoy snapshot (S6). When provided, the frozen
+   * candidate pool survives app restarts — wire it to secure/local storage so cover-set membership
+   * is stable across restarts, not just reconnects. `load` returns the stored snapshot for `me` (or
+   * undefined if none frozen yet); `save` persists a freshly-frozen snapshot. When omitted, the
+   * snapshot lives in module scope and stays stable across reconnects within one process. Also a
+   * test seam for isolating the frozen store per test.
+   */
+  frozenDecoyStore?: {
+    load: (me: string) => readonly string[] | undefined;
+    save: (me: string, decoys: readonly string[]) => void;
+  };
   /**
    * Omit the feed subscription. Set when NIP-77 reconciliation handles the feed instead, so the
    * plan returns only the DM sub (the feed is synced via RelayClient's negentropy path).
@@ -177,6 +219,57 @@ export function buildFeedFilter(
 }
 
 /**
+ * Deterministic 32-bit FNV-1a of a string. NOT a security hash — used only to RANK decoy
+ * candidates by a key that depends on the member's own pubkey, so the ranking is stable across
+ * reconnects yet not reproducible by a relay that does not know `me`.
+ */
+function fnv1a(s: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+/**
+ * Build the SHARED per-identity cover set `[me, ...decoys]` for the npub-scoped subscriptions
+ * (audit #1/#19/#25).
+ *
+ * The decoys are a STABLE subset of `pool` selected by ranking each candidate on fnv1a(me|candidate)
+ * and taking the lowest `count`. Because the selection depends only on `me` and the pool — never on
+ * Math.random or a per-connection draw — the same cover set accompanies `me` on every reconnect, so a
+ * relay intersecting the #p/authors arrays across reconnects recovers the whole set, not just `me`
+ * (audit #19), and there is no reconstructible PRNG state to replay (audit #25). The final order is
+ * likewise keyed so `me` is not pinned to index 0. The same set is reused for the DM, self-lists and
+ * space-key subs on one connection, so intersecting those subs against each other also yields the
+ * whole set, never just `me`.
+ *
+ * The caller MUST pass a `pool` that is itself stable across reconnects: ranking over a live, growing
+ * feed-author set would let a newly-arrived author out-rank (and displace) a currently-selected decoy,
+ * drifting the emitted set while `me` stays invariant. createFeedAndDmPlan therefore freezes the
+ * candidate pool per identity before calling here (S6).
+ *
+ * `sample`, when supplied (tests), overrides both the decoy selection and the ordering.
+ */
+export function buildCoverSet(
+  me: string,
+  pool: readonly string[],
+  count: number,
+  sample?: <T>(arr: readonly T[], n: number) => T[],
+): string[] {
+  const k = Math.max(1, count);
+  if (sample) {
+    const decoys = sample(pool, k);
+    return sample([me, ...decoys], decoys.length + 1);
+  }
+  const byKey = (sep: string) => (a: string, b: string) =>
+    fnv1a(me + sep + a) - fnv1a(me + sep + b) || (a < b ? -1 : a > b ? 1 : 0);
+  const decoys = [...pool].sort(byKey(':')).slice(0, Math.min(k, pool.length));
+  return [me, ...decoys].sort(byKey('|'));
+}
+
+/**
  * Build a plan with a single incremental feed subscription plus, when enrolled, a DM
  * subscription that is either scoped+decoyed (warm, enough members known) or an unscoped
  * firehose (cold, can't camouflage yet). With `omitFeed`, the feed sub is dropped (NIP-77
@@ -188,12 +281,11 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
   const decoyCount = opts.decoyCount ?? DEFAULT_DECOY_COUNT;
   const dmPageSize = Math.max(1, Math.trunc(opts.dmPageSize ?? DEFAULT_DM_PAGE_SIZE));
   const dmPageDelayMs = Math.max(0, Math.trunc(opts.dmPageDelayMs ?? DEFAULT_DM_PAGE_DELAY_MS));
-  const sample = opts.sample ?? pickRandom;
 
   // Memoize the DISTINCT-author decoy pool across reconnects, keyed on the kind-1 bucket version
   // (O(1)). The pool only changes when a new post arrives; the plan runs on every socket open, and
-  // decoyPool iterates the whole (uncapped) kind-1 bucket each call. Decoy SELECTION still re-rolls
-  // per call (sample() below), so cover traffic keeps rotating — only the scan is skipped. When the
+  // decoyPool iterates the whole (uncapped) kind-1 bucket each call — only the scan is skipped, so
+  // the deterministic per-identity cover set (buildCoverSet) stays stable across reconnects. When the
   // store predates the version API (no kindVersion), fall back to recomputing every call.
   const versionedStore = opts.store as {kindVersion?: (kind: number) => number};
   let cachedPool: string[] | undefined;
@@ -210,6 +302,30 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
     return cachedPool;
   };
 
+  // Freeze the decoy CANDIDATE pool per identity (S6). The emitted decoys are ranked over this frozen
+  // snapshot — never the live, growing feed-author set — so cover-set membership is identical across
+  // reconnects AND as new authors arrive. Without it, a newly-arrived author with a smaller keyed hash
+  // displaces a currently-selected decoy, drifting the #p/authors arrays while the real `me` stays
+  // invariant, and a relay intersecting across pool growth could subtract the drift and re-isolate
+  // `me`. Backed by module scope by default (survives the fresh plan closure App.tsx builds per
+  // reconnect) or by `frozenDecoyStore` (survives app restarts). Only called once already eligible
+  // (>= MIN_DECOY_POOL live authors), so the snapshot always holds enough candidates — `me` is never
+  // frozen alone — and the existing cold-start fallbacks (firehose / omit) are untouched.
+  const loadFrozenDecoys = opts.frozenDecoyStore?.load ?? ((me: string) => frozenDecoyPools.get(me));
+  const saveFrozenDecoys =
+    opts.frozenDecoyStore?.save ??
+    ((me: string, decoys: readonly string[]) => {
+      frozenDecoyPools.set(me, decoys);
+    });
+  const frozenCandidatePool = (me: string, live: readonly string[]): readonly string[] => {
+    const existing = loadFrozenDecoys(me);
+    if (existing && existing.length > 0) return existing;
+    // First eligibility: snapshot the first N distinct live authors once and freeze them.
+    const snapshot = live.slice(0, FROZEN_DECOY_POOL_MAX);
+    saveFrozenDecoys(me, snapshot);
+    return snapshot;
+  };
+
   return () => {
     const subs: Subscription[] = [];
 
@@ -218,54 +334,63 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
       subs.push({subId: 'feed', filter: buildFeedFilter(opts.store, overlap, feedLimit)});
     }
 
-    // 2. DMs: only when we know who we are.
+    // 2/3/3b. Identity-scoped subs (DM inbox, self-lists, space-key deliveries) — only when we know
+    //   who we are. Each would otherwise reveal the member's real npub to the relay on the SAME
+    //   connection blind posts are published on, linking real identity to throwaway-key posts (audit
+    //   #1). They share ONE deterministic, per-identity DECOY cover set (audit #1/#19/#25): mixing
+    //   `me` with `me`-keyed decoys drawn from feed authors, stable across reconnects. When too few
+    //   members are known to camouflage, each degrades to a form that still never pins `me`.
     const me = opts.getMyPubkey();
     if (me) {
+      // Eligibility gates on the LIVE pool (cold-start safety: never emit cover, hence never pin
+      // `me`, until >= MIN_DECOY_POOL members are known). The decoys themselves are ranked over the
+      // FROZEN candidate snapshot (S6) so membership can't drift as the live pool grows.
+      const live = cachedDecoyPool(me);
+      const cover =
+        live.length >= MIN_DECOY_POOL && decoyCount > 0
+          ? buildCoverSet(me, frozenCandidatePool(me, live), decoyCount, opts.sample)
+          : null;
+
+      // 2. DMs: gift wraps (kind 1059) tagged `#p == recipient`. Cover-mixed when warm; unscoped
+      //    firehose when cold (leaks nothing about the recipient). RelayClient keeps the bounded
+      //    root sub live for new wraps and backfills older history with short-lived pages.
       const dmFilter: Subscription['filter'] = {kinds: [Kind.GiftWrap], limit: dmPageSize};
       const dmSince = highWaterSince(opts.store, [Kind.GiftWrap], overlap + DM_TIMESTAMP_FUZZ_SECONDS);
-      if (dmSince !== undefined) {
-        dmFilter.since = dmSince;
-      }
-      const pool = cachedDecoyPool(me);
-      if (pool.length >= MIN_DECOY_POOL && decoyCount > 0) {
-        // Vary the decoy count (half..full) so the cover set size isn't a constant either.
-        const jittered = decoyCount - Math.floor(Math.random() * Math.ceil(decoyCount / 2));
-        const decoys = sample(pool, Math.max(1, jittered));
-        // Shuffle so the user's own pubkey isn't always first in the #p list.
-        dmFilter['#p'] = sample([me, ...decoys], decoys.length + 1);
-      }
-      // else: too few members to hide among — leave #p unset (privacy-preserving firehose).
-      // RelayClient keeps the bounded root subscription live for new wraps and backfills older
-      // history with short-lived pages. This preserves privacy and eventual completeness without
-      // dumping the relay's entire mailbox archive onto the JS thread in one burst.
+      if (dmSince !== undefined) dmFilter.since = dmSince;
+      if (cover) dmFilter['#p'] = cover;
       subs.push({
         subId: 'dm',
         filter: dmFilter,
         pagination: {pageSize: dmPageSize, delayMs: dmPageDelayMs},
       });
-    }
 
-    // 3. Self lists: fetch the user's own NIP-51 list events (bookmarks, subscriptions, mutes)
-    //    so they sync from the relay on reconnect.
-    if (me) {
-      subs.push({
-        subId: 'self-lists',
-        filter: {
-          kinds: [Kind.ChannelSubscriptions, Kind.Bookmarks, Kind.MuteList],
-          authors: [me],
-          limit: 10,
-        },
-      });
-    }
+      // 3. Self lists (NIP-51 bookmarks/subscriptions/mutes). `authors == me` leaks the npub, so mix
+      //    in the SAME decoy authors when warm. A decoy's own list events are inert to us — every
+      //    consumer reads them filtered by `authors:[me]` or by the moderator set — and are
+      //    replaceable (per-pubkey), so they never overwrite ours; the limit scales with the author
+      //    count so the user's own lists aren't crowded out. When cover isn't available we OMIT this
+      //    sub rather than leak `me`: a brand-new member has no lists yet, and a cache-cleared member
+      //    re-syncs on the next warm reconnect.
+      if (cover) {
+        subs.push({
+          subId: 'self-lists',
+          filter: {
+            kinds: [Kind.ChannelSubscriptions, Kind.Bookmarks, Kind.MuteList],
+            authors: cover,
+            limit: Math.max(10, cover.length * 5),
+          },
+        });
+      }
 
-    // 3b. Private-space E2E key deliveries (kind 30079) addressed to me: a rotated/delivered space
-    //     key arrives wrapped to my pubkey. Scoped by `#p == me` so the relay only carries my own
-    //     deliveries; AppRuntime.handleIncomingEvent unwraps + stores them. since-bounded so a
-    //     reconnect doesn't re-stream every historical delivery.
-    if (me) {
-      const keyFilter: Subscription['filter'] = {kinds: [Kind.SpaceKeyDelivery], '#p': [me]};
+      // 3b. Private-space E2E key deliveries (kind 30079) addressed to me, `#p == me`. Mix in the
+      //     SAME decoy set when warm — deliveries addressed to decoys are NIP-44-encrypted to THEIR
+      //     keys and simply fail to unwrap here, exactly like DM decoys. When cover isn't available,
+      //     fall back to an unscoped (since-bounded) firehose so a rotated key is never missed and
+      //     `me` is never revealed. since-bounded so a reconnect doesn't re-stream every delivery.
+      const keyFilter: Subscription['filter'] = {kinds: [Kind.SpaceKeyDelivery]};
       const keySince = highWaterSince(opts.store, [Kind.SpaceKeyDelivery], overlap);
       if (keySince !== undefined) keyFilter.since = keySince;
+      if (cover) keyFilter['#p'] = cover;
       subs.push({subId: 'space-keys', filter: keyFilter});
     }
 

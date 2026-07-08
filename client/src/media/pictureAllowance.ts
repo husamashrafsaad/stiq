@@ -11,8 +11,7 @@
  * "Add picture" button can disable when a picture would exceed the remaining allowance.
  */
 import type {SecureStorage} from '../keys/keystore';
-
-const KEY = 'stiq.pictures.spend';
+import {LEGACY_PICTURE_SPEND, pictureSpendKey} from '../app/workspaceKeys';
 
 interface Spend {
   windowStart: number;
@@ -52,20 +51,30 @@ export function setPictureSpendRuntime(spend: Spend): void {
 }
 
 /**
- * Persistent store for a member's picture spend this period. Owned by AppRuntime; loaded at init and
- * incremented whenever a post/comment/message carrying inline pictures is published.
+ * Persistent store for an ACCOUNT's picture spend this period. Owned by AppRuntime; the spend is a
+ * per-npub metered budget, so it is namespaced by the active identity slot and RE-LOADED on every
+ * community/account switch (not just at init) — otherwise the outgoing account's spend would linger in
+ * the module accessor and be attributed to the incoming account. Un-enrolled falls back to the legacy
+ * global key.
  */
 export class PictureAllowanceStore {
+  /** Storage key for the currently-loaded account (repointed by {@link load}). */
+  private key: string = LEGACY_PICTURE_SPEND;
+
   constructor(private readonly storage: SecureStorage | null) {}
 
-  async load(periodHours: number): Promise<void> {
+  async load(periodHours: number, slotId?: string): Promise<void> {
     setPicturePeriodHours(periodHours);
+    this.key = slotId ? pictureSpendKey(slotId) : LEGACY_PICTURE_SPEND;
+    // Reset the in-memory spend to a clean default FIRST, so switching to an account with no stored
+    // spend can never inherit the previous account's `mem` (cross-account leak).
+    mem = {windowStart: 0, spentBytes: 0};
     if (!this.storage) {
       roll(Date.now());
       return;
     }
     try {
-      const raw = await this.storage.getItem(KEY);
+      const raw = await this.storage.getItem(this.key);
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<Spend>;
         mem = {
@@ -74,7 +83,7 @@ export class PictureAllowanceStore {
         };
       }
     } catch {
-      // keep the in-memory default
+      // keep the clean default
     }
     if (roll(Date.now())) await this.persist();
   }
@@ -88,6 +97,6 @@ export class PictureAllowanceStore {
   }
 
   private async persist(): Promise<void> {
-    await this.storage?.setItem(KEY, JSON.stringify(mem));
+    await this.storage?.setItem(this.key, JSON.stringify(mem));
   }
 }

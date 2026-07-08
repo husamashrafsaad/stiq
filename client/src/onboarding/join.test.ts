@@ -5,6 +5,13 @@ const ONION = `ws://${'a'.repeat(56)}.onion`;
 const ISSUER = 'TUlJQklqQU5CZ2tx'; // opaque base64-ish issuer key
 const INVITE = 'STIQ-ABCD-2345-MNPQ';
 const ORG_PUB = 'f'.repeat(64);
+// A structurally-valid 32-byte community key (base64) — parseJoinCode now enforces this width
+// (mirrors decodeCommunityKey), so fixtures must decode to exactly 32 bytes, not just be "base64-ish".
+const CK32 = Buffer.from(new Uint8Array(32).fill(3)).toString('base64');
+// Purpose-specific issuer keys (base64 SPKI) — validated with the same isPlausibleIssuerKey bound as
+// `ik`, so any decodable base64 within the SPKI ceiling round-trips.
+const POST_KEY = Buffer.from('post-issuer-key').toString('base64');
+const READ_KEY = Buffer.from('read-issuer-key').toString('base64');
 
 const FULL: Community = {
   relayUrl: ONION,
@@ -27,7 +34,7 @@ describe('join code', () => {
   });
 
   it('round-trips a v3 join code carrying the shared community key (ck)', () => {
-    const ck = 'Y29tbXVuaXR5LWtleS1iYXNlNjQ=';
+    const ck = CK32;
     const text = encodeJoinCode({community: {...FULL, communityKey: ck}, inviteCode: INVITE});
     const parsed = parseJoinCode(text);
     expect(parsed.ok).toBe(true);
@@ -148,6 +155,78 @@ describe('join code — T8 hardening', () => {
   it('still accepts a well-formed code at the boundary', () => {
     const ok = encodeJoinCode({
       community: {relayUrl: ONION, issuerPublicKey: ISSUER, organizerPubkey: ORG_PUB, name: 'Acme'},
+      inviteCode: INVITE,
+    });
+    expect(parseJoinCode(ok).ok).toBe(true);
+  });
+
+  // #77: ck was previously accepted as any non-empty string; must now match the same 32-byte
+  // width the community key is used at (attribution decryption / NIP-44 conversation key).
+  it('rejects a malformed community key (ck, wrong length)', () => {
+    const shortCk = Buffer.from(new Uint8Array(6).fill(1)).toString('base64');
+    const bad = encodeJoinCode({community: {...FULL, communityKey: shortCk}, inviteCode: INVITE});
+    expect(parseJoinCode(bad).ok).toBe(false);
+  });
+
+  it('rejects a malformed community key (ck, not base64)', () => {
+    const bad = encodeJoinCode({community: {...FULL, communityKey: 'not valid base64 %%%'}, inviteCode: INVITE});
+    expect(parseJoinCode(bad).ok).toBe(false);
+  });
+
+  it('still accepts a well-formed ck at the boundary', () => {
+    const ok = encodeJoinCode({community: {...FULL, communityKey: CK32}, inviteCode: INVITE});
+    expect(parseJoinCode(ok).ok).toBe(true);
+  });
+});
+
+// Token domain separation (#3/#4/#29): the join code carries the organizer's purpose keys pk (K_post)
+// / rk (K_read) so the client can blind posting/read tokens under the right key. Absent ⇒ the draws
+// fall back to the single issuer key, byte-identical to a pre-domain-separation community.
+describe('join code — token domain separation (pk/rk)', () => {
+  it('round-trips the posting + read issuer keys (pk/rk)', () => {
+    const text = encodeJoinCode({
+      community: {...FULL, postIssuerPublicKey: POST_KEY, readIssuerPublicKey: READ_KEY},
+      inviteCode: INVITE,
+    });
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.join.community.postIssuerPublicKey).toBe(POST_KEY);
+      expect(parsed.join.community.readIssuerPublicKey).toBe(READ_KEY);
+    }
+  });
+
+  it('leaves pk/rk undefined when the join code omits them (single-key / legacy)', () => {
+    const text = encodeJoinCode({community: FULL, inviteCode: INVITE});
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.join.community.postIssuerPublicKey).toBeUndefined();
+      expect(parsed.join.community.readIssuerPublicKey).toBeUndefined();
+    }
+  });
+
+  it('rejects a malformed posting issuer key (pk, not base64)', () => {
+    const bad = encodeJoinCode({
+      community: {...FULL, postIssuerPublicKey: 'not valid base64 %%%'},
+      inviteCode: INVITE,
+    });
+    expect(parseJoinCode(bad).ok).toBe(false);
+  });
+
+  it('rejects an oversize read issuer key (rk, past the SPKI ceiling)', () => {
+    // 2732 base64 chars decode to ~2049 bytes, just past the 2048-byte SPKI ceiling — the same bound
+    // isPlausibleIssuerKey enforces on `ik`.
+    const bad = encodeJoinCode({
+      community: {...FULL, readIssuerPublicKey: 'A'.repeat(2732)},
+      inviteCode: INVITE,
+    });
+    expect(parseJoinCode(bad).ok).toBe(false);
+  });
+
+  it('still accepts well-formed pk/rk at the boundary', () => {
+    const ok = encodeJoinCode({
+      community: {...FULL, postIssuerPublicKey: POST_KEY, readIssuerPublicKey: READ_KEY},
       inviteCode: INVITE,
     });
     expect(parseJoinCode(ok).ok).toBe(true);

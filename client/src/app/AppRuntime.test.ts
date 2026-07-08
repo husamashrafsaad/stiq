@@ -3,6 +3,46 @@ import {nip19} from 'nostr-tools';
 import {v2 as nip44} from 'nostr-tools/nip44';
 import {AppRuntime, type AppSnapshot} from './AppRuntime';
 import {InMemorySecureStorage, namespacedSkItem} from '../keys/keystore';
+import {KeyRing} from '../keys/keyRing';
+import {CredentialVault} from '../vault/credentialVault';
+import {communityId} from '../communities/communityStore';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import {
+  LEGACY_SK_ITEM,
+  credTokenKey,
+  credSigKey,
+  identityRelayKey,
+  identityAtKey,
+  displayNameSelfKey,
+  gradientSelfKey,
+  draftsKey,
+  dmSentKey,
+  dmReactionsKey,
+  dmFailedWrapsKey,
+  dmBlocklistKey,
+  sqliteDbKeyItem,
+  eventsCacheKey,
+  outboxKey,
+  displayNameBookKey,
+  gradientBookKey,
+  groupsJoinedKey,
+  spacesEncryptedKey,
+  pictureSpendKey,
+} from './workspaceKeys';
+import {walletStorageKeys} from '../blind/wallet';
+
+/**
+ * InMemorySecureStorage that also records every key ever written, so the M3 wipe-completeness test
+ * can assert that NO namespaced (`stiq.*.<slot>` / `stiq.*.<cid>`) key the app itself wrote survives
+ * a wipe — a future-proof check beyond the explicit per-key assertions.
+ */
+class TrackingSecureStorage extends InMemorySecureStorage {
+  readonly written = new Set<string>();
+  override async setItem(key: string, value: string): Promise<void> {
+    this.written.add(key);
+    await super.setItem(key, value);
+  }
+}
 import {InMemoryEventStore} from '../nostr/store';
 import {Enrollment} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
@@ -145,6 +185,95 @@ describe('AppRuntime lifecycle', () => {
     await jest.runOnlyPendingTimersAsync();
     expect(rt2.getSnapshot().feed.items.some(i => i.content === 'off-critical-path')).toBe(true);
     rt2.dispose();
+  });
+
+  it('wipeAllData clears the vault, community key, every key-ring slot, and legacy pre-silo secrets (findings #8/#10/#18)', async () => {
+    const secure = new InMemorySecureStorage();
+    const runtime = newRuntime(secure);
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+
+    // Seed the classes of secret material the emergency kill switch must destroy.
+    const vault = new CredentialVault(secure);
+    await vault.upsert({host: 'example.com', username: 'u', password: 'p', savedAt: 1});
+    await secure.setItem('stiq.community.key', 'ab'.repeat(32)); // active community key (the WHO secret)
+    await secure.setItem(LEGACY_SK_ITEM, 'cd'.repeat(32)); // a pre-silo raw private key left by migration
+    expect((await new KeyRing(secure).listSlots()).length).toBeGreaterThan(0);
+    expect(await vault.list()).toHaveLength(1);
+
+    await runtime.wipeAllData();
+
+    // Fresh-install state: vault empty, community key gone, all key-ring slots + legacy key gone.
+    expect(await vault.list()).toEqual([]);
+    expect(await secure.getItem('stiq.community.key')).toBeNull();
+    expect(await secure.getItem(LEGACY_SK_ITEM)).toBeNull();
+    expect(await new KeyRing(secure).listSlots()).toEqual([]);
+    expect(runtime.getSnapshot().enrolled).toBe(false);
+    runtime.dispose();
+  });
+
+  it('wipeAllData removes EVERY per-slot / per-community namespaced item — no deanonymising residue (finding M3)', async () => {
+    const secure = new TrackingSecureStorage();
+    const runtime = newRuntime(secure);
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+
+    // The active identity slot + community id the wipe must enumerate (id === communityId(relayUrl)).
+    const slotId = (await new KeyRing(secure).listSlots())[0]!.id;
+    const cid = communityId(community.relayUrl);
+
+    // Seed the LIVE per-account (slot) / per-community namespaced state the enrolled app uses — the
+    // keys the pre-M3 wipe loop skipped (only sk+cred+relay were removed per slot). SecureStorage-backed.
+    // The wallet/outbox/picture-spend are now per-ACCOUNT (slot), joined only by the per-community
+    // PUBLIC layer (event cache DB + name/gradient phonebooks) that stays per-CID by design.
+    const wallet = walletStorageKeys(slotId);
+    const secureNamespaced = [
+      namespacedSkItem(slotId),
+      credTokenKey(slotId),
+      credSigKey(slotId),
+      identityRelayKey(slotId),
+      identityAtKey(slotId),
+      displayNameSelfKey(slotId),
+      gradientSelfKey(slotId),
+      draftsKey(slotId), // plaintext unsent posts
+      dmSentKey(slotId),
+      dmReactionsKey(slotId),
+      dmFailedWrapsKey(slotId),
+      wallet.tokens, // blind-token wallet (bearer secrets) — per account
+      wallet.epoch,
+      wallet.keyfp,
+      outboxKey(slotId), // pending optimistic sends — per account
+      pictureSpendKey(slotId), // picture-allowance spend — per account
+      sqliteDbKeyItem(cid), // per-community PUBLIC layer (kept per-CID)
+      eventsCacheKey(cid),
+      displayNameBookKey(cid),
+      gradientBookKey(cid),
+    ];
+    for (const k of secureNamespaced) await secure.setItem(k, 'sentinel');
+    // AsyncStorage-backed — SecureStorage.removeItem on these would be a SILENT NO-OP (finding M3):
+    const asyncNamespaced = [dmBlocklistKey(slotId), groupsJoinedKey(slotId), spacesEncryptedKey(slotId)];
+    for (const k of asyncNamespaced) await AsyncStorage.setItem(k, 'sentinel');
+
+    await runtime.wipeAllData();
+
+    // Every seeded namespaced item is gone — true fresh-install state, via the correct backend.
+    for (const k of secureNamespaced) {
+      expect(await secure.getItem(k)).toBeNull();
+    }
+    for (const k of asyncNamespaced) {
+      expect(await AsyncStorage.getItem(k)).toBeNull();
+    }
+
+    // Future-proof: NO SecureStorage key the app itself wrote that carries the slot id or community
+    // id may survive (catches any namespaced helper a later change forgets to wipe).
+    for (const k of secure.written) {
+      if (k.includes(slotId) || k.includes(cid)) {
+        expect(await secure.getItem(k)).toBeNull();
+      }
+    }
+    runtime.dispose();
   });
 
   it('feedItemFor resolves a post from the store, for logged/auto-hidden posts + saved embeds', async () => {

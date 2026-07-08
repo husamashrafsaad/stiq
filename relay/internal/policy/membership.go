@@ -86,14 +86,30 @@ func isBlindContentKind(kind int) bool {
 	return ok
 }
 
+// maxTokenPairsPerEvent caps how many DISTINCT per-post tokens the relay will verify for one blind
+// post, bounding RSA-verification CPU per event (finding #73). It sits above any realistic weight-
+// priced cost (an event is already bounded to MaxEventBytes / MaxTagsPerEvent) yet blocks an event
+// that packs the tag budget with distinct tokens purely to burn verifications. Combined with the
+// dedup-before-verify below, a repeated token is verified at most once. (findings #36/#73)
+const maxTokenPairsPerEvent = 256
+
 // Membership replaces the static allow list: a pubkey is accepted only after it binds a
 // valid, unspent credential. The relay never learns which member is behind an npub.
 type Membership struct {
-	issuers   []*rsa.PublicKey
-	store     membership.Store
-	kinds     map[int]struct{}
-	minPoW    int // NIP-13 difficulty required on gift wraps; 0 disables DMs
-	enrollPoW int // NIP-13 difficulty for enroll-mailbox kinds; 0 falls back to minPoW
+	issuers []*rsa.PublicKey
+	// bindingIssuers, when non-empty, is the ONLY key set accepted for a kind-9011 membership
+	// binding, enforcing token domain separation (finding #16). Empty ⇒ handleBinding falls back to
+	// issuers (backward compatible). Set once at construction; never mutated, so it needs no lock.
+	bindingIssuers []*rsa.PublicKey
+	// postingIssuers, when non-empty, is the ONLY key set accepted for a per-post blind token
+	// (handleBlindPost) — the posting half of token domain separation (finding #16), symmetric to
+	// bindingIssuers. Empty ⇒ handleBlindPost falls back to issuers (backward compatible). Set once at
+	// construction; never mutated, so it needs no lock.
+	postingIssuers []*rsa.PublicKey
+	store          membership.Store
+	kinds          map[int]struct{}
+	minPoW         int // NIP-13 difficulty required on gift wraps; 0 disables DMs
+	enrollPoW      int // NIP-13 difficulty for enroll-mailbox kinds; 0 falls back to minPoW
 
 	mu         sync.RWMutex
 	organizers map[string]struct{} // privileged keys exempt from the membership gate; guarded by mu
@@ -119,6 +135,40 @@ func NewMembership(issuers []*rsa.PublicKey, store membership.Store, kinds []int
 		m.kinds[k] = struct{}{}
 	}
 	return m
+}
+
+// SetBindingIssuers restricts kind-9011 membership-binding verification to a DISTINCT key set,
+// separate from the per-post/read/draw token issuers, so a plentiful posting token can no longer be
+// presented as a scarce membership-binding credential (finding #16). An empty/nil set leaves the
+// legacy behaviour (binding verifies against the general issuers). Call once at construction.
+func (m *Membership) SetBindingIssuers(issuers []*rsa.PublicKey) {
+	m.bindingIssuers = issuers
+}
+
+// bindingKeys returns the key set to verify a kind-9011 binding against: the dedicated binding
+// issuers when configured, else the general issuers (backward compatible).
+func (m *Membership) bindingKeys() []*rsa.PublicKey {
+	if len(m.bindingIssuers) > 0 {
+		return m.bindingIssuers
+	}
+	return m.issuers
+}
+
+// SetPostingIssuers restricts per-post blind-token verification (handleBlindPost) to a DISTINCT key
+// set, separate from the membership-binding issuers, so a scarce enrollment credential can no longer
+// be presented as a plentiful posting token and vice-versa (finding #16). An empty/nil set leaves the
+// legacy behaviour (posting verifies against the general issuers). Call once at construction.
+func (m *Membership) SetPostingIssuers(issuers []*rsa.PublicKey) {
+	m.postingIssuers = issuers
+}
+
+// postingKeys returns the key set to verify a per-post blind token against: the dedicated posting
+// issuers when configured, else the general issuers (backward compatible).
+func (m *Membership) postingKeys() []*rsa.PublicKey {
+	if len(m.postingIssuers) > 0 {
+		return m.postingIssuers
+	}
+	return m.issuers
 }
 
 // SetOrganizers marks the given hex pubkeys as privileged: their (permitted-kind) events are
@@ -284,22 +334,37 @@ func (m *Membership) handleBlindPost(event *nostr.Event) (reject bool, msg strin
 	if len(creds) == 0 {
 		return true, "blocked: malformed blind-post token"
 	}
-	// Verify EVERY presented (token, sig) pair — a forged pair ANYWHERE is a hard reject, so an
-	// attacker can't pad `need` with junk. Collect the DISTINCT valid token ids: a token repeated to
-	// fake the count is deduped here, so it can pay for exactly one unit of weight, never N. This
-	// dedup + the all-or-nothing SpendAll below is what makes "pay by size" un-gameable.
-	ids := make([]string, 0, len(creds))
+	// De-duplicate by TokenID BEFORE any RSA verification (findings #36/#73). TokenID is a cheap
+	// sha256 of the token bytes and needs no signature, so a token repeated N times (to fake the
+	// count, or purely to force N expensive RSA-PSS verifications of an already-spent token) collapses
+	// to a single distinct pair here and is verified at most ONCE. Without this, an attacker holding
+	// one valid token could pack ~150 identical copies into each of arbitrarily many distinct events
+	// and burn a full verification per copy before the post-verify spent-set check ever runs.
+	distinct := make([]membership.Credential, 0, len(creds))
 	seen := make(map[string]struct{}, len(creds))
 	for _, cred := range creds {
-		if !membership.VerifyAny(m.issuers, cred) {
-			return true, "blocked: invalid blind-post token"
-		}
 		id := membership.TokenID(cred.Token)
 		if _, dup := seen[id]; dup {
-			continue // the same valid token twice counts once toward the cost
+			continue // the same token twice counts once toward the cost (and is verified once)
 		}
 		seen[id] = struct{}{}
-		ids = append(ids, id)
+		distinct = append(distinct, cred)
+	}
+	// Hard ceiling on distinct tokens verified per event: bounds RSA-verification CPU even for an
+	// attacker with a large real token supply, and sits well above any legitimate weight-priced cost.
+	if len(distinct) > maxTokenPairsPerEvent {
+		return true, fmt.Sprintf("blocked: too many distinct tokens (%d, max %d)", len(distinct), maxTokenPairsPerEvent)
+	}
+	// Verify each DISTINCT (token, sig) pair once — a forged pair ANYWHERE is a hard reject, so an
+	// attacker can't pad `need` with junk. The all-or-nothing SpendAll below plus this dedup is what
+	// makes "pay by size" un-gameable.
+	postingKeys := m.postingKeys()
+	ids := make([]string, 0, len(distinct))
+	for _, cred := range distinct {
+		if !membership.VerifyAny(postingKeys, cred) {
+			return true, "blocked: invalid blind-post token"
+		}
+		ids = append(ids, membership.TokenID(cred.Token))
 	}
 	if len(ids) < need {
 		return true, fmt.Sprintf("blocked: event needs %d tokens, has %d", need, len(ids))
@@ -361,7 +426,9 @@ func (m *Membership) handleBinding(event *nostr.Event) (reject bool, msg string)
 	if !ok {
 		return true, "blocked: malformed membership binding"
 	}
-	if !membership.VerifyAny(m.issuers, cred) {
+	// Verify against the DEDICATED binding issuers when configured (domain separation, finding #16):
+	// a per-post/read/draw token — signed by the general issuer key — must NOT satisfy a binding.
+	if !membership.VerifyAny(m.bindingKeys(), cred) {
 		return true, "blocked: invalid membership credential"
 	}
 	id := membership.TokenID(cred.Token)

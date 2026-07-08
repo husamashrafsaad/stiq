@@ -13,6 +13,41 @@ function makePost(content: string, createdAt: number): Event {
   );
 }
 
+/** A blind post: throwaway-signed and carrying the anti-spam `stiq_token`/`stiq_sig`/`stiq_attr` tags. */
+function makeBlindPost(content: string, createdAt: number): Event {
+  const sk = generateSecretKey();
+  return finalizeEvent(
+    {
+      kind: 1,
+      created_at: createdAt,
+      tags: [
+        ['stiq_token', 'dG9rZW4='],
+        ['stiq_sig', 'c2ln'],
+        ['stiq_attr', 'YXR0cg=='],
+      ],
+      content,
+    },
+    sk,
+  );
+}
+
+/** A transport that exposes torSocket's `openPublishCircuit`, spawning a fresh tracked sibling socket. */
+class IsolatingFakeSocket extends FakeRelaySocket {
+  readonly siblings: FakeRelaySocket[] = [];
+  openPublishCircuit(): FakeRelaySocket {
+    const s = new FakeRelaySocket();
+    this.siblings.push(s);
+    return s;
+  }
+}
+
+/** Circuit isolation is wired but no dedicated circuit can be built right now (Tor momentarily offline). */
+class NullCircuitFakeSocket extends FakeRelaySocket {
+  openPublishCircuit(): null {
+    return null;
+  }
+}
+
 describe('RelayClient', () => {
   it('subscribes to the configured kinds when the socket opens', () => {
     const socket = new FakeRelaySocket();
@@ -252,6 +287,103 @@ describe('RelayClient', () => {
     expect(result.accepted).toBe(false);
     expect(result.message).toMatch(/not a member/);
     expect(store.has(event.id)).toBe(false);
+  });
+
+  // ── Anonymity finding #1: a blind post's EVENT must ride its own Tor circuit, never the socket
+  //    that carries identity-scoped REQs (DM #p:[myNpub], self-lists, group subs). ──
+  it('routes a blind publish over a dedicated sibling circuit, not the shared feed socket', async () => {
+    const socket = new IsolatingFakeSocket();
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(socket, store, {publishTimeoutMs: 1000});
+    socket.simulateOpen(); // the feed subscription (identity-scoped REQs) opens on the shared socket
+    const feedSends = socket.sent.length;
+
+    const event = makeBlindPost('anon note', 5000);
+    const pending = client.publish(event);
+
+    // The EVENT frame must NOT touch the shared (identity) socket.
+    expect(socket.sent.some(s => s.startsWith('["EVENT"'))).toBe(false);
+    expect(socket.sent.length).toBe(feedSends);
+    expect(socket.siblings).toHaveLength(1);
+
+    const sib = socket.siblings[0]!;
+    sib.simulateOpen(); // the dedicated circuit connects → the queued EVENT is sent HERE
+    expect(sib.sent.some(s => s.startsWith('["EVENT"'))).toBe(true);
+
+    sib.emit(JSON.stringify(['OK', event.id, true, 'stored']));
+    const result = await pending;
+
+    expect(result.accepted).toBe(true);
+    expect(store.has(event.id)).toBe(true); // cached optimistically on accept, like the shared path
+    expect(sib.closed).toBe(true); // dedicated circuit torn down after the publish
+  });
+
+  it('publishes a blind post on the shared socket when the transport lacks circuit isolation', async () => {
+    const socket = new FakeRelaySocket(); // plain fake: no openPublishCircuit
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(socket, store, {publishTimeoutMs: 1000});
+    socket.simulateOpen();
+
+    const event = makeBlindPost('anon note', 5000);
+    const pending = client.publish(event);
+    // Falls back to the shared socket (behaviour unchanged when isolation is unavailable).
+    expect(socket.sent.some(s => s.startsWith('["EVENT"'))).toBe(true);
+    socket.emit(JSON.stringify(['OK', event.id, true, 'stored']));
+
+    const result = await pending;
+    expect(result.accepted).toBe(true);
+    expect(store.has(event.id)).toBe(true);
+  });
+
+  it('keeps a normal (non-blind) publish on the shared socket even when isolation is available', async () => {
+    const socket = new IsolatingFakeSocket();
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(socket, store, {publishTimeoutMs: 1000});
+    socket.simulateOpen();
+
+    const event = makePost('hello', 5000); // no stiq_token tag → not a blind post
+    const pending = client.publish(event);
+    expect(socket.siblings).toHaveLength(0); // no dedicated circuit spun up
+    expect(socket.sent.some(s => s.startsWith('["EVENT"'))).toBe(true);
+    socket.emit(JSON.stringify(['OK', event.id, true, 'stored']));
+
+    const result = await pending;
+    expect(result.accepted).toBe(true);
+  });
+
+  it('reports a blind publish as offline (queued, never leaked) when no dedicated circuit can be built', async () => {
+    const socket = new NullCircuitFakeSocket();
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(socket, store, {publishTimeoutMs: 1000});
+    socket.simulateOpen();
+
+    const event = makeBlindPost('anon note', 5000);
+    const result = await client.publish(event);
+
+    expect(result.accepted).toBe(false);
+    expect(result.offline).toBe(true); // caller keeps it queued + retries; does not mark it failed
+    // Crucially, it was never sent on the shared identity socket, and not cached (not accepted).
+    expect(socket.sent.some(s => s.startsWith('["EVENT"'))).toBe(false);
+    expect(store.has(event.id)).toBe(false);
+  });
+
+  it('surfaces a relay rejection on the dedicated circuit as a genuine failure, not a retry', async () => {
+    const socket = new IsolatingFakeSocket();
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(socket, store, {publishTimeoutMs: 1000});
+    socket.simulateOpen();
+
+    const event = makeBlindPost('blocked', 5000);
+    const pending = client.publish(event);
+    const sib = socket.siblings[0]!;
+    sib.simulateOpen();
+    sib.emit(JSON.stringify(['OK', event.id, false, 'blocked: spent token']));
+
+    const result = await pending;
+    expect(result.accepted).toBe(false);
+    expect(result.offline).toBeFalsy(); // a policy rejection is permanent — not an offline retry
+    expect(store.has(event.id)).toBe(false);
+    expect(sib.closed).toBe(true);
   });
 
   it('cooperatively drains inbound frames in bounded JS-thread batches', () => {

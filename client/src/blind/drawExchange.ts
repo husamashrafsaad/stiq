@@ -13,6 +13,13 @@
  * count draws per credential per epoch, WITHOUT learning which member. And because the posting
  * tokens are blind-signed too, the organizer cannot later link a spent token back to this draw.
  *
+ * Token domain separation (#3/#4/#29): the tokens this draw MINTS are blinded under a purpose key —
+ * `postIssuerPublicKey` (K_post) for posting tokens, `readIssuerPublicKey` (K_read) for read tokens
+ * (see `purpose` in DrawOptions) — while the CREDENTIAL that authorizes the draw stays the K_enroll
+ * enrollment credential. So a drawn posting token can never be replayed as a membership binding, and
+ * a posting token can't satisfy the read meter. When the community carries no purpose key (domain
+ * separation off / older join code) both fall back to `issuerPublicKey`, unchanged from before.
+ *
  * RELIABILITY over Tor (the whole point of the wallet is that it refills invisibly): the draw runs
  * right after a relay (re)connect — a laggy moment where a fresh onion circuit can be slow to open
  * or drop a frame. A single one-shot round-trip therefore fails often enough that a well-meaning
@@ -69,6 +76,18 @@ export interface DrawOptions {
   connect: () => RelaySocket;
   /** Parsed community — MUST carry `organizerPubkey` (mailbox) and `issuerPublicKey`. */
   community: Community;
+  /**
+   * Which purpose this draw mints (token domain separation, #3/#4/#29). Defaults to `'post'`.
+   *   • 'post' → tokens are blinded under the community's `postIssuerPublicKey` (K_post) and the
+   *     request carries `purpose:'post'`; the organizer signs them with K_post so the relay accepts
+   *     them on the per-post path but a binding never does.
+   *   • 'read' → tokens are blinded under `readIssuerPublicKey` (K_read) and the request carries
+   *     `purpose:'read'`; the organizer signs them with K_read for the read meter (spent at kind 9026,
+   *     see ../blind/readUnlock).
+   * When the community lacks the purpose key (domain separation off / older code), BOTH fall back to
+   * `issuerPublicKey`, so a single-key deployment draws byte-identically to before.
+   */
+  purpose?: 'post' | 'read';
   /** The client blind-RSA (blind/finalize). */
   blindRsa: BlindRsaClient;
   /** The member's enrollment credential (proves membership without revealing the npub). */
@@ -92,11 +111,15 @@ export type DrawResult =
   | {ok: false; error: string; timedOut?: boolean};
 
 interface DrawRequestPayload {
-  credToken: string; // base64 — membership credential
+  credToken: string; // base64 — membership credential (K_enroll; UNCHANGED by domain separation)
   credSig: string; // base64
   epoch: number;
   blinded: string[]; // base64 blinded tokens
   replyPubkey: string; // hex — where the organizer addresses the response
+  // Which issuer key the organizer signs the batch under (token domain separation, #3/#4/#29):
+  // 'read' → K_read, anything else (incl. absent) → K_post. Older organizers ignore this field and
+  // sign with the single issuer key, matching the client's fallback blinding.
+  purpose?: 'post' | 'read';
 }
 
 interface DrawResponsePayload {
@@ -157,11 +180,22 @@ function capFromResponse(data: DrawResponsePayload): number | null {
 /** Blind `count` tokens and mine one signed draw request; reused verbatim by every attempt. */
 async function prepareSession(opts: DrawOptions, organizerPubkey: string): Promise<DrawSession> {
   const {community, credential, epoch, count, blindRsa, powDifficulty} = opts;
+  const purpose: 'post' | 'read' = opts.purpose ?? 'post';
+
+  // Token domain separation (#3/#4/#29): blind each token under the issuer key the organizer will
+  // sign it with, so the returned blind signature verifies under that key. Posting tokens → K_post,
+  // read tokens → K_read; when the community carries no purpose key (domain separation off / older
+  // code) BOTH fall back to `issuerPublicKey`, so the blinding is byte-identical to the single-key
+  // deployment. The MEMBERSHIP CREDENTIAL below is presented verbatim (K_enroll) regardless.
+  const tokenIssuerKey =
+    purpose === 'read'
+      ? community.readIssuerPublicKey ?? community.issuerPublicKey
+      : community.postIssuerPublicKey ?? community.issuerPublicKey;
 
   // Blind `count` fresh tokens, keeping each blinding state so we can unblind the responses.
   const items: BlindItem[] = [];
   for (let i = 0; i < count; i++) {
-    items.push(await blindRsa.blind(community.issuerPublicKey, randomBytes(TOKEN_BYTES)));
+    items.push(await blindRsa.blind(tokenIssuerKey, randomBytes(TOKEN_BYTES)));
   }
 
   // Throwaway mailbox keys — never the posting npub. The reply key is reused across attempts so a
@@ -176,6 +210,7 @@ async function prepareSession(opts: DrawOptions, organizerPubkey: string): Promi
     epoch,
     blinded: items.map(it => bytesToBase64(it.blinded)),
     replyPubkey,
+    purpose,
   };
   const reqConvKey = nip44.utils.getConversationKey(reqSk, organizerPubkey);
   const now = Math.floor(Date.now() / 1000);

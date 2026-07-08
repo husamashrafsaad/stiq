@@ -9,8 +9,11 @@ package main
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"flag"
@@ -20,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,7 +36,7 @@ var persistFile string
 // persistStore is the serialised shape written to disk.
 type persistStore struct {
 	Invites []InviteEntry `json:"invites"`
-	SignLog  []SignEntry   `json:"signingLog"`
+	SignLog []SignEntry   `json:"signingLog"`
 }
 
 // loadState reads the JSON state file into the global slices. Non-fatal on missing/corrupt file.
@@ -81,6 +85,10 @@ type InviteEntry struct {
 	Code      string `json:"code"`
 	CreatedAt string `json:"created_at"`
 	Used      bool   `json:"used"`
+	// RequestHash is the sha256 of the blinded credential request that consumed this invite. It makes
+	// signing idempotent: retrying the exact request re-signs (deterministically) without minting a
+	// second credential, while a DIFFERENT request against a used invite is refused. (finding #14)
+	RequestHash string `json:"request_hash,omitempty"`
 }
 
 type SignEntry struct {
@@ -142,13 +150,29 @@ func handleInvites(w http.ResponseWriter, r *http.Request) {
 	jsonOK(w, invites)
 }
 
+// signLimiter bounds how fast this dashboard will blind-sign, defense-in-depth on top of the auth
+// gate and per-invite consumption (finding #14): a hard ceiling so a foothold with the operator
+// token still can't drive the key at machine speed.
+var signLimiter = &rateLimiter{max: 60, window: time.Minute}
+
+// requestHash is the sha256 hex of the blinded credential-request bytes (the idempotency key).
+func requestHash(blinded []byte) string {
+	sum := sha256.Sum256(blinded)
+	return hex.EncodeToString(sum[:])
+}
+
 func handleSign(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		jsonErr(w, http.StatusMethodNotAllowed, "POST only")
 		return
 	}
+	if !signLimiter.allow() {
+		jsonErr(w, http.StatusTooManyRequests, "signing rate limit reached, slow down")
+		return
+	}
 	var body struct {
 		RequestCode string `json:"request_code"`
+		InviteCode  string `json:"invite_code"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "invalid JSON")
@@ -165,9 +189,62 @@ func handleSign(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "request code: invalid base64")
 		return
 	}
+	// Bind every signature to consuming exactly one invite (finding #14): without this, /api/sign was
+	// an unlimited blind-signing oracle that minted membership credentials / posting tokens without
+	// ever spending an invite, so "one invite per member" was never enforced. This mirrors the Node
+	// dashboard's issueInviteCredential path.
+	inviteCode := strings.TrimSpace(body.InviteCode)
+	if inviteCode == "" {
+		jsonErr(w, http.StatusBadRequest, "invite code required: each signature must consume one invite")
+		return
+	}
+	hash := requestHash(blinded)
+
+	mu.Lock()
+	idx := -1
+	for i := range invites {
+		if invites[i].Code == inviteCode {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		mu.Unlock()
+		jsonErr(w, http.StatusNotFound, "invite code not found")
+		return
+	}
+	reservedNow := false
+	if invites[idx].Used {
+		// A used invite may only be re-signed for the SAME blinded request (a lost-response retry);
+		// a different request is an attempt to mint a second credential from one invite.
+		if invites[idx].RequestHash != hash {
+			mu.Unlock()
+			jsonErr(w, http.StatusConflict, "invite code already used")
+			return
+		}
+		// Same request → deterministically re-sign below (BlindSign is a raw RSA op), no double spend.
+	} else {
+		// Reserve synchronously so two different requests can't both observe an unused invite.
+		invites[idx].Used = true
+		invites[idx].RequestHash = hash
+		saveState()
+		reservedNow = true
+	}
+	mu.Unlock()
 
 	sig, err := issuer.BlindSign(blinded)
 	if err != nil {
+		// A signer failure must not brick a previously-unused invite: roll back only our own
+		// reservation from this call.
+		if reservedNow {
+			mu.Lock()
+			if idx < len(invites) && invites[idx].Code == inviteCode && invites[idx].RequestHash == hash {
+				invites[idx].Used = false
+				invites[idx].RequestHash = ""
+				saveState()
+			}
+			mu.Unlock()
+		}
 		jsonErr(w, http.StatusInternalServerError, "signing failed: "+err.Error())
 		return
 	}
@@ -191,6 +268,50 @@ func handleSign(w http.ResponseWriter, r *http.Request) {
 	mu.Unlock()
 
 	jsonOK(w, map[string]string{"response_code": respCode})
+}
+
+// rateLimiter is a tiny global sliding-window limiter (window/max) for the signing endpoint.
+type rateLimiter struct {
+	mu     sync.Mutex
+	hits   []time.Time
+	max    int
+	window time.Duration
+}
+
+func (rl *rateLimiter) allow() bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	now := time.Now()
+	cutoff := now.Add(-rl.window)
+	kept := rl.hits[:0]
+	for _, t := range rl.hits {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	rl.hits = kept
+	if rl.max > 0 && len(rl.hits) >= rl.max {
+		return false
+	}
+	rl.hits = append(rl.hits, now)
+	return true
+}
+
+// requireOrganizerAuth wraps h with HTTP Basic Auth against token (username ignored). Constant-time
+// compare so a co-located process can't recover the token by timing. Every route — including the
+// dashboard HTML — is gated, so a local process without the token can't reach the signing oracle.
+// (finding #14)
+func requireOrganizerAuth(token string, h http.HandlerFunc) http.HandlerFunc {
+	want := []byte(token)
+	return func(w http.ResponseWriter, r *http.Request) {
+		_, pass, ok := r.BasicAuth()
+		if !ok || subtle.ConstantTimeCompare([]byte(pass), want) != 1 {
+			w.Header().Set("WWW-Authenticate", `Basic realm="stiq organizer"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		h(w, r)
+	}
 }
 
 func handleLog(w http.ResponseWriter, r *http.Request) {
@@ -266,8 +387,12 @@ label.lbl{font-size:10px;color:#555;letter-spacing:.8px;display:block;margin-bot
     <h2>Sign member request</h2>
     <p style="color:#666;font-size:13px;margin-bottom:8px">
       After the member enters their invite code in the app, they get a <em>request code</em>.
-      Paste it here, sign it, then send the response code back.
+      Enter the invite code you gave them and paste the request code, sign it, then send the
+      response code back. Each signature consumes exactly one invite.
     </p>
+    <label class="lbl">INVITE CODE YOU GAVE THIS MEMBER</label>
+    <input id="inviteInput" type="text" placeholder="STIQ-XXXX-YYYY"
+      style="width:100%;background:#0e0e0e;border:1px solid #222;border-radius:6px;color:#f2f2f2;font-size:13px;font-family:monospace;letter-spacing:1px;padding:10px 12px;outline:none">
     <label class="lbl">MEMBER&apos;S REQUEST CODE</label>
     <textarea id="reqInput" rows="4" placeholder="stiq:cred-req:1;..."></textarea>
     <div class="row" style="margin-top:10px;align-items:center">
@@ -330,15 +455,17 @@ async function refreshInvites() {
 }
 
 async function signRequest() {
-  var req  = document.getElementById('reqInput').value.trim();
-  var msg  = document.getElementById('signMsg');
-  var out  = document.getElementById('respOut');
-  var hint = document.getElementById('copyHint');
+  var req    = document.getElementById('reqInput').value.trim();
+  var invite = document.getElementById('inviteInput').value.trim();
+  var msg    = document.getElementById('signMsg');
+  var out    = document.getElementById('respOut');
+  var hint   = document.getElementById('copyHint');
   out.textContent  = '';
   hint.textContent = '';
+  if (!invite) { msg.innerHTML = '<span class="err">Enter the invite code first.</span>'; return; }
   if (!req) { msg.innerHTML = '<span class="err">Paste a request code first.</span>'; return; }
   msg.innerHTML = '<span style="color:#555">Signing...</span>';
-  var data = await api('/api/sign', 'POST', {request_code: req});
+  var data = await api('/api/sign', 'POST', {request_code: req, invite_code: invite});
   if (data.error) { msg.innerHTML = '<span class="err">' + data.error + '</span>'; return; }
   msg.innerHTML = '<span class="ok">Signed.</span>';
   out.textContent  = data.response_code;
@@ -400,18 +527,47 @@ func main() {
 	sk := loadPrivateKey(*keyPath)
 	issuer = membership.NewIssuer(sk)
 	loadState()
-	log.Printf("stiq organizer dashboard → http://localhost:%d (state: %s)", *port, persistFile)
 
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	// The dashboard exposes the issuer key via /api/sign; loopback binding is NOT a trust boundary
+	// against other local processes (the relay + mailbox share this host), so require an operator
+	// token and fail CLOSED without one. STIQ_ORGANIZER_INSECURE=1 is an explicit opt-out for a
+	// genuinely isolated offline signing box. (finding #14)
+	token := os.Getenv("STIQ_ORGANIZER_TOKEN")
+	insecure := os.Getenv("STIQ_ORGANIZER_INSECURE") == "1"
+	if token == "" && !insecure {
+		log.Fatal("refusing to start unauthenticated: set STIQ_ORGANIZER_TOKEN to a strong secret " +
+			"(or STIQ_ORGANIZER_INSECURE=1 for a genuinely isolated offline box)")
+	}
+	guard := func(h http.HandlerFunc) http.HandlerFunc {
+		if token == "" {
+			return h // explicit insecure/offline mode
+		}
+		return requireOrganizerAuth(token, h)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", guard(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = fmt.Fprint(w, dashboardHTML)
-	})
-	http.HandleFunc("/api/invites", handleInvites)
-	http.HandleFunc("/api/sign", handleSign)
-	http.HandleFunc("/api/log", handleLog)
+	}))
+	mux.HandleFunc("/api/invites", guard(handleInvites))
+	mux.HandleFunc("/api/sign", guard(handleSign))
+	mux.HandleFunc("/api/log", guard(handleLog))
+
+	authNote := "token-gated"
+	if token == "" {
+		authNote = "UNAUTHENTICATED (STIQ_ORGANIZER_INSECURE=1)"
+	}
+	log.Printf("stiq organizer dashboard → http://localhost:%d (state: %s, %s)", *port, persistFile, authNote)
 
 	addr := fmt.Sprintf("127.0.0.1:%d", *port)
-	if err := http.ListenAndServe(addr, nil); err != nil {
+	server := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	if err := server.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
 }

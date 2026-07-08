@@ -2,7 +2,9 @@ package policy
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,10 +13,23 @@ import (
 
 const orgPK = "organizer-pubkey"
 
+// appDataSeq gives each appData event a strictly-increasing CreatedAt, mirroring a real organizer
+// that republishes config with a newer timestamp each time. Without this the replay/monotonicity
+// guard (finding #17) would treat two zero-CreatedAt events as non-superseding and ignore the second.
+var appDataSeq nostr.Timestamp
+
 func appData(pubkey, d string, content string, tags ...nostr.Tag) *nostr.Event {
 	all := nostr.Tags{nostr.Tag{"d", d}}
 	all = append(all, tags...)
-	return &nostr.Event{Kind: KindAppData, PubKey: pubkey, Tags: all, Content: content}
+	appDataSeq++
+	return &nostr.Event{Kind: KindAppData, PubKey: pubkey, Tags: all, Content: content, CreatedAt: appDataSeq}
+}
+
+// appDataAt builds an organizer config event with an explicit CreatedAt (for replay-ordering tests).
+func appDataAt(pubkey, d, content string, createdAt nostr.Timestamp) *nostr.Event {
+	e := appData(pubkey, d, content)
+	e.CreatedAt = createdAt
+	return e
 }
 
 // fakeMember is a test MemberInfo: bind times keyed by pubkey. A pubkey absent from the map
@@ -24,6 +39,41 @@ type fakeMember struct{ boundAt map[string]int64 }
 func (f fakeMember) BoundAt(pubkey string) (int64, bool) {
 	ts, ok := f.boundAt[pubkey]
 	return ts, ok
+}
+
+// TestConcurrentConfigApplyOrderMatchesRecord: when several distinct-newer configs for the same `d`
+// are applied concurrently, the config left live on policy must be the NEWEST one — apply order must
+// track record order. Before the fix, applyIfNewer recorded the version under mu but ran apply()
+// outside it, so two goroutines could record E1→E2 yet apply E2→E1, leaving live policy stale
+// relative to `applied`. applyMu now serializes compare-record-apply. (finding S7)
+func TestConcurrentConfigApplyOrderMatchesRecord(t *testing.T) {
+	const rounds = 20
+	const n = 64
+	for r := 0; r < rounds; r++ {
+		h := NewConfigHolder([]string{orgPK})
+		events := make([]*nostr.Event, n)
+		for i := 0; i < n; i++ {
+			// Encode CreatedAt into mailbox_per_min so the winning config is identifiable. Distinct
+			// CreatedAt values mean id tie-breaks never matter here.
+			events[i] = appDataAt(orgPK, dLimits, fmt.Sprintf(`{"mailbox_per_min":%d}`, 1000+i), nostr.Timestamp(1000+i))
+		}
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func(ev *nostr.Event) {
+				defer wg.Done()
+				<-start
+				h.applyIfNewer(ev, dLimits)
+			}(events[i])
+		}
+		close(start)
+		wg.Wait()
+
+		if got := h.Limits().MailboxPerMin; got != 1000+n-1 {
+			t.Fatalf("round %d: live policy is stale — MailboxPerMin=%d, want %d (apply order must match record order)", r, got, 1000+n-1)
+		}
+	}
 }
 
 func TestRosterFromOrganizer(t *testing.T) {
@@ -114,6 +164,35 @@ func TestMailboxCapsParsedFromPublishedLimits(t *testing.T) {
 	}
 	if l := h.Limits(); l.MailboxPerMin != 0 || l.MailboxPerConnPerMin != 0 {
 		t.Fatalf("explicit 0 must disable the caps, got %+v", l)
+	}
+}
+
+// TestConfigReplayIgnored: a captured OLDER organizer-signed config event, rebroadcast by anyone,
+// must NOT revert the live policy root to the stale version (finding #17).
+func TestConfigReplayIgnored(t *testing.T) {
+	h := NewConfigHolder([]string{orgPK})
+	// Organizer tightens the mailbox cap at t=200.
+	newer := appDataAt(orgPK, dLimits, `{"mailbox_per_min":30}`, 200)
+	if reject, msg := h.RejectEvent(context.Background(), newer); reject {
+		t.Fatalf("newer limits rejected: %s", msg)
+	}
+	if got := h.Limits().MailboxPerMin; got != 30 {
+		t.Fatalf("expected tightened cap 30, got %d", got)
+	}
+	// An adversary replays a captured OLDER limits event (t=100) that loosened the cap.
+	stale := appDataAt(orgPK, dLimits, `{"mailbox_per_min":9999}`, 100)
+	if reject, _ := h.RejectEvent(context.Background(), stale); reject {
+		t.Fatal("stale event should be admitted as an event but ignored for policy, not rejected")
+	}
+	if got := h.Limits().MailboxPerMin; got != 30 {
+		t.Fatalf("replayed older config reverted the live policy: MailboxPerMin=%d, want 30", got)
+	}
+	// A genuinely newer republish (t=300) still applies.
+	if reject, _ := h.RejectEvent(context.Background(), appDataAt(orgPK, dLimits, `{"mailbox_per_min":45}`, 300)); reject {
+		t.Fatal("newer republish rejected")
+	}
+	if got := h.Limits().MailboxPerMin; got != 45 {
+		t.Fatalf("newer republish not applied: MailboxPerMin=%d, want 45", got)
 	}
 }
 

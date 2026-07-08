@@ -14,11 +14,12 @@
  */
 import {AppRuntime} from './AppRuntime';
 import {InMemorySecureStorage} from '../keys/keystore';
+import {KeyRing} from '../keys/keyRing';
 import {InMemoryEventStore, SwappableEventStore, type EventStore} from '../nostr/store';
 import {Enrollment, type Session} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
 import {communityId} from '../communities/communityStore';
-import {EpochWallet} from '../blind/wallet';
+import {EpochWallet, walletKeyFingerprint} from '../blind/wallet';
 import {getActiveCommunityKey as moduleActiveKey} from '../blind/communityKey';
 import type {Community} from '../onboarding/community';
 import type {TagPolicy} from '../feed/tagPolicy';
@@ -91,9 +92,28 @@ function newSiloRuntime() {
 
 const isBlind = (e: Event): boolean => e.tags.some(t => t[0] === 'stiq_token' && !!t[1]);
 
-/** Seed the ACTIVE community's wallet (namespaced by cid after the silo split). */
+// Every test community here shares the same issuer key 'aXNz', so a seeded wallet must carry the
+// matching posting-key fingerprint — exactly as a real draw (runtime.drawTokens → wallet.add) stamps
+// it — or the runtime's key-siloed wallet would treat the tokens as unknown-provenance and discard them.
+const ISSUER_FP = walletKeyFingerprint('aXNz');
+
+/**
+ * Resolve the slot whose wallet the runtime will spend from. These tests always seed a community's
+ * wallet right AFTER making it active (fresh enroll or switch), so target the ACTIVE account's slot —
+ * which, after a same-community re-join, is the NEW account, not the first-match slot. Falls back to a
+ * first-match-by-cid when nothing is active yet.
+ */
+async function slotIdFor(secure: InMemorySecureStorage, relayUrl: string): Promise<string> {
+  const ring = new KeyRing(secure);
+  const active = await ring.getActiveSlotId();
+  if (active) return active;
+  const cid = communityId(relayUrl);
+  return (await ring.listSlots()).find(s => communityId(s.relayUrl) === cid)?.id ?? cid;
+}
+
+/** Seed a community's wallet (namespaced by its ACCOUNT slot after the per-account silo split). */
 async function seedWalletFor(secure: InMemorySecureStorage, relayUrl: string, n = 5): Promise<void> {
-  const wallet = new EpochWallet(secure, communityId(relayUrl));
+  const wallet = new EpochWallet(secure, await slotIdFor(secure, relayUrl), ISSUER_FP);
   const tokens = Array.from({length: n}, () => ({token: new Uint8Array(32), sig: new Uint8Array(32)}));
   await wallet.add(0, tokens);
 }
@@ -257,8 +277,9 @@ describe('empty wallet never blocks a post — transparent on-demand token draw'
     let drawCalls = 0;
     const {runtime, published} = runtimeWithDraw(secure => async () => {
       drawCalls++;
-      // Mimic the host topping up the ACTIVE community's wallet over Tor.
-      await new EpochWallet(secure, communityId(RELAY_A)).add(0, [{token: new Uint8Array(32), sig: new Uint8Array(32)}]);
+      // Mimic the host topping up the ACTIVE account's wallet over Tor (stamped under the issuer key).
+      const sid = (await new KeyRing(secure).getActiveSlotId()) ?? communityId(RELAY_A);
+      await new EpochWallet(secure, sid, ISSUER_FP).add(0, [{token: new Uint8Array(32), sig: new Uint8Array(32)}]);
       return true;
     });
     await runtime.init();
@@ -279,7 +300,8 @@ describe('empty wallet never blocks a post — transparent on-demand token draw'
     let drawCalls = 0;
     const {runtime, published} = runtimeWithDraw(secure => async () => {
       drawCalls++;
-      await new EpochWallet(secure, communityId(RELAY_A)).add(0, [{token: new Uint8Array(32), sig: new Uint8Array(32)}]);
+      const sid = (await new KeyRing(secure).getActiveSlotId()) ?? communityId(RELAY_A);
+      await new EpochWallet(secure, sid, ISSUER_FP).add(0, [{token: new Uint8Array(32), sig: new Uint8Array(32)}]);
       return true;
     });
     await runtime.init();

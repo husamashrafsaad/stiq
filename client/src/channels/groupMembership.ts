@@ -15,13 +15,14 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {LEGACY_GROUPS_JOINED, groupsJoinedKey} from '../app/workspaceKeys';
 
-// The joined-group set is per community (a group id belongs to one community's relay). `cid` is the
-// active community id; omitting it targets the legacy global key (pre-silo / un-enrolled).
-const keyFor = (cid?: string): string => (cid ? groupsJoinedKey(cid) : LEGACY_GROUPS_JOINED);
+// The joined-group set is per ACCOUNT (identity slot): NIP-29 membership is bound to one npub, so two
+// accounts in the same community keep independent joined-group sets. `slotId` is the active slot id;
+// omitting it targets the legacy global key (pre-silo / un-enrolled).
+const keyFor = (slotId?: string): string => (slotId ? groupsJoinedKey(slotId) : LEGACY_GROUPS_JOINED);
 
-export async function loadJoinedGroups(cid?: string): Promise<string[]> {
+export async function loadJoinedGroups(slotId?: string): Promise<string[]> {
   try {
-    const raw = await AsyncStorage.getItem(keyFor(cid));
+    const raw = await AsyncStorage.getItem(keyFor(slotId));
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
@@ -30,9 +31,9 @@ export async function loadJoinedGroups(cid?: string): Promise<string[]> {
   }
 }
 
-export async function saveJoinedGroups(ids: string[], cid?: string): Promise<void> {
+export async function saveJoinedGroups(ids: string[], slotId?: string): Promise<void> {
   try {
-    await AsyncStorage.setItem(keyFor(cid), JSON.stringify([...new Set(ids)]));
+    await AsyncStorage.setItem(keyFor(slotId), JSON.stringify([...new Set(ids)]));
   } catch {
     // best effort
   }

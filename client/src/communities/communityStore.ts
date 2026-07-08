@@ -46,6 +46,16 @@ export interface EnrolledCommunity {
    * Tor manager wiring (see ../tor/onionAuth deriveOnionAuth / getActiveOnionAuth).
    */
   onionAuthKey?: string;
+  /**
+   * Purpose-specific issuer public keys (base64 SPKI) for token domain separation (#3/#4/#29),
+   * carried by the join code's `pk`/`rk` when the organizer runs distinct keys. `postIssuerPublicKey`
+   * (K_post) signs per-post tokens; `readIssuerPublicKey` (K_read) signs read-unlock tokens; the
+   * enrollment credential stays under `issuerPublicKey` (K_enroll). Persisted per community so the
+   * token draw (see AppRuntime.drawTokens → drawExchange) blinds under the right key after a switch.
+   * Absent ⇒ the draw falls back to `issuerPublicKey`, byte-identical to the single-key deployment.
+   */
+  postIssuerPublicKey?: string;
+  readIssuerPublicKey?: string;
   /** Tag policy set by the organizer (embedded in the join code; updated live via kind-30078). */
   tagPolicy?: TagPolicy;
   /** Organizer-defined post labels (updated live via kind-30078 d=stiq:labels). */
@@ -110,6 +120,8 @@ export function toEnrolledCommunity(c: Community): EnrolledCommunity {
   if (c.organizerLabel !== undefined) out.organizerLabel = c.organizerLabel;
   if (c.communityKey !== undefined) out.communityKey = c.communityKey;
   if (c.onionAuthKey !== undefined) out.onionAuthKey = c.onionAuthKey;
+  if (c.postIssuerPublicKey !== undefined) out.postIssuerPublicKey = c.postIssuerPublicKey;
+  if (c.readIssuerPublicKey !== undefined) out.readIssuerPublicKey = c.readIssuerPublicKey;
   if (c.tagPolicy !== undefined) out.tagPolicy = c.tagPolicy;
   return out;
 }

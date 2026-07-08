@@ -1,9 +1,18 @@
 import {PinVault, webcryptoSha256, type HashFn} from './pin';
+import {PinAttemptLimiter, FREE_ATTEMPTS} from './attemptLimiter';
 import {InMemorySecureStorage} from '../keys/keystore';
+import {bytesToHex} from '../util/hex';
 
 // Deterministic identity "hash" keeps the vault-logic tests fast and independent of
 // WebCrypto. A separate test exercises the real default hash.
 const identityHash: HashFn = async data => data;
+
+function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
 
 describe('PinVault', () => {
   it('classifies the standard, duress, and invalid PINs', async () => {
@@ -44,6 +53,87 @@ describe('PinVault', () => {
     expect(await vault.verify('4321')).toBe('standard');
     expect(await vault.verify('8888')).toBe('duress');
     expect(await vault.verify('0000')).toBe('invalid');
+  });
+
+  it('the production default (no injected hash) seals + verifies with the slow scrypt KDF', async () => {
+    const storage = new InMemorySecureStorage();
+    const vault = new PinVault(storage); // real scryptPinKdf default
+    await vault.setPins('2468');
+    expect(await vault.isConfigured()).toBe(true);
+    expect((await storage.getItem('stiq.pin.standard'))!.startsWith('scrypt1:')).toBe(true);
+    expect(await vault.verify('2468')).toBe('standard');
+    expect(await vault.verify('1357')).toBe('invalid');
+  }, 20_000);
+
+  // --- Slow-KDF migration (finding #20): an old single-SHA-256 blob is upgraded on first entry ---
+
+  it('accepts a legacy single-SHA-256 blob and re-seals it to the scheme-tagged KDF format', async () => {
+    const storage = new InMemorySecureStorage();
+    // Reconstruct exactly what an OLD build stored: `saltHex:sha256(salt||pin)Hex` (2 parts, no tag).
+    const salt = new Uint8Array(16).fill(7);
+    const pin = '1234';
+    const legacyDigest = await webcryptoSha256(concatBytes(salt, new TextEncoder().encode(pin)));
+    await storage.setItem('stiq.pin.standard', `${bytesToHex(salt)}:${bytesToHex(legacyDigest)}`);
+
+    // Inject the fast hash so the re-seal doesn't run real scrypt; legacy verification always uses SHA-256.
+    const vault = new PinVault(storage, webcryptoSha256);
+    expect(await vault.verify('1234')).toBe('standard');
+
+    // The stored blob is now the scheme-tagged format …
+    const upgraded = await storage.getItem('stiq.pin.standard');
+    expect(upgraded!.startsWith('scrypt1:')).toBe(true);
+    expect(upgraded!.split(':')).toHaveLength(3);
+
+    // … and it still verifies after a fresh read from storage (cache dropped).
+    vault.forgetCached();
+    expect(await vault.verify('1234')).toBe('standard');
+    expect(await vault.verify('0000')).toBe('invalid');
+  });
+
+  // --- Attempt lockout (finding #21) enforced inside verify via the injected limiter ---
+
+  it('locks out after too many wrong PINs and rejects even the correct PIN until the window lifts', async () => {
+    let now = 0;
+    const storage = new InMemorySecureStorage();
+    const limiter = new PinAttemptLimiter(storage, () => now);
+    const vault = new PinVault(storage, identityHash, limiter);
+    await vault.setPins('1234', '9999');
+
+    // Burn through the free allowance and trip the first lockout window.
+    for (let i = 0; i <= FREE_ATTEMPTS; i++) {
+      expect(await vault.verify('0000')).toBe('invalid');
+    }
+    // The correct PIN is rejected WITHOUT being checked while locked out.
+    expect(await vault.verify('1234')).toBe('invalid');
+
+    // After the window elapses, the correct PIN works again and clears the counter.
+    now += 60 * 60 * 1000;
+    expect(await vault.verify('1234')).toBe('standard');
+    expect(await vault.verify('1234')).toBe('standard'); // still fine (no residual lockout)
+  });
+
+  it('still fires the DURESS PIN while locked out — brute-force lockout must NOT disable the panic wipe (M2)', async () => {
+    let now = 0;
+    const storage = new InMemorySecureStorage();
+    const limiter = new PinAttemptLimiter(storage, () => now);
+    const vault = new PinVault(storage, identityHash, limiter);
+    await vault.setPins('1234', '9999');
+
+    // A seized device routinely accrues wrong guesses — burn the free allowance and trip the lockout.
+    for (let i = 0; i <= FREE_ATTEMPTS; i++) {
+      expect(await vault.verify('0000')).toBe('invalid');
+    }
+    expect(await limiter.isLockedOut()).toBe(true);
+
+    // The STANDARD PIN stays gated by the lockout (rejected without unlocking) …
+    expect(await vault.verify('1234')).toBe('invalid');
+    // … but the DURESS PIN MUST still classify as 'duress' so LockController runs performDuressWipe.
+    expect(await vault.verify('9999')).toBe('duress');
+
+    // Evaluating duress did NOT advance/clear the limiter: the window is still active (no counter
+    // reset, no accidental standard unlock as a side effect of the coercion path).
+    expect(await limiter.isLockedOut()).toBe(true);
+    expect(await vault.verify('1234')).toBe('invalid');
   });
 
   // --- Session cache (audit item 8): fewer keystore reads, no probing an absent duress slot ---

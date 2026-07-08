@@ -40,3 +40,16 @@ func isScoped(filter nostr.Filter) bool {
 	}
 	return len(filter.Tags["e"]) > 0
 }
+
+// RequireScopedCount is a khatru RejectCountFilter hook. NIP-45 COUNT bypasses the REQ MaxLimit cap
+// and walks the whole matching index, so an unscoped COUNT is both an O(N) full-scan and an exact
+// enumeration oracle (community size via kind-0, total notes via kind-1, etc.) that the REQ scoping
+// rules explicitly forbid. Reads are unauthenticated, so every COUNT must name at least one author,
+// id, or tag; a fully-unscoped count is rejected regardless of kind. Registered ALONGSIDE
+// RequireScopedDiscovery + RequireScopedGroupQuery on RejectCountFilter. (finding #39)
+func RequireScopedCount(_ context.Context, filter nostr.Filter) (reject bool, msg string) {
+	if len(filter.Authors) > 0 || len(filter.IDs) > 0 || len(filter.Tags) > 0 {
+		return false, ""
+	}
+	return true, "blocked: count queries must specify an author, id, or tag"
+}

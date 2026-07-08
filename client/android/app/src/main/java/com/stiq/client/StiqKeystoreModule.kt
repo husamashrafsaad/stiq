@@ -21,9 +21,20 @@ import java.util.concurrent.Executors
 /**
  * StiqKeystore — AES-256-GCM encrypted key-value store backed by Android Keystore.
  *
- * The AES key never leaves the hardware security module (StrongBox when available,
- * TEE otherwise). Each value is encrypted with a fresh 12-byte random IV; the
- * ciphertext+IV is stored as a Base64 string in the app's private files directory.
+ * The AES master key is generated inside the hardware security module and is non-exportable — it is
+ * StrongBox-backed (a dedicated tamper-resistant secure element) when the device has one, falling
+ * back to the TEE otherwise (see getOrCreateKey). Each value is encrypted with a fresh 12-byte random
+ * IV; the ciphertext+IV is stored as a Base64 string in the app's private files directory.
+ *
+ * SCOPE OF PROTECTION (security finding #7): the master key is bound to the hardware, NOT to
+ * user-authentication or device-unlock. It deliberately does NOT set setUserAuthenticationRequired /
+ * setUnlockedDeviceRequired, because the headless background-sync task (src/background/syncTask.ts)
+ * must decrypt the SQLCipher cache key and the identity pubkey to sync DMs while the screen is
+ * locked — a per-operation biometric prompt or an unlocked-device requirement would break that. The
+ * user-facing gate is therefore the app-level PIN/biometric lock + duress wipe (src/lock, src/vault),
+ * not a CryptoObject bound to this key. Fully binding key access to user-auth would require splitting
+ * this into two keys (a background-usable key for the cache/bridge secrets and an auth-bound key for
+ * the identity signing secret) — a larger change tracked as a follow-up.
  *
  * This satisfies the JS SecureStorage interface:
  *   setItem(key, value) / getItem(key) / removeItem(key)
@@ -59,7 +70,23 @@ class StiqKeystoreModule(private val reactContext: ReactApplicationContext) :
             return ((ks.getEntry(KEYSTORE_ALIAS, null) as KeyStore.SecretKeyEntry).secretKey)
                 .also { cachedKey = it }
         }
-        val spec = KeyGenParameterSpec.Builder(
+        // Prefer a StrongBox-backed key (dedicated tamper-resistant secure element, API 28+) when the
+        // device has one, but fall back to a TEE-backed key if StrongBox is unavailable or rejects the
+        // spec — so key creation never bricks on the many devices without StrongBox.
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            try {
+                return generateMasterKey(useStrongBox = true).also { cachedKey = it }
+            } catch (_: Exception) {
+                // StrongBoxUnavailableException or a device-specific StrongBox failure: clean up any
+                // partial alias so the fallback generateKey() isn't blocked by a duplicate.
+                try { ks.deleteEntry(KEYSTORE_ALIAS) } catch (_: Exception) { }
+            }
+        }
+        return generateMasterKey(useStrongBox = false).also { cachedKey = it }
+    }
+
+    private fun generateMasterKey(useStrongBox: Boolean): SecretKey {
+        val builder = KeyGenParameterSpec.Builder(
             KEYSTORE_ALIAS,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
         )
@@ -67,10 +94,12 @@ class StiqKeystoreModule(private val reactContext: ReactApplicationContext) :
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
             .setKeySize(256)
             .setRandomizedEncryptionRequired(true)
-            .build()
+        if (useStrongBox && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            builder.setIsStrongBoxBacked(true)
+        }
         val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-        kg.init(spec)
-        return kg.generateKey().also { cachedKey = it }
+        kg.init(builder.build())
+        return kg.generateKey()
     }
 
     @ReactMethod

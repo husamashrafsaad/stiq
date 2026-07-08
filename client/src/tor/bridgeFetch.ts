@@ -16,6 +16,14 @@
  * This is a clearnet HTTPS call made BEFORE Tor is up — it fetches bridge addresses only,
  * never touches the relay or exposes user content. This is the same bootstrap pattern Tor
  * Browser uses (moat protocol, tor-browser-spec §3.3).
+ *
+ * RESIDUAL EXPOSURE (audit #50): the DIRECT and GitHub hops are NOT domain-fronted, so their
+ * destination CDN (and any on-path observer) sees the device's real IP fetching Tor bridge lists —
+ * a Tor/STIQ-bootstrap signal outside Tor. Only the CDN77-fronted moat hop hides the destination
+ * behind an unrelated SNI/Host. When the user has explicitly selected a censored/bridged connection
+ * mode, pass `{frontedOnly: true}` so ONLY the fronted hop is used and the bootstrap intent is never
+ * revealed to the direct/GitHub destinations. (Even the fronted hop still exposes the real IP to the
+ * fronting CDN; this matches Tor Browser's moat posture and is the accepted tradeoff.)
  */
 import type {TransportType} from './types';
 
@@ -115,35 +123,54 @@ async function fetchGithubObfs4Bridges(timeoutMs: number): Promise<string[]> {
   throw lastErr ?? new Error('github: all obfs4 mirrors failed');
 }
 
+/** Tuning for a bridge fetch. */
+export interface FetchBridgesOptions {
+  /**
+   * Use ONLY the domain-fronted moat hop — skip the non-fronted direct and GitHub hops so the
+   * device's real IP never reveals Tor-bootstrap intent to those destinations (audit #50). Set this
+   * when the user has selected a censored/bridged connection mode, where hiding bootstrap intent
+   * matters more than the extra reachability the direct/GitHub fallbacks buy.
+   */
+  frontedOnly?: boolean;
+}
+
 /**
  * Fetch fresh bridge lines for the given transport from the Tor Project moat API,
  * falling back to a GitHub-hosted bridge collector when moat is blocked.
  * Defaults to WebTunnel — the preferred transport, whose bridges rotate and are not shipped
  * in the binary. Returns an empty array if all sources fail (caller falls back to the
  * bundled bridge set). Times out per attempt so a slow network doesn't block the retry cycle.
+ *
+ * With `frontedOnly`, only the CDN77-fronted moat hop is attempted, so the non-fronted direct and
+ * GitHub hops never expose the real IP's Tor-bootstrap intent (audit #50).
  */
 export async function fetchFreshBridges(
   transport: TransportType = 'webtunnel',
+  opts: FetchBridgesOptions = {},
 ): Promise<string[]> {
   const body = moatBody(transport);
 
-  // 1. Direct
-  try {
-    return await moatPost(MOAT_DIRECT, body, 15_000);
-  } catch {
-    // blocked or slow — try domain-fronted
+  // 1. Direct — NON-fronted, exposes real IP + bootstrap intent to bridges.torproject.org. Skipped
+  //    in frontedOnly mode.
+  if (!opts.frontedOnly) {
+    try {
+      return await moatPost(MOAT_DIRECT, body, 15_000);
+    } catch {
+      // blocked or slow — try domain-fronted
+    }
   }
 
-  // 2. Domain-fronted via CDN77 (Host header routes to bridges.torproject.org)
+  // 2. Domain-fronted via CDN77 (Host header routes to bridges.torproject.org). The only hop that
+  //    hides the destination, so it is always tried.
   try {
     return await moatPost(MOAT_FRONTED, body, 15_000, 'bridges.torproject.org');
   } catch {
     // both moat endpoints failed
   }
 
-  // 3. GitHub bridge collector — only for obfs4 (WebTunnel lines in that repo use
-  //    RFC 3849 anonymised IPs and cannot be used directly)
-  if (transport === 'obfs4') {
+  // 3. GitHub bridge collector — only for obfs4 (WebTunnel lines in that repo use RFC 3849
+  //    anonymised IPs and cannot be used directly). NON-fronted, so skipped in frontedOnly mode.
+  if (transport === 'obfs4' && !opts.frontedOnly) {
     try {
       return await fetchGithubObfs4Bridges(10_000);
     } catch {

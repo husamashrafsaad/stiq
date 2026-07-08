@@ -7,7 +7,7 @@
 import React, {useId, useMemo} from 'react';
 import {StyleSheet, View, type StyleProp, type ViewStyle} from 'react-native';
 import Svg, {ClipPath, Defs, LinearGradient, Polygon, RadialGradient, Rect, Stop} from 'react-native-svg';
-import {gradientFromSeed, normalizeHex, type GradientSpec} from '../media/gradient';
+import {gradientFromSeed, normalizeHex, radialFocus, type GradientSpec} from '../media/gradient';
 import {colors} from './theme';
 
 /**
@@ -143,8 +143,9 @@ export const GradientAvatar = React.memo(function GradientAvatar({
   const cx = size / 2;
   const cy = size / 2;
 
+  const focus = radialFocus(spec.angle);
   const gradientDef = spec.type === 'radial' ? (
-    <RadialGradient id={gid} cx="0.3" cy="0.28" r="1.0" fx="0.3" fy="0.28">
+    <RadialGradient id={gid} cx={focus.x} cy={focus.y} r="1.0" fx={focus.x} fy={focus.y}>
       {stops}
     </RadialGradient>
   ) : (

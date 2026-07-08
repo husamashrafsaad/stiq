@@ -21,7 +21,9 @@
  *    than crash or render ciphertext.
  *
  * This module is PURE (no React). Persistence uses an injected SecureStorage (set once at app init
- * via {@link setSpaceKeyStorage}; tests inject an InMemorySecureStorage).
+ * via {@link setSpaceKeyStorage}; tests inject an InMemorySecureStorage) and is namespaced PER
+ * ACCOUNT (identity slot) via {@link setSpaceKeyNamespace} — set in lock-step with the active slot so
+ * an account that never joined a space can never decrypt it, and re-pointed on every account switch.
  */
 import {generateSecretKey, getPublicKey} from 'nostr-tools/pure';
 import type {Event} from 'nostr-tools/pure';
@@ -223,19 +225,39 @@ export function parseKeyFragment(fragment: string): {key: Uint8Array; epoch: num
  */
 let _storage: SecureStorage | null = null;
 
+// The active ACCOUNT (identity slot) whose space keys these functions read/write. Empty string ⇒ the
+// legacy un-namespaced layout (pre-silo / un-enrolled), preserved for backward-compat + the migration
+// source. Set via setSpaceKeyNamespace in lock-step with the active slot (AppRuntime.rebuildIdentity).
+let _namespace = '';
+
 /** Wire the secure storage used for space keys (app init). Idempotent. */
 export function setSpaceKeyStorage(storage: SecureStorage | null): void {
   _storage = storage;
 }
 
-/** The storage-key namespace for a single space's epoch key. */
-function spaceKeyItem(spaceId: string, epoch: number): string {
-  return `spacekey:${spaceId}:${epoch}`;
+/**
+ * Bind the account (identity slot) whose space keys are read/written. Pass the active slot id on init
+ * and on every community/account switch; `undefined` (un-enrolled) falls back to the legacy global
+ * layout. Space keys are secrets bound to one membership, so namespacing them per slot stops one
+ * account from decrypting a private space another account joined.
+ */
+export function setSpaceKeyNamespace(slotId: string | undefined): void {
+  _namespace = slotId ?? '';
 }
 
-/** The storage-key under which the highest-known epoch for a space is tracked. */
+/** Storage-key prefix for the active account namespace (`<slotId>:`), or '' for the legacy layout. */
+function nsPrefix(): string {
+  return _namespace ? `${_namespace}:` : '';
+}
+
+/** The storage-key namespace for a single space's epoch key (per active account). */
+function spaceKeyItem(spaceId: string, epoch: number): string {
+  return `spacekey:${nsPrefix()}${spaceId}:${epoch}`;
+}
+
+/** The storage-key under which the highest-known epoch for a space is tracked (per active account). */
 function spaceEpochItem(spaceId: string): string {
-  return `spacekey:${spaceId}:epoch`;
+  return `spacekey:${nsPrefix()}${spaceId}:epoch`;
 }
 
 /**
@@ -289,6 +311,74 @@ async function readEpoch(spaceId: string): Promise<number> {
 /** Whether ANY key is known for a space (i.e. the viewer can decrypt at least one epoch). */
 export async function hasSpaceKey(spaceId: string): Promise<boolean> {
   return (await readEpoch(spaceId)) >= 0;
+}
+
+// ── namespace migration / wipe (raw-key, storage-injected — used off the hot path) ──────────────
+//
+// These build the storage keys directly (not via the module `_namespace`) so the migration and the
+// leave/duress wipe can target a specific account namespace without disturbing the active one.
+
+/** The legacy (un-namespaced) or per-slot storage keys for one space's epoch, computed directly. */
+function rawSpaceKeyItem(namespace: string, spaceId: string, epoch: number): string {
+  return `spacekey:${namespace ? `${namespace}:` : ''}${spaceId}:${epoch}`;
+}
+function rawSpaceEpochItem(namespace: string, spaceId: string): string {
+  return `spacekey:${namespace ? `${namespace}:` : ''}${spaceId}:epoch`;
+}
+
+/**
+ * Copy the legacy GLOBAL (un-namespaced) space keys for `spaceIds` into account `slotId`'s namespace,
+ * skip-if-present so it's idempotent and never clobbers a newer per-slot key. Best-effort: a single
+ * unreadable entry is skipped. Used by the per-slot migration so an existing member keeps decrypting
+ * every private space after the keys move from global → per-account storage. No-op without storage.
+ */
+export async function migrateSpaceKeysToSlot(
+  storage: SecureStorage,
+  slotId: string,
+  spaceIds: Iterable<string>,
+): Promise<void> {
+  for (const spaceId of new Set(spaceIds)) {
+    try {
+      const topRaw = await storage.getItem(rawSpaceEpochItem('', spaceId));
+      const top = topRaw === null ? -1 : Number(topRaw);
+      if (!Number.isInteger(top) || top < 0) continue;
+      for (let e = 0; e <= top; e++) {
+        const from = rawSpaceKeyItem('', spaceId, e);
+        const to = rawSpaceKeyItem(slotId, spaceId, e);
+        if ((await storage.getItem(to)) !== null) continue;
+        const hex = await storage.getItem(from);
+        if (hex !== null) await storage.setItem(to, hex);
+      }
+      const epochTo = rawSpaceEpochItem(slotId, spaceId);
+      if ((await storage.getItem(epochTo)) === null) await storage.setItem(epochTo, String(top));
+    } catch {
+      // best effort — a space that fails to migrate is simply re-keyed on the next invite/delivery
+    }
+  }
+}
+
+/**
+ * Wipe account `slotId`'s stored keys for `spaceIds` (leave / duress). Best-effort per key. Callers
+ * pass the account's known space ids (its joined-groups ∪ encrypted-spaces sets) since SecureStorage
+ * cannot be enumerated. No-op without storage.
+ */
+export async function clearSpaceKeysForSlot(
+  storage: SecureStorage,
+  slotId: string,
+  spaceIds: Iterable<string>,
+): Promise<void> {
+  for (const spaceId of new Set(spaceIds)) {
+    try {
+      const topRaw = await storage.getItem(rawSpaceEpochItem(slotId, spaceId));
+      const top = topRaw === null ? -1 : Number(topRaw);
+      if (Number.isInteger(top) && top >= 0) {
+        for (let e = 0; e <= top; e++) await storage.removeItem(rawSpaceKeyItem(slotId, spaceId, e));
+      }
+      await storage.removeItem(rawSpaceEpochItem(slotId, spaceId));
+    } catch {
+      // best effort — keep wiping the rest
+    }
+  }
 }
 
 // ── base64 / base64url codecs (pure, no Buffer) ────────────────────────────────────────────────

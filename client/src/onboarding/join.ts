@@ -23,6 +23,7 @@ import {isOnionWsUrl} from '../util/onion';
 import type {Community} from './community';
 import {isValidAuthKeyBase32} from '../tor/onionAuth';
 import {encodeTagPolicy, parseTagPolicy} from '../feed/tagPolicy';
+import {decodeCommunityKey} from '../blind/communityKey';
 
 export const JOIN_PREFIX = 'stiq:join:';
 export const JOIN_VERSION = 1;
@@ -40,8 +41,11 @@ const MAX_ISSUER_KEY_BYTES = 2048; // decoded SPKI DER (RSA-4096 ≈ 550B; gener
 const MAX_LABEL_LEN = 200; // community name / organizer label shown in the UI
 const HEX64_RE = /^[0-9a-f]{64}$/i; // Nostr pubkey: 32 bytes, lower/upper hex
 
-/** A plausibly-shaped issuer key: decodes as base64 and is within the SPKI size ceiling. */
-function isPlausibleIssuerKey(b64: string): boolean {
+/**
+ * A plausibly-shaped issuer key: decodes as base64 and is within the SPKI size ceiling.
+ * Exported so the sibling community-code parser (./community) can mirror the same bound.
+ */
+export function isPlausibleIssuerKey(b64: string): boolean {
   try {
     const bytes = base64ToBytes(b64);
     return bytes.length > 0 && bytes.length <= MAX_ISSUER_KEY_BYTES;
@@ -83,6 +87,12 @@ interface JoinJson {
   /** Shared Tor v3 onion client-auth key (base32) — reach credential for an auth-gated relay onion
    *  (lever 2). Absent for a public onion. */
   oa?: string;
+  /** Posting-token issuer public key (K_post, base64 SPKI) — token domain separation (#3/#4/#29).
+   *  Absent when the organizer runs a single issuer key. */
+  pk?: string;
+  /** Read-token issuer public key (K_read, base64 SPKI) — read half of token domain separation.
+   *  Absent when the organizer runs a single issuer key. */
+  rk?: string;
 }
 
 interface TextCodec {
@@ -132,6 +142,14 @@ export function encodeJoinCode(j: JoinCode): string {
   }
   if (j.community.onionAuthKey) {
     json.oa = j.community.onionAuthKey;
+  }
+  // Purpose-specific issuer keys (token domain separation, #3/#4/#29). Emitted only when present so
+  // a single-issuer-key community's code is byte-identical to before.
+  if (j.community.postIssuerPublicKey) {
+    json.pk = j.community.postIssuerPublicKey;
+  }
+  if (j.community.readIssuerPublicKey) {
+    json.rk = j.community.readIssuerPublicKey;
   }
   const b64 = bytesToBase64(utf8Encode(JSON.stringify(json)));
   return `${JOIN_PREFIX}${JOIN_VERSION}:${toBase64Url(b64)}`;
@@ -209,12 +227,32 @@ export function parseJoinCode(text: string): JoinResult {
     if (policy) community.tagPolicy = policy;
   }
   // Shared community key (base64) — lets the member attribute blind posts (relay stays blind).
+  // Mirrors the oa check below: must decode to exactly the expected 32-byte key width.
   if (typeof json.ck === 'string' && json.ck) {
+    if (!decodeCommunityKey(json.ck)) {
+      return err('join code community key is malformed');
+    }
     community.communityKey = json.ck;
   }
   // Shared onion client-auth key (base32) — reach credential for an auth-gated relay onion.
   if (typeof json.oa === 'string' && isValidAuthKeyBase32(json.oa)) {
     community.onionAuthKey = json.oa;
+  }
+  // Purpose-specific issuer keys (token domain separation, #3/#4/#29). Validated with the SAME bound
+  // as `ik` (isPlausibleIssuerKey) and rejected when malformed, so a crafted code can't smuggle a bad
+  // key into the blind-RSA import. Absent ⇒ the token draws fall back to `issuerPublicKey`, so an
+  // older code (or a single-issuer-key community) behaves exactly as today.
+  if (typeof json.pk === 'string' && json.pk) {
+    if (!isPlausibleIssuerKey(json.pk)) {
+      return err('join code posting issuer key is malformed');
+    }
+    community.postIssuerPublicKey = json.pk;
+  }
+  if (typeof json.rk === 'string' && json.rk) {
+    if (!isPlausibleIssuerKey(json.rk)) {
+      return err('join code read issuer key is malformed');
+    }
+    community.readIssuerPublicKey = json.rk;
   }
   return {ok: true, join: {community, inviteCode}};
 }

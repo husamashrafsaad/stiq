@@ -136,11 +136,41 @@ describe('runReadUnlock', () => {
     await tick();
 
     const {subId, request} = readSent(socket);
-    socket.emitEvent(subId, craftResponse(org.sk, request, {key: Uint8Array.of(1, 2, 3)}).event);
+    // Matching epoch so the wrong-length check (not the epoch check) is what fires here.
+    socket.emitEvent(subId, craftResponse(org.sk, request, {key: Uint8Array.of(1, 2, 3), epoch: 1}).event);
 
     const result = await resultP;
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error).toContain('wrong-length');
+  });
+
+  it('rejects a key returned for the wrong epoch (#47)', async () => {
+    const org = organizer();
+    const socket = new FakeRelaySocket();
+    const epochKey = mintContentKey();
+
+    const resultP = runReadUnlock({
+      connect: () => socket,
+      attempts: 1,
+      organizerPubkey: org.pub,
+      token: readToken,
+      epoch: 5,
+      powDifficulty: 0,
+      timeoutMs: 5_000,
+    });
+
+    await tick();
+    socket.simulateOpen();
+    await tick();
+
+    const {subId, request} = readSent(socket);
+    // A well-formed key, but addressed to a DIFFERENT epoch than requested — must not be cached
+    // under the requested epoch.
+    socket.emitEvent(subId, craftResponse(org.sk, request, {key: epochKey, epoch: 9}).event);
+
+    const result = await resultP;
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain('wrong epoch');
   });
 
   it('fails with no organizer mailbox', async () => {

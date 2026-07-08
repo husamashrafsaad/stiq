@@ -27,6 +27,7 @@ import {
   clearCachedBridges,
 } from '../tor/bridgeCache';
 import {fetchFreshBridges} from '../tor/bridgeFetch';
+import {TorSettingsStore, getTorConnectionPrefs, inferCustomTransport} from '../tor/torSettings';
 import {createTorRelaySocket} from '../nostr/torSocket';
 import {RelayClient} from '../nostr/RelayClient';
 import {createFeedAndDmPlan} from '../nostr/subscriptionPlan';
@@ -128,8 +129,20 @@ export async function runBackgroundSync(): Promise<void> {
     }
 
     if (!connected && remaining() > 10_000) {
-      // Cold cascade (abbreviated — skip GitHub fallback to stay under the wall)
-      const webtunnel = await fetchFreshBridges('webtunnel');
+      // Cold cascade (abbreviated — skip GitHub fallback to stay under the wall). On a censored/
+      // bridged preset, fetch the bridge list through the domain-fronted hop only so this task never
+      // reveals Tor-bootstrap intent from the real IP to a non-fronted destination (audit #50). The
+      // headless JS context starts with default prefs, so load the persisted choice first.
+      if (secureStorage) {
+        await new TorSettingsStore(secureStorage).load();
+      }
+      const prefs = getTorConnectionPrefs();
+      const frontedOnly =
+        prefs.mode === 'bridges' ||
+        prefs.mode === 'reach' ||
+        (prefs.mode === 'custom' &&
+          (prefs.preferredTransport ?? inferCustomTransport(prefs)) !== 'direct');
+      const webtunnel = await fetchFreshBridges('webtunnel', {frontedOnly});
       if (webtunnel.length > 0) {
         const state = await manager.connect({
           transport: 'webtunnel',

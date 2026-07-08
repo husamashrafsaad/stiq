@@ -12,18 +12,22 @@ import (
 )
 
 // DefaultAllowedKinds are the event kinds the relay accepts from bound members:
-//   0 (profile), 1 (posts/NIP-22 comments), 7 (votes), 40/41/42 (NIP-28 channels, §3.7),
-//   1111 (NIP-22 comments), 1984 (reports),
-//   1018/1068 (NIP-88 polls), 1311 (NIP-53 live chat), 10000 (NIP-51 mute list / owner block
-//   list), 10003 (NIP-51 bookmark list / saved posts), 10009 (NIP-51 channel subscriptions),
-//   30023 (NIP-23 long-form),
-//   30023 (NIP-23 long-form), 30078 (NIP-78 organizer moderation config + tag policy), 30311
-//   (NIP-53 live activity / channel), 30079 (private-space E2E key delivery, PLAN.md §8 — an
-//   addressable, member-published NIP-44-wrapped key handoff; the relay only ever sees ciphertext).
+//
+//	0 (profile), 1 (posts/NIP-22 comments), 7 (votes), 40/41/42 (NIP-28 channels, §3.7),
+//	1111 (NIP-22 comments), 1984 (reports),
+//	1018/1068 (NIP-88 polls), 1311 (NIP-53 live chat), 10000 (NIP-51 mute list / owner block
+//	list), 10003 (NIP-51 bookmark list / saved posts), 10009 (NIP-51 channel subscriptions),
+//	30023 (NIP-23 long-form),
+//	30023 (NIP-23 long-form), 30078 (NIP-78 organizer moderation config + tag policy), 30311
+//	(NIP-53 live activity / channel), 30079 (private-space E2E key delivery, PLAN.md §8 — an
+//	addressable, member-published NIP-44-wrapped key handoff; the relay only ever sees ciphertext).
+//
 // NIP-29 relay-managed groups: 9/11/12 (group chat/threads), 9000-9007 + 9021/9022 (group
-//   management), 39000-39003 (relay-generated group state). Membership/role enforcement is
-//   applied by policy.GroupGuard; the 39000-39003 state is written only by the relay itself
-//   (the guard rejects member-submitted state), so allow-listing them here is safe.
+//
+//	management), 39000-39003 (relay-generated group state). Membership/role enforcement is
+//	applied by policy.GroupGuard; the 39000-39003 state is written only by the relay itself
+//	(the guard rejects member-submitted state), so allow-listing them here is safe.
+//
 // kind 1059 (DM gift wrap) goes through the PoW path, not this list. The membership-binding
 // kind is handled separately.
 // DefaultMaxEventBytes and DefaultMaxTagsPerEvent are the content-neutral weight caps applied
@@ -41,6 +45,7 @@ var DefaultAllowedKinds = []int{
 	9000, 9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9009, 9021, 9022,
 	39000, 39001, 39002, 39003, 39004, 39005,
 }
+
 // NOTE: voice kinds 1222/1244 are allow-listed here so bound members may publish them, but the
 // ConfigHolder gate rejects them unless the organizer's limits policy sets allow_voice=true.
 
@@ -50,7 +55,26 @@ type Config struct {
 	// PEM-encoded RSA issuer public keys (PLAN.md §3.3). A member's credential must verify
 	// under one of these. Multiple keys support issuer-key rotation.
 	IssuerPublicKeys []string `json:"issuer_public_keys"`
-	AllowedKinds     []int    `json:"allowed_kinds"`
+	// BindingIssuerPublicKeys, when non-empty, are the ONLY keys accepted for a kind-9011 membership
+	// binding — the scarce, invite-gated enrollment credential. This enforces token domain separation
+	// (finding #16): posting/read/draw tokens are minted far more liberally than enrollment
+	// credentials, and because a bare RSA-PSS credential carries no type/context, the relay cannot
+	// otherwise tell them apart — so a plentiful posting token would double as a membership-binding
+	// credential (Sybil / ban-evasion). Empty ⇒ fall back to IssuerPublicKeys (backward compatible);
+	// this only closes the hole once the ORGANIZER signs enrollment credentials under a DISTINCT key
+	// whose public half is supplied here. See the cross-layer note in the audit for findings #3/#4.
+	BindingIssuerPublicKeys []string `json:"binding_issuer_public_keys"`
+	// PostingIssuerPublicKeys, when non-empty, are the ONLY keys accepted for a per-post blind token
+	// (handleBlindPost). This is the posting half of token domain separation (finding #16), symmetric
+	// to BindingIssuerPublicKeys: once the organizer mints posting/read/draw tokens under a key that is
+	// DISTINCT from the scarce enrollment credential, supplying its public half here verifies posting
+	// tokens against ONLY it. Empty ⇒ fall back to IssuerPublicKeys (backward compatible; the default).
+	// Providing this field is the relay half of the domain-sep rollout; it is a no-op until the
+	// organizer signs posting tokens under a separate key, so the intended flag flip no longer forces
+	// operators to REPURPOSE issuer_public_keys (which would brick every existing bound member's
+	// posting/binding). See the cross-layer note for findings #3/#4/#16.
+	PostingIssuerPublicKeys []string `json:"posting_issuer_public_keys"`
+	AllowedKinds            []int    `json:"allowed_kinds"`
 	// OrganizerPubkeys are the hex Nostr pubkeys of the community organizer(s) (PLAN.md §3.4).
 	// Their kind-30078 `stiq:` config events (moderator roster + rate-limit policy) are the
 	// relay's moderation trust root; they are also exempt from the membership gate.
@@ -98,6 +122,14 @@ type Config struct {
 	// before — so it is a deliberate clients-first flip, enabled only once the community's apps
 	// blind-post all content (the current client already does). NOT auto-defaulted.
 	BlindRequired bool `json:"blind_required"`
+	// PrivateGroupReadAuth turns on read enforcement for NIP-29 groups marked `private` (finding
+	// #38). When false (the default) the `private` flag is metadata only — the relay CANNOT enforce
+	// member-only reads because it runs no NIP-42 AUTH and thus can't identify the querier, so private
+	// content must be protected by client-side encryption. When true, the relay requires a querier of
+	// a private group's content kinds to be an AUTHENTICATED member (NIP-42), rejecting others.
+	// SHIPS DARK: enabling it REQUIRES clients to implement NIP-42 AUTH, or their private-group reads
+	// break — a deliberate, coordinated clients-first flip (see the cross-layer note for finding #38).
+	PrivateGroupReadAuth bool `json:"private_group_read_auth"`
 	// SafeBrowsingAPIKey enables the relay-proxied Google Safe Browsing reputation endpoint
 	// (POST /safebrowsing). Empty disables it. Clients send only 4-byte URL-hash prefixes; the
 	// relay forwards them to Google over Tor's SOCKS port (STIQ_TOR_SOCKS, default
@@ -130,7 +162,20 @@ func Load(path string) (Config, error) {
 	return c, nil
 }
 
-// ParseIssuerKeys decodes the PEM-encoded issuer public keys into RSA keys.
+// minIssuerModulusBits is the smallest RSA modulus the relay will trust as an issuer key. The
+// issuer keys are the SOLE trust root for every blind-token and credential verification, so a
+// downgraded/undersized key silently weakens the entire unforgeability guarantee. 2048 bits is the
+// current floor for RSA blind signatures.
+const minIssuerModulusBits = 2048
+
+// standardRSAExponent is the only public exponent the relay accepts. A non-standard exponent
+// (e=1, or small e=3-class values) enables small-exponent forgery attacks; F4 is universal for
+// blind-RSA issuance, so anything else signals a malformed or malicious key.
+const standardRSAExponent = 65537
+
+// ParseIssuerKeys decodes the PEM-encoded issuer public keys into RSA keys, rejecting any key whose
+// modulus is below minIssuerModulusBits or whose exponent is not the standard F4 (65537), so a weak
+// or downgraded issuer key can never be deployed silently. (finding #71)
 func ParseIssuerKeys(pems []string) ([]*rsa.PublicKey, error) {
 	keys := make([]*rsa.PublicKey, 0, len(pems))
 	for i, p := range pems {
@@ -145,6 +190,12 @@ func ParseIssuerKeys(pems []string) ([]*rsa.PublicKey, error) {
 		rsaPub, ok := pub.(*rsa.PublicKey)
 		if !ok {
 			return nil, fmt.Errorf("issuer key %d: not an RSA key", i)
+		}
+		if bits := rsaPub.N.BitLen(); bits < minIssuerModulusBits {
+			return nil, fmt.Errorf("issuer key %d: modulus is %d bits; refusing weak issuer key below %d bits", i, bits, minIssuerModulusBits)
+		}
+		if rsaPub.E != standardRSAExponent {
+			return nil, fmt.Errorf("issuer key %d: public exponent is %d; only the standard %d (F4) is accepted", i, rsaPub.E, standardRSAExponent)
 		}
 		keys = append(keys, rsaPub)
 	}

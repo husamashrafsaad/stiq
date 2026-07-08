@@ -48,12 +48,21 @@ class StiqWebProxyModule(reactContext: ReactApplicationContext) :
             return
         }
         try {
-            // Only a proxy rule — NO addDirect(), so nothing falls back to clearnet. Loopback
-            // is excluded so the proxy connection itself isn't recursively proxied.
+            // Only a proxy rule — NO addDirect(), so nothing falls back to clearnet. And crucially NO
+            // loopback bypass, which takes two parts (audit #24):
+            //   1. We add no 127.0.0.1/localhost addBypassRule, so nothing is explicitly excluded.
+            //   2. removeImplicitRules() strips WebView's DEFAULT implicit bypass of loopback /
+            //      localhost / link-local (Chromium's "<-loopback>" token). WITHOUT it those hosts are
+            //      still sent DIRECT, so an in-page fetch('http://127.0.0.1:…') could reach and
+            //      port-scan device-local services. (It needs only the base PROXY_OVERRIDE feature
+            //      checked above — unlike setReverseBypassEnabled, which needs PROXY_OVERRIDE_REVERSE_BYPASS.)
+            // With both, loopback subresource requests go to the Tor HTTP proxy, which refuses to connect
+            // to a loopback/private address, so they fail closed. The WebView's own connection to the Tor
+            // port at $host:$port is the proxy TRANSPORT (governed by the proxy rule, not the bypass
+            // list), so it keeps working.
             val config = ProxyConfig.Builder()
                 .addProxyRule("$host:$port")
-                .addBypassRule("127.0.0.1")
-                .addBypassRule("localhost")
+                .removeImplicitRules()
                 .build()
             ProxyController.getInstance().setProxyOverride(config, { it.run() }) {
                 promise.resolve(true)

@@ -21,20 +21,21 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {LEGACY_SPACES_ENCRYPTED, spacesEncryptedKey} from '../app/workspaceKeys';
 
-// Encrypted-space membership is per community (a space id belongs to one community's relay). The
-// key is mutable and repointed by loadEncryptedSpaces(cid) at init and on every community switch.
+// Encrypted-space membership is per ACCOUNT (identity slot): only the account that obtained a space
+// key treats that space as encrypted. The key is mutable and repointed by loadEncryptedSpaces(slotId)
+// at init and on every community/account switch.
 let _key = LEGACY_SPACES_ENCRYPTED;
 
 /** In-memory mirror of the persisted set, hydrated by {@link loadEncryptedSpaces} at startup. */
 let _cache = new Set<string>();
 
 /**
- * Load the persisted encrypted-space ids for community `cid` into the in-memory cache (call at app
- * init AND on every community switch, like loadJoinedGroups). Repoints the storage key and replaces
- * the cache, so a switch never carries community A's encrypted-space set into B. Never throws.
+ * Load the persisted encrypted-space ids for account `slotId` into the in-memory cache (call at app
+ * init AND on every community/account switch, like loadJoinedGroups). Repoints the storage key and
+ * replaces the cache, so a switch never carries account A's encrypted-space set into B. Never throws.
  */
-export async function loadEncryptedSpaces(cid?: string): Promise<string[]> {
-  _key = cid ? spacesEncryptedKey(cid) : LEGACY_SPACES_ENCRYPTED;
+export async function loadEncryptedSpaces(slotId?: string): Promise<string[]> {
+  _key = slotId ? spacesEncryptedKey(slotId) : LEGACY_SPACES_ENCRYPTED;
   try {
     const raw = await AsyncStorage.getItem(_key);
     const parsed = raw ? (JSON.parse(raw) as unknown) : [];

@@ -2,7 +2,6 @@ package relayapp
 
 import (
 	"context"
-	"encoding/json"
 	"log"
 	"os"
 	"sync"
@@ -105,21 +104,48 @@ func enableEventDiagnostics(relay *khatru.Relay) {
 
 func diagnosticPublishKind(kind int) bool {
 	switch kind {
-	case 1, 7, 9, 11, 12, 1059, 1111, 1222, 1244, 30023:
+	// NIP-17 gift-wrapped DMs (1059) are deliberately EXCLUDED: their traffic pattern is exactly
+	// what the encrypted-attribution / sealed-DM design exists to hide, so they must never appear in
+	// any diagnostic stream. (finding #69)
+	case 1, 7, 9, 11, 12, 1111, 1222, 1244, 30023:
 		return true
 	default:
 		return false
 	}
 }
 
-func logEventDecision(event *nostr.Event, decision, gate, reason string) {
-	id := event.ID
-	if len(id) > 12 {
-		id = id[:12]
+// sizeBucket coarsens an event's size into a bucket label so the diagnostic stream can't be used to
+// fingerprint a specific event by its exact byte length (matching a blind post's size to a client
+// action, or DM traffic analysis). Derived from content length + a rough tag estimate — no full
+// serialization, so the content/pubkey are never marshalled into a log-adjacent buffer. (#69)
+func sizeBucket(event *nostr.Event) string {
+	n := len(event.Content)
+	for _, tag := range event.Tags {
+		for _, s := range tag {
+			n += len(s) + 1
+		}
 	}
-	encoded, _ := json.Marshal(event)
+	switch {
+	case n <= 256:
+		return "<=256"
+	case n <= 1024:
+		return "<=1K"
+	case n <= 4096:
+		return "<=4K"
+	case n <= 16384:
+		return "<=16K"
+	default:
+		return ">16K"
+	}
+}
+
+// logEventDecision records a gate decision for a content kind. It deliberately omits the event id
+// and exact byte size — an id+size+wall-clock triple is a correlatable fingerprint that undercuts
+// the zero-log anonymity posture (PLAN.md §3.2) — logging only the coarse kind, size bucket, and
+// gate outcome. Still env-gated (dev-only); prefer a build tag for production hardening. (#69)
+func logEventDecision(event *nostr.Event, decision, gate, reason string) {
 	log.Printf(
-		"event_diag id=%s kind=%d bytes=%d decision=%s gate=%s reason=%q",
-		id, event.Kind, len(encoded), decision, gate, reason,
+		"event_diag kind=%d size=%s decision=%s gate=%s reason=%q",
+		event.Kind, sizeBucket(event), decision, gate, reason,
 	)
 }

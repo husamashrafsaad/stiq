@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/fiatjaf/khatru"
 	"github.com/nbd-wtf/go-nostr"
 
 	"github.com/stiq/relay/internal/groups"
@@ -289,6 +290,60 @@ var groupQueryKinds = map[int]struct{}{
 	groups.KindChat: {}, groups.KindThread: {}, groups.KindThreadReply: {},
 	groups.KindMetadata: {}, groups.KindAdmins: {}, groups.KindMembers: {},
 	groups.KindRoles: {}, groups.KindPending: {}, groups.KindPostState: {},
+}
+
+// groupContentKinds are the kinds carrying a private group's actual conversation (chat/thread/
+// reply/reaction + the relay-managed state that lists members). A private group's read guarantee is
+// meaningful only for these.
+var groupContentKinds = map[int]struct{}{
+	groups.KindChat: {}, groups.KindThread: {}, groups.KindThreadReply: {}, groups.KindReaction: {},
+	groups.KindMetadata: {}, groups.KindAdmins: {}, groups.KindMembers: {},
+	groups.KindRoles: {}, groups.KindPending: {}, groups.KindPostState: {},
+}
+
+// RequirePrivateGroupReadAuth is a khatru RejectFilter hook that enforces the `private` group read
+// restriction (finding #38). For a query touching group content scoped to a group (`#h`), if that
+// group is private the connection must be an AUTHENTICATED (NIP-42) member; otherwise the relay
+// requests auth and rejects. Public groups and non-group queries pass untouched. It is registered
+// only when the operator sets PrivateGroupReadAuth (ships dark) because it REQUIRES clients to speak
+// NIP-42 AUTH — without that, private-group reads would break. Bound as a method so it can read the
+// group store + membership.
+func (gg *GroupGuard) RequirePrivateGroupReadAuth(ctx context.Context, filter nostr.Filter) (reject bool, msg string) {
+	touches := false
+	for _, k := range filter.Kinds {
+		if _, ok := groupContentKinds[k]; ok {
+			touches = true
+			break
+		}
+	}
+	if !touches {
+		return false, ""
+	}
+	// Collect the group ids this query is scoped to (RequireScopedGroupQuery already ensured group
+	// queries are scoped; here we only act on the ones that name a group via #h/#d).
+	groupIDs := append([]string{}, filter.Tags["h"]...)
+	groupIDs = append(groupIDs, filter.Tags["d"]...)
+	if len(groupIDs) == 0 {
+		return false, "" // scoped by author/id only — not a group-content firehose we can map here
+	}
+	authed := khatru.GetAuthed(ctx)
+	for _, gid := range groupIDs {
+		// 39005 state uses d="<group>:<post>"; take the group prefix so it maps to the right group.
+		if i := strings.IndexByte(gid, ':'); i >= 0 {
+			gid = gid[:i]
+		}
+		if !gg.store.IsPrivate(gid) {
+			continue
+		}
+		if authed == "" {
+			khatru.RequestAuth(ctx)
+			return true, "auth-required: this group is private; authenticate to read it"
+		}
+		if !gg.store.IsMember(gid, authed) {
+			return true, "restricted: not a member of this private group"
+		}
+	}
+	return false, ""
 }
 
 // RequireScopedGroupQuery is a khatru RejectFilter hook: a query touching group kinds must name

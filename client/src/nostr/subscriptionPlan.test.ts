@@ -189,6 +189,93 @@ describe('createFeedAndDmPlan', () => {
     expect(postScans).toBe(2);
   });
 
+  it('cover-mixes the npub-scoped subs (dm #p, self-lists authors, space-keys #p) with one shared decoy set', () => {
+    const store = new InMemoryEventStore();
+    const authors = Array.from({length: 6}, () => generateSecretKey());
+    authors.forEach((sk, i) => store.save(postBy(sk, i + 1)));
+    const me = getPublicKey(generateSecretKey());
+
+    // No `sample` override → the production deterministic keyed selection is exercised.
+    const subs = createFeedAndDmPlan({store, getMyPubkey: () => me, decoyCount: 4})();
+    const dmP = subs.find(s => s.subId === 'dm')!.filter['#p']!;
+    const listAuthors = subs.find(s => s.subId === 'self-lists')!.filter.authors!;
+    const keyP = subs.find(s => s.subId === 'space-keys')!.filter['#p']!;
+
+    expect(dmP).toContain(me); // the real npub is present…
+    expect(dmP.length).toBe(5); // …but as one of me + 4 decoys, not alone
+    // The SAME cover set backs all three subs, so intersecting them across each other (or the same
+    // sub across reconnects) never isolates `me`.
+    expect(new Set(listAuthors)).toEqual(new Set(dmP));
+    expect(new Set(keyP)).toEqual(new Set(dmP));
+    // Decoys are real, relay-plausible feed authors.
+    const allowed = new Set([me, ...authors.map(getPublicKey)]);
+    dmP.forEach(p => expect(allowed.has(p)).toBe(true));
+  });
+
+  it('keeps the decoy cover set STABLE across reconnects (defeats the intersection attack)', () => {
+    const store = new InMemoryEventStore();
+    Array.from({length: 6}, () => generateSecretKey()).forEach((sk, i) => store.save(postBy(sk, i + 1)));
+    const me = getPublicKey(generateSecretKey());
+    const plan = createFeedAndDmPlan({store, getMyPubkey: () => me, decoyCount: 4});
+
+    const first = plan().find(s => s.subId === 'dm')!.filter['#p']!;
+    const second = plan().find(s => s.subId === 'dm')!.filter['#p']!;
+    const third = plan().find(s => s.subId === 'dm')!.filter['#p']!;
+    // Identical set AND order across reconnects → the invariant is the whole set, not just `me`.
+    expect(second).toEqual(first);
+    expect(third).toEqual(first);
+    expect(first.length).toBeGreaterThan(1);
+  });
+
+  it('freezes the decoy candidate pool so the cover set stays STABLE as the live pool grows (S6)', () => {
+    const store = new InMemoryEventStore();
+    const initialAuthors = Array.from({length: 6}, () => generateSecretKey());
+    initialAuthors.forEach((sk, i) => store.save(postBy(sk, i + 1)));
+    const initialPubkeys = new Set(initialAuthors.map(getPublicKey));
+    const me = getPublicKey(generateSecretKey());
+
+    // Isolated per-test frozen store (also exercises the persistence seam that survives restarts).
+    const frozen = new Map<string, readonly string[]>();
+    const frozenDecoyStore = {
+      load: (k: string) => frozen.get(k),
+      save: (k: string, d: readonly string[]) => {
+        frozen.set(k, d);
+      },
+    };
+    // No `sample` override → the production, drift-prone keyed ranking path is exercised.
+    const plan = createFeedAndDmPlan({store, getMyPubkey: () => me, decoyCount: 4, frozenDecoyStore});
+
+    const before = plan().find(s => s.subId === 'dm')!.filter['#p']!;
+    expect(before).toContain(me);
+    expect(before.length).toBe(5); // me + 4 decoys
+
+    // The live feed-author pool grows by many new authors across reconnects — enough that, ranking
+    // over the LIVE set, at least one would almost certainly out-rank a current decoy and drift it.
+    Array.from({length: 30}, () => generateSecretKey()).forEach((sk, i) =>
+      store.save(postBy(sk, 100 + i)),
+    );
+
+    const after = plan().find(s => s.subId === 'dm')!.filter['#p']!;
+    // Identical set AND order despite the pool growing 6→36 — membership is frozen, not re-ranked.
+    expect(after).toEqual(before);
+    // Deterministic proof no newly-arrived author leaked into the cover set: every decoy is still one
+    // of the ORIGINAL frozen candidates (a new author could only appear if the live pool were re-ranked).
+    after.filter(p => p !== me).forEach(p => expect(initialPubkeys.has(p)).toBe(true));
+  });
+
+  it('too few members: omits self-lists and leaves dm/space-keys unscoped — never pins `me`', () => {
+    const store = new InMemoryEventStore();
+    const me = getPublicKey(generateSecretKey());
+    const subs = createFeedAndDmPlan({store, getMyPubkey: () => me})();
+
+    // No decoy pool to hide among: rather than leak `authors:[me]`, self-lists is dropped.
+    expect(subs.find(s => s.subId === 'self-lists')).toBeUndefined();
+    expect(subs.find(s => s.subId === 'dm')!.filter['#p']).toBeUndefined();
+    const keys = subs.find(s => s.subId === 'space-keys')!;
+    expect(keys.filter['#p']).toBeUndefined(); // unscoped firehose, never `#p:[me]`
+    expect(keys.filter.kinds).toEqual([Kind.SpaceKeyDelivery]);
+  });
+
   it('DM since reaches back past the NIP-17 timestamp-fuzz window', () => {
     const store = new InMemoryEventStore();
     const now = 1_000_000;
