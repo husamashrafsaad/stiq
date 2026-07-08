@@ -10,11 +10,12 @@
  *
  * This replaces the old card, which downloaded the full image over CLEARNET just to blur it.
  */
-import React, {useState} from 'react';
+import React, {useEffect, useState} from 'react';
 import {ActivityIndicator, Image, Pressable, StyleSheet, Text, View} from 'react-native';
 import {colors, radius, space, type as typeScale, weight} from '../../ui/theme';
 import {BlurhashView} from '../../ui/BlurhashView';
 import {getMediaService} from '../../media/mediaService';
+import {getRenderedMedia, putRenderedMedia, subscribeRenderedMedia} from '../../media/renderedMediaCache';
 import type {ImageMeta} from '../../nostr/imeta';
 import {classifyUrl, prettyDomain} from '../../util/url';
 import {REQUIRE_ONION_MEDIA} from '../../config';
@@ -31,13 +32,34 @@ export interface ImagePlaceholderCardProps {
   meta: ImageMeta;
 }
 
+/** Stable rendered-media cache key: the hash-pin when present (content-addressed), else the URL. */
+function mediaCacheKey(meta: ImageMeta): string {
+  return meta.sha256 ? `sha:${meta.sha256}` : `url:${meta.url}`;
+}
+
 export function ImagePlaceholderCard({meta}: ImagePlaceholderCardProps): React.JSX.Element {
   const [state, setState] = useState<LoadState>({phase: 'idle'});
   const info = classifyUrl(meta.url);
   const isClearnet = info.kind === 'clearnet';
   const aspect = meta.dim && meta.dim.height > 0 ? meta.dim.width / meta.dim.height : undefined;
 
+  // When Settings clears the rendered-media cache, drop a loaded image back to the tap-to-load
+  // placeholder — so a remote image must be re-fetched over Tor (nothing is auto-loaded).
+  useEffect(
+    () =>
+      subscribeRenderedMedia(() =>
+        setState(prev => (prev.phase === 'loaded' ? {phase: 'idle'} : prev)),
+      ),
+    [],
+  );
+
   const load = async (): Promise<void> => {
+    // Already-rendered this session? Repaint instantly from the RAM cache — no Tor round-trip.
+    const cached = getRenderedMedia(mediaCacheKey(meta));
+    if (cached) {
+      setState({phase: 'loaded', dataUri: cached});
+      return;
+    }
     const service = getMediaService();
     if (!service) {
       setState({phase: 'error', reason: 'Connect Tor to load images'});
@@ -50,6 +72,7 @@ export function ImagePlaceholderCard({meta}: ImagePlaceholderCardProps): React.J
     setState({phase: 'loading'});
     try {
       const img = await service.fetchImage(meta);
+      putRenderedMedia(mediaCacheKey(meta), img.dataUri); // cache for instant re-open until cleared
       setState({phase: 'loaded', dataUri: img.dataUri});
     } catch (e) {
       setState({phase: 'error', reason: e instanceof Error ? e.message : 'failed to load'});

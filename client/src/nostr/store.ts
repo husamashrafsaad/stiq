@@ -7,11 +7,25 @@ import type {Event} from 'nostr-tools/pure';
 import {Kind} from './events';
 import type {SecureStorage} from '../keys/keystore';
 import {LEGACY_EVENTS_CACHE, eventsCacheKey} from '../app/workspaceKeys';
+import {isCacheExempt} from './cacheExempt';
 
 export interface FeedQuery {
   kinds?: number[];
   authors?: string[];
   limit?: number;
+}
+
+/**
+ * Criteria for a user-driven scoped cache-clear (Settings → Manage data). Both are optional:
+ *   olderThanSeconds — only events with created_at STRICTLY less than this unix-seconds cutoff match
+ *                      ("older than N days"); omit to match any age.
+ *   kinds            — restrict to these kinds (always intersected with the non-exempt set); omit to
+ *                      target every non-exempt timeline kind.
+ * Exempt kinds (DMs + all durable state, see nostr/cacheExempt.ts) are NEVER matched regardless.
+ */
+export interface CacheDeleteOpts {
+  olderThanSeconds?: number;
+  kinds?: readonly number[];
 }
 
 export interface EventStore {
@@ -38,6 +52,14 @@ export interface EventStore {
   size(): number;
   /** Remove a single cached event by id (e.g. a user-cancelled optimistic write). Optional. */
   remove?(id: string): boolean;
+  /**
+   * Scoped cache-clear: delete cached RECEIVED feed events (NON-EXEMPT timeline kinds only) matching
+   * `opts`, returning how many were removed. NEVER deletes DMs, moderation reports, or durable state
+   * (see nostr/cacheExempt.ts). Optional so partial mocks stay valid; the concrete stores implement it.
+   */
+  deleteCachedEvents?(opts?: CacheDeleteOpts): number;
+  /** Cheap preview of {@link deleteCachedEvents}: how many non-exempt events match `opts`. Optional. */
+  cachedEventCount?(opts?: CacheDeleteOpts): number;
   /** Remove every cached event (used by the duress wipe, Step 11). */
   clear(): void;
 }
@@ -138,6 +160,38 @@ export class InMemoryEventStore implements EventStore {
     this.deindex(event);
     this.bumpKind(event.kind); // increment per-kind + global version counters
     return true;
+  }
+
+  /**
+   * Scoped cache-clear (see EventStore.deleteCachedEvents). Collect the doomed ids first (byId is not
+   * mutated during collection), then remove() each — so byId/byKind stay consistent and each removed
+   * kind's version counter bumps, invalidating the feed/overlay caches exactly as a save would.
+   * NON-EXEMPT kinds ONLY: DMs and every durable-state kind ({@link isCacheExempt}) are always kept.
+   */
+  deleteCachedEvents(opts: CacheDeleteOpts = {}): number {
+    const cutoff = opts.olderThanSeconds ?? Number.MAX_SAFE_INTEGER;
+    const kindFilter = opts.kinds ? new Set(opts.kinds) : null;
+    const doomed: string[] = [];
+    for (const e of this.byId.values()) {
+      if (isCacheExempt(e.kind)) continue;
+      if (kindFilter && !kindFilter.has(e.kind)) continue;
+      if (e.created_at < cutoff) doomed.push(e.id);
+    }
+    for (const id of doomed) this.remove(id);
+    return doomed.length;
+  }
+
+  /** Cheap preview of {@link deleteCachedEvents}: count matching non-exempt events without deleting. */
+  cachedEventCount(opts: CacheDeleteOpts = {}): number {
+    const cutoff = opts.olderThanSeconds ?? Number.MAX_SAFE_INTEGER;
+    const kindFilter = opts.kinds ? new Set(opts.kinds) : null;
+    let n = 0;
+    for (const e of this.byId.values()) {
+      if (isCacheExempt(e.kind)) continue;
+      if (kindFilter && !kindFilter.has(e.kind)) continue;
+      if (e.created_at < cutoff) n++;
+    }
+    return n;
   }
 
   query(q: FeedQuery): Event[] {
@@ -414,6 +468,12 @@ export class SwappableEventStore implements EventStore {
   }
   remove(id: string): boolean {
     return this.inner.remove?.(id) ?? false;
+  }
+  deleteCachedEvents(opts?: CacheDeleteOpts): number {
+    return this.inner.deleteCachedEvents?.(opts) ?? 0;
+  }
+  cachedEventCount(opts?: CacheDeleteOpts): number {
+    return this.inner.cachedEventCount?.(opts) ?? 0;
   }
   clear(): void {
     this.inner.clear();

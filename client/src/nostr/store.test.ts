@@ -220,3 +220,99 @@ describe('PersistentEventStore flush', () => {
     }
   });
 });
+
+// Scoped cache-clear (Settings → Manage data). SAFETY-CRITICAL: it must delete ONLY in-range,
+// NON-EXEMPT received feed events, and NEVER a DM, a moderation report, or any durable-state event.
+describe('EventStore scoped cache deletion (deleteCachedEvents / cachedEventCount)', () => {
+  // One representative of every exempt family (see nostr/cacheExempt.ts): profile(0), delete-req(5),
+  // channel-create(40), gift-wrap DM(1059), report(1984), NIP-51 list(10000), addressable state(30078).
+  const EXEMPT: Array<[string, number]> = [
+    ['profile', 0],
+    ['delreq', 5],
+    ['channel', 40],
+    ['dm', 1059],
+    ['report', 1984],
+    ['list', 10000],
+    ['addr', 30078],
+  ];
+
+  /** A store seeded with deletable posts/reactions across ages + one very-old event of every exempt kind. */
+  function seeded(): InMemoryEventStore {
+    const s = new InMemoryEventStore();
+    s.save(ev('p-old', 1, 100)); // deletable, old
+    s.save(ev('p-new', 1, 1000)); // deletable, new
+    s.save(ev('r-old', 7, 200)); // reaction, old
+    s.save(ev('r-new', 7, 1000)); // reaction, new
+    for (const [id, kind] of EXEMPT) s.save(ev(id, kind, 1)); // ancient, but must NEVER be deleted
+    return s;
+  }
+
+  it('deletes only NON-EXEMPT events older than the cutoff, keeping newer + every exempt kind', () => {
+    const s = seeded();
+    const removed = s.deleteCachedEvents({olderThanSeconds: 500});
+    expect(removed).toBe(2); // p-old (100) + r-old (200); p-new/r-new (1000) survive
+    expect(s.has('p-old')).toBe(false);
+    expect(s.has('r-old')).toBe(false);
+    expect(s.has('p-new')).toBe(true);
+    expect(s.has('r-new')).toBe(true);
+    // Every exempt kind is retained even though its created_at (1) is far below the cutoff.
+    for (const [id] of EXEMPT) expect(s.has(id)).toBe(true);
+  });
+
+  it('is strictly-less-than the cutoff at the boundary (== cutoff is kept, cutoff-1 is deleted)', () => {
+    const s = new InMemoryEventStore();
+    s.save(ev('at', 1, 1000)); // exactly at the cutoff
+    s.save(ev('below', 1, 999)); // one second older
+    expect(s.deleteCachedEvents({olderThanSeconds: 1000})).toBe(1);
+    expect(s.has('at')).toBe(true);
+    expect(s.has('below')).toBe(false);
+  });
+
+  it('with no cutoff deletes ALL non-exempt events but never an exempt one', () => {
+    const s = seeded();
+    const removed = s.deleteCachedEvents(); // everything cached
+    expect(removed).toBe(4); // both posts + both reactions
+    expect(s.query({kinds: [1]})).toHaveLength(0);
+    expect(s.query({kinds: [7]})).toHaveLength(0);
+    for (const [id] of EXEMPT) expect(s.has(id)).toBe(true);
+  });
+
+  it('restricts to the requested kinds (still intersected with the non-exempt set)', () => {
+    const s = seeded();
+    // Ask to delete reactions AND DMs — the DM kind is silently dropped (exempt), reactions go.
+    const removed = s.deleteCachedEvents({kinds: [7, 1059]});
+    expect(removed).toBe(2); // both reactions
+    expect(s.query({kinds: [7]})).toHaveLength(0);
+    expect(s.query({kinds: [1]})).toHaveLength(2); // posts untouched (not requested)
+    expect(s.has('dm')).toBe(true); // the exempt DM is never deleted even when named
+  });
+
+  it('bumps the per-kind version so the feed cache invalidates, and cachedEventCount agrees', () => {
+    const s = seeded();
+    expect(s.cachedEventCount({olderThanSeconds: 500})).toBe(2);
+    const v1 = s.versionOf([1]);
+    const v7 = s.versionOf([7]);
+    s.deleteCachedEvents({olderThanSeconds: 500});
+    expect(s.versionOf([1])).toBeGreaterThan(v1);
+    expect(s.versionOf([7])).toBeGreaterThan(v7);
+    expect(s.cachedEventCount({olderThanSeconds: 500})).toBe(0); // nothing left in range
+  });
+
+  it('cachedEventCount never counts exempt kinds and never mutates the store', () => {
+    const s = seeded();
+    const sizeBefore = s.size();
+    expect(s.cachedEventCount()).toBe(4); // 4 deletable; the 7 exempt events are not counted
+    expect(s.size()).toBe(sizeBefore); // counting is read-only
+  });
+
+  it('propagates through SwappableEventStore', () => {
+    const inner = seeded();
+    const wrap = new SwappableEventStore(inner);
+    expect(wrap.cachedEventCount({olderThanSeconds: 500})).toBe(2);
+    const v = wrap.versionOf([1]);
+    expect(wrap.deleteCachedEvents({olderThanSeconds: 500})).toBe(2);
+    expect(wrap.versionOf([1])).toBeGreaterThan(v);
+    expect(inner.has('p-old')).toBe(false);
+    expect(inner.has('dm')).toBe(true);
+  });
+});

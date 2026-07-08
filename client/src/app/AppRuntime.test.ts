@@ -46,6 +46,11 @@ class TrackingSecureStorage extends InMemorySecureStorage {
   }
 }
 import {InMemoryEventStore} from '../nostr/store';
+import {
+  putRenderedMedia,
+  renderedMediaSize,
+  clearRenderedMedia,
+} from '../media/renderedMediaCache';
 import {Enrollment} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
 import {sealDM} from '../dm/dm';
@@ -966,5 +971,86 @@ describe('AppRuntime local author mute (device-only)', () => {
     expect(rt2.isAuthorMuted(spamPub)).toBe(true);
     expect(rt2.getSnapshot().feed.items.some(i => i.content === 'from-spammer')).toBe(false);
     rt2.dispose();
+  });
+});
+
+// Fine-grained cache deletion (Settings → Storage). The runtime methods are thin, safe pass-throughs:
+// events go through the store's exempt-aware deleteCachedEvents; rendered media is the RAM cache.
+describe('AppRuntime cache deletion', () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+    clearRenderedMedia(); // the media cache is a process-global — reset between cases
+  });
+  afterEach(() => jest.useRealTimers());
+
+  /** An initialised (un-enrolled) runtime over an explicit store we can seed + inspect. */
+  async function runtimeOver(store: InMemoryEventStore): Promise<AppRuntime> {
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await jest.runOnlyPendingTimersAsync(); // drain the deferred-heavy macrotask
+    return runtime;
+  }
+
+  // Hand-built events with a chosen id (so store.has(id) is assertable). The store/feed never verify
+  // signatures — that happens at relay ingest — so a placeholder sig is fine here.
+  const mk = (id: string, kind: number, at: number): Event => ({
+    id,
+    pubkey: 'pk',
+    created_at: at,
+    kind,
+    tags: [],
+    content: id,
+    sig: 'sig',
+  });
+  const post = (id: string, at: number): Event => mk(id, Kind.Post, at);
+  const dm = (id: string, at: number): Event => mk(id, Kind.GiftWrap, at);
+
+  it('cachedEventCount reports how many non-exempt events match, excluding DMs', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await runtimeOver(store);
+    store.save(post('old', 100));
+    store.save(post('new', 1000));
+    store.save(dm('dm', 1)); // ancient DM — never counted, never deletable
+    expect(runtime.cachedEventCount({olderThanSeconds: 500})).toBe(1); // only 'old'
+    expect(runtime.cachedEventCount()).toBe(2); // both posts; the DM is exempt
+    runtime.dispose();
+  });
+
+  it('clearCachedEvents deletes matching feed events (never DMs), returns the count, and re-emits', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await runtimeOver(store);
+    store.save(post('old', 100));
+    store.save(post('new', 1000));
+    store.save(dm('dm', 1));
+    const listener = jest.fn();
+    runtime.subscribe(listener);
+    listener.mockClear();
+
+    const removed = runtime.clearCachedEvents({olderThanSeconds: 500});
+    expect(removed).toBe(1);
+    expect(store.has('old')).toBe(false);
+    expect(store.has('new')).toBe(true);
+    expect(store.has('dm')).toBe(true); // the DM survives — exempt
+    expect(listener).toHaveBeenCalled(); // the deletion re-emitted so the feed re-renders
+    runtime.dispose();
+  });
+
+  it('clearRenderedMedia empties the media cache and returns the count, leaving events untouched', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await runtimeOver(store);
+    store.save(post('keep', 100));
+    putRenderedMedia('url:a', 'data:image/png;base64,AAA');
+    putRenderedMedia('sha:b', 'data:image/png;base64,BBB');
+
+    expect(runtime.clearRenderedMedia()).toBe(2);
+    expect(renderedMediaSize()).toBe(0);
+    expect(store.has('keep')).toBe(true); // clearing rendered media never deletes source events
+    runtime.dispose();
   });
 });

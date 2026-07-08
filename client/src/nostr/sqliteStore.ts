@@ -33,7 +33,8 @@
  * from RAM. Communities are hundreds-to-low-thousands of events, so a full mirror is cheap.
  */
 import type {Event} from 'nostr-tools/pure';
-import type {EventStore, FeedQuery} from './store';
+import type {EventStore, FeedQuery, CacheDeleteOpts} from './store';
+import {isCacheExempt} from './cacheExempt';
 
 // ─── Bounded retention (off-boot prune) ──────────────────────────────────────────────────────────
 // The durable cache was unbounded and unpruned, so cold start scaled with app age: warmKind() runs
@@ -52,38 +53,11 @@ export const TIMELINE_RETENTION = 3000;
 /** Delay before the one-shot retention prune fires, so it never competes with first paint / warm. */
 const PRUNE_DELAY_MS = 5000;
 
-/**
- * Kinds the prune NEVER touches, because losing one loses a DM or a piece of durable STATE — both
- * unacceptable (a lost DM is irrecoverable; a lost state event resurrects moderated content, drops a
- * channel/group definition, or forgets a config/list). The policy is intentionally conservative:
- * "when in doubt, exempt." The number RANGES in {@link isRetentionExempt} cover the replaceable /
- * addressable families wholesale; this Set names the sub-10000 kinds THIS app persists that carry
- * state or DMs and would otherwise fall into the prunable bucket:
- *   0    profile metadata (NIP-01)
- *   3    contacts / follow list (NIP-02)
- *   5    deletion request (NIP-09) — control event; dropping it could resurrect deleted content
- *   13   NIP-17 seal / 14 NIP-17 chat rumor — decrypted DM plaintext is never persisted here, but
- *        exempt defensively so a DM inner-kind never falls into the prunable path
- *   40   channel create (NIP-28) / 41 channel metadata — a channel's DEFINITION
- *   1059 gift-wrap DM envelope (NIP-59) — the ONLY DM form stored; dropping one loses a message
- *   1984 report (NIP-56) — moderation state; the mod filter re-derives hide/restore/ban from these,
- *        so a pruned report would un-hide moderated content (moderation/filter.ts)
- *   9009 per-post interaction preferences — durable per-post config state
- */
-const PRUNE_EXEMPT_KINDS = new Set<number>([0, 3, 5, 13, 14, 40, 41, 1059, 1984, 9009]);
-
-/**
- * True when kind `k` must never be pruned (see {@link PRUNE_EXEMPT_KINDS}). STRUCTURAL — decides on
- * the kind NUMBER alone, never on event content — so it can't mis-drop an encrypted DM or state event.
- */
-function isRetentionExempt(k: number): boolean {
-  return (
-    PRUNE_EXEMPT_KINDS.has(k) ||
-    (k >= 10000 && k <= 19999) || // NIP-51 replaceable lists (mutes, bookmarks, subscriptions…)
-    (k >= 30000 && k <= 39999) //   addressable / parameterized-replaceable state (articles,
-    //                              community/group config, relay PostState, space-key delivery…)
-  );
-}
+// The prune and the user-driven scoped cache-clear share ONE exempt predicate ({@link isCacheExempt},
+// nostr/cacheExempt.ts) so "what a cache clear must never touch" can never drift between them: DMs
+// (gift wraps) plus every durable/replaceable/addressable STATE event are always kept. Re-exported
+// here so existing callers/tests can keep importing the retention name.
+const isRetentionExempt = isCacheExempt;
 
 /** Retention cap for a prunable kind: reactions get the larger bucket, everything else the default. */
 function retentionCapFor(k: number): number {
@@ -283,6 +257,83 @@ export class SqliteEventStore implements EventStore {
     }
     this._size = Math.max(0, this._size - doomed.length);
     this.bumpKind(k); // invalidate downstream feed/channel caches, exactly like save()/remove()
+    return doomed.length;
+  }
+
+  /**
+   * User-driven scoped cache-clear (Settings → Manage data). Delete cached RECEIVED community feed
+   * events matching `opts`, returning how many rows were removed.
+   *
+   * SAFETY: only NON-EXEMPT timeline kinds are ever touched — DMs (gift wraps), moderation reports,
+   * and every durable/replaceable/addressable STATE event ({@link isCacheExempt}) are always kept,
+   * exactly as the retention prune keeps them, so a "clear cache" can never delete a DM, drop a
+   * channel/group definition, forget organizer config, or resurrect moderated content. Identity keys,
+   * the blind-token wallet, drafts, the outbox, and joined-groups live OUTSIDE the event store, so
+   * they are structurally untouchable here.
+   *
+   *   olderThanSeconds — only events with created_at STRICTLY less than this unix-seconds cutoff are
+   *                      removed (so "older than N days" keeps everything more recent). Omit to match
+   *                      any age (clear the whole non-exempt cache).
+   *   kinds            — restrict deletion to these kinds (still intersected with the non-exempt set).
+   *                      Omit to clear every non-exempt timeline kind.
+   */
+  deleteCachedEvents(opts: CacheDeleteOpts = {}): number {
+    if (this._closed) return 0;
+    const cutoff = opts.olderThanSeconds ?? Number.MAX_SAFE_INTEGER;
+    let removed = 0;
+    for (const kind of this.deletableKinds(opts.kinds)) {
+      removed += this.deleteKindOlderThan(kind, cutoff);
+    }
+    return removed;
+  }
+
+  /** Cheap preview: how many cached deletable (non-exempt) events match `opts`. Never mutates. */
+  cachedEventCount(opts: CacheDeleteOpts = {}): number {
+    if (this._closed) return 0;
+    const cutoff = opts.olderThanSeconds ?? Number.MAX_SAFE_INTEGER;
+    let n = 0;
+    for (const kind of this.deletableKinds(opts.kinds)) {
+      n += (
+        this.db.execute('SELECT id FROM events WHERE kind = ? AND created_at < ?;', [kind, cutoff])
+          .rows._array as unknown[]
+      ).length;
+    }
+    return n;
+  }
+
+  /**
+   * The kinds a scoped clear may delete: the requested `kinds` (or every kind present in the durable
+   * store when omitted), minus every exempt kind. Never returns an exempt kind, so no caller can
+   * accidentally ask this store to delete a DM or a state event.
+   */
+  private deletableKinds(kinds?: readonly number[]): number[] {
+    const present =
+      kinds ??
+      (this.db.execute('SELECT DISTINCT kind FROM events;').rows._array as {kind: number}[]).map(
+        r => r.kind,
+      );
+    return present.filter(k => !isRetentionExempt(k));
+  }
+
+  /**
+   * Delete kind `k`'s rows with created_at STRICTLY less than `cutoff`, then bring the RAM mirror,
+   * `_size` and the per-kind version counter back in step (so downstream feed/channel caches
+   * invalidate exactly as they do on save()/remove()/prune). Returns how many rows were removed.
+   */
+  private deleteKindOlderThan(k: number, cutoff: number): number {
+    const doomed = this.db.execute('SELECT id FROM events WHERE kind = ? AND created_at < ?;', [
+      k,
+      cutoff,
+    ]).rows._array as {id: string}[];
+    if (doomed.length === 0) return 0;
+    this.db.execute('DELETE FROM events WHERE kind = ? AND created_at < ?;', [k, cutoff]);
+    const bucket = this.byKind.get(k);
+    for (const {id} of doomed) {
+      this.byId.delete(id);
+      bucket?.delete(id);
+    }
+    this._size = Math.max(0, this._size - doomed.length);
+    this.bumpKind(k);
     return doomed.length;
   }
 

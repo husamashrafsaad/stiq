@@ -45,7 +45,8 @@ import {KeyStore, type SecureStorage} from '../keys/keystore';
 import {multiGet} from '../keys/nativeKeystore';
 import {KeyRing, newSlotId, type KeySlot} from '../keys/keyRing';
 import {wipeEncryptedCache} from '../nostr/sqliteFactory';
-import {SwappableEventStore, type EventStore} from '../nostr/store';
+import {SwappableEventStore, type EventStore, type CacheDeleteOpts} from '../nostr/store';
+import {clearRenderedMedia} from '../media/renderedMediaCache';
 import {migrateToSlots, migrateCidToSlot, wipeLegacyGlobals} from './migration';
 import {reloadBlocklistFor} from '../dm/blocklist';
 import {
@@ -4889,6 +4890,40 @@ export class AppRuntime {
   async setPreferredBrowser(id: string): Promise<void> {
     await this.browserSettings.setPreferred(id);
     this.emit(); // refresh the Settings row + the hand-off resolution
+  }
+
+  // ── Fine-grained cache deletion (Settings → Storage → Manage data) ───────────────────────────────
+  // The two knobs are TYPE (rendered media vs cached events) and DATE RANGE (older-than cutoff). All
+  // three methods are SAFE BY CONSTRUCTION: rendered media is an in-memory RAM cache, and the event
+  // path deletes ONLY non-exempt received feed events (nostr/cacheExempt.ts) — never identity keys,
+  // the wallet, drafts, the outbox, DMs, joined groups, organizer config, or any durable state.
+
+  /**
+   * Clear the in-memory rendered-media cache (decoded inline pixel-art + Tor-fetched images) and
+   * return how many entries were dropped. The SOURCE events are untouched — media re-renders on the
+   * next tap (a remote image re-fetches over Tor). Mounted image/picture cards revert to their
+   * placeholder via the cache's subscription.
+   */
+  clearRenderedMedia(): number {
+    return clearRenderedMedia();
+  }
+
+  /**
+   * Delete cached RECEIVED community feed events matching `opts` (non-exempt timeline kinds only),
+   * refresh the feed, and return how many rows were removed. Never touches DMs, drafts, the outbox,
+   * the wallet, identity keys, joined groups, organizer config, or any durable state — the store
+   * enforces this structurally (see EventStore.deleteCachedEvents / nostr/cacheExempt.ts).
+   */
+  clearCachedEvents(opts: CacheDeleteOpts = {}): number {
+    const removed = this.deps.store.deleteCachedEvents?.(opts) ?? 0;
+    if (removed > 0) this.emit(); // the version bump already invalidated the feed cache; re-render it
+    return removed;
+  }
+
+  /** Cheap preview for the Manage-data UI: how many cached deletable events match `opts` (0 when the
+   *  store can't count). Never mutates. */
+  cachedEventCount(opts: CacheDeleteOpts = {}): number {
+    return this.deps.store.cachedEventCount?.(opts) ?? 0;
   }
 
   /**

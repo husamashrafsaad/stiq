@@ -2052,6 +2052,22 @@ function App(): React.JSX.Element {
       onGetPreferredBrowser={() => runtimeRef.current?.getPreferredBrowser() ?? ''}
       onSetPreferredBrowser={id => { void runtimeRef.current?.setPreferredBrowser(id); }}
       onListBrowsers={() => listInstalledBrowsers()}
+      onClearMediaCache={() => { runtimeRef.current?.clearRenderedMedia(); }}
+      onClearEventCache={() => {
+        // STORAGE quick action ("Clear old cache"): drop received feed events older than 30 days.
+        const cutoff = Math.floor(Date.now() / 1000) - 30 * 24 * 60 * 60;
+        runtimeRef.current?.clearCachedEvents({olderThanSeconds: cutoff});
+      }}
+      onCountCachedEvents={olderThanSeconds =>
+        runtimeRef.current?.cachedEventCount({olderThanSeconds}) ?? 0
+      }
+      onDeleteCachedData={({media, events, olderThanSeconds}) => {
+        // Manage-data sheet: the UI computes olderThanSeconds from the chosen preset (undefined =
+        // everything cached). Each type is deleted independently and only the event path is dated —
+        // rendered media is a small in-memory cache, so it is always cleared whole when selected.
+        if (media) runtimeRef.current?.clearRenderedMedia();
+        if (events) runtimeRef.current?.clearCachedEvents({olderThanSeconds});
+      }}
       onGetConnectionPrefs={() => runtimeRef.current?.getTorConnectionPrefs() ?? DEFAULT_TOR_PREFS}
       onApplyConnectionPrefs={prefs => {
         void runtimeRef.current?.setTorConnectionPrefs(prefs);

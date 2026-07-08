@@ -45,10 +45,16 @@ export interface SettingsScreenProps {
   onOpenDrafts?: () => void;
   /** Open the paper-key backup flow (omitted on builds without key export). */
   onOpenKeyBackup?: () => void;
-  /** Called when the user requests a media cache clear. */
+  /** Called when the user requests a media cache clear (all rendered media). */
   onClearMediaCache?: () => void;
-  /** Called when the user requests an old event cache clear. */
+  /** Called when the user requests the quick "clear 30+ day events" action. */
   onClearEventCache?: () => void;
+  /** Preview: how many cached feed events are older than `olderThanSeconds` (all ages when omitted).
+   *  Drives the live count shown in the Manage-data sheet. */
+  onCountCachedEvents?: (olderThanSeconds?: number) => number;
+  /** Fine-grained delete: purge the selected type(s) of cached data within the chosen date range
+   *  (`olderThanSeconds` undefined = everything cached). */
+  onDeleteCachedData?: (opts: {media: boolean; events: boolean; olderThanSeconds?: number}) => void;
   /** Whether PIN lock is currently enabled. */
   pinEnabled?: boolean;
   /** Toggle the PIN lock on/off. When disabling, the user is prompted to verify their PIN first. */
@@ -105,6 +111,8 @@ export function SettingsScreen({
   onOpenKeyBackup,
   onClearMediaCache,
   onClearEventCache,
+  onCountCachedEvents,
+  onDeleteCachedData,
   pinEnabled,
   onSetPinEnabled,
   onVerifyPin,
@@ -125,6 +133,8 @@ export function SettingsScreen({
   version,
 }: SettingsScreenProps): React.JSX.Element {
   const [clearing, setClearing] = useState(false);
+  // Fine-grained "Manage cached data" sub-sheet (type toggles + date-range presets).
+  const [manageDataOpen, setManageDataOpen] = useState(false);
   const [communities, setCommunities] = useState<EnrolledCommunity[]>([]);
   // Identity slots ARE the switcher rows: one per (community, on-device identity) pair. A member can
   // hold several identities in the same community (joined twice), so we list per identity — not per
@@ -510,6 +520,14 @@ export function SettingsScreen({
             onPress={handleClearCache}
             c={c}
           />
+          {(onDeleteCachedData !== undefined || onCountCachedEvents !== undefined) && (
+            <NavRow
+              label="Manage data…"
+              value="By type & date"
+              onPress={() => setManageDataOpen(true)}
+              c={c}
+            />
+          )}
 
           {/* ── Connection / Tor ────────────────────────── */}
           {onApplyConnectionPrefs !== undefined && (
@@ -679,6 +697,17 @@ export function SettingsScreen({
         />
       )}
 
+      {/* Fine-grained cache deletion — choose type(s) + a date range, see the count, then delete. */}
+      {(onDeleteCachedData !== undefined || onCountCachedEvents !== undefined) && (
+        <ManageDataSheet
+          visible={manageDataOpen}
+          onClose={() => setManageDataOpen(false)}
+          c={c}
+          onCountCachedEvents={onCountCachedEvents}
+          onDeleteCachedData={onDeleteCachedData}
+        />
+      )}
+
       {/* Password vault — saved third-party logins (biometric/PIN gated) */}
       <PasswordsScreen visible={passwordsOpen} onClose={() => setPasswordsOpen(false)} />
 
@@ -820,6 +849,187 @@ function BrowserPickerSheet({
                 ) : null}
               </>
             )}
+          </ScrollView>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+/** Date-range presets for the scoped cache-clear. `days: null` = "everything cached" (no cutoff). */
+const CACHE_RANGE_PRESETS = [
+  {key: '7', label: 'Older than 7 days', days: 7},
+  {key: '30', label: 'Older than 30 days', days: 30},
+  {key: '90', label: 'Older than 90 days', days: 90},
+  {key: 'all', label: 'Everything cached', days: null},
+] as const;
+
+type CacheRangeKey = (typeof CACHE_RANGE_PRESETS)[number]['key'];
+
+/** unix-seconds cutoff for a preset — undefined ("any age") for the "everything cached" preset. */
+function cutoffForRange(key: CacheRangeKey): number | undefined {
+  const preset = CACHE_RANGE_PRESETS.find(p => p.key === key);
+  if (!preset || preset.days == null) return undefined;
+  return Math.floor(Date.now() / 1000) - preset.days * 24 * 60 * 60;
+}
+
+/**
+ * ManageDataSheet — fine-grained cache deletion. The user picks a TYPE (rendered media and/or cached
+ * posts & events) and a DATE RANGE preset, sees how many cached events would be removed, and confirms.
+ * Deletion only ever touches the rendered-media RAM cache + non-exempt received feed events — never
+ * identity, drafts, unsent posts, DMs, or joined communities (enforced in the store).
+ */
+function ManageDataSheet({
+  visible,
+  onClose,
+  c,
+  onCountCachedEvents,
+  onDeleteCachedData,
+}: {
+  visible: boolean;
+  onClose: () => void;
+  c: Palette;
+  onCountCachedEvents?: (olderThanSeconds?: number) => number;
+  onDeleteCachedData?: (opts: {media: boolean; events: boolean; olderThanSeconds?: number}) => void;
+}): React.JSX.Element {
+  const [media, setMedia] = useState(false);
+  const [events, setEvents] = useState(true);
+  const [rangeKey, setRangeKey] = useState<CacheRangeKey>('30');
+  const [count, setCount] = useState<number | null>(null);
+
+  // App recreates onCountCachedEvents as a fresh arrow on every emit; hold it in a ref (refreshed each
+  // render, no re-run) so the count effect fires only on the user's own type/range changes.
+  const countCb = useRef(onCountCachedEvents);
+  countCb.current = onCountCachedEvents;
+
+  // Reset to defaults each time the sheet opens, so it never reflects a previous session's selection.
+  useEffect(() => {
+    if (!visible) return;
+    setMedia(false);
+    setEvents(true);
+    setRangeKey('30');
+  }, [visible]);
+
+  // Live preview: recompute the event count whenever the sheet is open and the type/range changes.
+  useEffect(() => {
+    if (!visible || !events || !countCb.current) {
+      setCount(null);
+      return;
+    }
+    setCount(countCb.current(cutoffForRange(rangeKey)));
+  }, [visible, events, rangeKey]);
+
+  const nothingSelected = !media && !events;
+
+  const confirmAndDelete = (): void => {
+    if (nothingSelected) return;
+    const parts: string[] = [];
+    if (events) parts.push(count != null ? `≈ ${count} cached posts & events` : 'cached posts & events');
+    if (media) parts.push('all rendered media');
+    const rangeLabel = CACHE_RANGE_PRESETS.find(p => p.key === rangeKey)?.label ?? '';
+    const body =
+      `${parts.join(' and ')} will be removed` +
+      (events && rangeKey !== 'all' ? ` (${rangeLabel.toLowerCase()})` : '') +
+      '.\n\nYour identity, drafts, unsent posts, DMs, and joined communities are never affected.';
+    Alert.alert('Delete cached data?', body, [
+      {text: 'Cancel', style: 'cancel'},
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: () => {
+          // Recompute the cutoff at delete time so "older than N days" is measured from now, not the
+          // moment the sheet opened.
+          onDeleteCachedData?.({media, events, olderThanSeconds: cutoffForRange(rangeKey)});
+          onClose();
+        },
+      },
+    ]);
+  };
+
+  return (
+    <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
+      <View style={s.identityOverlay}>
+        <View style={[s.identitySheet, {backgroundColor: c.bg, borderColor: c.border}]}>
+          <View style={[s.identityHeader, {borderBottomColor: c.border}]}>
+            <Text style={[s.identityTitle, {color: c.textPrimary}]}>Manage cached data</Text>
+            <Pressable onPress={onClose} hitSlop={10}>
+              <Text style={[s.identityClose, {color: c.accent}]}>Done</Text>
+            </Pressable>
+          </View>
+
+          <ScrollView style={s.identityList} showsVerticalScrollIndicator={false}>
+            {/* TYPE — what to delete */}
+            <Text style={[s.sectionLabel, {color: c.textMuted, paddingHorizontal: 0}]}>WHAT TO DELETE</Text>
+            <View style={[s.manageToggle, {backgroundColor: c.surfaceAlt}]}>
+              <View style={s.rowBody}>
+                <Text style={[s.rowLabel, {color: c.textPrimary}]}>Rendered media cache</Text>
+                <Text style={[s.rowSub, {color: c.textSecondary}]}>Decoded pictures & Tor-fetched images</Text>
+              </View>
+              <Switch
+                value={media}
+                onValueChange={setMedia}
+                trackColor={{false: c.border, true: c.accent}}
+                thumbColor={c.onAccent}
+              />
+            </View>
+            <View style={[s.manageToggle, {backgroundColor: c.surfaceAlt}]}>
+              <View style={s.rowBody}>
+                <Text style={[s.rowLabel, {color: c.textPrimary}]}>Cached posts & events</Text>
+                <Text style={[s.rowSub, {color: c.textSecondary}]}>Received community feed history</Text>
+              </View>
+              <Switch
+                value={events}
+                onValueChange={setEvents}
+                trackColor={{false: c.border, true: c.accent}}
+                thumbColor={c.onAccent}
+              />
+            </View>
+
+            {/* DATE RANGE — only meaningful for cached events */}
+            <Text style={[s.sectionLabel, {color: c.textMuted, paddingHorizontal: 0}]}>HOW FAR BACK</Text>
+            <View style={s.presetWrap}>
+              {CACHE_RANGE_PRESETS.map(p => {
+                const active = p.key === rangeKey;
+                return (
+                  <Pressable
+                    key={p.key}
+                    style={[
+                      s.presetChip,
+                      {borderColor: active ? c.accent : c.border, backgroundColor: active ? c.accentSoft : 'transparent'},
+                      !events && s.rowDisabled,
+                    ]}
+                    onPress={() => setRangeKey(p.key)}
+                    disabled={!events}
+                    android_ripple={{color: '#ffffff10'}}>
+                    <Text style={[s.presetChipText, {color: active ? c.accent : c.textSecondary}]}>
+                      {p.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <Text style={[s.manageNote, {color: c.textMuted}]}>
+              {events
+                ? count != null
+                  ? `≈ ${count} cached ${count === 1 ? 'event' : 'events'} match — the newest stay. Date range applies to posts & events only.`
+                  : 'Date range applies to posts & events only.'
+                : 'Rendered media is a small in-memory cache and is always cleared in full.'}
+            </Text>
+
+            <Pressable
+              style={[
+                s.manageDeleteBtn,
+                {backgroundColor: c.dangerBg, borderColor: c.danger},
+                nothingSelected && s.rowDisabled,
+              ]}
+              onPress={confirmAndDelete}
+              disabled={nothingSelected}
+              android_ripple={{color: '#ff000020'}}>
+              <Text style={[s.manageDeleteText, {color: c.danger}]}>Delete selected data</Text>
+            </Pressable>
+            <Text style={[s.manageNote, {color: c.textMuted, marginBottom: space.md}]}>
+              Your identity, drafts, unsent posts, DMs, and joined communities are never affected.
+            </Text>
           </ScrollView>
         </View>
       </View>
@@ -1071,4 +1281,31 @@ const s = StyleSheet.create({
     marginBottom: space.md,
   },
   identityAddText: {fontSize: typeScale.label, fontWeight: weight.semibold},
+
+  // Manage-data sheet (type toggles + date-range presets)
+  manageToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.md,
+    padding: space.md,
+    borderRadius: radius.md,
+    marginBottom: space.sm,
+  },
+  presetWrap: {flexDirection: 'row', flexWrap: 'wrap', gap: space.sm, marginTop: 2},
+  presetChip: {
+    borderWidth: 1,
+    borderRadius: radius.pill,
+    paddingHorizontal: space.md,
+    paddingVertical: 8,
+  },
+  presetChipText: {fontSize: typeScale.caption, fontWeight: weight.semibold},
+  manageNote: {fontSize: typeScale.caption, lineHeight: 17, marginTop: space.sm},
+  manageDeleteBtn: {
+    borderWidth: 1,
+    borderRadius: radius.md,
+    paddingVertical: 14,
+    alignItems: 'center',
+    marginTop: space.lg,
+  },
+  manageDeleteText: {fontSize: typeScale.body, fontWeight: weight.semibold},
 });

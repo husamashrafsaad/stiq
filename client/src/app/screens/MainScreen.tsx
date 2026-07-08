@@ -246,6 +246,14 @@ export interface MainScreenProps {
   onSetPreferredBrowser?: (id: string) => void;
   /** List installed browsers (for the Settings picker). */
   onListBrowsers?: () => Promise<import('../../browser/browserData').InstalledBrowser[]>;
+  /** Clear the rendered-media cache (decoded pictures + Tor-fetched images). */
+  onClearMediaCache?: () => void;
+  /** Quick action: clear cached feed events older than the default window. */
+  onClearEventCache?: () => void;
+  /** Preview count of cached deletable events older than `olderThanSeconds` (all ages when omitted). */
+  onCountCachedEvents?: (olderThanSeconds?: number) => number;
+  /** Fine-grained delete: purge the selected type(s) of cached data within the chosen date range. */
+  onDeleteCachedData?: (opts: {media: boolean; events: boolean; olderThanSeconds?: number}) => void;
   /** Read the user's Tor connection preferences (mode + advanced). */
   onGetConnectionPrefs?: () => import('../../tor/torSettings').TorConnectionPrefs;
   /** Persist new Tor connection prefs AND reconnect under them. */
@@ -417,6 +425,10 @@ export function MainScreen({
   onGetPreferredBrowser,
   onSetPreferredBrowser,
   onListBrowsers,
+  onClearMediaCache,
+  onClearEventCache,
+  onCountCachedEvents,
+  onDeleteCachedData,
   onGetConnectionPrefs,
   onApplyConnectionPrefs,
   tagPolicy,
@@ -1327,6 +1339,10 @@ export function MainScreen({
         onGetPreferredBrowser={onGetPreferredBrowser}
         onSetPreferredBrowser={onSetPreferredBrowser}
         onListBrowsers={onListBrowsers}
+        onClearMediaCache={onClearMediaCache}
+        onClearEventCache={onClearEventCache}
+        onCountCachedEvents={onCountCachedEvents}
+        onDeleteCachedData={onDeleteCachedData}
         connection={connection}
         onGetConnectionPrefs={onGetConnectionPrefs}
         onApplyConnectionPrefs={onApplyConnectionPrefs}

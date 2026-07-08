@@ -14,6 +14,7 @@ import {Animated, Easing, Image, Modal, Pressable, StyleSheet, Text, View} from 
 import {colors, radius, weight as fweight} from '../../ui/theme';
 import {Icon} from '../../ui/icons';
 import {getMediaService} from '../../media/mediaService';
+import {subscribeRenderedMedia} from '../../media/renderedMediaCache';
 import {indexedPngDataUri} from '../../media/png';
 import {fmtKB, weight as pictureWeight} from '../pixelEngine';
 import {decodePicture, type DecodedPicture, type InlinePicture} from '../picture';
@@ -63,6 +64,22 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
       stageAnim.current?.stop();
     };
   }, []);
+
+  // When Settings clears the rendered-media cache, drop the decoded pixel-art from RAM and revert to
+  // the quiet tap-to-load chip (the picture's bytes still ride inside its source event, so it can be
+  // re-decoded on the next tap).
+  useEffect(
+    () =>
+      subscribeRenderedMedia(() => {
+        if (!mounted.current) return;
+        stageAnim.current?.stop();
+        stageH.setValue(0); // collapse the stage so a later re-tap plays the expand animation again
+        setOpen(false);
+        setDecoded(null);
+        setState('idle');
+      }),
+    [stageH],
+  );
 
   const thumbUri = decoded ? indexedPngDataUri(decoded.indices, decoded.palette, decoded.res, scaleFor(decoded.res, 640)) : null;
   // A cheap, blocky low-res placeholder painted immediately while "loading" (design's blur hint).

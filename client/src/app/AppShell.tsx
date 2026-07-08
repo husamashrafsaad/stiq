@@ -200,6 +200,14 @@ export interface AppShellProps {
   onSetPreferredBrowser?: (id: string) => void;
   /** List installed browsers (for the Settings picker). */
   onListBrowsers?: () => Promise<import('../browser/browserData').InstalledBrowser[]>;
+  /** Clear the rendered-media cache (decoded pictures + Tor-fetched images). */
+  onClearMediaCache?: () => void;
+  /** Quick action: clear cached feed events older than the default window. */
+  onClearEventCache?: () => void;
+  /** Preview count of cached deletable events older than `olderThanSeconds` (all ages when omitted). */
+  onCountCachedEvents?: (olderThanSeconds?: number) => number;
+  /** Fine-grained delete: purge the selected type(s) of cached data within the chosen date range. */
+  onDeleteCachedData?: (opts: {media: boolean; events: boolean; olderThanSeconds?: number}) => void;
   /** Read the user's Tor connection preferences (mode + advanced). */
   onGetConnectionPrefs?: () => import('../tor/torSettings').TorConnectionPrefs;
   /** Persist new Tor connection prefs AND reconnect under them. */
@@ -383,6 +391,10 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetPreferredBrowser={props.onGetPreferredBrowser}
           onSetPreferredBrowser={props.onSetPreferredBrowser}
           onListBrowsers={props.onListBrowsers}
+          onClearMediaCache={props.onClearMediaCache}
+          onClearEventCache={props.onClearEventCache}
+          onCountCachedEvents={props.onCountCachedEvents}
+          onDeleteCachedData={props.onDeleteCachedData}
           onGetConnectionPrefs={props.onGetConnectionPrefs}
           onApplyConnectionPrefs={props.onApplyConnectionPrefs}
           tagPolicy={props.tagPolicy}

@@ -41,6 +41,26 @@ class FakeSqliteDb implements SqliteDb {
       for (const e of this.rows.values()) counts.set(e.kind, (counts.get(e.kind) ?? 0) + 1);
       return {rows: {_array: [...counts].map(([kind, n]) => ({kind, n}))}, rowsAffected: 0};
     }
+    // ── Scoped cache-clear statements (created_at cutoff) — matched BEFORE the prune's window scans,
+    //    which share the `... WHERE kind` prefix. Used by deleteCachedEvents / cachedEventCount. ──────
+    if (sql.startsWith('SELECT id FROM events WHERE kind = ? AND created_at <')) {
+      const [kind, cutoff] = params as [number, number];
+      const ids = [...this.rows.values()]
+        .filter(e => e.kind === kind && e.created_at < cutoff)
+        .map(e => e.id);
+      return {rows: {_array: ids.map(id => ({id}))}, rowsAffected: 0};
+    }
+    if (sql.startsWith('DELETE FROM events WHERE kind = ? AND created_at <')) {
+      const [kind, cutoff] = params as [number, number];
+      let n = 0;
+      for (const [id, e] of [...this.rows]) {
+        if (e.kind === kind && e.created_at < cutoff) {
+          this.rows.delete(id);
+          n++;
+        }
+      }
+      return {rows: {_array: []}, rowsAffected: n};
+    }
     // The doomed window: ids of a kind's rows OLDER than the newest `offset` (created_at DESC).
     if (sql.startsWith('SELECT id FROM events WHERE kind')) {
       const ids = this.doomedIds(params[0] as number, params[1] as number);
@@ -600,5 +620,111 @@ describe('SqliteEventStore bounded retention prune', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+});
+
+// User-driven scoped cache-clear (Settings → Manage data → deleteCachedEvents). Unlike the retention
+// prune (count-capped, keeps the newest N), this deletes by DATE RANGE + kind — but shares the SAME
+// exempt set, so it must NEVER delete a DM or any durable-state event, and must keep the durable
+// table, size(), the RAM mirror, and the per-kind version counters all in lockstep.
+describe('SqliteEventStore.deleteCachedEvents (scoped cache-clear)', () => {
+  /** Save deletable posts/reactions across ages + one ancient event of every exempt kind. */
+  const seed = (store: SqliteEventStore): void => {
+    store.save(ev('p-old', 1, 100));
+    store.save(ev('p-new', 1, 1000));
+    store.save(ev('r-old', 7, 200));
+    store.save(ev('r-new', 7, 1000));
+    for (const k of [0, 5, 40, 1059, 1984, 10000, 30078]) store.save(ev(`x${k}`, k, 1));
+  };
+
+  it('deletes only NON-EXEMPT rows older than the cutoff, keeping newer + every exempt kind', () => {
+    const db = new FakeSqliteDb();
+    const store = new SqliteEventStore(db);
+    seed(store);
+    const sizeBefore = store.size();
+
+    expect(store.deleteCachedEvents({olderThanSeconds: 500})).toBe(2); // p-old + r-old
+
+    expect(store.has('p-old')).toBe(false);
+    expect(store.has('r-old')).toBe(false);
+    expect(store.has('p-new')).toBe(true);
+    expect(store.has('r-new')).toBe(true);
+    for (const k of [0, 5, 40, 1059, 1984, 10000, 30078]) expect(store.has(`x${k}`)).toBe(true);
+    // Durable table + size() both reflect exactly the two removals — RAM mirror and disk agree.
+    expect(db.rowCount()).toBe(sizeBefore - 2);
+    expect(store.size()).toBe(sizeBefore - 2);
+  });
+
+  it('bumps only the touched kinds so the feed cache invalidates', () => {
+    const store = new SqliteEventStore(new FakeSqliteDb());
+    seed(store);
+    const v1 = store.versionOf([1]);
+    const v7 = store.versionOf([7]);
+    const vDm = store.versionOf([1059]);
+    store.deleteCachedEvents({olderThanSeconds: 500});
+    expect(store.versionOf([1])).toBe(v1 + 1);
+    expect(store.versionOf([7])).toBe(v7 + 1);
+    expect(store.versionOf([1059])).toBe(vDm); // the exempt DM kind was never touched
+  });
+
+  it('is strictly-less-than the cutoff at the boundary', () => {
+    const store = new SqliteEventStore(new FakeSqliteDb());
+    store.save(ev('at', 1, 1000));
+    store.save(ev('below', 1, 999));
+    expect(store.deleteCachedEvents({olderThanSeconds: 1000})).toBe(1);
+    expect(store.has('at')).toBe(true);
+    expect(store.has('below')).toBe(false);
+  });
+
+  it('with no cutoff clears ALL non-exempt rows but keeps every exempt one', () => {
+    const store = new SqliteEventStore(new FakeSqliteDb());
+    seed(store);
+    expect(store.deleteCachedEvents()).toBe(4);
+    expect(store.query({kinds: [1]})).toHaveLength(0);
+    expect(store.query({kinds: [7]})).toHaveLength(0);
+    for (const k of [0, 5, 40, 1059, 1984, 10000, 30078]) expect(store.has(`x${k}`)).toBe(true);
+  });
+
+  it('restricts to requested kinds, intersected with the non-exempt set', () => {
+    const store = new SqliteEventStore(new FakeSqliteDb());
+    seed(store);
+    expect(store.deleteCachedEvents({kinds: [7, 1059]})).toBe(2); // reactions go; the DM is exempt
+    expect(store.query({kinds: [7]})).toHaveLength(0);
+    expect(store.query({kinds: [1]})).toHaveLength(2);
+    expect(store.has('x1059')).toBe(true);
+  });
+
+  it('cachedEventCount previews the same set without mutating, and excludes exempt kinds', () => {
+    const store = new SqliteEventStore(new FakeSqliteDb());
+    seed(store);
+    expect(store.cachedEventCount({olderThanSeconds: 500})).toBe(2);
+    expect(store.cachedEventCount()).toBe(4); // all deletable; 7 exempt events excluded
+    expect(store.size()).toBe(11); // 4 deletable + 7 exempt — counting changed nothing
+  });
+
+  it('deletes from a COLD store (durable-only) and keeps size() correct', () => {
+    const db = new FakeSqliteDb();
+    const seedStore = new SqliteEventStore(db);
+    seed(seedStore);
+
+    const store = new SqliteEventStore(db); // reopened: nothing warmed
+    expect(store.deleteCachedEvents({olderThanSeconds: 500})).toBe(2);
+    expect(db.rowCount()).toBe(9);
+    expect(store.size()).toBe(9);
+    // A later warm reads the already-trimmed durable rows.
+    expect(store.query({kinds: [1]}).map(e => e.id)).toEqual(['p-new']);
+  });
+
+  it('propagates through SwappableEventStore', () => {
+    const inner = new SqliteEventStore(new FakeSqliteDb());
+    const wrap = new SwappableEventStore(inner);
+    inner.save(ev('p-old', 1, 100));
+    inner.save(ev('dm', 1059, 1));
+    const v = wrap.versionOf([1]);
+    expect(wrap.cachedEventCount()).toBe(1);
+    expect(wrap.deleteCachedEvents()).toBe(1);
+    expect(wrap.versionOf([1])).toBeGreaterThan(v);
+    expect(inner.has('p-old')).toBe(false);
+    expect(inner.has('dm')).toBe(true);
   });
 });
