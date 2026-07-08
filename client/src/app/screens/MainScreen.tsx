@@ -1267,6 +1267,7 @@ export function MainScreen({
           <View style={styles.headerActions}>
             {searchAvailable && (
               <Pressable
+                accessibilityRole="button"
                 accessibilityLabel="Search"
                 style={styles.headerIconBtn}
                 hitSlop={8}
@@ -1276,6 +1277,7 @@ export function MainScreen({
             )}
             {currentUserPubkey && (
               <Pressable
+                accessibilityRole="button"
                 accessibilityLabel="Your identity"
                 hitSlop={8}
                 onPress={openMyProfile}>
@@ -1526,7 +1528,7 @@ export function MainScreen({
                 <Text style={styles.jumpLabel}>{jumpDir === 'down' ? 'Comments' : 'Post'}</Text>
                 <Text style={styles.jumpArrow}>{jumpDir === 'down' ? '↓' : '↑'}</Text>
               </Pressable>
-              <Pressable style={styles.appbarMore} onPress={() => setDetailMenuOpen(true)} hitSlop={6}>
+              <Pressable style={styles.appbarMore} onPress={() => setDetailMenuOpen(true)} hitSlop={6} accessibilityRole="button" accessibilityLabel="post details">
                 <Text style={styles.appbarMoreText}>⋯</Text>
               </Pressable>
             </View>
@@ -1620,7 +1622,7 @@ export function MainScreen({
                       />
                       {/* FIX 5A: ONE horizontal row — avatar · name · npub · date · ✦ · 💬 */}
                       <View style={styles.dtMeta}>
-                        <Pressable onPress={() => onGetProfile && setOpenProfile(onGetProfile(openPost.authorPubkey))} hitSlop={6}>
+                        <Pressable onPress={() => onGetProfile && setOpenProfile(onGetProfile(openPost.authorPubkey))} hitSlop={6} accessibilityRole="button" accessibilityLabel="View author profile">
                           <GradientAvatar gradient={detailGrad} seed={openPost.author} size={22} />
                         </Pressable>
                         {detailName ? <Text style={styles.dtName} numberOfLines={1}>{detailName}</Text> : null}

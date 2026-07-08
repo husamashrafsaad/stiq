@@ -144,13 +144,14 @@ export const PostCard = React.memo(function PostCard({
       style={s.votePill}
       onPress={() => onVote?.('up')}
       hitSlop={6}
+      accessibilityRole="button"
       accessibilityLabel="upvote">
       <Text style={[s.vglyph, voted && s.vOn]}>✦</Text>
       <Text style={[s.vsc, voted && s.vOn]}>{scoreText}</Text>
     </Pressable>
   );
   const moreBtn = (
-    <Pressable style={s.more} onPress={() => setMenuOpen(true)} hitSlop={8} accessibilityLabel="more">
+    <Pressable style={s.more} onPress={() => setMenuOpen(true)} hitSlop={8} accessibilityRole="button" accessibilityLabel="more">
       <Text style={s.moreDots}>{copied ? '✓' : '⋯'}</Text>
     </Pressable>
   );

@@ -6,7 +6,7 @@
  * Chat is rich (timestamps + Markdown via RichText) and supports threaded replies (kind 12).
  * All authority is relay-enforced; this UI is a thin reflection of relay-enforced state.
  */
-import React, {useEffect, useMemo, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   Alert,
   FlatList,
@@ -42,6 +42,9 @@ import {ensureSavedEmbedsLoaded, listSavedEmbeds, saveEmbed, removeEmbed, type S
 /** Stable fallback reaction set (shared default palette) — a module constant so it never changes
  * identity across renders (keeps the reaction-tally useMemo dependencies stable). */
 const DEFAULT_REACTIONS_FALLBACK: string[] = [...DEFAULT_SPACE_REACTIONS];
+/** Stable empty tally array (mirrors ChannelView) so a message with no reactions doesn't hand
+ * MessageItem a fresh `[]` every render — that would defeat its React.memo below. */
+const EMPTY_TALLIES: EmojiTally[] = [];
 import {promotedFeedId} from '../promote';
 import {groupReplyParentId} from '../groups';
 import {tallyEmojiReactions, tallyAllReactions, type EmojiTally} from '../reactions';
@@ -207,7 +210,11 @@ function AddMemberModal({
 // This removes the near-duplicate group editor so channels and groups edit through one component.
 
 // ── A single chat message + its threaded replies ──────────────────────────────────────────────
-function MessageItem({
+// React.memo'd (parity with BroadcastCard/ChannelView) with a custom comparator: several props here
+// (reactions/bubbleReactions arrays, the `interactions` object) are rebuilt fresh by the parent on
+// every render even when their CONTENT is unchanged, and a default shallow-compare memo would be
+// defeated by that alone. Compare the underlying values instead — see the comparator below.
+const MessageItem = React.memo(function MessageItem({
   item,
   adminSet,
   currentUserPubkey,
@@ -376,7 +383,48 @@ function MessageItem({
     </View>
     </SwipeToReply>
   );
-}
+}, (prev, next) => {
+  const sameTallies = (a: EmojiTally[], b: EmojiTally[]): boolean =>
+    a.length === b.length && a.every((r, i) => {
+      const n = b[i];
+      return !!n && r.emoji === n.emoji && r.count === n.count && r.mine === n.mine;
+    });
+  return (
+    prev.item.id === next.item.id &&
+    prev.item.content === next.item.content &&
+    prev.item.pubkey === next.item.pubkey &&
+    prev.item.tags.some(t => t[0] === 'edited') === next.item.tags.some(t => t[0] === 'edited') &&
+    promotedFeedId(prev.item) === promotedFeedId(next.item) &&
+    prev.authored === next.authored &&
+    prev.isAdmin === next.isAdmin &&
+    prev.currentUserPubkey === next.currentUserPubkey &&
+    prev.canEdit === next.canEdit &&
+    prev.commentCount === next.commentCount &&
+    prev.promotedReplyCount === next.promotedReplyCount &&
+    prev.isPinned === next.isPinned &&
+    prev.pinnedExpanded === next.pinnedExpanded &&
+    (prev.interactions?.comments ?? false) === (next.interactions?.comments ?? false) &&
+    (prev.interactions?.reactions ?? false) === (next.interactions?.reactions ?? false) &&
+    prev.adminSet.has(prev.item.pubkey) === next.adminSet.has(next.item.pubkey) &&
+    prev.quote === next.quote &&
+    prev.onReply === next.onReply &&
+    prev.onTogglePin === next.onTogglePin &&
+    prev.onEnableReplies === next.onEnableReplies &&
+    prev.onStartEdit === next.onStartEdit &&
+    prev.onSaveToEmbed === next.onSaveToEmbed &&
+    prev.onShowReactors === next.onShowReactors &&
+    prev.onReactEmoji === next.onReactEmoji &&
+    prev.getAuthorName === next.getAuthorName &&
+    prev.getAuthorGradient === next.getAuthorGradient &&
+    prev.onGetThread === next.onGetThread &&
+    prev.onPostComment === next.onPostComment &&
+    prev.onLookupEvent === next.onLookupEvent &&
+    prev.onOpenRef === next.onOpenRef &&
+    prev.onOpenPromoted === next.onOpenPromoted &&
+    sameTallies(prev.reactions, next.reactions) &&
+    sameTallies(prev.bubbleReactions ?? EMPTY_TALLIES, next.bubbleReactions ?? EMPTY_TALLIES)
+  );
+});
 
 // ── main component ────────────────────────────────────────────────────────────────────────────
 export function GroupView(props: GroupViewProps): React.JSX.Element {
@@ -449,7 +497,6 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     }
     return counts;
   }, [channelFeed, messages, getFeedReplyCount]);
-  const EMPTY_TALLIES: EmojiTally[] = [];
   const memberName = (pk: string): string =>
     pk === currentUserPubkey ? 'You' : (onGetDisplayName?.(pk)?.trim() || short(pk));
   const npubShort = (pk: string): string => shortenNpub(npubFor(pk), {lead: 11, tail: 3});
@@ -605,6 +652,154 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     setEditorOpen(false);
   };
   const send = (): void => sendText(draft);
+
+  // Chat FlatList windowing + a stable renderItem (parity with ChannelView's renderCard): an inline
+  // renderItem re-created every render (e.g. on every composer keystroke, since `draft` lives at
+  // this component's root) forces VirtualizedList to rebuild every visible row's props, and MessageItem
+  // (React.memo'd above) got fresh per-row closures every time regardless. `msgHandlersRef` carries
+  // the volatile pieces (startEdit/beginReply/handleSaveEmbed/bubbleTallies/…) so renderRow's own
+  // useCallback identity only changes when something it actually reads changes — NOT on a keystroke —
+  // and `rowHandlersRef` caches one closure bundle per message id so a renderRow call only allocates
+  // for ids it has never seen. Every cached closure dereferences the ref at CALL time, so nothing here
+  // goes stale even though the closures themselves are never recreated for a row's lifetime.
+  const msgHandlersRef = useRef({
+    byId, beginReply, handleSaveEmbed, bubbleTallies, setReactorsSheet,
+    onSetPinned, pinnedMessageId, startEdit,
+  });
+  msgHandlersRef.current = {
+    byId, beginReply, handleSaveEmbed, bubbleTallies, setReactorsSheet,
+    onSetPinned, pinnedMessageId, startEdit,
+  };
+  // `onStartEdit` is shared by every row (not per-message), so it gets one permanently-stable
+  // wrapper instead of a per-row cache entry — it always calls through to the current `startEdit`.
+  const stableStartEdit = useCallback(
+    (id: string, content: string) => msgHandlersRef.current.startEdit(id, content),
+    [],
+  );
+  // Likewise `onTogglePinExpand` flips one piece of top-level state shared by every row.
+  const togglePinExpand = useCallback(() => setPinnedExpanded(e => !e), []);
+
+  interface RowHandlers {
+    onReply: () => void;
+    onSaveToEmbed: () => void;
+    onShowReactors: () => void;
+    onTogglePin: () => void;
+  }
+  const rowHandlersRef = useRef(new Map<string, RowHandlers>());
+  // useCallback (empty deps) so getRowHandlers itself has a permanently-stable identity — it's a
+  // dependency of renderRow below, and everything it touches is reached via refs.
+  const getRowHandlers = useCallback((id: string): RowHandlers => {
+    const existing = rowHandlersRef.current.get(id);
+    if (existing) return existing;
+    const row: RowHandlers = {
+      onReply: () => {
+        const h = msgHandlersRef.current;
+        const ev = h.byId.get(id);
+        if (ev) h.beginReply(ev);
+      },
+      onSaveToEmbed: () => {
+        const h = msgHandlersRef.current;
+        const ev = h.byId.get(id);
+        if (ev) h.handleSaveEmbed(ev.id, ev.pubkey, ev.kind);
+      },
+      onShowReactors: () => {
+        const h = msgHandlersRef.current;
+        const t = h.bubbleTallies.get(id);
+        if (t && t.length) h.setReactorsSheet(t);
+      },
+      onTogglePin: () => {
+        const h = msgHandlersRef.current;
+        h.onSetPinned?.(id === h.pinnedMessageId ? null : id);
+      },
+    };
+    rowHandlersRef.current.set(id, row);
+    return row;
+  }, []);
+  // Bounded cache — same pattern as feed's `_itemCache`: once it outgrows the live message set, drop
+  // entries for ids no longer present so a long session can't grow it without bound.
+  if (rowHandlersRef.current.size > messages.length * 2 + 64) {
+    const live = new Set(messages.map(m => m.id));
+    for (const id of rowHandlersRef.current.keys()) {
+      if (!live.has(id)) rowHandlersRef.current.delete(id);
+    }
+  }
+
+  const renderRow = useCallback(
+    ({item}: {item: Event}) => {
+      // Group-chat bubbles support swipe-to-reply with an in-bubble quote; the parent is resolved
+      // from the in-memory map (a generic placeholder when it hasn't loaded yet). `memberName` and
+      // `jumpTo` are read directly (not as deps below) — both only depend on values already tracked
+      // (currentUserPubkey/onGetDisplayName, byId/orderedMessages), so a stale closure reference to
+      // either produces identical output as long as those tracked deps haven't changed.
+      let quote: React.ReactNode;
+      if (!channelFeed) {
+        const parentId = groupReplyParentId(item);
+        if (parentId) {
+          const parent = byId.get(parentId);
+          quote = (
+            <QuotedReply
+              tone={item.pubkey === currentUserPubkey ? 'onAccent' : 'default'}
+              name={parent ? memberName(parent.pubkey) : 'Message'}
+              text={parent ? inlineMediaSummary(decodeNameHeader(parent.content).text) : ''}
+              onPress={() => jumpTo(parentId)}
+            />
+          );
+        }
+      }
+      const row = getRowHandlers(item.id);
+      return (
+        <MessageItem
+          item={item}
+          adminSet={adminSet}
+          currentUserPubkey={currentUserPubkey}
+          authored={channelFeed}
+          isAdmin={isAdmin}
+          interactions={getMessageInteractions?.(item.id)}
+          onSetInteractions={
+            onSetMessageInteractions ? perm => onSetMessageInteractions(item.id, perm) : undefined
+          }
+          reactionEmojis={reactionEmojis}
+          reactions={reactionTallies.get(item.id) ?? EMPTY_TALLIES}
+          onReactEmoji={onReactWithEmoji}
+          bubbleReactions={bubbleTallies.get(item.id)}
+          onShowReactors={row.onShowReactors}
+          commentCount={commentCounts.get(item.id) ?? 0}
+          onGetThread={onGetChannelThread}
+          onPostComment={onPostChannelComment}
+          getAuthorName={onGetDisplayName ?? undefined}
+          getAuthorGradient={getAuthorGradient}
+          onLookupEvent={onLookupEvent}
+          onOpenRef={onOpenRef}
+          onStartEdit={stableStartEdit}
+          canEdit={!!currentUserPubkey && item.pubkey === currentUserPubkey && !!onEditGroupMessage}
+          quote={quote}
+          onReply={!channelFeed && isMember ? row.onReply : undefined}
+          // Promote publishes to the PUBLIC feed — never offer it in a PRIVATE space (members-only
+          // content must not be one-tap publishable to everyone).
+          onEnableReplies={isPrivate ? undefined : onEnableReplies}
+          onOpenPromoted={onOpenPromoted}
+          promotedReplyCount={promotedCounts.get(item.id)}
+          onSaveToEmbed={row.onSaveToEmbed}
+          isPinned={item.id === pinnedMessageId}
+          onTogglePin={isAdmin && onSetPinned ? row.onTogglePin : undefined}
+          pinnedExpanded={pinnedExpanded}
+          onTogglePinExpand={togglePinExpand}
+        />
+      );
+    },
+    // NOTE: `draft`/typing state is deliberately NOT a dependency — a keystroke must not re-create
+    // renderRow and churn every visible row. `memberName`/`jumpTo` are deliberately omitted too (see
+    // the comment inside): their real inputs (currentUserPubkey, byId) are already listed here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      channelFeed, byId, currentUserPubkey, adminSet, isAdmin, getMessageInteractions,
+      onSetMessageInteractions, reactionEmojis, reactionTallies, onReactWithEmoji, bubbleTallies,
+      commentCounts, onGetChannelThread, onPostChannelComment, onGetDisplayName, getAuthorGradient,
+      onLookupEvent, onOpenRef, stableStartEdit, onEditGroupMessage, isMember, isPrivate,
+      onEnableReplies, onOpenPromoted, promotedCounts, pinnedMessageId, onSetPinned, pinnedExpanded,
+      togglePinExpand, getRowHandlers,
+    ],
+  );
 
   return (
     <View style={s.root}>
@@ -788,66 +983,15 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         onMomentumScrollEnd={jump.onScroll}
         onScrollEndDrag={jump.onScroll}
         scrollEventThrottle={16}
+        // Windowing parity with ChannelView's broadcast feed — this chat can grow just as long, and
+        // had no windowing props at all before (every message stayed mounted forever).
+        removeClippedSubviews
+        maxToRenderPerBatch={6}
+        windowSize={11}
+        initialNumToRender={10}
         onContentSizeChange={() => { if (!channelFeed) listRef.current?.scrollToEnd({animated: false}); }}
         ListEmptyComponent={<Text style={s.empty}>No messages yet.</Text>}
-        renderItem={({item}) => {
-          // Group-chat bubbles support swipe-to-reply with an in-bubble quote; the parent is
-          // resolved from the in-memory map (a generic placeholder when it hasn't loaded yet).
-          let quote: React.ReactNode;
-          if (!channelFeed) {
-            const parentId = groupReplyParentId(item);
-            if (parentId) {
-              const parent = byId.get(parentId);
-              quote = (
-                <QuotedReply
-                  tone={item.pubkey === currentUserPubkey ? 'onAccent' : 'default'}
-                  name={parent ? memberName(parent.pubkey) : 'Message'}
-                  text={parent ? inlineMediaSummary(decodeNameHeader(parent.content).text) : ''}
-                  onPress={() => jumpTo(parentId)}
-                />
-              );
-            }
-          }
-          return (
-            <MessageItem
-              item={item}
-              adminSet={adminSet}
-              currentUserPubkey={currentUserPubkey}
-              authored={channelFeed}
-              isAdmin={isAdmin}
-              interactions={getMessageInteractions?.(item.id)}
-              onSetInteractions={
-                onSetMessageInteractions ? perm => onSetMessageInteractions(item.id, perm) : undefined
-              }
-              reactionEmojis={reactionEmojis}
-              reactions={reactionTallies.get(item.id) ?? EMPTY_TALLIES}
-              onReactEmoji={onReactWithEmoji}
-              bubbleReactions={bubbleTallies.get(item.id)}
-              onShowReactors={() => { const t = bubbleTallies.get(item.id); if (t && t.length) setReactorsSheet(t); }}
-              commentCount={commentCounts.get(item.id) ?? 0}
-              onGetThread={onGetChannelThread}
-              onPostComment={onPostChannelComment}
-              getAuthorName={onGetDisplayName ?? undefined}
-              getAuthorGradient={getAuthorGradient}
-              onLookupEvent={onLookupEvent}
-              onOpenRef={onOpenRef}
-              onStartEdit={startEdit}
-              canEdit={!!currentUserPubkey && item.pubkey === currentUserPubkey && !!onEditGroupMessage}
-              quote={quote}
-              onReply={!channelFeed && isMember ? () => beginReply(item) : undefined}
-              // Promote publishes to the PUBLIC feed — never offer it in a PRIVATE space (members-only
-              // content must not be one-tap publishable to everyone).
-              onEnableReplies={isPrivate ? undefined : onEnableReplies}
-              onOpenPromoted={onOpenPromoted}
-              promotedReplyCount={promotedCounts.get(item.id)}
-              onSaveToEmbed={() => handleSaveEmbed(item.id, item.pubkey, item.kind)}
-              isPinned={item.id === pinnedMessageId}
-              onTogglePin={isAdmin && onSetPinned ? () => onSetPinned(item.id === pinnedMessageId ? null : item.id) : undefined}
-              pinnedExpanded={pinnedExpanded}
-              onTogglePinExpand={() => setPinnedExpanded(e => !e)}
-            />
-          );
-        }}
+        renderItem={renderRow}
       />
         <JumpButton visible={jump.showJump} direction={channelFeed ? 'up' : 'down'} onPress={scrollToLatest} />
       </View>

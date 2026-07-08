@@ -11,6 +11,7 @@ import 'react-native';
 import React from 'react';
 import renderer, {act} from 'react-test-renderer';
 import {GroupView} from './GroupView';
+import * as displayName from '../../profile/displayName';
 import type {Event} from 'nostr-tools/pure';
 
 const ME = 'a'.repeat(64);
@@ -174,6 +175,26 @@ it('group chats no longer expose an inline reply affordance', () => {
   // channel comment section instead). A plain group-chat message shows no reply control.
   const tree = render(base());
   expect(tree.root.findAll(n => n.props.accessibilityLabel === 'reply-m1')).toHaveLength(0);
+});
+
+it('isolates composer keystrokes — typing a message does NOT re-render the memoized rows', () => {
+  // decodeNameHeader runs once per chat bubble's body on render. renderRow is stabilized with
+  // useCallback (draft is NOT a dep) and MessageItem is React.memo'd, so a keystroke must not churn
+  // the rendered rows (parity with ChannelView's equivalent test).
+  const spy = jest.spyOn(displayName, 'decodeNameHeader');
+  const tree = render(base());
+  const baseline = spy.mock.calls.length;
+  expect(baseline).toBeGreaterThan(0); // the message decoded its body on mount
+
+  const input = tree.root
+    .findAll(n => n.props.accessibilityLabel === 'group-composer')[0];
+  expect(input).toBeDefined();
+  act(() => { input!.props.onChangeText('h'); });
+  act(() => { input!.props.onChangeText('hi'); });
+
+  // No row re-decoded → the visible MessageItems did not re-render on the keystrokes.
+  expect(spy.mock.calls.length).toBe(baseline);
+  spy.mockRestore();
 });
 
 it('the Add member button is shown inside the member panel for admins', () => {

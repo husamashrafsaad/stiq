@@ -24,6 +24,18 @@
 -keep class com.stiq.client.**Module { *; }
 -keep class com.stiq.client.**Package { *; }
 
-# op-sqlite (SQLCipher) — the encrypted event store's native adapter.
+# op-sqlite (SQLCipher) — the encrypted event store's native adapter. op-sqlite v11 lives in
+# `com.op.sqlite`; the JSI bridge declares `external` (JNI native) methods, so keep the whole tree.
 -keep class com.op.** { *; }
 -keep class io.requery.android.database.** { *; }
+
+# WorkManager instantiates SyncWorker via reflection through its default WorkerFactory, calling the
+# (Context, WorkerParameters) constructor by name. R8 keeps the SyncWorker CLASS because
+# StiqWorkManagerModule references it directly (PeriodicWorkRequestBuilder<SyncWorker>), but the
+# reflectively-invoked constructor is otherwise unreachable and would be stripped/renamed — the
+# periodic background sync (offline-first drain over Tor) would then silently never run in release.
+# (A transitive consumer rule from @notifee also covers this, but our own background sync must not
+# depend on a third-party dependency continuing to ship it.)
+-keepclassmembers class * extends androidx.work.ListenableWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}

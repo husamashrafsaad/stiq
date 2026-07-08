@@ -106,8 +106,12 @@ android {
             signingConfig signingConfigs.debug
         }
         release {
-            // Caution! In production, you need to generate your own keystore file.
-            // see https://reactnative.dev/docs/signed-apk-android.
+            // Internal distribution: the release APK is sideloaded onto test phones over Tor, not
+            // shipped through Play, so it is signed with the SAME debug keystore as the debug build.
+            // This is deliberate — without a signingConfig the release APK is unsigned and the phone
+            // refuses to install it. Swap in a dedicated upload/release keystore before any public
+            // Play Store distribution (see https://reactnative.dev/docs/signed-apk-android); until
+            // then debug signing keeps the "install the release APK on the device" path working.
             signingConfig signingConfigs.debug
             minifyEnabled enableProguardInReleaseBuilds
             // Strip unused resources (drawables/layouts/strings) from androidx (webkit/biometric/

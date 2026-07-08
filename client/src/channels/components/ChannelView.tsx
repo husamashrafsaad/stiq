@@ -354,17 +354,123 @@ export function ChannelView({
     </Pressable>
   ) : null;
 
+  // Latest-event index for the per-row handler cache below: a cached closure fetches the CURRENT
+  // event by id at CALL time instead of freezing whatever `item` looked like when the closure was
+  // first created — so an edited broadcast's latest content/tags are always used even though its
+  // handlers, once built, are never recreated for the row's lifetime.
+  const byId = useMemo(() => {
+    const m = new Map<string, Event>();
+    for (const ev of messages) m.set(ev.id, ev);
+    return m;
+  }, [messages]);
+
   // BroadcastCard is React.memo'd, but an inline renderItem re-created every render (e.g. on every
   // composer keystroke, since `draft` lives at this component's root) hands each card fresh closure
   // props and defeats the memo, re-rendering every visible card. Stabilise renderItem with
   // useCallback so its identity only changes when a value it actually reads changes — NOT on a
-  // keystroke. The handful of volatile handlers it needs (startEdit/handleSaveEmbed/setPinnedExpanded)
-  // are reached through a ref so they don't have to be memo deps.
-  const cardHandlersRef = useRef({startEdit, handleSaveEmbed, setPinnedExpanded});
-  cardHandlersRef.current = {startEdit, handleSaveEmbed, setPinnedExpanded};
+  // keystroke. The handful of volatile handlers it needs (startEdit/handleSaveEmbed/setPinnedExpanded/
+  // byId/…) are reached through a ref so they don't have to be memo deps.
+  const cardHandlersRef = useRef({
+    startEdit, handleSaveEmbed, byId,
+    onRetry, onCancel, onReactToMessage, onPostChannelComment, onOpenMessage,
+    onSetPinned, pinnedMessageId, onEnableReplies, onMuteAuthor, onReportMessage,
+  });
+  cardHandlersRef.current = {
+    startEdit, handleSaveEmbed, byId,
+    onRetry, onCancel, onReactToMessage, onPostChannelComment, onOpenMessage,
+    onSetPinned, pinnedMessageId, onEnableReplies, onMuteAuthor, onReportMessage,
+  };
+  // `onTogglePinExpand` is shared by every row (it flips one piece of top-level state, not
+  // per-message), so it gets a single permanently-stable callback instead of a per-row entry.
+  const togglePinExpand = useCallback(() => setPinnedExpanded(e => !e), []);
+
+  // Per-row handler cache: even with renderCard itself stabilised above, EVERY call to it still
+  // built ~10 fresh arrow closures for that one row (onRetry/onReact/onEdit/…) — real allocation
+  // cost whenever the visible window re-renders (e.g. one new broadcast bumps `ordered`'s identity
+  // and every visible row's props get rebuilt). Cache one closure bundle per message id — built once,
+  // reused for the row's lifetime — so a renderCard call only allocates for ids it has never seen.
+  // Every closure dereferences `cardHandlersRef.current` (and its live `byId` snapshot) at CALL time,
+  // so nothing here can go stale even though the closures themselves are never recreated.
+  interface RowHandlers {
+    onRetry: () => void;
+    onCancel: () => void;
+    onReact: (emoji: string) => void;
+    onPostComment: (content: string) => void;
+    onOpenMessage: () => void;
+    onEdit: () => void;
+    onTogglePin: () => void;
+    onEnableReplies: () => void;
+    onSaveToEmbed: () => void;
+    onMuteAuthor: () => void;
+    onReport: () => void;
+  }
+  const rowHandlersRef = useRef(new Map<string, RowHandlers>());
+  // useCallback (empty deps) is correct AND needed, not just a lint nicety: getRowHandlers is itself
+  // a dependency of renderCard below, so without a stable identity here renderCard would be recreated
+  // every render regardless of the cache. Everything it touches is reached via refs, so it never
+  // needs to change.
+  const getRowHandlers = useCallback((id: string): RowHandlers => {
+    const existing = rowHandlersRef.current.get(id);
+    if (existing) return existing;
+    const row: RowHandlers = {
+      onRetry: () => cardHandlersRef.current.onRetry?.(id),
+      onCancel: () => cardHandlersRef.current.onCancel?.(id),
+      onReact: emoji => {
+        const h = cardHandlersRef.current;
+        const ev = h.byId.get(id);
+        if (ev) h.onReactToMessage?.(id, ev.pubkey, emoji);
+      },
+      onPostComment: content => {
+        const h = cardHandlersRef.current;
+        const ev = h.byId.get(id);
+        if (ev) h.onPostChannelComment?.(id, ev.pubkey, ev.kind, content);
+      },
+      onOpenMessage: () => cardHandlersRef.current.onOpenMessage?.(id),
+      onEdit: () => {
+        const h = cardHandlersRef.current;
+        const ev = h.byId.get(id);
+        if (ev) h.startEdit(id, ev.content);
+      },
+      onTogglePin: () => {
+        const h = cardHandlersRef.current;
+        h.onSetPinned?.(id === h.pinnedMessageId ? null : id);
+      },
+      onEnableReplies: () => {
+        const h = cardHandlersRef.current;
+        const ev = h.byId.get(id);
+        if (ev) h.onEnableReplies?.(ev);
+      },
+      onSaveToEmbed: () => {
+        const h = cardHandlersRef.current;
+        const ev = h.byId.get(id);
+        if (ev) h.handleSaveEmbed(id, ev.pubkey, ev.kind);
+      },
+      onMuteAuthor: () => {
+        const h = cardHandlersRef.current;
+        const ev = h.byId.get(id);
+        if (ev) h.onMuteAuthor?.(ev.pubkey);
+      },
+      onReport: () => {
+        const h = cardHandlersRef.current;
+        const ev = h.byId.get(id);
+        if (ev) h.onReportMessage?.(id, ev.pubkey);
+      },
+    };
+    rowHandlersRef.current.set(id, row);
+    return row;
+  }, []);
+  // Bounded cache — same pattern as feed's `_itemCache`: once it outgrows the live message set, drop
+  // entries for ids no longer present so a long session can't grow it without bound.
+  if (rowHandlersRef.current.size > messages.length * 2 + 64) {
+    const live = new Set(messages.map(m => m.id));
+    for (const id of rowHandlersRef.current.keys()) {
+      if (!live.has(id)) rowHandlersRef.current.delete(id);
+    }
+  }
+
   const renderCard = useCallback(
     ({item}: {item: Event}) => {
-      const h = cardHandlersRef.current;
+      const row = getRowHandlers(item.id);
       return (
         <BroadcastCard
           event={item}
@@ -373,46 +479,49 @@ export function ChannelView({
           authorGradient={isOpen ? getAuthorGradient?.(item.pubkey) : undefined}
           authorTrailing={isOpen && adminSet.has(item.pubkey) ? <Text style={s.adminBadge}>ADMIN</Text> : undefined}
           status={sendStatus?.get(item.id)}
-          onRetry={onRetry ? () => onRetry(item.id) : undefined}
-          onCancel={onCancel ? () => onCancel(item.id) : undefined}
+          onRetry={onRetry ? row.onRetry : undefined}
+          onCancel={onCancel ? row.onCancel : undefined}
           reactionEmojis={reactionEmojis}
           reactions={reactionTallies.get(item.id) ?? EMPTY_TALLIES}
-          onReact={onReactToMessage ? emoji => onReactToMessage(item.id, item.pubkey, emoji) : undefined}
+          onReact={onReactToMessage ? row.onReact : undefined}
           commentsEnabled={(getMessageInteractions?.(item.id)?.comments ?? false) || isOwner}
           commentCount={commentCounts.get(item.id) ?? 0}
           onGetThread={onGetChannelThread}
-          onPostComment={onPostChannelComment ? c => onPostChannelComment(item.id, item.pubkey, item.kind, c) : undefined}
+          onPostComment={onPostChannelComment ? row.onPostComment : undefined}
           getCommentAuthorName={getAuthorName}
           getCommentAuthorGradient={getAuthorGradient}
           canModerate={canModerate}
           onModerate={onModerate}
           onLookupEvent={onGetEvent}
           onOpenRef={onOpenRef}
-          onOpenMessage={onOpenMessage ? () => onOpenMessage(item.id) : undefined}
+          onOpenMessage={onOpenMessage ? row.onOpenMessage : undefined}
           isMine={!!currentUserPubkey && item.pubkey === currentUserPubkey}
           edited={item.tags.some(t => t[0] === 'edited')}
-          onEdit={onEditMessage ? () => h.startEdit(item.id, item.content) : undefined}
+          onEdit={onEditMessage ? row.onEdit : undefined}
           isPinned={item.id === pinnedMessageId}
-          onTogglePin={isOwner && onSetPinned ? () => onSetPinned(item.id === pinnedMessageId ? null : item.id) : undefined}
+          onTogglePin={isOwner && onSetPinned ? row.onTogglePin : undefined}
           pinnedExpanded={pinnedExpanded}
-          onTogglePinExpand={() => h.setPinnedExpanded(e => !e)}
-          onEnableReplies={onEnableReplies && !!currentUserPubkey && item.pubkey === currentUserPubkey ? () => onEnableReplies(item) : undefined}
+          onTogglePinExpand={togglePinExpand}
+          onEnableReplies={onEnableReplies && !!currentUserPubkey && item.pubkey === currentUserPubkey ? row.onEnableReplies : undefined}
           onOpenPromoted={onOpenPromoted}
           promotedReplyCount={promotedCounts.get(item.id) ?? 0}
-          onSaveToEmbed={() => h.handleSaveEmbed(item.id, item.pubkey, item.kind)}
-          onMuteAuthor={onMuteAuthor ? () => onMuteAuthor(item.pubkey) : undefined}
-          onReport={onReportMessage ? () => onReportMessage(item.id, item.pubkey) : undefined}
+          onSaveToEmbed={row.onSaveToEmbed}
+          onMuteAuthor={onMuteAuthor ? row.onMuteAuthor : undefined}
+          onReport={onReportMessage ? row.onReport : undefined}
         />
       );
     },
     // NOTE: `draft`/typing state is deliberately NOT a dependency — that is the whole point (a
-    // keystroke must not re-create renderItem and churn the cards). Volatile handlers ride the ref.
+    // keystroke must not re-create renderItem and churn the cards). Volatile handlers ride the ref;
+    // getRowHandlers/togglePinExpand are permanently-stable (empty-dep useCallback) so listing them
+    // costs nothing.
     [
       getMessageInteractions, isOpen, getAuthorName, getAuthorGradient, adminSet, sendStatus,
       onRetry, onCancel, reactionEmojis, reactionTallies, onReactToMessage, isOwner, commentCounts,
       onGetChannelThread, onPostChannelComment, canModerate, onModerate, onGetEvent, onOpenRef,
       onOpenMessage, currentUserPubkey, onEditMessage, pinnedMessageId, onSetPinned, pinnedExpanded,
-      onEnableReplies, onOpenPromoted, promotedCounts, onMuteAuthor, onReportMessage,
+      onEnableReplies, onOpenPromoted, promotedCounts, onMuteAuthor, onReportMessage, togglePinExpand,
+      getRowHandlers,
     ],
   );
 
@@ -542,7 +651,7 @@ export function ChannelView({
                       <Text style={s.savedRowTitle} numberOfLines={1}>{summary?.name?.trim() || 'Saved post'}</Text>
                       {snippet ? <Text style={s.savedRowSnippet} numberOfLines={2}>{snippet}</Text> : null}
                     </Pressable>
-                    <Pressable hitSlop={8} onPress={() => handleRemoveEmbed(item.id)}>
+                    <Pressable hitSlop={8} onPress={() => handleRemoveEmbed(item.id)} accessibilityRole="button" accessibilityLabel="remove saved embed">
                       <Text style={s.savedRemove}>✕</Text>
                     </Pressable>
                   </View>

@@ -18,7 +18,7 @@ export interface JumpButtonProps {
 export function JumpButton({visible, direction, onPress}: JumpButtonProps): React.JSX.Element | null {
   if (!visible) return null;
   return (
-    <Pressable style={s.btn} onPress={onPress} hitSlop={8} accessibilityLabel={direction === 'up' ? 'scroll to top' : 'scroll to latest'}>
+    <Pressable style={s.btn} onPress={onPress} hitSlop={8} accessibilityRole="button" accessibilityLabel={direction === 'up' ? 'scroll to top' : 'scroll to latest'}>
       <Text style={[s.chevron, direction === 'up' ? s.up : s.down]}>⌄</Text>
     </Pressable>
   );

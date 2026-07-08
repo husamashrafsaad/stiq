@@ -367,7 +367,7 @@ export function ConversationView({
                   const label = savedEmbedLabel(item);
                   const snippet = decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
                   return (
-                    <Pressable key={item.id} style={s.savedRow} onPress={() => embedSaved(item)}>
+                    <Pressable key={item.id} style={s.savedRow} onPress={() => embedSaved(item)} accessibilityRole="button" accessibilityLabel={`${summary?.name?.trim() || 'Saved post'}, tap to embed`}>
                       <Text style={s.savedRowLabel}>{label}</Text>
                       <Text style={s.savedRowTitle} numberOfLines={1}>{summary?.name?.trim() || 'Saved post'}</Text>
                       {snippet ? <Text style={s.savedRowSnippet} numberOfLines={2}>{snippet}</Text> : null}
