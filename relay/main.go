@@ -16,6 +16,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/http/pprof"
 	"os"
 	"os/signal"
@@ -119,8 +120,11 @@ func main() {
 	mux.Handle("/safebrowsing", sbService)
 	go watchSafeBrowsingKey(path, sbService)
 
-	// Everything else (WebSocket upgrades + NIP-11 GET) goes to khatru.
-	mux.Handle("/", relay)
+	// Everything else (WebSocket upgrades + NIP-11 GET) goes to khatru, except that a NIP-11 GET is
+	// intercepted to splice the stiq-capabilities block into the document (see stiqNIP11Handler). The
+	// live config is read through reloader.Config() so the advertised capabilities reflect SIGHUP
+	// hot-reloads (blind_required / bytes_per_token / organizer_pubkeys / issuer keys).
+	mux.Handle("/", stiqNIP11Handler(relay, reloader))
 
 	// Bound the pre-upgrade header-read and idle-keepalive phases so a peer can't pin a goroutine +
 	// FD by dribbling headers one byte at a time (slow-loris) from behind Tor with no address to
@@ -166,6 +170,59 @@ func main() {
 		// Close the store on the clean path so badger flushes and releases its locks before we exit.
 		closeStore()
 	}
+}
+
+// stiqNIP11Handler wraps the khatru relay's "/" handler to splice a stiq-capabilities block into the
+// NIP-11 document. Only a NIP-11 request (GET with Accept: application/nostr+json) is intercepted;
+// every other request — websocket upgrades, plain GET "/", the NIP-86 management path — falls
+// straight through to relay.ServeHTTP unchanged, so a generic Nostr client and the current shipped
+// client are unaffected. The capabilities are built from the LIVE config (reloader.Config()), so
+// they reflect SIGHUP hot-reloads. On any marshaling hiccup we emit the relay's original document
+// unchanged (fail open to a valid, if un-augmented, NIP-11 doc) rather than erroring.
+func stiqNIP11Handler(relay http.Handler, reloader *relayapp.Reloader) http.Handler {
+	nip11, ok := relay.(interface {
+		HandleNIP11(http.ResponseWriter, *http.Request)
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Only intercept a NIP-11 GET (Accept: application/nostr+json). A websocket upgrade carries an
+		// Upgrade header and never this Accept; fall it through to khatru untouched, matching khatru's
+		// own upgrade-before-Accept precedence so a request carrying both headers is never mis-handled.
+		if !ok || r.Method != http.MethodGet || r.Header.Get("Upgrade") != "" || r.Header.Get("Accept") != "application/nostr+json" {
+			relay.ServeHTTP(w, r)
+			return
+		}
+		// khatru serves NIP-11 through its CORS middleware (Access-Control-Allow-Origin: *); calling
+		// HandleNIP11 directly bypasses that, so re-attach the headers a browser-based generic client
+		// needs to read the cross-origin response. (OPTIONS preflights still fall through to khatru.)
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Vary", "Origin")
+		// Render khatru's NIP-11 document into a buffer so we can augment it.
+		rec := httptest.NewRecorder()
+		nip11.HandleNIP11(rec, r)
+		body := rec.Body.Bytes()
+
+		var doc map[string]json.RawMessage
+		if err := json.Unmarshal(body, &doc); err == nil {
+			if caps, err := json.Marshal(relayapp.StiqCapabilities(reloader.Config())); err == nil {
+				doc["stiq-capabilities"] = caps
+				if out, err := json.Marshal(doc); err == nil {
+					w.Header().Set("Content-Type", "application/nostr+json")
+					w.WriteHeader(rec.Code)
+					_, _ = w.Write(out)
+					return
+				}
+			}
+		}
+		// Fallback: relay the original document verbatim (headers + status + body) if anything above
+		// failed, so a NIP-11 request always gets a valid response.
+		for k, vs := range rec.Header() {
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(body)
+	})
 }
 
 // diagnosticsMux exposes Go's standard profiling endpoints plus a small JSON runtime snapshot.

@@ -27,11 +27,11 @@ func NewWeightGate(maxBytes, maxTags int) *WeightGate {
 // RejectEvent rejects an event that exceeds the configured tag-count or size caps.
 func (w *WeightGate) RejectEvent(_ context.Context, event *nostr.Event) (reject bool, msg string) {
 	if w.maxTags > 0 && len(event.Tags) > w.maxTags {
-		return true, fmt.Sprintf("blocked: too many tags (%d, max %d)", len(event.Tags), w.maxTags)
+		return true, reason(codeTooManyTags, fmt.Sprintf("blocked: too many tags (%d, max %d)", len(event.Tags), w.maxTags))
 	}
 	if w.maxBytes > 0 {
 		if size := eventSize(event); size > w.maxBytes {
-			return true, fmt.Sprintf("blocked: event too large (%d bytes, max %d)", size, w.maxBytes)
+			return true, reason(codeEventTooLarge, fmt.Sprintf("blocked: event too large (%d bytes, max %d)", size, w.maxBytes))
 		}
 	}
 	return false, ""

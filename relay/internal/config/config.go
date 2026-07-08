@@ -39,6 +39,12 @@ const (
 	DefaultMaxTagsPerEvent = 1000
 )
 
+// SchemaVersion is the stiq config/wire schema version advertised to clients in the NIP-11
+// `stiq-capabilities` block (relayapp.StiqCapabilities). A client reads it to decide whether it
+// understands the relay's stiq extensions before speaking them. Bump it only on a
+// backward-incompatible change to that advertised shape.
+const SchemaVersion = 1
+
 var DefaultAllowedKinds = []int{
 	0, 1, 7, 40, 41, 42, 1018, 1068, 1111, 1222, 1244, 1311, 1984, 10000, 10003, 10009, 30023, 30078, 30079, 30311,
 	// 9026 (read-meter unlock request) / 9027 (organizer-signed unlock response): the encrypted-content

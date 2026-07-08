@@ -73,6 +73,44 @@ const (
 	tagNonce = "nonce"
 )
 
+// RejectCodesVersion is the version of the stable machine-readable reject-code vocabulary carried
+// as a bracketed "[code]" prefix on the relay's publish-path reject reasons (see reason() and the
+// Code* constants below). It is advertised in NIP-11 stiq-capabilities.reject_codes_version so a
+// client knows which code set to switch on. Bump it whenever a code is added, removed, or its
+// meaning changes. The human-readable prose after the prefix is unchanged and remains the display
+// string for a generic/legacy client.
+const RejectCodesVersion = 1
+
+// reason formats a reject reason with a stable machine-readable code prefix: "[code] prose". A new
+// client switches on the code; the existing client (and any generic Nostr client) still shows the
+// unchanged prose after it. Keep the prose byte-identical to the pre-code message so existing
+// behaviour and Contains-based tests are preserved.
+func reason(code, msg string) string { return "[" + code + "] " + msg }
+
+// Stable reject codes for the publish/enroll/draw path (membership.go + weight.go). Codes are
+// lowercase snake_case and MUST stay stable across releases (bump RejectCodesVersion on any change).
+const (
+	codeNotAMember               = "not_a_member"
+	codeTokenRequired            = "token_required"
+	codeKindNotPermitted         = "kind_not_permitted"
+	codePoWDisabled              = "pow_disabled"
+	codePoWInsufficientCommitted = "pow_insufficient_committed"
+	codePoWInsufficient          = "pow_insufficient"
+	codeTokenMalformed           = "token_malformed"
+	codeTooManyTokens            = "too_many_tokens"
+	codeTokenInvalid             = "token_invalid"
+	codeTokenInsufficient        = "token_insufficient"
+	codeTokenSpent               = "token_spent"
+	codeBindingMalformed         = "binding_malformed"
+	codeCredentialInvalid        = "credential_invalid"
+	codeCredentialUsed           = "credential_used"
+	codeRecordTokenError         = "record_token_error"
+	codeRecordMembershipError    = "record_membership_error"
+	// weight.go
+	codeTooManyTags   = "too_many_tags"
+	codeEventTooLarge = "event_too_large"
+)
+
 // blindContentKinds are the content kinds that, once a community is blind (BlindRequired), MUST
 // ride the blind token path — a throwaway signature plus an unspent per-post token — rather than a
 // bound npub. This is exactly the set the current client always blind-posts (client protocol.ts /
@@ -281,7 +319,7 @@ func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (rejec
 	blindReq := m.blindRequired
 	m.mu.RUnlock()
 	if blindReq && isBlindContentKind(event.Kind) {
-		return true, "blocked: this community requires a posting token for this content"
+		return true, reason(codeTokenRequired, "blocked: this community requires a posting token for this content")
 	}
 	// Organizer keys are privileged: admitted without a bound credential so the organizer can
 	// publish moderation config (roster, limits, tag policy). Still subject to the kind
@@ -292,13 +330,13 @@ func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (rejec
 	m.mu.RUnlock()
 	if isOrg {
 		if _, ok := m.kinds[event.Kind]; !ok {
-			return true, fmt.Sprintf("blocked: event kind %d not permitted", event.Kind)
+			return true, reason(codeKindNotPermitted, fmt.Sprintf("blocked: event kind %d not permitted", event.Kind))
 		}
 		return false, ""
 	}
 	if m.store.IsBound(event.PubKey) {
 		if _, ok := m.kinds[event.Kind]; !ok {
-			return true, fmt.Sprintf("blocked: event kind %d not permitted", event.Kind)
+			return true, reason(codeKindNotPermitted, fmt.Sprintf("blocked: event kind %d not permitted", event.Kind))
 		}
 		// Tag policy (organizer's allow-member-tags=false) is enforced by ConfigHolder, which
 		// holds the live policy from the organizer's kind-30078 event.
@@ -306,7 +344,7 @@ func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (rejec
 	}
 	// Not a bound member: nothing else is admissible. Anonymous comments were removed —
 	// all comments are now signed by bound members. (Gift wraps were handled above via PoW.)
-	return true, "blocked: not a member (no bound credential)"
+	return true, reason(codeNotAMember, "blocked: not a member (no bound credential)")
 }
 
 // handlePoW admits an ephemeral-signed event (DM gift wrap or anonymous comment) if it
@@ -314,13 +352,13 @@ func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (rejec
 // must also meet the minimum, so a sender can't get lucky with a low-effort id.
 func (m *Membership) handlePoW(event *nostr.Event, difficulty int) (reject bool, msg string) {
 	if difficulty <= 0 {
-		return true, "blocked: proof-of-work content is disabled"
+		return true, reason(codePoWDisabled, "blocked: proof-of-work content is disabled")
 	}
 	if committedDifficulty(event) < difficulty {
-		return true, "blocked: insufficient committed proof-of-work"
+		return true, reason(codePoWInsufficientCommitted, "blocked: insufficient committed proof-of-work")
 	}
 	if membership.LeadingZeroBits(event.ID) < difficulty {
-		return true, "blocked: insufficient proof-of-work"
+		return true, reason(codePoWInsufficient, "blocked: insufficient proof-of-work")
 	}
 	return false, ""
 }
@@ -343,7 +381,7 @@ func committedDifficulty(event *nostr.Event) int {
 // token count is the limit) and the relay stays blind to the author.
 func (m *Membership) handleBlindPost(event *nostr.Event) (reject bool, msg string) {
 	if _, ok := m.kinds[event.Kind]; !ok {
-		return true, fmt.Sprintf("blocked: event kind %d not permitted", event.Kind)
+		return true, reason(codeKindNotPermitted, fmt.Sprintf("blocked: event kind %d not permitted", event.Kind))
 	}
 	m.mu.RLock()
 	bytesPerToken := m.bytesPerToken
@@ -352,7 +390,7 @@ func (m *Membership) handleBlindPost(event *nostr.Event) (reject bool, msg strin
 
 	creds := extractCredentials(event)
 	if len(creds) == 0 {
-		return true, "blocked: malformed blind-post token"
+		return true, reason(codeTokenMalformed, "blocked: malformed blind-post token")
 	}
 	// De-duplicate by TokenID BEFORE any RSA verification (findings #36/#73). TokenID is a cheap
 	// sha256 of the token bytes and needs no signature, so a token repeated N times (to fake the
@@ -373,7 +411,7 @@ func (m *Membership) handleBlindPost(event *nostr.Event) (reject bool, msg strin
 	// Hard ceiling on distinct tokens verified per event: bounds RSA-verification CPU even for an
 	// attacker with a large real token supply, and sits well above any legitimate weight-priced cost.
 	if len(distinct) > maxTokenPairsPerEvent {
-		return true, fmt.Sprintf("blocked: too many distinct tokens (%d, max %d)", len(distinct), maxTokenPairsPerEvent)
+		return true, reason(codeTooManyTokens, fmt.Sprintf("blocked: too many distinct tokens (%d, max %d)", len(distinct), maxTokenPairsPerEvent))
 	}
 	// Verify each DISTINCT (token, sig) pair once — a forged pair ANYWHERE is a hard reject, so an
 	// attacker can't pad `need` with junk. The all-or-nothing SpendAll below plus this dedup is what
@@ -382,21 +420,21 @@ func (m *Membership) handleBlindPost(event *nostr.Event) (reject bool, msg strin
 	ids := make([]string, 0, len(distinct))
 	for _, cred := range distinct {
 		if !membership.VerifyAny(postingKeys, cred) {
-			return true, "blocked: invalid blind-post token"
+			return true, reason(codeTokenInvalid, "blocked: invalid blind-post token")
 		}
 		ids = append(ids, membership.TokenID(cred.Token))
 	}
 	if len(ids) < need {
-		return true, fmt.Sprintf("blocked: event needs %d tokens, has %d", need, len(ids))
+		return true, reason(codeTokenInsufficient, fmt.Sprintf("blocked: event needs %d tokens, has %d", need, len(ids)))
 	}
 	// Spend exactly `need` distinct tokens, all-or-nothing, and bind them to this event ID. A retry
 	// of the exact signed event is idempotent (important when the OK frame is lost after admission);
 	// a different event reusing any token is rejected. Extra tokens beyond `need` stay unspent.
 	if err := m.store.SpendAllForEvent(ids[:need], event.ID); err != nil {
 		if errors.Is(err, membership.ErrTokenSpent) {
-			return true, "blocked: token already spent"
+			return true, reason(codeTokenSpent, "blocked: token already spent")
 		}
-		return true, "error: could not record token"
+		return true, reason(codeRecordTokenError, "error: could not record token")
 	}
 	return false, ""
 }
@@ -444,12 +482,12 @@ func hasToken(event *nostr.Event) bool {
 func (m *Membership) handleBinding(event *nostr.Event) (reject bool, msg string) {
 	cred, ok := extractCredential(event)
 	if !ok {
-		return true, "blocked: malformed membership binding"
+		return true, reason(codeBindingMalformed, "blocked: malformed membership binding")
 	}
 	// Verify against the DEDICATED binding issuers when configured (domain separation, finding #16):
 	// a per-post/read/draw token — signed by the general issuer key — must NOT satisfy a binding.
 	if !membership.VerifyAny(m.bindingKeys(), cred) {
-		return true, "blocked: invalid membership credential"
+		return true, reason(codeCredentialInvalid, "blocked: invalid membership credential")
 	}
 	id := membership.TokenID(cred.Token)
 	// Idempotent fast-path: this device already completed its binding (e.g. an earlier attempt whose OK
@@ -466,9 +504,9 @@ func (m *Membership) handleBinding(event *nostr.Event) (reject bool, msg string)
 	// Bind is treated as "already used", not a server error, so one credential can never mint two accounts.
 	if err := m.store.Bind(id, event.PubKey); err != nil {
 		if errors.Is(err, membership.ErrTokenSpent) {
-			return true, "blocked: membership credential already used"
+			return true, reason(codeCredentialUsed, "blocked: membership credential already used")
 		}
-		return true, "error: could not record membership"
+		return true, reason(codeRecordMembershipError, "error: could not record membership")
 	}
 	return false, ""
 }

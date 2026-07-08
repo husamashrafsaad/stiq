@@ -1596,6 +1596,22 @@ startMailbox({
   .then(handle => { mailboxHandle = handle; })
   .catch(e => console.error('[mailbox] failed to start:', e?.message || e));
 
+// Publish the current content epoch (kind-30078, d=stiq:content-epoch) so a writing client knows
+// which epoch to seal new post bodies under (lever 1 read meter — see contentCustody above). Purely
+// additive: a new signed config event that existing/generic clients simply don't read. Published
+// ONCE at startup, best-effort — mirrors the other config publishes (never throws; a briefly
+// unreachable relay just logs and leaves the organizer running). Epoch rotation isn't wired to
+// re-publish yet — that's a follow-up once recordPost is driven by the relay firehose.
+publishContentEpoch().catch(e => console.error('[organizer] content-epoch publish failed:', e?.message || e));
+async function publishContentEpoch() {
+  const event = signConfig('stiq:content-epoch', [], JSON.stringify({
+    epoch: contentCustody.currentEpoch(),
+    rotateEvery: CONTENT_ROTATE_EVERY,
+  }));
+  const result = await publish(event, RELAY_WS);
+  if (!result.ok) console.error('[organizer] content-epoch publish failed:', result.message);
+}
+
 // ── Graceful shutdown + last-resort process handlers ────────────────────────────
 // On SIGTERM/SIGINT (systemd stop, Ctrl-C) stop accepting HTTP, then stop the mailbox — its stop()
 // synchronously flushes mailbox_seen so a restart doesn't replay + re-mine every stored request.
