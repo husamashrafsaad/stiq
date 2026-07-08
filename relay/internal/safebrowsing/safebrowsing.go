@@ -12,6 +12,17 @@
 // Google lookup and every other member reuses the cached verdict — no repeat call to Google. Expiry
 // honours Google's own cacheDuration / negativeCacheDuration, so a verdict is never served staler
 // than Google permits. The cache holds only opaque prefixes + Google's response — never URLs.
+//
+// ANONYMITY TRADEOFF (finding #34): because the cache is shared, a cache HIT is answered locally in
+// microseconds while a MISS incurs a full Tor→Google→Tor round trip. A curious member can therefore
+// probe a candidate URL's 4-byte hash prefix and infer, from the response latency, whether SOME
+// member recently opened a URL with a matching prefix — a coarse cross-member timing oracle over
+// browsing activity. This is an accepted, deliberate consequence of the "verify once, share to all"
+// design: eliminating it (uniform per-request latency, or per-connection cache partitioning) would
+// either add hundreds of ms to every check over Tor or discard the shared-cache bandwidth win. The
+// leak is coarse (32-bit prefix collisions, no URL transmitted) and callers must NOT treat a link
+// check as private; sensitive/private-space content is protected by client-side encryption, not by
+// this endpoint. Documented here so the tradeoff is explicit rather than accidental.
 package safebrowsing
 
 import (
@@ -21,6 +32,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -60,6 +72,21 @@ type Service struct {
 	cacheMu sync.Mutex
 	cache   map[string]cacheEntry
 	now     func() time.Time // nil → time.Now (injectable for tests)
+
+	// noProxy is set by New when it was given an empty SOCKS address: the anonymity requirement
+	// fails CLOSED (ServeHTTP returns 503) rather than dialing Google direct from the box's clearnet
+	// IP. Never set on test Services built via struct literal (they inject their own Client). (#67)
+	noProxy bool
+
+	// Outbound throttle (findings #32/#41): /safebrowsing is unauthenticated (any peer reaching the
+	// onion) and every cache-missing prefix batch forces one live Google call over Tor. These bound
+	// the OUTBOUND side independently of inbound request rate — a semaphore caps concurrent Google
+	// calls (Tor circuits/goroutines held open) and a sliding window caps Google QPS (quota drain).
+	// Both are nil/zero on struct-built test Services, which disables throttling there.
+	outboundSem       chan struct{}
+	obMu              sync.Mutex
+	obHits            []time.Time
+	maxOutboundPerMin int
 }
 
 // SetKey swaps the Google API key at runtime (called by the config watcher on config.json change).
@@ -75,20 +102,33 @@ func (s *Service) key() string {
 	return s.APIKey
 }
 
+// maxConcurrentOutbound / defaultMaxOutboundPerMin bound outbound Google calls (findings #32/#41).
+// The QPS ceiling caps quota drain and Tor egress from a novel-prefix flood; the concurrency cap
+// bounds how many Tor circuits + goroutines a burst can hold open at once.
+const (
+	maxConcurrentOutbound    = 8
+	defaultMaxOutboundPerMin = 300
+)
+
 // New builds a Service that reaches Google through the Tor SOCKS proxy at socksAddr (e.g.
-// "127.0.0.1:9050"). If socksAddr is empty it dials directly (only useful where the box has
-// clearnet — normally it does not, so a SOCKS port must be configured).
+// "127.0.0.1:9050"). An EMPTY socksAddr disables the feature (ServeHTTP returns 503) rather than
+// dialing Google directly: this component is anonymity-sensitive, so it fails CLOSED instead of
+// leaking the box's DNS + real IP to Google if a caller ever forgets to supply the proxy (#67).
 func New(apiKey, socksAddr string) *Service {
-	transport := &http.Transport{}
-	if socksAddr != "" {
-		transport.DialContext = socksDialer(socksAddr)
+	s := &Service{
+		APIKey:            apiKey,
+		Endpoint:          googleEndpoint,
+		cache:             make(map[string]cacheEntry),
+		outboundSem:       make(chan struct{}, maxConcurrentOutbound),
+		maxOutboundPerMin: defaultMaxOutboundPerMin,
 	}
-	return &Service{
-		APIKey:   apiKey,
-		Endpoint: googleEndpoint,
-		Client:   &http.Client{Transport: transport, Timeout: 12 * time.Second},
-		cache:    make(map[string]cacheEntry),
+	if socksAddr == "" {
+		s.noProxy = true
+		return s
 	}
+	transport := &http.Transport{DialContext: socksDialer(socksAddr)}
+	s.Client = &http.Client{Transport: transport, Timeout: 12 * time.Second}
+	return s
 }
 
 func (s *Service) clock() time.Time {
@@ -142,6 +182,43 @@ func (s *Service) sweepLocked() {
 	}
 }
 
+// acquireOutbound reserves one outbound Google call against the concurrency semaphore and the
+// per-minute QPS ceiling. It returns (release, true) when the call may proceed — the caller MUST
+// invoke release() once queryGoogle returns — or (nil, false) when a cap is hit and the caller must
+// not call Google. A Service built without New (test struct literal) has a nil semaphore, so
+// throttling is disabled there. (findings #32/#41)
+func (s *Service) acquireOutbound() (func(), bool) {
+	if s.outboundSem == nil {
+		return func() {}, true // throttling disabled (test Service)
+	}
+	// Concurrency cap first (cheap, non-blocking): shed rather than queue, so a flood can't pile up
+	// goroutines waiting on Tor.
+	select {
+	case s.outboundSem <- struct{}{}:
+	default:
+		return nil, false
+	}
+	// Global QPS ceiling over a sliding one-minute window.
+	s.obMu.Lock()
+	now := s.clock()
+	cutoff := now.Add(-time.Minute)
+	kept := s.obHits[:0]
+	for _, t := range s.obHits {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	s.obHits = kept
+	if s.maxOutboundPerMin > 0 && len(s.obHits) >= s.maxOutboundPerMin {
+		s.obMu.Unlock()
+		<-s.outboundSem // release the semaphore slot we just took
+		return nil, false
+	}
+	s.obHits = append(s.obHits, now)
+	s.obMu.Unlock()
+	return func() { <-s.outboundSem }, true
+}
+
 type clientRequest struct {
 	Prefixes []string `json:"prefixes"`
 }
@@ -193,6 +270,12 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
 	}
+	if s.noProxy {
+		// Fail closed: no SOCKS proxy configured means we would deanonymize the host on every lookup.
+		// 503 so the client treats it as "not checked" and fails open. (#67)
+		http.Error(w, "safe browsing not configured", http.StatusServiceUnavailable)
+		return
+	}
 	if s.key() == "" {
 		// No API key configured → feature disabled. 503 so the client treats it as "not checked"
 		// and fails open, rather than a false "clean" verdict.
@@ -239,12 +322,22 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(toQuery) > 0 {
+		// Bound outbound Google traffic independent of inbound request rate: a flood of novel
+		// (always-missing) prefixes would otherwise force one live Google call each, draining the
+		// organizer's quota and holding Tor circuits/goroutines open without limit. When the ceiling
+		// is hit we skip the call and 503 (client fails open — "not checked"). (findings #32/#41)
+		release, ok := s.acquireOutbound()
+		if !ok {
+			http.Error(w, "safe browsing busy", http.StatusServiceUnavailable)
+			return
+		}
 		entries := make([]googleThreatEntry, 0, len(toQuery))
 		for _, p := range toQuery {
 			raw, _ := hex.DecodeString(p) // already validated above
 			entries = append(entries, googleThreatEntry{Hash: base64.StdEncoding.EncodeToString(raw)})
 		}
 		gmatches, negTTL, err := s.queryGoogle(entries)
+		release()
 		if err != nil {
 			// Upstream failure → 502 so the client fails OPEN (treats it as "not checked"), rather
 			// than a false "clean" verdict.
@@ -303,7 +396,10 @@ func (s *Service) queryGoogle(entries []googleThreatEntry) ([]googleMatch, time.
 	if err != nil {
 		return nil, 0, err
 	}
-	httpReq, err := http.NewRequest(http.MethodPost, s.Endpoint+"?key="+s.key(), bytes.NewReader(body))
+	// Build the query with url.Values so a key containing reserved characters is escaped rather than
+	// corrupting the request (secrets-in-URL is a known leak class; escaping is the minimum). (#68)
+	endpoint := s.Endpoint + "?" + url.Values{"key": {s.key()}}.Encode()
+	httpReq, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, 0, err
 	}

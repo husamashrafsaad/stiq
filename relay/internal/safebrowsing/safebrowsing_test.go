@@ -114,6 +114,23 @@ func TestServeHTTP_NoKeyDisabled(t *testing.T) {
 	}
 }
 
+// TestNewWithoutProxyFailsClosed: constructing the Service with no SOCKS proxy must DISABLE the
+// feature (503), never dial Google direct from the box's clearnet IP (finding #67).
+func TestNewWithoutProxyFailsClosed(t *testing.T) {
+	svc := New("realkey", "") // empty SOCKS addr
+	relay := httptest.NewServer(svc)
+	defer relay.Close()
+
+	res, err := http.Post(relay.URL, "application/json", strings.NewReader(`{"prefixes":["abababab"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 (fail closed when no SOCKS proxy configured)", res.StatusCode)
+	}
+}
+
 func TestSetKey(t *testing.T) {
 	svc := &Service{}
 	if svc.key() != "" {

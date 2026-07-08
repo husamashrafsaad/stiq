@@ -26,11 +26,16 @@ export const RESP_PREFIX = 'stiq:cred-resp:1;';
  * This means the binding event timestamp can only be one of four values per day,
  * making sub-hour timing correlation impossible even for an organizer who logged
  * the exact moment they blind-signed.
+ *
+ * The jitter bit is drawn from the CSPRNG (randomBytes), not Math.random: this is an
+ * anonymity/timing-correlation defence path, so no decision on it may depend on a
+ * reconstructible non-cryptographic PRNG (audit #53), matching the CSPRNG discipline used
+ * for token generation in this same flow.
  */
 function jitteredTimestamp(): number {
   const BLOCK = 6 * 3600;
   const base = Math.floor(Math.floor(Date.now() / 1000) / BLOCK) * BLOCK;
-  return base - (Math.random() < 0.5 ? BLOCK : 0);
+  return base - ((randomBytes(1)[0]! & 1) ? BLOCK : 0);
 }
 
 export interface Credential {

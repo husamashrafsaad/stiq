@@ -270,19 +270,34 @@ async function removeMod(npub) {
 function renderMods() {
   document.getElementById('mod-count').textContent = mods.length;
   var list = document.getElementById('mod-list');
+  list.innerHTML = '';
   if (mods.length === 0) {
-    list.innerHTML = '<span style="color:var(--mu);font-size:13px">No moderators yet.</span>';
+    var empty = document.createElement('span');
+    empty.style.cssText = 'color:var(--mu);font-size:13px';
+    empty.textContent = 'No moderators yet.';
+    list.appendChild(empty);
   } else {
-    var html = '';
+    // Build with DOM APIs + textContent + addEventListener (NOT an inline onclick string): the browser
+    // HTML-decodes an attribute value before compiling the handler, so esc()'s &#39; would decode back
+    // to a real quote inside removeMod('…') and let a crafted npub break out and run — stored DOM XSS
+    // in the key-holding dashboard origin (#13). textContent + a closure never parses the value as code.
     for (var i = 0; i < mods.length; i++) {
-      var n = mods[i];
-      html += '<div class="chip">'
-        + '<span>' + esc(n.slice(0, 12)) + '…' + esc(n.slice(-6)) + '</span>'
-        + '<span style="color:var(--mu);font-size:11px">' + esc(n) + '</span>'
-        + '<button onclick="removeMod(\'' + esc(n) + '\')" title="Remove">✕</button>'
-        + '</div>';
+      (function (n) {
+        var chip = document.createElement('div');
+        chip.className = 'chip';
+        var short = document.createElement('span');
+        short.textContent = n.slice(0, 12) + '…' + n.slice(-6);
+        var full = document.createElement('span');
+        full.style.cssText = 'color:var(--mu);font-size:11px';
+        full.textContent = n;
+        var btn = document.createElement('button');
+        btn.title = 'Remove';
+        btn.textContent = '✕';
+        btn.addEventListener('click', function () { removeMod(n); });
+        chip.appendChild(short); chip.appendChild(full); chip.appendChild(btn);
+        list.appendChild(chip);
+      })(mods[i]);
     }
-    list.innerHTML = html;
   }
   var lines = mods.length === 0
     ? '  // no moderators'

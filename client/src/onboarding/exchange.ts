@@ -203,7 +203,12 @@ function runOneAttempt(
 
     const handleResponse = async (event: Event): Promise<void> => {
       // Authenticate the responder before attempting potentially attacker-controlled decoding.
-      if (settled || !verifyEvent(event) || event.pubkey !== prepared.organizerPubkey) {
+      // Order matters: the O(1) organizer-pubkey comparison runs BEFORE the expensive Schnorr
+      // verifyEvent() (audit #55). A malicious relay ignores the subscription filter and can stream
+      // unlimited kind-9023 events with valid-looking sigs during the ~60s enrollment window; running
+      // verifyEvent first would burn a full signature verification on each, so we reject anything not
+      // claiming to be from the organizer for free and verify only genuine candidates.
+      if (settled || event.pubkey !== prepared.organizerPubkey || !verifyEvent(event)) {
         return;
       }
 

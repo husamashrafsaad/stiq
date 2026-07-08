@@ -14,7 +14,7 @@ import type {Event} from 'nostr-tools/pure';
 import {AutoLock, type LockState} from '../lock/autolock';
 import {PinVault, type HashFn} from '../lock/pin';
 import {LockController, type UnlockOutcome} from '../lock/controller';
-import {performDuressWipe} from '../lock/duress';
+import {performDuressWipe, type DuressTargets} from '../lock/duress';
 import {CredentialVault} from '../vault/credentialVault';
 import {VaultSession} from '../vault/vaultSession';
 import {setVaultServices} from '../vault/vaultService';
@@ -25,8 +25,10 @@ import {BlindSigner, BlindTokensExhausted} from '../blind/blindSigner';
 import {
   setCommunityKeyStorage,
   setActiveCommunityKey,
+  clearCommunityKey,
   decodeCommunityKey,
 } from '../blind/communityKey';
+import {clearStoredContentKeys, clearActiveContentKeys} from '../blind/contentKey';
 import {clearAuthorCache, resolveAuthorPubkey, isUnattributedBlindPost} from '../blind/identity';
 import {runTokenDraw} from '../blind/drawExchange';
 import {currentEpoch} from '../blind/protocol';
@@ -37,7 +39,7 @@ import {KeyStore, type SecureStorage} from '../keys/keystore';
 import {KeyRing, newSlotId, type KeySlot} from '../keys/keyRing';
 import {wipeEncryptedCache} from '../nostr/sqliteFactory';
 import {SwappableEventStore, type EventStore} from '../nostr/store';
-import {migrateToSlots} from './migration';
+import {migrateToSlots, wipeLegacyGlobals} from './migration';
 import {reloadBlocklistFor} from '../dm/blocklist';
 import {
   LEGACY_DM_SENT,
@@ -47,11 +49,22 @@ import {
   dmSentKey,
   dmReactionsKey,
   dmFailedWrapsKey,
+  dmBlocklistKey,
   identityAtKey,
   credTokenKey,
   credSigKey,
   identityRelayKey,
+  displayNameSelfKey,
+  gradientSelfKey,
+  draftsKey,
+  eventsCacheKey,
+  outboxKey,
+  displayNameBookKey,
+  gradientBookKey,
+  groupsJoinedKey,
+  spacesEncryptedKey,
 } from './workspaceKeys';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 
 /** Narrow interface used to detect whether a store supports per-kind version counters. */
 type StoreWithVersion = {versionOf(kinds: readonly number[]): number};
@@ -690,9 +703,6 @@ export class AppRuntime {
       this.pins = new PinVault(deps.secureStorage, deps.hash);
       this.communities = new CommunityStore(deps.secureStorage);
       this.keyRing = new KeyRing(deps.secureStorage);
-      const duressStorage = deps.secureStorage;
-      const communities = this.communities;
-      const keyRing = this.keyRing;
 
       // Password vault: biometric-or-PIN unlock, time-boxed session, duress-wiped. Reads come
       // from the hardware-backed secure store; the session caches decrypted entries in memory only
@@ -705,7 +715,6 @@ export class AppRuntime {
         now: () => Date.now(),
       });
       setVaultServices({vault: this.vault, session: this.vaultSession});
-      const vault = this.vault;
       const vaultSession = this.vaultSession;
       // Lock the vault (drop decrypted logins from memory) whenever the app locks.
       this.autolock.onChange(state => {
@@ -714,36 +723,10 @@ export class AppRuntime {
         }
       });
 
+      // Both the duress-PIN path and the Settings emergency kill switch (wipeAllData) run the SAME
+      // full wipe via duressWipeTargets(), so they can never drift (security findings #8/#10/#18).
       this.lockController = new LockController(this.pins, this.autolock, () =>
-        performDuressWipe({
-          identity: this.identity!,
-          pins: this.pins!,
-          cache: this.deps.store,
-          // Drop the SQLCipher key + delete the cache file so the encrypted events can't be
-          // forensically recovered (no-op on builds without the native store).
-          cacheFile: {wipe: () => wipeEncryptedCache(duressStorage)},
-          session: this.sessions,
-          // Wipe the joined-community list, every key-ring slot (incl. each slot's secret key),
-          // and the password vault, so duress leaves a true fresh-install state.
-          extra: async () => {
-            await vault.clear();
-            vaultSession.lock();
-            // Delete EACH community's own encrypted event-cache DB file + key (not just the legacy
-            // one wiped via cacheFile above) — read the list before clearing it.
-            for (const community of await communities.list()) {
-              await wipeEncryptedCache(duressStorage, community.id);
-            }
-            await communities.clear();
-            // Wipe every identity slot's secrets: signing key + credential + bound relay.
-            for (const slot of await keyRing.listSlots()) {
-              await new KeyStore(duressStorage, slot.id).reset();
-              await duressStorage.removeItem(credTokenKey(slot.id));
-              await duressStorage.removeItem(credSigKey(slot.id));
-              await duressStorage.removeItem(identityRelayKey(slot.id));
-            }
-            await keyRing.clear();
-          },
-        }),
+        performDuressWipe(this.duressWipeTargets()),
       );
     } else {
       this.identity = null;
@@ -3738,6 +3721,19 @@ export class AppRuntime {
     this.autolock.touch();
   }
 
+  /**
+   * Lock the app immediately — call when the app is backgrounded so a resumed app always re-prompts
+   * for the PIN/biometric rather than relying on the (unreliable, throttled) inactivity timer to fire
+   * while backgrounded (security finding #22). No-op when unenrolled or when the user has turned the
+   * PIN lock off, so it never traps a user who opted out of the lock screen. Locking also drops the
+   * unlocked vault session via the autolock listener wired in the constructor.
+   */
+  lock(): void {
+    if (!this.enrolled || !this.pinEnabled) return;
+    this.pins?.forgetCached();
+    this.autolock.lock();
+  }
+
   async submitPin(pin: string): Promise<UnlockOutcome> {
     if (!this.lockController) {
       return 'rejected';
@@ -3785,18 +3781,111 @@ export class AppRuntime {
   }
 
   /**
+   * Build the FULL wipe target set shared by the duress-PIN path (LockController) and the Settings
+   * emergency kill switch ({@link wipeAllData}), so the two can never drift (security findings
+   * #8/#10/#18). Both must leave a true fresh-install state, clearing:
+   *   - every identity slot's secret signing key + credential + bound relay (not just the active one),
+   *     PLUS its per-identity residue: the self-profile timestamp, self display-name/gradient, drafts
+   *     (plaintext unsent posts), the DM sent/reactions/failed-wraps caches, and the DM blocklist
+   *     (AsyncStorage-backed) — finding M3,
+   *   - the community key — both the in-memory active copy AND the stored `stiq.community.key`, plus
+   *     the per-community list (whose records embed each community's base64 key) — the membership
+   *     secret that deanonymises every member's blind posts,
+   *   - every community's content-epoch ("what") keys, its encrypted event-cache DB and non-sqlite
+   *     fallback cache blob, its outbox, its learned name/gradient phonebooks, and its joined-groups /
+   *     encrypted-spaces sets (AsyncStorage-backed) — finding M3,
+   *   - the password vault (all saved third-party logins),
+   *   - the pre-silo LEGACY_* globals the migration copies but never moves (incl. the raw
+   *     `stiq.identity.sk` private key and the AsyncStorage-backed legacy DM blocklist),
+   *   - the two PINs + the brute-force attempt counter (via PinVault.clear).
+   */
+  private duressWipeTargets(): DuressTargets {
+    const storage = this.deps.secureStorage!;
+    const communities = this.communities!;
+    const keyRing = this.keyRing!;
+    const vault = this.vault!;
+    const vaultSession = this.vaultSession!;
+    return {
+      identity: this.identity!,
+      pins: this.pins!,
+      cache: this.deps.store,
+      // Drop the SQLCipher key + delete the legacy cache file so the encrypted events can't be
+      // forensically recovered (no-op on builds without the native store).
+      cacheFile: {wipe: () => wipeEncryptedCache(storage)},
+      session: this.sessions,
+      extra: async () => {
+        // Best-effort per-key removal so one failure can't strand later keys (finding M3): the
+        // "true fresh-install state" guarantee requires EVERY namespaced item to go, not just the
+        // first few. removeSecure hits the hardware keystore; removeAsync hits AsyncStorage — the
+        // wrong backend is a silent no-op, so each key must use the API that actually stores it.
+        const removeSecure = async (key: string): Promise<void> => {
+          try {
+            await storage.removeItem(key);
+          } catch {
+            /* best effort — keep wiping the rest */
+          }
+        };
+        const removeAsync = async (key: string): Promise<void> => {
+          try {
+            await AsyncStorage.removeItem(key);
+          } catch {
+            /* best effort — keep wiping the rest */
+          }
+        };
+        await vault.clear();
+        vaultSession.lock();
+        // Community key (the "who" secret): drop the in-memory active copy AND the stored key.
+        setActiveCommunityKey(null);
+        await clearCommunityKey();
+        // Per-community (relay-scoped) state, before clearing the list (each list record also embeds
+        // the community's base64 key). Read the list first. Beyond the content-epoch ("what") keys and
+        // the encrypted cache DB, purge the namespaced feed cache / outbox / phonebook (SecureStorage)
+        // and the joined-groups / encrypted-spaces sets (AsyncStorage) — all deanonymising residue.
+        for (const community of await communities.list()) {
+          const cid = community.id;
+          await clearStoredContentKeys(cid);
+          await wipeEncryptedCache(storage, cid);
+          await removeSecure(eventsCacheKey(cid)); // non-sqlite fallback event cache blob
+          await removeSecure(outboxKey(cid)); // pending optimistic sends
+          await removeSecure(displayNameBookKey(cid)); // learned npub→name phonebook
+          await removeSecure(gradientBookKey(cid)); // learned npub→gradient phonebook
+          await removeAsync(groupsJoinedKey(cid)); // joined NIP-29 group ids
+          await removeAsync(spacesEncryptedKey(cid)); // encrypted-space id set
+        }
+        clearActiveContentKeys();
+        await communities.clear();
+        // Every identity slot's per-identity state: signing key + credential + bound relay, plus the
+        // self profile timestamp, self display-name/gradient, drafts (PLAINTEXT unsent posts), the DM
+        // sent/reactions/failed-wraps caches (SecureStorage) and the DM blocklist (AsyncStorage).
+        for (const slot of await keyRing.listSlots()) {
+          const sid = slot.id;
+          await new KeyStore(storage, sid).reset(); // stiq_privkey_<sid>
+          await removeSecure(credTokenKey(sid));
+          await removeSecure(credSigKey(sid));
+          await removeSecure(identityRelayKey(sid));
+          await removeSecure(identityAtKey(sid));
+          await removeSecure(displayNameSelfKey(sid));
+          await removeSecure(gradientSelfKey(sid));
+          await removeSecure(draftsKey(sid));
+          await removeSecure(dmSentKey(sid));
+          await removeSecure(dmReactionsKey(sid));
+          await removeSecure(dmFailedWrapsKey(sid));
+          await removeAsync(dmBlocklistKey(sid));
+        }
+        await keyRing.clear();
+        // Pre-silo legacy globals the migration copies but never moves (incl. raw stiq.identity.sk).
+        await wipeLegacyGlobals(storage);
+      },
+    };
+  }
+
+  /**
    * Emergency kill switch: wipes all local data exactly as the duress PIN would.
    * Resets to fresh-install state. Use from Settings → Security.
    */
   async wipeAllData(): Promise<void> {
     if (!this.identity || !this.pins || !this.deps.secureStorage) return;
-    await performDuressWipe({
-      identity: this.identity,
-      pins: this.pins,
-      cache: this.deps.store,
-      cacheFile: {wipe: () => wipeEncryptedCache(this.deps.secureStorage!)},
-      session: this.sessions,
-    });
+    await performDuressWipe(this.duressWipeTargets());
     this.enrolled = false;
     this.myPubkey = undefined;
     this.inbox = [];

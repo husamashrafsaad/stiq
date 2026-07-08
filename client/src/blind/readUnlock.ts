@@ -160,6 +160,13 @@ function runOneAttempt(session: UnlockSession, socket: RelaySocket, timeoutMs: n
         return done({kind: 'error', error: data.error});
       }
       if (!data.key) return; // malformed — keep waiting
+      // The organizer must echo back the SAME epoch we requested. A mismatch (buggy/version-skewed
+      // organizer) would otherwise get cached under the requested epoch (see setContentEpochKey in
+      // the caller) — silently binding the wrong K_E to that epoch and burning the spent read-token
+      // for nothing. Treat it as fatal rather than retrying: a resend would just repeat the mismatch.
+      if (data.epoch !== session.epoch) {
+        return done({kind: 'error', error: 'organizer returned a key for the wrong epoch'});
+      }
       let key: Uint8Array;
       try {
         key = base64ToBytes(data.key);

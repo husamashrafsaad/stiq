@@ -23,6 +23,12 @@ import java.util.concurrent.Executors
  * The React Native module is process-global, but STIQ uses a long-lived feed socket alongside
  * short-lived enrollment and token-draw sockets. Every JS wrapper therefore supplies a socketId;
  * native state and emitted events are isolated by that id.
+ *
+ * Circuit isolation (audit #49): each connect passes a per-session SOCKS username/password. Tor's
+ * IsolateSOCKSAuth (on by default) gives every distinct credential pair its own circuit, so the
+ * long-lived feed/publish socket, the onboarding enrollment socket, and the token-draw socket are
+ * NOT multiplexed onto one shared circuit — matching StiqHttpModule's proven isolation model. When
+ * no credentials are supplied the handshake falls back to NO-AUTH for backward compatibility.
  */
 class StiqSocketModule(private val reactContext: ReactApplicationContext) :
     ReactContextBaseJavaModule(reactContext) {
@@ -42,7 +48,15 @@ class StiqSocketModule(private val reactContext: ReactApplicationContext) :
     private val connections = ConcurrentHashMap<String, Connection>()
 
     @ReactMethod
-    fun connect(socketId: String, url: String, socksHost: String, socksPort: Int, promise: Promise) {
+    fun connect(
+        socketId: String,
+        url: String,
+        socksHost: String,
+        socksPort: Int,
+        socksUser: String?,
+        socksPass: String?,
+        promise: Promise,
+    ) {
         val connection = Connection()
         connections.put(socketId, connection)?.let(::closeConnection)
 
@@ -67,7 +81,7 @@ class StiqSocketModule(private val reactContext: ReactApplicationContext) :
                 val input = BufferedInputStream(socket.getInputStream())
                 val output = socket.getOutputStream()
 
-                socks5Connect(input, output, host, port)
+                socks5Connect(input, output, host, port, socksUser ?: "", socksPass ?: "")
                 wsHandshake(input, output, host, port, path)
 
                 synchronized(connection.writeLock) {
@@ -158,12 +172,42 @@ class StiqSocketModule(private val reactContext: ReactApplicationContext) :
     @ReactMethod
     fun removeListeners(@Suppress("UNUSED_PARAMETER") count: Int) {}
 
-    private fun socks5Connect(input: InputStream, output: OutputStream, host: String, port: Int) {
-        output.write(byteArrayOf(0x05, 0x01, 0x00))
+    private fun socks5Connect(
+        input: InputStream,
+        output: OutputStream,
+        host: String,
+        port: Int,
+        user: String,
+        pass: String,
+    ) {
+        // Offer USER/PASS (RFC 1929) when credentials are supplied so Tor's IsolateSOCKSAuth places
+        // this session on its own circuit (audit #49); otherwise fall back to NO-AUTH.
+        val useAuth = user.isNotEmpty() || pass.isNotEmpty()
+        if (useAuth) {
+            output.write(byteArrayOf(0x05, 0x02, 0x00, 0x02)) // NO-AUTH + USER/PASS
+        } else {
+            output.write(byteArrayOf(0x05, 0x01, 0x00)) // NO-AUTH only
+        }
         output.flush()
         val selected = readFully(input, 2)
-        if (selected[0].toInt() != 0x05 || selected[1].toInt() != 0x00) {
-            throw Exception("SOCKS auth refused")
+        if (selected[0].toInt() != 0x05) throw Exception("bad SOCKS version")
+        when (selected[1].toInt() and 0xff) {
+            0x00 -> {} // NO-AUTH accepted
+            0x02 -> {
+                val u = user.toByteArray(Charsets.UTF_8)
+                val p = pass.toByteArray(Charsets.UTF_8)
+                val auth = ByteArray(3 + u.size + p.size)
+                auth[0] = 0x01 // auth subnegotiation version
+                auth[1] = u.size.toByte()
+                System.arraycopy(u, 0, auth, 2, u.size)
+                auth[2 + u.size] = p.size.toByte()
+                System.arraycopy(p, 0, auth, 3 + u.size, p.size)
+                output.write(auth)
+                output.flush()
+                val ar = readFully(input, 2)
+                if (ar[1].toInt() != 0x00) throw Exception("SOCKS auth failed")
+            }
+            else -> throw Exception("SOCKS auth refused")
         }
 
         val hostBytes = host.toByteArray(Charsets.US_ASCII)

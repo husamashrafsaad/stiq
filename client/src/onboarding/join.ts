@@ -23,6 +23,7 @@ import {isOnionWsUrl} from '../util/onion';
 import type {Community} from './community';
 import {isValidAuthKeyBase32} from '../tor/onionAuth';
 import {encodeTagPolicy, parseTagPolicy} from '../feed/tagPolicy';
+import {decodeCommunityKey} from '../blind/communityKey';
 
 export const JOIN_PREFIX = 'stiq:join:';
 export const JOIN_VERSION = 1;
@@ -40,8 +41,11 @@ const MAX_ISSUER_KEY_BYTES = 2048; // decoded SPKI DER (RSA-4096 ≈ 550B; gener
 const MAX_LABEL_LEN = 200; // community name / organizer label shown in the UI
 const HEX64_RE = /^[0-9a-f]{64}$/i; // Nostr pubkey: 32 bytes, lower/upper hex
 
-/** A plausibly-shaped issuer key: decodes as base64 and is within the SPKI size ceiling. */
-function isPlausibleIssuerKey(b64: string): boolean {
+/**
+ * A plausibly-shaped issuer key: decodes as base64 and is within the SPKI size ceiling.
+ * Exported so the sibling community-code parser (./community) can mirror the same bound.
+ */
+export function isPlausibleIssuerKey(b64: string): boolean {
   try {
     const bytes = base64ToBytes(b64);
     return bytes.length > 0 && bytes.length <= MAX_ISSUER_KEY_BYTES;
@@ -209,7 +213,11 @@ export function parseJoinCode(text: string): JoinResult {
     if (policy) community.tagPolicy = policy;
   }
   // Shared community key (base64) — lets the member attribute blind posts (relay stays blind).
+  // Mirrors the oa check below: must decode to exactly the expected 32-byte key width.
   if (typeof json.ck === 'string' && json.ck) {
+    if (!decodeCommunityKey(json.ck)) {
+      return err('join code community key is malformed');
+    }
     community.communityKey = json.ck;
   }
   // Shared onion client-auth key (base32) — reach credential for an auth-gated relay onion.

@@ -234,6 +234,9 @@ function buildJoinCode(inviteCode) {
   };
   // Onion client-auth reach credential (lever 2), present only when the relay onion is auth-gated.
   if (hasOnionAuth) json.oa = onionAuthKeyB32;
+  // Purpose-specific issuer keys (token domain separation, #3/#4/#29): posting tokens blind against
+  // pk, read tokens against rk. Present only when enabled; older clients ignore unknown fields.
+  if (TOKEN_DOMAIN_SEP) { json.pk = postKey.pubB64; json.rk = readKey.pubB64; }
   // Embed tag policy (compact keys) so new members get it from day one, before any relay sync.
   if (policy.communityTags.length > 0 || !policy.pinCommunityTags || !policy.allowMemberTags) {
     json.tp = {ct: policy.communityTags, pin: policy.pinCommunityTags, mem: policy.allowMemberTags};
@@ -585,32 +588,117 @@ const issuerVerifyKey = await crypto.subtle.importKey(
   {name: 'RSA-PSS', hash: 'SHA-384'}, false, ['verify'],
 );
 async function verifyCredential(tokenBuf, sigBuf) {
-  // RFC 9474 fixes the PSS salt length at the hash length (48); accept 0 too for robustness.
-  for (const saltLength of [48, 0]) {
-    try {
-      if (await crypto.subtle.verify({name: 'RSA-PSS', saltLength}, issuerVerifyKey, sigBuf, tokenBuf)) return true;
-    } catch { /* try the next salt length */ }
+  // RFC 9474 RSABSSA-SHA384-PSS fixes the PSS salt length at the 48-byte hash length and the issuer
+  // signs with exactly that, so verify with 48 ONLY. A saltLength-0 fallback would admit signatures
+  // the issuer never produces, needlessly widening the accepted set beyond the spec (#79).
+  try {
+    return await crypto.subtle.verify({name: 'RSA-PSS', saltLength: 48}, issuerVerifyKey, sigBuf, tokenBuf);
+  } catch { return false; }
+}
+
+// ── Token domain separation (findings #3 / #4 / #29) ─────────────────────────────
+// A blind signer can't bind a type into the (blinded) message it never sees, so when membership
+// credentials, posting tokens, and read tokens are all blind-RSA objects under ONE issuer key they
+// are cryptographically interchangeable: a drawn posting token is itself a valid draw credential
+// (unbounded minting, #3/#4) and a posting token / enrollment credential doubles as a read-token
+// (#29). The robust fix is a DISTINCT issuer keypair per purpose. Membership credentials keep the
+// existing issuer key (K_enroll = issuer_private.pem / issuer_public.b64, already in the community
+// code + relay config); posting tokens are signed under K_post and read tokens under K_read, so the
+// draw credential check (verifyCredential, bound to K_enroll) rejects any drawn token, and the read
+// meter (bound to K_read) rejects posting tokens + credentials.
+//
+// Enabling is a COORDINATED cross-layer change (see the CROSS-LAYER SPEC in the security handoff):
+// the RELAY must verify posting tokens ONLY against K_post, and the CLIENT must blind each purpose
+// against its own key (K_post / K_read are surfaced via /api/token-keys and the join code's pk/rk).
+// It is therefore OFF by default — with the flag unset the organizer signs every purpose with the
+// single issuer key exactly as before, so the current single-key deployment is unaffected.
+const TOKEN_DOMAIN_SEP = process.env.STIQ_TOKEN_DOMAIN_SEP === '1' || process.env.STIQ_TOKEN_DOMAIN_SEP === 'true';
+
+// Load an existing purpose keypair (PEM + public b64 sidecars) or mint + persist a fresh 2048-bit
+// RSA-PSS one on first run (mirrors loadOrMintCommunityKey). Extractable so blindrsa-ts can export
+// it to JWK for the raw-math blind signature.
+async function loadOrMintPurposeKey(name) {
+  const privPath = join(__dirname, name + '_private.pem');
+  const pubPath  = join(__dirname, name + '_public.b64');
+  if (existsSync(privPath) && existsSync(pubPath)) {
+    const pem = readFileSync(privPath, 'utf8')
+      .replace(/-----BEGIN PRIVATE KEY-----/, '').replace(/-----END PRIVATE KEY-----/, '').replace(/\s+/g, '');
+    const priv = await crypto.subtle.importKey('pkcs8', Buffer.from(pem, 'base64'), {name: 'RSA-PSS', hash: 'SHA-384'}, true, ['sign']);
+    const pubB64 = readFileSync(pubPath, 'utf8').trim();
+    const pub = await crypto.subtle.importKey('spki', Buffer.from(pubB64, 'base64'), {name: 'RSA-PSS', hash: 'SHA-384'}, false, ['verify']);
+    return {priv, pub, pubB64};
   }
-  return false;
+  const kp = await crypto.subtle.generateKey(
+    {name: 'RSA-PSS', hash: 'SHA-384', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1])},
+    true, ['sign', 'verify'],
+  );
+  const pkcs8 = Buffer.from(await crypto.subtle.exportKey('pkcs8', kp.privateKey));
+  const spki  = Buffer.from(await crypto.subtle.exportKey('spki', kp.publicKey));
+  const pem = '-----BEGIN PRIVATE KEY-----\n' + pkcs8.toString('base64').match(/.{1,64}/g).join('\n') + '\n-----END PRIVATE KEY-----\n';
+  try { writeFileSync(privPath, pem); chmodSync(privPath, 0o600); } catch { /* best-effort persistence */ }
+  const pubB64 = spki.toString('base64');
+  try { writeFileSync(pubPath, pubB64 + '\n'); } catch { /* best-effort persistence */ }
+  const priv = await crypto.subtle.importKey('pkcs8', pkcs8, {name: 'RSA-PSS', hash: 'SHA-384'}, true, ['sign']);
+  return {priv, pub: kp.publicKey, pubB64};
+}
+
+// K_post signs posting tokens; K_read signs read tokens. Both default to the issuer key when domain
+// separation is OFF, so the draw + unlock paths are byte-identical to today unless it is enabled.
+let postKey = {priv: privateKey, pub: issuerVerifyKey, pubB64: issuerPubKeyB64};
+let readKey = {priv: privateKey, pub: issuerVerifyKey, pubB64: issuerPubKeyB64};
+if (TOKEN_DOMAIN_SEP) {
+  postKey = await loadOrMintPurposeKey('post_token_key');
+  readKey = await loadOrMintPurposeKey('read_token_key');
+  console.log('[organizer] token domain separation ON — posting + read tokens use dedicated issuer keys');
+}
+
+// Verify a read-token against K_read (the issuer key when domain separation is off). Salt length 48
+// per RFC 9474, matching verifyCredential.
+async function verifyReadToken(tokenBuf, sigBuf) {
+  try {
+    return await crypto.subtle.verify({name: 'RSA-PSS', saltLength: 48}, readKey.pub, sigBuf, tokenBuf);
+  } catch { return false; }
 }
 
 // Content epoch key custody (lever 1 read meter). Custodies the rotating K_E that seal blind-post
-// bodies and hands one to a member who SPENDS a valid blind read-token (mailbox kind 9026). A
-// read-token is the same blind-RSA object as a posting token, so verifyCredential is the verifier;
-// the read spent-set (separate from the relay's posting spent-set) enforces one epoch unlock per
-// token. rotateEvery bounds a leaked K_E's blast radius. SHIPS DARK until the client requests
-// unlocks + the recordPost/publish-epoch wires below are driven (see ANONYMIZATION handoff).
+// bodies and hands one to a member who SPENDS a valid blind read-token (mailbox kind 9026). The read
+// token is verified against K_read (its own key when domain separation is on) so a posting token or
+// membership credential can't satisfy it (#29); the read spent-set (separate from the relay's posting
+// spent-set) enforces one epoch unlock per token. rotateEvery bounds a leaked K_E's blast radius.
+// SHIPS DARK until the client requests unlocks + the recordPost/publish-epoch wires below are driven.
 const CONTENT_ROTATE_EVERY = Math.max(1, parseInt(process.env.STIQ_CONTENT_ROTATE_EVERY || '500', 10) || 500);
 const contentCustody = createContentKeyCustody({
   rotateEvery: CONTENT_ROTATE_EVERY,
   statePath: join(__dirname, 'content_epochs.json'),
-  verifyToken: verifyCredential,
+  verifyToken: verifyReadToken,
+  // Junk/invalid unlock requests get NO reply (no mined+signed 9027), removing the attacker-forced
+  // PoW work the enroll/draw paths were already hardened against (#31). Live getter — tracks the
+  // dashboard's Draw-protection toggle without a restart.
+  dropInvalid: () => mailboxPolicy.dropInvalid,
 });
 
 // Clean base64 only. Rejecting junk also closes a delimiter-injection: a blinded entry containing
 // a separator byte could otherwise let two DISTINCT requests hash to one idempotency key, skip the
 // quota check, and mint tokens for free. (RSA-blinded tokens are ~256+ base64 chars; cap generously.)
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+// A single GLOBAL mutex serializing the draw critical section (#15). The read→quota-check→blind-sign
+// →write in drawTokensForMember spans awaits, and the mailbox runs handlers concurrently
+// (maxConcurrent), so the section must be serialized. Per-credential locking is NOT enough: loadDraws()
+// reads the WHOLE draws.json and saveDraws() overwrites the WHOLE file, so two concurrent draws for
+// DIFFERENT credentials each load a snapshot and both write it back — the earlier committer's
+// used/seen increment is silently clobbered, and that member re-draws a fresh TOKENS_PER_EPOCH quota,
+// defeating the per-epoch mint cap. One global chain makes the entire loadDraws→quota-check→
+// blind-sign→saveDraws section atomic across ALL credentials: different credentials queue rather than
+// race. Correctness over throughput here — the mailbox already bounds concurrency to a handful, and a
+// draw is infrequent per member. The chain swallows each task's rejection so one failure can't wedge
+// the queue.
+let drawChain = Promise.resolve();
+function withDrawLock(fn) {
+  const run = drawChain.then(fn, fn); // run regardless of the prior draw's outcome
+  drawChain = run.catch(() => {});    // keep the chain alive across a rejected draw
+  return run;
+}
 
 async function drawTokensForMember(payload) {
   const {credToken, credSig, blinded} = payload || {};
@@ -646,44 +734,53 @@ async function drawTokensForMember(payload) {
   // retry after a lost response resends the SAME blinded set, so if we've already answered it we must
   // NOT charge the quota again — else a few dropped Tor round-trips would drain a member's allowance.
   const reqHash = createHash('sha256').update(JSON.stringify(blinded)).digest('hex');
-  const draws = loadDraws();
-  const perCred = draws[credId] || {};
-  const state = epState(perCred[ep]);
-  const already = state.seen.includes(reqHash);
-  // Per-credential request-count cap (distinct requests, not tokens): bounds how many separate
-  // signing batches + draws.json rewrites one credential can force per epoch, on top of the token
-  // quota. A retry of an already-seen request (`already`) is idempotent and never counts. cap:0 tells
-  // a cap-aware client to STOP (resolves to an empty draw, not a surfaced error) instead of re-drawing
-  // and issuing yet another request. 0 = unlimited.
-  const maxDraws = mailboxPolicy.maxDrawsPerEpoch;
-  if (!already && maxDraws > 0 && state.seen.length >= maxDraws) {
-    return {error: `draw request limit reached this epoch (${maxDraws}/epoch)`, cap: 0};
-  }
-  if (!already && state.used + blinded.length > TOKENS_PER_EPOCH) {
-    // Report how many tokens this credential may STILL draw this epoch (0 once the quota is spent).
-    // A cap-aware client re-draws exactly `cap` and stops when it hits 0 — so a member who already
-    // drew part of their allowance tops up the remainder instead of getting a hard rejection.
-    return {
-      error: `epoch token limit reached (${TOKENS_PER_EPOCH}/epoch)`,
-      cap: Math.max(0, TOKENS_PER_EPOCH - state.used),
-    };
-  }
-  // Deterministic: re-signing an already-answered request yields the identical signatures.
-  const sigs = [];
-  for (const b of blinded) {
-    const sig = await suite.blindSign(privateKey, Buffer.from(b, 'base64'));
-    sigs.push(Buffer.from(sig).toString('base64'));
-  }
-  if (!already) {
-    state.used += blinded.length;
-    state.seen.push(reqHash);
-    perCred[ep] = state;
-    // Prune stale epochs (day-numbers) so draws.json stays bounded over months of uptime.
-    for (const k of Object.keys(perCred)) { if (Number(k) < epoch - 1) delete perCred[k]; }
-    draws[credId] = perCred;
-    saveDraws(draws);
-  }
-  return {sigs};
+  // Posting tokens sign under K_post, read tokens under K_read (both = the issuer key when domain
+  // separation is off) so a drawn token can never pass verifyCredential and be replayed as a draw
+  // credential (#3/#4) or satisfy the read meter with the wrong purpose (#29).
+  const signKey = payload.purpose === 'read' ? readKey.priv : postKey.priv;
+  // Serialize the read-modify-write globally (#15): the whole load→quota-check→sign→persist section
+  // runs inside the mutex so concurrent draws — same OR different credential — see each other's
+  // committed `used` instead of racing on a stale whole-file snapshot.
+  return withDrawLock(async () => {
+    const draws = loadDraws();
+    const perCred = draws[credId] || {};
+    const state = epState(perCred[ep]);
+    const already = state.seen.includes(reqHash);
+    // Per-credential request-count cap (distinct requests, not tokens): bounds how many separate
+    // signing batches + draws.json rewrites one credential can force per epoch, on top of the token
+    // quota. A retry of an already-seen request (`already`) is idempotent and never counts. cap:0 tells
+    // a cap-aware client to STOP (resolves to an empty draw, not a surfaced error) instead of re-drawing
+    // and issuing yet another request. 0 = unlimited.
+    const maxDraws = mailboxPolicy.maxDrawsPerEpoch;
+    if (!already && maxDraws > 0 && state.seen.length >= maxDraws) {
+      return {error: `draw request limit reached this epoch (${maxDraws}/epoch)`, cap: 0};
+    }
+    if (!already && state.used + blinded.length > TOKENS_PER_EPOCH) {
+      // Report how many tokens this credential may STILL draw this epoch (0 once the quota is spent).
+      // A cap-aware client re-draws exactly `cap` and stops when it hits 0 — so a member who already
+      // drew part of their allowance tops up the remainder instead of getting a hard rejection.
+      return {
+        error: `epoch token limit reached (${TOKENS_PER_EPOCH}/epoch)`,
+        cap: Math.max(0, TOKENS_PER_EPOCH - state.used),
+      };
+    }
+    // Deterministic: re-signing an already-answered request yields the identical signatures.
+    const sigs = [];
+    for (const b of blinded) {
+      const sig = await suite.blindSign(signKey, Buffer.from(b, 'base64'));
+      sigs.push(Buffer.from(sig).toString('base64'));
+    }
+    if (!already) {
+      state.used += blinded.length;
+      state.seen.push(reqHash);
+      perCred[ep] = state;
+      // Prune stale epochs (day-numbers) so draws.json stays bounded over months of uptime.
+      for (const k of Object.keys(perCred)) { if (Number(k) < epoch - 1) delete perCred[k]; }
+      draws[credId] = perCred;
+      saveDraws(draws);
+    }
+    return {sigs};
+  });
 }
 
 // ── HTTP helpers ──────────────────────────────────────────────────────────────
@@ -693,10 +790,42 @@ function json(res, data, status = 200) {
   res.end(JSON.stringify(data));
 }
 
-function readBody(req) {
+// Return a generic client-facing error while logging the real one server-side, so raw exception
+// text (fs paths, JSON parse offsets, library internals) never reaches the caller (#61).
+function fail(res, e, status = 400, msg = 'request failed') {
+  console.error('[organizer] ' + (e?.stack || e?.message || e));
+  return json(res, {error: msg}, status);
+}
+
+// Security headers for the key-holding admin dashboard (#60/#62): a strict CSP (default/connect/
+// img 'self') contains any injected script — it can't beacon the community key/code to an external
+// host — while frame-ancestors 'none' + X-Frame-Options block clickjacking and nosniff stops MIME
+// confusion. 'unsafe-inline' remains for now because the UI still uses inline event handlers;
+// migrating those (organizer.html) to addEventListener is the follow-up that lets it be dropped.
+const SECURITY_HEADERS = {
+  'Content-Security-Policy':
+    "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; " +
+    "script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+};
+
+// Cap the buffered body so an unauthenticated caller (POST /api/login is parsed before auth) can't
+// stream unbounded bytes into memory and exhaust the single-threaded organizer (#27). Content-Length
+// is checked first for a fast reject; the running total is enforced too (a lying/absent header, or
+// chunked transfer). On overflow the socket is destroyed.
+const DEFAULT_MAX_BODY = 1024 * 1024; // 1 MB — covers config/sign/moderator bodies + typical draws
+function readBody(req, limit = DEFAULT_MAX_BODY) {
   return new Promise((ok, fail) => {
+    const cl = Number(req.headers['content-length']);
+    if (Number.isFinite(cl) && cl > limit) { req.destroy(); return fail(new Error('request body too large')); }
     let d = '';
-    req.on('data', c => { d += c; });
+    let len = 0;
+    req.on('data', c => {
+      len += c.length;
+      if (len > limit) { req.destroy(); return fail(new Error('request body too large')); }
+      d += c;
+    });
     req.on('end', () => ok(d));
     req.on('error', fail);
   });
@@ -704,7 +833,7 @@ function readBody(req) {
 
 function serveFile(res, filePath, contentType) {
   try {
-    res.writeHead(200, {'Content-Type': contentType, 'Cache-Control': 'no-store'});
+    res.writeHead(200, {'Content-Type': contentType, 'Cache-Control': 'no-store', ...SECURITY_HEADERS});
     res.end(readFileSync(filePath));
   } catch {
     res.writeHead(404); res.end('Not found');
@@ -721,12 +850,42 @@ function serveFile(res, filePath, contentType) {
 // loopback in that case and the non-loopback check below would not otherwise fire.
 const ORG_PASSWORD = process.env.STIQ_ORG_PASSWORD || '';
 const REQUIRE_PASSWORD = process.env.STIQ_REQUIRE_PASSWORD === '1' || process.env.STIQ_REQUIRE_PASSWORD === 'true';
-const sessions = new Set();
 
+// Sessions carry issued-at + last-seen so a leaked cookie can't live until process restart (#59):
+// idle + absolute TTLs bound each token's lifetime, the map is capped so repeated logins can't grow
+// it unbounded, and POST /api/logout evicts one. token -> {created, last} (ms).
+const sessions = new Map();
+const SESSION_IDLE_MS = 12 * 3600 * 1000;   // evict after 12h of inactivity
+const SESSION_ABS_MS  = 24 * 3600 * 1000;   // hard cap regardless of activity
+const MAX_SESSIONS    = 64;
+function pruneSessions(now = Date.now()) {
+  for (const [tok, s] of sessions) {
+    if (now - s.created > SESSION_ABS_MS || now - s.last > SESSION_IDLE_MS) sessions.delete(tok);
+  }
+}
+
+// Login throttle (#26/#66): the dashboard guards the issuer RSA + organizer keys behind one
+// password, and over a Tor onion every request shares the loopback source, so a per-IP lockout is
+// both meaningless AND lets an attacker lock out the operator. Instead we hard-cap attempts per
+// fixed window (regardless of concurrency) and apply an escalating delay after consecutive failures.
+// A correct password resets both, so the operator is barely slowed while a brute-force is throttled
+// to the window cap.
+const LOGIN_WINDOW_MS = 60 * 1000;
+const LOGIN_MAX_PER_WINDOW = 30;
+let loginWindowStart = 0, loginWindowCount = 0, loginFails = 0;
+function loginWindowExceeded(now) {
+  if (now - loginWindowStart > LOGIN_WINDOW_MS) { loginWindowStart = now; loginWindowCount = 0; }
+  loginWindowCount += 1;
+  return loginWindowCount > LOGIN_MAX_PER_WINDOW;
+}
+function loginFailDelayMs() { return Math.min(loginFails * loginFails * 100, 10_000); }
+
+// Compare via fixed-length SHA-256 digests so the running time — and the code path — never depend on
+// the secret's length (a bare length pre-check leaks len(STIQ_ORG_PASSWORD) via timing, #78).
 function constantTimeEqual(a, b) {
-  const ba = Buffer.from(a), bb = Buffer.from(b);
-  if (ba.length !== bb.length) return false;
-  return timingSafeEqual(ba, bb);
+  const ha = createHash('sha256').update(String(a)).digest();
+  const hb = createHash('sha256').update(String(b)).digest();
+  return timingSafeEqual(ha, hb);
 }
 function sessionToken(req) {
   const m = /(?:^|;\s*)stiq_org=([a-f0-9]+)/.exec(req.headers.cookie || '');
@@ -734,7 +893,66 @@ function sessionToken(req) {
 }
 function isAuthed(req) {
   if (!ORG_PASSWORD) return true; // local-only mode
-  return sessions.has(sessionToken(req));
+  const tok = sessionToken(req);
+  const s = tok && sessions.get(tok);
+  if (!s) return false;
+  const now = Date.now();
+  if (now - s.created > SESSION_ABS_MS || now - s.last > SESSION_IDLE_MS) { sessions.delete(tok); return false; }
+  s.last = now;
+  return true;
+}
+
+// ── CSRF / DNS-rebinding defenses (#12/#28) ──────────────────────────────────────
+// This process holds the issuer RSA key, organizer Nostr key, and community key. Two browser-borne
+// threats need blocking even with SameSite=Strict:
+//   • DNS rebinding — an attacker page rebinds its hostname to 127.0.0.1 so its script is "same
+//     origin" with a local dashboard. Defence: local-only mode is only ever reached over loopback,
+//     so reject any non-loopback Host outright, for EVERY method (a rebound GET /api/community-code
+//     would exfiltrate the community key).
+//   • Cross-site state change — a 'simple' cross-site POST (text/plain body, no preflight). Defence:
+//     if an Origin header is present it must match Host; a cross-site request carries the attacker's
+//     Origin and is rejected. Requests with no Origin (non-browser tooling, same-origin navigations)
+//     are allowed. Applied to every state-changing method in BOTH modes.
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+function hostIsLoopback(req) {
+  const name = String(req.headers.host || '').toLowerCase().replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+  return LOOPBACK_HOSTS.has(name);
+}
+
+// The origin the CSRF check expects a browser to send. A TLS-terminating reverse proxy commonly
+// rewrites the Host header to the backend (e.g. nginx `proxy_set_header Host localhost:7799`) while
+// the browser still sends the EXTERNAL Origin (https://dash.example.org). A bare Origin===Host check
+// would then 403 every dashboard POST/DELETE (#S5, breaks reverse-proxy deploys). Two operator knobs,
+// in priority order, tell us the real external host:
+//   1. STIQ_PUBLIC_ORIGIN — the external origin/URL the dashboard is served from (e.g.
+//      https://dash.example.org). Preferred: it's explicit and can't be spoofed by a request header.
+//   2. X-Forwarded-Host — the external Host the proxy saw, forwarded as `proxy_set_header
+//      X-Forwarded-Host $host`. Consistent with the existing trust of X-Forwarded-Proto (the login
+//      Secure-cookie decision), i.e. we already trust the fronting proxy's X-Forwarded-* headers.
+// With NEITHER set we fall back to the request Host, so the direct loopback + onion-direct deployments
+// (no proxy, so a cross-site attacker cannot inject X-Forwarded-* without a CORS preflight that this
+// server never satisfies) keep the exact CSRF / DNS-rebinding defence they had before.
+function parseHostFromOrigin(v) {
+  if (!v) return null;
+  const s = String(v).trim();
+  // A bare `host:port` (no scheme) parses as scheme:path with an EMPTY host, so treat an empty host
+  // as a parse miss and retry with an assumed scheme rather than silently dropping the config.
+  try { const h = new URL(s).host.toLowerCase(); if (h) return h; } catch { /* not a full URL */ }
+  try { const h = new URL('https://' + s).host.toLowerCase(); if (h) return h; } catch { /* unparseable */ }
+  return null;
+}
+const PUBLIC_ORIGIN_HOST = parseHostFromOrigin(process.env.STIQ_PUBLIC_ORIGIN);
+function expectedOriginHost(req) {
+  if (PUBLIC_ORIGIN_HOST) return PUBLIC_ORIGIN_HOST;
+  const xfh = req.headers['x-forwarded-host'];
+  if (xfh) return String(xfh).split(',')[0].trim().toLowerCase(); // first hop = the client-facing host
+  return String(req.headers.host || '').toLowerCase();
+}
+function originMatchesHost(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true; // no Origin — not a cross-site browser request
+  try { return new URL(origin).host.toLowerCase() === expectedOriginHost(req); }
+  catch { return false; }
 }
 
 const LOGIN_HTML = `<!doctype html><meta charset=utf-8><title>stiq organizer — sign in</title>
@@ -750,24 +968,59 @@ button{background:#e8f54e;color:#000;font-weight:700;border:none;cursor:pointer}
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost:' + PORT);
 
+  // DNS-rebinding guard (#12/#28): local-only mode is only ever reached over loopback, so a
+  // non-loopback Host is an attack (rebound to 127.0.0.1) or a misconfig. Blocks every method.
+  if (!ORG_PASSWORD && !hostIsLoopback(req)) {
+    res.writeHead(403); return res.end('{"error":"bad host"}');
+  }
+  // Cross-site CSRF guard (#12/#28): a state-changing request with a mismatched Origin is cross-site.
+  if (req.method !== 'GET' && req.method !== 'HEAD' && !originMatchesHost(req)) {
+    res.writeHead(403); return res.end('{"error":"bad origin"}');
+  }
+
   // Login (the only route reachable while unauthenticated).
   if (req.method === 'POST' && url.pathname === '/api/login') {
+    const now = Date.now();
+    if (loginWindowExceeded(now)) {
+      res.writeHead(429, {'Retry-After': '60'}); return res.end('{"error":"too many attempts"}');
+    }
+    const delay = loginFailDelayMs();
+    if (delay > 0) await new Promise(r => setTimeout(r, delay));
     try {
-      const {password} = JSON.parse(await readBody(req));
+      const {password} = JSON.parse(await readBody(req, 16 * 1024));
       if (ORG_PASSWORD && constantTimeEqual(password ?? '', ORG_PASSWORD)) {
+        loginFails = 0;
+        pruneSessions(now);
+        if (sessions.size >= MAX_SESSIONS) { // evict the oldest so the map stays bounded
+          let oldest = null;
+          for (const [t, s] of sessions) if (!oldest || s.created < oldest[1].created) oldest = [t, s];
+          if (oldest) sessions.delete(oldest[0]);
+        }
         const token = randomBytes(32).toString('hex');
-        sessions.add(token);
-        res.writeHead(200, {'Set-Cookie': `stiq_org=${token}; HttpOnly; SameSite=Strict; Path=/`});
+        sessions.set(token, {created: now, last: now});
+        // Mark Secure only when a TLS-terminating reverse proxy fronted us (X-Forwarded-Proto:https)
+        // — a bare Secure would drop the cookie over the plain-http Tor onion deployment (#58).
+        const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+        res.writeHead(200, {'Set-Cookie': `stiq_org=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(SESSION_ABS_MS / 1000)}${secure}`});
         return res.end('{"ok":true}');
       }
     } catch { /* fall through to 401 */ }
+    loginFails += 1;
     res.writeHead(401); return res.end('{"error":"unauthorized"}');
+  }
+
+  // Logout: evict the current session token so a leaked cookie can be revoked without a restart (#59).
+  if (req.method === 'POST' && url.pathname === '/api/logout') {
+    const tok = sessionToken(req);
+    if (tok) sessions.delete(tok);
+    res.writeHead(200, {'Set-Cookie': 'stiq_org=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0'});
+    return res.end('{"ok":true}');
   }
 
   // Gate everything else behind a session when a password is configured.
   if (!isAuthed(req)) {
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
-      res.writeHead(200, {'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store'});
+      res.writeHead(200, {'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...SECURITY_HEADERS});
       return res.end(LOGIN_HTML);
     }
     res.writeHead(401); return res.end('{"error":"unauthorized"}');
@@ -791,6 +1044,18 @@ const server = createServer(async (req, res) => {
 
   if (req.method === 'GET' && url.pathname === '/api/organizer-key') {
     return json(res, {npub: organizer.npub, relayWs: RELAY_WS});
+  }
+
+  // Purpose-key public keys for the coordinated token-domain-separation rollout (#3/#4/#29): the
+  // relay config needs the posting key to verify posts, the client needs both to blind each purpose.
+  // Empty strings when domain separation is off (single issuer key still verifies everything).
+  if (req.method === 'GET' && url.pathname === '/api/token-keys') {
+    return json(res, {
+      domainSeparation: TOKEN_DOMAIN_SEP,
+      enrollPubKey: issuerPubKeyB64,
+      postPubKey: TOKEN_DOMAIN_SEP ? postKey.pubB64 : '',
+      readPubKey: TOKEN_DOMAIN_SEP ? readKey.pubB64 : '',
+    });
   }
 
   if (req.method === 'GET' && url.pathname === '/api/qr') {
@@ -851,12 +1116,16 @@ const server = createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && url.pathname === '/api/sign') {
+    let requestCode;
+    try { ({requestCode} = JSON.parse(await readBody(req))); }
+    catch { return json(res, {error: 'invalid request'}, 400); }
     try {
-      const {requestCode} = JSON.parse(await readBody(req));
-      const result = await blindSign(requestCode.trim());
+      const result = await blindSign(String(requestCode ?? '').trim());
       return json(res, result);
     } catch (e) {
-      return json(res, {error: e.message}, 400);
+      // blindSign / issueInviteCredential throw user-facing domain errors (bad request code, invite
+      // already used) that echo caller input, not host internals — safe to surface (#61).
+      return json(res, {error: e.message || 'sign failed'}, 400);
     }
   }
 
@@ -866,18 +1135,22 @@ const server = createServer(async (req, res) => {
   // linked to an npub, so no one can selectively kill a member's ability to post.
   if (req.method === 'POST' && url.pathname === '/api/sign-tokens') {
     try {
-      const {blinded} = JSON.parse(await readBody(req));
+      // Large cap: an authenticated batch can carry up to TOKENS_PER_EPOCH blinded tokens (each ~344
+      // base64 chars) — well past the default 1 MB body limit for a big quota. Length is re-checked
+      // below regardless.
+      const {blinded} = JSON.parse(await readBody(req, 64 * 1024 * 1024));
       if (!Array.isArray(blinded) || blinded.length === 0 || blinded.length > TOKENS_PER_EPOCH) {
         return json(res, {error: `draw between 1 and ${TOKENS_PER_EPOCH} tokens per request`}, 400);
       }
       const sigs = [];
       for (const b of blinded) {
-        const sig = await suite.blindSign(privateKey, Buffer.from(String(b), 'base64'));
+        // Manual posting-token issuance → K_post (the issuer key when domain separation is off, #3/#4).
+        const sig = await suite.blindSign(postKey.priv, Buffer.from(String(b), 'base64'));
         sigs.push(Buffer.from(sig).toString('base64'));
       }
       return json(res, {sigs});
     } catch (e) {
-      return json(res, {error: e.message}, 400);
+      return fail(res, e);
     }
   }
 
@@ -906,7 +1179,7 @@ const server = createServer(async (req, res) => {
       saveTokenPolicy(n);
       return json(res, {ok: true, tokensPerEpoch: n});
     } catch (e) {
-      return json(res, {error: e.message}, 400);
+      return fail(res, e);
     }
   }
 
@@ -922,7 +1195,7 @@ const server = createServer(async (req, res) => {
       saveMailboxPolicy(mailboxPolicy);
       return json(res, {ok: true, ...mailboxPolicy});
     } catch (e) {
-      return json(res, {error: e.message}, 400);
+      return fail(res, e);
     }
   }
 
@@ -933,13 +1206,15 @@ const server = createServer(async (req, res) => {
   if (req.method === 'POST' && url.pathname === '/api/moderators') {
     try {
       const {npub} = JSON.parse(await readBody(req));
-      if (!npub || !npub.startsWith('npub1')) {
+      // Validate the full bech32 npub shape (not just the prefix) so no quotes/parens/semicolons can
+      // be persisted and later rendered — closes the stored-value half of the moderator XSS (#13).
+      if (typeof npub !== 'string' || !/^npub1[02-9ac-hj-np-z]{58}$/.test(npub)) {
         return json(res, {error: 'Must be a valid npub1… string.'}, 400);
       }
       const mods = loadMods();
       if (!mods.includes(npub)) { mods.push(npub); saveMods(mods); }
       return json(res, {moderators: mods});
-    } catch (e) { return json(res, {error: e.message}, 400); }
+    } catch (e) { return fail(res, e); }
   }
 
   if (req.method === 'DELETE' && url.pathname.startsWith('/api/moderators/')) {
@@ -955,7 +1230,7 @@ const server = createServer(async (req, res) => {
       const event  = signRoster(loadMods());
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, event});
-    } catch (e) { return json(res, {error: e.message}, 500); }
+    } catch (e) { return fail(res, e, 500); }
   }
 
   // Limits: GET current policy, POST to update + sign + publish a kind-30078 stiq:limits event.
@@ -974,7 +1249,7 @@ const server = createServer(async (req, res) => {
       const event  = signLimits(limits);
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, limits, event});
-    } catch (e) { return json(res, {error: e.message}, 400); }
+    } catch (e) { return fail(res, e); }
   }
 
   // Tag policy: GET current, POST to update + sign + publish a kind-30078 stiq:tag-policy event.
@@ -1013,7 +1288,7 @@ const server = createServer(async (req, res) => {
       }));
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, event});
-    } catch (e) { return json(res, {error: e.message}, 400); }
+    } catch (e) { return fail(res, e); }
   }
 
   // Community guide: GET current draft, POST to save + sign + publish a kind-30023 article.
@@ -1031,7 +1306,7 @@ const server = createServer(async (req, res) => {
       const event  = signGuide(guide.title, guide.content);
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, guide, event});
-    } catch (e) { return json(res, {error: e.message}, 400); }
+    } catch (e) { return fail(res, e); }
   }
 
   // Post labels: GET current set, POST to save + sign + publish kind-30078 stiq:labels.
@@ -1048,7 +1323,7 @@ const server = createServer(async (req, res) => {
       }));
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, labels, event});
-    } catch (e) { return json(res, {error: e.message}, 400); }
+    } catch (e) { return fail(res, e); }
   }
 
   // Per-post-type rules: GET current, POST to save + sign + publish kind-30078 stiq:post-rules.
@@ -1066,7 +1341,7 @@ const server = createServer(async (req, res) => {
       }));
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, postRules: rules, event});
-    } catch (e) { return json(res, {error: e.message}, 400); }
+    } catch (e) { return fail(res, e); }
   }
 
   // Picture limits: GET current, POST to save + sign + publish kind-30078 stiq:picture-limits.
@@ -1102,7 +1377,7 @@ const server = createServer(async (req, res) => {
         }
       }
       return json(res, {ok: result.ok, message: (result.message || '') + relayNote, pictureRules: rules, event});
-    } catch (e) { return json(res, {error: e.message}, 400); }
+    } catch (e) { return fail(res, e); }
   }
 
   // Moderation reason buckets: GET current, POST to save + sign + publish kind-30078 stiq:reasons.
@@ -1119,7 +1394,7 @@ const server = createServer(async (req, res) => {
       }));
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, reasons: cfg, event});
-    } catch (e) { return json(res, {error: e.message}, 400); }
+    } catch (e) { return fail(res, e); }
   }
 
   // Permissions: GET current per-moderator scopes, POST to save + sign + publish kind-30078
@@ -1151,7 +1426,7 @@ const server = createServer(async (req, res) => {
       writeRelayConfig(cfg);
       return json(res, {ok: true, configured: key.length > 0});
     } catch (e) {
-      return json(res, {error: e.message}, e && e.code === 'EACCES' ? 500 : 400);
+      return fail(res, e, e && e.code === 'EACCES' ? 500 : 400);
     }
   }
 
@@ -1165,7 +1440,7 @@ const server = createServer(async (req, res) => {
       const event = signPermissions(perms.def, perms.mods);
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, permissions: perms, event});
-    } catch (e) { return json(res, {error: e.message}, 400); }
+    } catch (e) { return fail(res, e); }
   }
 
   // Mod limits: GET current caps, POST to save + sign + publish kind-30078 stiq:mod-limits.
@@ -1179,7 +1454,7 @@ const server = createServer(async (req, res) => {
       const event = signConfig('stiq:mod-limits', [], JSON.stringify(limits));
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, modLimits: limits, event});
-    } catch (e) { return json(res, {error: e.message}, 400); }
+    } catch (e) { return fail(res, e); }
   }
 
   // Governance: GET current, POST to save + sign + publish kind-30078 stiq:gov.
@@ -1193,7 +1468,7 @@ const server = createServer(async (req, res) => {
       const event = signConfig('stiq:gov', [], JSON.stringify(gov));
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, gov, event});
-    } catch (e) { return json(res, {error: e.message}, 400); }
+    } catch (e) { return fail(res, e); }
   }
 
   // Community: GET current identity/settings, POST to save + sign + publish kind-30078 stiq:community.
@@ -1207,7 +1482,7 @@ const server = createServer(async (req, res) => {
       const event = signConfig('stiq:community', [], JSON.stringify(cfg));
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, community: cfg, event});
-    } catch (e) { return json(res, {error: e.message}, 400); }
+    } catch (e) { return fail(res, e); }
   }
 
   // Rising ranking: GET current, POST to save + sign + publish kind-30078 stiq:ranking.
@@ -1221,7 +1496,7 @@ const server = createServer(async (req, res) => {
       const event = signConfig('stiq:ranking', [], JSON.stringify(r));
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, ranking: r, event});
-    } catch (e) { return json(res, {error: e.message}, 400); }
+    } catch (e) { return fail(res, e); }
   }
 
   res.writeHead(404); res.end('Not found');
@@ -1238,6 +1513,12 @@ if ((!isLoopback || REQUIRE_PASSWORD) && !ORG_PASSWORD) {
   console.error('Refusing to start: ' + why + ' but STIQ_ORG_PASSWORD is not set. The issuer + organizer keys live here — set a password to expose the dashboard.');
   process.exit(1);
 }
+
+// Bound slow/large requests so an unauthenticated caller can't hold sockets or dribble a body open
+// forever (#27), complementing readBody's size cap.
+server.requestTimeout = 30_000;
+server.headersTimeout = 15_000;
+server.maxHeadersCount = 100;
 
 server.listen(PORT, BIND, () => {
   console.log('Stiq Organizer running at http://' + BIND + ':' + PORT + (ORG_PASSWORD ? ' (password protected)' : ' (local-only, no auth)'));

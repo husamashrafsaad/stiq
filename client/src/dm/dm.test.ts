@@ -8,6 +8,7 @@ import {
   createDmSeal,
   createDmReactionSeal,
   mineGiftWrap,
+  randomPastTimestamp,
 } from './dm';
 import {countLeadingZeroBits} from './nip13';
 
@@ -132,6 +133,31 @@ describe('NIP-17 sealed DMs', () => {
     const opened = openDM(wrap, bobSK);
     expect(opened.text).toBe('');
     expect(opened.reaction).toEqual({targetRumorId, emoji: '🔥'});
+  });
+});
+
+describe('gift-wrap timestamp jitter (audit #25)', () => {
+  const TWO_DAYS = 2 * 24 * 60 * 60;
+
+  it('fuzzes created_at from the CSPRNG, never Math.random, within the 2-day window', () => {
+    const mathSpy = jest.spyOn(Math, 'random');
+    for (let i = 0; i < 200; i++) {
+      const now = Math.floor(Date.now() / 1000);
+      const ts = randomPastTimestamp();
+      // Fuzzed into the past only, never the future, never more than 2 days back.
+      expect(ts).toBeLessThanOrEqual(now + 1);
+      expect(ts).toBeGreaterThanOrEqual(now - TWO_DAYS - 1);
+    }
+    // The old implementation drew the offset from Math.random — the CSPRNG path must not.
+    expect(mathSpy).not.toHaveBeenCalled();
+    mathSpy.mockRestore();
+  });
+
+  it('spreads values across the window rather than returning a constant', () => {
+    const values = new Set<number>();
+    for (let i = 0; i < 60; i++) values.add(randomPastTimestamp());
+    // 60 draws over a 2-day range at second resolution should almost never all collide.
+    expect(values.size).toBeGreaterThan(10);
   });
 });
 

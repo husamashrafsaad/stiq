@@ -9,6 +9,14 @@ import (
 	"time"
 )
 
+// handshakeTimeout bounds the whole SOCKS negotiation (greeting + CONNECT + reply). The net.Dialer
+// timeout below only covers the TCP connect to the proxy, NOT the subsequent blocking handshake
+// reads. Without this deadline a proxy that accepts the TCP connection but stalls mid-handshake
+// would leave the DialContext goroutine parked in a deadline-less io.ReadFull forever — Go's
+// Transport does not reclaim an in-flight custom dial on request cancellation — leaking one
+// goroutine + one FD per triggered lookup under load. (finding #35)
+const handshakeTimeout = 10 * time.Second
+
 // socksDialer returns an http.Transport DialContext that tunnels TCP through a no-auth SOCKS5
 // proxy (Tor). It uses domain-name ATYP so the hostname is resolved at the proxy — no local DNS
 // leak — which is how the relay reaches Google without exposing the box's clearnet identity.
@@ -27,7 +35,20 @@ func socksDialer(proxyAddr string) func(ctx context.Context, network, addr strin
 		if err != nil {
 			return nil, err
 		}
-		if err := socksHandshake(conn, host, port); err != nil {
+		// Close the conn if the caller's context is cancelled during the handshake (e.g. the HTTP
+		// layer's request timeout fires), so a stalled proxy can't hold the socket open. The deadline
+		// below is the primary bound; this makes cancellation prompt.
+		handshakeDone := make(chan struct{})
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = conn.Close()
+			case <-handshakeDone:
+			}
+		}()
+		err = socksHandshake(conn, host, port)
+		close(handshakeDone)
+		if err != nil {
 			conn.Close()
 			return nil, err
 		}
@@ -36,6 +57,12 @@ func socksDialer(proxyAddr string) func(ctx context.Context, network, addr strin
 }
 
 func socksHandshake(conn net.Conn, host string, port int) error {
+	// Bound the blocking Write/ReadFull calls below; cleared on success so the returned conn carries
+	// no lingering deadline into the HTTP request that follows.
+	if err := conn.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
+		return err
+	}
+	defer func() { _ = conn.SetDeadline(time.Time{}) }()
 	if len(host) > 255 {
 		return errors.New("safebrowsing: host too long")
 	}

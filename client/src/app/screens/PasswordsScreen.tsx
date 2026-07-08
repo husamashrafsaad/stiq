@@ -168,7 +168,7 @@ export function PasswordsScreen({visible, onClose}: PasswordsScreenProps): React
             </Pressable>
             {busy ? <ActivityIndicator color={colors.accent} style={s.spin} /> : null}
             <Text style={s.foot}>
-              Logins unlock with your fingerprint, re-lock with the app, and are wiped by the duress PIN.
+              Logins unlock with your fingerprint and re-lock with the app. The duress PIN shows an empty decoy instead of your saved logins.
             </Text>
           </ScrollView>
         )}

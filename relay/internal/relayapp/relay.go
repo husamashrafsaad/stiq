@@ -23,6 +23,11 @@ import (
 	"github.com/stiq/relay/internal/ratelimit"
 )
 
+// maxNegentropyEvents bounds how many events a single NIP-77 reconciliation session may load into
+// memory. It is generous enough for real feed sync yet caps a malicious unscoped NEG-OPEN so it
+// cannot pull the entire store (finding #74). ~64K ids+timestamps ≈ a few MB per session.
+const maxNegentropyEvents = 65536
+
 // Reloader holds the live policy objects that can be updated on SIGHUP without restarting
 // the relay. Call Apply with a freshly-loaded config to atomically update the mutable fields
 // (organizer_pubkeys, rate limits, max_tags_per_post). Fields that require a restart (listen
@@ -113,16 +118,26 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	// deleteEvent removes one outright (used to purge a deleted group's state events).
 	var saveEvent func(context.Context, *nostr.Event) error
 	var deleteEvent func(context.Context, *nostr.Event) error
+	// delGuard wraps the QueryEvents backend registered with khatru to bound NIP-09 deletion query
+	// amplification per connection (finding #37(a); see deletionguard.go). queryFn below stays the RAW
+	// backend so startup config replay + group-guard lookups are never subject to the deletion cap.
+	delGuard := newDeletionQueryGuard()
 	if cfg.DataDir != "" {
 		db := &badger.BadgerBackend{
 			Path:                  cfg.DataDir,
 			BadgerOptionsModifier: badgeropts.EventStore,
+			// Cap negentropy (NIP-77) reconciliation set size. The backend otherwise defaults this to
+			// 16,777,216, so an unscoped NEG-OPEN on kind 1 would build an in-memory fingerprint vector
+			// over EVERY note in the store — defeating the ~250-event bound an equivalent REQ gets and
+			// scaling with DB size across concurrent sessions. Reads are unauthenticated, so bound it.
+			// (finding #74)
+			MaxLimitNegentropy: maxNegentropyEvents,
 		}
 		if err := db.Init(); err != nil {
 			return nil, nil, nil, err
 		}
 		relay.StoreEvent = append(relay.StoreEvent, db.SaveEvent)
-		relay.QueryEvents = append(relay.QueryEvents, db.QueryEvents)
+		relay.QueryEvents = append(relay.QueryEvents, delGuard.wrap(db.QueryEvents))
 		relay.DeleteEvent = append(relay.DeleteEvent, db.DeleteEvent)
 		// NIP-45 COUNT: lets clients tally comments/reactions/etc. without pulling raw events
 		// over Tor. Setting CountEvents also makes khatru advertise NIP-45 in its NIP-11 doc.
@@ -155,7 +170,7 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 			return nil, nil, nil, err
 		}
 		relay.StoreEvent = append(relay.StoreEvent, db.SaveEvent)
-		relay.QueryEvents = append(relay.QueryEvents, db.QueryEvents)
+		relay.QueryEvents = append(relay.QueryEvents, delGuard.wrap(db.QueryEvents))
 		relay.DeleteEvent = append(relay.DeleteEvent, db.DeleteEvent)
 		relay.CountEvents = append(relay.CountEvents, db.CountEvents)
 		queryFn = db.QueryEvents
@@ -195,6 +210,30 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	}
 
 	m := policy.NewMembership(issuers, memStore, cfg.AllowedKinds, cfg.PoWDifficulty, cfg.EnrollPoW)
+	// Token domain separation (finding #16): when the organizer signs enrollment/membership
+	// credentials under a DISTINCT key, supply its public half here so a kind-9011 binding is verified
+	// ONLY against it — a plentiful posting/read/draw token can then no longer double as a scarce
+	// membership-binding credential. Empty ⇒ binding falls back to the general issuers (dark: no
+	// behaviour change until the organizer scheme provides the separate key; see findings #3/#4).
+	if len(cfg.BindingIssuerPublicKeys) > 0 {
+		bindingIssuers, err := config.ParseIssuerKeys(cfg.BindingIssuerPublicKeys)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		m.SetBindingIssuers(bindingIssuers)
+	}
+	// Posting-token domain separation (finding #16, symmetric to the binding key above): when the
+	// organizer mints per-post blind tokens under a DISTINCT key, supply its public half here so
+	// handleBlindPost verifies posting tokens ONLY against it. Empty ⇒ posting falls back to the general
+	// issuers (dark: no behaviour change until the organizer scheme provides the separate key). This is
+	// the relay half of the rollout, so the intended flip no longer forces repurposing issuer_public_keys.
+	if len(cfg.PostingIssuerPublicKeys) > 0 {
+		postingIssuers, err := config.ParseIssuerKeys(cfg.PostingIssuerPublicKeys)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		m.SetPostingIssuers(postingIssuers)
+	}
 	// Weight-priced tokens: 0 (default) keeps one-token-per-event (dark); >0 charges by size. See
 	// config.BytesPerToken — turning it on is a deliberate clients-first migration.
 	m.SetBytesPerToken(cfg.BytesPerToken)
@@ -219,6 +258,9 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	// the limiter's idle fallback retained Khatru's heavy *WebSocket objects for five minutes; a
 	// connection churn flood could therefore pin enough closed sockets to OOM a small relay host.
 	relay.OnDisconnect = append(relay.OnDisconnect, limiter.ForgetConnection)
+	// Release the per-connection deletion-lookup counter when the socket closes (keeps delGuard's map
+	// bounded by live connections, mirroring the limiter above).
+	relay.OnDisconnect = append(relay.OnDisconnect, delGuard.forget)
 	enableRelayDiagnostics(relay, limiter)
 
 	// NIP-29 relay-managed groups. State is persisted alongside the membership data; the relay
@@ -249,22 +291,68 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 
 	// Order matters: verify the signature first (so a binding event's npub is authentic), then
 	// the weight gate (cheap, body-only), then enforce membership (bound npub OR a valid per-post
-	// blind token + kind allow-list), then the organizer-config gate, then NIP-29 group
-	// role/membership rules, then per-user rate limits (counts on admit, so last).
+	// blind token + kind allow-list), then the organizer-config gate, then per-user rate limits,
+	// then NIP-29 group role/membership rules.
+	//
+	// The rate limiter runs BEFORE the group guard (finding #40): GroupGuard.Apply rewrites the whole
+	// groups.json (marshal + fsync) and re-signs group state on EVERY accepted management event, so a
+	// limiter placed after it could never bound that flood — the expensive write already happened.
+	// Running the limiter first sheds an over-cap management event before GroupGuard touches disk. The
+	// tradeoff is that a management event which passes the cap but then fails group validation still
+	// consumes quota; that is acceptable (it deters failed-management spam) since group-chat kinds
+	// aren't rate-limited (categorize → catNone) and content kinds are unaffected by the group guard.
 	eventDiagnostics := os.Getenv("STIQ_RELAY_EVENT_DIAGNOSTICS") == "1"
 	relay.RejectEvent = append(relay.RejectEvent,
 		diagnosticRejectHook(eventDiagnostics, "signature", policy.RequireValidSignature),
 		diagnosticRejectHook(eventDiagnostics, "weight", weight.RejectEvent),
 		diagnosticRejectHook(eventDiagnostics, "membership", m.RejectEvent),
 		diagnosticRejectHook(eventDiagnostics, "organizer", holder.RejectEvent),
-		diagnosticRejectHook(eventDiagnostics, "group", groupGuard.RejectEvent),
 		diagnosticRejectHook(eventDiagnostics, "ratelimit", limiter.RejectEvent),
+		diagnosticRejectHook(eventDiagnostics, "group", groupGuard.RejectEvent),
 	)
 	enableEventDiagnostics(relay)
 	// Anti-enumeration: discovery (profile/channel) and group queries must be scoped (§3.8).
 	relay.RejectFilter = append(relay.RejectFilter,
 		policy.RequireScopedDiscovery,
 		policy.RequireScopedGroupQuery,
+	)
+	// Private-group read enforcement (finding #38) ships DARK: it requires clients to speak NIP-42
+	// AUTH, so enable it only once they do (a coordinated flip), otherwise private-group reads break.
+	// When off, the `private` flag remains metadata only and private content relies on client-side
+	// encryption.
+	if cfg.PrivateGroupReadAuth {
+		relay.RejectFilter = append(relay.RejectFilter, groupGuard.RequirePrivateGroupReadAuth)
+	}
+	// khatru applies RejectFilter only to REQ; NIP-45 COUNT goes through RejectCountFilter, which was
+	// unset — so an unscoped COUNT bypassed the scoping above, becoming an O(N) full-index scan AND an
+	// exact enumeration oracle (member count, total notes, channel volume). Mirror the REQ scoping
+	// onto counts and additionally reject any fully-unscoped count. (finding #39)
+	relay.RejectCountFilter = append(relay.RejectCountFilter,
+		policy.RequireScopedDiscovery,
+		policy.RequireScopedGroupQuery,
+		policy.RequireScopedCount,
+	)
+	// NIP-09 deletions (kind 5) are processed by khatru BEFORE the RejectEvent chain runs, so stiq's
+	// membership/organizer/group/weight/rate-limit gates never see them. khatru's default outcome is
+	// standard NIP-09: a target is deletable iff it was authored by the same key as the kind-5. This
+	// hook keeps EXACTLY that self-deletion rule but states it explicitly, closing the finding #37
+	// moderation-bypass concern (a kind-5 must never delete ANOTHER author's event — reports, other
+	// members' content) while allowing an owner to delete their OWN events. That self-deletion path is
+	// what the client's channel deletion relies on: AppRuntime.deleteChannel signs a kind-5 with an 'a'
+	// tag for its 30311 coordinate, authored by the channel owner, so target.PubKey == deletion.PubKey
+	// and the channel is removed. Blind posts are signed by throwaway keys nobody retains, so they can
+	// never be self-deleted and stay immutable. An unresolvable target never reaches this hook (khatru
+	// skips it), and if one somehow does we do NOT force-allow it. (findings #37, M1)
+	relay.OverwriteDeletionOutcome = append(relay.OverwriteDeletionOutcome,
+		func(_ context.Context, target *nostr.Event, deletion *nostr.Event) (bool, string) {
+			if target == nil {
+				return false, "blocked: deletion target could not be resolved"
+			}
+			if target.PubKey != deletion.PubKey {
+				return false, "blocked: cannot delete another author's event"
+			}
+			return true, ""
+		},
 	)
 	// Advertise NIP-29 (relay-managed groups) and NIP-53 (live activities / channels) in NIP-11.
 	relay.Info.AddSupportedNIP(29)

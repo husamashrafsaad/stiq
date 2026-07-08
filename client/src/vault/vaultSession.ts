@@ -4,12 +4,20 @@
  * Unlock is biometric-first with a PIN fallback (the user's choice). Once unlocked, the decrypted
  * entries are cached in memory for a fixed window (default 3h) so autofill doesn't re-prompt on
  * every page; when the window expires the cache is cleared, the session re-locks, and `onLock`
- * fires (the WebView layer wipes its cookies so the next session starts fresh). A DURESS PIN opens
- * a decoy: the session reports unlocked but the cache is empty, so the real logins never surface.
+ * fires (the WebView layer wipes its cookies so the next session starts fresh).
+ *
+ * DURESS CONTRACT (security finding #51): a duress PIN entered HERE opens a decoy only — the session
+ * reports unlocked but the cache is empty, so the real logins never surface. It does NOT run the
+ * app-wide `performDuressWipe`; only the app-lock LockScreen → LockController path wipes. This decoy-
+ * only behaviour is intentional (a Passwords-screen PIN entry must not silently destroy the device),
+ * but it diverges from the app-lock semantics, so any user-facing copy claiming the vault "is wiped
+ * by the duress PIN" (PasswordsScreen / SafeWebView, out of this module) must be aligned to say the
+ * duress PIN shows an empty decoy here.
  *
  * Pure/injectable: the clock, biometric prompt and PIN verifier are all passed in, so the whole
  * state machine is unit-testable without native modules or wall-clock time.
  */
+import {hostMatches, normalizeHost} from './credentialVault';
 import type {CredentialVault, VaultEntry, VaultMeta} from './credentialVault';
 
 /** 3 hours — the default session cap the user picked. */
@@ -41,6 +49,7 @@ function defaultSchedule(fn: () => void, ms: number): {cancel: () => void} {
   const t = setTimeout(fn, ms);
   return {cancel: () => clearTimeout(t)};
 }
+
 
 export class VaultSession {
   private cache: VaultEntry[] | null = null;
@@ -79,7 +88,10 @@ export class VaultSession {
     return 'unlocked';
   }
 
-  /** PIN fallback. `standard` opens the real session; `duress` opens the empty decoy. */
+  /**
+   * PIN fallback. `standard` opens the real session; `duress` opens the empty DECOY only — see the
+   * duress contract in the module docstring: this surface never triggers the app-wide wipe.
+   */
   async unlockWithPin(pin: string): Promise<UnlockResult> {
     const r = await this.deps.pins.verify(pin);
     if (r === 'standard') {
@@ -112,16 +124,18 @@ export class VaultSession {
     this.timer = schedule(() => this.lock(), this.ttl);
   }
 
-  /** The credential to offer on a page host, from the in-memory cache (null under duress). */
+  /**
+   * The credential to offer on a page host, from the in-memory cache (null under duress). Uses the
+   * shared {@link hostMatches}, which rejects bare-TLD/public-suffix saved hosts so one entry can't
+   * autofill across an entire TLD (security finding #56).
+   */
   match(pageHost: string): VaultEntry | null {
     if (!this.isUnlocked() || this.duress || !this.cache) return null;
-    const candidates = this.cache.filter(e => {
-      const p = pageHost.trim().toLowerCase().replace(/^www\./, '');
-      const s = e.host;
-      return p === s || p.endsWith(`.${s}`);
-    });
+    const p = normalizeHost(pageHost);
+    if (!p) return null;
+    const candidates = this.cache.filter(e => hostMatches(pageHost, e.host));
     if (candidates.length === 0) return null;
-    const exact = candidates.find(e => e.host === pageHost.trim().toLowerCase().replace(/^www\./, ''));
+    const exact = candidates.find(e => normalizeHost(e.host) === p);
     return exact ?? candidates.sort((a, b) => b.savedAt - a.savedAt)[0]!;
   }
 

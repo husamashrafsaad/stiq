@@ -5,6 +5,9 @@ const ONION = `ws://${'a'.repeat(56)}.onion`;
 const ISSUER = 'TUlJQklqQU5CZ2tx'; // opaque base64-ish issuer key
 const INVITE = 'STIQ-ABCD-2345-MNPQ';
 const ORG_PUB = 'f'.repeat(64);
+// A structurally-valid 32-byte community key (base64) — parseJoinCode now enforces this width
+// (mirrors decodeCommunityKey), so fixtures must decode to exactly 32 bytes, not just be "base64-ish".
+const CK32 = Buffer.from(new Uint8Array(32).fill(3)).toString('base64');
 
 const FULL: Community = {
   relayUrl: ONION,
@@ -27,7 +30,7 @@ describe('join code', () => {
   });
 
   it('round-trips a v3 join code carrying the shared community key (ck)', () => {
-    const ck = 'Y29tbXVuaXR5LWtleS1iYXNlNjQ=';
+    const ck = CK32;
     const text = encodeJoinCode({community: {...FULL, communityKey: ck}, inviteCode: INVITE});
     const parsed = parseJoinCode(text);
     expect(parsed.ok).toBe(true);
@@ -150,6 +153,24 @@ describe('join code — T8 hardening', () => {
       community: {relayUrl: ONION, issuerPublicKey: ISSUER, organizerPubkey: ORG_PUB, name: 'Acme'},
       inviteCode: INVITE,
     });
+    expect(parseJoinCode(ok).ok).toBe(true);
+  });
+
+  // #77: ck was previously accepted as any non-empty string; must now match the same 32-byte
+  // width the community key is used at (attribution decryption / NIP-44 conversation key).
+  it('rejects a malformed community key (ck, wrong length)', () => {
+    const shortCk = Buffer.from(new Uint8Array(6).fill(1)).toString('base64');
+    const bad = encodeJoinCode({community: {...FULL, communityKey: shortCk}, inviteCode: INVITE});
+    expect(parseJoinCode(bad).ok).toBe(false);
+  });
+
+  it('rejects a malformed community key (ck, not base64)', () => {
+    const bad = encodeJoinCode({community: {...FULL, communityKey: 'not valid base64 %%%'}, inviteCode: INVITE});
+    expect(parseJoinCode(bad).ok).toBe(false);
+  });
+
+  it('still accepts a well-formed ck at the boundary', () => {
+    const ok = encodeJoinCode({community: {...FULL, communityKey: CK32}, inviteCode: INVITE});
     expect(parseJoinCode(ok).ok).toBe(true);
   });
 });

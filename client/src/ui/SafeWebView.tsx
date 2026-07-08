@@ -74,6 +74,51 @@ function webProxy(): WebProxyNative | undefined {
   return (NativeModules as {StiqWebProxy?: WebProxyNative}).StiqWebProxy;
 }
 
+/**
+ * Neutralize WebRTC BEFORE any page script runs (audit #9/#11). RTCPeerConnection ICE/STUN gathers
+ * candidates over UDP via the OS network stack, which the WebView's HTTP(S) Tor proxy does NOT cover
+ * — with no getUserMedia permission a page could read the device's real public/LAN IP and exfiltrate
+ * it, deanonymizing the reader despite Tor. We remove the RTC constructors and getUserMedia and pin
+ * them non-configurable so page scripts can't restore them. Injected via
+ * injectedJavaScriptBeforeContentLoaded (before page JS), unlike CAPTURE_JS which runs after load —
+ * too late to matter here (Tor Browser disables media.peerconnection for exactly this reason).
+ */
+const WEBRTC_BLOCK_JS = `(function(){try{
+  var names=['RTCPeerConnection','webkitRTCPeerConnection','mozRTCPeerConnection','RTCDataChannel','webkitRTCDataChannel','RTCSessionDescription','RTCIceCandidate'];
+  names.forEach(function(n){try{Object.defineProperty(window,n,{configurable:false,get:function(){return undefined;},set:function(){}});}catch(e){try{window[n]=undefined;}catch(_e){}}});
+  try{Object.defineProperty(navigator,'mediaDevices',{configurable:false,get:function(){return undefined;}});}catch(e){}
+  try{navigator.getUserMedia=undefined;}catch(e){}
+  try{navigator.webkitGetUserMedia=undefined;}catch(e){}
+  try{navigator.mozGetUserMedia=undefined;}catch(e){}
+}catch(e){}})();true;`;
+
+/**
+ * Loopback / private / link-local host? Web content must never reach device-local services — the
+ * bundled Tor's SOCKS/control/HTTP-tunnel ports, or any other app's localhost server — because the
+ * WebView's Tor proxy bypasses loopback, so such a navigation would go DIRECT, escaping Tor and
+ * enabling local port-scanning / CSRF (audit #24). A page never legitimately needs these hosts.
+ */
+function isLocalOrPrivateHost(host: string): boolean {
+  let h = host.toLowerCase();
+  if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1); // unwrap an IPv6 literal
+  if (h === 'localhost' || h.endsWith('.localhost')) return true;
+  if (h.includes(':')) {
+    // IPv6 literal
+    if (h === '::1' || h === '::') return true; // loopback / unspecified
+    if (h.startsWith('fe80:')) return true; // link-local
+    if (h.startsWith('fc') || h.startsWith('fd')) return true; // unique-local fc00::/7
+    if (h.startsWith('::ffff:')) return isLocalOrPrivateHost(h.slice(7)); // IPv4-mapped
+    return false;
+  }
+  if (h === '0.0.0.0') return true;
+  if (h.startsWith('127.')) return true; // 127.0.0.0/8 loopback
+  if (h.startsWith('10.')) return true; // 10.0.0.0/8 (RFC1918)
+  if (h.startsWith('192.168.')) return true; // 192.168.0.0/16 (RFC1918)
+  if (h.startsWith('169.254.')) return true; // link-local
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true; // 172.16.0.0/12 (RFC1918)
+  return false;
+}
+
 export interface SafeWebViewProps {
   url: string;
   onClose: () => void;
@@ -190,12 +235,16 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
     };
   }, [mode]);
 
-  // Reputation check (relay-proxied Safe Browsing); fail-open, runs once per url.
+  // Reputation check (relay-proxied Safe Browsing); fail-open. Keyed on the COMMITTED origin
+  // (finalUrl host/scheme), not just the initial `url`, so a server redirect or in-page navigation to
+  // a new origin is re-checked and re-blocked (audit #23) instead of showing the original url's
+  // verdict for a page that has since navigated elsewhere.
   useEffect(() => {
     let live = true;
     const checker = getLinkChecker();
     if (!checker) return;
-    void checker(url)
+    setThreatDismissed(false); // new origin — re-evaluate rather than carrying a prior "Open anyway"
+    void checker(finalUrl)
       .then(v => {
         if (live) setVerdict(v);
       })
@@ -203,7 +252,7 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
     return () => {
       live = false;
     };
-  }, [url]);
+  }, [finalUrl]);
 
   // Detect an installed Tor browser so the hand-off can open there directly (stays over Tor).
   useEffect(() => {
@@ -270,11 +319,28 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
     }
   }, []);
 
+  // Track the TRUE committed top-frame destination so the nav-bar domain pill, the onion/homograph
+  // banners, and the Safe Browsing check all follow redirects / in-page navigation instead of being
+  // pinned to the initial url (audit #23). Only accept http(s) — an app-scheme redirect is not a
+  // page origin. Drives finalUrl (banners + reputation) and navHost (autofill/save binding).
+  const applyCommittedUrl = useCallback((u?: string): void => {
+    if (!u || !/^https?:\/\//i.test(u)) return;
+    setFinalUrl(u);
+    const host = classifyUrl(u).host;
+    if (host) setNavHost(host);
+  }, []);
+
   const handleLoadEnd = (e: {nativeEvent: {url?: string}}): void => {
     setWebLoading(false);
+    applyCommittedUrl(e.nativeEvent.url);
     const host = classifyUrl(e.nativeEvent.url ?? finalUrl).host || navHost;
-    setNavHost(host);
     tryAutofill(host);
+  };
+
+  // Fires on every committed main-frame navigation (redirects, back/forward, in-page) — the earliest
+  // point the trust chrome can be updated to the real destination.
+  const handleNavStateChange = (nav: {url?: string}): void => {
+    applyCommittedUrl(nav.url);
   };
 
   // 🔑 Fill: unlock via biometric if needed, then inject the matching credential.
@@ -299,7 +365,15 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
 
   const handleMessage = (e: {nativeEvent: {data: string}}): void => {
     const cred = parseCaptureMessage(e.nativeEvent.data);
-    if (cred) setPendingSave(cred);
+    if (!cred) return;
+    // Bind the save to the app-VERIFIED top-frame host, NOT the page-supplied `cred.host` (audit
+    // #52). An untrusted page can postMessage an arbitrary {host} (or plant a hidden password field)
+    // to poison/overwrite a vault entry for a DIFFERENT site (e.g. instagram.com) with an
+    // attacker-known password, which later autofills. Keying to the real navigation host defeats
+    // that; the confirm sheet then also shows the verified host, not the page's claim.
+    const verifiedHost = navHost || classifyUrl(finalUrl).host;
+    if (!verifiedHost) return; // no verified origin yet — refuse to offer a save
+    setPendingSave({...cred, host: verifiedHost});
   };
 
   const handleSave = async (): Promise<void> => {
@@ -352,7 +426,10 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
         <View style={s.webview}>
           <RefWebView
             ref={webRef}
-            source={{uri: finalUrl}}
+            // The initial target only — NOT finalUrl. finalUrl tracks the committed destination for
+            // the trust chrome (audit #23); driving `source` from it would reload the WebView on every
+            // navigation. The host remounts this body per open (keyed by url), so `url` is stable.
+            source={{uri: url}}
             cacheEnabled={false}
             cacheMode="LOAD_NO_CACHE"
             javaScriptEnabled
@@ -364,12 +441,20 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
             allowUniversalAccessFromFileURLs={false}
             geolocationEnabled={false}
             mediaPlaybackRequiresUserAction
+            // Deny getUserMedia/camera/mic prompts outright (defense-in-depth for the WebRTC block).
+            mediaCapturePermissionGrantType="deny"
             originWhitelist={['https://*', 'http://*']}
             setSupportMultipleWindows={false}
             userAgent="Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0"
-            onShouldStartLoadWithRequest={(req: {url: string}) => /^https?:\/\//i.test(req.url)}
+            // Kill WebRTC before any page script runs, in every frame (iframes can gather ICE too).
+            injectedJavaScriptBeforeContentLoaded={WEBRTC_BLOCK_JS}
+            injectedJavaScriptBeforeContentLoadedForMainFrameOnly={false}
+            onShouldStartLoadWithRequest={(req: {url: string}) =>
+              /^https?:\/\//i.test(req.url) && !isLocalOrPrivateHost(classifyUrl(req.url).host)
+            }
             injectedJavaScript={CAPTURE_JS}
             onMessage={handleMessage}
+            onNavigationStateChange={handleNavStateChange}
             onLoadStart={() => setWebLoading(true)}
             onLoadEnd={handleLoadEnd}
             style={s.webview}
@@ -438,7 +523,7 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
             <Text style={s.confirmBody}>
               Save the login for <Text style={s.confirmHost}>{pendingSave.host}</Text>
               {pendingSave.username ? ` (${pendingSave.username})` : ''} to your encrypted vault? It
-              unlocks with your fingerprint and is wiped by the duress PIN.
+              unlocks with your fingerprint; the duress PIN shows an empty decoy instead.
             </Text>
             <View style={s.confirmActions}>
               <Pressable style={s.confirmGo} onPress={() => setPendingSave(null)}>

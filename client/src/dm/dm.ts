@@ -17,6 +17,7 @@ import {sha256} from '@noble/hashes/sha2.js';
 import {utf8ToBytes} from '@noble/hashes/utils.js';
 import {NativeModules} from 'react-native';
 import {Kind} from '../nostr/events';
+import {randomBytes} from '../util/random';
 import type {EmojiTally} from '../channels/reactions';
 
 /** Inner rumor kind for a DM reaction (NIP-25). Distinguishes it from a kind-14 chat message. */
@@ -63,8 +64,20 @@ export function sealDM(senderSecretKey: Uint8Array, recipientPubkey: string, tex
 const KIND_CHAT = 14;
 // NIP-59 randomizes the wrap timestamp up to 2 days in the past to hide send time.
 const TWO_DAYS = 2 * 24 * 60 * 60;
-const randomPastTimestamp = (): number =>
-  Math.round(Date.now() / 1000 - Math.random() * TWO_DAYS);
+/**
+ * The gift-wrap `created_at`, fuzzed uniformly across the last {@link TWO_DAYS} to hide the true
+ * send time. This is an anonymity/timing-correlation defence, so the offset is drawn from the
+ * CSPRNG (randomBytes), never Math.random: no anonymity decision may depend on a reconstructible
+ * non-cryptographic PRNG (audit #25), matching the CSPRNG discipline used for the enrollment
+ * timestamp jitter and token generation. Exported for testability.
+ */
+export function randomPastTimestamp(): number {
+  // 4 CSPRNG bytes → uint32 → uniform fraction in [0, 1), reproducing the distribution and bounds
+  // of the former Math.random() * TWO_DAYS with a cryptographic source.
+  const b = randomBytes(4);
+  const u32 = ((b[0]! << 24) | (b[1]! << 16) | (b[2]! << 8) | b[3]!) >>> 0;
+  return Math.round(Date.now() / 1000 - (u32 / 0x1_0000_0000) * TWO_DAYS);
+}
 
 /**
  * Build the inner (kind-13) seal for a DM, signed by the sender. This needs the sender's

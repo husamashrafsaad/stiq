@@ -35,6 +35,11 @@ import {
   LEGACY_DRAFTS,
   LEGACY_DM_SENT,
   LEGACY_DM_REACTIONS,
+  LEGACY_DM_FAILED_WRAPS,
+  LEGACY_DM_BLOCKLIST,
+  LEGACY_OUTBOX,
+  LEGACY_SQLITE_DBKEY_ITEM,
+  LEGACY_EVENTS_CACHE,
   LEGACY_GROUPS_JOINED,
   LEGACY_SPACES_ENCRYPTED,
   credTokenKey,
@@ -150,5 +155,58 @@ export async function migrateToSlots(
     await storage.setItem(MIGRATED_FLAG, '1');
   } catch {
     // Never brick startup on a migration error. Legacy keys are untouched, so a later launch retries.
+  }
+}
+
+/**
+ * Remove the pre-silo legacy global secrets that {@link migrateToSlots} deliberately COPIES but
+ * never moves (its "Copy, never move" safety net). The duress-PIN wipe and the Settings emergency
+ * kill switch call this so an upgraded install doesn't leave the raw identity private key
+ * (`LEGACY_SK_ITEM` = `stiq.identity.sk`) plus the legacy credential/relay/name/DM material sitting
+ * in secure storage after a supposed "fresh install" wipe (security finding #18). Best-effort per
+ * key: a single failure must not abort the rest of the wipe. Also drops `MIGRATED_FLAG` so a later
+ * launch re-runs the (now no-op) migration cleanly.
+ */
+export async function wipeLegacyGlobals(storage: SecureStorage): Promise<void> {
+  const secureKeys = [
+    LEGACY_SK_ITEM,
+    LEGACY_RELAY_ITEM,
+    LEGACY_CRED_TOKEN_ITEM,
+    LEGACY_CRED_SIG_ITEM,
+    LEGACY_IDENTITY_AT_ITEM,
+    LEGACY_DISPLAYNAME_SELF,
+    LEGACY_DISPLAYNAME_BOOK,
+    LEGACY_GRADIENT_SELF,
+    LEGACY_GRADIENT_BOOK,
+    LEGACY_DRAFTS,
+    LEGACY_DM_SENT,
+    LEGACY_DM_REACTIONS,
+    LEGACY_DM_FAILED_WRAPS,
+    LEGACY_OUTBOX,
+    LEGACY_SQLITE_DBKEY_ITEM,
+    MIGRATED_FLAG,
+  ];
+  for (const key of secureKeys) {
+    try {
+      await storage.removeItem(key);
+    } catch {
+      // best effort — keep wiping the rest
+    }
+  }
+  // The AsyncStorage-backed legacy state: joined groups, encrypted-space keys, the old event cache,
+  // and the DM blocklist. LEGACY_DM_BLOCKLIST (`stiq_dm_blocklist`) is AsyncStorage-backed (see
+  // dm/blocklist.ts) — removing it via SecureStorage is a silent no-op (finding M3), so it MUST be
+  // dropped through the AsyncStorage API here.
+  for (const key of [
+    LEGACY_GROUPS_JOINED,
+    LEGACY_SPACES_ENCRYPTED,
+    LEGACY_EVENTS_CACHE,
+    LEGACY_DM_BLOCKLIST,
+  ]) {
+    try {
+      await AsyncStorage.removeItem(key);
+    } catch {
+      // best effort
+    }
   }
 }

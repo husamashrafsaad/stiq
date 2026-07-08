@@ -338,6 +338,20 @@ function App(): React.JSX.Element {
     const tierOf = (transport: TransportType): number =>
       transport === 'direct' ? -1 : BRIDGE_LADDER.indexOf(transport);
 
+    // Whether the user's selected preset implies a censored/bridged network. On such a network the
+    // bridge-list fetch must be domain-fronted only (audit #50): a non-fronted moat/GitHub hop would
+    // reveal Tor-bootstrap intent from the device's real IP to that destination. 'auto'/'fast' try
+    // direct first (open-network assumption) so they keep the fuller multi-hop fetch; 'bridges' and
+    // 'reach' are always censored; 'custom' counts unless the user pinned plain direct Tor.
+    const frontedBridgeFetch = (): boolean => {
+      const prefs = getTorConnectionPrefs();
+      if (prefs.mode === 'bridges' || prefs.mode === 'reach') return true;
+      if (prefs.mode === 'custom') {
+        return (prefs.preferredTransport ?? inferCustomTransport(prefs)) !== 'direct';
+      }
+      return false;
+    };
+
     // Pre-fetch fresh WebTunnel bridges into memory (not the verified persistent cache) so a
     // later cold fallback doesn't pay the moat round-trip. Runs in the background.
     let bridgePrimeInFlight: Promise<void> | null = null;
@@ -353,7 +367,7 @@ function App(): React.JSX.Element {
           freshBridgesRef.current = cached;
           return;
         }
-        const fresh = await fetchFreshBridges('webtunnel');
+        const fresh = await fetchFreshBridges('webtunnel', {frontedOnly: frontedBridgeFetch()});
         if (fresh.length > 0) {
           freshBridgesRef.current = fresh;
           if (secureStorage) {
@@ -412,7 +426,7 @@ function App(): React.JSX.Element {
       // backstop, staying well under 32 total.
       let fresh = secureStorage ? (await loadFetchedBridges(secureStorage, 'obfs4')) ?? [] : [];
       if (fresh.length === 0) {
-        fresh = await fetchFreshBridges('obfs4');
+        fresh = await fetchFreshBridges('obfs4', {frontedOnly: frontedBridgeFetch()});
         if (fresh.length > 0 && secureStorage) {
           await saveFetchedBridges(secureStorage, 'obfs4', fresh);
         }
@@ -772,6 +786,11 @@ function App(): React.JSX.Element {
         if (!enrolledRef.current) {
           return;
         }
+        // Lock immediately on backgrounding so a resumed app always re-prompts for the PIN/biometric
+        // (security finding #22). Relying on the inactivity timer alone left the app fully unlocked on
+        // a quick resume — a device-seizure gap — and background timers are throttled/unreliable
+        // anyway. No-op when the user has turned the lock screen off. Also drops the vault session.
+        runtimeRef.current?.lock();
         workManager.scheduleSync(15, 5);
         // After a grace period, stop Tor so WorkManager owns background connectivity.
         // The onChange listener in setup() sees the state change and closes the relay.

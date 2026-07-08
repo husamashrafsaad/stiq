@@ -25,6 +25,34 @@ func ev(kind int, pubkey string, tags ...nostr.Tag) *nostr.Event {
 	return &nostr.Event{Kind: kind, PubKey: pubkey, Tags: nostr.Tags(tags)}
 }
 
+// TestCategorizeNewKinds locks in the finding-#40 (NIP-29 management/creation kinds capped under
+// the channel window) and finding-#43 (content-unlock request 9026 capped as mailbox) mappings.
+func TestCategorizeNewKinds(t *testing.T) {
+	for _, k := range []int{9000, 9001, 9002, 9007, 9008, 9009, 9021, 9022} {
+		if got := categorize(ev(k, "x")); got != catChannel {
+			t.Errorf("kind %d: categorize = %v, want catChannel (finding #40)", k, got)
+		}
+	}
+	if got := categorize(ev(9026, "x")); got != catMailbox {
+		t.Errorf("kind 9026 (content-unlock request): categorize = %v, want catMailbox (finding #43)", got)
+	}
+}
+
+// TestManagementKindsThrottled: a group-management flood from one member is bounded by the channel
+// cap (finding #40) — previously these returned catNone and were never counted.
+func TestManagementKindsThrottled(t *testing.T) {
+	src := &fakeSource{limits: policy.Limits{Channel: policy.Window{Daily: 3}}}
+	l := New(src)
+	for i := 0; i < 3; i++ {
+		if reject, msg := l.RejectEvent(context.Background(), ev(9002, "admin")); reject {
+			t.Fatalf("edit-metadata %d rejected early: %s", i, msg)
+		}
+	}
+	if reject, _ := l.RejectEvent(context.Background(), ev(9002, "admin")); !reject {
+		t.Fatal("4th NIP-29 management event should be rejected by the channel daily cap")
+	}
+}
+
 func TestPostDailyCap(t *testing.T) {
 	src := &fakeSource{limits: policy.Limits{Posts: policy.Window{Daily: 2}}}
 	l := New(src)

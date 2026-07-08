@@ -26,6 +26,12 @@ describe('credentialVault', () => {
     expect(hostMatches('instagram.com', 'instagram.com')).toBe(true);
     expect(hostMatches('evil-instagram.com', 'instagram.com')).toBe(false);
     expect(hostMatches('instagram.com.evil.com', 'instagram.com')).toBe(false);
+
+    // A saved bare TLD / single label must NOT autofill across the whole TLD (finding #56).
+    expect(hostMatches('anything.com', 'com')).toBe(false);
+    expect(hostMatches('accounts.google.com', 'com')).toBe(false);
+    expect(hostMatches('com', 'com')).toBe(true); // exact only
+    expect(hostMatches('sub.localhost', 'localhost')).toBe(false);
   });
 
   it('upserts, matches, lists without passwords, removes, clears', async () => {

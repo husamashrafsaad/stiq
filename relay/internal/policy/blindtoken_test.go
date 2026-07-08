@@ -148,6 +148,84 @@ func TestConcurrentExactBlindPostRetriesAllAdmitted(t *testing.T) {
 	}
 }
 
+// TestMembershipBindingRequiresBindingIssuer: with a DEDICATED binding-issuer key configured, a
+// per-post token (signed by the general issuer) must NOT satisfy a kind-9011 membership binding —
+// token domain separation, finding #16. A credential from the binding issuer still binds.
+func TestMembershipBindingRequiresBindingIssuer(t *testing.T) {
+	postIssuer := testIssuer(t) // general per-post/read/draw token issuer
+	bindIssuer := testIssuer(t) // dedicated enrollment/binding credential issuer
+	m := NewMembership([]*rsa.PublicKey{&postIssuer.PublicKey}, membership.NewMemStore(),
+		[]int{1, KindMembershipBinding}, 8, 0)
+	m.SetBindingIssuers([]*rsa.PublicKey{&bindIssuer.PublicKey})
+
+	// A plentiful posting token presented inside a binding event must be rejected.
+	if reject, _ := m.RejectEvent(context.Background(), blindEvent(KindMembershipBinding, mintCred(t, postIssuer))); !reject {
+		t.Fatal("a posting token must not satisfy a membership binding once binding issuers are separated (finding #16)")
+	}
+	// A real enrollment credential (binding issuer) binds.
+	if reject, msg := m.RejectEvent(context.Background(), blindEvent(KindMembershipBinding, mintCred(t, bindIssuer))); reject {
+		t.Fatalf("a credential from the binding issuer must bind: %s", msg)
+	}
+}
+
+// TestMembershipBindingFallsBackWithoutBindingIssuer: with no dedicated binding issuer configured,
+// binding verifies against the general issuers (backward compatible / ships dark).
+func TestMembershipBindingFallsBackWithoutBindingIssuer(t *testing.T) {
+	sk := testIssuer(t)
+	m := NewMembership([]*rsa.PublicKey{&sk.PublicKey}, membership.NewMemStore(), []int{KindMembershipBinding}, 8, 0)
+	if reject, msg := m.RejectEvent(context.Background(), blindEvent(KindMembershipBinding, mintCred(t, sk))); reject {
+		t.Fatalf("without a separate binding issuer the general issuer must still bind: %s", msg)
+	}
+}
+
+// TestBlindPostRequiresPostingIssuer: with a DEDICATED posting-issuer key configured, a token signed
+// by the general issuer must NOT satisfy a per-post blind post — the posting half of token domain
+// separation, finding #16 / S3. A token from the posting issuer still posts.
+func TestBlindPostRequiresPostingIssuer(t *testing.T) {
+	generalIssuer := testIssuer(t) // general issuer (e.g. binding/enrollment)
+	postIssuer := testIssuer(t)    // dedicated per-post token issuer
+	m := NewMembership([]*rsa.PublicKey{&generalIssuer.PublicKey}, membership.NewMemStore(), []int{1}, 8, 0)
+	m.SetPostingIssuers([]*rsa.PublicKey{&postIssuer.PublicKey})
+
+	// A token from the general issuer must NOT post once posting issuers are separated.
+	if reject, _ := m.RejectEvent(context.Background(), blindEvent(1, mintCred(t, generalIssuer))); !reject {
+		t.Fatal("a general-issuer token must not post once posting issuers are separated (S3)")
+	}
+	// A token from the dedicated posting issuer posts.
+	if reject, msg := m.RejectEvent(context.Background(), blindEvent(1, mintCred(t, postIssuer))); reject {
+		t.Fatalf("a token from the posting issuer must be admitted: %s", msg)
+	}
+}
+
+// TestBlindPostFallsBackWithoutPostingIssuer: with no dedicated posting issuer configured (the
+// default), posting verifies against the general issuers — backward compatible / ships dark (S3).
+func TestBlindPostFallsBackWithoutPostingIssuer(t *testing.T) {
+	sk := testIssuer(t)
+	m := newTokenMembership(sk) // no SetPostingIssuers → falls back to the general issuer
+	if reject, msg := m.RejectEvent(context.Background(), blindEvent(1, mintCred(t, sk))); reject {
+		t.Fatalf("without a separate posting issuer the general issuer must still post: %s", msg)
+	}
+}
+
+// TestBlindPostRepeatedTokenDedupedBeforeVerify: the same valid token repeated far beyond the
+// distinct-token cap must dedup to ONE distinct token (one verification, one unit of cost) and be
+// admitted — proving repeated tokens can't force a full RSA verification per copy (findings #36/#73).
+func TestBlindPostRepeatedTokenDedupedBeforeVerify(t *testing.T) {
+	sk := testIssuer(t)
+	m := newTokenMembership(sk)
+	cred := mintCred(t, sk)
+	ev := &nostr.Event{Kind: 1, PubKey: "throwaway", Content: "x"}
+	for i := 0; i < maxTokenPairsPerEvent*2; i++ {
+		ev.Tags = append(ev.Tags,
+			nostr.Tag{"stiq_token", base64.StdEncoding.EncodeToString(cred.Token)},
+			nostr.Tag{"stiq_sig", base64.StdEncoding.EncodeToString(cred.Signature)})
+	}
+	ev.ID = ev.GetID()
+	if reject, msg := m.RejectEvent(context.Background(), ev); reject {
+		t.Fatalf("a repeated valid token must dedup to one distinct token and be admitted, not rejected: %s", msg)
+	}
+}
+
 func TestBlindPostFromWrongIssuerRejected(t *testing.T) {
 	sk := testIssuer(t)
 	other := testIssuer(t)

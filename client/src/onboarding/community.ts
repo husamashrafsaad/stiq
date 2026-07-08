@@ -24,11 +24,20 @@
 import {isOnionWsUrl} from '../util/onion';
 import {isValidAuthKeyBase32} from '../tor/onionAuth';
 import type {TagPolicy} from '../feed/tagPolicy';
+import {isPlausibleIssuerKey} from './join';
+import {decodeCommunityKey} from '../blind/communityKey';
 
 export const COMMUNITY_PREFIX = 'stiq:community:';
 /** Version emitted by encodeCommunity. v1–v4 codes are all accepted on parse. */
 export const COMMUNITY_VERSION = '4';
 const SUPPORTED_VERSIONS = new Set(['1', '2', '3', '4']);
+
+/**
+ * Hard cap on the whole `stiq:community:…` string. Like a join code (see ./join), a community
+ * code is attacker-reachable wherever it is offered on a scan/deep-link surface, so the parser
+ * bounds it before touching the crypto/UI layers. Mirrors MAX_JOIN_CODE_LEN.
+ */
+const MAX_COMMUNITY_CODE_LEN = 4096;
 
 export interface Community {
   relayUrl: string;
@@ -90,6 +99,9 @@ export function encodeCommunity(c: Community): string {
 
 export function parseCommunity(text: string): CommunityResult {
   const trimmed = text.trim();
+  if (trimmed.length > MAX_COMMUNITY_CODE_LEN) {
+    return {ok: false, error: 'community code is too large'};
+  }
   if (!trimmed.startsWith(COMMUNITY_PREFIX)) {
     return {ok: false, error: 'not a stiq community code'};
   }
@@ -107,8 +119,14 @@ export function parseCommunity(text: string): CommunityResult {
   if (!issuerPublicKey) {
     return {ok: false, error: 'community code missing issuer key'};
   }
+  if (!isPlausibleIssuerKey(issuerPublicKey)) {
+    return {ok: false, error: 'community code issuer key is malformed'};
+  }
   if (organizerNpub !== undefined && organizerNpub !== '' && !organizerNpub.startsWith('npub1')) {
     return {ok: false, error: 'community organizer key is not an npub'};
+  }
+  if (communityKey !== undefined && communityKey !== '' && !decodeCommunityKey(communityKey)) {
+    return {ok: false, error: 'community code community key is malformed'};
   }
   if (onionAuthKey !== undefined && onionAuthKey !== '' && !isValidAuthKeyBase32(onionAuthKey)) {
     return {ok: false, error: 'community onion auth key is malformed'};

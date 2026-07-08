@@ -12,11 +12,46 @@
 import {finalizeEvent, generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
 import type {UnsignedEvent} from '../keys/keystore';
 import {bytesToBase64} from '../util/base64';
+import {randomBytes} from '../util/random';
 import {decryptForSpace} from '../channels/groupCrypto';
 import {buildAttribution, parseAttribution, type Attribution, type AttributionMeta} from './attribution';
 import {getContentEpochKey, hasContentEpochKey} from './contentKey';
 import type {Token} from './wallet';
 import {TAG_ATTR, TAG_SIG, TAG_TOKEN, TAG_ENC, ENC_NIP44, TAG_KE} from './protocol';
+
+/**
+ * Coarse-bucket + CSPRNG jitter for a blind post's created_at (audit #48).
+ *
+ * A blind post is signed by a throwaway key, but an unfuzzed wall-clock `created_at` still hands the
+ * relay (and anyone with the feed) the exact posting SECOND — an extra correlation handle to tie a
+ * throwaway-key post to the moment a suspected member's connection was active. NIP-17 gift wraps
+ * back-date their timestamp for exactly this reason (see dm.ts); blind posts get an analogous, but
+ * much smaller, treatment so feed ordering stays sane.
+ *
+ * The emitted timestamp is the input quantized DOWN to a `BUCKET`-second boundary plus a uniform
+ * CSPRNG offset within that bucket, then CLAMPED so it never exceeds `nowSeconds` (M4). Clamping
+ * keeps the shift strictly BACKWARD: without it, an offset near a bucket boundary can push the stamp
+ * up to ~BUCKET-1 seconds into the FUTURE, which distorts feed ordering, risks rejection by relays
+ * enforcing created_at ≤ now, and — because the feed's incremental `since` carries no blind-fuzz
+ * margin — can drop a fresh post below `since` on reconnect. The result's sub-bucket position stays
+ * independent of the true second; resolution is coarsened to `BUCKET` and the exact second destroyed.
+ *
+ * BUCKET is deliberately < the feed subscription's default overlap (DEFAULT_OVERLAP_SECONDS = 300 in
+ * subscriptionPlan.ts): the maximum backward shift is < BUCKET, so a reader whose incremental `since`
+ * = high-water − overlap can never skip a freshly-posted blind event whose timestamp landed slightly
+ * in the past. Keep BUCKET below that overlap if either value changes.
+ */
+const BLIND_TS_BUCKET_SECONDS = 180;
+
+function fuzzBlindCreatedAt(nowSeconds: number): number {
+  const bucketStart = Math.floor(nowSeconds / BLIND_TS_BUCKET_SECONDS) * BLIND_TS_BUCKET_SECONDS;
+  const b = randomBytes(4);
+  const r = ((b[0]! << 24) | (b[1]! << 16) | (b[2]! << 8) | b[3]!) >>> 0;
+  // Clamp to `nowSeconds` so the fuzz is strictly backward-only (M4): near a bucket boundary the raw
+  // `bucketStart + offset` can exceed now by up to BUCKET-1s. The max backward shift stays < BUCKET
+  // (< the 300s feed overlap), so no fresh blind post falls below the reader's incremental `since`.
+  return Math.min(nowSeconds, bucketStart + (r % BLIND_TS_BUCKET_SECONDS));
+}
 
 /**
  * Assemble a signed blind post from already-built parts: the caller's throwaway key, the N spent
@@ -43,10 +78,13 @@ export function assembleBlindEvent(
     tags.push([TAG_SIG, bytesToBase64(t.sig)]);
   }
   tags.push([TAG_ATTR, attr]);
+  // Fuzz the timestamp so a blind post never carries the exact posting second (audit #48). Applies
+  // to the caller-supplied created_at too — the composer stamps `Date.now()` before signing, so the
+  // fallback default alone would leave every real post un-fuzzed.
   return finalizeEvent(
     {
       kind: unsigned.kind,
-      created_at: unsigned.created_at ?? Math.floor(Date.now() / 1000),
+      created_at: fuzzBlindCreatedAt(unsigned.created_at ?? Math.floor(Date.now() / 1000)),
       tags,
       content: unsigned.content,
     },

@@ -23,6 +23,7 @@ import {
 import {Negentropy, NegentropyStorage, type Item as NegItem} from './negentropy';
 import type {RelaySocket} from './socket';
 import type {EventStore} from './store';
+import {TAG_TOKEN} from '../blind/protocol';
 
 /**
  * NIP-77 set-reconciliation for the feed, an alternative to the incremental-`since` REQ. When
@@ -104,6 +105,34 @@ export interface RelayClientOptions {
 export interface PublishResult {
   accepted: boolean;
   message: string;
+  /**
+   * The write was neither accepted nor rejected — it never reached a relay (e.g. a dedicated
+   * publish circuit couldn't be built, or the isolated socket dropped before its OK). The caller
+   * keeps such an event queued and re-delivers it on reconnect instead of marking it failed.
+   */
+  offline?: boolean;
+}
+
+/**
+ * A transport that can spin up a fresh, circuit-isolated sibling socket for a single blind-post
+ * publish (see torSocket's IsolatingRelaySocket). Detected by duck-typing so RelayClient stays free
+ * of any concrete transport import and remains testable with a plain fake socket. When the injected
+ * socket does NOT provide this, blind posts publish on the shared socket exactly as before.
+ */
+interface PublishCircuitProvider {
+  openPublishCircuit(): RelaySocket | null;
+}
+
+function hasPublishCircuit(socket: RelaySocket): socket is RelaySocket & PublishCircuitProvider {
+  return typeof (socket as Partial<PublishCircuitProvider>).openPublishCircuit === 'function';
+}
+
+/**
+ * A blind post carries an anti-spam `stiq_token` tag and is signed by a throwaway key. These — and
+ * only these — must not share a Tor circuit with this socket's identity-scoped REQs (finding #1).
+ */
+function isBlindPublish(event: Event): boolean {
+  return event.tags.some(t => t[0] === TAG_TOKEN && !!t[1]);
 }
 
 const DEFAULT_PUBLISH_TIMEOUT_MS = 60_000;
@@ -244,12 +273,24 @@ export class RelayClient {
   }
 
   /**
-   * Publish an event to the relay and resolve with its OK frame. Goes through the same
-   * injected socket as everything else — in production that socket is Tor-routed
-   * (torSocket.ts), so posts are published over Tor. On acceptance the event is also
+   * Publish an event to the relay and resolve with its OK frame. On acceptance the event is also
    * cached locally so the feed updates immediately.
+   *
+   * A BLIND post (throwaway-signed, `stiq_token`-tagged) is routed over a DEDICATED Tor circuit when
+   * the injected socket supports it (anonymity finding #1): its EVENT must never share a circuit with
+   * this socket's identity-scoped REQs, or the relay could correlate the blind write to the real
+   * npub. Everything else — normal npub-signed writes, and blind posts on a transport without circuit
+   * isolation (tests / isolation disabled) — publishes on the shared socket exactly as before.
    */
   publish(event: Event): Promise<PublishResult> {
+    if (isBlindPublish(event) && hasPublishCircuit(this.socket)) {
+      return this.publishIsolated(event, this.socket);
+    }
+    return this.publishShared(event);
+  }
+
+  /** Publish on the long-lived shared socket (the historical path). */
+  private publishShared(event: Event): Promise<PublishResult> {
     return new Promise<PublishResult>(resolve => {
       const timer = setTimeout(() => {
         this.pendingPublishes.delete(event.id);
@@ -264,6 +305,69 @@ export class RelayClient {
         resolve(result);
       });
       this.socket.send(eventMessage(event));
+    });
+  }
+
+  /**
+   * Publish a blind post over a fresh, circuit-isolated sibling socket, then close it. The OK is
+   * matched on this sibling (never the shared socket), so the shared socket's pending-publish table
+   * is untouched. STRICT: if a dedicated circuit can't be built or its socket dies before the OK, the
+   * result is reported `offline` (queued + retried on reconnect) rather than re-sent on the shared
+   * socket — a blind post must NEVER fall back onto the identity circuit. A relay REJECTION (OK with
+   * accepted=false) is a genuine failure, so it is surfaced as such (not offline) and not retried.
+   */
+  private publishIsolated(event: Event, provider: PublishCircuitProvider): Promise<PublishResult> {
+    let sibling: RelaySocket | null;
+    try {
+      sibling = provider.openPublishCircuit();
+    } catch {
+      sibling = null;
+    }
+    if (!sibling) {
+      // No dedicated circuit right now (Tor momentarily offline). Keep the post queued; onRelayConnected
+      // re-delivers it, which opens a fresh sibling then. Never leak it onto the shared socket.
+      return Promise.resolve({accepted: false, message: 'publish circuit unavailable', offline: true});
+    }
+    const circuit = sibling;
+    return new Promise<PublishResult>(resolve => {
+      let settled = false;
+      const finish = (result: PublishResult): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          circuit.close();
+        } catch {
+          /* already closed */
+        }
+        if (result.accepted) {
+          this.ingest(event); // optimistic local cache update, same as the shared path
+        }
+        resolve(result);
+      };
+      const timer = setTimeout(
+        // A fresh onion rendezvous per blind post can be slow; treat a no-OK timeout as a transient
+        // miss to retry (offline), not a hard failure, matching the app's "queued while connecting"
+        // handling rather than flashing a misleading "failed" badge.
+        () => finish({accepted: false, message: 'timeout', offline: true}),
+        this.publishTimeoutMs,
+      );
+      (timer as {unref?: () => void}).unref?.();
+      circuit.onMessage(raw => {
+        const msg = parseRelayMessage(raw);
+        if (msg.type === 'OK' && msg.id === event.id) {
+          finish({accepted: msg.accepted, message: msg.message});
+        }
+      });
+      // A dead circuit before the OK is transient — queue + retry on a fresh one.
+      circuit.onClose(() => finish({accepted: false, message: 'publish circuit closed', offline: true}));
+      circuit.onOpen(() => {
+        try {
+          circuit.send(eventMessage(event));
+        } catch {
+          finish({accepted: false, message: 'publish circuit send failed', offline: true});
+        }
+      });
     });
   }
 

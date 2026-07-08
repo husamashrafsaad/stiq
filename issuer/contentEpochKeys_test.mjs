@@ -95,4 +95,41 @@ const neverValid = async () => false;
   console.log('ok 4 — persistence round-trips');
 }
 
+// ── 5. drop-on-invalid: junk unlock requests are silently dropped (#31) ─────────────
+// When dropInvalid() is true, invalid/absent/malformed requests resolve with {drop:true} so the
+// mailbox skips the mined+signed 9027 reply (anti-amplification). A VALID-but-refused request
+// (already-spent token) is authenticated and must NOT be dropped — the member still hears why.
+{
+  const c = createContentKeyCustody({
+    rotateEvery: 100, load: memStore().load, save: () => {},
+    verifyToken: neverValid, dropInvalid: () => true,
+  });
+  const invalid = await c.unlockEpoch({token: Buffer.from('x').toString('base64'), sig: 'AA', epoch: 0});
+  assert.strictEqual(invalid.drop, true, 'an invalid read-token is dropped when dropInvalid is on');
+  const badEpoch = await c.unlockEpoch({token: Buffer.from('x').toString('base64'), sig: 'AA', epoch: 999});
+  assert.strictEqual(badEpoch.drop, true, 'an unknown epoch is dropped when dropInvalid is on');
+  const missing = await c.unlockEpoch({epoch: 0});
+  assert.strictEqual(missing.drop, true, 'a missing read-token is dropped when dropInvalid is on');
+
+  // dropInvalid off ⇒ never dropped (the client hears the error).
+  const cKeep = createContentKeyCustody({
+    rotateEvery: 100, load: memStore().load, save: () => {},
+    verifyToken: neverValid, dropInvalid: () => false,
+  });
+  const kept = await cKeep.unlockEpoch({token: Buffer.from('x').toString('base64'), sig: 'AA', epoch: 0});
+  assert.ok(kept.error && !kept.drop, 'with dropInvalid off, an invalid request still gets an error reply');
+
+  // A valid-but-refused (already-spent) request is authenticated ⇒ never dropped, even with the flag on.
+  const cSpent = createContentKeyCustody({
+    rotateEvery: 100, load: memStore().load, save: () => {},
+    verifyToken: alwaysValid, dropInvalid: () => true,
+  });
+  const tok = Buffer.from('spent-tok').toString('base64');
+  await cSpent.unlockEpoch({token: tok, sig: 'AA', epoch: 0});
+  const reuse = await cSpent.unlockEpoch({token: tok, sig: 'AA', epoch: 0});
+  assert.ok(reuse.error && /already spent/.test(reuse.error) && !reuse.drop,
+    'an already-spent (authenticated) token is refused with a reply, never dropped');
+  console.log('ok 5 — drop-on-invalid for junk unlock requests, reply for authenticated refusals');
+}
+
 console.log('\nall contentEpochKeys invariants passed');

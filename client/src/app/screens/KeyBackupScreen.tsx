@@ -12,7 +12,7 @@
  * scrubbed on close. Nothing here logs, persists, or transmits them. The phrase is derived on
  * device from the key the runtime hands back after a successful PIN check.
  */
-import React, {useCallback, useMemo, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   Modal,
   Pressable,
@@ -36,6 +36,13 @@ import {
 
 /** How many words the user must tap back to confirm they wrote the phrase down. */
 const VERIFY_COUNT = 3;
+
+/**
+ * Auto-wipe the copied raw hex key from the system clipboard after this long (security finding #45).
+ * The clipboard is shared/globally readable and, on Android 13+, kept in clipboard history — so the
+ * 32-byte private key must not linger there. We also wipe on close/unmount.
+ */
+const CLIPBOARD_CLEAR_MS = 60_000;
 
 type Step = 'pin' | 'phrase' | 'verify';
 
@@ -71,6 +78,41 @@ export function KeyBackupScreen({
   const [verifyError, setVerifyError] = useState(false);
   const [done, setDone] = useState(false);
 
+  // Auto-clear plumbing for the "Copy hex" escape hatch (finding #45). We track ONLY the key we put
+  // on the clipboard so we can wipe it later without clobbering anything the user copied since.
+  const clearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copiedKeyRef = useRef<string>('');
+
+  /** Cancel the pending timer and, if OUR key is still on the clipboard, wipe it now. */
+  const wipeCopiedKey = useCallback((): void => {
+    if (clearTimerRef.current) {
+      clearTimeout(clearTimerRef.current);
+      clearTimerRef.current = null;
+    }
+    const key = copiedKeyRef.current;
+    if (!key) return;
+    copiedKeyRef.current = '';
+    void Clipboard.getString()
+      .then(cur => {
+        if (cur === key) Clipboard.setString('');
+      })
+      .catch(() => undefined);
+  }, []);
+
+  const handleCopyHex = useCallback((): void => {
+    Clipboard.setString(hex);
+    copiedKeyRef.current = hex;
+    setCopied(true);
+    if (clearTimerRef.current) clearTimeout(clearTimerRef.current);
+    clearTimerRef.current = setTimeout(() => {
+      clearTimerRef.current = null;
+      wipeCopiedKey();
+    }, CLIPBOARD_CLEAR_MS);
+  }, [hex, wipeCopiedKey]);
+
+  // Wipe the clipboard (best effort) if the screen unmounts while the key is still copied.
+  useEffect(() => wipeCopiedKey, [wipeCopiedKey]);
+
   const reset = useCallback((): void => {
     setStep('pin');
     setPinError('');
@@ -85,9 +127,10 @@ export function KeyBackupScreen({
   }, []);
 
   const close = useCallback((): void => {
+    wipeCopiedKey();
     reset();
     onClose();
-  }, [reset, onClose]);
+  }, [reset, onClose, wipeCopiedKey]);
 
   const handlePin = useCallback(
     async (pin: string): Promise<void> => {
@@ -169,7 +212,7 @@ export function KeyBackupScreen({
             words={words}
             hex={hex}
             copied={copied}
-            onCopyHex={() => { Clipboard.setString(hex); setCopied(true); }}
+            onCopyHex={handleCopyHex}
             onDone={startVerify}
           />
         )}
@@ -243,7 +286,8 @@ function PhraseStep({
       </Pressable>
       {copied ? (
         <Text style={[s.copyHint, {color: c.warning}]} numberOfLines={2}>
-          Hex is on your clipboard — paste it somewhere safe, then clear your clipboard.
+          Hex is on your clipboard — paste it somewhere safe now. It auto-clears in a minute (and
+          when you leave this screen). Prefer the words above.
         </Text>
       ) : (
         <Text style={[s.copyHint, {color: c.textMuted}]} numberOfLines={2}>

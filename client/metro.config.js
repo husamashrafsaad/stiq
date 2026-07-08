@@ -23,6 +23,21 @@ const config = {
 
 const merged = mergeConfig(getDefaultConfig(__dirname), config);
 
+// Defense-in-depth (audit #54): strip every console.* call from the minified bundle so
+// enrollment/DM debug logs never ship in a release build. Metro only runs the terser minifier on
+// PRODUCTION bundles (release / `--dev false`), so dev logging and the bundled debug APK are
+// unaffected. Merge into (not replace) the RN default terser minifierConfig so its
+// mangle/output/compress defaults are preserved — mergeConfig replaces `minifierConfig` wholesale,
+// so this is done by hand after the merge.
+const defaultMinifier = merged.transformer.minifierConfig ?? {};
+merged.transformer.minifierConfig = {
+  ...defaultMinifier,
+  compress: {
+    ...(defaultMinifier.compress ?? {}),
+    drop_console: true,
+  },
+};
+
 // Never crawl or watch compiled native build outputs (android/build, .gradle, .cxx). Metro wires
 // resolver.blockList into the file-map's ignore, so this keeps its crawler/watcher out of those
 // volatile directories. It matters most when node_modules is a junction into a checkout that ALSO

@@ -48,9 +48,13 @@ const (
 
 // kindModAction is a NIP-56 report (1984); a moderator's report is a moderation action whose
 // rate the organizer can cap. kindCreateGroup is the NIP-29 group/channel-create event (9007).
+// kindChannelCreate (NIP-28, 40) and kindLiveActivity (NIP-53, 30311) are the OTHER channel-creation
+// paths the app supports; all three are gated by the same gov channel-create rule (finding #72).
 const (
-	kindModAction   = 1984
-	kindCreateGroup = 9007
+	kindModAction     = 1984
+	kindCreateGroup   = 9007
+	kindChannelCreate = 40
+	kindLiveActivity  = 30311
 )
 
 // secondsPerDay is used to bucket the moderator-action windowed counters by day index.
@@ -130,7 +134,14 @@ var DefaultLimits = Limits{
 // configured organizer key(s), and applied here so the rate limiter can read the latest
 // policy. Safe for concurrent use.
 type ConfigHolder struct {
-	mu         sync.RWMutex
+	mu sync.RWMutex
+	// applyMu serializes the whole compare-record-apply sequence in applyIfNewer so that the ORDER in
+	// which two concurrent distinct-newer configs for the same `d` are recorded in `applied` matches the
+	// order their apply() lands on live policy. Without it, `mu` is dropped between recording the version
+	// and running apply(), so E1→E2 could be recorded while E2→E1 applies, leaving live policy stale
+	// relative to `applied`. It is a coarser lock than `mu` and is NEVER taken by apply()/its callees
+	// (which re-take `mu`), so the ordering is always applyMu→mu and cannot deadlock. (finding S7)
+	applyMu    sync.Mutex
 	organizers map[string]struct{}
 	moderators map[string]struct{}
 	limits     Limits
@@ -152,7 +163,18 @@ type ConfigHolder struct {
 	member MemberInfo
 	// modActions tracks each moderator's per-day action counts for mod-limit enforcement.
 	modActions map[string]*modActionCounter
-	now        func() time.Time
+	// applied records the CreatedAt + id of the last config APPLIED to live policy for each `stiq:`
+	// `d` tag, so a replayed older (or equal-but-superseded) organizer config event is ignored rather
+	// than reverting the live policy root. Mirrors the replaceable-event ordering the store uses
+	// (greater CreatedAt wins; ties broken by lower id). Guarded by mu. (finding #17)
+	applied map[string]appliedVersion
+	now     func() time.Time
+}
+
+// appliedVersion is the ordering key of the last-applied config for a `d` tag.
+type appliedVersion struct {
+	createdAt nostr.Timestamp
+	id        string
 }
 
 // postRules is the parsed per-post-type length policy. mx == 0 ⇒ unlimited.
@@ -183,6 +205,7 @@ func NewConfigHolder(organizerPubkeys []string) *ConfigHolder {
 		tagCommunity:   make(map[string]struct{}),
 		tagAllowMember: true,
 		modActions:     make(map[string]*modActionCounter),
+		applied:        make(map[string]appliedVersion),
 		now:            time.Now,
 	}
 	for _, pk := range organizerPubkeys {
@@ -262,7 +285,12 @@ func (h *ConfigHolder) RejectEvent(_ context.Context, event *nostr.Event) (rejec
 		if !h.IsOrganizer(event.PubKey) {
 			return true, "blocked: stiq config is reserved to the organizer key"
 		}
-		h.apply(event, d)
+		// Apply to live policy ONLY if this event is strictly newer than the last applied config for
+		// this `d` tag. A replayed older organizer-signed event (captured from relay traffic — no
+		// private key needed) must not revert rate limits / roster / gov to a stale version. The event
+		// is still admitted for storage (ReplaceEvent keeps the newest); we only refuse the live
+		// mutation. (finding #17)
+		h.applyIfNewer(event, d)
 		return false, ""
 	}
 	if event.Kind == kindNote || event.Kind == kindLongform {
@@ -277,7 +305,10 @@ func (h *ConfigHolder) RejectEvent(_ context.Context, event *nostr.Event) (rejec
 		}
 		return false, ""
 	}
-	if event.Kind == kindCreateGroup {
+	// Every channel-creation path the app supports is subject to the gov channel-create rule: NIP-29
+	// group create (9007), NIP-28 channel create (40), and NIP-53 live-activity create (30311). Gating
+	// only 9007 let a member bypass "only org/mods may create channels" via kind 40 / 30311. (#72)
+	if event.Kind == kindCreateGroup || event.Kind == kindChannelCreate || event.Kind == kindLiveActivity {
 		return h.checkChannelCreate(event)
 	}
 	if event.Kind == kindModAction {
@@ -389,9 +420,10 @@ func (h *ConfigHolder) checkNewcomerLinks(event *nostr.Event) (reject bool, msg 
 	return false, ""
 }
 
-// checkChannelCreate enforces the gov channel-create rule on a kind-9007 event, then (if the
-// actor is within the newcomer window) the newcomer no-channels rule. Organizers are always
-// allowed; moderators are allowed under "mods" and exempt from the newcomer rule.
+// checkChannelCreate enforces the gov channel-create rule on a channel-creation event (NIP-29
+// kind 9007, NIP-28 kind 40, or NIP-53 kind 30311), then (if the actor is within the newcomer
+// window) the newcomer no-channels rule. Organizers are always allowed; moderators are allowed
+// under "mods" and exempt from the newcomer rule.
 func (h *ConfigHolder) checkChannelCreate(event *nostr.Event) (reject bool, msg string) {
 	h.mu.RLock()
 	gov := h.gov
@@ -536,9 +568,43 @@ func (h *ConfigHolder) LoadFrom(ctx context.Context, query func(context.Context,
 			}
 		}
 		if latest != nil {
-			h.apply(latest, d)
+			h.applyIfNewer(latest, d)
 		}
 	}
+}
+
+// applyIfNewer applies the config to live policy only when event is strictly newer than the
+// last-applied config for `d` (greater CreatedAt, ties broken by lexicographically lower id, matching
+// the store's replaceable ordering). A stale or exact-replay event is a no-op, so a captured older
+// organizer config can't be rebroadcast to downgrade enforcement. (finding #17)
+func (h *ConfigHolder) applyIfNewer(event *nostr.Event, d string) {
+	// Hold applyMu across the compare, the version record, AND the apply so a concurrent
+	// applyIfNewer for the same `d` cannot interleave and apply an older config after a newer one has
+	// already been recorded. mu is still taken briefly for the fast reads/writes of `applied`; apply()
+	// re-takes mu internally, which is safe because we release mu before calling it (we only hold the
+	// coarser applyMu, which apply() never touches). (finding S7)
+	h.applyMu.Lock()
+	defer h.applyMu.Unlock()
+	h.mu.Lock()
+	prev, ok := h.applied[d]
+	if ok && !configIsNewer(event.CreatedAt, event.ID, prev) {
+		h.mu.Unlock()
+		return
+	}
+	h.applied[d] = appliedVersion{createdAt: event.CreatedAt, id: event.ID}
+	h.mu.Unlock()
+	h.apply(event, d)
+}
+
+// configIsNewer reports whether (createdAt,id) supersedes prev under the replaceable-event ordering:
+// a strictly greater CreatedAt wins; on a tie the lexicographically LOWER id wins (matching
+// go-nostr's CompareEvent). An identical event (same id, same time) is NOT newer, so a plain replay
+// is ignored.
+func configIsNewer(createdAt nostr.Timestamp, id string, prev appliedVersion) bool {
+	if createdAt != prev.createdAt {
+		return createdAt > prev.createdAt
+	}
+	return id < prev.id
 }
 
 func (h *ConfigHolder) apply(event *nostr.Event, d string) {

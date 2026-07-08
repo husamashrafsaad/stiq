@@ -51,7 +51,7 @@ jest.mock('react-native', () => {
   };
 });
 
-import {createTorRelaySocket} from './torSocket';
+import {createTorRelaySocket, type IsolatingRelaySocket} from './torSocket';
 
 const state = mockGlobal.__stiqSocketMock;
 
@@ -150,6 +150,26 @@ describe('createTorRelaySocket listener lifecycle', () => {
     expect(state.listeners.size).toBe(0);
   });
 
+  it('passes a per-session SOCKS credential so each socket gets its own Tor circuit (audit #49)', () => {
+    const native = jest.requireMock('react-native').NativeModules.StiqSocket as {connect: jest.Mock};
+    const s1 = createTorRelaySocket(fakeManager, ONION);
+    const s2 = createTorRelaySocket(fakeManager, ONION);
+
+    // connect(socketId, url, socksHost, socksPort, socksUser, socksPass)
+    const [id1, , , , user1, pass1] = native.connect.mock.calls[0]!;
+    const [id2, , , , user2, pass2] = native.connect.mock.calls[1]!;
+    // Username/password == the unique socketId engages Tor's IsolateSOCKSAuth per session.
+    expect(user1).toBe(id1);
+    expect(pass1).toBe(id1);
+    expect(user2).toBe(id2);
+    expect(pass2).toBe(id2);
+    // Distinct logical sessions → distinct credentials → distinct circuits (feed vs enroll vs draw).
+    expect(user1).not.toBe(user2);
+
+    s1.close();
+    s2.close();
+  });
+
   it('keeps the feed socket alive while a dedicated token-draw socket opens and closes', () => {
     const native = jest.requireMock('react-native').NativeModules.StiqSocket as {
       send: jest.Mock;
@@ -179,5 +199,41 @@ describe('createTorRelaySocket listener lifecycle', () => {
     expect(native.send).toHaveBeenCalledWith(feedId, 'feed-publish');
     expect(native.send).toHaveBeenCalledWith(drawId, 'draw-request');
     expect(state.listeners.size).toBe(1);
+  });
+
+  // ── Anonymity finding #1: with publish-circuit isolation enabled, the feed socket can spawn a
+  //    dedicated sibling socket (its own socketId ⇒ its own Tor circuit) for a blind-post publish. ──
+  it('does not expose openPublishCircuit when isolation is disabled (the safe default)', () => {
+    const socket = createTorRelaySocket(fakeManager, ONION);
+    expect((socket as Partial<IsolatingRelaySocket>).openPublishCircuit).toBeUndefined();
+    socket.close();
+  });
+
+  it('opens a dedicated sibling circuit with its own SOCKS credential when isolation is enabled', () => {
+    const native = jest.requireMock('react-native').NativeModules.StiqSocket as {
+      connect: jest.Mock;
+      close: jest.Mock;
+    };
+    const socket = createTorRelaySocket(fakeManager, ONION, {
+      isolatePublishCircuit: true,
+    }) as IsolatingRelaySocket;
+    const mainId = state.socketIds[0]!;
+
+    const sibling = socket.openPublishCircuit();
+    expect(sibling).not.toBeNull();
+    const sibId = state.socketIds[1]!;
+    expect(sibId).not.toBe(mainId); // a distinct native socket
+
+    // Each socket passes its unique socketId as SOCKS user/pass → IsolateSOCKSAuth → its own circuit.
+    const [id0, , , , user0, pass0] = native.connect.mock.calls[0]!;
+    const [id1, , , , user1, pass1] = native.connect.mock.calls[1]!;
+    expect([user0, pass0]).toEqual([id0, id0]);
+    expect([user1, pass1]).toEqual([id1, id1]);
+    expect(user1).not.toBe(user0); // the blind-publish circuit is distinct from the feed circuit
+
+    sibling!.close();
+    expect(native.close).toHaveBeenCalledWith(sibId);
+    expect(native.close).not.toHaveBeenCalledWith(mainId); // closing the sibling leaves the feed up
+    socket.close();
   });
 });
