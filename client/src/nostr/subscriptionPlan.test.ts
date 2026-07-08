@@ -6,9 +6,11 @@ import {
   decoyPool,
   groupChatSince,
   highWaterSince,
+  selfProfileSince,
   FEED_KINDS,
 } from './subscriptionPlan';
 import {SUBSCRIBED_KINDS} from '../contracts';
+import {D_IDENTITY_PROFILE} from '../profile/identityDoc';
 import {clearRecentLogs, getRecentLogs} from '../util/log';
 
 function postBy(sk: Uint8Array, createdAt: number): Event {
@@ -24,6 +26,14 @@ function groupChat(groupId: string, createdAt: number, kind = 9): Event {
 function giftWrap(createdAt: number): Event {
   const sk = generateSecretKey();
   return finalizeEvent({kind: Kind.GiftWrap, created_at: createdAt, tags: [], content: 'w'}, sk);
+}
+
+/** A self identity-enc profile carrier (kind-30078, d="identity-enc") authored by `sk`. */
+function selfProfile(sk: Uint8Array, createdAt: number): Event {
+  return finalizeEvent(
+    {kind: Kind.AppData, created_at: createdAt, tags: [['d', D_IDENTITY_PROFILE]], content: 'ct'},
+    sk,
+  );
 }
 
 /** Deterministic sampler: take the first n elements (preserves order for assertions). */
@@ -315,5 +325,82 @@ describe('createFeedAndDmPlan', () => {
     const dm = plan().find(s => s.subId === 'dm')!;
     // since = now - (overlap 300 + 2 days). Must be well below `now`.
     expect(dm.filter.since).toBe(now - (300 + 2 * 24 * 60 * 60));
+  });
+
+  // ── Self identity-enc profile sub (multi-device convergence) ────────────────────────────────────
+  // The carrier that lets a second device of the SAME identity RECEIVE (and adopt) our encrypted
+  // self-profile. Anonymity: `authors:[me]` ALONE would reveal our npub on the connection blind
+  // posts ride, so warm = the shared decoy cover set (me is one of k+1), cold = unscoped-by-author
+  // firehose. NEVER `authors:[me]` alone.
+
+  it('warm: self-profile sub is author-scoped to the shared cover set (me + decoys, never me alone) + #d + kind 30078', () => {
+    const store = new InMemoryEventStore();
+    Array.from({length: 6}, () => generateSecretKey()).forEach((sk, i) => store.save(postBy(sk, i + 1)));
+    const me = getPublicKey(generateSecretKey());
+
+    const subs = createFeedAndDmPlan({store, getMyPubkey: () => me, decoyCount: 4})();
+    const sp = subs.find(s => s.subId === 'self-profile')!;
+    expect(sp).toBeDefined();
+    expect(sp.filter.kinds).toEqual([Kind.AppData]); // kind 30078
+    expect(sp.filter['#d']).toEqual([D_IDENTITY_PROFILE]); // bounded to identity-enc, not all 30078
+
+    const authors = sp.filter.authors!;
+    expect(authors).toContain(me); // the real npub is present…
+    expect(authors.length).toBe(5); // …as one of me + 4 decoys, never `authors:[me]` alone
+    // SAME shared cover set as the DM sub → intersecting the two (or reconnects) never isolates `me`.
+    const dmP = subs.find(s => s.subId === 'dm')!.filter['#p']!;
+    expect(new Set(authors)).toEqual(new Set(dmP));
+    expect(sp.filter.limit).toBeUndefined(); // no unscoped firehose limit on the warm path
+  });
+
+  it('warm: since-bounds off our own last identity-enc profile so a reconnect does not re-stream', () => {
+    const store = new InMemoryEventStore();
+    Array.from({length: 4}, () => generateSecretKey()).forEach((sk, i) => store.save(postBy(sk, i + 1)));
+    const meSk = generateSecretKey();
+    const me = getPublicKey(meSk);
+    store.save(selfProfile(meSk, 50_000)); // our own profile already held
+    const sp = createFeedAndDmPlan({store, getMyPubkey: () => me, decoyCount: 4, overlapSeconds: 300})()
+      .find(s => s.subId === 'self-profile')!;
+    expect(sp.filter.since).toBe(49_700); // 50_000 - overlap
+    expect(sp.filter.authors).toContain(me);
+  });
+
+  it('cold (no cover): self-profile sub is an UNSCOPED-by-author firehose bounded by limit — never authors:[me]', () => {
+    const store = new InMemoryEventStore();
+    const me = getPublicKey(generateSecretKey());
+    const subs = createFeedAndDmPlan({store, getMyPubkey: () => me, selfProfileLimit: 500})();
+    const sp = subs.find(s => s.subId === 'self-profile')!;
+    expect(sp).toBeDefined();
+    expect(sp.filter.kinds).toEqual([Kind.AppData]); // kind 30078
+    expect(sp.filter['#d']).toEqual([D_IDENTITY_PROFILE]);
+    expect(sp.filter.authors).toBeUndefined(); // NO author scope at all — leaks nothing about `me`
+    expect(sp.filter.limit).toBe(500);
+    expect(sp.filter.since).toBeUndefined();
+  });
+
+  it('locked (no pubkey): no self-profile sub', () => {
+    const store = new InMemoryEventStore();
+    const subs = createFeedAndDmPlan({store, getMyPubkey: () => undefined})();
+    expect(subs.find(s => s.subId === 'self-profile')).toBeUndefined();
+  });
+});
+
+describe('selfProfileSince', () => {
+  it('is undefined when we hold no OWN identity-enc profile (a fresh device pulls the full profile)', () => {
+    const store = new InMemoryEventStore();
+    const me = getPublicKey(generateSecretKey());
+    expect(selfProfileSince(store, me, 300)).toBeUndefined();
+    // A DECOY's identity-enc profile (different author) must NOT seed our since — only our own counts.
+    store.save(selfProfile(generateSecretKey(), 40_000));
+    expect(selfProfileSince(store, me, 300)).toBeUndefined();
+  });
+
+  it('is our own newest identity-enc created_at minus overlap when held', () => {
+    const store = new InMemoryEventStore();
+    const meSk = generateSecretKey();
+    const me = getPublicKey(meSk);
+    store.save(selfProfile(meSk, 9_000));
+    store.save(selfProfile(meSk, 10_000)); // newer wins
+    expect(selfProfileSince(store, me, 300)).toBe(9_700);
   });
 });

@@ -34,6 +34,7 @@ import type {ReqFilter} from './protocol';
 import {Kind} from './events';
 import {FEED_KINDS, SUBSCRIBED_KINDS} from '../contracts';
 import {KIND_TAG_POLICY} from '../feed/tagPolicy';
+import {D_IDENTITY_PROFILE} from '../profile/identityDoc';
 
 /**
  * Feed content kinds pulled incrementally on the main subscription (DMs handled separately). This
@@ -88,6 +89,8 @@ export interface FeedAndDmPlanOptions {
   getOrganizerPubkey?: () => string | undefined;
   /** Cold-sync bound applied to the feed when the cache is empty. */
   feedLimit?: number;
+  /** Cold-sync bound applied to the self identity-enc firehose when no decoy cover is available. */
+  selfProfileLimit?: number;
   /** Seconds subtracted from the high-water mark to absorb relay lag / clock skew. */
   overlapSeconds?: number;
   /** Target number of decoy recipients mixed into the DM request (cover traffic). */
@@ -133,6 +136,15 @@ const DEFAULT_DECOY_COUNT = 4;
 const DEFAULT_FEED_LIMIT = 500;
 const DEFAULT_DM_PAGE_SIZE = 25;
 const DEFAULT_DM_PAGE_DELAY_MS = 50;
+/**
+ * Cold-sync bound for the self identity-enc firehose. On a fresh device (empty cache, no cover yet)
+ * the self-profile sub can't be author-scoped without leaking `me`, so it firehoses every member's
+ * identity-enc profile bounded by this limit and adopts only the one that decrypts (ours). The bound
+ * must be generous enough to include our own profile among the newest-per-author the relay returns —
+ * kind-30078 identity-enc is one-per-author (addressable/replaceable), so this covers communities up
+ * to ~this many members; once feed authors arrive the reliable author-scoped warm path takes over.
+ */
+const DEFAULT_SELF_PROFILE_LIMIT = 500;
 
 /**
  * Newest cached `created_at` for `kinds` minus `overlap`, or undefined for a cold cache.
@@ -177,6 +189,30 @@ export function groupChatSince(
         if (latest === undefined || ev.created_at > latest) latest = ev.created_at;
       }
     }
+  }
+  return latest === undefined ? undefined : Math.max(0, latest - overlapSeconds);
+}
+
+/**
+ * Incremental `since` for the self identity-enc profile resubscription: the newest cached
+ * kind-30078 `d="identity-enc"` event authored by `me`, minus `overlapSeconds`, or undefined when
+ * we hold none yet (a fresh device must still pull the full profile). Scoped to `me` — NOT a global
+ * kind-30078 high-water — because kind 30078 also carries identity beacons / space-settings /
+ * org-config whose newer timestamps would otherwise push `since` past our own not-yet-adopted
+ * profile and silently skip it on backfill (same pollution hazard groupChatSince avoids for kind 7).
+ * Only our own profile is ever adopted (adoptEncryptedProfile decrypts self-ciphertext), so bounding
+ * to our own last profile never excludes a strictly-newer one.
+ */
+export function selfProfileSince(
+  store: EventStore,
+  me: string,
+  overlapSeconds: number,
+): number | undefined {
+  let latest: number | undefined;
+  for (const ev of store.query({kinds: [Kind.AppData]})) {
+    if (ev.pubkey !== me) continue;
+    if (!ev.tags.some(t => t[0] === 'd' && t[1] === D_IDENTITY_PROFILE)) continue;
+    if (latest === undefined || ev.created_at > latest) latest = ev.created_at;
   }
   return latest === undefined ? undefined : Math.max(0, latest - overlapSeconds);
 }
@@ -276,6 +312,7 @@ export function buildCoverSet(
 export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPlan {
   const overlap = opts.overlapSeconds ?? DEFAULT_OVERLAP_SECONDS;
   const feedLimit = opts.feedLimit ?? DEFAULT_FEED_LIMIT;
+  const selfProfileLimit = opts.selfProfileLimit ?? DEFAULT_SELF_PROFILE_LIMIT;
   const decoyCount = opts.decoyCount ?? DEFAULT_DECOY_COUNT;
   const dmPageSize = Math.max(1, Math.trunc(opts.dmPageSize ?? DEFAULT_DM_PAGE_SIZE));
   const dmPageDelayMs = Math.max(0, Math.trunc(opts.dmPageDelayMs ?? DEFAULT_DM_PAGE_DELAY_MS));
@@ -400,6 +437,38 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
       if (keySince !== undefined) keyFilter.since = keySince;
       if (cover) keyFilter['#p'] = cover;
       subs.push({subId: 'space-keys', filter: keyFilter});
+
+      // 3c. Self identity-enc profile (kind-30078, `d="identity-enc"`) — multi-device convergence.
+      //     Our OWN NIP-44 self-encrypted profile, published by another device of the SAME identity,
+      //     is adopted here (adoptEncryptedProfile decrypts + converges local name/gradient). Nothing
+      //     else delivers this carrier: the feed sub omits 30078 and the org-config sub is scoped to
+      //     the organizer, so without this sub a second device never RECEIVES the profile. `#d` bounds
+      //     the pull to identity-enc only (30078 also carries beacons / space-settings / org-config).
+      //
+      //     `authors:[me]` ALONE would reveal our real npub to the relay on the SAME connection blind
+      //     posts ride, linking real identity to throwaway-key posts (audit #1). So, exactly like the
+      //     DM / self-lists / space-key subs:
+      //       • WARM (cover available): `authors: cover` — the SAME shared per-identity decoy set, so
+      //         `me` is one of k+1 and intersecting subs (or reconnects) never isolates it. A decoy's
+      //         identity-enc is encrypted to THEIR key and fails to decrypt here (adopt no-ops), just
+      //         like DM/space-key decoys. since-bounded off our own last profile so a reconnect doesn't
+      //         re-stream — the live sub still delivers anything published after connect.
+      //       • COLD (no cover — the KEY fresh-device case: same identity, empty cache, can't yet
+      //         camouflage): unscoped-by-author firehose bounded by `limit`, leaking NOTHING about `me`
+      //         (exactly like the DM cold firehose). It pulls every member's identity-enc; we adopt only
+      //         ours (the one that decrypts). NEVER `authors:[me]` alone in either path.
+      const profileFilter: Subscription['filter'] = {
+        kinds: [Kind.AppData],
+        '#d': [D_IDENTITY_PROFILE],
+      };
+      if (cover) {
+        profileFilter.authors = cover;
+        const profileSince = selfProfileSince(opts.store, me, overlap);
+        if (profileSince !== undefined) profileFilter.since = profileSince;
+      } else {
+        profileFilter.limit = selfProfileLimit;
+      }
+      subs.push({subId: 'self-profile', filter: profileFilter});
     }
 
     // 4. Organizer config: fetch the organizer's kind-30078 events for live updates. The

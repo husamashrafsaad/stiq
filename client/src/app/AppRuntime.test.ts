@@ -411,6 +411,46 @@ describe('AppRuntime lifecycle', () => {
     runtime.dispose();
   });
 
+  it('routes an INGESTED newer self identity-enc event to adoptEncryptedProfile and converges (multi-device wiring)', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    expect(runtime.getMyDisplayName()).toBe('');
+
+    // "Device B" (same key) publishes a newer encrypted profile; it arrives via the self-profile
+    // subscription and is ingested through the SAME handleIncomingEvent path a relay EVENT drives.
+    const identity = (runtime as unknown as {
+      identity: {buildEncryptedProfile: (p: string, at: number) => Promise<import('nostr-tools/pure').Event>};
+    }).identity;
+    const grad = {type: 'linear' as const, angle: 45, stops: ['#010203', '#040506']};
+    const evt = await identity.buildEncryptedProfile(encodeProfilePayload('Roamer', encodeGradient(grad)), 5000);
+    // The carrier is our OWN pubkey + the identity-enc d-tag — exactly the guard the ingest handler
+    // keys the adopt on (event.pubkey === myPubkey && d === D_IDENTITY_PROFILE).
+    expect(evt.pubkey).toBe(runtime.getPubkey());
+    expect(evt.tags).toContainEqual(['d', D_IDENTITY_PROFILE]);
+
+    const adoptSpy = jest.spyOn(
+      runtime as unknown as {adoptEncryptedProfile: (e: import('nostr-tools/pure').Event) => Promise<void>},
+      'adoptEncryptedProfile',
+    );
+    store.save(evt);
+    runtime.handleIncomingEvent(evt); // routes synchronously to adoptEncryptedProfile (fire-and-forget)
+    expect(adoptSpy).toHaveBeenCalledWith(evt);
+    await adoptSpy.mock.results[0]!.value; // let the adoption promise settle → convergence completes
+
+    expect(runtime.getMyDisplayName()).toBe('Roamer');
+    expect(runtime.getMyGradient()).toEqual(grad);
+    runtime.dispose();
+  });
+
   it('resolves to onboarding when no secure storage is available', async () => {
     const runtime = new AppRuntime({secureStorage: null, store: new InMemoryEventStore()});
     await runtime.init();
