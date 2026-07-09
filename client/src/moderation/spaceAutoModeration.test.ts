@@ -46,7 +46,7 @@ describe('spaceAutoHidden — length', () => {
     const store = new InMemoryEventStore();
     const long = msg('x'.repeat(20));
     const short = msg('ok');
-    const rules: SpaceRuleSet = {...DEFAULT_SPACE_RULE_SET, message: {min: 0, max: 10, labelRequired: false}};
+    const rules: SpaceRuleSet = {...DEFAULT_SPACE_RULE_SET, message: {min: 0, max: 10, mediaMax: 0, labelRequired: false}};
     const hidden = spaceAutoHidden(store, [long, short], cfg(rules));
     expect(hidden.has(long.id)).toBe(true);
     expect(hidden.get(long.id)?.code).toBe('too-long');
@@ -62,7 +62,7 @@ describe('spaceAutoHidden — length', () => {
   it('does not count an inline picture token against the length limit', () => {
     const store = new InMemoryEventStore();
     const pic = msg(`[[pic:16;4;${'A'.repeat(500)}]]`);
-    const rules: SpaceRuleSet = {...DEFAULT_SPACE_RULE_SET, message: {min: 0, max: 20, labelRequired: false}};
+    const rules: SpaceRuleSet = {...DEFAULT_SPACE_RULE_SET, message: {min: 0, max: 20, mediaMax: 0, labelRequired: false}};
     expect(spaceAutoHidden(store, [pic], cfg(rules)).has(pic.id)).toBe(false);
   });
 });
@@ -96,7 +96,7 @@ describe('spaceAutoHidden — retroactivity', () => {
   it('exempts messages created before rulesAt', () => {
     const store = new InMemoryEventStore();
     const old = msg('x'.repeat(50), 500);
-    const rules: SpaceRuleSet = {...DEFAULT_SPACE_RULE_SET, message: {min: 0, max: 10, labelRequired: false}};
+    const rules: SpaceRuleSet = {...DEFAULT_SPACE_RULE_SET, message: {min: 0, max: 10, mediaMax: 0, labelRequired: false}};
     expect(spaceAutoHidden(store, [old], cfg(rules, {rulesAt: 1000})).size).toBe(0);
   });
 });
@@ -105,13 +105,13 @@ describe('spaceAutoHidden — encrypted content', () => {
   it('skips length/link rules on ciphertext bodies', () => {
     const store = new InMemoryEventStore();
     const enc = msg('x'.repeat(50), 1000, [['encrypted', 'nip44'], ['ke', '0']]);
-    const rules: SpaceRuleSet = {...DEFAULT_SPACE_RULE_SET, message: {min: 0, max: 10, labelRequired: false}, allowLinks: false};
+    const rules: SpaceRuleSet = {...DEFAULT_SPACE_RULE_SET, message: {min: 0, max: 10, mediaMax: 0, labelRequired: false}, allowLinks: false};
     expect(spaceAutoHidden(store, [enc], cfg(rules)).size).toBe(0);
   });
 });
 
 describe('spaceAutoHidden — restore override', () => {
-  const rules: SpaceRuleSet = {...DEFAULT_SPACE_RULE_SET, message: {min: 0, max: 5, labelRequired: false}};
+  const rules: SpaceRuleSet = {...DEFAULT_SPACE_RULE_SET, message: {min: 0, max: 5, mediaMax: 0, labelRequired: false}};
 
   it('a space admin restore un-hides a message', () => {
     const store = new InMemoryEventStore();

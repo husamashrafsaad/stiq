@@ -49,6 +49,7 @@ import {
   limitsFromRules,
   modeOf,
   validateDetails,
+  validateMedia,
   validateWrite,
   type WriteState,
 } from '../editorRules';
@@ -59,7 +60,7 @@ import {encodeInlineVoice} from '../voice';
 import {PictureComposer} from './PictureComposer';
 import {DEFAULT_PICTURE_RULES, type PictureRules} from '../pictureRules';
 import {extractInlinePictures} from '../picture';
-import {bodyForMeasure} from '../inlineMedia';
+import {bodyForMeasure, countInlineMedia} from '../inlineMedia';
 import {MediaRefs} from '../mediaRefs';
 import {Icon} from '../../ui/icons';
 
@@ -315,6 +316,12 @@ export function ComposerScreen({
     [content],
   );
   const write = useMemo(() => validateWrite(postKind, stats, limits), [postKind, stats, limits]);
+  // Inline media (pictures + voice) is exempt from the length meter above, but capped by COUNT:
+  // a note carries at most 1, an article the organizer's larger number. Gate Next on it and disable
+  // the insert chips at the cap (below) so a body can't exceed what the relay will accept.
+  const mediaCount = useMemo(() => countInlineMedia(content), [content]);
+  const media = useMemo(() => validateMedia(postKind, mediaCount, limits), [postKind, mediaCount, limits]);
+  const atMediaCap = media.max > 0 && mediaCount >= media.max;
 
   const visibleLabels = useMemo(
     () => labels.filter(l => scopeAppliesTo(l.appliesTo, postKind)),
@@ -348,7 +355,7 @@ export function ComposerScreen({
   );
 
   const handleNext = (): void => {
-    if (write.ok) {
+    if (write.ok && media.ok) {
       goToStep(2);
     } else {
       shake(meterShake);
@@ -531,7 +538,7 @@ export function ComposerScreen({
   };
 
   const titleDir = paragraphAlign(title);
-  const rightEnabled = step === 1 ? write.ok : details.ok && publishPhase === 'idle';
+  const rightEnabled = step === 1 ? write.ok && media.ok : details.ok && publishPhase === 'idle';
 
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={step === 1 ? handleCancel : handleBack}>
@@ -662,16 +669,32 @@ export function ComposerScreen({
                     <Icon name="📋" size={19} />
                   </Pressable>
                   {allowVoice && (
-                    <Pressable style={s.insertChip} accessibilityLabel="Record audio" onPress={() => setVoiceOpen(true)}>
+                    <Pressable
+                      style={[s.insertChip, atMediaCap && s.insertChipDisabled]}
+                      accessibilityLabel="Record audio"
+                      disabled={atMediaCap}
+                      onPress={() => setVoiceOpen(true)}>
                       <Icon name="🎙️" size={19} />
                     </Pressable>
                   )}
                   {pictureRules.allow && (
-                    <Pressable style={s.insertChip} accessibilityLabel="Add picture" onPress={() => setPictureOpen(true)}>
+                    <Pressable
+                      style={[s.insertChip, atMediaCap && s.insertChipDisabled]}
+                      accessibilityLabel="Add picture"
+                      disabled={atMediaCap}
+                      onPress={() => setPictureOpen(true)}>
                       <Icon name="🖼️" size={19} />
                     </Pressable>
                   )}
                 </View>
+                {/* Media-cap hint: pictures/voice don't count toward the length meter, but a post
+                    carries at most `media.max` of them (1 per note, the organizer's number per
+                    article). Show the cap; turn it red once the body is over it. */}
+                {media.max > 0 && (media.error !== '' || atMediaCap) && (
+                  <Text style={[s.mediaHint, !media.ok && {color: colors.danger}]} numberOfLines={1}>
+                    {media.ok ? media.hint : media.error}
+                  </Text>
+                )}
               </KeyboardAvoidingView>
             </View>
 
@@ -1042,6 +1065,8 @@ const s = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.border,
   },
+  insertChipDisabled: {opacity: 0.35},
+  mediaHint: {fontSize: 11, color: colors.textMuted, paddingHorizontal: 16, paddingTop: 6},
 
   // Details step
   detailsScroll: {paddingHorizontal: 16, paddingTop: 12, paddingBottom: 48},

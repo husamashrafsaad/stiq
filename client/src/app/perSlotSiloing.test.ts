@@ -169,8 +169,8 @@ describe('per-account (slot) siloing', () => {
       tagScopes: {},
     } as unknown as TagPolicy;
     const customPostRules: PostRules = {
-      note: {min: 0, max: 999, labelRequired: false},
-      article: {min: 0, max: 0, labelRequired: false},
+      note: {min: 0, max: 999, mediaMax: 0, labelRequired: false},
+      article: {min: 0, max: 0, mediaMax: 0, labelRequired: false},
       authorNoteMax: 280,
     };
     const customReasons: ReasonsConfig = {buckets: DEFAULT_REASONS.buckets, reportThreshold: 7};

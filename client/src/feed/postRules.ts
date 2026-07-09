@@ -37,6 +37,13 @@ export interface TypeRule {
   min: number;
   /** Maximum length (chars for notes, words for articles). 0 = unbounded. */
   max: number;
+  /**
+   * Maximum number of inline media (pictures + voice notes) a post of this type may carry. Media is
+   * EXEMPT from the character/word length rule (its base64 never counts toward {@link max}); this is
+   * the separate, dedicated cap. 0 = unbounded. Design default: a note carries at most 1 (a "tweet"
+   * with a single picture or voice clip), an article a larger organizer-set number.
+   */
+  mediaMax: number;
   /** When true, a post of this type must carry a label before it can publish. */
   labelRequired: boolean;
 }
@@ -49,9 +56,13 @@ export interface PostRules {
   authorNoteMax: number;
 }
 
+/** Design default media caps: a note is a single picture/voice "tweet"; an article carries more. */
+export const DEFAULT_NOTE_MEDIA_MAX = 1;
+export const DEFAULT_ARTICLE_MEDIA_MAX = 8;
+
 export const DEFAULT_POST_RULES: PostRules = {
-  note: {min: 0, max: 280, labelRequired: false},
-  article: {min: 0, max: 0, labelRequired: false},
+  note: {min: 0, max: 280, mediaMax: DEFAULT_NOTE_MEDIA_MAX, labelRequired: false},
+  article: {min: 0, max: 0, mediaMax: DEFAULT_ARTICLE_MEDIA_MAX, labelRequired: false},
   authorNoteMax: 280,
 };
 
@@ -59,6 +70,8 @@ export const DEFAULT_POST_RULES: PostRules = {
 interface TypeRuleWire {
   mn?: number;
   mx?: number;
+  /** Media cap (pictures + voice notes) per post of this type. 0 = unbounded. */
+  mm?: number;
   lr?: boolean;
 }
 interface PostRulesWire {
@@ -76,14 +89,17 @@ function parseTypeRule(raw: TypeRuleWire | undefined, fallback: TypeRule): TypeR
   return {
     min: nonNegInt(raw.mn, fallback.min),
     max: nonNegInt(raw.mx, fallback.max),
+    // Absent `mm` (a doc from an older organizer that predates media caps) → the design default, so a
+    // community gets the "1 media per note" behaviour out of the box without republishing its rules.
+    mediaMax: nonNegInt(raw.mm, fallback.mediaMax),
     labelRequired: typeof raw.lr === 'boolean' ? raw.lr : fallback.labelRequired,
   };
 }
 
 export function encodePostRules(r: PostRules): PostRulesWire {
   return {
-    note: {mn: r.note.min, mx: r.note.max, lr: r.note.labelRequired},
-    article: {mn: r.article.min, mx: r.article.max, lr: r.article.labelRequired},
+    note: {mn: r.note.min, mx: r.note.max, mm: r.note.mediaMax, lr: r.note.labelRequired},
+    article: {mn: r.article.min, mx: r.article.max, mm: r.article.mediaMax, lr: r.article.labelRequired},
     anmx: r.authorNoteMax,
   };
 }

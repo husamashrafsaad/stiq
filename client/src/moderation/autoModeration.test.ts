@@ -40,15 +40,15 @@ describe('autoHiddenPosts', () => {
   it('hides nothing when the rules constrain nothing', () => {
     const s = storeWith(note('A', 'hello'));
     const open = rules({
-      note: {min: 0, max: 0, labelRequired: false},
-      article: {min: 0, max: 0, labelRequired: false},
+      note: {min: 0, max: 0, mediaMax: 0, labelRequired: false},
+      article: {min: 0, max: 0, mediaMax: 0, labelRequired: false},
     });
     expect(autoHiddenPosts(s, cfg(open)).size).toBe(0);
   });
 
   it('hides an article missing a required label, but not one that has one', () => {
     const s = storeWith(article('A', 'body', 1000), article('B', 'body', 1000, 'insight'));
-    const c = cfg(rules({article: {min: 0, max: 0, labelRequired: true}}));
+    const c = cfg(rules({article: {min: 0, max: 0, mediaMax: 0, labelRequired: true}}));
     const hidden = autoHiddenPosts(s, c);
     expect(hidden.has('A')).toBe(true);
     expect(hidden.get('A')?.code).toBe('label-required');
@@ -57,7 +57,7 @@ describe('autoHiddenPosts', () => {
 
   it('hides a note over the max length (chars), not one within it', () => {
     const s = storeWith(note('A', 'way too long', 1000), note('B', 'ok', 1000));
-    const hidden = autoHiddenPosts(s, cfg(rules({note: {min: 0, max: 5, labelRequired: false}})));
+    const hidden = autoHiddenPosts(s, cfg(rules({note: {min: 0, max: 5, mediaMax: 0, labelRequired: false}})));
     expect(hidden.has('A')).toBe(true);
     expect(hidden.get('A')?.code).toBe('too-long');
     expect(hidden.has('B')).toBe(false);
@@ -65,13 +65,13 @@ describe('autoHiddenPosts', () => {
 
   it('does NOT enforce a minimum (compose-time only)', () => {
     const s = storeWith(note('A', 'hi', 1000));
-    const hidden = autoHiddenPosts(s, cfg(rules({note: {min: 100, max: 0, labelRequired: false}})));
+    const hidden = autoHiddenPosts(s, cfg(rules({note: {min: 100, max: 0, mediaMax: 0, labelRequired: false}})));
     expect(hidden.has('A')).toBe(false);
   });
 
   it('never retroactively hides posts created before the rule took effect', () => {
     const s = storeWith(article('OLD', 'body', 1000), article('NEW', 'body', 3000));
-    const c = cfg(rules({article: {min: 0, max: 0, labelRequired: true}}), 2000);
+    const c = cfg(rules({article: {min: 0, max: 0, mediaMax: 0, labelRequired: true}}), 2000);
     const hidden = autoHiddenPosts(s, c);
     expect(hidden.has('OLD')).toBe(false); // predates the rule
     expect(hidden.has('NEW')).toBe(true);
@@ -79,13 +79,13 @@ describe('autoHiddenPosts', () => {
 
   it('lets a moderator restore override an automatic hide', () => {
     const s = storeWith(article('A', 'body', 3000), restore('A', 4000));
-    const c = cfg(rules({article: {min: 0, max: 0, labelRequired: true}}));
+    const c = cfg(rules({article: {min: 0, max: 0, mediaMax: 0, labelRequired: true}}));
     expect(autoHiddenPosts(s, c, [modNpub]).has('A')).toBe(false);
   });
 
   it('ignores a restore from a non-moderator', () => {
     const s = storeWith(article('A', 'body', 3000), restore('A', 4000));
-    const c = cfg(rules({article: {min: 0, max: 0, labelRequired: true}}));
+    const c = cfg(rules({article: {min: 0, max: 0, mediaMax: 0, labelRequired: true}}));
     // No moderators configured → the restore doesn't count → still hidden.
     expect(autoHiddenPosts(s, c, []).has('A')).toBe(true);
   });
@@ -96,7 +96,7 @@ describe('autoHiddenPosts', () => {
   it('does NOT auto-hide a picture note whose inline media exceeds the char limit', () => {
     const pic = `[[pic:16;4;${'A'.repeat(500)}]]`;
     const s = storeWith(note('PIC', pic, 1000), note('LONG', 'x'.repeat(500), 1000));
-    const hidden = autoHiddenPosts(s, cfg(rules({note: {min: 0, max: 280, labelRequired: false}})));
+    const hidden = autoHiddenPosts(s, cfg(rules({note: {min: 0, max: 280, mediaMax: 0, labelRequired: false}})));
     expect(hidden.has('PIC')).toBe(false); // media stripped before measuring → within the limit
     expect(hidden.has('LONG')).toBe(true); // genuinely long prose is still caught
   });
@@ -104,7 +104,7 @@ describe('autoHiddenPosts', () => {
   it('still auto-hides a picture note whose PROSE (excluding media) is over the limit', () => {
     const pic = `[[pic:16;4;${'A'.repeat(500)}]]`;
     const s = storeWith(note('PIC', `${'x'.repeat(300)}${pic}`, 1000));
-    const hidden = autoHiddenPosts(s, cfg(rules({note: {min: 0, max: 280, labelRequired: false}})));
+    const hidden = autoHiddenPosts(s, cfg(rules({note: {min: 0, max: 280, mediaMax: 0, labelRequired: false}})));
     expect(hidden.get('PIC')?.code).toBe('too-long'); // 300 chars of real prose is still over 280
   });
 });

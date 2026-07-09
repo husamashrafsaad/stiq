@@ -38,6 +38,10 @@ export interface Limits {
   articleMax: number;
   /** True when the organizer set an explicit, relay-enforced `article.max` → the ceiling blocks. */
   articleMaxHard: boolean;
+  /** Max inline media (pictures + voice) per note. 0 = unbounded. Relay-enforced. */
+  noteMediaMax: number;
+  /** Max inline media (pictures + voice) per article. 0 = unbounded. Relay-enforced. */
+  articleMediaMax: number;
 }
 
 export const DEFAULT_LIMITS: Limits = {
@@ -45,6 +49,8 @@ export const DEFAULT_LIMITS: Limits = {
   articleMin: DEFAULT_ARTICLE_MIN,
   articleMax: DEFAULT_ARTICLE_MAX,
   articleMaxHard: false,
+  noteMediaMax: DEFAULT_POST_RULES.note.mediaMax,
+  articleMediaMax: DEFAULT_POST_RULES.article.mediaMax,
 };
 
 /**
@@ -60,7 +66,44 @@ export function limitsFromRules(rules: PostRules = DEFAULT_POST_RULES): Limits {
     articleMin: rules.article.min > 0 ? rules.article.min : DEFAULT_ARTICLE_MIN,
     articleMax: hasHardArticleMax ? rules.article.max : DEFAULT_ARTICLE_MAX,
     articleMaxHard: hasHardArticleMax,
+    // Media caps pass through verbatim — unlike length, `0` here is the organizer's explicit "no
+    // media limit", not "fall back to a default" (the default is already applied at parse time).
+    noteMediaMax: rules.note.mediaMax,
+    articleMediaMax: rules.article.mediaMax,
   };
+}
+
+/** The media cap that applies to a post of `mode` (0 = unbounded). */
+export function mediaMaxFor(mode: Mode, L: Limits): number {
+  return mode === 'article' ? L.articleMediaMax : L.noteMediaMax;
+}
+
+export interface MediaValidation {
+  /** Gates Next/Publish alongside the length check. */
+  ok: boolean;
+  count: number;
+  /** The applicable cap (0 = unbounded). */
+  max: number;
+  /** Advisory shown on the insert bar; '' when unbounded. */
+  hint: string;
+  /** Error shown when over the cap; '' when ok. */
+  error: string;
+}
+
+/**
+ * Validate a post's inline-media COUNT against the per-type cap. Media is exempt from the length
+ * meter (see {@link measureBody}); this is the separate, dedicated gate. Mirrors the relay's hard
+ * cap so a body the composer accepts is never rejected on media count at write time.
+ */
+export function validateMedia(mode: Mode, count: number, L: Limits): MediaValidation {
+  const max = mediaMaxFor(mode, L);
+  if (max <= 0) return {ok: true, count, max: 0, hint: '', error: ''}; // unbounded
+  const noun = max === 1 ? '1 picture or voice note' : `${max} pictures or voice notes`;
+  const where = mode === 'article' ? 'article' : 'post';
+  const hint = `Up to ${noun} per ${where}`;
+  return count > max
+    ? {ok: false, count, max, hint, error: `Only ${noun} allowed per ${where} — remove ${count - max}`}
+    : {ok: true, count, max, hint, error: ''};
 }
 
 export interface CountStats {

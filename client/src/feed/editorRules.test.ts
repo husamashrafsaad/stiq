@@ -4,12 +4,14 @@ import {
   draftStatus,
   limitsFromRules,
   measureBody,
+  mediaMaxFor,
   modeOf,
   validateDetails,
+  validateMedia,
   validateWrite,
   type Limits,
 } from './editorRules';
-import {DEFAULT_POST_RULES, type PostRules} from './postRules';
+import {DEFAULT_POST_RULES, DEFAULT_NOTE_MEDIA_MAX, DEFAULT_ARTICLE_MEDIA_MAX, type PostRules} from './postRules';
 
 const L: Limits = DEFAULT_LIMITS; // noteMax 280, articleMin 150, articleMax 2000 (soft)
 
@@ -133,12 +135,14 @@ describe('limitsFromRules', () => {
       articleMin: 150,
       articleMax: 2000,
       articleMaxHard: false,
+      noteMediaMax: 1,
+      articleMediaMax: DEFAULT_POST_RULES.article.mediaMax,
     });
   });
   it('an explicit organizer article.max becomes a hard ceiling', () => {
     const rules: PostRules = {
-      note: {min: 0, max: 500, labelRequired: false},
-      article: {min: 200, max: 800, labelRequired: false},
+      note: {min: 0, max: 500, mediaMax: 0, labelRequired: false},
+      article: {min: 200, max: 800, mediaMax: 0, labelRequired: false},
       authorNoteMax: 280,
     };
     expect(limitsFromRules(rules)).toEqual({
@@ -146,6 +150,8 @@ describe('limitsFromRules', () => {
       articleMin: 200,
       articleMax: 800,
       articleMaxHard: true,
+      noteMediaMax: 0,
+      articleMediaMax: 0,
     });
   });
 });
@@ -160,5 +166,58 @@ describe('measureBody', () => {
     expect(measureBody('', 'hi [[pic:2;2;AAAA]]')).toEqual({kind: 'note', chars: 2, words: 1});
     // A picture-only body measures as zero prose (validateWrite treats it as media, not empty).
     expect(measureBody('', '[[pic:2;2;AAAA]]')).toEqual({kind: 'note', chars: 0, words: 0});
+  });
+});
+
+describe('media caps — Limits carries per-type media count caps', () => {
+  it('DEFAULT_LIMITS uses the design defaults (note 1, article larger)', () => {
+    expect(DEFAULT_LIMITS.noteMediaMax).toBe(DEFAULT_NOTE_MEDIA_MAX);
+    expect(DEFAULT_LIMITS.articleMediaMax).toBe(DEFAULT_ARTICLE_MEDIA_MAX);
+    expect(DEFAULT_NOTE_MEDIA_MAX).toBe(1);
+    expect(DEFAULT_ARTICLE_MEDIA_MAX).toBeGreaterThan(DEFAULT_NOTE_MEDIA_MAX);
+  });
+
+  it('limitsFromRules passes media caps through verbatim (0 = unbounded, NOT defaulted)', () => {
+    const rules: PostRules = {
+      note: {min: 0, max: 280, mediaMax: 3, labelRequired: false},
+      article: {min: 0, max: 0, mediaMax: 0, labelRequired: false},
+      authorNoteMax: 280,
+    };
+    const lim = limitsFromRules(rules);
+    expect(lim.noteMediaMax).toBe(3);
+    expect(lim.articleMediaMax).toBe(0); // organizer's explicit "no media limit" survives
+  });
+
+  it('mediaMaxFor selects the cap for the mode', () => {
+    expect(mediaMaxFor('note', DEFAULT_LIMITS)).toBe(1);
+    expect(mediaMaxFor('article', DEFAULT_LIMITS)).toBe(DEFAULT_ARTICLE_MEDIA_MAX);
+  });
+});
+
+describe('validateMedia — the per-post media-count gate', () => {
+  it('a note allows exactly one picture/voice; a second is blocked', () => {
+    expect(validateMedia('note', 0, DEFAULT_LIMITS).ok).toBe(true);
+    expect(validateMedia('note', 1, DEFAULT_LIMITS).ok).toBe(true);
+    const over = validateMedia('note', 2, DEFAULT_LIMITS);
+    expect(over.ok).toBe(false);
+    expect(over.error).toMatch(/1 picture or voice note/);
+  });
+
+  it('an article allows up to its larger cap', () => {
+    expect(validateMedia('article', DEFAULT_ARTICLE_MEDIA_MAX, DEFAULT_LIMITS).ok).toBe(true);
+    expect(validateMedia('article', DEFAULT_ARTICLE_MEDIA_MAX + 1, DEFAULT_LIMITS).ok).toBe(false);
+  });
+
+  it('cap 0 = unbounded (never blocks, no hint)', () => {
+    const L0: Limits = {...DEFAULT_LIMITS, noteMediaMax: 0};
+    const v = validateMedia('note', 99, L0);
+    expect(v.ok).toBe(true);
+    expect(v.max).toBe(0);
+    expect(v.hint).toBe('');
+  });
+
+  it('surfaces a cap hint that names the type', () => {
+    expect(validateMedia('note', 1, DEFAULT_LIMITS).hint).toMatch(/per post/);
+    expect(validateMedia('article', 1, DEFAULT_LIMITS).hint).toMatch(/per article/);
   });
 });

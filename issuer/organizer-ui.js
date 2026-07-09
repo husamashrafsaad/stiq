@@ -646,9 +646,11 @@ async function loadPostRules() {
   var p = d.postRules || {}, note = p.note || {}, article = p.article || {};
   document.getElementById('pr-note-min').value = note.min || 0;
   document.getElementById('pr-note-max').value = note.max || 0;
+  document.getElementById('pr-note-media').value = (note.mediaMax === undefined ? 1 : note.mediaMax);
   document.getElementById('pr-note-lbl').checked = note.labelRequired === true;
   document.getElementById('pr-article-min').value = article.min || 0;
   document.getElementById('pr-article-max').value = article.max || 0;
+  document.getElementById('pr-article-media').value = (article.mediaMax === undefined ? 8 : article.mediaMax);
   document.getElementById('pr-article-lbl').checked = article.labelRequired === true;
   document.getElementById('pr-authornote-max').value = (p.authorNoteMax === undefined ? 280 : p.authorNoteMax);
 }
@@ -658,11 +660,13 @@ function publishPostRules() {
     note: {
       min: numOr0(document.getElementById('pr-note-min').value),
       max: numOr0(document.getElementById('pr-note-max').value),
+      mediaMax: numOr0(document.getElementById('pr-note-media').value),
       labelRequired: document.getElementById('pr-note-lbl').checked,
     },
     article: {
       min: numOr0(document.getElementById('pr-article-min').value),
       max: numOr0(document.getElementById('pr-article-max').value),
+      mediaMax: numOr0(document.getElementById('pr-article-media').value),
       labelRequired: document.getElementById('pr-article-lbl').checked,
     },
     authorNoteMax: numOr0(document.getElementById('pr-authornote-max').value),

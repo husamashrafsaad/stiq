@@ -367,17 +367,19 @@ input.lim:focus{border-color:var(--acc)}
 <!-- POST RULES -->
 <section id="tab-postrules">
   <h2>Post Rules</h2>
-  <p class="sub">Length limits and whether a label is required, per post type. Notes (short posts) are measured in <strong>characters</strong>; articles (titled long-form) in <strong>words</strong>. <strong>0 = no limit.</strong> The app enforces these as members type; the relay rejects over-length posts. Publishing signs a kind-30078 stiq:post-rules event.</p>
+  <p class="sub">Length limits, media allowance, and whether a label is required, per post type. Notes (short posts) are measured in <strong>characters</strong>; articles (titled long-form) in <strong>words</strong>. <strong>Pictures and voice notes never count toward the length</strong> — they are capped separately by the <strong>Media</strong> column (max inline pictures + voice notes per post; a note is typically 1, an article more). <strong>0 = no limit.</strong> The app enforces these as members type; the relay rejects over-length and over-media posts. Publishing signs a kind-30078 stiq:post-rules event.</p>
   <table>
-    <thead><tr><th>Type</th><th>Min</th><th>Max</th><th>Label required</th></tr></thead>
+    <thead><tr><th>Type</th><th>Min</th><th>Max</th><th>Media</th><th>Label required</th></tr></thead>
     <tbody>
       <tr><td>Note <span style="color:var(--mu);font-size:11px">(chars)</span></td>
         <td><input type="text" id="pr-note-min" class="lim"></td>
         <td><input type="text" id="pr-note-max" class="lim"></td>
+        <td><input type="text" id="pr-note-media" class="lim" title="Max pictures + voice notes per note"></td>
         <td style="text-align:center"><input type="checkbox" id="pr-note-lbl" style="width:16px;height:16px;accent-color:var(--acc)"></td></tr>
       <tr><td>Article <span style="color:var(--mu);font-size:11px">(words)</span></td>
         <td><input type="text" id="pr-article-min" class="lim"></td>
         <td><input type="text" id="pr-article-max" class="lim"></td>
+        <td><input type="text" id="pr-article-media" class="lim" title="Max pictures + voice notes per article"></td>
         <td style="text-align:center"><input type="checkbox" id="pr-article-lbl" style="width:16px;height:16px;accent-color:var(--acc)"></td></tr>
     </tbody>
   </table>

@@ -179,8 +179,41 @@ type appliedVersion struct {
 
 // postRules is the parsed per-post-type length policy. mx == 0 ⇒ unlimited.
 type postRules struct {
-	noteMax    int // kind-1: max characters
-	articleMax int // kind-30023: max words
+	noteMax         int // kind-1: max characters (of PROSE — inline media is stripped first)
+	articleMax      int // kind-30023: max words (of PROSE)
+	noteMediaMax    int // kind-1: max inline media (pictures + voice). 0 ⇒ unlimited
+	articleMediaMax int // kind-30023: max inline media. 0 ⇒ unlimited
+}
+
+// Inline media token grammars — MUST match the client's INLINE_PIC_RE / INLINE_VOICE_RE
+// (client/src/feed/picture.ts, voice.ts) byte-for-byte so the relay measures a post's prose length
+// and media count exactly as the composer does. A picture/voice clip rides in the body as a
+// self-delimited base64 token; it is EXEMPT from the length limit and counted only against the
+// per-type media cap.
+var (
+	inlinePicRe   = regexp.MustCompile(`\[\[pic:(\d+);(\d+)(?:;l=[^;\]]*)?;[A-Za-z0-9+/=]+\]\]`)
+	inlineVoiceRe = regexp.MustCompile(`\[\[voice:audio/[a-z0-9.+-]+;(\d+)(?:;wf=[\d.,]+)?;[A-Za-z0-9+/=]+\]\]`)
+)
+
+// stripInlineMedia removes every inline picture/voice token so the remainder can be measured as
+// prose — the base64 payload must never count toward a note's character / an article's word limit.
+//
+// STRIP ORDER MUST MATCH THE CLIENT: voice first, THEN pictures — the exact order of the client's
+// bodyForMeasure (client/src/feed/inlineMedia.ts). A media token can be nested inside the OTHER
+// type's frame (the outer frame is invalid — its base64 field starts with '[' — until the inner
+// token is stripped), so the strip order changes the residue for such a body. Running the identical
+// two-pass order on both sides guarantees the relay measures a post's prose length byte-for-byte as
+// the composer does, so a note/article the composer accepts is never rejected here on length. (A
+// differential test pins this; see organizer_test.go TestInlineMediaStripMatchesClient.)
+func stripInlineMedia(content string) string {
+	return inlinePicRe.ReplaceAllString(inlineVoiceRe.ReplaceAllString(content, ""), "")
+}
+
+// countInlineMedia counts the inline media tokens (pictures + voice) in a body — the value checked
+// against a post type's media cap. Mirrors the client's countInlineMedia.
+func countInlineMedia(content string) int {
+	return len(inlinePicRe.FindAllStringIndex(content, -1)) +
+		len(inlineVoiceRe.FindAllStringIndex(content, -1))
 }
 
 // govRules is the parsed governance policy. channelCreate ∈ {"", "any", "mods", "org"}.
@@ -380,18 +413,29 @@ func (h *ConfigHolder) checkPostRules(event *nostr.Event) (reject bool, msg stri
 	if rules == nil {
 		return false, ""
 	}
+	// Inline media (pictures + voice) is EXEMPT from the length limit — measure PROSE only, matching
+	// the client's bodyForMeasure. Without this a single picture/voice note (base64 is thousands of
+	// runes) would always exceed noteMax and be rejected, even though the composer accepts it.
+	prose := stripInlineMedia(event.Content)
+	media := countInlineMedia(event.Content)
 	switch event.Kind {
 	case kindNote:
 		if rules.noteMax > 0 {
-			if n := len([]rune(event.Content)); n > rules.noteMax {
+			if n := len([]rune(prose)); n > rules.noteMax {
 				return true, fmt.Sprintf("blocked: post is %d characters; this community allows at most %d", n, rules.noteMax)
 			}
 		}
+		if rules.noteMediaMax > 0 && media > rules.noteMediaMax {
+			return true, fmt.Sprintf("blocked: post has %d media items; this community allows at most %d per post", media, rules.noteMediaMax)
+		}
 	case kindLongform:
 		if rules.articleMax > 0 {
-			if n := len(strings.Fields(event.Content)); n > rules.articleMax {
+			if n := len(strings.Fields(prose)); n > rules.articleMax {
 				return true, fmt.Sprintf("blocked: article is %d words; this community allows at most %d", n, rules.articleMax)
 			}
+		}
+		if rules.articleMediaMax > 0 && media > rules.articleMediaMax {
+			return true, fmt.Sprintf("blocked: article has %d media items; this community allows at most %d", media, rules.articleMediaMax)
 		}
 	}
 	return false, ""
@@ -652,7 +696,12 @@ func (h *ConfigHolder) apply(event *nostr.Event, d string) {
 		if err := json.Unmarshal([]byte(event.Content), &raw); err != nil {
 			return
 		}
-		pr := &postRules{noteMax: raw.Note.max(), articleMax: raw.Article.max()}
+		pr := &postRules{
+			noteMax:         raw.Note.max(),
+			articleMax:      raw.Article.max(),
+			noteMediaMax:    raw.Note.mediaMax(),
+			articleMediaMax: raw.Article.mediaMax(),
+		}
 		h.mu.Lock()
 		h.postRules = pr
 		h.mu.Unlock()
@@ -708,11 +757,16 @@ type postRulesJSON struct {
 type typeRuleJSON struct {
 	MN int  `json:"mn"`
 	MX int  `json:"mx"`
+	MM int  `json:"mm"` // media cap (pictures + voice notes) per post; 0 ⇒ unlimited
 	LR bool `json:"lr"`
 }
 
 // max returns the non-negative max length (0 ⇒ unlimited; a negative wire value clamps to 0).
 func (t typeRuleJSON) max() int { return nonNeg(t.MX) }
+
+// mediaMax returns the non-negative inline-media cap (0 ⇒ unlimited). An older organizer's doc omits
+// `mm` → 0 (unlimited); the relay only enforces a media cap the organizer explicitly published.
+func (t typeRuleJSON) mediaMax() int { return nonNeg(t.MM) }
 
 // govJSON is the compact wire form of stiq:gov: newcomer-days, newcomer-no-links,
 // newcomer-no-channels, and the channel-create rule ("any"|"mods"|"org").

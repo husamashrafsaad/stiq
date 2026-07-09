@@ -75,7 +75,9 @@ export interface SpaceRuleSet {
 }
 
 export const DEFAULT_SPACE_RULE_SET: SpaceRuleSet = {
-  message: {min: 0, max: 0, labelRequired: false},
+  // Spaces (channels/groups) do not cap inline-media count — mediaMax 0 (unbounded). The per-type
+  // media cap is a FEED-post concept (note/article); space messages keep their prior behaviour.
+  message: {min: 0, max: 0, mediaMax: 0, labelRequired: false},
   allowLinks: true,
   allowedKinds: undefined,
   postAudience: undefined,
@@ -131,6 +133,7 @@ function parseTypeRule(raw: TypeRuleWire | undefined, fallback: TypeRule): TypeR
   return {
     min: nonNegInt(raw.mn, fallback.min),
     max: nonNegInt(raw.mx, fallback.max),
+    mediaMax: fallback.mediaMax, // spaces don't carry a media cap on the wire → keep the default (0)
     labelRequired: boolOr(raw.lr, fallback.labelRequired),
   };
 }

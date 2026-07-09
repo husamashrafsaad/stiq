@@ -106,6 +106,14 @@ export function stripInlineVoices(body: string): string {
   return body.replace(INLINE_VOICE_RE, '');
 }
 
+/**
+ * Count inline voice tokens in a body — raw token occurrences (the same tokens
+ * {@link stripInlineVoices} removes), for the per-post media cap. Matches the relay's count exactly.
+ */
+export function countInlineVoices(body: string): number {
+  return (body.match(INLINE_VOICE_RE) || []).length;
+}
+
 /** True when the body contains at least one inline voice clip. */
 export function hasInlineVoice(body: string): boolean {
   return body.includes('[[voice:audio/');

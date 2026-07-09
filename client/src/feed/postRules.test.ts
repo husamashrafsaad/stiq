@@ -14,8 +14,8 @@ import {
 describe('postRules parse/encode', () => {
   it('round-trips through the compact wire format', () => {
     const rules: PostRules = {
-      note: {min: 5, max: 200, labelRequired: false},
-      article: {min: 50, max: 1000, labelRequired: true},
+      note: {min: 5, max: 200, mediaMax: 0, labelRequired: false},
+      article: {min: 50, max: 1000, mediaMax: 0, labelRequired: true},
       authorNoteMax: 500,
     };
     expect(parsePostRules(encodePostRules(rules))).toEqual(rules);
@@ -31,6 +31,22 @@ describe('postRules parse/encode', () => {
     expect(parsePostRules({anmx: 0})?.authorNoteMax).toBe(0);
     expect(parsePostRules({})?.authorNoteMax).toBe(280);
     expect(parsePostRules({anmx: -5})?.authorNoteMax).toBe(280); // invalid → default
+  });
+
+  it('parses per-type media caps (mm); absent → design default (note 1, article larger)', () => {
+    // Explicit organizer values survive.
+    const r = parsePostRules({note: {mm: 2}, article: {mm: 20}});
+    expect(r?.note.mediaMax).toBe(2);
+    expect(r?.article.mediaMax).toBe(20);
+    // 0 = the organizer's explicit "no media limit".
+    expect(parsePostRules({note: {mm: 0}})?.note.mediaMax).toBe(0);
+    // A doc from an older organizer that predates media caps → the design default, so a community
+    // gets "1 media per note" out of the box without republishing.
+    expect(parsePostRules({note: {mx: 280}})?.note.mediaMax).toBe(DEFAULT_POST_RULES.note.mediaMax);
+    expect(DEFAULT_POST_RULES.note.mediaMax).toBe(1);
+    expect(DEFAULT_POST_RULES.article.mediaMax).toBeGreaterThan(1);
+    // Invalid (negative) → default.
+    expect(parsePostRules({note: {mm: -3}})?.note.mediaMax).toBe(DEFAULT_POST_RULES.note.mediaMax);
   });
 
   it('returns null for non-objects', () => {
@@ -60,8 +76,8 @@ describe('wordCount', () => {
 
 describe('evaluatePost', () => {
   const rules: PostRules = {
-    note: {min: 3, max: 10, labelRequired: false},
-    article: {min: 2, max: 4, labelRequired: true},
+    note: {min: 3, max: 10, mediaMax: 0, labelRequired: false},
+    article: {min: 2, max: 4, mediaMax: 0, labelRequired: true},
     authorNoteMax: 280,
   };
 
@@ -83,8 +99,8 @@ describe('evaluatePost', () => {
 
   it('treats max/min of 0 as unbounded', () => {
     const open: PostRules = {
-      note: {min: 0, max: 0, labelRequired: false},
-      article: {min: 0, max: 0, labelRequired: false},
+      note: {min: 0, max: 0, mediaMax: 0, labelRequired: false},
+      article: {min: 0, max: 0, mediaMax: 0, labelRequired: false},
       authorNoteMax: 0,
     };
     expect(evaluatePost({kind: 'note', body: ''}, open)).toEqual([]);

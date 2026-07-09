@@ -288,6 +288,96 @@ func TestPostRulesMalformedNoOp(t *testing.T) {
 	}
 }
 
+// picTok builds a valid inline picture token whose base64 payload is `payloadLen` chars long — used
+// to prove a media-only note is exempt from the character limit even when its raw content is huge.
+func picTok(payloadLen int) string {
+	return "[[pic:2;2;" + strings.Repeat("A", payloadLen) + "]]"
+}
+
+func voiceTok(payloadLen int) string {
+	return "[[voice:audio/mp4;3;" + strings.Repeat("A", payloadLen) + "]]"
+}
+
+// TestPostRulesMediaExemptAndCapped is the regression for the persistent picture/voice-note failure:
+// inline media must NOT count toward the note character limit (prose-only measurement), and a
+// per-type media COUNT cap is hard-enforced.
+func TestPostRulesMediaExemptAndCapped(t *testing.T) {
+	h := NewConfigHolder([]string{orgPK})
+	// note: max 20 chars of prose, at most 1 media. article: max 3 words, at most 2 media.
+	body := `{"note":{"mn":0,"mx":20,"mm":1,"lr":false},"article":{"mn":0,"mx":3,"mm":2,"lr":false}}`
+	if reject, msg := h.RejectEvent(context.Background(), appData(orgPK, dPostRules, body)); reject {
+		t.Fatalf("post-rules event rejected: %s", msg)
+	}
+
+	// A picture-only note whose RAW content is thousands of runes is ACCEPTED — media is exempt from
+	// the 20-char prose limit. (This is exactly the post that used to be rejected server-side.)
+	if reject, msg := h.RejectEvent(context.Background(), note("member", picTok(4000))); reject {
+		t.Fatalf("media-only note must be exempt from the length limit: %s", msg)
+	}
+	// One picture + a short caption (≤20 prose chars) is fine.
+	if reject, msg := h.RejectEvent(context.Background(), note("member", "hello "+picTok(4000))); reject {
+		t.Fatalf("caption + 1 picture must pass: %s", msg)
+	}
+	// But PROSE beyond 20 chars (media stripped) is still rejected.
+	if reject, _ := h.RejectEvent(context.Background(), note("member", strings.Repeat("x", 21)+picTok(50))); !reject {
+		t.Fatal("over-max PROSE must still be rejected even with media present")
+	}
+	// TWO media in a note exceeds the cap of 1 → rejected.
+	if reject, _ := h.RejectEvent(context.Background(), note("member", picTok(20)+voiceTok(20))); !reject {
+		t.Fatal("a note with 2 media must be rejected (note media cap is 1)")
+	}
+	// Articles: 2 media ok, 3 rejected; media never counts toward the 3-word limit.
+	if reject, msg := h.RejectEvent(context.Background(), article("member", "one two "+picTok(9000)+voiceTok(9000))); reject {
+		t.Fatalf("article with 2 media + 2 words must pass: %s", msg)
+	}
+	if reject, _ := h.RejectEvent(context.Background(), article("member", picTok(20)+picTok(20)+picTok(20))); !reject {
+		t.Fatal("an article with 3 media must be rejected (article media cap is 2)")
+	}
+
+	// mm omitted / 0 ⇒ unlimited media (back-compat with pre-media-cap organizer docs).
+	body2 := `{"note":{"mn":0,"mx":0,"lr":false},"article":{"mn":0,"mx":0,"lr":false}}`
+	if reject, _ := h.RejectEvent(context.Background(), appData(orgPK, dPostRules, body2)); reject {
+		t.Fatal("post-rules update rejected")
+	}
+	if reject, msg := h.RejectEvent(context.Background(), note("member", picTok(20)+picTok(20)+voiceTok(20))); reject {
+		t.Fatalf("mm=0 must mean unlimited media: %s", msg)
+	}
+}
+
+// TestInlineMediaStripMatchesClient pins the cross-language contract: for each body, the relay's
+// prose length + media count MUST equal the client's (client/src/feed/inlineMedia.test.ts uses the
+// SAME body list and the SAME expected numbers). A media token can be nested inside the other type's
+// frame, so the strip order matters; both sides strip voice-then-pic. If either side changes, the
+// mirrored test on the other side must change too — that is the whole point of pinning it twice.
+func TestInlineMediaStripMatchesClient(t *testing.T) {
+	cases := []struct {
+		body    string
+		proseLn int
+		media   int
+	}{
+		{"", 0, 0},
+		{"hello world", 11, 0},
+		{"[[pic:8;4;AAAA]]", 0, 1},
+		{"[[voice:audio/mp4;3;QQ==]]", 0, 1},
+		{"a[[pic:8;4;AAAA]]b[[voice:audio/mp4;3;QQ]]c", 3, 2},
+		// Nested: a valid voice inside an (otherwise invalid) pic frame — the dangerous case where the
+		// composer used to measure 0 while a pic-first relay measured 16 and hard-rejected the post.
+		{"[[pic:8;4;[[voice:audio/x;1;QQ]]AAAA]]", 0, 1},
+		// Nested the other way: valid pic inside an invalid voice frame → the voice frame is left as prose.
+		{"[[voice:audio/x;1;[[pic:8;4;AAAA]]QQ]]", 22, 1},
+		// Double-nested.
+		{"[[pic:8;4;[[voice:audio/x;1;[[pic:2;2;ZZ]]QQ]]AA]]", 36, 1},
+	}
+	for _, c := range cases {
+		if n := len([]rune(stripInlineMedia(c.body))); n != c.proseLn {
+			t.Errorf("prose length for %q = %d, want %d (must match client bodyForMeasure)", c.body, n, c.proseLn)
+		}
+		if n := countInlineMedia(c.body); n != c.media {
+			t.Errorf("media count for %q = %d, want %d (must match client countInlineMedia)", c.body, n, c.media)
+		}
+	}
+}
+
 // ── stiq:gov channel-create ──────────────────────────────────────────────────────────────────
 
 func createGroup(pubkey string) *nostr.Event {

@@ -71,7 +71,7 @@ describe('buildSpaceSettings / parseSpaceSettings round-trip', () => {
   it('preserves rules, reactions and pinned across encode→parse', () => {
     const settings: SpaceSettings = {
       rules: {
-        message: {min: 2, max: 500, labelRequired: false},
+        message: {min: 2, max: 500, mediaMax: 0, labelRequired: false},
         allowLinks: false,
         allowedKinds: [9],
         postAudience: 'admins',
@@ -99,8 +99,8 @@ describe('buildSpaceSettings / parseSpaceSettings round-trip', () => {
 describe('getSpaceSettings', () => {
   it('returns the latest authorized doc (newer wins)', () => {
     const store = new InMemoryEventStore();
-    const older = buildSpaceSettings(SPACE, {rules: {...DEFAULT_SPACE_RULE_SET, message: {min: 0, max: 100, labelRequired: false}}});
-    const newer = buildSpaceSettings(SPACE, {rules: {...DEFAULT_SPACE_RULE_SET, message: {min: 0, max: 200, labelRequired: false}}});
+    const older = buildSpaceSettings(SPACE, {rules: {...DEFAULT_SPACE_RULE_SET, message: {min: 0, max: 100, mediaMax: 0, labelRequired: false}}});
+    const newer = buildSpaceSettings(SPACE, {rules: {...DEFAULT_SPACE_RULE_SET, message: {min: 0, max: 200, mediaMax: 0, labelRequired: false}}});
     store.save(fakeEvent(older.tags, older.content, 1000, ADMIN));
     store.save(fakeEvent(newer.tags, newer.content, 2000, ADMIN));
     const got = getSpaceSettings(store, SPACE, new Set([OWNER, ADMIN]));
@@ -110,7 +110,7 @@ describe('getSpaceSettings', () => {
 
   it('ignores a doc signed by an unauthorized pubkey (impostor)', () => {
     const store = new InMemoryEventStore();
-    const doc = buildSpaceSettings(SPACE, {rules: {...DEFAULT_SPACE_RULE_SET, message: {min: 0, max: 999, labelRequired: false}}});
+    const doc = buildSpaceSettings(SPACE, {rules: {...DEFAULT_SPACE_RULE_SET, message: {min: 0, max: 999, mediaMax: 0, labelRequired: false}}});
     store.save(fakeEvent(doc.tags, doc.content, 3000, IMPOSTOR));
     expect(getSpaceSettings(store, SPACE, new Set([OWNER, ADMIN]))).toBeNull();
   });

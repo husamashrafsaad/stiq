@@ -8,8 +8,8 @@
  *   - LENGTH MEASUREMENT (composer length gate, draft readiness, auto-moderation) must not count a
  *     base64 token's thousands of characters against a note's character limit → `bodyForMeasure`.
  */
-import {stripInlineVoices, hasInlineVoice, extractInlineVoices, type VoiceMessage} from './voice';
-import {stripInlinePictures, hasInlinePicture, extractInlinePictures, type InlinePicture} from './picture';
+import {stripInlineVoices, hasInlineVoice, extractInlineVoices, countInlineVoices, type VoiceMessage} from './voice';
+import {stripInlinePictures, hasInlinePicture, extractInlinePictures, countInlinePictures, type InlinePicture} from './picture';
 
 /**
  * Replace inline media tokens with short placeholders IN PLACE, preserving surrounding text and
@@ -26,6 +26,16 @@ export function bodyForMeasure(body: string): string {
   if (hasInlineVoice(out)) out = stripInlineVoices(out);
   if (hasInlinePicture(out)) out = stripInlinePictures(out);
   return out;
+}
+
+/**
+ * Count the inline media (pictures + voice notes) in a body — the value checked against a post
+ * type's `mediaMax` cap. Counts the SAME tokens {@link bodyForMeasure} strips for length, so a body
+ * that is exempt-from-length by N tokens is capped-by-count at exactly N. The relay counts these
+ * identically (same token grammar) so the client gate and the relay's hard cap never disagree.
+ */
+export function countInlineMedia(body: string): number {
+  return countInlinePictures(body) + countInlineVoices(body);
 }
 
 /**

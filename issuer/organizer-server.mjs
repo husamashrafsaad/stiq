@@ -339,14 +339,16 @@ function loadLabels() {
 function saveLabelsCfg(l) { writeFileSync(LABELS_PATH, JSON.stringify(l, null, 2) + '\n'); }
 
 const DEFAULT_POST_RULES_CFG = {
-  note:    {min: 0, max: 280, labelRequired: false},
-  article: {min: 0, max: 0,   labelRequired: false},
+  note:    {min: 0, max: 280, mediaMax: 1, labelRequired: false},
+  article: {min: 0, max: 0,   mediaMax: 8, labelRequired: false},
   authorNoteMax: 280,
 };
 function ruleOf(o, dflt) {
   o = o || {};
   const n = (v, d) => Number.isFinite(v) && v >= 0 ? Math.floor(v) : d;
-  return {min: n(o.min, dflt.min), max: n(o.max, dflt.max), labelRequired: o.labelRequired === true};
+  // mediaMax: max inline pictures + voice notes per post (0 = unlimited). Media is exempt from the
+  // length limit; this is its separate cap.
+  return {min: n(o.min, dflt.min), max: n(o.max, dflt.max), mediaMax: n(o.mediaMax, dflt.mediaMax), labelRequired: o.labelRequired === true};
 }
 function sanitizePostRules(body) {
   const anmx = body?.authorNoteMax;
@@ -1341,8 +1343,8 @@ const server = createServer(async (req, res) => {
       const rules = sanitizePostRules(JSON.parse(await readBody(req)));
       savePostRules(rules);
       const event = signConfig('stiq:post-rules', [], JSON.stringify({
-        note:    {mn: rules.note.min,    mx: rules.note.max,    lr: rules.note.labelRequired},
-        article: {mn: rules.article.min, mx: rules.article.max, lr: rules.article.labelRequired},
+        note:    {mn: rules.note.min,    mx: rules.note.max,    mm: rules.note.mediaMax,    lr: rules.note.labelRequired},
+        article: {mn: rules.article.min, mx: rules.article.max, mm: rules.article.mediaMax, lr: rules.article.labelRequired},
         anmx: rules.authorNoteMax,
       }));
       const result = await publish(event, RELAY_WS);

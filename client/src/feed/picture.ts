@@ -191,6 +191,15 @@ export function stripInlinePictures(body: string): string {
   return body.replace(INLINE_PIC_RE, '');
 }
 
+/**
+ * Count inline picture tokens in a body. Counts raw token occurrences (the same tokens
+ * {@link stripInlinePictures} removes), NOT validated pictures — so it matches the relay's per-post
+ * media cap exactly and is unaffected by base64 byte-size validation.
+ */
+export function countInlinePictures(body: string): number {
+  return (body.match(INLINE_PIC_RE) || []).length;
+}
+
 /** Cheap fast-path: does the body contain at least one inline picture? */
 export function hasInlinePicture(body: string): boolean {
   return body.includes('[[pic:');
