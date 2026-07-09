@@ -89,3 +89,10 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+
+# Build artifacts (do not commit binaries — build via CI/releases)
+*.exe
+relay/stiq-relay-linux
+relay/stiq-relay-new
+relay/organizer
+relay/issuer-keygen

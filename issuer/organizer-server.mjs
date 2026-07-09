@@ -12,7 +12,7 @@
  */
 
 import {createServer} from 'http';
-import {readFileSync, writeFileSync, existsSync, chmodSync, accessSync, constants as FS} from 'fs';
+import {readFileSync, writeFileSync, renameSync, existsSync, chmodSync, accessSync, constants as FS} from 'fs';
 import {fileURLToPath, pathToFileURL} from 'url';
 import {dirname, join} from 'path';
 import {timingSafeEqual, randomBytes, createHash} from 'crypto';
@@ -20,6 +20,7 @@ import QRCode from 'qrcode';
 import {startMailbox} from './mailbox.mjs';
 import {issueInviteCredential} from './invite-issuance.mjs';
 import {createContentKeyCustody} from './contentEpochKeys.mjs';
+import {startContentEpochWatcher} from './contentEpochWatcher.mjs';
 import {organizerIdentity, signConfig, signRoster, signLimits, signGuide, signPermissions, publish} from './organizer-nostr.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -30,6 +31,17 @@ const BIND = process.env.STIQ_BIND || '127.0.0.1';
 // NIP-13 difficulty mined on enroll responses — MUST match the relay's enroll_pow and the
 // client's ENROLL_POW_DIFFICULTY.
 const ENROLL_POW = parseInt(process.env.STIQ_ENROLL_POW ?? '12', 10);
+
+// Atomic JSON state write: serialize to a temp sibling, then rename over the target. rename is
+// atomic on POSIX, so a crash (or a full disk) mid-write can never leave a truncated/corrupt state
+// file — a reader sees either the old bytes or the fully-written new bytes, never a partial. All the
+// security-state + config sidecar writers below go through this. Output bytes are identical to the
+// prior `JSON.stringify(obj, null, 2) + '\n'` shape, so nothing downstream changes.
+function writeJsonAtomic(path, obj) {
+  const tmp = path + '.tmp';
+  writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n');
+  renameSync(tmp, path);
+}
 
 // Posting-token quota: how many blind posting tokens a member may draw per epoch (1 day) — the
 // anti-spam knob for blind posts. The client spends one token per post, comment AND reaction/vote
@@ -50,7 +62,7 @@ function loadTokenPolicy() {
   return Number.isInteger(n) && n > 0 ? n : DEFAULT_TOKENS_PER_EPOCH;
 }
 function saveTokenPolicy(n) {
-  writeFileSync(TOKEN_POLICY_PATH, JSON.stringify({tokensPerEpoch: n}, null, 2) + '\n');
+  writeJsonAtomic(TOKEN_POLICY_PATH, {tokensPerEpoch: n});
 }
 // `let` so the Tokens panel can update it live without a restart.
 let TOKENS_PER_EPOCH = loadTokenPolicy();
@@ -83,7 +95,7 @@ function loadMailboxPolicy() {
   catch { /* fall through to defaults */ }
   return {...DEFAULT_MAILBOX_POLICY};
 }
-function saveMailboxPolicy(p) { writeFileSync(MAILBOX_POLICY_PATH, JSON.stringify(p, null, 2) + '\n'); }
+function saveMailboxPolicy(p) { writeJsonAtomic(MAILBOX_POLICY_PATH, p); }
 // `let` so the dashboard can update it live; drawTokensForMember + the mailbox read it at call time.
 let mailboxPolicy = loadMailboxPolicy();
 
@@ -171,8 +183,20 @@ const organizer       = organizerIdentity();
 const COMMUNITY_KEY_PATH = join(__dirname, 'community_key.b64');
 function loadOrMintCommunityKey() {
   try { if (existsSync(COMMUNITY_KEY_PATH)) return readFileSync(COMMUNITY_KEY_PATH, 'utf8').trim(); } catch {}
+  // First run: mint + persist. This key is the membership secret baked into every join code and used
+  // FOREVER to attribute blind posts. If a fresh key silently failed to persist, the next restart would
+  // mint a DIFFERENT one and break attribution for every already-issued code irrecoverably. So read the
+  // file back and assert it matches before trusting the in-memory key — a failed/partial write must
+  // crash loudly rather than run on an unpersisted key.
   const key = randomBytes(32).toString('base64');
-  try { writeFileSync(COMMUNITY_KEY_PATH, key + '\n'); } catch {}
+  try {
+    writeFileSync(COMMUNITY_KEY_PATH, key + '\n');
+    const readBack = readFileSync(COMMUNITY_KEY_PATH, 'utf8').trim();
+    if (readBack !== key) throw new Error('read-back mismatch after write');
+  } catch (e) {
+    console.error('FATAL: could not persist the community key to ' + COMMUNITY_KEY_PATH + ' (' + (e?.message || e) + '). Running with an unpersisted key would break blind-post attribution on the next restart. Fix the filesystem/permissions and retry.');
+    process.exit(1);
+  }
   return key;
 }
 const communityKeyB64 = loadOrMintCommunityKey();
@@ -254,17 +278,27 @@ function makeCode() {
 }
 function loadInvites() {
   try { return existsSync(INVITES_PATH) ? JSON.parse(readFileSync(INVITES_PATH, 'utf8')) : {}; }
-  catch { return {}; }
+  catch (e) {
+    // A corrupt invites.json silently reading as {} would drop every single-use invite's spent record,
+    // letting already-redeemed invites be reissued/reused. Make the corruption discoverable.
+    console.error('[organizer] WARNING: could not read ' + INVITES_PATH + ' (' + (e?.message || e) + '); invite state reads as EMPTY — single-use invites may be reissued/reused. Inspect the file for corruption.');
+    return {};
+  }
 }
-function saveInvites(inv) { writeFileSync(INVITES_PATH, JSON.stringify(inv, null, 2) + '\n'); }
+function saveInvites(inv) { writeJsonAtomic(INVITES_PATH, inv); }
 
 // ── Moderators ────────────────────────────────────────────────────────────────
 
 function loadMods() {
   try { return existsSync(MODS_PATH) ? JSON.parse(readFileSync(MODS_PATH, 'utf8')) : []; }
-  catch { return []; }
+  catch (e) {
+    // A corrupt moderators.json silently reading as [] would let a roster PUBLISH clear every
+    // moderator. Log loudly so an operator notices before signing/publishing an empty roster.
+    console.error('[organizer] WARNING: could not read ' + MODS_PATH + ' (' + (e?.message || e) + '); moderator roster reads as EMPTY — publishing now would clear all moderators. Inspect the file for corruption.');
+    return [];
+  }
 }
-function saveMods(list) { writeFileSync(MODS_PATH, JSON.stringify(list, null, 2) + '\n'); }
+function saveMods(list) { writeJsonAtomic(MODS_PATH, list); }
 
 // ── Tag policy ────────────────────────────────────────────────────────────────
 
@@ -274,7 +308,7 @@ function loadTagPolicy() {
   try { return existsSync(TAG_POLICY_PATH) ? JSON.parse(readFileSync(TAG_POLICY_PATH, 'utf8')) : DEFAULT_TAG_POLICY; }
   catch { return DEFAULT_TAG_POLICY; }
 }
-function saveTagPolicy(p) { writeFileSync(TAG_POLICY_PATH, JSON.stringify(p, null, 2) + '\n'); }
+function saveTagPolicy(p) { writeJsonAtomic(TAG_POLICY_PATH, p); }
 
 // ── Limits ────────────────────────────────────────────────────────────────────
 
@@ -284,7 +318,7 @@ function loadLimits() {
   try { return existsSync(LIMITS_PATH) ? {...DEFAULT_LIMITS, ...JSON.parse(readFileSync(LIMITS_PATH, 'utf8'))} : {...DEFAULT_LIMITS}; }
   catch { return {...DEFAULT_LIMITS}; }
 }
-function saveLimits(l) { writeFileSync(LIMITS_PATH, JSON.stringify(l, null, 2) + '\n'); }
+function saveLimits(l) { writeJsonAtomic(LIMITS_PATH, l); }
 
 // ── Community guide (kind-30023, shown atop the app's Guide & Mod-Log screen) ────
 const DEFAULT_GUIDE = {title: 'Community Guide', content: ''};
@@ -292,7 +326,7 @@ function loadGuide() {
   try { return existsSync(GUIDE_PATH) ? JSON.parse(readFileSync(GUIDE_PATH, 'utf8')) : {...DEFAULT_GUIDE}; }
   catch { return {...DEFAULT_GUIDE}; }
 }
-function saveGuide(g) { writeFileSync(GUIDE_PATH, JSON.stringify(g, null, 2) + '\n'); }
+function saveGuide(g) { writeJsonAtomic(GUIDE_PATH, g); }
 
 // ── Post config: labels / per-type rules / reason buckets (kind-30078) ──────────
 // The dashboard stores the friendly shape ({id,name,color}); the POST routes convert to the
@@ -336,7 +370,7 @@ function loadLabels() {
   try { return existsSync(LABELS_PATH) ? JSON.parse(readFileSync(LABELS_PATH, 'utf8')) : DEFAULT_LABELS_CFG.slice(); }
   catch { return DEFAULT_LABELS_CFG.slice(); }
 }
-function saveLabelsCfg(l) { writeFileSync(LABELS_PATH, JSON.stringify(l, null, 2) + '\n'); }
+function saveLabelsCfg(l) { writeJsonAtomic(LABELS_PATH, l); }
 
 const DEFAULT_POST_RULES_CFG = {
   note:    {min: 0, max: 280, mediaMax: 1, labelRequired: false},
@@ -362,7 +396,7 @@ function loadPostRules() {
   try { return existsSync(POST_RULES_PATH) ? JSON.parse(readFileSync(POST_RULES_PATH, 'utf8')) : {...DEFAULT_POST_RULES_CFG}; }
   catch { return {...DEFAULT_POST_RULES_CFG}; }
 }
-function savePostRules(r) { writeFileSync(POST_RULES_PATH, JSON.stringify(r, null, 2) + '\n'); }
+function savePostRules(r) { writeJsonAtomic(POST_RULES_PATH, r); }
 
 // Picture limits (Stiq Pictures). allow / caps / per-period byte allowance. The per-period allowance
 // + res/colour caps + on/off are CLIENT-enforced (relay-blind posts can't be attributed per member);
@@ -392,7 +426,7 @@ function loadPictureRules() {
   try { return existsSync(PICTURE_RULES_PATH) ? JSON.parse(readFileSync(PICTURE_RULES_PATH, 'utf8')) : {...DEFAULT_PICTURE_RULES_CFG}; }
   catch { return {...DEFAULT_PICTURE_RULES_CFG}; }
 }
-function savePictureRules(r) { writeFileSync(PICTURE_RULES_PATH, JSON.stringify(r, null, 2) + '\n'); }
+function savePictureRules(r) { writeJsonAtomic(PICTURE_RULES_PATH, r); }
 
 const DEFAULT_REASONS_CFG = {
   buckets: [
@@ -412,7 +446,7 @@ function loadReasons() {
   try { return existsSync(REASONS_PATH) ? JSON.parse(readFileSync(REASONS_PATH, 'utf8')) : JSON.parse(JSON.stringify(DEFAULT_REASONS_CFG)); }
   catch { return JSON.parse(JSON.stringify(DEFAULT_REASONS_CFG)); }
 }
-function saveReasonsCfg(r) { writeFileSync(REASONS_PATH, JSON.stringify(r, null, 2) + '\n'); }
+function saveReasonsCfg(r) { writeJsonAtomic(REASONS_PATH, r); }
 
 // ── Permissions: per-moderator action scopes (kind-30078, d=stiq:permissions) ────
 // Stored friendly (scopes keyed by npub); converted to hex at signing time via signPermissions.
@@ -437,7 +471,7 @@ function loadPermissions() {
   try { return existsSync(PERMISSIONS_PATH) ? JSON.parse(readFileSync(PERMISSIONS_PATH, 'utf8')) : JSON.parse(JSON.stringify(DEFAULT_PERMISSIONS)); }
   catch { return JSON.parse(JSON.stringify(DEFAULT_PERMISSIONS)); }
 }
-function savePermissions(p) { writeFileSync(PERMISSIONS_PATH, JSON.stringify(p, null, 2) + '\n'); }
+function savePermissions(p) { writeJsonAtomic(PERMISSIONS_PATH, p); }
 
 // ── Mod limits: caps on a moderator's OWN actions (kind-30078, d=stiq:mod-limits) ─
 // Wire shape: {hide:{d,w}, ban:{d,w}, …} for each action (0 = unlimited).
@@ -461,7 +495,7 @@ function loadModLimits() {
   try { return existsSync(MOD_LIMITS_PATH) ? JSON.parse(readFileSync(MOD_LIMITS_PATH, 'utf8')) : defaultModLimits(); }
   catch { return defaultModLimits(); }
 }
-function saveModLimits(l) { writeFileSync(MOD_LIMITS_PATH, JSON.stringify(l, null, 2) + '\n'); }
+function saveModLimits(l) { writeJsonAtomic(MOD_LIMITS_PATH, l); }
 
 // ── Governance: newcomer restrictions + channel-creation policy (d=stiq:gov) ──────
 // Wire shape: {ncd:int, nl:bool, nc:bool, cc:"any"|"mods"|"org"}.
@@ -476,7 +510,7 @@ function loadGov() {
   try { return existsSync(GOV_PATH) ? JSON.parse(readFileSync(GOV_PATH, 'utf8')) : {...DEFAULT_GOV}; }
   catch { return {...DEFAULT_GOV}; }
 }
-function saveGov(g) { writeFileSync(GOV_PATH, JSON.stringify(g, null, 2) + '\n'); }
+function saveGov(g) { writeJsonAtomic(GOV_PATH, g); }
 
 // ── Community: identity + posting/announcement settings (d=stiq:community) ────────
 // Wire shape: {nm,desc,icn,acc,dv,ew,ae,ad,ann:{t,u}} (acc = accent hex; dv = default feed view).
@@ -506,7 +540,7 @@ function loadCommunity() {
   try { return existsSync(COMMUNITY_CFG_PATH) ? JSON.parse(readFileSync(COMMUNITY_CFG_PATH, 'utf8')) : JSON.parse(JSON.stringify(DEFAULT_COMMUNITY)); }
   catch { return JSON.parse(JSON.stringify(DEFAULT_COMMUNITY)); }
 }
-function saveCommunity(c) { writeFileSync(COMMUNITY_CFG_PATH, JSON.stringify(c, null, 2) + '\n'); }
+function saveCommunity(c) { writeJsonAtomic(COMMUNITY_CFG_PATH, c); }
 
 // ── Rising ranking (kind-30078 stiq:ranking) — tunes the feed's velocity sort ────
 // Compact wire {hl: half-life hours, sw: score weight}; matches the client's parseRanking.
@@ -520,7 +554,7 @@ function loadRanking() {
   try { return existsSync(RANKING_PATH) ? JSON.parse(readFileSync(RANKING_PATH, 'utf8')) : {...DEFAULT_RANKING_CFG}; }
   catch { return {...DEFAULT_RANKING_CFG}; }
 }
-function saveRankingCfg(r) { writeFileSync(RANKING_PATH, JSON.stringify(r, null, 2) + '\n'); }
+function saveRankingCfg(r) { writeJsonAtomic(RANKING_PATH, r); }
 
 // ── Blind sign ────────────────────────────────────────────────────────────────
 
@@ -567,9 +601,19 @@ async function blindSign(requestCode) {
 const DRAWS_PATH = join(__dirname, 'draws.json');
 function loadDraws() {
   try { return existsSync(DRAWS_PATH) ? JSON.parse(readFileSync(DRAWS_PATH, 'utf8')) : {}; }
-  catch { return {}; }
+  catch (e) {
+    // A corrupt draws.json must NOT silently reset every per-epoch draw quota — log loudly so the
+    // reset is discoverable (an attacker who can corrupt this file could otherwise re-draw unbounded).
+    console.error('[organizer] WARNING: could not read ' + DRAWS_PATH + ' (' + (e?.message || e) + '); starting with EMPTY draw state — per-epoch draw quotas are reset. Inspect the file for corruption.');
+    return {};
+  }
 }
-function saveDraws(d) { try { writeFileSync(DRAWS_PATH, JSON.stringify(d, null, 2) + '\n'); } catch {} }
+function saveDraws(d) {
+  // Atomic so a crash mid-write can't truncate the quota state; still non-fatal (the mailbox keeps
+  // serving) but a persistent failure is now logged rather than swallowed.
+  try { writeJsonAtomic(DRAWS_PATH, d); }
+  catch (e) { console.error('[organizer] WARNING: could not persist draw quota state to ' + DRAWS_PATH + ' (' + (e?.message || e) + '); per-epoch caps may not survive a restart.'); }
+}
 
 // Per-epoch draw state is {used:<count>, seen:[<requestHash>...]}. `seen` makes a repeated draw
 // (a client retry after a lost response) idempotent: we re-sign the same blinded tokens — RSA
@@ -1534,6 +1578,7 @@ server.listen(PORT, BIND, () => {
 
 // Start the automated credential-exchange mailbox over Tor. Best-effort: if Tor or its deps
 // aren't available it logs and stays off, leaving the dashboard + manual exchange working.
+let mailboxHandle = null; // captured stop handle so shutdown can flush mailbox_seen and close cleanly
 startMailbox({
   dirname: __dirname,
   // Use RELAY_WS so a Tor-less host can service the mailbox via an SSH tunnel to the relay's
@@ -1550,4 +1595,61 @@ startMailbox({
   // Live getter so the dashboard's Draw-protection control tunes the in-flight ceiling without a
   // restart. 0 = unlimited. Shed requests are simply not answered; the client retries.
   maxConcurrent: () => mailboxPolicy.maxConcurrent,
-}).catch(e => console.error('[mailbox] failed to start:', e?.message || e));
+})
+  .then(handle => { mailboxHandle = handle; })
+  .catch(e => console.error('[mailbox] failed to start:', e?.message || e));
+
+// Publish the current content epoch (kind-30078, d=stiq:content-epoch) so a writing client knows
+// which epoch to seal new post bodies under (lever 1 read meter — see contentCustody above). Purely
+// additive: a new signed config event that existing/generic clients simply don't read. Published
+// ONCE at startup, best-effort — mirrors the other config publishes (never throws; a briefly
+// unreachable relay just logs and leaves the organizer running). Epoch rotation isn't wired to
+// re-publish yet — that's a follow-up once recordPost is driven by the relay firehose.
+publishContentEpoch().catch(e => console.error('[organizer] content-epoch publish failed:', e?.message || e));
+async function publishContentEpoch() {
+  const event = signConfig('stiq:content-epoch', [], JSON.stringify({
+    epoch: contentCustody.currentEpoch(),
+    rotateEvery: CONTENT_ROTATE_EVERY,
+  }));
+  const result = await publish(event, RELAY_WS);
+  if (!result.ok) console.error('[organizer] content-epoch publish failed:', result.message);
+}
+
+// Drive epoch rotation from the relay firehose: count sealed posts and roll K_E every
+// CONTENT_ROTATE_EVERY, re-publishing stiq:content-epoch so writers move to the new key. Best-effort
+// and fully isolated (its own ws; never touches the enrollment mailbox); dormant until sealing is
+// live (no sealed posts => no rotation). Fire-and-forget: a failure here never blocks startup.
+startContentEpochWatcher({
+  relayUrl: RELAY_WS,
+  custody: contentCustody,
+  onRotate: () => publishContentEpoch(),
+}).catch(e => console.error('[organizer] content-epoch watcher failed to start:', e?.message || e));
+
+// ── Graceful shutdown + last-resort process handlers ────────────────────────────
+// On SIGTERM/SIGINT (systemd stop, Ctrl-C) stop accepting HTTP, then stop the mailbox — its stop()
+// synchronously flushes mailbox_seen so a restart doesn't replay + re-mine every stored request.
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log('[organizer] received ' + signal + '; shutting down.');
+  try { mailboxHandle?.stop(); } catch (e) { console.error('[organizer] mailbox stop error:', e?.message || e); }
+  try { server.close(() => process.exit(0)); } catch { process.exit(0); }
+  // Don't hang forever if a keep-alive socket won't close.
+  setTimeout(() => process.exit(0), 5000).unref?.();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+// Surface async faults instead of losing them. A rejected promise we didn't await shouldn't tear the
+// process down (the mailbox + dashboard keep serving), but it MUST be logged with context.
+process.on('unhandledRejection', reason => {
+  console.error('[organizer] unhandledRejection:', reason instanceof Error ? (reason.stack || reason.message) : reason);
+});
+process.on('uncaughtException', err => {
+  // An uncaught exception leaves the process in an undefined state (Node docs warn it is unsafe to
+  // resume). Log with context, then exit so systemd (Restart=on-failure) restarts into a clean
+  // state instead of letting the mailbox/dashboard limp along wedged.
+  console.error('[organizer] FATAL uncaughtException — exiting for a clean restart:',
+    err?.stack || err?.message || err);
+  process.exit(1);
+});

@@ -18,13 +18,20 @@ export interface Conversation {
   preview: string;
 }
 
-export function buildConversations(messages: DirectMessage[]): Conversation[] {
+/**
+ * Group decrypted DMs into conversations, dropping any peer for whom `isHidden` is true so their
+ * conversation never surfaces and their DMs stay hidden. `isHidden` defaults to the LOCAL DM
+ * blocklist (`isBlocked`) for standalone use; production passes AppRuntime.effectiveDmBlocked so a
+ * moderator-removed peer is hidden too. Reads are synchronous (false until the blocklist hydrates),
+ * so an un-loaded state simply means "nothing hidden yet".
+ */
+export function buildConversations(
+  messages: DirectMessage[],
+  isHidden: (peer: string) => boolean = isBlocked,
+): Conversation[] {
   const byPeer = new Map<string, DirectMessage[]>();
   for (const message of messages) {
-    // Local DM block: drop messages from blocked peers so their conversation never surfaces and
-    // their new DMs stay hidden. isBlocked() reads an in-memory set synchronously (false until the
-    // blocklist hydrates), so an un-loaded set simply means "nothing blocked yet".
-    if (isBlocked(message.sender)) continue;
+    if (isHidden(message.sender)) continue;
     const bucket = byPeer.get(message.sender);
     if (bucket) {
       bucket.push(message);

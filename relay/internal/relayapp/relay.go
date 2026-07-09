@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/fiatjaf/eventstore/badger"
@@ -35,19 +36,37 @@ const maxNegentropyEvents = 65536
 type Reloader struct {
 	holder *policy.ConfigHolder
 	m      *policy.Membership
+	// cfg holds the most recent full config: the boot config at New(), then whatever every SIGHUP
+	// Apply stores. The NIP-11 capabilities builder (main.go) reads it through Config() so the
+	// advertised stiq-capabilities always reflect hot-reloaded blind_required / bytes_per_token /
+	// organizer_pubkeys without a restart. atomic.Pointer makes the swap lock-free and race-free.
+	cfg atomic.Pointer[config.Config]
 }
+
+// Config returns the live config last stored by New() or Apply(). Never nil after New(). Callers
+// must treat the returned *config.Config as read-only (it is shared with future readers).
+func (r *Reloader) Config() *config.Config { return r.cfg.Load() }
 
 // Apply atomically updates the organizer pubkeys in both the ConfigHolder and the Membership
 // guard. Rate limits and tag policy are applied live whenever the organizer republishes their
-// kind-30078 events; no extra action is needed here for those. The only config.json fields
-// that affect live behaviour and need explicit Apply are organizer_pubkeys (which control who
-// can publish those kind-30078 events in the first place).
+// kind-30078 events; no extra action is needed here for those. The config.json fields that affect
+// live behaviour and need explicit Apply are the STATIC (not organizer-published) ones:
+// organizer_pubkeys (who may publish kind-30078 at all), blind_required, and bytes_per_token.
 func (r *Reloader) Apply(cfg config.Config) {
 	r.holder.UpdateOrganizers(cfg.OrganizerPubkeys)
 	r.m.UpdateOrganizers(r.holder.Organizers())
 	// blind_required is a static config.json flag (not organizer-published), so apply it on reload
 	// too — an operator can flip the bound-npub bypass closed via SIGHUP without a full restart.
 	r.m.UpdateBlindRequired(cfg.BlindRequired)
+	// bytes_per_token is likewise a static config.json flag (weight-priced anti-spam), so reload it
+	// on SIGHUP for the same reason — an operator can tune the per-byte token price without a full
+	// restart, consistent with blind_required above. 0 keeps one-token-per-event (dark).
+	r.m.UpdateBytesPerToken(cfg.BytesPerToken)
+	// Retain the freshly-loaded config so the NIP-11 capabilities builder reflects this reload
+	// (blind_required / bytes_per_token / organizer_pubkeys / issuer keys). Store a copy so a later
+	// caller mutation can't race concurrent Config() readers.
+	next := cfg
+	r.cfg.Store(&next)
 }
 
 // New builds a khatru relay with the signature + membership policies and storage wired in.
@@ -359,6 +378,10 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	relay.Info.AddSupportedNIP(53)
 
 	reloader := &Reloader{holder: holder, m: m}
+	// Retain the boot config so the NIP-11 capabilities builder (main.go) can read it via Config();
+	// every SIGHUP Apply overwrites it. Store a copy so a later caller mutation can't race readers.
+	bootCfg := cfg
+	reloader.cfg.Store(&bootCfg)
 	return relay, closeFn, reloader, nil
 }
 

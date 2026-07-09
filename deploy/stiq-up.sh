@@ -61,6 +61,16 @@ ORG_PASSWORD="${STIQ_ORG_PASSWORD:-}"   # dashboard login password; generated if
 #   reached your members, then reissue the join code. Rotating it re-locks removed members' reach.
 RELAY_ONION_AUTH="${RELAY_ONION_AUTH:-0}"
 
+# Token domain separation (posting/read tokens signed under DEDICATED keys, not the enrollment
+# issuer key — closes the Sybil/ban-evasion hole where a plentiful posting token also verifies as a
+# scarce membership-binding credential). OFF by default: byte-identical to today's single-key setup.
+#   ⚠ COORDINATED FLIP: flipping the organizer's STIQ_TOKEN_DOMAIN_SEP alone bricks all posting — the
+#   relay would keep verifying K_post tokens against K_enroll and reject them. When this is 1, the
+#   installer fetches the organizer's posting/binding public keys over loopback (/api/token-keys)
+#   AFTER the organizer restarts and injects them into the relay config, then restarts the relay too
+#   (see step 9b below) — so enabling it here does the whole coordinated rollout in one run.
+TOKEN_DOMAIN_SEP="${STIQ_TOKEN_DOMAIN_SEP:-0}"
+
 PREFIX="/opt/stiq"                      # everything the organizer needs, co-located here
 ORG_DIR="${PREFIX}/organizer"           # the issuer/ tree (dashboard + keys)
 CLIENT_DIR="${PREFIX}/client"           # node_modules the organizer imports (../client/node_modules)
@@ -94,6 +104,16 @@ if [[ -n "$ORG_PASSWORD" ]]; then
   if [[ "$ORG_PASSWORD" == *$'\n'* || "$ORG_PASSWORD" =~ ^[[:space:]#\;\'\"] || "$ORG_PASSWORD" == *'\' ]]; then
     die "STIQ_ORG_PASSWORD must not contain newlines, a leading space/quote/#/; or a trailing backslash (systemd EnvironmentFile would mangle it). Use a simpler password or let the installer generate one."
   fi
+fi
+
+# The shipped mobile client hardcodes ENROLL_POW_DIFFICULTY=12 (mined by every installed app on
+# enroll responses). enroll_pow here MUST match it: the relay's config value and the STIQ_ENROLL_POW
+# fed to the organizer are both derived from ENROLL_POW below, so an operator override that isn't 12
+# would silently break enrollment for every client already in the field (and every future one, unless
+# it too ships a matching, non-default ENROLL_POW_DIFFICULTY). Reject early rather than deploy a
+# community that can never enroll a member.
+if [[ "$ENROLL_POW" != "12" ]]; then
+  die "STIQ_ENROLL_POW=${ENROLL_POW} but the shipped client mines PoW at difficulty 12 (ENROLL_POW_DIFFICULTY). Deploying with a different value breaks enrollment for every installed app. Leave STIQ_ENROLL_POW unset (defaults to 12) unless you have ALSO shipped a client build with a matching, non-default ENROLL_POW_DIFFICULTY."
 fi
 
 say "STIQ community installer"
@@ -378,27 +398,61 @@ say "Writing the relay config (${RELAY_ETC}/config.json)..."
 # largest media note or the relay rejects it ("failed / Retry"). 512KB clears every allowed clip;
 # note khatru's WS frame cap (MaxMessageSize, 500KB) is the true ceiling — still ~1.8x the largest
 # audio note (~275KB). Override with MAX_EVENT_BYTES=… before running.
-# Embed the issuer public PEM as a JSON string (python3 handles newline escaping).
-PEM_JSON="$(python3 - "$ISSUER_PUB_PEM" <<'PY'
-import sys, json
-print(json.dumps(open(sys.argv[1]).read()))
+#
+# MERGE, don't overwrite. The installer OWNS (and overwrites on every re-run) exactly these keys —
+# each is fully derived from installer inputs:
+#   listen, issuer_public_keys, organizer_pubkeys, data_dir, membership_file,
+#   enroll_pow, pow_difficulty, max_event_bytes
+# Every OTHER key already present in an existing config.json is PRESERVED byte-for-byte across
+# re-runs — including fields the dashboard writes at runtime (safe_browsing_api_key) and security
+# flips an operator or this installer's own domain-sep step (9b) sets (blind_required,
+# bytes_per_token, posting_issuer_public_keys, binding_issuer_public_keys, private_group_read_auth,
+# max_limit, allowed_kinds, ...). An earlier version of this script used an unconditional heredoc
+# here, which clobbered config.json wholesale on every "idempotent" re-run and silently reverted any
+# of those. Written atomically (temp file + rename) so a crash mid-write can't leave a half-written
+# config on disk.
+CONFIG_PATH="${RELAY_ETC}/config.json"
+STIQ_INSTALLER_CONFIG_PATH="$CONFIG_PATH" \
+STIQ_INSTALLER_ISSUER_PEM="$ISSUER_PUB_PEM" \
+STIQ_INSTALLER_ORG_PUBHEX="$ORG_PUBHEX" \
+STIQ_INSTALLER_DATA_DIR="${RELAY_LIB}/data" \
+STIQ_INSTALLER_MEMBERSHIP_FILE="${RELAY_LIB}/membership.json" \
+STIQ_INSTALLER_ENROLL_POW="$ENROLL_POW" \
+STIQ_INSTALLER_POW_DIFFICULTY="$DM_POW" \
+STIQ_INSTALLER_MAX_EVENT_BYTES="${MAX_EVENT_BYTES:-524288}" \
+python3 <<'PY' || die "failed to write ${CONFIG_PATH}."
+import json, os, sys
+
+path = os.environ['STIQ_INSTALLER_CONFIG_PATH']
+existing = {}
+if os.path.exists(path):
+    try:
+        with open(path) as f:
+            existing = json.load(f)
+    except Exception as e:
+        sys.exit("refusing to merge: existing config.json is not valid JSON (%s)" % e)
+
+with open(os.environ['STIQ_INSTALLER_ISSUER_PEM']) as f:
+    issuer_pem = f.read()
+
+existing.update({
+    'listen': '127.0.0.1:3334',
+    'issuer_public_keys': [issuer_pem],
+    'organizer_pubkeys': [os.environ['STIQ_INSTALLER_ORG_PUBHEX']],
+    'data_dir': os.environ['STIQ_INSTALLER_DATA_DIR'],
+    'membership_file': os.environ['STIQ_INSTALLER_MEMBERSHIP_FILE'],
+    'enroll_pow': int(os.environ['STIQ_INSTALLER_ENROLL_POW']),
+    'pow_difficulty': int(os.environ['STIQ_INSTALLER_POW_DIFFICULTY']),
+    'max_event_bytes': int(os.environ['STIQ_INSTALLER_MAX_EVENT_BYTES']),
+})
+
+tmp = path + '.tmp'
+with open(tmp, 'w') as f:
+    json.dump(existing, f, indent=2)
+    f.write('\n')
+os.replace(tmp, path)
 PY
-)"
-cat > "${RELAY_ETC}/config.json" <<JSON
-{
-  "listen": "127.0.0.1:3334",
-  "issuer_public_keys": [
-    ${PEM_JSON}
-  ],
-  "organizer_pubkeys": ["${ORG_PUBHEX}"],
-  "data_dir": "${RELAY_LIB}/data",
-  "membership_file": "${RELAY_LIB}/membership.json",
-  "enroll_pow": ${ENROLL_POW},
-  "pow_difficulty": ${DM_POW},
-  "max_event_bytes": ${MAX_EVENT_BYTES:-524288}
-}
-JSON
-python3 -c "import json,sys; json.load(open('${RELAY_ETC}/config.json'))" \
+python3 -c "import json,sys; json.load(open('${CONFIG_PATH}'))" \
   || die "generated relay config.json is invalid."
 
 say "Installing the relay binary + systemd unit..."
@@ -495,6 +549,9 @@ Environment=STIQ_RELAY_ONION=${RELAY_ONION_WS}
 Environment=STIQ_ONION_AUTH_KEY=${RELAY_AUTH_PRIV_B32}
 # NIP-13 difficulty mined on enroll responses — MUST equal the relay's enroll_pow and the client.
 Environment=STIQ_ENROLL_POW=${ENROLL_POW}
+# Token domain separation (mints posting/read tokens under dedicated keys). OFF (0) by default; when
+# on, step 9b below fetches the resulting posting/binding public keys and wires them into the relay.
+Environment=STIQ_TOKEN_DOMAIN_SEP=${TOKEN_DOMAIN_SEP}
 # Dashboard binds loopback only; a Tor onion (with client auth) or SSH tunnel fronts it.
 Environment=STIQ_BIND=127.0.0.1
 Environment=STIQ_COMMUNITY_NAME=${COMMUNITY_NAME}
@@ -554,6 +611,105 @@ ORG_STATE="$(systemctl is-active stiq-organizer.service || true)"
 [[ "$RELAY_STATE" == "active" ]] || warn "stiq-relay is '${RELAY_STATE}' — check: journalctl -u stiq-relay -n 50"
 [[ "$ORG_STATE"   == "active" ]] || warn "stiq-organizer is '${ORG_STATE}' — check: journalctl -u stiq-organizer -n 50"
 
+# ---------------------------------------------------------------------------
+# 9b. Token domain separation — coordinated key wiring (only when TOKEN_DOMAIN_SEP=1)
+# ---------------------------------------------------------------------------
+# The organizer above just started with STIQ_TOKEN_DOMAIN_SEP baked in, minting (or loading) its
+# K_post/K_read purpose keys. Fetch them over loopback and inject into the relay config so posting
+# tokens verify against K_post and kind-9011 bindings stay pinned to K_enroll, THEN restart the relay
+# so it picks the new keys up — closing the "flag flipped on the organizer alone bricks posting" gap.
+# A hard failure here (die) is deliberate: half-wired domain-sep is worse than not enabling it, since
+# it would silently brick every post once the organizer starts signing under K_post.
+if [[ "$TOKEN_DOMAIN_SEP" == "1" ]]; then
+  say "Token domain separation is ON — wiring posting/binding keys into the relay config..."
+  TOKEN_KEYS_JSON=""
+  for _ in $(seq 1 20); do
+    TOKEN_KEYS_JSON="$(curl -fsS "http://127.0.0.1:${DASH_PORT}/api/token-keys" 2>/dev/null || true)"
+    [[ -n "$TOKEN_KEYS_JSON" ]] && break
+    sleep 1
+  done
+  [[ -n "$TOKEN_KEYS_JSON" ]] \
+    || die "STIQ_TOKEN_DOMAIN_SEP=1 but could not reach the organizer's loopback /api/token-keys to fetch the posting/binding keys (check: journalctl -u stiq-organizer -n 50)."
+
+  STIQ_INSTALLER_CONFIG_PATH="$CONFIG_PATH" python3 - "$TOKEN_KEYS_JSON" <<'PY' \
+    || die "failed to wire posting/binding issuer keys into the relay config for token domain separation (see message above)."
+import json, os, sys, textwrap
+
+resp = json.loads(sys.argv[1])
+if not resp.get('domainSeparation'):
+    sys.exit("organizer reports domainSeparation=false despite STIQ_TOKEN_DOMAIN_SEP=1 (env may not "
+              "have taken effect yet) — refusing to finish a half-wired rollout.")
+if not resp.get('postPubKey') or not resp.get('enrollPubKey'):
+    sys.exit("organizer's /api/token-keys response is missing postPubKey/enrollPubKey.")
+
+def to_pem(b64):
+    body = '\n'.join(textwrap.wrap(b64, 64))
+    return "-----BEGIN PUBLIC KEY-----\n" + body + "\n-----END PUBLIC KEY-----\n"
+
+path = os.environ['STIQ_INSTALLER_CONFIG_PATH']
+with open(path) as f:
+    cfg = json.load(f)
+# posting tokens verify ONLY against K_post; kind-9011 bindings stay pinned to K_enroll (the SAME
+# key as issuer_public_keys) so a plentiful posting token can never double as a scarce membership
+# credential, even once K_post exists.
+cfg['posting_issuer_public_keys'] = [to_pem(resp['postPubKey'])]
+cfg['binding_issuer_public_keys'] = [to_pem(resp['enrollPubKey'])]
+tmp = path + '.tmp'
+with open(tmp, 'w') as f:
+    json.dump(cfg, f, indent=2)
+    f.write('\n')
+os.replace(tmp, path)
+PY
+  chmod 600 "$CONFIG_PATH"
+  say "  relay config now pins posting tokens to K_post and bindings to K_enroll — restarting the relay..."
+  systemctl restart stiq-relay.service
+  sleep 1
+  [[ "$(systemctl is-active stiq-relay.service || true)" == "active" ]] \
+    || die "stiq-relay failed to restart with the domain-sep keys wired in — check: journalctl -u stiq-relay -n 50"
+
+  # Preflight/postflight assertion: refuse to declare the deploy live if the organizer still reports
+  # domain separation on but the relay config doesn't carry a matching posting key.
+  RECHECK_JSON="$(curl -fsS "http://127.0.0.1:${DASH_PORT}/api/token-keys" 2>/dev/null || true)"
+  RECHECK_OK="$(STIQ_INSTALLER_CONFIG_PATH="$CONFIG_PATH" python3 - "$RECHECK_JSON" <<'PY' 2>/dev/null || echo 0
+import json, os, sys
+try:
+    resp = json.loads(sys.argv[1])
+    cfg = json.load(open(os.environ['STIQ_INSTALLER_CONFIG_PATH']))
+    print('1' if resp.get('domainSeparation') and cfg.get('posting_issuer_public_keys') else '0')
+except Exception:
+    print('0')
+PY
+)"
+  [[ "$RECHECK_OK" == "1" ]] \
+    || die "post-wiring check failed: organizer reports domainSeparation but ${CONFIG_PATH} still lacks posting_issuer_public_keys."
+  say "Token domain separation verified: relay + organizer agree on the posting key."
+else
+  # Reverse-transition guard. TOKEN_DOMAIN_SEP defaults to 0 every run, but the T5 config merge
+  # deliberately PRESERVES an existing posting_issuer_public_keys. So a re-run on a box that already
+  # has domain separation enabled — without re-passing STIQ_TOKEN_DOMAIN_SEP=1 — would restart the
+  # organizer signing posting tokens under K_enroll while the relay still verifies ONLY against K_post,
+  # silently bricking every post (the WS/enrollment smoke tests don't exercise ordinary posting, so
+  # nothing would catch it). Refuse to proceed rather than silently revert.
+  if [[ -f "$CONFIG_PATH" ]] && STIQ_INSTALLER_CONFIG_PATH="$CONFIG_PATH" python3 - <<'PY'
+import json, os, sys
+try:
+    cfg = json.load(open(os.environ['STIQ_INSTALLER_CONFIG_PATH']))
+except Exception:
+    sys.exit(1)
+sys.exit(0 if cfg.get('posting_issuer_public_keys') else 1)
+PY
+  then
+    die "$(cat <<EOM
+${CONFIG_PATH} already has posting_issuer_public_keys set (token domain separation is ENABLED on this
+box), but STIQ_TOKEN_DOMAIN_SEP is not 1 for this run. Proceeding would restart the organizer signing
+posting tokens under K_enroll while the relay keeps verifying against K_post — silently bricking ALL
+posting. Re-run with STIQ_TOKEN_DOMAIN_SEP=1 to keep domain separation, or intentionally disable it by
+removing posting_issuer_public_keys/binding_issuer_public_keys from ${CONFIG_PATH} first.
+EOM
+)"
+  fi
+fi
+
 # Relay loopback smoke test (WebSocket upgrade → 101).
 HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --include \
   -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
@@ -561,6 +717,57 @@ HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --include \
   http://127.0.0.1:3334/ 2>/dev/null || echo 000)"
 [[ "$HTTP_CODE" == "101" ]] && say "Relay smoke test PASS (101 Switching Protocols)." \
   || warn "Relay smoke test got HTTP ${HTTP_CODE} (may still be initializing)."
+
+# Full enrollment smoke test — the WS-upgrade check above only proves the relay ACCEPTS a
+# connection; it catches no key/PoW/domain-sep mismatch between the relay, organizer, and client. Run
+# the repo's own fake-member verifier (issuer/verify_enroll.mjs, staged into ${ORG_DIR} in step 4)
+# against a throwaway invite over the loopback relay: mint → blind → mailbox blind-sign → unblind →
+# verify → kind-9011 bind. This is the same path a real member's phone takes, so a broken issuer key,
+# wrong enroll_pow, or (with TOKEN_DOMAIN_SEP=1) an unwired posting key surfaces HERE, not on someone
+# else's phone. Best-effort: verify_enroll.mjs missing, or the check failing, WARNS — it never aborts
+# the whole deploy, since the relay/organizer are already up and a manual retry is always possible.
+say "Running a full enrollment smoke test (mints + spends a throwaway invite end-to-end)..."
+if [[ -f "${ORG_DIR}/verify_enroll.mjs" ]]; then
+  SMOKE_OK=0
+  COOKIE_JAR="$(mktemp)"
+  if [[ -n "$ORG_PASSWORD" ]]; then
+    curl -fsS -c "$COOKIE_JAR" -H 'Content-Type: application/json' \
+      -d "{\"password\":$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$ORG_PASSWORD")}" \
+      "http://127.0.0.1:${DASH_PORT}/api/login" >/dev/null 2>&1 \
+      || warn "enrollment smoke test: could not log in to the organizer dashboard API."
+  fi
+  INVITE_JSON="$(curl -fsS -b "$COOKIE_JAR" -X POST "http://127.0.0.1:${DASH_PORT}/api/invite" 2>/dev/null || true)"
+  INVITE_CODE="$(python3 -c "
+import json,sys
+try: print(json.loads(sys.argv[1]).get('code',''))
+except Exception: pass
+" "$INVITE_JSON" 2>/dev/null || true)"
+  if [[ -n "$INVITE_CODE" ]]; then
+    VERIFY_LOG="$(mktemp)"
+    if ( cd "$ORG_DIR" && RELAY_WS="ws://127.0.0.1:3334" STIQ_ENROLL_POW="$ENROLL_POW" \
+         node verify_enroll.mjs "$INVITE_CODE" >"$VERIFY_LOG" 2>&1 ); then
+      grep -q 'unblinded credential valid: true' "$VERIFY_LOG" && SMOKE_OK=1
+    fi
+    [[ "$SMOKE_OK" == "1" ]] || { warn "enrollment smoke test output:"; sed 's/^/    /' "$VERIFY_LOG" >&2; }
+    rm -f "$VERIFY_LOG"
+  else
+    warn "enrollment smoke test: could not mint a throwaway invite via the organizer API (${INVITE_JSON:-<empty response>})."
+  fi
+  # Clean up the throwaway invite so re-runs don't accumulate 'used' invites in the dashboard audit
+  # view. (The throwaway bound member left in the relay membership store has no simple removal API —
+  # a known minor artifact tracked as a follow-up.)
+  if [[ -n "$INVITE_CODE" ]]; then
+    curl -fsS -b "$COOKIE_JAR" -X DELETE "http://127.0.0.1:${DASH_PORT}/api/invite/${INVITE_CODE}" >/dev/null 2>&1 || true
+  fi
+  rm -f "$COOKIE_JAR"
+  if [[ "$SMOKE_OK" == "1" ]]; then
+    say "Enrollment smoke test PASS (throwaway invite drawn, blind-signed, unblinded, and bound)."
+  else
+    warn "Enrollment smoke test did NOT pass — a real member enroll may be broken (issuer-key / enroll_pow / domain-sep mismatch?). Retry manually: (cd ${ORG_DIR} && RELAY_WS=ws://127.0.0.1:3334 node verify_enroll.mjs <invite-code>)"
+  fi
+else
+  warn "verify_enroll.mjs not found at ${ORG_DIR} — skipping the full enrollment smoke test (only the WS-upgrade check above ran)."
+fi
 
 # ---------------------------------------------------------------------------
 # 13. Summary (+ persist the dashboard access card when the onion is enabled)

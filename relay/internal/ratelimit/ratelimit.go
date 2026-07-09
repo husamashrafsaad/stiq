@@ -43,6 +43,22 @@ const (
 	connSweepInterval = 256
 )
 
+// Stable machine-readable reject codes for the rate-limit path, carried as a bracketed "[code]"
+// prefix on the reject prose (mirrors policy.reason / policy.RejectCodesVersion — the vocabulary is
+// versioned there and advertised in NIP-11 stiq-capabilities.reject_codes_version). The period
+// (daily/weekly/monthly) rides in the prose after the code. A new client switches on the code; the
+// existing/generic client still shows the unchanged prose.
+const (
+	codeRateLimited        = "rate_limited"
+	codeRateLimitedDM      = "rate_limited_dm"
+	codeRateLimitedMailbox = "rate_limited_mailbox"
+)
+
+// reason formats a reject reason with a stable code prefix: "[code] prose". Kept byte-for-byte
+// compatible with the pre-code prose (the code is a pure prefix) so Contains-based tests and the
+// current client's prose display are unaffected.
+func reason(code, msg string) string { return "[" + code + "] " + msg }
+
 // Source supplies the live policy the limiter enforces.
 type Source interface {
 	Limits() policy.Limits
@@ -204,13 +220,13 @@ func (l *Limiter) admitUser(pubkey string, cat category, now time.Time, win poli
 
 	daily, weekly, monthly := uc.sums(cat, today)
 	if exceeds(win.Daily, daily) {
-		return true, "blocked: daily " + name(cat) + " limit reached"
+		return true, reason(codeRateLimited, "blocked: daily "+name(cat)+" limit reached")
 	}
 	if exceeds(win.Weekly, weekly) {
-		return true, "blocked: weekly " + name(cat) + " limit reached"
+		return true, reason(codeRateLimited, "blocked: weekly "+name(cat)+" limit reached")
 	}
 	if exceeds(win.Monthly, monthly) {
-		return true, "blocked: monthly " + name(cat) + " limit reached"
+		return true, reason(codeRateLimited, "blocked: monthly "+name(cat)+" limit reached")
 	}
 
 	bucket := uc.days[today]
@@ -238,7 +254,7 @@ func (l *Limiter) admitDM(now time.Time, limits policy.Limits) (bool, string) {
 	}
 	l.dm = kept
 	if len(l.dm) >= limits.DMGlobalPerMin {
-		return true, "blocked: community DM rate limit reached, try again shortly"
+		return true, reason(codeRateLimitedDM, "blocked: community DM rate limit reached, try again shortly")
 	}
 	l.dm = append(l.dm, now.Unix())
 	return false, ""
@@ -285,7 +301,7 @@ func (l *Limiter) admitMailbox(ctx context.Context, now time.Time, limits policy
 			cw.lastSeen = nowSec // stamp so an active connection is never swept mid-use
 			cw.hits = pruneTimestamps(cw.hits, cutoff)
 			if len(cw.hits) >= perConn {
-				return true, "blocked: mailbox request rate limit reached on this connection, try again shortly"
+				return true, reason(codeRateLimitedMailbox, "blocked: mailbox request rate limit reached on this connection, try again shortly")
 			}
 		}
 	}
@@ -294,7 +310,7 @@ func (l *Limiter) admitMailbox(ctx context.Context, now time.Time, limits policy
 	if global > 0 {
 		l.mailbox = pruneTimestamps(l.mailbox, cutoff)
 		if len(l.mailbox) >= global {
-			return true, "blocked: community mailbox rate limit reached, try again shortly"
+			return true, reason(codeRateLimitedMailbox, "blocked: community mailbox rate limit reached, try again shortly")
 		}
 	}
 

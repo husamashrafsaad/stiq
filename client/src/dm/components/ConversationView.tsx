@@ -56,18 +56,19 @@ export interface ConversationViewProps {
    */
   onGetEvent?: (id: string) => unknown;
   /**
-   * Optional override for the blocked state. By default ConversationView reads the local DM
-   * blocklist module directly (the source of truth); pass this only to force the value.
+   * The blocked state. Production passes the EFFECTIVE block (the local device-only decision layered
+   * over any moderator removal, computed in AppRuntime). When omitted, ConversationView falls back to
+   * the local DM blocklist module directly (standalone/tests).
    */
   blocked?: boolean;
   /**
-   * Optional override for the Block action. By default ConversationView blocks the peer in the
-   * local DM blocklist directly; pass this only to intercept/augment that behavior.
+   * The Block action. Production routes this to AppRuntime.blockDmPeer (local-only; nothing published
+   * to the relay). When omitted, ConversationView blocks the peer in the local module directly.
    */
   onBlock?: () => void;
   /**
-   * Optional override for the Unblock action. By default ConversationView unblocks the peer in the
-   * local DM blocklist directly; pass this only to intercept/augment that behavior.
+   * The Unblock action. Production routes this to AppRuntime.unblockDmPeer (records a local allow that
+   * also overrides a moderator auto-block). When omitted, ConversationView unblocks in the module.
    */
   onUnblock?: () => void;
   /** Saved-embed handler for the composer 🔖 button. Optional — defaults to a visible no-op. */
@@ -102,8 +103,9 @@ export function ConversationView({
   picturesSpentBytes,
   draftStore,
 }: ConversationViewProps): React.JSX.Element {
-  // Blocked state is read live from the local DM blocklist module (the source of truth) so the
-  // composer/footer flip the instant block/unblock runs. An explicit `blocked` prop overrides it.
+  // Production drives the blocked state via the `blocked` prop (the effective block: local decision ⊕
+  // moderator removal). The local-module read is the standalone fallback used only when no prop is
+  // passed; subscribing to it keeps the footer live in that mode.
   const blockedFromModule = useBlocklist(conversation.peer);
   const blocked = blockedProp ?? blockedFromModule;
   const [muted, setMuted] = useState(false);

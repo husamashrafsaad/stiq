@@ -27,4 +27,12 @@ describe('buildConversations', () => {
   it('returns nothing for an empty inbox', () => {
     expect(buildConversations([])).toEqual([]);
   });
+
+  it('drops conversations for peers the isHidden predicate flags (effective block)', () => {
+    const conversations = buildConversations(
+      [msg('1', alice, 'hi', 10), msg('2', bob, 'yo', 50)],
+      peer => peer === bob, // e.g. AppRuntime.effectiveDmBlocked said bob is blocked
+    );
+    expect(conversations.map(c => c.peer)).toEqual([alice]);
+  });
 });

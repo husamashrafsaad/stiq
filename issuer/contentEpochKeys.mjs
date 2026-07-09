@@ -21,7 +21,7 @@
  * `verifyToken` so the rotation + spent-set logic is unit-testable without fs or a real issuer.
  */
 import {randomBytes, createHash} from 'crypto';
-import {readFileSync, writeFileSync, existsSync} from 'fs';
+import {readFileSync, writeFileSync, renameSync, existsSync} from 'fs';
 
 /** 32-byte content epoch key, base64 — used directly as a NIP-44 v2 conversation key by clients. */
 function mintKeyB64() {
@@ -30,12 +30,30 @@ function mintKeyB64() {
 
 function defaultLoad(statePath) {
   return () => {
+    if (!statePath || !existsSync(statePath)) return null;
+    let raw;
     try {
-      if (statePath && existsSync(statePath)) return JSON.parse(readFileSync(statePath, 'utf8'));
-    } catch {
-      /* corrupt sidecar — start fresh rather than crash the organizer */
+      raw = readFileSync(statePath, 'utf8');
+    } catch (e) {
+      console.error('[contentEpochKeys] WARNING: could not read ' + statePath + ' (' + (e?.message || e) + '); starting fresh.');
+      return null;
     }
-    return null;
+    try {
+      return JSON.parse(raw);
+    } catch (e) {
+      // Corrupt sidecar. Returning null makes the caller mint a fresh epoch-0 and OVERWRITE this file,
+      // DESTROYING every past K_E — and with it the ability to unlock every already-sealed post. Preserve
+      // the corrupt bytes to a .corrupt backup and LOG loudly BEFORE that overwrite happens, so a human
+      // can recover the keys instead of losing them silently.
+      const bak = statePath + '.corrupt';
+      try {
+        writeFileSync(bak, raw);
+        console.error('[contentEpochKeys] WARNING: ' + statePath + ' is corrupt (' + (e?.message || e) + '); backed up to ' + bak + ' before minting a fresh epoch. PAST CONTENT KEYS MAY BE UNRECOVERABLE — inspect the backup.');
+      } catch (e2) {
+        console.error('[contentEpochKeys] WARNING: ' + statePath + ' is corrupt (' + (e?.message || e) + ') AND the .corrupt backup could not be written (' + (e2?.message || e2) + '); past content keys are about to be overwritten.');
+      }
+      return null;
+    }
   };
 }
 
@@ -43,7 +61,11 @@ function defaultSave(statePath) {
   return state => {
     if (!statePath) return;
     try {
-      writeFileSync(statePath, JSON.stringify(state));
+      // Temp + atomic rename so a crash mid-write can never leave a truncated sidecar that would then
+      // read as "corrupt" and trigger a fresh-epoch overwrite (losing every past K_E).
+      const tmp = statePath + '.tmp';
+      writeFileSync(tmp, JSON.stringify(state));
+      renameSync(tmp, statePath);
     } catch {
       /* best-effort persistence; an unwritable disk must not take the mailbox down */
     }

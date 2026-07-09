@@ -30,11 +30,18 @@ func EventStore(opts badger.Options) badger.Options {
 
 // SpentSet uses a smaller profile because its keys and values are tiny and its
 // access pattern is point reads/writes rather than event scans.
+//
+// WithSyncWrites(true): the spent-set is the double-spend authority, so a spend MUST be durable
+// (fsync'd) before the relay acts on it. Without it, badger buffers the write and a crash right
+// after a bind/post could lose the spent-record — re-opening the door to reusing that credential or
+// token. The volume is tiny (one small point-write per bind/post), so the fsync cost is acceptable
+// for the safety it buys.
 func SpentSet(opts badger.Options) badger.Options {
 	return opts.
 		WithMemTableSize(spentMemTableSize).
 		WithNumMemtables(boundedMemtables).
 		WithBlockCacheSize(spentBlockCache).
 		WithValueThreshold(spentValueThreshold).
-		WithNumCompactors(boundedCompactors)
+		WithNumCompactors(boundedCompactors).
+		WithSyncWrites(true)
 }

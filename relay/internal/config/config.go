@@ -39,8 +39,17 @@ const (
 	DefaultMaxTagsPerEvent = 1000
 )
 
+// SchemaVersion is the stiq config/wire schema version advertised to clients in the NIP-11
+// `stiq-capabilities` block (relayapp.StiqCapabilities). A client reads it to decide whether it
+// understands the relay's stiq extensions before speaking them. Bump it only on a
+// backward-incompatible change to that advertised shape.
+const SchemaVersion = 1
+
 var DefaultAllowedKinds = []int{
 	0, 1, 7, 40, 41, 42, 1018, 1068, 1111, 1222, 1244, 1311, 1984, 10000, 10003, 10009, 30023, 30078, 30079, 30311,
+	// 9026 (read-meter unlock request) / 9027 (organizer-signed unlock response): the encrypted-content
+	// read-token mailbox pair, store-and-forward like the enroll/draw mailbox and PoW-gated in policy.
+	9026, 9027,
 	9, 11, 12,
 	9000, 9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9009, 9021, 9022,
 	39000, 39001, 39002, 39003, 39004, 39005,
@@ -147,6 +156,16 @@ func Load(path string) (Config, error) {
 	if err := json.Unmarshal(data, &c); err != nil {
 		return c, fmt.Errorf("parse config: %w", err)
 	}
+	// Fail loud on a malformed organizer pubkey. event.PubKey is always canonical 64-char lowercase
+	// hex, so an organizer key that isn't (mixed-case, a typo, a truncated/npub-form value) would
+	// SILENTLY never match any event author — locking the organizer out of publishing moderation
+	// config while looking configured. Reject at startup instead, mirroring ParseIssuerKeys.
+	for i, pk := range c.OrganizerPubkeys {
+		if !isCanonicalPubkey(pk) {
+			return c, fmt.Errorf("config: organizer_pubkeys[%d] %q must be exactly 64 lowercase hex chars "+
+				"(a canonical Nostr pubkey); a mixed-case or malformed key silently never matches an event author", i, pk)
+		}
+	}
 	if c.Listen == "" {
 		c.Listen = "127.0.0.1:3334"
 	}
@@ -200,6 +219,20 @@ func ParseIssuerKeys(pems []string) ([]*rsa.PublicKey, error) {
 		keys = append(keys, rsaPub)
 	}
 	return keys, nil
+}
+
+// isCanonicalPubkey reports whether s is a canonical Nostr pubkey: exactly 64 lowercase hex digits.
+// This is the exact form of event.PubKey, so an organizer key that differs would never match.
+func isCanonicalPubkey(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 // LoopbackOnly returns an error unless listen binds a loopback interface. The relay must

@@ -185,7 +185,8 @@ export interface MainScreenProps {
   onGetPostItem?: (id: string) => FeedItem | null;
   /** Moderator action on a feed post (hide it, or hide its author globally). */
   onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
-  /** Block / unblock a DM peer (the viewer's own kind-10000 mute list); query current block state. */
+  /** Block / unblock a DM peer LOCALLY (device-only; nothing published to the relay), and query the
+   *  effective block state (local decision layered over any moderator removal). */
   onBlockUser?: (pubkey: string) => void;
   onUnblockUser?: (pubkey: string) => void;
   isUserBlocked?: (pubkey: string) => boolean;
