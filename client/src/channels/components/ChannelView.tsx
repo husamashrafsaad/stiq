@@ -46,7 +46,8 @@ import {
   listSavedEmbeds,
   saveEmbed,
   removeEmbed,
-  nostrLinkForEvent,
+  savedEmbedUri,
+  spaceEmbedLabel,
   type SavedEmbed,
 } from '../savedEmbeds';
 import {ChannelComposer, SpaceHeader, SpaceBackButton, StatusPill, referencedLabel} from './primitives';
@@ -208,6 +209,19 @@ export function ChannelView({
   // The same saved posts, shaped for the full editor's embed picker (No.8).
   const editorEmbeds: ChannelEditorEmbed[] = useMemo(
     () => savedEmbeds.map(item => {
+      // A SPACE embed (channel/private group) renders as a channel-card row — label/name only, no
+      // post snippet — and carries its precomputed stiq:space token (name isn't recoverable from
+      // onGetEvent, which resolves post ids, not space coordinates).
+      if (item.kind === 30311 || item.kind === 39000) {
+        return {
+          id: item.id,
+          pubkey: item.pubkey,
+          label: spaceEmbedLabel(item.kind, item.private),
+          title: item.name?.trim() || 'Saved space',
+          snippet: '',
+          uri: savedEmbedUri(item),
+        };
+      }
       const summary = onGetEvent?.(item.id);
       return {
         id: item.id,
@@ -240,9 +254,11 @@ export function ChannelView({
         Alert.alert('Could not remove', 'Please try again.');
       });
   };
-  // Tap a saved item → append its nostr:nevent reference to the draft (renders as a REFERENCED card).
+  // Tap a saved item → append its embed token to the draft. A SPACE embed appends the stiq:space
+  // token (renders as a channel card); anything else appends the nostr:nevent reference (REFERENCED
+  // card) — savedEmbedUri branches on item.kind so this is correct for both.
   const embedSaved = (item: SavedEmbed): void => {
-    const uri = nostrLinkForEvent({id: item.id, author: item.pubkey});
+    const uri = savedEmbedUri(item);
     setDraft(prev => (prev.trim() ? `${prev.trimEnd()}\n${uri}` : uri));
     setSavedSheetOpen(false);
   };
@@ -662,14 +678,18 @@ export function ChannelView({
           ) : (
             <ScrollView style={s.savedList}>
               {savedEmbeds.map(item => {
-                const summary = onGetEvent?.(item.id);
-                const label = referencedLabel(item.kind);
-                const snippet = inlineMediaSummary(decodeNameHeader(summary?.content ?? '').text);
+                // A SPACE embed renders as a channel-card row (label + name, no snippet — onGetEvent
+                // resolves post ids, not space coordinates, so it has nothing to look up here).
+                const isSpace = item.kind === 30311 || item.kind === 39000;
+                const summary = isSpace ? undefined : onGetEvent?.(item.id);
+                const label = isSpace ? spaceEmbedLabel(item.kind!, item.private) : referencedLabel(item.kind);
+                const title = isSpace ? (item.name?.trim() || 'Saved space') : (summary?.name?.trim() || 'Saved post');
+                const snippet = isSpace ? '' : inlineMediaSummary(decodeNameHeader(summary?.content ?? '').text);
                 return (
                   <View key={item.id} style={s.savedRow}>
                     <Pressable style={s.savedRowBody} onPress={() => embedSaved(item)}>
                       <Text style={s.savedRowLabel}>{label}</Text>
-                      <Text style={s.savedRowTitle} numberOfLines={1}>{summary?.name?.trim() || 'Saved post'}</Text>
+                      <Text style={s.savedRowTitle} numberOfLines={1}>{title}</Text>
                       {snippet ? <Text style={s.savedRowSnippet} numberOfLines={2}>{snippet}</Text> : null}
                     </Pressable>
                     <Pressable hitSlop={8} onPress={() => handleRemoveEmbed(item.id)} accessibilityRole="button" accessibilityLabel="remove saved embed">

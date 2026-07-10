@@ -10,11 +10,13 @@ import {Pressable, StyleSheet, Text, View} from 'react-native';
 import * as nip19 from 'nostr-tools/nip19';
 import {shortenNpub} from '../../util/npub';
 import {colors} from '../../ui/theme';
-import {GradientAvatar} from '../../ui/GradientAvatar';
+import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
 import type {GradientSpec} from '../../media/gradient';
 import {Kind} from '../../nostr/events';
 import {paragraphAlign} from '../../ui/textDirection';
 import type {NostrEventSummary} from '../../ui/NostrLinkPreview';
+import type {SpaceRef} from '../../channels/spaceEmbed';
+import {spaceEmbedLabel} from '../../channels/savedEmbeds';
 
 /** The display fields a reference embed renders. */
 export interface RefEmbedView {
@@ -28,6 +30,8 @@ export interface RefEmbedView {
   gradient?: GradientSpec | null;
   /** Seed (npub/pubkey) used to derive the avatar gradient when none is given. */
   seed?: string;
+  /** Avatar shape override (SPACE cards: 'square' for a public channel, 'hexagon' for a private one). */
+  shape?: AvatarShape;
 }
 
 function shortNpub(pubkey: string): string {
@@ -59,6 +63,12 @@ function truncate(s: string, n: number): string {
 
 const CHANNEL_KINDS = new Set<number>([Kind.ChannelMessage, Kind.LiveChat]);
 
+// A channel/private-space's OWN addressable metadata event (30311/39000) — distinct from
+// CHANNEL_KINDS above, which is a MESSAGE posted inside a channel (kind 1311-family). A naddr ref
+// that resolves straight to one of these reads as a channel/space card, not a "referenced post".
+const SPACE_KINDS = new Set<number>([30311, 39000]);
+const SPACE_SHAPE: Record<number, AvatarShape> = {30311: 'square', 39000: 'hexagon'};
+
 /**
  * Map a resolved event summary into the embed's display fields. Posts read as
  * "Referenced post · in the community"; comments as "Referenced comment · in <root>".
@@ -67,7 +77,19 @@ export function embedFromSummary(summary: NostrEventSummary | null): RefEmbedVie
   if (!summary) return null;
   const isComment = summary.kind === Kind.Comment || !!summary.rootTitle;
   const isChannel = summary.kind != null && CHANNEL_KINDS.has(summary.kind);
+  const isSpace = summary.kind != null && SPACE_KINDS.has(summary.kind);
   const author = summary.name?.trim() || shortNpub(summary.pubkey);
+  if (isSpace && !isComment) {
+    const isPrivate = summary.kind === 39000;
+    const cleanTitle = isRawRef(summary.title) ? '' : (summary.title ?? '').trim();
+    return {
+      kind: spaceEmbedLabel(summary.kind!, isPrivate),
+      title: cleanTitle || author || (isPrivate ? 'Private space' : 'Channel'),
+      gradient: summary.gradient,
+      seed: summary.pubkey,
+      shape: SPACE_SHAPE[summary.kind!],
+    };
+  }
   if (isComment) {
     return {
       kind: 'Referenced comment',
@@ -93,6 +115,24 @@ export function embedFromSummary(summary: NostrEventSummary | null): RefEmbedVie
   };
 }
 
+/**
+ * Map a decoded `stiq:space:…` token into the embed's display fields — FULLY OFFLINE (name and
+ * gradient are carried in the token itself; no lookup/relay round-trip needed). Renders the
+ * avatar+hint row via `view.name` ("Open" for a public channel, "Request to join" for a private
+ * space) so a tap always has somewhere obvious to go.
+ */
+export function embedFromSpaceRef(ref: SpaceRef): RefEmbedView {
+  const isPrivate = ref.kind === 39000 || ref.private;
+  return {
+    kind: spaceEmbedLabel(ref.kind, ref.private),
+    title: ref.name ?? (isPrivate ? 'Private space' : 'Channel'),
+    name: isPrivate ? 'Request to join' : 'Open',
+    gradient: ref.gradient,
+    seed: ref.coordinate,
+    shape: SPACE_SHAPE[ref.kind],
+  };
+}
+
 export interface RefEmbedProps {
   view: RefEmbedView;
   onPress?: () => void;
@@ -113,7 +153,7 @@ export function RefEmbed({view, onPress}: RefEmbedProps): React.JSX.Element {
       {view.snip ? <Text style={[s.snip, paragraphAlign(view.snip)]} numberOfLines={2}>{view.snip}</Text> : null}
       {view.name ? (
         <View style={s.by}>
-          <GradientAvatar gradient={view.gradient} seed={view.seed ?? view.name} size={16} />
+          <GradientAvatar gradient={view.gradient} seed={view.seed ?? view.name} size={16} shape={view.shape} />
           <Text style={s.byName} numberOfLines={1}>{view.name}</Text>
         </View>
       ) : null}

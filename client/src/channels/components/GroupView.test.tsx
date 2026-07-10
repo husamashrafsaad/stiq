@@ -29,6 +29,7 @@ import renderer, {act} from 'react-test-renderer';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {GroupView, type GroupViewProps} from './GroupView';
 import * as displayName from '../../profile/displayName';
+import {saveSpaceEmbed, removeEmbed} from '../savedEmbeds';
 import type {Event} from 'nostr-tools/pure';
 
 const ME = 'a'.repeat(64);
@@ -353,4 +354,50 @@ it('focuses the composer input when a group-chat swipe-to-reply begins', () => {
 
   expect(focusSpy).toHaveBeenCalled();
   focusSpy.mockRestore();
+});
+
+// CHUNK 5: a saved PRIVATE SPACE embed (kind 39000) must show up in the composer's "SAVED · TAP TO
+// EMBED" picker as a channel-card row (label + name, no post snippet) and insert the stiq:space:…
+// token verbatim — never an nostr:nevent… link, which would silently drop the carried name.
+describe('saved PRIVATE SPACE embed picker (stiq:space token, not nevent)', () => {
+  /** Walk UP from a matching title Text node to the nearest onPress ancestor (see FullMessageEditor
+   *  savedEmbeds tests for why searching top-down from every onPress node picks the sheet backdrop
+   *  instead of the row). */
+  function pressRow(tree: renderer.ReactTestRenderer, title: string): void {
+    const textNode = tree.root.findAll(n => (n.type as unknown) === 'Text' && n.props.children === title)[0];
+    if (!textNode) throw new Error(`no saved row titled "${title}"`);
+    let node: typeof textNode | null = textNode.parent;
+    while (node && typeof node.props?.onPress !== 'function') node = node.parent;
+    if (!node) throw new Error(`no pressable ancestor for "${title}"`);
+    act(() => { node!.props.onPress(); });
+  }
+
+  const spaceOwner = 'e'.repeat(64);
+
+  afterEach(async () => {
+    await removeEmbed(`39000:${spaceOwner}:inner`);
+  });
+
+  it('renders a PRIVATE SPACE row and appends the stiq:space token (not nevent) to the draft', async () => {
+    await saveSpaceEmbed({id: 'inner', owner: spaceOwner, name: 'Inner Circle'}, 1);
+
+    let tree: renderer.ReactTestRenderer | undefined;
+    await act(async () => {
+      tree = renderer.create(<GroupView {...base()} />);
+    });
+
+    act(() => { tree!.root.findAll(n => n.props.accessibilityLabel === 'composer-add')[0]!.props.onPress(); });
+    act(() => { tree!.root.findAll(n => n.props.accessibilityLabel === 'composer-add-Embed a post')[0]!.props.onPress(); });
+
+    const text = allText(tree!);
+    expect(text).toContain('PRIVATE SPACE');
+    expect(text).toContain('Inner Circle');
+
+    pressRow(tree!, 'Inner Circle');
+
+    const input = tree!.root.findAll(n => n.props.accessibilityLabel === 'group-composer')[0]!;
+    const value = input.props.value as string;
+    expect(value.startsWith('stiq:space:')).toBe(true);
+    expect(value).not.toContain('nevent');
+  });
 });

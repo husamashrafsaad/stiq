@@ -10,7 +10,7 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Alert, FlatList, Modal, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
 import {decodeNameHeader} from '../../profile/displayName';
-import {ensureSavedEmbedsLoaded, listSavedEmbeds, savedEmbedLabel, savedEmbedUri, type SavedEmbed} from '../../channels/savedEmbeds';
+import {ensureSavedEmbedsLoaded, listSavedEmbeds, savedEmbedLabel, savedEmbedUri, spaceEmbedLabel, type SavedEmbed} from '../../channels/savedEmbeds';
 import {dmMuteId, isSourceMuted, toggleMute} from '../../notifications/notifications';
 import {blockPeer, unblockPeer, useBlocklist} from '../blocklist';
 import type {Conversation} from '../conversations';
@@ -168,6 +168,19 @@ export function ConversationView({
   // The saved posts, shaped for the full editor's embed picker (`+` → Expand to editor).
   const editorEmbeds: FullMessageEditorEmbed[] = useMemo(
     () => saved.map(item => {
+      // A SPACE embed (channel/private group) renders as a channel-card row — label/name only, no
+      // post snippet — and carries its precomputed stiq:space token (name isn't recoverable from
+      // lookupEvent, which resolves post ids, not space coordinates).
+      if (item.kind === 30311 || item.kind === 39000) {
+        return {
+          id: item.id,
+          pubkey: item.pubkey,
+          label: spaceEmbedLabel(item.kind, item.private),
+          title: item.name?.trim() || 'Saved space',
+          snippet: '',
+          uri: savedEmbedUri(item),
+        };
+      }
       const summary = lookupEvent?.(item.id);
       return {
         id: item.id,
@@ -394,13 +407,17 @@ export function ConversationView({
             ) : (
               <ScrollView style={s.savedList}>
                 {saved.map(item => {
-                  const summary = lookupEvent?.(item.id);
-                  const label = savedEmbedLabel(item);
-                  const snippet = decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
+                  // A SPACE embed renders as a channel-card row (label + name, no snippet —
+                  // lookupEvent resolves post ids, not space coordinates).
+                  const isSpace = item.kind === 30311 || item.kind === 39000;
+                  const summary = isSpace ? undefined : lookupEvent?.(item.id);
+                  const label = isSpace ? spaceEmbedLabel(item.kind!, item.private) : savedEmbedLabel(item);
+                  const title = isSpace ? (item.name?.trim() || 'Saved space') : (summary?.name?.trim() || 'Saved post');
+                  const snippet = isSpace ? '' : decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
                   return (
-                    <Pressable key={item.id} style={s.savedRow} onPress={() => embedSaved(item)} accessibilityRole="button" accessibilityLabel={`${summary?.name?.trim() || 'Saved post'}, tap to embed`}>
+                    <Pressable key={item.id} style={s.savedRow} onPress={() => embedSaved(item)} accessibilityRole="button" accessibilityLabel={`${title}, tap to embed`}>
                       <Text style={s.savedRowLabel}>{label}</Text>
-                      <Text style={s.savedRowTitle} numberOfLines={1}>{summary?.name?.trim() || 'Saved post'}</Text>
+                      <Text style={s.savedRowTitle} numberOfLines={1}>{title}</Text>
                       {snippet ? <Text style={s.savedRowSnippet} numberOfLines={2}>{snippet}</Text> : null}
                     </Pressable>
                   );

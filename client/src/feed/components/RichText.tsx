@@ -23,6 +23,7 @@ import {NostrLinkPreview, type NostrEventSummary} from '../../ui/NostrLinkPrevie
 import {decodeNameHeader} from '../../profile/displayName';
 import {dirAlign, firstStrongDir} from '../../ui/textDirection';
 import type {ImageMeta} from '../../nostr/imeta';
+import {SPACE_EMBED_RE} from '../../channels/spaceEmbed';
 
 /** NIP-21/27: a nostr:npub…/nprofile… mention → a short @handle for the chip. */
 function mentionHandle(token: string): string {
@@ -68,7 +69,10 @@ const IMAGE_MD = /!\[[^\]\n]*\]\((https?:\/\/[^)\s]+)\)/g;
 const IMAGE_EXT = /\.(?:jpg|jpeg|png|gif|webp)(?:[?#]\S*)?$/i;
 // Markdown link or bare URL.
 const LINK_RE = /\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)|(https?:\/\/[^\s]+)/g;
-const EMBED_RE = /nostr:(?:nevent1|note1|naddr1)[a-z0-9]+/g;
+// Quoted-post refs, PLUS a self-contained `stiq:space:…` channel/group card token (see spaceEmbed.ts)
+// — built from SPACE_EMBED_RE's own source so the pattern has exactly one definition (bug #12
+// lesson: every detector must recognize the token, and they must never drift from each other).
+const EMBED_RE = new RegExp(`nostr:(?:nevent1|note1|naddr1)[a-z0-9]+|${SPACE_EMBED_RE.source}`, 'g');
 
 /** Apply bold/italic/underline/code/mention styling to a plain run of text. */
 function renderStyled(text: string, keyBase: string): React.ReactNode[] {

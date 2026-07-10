@@ -62,6 +62,8 @@ import {ChannelPostView} from '../../channels/components/ChannelPostView';
 import {ChannelDetail} from '../../channels/components/ChannelDetail';
 import {CreateChannel} from '../../channels/components/CreateChannel';
 import {GroupView} from '../../channels/components/GroupView';
+import {parseSpaceEmbed} from '../../channels/spaceEmbed';
+import {saveChannelEmbed, saveSpaceEmbed} from '../../channels/savedEmbeds';
 import {NewMessageScreen, type Contact} from '../../channels/components/NewMessageScreen';
 import type {GroupSummary, GroupState} from '../../channels/groups';
 import type {SendStatus} from '../../nostr/outbox';
@@ -673,6 +675,11 @@ export function MainScreen({
   const [showCreateChannel, setShowCreateChannel] = useState(false);
   const [showNewMessage, setShowNewMessage] = useState(false);
   const [channelFilter, setChannelFilter] = useState<'all' | 'dms' | 'public' | 'private' | 'group'>('all');
+  // Compact request-to-join dialog for a `stiq:space:…` (kind 39000) token pointing at a private
+  // group the viewer isn't a member of yet — carries only what the token itself carries (the
+  // group's h/d id + its display name), never a key/invite code.
+  const [joinReq, setJoinReq] = useState<{groupId: string; name?: string} | null>(null);
+  const [joinReqSent, setJoinReqSent] = useState(false);
   // Unread badges: bump to force the channel list to recompute counts after a source is opened.
   const [readVersion, setReadVersion] = useState(0);
   useEffect(() => { void ensureReadStateLoaded().then(() => setReadVersion(v => v + 1)); }, []);
@@ -792,6 +799,8 @@ export function MainScreen({
   embedGetChannelMessagesRef.current = onGetChannelMessages;
   const embedGetGroupMessagesRef = useRef(onGetGroupMessages);
   embedGetGroupMessagesRef.current = onGetGroupMessages;
+  const embedSubscribeChannelRef = useRef(onSubscribeChannel);
+  embedSubscribeChannelRef.current = onSubscribeChannel;
   const openEmbedTarget = useCallback((id: string) => {
     const feed = embedFeedRef.current;
     const channels = embedChannelsRef.current;
@@ -799,6 +808,41 @@ export function MainScreen({
     const onGetEvent = embedGetEventRef.current;
     const onGetChannelMessages = embedGetChannelMessagesRef.current;
     const onGetGroupMessages = embedGetGroupMessagesRef.current;
+
+    // Self-contained `stiq:space:…` tokens (channel/private-group cards) resolve FIRST — they
+    // never appear in the feed/channel-message/group-message stores the fallback logic below
+    // scans, so letting them fall through would always miss.
+    const spaceRef = parseSpaceEmbed(id);
+    if (spaceRef) {
+      if (spaceRef.kind === 30311) {
+        // Public channel: coordinate === Channel.id. Joinable by anyone, no key required.
+        const known = channels.find(c => c.id === spaceRef.coordinate);
+        setTab('channels');
+        setOpenGroupId(null);
+        setChannelDetailOpen(false);
+        if (!known) {
+          // No dedicated "resolve an unknown channel" plumbing exists yet — best-effort
+          // auto-follow (so it lands in `channels` on the next snapshot) and open optimistically
+          // by coordinate in the meantime.
+          embedSubscribeChannelRef.current?.(spaceRef.coordinate);
+        }
+        setOpenChannelId(spaceRef.coordinate);
+        return;
+      }
+      // Private group (kind 39000): identifier is the group's h/d id.
+      const isMember = groups.some(g => g.id === spaceRef.identifier);
+      if (isMember) {
+        setTab('channels');
+        setOpenChannelId(null);
+        setChannelDetailOpen(false);
+        setOpenGroupId(spaceRef.identifier);
+      } else {
+        setJoinReqSent(false);
+        setJoinReq({groupId: spaceRef.identifier, name: spaceRef.name});
+      }
+      return;
+    }
+
     const direct = feed.items.find(f => f.id === id);
     if (direct) { setOpenPost(direct); return; }
     const summary = onGetEvent?.(id);
@@ -1008,6 +1052,24 @@ export function MainScreen({
     () => (openGroupId ? onGetGroupReplies?.(openGroupId) : undefined),
     [openGroupId, storeVersions.groups],
   );
+  // "Save to embed later" for the currently-open SPACE itself (channel or private group) — the
+  // ChannelDetail sheet's pinned onSaveToEmbed row. Branches on whichever surface is actually
+  // open; a channel takes priority since ChannelDetail only ever mounts for one.
+  const handleSaveSpaceToEmbed = useCallback((): void => {
+    const savedAt = Math.floor(Date.now() / 1000);
+    const save = openChannel
+      ? saveChannelEmbed(openChannel, savedAt)
+      : openGroupId
+        ? saveSpaceEmbed(
+            {id: openGroupId, owner: openGroupState?.owner ?? currentUserPubkey ?? '', name: openGroupState?.name, gradient: openGroupState?.gradient},
+            savedAt,
+          )
+        : null;
+    if (!save) return;
+    void save
+      .then(added => Alert.alert(added ? 'Saved to embed later' : 'Already saved'))
+      .catch(() => Alert.alert('Could not save', 'Please try again.'));
+  }, [openChannel, openGroupId, openGroupState, currentUserPubkey]);
   const threadNodes: CommentNode[] = useMemo(
     () => (openPost ? onGetThread(openPost.id) : []),
     [openPost, feed],
@@ -2365,6 +2427,7 @@ export function MainScreen({
                 setChannelDetailOpen(false);
                 setOpenProfile(onGetProfile(pubkey));
               } : undefined}
+              onSaveToEmbed={handleSaveSpaceToEmbed}
             />
           </View>
         </Modal>
@@ -2436,6 +2499,38 @@ export function MainScreen({
           />
         );
       })()}
+
+      {/* ── Compact request-to-join dialog: a stiq:space: token for a private group the viewer
+          isn't a member of yet. Always-mounted (visible toggled) per the Android Modal rule —
+          it can be triggered from ANY surface (feed, DM, channel, group) via openEmbedTarget. ── */}
+      <Modal
+        visible={!!joinReq}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setJoinReq(null)}>
+        <Pressable style={styles.joinReqOverlay} onPress={() => setJoinReq(null)}>
+          <Pressable style={styles.joinReqCard} onPress={() => {}}>
+            <Text style={styles.joinReqTitle}>{joinReq?.name ?? 'this private space'}</Text>
+            {joinReqSent ? (
+              <>
+                <Text style={styles.joinReqBody}>Requested — an admin will approve you.</Text>
+                <Pressable style={styles.joinReqClose} onPress={() => setJoinReq(null)}>
+                  <Text style={styles.joinReqCloseText}>Close</Text>
+                </Pressable>
+              </>
+            ) : (
+              <Pressable
+                style={styles.joinReqButton}
+                onPress={() => {
+                  if (joinReq) onJoinGroup?.(joinReq.groupId);
+                  setJoinReqSent(true);
+                }}>
+                <Text style={styles.joinReqButtonText}>Request to join</Text>
+              </Pressable>
+            )}
+          </Pressable>
+        </Pressable>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -3183,4 +3278,32 @@ const styles = StyleSheet.create({
     paddingVertical: space.sm,
   },
   linkDialogOpenText: {color: colors.onAccent, fontSize: typeScale.body, fontWeight: '600'},
+
+  // Compact request-to-join dialog (private-space stiq:space: token, non-member tap) — deliberately
+  // tiny: a name + one primary button, no key/roster/big blob.
+  joinReqOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'center', alignItems: 'center'},
+  joinReqCard: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    padding: space.lg,
+    width: '80%',
+    maxWidth: 320,
+    gap: space.md,
+    alignItems: 'center',
+  },
+  joinReqTitle: {fontSize: typeScale.body, fontWeight: '700', color: colors.textPrimary, textAlign: 'center'},
+  joinReqBody: {fontSize: typeScale.caption, color: colors.textMuted, textAlign: 'center'},
+  joinReqButton: {
+    backgroundColor: colors.accent,
+    borderRadius: radius.md,
+    paddingHorizontal: space.lg,
+    paddingVertical: space.sm,
+    alignSelf: 'stretch',
+    alignItems: 'center',
+  },
+  joinReqButtonText: {color: colors.onAccent, fontSize: typeScale.body, fontWeight: '600'},
+  joinReqClose: {paddingHorizontal: space.md, paddingVertical: space.sm},
+  joinReqCloseText: {color: colors.textSecondary, fontSize: typeScale.body, fontWeight: '400'},
 });

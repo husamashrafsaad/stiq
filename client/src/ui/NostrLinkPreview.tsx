@@ -7,7 +7,8 @@
  */
 import React from 'react';
 import * as nip19 from 'nostr-tools/nip19';
-import {RefEmbed, embedFromSummary} from '../feed/components/RefEmbed';
+import {RefEmbed, embedFromSummary, embedFromSpaceRef} from '../feed/components/RefEmbed';
+import {SPACE_EMBED_PREFIX, parseSpaceEmbed} from '../channels/spaceEmbed';
 
 export interface NostrEventSummary {
   /** Resolved hex event id of the referenced event (for navigation). */
@@ -53,6 +54,15 @@ export function decodeNostrUri(uri: string): string | null {
 }
 
 export function NostrLinkPreview({uri, onLookup, onOpen}: NostrLinkPreviewProps): React.JSX.Element {
+  // A `stiq:space:…` token is SELF-CONTAINED (name + gradient carried in the token) — render it
+  // fully offline, no onLookupEvent round-trip. Per the tap contract, the FULL raw token (not a
+  // decoded id/coordinate) is handed to onOpen so the handler can read the carried name for the
+  // request-to-join dialog. A malformed token (parseSpaceEmbed returns null) renders nothing.
+  if (uri.startsWith(SPACE_EMBED_PREFIX)) {
+    const ref = parseSpaceEmbed(uri);
+    if (!ref) return <></>;
+    return <RefEmbed view={embedFromSpaceRef(ref)} onPress={() => onOpen?.(uri)} />;
+  }
   // Resolve straight from the URI so addressable refs (naddr / articles) work too — the resolver
   // returns the event's hex id for navigation. Fall back to the id/coordinate decodable directly
   // from a nevent/note/naddr URI (used when the ref hasn't resolved through onLookup yet).

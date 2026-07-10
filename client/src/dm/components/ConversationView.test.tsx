@@ -11,6 +11,7 @@ import * as displayName from '../../profile/displayName';
 import {ChatBubble, QuotedReply, SwipeToReply} from '../../channels/components/primitives';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import type {GradientSpec} from '../../media/gradient';
+import {saveChannelEmbed, removeEmbed} from '../../channels/savedEmbeds';
 
 const self = getPublicKey(generateSecretKey());
 const peer = getPublicKey(generateSecretKey());
@@ -306,4 +307,51 @@ it('swiping message B while message A is the active reply target REPLACES A with
     swipeRows[1]!.props.onReply();
   });
   expect(composerQuote(tree!).props.text).toBe('third from peer');
+});
+
+// CHUNK 5: a saved SPACE embed (channel/private group) must show up in the composer's "SAVED · TAP
+// TO EMBED" picker as a channel-card row (label + name, no post snippet) and insert the stiq:space:…
+// token verbatim — never an nostr:nevent… link, which would silently drop the carried name.
+describe('saved CHANNEL embed picker (stiq:space token, not nevent)', () => {
+  /** Walk UP from a matching title Text node to the nearest onPress ancestor (see FullMessageEditor
+   *  savedEmbeds tests for why searching top-down from every onPress node picks the sheet backdrop
+   *  instead of the row). */
+  function pressRow(tree: renderer.ReactTestRenderer, title: string): void {
+    const textNode = tree.root.findAll(n => (n.type as unknown) === 'Text' && n.props.children === title)[0];
+    if (!textNode) throw new Error(`no saved row titled "${title}"`);
+    let node: typeof textNode | null = textNode.parent;
+    while (node && typeof node.props?.onPress !== 'function') node = node.parent;
+    if (!node) throw new Error(`no pressable ancestor for "${title}"`);
+    act(() => { node!.props.onPress(); });
+  }
+
+  const owner = 'd'.repeat(64);
+
+  afterEach(async () => {
+    await removeEmbed(`30311:${owner}:general`);
+  });
+
+  it('renders a CHANNEL row and inserts the stiq:space token (not nevent) into the composer', async () => {
+    await saveChannelEmbed({id: `30311:${owner}:general`, owner, name: 'General Chat'}, 1);
+
+    let tree: renderer.ReactTestRenderer | undefined;
+    await act(async () => {
+      tree = renderer.create(
+        <ConversationView conversation={conversation()} selfPubkey={self} onSend={() => undefined} />,
+      );
+    });
+
+    act(() => { tree!.root.findAll(n => n.props.accessibilityLabel === 'composer-add')[0]!.props.onPress(); });
+    act(() => { tree!.root.findAll(n => n.props.accessibilityLabel === 'composer-add-Embed a post')[0]!.props.onPress(); });
+
+    const json = JSON.stringify(tree!.toJSON());
+    expect(json).toContain('CHANNEL');
+    expect(json).toContain('General Chat');
+
+    pressRow(tree!, 'General Chat');
+
+    const composer = tree!.root.findAllByType(TextInput).find(i => i.props.placeholder === 'Message…');
+    expect(composer!.props.value as string).toContain('stiq:space:');
+    expect(composer!.props.value as string).not.toContain('nevent');
+  });
 });

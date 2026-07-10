@@ -1,8 +1,10 @@
 import 'react-native';
 import React from 'react';
 import renderer, {act} from 'react-test-renderer';
+import {Pressable} from 'react-native';
 import {RichText, groupBlocks, parseRichText} from './RichText';
 import * as displayName from '../../profile/displayName';
+import {encodeSpaceEmbed} from '../../channels/spaceEmbed';
 
 /** Render a RichText body and return its JSON tree as a searchable string. */
 function renderBody(content: string, props: Partial<React.ComponentProps<typeof RichText>> = {}): string {
@@ -187,5 +189,42 @@ describe('RichText inline media positioning (Goal 2)', () => {
     const out = renderBody(`${PIC}the caption`, {flow: true, numberOfLines: 3});
     expect(out.indexOf('the caption')).toBeLessThan(out.indexOf('tap to load'));
     expect(out).not.toContain('[[pic:');
+  });
+});
+
+describe('RichText stiq:space embed detection (chunk 2)', () => {
+  const token = encodeSpaceEmbed({kind: 30311, owner: 'a'.repeat(64), identifier: 'd', name: 'My Channel', private: false});
+
+  it('extracts a stiq:space token out of a mixed body and renders the carried name as a card', () => {
+    const out = renderBody(`check out ${token} it is great`);
+    expect(out).toContain('check out');
+    expect(out).toContain('it is great');
+    expect(out).toContain('My Channel');
+    // The raw token never leaks into the rendered text.
+    expect(out).not.toContain('stiq:space:');
+  });
+
+  it('calls onOpenNostrPost with the FULL raw token (not a decoded coordinate) on tap', () => {
+    const onOpenNostrPost = jest.fn();
+    let tree: renderer.ReactTestRenderer | undefined;
+    act(() => {
+      tree = renderer.create(<RichText content={`hello ${token}`} onOpenNostrPost={onOpenNostrPost} />);
+    });
+    const pressables = tree!.root.findAllByType(Pressable);
+    // Fire every top-level Pressable found in the card (the embed card itself); at least one call
+    // must carry the exact raw token string.
+    pressables.forEach(p => { if (typeof p.props.onPress === 'function') p.props.onPress(); });
+    expect(onOpenNostrPost).toHaveBeenCalledWith(token);
+  });
+
+  it('renders nothing (no crash) for a garbage stiq:space-looking token', () => {
+    // Well-formed prefix + charset but not valid base64url JSON underneath — parseSpaceEmbed must
+    // return null and the renderer must degrade gracefully rather than throwing.
+    const garbage = 'stiq:space:not-real-payload-zzz';
+    expect(() => renderBody(`before ${garbage} after`)).not.toThrow();
+    const out = renderBody(`before ${garbage} after`);
+    expect(out).toContain('before');
+    expect(out).toContain('after');
+    expect(out).not.toContain('stiq:space:');
   });
 });

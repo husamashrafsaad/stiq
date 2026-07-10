@@ -8,21 +8,20 @@
  * button). The slide-up scrim + grabber handle are supplied by the parent Modal.
  *
  * All existing props and behaviors are preserved (edit name/about/gradient/reactions, mute,
- * delete, open owner, share invite). New optional props (channelType, members, relationship,
- * onLeave/onFollow, canEdit) are backward-compatible and default to the prior behavior.
+ * delete, open owner). New optional props (channelType, members, relationship, onLeave/onFollow,
+ * canEdit, onSaveToEmbed) are backward-compatible and default to the prior behavior.
  */
 import React, {useEffect, useRef, useState} from 'react';
-import {Alert, Pressable, ScrollView, Share, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
+import {Alert, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
 import {chMuteId, isSourceMuted, toggleMute} from '../../notifications/notifications';
 import * as nip19 from 'nostr-tools/nip19';
 import {safeNpubEncode, shortenNpub} from '../../util/npub';
 import type {Channel, ChannelMetadata} from '../channels';
-import {buildInviteLink} from '../invite';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
 import {GradientMaker} from '../../ui/GradientMaker';
 import {ReactionSlots} from './ReactionPicker';
 import {gradientFromSeed, type GradientSpec} from '../../media/gradient';
-import {colors, radius} from '../../ui/theme';
+import {colors} from '../../ui/theme';
 
 /** The viewer's relationship to the channel — drives the destructive action's label. */
 export type ChannelRelationship = 'owner' | 'group' | 'following' | 'none';
@@ -72,6 +71,8 @@ export interface ChannelDetailProps {
   onLeave?: () => void;
   /** Follow a channel you don't yet follow. */
   onFollow?: () => void;
+  /** Save this channel as an embeddable reference (e.g. to paste into a post). Absent hides the row. */
+  onSaveToEmbed?: () => void;
 }
 
 function shortNpub(pubkey: string): string {
@@ -127,8 +128,8 @@ export function ChannelDetail({
   relationship,
   onLeave,
   onFollow,
+  onSaveToEmbed,
 }: ChannelDetailProps): React.JSX.Element {
-  const inviteLink = buildInviteLink(channel.id);
   const muteId = chMuteId(channel.id);
   const [muted, setMuted] = useState(false);
   useEffect(() => { void isSourceMuted(muteId).then(setMuted); }, [muteId]);
@@ -207,10 +208,6 @@ export function ChannelDetail({
     commitAdmins([...admins, hex]);
   };
   const removeAdmin = (pk: string): void => commitAdmins(admins.filter(a => a !== pk));
-
-  const shareInvite = (): void => {
-    void Share.share({message: inviteLink, title: `Join ${channel.name}`});
-  };
 
   const confirmDelete = (): void => {
     Alert.alert('Delete channel?', 'This removes the channel for everyone. It can\'t be undone.', [
@@ -361,14 +358,13 @@ export function ChannelDetail({
         </Pressable>
       )}
 
-      {/* ── Invite link (preserved behavior) ── */}
-      <View style={s.card}>
-        <Text style={s.eyebrow}>INVITE LINK</Text>
-        <Text style={s.inviteLink} selectable numberOfLines={3}>{inviteLink}</Text>
-        <Pressable style={s.shareBtn} onPress={shareInvite}>
-          <Text style={s.shareBtnText}>Share ↗</Text>
+      {/* ── Save to embed ── */}
+      {onSaveToEmbed && (
+        <Pressable style={s.saveEmbedRow} onPress={onSaveToEmbed} accessibilityLabel="save channel to embed">
+          <Text style={s.saveEmbedLabel}>Save channel to embed</Text>
+          <Text style={s.saveEmbedAction}>Save ›</Text>
         </Pressable>
-      </View>
+      )}
 
       {/* ── Actions ── */}
       <View style={s.actions}>
@@ -504,17 +500,22 @@ const s = StyleSheet.create({
   linkRowLabel: {color: colors.textPrimary, fontSize: 14, fontFamily: 'monospace'},
   linkRowAction: {color: colors.accent, fontSize: 13, fontWeight: '600'},
 
-  // Invite link
-  inviteLink: {color: colors.textSecondary, fontSize: 13, fontFamily: 'monospace', lineHeight: 18},
-  shareBtn: {
-    alignSelf: 'flex-start',
-    marginTop: 12,
-    backgroundColor: colors.accent,
-    borderRadius: radius.sm,
-    paddingHorizontal: 16,
-    paddingVertical: 8,
+  // Save channel to embed
+  saveEmbedRow: {
+    marginHorizontal: 16,
+    marginBottom: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
   },
-  shareBtnText: {color: colors.onAccent, fontSize: 13, fontWeight: '700'},
+  saveEmbedLabel: {color: colors.textPrimary, fontSize: 14, fontWeight: '600'},
+  saveEmbedAction: {color: colors.accent, fontSize: 13, fontWeight: '600'},
 
   // Actions
   actions: {marginHorizontal: 16, gap: 8},

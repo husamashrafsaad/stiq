@@ -4,6 +4,7 @@ import {TextInput} from 'react-native';
 import renderer, {act} from 'react-test-renderer';
 import {ChannelView} from './ChannelView';
 import * as displayName from '../../profile/displayName';
+import {saveChannelEmbed, removeEmbed} from '../savedEmbeds';
 import type {Event} from 'nostr-tools/pure';
 
 const channel = {id: 'c1', owner: 'a'.repeat(64), name: 'Dispatch', about: 'updates'};
@@ -124,5 +125,53 @@ describe('onLoadOlder pagination hook (B3)', () => {
     });
     act(() => { findFeedList(tree!).props.onEndReached(); });
     expect(onLoadOlder).toHaveBeenCalledTimes(2);
+  });
+});
+
+// CHUNK 5: a saved SPACE embed (channel/private group) must show up in the composer's "SAVED · TAP
+// TO EMBED" picker as a channel-card row (label + name, no post snippet) and insert the stiq:space:…
+// token verbatim — never an nostr:nevent… link, which would silently drop the carried name.
+describe('saved CHANNEL embed picker (stiq:space token, not nevent)', () => {
+  /** Walk UP from a matching title Text node to the nearest onPress ancestor (see FullMessageEditor
+   *  savedEmbeds tests for why searching top-down from every onPress node picks the sheet backdrop
+   *  instead of the row). */
+  function pressRow(tree: renderer.ReactTestRenderer, title: string): void {
+    const textNode = tree.root.findAll(n => (n.type as unknown) === 'Text' && n.props.children === title)[0];
+    if (!textNode) throw new Error(`no saved row titled "${title}"`);
+    let node: typeof textNode | null = textNode.parent;
+    while (node && typeof node.props?.onPress !== 'function') node = node.parent;
+    if (!node) throw new Error(`no pressable ancestor for "${title}"`);
+    act(() => { node!.props.onPress(); });
+  }
+
+  afterEach(async () => {
+    await removeEmbed(`30311:${'f'.repeat(64)}:general`);
+  });
+
+  it('renders a CHANNEL row and appends the stiq:space token (not nevent) to the draft', async () => {
+    const owner = 'f'.repeat(64);
+    await saveChannelEmbed({id: `30311:${owner}:general`, owner, name: 'General Chat'}, 1);
+
+    let tree: renderer.ReactTestRenderer | undefined;
+    await act(async () => {
+      tree = renderer.create(
+        <ChannelView channel={channel} messages={messages} isOwner onBroadcast={() => undefined} />,
+      );
+    });
+
+    // `+` → "Embed a post" opens ChannelView's own SAVED · TAP TO EMBED sheet.
+    act(() => { tree!.root.findAll(n => n.props.accessibilityLabel === 'composer-add')[0]!.props.onPress(); });
+    act(() => { tree!.root.findAll(n => n.props.accessibilityLabel === 'composer-add-Embed a post')[0]!.props.onPress(); });
+
+    const text = JSON.stringify(tree!.toJSON());
+    expect(text).toContain('CHANNEL');
+    expect(text).toContain('General Chat');
+
+    pressRow(tree!, 'General Chat');
+
+    const input = tree!.root.findAllByType(TextInput).find(i => i.props.placeholder === 'Broadcast a message…');
+    const value = input!.props.value as string;
+    expect(value.startsWith('stiq:space:')).toBe(true);
+    expect(value).not.toContain('nevent');
   });
 });

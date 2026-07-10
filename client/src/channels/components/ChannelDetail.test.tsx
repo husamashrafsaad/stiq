@@ -1,6 +1,7 @@
 import 'react-native';
 import React from 'react';
 import renderer, {act} from 'react-test-renderer';
+import {Text} from 'react-native';
 import * as nip19 from 'nostr-tools/nip19';
 import {ChannelDetail} from './ChannelDetail';
 import {GradientAvatar} from '../../ui/GradientAvatar';
@@ -57,5 +58,35 @@ describe('ChannelDetail gradient seeds (B9)', () => {
     const seeds = avatarSeeds(tree);
     expect(seeds).toContain(nip19.npubEncode(MEMBER));
     expect(seeds).not.toContain(MEMBER);
+  });
+});
+
+describe('ChannelDetail save-to-embed row', () => {
+  const channel = {id: 'c3', owner: OWNER, name: 'Dispatch'} as Channel;
+
+  it('renders the "Save channel to embed" button when onSaveToEmbed is provided and calls it on press', () => {
+    const onSaveToEmbed = jest.fn();
+    const tree = render(<ChannelDetail channel={channel} onSaveToEmbed={onSaveToEmbed} />);
+    const button = tree.root.findByProps({accessibilityLabel: 'save channel to embed'});
+    const texts = button.findAllByType(Text).map(n => n.props.children);
+    expect(texts).toContain('Save channel to embed');
+    act(() => {
+      button.props.onPress();
+    });
+    expect(onSaveToEmbed).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides the row when onSaveToEmbed is absent', () => {
+    const tree = render(<ChannelDetail channel={channel} />);
+    expect(() => tree.root.findByProps({accessibilityLabel: 'save channel to embed'})).toThrow();
+  });
+
+  it('no longer renders the old invite-link card', () => {
+    const tree = render(<ChannelDetail channel={channel} onSaveToEmbed={jest.fn()} />);
+    const allText = tree.root
+      .findAllByType(Text)
+      .map(n => (typeof n.props.children === 'string' ? n.props.children : ''));
+    expect(allText.some(t => t.includes('INVITE LINK'))).toBe(false);
+    expect(allText.some(t => t.includes('Share ↗'))).toBe(false);
   });
 });

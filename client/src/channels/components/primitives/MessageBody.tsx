@@ -12,8 +12,15 @@ import {decodeNameHeader} from '../../../profile/displayName';
 import {paragraphAlign} from '../../../ui/textDirection';
 import {colors, ctType} from '../../tokens';
 import {ReferencedCard} from './ReferencedCard';
+import {SPACE_EMBED_PREFIX, SPACE_EMBED_RE} from '../../spaceEmbed';
 
-const CONTENT_RE = /nostr:(?:nevent1|note1|naddr1|nprofile1|npub1)[a-z0-9]+|https?:\/\/[^\s]+/g;
+// Nostr refs + http links, PLUS a self-contained `stiq:space:…` channel/group card token (see
+// spaceEmbed.ts) — built from SPACE_EMBED_RE's own source so there's exactly one definition of the
+// token pattern (bug #12 lesson: every detector must recognize it, and never drift from each other).
+const CONTENT_RE = new RegExp(
+  `nostr:(?:nevent1|note1|naddr1|nprofile1|npub1)[a-z0-9]+|${SPACE_EMBED_RE.source}|https?://[^\\s]+`,
+  'g',
+);
 
 type ContentPart =
   | {type: 'text'; value: string}
@@ -26,7 +33,9 @@ function splitContent(text: string): ContentPart[] {
   for (const match of text.matchAll(CONTENT_RE)) {
     if (match.index! > last) parts.push({type: 'text', value: text.slice(last, match.index)});
     const m = match[0];
-    if (m.startsWith('nostr:')) parts.push({type: 'nostr', uri: m});
+    // A stiq:space token routes through the same 'nostr' bucket as nostr: refs — ReferencedCard
+    // detects the SPACE_EMBED_PREFIX itself and renders the offline channel/group card.
+    if (m.startsWith('nostr:') || m.startsWith(SPACE_EMBED_PREFIX)) parts.push({type: 'nostr', uri: m});
     else parts.push({type: 'link', url: m});
     last = match.index! + m.length;
   }

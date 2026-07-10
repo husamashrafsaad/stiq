@@ -32,13 +32,23 @@ import {MediaRefs} from '../mediaRefs';
 import {DEFAULT_PICTURE_RULES, type PictureRules} from '../pictureRules';
 import {savedEmbedUri} from '../../channels/savedEmbeds';
 
-/** A saved post/comment the author can embed into a message (renders as a REFERENCED card). */
+/**
+ * A saved post/comment or SPACE (channel/private group) the author can embed into a message. A post
+ * renders as a REFERENCED card; a space renders as a CHANNEL-CARD row (label + name, no snippet).
+ */
 export interface FullMessageEditorEmbed {
   id: string;
   pubkey: string;
   label: string;
   title: string;
   snippet: string;
+  /**
+   * Precomputed insertion token — set by the row builder for a SPACE embed (the `stiq:space:…`
+   * token from {@link savedEmbedUri}), since only the caller has the full `SavedEmbed` (kind/name/
+   * gradient) needed to encode it. Omitted for a plain post embed, where `insertEmbed` falls back to
+   * `savedEmbedUri(item)` (equivalent to the previous `nostr:nevent…` behaviour).
+   */
+  uri?: string;
 }
 
 export function FullMessageEditor({
@@ -103,7 +113,10 @@ export function FullMessageEditor({
     setLinkOpen(false);
   };
   const insertEmbed = (item: FullMessageEditorEmbed): void => {
-    edRef.current?.insertToken(savedEmbedUri(item));
+    // A SPACE row carries its precomputed `stiq:space:…` token (the row builder is the only one with
+    // the full SavedEmbed — kind/name/gradient — needed to encode it); a plain post falls back to the
+    // existing savedEmbedUri(nevent) path.
+    edRef.current?.insertToken(item.uri ?? savedEmbedUri(item));
     setSavedOpen(false);
   };
 

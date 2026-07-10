@@ -9,9 +9,10 @@ import * as nip19 from 'nostr-tools/nip19';
 import type {NostrEventSummary} from '../../../ui/NostrLinkPreview';
 import {GradientAvatar} from '../../../ui/GradientAvatar';
 import {paragraphAlign} from '../../../ui/textDirection';
-import {embedFromSummary} from '../../../feed/components/RefEmbed';
+import {embedFromSummary, embedFromSpaceRef} from '../../../feed/components/RefEmbed';
 import {colors, ctType, ctTracking, ctWeight, ctRadius, ctAvatar, ctSpace} from '../../tokens';
 import {npubFor, shortNpub} from './format';
+import {SPACE_EMBED_PREFIX, parseSpaceEmbed} from '../../spaceEmbed';
 
 /** Decode any nostr: reference into the bits we can render (id for lookup, author, kind). */
 function decodeRef(uri: string): {id?: string; pubkey?: string; kind?: number} {
@@ -37,7 +38,30 @@ export function ReferencedCard({
   onLookup?: (id: string) => NostrEventSummary | null;
   /** Tap the card → open the referenced event. Omit to render a non-interactive card. */
   onOpenRef?: (id: string) => void;
-}): React.JSX.Element {
+}): React.JSX.Element | null {
+  // A `stiq:space:…` token is SELF-CONTAINED (name + gradient carried in the token) — render it
+  // fully offline, no onLookup round-trip. Per the tap contract, the FULL raw token (not a decoded
+  // id) is handed to onOpenRef. A malformed token (parseSpaceEmbed returns null) renders nothing.
+  if (uri.startsWith(SPACE_EMBED_PREFIX)) {
+    const spaceRef = parseSpaceEmbed(uri);
+    if (!spaceRef) return null;
+    const view = embedFromSpaceRef(spaceRef);
+    const tappable = !!onOpenRef;
+    return (
+      <Pressable
+        style={s.card}
+        disabled={!tappable}
+        onPress={tappable ? () => onOpenRef!(uri) : undefined}
+        accessibilityLabel={tappable ? 'open referenced space' : undefined}>
+        <Text style={s.label}>{view.kind}</Text>
+        <Text style={[s.title, paragraphAlign(view.title)]} numberOfLines={2}>{view.title}</Text>
+        <View style={s.authorRow}>
+          <GradientAvatar gradient={view.gradient} seed={view.seed} size={ctAvatar.refAuthor} shape={view.shape} />
+          <Text style={s.author} numberOfLines={1}>{view.name}</Text>
+        </View>
+      </Pressable>
+    );
+  }
   const ref = decodeRef(uri);
   // Resolve by direct id (nevent/note) when present, else by the full URI so addressable `naddr`
   // refs (NIP-23 articles, channels) resolve via the runtime's {kind,author,#d} fetch instead of

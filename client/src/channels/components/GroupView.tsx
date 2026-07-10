@@ -38,7 +38,7 @@ import {BroadcastCard} from './BroadcastCard';
 import {ChannelEditorModal, type ChannelEditorEmbed} from './ChannelEditorModal';
 import {EditChannelModal} from './EditChannelModal';
 import {DEFAULT_SPACE_REACTIONS} from '../spaceRules';
-import {ensureSavedEmbedsLoaded, listSavedEmbeds, saveEmbed, removeEmbed, nostrLinkForEvent, type SavedEmbed} from '../savedEmbeds';
+import {ensureSavedEmbedsLoaded, listSavedEmbeds, saveEmbed, removeEmbed, nostrLinkForEvent, savedEmbedUri, spaceEmbedLabel, type SavedEmbed} from '../savedEmbeds';
 
 /** Stable fallback reaction set (shared default palette) — a module constant so it never changes
  * identity across renders (keeps the reaction-tally useMemo dependencies stable). */
@@ -593,6 +593,19 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   const savedEmbeds: SavedEmbed[] = useMemo(() => listSavedEmbeds().slice(), [savedVersion]);
   const editorEmbeds: ChannelEditorEmbed[] = useMemo(
     () => savedEmbeds.map(it => {
+      // A SPACE embed (channel/private group) renders as a channel-card row — label/name only, no
+      // post snippet — and carries its precomputed stiq:space token (name isn't recoverable from
+      // onLookupEvent, which resolves post ids, not space coordinates).
+      if (it.kind === 30311 || it.kind === 39000) {
+        return {
+          id: it.id,
+          pubkey: it.pubkey,
+          label: spaceEmbedLabel(it.kind, it.private),
+          title: it.name?.trim() || 'Saved space',
+          snippet: '',
+          uri: savedEmbedUri(it),
+        };
+      }
       const summary = onLookupEvent?.(it.id);
       return {
         id: it.id,
@@ -622,8 +635,11 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         Alert.alert('Could not remove', 'Please try again.');
       });
   };
+  // Tap a saved item → append its embed token to the draft. A SPACE embed appends the stiq:space
+  // token (renders as a channel card); anything else appends the nostr:nevent reference — savedEmbedUri
+  // branches on item.kind so this is correct for both.
   const embedSaved = (it: SavedEmbed): void => {
-    const uri = nostrLinkForEvent({id: it.id, author: it.pubkey});
+    const uri = savedEmbedUri(it);
     setDraft(prev => (prev.trim() ? `${prev.trimEnd()}\n${uri}` : uri));
     setSavedSheetOpen(false);
   };
@@ -1205,14 +1221,18 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
             ) : (
               <ScrollView style={s.savedList}>
                 {savedEmbeds.map(it => {
-                  const summary = onLookupEvent?.(it.id);
-                  const label = referencedLabel(it.kind);
-                  const snippet = decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
+                  // A SPACE embed renders as a channel-card row (label + name, no snippet —
+                  // onLookupEvent resolves post ids, not space coordinates).
+                  const isSpace = it.kind === 30311 || it.kind === 39000;
+                  const summary = isSpace ? undefined : onLookupEvent?.(it.id);
+                  const label = isSpace ? spaceEmbedLabel(it.kind!, it.private) : referencedLabel(it.kind);
+                  const title = isSpace ? (it.name?.trim() || 'Saved space') : (summary?.name?.trim() || 'Saved post');
+                  const snippet = isSpace ? '' : decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
                   return (
                     <View key={it.id} style={s.savedRow}>
                       <Pressable style={s.savedRowBody} onPress={() => embedSaved(it)}>
                         <Text style={s.savedRowLabel}>{label}</Text>
-                        <Text style={s.savedRowTitle} numberOfLines={1}>{summary?.name?.trim() || 'Saved post'}</Text>
+                        <Text style={s.savedRowTitle} numberOfLines={1}>{title}</Text>
                         {snippet ? <Text style={s.savedRowSnippet} numberOfLines={2}>{snippet}</Text> : null}
                       </Pressable>
                       <Pressable hitSlop={8} onPress={() => handleRemoveEmbed(it.id)}>
