@@ -13,6 +13,7 @@ import {decodeNameHeader} from '../../../profile/displayName';
 import {paragraphAlign} from '../../../ui/textDirection';
 import {colors, ctAvatar, ctWeight} from '../../tokens';
 import type {EmojiTally} from '../../reactions';
+import type {NostrEventSummary} from '../../../ui/NostrLinkPreview';
 
 const BODY = 15.5;
 const LINE = 21.7; // 15.5 × 1.4
@@ -35,6 +36,10 @@ export function ChatBubble({
   onReactEmoji,
   /** Long-press a reaction chip to see who reacted. */
   onShowReactors,
+  /** Resolve a quoted post (NIP-18/27 nostr:nevent…/note…) for an inline REFERENCED embed card. */
+  onLookupEvent,
+  /** Open a quoted post when its embed card is tapped. */
+  onOpenNostrPost,
 }: {
   mine: boolean;
   content: string;
@@ -47,6 +52,8 @@ export function ChatBubble({
   reactions?: EmojiTally[];
   onReactEmoji?: (emoji: string) => void;
   onShowReactors?: () => void;
+  onLookupEvent?: (id: string) => NostrEventSummary | null;
+  onOpenNostrPost?: (id: string) => void;
 }): React.JSX.Element {
   const more = onMenu ? (
     <Pressable style={s.more} hitSlop={6} onPress={onMenu} accessibilityLabel="message actions">
@@ -84,7 +91,12 @@ export function ChatBubble({
         <View style={s.mineCol}>
           <View style={[s.bubble, s.mine]}>
             {quote ? <View style={s.quote}>{quote}</View> : null}
-            <RichText content={content} style={[s.textMine, bodyAlign]} />
+            <RichText
+              content={content}
+              style={[s.textMine, bodyAlign]}
+              onLookupEvent={onLookupEvent}
+              onOpenNostrPost={onOpenNostrPost}
+            />
           </View>
           {chips}
         </View>
@@ -102,7 +114,12 @@ export function ChatBubble({
         ) : null}
         <View style={[s.bubble, s.theirs]}>
           {quote ? <View style={s.quote}>{quote}</View> : null}
-          <RichText content={content} style={[s.text, bodyAlign]} />
+          <RichText
+            content={content}
+            style={[s.text, bodyAlign]}
+            onLookupEvent={onLookupEvent}
+            onOpenNostrPost={onOpenNostrPost}
+          />
         </View>
         {chips}
       </View>

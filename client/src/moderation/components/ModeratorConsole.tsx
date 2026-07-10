@@ -272,7 +272,7 @@ export function ModeratorConsole({
                   return (
                     <View key={r.targetId} style={s.card}>
                       <View style={s.cardTop}>
-                        <GradientDot size={22} gradient={getProfile?.(r.authorPubkey ?? '')?.gradient} seed={r.authorPubkey ?? r.targetId} />
+                        <GradientDot size={22} gradient={getProfile?.(r.authorPubkey ?? '')?.gradient} seed={safeNpubEncode(r.authorPubkey ?? r.targetId)} />
                         <Text style={s.cardName} numberOfLines={1}>{nameFor(r.authorPubkey)}</Text>
                         <View style={s.flex1} />
                         {r.thresholdReached && (
@@ -371,7 +371,7 @@ export function ModeratorConsole({
                 return (
                   <View key={row.pubkey} style={s.card}>
                     <View style={s.cardTop}>
-                      <GradientDot size={22} gradient={getProfile?.(row.pubkey)?.gradient} seed={row.pubkey} />
+                      <GradientDot size={22} gradient={getProfile?.(row.pubkey)?.gradient} seed={safeNpubEncode(row.pubkey)} />
                       <Text style={s.cardName} numberOfLines={1}>{nameFor(row.pubkey)}</Text>
                       <View style={s.flex1} />
                       <Text style={s.cardAt}>{relTime(row.since, nowMs)}</Text>

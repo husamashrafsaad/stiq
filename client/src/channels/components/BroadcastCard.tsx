@@ -11,7 +11,6 @@ import React, {useState} from 'react';
 import {Alert, Modal, Pressable, StyleSheet, Text, View} from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
 import type {Event} from 'nostr-tools/pure';
-import * as nip19 from 'nostr-tools/nip19';
 import type {SendStatus} from '../../nostr/outbox';
 import type {CommentNode} from '../../feed/thread';
 import {gradientSpecEqual, type GradientSpec} from '../../media/gradient';
@@ -31,6 +30,7 @@ import {
 } from './primitives';
 import {promotedFeedId} from '../promote';
 import {inlineMediaSummary} from '../../feed/inlineMedia';
+import {nostrLinkForEvent} from '../savedEmbeds';
 
 export interface BroadcastCardProps {
   event: Event;
@@ -42,6 +42,8 @@ export interface BroadcastCardProps {
   authorTrailing?: React.ReactNode;
   /** Optimistic send status (channels); omit for group posts. */
   status?: SendStatus;
+  /** Relay's rejection reason (when status is 'rejected'/'failed'); shown as muted subtext under "failed". */
+  reason?: string;
   onRetry?: () => void;
   onCancel?: () => void;
   /** The configured reaction emoji set (chips render only when non-empty). */
@@ -94,6 +96,7 @@ export const BroadcastCard = React.memo(function BroadcastCard({
   authorGradient,
   authorTrailing,
   status,
+  reason,
   onRetry,
   onCancel,
   reactions,
@@ -120,10 +123,8 @@ export const BroadcastCard = React.memo(function BroadcastCard({
   const [menuOpen, setMenuOpen] = useState(false);
 
   const copyLink = (): void => {
-    try {
-      Clipboard.setString(nip19.neventEncode({id: event.id, author: event.pubkey}));
-      Alert.alert('Link copied');
-    } catch { /* encoding can't realistically fail for a valid id */ }
+    Clipboard.setString(nostrLinkForEvent({id: event.id, author: event.pubkey}));
+    Alert.alert('Link copied');
   };
   const act = (fn?: () => void) => () => { setMenuOpen(false); fn?.(); };
 
@@ -175,7 +176,7 @@ export const BroadcastCard = React.memo(function BroadcastCard({
           ? `✦ · 💬 ${promotedReplyCount} · on the feed ›`
           : relativeTime(event.created_at) + (edited ? ' · edited' : '')}
         leading={promoted ? undefined : <ReactionChips inline reactions={reactions} onReact={onReact} />}
-        trailing={<SendProgress status={status} onRetry={onRetry} onCancel={onCancel} size={14} />}
+        trailing={<SendProgress status={status} reason={reason} onRetry={onRetry} onCancel={onCancel} size={14} />}
         onMenu={() => setMenuOpen(true)}
       />
 
@@ -252,6 +253,7 @@ export const BroadcastCard = React.memo(function BroadcastCard({
     prev.edited === next.edited &&
     prev.isMine === next.isMine &&
     prev.status === next.status &&
+    prev.reason === next.reason &&
     prev.canModerate === next.canModerate &&
     prev.authorName === next.authorName &&
     prev.isPinned === next.isPinned &&

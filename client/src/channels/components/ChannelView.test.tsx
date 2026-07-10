@@ -53,3 +53,76 @@ it('isolates composer keystrokes — typing a broadcast does NOT re-render the m
   expect(spy.mock.calls.length).toBe(baseline);
   spy.mockRestore();
 });
+
+it('shows the relay rejection reason under the failed pill when sendReasons is provided', () => {
+  let tree: renderer.ReactTestRenderer | undefined;
+  act(() => {
+    tree = renderer.create(
+      <ChannelView
+        channel={channel}
+        messages={messages}
+        isOwner
+        onBroadcast={() => undefined}
+        sendStatus={new Map([['m1', 'failed']])}
+        sendReasons={new Map([['m1', 'blocked: rejected']])}
+      />,
+    );
+  });
+  const text = JSON.stringify(tree!.toJSON());
+  expect(text).toContain('failed');
+  expect(text).toContain('blocked: rejected');
+});
+
+describe('onLoadOlder pagination hook (B3)', () => {
+  function findFeedList(tree: renderer.ReactTestRenderer) {
+    return tree.root.findAll(n => typeof n.props.onEndReached === 'function' && Array.isArray(n.props.data))[0]!;
+  }
+
+  it('fires onLoadOlder when the list reaches its end', () => {
+    const onLoadOlder = jest.fn();
+    let tree: renderer.ReactTestRenderer | undefined;
+    act(() => {
+      tree = renderer.create(
+        <ChannelView channel={channel} messages={messages} isOwner onBroadcast={() => undefined} onLoadOlder={onLoadOlder} />,
+      );
+    });
+    act(() => { findFeedList(tree!).props.onEndReached(); });
+    expect(onLoadOlder).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not refire for the same message set within the debounce window', () => {
+    const onLoadOlder = jest.fn();
+    let tree: renderer.ReactTestRenderer | undefined;
+    act(() => {
+      tree = renderer.create(
+        <ChannelView channel={channel} messages={messages} isOwner onBroadcast={() => undefined} onLoadOlder={onLoadOlder} />,
+      );
+    });
+    act(() => { findFeedList(tree!).props.onEndReached(); });
+    act(() => { findFeedList(tree!).props.onEndReached(); });
+    expect(onLoadOlder).toHaveBeenCalledTimes(1);
+  });
+
+  it('is allowed to refire once the message count has grown (a page landed)', () => {
+    const onLoadOlder = jest.fn();
+    let tree: renderer.ReactTestRenderer | undefined;
+    act(() => {
+      tree = renderer.create(
+        <ChannelView channel={channel} messages={messages} isOwner onBroadcast={() => undefined} onLoadOlder={onLoadOlder} />,
+      );
+    });
+    act(() => { findFeedList(tree!).props.onEndReached(); });
+    expect(onLoadOlder).toHaveBeenCalledTimes(1);
+    const grown = [
+      {id: 'm0', pubkey: 'a'.repeat(64), created_at: 0, kind: 42, tags: [], content: 'older broadcast', sig: 's'} as Event,
+      ...messages,
+    ];
+    act(() => {
+      tree!.update(
+        <ChannelView channel={channel} messages={grown} isOwner onBroadcast={() => undefined} onLoadOlder={onLoadOlder} />,
+      );
+    });
+    act(() => { findFeedList(tree!).props.onEndReached(); });
+    expect(onLoadOlder).toHaveBeenCalledTimes(2);
+  });
+});

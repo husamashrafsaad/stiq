@@ -7,10 +7,27 @@ jest.mock('@react-native-clipboard/clipboard', () => ({setString: jest.fn(), get
 // LinkChip → SafeWebView imports react-native-webview (ESM, untransformed in tests); stub it.
 jest.mock('react-native-webview', () => ({WebView: () => null}), {virtual: true});
 
+// B12: wrap the real ChatBubble so its rendered props can be inspected — verifies GroupView's plain
+// chat row maps onLookupEvent/onOpenRef onto ChatBubble's onLookupEvent/onOpenNostrPost, without
+// having to re-derive RichText's own embed-rendering (already covered by ChatBubble.test.tsx).
+// eslint-disable-next-line no-var
+var mockChatBubbleProps: Array<Record<string, unknown>> = [];
+jest.mock('./primitives', () => {
+  const actual = jest.requireActual('./primitives');
+  return {
+    ...actual,
+    ChatBubble: (props: Record<string, unknown>) => {
+      mockChatBubbleProps.push(props);
+      return actual.ChatBubble(props);
+    },
+  };
+});
+
 import 'react-native';
 import React from 'react';
 import renderer, {act} from 'react-test-renderer';
-import {GroupView} from './GroupView';
+import Clipboard from '@react-native-clipboard/clipboard';
+import {GroupView, type GroupViewProps} from './GroupView';
 import * as displayName from '../../profile/displayName';
 import type {Event} from 'nostr-tools/pure';
 
@@ -48,7 +65,7 @@ function base() {
   };
 }
 
-function render(props: ReturnType<typeof base>): renderer.ReactTestRenderer {
+function render(props: GroupViewProps): renderer.ReactTestRenderer {
   let tree: renderer.ReactTestRenderer | undefined;
   act(() => {
     tree = renderer.create(<GroupView {...props} />);
@@ -170,6 +187,20 @@ it('an admin sees pending join requests with Approve/Deny', () => {
   expect(props.onApprove).toHaveBeenCalledWith(CAROL);
 });
 
+it('copies a nostr:-prefixed link from a plain group-chat bubble\'s ⋯ menu (B12)', () => {
+  // The fixture message id ('m1') isn't valid 64-hex, so the helper takes its bare-id fallback path
+  // — still asserting the bug fix that matters here: EVERY branch is nostr:-prefixed, where the
+  // pre-fix code called nip19.neventEncode directly with no scheme at all.
+  const tree = render(base());
+  act(() => {
+    tree.root.findAll(n => n.props.accessibilityLabel === 'message actions')[0]!.props.onPress();
+  });
+  act(() => {
+    tree.root.findAll(n => n.props.accessibilityLabel === 'copy-link-m1')[0]!.props.onPress();
+  });
+  expect(Clipboard.setString).toHaveBeenCalledWith(expect.stringMatching(/^nostr:/));
+});
+
 it('group chats no longer expose an inline reply affordance', () => {
   // The kind-12 inline reply was removed from group chats (private/broadcast channels get the
   // channel comment section instead). A plain group-chat message shows no reply control.
@@ -203,4 +234,104 @@ it('the Add member button is shown inside the member panel for admins', () => {
     tree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
   });
   expect(tree.root.findAll(n => n.props.accessibilityLabel === 'add-member').length).toBeGreaterThan(0);
+});
+
+// B6: status-pill parity — a broadcast/private-channel message renders BroadcastCard, which owns
+// the SendProgress status pill; GroupView just has to plumb sendStatus/sendReasons/onRetry/onCancel
+// through to it, mirroring ChannelView.
+describe('send-status pill parity (B6)', () => {
+  function broadcastProps(extra: Partial<GroupViewProps> = {}) {
+    return {
+      ...base(),
+      broadcast: true,
+      messages: [{id: 'm1', pubkey: ME, created_at: 1, kind: 9, tags: [], content: 'hello', sig: 's'}] as Event[],
+      ...extra,
+    };
+  }
+
+  it('renders the failed pill + relay reason + Retry/Cancel when sendStatus/sendReasons are provided', () => {
+    const onRetry = jest.fn();
+    const onCancel = jest.fn();
+    const tree = render(broadcastProps({
+      sendStatus: new Map([['m1', 'failed']]),
+      sendReasons: new Map([['m1', 'blocked: rejected']]),
+      onRetry,
+      onCancel,
+    }));
+    const text = allText(tree);
+    expect(text).toContain('failed');
+    expect(text).toContain('blocked: rejected');
+    expect(text).toContain('Retry');
+    expect(text).toContain('Cancel');
+  });
+
+  it('renders no status pill at all when sendStatus is omitted', () => {
+    const tree = render(broadcastProps());
+    expect(allText(tree)).not.toContain('failed');
+  });
+
+  it('Retry/Cancel call back with the message id', () => {
+    const onRetry = jest.fn();
+    const onCancel = jest.fn();
+    const tree = render(broadcastProps({sendStatus: new Map([['m1', 'failed']]), onRetry, onCancel}));
+    // Match the Pressable itself (its `children` prop is the un-rendered <Text>Retry</Text> element)
+    // rather than assuming a fixed parent/child shape inside Pressable's own implementation.
+    const findByLabel = (label: string) =>
+      tree.root.findAll(
+        n => typeof n.props.onPress === 'function' && n.props.children?.props?.children === label,
+      )[0]!;
+    act(() => { findByLabel('Retry').props.onPress(); });
+    expect(onRetry).toHaveBeenCalledWith('m1');
+    act(() => { findByLabel('Cancel').props.onPress(); });
+    expect(onCancel).toHaveBeenCalledWith('m1');
+  });
+});
+
+// B12: the plain-chat bubble path forwards onLookupEvent/onOpenRef into ChatBubble (mapped onto
+// its onLookupEvent/onOpenNostrPost props) so REFERENCED embeds inside DM-style group bubbles work.
+it('maps onLookupEvent/onOpenRef onto the chat bubble for a plain (non-broadcast) group message', () => {
+  mockChatBubbleProps.length = 0;
+  const onLookupEvent = jest.fn(() => null);
+  const onOpenRef = jest.fn();
+  render({...base(), onLookupEvent, onOpenRef});
+  expect(mockChatBubbleProps).toHaveLength(1);
+  expect(mockChatBubbleProps[0]!.onLookupEvent).toBe(onLookupEvent);
+  expect(mockChatBubbleProps[0]!.onOpenNostrPost).toBe(onOpenRef);
+});
+
+// B3: scroll-back pagination hook — onEndReached fires onLoadOlder, guarded against refiring for
+// an unchanged message set within the debounce window.
+describe('onLoadOlder pagination hook (B3)', () => {
+  function findChatList(tree: renderer.ReactTestRenderer) {
+    return tree.root.findAll(n => typeof n.props.onEndReached === 'function' && Array.isArray(n.props.data))[0]!;
+  }
+
+  it('fires onLoadOlder when the list reaches its end', () => {
+    const onLoadOlder = jest.fn();
+    const tree = render({...base(), onLoadOlder});
+    act(() => { findChatList(tree).props.onEndReached(); });
+    expect(onLoadOlder).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not refire for the same message set within the debounce window', () => {
+    const onLoadOlder = jest.fn();
+    const tree = render({...base(), onLoadOlder});
+    act(() => { findChatList(tree).props.onEndReached(); });
+    act(() => { findChatList(tree).props.onEndReached(); });
+    expect(onLoadOlder).toHaveBeenCalledTimes(1);
+  });
+
+  it('is allowed to refire once the message count has grown (a page landed)', () => {
+    const onLoadOlder = jest.fn();
+    const props = {...base(), onLoadOlder};
+    const tree = render(props);
+    act(() => { findChatList(tree).props.onEndReached(); });
+    expect(onLoadOlder).toHaveBeenCalledTimes(1);
+    const grown = [...messages, {id: 'm2', pubkey: BOB, created_at: 2, kind: 9, tags: [['h', 'g1']], content: 'older', sig: 's'} as Event];
+    act(() => {
+      tree.update(<GroupView {...props} messages={grown} />);
+    });
+    act(() => { findChatList(tree).props.onEndReached(); });
+    expect(onLoadOlder).toHaveBeenCalledTimes(2);
+  });
 });

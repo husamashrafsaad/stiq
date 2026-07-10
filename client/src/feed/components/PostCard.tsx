@@ -27,6 +27,7 @@ import {VoicePlayer} from './VoicePlayer';
 import {relTimeShort} from '../../ui/relTime';
 import {shortenNpub} from '../../util/npub';
 import {paragraphAlign, rtlVerticalFix} from '../../ui/textDirection';
+import {withNostrScheme} from '../../channels/savedEmbeds';
 
 function shortNpub(npub: string): string {
   return shortenNpub(npub, {lead: 8, tail: 4, minLen: 16});
@@ -102,7 +103,7 @@ export const PostCard = React.memo(function PostCard({
   useEffect(() => () => { if (copiedTimerRef.current != null) clearTimeout(copiedTimerRef.current); }, []);
 
   const copyLink = (): void => {
-    const uri = item.identifier.startsWith('nostr:') ? item.identifier : `nostr:${item.identifier}`;
+    const uri = withNostrScheme(item.identifier);
     Clipboard.setString(uri);
     setCopied(true);
     setMenuOpen(false);

@@ -13,6 +13,10 @@
  * The trailing accent button is ALWAYS the ↑ send arrow — it never morphs into a mic. Voice has a
  * single home: **Record voice** in the `+` menu (shown whenever the caller passes `onRecordVoice`),
  * so the send button's meaning is unambiguous and the mic lives with the other attach actions.
+ *
+ * Wrapped in `React.forwardRef` exposing the internal `TextInput` — callers that need to
+ * imperatively focus the input (e.g. swipe-to-reply) can attach a ref; existing ref-less callers
+ * are unaffected.
  */
 import React, {useState} from 'react';
 import {
@@ -62,7 +66,7 @@ export interface MessageComposerProps {
   accessibilitySend?: string;
 }
 
-export function MessageComposer({
+export const MessageComposer = React.forwardRef<TextInput, MessageComposerProps>(function MessageComposer({
   value,
   onChangeText,
   onSelectionChange,
@@ -74,7 +78,7 @@ export function MessageComposer({
   onRecordVoice,
   accessibilityInput,
   accessibilitySend = 'send',
-}: MessageComposerProps): React.JSX.Element {
+}: MessageComposerProps, ref): React.JSX.Element {
   const [menuOpen, setMenuOpen] = useState(false);
   const [linkOpen, setLinkOpen] = useState(false);
   const [linkDraft, setLinkDraft] = useState('');
@@ -110,6 +114,7 @@ export function MessageComposer({
           <Text style={s.plusIcon}>＋</Text>
         </Pressable>
         <TextInput
+          ref={ref}
           style={[s.input, inputDir]}
           value={value}
           onChangeText={onChangeText}
@@ -184,7 +189,8 @@ export function MessageComposer({
       </Modal>
     </View>
   );
-}
+});
+MessageComposer.displayName = 'MessageComposer';
 
 const s = StyleSheet.create({
   wrap: {paddingHorizontal: 10, paddingVertical: 8, borderTopWidth: 1, borderTopColor: colors.border},

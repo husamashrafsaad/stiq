@@ -37,22 +37,47 @@ import {DEFAULT_PICTURE_RULES, type PictureRules} from '../../feed/pictureRules'
 import type {DraftStoreApi, DraftLocation} from '../../feed/drafts';
 import {useInProgressDraft} from '../../feed/useInProgressDraft';
 import type {GradientSpec} from '../../media/gradient';
+import type {NostrEventSummary} from '../../ui/NostrLinkPreview';
 
 export interface ConversationViewProps {
   conversation: Conversation;
   selfPubkey: string;
   /** Resolved display name for the peer, if known — shown instead of the shortened npub. */
   peerDisplayName?: string;
-  /** Resolved identity gradient for the peer (else derived from their npub). */
+  /**
+   * Live identity-gradient lookup, called at render time with the peer's hex pubkey (mirrors
+   * InboxList's `getPeerGradient`). Preferred over the static {@link peerGradient} prop below —
+   * a caller that re-resolves gradients as they arrive (identity beacons, profile updates) stays
+   * live instead of freezing whatever gradient was known at mount. Falls back to `peerGradient`,
+   * then to the npub-seed-derived gradient, when it returns undefined.
+   */
+  getPeerGradient?: (pubkeyHex: string) => GradientSpec | undefined;
+  /**
+   * @deprecated Static resolved identity gradient for the peer. Kept only as a fallback for
+   * callers not yet passing {@link getPeerGradient} (a static value can go stale if the peer's
+   * gradient arrives/changes after mount — prefer the live lookup).
+   */
   peerGradient?: GradientSpec;
   /** Send a message; `replyTo` is the shared rumor id of the message being replied to (swipe-to-reply). */
   onSend: (text: string, replyTo?: string) => void;
   /** React to a message by its shared rumor id with an emoji (⋯ → any emoji). */
   onReact?: (targetRumorId: string, emoji: string) => void;
   onBack?: () => void;
+  /** Open the peer's profile — shown as a "View profile" row in the DM detail sheet. Omit to hide it. */
+  onOpenProfile?: () => void;
   /**
-   * Looks up a referenced Nostr event for inline previews. Retained for backward compatibility;
-   * the shared ChatBubble renders message bodies, so this is currently a no-op pass-through.
+   * Resolve a referenced Nostr event (nostr:nevent/note/naddr) for inline embed previews — both the
+   * composer's saved-post picker AND, threaded down through DmRow → DmBubble → ChatBubble → RichText,
+   * the embed card rendered inside a message body. Named to match RichText's own prop exactly so the
+   * whole chain shares one contract.
+   */
+  onLookupEvent?: (id: string) => NostrEventSummary | null;
+  /** Open a quoted post embedded inline in a message body. Threaded to ChatBubble/RichText verbatim. */
+  onOpenNostrPost?: (id: string) => void;
+  /**
+   * @deprecated Superseded by {@link onLookupEvent} (same role, renamed to match RichText's prop
+   * exactly so the embed-lookup contract is identical end-to-end). Kept as a fallback for callers
+   * not yet migrated.
    */
   onGetEvent?: (id: string) => unknown;
   /**
@@ -89,10 +114,14 @@ export function ConversationView({
   conversation,
   selfPubkey,
   peerDisplayName,
-  peerGradient,
+  getPeerGradient,
+  peerGradient: peerGradientProp,
   onSend,
   onReact,
   onBack,
+  onOpenProfile,
+  onLookupEvent,
+  onOpenNostrPost,
   onGetEvent,
   blocked: blockedProp,
   onBlock: onBlockProp,
@@ -108,6 +137,14 @@ export function ConversationView({
   // passed; subscribing to it keeps the footer live in that mode.
   const blockedFromModule = useBlocklist(conversation.peer);
   const blocked = blockedProp ?? blockedFromModule;
+  // Live gradient lookup (No.9): resolved at render time from the peer's hex pubkey, so a gradient
+  // that arrives/changes after mount (identity beacon, profile update) is reflected immediately —
+  // unlike a static prop baked in by the caller at mount. Falls back to the deprecated static
+  // `peerGradient` prop, then (inside GradientAvatar) to the npub-seed-derived gradient.
+  const peerGradient = getPeerGradient?.(conversation.peer) ?? peerGradientProp;
+  // Merge the new RichText-matching lookup with the deprecated `onGetEvent` fallback so callers not
+  // yet migrated keep working; a caller passing both prefers the new prop.
+  const lookupEvent = onLookupEvent ?? (onGetEvent as ((id: string) => NostrEventSummary | null) | undefined);
   const [muted, setMuted] = useState(false);
   const [detailOpen, setDetailOpen] = useState(false);
   // In-conversation search: the DM renders as a full-screen overlay that hides the app's global
@@ -151,7 +188,7 @@ export function ConversationView({
   // The saved posts, shaped for the full editor's embed picker (`+` → Expand to editor).
   const editorEmbeds: FullMessageEditorEmbed[] = useMemo(
     () => saved.map(item => {
-      const summary = onGetEvent?.(item.id) as {name?: string; content?: string} | null | undefined;
+      const summary = lookupEvent?.(item.id);
       return {
         id: item.id,
         pubkey: item.pubkey,
@@ -160,7 +197,7 @@ export function ConversationView({
         snippet: decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim(),
       };
     }),
-    [saved, onGetEvent],
+    [saved, lookupEvent],
   );
   const muteId = dmMuteId(conversation.peer);
 
@@ -231,6 +268,10 @@ export function ConversationView({
 
   const openDetail = (): void => setDetailOpen(true);
   const closeDetail = (): void => setDetailOpen(false);
+  const handleOpenProfile = (): void => {
+    closeDetail();
+    onOpenProfile?.();
+  };
 
   const handleBlock = (): void => {
     closeDetail();
@@ -308,6 +349,10 @@ export function ConversationView({
           maxToRenderPerBatch={8}
           windowSize={11}
           initialNumToRender={12}
+          // #13a: RN's default 'never' makes the ScrollView capture every touch in the capture
+          // phase while the keyboard is up, so SwipeToReply's PanResponder never even starts.
+          // 'handled' lets a row's own responder (swipe-to-reply) claim the gesture first.
+          keyboardShouldPersistTaps="handled"
           renderItem={({item}) => (
             <DmRow
               item={item}
@@ -318,6 +363,8 @@ export function ConversationView({
               onOpenMenu={onReact && !blocked ? openReactMenu : undefined}
               onReactTo={onReact && !blocked ? onReact : undefined}
               onShowReactors={showReactors}
+              onLookupEvent={lookupEvent}
+              onOpenNostrPost={onOpenNostrPost}
             />
           )}
         />
@@ -365,7 +412,7 @@ export function ConversationView({
             ) : (
               <ScrollView style={s.savedList}>
                 {saved.map(item => {
-                  const summary = onGetEvent?.(item.id) as {content?: string; name?: string} | null | undefined;
+                  const summary = lookupEvent?.(item.id);
                   const label = savedEmbedLabel(item);
                   const snippet = decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
                   return (
@@ -453,6 +500,12 @@ export function ConversationView({
               />
             </View>
 
+            {onOpenProfile && (
+              <Pressable style={s.profileRow} onPress={handleOpenProfile} accessibilityLabel="view-profile">
+                <Text style={s.profileLabel}>👤 View profile</Text>
+              </Pressable>
+            )}
+
             {blocked ? (
               <Pressable style={s.dangerRow} onPress={handleUnblock}>
                 <Text style={s.unblockLabel}>Unblock user</Text>
@@ -496,6 +549,8 @@ const DmRow = React.memo(function DmRow({
   onOpenMenu,
   onReactTo,
   onShowReactors,
+  onLookupEvent,
+  onOpenNostrPost,
 }: {
   item: DirectMessage;
   mine: boolean;
@@ -506,6 +561,9 @@ const DmRow = React.memo(function DmRow({
   onOpenMenu?: (msg: DirectMessage) => void;
   onReactTo?: (targetRumorId: string, emoji: string) => void;
   onShowReactors?: (msg: DirectMessage) => void;
+  /** #12 — resolve/open a nostr: embed referenced inline in the message body. Same names as RichText. */
+  onLookupEvent?: (id: string) => NostrEventSummary | null;
+  onOpenNostrPost?: (id: string) => void;
 }): React.JSX.Element {
   const quote = item.replyTo ? (
     <QuotedReply
@@ -523,6 +581,8 @@ const DmRow = React.memo(function DmRow({
       onMenu={onOpenMenu ? () => onOpenMenu(item) : undefined}
       onReact={onReactTo ? emoji => onReactTo(item.rumorId, emoji) : undefined}
       onShowReactors={onShowReactors && item.reactions?.length ? () => onShowReactors(item) : undefined}
+      onLookupEvent={onLookupEvent}
+      onOpenNostrPost={onOpenNostrPost}
     />
   );
 });
@@ -539,6 +599,8 @@ const DmBubble = React.memo(function DmBubble({
   onMenu,
   onReact,
   onShowReactors,
+  onLookupEvent,
+  onOpenNostrPost,
 }: {
   item: DirectMessage;
   mine: boolean;
@@ -547,6 +609,8 @@ const DmBubble = React.memo(function DmBubble({
   onMenu?: () => void;
   onReact?: (emoji: string) => void;
   onShowReactors?: () => void;
+  onLookupEvent?: (id: string) => NostrEventSummary | null;
+  onOpenNostrPost?: (id: string) => void;
 }): React.JSX.Element {
   const statusIcon =
     item.status === 'sending' ? '·' :
@@ -563,6 +627,8 @@ const DmBubble = React.memo(function DmBubble({
           reactions={item.reactions}
           onReactEmoji={onReact}
           onShowReactors={onShowReactors}
+          onLookupEvent={onLookupEvent}
+          onOpenNostrPost={onOpenNostrPost}
         />
         {mine && statusIcon ? (
           <Text style={[s.status, item.status === 'failed' && s.statusFailed]}>{statusIcon}</Text>
@@ -610,6 +676,13 @@ function Composer({
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [pictureOpen, setPictureOpen] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
+  // #13b: swipe-to-reply set `replyingTo` but nothing ever opened the keyboard — focus the
+  // composer's input imperatively whenever a reply target is set (mirrors Telegram/every other
+  // messenger's swipe-to-reply UX).
+  const inputRef = useRef<TextInput>(null);
+  useEffect(() => {
+    if (replyingTo) inputRef.current?.focus();
+  }, [replyingTo]);
 
   // Restore the persisted in-progress draft once on mount.
   useEffect(() => {
@@ -642,6 +715,7 @@ function Composer({
         </View>
       )}
       <MessageComposer
+        ref={inputRef}
         value={draft}
         onChangeText={v => { setDraft(v); slot.persist(v); }}
         placeholder="Message…"
@@ -822,6 +896,16 @@ const s = StyleSheet.create({
     paddingHorizontal: 14,
   },
   muteLabel: {fontSize: 14, color: colors.textPrimary},
+  // "View profile" row (No.10) — structured like muteRow/dangerRow (same card, radius, padding).
+  profileRow: {
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 12,
+    paddingVertical: space.md,
+    paddingHorizontal: 14,
+  },
+  profileLabel: {fontSize: 14, fontWeight: weight.semibold, color: colors.textPrimary},
   dangerRow: {
     backgroundColor: colors.surfaceAlt,
     borderWidth: 1,

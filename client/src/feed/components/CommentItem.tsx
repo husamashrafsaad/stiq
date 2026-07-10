@@ -8,7 +8,6 @@
 import React, {useState} from 'react';
 import {Modal, Pressable, StyleSheet, Text, View} from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
-import * as nip19 from 'nostr-tools/nip19';
 import type {CommentNode} from '../thread';
 import {colors} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
@@ -20,6 +19,7 @@ import {gradientSpecEqual, type GradientSpec} from '../../media/gradient';
 import type {NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {relTime} from '../../ui/relTime';
 import {safeNpubEncode, shortenNpub} from '../../util/npub';
+import {nostrLinkForNote} from '../../channels/savedEmbeds';
 
 function relativeTime(ts: number): string {
   return relTime(ts, 'short-days');
@@ -90,8 +90,7 @@ export const CommentItem = React.memo(function CommentItem({
   const long = node.event.content.length > READ_MORE_CHARS;
 
   const copyLink = (): void => {
-    try { Clipboard.setString(`nostr:${nip19.noteEncode(node.event.id)}`); }
-    catch { /* malformed id — ignore */ }
+    Clipboard.setString(nostrLinkForNote(node.event.id));
     setMenuOpen(false);
   };
 

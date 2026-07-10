@@ -4,7 +4,12 @@ import {
   saveEmbed,
   removeEmbed,
   isEmbedSaved,
+  withNostrScheme,
+  nostrLinkForEvent,
+  nostrLinkForNote,
+  savedEmbedUri,
 } from './savedEmbeds';
+import * as nip19 from 'nostr-tools/nip19';
 
 // In-memory AsyncStorage mock (the module persists JSON under one key), with a `mockFailNextWrite`
 // switch (names prefixed with `mock` are the one out-of-scope reference jest allows in a factory)
@@ -68,5 +73,56 @@ describe('savedEmbedLabel', () => {
     expect(savedEmbedLabel({kind: 1111})).toBe('REFERENCED COMMENT');
     expect(savedEmbedLabel({kind: 1})).toBe('REFERENCED POST');
     expect(savedEmbedLabel({})).toBe('REFERENCED POST');
+  });
+});
+
+// B12: the canonical nostr: link helpers — every "copy link" call site (BroadcastCard, GroupView,
+// PostCard, CommentItem) routes through these so a shared post always carries the `nostr:` scheme
+// prefix every embed detector (RichText's EMBED_RE, MessageBody's CONTENT_RE) requires.
+const ID = 'a'.repeat(64);
+const AUTHOR = 'b'.repeat(64);
+
+describe('withNostrScheme', () => {
+  it('prefixes an unprefixed identifier', () => {
+    expect(withNostrScheme('nevent1xyz')).toBe('nostr:nevent1xyz');
+  });
+
+  it('is idempotent on an already-prefixed identifier', () => {
+    expect(withNostrScheme('nostr:nevent1xyz')).toBe('nostr:nevent1xyz');
+  });
+});
+
+describe('nostrLinkForEvent', () => {
+  it('returns a nostr:nevent… link carrying the author hint', () => {
+    const uri = nostrLinkForEvent({id: ID, author: AUTHOR});
+    expect(uri.startsWith('nostr:nevent1')).toBe(true);
+    const decoded = nip19.decode(uri.replace(/^nostr:/, ''));
+    expect(decoded.type).toBe('nevent');
+    expect((decoded.data as {id: string; author?: string}).id).toBe(ID);
+    expect((decoded.data as {id: string; author?: string}).author).toBe(AUTHOR);
+  });
+
+  it('falls back to a bare nostr:<id> when nevent encoding throws', () => {
+    expect(nostrLinkForEvent({id: 'not-hex', author: 'also-not-hex'})).toBe('nostr:not-hex');
+  });
+});
+
+describe('nostrLinkForNote', () => {
+  it('returns a nostr:note… link with no author hint', () => {
+    const uri = nostrLinkForNote(ID);
+    expect(uri.startsWith('nostr:note1')).toBe(true);
+    const decoded = nip19.decode(uri.replace(/^nostr:/, ''));
+    expect(decoded.type).toBe('note');
+    expect(decoded.data).toBe(ID);
+  });
+
+  it('falls back to a bare nostr:<id> when note encoding throws', () => {
+    expect(nostrLinkForNote('not-hex')).toBe('nostr:not-hex');
+  });
+});
+
+describe('savedEmbedUri (routes through nostrLinkForEvent)', () => {
+  it('produces the identical nostr:nevent… shape', () => {
+    expect(savedEmbedUri({id: ID, pubkey: AUTHOR})).toBe(nostrLinkForEvent({id: ID, author: AUTHOR}));
   });
 });

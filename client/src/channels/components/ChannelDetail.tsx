@@ -15,7 +15,7 @@ import React, {useEffect, useRef, useState} from 'react';
 import {Alert, Pressable, ScrollView, Share, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
 import {chMuteId, isSourceMuted, toggleMute} from '../../notifications/notifications';
 import * as nip19 from 'nostr-tools/nip19';
-import {shortenNpub} from '../../util/npub';
+import {safeNpubEncode, shortenNpub} from '../../util/npub';
 import type {Channel, ChannelMetadata} from '../channels';
 import {buildInviteLink} from '../invite';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
@@ -287,7 +287,7 @@ export function ChannelDetail({
           </Text>
           <View style={[s.roster, s.adminRoster]}>
             <View style={s.memberRow}>
-              <GradientAvatar gradient={channel.gradient} seed={channel.owner} size={32} shape="circle" style={s.memberAvatar} />
+              <GradientAvatar gradient={channel.gradient} seed={safeNpubEncode(channel.owner)} size={32} shape="circle" style={s.memberAvatar} />
               <View style={s.memberText}>
                 <Text style={s.memberName} numberOfLines={1}>{shortNpub(channel.owner)}</Text>
               </View>
@@ -295,7 +295,7 @@ export function ChannelDetail({
             </View>
             {admins.map(pk => (
               <View key={pk} style={s.memberRow}>
-                <GradientAvatar seed={pk} size={32} shape="circle" style={s.memberAvatar} />
+                <GradientAvatar seed={safeNpubEncode(pk)} size={32} shape="circle" style={s.memberAvatar} />
                 <View style={s.memberText}>
                   <Text style={s.memberName} numberOfLines={1}>{shortNpub(pk)}</Text>
                 </View>
@@ -336,7 +336,7 @@ export function ChannelDetail({
                   key={mb.pubkey}
                   style={s.memberRow}
                   onPress={onOpenOwner ? () => onOpenOwner(mb.pubkey) : undefined}>
-                  <GradientAvatar gradient={mb.gradient} seed={mb.pubkey} size={32} shape="circle" style={s.memberAvatar} />
+                  <GradientAvatar gradient={mb.gradient} seed={safeNpubEncode(mb.pubkey)} size={32} shape="circle" style={s.memberAvatar} />
                   <View style={s.memberText}>
                     <Text style={s.memberName} numberOfLines={1}>{mb.name || shortNpub(mb.pubkey)}</Text>
                     <Text style={s.memberNpub} numberOfLines={1}>{shortNpub(mb.pubkey)}</Text>

@@ -39,7 +39,6 @@ import type {GradientSpec} from '../../media/gradient';
 import type {DraftStoreApi, DraftLocation} from '../../feed/drafts';
 import {useInProgressDraft} from '../../feed/useInProgressDraft';
 import type {PostInteractions} from '../interactions';
-import * as nip19 from 'nostr-tools/nip19';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 import {tallyEmojiReactions, type EmojiTally} from '../reactions';
 import {
@@ -47,6 +46,7 @@ import {
   listSavedEmbeds,
   saveEmbed,
   removeEmbed,
+  nostrLinkForEvent,
   type SavedEmbed,
 } from '../savedEmbeds';
 import {ChannelComposer, SpaceHeader, SpaceBackButton, StatusPill, referencedLabel} from './primitives';
@@ -72,6 +72,8 @@ export interface ChannelViewProps {
   /** §9: back control merged into the header row (the top chrome is hidden on sub-screens). */
   onBack?: () => void;
   sendStatus?: ReadonlyMap<string, SendStatus>;
+  /** Relay's rejection reason per message id (shown as muted subtext under "failed"; parity with GroupView). */
+  sendReasons?: ReadonlyMap<string, string>;
   onRetry?: (eventId: string) => void;
   onCancel?: (eventId: string) => void;
   onGetEvent?: (id: string) => NostrEventSummary | null;
@@ -124,6 +126,8 @@ export interface ChannelViewProps {
   picturesSpentBytes?: number;
   /** Persists the in-progress broadcast so an unsent draft is restored on reopen (No.7). */
   draftStore?: DraftStoreApi;
+  /** Scroll-back pagination: fetch older broadcasts (fires near the bottom/oldest end of the list). */
+  onLoadOlder?: () => void;
 }
 
 
@@ -140,6 +144,7 @@ export function ChannelView({
   onOpenDetail,
   onBack,
   sendStatus,
+  sendReasons,
   onRetry,
   onCancel,
   onGetEvent,
@@ -166,6 +171,7 @@ export function ChannelView({
   pictureRules,
   picturesSpentBytes,
   draftStore,
+  onLoadOlder,
 }: ChannelViewProps): React.JSX.Element {
   const [pinnedExpanded, setPinnedExpanded] = useState(false);
   const [draft, setDraft] = useState('');
@@ -236,9 +242,7 @@ export function ChannelView({
   };
   // Tap a saved item → append its nostr:nevent reference to the draft (renders as a REFERENCED card).
   const embedSaved = (item: SavedEmbed): void => {
-    let uri: string;
-    try { uri = `nostr:${nip19.neventEncode({id: item.id, author: item.pubkey})}`; }
-    catch { uri = `nostr:${item.id}`; }
+    const uri = nostrLinkForEvent({id: item.id, author: item.pubkey});
     setDraft(prev => (prev.trim() ? `${prev.trimEnd()}\n${uri}` : uri));
     setSavedSheetOpen(false);
   };
@@ -321,6 +325,20 @@ export function ChannelView({
   const scrollToLatest = (): void => {
     listRef.current?.scrollToOffset({offset: 0, animated: true});
   };
+
+  // Scroll-back pagination (No.3): fire onLoadOlder near the list's older (bottom) end, with a
+  // simple re-entrancy guard — don't refire within 1.5s of the last call UNLESS the message count
+  // has since grown (a page actually landed), so a fling doesn't spam repeated fetches for one gesture.
+  const loadOlderGuardRef = useRef({lastCalledAt: 0, lastLength: messages.length});
+  const handleEndReached = useCallback(() => {
+    if (!onLoadOlder) return;
+    const guard = loadOlderGuardRef.current;
+    const now = Date.now();
+    if (now - guard.lastCalledAt < 1500 && messages.length === guard.lastLength) return;
+    guard.lastCalledAt = now;
+    guard.lastLength = messages.length;
+    onLoadOlder();
+  }, [onLoadOlder, messages.length]);
 
   // Open community (Channels 2.0 §7): a public channel with more than one voice. It's discoverable +
   // joinable like a public channel, but admins (not only the owner) post and every post carries its
@@ -479,6 +497,7 @@ export function ChannelView({
           authorGradient={isOpen ? getAuthorGradient?.(item.pubkey) : undefined}
           authorTrailing={isOpen && adminSet.has(item.pubkey) ? <Text style={s.adminBadge}>ADMIN</Text> : undefined}
           status={sendStatus?.get(item.id)}
+          reason={sendReasons?.get(item.id)}
           onRetry={onRetry ? row.onRetry : undefined}
           onCancel={onCancel ? row.onCancel : undefined}
           reactionEmojis={reactionEmojis}
@@ -517,11 +536,11 @@ export function ChannelView({
     // costs nothing.
     [
       getMessageInteractions, isOpen, getAuthorName, getAuthorGradient, adminSet, sendStatus,
-      onRetry, onCancel, reactionEmojis, reactionTallies, onReactToMessage, isOwner, commentCounts,
-      onGetChannelThread, onPostChannelComment, canModerate, onModerate, onGetEvent, onOpenRef,
-      onOpenMessage, currentUserPubkey, onEditMessage, pinnedMessageId, onSetPinned, pinnedExpanded,
-      onEnableReplies, onOpenPromoted, promotedCounts, onMuteAuthor, onReportMessage, togglePinExpand,
-      getRowHandlers,
+      sendReasons, onRetry, onCancel, reactionEmojis, reactionTallies, onReactToMessage, isOwner,
+      commentCounts, onGetChannelThread, onPostChannelComment, canModerate, onModerate, onGetEvent,
+      onOpenRef, onOpenMessage, currentUserPubkey, onEditMessage, pinnedMessageId, onSetPinned,
+      pinnedExpanded, onEnableReplies, onOpenPromoted, promotedCounts, onMuteAuthor, onReportMessage,
+      togglePinExpand, getRowHandlers,
     ],
   );
 
@@ -571,6 +590,8 @@ export function ChannelView({
             windowSize={11}
             initialNumToRender={10}
             onContentSizeChange={() => setInitialScrollDone(true)}
+            onEndReached={handleEndReached}
+            onEndReachedThreshold={0.3}
             renderItem={renderCard}
           />
           <JumpButton visible={showJump} direction="up" onPress={scrollToLatest} />

@@ -54,13 +54,41 @@ export function isEmbedSaved(id: string): boolean {
 }
 
 /**
+ * Guarantee the `nostr:` scheme prefix on an already bech32-encoded identifier (nevent/naddr/note/
+ * npub/…). Idempotent — a caller that already prefixed it (e.g. a feed item's pre-computed
+ * identifier) gets the same string back, so this is safe to apply defensively at every call site.
+ */
+export function withNostrScheme(identifier: string): string {
+  return identifier.startsWith('nostr:') ? identifier : `nostr:${identifier}`;
+}
+
+/**
+ * The canonical `nostr:nevent…` link for an event (id + author hint) — the ONE formatting path
+ * every "copy link"/"embed" action routes through, so a shared post reads identically regardless of
+ * which card, bubble, or menu produced it. Falls back to a bare `nostr:<id>` if nevent encoding
+ * throws (a valid event id practically never does).
+ */
+export function nostrLinkForEvent(item: {id: string; author: string}): string {
+  try { return withNostrScheme(nip19.neventEncode({id: item.id, author: item.author})); }
+  catch { return withNostrScheme(item.id); }
+}
+
+/**
+ * The canonical `nostr:note…` link for a bare event reference (no author hint available) — used
+ * where only an id is known (e.g. a comment's copy-link).
+ */
+export function nostrLinkForNote(id: string): string {
+  try { return withNostrScheme(nip19.noteEncode(id)); }
+  catch { return withNostrScheme(id); }
+}
+
+/**
  * The `nostr:nevent…` URI for a saved reference — appended to a draft, it renders as a REFERENCED
  * card (via NostrLinkPreview). Falls back to a bare `nostr:<id>` if nevent encoding throws. Shared by
  * every composer surface so "embed a post" behaves identically in channels, groups, DMs, and comments.
  */
 export function savedEmbedUri(item: Pick<SavedEmbed, 'id' | 'pubkey'>): string {
-  try { return `nostr:${nip19.neventEncode({id: item.id, author: item.pubkey})}`; }
-  catch { return `nostr:${item.id}`; }
+  return nostrLinkForEvent({id: item.id, author: item.pubkey});
 }
 
 /** Uppercase row label for a saved reference (REFERENCED COMMENT for kind-1111, else REFERENCED POST). */

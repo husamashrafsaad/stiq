@@ -24,6 +24,7 @@ import type {Event} from 'nostr-tools/pure';
 import * as nip19 from 'nostr-tools/nip19';
 import type {GroupMeta} from '../groups';
 import type {PostInteractions} from '../interactions';
+import type {SendStatus} from '../../nostr/outbox';
 import type {GradientSpec} from '../../media/gradient';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
@@ -37,7 +38,7 @@ import {BroadcastCard} from './BroadcastCard';
 import {ChannelEditorModal, type ChannelEditorEmbed} from './ChannelEditorModal';
 import {EditChannelModal} from './EditChannelModal';
 import {DEFAULT_SPACE_REACTIONS} from '../spaceRules';
-import {ensureSavedEmbedsLoaded, listSavedEmbeds, saveEmbed, removeEmbed, type SavedEmbed} from '../savedEmbeds';
+import {ensureSavedEmbedsLoaded, listSavedEmbeds, saveEmbed, removeEmbed, nostrLinkForEvent, type SavedEmbed} from '../savedEmbeds';
 
 /** Stable fallback reaction set (shared default palette) — a module constant so it never changes
  * identity across renders (keeps the reaction-tally useMemo dependencies stable). */
@@ -104,6 +105,12 @@ export interface GroupViewProps {
   /** Send a group chat message; `replyTo` quotes a parent message (swipe-to-reply). */
   onPostChat: (text: string, replyTo?: string) => void;
   onReply?: (parentId: string, text: string) => void;
+  /** Optimistic send status for broadcast/private-channel posts (parity with ChannelView). */
+  sendStatus?: ReadonlyMap<string, SendStatus>;
+  /** Relay's rejection reason per message id (shown as muted subtext under "failed"). */
+  sendReasons?: ReadonlyMap<string, string>;
+  onRetry?: (eventId: string) => void;
+  onCancel?: (eventId: string) => void;
   /** Open a member's profile (tapping a member in the info sheet). */
   onOpenMember?: (pubkey: string) => void;
   /** Resolve a member's display name (else a shortened npub is shown). */
@@ -147,6 +154,8 @@ export interface GroupViewProps {
   onOpenRef?: (id: string) => void;
   /** Persists the in-progress message so an unsent draft is restored on reopen (No.7). */
   draftStore?: DraftStoreApi;
+  /** Scroll-back pagination: fetch older messages (fires near the top/oldest end of the list). */
+  onLoadOlder?: () => void;
   onBack: () => void;
 }
 
@@ -245,6 +254,10 @@ const MessageItem = React.memo(function MessageItem({
   onTogglePin,
   pinnedExpanded,
   onTogglePinExpand,
+  status,
+  reason,
+  onRetry,
+  onCancel,
 }: {
   item: Event;
   adminSet: Set<string>;
@@ -292,6 +305,12 @@ const MessageItem = React.memo(function MessageItem({
   pinnedExpanded?: boolean;
   /** Toggle the pinned-bar expand/collapse. */
   onTogglePinExpand?: () => void;
+  /** Optimistic send status (broadcast/private-channel posts only; parity with ChannelView). */
+  status?: SendStatus;
+  /** Relay's rejection reason (shown as muted subtext under "failed"). */
+  reason?: string;
+  onRetry?: () => void;
+  onCancel?: () => void;
 }): React.JSX.Element {
   const [menuOpen, setMenuOpen] = useState(false);
   const author = (pk: string): string =>
@@ -312,6 +331,10 @@ const MessageItem = React.memo(function MessageItem({
           authorName={name}
           authorGradient={getAuthorGradient?.(item.pubkey)}
           authorTrailing={adminSet.has(item.pubkey) ? <Text style={s.adminBadgeSm}>ADMIN</Text> : undefined}
+          status={status}
+          reason={reason}
+          onRetry={onRetry}
+          onCancel={onCancel}
           reactionEmojis={reactionEmojis}
           reactions={reactions}
           onReact={onReactEmoji ? emoji => onReactEmoji(item.id, item.pubkey, emoji) : undefined}
@@ -341,10 +364,8 @@ const MessageItem = React.memo(function MessageItem({
 
   // Group chat: a left/right bubble with a minimal ⋯ (copy link only — no replies).
   const copyLink = (): void => {
-    try {
-      Clipboard.setString(nip19.neventEncode({id: item.id, author: item.pubkey}));
-      Alert.alert('Link copied');
-    } catch { /* a valid id can't realistically fail to encode */ }
+    Clipboard.setString(nostrLinkForEvent({id: item.id, author: item.pubkey}));
+    Alert.alert('Link copied');
     setMenuOpen(false);
   };
   return (
@@ -360,6 +381,8 @@ const MessageItem = React.memo(function MessageItem({
         reactions={bubbleReactions}
         onReactEmoji={onReactEmoji ? emoji => onReactEmoji(item.id, item.pubkey, emoji) : undefined}
         onShowReactors={onShowReactors}
+        onLookupEvent={onLookupEvent}
+        onOpenNostrPost={onOpenRef}
       />
       <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
         <Pressable style={s.actionBackdrop} onPress={() => setMenuOpen(false)} />
@@ -403,6 +426,10 @@ const MessageItem = React.memo(function MessageItem({
     prev.promotedReplyCount === next.promotedReplyCount &&
     prev.isPinned === next.isPinned &&
     prev.pinnedExpanded === next.pinnedExpanded &&
+    prev.status === next.status &&
+    prev.reason === next.reason &&
+    prev.onRetry === next.onRetry &&
+    prev.onCancel === next.onCancel &&
     (prev.interactions?.comments ?? false) === (next.interactions?.comments ?? false) &&
     (prev.interactions?.reactions ?? false) === (next.interactions?.reactions ?? false) &&
     prev.adminSet.has(prev.item.pubkey) === next.adminSet.has(next.item.pubkey) &&
@@ -437,7 +464,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     onGetChannelThread, onPostChannelComment, onGetReactionsByTarget, onReactWithEmoji,
     getAuthorGradient, onEditGroupMessage, onLookupEvent, onOpenRef, onEnableReplies, onOpenPromoted,
     getFeedReplyCount, allowVoice, pictureRules, picturesSpentBytes, pinnedMessageId, onSetPinned, onSaveReactions,
-    draftStore,
+    sendStatus, sendReasons, onRetry, onCancel, draftStore, onLoadOlder,
   } = props;
   // Type is fixed at creation. Derive the human label, avatar shape, and join model from the flags:
   //   private + broadcast  = Private channel (members read, admins post; join by invite OR request)
@@ -589,9 +616,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
       });
   };
   const embedSaved = (it: SavedEmbed): void => {
-    let uri: string;
-    try { uri = `nostr:${nip19.neventEncode({id: it.id, author: it.pubkey})}`; }
-    catch { uri = `nostr:${it.id}`; }
+    const uri = nostrLinkForEvent({id: it.id, author: it.pubkey});
     setDraft(prev => (prev.trim() ? `${prev.trimEnd()}\n${uri}` : uri));
     setSavedSheetOpen(false);
   };
@@ -605,6 +630,20 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   };
   const startEdit = (id: string, content: string): void => { setEditingId(id); setDraft(decodeNameHeader(content).text); };
   const cancelEdit = (): void => { setEditingId(null); setDraft(''); };
+
+  // Scroll-back pagination (No.3): fire onLoadOlder near the list's older end, with a simple
+  // re-entrancy guard — don't refire within 1.5s of the last call UNLESS the message count has
+  // since grown (a page actually landed), so a fling doesn't spam repeated fetches for one gesture.
+  const loadOlderGuardRef = useRef({lastCalledAt: 0, lastLength: messages.length});
+  const handleEndReached = useCallback(() => {
+    if (!onLoadOlder) return;
+    const guard = loadOlderGuardRef.current;
+    const now = Date.now();
+    if (now - guard.lastCalledAt < 1500 && messages.length === guard.lastLength) return;
+    guard.lastCalledAt = now;
+    guard.lastLength = messages.length;
+    onLoadOlder();
+  }, [onLoadOlder, messages.length]);
 
   // In-progress message autosave (No.7): an unsent draft persists per group/broadcast and is restored
   // on reopen. The slot holds only the NEW message — never an edit-in-progress (gated on !editingId).
@@ -664,11 +703,11 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   // goes stale even though the closures themselves are never recreated for a row's lifetime.
   const msgHandlersRef = useRef({
     byId, beginReply, handleSaveEmbed, bubbleTallies, setReactorsSheet,
-    onSetPinned, pinnedMessageId, startEdit,
+    onSetPinned, pinnedMessageId, startEdit, onRetry, onCancel,
   });
   msgHandlersRef.current = {
     byId, beginReply, handleSaveEmbed, bubbleTallies, setReactorsSheet,
-    onSetPinned, pinnedMessageId, startEdit,
+    onSetPinned, pinnedMessageId, startEdit, onRetry, onCancel,
   };
   // `onStartEdit` is shared by every row (not per-message), so it gets one permanently-stable
   // wrapper instead of a per-row cache entry — it always calls through to the current `startEdit`.
@@ -684,6 +723,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     onSaveToEmbed: () => void;
     onShowReactors: () => void;
     onTogglePin: () => void;
+    onRetryMessage: () => void;
+    onCancelMessage: () => void;
   }
   const rowHandlersRef = useRef(new Map<string, RowHandlers>());
   // useCallback (empty deps) so getRowHandlers itself has a permanently-stable identity — it's a
@@ -711,6 +752,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         const h = msgHandlersRef.current;
         h.onSetPinned?.(id === h.pinnedMessageId ? null : id);
       },
+      onRetryMessage: () => msgHandlersRef.current.onRetry?.(id),
+      onCancelMessage: () => msgHandlersRef.current.onCancel?.(id),
     };
     rowHandlersRef.current.set(id, row);
     return row;
@@ -784,6 +827,10 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
           onTogglePin={isAdmin && onSetPinned ? row.onTogglePin : undefined}
           pinnedExpanded={pinnedExpanded}
           onTogglePinExpand={togglePinExpand}
+          status={sendStatus?.get(item.id)}
+          reason={sendReasons?.get(item.id)}
+          onRetry={onRetry ? row.onRetryMessage : undefined}
+          onCancel={onCancel ? row.onCancelMessage : undefined}
         />
       );
     },
@@ -797,7 +844,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
       commentCounts, onGetChannelThread, onPostChannelComment, onGetDisplayName, getAuthorGradient,
       onLookupEvent, onOpenRef, stableStartEdit, onEditGroupMessage, isMember, isPrivate,
       onEnableReplies, onOpenPromoted, promotedCounts, pinnedMessageId, onSetPinned, pinnedExpanded,
-      togglePinExpand, getRowHandlers,
+      togglePinExpand, getRowHandlers, sendStatus, sendReasons, onRetry, onCancel,
     ],
   );
 
@@ -990,6 +1037,11 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         windowSize={11}
         initialNumToRender={10}
         onContentSizeChange={() => { if (!channelFeed) listRef.current?.scrollToEnd({animated: false}); }}
+        onEndReached={handleEndReached}
+        onEndReachedThreshold={0.3}
+        // A tap on a link chip / REFERENCED card must register even while the composer keyboard is
+        // still up (parity with the DM chat list) — without this the first tap only dismisses it.
+        keyboardShouldPersistTaps="handled"
         ListEmptyComponent={<Text style={s.empty}>No messages yet.</Text>}
         renderItem={renderRow}
       />
