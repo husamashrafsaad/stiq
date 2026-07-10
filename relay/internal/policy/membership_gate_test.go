@@ -426,3 +426,36 @@ func TestHolderProofCapsProofOrTokenCount(t *testing.T) {
 		t.Errorf("expected holder_proof_invalid (proof-count cap), got %q", msg)
 	}
 }
+
+// ---------------------------------------------------------------------------------------------
+// P4 double-spend witness (kind 1986) admission.
+//
+// A witness is a normal member-signed advisory event carrying NO token (contracts.KIND_SPEND_WITNESS
+// on the client; it is in config.DefaultAllowedKinds so the relay accepts it). It rides the SAME
+// bound-member path as a moderation report: hasToken=false → not a blindContentKind → IsBound → kind
+// in the allow-list → admit. Its self-verification is a CLIENT concern (blind/spendWitness.ts
+// re-derives the conflict before hiding anything), so the relay grants it no trust and only needs to
+// store/serve it — admission from a member, rejection from a non-member, is all that is under test.
+//
+// GroupGuard (the next hook) never catches 1986 either: it is not IsStateKind / IsManagementKind /
+// IsChatKind and is not a kind-7 reaction, so its switch falls to `default: admit`.
+const kindSpendWitness = 1986
+
+func TestSpendWitnessAdmittedFromBoundMemberRejectedFromNonMember(t *testing.T) {
+	sk := testIssuer(t)
+	store := membership.NewMemStore()
+	if err := store.Bind("witness-member-cred", "member"); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	m := NewMembership([]*rsa.PublicKey{&sk.PublicKey}, store, []int{1, kindSpendWitness}, 8, 0)
+
+	// A bound member's tokenless kind-1986 witness is admitted (bound-member path, exactly like a report).
+	if reject, msg := m.RejectEvent(context.Background(), tokenless(kindSpendWitness, "member")); reject {
+		t.Fatalf("a bound member's double-spend witness (kind %d) must be admitted: %s", kindSpendWitness, msg)
+	}
+	// A non-member's identical witness is rejected — the anti-abuse signal must stay member-signed, so a
+	// stranger cannot flood forged witnesses onto the firehose.
+	if reject, msg := m.RejectEvent(context.Background(), tokenless(kindSpendWitness, "stranger")); !reject {
+		t.Fatalf("a non-member's double-spend witness must be rejected, got admit (msg=%q)", msg)
+	}
+}

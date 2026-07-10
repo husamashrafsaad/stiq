@@ -41,7 +41,9 @@ import {runTokenDraw} from '../blind/drawExchange';
 import {runReadUnlock} from '../blind/readUnlock';
 import {setBytesPerToken} from '../blind/tokenCost';
 import {currentEpoch} from '../blind/protocol';
-import {FEED_STORE_READ_KINDS} from '../contracts';
+import {detectDoubleSpends} from '../blind/doubleSpend';
+import {buildSpendWitness, parseSpendWitness, verifySpendWitness} from '../blind/spendWitness';
+import {FEED_STORE_READ_KINDS, KIND_SPEND_WITNESS, KIND_VOICE_MESSAGE} from '../contracts';
 import {RealBlindRsa} from '../onboarding/blindrsaReal';
 import type {RelaySocket} from '../nostr/socket';
 import {
@@ -5304,6 +5306,110 @@ export class AppRuntime {
   /** Call when the cache changes (e.g. RelayClient.onEvent) to refresh the feed. */
   notifyStoreChanged(): void {
     this.emitDeferred();
+    // P4 publish-on-detect rides the SAME store-change reaction that recomputes the feed, debounced
+    // on its own timer so a cold-start firehose coalesces into one scan (see scheduleWitnessScan).
+    this.scheduleWitnessScan();
+  }
+
+  // ── P4 double-spend witnesses (publish-on-detect + consume-verify) ──────────────────────────────
+  // The LOCAL detector (buildModeratedFeed → detectDoubleSpends) is the SOLE authority for hiding a
+  // double-spend loser; a witness never hides anything directly (verify-never-trust is structural).
+  // Publishing exists only to SHARE the signal so a mirror/client holding just one side of a conflict
+  // can id-fetch the other and let ITS local detector act. Session-scoped guard: each token-id is
+  // witnessed at most once per run — the durable witness is already on the relay/feed after that, and
+  // the local detector hides losers from the store regardless, so we never re-emit.
+  private _witnessedTokens = new Set<string>();
+  private _witnessScanTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /**
+   * Debounced publish-on-detect trigger. Coalesces a relay burst into a single scan at the feed-
+   * refresh cadence (RELAY_EMIT_THROTTLE_MS), so the firehose doesn't re-scan per event. The scan
+   * itself is cheap after the first pass: validSpentTokenIds memoizes its per-event crypto (WeakMap),
+   * which buildModeratedFeed already warmed over the same events, so this only rebuilds the bucket map.
+   */
+  private scheduleWitnessScan(): void {
+    if (this._witnessScanTimer !== undefined) return;
+    this._witnessScanTimer = setTimeout(() => {
+      this._witnessScanTimer = undefined;
+      void this.publishNewSpendWitnesses();
+    }, AppRuntime.RELAY_EMIT_THROTTLE_MS);
+    // Don't let this off-critical-path timer keep the process alive (mirrors scheduleScorePass).
+    (this._witnessScanTimer as unknown as {unref?: () => void}).unref?.();
+  }
+
+  /**
+   * The feed post set the double-spend detector scans — the SAME kinds buildModeratedFeed renders
+   * (Post/Article/Poll/Voice, excluding hybrid kind-1 'stiq-comment' notes). Article de-dup by
+   * coordinate is intentionally NOT applied: a double-spend split is re-derived from the raw events
+   * on every client (and by verifySpendWitness over just the named pair), so scanning the un-deduped
+   * set here only ever surfaces MORE conflicts to share — it can never cause an honest post to hide,
+   * since a valid second spend still requires the holder's own proof.
+   */
+  private doubleSpendPostSet(): Event[] {
+    return this.deps.store
+      .query({kinds: [Kind.Post, Kind.Article, Kind.Poll, KIND_VOICE_MESSAGE]})
+      .filter(ev => !isStiqComment(ev));
+  }
+
+  /**
+   * PUBLISH-ON-DETECT: scan the current feed post set for holder double-spends and broadcast one
+   * signed {@link buildSpendWitness} per loser of each NEW conflict (a token-id not yet witnessed this
+   * session). Signed with the bound member's real key via the SAME identity-signed publish path that
+   * moderation reports use (identity.sign → publishOptimistic), so it is attributable and rides the
+   * feed firehose. Runs OUTSIDE _cachedBuildFeed (which must stay side-effect-free) — this is the only
+   * place a witness is minted. A witness carries NO trust: every consumer (including us) re-derives the
+   * conflict locally before hiding, so publishing a wrong one hides nothing anywhere.
+   */
+  private async publishNewSpendWitnesses(): Promise<void> {
+    // Only a bound member can sign an attributable witness. Anonymous/locked sessions skip entirely:
+    // the local detector still hides losers from the store, so the signal isn't lost — just unshared.
+    const identity = this.identity;
+    if (!identity || !this.enrolled) return;
+    const ds = detectDoubleSpends(this.doubleSpendPostSet());
+    if (ds.conflicts.size === 0) return;
+    for (const conflict of ds.conflicts.values()) {
+      if (this._witnessedTokens.has(conflict.tokenId)) continue;
+      // Mark BEFORE the first await so a re-entrant scan (another burst firing mid-publish) can't
+      // double-emit the same token's witnesses. Idempotent even if it did — the relay/feed de-dupes.
+      this._witnessedTokens.add(conflict.tokenId);
+      for (const loserId of conflict.losers) {
+        try {
+          const signed = await identity.sign(
+            buildSpendWitness(conflict.tokenId, conflict.winner, loserId),
+          );
+          await this.publishOptimistic(signed);
+        } catch {
+          // Signing/publish failed (key locked, offline). publishOptimistic already queues+retries a
+          // real publish; a locked-key sign just skips — the next scan re-attempts only if we DIDN'T
+          // mark it, so on a sign failure we un-mark so a later unlocked scan can still witness it.
+          this._witnessedTokens.delete(conflict.tokenId);
+          break;
+        }
+      }
+    }
+  }
+
+  /**
+   * CONSUME-VERIFY an ingested double-spend witness (kind {@link KIND_SPEND_WITNESS}). VERIFY-NEVER-
+   * TRUST: {@link verifySpendWitness} re-derives the losers from the referenced events in OUR store,
+   * so anything it proves is ALREADY hidden by the local detector (buildModeratedFeed) over that same
+   * store — this is corroboration, never an independent hide. The one thing a witness adds is
+   * DISCOVERY: if it names an event our store is MISSING, the local detector is blind to the conflict,
+   * so we best-effort id-fetch the unheld side(s) via the same by-id REQ path getEvent uses
+   * (deps.fetchEvents → MirrorSet.fetchById, deduped + chunked). When they arrive, handleIncomingEvent
+   * re-runs the detector over the now-complete store and the loser hides itself. We never hide on the
+   * witness's own labels, so a forged/mislabelled witness proves — and hides — nothing.
+   */
+  private consumeSpendWitness(event: Event): void {
+    // Re-derive locally. Non-empty → both sides held + they genuinely collide; the feed already hides
+    // these losers, nothing more to do (the return value is discarded — hiding is the detector's job).
+    if (verifySpendWitness(event, this.deps.store).length > 0) return;
+    // Empty proof: either a referenced event is MISSING (fetch it so the local detector can then act)
+    // or the named events simply don't collide (a false witness — nothing to fetch, since none missing).
+    const parsed = parseSpendWitness(event);
+    if (!parsed) return;
+    const missing = parsed.eventIds.filter(id => !this.deps.store.getById(id));
+    if (missing.length > 0) this.deps.fetchEvents?.(missing);
   }
 
   /**
@@ -5443,6 +5549,14 @@ export class AppRuntime {
   handleIncomingEvent(event: Event): void {
     this.notifyStoreChanged();
     this.learnNameFrom(event);
+
+    // P4 double-spend witness (kind-1986): corroborate + id-fetch the other side if we're missing it.
+    // It is never a renderable feed item, and the local detector — not the witness — decides what
+    // hides, so consume it here and return (notifyStoreChanged above already refreshed the feed).
+    if (event.kind === KIND_SPEND_WITNESS) {
+      this.consumeSpendWitness(event);
+      return;
+    }
 
     // Live organizer config (kind-30078 from the active organizer): tag policy, labels, post
     // rules, reason buckets. Each is cached on the active community so it survives a restart.

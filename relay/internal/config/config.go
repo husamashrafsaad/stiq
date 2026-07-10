@@ -14,7 +14,7 @@ import (
 // DefaultAllowedKinds are the event kinds the relay accepts from bound members:
 //
 //	0 (profile), 1 (posts/NIP-22 comments), 7 (votes), 40/41/42 (NIP-28 channels, §3.7),
-//	1111 (NIP-22 comments), 1984 (reports),
+//	1111 (NIP-22 comments), 1984 (reports), 1986 (double-spend witness, P4 — admitted like a report),
 //	1018/1068 (NIP-88 polls), 1311 (NIP-53 live chat), 10000 (NIP-51 mute list / owner block
 //	list), 10003 (NIP-51 bookmark list / saved posts), 10009 (NIP-51 channel subscriptions),
 //	30023 (NIP-23 long-form),
@@ -47,6 +47,10 @@ const SchemaVersion = 1
 
 var DefaultAllowedKinds = []int{
 	0, 1, 7, 40, 41, 42, 1018, 1068, 1111, 1222, 1244, 1311, 1984, 10000, 10003, 10009, 30023, 30078, 30079, 30311,
+	// 1986 (double-spend witness): a member-signed, self-verifying conflict proof (P4). Admitted like a
+	// report via the bound-member path; consumers re-derive the conflict before hiding, so the relay
+	// grants it no trust — it only stores/serves it so mirrors and clients can share the signal.
+	1986,
 	// 9026 (read-meter unlock request) / 9027 (organizer-signed unlock response): the encrypted-content
 	// read-token mailbox pair, store-and-forward like the enroll/draw mailbox and PoW-gated in policy.
 	9026, 9027,
