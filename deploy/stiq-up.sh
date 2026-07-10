@@ -129,7 +129,50 @@ echo
 say "Installing system packages (tor, openssl, python3, curl)..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq tor openssl python3 curl ca-certificates >/dev/null
+# curl + gnupg + ca-certificates are needed to FETCH and dearmor the Tor Project signing key just
+# below, so install them before adding the repo (a fresh minimal box may lack curl/gnupg).
+apt-get install -y -qq curl ca-certificates gnupg openssl python3 >/dev/null
+
+# ---------------------------------------------------------------------------
+# Ensure a CURRENT tor via the official Tor Project apt repo.
+# WHY: the distro `tor` on Ubuntu 22.04 (jammy) is 0.4.6.10 — END-OF-LIFE since ~2023. Its built-in
+# directory-authority keys are too old to validate today's Tor consensus (a dir-auth set change in
+# early July invalidated them), so it wedges at "Bootstrapped 30% (Loading networkstatus consensus)"
+# with "Consensus not signed by sufficient number of requested authorities", never builds a circuit,
+# and never publishes the onion descriptor — a multi-day onion outage. The distro repo has NOTHING
+# newer, so adding the Tor Project repo is MANDATORY to get a current tor (0.4.9.x bootstraps in ~6s).
+# Idempotent: re-running overwrites the keyring + tor.list (no duplicate sources lines). Non-fatal,
+# mirroring the NodeSource fallback below: every fallible step is guarded so a transient curl can't
+# abort provisioning under `set -e`; on failure we WARN LOUDLY and fall through to the (EOL) distro tor.
+TOR_REPO_OK=0
+TOR_KEYRING="/usr/share/keyrings/deb.torproject.org-keyring.gpg"
+TOR_CODENAME="$(. /etc/os-release 2>/dev/null; printf '%s' "${VERSION_CODENAME:-}")"
+[[ -n "$TOR_CODENAME" ]] || { warn "could not read VERSION_CODENAME from /etc/os-release; defaulting to 'jammy'."; TOR_CODENAME="jammy"; }
+if install -m 0755 -d /usr/share/keyrings 2>/dev/null \
+   && curl -fsSL https://deb.torproject.org/torproject.org/A3C4F0F979CAA22CDBA8F512EE8CBC9E886DDD89.asc -o /tmp/tor.asc 2>/dev/null \
+   && gpg --dearmor < /tmp/tor.asc > "${TOR_KEYRING}.tmp" 2>/dev/null; then
+  mv -f "${TOR_KEYRING}.tmp" "$TOR_KEYRING"
+  chmod 0644 "$TOR_KEYRING"
+  echo "deb [signed-by=${TOR_KEYRING}] https://deb.torproject.org/torproject.org ${TOR_CODENAME} main" \
+    > /etc/apt/sources.list.d/tor.list
+  TOR_REPO_OK=1
+  say "Tor Project apt repo configured (${TOR_CODENAME}); installing a current tor."
+else
+  rm -f "${TOR_KEYRING}.tmp"
+  warn "could not configure the Tor Project apt repo (network?). Falling back to the DISTRO tor — on Ubuntu 22.04 that is the END-OF-LIFE 0.4.6.10, which cannot validate the current consensus and will wedge your onion at 30%. Add the repo and re-run once network is available."
+fi
+rm -f /tmp/tor.asc
+
+# Refresh the index when the repo was just added, then install tor from it (distro tor otherwise).
+# Guard apt-get update so a transient Tor-repo metadata failure (503 / TLS hiccup / mirror sync) warns
+# and falls through instead of aborting the whole installer under `set -e`.
+[[ "$TOR_REPO_OK" == "1" ]] && { apt-get update -qq || warn "apt-get update against the Tor Project repo failed; tor may not upgrade this run."; }
+apt-get install -y -qq tor >/dev/null || die "tor could not be installed (apt-get install tor failed). Fix apt/networking and re-run."
+if [[ "$TOR_REPO_OK" == "1" ]]; then
+  # Keep the repo signing key auto-updated via apt (best-effort; the keyring we wrote already works).
+  apt-get install -y -qq deb.torproject.org-keyring >/dev/null 2>&1 \
+    || warn "could not install deb.torproject.org-keyring; the manually-fetched keyring still verifies the repo."
+fi
 
 # Node.js (>= 18). Install the requested LTS from NodeSource if missing/too old. Keep each step
 # non-fatal so a transient fetch failure falls through to the actionable `die` below instead of

@@ -218,6 +218,53 @@ if ! grep -q '%include /etc/tor/torrc.d/' "$TORRC" 2>/dev/null; then
 fi
 
 # ---------------------------------------------------------------------------
+# 6b. Ensure a CURRENT tor via the official Tor Project apt repo
+# ---------------------------------------------------------------------------
+# WHY: the tor shipped in Ubuntu 22.04 (jammy) is 0.4.6.10 — END-OF-LIFE since ~2023. Its built-in
+# directory-authority keys are too old to validate today's Tor consensus (a dir-auth set change in
+# early July invalidated them), so tor wedges at "Bootstrapped 30% (Loading networkstatus consensus)"
+# with "Consensus not signed by sufficient number of requested authorities", never builds a circuit,
+# and never publishes the onion descriptor — the multi-day onion outage this box just recovered from.
+# The distro repo has NOTHING newer, so adding the Tor Project apt repo is mandatory to get a current
+# tor (0.4.9.x bootstraps to 100% in ~6s); it also lets unattended-upgrades (step 7) keep tor current.
+# Idempotent: re-running overwrites the keyring + tor.list (no duplicate sources lines) and re-runs
+# apt-get install to UPGRADE a wedged EOL tor already on the box. Non-fatal: every fallible step is
+# guarded so a transient curl can't abort provisioning under `set -e`; on failure we WARN and continue.
+echo "==> Ensuring a current tor (official Tor Project apt repo)..."
+export DEBIAN_FRONTEND=noninteractive
+TOR_KEYRING="/usr/share/keyrings/deb.torproject.org-keyring.gpg"
+TOR_CODENAME="$(. /etc/os-release 2>/dev/null; printf '%s' "${VERSION_CODENAME:-}")"
+if [[ -z "$TOR_CODENAME" ]]; then
+  echo "    WARNING: could not read VERSION_CODENAME from /etc/os-release; defaulting to 'jammy'." >&2
+  TOR_CODENAME="jammy"
+fi
+# Make sure the tools to fetch/dearmor the key are present (curl, gnupg, ca-certificates).
+apt-get install -y -q curl gnupg ca-certificates >/dev/null 2>&1 || \
+  echo "    WARNING: could not ensure curl/gnupg are installed." >&2
+if install -m 0755 -d /usr/share/keyrings 2>/dev/null \
+   && curl -fsSL https://deb.torproject.org/torproject.org/A3C4F0F979CAA22CDBA8F512EE8CBC9E886DDD89.asc -o /tmp/tor.asc 2>/dev/null \
+   && gpg --dearmor < /tmp/tor.asc > "${TOR_KEYRING}.tmp" 2>/dev/null; then
+  mv -f "${TOR_KEYRING}.tmp" "$TOR_KEYRING"
+  chmod 0644 "$TOR_KEYRING"
+  echo "deb [signed-by=${TOR_KEYRING}] https://deb.torproject.org/torproject.org ${TOR_CODENAME} main" \
+    > /etc/apt/sources.list.d/tor.list
+  echo "    Tor Project repo configured (${TOR_CODENAME}); updating apt and installing/upgrading tor..."
+  apt-get update -qq || echo "    WARNING: apt-get update failed; tor may not upgrade this run." >&2
+  if apt-get install -y -q tor deb.torproject.org-keyring; then
+    echo "    tor is current: $(tor --version 2>/dev/null | head -1)"
+  else
+    echo "    WARNING: apt-get install tor failed; the existing tor (possibly EOL) is unchanged." >&2
+  fi
+else
+  rm -f "${TOR_KEYRING}.tmp"
+  echo "    WARNING: could not configure the Tor Project apt repo (network?). Continuing with the" >&2
+  echo "             existing distro tor — on Ubuntu 22.04 that is the END-OF-LIFE 0.4.6.10, which" >&2
+  echo "             cannot validate the current consensus and will wedge the onion at 30%. Add the" >&2
+  echo "             repo and re-run once network is reachable." >&2
+fi
+rm -f /tmp/tor.asc
+
+# ---------------------------------------------------------------------------
 # 7. Enable automatic security updates
 # ---------------------------------------------------------------------------
 echo "==> Enabling unattended-upgrades..."
@@ -228,6 +275,14 @@ fi
 cat > /etc/apt/apt.conf.d/20auto-upgrades <<'APTEOF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
+APTEOF
+
+# The stock unattended-upgrades allow-list only covers Ubuntu-origin pockets, so tor from the Tor
+# Project repo (Origin: TorProject; configured in step 6b) would NEVER be auto-upgraded — letting it
+# silently EOL again into the consensus-wedge outage. Allow that origin so tor stays current on its
+# own. Idempotent overwrite; `::` appends to the existing Origins-Pattern list without replacing it.
+cat > /etc/apt/apt.conf.d/51unattended-upgrades-tor <<'APTEOF'
+Unattended-Upgrade::Origins-Pattern:: "origin=TorProject";
 APTEOF
 
 # ---------------------------------------------------------------------------
