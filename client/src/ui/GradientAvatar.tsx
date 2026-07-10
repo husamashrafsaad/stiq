@@ -8,6 +8,7 @@ import React, {useId, useMemo} from 'react';
 import {StyleSheet, View, type StyleProp, type ViewStyle} from 'react-native';
 import Svg, {ClipPath, Defs, LinearGradient, Polygon, RadialGradient, Rect, Stop} from 'react-native-svg';
 import {gradientFromSeed, normalizeHex, radialFocus, type GradientSpec} from '../media/gradient';
+import {safeNpubEncode} from '../util/npub';
 import {colors} from './theme';
 
 /**
@@ -45,8 +46,14 @@ export interface GradientAvatarProps {
 const _specCache = new Map<string, GradientSpec>();
 function resolveSpec(gradient: GradientSpec | null | undefined, seed: string): GradientSpec {
   if (gradient) return gradient;
-  let spec = _specCache.get(seed);
-  if (!spec) { spec = gradientFromSeed(seed); _specCache.set(seed, spec); }
+  // Normalise the fallback seed so a hex pubkey and its npub encoding — used interchangeably across
+  // surfaces (the conversation list seeds with hex, the DM bubble/profile/inbox with npub) — resolve
+  // to the SAME gradient. Without this an unclaimed user shows different colours per surface.
+  // safeNpubEncode is idempotent for our purposes: hex→npub, npub→npub (unchanged, encode throws and
+  // falls back), and a non-pubkey seed like a channel coordinate is returned untouched.
+  const key = safeNpubEncode(seed);
+  let spec = _specCache.get(key);
+  if (!spec) { spec = gradientFromSeed(key); _specCache.set(key, spec); }
   return spec;
 }
 

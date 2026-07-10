@@ -2594,7 +2594,9 @@ const ChannelList = React.memo(function ChannelList({
     return {
       rowKey: `dm_${conv.peer}`,
       section: 'recent',
-      seed: conv.peer,
+      // npub seed (not the hex `conv.peer`) so an unclaimed peer's fallback gradient matches the
+      // DM bubble / profile / inbox, which all seed with the npub form.
+      seed: conv.peerNpub,
       shape: 'circle',
       name: onGetProfile?.(conv.peer)?.name ?? conv.peerNpub.slice(0, 16) + '…',
       preview: conv.preview,
@@ -3100,7 +3102,9 @@ const styles = StyleSheet.create({
     right: 0,
     bottom: 0,
     backgroundColor: colors.bg,
-    zIndex: 10,
+    // Above the DM overlay (zIndex 15) so "View profile" from inside a DM actually surfaces on top;
+    // Back closes the profile first (see closeInnermostOverlay) and returns to the conversation.
+    zIndex: 20,
   },
 
   pinnedHistoryToggle: {
