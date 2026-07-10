@@ -1742,10 +1742,13 @@ export class AppRuntime {
     // Durable persist against the latest stored record for THIS community only.
     void this.communities.active().then(active => {
       if (!active || active.id !== cached.id || hasHost(active.mirrorsKnownGood)) return;
-      void this.communities?.upsert({
-        ...active,
-        mirrorsKnownGood: [...(active.mirrorsKnownGood ?? []), entry],
-      });
+      // Assert ONLY mirrorsKnownGood against the freshest stored record; OMIT mirrorsOrg/mirrorsOrgAt/
+      // mirrorsUser so the absent-stays-absent guard preserves a concurrent org-config write (§7).
+      const next = {...active, mirrorsKnownGood: [...(active.mirrorsKnownGood ?? []), entry]};
+      delete next.mirrorsOrg;
+      delete next.mirrorsOrgAt;
+      delete next.mirrorsUser;
+      void this.communities?.upsert(next);
     });
   }
 
@@ -5475,7 +5478,15 @@ export class AppRuntime {
         // whose (lower but still-newer-than-the-last-good) created_at now trips the rollback guard.
         if (d !== undefined) this._orgConfigAt.set(`${event.pubkey}|${d}`, event.created_at);
         void this.communities?.active().then(active => {
-          if (active) void this.communities?.upsert({...active, ...patch});
+          if (!active) return;
+          // Assert ONLY the org-config change (patch, incl. mirrorsOrg) against the freshest stored
+          // record; OMIT the known-good/user mirror lists so communityStore.upsert's absent-stays-
+          // absent guard preserves them. Otherwise this snapshot could clobber a concurrent
+          // recordKnownGoodMirror() persist (a different read-modify-write on active()) — §7 race.
+          const next = {...active, ...patch};
+          delete next.mirrorsKnownGood;
+          delete next.mirrorsUser;
+          void this.communities?.upsert(next);
         });
         // A durable stiq:mirrors adoption must reach the LIVE transport without a reconnect
         // (synthesis §1.9). applyOrgConfig already merged the new mirrorsOrg into this.activeCommunity,
