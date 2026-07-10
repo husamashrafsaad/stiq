@@ -37,7 +37,7 @@ import {SplashScreen} from './src/app/screens/SplashScreen';
 import {colors, radius, space, type as typeScale, weight} from './src/ui/theme';
 import {AppRuntime, type AppSnapshot} from './src/app/AppRuntime';
 import {isCurrentInitAttempt} from './src/app/initAttempt';
-import {MAX_JOIN_CODE_LEN} from './src/onboarding/join';
+import {MAX_JOIN_CODE_LEN, enrollKeyMatchesCid} from './src/onboarding/join';
 import {urlHost, getQueryParam} from './src/util/url';
 import {log} from './src/util/log';
 import {InMemoryEventStore, PersistentEventStore, SwappableEventStore, type EventStore} from './src/nostr/store';
@@ -69,6 +69,7 @@ import {
 } from './src/onboarding/exchange';
 import {RealBlindRsa} from './src/onboarding/realBlindRsa';
 import type {Community} from './src/onboarding/community';
+import {parseRelayCapabilities} from './src/nostr/capabilities';
 import {fetchFreshBridges} from './src/tor/bridgeFetch';
 import {
   BRIDGE_LADDER,
@@ -1210,13 +1211,50 @@ function App(): React.JSX.Element {
             }
           }
 
+          // v2 deferred issuer key: a short join code carries `cid` (the pinned identity) but omits
+          // the ~392-char enroll key itself (`issuerPublicKey === ''`). Now that Tor is confirmed
+          // reachable to this relay, fetch its NIP-11 document (the same torFetchText transport as
+          // fetchRelayInfo) and verify the advertised enroll key hashes to `cid` BEFORE it ever
+          // touches blind-RSA. Fail closed on any mismatch, absence, or fetch error — never blind a
+          // token against an unverified key. v1 codes (and any v2 code with `ik` inline) already
+          // carry a non-empty issuerPublicKey and skip this entirely.
+          let resolvedCommunity: Community = community;
+          if (!community.issuerPublicKey) {
+            if (!community.cid) {
+              return {ok: false, error: 'this join code is missing identity information'};
+            }
+            try {
+              const infoUrl = community.relayUrl.replace(/^ws/, 'http');
+              const {text} = await torFetchText(manager, {
+                url: infoUrl,
+                headers: {Accept: 'application/nostr+json'},
+              });
+              const caps = parseRelayCapabilities(JSON.parse(text) as unknown);
+              const enrollKey = caps.issuerKeys.enroll;
+              if (!enrollKey || !enrollKeyMatchesCid(enrollKey, community.cid)) {
+                return {
+                  ok: false,
+                  error: 'could not verify this community’s issuer key — the invite may be stale',
+                };
+              }
+              resolvedCommunity = {...community, issuerPublicKey: enrollKey};
+            } catch (e) {
+              return {
+                ok: false,
+                error: `could not reach this community to verify its issuer key: ${
+                  e instanceof Error ? e.message : String(e)
+                }`,
+              };
+            }
+          }
+
           if (pendingEnrollment?.key !== key) {
             const blindRsa = new RealBlindRsa();
             const entry: PendingEnrollment = {
               key,
               blindRsa,
               prepared: prepareCredentialExchange({
-                community,
+                community: resolvedCommunity,
                 inviteCode,
                 blindRsa,
                 powDifficulty: runtimeRef.current?.relayCapabilities().enrollPow ?? ENROLL_POW_DIFFICULTY,
@@ -1246,9 +1284,9 @@ function App(): React.JSX.Element {
               if (!(await waitForTor(150_000))) {
                 throw new Error('Tor is still connecting');
               }
-              return createTorRelaySocket(manager, community.relayUrl);
+              return createTorRelaySocket(manager, resolvedCommunity.relayUrl);
             },
-            community,
+            community: resolvedCommunity,
             inviteCode,
             blindRsa: entry.blindRsa,
             powDifficulty: runtimeRef.current?.relayCapabilities().enrollPow ?? ENROLL_POW_DIFFICULTY,

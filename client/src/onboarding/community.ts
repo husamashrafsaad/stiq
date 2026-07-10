@@ -58,15 +58,49 @@ const MAX_KNOWN_VERSION = 4;
  */
 const MAX_COMMUNITY_CODE_LEN = 4096;
 
+/**
+ * One relay mirror + its onion-auth reach credential (join-code v2 `rs` entry). `onionAuthKey` is
+ * `null` for a public onion (no client-auth required), a base32 key for an auth-gated one, or
+ * absent entirely on a mirror the client never resolved an auth key for.
+ */
+export interface RelayEntry {
+  url: string;
+  onionAuthKey?: string | null;
+}
+
 export interface Community {
+  /** Primary relay (join-code v2: `relays[0].url`; v1: the single carried relay). */
   relayUrl: string;
   /**
    * Issuer RSA public key, base64 DER (SPKI), of the *single organizer who issued the
    * invite*. Opaque here; imported by the blind-RSA lib. A community may trust multiple
    * organizers, but a given member blinds their token against exactly one — the relay holds
    * the full trusted issuer set (relay `IssuerPublicKeys`), so the client never needs a list.
+   *
+   * SENTINEL: `''` means the key is DEFERRED — a join-code v2 that carried `cid` but no inline
+   * `ik`. The enrollment flow resolves the real key post-connect from the relay's NIP-11
+   * (`issuer_keys.enroll`), verifies it against `cid` (see ./join `enrollKeyMatchesCid`), and
+   * only then may this field be treated as usable. Never blind/enroll against `''`.
    */
   issuerPublicKey: string;
+  /**
+   * Relay-independent community id (join-code v2 `cid`): 16-hex `walletKeyFingerprint` of the
+   * enrollment issuer key. Stable across mirrors/relay changes — used for identity display/dedup
+   * and as the verification target for a deferred `issuerPublicKey`. Absent for a v1 code that
+   * predates it (though parseJoinCode derives one for display even there — see ./join).
+   */
+  cid?: string;
+  /**
+   * Full relay mirror list carried by a join-code v2 `rs` (capped at MAX_MIRRORS). `relayUrl`
+   * mirrors `relays[0].url` for back-compat with single-relay code paths; this is the ADDITIVE
+   * discovery source future write-fanout (P2) will read. Absent for a v1 code (single relay only).
+   */
+  relays?: RelayEntry[];
+  /**
+   * OPTIONAL advisory expiry (join-code v2 `x`, unix seconds) — UX only ("this invite may have
+   * expired"), NEVER enforced client-side. Absent when the organizer set no expiry (default).
+   */
+  advisoryExpiry?: number;
   /** Human-readable community name, shown so a new member recognizes the community. */
   name?: string;
   /** Human-readable organizer label, shown so a new member recognizes the organizer. */

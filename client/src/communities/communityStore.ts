@@ -16,7 +16,8 @@
  * the active relay; the active community's on-device key lives in `Identity`.
  */
 import type {SecureStorage} from '../keys/keystore';
-import type {Community} from '../onboarding/community';
+import type {Community, RelayEntry} from '../onboarding/community';
+import {walletKeyFingerprint} from '../blind/wallet';
 import {normalizeTagPolicy, type TagPolicy} from '../feed/tagPolicy';
 import {normalizeLabels, type LabelConfig} from '../feed/labels';
 import type {PostRules} from '../feed/postRules';
@@ -25,10 +26,32 @@ import type {ReasonsConfig} from '../moderation/reasons';
 import type {RankingConfig} from '../feed/sort';
 
 export interface EnrolledCommunity {
-  /** Stable id = the relay onion host (same relay ⇒ same community). */
+  /** Stable id = the relay onion host (same relay ⇒ same community). KeyStore slot + per-cid DB
+   *  namespace both key off this — kept as the onion host (never `identityKey`) so an existing
+   *  member's siloed data is never orphaned by the v2 rollout. */
   id: string;
   relayUrl: string;
-  issuerPublicKey: string;
+  /**
+   * OPTIONAL — omitted (not `undefined`) while a join-code v2 enrollment key is still deferred to
+   * a post-connect NIP-11 fetch (see ../onboarding/community `issuerPublicKey` sentinel doc and
+   * ../onboarding/join `enrollKeyMatchesCid`). Always present once enrollment resolves it.
+   */
+  issuerPublicKey?: string;
+  /**
+   * Relay-independent community id (join-code v2 `cid` = `walletKeyFingerprint(issuerPublicKey)`).
+   * Used for mirror grouping/dedup and relay-independent identity display — NOT the storage `id`
+   * (that stays the onion host, see above). Absent on a record that predates v2 until
+   * {@link normalizeEnrolledCommunity} backfills it from a resolved `issuerPublicKey`.
+   */
+  identityKey?: string;
+  /**
+   * Full relay mirror list (join-code v2 `rs`), tolerated here for forward-compat with the future
+   * write-fanout (P2); `relayUrl` stays the single source of truth for which relay this build
+   * actually talks to. Absent for a v1/pre-mirror community.
+   */
+  relays?: RelayEntry[];
+  /** OPTIONAL advisory expiry (join-code v2 `x`, unix seconds) — UX only, never enforced. */
+  advisoryExpiry?: number;
   organizerPubkey?: string;
   name?: string;
   organizerLabel?: string;
@@ -96,6 +119,10 @@ export function normalizeEnrolledCommunity(c: EnrolledCommunity): EnrolledCommun
     tagPolicy: c.tagPolicy ? normalizeTagPolicy(c.tagPolicy) : undefined,
     labels: c.labels ? normalizeLabels(c.labels) : undefined,
     pictureRules: c.pictureRules ? normalizePictureRules(c.pictureRules) : undefined,
+    // D1 migrator: a pre-v2 record has no `identityKey` — backfill it from the (already-resolved)
+    // issuer key it does carry, so mirror grouping/dedup and identity display work for members who
+    // joined before the v2 rollout without touching their storage `id` (still the onion host).
+    identityKey: c.identityKey ?? (c.issuerPublicKey ? walletKeyFingerprint(c.issuerPublicKey) : undefined),
   };
 }
 
@@ -113,8 +140,11 @@ export function toEnrolledCommunity(c: Community): EnrolledCommunity {
   const out: EnrolledCommunity = {
     id: communityId(c.relayUrl),
     relayUrl: c.relayUrl,
-    issuerPublicKey: c.issuerPublicKey,
   };
+  // OMIT issuerPublicKey when it's the '' deferred sentinel (join-code v2 pre-fetch) rather than
+  // emit the empty string — so upsert's absent-stays-absent merge never wipes an already-resolved
+  // key on a re-join whose code still carries the deferred form.
+  if (c.issuerPublicKey) out.issuerPublicKey = c.issuerPublicKey;
   if (c.organizerPubkey !== undefined) out.organizerPubkey = c.organizerPubkey;
   if (c.name !== undefined) out.name = c.name;
   if (c.organizerLabel !== undefined) out.organizerLabel = c.organizerLabel;
@@ -123,6 +153,9 @@ export function toEnrolledCommunity(c: Community): EnrolledCommunity {
   if (c.postIssuerPublicKey !== undefined) out.postIssuerPublicKey = c.postIssuerPublicKey;
   if (c.readIssuerPublicKey !== undefined) out.readIssuerPublicKey = c.readIssuerPublicKey;
   if (c.tagPolicy !== undefined) out.tagPolicy = c.tagPolicy;
+  if (c.cid !== undefined) out.identityKey = c.cid;
+  if (c.relays !== undefined) out.relays = c.relays;
+  if (c.advisoryExpiry !== undefined) out.advisoryExpiry = c.advisoryExpiry;
   return out;
 }
 
@@ -216,6 +249,15 @@ export class CommunityStore {
       // Same defence for the onion-auth reach credential — never let an incoming record erase it.
       if (community.onionAuthKey === undefined && existing.onionAuthKey !== undefined) {
         merged.onionAuthKey = existing.onionAuthKey;
+      }
+      // Same defence for a resolved enrollment key and its identity id: a v2 re-join whose code
+      // still carries the deferred form (toEnrolledCommunity omits issuerPublicKey/identityKey in
+      // that case) must never regress an already-resolved key/id back to unresolved.
+      if (community.issuerPublicKey === undefined && existing.issuerPublicKey !== undefined) {
+        merged.issuerPublicKey = existing.issuerPublicKey;
+      }
+      if (community.identityKey === undefined && existing.identityKey !== undefined) {
+        merged.identityKey = existing.identityKey;
       }
       list[idx] = merged;
     }

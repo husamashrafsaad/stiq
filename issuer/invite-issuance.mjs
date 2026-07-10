@@ -49,6 +49,13 @@ export async function issueInviteCredential(options) {
   if (!entry) {
     throw inviteError('Invite code not found: ' + inviteCode, dropInvalid);
   }
+  // Feature 4 expiry: a single funnel for BOTH the automated Tor mailbox and the manual HTTP sign
+  // path, since both call issueInviteCredential. Records without expiresAt (the default — Never)
+  // skip this entirely. Surfaces to the member like 'already used', not a silent drop, so an
+  // expired-but-unredeemed invite fails loudly instead of the request just vanishing.
+  if (entry.expiresAt && Date.now() > Date.parse(entry.expiresAt)) {
+    throw inviteError('This invite has expired');
+  }
 
   let reservedNow = false;
   if (entry.used) {

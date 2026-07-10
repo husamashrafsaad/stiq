@@ -243,21 +243,29 @@ function b64url(buf) {
   return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+// v2 unified join envelope: full issuer keys move OUT of the link (fetched post-connect from the
+// relay's NIP-11 `issuer_keys`, then verified against `cid`); relay(s) move into `rs` (capped at
+// MAX_MIRRORS — the organizer currently emits exactly one mirror, so the cap is a no-op today but
+// keeps a future multi-mirror rollout bounded without a wire-format change).
+const MAX_MIRRORS = 5;
+
 /** The single copy-paste/QR join code that bootstraps a blank app (see client onboarding/join.ts). */
-function buildJoinCode(inviteCode) {
+function buildJoinCode(inviteCode, expiresAt) {
   const policy = loadTagPolicy();
+  // Relay-independent community id: 16-hex sha256 of the enroll issuer key's base64 SPKI string —
+  // MUST match client walletKeyFingerprint(issuerPubKeyB64) byte-for-byte (hashes the base64 STRING,
+  // not the decoded DER — see the NIP-11 issuer_keys field for the same invariant).
+  const cid = createHash('sha256').update(issuerPubKeyB64, 'utf8').digest('hex').slice(0, 16);
   const json = {
-    v: 1,
-    r: RELAY_ONION,
+    v: 2,
+    rs: [[RELAY_ONION, hasOnionAuth ? onionAuthKeyB32 : null]].slice(0, MAX_MIRRORS),
     cn: COMMUNITY_NAME,
     on: ORGANIZER_LABEL,
-    ik: issuerPubKeyB64,
+    cid,
     op: organizerPub,
     i: inviteCode,
     ck: communityKeyB64, // shared community key — lets the member attribute blind posts
   };
-  // Onion client-auth reach credential (lever 2), present only when the relay onion is auth-gated.
-  if (hasOnionAuth) json.oa = onionAuthKeyB32;
   // Purpose-specific issuer keys (token domain separation, #3/#4/#29): posting tokens blind against
   // pk, read tokens against rk. Present only when enabled; older clients ignore unknown fields.
   if (TOKEN_DOMAIN_SEP) { json.pk = postKey.pubB64; json.rk = readKey.pubB64; }
@@ -265,7 +273,13 @@ function buildJoinCode(inviteCode) {
   if (policy.communityTags.length > 0 || !policy.pinCommunityTags || !policy.allowMemberTags) {
     json.tp = {ct: policy.communityTags, pin: policy.pinCommunityTags, mem: policy.allowMemberTags};
   }
-  return 'stiq:join:1:' + b64url(Buffer.from(JSON.stringify(json), 'utf8'));
+  // Optional advisory expiry (feature 4) — UX hint only, never enforced from the wire value; the
+  // authoritative check lives server-side in invite-issuance.mjs against inv[code].expiresAt.
+  if (expiresAt) {
+    const x = Math.floor(Date.parse(expiresAt) / 1000);
+    if (Number.isFinite(x)) json.x = x;
+  }
+  return 'stiq:join:2:' + b64url(Buffer.from(JSON.stringify(json), 'utf8'));
 }
 
 // ── Invites ───────────────────────────────────────────────────────────────────
@@ -877,6 +891,20 @@ function readBody(req, limit = DEFAULT_MAX_BODY) {
   });
 }
 
+// Optional {expiresAt: ISO|null} body, feature 4. Tolerant: an empty/absent/malformed body just
+// means "never expires" (null) rather than a 400 — expiry is an opt-in extra, not a required field.
+async function readExpiresAt(req) {
+  try {
+    const raw = await readBody(req);
+    if (!raw) return null;
+    const body = JSON.parse(raw);
+    // Only accept a string that actually parses as a date; garbage would otherwise persist and,
+    // via Date.parse(NaN), silently mean "never expire" (fail-open). Reject to the safe default.
+    const v = body?.expiresAt;
+    return typeof v === 'string' && Number.isFinite(Date.parse(v)) ? v : null;
+  } catch { return null; }
+}
+
 function serveFile(res, filePath, contentType) {
   try {
     res.writeHead(200, {'Content-Type': contentType, 'Cache-Control': 'no-store', ...SECURITY_HEADERS});
@@ -1117,11 +1145,12 @@ const server = createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && url.pathname === '/api/invite') {
+    const expiresAt = await readExpiresAt(req);
     const code = makeCode();
     const inv  = loadInvites();
     // Store the entire join code (the full "key"), not just the 12-char invite code, so the
     // invites list can re-surface it later. It also captures the config in force at mint time.
-    inv[code]  = {used: false, createdAt: new Date().toISOString(), joinCode: buildJoinCode(code)};
+    inv[code]  = {used: false, createdAt: new Date().toISOString(), joinCode: buildJoinCode(code, expiresAt), expiresAt};
     saveInvites(inv);
     return json(res, {code, joinCode: inv[code].joinCode});
   }
@@ -1129,11 +1158,12 @@ const server = createServer(async (req, res) => {
   // Mint an invite AND the single join code that bundles relay + issuer key + organizer
   // pubkey + invite — the one code a member copies/pastes or scans.
   if (req.method === 'POST' && url.pathname === '/api/join') {
+    const expiresAt = await readExpiresAt(req);
     const code     = makeCode();
-    const joinCode = buildJoinCode(code);
+    const joinCode = buildJoinCode(code, expiresAt);
     const inv      = loadInvites();
     // Persist the full join code alongside the invite so it survives in the invites list.
-    inv[code]      = {used: false, createdAt: new Date().toISOString(), joinCode};
+    inv[code]      = {used: false, createdAt: new Date().toISOString(), joinCode, expiresAt};
     saveInvites(inv);
     return json(res, {code, joinCode, joinUrl: 'stiq://join?c=' + encodeURIComponent(joinCode)});
   }
@@ -1153,7 +1183,7 @@ const server = createServer(async (req, res) => {
     for (const [code, info] of Object.entries(inv)) {
       out[code] = {
         ...info,
-        joinCode: info.used && info.joinCode ? info.joinCode : buildJoinCode(code),
+        joinCode: info.used && info.joinCode ? info.joinCode : buildJoinCode(code, info.expiresAt),
       };
     }
     return json(res, {invites: out});
@@ -1163,6 +1193,20 @@ const server = createServer(async (req, res) => {
     const code = decodeURIComponent(url.pathname.slice('/api/invite/'.length));
     const inv  = loadInvites();
     delete inv[code];
+    saveInvites(inv);
+    return json(res, {ok: true});
+  }
+
+  // Set/clear an unused invite's expiry (feature 4). {expiresAt: ISO} sets it; {expiresAt: null} (or
+  // omitted) clears it back to Never. No-op on an already-used invite — its historical join code is
+  // frozen and expiry no longer means anything once redeemed.
+  if (req.method === 'PATCH' && url.pathname.startsWith('/api/invite/')) {
+    const code = decodeURIComponent(url.pathname.slice('/api/invite/'.length));
+    const inv   = loadInvites();
+    const entry = inv[code];
+    if (!entry) return json(res, {error: 'invite not found'}, 404);
+    if (entry.used) return json(res, {ok: true, noop: true});
+    entry.expiresAt = await readExpiresAt(req);
     saveInvites(inv);
     return json(res, {ok: true});
   }

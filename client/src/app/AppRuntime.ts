@@ -1374,7 +1374,10 @@ export class AppRuntime {
       // defaults to 'post'. The credential presented for authorization stays the K_enroll credential.
       community: {
         relayUrl: active.relayUrl,
-        issuerPublicKey: active.issuerPublicKey,
+        // `EnrolledCommunity.issuerPublicKey` is optional (a v2 record can persist before the
+        // deferred key is fetched/verified) while `Community.issuerPublicKey` (drawExchange's input
+        // type) stays required; `?? ''` keeps this a no-op for every existing (resolved) community.
+        issuerPublicKey: active.issuerPublicKey ?? '',
         organizerPubkey: active.organizerPubkey,
         postIssuerPublicKey: active.postIssuerPublicKey,
         readIssuerPublicKey: active.readIssuerPublicKey,
@@ -1467,7 +1470,9 @@ export class AppRuntime {
         // else falls back to the single issuer key. The credential presented stays the K_enroll one.
         community: {
           relayUrl: active.relayUrl,
-          issuerPublicKey: active.issuerPublicKey,
+          // See the matching note in drawTokens() above: EnrolledCommunity.issuerPublicKey is
+          // optional (v2 pre-fetch), Community.issuerPublicKey stays required.
+          issuerPublicKey: active.issuerPublicKey ?? '',
           organizerPubkey: active.organizerPubkey,
           postIssuerPublicKey: active.postIssuerPublicKey,
           readIssuerPublicKey: active.readIssuerPublicKey,

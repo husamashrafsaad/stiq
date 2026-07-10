@@ -1,7 +1,13 @@
 package relayapp
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -122,6 +128,95 @@ func TestStiqCapabilitiesEnrollPoWExplicit(t *testing.T) {
 	fps := m["issuer_key_fingerprints"].(map[string]any)
 	if posting := fps["posting"].([]any); len(posting) != 0 {
 		t.Errorf("posting fingerprints = %v, want empty", posting)
+	}
+}
+
+// TestStiqCapabilitiesIssuerKeysCidInvariant asserts issuer_keys.enroll is present, decodes as
+// valid base64-encoded SPKI, and that sha256(utf8(issuer_keys.enroll))[:16] reproduces the cid a
+// v2 join code would pin (join.ts's enrollKeyMatchesCid / organizer's buildJoinCode both compute
+// cid this same way: sha256 over the UTF-8 bytes of the base64 STRING, not the decoded DER). It
+// also pins schema_version strictly below the client's CAPS_SCHEMA_PURPOSE_FINGERPRINTS=2 gate
+// (client/src/nostr/capabilities.ts), so the unrelated C5 fingerprint-enforcement step never
+// silently activates as a side effect of this change.
+func TestStiqCapabilitiesIssuerKeysCidInvariant(t *testing.T) {
+	_, enrollPEM := issuerKeyPEM(t)
+	cfg := &config.Config{
+		IssuerPublicKeys: []string{enrollPEM},
+		// PostingIssuerPublicKeys and the read list are left empty: posting/read must be "".
+	}
+
+	m := roundTrip(t, cfg)
+
+	keys, ok := m["issuer_keys"].(map[string]any)
+	if !ok {
+		t.Fatalf("stiq-capabilities missing issuer_keys block: %v", m["issuer_keys"])
+	}
+	enrollB64, ok := keys["enroll"].(string)
+	if !ok || enrollB64 == "" {
+		t.Fatalf("issuer_keys.enroll = %v, want non-empty base64 string", keys["enroll"])
+	}
+	if keys["posting"] != "" {
+		t.Errorf("issuer_keys.posting = %v, want \"\" (no posting keys configured)", keys["posting"])
+	}
+	if keys["read"] != "" {
+		t.Errorf("issuer_keys.read = %v, want \"\" (no read key list exists yet)", keys["read"])
+	}
+
+	// issuer_keys.enroll must decode as valid standard base64...
+	der, err := base64.StdEncoding.DecodeString(enrollB64)
+	if err != nil {
+		t.Fatalf("issuer_keys.enroll is not valid base64: %v", err)
+	}
+	// ...and the decoded bytes must be a valid SPKI public key (the same DER pem.Decode(enrollPEM)
+	// would yield), confirming firstKeyB64 round-trips the organizer's issuer_public.b64 exactly.
+	if _, err := x509.ParsePKIXPublicKey(der); err != nil {
+		t.Fatalf("issuer_keys.enroll does not decode as SPKI: %v", err)
+	}
+	block, _ := pem.Decode([]byte(enrollPEM))
+	if block == nil {
+		t.Fatal("test fixture PEM failed to decode")
+	}
+	if !bytes.Equal(der, block.Bytes) {
+		t.Error("issuer_keys.enroll DER does not match the configured PEM's DER bytes")
+	}
+
+	// cid = sha256(utf8(base64_std_DER_SPKI))[:16] — hash the base64 STRING, not the decoded DER.
+	sum := sha256.Sum256([]byte(enrollB64))
+	cid := hex.EncodeToString(sum[:])[:16]
+	if len(cid) != 16 {
+		t.Fatalf("derived cid %q, want 16 hex chars", cid)
+	}
+	// Recomputing from the same enrollB64 must be deterministic (what a client re-deriving cid on
+	// a second fetch, or the organizer computing it independently at invite-build time, relies on).
+	sum2 := sha256.Sum256([]byte(enrollB64))
+	if hex.EncodeToString(sum2[:])[:16] != cid {
+		t.Error("cid derivation from issuer_keys.enroll is not deterministic")
+	}
+
+	// clientCapsSchemaPurposeFingerprints mirrors CAPS_SCHEMA_PURPOSE_FINGERPRINTS in
+	// client/src/nostr/capabilities.ts. This must stay a strict `<`, never `<=` or bumped in
+	// lockstep, until the relay and client schemas are deliberately advanced together (see the
+	// CRITICAL INVARIANT note in CLIENT_C5_FINGERPRINT_CONTRACT.md).
+	const clientCapsSchemaPurposeFingerprints = 2
+	if got := m["schema_version"].(float64); int(got) >= clientCapsSchemaPurposeFingerprints {
+		t.Errorf("schema_version = %v, want strictly below client's CAPS_SCHEMA_PURPOSE_FINGERPRINTS=%d", got, clientCapsSchemaPurposeFingerprints)
+	}
+	if config.SchemaVersion >= clientCapsSchemaPurposeFingerprints {
+		t.Errorf("config.SchemaVersion = %d, want strictly below client's CAPS_SCHEMA_PURPOSE_FINGERPRINTS=%d", config.SchemaVersion, clientCapsSchemaPurposeFingerprints)
+	}
+}
+
+// TestFirstKeyB64EmptyAndBadPEM asserts firstKeyB64 fails closed (returns "") on an empty list and
+// on a list whose first entry is not valid PEM, mirroring keyFingerprints' skip-don't-panic policy.
+func TestFirstKeyB64EmptyAndBadPEM(t *testing.T) {
+	if got := firstKeyB64(nil); got != "" {
+		t.Errorf("firstKeyB64(nil) = %q, want \"\"", got)
+	}
+	if got := firstKeyB64([]string{}); got != "" {
+		t.Errorf("firstKeyB64([]string{}) = %q, want \"\"", got)
+	}
+	if got := firstKeyB64([]string{"not a pem"}); got != "" {
+		t.Errorf("firstKeyB64 with undecodable PEM = %q, want \"\"", got)
 	}
 }
 

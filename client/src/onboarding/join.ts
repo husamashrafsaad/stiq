@@ -4,36 +4,65 @@
  * community + organizer and start enrolling, so nothing is typed and no community is baked
  * into the build:
  *
- *   stiq:join:1:<base64url-json>
+ *   stiq:join:2:<base64url-json>
  *
- * where the JSON is:
- *   { v, r, ik, i, cn?, on?, op? }
- *     r  = relay onion ws URL
- *     ik = issuer RSA public key (base64 DER SPKI) of the inviting organizer
+ * where the JSON is (v2):
+ *   { v, rs, cid, i, x?, ck?, cn?, on?, op?, tp?, pk?, rk?, r?, ik?, oa? }
+ *     rs = relay mirror list — `[wsOnionUrl, onionAuthKeyOrNull][]`, each relay + its onion-auth
+ *          key (null = public onion). Capped at MAX_MIRRORS on parse. Absent ⇒ falls back to the
+ *          legacy `r`+`oa` pair as a one-element list.
+ *     cid = relay-independent community id: 16-hex `walletKeyFingerprint(enrollIssuerKey)`
+ *           (../blind/wallet.ts, FROZEN). The identity pin AND the value a deferred `ik` is
+ *           verified against once fetched from the relay's NIP-11 post-connect.
  *     i  = the member's single-use invite code (the "12-digit code")
+ *     x  = OPTIONAL advisory expiry (unix seconds) — UX hint only, never enforced by the client.
+ *     ck = shared community-key secret (base64) — STAYS INLINE this increment (see
+ *          FEATURE_3_4_BUILD_CONTRACT.md; moving it to the enroll mailbox is a deferred follow-on).
  *     cn = community name        (shown so the member recognizes the community)
  *     on = organizer label       (shown so the member recognizes the organizer)
  *     op = organizer Nostr pubkey (hex) — mailbox recipient for the automated exchange
+ *     pk/rk = posting/read issuer public keys (token domain separation) — still inlined.
+ *     ik = issuer RSA public key (base64 DER SPKI), OPTIONAL in v2: when present it is verified
+ *          against `cid`; when ABSENT the client defers resolution to a post-connect NIP-11 fetch
+ *          (`issuer_keys.enroll`) and requires `cid` to verify it against. `encodeJoinCode` never
+ *          emits `ik` (always produces the deferred form) — an organizer MAY still inline it.
+ *     r/oa = legacy v1 relay + onion-auth key, read only when `rs` is absent (back-compat).
+ *
+ * v1 codes (`stiq:join:1:…`) still parse unchanged: `{ v, r, ik, i, cn?, on?, op?, tp?, ck?, oa?,
+ * pk?, rk? }` with `r`+`ik` required inline (no deferral, no mirrors).
  *
  * JSON (base64url-wrapped) rather than `;`-delimited so the free-text name/label fields can
  * never break parsing. The whole code is copy-pasted or scanned as a QR — never hand-typed.
  */
 import {bytesToBase64, base64ToBytes} from '../util/base64';
 import {isOnionWsUrl} from '../util/onion';
-import type {Community} from './community';
+import type {Community, RelayEntry} from './community';
 import {isValidAuthKeyBase32} from '../tor/onionAuth';
 import {encodeTagPolicy, parseTagPolicy} from '../feed/tagPolicy';
 import {decodeCommunityKey} from '../blind/communityKey';
+import {walletKeyFingerprint} from '../blind/wallet';
 import {log} from '../util/log';
 
 export const JOIN_PREFIX = 'stiq:join:';
-export const JOIN_VERSION = 1;
 /**
- * Oldest join-code version this client still accepts. There is no version below JOIN_VERSION
- * today (the base64url-JSON envelope started at v1) — the constant exists so a future retirement
- * of an old version has somewhere to live instead of a magic number in the parser.
+ * Current join-code envelope version this client EMITS. Bumped 1→2 for the unified short-link:
+ * relay mirrors (`rs`), a relay-independent community id (`cid`), and a deferred (fetched
+ * post-connect) enrollment issuer key. v1 stays fully PARSEABLE — only the emitted version moved.
+ */
+export const JOIN_VERSION = 2;
+/**
+ * Oldest join-code version this client still accepts. The base64url-JSON envelope started at v1
+ * and stays parseable indefinitely (old QRs/mailboxes may still hand out v1 codes); the constant
+ * exists so a future retirement of v1 has somewhere to live instead of a magic number.
  */
 export const MIN_JOIN_VERSION = 1;
+
+/**
+ * Hard cap on the number of relay mirrors a join code's `rs` list may carry, enforced at parse
+ * (extra entries are simply dropped, not rejected — see parseJoinCode). Mirrors the product decision
+ * in FEATURE_3_4_BUILD_CONTRACT.md ("N (mirrors) capped at 5").
+ */
+export const MAX_MIRRORS = 5;
 
 /**
  * Hard caps on inbound join-code material. A join code reaches us from attacker-controllable
@@ -43,10 +72,11 @@ export const MIN_JOIN_VERSION = 1;
  * code from stressing the parser, smuggling a malformed issuer key into the blind-RSA import, or
  * injecting an oversize string into the onboarding screen.
  */
-export const MAX_JOIN_CODE_LEN = 4096; // whole `stiq:join:1:<b64url>` string
+export const MAX_JOIN_CODE_LEN = 4096; // whole `stiq:join:2:<b64url>` string (fits 5 mirrors)
 const MAX_ISSUER_KEY_BYTES = 2048; // decoded SPKI DER (RSA-4096 ≈ 550B; generous ceiling)
 const MAX_LABEL_LEN = 200; // community name / organizer label shown in the UI
 const HEX64_RE = /^[0-9a-f]{64}$/i; // Nostr pubkey: 32 bytes, lower/upper hex
+const CID_RE = /^[0-9a-f]{16}$/i; // walletKeyFingerprint output: 8 bytes, lower/upper hex
 
 /**
  * A plausibly-shaped issuer key: decodes as base64 and is within the SPKI size ceiling.
@@ -59,6 +89,17 @@ export function isPlausibleIssuerKey(b64: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Fail-closed verifier for a post-connect-fetched enrollment issuer key against the join code's
+ * pinned `cid`. `cid` is `walletKeyFingerprint(issuerKeyB64)` computed by whoever mints the invite
+ * (organizer); this client recomputes the SAME hash over the key it just fetched from the relay's
+ * NIP-11 `issuer_keys.enroll` and requires an EXACT match before ever blinding a token against it.
+ * Any falsy input (empty key, empty/undefined cid) fails closed to `false`.
+ */
+export function enrollKeyMatchesCid(issuerKeyB64: string, cid: string): boolean {
+  return !!issuerKeyB64 && !!cid && walletKeyFingerprint(issuerKeyB64) === cid.toLowerCase();
 }
 
 /**
@@ -81,8 +122,10 @@ export type JoinResult = {ok: true; join: JoinCode} | {ok: false; error: string}
 /** On-wire JSON shape (compact keys keep the QR small). */
 interface JoinJson {
   v: number;
-  r: string;
-  ik: string;
+  /** v1 relay onion ws URL. Optional in v2 (superseded by `rs`; read only as its fallback). */
+  r?: string;
+  /** v1 issuer key, inline. Optional in v2 — absent means "resolve post-connect via `cid`". */
+  ik?: string;
   i: string;
   cn?: string;
   on?: string;
@@ -92,7 +135,7 @@ interface JoinJson {
   /** Shared community key (base64) — lets the member attribute blind posts. Absent for legacy. */
   ck?: string;
   /** Shared Tor v3 onion client-auth key (base32) — reach credential for an auth-gated relay onion
-   *  (lever 2). Absent for a public onion. */
+   *  (lever 2). v1 only (v2 carries the per-mirror auth key inside `rs`); absent for a public onion. */
   oa?: string;
   /** Posting-token issuer public key (K_post, base64 SPKI) — token domain separation (#3/#4/#29).
    *  Absent when the organizer runs a single issuer key. */
@@ -100,6 +143,18 @@ interface JoinJson {
   /** Read-token issuer public key (K_read, base64 SPKI) — read half of token domain separation.
    *  Absent when the organizer runs a single issuer key. */
   rk?: string;
+  /**
+   * v2: relay mirror list — `[wsOnionUrl, onionAuthKeyOrNull][]`. Falls back to `r`+`oa` as a
+   * one-element list when absent (a v2 code with no mirrors of its own). Capped at MAX_MIRRORS.
+   */
+  rs?: Array<[string, string | null]>;
+  /**
+   * v2: relay-independent community id — 16-hex `walletKeyFingerprint(enrollIssuerKey)`. Pins
+   * community identity across mirrors and is the verification target for a deferred `ik`.
+   */
+  cid?: string;
+  /** v2: OPTIONAL advisory expiry, unix seconds. UX only — the client never enforces it. */
+  x?: number;
 }
 
 interface TextCodec {
@@ -126,37 +181,51 @@ function fromBase64Url(u: string): string {
 }
 
 export function encodeJoinCode(j: JoinCode): string {
+  const c = j.community;
+  // Mirror list: prefer the full `relays` set (v2), else fall back to the single relayUrl/
+  // onionAuthKey pair — byte-identical to the pre-mirror shape for a single-relay community.
+  const relayEntries: Array<[string, string | null]> =
+    c.relays && c.relays.length > 0
+      ? c.relays.slice(0, MAX_MIRRORS).map((r): [string, string | null] => [r.url, r.onionAuthKey ?? null])
+      : [[c.relayUrl, c.onionAuthKey ?? null]];
   const json: JoinJson = {
     v: JOIN_VERSION,
-    r: j.community.relayUrl,
-    ik: j.community.issuerPublicKey,
     i: j.inviteCode,
+    rs: relayEntries,
   };
-  if (j.community.name) {
-    json.cn = j.community.name;
+  // Relay-independent identity id: prefer an already-pinned `cid`, else derive it from the
+  // (resolved) issuer key. Intentionally does NOT emit `ik` — v2 always defers the enrollment key
+  // to a post-connect NIP-11 fetch, verified against this cid (see enrollKeyMatchesCid above).
+  const cid = c.cid ?? (c.issuerPublicKey ? walletKeyFingerprint(c.issuerPublicKey) : undefined);
+  if (cid) {
+    json.cid = cid;
   }
-  if (j.community.organizerLabel) {
-    json.on = j.community.organizerLabel;
+  if (c.name) {
+    json.cn = c.name;
   }
-  if (j.community.organizerPubkey) {
-    json.op = j.community.organizerPubkey;
+  if (c.organizerLabel) {
+    json.on = c.organizerLabel;
   }
-  if (j.community.tagPolicy) {
-    json.tp = encodeTagPolicy(j.community.tagPolicy);
+  if (c.organizerPubkey) {
+    json.op = c.organizerPubkey;
   }
-  if (j.community.communityKey) {
-    json.ck = j.community.communityKey;
+  if (c.tagPolicy) {
+    json.tp = encodeTagPolicy(c.tagPolicy);
   }
-  if (j.community.onionAuthKey) {
-    json.oa = j.community.onionAuthKey;
+  if (c.communityKey) {
+    json.ck = c.communityKey;
   }
   // Purpose-specific issuer keys (token domain separation, #3/#4/#29). Emitted only when present so
-  // a single-issuer-key community's code is byte-identical to before.
-  if (j.community.postIssuerPublicKey) {
-    json.pk = j.community.postIssuerPublicKey;
+  // a single-issuer-key community's code is byte-identical to before. Still inlined this increment —
+  // only the enrollment key (`ik`) defers to post-connect fetch.
+  if (c.postIssuerPublicKey) {
+    json.pk = c.postIssuerPublicKey;
   }
-  if (j.community.readIssuerPublicKey) {
-    json.rk = j.community.readIssuerPublicKey;
+  if (c.readIssuerPublicKey) {
+    json.rk = c.readIssuerPublicKey;
+  }
+  if (typeof c.advisoryExpiry === 'number' && Number.isFinite(c.advisoryExpiry)) {
+    json.x = c.advisoryExpiry;
   }
   const b64 = bytesToBase64(utf8Encode(JSON.stringify(json)));
   return `${JOIN_PREFIX}${JOIN_VERSION}:${toBase64Url(b64)}`;
@@ -164,6 +233,52 @@ export function encodeJoinCode(j: JoinCode): string {
 
 function err(error: string): JoinResult {
   return {ok: false, error};
+}
+
+/**
+ * Resolve one raw `rs` entry into a validated {@link RelayEntry}, or `undefined` to drop it.
+ * Malformed entries are DROPPED rather than failing the whole code — one bad mirror in an
+ * otherwise-good list shouldn't brick the invite (mirrors the anti-censorship "never let one
+ * relay sink the community" spirit). The whole-code parse only fails if EVERY mirror is dropped
+ * (see parseJoinCode), so there is no reachable relay at all.
+ */
+function parseMirrorEntry(entry: unknown): RelayEntry | undefined {
+  if (!Array.isArray(entry) || entry.length === 0) return undefined;
+  const url = String(entry[0] ?? '');
+  if (!isOnionWsUrl(url)) return undefined;
+  const authRaw: unknown = entry.length > 1 ? entry[1] : null;
+  if (authRaw === null || authRaw === undefined) {
+    return {url, onionAuthKey: null};
+  }
+  if (typeof authRaw === 'string' && isValidAuthKeyBase32(authRaw)) {
+    return {url, onionAuthKey: authRaw};
+  }
+  // A non-null auth key that fails validation is worse than none (a bad reach credential can
+  // never connect) — fail closed on this entry rather than admit it as if public.
+  return undefined;
+}
+
+/** Parse+validate the `rs` array, capping at MAX_MIRRORS BEFORE per-entry validation (bounds the
+ *  work a crafted oversize array can force before any of it is checked). */
+function parseMirrorList(raw: unknown): RelayEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: RelayEntry[] = [];
+  for (const entry of raw.slice(0, MAX_MIRRORS)) {
+    const parsed = parseMirrorEntry(entry);
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
+
+/** v2 relay resolution: `rs` when present, else the legacy `r`+`oa` pair as a one-element list. */
+function resolveV2Relays(json: JoinJson): RelayEntry[] {
+  if (Array.isArray(json.rs)) {
+    return parseMirrorList(json.rs);
+  }
+  const r = String(json.r ?? '');
+  if (!isOnionWsUrl(r)) return [];
+  const oa = typeof json.oa === 'string' && isValidAuthKeyBase32(json.oa) ? json.oa : null;
+  return [{url: r, onionAuthKey: oa}];
 }
 
 export function parseJoinCode(text: string): JoinResult {
@@ -205,23 +320,80 @@ export function parseJoinCode(text: string): JoinResult {
     return err('malformed join code');
   }
 
-  const relayUrl = String(json.r ?? '');
-  const issuerPublicKey = String(json.ik ?? '');
+  let community: Community;
+  if (versionNum >= 2) {
+    // v2 (and any newer version — read via the same known-field parser, see the warn above): relay
+    // mirrors + relay-independent identity, with the enrollment key resolved either inline or later
+    // via a post-connect NIP-11 fetch verified against `cid`.
+    const relays = resolveV2Relays(json);
+    if (relays.length === 0) {
+      return err('join code relay is not an onion address');
+    }
+
+    let cid: string | undefined;
+    if (typeof json.cid === 'string' && json.cid) {
+      if (!CID_RE.test(json.cid)) {
+        return err('join code community id is malformed');
+      }
+      cid = json.cid.toLowerCase();
+    }
+
+    let issuerPublicKey: string;
+    if (typeof json.ik === 'string' && json.ik) {
+      if (!isPlausibleIssuerKey(json.ik)) {
+        return err('join code issuer key is malformed');
+      }
+      if (cid && !enrollKeyMatchesCid(json.ik, cid)) {
+        return err('join code issuer key does not match community id');
+      }
+      issuerPublicKey = json.ik;
+    } else {
+      // No inline key: this client resolves it post-connect from the relay's NIP-11
+      // (issuer_keys.enroll) and verifies it against `cid` — so `cid` is the one thing that
+      // MUST be present when `ik` is deferred, or there is nothing to verify the fetch against.
+      if (!cid) {
+        return err('join code missing issuer key');
+      }
+      issuerPublicKey = ''; // sentinel: deferred, resolved by the enrollment flow before blinding
+    }
+
+    community = {relayUrl: relays[0]!.url, issuerPublicKey, relays};
+    if (relays[0]!.onionAuthKey) {
+      community.onionAuthKey = relays[0]!.onionAuthKey;
+    }
+    if (cid) {
+      community.cid = cid;
+    }
+    if (typeof json.x === 'number' && Number.isFinite(json.x)) {
+      community.advisoryExpiry = json.x;
+    }
+  } else {
+    // v1: unchanged — relay + issuer key both required inline, no mirrors, no deferral.
+    const relayUrl = String(json.r ?? '');
+    const issuerPublicKey = String(json.ik ?? '');
+    if (!isOnionWsUrl(relayUrl)) {
+      return err('join code relay is not an onion address');
+    }
+    if (!issuerPublicKey) {
+      return err('join code missing issuer key');
+    }
+    if (!isPlausibleIssuerKey(issuerPublicKey)) {
+      return err('join code issuer key is malformed');
+    }
+    community = {relayUrl, issuerPublicKey};
+    // Nice-to-have: derive the same relay-independent identity id a v2 code would carry, purely
+    // for display/dedup — a v1 code is never rejected for lacking it.
+    community.cid = walletKeyFingerprint(issuerPublicKey);
+    if (typeof json.oa === 'string' && isValidAuthKeyBase32(json.oa)) {
+      community.onionAuthKey = json.oa;
+    }
+  }
+
   const inviteCode = String(json.i ?? '').toUpperCase();
-  if (!isOnionWsUrl(relayUrl)) {
-    return err('join code relay is not an onion address');
-  }
-  if (!issuerPublicKey) {
-    return err('join code missing issuer key');
-  }
-  if (!isPlausibleIssuerKey(issuerPublicKey)) {
-    return err('join code issuer key is malformed');
-  }
   if (!isInviteCode(inviteCode)) {
     return err('join code has an invalid invite');
   }
 
-  const community: Community = {relayUrl, issuerPublicKey};
   if (typeof json.cn === 'string' && json.cn) {
     if (json.cn.length > MAX_LABEL_LEN) {
       return err('join code community name is too long');
@@ -251,10 +423,6 @@ export function parseJoinCode(text: string): JoinResult {
       return err('join code community key is malformed');
     }
     community.communityKey = json.ck;
-  }
-  // Shared onion client-auth key (base32) — reach credential for an auth-gated relay onion.
-  if (typeof json.oa === 'string' && isValidAuthKeyBase32(json.oa)) {
-    community.onionAuthKey = json.oa;
   }
   // Purpose-specific issuer keys (token domain separation, #3/#4/#29). Validated with the SAME bound
   // as `ik` (isPlausibleIssuerKey) and rejected when malformed, so a crafted code can't smuggle a bad

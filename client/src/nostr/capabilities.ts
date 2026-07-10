@@ -51,6 +51,20 @@ export interface RelayCapabilities {
     binding?: string;
     read?: string;
   };
+  /**
+   * FULL purpose public keys (base64 SPKI) the relay advertises under `issuer_keys` — the
+   * post-connect fetch substrate for join-code v2's deferred enrollment key (see
+   * ../onboarding/join `enrollKeyMatchesCid`). `enroll` is the key a deferred `Community.
+   * issuerPublicKey === ''` resolves to; `posting`/`read` are carried for future consumers.
+   * Absent (undefined) fields mean the relay didn't advertise that purpose key (or runs a single
+   * issuer key with no domain separation) — never an empty string, {@link parseRelayCapabilities}
+   * maps `''` to `undefined` on read.
+   */
+  issuerKeys: {
+    enroll?: string;
+    posting?: string;
+    read?: string;
+  };
   /** Kinds the relay accepts (advertised allow-list, else the client's own kind union). */
   allowedKinds: number[];
   /** Standard NIP-11 `limitation` sub-fields the client cares about. */
@@ -129,6 +143,7 @@ export function defaultRelayCapabilities(): RelayCapabilities {
       contentEncryption: false,
     },
     purposeKeyFingerprints: {},
+    issuerKeys: {},
     allowedKinds: [...CLIENT_KINDS],
     limitation: {},
     supportedNips: RELAY_SUPPORTS_NIP29 ? [29] : [],
@@ -171,6 +186,12 @@ function normFingerprint(v: unknown): string | undefined {
   if (typeof s !== 'string' || s.length === 0) return undefined;
   const colon = s.indexOf(':');
   return (colon >= 0 ? s.slice(colon + 1) : s).toLowerCase();
+}
+
+/** A non-empty string, else undefined. Maps `''` (relay's "no such purpose key") to undefined so
+ *  callers can `?? `/truthiness-check a single field instead of distinguishing '' from absent. */
+function strOrUndef(v: unknown): string | undefined {
+  return typeof v === 'string' && v.length > 0 ? v : undefined;
 }
 
 /** Extract supported_nips from a parsed NIP-11 relay information document. */
@@ -261,6 +282,18 @@ export function parseRelayCapabilities(doc: unknown): RelayCapabilities {
 
     const allowed = numArrayOrUndef(stiq.allowed_kinds);
     if (allowed) caps.allowedKinds = allowed;
+
+    // Full issuer public keys (base64 SPKI), the post-connect fetch substrate for join-code v2's
+    // deferred enrollment key. The relay advertises '' for a purpose it runs no distinct key for;
+    // strOrUndef normalizes that to undefined so a caller's truthiness check is enough.
+    if (isObject(stiq.issuer_keys)) {
+      const keys = stiq.issuer_keys;
+      caps.issuerKeys = {
+        enroll: strOrUndef(keys.enroll),
+        posting: strOrUndef(keys.posting),
+        read: strOrUndef(keys.read),
+      };
+    }
   }
 
   return caps;

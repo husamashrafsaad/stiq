@@ -2,6 +2,7 @@ package relayapp
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
 
@@ -26,6 +27,7 @@ import (
 //	  "pow": { "enroll": <int>, "dm": <int> },
 //	  "token_domain_sep": <bool>,
 //	  "issuer_key_fingerprints": { "enroll": [<string>...], "posting": [...], "binding": [...] },
+//	  "issuer_keys": { "enroll": <string>, "posting": <string>, "read": <string> },
 //	  "allowed_kinds": [<int>...],
 //	  "reject_codes_version": <int>
 //	}
@@ -66,6 +68,17 @@ func StiqCapabilities(cfg *config.Config) map[string]any {
 			"posting": keyFingerprints(cfg.PostingIssuerPublicKeys),
 			"binding": keyFingerprints(cfg.BindingIssuerPublicKeys),
 		},
+		// issuer_keys carries the RAW base64-encoded SPKI DER for the first configured key in each
+		// list (not a fingerprint) so a v2-onboarding client can pin/verify it directly:
+		// sha256(utf8(issuer_keys.enroll))[:16] must reproduce the join code's cid. This MUST be
+		// byte-identical to the organizer's issuer_public.b64 (itself base64(DER SPKI), never PEM),
+		// which is the same invariant the C5 domain-sep gate already relies on. posting/read are ""
+		// until their dedicated key lists are configured (posting) or exist (read; no config list yet).
+		"issuer_keys": map[string]any{
+			"enroll":  firstKeyB64(cfg.IssuerPublicKeys),
+			"posting": firstKeyB64(cfg.PostingIssuerPublicKeys),
+			"read":    "",
+		},
 		"allowed_kinds":        allowed,
 		"reject_codes_version": policy.RejectCodesVersion,
 	}
@@ -88,4 +101,20 @@ func keyFingerprints(pems []string) []string {
 		out = append(out, "sha256:"+hex.EncodeToString(sum[:]))
 	}
 	return out
+}
+
+// firstKeyB64 returns the standard-base64 encoding of the DECODED DER (SPKI) bytes of the first
+// PEM-encoded key in pems, or "" when the list is empty or the first entry fails to PEM-decode.
+// Unlike keyFingerprints (which hashes the DER for a stable identifier), this returns the DER
+// itself so a v2-onboarding client can feed it straight into walletKeyFingerprint(enrollKeyB64) —
+// it must be byte-identical to the organizer's issuer_public.b64 for that cid check to hold.
+func firstKeyB64(pems []string) string {
+	if len(pems) == 0 {
+		return ""
+	}
+	block, _ := pem.Decode([]byte(pems[0]))
+	if block == nil {
+		return ""
+	}
+	return base64.StdEncoding.EncodeToString(block.Bytes)
 }
