@@ -13,7 +13,7 @@ import (
 // StiqCapabilities builds the stiq-specific capability block advertised inside the relay's NIP-11
 // document under the "stiq-capabilities" key (see the NIP-11 interceptor in main.go). It lets a
 // stiq client discover — before it publishes anything — which stiq extensions this relay enforces
-// (blind_required, weight-pricing, private-group read auth), the effective PoW bars, whether token
+// (blind_required, weight-pricing, private-group read auth, P3 holder-proof required), the effective PoW bars, whether token
 // domain separation is active, the issuer-key fingerprints to pin, the accepted event kinds, and
 // the reject-code vocabulary version. It is purely descriptive: it changes no admission behaviour,
 // exposes no per-member state, and a generic Nostr client simply ignores the extra key. It is built
@@ -23,7 +23,8 @@ import (
 //
 //	{
 //	  "schema_version": <int>,
-//	  "enforced": { "blind_required": <bool>, "bytes_per_token": <int>, "private_group_read_auth": <bool> },
+//	  "enforced": { "blind_required": <bool>, "bytes_per_token": <int>, "private_group_read_auth": <bool>,
+//	                "holder_proof_required": <bool> },
 //	  "pow": { "enroll": <int>, "dm": <int> },
 //	  "token_domain_sep": <bool>,
 //	  "issuer_key_fingerprints": { "enroll": [<string>...], "posting": [...], "binding": [...] },
@@ -52,6 +53,7 @@ func StiqCapabilities(cfg *config.Config) map[string]any {
 			"blind_required":          cfg.BlindRequired,
 			"bytes_per_token":         cfg.BytesPerToken,
 			"private_group_read_auth": cfg.PrivateGroupReadAuth,
+			"holder_proof_required":   cfg.HolderProofRequired,
 		},
 		"pow": map[string]any{
 			"enroll": enrollPoW,

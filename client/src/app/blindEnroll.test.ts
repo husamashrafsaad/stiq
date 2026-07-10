@@ -6,6 +6,7 @@ import {Enrollment, type Session} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
 import {communityId} from '../communities/communityStore';
 import {EpochWallet, walletKeyFingerprint} from '../blind/wallet';
+import {newTokenKeypair} from '../blind/holderProof';
 import {getActiveCommunityKey as moduleActiveKey} from '../blind/communityKey';
 import type {Event} from 'nostr-tools/pure';
 
@@ -73,7 +74,12 @@ async function seedWallet(secure: InMemorySecureStorage, relayUrl: string, n = 5
     communityId(relayUrl);
   // Stamp the issuer-key fingerprint the runtime's key-siloed wallet expects (matches a real draw).
   const wallet = new EpochWallet(secure, slotId, walletKeyFingerprint('aXNz'));
-  const tokens = Array.from({length: n}, () => ({token: new Uint8Array(32), sig: new Uint8Array(32)}));
+  // Real holder-bound keypairs (P3): these tokens are spent + posted blind, so token 0's secret must
+  // be a valid key and `token` its matching x-only pubkey.
+  const tokens = Array.from({length: n}, () => {
+    const {q, Q} = newTokenKeypair();
+    return {token: Q, sig: new Uint8Array(32), secret: q};
+  });
   await wallet.add(0, tokens);
 }
 

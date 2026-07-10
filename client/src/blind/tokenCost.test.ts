@@ -41,6 +41,22 @@ describe('tokenCost / chargeableWeight (relay parity)', () => {
     expect(withTokens).toBe(base); // adding tokens must not change the price
   });
 
+  it('excludes stiq_spend (P3 holder proofs) from weight — a multi-token post must not self-price its proofs', () => {
+    const base = chargeableWeight('body', [['t', 'x']]);
+    const withOneSpend = chargeableWeight('body', [['t', 'x'], ['stiq_spend', 'C'.repeat(400)]]);
+    // Several proofs at once (a weight-priced post spending many tokens) — a big stiq_spend payload
+    // must never inflate chargeableWeight, or the relay rejects the very multi-token post the
+    // client priced as affordable (crypto mustFix #1).
+    const withManySpends = chargeableWeight('body', [
+      ['t', 'x'],
+      ['stiq_spend', 'C'.repeat(400)],
+      ['stiq_spend', 'D'.repeat(400)],
+      ['stiq_spend', 'E'.repeat(400)],
+    ]);
+    expect(withOneSpend).toBe(base);
+    expect(withManySpends).toBe(base);
+  });
+
   it('disabled (bytesPerToken<=0) always costs exactly 1 token', () => {
     expect(tokenCost('x'.repeat(9999), [], 0)).toBe(1);
     expect(tokenCost('x'.repeat(9999), [], -3)).toBe(1);

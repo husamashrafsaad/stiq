@@ -4,6 +4,7 @@ import {filterFeed, buildModeratedFeed} from './filter';
 import * as moderatorsModule from './moderators';
 import {InMemoryEventStore} from '../nostr/store';
 import {toBlindEvent, assembleBlindEvent} from '../blind/blindPost';
+import {newTokenKeypair} from '../blind/holderProof';
 import {mintGroupKey} from '../channels/groupCrypto';
 import {setActiveCommunityKey} from '../blind/communityKey';
 import {clearAuthorCache} from '../blind/identity';
@@ -139,7 +140,10 @@ describe('buildModeratedFeed', () => {
 
 describe('buildModeratedFeed — unattributable blind posts (anonymization enforcement)', () => {
   const communityKey = mintGroupKey();
-  const token: Token = {token: Uint8Array.of(1), sig: Uint8Array.of(2)};
+  // Real holder-bound keypair so the attributed post's signer pubkey (== hex(Q)) matches its
+  // attribution binding and decrypts back to the author (P3).
+  const {q: tokenSecret, Q: tokenPub} = newTokenKeypair();
+  const token: Token = {token: tokenPub, sig: Uint8Array.of(2), secret: tokenSecret};
   const authorSk = generateSecretKey();
 
   afterEach(() => {
@@ -159,12 +163,7 @@ describe('buildModeratedFeed — unattributable blind posts (anonymization enfor
       communityKey,
       {name: 'alice'},
     );
-    const unattr = assembleBlindEvent(
-      {kind: 1, created_at: 100, tags: [], content: 'spoof'},
-      [token],
-      generateSecretKey(),
-      'garbage',
-    );
+    const unattr = assembleBlindEvent({kind: 1, created_at: 100, tags: [], content: 'spoof'}, [token], 'garbage');
     store.save(plain);
     store.save(attributed);
     store.save(unattr);
@@ -179,12 +178,7 @@ describe('buildModeratedFeed — unattributable blind posts (anonymization enfor
     clearAuthorCache();
     setActiveCommunityKey(null);
     const store = new InMemoryEventStore();
-    const unattr = assembleBlindEvent(
-      {kind: 1, created_at: 100, tags: [], content: 'spoof'},
-      [token],
-      generateSecretKey(),
-      'garbage',
-    );
+    const unattr = assembleBlindEvent({kind: 1, created_at: 100, tags: [], content: 'spoof'}, [token], 'garbage');
     store.save(unattr);
     const {visible} = buildModeratedFeed(store, mods);
     expect(visible.map(p => p.id)).toContain(unattr.id);

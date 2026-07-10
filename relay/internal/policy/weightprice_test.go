@@ -44,6 +44,9 @@ func TestChargeableParity(t *testing.T) {
 		{"", nostr.Tags{{"t", "news"}}, 7}, // (1+1)+(4+1)
 		{"x", nostr.Tags{{"stiq_token", "AAAA"}, {"stiq_sig", "BBBB"}, {"t", "hi"}}, 6}, // token tags excluded
 		{"مرحبا😀", nostr.Tags{{"stiq_attr", "zz"}}, 27},                                 // (10+4)+((9+1)+(2+1))
+		// P3: stiq_spend (the holder-bound spend proof) must be excluded exactly like stiq_token/
+		// stiq_sig — crypto red-team mustFix #1 (the circularity trap for multi-token posts).
+		{"x", nostr.Tags{{"stiq_token", "AAAA"}, {"stiq_sig", "BBBB"}, {"stiq_spend", "CCCC"}, {"t", "hi"}}, 6},
 	}
 	for i, c := range cases {
 		if got := chargeableSize(&nostr.Event{Content: c.content, Tags: c.tags}); got != c.want {
@@ -77,6 +80,15 @@ func TestTokenCostFormula(t *testing.T) {
 	}}
 	if got := TokenCost(withTokens, 10); got != 3 {
 		t.Fatalf("token tags must not price themselves, got %d", got)
+	}
+	// P3: a huge stiq_spend (holder-bound spend proof) tag must likewise not inflate the price —
+	// without this a weight-priced multi-token holder-bound post is rejected codeTokenInsufficient
+	// because the relay would charge for proof bytes the client never budgeted for.
+	withSpend := &nostr.Event{Content: strings.Repeat("a", 25), Tags: nostr.Tags{
+		{"stiq_token", big}, {"stiq_sig", big}, {"stiq_spend", big},
+	}}
+	if got := TokenCost(withSpend, 10); got != 3 {
+		t.Fatalf("stiq_spend must not price itself, got %d", got)
 	}
 	// A NON-token tag DOES count: content "" + tag ["t","aaa…24"] = 2 + 25 = 27 bytes → ceil(27/10)=3.
 	withTag := &nostr.Event{Content: "", Tags: nostr.Tags{{"t", strings.Repeat("a", 24)}}}

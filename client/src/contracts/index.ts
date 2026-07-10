@@ -248,6 +248,15 @@ export const GROUP_KINDS: number[] = [
 export const TAG_TOKEN = 'stiq_token';
 /** Tag carrying the base64 issuer blind signature over the token. */
 export const TAG_SIG = 'stiq_sig';
+/**
+ * Tag carrying one token's base64 BIP-340 holder-proof signature (P3 holder-bound tokens; see
+ * blind/holderProof). Positional: for a spent token at index i>=1, exactly one `stiq_spend` tag
+ * proves that token's secret `q_i` signed {@link SPEND_DOMAIN}-bound digest over the event's own
+ * pubkey. Token 0 needs no proof — it IS the event's throwaway signer (event.pubkey == Q0), so its
+ * holder proof is the event's own BIP-340 signature. Excluded from chargeable weight on both sides
+ * (relay weight.go, client blind/tokenCost.ts) so proofs never self-price.
+ */
+export const TAG_SPEND = 'stiq_spend';
 /** Tag carrying the base64 NIP-44 ciphertext of the author attestation (see blind/attribution). */
 export const TAG_ATTR = 'stiq_attr';
 
@@ -275,6 +284,15 @@ export const ATTR_GRAD = 'g';
 /** Random token width (bytes). Enrollment credentials and posting/read tokens share it so the
  *  relay verifier is unchanged across all token kinds. */
 export const TOKEN_BYTES = 32;
+
+/**
+ * Domain-separation prefix for the P3 holder-proof digest (blind/holderProof `spendMessage`):
+ * `digest = sha256(utf8(SPEND_DOMAIN) || event.pubkey_bytes)`, a 32-byte digest bound to the
+ * event's own pubkey (never `event.id` — that would create a tag-in-preimage circularity). 13
+ * ASCII bytes. Must stay byte-identical to the relay's `spendDomain` const (policy/membership.go)
+ * or every holder proof fails to verify.
+ */
+export const SPEND_DOMAIN = 'stiq-spend-v1';
 
 /** NIP-40 expiration window for mailbox events: the relay may drop the event after this, so a
  *  request/response mailbox self-purges. Shared by enrollment, draw, and read-unlock exchanges. */

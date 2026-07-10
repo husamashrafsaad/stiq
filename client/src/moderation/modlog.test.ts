@@ -10,6 +10,7 @@ import {
   UNATTRIBUTED_REPORT_TYPE,
 } from './modlog';
 import {toBlindEvent, assembleBlindEvent} from '../blind/blindPost';
+import {newTokenKeypair} from '../blind/holderProof';
 import {mintGroupKey} from '../channels/groupCrypto';
 import {setActiveCommunityKey} from '../blind/communityKey';
 import type {Token} from '../blind/wallet';
@@ -408,14 +409,16 @@ describe('filterModLog — new action types', () => {
 
 describe('buildModLog — unattributable blind posts (anonymization enforcement)', () => {
   const communityKey = mintGroupKey();
-  const token: Token = {token: Uint8Array.of(1), sig: Uint8Array.of(2)};
+  // Real holder-bound keypair so the attributed post decrypts back to its author (P3 signs with q0).
+  const {q: tokenSecret, Q: tokenPub} = newTokenKeypair();
+  const token: Token = {token: tokenPub, sig: Uint8Array.of(2), secret: tokenSecret};
   const authorSk = generateSecretKey();
 
   beforeEach(() => setActiveCommunityKey(communityKey));
   afterEach(() => setActiveCommunityKey(null));
 
   function unattrBlind(content: string, kind = 1): Event {
-    return assembleBlindEvent({kind, created_at: 100, tags: [], content}, [token], generateSecretKey(), 'garbage');
+    return assembleBlindEvent({kind, created_at: 100, tags: [], content}, [token], 'garbage');
   }
 
   it('surfaces an unattributable post as an automatic structural hide', () => {

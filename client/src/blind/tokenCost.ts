@@ -13,7 +13,7 @@
  * event's weight and honest non-ASCII posts (Arabic, emoji) get rejected as under-paid. See
  * tokenCost.test.ts, which pins the exact byte counts shared with the Go weightprice_test.go.
  */
-import {TAG_SIG, TAG_TOKEN} from './protocol';
+import {TAG_SIG, TAG_TOKEN, TAG_SPEND} from './protocol';
 
 /** UTF-8 byte length of `s` — matches Go len(string). Uses TextEncoder when present, else counts by code point. */
 export function utf8ByteLength(s: string): number {
@@ -33,13 +33,14 @@ export function utf8ByteLength(s: string): number {
 /**
  * chargeableWeight mirrors the relay's chargeableSize EXACTLY: content bytes + every tag element's
  * bytes (+1 per element for the delimiter), EXCLUDING the anti-spam token tags (stiq_token /
- * stiq_sig) so the tokens never price themselves (the circularity trap). stiq_attr IS counted — it
- * is real stored ciphertext, so the caller must include the built attribution tag before pricing.
+ * stiq_sig / stiq_spend) so neither the tokens nor their P3 holder proofs ever price themselves
+ * (the circularity trap). stiq_attr IS counted — it is real stored ciphertext, so the caller must
+ * include the built attribution tag before pricing.
  */
 export function chargeableWeight(content: string, tags: readonly string[][]): number {
   let n = utf8ByteLength(content);
   for (const tag of tags) {
-    if (tag.length >= 1 && (tag[0] === TAG_TOKEN || tag[0] === TAG_SIG)) {
+    if (tag.length >= 1 && (tag[0] === TAG_TOKEN || tag[0] === TAG_SIG || tag[0] === TAG_SPEND)) {
       continue;
     }
     for (const el of tag) {

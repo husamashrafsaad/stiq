@@ -50,7 +50,7 @@ function countingMint(): MintToken {
   let n = 0;
   return async (): Promise<Token> => {
     const i = n++;
-    return {token: Uint8Array.of(i), sig: Uint8Array.of(255 - i)};
+    return {token: Uint8Array.of(i), sig: Uint8Array.of(255 - i), secret: Uint8Array.of(i, 1)};
   };
 }
 
@@ -112,7 +112,7 @@ describe('EpochWallet', () => {
     const flakyMint: MintToken = async () => {
       if (n === 2) throw new Error('issuer offline');
       const i = n++;
-      return {token: Uint8Array.of(i), sig: Uint8Array.of(i)};
+      return {token: Uint8Array.of(i), sig: Uint8Array.of(i), secret: Uint8Array.of(i, 2)};
     };
     await expect(w.draw(9, 5, flakyMint)).rejects.toThrow('issuer offline');
     expect(await w.count()).toBe(2); // the two that succeeded are kept
@@ -130,8 +130,8 @@ describe('EpochWallet', () => {
   it('deposits a pre-drawn batch (the Tor draw path) and spends it', async () => {
     const w = new EpochWallet(new InMemoryStorage());
     const batch: Token[] = [
-      {token: Uint8Array.of(10), sig: Uint8Array.of(20)},
-      {token: Uint8Array.of(11), sig: Uint8Array.of(21)},
+      {token: Uint8Array.of(10), sig: Uint8Array.of(20), secret: Uint8Array.of(30)},
+      {token: Uint8Array.of(11), sig: Uint8Array.of(21), secret: Uint8Array.of(31)},
     ];
     const total = await w.add(5, batch);
     expect(total).toBe(2);
@@ -159,8 +159,8 @@ describe('EpochWallet', () => {
     await w.draw(1, 5, countingMint()); // seed t0..t4
 
     const deposit: Token[] = [
-      {token: Uint8Array.of(100), sig: Uint8Array.of(200)},
-      {token: Uint8Array.of(101), sig: Uint8Array.of(201)},
+      {token: Uint8Array.of(100), sig: Uint8Array.of(200), secret: Uint8Array.of(210)},
+      {token: Uint8Array.of(101), sig: Uint8Array.of(201), secret: Uint8Array.of(211)},
     ];
     const [addTotal, spent] = await Promise.all([w.add(1, deposit), w.spendMany(3)]);
 
@@ -195,7 +195,7 @@ describe('EpochWallet', () => {
 
     // Read the raw persisted blob and decode: the two spent tokens must be gone, only t2,t3 remain.
     const raw = await storage.getItem(WALLET_KEY);
-    const persisted = (JSON.parse(raw!) as {t: string; s: string; e: number}[]).map(
+    const persisted = (JSON.parse(raw!) as {t: string; s: string; e: number; k: string}[]).map(
       x => base64ToBytes(x.t)[0],
     );
     expect(persisted).toEqual([2, 3]);
@@ -203,15 +203,15 @@ describe('EpochWallet', () => {
     expect(persisted).not.toContain(1);
   });
 
-  it('round-trips a wallet persisted in the legacy on-disk format', async () => {
+  it('round-trips a wallet persisted in the current (holder-bound) on-disk format', async () => {
     const storage = new InMemoryStorage();
-    // Exactly what the pre-refactor code wrote: a JSON array of {t,s,e} base64 records plus a numeric
-    // epoch string under the same keys. The refactored wallet must load it without migration.
-    const legacy = [
-      {t: bytesToBase64(Uint8Array.of(9)), s: bytesToBase64(Uint8Array.of(90)), e: 3},
-      {t: bytesToBase64(Uint8Array.of(8)), s: bytesToBase64(Uint8Array.of(80)), e: 3},
+    // {t,s,e,k} base64 records plus a numeric epoch string under the same keys — `k` (base64 q) is
+    // the P3 addition; everything else is unchanged from the pre-P3 shape.
+    const current = [
+      {t: bytesToBase64(Uint8Array.of(9)), s: bytesToBase64(Uint8Array.of(90)), e: 3, k: bytesToBase64(Uint8Array.of(19))},
+      {t: bytesToBase64(Uint8Array.of(8)), s: bytesToBase64(Uint8Array.of(80)), e: 3, k: bytesToBase64(Uint8Array.of(18))},
     ];
-    await storage.setItem(WALLET_KEY, JSON.stringify(legacy));
+    await storage.setItem(WALLET_KEY, JSON.stringify(current));
     await storage.setItem(EPOCH_KEY, '3');
 
     const w = new EpochWallet(storage);
@@ -219,14 +219,53 @@ describe('EpochWallet', () => {
     expect(await w.lastEpoch()).toBe(3);
 
     const first = await w.spend();
-    expect(first!.token[0]).toBe(9); // FIFO: oldest legacy token first
+    expect(first!.token[0]).toBe(9); // FIFO: oldest token first
     expect(first!.sig[0]).toBe(90);
+    expect(first!.secret[0]).toBe(19);
 
-    // A mutation re-persists in the identical format — same keys, same {t,s,e} record shape.
+    // A mutation re-persists in the identical format — same keys, same {t,s,e,k} record shape.
     const raw = await storage.getItem(WALLET_KEY);
     expect(JSON.parse(raw!)).toEqual([
-      {t: bytesToBase64(Uint8Array.of(8)), s: bytesToBase64(Uint8Array.of(80)), e: 3},
+      {t: bytesToBase64(Uint8Array.of(8)), s: bytesToBase64(Uint8Array.of(80)), e: 3, k: bytesToBase64(Uint8Array.of(18))},
     ]);
+  });
+
+  // P3 clean cutover (contract §2.7/2.1): a pre-P3 bearer token has no `k` (secret) field, so
+  // isStoredToken filters it out on hydrate — it is discarded, never "repaired" or spent as if it
+  // were holder-bound. The wallet then reads as empty, which is what drives the normal low-watermark
+  // top-up / on-exhaustion redraw (no separate migration code path).
+  it('discards a legacy (k-less) bearer-token batch on hydrate — the clean P3 cutover', async () => {
+    const storage = new InMemoryStorage();
+    // Exactly what pre-P3 code wrote: {t,s,e} with NO k field.
+    const legacyBearer = [
+      {t: bytesToBase64(Uint8Array.of(9)), s: bytesToBase64(Uint8Array.of(90)), e: 3},
+      {t: bytesToBase64(Uint8Array.of(8)), s: bytesToBase64(Uint8Array.of(80)), e: 3},
+    ];
+    await storage.setItem(WALLET_KEY, JSON.stringify(legacyBearer));
+    await storage.setItem(EPOCH_KEY, '3');
+
+    const w = new EpochWallet(storage);
+    expect(await w.count()).toBe(0); // discarded, not "repaired" or spent
+    expect(await w.spend()).toBeNull();
+  });
+
+  // Robustness (contract §2.7): if an operator flips `holderProofRequired` WITHOUT rotating K_post
+  // (so the wallet's own fingerprint reconciliation never fires), the k-field filter is the
+  // backstop — a wallet full of pre-P3 tokens still reads empty (never stalls), so the ordinary
+  // exhaustion path redraws a fresh, holder-bound batch under the SAME key.
+  it('a flag-flip-without-rotation still empties the wallet (k-filter backstop) and a redraw refills it', async () => {
+    const storage = new InMemoryStorage();
+    const legacyBearer = [{t: bytesToBase64(Uint8Array.of(1)), s: bytesToBase64(Uint8Array.of(2)), e: 5}];
+    await storage.setItem(WALLET_KEY, JSON.stringify(legacyBearer));
+    await storage.setItem(EPOCH_KEY, '5');
+
+    const w = new EpochWallet(storage);
+    expect(await w.count()).toBe(0); // empty despite storage holding a (now-unspendable) legacy batch
+
+    // The normal top-up (draw) refills it with holder-bound tokens under the same wallet.
+    const total = await w.draw(6, 2, countingMint());
+    expect(total).toBe(2);
+    expect(await w.count()).toBe(2);
   });
 });
 

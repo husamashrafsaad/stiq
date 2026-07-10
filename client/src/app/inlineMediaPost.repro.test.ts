@@ -13,6 +13,7 @@ import {Enrollment, type Session} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
 import {communityId} from '../communities/communityStore';
 import {EpochWallet, walletKeyFingerprint} from '../blind/wallet';
+import {newTokenKeypair} from '../blind/holderProof';
 import type {Community} from '../onboarding/community';
 import {type Event} from 'nostr-tools/pure';
 
@@ -69,7 +70,14 @@ async function seedWallet(secure: InMemorySecureStorage, n = 5): Promise<void> {
   const slotId = (await ring.getActiveSlotId()) ?? communityId(RELAY_A);
   // Stamp the issuer-key fingerprint the runtime's key-siloed wallet expects (matches a real draw).
   const wallet = new EpochWallet(secure, slotId, walletKeyFingerprint('aXNz'));
-  await wallet.add(0, Array.from({length: n}, () => ({token: new Uint8Array(32), sig: new Uint8Array(32)})));
+  // Real holder-bound keypairs (P3): these tokens are spent + posted blind by the runtime.
+  await wallet.add(
+    0,
+    Array.from({length: n}, () => {
+      const {q, Q} = newTokenKeypair();
+      return {token: Q, sig: new Uint8Array(32), secret: q};
+    }),
+  );
 }
 
 async function enrolledBlindRuntime() {

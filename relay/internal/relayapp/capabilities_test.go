@@ -2,6 +2,7 @@ package relayapp
 
 import (
 	"bytes"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
@@ -12,7 +13,12 @@ import (
 	"strings"
 	"testing"
 
+	secp256k1 "github.com/decred/dcrd/dcrec/secp256k1/v4"
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
+	"github.com/nbd-wtf/go-nostr"
+
 	"github.com/stiq/relay/internal/config"
+	"github.com/stiq/relay/internal/membership"
 	"github.com/stiq/relay/internal/policy"
 )
 
@@ -203,6 +209,185 @@ func TestStiqCapabilitiesIssuerKeysCidInvariant(t *testing.T) {
 	}
 	if config.SchemaVersion >= clientCapsSchemaPurposeFingerprints {
 		t.Errorf("config.SchemaVersion = %d, want strictly below client's CAPS_SCHEMA_PURPOSE_FINGERPRINTS=%d", config.SchemaVersion, clientCapsSchemaPurposeFingerprints)
+	}
+}
+
+// TestStiqCapabilitiesAdvertisesHolderProofRequired asserts the P3 holder-bound-token gate is
+// advertised in the enforced block, ships dark (false) by default, and reflects true when set.
+func TestStiqCapabilitiesAdvertisesHolderProofRequired(t *testing.T) {
+	_, enrollPEM := issuerKeyPEM(t)
+
+	dark := roundTrip(t, &config.Config{IssuerPublicKeys: []string{enrollPEM}})
+	enforcedDark := dark["enforced"].(map[string]any)
+	if enforcedDark["holder_proof_required"] != false {
+		t.Errorf("enforced.holder_proof_required = %v, want false (ships dark)", enforcedDark["holder_proof_required"])
+	}
+
+	lit := roundTrip(t, &config.Config{IssuerPublicKeys: []string{enrollPEM}, HolderProofRequired: true})
+	enforcedLit := lit["enforced"].(map[string]any)
+	if enforcedLit["holder_proof_required"] != true {
+		t.Errorf("enforced.holder_proof_required = %v, want true", enforcedLit["holder_proof_required"])
+	}
+}
+
+// TestRejectCodesVersionPinnedAtTwo pins policy.RejectCodesVersion at 2 (P3 added
+// codeHolderProofInvalid). A client switches on this exact number to know the reject-code
+// vocabulary it can rely on, so an accidental revert/bump here must fail loudly.
+func TestRejectCodesVersionPinnedAtTwo(t *testing.T) {
+	if policy.RejectCodesVersion != 2 {
+		t.Fatalf("policy.RejectCodesVersion = %d, want 2 (P3 holder-bound token)", policy.RejectCodesVersion)
+	}
+}
+
+// makeCredentialForToken mirrors relay_integration_test.go's makeCredential but blind-signs a
+// CALLER-CHOSEN token rather than random bytes — needed for holder-proof tests where token 0 must
+// equal a specific BIP-340 x-only pubkey Q, not arbitrary bytes.
+func makeCredentialForToken(t *testing.T, issuerSK *rsa.PrivateKey, token []byte) membership.Credential {
+	t.Helper()
+	cred, err := membership.RequestCredential(&issuerSK.PublicKey, token, membership.NewIssuer(issuerSK).BlindSign)
+	if err != nil {
+		t.Fatalf("RequestCredential: %v", err)
+	}
+	return cred
+}
+
+// spendProofForTest signs the P3 spend-message digest for a token i>=1 with its secret q,
+// independently re-deriving the shared contract's formula — sha256("stiq-spend-v1" || evPub) —
+// rather than reaching into policy's unexported spendMessage, exactly as the client does on its
+// side (the two don't share a file).
+func spendProofForTest(t *testing.T, qHex, evPubHex string) []byte {
+	t.Helper()
+	qBytes, err := hex.DecodeString(qHex)
+	if err != nil {
+		t.Fatalf("decode q: %v", err)
+	}
+	evPub, err := hex.DecodeString(evPubHex)
+	if err != nil {
+		t.Fatalf("decode event pubkey: %v", err)
+	}
+	digest := sha256.Sum256(append([]byte("stiq-spend-v1"), evPub...))
+	sig, err := schnorr.Sign(secp256k1.PrivKeyFromBytes(qBytes), digest[:])
+	if err != nil {
+		t.Fatalf("schnorr sign: %v", err)
+	}
+	return sig.Serialize()
+}
+
+// TestHolderProofHookOrderRegression is the end-to-end companion to
+// policy.TestHolderProofHookOrderInvariant: it drives the SAME forged shape (pubkey == a captured
+// Q whose token 0 would satisfy the holder-proof shortcut, but with a garbage signature) through
+// the REAL wired relay (New(), over an actual WebSocket). It must never be admitted.
+//
+// NOTE on what enforces this in practice: khatru's own EVENT-envelope handler validates event.ID
+// and event.CheckSignature() BEFORE invoking any RejectEvent hook at all (including our own
+// policy.RequireValidSignature), so on this exact transport path the invariant is enforced twice
+// over. The load-bearing, policy-level version of the claim — that policy.Membership.RejectEvent
+// run WITHOUT a prior signature check is fooled by the token0==event.pubkey shortcut, and that
+// ordering RequireValidSignature first in relay.go's RejectEvent chain is what prevents that — is
+// pinned precisely (and independent of khatru's gate) by
+// policy.TestHolderProofHookOrderInvariant. This test additionally pins the observable outcome on
+// the real, fully wired relay.
+func TestHolderProofHookOrderRegression(t *testing.T) {
+	issuerSK, issuerPEM := issuerKeyPEM(t)
+	cfg := config.Config{
+		Listen:              "127.0.0.1:0",
+		IssuerPublicKeys:    []string{issuerPEM},
+		AllowedKinds:        config.DefaultAllowedKinds,
+		HolderProofRequired: true,
+	}
+	relay, closeStore, _, err := New(cfg)
+	if err != nil {
+		t.Fatalf("build relay: %v", err)
+	}
+	t.Cleanup(closeStore)
+	srv := httptest.NewServer(relay)
+	t.Cleanup(srv.Close)
+	ws := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	_, Q := keypair(t) // a real BIP-340 x-only pubkey; deliberately never signed with its own secret
+	Qbytes, err := hex.DecodeString(Q)
+	if err != nil {
+		t.Fatalf("decode Q: %v", err)
+	}
+	cred := makeCredentialForToken(t, issuerSK, Qbytes) // token 0 == Q: shortcut would pass if reached
+
+	ev := &nostr.Event{
+		Kind:      1,
+		PubKey:    Q,
+		CreatedAt: nostr.Now(),
+		Content:   "forged",
+		Tags: nostr.Tags{
+			{"stiq_token", base64.StdEncoding.EncodeToString(cred.Token)},
+			{"stiq_sig", base64.StdEncoding.EncodeToString(cred.Signature)},
+		},
+	}
+	ev.ID = ev.GetID()
+	ev.Sig = strings.Repeat("ab", 64) // garbage 64-byte "signature", never produced by Q's secret
+
+	ok, msg := publish(t, ws, ev)
+	if ok {
+		t.Fatal("an event with pubkey=Q (token 0 match) but an invalid signature must never be admitted")
+	}
+	if !strings.Contains(msg, "signature") {
+		t.Fatalf("must be rejected at the SIGNATURE stage (before membership/holder-proof), got: %q", msg)
+	}
+}
+
+// TestHolderProofAdmitsRealSignedMultiTokenPostEndToEnd drives a genuine holder-bound multi-token
+// post (real BIP-340 event signature, not just the policy-package unit tests) through the actual
+// wired relay with HolderProofRequired=true — proving the full admission chain (signature -> weight
+// -> membership/holder-proof) accepts the exact wire shape blind/blindPost.ts emits.
+func TestHolderProofAdmitsRealSignedMultiTokenPostEndToEnd(t *testing.T) {
+	issuerSK, issuerPEM := issuerKeyPEM(t)
+	cfg := config.Config{
+		Listen:              "127.0.0.1:0",
+		IssuerPublicKeys:    []string{issuerPEM},
+		AllowedKinds:        config.DefaultAllowedKinds,
+		HolderProofRequired: true,
+	}
+	relay, closeStore, _, err := New(cfg)
+	if err != nil {
+		t.Fatalf("build relay: %v", err)
+	}
+	t.Cleanup(closeStore)
+	srv := httptest.NewServer(relay)
+	t.Cleanup(srv.Close)
+	ws := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	q0, Q0 := keypair(t)
+	Q0Bytes, err := hex.DecodeString(Q0)
+	if err != nil {
+		t.Fatalf("decode Q0: %v", err)
+	}
+	cred0 := makeCredentialForToken(t, issuerSK, Q0Bytes)
+
+	q1, Q1 := keypair(t)
+	Q1Bytes, err := hex.DecodeString(Q1)
+	if err != nil {
+		t.Fatalf("decode Q1: %v", err)
+	}
+	cred1 := makeCredentialForToken(t, issuerSK, Q1Bytes)
+	proof1 := spendProofForTest(t, q1, Q0)
+
+	ev := &nostr.Event{
+		Kind:      1,
+		CreatedAt: nostr.Now(),
+		Content:   "hello holder-bound world",
+		Tags: nostr.Tags{
+			{"stiq_token", base64.StdEncoding.EncodeToString(cred0.Token)},
+			{"stiq_sig", base64.StdEncoding.EncodeToString(cred0.Signature)},
+			{"stiq_token", base64.StdEncoding.EncodeToString(cred1.Token)},
+			{"stiq_sig", base64.StdEncoding.EncodeToString(cred1.Signature)},
+			{"stiq_spend", base64.StdEncoding.EncodeToString(proof1)},
+		},
+	}
+	if err := ev.Sign(q0); err != nil { // event.pubkey becomes Q0, a real BIP-340 signature
+		t.Fatalf("sign: %v", err)
+	}
+
+	ok, msg := publish(t, ws, ev)
+	if !ok {
+		t.Fatalf("a real holder-bound multi-token post should be admitted: %q", msg)
 	}
 }
 

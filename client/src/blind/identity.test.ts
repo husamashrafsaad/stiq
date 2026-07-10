@@ -3,6 +3,7 @@ import {nip19} from 'nostr-tools';
 import {resolveAuthor, resolveAuthorPubkey, clearAuthorCache, isUnattributedBlindPost} from './identity';
 import {setActiveCommunityKey} from './communityKey';
 import {toBlindEvent, assembleBlindEvent} from './blindPost';
+import {newTokenKeypair} from './holderProof';
 import {mintGroupKey} from '../channels/groupCrypto';
 import {advisoryOverlay, buildLogUser} from '../moderation/advisory';
 import {filterFeed} from '../moderation/filter';
@@ -10,7 +11,13 @@ import {finalizeEvent, type Event} from 'nostr-tools/pure';
 import type {Token} from './wallet';
 
 const communityKey = mintGroupKey();
-const token: Token = {token: Uint8Array.of(1), sig: Uint8Array.of(2)};
+/** A fresh P3 holder-bound token: `token` (Q) and `secret` (q) are a real matching keypair, so the
+ *  assembled event's pubkey (== hex(Q)) is valid and its attribution binds/decrypts correctly. */
+function freshToken(): Token {
+  const {q, Q} = newTokenKeypair();
+  return {token: Q, sig: Uint8Array.of(2), secret: q};
+}
+const token: Token = freshToken();
 
 const authorSk = generateSecretKey();
 const authorPk = getPublicKey(authorSk);
@@ -19,7 +26,9 @@ const modSk = generateSecretKey();
 const modNpub = nip19.npubEncode(getPublicKey(modSk));
 
 function blindPostBy(sk: Uint8Array, content: string): Event {
-  return toBlindEvent({kind: 1, created_at: 1000, tags: [], content}, [token], sk, communityKey, {
+  // Fresh token per post so each blind post carries its own signer pubkey (== hex(Q0)), matching the
+  // pre-P3 "each post signed by a different throwaway key" behaviour the distinct-pubkey test relies on.
+  return toBlindEvent({kind: 1, created_at: 1000, tags: [], content}, [freshToken()], sk, communityKey, {
     name: 'alice',
   });
 }
@@ -81,12 +90,7 @@ describe('isUnattributedBlindPost — patched-client anonymization enforcement',
 
   /** A blind post spending a token but carrying a garbage (undecryptable) attribution. */
   function garbageAttrPost(content: string): Event {
-    return assembleBlindEvent(
-      {kind: 1, created_at: 1000, tags: [], content},
-      [token],
-      generateSecretKey(),
-      'garbage',
-    );
+    return assembleBlindEvent({kind: 1, created_at: 1000, tags: [], content}, [token], 'garbage');
   }
 
   it('a valid member-signed attestation is NOT flagged', () => {
@@ -99,12 +103,7 @@ describe('isUnattributedBlindPost — patched-client anonymization enforcement',
   });
 
   it('a stripped stiq_attr (no attribution tag at all) IS flagged', () => {
-    const ev = assembleBlindEvent(
-      {kind: 1, created_at: 1000, tags: [], content: 'no attr'},
-      [token],
-      generateSecretKey(),
-      '',
-    );
+    const ev = assembleBlindEvent({kind: 1, created_at: 1000, tags: [], content: 'no attr'}, [token], '');
     expect(isUnattributedBlindPost(ev)).toBe(true);
   });
 

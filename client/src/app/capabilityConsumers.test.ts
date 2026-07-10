@@ -16,6 +16,7 @@ import {Enrollment, type Session} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
 import {communityId} from '../communities/communityStore';
 import {EpochWallet, walletKeyFingerprint} from '../blind/wallet';
+import {newTokenKeypair} from '../blind/holderProof';
 import {getBytesPerToken, setBytesPerToken} from '../blind/tokenCost';
 import {CAPS_SCHEMA_PURPOSE_FINGERPRINTS} from '../nostr/capabilities';
 import {clearRecentLogs, getRecentLogs} from '../util/log';
@@ -77,7 +78,14 @@ async function slotIdFor(secure: InMemorySecureStorage): Promise<string> {
 /** Seed the active community's blind-posting wallet so a real post can spend a token. */
 async function seedWallet(secure: InMemorySecureStorage, n = 5): Promise<void> {
   const wallet = new EpochWallet(secure, await slotIdFor(secure), ISSUER_FP);
-  await wallet.add(0, Array.from({length: n}, () => ({token: new Uint8Array(32), sig: new Uint8Array(32)})));
+  // Real holder-bound keypairs (P3): these tokens are spent + posted blind by the runtime.
+  await wallet.add(
+    0,
+    Array.from({length: n}, () => {
+      const {q, Q} = newTokenKeypair();
+      return {token: Q, sig: new Uint8Array(32), secret: q};
+    }),
+  );
 }
 
 /** A fully-enrolled, unlocked runtime on the v3 community. */

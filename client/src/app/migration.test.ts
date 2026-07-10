@@ -151,8 +151,9 @@ describe('migrateCidToSlot (per-cid/global identity-bound state → per-account 
     const slotId = newSlotId();
     await keyRing.addSlot({id: slotId, communityName: 'A', relayUrl: RELAY, enrolledAt: 1, npub: 'npub1x'});
 
-    // Seed a real token batch in the per-cid wallet (as a v1-silo draw would have).
-    await new EpochWallet(storage, cid).add(0, [{token: new Uint8Array(32), sig: new Uint8Array(32)}]);
+    // Seed a real token batch in the per-cid wallet (as a v1-silo draw would have). The token is only
+    // migrated + counted here (never posted), so the secret is an opaque filler of matching width.
+    await new EpochWallet(storage, cid).add(0, [{token: new Uint8Array(32), sig: new Uint8Array(32), secret: new Uint8Array(32)}]);
     await migrateCidToSlot(storage, keyRing);
 
     // The slot's wallet now holds the migrated token.

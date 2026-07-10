@@ -13,7 +13,7 @@ function organizer() {
   return {sk, pub: getPublicKey(sk)};
 }
 
-const readToken: Token = {token: Uint8Array.of(1, 2, 3, 4), sig: Uint8Array.of(9, 9)};
+const readToken: Token = {token: Uint8Array.of(1, 2, 3, 4), sig: Uint8Array.of(9, 9), secret: Uint8Array.of(5, 6, 7, 8)};
 
 function readSent(socket: FakeRelaySocket) {
   let subId = '';

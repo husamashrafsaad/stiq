@@ -7,9 +7,9 @@
  * it under the issuer public key, hand the blinded bytes to the issuer to sign (it never sees
  * the token), then unblind into a spendable credential.
  */
-import {randomBytes} from '../util/random';
 import {bytesToBase64, base64ToBytes} from '../util/base64';
 import {TOKEN_BYTES} from '../contracts';
+import {newTokenKeypair} from './holderProof';
 import type {BlindRsaClient} from '../onboarding/blindrsa';
 import type {MintToken, Token} from './wallet';
 
@@ -34,11 +34,14 @@ export function makeMint(
   blindSign: BlindSign,
 ): MintToken {
   return async (): Promise<Token> => {
-    const token = randomBytes(TOKEN_BYTES);
-    const {prepared, blinded, state} = await blindRsa.blind(issuerPublicKeyB64, token);
+    // P3 holder-bound: the 32-byte "token" IS a BIP-340 x-only pubkey Q; keep the secret q.
+    // Q is drawn/blinded exactly where the old random token bytes were (same TOKEN_BYTES width),
+    // so blind-issuance is byte-identical and the organizer still never sees Q.
+    const {q, Q} = newTokenKeypair();
+    const {prepared, blinded, state} = await blindRsa.blind(issuerPublicKeyB64, Q);
     const blindSigB64 = await blindSign(bytesToBase64(blinded));
     const sig = await blindRsa.finalize(state, base64ToBytes(blindSigB64));
-    // Deterministic RFC 9474 variant: `prepared` === the token the relay verifies against.
-    return {token: prepared, sig};
+    // Deterministic RFC 9474 variant: `prepared` === Q === the token the relay verifies against.
+    return {token: prepared, sig, secret: q};
   };
 }

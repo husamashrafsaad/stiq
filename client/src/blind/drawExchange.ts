@@ -46,16 +46,11 @@ import type {BlindRsaClient} from '../onboarding/blindrsa';
 import type {Community} from '../onboarding/community';
 import {mineEventPow} from '../dm/nip13';
 import {bytesToBase64, base64ToBytes} from '../util/base64';
-import {randomBytes} from '../util/random';
 import type {RelaySocket} from '../nostr/socket';
 import {reqMessage, eventMessage, closeMessage, parseRelayMessage} from '../nostr/protocol';
-import {
-  KIND_DRAW_REQUEST,
-  KIND_DRAW_RESPONSE,
-  MAILBOX_TTL_SECONDS,
-  TOKEN_BYTES,
-} from '../contracts';
+import {KIND_DRAW_REQUEST, KIND_DRAW_RESPONSE, MAILBOX_TTL_SECONDS} from '../contracts';
 import {CAPS_SCHEMA_ERROR_CODES} from '../nostr/capabilities';
+import {newTokenKeypair} from './holderProof';
 import type {Token} from './wallet';
 
 // Draw request/response kinds are owned by the contract module; re-exported for existing importers.
@@ -152,11 +147,16 @@ interface DrawResponsePayload {
   cap?: number;
 }
 
-/** One blinded token plus the state needed to unblind the organizer's signature. */
+/**
+ * One blinded token plus the state needed to unblind the organizer's signature. `secret` is the
+ * holder-bound `q` such that `prepared == schnorr.getPublicKey(q)` (P3; see ./holderProof) — kept
+ * alongside the blinding state so the finished {@link Token} carries it once the signature returns.
+ */
 interface BlindItem {
   prepared: Uint8Array;
   blinded: Uint8Array;
   state: unknown;
+  secret: Uint8Array;
 }
 
 /**
@@ -220,10 +220,15 @@ async function prepareSession(opts: DrawOptions, organizerPubkey: string): Promi
       ? community.readIssuerPublicKey ?? community.issuerPublicKey
       : community.postIssuerPublicKey ?? community.issuerPublicKey;
 
-  // Blind `count` fresh tokens, keeping each blinding state so we can unblind the responses.
+  // Blind `count` fresh tokens, keeping each blinding state so we can unblind the responses. P3:
+  // the token bytes ARE a BIP-340 x-only pubkey `Q`; blind the pubkey (not raw random bytes) and
+  // keep its secret `q` alongside — `item.prepared` still equals the blinded value verbatim
+  // (blind-RSA is byte-blind to what it signs), so issuance/unblinding is unaffected.
   const items: BlindItem[] = [];
   for (let i = 0; i < count; i++) {
-    items.push(await blindRsa.blind(tokenIssuerKey, randomBytes(TOKEN_BYTES)));
+    const {q, Q} = newTokenKeypair();
+    const blinded = await blindRsa.blind(tokenIssuerKey, Q);
+    items.push({...blinded, secret: q});
   }
 
   // Throwaway mailbox keys — never the posting npub. The reply key is reused across attempts so a
@@ -319,7 +324,7 @@ function runOneAttempt(
         const tokens: Token[] = [];
         for (let i = 0; i < session.items.length; i++) {
           const sig = await session.blindRsa.finalize(session.items[i]!.state, base64ToBytes(sigs[i]!));
-          tokens.push({token: session.items[i]!.prepared, sig});
+          tokens.push({token: session.items[i]!.prepared, sig, secret: session.items[i]!.secret});
         }
         done({kind: 'ok', tokens});
       } catch (e) {

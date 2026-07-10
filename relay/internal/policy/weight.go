@@ -50,19 +50,24 @@ func eventSize(event *nostr.Event) int {
 	return n
 }
 
-// chargeableSize is eventSize MINUS the per-post anti-spam token tags (stiq_token / stiq_sig). It
-// is the base for weight-priced token cost (TokenCost). Excluding the token tags avoids the
-// circularity trap: if the tokens counted toward the price, attaching more of them would raise the
-// price, which would need more tokens — a fixpoint client and relay could disagree on. With them
-// excluded, both sides compute the identical number from content + non-token tags, and the tokens
-// ride for free on their own weight. stiq_attr IS counted — it is real stored ciphertext. The whole
-// event (tokens included) is still separately bounded by maxBytes in RejectEvent, so token-tag
-// bloat can never defeat the storage cap. NOTE: len() here is BYTES (Go strings are UTF-8), so a
-// client must price by UTF-8 byte length, not UTF-16 code units, to agree (see the parity test).
+// chargeableSize is eventSize MINUS the per-post anti-spam token tags (stiq_token / stiq_sig /
+// stiq_spend). It is the base for weight-priced token cost (TokenCost). Excluding the token tags
+// avoids the circularity trap: if the tokens counted toward the price, attaching more of them would
+// raise the price, which would need more tokens — a fixpoint client and relay could disagree on.
+// With them excluded, both sides compute the identical number from content + non-token tags, and
+// the tokens ride for free on their own weight. stiq_spend (the P3 holder-bound spend proof) is
+// anti-spam machinery exactly like stiq_token/stiq_sig — including it here would create the same
+// circularity for multi-token holder-bound posts (crypto red-team mustFix #1: without this, a
+// weight-priced multi-token post is rejected codeTokenInsufficient because the relay charges for
+// proof bytes the client didn't budget for). stiq_attr IS counted — it is real stored ciphertext.
+// The whole event (tokens included) is still separately bounded by maxBytes in RejectEvent, so
+// token-tag bloat can never defeat the storage cap. NOTE: len() here is BYTES (Go strings are
+// UTF-8), so a client must price by UTF-8 byte length, not UTF-16 code units, to agree (see the
+// parity test).
 func chargeableSize(event *nostr.Event) int {
 	n := len(event.Content)
 	for _, tag := range event.Tags {
-		if len(tag) >= 1 && (tag[0] == tagToken || tag[0] == tagSig) {
+		if len(tag) >= 1 && (tag[0] == tagToken || tag[0] == tagSig || tag[0] == tagSpend) {
 			continue
 		}
 		for _, s := range tag {

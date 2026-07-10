@@ -131,6 +131,16 @@ type Config struct {
 	// before — so it is a deliberate clients-first flip, enabled only once the community's apps
 	// blind-post all content (the current client already does). NOT auto-defaulted.
 	BlindRequired bool `json:"blind_required"`
+	// HolderProofRequired turns on P3 holder-bound-token verification: the relay requires token 0 of
+	// a blind post to equal event.pubkey (the token that signed the event) and every further token to
+	// carry a positionally-paired stiq_spend BIP-340 proof (policy.Membership.checkHolderProof).
+	// false (the default) ships DARK — byte-identical to before: stiq_spend tags are ignored and
+	// token 0 need not equal event.pubkey, so pre-P3 bearer-token clients keep posting unchanged.
+	// This is a deliberate, CLIENTS-FIRST migration flip (mirrors BlindRequired above): enable only
+	// once the community's clients mint holder-bound tokens (Q = schnorr.getPublicKey(q)), typically
+	// alongside a K_post rotation at an epoch boundary so old bearer tokens are discarded together
+	// (see wallet.ts reconcileKey / the isStoredToken 'k'-field filter on the client side).
+	HolderProofRequired bool `json:"holder_proof_required"`
 	// PrivateGroupReadAuth turns on read enforcement for NIP-29 groups marked `private` (finding
 	// #38). When false (the default) the `private` flag is metadata only — the relay CANNOT enforce
 	// member-only reads because it runs no NIP-42 AUTH and thus can't identify the querier, so private
