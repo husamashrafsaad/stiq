@@ -1,12 +1,20 @@
 import {generateSecretKey, getPublicKey} from 'nostr-tools/pure';
 import {nip19} from 'nostr-tools';
-import {resolveAuthor, resolveAuthorPubkey, clearAuthorCache, isUnattributedBlindPost} from './identity';
+import {
+  resolveAuthor,
+  resolveAuthorPubkey,
+  clearAuthorCache,
+  isUnattributedBlindPost,
+  warmAuthorResolution,
+  warmAuthorResolutionCold,
+} from './identity';
 import {setActiveCommunityKey} from './communityKey';
 import {toBlindEvent, assembleBlindEvent} from './blindPost';
 import {mintGroupKey} from '../channels/groupCrypto';
 import {advisoryOverlay, buildLogUser} from '../moderation/advisory';
 import {filterFeed} from '../moderation/filter';
 import {finalizeEvent, type Event} from 'nostr-tools/pure';
+import {Kind} from '../contracts';
 import type {Token} from './wallet';
 
 const communityKey = mintGroupKey();
@@ -118,5 +126,68 @@ describe('isUnattributedBlindPost — patched-client anonymization enforcement',
     clearAuthorCache();
     setActiveCommunityKey(null);
     expect(isUnattributedBlindPost(ev)).toBe(false);
+  });
+});
+
+describe('warmAuthorResolution / warmAuthorResolutionCold — ingest/cold-start cache warmup', () => {
+  beforeEach(() => {
+    clearAuthorCache();
+    setActiveCommunityKey(communityKey);
+  });
+  afterAll(() => setActiveCommunityKey(null));
+
+  /**
+   * Kind-filtering is verified through the cache's real effect rather than a call-count spy (the
+   * warmup helpers call the module's own `resolveAuthor` directly, so mocking it wouldn't observe
+   * the internal call site): warm two otherwise-identical blind posts differing only in `kind`,
+   * THEN swap to a WRONG community key before the real read. A warmed post already has its correct
+   * resolution cached and survives the key swap; an un-warmed one re-decrypts under the wrong key
+   * and falls back to its throwaway signer.
+   */
+  it('only warms feed-content kinds — a GiftWrap-shaped event is never pre-resolved', () => {
+    const eligible: Event = {...blindPostBy(authorSk, 'warmed'), kind: Kind.Post};
+    const ineligible: Event = {...blindPostBy(authorSk, 'not warmed'), kind: Kind.GiftWrap};
+
+    warmAuthorResolution(eligible);
+    warmAuthorResolution(ineligible);
+
+    setActiveCommunityKey(mintGroupKey()); // wrong key from here on
+    expect(resolveAuthor(eligible).pubkey).toBe(authorPk); // cached under the CORRECT key already
+    expect(resolveAuthor(ineligible).pubkey).toBe(ineligible.pubkey); // never warmed → wrong-key miss
+  });
+
+  it('is a no-op (never throws) for a non-content kind, even with garbage tags', () => {
+    const giftWrapLike: Event = {
+      id: 'a'.repeat(64),
+      pubkey: 'b'.repeat(64),
+      created_at: 1000,
+      kind: Kind.GiftWrap,
+      tags: [['stiq_token', 'garbage']],
+      content: 'ciphertext',
+      sig: '0'.repeat(128),
+    };
+    expect(() => warmAuthorResolution(giftWrapLike)).not.toThrow();
+  });
+
+  it('warms every eligible event across a chunked, yielding cold-start pass', async () => {
+    // Plain (non-blind) filler events need no crypto, so this test is not timing-sensitive.
+    const fillers: Event[] = Array.from({length: 70}, (_, i) => ({
+      id: `filler-${i}`.padEnd(64, '0'),
+      pubkey: 'c'.repeat(64),
+      created_at: 1000 + i,
+      kind: Kind.Post,
+      tags: [],
+      content: '',
+      sig: '0'.repeat(128),
+    }));
+    const warmedBlind = blindPostBy(authorSk, 'in the cold batch');
+    const skippedGiftWrap: Event = {...blindPostBy(authorSk, 'never in a cold batch'), kind: Kind.GiftWrap};
+
+    const done = warmAuthorResolutionCold([...fillers, warmedBlind, skippedGiftWrap]);
+    await done; // real timers — chunking just yields via setTimeout(0), no crypto-timing assumption
+
+    setActiveCommunityKey(mintGroupKey()); // wrong key from here on
+    expect(resolveAuthor(warmedBlind).pubkey).toBe(authorPk); // warmed under the correct key
+    expect(resolveAuthor(skippedGiftWrap).pubkey).toBe(skippedGiftWrap.pubkey); // kind-filtered out
   });
 });

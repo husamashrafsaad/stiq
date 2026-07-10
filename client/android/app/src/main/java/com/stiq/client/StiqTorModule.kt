@@ -36,17 +36,24 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * StiqTorModule — bundled Tor daemon + obfs4/Snowflake via IPtProxy 5.x (PLAN.md Step 4).
  *
+ * TorService runs in its OWN process (android:process=":tor" in AndroidManifest.xml) so that a
+ * tor_run_main() abort (SIGABRT — tor's own assertion when re-entered before the previous run's
+ * globals are freed) kills only that process, never this one. This module never casts the service
+ * binder to TorService.LocalBinder (that would break across processes) — it only (a) binds/unbinds
+ * purely to drive the service's lifecycle via BIND_AUTO_CREATE, (b) talks Tor's control protocol
+ * over the filesystem-based ControlSocket (a Unix domain socket under app-private storage, which is
+ * shared by every process of this app — not process-scoped), and (c) uses ServiceConnection's
+ * onServiceDisconnected as an immediate signal that the :tor process died so we can settle state to
+ * offline instead of waiting on the control-socket poll. IPtProxy's pluggable-transport SOCKS
+ * listener stays in THIS (main) process; tor in :tor reaches it over 127.0.0.1, which is not
+ * process-scoped on Android.
+ *
  * Key layout (confirmed from logcat):
  *   TorService data dir : getDir("TorService", MODE_PRIVATE)  → app_TorService/
  *   torrc location      : app_TorService/torrc                 ← we write here
  *   Tor DataDirectory   : app_TorService/data/                 ← set in torrc
  *   Control socket      : app_TorService/data/ControlSocket    ← we connect here
- *   SOCKS port          : 9050                                 ← TorService default
- *
- * TorService can run in a separate process (different PID). Broadcast receivers and
- * LocalBinder don't work across processes, so we use the Tor control socket as the
- * single reliable status path. A global broadcast receiver is registered as a fast
- * path for same-process configurations.
+ *   SOCKS port           : 9050                                ← TorService default
  */
 class StiqTorModule(private val reactContext: ReactApplicationContext) :
     ReactContextBaseJavaModule(reactContext) {
@@ -75,11 +82,45 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     @Volatile private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var lastNetwork: Network? = null
 
-    // ── Service connection (just to start TorService; status via control socket) ──────────
+    // Every startTor()/stopTor()'s actual native lifecycle work (bind/unbind, waiting for the prior
+    // daemon to exit, stopping PT transports) runs on this SINGLE background thread, never in
+    // parallel. Without this a start and a stop issued back-to-back (e.g. one TorManager instance's
+    // connect() racing another's, or a rapid supersede) could interleave their native calls over the
+    // same TorService/Controller/torrc file. The fast, synchronous parts (generation bump, promise
+    // bookkeeping, receiver/network-monitor teardown) still happen immediately on the calling thread
+    // so any in-flight monitor notices the new generation right away — only the slow/blocking work is
+    // serialized here.
+    private val lifecycleExecutor: java.util.concurrent.ExecutorService =
+        java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "StiqTor-lifecycle") }
 
-    private val serviceConnection = object : ServiceConnection {
+    // ── Service connection (bind/unbind TorService; status via control socket) ─────────────
+
+    // The binding used for the CURRENTLY active bind, so stopTor() can unbindService() with the
+    // exact same ServiceConnection instance it was bound with (required by the API). Recreated per
+    // generation (see makeServiceConnection) so a late onServiceDisconnected callback can tell
+    // whether it belongs to the bind we just tore down (expected) or the one currently live
+    // (a genuine crash).
+    @Volatile private var activeServiceConnection: ServiceConnection? = null
+
+    /**
+     * A fresh ServiceConnection bound to one lifecycle `generation`. onServiceDisconnected fires
+     * ONLY when the system loses the connection to a still-bound service — i.e. the :tor process
+     * crashed or was killed while we expected it running (a deliberate stopTor() unbinds first,
+     * which never triggers this callback). Because TorService now runs in its own :tor process
+     * (AndroidManifest android:process=":tor"), this is exactly the abort scenario the teardown
+     * barrier exists to recover from: treat it as an immediate "tor died" signal instead of waiting
+     * on the control-socket poll, so the reconnect cascade can start a FRESH :tor process (fresh
+     * process = fresh globals = the tor_run_main-twice assert cannot recur).
+     */
+    private fun makeServiceConnection(generation: Long): ServiceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {}
-        override fun onServiceDisconnected(name: ComponentName?) {}
+        override fun onServiceDisconnected(name: ComponentName?) {
+            // A stale callback for a generation we've already torn down ourselves (stopTor() bumps
+            // lifecycleGeneration before unbinding) — the teardown was expected, not a crash.
+            if (lifecycleGeneration.get() != generation) return
+            android.util.Log.w("StiqTor", "onServiceDisconnected: :tor process died unexpectedly (gen=$generation)")
+            handleTorProcessDeath(generation)
+        }
     }
 
     // ── Global broadcast receiver (fast path; may not fire if TorService is a separate proc) ─
@@ -313,7 +354,11 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
             ptController?.stop(IPtProxy.Webtunnel)
         } catch (_: Exception) {}
 
-        Thread {
+        // Serialized on lifecycleExecutor: this body can never run concurrently with a stopTor()'s
+        // (or another startTor()'s) native lifecycle work, closing the race where two overlapping
+        // native calls could stack half-torn-down/half-started state on the shared TorService/
+        // Controller/torrc file.
+        lifecycleExecutor.execute {
             try {
                 val transport = config.getString("transport") ?: "obfs4"
 
@@ -327,13 +372,26 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 // asynchronously on TorService's own thread. Re-binding before it has freed tor's
                 // process globals re-inits tor over a live the_hs_circuitmap and aborts. Wait for the
                 // old control listener to refuse connections (tor gone) before re-binding. Bounded so
-                // a wedged shutdown can't hang startup; on timeout we proceed (no worse than before).
+                // a wedged shutdown can't hang startup.
                 val teardownDeadline = System.currentTimeMillis() + 12_000
                 while (isTorControlAlive(torDataDir) && System.currentTimeMillis() < teardownDeadline) {
                     android.util.Log.i("StiqTor", "startTor: waiting for prior tor to exit…")
-                    try { Thread.sleep(200) } catch (_: InterruptedException) { return@Thread }
+                    try { Thread.sleep(200) } catch (_: InterruptedException) { return@execute }
                 }
-                if (lifecycleGeneration.get() != generation) return@Thread
+                if (lifecycleGeneration.get() != generation) return@execute
+                if (isTorControlAlive(torDataDir)) {
+                    // The prior daemon never released its control socket within the deadline.
+                    // Binding now would re-invoke tor_run_main() over its still-live process globals
+                    // and trip the exact abort this barrier exists to prevent — do NOT "proceed
+                    // anyway". Fail this attempt cleanly; the JS cascade's retry/backoff will try
+                    // again once the stale daemon has actually finished dying (and with process
+                    // isolation, a genuinely wedged :tor process can also be recovered by the OS
+                    // reclaiming it, which the control-socket monitor / onServiceDisconnected then
+                    // reports as a death).
+                    android.util.Log.e("StiqTor", "startTor: prior tor did not exit within teardown deadline")
+                    failStart(generation, "prior tor daemon did not exit in time; not safe to restart yet")
+                    return@execute
+                }
 
                 // Always start a pluggable transport, even in 'direct' mode where the torrc
                 // won't reference it. Skipping it made the FIRST TorService bind of the
@@ -349,7 +407,7 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                         ptController?.stop(IPtProxy.Snowflake)
                         ptController?.stop(IPtProxy.Webtunnel)
                     } catch (_: Exception) {}
-                    return@Thread
+                    return@execute
                 }
                 android.util.Log.i(
                     "StiqTor",
@@ -380,7 +438,7 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
 
                 val torrc = buildTorrc(transport, ptPort, torDataDir.absolutePath, bridgeLines, onionAuthDir)
                 if (!writeTorrcIfCurrent(generation, File(torServiceDir, "torrc"), torrc)) {
-                    return@Thread
+                    return@execute
                 }
 
                 // Start monitoring the control socket BEFORE binding (it waits for the socket
@@ -418,7 +476,9 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                     try { reactContext.startService(intent) } catch (_: Exception) {}
 
                     try {
-                        reactContext.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+                        val connection = makeServiceConnection(generation)
+                        activeServiceConnection = connection
+                        reactContext.bindService(intent, connection, Context.BIND_AUTO_CREATE)
                     } catch (e: Exception) {
                         failStart(generation, "service bind failed: ${e.message}")
                     }
@@ -428,13 +488,16 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 android.util.Log.e("StiqTor", "startTor failed", e)
                 failStart(generation, e.message ?: "startTor failed")
             }
-        }.start()
+        }
     }
 
     @ReactMethod
     fun stopTor(promise: Promise) {
         android.util.Log.i("StiqTor", "stopTor() called")
-        lifecycleGeneration.incrementAndGet()
+        // Fast, synchronous invalidation first — bumping the generation and clearing bookkeeping
+        // immediately means any in-flight startTor() body notices right away at its next checkpoint,
+        // regardless of how long the actual native teardown below takes.
+        val generation = lifecycleGeneration.incrementAndGet()
         controlMonitorGeneration.set(0)
         resolveAnyStart()
         unregisterNetworkMonitor()
@@ -443,8 +506,15 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
             receiverRegistered = false
         }
         // Unbind first, then stop — order matters: stopService() without an active binding
-        // can be a no-op if the service was only started via bindService().
-        try { reactContext.unbindService(serviceConnection) } catch (_: Exception) {}
+        // can be a no-op if the service was only started via bindService(). Use the exact
+        // ServiceConnection instance we bound with and forget it, so a later onServiceDisconnected
+        // for THIS generation is recognized as the expected teardown (see makeServiceConnection),
+        // not reported as a crash.
+        val conn = activeServiceConnection
+        activeServiceConnection = null
+        if (conn != null) {
+            try { reactContext.unbindService(conn) } catch (_: Exception) {}
+        }
         try { reactContext.stopService(Intent(reactContext, TorService::class.java)) } catch (_: Exception) {}
         // Stop the transports but KEEP the Controller instance — it is a process singleton
         // (only one allowed per process) and must survive for the next startTor().
@@ -453,8 +523,50 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
             ptController?.stop(IPtProxy.Snowflake)
             ptController?.stop(IPtProxy.Webtunnel)
         } catch (_: Exception) {}
-        emitStopped()
-        promise.resolve(null)
+
+        // Do NOT resolve until tor is confirmed gone (or a generous bound elapses). Resolving
+        // immediately here used to let every reconnect path (community switch, mode-apply/Retry,
+        // transport escalation, the bridge ladder, scheduleRetry) race the real shutdown — the next
+        // startTor() would then re-bind while the old tor_run_main() was still tearing down and trip
+        // the abort this whole barrier exists to prevent. Serialized on lifecycleExecutor so this
+        // poll can never overlap a startTor() body's native work.
+        lifecycleExecutor.execute {
+            val torDataDir = File(reactContext.getDir("TorService", Context.MODE_PRIVATE), "data")
+            val deadline = System.currentTimeMillis() + 10_000
+            while (isTorControlAlive(torDataDir) && System.currentTimeMillis() < deadline) {
+                try { Thread.sleep(200) } catch (_: InterruptedException) { break }
+            }
+            if (isTorControlAlive(torDataDir)) {
+                // Bounded wait exhausted — log it, but still resolve rather than hang the JS caller
+                // forever. The startTor() teardown barrier (which now fails cleanly instead of
+                // "proceeding anyway") is the backstop if the stale daemon is still alive by the next
+                // start attempt.
+                android.util.Log.w(
+                    "StiqTor",
+                    "stopTor: prior tor did not confirm exit within bound (gen=$generation); resolving anyway",
+                )
+            }
+            emitStopped()
+            promise.resolve(null)
+        }
+    }
+
+    /**
+     * Shared by the control-socket monitor's "socket closed" branch and onServiceDisconnected: the
+     * :tor process is gone when we did not ask for it to be. Settle whatever is pending for this
+     * generation to offline/error so the JS reconnect cascade starts a FRESH :tor process rather than
+     * being left waiting on a promise or a stale "connected" state that no longer reflects reality.
+     */
+    private fun handleTorProcessDeath(generation: Long) {
+        controlMonitorGeneration.compareAndSet(generation, 0)
+        if (hasPendingStart(generation)) {
+            failStart(generation, "tor process died unexpectedly")
+        } else {
+            // No start is pending for this generation — either we were connected, or idle. Either
+            // way JS should hear about the drop; a live connection's TorManager treats an unexpected
+            // 'error' event the same as any other daemon death and reconnects.
+            emitError("tor process died unexpectedly")
+        }
     }
 
     // ── Default-network monitor ──────────────────────────────────────────────────────────────

@@ -414,6 +414,74 @@ describe('RelayClient', () => {
     }
   });
 
+  it('fires onIngestEvent once per event that passes ingest, from within the SAME paced drain', () => {
+    jest.useFakeTimers();
+    try {
+      const socket = new FakeRelaySocket();
+      const store = new InMemoryEventStore();
+      const warmed: string[] = [];
+      new RelayClient(socket, store, {
+        inboundBatchSize: 2,
+        inboundTimeSliceMs: 1_000,
+        onIngestEvent: e => warmed.push(e.id),
+      });
+      socket.simulateOpen();
+      const posts = Array.from({length: 5}, (_, i) => makePost(`queued-${i}`, i + 1));
+      posts.forEach(post => socket.emitEvent('feed', post));
+
+      // The hook must fire IN STEP with the paced drain — not all at once, not from a separate
+      // scheduler — so it lands 2-per-tick exactly like the store writes above.
+      expect(warmed).toEqual([]);
+      jest.runOnlyPendingTimers();
+      expect(warmed).toEqual(posts.slice(0, 2).map(p => p.id));
+      jest.runOnlyPendingTimers();
+      expect(warmed).toEqual(posts.slice(0, 4).map(p => p.id));
+      jest.runOnlyPendingTimers();
+      expect(warmed).toEqual(posts.map(p => p.id));
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('never fires onIngestEvent for an event rejected by the kind gate or a forged signature', () => {
+    const socket = new FakeRelaySocket();
+    const store = new InMemoryEventStore();
+    const warmed: string[] = [];
+    const client = new RelayClient(socket, store, {kinds: [1], onIngestEvent: e => warmed.push(e.id)});
+    socket.simulateOpen();
+
+    // Wrong kind (0 = Metadata; not in `kinds: [1]` and not a NIP-29 GROUP_KINDS exception either).
+    const wrongKind = finalizeEvent({kind: 0, created_at: 1000, tags: [], content: '{}'}, generateSecretKey());
+    client.ingest(wrongKind);
+    expect(warmed).toEqual([]);
+
+    // Forged signature — rejected before the hook could ever fire. Built fresh (no spread) so
+    // nostr-tools' cached "verified" flag from `valid` isn't carried over (mirrors the test above).
+    const valid = makePost('hello', 1000);
+    const forged: Event = {
+      id: valid.id,
+      pubkey: valid.pubkey,
+      created_at: valid.created_at,
+      kind: valid.kind,
+      tags: valid.tags,
+      content: valid.content,
+      sig: '00'.repeat(64),
+    };
+    client.ingest(forged);
+    expect(warmed).toEqual([]);
+  });
+
+  it('fires onIngestEvent for an already-known duplicate too (it passed ingest on first sight)', () => {
+    const socket = new FakeRelaySocket();
+    const store = new InMemoryEventStore();
+    const post = makePost('already stored', 1000);
+    store.save(post); // e.g. persisted from a prior session, or saved optimistically on publish
+    const warmed: string[] = [];
+    const client = new RelayClient(socket, store, {onIngestEvent: e => warmed.push(e.id)});
+    client.ingest(post);
+    expect(warmed).toEqual([post.id]);
+  });
+
   it('paginates stored history without replacing the root live subscription', () => {
     jest.useFakeTimers();
     try {

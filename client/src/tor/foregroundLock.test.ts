@@ -19,7 +19,16 @@ jest.mock('react-native', () => ({
   },
 }));
 
-import {foregroundOwnsTorNow, setForegroundOwnsTor} from './foregroundLock';
+import {
+  foregroundOwnsTorNow,
+  setForegroundOwnsTor,
+  backgroundSyncOwnsTorNow,
+  setBackgroundSyncOwnsTor,
+  requestBackgroundSyncAbort,
+  shouldBackgroundSyncAbort,
+  clearBackgroundSyncAbort,
+  waitForBackgroundSyncRelease,
+} from './foregroundLock';
 
 describe('foregroundLock', () => {
   beforeEach(() => {
@@ -56,5 +65,73 @@ describe('foregroundLock', () => {
     setForegroundOwnsTor(false);
     appStateChangeCb?.('active');
     expect(foregroundOwnsTorNow()).toBe(false);
+  });
+});
+
+describe('background sync ownership (background → foreground direction)', () => {
+  afterEach(() => {
+    // Leave the module in its default "nobody owns anything" state for later tests/files.
+    setBackgroundSyncOwnsTor(false);
+    clearBackgroundSyncAbort();
+  });
+
+  it('reports ownership only while the background sync has marked itself as owning Tor', () => {
+    expect(backgroundSyncOwnsTorNow()).toBe(false);
+    setBackgroundSyncOwnsTor(true);
+    expect(backgroundSyncOwnsTorNow()).toBe(true);
+    setBackgroundSyncOwnsTor(false);
+    expect(backgroundSyncOwnsTorNow()).toBe(false);
+  });
+
+  it('lets the foreground request an abort that the background sync can observe and clear', () => {
+    expect(shouldBackgroundSyncAbort()).toBe(false);
+    requestBackgroundSyncAbort();
+    expect(shouldBackgroundSyncAbort()).toBe(true);
+    // A fresh background-sync run clears any stale request before proceeding.
+    clearBackgroundSyncAbort();
+    expect(shouldBackgroundSyncAbort()).toBe(false);
+  });
+
+  it('waitForBackgroundSyncRelease resolves immediately when nothing owns Tor', async () => {
+    expect(backgroundSyncOwnsTorNow()).toBe(false);
+    // Should not hang — resolves without needing a release signal or the timeout to fire.
+    await expect(waitForBackgroundSyncRelease(50)).resolves.toBeUndefined();
+  });
+
+  it('waitForBackgroundSyncRelease resolves as soon as the background sync releases ownership', async () => {
+    setBackgroundSyncOwnsTor(true);
+    let resolved = false;
+    const pending = waitForBackgroundSyncRelease(5_000).then(() => {
+      resolved = true;
+    });
+    // Give the pending promise a tick to prove it does NOT resolve on its own while still owned.
+    await Promise.resolve();
+    expect(resolved).toBe(false);
+
+    setBackgroundSyncOwnsTor(false);
+    await pending;
+    expect(resolved).toBe(true);
+  });
+
+  it('waitForBackgroundSyncRelease falls back to the timeout if ownership is never released', async () => {
+    jest.useFakeTimers();
+    try {
+      setBackgroundSyncOwnsTor(true);
+      let resolved = false;
+      const pending = waitForBackgroundSyncRelease(1_000).then(() => {
+        resolved = true;
+      });
+      jest.advanceTimersByTime(999);
+      await Promise.resolve();
+      expect(resolved).toBe(false);
+
+      jest.advanceTimersByTime(1);
+      await pending;
+      expect(resolved).toBe(true);
+      // Ownership itself is untouched by the timeout firing — only the wait gives up.
+      expect(backgroundSyncOwnsTorNow()).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

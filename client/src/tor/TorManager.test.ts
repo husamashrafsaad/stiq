@@ -193,6 +193,48 @@ describe('TorManager', () => {
     expect(manager.getSocksProxy()).toBeNull();
   });
 
+  it('stops the native backend when connect() supersedes a still in-flight connect() attempt', async () => {
+    // Regression: connect()'s supersede() used to clear only JS-side state (timeout/subscription/
+    // promise) and never told the native backend to stop — asymmetric with disconnect(). That let a
+    // connect() which interrupts another in-flight connect() ask the native module to start a fresh
+    // Tor daemon while the previous attempt's startTor() might still be mid-flight.
+    const backend = new ScriptedTorBackend([]); // never resolves on its own; we emit manually below
+    const stopSpy = jest.spyOn(backend, 'stop');
+    const manager = new TorManager(backend, {bootstrapTimeoutMs: 5000});
+
+    const first = manager.connect();
+    expect(manager.getState()).toBe('starting-tor');
+    expect(stopSpy).not.toHaveBeenCalled();
+
+    // A second connect() while the first is still in flight supersedes it.
+    const second = manager.connect({transport: 'obfs4'});
+    expect(await first).toBe('disconnected');
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+
+    backend.emit({kind: 'connected', socks: {host: '127.0.0.1', port: 9050}});
+    expect(await second).toBe('connected');
+  });
+
+  it('does NOT call backend.stop for a plain connect() with no in-flight attempt', async () => {
+    const backend = new ScriptedTorBackend([
+      {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
+    ]);
+    const stopSpy = jest.spyOn(backend, 'stop');
+    const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000});
+
+    await manager.connect();
+    expect(stopSpy).not.toHaveBeenCalled();
+
+    await manager.disconnect();
+    expect(stopSpy).toHaveBeenCalledTimes(1); // from disconnect() itself, not from a supersede
+
+    stopSpy.mockClear();
+    await manager.connect();
+    // No in-flight attempt existed (the previous one already settled via disconnect()), so this
+    // fresh connect() must not pay an extra native stop().
+    expect(stopSpy).not.toHaveBeenCalled();
+  });
+
   it('distinguishes a bootstrapped Tor daemon from one configured for the requested onion auth', async () => {
     const auth = {
       onionHost: 'a'.repeat(56),

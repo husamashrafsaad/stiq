@@ -15,6 +15,7 @@
 import {readBlindAuthor} from './blindPost';
 import {getActiveCommunityKey} from './communityKey';
 import {isBlindPost} from './blindPost';
+import {FEED_KINDS} from '../contracts';
 
 export interface ResolvedAuthor {
   /** The author to attribute the event to (real npub for a decrypted blind post). */
@@ -80,4 +81,81 @@ export function isUnattributedBlindPost(event: {id: string; pubkey: string; tags
 /** Clear the resolver cache (e.g. after the community key changes on re-enrollment). */
 export function clearAuthorCache(): void {
   _cache.clear();
+}
+
+/**
+ * Kinds a blind post can ever arrive as — i.e. the feed-content kinds (see FEED_KINDS). DMs
+ * (GiftWrap), organizer config (AppData), and space-key deliveries never carry `stiq_attr`
+ * attribution, so they are excluded up front rather than paying a (cheap but pointless) tags scan.
+ */
+const _warmupKinds = new Set<number>(FEED_KINDS);
+
+/**
+ * Ingest-time cache warmup: pre-resolve a blind post's real author so a later SYNCHRONOUS
+ * `resolveAuthor`/`resolveAuthorPubkey` call (buildFeed, buildModeratedFeed) hits an already-warm
+ * cache instead of paying the NIP-44 decrypt + schnorr verify cost inline. Intended to be called
+ * once per event from the paced inbound-ingest path (RelayClient's `onIngestEvent` hook) so that
+ * hundreds of first-sight blind posts each pay their decrypt cost across many small ingest
+ * macrotasks instead of one giant synchronous feed build.
+ *
+ * Cheap kind check FIRST (skips DMs/gift-wraps/organizer-config/space-key-delivery — see
+ * `_warmupKinds`). Fire-and-forget: `resolveAuthor` itself doesn't throw, but this is guarded
+ * anyway since a best-effort warmup pass must never be able to affect ingest or crash a caller.
+ */
+export function warmAuthorResolution(event: {
+  id: string;
+  pubkey: string;
+  kind: number;
+  tags: string[][];
+}): void {
+  if (!_warmupKinds.has(event.kind)) return;
+  try {
+    resolveAuthor(event);
+  } catch {
+    // best-effort cache warm only
+  }
+}
+
+/**
+ * Chunk size for the cold-start warmup pass — how many `resolveAuthor` calls run synchronously
+ * before yielding the JS thread. Mirrors `DECRYPT_CHUNK` (dm.ts): a small, sub-frame slice so a
+ * large cached history paces itself across macrotasks instead of freezing one.
+ */
+const COLD_WARMUP_CHUNK_SIZE = 32;
+
+/**
+ * Safety cap on how many events one cold-start warmup pass will touch, so a pathologically large
+ * local cache can't indefinitely delay the deferred heavy feed build it precedes. Matches the
+ * network cold-cache feed limit (subscriptionPlan.ts DEFAULT_FEED_LIMIT) — anything beyond this is
+ * left for buildFeed's own (always-correct, just synchronous) resolveAuthor calls to resolve.
+ */
+const COLD_WARMUP_MAX_EVENTS = 500;
+
+/**
+ * Cold-start hydration warmup (bug #2 / C3): events loaded from the persistent store on app start
+ * (SqliteEventStore/SwappableEventStore's first snapshot) reach `buildFeed` WITHOUT ever passing
+ * through RelayClient's paced ingest drain — they were already on disk from a prior session. This
+ * pre-resolves their authors in bounded, yielding chunks (see `COLD_WARMUP_CHUNK_SIZE`) so a
+ * returning member's cached history doesn't freeze the first heavy feed build the same way an
+ * un-warmed post-enrollment REQ would.
+ *
+ * Best-effort + bounded (see `COLD_WARMUP_MAX_EVENTS`): `buildFeed`'s own synchronous
+ * `resolveAuthor` calls stay exactly as correct on anything this pass doesn't reach — this is
+ * purely an optimization, never a correctness dependency. Callers should still unconditionally
+ * proceed with their real feed build once this resolves (or rejects — it never throws internally,
+ * but the caller should not treat a resolved promise as "cache is now fully warm" for extremely
+ * large stores past the cap).
+ */
+export async function warmAuthorResolutionCold(
+  events: readonly {id: string; pubkey: string; kind: number; tags: string[][]}[],
+): Promise<void> {
+  const limit = Math.min(events.length, COLD_WARMUP_MAX_EVENTS);
+  let i = 0;
+  while (i < limit) {
+    const end = Math.min(i + COLD_WARMUP_CHUNK_SIZE, limit);
+    for (; i < end; i++) warmAuthorResolution(events[i]!);
+    if (i < limit) {
+      await new Promise<void>(resolve => setTimeout(resolve, 0)); // yield between chunks
+    }
+  }
 }

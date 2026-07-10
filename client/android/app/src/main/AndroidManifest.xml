@@ -65,10 +65,23 @@
         </intent-filter>
       </activity>
       <!-- TorService from tor-android: bundled Tor daemon.
-           foregroundServiceType required on Android 14+ (API 34). -->
+           foregroundServiceType required on Android 14+ (API 34).
+           android:process=":tor" runs the daemon in its OWN process. tor-android calls
+           tor_run_main() IN-PROCESS; when tor aborts (SIGABRT — e.g. the hs_circuitmap/pubsub_install
+           assertion tripped by re-entering tor_run_main before the previous run's globals are freed)
+           that abort used to kill the WHOLE app (Samsung "app has a bug" dialog). Isolating TorService
+           into :tor means such an abort only kills that process — the main process (and the JS/UI
+           layer) survives and the reconnect cascade (TorManager/App.tsx) sees the daemon go away and
+           starts a FRESH :tor process, which also has fresh globals and so cannot re-trip the same
+           assert. StiqTorModule.kt talks to this process ONLY via the filesystem-based Tor control
+           socket (a Unix domain socket under app-private storage, shared across all processes of this
+           app) and real (non-Local) broadcasts — never a LocalBinder cast, which would break
+           cross-process. IPtProxy's pluggable-transport SOCKS listener stays in the main process;
+           127.0.0.1 sockets are not process-scoped on Android, so tor in :tor still reaches it. -->
       <service
         android:name="org.torproject.jni.TorService"
         android:exported="false"
+        android:process=":tor"
         android:foregroundServiceType="dataSync" />
       <!-- Headless JS service for WorkManager background sync (PLAN.md Obj. 4).
            Not exported — only SyncWorker (same process) starts it. -->

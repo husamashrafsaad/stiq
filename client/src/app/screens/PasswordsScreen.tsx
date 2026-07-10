@@ -19,8 +19,17 @@ import {
 } from 'react-native';
 import {colors, radius, space, type as typeScale, weight} from '../../ui/theme';
 import {PinPad} from '../../ui/PinPad';
+import {useSubmitGuard} from '../../ui/useSubmitGuard';
 import {getVaultServices} from '../../vault/vaultService';
 import type {VaultMeta} from '../../vault/credentialVault';
+
+/**
+ * The vault's PIN fallback (VaultSession.unlockWithPin) verifies against the SAME app-wide
+ * PinVault standard/duress slots as LockScreen (AppRuntime wires both to `this.pins`) — there is
+ * no separate, variable-length vault PIN. Onboarding only ever enrolls a 4-digit PIN, so this is a
+ * fixed, known length and safe to clamp/auto-submit on, exactly like LockScreen.
+ */
+const ENROLLED_PIN_LENGTH = 4;
 
 export interface PasswordsScreenProps {
   visible: boolean;
@@ -34,6 +43,7 @@ export function PasswordsScreen({visible, onClose}: PasswordsScreenProps): React
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [form, setForm] = useState({host: '', user: '', pass: ''});
+  const guard = useSubmitGuard();
 
   const loadItems = useCallback((): void => {
     setItems(services?.session.list() ?? []);
@@ -58,15 +68,20 @@ export function PasswordsScreen({visible, onClose}: PasswordsScreenProps): React
 
   const submitPin = async (pin: string): Promise<void> => {
     if (!services) return;
-    setBusy(true);
-    setError('');
-    const r = await services.session.unlockWithPin(pin);
-    setBusy(false);
-    if (r === 'unlocked' || r === 'unlocked-empty') {
-      setUnlocked(true);
-    } else {
-      setError('Incorrect PIN');
-    }
+    await guard(async () => {
+      setBusy(true);
+      setError('');
+      try {
+        const r = await services.session.unlockWithPin(pin);
+        if (r === 'unlocked' || r === 'unlocked-empty') {
+          setUnlocked(true);
+        } else {
+          setError('Incorrect PIN');
+        }
+      } finally {
+        setBusy(false);
+      }
+    });
   };
 
   const save = async (): Promise<void> => {
@@ -111,7 +126,13 @@ export function PasswordsScreen({visible, onClose}: PasswordsScreenProps): React
               <Text style={s.bioText}>🔐 Unlock with fingerprint</Text>
             </Pressable>
             <Text style={s.or}>or enter your PIN</Text>
-            <PinPad title="" busy={busy} error={error} onSubmit={pin => void submitPin(pin)} />
+            <PinPad
+              title=""
+              busy={busy}
+              error={error}
+              expectedLength={ENROLLED_PIN_LENGTH}
+              onSubmit={pin => void submitPin(pin)}
+            />
           </ScrollView>
         ) : (
           <ScrollView contentContainerStyle={s.listPad}>

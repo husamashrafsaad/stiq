@@ -26,11 +26,25 @@ const mockState: {
   relayClose: jest.Mock;
   storeClose: jest.Mock;
   createStore: jest.Mock;
+  torConnect: jest.Mock;
+  torDisconnect: jest.Mock;
+  // Cross-driver ownership bookkeeping (see foregroundLock.ts), mocked here so tests can assert the
+  // task marks/releases ownership and honors an abort request re-checked before each connect().
+  backgroundOwnsTorCalls: boolean[];
+  abortRequested: boolean;
+  // Lets a test simulate the foreground resuming (and requesting an abort) DURING the task's first
+  // await, i.e. after the entry-point guard already passed but before the pre-connect re-check.
+  simulateAbortDuringLoad: boolean;
 } = {
   storageMap: new Map(),
   relayClose: jest.fn(),
   storeClose: jest.fn(),
   createStore: jest.fn(),
+  torConnect: jest.fn(),
+  torDisconnect: jest.fn(),
+  backgroundOwnsTorCalls: [],
+  abortRequested: false,
+  simulateAbortDuringLoad: false,
 };
 
 const storage = {
@@ -53,15 +67,29 @@ jest.mock('../keys', () => ({createSecureStorage: () => storage}));
 const mockForegroundOwnsTorNow = jest.fn(() => false);
 jest.mock('../tor/foregroundLock', () => ({
   foregroundOwnsTorNow: () => mockForegroundOwnsTorNow(),
+  setBackgroundSyncOwnsTor: (owns: boolean) => {
+    mockState.backgroundOwnsTorCalls.push(owns);
+  },
+  clearBackgroundSyncAbort: () => {
+    mockState.abortRequested = false;
+  },
+  shouldBackgroundSyncAbort: () => mockState.abortRequested,
 }));
 jest.mock('../tor', () => ({
   createTorManager: () => ({
-    connect: jest.fn(() => Promise.resolve('connected')),
-    disconnect: jest.fn(() => Promise.resolve()),
+    connect: (...args: unknown[]) => mockState.torConnect(...args),
+    disconnect: (...args: unknown[]) => mockState.torDisconnect(...args),
   }),
 }));
 jest.mock('../tor/bridgeCache', () => ({
-  loadCachedBridges: () => Promise.resolve({transport: 'webtunnel', bridgeLines: ['x']}),
+  loadCachedBridges: () => {
+    // Simulates the foreground resuming (and requesting an abort) mid-task, after the
+    // entry-point guard already passed.
+    if (mockState.simulateAbortDuringLoad) {
+      mockState.abortRequested = true;
+    }
+    return Promise.resolve({transport: 'webtunnel', bridgeLines: ['x']});
+  },
   saveCachedBridges: () => Promise.resolve(),
   clearCachedBridges: () => Promise.resolve(),
 }));
@@ -108,6 +136,13 @@ beforeEach(() => {
   });
   mockForegroundOwnsTorNow.mockReset();
   mockForegroundOwnsTorNow.mockReturnValue(false);
+  mockState.torConnect.mockReset();
+  mockState.torConnect.mockResolvedValue('connected');
+  mockState.torDisconnect.mockReset();
+  mockState.torDisconnect.mockResolvedValue(undefined);
+  mockState.backgroundOwnsTorCalls = [];
+  mockState.abortRequested = false;
+  mockState.simulateAbortDuringLoad = false;
 });
 
 async function enroll(relayUrl: string): Promise<string> {
@@ -184,6 +219,40 @@ describe('runBackgroundSync', () => {
       await enroll(RELAY_URL);
       await runBackgroundSync();
       expect(createEncryptedEventStore).not.toHaveBeenCalled();
+    });
+
+    it('marks itself as owning Tor while running and releases it when the task ends', async () => {
+      await enroll(RELAY_URL);
+      await runAndSync();
+      // true when it starts driving Tor, false in the finally — in that order, and released only
+      // once (not e.g. left dangling true).
+      expect(mockState.backgroundOwnsTorCalls).toEqual([true, false]);
+    });
+
+    it('does not mark ownership at all when it early-returns for the foreground guard', async () => {
+      mockForegroundOwnsTorNow.mockReturnValue(true);
+      await enroll(RELAY_URL);
+      await runBackgroundSync();
+      expect(mockState.backgroundOwnsTorCalls).toEqual([]);
+    });
+
+    it('clears a stale abort request left over from a prior run before proceeding', async () => {
+      mockState.abortRequested = true; // simulates a leftover request from a run this task aborted
+      await enroll(RELAY_URL);
+      await runAndSync();
+      // The stale request must not block this fresh run's connect attempt.
+      expect(mockState.torConnect).toHaveBeenCalled();
+    });
+
+    it('re-checks ownership immediately before connecting and skips the attempt if asked to abort mid-task', async () => {
+      // Simulates the foreground resuming (and calling requestBackgroundSyncAbort()) after this
+      // task's entry-point guard already passed but before its first native Tor connect.
+      mockState.simulateAbortDuringLoad = true;
+      await enroll(RELAY_URL);
+      await runAndSync();
+      expect(mockState.torConnect).not.toHaveBeenCalled();
+      // Ownership is still released properly even though we never actually connected.
+      expect(mockState.backgroundOwnsTorCalls).toEqual([true, false]);
     });
   });
 });

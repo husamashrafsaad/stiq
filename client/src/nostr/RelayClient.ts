@@ -107,6 +107,16 @@ export interface RelayClientOptions {
    * warning; ingest accept/reject is unchanged.
    */
   getAllowedKinds?: () => readonly number[];
+  /**
+   * Fires once per event that passes ingest (verified + accepted, whether newly stored or an
+   * already-known dupe), from inside the SAME paced inbound-drain loop that ingests it — never a
+   * separate scheduler. Intended for a cheap, fire-and-forget cache warmup (e.g. the blind
+   * attribution resolver) so a later synchronous consumer (buildFeed) hits a warm cache instead of
+   * doing expensive per-event work inside one macrotask. The transport layer never calls into
+   * attribution/identity code itself — this hook is the ONLY seam, injected by the owner that wires
+   * RelayClient up, keeping this module free of any blind/* import.
+   */
+  onIngestEvent?: (event: Event) => void;
 }
 
 /** Relay response to a published event (the OK frame). */
@@ -300,6 +310,8 @@ export class RelayClient {
   private readonly kinds: number[];
   /** Live getter for the relay's advertised allow-list (C6 drift warning); undefined = no check. */
   private readonly getAllowedKinds?: () => readonly number[];
+  /** Fire-and-forget cache-warmup hook, called once per event that passes ingest. See options doc. */
+  private readonly onIngestEvent?: (event: Event) => void;
   /** Kinds already warned about as allow-list drift, so the per-event hot path warns each once. */
   private readonly warnedDriftKinds = new Set<number>();
   private readonly verify: (event: Event) => boolean;
@@ -374,6 +386,7 @@ export class RelayClient {
     this.subId = options.subId ?? 'feed';
     this.kinds = options.kinds ?? SUBSCRIBED_KINDS;
     this.getAllowedKinds = options.getAllowedKinds;
+    this.onIngestEvent = options.onIngestEvent;
     this.verify = options.verify ?? verifyEvent;
     this.limit = options.limit;
     this.overlapSeconds = options.overlapSeconds ?? DEFAULT_OVERLAP_SECONDS;
@@ -1154,6 +1167,7 @@ export class RelayClient {
       for (const listener of this.seenListeners) {
         listener(event);
       }
+      this.onIngestEvent?.(event);
       return 'known'; // already verified on first ingest; skip re-verify + re-save
     }
     if (!this.verify(event)) {
@@ -1169,11 +1183,13 @@ export class RelayClient {
     }
     const stored = this.store.saveNew?.(event) ?? this.store.save(event);
     if (!stored) {
+      this.onIngestEvent?.(event);
       return 'known'; // duplicate — already notified "seen" above (rare: raced concurrent ingest)
     }
     for (const listener of this.eventListeners) {
       listener(event);
     }
+    this.onIngestEvent?.(event);
     return 'stored';
   }
 

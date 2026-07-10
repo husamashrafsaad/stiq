@@ -36,12 +36,17 @@ import {
   storeContentEpochKey,
   hasContentEpochKey,
 } from '../blind/contentKey';
-import {clearAuthorCache, resolveAuthorPubkey, isUnattributedBlindPost} from '../blind/identity';
+import {
+  clearAuthorCache,
+  resolveAuthorPubkey,
+  isUnattributedBlindPost,
+  warmAuthorResolutionCold,
+} from '../blind/identity';
 import {runTokenDraw} from '../blind/drawExchange';
 import {runReadUnlock} from '../blind/readUnlock';
 import {setBytesPerToken} from '../blind/tokenCost';
 import {currentEpoch} from '../blind/protocol';
-import {FEED_STORE_READ_KINDS} from '../contracts';
+import {FEED_STORE_READ_KINDS, FEED_KINDS} from '../contracts';
 import {RealBlindRsa} from '../onboarding/blindrsaReal';
 import type {RelaySocket} from '../nostr/socket';
 import {
@@ -976,11 +981,43 @@ export class AppRuntime {
       this._inboxReady = this.refreshInbox();
       void this._inboxReady;
     }
-    // Hand the heavy build OFF the splash: clear _deferHeavy on the next macrotask (after init resolves
-    // and the splash hands off) and re-emit so the real feed builds without ever blocking first paint.
-    // This deferral path always ends in a real emit → no permanent empty-feed state (a PIN user's real
-    // build instead lands on unlock, which lifts the same gate).
-    this.scheduleDeferredHeavy();
+    // Cold-start hydration bypasses RelayClient's paced ingest drain entirely — the persisted SQLite
+    // history loadWorkspaceState() just hydrated is ALREADY sitting in the store, never having passed
+    // through onIngestEvent's per-event warmup (see RelayClient/blind/identity.ts). So warm the blind-
+    // attribution resolver cache over it here too, in its own bounded + yielding chunk pass
+    // (warmAuthorResolutionCold — mirrors refreshInbox's chunked DM decrypt above), BEFORE lifting
+    // _deferHeavy: this makes the first real buildFeed's synchronous resolveAuthor calls more likely
+    // cache hits instead of paying hundreds of NIP-44 decrypts + schnorr verifies inside one frozen
+    // macrotask. `finally` guarantees scheduleDeferredHeavy always still runs — a warmup failure (or
+    // simply the cap being hit on a very large store) can never strand the app on the idle snapshot;
+    // buildFeed's own resolveAuthor calls stay exactly as correct on anything left unwarmed.
+    this._attributionWarmupReady = this.warmColdStartAttribution().finally(() => this.scheduleDeferredHeavy());
+    void this._attributionWarmupReady;
+  }
+
+  /** Resolves once the cold-start attribution-cache warmup pass kicked off by `_doInit` has finished
+   *  (or given up). Tests await this to observe the complete warmup; normal UI does not need to. */
+  private _attributionWarmupReady: Promise<void> = Promise.resolve();
+
+  /** Await the in-flight (or last) cold-start attribution warmup kicked off by init(). */
+  whenAttributionWarmupReady(): Promise<void> {
+    return this._attributionWarmupReady;
+  }
+
+  /**
+   * Best-effort cache warmup for the blind-attribution resolver over the just-hydrated store (see
+   * `_doInit`'s call site for why this exists and `warmAuthorResolutionCold` for the chunking). Never
+   * throws — a failure here must never prevent `scheduleDeferredHeavy` (chained via the caller's
+   * `finally`) from running.
+   */
+  private async warmColdStartAttribution(): Promise<void> {
+    if (!this.enrolled) return;
+    try {
+      const events = this.deps.store.query({kinds: FEED_KINDS});
+      await warmAuthorResolutionCold(events);
+    } catch {
+      // best-effort only — scheduleDeferredHeavy still runs via the caller's `finally`
+    }
   }
 
   /**

@@ -17,14 +17,28 @@ import type {SecureStorage} from '../keys/keystore';
 const ATTEMPTS_ITEM = 'stiq.pin.attempts';
 
 /** Wrong attempts allowed with no delay before the escalating lockout kicks in. */
-export const FREE_ATTEMPTS = 4;
+export const FREE_ATTEMPTS = 5;
+
+/** First lockout window (ms), applied at consecutive-failure count FREE_ATTEMPTS+1. */
+export const BASE_BACKOFF_MS = 30_000;
 
 /**
- * Lockout windows (ms) applied at consecutive-failure counts FREE_ATTEMPTS+1, +2, … The last entry
- * caps escalation, so an attacker in physical possession is throttled to a handful of guesses/hour —
- * turning even a 4-digit space (10^4) into a multi-year online brute force.
+ * Ceiling on the escalating lockout (ms) — 30 minutes. However many times a user keeps failing,
+ * the window never grows past this, and there is NEVER a permanent lockout (product decision: a
+ * lost/forgotten PIN must never brick the app). A correct PIN — including the duress PIN, which is
+ * exempt from this gate entirely, see PinVault.verify — clears the counter.
  */
-const BACKOFF_MS = [30_000, 60_000, 300_000, 900_000, 3_600_000];
+export const MAX_BACKOFF_MS = 30 * 60_000;
+
+/**
+ * Lockout window (ms) for the `over`-th failure past the free allowance (over = 1, 2, 3, …): starts
+ * at BASE_BACKOFF_MS and DOUBLES each subsequent round, capped at MAX_BACKOFF_MS. An attacker in
+ * physical possession is throttled to a handful of guesses/hour — turning even a 4-digit space
+ * (10^4) into a multi-year online brute force — without ever locking a legitimate user out for good.
+ */
+function backoffForRound(over: number): number {
+  return Math.min(BASE_BACKOFF_MS * 2 ** (over - 1), MAX_BACKOFF_MS);
+}
 
 interface AttemptState {
   fails: number;
@@ -82,7 +96,7 @@ export class PinAttemptLimiter {
     s.fails += 1;
     const over = s.fails - FREE_ATTEMPTS;
     if (over > 0) {
-      s.lockedUntil = this.now() + BACKOFF_MS[Math.min(over - 1, BACKOFF_MS.length - 1)]!;
+      s.lockedUntil = this.now() + backoffForRound(over);
     }
     await this.persist();
   }

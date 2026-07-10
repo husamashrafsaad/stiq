@@ -8,11 +8,14 @@
  * Security note (see LockScreen): this component never reveals or distinguishes a duress PIN.
  * Any `hint` passed in is generic copy — callers must NOT pass the real duress PIN.
  */
-import React, {useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {Pressable, StyleSheet, Text, View} from 'react-native';
 import {colors, radius, space, type, weight} from './theme';
 
-const MAX_PIN = 12;
+/** Brief flash of the final filled dot before an auto-submit clears the pad (mirrors the
+ *  OnboardingScreen PIN step's transition delay) — long enough to be visible, short enough to
+ *  not feel laggy. */
+const AUTO_SUBMIT_DELAY_MS = 150;
 
 export interface PinPadProps {
   title: string;
@@ -20,8 +23,18 @@ export interface PinPadProps {
   /** Generic helper line under the pad (never the real duress PIN). */
   hint?: string;
   error?: string;
-  /** Minimum digits before submit is enabled (default 4). */
+  /** Minimum digits before submit is enabled (default 4). Also the clamp ceiling when
+   *  `expectedLength` is not given. */
   minLength?: number;
+  /**
+   * When the caller knows the PIN is exactly this many digits (e.g. the lock screen, where
+   * onboarding only ever enrolls a 4-digit PIN), the pad clamps input at this length AND
+   * auto-submits once it's reached — mirroring OnboardingScreen's PIN step. A stray extra tap
+   * can no longer silently corrupt the entry into a guaranteed-wrong, attempt-burning submit.
+   * When omitted, input is simply clamped at `minLength` as a safe default (no arbitrary
+   * long-PIN ceiling) and the checkmark must still be tapped to submit.
+   */
+  expectedLength?: number;
   busy?: boolean;
   submitLabel?: string;
   onSubmit: (pin: string) => void;
@@ -34,32 +47,62 @@ export function PinPad({
   hint,
   error,
   minLength = 4,
+  expectedLength,
   busy = false,
   submitLabel = '✓',
   onSubmit,
   onChange,
 }: PinPadProps): React.JSX.Element {
   const [pin, setPin] = useState('');
+  const pinRef = useRef('');
+  const autoSubmitTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // The clamp ceiling: an exact expected length when known, else the safe default of minLength
+  // (never an unrelated arbitrary max — see PinPadProps.expectedLength).
+  const requiredLength = expectedLength ?? minLength;
+
+  useEffect(
+    () => () => {
+      if (autoSubmitTimer.current) clearTimeout(autoSubmitTimer.current);
+    },
+    [],
+  );
 
   const update = (next: string): void => {
+    pinRef.current = next;
     setPin(next);
     onChange?.(next);
   };
+  const doSubmit = (value: string): void => {
+    if (busy || value.length < minLength) return;
+    onSubmit(value);
+    update(''); // clear for the next entry (re-prompt on rejection, next phase, etc.)
+  };
   const press = (digit: string): void => {
-    if (busy || pin.length >= MAX_PIN) return;
-    update(pin + digit);
+    if (busy || pin.length >= requiredLength) return;
+    const next = pin + digit;
+    update(next);
+    if (expectedLength && next.length === expectedLength) {
+      // Let the last dot render before auto-submitting (see AUTO_SUBMIT_DELAY_MS); skip if the
+      // entry changed in the meantime (e.g. a backspace raced the timer).
+      if (autoSubmitTimer.current) clearTimeout(autoSubmitTimer.current);
+      autoSubmitTimer.current = setTimeout(() => {
+        autoSubmitTimer.current = null;
+        if (pinRef.current === next) doSubmit(next);
+      }, AUTO_SUBMIT_DELAY_MS);
+    }
   };
   const backspace = (): void => {
     if (busy) return;
+    if (autoSubmitTimer.current) {
+      clearTimeout(autoSubmitTimer.current);
+      autoSubmitTimer.current = null;
+    }
     update(pin.slice(0, -1));
   };
-  const submit = (): void => {
-    if (busy || pin.length < minLength) return;
-    onSubmit(pin);
-    update(''); // clear for the next entry (re-prompt on rejection, next phase, etc.)
-  };
+  const submit = (): void => doSubmit(pin);
 
-  const dotCount = Math.max(pin.length, minLength);
+  const dotCount = Math.max(pin.length, requiredLength);
 
   return (
     <View style={s.root}>

@@ -51,6 +51,7 @@ import {createFeedAndDmPlan, buildFeedFilter, FEED_KINDS, groupChatSince} from '
 import {createTorRelaySocket} from './src/nostr/torSocket';
 import {torFetchText} from './src/media/torHttp';
 import {getActiveCommunityKey} from './src/blind/communityKey';
+import {warmAuthorResolution} from './src/blind/identity';
 import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, RELAY_SUPPORTS_NIP29} from './src/config';
 import {DEFAULT_TAG_POLICY} from './src/feed/tagPolicy';
 import {DEFAULT_LABELS} from './src/feed/labels';
@@ -93,7 +94,12 @@ import {
   saveFetchedBridges,
 } from './src/tor/bridgeCache';
 import {workManager} from './src/background/syncTask';
-import {setForegroundOwnsTor} from './src/tor/foregroundLock';
+import {
+  setForegroundOwnsTor,
+  backgroundSyncOwnsTorNow,
+  requestBackgroundSyncAbort,
+  waitForBackgroundSyncRelease,
+} from './src/tor/foregroundLock';
 import type {Draft, DraftStoreApi} from './src/feed/drafts';
 import {setMediaService, createMediaService} from './src/media/mediaService';
 import {SafeLinkHost} from './src/ui/SafeWebView';
@@ -881,7 +887,23 @@ function App(): React.JSX.Element {
         // killing the service. The native control-socket monitor now reports such a death, so
         // the manager state is trustworthy: if it isn't actually connected, reconnect now.
         if (manager.getState() !== 'connected') {
-          void runCascade();
+          if (backgroundSyncOwnsTorNow()) {
+            // The headless WorkManager sync (a SEPARATE TorManager instance) is currently mid-flight
+            // on the ONE shared native Tor daemon — most likely it woke during this exact background
+            // window. Racing it with our own startTor() here is exactly the concurrent-start bug this
+            // guard exists to prevent (see foregroundLock.ts). Ask it to abort at its next checkpoint
+            // and wait (bounded) for it to actually release ownership before running our own cascade,
+            // rather than starting a second daemon attempt on top of it.
+            requestBackgroundSyncAbort();
+            void (async () => {
+              await waitForBackgroundSyncRelease(10_000);
+              if (desiredConnected && manager.getState() !== 'connected') {
+                void runCascade();
+              }
+            })();
+          } else {
+            void runCascade();
+          }
         }
       } else if (nextState === 'background') {
         // During onboarding (not yet enrolled) the user routinely backgrounds to copy the join code
@@ -1457,6 +1479,10 @@ function App(): React.JSX.Element {
             // C6 allow-list lockstep: warn (never reject) on drift from the relay's advertised kinds.
             // A live getter — caps are negotiated per (re)connect, after this client is built.
             getAllowedKinds: () => runtime.relayCapabilities().allowedKinds,
+            // Warm the blind-attribution resolver cache inside the SAME paced ingest drain, so the
+            // feed build's synchronous resolveAuthor calls hit a warm cache instead of doing hundreds
+            // of NIP-44 decrypts + schnorr verifies in one macrotask right after enrollment.
+            onIngestEvent: warmAuthorResolution,
             plan: createFeedAndDmPlan({
               store,
               getMyPubkey: () => runtime.getPubkey(),

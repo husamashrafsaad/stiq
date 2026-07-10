@@ -13,6 +13,14 @@ import {SafeAreaView, StyleSheet} from 'react-native';
 import type {UnlockOutcome} from '../../lock/controller';
 import {PinPad} from '../../ui/PinPad';
 import {colors} from '../../ui/theme';
+import {useSubmitGuard} from '../../ui/useSubmitGuard';
+
+/**
+ * Onboarding is the only place a PIN is ever enrolled (OnboardingScreen's PIN step), and it always
+ * produces a 4-digit PIN — the PIN vault stores only a salted hash, never a length, so this is not
+ * discoverable at runtime and must match that enrollment constant.
+ */
+const ENROLLED_PIN_LENGTH = 4;
 
 export interface LockScreenProps {
   /** Verifies the PIN; resolves to the unlock outcome. Absent on builds without a vault. */
@@ -22,23 +30,26 @@ export interface LockScreenProps {
 export function LockScreen({onSubmitPin}: LockScreenProps): React.JSX.Element {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const guard = useSubmitGuard();
 
   const submit = async (pin: string): Promise<void> => {
-    if (busy || !onSubmitPin) return;
-    setBusy(true);
-    setError('');
-    try {
-      const outcome = await onSubmitPin(pin);
-      // 'unlocked' and 'wiped' both just open the app (routing reacts to the snapshot).
-      // Only a rejected PIN is surfaced — with a generic message (no duress disclosure).
-      if (outcome === 'rejected') {
+    if (!onSubmitPin) return;
+    await guard(async () => {
+      setBusy(true);
+      setError('');
+      try {
+        const outcome = await onSubmitPin(pin);
+        // 'unlocked' and 'wiped' both just open the app (routing reacts to the snapshot).
+        // Only a rejected PIN is surfaced — with a generic message (no duress disclosure).
+        if (outcome === 'rejected') {
+          setError('Incorrect PIN. Try again.');
+        }
+      } catch {
         setError('Incorrect PIN. Try again.');
+      } finally {
+        setBusy(false);
       }
-    } catch {
-      setError('Incorrect PIN. Try again.');
-    } finally {
-      setBusy(false);
-    }
+    });
   };
 
   return (
@@ -48,6 +59,7 @@ export function LockScreen({onSubmitPin}: LockScreenProps): React.JSX.Element {
         subtitle="Protected by biometric guard"
         error={error}
         busy={busy}
+        expectedLength={ENROLLED_PIN_LENGTH}
         onSubmit={submit}
       />
     </SafeAreaView>

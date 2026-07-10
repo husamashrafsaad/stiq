@@ -36,7 +36,12 @@ import {KeyRing} from '../keys/keyRing';
 import {Identity} from '../keys/identity';
 import {CommunityStore} from '../communities/communityStore';
 import {RELAY_ONION_WS} from '../config';
-import {foregroundOwnsTorNow} from '../tor/foregroundLock';
+import {
+  foregroundOwnsTorNow,
+  setBackgroundSyncOwnsTor,
+  clearBackgroundSyncAbort,
+  shouldBackgroundSyncAbort,
+} from '../tor/foregroundLock';
 
 const HARD_TIMEOUT_MS = 85_000;
 const WARM_TIMEOUT_MS = 45_000;
@@ -58,6 +63,18 @@ export async function runBackgroundSync(): Promise<void> {
   if (foregroundOwnsTorNow()) {
     return;
   }
+  // A request left over from a PRIOR run this task aborted for (the app resumed mid-sync last
+  // time) must not block this fresh run.
+  clearBackgroundSyncAbort();
+  // Mark that we're now driving Tor, so App.tsx's foreground-resume handler can see it and wait
+  // for us to release instead of racing a second concurrent startTor(). Cleared in the finally
+  // below no matter how this task exits.
+  setBackgroundSyncOwnsTor(true);
+  // Re-checked immediately before every native Tor start below (the entry check above is sampled
+  // only once, but the app can resume — or ask us to abort — at any point during this task's many
+  // awaits).
+  const ownershipOk = (): boolean => !foregroundOwnsTorNow() && !shouldBackgroundSyncAbort();
+
   const deadline = Date.now() + HARD_TIMEOUT_MS;
   const remaining = () => Math.max(0, deadline - Date.now());
 
@@ -116,7 +133,7 @@ export async function runBackgroundSync(): Promise<void> {
     // ── Connect Tor ───────────────────────────────────────────────────────────────
     const cached = secureStorage ? await loadCachedBridges(secureStorage) : null;
 
-    if (cached && remaining() > WARM_TIMEOUT_MS) {
+    if (cached && remaining() > WARM_TIMEOUT_MS && ownershipOk()) {
       const state = await manager.connect({
         transport: cached.transport,
         bridgeLines: cached.bridgeLines,
@@ -145,7 +162,7 @@ export async function runBackgroundSync(): Promise<void> {
         (prefs.mode === 'custom' &&
           (prefs.preferredTransport ?? inferCustomTransport(prefs)) !== 'direct');
       const webtunnel = await fetchFreshBridges('webtunnel', {frontedOnly});
-      if (webtunnel.length > 0) {
+      if (webtunnel.length > 0 && ownershipOk()) {
         const state = await manager.connect({
           transport: 'webtunnel',
           bridgeLines: webtunnel,
@@ -194,6 +211,10 @@ export async function runBackgroundSync(): Promise<void> {
     if (connected) {
       await manager.disconnect();
     }
+    // Release ownership LAST (after the daemon this task started is actually torn down), so a
+    // foreground resume that was waiting on waitForBackgroundSyncRelease() doesn't start its own
+    // cascade while our disconnect() is still mid-flight.
+    setBackgroundSyncOwnsTor(false);
   }
 }
 

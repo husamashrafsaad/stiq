@@ -149,12 +149,24 @@ export class TorManager {
     if (this.state === 'connected') {
       return this.state;
     }
+    // Was a previous connect() attempt still in flight (its promise not yet settled)? If so,
+    // superseding it below must also stop the native backend before we ask it to start again —
+    // symmetric with disconnect(). supersede() itself only tears down JS-side bookkeeping
+    // (timeout/subscription/promise); without this, a connect() that interrupts another
+    // in-flight connect() could ask the native module to start a fresh Tor daemon while the
+    // previous attempt's startTor() is still mid-flight, which is exactly the concurrent-start
+    // race the native lifecycle serialization (StiqTorModule's single lifecycle executor) exists
+    // to guard against — but stopping proactively here means we don't rely on that alone.
+    const hadInFlightAttempt = this.releaseInFlight !== undefined;
     // Supersede any in-flight attempt: tear down its subscription/timeout and release its
     // promise, so there is exactly one live backend subscription and one attempt driving
     // state at any time. (The old code subscribed afresh on every connect without ever
     // removing the previous listener — leaked subscriptions from dead attempts kept mutating
     // state, which both corrupted the reconnect logic and showed a false "connected".)
     const gen = this.supersede('disconnected');
+    if (hadInFlightAttempt) {
+      await this.backend.stop().catch(() => undefined);
+    }
     const merged: TorManagerOptions = {...this.options};
     if (overrides?.transport) {
       merged.transport = overrides.transport;

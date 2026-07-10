@@ -8,18 +8,29 @@
  * trips the `hs_circuitmap` assertion (an abort), which is exactly what stalls onboarding.
  *
  * This module-level state is the deterministic guard. HeadlessJS shares the app's JS runtime while
- * the process is alive, so the state the foreground sets/tracks here IS visible to runBackgroundSync.
- * If the OS killed the app and WorkManager spun up a fresh headless JS context, both signals below
- * start at their "nobody owns Tor" defaults (correct — the foreground genuinely isn't running).
+ * the process is alive, so the state the foreground sets/tracks here IS visible to runBackgroundSync,
+ * and vice versa. If the OS killed the app and WorkManager spun up a fresh headless JS context, every
+ * signal below starts at its "nobody owns Tor" default (correct — the foreground genuinely isn't
+ * running).
  *
- * CONTRACT: `foregroundOwnsTorNow()` is true ONLY while the foreground is both (a) mounted — its
- * Tor-owning effect is alive — AND (b) genuinely visible/active right now, per `AppState`. Sampling
- * (a) alone is wrong: App.tsx's bootstrap effect has an empty dep array, so it stays mounted (and
- * never calls `setForegroundOwnsTor(false)`) for the whole app-process lifetime, including while the
- * app sits backgrounded — that would suppress the headless sync exactly when it's supposed to run.
- * Tracking live `AppState` here (instead of sampling it once at task start) fixes that: the guard
- * flips false the instant the app leaves 'active', so a WorkManager wake while backgrounded is free
- * to bring Tor up itself.
+ * CONTRACT (foreground → background): `foregroundOwnsTorNow()` is true ONLY while the foreground is
+ * both (a) mounted — its Tor-owning effect is alive — AND (b) genuinely visible/active right now, per
+ * `AppState`. Sampling (a) alone is wrong: App.tsx's bootstrap effect has an empty dep array, so it
+ * stays mounted (and never calls `setForegroundOwnsTor(false)`) for the whole app-process lifetime,
+ * including while the app sits backgrounded — that would suppress the headless sync exactly when it's
+ * supposed to run. Tracking live `AppState` here (instead of sampling it once at task start) fixes
+ * that: the guard flips false the instant the app leaves 'active', so a WorkManager wake while
+ * backgrounded is free to bring Tor up itself. `syncTask.ts` re-checks this immediately before EVERY
+ * native start, not just once at task entry, since the app can resume mid-task.
+ *
+ * CONTRACT (background → foreground): `backgroundSyncOwnsTorNow()` is true from the moment
+ * `runBackgroundSync` decides to actually drive Tor (past its own `foregroundOwnsTorNow()` gate)
+ * until its `finally` releases it — even across the awaits inside a single Tor connect attempt.
+ * App.tsx's foreground-resume handler checks this before reconnecting: if the background task
+ * currently owns the daemon, resuming must not race it with a second concurrent startTor() from a
+ * different TorManager instance. It asks the background task to abort at its next checkpoint
+ * (`requestBackgroundSyncAbort`) and waits (bounded) for the release signal before running its own
+ * cascade — see `waitForBackgroundSyncRelease`.
  *
  * Background delivery is inherently BEST-EFFORT: Android's Doze/App-Standby/WorkManager throttling
  * can delay or skip a scheduled sync regardless of this guard. This module only arbitrates the ONE
@@ -48,4 +59,74 @@ export function setForegroundOwnsTor(owns: boolean): void {
 /** True only while the foreground app is genuinely active AND driving Tor — see contract above. */
 export function foregroundOwnsTorNow(): boolean {
   return foregroundEffectMounted && liveAppState === 'active';
+}
+
+// ── Background → foreground direction ───────────────────────────────────────────────────────────
+
+/** Whether the headless background sync currently owns the shared Tor daemon (see contract above). */
+let backgroundSyncActive = false;
+
+/** Fired whenever `setBackgroundSyncOwnsTor(false)` runs, so a waiting foreground can resume promptly
+ *  instead of only finding out at the next poll. */
+const releaseListeners = new Set<() => void>();
+
+/** True while a headless request to abort the current background sync attempt is outstanding. The
+ *  background task clears this itself at the start of each run, so a stale request from a run that
+ *  already finished can never block a later, unrelated one. */
+let backgroundAbortRequested = false;
+
+/** The background sync marks that it is actively driving Tor (past its own ownership gate). */
+export function setBackgroundSyncOwnsTor(owns: boolean): void {
+  backgroundSyncActive = owns;
+  if (!owns) {
+    for (const listener of releaseListeners) {
+      listener();
+    }
+  }
+}
+
+/** True while the headless background sync currently owns the shared Tor daemon. */
+export function backgroundSyncOwnsTorNow(): boolean {
+  return backgroundSyncActive;
+}
+
+/** The foreground calls this to ask a currently-running background sync to abort at its next
+ *  checkpoint (before its next native Tor start) instead of racing a concurrent startTor(). */
+export function requestBackgroundSyncAbort(): void {
+  backgroundAbortRequested = true;
+}
+
+/** The background sync checks this immediately before every native Tor start. */
+export function shouldBackgroundSyncAbort(): boolean {
+  return backgroundAbortRequested;
+}
+
+/** The background sync clears any stale abort request at the start of a fresh run. */
+export function clearBackgroundSyncAbort(): void {
+  backgroundAbortRequested = false;
+}
+
+/**
+ * Resolves once the background sync releases Tor ownership, or `timeoutMs` elapses — whichever
+ * comes first. Resolves immediately if nothing currently owns it. Used by the foreground-resume
+ * handler so it waits for a genuinely in-flight background attempt to let go rather than starting a
+ * second, racing Tor daemon.
+ */
+export function waitForBackgroundSyncRelease(timeoutMs: number): Promise<void> {
+  if (!backgroundSyncActive) {
+    return Promise.resolve();
+  }
+  return new Promise<void>(resolve => {
+    let settled = false;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      releaseListeners.delete(onRelease);
+      clearTimeout(timer);
+      resolve();
+    };
+    const onRelease = (): void => finish();
+    releaseListeners.add(onRelease);
+    const timer = setTimeout(finish, timeoutMs);
+  });
 }
