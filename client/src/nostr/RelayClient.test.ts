@@ -46,8 +46,32 @@ class IsolatingFakeSocket extends FakeRelaySocket {
 
 /** Circuit isolation is wired but no dedicated circuit can be built right now (Tor momentarily offline). */
 class NullCircuitFakeSocket extends FakeRelaySocket {
+  calls = 0;
   openPublishCircuit(): null {
+    this.calls++;
     return null;
+  }
+}
+
+/**
+ * A transport whose openPublishCircuit() is scripted call-by-call — each entry is either 'null' (no
+ * dedicated circuit could be built this attempt) or 'sibling' (hand back a fresh tracked sibling for
+ * the test to drive manually). Exercises RelayClient's bounded fresh-circuit retry loop: each retry
+ * MUST call this again for a brand-new sibling, never reusing a prior (failed) one.
+ */
+class ScriptedPublishCircuitSocket extends FakeRelaySocket {
+  readonly siblings: FakeRelaySocket[] = [];
+  calls = 0;
+  constructor(private readonly script: ReadonlyArray<'null' | 'sibling'>) {
+    super();
+  }
+  openPublishCircuit(): FakeRelaySocket | null {
+    const step = this.script[this.calls] ?? 'sibling';
+    this.calls++;
+    if (step === 'null') return null;
+    const sib = new FakeRelaySocket();
+    this.siblings.push(sib);
+    return sib;
   }
 }
 
@@ -354,20 +378,33 @@ describe('RelayClient', () => {
     expect(result.accepted).toBe(true);
   });
 
-  it('reports a blind publish as offline (queued, never leaked) when no dedicated circuit can be built', async () => {
-    const socket = new NullCircuitFakeSocket();
-    const store = new InMemoryEventStore();
-    const client = new RelayClient(socket, store, {publishTimeoutMs: 1000});
-    socket.simulateOpen();
+  it('reports a blind publish as offline (queued, never leaked) after exhausting every circuit retry', async () => {
+    jest.useFakeTimers();
+    try {
+      const socket = new NullCircuitFakeSocket();
+      const store = new InMemoryEventStore();
+      const client = new RelayClient(socket, store, {publishTimeoutMs: 1000});
+      socket.simulateOpen();
 
-    const event = makeBlindPost('anon note', 5000);
-    const result = await client.publish(event);
+      const event = makeBlindPost('anon note', 5000);
+      const pending = client.publish(event);
 
-    expect(result.accepted).toBe(false);
-    expect(result.offline).toBe(true); // caller keeps it queued + retries; does not mark it failed
-    // Crucially, it was never sent on the shared identity socket, and not cached (not accepted).
-    expect(socket.sent.some(s => s.startsWith('["EVENT"'))).toBe(false);
-    expect(store.has(event.id)).toBe(false);
+      await jest.advanceTimersByTimeAsync(0); // attempt 1: no circuit right now (immediate)
+      await jest.advanceTimersByTimeAsync(800); // attempt 2, after the first backoff
+      await jest.advanceTimersByTimeAsync(1_500); // attempt 3, after the second backoff
+
+      const result = await pending;
+
+      expect(result.accepted).toBe(false);
+      expect(result.offline).toBe(true); // caller keeps it queued + retries; does not mark it failed
+      // All 3 attempts were spent (never gives up after one miss, never hangs past the cap).
+      expect(socket.calls).toBe(3);
+      // Crucially, it was never sent on the shared identity socket, and not cached (not accepted).
+      expect(socket.sent.some(s => s.startsWith('["EVENT"'))).toBe(false);
+      expect(store.has(event.id)).toBe(false);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('surfaces a relay rejection on the dedicated circuit as a genuine failure, not a retry', async () => {
@@ -387,6 +424,86 @@ describe('RelayClient', () => {
     expect(result.offline).toBeFalsy(); // a policy rejection is permanent — not an offline retry
     expect(store.has(event.id)).toBe(false);
     expect(sib.closed).toBe(true);
+    expect(socket.siblings).toHaveLength(1); // a terminal rejection is NEVER retried
+  });
+
+  // ── Bounded fresh-circuit retry (fixes "posts not posting anywhere" under a flaky Tor network):
+  //    a TRANSIENT miss (no circuit / timeout / closed-before-OK) retries on a BRAND NEW isolated
+  //    circuit up to MAX_PUBLISH_CIRCUIT_ATTEMPTS times; a genuine relay REJECTION never retries. ──
+  describe('publishIsolated bounded fresh-circuit retry', () => {
+    it('succeeds on the very first attempt without retrying', async () => {
+      const socket = new ScriptedPublishCircuitSocket(['sibling']);
+      const store = new InMemoryEventStore();
+      const client = new RelayClient(socket, store, {publishTimeoutMs: 1000});
+      socket.simulateOpen();
+
+      const event = makeBlindPost('anon note', 5000);
+      const pending = client.publish(event);
+      const sib = socket.siblings[0]!;
+      sib.simulateOpen();
+      sib.emit(JSON.stringify(['OK', event.id, true, 'stored']));
+
+      const result = await pending;
+      expect(result.accepted).toBe(true);
+      expect(socket.calls).toBe(1);
+    });
+
+    it('retries on a brand-new circuit after transient misses, succeeding on the 3rd attempt', async () => {
+      jest.useFakeTimers();
+      try {
+        // Attempt 1: no circuit available at all. Attempt 2: a circuit that dies before the OK.
+        // Attempt 3: a circuit that opens and OKs.
+        const socket = new ScriptedPublishCircuitSocket(['null', 'sibling', 'sibling']);
+        const store = new InMemoryEventStore();
+        const client = new RelayClient(socket, store, {publishTimeoutMs: 1000});
+        socket.simulateOpen();
+
+        const event = makeBlindPost('anon note', 5000);
+        const pending = client.publish(event);
+
+        await jest.advanceTimersByTimeAsync(0); // attempt 1 settles immediately (offline)
+        expect(socket.calls).toBe(1);
+
+        await jest.advanceTimersByTimeAsync(800); // fires attempt 2 after the first backoff
+        expect(socket.calls).toBe(2);
+        const sib2 = socket.siblings[0]!;
+        sib2.close(); // dies before ever opening — transient, not a rejection
+
+        await jest.advanceTimersByTimeAsync(1_500); // fires attempt 3 after the second backoff
+        expect(socket.calls).toBe(3);
+        const sib3 = socket.siblings[1]!;
+        sib3.simulateOpen();
+        sib3.emit(JSON.stringify(['OK', event.id, true, 'stored']));
+
+        const result = await pending;
+        expect(result.accepted).toBe(true);
+        expect(socket.calls).toBe(3); // exactly 3 dedicated circuits opened — never more, never fewer
+        expect(store.has(event.id)).toBe(true);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('does not retry a genuine relay rejection even mid-way through the attempt budget', async () => {
+      // Only one entry: if the retry loop wrongly treated a rejection as transient, the second
+      // openPublishCircuit() call would fall through to the 'sibling' default and this test would
+      // still (wrongly) pass — so the assertion on `calls` below is what actually pins "not retried".
+      const socket = new ScriptedPublishCircuitSocket(['sibling']);
+      const store = new InMemoryEventStore();
+      const client = new RelayClient(socket, store, {publishTimeoutMs: 1000});
+      socket.simulateOpen();
+
+      const event = makeBlindPost('blocked', 5000);
+      const pending = client.publish(event);
+      const sib = socket.siblings[0]!;
+      sib.simulateOpen();
+      sib.emit(JSON.stringify(['OK', event.id, false, 'blocked: spent token']));
+
+      const result = await pending;
+      expect(result.accepted).toBe(false);
+      expect(result.offline).toBeFalsy(); // terminal rejection, not a queued retry
+      expect(socket.calls).toBe(1);
+    });
   });
 
   it('cooperatively drains inbound frames in bounded JS-thread batches', () => {
@@ -717,6 +834,37 @@ describe('classifyRejection — relay OK-frame reason → {code, retryable} (C3)
   it('lets a PERMANENT prefix win even when its human text contains a transient phrase', () => {
     // 'blocked:' is a policy block; the trailing "too many tags" must NOT flip it to retryable.
     expect(classifyRejection('blocked: too many tags')).toEqual({code: 'blocked', retryable: false});
+  });
+
+  // ── The relay's ACTUAL wire format is "[code] human text", not a bare "code:" prefix — the bare
+  //    regex alone never matched it, so every real rejection fell through to the non-retryable
+  //    default. These pin the bracket-aware parse against the relay's real prose. ──
+  describe('bracketed "[code] message" format (the relay\'s actual OK-frame reason shape)', () => {
+    it('extracts the bracketed code and still honors the permanent prefix in the trailing text', () => {
+      expect(
+        classifyRejection('[token_required] blocked: this community requires a posting token'),
+      ).toEqual({code: 'token_required', retryable: false});
+    });
+
+    it('treats a transient relay-side storage failure recording the blind token as retryable', () => {
+      expect(classifyRejection('[record_token_error] error: could not record token').retryable).toBe(
+        true,
+      );
+    });
+
+    it('treats a transient relay-side storage failure recording membership as retryable', () => {
+      expect(
+        classifyRejection('[record_membership_error] error: could not record membership').retryable,
+      ).toBe(true);
+    });
+
+    // Regression: none of the existing bare-prefix / no-prefix shapes may change behaviour.
+    it('regression: bare-prefix and plain-prose reasons classify exactly as before', () => {
+      expect(classifyRejection('rate-limited: slow down').retryable).toBe(true);
+      expect(classifyRejection('blocked: banned').retryable).toBe(false);
+      expect(classifyRejection('invalid: bad sig').retryable).toBe(false);
+      expect(classifyRejection('nope').retryable).toBe(false);
+    });
   });
 });
 

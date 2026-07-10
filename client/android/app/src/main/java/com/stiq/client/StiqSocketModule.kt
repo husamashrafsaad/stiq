@@ -189,14 +189,17 @@ class StiqSocketModule(private val reactContext: ReactApplicationContext) :
         user: String,
         pass: String,
     ) {
-        // Offer USER/PASS (RFC 1929) when credentials are supplied so Tor's IsolateSOCKSAuth places
-        // this session on its own circuit (audit #49); otherwise fall back to NO-AUTH.
-        val useAuth = user.isNotEmpty() || pass.isNotEmpty()
-        if (useAuth) {
-            output.write(byteArrayOf(0x05, 0x02, 0x00, 0x02)) // NO-AUTH + USER/PASS
-        } else {
-            output.write(byteArrayOf(0x05, 0x01, 0x00)) // NO-AUTH only
+        // REQUIRE USER/PASS (RFC 1929). This module exists to GUARANTEE per-session circuit
+        // isolation: Tor's IsolateSOCKSAuth gives each distinct SOCKS username+password its own
+        // circuit (audit #49). A NO-AUTH stream carries no isolation signature, so two sessions
+        // that took a NO-AUTH path could silently collapse onto the SAME circuit — an anonymity
+        // failure. Every real caller supplies a non-empty socketId/circuitTag as both user and pass
+        // (torSocket.ts, torHttp.ts), so an empty credential means a caller bug; fail LOUD and
+        // debuggable rather than quietly de-isolating.
+        if (user.isEmpty() || pass.isEmpty()) {
+            throw Exception("SOCKS isolation credentials required")
         }
+        output.write(byteArrayOf(0x05, 0x02, 0x00, 0x02)) // NO-AUTH + USER/PASS
         output.flush()
         val selected = readFully(input, 2)
         if (selected[0].toInt() != 0x05) throw Exception("bad SOCKS version")

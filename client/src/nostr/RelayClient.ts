@@ -170,6 +170,7 @@ const NON_RETRYABLE_CODES: ReadonlySet<string> = new Set([
  * Substrings marking a TRANSIENT refusal — the relay is momentarily saying "not now" (load / rate /
  * an event it already holds), so a later attempt or a reconnect may well land. `duplicate` means the
  * relay already stored this event, which a retry harmlessly de-dupes rather than a terminal failure.
+ * `could not record` covers the relay's transient storage-hiccup prose alongside the codes below.
  */
 const TRANSIENT_SUBSTRINGS: readonly string[] = [
   'rate-limit',
@@ -178,36 +179,61 @@ const TRANSIENT_SUBSTRINGS: readonly string[] = [
   'try again',
   'temporarily',
   'duplicate',
+  'could not record',
 ];
+
+/**
+ * Relay codes that are TRANSIENT despite not matching the substring heuristics above: a momentary
+ * relay-side storage failure recording the blind token/membership row (`"[record_token_error] error:
+ * could not record token"` / `"[record_membership_error] ..."`). Re-sending the exact same signed
+ * event may well land once the relay's storage hiccup clears.
+ */
+const RETRYABLE_CODES: ReadonlySet<string> = new Set(['record_token_error', 'record_membership_error']);
 
 /**
  * Classify a relay OK-frame rejection `message` into `{code, retryable}` (C3). Keyed off the known
  * relay prose prefixes:
  *   • `blocked:` / `invalid:` / `auth-required:` / `restricted:` / `pow:` → NON-retryable (permanent).
  *   • a known-transient class (`rate-limit`, `too many`, `slow down`, `try again`, `temporarily`,
- *     `duplicate`) → RETRYABLE.
+ *     `duplicate`, `could not record`) or code (`record_token_error`, `record_membership_error`) →
+ *     RETRYABLE.
  *   • DEFAULT (an unknown/unclassified reason) → NON-retryable. This preserves B1's core win: an
  *     unclassified rejection stays terminal and is never infinitely re-uploaded over Tor.
  *
  * The permanent-prefix check runs FIRST, so `blocked: too many tags` classifies as a policy block
  * (non-retryable) even though its human text contains "too many" — the machine prefix wins.
  *
+ * WIRE FORMAT: the relay actually formats a rejection as `"[code] human text"` (e.g. `"[token_
+ * required] blocked: this community requires a posting token"`) — a bracketed machine code, not a
+ * bare `code:` prefix at the string start. This strips a leading `[code]` bracket (if present) and
+ * uses its contents as `code`, then ALSO still parses a bare `code:` prefix on whatever text follows
+ * the bracket (or on the whole message when there is no bracket) — so e.g. `blocked:` inside the
+ * human text following `[token_required]` still routes through the permanent-prefix check above, and
+ * a message with no bracket at all (today's non-schema relay prose, and every existing test fixture)
+ * classifies exactly as before.
+ *
  * Schema-forward: at/above {@link import('./capabilities').CAPS_SCHEMA_ERROR_CODES} the relay
- * guarantees this prefix is a stable machine code (and could carry a dedicated `code` field on the
- * wire), so the heuristic becomes authoritative rather than best-effort. Until a relay advertises
- * that schema there is no separate machine field in the OK frame, so this parses the message prefix —
- * which maps today's relay prose exactly, i.e. no behaviour change for anything the relay sends now.
+ * guarantees the bracketed code is a stable machine code, so the heuristic becomes authoritative
+ * rather than best-effort.
  */
 export function classifyRejection(message: string): RejectionClass {
   const msg = (message ?? '').trim();
   const lower = msg.toLowerCase();
-  const prefix = /^([a-z][a-z-]*):/.exec(lower);
-  const code = prefix ? prefix[1]! : '';
 
-  if (NON_RETRYABLE_CODES.has(code)) {
+  const bracketMatch = /^\[([a-z][a-z0-9_-]*)\]\s*/.exec(lower);
+  const rest = bracketMatch ? lower.slice(bracketMatch[0].length) : lower;
+  const barePrefixMatch = /^([a-z][a-z-]*):/.exec(rest);
+  const barePrefixCode = barePrefixMatch ? barePrefixMatch[1]! : '';
+  const code = bracketMatch ? bracketMatch[1]! : barePrefixCode;
+
+  if (NON_RETRYABLE_CODES.has(code) || NON_RETRYABLE_CODES.has(barePrefixCode)) {
     return {code, retryable: false};
   }
-  if (TRANSIENT_SUBSTRINGS.some(t => lower.includes(t))) {
+  if (
+    RETRYABLE_CODES.has(code) ||
+    RETRYABLE_CODES.has(barePrefixCode) ||
+    TRANSIENT_SUBSTRINGS.some(t => rest.includes(t))
+  ) {
     return {code: code || 'transient', retryable: true};
   }
   return {code: code || 'unknown', retryable: false};
@@ -236,6 +262,16 @@ function isBlindPublish(event: Event): boolean {
 }
 
 const DEFAULT_PUBLISH_TIMEOUT_MS = 60_000;
+/**
+ * Total dedicated-circuit attempts for a blind publish before giving up and reporting `offline`
+ * (queued for the next reconnect). Each attempt opens a BRAND NEW isolated circuit — never reuses a
+ * failed one — so retrying never weakens the per-post unlinkability guarantee; it only spends more
+ * of the timeout budget chasing a flaky Tor network instead of surrendering after a single miss.
+ */
+const MAX_PUBLISH_CIRCUIT_ATTEMPTS = 3;
+/** Backoff before each fresh-circuit retry (attempt 2, then attempt 3) — short, since a warmed
+ * circuit (torSocket's pool) usually resolves the very next attempt fast. */
+const PUBLISH_RETRY_BACKOFF_MS: readonly number[] = [800, 1_500];
 /** Default incremental overlap: re-request the last 5 minutes to cover relay lag. */
 const DEFAULT_OVERLAP_SECONDS = 300;
 /**
@@ -477,14 +513,44 @@ export class RelayClient {
   }
 
   /**
-   * Publish a blind post over a fresh, circuit-isolated sibling socket, then close it. The OK is
-   * matched on this sibling (never the shared socket), so the shared socket's pending-publish table
-   * is untouched. STRICT: if a dedicated circuit can't be built or its socket dies before the OK, the
-   * result is reported `offline` (queued + retried on reconnect) rather than re-sent on the shared
-   * socket — a blind post must NEVER fall back onto the identity circuit. A relay REJECTION (OK with
-   * accepted=false) is a genuine failure, so it is surfaced as such (not offline) and not retried.
+   * Publish a blind post over a fresh, circuit-isolated sibling socket, retrying on a BRAND NEW
+   * circuit up to {@link MAX_PUBLISH_CIRCUIT_ATTEMPTS} times when an attempt fails TRANSIENTLY (no
+   * circuit could be built, the attempt timed out with no OK, or the sibling closed before the OK) —
+   * a single cold onion rendezvous under a flaky Tor network is exactly the "posts not posting
+   * anywhere" failure mode this guards against. Each retry opens an entirely new sibling (its own
+   * socketId ⇒ its own SOCKS credential ⇒ its own Tor circuit), so unlinkability is unaffected by
+   * retrying — it is never the SAME circuit reused. A genuine relay REJECTION (an OK frame with
+   * accepted=false) is TERMINAL: it is surfaced as-is on the first attempt and never retried, since
+   * re-sending the exact same signed event just earns the exact same "no". Only after every attempt
+   * has failed transiently does this give up and report `offline` (queued + retried on the next
+   * reconnect) — a blind post must NEVER fall back onto the shared identity socket.
    */
-  private publishIsolated(event: Event, provider: PublishCircuitProvider): Promise<PublishResult> {
+  private publishIsolated(
+    event: Event,
+    provider: PublishCircuitProvider,
+    attempt = 0,
+  ): Promise<PublishResult> {
+    return this.publishIsolatedOnce(event, provider).then(result => {
+      if (result.accepted || !result.offline) {
+        return result; // accepted, or a terminal (non-offline) relay rejection — never retried
+      }
+      if (attempt + 1 >= MAX_PUBLISH_CIRCUIT_ATTEMPTS) {
+        return result; // every attempt missed — stay queued for the next reconnect, as before
+      }
+      const backoffMs =
+        PUBLISH_RETRY_BACKOFF_MS[attempt] ?? PUBLISH_RETRY_BACKOFF_MS[PUBLISH_RETRY_BACKOFF_MS.length - 1]!;
+      return new Promise<PublishResult>(resolve => {
+        const timer = setTimeout(
+          () => resolve(this.publishIsolated(event, provider, attempt + 1)),
+          backoffMs,
+        );
+        (timer as {unref?: () => void}).unref?.();
+      });
+    });
+  }
+
+  /** Single dedicated-circuit publish attempt — opens ONE fresh sibling, publishes, and closes it. */
+  private publishIsolatedOnce(event: Event, provider: PublishCircuitProvider): Promise<PublishResult> {
     let sibling: RelaySocket | null;
     try {
       sibling = provider.openPublishCircuit();

@@ -89,9 +89,34 @@ const SNOWFLAKE_RE = /^snowflake\s+/i;
 // bare "<ip:port> <40-hex>" with no transport keyword — a vanilla bridge (rejected: PT-only here).
 const VANILLA_RE = /^\S+:\d+\s+[0-9A-Fa-f]{40}/;
 
+// An accepted bridge line is written VERBATIM as a single torrc `Bridge <line>` directive
+// (StiqTorModule.buildTorrc). Bridge lines are untrusted input — users routinely paste them from
+// forums/messaging apps — so a line carrying an embedded control character (a CR/LF smuggled after
+// an otherwise-valid prefix) could split into a SECOND, attacker-chosen torrc directive. Reject any
+// C0 control char or DEL anywhere in the line, and cap the length (a real obfs4/webtunnel line is a
+// few hundred chars). `trim()` only strips leading/trailing whitespace, so an embedded CR survives
+// to be caught here. This is the load-bearing guard; parseBridgeLines' broadened split is defence
+// in depth on top of it.
+const MAX_BRIDGE_LINE_LEN = 600;
+
+/** True if the string carries any C0 control char (U+0000–U+001F) or DEL (U+007F) — either would
+ * let a smuggled CR/LF split an accepted bridge line into a second torrc directive. Uses a
+ * code-point scan (no control chars in source, no regex lint suppression needed). */
+function hasControlChar(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c <= 0x1f || c === 0x7f) return true;
+  }
+  return false;
+}
+
 /** Classify a single bridge line. Only obfs4/webtunnel are accepted for custom use. */
 export function validateBridgeLine(raw: string): BridgeLineKind {
   const line = raw.trim();
+  // Reject control-char injection / implausible length before any transport match (see above).
+  if (!line || line.length > MAX_BRIDGE_LINE_LEN || hasControlChar(line)) {
+    return 'invalid';
+  }
   if (OBFS4_RE.test(line)) {
     return 'obfs4';
   }
@@ -115,7 +140,10 @@ function isAcceptedKind(kind: BridgeLineKind): kind is 'obfs4' | 'webtunnel' {
 /** Parse a multiline paste into accepted, deduped, capped bridge lines (drops blanks/invalid). */
 export function parseBridgeLines(raw: string): string[] {
   const out: string[] = [];
-  for (const line of raw.split(/\r?\n/)) {
+  // Split on ANY line terminator — LF, CR, and CRLF — so a bare CR (which `/\r?\n/` would keep
+  // INSIDE a line) can't carry the tail of a pasted blob into an accepted line. validateBridgeLine's
+  // hasControlChar guard is the backstop if a terminator/control char still slips through.
+  for (const line of raw.split(/\r\n|\r|\n/)) {
     const trimmed = line.trim();
     if (!trimmed || !isAcceptedKind(validateBridgeLine(trimmed))) {
       continue;

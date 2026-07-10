@@ -514,6 +514,36 @@ export class AppRuntime {
   readonly gradients: GradientStore;
   /** Pending "confirmed ring lingers then clears" timers, cleared on dispose. */
   private readonly confirmTimers = new Set<ReturnType<typeof setTimeout>>();
+  /** Local backoff-resend timers for still-'sending' outbox events, keyed by event id (see
+   *  scheduleResend). Cleared on dispose alongside confirmTimers. */
+  private readonly resendTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Event ids currently mid-flight through deliver()'s deps.publish() call — guards against the
+   *  local resend timer and onRelayConnected's reconnect flush both re-publishing the same
+   *  still-unsent event concurrently (see deliver()). */
+  private readonly inFlightDeliveries = new Set<string>();
+  /** Compose params for a post whose feedSigner.sign() threw BlindTokensExhausted even after the
+   *  internal draw-and-retry (see post()'s catch + feedSigner getter). Recovery queue only, purely
+   *  in-memory: drained by drainPendingPosts() once a relay reconnect or a successful drawTokens()
+   *  suggests the wallet might be servable again, so the post is signed + published automatically
+   *  without the user re-typing it.
+   *
+   *  SILO SAFETY: each intent captures the ACTIVE community (`cid`) + account (`slotId`) at enqueue
+   *  time. drainPendingPosts() re-publishes ONLY intents whose captured pair still matches the active
+   *  pair and DROPS the rest — so a post composed in community/account A can never be re-signed with
+   *  B's feedSigner and published into B (wrong attribution / a cross-silo identity link). The queue
+   *  is ALSO cleared outright on a workspace switch (clearSwitchCaches) and on dispose; the scoping is
+   *  defense-in-depth for the window where a drain could race a switch before that clear runs. */
+  private readonly pendingPosts: {
+    content: string;
+    tags: string[];
+    title?: string;
+    label?: PostLabel;
+    contentWarning?: string;
+    /** The active community id at enqueue time (undefined = un-enrolled/legacy, matched as-is). */
+    cid: string | undefined;
+    /** The active account/identity slot at enqueue time (undefined = pre-silo legacy identity). */
+    slotId: string | undefined;
+  }[] = [];
   private enrolled = false;
   private pinEnabled = true;
   private tagPolicy: TagPolicy = DEFAULT_TAG_POLICY;
@@ -1470,6 +1500,9 @@ export class AppRuntime {
     });
     if (!res.ok) return {ok: false, drawn: 0, error: res.error};
     await this.wallet.add(epoch, res.tokens);
+    // Publish-durability FIX — a fresh batch just landed: retry anything queued by post()'s catch
+    // while the wallet was exhausted (see drainPendingPosts).
+    void this.drainPendingPosts();
     return {ok: true, drawn: res.tokens.length};
   }
 
@@ -1813,6 +1846,13 @@ export class AppRuntime {
    * Retries a pending bind event that survived a previous crash or connectivity failure.
    */
   async onRelayConnected(): Promise<void> {
+    // 0. Publish-durability FIX — re-attempt any post that couldn't be SIGNED at compose time
+    // because the blind wallet was still exhausted after feedSigner's own draw-and-retry (see
+    // post()'s catch). A relay (re)connect is exactly when a proactive token top-up would have
+    // landed, so this is the natural place to retry — independent of secureStorage/enrolled below
+    // (drainPendingPosts is a no-op without an identity).
+    void this.drainPendingPosts();
+
     const storage = this.deps.secureStorage;
     if (!storage || !this.enrolled) return;
 
@@ -1921,8 +1961,53 @@ export class AppRuntime {
     void this.deliver(event);
   }
 
-  /** Push one event to the relay and update its outbox status (background; never throws). */
-  private async deliver(event: Event): Promise<void> {
+  /**
+   * Escalating local backoff for a still-'sending' event: attempt 0 waits 4s, 1 waits 8s, 2 waits
+   * 16s, 3 waits 32s (4 scheduled resends total, on top of the original send — a bounded ~5
+   * attempts, capped under a minute). This is a LOCAL, self-driven retry so a healthy relay
+   * connection whose single blind-post Tor circuit hiccuped doesn't have to wait for a full
+   * reconnect cycle (onRelayConnected) to try again — today that was the ONLY retry path, and a
+   * 'sending' post could sit forever while the app looked Connected.
+   */
+  private static readonly RESEND_BACKOFF_MS = [4_000, 8_000, 16_000, 32_000];
+
+  /** Schedule the next backoff-resend attempt for `event` (see RESEND_BACKOFF_MS). No-ops once the
+   *  backoff table is exhausted — a reconnect (onRelayConnected) still retries it after that. */
+  private scheduleResend(event: Event, attempt: number): void {
+    if (attempt >= AppRuntime.RESEND_BACKOFF_MS.length) return;
+    this.clearResendTimer(event.id); // at most one pending resend timer per event
+    const delay = AppRuntime.RESEND_BACKOFF_MS[attempt]!;
+    const timer = setTimeout(() => {
+      this.resendTimers.delete(event.id);
+      // Stop the chain the moment the event left 'sending' — delivered meanwhile by this same
+      // chain, by onRelayConnected's reconnect flush, by a manual Retry, or cancelled outright.
+      // Checking status (not just outbox.has()) is what lets a rejection/failure/removal end the
+      // chain even though the entry may still exist under a different terminal status.
+      if (this.outbox.statuses().get(event.id) !== 'sending') return;
+      void this.deliver(event, attempt + 1);
+    }, delay);
+    this.resendTimers.set(event.id, timer);
+  }
+
+  private clearResendTimer(eventId: string): void {
+    const timer = this.resendTimers.get(eventId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.resendTimers.delete(eventId);
+    }
+  }
+
+  /** Push one event to the relay and update its outbox status (background; never throws).
+   *  `attempt` counts local backoff resends (see scheduleResend) — 0 for the original send and
+   *  every manual retry / reconnect resend. */
+  private async deliver(event: Event, attempt = 0): Promise<void> {
+    // In-flight de-dupe guard: the local backoff timer above and onRelayConnected's reconnect
+    // flush can both try to re-deliver the same still-unsent event around the same moment.
+    // Without this they'd race a concurrent deps.publish() for the same id (double-send / a
+    // clobbered outbox status from whichever call's result lands second). Whichever call gets
+    // here first "owns" this delivery; the other is a harmless no-op.
+    if (this.inFlightDeliveries.has(event.id)) return;
+    this.inFlightDeliveries.add(event.id);
     try {
       const result = await this.deps.publish?.(event);
       if (result?.accepted) {
@@ -1946,6 +2031,11 @@ export class AppRuntime {
         // failed here is exactly what made a post composed during "Connecting…" look broken.
         await this.outbox.markSending(event.id);
         await this.syncDmEcho(event, 'sending');
+        // Also self-drive a bounded local retry (see scheduleResend) rather than relying SOLELY on
+        // the next reconnect — a single blind post's dedicated Tor circuit can fail transiently
+        // while the relay connection itself stays healthy, and onRelayConnected only fires on an
+        // actual reconnect.
+        this.scheduleResend(event, attempt);
       } else if (result && result.accepted === false && result.message !== PUBLISH_TIMEOUT_MESSAGE) {
         // The relay was reachable and returned an OK frame REJECTING this event. Classify the reason
         // (C3): a known-TRANSIENT refusal (rate-limit / "try again" / duplicate / …) is treated like an
@@ -1971,12 +2061,15 @@ export class AppRuntime {
     } catch {
       await this.outbox.markFailed(event.id);
       await this.syncDmEcho(event, 'failed');
+    } finally {
+      this.inFlightDeliveries.delete(event.id);
     }
     this.emit();
   }
 
   /** Mark an event fully delivered (5/5), then remove it so the ring fills and disappears. */
   private async confirmDelivery(eventId: string): Promise<void> {
+    this.clearResendTimer(eventId); // delivered — no need to wait for the pending resend to no-op
     await this.outbox.markConfirmed(eventId);
     this.emit();
     const timer = setTimeout(() => {
@@ -2023,6 +2116,7 @@ export class AppRuntime {
 
   /** Cancel a still-unsent (e.g. failed) write: stop retrying it and drop the local copy. */
   async cancelSend(eventId: string): Promise<void> {
+    this.clearResendTimer(eventId); // stop any pending local backoff resend for the cancelled send
     await this.outbox.remove(eventId);
     this.deps.store.remove?.(eventId);
     this.emit();
@@ -4739,6 +4833,11 @@ export class AppRuntime {
     this._spacePlaintextCache.clear(); // drop decrypted private-space plaintext with the space keys
     this._spaceKeyDeliveryMeta.clear();
     this.uploadedMedia.clear();
+    // Drop any token-exhausted compose intents from the OUTGOING community/account: a switch discards
+    // them exactly as a restart would (they never reached the outbox/UI, and the user already saw the
+    // FAILED alert). This is the PRIMARY guard against re-publishing A's content into B; the per-intent
+    // (cid, slotId) filter in drainPendingPosts is defense-in-depth for a drain racing this clear.
+    this.pendingPosts.length = 0;
     this.requestedNaddrs.clear();
     this.sentByPeer.clear();
     this.myDmReactions.length = 0;
@@ -5545,11 +5644,73 @@ export class AppRuntime {
     }
     // A title makes it a NIP-23 long-form article (kind 30023); otherwise a plain kind-1 note.
     const body = this.withMyName(content);
-    const event = title
-      ? await publishArticle(this.feedSigner, title, body, tags, undefined, label)
-      : await publishPost(this.feedSigner, body, tags, this.mediaForContent(content), contentWarning, label);
-    await this.publishOptimistic(event);
-    this.accountPictures(content);
+    try {
+      const event = title
+        ? await publishArticle(this.feedSigner, title, body, tags, undefined, label)
+        : await publishPost(this.feedSigner, body, tags, this.mediaForContent(content), contentWarning, label);
+      await this.publishOptimistic(event);
+      this.accountPictures(content);
+    } catch (e) {
+      // Publish-durability FIX — a token-exhaustion at compose time must never silently lose the
+      // post. feedSigner (its getter, above) already draws-and-retries once internally; this catch
+      // only fires on a SECOND exhaustion, meaning that draw failed too (offline, or the
+      // organizer's per-epoch cap genuinely hit). We still RE-THROW — the composer's existing
+      // one-shot Alert (App.tsx) depends on post() rejecting here, and so does the
+      // blindSilo.regression.test.ts contract — but first we record the raw compose params so the
+      // post gets an automatic recovery path: drainPendingPosts() (called from onRelayConnected and
+      // after a successful drawTokens() batch) re-runs this exact sign+publish once the wallet/relay
+      // are available, with no user action required. Any OTHER error (empty content, community-key
+      // mismatch, …) is not a token issue, is not queued, and propagates exactly as before.
+      //
+      // Capture the ACTIVE community + account so drainPendingPosts() can only ever re-publish this
+      // back into the SAME silo it was composed in (see the pendingPosts field doc).
+      if (e instanceof BlindTokensExhausted) {
+        this.pendingPosts.push({
+          content,
+          tags,
+          title,
+          label,
+          contentWarning,
+          cid: this.activeCid,
+          slotId: this.activeSlotId,
+        });
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * Re-attempt every post that failed to SIGN at compose time because the blind wallet was still
+   * exhausted after feedSigner's internal draw-and-retry (see post()'s catch, above). Called from
+   * onRelayConnected — a (re)connect is exactly when a proactive top-up would land — and from
+   * drawTokens() right after a successful draw, so a post queued while offline/out-of-tokens is
+   * signed and published automatically the moment the wallet can serve it. Purely in-memory: an
+   * app restart before the next connect/draw drops the queue, matching that the post never even
+   * reached the outbox/UI as "sending" — there is nothing durable to rehydrate. Each intent is
+   * drained from the queue before re-attempting, so a persistent drought can't grow it unboundedly
+   * across many connects/draws; a still-exhausted intent lands right back on the queue via post()'s
+   * own catch.
+   *
+   * SILO SAFETY: only re-publish an intent whose captured (community, account) still equals the
+   * ACTIVE pair; DROP any that don't (do not re-queue, do not publish). An intent composed in
+   * community/account A must never be re-signed with B's feedSigner and published into B — wrong
+   * attribution and a cross-silo identity link. clearSwitchCaches() already empties the queue on a
+   * switch; this filter is the belt-and-braces guard for a drain racing a switch mid-flight (the
+   * active pointers flip in activateWorkspace BEFORE clearSwitchCaches runs).
+   */
+  private async drainPendingPosts(): Promise<void> {
+    if (!this.pendingPosts.length || !this.identity) return;
+    const queued = this.pendingPosts.splice(0, this.pendingPosts.length);
+    for (const intent of queued) {
+      // Silo guard — drop anything not composed in the currently-active community+account.
+      if (intent.cid !== this.activeCid || intent.slotId !== this.activeSlotId) continue;
+      try {
+        await this.post(intent.content, intent.tags, intent.title, intent.label, intent.contentWarning);
+      } catch {
+        // Still exhausted (re-queued by post() itself, above) or some unrelated compose error —
+        // never let a background drain throw into its caller (onRelayConnected / drawTokens).
+      }
+    }
   }
 
   /**
@@ -5653,6 +5814,9 @@ export class AppRuntime {
     this.autolock.dispose();
     for (const timer of this.confirmTimers) clearTimeout(timer);
     this.confirmTimers.clear();
+    for (const timer of this.resendTimers.values()) clearTimeout(timer);
+    this.resendTimers.clear();
+    this.pendingPosts.length = 0; // drop any un-drained token-exhausted compose intents on teardown
     if (this._deferredTimer !== undefined) {
       clearTimeout(this._deferredTimer);
       this._deferredTimer = undefined;

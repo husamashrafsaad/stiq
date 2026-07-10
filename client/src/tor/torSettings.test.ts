@@ -37,6 +37,19 @@ describe('validateBridgeLine', () => {
     expect(validateBridgeLine('hello world')).toBe('invalid');
     expect(validateBridgeLine('obfs4 missing-the-rest')).toBe('invalid');
   });
+
+  it('rejects a valid-prefix line carrying an embedded control char (torrc injection guard)', () => {
+    // A CR/LF (or any C0/DEL) smuggled after an otherwise-valid obfs4 prefix must NOT be accepted —
+    // it would be written verbatim into a torrc Bridge directive and could split into a second one.
+    expect(validateBridgeLine(`${OBFS4}\rBridge injected-second-directive`)).toBe('invalid');
+    expect(validateBridgeLine(`${OBFS4}\nSomeDirective 1`)).toBe('invalid');
+    expect(validateBridgeLine(`${OBFS4}\u0000`)).toBe('invalid');
+    expect(validateBridgeLine(`${OBFS4}\u007f`)).toBe('invalid');
+  });
+
+  it('rejects an implausibly long line', () => {
+    expect(validateBridgeLine(`${OBFS4} ${'A'.repeat(700)}`)).toBe('invalid');
+  });
 });
 
 describe('parseBridgeLines', () => {
@@ -55,6 +68,14 @@ describe('parseBridgeLines', () => {
       OBFS4.replace(':443', `:${4430 + i}`),
     ).join('\n');
     expect(parseBridgeLines(many)).toHaveLength(12);
+  });
+
+  it('splits on a bare CR so a smuggled tail cannot ride an accepted line into the torrc', () => {
+    // A paste where a bare CR (not CRLF) joins a valid obfs4 line to an attacker-chosen tail: the
+    // split must separate them, the valid line survives, and the injected tail is dropped as invalid.
+    expect(parseBridgeLines(`${OBFS4}\rBridge 6.6.6.6:6 ${'F'.repeat(40)} cert=x`)).toEqual([OBFS4]);
+    // A CR embedded mid-line splits it into two malformed halves, both dropped (nothing survives).
+    expect(parseBridgeLines(WEBTUNNEL.replace(' ', '\r'))).toEqual([]);
   });
 });
 

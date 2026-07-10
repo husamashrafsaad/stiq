@@ -1,5 +1,6 @@
 package com.stiq.client
 
+import android.app.ActivityManager
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
@@ -14,6 +15,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.Process
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
@@ -175,6 +177,74 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
             true
         } catch (_: Exception) {
             false
+        }
+    }
+
+    /**
+     * Last-resort recovery for the startTor() teardown barrier: the prior daemon's control socket
+     * was still alive after the full 12s wait, meaning it is genuinely wedged rather than merely
+     * slow to exit. Without this, a wedged :tor process blocks every subsequent reconnect
+     * indefinitely (until the OS eventually reclaims the idle process on its own). Re-issue
+     * stopService() (idempotent, in case the prior stopTor()'s request was somehow lost) and, if
+     * the OS still reports the :tor child running, kill it directly.
+     *
+     * This is SAFE: TorService runs in its OWN process (android:process=":tor" in
+     * AndroidManifest.xml), isolated from this (main) process specifically so a tor_run_main()
+     * abort — or, now, a deliberate kill — can never take this process down with it. Killing our
+     * own child process is exactly the wedged daemon the barrier is waiting on; there is nothing
+     * else it could be.
+     *
+     * Fully guarded: any lookup/kill failure is logged and swallowed, never thrown out of the
+     * lifecycle executor — the caller's subsequent isTorControlAlive() re-check and clean-fail
+     * path is the backstop either way.
+     */
+    private fun forceKillWedgedTorProcess(generation: Long) {
+        if (lifecycleGeneration.get() != generation) return
+        android.util.Log.w("StiqTor", "startTor: forced-kill: prior tor still alive after teardown deadline; entering forced kill (gen=$generation)")
+        try {
+            // Unbind + forget the lingering prior binding FIRST. It was bound with BIND_AUTO_CREATE
+            // and is normally only unbound by stopTor(); on a non-death 'error' path (an IPtProxy
+            // Controller error, or the control-monitor's auth-timeout failStart) the daemon stays
+            // alive AND still bound. A live BIND_AUTO_CREATE binding defeats stopService() — Android
+            // would immediately RECREATE the service after we kill :tor, resurrecting the daemon we
+            // just "confirmed gone" (kill→resurrect loop, or a fresh :tor booting on the STALE
+            // on-disk torrc). Dropping the binding here lets stopService() + killProcess() make the
+            // process stay dead. Its onServiceDisconnected is generation-guarded, so unbinding a
+            // superseded connection is safe; forgetting it also prevents the later
+            // activeServiceConnection reassignment from permanently leaking this reference.
+            val c = activeServiceConnection
+            activeServiceConnection = null
+            if (c != null) {
+                try { reactContext.unbindService(c) } catch (_: Exception) {}
+            }
+
+            try {
+                reactContext.stopService(Intent(reactContext, TorService::class.java))
+            } catch (_: Exception) {}
+
+            val am = reactContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val procs: MutableList<ActivityManager.RunningAppProcessInfo>? = am?.runningAppProcesses
+            if (procs == null) {
+                android.util.Log.w("StiqTor", "startTor: forced-kill: runningAppProcesses unavailable; nothing to kill")
+                return
+            }
+            var killedAny = false
+            for (p in procs) {
+                if (p.processName?.endsWith(":tor") == true) {
+                    try {
+                        android.util.Log.w("StiqTor", "startTor: forced-kill: killing wedged :tor process pid=${p.pid} (${p.processName})")
+                        Process.killProcess(p.pid)
+                        killedAny = true
+                    } catch (e: Exception) {
+                        android.util.Log.w("StiqTor", "startTor: forced-kill: killProcess failed for pid=${p.pid}", e)
+                    }
+                }
+            }
+            if (!killedAny) {
+                android.util.Log.w("StiqTor", "startTor: forced-kill: no :tor child process found to kill")
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("StiqTor", "startTor: forced-kill: unexpected failure", e)
         }
     }
 
@@ -380,17 +450,36 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 }
                 if (lifecycleGeneration.get() != generation) return@execute
                 if (isTorControlAlive(torDataDir)) {
-                    // The prior daemon never released its control socket within the deadline.
-                    // Binding now would re-invoke tor_run_main() over its still-live process globals
-                    // and trip the exact abort this barrier exists to prevent — do NOT "proceed
-                    // anyway". Fail this attempt cleanly; the JS cascade's retry/backoff will try
-                    // again once the stale daemon has actually finished dying (and with process
-                    // isolation, a genuinely wedged :tor process can also be recovered by the OS
-                    // reclaiming it, which the control-socket monitor / onServiceDisconnected then
-                    // reports as a death).
-                    android.util.Log.e("StiqTor", "startTor: prior tor did not exit within teardown deadline")
-                    failStart(generation, "prior tor daemon did not exit in time; not safe to restart yet")
-                    return@execute
+                    // The prior daemon never released its control socket within the deadline —
+                    // it is genuinely wedged, not merely slow. Binding now would re-invoke
+                    // tor_run_main() over its still-live process globals and trip the exact abort
+                    // this barrier exists to prevent — do NOT "proceed anyway" yet. Before giving
+                    // up, force-kill the wedged :tor process (our own isolated child process — see
+                    // forceKillWedgedTorProcess) and give the barrier one short extra window; only
+                    // fail clean if it is still alive after that. Without this, a genuinely wedged
+                    // :tor process would otherwise block every reconnect attempt until the OS
+                    // eventually reclaims the idle process on its own.
+                    android.util.Log.w("StiqTor", "startTor: prior tor did not exit within teardown deadline")
+                    forceKillWedgedTorProcess(generation)
+                    if (lifecycleGeneration.get() != generation) return@execute
+
+                    val forcedDeadline = System.currentTimeMillis() + 3_000
+                    while (isTorControlAlive(torDataDir) && System.currentTimeMillis() < forcedDeadline) {
+                        try { Thread.sleep(200) } catch (_: InterruptedException) { return@execute }
+                    }
+                    if (lifecycleGeneration.get() != generation) return@execute
+
+                    if (isTorControlAlive(torDataDir)) {
+                        // Still alive even after the forced kill attempt — fail this attempt
+                        // cleanly, exactly as before this fix; the JS cascade's retry/backoff will
+                        // try again (and with process isolation, the control-socket monitor /
+                        // onServiceDisconnected reports it as a death once the process is truly
+                        // gone).
+                        android.util.Log.e("StiqTor", "startTor: prior tor still alive after forced kill; failing clean")
+                        failStart(generation, "prior tor daemon did not exit in time; not safe to restart yet")
+                        return@execute
+                    }
+                    android.util.Log.i("StiqTor", "startTor: prior tor confirmed gone after forced kill; proceeding with start")
                 }
 
                 // Always start a pluggable transport, even in 'direct' mode where the torrc
@@ -769,7 +858,15 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         // copies share the 127.0.0.1 namespace, so a hardcoded 9050 means the second copy's
         // Tor can't bind and the two fight. With 'auto' each copy gets its own port; the
         // control-socket monitor queries the real port via GETINFO net/listeners/socks.
-        appendLine("SOCKSPort auto")
+        //
+        // IsolateSOCKSAuth is PINNED EXPLICITLY, not left to Tor's default. Our anonymity
+        // invariant is per-blind-post / per-session circuit isolation: StiqSocketModule opens each
+        // stream with a unique SOCKS username+password (socketId/circuitTag) so Tor gives it its
+        // own circuit. That only holds while IsolateSOCKSAuth is active. It happens to be Tor's
+        // default today, but a future torrc edit (or a Tor default change) could silently collapse
+        // every session onto one shared identity circuit — so we state it here rather than rely on
+        // an implicit default.
+        appendLine("SOCKSPort auto IsolateSOCKSAuth")
         appendLine("HTTPTunnelPort auto")
         if (transport != "direct") {
             appendLine("ClientTransportPlugin $transport socks5 127.0.0.1:$ptPort")
@@ -806,6 +903,14 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         appendLine("ReducedConnectionPadding 0")            // favor liveness over battery on an active session
         appendLine("DormantTimeoutDisabledByIdleStreams 1") // the held-open relay socket counts as activity
         appendLine("DormantCanceledByStartup 1")            // each app launch starts ACTIVE, never dormant
+        // Defense-in-depth: this is a pure client. Forbid Tor from ever acting as a relay or
+        // directory mirror even if some future config path accidentally enabled ORPort/DirPort.
+        appendLine("ClientOnly 1")
+        // Dead-man's switch: bind this tor to the MAIN (controlling) process's pid. buildTorrc runs
+        // in the main process, so Process.myPid() IS the controller. Tor polls this pid every ~15s
+        // and self-terminates if it disappears — so an orphaned :tor left behind by an unclean main
+        // process death cannot linger and wedge the next launch's teardown barrier.
+        appendLine("__OwningControllerProcess ${android.os.Process.myPid()}")
         appendLine("Log notice stderr")
         appendLine("SafeLogging 1")
     }

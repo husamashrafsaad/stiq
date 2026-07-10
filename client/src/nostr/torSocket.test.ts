@@ -238,4 +238,114 @@ describe('createTorRelaySocket listener lifecycle', () => {
     expect(native.close).not.toHaveBeenCalledWith(mainId); // closing the sibling leaves the feed up
     socket.close();
   });
+
+  // ── Warm pool: a pre-opened spare publish circuit is kept ready after the main socket opens, so a
+  //    blind post rides an already-established Tor circuit instead of waiting out a cold rendezvous. ──
+  it('warms a spare circuit shortly after the main socket opens', () => {
+    jest.useFakeTimers();
+    try {
+      const socket = createTorRelaySocket(fakeManager, ONION, {
+        isolatePublishCircuit: true,
+      }) as IsolatingRelaySocket;
+      socket.onOpen(() => {}); // registers the warm-on-open composed callback (as RelayClient does)
+      emitNative({type: 'open'}, state.socketIds[0]!); // main socket up
+
+      expect(state.socketIds.length).toBe(1); // warming is scheduled, not immediate
+      jest.advanceTimersByTime(250); // WARM_INITIAL_DELAY_MS elapses → the spare circuit is opened
+      expect(state.socketIds.length).toBe(2); // exactly one spare — the pool is capped at 1
+
+      socket.close();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('close() disposes the warm pool: tears down the held spare and opens no further circuits', () => {
+    jest.useFakeTimers();
+    try {
+      const native = jest.requireMock('react-native').NativeModules.StiqSocket as {close: jest.Mock};
+      const socket = createTorRelaySocket(fakeManager, ONION, {
+        isolatePublishCircuit: true,
+      }) as IsolatingRelaySocket;
+      socket.onOpen(() => {});
+      emitNative({type: 'open'}, state.socketIds[0]!); // main socket up → schedules the first warm
+
+      jest.advanceTimersByTime(250); // warm attempt opens the spare
+      const spareId = state.socketIds[1]!;
+      emitNative({type: 'open'}, spareId); // spare finishes its handshake → held ready in the pool
+      expect(state.socketIds.length).toBe(2);
+
+      socket.close();
+      expect(native.close).toHaveBeenCalledWith(spareId); // the held spare is torn down, not leaked
+
+      // No further circuit ever opens after close — a persistently-failing warm loop can't keep
+      // firing openTorSocket() on the orphaned onion (the frequent-reconnect leak this guards).
+      jest.advanceTimersByTime(10_000);
+      expect(state.socketIds.length).toBe(2); // still just main + the (now-closed) spare
+      expect(state.listeners.size).toBe(0); // main + spare native listeners both removed
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('disposes the warm pool on a GENUINE REMOTE death too, not only local close()', () => {
+    // The remote-death path reaches the caller through base.onClose (onRelayDown), which nulls the
+    // socket ref WITHOUT calling close() — so without wrapping onClose the pool would be orphaned.
+    jest.useFakeTimers();
+    try {
+      const native = jest.requireMock('react-native').NativeModules.StiqSocket as {close: jest.Mock};
+      const socket = createTorRelaySocket(fakeManager, ONION, {
+        isolatePublishCircuit: true,
+      }) as IsolatingRelaySocket;
+      let downCalls = 0;
+      socket.onOpen(() => {});
+      socket.onClose(() => downCalls++); // the caller's onRelayDown-style handler (App.tsx wires this)
+      const mainId = state.socketIds[0]!;
+      emitNative({type: 'open'}, mainId); // main socket up → schedules the first warm
+
+      jest.advanceTimersByTime(250); // warm attempt opens the spare
+      const spareId = state.socketIds[1]!;
+      emitNative({type: 'open'}, spareId); // spare finishes its handshake → held ready in the pool
+      expect(state.socketIds.length).toBe(2);
+
+      // A GENUINE remote death — native 'close' on the MAIN socket (flaky-Tor drop), NOT socket.close().
+      emitNative({type: 'close'}, mainId);
+      expect(downCalls).toBe(1); // the caller's handler still ran...
+      expect(native.close).toHaveBeenCalledWith(spareId); // ...AND the held spare was disposed first
+
+      // The orphaned-pool leak this guards: no warm attempt / retry keeps firing after the drop.
+      jest.advanceTimersByTime(10_000);
+      expect(state.socketIds.length).toBe(2); // no further circuit opened after the remote death
+      expect(state.listeners.size).toBe(0); // both native listeners removed — nothing left alive
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('a warm circuit still mid-rendezvous at close() is closed on open, never promoted to spare', () => {
+    jest.useFakeTimers();
+    try {
+      const native = jest.requireMock('react-native').NativeModules.StiqSocket as {close: jest.Mock};
+      const socket = createTorRelaySocket(fakeManager, ONION, {
+        isolatePublishCircuit: true,
+      }) as IsolatingRelaySocket;
+      socket.onOpen(() => {});
+      emitNative({type: 'open'}, state.socketIds[0]!);
+
+      jest.advanceTimersByTime(250); // warm attempt opens the spare — but it has NOT opened yet
+      const pendingSpareId = state.socketIds[1]!;
+      expect(state.socketIds.length).toBe(2);
+
+      socket.close(); // disposed while that sibling is still rendezvousing
+
+      // The sibling later completes its handshake: it must close itself and drop, never promote.
+      emitNative({type: 'open'}, pendingSpareId);
+      expect(native.close).toHaveBeenCalledWith(pendingSpareId);
+
+      jest.advanceTimersByTime(10_000);
+      expect(state.socketIds.length).toBe(2); // no post-close circuit opened
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });

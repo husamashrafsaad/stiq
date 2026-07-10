@@ -64,7 +64,9 @@ import {buildIdentityBeacon, encodeProfilePayload, D_IDENTITY_BEACON, D_IDENTITY
 import {toBlindEvent} from '../blind/blindPost';
 import {decodeCommunityKey, setActiveCommunityKey} from '../blind/communityKey';
 import {clearAuthorCache} from '../blind/identity';
-import type {Token} from '../blind/wallet';
+import {EpochWallet, walletKeyFingerprint, type Token} from '../blind/wallet';
+import * as drawExchange from '../blind/drawExchange';
+import {BlindTokensExhausted} from '../blind/blindSigner';
 
 const identityHash = async (d: Uint8Array) => d;
 const community = {relayUrl: `ws://${'a'.repeat(56)}.onion`, issuerPublicKey: 'aXNz'};
@@ -1494,6 +1496,423 @@ describe('AppRuntime.getIdentity — thin name/gradient lookup', () => {
     const identity = runtime.getIdentity(me);
     expect(identity.name).toBe('Husam'); // memo invalidated by the identityVersion bump
     expect(runtime.getProfile(me).name).toBe(identity.name); // same source of truth as getProfile
+    runtime.dispose();
+  });
+});
+
+/**
+ * Publish-durability FIX A — a still-'sending' outbox event (deliver() got an `offline` result) is no
+ * longer left to rot until the NEXT relay reconnect: deliver() now self-schedules a bounded, escalating
+ * local backoff resend (4s/8s/16s/32s) so a single flaky Tor circuit recovers on its own even while the
+ * relay connection itself stays healthy. An in-flight guard keeps that local timer from racing a
+ * concurrent onRelayConnected()/retry() resend of the SAME event into a double publish() call.
+ */
+describe('AppRuntime publish durability — local backoff resend for a still-"sending" write (FIX A)', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  it('an offline deliver result schedules a local resend; the ~4s backoff fires on its own and a later accepted attempt confirms + removes the entry, with no further resends', async () => {
+    let gate = false;
+    let callCount = 0;
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store: new InMemoryEventStore(),
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => {
+        if (!gate) return {accepted: true, message: 'ok'}; // enrollment's own binding-event publish
+        callCount++;
+        // 1st call (from post()): this post's dedicated Tor circuit isn't up yet, though the relay
+        // connection itself is healthy — no reconnect ever happens in this test.
+        // 2nd call (the local ~4s backoff resend): it lands.
+        return callCount === 1
+          ? {accepted: false, message: 'relay not connected', offline: true}
+          : {accepted: true, message: 'ok'};
+      },
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    gate = true;
+
+    await runtime.post('flaky circuit', []);
+    let snap = runtime.getSnapshot();
+    const item = snap.feed.items.find(i => i.content === 'flaky circuit');
+    expect(item).toBeDefined();
+    expect(snap.sendStatus.get(item!.id)).toBe('sending'); // queued, not 'failed'
+    expect(callCount).toBe(1); // no reconnect and no manual retry involved
+
+    // Advance past the first backoff step (4s) — the LOCAL resend timer fires on its own.
+    await jest.advanceTimersByTimeAsync(4_000);
+    expect(callCount).toBe(2);
+    snap = runtime.getSnapshot();
+    expect(snap.sendStatus.get(item!.id)).toBe('confirmed');
+
+    // Advance through every remaining backoff step (8s/16s/32s, plus slack) — no further resend
+    // fires: the fire-time status check in scheduleResend stops the chain once the event left
+    // 'sending'.
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(callCount).toBe(2);
+
+    // ...and shortly after, the confirmed entry lingers then is removed (ring fills and disappears).
+    expect(runtime.getSnapshot().sendStatus.has(item!.id)).toBe(false);
+
+    runtime.dispose();
+  });
+
+  it('caps local backoff at 4 scheduled resends (4/8/16/32s) then relies on the next reconnect, unchanged', async () => {
+    let gate = false;
+    let callCount = 0;
+    let acceptNow = false;
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store: new InMemoryEventStore(),
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => {
+        if (!gate) return {accepted: true, message: 'ok'};
+        callCount++;
+        return acceptNow
+          ? {accepted: true, message: 'ok'}
+          : {accepted: false, message: 'relay not connected', offline: true};
+      },
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    gate = true;
+
+    await runtime.post('stubborn circuit', []);
+    const item = runtime.getSnapshot().feed.items.find(i => i.content === 'stubborn circuit')!;
+    expect(callCount).toBe(1); // original send
+
+    // Walk every scheduled backoff step — still offline each time.
+    await jest.advanceTimersByTimeAsync(4_000);
+    expect(callCount).toBe(2);
+    await jest.advanceTimersByTimeAsync(8_000);
+    expect(callCount).toBe(3);
+    await jest.advanceTimersByTimeAsync(16_000);
+    expect(callCount).toBe(4);
+    await jest.advanceTimersByTimeAsync(32_000);
+    expect(callCount).toBe(5);
+
+    // The local backoff table (bounded, ~4-5 attempts total) is now exhausted — waiting even a long
+    // time issues no further resend on its own.
+    await jest.advanceTimersByTimeAsync(120_000);
+    expect(callCount).toBe(5);
+    expect(runtime.getSnapshot().sendStatus.get(item.id)).toBe('sending'); // still queued, not lost
+
+    // A genuine relay reconnect still delivers it — the pre-existing retry path is unchanged.
+    acceptNow = true;
+    await runtime.onRelayConnected();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(runtime.getSnapshot().sendStatus.get(item.id)).toBe('confirmed');
+
+    runtime.dispose();
+  });
+
+  it('the in-flight guard prevents a concurrent double-send for the same event id', async () => {
+    const gatedAcks: Array<(v: {accepted: boolean; message: string}) => void> = [];
+    let gate = false;
+    let callCount = 0;
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store: new InMemoryEventStore(),
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: () => {
+        if (!gate) return Promise.resolve({accepted: true, message: 'ok'});
+        callCount++;
+        return new Promise(res => gatedAcks.push(res));
+      },
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    gate = true;
+
+    // post() -> publishOptimistic() fires deliver() in the background; by the time post() resolves,
+    // deliver() has already run synchronously up to its (still-pending) publish() call, so the
+    // in-flight guard already holds this event's id.
+    await runtime.post('racey send', []);
+    const item = runtime.getSnapshot().feed.items.find(i => i.content === 'racey send')!;
+    expect(callCount).toBe(1);
+
+    // A concurrent retry — e.g. onRelayConnected's reconnect flush firing at the same moment as the
+    // local backoff timer — must NOT issue a second publish() while the first is still in flight.
+    await runtime.retry(item.id);
+    expect(callCount).toBe(1); // short-circuited by the guard before calling publish again
+
+    // Resolve the ORIGINAL in-flight publish now — it lands normally, exactly once.
+    gatedAcks.forEach(ack => ack({accepted: true, message: 'ok'}));
+    await jest.advanceTimersByTimeAsync(0);
+    expect(runtime.getSnapshot().sendStatus.get(item.id)).toBe('confirmed');
+    expect(callCount).toBe(1);
+
+    runtime.dispose();
+  });
+});
+
+/**
+ * Publish-durability FIX B — a post that fails to SIGN at compose time because the blind wallet is
+ * exhausted (even after feedSigner's own internal draw-and-retry) must not be lost. post() still
+ * re-throws on a BlindTokensExhausted (the composer's existing one-shot Alert, and the
+ * blindSilo.regression.test.ts "propagates the exhaustion" contract, both depend on that) — but it
+ * now also records the raw compose params, and drainPendingPosts() (wired from onRelayConnected and
+ * from a successful drawTokens()) re-signs + republishes it automatically once tokens/relay are
+ * available, with no user action.
+ */
+describe('AppRuntime publish durability — token-exhaustion compose recovery (FIX B)', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  const CK = Buffer.from(new Uint8Array(32).fill(3)).toString('base64');
+  const ORG_PUB = 'b'.repeat(64);
+
+  /** A v3 (blind-posting) session: same test community as makeSession(), plus a communityKey (so
+   *  BlindSigner.sign() actually engages — see blind/blindSigner.ts, it no-ops without one) and an
+   *  organizerPubkey (drawTokens() requires one — "this community has no organizer mailbox"
+   *  otherwise). */
+  async function blindSession(): Promise<Session> {
+    const {enrollment} = await Enrollment.begin(
+      {...community, communityKey: CK, organizerPubkey: ORG_PUB},
+      new MockBlindRsa(),
+      'STIQ-TEST-0001',
+    );
+    const result = await enrollment.complete('stiq:cred-resp:1;AQIDBA==');
+    if (!result.ok) throw new Error('enrollment failed in setup');
+    return result.session;
+  }
+
+  afterEach(() => jest.restoreAllMocks());
+
+  it('queues a post whose sign throws BlindTokensExhausted (even after the internal draw retry) instead of losing it, then auto-publishes it once drawTokens() + onRelayConnected succeed', async () => {
+    const published: Event[] = [];
+    let drawNowCalls = 0;
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store: new InMemoryEventStore(),
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async (e: Event) => {
+        published.push(e);
+        return {accepted: true, message: 'ok'};
+      },
+      // feedSigner's on-demand draw-and-retry also fails (offline / organizer cap genuinely hit) —
+      // matches blindSilo.regression.test.ts's own "propagates the exhaustion" scenario.
+      drawTokensNow: async () => {
+        drawNowCalls++;
+        return false;
+      },
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await blindSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    expect(await runtime.walletBalance()).toBe(0); // nothing drawn yet
+    published.length = 0; // drop the kind-9011 binding-event publish from enrollment itself
+
+    // Wallet empty + draw-and-retry fails ⇒ post() rejects (unchanged contract) — but the post is
+    // not simply dropped: it must not appear anywhere yet, and must be recoverable later.
+    await expect(runtime.post('queued while broke')).rejects.toThrow(BlindTokensExhausted);
+    expect(drawNowCalls).toBe(1);
+    expect(published.length).toBe(0);
+    expect(runtime.getSnapshot().feed.items.find(i => i.content === 'queued while broke')).toBeUndefined();
+
+    // A later PROACTIVE draw (drawTokens(), independent of drawTokensNow) succeeds and seeds the
+    // wallet — this is the moment a real host would call it on reconnect/foreground.
+    jest.spyOn(drawExchange, 'runTokenDraw').mockResolvedValue({
+      ok: true,
+      tokens: [{token: new Uint8Array(32), sig: new Uint8Array(32)}],
+    });
+    const draw = await runtime.drawTokens(() => ({}) as never);
+    expect(draw.ok).toBe(true);
+    expect(draw.drawn).toBe(1);
+    await jest.advanceTimersByTimeAsync(0); // let drawTokens()'s fire-and-forget drainPendingPosts() run
+
+    // The queued post is signed + published automatically — no user action, no re-typing — which
+    // spends the freshly-drawn token (back to 0: it wasn't just left in the wallet unused).
+    const item = runtime.getSnapshot().feed.items.find(i => i.content === 'queued while broke');
+    expect(item).toBeDefined();
+    expect(published.some(e => e.id === item!.id)).toBe(true);
+    expect(await runtime.walletBalance()).toBe(0);
+
+    runtime.dispose();
+  });
+
+  it('also drains via onRelayConnected (not just drawTokens()) once the wallet has been topped up some other way', async () => {
+    const secure = new InMemorySecureStorage();
+    const published: Event[] = [];
+    const runtime = new AppRuntime({
+      secureStorage: secure,
+      store: new InMemoryEventStore(),
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async (e: Event) => {
+        published.push(e);
+        return {accepted: true, message: 'ok'};
+      },
+      // No drawTokensNow wired at all — this proves the recovery path works via onRelayConnected's
+      // own drain, independent of feedSigner's on-demand draw-and-retry (which just rethrows here).
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await blindSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    published.length = 0; // drop the kind-9011 binding-event publish from enrollment itself
+
+    await expect(runtime.post('queued for reconnect')).rejects.toThrow(BlindTokensExhausted);
+    expect(published.length).toBe(0);
+
+    // Tokens become available some other way (e.g. a background top-up this test isn't otherwise
+    // exercising) — seed the wallet directly through a SEPARATE EpochWallet instance bound to the
+    // same storage/slot/issuer-key, exactly like a real draw would (see wallet.ts's own
+    // read-through-on-miss doc). Nothing drains yet — no connect has happened.
+    const sid = (await new KeyRing(secure).getActiveSlotId()) ?? communityId(community.relayUrl);
+    await new EpochWallet(secure, sid, walletKeyFingerprint(community.issuerPublicKey)).add(0, [
+      {token: new Uint8Array(32), sig: new Uint8Array(32)},
+    ]);
+    expect(published.some(e => e.content?.includes('queued for reconnect'))).toBe(false);
+
+    // The relay (re)connects: onRelayConnected() drains the queue on its own.
+    await runtime.onRelayConnected();
+    await jest.advanceTimersByTimeAsync(0);
+
+    const item = runtime.getSnapshot().feed.items.find(i => i.content === 'queued for reconnect');
+    expect(item).toBeDefined();
+    expect(published.some(e => e.id === item!.id)).toBe(true);
+
+    runtime.dispose();
+  });
+});
+
+/**
+ * Publish-durability FIX B — SILO SAFETY (security). A token-exhausted compose intent is queued with
+ * the ACTIVE community+account captured at enqueue time. It must NEVER be re-signed with a DIFFERENT
+ * community/account's feedSigner and published into that silo (wrong attribution + a cross-silo
+ * identity link). Two independent guards enforce this: clearSwitchCaches() empties the queue on a
+ * workspace switch (primary), and drainPendingPosts() only re-publishes intents whose captured
+ * (cid, slotId) still equals the active pair, dropping the rest (defense-in-depth, for a drain racing
+ * a switch). These tests exercise BOTH.
+ */
+describe('AppRuntime publish durability — a queued post never crosses communities/accounts (FIX B security)', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  const RELAY_A = community.relayUrl; // ws://aaaa…onion (the default test community)
+  const RELAY_B = `ws://${'d'.repeat(56)}.onion`;
+  const CK_A = Buffer.from(new Uint8Array(32).fill(3)).toString('base64');
+  const CK_B = Buffer.from(new Uint8Array(32).fill(9)).toString('base64');
+  const ORG_A = 'a'.repeat(64);
+  const ORG_B = 'b'.repeat(64);
+  const ISSUER_FP = walletKeyFingerprint(community.issuerPublicKey);
+
+  /** A v3 blind-posting session for `relayUrl` (communityKey engages the blind signer; organizerPubkey
+   *  lets a later drawTokens() run). */
+  async function sessionFor(relayUrl: string, ck: string, org: string): Promise<Session> {
+    const {enrollment} = await Enrollment.begin(
+      {relayUrl, issuerPublicKey: community.issuerPublicKey, communityKey: ck, organizerPubkey: org},
+      new MockBlindRsa(),
+      'STIQ-TEST-0001',
+    );
+    const result = await enrollment.complete('stiq:cred-resp:1;AQIDBA==');
+    if (!result.ok) throw new Error('enrollment failed in setup');
+    return result.session;
+  }
+
+  /** A multi-community runtime (per-cid stores) with NO drawTokensNow, so an empty wallet forces
+   *  post() to queue + reject rather than transparently topping up. */
+  function multiCommunityRuntime() {
+    const secure = new InMemorySecureStorage();
+    const stores = new Map<string, EventStore>();
+    const makeStore = async (cid: string | null): Promise<EventStore> => {
+      const key = cid ?? '__none__';
+      let s = stores.get(key);
+      if (!s) {
+        s = new InMemoryEventStore();
+        stores.set(key, s);
+      }
+      return s;
+    };
+    const published: Event[] = [];
+    const runtime = new AppRuntime({
+      secureStorage: secure,
+      store: new SwappableEventStore(new InMemoryEventStore()),
+      createStore: makeStore,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async (e: Event) => {
+        published.push(e);
+        return {accepted: true, message: 'ok'};
+      },
+    });
+    return {runtime, secure, published};
+  }
+
+  /** Seed the ACTIVE account's blind-posting wallet directly (mirrors a real Tor top-up). */
+  async function seedActiveWallet(secure: InMemorySecureStorage, fallbackRelay: string, n = 3): Promise<void> {
+    const sid = (await new KeyRing(secure).getActiveSlotId()) ?? communityId(fallbackRelay);
+    await new EpochWallet(secure, sid, ISSUER_FP).add(
+      0,
+      Array.from({length: n}, () => ({token: new Uint8Array(32), sig: new Uint8Array(32)})),
+    );
+  }
+
+  it('PRIMARY: a post queued in community A is dropped (never published into B) after switchCommunity(B) clears the queue', async () => {
+    const {runtime, secure, published} = multiCommunityRuntime();
+    await runtime.init();
+    // Join both communities (A first → active; B in add mode → active), then return to A.
+    await runtime.completeEnrollment(await sessionFor(RELAY_A, CK_A, ORG_A), '1234', '9999');
+    expect(await runtime.submitPin('1234')).toBe('unlocked');
+    await runtime.completeEnrollment(await sessionFor(RELAY_B, CK_B, ORG_B), '1234', '');
+    await runtime.switchCommunity(communityId(RELAY_A));
+
+    // In A with an empty wallet + no drawTokensNow ⇒ post() queues the intent (cid=A) and rejects.
+    await expect(runtime.post('secret-from-A')).rejects.toThrow(BlindTokensExhausted);
+    expect((runtime as unknown as {pendingPosts: unknown[]}).pendingPosts.length).toBe(1);
+    published.length = 0;
+
+    // The user switches to B, whose wallet HAS tokens (so an unguarded drain COULD publish A's post
+    // into B). switchCommunity → activateWorkspace → clearSwitchCaches empties the queue.
+    await runtime.switchCommunity(communityId(RELAY_B));
+    await seedActiveWallet(secure, RELAY_B, 3);
+    expect((runtime as unknown as {pendingPosts: unknown[]}).pendingPosts.length).toBe(0); // cleared by the switch
+
+    // A drain in B's context now finds nothing — A's content never reaches B's relay.
+    await runtime.onRelayConnected();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(published.some(e => e.content?.includes('secret-from-A'))).toBe(false);
+    expect((runtime as unknown as {pendingPosts: unknown[]}).pendingPosts.length).toBe(0);
+
+    runtime.dispose();
+  });
+
+  it('DEFENSE-IN-DEPTH: even if the queue survives the context flip (add-mode join, no clearSwitchCaches), the (cid,slot) guard drops A\'s intent instead of publishing it into B', async () => {
+    const {runtime, secure, published} = multiCommunityRuntime();
+    await runtime.init();
+    await runtime.completeEnrollment(await sessionFor(RELAY_A, CK_A, ORG_A), '1234', '9999');
+    expect(await runtime.submitPin('1234')).toBe('unlocked');
+
+    // Queue a post in A (empty wallet, no drawTokensNow).
+    await expect(runtime.post('secret-from-A-again')).rejects.toThrow(BlindTokensExhausted);
+    expect((runtime as unknown as {pendingPosts: unknown[]}).pendingPosts.length).toBe(1);
+    published.length = 0;
+
+    // Join community B in ADD mode. This flips the active community+account to B and rebuilds the
+    // signer — but does NOT run clearSwitchCaches, so the A-scoped intent SURVIVES in the queue. Only
+    // the per-intent (cid, slotId) filter now stands between A's content and B's relay.
+    await runtime.completeEnrollment(await sessionFor(RELAY_B, CK_B, ORG_B), '1234', '');
+    await seedActiveWallet(secure, RELAY_B, 3); // B could sign+publish if the guard were absent
+    expect((runtime as unknown as {pendingPosts: unknown[]}).pendingPosts.length).toBe(1); // survived the flip
+
+    // Drain in B's context: the guard sees intent.cid (A) !== activeCid (B) and DROPS it — no publish,
+    // no re-queue.
+    await runtime.onRelayConnected();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(published.some(e => e.content?.includes('secret-from-A-again'))).toBe(false);
+    expect((runtime as unknown as {pendingPosts: unknown[]}).pendingPosts.length).toBe(0);
+
     runtime.dispose();
   });
 });

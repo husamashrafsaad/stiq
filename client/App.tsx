@@ -912,9 +912,11 @@ function App(): React.JSX.Element {
         workManager.cancelSync();
         desiredConnected = true;
         // Tor may have been stopped while backgrounded — by our grace timer, or by the OS
-        // killing the service. The native control-socket monitor now reports such a death, so
-        // the manager state is trustworthy: if it isn't actually connected, reconnect now.
-        if (manager.getState() !== 'connected') {
+        // killing the service. Native stopTor() now blocks for up to ~10s, and getState() only
+        // flips to 'disconnected' once that resolves — so a quick background→foreground bounce
+        // can land here while getState() still stale-reports 'connected' even though the SOCKS
+        // proxy is already gone. isLive() checks the real state+socks pair, so use that instead.
+        if (!manager.isLive()) {
           if (backgroundSyncOwnsTorNow()) {
             // The headless WorkManager sync (a SEPARATE TorManager instance) is currently mid-flight
             // on the ONE shared native Tor daemon — most likely it woke during this exact background
@@ -925,7 +927,7 @@ function App(): React.JSX.Element {
             requestBackgroundSyncAbort();
             void (async () => {
               await waitForBackgroundSyncRelease(10_000);
-              if (desiredConnected && manager.getState() !== 'connected') {
+              if (desiredConnected && !manager.isLive()) {
                 void runCascade();
               }
             })();
@@ -1141,7 +1143,7 @@ function App(): React.JSX.Element {
       // Waiting here means the blinded round-trip doesn't fail just because the member got here
       // before the circuit finished; the connecting UI narrates the wait.
       const waitForTor = (timeoutMs: number): Promise<boolean> => {
-        if (manager.getState() === 'connected') {
+        if (manager.isLive()) {
           return Promise.resolve(true);
         }
         return new Promise<boolean>(resolve => {
@@ -1178,10 +1180,11 @@ function App(): React.JSX.Element {
       // the device's default network switches. The live Tor circuits + relay socket are then dead,
       // but a blocking read won't notice for up to the ~90s watchdog — so if we're connected, bounce
       // the relay now. startRelay reconnects on the new network, and the relay-down chain (NEWNYM +
-      // escalation) rebuilds circuits if the first attempt fails. Ignored unless connected, so a
-      // spurious nudge is harmless.
+      // escalation) rebuilds circuits if the first attempt fails. Ignored unless actually live (not
+      // just getState() === 'connected', which can stale-report true for up to ~10s into a blocking
+      // native disconnect), so a spurious nudge is harmless.
       const netChangeSub = DeviceEventEmitter.addListener('StiqTorNetworkChange', () => {
-        if (manager.getState() === 'connected') {
+        if (manager.isLive()) {
           forceRelayReconnectRef.current?.(activeRelayUrl);
         }
       });
@@ -1424,7 +1427,7 @@ function App(): React.JSX.Element {
       // and never lets a slow-but-working rendezvous complete.
       const RELAY_DATA_TIMEOUT_MS = 90_000;
       const startRelay = (): void => {
-        if (relay !== null || manager.getState() !== 'connected') {
+        if (relay !== null || !manager.isLive()) {
           return;
         }
         // No community joined yet (un-enrolled app): there is no relay to talk to. The onboarding
@@ -1655,8 +1658,12 @@ function App(): React.JSX.Element {
           // Iron-clad foreground: the moment Tor drops, reconnect. A tiny delay (not 0)
           // avoids a hot loop if a connect fails instantly, and lets the single-flight
           // runCascade collapse duplicate triggers. WebTunnel bridges rotate, so drop the
-          // in-memory set first so the next cascade re-fetches fresh ones.
-          if (state === 'offline' && desiredConnected) {
+          // in-memory set first so the next cascade re-fetches fresh ones. Covers 'disconnected'
+          // too: native stopTor() blocks for up to ~10s, so a background-teardown stop can
+          // finally resolve to 'disconnected' well after the fact, and nothing else reschedules
+          // a connect from that state. Safe against a DELIBERATE background teardown because that
+          // path sets desiredConnected = false before ever calling manager.disconnect().
+          if ((state === 'offline' || state === 'disconnected') && desiredConnected) {
             freshBridgesRef.current = [];
             scheduleRetry(1_500);
           }

@@ -1,4 +1,4 @@
-import {TorManager, requireTorTransport} from './TorManager';
+import {FIRST_PROGRESS_GRACE_MS, TorManager, requireTorTransport} from './TorManager';
 import {ScriptedTorBackend, UnavailableTorBackend} from './backend.fake';
 
 describe('TorManager', () => {
@@ -268,5 +268,95 @@ describe('TorManager', () => {
 
     await manager.disconnect();
     expect(manager.isOnionAuthActive(auth)).toBe(false);
+  });
+
+  describe('isLive()', () => {
+    it('is true only while actually connected', async () => {
+      const backend = new ScriptedTorBackend([
+        {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
+      ]);
+      const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000});
+
+      expect(manager.isLive()).toBe(false);
+      await manager.connect();
+      expect(manager.isLive()).toBe(true);
+    });
+
+    it('goes false the instant disconnect() clears the socket — even though backend.stop() ' +
+      'can now block for seconds and getState() lags behind until it resolves', async () => {
+      const backend = new ScriptedTorBackend([
+        {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
+      ]);
+      const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000});
+      await manager.connect();
+      expect(manager.isLive()).toBe(true);
+
+      // Stand in for the native stopTor(), which can now block for up to ~10s before resolving.
+      let releaseStop: (() => void) | undefined;
+      const slowStop = new Promise<void>(resolve => {
+        releaseStop = resolve;
+      });
+      jest.spyOn(backend, 'stop').mockReturnValue(slowStop);
+
+      const disconnecting = manager.disconnect();
+
+      // disconnect() has nulled `socks` synchronously already, so isLive() is false right away —
+      // this is the whole point of the method. getState() meanwhile is STILL 'connected' because
+      // disconnect() only flips state after the (still-pending) backend.stop() resolves; a caller
+      // gating a reconnect decision on getState() would be fooled here, isLive() is not.
+      expect(manager.getState()).toBe('connected');
+      expect(manager.isLive()).toBe(false);
+
+      releaseStop!();
+      await disconnecting;
+
+      expect(manager.getState()).toBe('disconnected');
+      expect(manager.isLive()).toBe(false);
+    });
+  });
+
+  describe('first-progress grace on the bootstrap timeout', () => {
+    it('survives a no-progress stall past the raw timeout, thanks to the grace, and only goes ' +
+      'offline once the grace itself elapses', async () => {
+      jest.useFakeTimers();
+      try {
+        const backend = new ScriptedTorBackend([]); // never emits — simulates a stuck teardown
+        const manager = new TorManager(backend, {bootstrapTimeoutMs: 2000});
+
+        const pending = manager.connect();
+        backend.emit({kind: 'starting'});
+
+        // Past the raw bootstrapTimeoutMs but still inside the +FIRST_PROGRESS_GRACE_MS window:
+        // must NOT have timed out yet (this is what the native teardown barrier eats into).
+        jest.advanceTimersByTime(2000);
+        expect(manager.getState()).not.toBe('offline');
+
+        // Now cross the grace window too — only then does the no-progress deadline fire.
+        jest.advanceTimersByTime(FIRST_PROGRESS_GRACE_MS);
+        expect(await pending).toBe('offline');
+        expect(manager.getSocksProxy()).toBeNull();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('drops the grace once real bootstrap progress lands, so a later stall times out at the ' +
+      'plain bootstrapTimeoutMs', async () => {
+      jest.useFakeTimers();
+      try {
+        const backend = new ScriptedTorBackend([]);
+        const manager = new TorManager(backend, {bootstrapTimeoutMs: 2000});
+
+        const pending = manager.connect();
+        backend.emit({kind: 'starting'});
+        backend.emit({kind: 'bootstrapping', percent: 15}); // forward progress — re-arms plainly
+
+        // A stall of exactly bootstrapTimeoutMs now times out — no grace left to absorb it.
+        jest.advanceTimersByTime(2000);
+        expect(await pending).toBe('offline');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
   });
 });

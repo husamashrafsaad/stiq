@@ -30,6 +30,13 @@ export interface TorManagerOptions {
 }
 
 const DEFAULT_BOOTSTRAP_TIMEOUT_MS = 60_000;
+// The native start() can spend up to ~12s in a teardown barrier (waiting for a prior Tor daemon
+// to fully die) before it emits a single bootstrap percent. That dead time must not be counted
+// against the no-progress deadline, or a short reprobe deadline (e.g. the 20s direct-Tor retry)
+// gets mostly consumed before real bootstrapping even starts. So the FIRST arm of the bootstrap
+// timeout (before any percent > 0 has been seen) gets this much extra budget; see armTimeout() in
+// connect(). Exported so tests can assert against it precisely instead of duplicating the literal.
+export const FIRST_PROGRESS_GRACE_MS = 15_000;
 
 function sameOnionAuth(
   a: TorStartConfig['onionAuth'] | null | undefined,
@@ -106,6 +113,22 @@ export class TorManager {
   /** The active SOCKS proxy, or null. Non-null ONLY while connected. */
   getSocksProxy(): SocksProxy | null {
     return this.state === 'connected' ? this.socks : null;
+  }
+
+  /**
+   * True only when Tor is ACTUALLY usable right now — connected AND holding a live SOCKS proxy.
+   *
+   * Why this exists instead of `getState() === 'connected'`: `disconnect()` (below) nulls
+   * `this.socks` synchronously but only flips state to 'disconnected' AFTER `backend.stop()`
+   * resolves, and the native stop can now block for up to ~10s (native lifecycle serialization).
+   * For that whole window `getState()` still reports 'connected' even though the circuit is
+   * already torn down. Callers that gate reconnect decisions on `getState()` (e.g. "skip
+   * reconnecting, we're already connected") would wrongly stay silent for up to 10s and strand
+   * the app offline. `isLive()` is immune to that lag: `this.socks` is cleared in the very same
+   * synchronous tick disconnect() starts in, so this predicate flips to false immediately.
+   */
+  isLive(): boolean {
+    return this.state === 'connected' && this.socks !== null;
   }
 
   onChange(listener: (state: ConnectionState) => void): () => void {
@@ -204,8 +227,17 @@ export class TorManager {
       // every percent increase below. A bridge that keeps advancing (Snowflake on a slow network
       // routinely climbs past 50% well after a fixed 180s ceiling) is given the time to finish
       // instead of being killed mid-bootstrap and thrashing the cascade onto a worse transport.
+      // Highest bootstrap percent seen this attempt; only a real increase re-arms the deadline, so a
+      // flat stream of repeated/lower percents (or a stall) still times out and escalates.
+      let lastPercent = 0;
       const armTimeout = (): void => {
         this.clearTimeout();
+        // Before any real forward progress (lastPercent === 0), give this arm the extra
+        // FIRST_PROGRESS_GRACE_MS budget to absorb the native teardown barrier (see its doc
+        // comment) — otherwise that dead time is unfairly charged against the no-progress
+        // deadline. Once a percent > 0 event has re-armed us, lastPercent is > 0 here and we
+        // fall back to the plain timeoutMs.
+        const budget = lastPercent === 0 ? timeoutMs + FIRST_PROGRESS_GRACE_MS : timeoutMs;
         this.timeoutHandle = setTimeout(() => {
           if (!isCurrent()) {
             return;
@@ -214,11 +246,8 @@ export class TorManager {
           this.setState('offline');
           void this.backend.stop().catch(() => undefined);
           settle('offline');
-        }, timeoutMs);
+        }, budget);
       };
-      // Highest bootstrap percent seen this attempt; only a real increase re-arms the deadline, so a
-      // flat stream of repeated/lower percents (or a stall) still times out and escalates.
-      let lastPercent = 0;
 
       this.unsubscribeBackend = this.backend.subscribe(event => {
         if (!isCurrent()) {
