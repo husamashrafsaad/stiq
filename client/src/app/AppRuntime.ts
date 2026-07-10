@@ -343,12 +343,13 @@ import {
   getPrefs,
   savePrefs,
   isNotifAllowed,
-  isNameHidden,
   type NotificationPrefs,
   type NotifDescriptor,
   type PostType,
 } from '../notifications/prefs';
-import {ensureNotifOpenedLoaded, notifLastOpened, markNotifOpened} from '../notifications/readState';
+import {ensureNotifReadLoaded, isNotifRead, markNotifRead, markAllNotifsRead} from '../notifications/readState';
+import {inlineMediaSummary} from '../feed/inlineMedia';
+import {resolveContent} from '../blind/blindPost';
 
 const EMPTY_FEED: Feed = {items: [], log: []};
 // Stable empty constants for the idle snapshot returned while the app is locked behind the PIN screen
@@ -553,9 +554,8 @@ export interface AppSnapshot {
   lockedPostIds: readonly string[];
   /** Post ids a moderator has pinned to the top of the feed. */
   pinnedPostIds: readonly string[];
-  /** Whether the notification bell should show its unread dot (some derived notification is newer
-   *  than the last time the notification center was opened). */
-  notifUnread: boolean;
+  /** Count of unread derived notifications — the number on the bell's badge (0 = no badge). */
+  notifUnreadCount: number;
 }
 
 export class AppRuntime {
@@ -788,13 +788,30 @@ export class AppRuntime {
   private _prefsVersion = 0;
 
   /**
+   * Bumped whenever notification read state changes (markNotificationRead / markAllNotificationsRead).
+   * Folded into _notifCache's key so the cached rows' `read` flags — and the bell badge count derived
+   * from them — refresh even though no store event moved.
+   */
+  private _readVersion = 0;
+
+  /**
    * Memoized deriveNotifications() result — the live-derived notification center list. Keyed on
-   * versionOf([Comment, GiftWrap, LiveChat, LiveActivity]) (the kinds it scans) + _identityVersion
-   * (a display-name learned after the fact re-renders titles) + _prefsVersion (a settings change
-   * re-filters without a new event) + myPubkey (a community/identity switch invalidates it).
+   * versionOf() of the kinds it scans (comments, gift-wraps, channel chat/definitions, and the feed
+   * post kinds + reports feeding the Posts source) + _identityVersion (a display-name learned after
+   * the fact re-renders rows) + _prefsVersion (a settings change re-filters without a new event) +
+   * _readVersion (a read-state change re-flags rows) + _mutedVersion (a local author mute drops
+   * Posts rows) + myPubkey (a community/identity switch invalidates it).
    */
   private _notifCache:
-    | {ver: number; identityVersion: number; prefsVersion: number; myPubkey: string | undefined; items: NotifItem[]}
+    | {
+        ver: number;
+        identityVersion: number;
+        prefsVersion: number;
+        readVersion: number;
+        mutedVersion: number;
+        myPubkey: string | undefined;
+        items: NotifItem[];
+      }
     | undefined;
 
   // ── Splash / lock handoff (A1) ─────────────────────────────────────────────────────────────────
@@ -1102,10 +1119,10 @@ export class AppRuntime {
       this.torSettings.load(),
       this.browserSettings.load(),
       this.browserSession.load(),
-      // Notification prefs + the bell's "last opened" watermark are device-wide (not siloed per
+      // Notification prefs + the center's read state are device-wide (not siloed per
       // community/identity — same tier as the settings above), so warm both here.
       ensurePrefsLoaded(),
-      ensureNotifOpenedLoaded(),
+      ensureNotifReadLoaded(),
       ensureNotifLoaded(),
     ]);
 
@@ -2387,7 +2404,7 @@ export class AppRuntime {
       mutedAuthorPubkeys: this.enrolled ? this.cachedMutedAuthorPubkeys() : EMPTY_IDS,
       lockedPostIds,
       pinnedPostIds,
-      notifUnread: this.enrolled ? this.deriveNotifications().some(n => n.ts > notifLastOpened()) : false,
+      notifUnreadCount: this.enrolled ? this.deriveNotifications().reduce((n, it) => n + (it.read ? 0 : 1), 0) : 0,
     };
     this._lastSnapshot = snapshot;
     return snapshot;
@@ -2430,7 +2447,7 @@ export class AppRuntime {
       pinnedPostIds: EMPTY_IDS,
       // Cheap idle snapshot: skip the store-touching derive entirely (matches isModerator/feed/etc.
       // above) — the real build on unlock/deferred-heavy-lift recomputes the true value immediately.
-      notifUnread: false,
+      notifUnreadCount: 0,
     };
   }
 
@@ -2662,22 +2679,27 @@ export class AppRuntime {
 
   /**
    * Live-derived notification center (no persisted log): replies to my posts, the latest incoming
-   * DM per peer, and the latest broadcast per known channel — each filtered through
-   * isNotifAllowed() (the SAME decision authority the push composers use in notifications.ts) and
-   * sorted newest-first. Pure read of already-cached state — no HWM advance, no delivery side
-   * effect — so calling it repeatedly (e.g. on every emit, to compute notifUnread) is safe.
+   * DM per peer, the latest broadcast per known channel, and members' new public feed posts — each
+   * filtered through isNotifAllowed() (the SAME decision authority the push composers use in
+   * notifications.ts) and sorted newest-first. Rows carry the design's structured text
+   * (actor / action / target / preview), an avatar spec, and their current read flag. Pure read of
+   * already-cached state — no HWM advance, no delivery side effect — so calling it repeatedly
+   * (e.g. on every emit, to compute notifUnreadCount) is safe.
    *
-   * Version-cached on versionOf([Comment, GiftWrap, LiveChat, LiveActivity]) (the kinds scanned) +
-   * _identityVersion (a display name learned after the fact changes rendered titles) + _prefsVersion
-   * (a settings change re-filters with no new event) + myPubkey (a community/identity switch
-   * invalidates it; clearSwitchCaches() also drops it outright on switch).
+   * Version-cached — see _notifCache's doc for the full key.
    */
   deriveNotifications(): NotifItem[] {
     if (!this.myPubkey) return [];
     const prefs = getPrefs();
-    const ver = this.storeVersionOf([Kind.Comment, Kind.GiftWrap, Kind.LiveChat, Kind.LiveActivity]);
+    const ver = this.storeVersionOf([
+      Kind.Comment, Kind.GiftWrap, Kind.LiveChat, Kind.LiveActivity,
+      // Posts source: the feed post kinds + reports (moderation drops a hidden post's row).
+      Kind.Post, Kind.Article, Kind.Poll, KIND_VOICE_MESSAGE, Kind.Report,
+    ]);
     const identityVersion = this._identityVersion;
     const prefsVersion = this._prefsVersion;
+    const readVersion = this._readVersion;
+    const mutedVersion = this._mutedVersion;
     const c = this._notifCache;
     if (
       ver !== undefined &&
@@ -2685,10 +2707,20 @@ export class AppRuntime {
       c.ver === ver &&
       c.identityVersion === identityVersion &&
       c.prefsVersion === prefsVersion &&
+      c.readVersion === readVersion &&
+      c.mutedVersion === mutedVersion &&
       c.myPubkey === this.myPubkey
     ) {
       return c.items;
     }
+
+    // Text shaping for the center rows (design: single-space-squeezed excerpts, curly-quoted
+    // messages/titles, 2-line preview clamp handled by the renderer).
+    const excerpt = (s: string, max: number): string => {
+      const t = s.replace(/\s+/g, ' ').trim();
+      return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+    };
+    const quoted = (s: string): string => `“${s}”`;
 
     const items: NotifItem[] = [];
 
@@ -2709,10 +2741,27 @@ export class AppRuntime {
       const desc: NotifDescriptor = {kind: 'reply', postType};
       if (!isNotifAllowed(prefs, desc)) continue;
       const name = this.displayNames.nameFor(ev.pubkey);
-      const title = isNameHidden(prefs, 'reply')
-        ? 'New reply'
-        : (name ? `${name} replied` : 'Someone replied');
-      items.push({id: ev.id, title, ts: ev.created_at, kind: 'reply', target: {kind: 'post', rootId}});
+      // NIP-22 lowercase 'e' = immediate parent. When that parent is my own comment, the reply
+      // targets my comment, not the post itself — phrase it per the design's copy table.
+      const parentId = ev.tags.find(t => t[0] === 'e')?.[1];
+      const parent = parentId && parentId !== rootId ? this.deps.store.getById(parentId) : null;
+      const action =
+        parent && parent.pubkey === this.myPubkey ? 'replied to your comment on' : 'commented on your post';
+      const rootTitle = rootItem ? rootItem.title ?? excerpt(rootItem.content, 48) : '';
+      const body = resolveContent(ev);
+      const previewText = body.locked ? '' : excerpt(inlineMediaSummary(decodeNameHeader(body.text).text), 140);
+      items.push({
+        id: ev.id,
+        ts: ev.created_at,
+        kind: 'reply',
+        target: {kind: 'post', rootId},
+        read: isNotifRead(ev.id, ev.created_at),
+        actor: name || 'Someone',
+        action,
+        targetText: rootTitle ? quoted(rootTitle) : undefined,
+        preview: previewText ? quoted(previewText) : undefined,
+        avatar: {shape: 'circle', seed: nip19.npubEncode(ev.pubkey), gradient: this.gradientFor(ev.pubkey)},
+      });
     }
 
     // DMs — latest incoming message per peer (mirrors the push path's per-conversation notify loop).
@@ -2723,8 +2772,18 @@ export class AppRuntime {
       const desc: NotifDescriptor = {kind: 'dm', peer: latest.sender};
       if (!isNotifAllowed(prefs, desc)) continue;
       const name = this.displayNames.nameFor(latest.sender);
-      const title = isNameHidden(prefs, 'dm') ? 'New message' : `Message from ${name || 'Someone'}`;
-      items.push({id: latest.id, title, ts: latest.createdAt, kind: 'dm', target: {kind: 'dm', peer: latest.sender}});
+      const previewText = excerpt(inlineMediaSummary(decodeNameHeader(latest.text).text), 140);
+      items.push({
+        id: latest.id,
+        ts: latest.createdAt,
+        kind: 'dm',
+        target: {kind: 'dm', peer: latest.sender},
+        read: isNotifRead(latest.id, latest.createdAt),
+        actor: name || 'Someone',
+        action: 'sent you a message',
+        preview: previewText ? quoted(previewText) : undefined,
+        avatar: {shape: 'circle', seed: conv.peerNpub, gradient: this.gradientFor(latest.sender)},
+      });
     }
 
     // Channel broadcasts — latest per known channel (joined AND merely-accessible; NIP-53 channels
@@ -2737,6 +2796,7 @@ export class AppRuntime {
     for (const ev of this.deps.store.query({kinds: [Kind.LiveChat]})) {
       const cid = ev.tags.find(t => t[0] === 'a')?.[1];
       if (!cid || !channelIds.has(cid)) continue;
+      if (ev.pubkey === this.myPubkey) continue; // my own broadcast — never notify me
       const prev = latestByChannel.get(cid);
       if (!prev || ev.created_at > prev.created_at) latestByChannel.set(cid, ev);
     }
@@ -2747,12 +2807,49 @@ export class AppRuntime {
       // NIP-53 Live Activities are the only channels listChannels() returns — always 'channel'/'public'.
       const desc: NotifDescriptor = {kind: 'channel', channelId: ch.id, channelType: 'channel'};
       if (!isNotifAllowed(prefs, desc)) continue;
+      const posterName = this.displayNames.nameFor(latestEv.pubkey);
+      const previewText = excerpt(inlineMediaSummary(decodeNameHeader(latestEv.content).text), 140);
       items.push({
         id: latestEv.id,
-        title: `#${ch.name} — new post`,
         ts: latestEv.created_at,
         kind: 'channel',
         target: {kind: 'channel', channelId: ch.id, channelType: 'public'},
+        read: isNotifRead(latestEv.id, latestEv.created_at),
+        // Design copy: "<poster> posted in #channel"; when the poster has no resolvable name the
+        // channel itself is the actor ("#channel has a new post") rather than a raw npub.
+        actor: posterName || `#${ch.name}`,
+        action: posterName ? 'posted in' : 'has a new post',
+        targetText: posterName ? `#${ch.name}` : undefined,
+        preview: previewText || undefined,
+        avatar: {shape: ch.openCommunity ? 'octagon' : 'square', seed: ch.id, gradient: ch.gradient},
+      });
+    }
+
+    // New public posts from members — the design's fourth source ("Posts" chip). Reuses the exact
+    // moderated + locally-muted-filtered feed the Feed tab renders, windowed to the last 7 days
+    // (the center's Today / This week horizon) and capped so a cold sync can't flood the list.
+    const moderators = this.moderatorNpubs();
+    const feed = this.visibleFeed(moderators, moderationOverlay(this.deps.store, moderators));
+    const postFloor = Math.floor(Date.now() / 1000) - 7 * 86400;
+    const postItems = feed.items
+      .filter(i => i.authorPubkey !== this.myPubkey && i.createdAt >= postFloor)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, 30);
+    for (const item of postItems) {
+      const desc: NotifDescriptor = {kind: 'post', postType: this.postTypeOfFeedItem(item)};
+      if (!isNotifAllowed(prefs, desc)) continue;
+      const previewText = item.title ?? excerpt(item.content, 140);
+      items.push({
+        id: item.id,
+        ts: item.createdAt,
+        kind: 'post',
+        target: {kind: 'post', rootId: item.id},
+        read: isNotifRead(item.id, item.createdAt),
+        actor: item.authorName || 'A member',
+        action: 'posted publicly',
+        preview: previewText || undefined,
+        // FeedItem.author is already the npub — the same seed every feed avatar uses.
+        avatar: {shape: 'circle', seed: item.author, gradient: item.authorGradient},
       });
     }
 
@@ -2760,7 +2857,10 @@ export class AppRuntime {
     const capped = items.length > 100 ? items.slice(0, 100) : items;
 
     if (ver !== undefined) {
-      this._notifCache = {ver, identityVersion, prefsVersion, myPubkey: this.myPubkey, items: capped};
+      this._notifCache = {
+        ver, identityVersion, prefsVersion, readVersion, mutedVersion,
+        myPubkey: this.myPubkey, items: capped,
+      };
     }
     return capped;
   }
@@ -2774,9 +2874,19 @@ export class AppRuntime {
     return undefined;
   }
 
-  /** Mark every currently-derived notification as seen — clears the bell's unread dot. */
-  async markNotificationsOpened(): Promise<void> {
-    await markNotifOpened(Math.floor(Date.now() / 1000));
+  /** Mark one notification read (center row tap) — clears its dot and drops the badge count. */
+  async markNotificationRead(id: string): Promise<void> {
+    // Update the in-memory read mirror BEFORE bumping the cache key + emitting, so the re-derive
+    // sees the new state (the screen shows its own optimistic clear in the meantime).
+    await markNotifRead(id);
+    this._readVersion++;
+    this.emit();
+  }
+
+  /** Mark every notification read (center ✓✓ Mark-all-read) — clears all dots and the badge. */
+  async markAllNotificationsRead(): Promise<void> {
+    await markAllNotifsRead(Math.floor(Date.now() / 1000));
+    this._readVersion++;
     this.emit();
   }
 

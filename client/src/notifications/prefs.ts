@@ -43,7 +43,9 @@ export const DEFAULT_PREFS: NotificationPrefs = {
 export type NotifDescriptor =
   | {kind: 'dm'; peer: string}
   | {kind: 'channel'; channelId: string; channelType: ChannelType; postType?: PostType}
-  | {kind: 'reply'; postType?: PostType};
+  | {kind: 'reply'; postType?: PostType}
+  /** A member's new public feed post (notification-center "Posts" source; no push composer). */
+  | {kind: 'post'; postType?: PostType};
 
 // ─── Persistence ──────────────────────────────────────────────────────────────
 
@@ -145,6 +147,13 @@ export function isNotifAllowed(prefs: NotificationPrefs, d: NotifDescriptor): bo
     }
     case 'reply': {
       if (!prefs.replies) return false;
+      if (d.postType && !prefs.postTypes[d.postType]) return false;
+      return true;
+    }
+    case 'post': {
+      // The "Post types" toggles are the gate for the public-posts source (as well as refining
+      // channel/reply descriptors above): switch a type off and members' posts of that type stop
+      // listing in the center.
       if (d.postType && !prefs.postTypes[d.postType]) return false;
       return true;
     }

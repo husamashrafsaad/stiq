@@ -156,7 +156,7 @@ const INITIAL: AppSnapshot = {
   inbox: [],
   channels: [],
   subscribedChannelIds: [],
-  notifUnread: false,
+  notifUnreadCount: 0,
   groups: [],
   currentUserPubkey: null,
   isModerator: false,
@@ -2012,11 +2012,12 @@ function App(): React.JSX.Element {
       onJoinCodeConsumed={() => setIncomingJoinCode(null)}
       pendingNav={pendingNav}
       onPendingNavHandled={() => setPendingNav(null)}
-      notifUnread={snapshot.notifUnread}
+      notifUnreadCount={snapshot.notifUnreadCount}
       onGetNotifications={() => runtimeRef.current?.deriveNotifications() ?? []}
       onGetNotificationPrefs={() => runtimeRef.current?.getNotificationPrefs() ?? DEFAULT_PREFS}
       onSetNotificationPrefs={(p: NotificationPrefs) => { void runtimeRef.current?.setNotificationPrefs(p); }}
-      onNotificationsOpened={() => { void runtimeRef.current?.markNotificationsOpened(); }}
+      onMarkNotificationRead={(id: string) => { void runtimeRef.current?.markNotificationRead(id); }}
+      onMarkAllNotificationsRead={() => { void runtimeRef.current?.markAllNotificationsRead(); }}
       onAutoExchange={(community, inviteCode) =>
         exchangeFnRef.current?.(community, inviteCode) ??
         Promise.resolve({ok: false, error: 'Tor is not ready yet — try again in a moment'})

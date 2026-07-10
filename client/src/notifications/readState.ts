@@ -74,39 +74,85 @@ export function unreadCount(
   return n;
 }
 
-// ─── Notification-center "last opened" watermark ───────────────────────────────
+// ─── Notification-center read state ─────────────────────────────────────────────
 //
-// Single lightweight timestamp driving the bell's unread DOT (not a count). Distinct from the
-// per-source `_seen` map above: this is ONE global watermark for the whole live-derived
-// notification list, bumped only when the user opens the notification center itself.
+// Per-item read tracking for the notification center (design: tap a row → its unread dot clears;
+// ✓✓ → everything clears; the bell badge counts what's still unread). Two pieces:
+//   · `allBefore` — a monotonic watermark; anything created at/before it is read. Advanced by
+//     Mark-all-read. Seeded from the legacy "last opened" key so an upgrade doesn't relight
+//     every historical notification.
+//   · a bounded id-set of individually-read notifications (row taps). The derived list caps at
+//     100 rows, so the set is pruned FIFO well above that — never unbounded growth.
 
-const NOTIF_OPENED_KEY = 'stiq.notif.opened';
+const NOTIF_READ_KEY = 'stiq.notif.read';
+/** Pre-redesign single watermark ("center last opened") — read once as a migration seed. */
+const LEGACY_NOTIF_OPENED_KEY = 'stiq.notif.opened';
+const MAX_READ_IDS = 300;
 
-let _notifOpenedLoaded = false;
-let _notifOpened = 0;
+let _notifReadLoaded = false;
+let _readAllBefore = 0;
+/** Insertion-ordered ids (for FIFO pruning) mirrored in a Set (for O(1) lookup). */
+let _readIds: string[] = [];
+let _readIdSet = new Set<string>();
 
-/** Load the persisted watermark into memory once. Safe to await repeatedly. */
-export async function ensureNotifOpenedLoaded(): Promise<void> {
-  if (_notifOpenedLoaded) return;
-  _notifOpenedLoaded = true;
+/** Load the persisted read state into memory once. Safe to await repeatedly. */
+export async function ensureNotifReadLoaded(): Promise<void> {
+  if (_notifReadLoaded) return;
+  _notifReadLoaded = true;
   try {
-    const raw = await AsyncStorage.getItem(NOTIF_OPENED_KEY);
-    if (raw != null) {
-      const n = Number(raw);
-      if (!Number.isNaN(n)) _notifOpened = n;
+    const raw = await AsyncStorage.getItem(NOTIF_READ_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as {before?: unknown; ids?: unknown};
+      if (typeof parsed.before === 'number' && !Number.isNaN(parsed.before)) {
+        _readAllBefore = parsed.before;
+      }
+      if (Array.isArray(parsed.ids)) {
+        _readIds = parsed.ids.filter((v): v is string => typeof v === 'string').slice(-MAX_READ_IDS);
+        _readIdSet = new Set(_readIds);
+      }
+    }
+    // Migration: the old model marked everything read whenever the center was opened. Carry that
+    // watermark forward so an upgraded install doesn't wake up with every old row unread.
+    const legacy = await AsyncStorage.getItem(LEGACY_NOTIF_OPENED_KEY);
+    if (legacy != null) {
+      const n = Number(legacy);
+      if (!Number.isNaN(n) && n > _readAllBefore) _readAllBefore = n;
     }
   } catch { /* fresh state is fine */ }
 }
 
-/** Unix-seconds the notification center was last opened (0 if never). Synchronous — call after load. */
-export function notifLastOpened(): number {
-  return _notifOpened;
+async function persistNotifRead(): Promise<void> {
+  try {
+    await AsyncStorage.setItem(NOTIF_READ_KEY, JSON.stringify({before: _readAllBefore, ids: _readIds}));
+  } catch { /* best effort — in-memory mirror already updated */ }
 }
 
-/** Mark the notification center opened up to `ts`. Monotonic — never moves backwards. */
-export async function markNotifOpened(ts: number): Promise<void> {
-  await ensureNotifOpenedLoaded();
-  if (ts <= _notifOpened) return;
-  _notifOpened = ts;
-  try { await AsyncStorage.setItem(NOTIF_OPENED_KEY, String(ts)); } catch { /* best effort */ }
+/** Whether the notification (`id`, created at `ts`) has been read. Synchronous — call after load. */
+export function isNotifRead(id: string, ts: number): boolean {
+  return ts <= _readAllBefore || _readIdSet.has(id);
+}
+
+/** Mark one notification read (row tap). Idempotent. */
+export async function markNotifRead(id: string): Promise<void> {
+  await ensureNotifReadLoaded();
+  if (_readIdSet.has(id)) return;
+  _readIdSet.add(id);
+  _readIds.push(id);
+  if (_readIds.length > MAX_READ_IDS) {
+    const dropped = _readIds.splice(0, _readIds.length - MAX_READ_IDS);
+    for (const d of dropped) _readIdSet.delete(d);
+  }
+  await persistNotifRead();
+}
+
+/** Mark everything at/before `ts` read (✓✓ Mark-all-read). Monotonic — never moves backwards. */
+export async function markAllNotifsRead(ts: number): Promise<void> {
+  await ensureNotifReadLoaded();
+  if (ts <= _readAllBefore) return;
+  _readAllBefore = ts;
+  // Individually-read ids at/before the watermark are now redundant; the derived list never
+  // outlives the watermark by much, so simply reset the set.
+  _readIds = [];
+  _readIdSet = new Set();
+  await persistNotifRead();
 }

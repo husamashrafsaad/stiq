@@ -288,16 +288,18 @@ export interface AppShellProps {
    *  MainScreen, then cleared via onPendingNavHandled — mirrors incomingJoinCode/onJoinCodeConsumed. */
   pendingNav?: import('../notifications/notifications').NavTarget | null;
   onPendingNavHandled?: () => void;
-  /** Whether the notification bell should show its unread dot. */
-  notifUnread?: boolean;
+  /** Count of unread derived notifications — the number on the bell's badge (0 = no badge). */
+  notifUnreadCount?: number;
   /** Snapshot of the live-derived notification list, taken when the notification center opens. */
   onGetNotifications?: () => import('../notifications/notifications').NotifItem[];
   /** Current notification preferences (dm/channel/post-type/reply/hide-names toggles). */
   onGetNotificationPrefs?: () => import('../notifications/prefs').NotificationPrefs;
   /** Persist new notification preferences. */
   onSetNotificationPrefs?: (next: import('../notifications/prefs').NotificationPrefs) => void;
-  /** Mark the live-derived notification list seen up to now — clears the bell's unread dot. */
-  onNotificationsOpened?: () => void;
+  /** Mark one notification read (center row tap) — clears its dot + drops the badge count. */
+  onMarkNotificationRead?: (id: string) => void;
+  /** Mark every notification read (center ✓✓) — clears all dots + the badge. */
+  onMarkAllNotificationsRead?: () => void;
 }
 
 export function AppShell(props: AppShellProps): React.JSX.Element {
@@ -462,11 +464,12 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onCloseGroup={props.onCloseGroup}
           pendingNav={props.pendingNav}
           onPendingNavHandled={props.onPendingNavHandled}
-          notifUnread={props.notifUnread}
+          notifUnreadCount={props.notifUnreadCount}
           onGetNotifications={props.onGetNotifications}
           onGetNotificationPrefs={props.onGetNotificationPrefs}
           onSetNotificationPrefs={props.onSetNotificationPrefs}
-          onNotificationsOpened={props.onNotificationsOpened}
+          onMarkNotificationRead={props.onMarkNotificationRead}
+          onMarkAllNotificationsRead={props.onMarkAllNotificationsRead}
         />
         );
       default:

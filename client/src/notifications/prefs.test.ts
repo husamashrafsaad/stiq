@@ -131,6 +131,19 @@ describe('isNotifAllowed', () => {
       expect(isNotifAllowed(p, {kind: 'reply'})).toBe(true);
     });
   });
+
+  describe('post (public-posts notification source)', () => {
+    it('allows by default', () => {
+      expect(isNotifAllowed(prefs(), {kind: 'post', postType: 'note'})).toBe(true);
+      expect(isNotifAllowed(prefs(), {kind: 'post'})).toBe(true);
+    });
+
+    it('gates on the postTypes toggles', () => {
+      const p = prefs({postTypes: {poll: false}});
+      expect(isNotifAllowed(p, {kind: 'post', postType: 'poll'})).toBe(false);
+      expect(isNotifAllowed(p, {kind: 'post', postType: 'note'})).toBe(true);
+    });
+  });
 });
 
 describe('isNameHidden', () => {

@@ -67,11 +67,63 @@ function ClipboardIcon({size, style}: PrecompiledIconProps): React.JSX.Element {
   );
 }
 
+// Notification-center type-badge glyphs (design: DM ✉️ · channel 📣 · public post ✍️). Rendered at
+// ~10px inside a 20px badge circle, so — like the comment bubble above — each is a single-tone
+// near-white silhouette (#f5f5f7): crisp at badge size and pixel-identical on every device, where
+// the colorful Twemoji artwork would smear into noise. Flap/cut-out strokes use the badge's own
+// surface color (#1c1c1e, colors.surface — the app is dark-only) so they read as negative space.
+function EnvelopeIcon({size, style}: PrecompiledIconProps): React.JSX.Element {
+  return (
+    <Svg width={size} height={size} viewBox="0 0 32 32" style={style}>
+      <Rect x={2} y={6} width={28} height={20} rx={3.5} fill="#f5f5f7" />
+      <Path
+        d="M4.5 9.5 L16 18.5 L27.5 9.5"
+        stroke="#1c1c1e"
+        strokeWidth={2.6}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        fill="none"
+      />
+    </Svg>
+  );
+}
+
+function MegaphoneIcon({size, style}: PrecompiledIconProps): React.JSX.Element {
+  return (
+    <Svg width={size} height={size} viewBox="0 0 32 32" style={style}>
+      <Path
+        fill="#f5f5f7"
+        d="M27.5 3.5c.8-.4 1.5.1 1.5 1v19c0 .9-.7 1.4-1.5 1.1C22 22.4 16.5 21 10 21V7c6.5 0 12-1.4 17.5-3.5z"
+      />
+      <Rect x={3} y={8} width={5.5} height={12} rx={2.4} fill="#f5f5f7" />
+      <Path fill="#f5f5f7" d="M10.5 22.5h5.5v5c0 1.4-1.1 2.5-2.5 2.5h-.5c-1.4 0-2.5-1.1-2.5-2.5v-5z" />
+    </Svg>
+  );
+}
+
+function WritingIcon({size, style}: PrecompiledIconProps): React.JSX.Element {
+  return (
+    <Svg width={size} height={size} viewBox="0 0 32 32" style={style}>
+      <Path
+        fill="#f5f5f7"
+        d="M23.6 4.3l4.1 4.1c1 1 1 2.6 0 3.5l-2 2-7.6-7.6 2-2c1-1 2.6-1 3.5 0z"
+      />
+      <Path
+        fill="#f5f5f7"
+        d="M16.6 7.8l7.6 7.6L10.9 28.7c-.3.3-.6.5-1 .6l-5.4 1.6c-.8.2-1.5-.5-1.3-1.3l1.6-5.4c.1-.4.3-.7.6-1L16.6 7.8z"
+      />
+    </Svg>
+  );
+}
+
 // Glyphs rendered as precompiled native react-native-svg components rather than a parsed XML
 // string — these take priority over the (still string-based) Twemoji lookup below.
 const PRECOMPILED: Record<string, (props: PrecompiledIconProps) => React.JSX.Element> = {
   [strip('💬')]: CommentBubbleIcon,
   [strip('📋')]: ClipboardIcon,
+  [strip('✉️')]: EnvelopeIcon,
+  [strip('📣')]: MegaphoneIcon,
+  [strip('✍️')]: WritingIcon,
 };
 
 export interface IconProps {
