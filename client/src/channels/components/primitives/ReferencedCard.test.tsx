@@ -4,6 +4,7 @@ import renderer, {act} from 'react-test-renderer';
 import {Pressable} from 'react-native';
 import {ReferencedCard} from './ReferencedCard';
 import {encodeSpaceEmbed} from '../../spaceEmbed';
+import {safeNpubEncode, shortenNpub} from '../../../util/npub';
 
 /**
  * Chunk 2 — ReferencedCard must recognize a `stiq:space:…` token dropped into a channel/group
@@ -57,6 +58,18 @@ describe('ReferencedCard — stiq:space token (chunk 2)', () => {
       tree = renderer.create(<ReferencedCard uri={token} />);
     });
     expect(tree!.root.findByType(Pressable).props.disabled).toBe(true);
+  });
+
+  it('renders the owner npub on a space card so a spoof is distinguishable from the real space', () => {
+    const owner = 'a'.repeat(64);
+    const token = encodeSpaceEmbed({kind: 30311, owner, identifier: 'd', name: 'General', private: false});
+    let tree: renderer.ReactTestRenderer | undefined;
+    act(() => {
+      tree = renderer.create(<ReferencedCard uri={token} />);
+    });
+    const json = JSON.stringify(tree!.toJSON());
+    const expectedOwnerNpub = shortenNpub(safeNpubEncode(owner), {lead: 10, tail: 4});
+    expect(json).toContain(expectedOwnerNpub);
   });
 
   it('renders nothing for a garbage stiq:space token instead of throwing', () => {

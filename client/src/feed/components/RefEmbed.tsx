@@ -8,7 +8,7 @@
 import React from 'react';
 import {Pressable, StyleSheet, Text, View} from 'react-native';
 import * as nip19 from 'nostr-tools/nip19';
-import {shortenNpub} from '../../util/npub';
+import {safeNpubEncode, shortenNpub} from '../../util/npub';
 import {colors} from '../../ui/theme';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
 import type {GradientSpec} from '../../media/gradient';
@@ -32,6 +32,13 @@ export interface RefEmbedView {
   seed?: string;
   /** Avatar shape override (SPACE cards: 'square' for a public channel, 'hexagon' for a private one). */
   shape?: AvatarShape;
+  /**
+   * SPACE cards only: the coordinate owner's raw pubkey. Untrusted `stiq:space:` tokens carry an
+   * attacker-controlled name + gradient but never proved who signed them — surfacing the owner as a
+   * short npub lets a viewer tell a spoofed card (impersonating a real space's look) from the real
+   * thing, since the npub can't be forged to match.
+   */
+  owner?: string;
 }
 
 function shortNpub(pubkey: string): string {
@@ -130,6 +137,7 @@ export function embedFromSpaceRef(ref: SpaceRef): RefEmbedView {
     gradient: ref.gradient,
     seed: ref.coordinate,
     shape: SPACE_SHAPE[ref.kind],
+    owner: ref.owner,
   };
 }
 
@@ -149,7 +157,12 @@ export function RefEmbed({view, onPress}: RefEmbedProps): React.JSX.Element {
         <Text style={s.kind} numberOfLines={1}>{view.kind.toUpperCase()}</Text>
         {view.where ? <Text style={s.where} numberOfLines={1}>{`in ${view.where}`}</Text> : null}
       </View>
-      <Text style={[s.title, paragraphAlign(view.title)]}>{view.title}</Text>
+      <Text style={[s.title, paragraphAlign(view.title)]} numberOfLines={2}>{view.title}</Text>
+      {view.owner ? (
+        <Text style={s.owner} numberOfLines={1}>
+          {`by ${shortenNpub(safeNpubEncode(view.owner), {lead: 10, tail: 4})}`}
+        </Text>
+      ) : null}
       {view.snip ? <Text style={[s.snip, paragraphAlign(view.snip)]} numberOfLines={2}>{view.snip}</Text> : null}
       {view.name ? (
         <View style={s.by}>
@@ -181,6 +194,9 @@ const s = StyleSheet.create({
   kind: {fontSize: 10, fontWeight: '700', letterSpacing: 0.7, color: colors.accent, flexShrink: 0},
   where: {fontSize: 11, color: colors.textMuted, flexShrink: 1, fontWeight: '400'},
   title: {fontSize: 14.5, fontWeight: '600', color: colors.textPrimary, lineHeight: 18.85},
+  // Owner npub line (SPACE cards only) — distinguishes a real space from a same-looking spoofed
+  // card, since the owner npub can't be forged to match a legitimate one.
+  owner: {fontSize: 11, color: colors.textMuted, marginTop: 2, fontFamily: 'monospace'},
   snip: {fontSize: 13, lineHeight: 19.5, color: colors.textSecondary, marginTop: 3, fontWeight: '400'},
   by: {flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 9},
   byName: {fontSize: 11.5, color: colors.textMuted, flexShrink: 1, fontWeight: '400'},

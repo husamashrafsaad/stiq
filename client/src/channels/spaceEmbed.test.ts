@@ -1,4 +1,4 @@
-import {SPACE_EMBED_PREFIX, SPACE_EMBED_RE, encodeSpaceEmbed, parseSpaceEmbed} from './spaceEmbed';
+import {SPACE_EMBED_PREFIX, SPACE_EMBED_RE, encodeSpaceEmbed, parseSpaceEmbed, sanitizeSpaceName} from './spaceEmbed';
 import type {GradientSpec} from '../media/gradient';
 
 const OWNER = 'a'.repeat(64);
@@ -104,6 +104,38 @@ describe('encodeSpaceEmbed / parseSpaceEmbed', () => {
     const token = encodeSpaceEmbed({kind: 30311, owner: OWNER, identifier: 'general', private: false});
     const truncated = token.slice(0, token.length - 4) + '!!!!';
     expect(parseSpaceEmbed(truncated)).toBeNull();
+  });
+
+  it('clamps + sanitizes a hostile carried name (newlines, over-length, bidi override) while the token itself stays within the payload cap', () => {
+    // Well over the 80-char name clamp but still small enough (as a whole token) to clear the
+    // 1024-char payload cap — isolates the name clamp/sanitize path from the payload-size guard.
+    const hostile = `Evil\nSpace\t\r${'x'.repeat(200)}‮attack`;
+    const token = encodeSpaceEmbed({kind: 30311, owner: OWNER, identifier: 'general', name: hostile, private: false});
+    const ref = parseSpaceEmbed(token);
+    expect(ref).not.toBeNull();
+    expect(ref!.name).toBeDefined();
+    expect(ref!.name!.length).toBeLessThanOrEqual(80);
+    expect(ref!.name).not.toMatch(/[\n\r\t]/);
+    expect(ref!.name).not.toContain('‮');
+  });
+
+  it('returns null when a hostile name inflates the token past the payload cap (e.g. 20k chars)', () => {
+    const hostile = `Evil${'x'.repeat(20000)}`;
+    const token = encodeSpaceEmbed({kind: 30311, owner: OWNER, identifier: 'general', name: hostile, private: false});
+    expect(parseSpaceEmbed(token)).toBeNull();
+  });
+
+  it('sanitizeSpaceName strips control/bidi/zero-width chars, clamps length, and trims', () => {
+    expect(sanitizeSpaceName('hello\nworld')).toBe('helloworld');
+    expect(sanitizeSpaceName('a‮b⁦c​d﻿e')).toBe('abcde');
+    expect(sanitizeSpaceName('  padded  ')).toBe('padded');
+    expect(sanitizeSpaceName('x'.repeat(200)).length).toBe(80);
+    expect(sanitizeSpaceName('\n\t  ')).toBe('');
+  });
+
+  it('returns null when the base64url payload exceeds the sane cap', () => {
+    const oversized = SPACE_EMBED_PREFIX + 'A'.repeat(1025);
+    expect(parseSpaceEmbed(oversized)).toBeNull();
   });
 
   it('never throws on adversarial input', () => {

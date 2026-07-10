@@ -9,10 +9,13 @@ import 'react-native';
 import React from 'react';
 import {Modal} from 'react-native';
 import renderer, {act} from 'react-test-renderer';
+import * as nip19 from 'nostr-tools/nip19';
+import type {Event} from 'nostr-tools/pure';
 import {MainScreen, type MainScreenProps} from './MainScreen';
 import {FeedList} from '../../feed/components/FeedList';
 import {GroupView} from '../../channels/components/GroupView';
 import {ChannelView} from '../../channels/components/ChannelView';
+import {ChannelPostView} from '../../channels/components/ChannelPostView';
 import {ChannelDetail} from '../../channels/components/ChannelDetail';
 import {encodeSpaceEmbed} from '../../channels/spaceEmbed';
 import type {Channel} from '../../channels/channels';
@@ -96,7 +99,9 @@ describe('openEmbedTarget — stiq:space: public channel token', () => {
     expect(tree.root.findByType(ChannelView).props.channel.id).toBe(`30311:${owner}:d1`);
   });
 
-  it('best-effort auto-follows an unknown public channel coordinate (no dedicated resolve prop yet)', () => {
+  it('never silently auto-follows an unknown public channel coordinate on tap (finding 6b)', () => {
+    // A tap must never mutate the user's subscriptions without explicit intent — the old
+    // best-effort embedSubscribeChannelRef auto-follow-on-tap is gone.
     const owner = OWNER;
     const token = encodeSpaceEmbed({kind: 30311, owner, identifier: 'd9', name: 'Unknown', private: false});
     const onSubscribeChannel = jest.fn();
@@ -120,7 +125,65 @@ describe('openEmbedTarget — stiq:space: public channel token', () => {
       (feedList.props.onOpenNostrPost as (id: string) => void)(token);
     });
 
-    expect(onSubscribeChannel).toHaveBeenCalledWith(`30311:${owner}:d9`);
+    expect(onSubscribeChannel).not.toHaveBeenCalled();
+  });
+
+  it('resolves an unknown public channel coordinate by naddr via onGetEvent instead of auto-following (finding 1/6b)', () => {
+    const owner = OWNER;
+    const token = encodeSpaceEmbed({kind: 30311, owner, identifier: 'd9', name: 'Unknown', private: false});
+    const onGetEvent = jest.fn((_id: string) => null);
+
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(
+        <MainScreen
+          {...(baseProps as MainScreenProps)}
+          feed={emptyFeed}
+          inbox={[]}
+          channels={[]}
+          onGetChannelMessages={() => []}
+          onGetEvent={onGetEvent}
+        />,
+      );
+    });
+
+    const feedList = tree.root.findByType(FeedList);
+    act(() => {
+      (feedList.props.onOpenNostrPost as (id: string) => void)(token);
+    });
+
+    // getEvent is called with a bech32 naddr encoding the same {kind,owner,identifier} coordinate —
+    // reusing AppRuntime's existing fetch-by-coordinate (fetchNaddr) plumbing rather than a new prop.
+    expect(onGetEvent).toHaveBeenCalledTimes(1);
+    const calledWith = onGetEvent.mock.calls[0]![0] as string;
+    expect(calledWith.startsWith('naddr1')).toBe(true);
+  });
+
+  it('shows a loading placeholder (never a blank tab) while an unknown channel is unresolved', () => {
+    const owner = OWNER;
+    const token = encodeSpaceEmbed({kind: 30311, owner, identifier: 'd9', name: 'Unknown', private: false});
+
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(
+        <MainScreen
+          {...(baseProps as MainScreenProps)}
+          feed={emptyFeed}
+          inbox={[]}
+          channels={[]}
+          onGetChannelMessages={() => []}
+        />,
+      );
+    });
+
+    const feedList = tree.root.findByType(FeedList);
+    act(() => {
+      (feedList.props.onOpenNostrPost as (id: string) => void)(token);
+    });
+
+    expect(tree.root.findAllByType(ChannelView)).toHaveLength(0);
+    expect(tree.root.findAllByType(FeedList)).toHaveLength(0);
+    expect(safeStringify(tree)).toContain('Opening channel');
   });
 });
 
@@ -266,6 +329,61 @@ describe('openEmbedTarget — a null space-embed parse falls through to existing
     });
 
     expect(safeStringify(tree)).toContain('hello feed body');
+  });
+});
+
+describe('ChannelPostView onOpenRef wiring from MainScreen (finding 2)', () => {
+  it('a card embedded in the open post routes an in-channel target to the single-post overlay, and an out-of-channel target through openEmbedTarget', () => {
+    const owner = OWNER;
+    const coord = `30311:${owner}:d1`;
+    const channels: Channel[] = [{id: coord, owner, name: 'General'}];
+    const m1: Event = {id: '1'.repeat(64), pubkey: owner, created_at: 100, kind: 1311, tags: [], content: 'first message', sig: 's'};
+    const m1Ref = nip19.neventEncode({id: m1.id});
+    const m2: Event = {
+      id: '2'.repeat(64), pubkey: owner, created_at: 200, kind: 1311, tags: [],
+      content: `see also nostr:${m1Ref}`, sig: 's',
+    };
+    const messages = [m1, m2];
+
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(
+        <MainScreen
+          {...(baseProps as MainScreenProps)}
+          feed={emptyFeed}
+          inbox={[]}
+          channels={channels}
+          onGetChannelMessages={() => messages}
+        />,
+      );
+    });
+
+    // Channels tab → open the channel → open m2 as the single-post overlay.
+    const channelsTab = tree.root.findAll(n => typeof n.children?.[0] === 'string' && n.children[0] === 'Channels')[0]!;
+    let tabBtn: renderer.ReactTestInstance | null = channelsTab;
+    while (tabBtn && typeof tabBtn.props.onPress !== 'function') tabBtn = tabBtn.parent;
+    act(() => { (tabBtn!.props.onPress as () => void)(); });
+
+    const generalRow = tree.root.findAll(n => typeof n.children?.[0] === 'string' && n.children[0] === 'General')[0]!;
+    let rowBtn: renderer.ReactTestInstance | null = generalRow;
+    while (rowBtn && typeof rowBtn.props.onPress !== 'function') rowBtn = rowBtn.parent;
+    act(() => { (rowBtn!.props.onPress as () => void)(); });
+
+    act(() => { (tree.root.findByType(ChannelView).props.onOpenMessage as (id: string) => void)(m2.id); });
+    expect(tree.root.findByType(ChannelPostView).props.message.id).toBe(m2.id);
+
+    // Tap the embedded card (m1's ref) inside m2's ChannelPostView → an IN-CHANNEL hit re-targets
+    // the same single-post overlay onto m1, rather than falling through to openEmbedTarget.
+    act(() => { (tree.root.findByType(ChannelPostView).props.onOpenRef as (id: string) => void)(m1.id); });
+    expect(tree.root.findByType(ChannelPostView).props.message.id).toBe(m1.id);
+
+    // A target NOT in this channel's messages falls through to the shared resolver (openEmbedTarget)
+    // instead of re-targeting the overlay onto a message that doesn't exist here.
+    const token = encodeSpaceEmbed({kind: 30311, owner, identifier: 'd9', name: 'Other', private: false});
+    act(() => { (tree.root.findByType(ChannelPostView).props.onOpenRef as (id: string) => void)(token); });
+    // openEmbedTarget resolves the space token to a DIFFERENT (unknown) channel coordinate — the
+    // single-post overlay for the original channel is gone (we navigated away from it).
+    expect(tree.root.findAllByType(ChannelPostView)).toHaveLength(0);
   });
 });
 

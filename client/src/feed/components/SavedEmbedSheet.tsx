@@ -14,6 +14,7 @@ import {
   ensureSavedEmbedsLoaded,
   listSavedEmbeds,
   savedEmbedLabel,
+  spaceEmbedLabel,
   type SavedEmbed,
 } from '../../channels/savedEmbeds';
 
@@ -48,12 +49,17 @@ export function SavedEmbedSheet({
           ) : (
             <ScrollView style={s.list}>
               {saved.map(item => {
-                const summary = getSummary?.(item.id);
-                const snippet = decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
+                // A SPACE embed (channel/private group) renders as a channel-card row — label + name,
+                // no post snippet — since getSummary resolves post ids, not space coordinates.
+                const isSpace = item.kind === 30311 || item.kind === 39000;
+                const summary = isSpace ? undefined : getSummary?.(item.id);
+                const label = isSpace ? spaceEmbedLabel(item.kind!, item.private) : savedEmbedLabel(item);
+                const title = isSpace ? (item.name?.trim() || 'Saved space') : (summary?.name?.trim() || 'Saved post');
+                const snippet = isSpace ? '' : decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
                 return (
                   <Pressable key={item.id} style={s.row} onPress={() => onPick(item)}>
-                    <Text style={s.rowLabel}>{savedEmbedLabel(item)}</Text>
-                    <Text style={s.rowTitle} numberOfLines={1}>{summary?.name?.trim() || 'Saved post'}</Text>
+                    <Text style={s.rowLabel}>{label}</Text>
+                    <Text style={s.rowTitle} numberOfLines={1}>{title}</Text>
                     {snippet ? <Text style={s.rowSnippet} numberOfLines={2}>{snippet}</Text> : null}
                   </Pressable>
                 );

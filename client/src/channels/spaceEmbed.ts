@@ -56,6 +56,33 @@ interface SpaceEmbedWire {
   g?: string;
 }
 
+/** Hard cap on the base64url payload length (after the `stiq:space:` prefix) accepted at decode. A
+ * legitimate token (short keys, a handful of small fields) is well under this; anything larger is
+ * either corrupt or a deliberately oversized adversarial body and is rejected before we even touch
+ * base64/JSON decoding. */
+const MAX_PAYLOAD_LEN = 1024;
+
+/** Name length clamp applied at decode — independent of whatever the encoder wrote. */
+const MAX_NAME_LEN = 80;
+
+/** Unicode bidi-override/isolate characters (U+202A-U+202E, U+2066-U+2069) can make a name render
+ * misleadingly reversed or with nested direction runs; zero-width characters (U+200B-U+200D, U+FEFF)
+ * can hide characters entirely. Both classes are stripped alongside ASCII control chars. */
+const BIDI_AND_ZERO_WIDTH_RE = /[\u202A-\u202E\u2066-\u2069\u200B-\u200D\uFEFF]/g;
+
+/** ASCII control characters (incl. newline/tab/CR, U+0000-U+001F and U+007F) — a name is a single
+ * display line, never multi-line. */
+// eslint-disable-next-line no-control-regex
+const ASCII_CONTROL_RE = /[\x00-\x1F\x7F]/g;
+
+export function sanitizeSpaceName(s: string): string {
+  return s
+    .replace(ASCII_CONTROL_RE, '')
+    .replace(BIDI_AND_ZERO_WIDTH_RE, '')
+    .slice(0, MAX_NAME_LEN)
+    .trim();
+}
+
 function toBase64Url(bytes: Uint8Array): string {
   return bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
@@ -93,6 +120,9 @@ export function parseSpaceEmbed(token: string): SpaceRef | null {
     if (!token.startsWith(SPACE_EMBED_PREFIX)) return null;
     const payload = token.slice(SPACE_EMBED_PREFIX.length);
     if (!payload) return null;
+    // Untrusted body content — reject an implausibly large payload before spending any base64/JSON
+    // decode work on it (an oversized token is either corrupt or adversarial).
+    if (payload.length > MAX_PAYLOAD_LEN) return null;
     const json = bytesToUtf8(fromBase64Url(payload));
     const wire = JSON.parse(json) as Partial<SpaceEmbedWire> | null;
     if (!wire || typeof wire !== 'object') return null;
@@ -106,7 +136,13 @@ export function parseSpaceEmbed(token: string): SpaceRef | null {
       coordinate: `${wire.k}:${wire.o}:${wire.i}`,
       private: wire.p === 1,
     };
-    if (typeof wire.n === 'string' && wire.n) ref.name = wire.n;
+    if (typeof wire.n === 'string' && wire.n) {
+      // Clamp + sanitize the untrusted carried name at decode — this single point protects every
+      // current + future renderer (finding 3): strip control/bidi/zero-width chars and cap length
+      // before the name ever reaches a Text component.
+      const clean = sanitizeSpaceName(wire.n.slice(0, MAX_NAME_LEN));
+      if (clean) ref.name = clean;
+    }
     if (typeof wire.g === 'string' && wire.g) {
       const gradient = decodeGradient(wire.g);
       if (gradient) ref.gradient = gradient;

@@ -1,7 +1,8 @@
 import 'react-native';
 import React from 'react';
+import {Text} from 'react-native';
 import renderer, {act} from 'react-test-renderer';
-import {embedFromSpaceRef, embedFromSummary} from './RefEmbed';
+import {embedFromSpaceRef, embedFromSummary, RefEmbed} from './RefEmbed';
 import type {SpaceRef} from '../../channels/spaceEmbed';
 import type {NostrEventSummary} from '../../ui/NostrLinkPreview';
 
@@ -22,6 +23,7 @@ describe('embedFromSpaceRef', () => {
     expect(view.name).toBe('Open');
     expect(view.shape).toBe('square');
     expect(view.seed).toBe(ref.coordinate);
+    expect(view.owner).toBe(ref.owner);
   });
 
   it('maps a private space ref to a PRIVATE SPACE card with the "Request to join" hint and hexagon shape', () => {
@@ -34,6 +36,7 @@ describe('embedFromSpaceRef', () => {
     expect(view.title).toBe('Private space'); // no carried name -> generic fallback
     expect(view.name).toBe('Request to join');
     expect(view.shape).toBe('hexagon');
+    expect(view.owner).toBe(ref.owner);
   });
 });
 
@@ -62,5 +65,33 @@ describe('embedFromSummary SPACE_KINDS branch', () => {
     const view = embedFromSummary(summary);
     expect(view).not.toBeNull();
     expect(view!.kind).toBe('Referenced channel post');
+  });
+});
+
+describe('RefEmbed rendering (spoof-hardening: owner npub + title clamp)', () => {
+  it('renders an owner npub line for a SPACE card view (distinguishes a spoof from the real space)', () => {
+    const owner = 'a'.repeat(64);
+    const ref: SpaceRef = {kind: 30311, owner, identifier: 'd', coordinate: `30311:${owner}:d`, name: 'General', private: false};
+    const view = embedFromSpaceRef(ref);
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(<RefEmbed view={view} />);
+    });
+    const text = tree.root.findAll(n => n.type === Text).map(n => n.props.children).flat().join(' | ');
+    expect(text).toMatch(/by npub1/);
+  });
+
+  it('clamps the title Text to 2 lines so an over-long/hostile title cannot push the card open-ended', () => {
+    const ref: SpaceRef = {
+      kind: 30311, owner: 'a'.repeat(64), identifier: 'd', coordinate: `30311:${'a'.repeat(64)}:d`,
+      name: 'General', private: false,
+    };
+    const view = embedFromSpaceRef(ref);
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(<RefEmbed view={view} />);
+    });
+    const titleNode = tree.root.findAll(n => n.type === Text && n.props.children === view.title)[0];
+    expect(titleNode!.props.numberOfLines).toBe(2);
   });
 });

@@ -8,6 +8,7 @@ import {Pressable, StyleSheet, Text, View} from 'react-native';
 import * as nip19 from 'nostr-tools/nip19';
 import type {NostrEventSummary} from '../../../ui/NostrLinkPreview';
 import {GradientAvatar} from '../../../ui/GradientAvatar';
+import {safeNpubEncode, shortenNpub} from '../../../util/npub';
 import {paragraphAlign} from '../../../ui/textDirection';
 import {embedFromSummary, embedFromSpaceRef} from '../../../feed/components/RefEmbed';
 import {colors, ctType, ctTracking, ctWeight, ctRadius, ctAvatar, ctSpace} from '../../tokens';
@@ -55,6 +56,14 @@ export function ReferencedCard({
         accessibilityLabel={tappable ? 'open referenced space' : undefined}>
         <Text style={s.label}>{view.kind}</Text>
         <Text style={[s.title, paragraphAlign(view.title)]} numberOfLines={2}>{view.title}</Text>
+        {/* Owner npub — an untrusted stiq:space: token carries an attacker-controlled name/gradient
+            but never proves who signed it; showing the owner lets a spoof of a real space be told
+            apart, since the npub can't be forged to match. */}
+        {view.owner ? (
+          <Text style={s.owner} numberOfLines={1}>
+            {`by ${shortenNpub(safeNpubEncode(view.owner), {lead: 10, tail: 4})}`}
+          </Text>
+        ) : null}
         <View style={s.authorRow}>
           <GradientAvatar gradient={view.gradient} seed={view.seed} size={ctAvatar.refAuthor} shape={view.shape} />
           <Text style={s.author} numberOfLines={1}>{view.name}</Text>
@@ -133,6 +142,7 @@ const s = StyleSheet.create({
     marginBottom: 4,
   },
   title: {color: colors.textPrimary, fontSize: ctType.refTitle.fontSize, fontWeight: ctWeight.semibold},
+  owner: {color: colors.textMuted, fontSize: ctType.refAuthor.fontSize, marginTop: 2, fontFamily: 'monospace'},
   snippet: {
     color: colors.textSecondary,
     fontSize: ctType.refSnippet.fontSize,

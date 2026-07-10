@@ -62,6 +62,9 @@ export interface ChannelPostViewProps {
   getAuthorName?: (pubkey: string) => string | undefined;
   getAuthorGradient?: (pubkey: string) => GradientSpec | undefined;
   onGetEvent?: (id: string) => NostrEventSummary | null;
+  /** Tap an embedded reference card (a `nostr:`/`stiq:space:` ref inside the post body or a
+   * comment) → open that target. Omitted, every card here renders non-interactive. */
+  onOpenRef?: (id: string) => void;
 }
 
 // ── One comment (and, when expanded, its nested replies) ─────────────────────
@@ -72,6 +75,7 @@ interface CommentItemProps {
   postAuthor: string;
   reply?: boolean;
   onLookupEvent?: (id: string) => NostrEventSummary | null;
+  onOpenRef?: (id: string) => void;
   canModerate?: boolean;
   onModerate?: (id: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
   getAuthorName?: (pubkey: string) => string | undefined;
@@ -83,6 +87,7 @@ function Comment({
   postAuthor,
   reply,
   onLookupEvent,
+  onOpenRef,
   canModerate,
   onModerate,
   getAuthorName,
@@ -130,7 +135,7 @@ function Comment({
           </View>
           {/* MessageBody renders the comment text + any embedded reference card. */}
           <View style={s.commentText}>
-            <MessageBody content={text} onLookupEvent={onLookupEvent} />
+            <MessageBody content={text} onLookupEvent={onLookupEvent} onOpenRef={onOpenRef} />
           </View>
           <View style={s.controlsRow}>
             <Text style={s.controlReply}>Reply</Text>
@@ -155,6 +160,7 @@ function Comment({
                   postAuthor={postAuthor}
                   reply
                   onLookupEvent={onLookupEvent}
+                  onOpenRef={onOpenRef}
                   canModerate={canModerate}
                   onModerate={onModerate}
                   getAuthorName={getAuthorName}
@@ -190,6 +196,7 @@ export function ChannelPostView({
   getAuthorName,
   getAuthorGradient,
   onGetEvent,
+  onOpenRef,
 }: ChannelPostViewProps): React.JSX.Element {
   const npub = npubFor(message.pubkey);
   const name = getAuthorName?.(message.pubkey)?.trim();
@@ -221,7 +228,7 @@ export function ChannelPostView({
             </View>
           )}
 
-          <MessageBody content={message.content} onLookupEvent={onGetEvent} />
+          <MessageBody content={message.content} onLookupEvent={onGetEvent} onOpenRef={onOpenRef} />
           {!promoted && <ReactionChips reactions={tallies} onReact={onReact} />}
           <Text style={s.time}>{relativeTime(message.created_at)}</Text>
         </View>
@@ -243,6 +250,7 @@ export function ChannelPostView({
                   node={node}
                   postAuthor={message.pubkey}
                   onLookupEvent={onGetEvent}
+                  onOpenRef={onOpenRef}
                   canModerate={canModerate}
                   onModerate={onModerate}
                   getAuthorName={getAuthorName}

@@ -1,6 +1,6 @@
 import 'react-native';
 import React from 'react';
-import {Alert} from 'react-native';
+import {Alert, Pressable} from 'react-native';
 import renderer, {act} from 'react-test-renderer';
 import {generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
 import {ChannelPostView} from './ChannelPostView';
@@ -10,6 +10,7 @@ import {setActiveCommunityKey} from '../../blind/communityKey';
 import {clearAuthorCache} from '../../blind/identity';
 import {mintGroupKey} from '../groupCrypto';
 import type {Token} from '../../blind/wallet';
+import {encodeSpaceEmbed} from '../spaceEmbed';
 
 const communityKey = mintGroupKey();
 const token: Token = {token: Uint8Array.of(1), sig: Uint8Array.of(2)};
@@ -132,5 +133,50 @@ describe('ChannelPostView inline Comment renderer — blind-post author resoluti
     });
     expect(onModerate).toHaveBeenCalledWith(ev.id, authorPk, 'hide');
     alertSpy.mockRestore();
+  });
+});
+
+describe('ChannelPostView — onOpenRef threading (finding 2: embedded cards must be tappable)', () => {
+  const spaceToken = encodeSpaceEmbed({kind: 30311, owner: 'c'.repeat(64), identifier: 'general', name: 'General', private: false});
+
+  it('wires onOpenRef into the POST body MessageBody so an embedded card is tappable', () => {
+    const onOpenRef = jest.fn();
+    const postWithEmbed: Event = {...post, content: `check this out ${spaceToken}`};
+    const tree = renderView([], {message: postWithEmbed, onOpenRef});
+    // BackButton also renders a Pressable (with an accessibilityLabel, no `disabled` prop) — isolate
+    // the ReferencedCard's Pressable, which always sets `disabled` explicitly.
+    const pressable = tree.root.findAllByType(Pressable).find(p => p.props.disabled !== undefined)!;
+    expect(pressable.props.disabled).toBe(false);
+    act(() => pressable.props.onPress());
+    expect(onOpenRef).toHaveBeenCalledWith(spaceToken);
+  });
+
+  it('renders the embedded card as non-interactive when no onOpenRef is provided (unchanged default)', () => {
+    const postWithEmbed: Event = {...post, content: `check this out ${spaceToken}`};
+    const tree = renderView([], {message: postWithEmbed});
+    // BackButton also renders a Pressable (with an accessibilityLabel, no `disabled` prop) — isolate
+    // the ReferencedCard's Pressable, which always sets `disabled` explicitly.
+    const pressable = tree.root.findAllByType(Pressable).find(p => p.props.disabled !== undefined)!;
+    expect(pressable.props.disabled).toBe(true);
+  });
+
+  it('wires onOpenRef into a COMMENT MessageBody so an embedded card inside a reply is tappable', () => {
+    const onOpenRef = jest.fn();
+    const commentEvent: Event = {
+      id: 'c2',
+      pubkey: 'b'.repeat(64),
+      created_at: 1000,
+      kind: 1111,
+      tags: [],
+      content: `join here ${spaceToken}`,
+      sig: 's',
+    };
+    const tree = renderView([nodeFor(commentEvent)], {onOpenRef});
+    // BackButton also renders a Pressable (with an accessibilityLabel, no `disabled` prop) — isolate
+    // the ReferencedCard's Pressable, which always sets `disabled` explicitly.
+    const pressable = tree.root.findAllByType(Pressable).find(p => p.props.disabled !== undefined)!;
+    expect(pressable.props.disabled).toBe(false);
+    act(() => pressable.props.onPress());
+    expect(onOpenRef).toHaveBeenCalledWith(spaceToken);
   });
 });

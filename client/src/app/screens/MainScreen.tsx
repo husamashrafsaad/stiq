@@ -68,6 +68,7 @@ import {NewMessageScreen, type Contact} from '../../channels/components/NewMessa
 import type {GroupSummary, GroupState} from '../../channels/groups';
 import type {SendStatus} from '../../nostr/outbox';
 import type {Event} from 'nostr-tools/pure';
+import * as nip19 from 'nostr-tools/nip19';
 import type {Profile} from '../../profile/profile';
 import {ProfileScreen} from '../../profile/components/ProfileScreen';
 import {SettingsScreen} from './SettingsScreen';
@@ -799,8 +800,6 @@ export function MainScreen({
   embedGetChannelMessagesRef.current = onGetChannelMessages;
   const embedGetGroupMessagesRef = useRef(onGetGroupMessages);
   embedGetGroupMessagesRef.current = onGetGroupMessages;
-  const embedSubscribeChannelRef = useRef(onSubscribeChannel);
-  embedSubscribeChannelRef.current = onSubscribeChannel;
   const openEmbedTarget = useCallback((id: string) => {
     const feed = embedFeedRef.current;
     const channels = embedChannelsRef.current;
@@ -821,10 +820,19 @@ export function MainScreen({
         setOpenGroupId(null);
         setChannelDetailOpen(false);
         if (!known) {
-          // No dedicated "resolve an unknown channel" plumbing exists yet — best-effort
-          // auto-follow (so it lands in `channels` on the next snapshot) and open optimistically
-          // by coordinate in the meantime.
-          embedSubscribeChannelRef.current?.(spaceRef.coordinate);
+          // A tap must never silently mutate the user's subscriptions (no auto-follow-on-tap) —
+          // resolve the channel's own 30311 metadata by coordinate instead, purely for VIEWING.
+          // Reuses the same naddr filter-fetch path getEvent() already runs for an unresolved
+          // embed (AppRuntime.fetchNaddr, de-duped per coordinate) rather than adding new plumbing.
+          // The fetched event lands in the store and `channels` picks it up on the next relay
+          // snapshot; until then the "channel not yet loaded" branch below shows a placeholder
+          // instead of a blank screen.
+          try {
+            const naddr = nip19.naddrEncode({kind: spaceRef.kind, pubkey: spaceRef.owner, identifier: spaceRef.identifier});
+            onGetEvent?.(naddr);
+          } catch {
+            /* malformed coordinate — nothing to fetch */
+          }
         }
         setOpenChannelId(spaceRef.coordinate);
         return;
@@ -2300,6 +2308,23 @@ export function MainScreen({
           />
         </View>
       )}
+      {/* A tapped public-channel card (finding 1) can point at a coordinate NOT yet in the local
+          `channels` store — openChannelId is set optimistically while the 30311 metadata is
+          fetched by coordinate (see openEmbedTarget). Previously nothing rendered here at all: the
+          list above is suppressed by `!openChannelId`, and the ChannelView branch below requires a
+          resolved `openChannel` — a blank tab. Show a lightweight loading placeholder instead; once
+          the metadata event lands, `channels` picks it up on the next snapshot and this gives way
+          to the real ChannelView below. */}
+      {tab === 'channels' && openChannelId && !openChannel && !showCreateChannel && !showNewMessage && (
+        <View style={styles.flex}>
+          <View style={styles.channelHeader}>
+            <BackButton label="Channels" onPress={() => setOpenChannelId(null)} size="sm" />
+          </View>
+          <View style={styles.channelLoadingWrap}>
+            <Text style={styles.channelLoadingText}>Opening channel…</Text>
+          </View>
+        </View>
+      )}
       {tab === 'channels' && openChannelId && openChannel && !channelDetailOpen && (
         <ErrorBoundary scope="channel-view" onReset={() => setOpenChannelId(null)}>
         <View style={styles.flex}>
@@ -2390,6 +2415,14 @@ export function MainScreen({
               getAuthorName={pubkey => onGetProfile?.(pubkey)?.name}
               getAuthorGradient={pubkey => onGetProfile?.(pubkey)?.gradient}
               onGetEvent={onGetEvent}
+              // Mirrors the channel-list onOpenRef above: a card embedded in this post/comment may
+              // point at another post in this same channel (re-target the single-post overlay) or
+              // anywhere else (feed post, different channel, group message, space card, …), which
+              // the shared resolver handles.
+              onOpenRef={mid => {
+                if (channelMsgs.some(m => m.id === mid)) setOpenChannelPostId(mid);
+                else openEmbedTarget(mid);
+              }}
             />
           </View>
         );
@@ -2510,7 +2543,7 @@ export function MainScreen({
         onRequestClose={() => setJoinReq(null)}>
         <Pressable style={styles.joinReqOverlay} onPress={() => setJoinReq(null)}>
           <Pressable style={styles.joinReqCard} onPress={() => {}}>
-            <Text style={styles.joinReqTitle}>{joinReq?.name ?? 'this private space'}</Text>
+            <Text style={styles.joinReqTitle} numberOfLines={2}>{joinReq?.name ?? 'this private space'}</Text>
             {joinReqSent ? (
               <>
                 <Text style={styles.joinReqBody}>Requested — an admin will approve you.</Text>
@@ -3103,6 +3136,10 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1, borderBottomColor: colors.border,
   },
   channelHeading: {color: colors.textPrimary, fontSize: 20, fontWeight: '700'},
+  // Placeholder shown while an unresolved channel-embed coordinate is being fetched (finding 1) —
+  // never a blank screen while `openChannel` hasn't resolved yet.
+  channelLoadingWrap: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: space.lg},
+  channelLoadingText: {color: colors.textSecondary, fontSize: 14, fontWeight: '400'},
   channelHeaderActions: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
   channelNewDmBtn: {
     width: 34, height: 34, borderRadius: 17,
