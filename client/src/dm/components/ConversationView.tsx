@@ -345,6 +345,8 @@ export function ConversationView({
               onShowReactors={showReactors}
               onLookupEvent={lookupEvent}
               onOpenNostrPost={onOpenNostrPost}
+              peerGradient={peerGradient}
+              peerSeed={npub}
             />
           )}
         />
@@ -531,6 +533,8 @@ const DmRow = React.memo(function DmRow({
   onShowReactors,
   onLookupEvent,
   onOpenNostrPost,
+  peerGradient,
+  peerSeed,
 }: {
   item: DirectMessage;
   mine: boolean;
@@ -544,6 +548,10 @@ const DmRow = React.memo(function DmRow({
   /** #12 — resolve/open a nostr: embed referenced inline in the message body. Same names as RichText. */
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   onOpenNostrPost?: (id: string) => void;
+  /** The peer's real (often claimed) gradient — SAME value the header/detail-sheet avatar uses. */
+  peerGradient?: GradientSpec;
+  /** Stable seed (peer npub) for the gradient fallback when no claimed gradient is known yet. */
+  peerSeed?: string;
 }): React.JSX.Element {
   const quote = item.replyTo ? (
     <QuotedReply
@@ -563,13 +571,21 @@ const DmRow = React.memo(function DmRow({
       onShowReactors={onShowReactors && item.reactions?.length ? () => onShowReactors(item) : undefined}
       onLookupEvent={onLookupEvent}
       onOpenNostrPost={onOpenNostrPost}
+      peerGradient={peerGradient}
+      peerSeed={peerSeed}
     />
   );
 });
 
 /**
  * DmBubble — wraps the shared ChatBubble and appends the delivery-status glyph on your own
- * messages (· sending, ✓ sent, ✕ failed). DMs are 1:1, so no senderName/avatar/⋯ is passed.
+ * messages (· sending, ✓ sent, ✕ failed). DMs are 1:1, so no senderName is passed (no name label
+ * over every incoming bubble) — but the per-message avatar on incoming messages (ChatBubble's
+ * "theirs" branch always renders one) MUST still match the peer's real identity, so `peerGradient`/
+ * `peerSeed` — the SAME values the DM header and detail sheet render — are threaded straight through
+ * to ChatBubble's `senderGradient`/`senderSeed`. Without this the avatar fell back to a default
+ * gradient derived from an empty seed, which never matched the peer's claimed gradient shown
+ * everywhere else in the DM.
  */
 const DmBubble = React.memo(function DmBubble({
   item,
@@ -581,6 +597,8 @@ const DmBubble = React.memo(function DmBubble({
   onShowReactors,
   onLookupEvent,
   onOpenNostrPost,
+  peerGradient,
+  peerSeed,
 }: {
   item: DirectMessage;
   mine: boolean;
@@ -591,6 +609,8 @@ const DmBubble = React.memo(function DmBubble({
   onShowReactors?: () => void;
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   onOpenNostrPost?: (id: string) => void;
+  peerGradient?: GradientSpec;
+  peerSeed?: string;
 }): React.JSX.Element {
   const statusIcon =
     item.status === 'sending' ? '·' :
@@ -609,6 +629,8 @@ const DmBubble = React.memo(function DmBubble({
           onShowReactors={onShowReactors}
           onLookupEvent={onLookupEvent}
           onOpenNostrPost={onOpenNostrPost}
+          senderGradient={mine ? undefined : peerGradient}
+          senderSeed={mine ? undefined : peerSeed}
         />
         {mine && statusIcon ? (
           <Text style={[s.status, item.status === 'failed' && s.statusFailed]}>{statusIcon}</Text>

@@ -101,7 +101,8 @@ describe('REPRO: inline-media note posting', () => {
     const snap = runtime.getSnapshot();
     const item = snap.feed.items.find(i => i.id === post!.id);
     expect(item).toBeDefined();                       // rendered optimistically
-    expect(snap.sendStatus.get(post!.id)).toBe('accepted'); // delivered, not "failed"
+    // Confirmation is OK-driven (AppRuntime.deliver()) — no live-feed echo required.
+    expect(snap.sendStatus.get(post!.id)).toBe('confirmed'); // delivered, not "failed"
     runtime.dispose();
   });
 
@@ -120,7 +121,8 @@ describe('REPRO: inline-media note posting', () => {
     const snap = runtime.getSnapshot();
     expect(snap.feed.items.find(i => i.id === post!.id)).toBeDefined();
     expect(snap.feed.log.find(l => l.item.id === post!.id)).toBeUndefined(); // NOT auto-hidden to the log
-    expect(snap.sendStatus.get(post!.id)).toBe('accepted');
+    // Confirmation is OK-driven (AppRuntime.deliver()) — no live-feed echo required.
+    expect(snap.sendStatus.get(post!.id)).toBe('confirmed'); // delivered, not "failed"
     runtime.dispose();
   });
 
@@ -136,7 +138,8 @@ describe('REPRO: inline-media note posting', () => {
     expect(isBlind(post!)).toBe(true);
     const snap = runtime.getSnapshot();
     expect(snap.feed.items.find(i => i.id === post!.id)).toBeDefined();
-    expect(snap.sendStatus.get(post!.id)).toBe('accepted');
+    // Confirmation is OK-driven (AppRuntime.deliver()) — no live-feed echo required.
+    expect(snap.sendStatus.get(post!.id)).toBe('confirmed'); // delivered, not "failed"
     runtime.dispose();
   });
 });

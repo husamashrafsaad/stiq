@@ -47,11 +47,21 @@ export function SwipeToReply({
         translateX.setValue(dx);
         armed.current = dx >= TRIGGER;
       },
+      // Once a clearly-horizontal drag has been claimed (above), don't let an ancestor (the
+      // transcript FlatList) steal it back mid-gesture — a vertical wobble partway through a
+      // deliberate right-swipe must not cancel the reply. Vertical scrolling is unaffected: the
+      // FlatList only ever gets a scroll gesture in the first place when ITS OWN capture check
+      // (dominant vertical movement) wins before this responder is granted.
+      onPanResponderTerminationRequest: () => false,
       onPanResponderRelease: () => {
         const fire = armed.current;
         armed.current = false;
-        Animated.spring(translateX, {toValue: 0, useNativeDriver: true, bounciness: 0, speed: 18}).start();
-        if (fire) onReply();
+        // Fire onReply (which focuses the composer input and pops the keyboard) only once the
+        // row has finished springing back — starting the keyboard's layout transition while the
+        // row is still animating back to rest made the spring look interrupted/janky.
+        Animated.spring(translateX, {toValue: 0, useNativeDriver: true, bounciness: 0, speed: 18}).start(() => {
+          if (fire) onReply();
+        });
       },
       onPanResponderTerminate: () => {
         armed.current = false;

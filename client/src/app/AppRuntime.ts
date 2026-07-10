@@ -323,9 +323,6 @@ const EMPTY_CHANNELS: Channel[] = [];
 const EMPTY_GROUPS: GroupSummary[] = [];
 const EMPTY_SCOPES: readonly ModScope[] = [];
 
-/** Event kinds the firehose echoes back to the sender (so we can confirm 5/5 on receipt). */
-const ECHOES_BACK = new Set<number>([Kind.Post, Kind.Reaction, Kind.Comment, Kind.Report]);
-
 /** How long the completed (5/5) ring lingers before the entry is dropped. */
 const CONFIRM_LINGER_MS = 1500;
 
@@ -1930,11 +1927,16 @@ export class AppRuntime {
       const result = await this.deps.publish?.(event);
       if (result?.accepted) {
         await this.outbox.markAccepted(event.id);
-        // Posts/votes/comments echo back to us via the firehose (→ 5/5 on receipt). Channel
-        // broadcasts and DM gift wraps do NOT echo to the sender, so complete them on OK.
-        if (!ECHOES_BACK.has(event.kind)) {
-          await this.confirmDelivery(event.id);
-        }
+        // The relay's OK 'accepted' IS delivery — confirm immediately for every kind. This used to be
+        // withheld for feed kinds (posts/reactions/comments/reports), pending the firehose echoing the
+        // event back to us via the live feed subscription. But that subscription's `since` advances
+        // (buildFeedFilter, subscriptionPlan.ts) and a blind post's back-dated created_at (blindPost.ts
+        // fuzzBlindCreatedAt) can land below it — most commonly for a send DELAYED past Tor connecting,
+        // then auto-resent minutes later — so the echo could simply never arrive and the ring stayed
+        // stuck at "accepted" forever despite the relay having stored the post. If an echo DOES still
+        // arrive later, it lands in markEchoed(), which is now just a harmless no-op redundant confirm
+        // for an id the outbox has already confirmed and dropped.
+        await this.confirmDelivery(event.id);
         await this.syncDmEcho(event, 'sent');
       } else if (result?.offline) {
         // The relay isn't connected yet (Tor still establishing the onion circuit, or the socket

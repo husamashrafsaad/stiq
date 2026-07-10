@@ -8,7 +8,8 @@ import {ConversationView} from './ConversationView';
 import type {Conversation} from '../conversations';
 import type {DirectMessage} from '../dm';
 import * as displayName from '../../profile/displayName';
-import {SwipeToReply} from '../../channels/components/primitives';
+import {ChatBubble, QuotedReply, SwipeToReply} from '../../channels/components/primitives';
+import {GradientAvatar} from '../../ui/GradientAvatar';
 import type {GradientSpec} from '../../media/gradient';
 
 const self = getPublicKey(generateSecretKey());
@@ -210,4 +211,99 @@ it('hides the "View profile" row when onOpenProfile is not provided', () => {
     tree!.root.findByProps({accessibilityLabel: 'open-dm-detail'}).props.onPress();
   });
   expect(() => tree!.root.findByProps({accessibilityLabel: 'view-profile'})).toThrow();
+});
+
+// ── Bug #3: per-message peer avatar must match the header/profile gradient ─────────────────────
+
+it('threads the SAME peer gradient the header uses into every incoming ChatBubble as senderGradient/senderSeed', () => {
+  const peerGradient: GradientSpec = {type: 'linear', angle: 90, stops: ['#abcdef', '#123456']};
+  const getPeerGradient = jest.fn((pubkeyHex: string) => (pubkeyHex === peer ? peerGradient : undefined));
+  let tree: renderer.ReactTestRenderer | undefined;
+  act(() => {
+    tree = renderer.create(
+      <ConversationView
+        conversation={conversation()}
+        selfPubkey={self}
+        onSend={() => undefined}
+        getPeerGradient={getPeerGradient}
+      />,
+    );
+  });
+  // The header avatar (identity row) uses this gradient — assert every INCOMING (theirs) bubble's
+  // ChatBubble was handed the exact same gradient object, not a default/empty-seed fallback.
+  const incoming = tree!.root.findAllByType(ChatBubble).filter(n => n.props.mine === false);
+  expect(incoming.length).toBeGreaterThan(0);
+  for (const bubble of incoming) {
+    expect(bubble.props.senderGradient).toBe(peerGradient);
+    expect(bubble.props.senderSeed).toBe(nip19.npubEncode(peer));
+  }
+  // Outgoing (mine) bubbles must NOT get the peer's gradient/seed (they render no avatar at all).
+  const outgoing = tree!.root.findAllByType(ChatBubble).filter(n => n.props.mine === true);
+  expect(outgoing.length).toBeGreaterThan(0);
+  for (const bubble of outgoing) {
+    expect(bubble.props.senderGradient).toBeUndefined();
+    expect(bubble.props.senderSeed).toBeUndefined();
+  }
+});
+
+it('renders the incoming bubble avatar with the peer gradient (GradientAvatar receives it, not a default)', () => {
+  const peerGradient: GradientSpec = {type: 'linear', angle: 90, stops: ['#abcdef', '#123456']};
+  const getPeerGradient = jest.fn((pubkeyHex: string) => (pubkeyHex === peer ? peerGradient : undefined));
+  let tree: renderer.ReactTestRenderer | undefined;
+  act(() => {
+    tree = renderer.create(
+      <ConversationView
+        conversation={conversation()}
+        selfPubkey={self}
+        onSend={() => undefined}
+        getPeerGradient={getPeerGradient}
+      />,
+    );
+  });
+  // GradientAvatar is React.memo'd with the default (null) comparator, so React collapses it to a
+  // "simple memo component" whose fiber `.type` is the INNER render function, not the outer memo()
+  // wrapper object — findAllByType(GradientAvatar) would never match. Compare against the inner
+  // function instead (same pattern as ChannelDetail.test.tsx / ChatBubble.test.tsx).
+  const gradientAvatarInner = (GradientAvatar as unknown as {type: React.ComponentType}).type;
+  const avatars = tree!.root
+    .findAll(n => n.type === gradientAvatarInner)
+    .filter(a => a.props.gradient === peerGradient);
+  // At least the header avatar + one per-message bubble avatar must carry the real peer gradient.
+  expect(avatars.length).toBeGreaterThan(1);
+});
+
+// ── Bug #2: swiping a second message while one is already the reply target ─────────────────────
+
+/** The composer's own quoted-reply preview is the ONE QuotedReply rendered with an onClose (✕
+ * cancel) handler — in-bubble parent-quotes never get one. */
+function composerQuote(tree: renderer.ReactTestRenderer): renderer.ReactTestInstance {
+  const quotes = tree.root.findAllByType(QuotedReply).filter(q => typeof q.props.onClose === 'function');
+  expect(quotes).toHaveLength(1);
+  return quotes[0]!;
+}
+
+it('swiping message B while message A is the active reply target REPLACES A with B, and the composer preview updates', () => {
+  let tree: renderer.ReactTestRenderer | undefined;
+  act(() => {
+    tree = renderer.create(
+      <ConversationView conversation={conversation()} selfPubkey={self} onSend={() => undefined} />,
+    );
+  });
+  // Inverted transcript renders newest-first: row 0 = "another from me" (mine), row 1 = "third
+  // from peer" — two distinct messages from two different senders, easy to tell apart by quote text.
+  const swipeRows = tree!.root.findAllByType(SwipeToReply);
+  expect(swipeRows.length).toBe(4);
+
+  // Swipe row A ("another from me") — begins a reply to it.
+  act(() => {
+    swipeRows[0]!.props.onReply();
+  });
+  expect(composerQuote(tree!).props.text).toBe('another from me');
+
+  // Swipe a DIFFERENT row, B ("third from peer") — the latest swipe must win outright, replacing
+  // A as the active reply target; it must NOT be ignored because a reply was already in progress.
+  act(() => {
+    swipeRows[1]!.props.onReply();
+  });
+  expect(composerQuote(tree!).props.text).toBe('third from peer');
 });

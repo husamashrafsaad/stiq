@@ -1,7 +1,12 @@
 /**
  * Optimistic-design guarantee: a composed post is cached and rendered BEFORE the relay
- * acknowledges it (the UI never blocks on Tor). Its outbox status flips sending → accepted
- * once the relay returns OK, and clears once the event is echoed back (markEchoed).
+ * acknowledges it (the UI never blocks on Tor). Its outbox status flips sending → accepted →
+ * confirmed the moment the relay returns OK 'accepted' — confirmation is OK-driven, NOT gated on
+ * the event echoing back via the live feed subscription (see AppRuntime.deliver()): that
+ * subscription's `since` advances over time and a blind post's back-dated created_at can land
+ * below it, so waiting for the echo could leave the ring stuck at "accepted" forever even though
+ * the relay had already stored the post. markEchoed() remains a harmless redundant confirm for
+ * an id the outbox may already have dropped.
  */
 import {AppRuntime} from './AppRuntime';
 import {InMemorySecureStorage} from '../keys/keystore';
@@ -53,13 +58,16 @@ describe('optimistic writes', () => {
     expect(item).toBeDefined();
     expect(optimistic.sendStatus.get(item!.id)).toBe('sending');
 
-    // Relay accepts (OK) → status advances to "accepted" but is kept until the echo.
+    // Relay accepts (OK) → status goes straight to "confirmed"; a live-feed echo is NOT required
+    // (regression guard for the stuck-"accepted" bug: a since-bounded feed REQ may never echo a
+    // back-dated blind post back to the sender).
     gatedAcks.forEach(ack => ack({accepted: true, message: 'ok'}));
     await flush();
-    expect(runtime.getSnapshot().sendStatus.get(item!.id)).toBe('accepted');
+    expect(runtime.getSnapshot().sendStatus.get(item!.id)).toBe('confirmed');
 
-    // The relay echoes the event back to us → delivered, then the marker clears.
-    runtime.markEchoed(item!.id);
+    // A later echo (if the feed subscription does happen to carry it) is a harmless no-op — it
+    // must not throw or resurrect an already-confirmed/removed outbox entry.
+    expect(() => runtime.markEchoed(item!.id)).not.toThrow();
     expect(runtime.getSnapshot().sendStatus.get(item!.id)).toBe('confirmed');
 
     runtime.dispose();
@@ -209,16 +217,15 @@ describe('optimistic writes', () => {
     expect(item).toBeDefined(); // shown immediately (optimistic)
     expect(snap.sendStatus.get(item!.id)).toBe('sending'); // QUEUED, not 'failed'
 
-    // Relay comes up → onRelayConnected re-delivers the queued post → accepted.
+    // Relay comes up → onRelayConnected re-delivers the queued post → OK 'accepted' confirms it
+    // immediately, with no echo required (the delayed-send stuck-ring regression this guards
+    // against: a post signed with a fuzzed, back-dated created_at while offline and resent minutes
+    // later can fall below the live feed's advancing `since` and never echo back).
     online = true;
     await runtime.onRelayConnected();
     await flush();
     snap = runtime.getSnapshot();
-    expect(snap.sendStatus.get(item!.id)).toBe('accepted');
-
-    // The relay echoes it back → confirmed.
-    runtime.markEchoed(item!.id);
-    expect(runtime.getSnapshot().sendStatus.get(item!.id)).toBe('confirmed');
+    expect(snap.sendStatus.get(item!.id)).toBe('confirmed');
 
     runtime.dispose();
   });
