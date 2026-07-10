@@ -21,7 +21,6 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import * as nip19 from 'nostr-tools/nip19';
 import {colors, space, radius} from '../../ui/theme';
 import {Icon} from '../../ui/icons';
 import {RichEditor, type RichEditorHandle} from './RichEditor';
@@ -31,6 +30,7 @@ import {PictureComposer} from './PictureComposer';
 import {extractInlinePictures} from '../picture';
 import {MediaRefs} from '../mediaRefs';
 import {DEFAULT_PICTURE_RULES, type PictureRules} from '../pictureRules';
+import {savedEmbedUri} from '../../channels/savedEmbeds';
 
 /** A saved post/comment the author can embed into a message (renders as a REFERENCED card). */
 export interface FullMessageEditorEmbed {
@@ -103,10 +103,7 @@ export function FullMessageEditor({
     setLinkOpen(false);
   };
   const insertEmbed = (item: FullMessageEditorEmbed): void => {
-    let uri: string;
-    try { uri = `nostr:${nip19.neventEncode({id: item.id, author: item.pubkey})}`; }
-    catch { uri = `nostr:${item.id}`; }
-    edRef.current?.insertToken(uri);
+    edRef.current?.insertToken(savedEmbedUri(item));
     setSavedOpen(false);
   };
 

@@ -9,9 +9,8 @@
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Alert, FlatList, Modal, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
-import * as nip19 from 'nostr-tools/nip19';
 import {decodeNameHeader} from '../../profile/displayName';
-import {ensureSavedEmbedsLoaded, listSavedEmbeds, savedEmbedLabel, type SavedEmbed} from '../../channels/savedEmbeds';
+import {ensureSavedEmbedsLoaded, listSavedEmbeds, savedEmbedLabel, savedEmbedUri, type SavedEmbed} from '../../channels/savedEmbeds';
 import {dmMuteId, isSourceMuted, toggleMute} from '../../notifications/notifications';
 import {blockPeer, unblockPeer, useBlocklist} from '../blocklist';
 import type {Conversation} from '../conversations';
@@ -163,10 +162,7 @@ export function ConversationView({
   // Refresh the saved list whenever the picker opens (it may have changed since mount).
   useEffect(() => { if (savedOpen) setSaved(listSavedEmbeds().slice()); }, [savedOpen]);
   const embedSaved = (item: SavedEmbed): void => {
-    let uri: string;
-    try { uri = `nostr:${nip19.neventEncode({id: item.id, author: item.pubkey})}`; }
-    catch { uri = `nostr:${item.id}`; }
-    setPendingEmbed(uri);
+    setPendingEmbed(savedEmbedUri(item));
     setSavedOpen(false);
   };
   // The saved posts, shaped for the full editor's embed picker (`+` → Expand to editor).

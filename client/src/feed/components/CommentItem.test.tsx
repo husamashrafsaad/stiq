@@ -8,9 +8,16 @@ import React from 'react';
 import renderer, {act} from 'react-test-renderer';
 import * as nip19 from 'nostr-tools/nip19';
 import Clipboard from '@react-native-clipboard/clipboard';
+import {generateSecretKey, getPublicKey} from 'nostr-tools/pure';
 import {CommentItem} from './CommentItem';
 import type {CommentNode} from '../thread';
 import type {Event} from 'nostr-tools/pure';
+import {toBlindEvent} from '../../blind/blindPost';
+import {setActiveCommunityKey} from '../../blind/communityKey';
+import {clearAuthorCache} from '../../blind/identity';
+import {mintGroupKey} from '../../channels/groupCrypto';
+import type {Token} from '../../blind/wallet';
+import {safeNpubEncode} from '../../util/npub';
 
 const ID = 'e'.repeat(64);
 const AUTHOR = 'a'.repeat(64);
@@ -38,4 +45,47 @@ it('copies a nostr:note… link from the ⋯ menu (B12)', () => {
     node!.props.onPress();
   });
   expect(Clipboard.setString).toHaveBeenCalledWith(`nostr:${nip19.noteEncode(ID)}`);
+});
+
+describe('CommentItem — blind-comment author resolution (finding #2 last-#7-stray)', () => {
+  const communityKey = mintGroupKey();
+  const token: Token = {token: Uint8Array.of(1), sig: Uint8Array.of(2)};
+
+  beforeEach(() => {
+    clearAuthorCache();
+    setActiveCommunityKey(communityKey);
+  });
+  afterAll(() => setActiveCommunityKey(null));
+
+  it('derives the avatar seed + name fallback from the RESOLVED author, not the throwaway signer', () => {
+    const authorSk = generateSecretKey();
+    const authorPk = getPublicKey(authorSk);
+    const ev = toBlindEvent(
+      {kind: 1111, created_at: 1000, tags: [], content: 'blind comment body'},
+      [token],
+      authorSk,
+      communityKey,
+      // No attested name — forces CommentItem's own shortenNpub fallback (the local derivation
+      // this fix targets), so the assertion below can't accidentally pass via author.name instead.
+    );
+    expect(ev.pubkey).not.toBe(authorPk); // signed by a throwaway key
+
+    const node: CommentNode = {event: ev, depth: 0, children: []};
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(
+        <CommentItem node={node} collapsed={false} onToggle={() => {}} onReply={() => {}} />,
+      );
+    });
+
+    const realNpub = safeNpubEncode(authorPk);
+    const throwawayNpub = safeNpubEncode(ev.pubkey);
+    const json = JSON.stringify(tree.toJSON());
+    expect(json).toContain(realNpub.slice(0, 10));
+    expect(json).not.toContain(throwawayNpub.slice(0, 10));
+
+    // GradientAvatar's seed prop must key on the resolved author too.
+    const avatar = tree.root.findAll(n => n.props.seed !== undefined)[0];
+    expect(avatar!.props.seed).toBe(realNpub);
+  });
 });

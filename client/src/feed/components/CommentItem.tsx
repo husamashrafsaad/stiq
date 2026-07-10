@@ -20,6 +20,7 @@ import type {NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {relTime} from '../../ui/relTime';
 import {safeNpubEncode, shortenNpub} from '../../util/npub';
 import {nostrLinkForNote} from '../../channels/savedEmbeds';
+import {resolveAuthor} from '../../blind/identity';
 
 function relativeTime(ts: number): string {
   return relTime(ts, 'short-days');
@@ -85,7 +86,11 @@ export const CommentItem = React.memo(function CommentItem({
   const [expanded, setExpanded] = useState(false);
   const replyCount = node.children.length;
   const isReply = node.depth > 0;
-  const npubFull = safeNpubEncode(node.event.pubkey);
+  // A comment may be a blind post (throwaway-signed) — resolve its real author before deriving the
+  // avatar seed/name fallback, or every blind comment renders anonymous under its throwaway signer
+  // (mirrors CommentThread's fix for the same class of bug).
+  const author = resolveAuthor(node.event);
+  const npubFull = safeNpubEncode(author.pubkey);
   const name = authorName?.trim() || shortenNpub(npubFull, {lead: 10, tail: 4});
   const long = node.event.content.length > READ_MORE_CHARS;
 

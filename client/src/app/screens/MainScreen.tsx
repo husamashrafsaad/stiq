@@ -772,8 +772,33 @@ export function MainScreen({
   // comment opens the thread it lives under (its root post). Bug #12: an embed that resolves to
   // NEITHER (a channel broadcast, a group message, or a channel/LiveActivity definition) used to
   // silently do nothing — this is the ONE place that resolution lives; every embed-tap path (feed,
-  // thread, DM) routes through this same helper.
+  // thread, channels, group, DM) routes through this same helper.
+  // Refs holding the latest feed/channels/groups + their lookup callbacks so openEmbedTarget below
+  // can carry a GENUINELY stable identity (empty deps) rather than merely being assumed stable.
+  // It previously depended on [feed, channels, groups] — which change on virtually every relay
+  // snapshot — so despite a comment elsewhere claiming its identity was stable, it churned on every
+  // background update and defeated messagesContent's memo (the open DM re-rendered on unrelated
+  // feed writes). Reading through refs keeps the callback's identity fixed while still resolving
+  // against current data.
+  const embedFeedRef = useRef(feed);
+  embedFeedRef.current = feed;
+  const embedChannelsRef = useRef(channels);
+  embedChannelsRef.current = channels;
+  const embedGroupsRef = useRef(groups);
+  embedGroupsRef.current = groups;
+  const embedGetEventRef = useRef(onGetEvent);
+  embedGetEventRef.current = onGetEvent;
+  const embedGetChannelMessagesRef = useRef(onGetChannelMessages);
+  embedGetChannelMessagesRef.current = onGetChannelMessages;
+  const embedGetGroupMessagesRef = useRef(onGetGroupMessages);
+  embedGetGroupMessagesRef.current = onGetGroupMessages;
   const openEmbedTarget = useCallback((id: string) => {
+    const feed = embedFeedRef.current;
+    const channels = embedChannelsRef.current;
+    const groups = embedGroupsRef.current;
+    const onGetEvent = embedGetEventRef.current;
+    const onGetChannelMessages = embedGetChannelMessagesRef.current;
+    const onGetGroupMessages = embedGetGroupMessagesRef.current;
     const direct = feed.items.find(f => f.id === id);
     if (direct) { setOpenPost(direct); return; }
     const summary = onGetEvent?.(id);
@@ -815,8 +840,7 @@ export function MainScreen({
       setChannelDetailOpen(false);
       setOpenChannelId(asChannel.id);
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [feed, channels, groups]);
+  }, []);
 
   // No.5 "enable replies": promote the author's channel post into a feed thread. Open the composer
   // (which lives on the feed chrome) preloaded with the post's text; publishing routes to
@@ -1145,8 +1169,9 @@ export function MainScreen({
     );
     // storeVersions.identity: a learned peer name/gradient (post/DM/beacon) must refresh the open
     // conversation's header (bugs #10/#11) even though `openConversation` itself is unchanged.
-    // openEmbedTarget: a genuinely new stable callback (bug #12) — its own identity already tracks
-    // the feed/channels/groups it resolves against, so listing it here keeps embed navigation live.
+    // openEmbedTarget: listed for correctness, but its identity is now genuinely stable ([] deps,
+    // reading feed/channels/groups through refs) — it no longer churns this memo on every relay
+    // snapshot the way its former [feed, channels, groups] deps did.
   }, [openPeer, openConversation, inbox, currentUserPubkey, peerBlocked, allowVoice, draftStore, storeVersions.identity, openEmbedTarget]);
 
   const logContent = useMemo(() => {
@@ -2153,7 +2178,12 @@ export function MainScreen({
           getAuthorGradient={pubkey => onGetProfile?.(pubkey)?.gradient}
           onEditGroupMessage={onEditGroupMessage ? (mid, content) => onEditGroupMessage(openGroupId, mid, content) : undefined}
           onLookupEvent={onGetEvent}
-          onOpenRef={mid => setOpenChannelPostId(mid)}
+          // A group has no single-message overlay of its own (unlike a channel's ChannelPostView) —
+          // every embed/reference tap here is necessarily "cross-surface", so it always routes
+          // through the unified resolver, exactly like the DM path. Previously this set
+          // openChannelPostId directly, which nothing renders while a GROUP (not a channel) is
+          // open — a dead tap.
+          onOpenRef={openEmbedTarget}
           onOpenMember={onGetProfile ? pubkey => { setOpenGroupId(null); setOpenProfile(onGetProfile(pubkey)); } : undefined}
           onGetDisplayName={onGetProfile ? p => onGetProfile(p)?.name : undefined}
           sendStatus={sendStatus}
@@ -2256,7 +2286,15 @@ export function MainScreen({
             pinnedMessageId={openChannel.pinnedMessageId}
             onSetPinned={onSetChannelPinned ? mid => onSetChannelPinned(openChannel.id, mid) : undefined}
             onOpenMessage={mid => setOpenChannelPostId(mid)}
-            onOpenRef={mid => setOpenChannelPostId(mid)}
+            // A reference embed inside a message body may point at a post that ISN'T in this
+            // channel (a feed post, a different channel, a group message, …) — setting
+            // openChannelPostId for an id absent from channelMsgs used to render nothing at all
+            // (the overlay below bails on a missed find). Keep the direct single-post overlay for
+            // an in-channel hit; route everything else through the unified resolver.
+            onOpenRef={mid => {
+              if (channelMsgs.some(m => m.id === mid)) setOpenChannelPostId(mid);
+              else openEmbedTarget(mid);
+            }}
             onReportMessage={onReportPost}
           />
         </View>

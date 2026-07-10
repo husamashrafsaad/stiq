@@ -7,6 +7,9 @@ import React from 'react';
 import renderer, {act} from 'react-test-renderer';
 import {MainScreen, type MainScreenProps} from './MainScreen';
 import {FeedList} from '../../feed/components/FeedList';
+import {GroupView} from '../../channels/components/GroupView';
+import {ChannelView} from '../../channels/components/ChannelView';
+import {ChannelPostView} from '../../channels/components/ChannelPostView';
 import type {Channel} from '../../channels/channels';
 import type {Conversation} from '../../dm/conversations';
 import type {Event} from 'nostr-tools/pure';
@@ -189,6 +192,93 @@ describe('bug #12 — openEmbedTarget resolves a channel-message embed and navig
     // The feed tab (and its FeedList) is gone — navigation left the feed for the channel.
     expect(tree.root.findAllByType(FeedList)).toHaveLength(0);
     expect(safeStringify(tree)).toContain('the-embedded-broadcast');
+  });
+});
+
+describe('finding #1 — GroupView/ChannelView embed-reference taps route through the unified resolver', () => {
+  it('a group message embed pointing at a cached channel (kind-1311) message opens that channel + leaves the group', () => {
+    const channels: Channel[] = [{id: 'ch1', owner: OWNER, name: 'General'}];
+    const groups = [{id: 'g1', name: 'Builders', memberCount: 2, isAdmin: false}];
+    const msg = channelMessage('embedded-id', 'the-embedded-broadcast');
+    const onGetChannelMessages = jest.fn((id: string) => (id === 'ch1' ? [msg] : []));
+    const groupMsgs: Event[] = [
+      {id: 'gm1', pubkey: OWNER, created_at: 1, kind: 9, tags: [['h', 'g1']], content: 'hello group', sig: 's'},
+    ];
+    const onGetGroupMessages = jest.fn((id: string) => (id === 'g1' ? groupMsgs : []));
+
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(
+        <MainScreen
+          {...(baseProps as MainScreenProps)}
+          feed={emptyFeed}
+          inbox={[]}
+          channels={channels}
+          groups={groups}
+          onGetChannelMessages={onGetChannelMessages}
+          onGetGroupMessages={onGetGroupMessages}
+          onGetEvent={() => null} // unresolved via the generic lookup — forces the channel-scan fallback
+        />,
+      );
+    });
+
+    pressByText(tree, 'Channels');
+    pressByText(tree, 'Builders');
+    expect(tree.root.findAllByType(GroupView)).toHaveLength(1);
+
+    // Before the fix, GroupView's onOpenRef set openChannelPostId directly — dead while a GROUP
+    // (not a channel) is open, since nothing reads that state without openChannelId also being set.
+    const groupView = tree.root.findByType(GroupView);
+    act(() => {
+      (groupView.props.onOpenRef as (id: string) => void)('embedded-id');
+    });
+
+    // Navigation left the group for the channel + landed on the single-post overlay.
+    expect(tree.root.findAllByType(GroupView)).toHaveLength(0);
+    expect(tree.root.findAllByType(ChannelPostView)).toHaveLength(1);
+    expect(tree.root.findByType(ChannelPostView).props.message.id).toBe('embedded-id');
+    expect(safeStringify(tree)).toContain('the-embedded-broadcast');
+  });
+
+  it('a reference tap for a message OUTSIDE the currently open channel opens the OTHER channel instead of silently doing nothing', () => {
+    const ch1Msg = channelMessage('m1', 'ch1-post');
+    const ch2Msg: Event = {id: 'other-id', pubkey: OWNER, created_at: 2, kind: 1311, tags: [['a', 'ch2']], content: 'ch2-post', sig: 's'};
+    const channels: Channel[] = [
+      {id: 'ch1', owner: OWNER, name: 'General'},
+      {id: 'ch2', owner: OWNER, name: 'Announcements'},
+    ];
+    const onGetChannelMessages = jest.fn((id: string) => {
+      if (id === 'ch1') return [ch1Msg];
+      if (id === 'ch2') return [ch2Msg];
+      return [];
+    });
+
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(
+        <MainScreen
+          {...(baseProps as MainScreenProps)}
+          feed={emptyFeed}
+          inbox={[]}
+          channels={channels}
+          onGetChannelMessages={onGetChannelMessages}
+          onGetEvent={() => null}
+        />,
+      );
+    });
+
+    pressByText(tree, 'Channels');
+    pressByText(tree, 'General');
+    expect(tree.root.findByType(ChannelView).props.channel.id).toBe('ch1');
+
+    // Before the fix this set openChannelPostId directly; channelMsgs.find('other-id') misses
+    // (it's ch2's message, not ch1's), so the single-post overlay silently rendered nothing.
+    act(() => {
+      (tree.root.findByType(ChannelView).props.onOpenRef as (id: string) => void)('other-id');
+    });
+
+    expect(tree.root.findByType(ChannelView).props.channel.id).toBe('ch2');
+    expect(safeStringify(tree)).toContain('ch2-post');
   });
 });
 

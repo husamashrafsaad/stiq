@@ -45,7 +45,7 @@ class TrackingSecureStorage extends InMemorySecureStorage {
     await super.setItem(key, value);
   }
 }
-import {InMemoryEventStore} from '../nostr/store';
+import {InMemoryEventStore, SwappableEventStore, type EventStore} from '../nostr/store';
 import {
   putRenderedMedia,
   renderedMediaSize,
@@ -1312,6 +1312,188 @@ describe('AppRuntime.getProfile — resolved-feed posts + ideaCount (#8)', () =>
     // Organizer hides it (kind-1984) — visibleFeed drops it, so it must also drop off the profile.
     store.save(finalizeEvent({kind: Kind.Report, created_at: 1000, tags: [['e', post.id]], content: ''}, orgSK));
     expect(runtime.getProfile(authorPk).posts.map(p => p.id)).not.toContain(post.id);
+    runtime.dispose();
+  });
+});
+
+// ── getProfile render-hot-path memoization (adversarial-review fix): getProfile is invoked from
+//    render hot paths (DM/comment/channel-list rows) once per row per render — unmemoized, each call
+//    re-scanned the WHOLE visible feed AND the whole raw comment+post store (ideaCountFor) even when
+//    nothing changed. Memoized per pubkey on the same composite _cachedBuildFeed keys on, plus
+//    _mutedVersion + PROFILE_KINDS (adds Metadata/LiveActivity). ─────────────────────────────────────
+describe('AppRuntime.getProfile — memoized per pubkey (render-hot-path cost)', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  it('repeated getProfile calls for the same pubkey issue ZERO store.query calls once warmed', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+
+    const authorSk = generateSecretKey();
+    const authorPk = getPublicKey(authorSk);
+    store.save(finalizeEvent({kind: Kind.Post, created_at: 900, tags: [], content: 'once'}, authorSk));
+    store.save(finalizeEvent({kind: Kind.Comment, created_at: 950, tags: [], content: 'idea'}, authorSk));
+
+    runtime.getProfile(authorPk); // warm the memo (posts + ideaCount + roster + overlay + banned set)
+
+    const spy = jest.spyOn(store, 'query');
+    const p1 = runtime.getProfile(authorPk);
+    const p2 = runtime.getProfile(authorPk);
+    expect(spy).not.toHaveBeenCalled(); // fully served from the per-pubkey memo — no re-scan
+    expect(p1).toBe(p2); // same cached Profile object identity
+    expect(p1.posts).toHaveLength(1);
+    expect(p1.ideaCount).toBe(1);
+    spy.mockRestore();
+    runtime.dispose();
+  });
+
+  it('a new post by the profile\'s author invalidates the memo on the next call', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+
+    const authorSk = generateSecretKey();
+    const authorPk = getPublicKey(authorSk);
+    const before = runtime.getProfile(authorPk);
+    expect(before.posts).toHaveLength(0);
+
+    store.save(finalizeEvent({kind: Kind.Post, created_at: 900, tags: [], content: 'fresh'}, authorSk));
+    const after = runtime.getProfile(authorPk);
+    expect(after).not.toBe(before); // real change → fresh memo entry, not the stale cached one
+    expect(after.posts.map(p => p.content)).toContain('fresh');
+    runtime.dispose();
+  });
+
+  it('a new comment by the profile\'s author bumps ideaCount on the next call (memo invalidates)', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+
+    const authorSk = generateSecretKey();
+    const authorPk = getPublicKey(authorSk);
+    expect(runtime.getProfile(authorPk).ideaCount).toBe(0);
+
+    store.save(finalizeEvent({kind: Kind.Comment, created_at: 950, tags: [], content: 'idea'}, authorSk));
+    expect(runtime.getProfile(authorPk).ideaCount).toBe(1);
+    runtime.dispose();
+  });
+
+  it('the viewer\'s own display-name/gradient change (identity bump, no store event) invalidates their memoized profile', async () => {
+    const runtime = newRuntime();
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    const me = runtime.getSnapshot().currentUserPubkey!;
+
+    expect(runtime.getProfile(me).name).toBeUndefined();
+    await runtime.setMyDisplayName('Husam'); // no feed-kind store event — only _identityVersion bumps
+    expect(runtime.getProfile(me).name).toBe('Husam'); // memo invalidated by the identityVersion bump
+    runtime.dispose();
+  });
+
+  it('switching communities clears the per-pubkey profile memo (no stale cross-community posts)', async () => {
+    const secure = new InMemorySecureStorage();
+    const stores = new Map<string, EventStore>();
+    const makeStore = async (cid: string | null): Promise<EventStore> => {
+      const key = cid ?? '__none__';
+      let s = stores.get(key);
+      if (!s) {
+        s = new InMemoryEventStore();
+        stores.set(key, s);
+      }
+      return s;
+    };
+    const store = new SwappableEventStore(new InMemoryEventStore());
+    const runtime = new AppRuntime({
+      secureStorage: secure,
+      store,
+      createStore: makeStore,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+
+    const RELAY_A = `ws://${'d'.repeat(56)}.onion`;
+    const RELAY_B = `ws://${'e'.repeat(56)}.onion`;
+    const sessionFor = async (relayUrl: string): Promise<Session> => {
+      const {enrollment} = await Enrollment.begin({relayUrl, issuerPublicKey: 'aXNz'}, new MockBlindRsa(), 'STIQ-TEST-0001');
+      const result = await enrollment.complete('stiq:cred-resp:1;AQIDBA==');
+      if (!result.ok) throw new Error('enrollment failed in setup');
+      return result.session;
+    };
+
+    await runtime.completeEnrollment(await sessionFor(RELAY_A), '1234', '9999');
+    await runtime.submitPin('1234');
+    const authorSk = generateSecretKey();
+    const authorPk = getPublicKey(authorSk);
+    const storeA = stores.get(communityId(RELAY_A))!;
+    storeA.save(finalizeEvent({kind: Kind.Post, created_at: 900, tags: [], content: 'in-A'}, authorSk));
+    // Warm the memo for authorPk while community A is active.
+    expect(runtime.getProfile(authorPk).posts.map(p => p.content)).toContain('in-A');
+
+    // Join community B (additive — a new identity slot + its own store). This switches to B.
+    await runtime.completeEnrollment(await sessionFor(RELAY_B), '1234', '');
+    await runtime.submitPin('1234');
+    // SAME pubkey key, different community: the memo must NOT leak A's cached posts forward.
+    expect(runtime.getProfile(authorPk).posts).toEqual([]);
+
+    // Switch back to A: its posts are freshly (and correctly) recomputed.
+    await runtime.switchCommunity(communityId(RELAY_A));
+    expect(runtime.getProfile(authorPk).posts.map(p => p.content)).toContain('in-A');
+    runtime.dispose();
+  });
+});
+
+// ── getIdentity: the thin name+gradient+npub lookup introduced alongside getProfile's memo — never
+//    computes posts/ideaCount, and is keyed only on _identityVersion (no feed/moderation dependency).
+describe('AppRuntime.getIdentity — thin name/gradient lookup', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  it('mirrors getProfile\'s name + gradient without posts/ideaCount, and updates on an identity bump', async () => {
+    const runtime = newRuntime();
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    const me = runtime.getSnapshot().currentUserPubkey!;
+
+    // No name yet (enrollment auto-claims a gradient but never a name) — matches getProfile.
+    const before = runtime.getIdentity(me);
+    expect(before.pubkey).toBe(me);
+    expect(before.npub).toBe(nip19.npubEncode(me));
+    expect(before.name).toBeUndefined();
+    expect(before).toEqual({pubkey: me, npub: nip19.npubEncode(me), gradient: runtime.getProfile(me).gradient});
+
+    await runtime.setMyDisplayName('Husam'); // identity bump, no store event
+    const identity = runtime.getIdentity(me);
+    expect(identity.name).toBe('Husam'); // memo invalidated by the identityVersion bump
+    expect(runtime.getProfile(me).name).toBe(identity.name); // same source of truth as getProfile
     runtime.dispose();
   });
 });

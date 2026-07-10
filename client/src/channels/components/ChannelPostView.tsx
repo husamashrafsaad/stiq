@@ -17,7 +17,7 @@ import type {Event} from 'nostr-tools/pure';
 import type {CommentNode} from '../../feed/thread';
 import {countComments} from '../../feed/thread';
 import type {NostrEventSummary} from '../../ui/NostrLinkPreview';
-import type {GradientSpec} from '../../media/gradient';
+import {decodeGradient, type GradientSpec} from '../../media/gradient';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {BackButton} from '../../ui/BackButton';
 import {decodeNameHeader} from '../../profile/displayName';
@@ -28,6 +28,7 @@ import {MessageBody, ReactionChips, npubFor, shortNpub} from './primitives';
 import {relTime} from '../../ui/relTime';
 import {promotedFeedId} from '../promote';
 import {tallyEmojiReactions, type EmojiTally} from '../reactions';
+import {resolveAuthor} from '../../blind/identity';
 
 function relativeTime(ts: number): string {
   return relTime(ts, 'ago');
@@ -88,10 +89,16 @@ function Comment({
   getAuthorGradient,
 }: CommentItemProps): React.JSX.Element {
   const [expanded, setExpanded] = useState(false);
-  const pubkey = node.event.pubkey;
+  // A comment may be a blind post (throwaway-signed) — resolve its real author before deriving the
+  // avatar seed/name/gradient/moderation-target, or every blind comment renders (and moderates) as
+  // its anonymous throwaway signer (bug #7; mirrors CommentThread.tsx / ThreadView.tsx).
+  const author = resolveAuthor(node.event);
+  const pubkey = author.pubkey;
   const npub = npubFor(pubkey);
-  const name = getAuthorName?.(pubkey)?.trim() || shortNpub(npub, 12, 4);
-  const gradient = getAuthorGradient?.(pubkey);
+  const name = (author.name ?? getAuthorName?.(pubkey))?.trim() || shortNpub(npub, 12, 4);
+  // author.gradient is the raw attestation wire form (a string) — decode it to the same
+  // GradientSpec shape getAuthorGradient returns before handing it to GradientAvatar.
+  const gradient = (author.gradient ? decodeGradient(author.gradient) : undefined) ?? getAuthorGradient?.(pubkey);
   const isAuthor = pubkey === postAuthor;
   const text = decodeNameHeader(node.event.content).text;
   const childCount = node.children.length;

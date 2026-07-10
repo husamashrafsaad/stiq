@@ -746,6 +746,32 @@ export class AppRuntime {
   /** Per-group derived (folded + hidden-filtered, PRE-decryption) message list, keyed on kinds + id. */
   private readonly _groupMsgCache = new Map<string, {ver: number; visible: Event[]}>();
 
+  /**
+   * getProfile() memo, per pubkey (adversarial-review fix: getProfile is called from render hot
+   * paths — a DM/comment/channel-list row per render — and was unconditionally re-scanning the
+   * WHOLE visible feed (`.items.filter(authorPubkey===pubkey)`) AND the whole raw comment+post store
+   * (`ideaCountFor`, two full un-indexed kind buckets, `resolveAuthorPubkey` per event) on EVERY
+   * call. Keyed on the SAME composite `_cachedBuildFeed` uses (feedVer/moderatorsKey/myPubkey/
+   * autoKey/identityVersion — see `autoModKeyFor`) plus `_mutedVersion` (visibleFeed's own extra
+   * invalidation layer: a locally-muted author's own posts drop out of their profile too). A hit
+   * skips buildProfile + the feed filter pass + ideaCountFor's scans entirely — one Map lookup.
+   */
+  private readonly _profileCache = new Map<
+    string,
+    {feedVer: number; moderatorsKey: string; myPubkey: string | undefined; autoKey: string; identityVersion: number; mutedVer: number; profile: Profile}
+  >();
+  /**
+   * getIdentity() memo, per pubkey — a thin name+gradient+npub lookup for render-hot callers that
+   * never need Profile's posts/ideaCount (see getIdentity's doc comment). Keyed only on
+   * `_identityVersion` + myPubkey: every name/gradient change (self-edit, cross-device adoption, or
+   * a peer's learned identity) bumps `_identityVersion` (see learnNameFromContent/setMyDisplayName/
+   * setMyGradient), so no feed/moderation dependency is needed here.
+   */
+  private readonly _identityCache = new Map<
+    string,
+    {identityVersion: number; myPubkey: string | undefined; identity: {pubkey: string; npub: string; name?: string; gradient?: GradientSpec}}
+  >();
+
   // ── Local, device-only feed author mute (Fix 1) ────────────────────────────────────────────────
   // "Mute this author" from a feed/comment ⋯ menu hides that author's posts + comments on THIS
   // device only. It is PURELY LOCAL: muteAuthor/unmuteAuthor touch only this in-memory set +
@@ -803,6 +829,20 @@ export class AppRuntime {
    * STORE-READ set only; it must never feed the feed REQ (that would stream every member's mute list).
    */
   private static readonly FEED_KINDS: readonly number[] = FEED_STORE_READ_KINDS;
+
+  /**
+   * Kinds getProfile's memo (adversarial-review fix — see its doc comment) self-invalidates on:
+   * FEED_KINDS (posts/ideaCount/moderation, exactly what visibleFeed/ideaCountFor read) PLUS the two
+   * kinds buildProfile itself reads that FEED_KINDS omits — Metadata/kind-0 (legacy; nothing in this
+   * app publishes it today, kept for forward-safety) and LiveActivity/30311 (a profile's OWNED
+   * channels — deliberately excluded from FEED_KINDS since buildFeed doesn't render channel
+   * definitions from the store scan, but buildProfile does read them per-author).
+   */
+  private static readonly PROFILE_KINDS: readonly number[] = [
+    Kind.Metadata,
+    Kind.LiveActivity,
+    ...AppRuntime.FEED_KINDS,
+  ];
 
   /**
    * Kinds getChannelMessages self-invalidates on (channel broadcasts, space settings, owner/mod
@@ -2315,15 +2355,27 @@ export class AppRuntime {
    * cache miss → immediate recompute. Actions that write non-feed-kind events (e.g. group chat,
    * channel subscription) don't need a feed recompute and correctly get a cache hit.
    */
-  private _cachedBuildFeed(moderators: readonly string[], overlay?: ModerationOverlay): Feed {
-    // Auto-moderation config: posts the organizer's rules auto-hide are dropped from the feed.
-    // The rule signature is part of the cache key so a policy change re-runs the build (the
-    // posts themselves bump feedVer; the rules don't, so they need their own key component).
+  /**
+   * Auto-moderation cache-key component: posts the organizer's rules auto-hide are dropped from the
+   * feed, and the rule signature is part of the caller's cache key so a policy change re-runs the
+   * build (the posts themselves bump feedVer; a rule/ban change alone doesn't, since it rides an
+   * AppData/30078 doc, not a FEED_KINDS event — so it needs its own key component). Shared by
+   * `_cachedBuildFeed` (needs the derived `autoCfg` too) and getProfile's memo (only needs `autoKey`,
+   * to detect a reshuffle of visibleFeed's posts without re-deriving `autoCfg` a second time).
+   */
+  private autoModKeyFor(
+    moderators: readonly string[],
+  ): {autoCfg: {postRules: PostRules; postRulesAt: number; bannedAuthors: Set<string>}; autoKey: string} {
     const nowSec = Math.floor(Date.now() / 1000);
     const banned = this.cachedBannedSet(moderators, nowSec);
     const autoCfg = {postRules: this.postRules, postRulesAt: this.postRulesAt, bannedAuthors: banned};
     const r = this.postRules;
     const autoKey = `${this.postRulesAt}|${r.note.max}|${r.note.labelRequired}|${r.article.max}|${r.article.labelRequired}|${[...banned].sort().join(',')}`;
+    return {autoCfg, autoKey};
+  }
+
+  private _cachedBuildFeed(moderators: readonly string[], overlay?: ModerationOverlay): Feed {
+    const {autoCfg, autoKey} = this.autoModKeyFor(moderators);
     // POSTS-FIRST (A2): the first heavy feed build skips the kind-7 reaction bucketing (the largest
     // bucket) so the structural feed paints without warming/parsing every cached reaction; a scored
     // follow-up pass then recomputes and re-emits. Once that pass has run (_feedScored), every build
@@ -3059,27 +3111,100 @@ export class AppRuntime {
     return count;
   }
 
+  /**
+   * Build (or reuse a cached) Profile for `pubkey`: metadata + owned channels (buildProfile) overlaid
+   * with the locally-known name/gradient, plus posts + ideaCount resolved through the SAME
+   * blind-attribution-aware, moderation-filtered path every other view renders through (visibleFeed) —
+   * never a raw `{authors:[pubkey]}` store query, since a blind post's real author lives in its
+   * encrypted attribution, not `event.pubkey`.
+   *
+   * MEMOIZED per pubkey (adversarial-review fix): getProfile is invoked from render hot paths —
+   * InboxList's getPeerName/getPeerGradient per DM row, ThreadView/LogPostView/comment attribution per
+   * comment node, channel-list rows, ConversationView's peer gradient — once per row per render, all
+   * funneling through the single `onGetProfile` prop (App.tsx → this method). Unmemoized, EVERY call
+   * re-ran the full `.items.filter(authorPubkey===pubkey)` pass over the whole visible feed AND
+   * `ideaCountFor`'s two full un-indexed kind-bucket scans (all kind-1 + all kind-1111, `resolveAuthorPubkey`
+   * per event) — so a single identity bump re-rendering those lists cost O(rows × community-size) per
+   * frame. The memo is keyed on the exact composite `_cachedBuildFeed` uses to decide whether
+   * visibleFeed's returned posts could have changed (feedVer/moderatorsKey/myPubkey/autoKey/
+   * identityVersion — see `autoModKeyFor`) plus `_mutedVersion` (visibleFeed's own extra invalidation
+   * layer) and PROFILE_KINDS (adds Metadata/LiveActivity, which FEED_KINDS omits but buildProfile
+   * reads). A hit costs one Map lookup; a miss recomputes exactly what the unmemoized code did.
+   *
+   * Hot callers only ever need name+gradient (never posts/ideaCount) — see getIdentity() for a
+   * lighter-weight lookup. It is not yet wired to those call sites: they route through this single
+   * `onGetProfile` prop today, and this memo alone already removes the per-row store-scan cost;
+   * migrating them to a dedicated `onGetIdentity` prop is a follow-up (those call sites live in
+   * MainScreen.tsx/CommentItem.tsx/ConversationView.tsx, outside this file's ownership this wave).
+   */
   getProfile(pubkey: string): Profile {
+    const moderators = this.moderatorNpubs();
+    const moderatorsKey = this.moderatorsKeyOf(moderators);
+    const {autoKey} = this.autoModKeyFor(moderators);
+    const feedVer = this.storeVersionOf(AppRuntime.PROFILE_KINDS);
+    const identityVersion = this._identityVersion;
+    const mutedVer = this._mutedVersion;
+    const myPubkey = this.myPubkey;
+
+    if (feedVer !== undefined) {
+      const cached = this._profileCache.get(pubkey);
+      if (
+        cached &&
+        cached.feedVer === feedVer &&
+        cached.moderatorsKey === moderatorsKey &&
+        cached.myPubkey === myPubkey &&
+        cached.autoKey === autoKey &&
+        cached.identityVersion === identityVersion &&
+        cached.mutedVer === mutedVer
+      ) {
+        return cached.profile;
+      }
+    }
+
     const profile = buildProfile(this.deps.store, pubkey);
     // Overlay the locally-known display name (own name for self, learned name for others).
     // Never sourced from the relay.
-    const localName =
-      pubkey === this.myPubkey
-        ? this.displayNames.getMyName()
-        : this.displayNames.nameFor(pubkey);
+    const localName = pubkey === myPubkey ? this.displayNames.getMyName() : this.displayNames.nameFor(pubkey);
     const gradient = this.gradientFor(pubkey);
     // Posts + idea count (#8): resolved from the feed, not buildProfile's raw store query — a blind
     // post's real author lives in its encrypted attribution, not event.pubkey. Reuses the SAME
     // moderation path every other view renders through (visibleFeed), not a second, subtly
     // different filter; a hidden post stays hidden here too, even to its own author (today's
     // single-visibility model).
-    const moderators = this.moderatorNpubs();
     const posts = this.visibleFeed(moderators, this.cachedOverlay(moderators)).items.filter(
       i => i.authorPubkey === pubkey,
     );
     const ideaCount = this.ideaCountFor(pubkey);
     const overlaid = {...profile, posts, ideaCount, ...(localName ? {name: localName} : {})};
-    return gradient ? {...overlaid, gradient} : overlaid;
+    const result = gradient ? {...overlaid, gradient} : overlaid;
+
+    if (feedVer !== undefined) {
+      this._profileCache.set(pubkey, {feedVer, moderatorsKey, myPubkey, autoKey, identityVersion, mutedVer, profile: result});
+    }
+    return result;
+  }
+
+  /**
+   * Lightweight identity-only lookup (name + gradient + npub) for render-hot callers that never need
+   * Profile's posts/ideaCount — introduced alongside getProfile's memo (see its doc comment) as the
+   * cheaper alternative those call sites should migrate to; it skips buildProfile + visibleFeed +
+   * ideaCountFor entirely, not just memoizes them. Keyed only on `_identityVersion` + myPubkey: every
+   * name/gradient change (self-edit, cross-device adoption, or a peer's learned identity) bumps
+   * `_identityVersion` (learnNameFromContent/setMyDisplayName/setMyGradient), so unlike getProfile's
+   * memo this needs no feed/moderation dependency at all.
+   */
+  getIdentity(pubkey: string): {pubkey: string; npub: string; name?: string; gradient?: GradientSpec} {
+    const identityVersion = this._identityVersion;
+    const myPubkey = this.myPubkey;
+    const cached = this._identityCache.get(pubkey);
+    if (cached && cached.identityVersion === identityVersion && cached.myPubkey === myPubkey) {
+      return cached.identity;
+    }
+    const name = pubkey === myPubkey ? this.displayNames.getMyName() : this.displayNames.nameFor(pubkey);
+    const gradient = this.gradientFor(pubkey);
+    const identity = {pubkey, npub: nip19.npubEncode(pubkey), ...(name ? {name} : {}), ...(gradient ? {gradient} : {})};
+    this._identityCache.set(pubkey, {identityVersion, myPubkey, identity});
+    return identity;
   }
 
   /** The viewer's own (editable, relay-blind) display name. */
@@ -4607,6 +4732,8 @@ export class AppRuntime {
     this._scoreCache = undefined;
     this._channelMsgCache.clear();
     this._groupMsgCache.clear();
+    this._profileCache.clear(); // no stale posts/ideaCount/name/gradient from the outgoing community
+    this._identityCache.clear();
     clearItemCache();
     this._spaceKeyCache.clear();
     this._spaceEpoch.clear();

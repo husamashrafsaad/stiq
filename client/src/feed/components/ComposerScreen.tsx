@@ -35,6 +35,7 @@ import {
   View,
 } from 'react-native';
 import * as nip19 from 'nostr-tools/nip19';
+import {withNostrScheme} from '../../channels/savedEmbeds';
 import {colors, radius} from '../../ui/theme';
 import {paragraphAlign} from '../../ui/textDirection';
 import {GradientAvatar} from '../../ui/GradientAvatar';
@@ -424,7 +425,7 @@ export function ComposerScreen({
   const insertSavedEmbed = (postId: string): void => {
     let uri: string;
     try {
-      uri = `nostr:${nip19.neventEncode({id: postId})}`;
+      uri = withNostrScheme(nip19.neventEncode({id: postId}));
     } catch {
       setSavedPickerOpen(false);
       return;
