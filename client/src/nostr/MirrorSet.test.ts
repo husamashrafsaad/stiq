@@ -455,6 +455,166 @@ describe('MirrorSet', () => {
       jest.useRealTimers();
     }
   });
+
+  // ── MF-4: a connected-but-never-syncing (stall-withhold) primary can never satisfy isSynced(), so
+  //    promotion must still fire on the first RECENT secondary delta once the startup deadline elapses.
+  it('promotes on a recent secondary delta even though the primary never syncs (never-synced path)', () => {
+    jest.useFakeTimers();
+    try {
+      const primarySocket = new FakeRelaySocket();
+      const store = new InMemoryEventStore();
+      const {createSocket, socketsFor, callCount} = trackedCreateSocket();
+      const secondarySpec: MirrorSpec = {url: 'wss://mirror1.onion'};
+      const withheldEvents: Array<{withholdingUrl: string; promotedUrl: string | null}> = [];
+      const mirrors = new MirrorSet(primarySocket, store, {
+        primaryOptions: {kinds: [1]}, // no negentropy → no window boundary → every delta is a candidate
+        createSocket,
+        secondaryMirrors: [secondarySpec],
+        primaryUrl: 'wss://primary.onion',
+        secondaryConnectDelayMs: 5,
+        secondaryStartDeadlineMs: 20,
+        onWithholding: info => withheldEvents.push(info),
+      });
+
+      primarySocket.simulateOpen(); // connected...
+      // ...but the primary NEVER emits EOSE — isSynced() stays false forever (the stall-withhold case).
+      // Advance past the 20ms deadline so the nested index-0 connect (delay 0, scheduled AT t=20) also
+      // fires within the same run's remaining budget.
+      jest.advanceTimersByTime(25); // deadline fires → primaryNeverSynced + staggered connect (index 0)
+      const secondarySocket = socketsFor(secondarySpec.url)[0]!;
+      secondarySocket.simulateOpen(); // empty plan → syncs → resyncFeed() under a fresh sub
+      const resyncSubId = (JSON.parse(secondarySocket.sent[0]!) as [string, string, unknown])[1];
+
+      const withheld = makePost('recent, withheld by a never-syncing primary', 1500);
+      secondarySocket.emitEvent(resyncSubId, withheld);
+
+      // Promotion happened WITHOUT primary.isSynced() — the whole point of the never-synced path.
+      expect(mirrors.isSynced()).toBe(false); // still not synced on the primary side
+      expect(callCount(secondarySpec.url)).toBe(2);
+      expect(withheldEvents).toEqual([
+        {withholdingUrl: 'wss://primary.onion', promotedUrl: secondarySpec.url},
+      ]);
+
+      mirrors.close();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  // ── MF-5a: a full-horizon secondary legitimately BACK-FILLS older history below the primary's live
+  //    window; that older delta is union-ingested but must NOT be misread as withholding. Only a delta
+  //    at/after the window promotes (and marks the mirror known-good, MF-1). ─────────────────────────
+  it('does not promote (or capture) on OLDER-history back-fill, but does on a recent delta', () => {
+    jest.useFakeTimers();
+    try {
+      const primarySocket = new FakeRelaySocket();
+      const store = new InMemoryEventStore();
+      const {createSocket, socketsFor, callCount} = trackedCreateSocket();
+      const secondarySpec: MirrorSpec = {url: 'wss://mirror1.onion'};
+      const withheldEvents: unknown[] = [];
+      const observedGood: MirrorSpec[] = [];
+      const received: string[] = [];
+      const mirrors = new MirrorSet(primarySocket, store, {
+        primaryOptions: {
+          plan: () => [],
+          // The primary's live/high-water window starts at 1000 — anything older is back-fill.
+          negentropy: primaryNegentropy(store, () => ({kinds: FEED_KINDS, since: 1000})),
+        },
+        createSocket,
+        // A live sub so the secondary can deliver events directly (its own negentropy stays half-open).
+        secondaryPlan: () => [{subId: 'recon', filter: {kinds: [1]}}],
+        secondaryMirrors: [secondarySpec],
+        primaryUrl: 'wss://primary.onion',
+        secondaryConnectDelayMs: 5,
+        secondaryStartDeadlineMs: 20,
+        onWithholding: info => withheldEvents.push(info),
+        onMirrorObservedGood: spec => observedGood.push(spec),
+      });
+      mirrors.onEvent(e => received.push(e.id));
+
+      // Primary never connects → never syncs → deadline starts the secondary (promotion is maximally
+      // enabled via the never-synced path, so a non-promotion here is purely the recency gate). Advance
+      // past the 20ms deadline so the nested index-0 connect (delay 0) fires in the same run.
+      jest.advanceTimersByTime(25);
+      const secondarySocket = socketsFor(secondarySpec.url)[0]!;
+      secondarySocket.simulateOpen();
+
+      // OLDER than the window (created_at 900 < since 1000): union-ingested, but NOT a withholding signal.
+      const backfill = makePost('older back-fill', 900);
+      secondarySocket.emitEvent('recon', backfill);
+      expect(received).toContain(backfill.id); // union-of-reads still delivered it
+      expect(callCount(secondarySpec.url)).toBe(1); // no promotion
+      expect(withheldEvents).toEqual([]);
+      expect(observedGood).toEqual([]); // and NOT captured as known-good
+
+      // AT/after the window (created_at 1500 >= since 1000): a real recent delta → capture + promote.
+      const recent = makePost('recent, withheld', 1500);
+      secondarySocket.emitEvent('recon', recent);
+      expect(observedGood).toEqual([secondarySpec]); // MF-1 capture fires for the honest mirror
+      expect(callCount(secondarySpec.url)).toBe(2); // promoted
+      expect(withheldEvents).toEqual([
+        {withholdingUrl: 'wss://primary.onion', promotedUrl: secondarySpec.url},
+      ]);
+
+      mirrors.close();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  // ── MF-5b: during the connect window after a promotion (the promoted socket hasn't opened, so
+  //    promotedEntry.connected is still false), a second secondary also holding a delta must NOT fire
+  //    its own promotion — the synchronous promotionPending flag guards it. ──────────────────────────
+  it('does not double-promote during the connect window when a second secondary also has a delta', () => {
+    jest.useFakeTimers();
+    try {
+      const primarySocket = new FakeRelaySocket();
+      const store = new InMemoryEventStore();
+      const {createSocket, socketsFor, callCount} = trackedCreateSocket();
+      const specA: MirrorSpec = {url: 'wss://mirrorA.onion'};
+      const specB: MirrorSpec = {url: 'wss://mirrorB.onion'};
+      const withheldEvents: Array<{withholdingUrl: string; promotedUrl: string | null}> = [];
+      const mirrors = new MirrorSet(primarySocket, store, {
+        primaryOptions: {kinds: [1]},
+        createSocket,
+        secondaryMirrors: [specA, specB],
+        primaryUrl: 'wss://primary.onion',
+        secondaryConnectDelayMs: 5,
+        onWithholding: info => withheldEvents.push(info),
+      });
+
+      primarySocket.simulateOpen();
+      primarySocket.emitEose('feed'); // primary synced
+      jest.advanceTimersByTime(5); // connect A (delay 0) and B (delay 5)
+      const socketA = socketsFor(specA.url)[0]!;
+      const socketB = socketsFor(specB.url)[0]!;
+      socketA.simulateOpen();
+      socketB.simulateOpen();
+      const subA = (JSON.parse(socketA.sent[0]!) as [string, string, unknown])[1];
+      const subB = (JSON.parse(socketB.sent[0]!) as [string, string, unknown])[1];
+
+      // A delivers first → A is promoted; its promoted socket has NOT opened yet (promotionPending set).
+      socketA.emitEvent(subA, makePost('withheld via A', 900));
+      expect(callCount(specA.url)).toBe(2); // A: initial + promoted rebuild
+
+      // B delivers DURING that connect window → must be blocked; only ONE promotion total.
+      socketB.emitEvent(subB, makePost('withheld via B', 901));
+      expect(callCount(specB.url)).toBe(1); // B never promoted
+      expect(withheldEvents).toEqual([
+        {withholdingUrl: 'wss://primary.onion', promotedUrl: specA.url},
+      ]);
+
+      // Once A's promoted socket opens, promotionPending clears; the steady-state guard then keeps the
+      // now-connected promoted mirror as the single live role.
+      socketsFor(specA.url)[1]!.simulateOpen();
+      socketB.emitEvent(subB, makePost('another via B', 902));
+      expect(callCount(specB.url)).toBe(1); // still not promoted (promotedEntry connected)
+
+      mirrors.close();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });
 
 describe('fullHorizonNegentropy', () => {

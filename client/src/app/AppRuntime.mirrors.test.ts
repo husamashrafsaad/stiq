@@ -165,4 +165,36 @@ describe('live stiq:mirrors adoption + org-config watermark', () => {
     expect(runtime.activeSecondaryMirrors(RELAY)).toEqual([{url: MIRROR, onionAuthKey: null}]);
     runtime.dispose();
   });
+
+  // ── MF-1: recordKnownGoodMirror is the missing PRODUCER for the un-evictable mirror tier. A mirror
+  //    the transport has SEEN serve honest content is captured into mirrorsKnownGood, which
+  //    effectiveMirrors unions and no org `stiq:mirrors` de-list can retract. ────────────────────────
+  it('a known-good mirror survives an org de-list (mirrorsKnownGood is un-evictable)', async () => {
+    const {runtime, mirrorCalls} = newRuntime();
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(community()), '1234', '9999');
+
+    // Org publishes a mirror; the device adopts it into mirrorsOrg.
+    runtime.handleIncomingEvent(mirrorsDoc([{url: MIRROR}], 1000));
+    await flushMicrotasks();
+    expect(runtime.activeSecondaryMirrors(RELAY)).toEqual([{url: MIRROR, onionAuthKey: null}]);
+
+    // The MirrorSet observes it serving honest content (promotion / confirmed withholding-delta) and
+    // captures it as known-good — the un-evictable tier.
+    runtime.recordKnownGoodMirror({url: MIRROR, onionAuthKey: null});
+    await flushMicrotasks();
+    // Re-capturing the same host is a no-op (deduped by onion host).
+    runtime.recordKnownGoodMirror({url: `${MIRROR}/`, onionAuthKey: null});
+    await flushMicrotasks();
+
+    // Org now publishes a NEWER, EMPTY stiq:mirrors — a de-list attempt. mirrorsOrg is cleared...
+    runtime.handleIncomingEvent(mirrorsDoc([], 2000));
+    await flushMicrotasks();
+
+    // ...but the mirror the device trusts stays: the org cannot retract a known-good mirror.
+    expect(runtime.activeSecondaryMirrors(RELAY)).toEqual([{url: MIRROR, onionAuthKey: null}]);
+    // The live transport was re-pushed the surviving set on the de-list (not an empty one).
+    expect(mirrorCalls.at(-1)).toEqual([{url: MIRROR, onionAuthKey: null}]);
+    runtime.dispose();
+  });
 });

@@ -993,6 +993,11 @@ function App(): React.JSX.Element {
         // afterwards via forceRelayReconnectRef (see handleSwitchCommunity).
         onRelayTeardown: async () => {
           suppressReconnect = true;
+          // close() tears down ALL secondary mirror children (Tor circuits + reconcile/reconnect
+          // timers) as well as the primary — without it, orphaned secondaries keep ingesting into the
+          // shared store, which the runtime swaps in place to the NEW community's DB (cross-community
+          // contamination). suppressReconnect guards the induced onRelayDown; double-close is harmless.
+          try { relay?.close(); } catch { /* ignore */ }
           if (activeSocket) {
             try { activeSocket.close(); } catch { /* ignore */ }
           }
@@ -1470,6 +1475,11 @@ function App(): React.JSX.Element {
               clearTimeout(dataWatchdog);
               dataWatchdog = undefined;
             }
+            // Tear down secondary mirror children too (their Tor circuits + reconcile/reconnect timers
+            // outlive a primary-only `relay = null`, leaking circuits on every reconnect bounce and, on
+            // a switch, ingesting into the swapped-in store). close() on the already-closing primary
+            // socket is harmless.
+            try { relay?.close(); } catch { /* ignore */ }
             relay = null;
             activeSocket = null;
             // Stop any pending background token top-up: it would open a socket to a dead/old relay.
@@ -1614,6 +1624,11 @@ function App(): React.JSX.Element {
               const a = deriveOnionAuth(spec.url, spec.onionAuthKey ?? undefined);
               return a === null ? true : manager.isOnionAuthActive(a);
             },
+            // Known-good capture (MF-1): a mirror this device has SEEN serve honest community content
+            // (promoted, or delivered a confirmed recent withholding-delta) is upserted into the
+            // active community's un-evictable `mirrorsKnownGood` tier, so a later org `stiq:mirrors`
+            // de-list can never retract a mirror that already defeated a withholding primary.
+            onMirrorObservedGood: spec => runtime.recordKnownGoodMirror(spec),
           });
           // A live onion circuit is proven by EITHER a delivered EVENT or an EOSE. EOSE means the
           // relay accepted our subscription and finished its (possibly EMPTY) backlog — which is a

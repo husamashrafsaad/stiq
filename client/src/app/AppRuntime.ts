@@ -1716,6 +1716,40 @@ export class AppRuntime {
   }
 
   /**
+   * Known-good mirror capture (P2 synthesis §1.2 / MF-1) — the PRODUCER the un-evictable mirror tier
+   * was missing. MirrorSet calls this (via App.tsx's `onMirrorObservedGood`) with a secondary this
+   * device has SEEN serve valid community content: promoted to primary, or delivering a confirmed
+   * recent FEED_KINDS delta a withholding primary should have served. We upsert its spec into the
+   * ACTIVE community's `mirrorsKnownGood` — a tier {@link effectiveMirrors} unions and the org can
+   * NEVER drop (a `stiq:mirrors` doc only ever replaces `mirrorsOrg`, and `upsert`'s absent-stays-
+   * absent guard forbids erasure). So once trusted, no org de-list can retract this mirror: the whole
+   * point of the fix. Deduped by onion host (re-observing the same mirror is a no-op). Updates the
+   * in-memory cache synchronously so a subsequent `activeSecondaryMirrors()` reflects it at once, then
+   * persists against the FRESHEST stored record so a racing org-config/switch write isn't clobbered.
+   * Fire-and-forget; a storage hiccup just means it's re-captured on the next confirmed delta.
+   */
+  recordKnownGoodMirror(spec: MirrorSpec): void {
+    const cached = this.activeCommunity;
+    if (!this.communities || !cached) return;
+    const host = onionHostOf(spec.url) ?? spec.url.trim().toLowerCase();
+    const hasHost = (list: RelayEntry[] | undefined): boolean =>
+      (list ?? []).some(m => (onionHostOf(m.url) ?? m.url.trim().toLowerCase()) === host);
+    if (hasHost(cached.mirrorsKnownGood)) return; // already trusted — no-op
+    const entry: RelayEntry = {url: spec.url, onionAuthKey: spec.onionAuthKey ?? null};
+    // Synchronous cache update so effectiveMirrors/activeSecondaryMirrors see it immediately (and a
+    // later org de-list recomputes to a set that still contains it).
+    this.activeCommunity = {...cached, mirrorsKnownGood: [...(cached.mirrorsKnownGood ?? []), entry]};
+    // Durable persist against the latest stored record for THIS community only.
+    void this.communities.active().then(active => {
+      if (!active || active.id !== cached.id || hasHost(active.mirrorsKnownGood)) return;
+      void this.communities?.upsert({
+        ...active,
+        mirrorsKnownGood: [...(active.mirrorsKnownGood ?? []), entry],
+      });
+    });
+  }
+
+  /**
    * The negotiated relay capabilities (what the relay actually enforces). Always defined: returns
    * the constant-derived fallback before the first successful NIP-11 fetch, or if the relay
    * advertises no stiq-capabilities block, so callers never special-case "unknown". Refreshed once
@@ -5422,8 +5456,13 @@ export class AppRuntime {
       // it. This in-memory watermark is session-only; `stiq:mirrors` additionally checks the
       // DURABLE `mirrorsOrgAt` field inside applyOrgConfig, since that specific d-tag must stay
       // rollback-safe across a restart too.
+      // Key the watermark by (organizer pubkey | d), NOT d alone: this map is session-lived and
+      // NOT cleared on community switch, so a d-tag watermark set while viewing one community must
+      // not gate another community's organizer for the same d. kind-30078 created_at is self-signed
+      // and unvalidated, so a foreign (or future-dated) community could otherwise freeze this one's
+      // live governance for the whole session — a cross-tenant DoS.
       if (d !== undefined) {
-        const prevAt = this._orgConfigAt.get(d);
+        const prevAt = this._orgConfigAt.get(`${event.pubkey}|${d}`);
         if (prevAt !== undefined && prevAt > event.created_at) {
           return;
         }
@@ -5434,7 +5473,7 @@ export class AppRuntime {
         // BEFORE applyOrgConfig let a MALFORMED doc carrying a high created_at (applyOrgConfig → null,
         // nothing applied) still bump the watermark and then permanently BLOCK a later legitimate doc
         // whose (lower but still-newer-than-the-last-good) created_at now trips the rollback guard.
-        if (d !== undefined) this._orgConfigAt.set(d, event.created_at);
+        if (d !== undefined) this._orgConfigAt.set(`${event.pubkey}|${d}`, event.created_at);
         void this.communities?.active().then(active => {
           if (active) void this.communities?.upsert({...active, ...patch});
         });

@@ -99,6 +99,16 @@ export interface MirrorSetOptions {
   primaryUrl?: string;
   /** UX hook fired when the primary is flagged withholding (a secondary contributed feed deltas). */
   onWithholding?: (info: {withholdingUrl: string; promotedUrl: string | null}) => void;
+  /**
+   * Known-good capture (synthesis §1.2 / MF-1). Fired with a secondary's {@link MirrorSpec} the moment
+   * that secondary is CONFIRMED honest — it delivered a RECENT FEED_KINDS delta the primary's live sub
+   * should have served (see {@link isRecentWithholdingDelta}); this is also the point any promotion is
+   * triggered, so a promoted mirror is always captured too. The host upserts the spec into the active
+   * community's structurally-un-evictable `mirrorsKnownGood` tier so a later org `stiq:mirrors` de-list
+   * can never retract a mirror this device has SEEN serve valid community content. Absent → no capture
+   * (N=1 / tests): known-good stays empty and the fix is inert, byte-identical to before.
+   */
+  onMirrorObservedGood?: (spec: MirrorSpec) => void;
 }
 
 const DEFAULT_SECONDARY_CONNECT_DELAY_MS = 2_500;
@@ -130,8 +140,9 @@ export function fullHorizonNegentropy(
   limit: number,
 ): NegentropySyncOptions {
   const fullHorizon = (): ReqFilter => {
-    const resolved = typeof base.filter === 'function' ? base.filter() : base.filter;
-    const {since: _since, ...rest} = resolved;
+    // Strip the primary's incremental `since` — secondaries reconcile the full display horizon.
+    const rest: ReqFilter = {...(typeof base.filter === 'function' ? base.filter() : base.filter)};
+    delete rest.since;
     return {...rest, kinds: rest.kinds ?? [...feedKinds], limit: rest.limit ?? limit};
   };
   return {...base, filter: fullHorizon, fallbackFilter: fullHorizon};
@@ -226,6 +237,25 @@ export class MirrorSet {
   private secondaryMirrors: readonly MirrorSpec[];
   /** The secondary (if any) currently running the full live plan after a withholding promotion. */
   private promotedEntry: ChildEntry | null = null;
+  /**
+   * A promotion has been triggered and its full-live-plan child has NOT yet opened its socket (MF-5b).
+   * Set SYNCHRONOUSLY in {@link promoteSecondary} — independent of `promotedEntry.connected`, which
+   * stays false for the seconds until the promoted Tor socket opens — and checked first in
+   * {@link onWithholdingSignal} so that during that connect window a second (or third) secondary also
+   * holding a delta cannot each fire its own promotion, orphaning extra full-plan firehoses with no
+   * demote path. Cleared when the promoted socket opens or on its teardown/close.
+   */
+  private promotionPending = false;
+  /**
+   * The startup deadline fired before the primary ever synced (MF-4): a connected-but-never-syncing
+   * (stall-withholding) primary can't produce `primary.client.isSynced() === true`, so promotion —
+   * gated on that in {@link onWithholdingSignal} — would be unreachable and withheld posts would only
+   * surface on the slow periodic reconcile. Once set, a RECENT secondary delta may promote WITHOUT the
+   * isSynced() precondition. False-promoting an honest-but-slow primary here is harmless (the promoted
+   * child just dedups; a user pin still backstops a preferred relay). Never cleared once set — a
+   * primary that later syncs simply re-enables the normal isSynced() path alongside this one.
+   */
+  private primaryNeverSynced = false;
 
   private secondariesStarted = false;
   private aggregateSynced = false;
@@ -299,6 +329,9 @@ export class MirrorSet {
     }
     this.startupDeadlineTimer = setTimeout(() => {
       this.startupDeadlineTimer = undefined;
+      // The primary never synced by the deadline (MF-4): treat it as withholding so a RECENT secondary
+      // delta can promote past it even though isSynced() will never become true.
+      this.primaryNeverSynced = true;
       this.startSecondaries();
     }, this.secondaryStartDeadlineMs);
     unref(this.startupDeadlineTimer);
@@ -425,6 +458,7 @@ export class MirrorSet {
     }
     this.secondaries = [];
     this.promotedEntry = null;
+    this.promotionPending = false;
     for (const unsub of this.primary.unsubs) unsub();
     this.primary.unsubs = [];
     this.primary.client.close(); // -> primarySocket.close() -> the caller's own onClose (onRelayDown)
@@ -453,13 +487,45 @@ export class MirrorSet {
   }
 
   /** Forward every child's newly-stored event once (store.has dedup already guarantees "once per id"
-   * across the whole MirrorSet), then — for a reconcile-only secondary only — attribute a FEED_KINDS
-   * delivery as evidence the primary withheld it. */
+   * across the whole MirrorSet), then — for a reconcile-only secondary only — attribute a RECENT
+   * FEED_KINDS delivery as evidence the primary withheld it. */
   private handleChildEvent(entry: ChildEntry, event: Event): void {
     for (const cb of this.eventListeners) cb(event);
     if (this.closed || entry.isPrimary || entry.isPromoted) return;
     if (!this.feedKinds.includes(event.kind)) return;
+    // MF-5a: a full-horizon secondary legitimately BACK-FILLS older history the primary's incremental
+    // live window never covered (interrupted sync, the 2000-event cap, cross-mirror divergence). That
+    // older delta is union-ingested above (correctness unaffected) but must NOT be misread as
+    // censorship — only a RECENT delta, one the connected primary should have delivered live, counts as
+    // a withholding signal. Gating here (not merely inside onWithholdingSignal) also spares the fan-out
+    // reconcile storm an ordinary history back-fill would otherwise trigger.
+    if (!this.isRecentWithholdingDelta(event)) return;
+    // MF-1: this secondary just served a recent FEED_KINDS event the primary didn't — it is a
+    // CONFIRMED-honest mirror. Capture it as known-good (the host makes it structurally un-evictable)
+    // BEFORE any promotion decision, so even a pinned/unpromotable primary still records the honest
+    // mirror. Promotion (below) only ever follows this point, so a promoted mirror is captured too.
+    if (entry.spec) this.opts.onMirrorObservedGood?.(entry.spec);
     this.onWithholdingSignal(entry);
+  }
+
+  /** The primary's current live/high-water window start — the `since` its negentropy filter resolves
+   *  to — or undefined when the primary runs no negentropy or is on a cold (no-`since`) full reconcile.
+   *  Pure read of the option's filter (does NOT touch the primary's live NIP-77 session). */
+  private primaryWindowSince(): number | undefined {
+    const neg = this.opts.primaryOptions.negentropy;
+    if (!neg) return undefined;
+    const resolved = typeof neg.filter === 'function' ? neg.filter() : neg.filter;
+    return resolved.since;
+  }
+
+  /** True when `event` falls at/after the primary's live/high-water window (MF-5a) — a RECENT event a
+   *  connected primary should have delivered live, so a secondary serving it as new-to-store is real
+   *  withholding evidence. With no window boundary (cold cache / no negentropy) recency can't be judged,
+   *  so treat it as a candidate; the promotion gate (isSynced / never-synced) still bounds false
+   *  positives and a mis-promotion is only a harmless dedup'd duplicate. */
+  private isRecentWithholdingDelta(event: Event): boolean {
+    const since = this.primaryWindowSince();
+    return since === undefined || event.created_at >= since;
   }
 
   private handleChildSynced(entry: ChildEntry): void {
@@ -532,6 +598,12 @@ export class MirrorSet {
     const wantHosts = new Set(specs.map(s => hostKey(s.url)));
     // Drop children no longer listed (teardownEntry marks torndown so onClose won't auto-reconnect).
     for (const entry of [...this.secondaries]) {
+      // MF-1 belt-and-suspenders: NEVER tear down the currently-promoted (live) mirror even if a fresh
+      // org `stiq:mirrors` list omits its host. A mirror we promoted is one we've SEEN serve honest
+      // content; the org must not be able to retract it via a de-list. (It is also being captured into
+      // the un-evictable mirrorsKnownGood tier, so the recomputed spec set normally still contains it —
+      // this guards the window before that capture round-trips through storage.)
+      if (entry === this.promotedEntry) continue;
       if (!wantHosts.has(hostKey(entry.url))) this.teardownEntry(entry);
     }
     // Connect newcomers not already represented by an existing child (by host) and loadable now.
@@ -590,6 +662,9 @@ export class MirrorSet {
     socket.onOpen(() => {
       entry.connected = true;
       entry.failureStreak = 0;
+      // MF-5b: the promoted child is now live — the promotion has settled, so re-open onWithholdingSignal
+      // (the steady-state `promotedEntry?.connected` guard takes over from here).
+      if (entry === this.promotedEntry) this.promotionPending = false;
     });
     socket.onClose(() => {
       entry.connected = false;
@@ -598,6 +673,14 @@ export class MirrorSet {
       if (entry.reconcileTimer) {
         clearInterval(entry.reconcileTimer);
         entry.reconcileTimer = undefined;
+      }
+      // Minor (MF-5b): if the CLOSING child was the promoted live one, release the promotion bookkeeping
+      // (mirror teardownEntry) so a stale promotedEntry pointer / stuck pending flag can't block a later
+      // failover promotion. It auto-reconnects below (isPromoted preserved) and re-registers as the
+      // promoted entry on the next connectSecondary.
+      if (entry === this.promotedEntry) {
+        this.promotedEntry = null;
+        this.promotionPending = false;
       }
       if (entry.torndown || this.closed) return; // deliberate teardown — no auto-reconnect
       entry.failureStreak++;
@@ -622,7 +705,10 @@ export class MirrorSet {
     }
     const idx = this.secondaries.indexOf(entry);
     if (idx >= 0) this.secondaries.splice(idx, 1);
-    if (this.promotedEntry === entry) this.promotedEntry = null;
+    if (this.promotedEntry === entry) {
+      this.promotedEntry = null;
+      this.promotionPending = false; // MF-5b: tearing down the promoted entry clears its in-flight flag
+    }
     for (const unsub of entry.unsubs) unsub();
     entry.unsubs = [];
     try {
@@ -651,8 +737,14 @@ export class MirrorSet {
         void other.client.resyncFeed();
       }
     }
+    // MF-5b: a promotion is already in flight (its child hasn't opened yet). Bail so the connect
+    // window can't fan out multiple promotions that overwrite `promotedEntry` and orphan firehoses.
+    if (this.promotionPending) return;
     if (this.promotedEntry?.connected) return;
-    if (!this.primary.client.isSynced()) return;
+    // MF-4: the normal gate requires a synced primary, but a connected-but-never-syncing primary
+    // (deadline fired → primaryNeverSynced) is exactly the stall-withhold case we MUST route around,
+    // so allow promotion on a recent delta without isSynced() once that flag is set.
+    if (!this.primary.client.isSynced() && !this.primaryNeverSynced) return;
     if (this.isPrimaryPinned()) return;
     this.promoteSecondary(secondary);
   }
@@ -660,6 +752,10 @@ export class MirrorSet {
   private promoteSecondary(secondary: ChildEntry): void {
     const spec = secondary.spec;
     if (!spec) return;
+    // MF-5b: mark the promotion in flight SYNCHRONOUSLY, before the new socket exists, so any other
+    // secondary delta arriving before that socket opens is bailed in onWithholdingSignal. Cleared when
+    // the promoted socket opens (connectSecondary.onOpen) or on its teardown/close.
+    this.promotionPending = true;
     const promotedUrl = spec.url;
     this.teardownEntry(secondary);
     this.connectSecondary(spec, this.opts.primaryOptions, true);
