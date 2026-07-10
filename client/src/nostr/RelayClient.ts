@@ -714,8 +714,10 @@ export class RelayClient {
     this.clearNegentropy(); // drop any half-open session from a previous connection
     this.clearPagedBackfills();
     const subIds = subs.map(s => s.subId);
-    // With NIP-77 enabled the feed is reconciled on `negSubId` (the injected plan omits the
-    // feed sub); that session still counts toward "synced" so onSynced waits for it.
+    // With NIP-77 enabled, a SEPARATE reconciliation session runs concurrently on `negSubId` —
+    // the injected plan's live 'feed' REQ (subscriptionPlan.ts) is NOT omitted; it keeps streaming
+    // new events on its own subId the whole time. `negSubId` still counts toward "synced" so
+    // onSynced waits for it too.
     const useNeg = this.negOptions != null;
     const all = useNeg ? [...subIds, this.negSubId] : subIds;
     this.knownSubIds = new Set(all);

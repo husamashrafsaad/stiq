@@ -2,14 +2,22 @@
  * Subscription planning — turns the local cache state into the set of REQ filters the
  * client opens on each (re)connect. Two goals beyond "get the events":
  *
- *  1. Incremental sync (speed + less server load): ask only for events `since` the cache
- *     high-water mark, so a warm cache replays nothing it already holds. A cold cache falls
- *     back to a bounded `limit` instead (COLD_FEED_LIMIT — newest-first). This `feed` subscription
- *     is ALWAYS open: a Nostr REQ with a `since`/`limit` returns its initial page and then STAYS
- *     OPEN, streaming every new matching event as it's published — that live tail is the feed's
- *     only delivery mechanism, so it must never be omitted. An optional NIP-77 reconciliation
- *     (RelayClient's `negentropy` option, gated by config's NEGENTROPY_SYNC) runs ADDITIONALLY on
- *     a warm cache, on its OWN subId, purely as a gap-repair pass — never in place of this sub.
+ *  1. The standing live feed REQ is LIMIT-ONLY, never `since`-bounded (see {@link buildLiveFeedFilter}).
+ *     khatru (the relay this client targets) applies the REQ filter's `since` to EVERY
+ *     live-broadcast event, not just the initial stored-event page (khatru's listener.go applies
+ *     go-nostr filter matching uniformly) — so a since-bounded standing REQ would silently DROP
+ *     newly-published events whose `created_at` happens to fall below the connect-time `since`:
+ *     back-dated blind posts (created_at fuzzed backward — see blindPost.ts), a resent/delayed
+ *     post, or ordinary clock skew. A Nostr REQ with a `since`/`limit` returns its initial page and
+ *     then STAYS OPEN, streaming every new matching event as it's published — that live tail is the
+ *     feed's only delivery mechanism, so it must never be omitted, and it must never risk dropping
+ *     a live event by carrying a `since`. Incremental catch-up (asking only for what a warm cache
+ *     is missing) still happens — via {@link buildFeedFilter} — but ONLY in the NIP-77
+ *     reconciliation / gap-repair pass and in `requestOlder` scroll-back, where a `since`/`until`
+ *     window is applied to a ONE-SHOT historical query, not to a subscription that stays open for
+ *     future broadcasts. An optional NIP-77 reconciliation (RelayClient's `negentropy` option,
+ *     gated by config's NEGENTROPY_SYNC) runs ADDITIONALLY on a warm cache, on its OWN subId,
+ *     purely as a gap-repair pass — never in place of the live `feed` sub.
  *
  *  2. Identity-scoped privacy (PLAN.md §4): several subscriptions are inherently tied to the
  *     member's real npub — the DM inbox (gift wraps, kind 1059, tagged `#p == me`), the NIP-51
@@ -236,9 +244,12 @@ export function decoyPool(store: EventStore, exclude: string | undefined): strin
 }
 
 /**
- * The legacy incremental feed filter: ask only for events `since` the cache high-water mark, or
- * a bounded `limit` on a cold cache. Shared by the plan and the NIP-77 fallback so they can't
- * drift apart.
+ * The historical/incremental feed filter: ask only for events `since` the cache high-water mark,
+ * or a bounded `limit` on a cold cache. This is NOT used for the standing live feed REQ (see
+ * {@link buildLiveFeedFilter} for why) — it now serves only ONE-SHOT historical queries: the
+ * NIP-77 reconciliation window/fallback filter (RelayClient) and getItems' recent-delta window
+ * (App.tsx), where a `since` bound is safe because the query terminates rather than staying open
+ * for future broadcasts.
  */
 export function buildFeedFilter(
   store: EventStore,
@@ -253,6 +264,30 @@ export function buildFeedFilter(
     filter.limit = feedLimit;
   }
   return filter;
+}
+
+/**
+ * The standing LIVE feed REQ filter — deliberately LIMIT-ONLY, never `since`-bounded.
+ *
+ * WHY: khatru (the relay this client targets) applies the REQ filter's `since` to every
+ * live-broadcast event, not only the initial backlog page it replays on subscribe (listener.go
+ * runs the same go-nostr filter.go matching for both) — so a `since` on this subscription would
+ * silently DROP any newly-published event whose `created_at` falls below the connect-time
+ * `since`. That happens more than in theory:
+ *   - blind posts intentionally back-date `created_at` by up to BLIND_TS_BUCKET_SECONDS
+ *     (see blindPost.ts) as a timing-correlation defense;
+ *   - a post can be resent/delayed (queued while offline, retried after a failed publish);
+ *   - ordinary clock skew between the poster's device and the relay.
+ * Any of these can land a live, brand-new event at a `created_at` under `since`, and khatru would
+ * never forward it to this connection — a silent drop, not a delay, since the REQ stays open and
+ * won't re-offer it later.
+ *
+ * Time-windowing (incremental `since` / bounded scroll-back `until`) still exists — it belongs
+ * ONLY to the NIP-77 gap-repair pass and `requestOlder` history paging (both one-shot historical
+ * queries, not a subscription kept open for future events). See {@link buildFeedFilter} for that.
+ */
+export function buildLiveFeedFilter(feedLimit = DEFAULT_FEED_LIMIT): ReqFilter {
+  return {kinds: FEED_KINDS, limit: feedLimit};
 }
 
 /**
@@ -307,11 +342,12 @@ export function buildCoverSet(
 }
 
 /**
- * Build a plan with a single incremental (or cold-bounded) feed subscription plus, when enrolled,
- * a DM subscription that is either scoped+decoyed (warm, enough members known) or an unscoped
- * firehose (cold, can't camouflage yet). The feed sub is ALWAYS present — it is both the initial
- * sync and the live delivery tail (see the module doc); a caller wanting NIP-77 gap-repair layers
- * that on separately via RelayClient's `negentropy` option (its own subId, never this one).
+ * Build a plan with a single limit-only standing feed subscription (see {@link buildLiveFeedFilter}
+ * for why it carries no `since`) plus, when enrolled, a DM subscription that is either
+ * scoped+decoyed (warm, enough members known) or an unscoped firehose (cold, can't camouflage
+ * yet). The feed sub is ALWAYS present — it is both the initial sync and the live delivery tail
+ * (see the module doc); a caller wanting incremental time-windowed gap-repair layers that on
+ * separately via RelayClient's `negentropy` option (its own subId, never this one).
  */
 export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPlan {
   const overlap = opts.overlapSeconds ?? DEFAULT_OVERLAP_SECONDS;
@@ -378,13 +414,17 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
       warnKindDrift(SUBSCRIBED_KINDS, opts.getAllowedKinds(), 'feed-plan', warnedPlanKinds);
     }
 
-    // 1. Feed: the standing live REQ — incremental `since` when warm, or a bounded `limit`
-    //    (newest-first) on a cold cache. ALWAYS present: this is the ONLY delivery mechanism for
-    //    posts/comments/channel messages/reactions reaching other members (the REQ stays open and
-    //    streams new matches after its initial page). A warm-cache NIP-77 reconciliation, when
-    //    enabled, runs as a SEPARATE gap-repair pass on its own subId (see RelayClient) — it never
-    //    replaces this sub.
-    subs.push({subId: 'feed', filter: buildFeedFilter(opts.store, overlap, feedLimit)});
+    // 1. Feed: the standing live REQ — LIMIT-ONLY (newest-first), deliberately NEVER `since`-bounded.
+    //    khatru applies the REQ filter's `since` to every live-broadcast event, not just the
+    //    initial page, so a `since` here would silently drop newly-published events whose
+    //    created_at falls below it (back-dated blind posts, delayed/resent posts, clock skew —
+    //    see buildLiveFeedFilter's doc comment). ALWAYS present: this is the ONLY delivery
+    //    mechanism for posts/comments/channel messages/reactions reaching other members (the REQ
+    //    stays open and streams new matches after its initial page). Time-windowing (incremental
+    //    `since`) is NOT applied here — it lives only in the NIP-77 gap-repair pass
+    //    (buildFeedFilter, its own subId, see RelayClient) and in requestOlder scroll-back, both
+    //    one-shot historical queries rather than a subscription kept open for future events.
+    subs.push({subId: 'feed', filter: buildLiveFeedFilter(feedLimit)});
 
     // 2/3/3b. Identity-scoped subs (DM inbox, self-lists, space-key deliveries) — only when we know
     //   who we are. Each would otherwise reveal the member's real npub to the relay on the SAME

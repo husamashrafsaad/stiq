@@ -2,6 +2,8 @@ import {finalizeEvent, generateSecretKey, getPublicKey, type Event} from 'nostr-
 import {InMemoryEventStore} from './store';
 import {Kind} from './events';
 import {
+  buildFeedFilter,
+  buildLiveFeedFilter,
   createFeedAndDmPlan,
   decoyPool,
   groupChatSince,
@@ -170,12 +172,35 @@ describe('createFeedAndDmPlan', () => {
     expect(subs).toEqual([{subId: 'feed', filter: {kinds: FEED_KINDS, limit: 50}}]);
   });
 
-  it('warm cache: feed sub uses incremental since', () => {
+  it('warm cache: feed sub stays limit-only, never `since`-bounded, even with a recent high-water mark', () => {
     const store = new InMemoryEventStore();
     store.save(postBy(generateSecretKey(), 10_000));
     const plan = createFeedAndDmPlan({store, getMyPubkey: () => undefined, overlapSeconds: 300});
     const feed = plan().find(s => s.subId === 'feed')!;
-    expect(feed.filter).toEqual({kinds: FEED_KINDS, since: 9_700});
+    // The standing live REQ must never carry a `since`: khatru applies it to live-broadcast
+    // events too, so a since-bounded live tail would silently drop back-dated blind posts,
+    // delayed/resent posts, or clock-skewed events whose created_at falls below it.
+    expect(feed.filter).toEqual({kinds: FEED_KINDS, limit: 50});
+  });
+
+  it('feed sub is limit-only regardless of how high the cached high-water mark is', () => {
+    const store = new InMemoryEventStore();
+    // A much larger high-water mark than any plausible overlap — if the feed sub derived
+    // `since` from it, this would produce a `since` far in the future relative to now.
+    store.save(postBy(generateSecretKey(), 9_999_999));
+    const plan = createFeedAndDmPlan({store, getMyPubkey: () => undefined, overlapSeconds: 1});
+    const feed = plan().find(s => s.subId === 'feed')!;
+    expect(feed.filter).toEqual({kinds: FEED_KINDS, limit: 50});
+    expect(feed.filter.since).toBeUndefined();
+  });
+
+  it('buildFeedFilter (negentropy/backfill only) still applies since on a warm cache', () => {
+    // buildFeedFilter is no longer used for the live feed sub, but it remains the
+    // one-shot historical window for the NIP-77 reconciliation/fallback and getItems'
+    // recent-delta window (App.tsx) — those queries terminate, so a `since` is safe there.
+    const store = new InMemoryEventStore();
+    store.save(postBy(generateSecretKey(), 10_000));
+    expect(buildFeedFilter(store, 300)).toEqual({kinds: FEED_KINDS, since: 9_700});
   });
 
   it('enrolled but too few members: DM history stays private and is delivered in bounded pages', () => {
@@ -390,6 +415,18 @@ describe('createFeedAndDmPlan', () => {
     const store = new InMemoryEventStore();
     const subs = createFeedAndDmPlan({store, getMyPubkey: () => undefined})();
     expect(subs.find(s => s.subId === 'self-profile')).toBeUndefined();
+  });
+});
+
+describe('buildLiveFeedFilter', () => {
+  it('is always limit-only, defaulting to COLD_FEED_LIMIT (50)', () => {
+    expect(buildLiveFeedFilter()).toEqual({kinds: FEED_KINDS, limit: 50});
+  });
+
+  it('honors a custom feedLimit and never adds a since', () => {
+    const filter = buildLiveFeedFilter(500);
+    expect(filter).toEqual({kinds: FEED_KINDS, limit: 500});
+    expect(filter.since).toBeUndefined();
   });
 });
 

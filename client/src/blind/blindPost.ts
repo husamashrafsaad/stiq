@@ -31,15 +31,16 @@ import {TAG_ATTR, TAG_SIG, TAG_TOKEN, TAG_ENC, ENC_NIP44, TAG_KE} from './protoc
  * The emitted timestamp is the input quantized DOWN to a `BUCKET`-second boundary plus a uniform
  * CSPRNG offset within that bucket, then CLAMPED so it never exceeds `nowSeconds` (M4). Clamping
  * keeps the shift strictly BACKWARD: without it, an offset near a bucket boundary can push the stamp
- * up to ~BUCKET-1 seconds into the FUTURE, which distorts feed ordering, risks rejection by relays
- * enforcing created_at ≤ now, and — because the feed's incremental `since` carries no blind-fuzz
- * margin — can drop a fresh post below `since` on reconnect. The result's sub-bucket position stays
- * independent of the true second; resolution is coarsened to `BUCKET` and the exact second destroyed.
+ * up to ~BUCKET-1 seconds into the FUTURE, which distorts feed ordering and risks rejection by
+ * relays enforcing created_at ≤ now. The result's sub-bucket position stays independent of the true
+ * second; resolution is coarsened to `BUCKET` and the exact second destroyed.
  *
- * BUCKET is deliberately < the feed subscription's default overlap (DEFAULT_OVERLAP_SECONDS = 300 in
- * subscriptionPlan.ts): the maximum backward shift is < BUCKET, so a reader whose incremental `since`
- * = high-water − overlap can never skip a freshly-posted blind event whose timestamp landed slightly
- * in the past. Keep BUCKET below that overlap if either value changes.
+ * BUCKET is purely a feed-ordering / relay-hygiene bound now: the standing live feed REQ is
+ * limit-only and carries no `since` (subscriptionPlan.ts's buildLiveFeedFilter — khatru applies a
+ * REQ's `since` to live-broadcast events too, so the live tail can never risk dropping a fresh,
+ * back-dated blind post below a since window it doesn't have). BUCKET is no longer coupled to any
+ * feed overlap/since value; it only needs to keep the clamp's backward shift small enough that feed
+ * ordering still reads as roughly-chronological.
  */
 const BLIND_TS_BUCKET_SECONDS = 180;
 
@@ -48,8 +49,9 @@ function fuzzBlindCreatedAt(nowSeconds: number): number {
   const b = randomBytes(4);
   const r = ((b[0]! << 24) | (b[1]! << 16) | (b[2]! << 8) | b[3]!) >>> 0;
   // Clamp to `nowSeconds` so the fuzz is strictly backward-only (M4): near a bucket boundary the raw
-  // `bucketStart + offset` can exceed now by up to BUCKET-1s. The max backward shift stays < BUCKET
-  // (< the 300s feed overlap), so no fresh blind post falls below the reader's incremental `since`.
+  // `bucketStart + offset` can exceed now by up to BUCKET-1s. The max backward shift stays < BUCKET,
+  // keeping feed ordering sane and created_at ≤ now for relay hygiene — this is no longer coupled to
+  // any feed `since`/overlap value (the live feed REQ is limit-only, see subscriptionPlan.ts).
   return Math.min(nowSeconds, bucketStart + (r % BLIND_TS_BUCKET_SECONDS));
 }
 
