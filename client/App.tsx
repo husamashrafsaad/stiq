@@ -100,16 +100,26 @@ import {SafeLinkHost} from './src/ui/SafeWebView';
 import {listInstalledBrowsers} from './src/browser/browserData';
 import {setLinkChecker} from './src/safebrowsing/service';
 import {checkUrl} from './src/safebrowsing/check';
-import {setNotificationProvider} from './src/notifications/notifications';
+import {
+  setNotificationProvider,
+  encodeNavTarget,
+  decodeNavTarget,
+  type NavTarget,
+} from './src/notifications/notifications';
+import {DEFAULT_PREFS, type NotificationPrefs} from './src/notifications/prefs';
 
 // @notifee/react-native requires its native module to be compiled into the APK. Guard the
 // import so the app launches (with notifications silently disabled) when the native module
 // is absent (e.g. APKs built before notifee was added to the native build).
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let notifee: any = null;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let NotifeeEventType: any = null;
 try {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
-  notifee = require('@notifee/react-native').default;
+  const notifeeModule = require('@notifee/react-native');
+  notifee = notifeeModule.default;
+  NotifeeEventType = notifeeModule.EventType;
 } catch { /* native module not linked — notifications are a no-op */ }
 
 function tryCreateSecureStorage(): SecureStorage | null {
@@ -141,6 +151,7 @@ const INITIAL: AppSnapshot = {
   inbox: [],
   channels: [],
   subscribedChannelIds: [],
+  notifUnread: false,
   groups: [],
   currentUserPubkey: null,
   isModerator: false,
@@ -222,6 +233,10 @@ function App(): React.JSX.Element {
   // A member "Report" opens the same reason sheet so reports use the organizer's reason buckets.
   const [pendingReport, setPendingReport] = useState<{postId: string; authorPubkey: string} | null>(null);
   const [incomingJoinCode, setIncomingJoinCode] = useState<string | null>(null);
+  // A tap on a delivered notification routes here (foreground/background live taps, or a
+  // cold-start launch via notifee.getInitialNotification — see the setup effect below). Mirrors
+  // the incomingJoinCode/onJoinCodeConsumed consumed-signal pattern.
+  const [pendingNav, setPendingNav] = useState<NavTarget | null>(null);
   // True while "Join another community" is running the onboarding flow in ADD mode over the live
   // app (the user is already enrolled; this is additive — a new identity slot + community).
   const [addCommunityMode, setAddCommunityMode] = useState(false);
@@ -414,6 +429,12 @@ function App(): React.JSX.Element {
         pendingDeepLink = url;
       }
     };
+
+    // A cold-start launch from tapping a notification (app was killed) arrives via
+    // notifee.getInitialNotification() below, before runtime hydration has happened. Queue it the
+    // same way as a cold-start deep link and replay it in the SAME post-init spot (see
+    // attemptInit()'s finally handler) so navigation only fires once the feed/runtime is ready.
+    let pendingColdNav: NavTarget | null = null;
 
     // Bounds runtime.init(): none of its internal awaits (SQLCipher open, keystore reads,
     // per-community DB migrate) carry their own timeout, so a corrupt/locked per-community DB can
@@ -1608,8 +1629,38 @@ function App(): React.JSX.Element {
         void notifee.createChannel({id: 'dm', name: 'Direct Messages'});
         void notifee.createChannel({id: 'channel', name: 'Channel Broadcasts'});
         void notifee.createChannel({id: 'comment', name: 'Comment Replies'});
-        setNotificationProvider(async (title: string, body: string, channelId: string) => {
-          await notifee.displayNotification({title, body, android: {channelId, pressAction: {id: 'default'}}});
+        // Titles are title-only (product lock — never body/npub/event content). The tap target
+        // is embedded as a flat string-map data payload (encodeNavTarget) so a later tap can
+        // route back to the right screen without the payload ever carrying message content.
+        setNotificationProvider(async (title, channelId, target) => {
+          await notifee.displayNotification({
+            title,
+            android: {channelId, pressAction: {id: 'default'}},
+            data: encodeNavTarget(target),
+          });
+        });
+
+        // Foreground/background taps: notifee delivers the press event with the same data
+        // payload we embedded above. Decode it back into a NavTarget and hand it to MainScreen via
+        // the pendingNav prop; navigateToNotification there reuses the existing DM/channel/post
+        // open primitives.
+        const handleNotifeePress = ({type, detail}: {type: number; detail?: {notification?: {data?: unknown}}}): void => {
+          if (NotifeeEventType && type === NotifeeEventType.PRESS) {
+            const t = decodeNavTarget(detail?.notification?.data);
+            if (t) setPendingNav(t);
+          }
+        };
+        cleanups.push(notifee.onForegroundEvent(handleNotifeePress));
+        notifee.onBackgroundEvent(async (event: {type: number; detail?: {notification?: {data?: unknown}}}) => {
+          handleNotifeePress(event);
+        });
+
+        // Cold start: the app was killed and relaunched by tapping a notification. Queue the
+        // decoded target the same way as a cold-start deep link — it is replayed once runtime
+        // hydration genuinely completes (see attemptInit()'s finally handler below), never before.
+        void notifee.getInitialNotification?.().then((init: {notification?: {data?: unknown}} | null) => {
+          const t = decodeNavTarget(init?.notification?.data);
+          if (t) pendingColdNav = t;
         });
       }
 
@@ -1662,6 +1713,11 @@ function App(): React.JSX.Element {
               const url = pendingDeepLink;
               pendingDeepLink = null;
               handleDeepLink(url);
+            }
+            if (pendingColdNav) {
+              const t = pendingColdNav;
+              pendingColdNav = null;
+              setPendingNav(t);
             }
             setInitTimedOut(false);
             setHydrated(true);
@@ -1839,6 +1895,13 @@ function App(): React.JSX.Element {
       sendReasons={snapshot.sendReasons}
       incomingJoinCode={incomingJoinCode}
       onJoinCodeConsumed={() => setIncomingJoinCode(null)}
+      pendingNav={pendingNav}
+      onPendingNavHandled={() => setPendingNav(null)}
+      notifUnread={snapshot.notifUnread}
+      onGetNotifications={() => runtimeRef.current?.deriveNotifications() ?? []}
+      onGetNotificationPrefs={() => runtimeRef.current?.getNotificationPrefs() ?? DEFAULT_PREFS}
+      onSetNotificationPrefs={(p: NotificationPrefs) => { void runtimeRef.current?.setNotificationPrefs(p); }}
+      onNotificationsOpened={() => { void runtimeRef.current?.markNotificationsOpened(); }}
       onAutoExchange={(community, inviteCode) =>
         exchangeFnRef.current?.(community, inviteCode) ??
         Promise.resolve({ok: false, error: 'Tor is not ready yet — try again in a moment'})
