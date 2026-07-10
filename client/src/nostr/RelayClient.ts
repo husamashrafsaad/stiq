@@ -25,16 +25,23 @@ import type {RelaySocket} from './socket';
 import type {EventStore} from './store';
 import {TAG_TOKEN} from '../blind/protocol';
 import {log} from '../util/log';
+import {OLDER_PAGE_LIMIT} from '../config';
 
 /**
- * NIP-77 set-reconciliation for the feed, an alternative to the incremental-`since` REQ. When
- * provided, the feed is synced by reconciling against the relay and fetching only the missing
- * ids (a bandwidth win over Tor) — and the injected `plan` must OMIT the feed sub. Any error
- * (NEG-ERR, a relay without NIP-77, a parse failure, or timeout) silently falls back to a
- * normal feed REQ built from `fallbackFilter`, so this can never regress existing sync.
+ * NIP-77 set-reconciliation for the feed, run as a SUPPLEMENTAL gap-repair pass on a warm cache
+ * (fetching only the missing-id delta — a bandwidth win over Tor), alongside — never instead of —
+ * the standing live feed REQ. The two sessions run on DISTINCT subIds (this one defaults to
+ * `feed-neg`) so their EVENT/EOSE/pendingSubs bookkeeping never collides with the live REQ's
+ * `feed` subId. Any error (NEG-ERR, a relay without NIP-77, a parse failure, or timeout) silently
+ * falls back to a normal feed REQ (on this SAME subId) built from `fallbackFilter`, so this can
+ * never regress existing sync — it only ever adds coverage on top of the live REQ.
  */
 export interface NegentropySyncOptions {
-  /** Sub id for the reconciliation session and its fallback REQ. Defaults to 'feed'. */
+  /**
+   * Sub id for the reconciliation session and its fallback REQ. Defaults to 'feed-neg' — kept
+   * distinct from the live feed REQ's 'feed' subId (subscriptionPlan.ts) on purpose, so the two
+   * concurrent sessions' EVENT/EOSE/pendingSubs bookkeeping can never collide.
+   */
   subId?: string;
   /**
    * Filter describing the feed window to reconcile. A factory is preferred so a cold cache can
@@ -356,6 +363,9 @@ export class RelayClient {
   private pendingSubs = new Set<string>();
   /** Root/page sub ids point to their shared historical pagination state. */
   private readonly pagedSubs = new Map<string, PagedBackfillState>();
+  /** requestOlder's in-flight guard: surface `subKey` -> the subId currently paging it. */
+  private readonly olderPageInFlight = new Map<string, string>();
+  private olderPageSeq = 0;
   private synced = false;
 
   // ── NIP-77 feed reconciliation (optional; falls back to a normal feed REQ on any error) ──
@@ -398,7 +408,7 @@ export class RelayClient {
       Math.trunc(options.inboundTimeSliceMs ?? DEFAULT_INBOUND_TIME_SLICE_MS),
     );
     this.negOptions = options.negentropy;
-    this.negSubId = options.negentropy?.subId ?? 'feed';
+    this.negSubId = options.negentropy?.subId ?? 'feed-neg';
     this.negTimeoutMs = options.negentropy?.timeoutMs ?? 30_000;
     this.socket.onOpen(() => this.sendSubscribe());
     this.socket.onMessage(data => this.receiveMessage(data));
@@ -660,6 +670,44 @@ export class RelayClient {
     }
   }
 
+  /**
+   * On-demand, one-shot older-history page shared by the feed/channel/group surfaces (bug #3's
+   * scroll-back primitive): opens `{...filter, until, limit}` and lets ingest's `store.has(id)`
+   * dedupe (ingestEvent) absorb any overlap with what's already cached. `subKey` names the SURFACE
+   * being paged (e.g. `'feed'`, `` `channel:${coordinate}` ``, `` `group:${groupId}` ``) — while a
+   * page for that subKey is already in flight, a second call is a no-op, so a doubled
+   * onEndReached/scroll-trigger can't pile up duplicate REQs for the same surface. `filter` should
+   * carry only the surface's own scoping (kinds/authors/#h/#a/etc.) — `until`/`limit` are applied
+   * here.
+   *
+   * Reuses the `fetchSubs` bookkeeping/EOSE-cleanup machinery shared with fetchById/fetchByFilter
+   * (no new message-routing branch needed): the sub self-closes on EOSE, or after a bounded
+   * timeout if the relay never replies.
+   */
+  requestOlder(opts: {subKey: string; filter: ReqFilter; until: number; limit?: number}): void {
+    if (this.olderPageInFlight.has(opts.subKey)) return;
+    const limit = Math.max(1, Math.trunc(opts.limit ?? OLDER_PAGE_LIMIT));
+    const subId = `older:${opts.subKey}:${this.olderPageSeq++}`;
+    this.knownSubIds.add(subId);
+    this.olderPageInFlight.set(opts.subKey, subId);
+    const cleanup = (): void => {
+      if (!this.fetchSubs.delete(subId)) return;
+      this.knownSubIds.delete(subId);
+      if (this.olderPageInFlight.get(opts.subKey) === subId) {
+        this.olderPageInFlight.delete(opts.subKey);
+      }
+      try { this.socket.send(closeMessage(subId)); } catch { /* socket gone */ }
+    };
+    this.fetchSubs.set(subId, cleanup);
+    const timer = setTimeout(cleanup, 12_000);
+    (timer as {unref?: () => void}).unref?.();
+    try {
+      this.socket.send(reqMessage(subId, [{...opts.filter, until: opts.until, limit}]));
+    } catch {
+      cleanup();
+    }
+  }
+
   private sendSubscribe(): void {
     const subs = this.plan();
     this.synced = false;
@@ -885,12 +933,21 @@ export class RelayClient {
             this.startNegentropy();
           }
         } else {
-          // Legacy path: re-issue the incremental feed REQ under a fresh sub id and resolve on EOSE.
-          // Reuse defaultPlan()'s incremental filter so the resync matches the connection's own sync.
+          // Legacy path (no negentropy configured for THIS connection — either the flag is off, or
+          // the cache was cold at connect time, see the negentropy option doc): re-issue the feed
+          // REQ under a fresh sub id and resolve on EOSE. Reuse the CURRENT plan's own 'feed' sub
+          // filter — the same bounded/incremental shape the connection itself opened with (cold
+          // `limit` or warm `since`) — rather than RelayClient's generic defaultPlan()/`kinds`
+          // fallback, which an injected custom plan (e.g. the app's createFeedAndDmPlan) never
+          // configures via the `kinds`/`limit` constructor options and would otherwise resync with
+          // an unbounded, unscoped firehose REQ (this path became reachable on a cold-cache connect
+          // once negentropy started gating on warm-only — a plain `this.plan()` call is cheap and
+          // side-effect-free beyond its own memoized decoy-pool bookkeeping).
           const subId = `resync:${this.resyncSeq++}`;
           this.resyncEoseSubId = subId;
           this.knownSubIds.add(subId);
-          const filter = this.defaultPlan()[0]?.filter ?? {kinds: this.kinds};
+          const planFeed = this.plan().find(s => s.subId === 'feed')?.filter;
+          const filter = planFeed ?? this.defaultPlan()[0]?.filter ?? {kinds: this.kinds};
           this.socket.send(reqMessage(subId, [filter]));
         }
       } catch {

@@ -162,6 +162,14 @@ describe('createFeedAndDmPlan', () => {
     expect(subs).toEqual([{subId: 'feed', filter: {kinds: FEED_KINDS, limit: 500}}]);
   });
 
+  it('cold cache: the feed sub is ALWAYS present (never omitted) and defaults to COLD_FEED_LIMIT (50)', () => {
+    const store = new InMemoryEventStore();
+    const plan = createFeedAndDmPlan({store, getMyPubkey: () => undefined});
+    const subs = plan();
+    // Bug #3/#4: no `omitFeed` escape hatch exists anymore — the standing live REQ always runs.
+    expect(subs).toEqual([{subId: 'feed', filter: {kinds: FEED_KINDS, limit: 50}}]);
+  });
+
   it('warm cache: feed sub uses incremental since', () => {
     const store = new InMemoryEventStore();
     store.save(postBy(generateSecretKey(), 10_000));

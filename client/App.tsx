@@ -47,12 +47,12 @@ import type {SecureStorage} from './src/keys/keystore';
 import {RelayClient} from './src/nostr/RelayClient';
 import type {ReqFilter} from './src/nostr/protocol';
 import {relayBackoffMs, shouldRotateCircuit} from './src/nostr/reconnectBackoff';
-import {createFeedAndDmPlan, buildFeedFilter, FEED_KINDS, groupChatSince} from './src/nostr/subscriptionPlan';
+import {createFeedAndDmPlan, buildFeedFilter, highWaterSince, FEED_KINDS, groupChatSince} from './src/nostr/subscriptionPlan';
 import {createTorRelaySocket} from './src/nostr/torSocket';
 import {torFetchText} from './src/media/torHttp';
 import {getActiveCommunityKey} from './src/blind/communityKey';
 import {warmAuthorResolution} from './src/blind/identity';
-import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, RELAY_SUPPORTS_NIP29} from './src/config';
+import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, COLD_FEED_LIMIT, RELAY_SUPPORTS_NIP29} from './src/config';
 import {DEFAULT_TAG_POLICY} from './src/feed/tagPolicy';
 import {DEFAULT_LABELS} from './src/feed/labels';
 import {DEFAULT_POST_RULES} from './src/feed/postRules';
@@ -164,6 +164,7 @@ const INITIAL: AppSnapshot = {
   bookmarkedPostIds: [],
   lockedPostIds: [],
   pinnedPostIds: [],
+  storeVersions: {channels: 0, groups: 0, identity: 0},
 };
 
 /**
@@ -904,6 +905,14 @@ function App(): React.JSX.Element {
           } else {
             void runCascade();
           }
+        } else {
+          // Defensive resume: the manager reports a live connection, so don't reconnect — but a
+          // relay could have silently dropped our standing feed REQ without closing the socket,
+          // which would otherwise sit invisible until the next reconnect. The standing REQ (see
+          // startRelay) is the primary delivery mechanism; this is just a lightweight backstop, the
+          // same warm-path resync pull-to-refresh already uses (RelayClient.resyncFeed coalesces if
+          // one is already in flight, so this can never pile up redundant rounds).
+          void runtimeRef.current?.refreshFeed();
         }
       } else if (nextState === 'background') {
         // During onboarding (not yet enrolled) the user routinely backgrounds to copy the join code
@@ -1011,12 +1020,19 @@ function App(): React.JSX.Element {
           // Incremental chat resub: only pull messages/reactions newer than this group's cached
           // high-water mark (minus a 300s overlap for relay lag). Without this, every reconnect —
           // and resubscribeGroups() re-opens EVERY joined group on every reconnect — re-streamed the
-          // whole chat history of every group over Tor and re-verified each event. `since` is left
-          // off (full history) on a fresh device with no cached chat for the group. State kinds
-          // (39000-39005) are replaceable/addressable, so the relay only returns their latest.
+          // whole chat history of every group over Tor and re-verified each event. On a FRESH group
+          // (no cached chat yet) `since` is bounded instead by a `limit` (newest-first) rather than
+          // the full history — this REQ then stays open and doubles as the live delivery tail, same
+          // shape as the feed's cold path (bug #3: no more oldest-first full-history download).
+          // State kinds (39000-39005) are replaceable/addressable, so the relay only returns their
+          // latest regardless.
           const chatFilter: ReqFilter = {kinds: [9, 11, 12, 7], '#h': [groupId]};
           const since = groupChatSince(store, groupId, 300);
-          if (since !== undefined) chatFilter.since = since;
+          if (since !== undefined) {
+            chatFilter.since = since;
+          } else {
+            chatFilter.limit = COLD_FEED_LIMIT;
+          }
           relay?.subscribeScoped(`group:${groupId}`, [
             chatFilter,
             {kinds: [39000, 39001, 39002, 39003, 39004], '#d': [groupId]},
@@ -1464,13 +1480,23 @@ function App(): React.JSX.Element {
           }, RELAY_DATA_TIMEOUT_MS);
 
           socket.onClose(onRelayDown);
-          // Incremental, privacy-preserving subscription: pull the feed only since the cache
-          // high-water mark, and DMs scoped to this user with rotating decoy recipients (cover
-          // traffic) so the relay can't isolate which npub is checking its inbox.
-          // NIP-77 (feature-flagged): reconcile the feed against the relay and fetch only the
-          // missing-id delta instead of re-streaming overlapping history. The plan omits the
-          // feed sub (negentropy owns it) and any reconciliation error falls back to the legacy
-          // incremental feed REQ — so flag OFF is byte-identical to the previous behaviour.
+          // The feed subscription is a STANDING live REQ (bugs #3+#4): `since` the cache
+          // high-water mark when warm, or a bounded `limit` (newest-first, COLD_FEED_LIMIT) on a
+          // cold cache — either way the REQ stays open after its initial page and streams every
+          // new matching event as it's published, which is the ONLY way posts/comments/channel
+          // messages reach other members promptly. DMs are scoped to this user with rotating
+          // decoy recipients (cover traffic) so the relay can't isolate which npub is checking its
+          // inbox.
+          //
+          // NIP-77 (feature-flagged, warm cache only): ADDITIONALLY reconcile the feed against the
+          // relay and fetch just the missing-id delta, as a gap-repair pass layered on top of the
+          // live REQ above — never in its place. Runs on its own subId ('feed-neg', distinct from
+          // the live REQ's 'feed') so the two sessions' bookkeeping never collides. Never opened on
+          // a cold cache (the live REQ's bounded first page already covers it, and reconciling
+          // against a relay's full history from an empty local set is pointless). Any reconciliation
+          // error falls back to a legacy incremental feed REQ on the same 'feed-neg' subId — so flag
+          // OFF (or a cold cache) is byte-identical to running the live REQ alone.
+          const feedIsWarm = highWaterSince(store, FEED_KINDS, 0) !== undefined;
           relay = new RelayClient(socket, store, {
             // Native WebSocket events arrive on the old-architecture JS thread. Drain a few frames
             // per macrotask so taps/navigation can run while a first-sync backlog is being verified.
@@ -1487,15 +1513,15 @@ function App(): React.JSX.Element {
               store,
               getMyPubkey: () => runtime.getPubkey(),
               getOrganizerPubkey: () => runtime.getOrganizerPubkey(),
-              omitFeed: NEGENTROPY_SYNC,
               getAllowedKinds: () => runtime.relayCapabilities().allowedKinds,
             }),
-            negentropy: NEGENTROPY_SYNC
+            negentropy: NEGENTROPY_SYNC && feedIsWarm
               ? {
-                  subId: 'feed',
-                  // Keep NIP-77 inside the same bounded/incremental window as the legacy REQ.
-                  // The previous all-history filter defeated buildFeedFilter's cold limit and
-                  // produced a thousands-of-events first-connect delta.
+                  subId: 'feed-neg',
+                  // Keep NIP-77 inside the same incremental window as the live REQ — both derive
+                  // from buildFeedFilter, so the reconciliation covers exactly the live REQ's warm
+                  // `since` window (this branch never runs cold, so the cold `limit` shape doesn't
+                  // apply here).
                   filter: () => buildFeedFilter(store),
                   // getItems only extracts {id, created_at} from the feed buckets. This once
                   // JSON.parsed every raw feed row on every connect/pull-to-refresh, but the store

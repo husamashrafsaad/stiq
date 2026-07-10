@@ -24,12 +24,39 @@ export const ENROLL_POW_DIFFICULTY = 12;
 export const AUTO_LOCK_MS = 5 * 60_000; // 5 minutes
 
 /**
- * Feature flag: sync the feed via NIP-77 Negentropy reconciliation (pull only the missing-id
- * delta) instead of the incremental-`since` REQ. The relay advertises NIP-77; the client falls
- * back automatically to the legacy plan on any reconciliation error, so this is safe to toggle.
- * Default OFF until validated on-device (Phase B); flip to true to enable reconciled sync.
+ * Feature flag: ADDITIONALLY reconcile the feed via NIP-77 Negentropy (fetch only the missing-id
+ * delta) as a warm-cache gap-repair pass layered on top of the standing live feed REQ.
+ *
+ * The live feed REQ (subscriptionPlan's `feed` subscription) ALWAYS runs, regardless of this flag
+ * — it is the feed's primary delivery mechanism: a Nostr REQ carrying a `since`/`limit` returns its
+ * initial page and then STAYS OPEN, streaming every new matching event as it's published. This
+ * flag only gates a SEPARATE reconciliation session, opened on its own subId (`feed-neg`, distinct
+ * from the live REQ's `feed` subId so the two never share EVENT/EOSE/pendingSubs bookkeeping), run
+ * only when the cache is WARM (never on a cold cache — see COLD_FEED_LIMIT). It exists to catch
+ * anything the live REQ's window might have missed (e.g. a dropped frame across a reconnect gap).
+ * The relay advertises NIP-77; the client falls back automatically to a legacy REQ on any
+ * reconciliation error, so this is safe to toggle.
  */
 export const NEGENTROPY_SYNC = true as boolean;
+
+/**
+ * Newest-N bound applied to a standing live subscription (the feed REQ, and a fresh NIP-29 group's
+ * chat resubscription) when the local cache is COLD — i.e. we hold no cached high-water mark for
+ * that surface yet. A Nostr REQ carrying a `limit` returns the newest N events first and then
+ * STAYS OPEN, streaming anything published after — so one bounded REQ both avoids downloading a
+ * community's entire history oldest-first on a fresh device, and doubles as the live delivery tail
+ * (the same subscription is how new posts/comments/messages arrive going forward). 50 is a product
+ * choice: enough recent context on first load without a multi-minute, oldest-first backfill.
+ */
+export const COLD_FEED_LIMIT = 50;
+
+/**
+ * Page size for the on-demand, one-shot scroll-back REQ (RelayClient.requestOlder), shared by the
+ * feed/channel/group surfaces: `{...filter, until: <oldest locally-known created_at>, limit:
+ * OLDER_PAGE_LIMIT}`. Kept equal to COLD_FEED_LIMIT so a manual "load older" page is the same size
+ * as the initial cold page.
+ */
+export const OLDER_PAGE_LIMIT = 50;
 
 /**
  * Whether this build's relay supports NIP-29 relay-managed groups. Gates the "Managed group"

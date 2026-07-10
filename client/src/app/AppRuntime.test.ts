@@ -57,9 +57,14 @@ import {sealDM} from '../dm/dm';
 import {resolveScreen} from './route';
 import type {Session} from '../onboarding/enrollment';
 import {Kind} from '../nostr/events';
+import {GroupKind} from '../channels/groups';
 import {encodeGradient} from '../media/gradient';
-import {decodeGradientHeader} from '../profile/displayName';
+import {encodeIdentityHeader, decodeGradientHeader} from '../profile/displayName';
 import {buildIdentityBeacon, encodeProfilePayload, D_IDENTITY_BEACON, D_IDENTITY_PROFILE} from '../profile/identityDoc';
+import {toBlindEvent} from '../blind/blindPost';
+import {decodeCommunityKey, setActiveCommunityKey} from '../blind/communityKey';
+import {clearAuthorCache} from '../blind/identity';
+import type {Token} from '../blind/wallet';
 
 const identityHash = async (d: Uint8Array) => d;
 const community = {relayUrl: `ws://${'a'.repeat(56)}.onion`, issuerPublicKey: 'aXNz'};
@@ -311,7 +316,10 @@ describe('AppRuntime lifecycle', () => {
     const before = runtime.getSnapshot();
     const mineBefore = before.feed.items.find(i => i.content === 'my idea');
     expect(mineBefore).toBeDefined();
-    expect(mineBefore!.authorGradient).toBeUndefined(); // no gradient set yet → seed default
+    // Enrollment without a chosen gradient auto-claims a random one (#9), so this is already defined —
+    // just not yet the gradient we're about to switch to.
+    const autoClaimed = mineBefore!.authorGradient;
+    expect(autoClaimed).toBeDefined();
 
     // Changing the gradient writes NO Nostr event, so the feed-cache's version key doesn't move.
     // The identity-version counter is what forces buildFeed to re-run.
@@ -322,6 +330,35 @@ describe('AppRuntime lifecycle', () => {
     expect(after.feed).not.toBe(before.feed); // cache invalidated → fresh feed reference
     const mineAfter = after.feed.items.find(i => i.content === 'my idea');
     expect(mineAfter!.authorGradient).toEqual(grad);
+    expect(mineAfter!.authorGradient).not.toEqual(autoClaimed);
+    runtime.dispose();
+  });
+
+  // ── #9: gradient auto-claim — a user who skips choosing one at enrollment still gets a real,
+  //    claimed gradient (not the unclaimed seed fallback), so every member converges on the same one.
+  it('enrollment WITHOUT a chosen gradient auto-claims a random one, visible via gradientFor/getProfile', async () => {
+    const runtime = newRuntime();
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999'); // no gradient arg
+    await runtime.submitPin('1234');
+
+    const me = runtime.getSnapshot().currentUserPubkey!;
+    const claimed = runtime.gradientFor(me);
+    expect(claimed).toBeDefined();
+    expect(runtime.getMyGradient()).toEqual(claimed);
+    expect(runtime.getProfile(me).gradient).toEqual(claimed);
+    runtime.dispose();
+  });
+
+  it('enrollment WITH a chosen gradient still uses exactly that one (no auto-claim override)', async () => {
+    const runtime = newRuntime();
+    await runtime.init();
+    const grad = {type: 'radial' as const, angle: 180, stops: ['#111111', '#eeeeee']};
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999', grad);
+    await runtime.submitPin('1234');
+
+    const me = runtime.getSnapshot().currentUserPubkey!;
+    expect(runtime.gradientFor(me)).toEqual(grad);
     runtime.dispose();
   });
 
@@ -396,7 +433,10 @@ describe('AppRuntime lifecycle', () => {
     await runtime.submitPin('1234');
 
     expect(runtime.getMyDisplayName()).toBe('');
-    expect(runtime.getMyGradient()).toBeNull();
+    // Enrollment without a chosen gradient auto-claims a random one (#9) rather than leaving this
+    // null; the cross-device adoption below must still win over it (adopt always overwrites when a
+    // valid gradient is present in the payload, regardless of what's already locally claimed).
+    expect(runtime.getMyGradient()).not.toBeNull();
 
     // "Device B" (same key) publishes a newer encrypted profile; we adopt it across devices.
     const identity = (runtime as unknown as {identity: {buildEncryptedProfile: (p: string, at: number) => Promise<import('nostr-tools/pure').Event>}}).identity;
@@ -735,6 +775,67 @@ describe('AppRuntime getSnapshot() version-keyed derived caches', () => {
     await jest.runOnlyPendingTimersAsync();
     const after = runtime.getSnapshot().feed.items.find(i => i.id === post.id)!;
     expect(after.score).toBe(1);
+    runtime.dispose();
+  });
+
+  // ── #6: scoped invalidation signals — snapshot.storeVersions ─────────────────────────────────────
+  // MainScreen's channel/group memos can't key on `feed` (the feed's own version deliberately
+  // EXCLUDES LiveChat/LiveActivity/GroupChat — see FEED_STORE_READ_KINDS' doc comment), so these
+  // dedicated counters are what let a later wave detect a channel/group-only write.
+
+  it('storeVersions.channels bumps on a channel-relevant kind, leaving feed + storeVersions.groups untouched', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    const before = runtime.getSnapshot();
+
+    // A channel broadcast (kind 1311) is NOT a feed-kind event, so `feed` must keep its reference.
+    store.save(
+      finalizeEvent({kind: Kind.LiveChat, created_at: 900, tags: [['a', `30311:${'0'.repeat(64)}:c1`]], content: 'hi channel'}, generateSecretKey()),
+    );
+    const after = runtime.getSnapshot();
+    expect(after.feed).toBe(before.feed); // unaffected — the pre-existing gap #6 addresses
+    expect(after.storeVersions.channels).not.toBe(before.storeVersions.channels);
+    expect(after.storeVersions.groups).toBe(before.storeVersions.groups); // unrelated signal untouched
+    runtime.dispose();
+  });
+
+  it('storeVersions.groups bumps on a group-relevant kind (chat/thread/reply/reaction), leaving feed + storeVersions.channels untouched', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    const before = runtime.getSnapshot();
+
+    // A group chat message (kind 9) is NOT a feed-kind event either.
+    store.save(finalizeEvent({kind: GroupKind.Chat, created_at: 900, tags: [['h', 'g1']], content: 'hi group'}, generateSecretKey()));
+    const after = runtime.getSnapshot();
+    expect(after.feed).toBe(before.feed);
+    expect(after.storeVersions.groups).not.toBe(before.storeVersions.groups);
+    expect(after.storeVersions.channels).toBe(before.storeVersions.channels);
+    runtime.dispose();
+  });
+
+  it('storeVersions.identity bumps when a peer\'s name/gradient is learned from a non-feed-kind event, but not on a repeat sighting of the SAME identity', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    const peerSK = generateSecretKey();
+    const peerPub = getPublicKey(peerSK);
+
+    const before = runtime.getSnapshot();
+    // Group chat (kind 9) is not a feed-kind event, so only the identity counter (not feedVer) can
+    // signal that this peer's name is now known — see learnNameFromContent's doc comment.
+    const withHeader = encodeIdentityHeader('hi group', 'Peer', '');
+    const chat = finalizeEvent({kind: GroupKind.Chat, created_at: 900, tags: [['h', 'g1']], content: withHeader}, peerSK);
+    store.save(chat);
+    runtime.handleIncomingEvent(chat);
+    const after = runtime.getSnapshot();
+    expect(after.storeVersions.identity).not.toBe(before.storeVersions.identity);
+    expect(runtime.getProfile(peerPub).name).toBe('Peer');
+
+    // A repeat sighting of the IDENTICAL name must not bump the counter again (no needless rebuild).
+    const chat2 = finalizeEvent({kind: GroupKind.Chat, created_at: 950, tags: [['h', 'g1']], content: withHeader}, peerSK);
+    store.save(chat2);
+    runtime.handleIncomingEvent(chat2);
+    const after2 = runtime.getSnapshot();
+    expect(after2.storeVersions.identity).toBe(after.storeVersions.identity);
     runtime.dispose();
   });
 });
@@ -1108,6 +1209,109 @@ describe('AppRuntime.init() reentrancy guard', () => {
     expect(resolveScreen(runtime.getSnapshot())).toBe('onboarding');
 
     spy.mockRestore();
+    runtime.dispose();
+  });
+});
+
+// ── #8: getProfile resolves posts/ideaCount through the RESOLVED feed (blind-attribution-aware),
+//    not a raw {authors:[pubkey]} store query — buildProfile alone can never match a blind post,
+//    since it's signed by a per-post THROWAWAY key, not the real author's pubkey. ─────────────────
+describe('AppRuntime.getProfile — resolved-feed posts + ideaCount (#8)', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => {
+    jest.useRealTimers();
+    clearAuthorCache();
+    setActiveCommunityKey(null);
+  });
+
+  const CK = Buffer.from(new Uint8Array(32).fill(7)).toString('base64');
+  const RELAY = `ws://${'c'.repeat(56)}.onion`;
+
+  /** A v3 enrollment session: the community carries a shared community key (blind posting). */
+  async function makeV3Session(): Promise<Session> {
+    const {enrollment} = await Enrollment.begin(
+      {relayUrl: RELAY, issuerPublicKey: 'aXNz', organizerPubkey: 'a'.repeat(64), communityKey: CK},
+      new MockBlindRsa(),
+      'STIQ-TEST-0001',
+    );
+    const result = await enrollment.complete('stiq:cred-resp:1;AQIDBA==');
+    if (!result.ok) {
+      throw new Error('enrollment failed in setup');
+    }
+    return result.session;
+  }
+
+  it('a blind-posted note (throwaway-signed + stiq_attr) shows up on the resolved author\'s profile with correct ideaCount', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    // Enrolling as a v3 (blind-posting-provisioned) community activates the shared community key —
+    // completeEnrollment's loadActiveCommunityPolicy() calls setActiveCommunityKey internally.
+    await runtime.completeEnrollment(await makeV3Session(), '1234', '9999');
+    await runtime.submitPin('1234');
+
+    const authorSk = generateSecretKey();
+    const authorPk = getPublicKey(authorSk);
+    const ck = decodeCommunityKey(CK)!;
+    const token: Token = {token: new Uint8Array(32), sig: new Uint8Array(32)};
+
+    // Throwaway-signed: event.pubkey is NEITHER authorPk nor anything derivable from it. Only the
+    // encrypted stiq_attr attribution (decrypted via resolveAuthorPubkey) recovers the real author.
+    const blindNote = toBlindEvent(
+      {kind: Kind.Post, created_at: 900, tags: [], content: 'blind idea'},
+      [token],
+      authorSk,
+      ck,
+    );
+    expect(blindNote.pubkey).not.toBe(authorPk);
+    store.save(blindNote);
+
+    // One resolved NIP-22 comment by the same (real) author, also blind-signed.
+    const blindComment = toBlindEvent(
+      {kind: Kind.Comment, created_at: 950, tags: [], content: 'blind reply'},
+      [token],
+      authorSk,
+      ck,
+    );
+    store.save(blindComment);
+
+    const profile = runtime.getProfile(authorPk);
+    expect(profile.posts.map(p => p.content)).toContain('blind idea');
+    expect(profile.ideaCount).toBe(1);
+    runtime.dispose();
+  });
+
+  it('a moderator-hidden post stays hidden on the profile too (single-visibility model, no author exception)', async () => {
+    const store = new InMemoryEventStore();
+    const orgSK = generateSecretKey();
+    const orgNpub = nip19.npubEncode(getPublicKey(orgSK));
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      organizerNpub: orgNpub,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+
+    const authorSk = generateSecretKey();
+    const authorPk = getPublicKey(authorSk);
+    const post = finalizeEvent({kind: Kind.Post, created_at: 900, tags: [], content: 'to be hidden'}, authorSk);
+    store.save(post);
+    expect(runtime.getProfile(authorPk).posts.map(p => p.id)).toContain(post.id);
+
+    // Organizer hides it (kind-1984) — visibleFeed drops it, so it must also drop off the profile.
+    store.save(finalizeEvent({kind: Kind.Report, created_at: 1000, tags: [['e', post.id]], content: ''}, orgSK));
+    expect(runtime.getProfile(authorPk).posts.map(p => p.id)).not.toContain(post.id);
     runtime.dispose();
   });
 });

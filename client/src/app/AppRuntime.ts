@@ -125,7 +125,7 @@ import {
 } from '../profile/displayName';
 import {GradientStore} from '../profile/gradientIdentity';
 import type {GradientSpec} from '../media/gradient';
-import {decodeGradient} from '../media/gradient';
+import {decodeGradient, gradientSpecEqual, randomGradient} from '../media/gradient';
 import {
   buildIdentityBeacon,
   encodeProfilePayload,
@@ -454,6 +454,21 @@ export interface AppSnapshot {
   lockedPostIds: readonly string[];
   /** Post ids a moderator has pinned to the top of the feed. */
   pinnedPostIds: readonly string[];
+  /**
+   * Scoped invalidation signals for view-level memos that must NOT key on `feed`'s identity — the
+   * feed cache deliberately excludes LiveChat/LiveActivity/GroupChat (see FEED_STORE_READ_KINDS'
+   * doc comment), so a channel/group-only write never changes `feed` and a memo keyed on it would
+   * go stale. Each counter is O(1) per getSnapshot (a store.versionOf sum or a plain field read).
+   */
+  storeVersions: {
+    /** Bumps on anything getChannelMessages self-invalidates on (broadcasts/settings/reports). */
+    channels: number;
+    /** Bumps on anything a group view reads: chat/thread/reply/reaction content plus moderation. */
+    groups: number;
+    /** Bumps on any learned identity change — own (name/gradient edits, cross-device adoption) or
+     *  a peer's (post/DM/beacon-learned name or gradient). */
+    identity: number;
+  };
 }
 
 export class AppRuntime {
@@ -788,6 +803,31 @@ export class AppRuntime {
    * STORE-READ set only; it must never feed the feed REQ (that would stream every member's mute list).
    */
   private static readonly FEED_KINDS: readonly number[] = FEED_STORE_READ_KINDS;
+
+  /**
+   * Kinds getChannelMessages self-invalidates on (channel broadcasts, space settings, owner/mod
+   * reports). Shared with the snapshot's storeVersions.channels (#6) so a later view-level memo can
+   * key on the EXACT same signal the data layer already treats as authoritative — one source of
+   * truth, so the two can never drift apart.
+   */
+  private static readonly CHANNEL_VIEW_KINDS: readonly number[] = [Kind.LiveChat, Kind.AppData, Kind.Report];
+
+  /**
+   * Kinds a group view depends on (#6): the wire content kinds `subscribeGroup` requests off the
+   * relay — chat(9)/thread(11)/reply(12)/reaction(7), App.tsx's `chatFilter` — PLUS the moderation
+   * kinds getGroupMessages self-invalidates on (report/mute-list/space-settings). Broader than
+   * getGroupMessages' own cache key on purpose: MainScreen's group view composes messages + replies
+   * + reactions together, so its invalidation signal must cover all three content kinds too.
+   */
+  private static readonly GROUP_VIEW_KINDS: readonly number[] = [
+    GroupKind.Chat,
+    GroupKind.Thread,
+    GroupKind.Reply,
+    Kind.Reaction,
+    Kind.Report,
+    Kind.MuteList,
+    Kind.AppData,
+  ];
 
   /**
    * Pending refreshInbox coalescing timer. A burst of incoming gift wraps triggers one
@@ -2208,6 +2248,11 @@ export class AppRuntime {
       mutedAuthorPubkeys: this.enrolled ? this.cachedMutedAuthorPubkeys() : EMPTY_IDS,
       lockedPostIds,
       pinnedPostIds,
+      storeVersions: {
+        channels: this.storeVersionOf(AppRuntime.CHANNEL_VIEW_KINDS) ?? 0,
+        groups: this.storeVersionOf(AppRuntime.GROUP_VIEW_KINDS) ?? 0,
+        identity: this._identityVersion,
+      },
     };
     this._lastSnapshot = snapshot;
     return snapshot;
@@ -2248,6 +2293,14 @@ export class AppRuntime {
       mutedAuthorPubkeys: EMPTY_IDS,
       lockedPostIds: EMPTY_IDS,
       pinnedPostIds: EMPTY_IDS,
+      // storeVersionOf is a pure in-memory counter sum (no warmKind/query — see its doc comment), so
+      // reading it here is still zero-store-touch; keeping it real (not a placeholder 0) means a memo
+      // comparing this idle snapshot against the next real one still sees a true, monotonic signal.
+      storeVersions: {
+        channels: this.storeVersionOf(AppRuntime.CHANNEL_VIEW_KINDS) ?? 0,
+        groups: this.storeVersionOf(AppRuntime.GROUP_VIEW_KINDS) ?? 0,
+        identity: this._identityVersion,
+      },
     };
   }
 
@@ -2960,7 +3013,7 @@ export class AppRuntime {
     // this per channel per render, so an unchanged store now returns the cached array (finding #13).
     // Channels are plaintext today; the encrypted branch below runs only if the guard trips, and the
     // decrypt is version-keyed too since a new encrypted message bumps the 1311 version.
-    const ver = this.storeVersionOf([Kind.LiveChat, Kind.AppData, Kind.Report]);
+    const ver = this.storeVersionOf(AppRuntime.CHANNEL_VIEW_KINDS);
     const cached = ver !== undefined ? this._channelMsgCache.get(channelId) : undefined;
     if (cached && cached.ver === ver) return cached.msgs;
     let msgs = channelMessages(this.deps.store, channelId);
@@ -2988,6 +3041,24 @@ export class AppRuntime {
     return this.reactionTally();
   }
 
+  /**
+   * Count of NIP-22 kind-1111 comments + hybrid kind-1 stiq-comment notes authored by `pubkey`,
+   * resolved through the SAME blind-attribution path the feed uses (resolveAuthorPubkey) — a raw
+   * `{authors: [pubkey]}` query (the old buildProfile approach) never matches a blind-posted
+   * comment, since it's signed by a per-post throwaway key. Not moderation-filtered, mirroring
+   * buildProfile's pre-#8 behaviour (a hidden comment still counts as an "idea" its author wrote).
+   */
+  private ideaCountFor(pubkey: string): number {
+    let count = 0;
+    for (const c of this.deps.store.query({kinds: [Kind.Comment]})) {
+      if (resolveAuthorPubkey(c) === pubkey) count++;
+    }
+    for (const p of this.deps.store.query({kinds: [Kind.Post]})) {
+      if (isStiqComment(p) && resolveAuthorPubkey(p) === pubkey) count++;
+    }
+    return count;
+  }
+
   getProfile(pubkey: string): Profile {
     const profile = buildProfile(this.deps.store, pubkey);
     // Overlay the locally-known display name (own name for self, learned name for others).
@@ -2997,7 +3068,17 @@ export class AppRuntime {
         ? this.displayNames.getMyName()
         : this.displayNames.nameFor(pubkey);
     const gradient = this.gradientFor(pubkey);
-    const overlaid = localName ? {...profile, name: localName} : profile;
+    // Posts + idea count (#8): resolved from the feed, not buildProfile's raw store query — a blind
+    // post's real author lives in its encrypted attribution, not event.pubkey. Reuses the SAME
+    // moderation path every other view renders through (visibleFeed), not a second, subtly
+    // different filter; a hidden post stays hidden here too, even to its own author (today's
+    // single-visibility model).
+    const moderators = this.moderatorNpubs();
+    const posts = this.visibleFeed(moderators, this.cachedOverlay(moderators)).items.filter(
+      i => i.authorPubkey === pubkey,
+    );
+    const ideaCount = this.ideaCountFor(pubkey);
+    const overlaid = {...profile, posts, ideaCount, ...(localName ? {name: localName} : {})};
     return gradient ? {...overlaid, gradient} : overlaid;
   }
 
@@ -3055,13 +3136,30 @@ export class AppRuntime {
     this.learnNameFromContent(event.pubkey, event.content, event.created_at);
   }
 
-  /** Learn an author's display name + gradient from already-PLAINTEXT content (shared by the
-   * plaintext path and the post-decrypt private-space path). */
+  /**
+   * Learn an author's display name + gradient from already-PLAINTEXT content (shared by the
+   * plaintext path, the post-decrypt private-space path, and the peer identity-beacon handler).
+   *
+   * Bumps `_identityVersion` when either value actually changes what renders for `pubkey` — a
+   * channel/group message or an identity beacon is NOT a feed-kind event (see FEED_STORE_READ_KINDS),
+   * so feedVer alone would miss it and a peer's newly-learned name/gradient would never re-render
+   * their existing feed posts. Compared before/after (rather than trusting the store's own change
+   * report) so a repeat sighting of an already-known identity — the common case, since every post a
+   * known member authors re-embeds their current header — never forces a needless feed rebuild.
+   */
   private learnNameFromContent(pubkey: string, content: string, createdAt: number): void {
     const {name} = decodeNameHeader(content);
-    if (name) void this.displayNames.learn(pubkey, name, createdAt);
     const wire = decodeGradientHeader(content);
+    const prevName = name ? this.displayNames.nameFor(pubkey) : undefined;
+    const prevGrad = wire ? this.gradients.gradientFor(pubkey) : undefined;
+    if (name) void this.displayNames.learn(pubkey, name, createdAt);
     if (wire) void this.gradients.learn(pubkey, wire, createdAt);
+    if (
+      (name && this.displayNames.nameFor(pubkey) !== prevName) ||
+      (wire && !gradientSpecEqual(this.gradients.gradientFor(pubkey), prevGrad))
+    ) {
+      this._identityVersion++;
+    }
   }
 
   /** The viewer's own gradient (null → render the seed-derived default). */
@@ -4033,14 +4131,26 @@ export class AppRuntime {
    * Fold a batch of freshly-decrypted messages into {@link decryptedWraps}, stripping each relay-blind
    * identity header (display name + gradient) and learning it once. Idempotent per wrap id, so a
    * progressive `onChunk` batch and the final batch can overlap without double-processing.
+   *
+   * Bumps `_identityVersion` when a sender's learned name/gradient actually changes — a DM is never a
+   * feed-kind event, so a peer's identity learned only from their DMs would otherwise never propagate
+   * to how their existing feed posts render (see learnNameFromContent for the same reasoning).
    */
   private ingestDecrypted(messages: DirectMessage[]): void {
     for (const m of messages) {
       if (this.decryptedWraps.has(m.id)) continue;
       const wire = decodeGradientHeader(m.text);
-      if (wire) void this.gradients.learn(m.sender, wire, m.createdAt);
       const {name, text} = decodeNameHeader(m.text);
+      const prevGrad = wire ? this.gradients.gradientFor(m.sender) : undefined;
+      const prevName = name ? this.displayNames.nameFor(m.sender) : undefined;
+      if (wire) void this.gradients.learn(m.sender, wire, m.createdAt);
       if (name) void this.displayNames.learn(m.sender, name);
+      if (
+        (wire && !gradientSpecEqual(this.gradients.gradientFor(m.sender), prevGrad)) ||
+        (name && this.displayNames.nameFor(m.sender) !== prevName)
+      ) {
+        this._identityVersion++;
+      }
       m.text = text;
       this.decryptedWraps.set(m.id, m);
     }
@@ -4757,9 +4867,17 @@ export class AppRuntime {
     if (!isAddMode) {
       await this.pins.setPins(standardPin, duressPin);
     }
-    // Persist the identity gradient chosen during onboarding (editable later from the profile).
-    // Written after loadWorkspaceState so it lands under the new slot's gradient key.
-    if (gradient) await this.gradients.setMyGradient(gradient);
+    // Persist the identity gradient chosen during onboarding (editable later from the profile). A
+    // member who skipped picking one (no `gradient` arg) gets a fresh RANDOMLY-generated gradient
+    // auto-claimed here instead — same generator the onboarding gradient maker's own shuffle button
+    // uses (randomGradient) — so every enrolled identity has a real first-claim other members
+    // converge on, rather than silently rendering the (unclaimed) seed-derived fallback until this
+    // member's first authored post. Self-claim only, via the EXACT same call a chosen gradient takes
+    // (mirrors siloing: gradients.reload() above already re-pointed the store at this new slot); the
+    // subsequent onEnroll → setMyDisplayName call (App.tsx) announces it via the identity beacon
+    // exactly as it would for a chosen gradient. Written after loadWorkspaceState so it lands under
+    // the new slot's gradient key.
+    await this.gradients.setMyGradient(gradient ?? randomGradient());
 
     // Mark enrolled now — credentials are persisted. Even if publish fails below,
     // the pending bind will be retried by onRelayConnected() when Tor reconnects.

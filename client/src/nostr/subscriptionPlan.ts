@@ -4,7 +4,12 @@
  *
  *  1. Incremental sync (speed + less server load): ask only for events `since` the cache
  *     high-water mark, so a warm cache replays nothing it already holds. A cold cache falls
- *     back to a bounded `limit` instead.
+ *     back to a bounded `limit` instead (COLD_FEED_LIMIT — newest-first). This `feed` subscription
+ *     is ALWAYS open: a Nostr REQ with a `since`/`limit` returns its initial page and then STAYS
+ *     OPEN, streaming every new matching event as it's published — that live tail is the feed's
+ *     only delivery mechanism, so it must never be omitted. An optional NIP-77 reconciliation
+ *     (RelayClient's `negentropy` option, gated by config's NEGENTROPY_SYNC) runs ADDITIONALLY on
+ *     a warm cache, on its OWN subId, purely as a gap-repair pass — never in place of this sub.
  *
  *  2. Identity-scoped privacy (PLAN.md §4): several subscriptions are inherently tied to the
  *     member's real npub — the DM inbox (gift wraps, kind 1059, tagged `#p == me`), the NIP-51
@@ -35,6 +40,7 @@ import {Kind} from './events';
 import {FEED_KINDS, SUBSCRIBED_KINDS} from '../contracts';
 import {KIND_TAG_POLICY} from '../feed/tagPolicy';
 import {D_IDENTITY_PROFILE} from '../profile/identityDoc';
+import {COLD_FEED_LIMIT} from '../config';
 
 /**
  * Feed content kinds pulled incrementally on the main subscription (DMs handled separately). This
@@ -118,11 +124,6 @@ export interface FeedAndDmPlanOptions {
     save: (me: string, decoys: readonly string[]) => void;
   };
   /**
-   * Omit the feed subscription. Set when NIP-77 reconciliation handles the feed instead, so the
-   * plan returns only the DM sub (the feed is synced via RelayClient's negentropy path).
-   */
-  omitFeed?: boolean;
-  /**
    * The relay's advertised allow-list (`caps.allowedKinds`). A GETTER because caps are negotiated
    * once per (re)connect — after this plan is built — so it must be read live when the plan runs. Used
    * only to WARN (never reject) when the client's firehose kinds drift from what the relay serves
@@ -133,7 +134,9 @@ export interface FeedAndDmPlanOptions {
 
 const DEFAULT_OVERLAP_SECONDS = 300;
 const DEFAULT_DECOY_COUNT = 4;
-const DEFAULT_FEED_LIMIT = 500;
+/** Cold-sync bound for the feed. Sourced from config so the feed REQ, a fresh group's chat
+ * resubscription, and the older-page primitive all default to the same "latest ~50" shape. */
+const DEFAULT_FEED_LIMIT = COLD_FEED_LIMIT;
 const DEFAULT_DM_PAGE_SIZE = 25;
 const DEFAULT_DM_PAGE_DELAY_MS = 50;
 /**
@@ -304,10 +307,11 @@ export function buildCoverSet(
 }
 
 /**
- * Build a plan with a single incremental feed subscription plus, when enrolled, a DM
- * subscription that is either scoped+decoyed (warm, enough members known) or an unscoped
- * firehose (cold, can't camouflage yet). With `omitFeed`, the feed sub is dropped (NIP-77
- * reconciliation handles the feed instead).
+ * Build a plan with a single incremental (or cold-bounded) feed subscription plus, when enrolled,
+ * a DM subscription that is either scoped+decoyed (warm, enough members known) or an unscoped
+ * firehose (cold, can't camouflage yet). The feed sub is ALWAYS present — it is both the initial
+ * sync and the live delivery tail (see the module doc); a caller wanting NIP-77 gap-repair layers
+ * that on separately via RelayClient's `negentropy` option (its own subId, never this one).
  */
 export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPlan {
   const overlap = opts.overlapSeconds ?? DEFAULT_OVERLAP_SECONDS;
@@ -374,10 +378,13 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
       warnKindDrift(SUBSCRIBED_KINDS, opts.getAllowedKinds(), 'feed-plan', warnedPlanKinds);
     }
 
-    // 1. Feed: incremental since, or bounded on a cold cache (unless NIP-77 owns the feed).
-    if (!opts.omitFeed) {
-      subs.push({subId: 'feed', filter: buildFeedFilter(opts.store, overlap, feedLimit)});
-    }
+    // 1. Feed: the standing live REQ — incremental `since` when warm, or a bounded `limit`
+    //    (newest-first) on a cold cache. ALWAYS present: this is the ONLY delivery mechanism for
+    //    posts/comments/channel messages/reactions reaching other members (the REQ stays open and
+    //    streams new matches after its initial page). A warm-cache NIP-77 reconciliation, when
+    //    enabled, runs as a SEPARATE gap-repair pass on its own subId (see RelayClient) — it never
+    //    replaces this sub.
+    subs.push({subId: 'feed', filter: buildFeedFilter(opts.store, overlap, feedLimit)});
 
     // 2/3/3b. Identity-scoped subs (DM inbox, self-lists, space-key deliveries) — only when we know
     //   who we are. Each would otherwise reveal the member's real npub to the relay on the SAME

@@ -720,6 +720,33 @@ describe('classifyRejection — relay OK-frame reason → {code, retryable} (C3)
   });
 });
 
+describe('RelayClient resyncFeed — legacy path (no negentropy configured for this connection)', () => {
+  // A cold-cache connect now omits `negentropy` entirely (see App.tsx), which makes this path
+  // reachable in production. It must reuse the INJECTED plan's own 'feed' filter — never
+  // RelayClient's generic defaultPlan()/`kinds` fallback, which the app's custom plan
+  // (createFeedAndDmPlan) never configures via the `kinds`/`limit` constructor options and would
+  // otherwise resync with an unbounded, unscoped firehose REQ.
+  it("reuses the injected plan's 'feed' filter, not RelayClient's generic kinds/limit default", async () => {
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, new InMemoryEventStore(), {
+      // No `kinds`/`limit` set (matches App.tsx) — only a custom plan, as createFeedAndDmPlan is.
+      plan: () => [{subId: 'feed', filter: {kinds: [1, 1311], since: 12_345}}],
+    });
+    socket.simulateOpen();
+    socket.emitEose('feed');
+    socket.sent.length = 0;
+
+    const pending = client.resyncFeed(1_000);
+    const frames = socket.sent.map(s => JSON.parse(s));
+    const req = frames.find(f => f[0] === 'REQ')!;
+    // The plan's own bounded/incremental filter — NOT SUBSCRIBED_KINDS/no-limit.
+    expect(req[2]).toEqual({kinds: [1, 1311], since: 12_345});
+
+    socket.emitEose(req[1]);
+    await expect(pending).resolves.toBeUndefined();
+  });
+});
+
 describe('RelayClient NIP-77 reconciliation', () => {
   const FEED_KINDS = [1, 7, 1111, 1984];
 
@@ -733,21 +760,84 @@ describe('RelayClient NIP-77 reconciliation', () => {
     };
   }
 
-  /** Act as the relay: answer every NEG-OPEN/NEG-MSG using the server-role engine until close. */
+  /**
+   * Act as the relay: answer every NEG-OPEN/NEG-MSG using the server-role engine until close.
+   * Replies on the SAME subId the client opened with (frame[1]) rather than a hardcoded literal,
+   * so this works whether the client used the legacy default ('feed') or the current default
+   * ('feed-neg') — or any caller-chosen subId.
+   */
   function driveRelay(socket: FakeRelaySocket, server: Negentropy): void {
     let idx = 0;
     for (let guard = 0; guard < 100; guard++) {
       if (idx >= socket.sent.length) break;
       const frame = JSON.parse(socket.sent[idx++]!);
       if (frame[0] === 'NEG-OPEN') {
-        socket.emit(JSON.stringify(['NEG-MSG', 'feed', server.reconcile(frame[3]).output]));
+        socket.emit(JSON.stringify(['NEG-MSG', frame[1], server.reconcile(frame[3]).output]));
       } else if (frame[0] === 'NEG-MSG') {
-        socket.emit(JSON.stringify(['NEG-MSG', 'feed', server.reconcile(frame[2]).output]));
+        socket.emit(JSON.stringify(['NEG-MSG', frame[1], server.reconcile(frame[2]).output]));
       } else if (frame[0] === 'NEG-CLOSE') {
         return;
       }
     }
   }
+
+  it('defaults the reconciliation subId to "feed-neg" — distinct from the live feed REQ\'s "feed"', () => {
+    const socket = new FakeRelaySocket();
+    new RelayClient(socket, new InMemoryEventStore(), {
+      plan: () => [],
+      negentropy: {
+        filter: {kinds: FEED_KINDS},
+        getItems: () => [],
+        fallbackFilter: () => ({kinds: FEED_KINDS}),
+      },
+    });
+    socket.simulateOpen();
+    const [, subId] = JSON.parse(socket.sent[0]!);
+    expect(subId).toBe('feed-neg');
+  });
+
+  it('runs the live standing feed REQ and the warm-cache reconciliation CONCURRENTLY on distinct subIds without collision (bugs #3+#4)', () => {
+    const store = new InMemoryEventStore();
+    const local = makePost('already cached', 9_700);
+    store.save(local);
+    const server = new Negentropy(
+      NegentropyStorage.fromItems([{id: local.id, timestamp: local.created_at}]),
+    );
+
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, store, {
+      // Mirrors subscriptionPlan.ts: the live feed sub is ALWAYS present alongside negentropy.
+      plan: () => [{subId: 'feed', filter: {kinds: FEED_KINDS, since: 9_700}}],
+      negentropy: {
+        subId: 'feed-neg',
+        filter: {kinds: FEED_KINDS, since: 9_700},
+        getItems: () => [{id: local.id, timestamp: local.created_at}],
+        fallbackFilter: () => ({kinds: FEED_KINDS, since: 9_700}),
+      },
+    });
+    let synced = false;
+    client.onSynced(() => (synced = true));
+
+    socket.simulateOpen();
+    const frames = socket.sent.map(s => JSON.parse(s));
+    // The live REQ opened on 'feed' — untouched by the reconciliation session on 'feed-neg'.
+    expect(frames).toContainEqual(['REQ', 'feed', {kinds: FEED_KINDS, since: 9_700}]);
+    expect(frames.some(f => f[0] === 'NEG-OPEN' && f[1] === 'feed-neg')).toBe(true);
+
+    // A brand-new event delivered on the LIVE 'feed' sub ingests normally — the live REQ is the
+    // real-time delivery path and must keep working while reconciliation is still in flight.
+    const fresh = makePost('arrives live while reconciling', 20_000);
+    socket.emitEvent('feed', fresh);
+    expect(store.has(fresh.id)).toBe(true);
+
+    // 'feed' EOSEs on its own — reconciliation ('feed-neg') hasn't finished yet, so still unsynced.
+    socket.emitEose('feed');
+    expect(synced).toBe(false);
+
+    // Reconciliation completes independently and finds nothing missing.
+    driveRelay(socket, server);
+    expect(synced).toBe(true);
+  });
 
   it('reconciles the feed and fetches only the missing-id delta', () => {
     const store = new InMemoryEventStore();
@@ -1003,6 +1093,112 @@ describe('RelayClient fetchById (chunking + un-blacklist on cleanup)', () => {
       client.fetchById([arrived.id, 'missing-id-that-never-arrives']);
       const reqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
       expect(reqs.flatMap(idsOf)).toEqual(['missing-id-that-never-arrives']);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe('RelayClient requestOlder (shared scroll-back pagination primitive, bug #3)', () => {
+  it('opens a one-shot older-page REQ with until/limit applied on top of the caller filter', () => {
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, new InMemoryEventStore());
+    socket.simulateOpen();
+    socket.sent.length = 0;
+
+    client.requestOlder({subKey: 'feed', filter: {kinds: [1, 7]}, until: 1_000, limit: 50});
+
+    const reqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
+    expect(reqs).toHaveLength(1);
+    expect(reqs[0]![2]).toEqual({kinds: [1, 7], until: 1_000, limit: 50});
+  });
+
+  it('ingests events on the older-page sub and self-closes on EOSE', () => {
+    const socket = new FakeRelaySocket();
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(socket, store);
+    socket.simulateOpen();
+    socket.sent.length = 0;
+
+    client.requestOlder({subKey: 'feed', filter: {kinds: [1]}, until: 10_000});
+    const subId = (JSON.parse(socket.sent[0]!) as [string, string])[1];
+
+    const older = makePost('an older cached-backfill post', 500);
+    socket.emitEvent(subId, older);
+    expect(store.has(older.id)).toBe(true);
+
+    socket.sent.length = 0;
+    socket.emitEose(subId);
+    expect(socket.sent.map(s => JSON.parse(s))).toContainEqual(['CLOSE', subId]);
+  });
+
+  it('a second call for the SAME subKey while one is in flight is a no-op (no duplicate REQ)', () => {
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, new InMemoryEventStore());
+    socket.simulateOpen();
+    socket.sent.length = 0;
+
+    client.requestOlder({subKey: 'group:abc', filter: {kinds: [9, 11, 12], '#h': ['abc']}, until: 5_000});
+    expect(socket.sent.filter(s => JSON.parse(s)[0] === 'REQ')).toHaveLength(1);
+
+    // Same surface, still pending — no second REQ opened.
+    client.requestOlder({subKey: 'group:abc', filter: {kinds: [9, 11, 12], '#h': ['abc']}, until: 4_000});
+    expect(socket.sent.filter(s => JSON.parse(s)[0] === 'REQ')).toHaveLength(1);
+  });
+
+  it('allows a fresh older-page request for the same subKey once the prior one closes', () => {
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, new InMemoryEventStore());
+    socket.simulateOpen();
+    socket.sent.length = 0;
+
+    client.requestOlder({subKey: 'channel:30311:owner:d', filter: {kinds: [1311], '#a': ['30311:owner:d']}, until: 9_000});
+    const firstSubId = (JSON.parse(socket.sent[0]!) as [string, string])[1];
+    socket.emitEose(firstSubId);
+
+    socket.sent.length = 0;
+    client.requestOlder({subKey: 'channel:30311:owner:d', filter: {kinds: [1311], '#a': ['30311:owner:d']}, until: 8_000});
+    expect(socket.sent.filter(s => JSON.parse(s)[0] === 'REQ')).toHaveLength(1);
+  });
+
+  it('different subKeys page independently and concurrently', () => {
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, new InMemoryEventStore());
+    socket.simulateOpen();
+    socket.sent.length = 0;
+
+    client.requestOlder({subKey: 'feed', filter: {kinds: [1]}, until: 1_000});
+    client.requestOlder({subKey: 'group:xyz', filter: {kinds: [9], '#h': ['xyz']}, until: 2_000});
+    expect(socket.sent.filter(s => JSON.parse(s)[0] === 'REQ')).toHaveLength(2);
+  });
+
+  it('defaults the page size to OLDER_PAGE_LIMIT (50) when the caller omits `limit`', () => {
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, new InMemoryEventStore());
+    socket.simulateOpen();
+    socket.sent.length = 0;
+
+    client.requestOlder({subKey: 'feed', filter: {kinds: [1]}, until: 1_000});
+    const reqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
+    expect(reqs[0]![2].limit).toBe(50);
+  });
+
+  it('self-closes and releases the subKey guard after a bounded timeout when the relay never EOSEs', () => {
+    jest.useFakeTimers();
+    try {
+      const socket = new FakeRelaySocket();
+      const client = new RelayClient(socket, new InMemoryEventStore());
+      socket.simulateOpen();
+      socket.sent.length = 0;
+
+      client.requestOlder({subKey: 'feed', filter: {kinds: [1]}, until: 1_000});
+      jest.advanceTimersByTime(12_001);
+      expect(socket.sent.some(s => JSON.parse(s)[0] === 'CLOSE')).toBe(true);
+
+      // The guard released — a fresh request for the same subKey opens a new REQ.
+      socket.sent.length = 0;
+      client.requestOlder({subKey: 'feed', filter: {kinds: [1]}, until: 900});
+      expect(socket.sent.filter(s => JSON.parse(s)[0] === 'REQ')).toHaveLength(1);
     } finally {
       jest.useRealTimers();
     }

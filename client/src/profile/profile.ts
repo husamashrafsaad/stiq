@@ -2,12 +2,19 @@
  * Profiles (PLAN.md §3.8 / Step 19). A profile aggregates a pubkey's metadata (kind 0) and
  * the channels they own (kind 40). Reached only by tapping a post author — there is no
  * directory or search (enforced at the relay by RequireScopedDiscovery).
+ *
+ * Posts + ideaCount are NOT built here. Blind posts are signed by per-post THROWAWAY keys, so a
+ * raw `{authors: [pubkey]}` store query (the old approach) never matches a blind author's real
+ * npub — it only ever found non-blind content. AppRuntime.getProfile overlays both fields from the
+ * already-resolved feed (FeedItem.authorPubkey, via resolveAuthorPubkey) instead, reusing the SAME
+ * moderation path every other view renders through (visibleFeed) rather than a second, subtly
+ * different filter. This module stays scoped to metadata + channels, which ARE correctly
+ * raw-key-scoped (channels are real-key signed, never blind).
  */
 import * as nip19 from 'nostr-tools/nip19';
 import {Kind} from '../nostr/events';
 import type {EventStore} from '../nostr/store';
-import {toFeedItem, type FeedItem} from '../feed/feed';
-import {isStiqComment} from '../feed/comments';
+import type {FeedItem} from '../feed/feed';
 import {parseChannel} from '../channels/channels';
 
 export interface ChannelSummary {
@@ -26,9 +33,11 @@ export interface Profile {
   /** Crafted identity gradient (relay-blind, set-once). Undefined → derive from pubkey seed. */
   gradient?: import('../media/gradient').GradientSpec;
   channels: ChannelSummary[];
-  /** Posts + articles by this author (channels shown first in UI per the plan). */
+  /** Posts + articles by this author (channels shown first in UI per the plan). Populated by
+   *  AppRuntime.getProfile from the resolved feed — always [] straight out of buildProfile. */
   posts: FeedItem[];
-  /** NIP-22 kind-1111 comments written by this author. */
+  /** NIP-22 kind-1111 comments (+ hybrid kind-1 stiq-comments) by this author, resolved. Populated
+   *  by AppRuntime.getProfile — always 0 straight out of buildProfile. */
   ideaCount: number;
 }
 
@@ -58,17 +67,6 @@ export function buildProfile(store: EventStore, pubkey: string): Profile {
   }
   const channels = [...byCoord.values()];
 
-  const allPosts = store.query({kinds: [Kind.Post, Kind.Article], authors: [pubkey]});
-  const posts = allPosts
-    .filter(ev => !isStiqComment(ev))
-    .sort((a, b) => b.created_at - a.created_at)
-    .map(ev => toFeedItem(ev));
-
-  // Idea count = NIP-22 comments + hybrid kind-1 stiq-comment notes by this author.
-  const ideaCount =
-    store.query({kinds: [Kind.Comment], authors: [pubkey]}).length +
-    allPosts.filter(ev => isStiqComment(ev)).length;
-
   return {
     pubkey,
     npub: nip19.npubEncode(pubkey),
@@ -76,7 +74,8 @@ export function buildProfile(store: EventStore, pubkey: string): Profile {
     about: str(meta.about),
     picture: str(meta.picture),
     channels,
-    posts,
-    ideaCount,
+    // Resolved (blind-attribution-aware) by AppRuntime.getProfile — see the module doc comment.
+    posts: [],
+    ideaCount: 0,
   };
 }

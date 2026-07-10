@@ -20,7 +20,7 @@ import {Enrollment, type Session} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
 import {GroupKind, messageEpoch} from '../channels/groups';
 import {Kind} from '../nostr/events';
-import {decodeNameHeader} from '../profile/displayName';
+import {decodeNameHeader, decodeGradientHeader} from '../profile/displayName';
 import {parseInviteLink} from '../channels/invite';
 import {generateSecretKey, getPublicKey} from 'nostr-tools/pure';
 
@@ -340,7 +340,11 @@ describe('AppRuntime E2E: private group encryption', () => {
     } as Event);
     await runtime.postToGroup(pub, 'hello everyone');
     const pubChat = lastOfKind(published, GroupKind.Chat)!;
-    expect(pubChat.content).toBe('hello everyone'); // no name set → exact literal
+    // No NAME header (nameless), but enrollment without a chosen gradient auto-claims one (#9),
+    // so a gradient header rides the body regardless; decodeNameHeader strips BOTH (parseHeaders).
+    expect(decodeNameHeader(pubChat.content).name).toBeUndefined();
+    expect(decodeGradientHeader(pubChat.content)).toBeDefined();
+    expect(decodeNameHeader(pubChat.content).text).toBe('hello everyone');
     expect(pubChat.tags.some(t => t[0] === 'encrypted')).toBe(false);
 
     // PUBLIC broadcast (private:false, broadcast:true) → still plaintext (public reach by design).
@@ -351,7 +355,7 @@ describe('AppRuntime E2E: private group encryption', () => {
     } as Event);
     await runtime.postToGroup(pbc, 'to the world');
     const pbcChat = lastOfKind(published, GroupKind.Chat)!;
-    expect(pbcChat.content).toBe('to the world');
+    expect(decodeNameHeader(pbcChat.content).text).toBe('to the world');
     expect(pbcChat.tags.some(t => t[0] === 'encrypted')).toBe(false);
 
     // PRIVATE channel (private + broadcast: members read, admins write) → E2E-ENCRYPTED, NOT plaintext.

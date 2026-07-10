@@ -15,7 +15,7 @@ import {GroupKind} from '../channels/groups';
 import {Kind} from '../nostr/events';
 import type {GradientSpec} from '../media/gradient';
 import {encodeGradient} from '../media/gradient';
-import {encodeIdentityHeader, decodeNameHeader} from '../profile/displayName';
+import {encodeIdentityHeader, decodeNameHeader, decodeGradientHeader} from '../profile/displayName';
 
 const community = {relayUrl: `ws://${'a'.repeat(56)}.onion`, issuerPublicKey: 'aXNz'};
 
@@ -163,8 +163,12 @@ describe('AppRuntime NIP-29 group actions', () => {
     await runtime.postToGroup('g1', 'hello group');
     const chat = lastOfKind(published, GroupKind.Chat);
     expect(chat).toBeDefined();
-    // A nameless user embeds no identity header — the body is the literal text.
-    expect(chat!.content).toBe('hello group');
+    // A nameless user embeds no NAME header, but enrollment without a chosen gradient auto-claims a
+    // random one (#9), so a gradient header rides every authored body regardless -- decodeNameHeader
+    // strips BOTH leading headers (see parseHeaders), so .text is the literal body either way.
+    expect(decodeNameHeader(chat!.content).name).toBeUndefined();
+    expect(decodeGradientHeader(chat!.content)).toBeDefined();
+    expect(decodeNameHeader(chat!.content).text).toBe('hello group');
     expect(chat!.tags).toContainEqual(['h', 'g1']);
   });
 

@@ -40,4 +40,19 @@ describe('buildProfile', () => {
     expect(profile.name).toBeUndefined();
     expect(profile.channels).toEqual([]);
   });
+
+  // #8: posts/ideaCount are NOT built here anymore — a raw {authors: [pubkey]} query can never match
+  // a blind post (throwaway-signed). AppRuntime.getProfile overlays both from the resolved feed
+  // instead (see AppRuntime.test.ts's "getProfile — resolved-feed posts + ideaCount" suite for the
+  // blind-attribution-aware behaviour this replaced).
+  it('never builds posts/ideaCount from the raw store — even a plain (non-blind) matching post is left to the caller', () => {
+    const owner = getPublicKey(generateSecretKey());
+    const store = new InMemoryEventStore();
+    store.save(ev(1, owner, 'a real note', 'note1'));
+    store.save(ev(1111, owner, 'a real comment', 'comment1'));
+
+    const profile = buildProfile(store, owner);
+    expect(profile.posts).toEqual([]);
+    expect(profile.ideaCount).toBe(0);
+  });
 });
