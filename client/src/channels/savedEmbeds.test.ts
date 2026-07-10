@@ -2,13 +2,17 @@ import {
   ensureSavedEmbedsLoaded,
   listSavedEmbeds,
   saveEmbed,
+  saveChannelEmbed,
+  saveSpaceEmbed,
   removeEmbed,
   isEmbedSaved,
   withNostrScheme,
   nostrLinkForEvent,
   nostrLinkForNote,
   savedEmbedUri,
+  spaceEmbedLabel,
 } from './savedEmbeds';
+import {parseSpaceEmbed} from './spaceEmbed';
 import * as nip19 from 'nostr-tools/nip19';
 
 // In-memory AsyncStorage mock (the module persists JSON under one key), with a `mockFailNextWrite`
@@ -124,5 +128,88 @@ describe('nostrLinkForNote', () => {
 describe('savedEmbedUri (routes through nostrLinkForEvent)', () => {
   it('produces the identical nostr:nevent… shape', () => {
     expect(savedEmbedUri({id: ID, pubkey: AUTHOR})).toBe(nostrLinkForEvent({id: ID, author: AUTHOR}));
+  });
+});
+
+// SPACE embeds (channel-card-embed foundation): saveChannelEmbed/saveSpaceEmbed store a coordinate id
+// (matches Channel.id for 30311, synthesized for 39000); savedEmbedUri branches on kind to produce a
+// self-contained `stiq:space:…` token instead of the nostr:nevent path.
+const OWNER = 'c'.repeat(64);
+const CHANNEL_D = 'general';
+const GROUP_ID = 'grp-42';
+const GRADIENT = {type: 'linear' as const, angle: 135, stops: ['#3a4150', '#222834']};
+
+describe('spaceEmbedLabel', () => {
+  it("is 'CHANNEL' for a public 30311, 'PRIVATE SPACE' for a private/39000", () => {
+    expect(spaceEmbedLabel(30311, false)).toBe('CHANNEL');
+    expect(spaceEmbedLabel(39000, true)).toBe('PRIVATE SPACE');
+    expect(spaceEmbedLabel(39000)).toBe('PRIVATE SPACE'); // kind alone is enough
+    expect(spaceEmbedLabel(30311, true)).toBe('PRIVATE SPACE'); // explicit private flag wins
+  });
+});
+
+describe('saveChannelEmbed + savedEmbedUri (public channel)', () => {
+  it('stores a 30311 coordinate item and savedEmbedUri decodes back to the right coordinate + name', async () => {
+    const channelId = `30311:${OWNER}:${CHANNEL_D}`;
+    expect(await saveChannelEmbed({id: channelId, owner: OWNER, name: 'General', gradient: GRADIENT}, 1000)).toBe(true);
+
+    const saved = listSavedEmbeds().find(e => e.id === channelId)!;
+    expect(saved).toBeDefined();
+    expect(saved.pubkey).toBe(OWNER);
+    expect(saved.kind).toBe(30311);
+    expect(saved.private).toBe(false);
+
+    const uri = savedEmbedUri(saved);
+    expect(uri.startsWith('stiq:space:')).toBe(true);
+    const ref = parseSpaceEmbed(uri);
+    expect(ref).not.toBeNull();
+    expect(ref!.kind).toBe(30311);
+    expect(ref!.coordinate).toBe(channelId);
+    expect(ref!.owner).toBe(OWNER);
+    expect(ref!.identifier).toBe(CHANNEL_D);
+    expect(ref!.name).toBe('General');
+    expect(ref!.private).toBe(false);
+    expect(ref!.gradient).toEqual(GRADIENT);
+  });
+
+  it('dedupes by coordinate id (saving the same channel twice is a no-op)', async () => {
+    const channelId = `30311:${OWNER}:${CHANNEL_D}`;
+    expect(await saveChannelEmbed({id: channelId, owner: OWNER, name: 'General'}, 2000)).toBe(false);
+  });
+});
+
+describe('saveSpaceEmbed + savedEmbedUri (private group)', () => {
+  it('stores a synthesized 39000 coordinate item and savedEmbedUri decodes back correctly', async () => {
+    expect(await saveSpaceEmbed({id: GROUP_ID, owner: OWNER, name: 'Inner Circle'}, 3000)).toBe(true);
+
+    const groupCoord = `39000:${OWNER}:${GROUP_ID}`;
+    const saved = listSavedEmbeds().find(e => e.id === groupCoord)!;
+    expect(saved).toBeDefined();
+    expect(saved.pubkey).toBe(OWNER);
+    expect(saved.kind).toBe(39000);
+    expect(saved.private).toBe(true);
+    expect(saved.groupId).toBe(GROUP_ID);
+
+    const uri = savedEmbedUri(saved);
+    expect(uri.startsWith('stiq:space:')).toBe(true);
+    const ref = parseSpaceEmbed(uri);
+    expect(ref).not.toBeNull();
+    expect(ref!.kind).toBe(39000);
+    expect(ref!.coordinate).toBe(groupCoord);
+    expect(ref!.owner).toBe(OWNER);
+    expect(ref!.identifier).toBe(GROUP_ID);
+    expect(ref!.name).toBe('Inner Circle');
+    expect(ref!.private).toBe(true);
+  });
+
+  it('dedupes by the synthesized coordinate id (saving the same group twice is a no-op)', async () => {
+    expect(await saveSpaceEmbed({id: GROUP_ID, owner: OWNER, name: 'Inner Circle'}, 4000)).toBe(false);
+  });
+});
+
+describe('savedEmbedUri: post embeds are unaffected (still emit nostr:nevent…)', () => {
+  it('an item with no space kind still routes through nostrLinkForEvent', () => {
+    expect(savedEmbedUri({id: ID, pubkey: AUTHOR, kind: 1})).toBe(nostrLinkForEvent({id: ID, author: AUTHOR}));
+    expect(savedEmbedUri({id: ID, pubkey: AUTHOR, kind: 1111})).toBe(nostrLinkForEvent({id: ID, author: AUTHOR}));
   });
 });
