@@ -22,8 +22,8 @@
  * Never renders a raw npub: DM override rows use getDisplayName, falling back to a short
  * (truncated) label — never the full identity string.
  */
-import React, {useEffect, useState} from 'react';
-import {Modal, Pressable, ScrollView, StyleSheet, Switch, Text, View} from 'react-native';
+import React, {useCallback, useEffect, useState} from 'react';
+import {Modal, Pressable, ScrollView, SectionList, StyleSheet, Switch, Text, View} from 'react-native';
 import {colors, radius, space, type as typeScale, weight, type Palette} from '../ui/theme';
 import {relTimeShort} from '../ui/relTime';
 import {safeNpubEncode, shortenNpub} from '../util/npub';
@@ -73,13 +73,71 @@ const CHIPS: ReadonlyArray<{id: Filter; label: string}> = [
   {id: 'post', label: 'Posts'},
 ];
 
-/** Type-badge glyph per source (single-tone precompiled icons — see ui/icons). */
-const GLYPH: Record<NotifKind, string> = {
+/**
+ * Small bottom-right type-badge glyph per source (single-tone precompiled icons — see ui/icons).
+ * 'post' is absent on purpose: a public post's marker is the avatar itself — a large megaphone
+ * filling the identity circle — so post rows read differently from DM rows at a glance.
+ */
+const GLYPH: Partial<Record<NotifKind, string>> = {
   dm: '✉️',
   reply: '💬',
   channel: '📣',
-  post: '✍️',
 };
+
+/** One list row. Memoized so a chip tap / read-state change only re-renders the rows it affects. */
+const NotifRow = React.memo(function NotifRow({
+  item,
+  unread,
+  onPress,
+}: {
+  item: NotifItem;
+  unread: boolean;
+  onPress: (item: NotifItem) => void;
+}): React.JSX.Element {
+  const c: Palette = colors;
+  const glyph = GLYPH[item.kind];
+  return (
+    <Pressable onPress={() => onPress(item)} android_ripple={{color: '#ffffff10'}}>
+      <View style={[s.notifRowInner, {borderBottomColor: c.border}]}>
+        <View style={s.avatarWrap}>
+          <GradientAvatar
+            gradient={item.avatar.gradient}
+            seed={item.avatar.seed}
+            size={42}
+            shape={item.avatar.shape as AvatarShape}
+          />
+          {item.kind === 'post' ? (
+            <View style={s.postGlyphOverlay} pointerEvents="none">
+              <Icon name="📣" size={26} />
+            </View>
+          ) : glyph ? (
+            <View style={[s.typeBadge, {backgroundColor: c.surface, borderColor: c.borderLight}]}>
+              <Icon name={glyph} size={10} />
+            </View>
+          ) : null}
+        </View>
+        <View style={s.notifBody}>
+          <Text style={s.line1}>
+            <Text style={[s.actor, {color: c.textPrimary}]}>{item.actor}</Text>
+            <Text style={[s.action, {color: c.textSecondary}]}> {item.action}</Text>
+            {item.targetText ? (
+              <Text style={[s.target, {color: c.textPrimary}]}> {item.targetText}</Text>
+            ) : null}
+          </Text>
+          {item.preview ? (
+            <Text style={[s.preview, {color: c.textMuted}]} numberOfLines={2}>
+              {item.preview}
+            </Text>
+          ) : null}
+        </View>
+        <View style={s.meta}>
+          <Text style={[s.time, {color: c.textMuted}]}>{relTimeShort(item.ts)}</Text>
+          {unread && <View style={[s.unreadDot, {backgroundColor: c.accent}]} />}
+        </View>
+      </View>
+    </Pressable>
+  );
+});
 
 export function NotificationsScreen({
   visible,
@@ -152,13 +210,17 @@ export function NotificationsScreen({
     {title: 'Earlier', items: visibleItems.filter(i => i.ts < weekFloor)},
   ].filter(sec => sec.items.length > 0);
 
-  const tapRow = (item: NotifItem): void => {
-    if (isUnread(item)) {
-      setReadIds(prev => new Set(prev).add(item.id));
-      onMarkRead?.(item.id);
-    }
-    onSelect(item.target);
-  };
+  const tapRow = useCallback(
+    (item: NotifItem): void => {
+      if (!allRead && !item.read && !readIds.has(item.id)) {
+        setReadIds(prev => new Set(prev).add(item.id));
+        onMarkRead?.(item.id);
+      }
+      onSelect(item.target);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [allRead, readIds, onMarkRead, onSelect],
+  );
 
   const markAll = (): void => {
     if (!hasUnread) return;
@@ -166,15 +228,24 @@ export function NotificationsScreen({
     onMarkAllRead?.();
   };
 
+  // One back action for BOTH the header chevron and the Android system back gesture
+  // (Modal.onRequestClose): from settings it returns to the list; from the list it closes.
+  // Routing the system back through onClose unconditionally would dump the user out of the
+  // whole center from the settings pane.
+  const goBack = (): void => {
+    if (pane === 'settings') setPane('list');
+    else onClose();
+  };
+
   return (
-    <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
+    <Modal visible={visible} animationType="slide" onRequestClose={goBack}>
       <View style={[s.page, {backgroundColor: c.bg}]}>
         <View style={[s.header, {borderBottomColor: c.border}]}>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Back"
-            onPress={() => (pane === 'settings' ? setPane('list') : onClose())}
-            hitSlop={10}
+            onPress={goBack}
+            hitSlop={12}
             style={s.backBtn}>
             <Text style={[s.backText, {color: c.accent}]}>‹</Text>
           </Pressable>
@@ -252,57 +323,23 @@ export function NotificationsScreen({
                 </Text>
               </View>
             ) : (
-              <ScrollView showsVerticalScrollIndicator={false} style={s.scroll}>
-                {sections.map(sec => (
-                  <View key={sec.title}>
-                    <Text style={[s.sectionTitle, {color: c.textMuted}]}>{sec.title.toUpperCase()}</Text>
-                    {sec.items.map(item => (
-                      <Pressable
-                        key={item.id}
-                        style={s.notifRow}
-                        onPress={() => tapRow(item)}
-                        android_ripple={{color: '#ffffff10'}}>
-                        <View style={[s.notifRowInner, {borderBottomColor: c.border}]}>
-                          <View style={s.avatarWrap}>
-                            <GradientAvatar
-                              gradient={item.avatar.gradient}
-                              seed={item.avatar.seed}
-                              size={42}
-                              shape={item.avatar.shape as AvatarShape}
-                            />
-                            <View
-                              style={[
-                                s.typeBadge,
-                                {backgroundColor: c.surface, borderColor: c.borderLight},
-                              ]}>
-                              <Icon name={GLYPH[item.kind]} size={10} />
-                            </View>
-                          </View>
-                          <View style={s.notifBody}>
-                            <Text style={s.line1}>
-                              <Text style={[s.actor, {color: c.textPrimary}]}>{item.actor}</Text>
-                              <Text style={[s.action, {color: c.textSecondary}]}> {item.action}</Text>
-                              {item.targetText ? (
-                                <Text style={[s.target, {color: c.textPrimary}]}> {item.targetText}</Text>
-                              ) : null}
-                            </Text>
-                            {item.preview ? (
-                              <Text style={[s.preview, {color: c.textMuted}]} numberOfLines={2}>
-                                {item.preview}
-                              </Text>
-                            ) : null}
-                          </View>
-                          <View style={s.meta}>
-                            <Text style={[s.time, {color: c.textMuted}]}>{relTimeShort(item.ts)}</Text>
-                            {isUnread(item) && <View style={[s.unreadDot, {backgroundColor: c.accent}]} />}
-                          </View>
-                        </View>
-                      </Pressable>
-                    ))}
-                  </View>
-                ))}
-                <View style={s.bottomPad} />
-              </ScrollView>
+              // Virtualized (the snapshot can be 100 rows of SVG avatars — mounting them all
+              // synchronously inside the Modal's slide-in is what made opening the center janky).
+              <SectionList
+                sections={sections.map(sec => ({title: sec.title, data: sec.items}))}
+                keyExtractor={item => item.id}
+                renderItem={({item}) => <NotifRow item={item} unread={isUnread(item)} onPress={tapRow} />}
+                renderSectionHeader={({section}) => (
+                  <Text style={[s.sectionTitle, {color: c.textMuted}]}>{section.title.toUpperCase()}</Text>
+                )}
+                stickySectionHeadersEnabled={false}
+                showsVerticalScrollIndicator={false}
+                style={s.scroll}
+                initialNumToRender={10}
+                windowSize={7}
+                removeClippedSubviews
+                ListFooterComponent={<View style={s.bottomPad} />}
+              />
             )}
           </>
         ) : (
@@ -523,7 +560,9 @@ const s = StyleSheet.create({
     paddingBottom: 10,
     borderBottomWidth: 1,
   },
-  backBtn: {paddingVertical: 2, paddingHorizontal: 8},
+  // Full 40px touch target (+hitSlop 12) — the design's 2×8 padding made a sliver of a target on
+  // real glass, which read as "the back button doesn't work".
+  backBtn: {minWidth: 40, height: 40, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 4},
   backText: {fontSize: 24, lineHeight: 26, fontWeight: weight.regular},
   title: {fontSize: 17, fontWeight: weight.bold, flex: 1, textAlign: 'center'},
   headerBtn: {width: 30, height: 30, alignItems: 'center', justifyContent: 'center'},
@@ -559,7 +598,6 @@ const s = StyleSheet.create({
   },
 
   // ── Notification rows ──
-  notifRow: {paddingHorizontal: 0},
   notifRowInner: {
     flexDirection: 'row',
     alignItems: 'flex-start',
@@ -577,6 +615,17 @@ const s = StyleSheet.create({
     height: 20,
     borderRadius: 10,
     borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  // Public-post marker: a large megaphone filling the identity circle (no corner badge), so a
+  // post row can never be mistaken for a DM row.
+  postGlyphOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
     alignItems: 'center',
     justifyContent: 'center',
   },

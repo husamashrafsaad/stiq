@@ -800,7 +800,10 @@ export class AppRuntime {
    * post kinds + reports feeding the Posts source) + _identityVersion (a display-name learned after
    * the fact re-renders rows) + _prefsVersion (a settings change re-filters without a new event) +
    * _readVersion (a read-state change re-flags rows) + _mutedVersion (a local author mute drops
-   * Posts rows) + myPubkey (a community/identity switch invalidates it).
+   * Posts rows) + myPubkey (a community/identity switch invalidates it) + the `this.inbox` ARRAY
+   * IDENTITY — DMs decrypt asynchronously into a rebuilt inbox array with NO store-version bump
+   * (the gift-wrap events landed long before their plaintext), so without this key a list cached
+   * mid-decrypt would never grow its DM rows.
    */
   private _notifCache:
     | {
@@ -809,6 +812,7 @@ export class AppRuntime {
         prefsVersion: number;
         readVersion: number;
         mutedVersion: number;
+        inbox: readonly Conversation[];
         myPubkey: string | undefined;
         items: NotifItem[];
       }
@@ -2709,6 +2713,7 @@ export class AppRuntime {
       c.prefsVersion === prefsVersion &&
       c.readVersion === readVersion &&
       c.mutedVersion === mutedVersion &&
+      c.inbox === this.inbox &&
       c.myPubkey === this.myPubkey
     ) {
       return c.items;
@@ -2859,7 +2864,7 @@ export class AppRuntime {
     if (ver !== undefined) {
       this._notifCache = {
         ver, identityVersion, prefsVersion, readVersion, mutedVersion,
-        myPubkey: this.myPubkey, items: capped,
+        inbox: this.inbox, myPubkey: this.myPubkey, items: capped,
       };
     }
     return capped;
