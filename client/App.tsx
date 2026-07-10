@@ -30,6 +30,9 @@ import {
   getActiveOnionAuth,
   type OnionAuth,
 } from './src/tor';
+// Not yet re-exported from './src/tor' (P2 multi-mirror onion-auth, synthesis §1.7/§1.9) — imported
+// straight from the module, matching this file's existing direct-module imports (e.g. './src/tor/bridges').
+import {getActiveOnionAuthExtra} from './src/tor/onionAuth';
 import type {ConnectionState} from './src/connection';
 import {AppShell} from './src/app';
 import {StiqAlertHost} from './src/ui/StiqAlert';
@@ -44,7 +47,8 @@ import {InMemoryEventStore, PersistentEventStore, SwappableEventStore, type Even
 import {createEncryptedEventStore} from './src/nostr/sqliteFactory';
 import {createSecureStorage} from './src/keys';
 import type {SecureStorage} from './src/keys/keystore';
-import {RelayClient} from './src/nostr/RelayClient';
+import type {RelayClientOptions} from './src/nostr/RelayClient';
+import {MirrorSet} from './src/nostr/MirrorSet';
 import type {ReqFilter} from './src/nostr/protocol';
 import {relayBackoffMs, shouldRotateCircuit} from './src/nostr/reconnectBackoff';
 import {createFeedAndDmPlan, buildFeedFilter, FEED_KINDS, groupChatSince} from './src/nostr/subscriptionPlan';
@@ -52,7 +56,7 @@ import {createTorRelaySocket} from './src/nostr/torSocket';
 import {torFetchText} from './src/media/torHttp';
 import {getActiveCommunityKey} from './src/blind/communityKey';
 import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, RELAY_SUPPORTS_NIP29} from './src/config';
-import {DEFAULT_TAG_POLICY} from './src/feed/tagPolicy';
+import {DEFAULT_TAG_POLICY, KIND_TAG_POLICY} from './src/feed/tagPolicy';
 import {DEFAULT_LABELS} from './src/feed/labels';
 import {DEFAULT_POST_RULES} from './src/feed/postRules';
 import {DEFAULT_PICTURE_RULES} from './src/feed/pictureRules';
@@ -353,6 +357,10 @@ function App(): React.JSX.Element {
       bootstrapTimeoutMs: 90_000,
       resolveOnionAuth: () =>
         onboardingOnionAuth !== undefined ? onboardingOnionAuth : getActiveOnionAuth(),
+      // Secondary-mirror reach credentials (P2 §1.7/§1.9 multi-relay client transport). Inert
+      // until a joined community actually carries a distinct-key secondary mirror — the active
+      // community's onion-auth set is empty otherwise, so a single-mirror build is unaffected.
+      resolveOnionAuthExtra: () => getActiveOnionAuthExtra(),
     });
 
     // Bind the media service to this manager so images and links fetch over Tor (never the OS
@@ -941,7 +949,7 @@ function App(): React.JSX.Element {
 
     // Async setup: build the persistent encrypted cache first, then wire the runtime + relay.
     const setup = async (): Promise<void> => {
-      let relay: RelayClient | null = null;
+      let relay: MirrorSet | null = null;
       // Track the current relay socket so the community switcher can close it (→ reconnect).
       let activeSocket: ReturnType<typeof createTorRelaySocket> | null = null;
       // Suppresses the relay's auto-reconnect while a community switch tears the socket down on
@@ -1027,6 +1035,15 @@ function App(): React.JSX.Element {
         // Pull-to-refresh: re-run the relay's feed reconciliation. Resolves immediately when the
         // relay isn't connected yet so the spinner never hangs.
         resyncFeed: () => relay?.resyncFeed() ?? Promise.resolve(),
+        // A durable stiq:mirrors adoption reaches the LIVE MirrorSet here (synthesis §1.9): a
+        // newly-trusted honest mirror is connected without waiting for the next reconnect. No-op
+        // before the relay is up (it's rebuilt from the new set on the next connect anyway).
+        onMirrorsChanged: specs => relay?.updateSecondaryMirrors(specs),
+        // A new AUTH-GATED mirror needs a Tor restart (ClientOnionAuthDir is read only at daemon
+        // startup) to write its <host>.auth_private before it's reachable. The runtime asks for this
+        // only when the required onion-auth set actually grew; reconnectActiveRelayRef restarts the
+        // daemon when a secondary key isn't loaded yet, else just bounces the socket.
+        requestRelayReconnect: () => reconnectActiveRelayRef.current?.(activeRelayUrl),
         // Negotiate what the relay actually enforces: fetch its NIP-11 information document OVER TOR
         // (never clearnet — the same onion host as the relay socket, ws(s):// → http(s)://), with
         // the NIP-11 Accept header. Returns the parsed JSON doc for AppRuntime to fold into its
@@ -1075,8 +1092,17 @@ function App(): React.JSX.Element {
       // it loads the key, then the relay comes up on the new URL via the Tor-connected → startRelay
       // path (manager.onChange). When the credential IS already loaded (or the onion is public), a
       // bounce is enough, so defer to forceRelayReconnectRef.
+      // True only when the running daemon already carries EVERY active reach credential — the primary
+      // AND every secondary-mirror extra (synthesis §1.7/§1.9). A secondary key that isn't loaded
+      // means Tor must RESTART to write it (it reads ClientOnionAuthDir only at startup), so a socket
+      // bounce alone would loop forever on that unreachable mirror. Single-mirror/public-onion builds
+      // have an empty extra set, so this is byte-identical to the primary-only check there.
+      const allOnionAuthLoaded = (): boolean =>
+        manager.isOnionAuthActive(getActiveOnionAuth()) &&
+        getActiveOnionAuthExtra().every(a => manager.isOnionAuthActive(a));
+
       reconnectActiveRelayRef.current = (newUrl: string): void => {
-        if (manager.isOnionAuthActive(getActiveOnionAuth())) {
+        if (allOnionAuthLoaded()) {
           forceRelayReconnectRef.current?.(newUrl);
           return;
         }
@@ -1508,7 +1534,11 @@ function App(): React.JSX.Element {
           // missing-id delta instead of re-streaming overlapping history. The plan omits the
           // feed sub (negentropy owns it) and any reconciliation error falls back to the legacy
           // incremental feed REQ — so flag OFF is byte-identical to the previous behaviour.
-          relay = new RelayClient(socket, store, {
+          // The PRIMARY child's exact options — byte-identical to the single-RelayClient block this
+          // replaces. Extracted to a named const because MirrorSet (P2 synthesis §1.1/§1.4) reuses
+          // most of this shape (verify/inboundBatch/getAllowedKinds/negentropy) for its reconcile-only
+          // secondary children too, swapping only `plan`.
+          const primaryOptions: RelayClientOptions = {
             // Native WebSocket events arrive on the old-architecture JS thread. Drain a few frames
             // per macrotask so taps/navigation can run while a first-sync backlog is being verified.
             inboundBatchSize: 4,
@@ -1552,6 +1582,38 @@ function App(): React.JSX.Element {
                   fallbackFilter: () => buildFeedFilter(store),
                 }
               : undefined,
+          };
+          relay = new MirrorSet(socket, store, {
+            primaryOptions,
+            // Best-effort label for the PRIMARY child's own URL: the constructor only gets an
+            // already-open socket (no URL on it), so without this hint MirrorSet can't compare the
+            // primary against `pinnedPrimaryUrl` or name it in onWithholding. Wiring it enables both.
+            primaryUrl: activeRelayUrl,
+            // TODO(pin-ui): wire from a user "preferred relay" setting once one exists; there is no
+            // such Settings surface yet, so leave it undefined (the primary is then never treated as
+            // pinned — still eligible for withholding-triggered promotion).
+            pinnedPrimaryUrl: undefined,
+            createSocket: url => createTorRelaySocket(manager, url),
+            // Additive-only mirror set (communityStore effectiveMirrors, §1.2), primary excluded —
+            // [] before any community resolves, so a single-mirror build stays byte-identical to
+            // today (MirrorSet with zero secondaries).
+            secondaryMirrors: runtime.activeSecondaryMirrors(activeRelayUrl),
+            // Secondaries run reconcile-only (§1.4/§1.7): no live feed/DM REQ, just the tiny
+            // organizer-config sub so a fresher roster/policy/mirror-list reaches the store even
+            // from a mirror the primary never streams it from.
+            secondaryPlan: () => {
+              const op = runtime.getOrganizerPubkey();
+              return op
+                ? [{subId: 'org-config', filter: {kinds: [KIND_TAG_POLICY], authors: [op], limit: 30}}]
+                : [];
+            },
+            // A secondary is only attempted once its onion-auth (if any) is loadable: public onions
+            // always are; an auth-gated mirror needs the Tor daemon actually started with its key
+            // (native writer + resolveOnionAuthExtra above) before a connect attempt can succeed.
+            mirrorAuthLoadable: spec => {
+              const a = deriveOnionAuth(spec.url, spec.onionAuthKey ?? undefined);
+              return a === null ? true : manager.isOnionAuthActive(a);
+            },
           });
           // A live onion circuit is proven by EITHER a delivered EVENT or an EOSE. EOSE means the
           // relay accepted our subscription and finished its (possibly EMPTY) backlog — which is a

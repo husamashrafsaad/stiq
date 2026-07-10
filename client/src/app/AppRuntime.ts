@@ -102,7 +102,15 @@ import {buildFeed, clearItemCache, toFeedItem, type Feed, type FeedItem} from '.
 import {publishPost, publishArticle, type Signer} from '../feed/compose';
 import {MediaSettingsStore} from '../media/mediaSettings';
 import {TorSettingsStore, type TorConnectionPrefs} from '../tor/torSettings';
-import {deriveOnionAuth, setActiveOnionAuth} from '../tor/onionAuth';
+import {
+  deriveOnionAuth,
+  setActiveOnionAuth,
+  deriveOnionAuthSet,
+  setActiveOnionAuthExtra,
+  getActiveOnionAuthExtra,
+  sameOnionAuthSet,
+  onionHostOf,
+} from '../tor/onionAuth';
 import {BrowserSettingsStore} from '../browser/browserSettings';
 import {BrowserSessionStore} from '../browser/browserSession';
 import type {ImageMeta} from '../nostr/imeta';
@@ -230,7 +238,19 @@ import {
 import {quotaFor, limitMessage, type LimitCategory} from '../moderation/limits';
 import {SessionManager} from '../onboarding/session';
 import type {Session} from '../onboarding/enrollment';
-import {CommunityStore, communityId, toEnrolledCommunity, type EnrolledCommunity} from '../communities/communityStore';
+import {
+  CommunityStore,
+  communityId,
+  toEnrolledCommunity,
+  effectiveMirrors,
+  type EnrolledCommunity,
+} from '../communities/communityStore';
+import type {RelayEntry} from '../onboarding/community';
+import {MAX_MIRRORS} from '../onboarding/join';
+// MirrorSpec is structurally identical to RelayEntry (both {url, onionAuthKey?}) — imported from
+// MirrorSet.ts (not re-declared here) so activeSecondaryMirrors' return type is the exact shape
+// MirrorSet's constructor (P2 synthesis §1) consumes, with zero duplication risk if it ever drifts.
+import type {MirrorSpec} from '../nostr/MirrorSet';
 import {
   KIND_TAG_POLICY as KIND_ORG_CONFIG,
   TAG_POLICY_D_TAG,
@@ -341,6 +361,52 @@ const ECHOES_BACK = new Set<number>([Kind.Post, Kind.Reaction, Kind.Comment, Kin
 const CONFIRM_LINGER_MS = 1500;
 
 /**
+ * kind-30078 `d`-tag for the organizer-published mirror list (P2 MirrorSet, synthesis §1.2/§1.7).
+ * Handled like the other org-config d-tags (tag policy/labels/post-rules/...) in applyOrgConfig,
+ * but its patch (`mirrorsOrg`/`mirrorsOrgAt`) additionally needs a DURABLE anti-rollback gate — see
+ * handleIncomingEvent — because effectiveMirrors treats it as an ADDITIVE, cap-truncated tail that
+ * must never be replaced by an older doc replayed from a stale/withholding mirror (attack H).
+ */
+const MIRRORS_D_TAG = 'stiq:mirrors';
+
+/**
+ * Parse a `stiq:mirrors` kind-30078 body into a validated RelayEntry[], or null when the content
+ * isn't a JSON array at all (malformed doc → applyOrgConfig leaves mirrorsOrg untouched). Accepts
+ * either `{url, onionAuthKey}` objects or terse `[url, onionAuthKey|null]` pairs. Every entry's url
+ * MUST resolve to a v3 onion host via onionHostOf or that single entry is dropped (a malformed
+ * mirror is skipped, not coerced into a relay attempt); the list is capped at MAX_MIRRORS so a
+ * publish far beyond the cap can't be used to pad/slow the parse. An empty (but well-formed) array
+ * is a VALID result — that's the organizer legitimately withdrawing its OWN added mirrors, which
+ * `effectiveMirrors` already treats as safe (user/known-good/seed mirrors are untouched either way).
+ */
+function parseMirrorsEvent(content: string): RelayEntry[] | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed)) return null;
+  const out: RelayEntry[] = [];
+  for (const item of parsed) {
+    if (out.length >= MAX_MIRRORS) break;
+    let url: unknown;
+    let onionAuthKey: unknown;
+    if (Array.isArray(item)) {
+      [url, onionAuthKey] = item;
+    } else if (item && typeof item === 'object') {
+      url = (item as {url?: unknown}).url;
+      onionAuthKey = (item as {onionAuthKey?: unknown}).onionAuthKey;
+    } else {
+      continue;
+    }
+    if (typeof url !== 'string' || !onionHostOf(url)) continue;
+    out.push({url, onionAuthKey: typeof onionAuthKey === 'string' ? onionAuthKey : null});
+  }
+  return out;
+}
+
+/**
  * Age at which a permanently-undecryptable gift wrap becomes safe to prune from the store (finding
  * #3). NIP-59 back-dates a wrap's created_at up to 2 days to hide send time, so a genuine wrap can
  * legitimately arrive with a timestamp up to 2 days old; we add a 1-day safety margin (3 days total)
@@ -415,6 +481,21 @@ export interface AppRuntimeDeps {
    * capability fetch never breaks connect. Absent in tests / non-Tor builds (→ fallback stands).
    */
   fetchRelayInfo?: () => Promise<unknown>;
+  /**
+   * Push a freshly-adopted secondary-mirror set to the LIVE MirrorSet (synthesis §1.9). Called after a
+   * durable `stiq:mirrors` apply so a newly-trusted honest mirror is used WITHOUT waiting for the next
+   * reconnect — the host wires it to {@link MirrorSet.updateSecondaryMirrors}. Absent → the new set is
+   * only picked up on the next reconnect (tests / non-transport builds).
+   */
+  onMirrorsChanged?: (specs: MirrorSpec[]) => void;
+  /**
+   * Ask the host to reconnect the active relay (a full Tor restart when needed). Called only when a
+   * durable `stiq:mirrors` apply GREW the required onion-auth set with a new auth-gated mirror: Tor
+   * reads ClientOnionAuthDir at startup, so the daemon must reboot to write the new `<host>.auth_private`
+   * before that mirror is reachable (a live socket bounce can't load it). Absent → the new mirror
+   * becomes reachable only on the next natural reconnect.
+   */
+  requestRelayReconnect?: () => void;
 }
 
 export interface AppSnapshot {
@@ -527,6 +608,23 @@ export class AppRuntime {
   private ranking: RankingConfig = DEFAULT_RANKING;
   /** Organizer Nostr pubkey for the active community — used to validate kind-30078 updates. */
   private activeOrganizerPubkey: string | undefined;
+  /**
+   * Cached active community record (P2 MirrorSet, synthesis §1.2/§1.6/§1.7), refreshed every
+   * loadActiveCommunityPolicy call (cold init + every community switch) and kept in lock-step by a
+   * durably-accepted live `stiq:mirrors` update (see handleIncomingEvent). undefined before the
+   * first community resolves. Backs the synchronous {@link activeSecondaryMirrors} accessor so
+   * App.tsx can read the effective mirror set inline while building the primary relay socket.
+   */
+  private activeCommunity: EnrolledCommunity | undefined;
+  /**
+   * In-memory MAX(created_at) watermark per org-config `d`-tag (P2 §1.7 governance union,
+   * anti-rollback / attack H): a stale or withholding mirror replaying an OLDER kind-30078 event
+   * for a `d` we've already applied a newer one for is dropped in handleIncomingEvent. Session-only
+   * (reset on restart) — `stiq:mirrors` additionally checks the DURABLE `mirrorsOrgAt` field
+   * (persisted on the community record) so that specific d-tag stays rollback-safe across restarts
+   * too, since more than one mirror can deliver it.
+   */
+  private readonly _orgConfigAt = new Map<string, number>();
   /** Active community's shared community key (base64, v3 only) — the per-community blind-post secret. */
   private activeCommunityKey: string | undefined;
   /**
@@ -1594,6 +1692,24 @@ export class AppRuntime {
   }
 
   /**
+   * Secondary mirrors for MirrorSet (P2 synthesis §1.6/§1.9): every relay in the active community's
+   * effective mirror set EXCEPT the one the caller is already connecting to as primary, mapped down
+   * to the {url, onionAuthKey} shape MirrorSet's constructor consumes. Synchronous (reads the
+   * community cached by loadActiveCommunityPolicy / a durably-accepted live `stiq:mirrors` update)
+   * so App.tsx can call it inline while building the primary relay socket — no extra relay/storage
+   * round trip on the connect path. Returns [] before any community resolves (un-enrolled / cold
+   * init) or once `effectiveMirrors` has nothing left after excluding the primary, so a build with
+   * a single known mirror stays a MirrorSet with zero secondaries — byte-identical to today.
+   */
+  activeSecondaryMirrors(primaryUrl: string): MirrorSpec[] {
+    if (!this.activeCommunity) return [];
+    const primaryHost = onionHostOf(primaryUrl) ?? primaryUrl;
+    return effectiveMirrors(this.activeCommunity)
+      .filter(m => (onionHostOf(m.url) ?? m.url) !== primaryHost)
+      .map(m => ({url: m.url, onionAuthKey: m.onionAuthKey ?? null}));
+  }
+
+  /**
    * The negotiated relay capabilities (what the relay actually enforces). Always defined: returns
    * the constant-derived fallback before the first successful NIP-11 fetch, or if the relay
    * advertises no stiq-capabilities block, so callers never special-case "unknown". Refreshed once
@@ -1617,6 +1733,11 @@ export class AppRuntime {
   private async loadActiveCommunityPolicy(): Promise<void> {
     if (!this.communities) return;
     const active = await this.communities.active();
+    // P2 MirrorSet (synthesis §1.2/§1.6): cache the whole record so activeSecondaryMirrors() can
+    // compute effectiveMirrors() synchronously off the ACTIVE community without another storage
+    // round trip on the relay-connect path. undefined (not null) so the field's absence reads the
+    // same as "unresolved" everywhere else in this class.
+    this.activeCommunity = active ?? undefined;
     // RESET each organizer-config field to its default BEFORE applying the active community's values,
     // so a community that omits a field (or switching to one that never set it) can never inherit the
     // PREVIOUS community's tagPolicy/labels/postRules/reasons/ranking (a cross-community config leak).
@@ -1668,6 +1789,11 @@ export class AppRuntime {
     // too, so the Tor manager reconnects to the members-only onion with the current community's key.
     // Null for a public onion. App.tsx reads getActiveOnionAuth() before (re)connecting.
     setActiveOnionAuth(active ? deriveOnionAuth(active.relayUrl, active.onionAuthKey) : null);
+    // Same lock-step for the SECONDARY mirrors' onion-auth credentials (P2 §1.7/§1.9): every
+    // effective mirror that carries its own client-auth key gets it written before the Tor daemon
+    // starts. Empty when the active community has no secondaries or none are auth-gated — a
+    // single-mirror/public-onion build stays byte-identical to today (no auth files beyond primary).
+    setActiveOnionAuthExtra(active ? deriveOnionAuthSet(effectiveMirrors(active)) : []);
     clearAuthorCache();
   }
 
@@ -5179,6 +5305,20 @@ export class AppRuntime {
         this.ranking = v;
         return {ranking: v};
       }
+      case MIRRORS_D_TAG: {
+        // Durable anti-rollback (P2 §1.7, attack H): this.activeCommunity mirrors the PERSISTED
+        // mirrorsOrgAt (reloaded from storage by loadActiveCommunityPolicy at cold start / every
+        // switch), so this holds even across a restart that clears the session-only _orgConfigAt
+        // watermark checked in handleIncomingEvent — a stale/withholding mirror can't replay an
+        // OLDER `stiq:mirrors` doc to shrink or roll back the effective mirror set.
+        if (createdAt <= (this.activeCommunity?.mirrorsOrgAt ?? 0)) return null;
+        const v = parseMirrorsEvent(content);
+        if (!v) return null;
+        if (this.activeCommunity) {
+          this.activeCommunity = {...this.activeCommunity, mirrorsOrg: v, mirrorsOrgAt: createdAt};
+        }
+        return {mirrorsOrg: v, mirrorsOrgAt: createdAt};
+      }
       default:
         return null;
     }
@@ -5262,11 +5402,46 @@ export class AppRuntime {
       event.pubkey === this.activeOrganizerPubkey
     ) {
       const d = event.tags.find(t => t[0] === 'd')?.[1];
+      // Governance union anti-rollback (P2 §1.7, attack H): with mirrors unioned, more than one
+      // relay can deliver an org-config event for the same `d`. Read it as MAX(created_at) per
+      // (author, d) so a stale or withholding mirror replaying an OLDER doc — an expired ban, a
+      // since-widened roster, a since-shrunk mirror list — can never roll a live community back to
+      // it. This in-memory watermark is session-only; `stiq:mirrors` additionally checks the
+      // DURABLE `mirrorsOrgAt` field inside applyOrgConfig, since that specific d-tag must stay
+      // rollback-safe across a restart too.
+      if (d !== undefined) {
+        const prevAt = this._orgConfigAt.get(d);
+        if (prevAt !== undefined && prevAt > event.created_at) {
+          return;
+        }
+      }
       const patch = this.applyOrgConfig(d, event.content, event.created_at);
       if (patch) {
+        // Advance the per-d watermark ONLY now that the doc actually parsed to a real patch. Doing it
+        // BEFORE applyOrgConfig let a MALFORMED doc carrying a high created_at (applyOrgConfig → null,
+        // nothing applied) still bump the watermark and then permanently BLOCK a later legitimate doc
+        // whose (lower but still-newer-than-the-last-good) created_at now trips the rollback guard.
+        if (d !== undefined) this._orgConfigAt.set(d, event.created_at);
         void this.communities?.active().then(active => {
           if (active) void this.communities?.upsert({...active, ...patch});
         });
+        // A durable stiq:mirrors adoption must reach the LIVE transport without a reconnect
+        // (synthesis §1.9). applyOrgConfig already merged the new mirrorsOrg into this.activeCommunity,
+        // so effectiveMirrors/activeSecondaryMirrors reflect it synchronously here.
+        if (d === MIRRORS_D_TAG && this.activeCommunity) {
+          this.deps.onMirrorsChanged?.(this.activeSecondaryMirrors(this.activeCommunity.relayUrl));
+          // Keep the daemon's secondary onion-auth set in lock-step. If the set GREW with a new
+          // auth-gated mirror, ask the host to reconnect so Tor boots with its <host>.auth_private
+          // (it reads ClientOnionAuthDir only at startup); a public-onion or shrink-only change needs
+          // no restart (updateSecondaryMirrors connects a public newcomer live).
+          const prevExtra = getActiveOnionAuthExtra();
+          const nextExtra = deriveOnionAuthSet(effectiveMirrors(this.activeCommunity));
+          if (!sameOnionAuthSet(prevExtra, nextExtra)) {
+            setActiveOnionAuthExtra(nextExtra);
+            const grew = nextExtra.some(n => !prevExtra.some(p => p.onionHost === n.onionHost));
+            if (grew) this.deps.requestRelayReconnect?.();
+          }
+        }
         this.emit();
         return;
       }

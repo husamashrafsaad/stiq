@@ -24,6 +24,8 @@ import type {PostRules} from '../feed/postRules';
 import {normalizePictureRules, type PictureRules} from '../feed/pictureRules';
 import type {ReasonsConfig} from '../moderation/reasons';
 import type {RankingConfig} from '../feed/sort';
+import {MAX_MIRRORS} from '../onboarding/join';
+import {onionHostOf} from '../tor/onionAuth';
 
 export interface EnrolledCommunity {
   /** Stable id = the relay onion host (same relay ⇒ same community). KeyStore slot + per-cid DB
@@ -93,6 +95,23 @@ export interface EnrolledCommunity {
   reasons?: ReasonsConfig;
   /** Organizer-tuned Rising ranking (updated live via kind-30078 d=stiq:ranking). */
   ranking?: RankingConfig;
+  /**
+   * Multi-relay transport mirrors (P2 MirrorSet, synthesis §1.2). ALL three lists are additive and
+   * ordered by trust: a member's own manually-added mirrors, mirrors this device has observed as
+   * good, and the organizer-published mirror list (kind-30078 `d=stiq:mirrors`) — in that order, with
+   * `mirrorsOrg` deliberately LAST so an organizer publishing a shorter/different list can only ADD
+   * to or fill leftover cap slots in {@link effectiveMirrors}, never evict a user/known-good/seed
+   * mirror a member already trusts. See `upsert`'s absent-stays-absent guards below — the anti-erasure
+   * half of the invariant; the anti-rollback half (only a NEWER `stiq:mirrors` doc may replace
+   * `mirrorsOrg`) is enforced by the caller before upsert, gated on `mirrorsOrgAt`.
+   */
+  mirrorsUser?: RelayEntry[];
+  /** Mirrors this device has observed as reachable/good — structurally un-evictable, like mirrorsUser. */
+  mirrorsKnownGood?: RelayEntry[];
+  /** Organizer-published mirror list (kind-30078 `d=stiq:mirrors`) — LAST, cap-truncatable. */
+  mirrorsOrg?: RelayEntry[];
+  /** `created_at` of the applied `stiq:mirrors` doc — the anti-rollback gate for replacing mirrorsOrg. */
+  mirrorsOrgAt?: number;
 }
 
 const LIST_KEY = 'stiq.communities.list';
@@ -102,6 +121,48 @@ const ACTIVE_KEY = 'stiq.communities.active';
 export function communityId(relayUrl: string): string {
   const host = /^wss?:\/\/([a-z2-7]{56}\.onion)/i.exec(relayUrl.trim())?.[1];
   return host ? host.toLowerCase() : relayUrl.trim().toLowerCase();
+}
+
+/**
+ * De-dup a mirror list by HOST identity (not literal URL string) — `ws://<host>`, `wss://<host>`,
+ * and `ws://<host>/` all name the SAME relay, so treating them as distinct would let one physical
+ * mirror silently occupy several of the {@link MAX_MIRRORS} slots. First occurrence wins, which is
+ * what makes {@link effectiveMirrors}'s ordering (primary, then user, then known-good, then seed,
+ * then org LAST) into the anti-flooding guarantee described there. Falls back to the trimmed
+ * lower-cased URL for a non-onion entry (dev/test relays) so those still dedup sanely.
+ */
+export function dedupByOnionHost(entries: RelayEntry[]): RelayEntry[] {
+  const seen = new Set<string>();
+  const out: RelayEntry[] = [];
+  for (const entry of entries) {
+    const key = onionHostOf(entry.url) ?? entry.url.trim().toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(entry);
+  }
+  return out;
+}
+
+/**
+ * The relay set this device should open MirrorSet children against (P2 synthesis §1.2), in trust
+ * order and capped at {@link MAX_MIRRORS}. ORDER IS THE ANTI-FLOODING GUARANTEE: `mirrorsOrg` is
+ * placed LAST, so an organizer who publishes a shorter/different `stiq:mirrors` list — whether by
+ * accident, policy change, or an attempt to quietly de-list a mirror a member relies on — can only
+ * ADD to or fill leftover cap slots. It can never push a user-added, known-good, or join-code seed
+ * mirror out of the effective set; those three groups are only ever removed by the member's own
+ * device (never inferred from a relay-delivered doc).
+ */
+export function effectiveMirrors(c: EnrolledCommunity): RelayEntry[] {
+  const primary: RelayEntry = {url: c.relayUrl, onionAuthKey: c.onionAuthKey ?? null};
+  const primaryHost = onionHostOf(c.relayUrl) ?? c.relayUrl;
+  const seedRest = (c.relays ?? []).filter(r => (onionHostOf(r.url) ?? r.url) !== primaryHost);
+  return dedupByOnionHost([
+    primary,
+    ...(c.mirrorsUser ?? []),
+    ...(c.mirrorsKnownGood ?? []),
+    ...seedRest,
+    ...(c.mirrorsOrg ?? []),
+  ]).slice(0, MAX_MIRRORS);
 }
 
 /**
@@ -258,6 +319,22 @@ export class CommunityStore {
       }
       if (community.identityKey === undefined && existing.identityKey !== undefined) {
         merged.identityKey = existing.identityKey;
+      }
+      // Same defence for the three mirror lists (P2 synthesis §1.2): an incoming record that simply
+      // doesn't carry a given list (e.g. a re-join code with no `mirrorsUser`, or an org-config apply
+      // that only ever sets `mirrorsOrg`) must never erase mirrors already held in the other lists —
+      // erasure would silently shrink `effectiveMirrors` and undo the anti-flooding ordering. The
+      // created_at anti-rollback gate for REPLACING mirrorsOrg with a newer doc lives in the caller
+      // (AppRuntime), before upsert; this guard only prevents outright erasure.
+      if (community.mirrorsUser === undefined && existing.mirrorsUser !== undefined) {
+        merged.mirrorsUser = existing.mirrorsUser;
+      }
+      if (community.mirrorsKnownGood === undefined && existing.mirrorsKnownGood !== undefined) {
+        merged.mirrorsKnownGood = existing.mirrorsKnownGood;
+      }
+      if (community.mirrorsOrg === undefined && existing.mirrorsOrg !== undefined) {
+        merged.mirrorsOrg = existing.mirrorsOrg;
+        merged.mirrorsOrgAt = existing.mirrorsOrgAt;
       }
       list[idx] = merged;
     }
