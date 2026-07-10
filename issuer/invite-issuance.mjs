@@ -49,14 +49,6 @@ export async function issueInviteCredential(options) {
   if (!entry) {
     throw inviteError('Invite code not found: ' + inviteCode, dropInvalid);
   }
-  // Feature 4 expiry: a single funnel for BOTH the automated Tor mailbox and the manual HTTP sign
-  // path, since both call issueInviteCredential. Records without expiresAt (the default — Never)
-  // skip this entirely. Surfaces to the member like 'already used', not a silent drop, so an
-  // expired-but-unredeemed invite fails loudly instead of the request just vanishing.
-  if (entry.expiresAt && Date.now() > Date.parse(entry.expiresAt)) {
-    throw inviteError('This invite has expired');
-  }
-
   let reservedNow = false;
   if (entry.used) {
     // Legacy used invites have no request hash and remain strictly spent. A hash match is the only
@@ -70,6 +62,18 @@ export async function issueInviteCredential(options) {
     // Reserved before a process crash (or an in-flight same-request call): deterministically
     // re-sign the exact request and finish the persisted record below.
   } else {
+    // Feature 4 expiry: gate a NEW reservation only — the single funnel for BOTH the automated Tor
+    // mailbox and the manual HTTP sign path. A member who ALREADY minted a credential reaches the
+    // replay branch above and can re-fetch it even past expiry: expiry blocks issuing NEW
+    // credentials, never recovering an earned one whose response was lost. A present-but-unparseable
+    // expiresAt is treated as expired (fail-closed) so a corrupted record never means "live forever".
+    // Records without expiresAt (default Never) skip this. Surfaces like 'already used', not a drop.
+    if (entry.expiresAt !== undefined && entry.expiresAt !== null) {
+      const expMs = Date.parse(entry.expiresAt);
+      if (!Number.isFinite(expMs) || Date.now() > expMs) {
+        throw inviteError('This invite has expired');
+      }
+    }
     // Reserve synchronously before awaiting WebCrypto. Two different requests cannot both observe
     // an unused invite and race through blind signing.
     entry.used = true;

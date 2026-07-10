@@ -101,9 +101,19 @@ export type NotifyFn = (title: string, channelId: string, target: NavTarget) => 
 
 let _provider: NotifyFn | null = null;
 
+/**
+ * Unix-seconds floor stamped when the provider first goes live. Events with created_at BELOW it are
+ * historical relay replay (fresh install, community switch, clear-data, or reconnect backfill) and
+ * must NEVER raise an OS notification — otherwise the first sync fires a push for every conversation's
+ * latest DM, every accessible channel's latest broadcast, and every reply at once. Only genuinely
+ * post-launch events notify; missed-while-offline items still appear in the in-app center + badge.
+ */
+let _sessionFloor = 0;
+
 /** Register the delivery backend. Safe to call multiple times (last write wins). */
 export function setNotificationProvider(fn: NotifyFn): void {
   _provider = fn;
+  if (_sessionFloor === 0) _sessionFloor = Math.floor(Date.now() / 1000);
 }
 
 // ─── Persistence ──────────────────────────────────────────────────────────────
@@ -140,6 +150,18 @@ async function saveHwm(): Promise<void> {
   await AsyncStorage.setItem(HWM_KEY, JSON.stringify(obj));
 }
 
+/**
+ * True if `ts` is historical replay (created before this session's provider went live) — and, when
+ * so, advances the in-memory HWM to mark it seen. Callers then persist via saveHwm() and return
+ * WITHOUT raising an OS notification. Guarded on _sessionFloor > 0 (belt-and-suspenders; a provider
+ * is always registered before a composer runs, so the floor is set).
+ */
+function belowSessionFloor(key: string, ts: number): boolean {
+  if (_sessionFloor === 0 || ts >= _sessionFloor) return false;
+  _hwmMap.set(key, ts);
+  return true;
+}
+
 // ─── Mute API ─────────────────────────────────────────────────────────────────
 
 export async function muteSource(id: string): Promise<void> {
@@ -173,6 +195,21 @@ export async function isSourceMuted(id: string): Promise<boolean> {
   return _muteSet.has(id);
 }
 
+/** Ensure the mute set + HWM are loaded — call once at startup so isSourceMutedSync is accurate. */
+export async function ensureNotifLoaded(): Promise<void> {
+  await ensureLoaded();
+}
+
+/**
+ * Synchronous mute check against the in-memory set. The live-derived notification center
+ * (AppRuntime.deriveNotifications) must gate on the SAME legacy per-source mute toggles as the push
+ * path — otherwise a muted DM/channel stops pushing but still lists + re-lights the bell. Requires
+ * ensureNotifLoaded() to have run (AppRuntime does so in init); returns false before then.
+ */
+export function isSourceMutedSync(id: string): boolean {
+  return _muteSet.has(id);
+}
+
 /** Toggle mute for a source. Returns the new mute state. */
 export async function toggleMute(id: string): Promise<boolean> {
   const muted = await isSourceMuted(id);
@@ -203,6 +240,7 @@ export async function notifyDm(
   await ensurePrefsLoaded();
   const key = `dm:${peerPubkey}`;
   if (ts <= (_hwmMap.get(key) ?? 0)) return;
+  if (belowSessionFloor(key, ts)) { await saveHwm(); return; }
   if (_muteSet.has(key)) return;
 
   const prefs = getPrefs();
@@ -235,6 +273,7 @@ export async function notifyChannel(
   await ensurePrefsLoaded();
   const key = `ch:${channelId}`;
   if (ts <= (_hwmMap.get(key) ?? 0)) return;
+  if (belowSessionFloor(key, ts)) { await saveHwm(); return; }
   if (_muteSet.has(key)) return;
 
   const prefs = getPrefs();
@@ -270,6 +309,7 @@ export async function notifyComment(
   await ensurePrefsLoaded();
   const key = `co:${rootId}`;
   if (ts <= (_hwmMap.get(key) ?? 0)) return;
+  if (belowSessionFloor(key, ts)) { await saveHwm(); return; }
   if (_muteSet.has(allCommentsMuteId)) return;
 
   const prefs = getPrefs();

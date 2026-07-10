@@ -298,6 +298,30 @@ func TestHolderProofShipsDark(t *testing.T) {
 	}
 }
 
+// M2 (weight-pricing free-byte channel): stiq_spend tags are weight-exempt, so their COUNT must be
+// bounded even in DARK mode where the full holder proof is skipped — otherwise a member with one
+// token pads unpriced junk into stiq_spend tags. The bound counts RAW tags by name (spendTagCount),
+// so it also catches undecodable-base64 padding that extractSpendProofs drops.
+func TestHolderProofBoundsSpendCountEvenWhenDark(t *testing.T) {
+	sk := testIssuer(t)
+	m := newTokenMembership(sk)
+	// no SetHolderProofRequired — DARK (default false), so checkHolderProof does not run.
+
+	// Baseline: a bearer post (1 token, zero stiq_spend) is still admitted in dark mode.
+	if reject, msg := m.RejectEvent(context.Background(), blindEvent(1, mintCred(t, sk))); reject {
+		t.Fatalf("dark-mode bearer post (no stiq_spend) must be admitted: %s", msg)
+	}
+
+	// One token + a junk stiq_spend tag ⇒ bound is 0 ⇒ reject, even though the junk is UNDECODABLE
+	// base64 (extractSpendProofs would drop it; spendTagCount counts it by name).
+	ev := blindEvent(1, mintCred(t, sk))
+	ev.Tags = append(ev.Tags, nostr.Tag{"stiq_spend", "!!! not valid base64 padding !!!"})
+	ev.ID = ev.GetID()
+	if reject, _ := m.RejectEvent(context.Background(), ev); !reject {
+		t.Fatal("dark-mode event with a stiq_spend tag beyond tokenCount-1 must be rejected (free-byte channel)")
+	}
+}
+
 // The gate is hot-reloadable both ways (mirrors TestBlindRequiredToggles).
 func TestHolderProofToggles(t *testing.T) {
 	sk := testIssuer(t)

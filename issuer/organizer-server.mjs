@@ -1202,11 +1202,29 @@ const server = createServer(async (req, res) => {
   // frozen and expiry no longer means anything once redeemed.
   if (req.method === 'PATCH' && url.pathname.startsWith('/api/invite/')) {
     const code = decodeURIComponent(url.pathname.slice('/api/invite/'.length));
+    // Read + validate the body FIRST (the only async step). No await may straddle the
+    // load-modify-save of invites.json: the single-threaded mailbox redemption path also does
+    // load→mutate→save, so a redemption committing inside a body-read window would be clobbered
+    // back to unused here (double-mint). Distinguish an absent/null field (clear to Never) from a
+    // present-but-unparseable one (400) — for an expiry control, silently "live forever" is the
+    // dangerous fail direction.
+    let body;
+    try {
+      const raw = await readBody(req);
+      body = raw ? JSON.parse(raw) : {};
+    } catch { return json(res, {error: 'malformed body'}, 400); }
+    let next = null;
+    if (body && body.expiresAt !== undefined && body.expiresAt !== null) {
+      if (typeof body.expiresAt !== 'string' || !Number.isFinite(Date.parse(body.expiresAt))) {
+        return json(res, {error: 'invalid expiresAt'}, 400);
+      }
+      next = body.expiresAt;
+    }
     const inv   = loadInvites();
     const entry = inv[code];
     if (!entry) return json(res, {error: 'invite not found'}, 404);
     if (entry.used) return json(res, {ok: true, noop: true});
-    entry.expiresAt = await readExpiresAt(req);
+    entry.expiresAt = next;
     saveInvites(inv);
     return json(res, {ok: true});
   }

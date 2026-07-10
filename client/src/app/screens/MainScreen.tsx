@@ -1332,11 +1332,13 @@ export function MainScreen({
         setOpenGroupId(t.channelId);
       }
     } else {
+      // Always land on the feed so a tap is never a silent no-op (the previous behaviour when the
+      // root post had aged out of the cache — common for a cold-start tap on an older reply). Open
+      // the thread when the post is resolvable from the feed window or the runtime's event cache.
+      // TODO(fetch): thread an async fetch-by-id so an evicted root post can be pulled + opened.
+      setTab('feed');
       const item = feed.items.find(f => f.id === t.rootId) ?? onGetPostItem?.(t.rootId) ?? null;
-      if (item) {
-        setTab('feed');
-        setOpenPost(item);
-      }
+      if (item) setOpenPost(item);
     }
   };
 

@@ -329,6 +329,11 @@ import {
   notifyDm,
   notifyChannel,
   notifyComment,
+  ensureNotifLoaded,
+  isSourceMutedSync,
+  dmMuteId,
+  chMuteId,
+  allCommentsMuteId,
   type NotifItem,
 } from '../notifications/notifications';
 import {
@@ -1099,6 +1104,7 @@ export class AppRuntime {
       // community/identity — same tier as the settings above), so warm both here.
       ensurePrefsLoaded(),
       ensureNotifOpenedLoaded(),
+      ensureNotifLoaded(),
     ]);
 
     // Hydrate every per-community/per-identity store under the active namespace.
@@ -2648,10 +2654,15 @@ export class AppRuntime {
     const items: NotifItem[] = [];
 
     // Replies to my posts. NIP-22 uppercase 'P' tag = root event's author pubkey (mirrors the
-    // gate in handleIncomingEvent's live notifyComment call).
+    // gate in handleIncomingEvent's live notifyComment call). Honor the legacy all-comments mute the
+    // push path checks (allCommentsMuteId) so a muted source doesn't keep listing + lighting the bell.
+    const commentsMuted = isSourceMutedSync(allCommentsMuteId);
     for (const ev of this.deps.store.query({kinds: [Kind.Comment]})) {
+      if (commentsMuted) break;
       const rootAuthorPubkey = ev.tags.find(t => t[0] === 'P')?.[1];
       if (rootAuthorPubkey !== this.myPubkey) continue;
+      if (ev.pubkey === this.myPubkey) continue; // my own reply to my own post — never notify me
+
       const rootId = ev.tags.find(t => t[0] === 'E')?.[1];
       if (!rootId) continue;
       const rootItem = this.feedItemFor(rootId);
@@ -2669,6 +2680,7 @@ export class AppRuntime {
     for (const conv of this.inbox) {
       const latest = this.latestIncoming(conv.messages);
       if (!latest) continue;
+      if (isSourceMutedSync(dmMuteId(latest.sender))) continue; // honor the per-peer push mute
       const desc: NotifDescriptor = {kind: 'dm', peer: latest.sender};
       if (!isNotifAllowed(prefs, desc)) continue;
       const name = this.displayNames.nameFor(latest.sender);
@@ -2692,6 +2704,7 @@ export class AppRuntime {
     for (const ch of channels) {
       const latestEv = latestByChannel.get(ch.id);
       if (!latestEv) continue;
+      if (isSourceMutedSync(chMuteId(ch.id))) continue; // honor the per-channel push mute
       // NIP-53 Live Activities are the only channels listChannels() returns — always 'channel'/'public'.
       const desc: NotifDescriptor = {kind: 'channel', channelId: ch.id, channelType: 'channel'};
       if (!isNotifAllowed(prefs, desc)) continue;
@@ -5528,9 +5541,10 @@ export class AppRuntime {
     }
 
     if (event.kind === Kind.Comment && this.myPubkey) {
-      // NIP-22 uppercase 'P' tag = root event's author pubkey
+      // NIP-22 uppercase 'P' tag = root event's author pubkey. Exclude my own reply to my own post
+      // (event.pubkey === me) — a self-reply must never notify me.
       const rootAuthorPubkey = event.tags.find(t => t[0] === 'P')?.[1];
-      if (rootAuthorPubkey === this.myPubkey) {
+      if (rootAuthorPubkey === this.myPubkey && event.pubkey !== this.myPubkey) {
         const rootId = event.tags.find(t => t[0] === 'E')?.[1];
         if (rootId) {
           const rootItem = this.feedItemFor(rootId);

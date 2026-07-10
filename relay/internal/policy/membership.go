@@ -468,6 +468,17 @@ func (m *Membership) handleBlindPost(event *nostr.Event) (reject bool, msg strin
 	if len(ids) < need {
 		return true, reason(codeTokenInsufficient, fmt.Sprintf("blocked: event needs %d tokens, has %d", need, len(ids)))
 	}
+	// Bound the number of stiq_spend tags UNCONDITIONALLY — even in dark mode where the full holder
+	// proof below is skipped. stiq_spend tags are weight-exempt (weight.go chargeableSize), so an
+	// unbounded count is a free, unpriced payload channel: a member with one token could pad
+	// max_event_bytes of junk into stiq_spend tags for a TokenCost of 1, defeating weight-pricing.
+	// Count RAW tags by name (spendTagCount), NOT decoded proofs — weight exemption keys on the tag
+	// NAME, so undecodable-base64 padding is weight-exempt too and must be bounded here. A conformant
+	// client emits at most one proof per token beyond token 0; a pre-P3 bearer client emits zero
+	// (still passes). Excess ⇒ reject, independent of holderProofRequired.
+	if spendTagCount(event) > len(creds)-1 {
+		return true, reason(codeHolderProofInvalid, "blocked: too many holder proofs")
+	}
 	// P3 holder-bound-token proof (ships dark, gated on holderProofRequired): runs AFTER the RSA
 	// issuer-signature loop above and BEFORE SpendAllForEvent below, so a failed proof never spends
 	// a token. Uses the POSITIONAL (non-deduped) creds so stiq_spend[i-1] pairs with the i-th
@@ -539,6 +550,20 @@ func extractSpendProofs(event *nostr.Event) [][]byte {
 		}
 	}
 	return proofs
+}
+
+// spendTagCount counts EVERY stiq_spend tag by NAME — including undecodable-base64 ones that
+// extractSpendProofs silently drops. The weight exemption (weight.go chargeableSize) keys on the tag
+// name, so the free-byte bound in handleBlindPost must too: otherwise an attacker could pad
+// garbage-base64 stiq_spend tags that are weight-exempt yet invisible to the decoded-proof count.
+func spendTagCount(event *nostr.Event) int {
+	n := 0
+	for _, tag := range event.Tags {
+		if len(tag) >= 1 && tag[0] == tagSpend {
+			n++
+		}
+	}
+	return n
 }
 
 // spendMessage computes the 32-byte digest a P3 holder-bound spend proof (token i>=1) signs:

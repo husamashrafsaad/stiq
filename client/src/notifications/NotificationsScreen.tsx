@@ -219,29 +219,15 @@ export function NotificationsScreen({
               onValueChange={v => commit({...draft, channels: {...draft.channels, enabled: v}})}
               c={c}
             />
+            {/* v1 generates notifications only for NIP-53 channel broadcasts, so only that
+                channel-type toggle is exposed. The group/broadcast pref fields remain in the model
+                (default on, no effect) for when those sources are wired — no dead toggles shown. */}
             <ToggleRow
               label="Channels"
               sub="NIP-53 live activities"
               value={draft.channels.byType.channel}
               onValueChange={v =>
                 commit({...draft, channels: {...draft.channels, byType: {...draft.channels.byType, channel: v}}})
-              }
-              c={c}
-            />
-            <ToggleRow
-              label="Groups"
-              sub="NIP-29 relay groups"
-              value={draft.channels.byType.group}
-              onValueChange={v =>
-                commit({...draft, channels: {...draft.channels, byType: {...draft.channels.byType, group: v}}})
-              }
-              c={c}
-            />
-            <ToggleRow
-              label="Broadcasts"
-              value={draft.channels.byType.broadcast}
-              onValueChange={v =>
-                commit({...draft, channels: {...draft.channels, byType: {...draft.channels.byType, broadcast: v}}})
               }
               c={c}
             />

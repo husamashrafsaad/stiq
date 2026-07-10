@@ -41,6 +41,11 @@ jest.mock('./prefs', () => ({
 
 const MUTE_KEY = 'stiq.notif.muted';
 
+// Composer timestamps must sit at/after the session floor (stamped when setNotificationProvider is
+// first called ≈ now) — only post-launch events raise an OS notification. Offsets are relative to NOW
+// so relative ordering (for HWM-dedup tests) is preserved while every ts stays above the floor.
+const NOW = Math.floor(Date.now() / 1000);
+
 describe('notifications mute persistence', () => {
   beforeEach(() => {
     mockStore = {};
@@ -121,7 +126,7 @@ describe('composer titles + NavTarget + prefs gating', () => {
     const notif = require('./notifications');
     const provider = makeProvider();
     notif.setNotificationProvider(provider);
-    await notif.notifyDm('peerA', 'Alice', 100);
+    await notif.notifyDm('peerA', 'Alice', NOW + 100);
     expect(provider).toHaveBeenCalledWith('Message from Alice', 'dm', {kind: 'dm', peer: 'peerA'});
   });
 
@@ -129,7 +134,7 @@ describe('composer titles + NavTarget + prefs gating', () => {
     const notif = require('./notifications');
     const provider = makeProvider();
     notif.setNotificationProvider(provider);
-    await notif.notifyDm('peerB', '', 100);
+    await notif.notifyDm('peerB', '', NOW + 100);
     expect(provider).toHaveBeenCalledWith('Message from Someone', 'dm', {kind: 'dm', peer: 'peerB'});
   });
 
@@ -139,7 +144,7 @@ describe('composer titles + NavTarget + prefs gating', () => {
     prefs.isNameHidden.mockReturnValue(true);
     const provider = makeProvider();
     notif.setNotificationProvider(provider);
-    await notif.notifyDm('peerC', 'Bob', 100);
+    await notif.notifyDm('peerC', 'Bob', NOW + 100);
     expect(provider).toHaveBeenCalledWith('New message', 'dm', {kind: 'dm', peer: 'peerC'});
   });
 
@@ -148,7 +153,7 @@ describe('composer titles + NavTarget + prefs gating', () => {
     const prefs = require('./prefs');
     const provider = makeProvider();
     notif.setNotificationProvider(provider);
-    await notif.notifyChannel('chan1', 'general', 'public', 100);
+    await notif.notifyChannel('chan1', 'general', 'public', NOW + 100);
     expect(provider).toHaveBeenCalledWith(
       '#general — new post',
       'channel',
@@ -165,7 +170,7 @@ describe('composer titles + NavTarget + prefs gating', () => {
     const prefs = require('./prefs');
     const provider = makeProvider();
     notif.setNotificationProvider(provider);
-    await notif.notifyChannel('chan2', 'mods', 'group', 200);
+    await notif.notifyChannel('chan2', 'mods', 'group', NOW + 200);
     expect(provider).toHaveBeenCalledWith(
       '#mods — new post',
       'channel',
@@ -181,7 +186,7 @@ describe('composer titles + NavTarget + prefs gating', () => {
     const notif = require('./notifications');
     const provider = makeProvider();
     notif.setNotificationProvider(provider);
-    await notif.notifyComment('root1', 'Carol', 'note', 100);
+    await notif.notifyComment('root1', 'Carol', 'note', NOW + 100);
     expect(provider).toHaveBeenCalledWith('Carol replied', 'comment', {kind: 'post', rootId: 'root1'});
   });
 
@@ -189,7 +194,7 @@ describe('composer titles + NavTarget + prefs gating', () => {
     const notif = require('./notifications');
     const provider = makeProvider();
     notif.setNotificationProvider(provider);
-    await notif.notifyComment('root2', '', 'note', 100);
+    await notif.notifyComment('root2', '', 'note', NOW + 100);
     expect(provider).toHaveBeenCalledWith('Someone replied', 'comment', {kind: 'post', rootId: 'root2'});
   });
 
@@ -199,7 +204,7 @@ describe('composer titles + NavTarget + prefs gating', () => {
     prefs.isNameHidden.mockReturnValue(true);
     const provider = makeProvider();
     notif.setNotificationProvider(provider);
-    await notif.notifyComment('root3', 'Dave', 'article', 100);
+    await notif.notifyComment('root3', 'Dave', 'article', NOW + 100);
     expect(provider).toHaveBeenCalledWith('New reply', 'comment', {kind: 'post', rootId: 'root3'});
   });
 
@@ -207,7 +212,7 @@ describe('composer titles + NavTarget + prefs gating', () => {
     const notif = require('./notifications');
     const provider = makeProvider();
     notif.setNotificationProvider(provider);
-    await notif.notifyDm('peerZ', 'Zed', 100);
+    await notif.notifyDm('peerZ', 'Zed', NOW + 100);
     for (const call of provider.mock.calls) {
       expect(call).toHaveLength(3);
       expect(typeof call[0]).toBe('string');
@@ -222,9 +227,9 @@ describe('composer titles + NavTarget + prefs gating', () => {
     prefs.isNotifAllowed.mockReturnValue(false);
     const provider = makeProvider();
     notif.setNotificationProvider(provider);
-    await notif.notifyDm('peerD', 'Eve', 100);
-    await notif.notifyChannel('chan3', 'x', 'public', 100);
-    await notif.notifyComment('root4', 'Eve', 'note', 100);
+    await notif.notifyDm('peerD', 'Eve', NOW + 100);
+    await notif.notifyChannel('chan3', 'x', 'public', NOW + 100);
+    await notif.notifyComment('root4', 'Eve', 'note', NOW + 100);
     expect(provider).not.toHaveBeenCalled();
   });
 
@@ -232,10 +237,10 @@ describe('composer titles + NavTarget + prefs gating', () => {
     const notif = require('./notifications');
     const provider = makeProvider();
     notif.setNotificationProvider(provider);
-    await notif.notifyDm('peerE', 'Frank', 100);
+    await notif.notifyDm('peerE', 'Frank', NOW + 100);
     expect(provider).toHaveBeenCalledTimes(1);
-    await notif.notifyDm('peerE', 'Frank', 100); // same ts -> not newer
-    await notif.notifyDm('peerE', 'Frank', 50);  // older ts
+    await notif.notifyDm('peerE', 'Frank', NOW + 100); // same ts -> not newer
+    await notif.notifyDm('peerE', 'Frank', NOW + 50);  // older ts
     expect(provider).toHaveBeenCalledTimes(1);
   });
 
@@ -244,7 +249,7 @@ describe('composer titles + NavTarget + prefs gating', () => {
     const provider = makeProvider();
     notif.setNotificationProvider(provider);
     await notif.muteSource(notif.dmMuteId('peerF'));
-    await notif.notifyDm('peerF', 'Gina', 100);
+    await notif.notifyDm('peerF', 'Gina', NOW + 100);
     expect(provider).not.toHaveBeenCalled();
   });
 
@@ -253,7 +258,7 @@ describe('composer titles + NavTarget + prefs gating', () => {
     const provider = makeProvider();
     notif.setNotificationProvider(provider);
     await notif.muteSource(notif.chMuteId('chan9'));
-    await notif.notifyChannel('chan9', 'y', 'public', 100);
+    await notif.notifyChannel('chan9', 'y', 'public', NOW + 100);
     expect(provider).not.toHaveBeenCalled();
   });
 
@@ -262,15 +267,28 @@ describe('composer titles + NavTarget + prefs gating', () => {
     const provider = makeProvider();
     notif.setNotificationProvider(provider);
     await notif.muteSource(notif.allCommentsMuteId);
-    await notif.notifyComment('root5', 'Hank', 'note', 100);
+    await notif.notifyComment('root5', 'Hank', 'note', NOW + 100);
     expect(provider).not.toHaveBeenCalled();
+  });
+
+  it('suppresses historical replay below the session floor but still fires post-launch events', async () => {
+    const notif = require('./notifications');
+    const provider = makeProvider();
+    notif.setNotificationProvider(provider); // stamps the session floor at ~now
+    // A historical event (created long before launch) — the first-sync/reconnect replay case — must
+    // NOT raise an OS notification, even though it is "newer" than the fresh (zero) high-water mark.
+    await notif.notifyDm('peerHist', 'Old', NOW - 100000);
+    expect(provider).not.toHaveBeenCalled();
+    // A genuinely post-launch event for the SAME source still fires — the floor never permanently mutes.
+    await notif.notifyDm('peerHist', 'New', NOW + 100);
+    expect(provider).toHaveBeenCalledWith('Message from New', 'dm', {kind: 'dm', peer: 'peerHist'});
   });
 
   it('is a no-op when no provider is registered', async () => {
     const notif = require('./notifications');
-    await expect(notif.notifyDm('peerG', 'Ivy', 100)).resolves.toBeUndefined();
-    await expect(notif.notifyChannel('chan10', 'z', 'public', 100)).resolves.toBeUndefined();
-    await expect(notif.notifyComment('root6', 'Ivy', 'note', 100)).resolves.toBeUndefined();
+    await expect(notif.notifyDm('peerG', 'Ivy', NOW + 100)).resolves.toBeUndefined();
+    await expect(notif.notifyChannel('chan10', 'z', 'public', NOW + 100)).resolves.toBeUndefined();
+    await expect(notif.notifyComment('root6', 'Ivy', 'note', NOW + 100)).resolves.toBeUndefined();
   });
 });
 
