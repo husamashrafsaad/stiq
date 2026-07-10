@@ -281,6 +281,23 @@ export interface AppShellProps {
   onGetGroupReplies?: (groupId: string) => Map<string, Event[]>;
   onOpenGroup?: (groupId: string) => void;
   onCloseGroup?: (groupId: string) => void;
+
+  // ── Notifications (bell + live-derived center + tap-to-navigate) ──
+  /** Pending post-tap navigation target from a notification (foreground/background tap or
+   *  cold-start getInitialNotification, replayed after runtime hydration). Consumed once by
+   *  MainScreen, then cleared via onPendingNavHandled — mirrors incomingJoinCode/onJoinCodeConsumed. */
+  pendingNav?: import('../notifications/notifications').NavTarget | null;
+  onPendingNavHandled?: () => void;
+  /** Whether the notification bell should show its unread dot. */
+  notifUnread?: boolean;
+  /** Snapshot of the live-derived notification list, taken when the notification center opens. */
+  onGetNotifications?: () => import('../notifications/notifications').NotifItem[];
+  /** Current notification preferences (dm/channel/post-type/reply/hide-names toggles). */
+  onGetNotificationPrefs?: () => import('../notifications/prefs').NotificationPrefs;
+  /** Persist new notification preferences. */
+  onSetNotificationPrefs?: (next: import('../notifications/prefs').NotificationPrefs) => void;
+  /** Mark the live-derived notification list seen up to now — clears the bell's unread dot. */
+  onNotificationsOpened?: () => void;
 }
 
 export function AppShell(props: AppShellProps): React.JSX.Element {
@@ -443,6 +460,13 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetGroupReplies={props.onGetGroupReplies}
           onOpenGroup={props.onOpenGroup}
           onCloseGroup={props.onCloseGroup}
+          pendingNav={props.pendingNav}
+          onPendingNavHandled={props.onPendingNavHandled}
+          notifUnread={props.notifUnread}
+          onGetNotifications={props.onGetNotifications}
+          onGetNotificationPrefs={props.onGetNotificationPrefs}
+          onSetNotificationPrefs={props.onSetNotificationPrefs}
+          onNotificationsOpened={props.onNotificationsOpened}
         />
         );
       default:

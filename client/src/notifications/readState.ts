@@ -73,3 +73,40 @@ export function unreadCount(
   }
   return n;
 }
+
+// ─── Notification-center "last opened" watermark ───────────────────────────────
+//
+// Single lightweight timestamp driving the bell's unread DOT (not a count). Distinct from the
+// per-source `_seen` map above: this is ONE global watermark for the whole live-derived
+// notification list, bumped only when the user opens the notification center itself.
+
+const NOTIF_OPENED_KEY = 'stiq.notif.opened';
+
+let _notifOpenedLoaded = false;
+let _notifOpened = 0;
+
+/** Load the persisted watermark into memory once. Safe to await repeatedly. */
+export async function ensureNotifOpenedLoaded(): Promise<void> {
+  if (_notifOpenedLoaded) return;
+  _notifOpenedLoaded = true;
+  try {
+    const raw = await AsyncStorage.getItem(NOTIF_OPENED_KEY);
+    if (raw != null) {
+      const n = Number(raw);
+      if (!Number.isNaN(n)) _notifOpened = n;
+    }
+  } catch { /* fresh state is fine */ }
+}
+
+/** Unix-seconds the notification center was last opened (0 if never). Synchronous — call after load. */
+export function notifLastOpened(): number {
+  return _notifOpened;
+}
+
+/** Mark the notification center opened up to `ts`. Monotonic — never moves backwards. */
+export async function markNotifOpened(ts: number): Promise<void> {
+  await ensureNotifOpenedLoaded();
+  if (ts <= _notifOpened) return;
+  _notifOpened = ts;
+  try { await AsyncStorage.setItem(NOTIF_OPENED_KEY, String(ts)); } catch { /* best effort */ }
+}

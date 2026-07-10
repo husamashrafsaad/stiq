@@ -86,6 +86,13 @@ export class Enrollment {
     blindRsa: BlindRsaClient,
     inviteCode: string,
   ): Promise<{enrollment: Enrollment; requestQr: string; blinded: Uint8Array}> {
+    if (!community.issuerPublicKey) {
+      // Defensive last-resort guard: a v2 join code may leave `issuerPublicKey` as the '' DEFERRED
+      // sentinel until the caller has fetched + verified it against the pinned `cid` over Tor (see
+      // App.tsx exchangeFnRef). Every real caller resolves it before reaching here — this only
+      // stops an unresolved key from ever being blinded/signed against.
+      throw new Error('community issuer key is not resolved yet');
+    }
     const secretKey = generateSecretKey();
     const pubkey = getPublicKey(secretKey);
     const token = randomBytes(TOKEN_BYTES);

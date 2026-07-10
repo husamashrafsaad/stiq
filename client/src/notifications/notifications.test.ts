@@ -27,7 +27,24 @@ jest.mock('@react-native-async-storage/async-storage', () => ({
   },
 }));
 
+// ./prefs is B5-owned (client/src/notifications/prefs.ts). Mock it here so this suite can control
+// isNotifAllowed/isNameHidden/getPrefs per test without depending on the real pref-persistence
+// logic. jest.resetModules() (used throughout this file to simulate fresh app-process module
+// state) re-invokes this factory, producing fresh jest.fn()s each time — so per-test setup below
+// always starts from a clean mock.
+jest.mock('./prefs', () => ({
+  ensurePrefsLoaded: jest.fn().mockResolvedValue(undefined),
+  getPrefs: jest.fn(() => ({})),
+  isNotifAllowed: jest.fn(() => true),
+  isNameHidden: jest.fn(() => false),
+}));
+
 const MUTE_KEY = 'stiq.notif.muted';
+
+// Composer timestamps must sit at/after the session floor (stamped when setNotificationProvider is
+// first called ≈ now) — only post-launch events raise an OS notification. Offsets are relative to NOW
+// so relative ordering (for HWM-dedup tests) is preserved while every ts stays above the floor.
+const NOW = Math.floor(Date.now() / 1000);
 
 describe('notifications mute persistence', () => {
   beforeEach(() => {
@@ -85,5 +102,265 @@ describe('notifications mute persistence', () => {
     mockFailNextWrite = true;
     await expect(notif.toggleMute('ch:5')).rejects.toThrow('disk full');
     expect(await notif.isSourceMuted('ch:5')).toBe(false);
+  });
+});
+
+describe('composer titles + NavTarget + prefs gating', () => {
+  beforeEach(() => {
+    mockStore = {};
+    mockFailNextWrite = false;
+    jest.resetModules();
+    // Default: prefs allow everything, names shown. Individual tests override as needed.
+    const prefs = require('./prefs');
+    prefs.ensurePrefsLoaded.mockResolvedValue(undefined);
+    prefs.getPrefs.mockReturnValue({});
+    prefs.isNotifAllowed.mockReturnValue(true);
+    prefs.isNameHidden.mockReturnValue(false);
+  });
+
+  function makeProvider() {
+    return jest.fn().mockResolvedValue(undefined);
+  }
+
+  it('notifyDm shows "Message from {name}" when names are not hidden', async () => {
+    const notif = require('./notifications');
+    const provider = makeProvider();
+    notif.setNotificationProvider(provider);
+    await notif.notifyDm('peerA', 'Alice', NOW + 100);
+    expect(provider).toHaveBeenCalledWith('Message from Alice', 'dm', {kind: 'dm', peer: 'peerA'});
+  });
+
+  it('notifyDm falls back to "Message from Someone" for an empty display name', async () => {
+    const notif = require('./notifications');
+    const provider = makeProvider();
+    notif.setNotificationProvider(provider);
+    await notif.notifyDm('peerB', '', NOW + 100);
+    expect(provider).toHaveBeenCalledWith('Message from Someone', 'dm', {kind: 'dm', peer: 'peerB'});
+  });
+
+  it('notifyDm shows "New message" when hideNamesOnLockscreen is on', async () => {
+    const notif = require('./notifications');
+    const prefs = require('./prefs');
+    prefs.isNameHidden.mockReturnValue(true);
+    const provider = makeProvider();
+    notif.setNotificationProvider(provider);
+    await notif.notifyDm('peerC', 'Bob', NOW + 100);
+    expect(provider).toHaveBeenCalledWith('New message', 'dm', {kind: 'dm', peer: 'peerC'});
+  });
+
+  it('notifyChannel builds the title + NavTarget and maps public -> channel descriptor', async () => {
+    const notif = require('./notifications');
+    const prefs = require('./prefs');
+    const provider = makeProvider();
+    notif.setNotificationProvider(provider);
+    await notif.notifyChannel('chan1', 'general', 'public', NOW + 100);
+    expect(provider).toHaveBeenCalledWith(
+      '#general — new post',
+      'channel',
+      {kind: 'channel', channelId: 'chan1', channelType: 'public'},
+    );
+    expect(prefs.isNotifAllowed).toHaveBeenCalledWith(
+      expect.anything(),
+      {kind: 'channel', channelId: 'chan1', channelType: 'channel'},
+    );
+  });
+
+  it('notifyChannel maps group -> group descriptor while NavTarget keeps "group"', async () => {
+    const notif = require('./notifications');
+    const prefs = require('./prefs');
+    const provider = makeProvider();
+    notif.setNotificationProvider(provider);
+    await notif.notifyChannel('chan2', 'mods', 'group', NOW + 200);
+    expect(provider).toHaveBeenCalledWith(
+      '#mods — new post',
+      'channel',
+      {kind: 'channel', channelId: 'chan2', channelType: 'group'},
+    );
+    expect(prefs.isNotifAllowed).toHaveBeenCalledWith(
+      expect.anything(),
+      {kind: 'channel', channelId: 'chan2', channelType: 'group'},
+    );
+  });
+
+  it('notifyComment shows "{name} replied" and targets the root post', async () => {
+    const notif = require('./notifications');
+    const provider = makeProvider();
+    notif.setNotificationProvider(provider);
+    await notif.notifyComment('root1', 'Carol', 'note', NOW + 100);
+    expect(provider).toHaveBeenCalledWith('Carol replied', 'comment', {kind: 'post', rootId: 'root1'});
+  });
+
+  it('notifyComment falls back to "Someone replied" for an empty display name', async () => {
+    const notif = require('./notifications');
+    const provider = makeProvider();
+    notif.setNotificationProvider(provider);
+    await notif.notifyComment('root2', '', 'note', NOW + 100);
+    expect(provider).toHaveBeenCalledWith('Someone replied', 'comment', {kind: 'post', rootId: 'root2'});
+  });
+
+  it('notifyComment shows "New reply" when hideNamesOnLockscreen is on', async () => {
+    const notif = require('./notifications');
+    const prefs = require('./prefs');
+    prefs.isNameHidden.mockReturnValue(true);
+    const provider = makeProvider();
+    notif.setNotificationProvider(provider);
+    await notif.notifyComment('root3', 'Dave', 'article', NOW + 100);
+    expect(provider).toHaveBeenCalledWith('New reply', 'comment', {kind: 'post', rootId: 'root3'});
+  });
+
+  it('every composer call passes exactly (title, channelId, target) — no body ever leaks through', async () => {
+    const notif = require('./notifications');
+    const provider = makeProvider();
+    notif.setNotificationProvider(provider);
+    await notif.notifyDm('peerZ', 'Zed', NOW + 100);
+    for (const call of provider.mock.calls) {
+      expect(call).toHaveLength(3);
+      expect(typeof call[0]).toBe('string');
+      expect(typeof call[1]).toBe('string');
+      expect(typeof call[2]).toBe('object');
+    }
+  });
+
+  it('isNotifAllowed()===false suppresses the provider for all three composers', async () => {
+    const notif = require('./notifications');
+    const prefs = require('./prefs');
+    prefs.isNotifAllowed.mockReturnValue(false);
+    const provider = makeProvider();
+    notif.setNotificationProvider(provider);
+    await notif.notifyDm('peerD', 'Eve', NOW + 100);
+    await notif.notifyChannel('chan3', 'x', 'public', NOW + 100);
+    await notif.notifyComment('root4', 'Eve', 'note', NOW + 100);
+    expect(provider).not.toHaveBeenCalled();
+  });
+
+  it('HWM dedup still suppresses repeat/older timestamps regardless of prefs', async () => {
+    const notif = require('./notifications');
+    const provider = makeProvider();
+    notif.setNotificationProvider(provider);
+    await notif.notifyDm('peerE', 'Frank', NOW + 100);
+    expect(provider).toHaveBeenCalledTimes(1);
+    await notif.notifyDm('peerE', 'Frank', NOW + 100); // same ts -> not newer
+    await notif.notifyDm('peerE', 'Frank', NOW + 50);  // older ts
+    expect(provider).toHaveBeenCalledTimes(1);
+  });
+
+  it('legacy per-peer mute still suppresses DMs (push-only pre-filter ahead of prefs)', async () => {
+    const notif = require('./notifications');
+    const provider = makeProvider();
+    notif.setNotificationProvider(provider);
+    await notif.muteSource(notif.dmMuteId('peerF'));
+    await notif.notifyDm('peerF', 'Gina', NOW + 100);
+    expect(provider).not.toHaveBeenCalled();
+  });
+
+  it('legacy per-channel mute still suppresses channel notifications', async () => {
+    const notif = require('./notifications');
+    const provider = makeProvider();
+    notif.setNotificationProvider(provider);
+    await notif.muteSource(notif.chMuteId('chan9'));
+    await notif.notifyChannel('chan9', 'y', 'public', NOW + 100);
+    expect(provider).not.toHaveBeenCalled();
+  });
+
+  it('legacy allCommentsMuteId still suppresses reply notifications', async () => {
+    const notif = require('./notifications');
+    const provider = makeProvider();
+    notif.setNotificationProvider(provider);
+    await notif.muteSource(notif.allCommentsMuteId);
+    await notif.notifyComment('root5', 'Hank', 'note', NOW + 100);
+    expect(provider).not.toHaveBeenCalled();
+  });
+
+  it('suppresses historical replay below the session floor but still fires post-launch events', async () => {
+    const notif = require('./notifications');
+    const provider = makeProvider();
+    notif.setNotificationProvider(provider); // stamps the session floor at ~now
+    // A historical event (created long before launch) — the first-sync/reconnect replay case — must
+    // NOT raise an OS notification, even though it is "newer" than the fresh (zero) high-water mark.
+    await notif.notifyDm('peerHist', 'Old', NOW - 100000);
+    expect(provider).not.toHaveBeenCalled();
+    // A genuinely post-launch event for the SAME source still fires — the floor never permanently mutes.
+    await notif.notifyDm('peerHist', 'New', NOW + 100);
+    expect(provider).toHaveBeenCalledWith('Message from New', 'dm', {kind: 'dm', peer: 'peerHist'});
+  });
+
+  it('is a no-op when no provider is registered', async () => {
+    const notif = require('./notifications');
+    await expect(notif.notifyDm('peerG', 'Ivy', NOW + 100)).resolves.toBeUndefined();
+    await expect(notif.notifyChannel('chan10', 'z', 'public', NOW + 100)).resolves.toBeUndefined();
+    await expect(notif.notifyComment('root6', 'Ivy', 'note', NOW + 100)).resolves.toBeUndefined();
+  });
+});
+
+describe('encodeNavTarget / decodeNavTarget', () => {
+  it('round-trips a dm target', () => {
+    const notif = require('./notifications');
+    const t = {kind: 'dm', peer: 'abc123'};
+    expect(notif.decodeNavTarget(notif.encodeNavTarget(t))).toEqual(t);
+  });
+
+  it('round-trips a channel target', () => {
+    const notif = require('./notifications');
+    const t = {kind: 'channel', channelId: 'c1', channelType: 'group'};
+    expect(notif.decodeNavTarget(notif.encodeNavTarget(t))).toEqual(t);
+  });
+
+  it('round-trips a post target', () => {
+    const notif = require('./notifications');
+    const t = {kind: 'post', rootId: 'r1'};
+    expect(notif.decodeNavTarget(notif.encodeNavTarget(t))).toEqual(t);
+  });
+
+  it('returns null for malformed or unrecognized input instead of throwing', () => {
+    const notif = require('./notifications');
+    expect(notif.decodeNavTarget(null)).toBeNull();
+    expect(notif.decodeNavTarget(undefined)).toBeNull();
+    expect(notif.decodeNavTarget('a string')).toBeNull();
+    expect(notif.decodeNavTarget(42)).toBeNull();
+    expect(notif.decodeNavTarget({})).toBeNull();
+    expect(notif.decodeNavTarget({kind: 'dm'})).toBeNull(); // missing peer
+    expect(notif.decodeNavTarget({kind: 'dm', peer: ''})).toBeNull(); // empty peer
+    expect(notif.decodeNavTarget({kind: 'channel', channelId: 'x'})).toBeNull(); // missing channelType
+    expect(notif.decodeNavTarget({kind: 'channel', channelId: 'x', channelType: 'weird'})).toBeNull();
+    expect(notif.decodeNavTarget({kind: 'post'})).toBeNull(); // missing rootId
+    expect(notif.decodeNavTarget({kind: 'bogus', peer: 'x'})).toBeNull();
+  });
+});
+
+describe('readState: notification-center lastOpened watermark', () => {
+  beforeEach(() => {
+    mockStore = {};
+    mockFailNextWrite = false;
+    jest.resetModules();
+  });
+
+  it('starts at 0 before anything is marked opened', async () => {
+    const readState = require('./readState');
+    await readState.ensureNotifOpenedLoaded();
+    expect(readState.notifLastOpened()).toBe(0);
+  });
+
+  it('markNotifOpened advances the watermark and persists it', async () => {
+    const readState = require('./readState');
+    await readState.markNotifOpened(100);
+    expect(readState.notifLastOpened()).toBe(100);
+    expect(mockStore['stiq.notif.opened']).toBe('100');
+  });
+
+  it('markNotifOpened is monotonic — never moves backwards', async () => {
+    const readState = require('./readState');
+    await readState.markNotifOpened(200);
+    await readState.markNotifOpened(150);
+    expect(readState.notifLastOpened()).toBe(200);
+  });
+
+  it('reloads the persisted watermark on a fresh module instance', async () => {
+    let readState = require('./readState');
+    await readState.markNotifOpened(300);
+
+    jest.resetModules();
+    readState = require('./readState');
+    await readState.ensureNotifOpenedLoaded();
+    expect(readState.notifLastOpened()).toBe(300);
   });
 });

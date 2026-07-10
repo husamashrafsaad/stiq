@@ -41,7 +41,9 @@ import {runTokenDraw} from '../blind/drawExchange';
 import {runReadUnlock} from '../blind/readUnlock';
 import {setBytesPerToken} from '../blind/tokenCost';
 import {currentEpoch} from '../blind/protocol';
-import {FEED_STORE_READ_KINDS} from '../contracts';
+import {detectDoubleSpends} from '../blind/doubleSpend';
+import {buildSpendWitness, parseSpendWitness, verifySpendWitness} from '../blind/spendWitness';
+import {FEED_STORE_READ_KINDS, KIND_SPEND_WITNESS, KIND_VOICE_MESSAGE} from '../contracts';
 import {RealBlindRsa} from '../onboarding/blindrsaReal';
 import type {RelaySocket} from '../nostr/socket';
 import {
@@ -102,7 +104,15 @@ import {buildFeed, clearItemCache, toFeedItem, type Feed, type FeedItem} from '.
 import {publishPost, publishArticle, type Signer} from '../feed/compose';
 import {MediaSettingsStore} from '../media/mediaSettings';
 import {TorSettingsStore, type TorConnectionPrefs} from '../tor/torSettings';
-import {deriveOnionAuth, setActiveOnionAuth} from '../tor/onionAuth';
+import {
+  deriveOnionAuth,
+  setActiveOnionAuth,
+  deriveOnionAuthSet,
+  setActiveOnionAuthExtra,
+  getActiveOnionAuthExtra,
+  sameOnionAuthSet,
+  onionHostOf,
+} from '../tor/onionAuth';
 import {BrowserSettingsStore} from '../browser/browserSettings';
 import {BrowserSessionStore} from '../browser/browserSession';
 import type {ImageMeta} from '../nostr/imeta';
@@ -230,7 +240,19 @@ import {
 import {quotaFor, limitMessage, type LimitCategory} from '../moderation/limits';
 import {SessionManager} from '../onboarding/session';
 import type {Session} from '../onboarding/enrollment';
-import {CommunityStore, communityId, toEnrolledCommunity, type EnrolledCommunity} from '../communities/communityStore';
+import {
+  CommunityStore,
+  communityId,
+  toEnrolledCommunity,
+  effectiveMirrors,
+  type EnrolledCommunity,
+} from '../communities/communityStore';
+import type {RelayEntry} from '../onboarding/community';
+import {MAX_MIRRORS} from '../onboarding/join';
+// MirrorSpec is structurally identical to RelayEntry (both {url, onionAuthKey?}) — imported from
+// MirrorSet.ts (not re-declared here) so activeSecondaryMirrors' return type is the exact shape
+// MirrorSet's constructor (P2 synthesis §1) consumes, with zero duplication risk if it ever drifts.
+import type {MirrorSpec} from '../nostr/MirrorSet';
 import {
   KIND_TAG_POLICY as KIND_ORG_CONFIG,
   TAG_POLICY_D_TAG,
@@ -305,7 +327,28 @@ import {storePendingBind, loadPendingBind, clearPendingBind} from '../onboarding
 import {Outbox, type SendStatus} from '../nostr/outbox';
 import {PUBLISH_TIMEOUT_MESSAGE, classifyRejection} from '../nostr/RelayClient';
 import {loadPinEnabled, savePinEnabled} from '../lock/pinPrefs';
-import {notifyDm, notifyChannel, notifyComment} from '../notifications/notifications';
+import {
+  notifyDm,
+  notifyChannel,
+  notifyComment,
+  ensureNotifLoaded,
+  isSourceMutedSync,
+  dmMuteId,
+  chMuteId,
+  allCommentsMuteId,
+  type NotifItem,
+} from '../notifications/notifications';
+import {
+  ensurePrefsLoaded,
+  getPrefs,
+  savePrefs,
+  isNotifAllowed,
+  isNameHidden,
+  type NotificationPrefs,
+  type NotifDescriptor,
+  type PostType,
+} from '../notifications/prefs';
+import {ensureNotifOpenedLoaded, notifLastOpened, markNotifOpened} from '../notifications/readState';
 
 const EMPTY_FEED: Feed = {items: [], log: []};
 // Stable empty constants for the idle snapshot returned while the app is locked behind the PIN screen
@@ -323,6 +366,52 @@ const ECHOES_BACK = new Set<number>([Kind.Post, Kind.Reaction, Kind.Comment, Kin
 
 /** How long the completed (5/5) ring lingers before the entry is dropped. */
 const CONFIRM_LINGER_MS = 1500;
+
+/**
+ * kind-30078 `d`-tag for the organizer-published mirror list (P2 MirrorSet, synthesis §1.2/§1.7).
+ * Handled like the other org-config d-tags (tag policy/labels/post-rules/...) in applyOrgConfig,
+ * but its patch (`mirrorsOrg`/`mirrorsOrgAt`) additionally needs a DURABLE anti-rollback gate — see
+ * handleIncomingEvent — because effectiveMirrors treats it as an ADDITIVE, cap-truncated tail that
+ * must never be replaced by an older doc replayed from a stale/withholding mirror (attack H).
+ */
+const MIRRORS_D_TAG = 'stiq:mirrors';
+
+/**
+ * Parse a `stiq:mirrors` kind-30078 body into a validated RelayEntry[], or null when the content
+ * isn't a JSON array at all (malformed doc → applyOrgConfig leaves mirrorsOrg untouched). Accepts
+ * either `{url, onionAuthKey}` objects or terse `[url, onionAuthKey|null]` pairs. Every entry's url
+ * MUST resolve to a v3 onion host via onionHostOf or that single entry is dropped (a malformed
+ * mirror is skipped, not coerced into a relay attempt); the list is capped at MAX_MIRRORS so a
+ * publish far beyond the cap can't be used to pad/slow the parse. An empty (but well-formed) array
+ * is a VALID result — that's the organizer legitimately withdrawing its OWN added mirrors, which
+ * `effectiveMirrors` already treats as safe (user/known-good/seed mirrors are untouched either way).
+ */
+function parseMirrorsEvent(content: string): RelayEntry[] | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed)) return null;
+  const out: RelayEntry[] = [];
+  for (const item of parsed) {
+    if (out.length >= MAX_MIRRORS) break;
+    let url: unknown;
+    let onionAuthKey: unknown;
+    if (Array.isArray(item)) {
+      [url, onionAuthKey] = item;
+    } else if (item && typeof item === 'object') {
+      url = (item as {url?: unknown}).url;
+      onionAuthKey = (item as {onionAuthKey?: unknown}).onionAuthKey;
+    } else {
+      continue;
+    }
+    if (typeof url !== 'string' || !onionHostOf(url)) continue;
+    out.push({url, onionAuthKey: typeof onionAuthKey === 'string' ? onionAuthKey : null});
+  }
+  return out;
+}
 
 /**
  * Age at which a permanently-undecryptable gift wrap becomes safe to prune from the store (finding
@@ -399,6 +488,21 @@ export interface AppRuntimeDeps {
    * capability fetch never breaks connect. Absent in tests / non-Tor builds (→ fallback stands).
    */
   fetchRelayInfo?: () => Promise<unknown>;
+  /**
+   * Push a freshly-adopted secondary-mirror set to the LIVE MirrorSet (synthesis §1.9). Called after a
+   * durable `stiq:mirrors` apply so a newly-trusted honest mirror is used WITHOUT waiting for the next
+   * reconnect — the host wires it to {@link MirrorSet.updateSecondaryMirrors}. Absent → the new set is
+   * only picked up on the next reconnect (tests / non-transport builds).
+   */
+  onMirrorsChanged?: (specs: MirrorSpec[]) => void;
+  /**
+   * Ask the host to reconnect the active relay (a full Tor restart when needed). Called only when a
+   * durable `stiq:mirrors` apply GREW the required onion-auth set with a new auth-gated mirror: Tor
+   * reads ClientOnionAuthDir at startup, so the daemon must reboot to write the new `<host>.auth_private`
+   * before that mirror is reachable (a live socket bounce can't load it). Absent → the new mirror
+   * becomes reachable only on the next natural reconnect.
+   */
+  requestRelayReconnect?: () => void;
 }
 
 export interface AppSnapshot {
@@ -449,6 +553,9 @@ export interface AppSnapshot {
   lockedPostIds: readonly string[];
   /** Post ids a moderator has pinned to the top of the feed. */
   pinnedPostIds: readonly string[];
+  /** Whether the notification bell should show its unread dot (some derived notification is newer
+   *  than the last time the notification center was opened). */
+  notifUnread: boolean;
 }
 
 export class AppRuntime {
@@ -508,6 +615,23 @@ export class AppRuntime {
   private ranking: RankingConfig = DEFAULT_RANKING;
   /** Organizer Nostr pubkey for the active community — used to validate kind-30078 updates. */
   private activeOrganizerPubkey: string | undefined;
+  /**
+   * Cached active community record (P2 MirrorSet, synthesis §1.2/§1.6/§1.7), refreshed every
+   * loadActiveCommunityPolicy call (cold init + every community switch) and kept in lock-step by a
+   * durably-accepted live `stiq:mirrors` update (see handleIncomingEvent). undefined before the
+   * first community resolves. Backs the synchronous {@link activeSecondaryMirrors} accessor so
+   * App.tsx can read the effective mirror set inline while building the primary relay socket.
+   */
+  private activeCommunity: EnrolledCommunity | undefined;
+  /**
+   * In-memory MAX(created_at) watermark per org-config `d`-tag (P2 §1.7 governance union,
+   * anti-rollback / attack H): a stale or withholding mirror replaying an OLDER kind-30078 event
+   * for a `d` we've already applied a newer one for is dropped in handleIncomingEvent. Session-only
+   * (reset on restart) — `stiq:mirrors` additionally checks the DURABLE `mirrorsOrgAt` field
+   * (persisted on the community record) so that specific d-tag stays rollback-safe across restarts
+   * too, since more than one mirror can deliver it.
+   */
+  private readonly _orgConfigAt = new Map<string, number>();
   /** Active community's shared community key (base64, v3 only) — the per-community blind-post secret. */
   private activeCommunityKey: string | undefined;
   /**
@@ -655,6 +779,23 @@ export class AppRuntime {
    * memoizes `myProfile` on the feed reference, so a rebuilt feed hands it a fresh gradient too.
    */
   private _identityVersion = 0;
+
+  /**
+   * Bumped whenever notification prefs change (setNotificationPrefs). Folded into
+   * _notifCache's key so deriveNotifications() re-filters immediately after a prefs edit even
+   * though no store event moved (a pure AsyncStorage-backed settings change).
+   */
+  private _prefsVersion = 0;
+
+  /**
+   * Memoized deriveNotifications() result — the live-derived notification center list. Keyed on
+   * versionOf([Comment, GiftWrap, LiveChat, LiveActivity]) (the kinds it scans) + _identityVersion
+   * (a display-name learned after the fact re-renders titles) + _prefsVersion (a settings change
+   * re-filters without a new event) + myPubkey (a community/identity switch invalidates it).
+   */
+  private _notifCache:
+    | {ver: number; identityVersion: number; prefsVersion: number; myPubkey: string | undefined; items: NotifItem[]}
+    | undefined;
 
   // ── Splash / lock handoff (A1) ─────────────────────────────────────────────────────────────────
   /**
@@ -961,6 +1102,11 @@ export class AppRuntime {
       this.torSettings.load(),
       this.browserSettings.load(),
       this.browserSession.load(),
+      // Notification prefs + the bell's "last opened" watermark are device-wide (not siloed per
+      // community/identity — same tier as the settings above), so warm both here.
+      ensurePrefsLoaded(),
+      ensureNotifOpenedLoaded(),
+      ensureNotifLoaded(),
     ]);
 
     // Hydrate every per-community/per-identity store under the active namespace.
@@ -1334,7 +1480,10 @@ export class AppRuntime {
       // defaults to 'post'. The credential presented for authorization stays the K_enroll credential.
       community: {
         relayUrl: active.relayUrl,
-        issuerPublicKey: active.issuerPublicKey,
+        // `EnrolledCommunity.issuerPublicKey` is optional (a v2 record can persist before the
+        // deferred key is fetched/verified) while `Community.issuerPublicKey` (drawExchange's input
+        // type) stays required; `?? ''` keeps this a no-op for every existing (resolved) community.
+        issuerPublicKey: active.issuerPublicKey ?? '',
         organizerPubkey: active.organizerPubkey,
         postIssuerPublicKey: active.postIssuerPublicKey,
         readIssuerPublicKey: active.readIssuerPublicKey,
@@ -1427,7 +1576,9 @@ export class AppRuntime {
         // else falls back to the single issuer key. The credential presented stays the K_enroll one.
         community: {
           relayUrl: active.relayUrl,
-          issuerPublicKey: active.issuerPublicKey,
+          // See the matching note in drawTokens() above: EnrolledCommunity.issuerPublicKey is
+          // optional (v2 pre-fetch), Community.issuerPublicKey stays required.
+          issuerPublicKey: active.issuerPublicKey ?? '',
           organizerPubkey: active.organizerPubkey,
           postIssuerPublicKey: active.postIssuerPublicKey,
           readIssuerPublicKey: active.readIssuerPublicKey,
@@ -1549,6 +1700,61 @@ export class AppRuntime {
   }
 
   /**
+   * Secondary mirrors for MirrorSet (P2 synthesis §1.6/§1.9): every relay in the active community's
+   * effective mirror set EXCEPT the one the caller is already connecting to as primary, mapped down
+   * to the {url, onionAuthKey} shape MirrorSet's constructor consumes. Synchronous (reads the
+   * community cached by loadActiveCommunityPolicy / a durably-accepted live `stiq:mirrors` update)
+   * so App.tsx can call it inline while building the primary relay socket — no extra relay/storage
+   * round trip on the connect path. Returns [] before any community resolves (un-enrolled / cold
+   * init) or once `effectiveMirrors` has nothing left after excluding the primary, so a build with
+   * a single known mirror stays a MirrorSet with zero secondaries — byte-identical to today.
+   */
+  activeSecondaryMirrors(primaryUrl: string): MirrorSpec[] {
+    if (!this.activeCommunity) return [];
+    const primaryHost = onionHostOf(primaryUrl) ?? primaryUrl;
+    return effectiveMirrors(this.activeCommunity)
+      .filter(m => (onionHostOf(m.url) ?? m.url) !== primaryHost)
+      .map(m => ({url: m.url, onionAuthKey: m.onionAuthKey ?? null}));
+  }
+
+  /**
+   * Known-good mirror capture (P2 synthesis §1.2 / MF-1) — the PRODUCER the un-evictable mirror tier
+   * was missing. MirrorSet calls this (via App.tsx's `onMirrorObservedGood`) with a secondary this
+   * device has SEEN serve valid community content: promoted to primary, or delivering a confirmed
+   * recent FEED_KINDS delta a withholding primary should have served. We upsert its spec into the
+   * ACTIVE community's `mirrorsKnownGood` — a tier {@link effectiveMirrors} unions and the org can
+   * NEVER drop (a `stiq:mirrors` doc only ever replaces `mirrorsOrg`, and `upsert`'s absent-stays-
+   * absent guard forbids erasure). So once trusted, no org de-list can retract this mirror: the whole
+   * point of the fix. Deduped by onion host (re-observing the same mirror is a no-op). Updates the
+   * in-memory cache synchronously so a subsequent `activeSecondaryMirrors()` reflects it at once, then
+   * persists against the FRESHEST stored record so a racing org-config/switch write isn't clobbered.
+   * Fire-and-forget; a storage hiccup just means it's re-captured on the next confirmed delta.
+   */
+  recordKnownGoodMirror(spec: MirrorSpec): void {
+    const cached = this.activeCommunity;
+    if (!this.communities || !cached) return;
+    const host = onionHostOf(spec.url) ?? spec.url.trim().toLowerCase();
+    const hasHost = (list: RelayEntry[] | undefined): boolean =>
+      (list ?? []).some(m => (onionHostOf(m.url) ?? m.url.trim().toLowerCase()) === host);
+    if (hasHost(cached.mirrorsKnownGood)) return; // already trusted — no-op
+    const entry: RelayEntry = {url: spec.url, onionAuthKey: spec.onionAuthKey ?? null};
+    // Synchronous cache update so effectiveMirrors/activeSecondaryMirrors see it immediately (and a
+    // later org de-list recomputes to a set that still contains it).
+    this.activeCommunity = {...cached, mirrorsKnownGood: [...(cached.mirrorsKnownGood ?? []), entry]};
+    // Durable persist against the latest stored record for THIS community only.
+    void this.communities.active().then(active => {
+      if (!active || active.id !== cached.id || hasHost(active.mirrorsKnownGood)) return;
+      // Assert ONLY mirrorsKnownGood against the freshest stored record; OMIT mirrorsOrg/mirrorsOrgAt/
+      // mirrorsUser so the absent-stays-absent guard preserves a concurrent org-config write (§7).
+      const next = {...active, mirrorsKnownGood: [...(active.mirrorsKnownGood ?? []), entry]};
+      delete next.mirrorsOrg;
+      delete next.mirrorsOrgAt;
+      delete next.mirrorsUser;
+      void this.communities?.upsert(next);
+    });
+  }
+
+  /**
    * The negotiated relay capabilities (what the relay actually enforces). Always defined: returns
    * the constant-derived fallback before the first successful NIP-11 fetch, or if the relay
    * advertises no stiq-capabilities block, so callers never special-case "unknown". Refreshed once
@@ -1572,6 +1778,11 @@ export class AppRuntime {
   private async loadActiveCommunityPolicy(): Promise<void> {
     if (!this.communities) return;
     const active = await this.communities.active();
+    // P2 MirrorSet (synthesis §1.2/§1.6): cache the whole record so activeSecondaryMirrors() can
+    // compute effectiveMirrors() synchronously off the ACTIVE community without another storage
+    // round trip on the relay-connect path. undefined (not null) so the field's absence reads the
+    // same as "unresolved" everywhere else in this class.
+    this.activeCommunity = active ?? undefined;
     // RESET each organizer-config field to its default BEFORE applying the active community's values,
     // so a community that omits a field (or switching to one that never set it) can never inherit the
     // PREVIOUS community's tagPolicy/labels/postRules/reasons/ranking (a cross-community config leak).
@@ -1623,6 +1834,11 @@ export class AppRuntime {
     // too, so the Tor manager reconnects to the members-only onion with the current community's key.
     // Null for a public onion. App.tsx reads getActiveOnionAuth() before (re)connecting.
     setActiveOnionAuth(active ? deriveOnionAuth(active.relayUrl, active.onionAuthKey) : null);
+    // Same lock-step for the SECONDARY mirrors' onion-auth credentials (P2 §1.7/§1.9): every
+    // effective mirror that carries its own client-auth key gets it written before the Tor daemon
+    // starts. Empty when the active community has no secondaries or none are auth-gated — a
+    // single-mirror/public-onion build stays byte-identical to today (no auth files beyond primary).
+    setActiveOnionAuthExtra(active ? deriveOnionAuthSet(effectiveMirrors(active)) : []);
     clearAuthorCache();
   }
 
@@ -2171,6 +2387,7 @@ export class AppRuntime {
       mutedAuthorPubkeys: this.enrolled ? this.cachedMutedAuthorPubkeys() : EMPTY_IDS,
       lockedPostIds,
       pinnedPostIds,
+      notifUnread: this.enrolled ? this.deriveNotifications().some(n => n.ts > notifLastOpened()) : false,
     };
     this._lastSnapshot = snapshot;
     return snapshot;
@@ -2211,6 +2428,9 @@ export class AppRuntime {
       mutedAuthorPubkeys: EMPTY_IDS,
       lockedPostIds: EMPTY_IDS,
       pinnedPostIds: EMPTY_IDS,
+      // Cheap idle snapshot: skip the store-touching derive entirely (matches isModerator/feed/etc.
+      // above) — the real build on unlock/deferred-heavy-lift recomputes the true value immediately.
+      notifUnread: false,
     };
   }
 
@@ -2422,6 +2642,157 @@ export class AppRuntime {
     const name = (isMe ? this.displayNames?.getMyName() : this.displayNames?.nameFor(author)) || undefined;
     const gradient = (isMe ? this.gradients?.getMyGradient() : this.gradients?.gradientFor(author)) ?? undefined;
     return toFeedItem(ev, score, undefined, myVote, undefined, name, gradient);
+  }
+
+  /**
+   * Classify a FeedItem into the 5 organizer-configurable post types (note/article/picture/
+   * voice/poll) the notification prefs gate on. There is no dedicated Nostr kind for "picture" —
+   * inline pictures/voice clips are embedded in a kind-1 note or kind-30023 article body — so this
+   * reuses the same feed-derived signals (FeedItem.voice / imageUrl / images) the composer and
+   * feed cards already use to detect them, checked in order of specificity (poll/article kinds are
+   * unambiguous; voice and inline pictures are mutually exclusive per the composer's media cap).
+   */
+  private postTypeOfFeedItem(item: FeedItem): PostType {
+    if (item.kind === Kind.Poll) return 'poll';
+    if (item.kind === Kind.Article) return 'article';
+    if (item.voice) return 'voice';
+    if (item.imageUrl || (item.images && item.images.length > 0)) return 'picture';
+    return 'note';
+  }
+
+  /**
+   * Live-derived notification center (no persisted log): replies to my posts, the latest incoming
+   * DM per peer, and the latest broadcast per known channel — each filtered through
+   * isNotifAllowed() (the SAME decision authority the push composers use in notifications.ts) and
+   * sorted newest-first. Pure read of already-cached state — no HWM advance, no delivery side
+   * effect — so calling it repeatedly (e.g. on every emit, to compute notifUnread) is safe.
+   *
+   * Version-cached on versionOf([Comment, GiftWrap, LiveChat, LiveActivity]) (the kinds scanned) +
+   * _identityVersion (a display name learned after the fact changes rendered titles) + _prefsVersion
+   * (a settings change re-filters with no new event) + myPubkey (a community/identity switch
+   * invalidates it; clearSwitchCaches() also drops it outright on switch).
+   */
+  deriveNotifications(): NotifItem[] {
+    if (!this.myPubkey) return [];
+    const prefs = getPrefs();
+    const ver = this.storeVersionOf([Kind.Comment, Kind.GiftWrap, Kind.LiveChat, Kind.LiveActivity]);
+    const identityVersion = this._identityVersion;
+    const prefsVersion = this._prefsVersion;
+    const c = this._notifCache;
+    if (
+      ver !== undefined &&
+      c !== undefined &&
+      c.ver === ver &&
+      c.identityVersion === identityVersion &&
+      c.prefsVersion === prefsVersion &&
+      c.myPubkey === this.myPubkey
+    ) {
+      return c.items;
+    }
+
+    const items: NotifItem[] = [];
+
+    // Replies to my posts. NIP-22 uppercase 'P' tag = root event's author pubkey (mirrors the
+    // gate in handleIncomingEvent's live notifyComment call). Honor the legacy all-comments mute the
+    // push path checks (allCommentsMuteId) so a muted source doesn't keep listing + lighting the bell.
+    const commentsMuted = isSourceMutedSync(allCommentsMuteId);
+    for (const ev of this.deps.store.query({kinds: [Kind.Comment]})) {
+      if (commentsMuted) break;
+      const rootAuthorPubkey = ev.tags.find(t => t[0] === 'P')?.[1];
+      if (rootAuthorPubkey !== this.myPubkey) continue;
+      if (ev.pubkey === this.myPubkey) continue; // my own reply to my own post — never notify me
+
+      const rootId = ev.tags.find(t => t[0] === 'E')?.[1];
+      if (!rootId) continue;
+      const rootItem = this.feedItemFor(rootId);
+      const postType = rootItem ? this.postTypeOfFeedItem(rootItem) : undefined;
+      const desc: NotifDescriptor = {kind: 'reply', postType};
+      if (!isNotifAllowed(prefs, desc)) continue;
+      const name = this.displayNames.nameFor(ev.pubkey);
+      const title = isNameHidden(prefs, 'reply')
+        ? 'New reply'
+        : (name ? `${name} replied` : 'Someone replied');
+      items.push({id: ev.id, title, ts: ev.created_at, kind: 'reply', target: {kind: 'post', rootId}});
+    }
+
+    // DMs — latest incoming message per peer (mirrors the push path's per-conversation notify loop).
+    for (const conv of this.inbox) {
+      const latest = this.latestIncoming(conv.messages);
+      if (!latest) continue;
+      if (isSourceMutedSync(dmMuteId(latest.sender))) continue; // honor the per-peer push mute
+      const desc: NotifDescriptor = {kind: 'dm', peer: latest.sender};
+      if (!isNotifAllowed(prefs, desc)) continue;
+      const name = this.displayNames.nameFor(latest.sender);
+      const title = isNameHidden(prefs, 'dm') ? 'New message' : `Message from ${name || 'Someone'}`;
+      items.push({id: latest.id, title, ts: latest.createdAt, kind: 'dm', target: {kind: 'dm', peer: latest.sender}});
+    }
+
+    // Channel broadcasts — latest per known channel (joined AND merely-accessible; NIP-53 channels
+    // are open per the firehose design, so "accessible" already means "in listChannels()"). One
+    // pass over Kind.LiveChat, bucketed by the channel's `a` coordinate, mirrors _buildChannels()'s
+    // latest-by-coordinate style rather than re-querying the store once per channel.
+    const channels = this.listChannels();
+    const channelIds = new Set(channels.map(ch => ch.id));
+    const latestByChannel = new Map<string, Event>();
+    for (const ev of this.deps.store.query({kinds: [Kind.LiveChat]})) {
+      const cid = ev.tags.find(t => t[0] === 'a')?.[1];
+      if (!cid || !channelIds.has(cid)) continue;
+      const prev = latestByChannel.get(cid);
+      if (!prev || ev.created_at > prev.created_at) latestByChannel.set(cid, ev);
+    }
+    for (const ch of channels) {
+      const latestEv = latestByChannel.get(ch.id);
+      if (!latestEv) continue;
+      if (isSourceMutedSync(chMuteId(ch.id))) continue; // honor the per-channel push mute
+      // NIP-53 Live Activities are the only channels listChannels() returns — always 'channel'/'public'.
+      const desc: NotifDescriptor = {kind: 'channel', channelId: ch.id, channelType: 'channel'};
+      if (!isNotifAllowed(prefs, desc)) continue;
+      items.push({
+        id: latestEv.id,
+        title: `#${ch.name} — new post`,
+        ts: latestEv.created_at,
+        kind: 'channel',
+        target: {kind: 'channel', channelId: ch.id, channelType: 'public'},
+      });
+    }
+
+    items.sort((a, b) => b.ts - a.ts);
+    const capped = items.length > 100 ? items.slice(0, 100) : items;
+
+    if (ver !== undefined) {
+      this._notifCache = {ver, identityVersion, prefsVersion, myPubkey: this.myPubkey, items: capped};
+    }
+    return capped;
+  }
+
+  /** Latest message in a conversation not sent by me — backward scan, no reversed-copy allocation. */
+  private latestIncoming<T extends {sender: string}>(messages: readonly T[]): T | undefined {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m && m.sender !== this.myPubkey) return m;
+    }
+    return undefined;
+  }
+
+  /** Mark every currently-derived notification as seen — clears the bell's unread dot. */
+  async markNotificationsOpened(): Promise<void> {
+    await markNotifOpened(Math.floor(Date.now() / 1000));
+    this.emit();
+  }
+
+  /** Current notification preferences (dm/channel/post-type/reply/hide-names toggles). */
+  getNotificationPrefs(): NotificationPrefs {
+    return getPrefs();
+  }
+
+  /**
+   * Persist new notification preferences. Bumps _prefsVersion so deriveNotifications() re-filters
+   * on the very next call even though no store event moved, then re-emits so the bell/list refresh.
+   */
+  async setNotificationPrefs(next: NotificationPrefs): Promise<void> {
+    await savePrefs(next);
+    this._prefsVersion++;
+    this.emit();
   }
 
   /**
@@ -4438,6 +4809,7 @@ export class AppRuntime {
     this._feedCache = undefined;
     this._channelsCache = undefined;
     this._identityVersion = 0;
+    this._notifCache = undefined;
     // Rebuild the incoming (cold) community posts-first too: reset the score latch and drop any
     // pending scored pass so the switch's first feed build skips the new store's kind-7 warm.
     this._feedScored = false;
@@ -4934,6 +5306,110 @@ export class AppRuntime {
   /** Call when the cache changes (e.g. RelayClient.onEvent) to refresh the feed. */
   notifyStoreChanged(): void {
     this.emitDeferred();
+    // P4 publish-on-detect rides the SAME store-change reaction that recomputes the feed, debounced
+    // on its own timer so a cold-start firehose coalesces into one scan (see scheduleWitnessScan).
+    this.scheduleWitnessScan();
+  }
+
+  // ── P4 double-spend witnesses (publish-on-detect + consume-verify) ──────────────────────────────
+  // The LOCAL detector (buildModeratedFeed → detectDoubleSpends) is the SOLE authority for hiding a
+  // double-spend loser; a witness never hides anything directly (verify-never-trust is structural).
+  // Publishing exists only to SHARE the signal so a mirror/client holding just one side of a conflict
+  // can id-fetch the other and let ITS local detector act. Session-scoped guard: each token-id is
+  // witnessed at most once per run — the durable witness is already on the relay/feed after that, and
+  // the local detector hides losers from the store regardless, so we never re-emit.
+  private _witnessedTokens = new Set<string>();
+  private _witnessScanTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /**
+   * Debounced publish-on-detect trigger. Coalesces a relay burst into a single scan at the feed-
+   * refresh cadence (RELAY_EMIT_THROTTLE_MS), so the firehose doesn't re-scan per event. The scan
+   * itself is cheap after the first pass: validSpentTokenIds memoizes its per-event crypto (WeakMap),
+   * which buildModeratedFeed already warmed over the same events, so this only rebuilds the bucket map.
+   */
+  private scheduleWitnessScan(): void {
+    if (this._witnessScanTimer !== undefined) return;
+    this._witnessScanTimer = setTimeout(() => {
+      this._witnessScanTimer = undefined;
+      void this.publishNewSpendWitnesses();
+    }, AppRuntime.RELAY_EMIT_THROTTLE_MS);
+    // Don't let this off-critical-path timer keep the process alive (mirrors scheduleScorePass).
+    (this._witnessScanTimer as unknown as {unref?: () => void}).unref?.();
+  }
+
+  /**
+   * The feed post set the double-spend detector scans — the SAME kinds buildModeratedFeed renders
+   * (Post/Article/Poll/Voice, excluding hybrid kind-1 'stiq-comment' notes). Article de-dup by
+   * coordinate is intentionally NOT applied: a double-spend split is re-derived from the raw events
+   * on every client (and by verifySpendWitness over just the named pair), so scanning the un-deduped
+   * set here only ever surfaces MORE conflicts to share — it can never cause an honest post to hide,
+   * since a valid second spend still requires the holder's own proof.
+   */
+  private doubleSpendPostSet(): Event[] {
+    return this.deps.store
+      .query({kinds: [Kind.Post, Kind.Article, Kind.Poll, KIND_VOICE_MESSAGE]})
+      .filter(ev => !isStiqComment(ev));
+  }
+
+  /**
+   * PUBLISH-ON-DETECT: scan the current feed post set for holder double-spends and broadcast one
+   * signed {@link buildSpendWitness} per loser of each NEW conflict (a token-id not yet witnessed this
+   * session). Signed with the bound member's real key via the SAME identity-signed publish path that
+   * moderation reports use (identity.sign → publishOptimistic), so it is attributable and rides the
+   * feed firehose. Runs OUTSIDE _cachedBuildFeed (which must stay side-effect-free) — this is the only
+   * place a witness is minted. A witness carries NO trust: every consumer (including us) re-derives the
+   * conflict locally before hiding, so publishing a wrong one hides nothing anywhere.
+   */
+  private async publishNewSpendWitnesses(): Promise<void> {
+    // Only a bound member can sign an attributable witness. Anonymous/locked sessions skip entirely:
+    // the local detector still hides losers from the store, so the signal isn't lost — just unshared.
+    const identity = this.identity;
+    if (!identity || !this.enrolled) return;
+    const ds = detectDoubleSpends(this.doubleSpendPostSet());
+    if (ds.conflicts.size === 0) return;
+    for (const conflict of ds.conflicts.values()) {
+      if (this._witnessedTokens.has(conflict.tokenId)) continue;
+      // Mark BEFORE the first await so a re-entrant scan (another burst firing mid-publish) can't
+      // double-emit the same token's witnesses. Idempotent even if it did — the relay/feed de-dupes.
+      this._witnessedTokens.add(conflict.tokenId);
+      for (const loserId of conflict.losers) {
+        try {
+          const signed = await identity.sign(
+            buildSpendWitness(conflict.tokenId, conflict.winner, loserId),
+          );
+          await this.publishOptimistic(signed);
+        } catch {
+          // Signing/publish failed (key locked, offline). publishOptimistic already queues+retries a
+          // real publish; a locked-key sign just skips — the next scan re-attempts only if we DIDN'T
+          // mark it, so on a sign failure we un-mark so a later unlocked scan can still witness it.
+          this._witnessedTokens.delete(conflict.tokenId);
+          break;
+        }
+      }
+    }
+  }
+
+  /**
+   * CONSUME-VERIFY an ingested double-spend witness (kind {@link KIND_SPEND_WITNESS}). VERIFY-NEVER-
+   * TRUST: {@link verifySpendWitness} re-derives the losers from the referenced events in OUR store,
+   * so anything it proves is ALREADY hidden by the local detector (buildModeratedFeed) over that same
+   * store — this is corroboration, never an independent hide. The one thing a witness adds is
+   * DISCOVERY: if it names an event our store is MISSING, the local detector is blind to the conflict,
+   * so we best-effort id-fetch the unheld side(s) via the same by-id REQ path getEvent uses
+   * (deps.fetchEvents → MirrorSet.fetchById, deduped + chunked). When they arrive, handleIncomingEvent
+   * re-runs the detector over the now-complete store and the loser hides itself. We never hide on the
+   * witness's own labels, so a forged/mislabelled witness proves — and hides — nothing.
+   */
+  private consumeSpendWitness(event: Event): void {
+    // Re-derive locally. Non-empty → both sides held + they genuinely collide; the feed already hides
+    // these losers, nothing more to do (the return value is discarded — hiding is the detector's job).
+    if (verifySpendWitness(event, this.deps.store).length > 0) return;
+    // Empty proof: either a referenced event is MISSING (fetch it so the local detector can then act)
+    // or the named events simply don't collide (a false witness — nothing to fetch, since none missing).
+    const parsed = parseSpendWitness(event);
+    if (!parsed) return;
+    const missing = parsed.eventIds.filter(id => !this.deps.store.getById(id));
+    if (missing.length > 0) this.deps.fetchEvents?.(missing);
   }
 
   /**
@@ -4984,6 +5460,20 @@ export class AppRuntime {
         if (!v) return null;
         this.ranking = v;
         return {ranking: v};
+      }
+      case MIRRORS_D_TAG: {
+        // Durable anti-rollback (P2 §1.7, attack H): this.activeCommunity mirrors the PERSISTED
+        // mirrorsOrgAt (reloaded from storage by loadActiveCommunityPolicy at cold start / every
+        // switch), so this holds even across a restart that clears the session-only _orgConfigAt
+        // watermark checked in handleIncomingEvent — a stale/withholding mirror can't replay an
+        // OLDER `stiq:mirrors` doc to shrink or roll back the effective mirror set.
+        if (createdAt <= (this.activeCommunity?.mirrorsOrgAt ?? 0)) return null;
+        const v = parseMirrorsEvent(content);
+        if (!v) return null;
+        if (this.activeCommunity) {
+          this.activeCommunity = {...this.activeCommunity, mirrorsOrg: v, mirrorsOrgAt: createdAt};
+        }
+        return {mirrorsOrg: v, mirrorsOrgAt: createdAt};
       }
       default:
         return null;
@@ -5060,6 +5550,14 @@ export class AppRuntime {
     this.notifyStoreChanged();
     this.learnNameFrom(event);
 
+    // P4 double-spend witness (kind-1986): corroborate + id-fetch the other side if we're missing it.
+    // It is never a renderable feed item, and the local detector — not the witness — decides what
+    // hides, so consume it here and return (notifyStoreChanged above already refreshed the feed).
+    if (event.kind === KIND_SPEND_WITNESS) {
+      this.consumeSpendWitness(event);
+      return;
+    }
+
     // Live organizer config (kind-30078 from the active organizer): tag policy, labels, post
     // rules, reason buckets. Each is cached on the active community so it survives a restart.
     if (
@@ -5068,11 +5566,59 @@ export class AppRuntime {
       event.pubkey === this.activeOrganizerPubkey
     ) {
       const d = event.tags.find(t => t[0] === 'd')?.[1];
+      // Governance union anti-rollback (P2 §1.7, attack H): with mirrors unioned, more than one
+      // relay can deliver an org-config event for the same `d`. Read it as MAX(created_at) per
+      // (author, d) so a stale or withholding mirror replaying an OLDER doc — an expired ban, a
+      // since-widened roster, a since-shrunk mirror list — can never roll a live community back to
+      // it. This in-memory watermark is session-only; `stiq:mirrors` additionally checks the
+      // DURABLE `mirrorsOrgAt` field inside applyOrgConfig, since that specific d-tag must stay
+      // rollback-safe across a restart too.
+      // Key the watermark by (organizer pubkey | d), NOT d alone: this map is session-lived and
+      // NOT cleared on community switch, so a d-tag watermark set while viewing one community must
+      // not gate another community's organizer for the same d. kind-30078 created_at is self-signed
+      // and unvalidated, so a foreign (or future-dated) community could otherwise freeze this one's
+      // live governance for the whole session — a cross-tenant DoS.
+      if (d !== undefined) {
+        const prevAt = this._orgConfigAt.get(`${event.pubkey}|${d}`);
+        if (prevAt !== undefined && prevAt > event.created_at) {
+          return;
+        }
+      }
       const patch = this.applyOrgConfig(d, event.content, event.created_at);
       if (patch) {
+        // Advance the per-d watermark ONLY now that the doc actually parsed to a real patch. Doing it
+        // BEFORE applyOrgConfig let a MALFORMED doc carrying a high created_at (applyOrgConfig → null,
+        // nothing applied) still bump the watermark and then permanently BLOCK a later legitimate doc
+        // whose (lower but still-newer-than-the-last-good) created_at now trips the rollback guard.
+        if (d !== undefined) this._orgConfigAt.set(`${event.pubkey}|${d}`, event.created_at);
         void this.communities?.active().then(active => {
-          if (active) void this.communities?.upsert({...active, ...patch});
+          if (!active) return;
+          // Assert ONLY the org-config change (patch, incl. mirrorsOrg) against the freshest stored
+          // record; OMIT the known-good/user mirror lists so communityStore.upsert's absent-stays-
+          // absent guard preserves them. Otherwise this snapshot could clobber a concurrent
+          // recordKnownGoodMirror() persist (a different read-modify-write on active()) — §7 race.
+          const next = {...active, ...patch};
+          delete next.mirrorsKnownGood;
+          delete next.mirrorsUser;
+          void this.communities?.upsert(next);
         });
+        // A durable stiq:mirrors adoption must reach the LIVE transport without a reconnect
+        // (synthesis §1.9). applyOrgConfig already merged the new mirrorsOrg into this.activeCommunity,
+        // so effectiveMirrors/activeSecondaryMirrors reflect it synchronously here.
+        if (d === MIRRORS_D_TAG && this.activeCommunity) {
+          this.deps.onMirrorsChanged?.(this.activeSecondaryMirrors(this.activeCommunity.relayUrl));
+          // Keep the daemon's secondary onion-auth set in lock-step. If the set GREW with a new
+          // auth-gated mirror, ask the host to reconnect so Tor boots with its <host>.auth_private
+          // (it reads ClientOnionAuthDir only at startup); a public-onion or shrink-only change needs
+          // no restart (updateSecondaryMirrors connects a public newcomer live).
+          const prevExtra = getActiveOnionAuthExtra();
+          const nextExtra = deriveOnionAuthSet(effectiveMirrors(this.activeCommunity));
+          if (!sameOnionAuthSet(prevExtra, nextExtra)) {
+            setActiveOnionAuthExtra(nextExtra);
+            const grew = nextExtra.some(n => !prevExtra.some(p => p.onionHost === n.onionHost));
+            if (grew) this.deps.requestRelayReconnect?.();
+          }
+        }
         this.emit();
         return;
       }
@@ -5136,12 +5682,9 @@ export class AppRuntime {
         void this.refreshInbox().then(() => {
           if (!this.myPubkey) return;
           for (const conv of this.inbox) {
-            const latest = [...conv.messages].reverse().find(m => m.sender !== this.myPubkey);
+            const latest = this.latestIncoming(conv.messages);
             if (latest) {
-              const name =
-                this.displayNames.nameFor(latest.sender) ??
-                `${nip19.npubEncode(latest.sender).slice(0, 12)}…`;
-              void notifyDm(latest.sender, name, latest.text, latest.createdAt);
+              void notifyDm(latest.sender, this.displayNames.nameFor(latest.sender) ?? '', latest.createdAt);
             }
           }
         });
@@ -5154,22 +5697,23 @@ export class AppRuntime {
       if (channelId) {
         const ch = this.listChannels().find(c => c.id === channelId);
         if (ch) {
-          void notifyChannel(channelId, ch.name, event.content, event.created_at);
+          // NIP-53 Live Activities are the only channels this call site sees — always 'public'.
+          void notifyChannel(channelId, ch.name, 'public', event.created_at);
         }
       }
       return;
     }
 
     if (event.kind === Kind.Comment && this.myPubkey) {
-      // NIP-22 uppercase 'P' tag = root event's author pubkey
+      // NIP-22 uppercase 'P' tag = root event's author pubkey. Exclude my own reply to my own post
+      // (event.pubkey === me) — a self-reply must never notify me.
       const rootAuthorPubkey = event.tags.find(t => t[0] === 'P')?.[1];
-      if (rootAuthorPubkey === this.myPubkey) {
+      if (rootAuthorPubkey === this.myPubkey && event.pubkey !== this.myPubkey) {
         const rootId = event.tags.find(t => t[0] === 'E')?.[1];
         if (rootId) {
-          const name =
-            this.displayNames.nameFor(event.pubkey) ??
-            `${nip19.npubEncode(event.pubkey).slice(0, 8)}…`;
-          void notifyComment(rootId, name, event.content, event.created_at);
+          const rootItem = this.feedItemFor(rootId);
+          const postType = rootItem ? this.postTypeOfFeedItem(rootItem) : undefined;
+          void notifyComment(rootId, this.displayNames.nameFor(event.pubkey) ?? '', postType, event.created_at);
         }
       }
     }

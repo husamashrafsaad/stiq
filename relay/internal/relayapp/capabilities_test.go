@@ -1,12 +1,24 @@
 package relayapp
 
 import (
+	"bytes"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	secp256k1 "github.com/decred/dcrd/dcrec/secp256k1/v4"
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
+	"github.com/nbd-wtf/go-nostr"
+
 	"github.com/stiq/relay/internal/config"
+	"github.com/stiq/relay/internal/membership"
 	"github.com/stiq/relay/internal/policy"
 )
 
@@ -122,6 +134,274 @@ func TestStiqCapabilitiesEnrollPoWExplicit(t *testing.T) {
 	fps := m["issuer_key_fingerprints"].(map[string]any)
 	if posting := fps["posting"].([]any); len(posting) != 0 {
 		t.Errorf("posting fingerprints = %v, want empty", posting)
+	}
+}
+
+// TestStiqCapabilitiesIssuerKeysCidInvariant asserts issuer_keys.enroll is present, decodes as
+// valid base64-encoded SPKI, and that sha256(utf8(issuer_keys.enroll))[:16] reproduces the cid a
+// v2 join code would pin (join.ts's enrollKeyMatchesCid / organizer's buildJoinCode both compute
+// cid this same way: sha256 over the UTF-8 bytes of the base64 STRING, not the decoded DER). It
+// also pins schema_version strictly below the client's CAPS_SCHEMA_PURPOSE_FINGERPRINTS=2 gate
+// (client/src/nostr/capabilities.ts), so the unrelated C5 fingerprint-enforcement step never
+// silently activates as a side effect of this change.
+func TestStiqCapabilitiesIssuerKeysCidInvariant(t *testing.T) {
+	_, enrollPEM := issuerKeyPEM(t)
+	cfg := &config.Config{
+		IssuerPublicKeys: []string{enrollPEM},
+		// PostingIssuerPublicKeys and the read list are left empty: posting/read must be "".
+	}
+
+	m := roundTrip(t, cfg)
+
+	keys, ok := m["issuer_keys"].(map[string]any)
+	if !ok {
+		t.Fatalf("stiq-capabilities missing issuer_keys block: %v", m["issuer_keys"])
+	}
+	enrollB64, ok := keys["enroll"].(string)
+	if !ok || enrollB64 == "" {
+		t.Fatalf("issuer_keys.enroll = %v, want non-empty base64 string", keys["enroll"])
+	}
+	if keys["posting"] != "" {
+		t.Errorf("issuer_keys.posting = %v, want \"\" (no posting keys configured)", keys["posting"])
+	}
+	if keys["read"] != "" {
+		t.Errorf("issuer_keys.read = %v, want \"\" (no read key list exists yet)", keys["read"])
+	}
+
+	// issuer_keys.enroll must decode as valid standard base64...
+	der, err := base64.StdEncoding.DecodeString(enrollB64)
+	if err != nil {
+		t.Fatalf("issuer_keys.enroll is not valid base64: %v", err)
+	}
+	// ...and the decoded bytes must be a valid SPKI public key (the same DER pem.Decode(enrollPEM)
+	// would yield), confirming firstKeyB64 round-trips the organizer's issuer_public.b64 exactly.
+	if _, err := x509.ParsePKIXPublicKey(der); err != nil {
+		t.Fatalf("issuer_keys.enroll does not decode as SPKI: %v", err)
+	}
+	block, _ := pem.Decode([]byte(enrollPEM))
+	if block == nil {
+		t.Fatal("test fixture PEM failed to decode")
+	}
+	if !bytes.Equal(der, block.Bytes) {
+		t.Error("issuer_keys.enroll DER does not match the configured PEM's DER bytes")
+	}
+
+	// cid = sha256(utf8(base64_std_DER_SPKI))[:16] — hash the base64 STRING, not the decoded DER.
+	sum := sha256.Sum256([]byte(enrollB64))
+	cid := hex.EncodeToString(sum[:])[:16]
+	if len(cid) != 16 {
+		t.Fatalf("derived cid %q, want 16 hex chars", cid)
+	}
+	// Recomputing from the same enrollB64 must be deterministic (what a client re-deriving cid on
+	// a second fetch, or the organizer computing it independently at invite-build time, relies on).
+	sum2 := sha256.Sum256([]byte(enrollB64))
+	if hex.EncodeToString(sum2[:])[:16] != cid {
+		t.Error("cid derivation from issuer_keys.enroll is not deterministic")
+	}
+
+	// clientCapsSchemaPurposeFingerprints mirrors CAPS_SCHEMA_PURPOSE_FINGERPRINTS in
+	// client/src/nostr/capabilities.ts. This must stay a strict `<`, never `<=` or bumped in
+	// lockstep, until the relay and client schemas are deliberately advanced together (see the
+	// CRITICAL INVARIANT note in CLIENT_C5_FINGERPRINT_CONTRACT.md).
+	const clientCapsSchemaPurposeFingerprints = 2
+	if got := m["schema_version"].(float64); int(got) >= clientCapsSchemaPurposeFingerprints {
+		t.Errorf("schema_version = %v, want strictly below client's CAPS_SCHEMA_PURPOSE_FINGERPRINTS=%d", got, clientCapsSchemaPurposeFingerprints)
+	}
+	if config.SchemaVersion >= clientCapsSchemaPurposeFingerprints {
+		t.Errorf("config.SchemaVersion = %d, want strictly below client's CAPS_SCHEMA_PURPOSE_FINGERPRINTS=%d", config.SchemaVersion, clientCapsSchemaPurposeFingerprints)
+	}
+}
+
+// TestStiqCapabilitiesAdvertisesHolderProofRequired asserts the P3 holder-bound-token gate is
+// advertised in the enforced block, ships dark (false) by default, and reflects true when set.
+func TestStiqCapabilitiesAdvertisesHolderProofRequired(t *testing.T) {
+	_, enrollPEM := issuerKeyPEM(t)
+
+	dark := roundTrip(t, &config.Config{IssuerPublicKeys: []string{enrollPEM}})
+	enforcedDark := dark["enforced"].(map[string]any)
+	if enforcedDark["holder_proof_required"] != false {
+		t.Errorf("enforced.holder_proof_required = %v, want false (ships dark)", enforcedDark["holder_proof_required"])
+	}
+
+	lit := roundTrip(t, &config.Config{IssuerPublicKeys: []string{enrollPEM}, HolderProofRequired: true})
+	enforcedLit := lit["enforced"].(map[string]any)
+	if enforcedLit["holder_proof_required"] != true {
+		t.Errorf("enforced.holder_proof_required = %v, want true", enforcedLit["holder_proof_required"])
+	}
+}
+
+// TestRejectCodesVersionPinnedAtTwo pins policy.RejectCodesVersion at 2 (P3 added
+// codeHolderProofInvalid). A client switches on this exact number to know the reject-code
+// vocabulary it can rely on, so an accidental revert/bump here must fail loudly.
+func TestRejectCodesVersionPinnedAtTwo(t *testing.T) {
+	if policy.RejectCodesVersion != 2 {
+		t.Fatalf("policy.RejectCodesVersion = %d, want 2 (P3 holder-bound token)", policy.RejectCodesVersion)
+	}
+}
+
+// makeCredentialForToken mirrors relay_integration_test.go's makeCredential but blind-signs a
+// CALLER-CHOSEN token rather than random bytes — needed for holder-proof tests where token 0 must
+// equal a specific BIP-340 x-only pubkey Q, not arbitrary bytes.
+func makeCredentialForToken(t *testing.T, issuerSK *rsa.PrivateKey, token []byte) membership.Credential {
+	t.Helper()
+	cred, err := membership.RequestCredential(&issuerSK.PublicKey, token, membership.NewIssuer(issuerSK).BlindSign)
+	if err != nil {
+		t.Fatalf("RequestCredential: %v", err)
+	}
+	return cred
+}
+
+// spendProofForTest signs the P3 spend-message digest for a token i>=1 with its secret q,
+// independently re-deriving the shared contract's formula — sha256("stiq-spend-v1" || evPub) —
+// rather than reaching into policy's unexported spendMessage, exactly as the client does on its
+// side (the two don't share a file).
+func spendProofForTest(t *testing.T, qHex, evPubHex string) []byte {
+	t.Helper()
+	qBytes, err := hex.DecodeString(qHex)
+	if err != nil {
+		t.Fatalf("decode q: %v", err)
+	}
+	evPub, err := hex.DecodeString(evPubHex)
+	if err != nil {
+		t.Fatalf("decode event pubkey: %v", err)
+	}
+	digest := sha256.Sum256(append([]byte("stiq-spend-v1"), evPub...))
+	sig, err := schnorr.Sign(secp256k1.PrivKeyFromBytes(qBytes), digest[:])
+	if err != nil {
+		t.Fatalf("schnorr sign: %v", err)
+	}
+	return sig.Serialize()
+}
+
+// TestHolderProofHookOrderRegression is the end-to-end companion to
+// policy.TestHolderProofHookOrderInvariant: it drives the SAME forged shape (pubkey == a captured
+// Q whose token 0 would satisfy the holder-proof shortcut, but with a garbage signature) through
+// the REAL wired relay (New(), over an actual WebSocket). It must never be admitted.
+//
+// NOTE on what enforces this in practice: khatru's own EVENT-envelope handler validates event.ID
+// and event.CheckSignature() BEFORE invoking any RejectEvent hook at all (including our own
+// policy.RequireValidSignature), so on this exact transport path the invariant is enforced twice
+// over. The load-bearing, policy-level version of the claim — that policy.Membership.RejectEvent
+// run WITHOUT a prior signature check is fooled by the token0==event.pubkey shortcut, and that
+// ordering RequireValidSignature first in relay.go's RejectEvent chain is what prevents that — is
+// pinned precisely (and independent of khatru's gate) by
+// policy.TestHolderProofHookOrderInvariant. This test additionally pins the observable outcome on
+// the real, fully wired relay.
+func TestHolderProofHookOrderRegression(t *testing.T) {
+	issuerSK, issuerPEM := issuerKeyPEM(t)
+	cfg := config.Config{
+		Listen:              "127.0.0.1:0",
+		IssuerPublicKeys:    []string{issuerPEM},
+		AllowedKinds:        config.DefaultAllowedKinds,
+		HolderProofRequired: true,
+	}
+	relay, closeStore, _, err := New(cfg)
+	if err != nil {
+		t.Fatalf("build relay: %v", err)
+	}
+	t.Cleanup(closeStore)
+	srv := httptest.NewServer(relay)
+	t.Cleanup(srv.Close)
+	ws := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	_, Q := keypair(t) // a real BIP-340 x-only pubkey; deliberately never signed with its own secret
+	Qbytes, err := hex.DecodeString(Q)
+	if err != nil {
+		t.Fatalf("decode Q: %v", err)
+	}
+	cred := makeCredentialForToken(t, issuerSK, Qbytes) // token 0 == Q: shortcut would pass if reached
+
+	ev := &nostr.Event{
+		Kind:      1,
+		PubKey:    Q,
+		CreatedAt: nostr.Now(),
+		Content:   "forged",
+		Tags: nostr.Tags{
+			{"stiq_token", base64.StdEncoding.EncodeToString(cred.Token)},
+			{"stiq_sig", base64.StdEncoding.EncodeToString(cred.Signature)},
+		},
+	}
+	ev.ID = ev.GetID()
+	ev.Sig = strings.Repeat("ab", 64) // garbage 64-byte "signature", never produced by Q's secret
+
+	ok, msg := publish(t, ws, ev)
+	if ok {
+		t.Fatal("an event with pubkey=Q (token 0 match) but an invalid signature must never be admitted")
+	}
+	if !strings.Contains(msg, "signature") {
+		t.Fatalf("must be rejected at the SIGNATURE stage (before membership/holder-proof), got: %q", msg)
+	}
+}
+
+// TestHolderProofAdmitsRealSignedMultiTokenPostEndToEnd drives a genuine holder-bound multi-token
+// post (real BIP-340 event signature, not just the policy-package unit tests) through the actual
+// wired relay with HolderProofRequired=true — proving the full admission chain (signature -> weight
+// -> membership/holder-proof) accepts the exact wire shape blind/blindPost.ts emits.
+func TestHolderProofAdmitsRealSignedMultiTokenPostEndToEnd(t *testing.T) {
+	issuerSK, issuerPEM := issuerKeyPEM(t)
+	cfg := config.Config{
+		Listen:              "127.0.0.1:0",
+		IssuerPublicKeys:    []string{issuerPEM},
+		AllowedKinds:        config.DefaultAllowedKinds,
+		HolderProofRequired: true,
+	}
+	relay, closeStore, _, err := New(cfg)
+	if err != nil {
+		t.Fatalf("build relay: %v", err)
+	}
+	t.Cleanup(closeStore)
+	srv := httptest.NewServer(relay)
+	t.Cleanup(srv.Close)
+	ws := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	q0, Q0 := keypair(t)
+	Q0Bytes, err := hex.DecodeString(Q0)
+	if err != nil {
+		t.Fatalf("decode Q0: %v", err)
+	}
+	cred0 := makeCredentialForToken(t, issuerSK, Q0Bytes)
+
+	q1, Q1 := keypair(t)
+	Q1Bytes, err := hex.DecodeString(Q1)
+	if err != nil {
+		t.Fatalf("decode Q1: %v", err)
+	}
+	cred1 := makeCredentialForToken(t, issuerSK, Q1Bytes)
+	proof1 := spendProofForTest(t, q1, Q0)
+
+	ev := &nostr.Event{
+		Kind:      1,
+		CreatedAt: nostr.Now(),
+		Content:   "hello holder-bound world",
+		Tags: nostr.Tags{
+			{"stiq_token", base64.StdEncoding.EncodeToString(cred0.Token)},
+			{"stiq_sig", base64.StdEncoding.EncodeToString(cred0.Signature)},
+			{"stiq_token", base64.StdEncoding.EncodeToString(cred1.Token)},
+			{"stiq_sig", base64.StdEncoding.EncodeToString(cred1.Signature)},
+			{"stiq_spend", base64.StdEncoding.EncodeToString(proof1)},
+		},
+	}
+	if err := ev.Sign(q0); err != nil { // event.pubkey becomes Q0, a real BIP-340 signature
+		t.Fatalf("sign: %v", err)
+	}
+
+	ok, msg := publish(t, ws, ev)
+	if !ok {
+		t.Fatalf("a real holder-bound multi-token post should be admitted: %q", msg)
+	}
+}
+
+// TestFirstKeyB64EmptyAndBadPEM asserts firstKeyB64 fails closed (returns "") on an empty list and
+// on a list whose first entry is not valid PEM, mirroring keyFingerprints' skip-don't-panic policy.
+func TestFirstKeyB64EmptyAndBadPEM(t *testing.T) {
+	if got := firstKeyB64(nil); got != "" {
+		t.Errorf("firstKeyB64(nil) = %q, want \"\"", got)
+	}
+	if got := firstKeyB64([]string{}); got != "" {
+		t.Errorf("firstKeyB64([]string{}) = %q, want \"\"", got)
+	}
+	if got := firstKeyB64([]string{"not a pem"}); got != "" {
+		t.Errorf("firstKeyB64 with undecodable PEM = %q, want \"\"", got)
 	}
 }
 

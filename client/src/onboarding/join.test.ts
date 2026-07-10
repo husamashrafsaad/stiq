@@ -1,9 +1,20 @@
-import {encodeJoinCode, parseJoinCode, isInviteCode, JOIN_PREFIX} from './join';
+import {
+  encodeJoinCode,
+  parseJoinCode,
+  isInviteCode,
+  enrollKeyMatchesCid,
+  JOIN_PREFIX,
+  MAX_MIRRORS,
+} from './join';
 import type {Community} from './community';
+import {walletKeyFingerprint} from '../blind/wallet';
 import {log} from '../util/log';
 
 const ONION = `ws://${'a'.repeat(56)}.onion`;
+const ONION_B = `ws://${'b'.repeat(56)}.onion`;
+const ONION_C = `ws://${'c'.repeat(56)}.onion`;
 const ISSUER = 'TUlJQklqQU5CZ2tx'; // opaque base64-ish issuer key
+const CID = walletKeyFingerprint(ISSUER);
 const INVITE = 'STIQ-ABCD-2345-MNPQ';
 const ORG_PUB = 'f'.repeat(64);
 // A structurally-valid 32-byte community key (base64) — parseJoinCode now enforces this width
@@ -13,6 +24,8 @@ const CK32 = Buffer.from(new Uint8Array(32).fill(3)).toString('base64');
 // `ik`, so any decodable base64 within the SPKI ceiling round-trips.
 const POST_KEY = Buffer.from('post-issuer-key').toString('base64');
 const READ_KEY = Buffer.from('read-issuer-key').toString('base64');
+// Valid unpadded-uppercase-base32 x25519 onion-auth key (52 chars from [A-Z2-7]).
+const AUTH_KEY = 'A'.repeat(52);
 
 const FULL: Community = {
   relayUrl: ONION,
@@ -22,19 +35,36 @@ const FULL: Community = {
   organizerPubkey: ORG_PUB,
 };
 
-describe('join code', () => {
-  it('round-trips a full join code', () => {
+/** Hand-build a raw `stiq:join:<version>:<b64url-json>` envelope, bypassing encodeJoinCode, so
+ *  tests can craft version-specific / malformed / partial JSON that the real encoder would never
+ *  produce (e.g. a v1 envelope, or a v2 envelope with an inline `ik` — encodeJoinCode itself never
+ *  emits `ik`, it always produces the deferred form). */
+function rawJoinCode(version: number, json: object): string {
+  const b64 = Buffer.from(JSON.stringify(json), 'utf8').toString('base64');
+  const b64url = b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return `${JOIN_PREFIX}${version}:${b64url}`;
+}
+
+describe('join code (v2 default encode)', () => {
+  it('encodes a v2 envelope that defers the issuer key, pinning cid instead', () => {
     const text = encodeJoinCode({community: FULL, inviteCode: INVITE});
-    expect(text.startsWith(`${JOIN_PREFIX}1:`)).toBe(true);
+    expect(text.startsWith(`${JOIN_PREFIX}2:`)).toBe(true);
     const parsed = parseJoinCode(text);
     expect(parsed.ok).toBe(true);
     if (parsed.ok) {
       expect(parsed.join.inviteCode).toBe(INVITE);
-      expect(parsed.join.community).toEqual(FULL);
+      expect(parsed.join.community.relayUrl).toBe(FULL.relayUrl);
+      // encodeJoinCode never inlines `ik` — v2 always defers to a post-connect NIP-11 fetch.
+      expect(parsed.join.community.issuerPublicKey).toBe('');
+      expect(parsed.join.community.cid).toBe(walletKeyFingerprint(FULL.issuerPublicKey));
+      expect(parsed.join.community.name).toBe(FULL.name);
+      expect(parsed.join.community.organizerLabel).toBe(FULL.organizerLabel);
+      expect(parsed.join.community.organizerPubkey).toBe(FULL.organizerPubkey);
+      expect(parsed.join.community.relays).toEqual([{url: FULL.relayUrl, onionAuthKey: null}]);
     }
   });
 
-  it('round-trips a v3 join code carrying the shared community key (ck)', () => {
+  it('round-trips a v3-style join code carrying the shared community key (ck)', () => {
     const ck = CK32;
     const text = encodeJoinCode({community: {...FULL, communityKey: ck}, inviteCode: INVITE});
     const parsed = parseJoinCode(text);
@@ -75,23 +105,15 @@ describe('join code', () => {
   });
 
   it('rejects garbage payload', () => {
-    expect(parseJoinCode(`${JOIN_PREFIX}1:not-valid-base64-json`).ok).toBe(false);
+    expect(parseJoinCode(`${JOIN_PREFIX}2:not-valid-base64-json`).ok).toBe(false);
   });
 
-  it('rejects a clearnet relay', () => {
+  it('rejects a clearnet relay (dropped from rs, no mirror left)', () => {
     const clearnet = encodeJoinCode({
       community: {relayUrl: 'ws://relay.example.com', issuerPublicKey: ISSUER},
       inviteCode: INVITE,
     });
     expect(parseJoinCode(clearnet).ok).toBe(false);
-  });
-
-  it('rejects a missing issuer key', () => {
-    const bad = encodeJoinCode({
-      community: {relayUrl: ONION, issuerPublicKey: ''} as Community,
-      inviteCode: INVITE,
-    });
-    expect(parseJoinCode(bad).ok).toBe(false);
   });
 
   it('rejects an invalid invite', () => {
@@ -106,7 +128,7 @@ describe('join code', () => {
     const text = encodeJoinCode({
       community: {relayUrl: ONION, issuerPublicKey: ISSUER},
       inviteCode: INVITE,
-    }).replace(`${JOIN_PREFIX}1:`, `${JOIN_PREFIX}0:`);
+    }).replace(`${JOIN_PREFIX}2:`, `${JOIN_PREFIX}0:`);
     expect(parseJoinCode(text).ok).toBe(false);
   });
 
@@ -114,25 +136,26 @@ describe('join code', () => {
     const text = encodeJoinCode({
       community: {relayUrl: ONION, issuerPublicKey: ISSUER},
       inviteCode: INVITE,
-    }).replace(`${JOIN_PREFIX}1:`, `${JOIN_PREFIX}abc:`);
+    }).replace(`${JOIN_PREFIX}2:`, `${JOIN_PREFIX}abc:`);
     expect(parseJoinCode(text).ok).toBe(false);
   });
 
   // Forward-compat (Architecture Component 8): a join code from a newer client/organizer is no
   // longer an outright reject — the envelope is JSON, so unknown keys are already harmless; the
-  // known fields still parse and we just warn instead of bricking the un-upgraded client.
+  // known fields still parse (via the same >=2 parser) and we just warn instead of bricking the
+  // un-upgraded client.
   it('accepts a newer-than-known join code version, parsing known fields and warning', () => {
     const warnSpy = jest.spyOn(log, 'warn').mockImplementation(() => {});
     const text = encodeJoinCode({
       community: {relayUrl: ONION, issuerPublicKey: ISSUER},
       inviteCode: INVITE,
-    }).replace(`${JOIN_PREFIX}1:`, `${JOIN_PREFIX}2:`);
+    }).replace(`${JOIN_PREFIX}2:`, `${JOIN_PREFIX}3:`);
     const parsed = parseJoinCode(text);
     expect(parsed.ok).toBe(true);
     if (parsed.ok) {
       expect(parsed.join.inviteCode).toBe(INVITE);
       expect(parsed.join.community.relayUrl).toBe(ONION);
-      expect(parsed.join.community.issuerPublicKey).toBe(ISSUER);
+      expect(parsed.join.community.cid).toBe(walletKeyFingerprint(ISSUER));
     }
     expect(warnSpy).toHaveBeenCalled();
     warnSpy.mockRestore();
@@ -143,25 +166,18 @@ describe('join code', () => {
 // so the parser bounds and structurally validates every field before it reaches crypto/UI.
 describe('join code — T8 hardening', () => {
   it('rejects an oversize join code before parsing', () => {
-    const huge = `${JOIN_PREFIX}1:${'a'.repeat(5000)}`;
+    const huge = `${JOIN_PREFIX}2:${'a'.repeat(5000)}`;
     expect(parseJoinCode(huge).ok).toBe(false);
   });
 
-  it('rejects a non-base64 issuer key', () => {
-    const bad = encodeJoinCode({
-      community: {relayUrl: ONION, issuerPublicKey: 'not valid base64 %%%'},
-      inviteCode: INVITE,
-    });
+  it('rejects a non-base64 inline issuer key (ik present in a v2 envelope)', () => {
+    const bad = rawJoinCode(2, {v: 2, i: INVITE, rs: [[ONION, null]], cid: CID, ik: 'not valid base64 %%%'});
     expect(parseJoinCode(bad).ok).toBe(false);
   });
 
-  it('rejects an oversize issuer key', () => {
-    // 2732 base64 chars decode to ~2049 bytes, just past the 2048-byte SPKI ceiling, while the
-    // whole code stays under the length cap so it is the issuer-size check that rejects it.
-    const bad = encodeJoinCode({
-      community: {relayUrl: ONION, issuerPublicKey: 'A'.repeat(2732)},
-      inviteCode: INVITE,
-    });
+  it('rejects an oversize inline issuer key (past the SPKI ceiling), even with a matching-shaped cid', () => {
+    // 2732 base64 chars decode to ~2049 bytes, just past the 2048-byte SPKI ceiling.
+    const bad = rawJoinCode(2, {v: 2, i: INVITE, rs: [[ONION, null]], cid: CID, ik: 'A'.repeat(2732)});
     expect(parseJoinCode(bad).ok).toBe(false);
   });
 
@@ -210,7 +226,8 @@ describe('join code — T8 hardening', () => {
 
 // Token domain separation (#3/#4/#29): the join code carries the organizer's purpose keys pk (K_post)
 // / rk (K_read) so the client can blind posting/read tokens under the right key. Absent ⇒ the draws
-// fall back to the single issuer key, byte-identical to a pre-domain-separation community.
+// fall back to the single issuer key, byte-identical to a pre-domain-separation community. Still
+// inlined this increment — only the enrollment key (ik) defers to post-connect fetch.
 describe('join code — token domain separation (pk/rk)', () => {
   it('round-trips the posting + read issuer keys (pk/rk)', () => {
     const text = encodeJoinCode({
@@ -244,8 +261,6 @@ describe('join code — token domain separation (pk/rk)', () => {
   });
 
   it('rejects an oversize read issuer key (rk, past the SPKI ceiling)', () => {
-    // 2732 base64 chars decode to ~2049 bytes, just past the 2048-byte SPKI ceiling — the same bound
-    // isPlausibleIssuerKey enforces on `ik`.
     const bad = encodeJoinCode({
       community: {...FULL, readIssuerPublicKey: 'A'.repeat(2732)},
       inviteCode: INVITE,
@@ -262,9 +277,242 @@ describe('join code — token domain separation (pk/rk)', () => {
   });
 });
 
+// v2 relay mirrors (rs): the additive discovery source future write-fanout (P2) will read.
+describe('join code — v2 relay mirrors (rs)', () => {
+  it('parses a multi-mirror rs list, primary = rs[0]', () => {
+    const text = rawJoinCode(2, {
+      v: 2,
+      i: INVITE,
+      cid: CID,
+      ik: ISSUER,
+      rs: [
+        [ONION, null],
+        [ONION_B, AUTH_KEY],
+      ],
+    });
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.join.community.relayUrl).toBe(ONION);
+      expect(parsed.join.community.onionAuthKey).toBeUndefined(); // primary's auth was null
+      expect(parsed.join.community.relays).toEqual([
+        {url: ONION, onionAuthKey: null},
+        {url: ONION_B, onionAuthKey: AUTH_KEY},
+      ]);
+    }
+  });
+
+  it('carries the primary mirror onion-auth key onto community.onionAuthKey', () => {
+    const text = rawJoinCode(2, {v: 2, i: INVITE, cid: CID, ik: ISSUER, rs: [[ONION, AUTH_KEY]]});
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok && parsed.join.community.onionAuthKey).toBe(AUTH_KEY);
+  });
+
+  it('caps the mirror list at MAX_MIRRORS BEFORE per-entry validation', () => {
+    const onions = Array.from({length: MAX_MIRRORS + 2}, (_, i) => `ws://${String.fromCharCode(97 + i).repeat(56)}.onion`);
+    const rs = onions.map(url => [url, null]);
+    const text = rawJoinCode(2, {v: 2, i: INVITE, cid: CID, ik: ISSUER, rs});
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.join.community.relays?.length).toBe(MAX_MIRRORS);
+      expect(parsed.join.community.relays?.[0]?.url).toBe(onions[0]);
+    }
+  });
+
+  it('drops an individual malformed mirror (bad onion url) rather than rejecting the whole code', () => {
+    const text = rawJoinCode(2, {
+      v: 2,
+      i: INVITE,
+      cid: CID,
+      ik: ISSUER,
+      rs: [
+        ['ws://not-an-onion.example', null],
+        [ONION, null],
+      ],
+    });
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.join.community.relays).toEqual([{url: ONION, onionAuthKey: null}]);
+      expect(parsed.join.community.relayUrl).toBe(ONION);
+    }
+  });
+
+  it('drops an individual mirror whose onion-auth key is malformed (fails closed on a bad reach credential)', () => {
+    const text = rawJoinCode(2, {
+      v: 2,
+      i: INVITE,
+      cid: CID,
+      ik: ISSUER,
+      rs: [
+        [ONION, 'not-valid-base32'],
+        [ONION_B, null],
+      ],
+    });
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.join.community.relays).toEqual([{url: ONION_B, onionAuthKey: null}]);
+    }
+  });
+
+  it('rejects the whole code when every mirror is malformed', () => {
+    const text = rawJoinCode(2, {
+      v: 2,
+      i: INVITE,
+      cid: CID,
+      ik: ISSUER,
+      rs: [['ws://not-an-onion.example', null]],
+    });
+    expect(parseJoinCode(text).ok).toBe(false);
+  });
+
+  it('falls back to the legacy r+oa pair as a one-element list when rs is absent', () => {
+    const text = rawJoinCode(2, {v: 2, i: INVITE, cid: CID, ik: ISSUER, r: ONION_C, oa: AUTH_KEY});
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.join.community.relayUrl).toBe(ONION_C);
+      expect(parsed.join.community.onionAuthKey).toBe(AUTH_KEY);
+      expect(parsed.join.community.relays).toEqual([{url: ONION_C, onionAuthKey: AUTH_KEY}]);
+    }
+  });
+
+  it('rejects when both rs and the r fallback are absent/invalid', () => {
+    const text = rawJoinCode(2, {v: 2, i: INVITE, cid: CID, ik: ISSUER});
+    expect(parseJoinCode(text).ok).toBe(false);
+  });
+});
+
+// v2 relay-independent identity (cid) + deferred enrollment key.
+describe('join code — v2 identity (cid) and deferred issuer key', () => {
+  it('defers the issuer key when ik is absent but cid is present', () => {
+    const text = rawJoinCode(2, {v: 2, i: INVITE, rs: [[ONION, null]], cid: CID});
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.join.community.issuerPublicKey).toBe('');
+      expect(parsed.join.community.cid).toBe(CID.toLowerCase());
+    }
+  });
+
+  it('rejects when both ik and cid are absent (nothing to enroll against or verify later)', () => {
+    const text = rawJoinCode(2, {v: 2, i: INVITE, rs: [[ONION, null]]});
+    expect(parseJoinCode(text).ok).toBe(false);
+  });
+
+  it('accepts an inline ik whose fingerprint matches cid, resolving the key immediately', () => {
+    const text = rawJoinCode(2, {v: 2, i: INVITE, rs: [[ONION, null]], cid: CID, ik: ISSUER});
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.join.community.issuerPublicKey).toBe(ISSUER);
+      expect(parsed.join.community.cid).toBe(CID.toLowerCase());
+    }
+  });
+
+  it('rejects an inline ik that does NOT match cid (fail closed on mis-provisioning)', () => {
+    const wrongCid = '0'.repeat(16);
+    const text = rawJoinCode(2, {v: 2, i: INVITE, rs: [[ONION, null]], cid: wrongCid, ik: ISSUER});
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok).toBe(false);
+    if (!parsed.ok) expect(parsed.error).toContain('does not match community id');
+  });
+
+  it('accepts an inline ik with no cid at all (cid is only required when ik is absent)', () => {
+    const text = rawJoinCode(2, {v: 2, i: INVITE, rs: [[ONION, null]], ik: ISSUER});
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.join.community.issuerPublicKey).toBe(ISSUER);
+      expect(parsed.join.community.cid).toBeUndefined();
+    }
+  });
+
+  it('rejects a malformed cid (wrong length / not hex)', () => {
+    const tooShort = rawJoinCode(2, {v: 2, i: INVITE, rs: [[ONION, null]], cid: 'abcd', ik: ISSUER});
+    expect(parseJoinCode(tooShort).ok).toBe(false);
+    const notHex = rawJoinCode(2, {v: 2, i: INVITE, rs: [[ONION, null]], cid: 'g'.repeat(16), ik: ISSUER});
+    expect(parseJoinCode(notHex).ok).toBe(false);
+  });
+
+  it('lower-cases an upper-case cid on parse', () => {
+    const text = rawJoinCode(2, {v: 2, i: INVITE, rs: [[ONION, null]], cid: CID.toUpperCase(), ik: ISSUER});
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok && parsed.join.community.cid).toBe(CID.toLowerCase());
+  });
+});
+
+describe('join code — v2 advisory expiry (x)', () => {
+  it('parses x into community.advisoryExpiry', () => {
+    const text = encodeJoinCode({community: {...FULL, advisoryExpiry: 1999999999}, inviteCode: INVITE});
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok && parsed.join.community.advisoryExpiry).toBe(1999999999);
+  });
+
+  it('leaves advisoryExpiry undefined when x is absent', () => {
+    const text = encodeJoinCode({community: FULL, inviteCode: INVITE});
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok && parsed.join.community.advisoryExpiry).toBeUndefined();
+  });
+});
+
+describe('enrollKeyMatchesCid', () => {
+  it('matches when the recomputed fingerprint agrees with cid', () => {
+    expect(enrollKeyMatchesCid(ISSUER, walletKeyFingerprint(ISSUER))).toBe(true);
+  });
+
+  it('is case-insensitive on cid', () => {
+    expect(enrollKeyMatchesCid(ISSUER, walletKeyFingerprint(ISSUER).toUpperCase())).toBe(true);
+  });
+
+  it('fails closed on a mismatched cid', () => {
+    expect(enrollKeyMatchesCid(ISSUER, '0'.repeat(16))).toBe(false);
+  });
+
+  it('fails closed on empty inputs', () => {
+    expect(enrollKeyMatchesCid('', walletKeyFingerprint(ISSUER))).toBe(false);
+    expect(enrollKeyMatchesCid(ISSUER, '')).toBe(false);
+  });
+});
+
+// v1 codes (`stiq:join:1:…`) must still parse — old QRs/mailboxes may still hand them out.
+describe('join code v1 (legacy, hand-built envelope)', () => {
+  it('parses an inline-ik v1 code unchanged, and derives cid for display only', () => {
+    const text = rawJoinCode(1, {v: 1, r: ONION, ik: ISSUER, i: INVITE, cn: 'Acme', op: ORG_PUB});
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.join.community.relayUrl).toBe(ONION);
+      expect(parsed.join.community.issuerPublicKey).toBe(ISSUER);
+      expect(parsed.join.community.cid).toBe(walletKeyFingerprint(ISSUER));
+      expect(parsed.join.community.relays).toBeUndefined(); // v1 carries no mirror list
+      expect(parsed.join.community.name).toBe('Acme');
+    }
+  });
+
+  it('still requires ik inline (no deferral on v1)', () => {
+    const text = rawJoinCode(1, {v: 1, r: ONION, i: INVITE});
+    expect(parseJoinCode(text).ok).toBe(false);
+  });
+
+  it('still requires a valid onion relay (no rs fallback on v1)', () => {
+    const text = rawJoinCode(1, {v: 1, r: 'ws://not-an-onion.example', ik: ISSUER, i: INVITE});
+    expect(parseJoinCode(text).ok).toBe(false);
+  });
+
+  it('parses the v4 onion-auth key (oa) on a v1 envelope', () => {
+    const text = rawJoinCode(1, {v: 1, r: ONION, ik: ISSUER, i: INVITE, oa: AUTH_KEY});
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok && parsed.join.community.onionAuthKey).toBe(AUTH_KEY);
+  });
+});
+
 describe('cross-impl: organizer-produced join code', () => {
   // Produced by the organizer's buildJoinCode() (issuer/organizer-server.mjs) — pinning the
-  // wire format so the two implementations can't silently drift.
+  // wire format so the two implementations can't silently drift. This is a v1 fixture (pre-dating
+  // the v2 rollout); v1 parsing is unchanged so it must keep parsing exactly as before.
   const FROM_ORGANIZER =
     'stiq:join:1:eyJ2IjoxLCJyIjoid3M6Ly9hYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYS5vbmlvbiIsImNuIjoiQWNtZSIsIm9uIjoiQWxpY2UiLCJpayI6IklTU1VFUktFWUI2NCIsIm9wIjoiZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZiIsImkiOiJTVElRLUFCQ0QtMjM0NS1NTlBRIn0';
 

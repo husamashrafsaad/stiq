@@ -11,24 +11,109 @@
  *   channel — new broadcast in a followed channel
  *   comment — new reply to the user's own post
  *
+ * Notifications are TITLE-ONLY (product decision): no message body, npub, or event content is
+ * ever surfaced in a notification. Each composer builds a NavTarget describing where a tap on
+ * the notification should route, independent of the (already anonymized) title text.
+ *
+ * Every composer is gated by isNotifAllowed() (see ./prefs) — the sole decision authority shared
+ * with the live-derived notification list — in addition to the legacy per-source mute set below,
+ * which remains a push-only pre-filter so existing ConversationView/ChannelDetail/GroupView mute
+ * toggles keep working unchanged.
+ *
  * Mute: any source ID can be silenced. Muted sources and per-source high-water marks are
  * persisted in AsyncStorage so they survive restarts.
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import {
+  ensurePrefsLoaded,
+  getPrefs,
+  isNameHidden,
+  isNotifAllowed,
+  type ChannelType,
+  type NotifDescriptor,
+  type PostType,
+} from './prefs';
+
+// ─── Nav model ─────────────────────────────────────────────────────────────────
+
+/** Where a notification tap routes. Post/reply always targets the ROOT post (never a comment). */
+export type NavTarget =
+  | {kind: 'dm'; peer: string}
+  | {kind: 'channel'; channelId: string; channelType: 'public' | 'group'}
+  | {kind: 'post'; rootId: string};
+
+/** One row in the live-derived notification center (see AppRuntime.deriveNotifications). */
+export interface NotifItem {
+  id: string; // stable key: source event id (dedupe + React key)
+  title: string; // already respects hideNamesOnLockscreen — render verbatim
+  ts: number; // created_at (unix seconds); list sorts desc, dot compares vs lastOpened
+  kind: 'dm' | 'channel' | 'reply';
+  target: NavTarget; // tap routes here
+}
+
+/**
+ * Serialize a NavTarget into a flat string map — the shape notifee's Android `data` payload
+ * requires. Deserialize with decodeNavTarget, which returns null on any malformed input rather
+ * than throwing (cold-start delivery of a stale/foreign payload must never crash the app).
+ */
+export function encodeNavTarget(t: NavTarget): Record<string, string> {
+  switch (t.kind) {
+    case 'dm':
+      return {kind: 'dm', peer: t.peer};
+    case 'channel':
+      return {kind: 'channel', channelId: t.channelId, channelType: t.channelType};
+    case 'post':
+      return {kind: 'post', rootId: t.rootId};
+  }
+}
+
+export function decodeNavTarget(data: unknown): NavTarget | null {
+  if (!data || typeof data !== 'object') return null;
+  const d = data as Record<string, unknown>;
+  if (d.kind === 'dm') {
+    const peer = d.peer;
+    if (typeof peer !== 'string' || !peer) return null;
+    return {kind: 'dm', peer};
+  }
+  if (d.kind === 'channel') {
+    const channelId = d.channelId;
+    const channelType = d.channelType;
+    if (typeof channelId !== 'string' || !channelId) return null;
+    if (channelType !== 'public' && channelType !== 'group') return null;
+    return {kind: 'channel', channelId, channelType};
+  }
+  if (d.kind === 'post') {
+    const rootId = d.rootId;
+    if (typeof rootId !== 'string' || !rootId) return null;
+    return {kind: 'post', rootId};
+  }
+  return null;
+}
 
 // ─── Provider ─────────────────────────────────────────────────────────────────
 
 /**
  * Called by the notification backend (e.g. @notifee wrapper in App.tsx).
- * title, body, channelId maps to the Android notification channel.
+ * title is the only user-facing text (product lock: no body). channelId maps to the Android
+ * notification channel ('dm' | 'channel' | 'comment'). target carries the tap-navigation payload.
  */
-export type NotifyFn = (title: string, body: string, channelId: string) => Promise<void>;
+export type NotifyFn = (title: string, channelId: string, target: NavTarget) => Promise<void>;
 
 let _provider: NotifyFn | null = null;
+
+/**
+ * Unix-seconds floor stamped when the provider first goes live. Events with created_at BELOW it are
+ * historical relay replay (fresh install, community switch, clear-data, or reconnect backfill) and
+ * must NEVER raise an OS notification — otherwise the first sync fires a push for every conversation's
+ * latest DM, every accessible channel's latest broadcast, and every reply at once. Only genuinely
+ * post-launch events notify; missed-while-offline items still appear in the in-app center + badge.
+ */
+let _sessionFloor = 0;
 
 /** Register the delivery backend. Safe to call multiple times (last write wins). */
 export function setNotificationProvider(fn: NotifyFn): void {
   _provider = fn;
+  if (_sessionFloor === 0) _sessionFloor = Math.floor(Date.now() / 1000);
 }
 
 // ─── Persistence ──────────────────────────────────────────────────────────────
@@ -65,6 +150,18 @@ async function saveHwm(): Promise<void> {
   await AsyncStorage.setItem(HWM_KEY, JSON.stringify(obj));
 }
 
+/**
+ * True if `ts` is historical replay (created before this session's provider went live) — and, when
+ * so, advances the in-memory HWM to mark it seen. Callers then persist via saveHwm() and return
+ * WITHOUT raising an OS notification. Guarded on _sessionFloor > 0 (belt-and-suspenders; a provider
+ * is always registered before a composer runs, so the floor is set).
+ */
+function belowSessionFloor(key: string, ts: number): boolean {
+  if (_sessionFloor === 0 || ts >= _sessionFloor) return false;
+  _hwmMap.set(key, ts);
+  return true;
+}
+
 // ─── Mute API ─────────────────────────────────────────────────────────────────
 
 export async function muteSource(id: string): Promise<void> {
@@ -98,6 +195,21 @@ export async function isSourceMuted(id: string): Promise<boolean> {
   return _muteSet.has(id);
 }
 
+/** Ensure the mute set + HWM are loaded — call once at startup so isSourceMutedSync is accurate. */
+export async function ensureNotifLoaded(): Promise<void> {
+  await ensureLoaded();
+}
+
+/**
+ * Synchronous mute check against the in-memory set. The live-derived notification center
+ * (AppRuntime.deriveNotifications) must gate on the SAME legacy per-source mute toggles as the push
+ * path — otherwise a muted DM/channel stops pushing but still lists + re-lights the bell. Requires
+ * ensureNotifLoaded() to have run (AppRuntime does so in init); returns false before then.
+ */
+export function isSourceMutedSync(id: string): boolean {
+  return _muteSet.has(id);
+}
+
 /** Toggle mute for a source. Returns the new mute state. */
 export async function toggleMute(id: string): Promise<boolean> {
   const muted = await isSourceMuted(id);
@@ -115,61 +227,103 @@ export async function toggleMute(id: string): Promise<boolean> {
 /**
  * Notify about a new incoming DM from a peer.
  * peerPubkey is used as the mute/HWM key — mute a peer to silence their DMs.
+ * Title-only, per product lock: "Message from {displayName}" (unknown/empty name -> "Someone"),
+ * or "New message" when hideNamesOnLockscreen is on.
  */
 export async function notifyDm(
   peerPubkey: string,
   displayName: string,
-  preview: string,
   ts: number,
 ): Promise<void> {
   if (!_provider) return;
   await ensureLoaded();
+  await ensurePrefsLoaded();
   const key = `dm:${peerPubkey}`;
   if (ts <= (_hwmMap.get(key) ?? 0)) return;
+  if (belowSessionFloor(key, ts)) { await saveHwm(); return; }
   if (_muteSet.has(key)) return;
+
+  const prefs = getPrefs();
+  const descriptor: NotifDescriptor = {kind: 'dm', peer: peerPubkey};
+  if (!isNotifAllowed(prefs, descriptor)) return;
+
   _hwmMap.set(key, ts);
   await saveHwm();
-  await _provider(`Message from ${displayName}`, preview.slice(0, 80), 'dm');
+
+  const title = isNameHidden(prefs, 'dm')
+    ? 'New message'
+    : `Message from ${displayName || 'Someone'}`;
+  const target: NavTarget = {kind: 'dm', peer: peerPubkey};
+  await _provider(title, 'dm', target);
 }
 
 /**
  * Notify about a new channel broadcast.
  * channelId is used as the mute/HWM key — mute a channel to silence it.
+ * Title-only, per product lock: "#{channelName} — new post".
  */
 export async function notifyChannel(
   channelId: string,
   channelName: string,
-  preview: string,
+  channelType: 'public' | 'group',
   ts: number,
 ): Promise<void> {
   if (!_provider) return;
   await ensureLoaded();
+  await ensurePrefsLoaded();
   const key = `ch:${channelId}`;
   if (ts <= (_hwmMap.get(key) ?? 0)) return;
+  if (belowSessionFloor(key, ts)) { await saveHwm(); return; }
   if (_muteSet.has(key)) return;
+
+  const prefs = getPrefs();
+  // NIP-53 channel -> 'channel', NIP-29 group -> 'group' in the pref/descriptor vocabulary.
+  const descChannelType: ChannelType = channelType === 'public' ? 'channel' : 'group';
+  const descriptor: NotifDescriptor = {kind: 'channel', channelId, channelType: descChannelType};
+  if (!isNotifAllowed(prefs, descriptor)) return;
+
   _hwmMap.set(key, ts);
   await saveHwm();
-  await _provider(`#${channelName}`, preview.slice(0, 80), 'channel');
+
+  const title = `#${channelName} — new post`;
+  const target: NavTarget = {kind: 'channel', channelId, channelType};
+  await _provider(title, 'channel', target);
 }
 
 /**
  * Notify about a new comment on the user's own post.
- * postId is used as the HWM key. Use 'comments' as the mute key to silence all replies.
+ * rootId is used as the HWM key and is always the PARENT POST id (never the comment's own id) —
+ * tapping a reply notification must always open the root post. Use allCommentsMuteId as the mute
+ * key to silence all replies.
+ * Title-only, per product lock: "{displayName} replied" (unknown/empty name -> "Someone replied"),
+ * or "New reply" when hideNamesOnLockscreen is on.
  */
 export async function notifyComment(
-  postId: string,
+  rootId: string,
   displayName: string,
-  preview: string,
+  postType: PostType | undefined,
   ts: number,
 ): Promise<void> {
   if (!_provider) return;
   await ensureLoaded();
-  const key = `co:${postId}`;
+  await ensurePrefsLoaded();
+  const key = `co:${rootId}`;
   if (ts <= (_hwmMap.get(key) ?? 0)) return;
-  if (_muteSet.has('comments')) return;
+  if (belowSessionFloor(key, ts)) { await saveHwm(); return; }
+  if (_muteSet.has(allCommentsMuteId)) return;
+
+  const prefs = getPrefs();
+  const descriptor: NotifDescriptor = {kind: 'reply', postType};
+  if (!isNotifAllowed(prefs, descriptor)) return;
+
   _hwmMap.set(key, ts);
   await saveHwm();
-  await _provider(`${displayName} replied`, preview.slice(0, 80), 'comment');
+
+  const title = isNameHidden(prefs, 'reply')
+    ? 'New reply'
+    : (displayName ? `${displayName} replied` : 'Someone replied');
+  const target: NavTarget = {kind: 'post', rootId};
+  await _provider(title, 'comment', target);
 }
 
 /** Mute ID for a DM peer conversation. */

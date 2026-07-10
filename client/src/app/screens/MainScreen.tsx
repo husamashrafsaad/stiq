@@ -95,6 +95,9 @@ import type {PinnedCommentHistory} from '../../feed/pinned';
 import {type DraftStoreApi, type Draft} from '../../feed/drafts';
 import {labelMetaFor, DEFAULT_LABELS, type PostLabel, type LabelConfig} from '../../feed/labels';
 import {DEFAULT_POST_RULES, type PostRules} from '../../feed/postRules';
+import {NotificationsScreen} from '../../notifications/NotificationsScreen';
+import type {NavTarget, NotifItem} from '../../notifications/notifications';
+import {DEFAULT_PREFS, type NotificationPrefs} from '../../notifications/prefs';
 
 type Tab = 'feed' | 'channels' | 'log';
 
@@ -340,6 +343,21 @@ export interface MainScreenProps {
   pinnedPostIds?: readonly string[];
   /** Pull-to-refresh: re-run the NIP-77 feed reconciliation against the relay. Resolves when done. */
   onRefreshFeed?: () => Promise<void>;
+
+  // ── Notifications (bell + tap navigation) ──
+  /** A tap-through navigation target queued by the notification layer (cold-start / background tap),
+   *  or null when nothing is pending. Mirrors the incomingJoinCode/onJoinCodeConsumed handoff. */
+  pendingNav?: NavTarget | null;
+  /** Acknowledges pendingNav has been consumed so it isn't re-applied on the next render. */
+  onPendingNavHandled?: () => void;
+  /** Whether any notification is newer than the last time the notification center was opened. */
+  notifUnread?: boolean;
+  /** Live-derived notification list, built fresh from cached data on demand (no persisted log). */
+  onGetNotifications?: () => NotifItem[];
+  onGetNotificationPrefs?: () => NotificationPrefs;
+  onSetNotificationPrefs?: (prefs: NotificationPrefs) => void;
+  /** Clears the bell's unread dot by recording "now" as the last-opened timestamp. */
+  onNotificationsOpened?: () => void;
 }
 
 export function MainScreen({
@@ -478,6 +496,13 @@ export function MainScreen({
   lockedPostIds = [],
   pinnedPostIds = [],
   onRefreshFeed,
+  pendingNav,
+  onPendingNavHandled,
+  notifUnread,
+  onGetNotifications,
+  onGetNotificationPrefs,
+  onSetNotificationPrefs,
+  onNotificationsOpened,
 }: MainScreenProps): React.JSX.Element {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [keyBackupOpen, setKeyBackupOpen] = useState(false);
@@ -556,6 +581,9 @@ export function MainScreen({
   const [logPostInfo, setLogPostInfo] = useState<LogPostOpenInfo | null>(null);
   /** Whether the moderator console (reports queue + bans) is open — moderators only. */
   const [modConsoleOpen, setModConsoleOpen] = useState(false);
+  /** The live-derived notification center (bell). Items are snapshotted at open time. */
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [notifItems, setNotifItems] = useState<NotifItem[]>([]);
 
   // Lazy-mount the heavy modal sub-screens. Each renders a large Modal subtree (Settings ~1.1k LOC,
   // Composer ~1.2k LOC incl. a RichEditor WEBVIEW, ModeratorConsole/Drafts/KeyBackup/TimeFrameSheet)
@@ -577,6 +605,8 @@ export function MainScreen({
   draftsMounted.current ||= draftsOpen;
   const composerMounted = useRef(false);
   composerMounted.current ||= composerOpen;
+  const notifMounted = useRef(false);
+  notifMounted.current ||= notifOpen;
 
   const openDrafts = async (): Promise<void> => {
     if (!draftStore) return;
@@ -586,6 +616,13 @@ export function MainScreen({
   const startNewPost = (): void => {
     setResumeDraft(undefined);
     setComposerOpen(true);
+  };
+  // Snapshot the live-derived list at open time (per the shared "no persisted log" contract) and
+  // clear the unread dot in the same gesture.
+  const openNotifications = (): void => {
+    setNotifItems(onGetNotifications?.() ?? []);
+    setNotifOpen(true);
+    onNotificationsOpened?.();
   };
   const resume = (d: Draft): void => {
     setDraftsOpen(false);
@@ -1257,6 +1294,7 @@ export function MainScreen({
   // open we return false and the OS default runs (the app backgrounds). The closure is rebuilt every
   // render and reached through a ref, so the listener registers exactly once yet never goes stale.
   const closeInnermostOverlay = (): boolean => {
+    if (notifOpen) { setNotifOpen(false); return true; }
     if (openProfile !== null) { setOpenProfile(null); return true; }
     if (logPostInfo !== null) { setLogPostInfo(null); return true; }
     if (openPeer !== null) { setOpenPeer(null); return true; }
@@ -1276,6 +1314,45 @@ export function MainScreen({
     return () => sub.remove();
   }, []);
 
+  // Route a notification tap to its target surface — reuses the exact same primitives every other
+  // entry point into these surfaces already uses (draft-resume above, ⋯ "view post" in the mod
+  // console/log, DM/channel navigation elsewhere in this file). Never invents new state.
+  const navigateToNotification = (t: NavTarget): void => {
+    if (t.kind === 'dm') {
+      setTab('feed');
+      setOpenPeer(t.peer);
+    } else if (t.kind === 'channel') {
+      setTab('channels');
+      setChannelDetailOpen(false);
+      if (t.channelType === 'public') {
+        setOpenGroupId(null);
+        setOpenChannelId(t.channelId);
+      } else {
+        setOpenChannelId(null);
+        setOpenGroupId(t.channelId);
+      }
+    } else {
+      // Always land on the feed so a tap is never a silent no-op (the previous behaviour when the
+      // root post had aged out of the cache — common for a cold-start tap on an older reply). Open
+      // the thread when the post is resolvable from the feed window or the runtime's event cache.
+      // TODO(fetch): thread an async fetch-by-id so an evicted root post can be pulled + opened.
+      setTab('feed');
+      const item = feed.items.find(f => f.id === t.rootId) ?? onGetPostItem?.(t.rootId) ?? null;
+      if (item) setOpenPost(item);
+    }
+  };
+
+  // Cold-start / background taps arrive as a pendingNav prop (App.tsx routes notifee's
+  // getInitialNotification / event streams here after runtime hydration) — apply it once, then
+  // signal it's been consumed so it isn't re-applied on the next render.
+  useEffect(() => {
+    if (pendingNav) {
+      navigateToNotification(pendingNav);
+      onPendingNavHandled?.();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingNav]);
+
   return (
     <SafeAreaView style={styles.root} onTouchStart={handleTouchStart}>
       {!onSubScreen && (
@@ -1286,6 +1363,19 @@ export function MainScreen({
             </Text>
           </Pressable>
           <View style={styles.headerActions}>
+            {(tab === 'feed' || tab === 'channels') && (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Notifications"
+                style={styles.headerIconBtn}
+                hitSlop={8}
+                onPress={openNotifications}>
+                <View>
+                  <Icon name="🔔" size={17}/>
+                  {notifUnread && <View style={styles.notifDot} />}
+                </View>
+              </Pressable>
+            )}
             {searchAvailable && (
               <Pressable
                 accessibilityRole="button"
@@ -1359,6 +1449,25 @@ export function MainScreen({
         onVerifyPin={onVerifyPin}
         onExportPrivkey={onExportPrivkey}
       />}
+
+      {/* Notification center — live-derived list, snapshotted at open time (no persisted log). */}
+      {notifMounted.current && (
+        <NotificationsScreen
+          visible={notifOpen}
+          onClose={() => setNotifOpen(false)}
+          items={notifItems}
+          prefs={onGetNotificationPrefs?.() ?? DEFAULT_PREFS}
+          onSetPrefs={next => onSetNotificationPrefs?.(next)}
+          onSelect={target => {
+            navigateToNotification(target);
+            setNotifOpen(false);
+          }}
+          channels={channels}
+          subscribedChannelIds={subscribedChannelIds ?? []}
+          inboxPeers={inbox.map(c => c.peer)}
+          getDisplayName={onGetDisplayName}
+        />
+      )}
 
       {/* Moderator console — opened only from the Log tab's moderator-only entry, and only when
           the organizer-signed roster makes this user a moderator. Moderation here removes nothing:
@@ -2684,6 +2793,12 @@ const styles = StyleSheet.create({
   // Header actions (search + avatar) — design .topbar .actions
   headerActions: {flexDirection: 'row', alignItems: 'center', gap: 6},
   headerIconBtn: {width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center'},
+  // Bell unread indicator — a simple dot (no count, per product lock).
+  notifDot: {
+    position: 'absolute', top: -1, right: -1,
+    width: 8, height: 8, borderRadius: 4,
+    backgroundColor: colors.accent,
+  },
 
   // ── Redesigned "Quiet" sort + tags bar (design handoff · Direction A) ──
   // Sort = plain text with a 2px accent underline on the active mode (echoes the tab underline);

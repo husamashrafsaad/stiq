@@ -16,19 +16,44 @@
  * the active relay; the active community's on-device key lives in `Identity`.
  */
 import type {SecureStorage} from '../keys/keystore';
-import type {Community} from '../onboarding/community';
+import type {Community, RelayEntry} from '../onboarding/community';
+import {walletKeyFingerprint} from '../blind/wallet';
 import {normalizeTagPolicy, type TagPolicy} from '../feed/tagPolicy';
 import {normalizeLabels, type LabelConfig} from '../feed/labels';
 import type {PostRules} from '../feed/postRules';
 import {normalizePictureRules, type PictureRules} from '../feed/pictureRules';
 import type {ReasonsConfig} from '../moderation/reasons';
 import type {RankingConfig} from '../feed/sort';
+import {MAX_MIRRORS} from '../onboarding/join';
+import {onionHostOf} from '../tor/onionAuth';
 
 export interface EnrolledCommunity {
-  /** Stable id = the relay onion host (same relay ⇒ same community). */
+  /** Stable id = the relay onion host (same relay ⇒ same community). KeyStore slot + per-cid DB
+   *  namespace both key off this — kept as the onion host (never `identityKey`) so an existing
+   *  member's siloed data is never orphaned by the v2 rollout. */
   id: string;
   relayUrl: string;
-  issuerPublicKey: string;
+  /**
+   * OPTIONAL — omitted (not `undefined`) while a join-code v2 enrollment key is still deferred to
+   * a post-connect NIP-11 fetch (see ../onboarding/community `issuerPublicKey` sentinel doc and
+   * ../onboarding/join `enrollKeyMatchesCid`). Always present once enrollment resolves it.
+   */
+  issuerPublicKey?: string;
+  /**
+   * Relay-independent community id (join-code v2 `cid` = `walletKeyFingerprint(issuerPublicKey)`).
+   * Used for mirror grouping/dedup and relay-independent identity display — NOT the storage `id`
+   * (that stays the onion host, see above). Absent on a record that predates v2 until
+   * {@link normalizeEnrolledCommunity} backfills it from a resolved `issuerPublicKey`.
+   */
+  identityKey?: string;
+  /**
+   * Full relay mirror list (join-code v2 `rs`), tolerated here for forward-compat with the future
+   * write-fanout (P2); `relayUrl` stays the single source of truth for which relay this build
+   * actually talks to. Absent for a v1/pre-mirror community.
+   */
+  relays?: RelayEntry[];
+  /** OPTIONAL advisory expiry (join-code v2 `x`, unix seconds) — UX only, never enforced. */
+  advisoryExpiry?: number;
   organizerPubkey?: string;
   name?: string;
   organizerLabel?: string;
@@ -70,6 +95,23 @@ export interface EnrolledCommunity {
   reasons?: ReasonsConfig;
   /** Organizer-tuned Rising ranking (updated live via kind-30078 d=stiq:ranking). */
   ranking?: RankingConfig;
+  /**
+   * Multi-relay transport mirrors (P2 MirrorSet, synthesis §1.2). ALL three lists are additive and
+   * ordered by trust: a member's own manually-added mirrors, mirrors this device has observed as
+   * good, and the organizer-published mirror list (kind-30078 `d=stiq:mirrors`) — in that order, with
+   * `mirrorsOrg` deliberately LAST so an organizer publishing a shorter/different list can only ADD
+   * to or fill leftover cap slots in {@link effectiveMirrors}, never evict a user/known-good/seed
+   * mirror a member already trusts. See `upsert`'s absent-stays-absent guards below — the anti-erasure
+   * half of the invariant; the anti-rollback half (only a NEWER `stiq:mirrors` doc may replace
+   * `mirrorsOrg`) is enforced by the caller before upsert, gated on `mirrorsOrgAt`.
+   */
+  mirrorsUser?: RelayEntry[];
+  /** Mirrors this device has observed as reachable/good — structurally un-evictable, like mirrorsUser. */
+  mirrorsKnownGood?: RelayEntry[];
+  /** Organizer-published mirror list (kind-30078 `d=stiq:mirrors`) — LAST, cap-truncatable. */
+  mirrorsOrg?: RelayEntry[];
+  /** `created_at` of the applied `stiq:mirrors` doc — the anti-rollback gate for replacing mirrorsOrg. */
+  mirrorsOrgAt?: number;
 }
 
 const LIST_KEY = 'stiq.communities.list';
@@ -79,6 +121,48 @@ const ACTIVE_KEY = 'stiq.communities.active';
 export function communityId(relayUrl: string): string {
   const host = /^wss?:\/\/([a-z2-7]{56}\.onion)/i.exec(relayUrl.trim())?.[1];
   return host ? host.toLowerCase() : relayUrl.trim().toLowerCase();
+}
+
+/**
+ * De-dup a mirror list by HOST identity (not literal URL string) — `ws://<host>`, `wss://<host>`,
+ * and `ws://<host>/` all name the SAME relay, so treating them as distinct would let one physical
+ * mirror silently occupy several of the {@link MAX_MIRRORS} slots. First occurrence wins, which is
+ * what makes {@link effectiveMirrors}'s ordering (primary, then user, then known-good, then seed,
+ * then org LAST) into the anti-flooding guarantee described there. Falls back to the trimmed
+ * lower-cased URL for a non-onion entry (dev/test relays) so those still dedup sanely.
+ */
+export function dedupByOnionHost(entries: RelayEntry[]): RelayEntry[] {
+  const seen = new Set<string>();
+  const out: RelayEntry[] = [];
+  for (const entry of entries) {
+    const key = onionHostOf(entry.url) ?? entry.url.trim().toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(entry);
+  }
+  return out;
+}
+
+/**
+ * The relay set this device should open MirrorSet children against (P2 synthesis §1.2), in trust
+ * order and capped at {@link MAX_MIRRORS}. ORDER IS THE ANTI-FLOODING GUARANTEE: `mirrorsOrg` is
+ * placed LAST, so an organizer who publishes a shorter/different `stiq:mirrors` list — whether by
+ * accident, policy change, or an attempt to quietly de-list a mirror a member relies on — can only
+ * ADD to or fill leftover cap slots. It can never push a user-added, known-good, or join-code seed
+ * mirror out of the effective set; those three groups are only ever removed by the member's own
+ * device (never inferred from a relay-delivered doc).
+ */
+export function effectiveMirrors(c: EnrolledCommunity): RelayEntry[] {
+  const primary: RelayEntry = {url: c.relayUrl, onionAuthKey: c.onionAuthKey ?? null};
+  const primaryHost = onionHostOf(c.relayUrl) ?? c.relayUrl;
+  const seedRest = (c.relays ?? []).filter(r => (onionHostOf(r.url) ?? r.url) !== primaryHost);
+  return dedupByOnionHost([
+    primary,
+    ...(c.mirrorsUser ?? []),
+    ...(c.mirrorsKnownGood ?? []),
+    ...seedRest,
+    ...(c.mirrorsOrg ?? []),
+  ]).slice(0, MAX_MIRRORS);
 }
 
 /**
@@ -96,6 +180,10 @@ export function normalizeEnrolledCommunity(c: EnrolledCommunity): EnrolledCommun
     tagPolicy: c.tagPolicy ? normalizeTagPolicy(c.tagPolicy) : undefined,
     labels: c.labels ? normalizeLabels(c.labels) : undefined,
     pictureRules: c.pictureRules ? normalizePictureRules(c.pictureRules) : undefined,
+    // D1 migrator: a pre-v2 record has no `identityKey` — backfill it from the (already-resolved)
+    // issuer key it does carry, so mirror grouping/dedup and identity display work for members who
+    // joined before the v2 rollout without touching their storage `id` (still the onion host).
+    identityKey: c.identityKey ?? (c.issuerPublicKey ? walletKeyFingerprint(c.issuerPublicKey) : undefined),
   };
 }
 
@@ -113,8 +201,11 @@ export function toEnrolledCommunity(c: Community): EnrolledCommunity {
   const out: EnrolledCommunity = {
     id: communityId(c.relayUrl),
     relayUrl: c.relayUrl,
-    issuerPublicKey: c.issuerPublicKey,
   };
+  // OMIT issuerPublicKey when it's the '' deferred sentinel (join-code v2 pre-fetch) rather than
+  // emit the empty string — so upsert's absent-stays-absent merge never wipes an already-resolved
+  // key on a re-join whose code still carries the deferred form.
+  if (c.issuerPublicKey) out.issuerPublicKey = c.issuerPublicKey;
   if (c.organizerPubkey !== undefined) out.organizerPubkey = c.organizerPubkey;
   if (c.name !== undefined) out.name = c.name;
   if (c.organizerLabel !== undefined) out.organizerLabel = c.organizerLabel;
@@ -123,6 +214,9 @@ export function toEnrolledCommunity(c: Community): EnrolledCommunity {
   if (c.postIssuerPublicKey !== undefined) out.postIssuerPublicKey = c.postIssuerPublicKey;
   if (c.readIssuerPublicKey !== undefined) out.readIssuerPublicKey = c.readIssuerPublicKey;
   if (c.tagPolicy !== undefined) out.tagPolicy = c.tagPolicy;
+  if (c.cid !== undefined) out.identityKey = c.cid;
+  if (c.relays !== undefined) out.relays = c.relays;
+  if (c.advisoryExpiry !== undefined) out.advisoryExpiry = c.advisoryExpiry;
   return out;
 }
 
@@ -216,6 +310,31 @@ export class CommunityStore {
       // Same defence for the onion-auth reach credential — never let an incoming record erase it.
       if (community.onionAuthKey === undefined && existing.onionAuthKey !== undefined) {
         merged.onionAuthKey = existing.onionAuthKey;
+      }
+      // Same defence for a resolved enrollment key and its identity id: a v2 re-join whose code
+      // still carries the deferred form (toEnrolledCommunity omits issuerPublicKey/identityKey in
+      // that case) must never regress an already-resolved key/id back to unresolved.
+      if (community.issuerPublicKey === undefined && existing.issuerPublicKey !== undefined) {
+        merged.issuerPublicKey = existing.issuerPublicKey;
+      }
+      if (community.identityKey === undefined && existing.identityKey !== undefined) {
+        merged.identityKey = existing.identityKey;
+      }
+      // Same defence for the three mirror lists (P2 synthesis §1.2): an incoming record that simply
+      // doesn't carry a given list (e.g. a re-join code with no `mirrorsUser`, or an org-config apply
+      // that only ever sets `mirrorsOrg`) must never erase mirrors already held in the other lists —
+      // erasure would silently shrink `effectiveMirrors` and undo the anti-flooding ordering. The
+      // created_at anti-rollback gate for REPLACING mirrorsOrg with a newer doc lives in the caller
+      // (AppRuntime), before upsert; this guard only prevents outright erasure.
+      if (community.mirrorsUser === undefined && existing.mirrorsUser !== undefined) {
+        merged.mirrorsUser = existing.mirrorsUser;
+      }
+      if (community.mirrorsKnownGood === undefined && existing.mirrorsKnownGood !== undefined) {
+        merged.mirrorsKnownGood = existing.mirrorsKnownGood;
+      }
+      if (community.mirrorsOrg === undefined && existing.mirrorsOrg !== undefined) {
+        merged.mirrorsOrg = existing.mirrorsOrg;
+        merged.mirrorsOrgAt = existing.mirrorsOrgAt;
       }
       list[idx] = merged;
     }

@@ -45,6 +45,14 @@ export interface TorStartConfig {
     /** Community shared x25519 client-auth PRIVATE key, unpadded uppercase base32 (52 chars). */
     privKeyBase32: string;
   };
+  /**
+   * Additional v3 onion client-auth credentials for SECONDARY mirrors (P2 multi-relay client
+   * transport, §1.7). The native module writes one `<onionHost>.auth_private` file per entry into
+   * the SAME `ClientOnionAuthDir` as `onionAuth` (one dir holds every credential; Tor resolves
+   * whichever descriptor a connection needs). Absent/empty → no secondary mirrors carry their own
+   * auth-gated onion, unchanged from single-mirror behaviour.
+   */
+  onionAuthExtra?: Array<{onionHost: string; privKeyBase32: string}>;
 }
 
 /**

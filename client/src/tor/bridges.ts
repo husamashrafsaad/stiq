@@ -169,6 +169,7 @@ export function buildStartConfig(opts?: {
   socksPort?: number;
   dataDir?: string;
   onionAuth?: TorStartConfig['onionAuth'];
+  onionAuthExtra?: TorStartConfig['onionAuthExtra'];
 }): TorStartConfig {
   const transport = opts?.transport ?? DEFAULT_TRANSPORT;
   const bridgeLines =
@@ -181,5 +182,8 @@ export function buildStartConfig(opts?: {
     socksPort: opts?.socksPort ?? DEFAULT_SOCKS_PORT,
     dataDir: opts?.dataDir,
     ...(opts?.onionAuth ? {onionAuth: opts.onionAuth} : {}),
+    ...(opts?.onionAuthExtra && opts.onionAuthExtra.length > 0
+      ? {onionAuthExtra: opts.onionAuthExtra}
+      : {}),
   };
 }

@@ -21,6 +21,7 @@ import {KIND_VOICE_MESSAGE} from '../feed/voice';
 import {autoHiddenPosts, type AutoModConfig} from './autoModeration';
 import {advisoryOverlay, type AdvisoryOverlay} from './advisory';
 import {resolveAuthorPubkey, isUnattributedBlindPost} from '../blind/identity';
+import {detectDoubleSpends} from '../blind/doubleSpend';
 
 export interface ModerationEntry {
   /** The hidden post. */
@@ -254,5 +255,22 @@ export function buildModeratedFeed(
       );
     }
   }
+  // P4 — hide holder DOUBLE-SPEND losers. A P3 posting token IS a BIP-340 pubkey Q whose secret q only
+  // the true holder knows, so ONLY that holder can mint a SECOND valid spend of the same token over a
+  // DIFFERENT event. detectDoubleSpends verifies every spend CRYPTOGRAPHICALLY here (never trusts a
+  // tag) and, for any token spent by >=2 DISTINCT events, keeps the deterministic winner (lowest
+  // created_at, ties by lowest id) and marks the rest losers. Two properties this leans on:
+  //   1. a single honest post spends a token exactly once, so this can NEVER hide an honest member's
+  //      post — a false conflict would need a forged holder proof no one but the holder can make;
+  //   2. the winner/loser split is PURE + deterministic over the event set, so every client hides the
+  //      same losers with zero coordination and neither the relay nor the organizer can weaponise it.
+  // Run over the FULL pre-moderation `posts` set (NOT feed.visible): the split must be identical on
+  // every client regardless of local moderation state, and a loser stays a protocol-invalid duplicate
+  // even if its winner was independently moderator-hidden. Losers are dropped from the feed only — they
+  // are NOT moderator actions, so they never enter moderationLog (nothing/no one moderated them).
+  // Scope: the main feed post set (Post/Article/Poll/Voice); kind-1111 comment double-spends ride a
+  // separate filtering path (moderatedThread/modlog) and are a documented follow-up.
+  const ds = detectDoubleSpends(posts);
+  if (ds.loserIds.size > 0) feed.visible = feed.visible.filter(p => !ds.loserIds.has(p.id));
   return feed;
 }

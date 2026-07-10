@@ -17,25 +17,36 @@
  * memory as the single source of truth — hydrated from storage exactly once (lazy, single-flight) —
  * mutates that in-memory state SYNCHRONOUSLY (no await between read and write of `held`, so no two
  * mutations can interleave), and persists a snapshot after each change through a serialized write
- * chain so the on-disk order matches the mutation order. The persisted format is unchanged, so
- * wallets written by the old code load without migration.
+ * chain so the on-disk order matches the mutation order.
+ *
+ * P3 clean cutover: the persisted record gained a `k` field (the holder-bound secret `q`; see
+ * ./holderProof). It is REQUIRED — a pre-P3 record without it is filtered out on hydrate (see
+ * isStoredToken), not "migrated": the wallet simply reads as if that token were never held, and the
+ * normal top-up/redraw path refills it with holder-bound tokens. No separate migration code path.
  */
 import {bytesToBase64, base64ToBytes} from '../util/base64';
 import {sha256Hex} from '../util/hash';
 import {utf8ToBytes} from '@noble/hashes/utils.js';
 import type {SecureStorage} from '../keys/keystore';
 
-/** A drawn credential ready to spend: the (prepared) token and the issuer's signature over it. */
+/**
+ * A drawn credential ready to spend: the (prepared) token `Q`, the issuer's signature over it, and
+ * `secret` — the holder-bound secret key `q` such that `Q = schnorr.getPublicKey(q)` (P3; see
+ * ./holderProof). `token` is BOTH the blind-signed value and a 32-byte BIP-340 x-only pubkey.
+ */
 export interface Token {
   token: Uint8Array;
   sig: Uint8Array;
+  secret: Uint8Array;
 }
 
 /** Serialized form kept in secure storage (base64 so it survives a string store). */
 interface StoredToken {
-  t: string; // base64 token
+  t: string; // base64 token (Q)
   s: string; // base64 issuer signature
   e: number; // epoch drawn for
+  k: string; // base64 holder-bound secret (q) — REQUIRED; its absence is the clean-cutover discard
+  // signal for pre-P3 bearer tokens (see isStoredToken).
 }
 
 /** Mints one fresh blind token (blind → issuer sign → unblind). Injected; see ./blindTokenSource. */
@@ -210,11 +221,11 @@ export class EpochWallet {
     await this.hydrate();
     try {
       for (let i = 0; i < count; i++) {
-        const {token, sig} = await mint();
+        const {token, sig, secret} = await mint();
         // Push straight onto the shared in-memory list. mint() awaits, so a concurrent spend may run
         // between iterations; because both operate on `this.held` the draw simply sees the smaller
         // list on the next push — no snapshot to go stale.
-        this.held.push({t: bytesToBase64(token), s: bytesToBase64(sig), e: epoch});
+        this.held.push({t: bytesToBase64(token), s: bytesToBase64(sig), e: epoch, k: bytesToBase64(secret)});
       }
     } finally {
       // Persist whatever was minted (even on a mid-batch failure) plus the epoch marker.
@@ -231,7 +242,7 @@ export class EpochWallet {
   async add(epoch: number, tokens: Token[]): Promise<number> {
     await this.hydrate();
     for (const t of tokens) {
-      this.held.push({t: bytesToBase64(t.token), s: bytesToBase64(t.sig), e: epoch});
+      this.held.push({t: bytesToBase64(t.token), s: bytesToBase64(t.sig), e: epoch, k: bytesToBase64(t.secret)});
     }
     this.epoch = epoch;
     await this.persist(true);
@@ -250,7 +261,7 @@ export class EpochWallet {
     const next = this.held.shift();
     if (!next) return null;
     await this.persist(false);
-    return {token: base64ToBytes(next.t), sig: base64ToBytes(next.s)};
+    return {token: base64ToBytes(next.t), sig: base64ToBytes(next.s), secret: base64ToBytes(next.k)};
   }
 
   /**
@@ -274,7 +285,7 @@ export class EpochWallet {
     }
     const taken = this.held.splice(0, n);
     await this.persist(false);
-    return taken.map(t => ({token: base64ToBytes(t.t), sig: base64ToBytes(t.s)}));
+    return taken.map(t => ({token: base64ToBytes(t.t), sig: base64ToBytes(t.s), secret: base64ToBytes(t.k)}));
   }
 
   /** Wipe the wallet (duress reset / re-enroll). */
@@ -418,7 +429,22 @@ export class EpochWallet {
   }
 }
 
+/**
+ * Guards a persisted record as a spendable {@link StoredToken}. REQUIRES `k` (the holder-bound
+ * secret): this is the P3 clean-cutover discard mechanism — a pre-P3 bearer token has no `k` field
+ * and is unspendable under holder-proof enforcement anyway, so it is filtered out here (never
+ * "repaired") and the wallet reads as if it were never held. This runs inside `hydrate()` BEFORE
+ * `hadTokens` is computed (see below), so a wallet whose entire batch is legacy bearer tokens reads
+ * as freshly empty and the normal low-watermark top-up redraws holder-bound tokens — no stall, no
+ * separate migration path.
+ */
 function isStoredToken(v: unknown): v is StoredToken {
   const t = v as StoredToken;
-  return !!t && typeof t.t === 'string' && typeof t.s === 'string' && typeof t.e === 'number';
+  return (
+    !!t &&
+    typeof t.t === 'string' &&
+    typeof t.s === 'string' &&
+    typeof t.e === 'number' &&
+    typeof t.k === 'string'
+  );
 }

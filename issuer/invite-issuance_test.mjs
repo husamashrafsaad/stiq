@@ -130,5 +130,87 @@ function memoryStore(initial) {
   check('unknown invite remains silently droppable', error?.drop === true);
 }
 
+// Feature 4: an expired-but-unused invite is rejected (single funnel — same path the mailbox and
+// the manual HTTP sign both call), and the error is loud (not drop-eligible) like 'already used'.
+{
+  const store = memoryStore({'STIQ-EXPI-RED0': {expiresAt: new Date(Date.now() - 60_000).toISOString()}});
+  const error = await rejects(
+    'an expired invite is rejected',
+    () =>
+      issueInviteCredential({
+        inviteCode: 'STIQ-EXPI-RED0',
+        blindedBytes: Buffer.from('request'),
+        loadInvites: store.load,
+        saveInvites: store.save,
+        signBlinded: async () => Buffer.from('nope'),
+        dropInvalid: true,
+      }),
+    /expired/i,
+  );
+  check('an expired invite is NOT silently droppable (surfaces like already-used)', error?.drop !== true);
+  check('the expired invite was never reserved', store.read()['STIQ-EXPI-RED0'].used !== true);
+}
+
+// A future expiresAt (or none at all) does not block issuance.
+{
+  const store = memoryStore({'STIQ-FUTU-RE00': {expiresAt: new Date(Date.now() + 60_000).toISOString()}});
+  const sig = await issueInviteCredential({
+    inviteCode: 'STIQ-FUTU-RE00',
+    blindedBytes: Buffer.from('request'),
+    loadInvites: store.load,
+    saveInvites: store.save,
+    signBlinded: async () => Buffer.from('future signature'),
+  });
+  check('a not-yet-expired invite still issues', Buffer.from(sig).toString() === 'future signature');
+}
+{
+  const store = memoryStore({'STIQ-NEVR-0000': {}});
+  const sig = await issueInviteCredential({
+    inviteCode: 'STIQ-NEVR-0000',
+    blindedBytes: Buffer.from('request'),
+    loadInvites: store.load,
+    saveInvites: store.save,
+    signBlinded: async () => Buffer.from('no-expiry signature'),
+  });
+  check('an invite with no expiresAt (Never) still issues', Buffer.from(sig).toString() === 'no-expiry signature');
+}
+
+// An already-minted credential can be RE-FETCHED even after the invite expires (recover a lost Tor
+// response). Expiry blocks issuing a NEW credential, never replaying one already earned.
+{
+  const store = memoryStore({'STIQ-RPLY-EXPD': {}});
+  const opts = {
+    inviteCode: 'STIQ-RPLY-EXPD',
+    blindedBytes: Buffer.from('earned request'),
+    loadInvites: store.load,
+    saveInvites: store.save,
+    signBlinded: async () => Buffer.from('earned signature'),
+  };
+  const first = await issueInviteCredential(opts); // mint while unexpired
+  const rec = store.read()['STIQ-RPLY-EXPD'];
+  rec.expiresAt = new Date(Date.now() - 60_000).toISOString(); // then expire it
+  store.save({'STIQ-RPLY-EXPD': rec});
+  const replay = await issueInviteCredential(opts); // same blinded request -> replay branch
+  check('an already-minted credential replays even after expiry', Buffer.from(replay).equals(Buffer.from(first)));
+}
+
+// A present-but-unparseable expiresAt fails CLOSED (treated as expired) at the funnel, so a
+// corrupted/hand-edited record never silently means "live forever".
+{
+  const store = memoryStore({'STIQ-GARB-AGE0': {expiresAt: 'not-a-date'}});
+  await rejects(
+    'an unparseable expiresAt is treated as expired (fail-closed)',
+    () => issueInviteCredential({
+      inviteCode: 'STIQ-GARB-AGE0',
+      blindedBytes: Buffer.from('request'),
+      loadInvites: store.load,
+      saveInvites: store.save,
+      signBlinded: async () => Buffer.from('sig'),
+    }),
+    /expired/i,
+  );
+  check('the garbage-expiry invite was never reserved', store.read()['STIQ-GARB-AGE0'].used !== true);
+}
+
 console.log(failures === 0 ? '\nall invite issuance tests passed' : `\n${failures} invite issuance test(s) FAILED`);
 if (failures > 0) process.exit(1);

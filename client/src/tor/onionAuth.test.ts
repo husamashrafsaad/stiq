@@ -3,10 +3,16 @@ import {
   onionHostOf,
   authPrivateFileName,
   authPrivateFileContent,
+  deriveOnionAuthSet,
+  setActiveOnionAuthExtra,
+  getActiveOnionAuthExtra,
+  sameOnionAuthSet,
 } from './onionAuth';
 
 const HOST = 'a'.repeat(56); // stand-in v3 onion host (56 base32 chars)
 const KEY = 'A'.repeat(52); // stand-in x25519 key (52 base32 chars)
+const HOST2 = 'b'.repeat(56);
+const KEY2 = 'B'.repeat(52);
 
 describe('onionAuth', () => {
   it('validates the base32 client-auth key shape', () => {
@@ -38,5 +44,63 @@ describe('onionAuth', () => {
   it('refuses to build a line for a malformed host or key', () => {
     expect(authPrivateFileContent('short', KEY)).toBeNull();
     expect(authPrivateFileContent(HOST, 'bad')).toBeNull();
+  });
+
+  describe('deriveOnionAuthSet (P2 §1.7 multi-relay client transport)', () => {
+    it('maps mirrors to their auth credentials and drops public (no-key) mirrors', () => {
+      const set = deriveOnionAuthSet([
+        {url: `ws://${HOST}.onion`, onionAuthKey: KEY},
+        {url: 'ws://example.com'}, // public mirror — no onion, no auth
+        {url: `ws://${HOST2}.onion`}, // onion mirror but no key — public onion
+        {url: `ws://${HOST2}.onion`, onionAuthKey: KEY2},
+      ]);
+      expect(set).toEqual([
+        {onionHost: HOST, privKeyBase32: KEY},
+        {onionHost: HOST2, privKeyBase32: KEY2},
+      ]);
+    });
+
+    it('de-dups by onion host, first occurrence wins (e.g. the shared community keypair repeated across mirrors)', () => {
+      const set = deriveOnionAuthSet([
+        {url: `ws://${HOST}.onion`, onionAuthKey: KEY},
+        {url: `ws://${HOST}.onion/`, onionAuthKey: KEY}, // same host, trailing slash
+        {url: `ws://${HOST}.onion:80`, onionAuthKey: 'C'.repeat(52)}, // same host, different key — ignored
+      ]);
+      expect(set).toEqual([{onionHost: HOST, privKeyBase32: KEY}]);
+    });
+
+    it('returns [] for an empty or all-public mirror list', () => {
+      expect(deriveOnionAuthSet([])).toEqual([]);
+      expect(deriveOnionAuthSet([{url: 'ws://example.com'}])).toEqual([]);
+    });
+  });
+
+  describe('active onion-auth EXTRA holder (secondary mirrors)', () => {
+    afterEach(() => {
+      setActiveOnionAuthExtra([]); // don't leak state across tests
+    });
+
+    it('defaults to empty and round-trips a set', () => {
+      expect(getActiveOnionAuthExtra()).toEqual([]);
+      const set = [{onionHost: HOST2, privKeyBase32: KEY2}];
+      setActiveOnionAuthExtra(set);
+      expect(getActiveOnionAuthExtra()).toEqual(set);
+    });
+  });
+
+  describe('sameOnionAuthSet (change detection for the reconnect trigger)', () => {
+    const a = {onionHost: HOST, privKeyBase32: KEY};
+    const b = {onionHost: HOST2, privKeyBase32: KEY2};
+
+    it('is true for equal sets (same order — deriveOnionAuthSet is deterministic)', () => {
+      expect(sameOnionAuthSet([], [])).toBe(true);
+      expect(sameOnionAuthSet([a, b], [a, b])).toBe(true);
+    });
+
+    it('is false when the set grows, shrinks, or a key changes', () => {
+      expect(sameOnionAuthSet([a], [a, b])).toBe(false); // grew (new auth-gated mirror)
+      expect(sameOnionAuthSet([a, b], [a])).toBe(false); // shrank
+      expect(sameOnionAuthSet([a], [{onionHost: HOST, privKeyBase32: KEY2}])).toBe(false); // rekeyed
+    });
   });
 });

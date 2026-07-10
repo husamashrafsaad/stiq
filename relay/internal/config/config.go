@@ -14,7 +14,7 @@ import (
 // DefaultAllowedKinds are the event kinds the relay accepts from bound members:
 //
 //	0 (profile), 1 (posts/NIP-22 comments), 7 (votes), 40/41/42 (NIP-28 channels, §3.7),
-//	1111 (NIP-22 comments), 1984 (reports),
+//	1111 (NIP-22 comments), 1984 (reports), 1986 (double-spend witness, P4 — admitted like a report),
 //	1018/1068 (NIP-88 polls), 1311 (NIP-53 live chat), 10000 (NIP-51 mute list / owner block
 //	list), 10003 (NIP-51 bookmark list / saved posts), 10009 (NIP-51 channel subscriptions),
 //	30023 (NIP-23 long-form),
@@ -47,6 +47,10 @@ const SchemaVersion = 1
 
 var DefaultAllowedKinds = []int{
 	0, 1, 7, 40, 41, 42, 1018, 1068, 1111, 1222, 1244, 1311, 1984, 10000, 10003, 10009, 30023, 30078, 30079, 30311,
+	// 1986 (double-spend witness): a member-signed, self-verifying conflict proof (P4). Admitted like a
+	// report via the bound-member path; consumers re-derive the conflict before hiding, so the relay
+	// grants it no trust — it only stores/serves it so mirrors and clients can share the signal.
+	1986,
 	// 9026 (read-meter unlock request) / 9027 (organizer-signed unlock response): the encrypted-content
 	// read-token mailbox pair, store-and-forward like the enroll/draw mailbox and PoW-gated in policy.
 	9026, 9027,
@@ -131,6 +135,16 @@ type Config struct {
 	// before — so it is a deliberate clients-first flip, enabled only once the community's apps
 	// blind-post all content (the current client already does). NOT auto-defaulted.
 	BlindRequired bool `json:"blind_required"`
+	// HolderProofRequired turns on P3 holder-bound-token verification: the relay requires token 0 of
+	// a blind post to equal event.pubkey (the token that signed the event) and every further token to
+	// carry a positionally-paired stiq_spend BIP-340 proof (policy.Membership.checkHolderProof).
+	// false (the default) ships DARK — byte-identical to before: stiq_spend tags are ignored and
+	// token 0 need not equal event.pubkey, so pre-P3 bearer-token clients keep posting unchanged.
+	// This is a deliberate, CLIENTS-FIRST migration flip (mirrors BlindRequired above): enable only
+	// once the community's clients mint holder-bound tokens (Q = schnorr.getPublicKey(q)), typically
+	// alongside a K_post rotation at an epoch boundary so old bearer tokens are discarded together
+	// (see wallet.ts reconcileKey / the isStoredToken 'k'-field filter on the client side).
+	HolderProofRequired bool `json:"holder_proof_required"`
 	// PrivateGroupReadAuth turns on read enforcement for NIP-29 groups marked `private` (finding
 	// #38). When false (the default) the `private` flag is metadata only — the relay CANNOT enforce
 	// member-only reads because it runs no NIP-42 AUTH and thus can't identify the querier, so private

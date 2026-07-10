@@ -95,6 +95,14 @@ export const KIND_VOICE_COMMENT = 1244;
  */
 export const KIND_PICTURE = 30351;
 
+/** Double-spend witness (kind 1986): a self-verifying conflict proof naming two DISTINCT events
+ *  that each validly spend the SAME holder-bound token (P4). Advisory + VERIFY-NEVER-TRUST — a
+ *  consumer re-derives the conflict from the referenced events before hiding a loser, so a false
+ *  witness hides nothing. Signed by a bound member; the relay admits it like a report (it is in
+ *  DefaultAllowedKinds). Regular/stored kind (NIP-16 1000-9999), not replaceable. Rides the feed
+ *  firehose so mirrors/clients share the signal. See blind/spendWitness.ts. */
+export const KIND_SPEND_WITNESS = 1986;
+
 /**
  * NIP-29 group kinds (mirrors relay/internal/groups and channels/groups.ts `GroupKind`). Chat
  * (9/11/12) + member actions (9000–9022) + relay-emitted state (39000–39004). Canonical here so the
@@ -145,23 +153,27 @@ export const KIND_ATTESTATION = 27_555;
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
 /**
- * Feed content kinds — pulled incrementally on the main feed subscription and the set a member can
- * publish as visible community content. This is the ONE canonical feed-content list: subscriptionPlan
- * imports it as FEED_KINDS. Voice kinds now come from the named constants above (no bare literals).
+ * Feed content kinds — pulled incrementally on the main feed subscription. Mostly visible community
+ * content a member publishes, plus the advisory anti-abuse signals that ride the SAME firehose but
+ * are never rendered as posts: moderation reports (1984) and the P4 double-spend witness (1986).
+ * This is the ONE canonical feed-content list: subscriptionPlan imports it as FEED_KINDS. Voice kinds
+ * now come from the named constants above (no bare literals).
  *
  * NOTE — three lists, three jobs (do not collapse into one):
  *   • FEED_KINDS       — what the feed REQ asks for (this list).
  *   • SUBSCRIBED_KINDS — the firehose INGEST gate = FEED_KINDS + the firehose-only kinds (DMs,
  *                        organizer config, space-key deliveries) that arrive on the same connection.
  *   • AppRuntime.FEED_KINDS — the STORE-READ set buildFeed scans; it additionally reads MuteList and
- *                        omits LiveChat/LiveActivity/voice-reply. It is a superset in one dimension and
- *                        subset in another, so it can't be the same array without changing behavior.
+ *                        omits LiveChat/LiveActivity/voice-reply and the double-spend witness (1986).
+ *                        It is a superset in one dimension and subset in another, so it can't be the
+ *                        same array without changing behavior.
  */
 export const FEED_KINDS: number[] = [
   Kind.Post, //           1     — notes + stiq-comment hybrid
   Kind.Reaction, //       7     — up/down votes + reactions
   Kind.Comment, //        1111  — NIP-22 comments
   Kind.Report, //         1984  — moderation reports / hides
+  KIND_SPEND_WITNESS, //  1986  — P4 double-spend witness (advisory; verify-never-trust, not rendered)
   Kind.Article, //        30023 — titled long-form posts
   Kind.Poll, //           1068  — NIP-88 polls
   Kind.PollResponse, //   1018  — NIP-88 poll votes
@@ -176,8 +188,9 @@ export const FEED_KINDS: number[] = [
  * This is NOT a subscription/REQ list — it is the third of the "three lists, three jobs" above and
  * differs from FEED_KINDS on purpose:
  *   • ADDS MuteList (10000) — buildFeed reads content owners' commenter block lists from the store.
- *   • OMITS LiveChat (1311), LiveActivity (30311), and voice-reply (1244) — the feed builder does not
- *     render those from the store scan.
+ *   • OMITS LiveChat (1311), LiveActivity (30311), voice-reply (1244), and the double-spend witness
+ *     (1986) — the feed builder does not render those from the store scan. The witness is a
+ *     verify-never-trust anti-abuse signal (blind/spendWitness.ts), never a renderable feed item.
  * Its membership MUST stay byte-identical to AppRuntime's historical private FEED_KINDS literal (it is
  * imported there verbatim). C9 WARNING: this must NEVER be fed into the feed REQ — pulling MuteList
  * over the firehose would stream every member's mute list to every client. Kept here (not inlined in
@@ -248,6 +261,15 @@ export const GROUP_KINDS: number[] = [
 export const TAG_TOKEN = 'stiq_token';
 /** Tag carrying the base64 issuer blind signature over the token. */
 export const TAG_SIG = 'stiq_sig';
+/**
+ * Tag carrying one token's base64 BIP-340 holder-proof signature (P3 holder-bound tokens; see
+ * blind/holderProof). Positional: for a spent token at index i>=1, exactly one `stiq_spend` tag
+ * proves that token's secret `q_i` signed {@link SPEND_DOMAIN}-bound digest over the event's own
+ * pubkey. Token 0 needs no proof — it IS the event's throwaway signer (event.pubkey == Q0), so its
+ * holder proof is the event's own BIP-340 signature. Excluded from chargeable weight on both sides
+ * (relay weight.go, client blind/tokenCost.ts) so proofs never self-price.
+ */
+export const TAG_SPEND = 'stiq_spend';
 /** Tag carrying the base64 NIP-44 ciphertext of the author attestation (see blind/attribution). */
 export const TAG_ATTR = 'stiq_attr';
 
@@ -275,6 +297,15 @@ export const ATTR_GRAD = 'g';
 /** Random token width (bytes). Enrollment credentials and posting/read tokens share it so the
  *  relay verifier is unchanged across all token kinds. */
 export const TOKEN_BYTES = 32;
+
+/**
+ * Domain-separation prefix for the P3 holder-proof digest (blind/holderProof `spendMessage`):
+ * `digest = sha256(utf8(SPEND_DOMAIN) || event.pubkey_bytes)`, a 32-byte digest bound to the
+ * event's own pubkey (never `event.id` — that would create a tag-in-preimage circularity). 13
+ * ASCII bytes. Must stay byte-identical to the relay's `spendDomain` const (policy/membership.go)
+ * or every holder proof fails to verify.
+ */
+export const SPEND_DOMAIN = 'stiq-spend-v1';
 
 /** NIP-40 expiration window for mailbox events: the relay may drop the event after this, so a
  *  request/response mailbox self-purges. Shared by enrollment, draw, and read-unlock exchanges. */

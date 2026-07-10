@@ -4,22 +4,26 @@
  * It implements the same `sign(unsigned) => Promise<Event>` contract as the identity keystore, so
  * it can be dropped in wherever a post/comment/channel message is published without touching the
  * call sites. When the community is provisioned for blind posting (a community key is loaded), it
- * spends wallet tokens and signs with a fresh throwaway key, moving the author's display-name/
- * gradient header out of the plaintext content and into the encrypted attestation. Otherwise it
- * falls back to a normal npub-signed event, so nothing changes until a community opts in.
+ * spends wallet tokens and signs with the FIRST spent token's own secret (P3 holder-bound tokens —
+ * see ./holderProof), moving the author's display-name/gradient header out of the plaintext content
+ * and into the encrypted attestation. Otherwise it falls back to a normal npub-signed event, so
+ * nothing changes until a community opts in.
  *
  * WEIGHT-PRICED tokens: the number of tokens spent is `tokenCost` of the event (one per
  * `bytesPerToken` of chargeable weight, floored at one) — computed identically to the relay so a
  * bigger event (an inline picture / voice clip) transparently spends more tokens. With weight-pricing
- * disabled (bytesPerToken=0, the default) this is exactly one token per post, unchanged. The
- * attribution is built BEFORE pricing so its bytes (which the relay counts) are included in the cost.
+ * disabled (bytesPerToken=0, the default) this is exactly one token per post, unchanged. A PROBE
+ * attribution (fixed-width placeholder pubkey) sizes the cost before spending — real pricing only
+ * needs the attribution's byte length, not the actual token-0 pubkey it ends up bound to (see
+ * `sign()` below) — then the real attribution is rebuilt once Q0 is known.
  *
  * Out-of-tokens is deliberately a hard error, not a silent fallback: once a community is blind, a
  * post must never quietly go out under the real npub — the caller draws more / surfaces a neutral
  * message instead.
  */
-import {generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
+import type {Event} from 'nostr-tools/pure';
 import type {UnsignedEvent} from '../keys/keystore';
+import {bytesToHex} from '../util/hex';
 import {decodeGradientHeader, decodeNameHeader} from '../profile/displayName';
 import {encryptForSpace} from '../channels/groupCrypto';
 import {getActiveCommunityKey} from './communityKey';
@@ -88,21 +92,32 @@ export class BlindSigner {
         }
       : clean;
 
-    // Fresh per-post signing key. It becomes the event's public pubkey, so it is NOT secret material
-    // and is safe to generate outside the keystore guard.
-    const throwaway = generateSecretKey();
-    const throwawayPub = getPublicKey(throwaway);
-    // Build the encrypted attribution FIRST (needs the real key, under the guard). Its byte size is
-    // part of the event weight the relay prices, so it must be known before we compute the cost.
-    const attr = await this.deps.useSecretKey(sk =>
-      buildAttribution(sk, throwawayPub, communityKey, meta),
+    // P3 (holder-bound tokens): the event's signer is no longer a freshly generated throwaway key —
+    // it is TOKEN 0 itself (event.pubkey === hex(token0.token)), so which token lands at index 0
+    // isn't known until AFTER we spend. But `attr`'s byte length — the only thing pricing needs —
+    // does not depend on which 32-byte pubkey it binds to, only on its (fixed) 64-hex-char width,
+    // and `stiq_spend` proofs are excluded from chargeable weight on both sides (tokenCost.ts /
+    // relay weight.go skip TAG_SPEND). So `need` can be sized from a PROBE attribution built with a
+    // placeholder pubkey of the same width, entirely before Q0 is known — pricing stays exact.
+    const attrProbe = await this.deps.useSecretKey(sk =>
+      buildAttribution(sk, PROBE_EVENT_PUBKEY_HEX, communityKey, meta),
     );
-    // Weight-priced cost over EXACTLY what the relay charges: the wire content (ciphertext when
-    // sealed) + all non-token tags, INCLUDING the attribution. bytesPerToken=0 (default) → exactly
-    // one token (ships dark).
-    const need = tokenCost(sealed.content, [...sealed.tags, [TAG_ATTR, attr]], getBytesPerToken());
+    const need = tokenCost(sealed.content, [...sealed.tags, [TAG_ATTR, attrProbe]], getBytesPerToken());
     const tokens = await this.wallet.spendMany(need);
     if (!tokens) throw new BlindTokensExhausted();
-    return assembleBlindEvent(sealed, tokens, throwaway, attr);
+
+    // Now Q0 (the event's real signer/pubkey) is known — rebuild the REAL attribution bound to it
+    // (parseAttribution requires the bind tag to equal the actual event.pubkey).
+    const eventPubkeyHex = bytesToHex(tokens[0]!.token);
+    const attr = await this.deps.useSecretKey(sk => buildAttribution(sk, eventPubkeyHex, communityKey, meta));
+    return assembleBlindEvent(sealed, tokens, attr);
   }
 }
+
+/**
+ * Fixed-width placeholder used only to SIZE the probe attribution above — never signed onto the
+ * wire. Any 32-byte-hex-shaped string works; its value is irrelevant, only its length (64 hex
+ * chars, matching a real event.pubkey) needs to match so the probe attribution's byte length is
+ * identical to the real one.
+ */
+const PROBE_EVENT_PUBKEY_HEX = '0'.repeat(64);

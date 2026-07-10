@@ -30,6 +30,9 @@ import {
   getActiveOnionAuth,
   type OnionAuth,
 } from './src/tor';
+// Not yet re-exported from './src/tor' (P2 multi-mirror onion-auth, synthesis §1.7/§1.9) — imported
+// straight from the module, matching this file's existing direct-module imports (e.g. './src/tor/bridges').
+import {getActiveOnionAuthExtra} from './src/tor/onionAuth';
 import type {ConnectionState} from './src/connection';
 import {AppShell} from './src/app';
 import {StiqAlertHost} from './src/ui/StiqAlert';
@@ -37,14 +40,15 @@ import {SplashScreen} from './src/app/screens/SplashScreen';
 import {colors, radius, space, type as typeScale, weight} from './src/ui/theme';
 import {AppRuntime, type AppSnapshot} from './src/app/AppRuntime';
 import {isCurrentInitAttempt} from './src/app/initAttempt';
-import {MAX_JOIN_CODE_LEN} from './src/onboarding/join';
+import {MAX_JOIN_CODE_LEN, enrollKeyMatchesCid} from './src/onboarding/join';
 import {urlHost, getQueryParam} from './src/util/url';
 import {log} from './src/util/log';
 import {InMemoryEventStore, PersistentEventStore, SwappableEventStore, type EventStore} from './src/nostr/store';
 import {createEncryptedEventStore} from './src/nostr/sqliteFactory';
 import {createSecureStorage} from './src/keys';
 import type {SecureStorage} from './src/keys/keystore';
-import {RelayClient} from './src/nostr/RelayClient';
+import type {RelayClientOptions} from './src/nostr/RelayClient';
+import {MirrorSet} from './src/nostr/MirrorSet';
 import type {ReqFilter} from './src/nostr/protocol';
 import {relayBackoffMs, shouldRotateCircuit} from './src/nostr/reconnectBackoff';
 import {createFeedAndDmPlan, buildFeedFilter, FEED_KINDS, groupChatSince} from './src/nostr/subscriptionPlan';
@@ -52,7 +56,7 @@ import {createTorRelaySocket} from './src/nostr/torSocket';
 import {torFetchText} from './src/media/torHttp';
 import {getActiveCommunityKey} from './src/blind/communityKey';
 import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, RELAY_SUPPORTS_NIP29} from './src/config';
-import {DEFAULT_TAG_POLICY} from './src/feed/tagPolicy';
+import {DEFAULT_TAG_POLICY, KIND_TAG_POLICY} from './src/feed/tagPolicy';
 import {DEFAULT_LABELS} from './src/feed/labels';
 import {DEFAULT_POST_RULES} from './src/feed/postRules';
 import {DEFAULT_PICTURE_RULES} from './src/feed/pictureRules';
@@ -69,6 +73,7 @@ import {
 } from './src/onboarding/exchange';
 import {RealBlindRsa} from './src/onboarding/realBlindRsa';
 import type {Community} from './src/onboarding/community';
+import {parseRelayCapabilities} from './src/nostr/capabilities';
 import {fetchFreshBridges} from './src/tor/bridgeFetch';
 import {
   BRIDGE_LADDER,
@@ -100,16 +105,26 @@ import {SafeLinkHost} from './src/ui/SafeWebView';
 import {listInstalledBrowsers} from './src/browser/browserData';
 import {setLinkChecker} from './src/safebrowsing/service';
 import {checkUrl} from './src/safebrowsing/check';
-import {setNotificationProvider} from './src/notifications/notifications';
+import {
+  setNotificationProvider,
+  encodeNavTarget,
+  decodeNavTarget,
+  type NavTarget,
+} from './src/notifications/notifications';
+import {DEFAULT_PREFS, type NotificationPrefs} from './src/notifications/prefs';
 
 // @notifee/react-native requires its native module to be compiled into the APK. Guard the
 // import so the app launches (with notifications silently disabled) when the native module
 // is absent (e.g. APKs built before notifee was added to the native build).
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let notifee: any = null;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let NotifeeEventType: any = null;
 try {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
-  notifee = require('@notifee/react-native').default;
+  const notifeeModule = require('@notifee/react-native');
+  notifee = notifeeModule.default;
+  NotifeeEventType = notifeeModule.EventType;
 } catch { /* native module not linked — notifications are a no-op */ }
 
 function tryCreateSecureStorage(): SecureStorage | null {
@@ -141,6 +156,7 @@ const INITIAL: AppSnapshot = {
   inbox: [],
   channels: [],
   subscribedChannelIds: [],
+  notifUnread: false,
   groups: [],
   currentUserPubkey: null,
   isModerator: false,
@@ -222,6 +238,10 @@ function App(): React.JSX.Element {
   // A member "Report" opens the same reason sheet so reports use the organizer's reason buckets.
   const [pendingReport, setPendingReport] = useState<{postId: string; authorPubkey: string} | null>(null);
   const [incomingJoinCode, setIncomingJoinCode] = useState<string | null>(null);
+  // A tap on a delivered notification routes here (foreground/background live taps, or a
+  // cold-start launch via notifee.getInitialNotification — see the setup effect below). Mirrors
+  // the incomingJoinCode/onJoinCodeConsumed consumed-signal pattern.
+  const [pendingNav, setPendingNav] = useState<NavTarget | null>(null);
   // True while "Join another community" is running the onboarding flow in ADD mode over the live
   // app (the user is already enrolled; this is additive — a new identity slot + community).
   const [addCommunityMode, setAddCommunityMode] = useState(false);
@@ -337,6 +357,10 @@ function App(): React.JSX.Element {
       bootstrapTimeoutMs: 90_000,
       resolveOnionAuth: () =>
         onboardingOnionAuth !== undefined ? onboardingOnionAuth : getActiveOnionAuth(),
+      // Secondary-mirror reach credentials (P2 §1.7/§1.9 multi-relay client transport). Inert
+      // until a joined community actually carries a distinct-key secondary mirror — the active
+      // community's onion-auth set is empty otherwise, so a single-mirror build is unaffected.
+      resolveOnionAuthExtra: () => getActiveOnionAuthExtra(),
     });
 
     // Bind the media service to this manager so images and links fetch over Tor (never the OS
@@ -414,6 +438,12 @@ function App(): React.JSX.Element {
         pendingDeepLink = url;
       }
     };
+
+    // A cold-start launch from tapping a notification (app was killed) arrives via
+    // notifee.getInitialNotification() below, before runtime hydration has happened. Queue it the
+    // same way as a cold-start deep link and replay it in the SAME post-init spot (see
+    // attemptInit()'s finally handler) so navigation only fires once the feed/runtime is ready.
+    let pendingColdNav: NavTarget | null = null;
 
     // Bounds runtime.init(): none of its internal awaits (SQLCipher open, keystore reads,
     // per-community DB migrate) carry their own timeout, so a corrupt/locked per-community DB can
@@ -919,7 +949,7 @@ function App(): React.JSX.Element {
 
     // Async setup: build the persistent encrypted cache first, then wire the runtime + relay.
     const setup = async (): Promise<void> => {
-      let relay: RelayClient | null = null;
+      let relay: MirrorSet | null = null;
       // Track the current relay socket so the community switcher can close it (→ reconnect).
       let activeSocket: ReturnType<typeof createTorRelaySocket> | null = null;
       // Suppresses the relay's auto-reconnect while a community switch tears the socket down on
@@ -963,6 +993,11 @@ function App(): React.JSX.Element {
         // afterwards via forceRelayReconnectRef (see handleSwitchCommunity).
         onRelayTeardown: async () => {
           suppressReconnect = true;
+          // close() tears down ALL secondary mirror children (Tor circuits + reconcile/reconnect
+          // timers) as well as the primary — without it, orphaned secondaries keep ingesting into the
+          // shared store, which the runtime swaps in place to the NEW community's DB (cross-community
+          // contamination). suppressReconnect guards the induced onRelayDown; double-close is harmless.
+          try { relay?.close(); } catch { /* ignore */ }
           if (activeSocket) {
             try { activeSocket.close(); } catch { /* ignore */ }
           }
@@ -1005,6 +1040,15 @@ function App(): React.JSX.Element {
         // Pull-to-refresh: re-run the relay's feed reconciliation. Resolves immediately when the
         // relay isn't connected yet so the spinner never hangs.
         resyncFeed: () => relay?.resyncFeed() ?? Promise.resolve(),
+        // A durable stiq:mirrors adoption reaches the LIVE MirrorSet here (synthesis §1.9): a
+        // newly-trusted honest mirror is connected without waiting for the next reconnect. No-op
+        // before the relay is up (it's rebuilt from the new set on the next connect anyway).
+        onMirrorsChanged: specs => relay?.updateSecondaryMirrors(specs),
+        // A new AUTH-GATED mirror needs a Tor restart (ClientOnionAuthDir is read only at daemon
+        // startup) to write its <host>.auth_private before it's reachable. The runtime asks for this
+        // only when the required onion-auth set actually grew; reconnectActiveRelayRef restarts the
+        // daemon when a secondary key isn't loaded yet, else just bounces the socket.
+        requestRelayReconnect: () => reconnectActiveRelayRef.current?.(activeRelayUrl),
         // Negotiate what the relay actually enforces: fetch its NIP-11 information document OVER TOR
         // (never clearnet — the same onion host as the relay socket, ws(s):// → http(s)://), with
         // the NIP-11 Accept header. Returns the parsed JSON doc for AppRuntime to fold into its
@@ -1053,8 +1097,17 @@ function App(): React.JSX.Element {
       // it loads the key, then the relay comes up on the new URL via the Tor-connected → startRelay
       // path (manager.onChange). When the credential IS already loaded (or the onion is public), a
       // bounce is enough, so defer to forceRelayReconnectRef.
+      // True only when the running daemon already carries EVERY active reach credential — the primary
+      // AND every secondary-mirror extra (synthesis §1.7/§1.9). A secondary key that isn't loaded
+      // means Tor must RESTART to write it (it reads ClientOnionAuthDir only at startup), so a socket
+      // bounce alone would loop forever on that unreachable mirror. Single-mirror/public-onion builds
+      // have an empty extra set, so this is byte-identical to the primary-only check there.
+      const allOnionAuthLoaded = (): boolean =>
+        manager.isOnionAuthActive(getActiveOnionAuth()) &&
+        getActiveOnionAuthExtra().every(a => manager.isOnionAuthActive(a));
+
       reconnectActiveRelayRef.current = (newUrl: string): void => {
-        if (manager.isOnionAuthActive(getActiveOnionAuth())) {
+        if (allOnionAuthLoaded()) {
           forceRelayReconnectRef.current?.(newUrl);
           return;
         }
@@ -1189,13 +1242,50 @@ function App(): React.JSX.Element {
             }
           }
 
+          // v2 deferred issuer key: a short join code carries `cid` (the pinned identity) but omits
+          // the ~392-char enroll key itself (`issuerPublicKey === ''`). Now that Tor is confirmed
+          // reachable to this relay, fetch its NIP-11 document (the same torFetchText transport as
+          // fetchRelayInfo) and verify the advertised enroll key hashes to `cid` BEFORE it ever
+          // touches blind-RSA. Fail closed on any mismatch, absence, or fetch error — never blind a
+          // token against an unverified key. v1 codes (and any v2 code with `ik` inline) already
+          // carry a non-empty issuerPublicKey and skip this entirely.
+          let resolvedCommunity: Community = community;
+          if (!community.issuerPublicKey) {
+            if (!community.cid) {
+              return {ok: false, error: 'this join code is missing identity information'};
+            }
+            try {
+              const infoUrl = community.relayUrl.replace(/^ws/, 'http');
+              const {text} = await torFetchText(manager, {
+                url: infoUrl,
+                headers: {Accept: 'application/nostr+json'},
+              });
+              const caps = parseRelayCapabilities(JSON.parse(text) as unknown);
+              const enrollKey = caps.issuerKeys.enroll;
+              if (!enrollKey || !enrollKeyMatchesCid(enrollKey, community.cid)) {
+                return {
+                  ok: false,
+                  error: 'could not verify this community’s issuer key — the invite may be stale',
+                };
+              }
+              resolvedCommunity = {...community, issuerPublicKey: enrollKey};
+            } catch (e) {
+              return {
+                ok: false,
+                error: `could not reach this community to verify its issuer key: ${
+                  e instanceof Error ? e.message : String(e)
+                }`,
+              };
+            }
+          }
+
           if (pendingEnrollment?.key !== key) {
             const blindRsa = new RealBlindRsa();
             const entry: PendingEnrollment = {
               key,
               blindRsa,
               prepared: prepareCredentialExchange({
-                community,
+                community: resolvedCommunity,
                 inviteCode,
                 blindRsa,
                 powDifficulty: runtimeRef.current?.relayCapabilities().enrollPow ?? ENROLL_POW_DIFFICULTY,
@@ -1225,9 +1315,9 @@ function App(): React.JSX.Element {
               if (!(await waitForTor(150_000))) {
                 throw new Error('Tor is still connecting');
               }
-              return createTorRelaySocket(manager, community.relayUrl);
+              return createTorRelaySocket(manager, resolvedCommunity.relayUrl);
             },
-            community,
+            community: resolvedCommunity,
             inviteCode,
             blindRsa: entry.blindRsa,
             powDifficulty: runtimeRef.current?.relayCapabilities().enrollPow ?? ENROLL_POW_DIFFICULTY,
@@ -1385,6 +1475,11 @@ function App(): React.JSX.Element {
               clearTimeout(dataWatchdog);
               dataWatchdog = undefined;
             }
+            // Tear down secondary mirror children too (their Tor circuits + reconcile/reconnect timers
+            // outlive a primary-only `relay = null`, leaking circuits on every reconnect bounce and, on
+            // a switch, ingesting into the swapped-in store). close() on the already-closing primary
+            // socket is harmless.
+            try { relay?.close(); } catch { /* ignore */ }
             relay = null;
             activeSocket = null;
             // Stop any pending background token top-up: it would open a socket to a dead/old relay.
@@ -1449,7 +1544,11 @@ function App(): React.JSX.Element {
           // missing-id delta instead of re-streaming overlapping history. The plan omits the
           // feed sub (negentropy owns it) and any reconciliation error falls back to the legacy
           // incremental feed REQ — so flag OFF is byte-identical to the previous behaviour.
-          relay = new RelayClient(socket, store, {
+          // The PRIMARY child's exact options — byte-identical to the single-RelayClient block this
+          // replaces. Extracted to a named const because MirrorSet (P2 synthesis §1.1/§1.4) reuses
+          // most of this shape (verify/inboundBatch/getAllowedKinds/negentropy) for its reconcile-only
+          // secondary children too, swapping only `plan`.
+          const primaryOptions: RelayClientOptions = {
             // Native WebSocket events arrive on the old-architecture JS thread. Drain a few frames
             // per macrotask so taps/navigation can run while a first-sync backlog is being verified.
             inboundBatchSize: 4,
@@ -1493,6 +1592,43 @@ function App(): React.JSX.Element {
                   fallbackFilter: () => buildFeedFilter(store),
                 }
               : undefined,
+          };
+          relay = new MirrorSet(socket, store, {
+            primaryOptions,
+            // Best-effort label for the PRIMARY child's own URL: the constructor only gets an
+            // already-open socket (no URL on it), so without this hint MirrorSet can't compare the
+            // primary against `pinnedPrimaryUrl` or name it in onWithholding. Wiring it enables both.
+            primaryUrl: activeRelayUrl,
+            // TODO(pin-ui): wire from a user "preferred relay" setting once one exists; there is no
+            // such Settings surface yet, so leave it undefined (the primary is then never treated as
+            // pinned — still eligible for withholding-triggered promotion).
+            pinnedPrimaryUrl: undefined,
+            createSocket: url => createTorRelaySocket(manager, url),
+            // Additive-only mirror set (communityStore effectiveMirrors, §1.2), primary excluded —
+            // [] before any community resolves, so a single-mirror build stays byte-identical to
+            // today (MirrorSet with zero secondaries).
+            secondaryMirrors: runtime.activeSecondaryMirrors(activeRelayUrl),
+            // Secondaries run reconcile-only (§1.4/§1.7): no live feed/DM REQ, just the tiny
+            // organizer-config sub so a fresher roster/policy/mirror-list reaches the store even
+            // from a mirror the primary never streams it from.
+            secondaryPlan: () => {
+              const op = runtime.getOrganizerPubkey();
+              return op
+                ? [{subId: 'org-config', filter: {kinds: [KIND_TAG_POLICY], authors: [op], limit: 30}}]
+                : [];
+            },
+            // A secondary is only attempted once its onion-auth (if any) is loadable: public onions
+            // always are; an auth-gated mirror needs the Tor daemon actually started with its key
+            // (native writer + resolveOnionAuthExtra above) before a connect attempt can succeed.
+            mirrorAuthLoadable: spec => {
+              const a = deriveOnionAuth(spec.url, spec.onionAuthKey ?? undefined);
+              return a === null ? true : manager.isOnionAuthActive(a);
+            },
+            // Known-good capture (MF-1): a mirror this device has SEEN serve honest community content
+            // (promoted, or delivered a confirmed recent withholding-delta) is upserted into the
+            // active community's un-evictable `mirrorsKnownGood` tier, so a later org `stiq:mirrors`
+            // de-list can never retract a mirror that already defeated a withholding primary.
+            onMirrorObservedGood: spec => runtime.recordKnownGoodMirror(spec),
           });
           // A live onion circuit is proven by EITHER a delivered EVENT or an EOSE. EOSE means the
           // relay accepted our subscription and finished its (possibly EMPTY) backlog — which is a
@@ -1608,8 +1744,38 @@ function App(): React.JSX.Element {
         void notifee.createChannel({id: 'dm', name: 'Direct Messages'});
         void notifee.createChannel({id: 'channel', name: 'Channel Broadcasts'});
         void notifee.createChannel({id: 'comment', name: 'Comment Replies'});
-        setNotificationProvider(async (title: string, body: string, channelId: string) => {
-          await notifee.displayNotification({title, body, android: {channelId, pressAction: {id: 'default'}}});
+        // Titles are title-only (product lock — never body/npub/event content). The tap target
+        // is embedded as a flat string-map data payload (encodeNavTarget) so a later tap can
+        // route back to the right screen without the payload ever carrying message content.
+        setNotificationProvider(async (title, channelId, target) => {
+          await notifee.displayNotification({
+            title,
+            android: {channelId, pressAction: {id: 'default'}},
+            data: encodeNavTarget(target),
+          });
+        });
+
+        // Foreground/background taps: notifee delivers the press event with the same data
+        // payload we embedded above. Decode it back into a NavTarget and hand it to MainScreen via
+        // the pendingNav prop; navigateToNotification there reuses the existing DM/channel/post
+        // open primitives.
+        const handleNotifeePress = ({type, detail}: {type: number; detail?: {notification?: {data?: unknown}}}): void => {
+          if (NotifeeEventType && type === NotifeeEventType.PRESS) {
+            const t = decodeNavTarget(detail?.notification?.data);
+            if (t) setPendingNav(t);
+          }
+        };
+        cleanups.push(notifee.onForegroundEvent(handleNotifeePress));
+        notifee.onBackgroundEvent(async (event: {type: number; detail?: {notification?: {data?: unknown}}}) => {
+          handleNotifeePress(event);
+        });
+
+        // Cold start: the app was killed and relaunched by tapping a notification. Queue the
+        // decoded target the same way as a cold-start deep link — it is replayed once runtime
+        // hydration genuinely completes (see attemptInit()'s finally handler below), never before.
+        void notifee.getInitialNotification?.().then((init: {notification?: {data?: unknown}} | null) => {
+          const t = decodeNavTarget(init?.notification?.data);
+          if (t) pendingColdNav = t;
         });
       }
 
@@ -1662,6 +1828,11 @@ function App(): React.JSX.Element {
               const url = pendingDeepLink;
               pendingDeepLink = null;
               handleDeepLink(url);
+            }
+            if (pendingColdNav) {
+              const t = pendingColdNav;
+              pendingColdNav = null;
+              setPendingNav(t);
             }
             setInitTimedOut(false);
             setHydrated(true);
@@ -1839,6 +2010,13 @@ function App(): React.JSX.Element {
       sendReasons={snapshot.sendReasons}
       incomingJoinCode={incomingJoinCode}
       onJoinCodeConsumed={() => setIncomingJoinCode(null)}
+      pendingNav={pendingNav}
+      onPendingNavHandled={() => setPendingNav(null)}
+      notifUnread={snapshot.notifUnread}
+      onGetNotifications={() => runtimeRef.current?.deriveNotifications() ?? []}
+      onGetNotificationPrefs={() => runtimeRef.current?.getNotificationPrefs() ?? DEFAULT_PREFS}
+      onSetNotificationPrefs={(p: NotificationPrefs) => { void runtimeRef.current?.setNotificationPrefs(p); }}
+      onNotificationsOpened={() => { void runtimeRef.current?.markNotificationsOpened(); }}
       onAutoExchange={(community, inviteCode) =>
         exchangeFnRef.current?.(community, inviteCode) ??
         Promise.resolve({ok: false, error: 'Tor is not ready yet — try again in a moment'})

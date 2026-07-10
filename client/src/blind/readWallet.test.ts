@@ -24,7 +24,7 @@ function countingMint(): MintToken {
   let n = 0;
   return async (): Promise<Token> => {
     const i = n++;
-    return {token: Uint8Array.of(i), sig: Uint8Array.of(255 - i)};
+    return {token: Uint8Array.of(i), sig: Uint8Array.of(255 - i), secret: Uint8Array.of(i, 1)};
   };
 }
 
@@ -48,8 +48,8 @@ describe('ReadWallet', () => {
   it('deposits a pre-drawn batch (the Tor read draw) and spends it', async () => {
     const w = new ReadWallet(new InMemoryStorage());
     const batch: Token[] = [
-      {token: Uint8Array.of(10), sig: Uint8Array.of(20)},
-      {token: Uint8Array.of(11), sig: Uint8Array.of(21)},
+      {token: Uint8Array.of(10), sig: Uint8Array.of(20), secret: Uint8Array.of(30)},
+      {token: Uint8Array.of(11), sig: Uint8Array.of(21), secret: Uint8Array.of(31)},
     ];
     expect(await w.add(5, batch)).toBe(2);
     expect((await w.spend())!.token[0]).toBe(10);

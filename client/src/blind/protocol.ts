@@ -10,6 +10,12 @@
  *   ['stiq_sig',   base64(sig)]    — the issuer's RSA blind signature over `token`
  *   ['stiq_attr',  base64(ct)]     — the author's identity, ENCRYPTED to the community key
  *
+ * P3 (holder-bound tokens): the 32 token bytes ARE a BIP-340 x-only pubkey `Q`; the client keeps
+ * the matching secret `q`. A multi-token post additionally carries one `['stiq_spend', base64(sig)]`
+ * per token beyond the first, proving that token's `q` authorized THIS event — see ./holderProof
+ * and ./blindPost `assembleBlindEvent`. Token 0 needs no proof: the event is signed with `q0`, so
+ * `event.pubkey == Q0` already proves it.
+ *
  * The relay verifies the (token, sig) pair against the published issuer public key and refuses
  * a token it has already seen (spent-set) — that is the whole admission decision for a post. It
  * never reads `stiq_attr`. Community MEMBERS (who hold the community key) decrypt `stiq_attr` to
@@ -33,11 +39,13 @@
  * membership.go `blindContentKinds`), so client and relay agree without either side needing a
  * shared kind list.
  */
-// Tag names (TAG_TOKEN/TAG_SIG/TAG_ATTR/TAG_ENC/ENC_NIP44/TAG_KE), the attestation kind + its
-// sub-tags (ATTR_BIND/ATTR_NAME/ATTR_GRAD), and the epoch scalars are owned by the contract module.
+// Tag names (TAG_TOKEN/TAG_SIG/TAG_SPEND/TAG_ATTR/TAG_ENC/ENC_NIP44/TAG_KE), the attestation kind +
+// its sub-tags (ATTR_BIND/ATTR_NAME/ATTR_GRAD), the holder-proof domain separator (SPEND_DOMAIN),
+// and the epoch scalars are owned by the contract module.
 export {
   TAG_TOKEN,
   TAG_SIG,
+  TAG_SPEND,
   TAG_ATTR,
   TAG_ENC,
   ENC_NIP44,
@@ -46,6 +54,7 @@ export {
   ATTR_BIND,
   ATTR_NAME,
   ATTR_GRAD,
+  SPEND_DOMAIN,
   EPOCH_SECONDS,
   currentEpoch,
 } from '../contracts';

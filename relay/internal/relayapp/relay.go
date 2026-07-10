@@ -58,6 +58,10 @@ func (r *Reloader) Apply(cfg config.Config) {
 	// blind_required is a static config.json flag (not organizer-published), so apply it on reload
 	// too — an operator can flip the bound-npub bypass closed via SIGHUP without a full restart.
 	r.m.UpdateBlindRequired(cfg.BlindRequired)
+	// holder_proof_required is likewise a static config.json flag (P3 holder-bound-token gate), so
+	// reload it on SIGHUP too — an operator can flip it on (typically alongside a K_post rotation at
+	// an epoch boundary) without a full restart. Ships dark (false).
+	r.m.UpdateHolderProofRequired(cfg.HolderProofRequired)
 	// bytes_per_token is likewise a static config.json flag (weight-priced anti-spam), so reload it
 	// on SIGHUP for the same reason — an operator can tune the per-byte token price without a full
 	// restart, consistent with blind_required above. 0 keeps one-token-per-event (dark).
@@ -259,6 +263,8 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	// Close the bound-npub content bypass when the community is blind. Ships dark (false) — see
 	// config.BlindRequired.
 	m.SetBlindRequired(cfg.BlindRequired)
+	// P3 holder-bound-token verification. Ships dark (false) — see config.HolderProofRequired.
+	m.SetHolderProofRequired(cfg.HolderProofRequired)
 
 	// Organizer moderation config (PLAN.md §3.4): the holder gates `stiq:` kind-30078 events
 	// to the organizer key and tracks the latest roster + rate-limit policy. Organizers are
@@ -312,6 +318,16 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	// the weight gate (cheap, body-only), then enforce membership (bound npub OR a valid per-post
 	// blind token + kind allow-list), then the organizer-config gate, then per-user rate limits,
 	// then NIP-29 group role/membership rules.
+	//
+	// PINNED INVARIANT (P3 crypto red-team mustFix #3, see policy.TestHolderProofHookOrderInvariant
+	// and TestHolderProofHookOrderRegression): signature MUST stay ordered before membership.
+	// policy.Membership.checkHolderProof's "token 0 == event.pubkey needs no proof" shortcut is
+	// sound ONLY because an event with a forged/invalid signature is already rejected by
+	// RequireValidSignature before m.RejectEvent ever runs. (On this khatru-driven WebSocket path
+	// event.ID/signature are ALSO checked upstream, before any RejectEvent hook — see
+	// khatru/handlers.go — so this ordering is currently belt-and-suspenders for that specific path;
+	// it remains the load-bearing guarantee for any other caller of Membership.RejectEvent, so do
+	// not reorder these two hooks.)
 	//
 	// The rate limiter runs BEFORE the group guard (finding #40): GroupGuard.Apply rewrites the whole
 	// groups.json (marshal + fsync) and re-signs group state on EVERY accepted management event, so a
