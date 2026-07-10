@@ -4,12 +4,16 @@
  * Generates a deep-link URL that recipients can tap to open the space in the app. The host app
  * handles `stiq://channel/<id>` on startup.
  *
- * For a PRIVATE space, the shared E2E key travels in the URL FRAGMENT (`#k=…&e=…`). A fragment is
- * NEVER sent to a server by any conformant HTTP client, so the key (the membership credential)
- * stays client-side: the relay/onion never sees it. The joiner parses the fragment and stores the
- * key in their keystore so they can immediately decrypt the space's messages.
+ * The invite link is now NAVIGATE-ONLY: it never carries the space's E2E key. For a private space,
+ * the key is delivered exclusively via a kind-30079 event when an admin approves the recipient's
+ * join request (see `deliverCurrentSpaceKeyTo` in AppRuntime) — never embedded in a URL. This closes
+ * the exposure window where a copy/pasted or logged link could leak the membership credential.
+ *
+ * `parseInviteLink` remains tolerant of a legacy `#k=…&e=…` fragment so any invite links that were
+ * already shared before this change keep delivering their key on accept; we simply stop PRODUCING
+ * new keyed links.
  */
-import {encodeKeyFragment, parseKeyFragment, type SpaceKey} from './groupCrypto';
+import {parseKeyFragment} from './groupCrypto';
 
 export interface ParsedInvite {
   /** The space id (NIP-29 group id or NIP-53 channel coordinate). */
@@ -21,19 +25,18 @@ export interface ParsedInvite {
 }
 
 /**
- * Build a shareable invite link for a space. When `enc` is supplied (a private space), the key +
- * epoch are appended as a URL fragment so the recipient can decrypt — the fragment never reaches
- * a server. Public spaces produce the original `stiq://channel/<id>` link unchanged.
+ * Build a shareable, navigate-only invite link for a space: `stiq://channel/<id>`. Never carries
+ * an E2E key — for a private space the recipient requests to join and the admin's approval
+ * delivers the current-epoch key via kind-30079 (see AppRuntime's `deliverCurrentSpaceKeyTo`).
  */
-export function buildInviteLink(spaceId: string, enc?: SpaceKey): string {
-  const base = `stiq://channel/${encodeURIComponent(spaceId)}`;
-  return enc ? `${base}#${encodeKeyFragment(enc.key, enc.epoch)}` : base;
+export function buildInviteLink(spaceId: string): string {
+  return `stiq://channel/${encodeURIComponent(spaceId)}`;
 }
 
 /**
- * Parse an invite link into its space id and (if a private-space fragment is present) the E2E key
- * + epoch. Robust to malformed input: a missing/garbled fragment simply yields no key (the link
- * still opens the space, just without decryption material). Returns null only when there is no
+ * Parse an invite link into its space id and (if a legacy private-space fragment is present) the
+ * E2E key + epoch. Robust to malformed input: a missing/garbled fragment simply yields no key (the
+ * link still opens the space, just without decryption material). Returns null only when there is no
  * recognisable space id at all.
  */
 export function parseInviteLink(url: string): ParsedInvite | null {

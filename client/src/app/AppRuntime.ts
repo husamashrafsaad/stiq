@@ -4041,18 +4041,15 @@ export class AppRuntime {
    * Invite a specific user to a (private) group by DMing them the join link — they CHOOSE to join
    * by acting on it (vs an admin silently adding them). The invite is a normal encrypted DM, so it
    * is a unique, targeted invite for that one member.
+   *
+   * The link is navigate-only and never carries the space's E2E key: the recipient opens it, sends
+   * a kind-9021 join request, and — once an admin approves — `deliverCurrentSpaceKeyTo` hands them
+   * the current-epoch key via kind-30079. This avoids ever putting the membership credential in a
+   * URL that could be logged, screenshotted, or forwarded outside the DM.
    */
   async inviteToGroup(groupId: string, recipientPubkey: string): Promise<void> {
     const name = groupStateOf(this.deps.store, groupId)?.name ?? 'a private channel';
-    // For an encrypted space, carry the current E2E key in the invite's URL FRAGMENT so the recipient
-    // can decrypt immediately on join. The fragment is never sent to a server (the DM is itself
-    // E2E to the recipient). Public groups get the plain link unchanged. Relay-independent: if we
-    // hold a key (private per 39000 OR locally marked encrypted) we carry it.
-    const enc =
-      this.isPrivateSpace(groupId) || isEncryptedSpace(groupId)
-        ? this.outgoingSpaceKey(groupId)
-        : undefined;
-    const link = buildInviteLink(groupId, enc);
+    const link = buildInviteLink(groupId);
     await this.sendDM(recipientPubkey, `You're invited to join "${name}" on Stiq.\n${link}`);
   }
 

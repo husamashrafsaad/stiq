@@ -1,9 +1,11 @@
 /**
- * Invite-link E2E carry + private-space message encryption (build path).
+ * Invite-link (navigate-only) + private-space message encryption (build path).
  *
- * Proves: (1) a public invite is byte-identical to before; (2) a private invite carries the key in
- * the FRAGMENT and round-trips via parseInviteLink; (3) buildGroupChat / buildChannelMessage emit
- * ciphertext + the right tags when keyed, and untouched plaintext when not.
+ * Proves: (1) buildInviteLink ALWAYS produces a plain navigate-only link, never a key fragment —
+ * the E2E key is now delivered exclusively via kind-30079 on admin approval; (2) parseInviteLink
+ * remains tolerant of a LEGACY keyed link (`#k=…&e=…`) so any previously-shared links keep
+ * delivering their key; (3) buildGroupChat / buildChannelMessage emit ciphertext + the right tags
+ * when keyed, and untouched plaintext when not.
  */
 import {finalizeEvent, generateSecretKey} from 'nostr-tools/pure';
 import {buildInviteLink, parseInviteLink} from './invite';
@@ -16,34 +18,43 @@ import {
 import {buildGroupChat, buildGroupChatEdit, buildGroupReply, messageEpoch} from './groups';
 import {buildChannelMessage, channelMessageEpoch} from './channels';
 
-describe('invite link (E2E fragment carry)', () => {
+describe('invite link (navigate-only; legacy key-fragment accept-only)', () => {
   it('public invite is unchanged (no fragment)', () => {
     expect(buildInviteLink('grp123')).toBe('stiq://channel/grp123');
     const parsed = parseInviteLink('stiq://channel/grp123');
     expect(parsed).toEqual({spaceId: 'grp123'});
   });
 
-  it('private invite carries the key in the URL fragment and round-trips', () => {
+  it('buildInviteLink NEVER produces a key fragment, even for a space with a live key', () => {
+    // buildInviteLink no longer takes an SpaceKey param at all — there is no way to ask it for a
+    // keyed link. Confirm the link is always the bare navigate form.
+    const link = buildInviteLink('grpABC');
+    expect(link).toBe('stiq://channel/grpABC');
+    expect(link).not.toContain('#');
+  });
+
+  it('a LEGACY keyed link (pre-existing, already shared) still round-trips its key on parse', () => {
     const key = mintGroupKey();
     const enc: SpaceKey = {key, epoch: 0};
-    const link = buildInviteLink('grpABC', enc);
-    expect(link.startsWith('stiq://channel/grpABC#')).toBe(true);
-    expect(link).toContain('k=');
-    // The whole link before '#' must not contain key material — only the fragment does.
-    const [beforeHash] = link.split('#');
+    // Simulate a link produced by the old (pre-chunk-6) buildInviteLink: manually attach the
+    // fragment via the still-exported encodeKeyFragment, exactly as legacy links were formed.
+    const legacyLink = `stiq://channel/grpABC#${encodeKeyFragment(enc.key, enc.epoch)}`;
+    expect(legacyLink.startsWith('stiq://channel/grpABC#')).toBe(true);
+    expect(legacyLink).toContain('k=');
+    const [beforeHash] = legacyLink.split('#');
     expect(beforeHash).toBe('stiq://channel/grpABC');
 
-    const parsed = parseInviteLink(link);
+    const parsed = parseInviteLink(legacyLink);
     expect(parsed).not.toBeNull();
     expect(parsed!.spaceId).toBe('grpABC');
     expect(parsed!.epoch).toBe(0);
     expect(Buffer.from(parsed!.key!).equals(Buffer.from(key))).toBe(true);
   });
 
-  it('carries a non-zero epoch', () => {
+  it('a legacy link carries a non-zero epoch too', () => {
     const key = mintGroupKey();
-    const link = buildInviteLink('g', {key, epoch: 4});
-    const parsed = parseInviteLink(link)!;
+    const legacyLink = `stiq://channel/g#${encodeKeyFragment(key, 4)}`;
+    const parsed = parseInviteLink(legacyLink)!;
     expect(parsed.epoch).toBe(4);
   });
 

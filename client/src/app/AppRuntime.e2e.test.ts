@@ -217,7 +217,7 @@ describe('AppRuntime E2E: private group encryption', () => {
     for (const m of msgs) expect(m.content).not.toBe(encryptedChat.content);
   });
 
-  it('a joiner who got the key via the invite fragment can decrypt', async () => {
+  it('the invite link is navigate-only (no key fragment) — a joiner decrypts only once approved', async () => {
     const author = await enrolledRuntime();
     const groupId = (await author.runtime.createGroup({name: 'Secret', private: true}))!;
     const authorPk = author.runtime.getSnapshot().currentUserPubkey!;
@@ -225,19 +225,35 @@ describe('AppRuntime E2E: private group encryption', () => {
     await author.runtime.postToGroup(groupId, 'members only');
     const encryptedChat = lastOfKind(author.published, GroupKind.Chat)!;
 
-    // The author shares an invite link carrying the epoch-0 key in its URL fragment.
+    // The invite link the author DMs is navigate-only: no key fragment, ever.
     const inviteLink = await captureInviteLink(author.runtime, groupId);
-    expect(parseInviteLink(inviteLink)!.key).toBeDefined();
+    expect(inviteLink).toBe(`stiq://channel/${groupId}`);
+    expect(inviteLink).not.toContain('#');
+    expect(parseInviteLink(inviteLink)!.key).toBeUndefined();
 
-    // A fresh joiner receives the same state + encrypted message, then taps the link.
+    // A fresh joiner taps the (keyless) link — accepting it alone must NOT hand them a key.
     const joiner = await enrolledRuntime();
     seedPrivateGroup(joiner.store, groupId, [authorPk]);
     joiner.store.save(encryptedChat);
+    const joinerPk = joiner.runtime.getSnapshot().currentUserPubkey!;
     await joiner.runtime.acceptInviteLink(inviteLink);
     joiner.runtime.openGroup(groupId);
     await new Promise(r => setTimeout(r, 0));
 
-    const got = joiner.runtime.getGroupMessages(groupId).find(m => m.id === encryptedChat.id);
+    // Without the admin's approval delivering the key (kind-30079), the pre-existing message stays
+    // undecryptable to the joiner.
+    let got = joiner.runtime.getGroupMessages(groupId).find(m => m.id === encryptedChat.id);
+    expect(got).toBeUndefined();
+
+    // Once the admin approves the join, `approveJoin` -> `addGroupMember` delivers the current-epoch
+    // key via kind-30079 (unchanged path — see the FIX 5 tests below), and the joiner can decrypt.
+    await author.runtime.approveJoin(groupId, joinerPk);
+    const delivery = lastOfKind(author.published, Kind.SpaceKeyDelivery)!;
+    joiner.store.save(delivery);
+    joiner.runtime.openGroup(groupId);
+    await new Promise(r => setTimeout(r, 0));
+
+    got = joiner.runtime.getGroupMessages(groupId).find(m => m.id === encryptedChat.id);
     expect(got).toBeDefined();
     expect(decodeNameHeader(got!.content).text).toBe('members only');
   });
