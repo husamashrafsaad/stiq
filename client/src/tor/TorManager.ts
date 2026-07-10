@@ -27,6 +27,15 @@ export interface TorManagerOptions {
    *  reaches the ACTIVE community's onion without the caller re-wiring on every switch. Overrides
    *  the static `onionAuth`. */
   resolveOnionAuth?: () => TorStartConfig['onionAuth'] | null;
+  /** Static SECONDARY-mirror reach credentials (P2 §1.7 multi-relay client transport). Threaded
+   *  straight through to the native start config alongside `onionAuth`; absent/empty → no
+   *  secondary mirrors carry their own auth-gated onion. See ./onionAuth deriveOnionAuthSet. */
+  onionAuthExtra?: TorStartConfig['onionAuthExtra'];
+  /** Resolver pulled at EACH connect for the current secondary-mirror credentials — mirrors
+   *  `resolveOnionAuth` but for the extra set, so the manager always reaches every ACTIVE mirror
+   *  without the caller re-wiring on every community switch. Overrides the static
+   *  `onionAuthExtra`. Inert (never called) until a caller supplies it. */
+  resolveOnionAuthExtra?: () => TorStartConfig['onionAuthExtra'] | null;
 }
 
 const DEFAULT_BOOTSTRAP_TIMEOUT_MS = 60_000;
@@ -86,6 +95,10 @@ export class TorManager {
   // without being able to resolve an auth-gated onion, so callers must be able to distinguish
   // "Tor is connected" from "Tor was started with the key for this onion".
   private configuredOnionAuth: TorStartConfig['onionAuth'] | null = null;
+  // Every credential the running daemon was actually started with — primary plus any secondary
+  // mirrors (P2 §1.7). Always [configuredOnionAuth].filter(Boolean) when no extras are supplied,
+  // so single-mirror behaviour (the only path exercised today) is unchanged byte-for-byte.
+  private configuredOnionAuthSet: NonNullable<TorStartConfig['onionAuth']>[] = [];
 
   constructor(
     private readonly backend: TorBackend,
@@ -102,12 +115,21 @@ export class TorManager {
   }
 
   /**
-   * True only when the live Tor daemon was started with exactly this onion credential.
-   * A different key (or a public-onion config) requires a daemon restart because Tor reads
+   * True only when the live Tor daemon was started with this onion credential — as the primary OR
+   * as one of the secondary-mirror `onionAuthExtra` entries (P2 §1.7). `null` still means "the
+   * public-onion (no-auth) config", checked against the PRIMARY slot only, so single-mirror
+   * callers (the only path exercised before secondaries existed) see byte-identical behaviour. A
+   * different key (or a public-onion config) requires a daemon restart because Tor reads
    * ClientOnionAuthDir at startup.
    */
   isOnionAuthActive(auth: TorStartConfig['onionAuth'] | null): boolean {
-    return this.state === 'connected' && sameOnionAuth(this.configuredOnionAuth, auth);
+    if (this.state !== 'connected') {
+      return false;
+    }
+    if (auth == null) {
+      return this.configuredOnionAuth == null;
+    }
+    return this.configuredOnionAuthSet.some(x => sameOnionAuth(x, auth));
   }
 
   /** The active SOCKS proxy, or null. Non-null ONLY while connected. */
@@ -202,8 +224,17 @@ export class TorManager {
     if (this.options.resolveOnionAuth) {
       merged.onionAuth = this.options.resolveOnionAuth() ?? undefined;
     }
+    // Same precedence for the secondary-mirror set (P2 §1.7). Resolver absent/returns
+    // null/undefined → falls back to the static option → undefined → no secondaries.
+    if (this.options.resolveOnionAuthExtra) {
+      merged.onionAuthExtra = this.options.resolveOnionAuthExtra() ?? undefined;
+    }
     const config = buildStartConfig(merged);
     this.configuredOnionAuth = merged.onionAuth ?? null;
+    this.configuredOnionAuthSet = [
+      ...(merged.onionAuth ? [merged.onionAuth] : []),
+      ...(merged.onionAuthExtra ?? []),
+    ];
 
     return new Promise<ConnectionState>(resolve => {
       this.releaseInFlight = resolve;

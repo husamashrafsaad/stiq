@@ -45,6 +45,7 @@ td{padding:8px;border-bottom:1px solid #161616;font-family:var(--mono)}
 tr:hover td{background:#131313}
 .used{color:var(--mu);text-decoration:line-through}
 .live{color:#4caf80}
+.expired{color:#c77b7b}
 .chip{display:flex;align-items:center;gap:8px;background:#1a1a1a;border:1px solid var(--bdr);border-radius:6px;padding:8px 12px;font-size:12px;font-family:var(--mono);margin-bottom:6px}
 .chip button{background:none;border:none;color:var(--red);cursor:pointer;font-size:15px;line-height:1;padding:0 2px;margin-left:auto}
 .chip button:hover{color:#ff4444}
@@ -96,7 +97,18 @@ input.lim:focus{border-color:var(--acc)}
   <p class="sub">The recommended way to onboard. One code carries the relay, your issuer key, your
     organizer mailbox, and a single-use invite. The member pastes or scans it — then the app
     fetches their credential automatically over Tor. No back-and-forth.</p>
-  <button class="btn" onclick="genJoin()">+ Generate join code</button>
+  <label style="margin-top:0">Expires</label>
+  <select id="join-exp" onchange="toggleExpCustom('join-exp','join-exp-custom')" style="height:34px;padding:0 10px;font-size:13px;background:var(--surf);border:1px solid var(--bdr);color:var(--tx);border-radius:6px;outline:none">
+    <option value="">Never</option>
+    <option value="24h">24 hours</option>
+    <option value="7d">7 days</option>
+    <option value="30d">30 days</option>
+    <option value="custom">Custom date…</option>
+  </select>
+  <input type="date" id="join-exp-custom" style="display:none;height:34px;padding:0 10px;font-size:13px;background:var(--surf);border:1px solid var(--bdr);color:var(--tx);border-radius:6px;outline:none;margin-left:8px">
+  <div class="row" style="margin-top:10px">
+    <button class="btn" onclick="genJoin()">+ Generate join code</button>
+  </div>
   <div id="new-join" style="display:none;margin-top:18px">
     <div style="display:flex;gap:20px;flex-wrap:wrap;align-items:flex-start">
       <div style="text-align:center">
@@ -110,6 +122,7 @@ input.lim:focus{border-color:var(--acc)}
           <span id="new-join-text"></span>
         </div>
         <div class="ok" style="font-size:12px;margin-top:10px">Send to one person only. Single use.</div>
+        <div style="font-size:12px;color:var(--mu);margin-top:4px" id="new-join-exp"></div>
       </div>
     </div>
   </div>
@@ -120,7 +133,18 @@ input.lim:focus{border-color:var(--acc)}
 <section id="tab-invites">
   <h2>Member Invites <span class="badge" id="inv-count">—</span></h2>
   <p class="sub">Generate one code per person. They enter it in the app before enrolling. Single-use only.</p>
-  <button class="btn" onclick="genInvite()">+ Generate invite code</button>
+  <label style="margin-top:0">Expires</label>
+  <select id="inv-exp" onchange="toggleExpCustom('inv-exp','inv-exp-custom')" style="height:34px;padding:0 10px;font-size:13px;background:var(--surf);border:1px solid var(--bdr);color:var(--tx);border-radius:6px;outline:none">
+    <option value="">Never</option>
+    <option value="24h">24 hours</option>
+    <option value="7d">7 days</option>
+    <option value="30d">30 days</option>
+    <option value="custom">Custom date…</option>
+  </select>
+  <input type="date" id="inv-exp-custom" style="display:none;height:34px;padding:0 10px;font-size:13px;background:var(--surf);border:1px solid var(--bdr);color:var(--tx);border-radius:6px;outline:none;margin-left:8px">
+  <div class="row" style="margin-top:10px">
+    <button class="btn" onclick="genInvite()">+ Generate invite code</button>
+  </div>
   <div id="new-inv" style="display:none;margin-top:16px">
     <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:center">
       <div class="qrbox"><img id="new-inv-qr" width="130" height="130" alt="QR"></div>
@@ -130,13 +154,14 @@ input.lim:focus{border-color:var(--acc)}
           <span id="new-inv-text"></span>
         </div>
         <div class="ok" style="font-size:12px">Share this code (or QR) with one person only. Single use.</div>
+        <div style="font-size:12px;color:var(--mu);margin-top:4px" id="new-inv-exp"></div>
       </div>
     </div>
   </div>
   <div id="inv-err" class="err" style="display:none"></div>
   <table style="margin-top:20px">
-    <thead><tr><th>Code</th><th>Status</th><th>Created</th><th></th></tr></thead>
-    <tbody id="inv-body"><tr><td colspan="4" style="color:var(--mu);padding:16px 8px">No invites yet.</td></tr></tbody>
+    <thead><tr><th>Code</th><th>Status</th><th>Created</th><th>Expires</th><th></th></tr></thead>
+    <tbody id="inv-body"><tr><td colspan="5" style="color:var(--mu);padding:16px 8px">No invites yet.</td></tr></tbody>
   </table>
 </section>
 

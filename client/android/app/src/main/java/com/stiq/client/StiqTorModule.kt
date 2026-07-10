@@ -513,17 +513,36 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 // reach credential, materialize <onion_auth>/<host>.auth_private BEFORE boot so Tor
                 // can resolve the members-only relay's auth-gated descriptor. The JS layer
                 // (src/tor/onionAuth.ts) has already validated the host + key shape.
-                val onionAuthDir: String? = config.getMap("onionAuth")?.let { auth ->
+                val onionAuthDirBase = File(torServiceDir, "onion_auth")
+                var wroteAnyOnionAuth = false
+                val primaryAuthWritten: String? = config.getMap("onionAuth")?.let { auth ->
                     val host = auth.getString("onionHost")
                     val key = auth.getString("privKeyBase32")
                     if (host.isNullOrBlank() || key.isNullOrBlank()) {
                         null
                     } else {
-                        val dir = File(torServiceDir, "onion_auth").also { it.mkdirs(); it.setReadable(false, false); it.setReadable(true, true); it.setExecutable(true, true) }
+                        val dir = onionAuthDirBase.also { it.mkdirs(); it.setReadable(false, false); it.setReadable(true, true); it.setExecutable(true, true) }
                         File(dir, "$host.auth_private").writeText("$host:descriptor:x25519:$key\n")
+                        wroteAnyOnionAuth = true
                         dir.absolutePath
                     }
                 }
+                // Additional SECONDARY-mirror credentials (P2 §1.7 multi-relay client transport):
+                // every entry gets its own <host>.auth_private in the SAME ClientOnionAuthDir, so one
+                // dir can resolve the primary's onion AND every mirror's auth-gated onion. Absent/
+                // empty → no secondary mirrors carry their own auth, unchanged from before.
+                config.getArray("onionAuthExtra")?.let { extra ->
+                    for (i in 0 until extra.size()) {
+                        val entry = extra.getMap(i) ?: continue
+                        val host = entry.getString("onionHost")
+                        val key = entry.getString("privKeyBase32")
+                        if (host.isNullOrBlank() || key.isNullOrBlank()) continue
+                        val dir = onionAuthDirBase.also { it.mkdirs(); it.setReadable(false, false); it.setReadable(true, true); it.setExecutable(true, true) }
+                        File(dir, "$host.auth_private").writeText("$host:descriptor:x25519:$key\n")
+                        wroteAnyOnionAuth = true
+                    }
+                }
+                val onionAuthDir: String? = if (wroteAnyOnionAuth) onionAuthDirBase.absolutePath else primaryAuthWritten
 
                 val torrc = buildTorrc(transport, ptPort, torDataDir.absolutePath, bridgeLines, onionAuthDir)
                 if (!writeTorrcIfCurrent(generation, File(torServiceDir, "torrc"), torrc)) {

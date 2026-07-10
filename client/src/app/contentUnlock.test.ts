@@ -20,6 +20,7 @@ import {Enrollment, type Session} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
 import {communityId} from '../communities/communityStore';
 import {EpochWallet, walletKeyFingerprint} from '../blind/wallet';
+import {newTokenKeypair} from '../blind/holderProof';
 import {ReadWallet} from '../blind/readWallet';
 import {isSealedContent} from '../blind/blindPost';
 import {
@@ -88,13 +89,24 @@ async function slotIdFor(secure: InMemorySecureStorage): Promise<string> {
 /** Seed the active community's POSTING wallet so a real post can spend a token. */
 async function seedPostWallet(secure: InMemorySecureStorage, n = 5): Promise<void> {
   const wallet = new EpochWallet(secure, await slotIdFor(secure), ISSUER_FP);
-  await wallet.add(0, Array.from({length: n}, () => ({token: new Uint8Array(32), sig: new Uint8Array(32)})));
+  // Real holder-bound keypairs (P3): posting spends token 0, signing the event with its secret.
+  await wallet.add(
+    0,
+    Array.from({length: n}, () => {
+      const {q, Q} = newTokenKeypair();
+      return {token: Q, sig: new Uint8Array(32), secret: q};
+    }),
+  );
 }
 
 /** Seed the active account's READ wallet (unbound, matching the runtime's rk-less read wallet). */
 async function seedReadWallet(secure: InMemorySecureStorage, n = 3): Promise<void> {
   const wallet = new ReadWallet(secure, await slotIdFor(secure));
-  await wallet.add(0, Array.from({length: n}, () => ({token: new Uint8Array(8), sig: new Uint8Array(4)})));
+  // Read tokens are opaque bearer proofs (never sign anything), so the secret is a filler of matching width.
+  await wallet.add(
+    0,
+    Array.from({length: n}, () => ({token: new Uint8Array(8), sig: new Uint8Array(4), secret: new Uint8Array(8)})),
+  );
 }
 
 async function enrolled(relayInfo: () => unknown) {
@@ -199,7 +211,7 @@ describe('unlockContentEpoch — ACTIVE when the relay advertises content encryp
     // Read wallet empty → unlockContentEpoch must draw a purpose:'read' batch first.
     const drawSpy = jest
       .spyOn(drawMod, 'runTokenDraw')
-      .mockResolvedValue({ok: true, tokens: [{token: new Uint8Array(8), sig: new Uint8Array(4)}]});
+      .mockResolvedValue({ok: true, tokens: [{token: new Uint8Array(8), sig: new Uint8Array(4), secret: new Uint8Array(8)}]});
     const key = mintContentKey();
     const unlockSpy = jest
       .spyOn(readUnlockMod, 'runReadUnlock')

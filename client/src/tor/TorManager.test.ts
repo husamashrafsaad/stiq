@@ -359,4 +359,48 @@ describe('TorManager', () => {
       }
     });
   });
+
+  it('matches a secondary mirror credential present only in the onionAuthExtra set (P2 §1.7)', async () => {
+    const primaryAuth = {onionHost: 'a'.repeat(56), privKeyBase32: 'A'.repeat(52)};
+    const secondaryAuth = {onionHost: 'b'.repeat(56), privKeyBase32: 'B'.repeat(52)};
+    const untouchedAuth = {onionHost: 'c'.repeat(56), privKeyBase32: 'C'.repeat(52)};
+    const backend = new ScriptedTorBackend([
+      {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
+    ]);
+    const manager = new TorManager(backend, {
+      bootstrapTimeoutMs: 1000,
+      resolveOnionAuth: () => primaryAuth,
+      resolveOnionAuthExtra: () => [secondaryAuth],
+    });
+
+    await manager.connect();
+
+    // Primary and secondary both read as "active" — a caller can't tell which slot served it.
+    expect(manager.isOnionAuthActive(primaryAuth)).toBe(true);
+    expect(manager.isOnionAuthActive(secondaryAuth)).toBe(true);
+    // A credential absent from both slots is not active.
+    expect(manager.isOnionAuthActive(untouchedAuth)).toBe(false);
+    // null (public onion) still reads against the PRIMARY slot only, unaffected by extras.
+    expect(manager.isOnionAuthActive(null)).toBe(false);
+    // buildStartConfig actually received the extra set (threaded to the native start config).
+    expect(backend.lastConfig?.onionAuth).toEqual(primaryAuth);
+    expect(backend.lastConfig?.onionAuthExtra).toEqual([secondaryAuth]);
+  });
+
+  it('leaves single-mirror onion-auth behaviour unchanged when no resolveOnionAuthExtra is supplied', async () => {
+    const auth = {onionHost: 'a'.repeat(56), privKeyBase32: 'A'.repeat(52)};
+    const backend = new ScriptedTorBackend([
+      {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
+    ]);
+    const manager = new TorManager(backend, {
+      bootstrapTimeoutMs: 1000,
+      resolveOnionAuth: () => auth,
+    });
+
+    await manager.connect();
+
+    expect(manager.isOnionAuthActive(auth)).toBe(true);
+    expect(manager.isOnionAuthActive(null)).toBe(false);
+    expect(backend.lastConfig?.onionAuthExtra).toBeUndefined();
+  });
 });

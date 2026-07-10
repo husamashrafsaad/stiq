@@ -1,9 +1,28 @@
-import {CommunityStore, communityId, toEnrolledCommunity} from './communityStore';
+import {
+  CommunityStore,
+  communityId,
+  toEnrolledCommunity,
+  normalizeEnrolledCommunity,
+  dedupByOnionHost,
+  effectiveMirrors,
+  type EnrolledCommunity,
+} from './communityStore';
 import {InMemorySecureStorage} from '../keys/keystore';
-import type {Community} from '../onboarding/community';
+import type {Community, RelayEntry} from '../onboarding/community';
+import {walletKeyFingerprint} from '../blind/wallet';
+import {MAX_MIRRORS} from '../onboarding/join';
 
 const ONION_A = `ws://${'a'.repeat(56)}.onion`;
 const ONION_B = `ws://${'b'.repeat(56)}.onion`;
+const ONION_C = `ws://${'c'.repeat(56)}.onion`;
+const ONION_D = `ws://${'d'.repeat(56)}.onion`;
+const ONION_E = `ws://${'e'.repeat(56)}.onion`;
+const ONION_F = `ws://${'f'.repeat(56)}.onion`;
+const ONION_G = `ws://${'g'.repeat(56)}.onion`;
+
+function baseCommunity(overrides: Partial<EnrolledCommunity> = {}): EnrolledCommunity {
+  return {id: communityId(ONION_A), relayUrl: ONION_A, ...overrides};
+}
 
 const COMM_A: Community = {
   relayUrl: ONION_A,
@@ -189,5 +208,210 @@ describe('CommunityStore', () => {
     expect(active?.labels?.[0]?.appliesTo).toBe('all');
     // The repaired policy no longer throws on the computed lookup that crashed render.
     expect(() => active?.tagPolicy?.tagScopes['news']).not.toThrow();
+  });
+});
+
+// join-code v2: relay-independent identity (cid → identityKey), deferred enrollment key, and
+// tolerated mirror list — see FEATURE_3_4_BUILD_CONTRACT.md.
+describe('EnrolledCommunity — v2 identity + deferred issuer key', () => {
+  it('toEnrolledCommunity OMITS issuerPublicKey when the community carries the "" deferred sentinel', () => {
+    const deferred = toEnrolledCommunity({relayUrl: ONION_A, issuerPublicKey: '', cid: 'a'.repeat(16)});
+    expect('issuerPublicKey' in deferred).toBe(false);
+    expect(deferred.identityKey).toBe('a'.repeat(16));
+  });
+
+  it('toEnrolledCommunity copies cid → identityKey, plus relays and advisoryExpiry', () => {
+    const relays = [{url: ONION_A, onionAuthKey: null}, {url: ONION_B, onionAuthKey: 'A'.repeat(52)}];
+    const out = toEnrolledCommunity({
+      relayUrl: ONION_A,
+      issuerPublicKey: 'KEYA',
+      cid: 'deadbeefdeadbeef',
+      relays,
+      advisoryExpiry: 1999999999,
+    });
+    expect(out.identityKey).toBe('deadbeefdeadbeef');
+    expect(out.relays).toEqual(relays);
+    expect(out.advisoryExpiry).toBe(1999999999);
+  });
+
+  it('toEnrolledCommunity omits identityKey/relays/advisoryExpiry when the community lacks them', () => {
+    const out = toEnrolledCommunity({relayUrl: ONION_A, issuerPublicKey: 'KEYA'});
+    expect('identityKey' in out).toBe(false);
+    expect('relays' in out).toBe(false);
+    expect('advisoryExpiry' in out).toBe(false);
+  });
+
+  it('D1 migrator: backfills identityKey from a resolved issuerPublicKey when absent', () => {
+    const legacy = {id: communityId(ONION_A), relayUrl: ONION_A, issuerPublicKey: 'KEYA'};
+    const normalized = normalizeEnrolledCommunity(legacy);
+    expect(normalized.identityKey).toBe(walletKeyFingerprint('KEYA'));
+  });
+
+  it('D1 migrator: leaves an already-set identityKey untouched', () => {
+    const record = {id: communityId(ONION_A), relayUrl: ONION_A, issuerPublicKey: 'KEYA', identityKey: 'preexisting'};
+    const normalized = normalizeEnrolledCommunity(record);
+    expect(normalized.identityKey).toBe('preexisting');
+  });
+
+  it('D1 migrator: stays undefined when there is no issuerPublicKey to derive from (still-deferred community)', () => {
+    const record = {id: communityId(ONION_A), relayUrl: ONION_A};
+    const normalized = normalizeEnrolledCommunity(record);
+    expect(normalized.identityKey).toBeUndefined();
+  });
+
+  it('a re-join whose code still defers ik does NOT erase an already-resolved issuerPublicKey/identityKey', async () => {
+    const store = new CommunityStore(new InMemorySecureStorage());
+    await store.upsert(toEnrolledCommunity({relayUrl: ONION_A, issuerPublicKey: 'KEYA', cid: walletKeyFingerprint('KEYA')}));
+    expect((await store.active())?.issuerPublicKey).toBe('KEYA');
+    // Re-join with a v2 code that hasn't resolved the key yet (issuerPublicKey === '' sentinel;
+    // toEnrolledCommunity omits both issuerPublicKey and identityKey for this record).
+    await store.upsert(toEnrolledCommunity({relayUrl: ONION_A, issuerPublicKey: ''}));
+    const active = await store.active();
+    expect(active?.issuerPublicKey).toBe('KEYA');
+    expect(active?.identityKey).toBe(walletKeyFingerprint('KEYA'));
+  });
+
+  it('storage id stays the onion host even once identityKey (cid) is known — no orphaned silo', async () => {
+    const store = new CommunityStore(new InMemorySecureStorage());
+    await store.upsert(toEnrolledCommunity({relayUrl: ONION_A, issuerPublicKey: 'KEYA', cid: 'cafecafecafecafe'}));
+    const active = await store.active();
+    expect(active?.id).toBe(communityId(ONION_A));
+    expect(active?.identityKey).toBe('cafecafecafecafe');
+  });
+});
+
+// P2 MirrorSet transport composition (synthesis §1.2) — pure relay-set ordering/dedup + the
+// upsert guards that keep it additive-only. See FEATURE_3_4_BUILD_CONTRACT.md's anti-censorship
+// invariant: an organizer must never be able to shrink a member's *effective* mirror set.
+describe('dedupByOnionHost', () => {
+  it('first occurrence wins, keyed on onion host not literal URL', () => {
+    const entries: RelayEntry[] = [
+      {url: ONION_A, onionAuthKey: 'FIRST'},
+      {url: `wss://${'a'.repeat(56)}.onion`, onionAuthKey: 'SECOND'}, // same host, different scheme
+      {url: `${ONION_A}/`, onionAuthKey: 'THIRD'}, // same host, trailing slash
+      {url: ONION_B},
+    ];
+    const out = dedupByOnionHost(entries);
+    expect(out.length).toBe(2);
+    expect(out[0]).toEqual({url: ONION_A, onionAuthKey: 'FIRST'});
+    expect(out[1]?.url).toBe(ONION_B);
+  });
+
+  it('falls back to trimmed lower-cased URL for non-onion entries', () => {
+    const entries: RelayEntry[] = [{url: '  Ws://Example.test:1234  '}, {url: 'ws://example.test:1234'}];
+    expect(dedupByOnionHost(entries).length).toBe(1);
+  });
+});
+
+describe('effectiveMirrors', () => {
+  it('orders primary, mirrorsUser, mirrorsKnownGood, seed (relays minus primary), mirrorsOrg', () => {
+    const c = baseCommunity({
+      onionAuthKey: 'PRIMARYKEY',
+      mirrorsUser: [{url: ONION_B}],
+      mirrorsKnownGood: [{url: ONION_C}],
+      relays: [{url: ONION_A}, {url: ONION_D}], // primary host filtered out of the seed
+      mirrorsOrg: [{url: ONION_E}],
+    });
+    const out = effectiveMirrors(c);
+    expect(out.map(r => r.url)).toEqual([ONION_A, ONION_B, ONION_C, ONION_D, ONION_E]);
+    expect(out[0]?.onionAuthKey).toBe('PRIMARYKEY');
+  });
+
+  it('org de-listing a mirror cannot drop a user/known-good/seed mirror from the effective set', () => {
+    // Org previously included ONION_E; now its (fresh) mirrorsOrg omits it — but omission from
+    // mirrorsOrg is not erasure of mirrorsUser/mirrorsKnownGood/relays, which stay untouched.
+    const c = baseCommunity({
+      mirrorsUser: [{url: ONION_B}],
+      mirrorsKnownGood: [{url: ONION_C}],
+      relays: [{url: ONION_D}],
+      mirrorsOrg: [], // org "de-listed" everything it used to publish
+    });
+    const out = effectiveMirrors(c).map(r => r.url);
+    expect(out).toEqual([ONION_A, ONION_B, ONION_C, ONION_D]);
+  });
+
+  it('org flooding mirrorsOrg past the cap cannot evict a user/known-good/seed mirror — org is always the truncated tail', () => {
+    const c = baseCommunity({
+      mirrorsUser: [{url: ONION_B}],
+      mirrorsKnownGood: [{url: ONION_C}],
+      relays: [{url: ONION_D}],
+      // Org floods far more than would fit even alone.
+      mirrorsOrg: [{url: ONION_E}, {url: ONION_F}, {url: ONION_G}, {url: `ws://${'h'.repeat(56)}.onion`}],
+    });
+    const out = effectiveMirrors(c).map(r => r.url);
+    expect(out.length).toBe(MAX_MIRRORS);
+    // Primary + user + known-good + seed (4 structurally-protected entries) all survive…
+    expect(out).toEqual(expect.arrayContaining([ONION_A, ONION_B, ONION_C, ONION_D]));
+    // …leaving exactly ONE leftover cap slot for org, filled by org's FIRST entry (stable order).
+    expect(out).toEqual([ONION_A, ONION_B, ONION_C, ONION_D, ONION_E]);
+  });
+
+  it('host-level dedup collapses a ws:// vs trailing-slash duplicate across the mirror groups', () => {
+    const c = baseCommunity({
+      mirrorsUser: [{url: `${ONION_A}/`}], // same host as primary, different literal URL
+      mirrorsKnownGood: [{url: `wss://${'b'.repeat(56)}.onion`}],
+      relays: [{url: ONION_B}], // same host as the known-good entry above, different scheme
+    });
+    const out = effectiveMirrors(c).map(r => r.url);
+    expect(out).toEqual([ONION_A, `wss://${'b'.repeat(56)}.onion`]);
+  });
+
+  it('with no mirror fields set, effectiveMirrors is just the primary (single-mirror / DARK default)', () => {
+    const c = baseCommunity({onionAuthKey: 'K'});
+    expect(effectiveMirrors(c)).toEqual([{url: ONION_A, onionAuthKey: 'K'}]);
+  });
+});
+
+describe('CommunityStore.upsert — mirror-list absent-stays-absent guards', () => {
+  it('never wipes mirrorsUser when an incoming record omits it', async () => {
+    const store = new CommunityStore(new InMemorySecureStorage());
+    await store.upsert(baseCommunity({mirrorsUser: [{url: ONION_B}]}));
+    expect((await store.active())?.mirrorsUser).toEqual([{url: ONION_B}]);
+    await store.upsert(baseCommunity()); // re-join record carries no mirrorsUser at all
+    expect((await store.active())?.mirrorsUser).toEqual([{url: ONION_B}]);
+  });
+
+  it('never wipes mirrorsKnownGood when an incoming record omits it', async () => {
+    const store = new CommunityStore(new InMemorySecureStorage());
+    await store.upsert(baseCommunity({mirrorsKnownGood: [{url: ONION_C}]}));
+    await store.upsert(baseCommunity());
+    expect((await store.active())?.mirrorsKnownGood).toEqual([{url: ONION_C}]);
+  });
+
+  it('never wipes mirrorsOrg (or its mirrorsOrgAt) when an incoming record omits it', async () => {
+    const store = new CommunityStore(new InMemorySecureStorage());
+    await store.upsert(baseCommunity({mirrorsOrg: [{url: ONION_E}], mirrorsOrgAt: 1000}));
+    await store.upsert(baseCommunity());
+    const active = await store.active();
+    expect(active?.mirrorsOrg).toEqual([{url: ONION_E}]);
+    expect(active?.mirrorsOrgAt).toBe(1000);
+  });
+
+  it('an explicit undefined on any mirror field cannot erase a stored value (guard, not just omission)', async () => {
+    const store = new CommunityStore(new InMemorySecureStorage());
+    await store.upsert(
+      baseCommunity({mirrorsUser: [{url: ONION_B}], mirrorsKnownGood: [{url: ONION_C}], mirrorsOrg: [{url: ONION_E}], mirrorsOrgAt: 5}),
+    );
+    await store.upsert({
+      id: communityId(ONION_A),
+      relayUrl: ONION_A,
+      mirrorsUser: undefined,
+      mirrorsKnownGood: undefined,
+      mirrorsOrg: undefined,
+    });
+    const active = await store.active();
+    expect(active?.mirrorsUser).toEqual([{url: ONION_B}]);
+    expect(active?.mirrorsKnownGood).toEqual([{url: ONION_C}]);
+    expect(active?.mirrorsOrg).toEqual([{url: ONION_E}]);
+    expect(active?.mirrorsOrgAt).toBe(5);
+  });
+
+  it('a caller MAY still intentionally replace mirrorsOrg by passing a new list (not erasure)', async () => {
+    const store = new CommunityStore(new InMemorySecureStorage());
+    await store.upsert(baseCommunity({mirrorsOrg: [{url: ONION_E}], mirrorsOrgAt: 5}));
+    await store.upsert(baseCommunity({mirrorsOrg: [{url: ONION_F}], mirrorsOrgAt: 10}));
+    const active = await store.active();
+    expect(active?.mirrorsOrg).toEqual([{url: ONION_F}]);
+    expect(active?.mirrorsOrgAt).toBe(10);
   });
 });

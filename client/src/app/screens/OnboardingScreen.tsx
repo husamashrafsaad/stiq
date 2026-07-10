@@ -404,6 +404,27 @@ function shortOnion(relayUrl: string): string {
   return `${h.slice(0, 8)}…${h.slice(-6)}.onion`;
 }
 
+/**
+ * The relay(s) a preview community will use: the full mirror list when the join code carries one
+ * (v2 `rs`, capped at MAX_MIRRORS by the parser), else the single primary relay (v1, or a v2 code
+ * that fell back to `r`). Shown so a member sees every mirror they're about to trust, not just the
+ * first — the anti-censorship invariant is that the organizer can only ADD mirrors, never force the
+ * client off one, so surfacing the whole list here is part of that trust story.
+ */
+function previewRelays(c: Community): string[] {
+  return c.relays && c.relays.length > 0 ? c.relays.map(r => r.url) : [c.relayUrl];
+}
+
+/**
+ * True only when the join code carries a PAST advisory expiry (`x`, unix seconds). This is a UX
+ * nudge, NEVER authoritative — the real enforcement point is the organizer's server-side expiry
+ * check (feature 4, issueInviteCredential); a code with no `x` (or one still in the future) shows
+ * nothing here.
+ */
+function isPastAdvisoryExpiry(c: Community): boolean {
+  return typeof c.advisoryExpiry === 'number' && c.advisoryExpiry * 1000 < Date.now();
+}
+
 function CodeStep({
   code, codeValid, previewCommunity, error, onChange, onPaste, onConnect,
 }: {
@@ -462,7 +483,14 @@ function CodeStep({
             {preview.organizerLabel ? (
               <Text style={s.joinPreviewMeta}>Invited by {preview.organizerLabel}</Text>
             ) : null}
-            <Text style={s.joinPreviewRelay}>🧅 {shortOnion(preview.relayUrl)}</Text>
+            {previewRelays(preview).map((url, i) => (
+              <Text key={url + i} style={s.joinPreviewRelay}>🧅 {shortOnion(url)}</Text>
+            ))}
+            {isPastAdvisoryExpiry(preview) && (
+              <Text style={s.joinPreviewExpiry}>
+                ⚠ This invite may have expired — try connecting anyway or ask for a new code.
+              </Text>
+            )}
           </View>
         )}
 
@@ -1067,6 +1095,7 @@ const s = StyleSheet.create({
   joinPreviewName: {fontSize: 15, fontWeight: weight.bold, color: colors.textPrimary},
   joinPreviewMeta: {fontSize: 13, color: colors.textSecondary},
   joinPreviewRelay: {fontSize: 12, color: colors.textMuted, fontFamily: fonts.mono, marginTop: 2},
+  joinPreviewExpiry: {fontSize: 12, color: colors.warning, marginTop: 6, lineHeight: 17},
 
   // Connecting
   connectWrap: {flex: 1, paddingHorizontal: 30, paddingBottom: 30, justifyContent: 'center', alignItems: 'center'},

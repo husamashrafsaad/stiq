@@ -8,12 +8,16 @@ import type {CommentNode} from '../../feed/thread';
 import {toBlindEvent} from '../../blind/blindPost';
 import {setActiveCommunityKey} from '../../blind/communityKey';
 import {clearAuthorCache} from '../../blind/identity';
+import {newTokenKeypair} from '../../blind/holderProof';
 import {mintGroupKey} from '../groupCrypto';
 import type {Token} from '../../blind/wallet';
 import {encodeSpaceEmbed} from '../spaceEmbed';
 
 const communityKey = mintGroupKey();
-const token: Token = {token: Uint8Array.of(1), sig: Uint8Array.of(2)};
+// P3 holder-bound: `token` must be the real BIP-340 pubkey of `secret` (see holderProof.ts) — a
+// mismatched pair fails the holder-binding check and author resolution falls back to the signer.
+const {q, Q} = newTokenKeypair();
+const token: Token = {token: Q, sig: Uint8Array.of(2), secret: q};
 
 function nodeFor(event: CommentNode['event']): CommentNode {
   return {event, depth: 0, children: []};

@@ -15,6 +15,7 @@ import type {Event} from 'nostr-tools/pure';
 import {toBlindEvent} from '../../blind/blindPost';
 import {setActiveCommunityKey} from '../../blind/communityKey';
 import {clearAuthorCache} from '../../blind/identity';
+import {newTokenKeypair} from '../../blind/holderProof';
 import {mintGroupKey} from '../../channels/groupCrypto';
 import type {Token} from '../../blind/wallet';
 import {safeNpubEncode} from '../../util/npub';
@@ -49,7 +50,10 @@ it('copies a nostr:note… link from the ⋯ menu (B12)', () => {
 
 describe('CommentItem — blind-comment author resolution (finding #2 last-#7-stray)', () => {
   const communityKey = mintGroupKey();
-  const token: Token = {token: Uint8Array.of(1), sig: Uint8Array.of(2)};
+  // P3 holder-bound: `token` must be the real BIP-340 pubkey of `secret` (see holderProof.ts) — a
+  // mismatched pair fails the holder-binding check and author resolution falls back to the signer.
+  const {q, Q} = newTokenKeypair();
+  const token: Token = {token: Q, sig: Uint8Array.of(2), secret: q};
 
   beforeEach(() => {
     clearAuthorCache();

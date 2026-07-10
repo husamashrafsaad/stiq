@@ -4,6 +4,7 @@ import {filterFeed, buildModeratedFeed} from './filter';
 import * as moderatorsModule from './moderators';
 import {InMemoryEventStore} from '../nostr/store';
 import {toBlindEvent, assembleBlindEvent} from '../blind/blindPost';
+import {newTokenKeypair} from '../blind/holderProof';
 import {mintGroupKey} from '../channels/groupCrypto';
 import {setActiveCommunityKey} from '../blind/communityKey';
 import {clearAuthorCache} from '../blind/identity';
@@ -139,7 +140,10 @@ describe('buildModeratedFeed', () => {
 
 describe('buildModeratedFeed — unattributable blind posts (anonymization enforcement)', () => {
   const communityKey = mintGroupKey();
-  const token: Token = {token: Uint8Array.of(1), sig: Uint8Array.of(2)};
+  // Real holder-bound keypair so the attributed post's signer pubkey (== hex(Q)) matches its
+  // attribution binding and decrypts back to the author (P3).
+  const {q: tokenSecret, Q: tokenPub} = newTokenKeypair();
+  const token: Token = {token: tokenPub, sig: Uint8Array.of(2), secret: tokenSecret};
   const authorSk = generateSecretKey();
 
   afterEach(() => {
@@ -159,10 +163,14 @@ describe('buildModeratedFeed — unattributable blind posts (anonymization enfor
       communityKey,
       {name: 'alice'},
     );
+    // A DISTINCT token — real blind posts each spend their own fresh token; reusing one Q across two
+    // posts is itself a P4 double-spend (now hidden by the detector), which would confound this test's
+    // subject (the unattributable-attribution filter). This post is unattributable because its
+    // attribution is 'garbage', not because of any token collision.
+    const kp2 = newTokenKeypair();
     const unattr = assembleBlindEvent(
       {kind: 1, created_at: 100, tags: [], content: 'spoof'},
-      [token],
-      generateSecretKey(),
+      [{token: kp2.Q, sig: Uint8Array.of(2), secret: kp2.q}],
       'garbage',
     );
     store.save(plain);
@@ -179,15 +187,78 @@ describe('buildModeratedFeed — unattributable blind posts (anonymization enfor
     clearAuthorCache();
     setActiveCommunityKey(null);
     const store = new InMemoryEventStore();
-    const unattr = assembleBlindEvent(
-      {kind: 1, created_at: 100, tags: [], content: 'spoof'},
-      [token],
-      generateSecretKey(),
-      'garbage',
-    );
+    const unattr = assembleBlindEvent({kind: 1, created_at: 100, tags: [], content: 'spoof'}, [token], 'garbage');
     store.save(unattr);
     const {visible} = buildModeratedFeed(store, mods);
     expect(visible.map(p => p.id)).toContain(unattr.id);
+  });
+});
+
+describe('buildModeratedFeed — P4 holder double-spend', () => {
+  // A tiny helper for a blind post spending `tokens` (tokens[0] becomes the signer, so its pubkey ==
+  // hex(Q0)). The community key is deliberately UNLOADED for these tests so isUnattributedBlindPost
+  // defers (returns false) and the ONLY thing that can drop a post is the double-spend detector —
+  // isolating the P4 filter from the anonymization-enforcement filter that runs just before it.
+  function blindNote(tokens: Token[], createdAt: number, content: string): Event {
+    return assembleBlindEvent({kind: 1, created_at: createdAt, tags: [], content}, tokens, 'attr');
+  }
+  const mkToken = (): Token => {
+    const {q, Q} = newTokenKeypair();
+    return {token: Q, sig: Uint8Array.of(1), secret: q};
+  };
+
+  beforeEach(() => {
+    clearAuthorCache();
+    setActiveCommunityKey(null); // defer attribution judging so only the double-spend filter acts
+  });
+  afterEach(() => {
+    clearAuthorCache();
+    setActiveCommunityKey(null);
+  });
+
+  it('drops the double-spend loser and keeps the winner (reused signing token 0)', () => {
+    // Both notes are signed by the SAME token 0 (q0), so both carry event.pubkey == hex(Q0) and both
+    // VALIDLY spend token 0 — a holder reusing one token across two distinct posts. The blind-post
+    // timestamp fuzz quantizes to 180s buckets, so created_at 100 (→ ≤100) is deterministically
+    // earlier than 100000 (→ ≥99900): the earlier note wins, the later one is the dropped loser.
+    const token = mkToken();
+    const winner = blindNote([token], 100, 'first');
+    const loser = blindNote([token], 100000, 'second');
+    const store = new InMemoryEventStore();
+    store.save(winner);
+    store.save(loser);
+    const ids = buildModeratedFeed(store, mods).visible.map(p => p.id);
+    expect(ids).toContain(winner.id);
+    expect(ids).not.toContain(loser.id);
+  });
+
+  it('detects a double-spend of a SECONDARY (holder-proof) token across distinct-key posts', () => {
+    // The realistic reuse: two posts signed by DIFFERENT throwaway keys (distinct token 0) that each
+    // also spend the SAME token at index 1, carrying a fresh holder proof bound to their own pubkey.
+    // Only the shared secondary token collides — this exercises the cryptographic spend-proof path
+    // (safeVerifySpend), not just the pubkey==Q0 check — and the later post is dropped.
+    const shared = mkToken();
+    const winner = blindNote([mkToken(), shared], 100, 'a');
+    const loser = blindNote([mkToken(), shared], 100000, 'b');
+    const store = new InMemoryEventStore();
+    store.save(winner);
+    store.save(loser);
+    const ids = buildModeratedFeed(store, mods).visible.map(p => p.id);
+    expect(ids).toContain(winner.id);
+    expect(ids).not.toContain(loser.id);
+  });
+
+  it('keeps two posts that each spend a DISTINCT token (no collision)', () => {
+    // Control: no token is reused, so detectDoubleSpends finds no conflict and BOTH posts stay — the
+    // detector never hides an honest single spend.
+    const p1 = blindNote([mkToken()], 100, 'one');
+    const p2 = blindNote([mkToken()], 100000, 'two');
+    const store = new InMemoryEventStore();
+    store.save(p1);
+    store.save(p2);
+    const ids = buildModeratedFeed(store, mods).visible.map(p => p.id);
+    expect(ids).toContain(p1.id);
+    expect(ids).toContain(p2.id);
   });
 });
 

@@ -13,10 +13,16 @@ jest.mock('@react-native-async-storage/async-storage', () =>
 // @notifee/react-native: no native module in Jest; stub to a no-op.
 jest.mock('@notifee/react-native', () => ({
   __esModule: true,
+  EventType: {DISMISSED: 0, PRESS: 1, ACTION_PRESS: 2, DELIVERED: 3},
   default: {
     createChannel: jest.fn(() => Promise.resolve()),
     displayNotification: jest.fn(() => Promise.resolve('')),
     requestPermission: jest.fn(() => Promise.resolve({authorizationStatus: 1})),
+    // Tap-routing surface (App.tsx registers these when notifee is present).
+    // onForegroundEvent returns an unsubscribe fn — the app pushes it to cleanups.
+    onForegroundEvent: jest.fn(() => () => {}),
+    onBackgroundEvent: jest.fn(),
+    getInitialNotification: jest.fn(() => Promise.resolve(null)),
   },
 }));
 

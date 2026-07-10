@@ -21,6 +21,7 @@ import {
   loadContentKeys,
 } from './contentKey';
 import {mintGroupKey, encryptForSpace} from '../channels/groupCrypto';
+import {newTokenKeypair} from './holderProof';
 import {EpochWallet, type MintToken, type Token} from './wallet';
 import type {SecureStorage, UnsignedEvent} from '../keys/keystore';
 
@@ -47,8 +48,11 @@ const deps: BlindSignerDeps = {
 
 async function walletWith(n: number): Promise<EpochWallet> {
   const w = new EpochWallet(new Mem());
-  let i = 0;
-  const mint: MintToken = async (): Promise<Token> => ({token: Uint8Array.of(i++), sig: Uint8Array.of(9)});
+  // Real holder-bound keypairs: the BlindSigner signs the (sealed) post with token 0's secret (P3).
+  const mint: MintToken = async (): Promise<Token> => {
+    const {q, Q} = newTokenKeypair();
+    return {token: Q, sig: Uint8Array.of(9), secret: q};
+  };
   if (n > 0) await w.draw(1, n, mint);
   return w;
 }

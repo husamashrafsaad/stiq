@@ -89,6 +89,62 @@ export function getActiveOnionAuth(): OnionAuth | null {
   return _activeOnionAuth;
 }
 
+/**
+ * Derive the reach credential SET for every mirror of a community (P2 §1.7 multi-relay client
+ * transport). Each mirror can carry its own onion host + auth key (or none, for a public onion);
+ * this maps deriveOnionAuth over the list, drops entries with no resolvable credential, and
+ * de-dups by onion host (first occurrence wins) so a mirror list that repeats a host under two
+ * URLs — or shares the community's one auth keypair across every mirror, the common case — never
+ * produces duplicate `<host>.auth_private` writes. Pure.
+ */
+export function deriveOnionAuthSet(
+  mirrors: readonly {url: string; onionAuthKey?: string | null}[],
+): OnionAuth[] {
+  const seen = new Set<string>();
+  const out: OnionAuth[] = [];
+  for (const m of mirrors) {
+    const auth = deriveOnionAuth(m.url, m.onionAuthKey ?? undefined);
+    if (!auth) continue;
+    if (seen.has(auth.onionHost)) continue;
+    seen.add(auth.onionHost);
+    out.push(auth);
+  }
+  return out;
+}
+
+// In-memory EXTRA reach credentials — every SECONDARY mirror's auth beyond the primary
+// (`_activeOnionAuth` above stays the primary-only slot so single-mirror behaviour is
+// byte-identical). Set on community (re)activation alongside `setActiveOnionAuth`. Inert until a
+// caller wires `resolveOnionAuthExtra` into the Tor manager (P2 SC).
+let _activeOnionAuthExtra: OnionAuth[] = [];
+
+/** Publish the active community's SECONDARY-mirror reach credentials (or [] to clear). */
+export function setActiveOnionAuthExtra(list: OnionAuth[]): void {
+  _activeOnionAuthExtra = list;
+}
+
+/** The active community's secondary-mirror reach credentials (empty when none/public). */
+export function getActiveOnionAuthExtra(): OnionAuth[] {
+  return _activeOnionAuthExtra;
+}
+
+/**
+ * Whether two reach-credential sets are equal. Order-sensitive is fine: both operands are produced by
+ * the deterministic {@link deriveOnionAuthSet}, so the same effective mirror list always yields the
+ * same order. Used to decide whether a durable `stiq:mirrors` update actually CHANGED the daemon's
+ * required onion-auth set (a Tor restart is only worth triggering when it did — Tor reads
+ * ClientOnionAuthDir at startup, so a new auth-gated mirror needs the daemon to boot with its key). Pure.
+ */
+export function sameOnionAuthSet(a: readonly OnionAuth[], b: readonly OnionAuth[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]!.onionHost !== b[i]!.onionHost || a[i]!.privKeyBase32 !== b[i]!.privKeyBase32) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** The client-auth filename Tor expects inside ClientOnionAuthDir for this onion host. */
 export function authPrivateFileName(onionHost: string): string {
   return `${onionHost}.auth_private`;

@@ -9,6 +9,7 @@ import type {Event} from 'nostr-tools/pure';
 import {toBlindEvent} from '../../blind/blindPost';
 import {setActiveCommunityKey} from '../../blind/communityKey';
 import {clearAuthorCache} from '../../blind/identity';
+import {newTokenKeypair} from '../../blind/holderProof';
 import {mintGroupKey} from '../../channels/groupCrypto';
 import type {Token} from '../../blind/wallet';
 
@@ -59,7 +60,10 @@ it('renders a nested thread', () => {
 
 describe('ThreadView isOp (bug #7 — resolved author, not the throwaway signer)', () => {
   const communityKey = mintGroupKey();
-  const token: Token = {token: Uint8Array.of(1), sig: Uint8Array.of(2)};
+  // P3 holder-bound: `token` must be the real BIP-340 pubkey of `secret` (see holderProof.ts) — a
+  // mismatched pair fails the holder-binding check and author resolution falls back to the signer.
+  const {q, Q} = newTokenKeypair();
+  const token: Token = {token: Q, sig: Uint8Array.of(2), secret: q};
 
   beforeEach(() => {
     clearAuthorCache();

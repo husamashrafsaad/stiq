@@ -1,23 +1,25 @@
 /**
  * blindPost — turn a content event into a relay-blind post.
  *
- * Given the unsigned content (note/comment/article/…), one spent token, and the author's real
- * key, this signs the event with a FRESH throwaway key and attaches the anti-spam token plus an
- * encrypted attribution tag. The relay sees a throwaway signer + a valid token; only community
- * members can decrypt who wrote it.
+ * Given the unsigned content (note/comment/article/…), one or more spent tokens, and the author's
+ * real key, this signs the event with the FIRST spent token's own secret (P3 holder-bound tokens —
+ * see ./holderProof) and attaches the anti-spam token(s) plus an encrypted attribution tag. The
+ * relay sees a token-bound signer + valid token(s); only community members can decrypt who wrote it.
  *
  * PURE module. The caller supplies the real secret key (under the keystore guard) and the
  * community key, exactly as dm.ts is handed the sender key.
  */
-import {finalizeEvent, generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
+import {finalizeEvent, type Event} from 'nostr-tools/pure';
 import type {UnsignedEvent} from '../keys/keystore';
 import {bytesToBase64} from '../util/base64';
+import {bytesToHex} from '../util/hex';
 import {randomBytes} from '../util/random';
 import {decryptForSpace} from '../channels/groupCrypto';
 import {buildAttribution, parseAttribution, type Attribution, type AttributionMeta} from './attribution';
 import {getContentEpochKey, hasContentEpochKey} from './contentKey';
+import {spendProof} from './holderProof';
 import type {Token} from './wallet';
-import {TAG_ATTR, TAG_SIG, TAG_TOKEN, TAG_ENC, ENC_NIP44, TAG_KE} from './protocol';
+import {TAG_ATTR, TAG_SIG, TAG_TOKEN, TAG_SPEND, TAG_ENC, ENC_NIP44, TAG_KE} from './protocol';
 
 /**
  * Coarse-bucket + CSPRNG jitter for a blind post's created_at (audit #48).
@@ -56,28 +58,43 @@ function fuzzBlindCreatedAt(nowSeconds: number): number {
 }
 
 /**
- * Assemble a signed blind post from already-built parts: the caller's throwaway key, the N spent
- * tokens, and the pre-built encrypted attribution. PURE and key-free (it takes no long-lived secret),
- * so it can run OUTSIDE the keystore guard — the attribution, which does need the real key, is built
- * by the caller first (see BlindSigner, which must build `attr` before pricing the event so it can
- * count the attr's bytes toward the weight-priced token cost). Emits one stiq_token/stiq_sig pair per
- * spent token; a weight-priced post carries several, a plain note carries one.
+ * Assemble a signed blind post from already-built parts: the N spent tokens (P3 holder-bound —
+ * each carries its own secret `q`) and the pre-built encrypted attribution. PURE (it takes no
+ * long-lived author secret), so it can run OUTSIDE the keystore guard — the attribution, which
+ * does need the real key, is built by the caller first (see BlindSigner, which must build `attr`
+ * before pricing the event so it can count the attr's bytes toward the weight-priced token cost).
+ *
+ * P3: the event is signed with `tokens[0].secret` (q0), so `event.pubkey === hex(tokens[0].token)`
+ * (Q0) — token 0's holder proof IS the event's own BIP-340 signature, already verified by the
+ * relay's signature hook, so it carries NO `stiq_spend` tag. A single-token post is therefore
+ * WIRE-IDENTICAL to today. Each additional token i>=1 carries exactly one positional
+ * `['stiq_spend', base64(sig_i)]`, `sig_i = spendProof(tokens[i].secret, hex(Q0))`, emitted in
+ * token order AFTER all the stiq_token/stiq_sig pairs and BEFORE stiq_attr (see ./holderProof).
  *
  * @param unsigned the content event to post (kind/content/tags preserved)
- * @param tokens the tokens spent from the wallet (>= the event's weight-priced cost)
- * @param throwaway the fresh per-post key the event is signed by
- * @param attr the encrypted stiq_attr attribution (built from the real key by the caller)
+ * @param tokens the tokens spent from the wallet (>= the event's weight-priced cost); tokens[0]
+ *   becomes the event's signer
+ * @param attr the encrypted stiq_attr attribution (built from the real key by the caller, bound to
+ *   hex(tokens[0].token))
  */
-export function assembleBlindEvent(
-  unsigned: UnsignedEvent,
-  tokens: readonly Token[],
-  throwaway: Uint8Array,
-  attr: string,
-): Event {
+export function assembleBlindEvent(unsigned: UnsignedEvent, tokens: readonly Token[], attr: string): Event {
+  if (tokens.length === 0) {
+    throw new Error('assembleBlindEvent requires at least one spent token');
+  }
+  const token0 = tokens[0]!;
+  const q0 = token0.secret;
+  const eventPubkeyHex = bytesToHex(token0.token);
+
   const tags: string[][] = [...unsigned.tags];
   for (const t of tokens) {
     tags.push([TAG_TOKEN, bytesToBase64(t.token)]);
     tags.push([TAG_SIG, bytesToBase64(t.sig)]);
+  }
+  // Holder proofs for every token beyond the first, in token order (positional — the relay pairs
+  // stiq_spend[i-1] with token i). Token 0 needs none: signing the event with q0 already proves it.
+  for (let i = 1; i < tokens.length; i++) {
+    const proof = spendProof(tokens[i]!.secret, eventPubkeyHex);
+    tags.push([TAG_SPEND, bytesToBase64(proof)]);
   }
   tags.push([TAG_ATTR, attr]);
   // Fuzz the timestamp so a blind post never carries the exact posting second (audit #48). Applies
@@ -90,16 +107,16 @@ export function assembleBlindEvent(
       tags,
       content: unsigned.content,
     },
-    throwaway,
+    q0,
   );
 }
 
 /**
- * Convenience wrapper: generate a throwaway key, build the attribution from the real key, and
+ * Convenience wrapper: build the attribution bound to token 0's pubkey from the real key, and
  * assemble a blind post spending `tokens`. Used by the single-token path and tests.
  *
  * @param unsigned the content event to post (its kind/content/tags are preserved)
- * @param tokens the tokens spent from the wallet
+ * @param tokens the tokens spent from the wallet; tokens[0] becomes the event's signer
  * @param realSecretKey the author's long-lived key (signs only the encrypted attestation)
  * @param communityKey the shared community key the attribution is encrypted under
  * @param meta optional display name + gradient to embed for member-side rendering
@@ -111,9 +128,12 @@ export function toBlindEvent(
   communityKey: Uint8Array,
   meta: AttributionMeta = {},
 ): Event {
-  const throwaway = generateSecretKey();
-  const attr = buildAttribution(realSecretKey, getPublicKey(throwaway), communityKey, meta);
-  return assembleBlindEvent(unsigned, tokens, throwaway, attr);
+  if (tokens.length === 0) {
+    throw new Error('toBlindEvent requires at least one spent token');
+  }
+  const eventPubkeyHex = bytesToHex(tokens[0]!.token);
+  const attr = buildAttribution(realSecretKey, eventPubkeyHex, communityKey, meta);
+  return assembleBlindEvent(unsigned, tokens, attr);
 }
 
 /** True if `event` is a blind post (carries an anti-spam token). */

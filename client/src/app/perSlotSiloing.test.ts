@@ -17,6 +17,7 @@ import {Enrollment, type Session} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
 import {CommunityStore, communityId, type EnrolledCommunity} from '../communities/communityStore';
 import {EpochWallet, walletKeyFingerprint} from '../blind/wallet';
+import {newTokenKeypair} from '../blind/holderProof';
 import {outboxKey, groupsJoinedKey, spacesEncryptedKey, pictureSpendKey} from './workspaceKeys';
 import {DEFAULT_TAG_POLICY, type TagPolicy} from '../feed/tagPolicy';
 import {DEFAULT_LABELS} from '../feed/labels';
@@ -69,7 +70,14 @@ function newSiloRuntime() {
 /** Deposit `n` posting tokens into a slot's wallet, stamped under the shared issuer fingerprint. */
 async function seedWallet(secure: InMemorySecureStorage, slotId: string, n: number): Promise<void> {
   const wallet = new EpochWallet(secure, slotId, ISSUER_FP);
-  await wallet.add(0, Array.from({length: n}, () => ({token: new Uint8Array(32), sig: new Uint8Array(32)})));
+  // Real holder-bound keypairs (P3): these tokens are spent + posted blind by the runtime.
+  await wallet.add(
+    0,
+    Array.from({length: n}, () => {
+      const {q, Q} = newTokenKeypair();
+      return {token: Q, sig: new Uint8Array(32), secret: q};
+    }),
+  );
 }
 
 /** Read the runtime's private CommunityStore (to seed a community's organizer config directly). */

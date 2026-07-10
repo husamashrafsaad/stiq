@@ -20,6 +20,7 @@ import {Enrollment, type Session} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
 import {communityId} from '../communities/communityStore';
 import {EpochWallet, walletKeyFingerprint} from '../blind/wallet';
+import {newTokenKeypair} from '../blind/holderProof';
 import {getActiveCommunityKey as moduleActiveKey} from '../blind/communityKey';
 import type {Community} from '../onboarding/community';
 import type {TagPolicy} from '../feed/tagPolicy';
@@ -114,7 +115,11 @@ async function slotIdFor(secure: InMemorySecureStorage, relayUrl: string): Promi
 /** Seed a community's wallet (namespaced by its ACCOUNT slot after the per-account silo split). */
 async function seedWalletFor(secure: InMemorySecureStorage, relayUrl: string, n = 5): Promise<void> {
   const wallet = new EpochWallet(secure, await slotIdFor(secure, relayUrl), ISSUER_FP);
-  const tokens = Array.from({length: n}, () => ({token: new Uint8Array(32), sig: new Uint8Array(32)}));
+  // Real holder-bound keypairs (P3): these tokens are spent + posted blind by the runtime.
+  const tokens = Array.from({length: n}, () => {
+    const {q, Q} = newTokenKeypair();
+    return {token: Q, sig: new Uint8Array(32), secret: q};
+  });
   await wallet.add(0, tokens);
 }
 
@@ -279,7 +284,8 @@ describe('empty wallet never blocks a post — transparent on-demand token draw'
       drawCalls++;
       // Mimic the host topping up the ACTIVE account's wallet over Tor (stamped under the issuer key).
       const sid = (await new KeyRing(secure).getActiveSlotId()) ?? communityId(RELAY_A);
-      await new EpochWallet(secure, sid, ISSUER_FP).add(0, [{token: new Uint8Array(32), sig: new Uint8Array(32)}]);
+      const {q, Q} = newTokenKeypair();
+      await new EpochWallet(secure, sid, ISSUER_FP).add(0, [{token: Q, sig: new Uint8Array(32), secret: q}]);
       return true;
     });
     await runtime.init();
@@ -301,7 +307,8 @@ describe('empty wallet never blocks a post — transparent on-demand token draw'
     const {runtime, published} = runtimeWithDraw(secure => async () => {
       drawCalls++;
       const sid = (await new KeyRing(secure).getActiveSlotId()) ?? communityId(RELAY_A);
-      await new EpochWallet(secure, sid, ISSUER_FP).add(0, [{token: new Uint8Array(32), sig: new Uint8Array(32)}]);
+      const {q, Q} = newTokenKeypair();
+      await new EpochWallet(secure, sid, ISSUER_FP).add(0, [{token: Q, sig: new Uint8Array(32), secret: q}]);
       return true;
     });
     await runtime.init();

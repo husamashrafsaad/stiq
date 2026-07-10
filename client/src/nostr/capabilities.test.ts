@@ -35,6 +35,7 @@ describe('parseRelayCapabilities', () => {
       contentEncryption: true,
     });
     expect(caps.purposeKeyFingerprints).toEqual({posting: 'aaa', binding: 'bbb', read: 'ccc'});
+    expect(caps.issuerKeys).toEqual({});
     expect(caps.allowedKinds).toEqual([1, 7, 1111]);
     expect(caps.limitation).toEqual({maxContentLength: 8000, maxEventTags: 100, maxLimit: 500});
     expect(caps.supportedNips).toEqual([1, 11, 29, 77]);
@@ -65,6 +66,7 @@ describe('parseRelayCapabilities', () => {
     // C7 read meter ships dark: absent block → contentEncryption false (subsystem inert).
     expect(caps.enforcedFlags.contentEncryption).toBe(false);
     expect(caps.purposeKeyFingerprints).toEqual({});
+    expect(caps.issuerKeys).toEqual({});
     expect(caps.allowedKinds).toEqual(def.allowedKinds);
     // supported_nips WAS advertised (and omits 29) → honoured over the constant.
     expect(caps.supportedNips).toEqual([1, 11]);
@@ -121,6 +123,47 @@ describe('parseRelayCapabilities', () => {
       expect(() => parseRelayCapabilities(bad)).not.toThrow();
       expect(parseRelayCapabilities(bad)).toEqual(defaultRelayCapabilities());
     }
+  });
+
+  describe('issuer_keys (post-connect fetch substrate for join-code v2 deferred ik)', () => {
+    it('parses the full issuer_keys block', () => {
+      const caps = parseRelayCapabilities({
+        'stiq-capabilities': {
+          issuer_keys: {enroll: 'ENROLLKEYB64', posting: 'POSTKEYB64', read: 'READKEYB64'},
+        },
+      });
+      expect(caps.issuerKeys).toEqual({enroll: 'ENROLLKEYB64', posting: 'POSTKEYB64', read: 'READKEYB64'});
+    });
+
+    it('defaults to {} when the block is absent', () => {
+      expect(parseRelayCapabilities({}).issuerKeys).toEqual({});
+      expect(defaultRelayCapabilities().issuerKeys).toEqual({});
+    });
+
+    it('maps an empty-string purpose key ("no such key") to undefined, not ""', () => {
+      const caps = parseRelayCapabilities({
+        'stiq-capabilities': {issuer_keys: {enroll: 'ENROLLKEYB64', posting: '', read: ''}},
+      });
+      expect(caps.issuerKeys.enroll).toBe('ENROLLKEYB64');
+      expect(caps.issuerKeys.posting).toBeUndefined();
+      expect(caps.issuerKeys.read).toBeUndefined();
+    });
+
+    it('does not throw and degrades to {} on a malformed issuer_keys value', () => {
+      expect(() => parseRelayCapabilities({'stiq-capabilities': {issuer_keys: 'nope'}})).not.toThrow();
+      expect(parseRelayCapabilities({'stiq-capabilities': {issuer_keys: [1, 2]}}).issuerKeys).toEqual({});
+    });
+
+    it('leaves issuer_key_fingerprints parsing untouched alongside the new issuer_keys block', () => {
+      const caps = parseRelayCapabilities({
+        'stiq-capabilities': {
+          issuer_key_fingerprints: {posting: ['sha256:abc']},
+          issuer_keys: {enroll: 'ENROLLKEYB64'},
+        },
+      });
+      expect(caps.purposeKeyFingerprints.posting).toBe('abc');
+      expect(caps.issuerKeys.enroll).toBe('ENROLLKEYB64');
+    });
   });
 
   describe('C7 content-encryption read-meter flag (SHIPS DARK)', () => {

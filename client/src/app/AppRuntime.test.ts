@@ -64,12 +64,21 @@ import {buildIdentityBeacon, encodeProfilePayload, D_IDENTITY_BEACON, D_IDENTITY
 import {toBlindEvent} from '../blind/blindPost';
 import {decodeCommunityKey, setActiveCommunityKey} from '../blind/communityKey';
 import {clearAuthorCache} from '../blind/identity';
+import {newTokenKeypair} from '../blind/holderProof';
 import {EpochWallet, walletKeyFingerprint, type Token} from '../blind/wallet';
 import * as drawExchange from '../blind/drawExchange';
 import {BlindTokensExhausted} from '../blind/blindSigner';
 
 const identityHash = async (d: Uint8Array) => d;
 const community = {relayUrl: `ws://${'a'.repeat(56)}.onion`, issuerPublicKey: 'aXNz'};
+
+/** A fresh holder-bound token fixture: a real BIP-340 keypair (Q = the wire token, q = the secret)
+ *  — P3 requires `token` to be the actual schnorr pubkey of `secret` (see holderProof.ts), or the
+ *  holder-binding check rejects the attribution and author resolution falls back to the signer. */
+function makeToken(): Token {
+  const {q, Q} = newTokenKeypair();
+  return {token: Q, sig: new Uint8Array(32), secret: q};
+}
 
 async function makeSession(): Promise<Session> {
   const {enrollment} = await Enrollment.begin(community, new MockBlindRsa(), 'STIQ-TEST-0001');
@@ -1261,7 +1270,7 @@ describe('AppRuntime.getProfile — resolved-feed posts + ideaCount (#8)', () =>
     const authorSk = generateSecretKey();
     const authorPk = getPublicKey(authorSk);
     const ck = decodeCommunityKey(CK)!;
-    const token: Token = {token: new Uint8Array(32), sig: new Uint8Array(32)};
+    const token: Token = makeToken();
 
     // Throwaway-signed: event.pubkey is NEITHER authorPk nor anything derivable from it. Only the
     // encrypted stiq_attr attribution (decrypted via resolveAuthorPubkey) recovers the real author.
@@ -1722,7 +1731,7 @@ describe('AppRuntime publish durability — token-exhaustion compose recovery (F
     // wallet — this is the moment a real host would call it on reconnect/foreground.
     jest.spyOn(drawExchange, 'runTokenDraw').mockResolvedValue({
       ok: true,
-      tokens: [{token: new Uint8Array(32), sig: new Uint8Array(32)}],
+      tokens: [makeToken()],
     });
     const draw = await runtime.drawTokens(() => ({}) as never);
     expect(draw.ok).toBe(true);
@@ -1768,7 +1777,7 @@ describe('AppRuntime publish durability — token-exhaustion compose recovery (F
     // read-through-on-miss doc). Nothing drains yet — no connect has happened.
     const sid = (await new KeyRing(secure).getActiveSlotId()) ?? communityId(community.relayUrl);
     await new EpochWallet(secure, sid, walletKeyFingerprint(community.issuerPublicKey)).add(0, [
-      {token: new Uint8Array(32), sig: new Uint8Array(32)},
+      makeToken(),
     ]);
     expect(published.some(e => e.content?.includes('queued for reconnect'))).toBe(false);
 
@@ -1855,7 +1864,7 @@ describe('AppRuntime publish durability — a queued post never crosses communit
     const sid = (await new KeyRing(secure).getActiveSlotId()) ?? communityId(fallbackRelay);
     await new EpochWallet(secure, sid, ISSUER_FP).add(
       0,
-      Array.from({length: n}, () => ({token: new Uint8Array(32), sig: new Uint8Array(32)})),
+      Array.from({length: n}, () => makeToken()),
     );
   }
 

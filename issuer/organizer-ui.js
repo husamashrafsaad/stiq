@@ -34,18 +34,53 @@ function qrUrl(data) {
   return '/api/qr?data=' + encodeURIComponent(data);
 }
 
+// ── Expiry (feature 4) ────────────────────────────────────────────────────────
+// Advisory-only client-side helper: computes the ISO `expiresAt` sent to the organizer, which is
+// the SOLE authoritative enforcement point (invite-issuance.mjs). The join code's optional `x`
+// field is a UX hint for the app, never itself enforced.
+
+/** Show/hide the paired custom-date input when "Custom date…" is selected. */
+function toggleExpCustom(selectId, customId) {
+  var show = document.getElementById(selectId).value === 'custom';
+  document.getElementById(customId).style.display = show ? 'inline-block' : 'none';
+}
+
+/** Duration <select> (+ optional custom <input type=date>) -> ISO string, or null for Never. */
+function computeExpiresAt(selectId, customId) {
+  var v = document.getElementById(selectId).value;
+  if (!v) return null;
+  if (v === 'custom') {
+    var d = document.getElementById(customId).value;
+    if (!d) return null;
+    var dt = new Date(d + 'T23:59:59'); // end of the chosen local day
+    return isNaN(dt.getTime()) ? null : dt.toISOString();
+  }
+  var ms = {'24h': 24 * 3600e3, '7d': 7 * 86400e3, '30d': 30 * 86400e3}[v];
+  return ms ? new Date(Date.now() + ms).toISOString() : null;
+}
+
+function fmtExpiry(expiresAt) {
+  return expiresAt ? new Date(expiresAt).toLocaleString() : 'Never';
+}
+
 // ── Join codes ──────────────────────────────────────────────────────────────────
 
 async function genJoin() {
   var errEl = document.getElementById('join-err');
   errEl.style.display = 'none';
   try {
-    var r = await fetch('/api/join', { method: 'POST' });
+    var expiresAt = computeExpiresAt('join-exp', 'join-exp-custom');
+    var r = await fetch('/api/join', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({expiresAt: expiresAt}),
+    });
     var d = await r.json();
     if (d.error) throw new Error(d.error);
     document.getElementById('new-join-text').textContent = d.joinCode;
     // Encode the deep-link form in the QR so scanning it opens the app directly.
     document.getElementById('new-join-qr').src = qrUrl(d.joinUrl);
+    document.getElementById('new-join-exp').textContent = 'Expires: ' + fmtExpiry(expiresAt);
     document.getElementById('new-join').style.display = 'block';
     loadInvites();
   } catch (e) {
@@ -60,11 +95,17 @@ async function genInvite() {
   var errEl = document.getElementById('inv-err');
   errEl.style.display = 'none';
   try {
-    var r = await fetch('/api/invite', { method: 'POST' });
+    var expiresAt = computeExpiresAt('inv-exp', 'inv-exp-custom');
+    var r = await fetch('/api/invite', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({expiresAt: expiresAt}),
+    });
     var d = await r.json();
     if (d.error) throw new Error(d.error);
     document.getElementById('new-inv-text').textContent = d.code;
     document.getElementById('new-inv-qr').src = qrUrl(d.code);
+    document.getElementById('new-inv-exp').textContent = 'Expires: ' + fmtExpiry(expiresAt);
     document.getElementById('new-inv').style.display = 'block';
     loadInvites();
   } catch (e) {
@@ -86,26 +127,69 @@ async function loadInvites() {
   inviteJoinCodes = {};
   var rows = '';
   if (entries.length === 0) {
-    rows = '<tr><td colspan="4" style="color:var(--mu);padding:16px 8px">No invites yet.</td></tr>';
+    rows = '<tr><td colspan="5" style="color:var(--mu);padding:16px 8px">No invites yet.</td></tr>';
   } else {
+    var now = Date.now();
     for (var i = 0; i < entries.length; i++) {
       var code = entries[i][0], info = entries[i][1];
       if (info.joinCode) inviteJoinCodes[code] = info.joinCode;
-      var cls  = info.used ? 'used' : 'live';
-      var stat = info.used ? 'Used' : 'Active';
+      var expired = !info.used && info.expiresAt && now > Date.parse(info.expiresAt);
+      var cls  = info.used ? 'used' : (expired ? 'expired' : 'live');
+      var stat = info.used ? 'Used' : (expired ? 'Expired' : 'Active');
       var date = new Date(info.createdAt).toLocaleDateString();
+      var expCell = info.expiresAt ? new Date(info.expiresAt).toLocaleDateString() : 'Never';
+      var expCtl = info.used ? '' :
+        '<button class="btn ghost sm" onclick="promptInviteExpiry(\'' + esc(code) + '\')">Set…</button>' +
+        (info.expiresAt ? ' <button class="btn ghost sm" onclick="clearInviteExpiry(\'' + esc(code) + '\')">Clear</button>' : '');
       rows += '<tr>'
         + '<td class="' + cls + '">' + esc(code) + '</td>'
         + '<td class="' + cls + '">' + stat + '</td>'
         + '<td style="color:var(--mu)">' + date + '</td>'
+        + '<td style="color:var(--mu)">' + expCell + '</td>'
         + '<td style="white-space:nowrap">'
         +   '<button class="btn ghost sm" onclick="copyJoin(\'' + esc(code) + '\', this)">Copy full code</button> '
+        +   expCtl + ' '
         +   '<button class="btn danger sm" onclick="revokeInvite(\'' + esc(code) + '\')">Revoke</button>'
         + '</td>'
         + '</tr>';
     }
   }
   document.getElementById('inv-body').innerHTML = rows;
+}
+
+/** Prompt for a new expiry (days from now, blank = never) and PATCH it. */
+async function promptInviteExpiry(code) {
+  var days = window.prompt('Expire this invite in how many days from now? (blank = never)', '7');
+  if (days === null) return;
+  var expiresAt = null;
+  var n = parseFloat(days);
+  if (days.trim() !== '' && isFinite(n) && n > 0) {
+    expiresAt = new Date(Date.now() + n * 86400e3).toISOString();
+  }
+  await patchInviteExpiry(code, expiresAt);
+}
+
+async function clearInviteExpiry(code) {
+  await patchInviteExpiry(code, null);
+}
+
+async function patchInviteExpiry(code, expiresAt) {
+  var errEl = document.getElementById('inv-err');
+  if (errEl) errEl.style.display = 'none';
+  try {
+    var r = await fetch('/api/invite/' + encodeURIComponent(code), {
+      method: 'PATCH',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({expiresAt: expiresAt}),
+    });
+    if (!r.ok) {
+      var d = await r.json().catch(function () { return {}; });
+      if (errEl) { errEl.textContent = 'Could not update expiry: ' + (d.error || r.status); errEl.style.display = 'block'; }
+    }
+  } catch (e) {
+    if (errEl) { errEl.textContent = 'Could not update expiry: ' + e.message; errEl.style.display = 'block'; }
+  }
+  loadInvites();
 }
 
 // Copy the entire join code for one invite (looked up by short code to avoid escaping the long string in HTML).

@@ -1,14 +1,18 @@
 package policy
 
 import (
+	"bytes"
 	"context"
 	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
 	"sync"
 
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/nbd-wtf/go-nostr"
 
 	"github.com/stiq/relay/internal/membership"
@@ -70,8 +74,19 @@ const (
 const (
 	tagToken = "stiq_token"
 	tagSig   = "stiq_sig"
+	// tagSpend carries a P3 holder-bound-token spend proof: a positional BIP-340 signature (token
+	// i>=1, base64-standard, 64 bytes) over spendMessage(event.pubkey), proving control of that
+	// token's secret q_i without a per-token ledger. Token 0 needs none — it IS the event's own
+	// signer, already proven by RequireValidSignature (see the hook-order invariant, §2.6 of the
+	// synthesis). MUST match the client's blind/protocol.ts TAG_SPEND exactly.
+	tagSpend = "stiq_spend"
 	tagNonce = "nonce"
 )
+
+// spendDomain is the domain-separation prefix hashed into the P3 holder-bound spend-proof digest
+// (see spendMessage). MUST be byte-identical to the client's blind/protocol.ts SPEND_DOMAIN — the
+// two sides don't share a file, so this exact string is the contract between them.
+const spendDomain = "stiq-spend-v1"
 
 // RejectCodesVersion is the version of the stable machine-readable reject-code vocabulary carried
 // as a bracketed "[code]" prefix on the relay's publish-path reject reasons (see reason() and the
@@ -79,7 +94,10 @@ const (
 // client knows which code set to switch on. Bump it whenever a code is added, removed, or its
 // meaning changes. The human-readable prose after the prefix is unchanged and remains the display
 // string for a generic/legacy client.
-const RejectCodesVersion = 1
+//
+// v2 (P3): added codeHolderProofInvalid for the holder-bound-token spend-proof gate
+// (holderProofRequired).
+const RejectCodesVersion = 2
 
 // reason formats a reject reason with a stable machine-readable code prefix: "[code] prose". A new
 // client switches on the code; the existing client (and any generic Nostr client) still shows the
@@ -106,6 +124,9 @@ const (
 	codeCredentialUsed           = "credential_used"
 	codeRecordTokenError         = "record_token_error"
 	codeRecordMembershipError    = "record_membership_error"
+	// P3 holder-bound token (RejectCodesVersion 2): the positional stiq_spend proof chain failed —
+	// token 0 didn't equal event.pubkey, a proof was missing/malformed, or a schnorr verify failed.
+	codeHolderProofInvalid = "holder_proof_invalid"
 	// weight.go
 	codeTooManyTags   = "too_many_tags"
 	codeEventTooLarge = "event_too_large"
@@ -171,6 +192,12 @@ type Membership struct {
 	// deploys with zero behaviour change; flip on only once the community's clients blind-post all
 	// content (the current client already does). Guarded by mu for hot-reload.
 	blindRequired bool
+	// holderProofRequired gates the P3 holder-bound-token verification in handleBlindPost: token 0
+	// must equal event.pubkey and every further token must carry a valid positional stiq_spend
+	// proof. Ships DARK (false): a false value ignores stiq_spend tags entirely and admits pre-P3
+	// bearer-token events exactly as before (token 0 need not equal event.pubkey), so this is a
+	// deliberate, clients-first migration flip — mirrors blindRequired. Guarded by mu for hot-reload.
+	holderProofRequired bool
 }
 
 func NewMembership(issuers []*rsa.PublicKey, store membership.Store, kinds []int, minPoW, enrollPoW int) *Membership {
@@ -262,6 +289,20 @@ func (m *Membership) SetBlindRequired(v bool) {
 
 // UpdateBlindRequired is an alias used on SIGHUP hot-reload.
 func (m *Membership) UpdateBlindRequired(v bool) { m.SetBlindRequired(v) }
+
+// SetHolderProofRequired toggles the P3 holder-bound-token spend-proof gate (see the
+// holderProofRequired field doc). false (the default) ships dark: stiq_spend tags are ignored and
+// token 0 need not equal event.pubkey, so pre-P3 bearer-token clients keep working unchanged.
+// Flip true only once the community's clients mint holder-bound tokens (Q = schnorr pubkey) — a
+// deliberate, clients-first migration, mirroring SetBlindRequired. Safe at construction and reload.
+func (m *Membership) SetHolderProofRequired(v bool) {
+	m.mu.Lock()
+	m.holderProofRequired = v
+	m.mu.Unlock()
+}
+
+// UpdateHolderProofRequired is an alias used on SIGHUP hot-reload.
+func (m *Membership) UpdateHolderProofRequired(v bool) { m.SetHolderProofRequired(v) }
 
 // enrollDifficulty is the PoW required on the credential-exchange mailbox kinds. A typically
 // lower bar than DMs so a phone can mine an enrollment request in pure JS; falls back to the
@@ -427,6 +468,29 @@ func (m *Membership) handleBlindPost(event *nostr.Event) (reject bool, msg strin
 	if len(ids) < need {
 		return true, reason(codeTokenInsufficient, fmt.Sprintf("blocked: event needs %d tokens, has %d", need, len(ids)))
 	}
+	// Bound the number of stiq_spend tags UNCONDITIONALLY — even in dark mode where the full holder
+	// proof below is skipped. stiq_spend tags are weight-exempt (weight.go chargeableSize), so an
+	// unbounded count is a free, unpriced payload channel: a member with one token could pad
+	// max_event_bytes of junk into stiq_spend tags for a TokenCost of 1, defeating weight-pricing.
+	// Count RAW tags by name (spendTagCount), NOT decoded proofs — weight exemption keys on the tag
+	// NAME, so undecodable-base64 padding is weight-exempt too and must be bounded here. A conformant
+	// client emits at most one proof per token beyond token 0; a pre-P3 bearer client emits zero
+	// (still passes). Excess ⇒ reject, independent of holderProofRequired.
+	if spendTagCount(event) > len(creds)-1 {
+		return true, reason(codeHolderProofInvalid, "blocked: too many holder proofs")
+	}
+	// P3 holder-bound-token proof (ships dark, gated on holderProofRequired): runs AFTER the RSA
+	// issuer-signature loop above and BEFORE SpendAllForEvent below, so a failed proof never spends
+	// a token. Uses the POSITIONAL (non-deduped) creds so stiq_spend[i-1] pairs with the i-th
+	// stiq_token exactly as the client emitted them — see checkHolderProof.
+	m.mu.RLock()
+	holderProofReq := m.holderProofRequired
+	m.mu.RUnlock()
+	if holderProofReq {
+		if reject, hpMsg := m.checkHolderProof(event, creds); reject {
+			return true, hpMsg
+		}
+	}
 	// Spend exactly `need` distinct tokens, all-or-nothing, and bind them to this event ID. A retry
 	// of the exact signed event is idempotent (important when the OK frame is lost after admission);
 	// a different event reusing any token is rejected. Extra tokens beyond `need` stay unspent.
@@ -469,6 +533,100 @@ func extractCredentials(event *nostr.Event) []membership.Credential {
 		creds = append(creds, membership.Credential{Token: tokens[i], Signature: sigs[i]})
 	}
 	return creds
+}
+
+// extractSpendProofs returns every stiq_spend proof carried by the event, in tag order — a
+// weight-priced holder-bound post carries N-1 proofs (one per token after token 0). Mirrors the
+// extractCredentials decode-and-skip idiom: an undecodable base64 entry is silently dropped rather
+// than aborting, so the positional pairing check below simply fails closed on it.
+func extractSpendProofs(event *nostr.Event) [][]byte {
+	var proofs [][]byte
+	for _, tag := range event.Tags {
+		if len(tag) < 2 || tag[0] != tagSpend {
+			continue
+		}
+		if b, err := base64.StdEncoding.DecodeString(tag[1]); err == nil {
+			proofs = append(proofs, b)
+		}
+	}
+	return proofs
+}
+
+// spendTagCount counts EVERY stiq_spend tag by NAME — including undecodable-base64 ones that
+// extractSpendProofs silently drops. The weight exemption (weight.go chargeableSize) keys on the tag
+// name, so the free-byte bound in handleBlindPost must too: otherwise an attacker could pad
+// garbage-base64 stiq_spend tags that are weight-exempt yet invisible to the decoded-proof count.
+func spendTagCount(event *nostr.Event) int {
+	n := 0
+	for _, tag := range event.Tags {
+		if len(tag) >= 1 && tag[0] == tagSpend {
+			n++
+		}
+	}
+	return n
+}
+
+// spendMessage computes the 32-byte digest a P3 holder-bound spend proof (token i>=1) signs:
+// sha256(spendDomain || evPub), where evPub is the 32 RAW bytes of event.pubkey (NOT hex). Bound to
+// the event's own pubkey (fixed before any stiq_spend tag exists), never event.id, avoiding a
+// tag-in-preimage circularity. MUST be byte-identical to the client's blind/holderProof.ts
+// spendMessage — see the shared spend-message contract (both sides independently compute this;
+// they share no file).
+func spendMessage(evPub []byte) [32]byte {
+	return sha256.Sum256(append([]byte(spendDomain), evPub...))
+}
+
+// checkHolderProof verifies the P3 positional holder-bound-token proof chain for a blind post.
+// creds is the FULL positional (non-deduped) credential list from extractCredentials, in the exact
+// tag order the client emitted stiq_token/stiq_sig pairs — pairing must use this, not the
+// de-duplicated `distinct` slice, or a legitimate proof would land on the wrong token.
+//
+//   - Token 0 (creds[0]) MUST equal event.pubkey (raw bytes): this is the event's own signer, so its
+//     holder-proof is the event's own BIP-340 signature, already verified by RequireValidSignature —
+//     which the hook-order regression test pins as running BEFORE membership, so this shortcut can
+//     never be forged by an invalid-signature event reaching here (crypto red-team mustFix #3).
+//   - Each further token i>=1 must carry a stiq_spend proof at proofs[i-1] that verifies over
+//     spendMessage(event.pubkey) under that token's x-only pubkey.
+//
+// O(n): one schnorr verify per token beyond the first — deliberately NOT an any-proof-matches-
+// any-token search, which would be a pre-ratelimit CPU-DoS (crypto red-team mustFix #2).
+func (m *Membership) checkHolderProof(event *nostr.Event, creds []membership.Credential) (reject bool, msg string) {
+	proofs := extractSpendProofs(event)
+	if len(creds) > maxTokenPairsPerEvent || len(proofs) > maxTokenPairsPerEvent {
+		return true, reason(codeHolderProofInvalid, "blocked: too many holder proofs")
+	}
+	// A conformant client emits EXACTLY one stiq_spend per token i>=1 (single-token posts carry
+	// none). Requiring strict equality closes a free-byte channel: stiq_spend tags are weight-exempt
+	// (weight.go), so extra/unpaired proofs would otherwise be unpriced, unverified payload.
+	if len(proofs) != len(creds)-1 {
+		return true, reason(codeHolderProofInvalid, "blocked: holder proof count mismatch")
+	}
+	evPub, err := hex.DecodeString(event.PubKey)
+	if err != nil || len(evPub) != 32 {
+		return true, reason(codeHolderProofInvalid, "blocked: malformed event pubkey")
+	}
+	digest := spendMessage(evPub)
+	for i, cred := range creds {
+		if i == 0 {
+			// Token 0 must BE the event's own signer — proven for free by RequireValidSignature.
+			if !bytes.Equal(cred.Token, evPub) {
+				return true, reason(codeHolderProofInvalid, "blocked: token 0 must sign the event")
+			}
+			continue
+		}
+		if i-1 >= len(proofs) {
+			return true, reason(codeHolderProofInvalid, "blocked: missing holder proof")
+		}
+		pub, err := schnorr.ParsePubKey(cred.Token)
+		if err != nil {
+			return true, reason(codeHolderProofInvalid, "blocked: invalid token holder pubkey")
+		}
+		sig, err := schnorr.ParseSignature(proofs[i-1])
+		if err != nil || !sig.Verify(digest[:], pub) {
+			return true, reason(codeHolderProofInvalid, "blocked: invalid token holder proof")
+		}
+	}
+	return false, ""
 }
 
 // hasToken reports whether the event carries a per-post anti-spam token tag. The kind-9011
