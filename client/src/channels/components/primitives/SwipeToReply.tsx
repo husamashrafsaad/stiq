@@ -1,17 +1,25 @@
 /**
  * SwipeToReply — wrap a message row to make it swipe-to-reply, Telegram-style.
  *
- * Dragging the row to the RIGHT past a small threshold reveals a ↩ glyph in the left gutter and,
- * on release, fires `onReply()`. The row springs back either way. Built on the RN `PanResponder`
- * (no gesture-handler dependency): it only claims the gesture once movement is clearly horizontal,
- * so the surrounding vertical scroll keeps working.
+ * Dragging anywhere in the row to the RIGHT past a small threshold reveals a ↩ glyph in the left
+ * gutter and, on release, fires `onReply()`. The row springs back either way. Built on the RN
+ * `PanResponder` (no gesture-handler dependency). The whole row is the hit target (full width,
+ * including the empty space beside the bubble), and a clearly-horizontal drag is claimed even in
+ * the capture phase — so a swipe that starts ON the bubble (over the ⋯/reaction chips) still
+ * triggers a reply — while a tap or a vertical scroll is left untouched. Works identically whether
+ * the soft keyboard is up or down (the transcript list sets keyboardShouldPersistTaps="handled").
  */
 import React, {useRef} from 'react';
 import {Animated, PanResponder, StyleSheet, Text, View} from 'react-native';
 import {colors} from '../../tokens';
 
-const TRIGGER = 56; // px of pull that commits the reply
-const MAX_PULL = 80; // px the row can travel
+const TRIGGER = 40; // px of pull that commits the reply (forgiving — a short flick is enough)
+const MAX_PULL = 88; // px the row can travel
+// A drag is "clearly horizontal" once it moves this many px sideways while staying dominantly
+// horizontal. Used both to start the pan in the empty gutter and to CAPTURE it over child
+// Pressables (the bubble's ⋯ / reaction chips) so a swipe-on-the-bubble isn't swallowed by them.
+const isHorizontal = (dx: number, dy: number, min: number): boolean =>
+  dx > min && dx > Math.abs(dy) * 1.2;
 
 export function SwipeToReply({
   onReply,
@@ -28,8 +36,12 @@ export function SwipeToReply({
 
   const responder = useRef(
     PanResponder.create({
-      onMoveShouldSetPanResponder: (_e, g) =>
-        enabled && g.dx > 6 && g.dx > Math.abs(g.dy) * 1.4,
+      // Start the pan in the empty part of the row (low threshold — feels responsive).
+      onMoveShouldSetPanResponder: (_e, g) => enabled && isHorizontal(g.dx, g.dy, 4),
+      // Claim a clearly-horizontal drag in the CAPTURE phase so a swipe that begins ON the bubble
+      // (over the ⋯ button / reaction chips) still starts a reply instead of being eaten by them.
+      // The slightly higher threshold keeps taps and vertical scrolls with their normal targets.
+      onMoveShouldSetPanResponderCapture: (_e, g) => enabled && isHorizontal(g.dx, g.dy, 10),
       onPanResponderMove: (_e, g) => {
         const dx = Math.max(0, Math.min(g.dx, MAX_PULL));
         translateX.setValue(dx);
@@ -55,11 +67,12 @@ export function SwipeToReply({
   const iconScale = translateX.interpolate({inputRange: [0, TRIGGER], outputRange: [0.6, 1], extrapolate: 'clamp'});
 
   return (
-    <View>
+    <View style={s.root}>
       <Animated.View style={[s.gutter, {opacity: iconOpacity, transform: [{scale: iconScale}]}]} pointerEvents="none">
         <View style={s.iconCircle}><Text style={s.icon}>↩</Text></View>
       </Animated.View>
-      <Animated.View style={{transform: [{translateX}]}} {...responder.panHandlers}>
+      {/* Full-width pannable layer: the touch target is the whole row, not just the narrow bubble. */}
+      <Animated.View style={[s.pan, {transform: [{translateX}]}]} {...responder.panHandlers}>
         {children}
       </Animated.View>
     </View>
@@ -67,6 +80,8 @@ export function SwipeToReply({
 }
 
 const s = StyleSheet.create({
+  root: {width: '100%'},
+  pan: {width: '100%'},
   gutter: {position: 'absolute', left: 14, top: 0, bottom: 0, justifyContent: 'center'},
   iconCircle: {
     width: 30,
