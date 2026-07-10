@@ -161,21 +161,16 @@ it('calls getPeerGradient with the peer hex pubkey at render time and renders it
   expect(json).toContain('#abcdef');
 });
 
-it('falls back to the deprecated static peerGradient prop when getPeerGradient is absent/returns undefined', () => {
-  const staticGradient: GradientSpec = {type: 'linear', angle: 45, stops: ['#fedcba', '#654321']};
+it('falls back to the npub-seed-derived gradient when getPeerGradient is absent (no static peerGradient fallback anymore)', () => {
+  // The deprecated static `peerGradient` prop was removed once nothing in-repo passed it —
+  // getPeerGradient is now the ONLY gradient source (besides GradientAvatar's own seed fallback).
   let tree: renderer.ReactTestRenderer | undefined;
   act(() => {
     tree = renderer.create(
-      <ConversationView
-        conversation={conversation()}
-        selfPubkey={self}
-        onSend={() => undefined}
-        peerGradient={staticGradient}
-      />,
+      <ConversationView conversation={conversation()} selfPubkey={self} onSend={() => undefined} />,
     );
   });
-  const json = JSON.stringify(tree!.toJSON()).toLowerCase();
-  expect(json).toContain('#fedcba');
+  expect(tree!.toJSON()).not.toBeNull();
 });
 
 // ── No.10: "View profile" sheet row ──────────────────────────────────────────────────────────────

@@ -9,6 +9,7 @@ import type {CommentNode} from '../thread';
 import {visibleNodes} from '../collapse';
 import {CommentItem} from './CommentItem';
 import {colors, space, type as typeScale} from '../../ui/theme';
+import {resolveAuthorPubkey} from '../../blind/identity';
 export interface ThreadViewProps {
   nodes: CommentNode[];
   onReply?: (node: CommentNode) => void;
@@ -101,8 +102,8 @@ export function ThreadView({
         onReply={() => onReply?.(item)}
         authorName={getAuthorName ? getAuthorName(item.event) : undefined}
         authorGradient={getAuthorGradient ? getAuthorGradient(item.event) : undefined}
-        onAuthorPress={onAuthorPress ? () => onAuthorPress(item.event.pubkey) : undefined}
-        isOp={!!opPubkey && item.event.pubkey === opPubkey}
+        onAuthorPress={onAuthorPress ? () => onAuthorPress(resolveAuthorPubkey(item.event)) : undefined}
+        isOp={!!opPubkey && resolveAuthorPubkey(item.event) === opPubkey}
         isFirst={isFirst}
         score={sc?.score}
         liked={sc?.myVote === 'up'}

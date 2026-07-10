@@ -52,12 +52,6 @@ export interface ConversationViewProps {
    * then to the npub-seed-derived gradient, when it returns undefined.
    */
   getPeerGradient?: (pubkeyHex: string) => GradientSpec | undefined;
-  /**
-   * @deprecated Static resolved identity gradient for the peer. Kept only as a fallback for
-   * callers not yet passing {@link getPeerGradient} (a static value can go stale if the peer's
-   * gradient arrives/changes after mount — prefer the live lookup).
-   */
-  peerGradient?: GradientSpec;
   /** Send a message; `replyTo` is the shared rumor id of the message being replied to (swipe-to-reply). */
   onSend: (text: string, replyTo?: string) => void;
   /** React to a message by its shared rumor id with an emoji (⋯ → any emoji). */
@@ -74,12 +68,6 @@ export interface ConversationViewProps {
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   /** Open a quoted post embedded inline in a message body. Threaded to ChatBubble/RichText verbatim. */
   onOpenNostrPost?: (id: string) => void;
-  /**
-   * @deprecated Superseded by {@link onLookupEvent} (same role, renamed to match RichText's prop
-   * exactly so the embed-lookup contract is identical end-to-end). Kept as a fallback for callers
-   * not yet migrated.
-   */
-  onGetEvent?: (id: string) => unknown;
   /**
    * The blocked state. Production passes the EFFECTIVE block (the local device-only decision layered
    * over any moderator removal, computed in AppRuntime). When omitted, ConversationView falls back to
@@ -115,14 +103,12 @@ export function ConversationView({
   selfPubkey,
   peerDisplayName,
   getPeerGradient,
-  peerGradient: peerGradientProp,
   onSend,
   onReact,
   onBack,
   onOpenProfile,
   onLookupEvent,
   onOpenNostrPost,
-  onGetEvent,
   blocked: blockedProp,
   onBlock: onBlockProp,
   onUnblock: onUnblockProp,
@@ -139,12 +125,10 @@ export function ConversationView({
   const blocked = blockedProp ?? blockedFromModule;
   // Live gradient lookup (No.9): resolved at render time from the peer's hex pubkey, so a gradient
   // that arrives/changes after mount (identity beacon, profile update) is reflected immediately —
-  // unlike a static prop baked in by the caller at mount. Falls back to the deprecated static
-  // `peerGradient` prop, then (inside GradientAvatar) to the npub-seed-derived gradient.
-  const peerGradient = getPeerGradient?.(conversation.peer) ?? peerGradientProp;
-  // Merge the new RichText-matching lookup with the deprecated `onGetEvent` fallback so callers not
-  // yet migrated keep working; a caller passing both prefers the new prop.
-  const lookupEvent = onLookupEvent ?? (onGetEvent as ((id: string) => NostrEventSummary | null) | undefined);
+  // unlike a static prop baked in by the caller at mount; falls back (inside GradientAvatar) to the
+  // npub-seed-derived gradient.
+  const peerGradient = getPeerGradient?.(conversation.peer);
+  const lookupEvent = onLookupEvent;
   const [muted, setMuted] = useState(false);
   const [detailOpen, setDetailOpen] = useState(false);
   // In-conversation search: the DM renders as a full-screen overlay that hides the app's global

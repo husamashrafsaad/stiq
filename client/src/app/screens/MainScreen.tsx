@@ -37,7 +37,7 @@ import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {connectionLabel, isOnline, type ConnectionState} from '../../connection';
 import type {Feed, FeedItem} from '../../feed/feed';
-import {resolveAuthorPubkey} from '../../blind/identity';
+import {resolveAuthor, resolveAuthorPubkey} from '../../blind/identity';
 import {arrangeFeed, feedTags, DEFAULT_RANKING, type SortMode, type RankingConfig} from '../../feed/sort';
 import {FeedList} from '../../feed/components/FeedList';
 import {RichText} from '../../feed/components/RichText';
@@ -82,7 +82,7 @@ import {
 } from '../../notifications/readState';
 import {decodeNameHeader} from '../../profile/displayName';
 import {labelInlineMedia, inlineMediaSummary} from '../../feed/inlineMedia';
-import type {GradientSpec} from '../../media/gradient';
+import {decodeGradient, type GradientSpec} from '../../media/gradient';
 import {GuideAndLog, type LogPostOpenInfo} from './GuideAndLog';
 import {LogPostView} from './LogPostView';
 import {ModeratorConsole} from '../../moderation/components/ModeratorConsole';
@@ -100,6 +100,12 @@ type Tab = 'feed' | 'channels' | 'log';
 
 export interface MainScreenProps {
   feed: Feed;
+  /**
+   * Scoped invalidation counters (bug #6) — `feed`'s identity deliberately never changes for
+   * channel/group-only writes (LiveChat/LiveActivity/GroupChat are excluded from the feed cache), so
+   * memos that read channel/group/identity data key on these instead. See AppSnapshot.storeVersions.
+   */
+  storeVersions?: {channels: number; groups: number; identity: number};
   inbox: Conversation[];
   channels: Channel[];
   currentUserPubkey: string | null;
@@ -171,8 +177,6 @@ export interface MainScreenProps {
   onComment?: (content: string, rootId: string, rootPubkey: string, rootKind: number, parentId: string, parentPubkey: string, parentKind: number) => void;
   onSetPinnedComment?: (postId: string, postAuthorPubkey: string, postKind: number, content: string) => void;
   onGetProfile?: (pubkey: string) => Profile;
-  /** Look up a learned display name for a peer's hex pubkey. */
-  onGetDisplayName?: (pubkey: string) => string | undefined;
   onGetPinnedHistory?: (postId: string, postAuthor: string) => PinnedCommentHistory;
   onGetGuide?: () => {title: string; content: string; updatedAt?: number} | null;
   /** Organizer announcement banner for the Log tab (kind-30078 stiq:community). */
@@ -340,11 +344,18 @@ export interface MainScreenProps {
   pinnedPostIds?: readonly string[];
   /** Pull-to-refresh: re-run the NIP-77 feed reconciliation against the relay. Resolves when done. */
   onRefreshFeed?: () => Promise<void>;
+  /** Scroll-back pagination (bug #3): stream in older feed history from the relay past the cached slice. */
+  onLoadOlderFeed?: (until: number) => void;
+  /** Scroll-back pagination for an open channel — fires past the locally-cached message history. */
+  onLoadOlderChannelPage?: (channelId: string, until: number) => void;
+  /** Scroll-back pagination for an open group — fires past the locally-cached message history. */
+  onLoadOlderGroupPage?: (groupId: string, until: number) => void;
 }
 
 export function MainScreen({
   torBootstrap,
   feed,
+  storeVersions = {channels: 0, groups: 0, identity: 0},
   inbox,
   channels,
   currentUserPubkey,
@@ -406,7 +417,6 @@ export function MainScreen({
   draftStore,
   onSetDisplayName,
   onSetGradient,
-  onGetDisplayName,
   pinEnabled,
   onSetPinEnabled,
   onVerifyPin,
@@ -478,6 +488,9 @@ export function MainScreen({
   lockedPostIds = [],
   pinnedPostIds = [],
   onRefreshFeed,
+  onLoadOlderFeed,
+  onLoadOlderChannelPage,
+  onLoadOlderGroupPage,
 }: MainScreenProps): React.JSX.Element {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [keyBackupOpen, setKeyBackupOpen] = useState(false);
@@ -756,15 +769,54 @@ export function MainScreen({
     setOpenPost(item);
   }, []);
   // Tapping a reference embed navigates to its target. A post opens directly; a referenced
-  // comment opens the thread it lives under (its root post).
+  // comment opens the thread it lives under (its root post). Bug #12: an embed that resolves to
+  // NEITHER (a channel broadcast, a group message, or a channel/LiveActivity definition) used to
+  // silently do nothing — this is the ONE place that resolution lives; every embed-tap path (feed,
+  // thread, DM) routes through this same helper.
   const openEmbedTarget = useCallback((id: string) => {
     const direct = feed.items.find(f => f.id === id);
     if (direct) { setOpenPost(direct); return; }
     const summary = onGetEvent?.(id);
     const root = summary?.rootId ? feed.items.find(f => f.id === summary.rootId) : undefined;
-    if (root) setOpenPost(root);
+    if (root) { setOpenPost(root); return; }
+
+    // Not a feed post/comment — check whether `id` is a channel broadcast (kind 1311) already
+    // cached in one of the user's channels, and land on it (channel + the single-post overlay).
+    for (const ch of channels) {
+      const msg = onGetChannelMessages(ch.id).find(m => m.id === id);
+      if (msg) {
+        setTab('channels');
+        setOpenGroupId(null);
+        setChannelDetailOpen(false);
+        setOpenChannelId(ch.id);
+        setOpenChannelPostId(id);
+        return;
+      }
+    }
+    // Or a group chat/thread/reply message (kinds 9/11/12) — no single-message overlay exists for
+    // groups, so opening the group itself is the best available landing.
+    for (const g of groups) {
+      const msgs = onGetGroupMessages?.(g.id);
+      if (msgs?.some(m => m.id === id)) {
+        setTab('channels');
+        setOpenChannelId(null);
+        setChannelDetailOpen(false);
+        setOpenGroupId(g.id);
+        return;
+      }
+    }
+    // Or the id IS already a channel/LiveActivity coordinate (`30311:<owner>:<d>`) — an unresolved
+    // naddr embed decodes to exactly this shape (decodeNostrUri), which is also how Channel.id is
+    // keyed (see channels.ts), so a direct id match opens that channel.
+    const asChannel = channels.find(c => c.id === id);
+    if (asChannel) {
+      setTab('channels');
+      setOpenGroupId(null);
+      setChannelDetailOpen(false);
+      setOpenChannelId(asChannel.id);
+    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [feed]);
+  }, [feed, channels, groups]);
 
   // No.5 "enable replies": promote the author's channel post into a feed thread. Open the composer
   // (which lives on the feed chrome) preloaded with the post's text; publishing routes to
@@ -884,47 +936,53 @@ export function MainScreen({
   const openChannel = channels.find(c => c.id === openChannelId) ?? null;
 
   // These delegate to the runtime and do full store scans producing fresh objects. Memoise them on
-  // [open-id, feed] (feed identity changes once per snapshot) so they recompute only when the store
-  // actually changed — NOT on every local re-render (composer keystrokes, expand/collapse). The
-  // callbacks are excluded from deps: they delegate to the current runtime, and including their
-  // ever-changing identity would defeat the memo.
+  // [open-id, storeVersions.*] — NOT `feed` (bug #6): channel/group content kinds (LiveChat/
+  // LiveActivity/GroupChat/…) are deliberately excluded from the feed cache, so `feed`'s identity
+  // never changes for a channel/group-only write and a memo keyed on it would go stale until the
+  // user left and re-entered the surface. storeVersions.channels/groups are the scoped signals the
+  // data layer itself invalidates on (see AppRuntime.CHANNEL_VIEW_KINDS/GROUP_VIEW_KINDS) — one
+  // source of truth, so this can never drift from what onGetChannelMessages/onGetGroupMessages etc.
+  // actually read. Recomputes only when the store actually changed — NOT on every local re-render
+  // (composer keystrokes, expand/collapse). The callbacks are excluded from deps: they delegate to
+  // the current runtime, and including their ever-changing identity would defeat the memo.
   /* eslint-disable react-hooks/exhaustive-deps */
   const channelMsgs = useMemo(
     () => (openChannelId ? onGetChannelMessages(openChannelId) : []),
-    [openChannelId, feed],
+    [openChannelId, storeVersions.channels],
   );
   // Open-group prop cluster (finding #4). Each of these is a full store scan and, for a PRIVATE
   // group, a NIP-44 decrypt of the whole history — so computing them inline on every MainScreen
   // render (composer keystrokes, search keystrokes, expand/collapse) re-decrypted the group each
-  // time. Memoise on [openGroupId, feed] exactly like channelMsgs so they recompute only once per
-  // relay snapshot. groupState is read ~6× at the call site; resolve it once here.
+  // time. Memoise on [openGroupId, storeVersions.groups] exactly like channelMsgs so they recompute
+  // only once per actual group-content change. groupState is read ~6× at the call site; resolve it
+  // once here.
   const openGroupMsgs = useMemo(
     () => (openGroupId ? onGetGroupMessages?.(openGroupId) ?? [] : []),
-    [openGroupId, feed],
+    [openGroupId, storeVersions.groups],
   );
   const openGroupState = useMemo(
     () => (openGroupId ? onGetGroupState?.(openGroupId) ?? undefined : undefined),
-    [openGroupId, feed],
+    [openGroupId, storeVersions.groups],
   );
   const openGroupSettings = useMemo(
     () => (openGroupId ? onGetSpaceSettings?.(openGroupId, 'group')?.settings : undefined),
-    [openGroupId, feed],
+    [openGroupId, storeVersions.groups],
   );
   const openGroupMembers = useMemo(
     () => (openGroupId ? onGetGroupMembers?.(openGroupId) ?? [] : []),
-    [openGroupId, feed],
+    [openGroupId, storeVersions.groups],
   );
   const openGroupAdmins = useMemo(
     () => (openGroupId ? onGetGroupAdmins?.(openGroupId) ?? [] : []),
-    [openGroupId, feed],
+    [openGroupId, storeVersions.groups],
   );
   const openGroupPending = useMemo(
     () => (openGroupId ? onGetGroupPending?.(openGroupId) ?? [] : []),
-    [openGroupId, feed],
+    [openGroupId, storeVersions.groups],
   );
   const openGroupReplies = useMemo(
     () => (openGroupId ? onGetGroupReplies?.(openGroupId) : undefined),
-    [openGroupId, feed],
+    [openGroupId, storeVersions.groups],
   );
   const threadNodes: CommentNode[] = useMemo(
     () => (openPost ? onGetThread(openPost.id) : []),
@@ -1024,7 +1082,7 @@ export function MainScreen({
       map.set(pk, {
         pubkey: pk,
         npub: safeNpubEncode(pk),
-        name: onGetDisplayName?.(pk) ?? undefined,
+        name: onGetProfile?.(pk)?.name,
         gradient: onGetProfile?.(pk)?.gradient ?? null,
       });
     };
@@ -1063,13 +1121,15 @@ export function MainScreen({
         pictureRules={pictureRules}
         picturesSpentBytes={picturesSpentBytes}
         selfPubkey={currentUserPubkey ?? ''}
-        peerDisplayName={onGetDisplayName ? onGetDisplayName(openConversation.peer) : undefined}
-        peerGradient={onGetProfile?.(openConversation.peer)?.gradient}
+        peerDisplayName={onGetProfile?.(openConversation.peer)?.name}
+        getPeerGradient={pk => onGetProfile?.(pk)?.gradient}
         peerNpub={openConversation.peerNpub}
         onSend={(text, replyTo) => onSendDm(openConversation.peer, text, replyTo)}
         onReact={onReactDm ? (rid, emoji) => onReactDm(openConversation.peer, rid, emoji) : undefined}
         onBack={() => setOpenPeer(null)}
-        onGetEvent={onGetEvent}
+        onOpenProfile={onGetProfile ? () => setOpenProfile(onGetProfile(openConversation.peer)) : undefined}
+        onLookupEvent={onGetEvent}
+        onOpenNostrPost={openEmbedTarget}
         blocked={peerBlocked}
         onBlock={onBlockUser ? () => onBlockUser(openConversation.peer) : undefined}
         onUnblock={onUnblockUser ? () => onUnblockUser(openConversation.peer) : undefined}
@@ -1079,11 +1139,15 @@ export function MainScreen({
       <InboxList
         conversations={inbox}
         onOpen={setOpenPeer}
-        getPeerName={pubkey => onGetDisplayName?.(pubkey)}
+        getPeerName={pubkey => onGetProfile?.(pubkey)?.name}
         getPeerGradient={pubkey => onGetProfile?.(pubkey)?.gradient}
       />
     );
-  }, [openPeer, openConversation, inbox, currentUserPubkey, peerBlocked, allowVoice, draftStore]);
+    // storeVersions.identity: a learned peer name/gradient (post/DM/beacon) must refresh the open
+    // conversation's header (bugs #10/#11) even though `openConversation` itself is unchanged.
+    // openEmbedTarget: a genuinely new stable callback (bug #12) — its own identity already tracks
+    // the feed/channels/groups it resolves against, so listing it here keeps embed navigation live.
+  }, [openPeer, openConversation, inbox, currentUserPubkey, peerBlocked, allowVoice, draftStore, storeVersions.identity, openEmbedTarget]);
 
   const logContent = useMemo(() => {
     if (tab !== 'log') return null;
@@ -1182,9 +1246,25 @@ export function MainScreen({
     }
   }, [onUserActivity]);
 
+  // Bug #3: once the CACHED slice is exhausted (hasMoreFeed false — every locally-known item is
+  // already on screen), also stream in older history from the relay via onLoadOlderFeed. Re-entrancy
+  // guard mirrors ChannelView/GroupView's own onLoadOlder wiring — don't refire within 1.5s unless
+  // the local feed has since grown (a page actually landed); requestOlder's own subKey de-dup
+  // handles an in-flight request, this just stops a stationary scroll-to-bottom from spamming it.
+  const olderFeedGuardRef = useRef({lastCalledAt: 0, lastLength: feed.items.length});
   // Reveal the next page (also fired automatically by the feed's onEndReached as the user nears
   // the bottom — see FeedList). Guarded on hasMoreFeed so repeated end-reached events are no-ops.
-  const loadMore = useCallback(() => { if (hasMoreFeed) setFeedLimit(n => n + 25); }, [hasMoreFeed]);
+  const loadMore = useCallback(() => {
+    if (hasMoreFeed) { setFeedLimit(n => n + 25); return; }
+    if (!onLoadOlderFeed || feed.items.length === 0) return;
+    const guard = olderFeedGuardRef.current;
+    const now = Date.now();
+    if (now - guard.lastCalledAt < 1500 && feed.items.length === guard.lastLength) return;
+    guard.lastCalledAt = now;
+    guard.lastLength = feed.items.length;
+    const oldest = feed.items.reduce((min, it) => Math.min(min, it.createdAt), Infinity);
+    onLoadOlderFeed(oldest);
+  }, [hasMoreFeed, onLoadOlderFeed, feed.items]);
   // Quiet fallback footer: infinite scroll handles paging, so this is just a subtle affordance
   // (and a tap target) shown while more items remain — not the primary mechanism.
   const loadMoreFooter = hasMoreFeed ? (
@@ -1227,10 +1307,6 @@ export function MainScreen({
 
   // Memoised wrappers for ChannelList props — stable identity per render, and undefined when the
   // underlying prop is absent (so ChannelList's own "is this provided?" checks stay correct).
-  const channelListGetDisplayName = useMemo(
-    () => (onGetDisplayName ? (p: string) => onGetDisplayName(p) ?? null : undefined),
-    [onGetDisplayName],
-  );
   const channelListGetGroupState = useMemo(
     () => (onGetGroupState ? (id: string) => onGetGroupState(id) ?? undefined : undefined),
     [onGetGroupState],
@@ -1566,12 +1642,20 @@ export function MainScreen({
             listRef={threadListRef}
             opPubkey={openPost.authorPubkey}
             getScore={onGetEventScore}
-            onLike={ev => onVote(ev.id, ev.pubkey, 'up')}
+            onLike={ev => onVote(ev.id, resolveAuthorPubkey(ev), 'up')}
             onLookupEvent={onGetEvent}
             onOpenNostrPost={openEmbedTarget}
             onReply={node => setReplyTarget(node)}
-            getAuthorName={ev => onGetProfile?.(ev.pubkey)?.name ?? null}
-            getAuthorGradient={ev => onGetProfile?.(ev.pubkey)?.gradient}
+            getAuthorName={ev => {
+              // Bug #7: a comment may be a blind post (throwaway-signed) — resolve its real author
+              // first, or every blind comment renders anonymous.
+              const a = resolveAuthor(ev);
+              return a.name ?? onGetProfile?.(a.pubkey)?.name ?? null;
+            }}
+            getAuthorGradient={ev => {
+              const a = resolveAuthor(ev);
+              return (a.gradient ? decodeGradient(a.gradient) : undefined) ?? onGetProfile?.(a.pubkey)?.gradient;
+            }}
             onAuthorPress={onGetProfile ? pubkey => setOpenProfile(onGetProfile(pubkey)) : undefined}
             isModerator={isModerator}
             onModeratorHide={ev => {
@@ -1597,7 +1681,7 @@ export function MainScreen({
             onSaveComment={ev => onToggleBookmark?.(ev.id)}
             getCommentSaved={id => bookmarkedSet.has(id)}
             onMuteAuthor={ev => onMuteAuthor?.(resolveAuthorPubkey(ev))}
-            onReportComment={ev => onReportPost?.(ev.id, ev.pubkey)}
+            onReportComment={ev => onReportPost?.(ev.id, resolveAuthorPubkey(ev))}
             listHeader={(() => {
               // FIX 4: openPost is a STALE snapshot captured when the post opened — voting updates
               // the live `feed` array, not openPost, so the detail ✦/counters must read from the
@@ -1945,12 +2029,15 @@ export function MainScreen({
           <ChannelList
             channels={searchActive ? channels.filter(c => listMatches([c.name, c.about])) : channels}
             groups={searchActive ? groups.filter(g => listMatches([g.name])) : groups}
-            inbox={searchActive ? inbox.filter(c => listMatches([onGetDisplayName?.(c.peer), c.peerNpub, c.preview])) : inbox}
+            inbox={searchActive ? inbox.filter(c => listMatches([onGetProfile?.(c.peer)?.name, c.peerNpub, c.preview])) : inbox}
             filter={channelFilter}
             currentUserPubkey={currentUserPubkey}
             subscribedIds={subscribedChannelIds}
             readVersion={readVersion}
-            feedToken={feed}
+            // Bug #6: a channel/group-only write never changes `feed`'s identity (see the
+            // channelMsgs/openGroup* memos above) — compose the scoped counters instead so
+            // per-row previews/unread badges recompute on the writes that actually touch them.
+            feedToken={`${storeVersions.channels}:${storeVersions.groups}`}
             onGetChannelMessages={onGetChannelMessages}
             onGetGroupMessages={onGetGroupMessages}
             onGetGroupState={channelListGetGroupState}
@@ -1971,7 +2058,6 @@ export function MainScreen({
               if (conv) void markSeen(dmSeenId(peer), conv.lastAt).then(adv => { if (adv) setReadVersion(v => v + 1); });
               setOpenPeer(peer);
             }}
-            onGetDisplayName={channelListGetDisplayName}
             onGetProfile={onGetProfile}
           />
 
@@ -2069,7 +2155,16 @@ export function MainScreen({
           onLookupEvent={onGetEvent}
           onOpenRef={mid => setOpenChannelPostId(mid)}
           onOpenMember={onGetProfile ? pubkey => { setOpenGroupId(null); setOpenProfile(onGetProfile(pubkey)); } : undefined}
-          onGetDisplayName={onGetDisplayName ? p => onGetDisplayName(p) ?? undefined : undefined}
+          onGetDisplayName={onGetProfile ? p => onGetProfile(p)?.name : undefined}
+          sendStatus={sendStatus}
+          sendReasons={sendReasons}
+          onRetry={onRetry}
+          onCancel={onCancelSend}
+          onLoadOlder={onLoadOlderGroupPage ? () => {
+            // Bug #3: stream in older group history past the locally-cached message set.
+            const oldest = openGroupMsgs.reduce((min, m) => Math.min(min, m.created_at), Infinity);
+            if (Number.isFinite(oldest)) onLoadOlderGroupPage(openGroupId, oldest);
+          } : undefined}
           onBack={() => setOpenGroupId(null)}
           />
         </View>
@@ -2138,8 +2233,14 @@ export function MainScreen({
             onEditMessage={onEditChannelMessage ? (id, text) => onEditChannelMessage(openChannelId, id, text) : undefined}
             onOpenDetail={() => setChannelDetailOpen(true)}
             sendStatus={sendStatus}
+            sendReasons={sendReasons}
             onRetry={onRetry}
             onCancel={onCancelSend}
+            onLoadOlder={onLoadOlderChannelPage ? () => {
+              // Bug #3: stream in older channel history past the locally-cached message set.
+              const oldest = channelMsgs.reduce((min, m) => Math.min(min, m.created_at), Infinity);
+              if (Number.isFinite(oldest)) onLoadOlderChannelPage(openChannel.id, oldest);
+            } : undefined}
             onGetEvent={onGetEvent}
             onGetChannelThread={onGetChannelThread}
             onPostChannelComment={onPostChannelComment}
@@ -2270,8 +2371,15 @@ export function MainScreen({
             score={item?.score ?? 0}
             commentCount={item?.commentCount ?? logPost?.thread.length ?? 0}
             threadNodes={logPost?.thread ?? []}
-            getAuthorName={ev => onGetProfile?.(ev.pubkey)?.name ?? null}
-            getAuthorGradient={ev => onGetProfile?.(ev.pubkey)?.gradient}
+            getAuthorName={ev => {
+              // Bug #7: mirrors ThreadView's own fix above — resolve a blind comment's real author.
+              const a = resolveAuthor(ev);
+              return a.name ?? onGetProfile?.(a.pubkey)?.name ?? null;
+            }}
+            getAuthorGradient={ev => {
+              const a = resolveAuthor(ev);
+              return (a.gradient ? decodeGradient(a.gradient) : undefined) ?? onGetProfile?.(a.pubkey)?.gradient;
+            }}
             onAuthorPress={onGetProfile ? pubkey => { setLogPostInfo(null); setOpenProfile(onGetProfile(pubkey)); } : undefined}
             composer={
               logPostInfo.composerClosed || !item || !onComment
@@ -2360,7 +2468,6 @@ const ChannelList = React.memo(function ChannelList({
   onOpenChannel,
   onOpenGroup,
   onOpenDm,
-  onGetDisplayName,
   onGetProfile,
 }: {
   channels: Channel[];
@@ -2371,8 +2478,9 @@ const ChannelList = React.memo(function ChannelList({
   subscribedIds?: string[];
   /** Bumps when read-state changes so unread counts recompute. */
   readVersion: number;
-  /** Per-snapshot store token (the feed object). Changes once per relay snapshot; drives the row
-   * useMemo so per-row store scans + private-group decryption run once per snapshot, not per render. */
+  /** Per-snapshot store-change token (storeVersions.channels/groups composed — see MainScreen's
+   * `feedToken` call site). Drives the row useMemo so per-row store scans + private-group
+   * decryption run once per actual channel/group content change, not per render. */
   feedToken: unknown;
   onGetChannelMessages: (channelId: string) => Event[];
   onGetGroupMessages?: (groupId: string) => Event[];
@@ -2380,8 +2488,7 @@ const ChannelList = React.memo(function ChannelList({
   onOpenChannel: (id: string) => void;
   onOpenGroup: (id: string) => void;
   onOpenDm: (peer: string) => void;
-  onGetDisplayName?: (pubkey: string) => string | null;
-  onGetProfile?: (pubkey: string) => {gradient?: GradientSpec | null} | null;
+  onGetProfile?: (pubkey: string) => {name?: string; gradient?: GradientSpec | null} | null;
 }): React.JSX.Element {
   const me = currentUserPubkey;
 
@@ -2451,7 +2558,7 @@ const ChannelList = React.memo(function ChannelList({
       section: 'recent',
       seed: conv.peer,
       shape: 'circle',
-      name: onGetDisplayName?.(conv.peer) ?? conv.peerNpub.slice(0, 16) + '…',
+      name: onGetProfile?.(conv.peer)?.name ?? conv.peerNpub.slice(0, 16) + '…',
       preview: conv.preview,
       lastAt: conv.lastAt,
       unread,

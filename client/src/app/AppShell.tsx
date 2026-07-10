@@ -38,6 +38,8 @@ export interface AppShellProps {
   /** Restart the Tor cascade under current prefs (onboarding "Try again" on a failed circuit). */
   onRetryTor?: () => void;
   feed: Feed;
+  /** Scoped invalidation counters (bug #6) — see MainScreenProps.storeVersions / AppSnapshot.storeVersions. */
+  storeVersions?: {channels: number; groups: number; identity: number};
   inbox: Conversation[];
   channels: Channel[];
   /** Hex pubkey of the enrolled user (null before enrollment). */
@@ -242,6 +244,12 @@ export interface AppShellProps {
   onUnlockContent?: (epoch: number) => void;
   /** Pull-to-refresh: re-run the NIP-77 feed reconciliation against the relay. */
   onRefreshFeed?: () => Promise<void>;
+  /** Scroll-back pagination (bug #3): stream in older feed history from the relay. */
+  onLoadOlderFeed?: (until: number) => void;
+  /** Scroll-back pagination for an open channel. */
+  onLoadOlderChannelPage?: (channelId: string, until: number) => void;
+  /** Scroll-back pagination for an open group. */
+  onLoadOlderGroupPage?: (groupId: string, until: number) => void;
 
   // ── NIP-29 managed groups ──
   groups?: import('../channels/groups').GroupSummary[];
@@ -310,6 +318,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
         return (
         <MainScreen
           feed={props.feed}
+          storeVersions={props.storeVersions}
           inbox={props.inbox}
           channels={props.channels}
           currentUserPubkey={props.currentUserPubkey}
@@ -414,6 +423,9 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onMuteAuthor={props.onMuteAuthor}
           onUnlockContent={props.onUnlockContent}
           onRefreshFeed={props.onRefreshFeed}
+          onLoadOlderFeed={props.onLoadOlderFeed}
+          onLoadOlderChannelPage={props.onLoadOlderChannelPage}
+          onLoadOlderGroupPage={props.onLoadOlderGroupPage}
           groups={props.groups}
           relaySupportsNip29={props.relaySupportsNip29}
           onCreateGroup={props.onCreateGroup}

@@ -48,6 +48,7 @@ import {RelayClient} from './src/nostr/RelayClient';
 import type {ReqFilter} from './src/nostr/protocol';
 import {relayBackoffMs, shouldRotateCircuit} from './src/nostr/reconnectBackoff';
 import {createFeedAndDmPlan, buildFeedFilter, highWaterSince, FEED_KINDS, groupChatSince} from './src/nostr/subscriptionPlan';
+import {Kind, GroupKind} from './src/contracts';
 import {createTorRelaySocket} from './src/nostr/torSocket';
 import {torFetchText} from './src/media/torHttp';
 import {getActiveCommunityKey} from './src/blind/communityKey';
@@ -233,6 +234,32 @@ function App(): React.JSX.Element {
   // app (the user is already enrolled; this is additive — a new identity slot + community).
   const [addCommunityMode, setAddCommunityMode] = useState(false);
   const runtimeRef = useRef<AppRuntime | null>(null);
+  // Mirrors setup()'s local `relay` variable (a RelayClient instance, reassigned deep inside that
+  // async closure on connect/disconnect/community-switch/teardown) so the render body can reach the
+  // LIVE relay for one-shot scroll-back pagination (bug #3) — the same "ref shadows a closure-local"
+  // pattern runtimeRef uses for the runtime itself.
+  const relayRef = useRef<RelayClient | null>(null);
+  // Thin scroll-back pagination wrappers (bug #3) — one-shot REQs for older history past whatever a
+  // surface has cached locally. requestOlder itself dedupes an in-flight page by subKey; MainScreen
+  // adds its own re-entrancy guard on top so a stationary scroll doesn't refire every tick.
+  const requestOlderFeed = (until: number): void => {
+    relayRef.current?.requestOlder({subKey: 'feed', filter: {kinds: FEED_KINDS}, until});
+  };
+  const requestOlderChannelPage = (coordinate: string, until: number): void => {
+    // Channel messages (kind 1311) carry an `['a', coordinate, '', 'root']` tag — see channels.ts.
+    relayRef.current?.requestOlder({
+      subKey: `channel:${coordinate}`,
+      filter: {kinds: [Kind.LiveChat], '#a': [coordinate]},
+      until,
+    });
+  };
+  const requestOlderGroupPage = (groupId: string, until: number): void => {
+    relayRef.current?.requestOlder({
+      subKey: `group:${groupId}`,
+      filter: {kinds: [GroupKind.Chat, GroupKind.Thread, GroupKind.Reply], '#h': [groupId]},
+      until,
+    });
+  };
   // Mirrors snapshot.enrolled for the setup() closure (AppState handler) to read synchronously.
   // While NOT enrolled (onboarding), backgrounding must NOT tear Tor down — the user routinely
   // switches apps to copy the join code, and they should return to a live circuit, not a reconnect.
@@ -998,6 +1025,7 @@ function App(): React.JSX.Element {
             try { activeSocket.close(); } catch { /* ignore */ }
           }
           relay = null;
+          relayRef.current = null;
           activeSocket = null;
         },
         organizerNpub: ORGANIZER_NPUB || undefined,
@@ -1424,6 +1452,7 @@ function App(): React.JSX.Element {
               dataWatchdog = undefined;
             }
             relay = null;
+            relayRef.current = null;
             activeSocket = null;
             // Stop any pending background token top-up: it would open a socket to a dead/old relay.
             clearProactiveTimer();
@@ -1546,6 +1575,7 @@ function App(): React.JSX.Element {
                 }
               : undefined,
           });
+          relayRef.current = relay;
           // A live onion circuit is proven by EITHER a delivered EVENT or an EOSE. EOSE means the
           // relay accepted our subscription and finished its (possibly EMPTY) backlog — which is a
           // perfectly healthy connection. Without counting EOSE, a relay that simply has no NEW
@@ -1621,6 +1651,7 @@ function App(): React.JSX.Element {
         if (state === 'offline' || state === 'disconnected') {
           relay?.close();
           relay = null;
+          relayRef.current = null;
           // Iron-clad foreground: the moment Tor drops, reconnect. A tiny delay (not 0)
           // avoids a hot loop if a connect fails instantly, and lets the single-flight
           // runCascade collapse duplicate triggers. WebTunnel bridges rotate, so drop the
@@ -1638,6 +1669,7 @@ function App(): React.JSX.Element {
         clearProactiveTimer();
         relay?.close();
         relay = null;
+        relayRef.current = null;
         unsubscribeTor();
         unsubscribeRuntime();
         runtime.dispose();
@@ -1862,6 +1894,7 @@ function App(): React.JSX.Element {
       torBootstrap={torBootstrap}
       onRetryTor={() => applyTorPrefsRef.current?.()}
       feed={snapshot.feed}
+      storeVersions={snapshot.storeVersions}
       inbox={snapshot.inbox}
       channels={snapshot.channels}
       currentUserPubkey={snapshot.currentUserPubkey}
@@ -2121,6 +2154,9 @@ function App(): React.JSX.Element {
         setPendingReport({postId, authorPubkey});
       }}
       onRefreshFeed={() => runtimeRef.current?.refreshFeed() ?? Promise.resolve()}
+      onLoadOlderFeed={requestOlderFeed}
+      onLoadOlderChannelPage={requestOlderChannelPage}
+      onLoadOlderGroupPage={requestOlderGroupPage}
       onLoadCommunities={handleLoadCommunities}
       onSwitchCommunity={id => { void handleSwitchCommunity(id); }}
       onRemoveCommunity={id => { void handleRemoveCommunity(id); }}

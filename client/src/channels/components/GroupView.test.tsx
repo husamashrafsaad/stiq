@@ -335,3 +335,22 @@ describe('onLoadOlder pagination hook (B3)', () => {
     expect(onLoadOlder).toHaveBeenCalledTimes(2);
   });
 });
+
+// No.13b (group parity): swipe-to-reply must focus the composer, mirroring ConversationView.
+it('focuses the composer input when a group-chat swipe-to-reply begins', () => {
+  const {SwipeToReply} = jest.requireActual('./primitives') as typeof import('./primitives');
+  const tree = render(base());
+
+  const input = tree.root.findAll(n => n.props.accessibilityLabel === 'group-composer')[0]!;
+  expect(typeof (input.instance as {focus?: unknown} | null)?.focus).toBe('function');
+  const focusSpy = jest.spyOn(input.instance as {focus: () => void}, 'focus');
+
+  const swipeRows = tree.root.findAllByType(SwipeToReply);
+  expect(swipeRows.length).toBeGreaterThan(0);
+  act(() => {
+    swipeRows[0]!.props.onReply();
+  });
+
+  expect(focusSpy).toHaveBeenCalled();
+  focusSpy.mockRestore();
+});

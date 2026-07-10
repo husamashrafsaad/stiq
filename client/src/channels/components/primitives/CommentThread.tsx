@@ -6,12 +6,13 @@
 import React from 'react';
 import {Alert, Pressable, StyleSheet, Text, View} from 'react-native';
 import type {CommentNode} from '../../../feed/thread';
-import type {GradientSpec} from '../../../media/gradient';
+import {decodeGradient, type GradientSpec} from '../../../media/gradient';
 import {GradientAvatar} from '../../../ui/GradientAvatar';
 import {decodeNameHeader} from '../../../profile/displayName';
 import {paragraphAlign} from '../../../ui/textDirection';
 import {colors} from '../../tokens';
 import {npubFor, shortNpub, relTimeShort} from './format';
+import {resolveAuthor} from '../../../blind/identity';
 
 export function CommentThread({
   nodes,
@@ -31,9 +32,15 @@ export function CommentThread({
   return (
     <>
       {nodes.map(node => {
-        const npub = npubFor(node.event.pubkey);
-        const name = getAuthorName?.(node.event.pubkey)?.trim();
-        const gradient = getAuthorGradient?.(node.event.pubkey);
+        // A comment may be a blind post (throwaway-signed) — resolve its real author before
+        // deriving the avatar seed/name/gradient, or every blind comment renders anonymous
+        // (retroactive: this fixes every comment already stored, not just new ones).
+        const author = resolveAuthor(node.event);
+        const npub = npubFor(author.pubkey);
+        const name = (author.name ?? getAuthorName?.(author.pubkey))?.trim();
+        // author.gradient is the raw attestation wire form (a string) — decode it to the same
+        // GradientSpec shape getAuthorGradient returns before handing it to GradientAvatar.
+        const gradient = (author.gradient ? decodeGradient(author.gradient) : undefined) ?? getAuthorGradient?.(author.pubkey);
         const body = decodeNameHeader(node.event.content).text;
         return (
           <View key={node.event.id} style={[s.node, {marginLeft: depth * 20}]}>
@@ -55,7 +62,7 @@ export function CommentThread({
                   onPress={() =>
                     Alert.alert('Hide this comment?', 'It will be removed from your channel and logged.', [
                       {text: 'Cancel', style: 'cancel'},
-                      {text: 'Hide', style: 'destructive', onPress: () => onModerate(node.event.id, node.event.pubkey, 'hide')},
+                      {text: 'Hide', style: 'destructive', onPress: () => onModerate(node.event.id, author.pubkey, 'hide')},
                     ])
                   }>
                   <Text style={s.modAction}>Hide</Text>

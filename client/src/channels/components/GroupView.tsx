@@ -550,6 +550,13 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
       text: inlineMediaSummary(decodeNameHeader(ev.content).text),
     });
   };
+  // No.13b (group parity): swipe-to-reply sets `replyingTo` but nothing opened the keyboard —
+  // focus the composer's input imperatively whenever a reply target is set, mirroring
+  // ConversationView's Composer (MessageComposer is forwardRef precisely for this).
+  const composerInputRef = useRef<TextInput>(null);
+  useEffect(() => {
+    if (replyingTo) composerInputRef.current?.focus();
+  }, [replyingTo]);
   const jumpTo = (id: string): void => {
     const idx = orderedMessages.findIndex(m => m.id === id);
     if (idx >= 0) {
@@ -1072,6 +1079,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
             </View>
           )}
           <ChannelComposer
+            ref={composerInputRef}
             value={draft}
             onChangeText={v => { setDraft(v); if (!editingId) slot.persist(v); }}
             placeholder={editingId ? 'Edit your message…' : 'Message'}
