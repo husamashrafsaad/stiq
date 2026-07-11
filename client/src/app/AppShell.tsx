@@ -35,6 +35,9 @@ export interface AppShellProps {
   connection: ConnectionState;
   /** Live Tor bootstrap progress (real percent + summary) for the onboarding connect step. */
   torBootstrap?: import('../tor/types').BootstrapProgress | null;
+  /** Guided-ladder plain-language connection phase (T2, ship-dark behind GUIDED_AUTO_LADDER; null
+   *  when the flag is off). Forwarded to the connect surfaces (onboarding + feed banner + Settings). */
+  torPhase?: import('../tor/ladder').ConnectionPhase | null;
   /** Restart the Tor cascade under current prefs (onboarding "Try again" on a failed circuit). */
   onRetryTor?: () => void;
   feed: Feed;
@@ -322,6 +325,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           <OnboardingScreen
             connection={props.connection}
             torBootstrap={props.torBootstrap}
+            torPhase={props.torPhase}
             onRetryTor={props.onRetryTor}
             onEnroll={props.onEnroll}
             onAutoExchange={props.onAutoExchange}
@@ -355,6 +359,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           sendReasons={props.sendReasons}
           connection={props.connection}
           torBootstrap={props.torBootstrap}
+          torPhase={props.torPhase}
           onUserActivity={props.onUserActivity}
           onRetry={props.onRetry}
           onCancelSend={props.onCancelSend}
@@ -512,6 +517,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onDone={props.onExitAddCommunity}
           connection={props.connection}
           torBootstrap={props.torBootstrap}
+          torPhase={props.torPhase}
           onRetryTor={props.onRetryTor}
           onEnroll={props.onEnroll}
           onAutoExchange={props.onAutoExchange}

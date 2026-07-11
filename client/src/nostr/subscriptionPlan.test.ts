@@ -56,6 +56,32 @@ describe('highWaterSince', () => {
     store.save(postBy(generateSecretKey(), 10_000));
     expect(highWaterSince(store, [Kind.Post], 300)).toBe(9_700);
   });
+
+  it('snapshotHighWater floors `since` when compaction blanked a kind (T16-S3), and never lowers it', () => {
+    const store = new InMemoryEventStore();
+    // Kind blanked by age-expiry: store has no rows, but the durable snapshot remembers 10_000.
+    expect(highWaterSince(store, [Kind.Post], 300, {[Kind.Post]: 10_000})).toBe(9_700);
+    // A live high-water NEWER than the snapshot wins (the floor only ever raises, never lowers).
+    store.save(postBy(generateSecretKey(), 50_000));
+    expect(highWaterSince(store, [Kind.Post], 300, {[Kind.Post]: 10_000})).toBe(49_700);
+    // A snapshot floor NEWER than the live high-water raises `since` (defends the blanked-kind case).
+    const quiet = new InMemoryEventStore();
+    quiet.save(postBy(generateSecretKey(), 10_000));
+    expect(highWaterSince(quiet, [Kind.Post], 300, {[Kind.Post]: 40_000})).toBe(39_700);
+    // Omitting the snapshot is byte-identical to the default path.
+    expect(highWaterSince(quiet, [Kind.Post], 300)).toBe(9_700);
+  });
+
+  it('buildFeedFilter honors the snapshotHighWater floor on a cache blanked for FEED_KINDS', () => {
+    const store = new InMemoryEventStore();
+    // Cold store (no rows) → normally a cold `limit` filter; the snapshot floor turns it into a
+    // bounded `since` window instead so the blanked kind isn't re-fetched from the cold horizon.
+    expect(buildFeedFilter(store, 300, 50)).toEqual({kinds: FEED_KINDS, limit: 50});
+    expect(buildFeedFilter(store, 300, 50, {[Kind.Post]: 100_000})).toEqual({
+      kinds: FEED_KINDS,
+      since: 99_700,
+    });
+  });
 });
 
 describe('decoyPool', () => {

@@ -12,6 +12,11 @@ jest.mock('@react-native-async-storage/async-storage', () =>
 );
 jest.mock('@notifee/react-native', () => ({}), {virtual: true});
 
+// TIMING_JITTER (T15) ships default-ON but delays only the background wire send; these delivery-timing
+// assertions run against a synchronous flush(), so disable the jitter here (jest.mock hoists above the
+// imports). Every other config value keeps its real value via requireActual.
+jest.mock('../config', () => ({...jest.requireActual('../config'), TIMING_JITTER: false}));
+
 import type {Event} from 'nostr-tools/pure';
 import {AppRuntime} from './AppRuntime';
 import {InMemorySecureStorage} from '../keys/keystore';

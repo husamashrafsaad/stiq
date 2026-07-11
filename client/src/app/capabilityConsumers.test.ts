@@ -6,6 +6,11 @@
  * behaviour is byte-identical to the build constants. Uses the same in-memory enrollment harness as
  * blindSilo.regression.test.ts so a v3 community's blind signer + wallet are live.
  */
+// TIMING_JITTER (T15) ships default-ON but delays only the background wire send; these delivery-timing
+// assertions run against a synchronous flush(), so disable the jitter here (jest.mock hoists above the
+// imports). Every other config value keeps its real value via requireActual.
+jest.mock('../config', () => ({...jest.requireActual('../config'), TIMING_JITTER: false}));
+
 import {AppRuntime} from './AppRuntime';
 import * as drawExchange from '../blind/drawExchange';
 import {Identity} from '../keys/identity';

@@ -35,13 +35,36 @@ import {createSecureStorage} from '../keys';
 import {KeyRing} from '../keys/keyRing';
 import {Identity} from '../keys/identity';
 import {CommunityStore} from '../communities/communityStore';
-import {RELAY_ONION_WS} from '../config';
+import {RELAY_ONION_WS, TIMING_JITTER} from '../config';
 import {
   foregroundOwnsTorNow,
   setBackgroundSyncOwnsTor,
   clearBackgroundSyncAbort,
   shouldBackgroundSyncAbort,
 } from '../tor/foregroundLock';
+import type {Event} from 'nostr-tools/pure';
+import {syncStartupJitterMs} from './syncSchedule';
+import {loadJoinedGroups} from '../channels/groupMembership';
+import {
+  setNotificationProvider,
+  setSessionFloor,
+  ensureNotifLoaded,
+  encodeNavTarget,
+  PUSH_NOTIFY_LOOKBACK_SECONDS,
+} from '../notifications/notifications';
+import {deriveHeadlessNotifications} from '../notifications/headlessNotify';
+
+// @notifee/react-native is only present on device builds where it was compiled into the APK. Guard
+// the require exactly like App.tsx so this task still runs (headless notifications a silent no-op)
+// when the native module is absent — jest, or an APK built before notifee was added to the native
+// build. This is the T1 headless push-notify backend: a content-free wake syncs over Tor, then the
+// events it stored are derived into title-only notifications through the shared composers.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let notifee: any = null;
+try {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  notifee = require('@notifee/react-native').default;
+} catch { /* native module not linked — headless notifications are a no-op */ }
 
 const HARD_TIMEOUT_MS = 85_000;
 const WARM_TIMEOUT_MS = 45_000;
@@ -78,6 +101,17 @@ export async function runBackgroundSync(): Promise<void> {
   const deadline = Date.now() + HARD_TIMEOUT_MS;
   const remaining = () => Math.max(0, deadline - Date.now());
 
+  // Timing-correlation defense (T15): randomize when this task actually touches the network relative
+  // to the WorkManager alarm, clamped so it never eats the connect/drain budget. The `remaining() -
+  // 15_000` floor guarantees at least ~15s stays reserved for the warm/cold connect + EOSE drain
+  // under the 85s wall; inert when TIMING_JITTER is off (byte-identical legacy timing).
+  if (TIMING_JITTER) {
+    const jitter = Math.min(syncStartupJitterMs(), Math.max(0, remaining() - 15_000));
+    if (jitter > 0) {
+      await new Promise<void>(r => setTimeout(r, jitter));
+    }
+  }
+
   const secureStorage = trySecureStorage();
 
   // Resolve the active community + relay (set at enrollment). Nothing community-specific is baked
@@ -106,22 +140,40 @@ export async function runBackgroundSync(): Promise<void> {
   // foreground binds Identity (rebuildIdentity), so it reads the right namespaced key. Best-effort:
   // a locked/absent key just yields no pubkey and the DM sub is skipped.
   let myPubkey: string | undefined;
+  let activeSlotId: string | undefined;
+  // The active identity's secret key, held ONLY for this task's headless notify pass so it can
+  // decrypt the DM gift wraps this sync stored. Copied out of the key guard (useSecretKey scrubs its
+  // own buffer after fn returns) and scrubbed in the finally below, so the raw key never outlives the
+  // task and is never persisted.
+  let mySk: Uint8Array | null = null;
   if (secureStorage) {
     try {
       const slotId = (await new KeyRing(secureStorage).getActiveSlotId()) ?? undefined;
+      activeSlotId = slotId;
       const identity = new Identity(secureStorage, slotId);
       if (await identity.isEnrolled()) {
         myPubkey = (await identity.info()).pubkey;
+        mySk = await identity.useSecretKey(sk => Uint8Array.from(sk));
       }
     } catch {
       myPubkey = undefined;
+      mySk = null;
     }
   }
+
+  // NIP-29 groups the user follows — only these raise a headless channel notification (DMs always
+  // notify). loadJoinedGroups is AsyncStorage-backed and never throws; empty set when un-hydrated.
+  const followedGroupIds = new Set(await loadJoinedGroups(activeSlotId));
 
   const manager = createTorManager({transport: 'webtunnel', bootstrapTimeoutMs: 5 * 60_000});
 
   // Boxed so the finally block can close the relay even though it's assigned inside a closure.
   const relayRef: {current: RelayClient | null} = {current: null};
+
+  // Newly-STORED events this sync ingests (RelayClient.onEvent fires only for events that changed the
+  // store, not dupes) — the T1 headless notify pass derives title-only notifications from these after
+  // the drain, over already-in-memory data so it never adds network work under the 85s wall.
+  const collected: Event[] = [];
 
   // Whether THIS task actually brought Tor up. The finally must only stop a daemon this task
   // started — never a daemon the foreground (or anything else) owns — or it would tear down a live
@@ -181,6 +233,28 @@ export async function runBackgroundSync(): Promise<void> {
       return;
     }
 
+    // ── Headless notify backend (T1) ──────────────────────────────────────────────
+    // Register the SAME notifee-backed provider App.tsx uses, then REWIND the session floor: the
+    // provider stamps the floor to `now`, but the event that triggered this push wake is seconds
+    // older, so without the rewind belowSessionFloor() would suppress the very event we woke for.
+    // ensureNotifLoaded pulls the shared persisted HWM so the derive pass dedupes against whatever
+    // the foreground already surfaced. No-op when notifee isn't compiled in (jest / older APK) — the
+    // sync still persists exactly as before, it just fires no notifications.
+    if (notifee) {
+      void notifee.createChannel({id: 'dm', name: 'Direct Messages'});
+      void notifee.createChannel({id: 'channel', name: 'Channel Broadcasts'});
+      void notifee.createChannel({id: 'comment', name: 'Comment Replies'});
+      setNotificationProvider(async (title, channelId, target) => {
+        await notifee.displayNotification({
+          title,
+          android: {channelId, pressAction: {id: 'default'}},
+          data: encodeNavTarget(target),
+        });
+      });
+      setSessionFloor(Math.floor(Date.now() / 1000) - PUSH_NOTIFY_LOOKBACK_SECONDS);
+      await ensureNotifLoaded();
+    }
+
     // ── Open relay and drain to EOSE ──────────────────────────────────────────────
     await new Promise<void>(resolve => {
       const t = setTimeout(resolve, remaining() - 2_000);
@@ -190,6 +264,7 @@ export async function runBackgroundSync(): Promise<void> {
         relayRef.current = new RelayClient(socket, store, {
           plan: createFeedAndDmPlan({store, getMyPubkey: () => myPubkey}),
         });
+        relayRef.current.onEvent(e => collected.push(e));
         relayRef.current.onSynced(() => {
           clearTimeout(t);
           resolve();
@@ -203,8 +278,21 @@ export async function runBackgroundSync(): Promise<void> {
         resolve();
       }
     });
+
+    // ── Derive title-only notifications from what this sync just stored (T1) ───────
+    // Runs over the already-collected in-memory events (no extra network) so it stays under the 85s
+    // wall. Best-effort: any failure is swallowed so the finally's cleanup/persist path always runs.
+    // The composers own all suppression (HWM dedupe, the rewound session floor, isNotifAllowed, mute).
+    try {
+      await deriveHeadlessNotifications({events: collected, mySk, myPubkey, followedGroupIds});
+    } catch {
+      /* headless notify is best-effort — never fail the sync over it */
+    }
   } finally {
     relayRef.current?.close();
+    // Scrub the transient secret-key copy the headless notify pass held (it was copied out of the key
+    // guard, so nothing else zeroes it) — the raw key must never outlive this task.
+    mySk?.fill(0);
     // Release the native SQLite handle so the task leaves no open DB file behind.
     (store as Partial<SqliteEventStore>).close?.();
     // Only stop Tor if this task started it — otherwise we'd stopTor() on a daemon owned elsewhere.

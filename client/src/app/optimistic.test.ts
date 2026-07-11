@@ -8,10 +8,21 @@
  * the relay had already stored the post. markEchoed() remains a harmless redundant confirm for
  * an id the outbox may already have dropped.
  */
+// Send jitter (TIMING_JITTER) ships default-ON, but it is a WIRE-timing-only defense orthogonal to
+// these delivery-classification assertions; the tests await a 0ms flush() and would otherwise race the
+// bounded (150–2500ms) jitter timer. Disable it here so flush() still observes the publish outcome; the
+// jitter behavior itself is covered in AppRuntime.jitter.test.ts. Every other flag (incl.
+// TRUST_RELAY_REJECT_CODES) keeps its real value via requireActual.
+jest.mock('../config', () => ({
+  ...jest.requireActual('../config'),
+  TIMING_JITTER: false,
+}));
+
 import {AppRuntime} from './AppRuntime';
 import {InMemorySecureStorage} from '../keys/keystore';
 import {InMemoryEventStore} from '../nostr/store';
 import {PUBLISH_TIMEOUT_MESSAGE} from '../nostr/RelayClient';
+import {defaultRelayCapabilities} from '../nostr/capabilities';
 import {Enrollment} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
 import type {Session} from '../onboarding/enrollment';
@@ -227,6 +238,76 @@ describe('optimistic writes', () => {
     snap = runtime.getSnapshot();
     expect(snap.sendStatus.get(item!.id)).toBe('confirmed');
 
+    runtime.dispose();
+  });
+});
+
+describe('T12-S6: deliver retryable decision routes through the gated reject-code table', () => {
+  async function rejectingRuntime(message: string): Promise<AppRuntime> {
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store: new InMemoryEventStore(),
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: false, message}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    return runtime;
+  }
+
+  // Stub the relay caps the deliver() gate reads (default advertises rejectCodesVersion 0 → legacy).
+  function stubCaps(runtime: AppRuntime, rejectCodesVersion: number): void {
+    jest
+      .spyOn(runtime, 'relayCapabilities')
+      .mockReturnValue({...defaultRelayCapabilities(), rejectCodesVersion});
+  }
+
+  it('caps v3 + trust: a terminal code stays terminal even when its prose reads transient (B1 win)', async () => {
+    // [too_many_tags] ∉ RETRYABLE_CODES, so under trust it is terminal — despite the prose "too many"
+    // that the legacy substring heuristic would treat as retryable.
+    const msg = '[too_many_tags] too many tags (3, max 2)';
+    const runtime = await rejectingRuntime(msg);
+    stubCaps(runtime, 3);
+
+    await runtime.post('trusted terminal', []);
+    await flush();
+
+    const snap = runtime.getSnapshot();
+    const item = snap.feed.items.find(i => i.content === 'trusted terminal');
+    expect(snap.sendStatus.get(item!.id)).toBe('rejected'); // code-authoritative terminal
+    expect(snap.sendReasons.get(item!.id)).toBe(msg); // RAW message stored (calm mapping is at render)
+    runtime.dispose();
+  });
+
+  it('caps v2 (pre-flip): the SAME message keeps the legacy prose heuristic → retryable failed', async () => {
+    // With the relay advertising < CAPS_REJECT_CODES_MACHINE_MIN the gate falls back to classifyRejection,
+    // whose "too many" transient substring wins → 'failed' (byte-identical to pre-change behavior).
+    const msg = '[too_many_tags] too many tags (3, max 2)';
+    const runtime = await rejectingRuntime(msg);
+    stubCaps(runtime, 2);
+
+    await runtime.post('legacy retryable', []);
+    await flush();
+
+    const snap = runtime.getSnapshot();
+    const item = snap.feed.items.find(i => i.content === 'legacy retryable');
+    expect(snap.sendStatus.get(item!.id)).toBe('failed'); // legacy heuristic unchanged
+    runtime.dispose();
+  });
+
+  it('caps v3 + trust: a transient rate-limit code is retryable (failed, auto-resends)', async () => {
+    const msg = '[rate_limited_dm] the community is busy (retry_after=60)';
+    const runtime = await rejectingRuntime(msg);
+    stubCaps(runtime, 3);
+
+    await runtime.post('busy now', []);
+    await flush();
+
+    const snap = runtime.getSnapshot();
+    const item = snap.feed.items.find(i => i.content === 'busy now');
+    expect(snap.sendStatus.get(item!.id)).toBe('failed'); // rate_limited_dm ∈ RETRYABLE_CODES
     runtime.dispose();
   });
 });

@@ -51,13 +51,21 @@ import type {RelayClientOptions} from './src/nostr/RelayClient';
 import {MirrorSet} from './src/nostr/MirrorSet';
 import type {ReqFilter} from './src/nostr/protocol';
 import {relayBackoffMs, shouldRotateCircuit} from './src/nostr/reconnectBackoff';
-import {createFeedAndDmPlan, buildFeedFilter, highWaterSince, FEED_KINDS, groupChatSince} from './src/nostr/subscriptionPlan';
+import {createFeedAndDmPlan, buildFeedFilter, buildReconcileFilter, SYNC_ROUTINE_WINDOW_SECONDS, TEXT_ONLY_FEED_KINDS, highWaterSince, FEED_KINDS, groupChatSince} from './src/nostr/subscriptionPlan';
+import {loadWatermark, saveWatermark, setWatermarkRuntime, getWatermarkRuntime} from './src/nostr/syncWatermark';
+import {recordSyncStat} from './src/nostr/syncStats';
+import {buildFeedSnapshot, saveFeedSnapshot, loadFeedSnapshot} from './src/nostr/feedSnapshot';
+import {prefetchPriorityContent} from './src/nostr/prefetch';
+import {communityId, CommunityStore} from './src/communities/communityStore';
+import {toRetentionPolicy} from './src/moderation/organizerConfig';
+import {randomizedSyncPeriodMinutes, SYNC_FLEX_MINUTES} from './src/background/syncSchedule';
+import {pushEnabled, buildRegistration, registerWithWatcher, registerApp, getDistributor, getEndpoint, hasUnifiedPushModule} from './src/push/unifiedPush';
 import {Kind, GroupKind} from './src/contracts';
 import {createTorRelaySocket} from './src/nostr/torSocket';
 import {torFetchText} from './src/media/torHttp';
 import {getActiveCommunityKey} from './src/blind/communityKey';
 import {warmAuthorResolution} from './src/blind/identity';
-import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, COLD_FEED_LIMIT, RELAY_SUPPORTS_NIP29, GUIDED_AUTO_LADDER, TOR_DORMANCY, COMMUNITY_SEEDED_BRIDGES} from './src/config';
+import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, COLD_FEED_LIMIT, RELAY_SUPPORTS_NIP29, GUIDED_AUTO_LADDER, TOR_DORMANCY, COMMUNITY_SEEDED_BRIDGES, SYNC_TOR_TUNING, SYNC_LOW_BANDWIDTH, SYNC_TOR_BUCKETS, SYNC_TOR_FRAME_BYTES, COMPACTION_V2, PUSH_UNIFIEDPUSH, TIMING_JITTER} from './src/config';
 import {DEFAULT_TAG_POLICY, KIND_TAG_POLICY} from './src/feed/tagPolicy';
 import {DEFAULT_LABELS} from './src/feed/labels';
 import {DEFAULT_POST_RULES} from './src/feed/postRules';
@@ -1164,8 +1172,9 @@ function App(): React.JSX.Element {
     void Linking.getInitialURL().then(url => { if (url) deliverDeepLink(url); });
 
     // AppState: schedule the WorkManager periodic sync when we go to background; cancel it
-    // when we return to foreground (the live connection loop handles sync there). Jittered
-    // ~15-min period with a 5-min flex window defeats fixed-schedule timing correlation.
+    // when we return to foreground (the live connection loop handles sync there). The sync PERIOD is
+    // randomized per background transition (T15, ~15-26 min under TIMING_JITTER; fixed 15 flag-off)
+    // on top of the 5-min flex window, so a fixed schedule can't be locked onto for timing correlation.
     // On background, Tor is stopped after a 30-second grace period so the OS can reclaim
     // resources; WorkManager reconnects on the next jittered wake cycle.
     let backgroundGraceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1230,7 +1239,11 @@ function App(): React.JSX.Element {
         // a quick resume — a device-seizure gap — and background timers are throttled/unreliable
         // anyway. No-op when the user has turned the lock screen off. Also drops the vault session.
         runtimeRef.current?.lock();
-        workManager.scheduleSync(15, 5);
+        // T15-S4 (timing-correlation defense): with TIMING_JITTER on (ships default-ON), the PERIOD
+        // itself is randomized in [15,26] min per background transition — not just the flex window —
+        // so the background sync's observable relay/onion activity doesn't fall on a fixed cadence.
+        // Flag OFF → scheduleSync(15, SYNC_FLEX_MINUTES) = scheduleSync(15, 5), byte-identical to today.
+        workManager.scheduleSync(TIMING_JITTER ? randomizedSyncPeriodMinutes() : 15, SYNC_FLEX_MINUTES);
         if (TOR_DORMANCY) {
           // T4: after the grace period, idle Tor DORMANT (daemon kept alive, relay closed, reconnect
           // paused) instead of force-killing it. desiredConnected stays TRUE throughout dormancy —
@@ -1264,6 +1277,15 @@ function App(): React.JSX.Element {
     // Async setup: build the persistent encrypted cache first, then wire the runtime + relay.
     const setup = async (): Promise<void> => {
       let relay: MirrorSet | null = null;
+      // T16-S3 (ship-dark behind COMPACTION_V2): per-cid durable feed-snapshot high-water floor,
+      // seeded from secure storage on cold boot in startRelay() and read by the reconcile filter so a
+      // compaction-blanked low-volume kind isn't re-fetched over Tor. Stays empty (and is never read)
+      // when the flag is off — every consumer gates on COMPACTION_V2 first.
+      const snapshotHighWaterByCid = new Map<string, Record<number, number>>();
+      // T1 (ship-dark behind PUSH_UNIFIEDPUSH): the member's joined-group ids, mirrored from the
+      // runtime snapshot so the push registration's coarse `h:` trigger keys stay current. Only ever
+      // updated when the flag is on (the mirror in runtime.subscribe below is flag-guarded).
+      let pushGroupIds: string[] = [];
       // Track the current relay socket so the community switcher can close it (→ reconnect).
       let activeSocket: ReturnType<typeof createTorRelaySocket> | null = null;
       // Suppresses the relay's auto-reconnect while a community switch tears the socket down on
@@ -1277,10 +1299,29 @@ function App(): React.JSX.Element {
       // swaps to the target's on every switch. RAM-only on a build without secure storage.
       const makeStore = async (cid: string | null): Promise<EventStore> => {
         if (!secureStorage) return new InMemoryEventStore();
-        return (
-          (await createEncryptedEventStore(secureStorage, cid ?? undefined)) ??
-          (await PersistentEventStore.create(secureStorage, cid ?? undefined))
-        );
+        // T16-S2 (ship-dark behind COMPACTION_V2): seed the per-community SqliteEventStore with the
+        // organizer-tuned retention caps at open, so cold boot prunes with the org policy BEFORE the
+        // first prune fires. Flag OFF → `policy` is undefined and the 3rd arg is dropped, so the call
+        // is byte-identical to today (default caps). The active community's storagePolicy is read from
+        // a fresh CommunityStore (constructed only on this branch, so flag-off never touches storage).
+        const policy = COMPACTION_V2
+          ? toRetentionPolicy((await new CommunityStore(secureStorage).active())?.storagePolicy)
+          : undefined;
+        const created =
+          (await createEncryptedEventStore(secureStorage, cid ?? undefined, policy)) ??
+          (await PersistentEventStore.create(secureStorage, cid ?? undefined));
+        // T16-S3: on every REAL compaction (SqliteEventStore fires this ONLY when COMPACTION_V2 pruned
+        // something), snapshot the feed high-water so aggressive pruning never blanks the cold-boot
+        // feed or forces a Tor re-fetch. Only SqliteEventStore exposes the observer; the in-memory /
+        // persistent fallbacks lack it, so the optional-call `?.` no-ops there. Flag OFF → never fires.
+        if (COMPACTION_V2) {
+          (created as {setCompactionObserver?: (cb: (s: EventStore) => void) => void})
+            .setCompactionObserver?.(s => {
+              const snap = buildFeedSnapshot(s, FEED_KINDS);
+              void saveFeedSnapshot(secureStorage, cid ?? undefined, snap);
+            });
+        }
+        return created;
       };
       // A swappable shell held by BOTH the runtime and every RelayClient, so a community switch only
       // needs to swap the inner store (the runtime does this) and both sides follow. Starts empty;
@@ -1758,6 +1799,63 @@ function App(): React.JSX.Element {
         return runtime.unlockContentEpoch(connect, epoch).then(r => r.ok).catch(() => false);
       };
 
+      // ── T1 UnifiedPush registration (ship-dark behind PUSH_UNIFIEDPUSH) ─────────────────────────
+      // Real "content-free wake over Tor": when the flag is on AND the relay advertises a push
+      // watcher (pushEnabled) AND a distributor + native connector are present, register the app and
+      // POST a coarse-key registration (p:/h:/e: — already-public tag values, no npub-to-name and no
+      // content) to the watcher over the SAME torHttp chokepoint. ANY absence or failure silently
+      // falls through to the unchanged WorkManager polling in the AppState handler above. Every step
+      // is gated on PUSH_UNIFIEDPUSH so flag-off adds no behavior whatsoever. The helpers below are
+      // defined unconditionally (startRelay's onSynced references pushHeartbeat) but only INVOKED
+      // under the flag; each also guards internally on pushEnabled.
+      let lastPushRegisterAt = 0;
+      const pushRegister = async (endpoint: string): Promise<void> => {
+        const caps = runtime.relayCapabilities();
+        const watcher = caps.push?.watcher;
+        const ntfy = caps.push?.ntfy;
+        if (!pushEnabled(caps) || !watcher || !ntfy) return;
+        const reg = buildRegistration(endpoint, {
+          myPubkey: runtime.getPubkey() ?? '',
+          groupIds: pushGroupIds,
+          allowedNtfyHost: ntfy,
+          ttlSeconds: 7 * 24 * 60 * 60,
+        });
+        if (reg) {
+          lastPushRegisterAt = Date.now();
+          void registerWithWatcher(watcher, reg, manager);
+        }
+      };
+      // TTL heartbeat: re-register on relay sync (debounced ~hourly) so the watcher entry never
+      // expires and picks up newly-joined groups. Reads the persisted endpoint; no-op without one.
+      const pushHeartbeat = (): void => {
+        if (Date.now() - lastPushRegisterAt < 60 * 60_000) return;
+        void (async () => {
+          if (!pushEnabled(runtime.relayCapabilities())) return;
+          const endpoint = await getEndpoint();
+          if (endpoint) await pushRegister(endpoint);
+        })();
+      };
+      if (PUSH_UNIFIEDPUSH) {
+        // One-shot registration at startup, only when the relay advertises a watcher, a distributor
+        // is installed, and the native connector is compiled in. The endpoint arrives asynchronously
+        // via the StiqPushEvent 'endpoint' event below (and getEndpoint on the heartbeat).
+        void (async () => {
+          if (!pushEnabled(runtime.relayCapabilities())) return;
+          if (!hasUnifiedPushModule()) return;
+          if (!(await getDistributor())) return;
+          await registerApp();
+        })();
+        const pushSub = DeviceEventEmitter.addListener(
+          'StiqPushEvent',
+          (e: {type?: string; endpoint?: string}) => {
+            if (e?.type === 'endpoint' && typeof e.endpoint === 'string') {
+              void pushRegister(e.endpoint);
+            }
+          },
+        );
+        cleanups.push(() => pushSub.remove());
+      }
+
       // Open the relay WebSocket through Tor and auto-retry if the socket closes.
       // The relay WS can fail during bootstrap (TorService broadcasts STATUS_ON when SOCKS
       // is ready, before 100% consensus is loaded) — the retry fires after Tor is fully up.
@@ -1884,6 +1982,34 @@ function App(): React.JSX.Element {
           // (federation P2 §1.1/§1.4) reuses this shape for its reconcile-only secondary children,
           // swapping only `plan`.
           const feedIsWarm = highWaterSince(store, FEED_KINDS, 0) !== undefined;
+          // T10/T16 sync-tuning inputs, all derived once per (re)connect. `cid` is the active
+          // community's stable onion-host id (the watermark + snapshot keys). Every branch below is
+          // flag-gated so with SYNC_TOR_TUNING/SYNC_LOW_BANDWIDTH/COMPACTION_V2 all OFF the negentropy
+          // options are byte-identical to master (buckets/frameSizeLimit undefined → engine 16/0,
+          // filter → buildFeedFilter, getItems over FEED_KINDS, no onReconciled).
+          const cid = communityId(activeRelayUrl);
+          // T10-S4: hydrate the per-community reconcile-watermark runtime mirror on (re)connect. The
+          // reconcile filter reads getWatermarkRuntime(cid) SYNCHRONOUSLY, so this best-effort async
+          // seed simply lets the mirror return undefined (today's window) until it lands.
+          if (SYNC_TOR_TUNING && secureStorage) {
+            void loadWatermark(secureStorage, cid).then(w => {
+              if (w != null) setWatermarkRuntime(cid, w);
+            });
+          }
+          // T16-S3: seed the durable feed-snapshot high-water floor on cold boot so a compaction that
+          // age-expired a low-volume kind can't re-stream a huge window over Tor. Best-effort/async;
+          // the reconcile filter reads snapshotFloor() live and simply sees undefined until it lands.
+          if (COMPACTION_V2 && secureStorage) {
+            void loadFeedSnapshot(secureStorage, cid).then(s => {
+              if (s) snapshotHighWaterByCid.set(cid, s.highWater);
+            });
+          }
+          // T10-S6: the kind universe the reconcile fingerprints. Low-bandwidth mode drops the
+          // media-heavy kinds so text lands first over a metered circuit; BOTH the wire filter and
+          // getItems MUST use this identical set or the two sides fingerprint different universes.
+          const reconcileKinds = SYNC_LOW_BANDWIDTH ? TEXT_ONLY_FEED_KINDS : FEED_KINDS;
+          const snapshotFloor = (): Record<number, number> | undefined =>
+            COMPACTION_V2 ? snapshotHighWaterByCid.get(cid) : undefined;
           const primaryOptions: RelayClientOptions = {
             // Native WebSocket events arrive on the old-architecture JS thread. Drain a few frames
             // per macrotask so taps/navigation can run while a first-sync backlog is being verified.
@@ -1901,23 +2027,42 @@ function App(): React.JSX.Element {
               getMyPubkey: () => runtime.getPubkey(),
               getOrganizerPubkey: () => runtime.getOrganizerPubkey(),
               getAllowedKinds: () => runtime.relayCapabilities().allowedKinds,
+              // T16-S3: seed the plan's since-derived subs from the durable feed snapshot floor
+              // (undefined flag-off → byte-identical). The standing live feed REQ stays limit-only.
+              snapshotHighWater: snapshotFloor(),
             }),
             negentropy: NEGENTROPY_SYNC && feedIsWarm
               ? {
                   subId: 'feed-neg',
-                  // Keep NIP-77 inside the same incremental window as the live REQ — both derive
-                  // from buildFeedFilter, so the reconciliation covers exactly the live REQ's warm
-                  // `since` window (this branch never runs cold, so the cold `limit` shape doesn't
-                  // apply here).
-                  filter: () => buildFeedFilter(store),
+                  // T10-S4: larger initiator branching + bounded outbound frames cut reconcile
+                  // round-trips over Tor. Flag OFF → both undefined → engine defaults (16 buckets,
+                  // 0 = unlimited frame), byte-identical to master.
+                  buckets: SYNC_TOR_TUNING ? SYNC_TOR_BUCKETS : undefined,
+                  frameSizeLimit: SYNC_TOR_TUNING ? SYNC_TOR_FRAME_BYTES : undefined,
+                  // Reconcile window. Flag OFF (both SYNC_TOR_TUNING and SYNC_LOW_BANDWIDTH) →
+                  // buildFeedFilter(store) exactly as master (the extra undefined args are defaults,
+                  // and snapshotFloor() is undefined unless COMPACTION_V2). ON → a watermark-windowed
+                  // (T10-S4) and/or text-only (T10-S6) reconcile filter over the SAME kind set as
+                  // getItems below. fallbackFilter stays the legacy buildFeedFilter (regression firewall).
+                  filter: () =>
+                    SYNC_TOR_TUNING || SYNC_LOW_BANDWIDTH
+                      ? buildReconcileFilter(store, {
+                          watermarkSince: SYNC_TOR_TUNING ? getWatermarkRuntime(cid) : undefined,
+                          windowSeconds: SYNC_ROUTINE_WINDOW_SECONDS,
+                          kinds: reconcileKinds,
+                          snapshotHighWater: snapshotFloor(),
+                        })
+                      : buildFeedFilter(store, undefined, undefined, snapshotFloor()),
                   // getItems only extracts {id, created_at} from the feed buckets. This once
                   // JSON.parsed every raw feed row on every connect/pull-to-refresh, but the store
                   // is now memory-first (sqliteStore.ts, 455fe0b): query() serves warm buckets from
                   // RAM with no SELECT/parse. The residual is a RAM gather + one sort per call —
                   // trivial at community scale and confined to spinner-covered (re)connect/refresh
                   // moments — so a dedicated id/created_at accessor isn't worth the extra store API.
+                  // Uses `reconcileKinds` so the snapshot mirrors the wire filter's kind set exactly
+                  // (FEED_KINDS flag-off; TEXT_ONLY_FEED_KINDS under SYNC_LOW_BANDWIDTH).
                   getItems: filter => {
-                    let events = store.query({kinds: FEED_KINDS});
+                    let events = store.query({kinds: reconcileKinds});
                     if (filter.since !== undefined) {
                       events = events.filter(e => e.created_at >= filter.since!);
                     }
@@ -1930,6 +2075,20 @@ function App(): React.JSX.Element {
                     return events.map(e => ({id: e.id, timestamp: e.created_at}));
                   },
                   fallbackFilter: () => buildFeedFilter(store),
+                  // T10-S4: record the round for the local sync-diagnostics ring, and (only on a
+                  // completed round — never a fallback) advance the per-community watermark so the
+                  // next routine refresh reconciles just the recent window. Gated on SYNC_TOR_TUNING
+                  // so flag-off attaches NO observer (byte-identical to master's no-onReconciled).
+                  onReconciled: SYNC_TOR_TUNING
+                    ? stats => {
+                        recordSyncStat(stats);
+                        if (!stats.fellBack && secureStorage) {
+                          const through = Math.floor(Date.now() / 1000);
+                          setWatermarkRuntime(cid, through);
+                          void saveWatermark(secureStorage, cid, through);
+                        }
+                      }
+                    : undefined,
                 }
               : undefined,
           };
@@ -1971,6 +2130,15 @@ function App(): React.JSX.Element {
             onMirrorObservedGood: spec => runtime.recordKnownGoodMirror(spec),
           });
           relayRef.current = relay;
+          // T10-S6 (ship-dark behind SYNC_LOW_BANDWIDTH): pull the organizer's most recent
+          // announcements AHEAD of the general reconcile so the highest-value content lands first over
+          // a metered circuit. Pure orchestration over the relay's existing chunked fetchByFilter —
+          // no-ops for absent targets and never throws. (App.tsx holds no active-space handle here, so
+          // the pinned-message target is supplied by the per-space open path, not this connect hook.)
+          // Flag OFF → never called, so this is inert.
+          if (SYNC_LOW_BANDWIDTH) {
+            prefetchPriorityContent(relay, {organizerPubkey: runtime.getOrganizerPubkey()});
+          }
           // A live onion circuit is proven by EITHER a delivered EVENT or an EOSE. EOSE means the
           // relay accepted our subscription and finished its (possibly EMPTY) backlog — which is a
           // perfectly healthy connection. Without counting EOSE, a relay that simply has no NEW
@@ -1992,6 +2160,10 @@ function App(): React.JSX.Element {
             // useful background task out of the initial relay history burst; on-demand draws still
             // run immediately if the user posts before sync finishes.
             maybeDrawTokens();
+            // T1: TTL push-registration heartbeat (debounced ~hourly inside). Flag-gated → inert off.
+            if (PUSH_UNIFIEDPUSH) {
+              pushHeartbeat();
+            }
           });
           // EVERY received event (incl. a duplicate echo of our own optimistic write) proves the
           // circuit is alive AND confirms delivery. Keyed off onSeen, NOT onEvent: our own post is
@@ -2107,7 +2279,14 @@ function App(): React.JSX.Element {
         }
       });
 
-      const unsubscribeRuntime = runtime.subscribe(setSnapshot);
+      const unsubscribeRuntime = runtime.subscribe(s => {
+        setSnapshot(s);
+        // T1: mirror the member's joined-group ids for the (dark) push registration payload. Gated
+        // on the flag so the flag-off callback is byte-identical to passing `setSnapshot` alone.
+        if (PUSH_UNIFIEDPUSH) {
+          pushGroupIds = s.groups.map(g => g.id);
+        }
+      });
 
       cleanups.push(() => {
         clearProactiveTimer();
@@ -2371,6 +2550,7 @@ function App(): React.JSX.Element {
       pinEnabled={snapshot.pinEnabled}
       connection={connection}
       torBootstrap={torBootstrap}
+      torPhase={torPhase}
       onRetryTor={() => applyTorPrefsRef.current?.()}
       feed={snapshot.feed}
       storeVersions={snapshot.storeVersions}

@@ -10,6 +10,11 @@
  * Uses the same in-memory enrollment harness as capabilityConsumers.test.ts, and mocks the Tor
  * round-trips (runReadUnlock / runTokenDraw) exactly as the existing blind tests do.
  */
+// TIMING_JITTER (T15) ships default-ON but delays only the background wire send; these delivery-timing
+// assertions run against a synchronous flush(), so disable the jitter here (jest.mock hoists above the
+// imports). Every other config value keeps its real value via requireActual.
+jest.mock('../config', () => ({...jest.requireActual('../config'), TIMING_JITTER: false}));
+
 import {AppRuntime} from './AppRuntime';
 import * as readUnlockMod from '../blind/readUnlock';
 import * as drawMod from '../blind/drawExchange';

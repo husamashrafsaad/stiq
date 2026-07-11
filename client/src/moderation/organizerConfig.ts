@@ -17,6 +17,8 @@ import type {Event} from 'nostr-tools/pure';
 import {Kind} from '../nostr/events';
 import type {EventStore} from '../nostr/store';
 import {REACTION_RETENTION, TIMELINE_RETENTION, type RetentionPolicy} from '../nostr/sqliteStore';
+import {validateBridgeLine} from '../tor/torSettings';
+import {MAX_SEEDED_BRIDGES} from '../onboarding/join';
 
 export const ORGANIZER_D_MODERATORS = 'stiq:moderators';
 export const ORGANIZER_D_LIMITS = 'stiq:limits';
@@ -221,6 +223,52 @@ export function toRetentionPolicy(p: StoragePolicy | undefined): Partial<Retenti
     out.collapseReplaceable = p.collapseReplaceable;
   }
   return out;
+}
+
+// ── Community-seeded transport bridges (T14 stiq:bridges) ───────────────────────────────────────
+// The organizer can OPTIONALLY seed obfs4/webtunnel bridge lines onto the community so the WebTunnel
+// tier — which ships zero bundled bridges — can still bootstrap on a network where the Tor moat is
+// blocked. Delivered over the same organizer-signed kind-30078 rail as the other stiq: configs (new
+// d="stiq:bridges", compact wire `{b:[lines]}`) and parsed here structurally like currentStoragePolicy.
+// Whole doc is inert when the client's COMMUNITY_SEEDED_BRIDGES flag is off.
+
+export const ORGANIZER_D_BRIDGES = 'stiq:bridges';
+
+/**
+ * Current community-seeded bridge lines from the organizer's latest stiq:bridges doc, or undefined when
+ * no organizer is configured / none is published. Structurally mirrors {@link currentStoragePolicy}:
+ * reads the latest organizer-signed doc and JSON-parses its `{b:[lines]}` content, then runs the SAME
+ * per-line guard the join-code parser and community store use ({@link validateBridgeLine} → obfs4 /
+ * webtunnel ONLY), dedupes, and caps at {@link MAX_SEEDED_BRIDGES}. Returns undefined (never `[]`) when
+ * nothing survives, so the field stays absent-stays-absent through communityStore.upsert's merge.
+ * Tolerant of malformed JSON (returns undefined).
+ */
+export function currentSeededBridges(
+  store: EventStore,
+  organizerNpub: string | undefined,
+): string[] | undefined {
+  const hex = organizerHex(organizerNpub);
+  if (!hex) return undefined;
+  const ev = latestConfig(store, hex, ORGANIZER_D_BRIDGES);
+  if (!ev) return undefined;
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(ev.content) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(raw.b)) return undefined;
+  const out: string[] = [];
+  for (const line of raw.b) {
+    if (typeof line !== 'string') continue;
+    const trimmed = line.trim();
+    const kind = validateBridgeLine(trimmed);
+    if ((kind === 'obfs4' || kind === 'webtunnel') && !out.includes(trimmed)) {
+      out.push(trimmed);
+    }
+    if (out.length >= MAX_SEEDED_BRIDGES) break;
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 // ── Per-mod permissions, mod-action limits, governance, community config ────────

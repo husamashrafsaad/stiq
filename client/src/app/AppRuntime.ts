@@ -53,10 +53,20 @@ import {RealBlindRsa} from '../onboarding/blindrsaReal';
 import type {RelaySocket} from '../nostr/socket';
 import {
   CAPS_SCHEMA_PURPOSE_FINGERPRINTS,
+  CAPS_REJECT_CODES_MACHINE_MIN,
   defaultRelayCapabilities,
   parseRelayCapabilities,
   type RelayCapabilities,
 } from '../nostr/capabilities';
+import {
+  TIMING_JITTER,
+  TRUST_RELAY_REJECT_CODES,
+  COMPACTION_V2,
+  COMMUNITY_SEEDED_BRIDGES,
+} from '../config';
+import {sendJitterMs} from '../timing/sendJitter';
+import {parseRejection, isRetryable} from '../nostr/rejection';
+import {clearFeedSnapshot} from '../nostr/feedSnapshot';
 import {log} from '../util/log';
 import {KeyStore, type SecureStorage} from '../keys/keystore';
 import {multiGet} from '../keys/nativeKeystore';
@@ -241,6 +251,11 @@ import {
   currentModLimits,
   currentCommunityConfig,
   currentGovernance,
+  currentStoragePolicy,
+  currentSeededBridges,
+  toRetentionPolicy,
+  ORGANIZER_D_STORAGE,
+  ORGANIZER_D_BRIDGES,
   type ModScope,
   type CommunityConfig,
   type Governance,
@@ -2239,6 +2254,21 @@ export class AppRuntime {
     }
   }
 
+  /**
+   * Timing-correlation defense (T15): a small, bounded, uniformly-random delay applied to the
+   * NETWORK send of a write — never to the optimistic UI render (that already happened in
+   * publishOptimistic). Gated on the default-ON TIMING_JITTER kill-switch; a zero/negative draw or
+   * the flag off is a byte-identical no-op. Awaited as the FIRST statement inside deliver()'s try so
+   * every write funnelling through deliver (posts/votes/comments, DM gift wraps, and reconnect/backoff
+   * resends) inherits it without touching RelayClient or the isolated blind-post circuit.
+   */
+  private async applySendJitter(): Promise<void> {
+    if (!TIMING_JITTER) return;
+    const ms = sendJitterMs();
+    if (ms <= 0) return;
+    await new Promise<void>(resolve => setTimeout(resolve, ms));
+  }
+
   /** Push one event to the relay and update its outbox status (background; never throws).
    *  `attempt` counts local backoff resends (see scheduleResend) — 0 for the original send and
    *  every manual retry / reconnect resend. */
@@ -2251,6 +2281,9 @@ export class AppRuntime {
     if (this.inFlightDeliveries.has(event.id)) return;
     this.inFlightDeliveries.add(event.id);
     try {
+      // Timing-correlation defense (T15): defer only the wire send by a small bounded random delay;
+      // the optimistic render already happened in publishOptimistic, so this is invisible to the user.
+      await this.applySendJitter();
       const result = await this.deps.publish?.(event);
       if (result?.accepted) {
         await this.outbox.markAccepted(event.id);
@@ -2287,7 +2320,19 @@ export class AppRuntime {
         // event carries the same now-stale token, so re-sending it just earns the same "no" and burns
         // Tor bandwidth. markRejected keeps the optimistic copy with its reason and drops it from the
         // auto-resend set — a user-initiated Retry stays available.
-        if (classifyRejection(result.message).retryable) {
+        // T12-S6: route the retryable decision through the authoritative machine-code table ONLY when
+        // the relay guarantees it (advertises reject_codes_version >= CAPS_REJECT_CODES_MACHINE_MIN) AND
+        // the TRUST_RELAY_REJECT_CODES kill-switch is on. Otherwise keep the legacy prose heuristic
+        // (classifyRejection) so the pre-flip path — today's live relay advertises v2 — stays
+        // byte-identical. Either way the RAW relay message is stored (markRejected); the calm mapping is
+        // done at render, so outbox.reasons() is unchanged.
+        const trustCodes =
+          TRUST_RELAY_REJECT_CODES &&
+          this.relayCapabilities().rejectCodesVersion >= CAPS_REJECT_CODES_MACHINE_MIN;
+        const retryable = trustCodes
+          ? isRetryable(parseRejection(result.message), {trustCodes: true})
+          : classifyRejection(result.message).retryable;
+        if (retryable) {
           await this.outbox.markFailed(event.id);
         } else {
           await this.outbox.markRejected(event.id, result.message);
@@ -5395,6 +5440,10 @@ export class AppRuntime {
     }
     if (this.deps.secureStorage) {
       await wipeEncryptedCache(this.deps.secureStorage, id);
+      // Erase this community's durable feed-state snapshot (T16-S3) too, so a removed community leaves
+      // no cached high-water / post-id trace (feedSnapshot.ts wipe-path note: the snapshot must be
+      // enumerated by removeCommunity + the duress targets alongside the per-community event cache).
+      await clearFeedSnapshot(this.deps.secureStorage, id);
     }
   }
 
@@ -5750,6 +5799,7 @@ export class AppRuntime {
         for (const community of await communities.list()) {
           const cid = community.id;
           await wipeEncryptedCache(storage, cid);
+          await clearFeedSnapshot(storage, cid); // durable feed-state snapshot (T16-S3)
           await removeSecure(eventsCacheKey(cid)); // non-sqlite fallback event cache blob
           await removeSecure(displayNameBookKey(cid)); // learned npub→name phonebook
           await removeSecure(gradientBookKey(cid)); // learned npub→gradient phonebook
@@ -5980,6 +6030,29 @@ export class AppRuntime {
           this.activeCommunity = {...this.activeCommunity, mirrorsOrg: v, mirrorsOrgAt: createdAt};
         }
         return {mirrorsOrg: v, mirrorsOrgAt: createdAt};
+      }
+      case ORGANIZER_D_STORAGE: {
+        // Organizer-tunable retention policy (T16-S2). Dark unless COMPACTION_V2 is on. The just-arrived
+        // doc is already persisted (RelayClient saves before onEvent, per App.tsx onSeen/onEvent split),
+        // so currentStoragePolicy reads the freshest value; apply it to the LIVE store's caps without a
+        // restart, and return the patch so it also persists on the community for the next cold boot.
+        if (!COMPACTION_V2) return null;
+        const policy = currentStoragePolicy(this.deps.store, this.organizerNpub());
+        if (!policy) return null; // malformed/absent → null (no watermark advance), like the sibling cases
+        const inner =
+          (this.deps.store as {current?: unknown}).current ?? this.deps.store;
+        (inner as {setRetentionPolicy?: (p: ReturnType<typeof toRetentionPolicy>) => void})
+          .setRetentionPolicy?.(toRetentionPolicy(policy));
+        return {storagePolicy: policy};
+      }
+      case ORGANIZER_D_BRIDGES: {
+        // Community-seeded transport bridges (T14-S5). Dark unless COMMUNITY_SEEDED_BRIDGES is on. Parse
+        // the organizer's latest stiq:bridges doc (validated obfs4/webtunnel only, deduped + capped) and
+        // persist on the community; App.tsx resolveBridges consumes seededBridges as a zero-network
+        // webtunnel/obfs4 source. Return null when nothing survives so absent-stays-absent is preserved.
+        if (!COMMUNITY_SEEDED_BRIDGES) return null;
+        const seeded = currentSeededBridges(this.deps.store, this.organizerNpub());
+        return seeded ? {seededBridges: seeded} : null;
       }
       default:
         return null;

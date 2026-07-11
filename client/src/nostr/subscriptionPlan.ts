@@ -172,6 +172,15 @@ export interface FeedAndDmPlanOptions {
    * (C6). Absent / caps fallback (a superset of the client's kinds) → no warning, unchanged behaviour.
    */
   getAllowedKinds?: () => readonly number[];
+  /**
+   * Durable feed-state snapshot floor (T16-S3): a per-kind high-water map (from feedSnapshot.ts)
+   * seeded on cold boot so an aggressive compaction that age-expired a low-volume kind's only rows
+   * can't drop the incremental `since` back to the cold horizon and re-stream a large window over
+   * Tor. Threaded into the since-derived subscriptions via {@link highWaterSince} (the floor only
+   * ever RAISES `since` and only for kinds actually present in the snapshot). Omitted ⇒ byte-identical
+   * to today; the standing live feed REQ stays limit-only regardless (it never carries a `since`).
+   */
+  snapshotHighWater?: Record<number, number>;
 }
 
 const DEFAULT_OVERLAP_SECONDS = 300;
@@ -193,13 +202,28 @@ const DEFAULT_SELF_PROFILE_LIMIT = 500;
 
 /**
  * Newest cached `created_at` for `kinds` minus `overlap`, or undefined for a cold cache.
+ *
+ * `snapshotHighWater` (T16-S3, optional) is a durable per-kind floor: when aggressive compaction
+ * (COMPACTION_V2) age-expires a low-volume kind's ONLY cached rows, the live store high-water would
+ * drop back to the cold horizon and re-stream a large window over Tor. Flooring `latest` at the
+ * snapshot's recorded high-water for any of `kinds` prevents that regression. It only ever RAISES
+ * `latest` (max), and is entirely inert when omitted (the default path is byte-identical).
  */
 export function highWaterSince(
   store: EventStore,
   kinds: number[],
   overlapSeconds: number,
+  snapshotHighWater?: Record<number, number>,
 ): number | undefined {
-  const latest = store.latestCreatedAt(kinds);
+  let latest = store.latestCreatedAt(kinds);
+  if (snapshotHighWater) {
+    for (const kind of kinds) {
+      const snap = snapshotHighWater[kind];
+      if (snap !== undefined && (latest === undefined || snap > latest)) {
+        latest = snap;
+      }
+    }
+  }
   if (latest === undefined) {
     return undefined;
   }
@@ -289,9 +313,10 @@ export function buildFeedFilter(
   store: EventStore,
   overlapSeconds = DEFAULT_OVERLAP_SECONDS,
   feedLimit = DEFAULT_FEED_LIMIT,
+  snapshotHighWater?: Record<number, number>,
 ): ReqFilter {
   const filter: ReqFilter = {kinds: FEED_KINDS};
-  const since = highWaterSince(store, FEED_KINDS, overlapSeconds);
+  const since = highWaterSince(store, FEED_KINDS, overlapSeconds, snapshotHighWater);
   if (since !== undefined) {
     filter.since = since;
   } else {
@@ -342,6 +367,9 @@ export function buildReconcileFilter(
     watermarkSince?: number;
     windowSeconds?: number;
     kinds?: number[];
+    /** T16-S3 durable snapshot floor — never let the reconcile `since` regress below a compaction-
+     *  blanked kind's last-known high-water (see {@link highWaterSince}). Inert when omitted. */
+    snapshotHighWater?: Record<number, number>;
   },
 ): ReqFilter {
   const overlap = opts.overlapSeconds ?? DEFAULT_OVERLAP_SECONDS;
@@ -350,7 +378,7 @@ export function buildReconcileFilter(
   const kinds = opts.kinds ?? FEED_KINDS;
 
   const filter: ReqFilter = {kinds};
-  const hw = highWaterSince(store, kinds, overlap);
+  const hw = highWaterSince(store, kinds, overlap, opts.snapshotHighWater);
 
   if (opts.watermarkSince !== undefined) {
     let since = Math.max(opts.watermarkSince - overlap, hw ?? 0);
@@ -551,7 +579,12 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
       //    firehose when cold (leaks nothing about the recipient). RelayClient keeps the bounded
       //    root sub live for new wraps and backfills older history with short-lived pages.
       const dmFilter: Subscription['filter'] = {kinds: [Kind.GiftWrap], limit: dmPageSize};
-      const dmSince = highWaterSince(opts.store, [Kind.GiftWrap], overlap + DM_TIMESTAMP_FUZZ_SECONDS);
+      const dmSince = highWaterSince(
+        opts.store,
+        [Kind.GiftWrap],
+        overlap + DM_TIMESTAMP_FUZZ_SECONDS,
+        opts.snapshotHighWater,
+      );
       if (dmSince !== undefined) dmFilter.since = dmSince;
       if (cover) dmFilter['#p'] = cover;
       subs.push({
@@ -584,7 +617,12 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
       //     fall back to an unscoped (since-bounded) firehose so a rotated key is never missed and
       //     `me` is never revealed. since-bounded so a reconnect doesn't re-stream every delivery.
       const keyFilter: Subscription['filter'] = {kinds: [Kind.SpaceKeyDelivery]};
-      const keySince = highWaterSince(opts.store, [Kind.SpaceKeyDelivery], overlap);
+      const keySince = highWaterSince(
+        opts.store,
+        [Kind.SpaceKeyDelivery],
+        overlap,
+        opts.snapshotHighWater,
+      );
       if (keySince !== undefined) keyFilter.since = keySince;
       if (cover) keyFilter['#p'] = cover;
       subs.push({subId: 'space-keys', filter: keyFilter});

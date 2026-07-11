@@ -94,6 +94,13 @@ jest.mock('../tor/bridgeCache', () => ({
   clearCachedBridges: () => Promise.resolve(),
 }));
 jest.mock('../tor/bridgeFetch', () => ({fetchFreshBridges: () => Promise.resolve([])}));
+// T15 startup jitter is default-ON (TIMING_JITTER) and uses a real timer up to 20s; pin it to 0 here
+// so these wiring assertions don't wait out a random delay. The jitter's bounds/clamp are covered by
+// syncSchedule.test.ts; this only removes the wall-clock sleep from the wiring harness.
+jest.mock('./syncSchedule', () => ({
+  ...jest.requireActual('./syncSchedule'),
+  syncStartupJitterMs: () => 0,
+}));
 jest.mock('../nostr/torSocket', () => ({
   createTorRelaySocket: () => ({onClose: jest.fn(), close: jest.fn()}),
 }));
@@ -101,6 +108,9 @@ jest.mock('../nostr/RelayClient', () => ({
   RelayClient: jest.fn((_socket: unknown, _store: unknown, opts: {plan: SubscriptionPlan}) => {
     mockState.capturedPlan = opts.plan;
     return {
+      // Headless notify (T1) registers an onEvent listener to collect newly-stored events; a no-op
+      // here keeps `collected` empty so deriveHeadlessNotifications is a no-op in these wiring tests.
+      onEvent: jest.fn(),
       onSynced: (cb: () => void) => {
         mockState.triggerSynced = cb;
       },

@@ -167,6 +167,38 @@ describe('parseRelayCapabilities', () => {
     });
   });
 
+  describe('push discovery block (T1 real-push over Tor, SHIPS DARK)', () => {
+    it('defaults to undefined in the constant fallback and when the block is absent', () => {
+      expect(defaultRelayCapabilities().push).toBeUndefined();
+      expect(parseRelayCapabilities({}).push).toBeUndefined();
+      expect(parseRelayCapabilities({'stiq-capabilities': {schema_version: 1}}).push).toBeUndefined();
+    });
+
+    it('parses watcher + ntfy onions from stiq-capabilities.push', () => {
+      const caps = parseRelayCapabilities({
+        'stiq-capabilities': {push: {watcher: 'abc.onion:8787', ntfy: 'abc.onion'}},
+      });
+      expect(caps.push).toEqual({watcher: 'abc.onion:8787', ntfy: 'abc.onion'});
+    });
+
+    it('materializes push when only one field is present, mapping "" to undefined', () => {
+      expect(
+        parseRelayCapabilities({'stiq-capabilities': {push: {watcher: 'w.onion:8787', ntfy: ''}}}).push,
+      ).toEqual({watcher: 'w.onion:8787', ntfy: undefined});
+    });
+
+    it('stays undefined when the push block is present but both fields are empty', () => {
+      expect(
+        parseRelayCapabilities({'stiq-capabilities': {push: {watcher: '', ntfy: ''}}}).push,
+      ).toBeUndefined();
+    });
+
+    it('does not throw and leaves push undefined on a malformed push value', () => {
+      expect(() => parseRelayCapabilities({'stiq-capabilities': {push: 'nope'}})).not.toThrow();
+      expect(parseRelayCapabilities({'stiq-capabilities': {push: [1, 2]}}).push).toBeUndefined();
+    });
+  });
+
   describe('C7 content-encryption read-meter flag (SHIPS DARK)', () => {
     it('defaults OFF in the constant fallback so the whole subsystem is inert', () => {
       expect(defaultRelayCapabilities().enforcedFlags.contentEncryption).toBe(false);

@@ -1649,6 +1649,7 @@ export function MainScreen({
         onCountCachedEvents={onCountCachedEvents}
         onDeleteCachedData={onDeleteCachedData}
         connection={connection}
+        torPhase={torPhase}
         onGetConnectionPrefs={onGetConnectionPrefs}
         onApplyConnectionPrefs={onApplyConnectionPrefs}
       />}

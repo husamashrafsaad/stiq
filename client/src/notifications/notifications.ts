@@ -146,6 +146,31 @@ export function setNotificationProvider(fn: NotifyFn): void {
   if (_sessionFloor === 0) _sessionFloor = Math.floor(Date.now() / 1000);
 }
 
+/**
+ * How far back (seconds) the HEADLESS push-sync path rewinds the session floor so a push-triggered
+ * background sync actually notifies the event that woke it. A push wake is content-free (T1): the app
+ * derives its title-only notification locally after syncing over Tor. But setNotificationProvider
+ * stamps `_sessionFloor` to `now` on first call, and the event that triggered the wake always has
+ * `created_at < now` (a DM's true send time is a few seconds old; a group post likewise) — so without
+ * an override, belowSessionFloor() would suppress the very event the wake was for and yield a silent
+ * push. The headless task calls {@link setSessionFloor}(now - PUSH_NOTIFY_LOOKBACK_SECONDS) AFTER
+ * registering the provider so events within the last 15 minutes still fire; the shared persisted HWM
+ * prevents double-notifying one the foreground already advanced past. 900s also bounds the reach: an
+ * offline backlog that all lands in one sync still can't flood, because anything older than the
+ * lookback is marked seen (HWM advanced) and never notified.
+ */
+export const PUSH_NOTIFY_LOOKBACK_SECONDS = 900;
+
+/**
+ * Override the session floor (unix seconds), replacing the register-time `now` stamped by
+ * setNotificationProvider. ONLY the headless background-sync path calls this (with
+ * `now - PUSH_NOTIFY_LOOKBACK_SECONDS`) so a push-triggered sync can notify recent events; the
+ * foreground never calls it, so its "historical relay replay never notifies" floor is unchanged.
+ */
+export function setSessionFloor(tsSeconds: number): void {
+  _sessionFloor = tsSeconds;
+}
+
 // ─── Persistence ──────────────────────────────────────────────────────────────
 
 const MUTE_KEY = 'stiq.notif.muted';

@@ -83,6 +83,15 @@ export interface RelayCapabilities {
   };
   /** NIP-11 `supported_nips` (negotiated; drives the NIP-29 managed-group gate). */
   supportedNips: number[];
+  /**
+   * Real-push (T1) discovery block the relay advertises under `stiq-capabilities.push` when a keyless
+   * pushwatcher + self-hosted ntfy are deployed beside it: `watcher` is the watcher's onion register
+   * endpoint, `ntfy` the ntfy onion host the client validates a UnifiedPush endpoint against. DEFAULT
+   * undefined — an older relay (or one without the watcher deployed) omits the block, and UnifiedPush
+   * registration is gated on `push?.watcher` being present, so the whole feature stays dark until a
+   * relay advertises it (clients ship the flag first). Purely descriptive: it changes no admission.
+   */
+  push?: {watcher?: string; ntfy?: string};
 }
 
 /**
@@ -315,6 +324,19 @@ export function parseRelayCapabilities(doc: unknown): RelayCapabilities {
         posting: strOrUndef(keys.posting),
         read: strOrUndef(keys.read),
       };
+    }
+
+    // Real-push (T1) discovery block. Only materialized when the relay actually advertises a watcher
+    // and/or ntfy onion — an absent or empty block leaves `caps.push` undefined (its default), so
+    // pushEnabled()/registration stay dark on older relays. strOrUndef maps the relay's '' to
+    // undefined, so a present-but-empty field never masquerades as a real endpoint.
+    if (isObject(stiq.push)) {
+      const push = stiq.push;
+      const watcher = strOrUndef(push.watcher);
+      const ntfy = strOrUndef(push.ntfy);
+      if (watcher || ntfy) {
+        caps.push = {watcher, ntfy};
+      }
     }
   }
 

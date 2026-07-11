@@ -6,10 +6,12 @@ import {
   currentModerators,
   currentLimits,
   currentStoragePolicy,
+  currentSeededBridges,
   toRetentionPolicy,
   ORGANIZER_D_MODERATORS,
   ORGANIZER_D_LIMITS,
   ORGANIZER_D_STORAGE,
+  ORGANIZER_D_BRIDGES,
 } from './organizerConfig';
 import {REACTION_RETENTION, TIMELINE_RETENTION} from '../nostr/sqliteStore';
 
@@ -187,5 +189,58 @@ describe('organizerConfig — toRetentionPolicy (StoragePolicy → RetentionPoli
       maxAgeSeconds: 14 * 86400,
       collapseReplaceable: true,
     });
+  });
+});
+
+describe('organizerConfig — seeded bridges (T14 stiq:bridges)', () => {
+  const OBFS4 = 'obfs4 1.2.3.4:443 0123456789ABCDEF0123456789ABCDEF01234567 cert=AbCdEf iat-mode=0';
+  const WEBTUNNEL =
+    'webtunnel 5.6.7.8:443 89ABCDEF0123456789ABCDEF0123456789ABCDEF url=https://tunnel.example.com/xyz';
+  const SNOWFLAKE = 'snowflake 1.1.1.1:1 0000000000000000000000000000000000000000';
+
+  it('returns undefined with no organizer and with no published stiq:bridges doc', () => {
+    const store = new InMemoryEventStore();
+    expect(currentSeededBridges(store, undefined)).toBeUndefined();
+    expect(currentSeededBridges(store, ORGANIZER_NPUB)).toBeUndefined();
+  });
+
+  it('parses valid obfs4 + webtunnel lines from the {b:[...]} content', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_BRIDGES, [], JSON.stringify({b: [WEBTUNNEL, OBFS4]})));
+    expect(currentSeededBridges(store, ORGANIZER_NPUB)).toEqual([WEBTUNNEL, OBFS4]);
+  });
+
+  it('drops snowflake/vanilla/malformed lines and dedupes (obfs4/webtunnel only)', () => {
+    const store = new InMemoryEventStore();
+    store.save(
+      appData(ORGANIZER_HEX, ORGANIZER_D_BRIDGES, [], JSON.stringify({b: [OBFS4, SNOWFLAKE, 'garbage', OBFS4]})),
+    );
+    expect(currentSeededBridges(store, ORGANIZER_NPUB)).toEqual([OBFS4]);
+  });
+
+  it('caps the list at MAX_SEEDED_BRIDGES (12)', () => {
+    const store = new InMemoryEventStore();
+    const many = Array.from(
+      {length: 20},
+      (_, i) => `obfs4 10.0.0.${i}:443 0123456789ABCDEF0123456789ABCDEF01234567 cert=AbCdEf iat-mode=0`,
+    );
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_BRIDGES, [], JSON.stringify({b: many})));
+    expect(currentSeededBridges(store, ORGANIZER_NPUB)).toHaveLength(12);
+  });
+
+  it('ignores a stiq:bridges doc signed by a non-organizer', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(MOD_A, ORGANIZER_D_BRIDGES, [], JSON.stringify({b: [OBFS4]})));
+    expect(currentSeededBridges(store, ORGANIZER_NPUB)).toBeUndefined();
+  });
+
+  it('returns undefined for malformed JSON, a non-array b, or an all-dropped list', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_BRIDGES, [], 'not json', 1));
+    expect(currentSeededBridges(store, ORGANIZER_NPUB)).toBeUndefined();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_BRIDGES, [], JSON.stringify({b: 'nope'}), 2));
+    expect(currentSeededBridges(store, ORGANIZER_NPUB)).toBeUndefined();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_BRIDGES, [], JSON.stringify({b: [SNOWFLAKE]}), 3));
+    expect(currentSeededBridges(store, ORGANIZER_NPUB)).toBeUndefined();
   });
 });

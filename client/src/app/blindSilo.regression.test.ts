@@ -12,6 +12,11 @@
  *     and A's balance suppressed B's top-up). Fixed by namespacing the wallet per community and
  *     rebuilding it in rebuildIdentity().
  */
+// TIMING_JITTER (T15) ships default-ON but delays only the background wire send; these delivery-timing
+// assertions run against a synchronous flush(), so disable the jitter here (jest.mock hoists above the
+// imports). Every other config value keeps its real value via requireActual.
+jest.mock('../config', () => ({...jest.requireActual('../config'), TIMING_JITTER: false}));
+
 import {AppRuntime} from './AppRuntime';
 import {InMemorySecureStorage} from '../keys/keystore';
 import {KeyRing} from '../keys/keyRing';
