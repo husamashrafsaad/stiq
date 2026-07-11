@@ -350,10 +350,12 @@ mkdir -p "${ORG_DIR}" "${CLIENT_DIR}" "${RELAY_ETC}" "${RELAY_LIB}"
 say "Staging the organizer dashboard into ${ORG_DIR}..."
 # Copy the dashboard source/UI/config (never overwrite live keys or state on re-run).
 for f in organizer-server.mjs organizer-nostr.mjs organizer-ui.js organizer.html \
-         mailbox.mjs invite-issuance.mjs contentEpochKeys.mjs \
+         mailbox.mjs invite-issuance.mjs contentEpochKeys.mjs organizer-cli.mjs \
          issuer.js publish-config.mjs verify_enroll.mjs package.json; do
   install -m 0644 "${REPO}/issuer/${f}" "${ORG_DIR}/${f}"
 done
+# The terminal client shim (chmod +x so `./stiq-org …` runs the CLI without `node`).
+install -m 0755 "${REPO}/issuer/stiq-org" "${ORG_DIR}/stiq-org"
 
 # ---------------------------------------------------------------------------
 # 4b. Restore a community from an encrypted archive (T16) — BEFORE any key generation or config

@@ -11,6 +11,14 @@ invites.json
 mailbox_seen.json
 storage.json
 
+# Content-epoch symmetric keys (K_E, rotating — seals post bodies). SECRET key material: a leak lets
+# anyone decrypt community content. Written at runtime by contentEpochWatcher; NEVER commit.
+content_epochs.json
+
+# Per-member per-epoch draw ledger — the double-spend state that meters token draws. Runtime state
+# (machine-specific, reveals member draw activity); NEVER commit.
+draws.json
+
 # Seeded private bridge lines (T14) — the organizer's per-deployment obfs4/webtunnel bridges;
 # runtime state, NEVER commit (leaking them burns the bridges).
 bridges.json
