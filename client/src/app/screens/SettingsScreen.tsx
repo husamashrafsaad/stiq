@@ -32,6 +32,7 @@ import {describeConnection, type ConnectionState} from '../../connection';
 import type {ConnectionPhase} from '../../tor/ladder';
 import {GUIDED_AUTO_LADDER} from '../../config';
 import {DEFAULT_TOR_PREFS, type TorConnectionPrefs} from '../../tor/torSettings';
+import type {UpdateInfo} from '../../update/updater';
 import {ConnectionSheet, MODE_LABEL} from './ConnectionSheet';
 import {PasswordsScreen} from './PasswordsScreen';
 import {SyncDebugScreen} from './SyncDebugScreen';
@@ -108,6 +109,17 @@ export interface SettingsScreenProps {
   onSignOut?: () => void;
   /** App version string (e.g. "1.4.2"). */
   version?: string;
+  /**
+   * T9 (APK_UPDATES): whether signed in-app updates are enabled for this build. When false — or when
+   * `onCheckForUpdate` is absent (the active community carries no update repo) — the entire App-updates
+   * section is hidden and no update check ever runs (ship-dark, data-driven double gate).
+   */
+  apkUpdatesEnabled?: boolean;
+  /** Fetch+verify the community's signed F-Droid index over Tor; resolves an offer or null (up to date).
+   *  Present only when the active community publishes a repo. */
+  onCheckForUpdate?: () => Promise<UpdateInfo | null>;
+  /** Download the offered APK over Tor, verify its signer/version, and launch the OS install prompt. */
+  onInstallUpdate?: (info: UpdateInfo) => Promise<void>;
 }
 
 export function SettingsScreen({
@@ -140,6 +152,9 @@ export function SettingsScreen({
   onApplyConnectionPrefs,
   onSignOut,
   version,
+  apkUpdatesEnabled,
+  onCheckForUpdate,
+  onInstallUpdate,
 }: SettingsScreenProps): React.JSX.Element {
   const [clearing, setClearing] = useState(false);
   // Fine-grained "Manage cached data" sub-sheet (type toggles + date-range presets).
@@ -172,6 +187,16 @@ export function SettingsScreen({
   const [syncDebugOpen, setSyncDebugOpen] = useState(false);
   const hasVault = getVaultServices() !== null;
   const [connectionPrefs, setConnectionPrefs] = useState<TorConnectionPrefs>(DEFAULT_TOR_PREFS);
+
+  // ── App updates (T9, APK_UPDATES) ──
+  // `updateChecked` distinguishes "not checked yet" from "checked, nothing new" so we only show the
+  // "up to date" line AFTER an actual check. `updateInfo` non-null ⇒ an offer to install.
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateChecked, setUpdateChecked] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [installing, setInstalling] = useState(false);
+  const showUpdates = apkUpdatesEnabled === true && onCheckForUpdate !== undefined;
 
   // The parent (App) recreates these getter/loader props as fresh inline arrows on every render, and
   // App re-renders on every runtime emit (up to ~4x/s during a relay sync) while this modal stays
@@ -272,6 +297,34 @@ export function SettingsScreen({
         {text: 'Clear', style: 'destructive', onPress: () => { onClearEventCache?.(); }},
       ],
     );
+  };
+
+  // App updates: run the Tor index check, storing the result (or an inline error) in local state.
+  // Never throws out of the sheet — a failed check surfaces as a one-line message, not a crash.
+  const handleCheckForUpdate = (): void => {
+    if (!onCheckForUpdate || updateChecking) return;
+    setUpdateChecking(true);
+    setUpdateError(null);
+    setUpdateChecked(false);
+    setUpdateInfo(null);
+    void onCheckForUpdate()
+      .then(info => {
+        setUpdateInfo(info);
+        setUpdateChecked(true);
+      })
+      .catch(() => setUpdateError('Update check failed — are you connected?'))
+      .finally(() => setUpdateChecking(false));
+  };
+
+  // Install the offered update: download+verify over Tor, then the native PackageInstaller shows the
+  // OS confirm dialog. Guarded against a double-tap while a download is in flight.
+  const handleInstallUpdate = (): void => {
+    if (!onInstallUpdate || !updateInfo || installing) return;
+    setInstalling(true);
+    setUpdateError(null);
+    void onInstallUpdate(updateInfo)
+      .catch(() => setUpdateError('Update failed to download or verify — try again.'))
+      .finally(() => setInstalling(false));
   };
 
   const handlePinToggle = (value: boolean): void => {
@@ -559,6 +612,78 @@ export function SettingsScreen({
                 </View>
                 <Text style={[s.rowChevron, {color: c.textMuted}]}>›</Text>
               </Pressable>
+            </>
+          )}
+
+          {/* ── App updates (T9, APK_UPDATES — hidden unless the flag is on AND the community
+                 ships a signed repo) ─────────────────────────── */}
+          {showUpdates && (
+            <>
+              <SectionHeader label="APP UPDATES" color={c.textMuted} />
+              <View style={[s.row, {backgroundColor: c.surfaceAlt}]}>
+                <View style={s.rowBody}>
+                  <Text style={[s.rowLabel, {color: c.textPrimary}]}>Current version</Text>
+                  <Text style={[s.rowSub, {color: c.textSecondary}]}>
+                    Signed updates over Tor · no app store
+                  </Text>
+                </View>
+                <Text style={[s.rowValue, {color: c.textSecondary}]} numberOfLines={1}>
+                  v{version || '—'}
+                </Text>
+              </View>
+              <Pressable
+                style={[s.row, {backgroundColor: c.surfaceAlt}, updateChecking && s.rowDisabled]}
+                onPress={handleCheckForUpdate}
+                disabled={updateChecking}
+                android_ripple={{color: '#ffffff10'}}>
+                <View style={s.rowBody}>
+                  <Text style={[s.rowLabel, {color: c.textPrimary}]}>
+                    {updateChecking ? 'Checking…' : 'Check for updates'}
+                  </Text>
+                </View>
+                <Text style={[s.rowChevron, {color: c.textMuted}]}>›</Text>
+              </Pressable>
+
+              {/* Inline error (check or install) — never crashes the sheet. */}
+              {updateError !== null && (
+                <Text style={[s.updateStatusNote, {color: c.danger}]}>{updateError}</Text>
+              )}
+
+              {/* Up-to-date confirmation, only after a real check that found nothing. */}
+              {updateChecked && updateInfo === null && updateError === null && (
+                <Text style={[s.updateStatusNote, {color: c.textSecondary}]}>
+                  You’re up to date.
+                </Text>
+              )}
+
+              {/* Update-available card: what-changed note + Install. */}
+              {updateInfo !== null && (
+                <View style={[s.updateCard, {backgroundColor: c.surface, borderColor: c.accent}]}>
+                  <Text style={[s.updateCardTitle, {color: c.textPrimary}]}>
+                    Update available · v{updateInfo.versionName}
+                  </Text>
+                  {updateInfo.whatChanged ? (
+                    <ScrollView style={s.updateWhatsNewBox} nestedScrollEnabled>
+                      <Text style={[s.updateWhatsNew, {color: c.textSecondary}]}>
+                        {updateInfo.whatChanged}
+                      </Text>
+                    </ScrollView>
+                  ) : null}
+                  <Pressable
+                    style={[
+                      s.updateInstallBtn,
+                      {backgroundColor: c.accentSoft, borderColor: c.accent},
+                      installing && s.rowDisabled,
+                    ]}
+                    onPress={handleInstallUpdate}
+                    disabled={installing}
+                    android_ripple={{color: '#ffffff10'}}>
+                    <Text style={[s.updateInstallText, {color: c.accent}]}>
+                      {installing ? 'Downloading over Tor…' : 'Install'}
+                    </Text>
+                  </Pressable>
+                </View>
+              )}
             </>
           )}
 
@@ -1215,6 +1340,32 @@ const s = StyleSheet.create({
   },
 
   bottomPad: {height: 32},
+
+  // App updates (T9)
+  updateStatusNote: {
+    fontSize: typeScale.caption,
+    lineHeight: 17,
+    paddingHorizontal: 18,
+    paddingTop: 8,
+  },
+  updateCard: {
+    marginHorizontal: 14,
+    marginTop: 10,
+    padding: 14,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  updateCardTitle: {fontSize: typeScale.body, fontWeight: weight.semibold, marginBottom: 8},
+  updateWhatsNewBox: {maxHeight: 160, marginBottom: 4},
+  updateWhatsNew: {fontSize: typeScale.caption, fontFamily: 'monospace', lineHeight: 18},
+  updateInstallBtn: {
+    marginTop: 12,
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingVertical: 12,
+    alignItems: 'center',
+  },
+  updateInstallText: {fontSize: typeScale.body, fontWeight: weight.semibold},
 
   // Media / Blossom endpoint editor
   mediaBlock: {

@@ -68,6 +68,24 @@ export interface RelayEntry {
   onionAuthKey?: string | null;
 }
 
+/**
+ * Signed in-app update repo (T9), carried by a join code's `up`/`uf`/`af`/`ua` fields. Structurally
+ * identical to (and assignable to) the updater's `UpdateRepoConfig` — kept defined here at the
+ * onboarding layer so parseJoinCode can populate it with no dependency on the update module. Absent
+ * when the organizer ships no repo; the whole object is only ever set when `up` is present AND both
+ * cert pins are valid 64-hex (see parseJoinCode).
+ */
+export interface UpdateRepo {
+  /** Repo `repo` dir as an http onion URL (join `up`). */
+  baseUrl: string;
+  /** PINNED SHA-256 (lower-hex) of the repo INDEX signing cert (join `uf`). */
+  certSha256: string;
+  /** PINNED SHA-256 (lower-hex) of the APP signing cert (join `af`). */
+  appCertSha256: string;
+  /** applicationId this build is (and the only package it will install) — join `ua`. */
+  applicationId: string;
+}
+
 export interface Community {
   /** Primary relay (join-code v2: `relays[0].url`; v1: the single carried relay). */
   relayUrl: string;
@@ -156,6 +174,14 @@ export interface Community {
    * resolveBridges — a separate subtask; parsing/storing it here is harmless with the flag off.
    */
   seededBridges?: string[];
+  /**
+   * Signed in-app update repo (T9, join-code `up`/`uf`/`af`/`ua`). The trust anchor App.tsx feeds to
+   * the updater (checkForUpdate/downloadAndInstall) for the Settings "App updates" section. Parsed +
+   * validated by parseJoinCode (only set when `up` is present and both cert pins are 64-hex); absent
+   * when the organizer ships no repo. Inert unless APK_UPDATES is on — an old client ignores the
+   * unknown join keys entirely (forward-compat), so storing it is harmless with the flag off.
+   */
+  updateRepo?: UpdateRepo;
 }
 
 export type CommunityResult =

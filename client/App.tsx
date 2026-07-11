@@ -29,6 +29,7 @@ import {
   deriveOnionAuth,
   getActiveOnionAuth,
   type OnionAuth,
+  type TorManager,
 } from './src/tor';
 // Not yet re-exported from './src/tor' (P2 multi-mirror onion-auth, synthesis §1.7/§1.9) — imported
 // straight from the module, matching this file's existing direct-module imports (e.g. './src/tor/bridges').
@@ -65,7 +66,11 @@ import {createTorRelaySocket} from './src/nostr/torSocket';
 import {torFetchText} from './src/media/torHttp';
 import {getActiveCommunityKey} from './src/blind/communityKey';
 import {warmAuthorResolution} from './src/blind/identity';
-import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, COLD_FEED_LIMIT, RELAY_SUPPORTS_NIP29, GUIDED_AUTO_LADDER, TOR_DORMANCY, COMMUNITY_SEEDED_BRIDGES, SYNC_TOR_TUNING, SYNC_LOW_BANDWIDTH, SYNC_TOR_BUCKETS, SYNC_TOR_FRAME_BYTES, COMPACTION_V2, PUSH_UNIFIEDPUSH, TIMING_JITTER} from './src/config';
+import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, COLD_FEED_LIMIT, RELAY_SUPPORTS_NIP29, GUIDED_AUTO_LADDER, TOR_DORMANCY, COMMUNITY_SEEDED_BRIDGES, SYNC_TOR_TUNING, SYNC_LOW_BANDWIDTH, SYNC_TOR_BUCKETS, SYNC_TOR_FRAME_BYTES, COMPACTION_V2, PUSH_UNIFIEDPUSH, TIMING_JITTER, APK_UPDATES} from './src/config';
+// Signed in-app APK updates (T9, ship-dark behind APK_UPDATES). Fed the active community's join-code
+// update repo (up/uf/af/ua) resolved below; both entry points no-op with the flag off / native module
+// absent, so importing them is inert until a supported build with a repo-carrying community.
+import {checkForUpdate, downloadAndInstall, type UpdateInfo, type UpdateRepoConfig} from './src/update/updater';
 import {DEFAULT_TAG_POLICY, KIND_TAG_POLICY} from './src/feed/tagPolicy';
 import {DEFAULT_LABELS} from './src/feed/labels';
 import {DEFAULT_POST_RULES} from './src/feed/postRules';
@@ -285,6 +290,11 @@ function App(): React.JSX.Element {
   // True while "Join another community" is running the onboarding flow in ADD mode over the live
   // app (the user is already enrolled; this is additive — a new identity slot + community).
   const [addCommunityMode, setAddCommunityMode] = useState(false);
+  // Active community's signed-update trust anchor (T9, ship-dark behind APK_UPDATES). Resolved from
+  // the active EnrolledCommunity's join-code update fields (up/uf/af/ua) by the effect below; null
+  // until a repo-carrying community is active. Drives the Settings "App updates" section's data-driven
+  // gate. Stays null forever with the flag off (the effect early-returns), so the section stays hidden.
+  const [updateCfg, setUpdateCfg] = useState<UpdateRepoConfig | null>(null);
   const runtimeRef = useRef<AppRuntime | null>(null);
   // Mirrors setup()'s local `relay` variable (a RelayClient instance, reassigned deep inside that
   // async closure on connect/disconnect/community-switch/teardown) so the render body can reach the
@@ -356,6 +366,11 @@ function App(): React.JSX.Element {
   // Set during setup() once `runtime` exists — re-runs the init()-vs-timeout race (attemptInit) so
   // the recovery screen's Retry button can recover from a hung init() without a full remount.
   const retryInitRef = useRef<() => void>(() => {});
+  // Set during setup() to the single in-process Tor manager (a local const inside that closure), so
+  // the render body can reach it for the signed-update fetches (T9). Mirrors the "ref shadows a
+  // closure-local" pattern relayRef/runtimeRef use. Null (and never read) until the flag is on AND a
+  // repo-carrying community is active, so a flag-off build never dereferences it.
+  const managerRef = useRef<TorManager | null>(null);
 
   // Deep-link handler: a scanned join-code QR (stiq://join?c=<code>) launches the app and
   // prefills the onboarding code field. (The credential response travels inside the automatic
@@ -437,6 +452,10 @@ function App(): React.JSX.Element {
       // community's onion-auth set is empty otherwise, so a single-mirror build is unaffected.
       resolveOnionAuthExtra: () => getActiveOnionAuthExtra(),
     });
+    // Expose the manager to the render body for the signed-update fetches (T9). Cleared on unmount
+    // (below) so a stale manager can't be dialed after teardown.
+    managerRef.current = manager;
+    cleanups.push(() => { managerRef.current = null; });
 
     // Bind the media service to this manager so images and links fetch over Tor (never the OS
     // network stack). Torn down on unmount so a stale manager can't be used.
@@ -2440,6 +2459,28 @@ function App(): React.JSX.Element {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Resolve the ACTIVE community's signed-update repo into render-reachable state (T9, ship-dark
+  // behind APK_UPDATES). getCommunities() is async, so we can't read `active.updateRepo` inline in a
+  // render prop; instead re-resolve it whenever the active identity changes (currentUserPubkey flips
+  // on every community/identity switch) plus once on first hydration. Flag OFF: the effect returns on
+  // its first line — no getCommunities() call, `updateCfg` stays null, the Settings section stays
+  // hidden — so a flag-off build is byte-identical (its gate short-circuits before reading updateCfg).
+  useEffect(() => {
+    if (!APK_UPDATES) return;
+    let cancelled = false;
+    void (async () => {
+      const {list, activeId} =
+        (await runtimeRef.current?.getCommunities()) ?? {list: [], activeId: null};
+      const active = activeId ? list.find(c => c.id === activeId) : undefined;
+      if (!cancelled) {
+        setUpdateCfg(active?.updateRepo ?? null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [snapshot.currentUserPubkey, hydrated]);
+
   const handleLoadCommunities = useCallback(async () => {
     return runtimeRef.current?.getCommunities() ?? {list: [], activeId: null};
   }, []);
@@ -2863,6 +2904,26 @@ function App(): React.JSX.Element {
         void runtimeRef.current?.setTorConnectionPrefs(prefs);
         applyTorPrefsRef.current?.();
       }}
+      // Signed in-app updates (T9). Double gate: the APK_UPDATES flag AND a repo-carrying active
+      // community (updateCfg). Flag off ⇒ apkUpdatesEnabled is false (short-circuit) and both
+      // callbacks are undefined, so SettingsScreen hides the section and no updater code runs.
+      apkUpdatesEnabled={APK_UPDATES && !!updateCfg}
+      onCheckForUpdate={
+        APK_UPDATES && updateCfg
+          ? () =>
+              managerRef.current
+                ? checkForUpdate(managerRef.current, updateCfg)
+                : Promise.resolve(null)
+          : undefined
+      }
+      onInstallUpdate={
+        APK_UPDATES && updateCfg
+          ? info =>
+              managerRef.current
+                ? downloadAndInstall(managerRef.current, info, updateCfg)
+                : Promise.resolve()
+          : undefined
+      }
     />
     <RemovalSheet
       visible={!!pendingRemoval}

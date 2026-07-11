@@ -171,6 +171,18 @@ interface JoinJson {
    * it in a later subtask); an OLD client just skips this unknown key, like the other optional fields.
    */
   br?: string[];
+  /**
+   * OPTIONAL signed in-app update repo (T9). `up` = repo `repo` dir as an http onion URL (baseUrl);
+   * `uf` = repo INDEX signing cert SHA-256 (64-hex); `af` = APP signing cert SHA-256 (64-hex, a
+   * DISTINCT fingerprint from `uf`); `ua` = applicationId (defaults to com.stiq.client). Only read
+   * into `community.updateRepo` when `up` is present AND both pins are valid hex — a malformed pin
+   * DROPS the whole repo (never fatal), like a bad seeded bridge. Parsed/stored even with APK_UPDATES
+   * off (harmless — unused until App.tsx feeds it to the updater); an OLD client ignores these keys.
+   */
+  up?: string;
+  uf?: string;
+  af?: string;
+  ua?: string;
 }
 
 interface TextCodec {
@@ -477,6 +489,24 @@ export function parseJoinCode(text: string): JoinResult {
     ].slice(0, MAX_SEEDED_BRIDGES);
     if (seeded.length > 0) {
       community.seededBridges = seeded;
+    }
+  }
+  // Signed in-app update repo (`up`/`uf`/`af`/`ua`, T9). Only assembled when `up` (the repo baseUrl)
+  // is present. The two cert pins (`uf` = index-signing, `af` = app-signing) are each normalized to
+  // lowercase and must be 64-char hex — a malformed pin DROPS the whole repo (never fatal), exactly
+  // like a bad seeded bridge above: an update repo is an optional convenience, never a reason to
+  // brick an otherwise-good invite. `ua` (applicationId) defaults to the standard package id. Absent
+  // `up` ⇒ community.updateRepo stays undefined; an OLD client just skips these unknown keys.
+  if (typeof json.up === 'string' && json.up) {
+    const uf = typeof json.uf === 'string' ? json.uf.trim().toLowerCase() : '';
+    const af = typeof json.af === 'string' ? json.af.trim().toLowerCase() : '';
+    if (HEX64_RE.test(uf) && HEX64_RE.test(af)) {
+      community.updateRepo = {
+        baseUrl: json.up,
+        certSha256: uf,
+        appCertSha256: af,
+        applicationId: typeof json.ua === 'string' && json.ua ? json.ua : 'com.stiq.client',
+      };
     }
   }
   return {ok: true, join: {community, inviteCode}};

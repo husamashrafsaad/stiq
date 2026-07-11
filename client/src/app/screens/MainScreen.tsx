@@ -282,6 +282,13 @@ export interface MainScreenProps {
   onGetConnectionPrefs?: () => import('../../tor/torSettings').TorConnectionPrefs;
   /** Persist new Tor connection prefs AND reconnect under them. */
   onApplyConnectionPrefs?: (prefs: import('../../tor/torSettings').TorConnectionPrefs) => void;
+  /** T9 (APK_UPDATES): whether signed in-app updates are enabled AND the active community ships a
+   *  signed repo. Forwarded to SettingsScreen, which hides its "App updates" section when false. */
+  apkUpdatesEnabled?: boolean;
+  /** Fetch+verify the community's signed F-Droid index over Tor; resolves an offer or null. */
+  onCheckForUpdate?: () => Promise<import('../../update/updater').UpdateInfo | null>;
+  /** Download the offered APK over Tor, verify its signer/version, and launch the OS install prompt. */
+  onInstallUpdate?: (info: import('../../update/updater').UpdateInfo) => Promise<void>;
   /** Active community's tag policy (organizer-defined). */
   tagPolicy?: import('../../feed/tagPolicy').TagPolicy;
   /** Organizer-defined post labels (composer picker + feed/detail chips). */
@@ -483,6 +490,9 @@ export function MainScreen({
   onDeleteCachedData,
   onGetConnectionPrefs,
   onApplyConnectionPrefs,
+  apkUpdatesEnabled,
+  onCheckForUpdate,
+  onInstallUpdate,
   tagPolicy,
   labels = DEFAULT_LABELS,
   postRules = DEFAULT_POST_RULES,
@@ -1652,6 +1662,9 @@ export function MainScreen({
         torPhase={torPhase}
         onGetConnectionPrefs={onGetConnectionPrefs}
         onApplyConnectionPrefs={onApplyConnectionPrefs}
+        apkUpdatesEnabled={apkUpdatesEnabled}
+        onCheckForUpdate={onCheckForUpdate}
+        onInstallUpdate={onInstallUpdate}
       />}
 
       {keyBackupMounted.current && <KeyBackupScreen

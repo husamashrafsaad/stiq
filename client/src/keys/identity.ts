@@ -19,7 +19,8 @@ import {
   type ConversationKeyCache,
   type InboxDecryptResult,
 } from '../dm/dm';
-import {DM_POW_DIFFICULTY} from '../config';
+import {DM_POW_DIFFICULTY, FMD_EVAL_ENABLED} from '../config';
+import {fmdExtraTagsFor, evalRecipientFmdPk} from '../research/fmd/prototype';
 import {buildKeyDelivery, unwrapKeyFromSender} from '../channels/groupCrypto';
 import {buildEncryptedProfileEvent} from '../profile/identityDoc';
 import {
@@ -121,7 +122,14 @@ export class Identity {
     powDifficulty: number = DM_POW_DIFFICULTY,
   ): Promise<{wrap: Event; rumorId: string}> {
     const {seal, rumorId} = await this.store.useSecretKey(sk => createDmSeal(sk, peerPubkey, text, replyTo));
-    const wrap = await mineGiftWrap(seal, peerPubkey, powDifficulty);
+    // SHIP-DARK FMD eval seam (T18-S7). This is the SINGLE flag-guarded branch: with FMD_EVAL_ENABLED
+    // false (the shipped default) it is skipped entirely — no FMD pk is derived, `extraTags` is
+    // undefined, and mineGiftWrap builds a wrap byte-identical to before the FMD seam existed. Only a
+    // local eval build (flag flipped) mints an eval recipient key and injects a flag tag via the
+    // flag-guarded fmdExtraTagsFor choke point. The decoy cover-set (subscriptionPlan.ts) stays the
+    // shipping DM metadata defense regardless.
+    const extraTags = FMD_EVAL_ENABLED ? fmdExtraTagsFor(evalRecipientFmdPk(peerPubkey)) : undefined;
+    const wrap = await mineGiftWrap(seal, peerPubkey, powDifficulty, extraTags);
     return {wrap, rumorId};
   }
 

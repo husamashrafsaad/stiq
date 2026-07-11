@@ -80,6 +80,27 @@ RELAY_POW_DEFENSE="${STIQ_RELAY_POW_DEFENSE:-1}"
 #   (see step 9b below) — so enabling it here does the whole coordinated rollout in one run.
 TOKEN_DOMAIN_SEP="${STIQ_TOKEN_DOMAIN_SEP:-0}"
 
+# Real push over Tor (T1). When 1, deploy an off-the-shelf ntfy server + the keyless pushwatcher
+# (relay/cmd/pushwatcher) as systemd units, add HiddenServicePort lines for both onto the RELAY onion,
+# and write push_watcher_onion/push_ntfy_onion into the relay config (which flows into NIP-11 on the
+# next relay restart). Content-free "wake and sync" only — the watcher holds NO keys and never
+# decrypts; ntfy and the watcher bind loopback + onion, never clearnet.
+#   ⚠ OPT-IN / SHIP DARK (default 0): a normal run deploys NOTHING new and leaves NIP-11 without a
+#   push block, so every client stays on the unchanged WorkManager polling fallback. Flip to 1 only
+#   AFTER an app build carrying PUSH_UNIFIEDPUSH=true + the native module has reached your members;
+#   the relay then advertises the watcher and enrolled apps begin registering. Turning it back to 0
+#   (or clearing the NIP-11 push block) makes every client fall back to polling with no code change.
+PUSH_WATCHER="${PUSH_WATCHER:-0}"
+
+# Restore a community from an encrypted archive (T16) onto THIS fresh box, instead of minting new
+# keys. Set via the env var or the `--restore <archive>` flag (the flag wins). When set, the installer
+# runs issuer/restore-archive.mjs BEFORE any key generation or config merge, so the box adopts the
+# archived issuer/organizer/community keys + relay config + membership (double-spend) state. The
+# passphrase is read from STIQ_ARCHIVE_PASS (or prompted on a TTY) and NEVER echoed.
+#   NOTE: the .onion address is NOT in the archive by design, so a restored community gets a FRESH
+#   onion — reissue join codes. Stop services first (systemctl stop stiq.target) for a clean restore.
+RESTORE_ARCHIVE="${RESTORE_ARCHIVE:-}"
+
 PREFIX="/opt/stiq"                      # everything the organizer needs, co-located here
 ORG_DIR="${PREFIX}/organizer"           # the issuer/ tree (dashboard + keys)
 CLIENT_DIR="${PREFIX}/client"           # node_modules the organizer imports (../client/node_modules)
@@ -87,13 +108,50 @@ AUTH_DIR="${ORG_DIR}/dashboard_auth"    # client-auth private key + password + a
 RELAY_AUTH_DIR="${ORG_DIR}/relay_auth"  # community onion-auth private key (0600), when RELAY_ONION_AUTH=1
 RELAY_ETC="/etc/stiq-relay"
 RELAY_LIB="/var/lib/stiq-relay"
+RELAY_DATA_DIR="${RELAY_LIB}/data"      # relay badger DataDir (must match the config's data_dir)
 RELAY_BIN="/usr/local/bin/stiq-relay"
+WATCHER_BIN="${PREFIX}/pushwatcher"     # keyless push watcher binary (installed only when PUSH_WATCHER=1)
 TOR_HS_DIR="/var/lib/tor/stiq-relay"
 DASH_HS_DIR="/var/lib/tor/stiq-dashboard"
+
+# Loopback ports + the ntfy version pinned for the off-the-shelf install (T1). ntfy and the watcher
+# each bind ONLY these loopback ports; Tor fronts them via matching HiddenServicePort lines.
+WATCHER_PORT="8787"                     # pushwatcher register API (loopback + onion)
+NTFY_PORT="2586"                        # ntfy HTTP (loopback + onion)
 
 say()  { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# CLI flags. The installer historically takes NO positional args; the only flag is `--restore`
+# (T16), which rebuilds a community from an encrypted archive before services stand up. Parsed with
+# `set -u` safety (tolerates zero args). Anything else is a hard error so a typo can't be ignored.
+# ---------------------------------------------------------------------------
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --restore)
+      [[ $# -ge 2 ]] || die "--restore requires an archive path: --restore <archive.stiqarch>"
+      RESTORE_ARCHIVE="$2"; shift 2 ;;
+    --restore=*)
+      RESTORE_ARCHIVE="${1#--restore=}"; shift ;;
+    -h|--help)
+      cat <<'USAGE'
+stiq-up.sh — stand up (or restore) a self-hosted STIQ community.
+
+  sudo bash deploy/stiq-up.sh                        # fresh community (mints new keys)
+  sudo STIQ_ARCHIVE_PASS=... bash deploy/stiq-up.sh --restore <archive.stiqarch>
+                                                     # rebuild a community from an encrypted archive
+  sudo PUSH_WATCHER=1 bash deploy/stiq-up.sh         # also deploy ntfy + the keyless push watcher
+
+Key env tunables: COMMUNITY, ORGANIZER, DASHBOARD_ONION, RELAY_ONION_AUTH, STIQ_RELAY_POW_DEFENSE,
+STIQ_TOKEN_DOMAIN_SEP, PUSH_WATCHER, RESTORE_ARCHIVE, STIQ_ARCHIVE_PASS. See the header comment block.
+USAGE
+      exit 0 ;;
+    *)
+      die "unknown argument '$1' (supported: --restore <archive>, --help)." ;;
+  esac
+done
 
 # ---------------------------------------------------------------------------
 # 0. Preflight — root, OS, locate the repo
@@ -104,6 +162,31 @@ command -v apt-get >/dev/null 2>&1 || die "this installer targets Debian/Ubuntu 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "${SCRIPT_DIR}/.." && pwd)"
 [[ -d "${REPO}/relay" && -d "${REPO}/issuer" ]] || die "run this from a stiq checkout (expected ${REPO}/relay and ${REPO}/issuer)."
+
+# PUSH_WATCHER is a strict 0/1 gate — reject anything else early so a stray value can't half-enable
+# the push stack (and to keep the default run's behavior unambiguous).
+case "$PUSH_WATCHER" in
+  0|1) ;;
+  *) die "PUSH_WATCHER must be 0 or 1 (got '${PUSH_WATCHER}')." ;;
+esac
+
+# --restore preflight: the archive must exist and a passphrase must be available. We READ the
+# passphrase from STIQ_ARCHIVE_PASS (or prompt once on an interactive TTY) and NEVER echo it. Fail
+# fast here — before we touch keys or services — if either is missing.
+if [[ -n "$RESTORE_ARCHIVE" ]]; then
+  [[ -f "$RESTORE_ARCHIVE" ]] || die "RESTORE_ARCHIVE='${RESTORE_ARCHIVE}' is not a readable file."
+  RESTORE_ARCHIVE="$(cd "$(dirname "$RESTORE_ARCHIVE")" && pwd)/$(basename "$RESTORE_ARCHIVE")"  # absolutize (cwd changes below)
+  if [[ -z "${STIQ_ARCHIVE_PASS:-}" ]]; then
+    if [[ -t 0 ]]; then
+      printf 'Archive passphrase (input hidden): ' >&2
+      IFS= read -rs STIQ_ARCHIVE_PASS || true
+      printf '\n' >&2
+      export STIQ_ARCHIVE_PASS
+    fi
+    [[ -n "${STIQ_ARCHIVE_PASS:-}" ]] \
+      || die "restore needs the archive passphrase — set STIQ_ARCHIVE_PASS (it is never echoed) and re-run."
+  fi
+fi
 
 # A caller-supplied password is written verbatim into a systemd EnvironmentFile, whose parser
 # treats leading #/; as comments, strips matched surrounding quotes, and unescapes — so a value
@@ -130,6 +213,8 @@ echo "    community : ${COMMUNITY_NAME}"
 echo "    organizer : ${ORGANIZER_LABEL}"
 echo "    repo      : ${REPO}"
 echo "    layout    : relay → ${RELAY_BIN} + ${RELAY_ETC}; organizer → ${ORG_DIR}; onion → ${TOR_HS_DIR}"
+[[ -n "$RESTORE_ARCHIVE" ]] && echo "    restore   : ${RESTORE_ARCHIVE} (adopting archived keys; a FRESH onion will be minted)"
+[[ "$PUSH_WATCHER" == "1" ]] && echo "    push      : ntfy + keyless pushwatcher ENABLED (loopback + onion, content-free wakes)"
 echo
 
 # ---------------------------------------------------------------------------
@@ -225,6 +310,33 @@ else
   RELAY_SRC_BIN="/tmp/stiq-relay"
 fi
 
+# --- 2b. The keyless push watcher binary (T1) — only when PUSH_WATCHER=1 ----------------------------
+# The watcher (relay/cmd/pushwatcher) is a SECOND main package in the same relay Go module, so it
+# builds from the same tree with the same toolchain. Prefer a prebuilt binary if one was shipped
+# alongside the relay; else build it here (installing Go if the relay came prebuilt and go is absent).
+# Kept entirely inside the PUSH_WATCHER gate so a normal run never touches Go on account of push.
+WATCHER_SRC_BIN=""
+if [[ "$PUSH_WATCHER" == "1" ]]; then
+  for cand in "${SCRIPT_DIR}/pushwatcher" "${REPO}/relay/pushwatcher" "${REPO}/pushwatcher"; do
+    [[ -f "$cand" ]] && { WATCHER_SRC_BIN="$cand"; break; }
+  done
+  if [[ -n "$WATCHER_SRC_BIN" ]]; then
+    say "Using prebuilt push watcher binary: ${WATCHER_SRC_BIN}"
+  else
+    if ! command -v go >/dev/null 2>&1; then
+      say "Go not found — installing Go ${GO_VERSION} to build the push watcher..."
+      ARCH="$(dpkg --print-architecture)"; [[ "$ARCH" == "arm64" ]] || ARCH="amd64"
+      curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${ARCH}.tar.gz" -o /tmp/go.tgz
+      rm -rf /usr/local/go && tar -C /usr/local -xzf /tmp/go.tgz && rm -f /tmp/go.tgz
+      export PATH="/usr/local/go/bin:${PATH}"
+    fi
+    command -v go >/dev/null 2>&1 || die "Go toolchain unavailable; cannot build the push watcher (PUSH_WATCHER=1)."
+    say "Building the push watcher from source (CGO_ENABLED=0)..."
+    ( cd "${REPO}/relay" && CGO_ENABLED=0 GOOS=linux go build -trimpath -o /tmp/stiq-pushwatcher ./cmd/pushwatcher )
+    WATCHER_SRC_BIN="/tmp/stiq-pushwatcher"
+  fi
+fi
+
 # ---------------------------------------------------------------------------
 # 3. Unprivileged user + directory tree (co-located under /opt/stiq)
 # ---------------------------------------------------------------------------
@@ -242,6 +354,39 @@ for f in organizer-server.mjs organizer-nostr.mjs organizer-ui.js organizer.html
          issuer.js publish-config.mjs verify_enroll.mjs package.json; do
   install -m 0644 "${REPO}/issuer/${f}" "${ORG_DIR}/${f}"
 done
+
+# ---------------------------------------------------------------------------
+# 4b. Restore a community from an encrypted archive (T16) — BEFORE any key generation or config
+#     merge, so the restored issuer/organizer/community keys + relay config + membership (double-spend)
+#     state are what steps 5/7/9 then adopt and PRESERVE (each of those steps keeps an already-present
+#     key/config rather than minting a new one). issuer/restore-archive.mjs (a sibling of archive.mjs,
+#     both Node-builtin-only — no npm needed) does the decrypt + write-back; we run it straight from
+#     the repo checkout and pass the passphrase through the environment so it is never on argv/echoed.
+#     The .onion is intentionally NOT in the archive, so step 8 mints a FRESH onion (reissue join
+#     codes). Owner note: run with services stopped (systemctl stop stiq.target) for a clean restore.
+# ---------------------------------------------------------------------------
+if [[ -n "$RESTORE_ARCHIVE" ]]; then
+  RESTORE_SCRIPT="${REPO}/issuer/restore-archive.mjs"
+  [[ -f "$RESTORE_SCRIPT" ]] \
+    || die "RESTORE_ARCHIVE is set but ${RESTORE_SCRIPT} is missing — update the checkout (issuer/restore-archive.mjs ships with the archive feature)."
+  say "Restoring community from encrypted archive (adopting archived keys; a fresh onion will be minted)..."
+  mkdir -p "${RELAY_DATA_DIR}"
+  # STIQ_ARCHIVE_PASS reaches the child via the environment only — never on the command line (argv is
+  # world-visible via /proc). --force lets the installer adopt the archive over the just-created empty
+  # target dirs; restore-archive.mjs still refuses to clobber a NON-empty target's populated files per
+  # its own guard. A decrypt/auth failure exits non-zero and aborts the whole install under `set -e`.
+  STIQ_ARCHIVE_PASS="${STIQ_ARCHIVE_PASS:-}" node "$RESTORE_SCRIPT" "$RESTORE_ARCHIVE" \
+    --dir "${ORG_DIR}" \
+    --relay-config "${RELAY_ETC}/config.json" \
+    --relay-data "${RELAY_DATA_DIR}" \
+    --force \
+    || die "archive restore failed (wrong passphrase, tampered archive, or a non-empty target) — nothing further was changed. Fix the passphrase/archive and re-run."
+  # Lock the restored secrets immediately (umask 077 already covers new files, but the archive may
+  # have carried explicit modes; belt-and-suspenders on the private key material).
+  [[ -f "${ORG_DIR}/issuer_private.pem"  ]] && chmod 600 "${ORG_DIR}/issuer_private.pem"
+  [[ -f "${ORG_DIR}/organizer_nostr.json" ]] && chmod 600 "${ORG_DIR}/organizer_nostr.json"
+  say "  archive restored. Steps 5/7/9 will keep the restored keys/config; run publish-config.mjs after start to re-seed roster+limits+storage."
+fi
 
 # ---------------------------------------------------------------------------
 # 5. Generate community key material ON THIS BOX (idempotent)
@@ -334,6 +479,18 @@ HiddenServiceEnableIntroDoSDefense 1
 HiddenServiceEnableIntroDoSRatePerSec 25
 HiddenServiceEnableIntroDoSBurstPerSec 200
 TORCONF
+# --- Push stack onion ports (T1) — only when PUSH_WATCHER=1 --------------------------------------
+# Front the loopback-bound pushwatcher register API and ntfy on the SAME relay onion, one extra
+# HiddenServicePort each. They bind to the relay HiddenServiceDir declared just above (these lines
+# land before both the PoW block and the SSH recovery block, which each open a new HiddenService*
+# scope). Neither service is ever exposed on clearnet — Tor is the only front, matching co-location.
+if [[ "$PUSH_WATCHER" == "1" ]]; then
+  cat >> /etc/tor/torrc.d/stiq-relay.conf <<PUSHPORTS
+# push watcher register API (loopback ${WATCHER_PORT}) + self-hosted ntfy (loopback ${NTFY_PORT})
+HiddenServicePort ${WATCHER_PORT} 127.0.0.1:${WATCHER_PORT}
+HiddenServicePort ${NTFY_PORT} 127.0.0.1:${NTFY_PORT}
+PUSHPORTS
+fi
 # Append the onion PoW defenses (empty unless the tor build carries the equix 'pow' module — see
 # POW_LINES above). This MUST land before the SSH recovery block below: HiddenService* directives
 # bind to the most recent HiddenServiceDir, so appending here keeps PoW on the RELAY onion, never
@@ -504,6 +661,17 @@ say "Writing the relay config (${RELAY_ETC}/config.json)..."
 # of those. Written atomically (temp file + rename) so a crash mid-write can't leave a half-written
 # config on disk.
 CONFIG_PATH="${RELAY_ETC}/config.json"
+# Push discovery fields (T1). Non-empty ONLY when PUSH_WATCHER=1 — the watcher is fronted at
+# <relay-onion>:<port>, ntfy at the bare relay onion host (its loopback port is a deploy detail the
+# client never dials directly; it only host-validates the endpoint the ntfy app produced). Both flow
+# into NIP-11 stiq-capabilities.push on the next relay restart. Empty ⇒ the merge leaves any existing
+# push_* keys untouched (preserve-all-other-keys), so a normal run adds no push block.
+PUSH_WATCHER_ONION=""
+PUSH_NTFY_ONION=""
+if [[ "$PUSH_WATCHER" == "1" ]]; then
+  PUSH_WATCHER_ONION="${ONION}:${WATCHER_PORT}"
+  PUSH_NTFY_ONION="${ONION}"
+fi
 STIQ_INSTALLER_CONFIG_PATH="$CONFIG_PATH" \
 STIQ_INSTALLER_ISSUER_PEM="$ISSUER_PUB_PEM" \
 STIQ_INSTALLER_ORG_PUBHEX="$ORG_PUBHEX" \
@@ -512,6 +680,8 @@ STIQ_INSTALLER_MEMBERSHIP_FILE="${RELAY_LIB}/membership.json" \
 STIQ_INSTALLER_ENROLL_POW="$ENROLL_POW" \
 STIQ_INSTALLER_POW_DIFFICULTY="$DM_POW" \
 STIQ_INSTALLER_MAX_EVENT_BYTES="${MAX_EVENT_BYTES:-524288}" \
+STIQ_INSTALLER_PUSH_WATCHER_ONION="$PUSH_WATCHER_ONION" \
+STIQ_INSTALLER_PUSH_NTFY_ONION="$PUSH_NTFY_ONION" \
 python3 <<'PY' || die "failed to write ${CONFIG_PATH}."
 import json, os, sys
 
@@ -537,6 +707,15 @@ existing.update({
     'pow_difficulty': int(os.environ['STIQ_INSTALLER_POW_DIFFICULTY']),
     'max_event_bytes': int(os.environ['STIQ_INSTALLER_MAX_EVENT_BYTES']),
 })
+
+# Push onions are installer-owned ONLY when PUSH_WATCHER=1 (non-empty). When empty we do NOT touch
+# any existing push_* keys — so leaving PUSH_WATCHER=0 on a box that had it on preserves the block
+# (the client falls back to polling when the app flag is off anyway).
+_pw = os.environ.get('STIQ_INSTALLER_PUSH_WATCHER_ONION', '')
+_pn = os.environ.get('STIQ_INSTALLER_PUSH_NTFY_ONION', '')
+if _pw or _pn:
+    existing['push_watcher_onion'] = _pw
+    existing['push_ntfy_onion'] = _pn
 
 tmp = path + '.tmp'
 with open(tmp, 'w') as f:
@@ -583,6 +762,96 @@ SystemCallErrorNumber=EPERM
 [Install]
 WantedBy=multi-user.target
 UNIT
+
+# ---------------------------------------------------------------------------
+# 9c. Push stack (T1) — off-the-shelf ntfy + the keyless pushwatcher, only when PUSH_WATCHER=1.
+#     Both bind loopback and are fronted ONLY by the relay onion (HiddenServicePort lines added in
+#     step 8). ntfy is DEPLOYED, never built. The watcher holds zero keys and never decrypts.
+# ---------------------------------------------------------------------------
+if [[ "$PUSH_WATCHER" == "1" ]]; then
+  say "Provisioning the push stack (ntfy + keyless pushwatcher)..."
+
+  # 9c-1. Install ntfy off-the-shelf from the official archive.heckel.io apt repo (NEVER built here).
+  # Mirrors the Tor-repo idempotent pattern above: fetch+dearmor the signing key, add a signed-by
+  # sources line, refresh, install. A hard failure dies (the operator explicitly opted into push).
+  if command -v ntfy >/dev/null 2>&1; then
+    say "  ntfy already installed — keeping it."
+  else
+    NTFY_KEYRING="/usr/share/keyrings/archive.heckel.io.gpg"
+    NTFY_ARCH="$(dpkg --print-architecture)"
+    if install -m 0755 -d /usr/share/keyrings 2>/dev/null \
+       && curl -fsSL https://archive.heckel.io/apt/pubkey.txt -o /tmp/ntfy.asc 2>/dev/null \
+       && gpg --dearmor < /tmp/ntfy.asc > "${NTFY_KEYRING}.tmp" 2>/dev/null; then
+      mv -f "${NTFY_KEYRING}.tmp" "$NTFY_KEYRING"; chmod 0644 "$NTFY_KEYRING"
+      echo "deb [arch=${NTFY_ARCH} signed-by=${NTFY_KEYRING}] https://archive.heckel.io/apt debian main" \
+        > /etc/apt/sources.list.d/archive.heckel.io.list
+      apt-get update -qq || warn "apt-get update against the ntfy repo failed; ntfy may not install this run."
+      apt-get install -y -qq ntfy >/dev/null \
+        || die "ntfy could not be installed from archive.heckel.io (PUSH_WATCHER=1). Fix apt/networking and re-run."
+    else
+      rm -f "${NTFY_KEYRING}.tmp"
+      die "could not configure the ntfy apt repo (network?). ntfy is required for PUSH_WATCHER=1 — add archive.heckel.io or preinstall ntfy, then re-run."
+    fi
+    rm -f /tmp/ntfy.asc
+  fi
+
+  # 9c-2. Loopback-only ntfy config from the repo template: bind 127.0.0.1:2586, base-url on the
+  # relay onion, behind-proxy false, no clearnet. The .deb ships an ntfy 'ntfy' user + ntfy.service.
+  # Stop the service FIRST — the package postinst starts ntfy on its default (clearnet :80) — so we
+  # minimize any window before our loopback-only config is loaded by the restart below.
+  systemctl stop ntfy >/dev/null 2>&1 || true
+  [[ -f "${REPO}/relay/deploy/ntfy-server.yml" ]] \
+    || die "missing ${REPO}/relay/deploy/ntfy-server.yml (needed to configure ntfy for PUSH_WATCHER=1)."
+  install -d -m 0755 /etc/ntfy
+  sed -e "s|__NTFY_LISTEN__|127.0.0.1:${NTFY_PORT}|g" \
+      -e "s|__NTFY_BASE_URL__|http://${ONION}:${NTFY_PORT}|g" \
+      "${REPO}/relay/deploy/ntfy-server.yml" > /etc/ntfy/server.yml
+  chmod 0644 /etc/ntfy/server.yml
+  systemctl enable ntfy >/dev/null 2>&1 || warn "could not enable ntfy.service."
+  systemctl restart ntfy || warn "ntfy.service failed to (re)start — check: journalctl -u ntfy -n 50"
+
+  # 9c-3. Keyless watcher binary + hardened systemd unit. WATCHER_ALLOWED_NTFY_HOST is the
+  # fail-closed sentinel (the relay onion host); the watcher reaches ntfy over loopback and writes
+  # nothing to disk (no ReadWritePaths). NO MemoryDenyWriteExecute — the Go runtime needs W+X.
+  install -o stiq -g stiq -m 0755 "$WATCHER_SRC_BIN" "$WATCHER_BIN"
+  cat > /etc/systemd/system/stiq-pushwatcher.service <<UNIT
+[Unit]
+Description=STIQ keyless push watcher (loopback firehose → content-free ntfy wakes)
+After=network.target stiq-relay.service tor.service
+Wants=stiq-relay.service
+
+[Service]
+User=stiq
+Group=stiq
+# Reach the co-located relay + ntfy over loopback; front them only via the relay onion.
+Environment=WATCHER_RELAY_WS=ws://127.0.0.1:3334
+Environment=WATCHER_LISTEN=127.0.0.1:${WATCHER_PORT}
+Environment=WATCHER_NTFY_BASE=http://127.0.0.1:${NTFY_PORT}
+# Fail-closed sentinel: the ntfy host the watcher is allowed to poke (the community relay onion).
+Environment=WATCHER_ALLOWED_NTFY_HOST=${ONION}
+ExecStart=${WATCHER_BIN}
+WorkingDirectory=${RELAY_LIB}
+Restart=on-failure
+RestartSec=5
+StandardOutput=null
+StandardError=null
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+fi
 
 # ---------------------------------------------------------------------------
 # 10. Organizer dashboard service. Binds loopback always; reached EITHER via the
@@ -673,11 +942,15 @@ UNIT
 # ---------------------------------------------------------------------------
 # 11. A single target binding relay + organizer (co-located lifecycle)
 # ---------------------------------------------------------------------------
-cat > /etc/systemd/system/stiq.target <<'UNIT'
+# When PUSH_WATCHER=1 the pushwatcher joins the co-located lifecycle target. PUSH_UNIT is empty
+# otherwise, so a normal run writes a byte-identical target to today (relay + organizer only).
+PUSH_UNIT=""
+[[ "$PUSH_WATCHER" == "1" ]] && PUSH_UNIT=" stiq-pushwatcher.service"
+cat > /etc/systemd/system/stiq.target <<UNIT
 [Unit]
 Description=STIQ community (relay + organizer, co-located)
-Wants=stiq-relay.service stiq-organizer.service
-After=stiq-relay.service stiq-organizer.service
+Wants=stiq-relay.service stiq-organizer.service${PUSH_UNIT}
+After=stiq-relay.service stiq-organizer.service${PUSH_UNIT}
 
 [Install]
 WantedBy=multi-user.target
@@ -695,6 +968,13 @@ systemctl daemon-reload
 systemctl enable stiq-relay.service stiq-organizer.service >/dev/null 2>&1
 systemctl restart stiq-relay.service
 systemctl restart stiq-organizer.service
+# Push watcher (T1) — enable + restart alongside the others so a re-run picks up a new binary, the
+# freshly written onion-host sentinel, or a changed loopback port. Gated: a normal run never touches
+# it. (ntfy was already enabled/restarted in step 9c.)
+if [[ "$PUSH_WATCHER" == "1" ]]; then
+  systemctl enable stiq-pushwatcher.service >/dev/null 2>&1
+  systemctl restart stiq-pushwatcher.service || warn "stiq-pushwatcher failed to start — check: journalctl -u stiq-pushwatcher -n 50"
+fi
 systemctl enable stiq.target >/dev/null 2>&1 || true
 
 sleep 2
@@ -702,6 +982,12 @@ RELAY_STATE="$(systemctl is-active stiq-relay.service || true)"
 ORG_STATE="$(systemctl is-active stiq-organizer.service || true)"
 [[ "$RELAY_STATE" == "active" ]] || warn "stiq-relay is '${RELAY_STATE}' — check: journalctl -u stiq-relay -n 50"
 [[ "$ORG_STATE"   == "active" ]] || warn "stiq-organizer is '${ORG_STATE}' — check: journalctl -u stiq-organizer -n 50"
+if [[ "$PUSH_WATCHER" == "1" ]]; then
+  WATCHER_STATE="$(systemctl is-active stiq-pushwatcher.service || true)"
+  NTFY_STATE="$(systemctl is-active ntfy.service || true)"
+  [[ "$WATCHER_STATE" == "active" ]] || warn "stiq-pushwatcher is '${WATCHER_STATE}' — check: journalctl -u stiq-pushwatcher -n 50"
+  [[ "$NTFY_STATE"    == "active" ]] || warn "ntfy is '${NTFY_STATE}' — check: journalctl -u ntfy -n 50"
+fi
 
 # ---------------------------------------------------------------------------
 # 9b. Token domain separation — coordinated key wiring (only when TOKEN_DOMAIN_SEP=1)
@@ -870,6 +1156,50 @@ else
   warn "verify_enroll.mjs not found at ${ORG_DIR} — skipping the full enrollment smoke test (only the WS-upgrade check above ran)."
 fi
 
+# --- Push stack smoke (T1) — only when PUSH_WATCHER=1 --------------------------------------------
+# Best-effort loopback checks (warn-not-die, matching the enrollment smoke convention): ntfy is
+# healthy, the watcher's register API accepts a well-formed registration (204), and a direct wake
+# POST to a throwaway ntfy topic is accepted (2xx). The FULL relay→watcher→ntfy chain (publish a
+# synthetic kind-1059 → watcher matches #p → ntfy wake) needs a signed Nostr event, so it is left to
+# the dedicated harness (relay/deploy/push_smoke.sh, which delegates to issuer/verify_push.mjs when
+# present). We invoke that harness here too when available.
+if [[ "$PUSH_WATCHER" == "1" ]]; then
+  say "Running push-stack smoke checks (ntfy health, watcher register, wake)..."
+
+  NTFY_HEALTH="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${NTFY_PORT}/v1/health" 2>/dev/null || echo 000)"
+  [[ "$NTFY_HEALTH" == "200" ]] && say "  ntfy health PASS (200)." \
+    || warn "  ntfy health got HTTP ${NTFY_HEALTH} (check: journalctl -u ntfy -n 50)."
+
+  # Well-formed registration: a 64-hex p: key + a random topic + a 1-hour TTL → expect 204.
+  SMOKE_TOPIC="stiqsmoke$(openssl rand -hex 8)"
+  SMOKE_PHEX="$(openssl rand -hex 32)"
+  SMOKE_EXP="$(( $(date +%s) + 3600 ))"
+  REG_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+    -H 'Content-Type: application/json' \
+    -d "{\"v\":1,\"topic\":\"${SMOKE_TOPIC}\",\"keys\":[\"p:${SMOKE_PHEX}\"],\"exp\":${SMOKE_EXP}}" \
+    "http://127.0.0.1:${WATCHER_PORT}/push/register" 2>/dev/null || echo 000)"
+  [[ "$REG_CODE" == "204" ]] && say "  watcher register PASS (204)." \
+    || warn "  watcher register got HTTP ${REG_CODE} (check: journalctl -u stiq-pushwatcher -n 50)."
+
+  # Direct content-free wake to the throwaway topic → any 2xx.
+  WAKE_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Priority: min' \
+    "http://127.0.0.1:${NTFY_PORT}/${SMOKE_TOPIC}" 2>/dev/null || echo 000)"
+  [[ "$WAKE_CODE" =~ ^2[0-9][0-9]$ ]] && say "  ntfy wake PASS (${WAKE_CODE})." \
+    || warn "  ntfy wake got HTTP ${WAKE_CODE} (check: journalctl -u ntfy -n 50)."
+
+  # Best-effort unregister so the throwaway topic doesn't linger in the watcher registry.
+  curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
+    -d "{\"topic\":\"${SMOKE_TOPIC}\"}" "http://127.0.0.1:${WATCHER_PORT}/push/unregister" 2>/dev/null || true
+
+  # Full end-to-end chain via the dedicated harness (delegates to issuer/verify_push.mjs when present).
+  if [[ -f "${REPO}/relay/deploy/push_smoke.sh" ]]; then
+    WATCHER_URL="http://127.0.0.1:${WATCHER_PORT}" NTFY_BASE="http://127.0.0.1:${NTFY_PORT}" \
+    RELAY_WS="ws://127.0.0.1:3334" REPO="${REPO}" \
+      bash "${REPO}/relay/deploy/push_smoke.sh" \
+      || warn "  end-to-end push smoke (relay→watcher→ntfy) did not pass — see above; the loopback legs above still isolate the failing hop."
+  fi
+fi
+
 # ---------------------------------------------------------------------------
 # 13. Summary (+ persist the dashboard access card when the onion is enabled)
 # ---------------------------------------------------------------------------
@@ -942,6 +1272,35 @@ SEC
 )"
 fi
 
+# Optional trailing sections (empty unless the corresponding mode was on this run).
+PUSH_SECTION=""
+if [[ "$PUSH_WATCHER" == "1" ]]; then
+  PUSH_SECTION="$(cat <<SEC
+
+ ── Real push over Tor (PUSH_WATCHER=1) ──────────────────────────────
+   ntfy         : 127.0.0.1:${NTFY_PORT}  →  ${ONION}:${NTFY_PORT} (onion, loopback-bound)
+   pushwatcher  : 127.0.0.1:${WATCHER_PORT}  →  ${ONION}:${WATCHER_PORT} (keyless, holds no keys)
+   NIP-11 now advertises stiq-capabilities.push (watcher + ntfy onions). Members
+   on an app build with PUSH_UNIFIEDPUSH=true begin registering for content-free
+   wakes; everyone else stays on the unchanged WorkManager polling fallback.
+   Runbook (on-device + verify): ${REPO}/relay/deploy/PUSH_RUNBOOK.md
+SEC
+)"
+fi
+RESTORE_SECTION=""
+if [[ -n "$RESTORE_ARCHIVE" ]]; then
+  RESTORE_SECTION="$(cat <<SEC
+
+ ── Restored from archive ────────────────────────────────────────────
+   This box adopted the issuer/organizer/community keys + relay config +
+   membership state from:  ${RESTORE_ARCHIVE}
+   The .onion above is FRESH (the onion key is not archived) — reissue your
+   join/community codes. Re-seed roster+limits+storage once:
+       (cd ${ORG_DIR} && RELAY_WS=ws://127.0.0.1:3334 node publish-config.mjs)
+SEC
+)"
+fi
+
 cat <<SUMMARY
 
 ======================================================================
@@ -954,7 +1313,7 @@ cat <<SUMMARY
    issuer key   : ${ISSUER_PEM}
    organizer key: ${ORG_DIR}/organizer_nostr.json
 
-${DASH_SECTION}
+${DASH_SECTION}${PUSH_SECTION}${RESTORE_SECTION}
 
  ── Recommended next steps ───────────────────────────────────────────
    • Harden SSH: PermitRootLogin prohibit-password, PasswordAuthentication no

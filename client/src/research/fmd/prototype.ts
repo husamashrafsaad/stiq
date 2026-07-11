@@ -27,8 +27,10 @@ import {
   testFlag,
   serializeFlag,
   deserializeFlag,
+  generateFmdKeypair,
   type FmdDetectionKey,
   type FmdFlag,
+  type FmdKeypair,
 } from './fmd';
 
 /** Tag name carrying a serialized FMD flag; follows the stiq_* tag convention (contracts). */
@@ -64,6 +66,36 @@ export function fmdFlagTag(recipientFmdPk: Uint8Array[]): string[] {
  */
 export function fmdExtraTagsFor(recipientFmdPk: Uint8Array[]): string[][] | undefined {
   return FMD_EVAL_ENABLED ? [fmdFlagTag(recipientFmdPk)] : undefined;
+}
+
+/**
+ * EVAL-ONLY registry of per-peer FMD keypairs, so the flag-gated DM send seam (T18-S7, wired at
+ * Identity.sealDM) has SOMETHING to flag against. A real FMD deployment would publish each member's
+ * γ-subkey public key (e.g. in their beacon/profile) and the sender would look it up by npub; that
+ * key-distribution layer is deliberately OUT of the T18 spike scope. Here we lazily mint one keypair
+ * per peer hex pubkey and memoize it, so a send and a later detection in the SAME eval process agree
+ * on the key. This is NOT secure key management and is NEVER reached in a shipped build: the call-site
+ * guard skips it entirely when FMD_EVAL_ENABLED is false, so no keypair is ever generated in production.
+ */
+const evalKeypairs = new Map<string, FmdKeypair>();
+
+/** Lazily mint + memoize the eval FMD keypair for `peerHexPubkey` (see {@link evalKeypairs}). */
+export function evalRecipientFmdKeypair(peerHexPubkey: string, gamma: number = FMD_GAMMA): FmdKeypair {
+  let kp = evalKeypairs.get(peerHexPubkey);
+  if (kp === undefined) {
+    kp = generateFmdKeypair(gamma);
+    evalKeypairs.set(peerHexPubkey, kp);
+  }
+  return kp;
+}
+
+/**
+ * The recipient γ-subkey PUBLIC key the flag-gated DM send path passes to {@link fmdExtraTagsFor}.
+ * EVAL-ONLY stand-in for "fetch the recipient's published FMD pk" — deterministic within one process
+ * via {@link evalRecipientFmdKeypair}. Only ever called under FMD_EVAL_ENABLED at the guarded call-site.
+ */
+export function evalRecipientFmdPk(peerHexPubkey: string, gamma: number = FMD_GAMMA): Uint8Array[] {
+  return evalRecipientFmdKeypair(peerHexPubkey, gamma).pk;
 }
 
 /**

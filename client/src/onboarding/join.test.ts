@@ -384,6 +384,78 @@ describe('join code — organizer-seeded bridges (br)', () => {
   });
 });
 
+// Signed in-app update repo (`up`/`uf`/`af`/`ua`, T9): the per-community trust anchor App.tsx feeds
+// to the updater. Only assembled when `up` is present AND both cert pins are 64-hex; a malformed pin
+// DROPS the whole repo (never fatal). Parsed/stored even with APK_UPDATES off; an old client ignores
+// the unknown keys entirely (forward-compat).
+const UP_REPO = `http://${'d'.repeat(56)}.onion/fdroid/repo`;
+const UF_CERT = 'AB'.repeat(32); // 64-hex, UPPERCASE — proves lowercase normalization on parse
+const AF_CERT = 'CD'.repeat(32); // distinct app-signing pin (verifies it maps to appCertSha256)
+const APP_ID = 'com.example.fork';
+
+describe('join code — signed update repo (up/uf/af/ua)', () => {
+  it('(a) parses up/uf/af/ua into community.updateRepo (uf/af lowercased)', () => {
+    const text = rawJoinCode(2, {
+      v: 2, i: INVITE, rs: [[ONION, null]], cid: CID,
+      up: UP_REPO, uf: UF_CERT, af: AF_CERT, ua: APP_ID,
+    });
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.join.community.updateRepo).toEqual({
+        baseUrl: UP_REPO,
+        certSha256: UF_CERT.toLowerCase(),
+        appCertSha256: AF_CERT.toLowerCase(),
+        applicationId: APP_ID,
+      });
+    }
+  });
+
+  it('(b) leaves updateRepo undefined when up is absent', () => {
+    const text = rawJoinCode(2, {
+      v: 2, i: INVITE, rs: [[ONION, null]], cid: CID, uf: UF_CERT, af: AF_CERT,
+    });
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok && parsed.join.community.updateRepo).toBeUndefined();
+  });
+
+  it('(c) drops the whole repo when uf or af is not 64-hex (never fatal)', () => {
+    const badUf = parseJoinCode(rawJoinCode(2, {
+      v: 2, i: INVITE, rs: [[ONION, null]], cid: CID, up: UP_REPO, uf: 'xyz', af: AF_CERT,
+    }));
+    expect(badUf.ok).toBe(true); // the invite still parses — a bad pin is not fatal
+    expect(badUf.ok && badUf.join.community.updateRepo).toBeUndefined();
+
+    const badAf = parseJoinCode(rawJoinCode(2, {
+      v: 2, i: INVITE, rs: [[ONION, null]], cid: CID, up: UP_REPO, uf: UF_CERT, af: 'AB'.repeat(30),
+    }));
+    expect(badAf.ok && badAf.join.community.updateRepo).toBeUndefined();
+  });
+
+  it('(d) defaults applicationId to com.stiq.client when ua is absent', () => {
+    const text = rawJoinCode(2, {
+      v: 2, i: INVITE, rs: [[ONION, null]], cid: CID, up: UP_REPO, uf: UF_CERT, af: AF_CERT,
+    });
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.join.community.updateRepo?.applicationId).toBe('com.stiq.client');
+    }
+  });
+
+  it('(e) parses a v2 code WITHOUT update fields unchanged (back-compat)', () => {
+    const text = encodeJoinCode({community: FULL, inviteCode: INVITE});
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.join.community.updateRepo).toBeUndefined();
+      // the rest of the code is byte-for-byte the same as before the update fields existed.
+      expect(parsed.join.inviteCode).toBe(INVITE);
+      expect(parsed.join.community.relayUrl).toBe(FULL.relayUrl);
+    }
+  });
+});
+
 // v2 relay mirrors (rs): the additive discovery source future write-fanout (P2) will read.
 describe('join code — v2 relay mirrors (rs)', () => {
   it('parses a multi-mirror rs list, primary = rs[0]', () => {

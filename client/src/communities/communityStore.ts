@@ -16,7 +16,7 @@
  * the active relay; the active community's on-device key lives in `Identity`.
  */
 import type {SecureStorage} from '../keys/keystore';
-import type {Community, RelayEntry} from '../onboarding/community';
+import type {Community, RelayEntry, UpdateRepo} from '../onboarding/community';
 import {walletKeyFingerprint} from '../blind/wallet';
 import {normalizeTagPolicy, type TagPolicy} from '../feed/tagPolicy';
 import {normalizeLabels, type LabelConfig} from '../feed/labels';
@@ -83,6 +83,17 @@ export interface EnrolledCommunity {
    * community whose organizer seeded no bridges.
    */
   seededBridges?: string[];
+  /**
+   * Signed in-app update repo (T9, join-code `up`/`uf`/`af`/`ua`). The per-community trust anchor
+   * App.tsx assembles into an updater `UpdateRepoConfig` for the Settings "App updates" section
+   * (checkForUpdate / downloadAndInstall). Validated + capped by parseJoinCode and re-validated at the
+   * single persisted-record read boundary by {@link normalizeEnrolledCommunity} (a partial/tampered
+   * record is dropped). Persisted per community and, like the credentials above, protected by an
+   * absent-stays-absent guard in {@link CommunityStore.upsert} so a later join code lacking the repo
+   * fields never erases it. Absent for a community whose organizer published no repo; inert unless the
+   * client's APK_UPDATES flag is on.
+   */
+  updateRepo?: UpdateRepo;
   /**
    * Purpose-specific issuer public keys (base64 SPKI) for token domain separation (#3/#4/#29),
    * carried by the join code's `pk`/`rk` when the organizer runs distinct keys. `postIssuerPublicKey`
@@ -209,6 +220,40 @@ export function normalizeEnrolledCommunity(c: EnrolledCommunity): EnrolledCommun
     // predate `br` or (defence in depth) have been tampered, so drop anything that isn't a valid
     // obfs4/webtunnel line, dedupe, and cap — omitting the field entirely when nothing survives.
     seededBridges: normalizeSeededBridges(c.seededBridges),
+    // Re-validate the signed-update repo at the same read boundary (T9): a record could predate the
+    // field or (defence in depth) have been tampered, so drop it unless it is a complete, structurally
+    // valid repo (baseUrl + two 64-hex cert pins) — omitting the field entirely otherwise.
+    updateRepo: normalizeUpdateRepo(c.updateRepo),
+  };
+}
+
+const HEX64_LOWER = /^[0-9a-f]{64}$/;
+
+/**
+ * Validate a persisted community's signed-update repo (join-code `up`/`uf`/`af`/`ua`, T9). Mirrors
+ * the join-code parser's gate: a complete repo needs a non-empty baseUrl and two 64-hex cert pins
+ * (index-signing `uf`, app-signing `af`); the applicationId defaults to the standard package id.
+ * Returns `undefined` (not a partial object) when the input is absent/malformed, so the field stays
+ * absent-stays-absent through {@link CommunityStore.upsert}'s merge — never resurrected half-formed.
+ */
+function normalizeUpdateRepo(raw: unknown): UpdateRepo | undefined {
+  if (!raw || typeof raw !== 'object') {
+    return undefined;
+  }
+  const r = raw as Partial<UpdateRepo>;
+  if (typeof r.baseUrl !== 'string' || !r.baseUrl) {
+    return undefined;
+  }
+  const certSha256 = typeof r.certSha256 === 'string' ? r.certSha256.toLowerCase() : '';
+  const appCertSha256 = typeof r.appCertSha256 === 'string' ? r.appCertSha256.toLowerCase() : '';
+  if (!HEX64_LOWER.test(certSha256) || !HEX64_LOWER.test(appCertSha256)) {
+    return undefined;
+  }
+  return {
+    baseUrl: r.baseUrl,
+    certSha256,
+    appCertSha256,
+    applicationId: typeof r.applicationId === 'string' && r.applicationId ? r.applicationId : 'com.stiq.client',
   };
 }
 
@@ -269,6 +314,9 @@ export function toEnrolledCommunity(c: Community): EnrolledCommunity {
   // OMIT when absent (never emit `undefined`) so upsert's absent-stays-absent merge can't wipe a
   // seeded-bridge list already held for this community on a re-join whose code carries no `br` (T14).
   if (c.seededBridges !== undefined) out.seededBridges = c.seededBridges;
+  // OMIT when absent (never emit `undefined`) so upsert's absent-stays-absent merge can't wipe a
+  // signed-update repo already held for this community on a re-join whose code carries no repo (T9).
+  if (c.updateRepo !== undefined) out.updateRepo = c.updateRepo;
   if (c.tagPolicy !== undefined) out.tagPolicy = c.tagPolicy;
   if (c.cid !== undefined) out.identityKey = c.cid;
   if (c.relays !== undefined) out.relays = c.relays;
@@ -374,6 +422,13 @@ export class CommunityStore {
       // a caller passing an explicit `seededBridges: undefined`.
       if (community.seededBridges === undefined && existing.seededBridges !== undefined) {
         merged.seededBridges = existing.seededBridges;
+      }
+      // Same defence for the signed-update repo (join-code `up`/`uf`/`af`/`ua`, T9): a later upsert
+      // whose code carries no repo fields (an organizer who published none, or a pre-T9 code) must
+      // never erase the update trust anchor a member already holds. toEnrolledCommunity already omits
+      // an absent repo so the spread preserves it; this also guards an explicit `updateRepo: undefined`.
+      if (community.updateRepo === undefined && existing.updateRepo !== undefined) {
+        merged.updateRepo = existing.updateRepo;
       }
       // Same defence for a resolved enrollment key and its identity id: a v2 re-join whose code
       // still carries the deferred form (toEnrolledCommunity omits issuerPublicKey/identityKey in

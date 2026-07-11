@@ -83,3 +83,70 @@ criterion.
   onion. Revisit during onboarding (Step 6); it adds an out-of-band key per user.
 - Never commit `config.json`, `/var/lib/tor/stiq-relay/hs_ed25519_secret_key`, or the
   `hostname` file. They are git-ignored.
+
+## In-app signed APK updates — F-Droid repo over the relay onion (T9)
+
+The app can update itself from inside the app: it fetches a signed F-Droid-format `index-v1.jar`
+from the community onion **over Tor**, verifies the index signer against a pinned cert, enforces
+`versionCode` monotonicity + APK same-signer, then installs via the OS PackageInstaller (which shows
+its own confirm dialog — never a silent install). No Google Play, no FCM, no new server: the repo is
+served by the **existing** relay onion under `/fdroid/`, and the whole feature ships **dark** behind
+the client flag `APK_UPDATES` and the per-community join-code fields below.
+
+> **Publishing requires `fdroidserver` + Java + two keystores and CANNOT be run from this repo's dev
+> box.** [`fdroid-publish.sh`](fdroid-publish.sh) is the runbook — run it on the organizer's release
+> host. Without `fdroidserver` it falls back to a hand-built, `jarsigner`-signed index (`NO_FDROIDSERVER=1`).
+
+### Two keys (do not confuse them)
+
+| Key | Signs | Fingerprint → join field | Client pins it to… |
+|---|---|---|---|
+| **APP key** | the APK | `af` (`STIQ_UPDATE_APP_CERT`) | refuse any update APK not signed by the installed build's key |
+| **REPO key** | `index-v1.jar` only | `uf` (`STIQ_UPDATE_REPO_CERT`) | refuse an index whose signer ≠ the pin (fail-safe: no update) |
+
+The **APP key MUST be byte-identical to the key that signed the currently-installed build** — today the
+debug keystore in `client/android/app/build.gradle` (`signingConfigs.debug`). Changing it forces an
+uninstall/reinstall (Android rejects a same-package APK with a different signer). The **REPO key is a
+dedicated index-signing key**, generated on first `fdroid-publish.sh` run — never reuse the app key for it.
+
+### Publish + serve
+
+```sh
+# On the organizer's release box (fdroidserver + JDK installed):
+APK_PATH=app-arm64-v8a-release.apk \
+REPO_DIR=/var/lib/stiq-fdroid \
+RELAY_ONION=<relay>.onion \
+REPO_KS_PASS=… REPO_KEY_ALIAS=stiq-repo \
+WHATS_NEW=changelog.txt \
+./relay/deploy/fdroid-publish.sh
+# → prints REPO_CERT_SHA256 (uf), APP_CERT_SHA256 (af), OBTAINIUM_URL, UPDATE_REPO_PATH (up), APPLICATION_ID (ua)
+
+# Point the relay at the repo dir so it serves /fdroid/ from the SAME onion (restart-only field):
+#   set "fdroid_repo_dir": "/var/lib/stiq-fdroid" in the relay config.json
+#   (or FDROID_REPO_DIR=/var/lib/stiq-fdroid when using deploy/stiq-up.sh), then:
+sudo systemctl restart stiq-relay
+# Verify on the box: curl -s http://127.0.0.1:3334/fdroid/repo/index-v1.jar | head -c 4
+```
+
+With `fdroid_repo_dir` unset the `/fdroid/` route is not registered and a GET falls through to
+khatru's 404 — byte-identical to a relay without this feature.
+
+### Hand off to the join code (T9-S6)
+
+The organizer server (`issuer/organizer-server.mjs`) reads these env vars and, when
+`STIQ_UPDATE_REPO_PATH` is set, appends `up`/`uf`/`af`/`ua` to the join code. Set them from the
+`fdroid-publish.sh` output, then **reissue the join code** (old codes stay valid — they just carry no
+repo, so those members never see the update UI):
+
+```sh
+STIQ_UPDATE_REPO_PATH=/fdroid/repo                 # up
+STIQ_UPDATE_REPO_CERT=<REPO_CERT_SHA256 from script> # uf  (64-hex, index signer)
+STIQ_UPDATE_APP_CERT=<APP_CERT_SHA256 from script>   # af  (64-hex, APK signer)
+STIQ_UPDATE_APP_ID=com.stiq.client                   # ua
+```
+
+To publish a newer version later, re-run `fdroid-publish.sh` with a **higher-versionCode** APK; the
+index gains a new entry (monotonic) and the repo key is reused — no key rotation, no join-code change.
+
+- **Obtainium compatibility:** the same repo works as an Obtainium "F-Droid third-party repo" source at
+  `OBTAINIUM_URL` (`http://<relay>.onion/fdroid/repo`), which requires Orbot on the tester's device.

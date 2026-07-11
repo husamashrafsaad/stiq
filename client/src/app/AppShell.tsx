@@ -217,6 +217,13 @@ export interface AppShellProps {
   onGetConnectionPrefs?: () => import('../tor/torSettings').TorConnectionPrefs;
   /** Persist new Tor connection prefs AND reconnect under them. */
   onApplyConnectionPrefs?: (prefs: import('../tor/torSettings').TorConnectionPrefs) => void;
+  /** T9 (APK_UPDATES): whether signed in-app updates are enabled AND the active community ships a
+   *  signed repo. False ⇒ Settings hides the "App updates" section and no update check runs. */
+  apkUpdatesEnabled?: boolean;
+  /** Fetch+verify the community's signed F-Droid index over Tor; resolves an offer or null. */
+  onCheckForUpdate?: () => Promise<import('../update/updater').UpdateInfo | null>;
+  /** Download the offered APK over Tor, verify its signer/version, and launch the OS install prompt. */
+  onInstallUpdate?: (info: import('../update/updater').UpdateInfo) => Promise<void>;
   /** Active community's tag policy (organizer-defined). */
   tagPolicy?: TagPolicy;
   /** Organizer-defined post labels. */
@@ -432,6 +439,9 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onDeleteCachedData={props.onDeleteCachedData}
           onGetConnectionPrefs={props.onGetConnectionPrefs}
           onApplyConnectionPrefs={props.onApplyConnectionPrefs}
+          apkUpdatesEnabled={props.apkUpdatesEnabled}
+          onCheckForUpdate={props.onCheckForUpdate}
+          onInstallUpdate={props.onInstallUpdate}
           tagPolicy={props.tagPolicy}
           labels={props.labels}
           postRules={props.postRules}
