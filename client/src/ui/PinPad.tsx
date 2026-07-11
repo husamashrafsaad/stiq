@@ -1,9 +1,13 @@
 /**
- * PinPad — the reusable, "Telegram-like" numeric PIN entry (reference screenshot 1).
+ * PinPad — a reusable numeric PIN entry with an explicit checkmark-submit key.
  *
- * Used by the lock screen and the onboarding PIN step so the design language is identical
- * everywhere. Self-contained: it manages the entered digits internally and clears them after
- * each submit; the parent supplies the title/subtitle/error and reacts to onSubmit.
+ * NOTE: despite an earlier version of this comment, this is NOT shared with onboarding's PIN step
+ * or the recurring lock screen — both of those render {@link ../ui/PinKeypad.PinKeypad} instead (a
+ * separate, pixel-identical-to-onboarding component with no checkmark; see
+ * stiq-onboarding-pin-lock-unification). PinPad remains in use by PasswordsScreen and
+ * KeyBackupScreen, which need an explicit manual-submit checkmark rather than pure auto-complete.
+ * Self-contained: it manages the entered digits internally and clears them after each submit; the
+ * parent supplies the title/subtitle/error and reacts to onSubmit.
  *
  * Security note (see LockScreen): this component never reveals or distinguishes a duress PIN.
  * Any `hint` passed in is generic copy — callers must NOT pass the real duress PIN.

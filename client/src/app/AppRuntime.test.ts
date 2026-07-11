@@ -108,18 +108,17 @@ describe('AppRuntime lifecycle', () => {
   beforeEach(() => jest.useFakeTimers());
   afterEach(() => jest.useRealTimers());
 
-  it('drives onboarding → enrolled+locked → unlocked feed → duress → onboarding', async () => {
+  it('drives onboarding → fresh enrollment lands UNLOCKED in the feed (bug #4) → locks → unlocked via PIN → duress → onboarding', async () => {
     const runtime = newRuntime();
     await runtime.init();
     expect(resolveScreen(runtime.getSnapshot())).toBe('onboarding');
 
-    // Finish onboarding: stores key + credential and enrolls in one step.
+    // Finish onboarding: stores key + credential and enrolls in one step. A FRESH enrollment lands
+    // UNLOCKED — the member just set AND confirmed this exact PIN twice during onboarding, which IS
+    // this session's authentication; bouncing straight to a lock-screen re-prompt would be redundant
+    // (bug #4).
     await runtime.completeEnrollment(await makeSession(), '1234', '9999');
     expect(runtime.getSnapshot().enrolled).toBe(true);
-    expect(resolveScreen(runtime.getSnapshot())).toBe('lock');
-
-    // Standard PIN opens the feed.
-    expect(await runtime.submitPin('1234')).toBe('unlocked');
     expect(resolveScreen(runtime.getSnapshot())).toBe('feed');
 
     // A composed post appears in the feed (signed on-device, published, cached).
@@ -127,6 +126,16 @@ describe('AppRuntime lifecycle', () => {
     const snap = runtime.getSnapshot();
     expect(snap.feed.items.map(i => i.content)).toContain('hello world');
     expect(snap.feed.items[0]!.tags).toEqual(['news']);
+
+    // A LATER lock (inactivity timeout, backgrounding, or a genuine cold start of an already-
+    // enrolled app) still gates the app behind the PIN screen — only the transition immediately
+    // following enrollment itself skips the prompt.
+    runtime.lock();
+    expect(resolveScreen(runtime.getSnapshot())).toBe('lock');
+
+    // Standard PIN opens the feed.
+    expect(await runtime.submitPin('1234')).toBe('unlocked');
+    expect(resolveScreen(runtime.getSnapshot())).toBe('feed');
 
     // Duress PIN wipes and returns to onboarding (key gone).
     expect(await runtime.submitPin('9999')).toBe('wiped');
@@ -147,7 +156,10 @@ describe('AppRuntime lifecycle', () => {
     });
     await runtime.init();
     await runtime.completeEnrollment(await makeSession(), '1234', '9999');
-    // A cached post exists but the user is still on the lock screen (PIN set, never unlocked).
+    // A fresh enrollment lands unlocked (bug #4) — lock explicitly to reach the scenario this
+    // gating test is actually about: a genuinely locked PIN screen (timeout/backgrounding/restart).
+    runtime.lock();
+    // A cached post exists but the user is on the lock screen (locked, PIN never re-entered).
     store.save(finalizeEvent({kind: Kind.Post, created_at: 900, tags: [], content: 'withheld-while-locked'}, generateSecretKey()));
     // Let the deferred-heavy macrotask fire so ONLY the lock gate remains in effect.
     await jest.runOnlyPendingTimersAsync();
@@ -174,6 +186,9 @@ describe('AppRuntime lifecycle', () => {
     });
     await runtime.init();
     await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    // A fresh enrollment lands unlocked (bug #4) — lock explicitly to reach the scenario this test
+    // is actually about: unlocking FROM a genuinely locked state.
+    runtime.lock();
     store.save(finalizeEvent({kind: Kind.Post, created_at: 900, tags: [], content: 'cached-while-locked'}, generateSecretKey()));
     await jest.runOnlyPendingTimersAsync();
     expect(runtime.getSnapshot().feed.items).toEqual([]); // locked → withheld

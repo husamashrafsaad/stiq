@@ -5873,10 +5873,16 @@ export class AppRuntime {
     this.sessions.clear();
     this.enrolled = true;
     await this.loadPubkey();
-    // First-run: lock so the member enters the PIN they just set (→ lock screen). Add mode: the app
-    // is already unlocked and in use — locking would bounce them to the lock screen for no reason,
-    // so keep them on the (now-active) new community's feed.
-    if (!isAddMode) this.autolock.lock();
+    // First-run: land UNLOCKED, straight into the feed (bug #4). The member just set AND confirmed
+    // this EXACT PIN twice, seconds ago, during onboarding — that already IS this session's
+    // authentication, so bouncing them straight to a lock screen asking for the PIN they just typed
+    // is redundant and jarring. A LATER lock (inactivity timeout, backgrounding, or a genuine cold
+    // start of an already-enrolled app — which constructs a brand-new AutoLock defaulting to
+    // 'locked') still requires the PIN exactly as before; only the transition that immediately
+    // follows enrollment itself skips the prompt. Add mode: the app is already unlocked and in use,
+    // so this whole branch is skipped (as before) — the user simply stays on the (now-active) new
+    // community's feed.
+    if (!isAddMode) this.autolock.unlock();
     this.emit();
 
     // Publish the kind-9011 binding event so the relay registers this npub.

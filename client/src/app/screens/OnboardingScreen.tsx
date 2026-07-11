@@ -44,6 +44,8 @@ import {colors, radius, weight} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
 import {ConnectionSheet} from './ConnectionSheet';
 import {DEFAULT_TOR_PREFS, type TorConnectionPrefs} from '../../tor/torSettings';
+import {PinKeypad} from '../../ui/PinKeypad';
+import {useSubmitGuard} from '../../ui/useSubmitGuard';
 
 // ── Static design data ─────────────────────────────────────────────────────────
 
@@ -177,6 +179,12 @@ export function OnboardingScreen({
   // The chosen unlock PIN, held only in a ref between the PIN step and the Done step's "Enter"
   // action so it never lands in React state, props, or logs.
   const pinRef = useRef('');
+  // Bug #1: "Enter the community" has no natural disabled state once tapped (enrollment is async —
+  // local key-gen + encrypted storage writes), so a double-tap could double-fire onEnroll. `entering`
+  // disables/relabels the button and `enterGuard` (the same primitive LockScreen uses) makes a
+  // same-tick double-fire impossible even before the disabled re-render lands.
+  const [entering, setEntering] = useState(false);
+  const enterGuard = useSubmitGuard();
   // Parse the join code ONCE per keystroke. Both the Connect-button gate (codeValid) and the
   // "you're about to join" preview derive from this single result — previously each was its own
   // useMemo calling parseJoinCode, so every keystroke parsed the code twice.
@@ -227,17 +235,25 @@ export function OnboardingScreen({
       setError('Secure storage is unavailable on this build, so enrollment can’t be saved.');
       return;
     }
-    setError('');
-    try {
-      // Duress PIN is intentionally empty here — it is opt-in from Settings.
-      await onEnroll(session, unlockPin, '', gradient, handle.trim());
-      // First-run: the app flips to the lock screen and this component unmounts. Add mode: the app
-      // is already enrolled (no route change), so explicitly dismiss the overlay — the runtime has
-      // already switched to the just-joined community underneath.
-      if (addMode) onDone?.();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Enrollment failed. Try again.');
-    }
+    // enterGuard makes a same-tick double-tap a no-op even before `entering` has re-rendered the
+    // button as disabled (the exact race useSubmitGuard's doc explains — see LockScreen).
+    await enterGuard(async () => {
+      setError('');
+      setEntering(true);
+      try {
+        // Duress PIN is intentionally empty here — it is opt-in from Settings.
+        await onEnroll(session, unlockPin, '', gradient, handle.trim());
+        // First-run: enrollment now lands UNLOCKED straight into the feed (bug #4) and this
+        // component unmounts. Add mode: the app is already enrolled (no route change), so explicitly
+        // dismiss the overlay — the runtime has already switched to the just-joined community
+        // underneath.
+        if (addMode) onDone?.();
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'Enrollment failed. Try again.');
+      } finally {
+        setEntering(false);
+      }
+    });
   }
 
   // ── Render ─────────────────────────────────────────────────────────────────────
@@ -334,6 +350,7 @@ export function OnboardingScreen({
           handle={handle.trim() || 'your handle'}
           community={step.session.community.name ?? 'the community'}
           error={error}
+          entering={entering}
           onEnter={() => void enterCommunity(step.session, pinRef.current)}
         />
       )}
@@ -855,106 +872,60 @@ function IdentityStep({
 
 // ── Step 4 · PIN ─────────────────────────────────────────────────────────────────
 
-function PinStep({onDone}: {onDone: (pin: string) => void}): React.JSX.Element {
+/** Exported for focused unit tests (OnboardingScreen.pinDone.test.tsx) — not used outside this file. */
+export function PinStep({onDone}: {onDone: (pin: string) => void}): React.JSX.Element {
   const [phase, setPhase] = useState<'set' | 'confirm'>('set');
-  const [entry, setEntry] = useState('');
   const chosenRef = useRef('');
-  const [errorShown, setErrorShown] = useState(false);
-  const shake = useRef(new Animated.Value(0)).current;
+  const [error, setError] = useState('');
+  // Bumped on a confirm-phase mismatch to trigger PinKeypad's shake — see PinKeypad.shakeSignal.
+  const [shakeSignal, setShakeSignal] = useState(0);
 
-  const runShake = (): void => {
-    shake.setValue(0);
-    Animated.sequence([
-      Animated.timing(shake, {toValue: 1, duration: 70, useNativeDriver: true}),
-      Animated.timing(shake, {toValue: -1, duration: 70, useNativeDriver: true}),
-      Animated.timing(shake, {toValue: 0.6, duration: 70, useNativeDriver: true}),
-      Animated.timing(shake, {toValue: 0, duration: 70, useNativeDriver: true}),
-    ]).start();
-  };
-
-  const press = (digit: string): void => {
-    if (entry.length >= PIN_LENGTH) return;
-    const next = entry + digit;
-    if (next.length < PIN_LENGTH) {
-      setEntry(next);
+  const handleComplete = (pin: string): void => {
+    setError('');
+    if (phase === 'set') {
+      chosenRef.current = pin;
+      setPhase('confirm');
       return;
     }
-    if (phase === 'set') {
-      chosenRef.current = next;
-      setEntry(next);
-      setTimeout(() => { setEntry(''); setPhase('confirm'); }, 200);
-    } else {
-      setEntry(next);
-      if (next === chosenRef.current) {
-        setTimeout(() => onDone(next), 260);
-      } else {
-        setErrorShown(true);
-        runShake();
-        setTimeout(() => { setEntry(''); setErrorShown(false); }, 560);
-      }
+    if (pin === chosenRef.current) {
+      onDone(pin);
+      return;
     }
-  };
-
-  const backspace = (): void => {
-    setErrorShown(false);
-    setEntry(e => e.slice(0, -1));
+    setError('That didn’t match — try again.');
+    setShakeSignal(n => n + 1);
   };
 
   const title = phase === 'confirm' ? 'Confirm your PIN' : 'Choose your PIN';
   const helper = phase === 'confirm'
     ? 'Type it once more to be sure.'
     : "You'll enter this every time you open Stiq. It's stored only on this phone.";
-  const tx = shake.interpolate({inputRange: [-1, 1], outputRange: [-8, 8]});
 
   return (
-    <View style={s.pinWrap}>
-      <View style={s.pinTop}>
-        <Text style={s.pinTitle}>{title}</Text>
-        <Text style={s.pinHelper}>{helper}</Text>
-        <Animated.View style={[s.pinDots, {transform: [{translateX: tx}]}]}>
-          {Array.from({length: PIN_LENGTH}).map((_, i) => (
-            <View key={i} style={[s.pinDot, i < entry.length && s.pinDotFilled]} />
-          ))}
-        </Animated.View>
-        <Text style={s.pinError}>{errorShown ? 'That didn’t match — try again.' : ''}</Text>
-      </View>
-
-      <View style={s.keypad}>
-        {[['1', '2', '3'], ['4', '5', '6'], ['7', '8', '9'], ['', '0', '⌫']].map((row, r) => (
-          <View key={r} style={s.keyRow}>
-            {row.map((k, c) =>
-              k === '' ? (
-                <View key={c} style={s.keyBlank} />
-              ) : k === '⌫' ? (
-                <Pressable key={c} style={s.keyBack} onPress={backspace}>
-                  <Text style={s.keyBackText}>⌫</Text>
-                </Pressable>
-              ) : (
-                <Pressable
-                  key={c}
-                  style={({pressed}) => [s.key, pressed && s.keyPressed]}
-                  onPress={() => press(k)}>
-                  <Text style={s.keyText}>{k}</Text>
-                </Pressable>
-              ),
-            )}
-          </View>
-        ))}
-      </View>
-      <Text style={s.footnote}>Stored only on this phone. You can add a duress PIN later in Settings.</Text>
-    </View>
+    <PinKeypad
+      title={title}
+      helper={helper}
+      error={error}
+      length={PIN_LENGTH}
+      onComplete={handleComplete}
+      shakeSignal={shakeSignal}
+      footnote="Stored only on this phone. You can add a duress PIN later in Settings."
+    />
   );
 }
 
 // ── Step 5 · Done ────────────────────────────────────────────────────────────────
 
-function DoneStep({
-  gradient, handle, community, error, onEnter,
+/** Exported for focused unit tests (OnboardingScreen.pinDone.test.tsx) — not used outside this file. */
+export function DoneStep({
+  gradient, handle, community, error, entering, onEnter,
 }: {
   gradient: GradientSpec;
   handle: string;
   community: string;
   error: string;
+  /** Bug #1: true while enrollment (local key-gen + encrypted storage writes) is in flight —
+   *  relabels and disables the button so a double-tap can't double-fire onEnroll. */
+  entering: boolean;
   onEnter: () => void;
 }): React.JSX.Element {
   return (
@@ -978,7 +949,11 @@ function DoneStep({
         </View>
         {error ? <Text style={s.errorCenter}>{error}</Text> : null}
       </View>
-      <PrimaryButton label="Enter the community →" onPress={onEnter} />
+      <PrimaryButton
+        label={entering ? 'Entering…' : 'Enter the community →'}
+        onPress={onEnter}
+        disabled={entering}
+      />
     </View>
   );
 }
@@ -1176,23 +1151,8 @@ const s = StyleSheet.create({
   swatchCell: {width: '25%', alignItems: 'center', justifyContent: 'center', paddingVertical: 8, height: 64},
   swatchRing: {position: 'absolute', width: 56, height: 56, borderRadius: 28, borderWidth: 2, borderColor: colors.accent},
 
-  // PIN
-  pinWrap: {flex: 1, paddingHorizontal: 26, paddingBottom: 22, alignItems: 'center'},
-  pinTop: {flex: 1, alignItems: 'center', justifyContent: 'center', width: '100%'},
-  pinTitle: {fontSize: 27, fontWeight: weight.bold, color: colors.textPrimary, textAlign: 'center'},
-  pinHelper: {fontSize: 14.5, lineHeight: 22, color: colors.textSecondary, marginTop: 10, textAlign: 'center', maxWidth: 270},
-  pinDots: {flexDirection: 'row', gap: 16, marginTop: 30},
-  pinDot: {width: 16, height: 16, borderRadius: 8, borderWidth: 1.5, borderColor: colors.borderLight},
-  pinDotFilled: {backgroundColor: colors.accent, borderColor: colors.accent},
-  pinError: {height: 20, marginTop: 13, fontSize: 13, fontWeight: weight.semibold, color: colors.danger},
-  keypad: {gap: 14, marginTop: 8},
-  keyRow: {flexDirection: 'row', gap: 14, justifyContent: 'center'},
-  key: {width: 76, height: 64, borderRadius: 16, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, alignItems: 'center', justifyContent: 'center'},
-  keyPressed: {backgroundColor: colors.surfaceHover},
-  keyText: {fontSize: 26, color: colors.textPrimary, fontWeight: weight.medium},
-  keyBlank: {width: 76, height: 64},
-  keyBack: {width: 76, height: 64, alignItems: 'center', justifyContent: 'center'},
-  keyBackText: {fontSize: 24, color: colors.textSecondary},
+  // PIN step now renders PinKeypad (client/src/ui/PinKeypad.tsx) — its dots/keypad styles live
+  // there so onboarding and the recurring lock screen stay pixel-identical from one definition.
 
   // Done
   doneWrap: {flex: 1, paddingHorizontal: 28, paddingBottom: 28},

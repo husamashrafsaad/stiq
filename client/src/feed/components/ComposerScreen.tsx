@@ -105,6 +105,20 @@ export interface ComposerScreenProps {
 const AUTOSAVE_DEBOUNCE_MS = 800;
 const SLIDE_MS = 260;
 const POST_DELAY_MS = 900;
+/**
+ * Hard ceiling on the "Posting to the community…" spinner (problems #5/#7 — a stuck-forever overlay).
+ * `onSubmit` (→ AppRuntime.post) already resolves as soon as the event is SIGNED + optimistically
+ * committed to the local store + enqueued in the outbox — it does NOT wait for a relay round-trip, so
+ * the common case settles in well under a second. But an upstream stall is still possible (e.g. an
+ * empty blind-token wallet forces an on-demand top-up over a stalled/slow Tor circuit, which is bounded
+ * but can legitimately take tens of seconds — see AppRuntime.drawTokens/runTokenDraw), and nothing
+ * upstream of this file can promise the composer's caller will ALWAYS settle quickly. Rather than block
+ * the user on that indefinitely, give up waiting at this ceiling and hand off to the feed's own durable
+ * sendStatus indicator (sending/failed/Retry), which reflects the TRUE outcome once onSubmit's promise
+ * settles in the background — never blocked on, never cancelled. This can never show a false "Posted":
+ * on ceiling we close the composer instead of claiming success (see doPublish).
+ */
+const PUBLISH_CEILING_MS = 20_000;
 
 /** True when the body carries an inserted reference/voice embed (so an embed-only body isn't "empty"). */
 function bodyHasEmbed(md: string): boolean {
@@ -184,6 +198,7 @@ export function ComposerScreen({
   const draftId = useRef(initialDraft?.id ?? newDraftId());
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const postTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const ceilingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const W = Dimensions.get('window').width;
   const slide = useRef(new Animated.Value(0)).current; // 0 = Write, 1 = Details
@@ -232,6 +247,7 @@ export function ComposerScreen({
     () => () => {
       if (saveTimer.current) clearTimeout(saveTimer.current);
       if (postTimer.current) clearTimeout(postTimer.current);
+      if (ceilingTimer.current) clearTimeout(ceilingTimer.current);
     },
     [],
   );
@@ -460,6 +476,19 @@ export function ComposerScreen({
     const floor = new Promise<void>(resolve => {
       postTimer.current = setTimeout(resolve, POST_DELAY_MS);
     });
+    // Hard ceiling (see PUBLISH_CEILING_MS): whichever of {onSubmit settling, the ceiling firing} comes
+    // first "wins" — the `settled` latch (mirroring the same pattern in handlePublish below) makes sure
+    // only one of them ever touches publishPhase. On ceiling we do NOT reject/cancel the in-flight
+    // onSubmit — it keeps running and its eventual result lands durably in the feed (outbox sendStatus)
+    // — we just stop the UI from waiting on it, and close the composer so the durable placeholder +
+    // Retry stand alone, exactly as a genuine rejection already does today.
+    let settled = false;
+    ceilingTimer.current = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      setPublishPhase('idle');
+      onClose();
+    }, PUBLISH_CEILING_MS);
     void (async () => {
       try {
         await Promise.resolve(
@@ -472,8 +501,14 @@ export function ComposerScreen({
           ),
         );
         await floor;
+        if (settled) return; // the ceiling already fired and closed the composer — don't fight it
+        settled = true;
+        if (ceilingTimer.current) { clearTimeout(ceilingTimer.current); ceilingTimer.current = null; }
         setPublishPhase('done');
       } catch {
+        if (settled) return;
+        settled = true;
+        if (ceilingTimer.current) { clearTimeout(ceilingTimer.current); ceilingTimer.current = null; }
         setPublishPhase('idle');
       }
     })();
