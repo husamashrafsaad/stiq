@@ -69,7 +69,9 @@ describe('AppShell', () => {
         onSendDm={noop}
       />,
     );
-    expect(text).toContain('Enter PIN');
+    // LockScreen now renders the shared PinKeypad (stiq-onboarding-pin-lock-unification) — same
+    // component/copy as OnboardingScreen's PIN step, not the old standalone PinPad's "Enter PIN".
+    expect(text).toContain('Enter your PIN');
   });
 
   it('renders the feed (with the post) when enrolled and unlocked', () => {

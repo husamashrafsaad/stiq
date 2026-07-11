@@ -1,17 +1,21 @@
 /**
- * LockScreen — shown when an enrolled app is locked (PLAN.md §3.5). A numeric PIN pad
- * submits to onSubmitPin, which routes through LockController (standard vs duress).
+ * LockScreen — shown when an enrolled app is locked (PLAN.md §3.5). Renders the SAME PinKeypad as
+ * OnboardingScreen's PIN step (design_handoff_onboarding) so the recurring lock screen is
+ * pixel-identical to the PIN step the member set it up with, not a separately-designed surface —
+ * see stiq-onboarding-pin-lock-unification. A completed entry submits to onSubmitPin, which routes
+ * through LockController (standard vs duress).
  *
  * Security-critical UI rule (lock/controller.ts): a 'wiped' (duress) outcome MUST be
  * indistinguishable from a normal 'unlocked' — both simply let the app open. Only a
- * 'rejected' outcome surfaces anything to the user, and it shows a generic error so a
- * shoulder-surfer can't tell a wrong PIN from a duress PIN. On success this component does
- * nothing visible: the snapshot's lock state flips and routing moves on by itself.
+ * 'rejected' outcome surfaces anything to the user, and it shows a generic error (plus the same
+ * shake PinKeypad uses for an onboarding PIN mismatch) so a shoulder-surfer can't tell a wrong PIN
+ * from a duress PIN. On success this component does nothing visible: the snapshot's lock state
+ * flips and routing moves on by itself.
  */
 import React, {useState} from 'react';
 import {SafeAreaView, StyleSheet} from 'react-native';
 import type {UnlockOutcome} from '../../lock/controller';
-import {PinPad} from '../../ui/PinPad';
+import {PinKeypad} from '../../ui/PinKeypad';
 import {colors} from '../../ui/theme';
 import {useSubmitGuard} from '../../ui/useSubmitGuard';
 
@@ -30,6 +34,10 @@ export interface LockScreenProps {
 export function LockScreen({onSubmitPin}: LockScreenProps): React.JSX.Element {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  // Bumped on every rejection to replay PinKeypad's shake — the pad has already self-cleared by the
+  // time an async verify resolves, so this is how a caller (rather than a same-tick mismatch, as in
+  // onboarding) triggers the same cue.
+  const [shakeSignal, setShakeSignal] = useState(0);
   const guard = useSubmitGuard();
 
   const submit = async (pin: string): Promise<void> => {
@@ -43,9 +51,11 @@ export function LockScreen({onSubmitPin}: LockScreenProps): React.JSX.Element {
         // Only a rejected PIN is surfaced — with a generic message (no duress disclosure).
         if (outcome === 'rejected') {
           setError('Incorrect PIN. Try again.');
+          setShakeSignal(n => n + 1);
         }
       } catch {
         setError('Incorrect PIN. Try again.');
+        setShakeSignal(n => n + 1);
       } finally {
         setBusy(false);
       }
@@ -54,13 +64,14 @@ export function LockScreen({onSubmitPin}: LockScreenProps): React.JSX.Element {
 
   return (
     <SafeAreaView style={s.root}>
-      <PinPad
-        title="Enter PIN"
-        subtitle="Protected by biometric guard"
+      <PinKeypad
+        title="Enter your PIN"
+        helper="Unlock Stiq to continue."
         error={error}
         busy={busy}
-        expectedLength={ENROLLED_PIN_LENGTH}
-        onSubmit={submit}
+        length={ENROLLED_PIN_LENGTH}
+        onComplete={submit}
+        shakeSignal={shakeSignal}
       />
     </SafeAreaView>
   );
