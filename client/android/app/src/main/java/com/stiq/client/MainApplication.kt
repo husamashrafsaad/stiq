@@ -28,6 +28,7 @@ class MainApplication : Application(), ReactApplication {
               add(StiqUnifiedPushPackage())
               add(StiqUpdatePackage())
               add(StiqPowPackage())
+              add(StiqKdfPackage())
               add(StiqAudioPackage())
               add(StiqBiometricPackage())
               add(NoCabPackage())

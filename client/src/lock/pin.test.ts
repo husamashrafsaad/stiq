@@ -1,4 +1,4 @@
-import {PinVault, webcryptoSha256, type HashFn} from './pin';
+import {PinVault, webcryptoSha256, scryptPinKdf, type HashFn} from './pin';
 import {PinAttemptLimiter, FREE_ATTEMPTS} from './attemptLimiter';
 import {InMemorySecureStorage} from '../keys/keystore';
 import {bytesToHex} from '../util/hex';
@@ -55,12 +55,12 @@ describe('PinVault', () => {
     expect(await vault.verify('0000')).toBe('invalid');
   });
 
-  it('the production default (no injected hash) seals + verifies with the slow scrypt KDF', async () => {
+  it('the production default (no injected hash) seals + verifies with the native pbk1 KDF', async () => {
     const storage = new InMemorySecureStorage();
-    const vault = new PinVault(storage); // real scryptPinKdf default
+    const vault = new PinVault(storage); // real nativePinHash default (JS pbkdf2 fallback under jest)
     await vault.setPins('2468');
     expect(await vault.isConfigured()).toBe(true);
-    expect((await storage.getItem('stiq.pin.standard'))!.startsWith('scrypt1:')).toBe(true);
+    expect((await storage.getItem('stiq.pin.standard'))!.startsWith('pbk1:')).toBe(true);
     expect(await vault.verify('2468')).toBe('standard');
     expect(await vault.verify('1357')).toBe('invalid');
   }, 20_000);
@@ -79,9 +79,9 @@ describe('PinVault', () => {
     const vault = new PinVault(storage, webcryptoSha256);
     expect(await vault.verify('1234')).toBe('standard');
 
-    // The stored blob is now the scheme-tagged format …
+    // The stored blob is now the current scheme-tagged format …
     const upgraded = await storage.getItem('stiq.pin.standard');
-    expect(upgraded!.startsWith('scrypt1:')).toBe(true);
+    expect(upgraded!.startsWith('pbk1:')).toBe(true);
     expect(upgraded!.split(':')).toHaveLength(3);
 
     // … and it still verifies after a fresh read from storage (cache dropped).
@@ -89,6 +89,29 @@ describe('PinVault', () => {
     expect(await vault.verify('1234')).toBe('standard');
     expect(await vault.verify('0000')).toBe('invalid');
   });
+
+  // --- Native-KDF migration: an old (slow) scrypt1 blob is upgraded to the fast native pbk1 on entry ---
+
+  it('accepts a legacy scrypt1 blob and re-seals it to the current native pbk1 KDF', async () => {
+    const storage = new InMemorySecureStorage();
+    // Reconstruct what the previous build stored: `scrypt1:saltHex:scrypt(salt||pin)Hex` (real scrypt).
+    const salt = new Uint8Array(16).fill(9);
+    const scryptDigest = await scryptPinKdf(concatBytes(salt, new TextEncoder().encode('2468')));
+    await storage.setItem('stiq.pin.standard', `scrypt1:${bytesToHex(salt)}:${bytesToHex(scryptDigest)}`);
+
+    // A fast injected current-KDF keeps the re-seal instant; scrypt1 is always verified with real scrypt.
+    const vault = new PinVault(storage, identityHash);
+    expect(await vault.verify('2468')).toBe('standard');
+
+    const upgraded = await storage.getItem('stiq.pin.standard');
+    expect(upgraded!.startsWith('pbk1:')).toBe(true);
+    expect(upgraded!.split(':')).toHaveLength(3);
+
+    // Still verifies after a fresh keystore read, and a wrong PIN is still rejected.
+    vault.forgetCached();
+    expect(await vault.verify('2468')).toBe('standard');
+    expect(await vault.verify('0000')).toBe('invalid');
+  }, 20_000);
 
   // --- Attempt lockout (finding #21) enforced inside verify via the injected limiter ---
 

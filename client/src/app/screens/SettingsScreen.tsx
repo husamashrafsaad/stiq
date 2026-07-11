@@ -36,9 +36,7 @@ import type {UpdateInfo} from '../../update/updater';
 import {ConnectionSheet, MODE_LABEL} from './ConnectionSheet';
 import {RelaysSheet} from './RelaysSheet';
 import type {RelaysSnapshot} from '../../communities/communityStore';
-import {PasswordsScreen} from './PasswordsScreen';
 import {SyncDebugScreen} from './SyncDebugScreen';
-import {getVaultServices} from '../../vault/vaultService';
 
 export interface SettingsScreenProps {
   visible: boolean;
@@ -49,8 +47,6 @@ export interface SettingsScreenProps {
   onOpenProfile?: () => void;
   /** Open the drafts list. */
   onOpenDrafts?: () => void;
-  /** Open the paper-key backup flow (omitted on builds without key export). */
-  onOpenKeyBackup?: () => void;
   /** Called when the user requests a media cache clear (all rendered media). */
   onClearMediaCache?: () => void;
   /** Called when the user requests the quick "clear 30+ day events" action. */
@@ -140,7 +136,6 @@ export function SettingsScreen({
   profile,
   onOpenProfile,
   onOpenDrafts,
-  onOpenKeyBackup,
   onClearMediaCache,
   onClearEventCache,
   onCountCachedEvents,
@@ -201,10 +196,8 @@ export function SettingsScreen({
   const [connectionSheetOpen, setConnectionSheetOpen] = useState(false);
   // Relays sheet (opened from the RELAYS row); the sheet reads its own snapshot when it opens.
   const [relaysSheetOpen, setRelaysSheetOpen] = useState(false);
-  const [passwordsOpen, setPasswordsOpen] = useState(false);
   // Dev-only sync diagnostics sub-screen (never rendered in a member build — see __DEV__ gate below).
   const [syncDebugOpen, setSyncDebugOpen] = useState(false);
-  const hasVault = getVaultServices() !== null;
   const [connectionPrefs, setConnectionPrefs] = useState<TorConnectionPrefs>(DEFAULT_TOR_PREFS);
 
   // ── App updates (T9, APK_UPDATES) ──
@@ -507,22 +500,6 @@ export function SettingsScreen({
             onPress={() => { onOpenDrafts?.(); onClose(); }}
             c={c}
           />
-          {onOpenKeyBackup && (
-            <NavRow
-              label="Key backup"
-              value="Recovery phrase"
-              onPress={onOpenKeyBackup}
-              c={c}
-            />
-          )}
-          {hasVault && (
-            <NavRow
-              label="Passwords"
-              value="Saved logins"
-              onPress={() => setPasswordsOpen(true)}
-              c={c}
-            />
-          )}
           <NavRow
             label="Your npub"
             value={profile ? shortenNpub(profile.npub, {lead: 16, tail: 0}) : '—'}
@@ -910,8 +887,6 @@ export function SettingsScreen({
         />
       )}
 
-      {/* Password vault — saved third-party logins (biometric/PIN gated) */}
-      <PasswordsScreen visible={passwordsOpen} onClose={() => setPasswordsOpen(false)} />
 
       {/* Sync diagnostics — dev builds only (read-only view over the reconcile-stats ring buffer) */}
       {__DEV__ && (

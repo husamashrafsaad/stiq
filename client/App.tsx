@@ -2694,11 +2694,6 @@ function App(): React.JSX.Element {
       }}
       onSetPinEnabled={enabled => { void runtimeRef.current?.setPinEnabled(enabled); }}
       onVerifyPin={async pin => (await runtimeRef.current?.verifyPin(pin)) ?? false}
-      onExportPrivkey={async () => {
-        const rt = runtimeRef.current;
-        if (!rt) throw new Error('app not ready');
-        return rt.exportPrivkey();
-      }}
       onWipe={() => { void runtimeRef.current?.wipeAllData(); }}
       onUserActivity={() => runtimeRef.current?.touch()}
       onSubmitPin={async pin =>

@@ -97,8 +97,6 @@ export interface AppShellProps {
   onSetPinEnabled?: (enabled: boolean) => void;
   /** Verify that a PIN string matches the standard slot (returns true/false). */
   onVerifyPin?: (pin: string) => Promise<boolean>;
-  /** Export the raw hex secret key for the paper-key backup flow (PIN-gated in the UI). */
-  onExportPrivkey?: () => Promise<string>;
   /** Emergency wipe — destroys all local data and resets to fresh-install state. */
   onWipe?: () => void;
   /** Verifies a PIN on the lock screen (standard unlock vs duress wipe). */
@@ -420,7 +418,6 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           pinEnabled={props.pinEnabled}
           onSetPinEnabled={props.onSetPinEnabled}
           onVerifyPin={props.onVerifyPin}
-          onExportPrivkey={props.onExportPrivkey}
           onWipe={props.onWipe}
           onGetEvent={props.onGetEvent}
           onGetEventScore={props.onGetEventScore}

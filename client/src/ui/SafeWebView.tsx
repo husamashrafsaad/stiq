@@ -43,8 +43,6 @@ import type {ReadableArticle} from '../reader/readerMode';
 import {classifyUrl, detectHomograph, prettyDomain} from '../util/url';
 import {log} from '../util/log';
 import {ALLOW_FULL_PAGE_WEBVIEW, READER_MODE_DEFAULT} from '../config';
-import {getVaultSession, getVaultServices} from '../vault/vaultService';
-import {buildAutofillJs, CAPTURE_JS, parseCaptureMessage, type CapturedCredential} from '../vault/autofill';
 import {getLinkChecker} from '../safebrowsing/service';
 import type {ThreatVerdict} from '../safebrowsing/check';
 import {registerSafeLinkHost} from './safeLink';
@@ -152,12 +150,8 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
   const [handoff, setHandoff] = useState<null | 'warn' | 'choose'>(null);
   const [showOtherTor, setShowOtherTor] = useState(false);
 
-  // Password-vault autofill + Safe Browsing state.
+  // Safe Browsing state.
   const webRef = useRef<WebViewHandle>(null);
-  const hasVault = getVaultSession() !== null;
-  const [navHost, setNavHost] = useState(() => classifyUrl(url).host);
-  const [pendingSave, setPendingSave] = useState<CapturedCredential | null>(null);
-  const [fillMsg, setFillMsg] = useState('');
   const [verdict, setVerdict] = useState<ThreatVerdict | null>(null);
   const [threatDismissed, setThreatDismissed] = useState(false);
   // External browser resolution: an installed Tor browser (forced default, always wins) and/or the
@@ -310,85 +304,24 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
     );
   };
 
-  // Autofill a saved login if the vault is already unlocked (no prompt).
-  const tryAutofill = useCallback((host: string): void => {
-    const session = getVaultSession();
-    if (!session || !session.isUnlocked()) return;
-    const cred = session.match(host);
-    if (cred) {
-      webRef.current?.injectJavaScript(buildAutofillJs(cred.username, cred.password));
-    }
-  }, []);
-
   // Track the TRUE committed top-frame destination so the nav-bar domain pill, the onion/homograph
   // banners, and the Safe Browsing check all follow redirects / in-page navigation instead of being
   // pinned to the initial url (audit #23). Only accept http(s) — an app-scheme redirect is not a
-  // page origin. Drives finalUrl (banners + reputation) and navHost (autofill/save binding).
+  // page origin. Drives finalUrl (banners + reputation).
   const applyCommittedUrl = useCallback((u?: string): void => {
     if (!u || !/^https?:\/\//i.test(u)) return;
     setFinalUrl(u);
-    const host = classifyUrl(u).host;
-    if (host) setNavHost(host);
   }, []);
 
   const handleLoadEnd = (e: {nativeEvent: {url?: string}}): void => {
     setWebLoading(false);
     applyCommittedUrl(e.nativeEvent.url);
-    const host = classifyUrl(e.nativeEvent.url ?? finalUrl).host || navHost;
-    tryAutofill(host);
   };
 
   // Fires on every committed main-frame navigation (redirects, back/forward, in-page) — the earliest
   // point the trust chrome can be updated to the real destination.
   const handleNavStateChange = (nav: {url?: string}): void => {
     applyCommittedUrl(nav.url);
-  };
-
-  // 🔑 Fill: unlock via biometric if needed, then inject the matching credential.
-  const handleFill = async (): Promise<void> => {
-    const session = getVaultSession();
-    if (!session) return;
-    setFillMsg('');
-    if (!session.isUnlocked()) {
-      const r = await session.unlockWithBiometric();
-      if (r !== 'unlocked') {
-        setFillMsg('Unlock the vault in Settings → Passwords');
-        return;
-      }
-    }
-    const cred = session.match(navHost);
-    if (!cred) {
-      setFillMsg('No saved login for this site');
-      return;
-    }
-    webRef.current?.injectJavaScript(buildAutofillJs(cred.username, cred.password));
-  };
-
-  const handleMessage = (e: {nativeEvent: {data: string}}): void => {
-    const cred = parseCaptureMessage(e.nativeEvent.data);
-    if (!cred) return;
-    // Bind the save to the app-VERIFIED top-frame host, NOT the page-supplied `cred.host` (audit
-    // #52). An untrusted page can postMessage an arbitrary {host} (or plant a hidden password field)
-    // to poison/overwrite a vault entry for a DIFFERENT site (e.g. instagram.com) with an
-    // attacker-known password, which later autofills. Keying to the real navigation host defeats
-    // that; the confirm sheet then also shows the verified host, not the page's claim.
-    const verifiedHost = navHost || classifyUrl(finalUrl).host;
-    if (!verifiedHost) return; // no verified origin yet — refuse to offer a save
-    setPendingSave({...cred, host: verifiedHost});
-  };
-
-  const handleSave = async (): Promise<void> => {
-    const cred = pendingSave;
-    setPendingSave(null);
-    const services = getVaultServices();
-    if (cred && services) {
-      await services.vault.upsert({
-        host: cred.host,
-        username: cred.username,
-        password: cred.password,
-        savedAt: Date.now(),
-      });
-    }
   };
 
   return (
@@ -453,8 +386,6 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
             onShouldStartLoadWithRequest={(req: {url: string}) =>
               /^https?:\/\//i.test(req.url) && !isLocalOrPrivateHost(classifyUrl(req.url).host)
             }
-            injectedJavaScript={CAPTURE_JS}
-            onMessage={handleMessage}
             onNavigationStateChange={handleNavStateChange}
             onLoadStart={() => setWebLoading(true)}
             onLoadEnd={handleLoadEnd}
@@ -496,16 +427,9 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
         </View>
       )}
 
-      {fillMsg ? <Text style={s.fillMsg}>{fillMsg}</Text> : null}
-
-      {/* Action bar: fill a saved login + external hand-off. The hand-off button turns red when the
-          chosen default is a non-Tor browser (tapping it warns you're leaving Tor). */}
+      {/* Action bar: external hand-off. The hand-off button turns red when the chosen default is a
+          non-Tor browser (tapping it warns you're leaving Tor). */}
       <View style={s.actionBar}>
-        {hasVault && mode === 'fullpage' && (
-          <Pressable style={s.actionBtn} onPress={() => void handleFill()}>
-            <Text style={s.actionText}>🔑 Fill</Text>
-          </Pressable>
-        )}
         <Pressable
           style={[s.actionBtn, !torBrowserPkg && preferredPkg ? s.actionBtnDanger : null]}
           onPress={openExternalPress}>
@@ -514,29 +438,6 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
           </Text>
         </Pressable>
       </View>
-
-      {/* Offer to save a login captured from a submitted form. An absolute-fill overlay (NOT a
-          nested Modal — Android drops a Modal nested inside SafeWebView's own Modal). */}
-      {pendingSave && (
-        <View style={s.sheetOverlay}>
-          <View style={s.confirmCard}>
-            <Text style={s.confirmTitle}>Save this login?</Text>
-            <Text style={s.confirmBody}>
-              Save the login for <Text style={s.confirmHost}>{pendingSave.host}</Text>
-              {pendingSave.username ? ` (${pendingSave.username})` : ''} to your encrypted vault? It
-              unlocks with your fingerprint; the duress PIN shows an empty decoy instead.
-            </Text>
-            <View style={s.confirmActions}>
-              <Pressable style={s.confirmGo} onPress={() => setPendingSave(null)}>
-                <Text style={s.confirmGoText}>Not now</Text>
-              </Pressable>
-              <Pressable style={s.confirmStay} onPress={() => void handleSave()}>
-                <Text style={s.confirmStayText}>Save</Text>
-              </Pressable>
-            </View>
-          </View>
-        </View>
-      )}
 
       {/* Leaving-Tor confirmation — shown when a NON-Tor default browser is set. */}
       {handoff === 'warn' && (

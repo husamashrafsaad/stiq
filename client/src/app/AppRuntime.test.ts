@@ -9,7 +9,6 @@ import {v2 as nip44} from 'nostr-tools/nip44';
 import {AppRuntime, type AppSnapshot} from './AppRuntime';
 import {InMemorySecureStorage, namespacedSkItem} from '../keys/keystore';
 import {KeyRing} from '../keys/keyRing';
-import {CredentialVault} from '../vault/credentialVault';
 import {communityId} from '../communities/communityStore';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
@@ -279,7 +278,7 @@ describe('AppRuntime lifecycle', () => {
     await AsyncStorage.setItem('stiq.lock.pinEnabled', 'false');
   });
 
-  it('wipeAllData clears the vault, community key, every key-ring slot, and legacy pre-silo secrets (findings #8/#10/#18)', async () => {
+  it('wipeAllData clears the community key, every key-ring slot, and legacy pre-silo secrets (findings #8/#10/#18)', async () => {
     const secure = new InMemorySecureStorage();
     const runtime = newRuntime(secure);
     await runtime.init();
@@ -287,17 +286,13 @@ describe('AppRuntime lifecycle', () => {
     await runtime.submitPin('1234');
 
     // Seed the classes of secret material the emergency kill switch must destroy.
-    const vault = new CredentialVault(secure);
-    await vault.upsert({host: 'example.com', username: 'u', password: 'p', savedAt: 1});
     await secure.setItem('stiq.community.key', 'ab'.repeat(32)); // active community key (the WHO secret)
     await secure.setItem(LEGACY_SK_ITEM, 'cd'.repeat(32)); // a pre-silo raw private key left by migration
     expect((await new KeyRing(secure).listSlots()).length).toBeGreaterThan(0);
-    expect(await vault.list()).toHaveLength(1);
 
     await runtime.wipeAllData();
 
-    // Fresh-install state: vault empty, community key gone, all key-ring slots + legacy key gone.
-    expect(await vault.list()).toEqual([]);
+    // Fresh-install state: community key gone, all key-ring slots + legacy key gone.
     expect(await secure.getItem('stiq.community.key')).toBeNull();
     expect(await secure.getItem(LEGACY_SK_ITEM)).toBeNull();
     expect(await new KeyRing(secure).listSlots()).toEqual([]);

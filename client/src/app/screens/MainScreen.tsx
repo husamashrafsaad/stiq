@@ -77,7 +77,6 @@ import * as nip19 from 'nostr-tools/nip19';
 import type {Profile} from '../../profile/profile';
 import {ProfileScreen} from '../../profile/components/ProfileScreen';
 import {SettingsScreen} from './SettingsScreen';
-import {KeyBackupScreen} from './KeyBackupScreen';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
 import {
   ensureReadStateLoaded,
@@ -240,8 +239,6 @@ export interface MainScreenProps {
   onSetPinEnabled?: (enabled: boolean) => void;
   /** Verify that a PIN string matches the standard slot. */
   onVerifyPin?: (pin: string) => Promise<boolean>;
-  /** Export the raw hex secret key for the paper-key backup flow (PIN-gated in the UI). */
-  onExportPrivkey?: () => Promise<string>;
   /** Emergency wipe — destroys all local data. */
   onWipe?: () => void;
   /** Load the list of enrolled communities for the Settings community switcher. */
@@ -472,7 +469,6 @@ export function MainScreen({
   pinEnabled,
   onSetPinEnabled,
   onVerifyPin,
-  onExportPrivkey,
   onWipe,
   onGetEvent,
   onGetEventScore,
@@ -561,7 +557,6 @@ export function MainScreen({
   onMarkAllNotificationsRead,
 }: MainScreenProps): React.JSX.Element {
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [keyBackupOpen, setKeyBackupOpen] = useState(false);
   const [tab, setTab] = useState<Tab>('feed');
   const feedListRef = useRef<FlatList<FeedItem>>(null);
   const feedScroll = useScrollChrome();
@@ -651,8 +646,6 @@ export function MainScreen({
   // render is a pure idempotent assignment and triggers no extra re-render.
   const settingsMounted = useRef(false);
   settingsMounted.current ||= settingsOpen;
-  const keyBackupMounted = useRef(false);
-  keyBackupMounted.current ||= keyBackupOpen;
   const modConsoleMounted = useRef(false);
   modConsoleMounted.current ||= modConsoleOpen && isModerator;
   const timeSheetMounted = useRef(false);
@@ -1649,11 +1642,6 @@ export function MainScreen({
           }
         }}
         onOpenDrafts={() => { void openDrafts(); }}
-        onOpenKeyBackup={
-          onExportPrivkey && onVerifyPin
-            ? () => { setSettingsOpen(false); setKeyBackupOpen(true); }
-            : undefined
-        }
         pinEnabled={pinEnabled}
         onSetPinEnabled={onSetPinEnabled}
         onVerifyPin={onVerifyPin}
@@ -1689,12 +1677,6 @@ export function MainScreen({
         onInstallUpdate={onInstallUpdate}
       />}
 
-      {keyBackupMounted.current && <KeyBackupScreen
-        visible={keyBackupOpen}
-        onClose={() => setKeyBackupOpen(false)}
-        onVerifyPin={onVerifyPin}
-        onExportPrivkey={onExportPrivkey}
-      />}
 
       {/* Notification center — live-derived list, snapshotted at open time (no persisted log). */}
       {notifMounted.current && (

@@ -15,10 +15,6 @@ import {AutoLock, type LockState} from '../lock/autolock';
 import {PinVault, type HashFn} from '../lock/pin';
 import {LockController, type UnlockOutcome} from '../lock/controller';
 import {performDuressWipe, type DuressTargets} from '../lock/duress';
-import {CredentialVault} from '../vault/credentialVault';
-import {VaultSession} from '../vault/vaultSession';
-import {setVaultServices} from '../vault/vaultService';
-import {biometricAuth} from '../vault/biometric';
 import {Identity} from '../keys/identity';
 import {EpochWallet, walletKeyFingerprint, walletStorageKeys} from '../blind/wallet';
 import {ReadWallet, readWalletStorageKeys} from '../blind/readWallet';
@@ -634,8 +630,6 @@ export class AppRuntime {
    */
   private switching = false;
   private readonly pins: PinVault | null;
-  private readonly vault: CredentialVault | null;
-  private readonly vaultSession: VaultSession | null;
   private readonly autolock: AutoLock;
   private readonly lockController: LockController | null;
   /** Persisted set of joined communities + which one is active (the active relay source). */
@@ -1192,25 +1186,6 @@ export class AppRuntime {
       this.communities = new CommunityStore(deps.secureStorage);
       this.keyRing = new KeyRing(deps.secureStorage);
 
-      // Password vault: biometric-or-PIN unlock, time-boxed session, duress-wiped. Reads come
-      // from the hardware-backed secure store; the session caches decrypted entries in memory only
-      // while unlocked. Registered app-wide so SafeWebView/the Passwords screen can reach it.
-      this.vault = new CredentialVault(deps.secureStorage);
-      this.vaultSession = new VaultSession({
-        vault: this.vault,
-        pins: this.pins,
-        biometric: biometricAuth,
-        now: () => Date.now(),
-      });
-      setVaultServices({vault: this.vault, session: this.vaultSession});
-      const vaultSession = this.vaultSession;
-      // Lock the vault (drop decrypted logins from memory) whenever the app locks.
-      this.autolock.onChange(state => {
-        if (state === 'locked') {
-          vaultSession.lock();
-        }
-      });
-
       // Both the duress-PIN path and the Settings emergency kill switch (wipeAllData) run the SAME
       // full wipe via duressWipeTargets(), so they can never drift (security findings #8/#10/#18).
       this.lockController = new LockController(this.pins, this.autolock, () =>
@@ -1219,12 +1194,9 @@ export class AppRuntime {
     } else {
       this.identity = null;
       this.pins = null;
-      this.vault = null;
-      this.vaultSession = null;
       this.communities = null;
       this.keyRing = null;
       this.lockController = null;
-      setVaultServices(null);
     }
   }
 
@@ -6023,15 +5995,6 @@ export class AppRuntime {
   }
 
   /**
-   * Export the raw hex secret key for the paper-key backup flow (Settings → Key backup).
-   * Gated in the UI behind PIN re-entry. The value is secret — never logged, persisted, or sent.
-   */
-  async exportPrivkey(): Promise<string> {
-    if (!this.identity) throw new Error('no identity enrolled');
-    return this.identity.exportPrivkey();
-  }
-
-  /**
    * Build the FULL wipe target set shared by the duress-PIN path (LockController) and the Settings
    * emergency kill switch ({@link wipeAllData}), so the two can never drift (security findings
    * #8/#10/#18). Both must leave a true fresh-install state, clearing:
@@ -6049,7 +6012,6 @@ export class AppRuntime {
    *     name/gradient phonebooks (the per-community PUBLIC layer), and any migration-leftover per-CID
    *     outbox/groups/spaces,
    *   - the per-community last-active-account index,
-   *   - the password vault (all saved third-party logins),
    *   - the pre-silo LEGACY_* globals the migration copies but never moves (incl. the raw
    *     `stiq.identity.sk` private key and the AsyncStorage-backed legacy DM blocklist),
    *   - the two PINs + the brute-force attempt counter (via PinVault.clear).
@@ -6058,8 +6020,6 @@ export class AppRuntime {
     const storage = this.deps.secureStorage!;
     const communities = this.communities!;
     const keyRing = this.keyRing!;
-    const vault = this.vault!;
-    const vaultSession = this.vaultSession!;
     return {
       identity: this.identity!,
       pins: this.pins!,
@@ -6087,8 +6047,6 @@ export class AppRuntime {
             /* best effort — keep wiping the rest */
           }
         };
-        await vault.clear();
-        vaultSession.lock();
         // Community key (the "who" secret): drop the in-memory active copy. There is no separate stored
         // global mirror anymore — the key at rest lives only in the per-community list record (cleared
         // by communities.clear below) + any pre-slot leftover (wiped by wipeLegacyGlobals).

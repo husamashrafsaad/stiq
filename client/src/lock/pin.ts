@@ -7,14 +7,18 @@
  * the hardware-backed SecureStorage (defense in depth on top of at-rest encryption).
  *
  * KDF (security finding #20): PINs are low-entropy, so a single fast SHA-256 gives no
- * post-compromise resistance — a 4–6 digit PIN falls to a GPU dictionary in well under a second if
- * the stored blob leaks. The default hash is therefore a slow, memory-hard **scrypt** KDF over a
- * per-PIN random salt. The blob carries a scheme tag (`scrypt1`) so the KDF/params are self-
- * described and can be raised later behind a new tag; a legacy `salt:hash` (single-SHA-256) blob
- * from an older build is still accepted and transparently re-sealed to the KDF on the next
- * successful entry (migration — never locks an existing user out). Rate-limiting is enforced by an
- * injected {@link PinAttemptLimiter} (finding #21). The `HashFn` remains injectable so tests can
- * substitute a fast hash.
+ * post-compromise resistance if the stored blob leaks. The default KDF is therefore a salted,
+ * high-iteration **PBKDF2-HMAC-SHA256** over a per-PIN random salt, run in NATIVE code
+ * (nativeKdf.ts → StiqKdfModule, hardware-accelerated). This replaced a pure-JS scrypt KDF that
+ * measured ~11 SECONDS per unlock on-device in Hermes (cost is linear in the work factor, so no
+ * JS-cheap parameter was both secure and instant); native PBKDF2 keeps a real iterated KDF while
+ * unlocking in tens of ms. The blob carries a scheme tag so the KDF is self-described and upgradable
+ * behind a new tag: the current tag is `pbk1`; an older `scrypt1` blob (pure-JS scrypt) OR a legacy
+ * `salt:hash` (single-SHA-256) blob is still verified with its original KDF and transparently
+ * re-sealed to `pbk1` on the next successful entry (migration — never locks an existing user out; the
+ * one migrating unlock still pays the old KDF's cost once). Rate-limiting is enforced by an injected
+ * {@link PinAttemptLimiter} (finding #21). The `HashFn` remains injectable so tests substitute a
+ * fast hash.
  */
 import {sha256} from '@noble/hashes/sha2.js';
 import {scryptAsync} from '@noble/hashes/scrypt.js';
@@ -22,6 +26,7 @@ import type {SecureStorage} from '../keys/keystore';
 import {bytesToHex, hexToBytes} from '../util/hex';
 import {randomBytes} from '../util/random';
 import {PinAttemptLimiter} from './attemptLimiter';
+import {nativePinHash} from './nativeKdf';
 
 export type PinVerifyResult = 'standard' | 'duress' | 'invalid';
 
@@ -31,8 +36,14 @@ const STANDARD_ITEM = 'stiq.pin.standard';
 const DURESS_ITEM = 'stiq.pin.duress';
 const SALT_BYTES = 16;
 
-/** Scheme tag prefixing a KDF-sealed blob (`scrypt1:saltHex:digestHex`), vs. a legacy 2-part blob. */
-const KDF_SCHEME = 'scrypt1';
+/**
+ * Scheme tags prefixing a 3-part sealed blob (`<scheme>:saltHex:digestHex`). An untagged 2-part blob
+ * is the oldest single-SHA-256 format. `KDF_SCHEME` is the CURRENT scheme new blobs are sealed under;
+ * older tags stay verifiable and auto-upgrade to it on the next successful entry.
+ */
+const KDF_SCHEME_PBKDF2 = 'pbk1'; // current: native PBKDF2-HMAC-SHA256 (nativeKdf.ts)
+const KDF_SCHEME_SCRYPT1 = 'scrypt1'; // legacy: pure-JS scrypt N=16384 (verify + upgrade only)
+const KDF_SCHEME = KDF_SCHEME_PBKDF2;
 
 /**
  * scrypt cost parameters (finding #20). Tuned for a mobile-acceptable unlock latency in pure-JS
@@ -40,35 +51,42 @@ const KDF_SCHEME = 'scrypt1';
  * than a single hash and memory-hard (GPU-unfriendly). Self-described by the `scrypt1` scheme tag,
  * so raising them later is a matter of bumping the tag and letting verify re-seal on next entry.
  */
-const SCRYPT_N = 16384; // 2^14 — CPU/memory cost
+const SCRYPT_N = 16384; // 2^14 — legacy scrypt cost (verify-only; see scryptPinKdf)
 const SCRYPT_R = 8;
 const SCRYPT_P = 1;
 const SCRYPT_DKLEN = 32;
-/** Domain-separation salt for scrypt; the real per-PIN entropy is the random salt prepended to `data`. */
+/** Domain-separation salt for the legacy scrypt KDF; per-PIN entropy is the salt prepended to `data`. */
 const KDF_DOMAIN = 'stiq.pin.kdf.v1';
 
-/** Legacy pre-#20 PIN hash: a single SHA-256. Retained to verify (and then upgrade) old blobs. */
+/** Legacy pre-#20 PIN hash: a single SHA-256. Retained to verify (then upgrade) old 2-part blobs. */
 export const webcryptoSha256: HashFn = async data => sha256(data);
 
-/** Default PIN hash: slow, memory-hard scrypt over (per-PIN-salt ‖ pin). */
+/**
+ * Legacy `scrypt1` KDF: pure-JS scrypt over (per-PIN-salt ‖ pin). Retained ONLY to verify an existing
+ * scrypt1 blob and re-seal it to the native `pbk1` KDF — NOT used to seal new blobs (it is the
+ * ~11-seconds-per-unlock cost on-device that motivated the native KDF).
+ */
 export const scryptPinKdf: HashFn = async data =>
   scryptAsync(data, utf8(KDF_DOMAIN), {N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P, dkLen: SCRYPT_DKLEN});
+
+type KdfScheme = 'pbk1' | 'scrypt1' | 'sha256';
 
 interface ParsedBlob {
   salt: Uint8Array;
   digest: Uint8Array;
-  /** True for a pre-#20 `salt:hash` blob (single SHA-256) that must be verified with sha256 then upgraded. */
-  legacy: boolean;
+  /** Which KDF sealed this blob — selects the verifier and whether an upgrade to KDF_SCHEME is due. */
+  scheme: KdfScheme;
 }
 
-/** Parse a stored PIN blob into its salt/digest, distinguishing the KDF scheme from the legacy one. */
+/** Parse a stored PIN blob into its salt/digest + KDF scheme. A 3-part blob is tagged (`pbk1`/
+ *  `scrypt1`); an untagged 2-part blob is the oldest single-SHA-256 format. */
 function parseBlob(stored: string): ParsedBlob | null {
   const parts = stored.split(':');
-  if (parts.length === 3 && parts[0] === KDF_SCHEME) {
-    return {salt: hexToBytes(parts[1]!), digest: hexToBytes(parts[2]!), legacy: false};
+  if (parts.length === 3 && (parts[0] === KDF_SCHEME_PBKDF2 || parts[0] === KDF_SCHEME_SCRYPT1)) {
+    return {salt: hexToBytes(parts[1]!), digest: hexToBytes(parts[2]!), scheme: parts[0] as KdfScheme};
   }
   if (parts.length === 2) {
-    return {salt: hexToBytes(parts[0]!), digest: hexToBytes(parts[1]!), legacy: true};
+    return {salt: hexToBytes(parts[0]!), digest: hexToBytes(parts[1]!), scheme: 'sha256'};
   }
   return null;
 }
@@ -91,7 +109,7 @@ export class PinVault {
 
   constructor(
     private readonly storage: SecureStorage,
-    private readonly hash: HashFn = scryptPinKdf,
+    private readonly hash: HashFn = nativePinHash,
     /**
      * Brute-force throttle (finding #21). Defaults to a persistent limiter over the same secure
      * storage so every production PIN surface is rate-limited; pass a limiter with an injected clock
@@ -206,13 +224,15 @@ export class PinVault {
     if (!parsed) {
       return false;
     }
-    const verifier = parsed.legacy ? webcryptoSha256 : this.hash;
+    const verifier = this.verifierFor(parsed.scheme);
     const actual = await verifier(concat(parsed.salt, utf8(pin)));
     if (!timingSafeEqual(actual, parsed.digest)) {
       return false;
     }
-    if (parsed.legacy) {
-      // Migrate the just-verified PIN from single-SHA-256 to the slow KDF (finding #20).
+    if (parsed.scheme !== KDF_SCHEME) {
+      // Migrate the just-verified PIN from its old KDF (legacy single-SHA-256, or the ~11s pure-JS
+      // scrypt1) to the current native `pbk1` KDF, so every later unlock is fast. Never locks anyone
+      // out: this runs AFTER a successful verify, and is best-effort — a failed re-seal just retries.
       try {
         const upgraded = await this.seal(pin);
         await this.storage.setItem(item, upgraded);
@@ -222,6 +242,14 @@ export class PinVault {
       }
     }
     return true;
+  }
+
+  /** The KDF that sealed a blob of the given scheme: legacy schemes verify with their original KDF;
+   *  the current scheme uses the injected `this.hash` (native PBKDF2 by default) for seal + verify. */
+  private verifierFor(scheme: KdfScheme): HashFn {
+    if (scheme === 'sha256') return webcryptoSha256;
+    if (scheme === 'scrypt1') return scryptPinKdf;
+    return this.hash; // 'pbk1' (current)
   }
 }
 
