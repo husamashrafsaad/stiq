@@ -37,6 +37,59 @@ func TestCategorizeNewKinds(t *testing.T) {
 	if got := categorize(ev(9026, "x")); got != catMailbox {
 		t.Errorf("kind 9026 (content-unlock request): categorize = %v, want catMailbox (finding #43)", got)
 	}
+	// hardening: the organizer's enroll/draw/unlock RESPONSE kinds used to fall to catNone (uncapped
+	// storage-write). They must now be counted so an unauthenticated flood can't exhaust relay disk.
+	for _, k := range []int{9023, 9025, 9027} {
+		if got := categorize(ev(k, "x")); got != catMailboxResponse {
+			t.Errorf("kind %d (mailbox response): categorize = %v, want catMailboxResponse", k, got)
+		}
+	}
+}
+
+// TestMailboxResponseGlobalCap: the organizer RESPONSE kinds (9023/9025/9027) are bounded by the
+// global MailboxPerMin window (hardening: mailbox-response DoS). Previously they were catNone and
+// stored without any cap.
+func TestMailboxResponseGlobalCap(t *testing.T) {
+	now := time.Unix(1000, 0)
+	src := &fakeSource{limits: policy.Limits{MailboxPerMin: 2}}
+	l := New(src)
+	l.now = func() time.Time { return now }
+	resp := func() (bool, string) { return l.RejectEvent(context.Background(), ev(9027, "ephemeral")) }
+
+	if reject, _ := resp(); reject {
+		t.Fatal("1st mailbox response should pass")
+	}
+	if reject, _ := l.RejectEvent(context.Background(), ev(9023, "ephemeral2")); reject {
+		t.Fatal("2nd mailbox response (enroll-response) should pass")
+	}
+	if reject, _ := resp(); !reject {
+		t.Fatal("3rd mailbox response in a minute should hit the global cap")
+	}
+	// After a minute the window clears.
+	now = now.Add(61 * time.Second)
+	if reject, _ := resp(); reject {
+		t.Fatal("mailbox response should be admitted after the minute window clears")
+	}
+}
+
+// TestMailboxResponseSeparateFromRequests: a response flood must not starve the request budget (they
+// use separate windows). Fill the response window to its cap, then a REQUEST must still be admitted.
+func TestMailboxResponseSeparateFromRequests(t *testing.T) {
+	now := time.Unix(1000, 0)
+	src := &fakeSource{limits: policy.Limits{MailboxPerMin: 1}}
+	l := New(src)
+	l.now = func() time.Time { return now }
+
+	if reject, _ := l.RejectEvent(context.Background(), ev(9025, "eph")); reject {
+		t.Fatal("1st mailbox response should pass")
+	}
+	if reject, _ := l.RejectEvent(context.Background(), ev(9025, "eph")); !reject {
+		t.Fatal("2nd mailbox response should hit the (cap=1) response window")
+	}
+	// The request window is independent — a real enroll/draw request still gets through.
+	if reject, msg := l.RejectEvent(context.Background(), ev(9024, "eph")); reject {
+		t.Fatalf("mailbox REQUEST must not be starved by a response flood: %s", msg)
+	}
 }
 
 // TestManagementKindsThrottled: a group-management flood from one member is bounded by the channel

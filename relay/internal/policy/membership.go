@@ -425,6 +425,17 @@ func (m *Membership) handleBlindPost(event *nostr.Event) (reject bool, msg strin
 	if _, ok := m.kinds[event.Kind]; !ok {
 		return true, reason(codeKindNotPermitted, fmt.Sprintf("blocked: event kind %d not permitted", event.Kind))
 	}
+	// Confine the token/blind path to the kinds meant to be anonymous. A client can voluntarily attach
+	// a token to an ATTRIBUTABLE allow-listed kind — the NIP-28/53 channel + live-chat kinds (42, 1311)
+	// or a NIP-29 group kind — to slip it past the per-npub rate limiter (ratelimit.go short-circuits
+	// ANY token-bearing event before categorize) and client-side moderation (both key on a stable bound
+	// npub), while staying unattributable. Only blindContentKinds are legitimately tokenized — exactly
+	// what the client blind-signs — so anything else on this path is a patched client; reject it back to
+	// the bound-npub path where the channel/group rate windows + GroupGuard apply. (hardening: token-kind
+	// rate-limit/moderation evasion)
+	if !isBlindContentKind(event.Kind) {
+		return true, reason(codeKindNotPermitted, fmt.Sprintf("blocked: event kind %d not permitted on the blind-post token path", event.Kind))
+	}
 	m.mu.RLock()
 	bytesPerToken := m.bytesPerToken
 	m.mu.RUnlock()

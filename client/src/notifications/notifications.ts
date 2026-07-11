@@ -33,6 +33,7 @@ import {
   type NotifDescriptor,
   type PostType,
 } from './prefs';
+import {setNotifReadSlot, ensureReadStateLoaded, ensureNotifReadLoaded} from './readState';
 
 // ─── Nav model ─────────────────────────────────────────────────────────────────
 
@@ -176,6 +177,12 @@ export function setSessionFloor(tsSeconds: number): void {
 const MUTE_KEY = 'stiq.notif.muted';
 const HWM_KEY  = 'stiq.notif.hwm';
 
+// Active account (KeyRing slot) — mute list + notification high-water-marks are namespaced PER ACCOUNT
+// so two identities on one device don't share mutes or "already-notified" state (finding D1). Undefined
+// ⇒ the pre-silo global keys. setNotificationAccount() flips it (+ resets read-state) on a slot switch.
+let _slot: string | undefined;
+const keyFor = (base: string): string => (_slot ? `${base}.${_slot}` : base);
+
 let _loaded = false;
 const _muteSet = new Set<string>();
 const _hwmMap  = new Map<string, number>();
@@ -184,13 +191,13 @@ async function ensureLoaded(): Promise<void> {
   if (_loaded) return;
   _loaded = true;
   try {
-    const m = await AsyncStorage.getItem(MUTE_KEY);
+    const m = await AsyncStorage.getItem(keyFor(MUTE_KEY));
     if (m) {
       for (const id of JSON.parse(m) as string[]) {
         _muteSet.add(id);
       }
     }
-    const h = await AsyncStorage.getItem(HWM_KEY);
+    const h = await AsyncStorage.getItem(keyFor(HWM_KEY));
     if (h) {
       for (const [k, v] of Object.entries(JSON.parse(h) as Record<string, number>)) {
         _hwmMap.set(k, v);
@@ -202,7 +209,7 @@ async function ensureLoaded(): Promise<void> {
 async function saveHwm(): Promise<void> {
   const obj: Record<string, number> = {};
   for (const [k, v] of _hwmMap) { obj[k] = v; }
-  await AsyncStorage.setItem(HWM_KEY, JSON.stringify(obj));
+  await AsyncStorage.setItem(keyFor(HWM_KEY), JSON.stringify(obj));
 }
 
 /**
@@ -224,7 +231,7 @@ export async function muteSource(id: string): Promise<void> {
   const already = _muteSet.has(id);
   _muteSet.add(id);
   try {
-    await AsyncStorage.setItem(MUTE_KEY, JSON.stringify([..._muteSet]));
+    await AsyncStorage.setItem(keyFor(MUTE_KEY), JSON.stringify([..._muteSet]));
   } catch (err) {
     // Revert the in-memory mutation so callers observe the pre-toggle state, then rethrow so a
     // failed write is never silently treated as success (the fire-and-forget bug this guards against).
@@ -238,7 +245,7 @@ export async function unmuteSource(id: string): Promise<void> {
   const wasMuted = _muteSet.has(id);
   _muteSet.delete(id);
   try {
-    await AsyncStorage.setItem(MUTE_KEY, JSON.stringify([..._muteSet]));
+    await AsyncStorage.setItem(keyFor(MUTE_KEY), JSON.stringify([..._muteSet]));
   } catch (err) {
     if (wasMuted) _muteSet.add(id);
     throw err;
@@ -253,6 +260,27 @@ export async function isSourceMuted(id: string): Promise<boolean> {
 /** Ensure the mute set + HWM are loaded — call once at startup so isSourceMutedSync is accurate. */
 export async function ensureNotifLoaded(): Promise<void> {
   await ensureLoaded();
+}
+
+/**
+ * Point ALL notification state (mutes + HWM here, plus read/seen + center state in readState) at the
+ * given account (KeyRing slot). Drops the in-memory caches so the next access reloads that account's
+ * persisted state, then eagerly reloads so isSourceMutedSync / unread counts are accurate immediately
+ * after a switch. Idempotent — a no-op when the slot is unchanged. The runtime calls this on init and
+ * on every community/account switch so two identities on one device never share notification state
+ * (finding D1: cross-account read-state bleed).
+ */
+export async function setNotificationAccount(slotId: string | undefined): Promise<void> {
+  setNotifReadSlot(slotId); // read/seen + notification-center read state (readState.ts)
+  if (slotId !== _slot) {
+    _slot = slotId;
+    _loaded = false;
+    _muteSet.clear();
+    _hwmMap.clear();
+  }
+  // Eagerly reload all four caches for the new account so the synchronous mute check + unread counts
+  // are accurate immediately after a switch (mirrors the eager warm init() used to do device-wide).
+  await Promise.all([ensureLoaded(), ensureReadStateLoaded(), ensureNotifReadLoaded()]);
 }
 
 /**

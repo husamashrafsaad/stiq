@@ -68,7 +68,13 @@ import {Icon} from '../../ui/icons';
 export interface ComposerScreenProps {
   visible: boolean;
   onClose: () => void;
-  onSubmit: (content: string, tags: string[], title?: string, label?: PostLabel, contentWarning?: string) => void;
+  /**
+   * Publish the composed post. MAY return a promise that resolves when the write is confirmed (signed
+   * + queued for delivery) and REJECTS when it fails (token exhausted / offline / limit / key
+   * mismatch). The composer gates its "Posted ✓" recap on that result rather than a fixed timer, so it
+   * never claims success for a post that actually failed. A void return is treated as success.
+   */
+  onSubmit: (content: string, tags: string[], title?: string, label?: PostLabel, contentWarning?: string) => void | Promise<unknown>;
   draftStore?: DraftStoreApi;
   /** Pre-fill from a saved draft. */
   initialDraft?: Draft;
@@ -444,15 +450,33 @@ export function ComposerScreen({
     // autosave — cancel it now so the just-published (and just-deleted) draft can't be resurrected,
     // and a stale save can't later fire against a swapped media map and persist a dangling placeholder.
     if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
-    onSubmit(
-      body,
-      tags,
-      title.trim() || undefined,
-      label,
-      cwMode && cwText.trim() ? cwText.trim() : undefined,
-    );
     setPublishPhase('posting');
-    postTimer.current = setTimeout(() => setPublishPhase('done'), POST_DELAY_MS);
+    // Gate the success recap on the ACTUAL publish result (onSubmit → runtime.post), not a fixed
+    // timer. POST_DELAY_MS is now only a MINIMUM spinner time so a fast (wallet-funded) post doesn't
+    // flash; a slow blind draw keeps the spinner until it truly settles. On rejection (token
+    // exhausted / offline / limit / key mismatch) we dismiss the overlay so the feed's durable
+    // 'failed' placeholder + Retry — and App.tsx's framed Alert — stand alone, instead of the old bug
+    // where "Posted ✓ — live in the community feed" showed even when the write failed.
+    const floor = new Promise<void>(resolve => {
+      postTimer.current = setTimeout(resolve, POST_DELAY_MS);
+    });
+    void (async () => {
+      try {
+        await Promise.resolve(
+          onSubmit(
+            body,
+            tags,
+            title.trim() || undefined,
+            label,
+            cwMode && cwText.trim() ? cwText.trim() : undefined,
+          ),
+        );
+        await floor;
+        setPublishPhase('done');
+      } catch {
+        setPublishPhase('idle');
+      }
+    })();
   };
 
   const handlePublish = (): void => {

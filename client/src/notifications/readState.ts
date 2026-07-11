@@ -16,6 +16,13 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const SEEN_KEY = 'stiq.read.seen';
 
+// Active account (KeyRing slot) — read/seen + notification-center state is namespaced PER ACCOUNT so
+// two identities on one device never share "seen"/"read" marks (finding D1: cross-account read-state
+// bleed). Undefined ⇒ the pre-silo GLOBAL keys (also the one-time upgrade baseline). setNotifReadSlot()
+// flips it and drops the in-memory caches so the next access reloads the new account's state.
+let _slot: string | undefined;
+const keyFor = (base: string): string => (_slot ? `${base}.${_slot}` : base);
+
 let _loaded = false;
 const _seen = new Map<string, number>();
 
@@ -29,7 +36,7 @@ export async function ensureReadStateLoaded(): Promise<void> {
   if (_loaded) return;
   _loaded = true;
   try {
-    const raw = await AsyncStorage.getItem(SEEN_KEY);
+    const raw = await AsyncStorage.getItem(keyFor(SEEN_KEY));
     if (raw) {
       for (const [k, v] of Object.entries(JSON.parse(raw) as Record<string, number>)) {
         _seen.set(k, v);
@@ -53,7 +60,7 @@ export async function markSeen(sourceId: string, ts: number): Promise<boolean> {
   _seen.set(sourceId, ts);
   const obj: Record<string, number> = {};
   for (const [k, v] of _seen) obj[k] = v;
-  try { await AsyncStorage.setItem(SEEN_KEY, JSON.stringify(obj)); } catch { /* best effort */ }
+  try { await AsyncStorage.setItem(keyFor(SEEN_KEY), JSON.stringify(obj)); } catch { /* best effort */ }
   return true;
 }
 
@@ -100,7 +107,7 @@ export async function ensureNotifReadLoaded(): Promise<void> {
   if (_notifReadLoaded) return;
   _notifReadLoaded = true;
   try {
-    const raw = await AsyncStorage.getItem(NOTIF_READ_KEY);
+    const raw = await AsyncStorage.getItem(keyFor(NOTIF_READ_KEY));
     if (raw) {
       const parsed = JSON.parse(raw) as {before?: unknown; ids?: unknown};
       if (typeof parsed.before === 'number' && !Number.isNaN(parsed.before)) {
@@ -123,8 +130,25 @@ export async function ensureNotifReadLoaded(): Promise<void> {
 
 async function persistNotifRead(): Promise<void> {
   try {
-    await AsyncStorage.setItem(NOTIF_READ_KEY, JSON.stringify({before: _readAllBefore, ids: _readIds}));
+    await AsyncStorage.setItem(keyFor(NOTIF_READ_KEY), JSON.stringify({before: _readAllBefore, ids: _readIds}));
   } catch { /* best effort — in-memory mirror already updated */ }
+}
+
+/**
+ * Switch the active account for read/seen + notification-center state. Drops the in-memory caches so
+ * the next access reloads the new account's persisted state (finding D1). Idempotent — a no-op when the
+ * slot is unchanged. The pre-redesign global `stiq.notif.opened` watermark is still read as a one-time
+ * per-account baseline seed (see ensureNotifReadLoaded), so an upgrade doesn't relight old rows.
+ */
+export function setNotifReadSlot(slotId: string | undefined): void {
+  if (slotId === _slot) return;
+  _slot = slotId;
+  _loaded = false;
+  _seen.clear();
+  _notifReadLoaded = false;
+  _readAllBefore = 0;
+  _readIds = [];
+  _readIdSet = new Set();
 }
 
 /** Whether the notification (`id`, created at `ts`) has been read. Synchronous — call after load. */

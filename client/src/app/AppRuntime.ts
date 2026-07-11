@@ -357,7 +357,7 @@ import {
   notifyDm,
   notifyChannel,
   notifyComment,
-  ensureNotifLoaded,
+  setNotificationAccount,
   isSourceMutedSync,
   dmMuteId,
   chMuteId,
@@ -373,7 +373,7 @@ import {
   type NotifDescriptor,
   type PostType,
 } from '../notifications/prefs';
-import {ensureNotifReadLoaded, isNotifRead, markNotifRead, markAllNotifsRead} from '../notifications/readState';
+import {isNotifRead, markNotifRead, markAllNotifsRead} from '../notifications/readState';
 import {inlineMediaSummary} from '../feed/inlineMedia';
 import {resolveContent} from '../blind/blindPost';
 
@@ -1283,9 +1283,10 @@ export class AppRuntime {
       this.browserSession.load(),
       // Notification prefs + the center's read state are device-wide (not siloed per
       // community/identity — same tier as the settings above), so warm both here.
+      // Notification PREFERENCES (notify-on-DM etc.) are device-wide. The mute list + high-water marks
+      // + read/seen + center read-state are namespaced PER ACCOUNT (finding D1) and warmed inside
+      // loadWorkspaceState() via setNotificationAccount(activeSlotId), so they are NOT loaded here.
       ensurePrefsLoaded(),
-      ensureNotifReadLoaded(),
-      ensureNotifLoaded(),
     ]);
 
     // Hydrate every per-community/per-identity store under the active namespace.
@@ -1441,6 +1442,10 @@ export class AppRuntime {
     this.enrolled = this.identity ? await this.identity.isEnrolled() : false;
     // drafts.reload is synchronous (no keystore await) and order-free — fire it now.
     this.drafts.reload(slotId);
+    // Point ALL notification state (mutes + HWM + read/seen + center read-state) at THIS account and
+    // reload it, so two identities on one device never share notification state (finding D1). Runs on
+    // init AND on every switch (activateWorkspace → loadWorkspaceState), mirroring drafts.reload(slotId).
+    await setNotificationAccount(slotId);
     // The remaining ~11 hydrations read disjoint keystore keys into disjoint in-memory fields, so run
     // them concurrently instead of as a serial await chain (the splash is held for this whole block via
     // init()'s first emit()). Two real ordering constraints are preserved:
@@ -2472,6 +2477,13 @@ export class AppRuntime {
     if (this.awaitingSign.has(eventId)) {
       const intent = this.pendingPosts.find(p => p.id === eventId);
       if (!intent) return; // a comment/vote placeholder (no recovery) — nothing to re-sign
+      // Splice the intent OUT of pendingPosts BEFORE the (seconds-long) draw+sign, mirroring
+      // drainPendingPosts's splice-before-await contract. Without this, signPostPlaceholder's internal
+      // BlindTokensExhausted→drawNow()→drawTokens fires `void drainPendingPosts()`, which finds this
+      // intent STILL queued, splices it, and signs it a SECOND time — publishing the post twice and
+      // burning two tokens from one Retry tap. signPostPlaceholder's catch re-queues the intent on a
+      // fresh exhaustion, so removing-first stays durable-on-failure. (hardening: retry double-post)
+      this.removeRecoveryIntent(eventId);
       this.awaitingSign.set(eventId, 'sending');
       this.emit();
       try {
@@ -5518,7 +5530,8 @@ export class AppRuntime {
       // Drop the ORPHANED pre-per-account per-cid store + its snapshot too, so a removed community
       // leaves no cached ciphertext / high-water trace (feedSnapshot.ts wipe-path note: the snapshot
       // must be enumerated by removeCommunity + the duress targets alongside the event cache).
-      await wipeLegacyCidStore(storage, id);
+      await wipeLegacyCidStore(storage, id); // SQLCipher op-sqlite file + key
+      await this.removeSecureBestEffort(eventsCacheKey(id)); // no-slot SecureStorage fallback blob
       await clearFeedSnapshot(storage, id);
     }
   }

@@ -2701,10 +2701,12 @@ function App(): React.JSX.Element {
       onSubmit={(content: string, tags: string[], title?: string, label?: PostLabel, contentWarning?: string) => {
         // Long-form articles (title set) are not rate-limited; plain notes are.
         const notice = title ? null : runtimeRef.current?.checkLimit('posts');
-        if (notice) { Alert.alert('Limit reached', notice); return; }
-        // Surface a failed publish instead of swallowing it: a silent rejection here leaves the
-        // user with no post, no optimistic item and no error — it just looks like nothing happened.
-        void (async () => {
+        // RETURN the post() promise so the composer overlay can gate its "Posted ✓" recap on the
+        // ACTUAL result. On failure (limit / token exhausted / offline / key mismatch) we still surface
+        // the framed Alert here, then RE-THROW so the composer dismisses its success overlay and the
+        // feed's durable 'failed' placeholder + Retry stands — instead of falsely claiming success.
+        if (notice) { Alert.alert('Limit reached', notice); return Promise.reject(new Error(notice)); }
+        return (async () => {
           try {
             await runtimeRef.current?.post(content, tags, title, label, contentWarning);
           } catch (e) {
@@ -2719,6 +2721,7 @@ function App(): React.JSX.Element {
                 ? 'We couldn’t reach your community — check your connection and try again in a moment.'
                 : e instanceof Error ? e.message : 'Something went wrong — please try again.',
             );
+            throw e;
           }
         })();
       }}

@@ -6,6 +6,7 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -57,6 +58,34 @@ func blindEvent(kind int, cred membership.Credential) *nostr.Event {
 
 func newTokenMembership(sk *rsa.PrivateKey) *Membership {
 	return NewMembership([]*rsa.PublicKey{&sk.PublicKey}, membership.NewMemStore(), []int{1, 1111}, 8, 0)
+}
+
+// TestBlindTokenPathConfinedToBlindContentKinds: a client must not be able to attach a token to an
+// ATTRIBUTABLE allow-listed kind (channel 42, live-chat 1311) to slip it past the per-npub rate
+// limiter + client moderation while staying unattributable. handleBlindPost must reject any token-
+// bearing kind that is not in blindContentKinds, forcing it back onto the bound-npub path.
+// (hardening: token-kind rate-limit/moderation evasion)
+func TestBlindTokenPathConfinedToBlindContentKinds(t *testing.T) {
+	sk := testIssuer(t)
+	// Allow-list INCLUDES 42 + 1311 so they pass the allow-list check and reach the blindContentKinds
+	// gate under test (not the earlier generic "kind not permitted").
+	m := NewMembership([]*rsa.PublicKey{&sk.PublicKey}, membership.NewMemStore(), []int{1, 42, 1311, 1111}, 8, 0)
+
+	for _, kind := range []int{42, 1311} {
+		reject, msg := m.RejectEvent(context.Background(), blindEvent(kind, mintCred(t, sk)))
+		if !reject {
+			t.Fatalf("token-bearing attributable kind %d must be rejected off the blind path", kind)
+		}
+		if !strings.Contains(msg, "blind-post token path") {
+			t.Fatalf("kind %d rejected for the wrong reason: %s", kind, msg)
+		}
+	}
+
+	// Control: a legitimate blind-content kind (1) still passes the kind gate and is admitted — the
+	// fix must not break real posting.
+	if reject, msg := m.RejectEvent(context.Background(), blindEvent(1, mintCred(t, sk))); reject {
+		t.Fatalf("token-bearing kind 1 (a real blind post) must still be admitted: %s", msg)
+	}
 }
 
 func TestBlindPostExactRetryAdmittedButTokenReuseRejected(t *testing.T) {

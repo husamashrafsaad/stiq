@@ -26,6 +26,7 @@ import {walletStorageKeys} from '../blind/wallet';
 import {migrateContentKeys} from '../blind/contentKey';
 import {migrateSpaceKeysToSlot} from '../channels/groupCrypto';
 import {wipeLegacyCidStore} from '../nostr/sqliteFactory';
+import {clearFeedSnapshot} from '../nostr/feedSnapshot';
 import {
   LEGACY_SK_ITEM,
   LEGACY_RELAY_ITEM,
@@ -44,6 +45,7 @@ import {
   LEGACY_OUTBOX,
   LEGACY_SQLITE_DBKEY_ITEM,
   LEGACY_EVENTS_CACHE,
+  eventsCacheKey,
   LEGACY_GROUPS_JOINED,
   LEGACY_SPACES_ENCRYPTED,
   LEGACY_PICTURE_SPEND,
@@ -264,9 +266,13 @@ export async function migrateCidToSlot(
  * and SHARED across the accounts of one community, so account B's downloaded feed + kind-1059 DM
  * gift-wraps physically sat in account A's cache file. The cache is now per-(cid, ACCOUNT), so each
  * account opens its OWN fresh file and simply re-syncs from the relay. This drops the orphaned
- * pre-per-account per-cid store (the `stiq-cache-<cid>.db` file + its SQLCipher key) for every known
- * community so the cross-account ciphertext can't linger — there is NO content copy (the store is a
- * re-syncable cache).
+ * pre-per-account per-cid store for every known community so the cross-account ciphertext can't
+ * linger — there is NO content copy (the store is a re-syncable cache). The cache has TWO physical
+ * backends and BOTH per-cid orphans are dropped: (a) the SQLCipher op-sqlite `stiq-cache-<cid>.db`
+ * file + its key (wipeLegacyCidStore), and (b) the SecureStorage JSON fallback blob used when
+ * op-sqlite is absent — `eventsCacheKey(cid)` + its `feedSnapshot(cid)`. An intermediate pre-fix
+ * build that ran WITHOUT op-sqlite linked stored account B's feed + DM gift-wrap ciphertext in that
+ * fallback blob; wiping only the SQLCipher file would have left it behind (matches the duress path).
  *
  * Guarded by a flag (idempotent) and never throws — a wipe failure must not brick startup.
  */
@@ -277,10 +283,14 @@ export async function migrateWipeLegacyCidStores(
   try {
     if ((await storage.getItem(STORE_SLOT_MIGRATED_FLAG)) === '1') return;
     // Every community the device knows has at least one KeyRing slot; derive the set of community ids
-    // from the slots (deduped) and wipe each one's orphaned pre-per-account store.
+    // from the slots (deduped) and wipe each one's orphaned pre-per-account store — BOTH backends.
     const cids = new Set<string>();
     for (const s of await keyRing.listSlots()) cids.add(communityId(s.relayUrl));
-    for (const cid of cids) await wipeLegacyCidStore(storage, cid);
+    for (const cid of cids) {
+      await wipeLegacyCidStore(storage, cid); // SQLCipher op-sqlite file + key
+      await storage.removeItem(eventsCacheKey(cid)); // SecureStorage JSON fallback blob (no-slot)
+      await clearFeedSnapshot(storage, cid); // its companion per-cid feed snapshot
+    }
     await storage.setItem(STORE_SLOT_MIGRATED_FLAG, '1');
   } catch {
     // Never brick startup — the orphaned store is unreadable ciphertext regardless; retry next launch.

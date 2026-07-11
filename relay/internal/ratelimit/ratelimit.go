@@ -25,13 +25,23 @@ const (
 	// retainDays bounds per-user memory: monthly windows need 30 days, keep a little slack.
 	retainDays = 31
 	// mailboxRequestKinds are the credential-exchange REQUEST kinds the relay throttles (enroll,
-	// draw, content-unlock). Only requests are capped; the organizer's RESPONSES (9023/9025/9027)
-	// ride different kinds and are never limited. All are ephemeral-signed / unattributable exactly
-	// like DMs, so the same global + per-connection mailbox caps must protect the single-threaded
-	// organizer mailbox from a forwarded-request flood on ANY of them. (finding #43 adds 9026)
+	// draw, content-unlock). All are ephemeral-signed / unattributable exactly like DMs, so the same
+	// global + per-connection mailbox caps must protect the single-threaded organizer mailbox from a
+	// forwarded-request flood on ANY of them. (finding #43 adds 9026)
 	kindEnrollRequest = 9020
 	kindDrawRequest   = 9024
 	kindUnlockRequest = 9026
+	// mailboxResponseKinds are the organizer's credential-exchange RESPONSE kinds. They are ALSO
+	// ephemeral-signed — by a dedicated mailbox key the relay cannot verify — so the relay cannot tell a
+	// genuine organizer response from a forged one. Leaving them uncapped (they used to fall to catNone)
+	// made them an unauthenticated, 12-bit-PoW-only storage-write path: an attacker could flood 64KiB
+	// blobs to exhaust relay disk and inject forged "organizer responses" into members' mailboxes. They
+	// are now throttled by a GLOBAL-only window (admitMailboxResponse) — a per-connection cap would
+	// throttle the single legitimate organizer connection under enrollment load. (hardening: mailbox-
+	// response DoS)
+	kindEnrollResponse = 9023
+	kindDrawResponse   = 9025
+	kindUnlockResponse = 9027
 	// connIdleEvict drops a per-connection counter after this long with no mailbox traffic, so
 	// closed/idle connections don't accumulate. Longer than the 1-minute window so an active
 	// connection is never evicted mid-use.
@@ -88,10 +98,15 @@ const (
 	catComment
 	catChannel
 	catDM
-	// catMailbox is enroll/draw REQUESTS. Like catDM it is ephemeral-signed and unattributable, so
-	// it is handled by global + per-connection windows, never the per-user counters — it must stay
+	// catMailbox is enroll/draw/unlock REQUESTS. Like catDM it is ephemeral-signed and unattributable,
+	// so it is handled by global + per-connection windows, never the per-user counters — it must stay
 	// out of the userCounters array (sized by catChannel).
 	catMailbox
+	// catMailboxResponse is the organizer's enroll/draw/unlock RESPONSE kinds. Ephemeral-signed by an
+	// unverifiable mailbox key, so — like catMailbox — never per-user counted. Bounded by a GLOBAL-only
+	// window (admitMailboxResponse) so a flood can't exhaust disk, without throttling the single
+	// legitimate organizer connection with a per-connection cap.
+	catMailboxResponse
 )
 
 // userCounters holds per-day event counts per category for one pubkey.
@@ -110,10 +125,11 @@ type connWindow struct {
 // Snapshot contains limiter cardinalities only; it is safe to expose on the loopback diagnostics
 // endpoint because it contains no pubkeys, event IDs, timestamps, or tokens.
 type Snapshot struct {
-	Users              int `json:"users"`
-	DMHits             int `json:"dm_hits"`
-	MailboxHits        int `json:"mailbox_hits"`
-	MailboxConnections int `json:"mailbox_connections"`
+	Users               int `json:"users"`
+	DMHits              int `json:"dm_hits"`
+	MailboxHits         int `json:"mailbox_hits"`
+	MailboxResponseHits int `json:"mailbox_response_hits"`
+	MailboxConnections  int `json:"mailbox_connections"`
 }
 
 // Limiter is a khatru RejectEvent hook enforcing the organizer's rate-limit policy.
@@ -130,6 +146,10 @@ type Limiter struct {
 	users   map[string]*userCounters
 	dm      []int64 // unix-second timestamps of recent DM gift wraps (global sliding window)
 	mailbox []int64 // unix-second timestamps of recent mailbox requests (global sliding window)
+	// mailboxResp is the global sliding window for organizer credential-exchange RESPONSE kinds
+	// (9023/9025/9027). Kept separate from `mailbox` so a response flood can't starve the request
+	// budget (and vice-versa); both are capped by limits.MailboxPerMin. (hardening: mailbox-response DoS)
+	mailboxResp []int64
 	// mailboxConn holds each connection's recent mailbox-request window, keyed on the connection
 	// object. ForgetConnection removes it as soon as Khatru closes the socket; the idle sweep is a
 	// fallback for callers that do not wire the disconnect hook.
@@ -178,10 +198,11 @@ func (l *Limiter) Diagnostics() Snapshot {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return Snapshot{
-		Users:              len(l.users),
-		DMHits:             len(l.dm),
-		MailboxHits:        len(l.mailbox),
-		MailboxConnections: len(l.mailboxConn),
+		Users:               len(l.users),
+		DMHits:              len(l.dm),
+		MailboxHits:         len(l.mailbox),
+		MailboxResponseHits: len(l.mailboxResp),
+		MailboxConnections:  len(l.mailboxConn),
 	}
 }
 
@@ -205,6 +226,13 @@ func (l *Limiter) RejectEvent(ctx context.Context, event *nostr.Event) (reject b
 	// the backstop that protects the single-threaded organizer mailbox from a forwarded-request flood.
 	if cat == catMailbox {
 		return l.admitMailbox(ctx, now, limits)
+	}
+
+	// Mailbox RESPONSES (organizer enroll/draw/unlock answers) are unverifiable ephemeral-signed events,
+	// so they get a GLOBAL-only cap: enough to stop an unauthenticated flood from storing unbounded
+	// 64KiB blobs, but no per-connection cap that would throttle the single legitimate organizer.
+	if cat == catMailboxResponse {
+		return l.admitMailboxResponse(now, limits)
 	}
 
 	if cat == catDM {
@@ -345,6 +373,33 @@ func (l *Limiter) admitMailbox(ctx context.Context, now time.Time, limits policy
 	return false, ""
 }
 
+// admitMailboxResponse bounds the organizer's credential-exchange RESPONSE kinds (9023/9025/9027).
+// These are ephemeral-signed by a dedicated mailbox key the relay cannot verify, so it cannot
+// distinguish a genuine organizer response from a forged one. A per-connection cap would throttle the
+// single legitimate organizer connection under enrollment load, so responses get the GLOBAL window
+// ONLY — bounded by the same MailboxPerMin cap as requests but on a SEPARATE sliding window so neither
+// can starve the other. This stops an unauthenticated flood from storing unbounded 64KiB blobs (the
+// disk-exhaustion vector) and from injecting forged organizer responses faster than the cap. A global
+// cap of 0 disables mailbox throttling (mirrors admitMailbox). (hardening: mailbox-response DoS)
+func (l *Limiter) admitMailboxResponse(now time.Time, limits policy.Limits) (bool, string) {
+	global := limits.MailboxPerMin
+	if global <= 0 {
+		return false, "" // mailbox throttling disabled
+	}
+	nowSec := now.Unix()
+	cutoff := now.Add(-time.Minute).Unix()
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.mailboxResp = pruneTimestamps(l.mailboxResp, cutoff)
+	if len(l.mailboxResp) >= global {
+		return true, reason(codeRateLimitedMailbox, "blocked: community mailbox rate limit reached, try again shortly (retry_after=60)")
+	}
+	l.mailboxResp = append(l.mailboxResp, nowSec)
+	return false, ""
+}
+
 // pruneTimestamps returns ts with all entries older than cutoff removed, reusing the backing array.
 func pruneTimestamps(ts []int64, cutoff int64) []int64 {
 	kept := ts[:0]
@@ -453,6 +508,8 @@ func categorize(event *nostr.Event) category {
 		return catDM
 	case kindEnrollRequest, kindDrawRequest, kindUnlockRequest:
 		return catMailbox
+	case kindEnrollResponse, kindDrawResponse, kindUnlockResponse:
+		return catMailboxResponse
 	default:
 		return catNone
 	}

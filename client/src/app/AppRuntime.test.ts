@@ -1758,6 +1758,51 @@ describe('AppRuntime publish durability — token-exhaustion compose recovery (F
     runtime.dispose();
   });
 
+  it('a single Retry after a token-exhausted compose publishes the post ONCE — the on-demand draw must not re-entrantly double-sign it (hardening: retry double-post/double-spend)', async () => {
+    const published: Event[] = [];
+    let runtime!: AppRuntime;
+    let drawShouldSucceed = false;
+    runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store: new InMemoryEventStore(),
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async (e: Event) => { published.push(e); return {accepted: true, message: 'ok'}; },
+      // Mirror the REAL wiring (App.tsx): feedSigner's on-demand top-up runs the PROACTIVE draw, which
+      // fires `void drainPendingPosts()` BEFORE returning. That re-entrancy used to double-sign an
+      // intent that retry() left sitting in pendingPosts across its own draw.
+      drawTokensNow: async () => {
+        if (!drawShouldSucceed) return false;
+        const r = await runtime.drawTokens(() => ({}) as never);
+        return (r.drawn ?? 0) > 0;
+      },
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await blindSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    published.length = 0;
+
+    // 1) Compose while broke (draw fails) ⇒ a durable 'failed' placeholder + one queued intent.
+    await expect(runtime.post('one retry, one post')).rejects.toThrow(BlindTokensExhausted);
+    const placeholder = runtime.getSnapshot().feed.items.find(i => i.content === 'one retry, one post');
+    expect(placeholder).toBeDefined();
+    expect((runtime as unknown as {pendingPosts: unknown[]}).pendingPosts.length).toBe(1);
+
+    // 2) Draws now succeed. ONE Retry: signPostPlaceholder → BlindTokensExhausted → drawNow() →
+    //    drawTokens() fires drainPendingPosts() re-entrantly. With the fix retry removed the intent
+    //    from the queue FIRST, so the nested drain finds nothing and the post is signed exactly ONCE.
+    jest.spyOn(drawExchange, 'runTokenDraw').mockResolvedValue({ok: true, tokens: [makeToken()]});
+    drawShouldSucceed = true;
+    await runtime.retry(placeholder!.id);
+    await jest.advanceTimersByTimeAsync(0); // flush the fire-and-forget drainPendingPosts()
+
+    const copies = published.filter(e => e.content.includes('one retry, one post'));
+    expect(copies.length).toBe(1); // was 2 (double publish + double token-spend) before the fix
+    expect((runtime as unknown as {pendingPosts: unknown[]}).pendingPosts.length).toBe(0);
+
+    runtime.dispose();
+  });
+
   it('also drains via onRelayConnected (not just drawTokens()) once the wallet has been topped up some other way', async () => {
     const secure = new InMemorySecureStorage();
     const published: Event[] = [];
