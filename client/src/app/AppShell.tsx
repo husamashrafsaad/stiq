@@ -20,6 +20,8 @@ import {OnboardingScreen} from './screens/OnboardingScreen';
 import {LockScreen} from './screens/LockScreen';
 import {MainScreen} from './screens/MainScreen';
 import {NewsstandScreen} from '../newsstand/ui/NewsstandScreen';
+import {Doormat} from '../newsstand/ui/Doormat';
+import type {Cover as NewsstandCover} from '../newsstand/types';
 import type {SecureStorage} from '../keys/keystore';
 import type {Session} from '../onboarding/enrollment';
 import type {PinnedCommentHistory} from '../feed/pinned';
@@ -326,8 +328,14 @@ export interface AppShellProps {
   onBrowseNewsstand?: () => void;
   /** Enrolled feed users: open the newsstand transiently (the floating seal). */
   onOpenNewsstand?: () => void;
-  /** Count of pending letters for the feed seal badge (0 hides the badge). */
+  /** Count of pending letters for the feed seal badge / doormat count (0 hides the seal badge). */
   newsstandPendingCount?: number;
+  /** Whether the stand has been visited — before it, the feed shows the doormat instead of the seal. */
+  newsstandVisited?: boolean;
+  /** Up to 3 newest pending covers for the doormat's fanned mini-covers. */
+  newsstandTopCovers?: NewsstandCover[];
+  /** Device-local hour for the doormat's time-aware title. */
+  newsstandHour?: number;
   /** Live Newsstand-Mode toggle from Archive settings (OFF → feed, ON → stay). */
   onNewsstandNsModeChange?: (on: boolean) => void;
 }
@@ -541,20 +549,31 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
       {/* Newsstand seal (NEWSSTAND_ARCHITECTURE.md §6): a floating entry to the newsstand for enrolled
           feed users. An overlay sibling of the feed (never inside MainScreen), so it's purely
           additive. Hidden unless a newsstand store + handler are wired. */}
-      {screen === 'feed' && !!props.onOpenNewsstand && !!props.newsstandStorage && (
-        <Pressable
-          style={sealStyles.seal}
-          onPress={props.onOpenNewsstand}
-          accessibilityRole="button"
-          accessibilityLabel="Open the newsstand">
-          <Text style={sealStyles.sealGlyph}>📰</Text>
-          {!!props.newsstandPendingCount && props.newsstandPendingCount > 0 && (
-            <View style={sealStyles.badge}>
-              <Text style={sealStyles.badgeText}>{props.newsstandPendingCount}</Text>
-            </View>
-          )}
-        </Pressable>
-      )}
+      {screen === 'feed' &&
+        !!props.onOpenNewsstand &&
+        !!props.newsstandStorage &&
+        // First visit with pending letters → the doormat card; every visit after → the seal.
+        (!props.newsstandVisited && (props.newsstandPendingCount ?? 0) > 0 ? (
+          <Doormat
+            covers={props.newsstandTopCovers ?? []}
+            count={props.newsstandPendingCount ?? 0}
+            hour={props.newsstandHour ?? 12}
+            onPress={props.onOpenNewsstand}
+          />
+        ) : (
+          <Pressable
+            style={sealStyles.seal}
+            onPress={props.onOpenNewsstand}
+            accessibilityRole="button"
+            accessibilityLabel="Open the newsstand">
+            <Text style={sealStyles.sealGlyph}>📰</Text>
+            {!!props.newsstandPendingCount && props.newsstandPendingCount > 0 && (
+              <View style={sealStyles.badge}>
+                <Text style={sealStyles.badgeText}>{props.newsstandPendingCount}</Text>
+              </View>
+            )}
+          </Pressable>
+        ))}
       {/* Presented in a full-screen Modal so it covers the feed edge-to-edge; rendered as a bare
           fragment sibling it would share the flex column with MainScreen and get squeezed. */}
       <Modal

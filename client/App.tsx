@@ -49,6 +49,7 @@ import {createSecureStorage} from './src/keys';
 import type {SecureStorage} from './src/keys/keystore';
 import {NewsstandStore} from './src/newsstand/store';
 import {selectStand} from './src/newsstand/standSelection';
+import {FixtureIssueSource, primeNewsstandStore} from './src/newsstand/source';
 import type {RelayClientOptions} from './src/nostr/RelayClient';
 import {MirrorSet} from './src/nostr/MirrorSet';
 import type {ReqFilter} from './src/nostr/protocol';
@@ -266,30 +267,52 @@ function App(): React.JSX.Element {
   // from the persisted Newsstand-Mode pref at boot; toggled by the feed seal / exit-to-feed / the
   // live Newsstand-Mode toggle).
   const [newsstandActive, setNewsstandActive] = useState(false);
-  // Pending-letter count for the feed seal badge — computed locally (no fetch) via selectStand.
+  // Pending-letter count + top covers for the feed seal/doormat — computed locally (no fetch).
   const [newsstandPendingCount, setNewsstandPendingCount] = useState(0);
+  const [newsstandVisited, setNewsstandVisited] = useState(false);
+  const [newsstandTopCovers, setNewsstandTopCovers] = useState<import('./src/newsstand/types').Cover[]>([]);
 
   const refreshNewsstandState = useCallback(async () => {
     if (!newsstandStorage) {return;}
     const nsStore = new NewsstandStore(newsstandStorage);
-    const [ro, publications, subscriptions, issues, read] = await Promise.all([
+    const [ro, visited, prefs, publications, subscriptions, issues, read] = await Promise.all([
       nsStore.readerOnly(),
+      nsStore.visited(),
+      nsStore.prefs(),
       nsStore.publications(),
       nsStore.subscriptions(),
       nsStore.issues(),
       nsStore.readSet(),
     ]);
     setReaderOnly(ro);
-    setNewsstandPendingCount(
-      selectStand({publications, subscriptions, issues, read, now: Math.floor(Date.now() / 1000)}).length,
-    );
+    setNewsstandVisited(visited);
+    // Mirror the coordinator's transport-aware selection so the feed badge/covers match the stand
+    // under onion-only (audit S1).
+    const stand = selectStand({
+      publications,
+      subscriptions,
+      issues,
+      read,
+      now: Math.floor(Date.now() / 1000),
+      selectable: i => !prefs.onionOnly || i.transport === 'onion' || i.transport === 'both',
+    });
+    setNewsstandPendingCount(stand.length);
+    setNewsstandTopCovers(stand.slice(0, 3).map(s => s.issue.cover));
   }, [newsstandStorage]);
 
   useEffect(() => {
     if (!newsstandStorage) {return;}
     let alive = true;
     void (async () => {
-      const prefs = await new NewsstandStore(newsstandStorage).prefs();
+      const nsStore = new NewsstandStore(newsstandStorage);
+      // First launch: populate manifests so the feed's doormat/seal badge reflect pending letters
+      // before the newsstand is ever opened. Guarded on empty so the heavy fixture crypto runs once,
+      // ever — subsequent launches read the persisted store. (A real source's background sync would
+      // replace this shim.)
+      if ((await nsStore.issues()).length === 0) {
+        await primeNewsstandStore(nsStore, new FixtureIssueSource());
+      }
+      const prefs = await nsStore.prefs();
       if (alive) {setNewsstandActive(prefs.nsMode);} // seed transient nav from the boot pref
       if (alive) {await refreshNewsstandState();}
     })();
@@ -302,7 +325,12 @@ function App(): React.JSX.Element {
     setReaderOnly(true);
     if (newsstandStorage) {void new NewsstandStore(newsstandStorage).setReaderOnly(true);}
   }, [newsstandStorage]);
-  const onOpenNewsstand = useCallback(() => setNewsstandActive(true), []);
+  const onOpenNewsstand = useCallback(() => {
+    setNewsstandActive(true);
+    // First stand visit collapses the doormat to the seal (handoff §1) — persist it.
+    setNewsstandVisited(true);
+    if (newsstandStorage) {void new NewsstandStore(newsstandStorage).setVisited(true);}
+  }, [newsstandStorage]);
   const onExitNewsstand = useCallback(() => {
     setNewsstandActive(false);
     void refreshNewsstandState();
@@ -2132,6 +2160,9 @@ function App(): React.JSX.Element {
       newsstandStorage={newsstandStorage}
       newsstandJoined={snapshot.enrolled}
       newsstandPendingCount={newsstandPendingCount}
+      newsstandVisited={newsstandVisited}
+      newsstandTopCovers={newsstandTopCovers}
+      newsstandHour={new Date().getHours()}
       onOpenNewsstand={onOpenNewsstand}
       onBrowseNewsstand={onBrowseNewsstand}
       onExitNewsstandToFeed={onExitNewsstand}

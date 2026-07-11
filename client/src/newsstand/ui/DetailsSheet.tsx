@@ -48,68 +48,66 @@ function formatDate(unixSeconds: number): string {
 export function DetailsSheet(props: DetailsSheetProps): React.JSX.Element {
   const {slot, letterIndex, letterTotal, relayCount, archiveCount, onFile, onClose, onManageSubscriptions, onOpenArchive} = props;
 
-  if (!slot) {
-    return <></>;
-  }
-
-  const {publication, issue} = slot;
-  const about = issue.about;
-  // 🧅 when any onion path is declared; 🌐 for clearnet-only.
-  const transportChip = issue.transport === 'onion' || issue.transport === 'both' ? '🧅' : '🌐';
-  // Signature-verified line: short issuer key, the ✓ meaning the manifest signature checked out.
-  const shortNpub = `${issue.issuer.slice(0, 8)}…${issue.issuer.slice(-4)}`;
+  // The Modal is ALWAYS mounted and shown by toggling `visible` — a mount-to-show Modal
+  // ({cond && <Modal visible>}) silently fails to appear on Android RN 0.76 (audit M5; the same
+  // stiq-log-detailsheet-modal-not-showing fix). The sheet body renders only when a slot is present.
+  const transportChip = slot && (slot.issue.transport === 'onion' || slot.issue.transport === 'both') ? '🧅' : '🌐';
+  const shortNpub = slot ? `${slot.issue.issuer.slice(0, 8)}…${slot.issue.issuer.slice(-4)}` : '';
+  const about = slot?.issue.about;
 
   return (
-    <Modal visible transparent animationType="slide" statusBarTranslucent onRequestClose={onClose}>
+    <Modal visible={!!slot} transparent animationType="slide" statusBarTranslucent onRequestClose={onClose}>
       <View style={styles.root}>
         <Pressable style={styles.backdrop} onPress={onClose} accessibilityRole="button" accessibilityLabel="Close details" />
-        <View style={styles.sheet}>
-          <View style={styles.grab} />
-          <ScrollView style={styles.scroll} showsVerticalScrollIndicator={false}>
-            <View style={styles.orgRow}>
-              <Text style={styles.org} numberOfLines={1}>{publication.name}</Text>
-              <Text style={styles.pos}>letter {letterIndex} of {letterTotal}</Text>
-            </View>
-
-            <Text style={styles.title}>{issue.title}</Text>
-
-            <Text style={styles.meta}>
-              {`${issue.label} · ${formatDate(issue.publishedAt)} · ${transportChip} · via ${relayCount} relays · ${issue.tag ?? ''} · `}
-              <Text style={styles.ok}>✓</Text>
-              {' '}
-              <Text style={styles.mono}>{shortNpub}</Text>
-            </Text>
-
-            {!!about && about.length > 0 && (
-              <View style={styles.about}>
-                <Text style={styles.aboutLbl}>From {publication.name}</Text>
-                {about.map((para, i) => (
-                  <Text key={i} style={[styles.aboutP, i > 0 && styles.aboutPGap]}>{para}</Text>
-                ))}
+        {slot && (
+          <View style={styles.sheet}>
+            <View style={styles.grab} />
+            <ScrollView style={styles.scroll} showsVerticalScrollIndicator={false}>
+              <View style={styles.orgRow}>
+                <Text style={styles.org} numberOfLines={1}>{slot.publication.name}</Text>
+                <Text style={styles.pos}>letter {letterIndex} of {letterTotal}</Text>
               </View>
-            )}
 
-            <Pressable
-              style={styles.fileBtn}
-              onPress={() => {
-                onClose();
-                onFile(issue.id);
-              }}
-              accessibilityRole="button"
-              accessibilityLabel="File this letter away">
-              <Text style={styles.fileTxt}>File this letter away</Text>
-            </Pressable>
+              <Text style={styles.title}>{slot.issue.title}</Text>
 
-            <View style={styles.foot}>
-              <Pressable onPress={onManageSubscriptions} accessibilityRole="button">
-                <Text style={styles.footLink}>Manage subscriptions</Text>
+              <Text style={styles.meta}>
+                {`${slot.issue.label} · ${formatDate(slot.issue.publishedAt)} · ${transportChip} · via ${relayCount} relays · ${slot.issue.tag ?? ''} · `}
+                <Text style={styles.ok}>✓</Text>
+                {' '}
+                <Text style={styles.mono}>{shortNpub}</Text>
+              </Text>
+
+              {!!about && about.length > 0 && (
+                <View style={styles.about}>
+                  <Text style={styles.aboutLbl}>From {slot.publication.name}</Text>
+                  {about.map((para, i) => (
+                    <Text key={i} style={[styles.aboutP, i > 0 && styles.aboutPGap]}>{para}</Text>
+                  ))}
+                </View>
+              )}
+
+              <Pressable
+                style={styles.fileBtn}
+                onPress={() => {
+                  onClose();
+                  onFile(slot.issue.id);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="File this letter away">
+                <Text style={styles.fileTxt}>File this letter away</Text>
               </Pressable>
-              <Pressable onPress={onOpenArchive} accessibilityRole="button">
-                <Text style={styles.footLink}>Archive · {archiveCount} ›</Text>
-              </Pressable>
-            </View>
-          </ScrollView>
-        </View>
+
+              <View style={styles.foot}>
+                <Pressable onPress={onManageSubscriptions} accessibilityRole="button">
+                  <Text style={styles.footLink}>Manage subscriptions</Text>
+                </Pressable>
+                <Pressable onPress={onOpenArchive} accessibilityRole="button">
+                  <Text style={styles.footLink}>Archive · {archiveCount} ›</Text>
+                </Pressable>
+              </View>
+            </ScrollView>
+          </View>
+        )}
       </View>
     </Modal>
   );

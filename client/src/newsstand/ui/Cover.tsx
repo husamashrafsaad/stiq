@@ -87,7 +87,7 @@ export function Cover({cover, width, height, style}: CoverProps): React.JSX.Elem
           <View style={[styles.frame, {borderColor: tint(spine, '#ded8c8')}]} />
           <View style={styles.pad}>
             <View style={styles.mastRow}>
-              <Text style={[styles.stationHd, {fontSize: fs(8)}]}>COLD HARBOR</Text>
+              <Text style={[styles.stationHd, {fontSize: fs(8)}]} numberOfLines={1}>{(params.org ?? '').toUpperCase()}</Text>
               <Text style={[styles.stationHd, {fontSize: fs(8)}]}>{(params.label ?? '').toUpperCase()}</Text>
             </View>
             <Text style={[styles.numbers, {fontSize: fs(11), color: tint(spine, '#ded8c8')}]}>

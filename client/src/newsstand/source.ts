@@ -11,6 +11,7 @@
  */
 import type {BundleProgress, Issue, Publication} from './types';
 import {buildFixtureCorpus, type FixtureCorpus} from './fixtures';
+import type {NewsstandStore} from './store';
 
 export interface IssueSource {
   /** Publications this source knows about (subscribable). */
@@ -53,6 +54,11 @@ export class FixtureIssueSource implements IssueSource {
     return this.corpus.issues.filter(i => want.has(i.issue.issuer)).map(i => i.issue);
   }
 
+  /** Expose the corpus so callers can prime a store without a second (expensive) build. */
+  getCorpus(): FixtureCorpus {
+    return this.corpus;
+  }
+
   async fetchBundle(issue: Issue, onProgress?: (p: BundleProgress) => void): Promise<Uint8Array> {
     const entry = this.corpus.issues.find(i => i.issue.id === issue.id);
     if (!entry) {
@@ -75,5 +81,29 @@ export class FixtureIssueSource implements IssueSource {
       onProgress({state: 'downloading', fraction: i / ticks, received: Math.floor((total * i) / ticks)});
     }
     return bytes;
+  }
+}
+
+/**
+ * Populate the newsstand store from a source's manifests, so the community feed's doormat / seal
+ * badge reflect pending letters BEFORE the newsstand screen is ever opened (otherwise the feed reads
+ * an empty store at boot → pendingCount 0 → the doormat never shows). Also auto-subscribes a fresh
+ * reader to every publication (the deniability default). Idempotent. For the fixture build this runs
+ * against FixtureIssueSource; a real transport build's background sync would populate the store the
+ * same way, making this shim unnecessary.
+ */
+export async function primeNewsstandStore(store: NewsstandStore, source: IssueSource): Promise<void> {
+  const pubs = await source.listPublications();
+  for (const p of pubs) {
+    await store.upsertPublication(p);
+  }
+  const issues = await source.syncManifests(pubs);
+  for (const i of issues) {
+    await store.putIssue(i);
+  }
+  if (Object.keys(await store.subscriptions()).length === 0) {
+    for (const p of pubs) {
+      await store.setSubscribed(p.pubkey, true);
+    }
   }
 }

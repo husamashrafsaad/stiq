@@ -66,7 +66,11 @@ object BundleVault {
     // Atomic-ish write: temp then rename, so a crash never leaves a half-written bundle.
     val tmp = File(f.parentFile, f.name + ".tmp")
     tmp.outputStream().use { it.write(iv); it.write(ct) }
-    return tmp.renameTo(f)
+    if (!tmp.renameTo(f)) {
+      tmp.delete() // don't leak an orphaned encrypted .tmp on a failed replace (audit S6)
+      return false
+    }
+    return true
   }
 
   @Synchronized

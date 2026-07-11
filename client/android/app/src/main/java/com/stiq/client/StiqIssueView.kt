@@ -323,8 +323,19 @@ class StiqIssueView(private val reactContext: ThemedReactContext) : WebView(reac
   }
 
   private fun emit(name: String) {
-    // shouldInterceptRequest runs off the UI thread; marshal every event onto it.
-    post { reactContext.getJSModule(RCTEventEmitter::class.java).receiveEvent(id, name, Arguments.createMap()) }
+    // shouldInterceptRequest runs off the UI thread; marshal every event onto it. Guard against a
+    // torn-down React context: getJSModule throws once the CatalystInstance is gone, and a queued
+    // runnable can run after onDropViewInstance→destroy(), activity finish, or renderer death — which
+    // would crash STIQ on the UI thread (audit M3). The try/catch closes the check→dispatch TOCTOU.
+    post {
+      try {
+        if (reactContext.hasActiveReactInstance()) {
+          reactContext.getJSModule(RCTEventEmitter::class.java).receiveEvent(id, name, Arguments.createMap())
+        }
+      } catch (e: Exception) {
+        // context torn down between the liveness check and the dispatch — drop the event
+      }
+    }
   }
 
   companion object {
@@ -332,16 +343,24 @@ class StiqIssueView(private val reactContext: ThemedReactContext) : WebView(reac
     const val CSP =
       "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; " +
         "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; " +
-        "media-src 'self' blob:; connect-src 'self'; worker-src 'none'; form-action 'none'; base-uri 'none'"
+        "media-src 'self' blob:; connect-src 'self'; worker-src 'none'; " +
+        // frame-src/child-src 'none': no nested browsing contexts at all, so an issuer can't spawn a
+        // child frame to reach a fresh RTCPeerConnection/WebSocket (audit M6). Belt to the JS getter
+        // trap in HARDEN_JS, which covers JS-created about:blank frames CSP may not (audit S5).
+        "frame-src 'none'; child-src 'none'; form-action 'none'; base-uri 'none'"
 
     /**
      * Every-frame API-removal prologue: WebRTC + WebSocket + WebTransport + EventSource + beacon +
-     * CacheStorage. It scrubs the top window AND — crucially — patches appendChild/insertBefore to
-     * scrub any iframe's window the instant it is attached, closing the classic bypass where issuer
-     * JS creates an about:blank child frame and reads a fresh `contentWindow.RTCPeerConnection`
-     * before document-start injection reaches the child (residual risk in the arch doc §9.3). A
-     * WASM module hits the same removed JS surface, so this covers WASM-initiated calls too.
-     * `caches` (CacheStorage) is removed so no per-origin cache dossier can be written.
+     * CacheStorage. It scrubs the top window AND every child frame's window on ACCESS via any attach
+     * path — the load-bearing control is a getter trap on HTMLIFrameElement.prototype.contentWindow/
+     * contentDocument, so `f.contentWindow.RTCPeerConnection` scrubs `f` before the read regardless of
+     * how `f` was inserted (appendChild/append/innerHTML/replaceChild/…). The node-insertion wrappers
+     * (appendChild/insertBefore/replaceChild/append/prepend/before/after/replaceWith + a
+     * querySelectorAll subtree sweep) are an eager belt. Combined with CSP `frame-src 'none'`, this
+     * closes the create-child-frame-then-read bypass (arch doc §9.3). A WASM module hits the same
+     * removed JS surface, so this covers WASM-initiated calls too. `caches` is removed so no
+     * per-origin CacheStorage dossier can be written. Residual (accepted): `window.frames[i]` /
+     * named-frame access that pure JS cannot fully close — CSP `frame-src 'none'` is the backstop.
      */
     const val HARDEN_JS =
       "(function(){try{" +
@@ -357,9 +376,17 @@ class StiqIssueView(private val reactContext: ThemedReactContext) : WebView(reac
         "try{Object.defineProperty(w,'caches',{configurable:false,get:function(){return undefined;}});}catch(e){try{delete w.caches;}catch(_e){}}" +
         "}catch(e){}}" +
         "scrub(window);" +
-        "function maybeScrub(node){try{if(node&&node.tagName==='IFRAME'&&node.contentWindow){scrub(node.contentWindow);}}catch(e){}}" +
+        "try{var IF=window.HTMLIFrameElement&&HTMLIFrameElement.prototype;if(IF){" +
+        "var cwd=Object.getOwnPropertyDescriptor(IF,'contentWindow');" +
+        "if(cwd&&cwd.get){Object.defineProperty(IF,'contentWindow',{configurable:false,get:function(){var w=cwd.get.call(this);if(w){scrub(w);}return w;}});}" +
+        "var cdd=Object.getOwnPropertyDescriptor(IF,'contentDocument');" +
+        "if(cdd&&cdd.get){Object.defineProperty(IF,'contentDocument',{configurable:false,get:function(){var d=cdd.get.call(this);if(d&&d.defaultView){scrub(d.defaultView);}return d;}});}}}catch(e){}" +
+        "function maybeScrub(node){try{if(node&&node.tagName==='IFRAME'&&node.contentWindow){scrub(node.contentWindow);}" +
+        "if(node&&node.querySelectorAll){var fs=node.querySelectorAll('iframe');for(var i=0;i<fs.length;i++){if(fs[i].contentWindow){scrub(fs[i].contentWindow);}}}}catch(e){}}" +
         "try{var ap=Node.prototype.appendChild;Node.prototype.appendChild=function(n){var r=ap.call(this,n);maybeScrub(n);return r;};}catch(e){}" +
         "try{var ib=Node.prototype.insertBefore;Node.prototype.insertBefore=function(n,ref){var r=ib.call(this,n,ref);maybeScrub(n);return r;};}catch(e){}" +
+        "try{var rc=Node.prototype.replaceChild;Node.prototype.replaceChild=function(n,old){var r=rc.call(this,n,old);maybeScrub(n);return r;};}catch(e){}" +
+        "try{['append','prepend','before','after','replaceWith'].forEach(function(m){var o=Element.prototype[m];if(o){Element.prototype[m]=function(){var r=o.apply(this,arguments);for(var i=0;i<arguments.length;i++){maybeScrub(arguments[i]);}maybeScrub(this);return r;};}});}catch(e){}" +
         "}catch(e){}})();"
 
     private const val MAX_DECOMPRESSED = 64L * 1024 * 1024 // 64 MB uncompressed ceiling (zip-bomb guard)

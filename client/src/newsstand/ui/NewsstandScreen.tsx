@@ -65,21 +65,31 @@ export function NewsstandScreen(props: NewsstandScreenProps): React.JSX.Element 
   const [detailsId, setDetailsId] = React.useState<string | null>(null);
   const [archiveOpen, setArchiveOpen] = React.useState(false);
   const [readingId, setReadingId] = React.useState<string | null>(null);
-  // Quiet in-app "new letters" banner (BACKEND §6). Session-scoped: the first load isn't announced;
-  // only letters that arrive afterwards trigger it, and only when the notify pref is on.
+  // Disk-aware readiness for the reading view: open() returns the on-disk Issue when its bundle is
+  // present, so an archived letter opens correctly after a relaunch (audit M2).
+  const [readingReady, setReadingReady] = React.useState(false);
+  // §6 first-visit gesture hints — shown the first time the stand is entered this session.
+  const [firstVisit, setFirstVisit] = React.useState(false);
+  const standEntered = React.useRef(false);
+  // Quiet in-app "new letters" banner (BACKEND §6). Only letters that arrive AFTER init settles are
+  // announced — never the first load or the sync + auto-subscribe storm — and only when notify is on.
   const seenSlotIds = React.useRef<Set<string>>(new Set());
-  const bannerInited = React.useRef(false);
+  const initDone = React.useRef(false);
   const [banner, setBanner] = React.useState<string | null>(null);
 
-  // Build the coordinator once.
+  const storeRef = React.useRef<NewsstandStore | null>(null);
+  // Build the coordinator + its store ONCE, sharing the SAME store for reads and writes. A second
+  // NewsstandStore keeps its own memo that the coordinator's writes never invalidate, so subscription
+  // and pace changes would never surface in the UI (audit M1).
   if (coordRef.current === null) {
     const store = new NewsstandStore(props.storage);
     const bundles: BundleStore = createNativeBundleStore() ?? new MemoryBundleStore();
     const src = props.source ?? new FixtureIssueSource();
+    storeRef.current = store;
     coordRef.current = new NewsstandCoordinator(src, store, bundles);
   }
   const coord = coordRef.current;
-  const store = React.useMemo(() => new NewsstandStore(props.storage), [props.storage]);
+  const store = storeRef.current!;
 
   const refresh = React.useCallback(async () => {
     const now = nowRef.current;
@@ -116,16 +126,16 @@ export function NewsstandScreen(props: NewsstandScreenProps): React.JSX.Element 
       letterCount: issues.filter(i => i.issuer === publication.pubkey).length,
     }));
 
-    // Quiet banner: announce letters that appeared since the last refresh (never the first load).
+    // Quiet banner: announce only letters that appeared AFTER init settled — never the first load or
+    // the sync + auto-subscribe refresh storm (initDone flips only after coord.init(), audit M4).
     const ids = slots.map(s => s.issue.id);
-    if (bannerInited.current && prefs.notify) {
+    if (initDone.current && prefs.notify) {
       const fresh = ids.filter(id => !seenSlotIds.current.has(id));
       if (fresh.length > 0) {
         setBanner(fresh.length === 1 ? 'A new letter arrived' : `${fresh.length} new letters arrived`);
       }
     }
     seenSlotIds.current = new Set(ids);
-    bannerInited.current = true;
 
     setSnap({slots, publications, subscriptions, prefs, tombstones, letters, archivePubs});
   }, [coord, store]);
@@ -154,7 +164,10 @@ export function NewsstandScreen(props: NewsstandScreenProps): React.JSX.Element 
         }
       }
       await coord.init(nowRef.current);
-      if (alive) {await refresh();}
+      if (alive) {
+        await refresh();
+        initDone.current = true; // from here on, new slots are genuinely new arrivals (audit M4)
+      }
     })();
     return () => {
       alive = false;
@@ -172,11 +185,13 @@ export function NewsstandScreen(props: NewsstandScreenProps): React.JSX.Element 
     : undefined;
 
   const openIssue = async (issueId: string) => {
-    const issue = await coord.open(issueId); // returns null when not ready — never fetches
+    const issue = await coord.open(issueId); // null when not ready — never fetches
+    // Disk-aware readiness: open() returns the on-disk Issue when its bundle is present, so an
+    // archived letter (not a stand slot, no live progress) opens after a relaunch (audit M2). A
+    // not-ready stand slot still flips ready later via readingProgress (prefetch → onChange).
+    setReadingReady(issue !== null);
     setReadingId(issueId);
     setView('reading');
-    // If not ready yet, ReadingView shows a preparing overlay; a subsequent prefetch flips it ready.
-    void issue;
   };
 
   const fileIssue = async (issueId: string) => {
@@ -192,7 +207,7 @@ export function NewsstandScreen(props: NewsstandScreenProps): React.JSX.Element 
       <ReadingView
         issueId={readingId}
         entry={readingIssue?.bundle.entry}
-        ready={readingProgress?.state === 'ready' || (!!readingIssue && coord.isReadyCached(readingId))}
+        ready={readingReady || readingProgress?.state === 'ready'}
         progress={readingProgress}
         onExit={() => {
           setReadingId(null);
@@ -218,6 +233,10 @@ export function NewsstandScreen(props: NewsstandScreenProps): React.JSX.Element 
           onOpenStand={() => {
             setStandIndex(0);
             setView('stand');
+            if (!standEntered.current) {
+              standEntered.current = true;
+              setFirstVisit(true); // §6 gesture-hint pills on the first stand entry this session (S3)
+            }
           }}
           onOpenArchive={() => setArchiveOpen(true)}
           onRegisterCommunity={props.onRegisterCommunity}
@@ -236,7 +255,7 @@ export function NewsstandScreen(props: NewsstandScreenProps): React.JSX.Element 
             if (props.onExitToFeed && props.joined) {props.onExitToFeed();}
             else {setView('home');}
           }}
-          firstVisit={false}
+          firstVisit={firstVisit}
         />
       )}
 

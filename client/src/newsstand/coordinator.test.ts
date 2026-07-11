@@ -95,4 +95,18 @@ describe('NewsstandCoordinator', () => {
     const after = await coord.stand(now);
     expect(after.map(s => s.issue.id)).not.toContain(target);
   });
+
+  it('progressOf reports ready from disk even with an empty progress map (cold-launch; audit M2)', async () => {
+    // A fresh coordinator (no in-RAM progress) over a bundle store that already has the bytes must
+    // still report ready — the "has-bundle ⇒ ready" contract that the archived-letter fix relies on.
+    const corpus = buildFixtureCorpus();
+    const bundles = new MemoryBundleStore();
+    const entry = corpus.issues[0]!;
+    await bundles.put(entry.issue.id, entry.bundle, entry.issue.bundle.sha256);
+
+    const coord = new NewsstandCoordinator(new FixtureIssueSource(corpus), new NewsstandStore(memStorage()), bundles);
+    await coord.syncManifests(); // manifests on disk, but NO prefetch/setProgress ran — the RAM map is empty
+    expect((await coord.progressOf(entry.issue.id)).state).toBe('ready');
+    expect(await coord.open(entry.issue.id)).not.toBeNull(); // and open() succeeds without fetching
+  });
 });

@@ -61,25 +61,31 @@ export class NewsstandCoordinator {
 
   /** Current stand (newest-first, ≤5), computed purely from local state. */
   async stand(now: number): Promise<StandSlot[]> {
-    const [publications, subscriptions, issues, read] = await Promise.all([
+    const [publications, subscriptions, issues, read, prefs] = await Promise.all([
       this.store.publications(),
       this.store.subscriptions(),
       this.store.issues(),
       this.store.readSet(),
+      this.store.prefs(),
     ]);
-    return selectStand({publications, subscriptions, issues, read, now});
+    // Under onion-only, a clearnet issue is not selectable — otherwise it holds a stand slot it can
+    // never prepare, displacing openable onion issues (audit S1).
+    return selectStand({
+      publications,
+      subscriptions,
+      issues,
+      read,
+      now,
+      selectable: i => this.canFetch(i, prefs.onionOnly),
+    });
   }
 
-  /** Transient download/verify state of an issue's bundle. */
+  /** Transient download/verify state of an issue's bundle (disk-aware: has-bundle ⇒ ready). */
   async progressOf(id: string): Promise<BundleProgress> {
     if (await this.bundles.has(id)) {
       return {state: 'ready', fraction: 1};
     }
     return this.progress.get(id) ?? {state: 'absent'};
-  }
-
-  isReadyCached(id: string): boolean {
-    return this.progress.get(id)?.state === 'ready';
   }
 
   private canFetch(issue: Issue, onionOnly: boolean): boolean {

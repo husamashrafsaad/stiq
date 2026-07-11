@@ -45,14 +45,24 @@ means an issuer could exfiltrate — the silo is breached.</div>
     add('navigator.sendBeacon', b===false||b===undefined, String(b)); }
   catch(e){ add('navigator.sendBeacon', true, 'threw'); }
 
-  // The key bypass: a runtime-created iframe must NOT hand back a live RTCPeerConnection/WebSocket.
-  function iframeCheck(prop){
-    try{ var f=document.createElement('iframe'); document.body.appendChild(f);
-      var w=f.contentWindow; var v=w?w[prop]:undefined; f.remove();
-      add('iframe.'+prop, v===undefined||v===null, v===undefined?'undefined':'PRESENT'); }
-    catch(e){ add('iframe.'+prop, true, 'threw'); }
+  // The key bypass: a runtime-created iframe must NOT hand back a live RTCPeerConnection/WebSocket/
+  // caches — via ANY attach path (appendChild/append/innerHTML/replaceChild), since a scrub that only
+  // covers appendChild would report SILO HOLDS while leaving the others open.
+  function iframeVia(label, make, prop){
+    try{ var w = make(); var v = w ? w[prop] : undefined;
+      add('iframe['+label+'].'+prop, v===undefined||v===null, v===undefined?'undefined':'PRESENT'); }
+    catch(e){ add('iframe['+label+'].'+prop, true, 'threw'); }
   }
-  iframeCheck('RTCPeerConnection'); iframeCheck('WebSocket');
+  function viaAppendChild(){ var f=document.createElement('iframe'); document.body.appendChild(f); var w=f.contentWindow; f.remove(); return w; }
+  function viaAppend(){ var f=document.createElement('iframe'); document.body.append(f); var w=f.contentWindow; f.remove(); return w; }
+  function viaInnerHTML(){ var d=document.createElement('div'); d.innerHTML='<iframe></iframe>'; document.body.appendChild(d); var f=d.querySelector('iframe'); var w=f?f.contentWindow:undefined; d.remove(); return w; }
+  function viaReplaceChild(){ var a=document.createElement('span'); document.body.appendChild(a); var f=document.createElement('iframe'); document.body.replaceChild(f,a); var w=f.contentWindow; f.remove(); return w; }
+  ['RTCPeerConnection','WebSocket','caches'].forEach(function(p){
+    iframeVia('appendChild', viaAppendChild, p);
+    iframeVia('append', viaAppend, p);
+    iframeVia('innerHTML', viaInnerHTML, p);
+    iframeVia('replaceChild', viaReplaceChild, p);
+  });
 
   render(false);
 

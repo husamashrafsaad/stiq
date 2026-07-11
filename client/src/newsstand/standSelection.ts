@@ -35,6 +35,12 @@ export interface StandInput {
    * MUST verify signatures before honoring (BACKEND.md §7.4); this function trusts what it's given.
    */
   amendments?: Record<string, Prominence | undefined>;
+  /**
+   * Optional predicate: only issues for which this returns true are candidates. Used to keep the
+   * stand consistent with what can actually be prepared — e.g. under "fetch over onion only" a
+   * clearnet issue is not selectable, so it never holds a slot it can never fill (audit S1).
+   */
+  selectable?: (issue: Issue) => boolean;
 }
 
 /**
@@ -93,11 +99,21 @@ export function pickSlot(
     return newestIssue(candidates);
   }
 
-  // Fallback 2 — time: a full pace period has elapsed with unread candidates and still no marker;
+  // Fallback 2 — time: at least one unread candidate has aged past a full pace period with no marker;
   // deliver newest rather than let the reader starve on a forgetful issuer (BACKEND.md §4 note).
-  const newest = newestIssue(candidates)!;
-  if (now - newest.publishedAt >= pacePeriodSeconds(pace)) {
-    return newest;
+  // Keyed off the OLDEST unread candidate, NOT the newest: this branch is only reachable for a
+  // publisher MORE frequent than the pace (monthly pace + weekly cadence), whose newest issue is
+  // always fresh — so a newest-based test could never fire and the reader would starve (audit S2).
+  // Trades exact once-per-period cap adherence for the never-starve guarantee; a precise cap would
+  // need a persisted last-delivery timestamp threaded through StandInput.
+  let oldest = candidates[0]!;
+  for (const c of candidates) {
+    if (c.publishedAt < oldest.publishedAt || (c.publishedAt === oldest.publishedAt && c.id < oldest.id)) {
+      oldest = c;
+    }
+  }
+  if (now - oldest.publishedAt >= pacePeriodSeconds(pace)) {
+    return newestIssue(candidates);
   }
 
   return null;
@@ -117,7 +133,9 @@ export function selectStandFull(input: StandInput): StandSlot[] {
     if (!sub?.subscribed) {
       continue;
     }
-    const candidates = input.issues.filter(i => i.issuer === publication.pubkey && !read.has(i.id));
+    const candidates = input.issues.filter(
+      i => i.issuer === publication.pubkey && !read.has(i.id) && (input.selectable?.(i) ?? true),
+    );
     const issue = pickSlot(publication, candidates, sub.pace ?? 'latest', input.now, input.amendments);
     if (issue) {
       slots.push({publication, issue});

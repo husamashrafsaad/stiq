@@ -64,6 +64,15 @@ describe('pickSlot pace=monthly', () => {
     // now far past old + 30d
     expect(pickSlot(p, [old], 'monthly', 1 + 31 * 86400)?.id).toBe('o');
   });
+
+  it('anti-starve keys off the OLDEST unread, not the newest (S2): weekly issuer, monthly pace, no marker', () => {
+    // A publisher more frequent than the pace always has a FRESH newest issue, so a newest-based
+    // time fallback could never fire → permanent empty slot. Keying off the oldest fixes it.
+    const oldIssue = issue({id: 'old', issuer: 'x', publishedAt: 100});
+    const freshIssue = issue({id: 'fresh', issuer: 'x', publishedAt: 100 + 40 * 86400});
+    const now = 100 + 40 * 86400 + 10; // newest is 10s old; oldest is 40 days old
+    expect(pickSlot(p, [oldIssue, freshIssue], 'monthly', now)?.id).toBe('fresh');
+  });
 });
 
 describe('pickSlot cadence fallback', () => {
