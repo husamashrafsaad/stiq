@@ -4,7 +4,7 @@
  * dumb. State (enrollment, lock, connection, feed) is supplied by App.tsx.
  */
 import React from 'react';
-import {Modal, Pressable, StyleSheet, Text, View} from 'react-native';
+import {Modal} from 'react-native';
 import type {Event} from 'nostr-tools/pure';
 import type {ConnectionState} from '../connection';
 import type {LockState} from '../lock/autolock';
@@ -20,7 +20,6 @@ import {OnboardingScreen} from './screens/OnboardingScreen';
 import {LockScreen} from './screens/LockScreen';
 import {MainScreen} from './screens/MainScreen';
 import {NewsstandScreen} from '../newsstand/ui/NewsstandScreen';
-import {Doormat} from '../newsstand/ui/Doormat';
 import type {Cover as NewsstandCover} from '../newsstand/types';
 import type {SecureStorage} from '../keys/keystore';
 import type {Session} from '../onboarding/enrollment';
@@ -518,6 +517,12 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetNotificationPrefs={props.onGetNotificationPrefs}
           onSetNotificationPrefs={props.onSetNotificationPrefs}
           onNotificationsOpened={props.onNotificationsOpened}
+          newsstandEnabled={!!props.newsstandStorage && !!props.onOpenNewsstand}
+          onOpenNewsstand={props.onOpenNewsstand}
+          newsstandPendingCount={props.newsstandPendingCount}
+          newsstandVisited={props.newsstandVisited}
+          newsstandTopCovers={props.newsstandTopCovers}
+          newsstandHour={props.newsstandHour}
         />
         );
       case 'newsstand':
@@ -543,37 +548,12 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   // feed (the user is already enrolled, so the normal enrolled→feed route can't reach onboarding).
   // On finish (or cancel) it dismisses via onExitAddCommunity; a successful join has already
   // switched the runtime to the new community, so the feed underneath is already the new one.
+  // The newsstand entry (Seal header icon + inline Doormat feed row) now lives INSIDE MainScreen
+  // (handoff §3: placement is non-negotiable — not a floating overlay). AppShell threads the entry
+  // props into MainScreen above.
   return (
     <>
       {renderScreen()}
-      {/* Newsstand seal (NEWSSTAND_ARCHITECTURE.md §6): a floating entry to the newsstand for enrolled
-          feed users. An overlay sibling of the feed (never inside MainScreen), so it's purely
-          additive. Hidden unless a newsstand store + handler are wired. */}
-      {screen === 'feed' &&
-        !!props.onOpenNewsstand &&
-        !!props.newsstandStorage &&
-        // First visit with pending letters → the doormat card; every visit after → the seal.
-        (!props.newsstandVisited && (props.newsstandPendingCount ?? 0) > 0 ? (
-          <Doormat
-            covers={props.newsstandTopCovers ?? []}
-            count={props.newsstandPendingCount ?? 0}
-            hour={props.newsstandHour ?? 12}
-            onPress={props.onOpenNewsstand}
-          />
-        ) : (
-          <Pressable
-            style={sealStyles.seal}
-            onPress={props.onOpenNewsstand}
-            accessibilityRole="button"
-            accessibilityLabel="Open the newsstand">
-            <Text style={sealStyles.sealGlyph}>📰</Text>
-            {!!props.newsstandPendingCount && props.newsstandPendingCount > 0 && (
-              <View style={sealStyles.badge}>
-                <Text style={sealStyles.badgeText}>{props.newsstandPendingCount}</Text>
-              </View>
-            )}
-          </Pressable>
-        ))}
       {/* Presented in a full-screen Modal so it covers the feed edge-to-edge; rendered as a bare
           fragment sibling it would share the flex column with MainScreen and get squeezed. */}
       <Modal
@@ -598,35 +578,3 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
     </>
   );
 }
-
-const sealStyles = StyleSheet.create({
-  seal: {
-    position: 'absolute',
-    right: 14,
-    bottom: 96,
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: 'rgba(28,28,30,0.94)',
-    borderWidth: 1,
-    borderColor: 'rgba(79,142,236,0.5)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  sealGlyph: {fontSize: 20},
-  badge: {
-    position: 'absolute',
-    top: -4,
-    right: -4,
-    minWidth: 18,
-    height: 18,
-    paddingHorizontal: 4,
-    borderRadius: 9,
-    backgroundColor: '#4f8eec',
-    borderWidth: 2,
-    borderColor: '#111111',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  badgeText: {color: '#fff', fontSize: 10, fontWeight: '700'},
-});

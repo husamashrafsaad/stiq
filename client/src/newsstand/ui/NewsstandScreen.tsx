@@ -120,10 +120,16 @@ export function NewsstandScreen(props: NewsstandScreenProps): React.JSX.Element 
       }
     }
 
+    // Newest issue per publication → the tiny subs-row cover thumb (app.js `.sub-cov`).
+    const newestByPub = new Map<string, Issue>();
+    for (const i of [...issues].sort((a, b) => b.publishedAt - a.publishedAt)) {
+      if (!newestByPub.has(i.issuer)) {newestByPub.set(i.issuer, i);}
+    }
     const archivePubs: ArchivePublication[] = publications.map(publication => ({
       publication,
       subscription: subscriptions[publication.pubkey] ?? {subscribed: false, pace: 'latest'},
       letterCount: issues.filter(i => i.issuer === publication.pubkey).length,
+      sampleCover: newestByPub.get(publication.pubkey)?.cover,
     }));
 
     // Quiet banner: announce only letters that appeared AFTER init settled — never the first load or
@@ -228,7 +234,6 @@ export function NewsstandScreen(props: NewsstandScreenProps): React.JSX.Element 
         <NewsstandHome
           slots={snap.slots}
           now={nowRef.current}
-          archiveCount={snap.letters.length + snap.tombstones.length}
           joined={props.joined}
           onOpenStand={() => {
             setStandIndex(0);
@@ -238,7 +243,6 @@ export function NewsstandScreen(props: NewsstandScreenProps): React.JSX.Element 
               setFirstVisit(true); // §6 gesture-hint pills on the first stand entry this session (S3)
             }
           }}
-          onOpenArchive={() => setArchiveOpen(true)}
           onRegisterCommunity={props.onRegisterCommunity}
         />
       )}
@@ -255,6 +259,7 @@ export function NewsstandScreen(props: NewsstandScreenProps): React.JSX.Element 
             if (props.onExitToFeed && props.joined) {props.onExitToFeed();}
             else {setView('home');}
           }}
+          onBrowseArchive={() => setArchiveOpen(true)}
           firstVisit={firstVisit}
         />
       )}

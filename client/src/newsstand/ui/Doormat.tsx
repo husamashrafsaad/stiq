@@ -1,10 +1,12 @@
 /**
- * Doormat (NEWSSTAND_ARCHITECTURE.md §6; handoff README §1).
+ * Doormat — a token-for-token port of the prototype's first-visit entry `.doormat`/`.dm-*`
+ * (design_files/newsstand/app.js `renderHomeEntry`, Prototype.html).
  *
- * The first-visit entry to the newsstand from the community feed: a card announcing pending letters,
- * with three fanned mini-covers, a time-aware title ("Tonight's post" / "Today's post"), a count
- * line, and an animated sheen. After the first stand visit it gives way to the header seal (see
- * AppShell). Rendered from procedural covers only — no bundle download gates it (pillar 1).
+ * An INLINE card in the community feed list (at `#doormat-slot`, between the sort/tag row and the
+ * composer) — NOT a floating overlay. Three fanned mini-covers, a time-aware serif title
+ * ("Tonight's post" / "Today's post"), a "{n} new letters · {who}" line, an animated sheen, and a
+ * chevron. Shown on the first visit while letters wait; after the first stand visit it gives way to
+ * the header Seal. Rendered from procedural covers only — no download gates it (pillar 1).
  */
 import React from 'react';
 import {Animated, Easing, Pressable, StyleSheet, Text, View} from 'react-native';
@@ -23,18 +25,22 @@ export interface DoormatProps {
   onPress: () => void;
 }
 
-const MW = 40;
-const MH = 54;
-const ROT = ['4deg', '-6deg', '10deg'];
+const MW = 40; // .dm-mini width
+const MH = 54; // .dm-mini height
+// .dm-mini m0/m1/m2 — left, top, rotate, z, brightness→dark-overlay opacity
+const MINI = [
+  {left: 14, top: 2, rot: '4deg', z: 3, dim: 0},
+  {left: 4, top: 4, rot: '-6deg', z: 2, dim: 0.25},
+  {left: 26, top: 5, rot: '10deg', z: 1, dim: 0.45},
+];
 
 export function Doormat({covers, count, hour, onPress}: DoormatProps): React.JSX.Element {
   const sheen = React.useRef(new Animated.Value(0)).current;
-
   React.useEffect(() => {
     const loop = Animated.loop(
       Animated.sequence([
-        Animated.timing(sheen, {toValue: 1, duration: 1800, easing: Easing.inOut(Easing.ease), useNativeDriver: true}),
-        Animated.delay(2400),
+        Animated.timing(sheen, {toValue: 1, duration: 1400, easing: Easing.inOut(Easing.ease), useNativeDriver: true}),
+        Animated.delay(2200),
       ]),
     );
     loop.start();
@@ -42,73 +48,83 @@ export function Doormat({covers, count, hour, onPress}: DoormatProps): React.JSX
   }, [sheen]);
 
   const fan = covers.slice(0, 3);
-  const countLine = count === 1 ? '1 new letter' : `${count} new letters`;
+  // who = first two publication names (from the covers) + "+N" (app.js `names.slice(0,2) + +extra`).
+  const orgs = fan.map(c => c.params.org ?? '').filter(Boolean);
+  const who = orgs.slice(0, 2).join(', ') + (count > 2 ? ` +${count - 2}` : '');
+  const countLine = `${count} new letter${count === 1 ? '' : 's'}${who ? ` · ${who}` : ''}`;
 
   return (
-    <Pressable style={styles.wrap} onPress={onPress} accessibilityRole="button" accessibilityLabel="Open the newsstand">
-      <View style={styles.card}>
-        {/* Gradient background (handoff: linear-gradient(120deg,#16181d,#141722)). */}
-        <Svg style={StyleSheet.absoluteFill} pointerEvents="none">
-          <Defs>
-            <LinearGradient id="doormat" x1="0" y1="0" x2="1" y2="0.6">
-              <Stop offset="0" stopColor="#16181d" />
-              <Stop offset="1" stopColor="#141722" />
-            </LinearGradient>
-          </Defs>
-          <Rect x="0" y="0" width="100%" height="100%" fill="url(#doormat)" rx={16} />
-        </Svg>
+    <Pressable style={styles.doormat} onPress={onPress} accessibilityRole="button" accessibilityLabel="Open your newsstand">
+      {/* .doormat background: linear-gradient(120deg,#16181d,#141722) */}
+      <Svg style={StyleSheet.absoluteFill} pointerEvents="none">
+        <Defs>
+          <LinearGradient id="dmbg" x1="0" y1="0" x2="1" y2="0.6">
+            <Stop offset="0" stopColor="#16181d" />
+            <Stop offset="1" stopColor="#141722" />
+          </LinearGradient>
+        </Defs>
+        <Rect x="0" y="0" width="100%" height="100%" fill="url(#dmbg)" />
+      </Svg>
 
-        {/* Animated sheen streak. */}
-        <Animated.View
-          pointerEvents="none"
-          style={[
-            styles.sheen,
-            {
-              opacity: sheen.interpolate({inputRange: [0, 0.2, 0.8, 1], outputRange: [0, 0.5, 0.5, 0]}),
-              transform: [{translateX: sheen.interpolate({inputRange: [0, 1], outputRange: [-80, 340]})}, {rotate: '18deg'}],
-            },
-          ]}
-        />
-
-        <View style={styles.fan}>
-          {fan.map((cover, i) => (
-            <View key={i} style={[styles.mini, {transform: [{rotate: ROT[i] ?? '0deg'}], marginLeft: i === 0 ? 0 : -14, zIndex: fan.length - i}]}>
-              <Cover cover={cover} width={MW} height={MH} />
+      {/* .dm-covers — 66×60 with three fanned minis */}
+      <View style={styles.covers}>
+        {fan.map((cover, i) => {
+          const m = MINI[i] ?? MINI[0]!;
+          return (
+            <View key={i} style={[styles.mini, {left: m.left, top: m.top, transform: [{rotate: m.rot}], zIndex: m.z}]}>
+              <Cover cover={cover} width={MW} height={MH} size="xs" />
+              {m.dim > 0 && <View style={[styles.miniDim, {opacity: m.dim}]} pointerEvents="none" />}
             </View>
-          ))}
-          {fan.length === 0 && <View style={[styles.mini, styles.miniEmpty]} />}
-        </View>
-
-        <View style={styles.text}>
-          <Text style={styles.title}>{timeAwareTitle(hour)}</Text>
-          <Text style={styles.count}>{countLine} · tap to read</Text>
-        </View>
-
-        <Text style={styles.chev}>›</Text>
+          );
+        })}
       </View>
+
+      <View style={styles.txt}>
+        <Text style={styles.title} numberOfLines={1}>{timeAwareTitle(hour)}</Text>
+        <Text style={styles.count} numberOfLines={1}>{countLine}</Text>
+      </View>
+
+      <Text style={styles.go}>›</Text>
+
+      {/* .sheen — the prototype's LAST child, so the diagonal shimmer sweeps OVER covers/txt/go */}
+      <Animated.View
+        pointerEvents="none"
+        style={[
+          styles.sheen,
+          {
+            opacity: sheen.interpolate({inputRange: [0, 0.25, 0.75, 1], outputRange: [0, 0.55, 0.55, 0]}),
+            transform: [{translateX: sheen.interpolate({inputRange: [0, 1], outputRange: [-90, 360]})}, {rotate: '18deg'}],
+          },
+        ]}
+      />
     </Pressable>
   );
 }
 
 const styles = StyleSheet.create({
-  wrap: {position: 'absolute', top: 96, left: 12, right: 12, zIndex: 40},
-  card: {
+  // .doormat — inline card: margin 12 16 4, gradient, accent border, radius 16
+  doormat: {
     flexDirection: 'row',
     alignItems: 'center',
+    marginTop: 12,
+    marginHorizontal: 16,
+    marginBottom: 4,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
     borderRadius: 16,
     borderWidth: 1,
     borderColor: 'rgba(79,142,236,0.38)',
-    paddingVertical: 12,
-    paddingHorizontal: 14,
     overflow: 'hidden',
     backgroundColor: '#141722',
   },
-  sheen: {position: 'absolute', top: -20, width: 60, height: 140, backgroundColor: 'rgba(255,255,255,0.10)'},
-  fan: {flexDirection: 'row', width: MW * 2, height: MH, alignItems: 'center'},
-  mini: {width: MW, height: MH, borderRadius: 6, overflow: 'hidden', shadowColor: '#000', shadowOpacity: 0.5, shadowRadius: 4, shadowOffset: {width: 0, height: 2}, elevation: 4},
-  miniEmpty: {backgroundColor: '#22242c'},
-  text: {flex: 1, marginLeft: 14},
-  title: {color: '#f5f5f7', fontSize: 15, fontWeight: '600', fontFamily: 'Georgia'},
-  count: {color: '#98989e', fontSize: 12, marginTop: 2},
-  chev: {color: '#4f8eec', fontSize: 22, marginLeft: 6},
+  sheen: {position: 'absolute', top: -30, width: 70, height: 160, backgroundColor: 'rgba(158,198,255,0.16)'},
+  covers: {position: 'relative', width: 66, height: 60},
+  mini: {position: 'absolute', width: MW, height: MH, borderRadius: 5, overflow: 'hidden', shadowColor: '#000', shadowOpacity: 0.5, shadowRadius: 4, shadowOffset: {width: 0, height: 4}, elevation: 4},
+  miniDim: {...StyleSheet.absoluteFillObject, backgroundColor: '#000'},
+  // .dm-txt — gap 3, marginLeft 13 (the .doormat gap)
+  txt: {flex: 1, marginLeft: 13},
+  title: {fontFamily: 'serif', fontSize: 16.5, color: '#fff'},
+  count: {fontSize: 12, color: '#98989e', marginTop: 3},
+  // .dm-go — .doormat gap:13 applies to the txt→chevron pair too
+  go: {fontSize: 22, color: '#4f8eec', marginLeft: 13, marginRight: 2},
 });

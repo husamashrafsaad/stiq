@@ -26,14 +26,40 @@ export const RADIUS = {
   sheet: 22,
 } as const;
 
-/** Font families. Space Mono for datelines/signatures/registers; serif for wordmark/greetings. */
+/**
+ * Font families. The four display faces are OFL TTFs bundled as RN assets (client/assets/fonts +
+ * android/app/src/main/assets/fonts) so the covers render in the intended faces (design_handoff
+ * method step 6). IMPORTANT — RN Android resolves an `assets/fonts` face by FILENAME:
+ * `fonts/<fontFamily><_bold?><_italic?>.ttf`. Our files are `SpaceMono-Regular.ttf`,
+ * `LibreBaskerville-Bold.ttf`, … so each face is referenced by its EXACT file base name and the text
+ * MUST NOT also set fontWeight/fontStyle (that would make RN look for a non-existent `_bold` file and
+ * silently fall back). One family constant per real file → the real face loads deterministically.
+ *
+ * `serif` is the RN GENERIC serif (Noto Serif on Android, Times on iOS): Georgia is unavailable on
+ * Android and `fontFamily:'Georgia'` falls back to sans — the generic keeps the Georgia slots
+ * (Aphelion/Rootwork·no, wordmark, greeting, sheet title) a real serif; it may carry weight/italic.
+ */
 export const FONT = {
-  serif: 'Georgia',
-  mono: 'Space Mono',
-  archivoBlack: 'Archivo Black',
-  archivoNarrow: 'Archivo Narrow',
-  baskerville: 'Libre Baskerville',
+  serif: 'serif',
+  mono: 'SpaceMono-Regular',
+  monoBold: 'SpaceMono-Bold',
+  archivoBlack: 'ArchivoBlack-Regular',
+  archivoNarrow: 'ArchivoNarrow-Regular',
+  archivoNarrowBold: 'ArchivoNarrow-Bold',
+  baskerville: 'LibreBaskerville-Regular',
+  baskervilleBold: 'LibreBaskerville-Bold',
+  baskervilleItalic: 'LibreBaskerville-Italic',
 } as const;
+
+/**
+ * Cover em-scale base (covers.css: `.cov{font-size:13px}` with `.big{22} .sm{9} .xs{3.4}`). Every
+ * cover value is expressed in em against ONE of these three font-sizes, so a single cover template
+ * renders full-bleed on the stand (`big`), as a fan/archive card (`sm`) and as a doormat sliver
+ * (`xs`). Positions stay in % of the cover box. Mirrors the prototype's "issuer owns its whole
+ * canvas, all type scales in em" model exactly.
+ */
+export const COVER_EM = {big: 22, sm: 9, xs: 3.4} as const;
+export type CoverSize = keyof typeof COVER_EM;
 
 /** Global motion easing from the handoff (cubic-bezier(.3,.72,0,1)) as an Easing-friendly tuple. */
 export const EASING = [0.3, 0.72, 0, 1] as const;

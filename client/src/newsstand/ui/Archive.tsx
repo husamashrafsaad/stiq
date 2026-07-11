@@ -1,25 +1,27 @@
 /**
- * Archive surface (design_handoff_newsstand README §6; BACKEND.md §3).
+ * Archive surface — a token-for-token port of the prototype's `renderArchive`
+ * (design_files/newsstand/app.js) + `.ar-*`/`.sub-*`/`.set-*`/`.switch` (Prototype.html).
  *
- * The reader's private archive: filed letters (bundles still on device), expired tombstones (bundle
- * swept, README §5), the per-publication subscription + pace controls (BACKEND.md §3), and the
- * device-only settings (retention/auto-download/onion-only/notify/newsstand-mode). Slides in from
- * the right over ~500ms. PRESENTATIONAL ONLY — every mutation is a callback prop; this component
- * owns no domain state, only view state (active tab + letters filter + the slide animation).
+ * The reader's private archive: filed letters (bundles still on device) + expired tombstones
+ * (bundle swept, README §5), the per-publication subscription + pace controls, and the device-only
+ * settings. Slides in from the right (~500ms). PRESENTATIONAL ONLY — every mutation is a callback
+ * prop; this owns no domain state, only view state (active tab + letters filter + the slide anim).
+ * Every `.ar-note`/settings copy string is copied verbatim from app.js.
  */
 import React, {useEffect, useRef, useState} from 'react';
 import {
   Animated,
   Dimensions,
+  Easing,
   Modal,
   Pressable,
   ScrollView,
   StyleSheet,
-  Switch,
   Text,
   View,
 } from 'react-native';
 import type {
+  Cover as CoverData,
   Issue,
   NewsstandPrefs,
   Pace,
@@ -44,6 +46,8 @@ export interface ArchivePublication {
   publication: Publication;
   subscription: Subscription;
   letterCount: number;
+  /** Newest known issue's cover for the tiny subs-row thumb (app.js `.sub-cov`). */
+  sampleCover?: CoverData;
 }
 
 export interface ArchiveProps {
@@ -67,16 +71,22 @@ type GridItem =
   | {kind: 'tomb'; tomb: Tombstone};
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+const DAY = 86400;
 
 /** Pure, locale-free date formatter — fixed month array + UTC getters. e.g. "8 Jul 2026". */
 function fmtDate(unixSeconds: number): string {
   const d = new Date(unixSeconds * 1000);
   return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()] ?? ''} ${d.getUTCFullYear()}`;
 }
+/** Date without the year — the Letters-card "expires 8 Jan" form (app.js `.replace(/ \d{4}$/,'')`). */
+function fmtDateNoYear(unixSeconds: number): string {
+  const d = new Date(unixSeconds * 1000);
+  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()] ?? ''}`;
+}
 
-/** 🧅 for onion-capable transports (onion/both), 🌐 for clearnet-only. */
-function transportsGlyph(transports: Transport[]): string {
-  return transports.some(t => t === 'onion' || t === 'both') ? '🧅' : '🌐';
+/** 🧅 onion / 🌐 clearnet, with the word (prototype `transportChip`). */
+function transportChip(transports: Transport[]): string {
+  return transports.some(t => t === 'onion' || t === 'both') ? '🧅 onion' : '🌐 clearnet';
 }
 
 const TABS: {key: TabKey; label: string}[] = [
@@ -91,94 +101,90 @@ const PACE_OPTIONS: {value: Pace; label: string}[] = [
   {value: 'monthly', label: 'Monthly'},
 ];
 
+// app.js RETENTIONS (kept exact so the expiry example date matches the prototype).
 const RETENTION_OPTIONS: {value: RetentionPref; label: string; seconds: number | null}[] = [
-  {value: '1w', label: '1 week', seconds: 7 * 86400},
-  {value: '1m', label: '1 month', seconds: 30 * 86400},
-  {value: '6m', label: '6 months', seconds: 182 * 86400},
-  {value: '1y', label: '1 year', seconds: 365 * 86400},
+  {value: '1w', label: '1 week', seconds: 7 * DAY},
+  {value: '1m', label: '1 month', seconds: 31 * DAY},
+  {value: '6m', label: '6 months', seconds: 183 * DAY},
+  {value: '1y', label: '1 year', seconds: 365 * DAY},
   {value: 'forever', label: 'Forever', seconds: null},
 ];
 
 const {width: SCREEN_W} = Dimensions.get('window');
 const H_PAD = 16;
-const COL_GAP = 12;
+const COL_GAP = 14;
 const CELL_W = Math.floor((SCREEN_W - H_PAD * 2 - COL_GAP) / 2);
 const COVER_H = Math.round((CELL_W * 4) / 3); // 3:4 aspect
+const EASE = Easing.bezier(0.3, 0.72, 0, 1);
 
-/** A pill chip (filter / pace / retention). Selected → accent fill. */
-function Chip({label, active, onPress}: {label: string; active: boolean; onPress: () => void}): React.JSX.Element {
+/** The prototype `.switch` — 46×27 track, 22 thumb sliding 19px; accent track when on. */
+function Toggle({value, onValueChange, label}: {value: boolean; onValueChange: (v: boolean) => void; label?: string}): React.JSX.Element {
+  const a = useRef(new Animated.Value(value ? 1 : 0)).current;
+  useEffect(() => {
+    Animated.timing(a, {toValue: value ? 1 : 0, duration: 250, easing: EASE, useNativeDriver: false}).start();
+  }, [value, a]);
+  const bg = a.interpolate({inputRange: [0, 1], outputRange: [T.borderLight, T.accent]});
+  const tx = a.interpolate({inputRange: [0, 1], outputRange: [0, 19]});
   return (
-    <Pressable onPress={onPress} style={[styles.chip, active && styles.chipActive]}>
-      <Text style={[styles.chipText, active && styles.chipTextActive]} numberOfLines={1}>
+    <Pressable onPress={() => onValueChange(!value)} accessibilityRole="switch" accessibilityState={{checked: value}} accessibilityLabel={label} hitSlop={6}>
+      <Animated.View style={[styles.switch, {backgroundColor: bg}]}>
+        <Animated.View style={[styles.switchThumb, {transform: [{translateX: tx}]}]} />
+      </Animated.View>
+    </Pressable>
+  );
+}
+
+/** A pill chip (filter / pace / retention). `small` = the 12px pace chips. */
+function Chip({label, active, onPress, small}: {label: string; active: boolean; onPress: () => void; small?: boolean}): React.JSX.Element {
+  return (
+    <Pressable onPress={onPress} style={[styles.chip, small && styles.chipSmall, active && styles.chipActive]}>
+      <Text style={[styles.chipText, small && styles.chipTextSmall, active && styles.chipTextActive]} numberOfLines={1}>
         {label}
       </Text>
     </Pressable>
   );
 }
 
-/** Tiny uppercase mono section label used in the Settings + pace rows. */
-function CapsLabel({children}: {children: string}): React.JSX.Element {
-  return <Text style={styles.capsLabel}>{children}</Text>;
+/** Tiny uppercase mono section label (`.set-lbl` / `.sub-pace .pl`). */
+function CapsLabel({children, style}: {children: string; style?: object}): React.JSX.Element {
+  return <Text style={[styles.capsLabel, style]}>{children}</Text>;
 }
 
-/** A title/subtitle row with a trailing Switch. */
-function ToggleRow(props: {
-  title: string;
-  subtitle?: string;
-  value: boolean;
-  onValueChange: (v: boolean) => void;
-}): React.JSX.Element {
-  const {title, subtitle, value, onValueChange} = props;
+/** A title/subtitle row with a trailing switch (`.sub-row` in the settings groups). `divider` draws
+ *  the .sub-row bottom border (all but the last sub-row in a set-grp). Title is .sub-b b (14.5). */
+function ToggleRow(props: {title: string; subtitle?: string; value: boolean; onValueChange: (v: boolean) => void; divider?: boolean}): React.JSX.Element {
+  const {title, subtitle, value, onValueChange, divider} = props;
   return (
-    <View style={styles.toggleRow}>
-      <View style={styles.toggleText}>
-        <Text style={styles.rowTitle}>{title}</Text>
+    <View style={[styles.subRow, divider && styles.rowDivider]}>
+      <View style={styles.subMeta}>
+        <Text style={styles.toggleTitle}>{title}</Text>
         {subtitle ? <Text style={styles.rowSub}>{subtitle}</Text> : null}
       </View>
-      <Switch
-        value={value}
-        onValueChange={onValueChange}
-        trackColor={{true: T.accent, false: T.border}}
-        thumbColor={T.text}
-      />
+      <Toggle value={value} onValueChange={onValueChange} label={title} />
     </View>
   );
 }
 
 export function Archive(props: ArchiveProps): React.JSX.Element {
-  const {
-    visible,
-    onClose,
-    letters,
-    tombstones,
-    publications,
-    prefs,
-    onSetSubscribed,
-    onSetPace,
-    onSetPrefs,
-    onOpenLetter,
-  } = props;
+  const {visible, onClose, letters, tombstones, publications, prefs, onSetSubscribed, onSetPace, onSetPrefs, onOpenLetter} = props;
 
   const [tab, setTab] = useState<TabKey>('letters');
   const [filter, setFilter] = useState<string>('all'); // 'all' | 'onion' | 'clearnet' | <pubkey>
   const tx = useRef(new Animated.Value(SCREEN_W)).current;
 
   useEffect(() => {
-    Animated.timing(tx, {
-      toValue: visible ? 0 : SCREEN_W,
-      duration: 500,
-      useNativeDriver: true,
-    }).start();
+    Animated.timing(tx, {toValue: visible ? 0 : SCREEN_W, duration: 500, easing: EASE, useNativeDriver: true}).start();
   }, [visible, tx]);
 
   const filedCount = letters.length + tombstones.length;
+  const retention = RETENTION_OPTIONS.find(o => o.value === prefs.retention);
+  const retentionSeconds = retention?.seconds ?? null;
 
   const nameByPubkey = new Map<string, string>();
   for (const p of publications) {
     nameByPubkey.set(p.publication.pubkey, p.publication.name);
   }
-  const nameFor = (pubkey: string, fallback?: string): string =>
-    nameByPubkey.get(pubkey) ?? fallback ?? 'Unknown';
+  const nameFor = (pubkey: string, fallback?: string): string => nameByPubkey.get(pubkey) ?? fallback ?? 'Unknown';
 
   const filterChips: {value: string; label: string}[] = [
     {value: 'all', label: 'All'},
@@ -194,30 +200,29 @@ export function Archive(props: ArchiveProps): React.JSX.Element {
 
   const matchesFilter = (it: GridItem): boolean => {
     if (filter === 'all') {return true;}
-    if (filter === 'onion') {
-      return it.kind === 'letter' && (it.letter.issue.transport === 'onion' || it.letter.issue.transport === 'both');
-    }
-    if (filter === 'clearnet') {
-      return it.kind === 'letter' && it.letter.issue.transport === 'clearnet';
-    }
+    if (filter === 'onion') {return it.kind === 'letter' && (it.letter.issue.transport === 'onion' || it.letter.issue.transport === 'both');}
+    if (filter === 'clearnet') {return it.kind === 'letter' && it.letter.issue.transport === 'clearnet';}
     const pk = it.kind === 'letter' ? it.letter.issue.issuer : it.tomb.issuer;
     return pk === filter;
   };
   const visibleItems = gridItems.filter(matchesFilter);
 
+  // ── Letters tab ───────────────────────────────────────────────────────────────────────────────
+  const lettersNote =
+    prefs.retention === 'forever'
+      ? 'Your stand carries one letter per publication — the one they mark most important within your pace. Everything you file lands here.'
+      : `Your stand carries one letter per publication — the one they mark most important within your pace. Everything you file lands here, kept for ${retention?.label.toLowerCase()}.`;
+
   const renderLetters = (): React.JSX.Element => (
     <View>
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        contentContainerStyle={styles.filterRow}>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filterRow}>
         {filterChips.map(fc => (
           <Chip key={fc.value} label={fc.label} active={filter === fc.value} onPress={() => setFilter(fc.value)} />
         ))}
       </ScrollView>
 
       {visibleItems.length === 0 ? (
-        <Text style={styles.emptyNote}>No letters here yet.</Text>
+        <Text style={styles.arNone}>Nothing filed under that yet.</Text>
       ) : (
         <View style={styles.grid}>
           {visibleItems.map(it =>
@@ -226,6 +231,7 @@ export function Archive(props: ArchiveProps): React.JSX.Element {
                 key={it.letter.issue.id}
                 letter={it.letter}
                 name={nameFor(it.letter.issue.issuer, it.letter.issue.cover.params.org)}
+                retentionSeconds={retentionSeconds}
                 onOpen={() => onOpenLetter(it.letter.issue.id)}
               />
             ) : (
@@ -234,77 +240,64 @@ export function Archive(props: ArchiveProps): React.JSX.Element {
           )}
         </View>
       )}
+      <Text style={styles.arNote}>{lettersNote}</Text>
     </View>
   );
 
+  // ── Subscriptions tab ─────────────────────────────────────────────────────────────────────────
   const renderSubs = (): React.JSX.Element => (
-    <View style={styles.section}>
-      {publications.map(({publication, subscription, letterCount}) => (
-        <SubBlock
-          key={publication.pubkey}
-          publication={publication}
-          subscription={subscription}
-          letterCount={letterCount}
-          onSetSubscribed={onSetSubscribed}
-          onSetPace={onSetPace}
-        />
+    <View>
+      {publications.map(pub => (
+        <SubBlock key={pub.publication.pubkey} pub={pub} onSetSubscribed={onSetSubscribed} onSetPace={onSetPace} />
       ))}
-      {publications.length === 0 ? <Text style={styles.emptyNote}>No publications yet.</Text> : null}
+      {publications.length === 0 ? <Text style={styles.arNone}>No publications yet.</Text> : null}
+      <Text style={styles.arNote}>
+        Pick a pace per publication — at Weekly or Monthly only the letter they mark most important for that stretch reaches your stand. Latest delivers every letter, uncapped. What&apos;s already filed stays yours.
+      </Text>
     </View>
   );
 
-  const retention = RETENTION_OPTIONS.find(o => o.value === prefs.retention);
+  // ── Settings tab ──────────────────────────────────────────────────────────────────────────────
   const nowSec = Math.floor(Date.now() / 1000);
-  const expiryExample =
-    retention && retention.seconds != null
-      ? `New downloads expire ${fmtDate(nowSec + retention.seconds)}.`
-      : 'New downloads are kept until you delete them.';
+  const keepDesc =
+    prefs.retention === 'forever'
+      ? 'Filed letters stay on this device until you remove them.'
+      : `Downloads are removed after this long. A letter filed today expires ${fmtDate(nowSec + (retentionSeconds ?? 0))}.`;
 
   const renderSettings = (): React.JSX.Element => (
-    <View style={styles.section}>
-      <CapsLabel>App</CapsLabel>
-      <ToggleRow
-        title="Newsstand Mode"
-        subtitle="Stiq opens straight into your newsstand — no community feed."
-        value={prefs.nsMode}
-        onValueChange={v => onSetPrefs({nsMode: v})}
-      />
-
-      <CapsLabel>Archive &amp; storage</CapsLabel>
-      <Text style={styles.rowTitle}>Keep downloads for</Text>
-      <View style={styles.chipWrap}>
-        {RETENTION_OPTIONS.map(o => (
-          <Chip
-            key={o.value}
-            label={o.label}
-            active={prefs.retention === o.value}
-            onPress={() => onSetPrefs({retention: o.value})}
-          />
-        ))}
+    <View>
+      <View style={styles.setGrp}>
+        <CapsLabel>App</CapsLabel>
+        <ToggleRow
+          title="Newsstand Mode"
+          subtitle="Stiq opens straight into your newsstand — no community feed."
+          value={prefs.nsMode}
+          onValueChange={v => onSetPrefs({nsMode: v})}
+        />
       </View>
-      <Text style={styles.rowSub}>{expiryExample}</Text>
 
-      <ToggleRow
-        title="Auto-download new letters"
-        value={prefs.autodl}
-        onValueChange={v => onSetPrefs({autodl: v})}
-      />
-      <ToggleRow
-        title="Fetch over onion only"
-        value={prefs.onionOnly}
-        onValueChange={v => onSetPrefs({onionOnly: v})}
-      />
+      <View style={styles.setGrp}>
+        <CapsLabel>Archive &amp; storage</CapsLabel>
+        <View style={styles.setB}>
+          <Text style={styles.rowTitle}>Keep downloads for</Text>
+          <Text style={styles.setBDesc}>{keepDesc}</Text>
+        </View>
+        <View style={styles.seg}>
+          {RETENTION_OPTIONS.map(o => (
+            <Chip key={o.value} label={o.label} active={prefs.retention === o.value} onPress={() => onSetPrefs({retention: o.value})} />
+          ))}
+        </View>
+        <ToggleRow divider title="Auto-download new letters" subtitle="Fetch issues in the background as they arrive." value={prefs.autodl} onValueChange={v => onSetPrefs({autodl: v})} />
+        <ToggleRow title="Fetch over onion only" subtitle="Skip clearnet relays entirely, even when slower." value={prefs.onionOnly} onValueChange={v => onSetPrefs({onionOnly: v})} />
+      </View>
 
-      <CapsLabel>Alerts</CapsLabel>
-      <ToggleRow
-        title="New-letter notifications"
-        subtitle="A quiet banner when the day's post arrives."
-        value={prefs.notify}
-        onValueChange={v => onSetPrefs({notify: v})}
-      />
+      <View style={[styles.setGrp, styles.setGrpLast]}>
+        <CapsLabel>Alerts</CapsLabel>
+        <ToggleRow title="New-letter notifications" subtitle="A quiet banner when the day's post arrives." value={prefs.notify} onValueChange={v => onSetPrefs({notify: v})} />
+      </View>
 
-      <Text style={styles.footnote}>
-        {letters.length} letters on device · settings live only on this phone.
+      <Text style={styles.arNote}>
+        {letters.length} letter{letters.length === 1 ? '' : 's'} on device · settings live only on this phone.
       </Text>
     </View>
   );
@@ -312,19 +305,23 @@ export function Archive(props: ArchiveProps): React.JSX.Element {
   return (
     <Modal visible={visible} transparent animationType="none" onRequestClose={onClose}>
       <Animated.View style={[styles.panel, {transform: [{translateX: tx}]}]}>
+        {/* .ar-hd — back ‹ + two-line title */}
         <View style={styles.header}>
           <Pressable onPress={onClose} hitSlop={12} style={styles.backBtn}>
             <Text style={styles.backGlyph}>‹</Text>
           </Pressable>
-          <Text style={styles.headerTitle} numberOfLines={1}>
-            Archive · {filedCount} letters filed
-          </Text>
+          <View>
+            <Text style={styles.headerTitle}>Archive</Text>
+            <Text style={styles.headerSub}>{filedCount} letter{filedCount === 1 ? '' : 's'} filed</Text>
+          </View>
         </View>
 
+        {/* .ar-tabs — full-width underline tabs */}
         <View style={styles.tabRow}>
           {TABS.map(t => (
-            <Pressable key={t.key} onPress={() => setTab(t.key)} style={[styles.tab, tab === t.key && styles.tabActive]}>
+            <Pressable key={t.key} onPress={() => setTab(t.key)} style={styles.tab}>
               <Text style={[styles.tabText, tab === t.key && styles.tabTextActive]}>{t.label}</Text>
+              <View style={[styles.tabUnderline, tab === t.key && styles.tabUnderlineActive]} />
             </Pressable>
           ))}
         </View>
@@ -344,18 +341,29 @@ function itemTs(it: GridItem): number {
   return it.kind === 'letter' ? it.letter.filedAt : it.tomb.expiredAt;
 }
 
-/** A live filed letter — tappable cover thumb + caption/date, with an "unsubscribed" flag. */
-function LetterCell(props: {letter: ArchiveLetter; name: string; onOpen: () => void}): React.JSX.Element {
-  const {letter, name, onOpen} = props;
+/** A live filed letter — tappable cover thumb + caption/date/expiry, with an "unsubscribed" flag. */
+function LetterCell(props: {letter: ArchiveLetter; name: string; retentionSeconds: number | null; onOpen: () => void}): React.JSX.Element {
+  const {letter, name, retentionSeconds, onOpen} = props;
   const {issue, filedAt, unsubscribed} = letter;
+  const expiry = retentionSeconds != null ? ` · expires ${fmtDateNoYear(filedAt + retentionSeconds)}` : '';
   return (
     <Pressable style={styles.cell} onPress={onOpen}>
-      <Cover cover={issue.cover} width={CELL_W} height={COVER_H} />
-      <Text style={styles.caption} numberOfLines={1}>
+      <View style={styles.arCov}>
+        <Cover cover={issue.cover} width={CELL_W} height={COVER_H} size="sm" />
+      </View>
+      <Text style={styles.cellTitle} numberOfLines={1}>
         {name} · {issue.label}
       </Text>
-      <Text style={styles.cellDate}>{fmtDate(filedAt)}</Text>
-      {unsubscribed ? <Text style={styles.unsubFlag}>unsubscribed</Text> : null}
+      <Text style={styles.cellSub} numberOfLines={2}>
+        {fmtDate(issue.publishedAt)}
+        {expiry}
+        {unsubscribed ? (
+          <Text>
+            {' · '}
+            <Text style={styles.unsubFlag}>unsubscribed</Text>
+          </Text>
+        ) : null}
+      </Text>
     </Pressable>
   );
 }
@@ -367,56 +375,40 @@ function TombstoneCell(props: {tomb: Tombstone; name: string}): React.JSX.Elemen
     <View style={[styles.cell, styles.tombCell]}>
       <View style={styles.tombArt}>
         <Text style={styles.tombGlyph}>✉</Text>
-        <Text style={styles.tombTitle} numberOfLines={3}>
-          {tomb.title}
-        </Text>
+        <Text style={styles.tombTitle} numberOfLines={3}>{tomb.title}</Text>
       </View>
-      <Text style={styles.caption} numberOfLines={1}>
-        {name}
-      </Text>
-      <Text style={styles.cellDate}>expired {fmtDate(tomb.expiredAt)}</Text>
+      <Text style={styles.cellTitle} numberOfLines={1}>{name}</Text>
+      <Text style={styles.cellSub}>expired {fmtDateNoYear(tomb.expiredAt)}</Text>
     </View>
   );
 }
 
 /** One publication block in the Subscriptions tab. Subscribed → shows the UPDATES pace row. */
-function SubBlock(props: {
-  publication: Publication;
-  subscription: Subscription;
-  letterCount: number;
-  onSetSubscribed: (pubkey: string, subscribed: boolean) => void;
-  onSetPace: (pubkey: string, pace: Pace) => void;
-}): React.JSX.Element {
-  const {publication, subscription, letterCount, onSetSubscribed, onSetPace} = props;
+function SubBlock(props: {pub: ArchivePublication; onSetSubscribed: (pubkey: string, subscribed: boolean) => void; onSetPace: (pubkey: string, pace: Pace) => void}): React.JSX.Element {
+  const {pub, onSetSubscribed, onSetPace} = props;
+  const {publication, subscription, letterCount, sampleCover} = pub;
   const {pubkey, name, cadence, transports, spine} = publication;
   const {subscribed, pace} = subscription;
   return (
-    <View style={[styles.subBlock, !subscribed && styles.subBlockDim]}>
+    <View style={styles.subBlock}>
       <View style={styles.subRow}>
-        <View style={[styles.subThumb, {backgroundColor: spine ?? T.border}]} />
-        <View style={styles.subMeta}>
-          <Text style={styles.rowTitle} numberOfLines={1}>
-            {name}
-          </Text>
+        <View style={[styles.subCov, !subscribed && styles.dim]}>
+          {sampleCover ? <Cover cover={sampleCover} width={40} height={54} size="xs" /> : <View style={{flex: 1, backgroundColor: spine ?? T.border}} />}
+        </View>
+        <View style={[styles.subMeta, !subscribed && styles.dim]}>
+          <Text style={styles.subName} numberOfLines={1}>{name}</Text>
           <Text style={styles.rowSub} numberOfLines={1}>
-            publishes {cadence} · {transportsGlyph(transports)} · {letterCount} letters
+            publishes {cadence} · {transportChip(transports)} · {letterCount} letter{letterCount === 1 ? '' : 's'}
           </Text>
         </View>
-        <Switch
-          value={subscribed}
-          onValueChange={v => onSetSubscribed(pubkey, v)}
-          trackColor={{true: T.accent, false: T.border}}
-          thumbColor={T.text}
-        />
+        <Toggle value={subscribed} onValueChange={v => onSetSubscribed(pubkey, v)} label={name} />
       </View>
       {subscribed ? (
-        <View style={styles.paceRow}>
-          <CapsLabel>Updates</CapsLabel>
-          <View style={styles.paceChips}>
-            {PACE_OPTIONS.map(o => (
-              <Chip key={o.value} label={o.label} active={pace === o.value} onPress={() => onSetPace(pubkey, o.value)} />
-            ))}
-          </View>
+        <View style={styles.subPace}>
+          <CapsLabel style={styles.paceLbl}>Updates</CapsLabel>
+          {PACE_OPTIONS.map(o => (
+            <Chip key={o.value} small label={o.label} active={pace === o.value} onPress={() => onSetPace(pubkey, o.value)} />
+          ))}
         </View>
       ) : null}
     </View>
@@ -425,100 +417,76 @@ function SubBlock(props: {
 
 const styles = StyleSheet.create({
   panel: {flex: 1, backgroundColor: T.bg},
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingTop: 44,
-    paddingBottom: 12,
-    paddingHorizontal: H_PAD,
-  },
-  backBtn: {width: 32, height: 32, alignItems: 'center', justifyContent: 'center', marginLeft: -6},
-  backGlyph: {color: T.text, fontSize: 30, lineHeight: 32, marginTop: -4},
-  headerTitle: {color: T.text, fontSize: 18, fontFamily: FONT.serif, fontWeight: '600', flex: 1},
+  // .ar-hd
+  header: {flexDirection: 'row', alignItems: 'center', gap: 8, paddingTop: 44, paddingBottom: 8, paddingHorizontal: H_PAD},
+  backBtn: {width: 36, height: 36, alignItems: 'center', justifyContent: 'center', marginLeft: -8},
+  backGlyph: {color: T.textDim, fontSize: 26, lineHeight: 28, marginTop: -2},
+  headerTitle: {color: T.text, fontSize: 21, fontFamily: FONT.serif, fontWeight: '700'},
+  headerSub: {color: T.textFaint, fontSize: 11.5, marginTop: 1},
 
-  tabRow: {flexDirection: 'row', paddingHorizontal: H_PAD, gap: 8, marginBottom: 6},
-  tab: {
-    paddingHorizontal: 14,
-    paddingVertical: 7,
-    borderRadius: RADIUS.pill,
-    backgroundColor: T.surface,
-    borderWidth: 1,
-    borderColor: T.border,
-  },
-  tabActive: {backgroundColor: T.accentSoft, borderColor: T.accent},
-  tabText: {color: T.textDim, fontSize: 13, fontWeight: '600'},
+  // .ar-tabs — underline tabs
+  tabRow: {flexDirection: 'row', borderBottomWidth: 1, borderBottomColor: T.border},
+  tab: {flex: 1, alignItems: 'center', paddingTop: 11, paddingBottom: 0},
+  tabText: {color: T.textDim, fontSize: 14, fontWeight: '600', paddingBottom: 10},
   tabTextActive: {color: T.text},
+  tabUnderline: {height: 2.5, alignSelf: 'stretch', backgroundColor: 'transparent', marginBottom: -1},
+  tabUnderlineActive: {backgroundColor: T.accent},
 
-  scrollBody: {paddingHorizontal: H_PAD, paddingTop: 8, paddingBottom: 48},
-  section: {gap: 4},
+  scrollBody: {paddingHorizontal: H_PAD, paddingTop: 12, paddingBottom: 20},
 
-  filterRow: {gap: 8, paddingVertical: 8, paddingRight: H_PAD},
-  chip: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: RADIUS.chip,
-    backgroundColor: T.surface,
-    borderWidth: 1,
-    borderColor: T.border,
-  },
-  chipActive: {backgroundColor: T.accent, borderColor: T.accent},
-  chipText: {color: T.textDim, fontSize: 12, fontWeight: '500'},
-  chipTextActive: {color: '#ffffff'},
-  chipWrap: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8, marginBottom: 4},
-
+  // Letters filters + grid
+  filterRow: {gap: 8, paddingBottom: 4, paddingRight: H_PAD},
   grid: {flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between'},
-  cell: {width: CELL_W, marginBottom: 18},
-  caption: {color: T.text, fontSize: 12, fontWeight: '600', marginTop: 8},
-  cellDate: {color: T.textFaint, fontSize: 11, marginTop: 2, fontFamily: FONT.mono},
-  unsubFlag: {color: T.warning, fontSize: 11, marginTop: 2, fontWeight: '600'},
+  cell: {width: CELL_W, marginBottom: 14},
+  arCov: {width: CELL_W, height: COVER_H, borderRadius: 10, overflow: 'hidden', borderWidth: 1, borderColor: T.border, shadowColor: '#000', shadowOpacity: 0.35, shadowRadius: 10, shadowOffset: {width: 0, height: 8}, elevation: 6},
+  cellTitle: {color: T.text, fontSize: 12.5, fontWeight: '600', marginTop: 8},
+  cellSub: {color: T.textFaint, fontSize: 11.5, marginTop: 2},
+  unsubFlag: {color: T.warning},
 
-  tombCell: {opacity: 0.55},
-  tombArt: {
-    width: CELL_W,
-    height: COVER_H,
-    borderRadius: 10,
-    backgroundColor: T.surfaceAlt,
-    borderWidth: 1,
-    borderColor: T.borderLight,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 12,
-  },
+  tombCell: {},
+  tombArt: {width: CELL_W, height: COVER_H, borderRadius: 10, backgroundColor: T.surfaceAlt, borderWidth: 1, borderColor: T.borderLight, alignItems: 'center', justifyContent: 'center', padding: 12, opacity: 0.7},
   tombGlyph: {color: T.textFaint, fontSize: 26, marginBottom: 8},
   tombTitle: {color: T.textDim, fontSize: 13, fontFamily: FONT.serif, textAlign: 'center'},
 
-  subBlock: {
-    paddingVertical: 14,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: T.border,
-  },
-  subBlockDim: {opacity: 0.45},
-  subRow: {flexDirection: 'row', alignItems: 'center'},
-  subThumb: {width: 40, height: 54, borderRadius: 6, marginRight: 12},
-  subMeta: {flex: 1, paddingRight: 12},
-  paceRow: {marginTop: 12, marginLeft: 53},
-  paceChips: {flexDirection: 'row', gap: 8, marginTop: 6},
+  // .ar-none / .ar-note
+  arNone: {paddingVertical: 40, textAlign: 'center', fontSize: 13.5, color: T.textFaint},
+  arNote: {marginTop: 20, fontSize: 11.5, color: T.textFaint, lineHeight: 11.5 * 1.55, textAlign: 'center', paddingHorizontal: 12},
 
-  toggleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: 14,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: T.border,
-  },
-  toggleText: {flex: 1, paddingRight: 12},
-  rowTitle: {color: T.text, fontSize: 15, fontWeight: '600'},
-  rowSub: {color: T.textDim, fontSize: 12, marginTop: 4, lineHeight: 17},
+  // Subscriptions
+  subBlock: {borderBottomWidth: 1, borderBottomColor: T.border},
+  subRow: {flexDirection: 'row', alignItems: 'center', gap: 13, paddingVertical: 13},
+  subCov: {width: 40, height: 54, borderRadius: 6, overflow: 'hidden', borderWidth: 1, borderColor: T.border},
+  subMeta: {flex: 1},
+  subName: {color: T.text, fontSize: 14.5, fontWeight: '600'},
+  // .sub-b b (settings toggle rows) = 14.5; .set-b b (Keep-downloads label) = 14.
+  toggleTitle: {color: T.text, fontSize: 14.5, fontWeight: '600'},
+  rowTitle: {color: T.text, fontSize: 14, fontWeight: '600'},
+  rowSub: {color: T.textFaint, fontSize: 12, marginTop: 3, lineHeight: 17},
+  // .set-b i = 11.5 / lh 1.5 (the Keep-downloads description)
+  setBDesc: {color: T.textFaint, fontSize: 11.5, marginTop: 3, lineHeight: 11.5 * 1.5},
+  rowDivider: {borderBottomWidth: 1, borderBottomColor: T.border},
+  dim: {opacity: 0.45},
+  subPace: {flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 7, paddingBottom: 13, paddingLeft: 53},
+  paceLbl: {marginTop: 0, marginBottom: 0, marginRight: 3, fontSize: 9.5, letterSpacing: 9.5 * 0.14},
 
-  capsLabel: {
-    color: T.textFaint,
-    fontSize: 10,
-    letterSpacing: 1.5,
-    textTransform: 'uppercase',
-    fontFamily: FONT.mono,
-    marginTop: 18,
-    marginBottom: 2,
-  },
-  footnote: {color: T.textFaint, fontSize: 11, marginTop: 22, fontFamily: FONT.mono, lineHeight: 16},
-  emptyNote: {color: T.textDim, fontSize: 13, paddingVertical: 24, textAlign: 'center'},
+  // Settings
+  setGrp: {paddingBottom: 16, borderBottomWidth: 1, borderBottomColor: T.border},
+  setGrpLast: {borderBottomWidth: 0}, // .set-grp:last-of-type has no bottom border
+  setB: {marginTop: 4},
+  seg: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10, marginBottom: 6},
+
+  // .set-lbl / .sub-pace .pl — no font-family in the prototype (default UI sans), 700
+  capsLabel: {color: T.textFaint, fontSize: 10.5, letterSpacing: 10.5 * 0.16, textTransform: 'uppercase', fontWeight: '700', marginTop: 14, marginBottom: 10},
+
+  // Chips
+  chip: {paddingHorizontal: 13, paddingVertical: 5, borderRadius: RADIUS.chip, backgroundColor: T.surface, borderWidth: 1, borderColor: T.border},
+  chipSmall: {paddingHorizontal: 11, paddingVertical: 4},
+  chipActive: {backgroundColor: T.accentSoft, borderColor: T.accent},
+  chipText: {color: T.textDim, fontSize: 13.5, fontWeight: '500'},
+  chipTextSmall: {fontSize: 12},
+  chipTextActive: {color: '#fff'},
+
+  // .switch
+  switch: {width: 46, height: 27, borderRadius: 999, padding: 2.5, justifyContent: 'center'},
+  switchThumb: {width: 22, height: 22, borderRadius: 11, backgroundColor: '#fff'},
 });

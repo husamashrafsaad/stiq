@@ -47,6 +47,9 @@ import {DraftsScreen} from '../../feed/components/DraftsScreen';
 import {limitsFromRules} from '../../feed/editorRules';
 import {searchFeed} from '../../feed/search';
 import {SearchTimeButton} from '../../ui/SearchTimeButton';
+import {Seal} from '../../newsstand/ui/Seal';
+import {Doormat} from '../../newsstand/ui/Doormat';
+import type {Cover as NewsstandCover} from '../../newsstand/types';
 import {TimeFrameSheet} from '../../ui/TimeFrameSheet';
 import {ALL_TIME, filterByTime, selectionToRange, type TimeSelection} from '../../ui/timeframe';
 import {ThreadView} from '../../feed/components/ThreadView';
@@ -373,6 +376,22 @@ export interface MainScreenProps {
   onSetNotificationPrefs?: (prefs: NotificationPrefs) => void;
   /** Clears the bell's unread dot by recording "now" as the last-opened timestamp. */
   onNotificationsOpened?: () => void;
+
+  // ── Newsstand entry (NEWSSTAND_ARCHITECTURE.md §6; handoff §3) ──
+  // The entry lives INSIDE the community feed, not as a floating FAB: a header Seal icon (later
+  // visits) and an inline Doormat card in the feed list (first visit with letters waiting).
+  /** Whether the newsstand entry is wired (a newsstand store + open handler exist). */
+  newsstandEnabled?: boolean;
+  /** Open the newsstand — the header Seal / feed Doormat tap. */
+  onOpenNewsstand?: () => void;
+  /** Pending-letter count — drives the Seal badge / Doormat count (0 hides the badge). */
+  newsstandPendingCount?: number;
+  /** Whether the stand has been visited — before it (with letters) the feed shows the Doormat; after, the Seal. */
+  newsstandVisited?: boolean;
+  /** Up to 3 newest pending covers for the Doormat's fanned minis. */
+  newsstandTopCovers?: NewsstandCover[];
+  /** Device-local hour for the Doormat's time-aware title. */
+  newsstandHour?: number;
 }
 
 export function MainScreen({
@@ -522,6 +541,12 @@ export function MainScreen({
   onGetNotificationPrefs,
   onSetNotificationPrefs,
   onNotificationsOpened,
+  newsstandEnabled,
+  onOpenNewsstand,
+  newsstandPendingCount = 0,
+  newsstandVisited,
+  newsstandTopCovers,
+  newsstandHour,
 }: MainScreenProps): React.JSX.Element {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [keyBackupOpen, setKeyBackupOpen] = useState(false);
@@ -1356,10 +1381,25 @@ export function MainScreen({
     </ScrollView>
   );
 
+  // Newsstand entry state (handoff §3): the Doormat is an inline feed row shown on the first visit
+  // while letters wait; otherwise the header Seal is the entry. Both live on the feed tab only.
+  const nsEnabled = !!newsstandEnabled && !!onOpenNewsstand;
+  const showDoormat = nsEnabled && tab === 'feed' && !newsstandVisited && newsstandPendingCount > 0;
+  const showSeal = nsEnabled && tab === 'feed' && !showDoormat;
+
   const feedChrome = !onFeedTab ? null : (
     <View style={styles.chromeWrapper}>
       {/* Sort + tag filter row — redesigned "Quiet" bar (drives the feed's persisted sort) */}
       {renderQuietBar(['hot', 'new'], sort, changeSort)}
+      {/* Doormat (#doormat-slot) — inline first-visit newsstand entry, above the composer */}
+      {showDoormat && onOpenNewsstand && (
+        <Doormat
+          covers={newsstandTopCovers ?? []}
+          count={newsstandPendingCount}
+          hour={newsstandHour ?? 12}
+          onPress={onOpenNewsstand}
+        />
+      )}
       {/* Inline composer (pinned) — opens the full composer on tap */}
       <Pressable style={styles.composer} onPress={startNewPost}>
         <GradientAvatar gradient={myGradient} seed={currentUserPubkey ?? ''} size={30} />
@@ -1559,6 +1599,9 @@ export function MainScreen({
                 onPress={() => setSearchActive(true)}>
                 <View><Icon name="🔍" size={17}/></View>
               </Pressable>
+            )}
+            {showSeal && onOpenNewsstand && (
+              <Seal count={newsstandPendingCount} onPress={onOpenNewsstand} />
             )}
             {currentUserPubkey && (
               <Pressable

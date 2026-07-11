@@ -51,9 +51,14 @@ export function DetailsSheet(props: DetailsSheetProps): React.JSX.Element {
   // The Modal is ALWAYS mounted and shown by toggling `visible` — a mount-to-show Modal
   // ({cond && <Modal visible>}) silently fails to appear on Android RN 0.76 (audit M5; the same
   // stiq-log-detailsheet-modal-not-showing fix). The sheet body renders only when a slot is present.
-  const transportChip = slot && (slot.issue.transport === 'onion' || slot.issue.transport === 'both') ? '🧅' : '🌐';
+  // Prototype sheetHTML: `{transportChip(issuer)}` renders "🧅 onion" / "🌐 clearnet" (with the word).
+  const onion = !!slot && (slot.issue.transport === 'onion' || slot.issue.transport === 'both');
+  const transportChip = onion ? '🧅 onion' : '🌐 clearnet';
+  // Prototype relay descriptor: onion issuers read "via N relays · obfs4"; clearnet "via N relays".
+  const relayLine = (relayCount === 1 ? 'via 1 relay' : `via ${relayCount} relays`) + (onion ? ' · obfs4' : '');
   const shortNpub = slot ? `${slot.issue.issuer.slice(0, 8)}…${slot.issue.issuer.slice(-4)}` : '';
-  const about = slot?.issue.about;
+  // aboutFor(iss) = iss.about || [dek] — the "From {name}" block ALWAYS shows at least one paragraph.
+  const aboutParas = slot ? (slot.issue.about && slot.issue.about.length > 0 ? slot.issue.about : slot.issue.dek ? [slot.issue.dek] : []) : [];
 
   return (
     <Modal visible={!!slot} transparent animationType="slide" statusBarTranslucent onRequestClose={onClose}>
@@ -70,17 +75,25 @@ export function DetailsSheet(props: DetailsSheetProps): React.JSX.Element {
 
               <Text style={styles.title}>{slot.issue.title}</Text>
 
+              {/* sheetHTML meta: faint `·` dots between segments; the transport·relay join is a plain dot. */}
               <Text style={styles.meta}>
-                {`${slot.issue.label} · ${formatDate(slot.issue.publishedAt)} · ${transportChip} · via ${relayCount} relays · ${slot.issue.tag ?? ''} · `}
+                {slot.issue.label}
+                <Text style={styles.dot}> · </Text>
+                {formatDate(slot.issue.publishedAt)}
+                <Text style={styles.dot}> · </Text>
+                {transportChip} · {relayLine}
+                <Text style={styles.dot}> · </Text>
+                {slot.issue.tag ?? ''}
+                <Text style={styles.dot}> · </Text>
                 <Text style={styles.ok}>✓</Text>
                 {' '}
                 <Text style={styles.mono}>{shortNpub}</Text>
               </Text>
 
-              {!!about && about.length > 0 && (
+              {aboutParas.length > 0 && (
                 <View style={styles.about}>
                   <Text style={styles.aboutLbl}>From {slot.publication.name}</Text>
-                  {about.map((para, i) => (
+                  {aboutParas.map((para, i) => (
                     <Text key={i} style={[styles.aboutP, i > 0 && styles.aboutPGap]}>{para}</Text>
                   ))}
                 </View>
@@ -130,10 +143,12 @@ const styles = StyleSheet.create({
   grab: {width: 38, height: 4.5, borderRadius: 3, backgroundColor: 'rgba(255,255,255,0.35)', alignSelf: 'center', marginBottom: 16},
   scroll: {flexShrink: 1},
   orgRow: {flexDirection: 'row', justifyContent: 'space-between', alignItems: 'baseline'},
-  org: {flexShrink: 1, fontFamily: FONT.mono, fontSize: 11, fontWeight: '700', letterSpacing: 2, textTransform: 'uppercase', color: T.textDim},
+  // .sh-org has no font-family in the prototype → default UI sans, 700.
+  org: {flexShrink: 1, fontSize: 11, fontWeight: '700', letterSpacing: 2, textTransform: 'uppercase', color: T.textDim},
   pos: {marginLeft: 8, fontSize: 11, color: T.textFaint},
   title: {fontFamily: FONT.serif, fontSize: 21, fontWeight: '700', color: '#ffffff', marginTop: 5},
   meta: {marginTop: 9, fontSize: 11.5, lineHeight: 20, color: T.textDim},
+  dot: {color: T.textFaint},
   ok: {color: T.success, fontWeight: '600'},
   mono: {fontFamily: FONT.mono, fontSize: 10.5},
   about: {marginTop: 13, paddingTop: 13, borderTopWidth: 1, borderTopColor: 'rgba(255,255,255,0.09)'},
