@@ -466,7 +466,9 @@ With the flag off, `seededBridgesFor` returns `[]` and `resolveBridges` output i
 | **T12-S7** | one APK `TRUST_RELAY_REJECT_CODES=true` | **clients-first:** ship client (relay still v2) → then deploy relay `RejectCodesVersion=3` | pre-flip prose unchanged; post-flip calm text + correct retry/terminal; no `[code]`/`blocked:` leak | `TRUST_RELAY_REJECT_CODES=true` (default-ON kill-switch) |
 | **T14-S6** | A `COMMUNITY_SEEDED_BRIDGES=false`, B `=true` | organizer POSTs seeded webtunnel line + new join code | Snowflake+WebTunnel connect; reach→Snowflake; seeded WebTunnel bootstraps sans moat | `COMMUNITY_SEEDED_BRIDGES=false` |
 
-**Before committing anything:** confirm `client/src/config.ts` has all four flags at their committed defaults
-above (T12's `TRUST_RELAY_REJECT_CODES` is default `true`; the other three default `false`). The `[T4-METRIC]`
-marker is `__DEV__`-gated and may stay. Record the T4 before/after timing table and the T12/T14 pass
-observations, and hand them to the reviewer.
+**Before committing anything:** confirm `client/src/config.ts` has all five flags at their committed defaults
+above (T12's `TRUST_RELAY_REJECT_CODES` is default `true`; `GUIDED_AUTO_LADDER`, `TOR_DORMANCY`, `T4_METRIC`,
+`COMMUNITY_SEEDED_BRIDGES` default `false`). The `[T4-METRIC]` marker is gated on the **`T4_METRIC`** config
+flag (committed default OFF) — NOT `__DEV__` (the `bundleInDebug=true` debug APK bundles with `--dev false`, so
+`__DEV__` is false on-device and a `__DEV__` gate would be dead-code-eliminated). Record the T4 before/after
+timing table and the T12/T14 pass observations, and hand them to the reviewer.
