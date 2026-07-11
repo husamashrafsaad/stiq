@@ -11,7 +11,7 @@
  * RelayClient supplies `publish` + cache updates. Here those native pieces are absent, so
  * the app resolves to onboarding — driven by real logic (see AppRuntime tests).
  */
-import React, {useCallback, useEffect, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Alert, AppState, DeviceEventEmitter, Linking, NativeModules, PermissionsAndroid, Platform, Pressable, SafeAreaView, StyleSheet, Text, View} from 'react-native';
 
 // Ask Tor for fresh circuits. Onion rendezvous circuits are per-circuit flaky on a throttling
@@ -47,6 +47,8 @@ import {InMemoryEventStore, PersistentEventStore, SwappableEventStore, type Even
 import {createEncryptedEventStore} from './src/nostr/sqliteFactory';
 import {createSecureStorage} from './src/keys';
 import type {SecureStorage} from './src/keys/keystore';
+import {NewsstandStore} from './src/newsstand/store';
+import {selectStand} from './src/newsstand/standSelection';
 import type {RelayClientOptions} from './src/nostr/RelayClient';
 import {MirrorSet} from './src/nostr/MirrorSet';
 import type {ReqFilter} from './src/nostr/protocol';
@@ -128,7 +130,7 @@ let notifee: any = null;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let NotifeeEventType: any = null;
 try {
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
+
   const notifeeModule = require('@notifee/react-native');
   notifee = notifeeModule.default;
   NotifeeEventType = notifeeModule.EventType;
@@ -253,6 +255,63 @@ function App(): React.JSX.Element {
   // True while "Join another community" is running the onboarding flow in ADD mode over the live
   // app (the user is already enrolled; this is additive — a new identity slot + community).
   const [addCommunityMode, setAddCommunityMode] = useState(false);
+  // Newsstand (NEWSSTAND_ARCHITECTURE.md §6): a hardware-backed, community-independent store plus the
+  // two boot flags read from its prefs. `readerOnly` lets an un-enrolled user browse the newsstand
+  // (deniability surface); `nsMode` boots an enrolled user into it instead of the feed. Both are
+  // boot-surface only — they never create a second data path.
+  const newsstandStorage = useMemo<SecureStorage | undefined>(() => tryCreateSecureStorage() ?? undefined, []);
+  // Persisted reader-only flag, mirrored into React state.
+  const [readerOnly, setReaderOnly] = useState(false);
+  // Transient session nav for enrolled users: whether the newsstand is currently showing (seeded
+  // from the persisted Newsstand-Mode pref at boot; toggled by the feed seal / exit-to-feed / the
+  // live Newsstand-Mode toggle).
+  const [newsstandActive, setNewsstandActive] = useState(false);
+  // Pending-letter count for the feed seal badge — computed locally (no fetch) via selectStand.
+  const [newsstandPendingCount, setNewsstandPendingCount] = useState(0);
+
+  const refreshNewsstandState = useCallback(async () => {
+    if (!newsstandStorage) {return;}
+    const nsStore = new NewsstandStore(newsstandStorage);
+    const [ro, publications, subscriptions, issues, read] = await Promise.all([
+      nsStore.readerOnly(),
+      nsStore.publications(),
+      nsStore.subscriptions(),
+      nsStore.issues(),
+      nsStore.readSet(),
+    ]);
+    setReaderOnly(ro);
+    setNewsstandPendingCount(
+      selectStand({publications, subscriptions, issues, read, now: Math.floor(Date.now() / 1000)}).length,
+    );
+  }, [newsstandStorage]);
+
+  useEffect(() => {
+    if (!newsstandStorage) {return;}
+    let alive = true;
+    void (async () => {
+      const prefs = await new NewsstandStore(newsstandStorage).prefs();
+      if (alive) {setNewsstandActive(prefs.nsMode);} // seed transient nav from the boot pref
+      if (alive) {await refreshNewsstandState();}
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [newsstandStorage, refreshNewsstandState]);
+
+  const onBrowseNewsstand = useCallback(() => {
+    setReaderOnly(true);
+    if (newsstandStorage) {void new NewsstandStore(newsstandStorage).setReaderOnly(true);}
+  }, [newsstandStorage]);
+  const onOpenNewsstand = useCallback(() => setNewsstandActive(true), []);
+  const onExitNewsstand = useCallback(() => {
+    setNewsstandActive(false);
+    void refreshNewsstandState();
+  }, [refreshNewsstandState]);
+  // Live Newsstand-Mode toggle (from Archive settings): OFF returns to the feed immediately, ON stays
+  // in the newsstand (handoff §8). Persistence is handled inside NewsstandScreen's setPrefs.
+  const onNewsstandNsModeChange = useCallback((on: boolean) => {
+    setNewsstandActive(on);
+  }, []);
   const runtimeRef = useRef<AppRuntime | null>(null);
   // Mirrors setup()'s local `relay` variable (a RelayClient instance, reassigned deep inside that
   // async closure on connect/disconnect/community-switch/teardown) so the render body can reach the
@@ -511,7 +570,7 @@ function App(): React.JSX.Element {
     // 'reach' are always censored; 'custom' counts unless the user pinned plain direct Tor.
     const frontedBridgeFetch = (): boolean => {
       const prefs = getTorConnectionPrefs();
-      if (prefs.mode === 'bridges' || prefs.mode === 'reach') return true;
+      if (prefs.mode === 'bridges' || prefs.mode === 'reach') {return true;}
       if (prefs.mode === 'custom') {
         return (prefs.preferredTransport ?? inferCustomTransport(prefs)) !== 'direct';
       }
@@ -522,8 +581,8 @@ function App(): React.JSX.Element {
     // later cold fallback doesn't pay the moat round-trip. Runs in the background.
     let bridgePrimeInFlight: Promise<void> | null = null;
     const primeFreshBridges = async (): Promise<void> => {
-      if (freshBridgesRef.current.length > 0) return;
-      if (bridgePrimeInFlight) return bridgePrimeInFlight;
+      if (freshBridgesRef.current.length > 0) {return;}
+      if (bridgePrimeInFlight) {return bridgePrimeInFlight;}
 
       bridgePrimeInFlight = (async () => {
         const cached = secureStorage
@@ -925,7 +984,7 @@ function App(): React.JSX.Element {
     // Handle deep links that launched the app cold. This is the racy path (bug): getInitialURL()'s
     // native round-trip routinely resolves before runtime.init() does, so this must go through the
     // same queue rather than calling handleDeepLink directly.
-    void Linking.getInitialURL().then(url => { if (url) deliverDeepLink(url); });
+    void Linking.getInitialURL().then(url => { if (url) {deliverDeepLink(url);} });
 
     // AppState: schedule the WorkManager periodic sync when we go to background; cancel it
     // when we return to foreground (the live connection loop handles sync there). Jittered
@@ -1022,7 +1081,7 @@ function App(): React.JSX.Element {
       // never mixes their feeds/DMs. The runtime opens the active community's store on init() and
       // swaps to the target's on every switch. RAM-only on a build without secure storage.
       const makeStore = async (cid: string | null): Promise<EventStore> => {
-        if (!secureStorage) return new InMemoryEventStore();
+        if (!secureStorage) {return new InMemoryEventStore();}
         return (
           (await createEncryptedEventStore(secureStorage, cid ?? undefined)) ??
           (await PersistentEventStore.create(secureStorage, cid ?? undefined))
@@ -1431,16 +1490,16 @@ function App(): React.JSX.Element {
       // Draw a batch; `force` skips the watermark (the on-demand path, when the wallet is truly empty).
       // Resolves true when ≥1 token landed. Best-effort — never throws.
       const drawTokens = (force: boolean): Promise<boolean> => {
-        if (drawInFlight) return drawInFlight;
+        if (drawInFlight) {return drawInFlight;}
         drawInFlight = (async (): Promise<boolean> => {
           try {
             // Snapshot the target relay up front: a community switch mid-draw must NOT redirect this
             // draw's retries to the new relay (the connect factory below would otherwise read the
             // mutated activeRelayUrl and send this community's request to the wrong onion).
             const relayUrl = activeRelayUrl;
-            if (getActiveCommunityKey() == null || !relayUrl) return false;
-            if (!force && (await runtime.walletBalance()) >= WALLET_LOW_WATERMARK) return false;
-            if (!(await waitForTor(60_000))) return false;
+            if (getActiveCommunityKey() == null || !relayUrl) {return false;}
+            if (!force && (await runtime.walletBalance()) >= WALLET_LOW_WATERMARK) {return false;}
+            if (!(await waitForTor(60_000))) {return false;}
             // runTokenDraw owns the socket lifecycle now: it opens a FRESH dedicated Tor socket per
             // attempt and retries (reusing one signed request + reply key), so a response lost over a
             // flaky circuit is recovered from the relay's stored copy instead of re-drawing — which
@@ -1480,7 +1539,7 @@ function App(): React.JSX.Element {
           // No community key / no relay: nothing to stock. Otherwise reschedule while still low.
           if (getActiveCommunityKey() == null || !activeRelayUrl) { proactiveRetries = 0; return; }
           if ((await runtime.walletBalance()) >= WALLET_LOW_WATERMARK) { proactiveRetries = 0; return; }
-          if (proactiveRetries >= MAX_PROACTIVE_RETRIES) return; // give up until next connect/foreground
+          if (proactiveRetries >= MAX_PROACTIVE_RETRIES) {return;} // give up until next connect/foreground
           proactiveRetries += 1;
           clearProactiveTimer();
           proactiveTimer = setTimeout(() => { proactiveTimer = null; maybeDrawTokens(); }, PROACTIVE_RETRY_MS);
@@ -1496,7 +1555,7 @@ function App(): React.JSX.Element {
       // switch can't redirect the unlock to the wrong onion. Inert today — nothing is ever locked.
       unlockContentRef.current = (epoch: number): Promise<boolean> => {
         const relayUrl = activeRelayUrl;
-        if (getActiveCommunityKey() == null || !relayUrl) return Promise.resolve(false);
+        if (getActiveCommunityKey() == null || !relayUrl) {return Promise.resolve(false);}
         const connect = (): ReturnType<typeof createTorRelaySocket> =>
           createTorRelaySocket(manager, relayUrl);
         return runtime.unlockContentEpoch(connect, epoch).then(r => r.ok).catch(() => false);
@@ -1853,7 +1912,7 @@ function App(): React.JSX.Element {
         const handleNotifeePress = ({type, detail}: {type: number; detail?: {notification?: {data?: unknown}}}): void => {
           if (NotifeeEventType && type === NotifeeEventType.PRESS) {
             const t = decodeNavTarget(detail?.notification?.data);
-            if (t) setPendingNav(t);
+            if (t) {setPendingNav(t);}
           }
         };
         cleanups.push(notifee.onForegroundEvent(handleNotifeePress));
@@ -1866,7 +1925,7 @@ function App(): React.JSX.Element {
         // hydration genuinely completes (see attemptInit()'s finally handler below), never before.
         void notifee.getInitialNotification?.().then((init: {notification?: {data?: unknown}} | null) => {
           const t = decodeNavTarget(init?.notification?.data);
-          if (t) pendingColdNav = t;
+          if (t) {pendingColdNav = t;}
         });
       }
 
@@ -1900,7 +1959,7 @@ function App(): React.JSX.Element {
         // below clears only ITS OWN timer — never a newer attempt's still-pending one. `currentInitTimer`
         // is still updated for the effect's unmount cleanup, which always wants the latest attempt's timer.
         const myTimer = setTimeout(() => {
-          if (!isCurrentInitAttempt(attempt, initAttempt, disposed)) return;
+          if (!isCurrentInitAttempt(attempt, initAttempt, disposed)) {return;}
           setInitTimedOut(true);
           setHydrated(true);
         }, INIT_TIMEOUT_MS);
@@ -1911,7 +1970,7 @@ function App(): React.JSX.Element {
           .catch(e => log.error('init', e))
           .finally(() => {
             clearTimeout(myTimer);
-            if (!isCurrentInitAttempt(attempt, initAttempt, disposed)) return;
+            if (!isCurrentInitAttempt(attempt, initAttempt, disposed)) {return;}
             // The runtime is genuinely ready now — replay any deep link that arrived while it
             // wasn't (bug 2; see deliverDeepLink above).
             initComplete = true;
@@ -1970,7 +2029,7 @@ function App(): React.JSX.Element {
   // communities' relays aren't reached back-to-back on the same circuit.
   const handleSwitchCommunity = useCallback(async (id: string): Promise<void> => {
     const runtime = runtimeRef.current;
-    if (!runtime) return;
+    if (!runtime) {return;}
     await runtime.switchCommunity(id);
     requestNewTorCircuit();
     const newUrl = await runtime.activeRelayUrl(RELAY_ONION_WS);
@@ -1985,7 +2044,7 @@ function App(): React.JSX.Element {
   // fresh Tor circuit + reconnect to its community's relay (same path as the community switcher).
   const handleSwitchIdentity = useCallback(async (slotId: string): Promise<void> => {
     const runtime = runtimeRef.current;
-    if (!runtime) return;
+    if (!runtime) {return;}
     await runtime.switchIdentity(slotId);
     requestNewTorCircuit();
     const newUrl = await runtime.activeRelayUrl(RELAY_ONION_WS);
@@ -1997,11 +2056,11 @@ function App(): React.JSX.Element {
   // now active (or nothing, if that was the last one).
   const handleRemoveCommunity = useCallback(async (id: string): Promise<void> => {
     const runtime = runtimeRef.current;
-    if (!runtime) return;
+    if (!runtime) {return;}
     await runtime.removeCommunity(id);
     requestNewTorCircuit();
     const newUrl = await runtime.activeRelayUrl('');
-    if (newUrl) reconnectActiveRelayRef.current?.(newUrl);
+    if (newUrl) {reconnectActiveRelayRef.current?.(newUrl);}
   }, []);
 
   // Leave a single IDENTITY (key-ring slot): wipes just that identity; the runtime switches to
@@ -2009,11 +2068,11 @@ function App(): React.JSX.Element {
   // identity in it. Then reconnect to whatever's now active.
   const handleRemoveIdentity = useCallback(async (slotId: string): Promise<void> => {
     const runtime = runtimeRef.current;
-    if (!runtime) return;
+    if (!runtime) {return;}
     await runtime.removeIdentity(slotId);
     requestNewTorCircuit();
     const newUrl = await runtime.activeRelayUrl('');
-    if (newUrl) forceRelayReconnectRef.current?.(newUrl);
+    if (newUrl) {forceRelayReconnectRef.current?.(newUrl);}
   }, []);
 
   // "Join another community" — run onboarding again in ADD mode, over the live app. It mints a new
@@ -2029,7 +2088,7 @@ function App(): React.JSX.Element {
   // a failure after the runtime's transparent top-up reads as a transient connectivity hiccup —
   // NEVER a "draw more tokens" prompt. No-op when the runtime isn't ready (undefined promise).
   const runWrite = useCallback((p: Promise<unknown> | null | undefined): void => {
-    if (!p) return;
+    if (!p) {return;}
     void p.catch((e: unknown) => {
       const offlineish = e instanceof Error && e.name === 'BlindTokensExhausted';
       Alert.alert(
@@ -2068,6 +2127,19 @@ function App(): React.JSX.Element {
       enrolled={snapshot.enrolled}
       lock={snapshot.lock}
       pinEnabled={snapshot.pinEnabled}
+      readerOnly={readerOnly}
+      nsMode={newsstandActive}
+      newsstandStorage={newsstandStorage}
+      newsstandJoined={snapshot.enrolled}
+      newsstandPendingCount={newsstandPendingCount}
+      onOpenNewsstand={onOpenNewsstand}
+      onBrowseNewsstand={onBrowseNewsstand}
+      onExitNewsstandToFeed={onExitNewsstand}
+      onNewsstandNsModeChange={onNewsstandNsModeChange}
+      onRegisterFromNewsstand={() => {
+        setReaderOnly(false);
+        if (newsstandStorage) {void new NewsstandStore(newsstandStorage).setReaderOnly(false);}
+      }}
       connection={connection}
       torBootstrap={torBootstrap}
       onRetryTor={() => applyTorPrefsRef.current?.()}
@@ -2085,11 +2157,11 @@ function App(): React.JSX.Element {
       onModeratorLogAuthor={(pubkey, includePast) => {
         void (async () => {
           const r = runtimeRef.current;
-          if (!r) return;
+          if (!r) {return;}
           await r.moderatorLogUser(pubkey);
           if (includePast) {
             const ids = r.getAuthorEventIds(pubkey);
-            if (ids.length) await r.moderatorLogBatch(ids, pubkey);
+            if (ids.length) {await r.moderatorLogBatch(ids, pubkey);}
           }
         })();
       }}
@@ -2135,7 +2207,7 @@ function App(): React.JSX.Element {
       onVerifyPin={async pin => (await runtimeRef.current?.verifyPin(pin)) ?? false}
       onExportPrivkey={async () => {
         const rt = runtimeRef.current;
-        if (!rt) throw new Error('app not ready');
+        if (!rt) {throw new Error('app not ready');}
         return rt.exportPrivkey();
       }}
       onWipe={() => { void runtimeRef.current?.wipeAllData(); }}
@@ -2287,23 +2359,23 @@ function App(): React.JSX.Element {
       onGetGuide={() => runtimeRef.current?.getGuide() ?? null}
       onGetAnnouncement={() => {
         const ann = runtimeRef.current?.getCommunityConfig()?.announcement;
-        if (!ann) return null;
-        if (ann.until && ann.until <= Math.floor(Date.now() / 1000)) return null;
+        if (!ann) {return null;}
+        if (ann.until && ann.until <= Math.floor(Date.now() / 1000)) {return null;}
         return ann;
       }}
       onGetModLog={() => runtimeRef.current?.getModLog() ?? []}
       onGetLogPost={targetId => runtimeRef.current?.getLogPost(targetId) ?? {item: null, thread: []}}
       onGetPostItem={id => runtimeRef.current?.feedItemFor(id) ?? null}
       onModeratePost={(postId, authorPubkey, action) => {
-        if (action === 'hideUser') setPendingBan({pubkey: authorPubkey});
-        else setPendingRemoval({kind: 'post', targetId: postId, authorPubkey});
+        if (action === 'hideUser') {setPendingBan({pubkey: authorPubkey});}
+        else {setPendingRemoval({kind: 'post', targetId: postId, authorPubkey});}
       }}
       onChannelOwnerHide={(targetId, authorPubkey) => {
         setPendingRemoval({kind: 'channel', targetId, authorPubkey});
       }}
       onModerationRestore={(targetId, targetType, authorPubkey) => {
-        if (targetType === 'user') void runtimeRef.current?.moderatorUnhideUser(targetId);
-        else void runtimeRef.current?.moderatorRestore(targetId, authorPubkey);
+        if (targetType === 'user') {void runtimeRef.current?.moderatorUnhideUser(targetId);}
+        else {void runtimeRef.current?.moderatorRestore(targetId, authorPubkey);}
       }}
       onModeratorLock={(postId, authorPubkey, lock) => {
         void runtimeRef.current?.moderatorLockThread(postId, lock, authorPubkey);
@@ -2373,8 +2445,8 @@ function App(): React.JSX.Element {
         // Manage-data sheet: the UI computes olderThanSeconds from the chosen preset (undefined =
         // everything cached). Each type is deleted independently and only the event path is dated —
         // rendered media is a small in-memory cache, so it is always cleared whole when selected.
-        if (media) runtimeRef.current?.clearRenderedMedia();
-        if (events) runtimeRef.current?.clearCachedEvents({olderThanSeconds});
+        if (media) {runtimeRef.current?.clearRenderedMedia();}
+        if (events) {runtimeRef.current?.clearCachedEvents({olderThanSeconds});}
       }}
       onGetConnectionPrefs={() => runtimeRef.current?.getTorConnectionPrefs() ?? DEFAULT_TOR_PREFS}
       onApplyConnectionPrefs={prefs => {
@@ -2390,7 +2462,7 @@ function App(): React.JSX.Element {
       onConfirm={(reasonId, note) => {
         const p = pendingRemoval;
         setPendingRemoval(null);
-        if (!p) return;
+        if (!p) {return;}
         if (p.kind === 'channel') {
           void runtimeRef.current?.channelOwnerHide(p.targetId, p.authorPubkey, reasonId, note);
         } else {
@@ -2408,7 +2480,7 @@ function App(): React.JSX.Element {
       onConfirm={(reasonId, note) => {
         const r = pendingReport;
         setPendingReport(null);
-        if (r) void runtimeRef.current?.reportPost(r.postId, r.authorPubkey, reasonId, note);
+        if (r) {void runtimeRef.current?.reportPost(r.postId, r.authorPubkey, reasonId, note);}
       }}
     />
     <BanSheet
@@ -2417,7 +2489,7 @@ function App(): React.JSX.Element {
       onConfirm={(message, untilSec) => {
         const b = pendingBan;
         setPendingBan(null);
-        if (b) void runtimeRef.current?.moderatorBan(b.pubkey, message, untilSec);
+        if (b) {void runtimeRef.current?.moderatorBan(b.pubkey, message, untilSec);}
       }}
     />
     {/* The single private-browser host: a sibling of AppShell so SafeWebView is never nested inside

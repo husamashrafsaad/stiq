@@ -4,7 +4,7 @@
  * dumb. State (enrollment, lock, connection, feed) is supplied by App.tsx.
  */
 import React from 'react';
-import {Modal} from 'react-native';
+import {Modal, Pressable, StyleSheet, Text, View} from 'react-native';
 import type {Event} from 'nostr-tools/pure';
 import type {ConnectionState} from '../connection';
 import type {LockState} from '../lock/autolock';
@@ -19,6 +19,8 @@ import {resolveScreen} from './route';
 import {OnboardingScreen} from './screens/OnboardingScreen';
 import {LockScreen} from './screens/LockScreen';
 import {MainScreen} from './screens/MainScreen';
+import {NewsstandScreen} from '../newsstand/ui/NewsstandScreen';
+import type {SecureStorage} from '../keys/keystore';
 import type {Session} from '../onboarding/enrollment';
 import type {PinnedCommentHistory} from '../feed/pinned';
 import type {DraftStoreApi} from '../feed/drafts';
@@ -306,10 +308,38 @@ export interface AppShellProps {
   onSetNotificationPrefs?: (next: import('../notifications/prefs').NotificationPrefs) => void;
   /** Mark the live-derived notification list seen up to now — clears the bell's unread dot. */
   onNotificationsOpened?: () => void;
+
+  // ── Newsstand (NEWSSTAND_ARCHITECTURE.md §6) ──
+  /** Reader-only boot: an un-enrolled user browsing the newsstand with no community/keys. */
+  readerOnly?: boolean;
+  /** Newsstand Mode: an enrolled user booting into the newsstand instead of the feed. */
+  nsMode?: boolean;
+  /** Hardware-backed secure storage for the (encrypted, community-independent) newsstand store. */
+  newsstandStorage?: SecureStorage;
+  /** Whether the user belongs to a community (drives welcome copy / exit-to-feed). */
+  newsstandJoined?: boolean;
+  /** From the newsstand welcome: start the community-join flow. */
+  onRegisterFromNewsstand?: () => void;
+  /** From Newsstand Mode: leave the newsstand back to the community feed. */
+  onExitNewsstandToFeed?: () => void;
+  /** From the onboarding welcome: enter reader-only mode (browse the newsstand, no community). */
+  onBrowseNewsstand?: () => void;
+  /** Enrolled feed users: open the newsstand transiently (the floating seal). */
+  onOpenNewsstand?: () => void;
+  /** Count of pending letters for the feed seal badge (0 hides the badge). */
+  newsstandPendingCount?: number;
+  /** Live Newsstand-Mode toggle from Archive settings (OFF → feed, ON → stay). */
+  onNewsstandNsModeChange?: (on: boolean) => void;
 }
 
 export function AppShell(props: AppShellProps): React.JSX.Element {
-  const screen = resolveScreen({enrolled: props.enrolled, lock: props.lock, pinEnabled: props.pinEnabled});
+  const screen = resolveScreen({
+    enrolled: props.enrolled,
+    lock: props.lock,
+    pinEnabled: props.pinEnabled,
+    readerOnly: props.readerOnly,
+    nsMode: props.nsMode,
+  });
 
   // The active screen. Rendered inside a fragment so the connecting overlay can float above it
   // (and above onboarding/lock) — it auto-dismisses on connect, so a normal session is unaffected.
@@ -327,6 +357,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
             onJoinCodeConsumed={props.onJoinCodeConsumed}
             onGetConnectionPrefs={props.onGetConnectionPrefs}
             onApplyConnectionPrefs={props.onApplyConnectionPrefs}
+            onBrowseNewsstand={props.newsstandStorage ? props.onBrowseNewsstand : undefined}
           />
         );
       case 'lock':
@@ -481,6 +512,16 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onNotificationsOpened={props.onNotificationsOpened}
         />
         );
+      case 'newsstand':
+        return props.newsstandStorage ? (
+          <NewsstandScreen
+            storage={props.newsstandStorage}
+            joined={props.newsstandJoined ?? props.enrolled}
+            onRegisterCommunity={props.onRegisterFromNewsstand}
+            onExitToFeed={props.onExitNewsstandToFeed}
+            onNsModeChange={props.onNewsstandNsModeChange}
+          />
+        ) : null;
       default:
         return null;
     }
@@ -497,6 +538,23 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   return (
     <>
       {renderScreen()}
+      {/* Newsstand seal (NEWSSTAND_ARCHITECTURE.md §6): a floating entry to the newsstand for enrolled
+          feed users. An overlay sibling of the feed (never inside MainScreen), so it's purely
+          additive. Hidden unless a newsstand store + handler are wired. */}
+      {screen === 'feed' && !!props.onOpenNewsstand && !!props.newsstandStorage && (
+        <Pressable
+          style={sealStyles.seal}
+          onPress={props.onOpenNewsstand}
+          accessibilityRole="button"
+          accessibilityLabel="Open the newsstand">
+          <Text style={sealStyles.sealGlyph}>📰</Text>
+          {!!props.newsstandPendingCount && props.newsstandPendingCount > 0 && (
+            <View style={sealStyles.badge}>
+              <Text style={sealStyles.badgeText}>{props.newsstandPendingCount}</Text>
+            </View>
+          )}
+        </Pressable>
+      )}
       {/* Presented in a full-screen Modal so it covers the feed edge-to-edge; rendered as a bare
           fragment sibling it would share the flex column with MainScreen and get squeezed. */}
       <Modal
@@ -521,3 +579,35 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
     </>
   );
 }
+
+const sealStyles = StyleSheet.create({
+  seal: {
+    position: 'absolute',
+    right: 14,
+    bottom: 96,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: 'rgba(28,28,30,0.94)',
+    borderWidth: 1,
+    borderColor: 'rgba(79,142,236,0.5)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sealGlyph: {fontSize: 20},
+  badge: {
+    position: 'absolute',
+    top: -4,
+    right: -4,
+    minWidth: 18,
+    height: 18,
+    paddingHorizontal: 4,
+    borderRadius: 9,
+    backgroundColor: '#4f8eec',
+    borderWidth: 2,
+    borderColor: '#111111',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  badgeText: {color: '#fff', fontSize: 10, fontWeight: '700'},
+});

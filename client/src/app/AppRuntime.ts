@@ -15,6 +15,8 @@ import {AutoLock, type LockState} from '../lock/autolock';
 import {PinVault, type HashFn} from '../lock/pin';
 import {LockController, type UnlockOutcome} from '../lock/controller';
 import {performDuressWipe, type DuressTargets} from '../lock/duress';
+import {NewsstandStore} from '../newsstand/store';
+import {createNativeBundleStore} from '../newsstand/nativeBundle';
 import {CredentialVault} from '../vault/credentialVault';
 import {VaultSession} from '../vault/vaultSession';
 import {setVaultServices} from '../vault/vaultService';
@@ -5620,6 +5622,15 @@ export class AppRuntime {
         };
         await vault.clear();
         vaultSession.lock();
+        // Newsstand (NEWSSTAND_ARCHITECTURE.md §3): drop the community-independent store (subs / read
+        // history / pace / prefs / issue manifests) AND the encrypted bundle files, so a seized phone
+        // yields no reading dossier. Best-effort, like the rest of the wipe.
+        try {
+          await new NewsstandStore(storage).clear();
+          await createNativeBundleStore()?.clear();
+        } catch {
+          /* best effort — keep wiping the rest */
+        }
         // Community key (the "who" secret): drop the in-memory active copy. There is no separate stored
         // global mirror anymore — the key at rest lives only in the per-community list record (cleared
         // by communities.clear below) + any pre-slot leftover (wiped by wipeLegacyGlobals).

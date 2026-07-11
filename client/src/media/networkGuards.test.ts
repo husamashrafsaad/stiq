@@ -48,7 +48,10 @@ describe('network-egress guards', () => {
   });
 
   it('no raw fetch() to the network except the pre-Tor bridge bootstrap', () => {
-    const ALLOWED = new Set(['tor/bridgeFetch.ts']);
+    // newsstand/egressCanary.ts contains `fetch(...)` ONLY inside an HTML string served to the
+    // hermetic issue WebView (which has blockNetworkLoads + no network). It is the canary's test
+    // payload — proving that fetch is BLOCKED inside the silo — not an RN clearnet call.
+    const ALLOWED = new Set(['tor/bridgeFetch.ts', 'newsstand/egressCanary.ts']);
     const offenders = FILES.filter(f => {
       if (ALLOWED.has(rel(f))) {
         return false;

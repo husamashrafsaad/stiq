@@ -139,6 +139,11 @@ export interface OnboardingScreenProps {
   mode?: 'enroll' | 'add';
   /** Called in add mode after a successful join OR on cancel, to dismiss the overlay. */
   onDone?: () => void;
+  /**
+   * Enter reader-only mode from the Welcome step — browse the newsstand with no community and no
+   * keys (the deniability surface). Shown only on the first-run welcome (never in add mode).
+   */
+  onBrowseNewsstand?: () => void;
 }
 
 export function OnboardingScreen({
@@ -153,6 +158,7 @@ export function OnboardingScreen({
   onApplyConnectionPrefs,
   mode = 'enroll',
   onDone,
+  onBrowseNewsstand,
 }: OnboardingScreenProps): React.JSX.Element {
   const addMode = mode === 'add';
   const [step, setStep] = useState<Step>(addMode ? {kind: 'code'} : {kind: 'welcome'});
@@ -264,7 +270,9 @@ export function OnboardingScreen({
         </View>
       )}
 
-      {step.kind === 'welcome' && <WelcomeStep onStart={() => setStep({kind: 'code'})} />}
+      {step.kind === 'welcome' && (
+        <WelcomeStep onStart={() => setStep({kind: 'code'})} onBrowseNewsstand={onBrowseNewsstand} />
+      )}
 
       {step.kind === 'code' && (
         <CodeStep
@@ -351,7 +359,13 @@ function StatusRow({step, connection}: {step: Step; connection: ConnectionState}
 
 // ── Step 0 · Welcome ─────────────────────────────────────────────────────────────
 
-function WelcomeStep({onStart}: {onStart: () => void}): React.JSX.Element {
+function WelcomeStep({
+  onStart,
+  onBrowseNewsstand,
+}: {
+  onStart: () => void;
+  onBrowseNewsstand?: () => void;
+}): React.JSX.Element {
   return (
     <View style={s.welcomeWrap}>
       <View style={s.welcomeCenter}>
@@ -389,6 +403,11 @@ function WelcomeStep({onStart}: {onStart: () => void}): React.JSX.Element {
 
       <PrimaryButton label="I have a request code →" onPress={onStart} />
       <Text style={s.footnote}>No code? Ask an organizer to add you.</Text>
+      {!!onBrowseNewsstand && (
+        <Pressable onPress={onBrowseNewsstand} hitSlop={10} style={s.browseLink}>
+          <Text style={s.browseLinkText}>Just browse the newsstand →</Text>
+        </Pressable>
+      )}
     </View>
   );
 }
@@ -1056,6 +1075,8 @@ const s = StyleSheet.create({
   point: {flexDirection: 'row', alignItems: 'center', gap: 13},
   pointText: {flex: 1, fontSize: 14.5, color: colors.textSecondary, lineHeight: 20},
   footnote: {textAlign: 'center', fontSize: 13, color: colors.textMuted, marginTop: 14},
+  browseLink: {alignSelf: 'center', marginTop: 18, paddingVertical: 6},
+  browseLinkText: {textAlign: 'center', fontSize: 14, color: colors.accent},
 
   // Scroll steps
   scrollPad: {paddingHorizontal: 26, paddingTop: 12, paddingBottom: 16, flexGrow: 1},
