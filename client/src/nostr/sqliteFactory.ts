@@ -8,7 +8,7 @@
  * builds) the factory returns null and the caller falls back to the in-memory store, so the
  * app still runs (just without persistence).
  */
-import {SqliteEventStore, type SqliteDb} from './sqliteStore';
+import {SqliteEventStore, type SqliteDb, type RetentionPolicy} from './sqliteStore';
 import type {SecureStorage} from '../keys/keystore';
 import {randomBytes} from '../util/random';
 import {bytesToHex} from '../util/hex';
@@ -80,10 +80,16 @@ export async function ensureCacheKey(storage: SecureStorage, cid?: string): Prom
  * Open community `cid`'s encrypted persistent event store (its own DB file `stiq-cache-<cid>.db`),
  * or return null when op-sqlite isn't available (so the app degrades to the in-memory store instead
  * of crashing). Omitting `cid` opens the legacy shared file (pre-silo / un-enrolled).
+ *
+ * `policy` (T16-S2) seeds the store's mutable RetentionPolicy at open, so cold boot prunes with the
+ * organizer-tuned caps BEFORE the first prune fires (App.tsx passes
+ * `COMPACTION_V2 ? toRetentionPolicy(active?.storagePolicy) : undefined`). Optional and forwarded
+ * verbatim to the constructor, so the flag-off / un-tuned path stays byte-identical to today.
  */
 export async function createEncryptedEventStore(
   storage: SecureStorage,
   cid?: string,
+  policy?: Partial<RetentionPolicy>,
 ): Promise<SqliteEventStore | null> {
   const op = loadOpSqlite();
   if (!op) {
@@ -92,7 +98,7 @@ export async function createEncryptedEventStore(
   try {
     const key = await ensureCacheKey(storage, cid);
     const db = op.open({name: dbFileFor(cid), encryptionKey: key});
-    return new SqliteEventStore(adapt(db));
+    return new SqliteEventStore(adapt(db), policy);
   } catch {
     return null;
   }

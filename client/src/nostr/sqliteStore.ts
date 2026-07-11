@@ -166,6 +166,12 @@ export class SqliteEventStore implements EventStore {
   // setRetentionPolicy() between prunes (T16-S2 org hot-update) takes effect on the NEXT run.
   private policy: RetentionPolicy;
 
+  // Optional post-compaction observer (T16-S3). Fired at the END of a pruneRetention that actually
+  // removed rows, and ONLY when COMPACTION_V2 is on. App wiring builds + persists a durable feed-state
+  // snapshot in it so aggressive compaction never blanks the cold-boot feed. Undefined by default →
+  // inert (ship-dark: the flag-off store never fires it, so there are no snapshot writes at all).
+  private compactionObserver?: (store: SqliteEventStore) => void;
+
   constructor(private readonly db: SqliteDb, policy?: Partial<RetentionPolicy>) {
     this.policy = {...DEFAULT_RETENTION_POLICY, ...(policy ?? {})};
     this.db.execute(
@@ -193,6 +199,17 @@ export class SqliteEventStore implements EventStore {
    */
   setRetentionPolicy(policy: Partial<RetentionPolicy>): void {
     this.policy = {...this.policy, ...policy};
+  }
+
+  /**
+   * Register (or clear, with undefined) the post-compaction observer fired at the END of a
+   * pruneRetention that actually compacted rows — ONLY when COMPACTION_V2 is on. T16-S3 wires this to
+   * build + persist a durable feed-state snapshot (feedSnapshot.ts) so compaction never blanks the
+   * cold-boot feed or forces a big Tor re-fetch. The store stays storage-agnostic: it never imports
+   * SecureStorage; the observer owns all persistence I/O.
+   */
+  setCompactionObserver(cb: ((store: SqliteEventStore) => void) | undefined): void {
+    this.compactionObserver = cb;
   }
 
   /** Retention cap for a prunable kind, read from the mutable policy (reactions get the larger bucket). */
@@ -318,6 +335,15 @@ export class SqliteEventStore implements EventStore {
       await new Promise<void>(resolve => setTimeout(resolve, 0));
       pruned += this.expireEphemeral(Math.floor(Date.now() / 1000));
       await new Promise<void>(resolve => setTimeout(resolve, 0));
+    }
+    // COMPACTION_V2 durable feed-state snapshot hook (T16-S3): after a real compaction removed rows,
+    // notify the (optional, injected) observer so App wiring can build + persist a feed snapshot —
+    // recording the per-kind high-water + newest post ids BEFORE aggressive age-expiry could shrink
+    // them, so a cold boot never blanks the feed nor re-streams a big window over Tor. Gated on the flag
+    // so the flag-OFF store never fires it (ship-dark: no snapshot writes, byte-identical to today) and
+    // skipped entirely when nothing was pruned (no needless re-serialize).
+    if (COMPACTION_V2 && pruned > 0 && !this._closed) {
+      this.compactionObserver?.(this);
     }
     return pruned;
   }

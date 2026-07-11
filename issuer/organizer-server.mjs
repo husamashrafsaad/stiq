@@ -21,7 +21,8 @@ import {startMailbox} from './mailbox.mjs';
 import {issueInviteCredential} from './invite-issuance.mjs';
 import {createContentKeyCustody} from './contentEpochKeys.mjs';
 import {startContentEpochWatcher} from './contentEpochWatcher.mjs';
-import {organizerIdentity, signConfig, signRoster, signLimits, signGuide, signPermissions, publish} from './organizer-nostr.mjs';
+import {organizerIdentity, signConfig, signRoster, signLimits, signGuide, signPermissions, signBridges, publish} from './organizer-nostr.mjs';
+import {buildArchive, collectArtifactPaths} from './archive.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = parseInt(process.argv[2] ?? '7799', 10);
@@ -155,6 +156,7 @@ const GOV_PATH         = join(__dirname, 'gov.json');
 const COMMUNITY_CFG_PATH = join(__dirname, 'community.json');
 const RANKING_PATH       = join(__dirname, 'ranking.json');
 const STORAGE_PATH       = join(__dirname, 'storage.json');
+const BRIDGES_PATH       = join(__dirname, 'bridges.json');
 
 // Default rate-limit policy (0 = unlimited). Tunable in the Limits panel. Mirrors the relay's
 // policy.DefaultLimits so relay and organizer agree before the first publish. mailbox_per_min /
@@ -250,6 +252,21 @@ function b64url(buf) {
 // keeps a future multi-mirror rollout bounded without a wire-format change).
 const MAX_MIRRORS = 5;
 
+// ── In-app APK update repo pointer (T9-S6) — advisory join-code transport metadata ──────────────
+// When the organizer has published an F-Droid-format update repo on the community onion (T9-S1/S2),
+// these env vars carry its path + the pinned repo-index and app signing cert fingerprints + the
+// applicationId into the join code so a member's app can find and verify updates over Tor. Absent ⇒
+// the four fields are omitted and old/new join codes are byte-identical (ship-dark). These are advisory
+// transport metadata, NOT a trust root for enrollment (cid/issuer keys remain the only trust anchors);
+// old clients ignore the unknown up/uf/af/ua fields. Set from deploy/publish-fdroid.sh output before
+// regenerating the join QR: STIQ_UPDATE_REPO_PATH + STIQ_UPDATE_REPO_CERT + STIQ_UPDATE_APP_CERT +
+// STIQ_UPDATE_APP_ID.
+const UPDATE_REPO_PATH = (process.env.STIQ_UPDATE_REPO_PATH || '').trim();
+const UPDATE_REPO_CERT = (process.env.STIQ_UPDATE_REPO_CERT || '').trim().toLowerCase();
+const UPDATE_APP_CERT  = (process.env.STIQ_UPDATE_APP_CERT  || '').trim().toLowerCase();
+const UPDATE_APP_ID    = (process.env.STIQ_UPDATE_APP_ID    || '').trim();
+const UPDATE_CERT_RE   = /^[0-9a-f]{64}$/; // 64-char lowercase hex SHA-256; malformed ⇒ field dropped, never fatal
+
 /** The single copy-paste/QR join code that bootstraps a blank app (see client onboarding/join.ts). */
 function buildJoinCode(inviteCode, expiresAt) {
   const policy = loadTagPolicy();
@@ -273,6 +290,20 @@ function buildJoinCode(inviteCode, expiresAt) {
   // Embed tag policy (compact keys) so new members get it from day one, before any relay sync.
   if (policy.communityTags.length > 0 || !policy.pinCommunityTags || !policy.allowMemberTags) {
     json.tp = {ct: policy.communityTags, pin: policy.pinCommunityTags, mem: policy.allowMemberTags};
+  }
+  // Seeded pluggable-transport bridges (T14-S4): rides the SAME stiq:join:2 envelope so a new member
+  // can bootstrap Tor through censorship before any relay contact. Emitted only when bridges.json is
+  // non-empty; old clients ignore json.br.
+  const br = loadBridges().lines;
+  if (br.length > 0) json.br = br;
+  // In-app update repo pointer (T9-S6): emitted only when STIQ_UPDATE_REPO_PATH is set. Fingerprints
+  // are validated to 64-char lowercase hex and dropped (not fatal) if malformed; applicationId defaults
+  // to com.stiq.client so a member's updater always has a package to look up in the repo index.
+  if (UPDATE_REPO_PATH) {
+    json.up = UPDATE_REPO_PATH;
+    if (UPDATE_CERT_RE.test(UPDATE_REPO_CERT)) json.uf = UPDATE_REPO_CERT;
+    if (UPDATE_CERT_RE.test(UPDATE_APP_CERT))  json.af = UPDATE_APP_CERT;
+    json.ua = UPDATE_APP_ID || 'com.stiq.client';
   }
   // Optional advisory expiry (feature 4) — UX hint only, never enforced from the wire value; the
   // authoritative check lives server-side in invite-issuance.mjs against inv[code].expiresAt.
@@ -600,6 +631,38 @@ function loadStorage() {
 }
 function saveStorage(s) { writeJsonAtomic(STORAGE_PATH, s); }
 
+// ── Seeded pluggable-transport bridges (T14) ─────────────────────────────────────
+// The organizer pastes their PRIVATE per-deployment bridge lines here (obfs4 / webtunnel). They ride
+// the join code's `br` array so a brand-new member can bootstrap Tor through a censored network before
+// any relay contact. Ship-dark: with no bridges.json (or an empty one) the join code carries no `br`
+// field and is byte-identical to today — old clients ignore `br` regardless. Only the two per-hop
+// transports the client bootstraps are accepted (snowflake is a broker-side transport, and a bare
+// vanilla `ip:port fingerprint` line leaks the relay directly, so both are rejected); input is trimmed,
+// de-duped, and capped so the `br` array can never blow the 4096-char join-code budget.
+const DEFAULT_BRIDGES = {lines: []};
+const BRIDGES_MAX = 12;
+const BRIDGE_LINE_RE = /^(obfs4|webtunnel)\s\S/; // transport keyword + whitespace + at least one arg char
+function sanitizeBridges(input) {
+  const raw = Array.isArray(input) ? input : (Array.isArray(input?.lines) ? input.lines : []);
+  const seen = new Set();
+  const lines = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const line = item.trim();
+    if (!BRIDGE_LINE_RE.test(line)) continue; // only obfs4 / webtunnel transport lines
+    if (seen.has(line)) continue;             // dedupe exact duplicates
+    seen.add(line);
+    lines.push(line);
+    if (lines.length >= BRIDGES_MAX) break;   // cap so `br` stays within the join-code budget
+  }
+  return {lines};
+}
+function loadBridges() {
+  try { return existsSync(BRIDGES_PATH) ? sanitizeBridges(JSON.parse(readFileSync(BRIDGES_PATH, 'utf8'))) : {...DEFAULT_BRIDGES}; }
+  catch { return {...DEFAULT_BRIDGES}; }
+}
+function saveBridges(obj) { writeJsonAtomic(BRIDGES_PATH, sanitizeBridges(obj)); }
+
 // ── Blind sign ────────────────────────────────────────────────────────────────
 
 /**
@@ -703,6 +766,20 @@ async function verifyCredential(tokenBuf, sigBuf) {
 // It is therefore OFF by default — with the flag unset the organizer signs every purpose with the
 // single issuer key exactly as before, so the current single-key deployment is unaffected.
 const TOKEN_DOMAIN_SEP = process.env.STIQ_TOKEN_DOMAIN_SEP === '1' || process.env.STIQ_TOKEN_DOMAIN_SEP === 'true';
+
+// (T14-S5, optional/dark) Also deliver the seeded bridge lines over the EXISTING kind-30078
+// community-config rail (d=stiq:bridges) when the organizer opts in. This publishes the PRIVATE
+// webtunnel/obfs4 lines inside a relay-stored event — acceptable (rides existing config rails, no new
+// backend) but with a privacy tradeoff, so it is OFF by default; the join-code `br` path (T14-S4)
+// needs no publish and is the primary delivery.
+const PUBLISH_BRIDGES = process.env.STIQ_PUBLISH_BRIDGES === '1' || process.env.STIQ_PUBLISH_BRIDGES === 'true';
+
+// (T16-S5) Encrypted community-archive export. The archive concentrates the ENTIRE community trust
+// root (issuer RSA key + organizer Nostr key + community key + purpose keys + all config + relay
+// double-spend state), so the route is ENV-GATED and default OFF; even when on it demands a passphrase
+// and stays behind the dashboard's isAuthed + loopback/onion guards, and the output is always an
+// AES-256-GCM encrypted blob (never plaintext).
+const ARCHIVE_EXPORT = process.env.STIQ_ARCHIVE_EXPORT === '1' || process.env.STIQ_ARCHIVE_EXPORT === 'true';
 
 // Load an existing purpose keypair (PEM + public b64 sidecars) or mint + persist a fresh 2048-bit
 // RSA-PSS one on first run (mirrors loadOrMintCommunityKey). Extractable so blindrsa-ts can export
@@ -1658,6 +1735,48 @@ const server = createServer(async (req, res) => {
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, storage: s, event});
     } catch (e) { return fail(res, e); }
+  }
+
+  // Seeded bridges (T14-S4): GET current lines, POST to sanitize + persist to bridges.json. No relay
+  // publish is required for the join-code `br` path — the next join code the organizer generates picks
+  // the lines up via loadBridges(). OPTIONALLY (T14-S5, STIQ_PUBLISH_BRIDGES), also sign + publish a
+  // kind-30078 d=stiq:bridges event so already-enrolled members receive them over the org-config rail.
+  // Reuses the same isAuthed + Origin/CSRF guards as every other config POST; no new service or port.
+  if (req.method === 'GET' && url.pathname === '/api/bridges') {
+    return json(res, loadBridges());
+  }
+  if (req.method === 'POST' && url.pathname === '/api/bridges') {
+    try {
+      const b = sanitizeBridges(JSON.parse(await readBody(req)));
+      saveBridges(b);
+      if (PUBLISH_BRIDGES) {
+        const event = signBridges(b.lines);
+        const result = await publish(event, RELAY_WS);
+        return json(res, {ok: result.ok, message: result.message, bridges: b, event});
+      }
+      return json(res, {ok: true, message: 'saved to bridges.json (join-code delivery only)', bridges: b});
+    } catch (e) { return fail(res, e); }
+  }
+
+  // Encrypted community-archive export (T16-S5): ENV-GATED (STIQ_ARCHIVE_EXPORT), default OFF ⇒ 404.
+  // Behind isAuthed + the loopback/onion + Origin guards above. Requires a passphrase (X-Stiq-Archive-Pass
+  // header, or ?pass= for a browser download) used to derive the AES-256-GCM key; the passphrase is never
+  // logged or echoed. Streams the encrypted .stiqarch blob — the ONLY output is the encrypted container.
+  if (req.method === 'GET' && url.pathname === '/api/archive/export') {
+    if (!ARCHIVE_EXPORT) { res.writeHead(404); return res.end('Not found'); }
+    const pass = String(req.headers['x-stiq-archive-pass'] || url.searchParams.get('pass') || '');
+    if (pass.length < 12) return json(res, {error: 'a passphrase of at least 12 characters is required (X-Stiq-Archive-Pass header or ?pass=)'}, 400);
+    try {
+      const entries = collectArtifactPaths(__dirname, RELAY_CONFIG_PATH, process.env.STIQ_RELAY_DATA_DIR);
+      const blob = await buildArchive(entries, pass);
+      const stamp = new Date().toISOString().slice(0, 10);
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Disposition': 'attachment; filename="stiq-community-' + stamp + '.stiqarch"',
+        'Cache-Control': 'no-store',
+      });
+      return res.end(blob);
+    } catch (e) { return fail(res, e, 500, 'archive export failed'); }
   }
 
   res.writeHead(404); res.end('Not found');

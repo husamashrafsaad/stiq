@@ -12,8 +12,14 @@ import {
   highWaterSince,
   selfProfileSince,
   FEED_KINDS,
+  TEXT_ONLY_FEED_KINDS,
 } from './subscriptionPlan';
-import {SUBSCRIBED_KINDS} from '../contracts';
+import {
+  SUBSCRIBED_KINDS,
+  KIND_VOICE_MESSAGE,
+  KIND_VOICE_COMMENT,
+  KIND_PICTURE,
+} from '../contracts';
 import {D_IDENTITY_PROFILE} from '../profile/identityDoc';
 import {clearRecentLogs, getRecentLogs} from '../util/log';
 
@@ -114,6 +120,42 @@ describe('FEED_KINDS', () => {
         Kind.LiveActivity,
       ]),
     );
+  });
+});
+
+describe('TEXT_ONLY_FEED_KINDS (T10-S6 low-bandwidth degraded reconcile)', () => {
+  it('excludes the media-heavy voice/picture kinds', () => {
+    expect(TEXT_ONLY_FEED_KINDS).not.toContain(KIND_VOICE_MESSAGE); // 1222
+    expect(TEXT_ONLY_FEED_KINDS).not.toContain(KIND_VOICE_COMMENT); // 1244
+    expect(TEXT_ONLY_FEED_KINDS).not.toContain(KIND_PICTURE); // 30351
+  });
+
+  it('keeps the text feed kinds: post, reaction, comment, report, article, polls, channels', () => {
+    expect(TEXT_ONLY_FEED_KINDS).toEqual(
+      expect.arrayContaining([
+        Kind.Post,
+        Kind.Reaction,
+        Kind.Comment,
+        Kind.Report,
+        Kind.Article,
+        Kind.Poll,
+        Kind.PollResponse,
+        Kind.LiveChat,
+        Kind.LiveActivity,
+      ]),
+    );
+  });
+
+  it('is exactly FEED_KINDS minus the excluded media kinds (a strict, derived subset)', () => {
+    const excluded = new Set([KIND_VOICE_MESSAGE, KIND_VOICE_COMMENT, KIND_PICTURE]);
+    expect(TEXT_ONLY_FEED_KINDS).toEqual(FEED_KINDS.filter(k => !excluded.has(k)));
+    // Every text kind is drawn from FEED_KINDS — nothing new is invented.
+    TEXT_ONLY_FEED_KINDS.forEach(k => expect(FEED_KINDS).toContain(k));
+  });
+
+  it('leaves FEED_KINDS itself UNCHANGED (still carries the voice kinds)', () => {
+    expect(FEED_KINDS).toContain(KIND_VOICE_MESSAGE); // 1222
+    expect(FEED_KINDS).toContain(KIND_VOICE_COMMENT); // 1244
   });
 });
 
@@ -518,5 +560,36 @@ describe('buildReconcileFilter (T10 watermark reconcile window)', () => {
     const filter = buildReconcileFilter(store, {watermarkSince, overlapSeconds: 300});
     expect(filter.since).toBe(watermarkSince - 300); // hw is undefined → falls back to 0, watermark wins
     expect(filter.limit).toBeUndefined();
+  });
+
+  // ── T10-S6 kinds override: the low-bandwidth path passes TEXT_ONLY_FEED_KINDS so the wire filter
+  //    and getItems agree on the identical kind universe. ──
+  it('kinds override → the filter carries EXACTLY the passed kind set (default stays FEED_KINDS)', () => {
+    const store = new InMemoryEventStore();
+    const cold = buildReconcileFilter(store, {feedLimit: 50});
+    expect(cold.kinds).toEqual(FEED_KINDS); // default is unchanged
+
+    const textOnly = buildReconcileFilter(store, {feedLimit: 50, kinds: TEXT_ONLY_FEED_KINDS});
+    expect(textOnly.kinds).toEqual(TEXT_ONLY_FEED_KINDS);
+    expect(textOnly.kinds).not.toContain(KIND_VOICE_MESSAGE);
+  });
+
+  it('kinds override drives the high-water computation too (since is scoped to the passed kinds)', () => {
+    const store = new InMemoryEventStore();
+    // A voice event is newer than any text event; scoping to TEXT_ONLY_FEED_KINDS must IGNORE it so
+    // the reconcile since reflects only the text high-water — keeping both sides on the same universe.
+    store.save(
+      finalizeEvent(
+        {kind: KIND_VOICE_MESSAGE, created_at: 50_000, tags: [], content: 'v'},
+        generateSecretKey(),
+      ),
+    );
+    store.save(postBy(generateSecretKey(), 10_000)); // text high-water
+
+    const full = buildReconcileFilter(store, {overlapSeconds: 300}); // includes voice → since off 50_000
+    expect(full.since).toBe(49_700);
+
+    const textOnly = buildReconcileFilter(store, {overlapSeconds: 300, kinds: TEXT_ONLY_FEED_KINDS});
+    expect(textOnly.since).toBe(9_700); // 10_000 - 300, the TEXT high-water (voice ignored)
   });
 });

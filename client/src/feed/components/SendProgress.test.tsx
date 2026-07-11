@@ -91,3 +91,28 @@ describe('SendProgress Retry gating (C3)', () => {
     expect(textsLabelled(tree, 'Cancel')).toHaveLength(0);
   });
 });
+
+describe('SendProgress calm rejection copy (T12-S5)', () => {
+  it('maps a known [code] reason to a calm sentence + one next-step, never the raw code', () => {
+    const tree = render(
+      <SendProgress
+        status="rejected"
+        reason="[content_too_long] blocked: post is 500 characters; this community allows at most 280"
+        onCancel={() => {}}
+      />,
+    );
+    const text = JSON.stringify(tree.toJSON());
+    expect(text).toContain('280'); // the real cap surfaces in the calm sentence
+    expect(text).toContain('Shorten it and resend.'); // exactly one calm next-step
+    expect(text).not.toContain('[content_too_long]'); // machine code never shown
+    expect(text).not.toContain('blocked:'); // nor the raw "blocked:" prefix
+  });
+
+  it('falls back to raw prose (no next-step) for an unknown/legacy reason — byte-identical to today', () => {
+    const tree = render(
+      <SendProgress status="rejected" reason="blocked: banned author" onCancel={() => {}} />,
+    );
+    const text = JSON.stringify(tree.toJSON());
+    expect(text).toContain('blocked: banned author'); // unchanged legacy prose
+  });
+});

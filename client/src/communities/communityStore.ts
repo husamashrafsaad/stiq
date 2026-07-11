@@ -23,6 +23,7 @@ import {normalizeLabels, type LabelConfig} from '../feed/labels';
 import type {PostRules} from '../feed/postRules';
 import {normalizePictureRules, type PictureRules} from '../feed/pictureRules';
 import type {ReasonsConfig} from '../moderation/reasons';
+import type {StoragePolicy} from '../moderation/organizerConfig';
 import type {RankingConfig} from '../feed/sort';
 import {MAX_MIRRORS, MAX_SEEDED_BRIDGES} from '../onboarding/join';
 import {onionHostOf} from '../tor/onionAuth';
@@ -106,6 +107,15 @@ export interface EnrolledCommunity {
   reasons?: ReasonsConfig;
   /** Organizer-tuned Rising ranking (updated live via kind-30078 d=stiq:ranking). */
   ranking?: RankingConfig;
+  /**
+   * Organizer-tunable client retention/compaction caps (T16, kind-30078 d=stiq:storage). Persisted so
+   * cold boot can size the per-community SqliteEventStore's RetentionPolicy before the first prune, and
+   * updated live when a newer stiq:storage doc arrives. Absent ⇒ the store keeps DEFAULT_RETENTION_POLICY.
+   * Guarded absent-stays-absent in {@link CommunityStore.upsert} (mirroring the mirror/credential guards)
+   * so an unrelated partial upsert — or an organizer that stops publishing the doc — never erases the
+   * last-known policy. Inert unless the client's COMPACTION_V2 flag is on.
+   */
+  storagePolicy?: StoragePolicy;
   /**
    * Multi-relay transport mirrors (P2 MirrorSet, synthesis §1.2). ALL three lists are additive and
    * ordered by trust: a member's own manually-added mirrors, mirrors this device has observed as
@@ -389,6 +399,14 @@ export class CommunityStore {
       if (community.mirrorsOrg === undefined && existing.mirrorsOrg !== undefined) {
         merged.mirrorsOrg = existing.mirrorsOrg;
         merged.mirrorsOrgAt = existing.mirrorsOrgAt;
+      }
+      // Same defence for the organizer storage/retention policy (T16 stiq:storage): an incoming record
+      // that doesn't carry it — any unrelated partial upsert, or an org that stopped publishing the doc
+      // — must never erase the last-known caps, which would silently revert a low-storage phone to the
+      // generous defaults. toEnrolledCommunity never emits it (it arrives via org-config ingest, not the
+      // join code), so the spread already preserves it; this also guards an explicit `undefined`.
+      if (community.storagePolicy === undefined && existing.storagePolicy !== undefined) {
+        merged.storagePolicy = existing.storagePolicy;
       }
       list[idx] = merged;
     }

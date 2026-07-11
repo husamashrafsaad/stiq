@@ -16,6 +16,7 @@ import * as nip19 from 'nostr-tools/nip19';
 import type {Event} from 'nostr-tools/pure';
 import {Kind} from '../nostr/events';
 import type {EventStore} from '../nostr/store';
+import {REACTION_RETENTION, TIMELINE_RETENTION, type RetentionPolicy} from '../nostr/sqliteStore';
 
 export const ORGANIZER_D_MODERATORS = 'stiq:moderators';
 export const ORGANIZER_D_LIMITS = 'stiq:limits';
@@ -126,6 +127,100 @@ export function currentLimits(
     exemptModerators: raw.exempt_moderators === true,
     allowVoice: raw.allow_voice === true,
   };
+}
+
+// ── Client retention/compaction policy (T16 stiq:storage) ──────────────────────────────────────
+// A low-storage phone's cache caps are governed from the dashboard, not baked in: the organizer
+// publishes a kind-30078 doc (d="stiq:storage") with COMPACT wire keys, parsed here (structurally
+// like currentLimits) and mapped onto the RetentionPolicy the per-community SqliteEventStore consumes.
+// Every field is optional and forward-only: an absent field leaves the store's DEFAULT_RETENTION_POLICY
+// value in force, and the whole doc is inert when the client's COMPACTION_V2 flag is off.
+
+export const ORGANIZER_D_STORAGE = 'stiq:storage';
+
+/**
+ * Dashboard-facing retention policy (kind-30078 d="stiq:storage"). Wire keys are compact — the
+ * organizer publishes `{rc:reactionCap, tc:timelineCap, ma:maxAgeDays, cr:collapseReplaceable}` — and
+ * every field is optional: an absent field leaves the corresponding {@link RetentionPolicy} default in
+ * place. `maxAgeDays` is in DAYS (converted to seconds by {@link toRetentionPolicy}).
+ */
+export interface StoragePolicy {
+  /** Count cap for kind-7 reactions (wire `rc`). */
+  reactionCap?: number;
+  /** Count cap for every other prunable timeline kind (wire `tc`). */
+  timelineCap?: number;
+  /** Max age in DAYS beyond which non-exempt rows are age-expired (wire `ma`). */
+  maxAgeDays?: number;
+  /** Whether superseded replaceable/addressable versions may be collapsed (wire `cr`). */
+  collapseReplaceable?: boolean;
+}
+
+/**
+ * Current storage/retention policy from the organizer's latest stiq:storage doc, or undefined when no
+ * organizer is configured or none is published. Structurally mirrors {@link currentLimits}: reads the
+ * latest organizer-signed doc, parses its JSON content, and maps the compact wire keys through the
+ * shared {@link num} guard (so a negative / NaN cap silently drops to undefined). Tolerant of malformed
+ * JSON (returns undefined).
+ */
+export function currentStoragePolicy(
+  store: EventStore,
+  organizerNpub: string | undefined,
+): StoragePolicy | undefined {
+  const hex = organizerHex(organizerNpub);
+  if (!hex) return undefined;
+  const ev = latestConfig(store, hex, ORGANIZER_D_STORAGE);
+  if (!ev) return undefined;
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(ev.content) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+  return {
+    reactionCap: num(raw.rc),
+    timelineCap: num(raw.tc),
+    maxAgeDays: num(raw.ma),
+    collapseReplaceable: raw.cr === true,
+  };
+}
+
+/** Low-storage floor for either count cap — a policy can shrink caps but never below this. */
+const MIN_RETENTION_CAP = 200;
+
+/** Clamp `v` into [lo, hi]. */
+function clampCap(v: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, v));
+}
+
+/**
+ * Map a {@link StoragePolicy} (dashboard-facing: days + compact optionals) onto the
+ * {@link RetentionPolicy} shape the SqliteEventStore consumes (seconds + defaulted fields):
+ *   - `maxAgeDays` → `maxAgeSeconds` (×86400), only for a POSITIVE bound (0/absent ⇒ no age bound);
+ *   - `reactionCap`/`timelineCap` clamped to a low-storage floor ({@link MIN_RETENTION_CAP}) and capped
+ *     at the DEFAULT ({@link REACTION_RETENTION}/{@link TIMELINE_RETENTION}), so a policy can only shrink
+ *     — never grow — the historical caps;
+ *   - `collapseReplaceable` passed through.
+ * Returns a PARTIAL: only fields the policy actually specifies are present, so the store's constructor
+ * / setRetentionPolicy merge leaves every unspecified cap at its DEFAULT_RETENTION_POLICY value. An
+ * absent (undefined) policy yields `{}` — i.e. pure defaults. Importable by App.tsx (cold-boot caps)
+ * and AppRuntime (live setRetentionPolicy update) and unit-tested in isolation.
+ */
+export function toRetentionPolicy(p: StoragePolicy | undefined): Partial<RetentionPolicy> {
+  const out: Partial<RetentionPolicy> = {};
+  if (!p) return out;
+  if (p.reactionCap != null) {
+    out.reactionCap = clampCap(p.reactionCap, MIN_RETENTION_CAP, REACTION_RETENTION);
+  }
+  if (p.timelineCap != null) {
+    out.timelineCap = clampCap(p.timelineCap, MIN_RETENTION_CAP, TIMELINE_RETENTION);
+  }
+  if (p.maxAgeDays != null && p.maxAgeDays > 0) {
+    out.maxAgeSeconds = Math.floor(p.maxAgeDays * 86400);
+  }
+  if (p.collapseReplaceable != null) {
+    out.collapseReplaceable = p.collapseReplaceable;
+  }
+  return out;
 }
 
 // ── Per-mod permissions, mod-action limits, governance, community config ────────

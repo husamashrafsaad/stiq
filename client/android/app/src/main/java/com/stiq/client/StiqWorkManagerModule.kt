@@ -9,6 +9,7 @@ import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import java.util.concurrent.TimeUnit
+import kotlin.random.Random
 
 private const val SYNC_WORK_NAME = "stiq_background_sync"
 
@@ -25,13 +26,22 @@ class StiqWorkManagerModule(private val reactContext: ReactApplicationContext) :
     /**
      * Schedule a jittered periodic sync. intervalMinutes is the target period (min 15, OS
      * enforced); flexMinutes is the flex window within which it can fire (provides jitter that
-     * defeats fixed-schedule timing correlation). KEEP policy means a live request survives
-     * multiple foreground→background cycles without stacking.
+     * defeats fixed-schedule timing correlation). On top of that flex window and the JS-side
+     * randomized interval, we add a random 0..flex-minute initialDelay so the FIRST fire after a
+     * background→schedule is itself unpredictable (first-fire jitter): two devices backgrounding at
+     * the same instant don't wake in lock-step. KEEP policy means a live request survives multiple
+     * foreground→background cycles without stacking — and because cancelSync() on foreground clears
+     * the unique work, each fresh background schedule re-rolls both the interval and this delay.
+     *
+     * iOS parity is intentionally deferred: client/ios StiqWorkManager is scaffold-only (BGTask
+     * polling), so this Android-only jitter has no iOS counterpart to keep in sync.
      */
     @ReactMethod
     fun scheduleSync(intervalMinutes: Int, flexMinutes: Int) {
         val interval = intervalMinutes.toLong().coerceAtLeast(15L)
         val flex = flexMinutes.toLong().coerceAtLeast(5L)
+        // First-fire jitter: 0..flex minutes (expressed in seconds), independent of the flex window.
+        val initialDelaySec = Random.nextLong(0, flex * 60 + 1)
 
         val request = PeriodicWorkRequestBuilder<SyncWorker>(interval, TimeUnit.MINUTES, flex, TimeUnit.MINUTES)
             .setConstraints(
@@ -41,6 +51,7 @@ class StiqWorkManagerModule(private val reactContext: ReactApplicationContext) :
                     .setRequiredNetworkType(NetworkType.CONNECTED)
                     .build()
             )
+            .setInitialDelay(initialDelaySec, TimeUnit.SECONDS)
             .build()
 
         WorkManager.getInstance(reactContext).enqueueUniquePeriodicWork(

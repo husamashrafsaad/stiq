@@ -37,6 +37,31 @@ import {OLDER_PAGE_LIMIT} from '../config';
  * falls back to a normal feed REQ (on this SAME subId) built from `fallbackFilter`, so this can
  * never regress existing sync — it only ever adds coverage on top of the live REQ.
  */
+/**
+ * On-device reconciliation diagnostics emitted once per completed (or fell-back) NIP-77 round via
+ * {@link NegentropySyncOptions.onReconciled}. PURELY LOCAL: this is never serialized to the relay —
+ * it feeds a debug ring buffer (syncStats.ts) and a local diagnostics screen only. The relay stays
+ * author/content-blind; nothing here leaves the device.
+ */
+export interface ReconcileStats {
+  /** The reconciliation subId this round ran on (e.g. 'feed-neg'). */
+  subId: string;
+  /** NEG-MSG rounds driven this session (excludes the opening NEG-OPEN). */
+  rounds: number;
+  /** Wall-clock ms from NEG-OPEN to the terminal round (completion or fallback). */
+  wallMs: number;
+  /** Missing-id delta the relay has that we don't (fetched after this round). */
+  need: number;
+  /** Ids we hold that the relay didn't, observed across the session (diagnostic only). */
+  have: number;
+  /** Total outbound negentropy frame bytes sent (initiate + every NEG-MSG reply). */
+  frameBytesOut: number;
+  /** True when the round abandoned reconciliation and fell back to a legacy REQ. */
+  fellBack: boolean;
+  /** Wall-clock timestamp (ms) the stat was emitted. */
+  at: number;
+}
+
 export interface NegentropySyncOptions {
   /**
    * Sub id for the reconciliation session and its fallback REQ. Defaults to 'feed-neg' — kept
@@ -58,8 +83,21 @@ export interface NegentropySyncOptions {
   fallbackFilter: () => ReqFilter;
   /** Outbound frame-size cap in bytes (0 = unlimited). */
   frameSizeLimit?: number;
+  /**
+   * Initiator range fan-out for the negentropy split heuristic (local tuning knob, wire-compatible).
+   * Integer in [2,256]; when absent the engine's default (16) is used — byte-identical to legacy.
+   * A higher value trades larger frames for fewer Tor round-trips (T10 Tor sync tuning).
+   */
+  buckets?: number;
   /** Abort reconciliation and fall back after this many ms. */
   timeoutMs?: number;
+  /**
+   * Fires once per terminal reconciliation round (completion OR fallback) with on-device diagnostics
+   * ({@link ReconcileStats}). OPTIONAL and best-effort: when unset, sync behavior is byte-identical;
+   * when set, a throwing consumer is swallowed so it can never break reconciliation. NEVER published
+   * to the relay — intended only for a local ring buffer / debug screen (syncStats.ts).
+   */
+  onReconciled?: (stats: ReconcileStats) => void;
 }
 
 /** A single REQ to open on (re)connect: a subscription id and its NIP-01 filter. */
@@ -352,6 +390,15 @@ export class RelayClient {
   /** Keep the NIP-77 sync slot pending until its sequential missing-id queue has drained. */
   private negFetchPending = false;
   private negTimer?: ReturnType<typeof setTimeout>;
+  // ── On-device reconciliation instrumentation (T10-S3) — fed to onReconciled; never published. ──
+  /** NEG-MSG rounds driven this session (reset each startNegentropy). */
+  private negRounds = 0;
+  /** Date.now() at NEG-OPEN, for the wall-time measurement. */
+  private negStartMs = 0;
+  /** Total outbound negentropy frame bytes this session (initiate + every NEG-MSG reply). */
+  private negFrameBytesOut = 0;
+  /** Ids we hold that the relay lacked, observed across this session (diagnostic only). */
+  private negHaveCount = 0;
 
   // ── Manual pull-to-refresh resync (separate from the connection-level initial sync) ──
   /** Resolver for an in-flight resyncFeed() round; cleared (and called) when the round settles. */
@@ -761,11 +808,21 @@ export class RelayClient {
     if (!opts) return;
     this.negNeed = [];
     this.negActive = true;
+    // Reset per-session instrumentation counters (T10-S3). onReconciled reads these at the terminal
+    // round; on the flag-off path opts.onReconciled is undefined and nothing observes them.
+    this.negRounds = 0;
+    this.negStartMs = Date.now();
+    this.negFrameBytesOut = 0;
+    this.negHaveCount = 0;
     try {
       const filter = typeof opts.filter === 'function' ? opts.filter() : opts.filter;
       const storage = NegentropyStorage.fromItems(opts.getItems(filter));
-      this.neg = new Negentropy(storage, opts.frameSizeLimit ?? 0);
-      this.socket.send(negOpenMessage(this.negSubId, filter, this.neg.initiate()));
+      // Passing opts.buckets (possibly undefined) still applies the engine default (16) — a default
+      // parameter fires on an explicit `undefined`, so flag-off is byte-identical.
+      this.neg = new Negentropy(storage, opts.frameSizeLimit ?? 0, opts.buckets);
+      const initiate = this.neg.initiate();
+      this.negFrameBytesOut += initiate.length / 2; // hex string → bytes
+      this.socket.send(negOpenMessage(this.negSubId, filter, initiate));
       this.negTimer = setTimeout(() => this.negFallback(), this.negTimeoutMs);
       // Don't let the fallback timer keep a Node process (tests) alive; no-op on RN.
       (this.negTimer as {unref?: () => void}).unref?.();
@@ -779,14 +836,17 @@ export class RelayClient {
     if (!this.neg) {
       return;
     }
+    this.negRounds++; // count every inbound NEG-MSG we drive a reply for (T10-S3)
     try {
-      const {output, need} = this.neg.reconcile(message);
+      const {output, need, have} = this.neg.reconcile(message);
       if (need.length > 0) {
         this.negNeed.push(...need);
       }
+      this.negHaveCount += have.length;
       if (output === null) {
         this.finishNegentropy();
       } else {
+        this.negFrameBytesOut += output.length / 2; // hex string → bytes
         this.socket.send(negMsgMessage(this.negSubId, output));
       }
     } catch {
@@ -803,6 +863,8 @@ export class RelayClient {
     this.negFetchPending = false;
     this.clearNegTimer();
     this.neg = null;
+    // Emit diagnostics BEFORE negNeed is cleared below (need = this round's missing-id delta).
+    this.emitReconcileStats(false, this.negNeed.length);
     try { this.socket.send(negCloseMessage(this.negSubId)); } catch { /* socket gone */ }
     if (this.negNeed.length > 0) {
       this.negFetchPending = true;
@@ -846,6 +908,9 @@ export class RelayClient {
     this.negFetchPending = false;
     this.clearNegTimer();
     this.neg = null;
+    // Emit diagnostics for the fell-back round exactly once (guarded by the negActive flip above, so
+    // the subsequent fallback-REQ EOSE never double-fires it) BEFORE negNeed is cleared.
+    this.emitReconcileStats(true, this.negNeed.length);
     this.negNeed = [];
     const opts = this.negOptions;
     try {
@@ -877,6 +942,31 @@ export class RelayClient {
     this.clearNegTimer();
     this.neg = null;
     this.negNeed = [];
+  }
+
+  /**
+   * Emit on-device reconciliation diagnostics (T10-S3) to an optional consumer, once per terminal
+   * round. No-op when no onReconciled is wired (flag-off is byte-identical). The callback is wrapped
+   * in try/catch so a throwing diagnostics consumer can NEVER break the sync path — the round still
+   * completes and the feed still marks synced.
+   */
+  private emitReconcileStats(fellBack: boolean, need: number): void {
+    const cb = this.negOptions?.onReconciled;
+    if (!cb) return;
+    try {
+      cb({
+        subId: this.negSubId,
+        rounds: this.negRounds,
+        wallMs: Math.max(0, Date.now() - this.negStartMs),
+        need,
+        have: this.negHaveCount,
+        frameBytesOut: this.negFrameBytesOut,
+        fellBack,
+        at: Date.now(),
+      });
+    } catch {
+      /* a throwing diagnostics consumer must never disrupt reconciliation */
+    }
   }
 
   /** Resolve an in-flight resyncFeed() promise (if any) exactly once and clear its watchdog. */

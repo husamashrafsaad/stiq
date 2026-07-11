@@ -15,6 +15,8 @@ import {radius, space, type as typeScale, weight, type Palette} from '../../ui/t
 import {fonts} from '../../ui/typography';
 import {describeConnection, type ConnectionState} from '../../connection';
 import type {TransportType} from '../../tor/types';
+import type {ConnectionPhase} from '../../tor/ladder';
+import {GUIDED_AUTO_LADDER} from '../../config';
 import {
   CONNECTION_MODES,
   parseBridgeLines,
@@ -73,6 +75,12 @@ export interface ConnectionSheetProps {
   prefs: TorConnectionPrefs;
   /** Persist new prefs AND trigger a reconnect. The parent also closes the sheet. */
   onApply: (prefs: TorConnectionPrefs) => void;
+  /**
+   * Live guided-ladder phase (T2, GUIDED_AUTO_LADDER). When the flag is on, the sheet leads with an
+   * "Automatic" status card that shows this stiq-authored plain-language line and demotes the preset
+   * radios under Advanced. Null/absent (flag off) → today's preset-first layout, byte-identical.
+   */
+  phase?: ConnectionPhase | null;
 }
 
 function dotColor(state: ConnectionState, c: Palette): string {
@@ -98,6 +106,7 @@ export function ConnectionSheet({
   connection,
   prefs,
   onApply,
+  phase,
 }: ConnectionSheetProps): React.JSX.Element {
   const [mode, setMode] = useState<ConnectionMode>(prefs.mode);
   const [advancedOpen, setAdvancedOpen] = useState(prefs.mode === 'custom');
@@ -151,6 +160,37 @@ export function ConnectionSheet({
     setMode('custom'); // picking an exact transport is a custom config
   };
 
+  // The preset radio list. Primary surface when the guided ladder is OFF; demoted to an Advanced
+  // escape hatch ("Choose a specific path") when it is ON. Selecting a preset behaves identically in
+  // both layouts (persist + reconnect immediately for non-custom). GUIDED_AUTO_LADDER is a module
+  // const, so exactly one placement renders — the element is instantiated once.
+  const presetList = CONNECTION_MODES.map(m => {
+    const active = mode === m;
+    return (
+      <Pressable
+        key={m}
+        style={[
+          s.presetRow,
+          {
+            borderColor: active ? c.accent : c.borderLight,
+            backgroundColor: active ? c.accent : 'transparent',
+          },
+        ]}
+        onPress={() => selectPreset(m)}
+        android_ripple={{color: '#ffffff10'}}>
+        <View style={s.presetBody}>
+          <Text style={[s.presetLabel, {color: active ? c.onAccent : c.textPrimary}]}>
+            {MODE_LABEL[m]}
+          </Text>
+          <Text style={[s.presetDesc, {color: active ? '#ffffffcc' : c.textSecondary}]}>
+            {MODE_DESC[m]}
+          </Text>
+        </View>
+        {active ? <Text style={[s.presetCheck, {color: c.onAccent}]}>✓</Text> : null}
+      </Pressable>
+    );
+  });
+
   return (
     <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
       <View style={s.overlay}>
@@ -166,36 +206,26 @@ export function ConnectionSheet({
           </View>
 
           <ScrollView style={s.list} showsVerticalScrollIndicator={false}>
-            <Text style={[s.statusLine, {color: c.textSecondary}]}>
-              {describeConnection(connection)}
-            </Text>
-
-            {CONNECTION_MODES.map(m => {
-              const active = mode === m;
-              return (
-                <Pressable
-                  key={m}
-                  style={[
-                    s.presetRow,
-                    {
-                      borderColor: active ? c.accent : c.borderLight,
-                      backgroundColor: active ? c.accent : 'transparent',
-                    },
-                  ]}
-                  onPress={() => selectPreset(m)}
-                  android_ripple={{color: '#ffffff10'}}>
-                  <View style={s.presetBody}>
-                    <Text style={[s.presetLabel, {color: active ? c.onAccent : c.textPrimary}]}>
-                      {MODE_LABEL[m]}
-                    </Text>
-                    <Text style={[s.presetDesc, {color: active ? '#ffffffcc' : c.textSecondary}]}>
-                      {MODE_DESC[m]}
-                    </Text>
-                  </View>
-                  {active ? <Text style={[s.presetCheck, {color: c.onAccent}]}>✓</Text> : null}
-                </Pressable>
-              );
-            })}
+            {GUIDED_AUTO_LADDER ? (
+              // Guided ladder ON: a PRIMARY "Automatic" status card leads the sheet; the live phase
+              // line narrates the real rung. The preset radios move under Advanced (escape hatch).
+              <View style={[s.autoCard, {borderColor: c.accent, backgroundColor: c.accentSoft}]}>
+                <Text style={[s.autoTitle, {color: c.textPrimary}]}>
+                  Automatic — Stiq picks the best path
+                </Text>
+                <Text style={[s.autoStatus, {color: c.textSecondary}]}>
+                  {phase?.plainLabel ?? describeConnection(connection)}
+                </Text>
+              </View>
+            ) : (
+              // Guided ladder OFF: today's preset-first layout, byte-identical.
+              <>
+                <Text style={[s.statusLine, {color: c.textSecondary}]}>
+                  {describeConnection(connection)}
+                </Text>
+                {presetList}
+              </>
+            )}
 
             <Pressable style={s.advToggle} onPress={() => setAdvancedOpen(o => !o)} hitSlop={6}>
               <Text style={[s.advToggleText, {color: c.accent}]}>Advanced</Text>
@@ -204,6 +234,15 @@ export function ConnectionSheet({
 
             {advancedOpen && (
               <View style={s.advBlock}>
+                {GUIDED_AUTO_LADDER && (
+                  <>
+                    <Text style={[s.advLabel, {color: c.textPrimary}]}>Choose a specific path</Text>
+                    <Text style={[s.advSub, {color: c.textSecondary}]}>
+                      Override the automatic ladder with a fixed preset.
+                    </Text>
+                    {presetList}
+                  </>
+                )}
                 <Text style={[s.advLabel, {color: c.textPrimary}]}>Transport</Text>
                 <View style={s.segmented}>
                   {TRANSPORTS.map(t => {
@@ -329,6 +368,17 @@ const s = StyleSheet.create({
   done: {fontSize: typeScale.body, fontWeight: weight.semibold},
   list: {paddingHorizontal: space.md, paddingTop: space.md},
   statusLine: {fontSize: typeScale.caption, paddingHorizontal: 2, paddingBottom: space.sm},
+
+  // Guided-ladder primary "Automatic" status card (GUIDED_AUTO_LADDER on).
+  autoCard: {
+    borderRadius: radius.md,
+    borderWidth: 1,
+    paddingVertical: 14,
+    paddingHorizontal: 14,
+    marginBottom: space.sm,
+  },
+  autoTitle: {fontSize: typeScale.body, fontWeight: weight.semibold},
+  autoStatus: {fontSize: typeScale.caption, marginTop: 4},
 
   // Preset radio rows (LayoutToggle palette, full-width row form)
   presetRow: {

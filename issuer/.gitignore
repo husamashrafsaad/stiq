@@ -11,6 +11,14 @@ invites.json
 mailbox_seen.json
 storage.json
 
+# Seeded private bridge lines (T14) — the organizer's per-deployment obfs4/webtunnel bridges;
+# runtime state, NEVER commit (leaking them burns the bridges).
+bridges.json
+
+# Encrypted community-archive exports (T16-S5). Even encrypted, keep the blob out of the repo —
+# it concentrates every community secret behind only a passphrase.
+*.stiqarch
+
 # Token domain-separation purpose keys (minted when STIQ_TOKEN_DOMAIN_SEP=1) — NEVER commit
 post_token_key_private.pem
 post_token_key_public.b64

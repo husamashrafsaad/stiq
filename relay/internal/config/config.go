@@ -94,6 +94,15 @@ type Config struct {
 	OrganizerPubkeys []string `json:"organizer_pubkeys"`
 	// DataDir, when set, enables persistent event storage (badger).
 	DataDir string `json:"data_dir"`
+	// FDroidRepoDir, when set, enables the relay to statically serve an F-Droid-format update
+	// repository under /fdroid/ on the SAME loopback mux the onion targets (T9 in-app signed APK
+	// updates over Tor). Empty (the default) leaves the route UNREGISTERED — the feature ships dark
+	// and relay behaviour is byte-identical (a /fdroid/ GET falls through to khatru's 404). Load
+	// performs NO default substitution (mirrors DataDir). RESTART-ONLY (same class as DataDir): it
+	// is read once at boot in main.go and is intentionally NOT in the SIGHUP hot-reload set. The
+	// relay stays author-blind: it only streams file bytes and performs no content inspection; the
+	// client verifies the signed index-v1.jar + pinned cert, granting the relay zero trust.
+	FDroidRepoDir string `json:"fdroid_repo_dir"`
 	// MembershipFile persists the spent-token and bound-npub sets. Empty = in-memory only.
 	MembershipFile string `json:"membership_file"`
 	// PoWDifficulty is the NIP-13 leading-zero-bit difficulty required on kind-1059 gift

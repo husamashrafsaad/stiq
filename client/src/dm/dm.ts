@@ -173,11 +173,19 @@ async function mineJs(
  * falling back to the pure-JS miner otherwise. The event is pre-serialized with a fixed-width
  * zero-padded nonce placeholder so the miner only rewrites those digits. Returns the signed,
  * PoW-bearing gift wrap ready to publish.
+ *
+ * `extraTags` (default undefined ⇒ byte-identical to today) is a backward-compatible seam for the
+ * FMD evaluation prototype (T18-S4): any extra tags are appended AFTER the `nonce` tag so they are
+ * covered by both the wrap id and the mined proof-of-work, yet the placeholder still resolves to
+ * the nonce (it precedes `extraTags` in the serialized array). This function never reads config —
+ * the caller decides whether to pass a flag tag, and only does so when FMD_EVAL_ENABLED (T18-S7),
+ * so a shipped build passes nothing and the wrap is unchanged.
  */
 export async function mineGiftWrap(
   seal: Event,
   recipientPubkey: string,
   difficulty: number,
+  extraTags?: string[][],
 ): Promise<Event> {
   const ephemeralSecretKey = generateSecretKey();
   const conversationKey = nip44.utils.getConversationKey(ephemeralSecretKey, recipientPubkey);
@@ -188,7 +196,12 @@ export async function mineGiftWrap(
     created_at: randomPastTimestamp(),
     content: nip44.encrypt(JSON.stringify(seal), conversationKey),
     // The nonce value starts as a zero-padded placeholder; mining only rewrites these digits.
-    tags: [['p', recipientPubkey], ['nonce', placeholder, String(difficulty)]] as string[][],
+    // extraTags (if any) trail the nonce, so `indexOf(placeholder)` still lands on the nonce.
+    tags: [
+      ['p', recipientPubkey],
+      ['nonce', placeholder, String(difficulty)],
+      ...(extraTags ?? []),
+    ] as string[][],
   };
 
   // NIP-01 serialization. Everything up to and including the nonce is ASCII (hex keys, digits),

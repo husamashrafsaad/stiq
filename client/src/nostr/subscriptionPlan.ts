@@ -45,7 +45,13 @@ import type {EventStore} from './store';
 import {warnKindDrift, type Subscription, type SubscriptionPlan} from './RelayClient';
 import type {ReqFilter} from './protocol';
 import {Kind} from './events';
-import {FEED_KINDS, SUBSCRIBED_KINDS} from '../contracts';
+import {
+  FEED_KINDS,
+  SUBSCRIBED_KINDS,
+  KIND_VOICE_MESSAGE,
+  KIND_VOICE_COMMENT,
+  KIND_PICTURE,
+} from '../contracts';
 import {KIND_TAG_POLICY} from '../feed/tagPolicy';
 import {D_IDENTITY_PROFILE} from '../profile/identityDoc';
 import {COLD_FEED_LIMIT} from '../config';
@@ -60,6 +66,34 @@ import {COLD_FEED_LIMIT} from '../config';
  * this module.
  */
 export {FEED_KINDS};
+
+/**
+ * The MEDIA-heavy feed kinds excluded from the low-bandwidth text-only reconcile: NIP-A0 voice note
+ * (1222) / voice reply (1244) and the Stiq Pictures pixel-art kind (30351). Derived from the contract
+ * constants (never bare literals). 30351 is not currently in FEED_KINDS, so filtering it is a defensive
+ * no-op that stays correct if a dedicated picture event is later added to the feed.
+ */
+const TEXT_ONLY_EXCLUDED_KINDS: readonly number[] = [
+  KIND_VOICE_MESSAGE,
+  KIND_VOICE_COMMENT,
+  KIND_PICTURE,
+];
+
+/**
+ * FEED_KINDS with the media-heavy kinds removed — the kind set the LOW-BANDWIDTH degraded reconcile
+ * uses (gated behind SYNC_LOW_BANDWIDTH at the App.tsx call site) so a metered / slow Tor circuit
+ * fetches text posts/comments/reactions/reports/articles/polls/channel-messages FIRST and defers the
+ * large voice/picture events. Kept text: Post(1)/Reaction(7)/Comment(1111)/Report(1984)/spend-witness
+ * (1986)/Article(30023)/Poll(1068)/PollResponse(1018)/LiveChat(1311)/LiveActivity(30311).
+ *
+ * FEED_KINDS itself is UNCHANGED — this is a DERIVED subset. Both the wire reconcile filter and the
+ * getItems snapshot must use this identical set in lockstep (see {@link buildReconcileFilter}'s `kinds`
+ * override) or the two sides fingerprint different universes. NEW and currently UNUSED until App.tsx
+ * wiring flips SYNC_LOW_BANDWIDTH (a later subtask), so introducing it changes no runtime behavior.
+ */
+export const TEXT_ONLY_FEED_KINDS: number[] = FEED_KINDS.filter(
+  k => !TEXT_ONLY_EXCLUDED_KINDS.includes(k),
+);
 
 /**
  * NIP-17 lets a gift wrap's `created_at` be back-dated up to ~2 days to obscure timing, so a
@@ -291,6 +325,11 @@ export const SYNC_ROUTINE_WINDOW_SECONDS = 7 * 24 * 60 * 60;
  *     preserving today's cold-cache behavior.
  * NEVER sets both `since` and `limit`.
  *
+ * The optional `kinds` override (default FEED_KINDS) drives BOTH the wire filter's `kinds` AND the
+ * high-water computation, so the low-bandwidth path can pass {@link TEXT_ONLY_FEED_KINDS} and keep the
+ * two sides reconciling the identical universe (the getItems snapshot at the App.tsx call site MUST be
+ * given the SAME kind set — a bound mismatch would corrupt the round).
+ *
  * NEW and currently UNUSED (App.tsx wiring is a later subtask): buildFeedFilter stays the negFallback
  * regression firewall, so introducing this changes no runtime behavior until it is wired behind the
  * SYNC_TOR_TUNING flag.
@@ -302,14 +341,16 @@ export function buildReconcileFilter(
     feedLimit?: number;
     watermarkSince?: number;
     windowSeconds?: number;
+    kinds?: number[];
   },
 ): ReqFilter {
   const overlap = opts.overlapSeconds ?? DEFAULT_OVERLAP_SECONDS;
   const feedLimit = opts.feedLimit ?? DEFAULT_FEED_LIMIT;
   const windowSeconds = opts.windowSeconds ?? SYNC_ROUTINE_WINDOW_SECONDS;
+  const kinds = opts.kinds ?? FEED_KINDS;
 
-  const filter: ReqFilter = {kinds: FEED_KINDS};
-  const hw = highWaterSince(store, FEED_KINDS, overlap);
+  const filter: ReqFilter = {kinds};
+  const hw = highWaterSince(store, kinds, overlap);
 
   if (opts.watermarkSince !== undefined) {
     let since = Math.max(opts.watermarkSince - overlap, hw ?? 0);

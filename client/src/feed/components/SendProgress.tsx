@@ -17,6 +17,7 @@ import React, {useEffect, useRef} from 'react';
 import {Animated, Easing, Pressable, StyleSheet, Text, View} from 'react-native';
 import {colors, type as typeScale, weight} from '../../ui/theme';
 import type {SendStatus} from '../../nostr/outbox';
+import {calmRejection} from '../rejectionMessages';
 
 export interface SendProgressProps {
   status?: SendStatus;
@@ -77,6 +78,10 @@ export function SendProgress({status, reason, onRetry, onCancel, size = 16}: Sen
   // event just earns the same "no" (C3), so it shows Cancel only.
   if (status === 'failed' || status === 'rejected') {
     const canRetry = status === 'failed';
+    // Map the raw relay reason to calm, plain-language copy at RENDER time only (the raw message
+    // stays in the outbox/logs). An unknown/legacy code falls back to the raw prose with no
+    // next-step — byte-identical to what the user saw before T12.
+    const calm = reason ? calmRejection(reason) : null;
     return (
       <View style={s.failedWrap}>
         <View style={s.failedRow}>
@@ -92,8 +97,13 @@ export function SendProgress({status, reason, onRetry, onCancel, size = 16}: Sen
             </Pressable>
           )}
         </View>
-        {reason ? (
-          <Text style={s.reason} numberOfLines={2}>{reason}</Text>
+        {calm ? (
+          <>
+            <Text style={s.reason} numberOfLines={2}>{calm.text}</Text>
+            {calm.nextStep ? (
+              <Text style={s.nextStep} numberOfLines={1}>{calm.nextStep}</Text>
+            ) : null}
+          </>
         ) : null}
       </View>
     );
@@ -129,6 +139,7 @@ const s = StyleSheet.create({
   failedRow: {flexDirection: 'row', alignItems: 'center', gap: 8},
   failedText: {fontSize: typeScale.micro + 1, color: colors.danger, fontWeight: weight.semibold},
   reason: {fontSize: typeScale.micro, color: colors.textMuted, textAlign: 'right', maxWidth: 200},
+  nextStep: {fontSize: typeScale.micro, color: colors.textMuted, textAlign: 'right', maxWidth: 200},
   retry: {fontSize: typeScale.micro + 1, color: colors.accent, fontWeight: weight.semibold},
   cancel: {fontSize: typeScale.micro + 1, color: colors.textMuted, fontWeight: weight.semibold},
 });

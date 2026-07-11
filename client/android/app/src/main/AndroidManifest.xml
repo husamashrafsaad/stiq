@@ -16,6 +16,11 @@
     <!-- QR code scanner: read join codes from camera -->
     <uses-permission android:name="android.permission.CAMERA" />
 
+    <!-- In-app updater (T9): PackageInstaller session install of a Tor-downloaded, signer-verified
+         APK. The OS still shows its own install-confirm UI and the user must grant "install unknown
+         apps" the first time (canRequestPackageInstalls). -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
     <!-- Package visibility (Android 11+): so the external hand-off can detect Tor Browser
          (isAppInstalled) and open a link in it (ACTION_VIEW + setPackage), and resolve a default
          browser for the fallback. Without this, other packages are invisible and the hand-off fails. -->
@@ -84,9 +89,26 @@
         android:process=":tor"
         android:foregroundServiceType="dataSync" />
       <!-- Headless JS service for WorkManager background sync (PLAN.md Obj. 4).
-           Not exported — only SyncWorker (same process) starts it. -->
+           Not exported — only SyncWorker (same process) or the UnifiedPush receiver (T1, same
+           process) starts it. foregroundServiceType=dataSync so StiqUnifiedPushReceiver.onMessage can
+           start it via startForegroundService from a background/killed state on API 34+. -->
       <service
         android:name=".StiqSyncService"
-        android:exported="false" />
+        android:exported="false"
+        android:foregroundServiceType="dataSync" />
+      <!-- UnifiedPush distributor → app broadcasts (T1). EXPORTED is required so the distributor (a
+           separate app, e.g. ntfy) can deliver NEW_ENDPOINT and the content-free MESSAGE wake. The
+           wake carries ZERO content: onMessage just starts StiqSyncService, which derives any
+           title-only notification locally over Tor. -->
+      <receiver
+        android:name=".StiqUnifiedPushReceiver"
+        android:exported="true">
+        <intent-filter>
+            <action android:name="org.unifiedpush.android.connector.MESSAGE" />
+            <action android:name="org.unifiedpush.android.connector.NEW_ENDPOINT" />
+            <action android:name="org.unifiedpush.android.connector.REGISTRATION_FAILED" />
+            <action android:name="org.unifiedpush.android.connector.UNREGISTERED" />
+        </intent-filter>
+      </receiver>
     </application>
 </manifest>

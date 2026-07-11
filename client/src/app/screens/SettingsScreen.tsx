@@ -29,9 +29,12 @@ import type {KeySlot} from '../../keys/keyRing';
 import {validateEndpoint} from '../../media/mediaSettings';
 import {isTorBrowserId, type InstalledBrowser} from '../../browser/browserData';
 import {describeConnection, type ConnectionState} from '../../connection';
+import type {ConnectionPhase} from '../../tor/ladder';
+import {GUIDED_AUTO_LADDER} from '../../config';
 import {DEFAULT_TOR_PREFS, type TorConnectionPrefs} from '../../tor/torSettings';
 import {ConnectionSheet, MODE_LABEL} from './ConnectionSheet';
 import {PasswordsScreen} from './PasswordsScreen';
+import {SyncDebugScreen} from './SyncDebugScreen';
 import {getVaultServices} from '../../vault/vaultService';
 
 export interface SettingsScreenProps {
@@ -92,6 +95,11 @@ export interface SettingsScreenProps {
   onListBrowsers?: () => Promise<InstalledBrowser[]>;
   /** Live Tor connection state (drives the CONNECTION status row). */
   connection?: ConnectionState;
+  /**
+   * Guided-ladder plain-language phase (T2, GUIDED_AUTO_LADDER). Forwarded to the ConnectionSheet so
+   * its "Automatic" status card narrates the real rung. Null when the flag is off (preset-first sheet).
+   */
+  torPhase?: ConnectionPhase | null;
   /** Read the user's Tor connection preferences (mode + advanced). */
   onGetConnectionPrefs?: () => TorConnectionPrefs;
   /** Persist new Tor connection preferences AND reconnect under them. */
@@ -127,6 +135,7 @@ export function SettingsScreen({
   onSetPreferredBrowser,
   onListBrowsers,
   connection,
+  torPhase,
   onGetConnectionPrefs,
   onApplyConnectionPrefs,
   onSignOut,
@@ -159,6 +168,8 @@ export function SettingsScreen({
   // Connection mode sheet (opened from the CONNECTION row); prefs seeded when the modal opens.
   const [connectionSheetOpen, setConnectionSheetOpen] = useState(false);
   const [passwordsOpen, setPasswordsOpen] = useState(false);
+  // Dev-only sync diagnostics sub-screen (never rendered in a member build — see __DEV__ gate below).
+  const [syncDebugOpen, setSyncDebugOpen] = useState(false);
   const hasVault = getVaultServices() !== null;
   const [connectionPrefs, setConnectionPrefs] = useState<TorConnectionPrefs>(DEFAULT_TOR_PREFS);
 
@@ -551,6 +562,19 @@ export function SettingsScreen({
             </>
           )}
 
+          {/* ── Diagnostics (dev builds only — never shipped to members) ── */}
+          {__DEV__ && (
+            <>
+              <SectionHeader label="DIAGNOSTICS" color={c.textMuted} />
+              <NavRow
+                label="Sync diagnostics 🔧"
+                value="Reconcile stats"
+                onPress={() => setSyncDebugOpen(true)}
+                c={c}
+              />
+            </>
+          )}
+
           {/* ── Security ────────────────────────────────── */}
           {onSetPinEnabled !== undefined && (
             <>
@@ -671,6 +695,7 @@ export function SettingsScreen({
           onClose={() => setConnectionSheetOpen(false)}
           c={c}
           connection={connState}
+          phase={GUIDED_AUTO_LADDER ? torPhase : null}
           prefs={connectionPrefs}
           onApply={prefs => {
             setConnectionPrefs(prefs);
@@ -710,6 +735,11 @@ export function SettingsScreen({
 
       {/* Password vault — saved third-party logins (biometric/PIN gated) */}
       <PasswordsScreen visible={passwordsOpen} onClose={() => setPasswordsOpen(false)} />
+
+      {/* Sync diagnostics — dev builds only (read-only view over the reconcile-stats ring buffer) */}
+      {__DEV__ && (
+        <SyncDebugScreen visible={syncDebugOpen} onClose={() => setSyncDebugOpen(false)} c={c} />
+      )}
 
       {/* PIN verification dialog — shown when disabling PIN lock */}
       <Modal visible={pinDialogVisible} transparent animationType="fade" onRequestClose={() => setPinDialogVisible(false)}>

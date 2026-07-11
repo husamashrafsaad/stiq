@@ -89,6 +89,17 @@ export function signLimits(limits) {
 }
 
 /**
+ * (T14-S5) Sign the seeded pluggable-transport bridge lines (obfs4 / webtunnel) as a kind-30078
+ * d=stiq:bridges event so already-enrolled members receive them over the existing organizer-config
+ * rail (the join code's `br` array covers brand-new members). Compact wire {b:[lines]} — the client
+ * ingest (AppRuntime, gated by COMMUNITY_SEEDED_BRIDGES) re-validates each line and caps the set.
+ */
+export function signBridges(lines) {
+  const b = Array.isArray(lines) ? lines.filter(l => typeof l === 'string') : [];
+  return signConfig('stiq:bridges', [], JSON.stringify({b}));
+}
+
+/**
  * Sign per-moderator action scopes (kind-30078, d=stiq:permissions). The dashboard stores scopes
  * keyed by npub (friendly); here each npub is decoded to its hex pubkey for the wire content the
  * client + relay read: {def:[scopes], mods:{<hexpubkey>:[scopes]}}. Malformed npubs are skipped.

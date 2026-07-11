@@ -988,3 +988,82 @@ describe('SqliteEventStore compaction ships dark (COMPACTION_V2 = false)', () =>
     expect(store.has('exp')).toBe(true);
   });
 });
+
+// ── Compaction observer (T16-S3 durable feed-state snapshot hook) ──────────────────────────────────
+// pruneRetention fires setCompactionObserver's callback at its END, but ONLY when COMPACTION_V2 is on
+// AND a real compaction removed rows. The shipped flag is false, so with the default import the observer
+// must NEVER fire (ship-dark: zero snapshot side effects). The flag-ON fire path is exercised via module
+// isolation (jest.doMock('../config', { COMPACTION_V2: true }) + a fresh require).
+describe('SqliteEventStore.setCompactionObserver (T16-S3)', () => {
+  it('does NOT fire when the flag is off, even though a count-cap prune removed rows', async () => {
+    const store = new SqliteEventStore(new FakeSqliteDb());
+    for (let i = 0; i < TIMELINE_RETENTION + 3; i++) store.save(ev(`p${i}`, 1, i));
+    let calls = 0;
+    store.setCompactionObserver(() => {
+      calls++;
+    });
+    const pruned = await store.pruneRetention();
+    expect(pruned).toBe(3); // the count-cap prune DID remove rows…
+    expect(calls).toBe(0); //  …but the observer stays silent with COMPACTION_V2 off (ship-dark)
+  }, 20000);
+
+  it('fires once (with the store) after a real compaction when COMPACTION_V2 is on', async () => {
+    jest.resetModules();
+    jest.doMock('../config', () => ({...jest.requireActual('../config'), COMPACTION_V2: true}));
+    try {
+      const {SqliteEventStore: FlagOnStore} = require('./sqliteStore') as typeof import('./sqliteStore');
+      const store = new FlagOnStore(new FakeSqliteDb());
+      const seen: unknown[] = [];
+      store.setCompactionObserver(s => seen.push(s));
+      store.save(evT('old', 30078, 100, [['d', 's']]));
+      store.save(evT('new', 30078, 200, [['d', 's']])); // supersedes 'old' → collapse removes 1
+      const pruned = await store.pruneRetention();
+      expect(pruned).toBe(1);
+      expect(seen).toHaveLength(1); // fired exactly once…
+      expect(seen[0]).toBe(store); //  …with the store instance
+    } finally {
+      jest.dontMock('../config');
+      jest.resetModules();
+    }
+  });
+
+  it('does NOT fire when the flag is on but nothing was pruned', async () => {
+    jest.resetModules();
+    jest.doMock('../config', () => ({...jest.requireActual('../config'), COMPACTION_V2: true}));
+    try {
+      const {SqliteEventStore: FlagOnStore} = require('./sqliteStore') as typeof import('./sqliteStore');
+      const store = new FlagOnStore(new FakeSqliteDb());
+      let calls = 0;
+      store.setCompactionObserver(() => {
+        calls++;
+      });
+      store.save(ev('lone', 1, 1)); // under caps, nothing to collapse/expire
+      expect(await store.pruneRetention()).toBe(0);
+      expect(calls).toBe(0);
+    } finally {
+      jest.dontMock('../config');
+      jest.resetModules();
+    }
+  });
+
+  it('clears the observer when set to undefined', async () => {
+    jest.resetModules();
+    jest.doMock('../config', () => ({...jest.requireActual('../config'), COMPACTION_V2: true}));
+    try {
+      const {SqliteEventStore: FlagOnStore} = require('./sqliteStore') as typeof import('./sqliteStore');
+      const store = new FlagOnStore(new FakeSqliteDb());
+      let calls = 0;
+      store.setCompactionObserver(() => {
+        calls++;
+      });
+      store.setCompactionObserver(undefined); // deregister
+      store.save(evT('old', 30078, 100, [['d', 's']]));
+      store.save(evT('new', 30078, 200, [['d', 's']]));
+      expect(await store.pruneRetention()).toBe(1); // compaction still happens…
+      expect(calls).toBe(0); //                        …but no observer is notified
+    } finally {
+      jest.dontMock('../config');
+      jest.resetModules();
+    }
+  });
+});

@@ -103,6 +103,15 @@ export const SYNC_TOR_TUNING = false as boolean;
 export const SYNC_LOW_BANDWIDTH = false as boolean;
 
 /**
+ * T10 tuning constants consumed by App.tsx startRelay when SYNC_TOR_TUNING is on. Higher initiator
+ * branching (32 vs the default 16) and a 128 KiB bounded outbound frame cut reconciliation
+ * round-trips over Tor while staying wire-compatible (the responder reads explicit bounds). Inert
+ * unless SYNC_TOR_TUNING is true.
+ */
+export const SYNC_TOR_BUCKETS = 32;
+export const SYNC_TOR_FRAME_BYTES = 131072;
+
+/**
  * T12 — Trust the relay's machine-readable reject-code table for the retryable/terminal send
  * decision (gated ALSO on caps.rejectCodesVersion >= CAPS_REJECT_CODES_MACHINE_MIN). This ships
  * DEFAULT-ON as a kill-switch: calm-message rendering is always on regardless, but the retry

@@ -37,7 +37,9 @@ import {paragraphAlign, rtlVerticalFix} from '../../ui/textDirection';
 import {Icon} from '../../ui/icons';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import Clipboard from '@react-native-clipboard/clipboard';
-import {connectionLabel, isOnline, type ConnectionState} from '../../connection';
+import {isOnline, phaseAwareLabel, type ConnectionState} from '../../connection';
+import type {ConnectionPhase} from '../../tor/ladder';
+import {GUIDED_AUTO_LADDER} from '../../config';
 import type {Feed, FeedItem} from '../../feed/feed';
 import {resolveAuthor, resolveAuthorPubkey} from '../../blind/identity';
 import {arrangeFeed, feedTags, DEFAULT_RANKING, type SortMode, type RankingConfig} from '../../feed/sort';
@@ -142,6 +144,13 @@ export interface MainScreenProps {
   connection: ConnectionState;
   /** Live Tor bootstrap progress (real percent), so the offline banner can show forward progress. */
   torBootstrap?: import('../../tor/types').BootstrapProgress | null;
+  /**
+   * Guided-ladder plain-language phase (T2, GUIDED_AUTO_LADDER). When the auto-fallback ladder is
+   * on, App.tsx passes the live {@link ConnectionPhase} so the offline banner narrates the real rung
+   * ("Trying obfs4 bridges…") instead of the generic state label. Null when the flag is off — the
+   * banner then reads exactly as today (connectionLabel with the bootstrap percent).
+   */
+  torPhase?: ConnectionPhase | null;
   onUserActivity?: () => void;
   onRetry?: (eventId: string) => void;
   onCancelSend?: (eventId: string) => void;
@@ -381,6 +390,7 @@ export interface MainScreenProps {
 
 export function MainScreen({
   torBootstrap,
+  torPhase,
   feed,
   storeVersions = {channels: 0, groups: 0, identity: 0},
   inbox,
@@ -1717,7 +1727,7 @@ export function MainScreen({
           style={[styles.banner, styles.bannerOff]}
           onPress={() => setSettingsOpen(true)}
           android_ripple={{color: '#ffffff14'}}>
-          <Text style={styles.bannerText}>{connectionLabel(connection, torBootstrap?.percent)}  ·  Connection ›</Text>
+          <Text style={styles.bannerText}>{phaseAwareLabel(connection, GUIDED_AUTO_LADDER ? torPhase : null, torBootstrap?.percent)}  ·  Connection ›</Text>
         </Pressable>
       )}
       {!onSubScreen && (

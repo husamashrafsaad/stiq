@@ -5,6 +5,7 @@
  * This module only defines the state machine the UI renders against, so the offline-first
  * posture (no clearnet fallback) is encoded from the very first build.
  */
+import type {ConnectionPhase} from './tor/ladder';
 
 export type ConnectionState =
   | 'disconnected'
@@ -50,4 +51,27 @@ export function connectionLabel(state: ConnectionState, percent?: number | null)
 /** Whether the main feed may render. Only a live Tor circuit unlocks the UI. */
 export function isOnline(state: ConnectionState): boolean {
   return state === 'connected';
+}
+
+/**
+ * Guided-ladder-aware banner label (T2). When the app is walking the auto-fallback ladder it hands
+ * us a stiq-authored {@link ConnectionPhase}; while still connecting/offline we surface that plain-
+ * language line verbatim (e.g. "Trying obfs4 bridges · 45%", "Connecting directly through Tor is
+ * taking too long") instead of the generic state label — this is the "always a plain-language state"
+ * requirement. With no phase (flag off, or once connected) it falls back to {@link connectionLabel},
+ * so behaviour is byte-identical to today when the guided ladder is disabled. describeConnection /
+ * connectionLabel / isOnline are intentionally untouched (the feed gate stays connected-only).
+ */
+export function phaseAwareLabel(
+  state: ConnectionState,
+  phase: ConnectionPhase | null | undefined,
+  percent?: number | null,
+): string {
+  if (
+    phase &&
+    (state === 'starting-tor' || state === 'connecting-bridge' || state === 'offline')
+  ) {
+    return phase.plainLabel;
+  }
+  return connectionLabel(state, percent);
 }

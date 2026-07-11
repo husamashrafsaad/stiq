@@ -36,6 +36,8 @@ import type {Session} from '../../onboarding/enrollment';
 import type {Community} from '../../onboarding/community';
 import type {ConnectionState} from '../../connection';
 import type {BootstrapProgress} from '../../tor/types';
+import type {ConnectionPhase} from '../../tor/ladder';
+import {GUIDED_AUTO_LADDER} from '../../config';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {randomGradient, type GradientSpec} from '../../media/gradient';
 import {colors, radius, weight} from '../../ui/theme';
@@ -108,6 +110,13 @@ export interface OnboardingScreenProps {
   connection?: ConnectionState;
   /** Live Tor bootstrap progress (real percent + summary) for the connecting step. */
   torBootstrap?: BootstrapProgress | null;
+  /**
+   * Guided-ladder plain-language phase (T2, GUIDED_AUTO_LADDER). When the auto-fallback ladder is
+   * on, App.tsx passes the live {@link ConnectionPhase} here so the connecting step narrates the
+   * real rung ("Trying obfs4 bridges…" / "…is taking too long") instead of Tor's raw summary. Null
+   * when the flag is off — the step then renders exactly as today (torBootstrap.summary + 20s slow).
+   */
+  torPhase?: ConnectionPhase | null;
   /** Restart the Tor cascade under current prefs (the connect step's "Try again"). */
   onRetryTor?: () => void;
   onEnroll?: (
@@ -144,6 +153,7 @@ export interface OnboardingScreenProps {
 export function OnboardingScreen({
   connection = 'disconnected',
   torBootstrap,
+  torPhase,
   onRetryTor,
   onEnroll,
   onAutoExchange,
@@ -284,6 +294,7 @@ export function OnboardingScreen({
           inviteCode={step.inviteCode}
           connection={connection}
           torBootstrap={torBootstrap}
+          torPhase={torPhase}
           onRetryTor={onRetryTor}
           onAutoExchange={onAutoExchange}
           onSession={session => setStep({kind: 'identity', session})}
@@ -513,13 +524,14 @@ function CodeStep({
 type ConnectPhase = 'tor' | 'exchange';
 
 function ConnectingStep({
-  community, inviteCode, connection, torBootstrap, onRetryTor, onAutoExchange, onSession,
+  community, inviteCode, connection, torBootstrap, torPhase, onRetryTor, onAutoExchange, onSession,
   onBackToCode, onGetConnectionPrefs, onApplyConnectionPrefs,
 }: {
   community: Community;
   inviteCode: string;
   connection: ConnectionState;
   torBootstrap?: BootstrapProgress | null;
+  torPhase?: ConnectionPhase | null;
   onRetryTor?: () => void;
   onAutoExchange?: (community: Community, inviteCode: string) => Promise<ExchangeResult>;
   onSession: (session: Session) => void;
@@ -540,6 +552,12 @@ function ConnectingStep({
   const [slow, setSlow] = useState(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
 
+  // Guided auto-ladder is active only when the flag is on AND App.tsx is feeding a live phase.
+  // In that mode the connecting subtitle, the "slow" nudge and the bar percent are driven by the
+  // stiq-authored ConnectionPhase (deterministic, deadline-driven) rather than Tor's raw summary +
+  // a flat 20s timer. Off → torPhase is null and every path below falls back to today's behaviour.
+  const guided = GUIDED_AUTO_LADDER && torPhase != null;
+
   // Advance to the exchange only while Tor has a live circuit. If the daemon drops before the
   // credential arrives, return to the Tor phase; that cancels the in-flight exchange effect and
   // automatically starts a fresh one after the cascade reaches 100% again. Keeping phase='exchange'
@@ -555,12 +573,24 @@ function ConnectingStep({
 
   // While still waiting on Tor, flag a slow network after a grace period so the connection options
   // (and a manual restart) get a nudge. Reset whenever we (re)enter the Tor phase or restart Tor.
+  // The guided ladder drives "slow" deterministically off torPhase.kind (see showSlow below), so the
+  // flat 20s timer is the flag-OFF fallback only — skip arming it when the guided phase is present.
   useEffect(() => {
+    if (guided) { setSlow(false); return; }
     if (phase !== 'tor') { setSlow(false); return; }
     setSlow(false);
     const t = setTimeout(() => setSlow(true), 20_000);
     return () => clearTimeout(t);
-  }, [phase, torAttempt]);
+  }, [phase, torAttempt, guided]);
+
+  // Guided ladder: the nudge appears exactly when a rung hard-ceiling fires (ceiling-exceeded →
+  // escalating → exhausted), which the ladder ALWAYS resolves to — never a fixed timer. Flag off:
+  // the 20s `slow` timer above is authoritative.
+  const showSlow = guided
+    ? torPhase!.kind === 'ceiling-exceeded' ||
+      torPhase!.kind === 'escalating' ||
+      torPhase!.kind === 'exhausted'
+    : slow;
 
   // The blinded credential exchange. Runs only in the exchange phase (Tor already connected), so the
   // waitForTor inside onAutoExchange resolves immediately.
@@ -630,6 +660,7 @@ function ConnectingStep({
       connection={connection}
       prefs={onGetConnectionPrefs?.() ?? DEFAULT_TOR_PREFS}
       onApply={applyPrefs}
+      phase={GUIDED_AUTO_LADDER ? torPhase : null}
     />
   ) : null;
 
@@ -662,9 +693,12 @@ function ConnectingStep({
   // Real progress. Tor phase shows the daemon's actual bootstrap percent (floored so the bar isn't
   // empty at "starting"). The bar maps Tor to the first 80% of the journey and the exchange to the
   // last 20, so it only ever moves forward across the phase handoff.
+  // Percent comes from the daemon's live bootstrap (torBootstrap); under the guided ladder App.tsx
+  // also threads that same percent through torPhase, so honour it when torBootstrap is absent.
+  const livePercent = torBootstrap?.percent ?? (guided ? torPhase!.percent : undefined) ?? 0;
   const torPct = connection === 'connected'
     ? 100
-    : Math.max(connection === 'starting-tor' ? 4 : 0, torBootstrap?.percent ?? 0);
+    : Math.max(connection === 'starting-tor' ? 4 : 0, livePercent);
   const bar = phase === 'tor' ? Math.round(torPct * 0.8) : success ? 100 : 92;
 
   // Completed beats in the 4-step checklist (tor: 0–1, exchange: 2–3).
@@ -680,10 +714,14 @@ function ConnectingStep({
     ? 'Approved — welcome in'
     : phase === 'exchange'
       ? 'Getting your code approved over Tor…'
-      : torBootstrap?.summary
-        || (connection === 'offline' ? 'Reconnecting to Tor…'
-          : connection === 'starting-tor' ? 'Starting the Tor daemon…'
-          : 'Building a private circuit…');
+      // Guided ladder: always a stiq-authored plain-language line for the active rung / ceiling
+      // event — Tor's raw summary is intentionally never shown here.
+      : guided
+        ? torPhase!.plainLabel
+        : torBootstrap?.summary
+          || (connection === 'offline' ? 'Reconnecting to Tor…'
+            : connection === 'starting-tor' ? 'Starting the Tor daemon…'
+            : 'Building a private circuit…');
 
   return (
     <View style={s.connectWrap}>
@@ -717,7 +755,7 @@ function ConnectingStep({
         })}
       </View>
 
-      {phase === 'tor' && slow && (
+      {phase === 'tor' && showSlow && (
         <Text style={s.slowHint}>
           This is taking longer than usual on this network. You can change how you connect below.
         </Text>
@@ -735,7 +773,7 @@ function ConnectingStep({
               <Text style={s.optionsLinkText}>⚙  Connection options</Text>
             </Pressable>
           )}
-          {phase === 'tor' && onRetryTor && slow && (
+          {phase === 'tor' && onRetryTor && showSlow && (
             <Pressable style={s.optionsLink} onPress={restartTor} hitSlop={8}>
               <Text style={s.optionsLinkText}>↻  Restart Tor</Text>
             </Pressable>

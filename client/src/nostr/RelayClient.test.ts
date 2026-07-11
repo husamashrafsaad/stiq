@@ -1,5 +1,11 @@
 import {finalizeEvent, generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
-import {RelayClient, warnKindDrift, classifyRejection, type NegentropySyncOptions} from './RelayClient';
+import {
+  RelayClient,
+  warnKindDrift,
+  classifyRejection,
+  type NegentropySyncOptions,
+  type ReconcileStats,
+} from './RelayClient';
 import {InMemoryEventStore} from './store';
 import {FakeRelaySocket} from './socket.fake';
 import {Negentropy, NegentropyStorage} from './negentropy';
@@ -1649,5 +1655,178 @@ describe('warnKindDrift (shared C6 helper)', () => {
     warnKindDrift([9999], [1], 'ingest', seen); // same kind again → suppressed
     expect(warns()).toHaveLength(1);
     expect(seen.has(9999)).toBe(true);
+  });
+});
+
+describe('RelayClient NIP-77 instrumentation (T10-S3 onReconciled + buckets)', () => {
+  const FEED_KINDS = [1, 7, 1111, 1984];
+
+  /** negentropy options wired to a test store, with per-test overrides (onReconciled/buckets/etc). */
+  function negOptions(
+    store: InMemoryEventStore,
+    extra: Partial<NegentropySyncOptions> = {},
+  ): NegentropySyncOptions {
+    return {
+      subId: 'feed',
+      filter: {kinds: FEED_KINDS},
+      getItems: () => store.query({kinds: [1]}).map(e => ({id: e.id, timestamp: e.created_at})),
+      fallbackFilter: () => ({kinds: FEED_KINDS, since: 900}),
+      ...extra,
+    };
+  }
+
+  /** Act as the relay: answer NEG-OPEN/NEG-MSG with the server-role engine until NEG-CLOSE. */
+  function driveRelay(socket: FakeRelaySocket, server: Negentropy): void {
+    let idx = 0;
+    for (let guard = 0; guard < 100; guard++) {
+      if (idx >= socket.sent.length) break;
+      const frame = JSON.parse(socket.sent[idx++]!);
+      if (frame[0] === 'NEG-OPEN') {
+        socket.emit(JSON.stringify(['NEG-MSG', frame[1], server.reconcile(frame[3]).output]));
+      } else if (frame[0] === 'NEG-MSG') {
+        socket.emit(JSON.stringify(['NEG-MSG', frame[1], server.reconcile(frame[2]).output]));
+      } else if (frame[0] === 'NEG-CLOSE') {
+        return;
+      }
+    }
+  }
+
+  it('fires onReconciled once with fellBack=false and correct rounds/need/have on a completed reconcile', () => {
+    const store = new InMemoryEventStore();
+    const local = [makePost('a', 1000), makePost('b', 1001), makePost('c', 1002)];
+    for (const e of local) store.save(e);
+    // The relay holds everything local plus three events we don't have.
+    const extras = [makePost('x', 1003), makePost('y', 1004), makePost('z', 1005)];
+    const server = new Negentropy(
+      NegentropyStorage.fromItems([...local, ...extras].map(e => ({id: e.id, timestamp: e.created_at}))),
+    );
+
+    const socket = new FakeRelaySocket();
+    const stats: ReconcileStats[] = [];
+    new RelayClient(socket, store, {
+      plan: () => [],
+      negentropy: negOptions(store, {onReconciled: s => stats.push(s)}),
+    });
+
+    socket.simulateOpen();
+    driveRelay(socket, server);
+
+    expect(stats).toHaveLength(1);
+    const s = stats[0]!;
+    expect(s.subId).toBe('feed');
+    expect(s.fellBack).toBe(false);
+    expect(s.rounds).toBeGreaterThanOrEqual(1);
+    expect(s.wallMs).toBeGreaterThanOrEqual(0);
+    expect(s.need).toBe(3); // the three missing extras
+    expect(s.have).toBe(0); // the relay is a superset — nothing we hold that it lacks
+    expect(s.frameBytesOut).toBeGreaterThan(0);
+    expect(typeof s.at).toBe('number');
+  });
+
+  it('fires onReconciled once with fellBack=true on a NEG-ERROR and does NOT double-fire on the fallback EOSE', () => {
+    const store = new InMemoryEventStore();
+    store.save(makePost('a', 5000));
+    const socket = new FakeRelaySocket();
+    const stats: ReconcileStats[] = [];
+    new RelayClient(socket, store, {
+      plan: () => [],
+      negentropy: negOptions(store, {
+        fallbackFilter: () => ({kinds: FEED_KINDS, since: 4700}),
+        onReconciled: s => stats.push(s),
+      }),
+    });
+
+    socket.simulateOpen();
+    expect(JSON.parse(socket.sent[0]!)[0]).toBe('NEG-OPEN');
+
+    // The relay rejects the reconciliation session → one fell-back stat.
+    socket.emit(JSON.stringify(['NEG-ERROR', 'feed', 'blocked']));
+    expect(stats).toHaveLength(1);
+    expect(stats[0]!.fellBack).toBe(true);
+
+    // The legacy fallback REQ opened; its EOSE must NOT emit a SECOND stat.
+    expect(socket.sent.map(x => JSON.parse(x))).toContainEqual([
+      'REQ',
+      'feed',
+      {kinds: FEED_KINDS, since: 4700},
+    ]);
+    socket.emitEose('feed');
+    expect(stats).toHaveLength(1);
+  });
+
+  it('swallows a throwing onReconciled consumer — the round still completes and the feed marks synced', () => {
+    const store = new InMemoryEventStore();
+    const local = [makePost('a', 1000), makePost('b', 1001)];
+    for (const e of local) store.save(e);
+    const server = new Negentropy(
+      NegentropyStorage.fromItems(local.map(e => ({id: e.id, timestamp: e.created_at}))),
+    );
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, store, {
+      plan: () => [],
+      negentropy: negOptions(store, {
+        onReconciled: () => {
+          throw new Error('diagnostics consumer blew up');
+        },
+      }),
+    });
+    let synced = false;
+    client.onSynced(() => (synced = true));
+
+    socket.simulateOpen();
+    expect(() => driveRelay(socket, server)).not.toThrow();
+    expect(synced).toBe(true); // markSynced still fired despite the throwing consumer
+  });
+
+  it('forwards opts.buckets to the engine — an out-of-range value makes construction throw → fallback', () => {
+    const store = new InMemoryEventStore();
+    store.save(makePost('a', 5000));
+    const socket = new FakeRelaySocket();
+    const stats: ReconcileStats[] = [];
+    new RelayClient(socket, store, {
+      plan: () => [],
+      negentropy: negOptions(store, {
+        buckets: 1, // invalid ([2,256]); the DEFAULT (16) would NOT throw — so a fallback proves forwarding
+        fallbackFilter: () => ({kinds: FEED_KINDS, since: 4700}),
+        onReconciled: s => stats.push(s),
+      }),
+    });
+
+    socket.simulateOpen();
+    const frames = socket.sent.map(x => JSON.parse(x));
+    // Construction threw before initiate(), so no NEG-OPEN went out; the legacy REQ fired instead.
+    expect(frames.some(f => f[0] === 'NEG-OPEN')).toBe(false);
+    expect(frames).toContainEqual(['REQ', 'feed', {kinds: FEED_KINDS, since: 4700}]);
+    // The fell-back round emitted exactly one stat with rounds=0 (nothing was ever driven).
+    expect(stats).toHaveLength(1);
+    expect(stats[0]!.fellBack).toBe(true);
+    expect(stats[0]!.rounds).toBe(0);
+  });
+
+  it('reconciles the same delta with a forwarded non-default buckets (32) — branching stays wire-safe', () => {
+    const store = new InMemoryEventStore();
+    const local = [makePost('a', 1000), makePost('b', 1001), makePost('c', 1002)];
+    for (const e of local) store.save(e);
+    const extras = [makePost('x', 1003), makePost('y', 1004), makePost('z', 1005)];
+    const server = new Negentropy(
+      NegentropyStorage.fromItems([...local, ...extras].map(e => ({id: e.id, timestamp: e.created_at}))),
+    );
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, store, {
+      plan: () => [],
+      negentropy: negOptions(store, {buckets: 32}),
+    });
+    let synced = false;
+    client.onSynced(() => (synced = true));
+
+    socket.simulateOpen();
+    driveRelay(socket, server);
+
+    const frames = socket.sent.map(x => JSON.parse(x));
+    const idReq = frames.find(f => f[0] === 'REQ' && f[2] && Array.isArray(f[2].ids));
+    expect(idReq).toBeDefined();
+    expect(new Set(idReq[2].ids)).toEqual(new Set(extras.map(e => e.id)));
+    socket.emitEose(idReq[1]);
+    expect(synced).toBe(true);
   });
 });

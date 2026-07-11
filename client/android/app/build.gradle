@@ -185,6 +185,11 @@ dependencies {
     // WorkManager for jittered background sync (periodic wake/drain/sleep cycle)
     implementation("androidx.work:work-runtime-ktx:2.9.1")
 
+    // UnifiedPush connector (T1) — content-free push WAKE over a self-hosted ntfy distributor +
+    // Orbot. NO FCM / Google Play Services. Native-only dep (no @noble/hashes drift); every call
+    // path is gated dark behind the PUSH_UNIFIEDPUSH client flag until the watcher is advertised.
+    implementation("org.unifiedpush.android:connector:2.4.0")
+
     // androidx.webkit ProxyController — routes the opt-in full-page WebView through Tor's
     // HTTPTunnelPort (StiqWebProxy). Without this a WebView would use the OS network stack
     // and leak the user's real IP (PLAN.md §3.2).

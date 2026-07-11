@@ -120,6 +120,19 @@ func main() {
 	mux.Handle("/safebrowsing", sbService)
 	go watchSafeBrowsingKey(path, sbService)
 
+	// F-Droid update repo (T9): when fdroid_repo_dir names a readable directory, serve a signed
+	// F-Droid-format repository under /fdroid/ from the SAME loopback mux the onion targets — no new
+	// listener, no new port. The route is only registered when the dir is present, so the feature
+	// ships DARK: with fdroid_repo_dir unset the handler is nil and /fdroid/ falls through to khatru
+	// (a 404), byte-identical to before. fdroid_repo_dir is RESTART-ONLY — it is read here once at
+	// boot and is intentionally NOT wired into the SIGHUP Reloader.Apply hot-path (same class as
+	// data_dir). The relay stays author-blind (streams bytes, no content inspection); the client
+	// verifies the signed index + pinned cert. ServeMux matches the more-specific /fdroid/ prefix
+	// before "/", so khatru is unaffected.
+	if h, ok := relayapp.FDroidHandler(reloader.Config().FDroidRepoDir); ok {
+		mux.Handle("/fdroid/", http.StripPrefix("/fdroid/", h))
+	}
+
 	// Everything else (WebSocket upgrades + NIP-11 GET) goes to khatru, except that a NIP-11 GET is
 	// intercepted to splice the stiq-capabilities block into the document (see stiqNIP11Handler). The
 	// live config is read through reloader.Config() so the advertised capabilities reflect SIGHUP

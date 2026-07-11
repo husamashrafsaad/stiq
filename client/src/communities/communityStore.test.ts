@@ -118,6 +118,32 @@ describe('CommunityStore', () => {
     expect((await store.active())?.communityKey).toBe('SECRET==');
   });
 
+  it('never wipes storagePolicy when an incoming record omits it (absent-stays-absent, T16)', async () => {
+    const store = new CommunityStore(new InMemorySecureStorage());
+    const policy = {reactionCap: 500, timelineCap: 400, maxAgeDays: 30, collapseReplaceable: true};
+    await store.upsert(baseCommunity({storagePolicy: policy}));
+    expect((await store.active())?.storagePolicy).toEqual(policy);
+    // A later upsert that carries no storagePolicy (unrelated partial, or org stopped publishing it)
+    // must NOT erase the last-known caps — that would silently revert to the generous defaults.
+    await store.upsert(baseCommunity());
+    expect((await store.active())?.storagePolicy).toEqual(policy);
+  });
+
+  it('an explicit storagePolicy: undefined on upsert cannot erase a stored policy (guard)', async () => {
+    const store = new CommunityStore(new InMemorySecureStorage());
+    const policy = {timelineCap: 300};
+    await store.upsert(baseCommunity({storagePolicy: policy}));
+    await store.upsert({id: communityId(ONION_A), relayUrl: ONION_A, storagePolicy: undefined});
+    expect((await store.active())?.storagePolicy).toEqual(policy);
+  });
+
+  it('a caller MAY intentionally replace storagePolicy by passing a new one (not erasure)', async () => {
+    const store = new CommunityStore(new InMemorySecureStorage());
+    await store.upsert(baseCommunity({storagePolicy: {timelineCap: 300}}));
+    await store.upsert(baseCommunity({storagePolicy: {timelineCap: 250}}));
+    expect((await store.active())?.storagePolicy).toEqual({timelineCap: 250});
+  });
+
   it('toEnrolledCommunity omits absent optional fields (no undefined keys to clobber with)', () => {
     const minimal = toEnrolledCommunity({relayUrl: ONION_A, issuerPublicKey: 'KEYA'});
     expect('communityKey' in minimal).toBe(false);
