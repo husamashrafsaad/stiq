@@ -147,6 +147,15 @@ export interface Community {
    * meter. Surfaced as the join code's `rk` field. ABSENT ⇒ read draws fall back to `issuerPublicKey`.
    */
   readIssuerPublicKey?: string;
+  /**
+   * Organizer-seeded obfs4/webtunnel bridge lines (join-code `br`, T14), no leading 'Bridge '. A
+   * zero-network fallback for the webtunnel tier, which ships no bundled bridges
+   * (DEFAULT_WEBTUNNEL_BRIDGES=[]) and otherwise silently skips its ladder rung when the moat is
+   * blocked. Validated (obfs4/webtunnel only), deduped, and capped by parseJoinCode. Absent ⇒ the
+   * cascade behaves exactly as today. Consumed (behind COMMUNITY_SEEDED_BRIDGES) by App.tsx
+   * resolveBridges — a separate subtask; parsing/storing it here is harmless with the flag off.
+   */
+  seededBridges?: string[];
 }
 
 export type CommunityResult =

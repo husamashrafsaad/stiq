@@ -109,6 +109,11 @@ import {buildFeed, clearItemCache, toFeedItem, type Feed, type FeedItem} from '.
 import {publishPost, publishArticle, type Signer} from '../feed/compose';
 import {MediaSettingsStore} from '../media/mediaSettings';
 import {TorSettingsStore, type TorConnectionPrefs} from '../tor/torSettings';
+// Device-global Tor network memory (last-working bridges, global + per-network-class). Wiped on a
+// full duress/identity reset so a seized device reveals no record of which transports/bridges the
+// user reached the network with. NOT touched by per-community removeCommunity (device-global, not
+// per-community). See bridgeCache.ts clearAllNetworkClassBridges docstring for the wiring contract.
+import {clearCachedBridges, clearAllNetworkClassBridges} from '../tor/bridgeCache';
 import {
   deriveOnionAuth,
   setActiveOnionAuth,
@@ -5769,6 +5774,12 @@ export class AppRuntime {
         await keyRing.clear();
         // Pre-silo legacy globals the migration copies but never moves (incl. raw stiq.identity.sk).
         await wipeLegacyGlobals(storage);
+        // Device-global Tor network memory: the last-working bridge set (global cache) AND every
+        // per-network-class entry (stiq.tor.bridges.net.<class>). Erased here so a full reset leaves
+        // no trace of which transports/bridges reached the network — the "wiped on a duress reset"
+        // promise in bridgeCache.ts. Both are best-effort internally (never throw).
+        await clearCachedBridges(storage);
+        await clearAllNetworkClassBridges(storage);
       },
     };
   }

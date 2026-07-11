@@ -53,6 +53,13 @@ export interface TorStartConfig {
    * auth-gated onion, unchanged from single-mirror behaviour.
    */
   onionAuthExtra?: Array<{onionHost: string; privKeyBase32: string}>;
+  /**
+   * When true the native torrc uses the battery-friendly mobile padding block
+   * (ConnectionPadding auto / ReducedConnectionPadding 1) + DormantClientTimeout so the daemon
+   * can idle dormant in background instead of being killed. Absent/false → the existing
+   * active-session liveness block, byte-identical.
+   */
+  dormancy?: boolean;
 }
 
 /**

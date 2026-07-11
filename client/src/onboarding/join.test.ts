@@ -26,6 +26,14 @@ const POST_KEY = Buffer.from('post-issuer-key').toString('base64');
 const READ_KEY = Buffer.from('read-issuer-key').toString('base64');
 // Valid unpadded-uppercase-base32 x25519 onion-auth key (52 chars from [A-Z2-7]).
 const AUTH_KEY = 'A'.repeat(52);
+// Organizer-seeded bridge lines (join-code `br`, T14). The valid two match validateBridgeLine's
+// obfs4/webtunnel shapes (40-hex fingerprint etc.); the rest are the kinds parseJoinCode must drop.
+const OBFS4_BRIDGE = 'obfs4 1.2.3.4:443 0123456789ABCDEF0123456789ABCDEF01234567 cert=AbCdEf iat-mode=0';
+const WEBTUNNEL_BRIDGE =
+  'webtunnel 5.6.7.8:443 89ABCDEF0123456789ABCDEF0123456789ABCDEF url=https://tunnel.example.com/xyz';
+const SNOWFLAKE_BRIDGE = 'snowflake 1.1.1.1:1 fingerprint=2B280B23E1107BB62ABFC40DDCC8824814F80A72';
+const VANILLA_BRIDGE = '9.9.9.9:443 0123456789ABCDEF0123456789ABCDEF01234567';
+const INVALID_BRIDGE = 'not a bridge line at all';
 
 const FULL: Community = {
   relayUrl: ONION,
@@ -274,6 +282,105 @@ describe('join code — token domain separation (pk/rk)', () => {
       inviteCode: INVITE,
     });
     expect(parseJoinCode(ok).ok).toBe(true);
+  });
+});
+
+// Organizer-seeded bridge lines (`br`, T14): a zero-network fallback for the webtunnel tier, which
+// ships no bundled bridges. parseJoinCode validates (obfs4/webtunnel only), dedupes, and caps at 12.
+// Parsing/storing is harmless with COMMUNITY_SEEDED_BRIDGES off; an old client ignores unknown `br`.
+describe('join code — organizer-seeded bridges (br)', () => {
+  it('(a) parses valid webtunnel + obfs4 br lines into community.seededBridges', () => {
+    const text = rawJoinCode(2, {
+      v: 2,
+      i: INVITE,
+      rs: [[ONION, null]],
+      cid: CID,
+      br: [WEBTUNNEL_BRIDGE, OBFS4_BRIDGE],
+    });
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.join.community.seededBridges).toContain(WEBTUNNEL_BRIDGE);
+      expect(parsed.join.community.seededBridges).toContain(OBFS4_BRIDGE);
+      // insertion order preserved (seeded-first = tried-first once App.tsx consumes it).
+      expect(parsed.join.community.seededBridges).toEqual([WEBTUNNEL_BRIDGE, OBFS4_BRIDGE]);
+    }
+  });
+
+  it('(b) drops invalid / snowflake / vanilla br lines, keeping only obfs4/webtunnel', () => {
+    const text = rawJoinCode(2, {
+      v: 2,
+      i: INVITE,
+      rs: [[ONION, null]],
+      cid: CID,
+      br: [SNOWFLAKE_BRIDGE, VANILLA_BRIDGE, INVALID_BRIDGE, OBFS4_BRIDGE],
+    });
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.join.community.seededBridges).toEqual([OBFS4_BRIDGE]);
+    }
+  });
+
+  it('(b2) leaves seededBridges undefined when every br line is invalid (never an empty array)', () => {
+    const text = rawJoinCode(2, {
+      v: 2,
+      i: INVITE,
+      rs: [[ONION, null]],
+      cid: CID,
+      br: [SNOWFLAKE_BRIDGE, VANILLA_BRIDGE, INVALID_BRIDGE],
+    });
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok && parsed.join.community.seededBridges).toBeUndefined();
+  });
+
+  it('dedupes repeated br lines via a Set', () => {
+    const text = rawJoinCode(2, {
+      v: 2,
+      i: INVITE,
+      rs: [[ONION, null]],
+      cid: CID,
+      br: [OBFS4_BRIDGE, OBFS4_BRIDGE, WEBTUNNEL_BRIDGE],
+    });
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.join.community.seededBridges).toEqual([OBFS4_BRIDGE, WEBTUNNEL_BRIDGE]);
+    }
+  });
+
+  it('(c) caps a >12 br list at MAX_SEEDED_BRIDGES (12), keeping the first 12', () => {
+    const many = Array.from(
+      {length: 15},
+      (_, i) => `obfs4 10.0.0.${i}:443 0123456789ABCDEF0123456789ABCDEF01234567 cert=AbCdEf iat-mode=0`,
+    );
+    const text = rawJoinCode(2, {v: 2, i: INVITE, rs: [[ONION, null]], cid: CID, br: many});
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.join.community.seededBridges?.length).toBe(12);
+      expect(parsed.join.community.seededBridges).toEqual(many.slice(0, 12));
+    }
+  });
+
+  it('(d) leaves seededBridges undefined when br is absent', () => {
+    const text = rawJoinCode(2, {v: 2, i: INVITE, rs: [[ONION, null]], cid: CID, ik: ISSUER});
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok && parsed.join.community.seededBridges).toBeUndefined();
+  });
+
+  it('(e) parses a v2 code WITHOUT br unchanged (back-compat)', () => {
+    const text = encodeJoinCode({community: FULL, inviteCode: INVITE});
+    const parsed = parseJoinCode(text);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.join.community.seededBridges).toBeUndefined();
+      // the rest of the code is byte-for-byte the same as before `br` existed.
+      expect(parsed.join.inviteCode).toBe(INVITE);
+      expect(parsed.join.community.relayUrl).toBe(FULL.relayUrl);
+      expect(parsed.join.community.cid).toBe(walletKeyFingerprint(FULL.issuerPublicKey));
+      expect(parsed.join.community.organizerPubkey).toBe(FULL.organizerPubkey);
+    }
   });
 });
 

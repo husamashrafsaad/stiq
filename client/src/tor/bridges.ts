@@ -170,6 +170,7 @@ export function buildStartConfig(opts?: {
   dataDir?: string;
   onionAuth?: TorStartConfig['onionAuth'];
   onionAuthExtra?: TorStartConfig['onionAuthExtra'];
+  dormancy?: boolean;
 }): TorStartConfig {
   const transport = opts?.transport ?? DEFAULT_TRANSPORT;
   const bridgeLines =
@@ -185,5 +186,6 @@ export function buildStartConfig(opts?: {
     ...(opts?.onionAuthExtra && opts.onionAuthExtra.length > 0
       ? {onionAuthExtra: opts.onionAuthExtra}
       : {}),
+    ...(opts?.dormancy ? {dormancy: true} : {}),
   };
 }

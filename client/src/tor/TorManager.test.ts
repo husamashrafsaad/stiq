@@ -1,5 +1,6 @@
 import {FIRST_PROGRESS_GRACE_MS, TorManager, requireTorTransport} from './TorManager';
 import {ScriptedTorBackend, UnavailableTorBackend} from './backend.fake';
+import {defaultBridgeLines} from './bridges';
 
 describe('TorManager', () => {
   it('connects via a bridge on successful bootstrap and exposes the SOCKS proxy', async () => {
@@ -477,5 +478,51 @@ describe('TorManager', () => {
     expect(manager.isOnionAuthActive(auth)).toBe(true);
     expect(manager.isOnionAuthActive(null)).toBe(false);
     expect(backend.lastConfig?.onionAuthExtra).toBeUndefined();
+  });
+
+  // T14-S1: regression net proving a Snowflake / WebTunnel start config flows through the manager
+  // to the backend unchanged (transport + bridge lines), so the ladder wiring can't silently drop
+  // or rewrite a transport on its way to the native daemon.
+  describe('transport passthrough (Snowflake + WebTunnel)', () => {
+    it('passes a snowflake start config through to the backend', async () => {
+      const backend = new ScriptedTorBackend([
+        {kind: 'starting'},
+        {kind: 'bootstrapping', percent: 50},
+        {kind: 'connected', socks: {host: '127.0.0.1', port: 1}},
+      ]);
+      const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000});
+      const snowflakeLines = defaultBridgeLines('snowflake');
+
+      const final = await manager.connect({
+        transport: 'snowflake',
+        bridgeLines: snowflakeLines,
+      });
+
+      expect(final).toBe('connected');
+      expect(backend.lastConfig?.transport).toBe('snowflake');
+      expect(backend.lastConfig?.bridgeLines).toEqual(snowflakeLines);
+    });
+
+    it('passes a webtunnel start config with pasted bridge lines through to the backend', async () => {
+      const backend = new ScriptedTorBackend([
+        {kind: 'starting'},
+        {kind: 'bootstrapping', percent: 50},
+        {kind: 'connected', socks: {host: '127.0.0.1', port: 1}},
+      ]);
+      const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000});
+      // DEFAULT_WEBTUNNEL_BRIDGES is empty (fetched/seeded at runtime), so supply a pasted line.
+      const webtunnelLines = [
+        'webtunnel 192.0.2.5:443 0000000000000000000000000000000000000000 url=https://example.com/wt ver=0.0.2',
+      ];
+
+      const final = await manager.connect({
+        transport: 'webtunnel',
+        bridgeLines: webtunnelLines,
+      });
+
+      expect(final).toBe('connected');
+      expect(backend.lastConfig?.transport).toBe('webtunnel');
+      expect(backend.lastConfig?.bridgeLines).toEqual(webtunnelLines);
+    });
   });
 });

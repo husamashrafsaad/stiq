@@ -173,6 +173,7 @@ dependencies {
     }
 
     // Bundled Tor daemon — info.guardianproject:tor-android from gpmaven (PLAN.md §3.2)
+    // STIQ invariant: bundled tor must be >= 0.4.8 for onion-service PoW puzzle solving (see client/src/tor/torVersion.ts).
     implementation("info.guardianproject:tor-android:0.4.8.22")
 
     // Pluggable transports: obfs4 + Snowflake via Controller API (Maven Central, no exec binary)

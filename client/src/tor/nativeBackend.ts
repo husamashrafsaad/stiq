@@ -14,13 +14,47 @@ import type {TorBackendEvent, TorStartConfig} from './types';
 interface StiqTorNativeModule {
   startTor(config: TorStartConfig): Promise<void>;
   stopTor(): Promise<void>;
+  // Optional (Android-only, added by T2-S2): coarse transport class of the current default network.
+  // Absent on iOS/older binaries → getNetworkClass() below returns 'unknown'.
+  getNetworkClass?(): Promise<string>;
 }
 
 const STATUS_EVENT = 'StiqTorStatus';
 
+/**
+ * Coarse transport class of the device's default network. Mirrors the native
+ * StiqTorModule.getNetworkClass() (and the StiqTorNetworkChange payload). Used to key the
+ * per-network-class bridge cache. 'unknown' means the device could not classify (no native
+ * module in jest/iOS, no active network, or a value the native layer didn't recognize).
+ */
+export type NetworkClass =
+  | 'wifi'
+  | 'cellular'
+  | 'ethernet'
+  | 'vpn'
+  | 'other'
+  | 'unknown';
+
 /** The native module, or undefined when it has not been built into this binary. */
 export function getNativeTorModule(): StiqTorNativeModule | undefined {
   return (NativeModules as {StiqTor?: StiqTorNativeModule}).StiqTor;
+}
+
+/**
+ * Resolve the current network class from the native module, normalizing any unexpected/absent
+ * value to 'unknown'. Never rejects — a classification failure must never break Tor connect logic.
+ */
+export async function getNetworkClass(): Promise<NetworkClass> {
+  const m = getNativeTorModule();
+  if (!m?.getNetworkClass) return 'unknown';
+  try {
+    const s = await m.getNetworkClass();
+    return (['wifi', 'cellular', 'ethernet', 'vpn', 'other'] as string[]).includes(s)
+      ? (s as NetworkClass)
+      : 'unknown';
+  } catch {
+    return 'unknown';
+  }
 }
 
 export class NativeTorBackend implements TorBackend {
@@ -31,6 +65,9 @@ export class NativeTorBackend implements TorBackend {
   }
 
   start(config: TorStartConfig): Promise<void> {
+    // config.transport is forwarded VERBATIM to the native layer; the accepted strings are a
+    // native contract governed by client/src/tor/transportContract.test.ts (they must match the
+    // Kotlin when()/ClientTransportPlugin arms in StiqTorModule.kt). Do not remap here.
     return this.native.startTor(config);
   }
 

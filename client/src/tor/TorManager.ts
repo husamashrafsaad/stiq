@@ -37,6 +37,12 @@ export interface TorManagerOptions {
    *  without the caller re-wiring on every community switch. Overrides the static
    *  `onionAuthExtra`. Inert (never called) until a caller supplies it. */
   resolveOnionAuthExtra?: () => TorStartConfig['onionAuthExtra'] | null;
+  /** When true the native torrc uses the battery-friendly mobile dormancy padding block +
+   *  DormantClientTimeout (so a backgrounded daemon can idle dormant instead of being killed).
+   *  Pure transport config, not manager state: threaded straight into `buildStartConfig(merged)`
+   *  via the `{...this.options}` spread in connect(). Absent/false → the active-session liveness
+   *  block, byte-identical. See TorStartConfig.dormancy. */
+  dormancy?: boolean;
 }
 
 const DEFAULT_BOOTSTRAP_TIMEOUT_MS = 60_000;

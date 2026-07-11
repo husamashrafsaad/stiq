@@ -41,6 +41,7 @@ import {isValidAuthKeyBase32} from '../tor/onionAuth';
 import {encodeTagPolicy, parseTagPolicy} from '../feed/tagPolicy';
 import {decodeCommunityKey} from '../blind/communityKey';
 import {walletKeyFingerprint} from '../blind/wallet';
+import {validateBridgeLine} from '../tor/torSettings';
 import {log} from '../util/log';
 
 export const JOIN_PREFIX = 'stiq:join:';
@@ -63,6 +64,14 @@ export const MIN_JOIN_VERSION = 1;
  * in FEATURE_3_4_BUILD_CONTRACT.md ("N (mirrors) capped at 5").
  */
 export const MAX_MIRRORS = 5;
+
+/**
+ * Hard cap on the number of organizer-seeded bridge lines a join code's `br` list may carry (T14).
+ * Extra lines are dropped at parse (see parseJoinCode), like `rs` at MAX_MIRRORS. Matches the user
+ * custom-bridge cap in ../tor/torSettings — Tor stalls past ~32 circuits, so cap well under that.
+ * Exported (like MAX_MIRRORS) so the store's normalize can re-validate against the same bound.
+ */
+export const MAX_SEEDED_BRIDGES = 12;
 
 /**
  * Hard caps on inbound join-code material. A join code reaches us from attacker-controllable
@@ -155,6 +164,13 @@ interface JoinJson {
   cid?: string;
   /** v2: OPTIONAL advisory expiry, unix seconds. UX only — the client never enforces it. */
   x?: number;
+  /**
+   * OPTIONAL organizer-seeded obfs4/webtunnel bridge lines (no leading 'Bridge '); a zero-network
+   * fallback for the webtunnel tier, which ships no bundled bridges (DEFAULT_WEBTUNNEL_BRIDGES=[]).
+   * Parsed+stored even with COMMUNITY_SEEDED_BRIDGES off (harmless — ignored until App.tsx consumes
+   * it in a later subtask); an OLD client just skips this unknown key, like the other optional fields.
+   */
+  br?: string[];
 }
 
 interface TextCodec {
@@ -439,6 +455,29 @@ export function parseJoinCode(text: string): JoinResult {
       return err('join code read issuer key is malformed');
     }
     community.readIssuerPublicKey = json.rk;
+  }
+  // Organizer-seeded bridge lines (`br`, T14) — a zero-network fallback for the webtunnel tier,
+  // which ships no bundled bridges. Each line is validated through the SAME per-line guard as a
+  // user-pasted custom bridge (validateBridgeLine: obfs4/webtunnel only, control-char/length
+  // rejected); snowflake/vanilla/invalid lines are dropped, the rest deduped and capped at
+  // MAX_SEEDED_BRIDGES. Only assigned when at least one line survives, so an absent/all-invalid
+  // `br` leaves community.seededBridges undefined (never an empty array). Unlike the crypto fields
+  // above, a malformed line is DROPPED rather than failing the whole code — a bad seeded bridge is
+  // an unusable reach hint, never a reason to brick an otherwise-good invite.
+  if (Array.isArray(json.br)) {
+    const seeded = [
+      ...new Set(
+        json.br
+          .map(line => String(line ?? '').trim())
+          .filter(line => {
+            const kind = validateBridgeLine(line);
+            return kind === 'obfs4' || kind === 'webtunnel';
+          }),
+      ),
+    ].slice(0, MAX_SEEDED_BRIDGES);
+    if (seeded.length > 0) {
+      community.seededBridges = seeded;
+    }
   }
   return {ok: true, join: {community, inviteCode}};
 }

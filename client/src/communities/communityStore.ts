@@ -24,8 +24,9 @@ import type {PostRules} from '../feed/postRules';
 import {normalizePictureRules, type PictureRules} from '../feed/pictureRules';
 import type {ReasonsConfig} from '../moderation/reasons';
 import type {RankingConfig} from '../feed/sort';
-import {MAX_MIRRORS} from '../onboarding/join';
+import {MAX_MIRRORS, MAX_SEEDED_BRIDGES} from '../onboarding/join';
 import {onionHostOf} from '../tor/onionAuth';
+import {validateBridgeLine} from '../tor/torSettings';
 
 export interface EnrolledCommunity {
   /** Stable id = the relay onion host (same relay ⇒ same community). KeyStore slot + per-cid DB
@@ -71,6 +72,16 @@ export interface EnrolledCommunity {
    * Tor manager wiring (see ../tor/onionAuth deriveOnionAuth / getActiveOnionAuth).
    */
   onionAuthKey?: string;
+  /**
+   * Organizer-seeded obfs4/webtunnel bridge lines (join-code `br`, T14), no leading 'Bridge '. A
+   * zero-network reach fallback for the webtunnel tier (which ships no bundled bridges). Validated +
+   * capped at {@link MAX_SEEDED_BRIDGES} by parseJoinCode and again by {@link normalizeEnrolledCommunity};
+   * consumed (behind COMMUNITY_SEEDED_BRIDGES) by App.tsx resolveBridges in a later subtask. Persisted
+   * per community and, like the credentials above, protected by an absent-stays-absent guard in
+   * {@link CommunityStore.upsert} so a later join code lacking `br` never erases it. Absent for a
+   * community whose organizer seeded no bridges.
+   */
+  seededBridges?: string[];
   /**
    * Purpose-specific issuer public keys (base64 SPKI) for token domain separation (#3/#4/#29),
    * carried by the join code's `pk`/`rk` when the organizer runs distinct keys. `postIssuerPublicKey`
@@ -184,7 +195,39 @@ export function normalizeEnrolledCommunity(c: EnrolledCommunity): EnrolledCommun
     // issuer key it does carry, so mirror grouping/dedup and identity display work for members who
     // joined before the v2 rollout without touching their storage `id` (still the onion host).
     identityKey: c.identityKey ?? (c.issuerPublicKey ? walletKeyFingerprint(c.issuerPublicKey) : undefined),
+    // Re-validate seeded bridges at the single persisted-record read boundary (T14): a record could
+    // predate `br` or (defence in depth) have been tampered, so drop anything that isn't a valid
+    // obfs4/webtunnel line, dedupe, and cap — omitting the field entirely when nothing survives.
+    seededBridges: normalizeSeededBridges(c.seededBridges),
   };
+}
+
+/**
+ * Validate a persisted community's seeded bridge lines (join-code `br`, T14). Runs the SAME per-line
+ * guard as the join-code parser and the user custom-bridge paste (validateBridgeLine: obfs4/webtunnel
+ * only), dedupes, and caps at {@link MAX_SEEDED_BRIDGES}. Returns `undefined` (not `[]`) when the input
+ * is absent/not-an-array or every line is dropped, so the field stays absent-stays-absent through
+ * {@link CommunityStore.upsert}'s merge — never resurrected as an empty array.
+ */
+function normalizeSeededBridges(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const out: string[] = [];
+  for (const line of raw) {
+    if (typeof line !== 'string') {
+      continue;
+    }
+    const trimmed = line.trim();
+    const kind = validateBridgeLine(trimmed);
+    if ((kind === 'obfs4' || kind === 'webtunnel') && !out.includes(trimmed)) {
+      out.push(trimmed);
+    }
+    if (out.length >= MAX_SEEDED_BRIDGES) {
+      break;
+    }
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 /**
@@ -213,6 +256,9 @@ export function toEnrolledCommunity(c: Community): EnrolledCommunity {
   if (c.onionAuthKey !== undefined) out.onionAuthKey = c.onionAuthKey;
   if (c.postIssuerPublicKey !== undefined) out.postIssuerPublicKey = c.postIssuerPublicKey;
   if (c.readIssuerPublicKey !== undefined) out.readIssuerPublicKey = c.readIssuerPublicKey;
+  // OMIT when absent (never emit `undefined`) so upsert's absent-stays-absent merge can't wipe a
+  // seeded-bridge list already held for this community on a re-join whose code carries no `br` (T14).
+  if (c.seededBridges !== undefined) out.seededBridges = c.seededBridges;
   if (c.tagPolicy !== undefined) out.tagPolicy = c.tagPolicy;
   if (c.cid !== undefined) out.identityKey = c.cid;
   if (c.relays !== undefined) out.relays = c.relays;
@@ -310,6 +356,14 @@ export class CommunityStore {
       // Same defence for the onion-auth reach credential — never let an incoming record erase it.
       if (community.onionAuthKey === undefined && existing.onionAuthKey !== undefined) {
         merged.onionAuthKey = existing.onionAuthKey;
+      }
+      // Same defence for organizer-seeded bridge lines (join-code `br`, T14): a later upsert whose
+      // code carries no `br` (an organizer who seeded none, or a pre-T14 code) must never erase the
+      // seeded bridges a member already holds — they are a zero-network reach fallback for webtunnel.
+      // toEnrolledCommunity already omits an absent list so the spread preserves it; this also guards
+      // a caller passing an explicit `seededBridges: undefined`.
+      if (community.seededBridges === undefined && existing.seededBridges !== undefined) {
+        merged.seededBridges = existing.seededBridges;
       }
       // Same defence for a resolved enrollment key and its identity id: a v2 re-join whose code
       // still carries the deferred form (toEnrolledCommunity omits issuerPublicKey/identityKey in

@@ -57,7 +57,7 @@ import {createTorRelaySocket} from './src/nostr/torSocket';
 import {torFetchText} from './src/media/torHttp';
 import {getActiveCommunityKey} from './src/blind/communityKey';
 import {warmAuthorResolution} from './src/blind/identity';
-import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, COLD_FEED_LIMIT, RELAY_SUPPORTS_NIP29} from './src/config';
+import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, COLD_FEED_LIMIT, RELAY_SUPPORTS_NIP29, GUIDED_AUTO_LADDER, TOR_DORMANCY, COMMUNITY_SEEDED_BRIDGES} from './src/config';
 import {DEFAULT_TAG_POLICY, KIND_TAG_POLICY} from './src/feed/tagPolicy';
 import {DEFAULT_LABELS} from './src/feed/labels';
 import {DEFAULT_POST_RULES} from './src/feed/postRules';
@@ -82,6 +82,7 @@ import {
   DEFAULT_OBFS4_BRIDGES,
   DEFAULT_SNOWFLAKE_BRIDGES,
   PREFERRED_TRANSPORT,
+  defaultBridgeLines,
   pickRandom,
 } from './src/tor/bridges';
 import type {BootstrapProgress, TransportType} from './src/tor/types';
@@ -90,15 +91,31 @@ import {
   DEFAULT_TOR_PREFS,
   getTorConnectionPrefs,
   inferCustomTransport,
+  validateBridgeLine,
   type TorConnectionPrefs,
 } from './src/tor/torSettings';
 import {
   loadCachedBridges,
   saveCachedBridges,
   clearCachedBridges,
+  loadCachedBridgesForClass,
+  saveCachedBridgesForClass,
+  clearCachedBridgesForClass,
   loadFetchedBridges,
   saveFetchedBridges,
 } from './src/tor/bridgeCache';
+// Guided auto-fallback ladder (T2): pure model consumed by connectGuided() below.
+import {
+  AUTO_LADDER,
+  describePhase,
+  nextRungIndex,
+  type AutoRung,
+  type ConnectionPhase,
+} from './src/tor/ladder';
+// Coarse network class for the per-network-class warm cache (T2-S2).
+import {getNetworkClass} from './src/tor/nativeBackend';
+// Native dormancy transitions (T4): SIGNAL DORMANT/ACTIVE instead of a force-kill on background.
+import {torDormant, torActive} from './src/tor/dormancy';
 import {workManager} from './src/background/syncTask';
 import {
   setForegroundOwnsTor,
@@ -226,6 +243,13 @@ function App(): React.JSX.Element {
   // connect step shows the actual circuit coming up instead of a faked timer. Null when not
   // bootstrapping (disconnected / offline / pre-start).
   const [torBootstrap, setTorBootstrap] = useState<BootstrapProgress | null>(null);
+  // Guided auto-ladder plain-language phase (T2, ship-dark behind GUIDED_AUTO_LADDER). Null when the
+  // flag is off (byte-identical to today) or when there is no live guided attempt to narrate; set by
+  // connectGuided() at every rung transition/ceiling and reset to null on the same onChange
+  // 'offline'/'disconnected' branch that nulls torBootstrap. Consumed by the onboarding connect step
+  // + shell banner in T2-S5 (a separate UI subtask); intentionally not yet threaded into a render
+  // prop here so this subtask touches only App.tsx.
+  const [torPhase, setTorPhase] = useState<ConnectionPhase | null>(null);
   const [snapshot, setSnapshot] = useState<AppSnapshot>(INITIAL);
   // False until AppRuntime.init() has read the keystore and emitted the real enrolled state. The
   // initial snapshot defaults to enrolled:false, so without this gate an already-enrolled user
@@ -316,6 +340,11 @@ function App(): React.JSX.Element {
   // Set during setup() — a FULL Tor restart under the freshly-saved connection prefs (used when the
   // user changes mode in Settings, or hits Retry on the connecting overlay).
   const applyTorPrefsRef = useRef<(() => void) | null>(null);
+  // Set during setup() (T4, ship-dark behind TOR_DORMANCY) — enter/exit the low-power dormant Tor
+  // state on background/resume instead of the legacy force-kill. Both closures live inside setup()'s
+  // relay closure, so the AppState handler (defined in the outer effect) reaches them via this ref,
+  // the same pattern as applyTorPrefsRef. Null (and never invoked) when the flag is off.
+  const torDormancyRef = useRef<{enter: () => void; exit: () => void} | null>(null);
   // Set during setup() once `runtime` exists — re-runs the init()-vs-timeout race (attemptInit) so
   // the recovery screen's Retry button can recover from a hung init() without a full remount.
   const retryInitRef = useRef<() => void>(() => {});
@@ -389,6 +418,10 @@ function App(): React.JSX.Element {
     const manager = createTorManager({
       transport: 'webtunnel',
       bootstrapTimeoutMs: 90_000,
+      // T4 (ship-dark): threads into TorStartConfig.dormancy → native buildTorrc's mobile padding
+      // block. false (default) omits the field entirely (buildStartConfig drops it), so the emitted
+      // torrc — and every connect — is byte-identical to today.
+      dormancy: TOR_DORMANCY,
       resolveOnionAuth: () =>
         onboardingOnionAuth !== undefined ? onboardingOnionAuth : getActiveOnionAuth(),
       // Secondary-mirror reach credentials (P2 §1.7/§1.9 multi-relay client transport). Inert
@@ -420,6 +453,12 @@ function App(): React.JSX.Element {
     // abandons a working bridge set and falls back to a cold fetch that may get *worse*
     // (dead) bridges.
     const WARM_BOOTSTRAP_TIMEOUT_MS = 120_000;
+
+    // Grace added to a guided rung's OUTER hard ceiling (T2) before the walker abandons it. The
+    // ceiling races against manager.connect() whose INNER no-progress guard (rung.noProgressMs) is
+    // meant to fire first; this small grace keeps the outer race from tripping a rung that is about
+    // to escalate on its own. Only consulted when GUIDED_AUTO_LADDER is on.
+    const CEILING_GRACE_MS = 3_000;
 
     // Deadline for a DIRECT Tor connection. Direct Tor to public guards bootstraps in
     // ~10-20s on an open network; 60s is a generous ceiling before we conclude direct Tor is
@@ -504,6 +543,21 @@ function App(): React.JSX.Element {
     const tierOf = (transport: TransportType): number =>
       transport === 'direct' ? -1 : BRIDGE_LADDER.indexOf(transport);
 
+    // The AutoRung the guided walker (connectGuided, T2) is currently attempting, or null between
+    // attempts. The app-level manager.onBootstrap handler reads it to fold live bootstrap percent
+    // into torPhase. Plain outer-scope `let` (like bridgeStartTier) so both connectGuided and the
+    // onBootstrap subscription registered in setup() close over the same value. Stays null when
+    // GUIDED_AUTO_LADDER is off (connectGuided never runs).
+    let currentRung: AutoRung | null = null;
+
+    // True while the app is dormant in the background (T4, ship-dark behind TOR_DORMANCY): the
+    // native daemon is signalled DORMANT but kept alive, the relay socket is closed, and reconnect
+    // is paused. Declared in the outer effect scope (not setup()) so BOTH the outer runCascade guard
+    // and setup()'s enter/exit/onChange closures read the same flag. Stays false forever when the
+    // flag is off (enter() is only reached from the TOR_DORMANCY AppState branch), so the guards
+    // that reference it below are inert and the legacy behaviour is byte-identical.
+    let dormant = false;
+
     // Whether the user's selected preset implies a censored/bridged network. On such a network the
     // bridge-list fetch must be domain-fronted only (audit #50): a non-fronted moat/GitHub hop would
     // reveal Tor-bootstrap intent from the device's real IP to that destination. 'auto'/'fast' try
@@ -572,6 +626,28 @@ function App(): React.JSX.Element {
       return state === 'connected';
     };
 
+    // Cap on a merged webtunnel/obfs4 bridge list (T14): Tor stalls past ~32 circuits, so keep the
+    // combined seeded + fetched/bundled set well under that. Seeded lines are prepended before the
+    // Set-dedupe so they survive this slice.
+    const SEEDED_BRIDGE_CAP = 16;
+
+    // Organizer-seeded obfs4/webtunnel bridge lines for the active community (T14, ship-dark behind
+    // COMMUNITY_SEEDED_BRIDGES) — a zero-network bootstrap source that closes the WebTunnel gap
+    // (DEFAULT_WEBTUNNEL_BRIDGES is empty, so a cold start with moat blocked otherwise skips the
+    // webtunnel tier). Returns [] unless the flag is on, so resolveBridges is byte-identical today.
+    // The active community's parsed+validated seededBridges reach here via the runtime's existing
+    // getCommunities() accessor (no new AppRuntime surface); each line is re-checked with
+    // validateBridgeLine so only lines actually of the requested transport are dialed.
+    const seededBridgesFor = async (transport: TransportType): Promise<string[]> => {
+      if (!COMMUNITY_SEEDED_BRIDGES) return [];
+      const runtime = runtimeRef.current;
+      if (!runtime) return [];
+      const {list, activeId} = await runtime.getCommunities();
+      const active = activeId ? list.find(c => c.id === activeId) : undefined;
+      const lines = active?.seededBridges ?? [];
+      return lines.filter(l => validateBridgeLine(l) === transport);
+    };
+
     // Resolve the bridge lines to dial for a bridge transport. Sustainable fetching: prefer the
     // in-memory prefetch / persistent fetched cache so a launch where moat is blocked can still
     // reuse bridges fetched earlier, and only pay a fresh network fetch when nothing is cached.
@@ -584,6 +660,15 @@ function App(): React.JSX.Element {
       }
       if (transport === 'webtunnel') {
         await primeFreshBridges();
+        // Prepend organizer-seeded webtunnel lines (tried first) so a moat-blocked cold start still
+        // has a zero-network webtunnel set. Guarded on the flag so the flag-off return is the exact
+        // original `freshBridgesRef.current` reference.
+        if (COMMUNITY_SEEDED_BRIDGES) {
+          const seeded = await seededBridgesFor('webtunnel');
+          if (seeded.length > 0) {
+            return [...new Set([...seeded, ...freshBridgesRef.current])].slice(0, SEEDED_BRIDGE_CAP);
+          }
+        }
         return freshBridgesRef.current;
       }
       // obfs4. Balance two failure modes: too many bridges (40+) overloads Tor's 32-circuit
@@ -598,9 +683,18 @@ function App(): React.JSX.Element {
         }
       }
       const bundledTopUp = pickRandom(DEFAULT_OBFS4_BRIDGES, 6);
-      return fresh.length > 0
+      const base = fresh.length > 0
         ? [...new Set([...fresh, ...bundledTopUp])]
         : pickRandom(DEFAULT_OBFS4_BRIDGES, 8);
+      // Merge organizer-seeded obfs4 lines (seeded first, Set-deduped, capped). Guarded on the flag
+      // so the flag-off return is the exact original `base` expression.
+      if (COMMUNITY_SEEDED_BRIDGES) {
+        const seeded = await seededBridgesFor('obfs4');
+        if (seeded.length > 0) {
+          return [...new Set([...seeded, ...base])].slice(0, SEEDED_BRIDGE_CAP);
+        }
+      }
+      return base;
     };
 
     // Bring up a single bridge transport. Returns true once Tor bootstraps on it (records the
@@ -869,6 +963,144 @@ function App(): React.JSX.Element {
       }
     };
 
+    // ── Guided auto-fallback ladder (T2, ship-dark behind GUIDED_AUTO_LADDER) ──────────────────────
+    // The AutoRung whose label best matches a cached transport, for the warm-start phase text. obfs4
+    // → 'obfs4-bundled', webtunnel → 'fetched-bridges', direct → 'direct'; anything off-ladder (e.g.
+    // a cached snowflake set from a preset connect) falls back to the first rung's label only — the
+    // actual dial still uses the cached transport+lines, this is purely the plain-language label.
+    const rungForTransport = (t: TransportType): AutoRung =>
+      AUTO_LADDER.find(r => r.transport === t) ?? AUTO_LADDER[0]!;
+
+    // Map the sticky bridgeStartTier concept onto an AUTO_LADDER start index. bridgeStartTier < 0
+    // means direct is still allowed → start at rung 0 (direct). Once direct has proven unusable for
+    // the onion this session (bridgeStartTier >= 0), skip it → start at rung 1 (the first bridge
+    // rung, obfs4-bundled). AUTO_LADDER order (direct→obfs4→webtunnel) differs from BRIDGE_LADDER's,
+    // so this is a pragmatic "skip direct or not" mapping rather than a shared index.
+    const bridgeStartTierToRungIndex = (): number => (bridgeStartTier < 0 ? 0 : 1);
+
+    // Walk AUTO_LADDER (direct → bundled-obfs4 → moat-fetched-bridges), racing each rung's
+    // manager.connect() against an OUTER hard wall-clock ceiling while TorManager's INNER no-progress
+    // guard (rung.noProgressMs, passed as bootstrapTimeoutMs) is preserved. Warm-starts the transport
+    // last known to work on this network CLASS, and saves the working set under that class on success.
+    // Surfaces a stiq-authored ConnectionPhase (never Tor's raw summary) at every transition. A
+    // non-'auto' preset stays authoritative (the Advanced escape hatch), so we delegate to
+    // connectByMode() then. Flag OFF: this closure is never called (runCascade uses connectByMode).
+    const connectGuided = async (): Promise<void> => {
+      // Preset picker remains authoritative when the user has chosen a non-auto mode.
+      if (getTorConnectionPrefs().mode !== 'auto') {
+        return connectByMode();
+      }
+      if (!desiredConnected) {
+        return;
+      }
+
+      const netClass = await getNetworkClass();
+
+      // Per-network-class warm cache first, then the legacy global cache as an explicit fallback so
+      // the precedence is visible here (loadCachedBridgesForClass never falls back internally).
+      let warm = secureStorage
+        ? (await loadCachedBridgesForClass(secureStorage, netClass)) ??
+          (await loadCachedBridges(secureStorage))
+        : null;
+      // Once we've escalated to bridges this session, ignore a cached 'direct' — direct just proved
+      // unusable for the onion here — mirroring connectBest()'s stale-direct guard.
+      if (bridgeStartTier >= 0 && warm?.transport === 'direct') {
+        warm = null;
+      }
+
+      if (warm && desiredConnected) {
+        const rung = rungForTransport(warm.transport);
+        currentRung = rung;
+        setTorPhase(describePhase(rung, 'starting'));
+        const state = await manager.connect({
+          transport: warm.transport,
+          bridgeLines: warm.bridgeLines,
+          bootstrapTimeoutMs: WARM_BOOTSTRAP_TIMEOUT_MS,
+        });
+        if (state === 'connected') {
+          activeTier = tierOf(warm.transport);
+          currentRung = null;
+          setTorPhase(describePhase(rung, 'connected'));
+          return;
+        }
+        if (!desiredConnected) {
+          return;
+        }
+        // Warm set is stale on this class — drop that class entry and run the cold walk.
+        if (secureStorage) {
+          await clearCachedBridgesForClass(secureStorage, netClass);
+        }
+        await manager.disconnect();
+        if (!desiredConnected) {
+          return;
+        }
+      }
+
+      // Cold walk. Each rung is torn down before the next so we never stack half-open starts.
+      for (let i = bridgeStartTierToRungIndex(); i !== -1; i = nextRungIndex(i)) {
+        if (!desiredConnected) {
+          return;
+        }
+        const rung = AUTO_LADDER[i]!;
+        currentRung = rung;
+        setTorPhase(describePhase(rung, 'starting'));
+        // Fetched-bridge rungs go through resolveBridges (moat + any organizer-seeded lines); bundled
+        // rungs (direct/obfs4) use their zero-network default set.
+        const lines = rung.useFetchedBridges
+          ? await resolveBridges(rung.transport)
+          : defaultBridgeLines(rung.transport);
+        if (!desiredConnected) {
+          return;
+        }
+        // A bridge rung with no bridges to dial (e.g. webtunnel with moat blocked) is skipped.
+        if (rung.transport !== 'direct' && lines.length === 0) {
+          continue;
+        }
+        // INNER guard: rung.noProgressMs is TorManager's existing per-attempt no-progress timeout.
+        // OUTER guard: a hard wall-clock ceiling that ALWAYS fires even while Tor keeps advancing.
+        // The `.catch` keeps this promise handled after the ceiling wins the race and orphans it
+        // (a rejected connect then reads as a failed attempt rather than an unhandled rejection).
+        const connectP = manager
+          .connect({
+            transport: rung.transport,
+            bridgeLines: lines,
+            bootstrapTimeoutMs: rung.noProgressMs,
+          })
+          .catch((): ConnectionState => 'offline');
+        const ceilingP = new Promise<'ceiling'>(res =>
+          setTimeout(() => res('ceiling'), rung.hardCeilingMs + CEILING_GRACE_MS),
+        );
+        const r = await Promise.race([connectP, ceilingP]);
+        if (r === 'connected') {
+          activeTier = tierOf(rung.transport);
+          if (secureStorage) {
+            // Skips 'unknown' internally, so a device that can't classify never poisons a bucket.
+            await saveCachedBridgesForClass(secureStorage, netClass, rung.transport, lines);
+          }
+          currentRung = null;
+          setTorPhase(describePhase(rung, 'connected'));
+          return;
+        }
+        if (!desiredConnected) {
+          return;
+        }
+        // Ceiling fired, or the attempt reported offline: surface the plain-language state, tear the
+        // rung down, and (if another rung remains) narrate the escalation before continuing.
+        setTorPhase(describePhase(rung, 'ceiling-exceeded'));
+        await manager.disconnect();
+        if (!desiredConnected) {
+          return;
+        }
+        if (nextRungIndex(i) !== -1) {
+          setTorPhase(describePhase(rung, 'escalating'));
+        }
+      }
+      // Every rung's ceiling fired without a connect. The onChange('offline') path + scheduleRetry
+      // then reschedules a fresh runCascade, restarting the ladder from the top (or bridgeStartTier).
+      currentRung = null;
+      setTorPhase(describePhase(AUTO_LADDER[AUTO_LADDER.length - 1]!, 'exhausted'));
+    };
+
     const clearRetry = (): void => {
       if (retryTimer !== undefined) {
         clearTimeout(retryTimer);
@@ -880,7 +1112,9 @@ function App(): React.JSX.Element {
     // running or we no longer want a connection (backgrounded). This is the ONLY entry point
     // for (re)connecting, so the triggers below can never overlap.
     const runCascade = async (): Promise<void> => {
-      if (cascadeRunning || !desiredConnected) {
+      // `dormant` is added to the single-flight guard (T4) so a stray trigger can't wake the cascade
+      // over a daemon we deliberately idled in the background. Always false when TOR_DORMANCY is off.
+      if (cascadeRunning || !desiredConnected || dormant) {
         return;
       }
       cascadeRunning = true;
@@ -894,7 +1128,9 @@ function App(): React.JSX.Element {
       try {
         do {
           rerunRequested = false;
-          await connectByMode();
+          // T2: the guided auto-ladder replaces preset-driven connect when GUIDED_AUTO_LADDER is on.
+          // Flag OFF → connectByMode() exactly as before (connectGuided is never entered).
+          await (GUIDED_AUTO_LADDER ? connectGuided() : connectByMode());
           // A mode change arrived mid-cascade: drop a connection made under the OLD prefs so the
           // re-run actually switches transport (manager.connect() no-ops while already connected).
           if (rerunRequested && desiredConnected && manager.getState() === 'connected') {
@@ -941,37 +1177,44 @@ function App(): React.JSX.Element {
         }
         workManager.cancelSync();
         desiredConnected = true;
-        // Tor may have been stopped while backgrounded — by our grace timer, or by the OS
-        // killing the service. Native stopTor() now blocks for up to ~10s, and getState() only
-        // flips to 'disconnected' once that resolves — so a quick background→foreground bounce
-        // can land here while getState() still stale-reports 'connected' even though the SOCKS
-        // proxy is already gone. isLive() checks the real state+socks pair, so use that instead.
-        if (!manager.isLive()) {
-          if (backgroundSyncOwnsTorNow()) {
-            // The headless WorkManager sync (a SEPARATE TorManager instance) is currently mid-flight
-            // on the ONE shared native Tor daemon — most likely it woke during this exact background
-            // window. Racing it with our own startTor() here is exactly the concurrent-start bug this
-            // guard exists to prevent (see foregroundLock.ts). Ask it to abort at its next checkpoint
-            // and wait (bounded) for it to actually release ownership before running our own cascade,
-            // rather than starting a second daemon attempt on top of it.
-            requestBackgroundSyncAbort();
-            void (async () => {
-              await waitForBackgroundSyncRelease(10_000);
-              if (desiredConnected && !manager.isLive()) {
-                void runCascade();
-              }
-            })();
-          } else {
-            void runCascade();
-          }
+        if (TOR_DORMANCY) {
+          // T4: wake the dormant daemon (SIGNAL ACTIVE) and re-open the relay. exit() also recovers
+          // the OS-killed-daemon case by falling through to runCascade() when Tor isn't 'connected'.
+          torDormancyRef.current?.exit();
         } else {
-          // Defensive resume: the manager reports a live connection, so don't reconnect — but a
-          // relay could have silently dropped our standing feed REQ without closing the socket,
-          // which would otherwise sit invisible until the next reconnect. The standing REQ (see
-          // startRelay) is the primary delivery mechanism; this is just a lightweight backstop, the
-          // same warm-path resync pull-to-refresh already uses (RelayClient.resyncFeed coalesces if
-          // one is already in flight, so this can never pile up redundant rounds).
-          void runtimeRef.current?.refreshFeed();
+          // ── Legacy resume (byte-identical to pre-T4) ──
+          // Tor may have been stopped while backgrounded — by our grace timer, or by the OS
+          // killing the service. Native stopTor() now blocks for up to ~10s, and getState() only
+          // flips to 'disconnected' once that resolves — so a quick background→foreground bounce
+          // can land here while getState() still stale-reports 'connected' even though the SOCKS
+          // proxy is already gone. isLive() checks the real state+socks pair, so use that instead.
+          if (!manager.isLive()) {
+            if (backgroundSyncOwnsTorNow()) {
+              // The headless WorkManager sync (a SEPARATE TorManager instance) is currently mid-flight
+              // on the ONE shared native Tor daemon — most likely it woke during this exact background
+              // window. Racing it with our own startTor() here is exactly the concurrent-start bug this
+              // guard exists to prevent (see foregroundLock.ts). Ask it to abort at its next checkpoint
+              // and wait (bounded) for it to actually release ownership before running our own cascade,
+              // rather than starting a second daemon attempt on top of it.
+              requestBackgroundSyncAbort();
+              void (async () => {
+                await waitForBackgroundSyncRelease(10_000);
+                if (desiredConnected && !manager.isLive()) {
+                  void runCascade();
+                }
+              })();
+            } else {
+              void runCascade();
+            }
+          } else {
+            // Defensive resume: the manager reports a live connection, so don't reconnect — but a
+            // relay could have silently dropped our standing feed REQ without closing the socket,
+            // which would otherwise sit invisible until the next reconnect. The standing REQ (see
+            // startRelay) is the primary delivery mechanism; this is just a lightweight backstop, the
+            // same warm-path resync pull-to-refresh already uses (RelayClient.resyncFeed coalesces if
+            // one is already in flight, so this can never pile up redundant rounds).
+            void runtimeRef.current?.refreshFeed();
+          }
         }
       } else if (nextState === 'background') {
         // During onboarding (not yet enrolled) the user routinely backgrounds to copy the join code
@@ -988,16 +1231,27 @@ function App(): React.JSX.Element {
         // anyway. No-op when the user has turned the lock screen off. Also drops the vault session.
         runtimeRef.current?.lock();
         workManager.scheduleSync(15, 5);
-        // After a grace period, stop Tor so WorkManager owns background connectivity.
-        // The onChange listener in setup() sees the state change and closes the relay.
-        backgroundGraceTimer = setTimeout(() => {
-          backgroundGraceTimer = undefined;
-          // Mark intent BEFORE disconnecting so any in-flight cascade bails instead of
-          // immediately reconnecting, and cancel any pending auto-retry.
-          desiredConnected = false;
-          clearRetry();
-          void manager.disconnect();
-        }, 30_000);
+        if (TOR_DORMANCY) {
+          // T4: after the grace period, idle Tor DORMANT (daemon kept alive, relay closed, reconnect
+          // paused) instead of force-killing it. desiredConnected stays TRUE throughout dormancy —
+          // the `dormant` guards, not a desiredConnected flip, are what stop the cascade churning.
+          backgroundGraceTimer = setTimeout(() => {
+            backgroundGraceTimer = undefined;
+            torDormancyRef.current?.enter();
+          }, 30_000);
+        } else {
+          // ── Legacy background teardown (byte-identical to pre-T4) ──
+          // After a grace period, stop Tor so WorkManager owns background connectivity.
+          // The onChange listener in setup() sees the state change and closes the relay.
+          backgroundGraceTimer = setTimeout(() => {
+            backgroundGraceTimer = undefined;
+            // Mark intent BEFORE disconnecting so any in-flight cascade bails instead of
+            // immediately reconnecting, and cancel any pending auto-retry.
+            desiredConnected = false;
+            clearRetry();
+            void manager.disconnect();
+          }, 30_000);
+        }
       }
     });
     cleanups.push(() => {
@@ -1237,7 +1491,9 @@ function App(): React.JSX.Element {
       // just getState() === 'connected', which can stale-report true for up to ~10s into a blocking
       // native disconnect), so a spurious nudge is harmless.
       const netChangeSub = DeviceEventEmitter.addListener('StiqTorNetworkChange', () => {
-        if (manager.isLive()) {
+        // `!dormant` (T4): don't wake the relay on a network change while we are deliberately idle in
+        // the background — resume drives the reconnect. Always true (no-op) when TOR_DORMANCY is off.
+        if (manager.isLive() && !dormant) {
           forceRelayReconnectRef.current?.(activeRelayUrl);
         }
       });
@@ -1767,10 +2023,48 @@ function App(): React.JSX.Element {
         }
       };
 
+      // ── Dormancy enter/exit (T4, ship-dark behind TOR_DORMANCY) ─────────────────────────────────
+      // enter(): idle the daemon DORMANT and close the relay so nothing churns over it — but keep the
+      // daemon ALIVE (no manager.disconnect(), no stopService). suppressReconnect blocks the relay
+      // socket's own onRelayDown auto-retry the way a community switch does, so the close() below
+      // can't schedule a reconnect while we mean to stay dormant. exit(): wake it ACTIVE and bring
+      // the relay back — startRelay() directly when the daemon rode through dormancy still
+      // 'connected' (onChange won't fire, so we trigger it), else fall through to the full cold
+      // cascade (covers the OS having killed the daemon while we were backgrounded). Assigned to
+      // torDormancyRef so the outer AppState handler can reach these setup()-scoped closures.
+      const enter = (): void => {
+        dormant = true;
+        torDormant(); // native SIGNAL DORMANT — daemon + control socket stay alive, circuits idle
+        suppressReconnect = true;
+        try { relay?.close(); } catch { /* ignore */ }
+        relay = null;
+        relayRef.current = null;
+        activeSocket = null;
+        clearProactiveTimer();
+      };
+      const exit = (): void => {
+        dormant = false;
+        torActive(); // native SIGNAL ACTIVE
+        suppressReconnect = false;
+        if (manager.getState() === 'connected' && relay === null) {
+          startRelay();
+        } else {
+          void runCascade();
+        }
+      };
+      torDormancyRef.current = {enter, exit};
+
       // Live bootstrap percentage from the daemon (real PROGRESS=/SUMMARY= lines). Drives the
       // onboarding connect step's truthful progress bar. Long-lived: one subscription for the
       // app's life, independent of individual connect attempts.
-      const unsubscribeBootstrap = manager.onBootstrap(p => setTorBootstrap(p));
+      const unsubscribeBootstrap = manager.onBootstrap(p => {
+        setTorBootstrap(p);
+        // T2: fold the live percent into the guided plain-language phase when a rung is in flight.
+        // Guarded on the flag so torPhase is never touched (stays null) when GUIDED_AUTO_LADDER off.
+        if (GUIDED_AUTO_LADDER && currentRung) {
+          setTorPhase(describePhase(currentRung, 'bootstrapping', p.percent));
+        }
+      });
       cleanups.push(unsubscribeBootstrap);
 
       const unsubscribeTor = manager.onChange(state => {
@@ -1785,6 +2079,11 @@ function App(): React.JSX.Element {
         // screen resets to zero rather than freezing on the last percent of a dead attempt.
         if (state === 'disconnected' || state === 'offline') {
           setTorBootstrap(null);
+          // T2: mirror the reset for the guided phase. Guarded so flag-off never touches torPhase.
+          if (GUIDED_AUTO_LADDER) {
+            currentRung = null;
+            setTorPhase(null);
+          }
         }
 
         if (state === 'offline' || state === 'disconnected') {
@@ -1799,7 +2098,9 @@ function App(): React.JSX.Element {
           // finally resolve to 'disconnected' well after the fact, and nothing else reschedules
           // a connect from that state. Safe against a DELIBERATE background teardown because that
           // path sets desiredConnected = false before ever calling manager.disconnect().
-          if ((state === 'offline' || state === 'disconnected') && desiredConnected) {
+          // T4: `!dormant` pauses the auto-reconnect while we deliberately idle Tor in the
+          // background. Always true (no-op) when TOR_DORMANCY is off — dormant never flips there.
+          if ((state === 'offline' || state === 'disconnected') && desiredConnected && !dormant) {
             freshBridgesRef.current = [];
             scheduleRetry(1_500);
           }

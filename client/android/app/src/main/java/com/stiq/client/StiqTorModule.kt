@@ -11,6 +11,7 @@ import android.net.ConnectivityManager
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -77,6 +78,11 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     // Tor's HTTPTunnelPort (an HTTP CONNECT proxy) — used to route an opt-in full-page WebView
     // through Tor on Android. 0 until the control-socket monitor learns the real port.
     @Volatile private var lastHttpPort = 0
+    // The running daemon's version string (from GETINFO version), learned by the control-socket
+    // monitor before completeStart. Surfaced on the 'connected' event as `torVersion` when known;
+    // null (and therefore omitted) until the monitor reads it, so older/edge builds still emit a
+    // valid connected event. See src/tor/torVersion.ts for the JS-side >=0.4.8 guard.
+    @Volatile private var lastTorVersion: String? = null
     private var receiverRegistered = false
     // Default-network monitor: nudges the JS layer to reconnect promptly when the device switches
     // networks (Wi-Fi↔cellular, roaming). Best-effort — absent on any failure (e.g. missing
@@ -340,6 +346,20 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                     ?.let { Regex(":(\\d+)").find(it)?.groupValues?.get(1)?.toIntOrNull() }
                     ?: lastHttpPort
 
+                // Learn the running daemon's version so the 'connected' event can carry it (the JS
+                // layer uses it to warn when the bundled tor is older than the onion-service PoW
+                // floor >=0.4.8). Reply looks like '250-version=0.4.9.11 (git-...)' then '250 OK';
+                // an unparseable/absent reply simply leaves lastTorVersion null (omitted downstream).
+                // Read BEFORE SETEVENTS/bootstrap-phase so both the fast-path and streamed-progress
+                // completeStart() calls below already see it.
+                val verReply = cmd("GETINFO version")
+                lastTorVersion = verReply
+                    .firstOrNull { it.contains("version=") }
+                    ?.let {
+                        Regex("version=([0-9]+\\.[0-9]+\\.[0-9]+(?:\\.[0-9]+)?)").find(it)
+                            ?.groupValues?.get(1)
+                    }
+
                 cmd("SETEVENTS STATUS_CLIENT")
 
                 // Direct Tor bootstraps in seconds — often reaching 100% BEFORE we finish
@@ -544,7 +564,12 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 }
                 val onionAuthDir: String? = if (wroteAnyOnionAuth) onionAuthDirBase.absolutePath else primaryAuthWritten
 
-                val torrc = buildTorrc(transport, ptPort, torDataDir.absolutePath, bridgeLines, onionAuthDir)
+                // Flag-gated (TOR_DORMANCY, ship-dark): when the JS layer passes dormancy=true the
+                // torrc idles circuits (SIGNAL DORMANT lifecycle) instead of force-killing the
+                // daemon. Absent/false → the existing force-kill liveness lines are emitted
+                // byte-for-byte (see buildTorrc's else branch).
+                val dormancy = config.hasKey("dormancy") && config.getBoolean("dormancy")
+                val torrc = buildTorrc(transport, ptPort, torDataDir.absolutePath, bridgeLines, onionAuthDir, dormancy)
                 if (!writeTorrcIfCurrent(generation, File(torServiceDir, "torrc"), torrc)) {
                     return@execute
                 }
@@ -720,6 +745,66 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     }
 
     /**
+     * Coarse transport class of the device's current default network. Privacy-preserving: reads
+     * ONLY the transport TYPE from NetworkCapabilities (never SSID/BSSID/WifiInfo), so it requires
+     * no location permission and cannot fingerprint the specific network. VPN is reported first so
+     * a Wi-Fi/cellular underlay behind a VPN is still classified "vpn". Returns "unknown" whenever
+     * the capabilities can't be read (no active network, missing ACCESS_NETWORK_STATE, etc.).
+     */
+    private fun currentNetworkClass(): String {
+        val cm = reactContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return "unknown"
+        val active = cm.activeNetwork ?: return "unknown"
+        val caps = cm.getNetworkCapabilities(active) ?: return "unknown"
+        return when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            else -> "other"
+        }
+    }
+
+    /**
+     * Open a short-lived control connection and send a single `SIGNAL <signal>`. Shared by
+     * newCircuit() (NEWNYM) and the flag-gated dormancy controls (DORMANT/ACTIVE). Does the same
+     * NULL-then-cookie AUTHENTICATE the control-socket monitor uses, then QUITs and closes.
+     *
+     * Fully guarded — NEVER throws (every failure is swallowed): a signal is best-effort, and a
+     * missing/half-open socket must not crash the caller's worker thread. Note this deliberately
+     * does NOT touch lifecycleGeneration, the ServiceConnection, or stopService — SIGNAL DORMANT
+     * idles circuits while keeping the daemon and the control-socket monitor alive, so the teardown
+     * barrier / hs_circuitmap protections are untouched.
+     */
+    private fun sendControlSignal(signal: String) {
+        try {
+            val torDataDir = File(reactContext.getDir("TorService", Context.MODE_PRIVATE), "data")
+            val socketFile = File(torDataDir, "ControlSocket")
+            val cookieFile = File(torDataDir, "control_auth_cookie")
+            if (socketFile.exists()) {
+                val sock = LocalSocket()
+                sock.connect(LocalSocketAddress(socketFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
+                val out = PrintWriter(OutputStreamWriter(sock.outputStream, Charsets.US_ASCII))
+                val inBuf = BufferedReader(InputStreamReader(sock.inputStream, Charsets.US_ASCII))
+                fun cmd(line: String): String {
+                    out.print("$line\r\n"); out.flush()
+                    return inBuf.readLine() ?: ""
+                }
+                var auth = cmd("AUTHENTICATE \"\"")
+                if (!auth.startsWith("250") && cookieFile.exists()) {
+                    val hex = cookieFile.readBytes().joinToString("") { "%02x".format(it) }
+                    auth = cmd("AUTHENTICATE $hex")
+                }
+                if (auth.startsWith("250")) {
+                    cmd("SIGNAL $signal")
+                }
+                try { out.print("QUIT\r\n"); out.flush() } catch (_: Exception) {}
+                try { sock.close() } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {}
+    }
+
+    /**
      * Ask Tor for fresh circuits (SIGNAL NEWNYM). Onion rendezvous circuits on a throttling
      * network are a lottery — many time out, a few work. When the relay socket can't reach the
      * onion the JS layer calls this between retries so each attempt rides a NEW circuit instead
@@ -728,32 +813,36 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     @ReactMethod
     fun newCircuit(promise: Promise) {
         Thread {
-            try {
-                val torDataDir = File(reactContext.getDir("TorService", Context.MODE_PRIVATE), "data")
-                val socketFile = File(torDataDir, "ControlSocket")
-                val cookieFile = File(torDataDir, "control_auth_cookie")
-                if (socketFile.exists()) {
-                    val sock = LocalSocket()
-                    sock.connect(LocalSocketAddress(socketFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
-                    val out = PrintWriter(OutputStreamWriter(sock.outputStream, Charsets.US_ASCII))
-                    val inBuf = BufferedReader(InputStreamReader(sock.inputStream, Charsets.US_ASCII))
-                    fun cmd(line: String): String {
-                        out.print("$line\r\n"); out.flush()
-                        return inBuf.readLine() ?: ""
-                    }
-                    var auth = cmd("AUTHENTICATE \"\"")
-                    if (!auth.startsWith("250") && cookieFile.exists()) {
-                        val hex = cookieFile.readBytes().joinToString("") { "%02x".format(it) }
-                        auth = cmd("AUTHENTICATE $hex")
-                    }
-                    if (auth.startsWith("250")) {
-                        cmd("SIGNAL NEWNYM")
-                        android.util.Log.i("StiqTor", "newCircuit: NEWNYM sent")
-                    }
-                    try { out.print("QUIT\r\n"); out.flush() } catch (_: Exception) {}
-                    try { sock.close() } catch (_: Exception) {}
-                }
-            } catch (_: Exception) {}
+            sendControlSignal("NEWNYM")
+            android.util.Log.i("StiqTor", "newCircuit: NEWNYM sent")
+            promise.resolve(null)
+        }.start()
+    }
+
+    /**
+     * Flag-gated (TOR_DORMANCY) dormancy control: SIGNAL DORMANT idles Tor's circuits/padding to
+     * save battery when the app backgrounds, while KEEPING the daemon + control connection alive.
+     * It does NOT stop TorService, does NOT touch lifecycleGeneration, and leaves the control-socket
+     * monitor attached so a real daemon death is still detected. Best-effort; never throws.
+     */
+    @ReactMethod
+    fun setDormant(promise: Promise) {
+        Thread {
+            sendControlSignal("DORMANT")
+            android.util.Log.i("StiqTor", "setDormant: SIGNAL DORMANT sent")
+            promise.resolve(null)
+        }.start()
+    }
+
+    /**
+     * Flag-gated (TOR_DORMANCY) dormancy control: SIGNAL ACTIVE wakes Tor from the dormant state
+     * (foreground return) so it rebuilds circuits promptly. Best-effort; never throws.
+     */
+    @ReactMethod
+    fun setActive(promise: Promise) {
+        Thread {
+            sendControlSignal("ACTIVE")
+            android.util.Log.i("StiqTor", "setActive: SIGNAL ACTIVE sent")
             promise.resolve(null)
         }.start()
     }
@@ -765,6 +854,18 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     @ReactMethod
     fun getHttpTunnelPort(promise: Promise) {
         promise.resolve(lastHttpPort)
+    }
+
+    /**
+     * Coarse transport class of the device's CURRENT default network — one of
+     * "wifi"|"cellular"|"ethernet"|"vpn"|"other"|"unknown". Used by the JS layer (and the
+     * StiqTorNetworkChange payload) to keep a per-network-class bridge cache. Reads ONLY the
+     * transport TYPE from NetworkCapabilities — never SSID/BSSID/WifiInfo — so it needs no
+     * location permission and cannot fingerprint the specific network.
+     */
+    @ReactMethod
+    fun getNetworkClass(promise: Promise) {
+        promise.resolve(currentNetworkClass())
     }
 
     @ReactMethod fun addListener(@Suppress("UNUSED_PARAMETER") eventName: String) {}
@@ -847,6 +948,11 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 override fun stopped(name: String?, error: java.lang.Exception?) {}
             }
         ).also { ptController = it }
+        // TRANSPORT STRINGS MUST MATCH client/src/tor/types.ts TransportType: direct|webtunnel|obfs4|snowflake.
+        // Only the three pluggable-transport values reach startPt(): 'direct' never does — startTor()
+        // maps it to a warm-up 'obfs4' PT and buildTorrc guards the ClientTransportPlugin line with
+        // `if (transport != "direct")`. The 'else' arm below is 'obfs4' (the default PT). Renaming any
+        // string on one side only is caught by client/src/tor/transportContract.test.ts. Do NOT edit.
         val ptName = when (transport) {
             "snowflake" -> IPtProxy.Snowflake
             "webtunnel" -> IPtProxy.Webtunnel
@@ -864,6 +970,7 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         dataDir: String,
         bridgeLines: ReadableArray?,
         onionAuthDir: String?,
+        dormancy: Boolean,
     ): String = buildString {
         appendLine("DataDirectory $dataDir")
         // v3 onion client authorization (lever 2): point Tor at the dir holding the community's
@@ -888,6 +995,11 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         appendLine("SOCKSPort auto IsolateSOCKSAuth")
         appendLine("HTTPTunnelPort auto")
         if (transport != "direct") {
+            // TRANSPORT STRINGS MUST MATCH client/src/tor/types.ts TransportType: direct|webtunnel|obfs4|snowflake.
+            // The raw `transport` here is passed VERBATIM as the ClientTransportPlugin name and MUST equal the
+            // PT name IPtProxy launched in startPt() (webtunnel|obfs4|snowflake). 'direct' is handled by the else
+            // branch below and never appears here. Governed by client/src/tor/transportContract.test.ts — do NOT
+            // rename one side without the other.
             appendLine("ClientTransportPlugin $transport socks5 127.0.0.1:$ptPort")
             appendLine("UseBridges 1")
             if (bridgeLines != null) {
@@ -918,8 +1030,18 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         appendLine("KeepalivePeriod 60")                    // PADDING keepalive on in-use conns (default 300)
         appendLine("MaxCircuitDirtiness 3600")              // don't rotate the live onion circuit out (default 600)
         appendLine("CircuitsAvailableTimeout 3600")         // keep a clean circuit pre-warmed (default 1800)
-        appendLine("ConnectionPadding 1")                   // keep the TLS connection + NAT mapping warm
-        appendLine("ReducedConnectionPadding 0")            // favor liveness over battery on an active session
+        // Flag-gated (TOR_DORMANCY, ship-dark). dormancy=false is the EXISTING force-kill lifecycle:
+        // it emits ConnectionPadding 1 / ReducedConnectionPadding 0 byte-for-byte as before, so the
+        // flag-off torrc is unchanged. dormancy=true lets Tor idle its circuits/padding and self-
+        // dormant after 10 min of no app-driven activity (paired with the SIGNAL DORMANT lifecycle).
+        if (dormancy) {
+            appendLine("ConnectionPadding auto")            // let Tor drop padding as it idles toward dormant
+            appendLine("ReducedConnectionPadding 1")        // favor battery over liveness when backgrounded
+            appendLine("DormantClientTimeout 600")          // go dormant after 10 min without real activity
+        } else {
+            appendLine("ConnectionPadding 1")               // keep the TLS connection + NAT mapping warm
+            appendLine("ReducedConnectionPadding 0")        // favor liveness over battery on an active session
+        }
         appendLine("DormantTimeoutDisabledByIdleStreams 1") // the held-open relay socket counts as activity
         appendLine("DormantCanceledByStartup 1")            // each app launch starts ACTIVE, never dormant
         // Defense-in-depth: this is a pure client. Forbid Tor from ever acting as a relay or
@@ -942,12 +1064,21 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
             .emit("StiqTorStatus", body)
     }
 
-    /** A dedicated channel (separate from Tor status) for default-network-change nudges. */
+    /**
+     * A dedicated channel (separate from Tor status) for default-network-change nudges. The payload
+     * now carries the coarse `networkClass` (transport type only — see currentNetworkClass) so the
+     * JS layer can swap to that class's cached bridges. The event NAME is unchanged
+     * ('StiqTorNetworkChange'); the existing App.tsx listener reads none of the payload, so adding
+     * fields is backward compatible.
+     */
     private fun emitNetworkChanged() {
         try {
             reactContext
                 .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
-                .emit("StiqTorNetworkChange", null)
+                .emit(
+                    "StiqTorNetworkChange",
+                    WritableNativeMap().apply { putString("networkClass", currentNetworkClass()) },
+                )
         } catch (_: Exception) {}
     }
 
@@ -968,6 +1099,9 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 putString("host", "127.0.0.1")
                 putInt("port", socksPort)
             })
+            // Optional: surface the running daemon version when the monitor learned it. Omitted
+            // (not null) when unknown so the connected event stays valid on older/edge builds.
+            lastTorVersion?.let { putString("torVersion", it) }
         })
 
     private fun emitError(message: String) =

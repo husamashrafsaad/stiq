@@ -125,4 +125,16 @@ describe('nextRungIndex', () => {
     expect(nextRungIndex(0, 1)).toBe(-1);
     expect(nextRungIndex(0, 2)).toBe(1);
   });
+
+  // Regression lock for the exact order App.tsx connectGuided()'s cold walk depends on: it steps
+  // `for (let i = 0; i !== -1; i = nextRungIndex(i))` over AUTO_LADDER, so walking from 0 must yield
+  // direct → obfs4-bundled → fetched-bridges and then terminate on -1 (never wrap around).
+  it('walks the full guided sequence from 0 then exhausts to -1', () => {
+    const walked: string[] = [];
+    for (let i = 0; i !== -1; i = nextRungIndex(i)) {
+      walked.push(AUTO_LADDER[i]!.id);
+    }
+    expect(walked).toEqual(['direct', 'obfs4-bundled', 'fetched-bridges']);
+    expect(nextRungIndex(AUTO_LADDER.length - 1)).toBe(-1);
+  });
 });

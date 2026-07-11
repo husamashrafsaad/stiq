@@ -5,6 +5,11 @@ import {
   clearCachedBridges,
   loadFetchedBridges,
   saveFetchedBridges,
+  loadCachedBridgesForClass,
+  saveCachedBridgesForClass,
+  clearCachedBridgesForClass,
+  clearAllNetworkClassBridges,
+  netClassCacheKey,
 } from './bridgeCache';
 
 const BRIDGES = ['webtunnel 1.2.3.4:443 AA...'];
@@ -97,6 +102,95 @@ describe('bridgeCache', () => {
       const storage = new InMemorySecureStorage();
       await storage.setItem('stiq.tor.fetched.obfs4', 'not-json{{{');
       expect(await loadFetchedBridges(storage, 'obfs4')).toBeNull();
+    });
+  });
+
+  describe('per-network-class cache', () => {
+    it('keys entries under the stiq.tor.bridges namespace', () => {
+      // Sub-namespace of the global key so one duress sweep of `stiq.tor.bridges*` catches all.
+      expect(netClassCacheKey('wifi')).toBe('stiq.tor.bridges.net.wifi');
+    });
+
+    it('round-trips a per-class set and isolates classes', async () => {
+      const storage = new InMemorySecureStorage();
+      await saveCachedBridgesForClass(storage, 'wifi', 'webtunnel', BRIDGES);
+      const loaded = await loadCachedBridgesForClass(storage, 'wifi');
+      expect(loaded).not.toBeNull();
+      expect(loaded!.transport).toBe('webtunnel');
+      expect(loaded!.bridgeLines).toEqual(BRIDGES);
+      expect(loaded!.savedAt).toBeGreaterThan(0);
+      // A wifi entry is NOT returned for cellular — classes are isolated.
+      expect(await loadCachedBridgesForClass(storage, 'cellular')).toBeNull();
+      // …and does not leak into the legacy global cache either.
+      expect(await loadCachedBridges(storage)).toBeNull();
+    });
+
+    it('keeps distinct classes independent', async () => {
+      const storage = new InMemorySecureStorage();
+      await saveCachedBridgesForClass(storage, 'wifi', 'obfs4', ['wifi-bridge']);
+      await saveCachedBridgesForClass(storage, 'cellular', 'webtunnel', ['cell-bridge']);
+      expect((await loadCachedBridgesForClass(storage, 'wifi'))!.transport).toBe('obfs4');
+      expect((await loadCachedBridgesForClass(storage, 'cellular'))!.transport).toBe('webtunnel');
+    });
+
+    it('caches the direct rung with no bridges', async () => {
+      const storage = new InMemorySecureStorage();
+      await saveCachedBridgesForClass(storage, 'ethernet', 'direct', []);
+      const loaded = await loadCachedBridgesForClass(storage, 'ethernet');
+      expect(loaded!.transport).toBe('direct');
+      expect(loaded!.bridgeLines).toEqual([]);
+    });
+
+    it('never persists the "unknown" class', async () => {
+      const storage = new InMemorySecureStorage();
+      await saveCachedBridgesForClass(storage, 'unknown', 'webtunnel', BRIDGES);
+      expect(await loadCachedBridgesForClass(storage, 'unknown')).toBeNull();
+    });
+
+    it('does not save a non-direct class with empty bridge lines', async () => {
+      const storage = new InMemorySecureStorage();
+      await saveCachedBridgesForClass(storage, 'wifi', 'webtunnel', []);
+      expect(await loadCachedBridgesForClass(storage, 'wifi')).toBeNull();
+    });
+
+    it('expires a per-class entry older than MAX_AGE_MS (14 days)', async () => {
+      jest.useFakeTimers();
+      try {
+        const storage = new InMemorySecureStorage();
+        await saveCachedBridgesForClass(storage, 'wifi', 'webtunnel', BRIDGES);
+        expect(await loadCachedBridgesForClass(storage, 'wifi')).not.toBeNull();
+        // Advance the clock past the 14-day staleness window shared with the global cache.
+        jest.advanceTimersByTime(15 * 24 * 60 * 60 * 1000);
+        expect(await loadCachedBridgesForClass(storage, 'wifi')).toBeNull();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('clearCachedBridgesForClass drops only that class', async () => {
+      const storage = new InMemorySecureStorage();
+      await saveCachedBridgesForClass(storage, 'wifi', 'webtunnel', BRIDGES);
+      await saveCachedBridgesForClass(storage, 'cellular', 'obfs4', ['cell-bridge']);
+      await clearCachedBridgesForClass(storage, 'wifi');
+      expect(await loadCachedBridgesForClass(storage, 'wifi')).toBeNull();
+      expect(await loadCachedBridgesForClass(storage, 'cellular')).not.toBeNull();
+    });
+
+    it('clearAllNetworkClassBridges wipes every class (duress-wipe coverage)', async () => {
+      const storage = new InMemorySecureStorage();
+      // A device that has roamed across several networks accumulates one entry per class.
+      await saveCachedBridgesForClass(storage, 'wifi', 'webtunnel', BRIDGES);
+      await saveCachedBridgesForClass(storage, 'cellular', 'obfs4', ['cell-bridge']);
+      await saveCachedBridgesForClass(storage, 'ethernet', 'direct', []);
+      await saveCachedBridgesForClass(storage, 'vpn', 'webtunnel', ['vpn-bridge']);
+      await saveCachedBridgesForClass(storage, 'other', 'obfs4', ['other-bridge']);
+
+      // The identity-reset hook the duress wipe must call.
+      await clearAllNetworkClassBridges(storage);
+
+      for (const netClass of ['wifi', 'cellular', 'ethernet', 'vpn', 'other'] as const) {
+        expect(await loadCachedBridgesForClass(storage, netClass)).toBeNull();
+      }
     });
   });
 });
