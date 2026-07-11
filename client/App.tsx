@@ -66,7 +66,7 @@ import {createTorRelaySocket} from './src/nostr/torSocket';
 import {torFetchText} from './src/media/torHttp';
 import {getActiveCommunityKey} from './src/blind/communityKey';
 import {warmAuthorResolution} from './src/blind/identity';
-import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, COLD_FEED_LIMIT, RELAY_SUPPORTS_NIP29, GUIDED_AUTO_LADDER, TOR_DORMANCY, COMMUNITY_SEEDED_BRIDGES, SYNC_TOR_TUNING, SYNC_LOW_BANDWIDTH, SYNC_TOR_BUCKETS, SYNC_TOR_FRAME_BYTES, COMPACTION_V2, PUSH_UNIFIEDPUSH, TIMING_JITTER, APK_UPDATES} from './src/config';
+import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, COLD_FEED_LIMIT, RELAY_SUPPORTS_NIP29, GUIDED_AUTO_LADDER, TOR_DORMANCY, T4_METRIC, COMMUNITY_SEEDED_BRIDGES, SYNC_TOR_TUNING, SYNC_LOW_BANDWIDTH, SYNC_TOR_BUCKETS, SYNC_TOR_FRAME_BYTES, COMPACTION_V2, PUSH_UNIFIEDPUSH, TIMING_JITTER, APK_UPDATES} from './src/config';
 // Signed in-app APK updates (T9, ship-dark behind APK_UPDATES). Fed the active community's join-code
 // update repo (up/uf/af/ua) resolved below; both entry points no-op with the flag off / native module
 // absent, so importing them is inert until a supported build with a repo-carrying community.
@@ -363,6 +363,16 @@ function App(): React.JSX.Element {
   // relay closure, so the AppState handler (defined in the outer effect) reaches them via this ref,
   // the same pattern as applyTorPrefsRef. Null (and never invoked) when the flag is off.
   const torDormancyRef = useRef<{enter: () => void; exit: () => void} | null>(null);
+
+  // T4-S4 instrumentation: cold/resume-to-usable timing anchor. Initialized to the cold path at
+  // mount (≈ app launch); the AppState 'active' handler re-anchors it to 'resume' before a
+  // reconnect, and the first relay onSynced after each (re)connect emits one [T4-METRIC] line
+  // (see the onSynced hook), gated on the T4_METRIC config flag (committed default OFF).
+  const t4MetricRef = useRef<{start: number; path: 'cold' | 'resume'; pending: boolean}>({
+    start: Date.now(),
+    path: 'cold',
+    pending: true,
+  });
   // Set during setup() once `runtime` exists — re-runs the init()-vs-timeout race (attemptInit) so
   // the recovery screen's Retry button can recover from a hung init() without a full remount.
   const retryInitRef = useRef<() => void>(() => {});
@@ -1205,6 +1215,9 @@ function App(): React.JSX.Element {
         }
         workManager.cancelSync();
         desiredConnected = true;
+        // T4-S4 metric: this resume path (re)connects Tor; the next relay onSynced emits the
+        // [T4-METRIC] resume-to-usable timing. A still-live defensive resume cancels it below.
+        t4MetricRef.current = {start: Date.now(), path: 'resume', pending: true};
         if (TOR_DORMANCY) {
           // T4: wake the dormant daemon (SIGNAL ACTIVE) and re-open the relay. exit() also recovers
           // the OS-killed-daemon case by falling through to runCascade() when Tor isn't 'connected'.
@@ -1235,6 +1248,9 @@ function App(): React.JSX.Element {
               void runCascade();
             }
           } else {
+            // Still-live resume: no reconnect will happen, so cancel the pending T4-METRIC so a
+            // much-later reconnect can't emit a stale resume dt.
+            t4MetricRef.current.pending = false;
             // Defensive resume: the manager reports a live connection, so don't reconnect — but a
             // relay could have silently dropped our standing feed REQ without closing the socket,
             // which would otherwise sit invisible until the next reconnect. The standing REQ (see
@@ -2175,6 +2191,16 @@ function App(): React.JSX.Element {
           };
           relay.onSynced(() => {
             markRelayAlive();
+            // T4-S4: emit cold/resume-to-usable timing on the FIRST onSynced after each (re)connect.
+            // Gated on the T4_METRIC config flag (committed default OFF) rather than __DEV__ — the
+            // bundleInDebug=true debug APK bundles with --dev false, so __DEV__ is false on device.
+            if (T4_METRIC && t4MetricRef.current.pending) {
+              t4MetricRef.current.pending = false;
+              // eslint-disable-next-line no-console
+              console.log(
+                `[T4-METRIC] usable dt=${Date.now() - t4MetricRef.current.start} path=${t4MetricRef.current.path} flag=${TOR_DORMANCY}`,
+              );
+            }
             // Proactive blind-token draws open another Tor socket and do crypto work. Keep that
             // useful background task out of the initial relay history burst; on-demand draws still
             // run immediately if the user posts before sync finishes.

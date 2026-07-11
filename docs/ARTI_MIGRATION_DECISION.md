@@ -22,6 +22,50 @@ and S5 (PT + key migration) evaluation notes, plus the S3 TS-seam result, and th
 > So the **seam** is proven; the **native cutover** verdict is **BLOCKED on a real toolchain build +
 > device measurement**. The recommendation (§7) reflects that split precisely.
 
+> ### 🔧 Build re-attempt — 2026-07-11 (same branch, Windows dev host)
+> The environment was **re-probed** and is materially better equipped than the original spike host —
+> the blocker has been **narrowed to a single missing system dependency**:
+>
+> | Component | State on this host |
+> |---|---|
+> | `rustup` 1.29.0 · `rustc`/`cargo` 1.97.0 | ✅ present |
+> | Rust Android std targets (`aarch64-`, `armv7-`, `x86_64-linux-android`) | ✅ installed this session |
+> | Android NDK (`D:\Programs\ndk\26.1.10909125` + `27.2.12479018`), arm64 clang | ✅ present |
+> | `go` 1.26.4, JDK17 (JBR), crates.io reachability | ✅ present |
+> | **Host C/C++ linker — MSVC `link.exe` + Windows SDK (`kernel32.lib` …)** | ❌ **ABSENT** |
+> | `cargo-ndk` | ❌ could not install (see below) |
+>
+> **Root cause (proven, not inferred):** a trivial `rustc` compile of `fn main(){}` fails with
+> `error: linker 'link.exe' not found … the msvc targets depend on the msvc linker`. Because **every**
+> `cargo build` — *including an Android cross-compile* — must compile the arti dependency tree's many
+> **proc-macros and build-scripts for the HOST** (`x86_64-pc-windows-msvc`), and host linking needs
+> MSVC `link.exe` + the Windows SDK import libs, **no Rust crate can be built on this host at all** until
+> that linker is installed. `cargo install cargo-ndk` failed for the same reason (its own build scripts
+> could not link; git-bash's GNU coreutils `/usr/bin/link.exe` shadowed the absent MSVC linker, yielding
+> the misleading `link: extra operand` error). The NDK being present is **necessary but not sufficient**.
+>
+> **The single unblock step (one-time, elevated, ~2–6 GB):** install **Build Tools for Visual Studio 2022**
+> with the **“Desktop development with C++”** workload (gives MSVC v143 `link.exe` + the Windows 11 SDK):
+> ```
+> winget install --id Microsoft.VisualStudio.2022.BuildTools --override ^
+>   "--quiet --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+> ```
+> **Then the build is fully scriptable** (all other prerequisites are already in place):
+> ```sh
+> rustc "$(mktemp).rs" -o /dev/null  <<< 'fn main(){}'   # sanity: must now link
+> cargo install cargo-ndk
+> export ANDROID_NDK_HOME="D:/Programs/ndk/26.1.10909125"
+> cd client/arti-ffi && ./build.sh          # emits libarti_mobile.so per ABI + SIZE_REPORT.md
+> ```
+> **Important build caveat discovered while reading the scaffold:** every `arti-client` call in
+> `src/*.rs` is currently **commented out** (`TODO(arti-api)`), so a build of the crate *as-is* would
+> dead-strip the Arti dependency and produce a **misleadingly tiny `.so`** — the size report would NOT
+> reflect Arti's real footprint. Before trusting `SIZE_REPORT.md`, the `start_async` `TorClient` bootstrap
+> + SOCKS bind (lib.rs §1–4) and `onion_auth::install_into_keymgr` (S4) must be **actually implemented**
+> against the resolved crate so Arti code is reachable and linked. Sequence: install linker → resolve pins
+> (`cargo build` → commit `Cargo.lock`) → implement the `TODO(arti-api)` call sites → **then** cross-compile
+> and measure. The gates in §7 are unchanged; this note only makes the first gate’s single blocker precise.
+
 ---
 
 ## 1. What the spike delivered (and its build status)

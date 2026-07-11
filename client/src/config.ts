@@ -83,6 +83,17 @@ export const GUIDED_AUTO_LADDER = false as boolean;
 export const TOR_DORMANCY = false as boolean;
 
 /**
+ * T4-S4 measurement gate: when ON, App.tsx emits one `[T4-METRIC] usable dt=… path=<cold|resume>
+ * flag=<TOR_DORMANCY>` logcat line on the first relay onSynced after each (re)connect, for the
+ * dormancy before/after timing runbook. NOT gated on __DEV__: STIQ's `bundleInDebug=true` debug
+ * build bundles with `--dev false` (RN plugin, debuggableVariants=[]), so `__DEV__` is FALSE in the
+ * installed debug APK and a __DEV__ gate would be dead-code-eliminated. The `as boolean` cast keeps
+ * the branch when this const is flipped true. Committed default OFF (dark); flip true only for the
+ * T4 timing builds (alongside TOR_DORMANCY), then flip back before committing.
+ */
+export const T4_METRIC = false as boolean;
+
+/**
  * T9 — Signed in-app APK updates over Tor from an F-Droid-format repo carried in the join code.
  * OFF = no update checks and no data unless the community actually ships a repo path.
  */

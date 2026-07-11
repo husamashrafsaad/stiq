@@ -151,7 +151,10 @@ adb logcat StiqTor:I *:S
 #   → expect ONE "stopTor() called" + one bind per rung transition, never two concurrent binds
 # privacy — confirm NO fine-location request and network-class read is transport-type only:
 adb logcat | grep -iE "ACCESS_FINE_LOCATION|getNetworkClass"
-#   → getNetworkClass must only ever yield wifi|cellular|ethernet|vpn|other (never a location prompt)
+#   → getNetworkClass must only ever yield wifi|cellular|ethernet|vpn|other|unknown (never a location
+#     prompt). 'unknown' is the expected privacy-safe fallback when there is no active network / the
+#     capabilities are unreadable (e.g. a transient window during a wifi↔cellular toggle) — the code's
+#     documented domain (nativeBackend.ts, StiqTorModule.kt) is these SIX values; 'unknown' is NOT a failure.
 ```
 
 ### 2.5 Pass criteria
@@ -185,9 +188,12 @@ community-switch / duress.
 | **BASELINE** | `false` (committed default) | force-kill lifecycle numbers |
 | **DORMANT** | `true` | dormancy lifecycle numbers |
 
-Client-only; no relay flip. The `[T4-METRIC]` timing marker is added by T4-S4 step 1 as a `__DEV__`-gated
-`console.log` in `App.tsx` and ships only in debug — it must already be present in the tree before you build
-(it is part of T4-S4, not of this runbook).
+Client-only; no relay flip. The `[T4-METRIC]` timing marker is a `console.log` in `App.tsx` (present in the
+tree) gated on the **`T4_METRIC`** config flag, committed default OFF. It is intentionally NOT `__DEV__`-gated:
+STIQ's `bundleInDebug=true` debug APK bundles with `--dev false` (RN plugin, `debuggableVariants=[]`), so
+`__DEV__` is **false** on-device and a `__DEV__` gate would be dead-code-eliminated. **For BOTH timing APKs
+(BASELINE and DORMANT), also set `T4_METRIC = true as boolean` in `client/src/config.ts` alongside the
+`TOR_DORMANCY` flip**, then flip both back to their committed defaults before committing.
 
 ### 3.2 The metric marker and capture
 
@@ -263,8 +269,8 @@ Dump `app_TorService/torrc` for flag-OFF vs. flag-ON and diff:
 ### 3.8 Rollback
 
 Set `TOR_DORMANCY = false as boolean` in `client/src/config.ts` (committed default, dark) and rebuild. The
-single flag drives both the torrc field and the AppState branch; flag-OFF emits the exact legacy torrc. The
-`[T4-METRIC]` marker stays (it is `__DEV__`-gated and never ships in release).
+single flag drives both the torrc field and the AppState branch; flag-OFF emits the exact legacy torrc. Also
+set `T4_METRIC = false as boolean` (committed default) so the `[T4-METRIC]` marker is dark in normal builds.
 
 ---
 

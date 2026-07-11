@@ -188,7 +188,15 @@ dependencies {
     // UnifiedPush connector (T1) — content-free push WAKE over a self-hosted ntfy distributor +
     // Orbot. NO FCM / Google Play Services. Native-only dep (no @noble/hashes drift); every call
     // path is gated dark behind the PUSH_UNIFIEDPUSH client flag until the watcher is advertised.
-    implementation("org.unifiedpush.android:connector:2.4.0")
+    // NOTE: 2.4.0 was a non-existent pin (Maven Central jumps 2.5.0 → 3.0.0 → … → 3.3.3) AND the
+    // wrong API generation — StiqUnifiedPushReceiver uses the 3.x typed callbacks
+    // (connector.data.PushEndpoint / PushMessage), first shipped in connector 3.0.0.
+    // Pinned to 3.0.10 (the newest 3.0.x): it carries the 3.x API AND was built with
+    // kotlin-stdlib 2.0.21 → Kotlin metadata 2.0.0, which the project's Kotlin 1.9.24 compiler can
+    // read. 3.1.2+ jump to Kotlin 2.2/2.3 (metadata 2.1.0+) and fail this compiler with
+    // "incompatible version of Kotlin … can read versions up to 2.0.0" until the project's Kotlin
+    // is bumped. Revisit when RN/AGP raises kotlinVersion (android/build.gradle).
+    implementation("org.unifiedpush.android:connector:3.0.10")
 
     // androidx.webkit ProxyController — routes the opt-in full-page WebView through Tor's
     // HTTPTunnelPort (StiqWebProxy). Without this a WebView would use the OS network stack
