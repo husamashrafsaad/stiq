@@ -197,4 +197,103 @@ describe('live stiq:mirrors adoption + org-config watermark', () => {
     expect(mirrorCalls.at(-1)).toEqual([{url: MIRROR, onionAuthKey: null}]);
     runtime.dispose();
   });
+
+  // ── User-controlled relay management (the Relays screen producers). addUserMirror is the PRODUCER
+  //    the mirrorsUser tier was missing; mute/unmute drive the mirrorsBlocked tier. ─────────────────
+  const PRIMARY_HOST = 'a'.repeat(56);
+
+  it('addUserMirror adopts a member mirror live (onMirrorsChanged) and shows it in the snapshot', async () => {
+    const {runtime, mirrorCalls, reconnectCalls} = newRuntime();
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(community()), '1234', '9999');
+
+    await runtime.addUserMirror({url: MIRROR, onionAuthKey: null});
+
+    expect(mirrorCalls.at(-1)).toEqual([{url: MIRROR, onionAuthKey: null}]);
+    expect(runtime.activeSecondaryMirrors(RELAY)).toEqual([{url: MIRROR, onionAuthKey: null}]);
+    expect(reconnectCalls()).toBe(0); // public onion → no restart
+    expect(runtime.relaySnapshot()?.active.map(r => [r.host, r.source])).toEqual([
+      [PRIMARY_HOST, 'primary'],
+      [MIRROR_HOST, 'user'],
+    ]);
+    runtime.dispose();
+  });
+
+  it('addUserMirror of an auth-gated relay grows the onion-auth set and requests a reconnect', async () => {
+    const {runtime, reconnectCalls} = newRuntime();
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(community()), '1234', '9999');
+
+    await runtime.addUserMirror({url: MIRROR, onionAuthKey: AUTH_KEY});
+
+    expect(getActiveOnionAuthExtra()).toEqual([{onionHost: MIRROR_HOST, privKeyBase32: AUTH_KEY}]);
+    expect(reconnectCalls()).toBe(1);
+    runtime.dispose();
+  });
+
+  it('muteMirror closes an organizer mirror: drops it from the live set and lists it muted', async () => {
+    const {runtime, mirrorCalls} = newRuntime();
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(community()), '1234', '9999');
+
+    runtime.handleIncomingEvent(mirrorsDoc([{url: MIRROR}], 1000));
+    await flushMicrotasks();
+    expect(runtime.activeSecondaryMirrors(RELAY)).toEqual([{url: MIRROR, onionAuthKey: null}]);
+
+    await runtime.muteMirror({url: MIRROR, onionAuthKey: null});
+
+    expect(runtime.activeSecondaryMirrors(RELAY)).toEqual([]); // subtracted from the effective set
+    expect(mirrorCalls.at(-1)).toEqual([]); // live transport told to drop it
+    const snap = runtime.relaySnapshot();
+    expect(snap?.active.map(r => r.host)).toEqual([PRIMARY_HOST]); // only the primary remains
+    expect(snap?.muted.map(r => [r.host, r.source])).toEqual([[MIRROR_HOST, 'organizer']]);
+    runtime.dispose();
+  });
+
+  it('muteMirror refuses to mute the PRIMARY relay (the app must keep ≥1 relay)', async () => {
+    const {runtime} = newRuntime();
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(community()), '1234', '9999');
+
+    await runtime.muteMirror({url: RELAY, onionAuthKey: null});
+
+    const snap = runtime.relaySnapshot();
+    expect(snap?.active.map(r => r.host)).toEqual([PRIMARY_HOST]);
+    expect(snap?.muted).toEqual([]);
+    runtime.dispose();
+  });
+
+  it('a mute wins over a later organizer re-publish; unmute restores the relay', async () => {
+    const {runtime} = newRuntime();
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(community()), '1234', '9999');
+
+    runtime.handleIncomingEvent(mirrorsDoc([{url: MIRROR}], 1000));
+    await flushMicrotasks();
+    await runtime.muteMirror({url: MIRROR, onionAuthKey: null});
+    expect(runtime.activeSecondaryMirrors(RELAY)).toEqual([]);
+
+    // Org re-publishes the SAME mirror with a newer doc — the member's mute must still win.
+    runtime.handleIncomingEvent(mirrorsDoc([{url: MIRROR}], 2000));
+    await flushMicrotasks();
+    expect(runtime.activeSecondaryMirrors(RELAY)).toEqual([]);
+
+    await runtime.unmuteMirror(MIRROR_HOST);
+    expect(runtime.activeSecondaryMirrors(RELAY)).toEqual([{url: MIRROR, onionAuthKey: null}]);
+    runtime.dispose();
+  });
+
+  it('removeUserMirror drops a member-added mirror from the live set', async () => {
+    const {runtime} = newRuntime();
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(community()), '1234', '9999');
+
+    await runtime.addUserMirror({url: MIRROR, onionAuthKey: null});
+    expect(runtime.activeSecondaryMirrors(RELAY)).toEqual([{url: MIRROR, onionAuthKey: null}]);
+
+    await runtime.removeUserMirror(MIRROR_HOST);
+    expect(runtime.activeSecondaryMirrors(RELAY)).toEqual([]);
+    expect(runtime.relaySnapshot()?.active.map(r => r.host)).toEqual([PRIMARY_HOST]);
+    runtime.dispose();
+  });
 });

@@ -88,6 +88,7 @@ input.lim:focus{border-color:var(--acc)}
   <button onclick="switchTab('storage')">Storage</button>
   <button onclick="switchTab('guide')">Guide</button>
   <button onclick="switchTab('safebrowsing')">Safe Browsing</button>
+  <button onclick="switchTab('relays')">Relays</button>
 </nav>
 
 <main>
@@ -675,6 +676,26 @@ input.lim:focus{border-color:var(--acc)}
   </div>
   <div id="sb-err" class="err" style="display:none"></div>
   <div id="sb-ok" class="ok" style="display:none"></div>
+</section>
+
+<!-- RELAYS (community mirrors) -->
+<section id="tab-relays">
+  <h2>Relays <span class="badge" id="mirror-count">—</span></h2>
+  <p class="sub">Publish extra relay mirrors for the community by onion address, then <strong>Publish relay list</strong> — it signs a kind-30078 event with your organizer key and sends it to the relay. Every app already tries these mirrors if the primary relay is unreachable, no app rebuild. <strong>Mirrors are additive for members</strong>: a published list can only ADD relays the app tries — it can never remove a relay a member already added or trusts themselves.</p>
+  <div class="row" style="margin-top:0">
+    <input type="text" id="mirror-url-in" placeholder="ws://<56-char-base32>.onion" style="flex:2;min-width:260px;height:40px;padding:0 11px;font-size:13px">
+    <input type="text" id="mirror-auth-in" placeholder="onion auth key (optional)" style="flex:1;min-width:180px;height:40px;padding:0 11px;font-size:13px">
+    <button class="btn" onclick="addMirror()">Add relay</button>
+  </div>
+  <span style="display:block;color:var(--mu);font-size:11px;margin-top:6px">URL must be a v3 onion WebSocket address — <code>ws://</code> or <code>wss://</code> plus a 56-character base32 host ending in <code>.onion</code>. Leave the auth key blank for a public onion. Up to 5 relays.</span>
+  <div id="mirror-err" class="err" style="display:none"></div>
+  <div id="mirror-list" style="margin-top:16px">
+    <span style="color:var(--mu);font-size:13px">No relay mirrors yet.</span>
+  </div>
+  <div class="row">
+    <button class="btn" id="pub-mirrors-btn" onclick="publishMirrors()">⇪ Publish relay list</button>
+  </div>
+  <div id="mirrors-pub" class="ok" style="display:none"></div>
 </section>
 
 </main>

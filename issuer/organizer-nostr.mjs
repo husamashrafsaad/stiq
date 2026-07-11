@@ -100,6 +100,31 @@ export function signBridges(lines) {
 }
 
 /**
+ * Community relay mirrors (kind-30078, d=stiq:mirrors) — the organizer's own additional relays for
+ * the community. This is the PUBLISH half of a wire contract the client already ships (see
+ * client/src/app/AppRuntime.ts parseMirrorsEvent + client/src/onboarding/join.ts MAX_MIRRORS): the
+ * content MUST be a JSON array of terse `[wsOnionUrl, onionAuthKeyOrNull]` pairs, capped at
+ * MIRRORS_MAX (5). `mirrors` is `{url, onionAuthKey}[]`; entries whose `url` isn't a valid ws/wss
+ * v3-onion address are dropped rather than signed — the client applies the identical validation and
+ * would drop them too, so rejecting them here just keeps the published doc itself honest. An empty
+ * (or all-invalid) input signs an EMPTY array, which the client treats as the organizer legitimately
+ * withdrawing its own previously-published mirrors (it never touches user/known-good/seed mirrors).
+ */
+const MIRRORS_MAX = 5;
+const ONION_WS_RE = /^wss?:\/\/[a-z2-7]{56}\.onion(?:[:/?#]|$)/i;
+export function signMirrors(mirrors) {
+  const list = Array.isArray(mirrors) ? mirrors : [];
+  const valid = list
+    .filter(m => m && typeof m.url === 'string' && ONION_WS_RE.test(m.url))
+    .slice(0, MIRRORS_MAX);
+  return signConfig(
+    'stiq:mirrors',
+    [],
+    JSON.stringify(valid.map(m => [m.url, (typeof m.onionAuthKey === 'string' && m.onionAuthKey) ? m.onionAuthKey : null])),
+  );
+}
+
+/**
  * Sign per-moderator action scopes (kind-30078, d=stiq:permissions). The dashboard stores scopes
  * keyed by npub (friendly); here each npub is decoded to its hex pubkey for the wire content the
  * client + relay read: {def:[scopes], mods:{<hexpubkey>:[scopes]}}. Malformed npubs are skipped.

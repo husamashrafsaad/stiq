@@ -283,6 +283,12 @@ export interface MainScreenProps {
   onGetConnectionPrefs?: () => import('../../tor/torSettings').TorConnectionPrefs;
   /** Persist new Tor connection prefs AND reconnect under them. */
   onApplyConnectionPrefs?: (prefs: import('../../tor/torSettings').TorConnectionPrefs) => void;
+  /** Relays management (Settings → Relays) — forwarded to SettingsScreen. */
+  onGetRelaySnapshot?: () => import('../../communities/communityStore').RelaysSnapshot | null;
+  onAddRelay?: (url: string, onionAuthKey: string | null) => Promise<void>;
+  onRemoveRelay?: (host: string) => Promise<void>;
+  onMuteRelay?: (spec: {url: string; onionAuthKey?: string | null}) => Promise<void>;
+  onUnmuteRelay?: (host: string) => Promise<void>;
   /** T9 (APK_UPDATES): whether signed in-app updates are enabled AND the active community ships a
    *  signed repo. Forwarded to SettingsScreen, which hides its "App updates" section when false. */
   apkUpdatesEnabled?: boolean;
@@ -491,6 +497,11 @@ export function MainScreen({
   onDeleteCachedData,
   onGetConnectionPrefs,
   onApplyConnectionPrefs,
+  onGetRelaySnapshot,
+  onAddRelay,
+  onRemoveRelay,
+  onMuteRelay,
+  onUnmuteRelay,
   apkUpdatesEnabled,
   onCheckForUpdate,
   onInstallUpdate,
@@ -1668,6 +1679,11 @@ export function MainScreen({
         torPhase={torPhase}
         onGetConnectionPrefs={onGetConnectionPrefs}
         onApplyConnectionPrefs={onApplyConnectionPrefs}
+        onGetRelaySnapshot={onGetRelaySnapshot}
+        onAddRelay={onAddRelay}
+        onRemoveRelay={onRemoveRelay}
+        onMuteRelay={onMuteRelay}
+        onUnmuteRelay={onUnmuteRelay}
         apkUpdatesEnabled={apkUpdatesEnabled}
         onCheckForUpdate={onCheckForUpdate}
         onInstallUpdate={onInstallUpdate}

@@ -36,6 +36,10 @@
  *   mod-add <npub>         Add a moderator to the roster
  *   mod-rm <npub>          Remove a moderator from the roster
  *   mods-publish           Sign + publish the moderator roster to the relay
+ *   mirrors                List community relay mirrors
+ *   mirror-add <ws-onion-url> [onionAuthKey]   Add a relay mirror (ws/wss v3 onion URL)
+ *   mirror-rm <host>       Remove a relay mirror by onion host
+ *   mirrors-publish        Sign + publish the mirror list to the relay
  *   limits                 Show the published relay limits
  *   token-policy           Show the per-member token quota + this epoch's draw activity
  *   config <name>          GET any /api/<name> config endpoint, pretty-printed
@@ -275,8 +279,37 @@ async function cmdModsPublish() {
            : `Publish did not confirm: ${r.message || 'unknown'}`);
 }
 
+async function cmdMirrors() {
+  const {mirrors} = parse(await api('GET', '/api/mirrors'), 'mirrors');
+  if (opts.json) return pretty(mirrors || []);
+  if (!mirrors || !mirrors.length) return out('No relay mirrors yet. Add one with:  stiq-org mirror-add <ws-onion-url> [onionAuthKey]');
+  for (const m of mirrors) out(m.url + (m.onionAuthKey ? '  (auth-gated)' : '  (public)'));
+  out(`\n${mirrors.length} mirror(s).`);
+}
+
+async function cmdMirrorAdd(wsOnionUrl, onionAuthKey) {
+  if (!wsOnionUrl) die('usage: stiq-org mirror-add <ws-onion-url> [onionAuthKey]');
+  const body = {url: wsOnionUrl};
+  if (onionAuthKey) body.onionAuthKey = onionAuthKey;
+  const r = parse(await api('POST', '/api/mirrors', body), 'mirror-add');
+  out(opts.json ? JSON.stringify(r) : `Added. List now ${r.mirrors.length}. Publish it with:  stiq-org mirrors-publish`);
+}
+
+async function cmdMirrorRm(host) {
+  if (!host) die('usage: stiq-org mirror-rm <host>');
+  const r = parse(await api('DELETE', '/api/mirrors/' + encodeURIComponent(host)), 'mirror-rm');
+  out(opts.json ? JSON.stringify(r) : `Removed. List now ${r.mirrors.length}. Publish it with:  stiq-org mirrors-publish`);
+}
+
+async function cmdMirrorsPublish() {
+  const r = parse(await api('POST', '/api/mirrors/publish', {}), 'mirrors-publish');
+  if (opts.json) return pretty(r);
+  out(r.ok ? `Published mirror list to the relay. ${r.message || ''}`.trim()
+           : `Publish did not confirm: ${r.message || 'unknown'}`);
+}
+
 async function cmdConfigGet(name) {
-  if (!name) die('usage: stiq-org config <name>   (e.g. limits, tag-policy, permissions, gov, community, ranking, storage, bridges, labels, reasons, guide, mailbox-policy, mod-limits, post-rules, picture-rules, safe-browsing, token-policy, organizer)');
+  if (!name) die('usage: stiq-org config <name>   (e.g. limits, tag-policy, permissions, gov, community, ranking, storage, bridges, mirrors, labels, reasons, guide, mailbox-policy, mod-limits, post-rules, picture-rules, safe-browsing, token-policy, organizer)');
   const path = name.startsWith('/') ? name : '/api/' + name;
   pretty(parse(await api('GET', path), 'config ' + name));
 }
@@ -310,6 +343,7 @@ Read
   status                 Health + key facts (community code, relay onion, organizer npub, token policy)
   invites                List every invite  (--json for full join codes)
   mods                   List moderators
+  mirrors                List community relay mirrors
   limits                 Show the published relay limits
   token-policy           Token quota + this epoch's draw activity
   config <name>          GET any /api/<name> config endpoint, pretty-printed
@@ -321,6 +355,9 @@ Write
   mod-add <npub>         Add a moderator
   mod-rm <npub>          Remove a moderator
   mods-publish           Sign + publish the moderator roster to the relay
+  mirror-add <ws-onion-url> [onionAuthKey]   Add a relay mirror
+  mirror-rm <host>       Remove a relay mirror
+  mirrors-publish        Sign + publish the mirror list to the relay
   set <name> <json|@file|@->   POST a JSON body to /api/<name>
   call <METHOD> <path> [json|@file|@-]   Arbitrary request
 
@@ -339,6 +376,10 @@ async function main() {
     case 'mod-add':         await cmdModAdd(rest[0]); break;
     case 'mod-rm':          await cmdModRm(rest[0]); break;
     case 'mods-publish':    await cmdModsPublish(); break;
+    case 'mirrors':         await cmdMirrors(); break;
+    case 'mirror-add':      await cmdMirrorAdd(rest[0], rest[1]); break;
+    case 'mirror-rm':       await cmdMirrorRm(rest[0]); break;
+    case 'mirrors-publish': await cmdMirrorsPublish(); break;
     case 'limits':          await cmdConfigGet('limits'); break;
     case 'token-policy':    await cmdConfigGet('token-policy'); break;
     case 'config':          await cmdConfigGet(rest[0]); break;

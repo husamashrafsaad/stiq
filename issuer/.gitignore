@@ -23,6 +23,10 @@ draws.json
 # runtime state, NEVER commit (leaking them burns the bridges).
 bridges.json
 
+# Community relay mirrors (stiq:mirrors) — the organizer's own additional relay operators for the
+# community; runtime state, NEVER commit (like bridges.json, not part of the shared TEST setup).
+mirrors.json
+
 # Encrypted community-archive exports (T16-S5). Even encrypted, keep the blob out of the repo —
 # it concentrates every community secret behind only a passphrase.
 *.stiqarch

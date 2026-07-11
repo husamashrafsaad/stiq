@@ -144,6 +144,17 @@ export interface EnrolledCommunity {
   mirrorsOrg?: RelayEntry[];
   /** `created_at` of the applied `stiq:mirrors` doc — the anti-rollback gate for replacing mirrorsOrg. */
   mirrorsOrgAt?: number;
+  /**
+   * Relays the MEMBER has explicitly muted ("close from certain relays"). A device-only list — never
+   * derived from a relay-delivered doc, so a relay/organizer can never inject or clear it. Subtracted
+   * from {@link effectiveMirrors} by onion host AFTER the additive union is built, so a mute always
+   * wins over any tier that would otherwise include the relay (user/known-good/seed/org). The one
+   * exception is the PRIMARY relay (`relayUrl`): it is never removed — the app must always keep at
+   * least one relay — so the Relays UI does not offer a mute on the primary (mute a secondary, or
+   * switch communities, instead). Like the mirror tiers this is guarded absent-stays-absent in
+   * {@link CommunityStore.upsert} so an org-config apply or re-join (neither carries it) can't erase it.
+   */
+  mirrorsBlocked?: RelayEntry[];
 }
 
 const LIST_KEY = 'stiq.communities.list';
@@ -183,18 +194,94 @@ export function dedupByOnionHost(entries: RelayEntry[]): RelayEntry[] {
  * ADD to or fill leftover cap slots. It can never push a user-added, known-good, or join-code seed
  * mirror out of the effective set; those three groups are only ever removed by the member's own
  * device (never inferred from a relay-delivered doc).
+ *
+ * The member's own {@link EnrolledCommunity.mirrorsBlocked} mutes are subtracted LAST (after the
+ * additive union), so a mute always wins over every tier — user sovereignty over what this device
+ * receives from. The PRIMARY relay is exempt: it is always kept so the app is never left with zero
+ * relays (the Relays UI never offers a mute on the primary).
  */
 export function effectiveMirrors(c: EnrolledCommunity): RelayEntry[] {
   const primary: RelayEntry = {url: c.relayUrl, onionAuthKey: c.onionAuthKey ?? null};
   const primaryHost = onionHostOf(c.relayUrl) ?? c.relayUrl;
   const seedRest = (c.relays ?? []).filter(r => (onionHostOf(r.url) ?? r.url) !== primaryHost);
+  const blocked = new Set(
+    (c.mirrorsBlocked ?? []).map(m => onionHostOf(m.url) ?? m.url.trim().toLowerCase()),
+  );
   return dedupByOnionHost([
     primary,
     ...(c.mirrorsUser ?? []),
     ...(c.mirrorsKnownGood ?? []),
     ...seedRest,
     ...(c.mirrorsOrg ?? []),
-  ]).slice(0, MAX_MIRRORS);
+  ])
+    .filter(m => {
+      const host = onionHostOf(m.url) ?? m.url.trim().toLowerCase();
+      return host === primaryHost || !blocked.has(host); // primary is never muted
+    })
+    .slice(0, MAX_MIRRORS);
+}
+
+/** The additive tier a relay belongs to, in effectiveMirrors trust order. */
+export type RelaySource = 'primary' | 'user' | 'known-good' | 'seed' | 'organizer';
+
+/** One relay row for the Relays management UI. */
+export interface RelayView {
+  url: string;
+  onionAuthKey?: string | null;
+  /** Short v3 onion host (or the lowercased url for a non-onion dev relay) — the display + action key. */
+  host: string;
+  source: RelaySource;
+  /** True only for rows in {@link RelaysSnapshot.muted}. */
+  muted: boolean;
+}
+
+/** Everything the Relays UI needs to render, derived from one EnrolledCommunity. */
+export interface RelaysSnapshot {
+  primaryHost: string;
+  /** Relays this device currently receives from, in effective (trust) order. */
+  active: RelayView[];
+  /** Relays the member has muted (currently NOT received from). */
+  muted: RelayView[];
+  /** Active set already fills {@link cap} — adding more relays has no effect until one is freed/muted. */
+  atCap: boolean;
+  cap: number;
+}
+
+/** Onion-host identity key for a relay url (ws://host vs wss://host vs trailing slash are one relay). */
+function hostOf(url: string): string {
+  return onionHostOf(url) ?? url.trim().toLowerCase();
+}
+
+/**
+ * Which tier a host belongs to, checked in the SAME order {@link effectiveMirrors} unions them
+ * (primary → user → known-good → seed → organizer); first match wins. `undefined` when the host is in
+ * no tier (e.g. a relay the organizer has since dropped that the member had muted) — callers default
+ * such a row to 'user' since only the member's own device could be holding it.
+ */
+function relaySourceOf(c: EnrolledCommunity, host: string): RelaySource | undefined {
+  const primaryHost = hostOf(c.relayUrl);
+  if (host === primaryHost) return 'primary';
+  const inList = (list?: RelayEntry[]): boolean => (list ?? []).some(m => hostOf(m.url) === host);
+  if (inList(c.mirrorsUser)) return 'user';
+  if (inList(c.mirrorsKnownGood)) return 'known-good';
+  if ((c.relays ?? []).some(m => hostOf(m.url) === host && hostOf(m.url) !== primaryHost)) return 'seed';
+  if (inList(c.mirrorsOrg)) return 'organizer';
+  return undefined;
+}
+
+/**
+ * Derive the Relays-screen snapshot from a community: the active (received-from) relays with their
+ * trust-tier source, plus the member's muted relays. Pure — the UI re-derives after each mutation.
+ */
+export function describeRelays(c: EnrolledCommunity): RelaysSnapshot {
+  const primaryHost = hostOf(c.relayUrl);
+  const toView = (m: RelayEntry, muted: boolean): RelayView => {
+    const host = hostOf(m.url);
+    return {url: m.url, onionAuthKey: m.onionAuthKey ?? null, host, source: relaySourceOf(c, host) ?? 'user', muted};
+  };
+  const active = effectiveMirrors(c).map(m => toView(m, false));
+  const muted = (c.mirrorsBlocked ?? []).map(m => toView(m, true));
+  return {primaryHost, active, muted, atCap: active.length >= MAX_MIRRORS, cap: MAX_MIRRORS};
 }
 
 /**
@@ -454,6 +541,12 @@ export class CommunityStore {
       if (community.mirrorsOrg === undefined && existing.mirrorsOrg !== undefined) {
         merged.mirrorsOrg = existing.mirrorsOrg;
         merged.mirrorsOrgAt = existing.mirrorsOrgAt;
+      }
+      // Same defence for the member's mute list: neither the join code nor any org-config apply
+      // carries `mirrorsBlocked`, so an incoming record that omits it must never erase the relays a
+      // member chose to close — that would silently re-open a muted relay for receiving.
+      if (community.mirrorsBlocked === undefined && existing.mirrorsBlocked !== undefined) {
+        merged.mirrorsBlocked = existing.mirrorsBlocked;
       }
       // Same defence for the organizer storage/retention policy (T16 stiq:storage): an incoming record
       // that doesn't carry it — any unrelated partial upsert, or an org that stopped publishing the doc

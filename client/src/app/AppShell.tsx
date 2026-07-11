@@ -217,6 +217,12 @@ export interface AppShellProps {
   onGetConnectionPrefs?: () => import('../tor/torSettings').TorConnectionPrefs;
   /** Persist new Tor connection prefs AND reconnect under them. */
   onApplyConnectionPrefs?: (prefs: import('../tor/torSettings').TorConnectionPrefs) => void;
+  /** Relays management (Settings → Relays) — forwarded through MainScreen to SettingsScreen. */
+  onGetRelaySnapshot?: () => import('../communities/communityStore').RelaysSnapshot | null;
+  onAddRelay?: (url: string, onionAuthKey: string | null) => Promise<void>;
+  onRemoveRelay?: (host: string) => Promise<void>;
+  onMuteRelay?: (spec: {url: string; onionAuthKey?: string | null}) => Promise<void>;
+  onUnmuteRelay?: (host: string) => Promise<void>;
   /** T9 (APK_UPDATES): whether signed in-app updates are enabled AND the active community ships a
    *  signed repo. False ⇒ Settings hides the "App updates" section and no update check runs. */
   apkUpdatesEnabled?: boolean;
@@ -439,6 +445,11 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onDeleteCachedData={props.onDeleteCachedData}
           onGetConnectionPrefs={props.onGetConnectionPrefs}
           onApplyConnectionPrefs={props.onApplyConnectionPrefs}
+          onGetRelaySnapshot={props.onGetRelaySnapshot}
+          onAddRelay={props.onAddRelay}
+          onRemoveRelay={props.onRemoveRelay}
+          onMuteRelay={props.onMuteRelay}
+          onUnmuteRelay={props.onUnmuteRelay}
           apkUpdatesEnabled={props.apkUpdatesEnabled}
           onCheckForUpdate={props.onCheckForUpdate}
           onInstallUpdate={props.onInstallUpdate}

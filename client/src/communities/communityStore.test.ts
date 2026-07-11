@@ -5,12 +5,17 @@ import {
   normalizeEnrolledCommunity,
   dedupByOnionHost,
   effectiveMirrors,
+  describeRelays,
   type EnrolledCommunity,
 } from './communityStore';
 import {InMemorySecureStorage} from '../keys/keystore';
 import type {Community, RelayEntry} from '../onboarding/community';
 import {walletKeyFingerprint} from '../blind/wallet';
 import {MAX_MIRRORS} from '../onboarding/join';
+import {onionHostOf} from '../tor/onionAuth';
+
+/** The onion-host identity key describeRelays/effectiveMirrors use (56-char base32, no `.onion`). */
+const host = (url: string): string => onionHostOf(url)!;
 
 const ONION_A = `ws://${'a'.repeat(56)}.onion`;
 const ONION_B = `ws://${'b'.repeat(56)}.onion`;
@@ -386,6 +391,28 @@ describe('effectiveMirrors', () => {
     const c = baseCommunity({onionAuthKey: 'K'});
     expect(effectiveMirrors(c)).toEqual([{url: ONION_A, onionAuthKey: 'K'}]);
   });
+
+  it('a member mute subtracts a relay from the effective set (wins over every additive tier)', () => {
+    const c = baseCommunity({
+      mirrorsUser: [{url: ONION_B}],
+      mirrorsOrg: [{url: ONION_E}],
+      mirrorsBlocked: [{url: ONION_E}], // member closed the org-published mirror
+    });
+    expect(effectiveMirrors(c).map(r => r.url)).toEqual([ONION_A, ONION_B]);
+  });
+
+  it('mute is keyed on onion host (ws:// vs wss:// vs trailing-slash are the same relay)', () => {
+    const c = baseCommunity({
+      mirrorsUser: [{url: ONION_B}],
+      mirrorsBlocked: [{url: `wss://${'b'.repeat(56)}.onion/`}],
+    });
+    expect(effectiveMirrors(c).map(r => r.url)).toEqual([ONION_A]);
+  });
+
+  it('the PRIMARY relay is never removed even if the member muted its host', () => {
+    const c = baseCommunity({mirrorsBlocked: [{url: `wss://${'a'.repeat(56)}.onion`}]});
+    expect(effectiveMirrors(c).map(r => r.url)).toEqual([ONION_A]);
+  });
 });
 
 describe('CommunityStore.upsert — mirror-list absent-stays-absent guards', () => {
@@ -439,5 +466,48 @@ describe('CommunityStore.upsert — mirror-list absent-stays-absent guards', () 
     const active = await store.active();
     expect(active?.mirrorsOrg).toEqual([{url: ONION_F}]);
     expect(active?.mirrorsOrgAt).toBe(10);
+  });
+
+  it('never wipes mirrorsBlocked when an incoming record omits it (an org-config apply re-opens nothing)', async () => {
+    const store = new CommunityStore(new InMemorySecureStorage());
+    await store.upsert(baseCommunity({mirrorsBlocked: [{url: ONION_E}]}));
+    await store.upsert(baseCommunity({mirrorsOrg: [{url: ONION_E}], mirrorsOrgAt: 1})); // org publishes it
+    const active = await store.active();
+    expect(active?.mirrorsBlocked).toEqual([{url: ONION_E}]); // mute survives
+    expect(effectiveMirrors(active!).map(r => r.url)).toEqual([ONION_A]); // still not received
+  });
+});
+
+describe('describeRelays', () => {
+  it('tags each active relay with its trust-tier source, in effective order', () => {
+    const c = baseCommunity({
+      mirrorsUser: [{url: ONION_B}],
+      mirrorsKnownGood: [{url: ONION_C}],
+      relays: [{url: ONION_A}, {url: ONION_D}], // primary + one seed
+      mirrorsOrg: [{url: ONION_E}],
+    });
+    const snap = describeRelays(c);
+    expect(snap.active.map(r => [r.host, r.source])).toEqual([
+      [host(ONION_A), 'primary'],
+      [host(ONION_B), 'user'],
+      [host(ONION_C), 'known-good'],
+      [host(ONION_D), 'seed'],
+      [host(ONION_E), 'organizer'],
+    ]);
+    expect(snap.muted).toEqual([]);
+    expect(snap.atCap).toBe(true); // 5 = MAX_MIRRORS
+    expect(snap.cap).toBe(MAX_MIRRORS);
+  });
+
+  it('lists a muted relay separately and excludes it from active, retaining its source tier', () => {
+    const c = baseCommunity({
+      mirrorsOrg: [{url: ONION_E}],
+      mirrorsBlocked: [{url: ONION_E}],
+    });
+    const snap = describeRelays(c);
+    expect(snap.active.map(r => r.host)).toEqual([host(ONION_A)]);
+    expect(snap.muted.map(r => [r.host, r.source, r.muted])).toEqual([
+      [host(ONION_E), 'organizer', true],
+    ]);
   });
 });

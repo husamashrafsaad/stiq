@@ -34,6 +34,8 @@ import {GUIDED_AUTO_LADDER} from '../../config';
 import {DEFAULT_TOR_PREFS, type TorConnectionPrefs} from '../../tor/torSettings';
 import type {UpdateInfo} from '../../update/updater';
 import {ConnectionSheet, MODE_LABEL} from './ConnectionSheet';
+import {RelaysSheet} from './RelaysSheet';
+import type {RelaysSnapshot} from '../../communities/communityStore';
 import {PasswordsScreen} from './PasswordsScreen';
 import {SyncDebugScreen} from './SyncDebugScreen';
 import {getVaultServices} from '../../vault/vaultService';
@@ -105,6 +107,16 @@ export interface SettingsScreenProps {
   onGetConnectionPrefs?: () => TorConnectionPrefs;
   /** Persist new Tor connection preferences AND reconnect under them. */
   onApplyConnectionPrefs?: (prefs: TorConnectionPrefs) => void;
+  /** Read the active community's relay snapshot (gates the RELAYS row + drives its sheet). */
+  onGetRelaySnapshot?: () => RelaysSnapshot | null;
+  /** Add a member relay (normalized ws onion url + optional members-only key). */
+  onAddRelay?: (url: string, onionAuthKey: string | null) => Promise<void>;
+  /** Remove a member-added relay by onion host. */
+  onRemoveRelay?: (host: string) => Promise<void>;
+  /** Mute ("close from") a relay by full spec. */
+  onMuteRelay?: (spec: {url: string; onionAuthKey?: string | null}) => Promise<void>;
+  /** Un-mute a relay by onion host. */
+  onUnmuteRelay?: (host: string) => Promise<void>;
   /** Sign out of the active session (without wiping local data). */
   onSignOut?: () => void;
   /** App version string (e.g. "1.4.2"). */
@@ -150,6 +162,11 @@ export function SettingsScreen({
   torPhase,
   onGetConnectionPrefs,
   onApplyConnectionPrefs,
+  onGetRelaySnapshot,
+  onAddRelay,
+  onRemoveRelay,
+  onMuteRelay,
+  onUnmuteRelay,
   onSignOut,
   version,
   apkUpdatesEnabled,
@@ -182,6 +199,8 @@ export function SettingsScreen({
 
   // Connection mode sheet (opened from the CONNECTION row); prefs seeded when the modal opens.
   const [connectionSheetOpen, setConnectionSheetOpen] = useState(false);
+  // Relays sheet (opened from the RELAYS row); the sheet reads its own snapshot when it opens.
+  const [relaysSheetOpen, setRelaysSheetOpen] = useState(false);
   const [passwordsOpen, setPasswordsOpen] = useState(false);
   // Dev-only sync diagnostics sub-screen (never rendered in a member build — see __DEV__ gate below).
   const [syncDebugOpen, setSyncDebugOpen] = useState(false);
@@ -612,6 +631,25 @@ export function SettingsScreen({
                 </View>
                 <Text style={[s.rowChevron, {color: c.textMuted}]}>›</Text>
               </Pressable>
+              {/* RELAYS: which relays this device receives the community from (add / mute your own). */}
+              {onGetRelaySnapshot !== undefined && (() => {
+                const relaySnap = onGetRelaySnapshot();
+                const relaySub = relaySnap
+                  ? `${relaySnap.active.length} receiving${relaySnap.muted.length ? ` · ${relaySnap.muted.length} muted` : ''}`
+                  : 'Manage community relays';
+                return (
+                  <Pressable
+                    style={[s.row, {backgroundColor: c.surfaceAlt}]}
+                    onPress={() => setRelaysSheetOpen(true)}
+                    android_ripple={{color: '#ffffff10'}}>
+                    <View style={s.rowBody}>
+                      <Text style={[s.rowLabel, {color: c.textPrimary}]}>Relays</Text>
+                      <Text style={[s.rowSub, {color: c.textSecondary}]}>{relaySub}</Text>
+                    </View>
+                    <Text style={[s.rowChevron, {color: c.textMuted}]}>›</Text>
+                  </Pressable>
+                );
+              })()}
             </>
           )}
 
@@ -827,6 +865,20 @@ export function SettingsScreen({
             onApplyConnectionPrefs(prefs);
             setConnectionSheetOpen(false);
           }}
+        />
+      )}
+
+      {/* Relays manager — inline sheet over the Settings modal (add / mute community relays) */}
+      {onGetRelaySnapshot !== undefined && (
+        <RelaysSheet
+          visible={relaysSheetOpen}
+          onClose={() => setRelaysSheetOpen(false)}
+          c={c}
+          getSnapshot={onGetRelaySnapshot}
+          onAdd={(url, onionAuthKey) => onAddRelay?.(url, onionAuthKey) ?? Promise.resolve()}
+          onRemove={host => onRemoveRelay?.(host) ?? Promise.resolve()}
+          onMute={spec => onMuteRelay?.(spec) ?? Promise.resolve()}
+          onUnmute={host => onUnmuteRelay?.(host) ?? Promise.resolve()}
         />
       )}
 

@@ -271,7 +271,9 @@ import {
   communityId,
   toEnrolledCommunity,
   effectiveMirrors,
+  describeRelays,
   type EnrolledCommunity,
+  type RelaysSnapshot,
 } from '../communities/communityStore';
 import type {RelayEntry} from '../onboarding/community';
 import {MAX_MIRRORS} from '../onboarding/join';
@@ -1985,6 +1987,112 @@ export class AppRuntime {
       delete next.mirrorsUser;
       void this.communities?.upsert(next);
     });
+  }
+
+  /** Onion-host identity key for a relay url (ws://host, wss://host, trailing slash are one relay). */
+  private relayHostKey(url: string): string {
+    return onionHostOf(url) ?? url.trim().toLowerCase();
+  }
+
+  /**
+   * Push the active community's current {@link effectiveMirrors} onto the LIVE transport without a
+   * reconnect (synthesis §1.9): refresh the reconcile-only secondary set, and keep the Tor daemon's
+   * secondary onion-auth set in lock-step. A reconnect is requested ONLY when the auth set GREW with a
+   * new auth-gated mirror (Tor reads ClientOnionAuthDir only at startup); a public newcomer or a
+   * shrink/mute is applied live by updateSecondaryMirrors. No-op before a community resolves. Callers
+   * must have already updated `this.activeCommunity` so effectiveMirrors reflects the change here.
+   */
+  private pushMirrorsLive(): void {
+    const c = this.activeCommunity;
+    if (!c) return;
+    this.deps.onMirrorsChanged?.(this.activeSecondaryMirrors(c.relayUrl));
+    const prevExtra = getActiveOnionAuthExtra();
+    const nextExtra = deriveOnionAuthSet(effectiveMirrors(c));
+    if (!sameOnionAuthSet(prevExtra, nextExtra)) {
+      setActiveOnionAuthExtra(nextExtra);
+      const grew = nextExtra.some(n => !prevExtra.some(p => p.onionHost === n.onionHost));
+      if (grew) this.deps.requestRelayReconnect?.();
+    }
+  }
+
+  /**
+   * Commit the member's user-controlled relay tiers (mirrorsUser + mirrorsBlocked) for the active
+   * community: update the in-memory cache synchronously so {@link relaySnapshot} + effectiveMirrors
+   * reflect it at once, adopt the change on the live transport, then persist against the FRESHEST
+   * stored record for this community. Asserts ONLY the two user tiers (omits mirrorsOrg/mirrorsOrgAt/
+   * mirrorsKnownGood) so upsert's absent-stays-absent guard preserves a concurrent org-config or
+   * known-good write (§7 race), exactly like {@link recordKnownGoodMirror}.
+   */
+  private async commitUserRelays(
+    base: EnrolledCommunity,
+    mirrorsUser: RelayEntry[],
+    mirrorsBlocked: RelayEntry[],
+  ): Promise<void> {
+    this.activeCommunity = {...base, mirrorsUser, mirrorsBlocked};
+    this.pushMirrorsLive();
+    this.emit();
+    if (!this.communities) return;
+    const active = await this.communities.active();
+    if (!active || active.id !== base.id) return; // member switched community mid-edit
+    const next: EnrolledCommunity = {...active, mirrorsUser, mirrorsBlocked};
+    delete next.mirrorsOrg;
+    delete next.mirrorsOrgAt;
+    delete next.mirrorsKnownGood;
+    await this.communities.upsert(next);
+  }
+
+  /**
+   * Add a member-chosen mirror to the active community's `mirrorsUser` tier ("decide what relays they
+   * receive from"). De-duped by onion host and capped at MAX_MIRRORS; adding a relay also UN-mutes it
+   * (adding = wanting to receive). Never adds the primary as a mirror. Adopted live + persisted.
+   */
+  async addUserMirror(spec: MirrorSpec): Promise<void> {
+    const c = this.activeCommunity;
+    if (!c) return;
+    const host = this.relayHostKey(spec.url);
+    if (host === this.relayHostKey(c.relayUrl)) return; // the primary is not a mirror
+    if ((c.mirrorsUser ?? []).some(m => this.relayHostKey(m.url) === host)) return; // already added
+    const entry: RelayEntry = {url: spec.url, onionAuthKey: spec.onionAuthKey ?? null};
+    const mirrorsUser = [...(c.mirrorsUser ?? []), entry].slice(0, MAX_MIRRORS);
+    const mirrorsBlocked = (c.mirrorsBlocked ?? []).filter(m => this.relayHostKey(m.url) !== host);
+    await this.commitUserRelays(c, mirrorsUser, mirrorsBlocked);
+  }
+
+  /** Remove a member-added mirror (by onion host) from `mirrorsUser`. Adopted live + persisted. */
+  async removeUserMirror(host: string): Promise<void> {
+    const c = this.activeCommunity;
+    if (!c) return;
+    const mirrorsUser = (c.mirrorsUser ?? []).filter(m => this.relayHostKey(m.url) !== host);
+    await this.commitUserRelays(c, mirrorsUser, c.mirrorsBlocked ?? []);
+  }
+
+  /**
+   * Mute ("close from") a relay: add it to the device-only `mirrorsBlocked` tier so effectiveMirrors
+   * subtracts it. Never mutes the PRIMARY (the app must keep ≥1 relay — the UI hides mute there). The
+   * full spec is stored so unmute/UI can still name the relay even if the organizer later drops it from
+   * every tier. Adopted live (the muted secondary is disconnected) + persisted.
+   */
+  async muteMirror(spec: MirrorSpec): Promise<void> {
+    const c = this.activeCommunity;
+    if (!c) return;
+    const host = this.relayHostKey(spec.url);
+    if (host === this.relayHostKey(c.relayUrl)) return; // primary is never muted
+    if ((c.mirrorsBlocked ?? []).some(m => this.relayHostKey(m.url) === host)) return; // already muted
+    const entry: RelayEntry = {url: spec.url, onionAuthKey: spec.onionAuthKey ?? null};
+    await this.commitUserRelays(c, c.mirrorsUser ?? [], [...(c.mirrorsBlocked ?? []), entry]);
+  }
+
+  /** Un-mute a relay (by onion host): remove it from `mirrorsBlocked` so it can be received from again. */
+  async unmuteMirror(host: string): Promise<void> {
+    const c = this.activeCommunity;
+    if (!c) return;
+    const mirrorsBlocked = (c.mirrorsBlocked ?? []).filter(m => this.relayHostKey(m.url) !== host);
+    await this.commitUserRelays(c, c.mirrorsUser ?? [], mirrorsBlocked);
+  }
+
+  /** The Relays-screen snapshot for the active community (null before a community resolves). */
+  relaySnapshot(): RelaysSnapshot | null {
+    return this.activeCommunity ? describeRelays(this.activeCommunity) : null;
   }
 
   /**
@@ -6304,21 +6412,11 @@ export class AppRuntime {
           void this.communities?.upsert(next);
         });
         // A durable stiq:mirrors adoption must reach the LIVE transport without a reconnect
-        // (synthesis §1.9). applyOrgConfig already merged the new mirrorsOrg into this.activeCommunity,
-        // so effectiveMirrors/activeSecondaryMirrors reflect it synchronously here.
+        // (synthesis §1.9): the patch above already merged the new mirrorsOrg into this.activeCommunity,
+        // so pushMirrorsLive() recomputes effectiveMirrors + the onion-auth set synchronously — the
+        // same live-adoption path a user add/mute takes.
         if (d === MIRRORS_D_TAG && this.activeCommunity) {
-          this.deps.onMirrorsChanged?.(this.activeSecondaryMirrors(this.activeCommunity.relayUrl));
-          // Keep the daemon's secondary onion-auth set in lock-step. If the set GREW with a new
-          // auth-gated mirror, ask the host to reconnect so Tor boots with its <host>.auth_private
-          // (it reads ClientOnionAuthDir only at startup); a public-onion or shrink-only change needs
-          // no restart (updateSecondaryMirrors connects a public newcomer live).
-          const prevExtra = getActiveOnionAuthExtra();
-          const nextExtra = deriveOnionAuthSet(effectiveMirrors(this.activeCommunity));
-          if (!sameOnionAuthSet(prevExtra, nextExtra)) {
-            setActiveOnionAuthExtra(nextExtra);
-            const grew = nextExtra.some(n => !prevExtra.some(p => p.onionHost === n.onionHost));
-            if (grew) this.deps.requestRelayReconnect?.();
-          }
+          this.pushMirrorsLive();
         }
         this.emit();
         return;

@@ -2,7 +2,8 @@ var communityCode = '';
 var mods = [];
 var communityTags = [];
 var communityTagScopes = {}; // tag -> 'article' | 'note' (absent ⇒ 'all')
-var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'tokens', 'labels', 'postrules', 'pictures', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'ranking', 'storage', 'guide', 'safebrowsing'];
+var mirrors = [];
+var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'tokens', 'labels', 'postrules', 'pictures', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'ranking', 'storage', 'guide', 'safebrowsing', 'relays'];
 
 function switchTab(name) {
   var btns = document.querySelectorAll('#nav button');
@@ -27,6 +28,7 @@ function switchTab(name) {
   if (name === 'storage') loadStorage();
   if (name === 'guide') loadGuide();
   if (name === 'safebrowsing') loadSafeBrowsing();
+  if (name === 'relays') loadMirrors();
 }
 
 // ── QR ────────────────────────────────────────────────────────────────────────
@@ -1178,4 +1180,99 @@ function saveSafeBrowsing() {
 
 function clearSafeBrowsing() {
   return postSafeBrowsing('');
+}
+
+// ── Relays (community mirrors) ─────────────────────────────────────────────────
+
+async function loadMirrors() {
+  var r = await fetch('/api/mirrors');
+  var d = await r.json();
+  mirrors = d.mirrors || [];
+  renderMirrors();
+}
+
+async function addMirror() {
+  var urlIn  = document.getElementById('mirror-url-in');
+  var authIn = document.getElementById('mirror-auth-in');
+  var url  = urlIn.value.trim();
+  var auth = authIn.value.trim();
+  var errEl = document.getElementById('mirror-err');
+  errEl.style.display = 'none';
+  if (!url) return;
+  try {
+    var body = {url: url};
+    if (auth) body.onionAuthKey = auth;
+    var r = await fetch('/api/mirrors', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    });
+    var d = await r.json();
+    if (!r.ok || d.error) throw new Error(d.error || 'add failed');
+    mirrors = d.mirrors;
+    urlIn.value = '';
+    authIn.value = '';
+    renderMirrors();
+  } catch (e) {
+    errEl.textContent = e.message;
+    errEl.style.display = 'block';
+  }
+}
+
+async function removeMirror(host) {
+  var r = await fetch('/api/mirrors/' + encodeURIComponent(host), {method: 'DELETE'});
+  var d = await r.json();
+  mirrors = d.mirrors;
+  renderMirrors();
+}
+
+function renderMirrors() {
+  document.getElementById('mirror-count').textContent = mirrors.length;
+  var list = document.getElementById('mirror-list');
+  list.innerHTML = '';
+  if (mirrors.length === 0) {
+    var empty = document.createElement('span');
+    empty.style.cssText = 'color:var(--mu);font-size:13px';
+    empty.textContent = 'No relay mirrors yet.';
+    list.appendChild(empty);
+  } else {
+    // DOM APIs + textContent + addEventListener (not an inline onclick string) — same stored-XSS
+    // guard as renderMods (#13): never let a persisted value be parsed back as code.
+    for (var i = 0; i < mirrors.length; i++) {
+      (function (m) {
+        var host = m.url.replace(/^wss?:\/\//i, '').split(/[/?#]/)[0];
+        var chip = document.createElement('div');
+        chip.className = 'chip';
+        var main = document.createElement('span');
+        main.textContent = m.url;
+        var tag = document.createElement('span');
+        tag.style.cssText = 'color:var(--mu);font-size:11px';
+        tag.textContent = m.onionAuthKey ? 'auth-gated' : 'public';
+        var btn = document.createElement('button');
+        btn.title = 'Remove';
+        btn.textContent = '✕';
+        btn.addEventListener('click', function () { removeMirror(host); });
+        chip.appendChild(main); chip.appendChild(tag); chip.appendChild(btn);
+        list.appendChild(chip);
+      })(mirrors[i]);
+    }
+  }
+}
+
+async function publishMirrors() {
+  var btn = document.getElementById('pub-mirrors-btn');
+  var out = document.getElementById('mirrors-pub');
+  btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Publishing…';
+  try {
+    var r = await fetch('/api/mirrors/publish', {method: 'POST'});
+    var d = await r.json();
+    out.className = d.ok ? 'ok' : 'err';
+    out.textContent = (d.ok ? '✓ ' : '⚠ ') + (d.message || d.error || 'done')
+      + ' — event id ' + (d.event ? d.event.id.slice(0, 12) + '…' : '?');
+    out.style.display = 'block';
+  } catch (e) {
+    out.className = 'err'; out.textContent = e.message; out.style.display = 'block';
+  } finally {
+    btn.disabled = false; btn.textContent = '⇪ Publish relay list';
+  }
 }

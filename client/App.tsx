@@ -2939,6 +2939,16 @@ function App(): React.JSX.Element {
         void runtimeRef.current?.setTorConnectionPrefs(prefs);
         applyTorPrefsRef.current?.();
       }}
+      // Relays management (Settings → Relays): the sheet reads a snapshot + drives the mirrorsUser /
+      // mirrorsBlocked producers. Each mutation adopts the change on the live MirrorSet (onMirrorsChanged)
+      // and persists it; the sheet re-reads the snapshot after each action.
+      onGetRelaySnapshot={() => runtimeRef.current?.relaySnapshot() ?? null}
+      onAddRelay={(url, onionAuthKey) =>
+        runtimeRef.current?.addUserMirror({url, onionAuthKey}) ?? Promise.resolve()
+      }
+      onRemoveRelay={host => runtimeRef.current?.removeUserMirror(host) ?? Promise.resolve()}
+      onMuteRelay={spec => runtimeRef.current?.muteMirror(spec) ?? Promise.resolve()}
+      onUnmuteRelay={host => runtimeRef.current?.unmuteMirror(host) ?? Promise.resolve()}
       // Signed in-app updates (T9). Double gate: the APK_UPDATES flag AND a repo-carrying active
       // community (updateCfg). Flag off ⇒ apkUpdatesEnabled is false (short-circuit) and both
       // callbacks are undefined, so SettingsScreen hides the section and no updater code runs.

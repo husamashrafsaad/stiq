@@ -21,7 +21,7 @@ import {startMailbox} from './mailbox.mjs';
 import {issueInviteCredential} from './invite-issuance.mjs';
 import {createContentKeyCustody} from './contentEpochKeys.mjs';
 import {startContentEpochWatcher} from './contentEpochWatcher.mjs';
-import {organizerIdentity, signConfig, signRoster, signLimits, signGuide, signPermissions, signBridges, publish} from './organizer-nostr.mjs';
+import {organizerIdentity, signConfig, signRoster, signLimits, signGuide, signPermissions, signBridges, signMirrors, publish} from './organizer-nostr.mjs';
 import {buildArchive, collectArtifactPaths} from './archive.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -157,6 +157,7 @@ const COMMUNITY_CFG_PATH = join(__dirname, 'community.json');
 const RANKING_PATH       = join(__dirname, 'ranking.json');
 const STORAGE_PATH       = join(__dirname, 'storage.json');
 const BRIDGES_PATH       = join(__dirname, 'bridges.json');
+const MIRRORS_PATH       = join(__dirname, 'mirrors.json');
 
 // Default rate-limit policy (0 = unlimited). Tunable in the Limits panel. Mirrors the relay's
 // policy.DefaultLimits so relay and organizer agree before the first publish. mailbox_per_min /
@@ -345,6 +346,47 @@ function loadMods() {
   }
 }
 function saveMods(list) { writeJsonAtomic(MODS_PATH, list); }
+
+// ── Community relay mirrors ──────────────────────────────────────────────────
+// The organizer's own additional relays for the community, published as a kind-30078 d=stiq:mirrors
+// event — the wire contract is owned by the CLIENT (client/src/app/AppRuntime.ts parseMirrorsEvent /
+// client/src/onboarding/join.ts MAX_MIRRORS) and already ships; this is only the publish side. Each
+// stored mirror is {url, onionAuthKey}: url a ws/wss v3-onion address, onionAuthKey either a base32
+// x25519 client-auth key (string) or null for a public onion. Capped at MIRRORS_MAX and de-duped by
+// onion host so what's stored here can never exceed what the client will parse anyway.
+const MIRRORS_MAX = 5;
+const ONION_WS_RE = /^wss?:\/\/[a-z2-7]{56}\.onion(?:[:/?#]|$)/i;
+/** Extract the bare `<56-char>.onion` host from a ws/wss onion URL, or null if not one. */
+function onionHostOfMirror(u) {
+  const m = /^wss?:\/\/([a-z2-7]{56}\.onion)/i.exec(String(u || ''));
+  return m ? m[1].toLowerCase() : null;
+}
+/** Accept a bare 56-char base32 host, a `<host>.onion` host, or a full ws/wss URL; else null. */
+function normalizeMirrorHost(s) {
+  const fromUrl = onionHostOfMirror(s);
+  if (fromUrl) return fromUrl;
+  const bare = String(s || '').trim().toLowerCase();
+  if (/^[a-z2-7]{56}$/.test(bare)) return bare + '.onion';
+  if (/^[a-z2-7]{56}\.onion$/.test(bare)) return bare;
+  return null;
+}
+/** Validate + normalize one mirror entry, or null if its url isn't a valid ws/wss v3 onion. */
+function sanitizeMirror(m) {
+  if (!m || typeof m.url !== 'string' || !ONION_WS_RE.test(m.url)) return null;
+  const onionAuthKey = (typeof m.onionAuthKey === 'string' && m.onionAuthKey) ? m.onionAuthKey : null;
+  return {url: m.url, onionAuthKey};
+}
+function loadMirrors() {
+  try { return existsSync(MIRRORS_PATH) ? JSON.parse(readFileSync(MIRRORS_PATH, 'utf8')) : []; }
+  catch (e) {
+    // A corrupt mirrors.json silently reading as [] would let a PUBLISH withdraw every
+    // organizer-published mirror. Log loudly so an operator notices before signing/publishing an
+    // empty list.
+    console.error('[organizer] WARNING: could not read ' + MIRRORS_PATH + ' (' + (e?.message || e) + '); mirror list reads as EMPTY — publishing now would withdraw all organizer-published mirrors. Inspect the file for corruption.');
+    return [];
+  }
+}
+function saveMirrors(list) { writeJsonAtomic(MIRRORS_PATH, list); }
 
 // ── Tag policy ────────────────────────────────────────────────────────────────
 
@@ -1457,6 +1499,65 @@ const server = createServer(async (req, res) => {
   if (req.method === 'POST' && url.pathname === '/api/moderators/publish') {
     try {
       const event  = signRoster(loadMods());
+      const result = await publish(event, RELAY_WS);
+      return json(res, {ok: result.ok, message: result.message, event});
+    } catch (e) { return fail(res, e, 500); }
+  }
+
+  // Community relay mirrors: GET the current list, POST to add one (or bulk-replace with
+  // {mirrors:[...]}) — validated + de-duped by onion host + capped at MIRRORS_MAX, DELETE by host to
+  // remove one. These are ADDITIVE for members: publishing can only ever add relays the app tries,
+  // never remove ones a member already added or trusts (see client MirrorSet/communityStore).
+  if (req.method === 'GET' && url.pathname === '/api/mirrors') {
+    return json(res, {mirrors: loadMirrors()});
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/mirrors') {
+    try {
+      const body = JSON.parse(await readBody(req));
+      if (Array.isArray(body.mirrors)) {
+        // Bulk replace: validate each entry, drop invalid ones, de-dupe by onion host, cap at MIRRORS_MAX.
+        const seen = new Set();
+        const list = [];
+        for (const raw of body.mirrors) {
+          const clean = sanitizeMirror(raw);
+          if (!clean) continue;
+          const host = onionHostOfMirror(clean.url);
+          if (seen.has(host)) continue;
+          seen.add(host);
+          list.push(clean);
+          if (list.length >= MIRRORS_MAX) break;
+        }
+        saveMirrors(list);
+        return json(res, {mirrors: list});
+      }
+      const clean = sanitizeMirror(body);
+      if (!clean) {
+        return json(res, {error: `url must be a ws:// or wss:// v3 onion address (56-char base32 host), e.g. ws://${'a'.repeat(56)}.onion`}, 400);
+      }
+      const host = onionHostOfMirror(clean.url);
+      const withoutHost = loadMirrors().filter(m => onionHostOfMirror(m.url) !== host);
+      if (withoutHost.length >= MIRRORS_MAX) {
+        return json(res, {error: `mirror list is full (max ${MIRRORS_MAX}) — remove one first.`}, 400);
+      }
+      const list = [...withoutHost, clean];
+      saveMirrors(list);
+      return json(res, {mirrors: list});
+    } catch (e) { return fail(res, e); }
+  }
+
+  if (req.method === 'DELETE' && url.pathname.startsWith('/api/mirrors/')) {
+    const raw  = decodeURIComponent(url.pathname.slice('/api/mirrors/'.length));
+    const host = normalizeMirrorHost(raw);
+    const list = host ? loadMirrors().filter(m => onionHostOfMirror(m.url) !== host) : loadMirrors();
+    saveMirrors(list);
+    return json(res, {mirrors: list});
+  }
+
+  // Sign + publish the current mirror list as a kind-30078 stiq:mirrors event.
+  if (req.method === 'POST' && url.pathname === '/api/mirrors/publish') {
+    try {
+      const event  = signMirrors(loadMirrors());
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, event});
     } catch (e) { return fail(res, e, 500); }
