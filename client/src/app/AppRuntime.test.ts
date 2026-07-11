@@ -1725,12 +1725,17 @@ describe('AppRuntime publish durability — token-exhaustion compose recovery (F
     expect(await runtime.walletBalance()).toBe(0); // nothing drawn yet
     published.length = 0; // drop the kind-9011 binding-event publish from enrollment itself
 
-    // Wallet empty + draw-and-retry fails ⇒ post() rejects (unchanged contract) — but the post is
-    // not simply dropped: it must not appear anywhere yet, and must be recoverable later.
+    // Wallet empty + draw-and-retry fails ⇒ post() rejects (unchanged contract). FIX B (#3/#5): the
+    // post is now RENDERED optimistically the instant it's composed — even while the draw fails — as a
+    // durable 'failed' placeholder (with Retry), NOT invisible-and-lost as it was before. It is NOT
+    // published (no valid signature) and its raw body is queued for auto-recovery.
     await expect(runtime.post('queued while broke')).rejects.toThrow(BlindTokensExhausted);
     expect(drawNowCalls).toBe(1);
     expect(published.length).toBe(0);
-    expect(runtime.getSnapshot().feed.items.find(i => i.content === 'queued while broke')).toBeUndefined();
+    const failedSnap = runtime.getSnapshot();
+    const placeholder = failedSnap.feed.items.find(i => i.content === 'queued while broke');
+    expect(placeholder).toBeDefined(); // rendered durably (was: undefined → invisible + lost)
+    expect(failedSnap.sendStatus.get(placeholder!.id)).toBe('failed'); // shows a failed/Retry indicator
 
     // A later PROACTIVE draw (drawTokens(), independent of drawTokensNow) succeeds and seeds the
     // wallet — this is the moment a real host would call it on reconnect/foreground.
@@ -1902,26 +1907,35 @@ describe('AppRuntime publish durability — a queued post never crosses communit
     runtime.dispose();
   });
 
-  it('DEFENSE-IN-DEPTH: even if the queue survives the context flip (add-mode join, no clearSwitchCaches), the (cid,slot) guard drops A\'s intent instead of publishing it into B', async () => {
+  it('DEFENSE-IN-DEPTH: a stale A-scoped intent that somehow outlives the context flip is DROPPED by the (cid,slot) guard on drain, never published into B', async () => {
     const {runtime, secure, published} = multiCommunityRuntime();
     await runtime.init();
     await runtime.completeEnrollment(await sessionFor(RELAY_A, CK_A, ORG_A), '1234', '9999');
     expect(await runtime.submitPin('1234')).toBe('unlocked');
+    const slotA = (await runtime.listKeySlots()).activeId!;
+    const cidA = communityId(RELAY_A);
 
-    // Queue a post in A (empty wallet, no drawTokensNow).
+    // Queue a post in A (empty wallet, no drawTokensNow), then join community B in ADD mode. FIX B:
+    // completeEnrollment now clears the OUTGOING account's in-memory optimistic state (like a switch),
+    // so the queue is emptied by the flip — the PRIMARY guard.
     await expect(runtime.post('secret-from-A-again')).rejects.toThrow(BlindTokensExhausted);
     expect((runtime as unknown as {pendingPosts: unknown[]}).pendingPosts.length).toBe(1);
+    await runtime.completeEnrollment(await sessionFor(RELAY_B, CK_B, ORG_B), '1234', '');
+    expect((runtime as unknown as {pendingPosts: unknown[]}).pendingPosts.length).toBe(0); // cleared by the flip
+    await seedActiveWallet(secure, RELAY_B, 3); // B could sign+publish if the guard were absent
     published.length = 0;
 
-    // Join community B in ADD mode. This flips the active community+account to B and rebuilds the
-    // signer — but does NOT run clearSwitchCaches, so the A-scoped intent SURVIVES in the queue. Only
-    // the per-intent (cid, slotId) filter now stands between A's content and B's relay.
-    await runtime.completeEnrollment(await sessionFor(RELAY_B, CK_B, ORG_B), '1234', '');
-    await seedActiveWallet(secure, RELAY_B, 3); // B could sign+publish if the guard were absent
-    expect((runtime as unknown as {pendingPosts: unknown[]}).pendingPosts.length).toBe(1); // survived the flip
-
-    // Drain in B's context: the guard sees intent.cid (A) !== activeCid (B) and DROPS it — no publish,
-    // no re-queue.
+    // Now DEFENSE-IN-DEPTH: simulate a stale A-scoped intent that somehow outlived the flip (e.g. a
+    // drain racing the swap). Inject it directly, then drain in B's context — the per-intent (cid,
+    // slotId) guard in drainPendingPosts must DROP it (intent.cid=A !== activeCid=B), never sign it
+    // with B's feedSigner nor publish it into B's relay.
+    (runtime as unknown as {pendingPosts: unknown[]}).pendingPosts.push({
+      id: 'local-stale-A',
+      content: 'secret-from-A-again',
+      tags: [],
+      cid: cidA,
+      slotId: slotA,
+    });
     await runtime.onRelayConnected();
     await jest.advanceTimersByTimeAsync(0);
     expect(published.some(e => e.content?.includes('secret-from-A-again'))).toBe(false);

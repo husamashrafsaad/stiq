@@ -22,10 +22,14 @@ import {
 export const DB_NAME = LEGACY_SQLITE_DB;
 export const CACHE_DB_KEY_ITEM = LEGACY_SQLITE_DBKEY_ITEM;
 
-/** The DB file name for a community (its own encrypted cache), or the legacy shared file. */
-const dbFileFor = (cid?: string): string => (cid ? sqliteDbFile(cid) : LEGACY_SQLITE_DB);
-/** The secure-storage key item holding a community's SQLCipher key, or the legacy shared item. */
-const dbKeyItemFor = (cid?: string): string => (cid ? sqliteDbKeyItem(cid) : LEGACY_SQLITE_DBKEY_ITEM);
+/** The DB file name for a (community, account) pair — its own encrypted cache — or the legacy shared
+ *  file. Passing `cid` with no `slotId` yields the pre-per-account per-cid name (used by the wipe
+ *  migration to delete the now-orphaned legacy file). */
+const dbFileFor = (cid?: string, slotId?: string): string =>
+  cid ? sqliteDbFile(cid, slotId) : LEGACY_SQLITE_DB;
+/** The secure-storage key item holding a (community, account) SQLCipher key, or the legacy shared item. */
+const dbKeyItemFor = (cid?: string, slotId?: string): string =>
+  cid ? sqliteDbKeyItem(cid, slotId) : LEGACY_SQLITE_DBKEY_ITEM;
 
 /** op-sqlite's synchronous result; `rows` shape varies by version, so we normalize it. */
 interface OpSqliteResult {
@@ -64,9 +68,13 @@ function adapt(db: OpSqliteDb): SqliteDb {
   };
 }
 
-/** Read community `cid`'s existing SQLCipher key (hex), or mint and persist a fresh 256-bit one. */
-export async function ensureCacheKey(storage: SecureStorage, cid?: string): Promise<string> {
-  const item = dbKeyItemFor(cid);
+/** Read the (community, account) SQLCipher key (hex), or mint and persist a fresh 256-bit one. */
+export async function ensureCacheKey(
+  storage: SecureStorage,
+  cid?: string,
+  slotId?: string,
+): Promise<string> {
+  const item = dbKeyItemFor(cid, slotId);
   const existing = await storage.getItem(item);
   if (existing) {
     return existing;
@@ -77,9 +85,11 @@ export async function ensureCacheKey(storage: SecureStorage, cid?: string): Prom
 }
 
 /**
- * Open community `cid`'s encrypted persistent event store (its own DB file `stiq-cache-<cid>.db`),
+ * Open the (community, account) encrypted persistent event store (its own DB file
+ * `stiq-cache-<cid>__<slot>.db` — one per account for COMPLETE per-account isolation, finding #4),
  * or return null when op-sqlite isn't available (so the app degrades to the in-memory store instead
- * of crashing). Omitting `cid` opens the legacy shared file (pre-silo / un-enrolled).
+ * of crashing). Omitting `cid` opens the legacy shared file (pre-silo / un-enrolled); omitting only
+ * `slotId` keeps the pre-per-account per-cid file.
  *
  * `policy` (T16-S2) seeds the store's mutable RetentionPolicy at open, so cold boot prunes with the
  * organizer-tuned caps BEFORE the first prune fires (App.tsx passes
@@ -89,6 +99,7 @@ export async function ensureCacheKey(storage: SecureStorage, cid?: string): Prom
 export async function createEncryptedEventStore(
   storage: SecureStorage,
   cid?: string,
+  slotId?: string,
   policy?: Partial<RetentionPolicy>,
 ): Promise<SqliteEventStore | null> {
   const op = loadOpSqlite();
@@ -96,8 +107,8 @@ export async function createEncryptedEventStore(
     return null;
   }
   try {
-    const key = await ensureCacheKey(storage, cid);
-    const db = op.open({name: dbFileFor(cid), encryptionKey: key});
+    const key = await ensureCacheKey(storage, cid, slotId);
+    const db = op.open({name: dbFileFor(cid, slotId), encryptionKey: key});
     return new SqliteEventStore(adapt(db), policy);
   } catch {
     return null;
@@ -105,14 +116,18 @@ export async function createEncryptedEventStore(
 }
 
 /**
- * Drop community `cid`'s SQLCipher key and delete its cache file so the (encrypted) events can't be
- * recovered even forensically. Used by BOTH the duress wipe (omit `cid` → legacy file, plus the
- * runtime iterates communities) and `removeCommunity` (leaving a single community). Best-effort;
- * never throws.
+ * Drop the (community, account) SQLCipher key and delete its cache file so the (encrypted) events
+ * can't be recovered even forensically. Used by BOTH the duress wipe (omit `cid` → legacy file, plus
+ * the runtime iterates communities × their slots) and `removeCommunity`/`removeIdentity` (leaving a
+ * community/account). Best-effort; never throws.
  */
-export async function wipeEncryptedCache(storage: SecureStorage, cid?: string): Promise<void> {
+export async function wipeEncryptedCache(
+  storage: SecureStorage,
+  cid?: string,
+  slotId?: string,
+): Promise<void> {
   try {
-    await storage.removeItem(dbKeyItemFor(cid));
+    await storage.removeItem(dbKeyItemFor(cid, slotId));
   } catch {
     // ignore
   }
@@ -123,10 +138,20 @@ export async function wipeEncryptedCache(storage: SecureStorage, cid?: string): 
   try {
     // Re-open is unnecessary: op-sqlite can delete a DB file by name. Open then delete to be
     // robust across versions that only expose instance-level delete().
-    const db = op.open({name: dbFileFor(cid)});
+    const db = op.open({name: dbFileFor(cid, slotId)});
     db.delete?.();
     db.close?.();
   } catch {
     // ignore — the key is already gone, so the ciphertext is unreadable regardless
   }
+}
+
+/**
+ * One-time cleanup for finding #4: wipe the ORPHANED pre-per-account per-cid store — the file +
+ * SQLCipher key that existed before the event cache was namespaced by the account slot. Computes the
+ * OLD per-cid names (slotId undefined) so the leftover ciphertext + key can't be recovered. Called by
+ * the wipe migration (once per known community) and by `removeCommunity`. Best-effort; never throws.
+ */
+export async function wipeLegacyCidStore(storage: SecureStorage, cid: string): Promise<void> {
+  await wipeEncryptedCache(storage, cid); // slotId undefined → the OLD per-cid file + key
 }

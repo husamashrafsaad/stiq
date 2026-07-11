@@ -125,22 +125,35 @@ export async function runBackgroundSync(): Promise<void> {
     return;
   }
 
-  // Open the ACTIVE community's own encrypted cache file (`stiq-cache-<cid>.db`) — the exact file
-  // the foreground reads on that community (App.tsx makeStore). Passing no cid would open the legacy
-  // shared DB the enrolled app never reads, so the warm-feed backlog would be downloaded to a file
-  // nothing consumes. Un-enrolled (no cid) falls back to a throwaway RAM store below.
+  // Resolve the ACTIVE identity slot BEFORE opening the store: the event cache is now per-(cid,
+  // ACCOUNT) (finding #4), so background sync must write the ACTIVE account's OWN file — the exact
+  // file the foreground reads on that account. Best-effort: a locked/absent ring yields no slot
+  // (→ the legacy per-cid file, matching a pre-per-account install). Reused by the headless notify
+  // pass below (it binds Identity to the same slot exactly as the foreground's rebuildIdentity does).
+  let activeSlotId: string | undefined;
+  if (secureStorage) {
+    try {
+      activeSlotId = (await new KeyRing(secureStorage).getActiveSlotId()) ?? undefined;
+    } catch {
+      activeSlotId = undefined;
+    }
+  }
+
+  // Open the ACTIVE account's own encrypted cache file (`stiq-cache-<cid>__<slot>.db`) — the exact
+  // file the foreground reads on that account (App.tsx makeStore). Passing no cid/slot would open a
+  // file the enrolled app never reads, so the warm-feed backlog would be downloaded to a file nothing
+  // consumes. Un-enrolled (no cid) falls back to a throwaway RAM store below.
   const encrypted =
     secureStorage && activeCid
-      ? await createEncryptedEventStore(secureStorage, activeCid)
+      ? await createEncryptedEventStore(secureStorage, activeCid, activeSlotId)
       : null;
   const store = encrypted ?? new InMemoryEventStore();
 
   // Active identity's pubkey, so the plan can subscribe to the user's NIP-17 gift wraps (kind 1059)
-  // — the highest-value background payload. Bound to the active KeyRing slot exactly as the
-  // foreground binds Identity (rebuildIdentity), so it reads the right namespaced key. Best-effort:
-  // a locked/absent key just yields no pubkey and the DM sub is skipped.
+  // — the highest-value background payload. Bound to the active KeyRing slot (resolved above) exactly
+  // as the foreground binds Identity (rebuildIdentity). Best-effort: a locked/absent key just yields
+  // no pubkey and the DM sub is skipped.
   let myPubkey: string | undefined;
-  let activeSlotId: string | undefined;
   // The active identity's secret key, held ONLY for this task's headless notify pass so it can
   // decrypt the DM gift wraps this sync stored. Copied out of the key guard (useSecretKey scrubs its
   // own buffer after fn returns) and scrubbed in the finally below, so the raw key never outlives the
@@ -148,9 +161,7 @@ export async function runBackgroundSync(): Promise<void> {
   let mySk: Uint8Array | null = null;
   if (secureStorage) {
     try {
-      const slotId = (await new KeyRing(secureStorage).getActiveSlotId()) ?? undefined;
-      activeSlotId = slotId;
-      const identity = new Identity(secureStorage, slotId);
+      const identity = new Identity(secureStorage, activeSlotId);
       if (await identity.isEnrolled()) {
         myPubkey = (await identity.info()).pubkey;
         mySk = await identity.useSecretKey(sk => Uint8Array.from(sk));

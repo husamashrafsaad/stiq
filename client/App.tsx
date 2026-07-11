@@ -1332,28 +1332,32 @@ function App(): React.JSX.Element {
       // (or its own hardware-encrypted blob when op-sqlite isn't linked), so switching communities
       // never mixes their feeds/DMs. The runtime opens the active community's store on init() and
       // swaps to the target's on every switch. RAM-only on a build without secure storage.
-      const makeStore = async (cid: string | null): Promise<EventStore> => {
+      const makeStore = async (cid: string | null, slotId: string | null): Promise<EventStore> => {
         if (!secureStorage) return new InMemoryEventStore();
-        // T16-S2 (ship-dark behind COMPACTION_V2): seed the per-community SqliteEventStore with the
+        // T16-S2 (ship-dark behind COMPACTION_V2): seed the per-account SqliteEventStore with the
         // organizer-tuned retention caps at open, so cold boot prunes with the org policy BEFORE the
-        // first prune fires. Flag OFF → `policy` is undefined and the 3rd arg is dropped, so the call
+        // first prune fires. Flag OFF → `policy` is undefined and the 4th arg is dropped, so the call
         // is byte-identical to today (default caps). The active community's storagePolicy is read from
         // a fresh CommunityStore (constructed only on this branch, so flag-off never touches storage).
         const policy = COMPACTION_V2
           ? toRetentionPolicy((await new CommunityStore(secureStorage).active())?.storagePolicy)
           : undefined;
+        // Per-(community, ACCOUNT) store (finding #4): appending the account slot gives each account
+        // its OWN encrypted DB file / SQLCipher key / fallback blob, so two accounts in one community
+        // never share a cache holding the public feed AND their kind-1059 DM gift-wraps.
         const created =
-          (await createEncryptedEventStore(secureStorage, cid ?? undefined, policy)) ??
-          (await PersistentEventStore.create(secureStorage, cid ?? undefined));
+          (await createEncryptedEventStore(secureStorage, cid ?? undefined, slotId ?? undefined, policy)) ??
+          (await PersistentEventStore.create(secureStorage, cid ?? undefined, slotId ?? undefined));
         // T16-S3: on every REAL compaction (SqliteEventStore fires this ONLY when COMPACTION_V2 pruned
         // something), snapshot the feed high-water so aggressive pruning never blanks the cold-boot
         // feed or forces a Tor re-fetch. Only SqliteEventStore exposes the observer; the in-memory /
         // persistent fallbacks lack it, so the optional-call `?.` no-ops there. Flag OFF → never fires.
+        // Namespaced per-(cid, slot) so account A's floor never applies to account B's fresh store.
         if (COMPACTION_V2) {
           (created as {setCompactionObserver?: (cb: (s: EventStore) => void) => void})
             .setCompactionObserver?.(s => {
               const snap = buildFeedSnapshot(s, FEED_KINDS);
-              void saveFeedSnapshot(secureStorage, cid ?? undefined, snap);
+              void saveFeedSnapshot(secureStorage, cid ?? undefined, snap, slotId ?? undefined);
             });
         }
         return created;
@@ -2035,7 +2039,9 @@ function App(): React.JSX.Element {
           // age-expired a low-volume kind can't re-stream a huge window over Tor. Best-effort/async;
           // the reconcile filter reads snapshotFloor() live and simply sees undefined until it lands.
           if (COMPACTION_V2 && secureStorage) {
-            void loadFeedSnapshot(secureStorage, cid).then(s => {
+            // Per-(cid, slot) snapshot (finding #4): the observer above writes under the active
+            // account's slot, so read under it too — account A's floor must not seed account B.
+            void loadFeedSnapshot(secureStorage, cid, runtime.getActiveSlotId()).then(s => {
               if (s) snapshotHighWaterByCid.set(cid, s.highWater);
             });
           }

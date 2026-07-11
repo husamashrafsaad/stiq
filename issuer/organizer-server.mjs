@@ -998,18 +998,26 @@ function readBody(req, limit = DEFAULT_MAX_BODY) {
   });
 }
 
-// Optional {expiresAt: ISO|null} body, feature 4. Tolerant: an empty/absent/malformed body just
-// means "never expires" (null) rather than a 400 — expiry is an opt-in extra, not a required field.
+// Optional {expiresAt: ISO|null} body, feature 4. A minted single-use code with no expiry is a
+// standing bearer capability that never lapses, so when the caller OMITS expiresAt (empty/absent/
+// malformed body, or a missing/garbage field) we default to a bounded 7-day window rather than
+// "never". An explicit `null` (the dashboard's "Never" option) is a deliberate opt-out and is
+// honored as-is; a caller-supplied valid ISO string is honored unchanged. Expiry is then enforced
+// fail-closed at the issuance funnel (invite-issuance.mjs).
 async function readExpiresAt(req) {
+  const DEFAULT_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+  const bounded = () => new Date(Date.now() + DEFAULT_EXPIRY_MS).toISOString();
   try {
     const raw = await readBody(req);
-    if (!raw) return null;
+    if (!raw) return bounded();
     const body = JSON.parse(raw);
-    // Only accept a string that actually parses as a date; garbage would otherwise persist and,
-    // via Date.parse(NaN), silently mean "never expire" (fail-open). Reject to the safe default.
     const v = body?.expiresAt;
-    return typeof v === 'string' && Number.isFinite(Date.parse(v)) ? v : null;
-  } catch { return null; }
+    if (v === null) return null;                                            // explicit opt-out → Never
+    // Only accept a string that actually parses as a date; garbage (or a missing field) falls back to
+    // the bounded default rather than persisting and, via Date.parse(NaN), silently meaning "never".
+    if (typeof v === 'string' && Number.isFinite(Date.parse(v))) return v;  // caller-supplied → honored
+    return bounded();                                                       // omitted / garbage → default
+  } catch { return bounded(); }
 }
 
 function serveFile(res, filePath, contentType) {

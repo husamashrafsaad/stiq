@@ -183,13 +183,17 @@ describe('runBackgroundSync', () => {
     }
   });
 
-  it('opens the ACTIVE community per-cid cache, not the legacy shared DB', async () => {
+  it('opens the ACTIVE account per-(cid, slot) cache, not the legacy shared DB', async () => {
     await enroll(RELAY_URL);
     await runAndSync();
 
     expect(createEncryptedEventStore).toHaveBeenCalledTimes(1);
     // 2nd arg is the cid — must be the active community's onion, never undefined (legacy file).
     expect(createEncryptedEventStore.mock.calls[0][1]).toBe(communityId(RELAY_URL));
+    // 3rd arg is the ACTIVE identity slot (finding #4): the store is per-ACCOUNT, so background sync
+    // must write the active account's OWN file (`stiq-cache-<cid>__<slot>.db`) — the exact file the
+    // foreground reads on that account — resolved BEFORE the store open, not the shared per-cid DB.
+    expect(createEncryptedEventStore.mock.calls[0][2]).toBe('slot-1');
   });
 
   it('subscribes to the user gift-wrap (kind 1059) DM sub when enrolled', async () => {

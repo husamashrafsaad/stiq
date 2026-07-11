@@ -88,12 +88,28 @@ export const groupsJoinedKey = (slotId: string): string => `stiq.groups.joined.s
 export const spacesEncryptedKey = (slotId: string): string => `stiq.spaces.encrypted.slot.${slotId}`;
 /** Per-period picture-allowance spend — per ACCOUNT (a metered budget belongs to one npub). */
 export const pictureSpendKey = (slotId: string): string => `stiq.pictures.spend.${slotId}`;
+/** Durable recovery queue of token-exhausted compose intents (raw post bodies) awaiting an auto
+ *  re-sign — per ACCOUNT: the body is sensitive and belongs to one npub, so it rides an encrypted
+ *  slot-scoped key exactly like the outbox (never a global/plaintext key). */
+export const pendingComposeKey = (slotId: string): string => `stiq.pending.compose.slot.${slotId}`;
 
-// ── CID-namespaced keys — the intentional per-community PUBLIC layer (see the header note). These
-//    cache relay-PUBLIC content (the shared feed + learned npub→name/gradient), so they are shared
-//    across the accounts of one community by design; they link nothing private. ──────────────────
-export const eventsCacheKey = (cid: string): string => `stiq.events.cache.${cid}`;
-export const sqliteDbKeyItem = (cid: string): string => `stiq.cache.dbkey.${cid}`;
+// ── Event-store keys — now per-(CID, SLOT) for COMPLETE per-account isolation (finding #4). The
+//    encrypted event-cache DB used to be namespaced by community id ONLY and SHARED across the
+//    accounts of one community, so two accounts in the same community shared one cache holding BOTH
+//    the public feed AND each account's kind-1059 DM gift-wraps — account B's downloaded posts +
+//    DM wraps physically sat in account A's file. Appending the account SLOT gives each account its
+//    OWN store file / SQLCipher key / fallback cache blob. `slotId` is an OPTIONAL trailing param so
+//    the legacy/no-slot path (and the one-time wipe migration that must recompute the OLD per-cid
+//    names) still resolves byte-identically. The store is a re-syncable cache, so a per-account file
+//    simply re-syncs from the relay — no content migration.
+//
+//    The phonebooks below stay per-CID: they cache only PUBLIC learned npub→name/gradient (no private
+//    data leaks by sharing them across a community's accounts), so a per-slot duplicate would be pure
+//    storage/resync cost.
+export const eventsCacheKey = (cid: string, slotId?: string): string =>
+  slotId ? `stiq.events.cache.${cid}.${slotId}` : `stiq.events.cache.${cid}`;
+export const sqliteDbKeyItem = (cid: string, slotId?: string): string =>
+  slotId ? `stiq.cache.dbkey.${cid}.${slotId}` : `stiq.cache.dbkey.${cid}`;
 export const displayNameBookKey = (cid: string): string => `stiq.displayName.book.v2.${cid}`;
 export const gradientBookKey = (cid: string): string => `stiq.gradient.book.v1.${cid}`;
 
@@ -102,11 +118,15 @@ export const gradientBookKey = (cid: string): string => `stiq.gradient.book.v1.$
 export const COMMUNITY_ACTIVE_SLOT_MAP = 'stiq.community.activeSlot';
 
 /**
- * Per-community SQLCipher database FILE name. The community id is an onion host
- * (`[a-z2-7]{56}.onion`); the dot is replaced so the file name stays a single clean token, and
- * any other unexpected character is stripped defensively. Sanitisation is centralised here so the
- * store, the migration (which renames the legacy `stiq-cache.db`), and `removeCommunity` (which
- * deletes the file) all agree on the exact name.
+ * Per-(community, account) SQLCipher database FILE name. The community id is an onion host
+ * (`[a-z2-7]{56}.onion`); the dot is replaced so the file name stays a single clean token, and any
+ * other unexpected character is stripped defensively (the slot id — a UUID — is sanitised the same
+ * way). Sanitisation is centralised here so the store, the wipe migration (which recomputes the OLD
+ * per-cid name), and `removeCommunity`/`removeIdentity` (which delete the file) all agree on the
+ * exact name. `slotId` is OPTIONAL: omitting it yields the pre-per-account per-cid name, which the
+ * migration uses to wipe the now-orphaned legacy file and the un-enrolled path uses as-is.
  */
-export const sqliteDbFile = (cid: string): string =>
-  `stiq-cache-${cid.replace(/[^a-z0-9]+/gi, '_')}.db`;
+export const sqliteDbFile = (cid: string, slotId?: string): string =>
+  slotId
+    ? `stiq-cache-${cid.replace(/[^a-z0-9]+/gi, '_')}__${slotId.replace(/[^a-z0-9]+/gi, '_')}.db`
+    : `stiq-cache-${cid.replace(/[^a-z0-9]+/gi, '_')}.db`;

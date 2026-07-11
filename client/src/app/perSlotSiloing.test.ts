@@ -44,11 +44,17 @@ async function makeSessionFor(relayUrl: string): Promise<Session> {
   return result.session;
 }
 
+/** Test-double store key — per-(cid, slot) now (finding #4: the cache is per-ACCOUNT, not per-cid). */
+const storeKey = (cid: string | null, slotId: string | null): string =>
+  `${cid ?? '__none__'}::${slotId ?? '__noslot__'}`;
+
 function newSiloRuntime() {
   const secure = new InMemorySecureStorage();
   const stores = new Map<string, EventStore>();
-  const makeStore = async (cid: string | null): Promise<EventStore> => {
-    const key = cid ?? '__none__';
+  // Key by BOTH cid AND slot: two accounts in the SAME community must get DIFFERENT stores, so
+  // account B's downloaded feed + kind-1059 DM gift-wraps never land in account A's cache (finding #4).
+  const makeStore = async (cid: string | null, slotId: string | null): Promise<EventStore> => {
+    const key = storeKey(cid, slotId);
     let store = stores.get(key);
     if (!store) {
       store = new InMemoryEventStore();
@@ -64,7 +70,7 @@ function newSiloRuntime() {
     autoLockMs: 60_000,
     publish: async () => ({accepted: true, message: 'ok'}),
   });
-  return {runtime, secure};
+  return {runtime, secure, stores};
 }
 
 /** Deposit `n` posting tokens into a slot's wallet, stamped under the shared issuer fingerprint. */
@@ -91,8 +97,8 @@ describe('per-account (slot) siloing', () => {
   beforeEach(() => jest.useFakeTimers());
   afterEach(() => jest.useRealTimers());
 
-  it('(a) two accounts in the SAME community keep isolated wallet/outbox/groups/spaces/picture-spend', async () => {
-    const {runtime, secure} = newSiloRuntime();
+  it('(a) two accounts in the SAME community keep isolated wallet/outbox/groups/spaces/picture-spend + feed/gift-wraps', async () => {
+    const {runtime, secure, stores} = newSiloRuntime();
     await runtime.init();
 
     // Account 1 in community A, given real per-account state.
@@ -110,6 +116,14 @@ describe('per-account (slot) siloing', () => {
     expect(await AsyncStorage.getItem(groupsJoinedKey(slot1))).toContain(gid);
     expect(await AsyncStorage.getItem(spacesEncryptedKey(slot1))).toContain(gid);
 
+    // Finding #4 — the EVENT STORE is now per-account: account 1's downloaded feed post AND its
+    // kind-1059 DM gift-wrap live in slot1's OWN store, a DIFFERENT instance from slot2's.
+    const store1 = stores.get(storeKey(CID_A, slot1))!;
+    expect(store1).toBeDefined();
+    const PK = 'a'.repeat(64); // a valid 32-byte hex pubkey (so the feed can render the kind-1 post)
+    store1.save({id: 'feedpost-1', pubkey: PK, created_at: 1, kind: 1, tags: [], content: 'acct1 only', sig: 's'});
+    store1.save({id: 'giftwrap-1', pubkey: PK, created_at: 1, kind: 1059, tags: [], content: 'wrap', sig: 's'});
+
     // Account 2 in the SAME community → a NEW slot with EMPTY identity-bound state (nothing bleeds over).
     await runtime.completeEnrollment(await makeSessionFor(RELAY_A), '1234', '');
     const slot2 = await activeSlot(runtime);
@@ -120,6 +134,16 @@ describe('per-account (slot) siloing', () => {
     expect(await secure.getItem(outboxKey(slot2))).toBeNull();
     expect(await AsyncStorage.getItem(groupsJoinedKey(slot2))).toBeNull();
     expect(await AsyncStorage.getItem(spacesEncryptedKey(slot2))).toBeNull();
+
+    // slot2's store is a SEPARATE instance: it holds NEITHER account 1's feed post NOR its DM gift-wrap.
+    const store2 = stores.get(storeKey(CID_A, slot2))!;
+    expect(store2).toBeDefined();
+    expect(store2).not.toBe(store1);
+    expect(store2.has('feedpost-1')).toBe(false); // account 1's feed content never renders on account 2
+    expect(store2.has('giftwrap-1')).toBe(false); // account 1's DM gift-wraps never sit in account 2's cache
+    // …while account 1's own store still holds both.
+    expect(store1.has('feedpost-1')).toBe(true);
+    expect(store1.has('giftwrap-1')).toBe(true);
 
     // Account 1's state survives untouched and is restored on switch back.
     await runtime.switchIdentity(slot1);

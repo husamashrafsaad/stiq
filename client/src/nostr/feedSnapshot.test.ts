@@ -77,6 +77,25 @@ describe('saveFeedSnapshot / loadFeedSnapshot', () => {
     expect(await loadFeedSnapshot(storage, 'cid2')).toBeNull();
   });
 
+  it('is per-ACCOUNT isolated (finding #4): one slot\'s snapshot never seeds a sibling account', async () => {
+    const storage = new InMemorySecureStorage();
+    // Two accounts in the SAME community write DIFFERENT snapshot keys, so account A's high-water
+    // floor never applies to account B's fresh store (which would make B under-fetch).
+    await saveFeedSnapshot(storage, 'cid1', snap, 'slotA');
+    expect(await loadFeedSnapshot(storage, 'cid1', 'slotA')).toEqual(snap);
+    expect(await loadFeedSnapshot(storage, 'cid1', 'slotB')).toBeNull(); // sibling account — isolated
+    expect(await loadFeedSnapshot(storage, 'cid1')).toBeNull(); // legacy per-cid key — distinct too
+  });
+
+  it('clears per-account without touching a sibling account\'s snapshot', async () => {
+    const storage = new InMemorySecureStorage();
+    await saveFeedSnapshot(storage, 'cid1', snap, 'slotA');
+    await saveFeedSnapshot(storage, 'cid1', snap, 'slotB');
+    await clearFeedSnapshot(storage, 'cid1', 'slotA');
+    expect(await loadFeedSnapshot(storage, 'cid1', 'slotA')).toBeNull(); // wiped
+    expect(await loadFeedSnapshot(storage, 'cid1', 'slotB')).toEqual(snap); // sibling intact
+  });
+
   it('yields null for an absent snapshot', async () => {
     expect(await loadFeedSnapshot(new InMemorySecureStorage(), 'nope')).toBeNull();
   });

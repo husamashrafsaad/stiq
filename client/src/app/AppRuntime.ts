@@ -68,13 +68,13 @@ import {sendJitterMs} from '../timing/sendJitter';
 import {parseRejection, isRetryable} from '../nostr/rejection';
 import {clearFeedSnapshot} from '../nostr/feedSnapshot';
 import {log} from '../util/log';
-import {KeyStore, type SecureStorage} from '../keys/keystore';
+import {KeyStore, type SecureStorage, type UnsignedEvent} from '../keys/keystore';
 import {multiGet} from '../keys/nativeKeystore';
 import {KeyRing, newSlotId, type KeySlot} from '../keys/keyRing';
-import {wipeEncryptedCache} from '../nostr/sqliteFactory';
+import {wipeEncryptedCache, wipeLegacyCidStore} from '../nostr/sqliteFactory';
 import {SwappableEventStore, type EventStore, type CacheDeleteOpts} from '../nostr/store';
 import {clearRenderedMedia} from '../media/renderedMediaCache';
-import {migrateToSlots, migrateCidToSlot, wipeLegacyGlobals} from './migration';
+import {migrateToSlots, migrateCidToSlot, migrateWipeLegacyCidStores, wipeLegacyGlobals} from './migration';
 import {
   reloadBlocklistFor,
   blockPeer as blocklistBlockPeer,
@@ -106,6 +106,7 @@ import {
   groupsJoinedKey,
   spacesEncryptedKey,
   pictureSpendKey,
+  pendingComposeKey,
   COMMUNITY_ACTIVE_SLOT_MAP,
   PREV_OUTBOX_CID,
   PREV_GROUPS_JOINED_CID,
@@ -116,7 +117,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 /** Narrow interface used to detect whether a store supports per-kind version counters. */
 type StoreWithVersion = {versionOf(kinds: readonly number[]): number};
 import {buildFeed, clearItemCache, toFeedItem, type Feed, type FeedItem} from '../feed/feed';
-import {publishPost, publishArticle, type Signer} from '../feed/compose';
+import {publishPost, publishArticle, buildPost, buildArticle, type Signer} from '../feed/compose';
 import {MediaSettingsStore} from '../media/mediaSettings';
 import {TorSettingsStore, type TorConnectionPrefs} from '../tor/torSettings';
 // Device-global Tor network memory (last-working bridges, global + per-network-class). Wiped on a
@@ -159,7 +160,7 @@ import {
   D_IDENTITY_BEACON,
   D_IDENTITY_PROFILE,
 } from '../profile/identityDoc';
-import {castVote, buildRetraction, buildGroupReaction, myVote as myVoteFor, reactionTarget, scoreReactions, type VoteDirection} from '../feed/voting';
+import {buildReaction, buildRetraction, buildGroupReaction, myVote as myVoteFor, reactionTarget, scoreReactions, type VoteDirection} from '../feed/voting';
 import {type EventRef} from '../feed/comments';
 import {
   createChannel as signChannelCreate,
@@ -481,12 +482,13 @@ export interface AppRuntimeDeps {
    */
   resyncFeed?: () => Promise<void>;
   /**
-   * Build a fresh per-community event store for community `cid` (null = the un-enrolled default).
+   * Build a fresh per-(community, account) event store (both null = the un-enrolled default).
    * Provided when `store` is a {@link SwappableEventStore}; the runtime calls this on init and on a
-   * community switch to open that community's own encrypted DB, then swaps it in. Absent → the
-   * single `store` is used as-is (tests, pre-native builds).
+   * community/identity switch to open that ACCOUNT's own encrypted DB (per-account isolation, finding
+   * #4 — two accounts in one community never share a cache), then swaps it in. Absent → the single
+   * `store` is used as-is (tests, pre-native builds).
    */
-  createStore?: (cid: string | null) => Promise<EventStore>;
+  createStore?: (cid: string | null, slotId: string | null) => Promise<EventStore>;
   /**
    * Tear down the live relay socket + subscriptions and resolve once it's fully closed. Called at
    * the START of a community switch — BEFORE the identity/store swap — so no in-flight relay write
@@ -595,6 +597,26 @@ export interface AppSnapshot {
   notifUnreadCount: number;
 }
 
+/**
+ * A durable, recoverable POST compose intent (see AppRuntime.pendingPosts / post()). `id` is the
+ * optimistic placeholder's temp `local-…` id, reused so recovery re-signs the SAME rendered
+ * placeholder rather than duplicating it. `cid`/`slotId` capture the ACTIVE (community, account) at
+ * compose time for the silo guard. Persisted per-account (JSON-serializable — no functions/Events).
+ */
+interface PendingCompose {
+  /** The optimistic placeholder's temp `local-…` id (also its store event id + persisted key). */
+  id: string;
+  content: string;
+  tags: string[];
+  title?: string;
+  label?: PostLabel;
+  contentWarning?: string;
+  /** The active community id at compose time (undefined = un-enrolled/legacy, matched as-is). */
+  cid: string | undefined;
+  /** The active account/identity slot at compose time (undefined = pre-silo legacy identity). */
+  slotId: string | undefined;
+}
+
 export class AppRuntime {
   /**
    * The active identity. Reassigned on a community switch (each community binds its own KeyRing
@@ -648,29 +670,30 @@ export class AppRuntime {
    *  local resend timer and onRelayConnected's reconnect flush both re-publishing the same
    *  still-unsent event concurrently (see deliver()). */
   private readonly inFlightDeliveries = new Set<string>();
-  /** Compose params for a post whose feedSigner.sign() threw BlindTokensExhausted even after the
-   *  internal draw-and-retry (see post()'s catch + feedSigner getter). Recovery queue only, purely
-   *  in-memory: drained by drainPendingPosts() once a relay reconnect or a successful drawTokens()
-   *  suggests the wallet might be servable again, so the post is signed + published automatically
-   *  without the user re-typing it.
+  /**
+   * Send status for the OPTIMISTIC compose PLACEHOLDER a post/comment/vote renders BEFORE the
+   * (possibly seconds-long, Tor-bound) blind draw+sign resolves — keyed by the placeholder's temp
+   * `local-…` id. The placeholder Event is store.save()'d so the feed renders it instantly, and this
+   * status is merged into the snapshot's `sendStatus` so the send ring shows — but the placeholder is
+   * NEVER routed through the outbox as a deliverable (its signature is a placeholder), exactly as
+   * sendDM shows its echo without publishing an unsigned event. On sign SUCCESS the placeholder is
+   * swapped for the real signed event (which then rides the outbox + deliver); on a final draw/sign
+   * exhaustion a POST placeholder stays 'failed' (Retry) while its intent is queued in
+   * `pendingPosts` for auto-recovery. In-memory only: rebuilt from `pendingPosts` on cold load /
+   * switch-back; cleared on a workspace switch (clearSwitchCaches) + dispose. */
+  private readonly awaitingSign = new Map<string, 'sending' | 'failed'>();
+  /** Durable recovery queue of token-exhausted POST compose intents (see post() / signPostPlaceholder).
+   *  Each entry carries its placeholder `id` + the raw compose params + the ACTIVE (cid, slotId) at
+   *  compose time. drainPendingPosts() re-signs ONLY intents whose captured pair still matches the
+   *  active pair and DROPS the rest — so a post composed in community/account A can never be re-signed
+   *  with B's feedSigner and published into B (wrong attribution / a cross-silo identity link).
    *
-   *  SILO SAFETY: each intent captures the ACTIVE community (`cid`) + account (`slotId`) at enqueue
-   *  time. drainPendingPosts() re-publishes ONLY intents whose captured pair still matches the active
-   *  pair and DROPS the rest — so a post composed in community/account A can never be re-signed with
-   *  B's feedSigner and published into B (wrong attribution / a cross-silo identity link). The queue
-   *  is ALSO cleared outright on a workspace switch (clearSwitchCaches) and on dispose; the scoping is
-   *  defense-in-depth for the window where a drain could race a switch before that clear runs. */
-  private readonly pendingPosts: {
-    content: string;
-    tags: string[];
-    title?: string;
-    label?: PostLabel;
-    contentWarning?: string;
-    /** The active community id at enqueue time (undefined = un-enrolled/legacy, matched as-is). */
-    cid: string | undefined;
-    /** The active account/identity slot at enqueue time (undefined = pre-silo legacy identity). */
-    slotId: string | undefined;
-  }[] = [];
+   *  PERSISTED per-ACCOUNT (persistPendingCompose → pendingComposeKey(slot); the body is sensitive, so
+   *  an encrypted slot-scoped key, never global/plaintext) so a post survives an app kill mid-draw and
+   *  is recovered on cold load / reconnect / pull-to-refresh — not lost to a purely-in-memory queue.
+   *  Cleared (in-memory only) on a workspace switch; the outgoing account's persisted copy stays for
+   *  when it becomes active again. */
+  private readonly pendingPosts: PendingCompose[] = [];
   private enrolled = false;
   private pinEnabled = true;
   private tagPolicy: TagPolicy = DEFAULT_TAG_POLICY;
@@ -1232,6 +1255,9 @@ export class AppRuntime {
     if (this.deps.secureStorage && this.keyRing && this.communities) {
       await migrateToSlots(this.deps.secureStorage, this.keyRing, this.communities);
       await migrateCidToSlot(this.deps.secureStorage, this.keyRing);
+      // Finding #4: drop the orphaned pre-per-account per-cid event store now that the cache is
+      // per-(cid, account). No content copy — each account re-syncs into its own fresh file.
+      await migrateWipeLegacyCidStores(this.deps.secureStorage, this.keyRing);
     }
     // Resolve which identity slot + community are active and bind the Identity to that slot's key.
     await this.resolveActiveNamespace();
@@ -1384,9 +1410,12 @@ export class AppRuntime {
   }
 
   /**
-   * Point the SwappableEventStore at the active community's own encrypted DB. No-op unless a
-   * `createStore` factory is wired AND `deps.store` is swappable — tests and pre-native builds pass
-   * a plain store and use it as-is.
+   * Point the SwappableEventStore at the active ACCOUNT's own encrypted DB (per-(cid, slot), finding
+   * #4). No-op unless a `createStore` factory is wired AND `deps.store` is swappable — tests and
+   * pre-native builds pass a plain store and use it as-is. Ordering is already safe: init() resolves
+   * the namespace before this runs, and activateWorkspace/completeEnrollment set activeSlotId +
+   * activeCid before calling it — so an intra-community IDENTITY switch now opens a DIFFERENT file
+   * instead of a no-op.
    */
   private async swapActiveStore(): Promise<void> {
     const {createStore, store} = this.deps;
@@ -1395,7 +1424,7 @@ export class AppRuntime {
       // current store active. Then close the outgoing inner to release its native op-sqlite
       // (SQLCipher) handle — without this, every community switch leaked a connection.
       const previous = store.current as {close?: () => void};
-      store.setInner(await createStore(this.activeCid ?? null));
+      store.setInner(await createStore(this.activeCid ?? null, this.activeSlotId ?? null));
       previous.close?.();
     }
   }
@@ -1449,6 +1478,11 @@ export class AppRuntime {
     // Fresh conversation-key cache for the newly-active identity (finding #2). A slot's keys never
     // decrypt another slot's DMs, so it starts empty here and is repopulated as wraps decrypt.
     this.convKeyCache = this.identity ? this.identity.newConversationKeyCache() : undefined;
+    // Rehydrate this account's durable post recovery queue (persisted per-slot) so a post that failed
+    // to sign (token-exhausted) survives a restart / switch-away and shows again with Retry, then is
+    // auto-drained on the next reconnect / pull-to-refresh. AFTER the displayNames/gradients reload
+    // above so its re-rendered placeholder header is this account's. Un-enrolled (no slot) → no-op.
+    await this.loadPendingCompose(slotId);
   }
 
   /**
@@ -1882,6 +1916,12 @@ export class AppRuntime {
     return this.enrolled ? this.myPubkey : undefined;
   }
 
+  /** Active KeyRing slot id (the ACCOUNT namespace), or undefined un-enrolled. Synchronous so the
+   *  host can key the per-(cid, slot) feed-snapshot floor on (re)connect without awaiting storage. */
+  getActiveSlotId(): string | undefined {
+    return this.activeSlotId;
+  }
+
   /** Organizer Nostr pubkey for the active community (synchronous, for subscription plan). */
   getOrganizerPubkey(): string | undefined {
     return this.activeOrganizerPubkey;
@@ -2163,6 +2203,10 @@ export class AppRuntime {
    * cache via the normal ingest path, re-rendering the feed.
    */
   async refreshFeed(): Promise<void> {
+    // Pull-to-refresh actively recovers a token-exhausted post: re-sign + deliver anything queued in
+    // pendingPosts (durability FIX #3/#5) rather than waiting for the next relay reconnect / draw. A
+    // pull mid-draw was one of the paths that used to lose a post; now it drains the durable queue.
+    void this.drainPendingPosts();
     try {
       await this.deps.resyncFeed?.();
     } catch {
@@ -2404,17 +2448,39 @@ export class AppRuntime {
   /** Cancel a still-unsent (e.g. failed) write: stop retrying it and drop the local copy. */
   async cancelSend(eventId: string): Promise<void> {
     this.clearResendTimer(eventId); // stop any pending local backoff resend for the cancelled send
+    if (this.awaitingSign.has(eventId)) {
+      // A compose PLACEHOLDER (never signed / never in the outbox): drop it + its recovery-queue entry.
+      this.discardPlaceholder(eventId);
+      this.removeRecoveryIntent(eventId);
+      await this.persistPendingCompose();
+      this.emit();
+      return;
+    }
     await this.outbox.remove(eventId);
     this.deps.store.remove?.(eventId);
     this.emit();
   }
 
   /**
-   * Manually retry a failed / rejected / still-in-flight optimistic write. Looks the event up by id
-   * (not via unsent(), which now excludes the terminal 'rejected' state) so a user-initiated Retry
-   * still works on a relay-rejected send — the automatic reconnect resend is what we stopped, not this.
+   * Manually retry a failed / rejected / still-in-flight optimistic write. A 'failed' compose
+   * PLACEHOLDER (a post whose blind draw+sign exhausted) is re-signed from its queued intent — NOT
+   * re-delivered (it has no valid signature). Everything else is looked up by id (not via unsent(),
+   * which excludes the terminal 'rejected' state) so a user-initiated Retry still works on a relay-
+   * rejected send — the automatic reconnect resend is what we stopped, not this.
    */
   async retry(eventId: string): Promise<void> {
+    if (this.awaitingSign.has(eventId)) {
+      const intent = this.pendingPosts.find(p => p.id === eventId);
+      if (!intent) return; // a comment/vote placeholder (no recovery) — nothing to re-sign
+      this.awaitingSign.set(eventId, 'sending');
+      this.emit();
+      try {
+        await this.signPostPlaceholder(intent);
+      } catch {
+        // Re-exhausted → signPostPlaceholder already flipped it back to 'failed' + re-queued.
+      }
+      return;
+    }
     const event = this.outbox.eventFor(eventId);
     if (event) {
       await this.deliver(event);
@@ -2657,7 +2723,7 @@ export class AppRuntime {
         this.enrolled && this.myPubkey && isModerator(this.myPubkey, moderators)
           ? scopesFor(this.myPubkey, this.cachedPermissions())
           : [],
-      sendStatus: this.outbox.statuses(),
+      sendStatus: this.sendStatusSnapshot(), // outbox + optimistic compose placeholders
       sendReasons: this.outbox.reasons(),
       tagPolicy: this.tagPolicy,
       labels: this.labels,
@@ -2703,7 +2769,7 @@ export class AppRuntime {
       currentUserPubkey: this.enrolled ? (this.myPubkey ?? null) : null,
       isModerator: false,
       modScopes: EMPTY_SCOPES,
-      sendStatus: this.outbox.statuses(),
+      sendStatus: this.sendStatusSnapshot(), // outbox + optimistic compose placeholders
       sendReasons: this.outbox.reasons(),
       tagPolicy: this.tagPolicy,
       labels: this.labels,
@@ -5370,11 +5436,12 @@ export class AppRuntime {
     this._spacePlaintextCache.clear(); // drop decrypted private-space plaintext with the space keys
     this._spaceKeyDeliveryMeta.clear();
     this.uploadedMedia.clear();
-    // Drop any token-exhausted compose intents from the OUTGOING community/account: a switch discards
-    // them exactly as a restart would (they never reached the outbox/UI, and the user already saw the
-    // FAILED alert). This is the PRIMARY guard against re-publishing A's content into B; the per-intent
-    // (cid, slotId) filter in drainPendingPosts is defense-in-depth for a drain racing this clear.
-    this.pendingPosts.length = 0;
+    // Drop the OUTGOING community/account's optimistic compose placeholders (purge from its store) +
+    // its in-memory recovery queue: a switch discards them exactly as a restart would. The PERSISTED
+    // per-account recovery queue is LEFT on disk (rehydrated when that account is next active). This is
+    // the PRIMARY guard against re-publishing A's content into B; the per-intent (cid, slotId) filter
+    // in signPostPlaceholder/drainPendingPosts is defense-in-depth for a drain racing this clear.
+    this.clearComposePlaceholders();
     this.requestedNaddrs.clear();
     this.sentByPeer.clear();
     this.myDmReactions.length = 0;
@@ -5430,20 +5497,38 @@ export class AppRuntime {
     }
 
     // Now delete the left community's data. Remove the community entry, then EACH of its accounts'
-    // slots + per-account residue, then the shared per-community stores it owned.
+    // slots + per-account residue + per-account event store, then the orphaned legacy per-cid store.
+    const storage = this.deps.secureStorage;
     await this.communities.remove(id);
     await this.forgetCommunityActiveSlot(id);
     for (const s of cidSlots) {
       await this.keyRing.removeSlot(s.id); // secret key + credential + relay
-      await this.wipePerSlotState(s.id); // wallet/outbox/groups/spaces/DMs/… for this account
+      await this.wipePerSlotState(s.id); // wallet/outbox/groups/spaces/DMs/pending-compose/… per account
       await this.forgetSlotEverywhere(s.id);
+      // This account's OWN per-(cid, slot) event store (finding #4 — each account has its own): the
+      // encrypted DB + SQLCipher key, its durable feed-state snapshot (T16-S3), and the non-sqlite
+      // fallback cache blob. Iterating every slot is what stops a sibling account's cache orphaning.
+      if (storage) {
+        await wipeEncryptedCache(storage, id, s.id);
+        await clearFeedSnapshot(storage, id, s.id);
+        await this.removeSecureBestEffort(eventsCacheKey(id, s.id));
+      }
     }
-    if (this.deps.secureStorage) {
-      await wipeEncryptedCache(this.deps.secureStorage, id);
-      // Erase this community's durable feed-state snapshot (T16-S3) too, so a removed community leaves
-      // no cached high-water / post-id trace (feedSnapshot.ts wipe-path note: the snapshot must be
-      // enumerated by removeCommunity + the duress targets alongside the per-community event cache).
-      await clearFeedSnapshot(this.deps.secureStorage, id);
+    if (storage) {
+      // Drop the ORPHANED pre-per-account per-cid store + its snapshot too, so a removed community
+      // leaves no cached ciphertext / high-water trace (feedSnapshot.ts wipe-path note: the snapshot
+      // must be enumerated by removeCommunity + the duress targets alongside the event cache).
+      await wipeLegacyCidStore(storage, id);
+      await clearFeedSnapshot(storage, id);
+    }
+  }
+
+  /** Best-effort single secure-storage key removal (never throws) — shared by the leave/wipe paths. */
+  private async removeSecureBestEffort(key: string): Promise<void> {
+    try {
+      await this.deps.secureStorage?.removeItem(key);
+    } catch {
+      // best effort — keep wiping the rest
     }
   }
 
@@ -5485,16 +5570,28 @@ export class AppRuntime {
 
     // Wipe this identity's secret key + credential, then its per-account residue (wallet, outbox,
     // joined-groups/encrypted-spaces + their space keys, DM caches, drafts, self name/gradient,
-    // picture-spend). A sibling account in the same community keeps its own — this is per-account.
+    // picture-spend, pending-compose queue). A sibling account in the same community keeps its own —
+    // this is per-account.
     await this.keyRing.removeSlot(slotId);
     await this.wipePerSlotState(slotId);
     await this.forgetSlotEverywhere(slotId);
-    // Only when no other identity uses this community do we remove the community + its shared DB.
+    const storage = this.deps.secureStorage;
+    // This account's OWN per-(cid, slot) event store (finding #4): the encrypted DB + SQLCipher key,
+    // its feed snapshot, and the fallback cache blob — wiped on EVERY removal, since each account now
+    // has its own file (a sibling account in the same community keeps its own, separate store).
+    if (storage) {
+      await wipeEncryptedCache(storage, cid, slotId);
+      await clearFeedSnapshot(storage, cid, slotId);
+      await this.removeSecureBestEffort(eventsCacheKey(cid, slotId));
+    }
+    // Only when no other identity uses this community do we also drop the community entry + the
+    // orphaned legacy per-cid store (+ its snapshot).
     if (siblingsSameCid.length === 0) {
       await this.communities.remove(cid);
       await this.forgetCommunityActiveSlot(cid);
-      if (this.deps.secureStorage) {
-        await wipeEncryptedCache(this.deps.secureStorage, cid);
+      if (storage) {
+        await wipeLegacyCidStore(storage, cid);
+        await clearFeedSnapshot(storage, cid);
       }
     }
   }
@@ -5541,6 +5638,7 @@ export class AppRuntime {
     await rm(rw.epoch);
     await rm(rw.keyfp);
     await rm(outboxKey(slotId)); // pending optimistic sends
+    await rm(pendingComposeKey(slotId)); // durable recovery queue of token-exhausted compose intents
     await rm(pictureSpendKey(slotId)); // picture-allowance spend
     await rm(identityAtKey(slotId)); // self-profile timestamp
     await rm(displayNameSelfKey(slotId)); // self display name
@@ -5605,6 +5703,10 @@ export class AppRuntime {
     this.activeSlotId = slot.id;
     this.activeCid = communityId(session.relayUrl);
     this.rebuildIdentity();
+    // Purge the OUTGOING account's optimistic compose placeholders from its (about-to-be-swapped-away)
+    // store before opening the new account's store, so an add-mode enrollment never carries account
+    // A's un-signed placeholders into the new account B (mirrors clearSwitchCaches on a switch).
+    this.clearComposePlaceholders();
     // The wallet is namespaced by the freshly-minted slot (rebuildIdentity re-pointed it above), so it
     // is already empty — a NEW account can never inherit a sibling account's tokens even in the SAME
     // community. Clear defensively so any stray state under this slot id is gone before the
@@ -5794,13 +5896,14 @@ export class AppRuntime {
         // by communities.clear below) + any pre-slot leftover (wiped by wipeLegacyGlobals).
         setActiveCommunityKey(null);
         // Per-community PUBLIC layer, before clearing the list (each record embeds the community's
-        // base64 key): the encrypted cache DB + non-sqlite fallback blob + learned name/gradient
-        // phonebooks. Also purge any migration-leftover per-CID outbox/groups/spaces (copy-not-move).
+        // base64 key): the ORPHANED legacy per-cid store (finding #4 — the per-(cid, account) stores
+        // are wiped in the per-slot loop below) + legacy snapshot + non-sqlite fallback blob + learned
+        // name/gradient phonebooks. Also purge any migration-leftover per-CID outbox/groups/spaces.
         for (const community of await communities.list()) {
           const cid = community.id;
-          await wipeEncryptedCache(storage, cid);
-          await clearFeedSnapshot(storage, cid); // durable feed-state snapshot (T16-S3)
-          await removeSecure(eventsCacheKey(cid)); // non-sqlite fallback event cache blob
+          await wipeLegacyCidStore(storage, cid); // orphaned pre-per-account per-cid DB + SQLCipher key
+          await clearFeedSnapshot(storage, cid); // legacy per-cid feed-state snapshot (T16-S3)
+          await removeSecure(eventsCacheKey(cid)); // legacy per-cid non-sqlite fallback event cache blob
           await removeSecure(displayNameBookKey(cid)); // learned npub→name phonebook
           await removeSecure(gradientBookKey(cid)); // learned npub→gradient phonebook
           await removeSecure(PREV_OUTBOX_CID(cid)); // migration-leftover per-CID outbox
@@ -5812,14 +5915,20 @@ export class AppRuntime {
         await removeSecure(COMMUNITY_ACTIVE_SLOT_MAP); // per-community last-active-account index
         // Every identity slot (ACCOUNT): signing key + credential + bound relay, then its COMPLETE
         // per-account residue (wallet, outbox, groups/spaces + space keys, content keys, DM caches,
-        // drafts, self name/gradient, picture-spend) via the shared per-account wipe.
+        // drafts, self name/gradient, picture-spend, pending-compose) via the shared per-account wipe,
+        // PLUS this account's OWN per-(cid, slot) event store (finding #4): encrypted DB + SQLCipher
+        // key + feed snapshot + non-sqlite fallback blob.
         for (const slot of await keyRing.listSlots()) {
           const sid = slot.id;
+          const scid = communityId(slot.relayUrl);
           await new KeyStore(storage, sid).reset(); // stiq_privkey_<sid>
           await removeSecure(credTokenKey(sid));
           await removeSecure(credSigKey(sid));
           await removeSecure(identityRelayKey(sid));
           await this.wipePerSlotState(sid);
+          await wipeEncryptedCache(storage, scid, sid); // per-account encrypted DB + SQLCipher key
+          await clearFeedSnapshot(storage, scid, sid); // per-account feed-state snapshot
+          await removeSecure(eventsCacheKey(scid, sid)); // per-account non-sqlite fallback blob
         }
         await keyRing.clear();
         // Pre-silo legacy globals the migration copies but never moves (incl. raw stiq.identity.sk).
@@ -6381,42 +6490,193 @@ export class AppRuntime {
     return out;
   }
 
+  // ── Optimistic compose placeholders (instant render before the blind draw+sign) ────────────────
+  /** Fresh temp id for an optimistic compose placeholder (mirrors sendDM's echo id). */
+  private localComposeId(): string {
+    return `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  }
+
+  /**
+   * Render an optimistic placeholder Event from an unsigned template so the feed shows the write
+   * INSTANTLY — before the (possibly seconds-long, Tor-bound) blind draw+sign. Authored by my pubkey
+   * with a PLACEHOLDER signature: store.save renders it and `awaitingSign` drives its send ring, but
+   * it is NEVER routed through the outbox / deliver() (its signature is invalid), exactly as sendDM
+   * shows its echo without publishing an unsigned event.
+   */
+  private renderPlaceholder(id: string, unsigned: UnsignedEvent, status: 'sending' | 'failed' = 'sending'): void {
+    const placeholder: Event = {...unsigned, id, pubkey: this.myPubkey ?? '', sig: ''};
+    this.deps.store.save(placeholder);
+    this.awaitingSign.set(id, status);
+    this.emit();
+  }
+
+  /** Drop an optimistic placeholder: remove the rendered event + its send indicator (caller emits). */
+  private discardPlaceholder(id: string): void {
+    this.deps.store.remove?.(id);
+    this.awaitingSign.delete(id);
+  }
+
+  /** Remove a post recovery intent from the in-memory queue by placeholder id (no persist). */
+  private removeRecoveryIntent(id: string): void {
+    const i = this.pendingPosts.findIndex(p => p.id === id);
+    if (i >= 0) this.pendingPosts.splice(i, 1);
+  }
+
+  /**
+   * Drop the current (outgoing) account's optimistic compose placeholders + its IN-MEMORY recovery
+   * queue. Called on any account/community swap BEFORE the store swap (so A's un-signed placeholders
+   * never linger into B's view) and on dispose. The PERSISTED per-account recovery queue
+   * (pendingComposeKey) is untouched — it belongs to the outgoing account and is rehydrated when that
+   * account is next active (loadPendingCompose in loadWorkspaceState).
+   */
+  private clearComposePlaceholders(): void {
+    for (const id of this.awaitingSign.keys()) this.deps.store.remove?.(id);
+    this.awaitingSign.clear();
+    this.pendingPosts.length = 0;
+  }
+
+  /** Outbox send statuses merged with the optimistic compose placeholders' (see awaitingSign), for
+   *  the snapshot's `sendStatus`. outbox.statuses() returns a fresh map, so mutating it is safe. */
+  private sendStatusSnapshot(): Map<string, SendStatus> {
+    const statuses = this.outbox.statuses();
+    for (const [id, st] of this.awaitingSign) statuses.set(id, st);
+    return statuses;
+  }
+
+  /** Persist the ACTIVE account's post recovery queue under its slot-scoped ENCRYPTED key (the body
+   *  is sensitive — never a global/plaintext key). Best-effort; never throws. */
+  private async persistPendingCompose(): Promise<void> {
+    const storage = this.deps.secureStorage;
+    const slotId = this.activeSlotId;
+    if (!storage || !slotId) return; // un-enrolled/legacy → nothing durable to persist
+    try {
+      if (this.pendingPosts.length) {
+        await storage.setItem(pendingComposeKey(slotId), JSON.stringify(this.pendingPosts));
+      } else {
+        await storage.removeItem(pendingComposeKey(slotId));
+      }
+    } catch {
+      // best effort — a lost write only costs re-recovering on the next post
+    }
+  }
+
+  /**
+   * Rehydrate this account's durable post recovery queue on cold load / switch-back, re-rendering
+   * each failed post's placeholder (with Retry) so it shows immediately — mirrors loadSentMessages
+   * for DMs. Only the MATCHING slot's queue is read (per-account key). Best-effort; never throws.
+   */
+  private async loadPendingCompose(slotId?: string): Promise<void> {
+    const storage = this.deps.secureStorage;
+    if (!storage || !slotId) return;
+    try {
+      const raw = await storage.getItem(pendingComposeKey(slotId));
+      if (!raw) return;
+      const arr = JSON.parse(raw) as unknown;
+      if (!Array.isArray(arr)) return;
+      for (const it of arr as PendingCompose[]) {
+        if (!it || typeof it.id !== 'string' || typeof it.content !== 'string') continue;
+        this.pendingPosts.push(it);
+        try {
+          const unsigned = it.title
+            ? buildArticle(it.title, this.withMyName(it.content), it.tags ?? [], undefined, it.label)
+            : buildPost(this.withMyName(it.content), it.tags ?? [], this.mediaForContent(it.content), it.contentWarning, it.label);
+          this.renderPlaceholder(it.id, unsigned, 'failed'); // store.save dedupes if it's already cached
+        } catch {
+          // an unbuildable (e.g. empty) legacy intent just isn't re-rendered — harmless
+        }
+      }
+    } catch {
+      // ignore a corrupt/absent queue
+    }
+  }
+
   async post(content: string, tags: string[] = [], title?: string, label?: PostLabel, contentWarning?: string): Promise<void> {
     if (!this.identity) {
       return;
     }
-    // A title makes it a NIP-23 long-form article (kind 30023); otherwise a plain kind-1 note.
+    // Publish-durability FIX (#3/#5) — reorder so the post is RENDERED + durable BEFORE the blind
+    // draw+sign, which can await a token draw over Tor for seconds. The old order awaited the sign
+    // FIRST, so a fresh empty wallet blocked the UI with no optimistic item + no send bar, and a
+    // failure/pull-refresh mid-draw lost the post (it lived only in an in-memory queue). Now:
+    //   1) build the unsigned template (throws on empty content — reject before rendering anything),
+    //   2) render a durable placeholder + 'sending' ring INSTANTLY,
+    //   3) draw+sign AFTER (awaited in this async body — onSubmit calls post() fire-and-forget, so the
+    //      foreground await never blocks the UI), then swap the placeholder for the real signed event
+    //      or fail durably (see signPostPlaceholder). The (cid, slotId) captured here is the silo
+    //      guard: a switch during the draw drops the write instead of leaking A's post into B.
     const body = this.withMyName(content);
+    // A title makes it a NIP-23 long-form article (kind 30023); otherwise a plain kind-1 note.
+    const unsigned = title
+      ? buildArticle(title, body, tags, undefined, label)
+      : buildPost(body, tags, this.mediaForContent(content), contentWarning, label);
+    const intent: PendingCompose = {
+      id: this.localComposeId(),
+      content,
+      tags,
+      title,
+      label,
+      contentWarning,
+      cid: this.activeCid,
+      slotId: this.activeSlotId,
+    };
+    this.renderPlaceholder(intent.id, unsigned);
+    await this.signPostPlaceholder(intent);
+  }
+
+  /**
+   * Draw+sign the POST placeholder `intent.id` (the blind draw over Tor happens HERE, after the
+   * optimistic render), then SWAP it for the real signed event — or, on a final token exhaustion,
+   * leave it 'failed' (Retry) and keep its intent queued for auto-recovery. feedSigner (its getter)
+   * already draws-and-retries once internally; a BlindTokensExhausted here means that draw failed too
+   * (offline / per-epoch cap hit). RE-THROWS on final exhaustion — the composer's one-shot Alert
+   * (App.tsx) + the blindSilo.regression.test.ts contract both depend on post() rejecting.
+   *
+   * MANDATORY SILO GUARD: `intent.cid`/`intent.slotId` were captured BEFORE the (seconds-long) draw.
+   * If the active pair changed (a community/account switch happened mid-draw), DROP: never deliver
+   * A's post into B (wrong attribution + a cross-silo identity link). This is the same invariant
+   * drainPendingPosts enforces; without it the reorder would REINTRODUCE a cross-account leak.
+   */
+  private async signPostPlaceholder(intent: PendingCompose): Promise<void> {
+    const body = this.withMyName(intent.content);
     try {
-      const event = title
-        ? await publishArticle(this.feedSigner, title, body, tags, undefined, label)
-        : await publishPost(this.feedSigner, body, tags, this.mediaForContent(content), contentWarning, label);
+      const event = intent.title
+        ? await publishArticle(this.feedSigner, intent.title, body, intent.tags, undefined, intent.label)
+        : await publishPost(this.feedSigner, body, intent.tags, this.mediaForContent(intent.content), intent.contentWarning, intent.label);
+      // Silo guard — re-check the captured (community, account) is still active after the draw.
+      if (intent.cid !== this.activeCid || intent.slotId !== this.activeSlotId) {
+        // Switched away mid-draw: drop the write. clearComposePlaceholders already purged the
+        // placeholder from A's (swapped-away) store; this remove is a no-op on the new store (belt-
+        // and-braces). Never deliver `event` into the now-active account.
+        this.discardPlaceholder(intent.id);
+        this.removeRecoveryIntent(intent.id);
+        this.emit();
+        await this.persistPendingCompose();
+        return;
+      }
+      // Swap: drop the placeholder, then publish the REAL signed event (→ outbox + deliver). Keeping
+      // publishOptimistic the LAST await preserves the deliver()-before-caller-continuation microtask
+      // ordering the optimistic tests rely on.
+      this.discardPlaceholder(intent.id);
+      this.removeRecoveryIntent(intent.id);
       await this.publishOptimistic(event);
-      this.accountPictures(content);
+      this.accountPictures(intent.content);
+      await this.persistPendingCompose();
     } catch (e) {
-      // Publish-durability FIX — a token-exhaustion at compose time must never silently lose the
-      // post. feedSigner (its getter, above) already draws-and-retries once internally; this catch
-      // only fires on a SECOND exhaustion, meaning that draw failed too (offline, or the
-      // organizer's per-epoch cap genuinely hit). We still RE-THROW — the composer's existing
-      // one-shot Alert (App.tsx) depends on post() rejecting here, and so does the
-      // blindSilo.regression.test.ts contract — but first we record the raw compose params so the
-      // post gets an automatic recovery path: drainPendingPosts() (called from onRelayConnected and
-      // after a successful drawTokens() batch) re-runs this exact sign+publish once the wallet/relay
-      // are available, with no user action required. Any OTHER error (empty content, community-key
-      // mismatch, …) is not a token issue, is not queued, and propagates exactly as before.
-      //
-      // Capture the ACTIVE community + account so drainPendingPosts() can only ever re-publish this
-      // back into the SAME silo it was composed in (see the pendingPosts field doc).
       if (e instanceof BlindTokensExhausted) {
-        this.pendingPosts.push({
-          content,
-          tags,
-          title,
-          label,
-          contentWarning,
-          cid: this.activeCid,
-          slotId: this.activeSlotId,
-        });
+        // Durable: keep the placeholder rendered as 'failed' (Retry) and queue the intent for auto-
+        // recovery (drainPendingPosts, called on reconnect / drawTokens / pull-to-refresh). The post
+        // is NEVER lost — it's rendered, has a Retry, and its raw body is persisted per-account.
+        this.awaitingSign.set(intent.id, 'failed');
+        if (!this.pendingPosts.some(p => p.id === intent.id)) this.pendingPosts.push(intent);
+        this.emit();
+        await this.persistPendingCompose();
+      } else {
+        // Any OTHER error (empty content, community-key mismatch, …) is not a token issue: drop the
+        // optimistic placeholder and propagate exactly as before.
+        this.discardPlaceholder(intent.id);
+        this.removeRecoveryIntent(intent.id);
+        this.emit();
+        await this.persistPendingCompose();
       }
       throw e;
     }
@@ -6424,35 +6684,66 @@ export class AppRuntime {
 
   /**
    * Re-attempt every post that failed to SIGN at compose time because the blind wallet was still
-   * exhausted after feedSigner's internal draw-and-retry (see post()'s catch, above). Called from
-   * onRelayConnected — a (re)connect is exactly when a proactive top-up would land — and from
-   * drawTokens() right after a successful draw, so a post queued while offline/out-of-tokens is
-   * signed and published automatically the moment the wallet can serve it. Purely in-memory: an
-   * app restart before the next connect/draw drops the queue, matching that the post never even
-   * reached the outbox/UI as "sending" — there is nothing durable to rehydrate. Each intent is
-   * drained from the queue before re-attempting, so a persistent drought can't grow it unboundedly
-   * across many connects/draws; a still-exhausted intent lands right back on the queue via post()'s
-   * own catch.
+   * exhausted after feedSigner's internal draw-and-retry (see signPostPlaceholder). Called from
+   * onRelayConnected (a (re)connect is exactly when a proactive top-up lands), drawTokens() right
+   * after a successful draw, AND refreshFeed() (pull-to-refresh actively recovers a queued post). The
+   * recovery queue is PERSISTED per-account, so a post survives an app restart too. Each intent is
+   * drained before re-attempting so a persistent drought can't grow the queue unboundedly; a still-
+   * exhausted intent lands right back on it via signPostPlaceholder's catch.
    *
-   * SILO SAFETY: only re-publish an intent whose captured (community, account) still equals the
-   * ACTIVE pair; DROP any that don't (do not re-queue, do not publish). An intent composed in
-   * community/account A must never be re-signed with B's feedSigner and published into B — wrong
-   * attribution and a cross-silo identity link. clearSwitchCaches() already empties the queue on a
-   * switch; this filter is the belt-and-braces guard for a drain racing a switch mid-flight (the
-   * active pointers flip in activateWorkspace BEFORE clearSwitchCaches runs).
+   * SILO SAFETY: only re-sign an intent whose captured (community, account) still equals the ACTIVE
+   * pair; DROP any that don't (drop its placeholder, do not re-sign). An intent composed in
+   * community/account A must never be re-signed with B's feedSigner and published into B. The queue is
+   * per-account (rehydrated only for the active slot) + cleared on switch, so this filter is defense-
+   * in-depth for a drain racing a switch mid-flight.
    */
   private async drainPendingPosts(): Promise<void> {
     if (!this.pendingPosts.length || !this.identity) return;
     const queued = this.pendingPosts.splice(0, this.pendingPosts.length);
     for (const intent of queued) {
-      // Silo guard — drop anything not composed in the currently-active community+account.
-      if (intent.cid !== this.activeCid || intent.slotId !== this.activeSlotId) continue;
-      try {
-        await this.post(intent.content, intent.tags, intent.title, intent.label, intent.contentWarning);
-      } catch {
-        // Still exhausted (re-queued by post() itself, above) or some unrelated compose error —
-        // never let a background drain throw into its caller (onRelayConnected / drawTokens).
+      if (intent.cid !== this.activeCid || intent.slotId !== this.activeSlotId) {
+        this.discardPlaceholder(intent.id); // drop the stale placeholder from the now-active store
+        this.emit();
+        continue;
       }
+      this.awaitingSign.set(intent.id, 'sending'); // flip the failed placeholder back to 'sending'
+      this.emit();
+      try {
+        await this.signPostPlaceholder(intent);
+      } catch {
+        // Still exhausted (signPostPlaceholder re-queued + re-failed + persisted) — swallow in the
+        // background drain; never throw into its caller (onRelayConnected / drawTokens / refreshFeed).
+      }
+    }
+    await this.persistPendingCompose(); // reconcile the persisted queue with the post-drain in-memory set
+  }
+
+  /**
+   * Optimistically render an unsigned feed write (comment / vote) INSTANTLY, then draw+sign AFTER and
+   * swap the placeholder for the real signed event — or, on failure, drop the placeholder and
+   * propagate. Enforces the (cid, slotId) SILO GUARD across the seconds-long draw: a switch mid-draw
+   * DROPS the write (never delivered into the other account) rather than leaking it. Unlike post(),
+   * comment/vote are not queued for durable recovery (a re-tap / re-comment is cheap); the win here is
+   * the instant render + the silo guard. `sign` is invoked once to produce the real signed event.
+   */
+  private async signOptimisticWrite(unsigned: UnsignedEvent, sign: () => Promise<Event>): Promise<void> {
+    const cid = this.activeCid;
+    const slotId = this.activeSlotId;
+    const id = this.localComposeId();
+    this.renderPlaceholder(id, unsigned);
+    try {
+      const event = await sign();
+      if (cid !== this.activeCid || slotId !== this.activeSlotId) {
+        this.discardPlaceholder(id); // switched away mid-draw — never deliver into the other account
+        this.emit();
+        return;
+      }
+      this.discardPlaceholder(id);
+      await this.publishOptimistic(event);
+    } catch (e) {
+      this.discardPlaceholder(id);
+      this.emit();
+      throw e;
     }
   }
 
@@ -6519,14 +6810,13 @@ export class AppRuntime {
           this.myPubkey,
         )
       : null;
+    // Build the unsigned reaction/retraction ONCE and reuse it for BOTH the optimistic placeholder
+    // and the real sign, so the arrow highlights INSTANTLY instead of blocking on a token draw.
     const unsigned =
       current === direction
         ? buildRetraction(postId, authorPubkey)
-        : undefined;
-    const event = unsigned
-      ? await this.feedSigner.sign(unsigned)
-      : await castVote(this.feedSigner, postId, authorPubkey, direction);
-    await this.publishOptimistic(event);
+        : buildReaction(postId, authorPubkey, direction);
+    await this.signOptimisticWrite(unsigned, () => this.feedSigner.sign(unsigned));
   }
 
   /** Publish or update the pinned/accompanying comment on one of the author's own posts. */
@@ -6548,8 +6838,10 @@ export class AppRuntime {
     if (!this.identity) {
       return;
     }
-    const event = await this.feedSigner.sign(buildPostComment(this.withMyName(content), root, parent));
-    await this.publishOptimistic(event);
+    // Render the comment optimistically BEFORE the blind draw+sign (which can await a Tor token draw
+    // for seconds), with the same (cid, slotId) silo guard as post/vote.
+    const unsigned = buildPostComment(this.withMyName(content), root, parent);
+    await this.signOptimisticWrite(unsigned, () => this.feedSigner.sign(unsigned));
     this.accountPictures(content);
   }
 
@@ -6559,7 +6851,10 @@ export class AppRuntime {
     this.confirmTimers.clear();
     for (const timer of this.resendTimers.values()) clearTimeout(timer);
     this.resendTimers.clear();
-    this.pendingPosts.length = 0; // drop any un-drained token-exhausted compose intents on teardown
+    // Drop any in-flight/failed optimistic compose placeholders + the in-memory recovery queue on
+    // teardown (the persisted per-account queue stays for the next launch).
+    this.awaitingSign.clear();
+    this.pendingPosts.length = 0;
     if (this._deferredTimer !== undefined) {
       clearTimeout(this._deferredTimer);
       this._deferredTimer = undefined;

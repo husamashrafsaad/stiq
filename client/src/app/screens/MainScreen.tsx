@@ -17,6 +17,7 @@ import {
   BackHandler,
   Easing,
   FlatList,
+  InteractionManager,
   Modal,
   Pressable,
   SafeAreaView,
@@ -665,8 +666,13 @@ export function MainScreen({
   // Opening the center does NOT mark anything read — the badge count clears per row tap or via
   // the center's ✓✓ Mark-all-read (design behavior).
   const openNotifications = (): void => {
-    setNotifItems(onGetNotifications?.() ?? []);
+    // Open the modal FIRST so its slide-in animation isn't blocked by the heavy
+    // synchronous derive (onGetNotifications = O(total-store) scan+buildFeed). Derive the
+    // snapshot only after the open interaction/animation settles.
     setNotifOpen(true);
+    InteractionManager.runAfterInteractions(() => {
+      setNotifItems(onGetNotifications?.() ?? []);
+    });
   };
   const resume = (d: Draft): void => {
     setDraftsOpen(false);

@@ -320,13 +320,18 @@ export class PersistentEventStore extends InMemoryEventStore {
   }
 
   /**
-   * Load community `cid`'s previously persisted events, then return a ready store. Each community
-   * gets its own encrypted cache blob (`stiq.events.cache.<cid>`) so switching communities never
-   * mixes their feeds/DMs; omitting `cid` targets the legacy global blob (pre-silo / un-enrolled).
-   * Never throws.
+   * Load the (community, account) previously persisted events, then return a ready store. Each
+   * ACCOUNT gets its own encrypted cache blob (`stiq.events.cache.<cid>.<slot>`) for COMPLETE
+   * per-account isolation (finding #4) — so two accounts in one community never mix their feeds/DM
+   * gift-wraps; omitting `cid` targets the legacy global blob (pre-silo / un-enrolled), omitting only
+   * `slotId` the pre-per-account per-cid blob. Never throws.
    */
-  static async create(storage: SecureStorage, cid?: string): Promise<PersistentEventStore> {
-    const store = new PersistentEventStore(storage, cid ? eventsCacheKey(cid) : LEGACY_EVENTS_CACHE);
+  static async create(
+    storage: SecureStorage,
+    cid?: string,
+    slotId?: string,
+  ): Promise<PersistentEventStore> {
+    const store = new PersistentEventStore(storage, cid ? eventsCacheKey(cid, slotId) : LEGACY_EVENTS_CACHE);
     try {
       const raw = await storage.getItem(store.cacheItem);
       if (raw) {

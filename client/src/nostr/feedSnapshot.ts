@@ -47,12 +47,17 @@ export interface FeedSnapshot {
 /** Default number of newest post ids retained in a snapshot. */
 const DEFAULT_SNAPSHOT_LIMIT = 200;
 
-/** Secure-storage key holding community `cid`'s feed snapshot (mirrors eventsCacheKey namespacing). */
-export const feedSnapshotKey = (cid: string): string => `stiq.feed.snapshot.${cid}`;
+/** Secure-storage key holding the (community, account) feed snapshot (mirrors eventsCacheKey's
+ *  per-(cid, slot) namespacing, finding #4 — the snapshot mirrors that account's store high-water, so
+ *  applying account A's floor to account B's fresh store would make B under-fetch). `slotId` optional
+ *  so the pre-per-account per-cid key still resolves. */
+export const feedSnapshotKey = (cid: string, slotId?: string): string =>
+  slotId ? `stiq.feed.snapshot.${cid}.${slotId}` : `stiq.feed.snapshot.${cid}`;
 /** Pre-silo / un-enrolled global snapshot key (cid omitted). */
 export const LEGACY_FEED_SNAPSHOT = 'stiq.feed.snapshot';
 
-const snapshotItemFor = (cid?: string): string => (cid ? feedSnapshotKey(cid) : LEGACY_FEED_SNAPSHOT);
+const snapshotItemFor = (cid?: string, slotId?: string): string =>
+  cid ? feedSnapshotKey(cid, slotId) : LEGACY_FEED_SNAPSHOT;
 
 /**
  * Build a feed snapshot from the store's CURRENT contents. Pure and deterministic (no I/O; the only
@@ -75,26 +80,29 @@ export function buildFeedSnapshot(
   return {savedAt: Date.now(), highWater, postIds};
 }
 
-/** Persist `snap` for community `cid` (omit for the global blob). Best-effort; never throws. */
+/** Persist `snap` for the (community, account) pair (omit `cid` for the global blob). Best-effort;
+ *  never throws. */
 export async function saveFeedSnapshot(
   storage: SecureStorage,
   cid: string | undefined,
   snap: FeedSnapshot,
+  slotId?: string,
 ): Promise<void> {
   try {
-    await storage.setItem(snapshotItemFor(cid), JSON.stringify(snap));
+    await storage.setItem(snapshotItemFor(cid, slotId), JSON.stringify(snap));
   } catch {
     // best effort — the snapshot is a pure optimization; a lost write only costs a re-fetch
   }
 }
 
-/** Load community `cid`'s snapshot, or null when absent / corrupt / malformed. Never throws. */
+/** Load the (community, account) snapshot, or null when absent / corrupt / malformed. Never throws. */
 export async function loadFeedSnapshot(
   storage: SecureStorage,
   cid?: string,
+  slotId?: string,
 ): Promise<FeedSnapshot | null> {
   try {
-    const raw = await storage.getItem(snapshotItemFor(cid));
+    const raw = await storage.getItem(snapshotItemFor(cid, slotId));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<FeedSnapshot> | null;
     if (
@@ -123,12 +131,17 @@ export async function loadFeedSnapshot(
 }
 
 /**
- * Drop community `cid`'s snapshot — the duress / identity-reset hook (see the module doc's DURESS-WIPE
- * note). Best-effort; never throws.
+ * Drop the (community, account) snapshot — the duress / identity-reset hook (see the module doc's
+ * DURESS-WIPE note). Omitting `slotId` drops the pre-per-account per-cid snapshot. Best-effort;
+ * never throws.
  */
-export async function clearFeedSnapshot(storage: SecureStorage, cid?: string): Promise<void> {
+export async function clearFeedSnapshot(
+  storage: SecureStorage,
+  cid?: string,
+  slotId?: string,
+): Promise<void> {
   try {
-    await storage.removeItem(snapshotItemFor(cid));
+    await storage.removeItem(snapshotItemFor(cid, slotId));
   } catch {
     // best effort
   }

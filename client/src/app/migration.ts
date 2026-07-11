@@ -25,6 +25,7 @@ import {CommunityStore, communityId} from '../communities/communityStore';
 import {walletStorageKeys} from '../blind/wallet';
 import {migrateContentKeys} from '../blind/contentKey';
 import {migrateSpaceKeysToSlot} from '../channels/groupCrypto';
+import {wipeLegacyCidStore} from '../nostr/sqliteFactory';
 import {
   LEGACY_SK_ITEM,
   LEGACY_RELAY_ITEM,
@@ -70,6 +71,8 @@ import {
 const MIGRATED_FLAG = 'stiq.migrated.v1';
 /** Second migration flag: per-CID/global identity-bound items → per-SLOT (account) namespace. */
 const SLOT_MIGRATED_FLAG = 'stiq.migrated.slot.v2';
+/** Third migration flag: wipe the orphaned pre-per-account per-CID event store (finding #4). */
+const STORE_SLOT_MIGRATED_FLAG = 'stiq.migrated.store.slot.v3';
 
 /** Copy `from`→`to` in SecureStorage only when `to` is absent (skip-if-present, so it's idempotent). */
 async function copyIfAbsent(storage: SecureStorage, from: string, to: string): Promise<void> {
@@ -257,6 +260,34 @@ export async function migrateCidToSlot(
 }
 
 /**
+ * Third one-time migration (finding #4): the event cache used to be namespaced by community id ONLY
+ * and SHARED across the accounts of one community, so account B's downloaded feed + kind-1059 DM
+ * gift-wraps physically sat in account A's cache file. The cache is now per-(cid, ACCOUNT), so each
+ * account opens its OWN fresh file and simply re-syncs from the relay. This drops the orphaned
+ * pre-per-account per-cid store (the `stiq-cache-<cid>.db` file + its SQLCipher key) for every known
+ * community so the cross-account ciphertext can't linger — there is NO content copy (the store is a
+ * re-syncable cache).
+ *
+ * Guarded by a flag (idempotent) and never throws — a wipe failure must not brick startup.
+ */
+export async function migrateWipeLegacyCidStores(
+  storage: SecureStorage,
+  keyRing: KeyRing,
+): Promise<void> {
+  try {
+    if ((await storage.getItem(STORE_SLOT_MIGRATED_FLAG)) === '1') return;
+    // Every community the device knows has at least one KeyRing slot; derive the set of community ids
+    // from the slots (deduped) and wipe each one's orphaned pre-per-account store.
+    const cids = new Set<string>();
+    for (const s of await keyRing.listSlots()) cids.add(communityId(s.relayUrl));
+    for (const cid of cids) await wipeLegacyCidStore(storage, cid);
+    await storage.setItem(STORE_SLOT_MIGRATED_FLAG, '1');
+  } catch {
+    // Never brick startup — the orphaned store is unreadable ciphertext regardless; retry next launch.
+  }
+}
+
+/**
  * Remove the pre-silo legacy global secrets that {@link migrateToSlots} deliberately COPIES but
  * never moves (its "Copy, never move" safety net). The duress-PIN wipe and the Settings emergency
  * kill switch call this so an upgraded install doesn't leave the raw identity private key
@@ -286,6 +317,7 @@ export async function wipeLegacyGlobals(storage: SecureStorage): Promise<void> {
     LEGACY_SQLITE_DBKEY_ITEM,
     MIGRATED_FLAG,
     SLOT_MIGRATED_FLAG,
+    STORE_SLOT_MIGRATED_FLAG,
   ];
   for (const key of secureKeys) {
     try {
