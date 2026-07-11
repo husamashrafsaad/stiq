@@ -1,10 +1,13 @@
 /**
- * NotificationsScreen — the notification center.
+ * NotificationsScreen — the notification center (design_handoff_notifications, high-fidelity).
  *
  * Two panes:
- *   'list'     (default) — the live-derived list (`items`, already filtered by isNotifAllowed and
- *              sorted desc by the caller's snapshot, but re-sorted here defensively). Tap a row to
- *              navigate via onSelect(target) — the caller closes the modal and routes.
+ *   'list'     (default) — one inbox over the four live-derived sources (DMs, channel activity,
+ *              comments on the user's own posts, members' new public posts). Filter chips with
+ *              per-type unread counts, recency sections (Today / This week / Earlier), rows with
+ *              identity avatar + type badge + actor/action/target line + 2-line preview + relative
+ *              time + unread dot. Tap a row → it marks read (dot clears immediately) and navigates
+ *              via onSelect(target). ✓✓ marks everything read. Empty state per the design.
  *   'settings' (via the gear button) — a prefs editor. Every toggle commits immediately (both to
  *              a local draft, so the UI reflects it instantly, and via onSetPrefs so the caller
  *              persists it) rather than requiring a separate "Save" step.
@@ -12,16 +15,22 @@
  * ALWAYS-MOUNT: the <Modal> is unconditionally in the tree; `visible` toggles it. Never
  * conditionally render the Modal itself — RN 0.76 Android has a mount-to-show bug.
  *
+ * Read state: `items` is a snapshot taken at open; rows carry their persisted `read` flag. Taps
+ * and ✓✓ update a local override set for instant feedback AND report up (onMarkRead /
+ * onMarkAllRead) so the runtime persists + the bell badge drops.
+ *
  * Never renders a raw npub: DM override rows use getDisplayName, falling back to a short
  * (truncated) label — never the full identity string.
  */
-import React, {useEffect, useState} from 'react';
-import {Modal, Pressable, ScrollView, StyleSheet, Switch, Text, View} from 'react-native';
+import React, {useCallback, useEffect, useState} from 'react';
+import {Modal, Pressable, ScrollView, SectionList, StyleSheet, Switch, Text, View} from 'react-native';
 import {colors, radius, space, type as typeScale, weight, type Palette} from '../ui/theme';
-import {relTimeAgo} from '../ui/relTime';
+import {relTimeShort} from '../ui/relTime';
 import {safeNpubEncode, shortenNpub} from '../util/npub';
+import {GradientAvatar, type AvatarShape} from '../ui/GradientAvatar';
+import {Icon} from '../ui/icons';
 import type {Channel} from '../channels/channels';
-import type {NavTarget, NotifItem} from './notifications';
+import type {NavTarget, NotifItem, NotifKind} from './notifications';
 import {DEFAULT_PREFS, type NotificationPrefs, type PostType} from './prefs';
 
 export interface NotificationsScreenProps {
@@ -32,6 +41,10 @@ export interface NotificationsScreenProps {
   prefs: NotificationPrefs;
   onSetPrefs: (next: NotificationPrefs) => void;
   onSelect: (target: NavTarget) => void;
+  /** Mark one notification read (row tap) — persists + drops the bell badge. */
+  onMarkRead?: (id: string) => void;
+  /** Mark every notification read (✓✓) — persists + clears the bell badge. */
+  onMarkAllRead?: () => void;
   /** For per-channel + per-type + joined/accessible rows in the settings pane. */
   channels: Channel[];
   subscribedChannelIds: string[];
@@ -41,6 +54,7 @@ export interface NotificationsScreenProps {
 }
 
 type Pane = 'list' | 'settings';
+type Filter = 'all' | NotifKind;
 
 const POST_TYPE_LABEL: Record<PostType, string> = {
   note: 'Notes',
@@ -50,6 +64,81 @@ const POST_TYPE_LABEL: Record<PostType, string> = {
   poll: 'Polls',
 };
 
+/** Filter chips in design order. 'reply' is the model name for the design's "Comments" source. */
+const CHIPS: ReadonlyArray<{id: Filter; label: string}> = [
+  {id: 'all', label: 'All'},
+  {id: 'dm', label: 'DMs'},
+  {id: 'channel', label: 'Channels'},
+  {id: 'reply', label: 'Comments'},
+  {id: 'post', label: 'Posts'},
+];
+
+/**
+ * Small bottom-right type-badge glyph per source (single-tone precompiled icons — see ui/icons).
+ * 'post' is absent on purpose: a public post's marker is the avatar itself — a large megaphone
+ * filling the identity circle — so post rows read differently from DM rows at a glance.
+ */
+const GLYPH: Partial<Record<NotifKind, string>> = {
+  dm: '✉️',
+  reply: '💬',
+  channel: '📣',
+};
+
+/** One list row. Memoized so a chip tap / read-state change only re-renders the rows it affects. */
+const NotifRow = React.memo(function NotifRow({
+  item,
+  unread,
+  onPress,
+}: {
+  item: NotifItem;
+  unread: boolean;
+  onPress: (item: NotifItem) => void;
+}): React.JSX.Element {
+  const c: Palette = colors;
+  const glyph = GLYPH[item.kind];
+  return (
+    <Pressable onPress={() => onPress(item)} android_ripple={{color: '#ffffff10'}}>
+      <View style={[s.notifRowInner, {borderBottomColor: c.border}]}>
+        <View style={s.avatarWrap}>
+          <GradientAvatar
+            gradient={item.avatar.gradient}
+            seed={item.avatar.seed}
+            size={42}
+            shape={item.avatar.shape as AvatarShape}
+          />
+          {item.kind === 'post' ? (
+            <View style={s.postGlyphOverlay} pointerEvents="none">
+              <Icon name="📣" size={26} />
+            </View>
+          ) : glyph ? (
+            <View style={[s.typeBadge, {backgroundColor: c.surface, borderColor: c.borderLight}]}>
+              <Icon name={glyph} size={10} />
+            </View>
+          ) : null}
+        </View>
+        <View style={s.notifBody}>
+          <Text style={s.line1}>
+            <Text style={[s.actor, {color: c.textPrimary}]}>{item.actor}</Text>
+            <Text style={[s.action, {color: c.textSecondary}]}> {item.action}</Text>
+            {item.targetText ? (
+              <Text style={[s.target, {color: c.textPrimary}]}> {item.targetText}</Text>
+            ) : null}
+          </Text>
+          {item.preview ? (
+            <Text style={[s.preview, {color: c.textMuted}]} numberOfLines={2}>
+              {item.preview}
+            </Text>
+          ) : null}
+        </View>
+        <View style={s.meta}>
+          <Text style={[s.time, {color: c.textMuted}]}>{relTimeShort(item.ts)}</Text>
+          {unread && <View style={[s.unreadDot, {backgroundColor: c.accent}]} />}
+        </View>
+      </View>
+    </Pressable>
+  );
+});
+
 export function NotificationsScreen({
   visible,
   onClose,
@@ -57,6 +146,8 @@ export function NotificationsScreen({
   prefs,
   onSetPrefs,
   onSelect,
+  onMarkRead,
+  onMarkAllRead,
   channels,
   subscribedChannelIds,
   inboxPeers,
@@ -65,6 +156,11 @@ export function NotificationsScreen({
   const c: Palette = colors;
   const [pane, setPane] = useState<Pane>('list');
   const [draft, setDraft] = useState<NotificationPrefs>(prefs ?? DEFAULT_PREFS);
+  const [filter, setFilter] = useState<Filter>('all');
+  // Optimistic read overrides layered over the snapshot's persisted flags: row taps add ids,
+  // ✓✓ flips everything. The runtime persists in parallel (onMarkRead/onMarkAllRead).
+  const [readIds, setReadIds] = useState<ReadonlySet<string>>(new Set());
+  const [allRead, setAllRead] = useState(false);
 
   // Reset to the list pane and reseed the draft from the latest persisted prefs each time the
   // modal opens — mirrors the open-time seed pattern used across the app's other settings sheets.
@@ -72,6 +168,9 @@ export function NotificationsScreen({
     if (!visible) return;
     setPane('list');
     setDraft(prefs ?? DEFAULT_PREFS);
+    setFilter('all');
+    setReadIds(new Set());
+    setAllRead(false);
     // Only re-seed on the visible transition, not on every parent re-render (prefs identity churns
     // whenever the runtime emits) — same rationale as SettingsScreen's cbs-ref seed effects.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -89,83 +188,160 @@ export function NotificationsScreen({
     return shortenNpub(safeNpubEncode(peer), {lead: 10, tail: 4});
   };
 
+  const isUnread = (item: NotifItem): boolean => !allRead && !item.read && !readIds.has(item.id);
+
   const sortedItems = [...items].sort((a, b) => b.ts - a.ts);
+  const visibleItems = filter === 'all' ? sortedItems : sortedItems.filter(i => i.kind === filter);
 
-  const joinedChannels = channels.filter(ch => subscribedChannelIds.includes(ch.id));
-  const accessibleChannels = channels.filter(ch => !subscribedChannelIds.includes(ch.id));
+  // Per-chip unread counts (All = total) — counts stay per-type regardless of the active filter.
+  const unreadCountFor = (f: Filter): number =>
+    sortedItems.reduce((n, i) => n + ((f === 'all' || i.kind === f) && isUnread(i) ? 1 : 0), 0);
+  const hasUnread = unreadCountFor('all') > 0;
 
-  const dmOverrideFor = (peer: string): 'always' | 'never' | undefined => draft.dms.overrides[peer];
+  // Recency sections. "Today" = the local calendar day; "This week" = the last 7 days; anything
+  // older lands in "Earlier" (the design's dataset stops at a week — empty sections are omitted).
+  const startOfToday = new Date();
+  startOfToday.setHours(0, 0, 0, 0);
+  const todayFloor = Math.floor(startOfToday.getTime() / 1000);
+  const weekFloor = Math.floor(Date.now() / 1000) - 7 * 86400;
+  const sections = [
+    {title: 'Today', items: visibleItems.filter(i => i.ts >= todayFloor)},
+    {title: 'This week', items: visibleItems.filter(i => i.ts < todayFloor && i.ts >= weekFloor)},
+    {title: 'Earlier', items: visibleItems.filter(i => i.ts < weekFloor)},
+  ].filter(sec => sec.items.length > 0);
 
-  /** Cycles a DM peer's override: default -> always -> never -> default. */
-  const cycleDmOverride = (peer: string): void => {
-    const cur = dmOverrideFor(peer);
-    const next: 'always' | 'never' | undefined =
-      cur === undefined ? 'always' : cur === 'always' ? 'never' : undefined;
-    const overrides = {...draft.dms.overrides};
-    if (next === undefined) delete overrides[peer];
-    else overrides[peer] = next;
-    commit({...draft, dms: {...draft.dms, overrides}});
+  const tapRow = useCallback(
+    (item: NotifItem): void => {
+      if (!allRead && !item.read && !readIds.has(item.id)) {
+        setReadIds(prev => new Set(prev).add(item.id));
+        onMarkRead?.(item.id);
+      }
+      onSelect(item.target);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [allRead, readIds, onMarkRead, onSelect],
+  );
+
+  const markAll = (): void => {
+    if (!hasUnread) return;
+    setAllRead(true);
+    onMarkAllRead?.();
   };
 
-  const togglePerChannel = (id: string): void => {
-    const cur = draft.channels.perChannel[id] ?? true;
-    commit({
-      ...draft,
-      channels: {...draft.channels, perChannel: {...draft.channels.perChannel, [id]: !cur}},
-    });
+  // One back action for BOTH the header chevron and the Android system back gesture
+  // (Modal.onRequestClose): from settings it returns to the list; from the list it closes.
+  // Routing the system back through onClose unconditionally would dump the user out of the
+  // whole center from the settings pane.
+  const goBack = (): void => {
+    if (pane === 'settings') setPane('list');
+    else onClose();
   };
 
   return (
-    <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
+    <Modal visible={visible} animationType="slide" onRequestClose={goBack}>
       <View style={[s.page, {backgroundColor: c.bg}]}>
         <View style={[s.header, {borderBottomColor: c.border}]}>
           <Pressable
-            onPress={() => (pane === 'settings' ? setPane('list') : onClose())}
-            hitSlop={10}
-            style={s.headerBtn}>
+            accessibilityRole="button"
+            accessibilityLabel="Back"
+            onPress={goBack}
+            hitSlop={12}
+            style={s.backBtn}>
             <Text style={[s.backText, {color: c.accent}]}>‹</Text>
           </Pressable>
           <Text style={[s.title, {color: c.textPrimary}]} numberOfLines={1}>
             {pane === 'settings' ? 'Notification settings' : 'Notifications'}
           </Text>
           {pane === 'list' ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Notification settings"
-              onPress={() => setPane('settings')}
-              hitSlop={10}
-              style={s.headerBtn}>
-              <Text style={[s.gearText, {color: c.textPrimary}]}>⚙</Text>
-            </Pressable>
+            <>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Mark all read"
+                onPress={markAll}
+                disabled={!hasUnread}
+                hitSlop={6}
+                style={s.headerBtn}>
+                {/* Nested double checkmark — negative tracking pulls the checks together. */}
+                <Text style={[s.markAllText, {color: hasUnread ? c.accent : c.textMuted}]}>✓✓</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Notification settings"
+                onPress={() => setPane('settings')}
+                hitSlop={6}
+                style={s.headerBtn}>
+                <Text style={[s.gearText, {color: c.textSecondary}]}>⚙</Text>
+              </Pressable>
+            </>
           ) : (
             <View style={s.headerBtn} />
           )}
         </View>
 
         {pane === 'list' ? (
-          sortedItems.length === 0 ? (
-            <View style={s.empty}>
-              <Text style={[s.emptyText, {color: c.textSecondary}]}>No notifications yet.</Text>
+          <>
+            <View style={[s.chipsWrap, {borderBottomColor: c.border}]}>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.chipsRow}>
+                {CHIPS.map(chip => {
+                  const active = chip.id === filter;
+                  const count = unreadCountFor(chip.id);
+                  return (
+                    <Pressable
+                      key={chip.id}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Filter ${chip.label}`}
+                      onPress={() => setFilter(chip.id)}
+                      style={[s.chip, {backgroundColor: active ? c.accent : c.surface}]}>
+                      <Text style={[s.chipText, {color: active ? c.onAccent : c.textSecondary}]}>
+                        {chip.label}
+                      </Text>
+                      {count > 0 && (
+                        <View
+                          style={[
+                            s.chipCount,
+                            {backgroundColor: active ? 'rgba(255,255,255,0.25)' : c.accentSoft},
+                          ]}>
+                          <Text style={[s.chipCountText, {color: active ? c.onAccent : c.accent}]}>
+                            {count}
+                          </Text>
+                        </View>
+                      )}
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
             </View>
-          ) : (
-            <ScrollView showsVerticalScrollIndicator={false} style={s.scroll}>
-              {sortedItems.map(item => (
-                <Pressable
-                  key={item.id}
-                  style={[s.row, {borderBottomColor: c.border}]}
-                  onPress={() => onSelect(item.target)}
-                  android_ripple={{color: '#ffffff10'}}>
-                  <View style={s.rowBody}>
-                    <Text style={[s.rowTitle, {color: c.textPrimary}]} numberOfLines={2}>
-                      {item.title}
-                    </Text>
-                  </View>
-                  <Text style={[s.rowTime, {color: c.textMuted}]}>{relTimeAgo(item.ts)}</Text>
-                </Pressable>
-              ))}
-              <View style={s.bottomPad} />
-            </ScrollView>
-          )
+
+            {sections.length === 0 ? (
+              <View style={s.empty}>
+                <View style={[s.emptyBadge, {backgroundColor: c.surface, borderColor: c.border}]}>
+                  <Icon name="🔔" size={22} />
+                </View>
+                <Text style={[s.emptyTitle, {color: c.textPrimary}]}>You're all caught up</Text>
+                <Text style={[s.emptySub, {color: c.textMuted}]}>
+                  Nothing new in this filter right now.
+                </Text>
+              </View>
+            ) : (
+              // Virtualized (the snapshot can be 100 rows of SVG avatars — mounting them all
+              // synchronously inside the Modal's slide-in is what made opening the center janky).
+              <SectionList
+                sections={sections.map(sec => ({title: sec.title, data: sec.items}))}
+                keyExtractor={item => item.id}
+                renderItem={({item}) => <NotifRow item={item} unread={isUnread(item)} onPress={tapRow} />}
+                renderSectionHeader={({section}) => (
+                  <Text style={[s.sectionTitle, {color: c.textMuted}]}>{section.title.toUpperCase()}</Text>
+                )}
+                stickySectionHeadersEnabled={false}
+                showsVerticalScrollIndicator={false}
+                style={s.scroll}
+                initialNumToRender={10}
+                windowSize={7}
+                removeClippedSubviews
+                ListFooterComponent={<View style={s.bottomPad} />}
+              />
+            )}
+          </>
         ) : (
           <ScrollView showsVerticalScrollIndicator={false} style={s.scroll}>
             {/* General */}
@@ -190,20 +366,20 @@ export function NotificationsScreen({
               <Text style={[s.subLabel, {color: c.textMuted}]}>PER-PERSON</Text>
             )}
             {(inboxPeers ?? []).map(peer => {
-              const override = dmOverrideFor(peer);
+              const override = dmOverrideFor(draft, peer);
               return (
                 <Pressable
                   key={peer}
                   style={[s.row, {borderBottomColor: c.border}]}
-                  onPress={() => cycleDmOverride(peer)}
+                  onPress={() => cycleDmOverride(draft, commit, peer)}
                   android_ripple={{color: '#ffffff10'}}>
                   <View style={s.rowBody}>
                     <Text style={[s.rowLabel, {color: c.textPrimary}]} numberOfLines={1}>
                       {nameFor(peer)}
                     </Text>
                   </View>
-                  <View style={[s.chip, {borderColor: chipColor(override, c)}]}>
-                    <Text style={[s.chipText, {color: chipColor(override, c)}]}>
+                  <View style={[s.chipOutline, {borderColor: chipColor(override, c)}]}>
+                    <Text style={[s.chipOutlineText, {color: chipColor(override, c)}]}>
                       {override === 'always' ? 'Always' : override === 'never' ? 'Never' : 'Default'}
                     </Text>
                   </View>
@@ -232,29 +408,29 @@ export function NotificationsScreen({
               c={c}
             />
 
-            {joinedChannels.length > 0 && (
+            {joinedChannels(channels, subscribedChannelIds).length > 0 && (
               <>
                 <Text style={[s.subLabel, {color: c.textMuted}]}>JOINED</Text>
-                {joinedChannels.map(ch => (
+                {joinedChannels(channels, subscribedChannelIds).map(ch => (
                   <ToggleRow
                     key={ch.id}
                     label={ch.name}
                     value={draft.channels.perChannel[ch.id] ?? true}
-                    onValueChange={() => togglePerChannel(ch.id)}
+                    onValueChange={() => togglePerChannel(draft, commit, ch.id)}
                     c={c}
                   />
                 ))}
               </>
             )}
-            {accessibleChannels.length > 0 && (
+            {accessibleChannels(channels, subscribedChannelIds).length > 0 && (
               <>
                 <Text style={[s.subLabel, {color: c.textMuted}]}>OTHER</Text>
-                {accessibleChannels.map(ch => (
+                {accessibleChannels(channels, subscribedChannelIds).map(ch => (
                   <ToggleRow
                     key={ch.id}
                     label={ch.name}
                     value={draft.channels.perChannel[ch.id] ?? true}
-                    onValueChange={() => togglePerChannel(ch.id)}
+                    onValueChange={() => togglePerChannel(draft, commit, ch.id)}
                     c={c}
                   />
                 ))}
@@ -289,6 +465,47 @@ export function NotificationsScreen({
       </View>
     </Modal>
   );
+}
+
+// ── Settings-pane helpers (unchanged behavior from the pre-redesign screen) ─────────────────────
+
+function joinedChannels(channels: Channel[], subscribed: string[]): Channel[] {
+  return channels.filter(ch => subscribed.includes(ch.id));
+}
+
+function accessibleChannels(channels: Channel[], subscribed: string[]): Channel[] {
+  return channels.filter(ch => !subscribed.includes(ch.id));
+}
+
+function dmOverrideFor(draft: NotificationPrefs, peer: string): 'always' | 'never' | undefined {
+  return draft.dms.overrides[peer];
+}
+
+/** Cycles a DM peer's override: default -> always -> never -> default. */
+function cycleDmOverride(
+  draft: NotificationPrefs,
+  commit: (next: NotificationPrefs) => void,
+  peer: string,
+): void {
+  const cur = dmOverrideFor(draft, peer);
+  const next: 'always' | 'never' | undefined =
+    cur === undefined ? 'always' : cur === 'always' ? 'never' : undefined;
+  const overrides = {...draft.dms.overrides};
+  if (next === undefined) delete overrides[peer];
+  else overrides[peer] = next;
+  commit({...draft, dms: {...draft.dms, overrides}});
+}
+
+function togglePerChannel(
+  draft: NotificationPrefs,
+  commit: (next: NotificationPrefs) => void,
+  id: string,
+): void {
+  const cur = draft.channels.perChannel[id] ?? true;
+  commit({
+    ...draft,
+    channels: {...draft.channels, perChannel: {...draft.channels.perChannel, [id]: !cur}},
+  });
 }
 
 function chipColor(v: 'always' | 'never' | undefined, c: Palette): string {
@@ -332,24 +549,110 @@ function ToggleRow({
 
 const s = StyleSheet.create({
   page: {flex: 1},
+
+  // ── Header bar (design: gap 6, padding 6 10 10, bottom hairline) ──
   header: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: space.lg,
-    paddingTop: space.xl,
-    paddingBottom: space.md,
-    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 6,
+    paddingTop: space.lg,
+    paddingHorizontal: 10,
+    paddingBottom: 10,
+    borderBottomWidth: 1,
   },
-  headerBtn: {minWidth: 40, alignItems: 'center'},
-  backText: {fontSize: 22, fontWeight: weight.regular},
-  gearText: {fontSize: 19},
+  // Full 40px touch target (+hitSlop 12) — the design's 2×8 padding made a sliver of a target on
+  // real glass, which read as "the back button doesn't work".
+  backBtn: {minWidth: 40, height: 40, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 4},
+  backText: {fontSize: 24, lineHeight: 26, fontWeight: weight.regular},
   title: {fontSize: 17, fontWeight: weight.bold, flex: 1, textAlign: 'center'},
+  headerBtn: {width: 30, height: 30, alignItems: 'center', justifyContent: 'center'},
+  // ✓✓ — negative tracking nests the checks (design letter-spacing −0.18em @ 15px ≈ −2.7px).
+  markAllText: {fontSize: 15, fontWeight: weight.bold, letterSpacing: -2.7, paddingRight: 3},
+  gearText: {fontSize: 16},
+
+  // ── Filter chips (design: gap 7, padding 12 16, bottom hairline) ──
+  chipsWrap: {borderBottomWidth: 1},
+  chipsRow: {flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 16, paddingVertical: 12},
+  chip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingVertical: 6,
+    paddingHorizontal: 13,
+    borderRadius: radius.pill,
+  },
+  chipText: {fontSize: 13, fontWeight: weight.semibold},
+  chipCount: {borderRadius: radius.pill, paddingVertical: 1.5, paddingHorizontal: 6},
+  chipCountText: {fontSize: 10.5, fontWeight: weight.bold},
+
   scroll: {flex: 1},
 
-  empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.xl},
-  emptyText: {fontSize: typeScale.body},
+  // ── Section headers ──
+  sectionTitle: {
+    fontSize: 11,
+    fontWeight: weight.bold,
+    letterSpacing: 0.9,
+    paddingTop: 16,
+    paddingHorizontal: 18,
+    paddingBottom: 8,
+  },
 
+  // ── Notification rows ──
+  notifRowInner: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 12,
+    paddingVertical: 13,
+    paddingHorizontal: 16,
+    borderBottomWidth: 1,
+  },
+  avatarWrap: {position: 'relative'},
+  typeBadge: {
+    position: 'absolute',
+    right: -5,
+    bottom: -5,
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  // Public-post marker: a large megaphone filling the identity circle (no corner badge), so a
+  // post row can never be mistaken for a DM row.
+  postGlyphOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  notifBody: {flex: 1, minWidth: 0},
+  line1: {fontSize: 14, lineHeight: 19},
+  actor: {fontWeight: weight.bold},
+  action: {fontWeight: weight.regular},
+  target: {fontWeight: weight.semibold},
+  preview: {fontSize: 13, lineHeight: 19, marginTop: 3},
+  meta: {alignItems: 'flex-end', gap: 7, paddingTop: 2},
+  time: {fontSize: 12},
+  unreadDot: {width: 8, height: 8, borderRadius: 4},
+
+  // ── Empty state ──
+  empty: {alignItems: 'center', gap: 10, paddingVertical: 80, paddingHorizontal: 40},
+  emptyBadge: {
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  emptyTitle: {fontSize: 15, fontWeight: weight.semibold},
+  emptySub: {fontSize: 13, lineHeight: 19, textAlign: 'center'},
+
+  // ── Settings pane (unchanged) ──
   row: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -359,13 +662,11 @@ const s = StyleSheet.create({
     gap: space.md,
   },
   rowBody: {flex: 1},
-  rowTitle: {fontSize: typeScale.body, lineHeight: 21},
-  rowTime: {fontSize: typeScale.caption},
   rowLabel: {fontSize: typeScale.body},
   rowSub: {fontSize: typeScale.caption, marginTop: 2},
 
-  chip: {borderWidth: 1, borderRadius: radius.pill, paddingHorizontal: space.md, paddingVertical: 5},
-  chipText: {fontSize: typeScale.caption, fontWeight: weight.semibold},
+  chipOutline: {borderWidth: 1, borderRadius: radius.pill, paddingHorizontal: space.md, paddingVertical: 5},
+  chipOutlineText: {fontSize: typeScale.caption, fontWeight: weight.semibold},
 
   sectionLabel: {
     fontSize: 11,

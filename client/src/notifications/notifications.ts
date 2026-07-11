@@ -42,13 +42,43 @@ export type NavTarget =
   | {kind: 'channel'; channelId: string; channelType: 'public' | 'group'}
   | {kind: 'post'; rootId: string};
 
-/** One row in the live-derived notification center (see AppRuntime.deriveNotifications). */
+/** The four notification-center sources (design filter chips: DMs / Channels / Comments / Posts). */
+export type NotifKind = 'dm' | 'channel' | 'reply' | 'post';
+
+/**
+ * The 42×42 leading avatar of a center row. Person rows are identity-gradient circles; channel
+ * rows are the channel's gradient in its identity shape (square, or octagon for open communities).
+ * `gradient` may be absent — the renderer then derives a stable gradient from `seed`, exactly like
+ * every other avatar surface.
+ */
+export interface NotifAvatar {
+  shape: 'circle' | 'square' | 'octagon';
+  seed: string;
+  gradient?: import('../media/gradient').GradientSpec;
+}
+
+/**
+ * One row in the live-derived notification center (see AppRuntime.deriveNotifications).
+ *
+ * Text renders as: **actor** action *targetText* over a 2-line muted `preview`
+ * (design: `**Pale Signal** commented on your post **“Staying reachable…”`).
+ */
 export interface NotifItem {
-  id: string; // stable key: source event id (dedupe + React key)
-  title: string; // already respects hideNamesOnLockscreen — render verbatim
-  ts: number; // created_at (unix seconds); list sorts desc, dot compares vs lastOpened
-  kind: 'dm' | 'channel' | 'reply';
+  id: string; // stable key: source event id (dedupe + React key + read-state key)
+  ts: number; // created_at (unix seconds); list sorts desc
+  kind: NotifKind;
   target: NavTarget; // tap routes here
+  /** Read state at derive time (readState.isNotifRead) — drives the dot, chip counts, bell badge. */
+  read: boolean;
+  /** Bold lead: person display name, or the #channel when the channel itself is the actor. */
+  actor: string;
+  /** Secondary action phrase ("sent you a message", "commented on your post", "posted in", …). */
+  action: string;
+  /** Optional semibold target: post title in curly quotes, or #channel. */
+  targetText?: string;
+  /** Optional 2-line-clamped muted preview (message/comment text in curly quotes, post excerpt). */
+  preview?: string;
+  avatar: NotifAvatar;
 }
 
 /**

@@ -13,7 +13,9 @@ const TAGS_STORAGE_KEY = 'stiq_selected_tags';
 const SORT_STORAGE_KEY = 'stiq_sort_mode';
 import {
   Alert,
+  Animated,
   BackHandler,
+  Easing,
   FlatList,
   Modal,
   Pressable,
@@ -365,14 +367,16 @@ export interface MainScreenProps {
   pendingNav?: NavTarget | null;
   /** Acknowledges pendingNav has been consumed so it isn't re-applied on the next render. */
   onPendingNavHandled?: () => void;
-  /** Whether any notification is newer than the last time the notification center was opened. */
-  notifUnread?: boolean;
+  /** Count of unread derived notifications — the number on the bell's badge (0 = no badge). */
+  notifUnreadCount?: number;
   /** Live-derived notification list, built fresh from cached data on demand (no persisted log). */
   onGetNotifications?: () => NotifItem[];
   onGetNotificationPrefs?: () => NotificationPrefs;
   onSetNotificationPrefs?: (prefs: NotificationPrefs) => void;
-  /** Clears the bell's unread dot by recording "now" as the last-opened timestamp. */
-  onNotificationsOpened?: () => void;
+  /** Mark one notification read (center row tap) — persists + drops the badge count. */
+  onMarkNotificationRead?: (id: string) => void;
+  /** Mark every notification read (center ✓✓) — persists + clears the badge. */
+  onMarkAllNotificationsRead?: () => void;
 }
 
 export function MainScreen({
@@ -517,11 +521,12 @@ export function MainScreen({
   onLoadOlderGroupPage,
   pendingNav,
   onPendingNavHandled,
-  notifUnread,
+  notifUnreadCount = 0,
   onGetNotifications,
   onGetNotificationPrefs,
   onSetNotificationPrefs,
-  onNotificationsOpened,
+  onMarkNotificationRead,
+  onMarkAllNotificationsRead,
 }: MainScreenProps): React.JSX.Element {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [keyBackupOpen, setKeyBackupOpen] = useState(false);
@@ -636,12 +641,12 @@ export function MainScreen({
     setResumeDraft(undefined);
     setComposerOpen(true);
   };
-  // Snapshot the live-derived list at open time (per the shared "no persisted log" contract) and
-  // clear the unread dot in the same gesture.
+  // Snapshot the live-derived list at open time (per the shared "no persisted log" contract).
+  // Opening the center does NOT mark anything read — the badge count clears per row tap or via
+  // the center's ✓✓ Mark-all-read (design behavior).
   const openNotifications = (): void => {
     setNotifItems(onGetNotifications?.() ?? []);
     setNotifOpen(true);
-    onNotificationsOpened?.();
   };
   const resume = (d: Draft): void => {
     setDraftsOpen(false);
@@ -1000,14 +1005,17 @@ export function MainScreen({
     setTimeSel(ALL_TIME);
   }, []);
   // `showTimeFrame` is off for the channel/people *list* search (rows have no single timestamp to
-  // filter on); it's on for post/message searches (feed, open channel, open group).
+  // filter on); it's on for post/message searches (feed, open channel, open group). `embedded`
+  // renders the bar as the header row's content (the expanding-search takeover) rather than as a
+  // standalone hairline-bottomed row (the sub-screens' below-header placement).
   const openTimeSheet = useCallback(() => setTimeSheetOpen(true), []);
-  const renderSearchBar = (placeholder: string, showTimeFrame = true): React.JSX.Element => (
+  const renderSearchBar = (placeholder: string, showTimeFrame = true, embedded = false): React.JSX.Element => (
     // Keyed on searchActive so a fresh open re-seeds the leaf's draft from the (empty) committed query.
     <SearchBar
       key={searchActive ? 'open' : 'closed'}
       placeholder={placeholder}
       showTimeFrame={showTimeFrame}
+      embedded={embedded}
       initialQuery={searchQuery}
       timeSel={timeSel}
       onCommit={setSearchQuery}
@@ -1531,49 +1539,67 @@ export function MainScreen({
     <SafeAreaView style={styles.root} onTouchStart={handleTouchStart}>
       {!onSubScreen && (
         <View style={styles.header}>
-          <Pressable onPress={() => setSettingsOpen(true)} hitSlop={8}>
-            <Text style={styles.stiqTitle}>
-              Stiq<Text style={styles.stiqDot}>.</Text>
-            </Text>
-          </Pressable>
-          <View style={styles.headerActions}>
-            {(tab === 'feed' || tab === 'channels') && (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Notifications"
-                style={styles.headerIconBtn}
-                hitSlop={8}
-                onPress={openNotifications}>
-                <View>
-                  <Icon name="🔔" size={17}/>
-                  {notifUnread && <View style={styles.notifDot} />}
-                </View>
+          {searchActive ? (
+            // Expanding search (design): the bar takes over the whole header row — wordmark,
+            // icons, and avatar collapse; Cancel restores them. renderSearchBar keys on
+            // searchActive so each open re-seeds + replays the 0.18s entrance.
+            renderSearchBar(
+              tab === 'feed' ? 'Search posts, tags, people…' : 'Search channels and people…',
+              tab === 'feed',
+              true,
+            )
+          ) : (
+            <>
+              <Pressable onPress={() => setSettingsOpen(true)} hitSlop={8}>
+                <Text style={styles.stiqTitle}>
+                  Stiq<Text style={styles.stiqDot}>.</Text>
+                </Text>
               </Pressable>
-            )}
-            {searchAvailable && (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Search"
-                style={styles.headerIconBtn}
-                hitSlop={8}
-                onPress={() => setSearchActive(true)}>
-                <View><Icon name="🔍" size={17}/></View>
-              </Pressable>
-            )}
-            {currentUserPubkey && (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Your identity"
-                hitSlop={8}
-                onPress={openMyProfile}>
-                <GradientAvatar
-                  gradient={myGradient}
-                  seed={safeNpubEncode(currentUserPubkey)}
-                  size={30}
-                />
-              </Pressable>
-            )}
-          </View>
+              <View style={styles.headerActions}>
+                {searchAvailable && (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Search"
+                    style={styles.headerIconBtn}
+                    hitSlop={8}
+                    onPress={() => setSearchActive(true)}>
+                    <View><Icon name="🔍" size={17}/></View>
+                  </Pressable>
+                )}
+                {(tab === 'feed' || tab === 'channels') && (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Notifications"
+                    style={styles.headerIconBtn}
+                    hitSlop={8}
+                    onPress={openNotifications}>
+                    <View><Icon name="🔔" size={17}/></View>
+                    {notifUnreadCount > 0 && (
+                      <View style={styles.nbadge}>
+                        <Text style={styles.nbadgeText}>
+                          {notifUnreadCount > 99 ? '99+' : notifUnreadCount}
+                        </Text>
+                      </View>
+                    )}
+                  </Pressable>
+                )}
+                {currentUserPubkey && (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Your identity"
+                    hitSlop={8}
+                    style={styles.meAvatar}
+                    onPress={openMyProfile}>
+                    <GradientAvatar
+                      gradient={myGradient}
+                      seed={safeNpubEncode(currentUserPubkey)}
+                      size={30}
+                    />
+                  </Pressable>
+                )}
+              </View>
+            </>
+          )}
         </View>
       )}
       {settingsMounted.current && <SettingsScreen
@@ -1636,6 +1662,8 @@ export function MainScreen({
             navigateToNotification(target);
             setNotifOpen(false);
           }}
+          onMarkRead={id => onMarkNotificationRead?.(id)}
+          onMarkAllRead={() => onMarkAllNotificationsRead?.()}
           channels={channels}
           subscribedChannelIds={subscribedChannelIds ?? []}
           inboxPeers={inbox.map(c => c.peer)}
@@ -1752,8 +1780,7 @@ export function MainScreen({
             so we must NOT hide it — keeping it laid out preserves the native scroll position and lets
             scrollToIndex re-centre the just-read post on Back. */}
         <View style={styles.flex}>
-          {/* Search bar — shown when active (shared across every surface) */}
-          {searchActive && renderSearchBar('Search posts…')}
+          {/* The search bar itself lives in the header row while active (expanding search). */}
 
           {/* Redesigned "Quiet" sort + tags bar — kept visible AND fully functional while the
               search bar is open (its chips stay tappable on the first touch over the keyboard).
@@ -2229,8 +2256,8 @@ export function MainScreen({
             </View>
           </View>
 
-          {/* Search bar — filters the list by channel / group / person name */}
-          {searchActive && renderSearchBar('Search channels and people…', false)}
+          {/* While searching, the bar lives in the header row (expanding search) and this list
+              filters live by channel / group / person name below it. */}
 
           {/* Unified channel+DM list */}
           <ChannelList
@@ -2977,16 +3004,21 @@ function TabButton({
   );
 }
 
-// ── SearchBar ──────────────────────────────────────────────────────────────────
+// ── SearchBar (design "Expanding search") ─────────────────────────────────────
+// Pill field (🔍 lead icon, border brightens on focus) + accent "Cancel" text button, entering at
+// 0.18s ease with opacity 0→1 + scaleX 0.94→1 per the design. `embedded` = the header-row takeover
+// variant (flex:1, no chrome of its own); standalone keeps a padded hairline-bottomed row for the
+// sub-screens (open channel / group / DM) whose search renders below their own headers.
+//
 // The search TextInput owns its own draft (finding #15): each keystroke re-renders ONLY this leaf,
 // not the whole 2700-line MainScreen. The committed query is pushed up debounced (~180ms), so the
 // expensive derived work at the root (arrangeFeed re-sort, ChannelList row rebuild, message
-// filtering) runs a few times per second instead of once per keystroke. Behaviour/appearance are
-// unchanged — same markup, same live filtering, just coalesced.
+// filtering) runs a few times per second instead of once per keystroke.
 const SEARCH_DEBOUNCE_MS = 180;
 function SearchBar({
   placeholder,
   showTimeFrame,
+  embedded = false,
   initialQuery,
   timeSel,
   onCommit,
@@ -2995,6 +3027,8 @@ function SearchBar({
 }: {
   placeholder: string;
   showTimeFrame: boolean;
+  /** Render as the header row's content (expanding-search takeover) instead of a standalone row. */
+  embedded?: boolean;
   /** Committed query at mount — seeds the local draft so re-opening search preserves any live term. */
   initialQuery: string;
   timeSel: TimeSelection;
@@ -3003,9 +3037,15 @@ function SearchBar({
   onCancel: () => void;
 }): React.JSX.Element {
   const [draft, setDraft] = useState(initialQuery);
+  const [focused, setFocused] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const onCommitRef = useRef(onCommit);
   onCommitRef.current = onCommit;
+  // Entrance: 0.18s ease, opacity 0→1 + scaleX 0.94→1 (design .searchbar sExpand keyframes).
+  const entrance = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    Animated.timing(entrance, {toValue: 1, duration: 180, easing: Easing.ease, useNativeDriver: true}).start();
+  }, [entrance]);
   useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, []);
   const change = (v: string): void => {
     setDraft(v);
@@ -3015,22 +3055,34 @@ function SearchBar({
     timer.current = setTimeout(() => onCommitRef.current(v), SEARCH_DEBOUNCE_MS);
   };
   return (
-    <View style={styles.searchBar}>
-      <TextInput
-        style={styles.searchInput}
-        placeholder={placeholder}
-        placeholderTextColor={colors.textMuted}
-        value={draft}
-        onChangeText={change}
-        autoFocus
-        returnKeyType="search"
-        onSubmitEditing={() => { if (timer.current) clearTimeout(timer.current); onCommitRef.current(draft); }}
-      />
+    <Animated.View
+      style={[
+        embedded ? styles.searchRowEmbedded : styles.searchBar,
+        {
+          opacity: entrance,
+          transform: [{scaleX: entrance.interpolate({inputRange: [0, 1], outputRange: [0.94, 1]})}],
+        },
+      ]}>
+      <View style={[styles.sfield, focused && styles.sfieldFocused]}>
+        <Icon name="🔍" size={13} />
+        <TextInput
+          style={styles.sinput}
+          placeholder={placeholder}
+          placeholderTextColor={colors.textMuted}
+          value={draft}
+          onChangeText={change}
+          onFocus={() => setFocused(true)}
+          onBlur={() => setFocused(false)}
+          autoFocus
+          returnKeyType="search"
+          onSubmitEditing={() => { if (timer.current) clearTimeout(timer.current); onCommitRef.current(draft); }}
+        />
+      </View>
       {showTimeFrame && <SearchTimeButton selection={timeSel} onPress={onOpenTimeSheet} />}
-      <Pressable style={styles.searchClose} onPress={onCancel} hitSlop={8} accessibilityLabel="cancel-search">
-        <Text style={styles.searchCloseText}>✕</Text>
+      <Pressable onPress={onCancel} hitSlop={8} accessibilityLabel="cancel-search">
+        <Text style={styles.sCancel}>Cancel</Text>
       </Pressable>
-    </View>
+    </Animated.View>
   );
 }
 
@@ -3068,15 +3120,22 @@ const styles = StyleSheet.create({
   // Animated chrome wrapper
   chromeWrapper: {overflow: 'hidden'},
 
-  // Header actions (search + avatar) — design .topbar .actions
-  headerActions: {flexDirection: 'row', alignItems: 'center', gap: 6},
+  // Header actions (search + bell + avatar) — design .topbar .actions (gap 2, avatar +4 left)
+  headerActions: {flexDirection: 'row', alignItems: 'center', gap: 2},
   headerIconBtn: {width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center'},
-  // Bell unread indicator — a simple dot (no count, per product lock).
-  notifDot: {
-    position: 'absolute', top: -1, right: -1,
-    width: 8, height: 8, borderRadius: 4,
+  meAvatar: {marginLeft: 4},
+  // Bell unread badge — design .nbadge: 15px pill, accent bg, 9.5px bold count, 2px ring in the
+  // page bg (the CSS box-shadow ring becomes a 2px page-bg border, so the box grows to 19 and the
+  // offsets shift by 2 to keep the inner badge at the design's top-3/right-2 position).
+  nbadge: {
+    position: 'absolute', top: 1, right: 0,
+    minWidth: 19, height: 19, borderRadius: 9.5,
+    paddingHorizontal: 3.5,
     backgroundColor: colors.accent,
+    borderWidth: 2, borderColor: colors.bg,
+    alignItems: 'center', justifyContent: 'center',
   },
+  nbadgeText: {fontSize: 9.5, fontWeight: '700', color: colors.onAccent, lineHeight: 12},
 
   // ── Redesigned "Quiet" sort + tags bar (design handoff · Direction A) ──
   // Sort = plain text with a 2px accent underline on the active mode (echoes the tab underline);
@@ -3108,35 +3167,42 @@ const styles = StyleSheet.create({
   },
   ctext: {flex: 1, fontSize: 14.5, color: colors.textMuted, fontWeight: '400'},
 
+  // ── Expanding search (design .searchbar / .sfield / .s-cancel) ──
+  // Standalone row (sub-screens: open channel / group / DM search below their own headers).
   searchBar: {
     flexDirection: 'row',
     alignItems: 'center',
+    gap: 8,
     paddingHorizontal: space.md,
     paddingVertical: space.sm,
-    gap: space.sm,
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
   },
-  searchInput: {
+  // Header-row takeover: fills the space the wordmark + actions vacate.
+  searchRowEmbedded: {flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8, minWidth: 0},
+  sfield: {
     flex: 1,
+    minWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
     backgroundColor: colors.surface,
-    borderRadius: radius.md,
-    paddingHorizontal: space.md,
-    paddingVertical: space.sm,
-    color: colors.textPrimary,
-    fontSize: typeScale.body,
     borderWidth: 1,
-    borderColor: colors.borderLight,
+    borderColor: colors.border,
+    borderRadius: radius.pill,
+    paddingHorizontal: 13,
+    paddingVertical: 7,
+  },
+  sfieldFocused: {borderColor: colors.borderLight},
+  sinput: {
+    flex: 1,
+    minWidth: 0,
+    padding: 0,
+    color: colors.textPrimary,
+    fontSize: 14.5,
     fontWeight: '400',
   },
-  searchClose: {
-    width: 30,
-    height: 30,
-    borderRadius: 15,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  searchCloseText: {color: colors.textSecondary, fontSize: 16, fontWeight: '500'},
+  sCancel: {color: colors.accent, fontSize: 14, fontWeight: '600'},
 
   // Thread / post page
   backBtn: {paddingHorizontal: space.md, paddingTop: 10, paddingBottom: 8},

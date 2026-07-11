@@ -327,40 +327,71 @@ describe('encodeNavTarget / decodeNavTarget', () => {
   });
 });
 
-describe('readState: notification-center lastOpened watermark', () => {
+describe('readState: notification-center per-item read state', () => {
   beforeEach(() => {
     mockStore = {};
     mockFailNextWrite = false;
     jest.resetModules();
   });
 
-  it('starts at 0 before anything is marked opened', async () => {
+  it('everything is unread before anything is marked', async () => {
     const readState = require('./readState');
-    await readState.ensureNotifOpenedLoaded();
-    expect(readState.notifLastOpened()).toBe(0);
+    await readState.ensureNotifReadLoaded();
+    expect(readState.isNotifRead('a', 100)).toBe(false);
   });
 
-  it('markNotifOpened advances the watermark and persists it', async () => {
+  it('markNotifRead marks a single id read and persists it', async () => {
     const readState = require('./readState');
-    await readState.markNotifOpened(100);
-    expect(readState.notifLastOpened()).toBe(100);
-    expect(mockStore['stiq.notif.opened']).toBe('100');
+    await readState.markNotifRead('a');
+    expect(readState.isNotifRead('a', 100)).toBe(true);
+    expect(readState.isNotifRead('b', 100)).toBe(false);
+    expect(JSON.parse(mockStore['stiq.notif.read']!)).toEqual({before: 0, ids: ['a']});
   });
 
-  it('markNotifOpened is monotonic — never moves backwards', async () => {
+  it('markAllNotifsRead reads everything at/before the watermark and persists it', async () => {
     const readState = require('./readState');
-    await readState.markNotifOpened(200);
-    await readState.markNotifOpened(150);
-    expect(readState.notifLastOpened()).toBe(200);
+    await readState.markNotifRead('a');
+    await readState.markAllNotifsRead(200);
+    expect(readState.isNotifRead('x', 200)).toBe(true);
+    expect(readState.isNotifRead('x', 201)).toBe(false);
+    expect(JSON.parse(mockStore['stiq.notif.read']!)).toEqual({before: 200, ids: []});
   });
 
-  it('reloads the persisted watermark on a fresh module instance', async () => {
+  it('markAllNotifsRead is monotonic — never moves backwards', async () => {
+    const readState = require('./readState');
+    await readState.markAllNotifsRead(200);
+    await readState.markAllNotifsRead(150);
+    expect(readState.isNotifRead('x', 180)).toBe(true);
+  });
+
+  it('reloads the persisted read state on a fresh module instance', async () => {
     let readState = require('./readState');
-    await readState.markNotifOpened(300);
+    await readState.markAllNotifsRead(300);
+    await readState.markNotifRead('later');
 
     jest.resetModules();
     readState = require('./readState');
-    await readState.ensureNotifOpenedLoaded();
-    expect(readState.notifLastOpened()).toBe(300);
+    await readState.ensureNotifReadLoaded();
+    expect(readState.isNotifRead('x', 300)).toBe(true);
+    expect(readState.isNotifRead('later', 999)).toBe(true);
+    expect(readState.isNotifRead('other', 999)).toBe(false);
+  });
+
+  it('migrates the legacy lastOpened watermark into allBefore', async () => {
+    mockStore['stiq.notif.opened'] = '500';
+    const readState = require('./readState');
+    await readState.ensureNotifReadLoaded();
+    expect(readState.isNotifRead('x', 500)).toBe(true);
+    expect(readState.isNotifRead('x', 501)).toBe(false);
+  });
+
+  it('prunes the read-id set FIFO past its cap', async () => {
+    const readState = require('./readState');
+    for (let i = 0; i < 305; i++) {
+      await readState.markNotifRead(`id${i}`);
+    }
+    expect(readState.isNotifRead('id0', 999)).toBe(false); // pruned
+    expect(readState.isNotifRead('id304', 999)).toBe(true);
+    expect(JSON.parse(mockStore['stiq.notif.read']!).ids).toHaveLength(300);
   });
 });
