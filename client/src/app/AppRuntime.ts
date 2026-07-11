@@ -1065,6 +1065,21 @@ export class AppRuntime {
   private static readonly FEED_KINDS: readonly number[] = FEED_STORE_READ_KINDS;
 
   /**
+   * Structural feed buckets to pre-warm while the app sits LOCKED (see schedulePrewarmWhileLocked) —
+   * everything the first post-unlock buildFeed reads EXCEPT kind-7 reactions. Reactions are the
+   * largest bucket and are skipped by the posts-first build anyway (the lazy score pass warms them
+   * after unlock), so pre-warming them would spend the most JS-thread time for the least first-paint
+   * benefit.
+   */
+  private static readonly PREWARM_KINDS: readonly number[] = FEED_STORE_READ_KINDS.filter(
+    k => k !== Kind.Reaction,
+  );
+
+  /** Delay before the locked-window pre-warm fires: behind first lock-screen paint, ahead of a human
+   *  PIN entry. Erring short is safe — a faster-than-this unlock just pays the parse as it does today. */
+  private static readonly PREWARM_DELAY_MS = 400;
+
+  /**
    * Kinds getProfile's memo (adversarial-review fix — see its doc comment) self-invalidates on:
    * FEED_KINDS (posts/ideaCount/moderation, exactly what visibleFeed/ideaCountFor read) PLUS the two
    * kinds buildProfile itself reads that FEED_KINDS omits — Metadata/kind-0 (legacy; nothing in this
@@ -1316,6 +1331,10 @@ export class AppRuntime {
     // buildFeed's own resolveAuthor calls stay exactly as correct on anything left unwarmed.
     this._attributionWarmupReady = this.warmColdStartAttribution().finally(() => this.scheduleDeferredHeavy());
     void this._attributionWarmupReady;
+    // While the user sits on the lock screen, warm the structural feed buckets so the first unlock is
+    // a fast warm-RAM rebuild instead of a cold SQLite SELECT+parse (post-PIN latency). Guarded to
+    // the enrolled+PIN+locked case; best-effort and lock-safe (warms buckets only — see the method).
+    this.schedulePrewarmWhileLocked();
   }
 
   /** Resolves once the cold-start attribution-cache warmup pass kicked off by `_doInit` has finished
@@ -1325,6 +1344,52 @@ export class AppRuntime {
   /** Await the in-flight (or last) cold-start attribution warmup kicked off by init(). */
   whenAttributionWarmupReady(): Promise<void> {
     return this._attributionWarmupReady;
+  }
+
+  /**
+   * While the app sits on the lock screen (enrolled + PIN on + locked), pre-warm the structural feed
+   * buckets so the FIRST post-unlock getSnapshot is a warm-RAM rebuild rather than a cold SQLite
+   * SELECT + JSON.parse of thousands of rows — a big slice of the "lag between entering the PIN and
+   * the feed appearing".
+   *
+   * ONE KIND PER MACROTASK, yielding between them: warming every structural kind in a SINGLE
+   * store.query() would parse up to thousands of rows per kind in one uninterrupted macrotask, and
+   * because it fires ~PREWARM_DELAY_MS after boot that block would land right as the user is tapping
+   * their PIN — freezing the keypad (the exact transient jank we're trying to kill). Spreading it one
+   * kind per macrotask keeps each parse short and lets queued key taps run in between. Each per-kind
+   * warm is a synchronous, atomic warmKind (via query), so there is no mid-warm delete race.
+   * (Chunking WITHIN a single very large kind is a possible further refinement, deferred until
+   * on-device profiling shows one bucket is still a frame-buster — it needs a yielding store-level
+   * warm with a delete-race guard.)
+   *
+   * SAFE while locked: store.query() only warms the in-RAM event mirror (warmKind = SELECT+parse),
+   * the SAME at-rest event category that ingest — which is NOT lock-gated — already reads/writes
+   * against the already-open, already-keyed SQLCipher DB. It builds NO FeedItems, decrypts NO DM gift
+   * wraps, and emits NOTHING, so it cannot lift the lock's render gate (getSnapshot stays lock-gated,
+   * returning the idle snapshot) and reveals nothing on screen. kind-7 is intentionally excluded (see
+   * PREWARM_KINDS). A duress wipe's store.clear() already purges these warmed buckets (it clears the
+   * _warm set), so no duress-specific handling is needed — the pre-warm is also PIN-agnostic (it runs
+   * before any PIN is entered), so it adds no real-vs-duress timing tell.
+   */
+  private schedulePrewarmWhileLocked(): void {
+    if (!this.enrolled || !this.pinEnabled) return; // no lock screen → the real unlock build warms it
+    if (this.autolock.getState() !== 'locked') return; // first-run / PIN-off lands unlocked
+    const kinds = [...AppRuntime.PREWARM_KINDS];
+    let i = 0;
+    const warmNext = (): void => {
+      // Bail the moment the user unlocks — the real build then warms whatever's left (no regression).
+      if (this.autolock.getState() !== 'locked' || i >= kinds.length) return;
+      const k = kinds[i++]!;
+      try {
+        this.deps.store.query({kinds: [k]});
+      } catch {
+        // Best-effort: a failed warm just means the post-unlock build pays that kind's parse as today.
+      }
+      const next = setTimeout(warmNext, 0); // yield so a key tap can run before the next bucket
+      (next as unknown as {unref?: () => void}).unref?.();
+    };
+    const t0 = setTimeout(warmNext, AppRuntime.PREWARM_DELAY_MS);
+    (t0 as unknown as {unref?: () => void}).unref?.();
   }
 
   /**
@@ -2978,13 +3043,13 @@ export class AppRuntime {
         // this entry and re-emit scored — so a cache hit here never leaves scores permanently at 0.
         return c.feed;
       }
-      const feed = buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients, overlay, autoCfg, opts);
+      const feed = buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients, overlay, autoCfg, opts, this._ownPostOrder);
       this._feedCache = {feedVer, moderatorsKey, myPubkey: this.myPubkey, autoKey, identityVersion, feed};
       if (skipScores) this.scheduleScorePass();
       return feed;
     }
     // Fallback: versionOf unavailable — always recompute.
-    const feed = buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients, overlay, autoCfg, opts);
+    const feed = buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients, overlay, autoCfg, opts, this._ownPostOrder);
     if (skipScores) this.scheduleScorePass();
     return feed;
   }
@@ -5933,8 +5998,14 @@ export class AppRuntime {
       void this.flushSentMessages();
       void this.flushFailedWraps();
       void this.saveDmReactions();
+      this.emit();
+    } else if (outcome !== 'unlocked') {
+      // A plain 'unlocked' already emitted via autolock.unlock() → onChange (which also lifted
+      // _deferHeavy and ran the first heavy build), so emitting again here would just re-run a full
+      // getSnapshot on the post-PIN hot path. 'rejected' (and a wiped-without-identity edge) still
+      // want a refresh; LockScreen's shake is driven by local state, not this emit.
+      this.emit();
     }
-    this.emit();
     return outcome;
   }
 
@@ -6613,6 +6684,35 @@ export class AppRuntime {
     return `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   }
 
+  /** Monotonic ceiling for own-post publish instants so two posts in the same ms still order. */
+  private _lastOwnPostMs = 0;
+  /**
+   * LOCAL-ONLY, session-only map: (placeholder or real) event id → the true local instant (ms) the
+   * viewer published one of their OWN posts. Fed to buildFeed → FeedItem.sortAt so the feed renders
+   * your own rapid posts in the order you made them, even though each post's WIRE created_at is
+   * bucket-fuzzed (blindPost.fuzzBlindCreatedAt, audit #48) and can therefore invert for posts made
+   * seconds apart. This is derived purely from Date.now() and is NEVER written onto an event, sent to
+   * a relay, or persisted — so the timing-correlation defense on the wire is fully intact.
+   */
+  private readonly _ownPostOrder = new Map<string, number>();
+
+  /**
+   * Record the true local publish order of one of OUR OWN posts, keyed by `id` (the compose
+   * placeholder id at compose time; transferred onto the real event id when it signs). Strictly
+   * monotonic — even two posts in the same millisecond get distinct, increasing keys — so a rapid
+   * burst never ties. Bounded to the most recent 512 own posts (older entries fall back to createdAt,
+   * cosmetically irrelevant by then).
+   */
+  private recordOwnPostOrder(id: string): void {
+    const ms = Math.max(this._lastOwnPostMs + 1, Date.now());
+    this._lastOwnPostMs = ms;
+    this._ownPostOrder.set(id, ms);
+    if (this._ownPostOrder.size > 512) {
+      const oldest = this._ownPostOrder.keys().next().value;
+      if (oldest !== undefined) this._ownPostOrder.delete(oldest);
+    }
+  }
+
   /**
    * Render an optimistic placeholder Event from an unsigned template so the feed shows the write
    * INSTANTLY — before the (possibly seconds-long, Tor-bound) blind draw+sign. Authored by my pubkey
@@ -6736,6 +6836,10 @@ export class AppRuntime {
       cid: this.activeCid,
       slotId: this.activeSlotId,
     };
+    // Capture the true local publish order NOW (before the seconds-long Tor draw) so the optimistic
+    // placeholder — and the real event it becomes — sort by when you actually posted, not by the
+    // bucket-fuzzed wire created_at. Local-only; see recordOwnPostOrder / _ownPostOrder.
+    this.recordOwnPostOrder(intent.id);
     this.renderPlaceholder(intent.id, unsigned);
     await this.signPostPlaceholder(intent);
   }
@@ -6775,6 +6879,13 @@ export class AppRuntime {
       // ordering the optimistic tests rely on.
       this.discardPlaceholder(intent.id);
       this.removeRecoveryIntent(intent.id);
+      // Carry the placeholder's local publish-order key onto the REAL event id so the placeholder→real
+      // swap keeps the SAME sort position — no downward jump when the fuzzed created_at lands.
+      const seq = this._ownPostOrder.get(intent.id);
+      if (seq !== undefined) {
+        this._ownPostOrder.set(event.id, seq);
+        this._ownPostOrder.delete(intent.id);
+      }
       await this.publishOptimistic(event);
       this.accountPictures(intent.content);
       await this.persistPendingCompose();

@@ -74,6 +74,43 @@ describe('feed sorting', () => {
   });
 });
 
+describe('own-post local order (sortAt) — audit #48 fuzz workaround', () => {
+  const now = 1_000_000;
+
+  it('New: an own post sorts by sortAt even when its wire createdAt is inverted', () => {
+    // Two of MY posts made seconds apart. The wire createdAt is bucket-fuzzed and inverted here: the
+    // LATER post ('second') drew a SMALLER created_at than the earlier one. sortAt records the true
+    // local publish order, so 'second' still sorts on top.
+    const first = {...item('first', 500, 0), sortAt: 1000};
+    const second = {...item('second', 400, 0), sortAt: 2000}; // later, yet smaller createdAt
+    expect(sortFeed([first, second], 'new', now).map(i => i.id)).toEqual(['second', 'first']);
+    // Sanity: WITHOUT sortAt (i.e. another author), the inverted createdAt would put 'first' on top.
+    expect(sortFeed([item('first', 500, 0), item('second', 400, 0)], 'new', now).map(i => i.id)).toEqual([
+      'first',
+      'second',
+    ]);
+  });
+
+  it('New: sortAt (own just-made post) outranks a non-own post with a larger createdAt', () => {
+    const mine = {...item('mine', 100, 0), sortAt: now}; // fuzzed OLD createdAt, but published NOW
+    const theirs = item('theirs', 900, 0); // larger createdAt, no sortAt
+    expect(sortFeed([mine, theirs], 'new', now).map(i => i.id)).toEqual(['mine', 'theirs']);
+  });
+
+  it('New: equal effective timestamps get a deterministic, input-order-independent id tie-break', () => {
+    const x = item('aaa', 100, 0);
+    const y = item('zzz', 100, 0);
+    expect(sortFeed([x, y], 'new', now).map(i => i.id)).toEqual(['zzz', 'aaa']);
+    expect(sortFeed([y, x], 'new', now).map(i => i.id)).toEqual(['zzz', 'aaa']); // input order irrelevant
+  });
+
+  it('Top: among equal scores, sortAt (then id) breaks the tie', () => {
+    const p = {...item('p', 400, 5), sortAt: 2000};
+    const q = {...item('q', 500, 5), sortAt: 1000}; // larger createdAt but earlier local order
+    expect(sortFeed([p, q], 'top', now).map(i => i.id)).toEqual(['p', 'q']);
+  });
+});
+
 describe('Rising ranking config', () => {
   const now = 1_000_000;
 

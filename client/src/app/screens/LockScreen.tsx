@@ -71,6 +71,9 @@ export function LockScreen({onSubmitPin}: LockScreenProps): React.JSX.Element {
         busy={busy}
         length={ENROLLED_PIN_LENGTH}
         onComplete={submit}
+        // Start the (slow, KDF-backed) verify the instant the last digit lands so it overlaps the
+        // confirmation flash instead of adding ~200ms of dead time before unlock.
+        asyncComplete
         shakeSignal={shakeSignal}
       />
     </SafeAreaView>

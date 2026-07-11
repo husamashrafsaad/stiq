@@ -19,6 +19,7 @@ jest.mock('../config', () => ({
 }));
 
 import {AppRuntime} from './AppRuntime';
+import {sortFeed} from '../feed/sort';
 import {InMemorySecureStorage} from '../keys/keystore';
 import {InMemoryEventStore} from '../nostr/store';
 import {PUBLISH_TIMEOUT_MESSAGE} from '../nostr/RelayClient';
@@ -80,6 +81,58 @@ describe('optimistic writes', () => {
     // must not throw or resurrect an already-confirmed/removed outbox entry.
     expect(() => runtime.markEchoed(item!.id)).not.toThrow();
     expect(runtime.getSnapshot().sendStatus.get(item!.id)).toBe('confirmed');
+
+    runtime.dispose();
+  });
+
+  it('orders the viewer\'s own rapid posts newest-first via LOCAL order, and never leaks sortAt to the wire', async () => {
+    // Two posts made back-to-back. Each is signed as a blind post whose WIRE created_at is bucket-
+    // fuzzed (blindPost.fuzzBlindCreatedAt, audit #48) and can therefore INVERT for same-bucket posts.
+    // _ownPostOrder captures the true local publish order → FeedItem.sortAt so the 'new' sort still
+    // puts the latest on top, while the fuzzed wire timestamp is left completely untouched.
+    const published: Array<{created_at: number; hasSortAt: boolean}> = [];
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store: new InMemoryEventStore(),
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async event => {
+        published.push({created_at: event.created_at, hasSortAt: 'sortAt' in event});
+        return {accepted: true, message: 'ok'};
+      },
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+
+    await runtime.post('first post', []);
+    await runtime.post('second post', []);
+    await flush();
+
+    const items = runtime.getSnapshot().feed.items;
+    const first = items.find(i => i.content === 'first post')!;
+    const second = items.find(i => i.content === 'second post')!;
+    expect(first).toBeDefined();
+    expect(second).toBeDefined();
+
+    // Local publish order is strictly monotonic: the later post's sortAt is greater, independent of
+    // how the fuzzed wire created_at landed.
+    expect(first.sortAt).toBeDefined();
+    expect(second.sortAt).toBeDefined();
+    expect(second.sortAt!).toBeGreaterThan(first.sortAt!);
+
+    // So even if we FORCE the wire created_at to invert (the exact case the fuzz can produce), the
+    // 'new' sort still renders the latest post on top.
+    const invertedWire = [
+      {...first, createdAt: 2000},
+      {...second, createdAt: 1000}, // later post, yet SMALLER wire created_at
+    ];
+    expect(sortFeed(invertedWire, 'new').map(i => i.content)).toEqual(['second post', 'first post']);
+
+    // Wire-safety / linkability invariant: sortAt is a render-model field ONLY — it must NEVER ride
+    // onto a published event, and the fuzz on the emitted created_at is untouched (≤ now).
+    expect(published.length).toBeGreaterThanOrEqual(2);
+    expect(published.every(p => p.hasSortAt === false)).toBe(true);
 
     runtime.dispose();
   });

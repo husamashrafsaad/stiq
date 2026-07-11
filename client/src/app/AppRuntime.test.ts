@@ -230,6 +230,55 @@ describe('AppRuntime lifecycle', () => {
     rt2.dispose();
   });
 
+  // ── Post-PIN latency: pre-warm structural buckets while LOCKED, one kind per macrotask ──────────
+  it('pre-warms the structural feed buckets one kind per macrotask while locked (not one big blocking query)', async () => {
+    const secure = new InMemorySecureStorage();
+    const store = new InMemoryEventStore(); // shared across "relaunch" — stands in for the persisted cache
+    const mk = () =>
+      new AppRuntime({secureStorage: secure, store, hash: identityHash, autoLockMs: 60_000, publish: async () => ({accepted: true, message: 'ok'})});
+
+    // Session 1: enroll and keep the PIN screen ON, so the relaunch lands genuinely locked. Persist
+    // pinEnabled=true EXPLICITLY — a prior test in this file disables it and the AsyncStorage mock
+    // persists across tests, so the default would otherwise leak through as 'false'.
+    const rt1 = mk();
+    await rt1.init();
+    await rt1.completeEnrollment(await makeSession(), '1234', '9999');
+    await rt1.setPinEnabled(true);
+    store.save(finalizeEvent({kind: Kind.Post, created_at: 900, tags: [], content: 'cached'}, generateSecretKey()));
+    rt1.dispose();
+
+    // Session 2 (relaunch): enrolled + PIN on → lands LOCKED → schedulePrewarmWhileLocked fires.
+    const rt2 = mk();
+    await rt2.init();
+    expect(rt2.getSnapshot().lock).toBe('locked'); // precondition: the pre-warm only runs while locked
+    expect(rt2.getSnapshot().feed.items).toEqual([]); // locked → nothing built yet
+    const querySpy = jest.spyOn(store, 'query');
+
+    // Drain the deferred timers: the pre-warm queries ONE structural kind per macrotask.
+    await jest.runAllTimersAsync();
+
+    const singleKindWarms = querySpy.mock.calls
+      .map(c => c[0]?.kinds)
+      .filter((k): k is number[] => Array.isArray(k) && k.length === 1)
+      .map(k => k[0]!);
+    // Every structural feed kind (FEED_STORE_READ_KINDS minus kind-7) was warmed individually…
+    expect(singleKindWarms).toEqual(expect.arrayContaining([1, 30023, 1068, 1222, 1111, 1018, 1984, 10000]));
+    // …kind-7 (the largest bucket) is intentionally excluded from the pre-warm…
+    expect(singleKindWarms).not.toContain(7);
+    // …and the pre-warm never batches every kind into one blocking query while locked.
+    expect(querySpy.mock.calls.every(c => (c[0]?.kinds?.length ?? 1) === 1)).toBe(true);
+    // Still locked → the feed is still withheld (pre-warm only warms buckets, builds nothing).
+    expect(rt2.getSnapshot().feed.items).toEqual([]);
+
+    querySpy.mockRestore();
+    rt2.dispose();
+    // This file has NO per-test AsyncStorage reset, so the persisted pinEnabled flag leaks between
+    // tests; the rest of the file implicitly relies on it being 'off' (autolock disabled, so their
+    // runOnlyPendingTimers() drains don't lock the app). Restore that shared 'off' state after this
+    // test — which deliberately turned it on — so we don't destabilise later tests.
+    await AsyncStorage.setItem('stiq.lock.pinEnabled', 'false');
+  });
+
   it('wipeAllData clears the vault, community key, every key-ring slot, and legacy pre-silo secrets (findings #8/#10/#18)', async () => {
     const secure = new InMemorySecureStorage();
     const runtime = newRuntime(secure);

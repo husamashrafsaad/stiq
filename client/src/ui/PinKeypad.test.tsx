@@ -3,7 +3,9 @@
  *
  * Covers:
  *   - clamps input at `length` and auto-completes (after the flash delay), then self-clears.
- *   - a backspace that races the auto-complete delay cancels it (no stale completion).
+ *   - a backspace that races the auto-complete delay cancels it (no stale completion) — sync mode.
+ *   - `asyncComplete` fires onComplete the instant the last digit lands (so a slow verify overlaps the
+ *     flash instead of waiting behind it), and a post-entry backspace is then a no-op.
  *   - `busy` ignores new digit presses (defense in depth alongside the caller's own submit guard)
  *     but never touches a key's `disabled` prop — the whole point of the responsiveness fix.
  *   - `shakeSignal` only re-plays on a genuine CHANGE, never on mount with a nonzero initial value.
@@ -118,6 +120,54 @@ describe('PinKeypad', () => {
     });
 
     expect(onComplete).not.toHaveBeenCalled();
+
+    act(() => {
+      tree!.unmount();
+    });
+  });
+
+  it('asyncComplete fires onComplete immediately on the last digit (overlapping the flash), then clears', () => {
+    jest.useFakeTimers();
+    const onComplete = jest.fn();
+    let tree: renderer.ReactTestRenderer | undefined;
+    act(() => {
+      tree = renderer.create(<PinKeypad title="" length={4} onComplete={onComplete} asyncComplete />);
+    });
+
+    typeDigits(tree!, '1234');
+    // Fired SYNCHRONOUSLY on the 4th digit — no need to run the flash timer first. This is the ~200ms
+    // unlock saving: the KDF verify starts immediately instead of behind the cosmetic flash.
+    expect(onComplete).toHaveBeenCalledTimes(1);
+    expect(onComplete).toHaveBeenCalledWith('1234');
+
+    // The remaining timer only clears the (cosmetic) dots; it must NOT fire onComplete a second time.
+    act(() => {
+      jest.runAllTimers();
+    });
+    expect(onComplete).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+
+    act(() => {
+      tree!.unmount();
+    });
+  });
+
+  it('asyncComplete: a backspace after a full entry is a no-op (never slices a submitted PIN)', () => {
+    jest.useFakeTimers();
+    const onComplete = jest.fn();
+    let tree: renderer.ReactTestRenderer | undefined;
+    act(() => {
+      tree = renderer.create(<PinKeypad title="" length={4} onComplete={onComplete} asyncComplete />);
+    });
+
+    typeDigits(tree!, '1234'); // onComplete already fired — the verify is in flight
+    expect(onComplete).toHaveBeenCalledTimes(1);
+    press(tree!, '⌫'); // must NOT cancel/slice the already-submitted entry
+    act(() => {
+      jest.runAllTimers();
+    });
+    expect(onComplete).toHaveBeenCalledTimes(1);
+    expect(onComplete).toHaveBeenLastCalledWith('1234');
 
     act(() => {
       tree!.unmount();

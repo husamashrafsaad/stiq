@@ -47,6 +47,15 @@ export interface FeedItem {
   content: string;
   tags: string[];
   createdAt: number;
+  /**
+   * LOCAL-ONLY sort key for the viewer's OWN posts (ms since epoch, captured at publish). The wire
+   * `created_at` is bucket-fuzzed for timing-correlation resistance (blindPost.fuzzBlindCreatedAt,
+   * audit #48), so two of your own posts made seconds apart can draw INVERTED created_at values and
+   * sort out of order. `sortAt` records their true local publish order and is used ONLY by sortFeed.
+   * It is never signed, sent, or persisted, and is `undefined` for every other author (→ sort falls
+   * back to `createdAt`). See AppRuntime._ownPostOrder.
+   */
+  sortAt?: number;
   /** Aggregated vote score (Step 13). 0 when built without a store. */
   score: number;
   /** The viewer's current vote on this post, if any. Drives the highlighted arrow + retraction. */
@@ -151,6 +160,8 @@ export function toFeedItem(
   voteTimestamps?: number[],
   authorName?: string,
   authorGradient?: GradientSpec,
+  /** Local-only publish-order key for one of the viewer's own posts (see FeedItem.sortAt). */
+  sortAt?: number,
 ): FeedItem {
   // For a blind post the real author lives in the encrypted attribution, not event.pubkey (the
   // throwaway signer). resolveAuthorPubkey returns the real npub for a decrypted blind post and
@@ -190,6 +201,7 @@ export function toFeedItem(
     content: decodeNameHeader(viewEvent.content).text,
     tags: postTags(event),
     createdAt: event.created_at,
+    ...(sortAt !== undefined ? {sortAt} : {}),
     score,
     commentCount,
     myVote,
@@ -225,6 +237,14 @@ export function buildFeed(
    * identical either way; only the derived vote values differ.
    */
   opts?: {skipScores?: boolean},
+  /**
+   * LOCAL-ONLY map of the viewer's own post id → true local publish instant (ms). Populates each own
+   * post's `FeedItem.sortAt` so the feed renders your own rapid posts in the order you actually made
+   * them, despite the wire `created_at` being bucket-fuzzed (audit #48). Never touches the event; any
+   * id absent from the map (every other author, and your own posts from a prior session) falls back
+   * to `createdAt`. See AppRuntime._ownPostOrder.
+   */
+  ownOrder?: ReadonlyMap<string, number>,
 ): Feed {
   const skipScores = opts?.skipScores === true;
   const {visible, moderationLog} = buildModeratedFeed(store, npubs, autoCfg);
@@ -308,17 +328,22 @@ export function buildFeed(
       // re-tag (or its reversal back to the author's label) re-renders this card.
       const modLabel = modOverlay?.modLabels.get(post.id);
 
+      // Local-only publish-order key for the viewer's own posts (immutable per id). Undefined for
+      // every other author → the item sorts by createdAt as before.
+      const ownMs = ownOrder?.get(post.id);
+
       const gradKey = gradient ? `${gradient.type}${gradient.angle}${gradient.stops.join('')}` : '';
       // Lock state is part of the key so unlocking a sealed post's epoch (L→u) rebuilds its card.
       // The `skipScores` marker guarantees the scored follow-up pass rebuilds every item — even the
       // equal-up/down edge where `score` stays 0 but `voteTimestamps` must fill in for Rising sort.
-      const key = `${scored.score}|${commentCount ?? ''}|${myVote ?? ''}|${name ?? ''}|${gradKey}|${modLabel ?? ''}|${contentLockState(post)}${skipScores ? '|ns' : ''}`;
+      // `ownMs` is in the key so an own placeholder's key transfers cleanly onto the real event.
+      const key = `${scored.score}|${commentCount ?? ''}|${myVote ?? ''}|${name ?? ''}|${gradKey}|${modLabel ?? ''}|${contentLockState(post)}${skipScores ? '|ns' : ''}|${ownMs ?? ''}`;
       const cached = _itemCache.get(post.id);
       if (cached && cached.key === key) {
         return cached.item;
       }
 
-      const item = toFeedItem(post, scored.score, commentCount, myVote, scored.voteTimestamps, name, gradient);
+      const item = toFeedItem(post, scored.score, commentCount, myVote, scored.voteTimestamps, name, gradient, ownMs);
       if (modLabel) item.label = modLabel;
       _itemCache.set(post.id, {key, item});
       return item;

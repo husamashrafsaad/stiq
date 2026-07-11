@@ -86,12 +86,19 @@ export function sortFeed(
   ranking: RankingConfig = DEFAULT_RANKING,
 ): FeedItem[] {
   const sorted = items.slice();
+  // Effective recency key: the viewer's own posts carry a LOCAL-ONLY `sortAt` (true publish order in
+  // ms) because their wire `created_at` is bucket-fuzzed and can invert for rapid own posts (audit
+  // #48). Everyone else has sortAt undefined → falls back to createdAt. See FeedItem.sortAt.
+  const at = (i: FeedItem): number => i.sortAt ?? i.createdAt;
+  // Deterministic, stable tie-break for equal timestamps (event id is a globally-unique content hash),
+  // so the feed order is stable across rebuilds instead of depending on stable-sort array order.
+  const byId = (a: FeedItem, b: FeedItem): number => (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
   switch (mode) {
     case 'new':
-      sorted.sort((a, b) => b.createdAt - a.createdAt);
+      sorted.sort((a, b) => at(b) - at(a) || byId(a, b));
       break;
     case 'top':
-      sorted.sort((a, b) => b.score - a.score || b.createdAt - a.createdAt);
+      sorted.sort((a, b) => b.score - a.score || at(b) - at(a) || byId(a, b));
       break;
     case 'hot': {
       // Precompute each item's score once (O(N)) so the comparator does O(1) map lookups

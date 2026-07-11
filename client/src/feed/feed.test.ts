@@ -47,4 +47,31 @@ describe('feed view-model', () => {
     const items = [toFeedItem(post('A', 1, [['t', 'news']])), toFeedItem(post('B', 2))];
     expect(itemsWithTag(items, 'news').map(i => i.id)).toEqual(['A']);
   });
+
+  it('toFeedItem: a sortAt arg lands ONLY on the FeedItem, never on the source event (wire-safety)', () => {
+    const ev = post('A', 1);
+    const item = toFeedItem(ev, 0, undefined, undefined, undefined, undefined, undefined, 42);
+    expect(item.sortAt).toBe(42);
+    // The event that goes to the store/wire must be untouched — sortAt is a render-model field only.
+    expect('sortAt' in ev).toBe(false);
+    expect(ev.created_at).toBe(1);
+    // Omitting sortAt leaves it absent (other authors → the item falls back to createdAt).
+    expect(toFeedItem(post('B', 2)).sortAt).toBeUndefined();
+  });
+
+  it('buildFeed: ownOrder sets sortAt on the matching item only, leaving the events unchanged', () => {
+    const store = new InMemoryEventStore();
+    const a = post('A', 300);
+    const b = post('B', 200);
+    store.save(a);
+    store.save(b);
+    // Local-only own-post order: only 'A' is one of the viewer's own posts.
+    const ownOrder = new Map<string, number>([['A', 9999]]);
+    const feed = buildFeed(store, [], undefined, undefined, undefined, undefined, undefined, undefined, ownOrder);
+    expect(feed.items.find(i => i.id === 'A')!.sortAt).toBe(9999);
+    expect(feed.items.find(i => i.id === 'B')!.sortAt).toBeUndefined();
+    // Wire-safety invariant: the underlying events carry no sortAt after the build.
+    expect('sortAt' in a).toBe(false);
+    expect('sortAt' in b).toBe(false);
+  });
 });

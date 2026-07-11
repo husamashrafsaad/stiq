@@ -51,6 +51,15 @@ export interface PinKeypadProps {
    * debounce during the brief post-entry flash above.
    */
   busy?: boolean;
+  /**
+   * When the caller's `onComplete` does SLOW async work (LockScreen's PIN verify runs a deliberately
+   * slow KDF), set this so `onComplete` fires the INSTANT the final digit lands — the confirmation
+   * flash then overlaps the verify instead of adding ~200ms of dead time in front of it. The dots
+   * stay filled during the flash (unchanged confirmation UX); `busy` + the length guard still block a
+   * second entry. Leave false (default) for a synchronous handoff (onboarding's set→confirm), where
+   * the pad clears itself BEFORE calling onComplete so the next phase starts with empty dots.
+   */
+  asyncComplete?: boolean;
 }
 
 export function PinKeypad({
@@ -62,6 +71,7 @@ export function PinKeypad({
   onComplete,
   shakeSignal,
   busy = false,
+  asyncComplete = false,
 }: PinKeypadProps): React.JSX.Element {
   const [entry, setEntry] = useState('');
   const completeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -101,17 +111,34 @@ export function PinKeypad({
     const next = entry + digit;
     setEntry(next);
     if (next.length === length) {
-      completeTimer.current = setTimeout(() => {
-        completeTimer.current = null;
-        setEntry('');
+      if (asyncComplete) {
+        // Kick off the caller's (slow, async) verify NOW so it overlaps the flash; the timer below is
+        // purely cosmetic — it just clears the (still-filled) dots after the confirmation beat.
         onComplete(next);
-      }, COMPLETE_DELAY_MS);
+        completeTimer.current = setTimeout(() => {
+          completeTimer.current = null;
+          setEntry('');
+        }, COMPLETE_DELAY_MS);
+      } else {
+        // Synchronous handoff: show the confirmation flash, then clear the pad and hand off — so the
+        // next phase (onboarding set→confirm) starts with empty dots.
+        completeTimer.current = setTimeout(() => {
+          completeTimer.current = null;
+          setEntry('');
+          onComplete(next);
+        }, COMPLETE_DELAY_MS);
+      }
     }
   };
 
   const backspace = (): void => {
     if (busy) return;
     if (completeTimer.current) {
+      // A full-length entry is pending. In asyncComplete mode onComplete has ALREADY fired (the
+      // verify is in flight, the flash is now cosmetic) — a backspace must NOT slice the submitted
+      // entry, so it's a no-op. In sync mode the handoff hasn't happened yet, so a backspace still
+      // cancels the pending complete (pre-existing behavior).
+      if (asyncComplete) return;
       clearTimeout(completeTimer.current);
       completeTimer.current = null;
     }

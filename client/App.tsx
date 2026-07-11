@@ -70,7 +70,7 @@ import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, 
 // Signed in-app APK updates (T9, ship-dark behind APK_UPDATES). Fed the active community's join-code
 // update repo (up/uf/af/ua) resolved below; both entry points no-op with the flag off / native module
 // absent, so importing them is inert until a supported build with a repo-carrying community.
-import {checkForUpdate, downloadAndInstall, type UpdateInfo, type UpdateRepoConfig} from './src/update/updater';
+import {checkForUpdate, downloadAndInstall, type UpdateRepoConfig} from './src/update/updater';
 import {DEFAULT_TAG_POLICY, KIND_TAG_POLICY} from './src/feed/tagPolicy';
 import {DEFAULT_LABELS} from './src/feed/labels';
 import {DEFAULT_POST_RULES} from './src/feed/postRules';
@@ -90,6 +90,7 @@ import {RealBlindRsa} from './src/onboarding/realBlindRsa';
 import type {Community} from './src/onboarding/community';
 import {parseRelayCapabilities} from './src/nostr/capabilities';
 import {fetchFreshBridges} from './src/tor/bridgeFetch';
+import {createBootstrapCoalescer} from './src/tor/bootstrapCoalescer';
 import {
   BRIDGE_LADDER,
   DEFAULT_OBFS4_BRIDGES,
@@ -2279,8 +2280,10 @@ function App(): React.JSX.Element {
 
       // Live bootstrap percentage from the daemon (real PROGRESS=/SUMMARY= lines). Drives the
       // onboarding connect step's truthful progress bar. Long-lived: one subscription for the
-      // app's life, independent of individual connect attempts.
-      const unsubscribeBootstrap = manager.onBootstrap(p => {
+      // app's life, independent of individual connect attempts. The raw stream is a burst of lines;
+      // coalesce it (trailing-edge, force-flush on first line + 100%) so it doesn't re-render the
+      // whole App→AppShell tree on every tick during the connect window (#6 transient jank).
+      const bootstrapCoalescer = createBootstrapCoalescer<BootstrapProgress>(p => {
         setTorBootstrap(p);
         // T2: fold the live percent into the guided plain-language phase when a rung is in flight.
         // Guarded on the flag so torPhase is never touched (stays null) when GUIDED_AUTO_LADDER off.
@@ -2288,7 +2291,9 @@ function App(): React.JSX.Element {
           setTorPhase(describePhase(currentRung, 'bootstrapping', p.percent));
         }
       });
+      const unsubscribeBootstrap = manager.onBootstrap(p => bootstrapCoalescer.push(p));
       cleanups.push(unsubscribeBootstrap);
+      cleanups.push(() => bootstrapCoalescer.dispose());
 
       const unsubscribeTor = manager.onChange(state => {
         setConnection(state);
@@ -2301,6 +2306,7 @@ function App(): React.JSX.Element {
         // Clear the bootstrap bar when there's no live attempt to report on, so the connect
         // screen resets to zero rather than freezing on the last percent of a dead attempt.
         if (state === 'disconnected' || state === 'offline') {
+          bootstrapCoalescer.reset(); // drop any pending flush so a stale % can't flash back post-clear
           setTorBootstrap(null);
           // T2: mirror the reset for the guided phase. Guarded so flag-off never touches torPhase.
           if (GUIDED_AUTO_LADDER) {
