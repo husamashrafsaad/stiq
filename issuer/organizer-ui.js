@@ -2,7 +2,7 @@ var communityCode = '';
 var mods = [];
 var communityTags = [];
 var communityTagScopes = {}; // tag -> 'article' | 'note' (absent ⇒ 'all')
-var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'tokens', 'labels', 'postrules', 'pictures', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'ranking', 'guide', 'safebrowsing'];
+var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'tokens', 'labels', 'postrules', 'pictures', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'ranking', 'storage', 'guide', 'safebrowsing'];
 
 function switchTab(name) {
   var btns = document.querySelectorAll('#nav button');
@@ -24,6 +24,7 @@ function switchTab(name) {
   if (name === 'gov') loadGov();
   if (name === 'community-cfg') loadCommunity();
   if (name === 'ranking') loadRanking();
+  if (name === 'storage') loadStorage();
   if (name === 'guide') loadGuide();
   if (name === 'safebrowsing') loadSafeBrowsing();
 }
@@ -994,6 +995,29 @@ function publishRanking() {
   return publishConfig('/api/ranking', body, 'pub-ranking-btn', 'ranking-pub', 'ranking-err');
 }
 
+// ── Storage / retention (SQLite compaction caps) ─────────────────────────────────
+// The server re-sanitizes every field; the UI just seeds the inputs from the current policy and
+// posts the raw values. GET /api/storage returns the {reactionCap,timelineCap,maxAgeDays,
+// collapseReplaceable} object directly (no wrapper).
+
+async function loadStorage() {
+  var s = await (await fetch('/api/storage')).json();
+  document.getElementById('sto-rc').value = s.reactionCap != null ? s.reactionCap : 8000;
+  document.getElementById('sto-tc').value = s.timelineCap != null ? s.timelineCap : 3000;
+  document.getElementById('sto-ma').value = s.maxAgeDays != null ? s.maxAgeDays : 0;
+  document.getElementById('sto-cr').checked = s.collapseReplaceable !== false;
+}
+
+function publishStorage() {
+  var body = {
+    reactionCap: parseInt(document.getElementById('sto-rc').value, 10),
+    timelineCap: parseInt(document.getElementById('sto-tc').value, 10),
+    maxAgeDays: parseInt(document.getElementById('sto-ma').value, 10),
+    collapseReplaceable: document.getElementById('sto-cr').checked,
+  };
+  return publishConfig('/api/storage', body, 'pub-storage-btn', 'storage-pub', 'storage-err');
+}
+
 // ── Posting tokens (blind-posting quota) ─────────────────────────────────────────
 
 async function loadTokens() {
@@ -1092,6 +1116,7 @@ loadModLimits();
 loadGov();
 loadCommunity();
 loadRanking();
+loadStorage();
 loadGuide();
 loadSafeBrowsing();
 

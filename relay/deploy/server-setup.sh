@@ -186,12 +186,19 @@ STIQ_TORRC=/etc/tor/torrc.d/stiq-relay.conf
 mkdir -p /etc/tor/torrc.d
 chmod 755 /etc/tor/torrc.d
 
+# tor_has_pow_module() — HiddenServicePoWDefensesEnabled needs a tor built with the equix 'pow'
+# module; a tor without it refuses to start. The PoW lines are appended to this drop-in in step 6c
+# BELOW (after step 6b upgrades tor from the Tor Project repo), so the probe sees the CURRENT tor,
+# not the possibly-EOL distro tor present at this point.
+tor_has_pow_module() { tor --list-modules 2>/dev/null | grep -qiE '^pow:[[:space:]]*yes'; }
+
 cat > "$STIQ_TORRC" <<'TORCEOF'
 # stiq-relay hidden service — managed by server-setup.sh
 # onion:80 → stiq-relay loopback listener
 HiddenServiceDir /var/lib/tor/stiq-relay/
 HiddenServiceVersion 3
 HiddenServicePort 80 127.0.0.1:3334
+HiddenServiceNumIntroductionPoints 5
 
 # Intro-point DoS defenses
 HiddenServiceEnableIntroDoSDefense 1
@@ -265,6 +272,21 @@ fi
 rm -f /tmp/tor.asc
 
 # ---------------------------------------------------------------------------
+# 6c. Onion-service PoW defenses (gated on the now-current tor's equix module)
+# ---------------------------------------------------------------------------
+# Runs AFTER 6b upgraded tor, so tor_has_pow_module() reflects the CURRENT build. Append the three
+# HiddenServicePoW* lines to the relay drop-in only when the module is present; otherwise the onion
+# keeps IntroDoS-only defenses and still publishes. Queue params match relay/deploy/torrc and
+# deploy/stiq-up.sh (single source of truth: 250 / 2500). STIQ_RELAY_POW_DEFENSE=0 forces off.
+RELAY_POW_DEFENSE="${STIQ_RELAY_POW_DEFENSE:-1}"
+if [[ "$RELAY_POW_DEFENSE" == "1" ]] && tor_has_pow_module; then
+  echo "    onion PoW defense: ENABLED (equix pow module present)."
+  printf '%s' $'HiddenServicePoWDefensesEnabled 1\nHiddenServicePoWQueueRate 250\nHiddenServicePoWQueueBurst 2500\n' >> "$STIQ_TORRC"
+elif [[ "$RELAY_POW_DEFENSE" == "1" ]]; then
+  echo "    WARNING: tor lacks the equix 'pow' module; onion runs IntroDoS-only. Ensure tor came from the Tor Project apt repo." >&2
+fi
+
+# ---------------------------------------------------------------------------
 # 7. Enable automatic security updates
 # ---------------------------------------------------------------------------
 echo "==> Enabling unattended-upgrades..."
@@ -289,6 +311,14 @@ APTEOF
 # 8. Restart Tor and start relay
 # ---------------------------------------------------------------------------
 echo "==> Restarting Tor..."
+# Fail-safe: if the drop-in doesn't validate (e.g. a tor without the equix pow module despite the
+# probe), strip the HiddenServicePoW* lines and re-verify so tor still starts and the onion still
+# publishes rather than wedging on an unstartable config.
+if ! tor --verify-config >/dev/null 2>&1; then
+  echo "    WARNING: tor --verify-config failed after writing onion defenses; stripping HiddenServicePoW* lines and re-verifying." >&2
+  sed -i '/^HiddenServicePoW/d' "$STIQ_TORRC" 2>/dev/null || true
+  tor --verify-config >/dev/null 2>&1 || echo "    WARNING: tor --verify-config still failing after stripping PoW — check /etc/tor/torrc.d." >&2
+fi
 systemctl restart tor
 sleep 3
 

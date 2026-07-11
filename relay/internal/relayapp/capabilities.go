@@ -30,8 +30,15 @@ import (
 //	  "issuer_key_fingerprints": { "enroll": [<string>...], "posting": [...], "binding": [...] },
 //	  "issuer_keys": { "enroll": <string>, "posting": <string>, "read": <string> },
 //	  "allowed_kinds": [<int>...],
-//	  "reject_codes_version": <int>
+//	  "reject_codes_version": <int>,
+//	  "push": { "watcher": <string>, "ntfy": <string> }   // OPTIONAL; present only when configured
 //	}
+//
+// The optional "push" object advertises the T1 keyless push circuit (organizer-hosted pushwatcher +
+// self-hosted ntfy onions). It is emitted ONLY when at least one of cfg.PushWatcherOnion /
+// cfg.PushNtfyOnion is non-empty; when both are empty the key is omitted entirely, so a relay with
+// push unconfigured looks byte-identical to before. It is purely descriptive — a discovery hint for
+// the client — and changes no admission behaviour.
 func StiqCapabilities(cfg *config.Config) map[string]any {
 	// Effective enroll PoW: EnrollPoW when set, else the DM/PoWDifficulty fallback (mirrors
 	// Membership.enrollDifficulty). Effective DM PoW is PoWDifficulty (0 disables DMs).
@@ -47,7 +54,7 @@ func StiqCapabilities(cfg *config.Config) map[string]any {
 		allowed = config.DefaultAllowedKinds
 	}
 
-	return map[string]any{
+	m := map[string]any{
 		"schema_version": config.SchemaVersion,
 		"enforced": map[string]any{
 			"blind_required":          cfg.BlindRequired,
@@ -84,6 +91,18 @@ func StiqCapabilities(cfg *config.Config) map[string]any {
 		"allowed_kinds":        allowed,
 		"reject_codes_version": policy.RejectCodesVersion,
 	}
+
+	// Optional push discovery block: advertise the keyless watcher + ntfy onions ONLY when the
+	// operator has configured at least one. Omitting the key when both are empty keeps a push-off
+	// relay byte-identical to before. Purely descriptive — no admission change.
+	if cfg.PushWatcherOnion != "" || cfg.PushNtfyOnion != "" {
+		m["push"] = map[string]any{
+			"watcher": cfg.PushWatcherOnion,
+			"ntfy":    cfg.PushNtfyOnion,
+		}
+	}
+
+	return m
 }
 
 // keyFingerprints returns a "sha256:<hex>" fingerprint per PEM-encoded issuer key. The hash is over

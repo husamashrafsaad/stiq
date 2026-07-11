@@ -3,9 +3,12 @@ import {
   SqliteEventStore,
   REACTION_RETENTION,
   TIMELINE_RETENTION,
+  DEFAULT_RETENTION_POLICY,
+  type RetentionPolicy,
   type SqliteDb,
 } from './sqliteStore';
 import {SwappableEventStore} from './store';
+import {isReplaceableOrAddressable, isEphemeralKind} from './cacheExempt';
 
 /**
  * A minimal fake of the native SQLite driver. It stores whole events keyed by id so it can answer
@@ -41,6 +44,36 @@ class FakeSqliteDb implements SqliteDb {
       for (const e of this.rows.values()) counts.set(e.kind, (counts.get(e.kind) ?? 0) + 1);
       return {rows: {_array: [...counts].map(([kind, n]) => ({kind, n}))}, rowsAffected: 0};
     }
+    // ── COMPACTION_V2 statements (matched before the generic raw `WHERE kind = ?` branch below) ──────
+    // Collapse pass reads (id, pubkey, created_at, tags) for one kind.
+    if (sql.startsWith('SELECT id, pubkey, created_at, tags FROM events WHERE kind')) {
+      const kind = params[0] as number;
+      const matches = [...this.rows.values()].filter(e => e.kind === kind);
+      return {
+        rows: {
+          _array: matches.map(e => ({
+            id: e.id,
+            pubkey: e.pubkey,
+            created_at: e.created_at,
+            tags: JSON.stringify(e.tags),
+          })),
+        },
+        rowsAffected: 0,
+      };
+    }
+    // NIP-40 expiry does ONE scan reading (id, kind, tags) across the whole table.
+    if (sql.startsWith('SELECT id, kind, tags FROM events')) {
+      return {
+        rows: {
+          _array: [...this.rows.values()].map(e => ({
+            id: e.id,
+            kind: e.kind,
+            tags: JSON.stringify(e.tags),
+          })),
+        },
+        rowsAffected: 0,
+      };
+    }
     // ── Scoped cache-clear statements (created_at cutoff) — matched BEFORE the prune's window scans,
     //    which share the `... WHERE kind` prefix. Used by deleteCachedEvents / cachedEventCount. ──────
     if (sql.startsWith('SELECT id FROM events WHERE kind = ? AND created_at <')) {
@@ -71,6 +104,12 @@ class FakeSqliteDb implements SqliteDb {
       const ids = this.doomedIds(params[0] as number, params[2] as number);
       for (const id of ids) this.rows.delete(id);
       return {rows: {_array: []}, rowsAffected: ids.length};
+    }
+    // Chunked collapse/expiry delete — matched BEFORE the single-id delete (whose prefix it shares).
+    if (sql.startsWith('DELETE FROM events WHERE id IN')) {
+      let n = 0;
+      for (const id of params as string[]) if (this.rows.delete(id)) n++;
+      return {rows: {_array: []}, rowsAffected: n};
     }
     if (sql.startsWith('DELETE FROM events WHERE id')) {
       const removed = this.rows.delete(params[0] as string);
@@ -162,6 +201,21 @@ const ev = (id: string, kind: number, created_at = 1): Event => ({
   content: '',
   sig: 's',
 });
+
+/** `ev` with explicit tags (d-tag / NIP-40 expiration) for the compaction passes. */
+const evT = (id: string, kind: number, created_at: number, tags: string[][]): Event => ({
+  ...ev(id, kind, created_at),
+  tags,
+});
+
+/** Same event with a non-default pubkey (per-pubkey isolation in the collapse pass). */
+const evP = (
+  id: string,
+  kind: number,
+  created_at: number,
+  pubkey: string,
+  tags: string[][] = [],
+): Event => ({...evT(id, kind, created_at, tags), pubkey});
 
 describe('SqliteEventStore version counters (feed-cache invalidation)', () => {
   it('saveNew skips the duplicate SELECT after RelayClient already checked has()', () => {
@@ -726,5 +780,211 @@ describe('SqliteEventStore.deleteCachedEvents (scoped cache-clear)', () => {
     expect(wrap.versionOf([1])).toBeGreaterThan(v);
     expect(inner.has('p-old')).toBe(false);
     expect(inner.has('dm')).toBe(true);
+  });
+});
+
+// ── Compaction v2 (COMPACTION_V2, T16-S1) ──────────────────────────────────────────────────────────
+// The engine adds two passes on top of the count-cap prune: (1) collapse SUPERSEDED replaceable/
+// addressable versions (keep newest per pubkey+kind+d-tag), and (2) expire transient rows by age /
+// NIP-40. Both are gated behind COMPACTION_V2 in pruneRetention, but the private passes are exercised
+// directly here so the engine is covered regardless of the shipped flag value (which defaults dark).
+// The flag-OFF invariant — pruneRetention is byte-for-byte today's behavior — is proven separately.
+
+/** Reach the private compaction passes without loosening their visibility in production code. */
+interface CompactionInternals {
+  pruneSupersededReplaceable(): number;
+  expireEphemeral(nowSeconds: number): number;
+}
+const internals = (store: SqliteEventStore): CompactionInternals =>
+  store as unknown as CompactionInternals;
+
+describe('SqliteEventStore compaction kind predicates', () => {
+  it('isReplaceableOrAddressable covers 0/3 and the replaceable/addressable ranges only', () => {
+    for (const k of [0, 3, 10000, 15000, 19999, 30000, 30078, 39999]) {
+      expect(isReplaceableOrAddressable(k)).toBe(true);
+    }
+    for (const k of [1, 4, 7, 9999, 20000, 25000, 29999, 40000]) {
+      expect(isReplaceableOrAddressable(k)).toBe(false);
+    }
+  });
+
+  it('isEphemeralKind covers only the 20000-29999 range', () => {
+    for (const k of [20000, 25000, 29999]) expect(isEphemeralKind(k)).toBe(true);
+    for (const k of [0, 1, 19999, 30000, 30078]) expect(isEphemeralKind(k)).toBe(false);
+  });
+});
+
+describe('SqliteEventStore.pruneSupersededReplaceable (superseded-version collapse)', () => {
+  it('deletes the older version, keeps the newest, shrinks size by 1, bumps the kind once', () => {
+    const db = new FakeSqliteDb();
+    const store = new SqliteEventStore(db);
+    store.save(evT('old', 30078, 100, [['d', 'stiq:space-settings']]));
+    store.save(evT('new', 30078, 200, [['d', 'stiq:space-settings']]));
+    const sizeBefore = store.size();
+    const v = store.versionOf([30078]);
+
+    expect(internals(store).pruneSupersededReplaceable()).toBe(1);
+    expect(store.has('old')).toBe(false); // strictly-older version collapsed
+    expect(store.has('new')).toBe(true); //  newest per (pubkey,kind,d) retained
+    expect(store.size()).toBe(sizeBefore - 1); // exactly one row removed
+    expect(db.rowCount()).toBe(1); // durable table agrees
+    expect(store.versionOf([30078])).toBe(v + 1); // bumped exactly once → feed cache invalidates
+  });
+
+  it('keeps addressable rows with DIFFERENT d-tags and DIFFERENT pubkeys (no cross-address delete)', () => {
+    const store = new SqliteEventStore(new FakeSqliteDb());
+    store.save(evT('a-old', 30078, 100, [['d', 'one']]));
+    store.save(evT('a-new', 30078, 200, [['d', 'one']])); // supersedes a-old (same address)
+    store.save(evT('a-d2', 30078, 50, [['d', 'two']])); //   different d-tag → its own address
+    store.save(evP('b-one', 30078, 10, 'q', [['d', 'one']])); // different pubkey → its own address
+
+    expect(internals(store).pruneSupersededReplaceable()).toBe(1); // only a-old is superseded
+    expect(store.has('a-old')).toBe(false);
+    expect(store.has('a-new')).toBe(true);
+    expect(store.has('a-d2')).toBe(true); //  distinct d-tag survives
+    expect(store.has('b-one')).toBe(true); // distinct pubkey survives
+  });
+
+  it('breaks a created_at tie by keeping the lexicographically-GREATER id', () => {
+    const store = new SqliteEventStore(new FakeSqliteDb());
+    store.save(evT('aaa', 30078, 100, [['d', 'x']]));
+    store.save(evT('zzz', 30078, 100, [['d', 'x']])); // same created_at → greater id wins
+    expect(internals(store).pruneSupersededReplaceable()).toBe(1);
+    expect(store.has('zzz')).toBe(true);
+    expect(store.has('aaa')).toBe(false);
+  });
+
+  it('collapses a plain replaceable (kind-10000) with no d-tag by pubkey', () => {
+    const store = new SqliteEventStore(new FakeSqliteDb());
+    store.save(evT('mute-old', 10000, 100, [])); // no d-tag → empty-address bucket
+    store.save(evT('mute-new', 10000, 200, []));
+    expect(internals(store).pruneSupersededReplaceable()).toBe(1);
+    expect(store.has('mute-old')).toBe(false);
+    expect(store.has('mute-new')).toBe(true);
+  });
+
+  it('never touches a LONE replaceable/addressable row, a DM, or a non-replaceable kind', () => {
+    const store = new SqliteEventStore(new FakeSqliteDb());
+    store.save(evT('dm', 1059, 1, [['d', 'x']])); // DM — not replaceable, never considered
+    store.save(evT('mute', 10000, 1, [])); //         lone mute list — group of one
+    store.save(evT('cfg', 30078, 5, [['d', 'space']])); // lone config — group of one
+    store.save(ev('post', 1, 9)); //                  plain timeline kind — not replaceable
+
+    expect(internals(store).pruneSupersededReplaceable()).toBe(0); // nothing collapsed
+    for (const id of ['dm', 'mute', 'cfg', 'post']) expect(store.has(id)).toBe(true);
+  });
+
+  it('propagates the collapse bump through SwappableEventStore', () => {
+    const inner = new SqliteEventStore(new FakeSqliteDb());
+    const wrap = new SwappableEventStore(inner);
+    inner.save(evT('old', 30078, 100, [['d', 'x']]));
+    inner.save(evT('new', 30078, 200, [['d', 'x']]));
+    const v = wrap.versionOf([30078]);
+    expect(internals(inner).pruneSupersededReplaceable()).toBe(1);
+    expect(wrap.versionOf([30078])).toBeGreaterThan(v);
+  });
+});
+
+describe('SqliteEventStore.expireEphemeral (age + NIP-40 expiry)', () => {
+  it('removes age-expired and NIP-40-expired non-exempt rows, keeping fresh + future + exempt', () => {
+    const now = 10_000;
+    const db = new FakeSqliteDb();
+    const store = new SqliteEventStore(db);
+    store.save(ev('fresh', 1, now - 10)); //                                    9990 — kept
+    store.save(ev('stale', 1, now - 5000)); //                                  5000 — age-expired
+    store.save(evT('exp', 1, now - 1, [['expiration', String(now - 100)]])); // NIP-40 expired
+    store.save(evT('future', 1, now - 1, [['expiration', String(now + 100)]])); // future — kept
+    store.save(ev('dm', 1059, now - 5000)); //                                  exempt — never expired
+    store.setRetentionPolicy({maxAgeSeconds: 1000}); // cutoff = now - 1000 = 9000
+
+    expect(internals(store).expireEphemeral(now)).toBe(2); // stale (age) + exp (NIP-40)
+    expect(store.has('stale')).toBe(false);
+    expect(store.has('exp')).toBe(false);
+    expect(store.has('fresh')).toBe(true);
+    expect(store.has('future')).toBe(true);
+    expect(store.has('dm')).toBe(true); // an exempt kind is never age- or NIP-40-expired
+  });
+
+  it('with maxAgeSeconds UNSET removes only NIP-40-expired rows (no age cutoff)', () => {
+    const store = new SqliteEventStore(new FakeSqliteDb());
+    store.save(ev('ancient', 1, 1)); //                       very old, no expiration → kept
+    store.save(evT('exp', 1, 5, [['expiration', '10']])); //  NIP-40 expired at t=10
+    // DEFAULT_RETENTION_POLICY has no maxAgeSeconds, so the age pass is skipped entirely.
+    expect(store.versionOf([1])).toBeGreaterThan(0);
+    expect(internals(store).expireEphemeral(1000)).toBe(1);
+    expect(store.has('ancient')).toBe(true);
+    expect(store.has('exp')).toBe(false);
+  });
+
+  it('bumps the touched kind so the feed cache invalidates after expiry', () => {
+    const store = new SqliteEventStore(new FakeSqliteDb());
+    store.save(evT('exp', 1, 5, [['expiration', '10']]));
+    const v = store.versionOf([1]);
+    expect(internals(store).expireEphemeral(1000)).toBe(1);
+    expect(store.versionOf([1])).toBe(v + 1);
+    expect(store.size()).toBe(0);
+  });
+});
+
+describe('SqliteEventStore retention policy (setRetentionPolicy + defaults)', () => {
+  it('DEFAULT_RETENTION_POLICY preserves the historical caps with no age bound or collapse', () => {
+    expect(DEFAULT_RETENTION_POLICY).toEqual({
+      reactionCap: REACTION_RETENTION,
+      timelineCap: TIMELINE_RETENTION,
+      collapseReplaceable: false,
+    });
+    expect(DEFAULT_RETENTION_POLICY.maxAgeSeconds).toBeUndefined();
+  });
+
+  it('setRetentionPolicy shallow-merges and changes the caps used by the NEXT pruneRetention', async () => {
+    const store = new SqliteEventStore(new FakeSqliteDb());
+    for (let i = 0; i < 12; i++) store.save(ev(`p${i}`, 1, i)); // 12 posts
+    for (let i = 0; i < 10; i++) store.save(ev(`r${i}`, 7, i)); // 10 reactions
+
+    const smallTimeline: Partial<RetentionPolicy> = {timelineCap: 5};
+    store.setRetentionPolicy(smallTimeline);
+    store.setRetentionPolicy({reactionCap: 3}); // merge — timelineCap:5 must survive
+
+    const pruned = await store.pruneRetention(); // count-cap loop is flag-independent
+    expect(pruned).toBe(12 - 5 + (10 - 3)); // both caps applied → 7 + 7
+    expect(store.query({kinds: [1]})).toHaveLength(5);
+    expect(store.query({kinds: [7]})).toHaveLength(3);
+    expect(store.has('p11')).toBe(true); // newest kept
+    expect(store.has('p0')).toBe(false); // oldest trimmed
+  });
+
+  it('a store built with a policy arg starts from those caps', async () => {
+    const store = new SqliteEventStore(new FakeSqliteDb(), {timelineCap: 4});
+    for (let i = 0; i < 9; i++) store.save(ev(`p${i}`, 1, i));
+    expect(await store.pruneRetention()).toBe(5); // 9 - 4
+    expect(store.query({kinds: [1]})).toHaveLength(4);
+  });
+});
+
+describe('SqliteEventStore compaction ships dark (COMPACTION_V2 = false)', () => {
+  // The shipped config pins COMPACTION_V2 = false, so pruneRetention must run ONLY today's count-cap
+  // prune: the new passes never fire, and replaceable/addressable kinds (exempt) are left fully intact.
+  it('pruneRetention leaves superseded replaceable versions untouched when the flag is off', async () => {
+    const db = new FakeSqliteDb();
+    const store = new SqliteEventStore(db);
+    store.save(evT('old', 30078, 100, [['d', 's']]));
+    store.save(evT('new', 30078, 200, [['d', 's']]));
+    const size = store.size();
+    const v = store.versionOf([30078]);
+
+    expect(await store.pruneRetention()).toBe(0); // flag off → collapse pass never runs
+    expect(store.has('old')).toBe(true); // BOTH versions still present
+    expect(store.has('new')).toBe(true);
+    expect(store.size()).toBe(size);
+    expect(store.versionOf([30078])).toBe(v); // no bump — nothing was touched
+    expect(db.rowCount()).toBe(2);
+  });
+
+  it('pruneRetention does not expire an old NIP-40 row when the flag is off', async () => {
+    const store = new SqliteEventStore(new FakeSqliteDb());
+    store.save(evT('exp', 1, 5, [['expiration', '10']])); // long past, but flag gates expiry off
+    store.setRetentionPolicy({maxAgeSeconds: 1}); // even an aggressive age bound stays inert
+    expect(await store.pruneRetention()).toBe(0);
+    expect(store.has('exp')).toBe(true);
   });
 });

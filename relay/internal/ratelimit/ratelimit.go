@@ -9,6 +9,7 @@ package ratelimit
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -58,6 +59,20 @@ const (
 // compatible with the pre-code prose (the code is a pure prefix) so Contains-based tests and the
 // current client's prose display are unaffected.
 func reason(code, msg string) string { return "[" + code + "] " + msg }
+
+// secondsToNextUTCDay returns the number of seconds from now to the next 00:00:00 UTC boundary,
+// clamped to [1, 86400]. It is the retry_after hint for the per-user DAILY window, which resets at
+// UTC midnight (unlike the DM/mailbox windows, which are fixed 60-second sliding windows). Never
+// returns 0 or negative, so a client never sees "retry_after=0" at the instant of the boundary.
+func secondsToNextUTCDay(now time.Time) int64 {
+	y, m, d := now.UTC().Date()
+	next := time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Add(24 * time.Hour)
+	s := int64(next.Sub(now) / time.Second)
+	if s < 1 {
+		s = 1
+	}
+	return s
+}
 
 // Source supplies the live policy the limiter enforces.
 type Source interface {
@@ -220,7 +235,7 @@ func (l *Limiter) admitUser(pubkey string, cat category, now time.Time, win poli
 
 	daily, weekly, monthly := uc.sums(cat, today)
 	if exceeds(win.Daily, daily) {
-		return true, reason(codeRateLimited, "blocked: daily "+name(cat)+" limit reached")
+		return true, reason(codeRateLimited, fmt.Sprintf("blocked: daily %s limit reached (retry_after=%d)", name(cat), secondsToNextUTCDay(now)))
 	}
 	if exceeds(win.Weekly, weekly) {
 		return true, reason(codeRateLimited, "blocked: weekly "+name(cat)+" limit reached")
@@ -254,7 +269,7 @@ func (l *Limiter) admitDM(now time.Time, limits policy.Limits) (bool, string) {
 	}
 	l.dm = kept
 	if len(l.dm) >= limits.DMGlobalPerMin {
-		return true, reason(codeRateLimitedDM, "blocked: community DM rate limit reached, try again shortly")
+		return true, reason(codeRateLimitedDM, "blocked: community DM rate limit reached, try again shortly (retry_after=60)")
 	}
 	l.dm = append(l.dm, now.Unix())
 	return false, ""
@@ -301,7 +316,7 @@ func (l *Limiter) admitMailbox(ctx context.Context, now time.Time, limits policy
 			cw.lastSeen = nowSec // stamp so an active connection is never swept mid-use
 			cw.hits = pruneTimestamps(cw.hits, cutoff)
 			if len(cw.hits) >= perConn {
-				return true, reason(codeRateLimitedMailbox, "blocked: mailbox request rate limit reached on this connection, try again shortly")
+				return true, reason(codeRateLimitedMailbox, "blocked: mailbox request rate limit reached on this connection, try again shortly (retry_after=60)")
 			}
 		}
 	}
@@ -310,7 +325,7 @@ func (l *Limiter) admitMailbox(ctx context.Context, now time.Time, limits policy
 	if global > 0 {
 		l.mailbox = pruneTimestamps(l.mailbox, cutoff)
 		if len(l.mailbox) >= global {
-			return true, reason(codeRateLimitedMailbox, "blocked: community mailbox rate limit reached, try again shortly")
+			return true, reason(codeRateLimitedMailbox, "blocked: community mailbox rate limit reached, try again shortly (retry_after=60)")
 		}
 	}
 

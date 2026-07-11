@@ -25,7 +25,13 @@ function universe(n: number): Item[] {
 }
 
 /** Drive a complete reconciliation; return the client's discovered delta. */
-function sync(localIdx: Set<number>, remoteIdx: Set<number>, total: number, frameLimit = 0): {
+function sync(
+  localIdx: Set<number>,
+  remoteIdx: Set<number>,
+  total: number,
+  frameLimit = 0,
+  buckets?: number,
+): {
   need: Set<string>;
   have: Set<string>;
   rounds: number;
@@ -34,7 +40,9 @@ function sync(localIdx: Set<number>, remoteIdx: Set<number>, total: number, fram
   const local = NegentropyStorage.fromItems(all.filter((_, i) => localIdx.has(i)));
   const remote = NegentropyStorage.fromItems(all.filter((_, i) => remoteIdx.has(i)));
 
-  const client = new Negentropy(local, 0);
+  // The initiator's fan-out (`buckets`) is a purely local knob; the responder reads explicit
+  // bounds, so it keeps the default. Passing undefined exercises DEFAULT_BUCKETS (16).
+  const client = new Negentropy(local, 0, buckets);
   const server = new Negentropy(remote, frameLimit);
 
   const need = new Set<string>();
@@ -159,5 +167,43 @@ describe('Negentropy reconciliation', () => {
     const exp = expectedDelta(local, remote, total);
     expect(need).toEqual(exp.need);
     expect(have).toEqual(exp.have);
+  });
+});
+
+describe('Negentropy branching factor (buckets)', () => {
+  // A large set difference: local missing every 5th id, remote missing every 7th (~200+ delta
+  // each way over total=1000), big enough to force multi-round fingerprint recursion.
+  const total = 1000;
+  const local = new Set<number>();
+  const remote = new Set<number>();
+  for (let i = 0; i < total; i++) {
+    if (i % 5 !== 0) local.add(i);
+    if (i % 7 !== 0) remote.add(i);
+  }
+  const exp = expectedDelta(local, remote, total);
+
+  it('recovers the identical delta regardless of initiator fan-out (bounds are explicit)', () => {
+    const r16 = sync(local, remote, total, 0, 16);
+    const r32 = sync(local, remote, total, 0, 32);
+    const r64 = sync(local, remote, total, 0, 64);
+    for (const r of [r16, r32, r64]) {
+      expect(r.need).toEqual(exp.need);
+      expect(r.have).toEqual(exp.have);
+    }
+  });
+
+  it('takes strictly fewer-or-equal rounds as fan-out grows', () => {
+    const rounds16 = sync(local, remote, total, 0, 16).rounds;
+    const rounds32 = sync(local, remote, total, 0, 32).rounds;
+    const rounds64 = sync(local, remote, total, 0, 64).rounds;
+    expect(rounds32).toBeLessThanOrEqual(rounds16);
+    expect(rounds64).toBeLessThanOrEqual(rounds32);
+  });
+
+  it('rejects an out-of-range or non-integer bucket count at construction', () => {
+    const s = NegentropyStorage.fromItems(universe(4));
+    for (const bad of [0, 1, 300, 2.5]) {
+      expect(() => new Negentropy(s, 0, bad)).toThrow(/buckets must be an integer/);
+    }
   });
 });

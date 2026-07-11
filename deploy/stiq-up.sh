@@ -61,6 +61,15 @@ ORG_PASSWORD="${STIQ_ORG_PASSWORD:-}"   # dashboard login password; generated if
 #   reached your members, then reissue the join code. Rotating it re-locks removed members' reach.
 RELAY_ONION_AUTH="${RELAY_ONION_AUTH:-0}"
 
+# Onion-service proof-of-work + full intro-point DoS defenses on every community onion (relay +
+# dashboard + every federated mirror, since a mirror is just another stiq-up.sh relay). Default ON.
+#   ⚠ SHIP DARK / AUTO-DEGRADE: HiddenServicePoWDefensesEnabled needs a tor built with the equix
+#   'pow' module — a tor WITHOUT it refuses to start, which would wedge the onion. So this NEVER
+#   forces PoW blindly: tor_has_pow_module() probes `tor --list-modules` and, when the module is
+#   absent, silently falls back to IntroDoS-only so the onion always publishes. Set
+#   STIQ_RELAY_POW_DEFENSE=0 to force IntroDoS-only (deliberate rollback).
+RELAY_POW_DEFENSE="${STIQ_RELAY_POW_DEFENSE:-1}"
+
 # Token domain separation (posting/read tokens signed under DEDICATED keys, not the enrollment
 # issuer key — closes the Sybil/ban-evasion hole where a plentiful posting token also verifies as a
 # scarce membership-binding credential). OFF by default: byte-identical to today's single-key setup.
@@ -284,6 +293,27 @@ say "Configuring the Tor hidden service(s)..."
 TOR_USER="debian-tor"; id -u "$TOR_USER" >/dev/null 2>&1 || TOR_USER="tor"
 id -u "$TOR_USER" >/dev/null 2>&1 || die "Tor service user not found (tried debian-tor, tor)."
 
+# --- Onion PoW defense gate (T5) -------------------------------------------------------------
+# HiddenServicePoWDefensesEnabled REQUIRES a tor built with the equix 'pow' module. A tor without
+# it refuses to start ("this build of tor does not include the required pow module"), which would
+# wedge the onion — the same failure class as the EOL-tor consensus outage. So probe the module and
+# emit the three HiddenServicePoW* lines ONLY when it is present; otherwise the onion keeps
+# IntroDoS-only defenses and still publishes. Both onions (relay + dashboard) share POW_LINES.
+tor_has_pow_module() { tor --list-modules 2>/dev/null | grep -qiE '^pow:[[:space:]]*yes'; }
+POW_ON=0
+if [[ "$RELAY_POW_DEFENSE" == "1" ]]; then
+  if tor_has_pow_module; then
+    POW_ON=1
+    say "  onion PoW defense: ENABLED (equix pow module present)."
+  else
+    warn "tor build lacks the equix 'pow' module (tor --list-modules); writing IntroDoS-only onion defenses so the onion still publishes. Install tor from the Tor Project apt repo to enable HiddenServicePoWDefensesEnabled."
+  fi
+fi
+POW_LINES=""
+if [[ "$POW_ON" == "1" ]]; then
+  POW_LINES=$'HiddenServicePoWDefensesEnabled 1\nHiddenServicePoWQueueRate 250\nHiddenServicePoWQueueBurst 2500\n'
+fi
+
 mkdir -p /etc/tor/torrc.d && chmod 755 /etc/tor/torrc.d
 
 # The break-glass SSH-over-Tor recovery onion (relay/deploy/add_ssh_hidden_service.sh and
@@ -298,11 +328,17 @@ cat > /etc/tor/torrc.d/stiq-relay.conf <<'TORCONF'
 HiddenServiceDir /var/lib/tor/stiq-relay/
 HiddenServiceVersion 3
 HiddenServicePort 80 127.0.0.1:3334
+HiddenServiceNumIntroductionPoints 5
 # Intro-point DoS defenses
 HiddenServiceEnableIntroDoSDefense 1
 HiddenServiceEnableIntroDoSRatePerSec 25
 HiddenServiceEnableIntroDoSBurstPerSec 200
 TORCONF
+# Append the onion PoW defenses (empty unless the tor build carries the equix 'pow' module — see
+# POW_LINES above). This MUST land before the SSH recovery block below: HiddenService* directives
+# bind to the most recent HiddenServiceDir, so appending here keeps PoW on the RELAY onion, never
+# the minimal stiq-ssh recovery onion (which stays IntroDoS-free by design).
+printf '%s' "$POW_LINES" >> /etc/tor/torrc.d/stiq-relay.conf
 
 if [[ "$PRESERVE_SSH" == "1" ]]; then
   say "  preserving the existing SSH-over-Tor recovery onion."
@@ -392,7 +428,12 @@ HiddenServiceDir ${DASH_HS_DIR}/
 HiddenServiceVersion 3
 HiddenServicePort 80 127.0.0.1:${DASH_PORT}
 HiddenServiceEnableIntroDoSDefense 1
+HiddenServiceEnableIntroDoSRatePerSec 25
+HiddenServiceEnableIntroDoSBurstPerSec 200
 TORCONF
+  # Same pow-module-gated PoW block as the relay onion (dashboard is a single-HS drop-in, so the
+  # append lands on its onion).
+  printf '%s' "$POW_LINES" >> /etc/tor/torrc.d/stiq-dashboard.conf
 else
   rm -f /etc/tor/torrc.d/stiq-dashboard.conf 2>/dev/null || true
 fi
@@ -411,6 +452,14 @@ else
   TOR_UNIT="tor"
 fi
 systemctl enable "$TOR_UNIT" >/dev/null 2>&1 || true
+# Fail-safe before the restart: if the onion drop-ins don't validate (e.g. a pow-module mismatch the
+# probe above didn't catch, or an equix-less tor), strip the HiddenServicePoW* lines and re-verify so
+# tor still starts and the onion still publishes, rather than wedging on an unstartable config.
+if ! tor --verify-config >/dev/null 2>&1; then
+  warn "tor --verify-config failed after writing onion defenses; stripping HiddenServicePoW* lines and re-verifying so the onion still comes up."
+  sed -i '/^HiddenServicePoW/d' /etc/tor/torrc.d/stiq-relay.conf /etc/tor/torrc.d/stiq-dashboard.conf 2>/dev/null || true
+  tor --verify-config >/dev/null 2>&1 || warn "tor --verify-config still failing after stripping PoW — check /etc/tor/torrc.d."
+fi
 systemctl restart "$TOR_UNIT"
 
 say "Waiting for the .onion descriptor(s) to be generated..."
@@ -760,6 +809,15 @@ HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --include \
   http://127.0.0.1:3334/ 2>/dev/null || echo 000)"
 [[ "$HTTP_CODE" == "101" ]] && say "Relay smoke test PASS (101 Switching Protocols)." \
   || warn "Relay smoke test got HTTP ${HTTP_CODE} (may still be initializing)."
+
+# Best-effort onion-defense postflight (T5): assert tor >=0.4.8, the equix pow module, tor
+# --verify-config, and that the onion descriptor(s) published — a silent-downgrade detector that
+# stands beside the EOL-tor apt-repo mitigation. Best-effort so a check hiccup never aborts a
+# healthy deploy (mirrors the enrollment smoke test's warn-not-die convention).
+if [[ -x "${REPO}/relay/deploy/tor_defense_check.sh" ]]; then
+  bash "${REPO}/relay/deploy/tor_defense_check.sh" \
+    || warn "onion defense check reported an issue (see above); the community is up but review PoW/IntroDoS."
+fi
 
 # Full enrollment smoke test — the WS-upgrade check above only proves the relay ACCEPTS a
 # connection; it catches no key/PoW/domain-sep mismatch between the relay, organizer, and client. Run

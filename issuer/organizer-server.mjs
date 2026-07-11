@@ -154,6 +154,7 @@ const MOD_LIMITS_PATH  = join(__dirname, 'mod_limits.json');
 const GOV_PATH         = join(__dirname, 'gov.json');
 const COMMUNITY_CFG_PATH = join(__dirname, 'community.json');
 const RANKING_PATH       = join(__dirname, 'ranking.json');
+const STORAGE_PATH       = join(__dirname, 'storage.json');
 
 // Default rate-limit policy (0 = unlimited). Tunable in the Limits panel. Mirrors the relay's
 // policy.DefaultLimits so relay and organizer agree before the first publish. mailbox_per_min /
@@ -569,6 +570,35 @@ function loadRanking() {
   catch { return {...DEFAULT_RANKING_CFG}; }
 }
 function saveRankingCfg(r) { writeJsonAtomic(RANKING_PATH, r); }
+
+// ── Retention / storage policy (kind-30078 stiq:storage) — org-tunable SQLite compaction caps ──
+// Sizes the client's per-community SQLite retention prune (T16). Compact wire {rc,tc,ma,cr} —
+// rc=reactionCap, tc=timelineCap, ma=maxAgeDays, cr=collapseReplaceable — EXACTLY the shape the
+// client parses in client/src/moderation/organizerConfig.ts currentStoragePolicy (T16-S2); this is
+// the cross-layer contract, keep the keys in lockstep. Ship-dark: with no storage.json published the
+// client keeps its built-in caps and nothing changes — the client only re-sizes retention from a
+// policy the organizer explicitly signs. Defaults match the client's REACTION_RETENTION/
+// TIMELINE_RETENTION so relay/organizer/client agree before the first publish.
+const DEFAULT_STORAGE = {reactionCap: 8000, timelineCap: 3000, maxAgeDays: 0, collapseReplaceable: true};
+function sanitizeStorage(p) {
+  // Integer clamps to safe low-storage-phone bounds; tolerant of numbers OR numeric strings (the UI
+  // posts <input> values). Out-of-range/garbage falls back to the default so a published event can
+  // never set a pathological cap (e.g. 0 rows = an always-empty feed, or a multi-million-row cap).
+  const toInt = v => (Number.isFinite(v) ? Math.floor(v) : (/^-?\d+$/.test(String(v).trim()) ? parseInt(v, 10) : NaN));
+  const clamp = (v, min, max, d) => { const n = toInt(v); return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : d; };
+  const age = toInt(p?.maxAgeDays);
+  return {
+    reactionCap: clamp(p?.reactionCap, 200, 100000, DEFAULT_STORAGE.reactionCap),
+    timelineCap: clamp(p?.timelineCap, 200, 100000, DEFAULT_STORAGE.timelineCap),
+    maxAgeDays: Number.isFinite(age) && age >= 0 ? age : DEFAULT_STORAGE.maxAgeDays,
+    collapseReplaceable: p?.collapseReplaceable !== false, // default true
+  };
+}
+function loadStorage() {
+  try { return existsSync(STORAGE_PATH) ? sanitizeStorage(JSON.parse(readFileSync(STORAGE_PATH, 'utf8'))) : {...DEFAULT_STORAGE}; }
+  catch { return {...DEFAULT_STORAGE}; }
+}
+function saveStorage(s) { writeJsonAtomic(STORAGE_PATH, s); }
 
 // ── Blind sign ────────────────────────────────────────────────────────────────
 
@@ -1610,6 +1640,23 @@ const server = createServer(async (req, res) => {
       const event = signConfig('stiq:ranking', [], JSON.stringify(r));
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, ranking: r, event});
+    } catch (e) { return fail(res, e); }
+  }
+
+  // Storage / retention: GET current, POST to save + sign + publish kind-30078 stiq:storage. A pure
+  // signed Nostr doc (no relay-secret write, unlike safe-browsing) — the client sizes its SQLite
+  // compaction caps from it. Compact wire {rc,tc,ma,cr} MUST match the client parser in
+  // client/src/moderation/organizerConfig.ts currentStoragePolicy (T16-S2) — cross-layer contract.
+  if (req.method === 'GET' && url.pathname === '/api/storage') {
+    return json(res, loadStorage());
+  }
+  if (req.method === 'POST' && url.pathname === '/api/storage') {
+    try {
+      const s = sanitizeStorage(JSON.parse(await readBody(req)));
+      saveStorage(s);
+      const event = signConfig('stiq:storage', [], JSON.stringify({rc: s.reactionCap, tc: s.timelineCap, ma: s.maxAgeDays, cr: s.collapseReplaceable}));
+      const result = await publish(event, RELAY_WS);
+      return json(res, {ok: result.ok, message: result.message, storage: s, event});
     } catch (e) { return fail(res, e); }
   }
 

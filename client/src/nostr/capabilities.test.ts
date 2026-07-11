@@ -1,4 +1,5 @@
 import {
+  CAPS_REJECT_CODES_MACHINE_MIN,
   CAPS_SCHEMA_PURPOSE_FINGERPRINTS,
   defaultRelayCapabilities,
   fetchRelayCapabilities,
@@ -253,6 +254,36 @@ describe('live relay NIP-11 wire format (backend compatibility, captured 2026-07
     // fingerprint-parse discrepancy becomes a community-wide posting outage. The threshold MUST stay
     // strictly above whatever the live relay advertises (today schema_version 1).
     expect(parseRelayCapabilities(LIVE).schemaVersion).toBeLessThan(CAPS_SCHEMA_PURPOSE_FINGERPRINTS);
+  });
+});
+
+describe('reject_codes_version (T12 machine reject-code gate)', () => {
+  it('parses reject_codes_version from the stiq block', () => {
+    const caps = parseRelayCapabilities({'stiq-capabilities': {reject_codes_version: 3}});
+    expect(caps.rejectCodesVersion).toBe(3);
+  });
+
+  it('defaults to 0 when absent (fallback caps and an absent field)', () => {
+    expect(defaultRelayCapabilities().rejectCodesVersion).toBe(0);
+    expect(parseRelayCapabilities({}).rejectCodesVersion).toBe(0);
+    expect(parseRelayCapabilities({'stiq-capabilities': {schema_version: 1}}).rejectCodesVersion).toBe(0);
+  });
+
+  it('degrades a malformed value to the fallback 0 without throwing', () => {
+    expect(parseRelayCapabilities({'stiq-capabilities': {reject_codes_version: 'x'}}).rejectCodesVersion).toBe(
+      0,
+    );
+  });
+
+  it('the live relay advertises reject_codes_version 1 — BELOW the machine-code trust threshold', () => {
+    // Ship-ahead: the client that understands v3 ships first; the retry-decision trust stays dark
+    // until a relay advertises reject_codes_version >= CAPS_REJECT_CODES_MACHINE_MIN.
+    const live = parseRelayCapabilities({'stiq-capabilities': {reject_codes_version: 1, schema_version: 1}});
+    expect(live.rejectCodesVersion).toBeLessThan(CAPS_REJECT_CODES_MACHINE_MIN);
+  });
+
+  it('CAPS_REJECT_CODES_MACHINE_MIN is 3', () => {
+    expect(CAPS_REJECT_CODES_MACHINE_MIN).toBe(3);
   });
 });
 

@@ -267,6 +267,69 @@ export function buildFeedFilter(
 }
 
 /**
+ * Rolling floor for a routine (watermarked) reconcile: never reconcile further back than this many
+ * seconds ago, even if the persisted watermark is older. Bounds the fingerprint universe a warm
+ * refresh touches so routine syncs stay a small recent window rather than the full cold horizon. A
+ * one-week floor absorbs a device that's been offline for days without re-reconciling the whole
+ * history. (T10 — negentropy Tor-RTT tuning; gated behind SYNC_TOR_TUNING at the App.tsx call site.)
+ */
+export const SYNC_ROUTINE_WINDOW_SECONDS = 7 * 24 * 60 * 60;
+
+/**
+ * The routine reconcile-window filter (NIP-77 gap-repair) — like {@link buildFeedFilter} it is a
+ * ONE-SHOT historical query (never the standing live REQ), but it bounds routine refreshes to a
+ * recent window instead of the full cold horizon so a warm sync costs fewer Tor round-trips.
+ *
+ * Logic:
+ *   - Base filter is `{kinds: FEED_KINDS}`.
+ *   - `hw` is the cache high-water `since` (undefined on a cold cache).
+ *   - When a `watermarkSince` is supplied (the persisted per-community reconcile watermark): use
+ *     `max(watermarkSince - overlap, hw ?? 0)` and clamp it UP to the rolling-window floor
+ *     (`now - windowSeconds`) so the window is at most `windowSeconds` wide; assign `filter.since`.
+ *   - No watermark but a warm store (`hw` defined): `filter.since = hw` — identical to buildFeedFilter.
+ *   - No watermark AND cold store: `filter.limit = feedLimit` — identical to buildFeedFilter cold,
+ *     preserving today's cold-cache behavior.
+ * NEVER sets both `since` and `limit`.
+ *
+ * NEW and currently UNUSED (App.tsx wiring is a later subtask): buildFeedFilter stays the negFallback
+ * regression firewall, so introducing this changes no runtime behavior until it is wired behind the
+ * SYNC_TOR_TUNING flag.
+ */
+export function buildReconcileFilter(
+  store: EventStore,
+  opts: {
+    overlapSeconds?: number;
+    feedLimit?: number;
+    watermarkSince?: number;
+    windowSeconds?: number;
+  },
+): ReqFilter {
+  const overlap = opts.overlapSeconds ?? DEFAULT_OVERLAP_SECONDS;
+  const feedLimit = opts.feedLimit ?? DEFAULT_FEED_LIMIT;
+  const windowSeconds = opts.windowSeconds ?? SYNC_ROUTINE_WINDOW_SECONDS;
+
+  const filter: ReqFilter = {kinds: FEED_KINDS};
+  const hw = highWaterSince(store, FEED_KINDS, overlap);
+
+  if (opts.watermarkSince !== undefined) {
+    let since = Math.max(opts.watermarkSince - overlap, hw ?? 0);
+    // Clamp UP to the rolling-window floor: a watermark older than the window still only reconciles
+    // the last `windowSeconds`, never the whole backlog.
+    const windowFloor = Math.floor(Date.now() / 1000) - windowSeconds;
+    since = Math.max(since, windowFloor);
+    filter.since = since;
+  } else if (hw !== undefined) {
+    // Warm store, no watermark yet: same incremental `since` as buildFeedFilter.
+    filter.since = hw;
+  } else {
+    // True cold cache (no watermark AND no stored high-water): bounded page, exactly like
+    // buildFeedFilter cold. Never both since + limit.
+    filter.limit = feedLimit;
+  }
+  return filter;
+}
+
+/**
  * The standing LIVE feed REQ filter — deliberately LIMIT-ONLY, never `since`-bounded.
  *
  * WHY: khatru (the relay this client targets) applies the REQ filter's `since` to every

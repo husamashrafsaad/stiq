@@ -575,6 +575,124 @@ func TestModLimitsWeeklyCapAcrossDays(t *testing.T) {
 	}
 }
 
+// TestRejectCodesVersionIsThree pins the machine-readable reject-code vocabulary version at 3 from
+// inside the policy package (the NIP-11 advertisement in relayapp is pinned separately). A client
+// switches on this exact number to decide whether it can trust the code-table retryable decision,
+// so an accidental revert/bump must fail loudly here.
+func TestRejectCodesVersionIsThree(t *testing.T) {
+	if RejectCodesVersion != 3 {
+		t.Fatalf("RejectCodesVersion = %d, want 3 (v3: organizer content/permission + group codes)", RejectCodesVersion)
+	}
+}
+
+// noteWithTags builds a kind-1 note carrying arbitrary tags (the note() helper adds none), so a
+// tag-scope rejection can be triggered.
+func noteWithTags(pubkey, content string, tags ...nostr.Tag) *nostr.Event {
+	return &nostr.Event{Kind: kindNote, PubKey: pubkey, Tags: nostr.Tags(tags), Content: content}
+}
+
+// TestOrganizerRejectCodes drives representative rejecting events through ConfigHolder.RejectEvent
+// and asserts each carries the stable "[code]" prefix (T12). Every path here is reachable with the
+// existing test helpers; a handful of organizer codes (too_many_tags, tag_not_permitted,
+// article_too_long, article_too_much_media, channel_organizer_only, channel_mods_only,
+// newcomer_channels, mod_rate_limited) are exercised for behavior by other tests in this file and
+// are intentionally not re-asserted for their prefix here to keep this focused on the 8 the plan
+// calls out.
+func TestOrganizerRejectCodes(t *testing.T) {
+	assertPrefix := func(t *testing.T, code string, reject bool, msg string) {
+		t.Helper()
+		if !reject {
+			t.Fatalf("expected a rejection carrying %q, got accept", code)
+		}
+		if !strings.HasPrefix(msg, "["+code+"] ") {
+			t.Fatalf("reject reason %q must begin with [%s]", msg, code)
+		}
+	}
+	ctx := context.Background()
+
+	// [config_reserved]: a stiq:-prefixed kind-30078 from a non-organizer.
+	t.Run("config_reserved", func(t *testing.T) {
+		h := NewConfigHolder([]string{orgPK})
+		reject, msg := h.RejectEvent(ctx, appData("attacker", dLimits, "{}"))
+		assertPrefix(t, "config_reserved", reject, msg)
+	})
+
+	// [voice_disabled]: a NIP-A0 voice message from a member while AllowVoice is off (the default).
+	t.Run("voice_disabled", func(t *testing.T) {
+		h := NewConfigHolder([]string{orgPK})
+		reject, msg := h.RejectEvent(ctx, &nostr.Event{Kind: kindVoiceMessage, PubKey: "member"})
+		assertPrefix(t, "voice_disabled", reject, msg)
+	})
+
+	// [tag_scope]: a note carries a `t` tag mapped (via tsc) to articles only.
+	t.Run("tag_scope", func(t *testing.T) {
+		h := NewConfigHolder([]string{orgPK})
+		if reject, msg := h.RejectEvent(ctx, appData(orgPK, dTagPolicy, `{"tsc":{"deepdive":"article"}}`)); reject {
+			t.Fatalf("tag-policy rejected: %s", msg)
+		}
+		reject, msg := h.RejectEvent(ctx, noteWithTags("member", "hi", nostr.Tag{"t", "deepdive"}))
+		assertPrefix(t, "tag_scope", reject, msg)
+	})
+
+	// [content_too_long]: a note whose prose exceeds the note max.
+	t.Run("content_too_long", func(t *testing.T) {
+		h := NewConfigHolder([]string{orgPK})
+		if reject, msg := h.RejectEvent(ctx, appData(orgPK, dPostRules, `{"note":{"mx":5}}`)); reject {
+			t.Fatalf("post-rules rejected: %s", msg)
+		}
+		reject, msg := h.RejectEvent(ctx, note("member", "hello world"))
+		assertPrefix(t, "content_too_long", reject, msg)
+	})
+
+	// [too_much_media]: a note with more inline media than the per-note cap (prose stays unlimited).
+	t.Run("too_much_media", func(t *testing.T) {
+		h := NewConfigHolder([]string{orgPK})
+		if reject, msg := h.RejectEvent(ctx, appData(orgPK, dPostRules, `{"note":{"mx":0,"mm":1}}`)); reject {
+			t.Fatalf("post-rules rejected: %s", msg)
+		}
+		reject, msg := h.RejectEvent(ctx, note("member", picTok(20)+voiceTok(20)))
+		assertPrefix(t, "too_much_media", reject, msg)
+	})
+
+	// [author_note_too_long]: a pinned kind-1111 author-note longer than the author-note max.
+	t.Run("author_note_too_long", func(t *testing.T) {
+		h := NewConfigHolder([]string{orgPK})
+		if reject, msg := h.RejectEvent(ctx, appData(orgPK, dPostRules, `{"anmx":5}`)); reject {
+			t.Fatalf("post-rules rejected: %s", msg)
+		}
+		pinned := &nostr.Event{Kind: kindComment, PubKey: "member", Tags: nostr.Tags{{pinMarkerTag, "1"}}, Content: "hello world"}
+		reject, msg := h.RejectEvent(ctx, pinned)
+		assertPrefix(t, "author_note_too_long", reject, msg)
+	})
+
+	// [newcomer_links]: a link-bearing post from a member still inside the newcomer window.
+	t.Run("newcomer_links", func(t *testing.T) {
+		now := time.Unix(10*secondsPerDay, 0)
+		h := NewConfigHolder([]string{orgPK})
+		h.now = func() time.Time { return now }
+		h.SetMemberInfo(fakeMember{boundAt: map[string]int64{"newbie": 9 * secondsPerDay}})
+		if reject, msg := h.RejectEvent(ctx, appData(orgPK, dGov, `{"ncd":3,"nl":true}`)); reject {
+			t.Fatalf("gov rejected: %s", msg)
+		}
+		reject, msg := h.RejectEvent(ctx, note("newbie", "check https://x.com"))
+		assertPrefix(t, "newcomer_links", reject, msg)
+	})
+
+	// [moderator_denied]: a rostered moderator takes an action their (empty) permission scope forbids.
+	t.Run("moderator_denied", func(t *testing.T) {
+		h := NewConfigHolder([]string{orgPK})
+		if reject, msg := h.RejectEvent(ctx, appData(orgPK, dModerators, "", nostr.Tag{"p", "mod"})); reject {
+			t.Fatalf("roster rejected: %s", msg)
+		}
+		// An explicit permissions doc with no default scopes → the mod holds nothing.
+		if reject, msg := h.RejectEvent(ctx, appData(orgPK, dPermissions, `{"def":[]}`)); reject {
+			t.Fatalf("permissions rejected: %s", msg)
+		}
+		reject, msg := h.RejectEvent(ctx, modAction("mod", "ban"))
+		assertPrefix(t, "moderator_denied", reject, msg)
+	})
+}
+
 func TestModLimitsOrganizerExemptAndNonModUnaffected(t *testing.T) {
 	now := time.Unix(0, 0)
 	h := NewConfigHolder([]string{orgPK})

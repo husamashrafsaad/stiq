@@ -97,7 +97,8 @@ const spendDomain = "stiq-spend-v1"
 //
 // v2 (P3): added codeHolderProofInvalid for the holder-bound-token spend-proof gate
 // (holderProofRequired).
-const RejectCodesVersion = 2
+// v3: organizer content/permission codes (organizer.go) + group codes (groups.go).
+const RejectCodesVersion = 3
 
 // reason formats a reject reason with a stable machine-readable code prefix: "[code] prose". A new
 // client switches on the code; the existing client (and any generic Nostr client) still shows the

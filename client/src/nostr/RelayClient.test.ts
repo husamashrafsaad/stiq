@@ -858,6 +858,15 @@ describe('classifyRejection — relay OK-frame reason → {code, retryable} (C3)
       ).toBe(true);
     });
 
+    it('parses the [too_many_tags] bracket code and stays non-retryable (no transient-substring flip)', () => {
+      // The "too many tags" prose contains the transient substring "too many"; the bracket code is now
+      // returned, and the permanent "blocked:" prefix keeps it terminal for the SAME signed event.
+      expect(classifyRejection('[too_many_tags] blocked: too many tags (3, max 2)')).toEqual({
+        code: 'too_many_tags',
+        retryable: false,
+      });
+    });
+
     // Regression: none of the existing bare-prefix / no-prefix shapes may change behaviour.
     it('regression: bare-prefix and plain-prose reasons classify exactly as before', () => {
       expect(classifyRejection('rate-limited: slow down').retryable).toBe(true);

@@ -18,7 +18,14 @@ import {sha256} from '@noble/hashes/sha2.js';
 import {bytesToHex, hexToBytes} from '@noble/hashes/utils.js';
 
 const PROTOCOL_VERSION = 0x61; // version 1
-const BUCKETS = 16;
+/**
+ * DEFAULT initiator fan-out: how many sub-ranges `splitRange()` divides a mismatched range
+ * into per round. This is a purely LOCAL tuning knob, NOT a wire constant — negentropy bounds
+ * are explicit on the wire, so the responder fingerprints exactly whatever ranges arrive
+ * regardless of how the initiator chose to split. A higher fan-out means fewer round-trips at
+ * the cost of larger frames — see the `buckets` constructor param (T10 Tor sync tuning).
+ */
+const DEFAULT_BUCKETS = 16;
 const FINGERPRINT_SIZE = 16; // bytes
 /** Sentinel for the open upper bound. Real timestamps never reach this, so it sorts last. */
 export const MAX_TIMESTAMP = Number.MAX_SAFE_INTEGER;
@@ -228,6 +235,7 @@ export interface ReconcileResult {
 
 export class Negentropy {
   private readonly frameSizeLimit: number;
+  private readonly buckets: number;
   private isClient = false;
   private lastTimestampIn = 0;
   private lastTimestampOut = 0;
@@ -237,12 +245,22 @@ export class Negentropy {
   /**
    * @param storage sealed local items to reconcile against the peer.
    * @param frameSizeLimit max bytes per outbound frame (0 = unlimited). Must be 0 or >= 4096.
+   * @param buckets initiator range fan-out (local tuning knob, wire-compatible). Integer in
+   *   [2,256]; defaults to DEFAULT_BUCKETS (16). Higher = fewer rounds, larger frames.
    */
-  constructor(private readonly storage: NegentropyStorage, frameSizeLimit = 0) {
+  constructor(
+    private readonly storage: NegentropyStorage,
+    frameSizeLimit = 0,
+    buckets: number = DEFAULT_BUCKETS,
+  ) {
     if (frameSizeLimit !== 0 && frameSizeLimit < 4096) {
       throw new Error('negentropy: frameSizeLimit must be 0 or >= 4096');
     }
+    if (!Number.isInteger(buckets) || buckets < 2 || buckets > 256) {
+      throw new Error('negentropy: buckets must be an integer in [2,256]');
+    }
     this.frameSizeLimit = frameSizeLimit === 0 ? Infinity : frameSizeLimit;
+    this.buckets = buckets;
   }
 
   /** Client role: produce the opening message (protocol version + initial range split). */
@@ -400,7 +418,7 @@ export class Negentropy {
   private splitRange(lower: number, upper: number, upperBound: Bound, output: HexWriter): void {
     const numElems = upper - lower;
 
-    if (numElems < BUCKETS * 2) {
+    if (numElems < this.buckets * 2) {
       // Small range: send the full id list.
       this.writeBound(output, upperBound);
       output.writeByte(Mode.IdList);
@@ -409,11 +427,11 @@ export class Negentropy {
         output.writeHex(item.id);
       }
     } else {
-      const itemsPerBucket = Math.floor(numElems / BUCKETS);
-      const bucketsWithExtra = numElems % BUCKETS;
+      const itemsPerBucket = Math.floor(numElems / this.buckets);
+      const bucketsWithExtra = numElems % this.buckets;
       let curr = lower;
 
-      for (let i = 0; i < BUCKETS; i++) {
+      for (let i = 0; i < this.buckets; i++) {
         const bucketSize = itemsPerBucket + (i < bucketsWithExtra ? 1 : 0);
         const ourFingerprint = this.storage.fingerprint(curr, curr + bucketSize);
         curr += bucketSize;

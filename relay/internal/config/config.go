@@ -159,6 +159,16 @@ type Config struct {
 	// 127.0.0.1:9050) so the lookup is anonymized and the URL itself never leaves the device.
 	// Can also be supplied via the SAFE_BROWSING_API_KEY env var (preferred for secrets).
 	SafeBrowsingAPIKey string `json:"safe_browsing_api_key"`
+	// PushWatcherOnion and PushNtfyOnion are the .onion endpoints of the T1 keyless push circuit: the
+	// pushwatcher's HTTP register API and the self-hosted ntfy the watcher pokes. They are PURELY
+	// DESCRIPTIVE: the relay itself neither runs nor trusts either service — it only republishes these
+	// two strings in NIP-11 stiq-capabilities.push so a client can discover the watcher to register
+	// with and pin the ntfy host its endpoint must live under (relayapp.StiqCapabilities). Both default
+	// to "" which means push is OFF (the push block is omitted from NIP-11 entirely); Load() performs NO
+	// default substitution for them. They are RESTART-ONLY: unlike the moderation policy, they are NOT
+	// in the SIGHUP hot-reload set, so changing them requires a relay restart to take effect.
+	PushWatcherOnion string `json:"push_watcher_onion"`
+	PushNtfyOnion    string `json:"push_ntfy_onion"`
 }
 
 func Load(path string) (Config, error) {

@@ -13,8 +13,8 @@ import (
 	"strings"
 	"testing"
 
-	secp256k1 "github.com/decred/dcrd/dcrec/secp256k1/v4"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
+	secp256k1 "github.com/decred/dcrd/dcrec/secp256k1/v4"
 	"github.com/nbd-wtf/go-nostr"
 
 	"github.com/stiq/relay/internal/config"
@@ -230,13 +230,95 @@ func TestStiqCapabilitiesAdvertisesHolderProofRequired(t *testing.T) {
 	}
 }
 
-// TestRejectCodesVersionPinnedAtTwo pins policy.RejectCodesVersion at 2 (P3 added
-// codeHolderProofInvalid). A client switches on this exact number to know the reject-code
-// vocabulary it can rely on, so an accidental revert/bump here must fail loudly.
-func TestRejectCodesVersionPinnedAtTwo(t *testing.T) {
-	if policy.RejectCodesVersion != 2 {
-		t.Fatalf("policy.RejectCodesVersion = %d, want 2 (P3 holder-bound token)", policy.RejectCodesVersion)
+// TestRejectCodesVersionPinnedAtThree pins policy.RejectCodesVersion at 3 (v3 added the organizer
+// content/permission + group reject codes on top of P3's holder-bound-token codes). A client
+// switches on this exact number to know the reject-code vocabulary it can rely on, so an accidental
+// revert/bump here must fail loudly.
+func TestRejectCodesVersionPinnedAtThree(t *testing.T) {
+	if policy.RejectCodesVersion != 3 {
+		t.Fatalf("policy.RejectCodesVersion = %d, want 3 (v3 organizer/group codes)", policy.RejectCodesVersion)
 	}
+}
+
+// TestStiqCapabilitiesPushBlock asserts the optional T1 push discovery block round-trips: it is
+// present with both onions when configured, present carrying whichever single onion is set (the
+// other empty), absent entirely when both are empty, and never disturbs the sibling capability
+// fields (schema_version / enforced / reject_codes_version). The push block is purely descriptive,
+// so this only pins the advertised SHAPE, not any admission behaviour.
+func TestStiqCapabilitiesPushBlock(t *testing.T) {
+	_, enrollPEM := issuerKeyPEM(t)
+	base := func() *config.Config { return &config.Config{IssuerPublicKeys: []string{enrollPEM}} }
+
+	const watcherOnion = "watcherabc23def45678901234567890123456789012345678901234abcd.onion"
+	const ntfyOnion = "ntfyxyz1234567890abcdef1234567890abcdef1234567890abcdef012.onion"
+
+	t.Run("both onions present", func(t *testing.T) {
+		cfg := base()
+		cfg.PushWatcherOnion = watcherOnion
+		cfg.PushNtfyOnion = ntfyOnion
+		m := roundTrip(t, cfg)
+
+		push, ok := m["push"].(map[string]any)
+		if !ok {
+			t.Fatalf("stiq-capabilities missing push block: %v", m["push"])
+		}
+		if push["watcher"] != watcherOnion {
+			t.Errorf("push.watcher = %v, want %q", push["watcher"], watcherOnion)
+		}
+		if push["ntfy"] != ntfyOnion {
+			t.Errorf("push.ntfy = %v, want %q", push["ntfy"], ntfyOnion)
+		}
+
+		// Sibling fields must survive untouched (in particular the reject-code vocabulary version).
+		if got := m["reject_codes_version"].(float64); int(got) != policy.RejectCodesVersion {
+			t.Errorf("reject_codes_version = %v, want %d (unchanged by push)", got, policy.RejectCodesVersion)
+		}
+		if got := m["schema_version"].(float64); int(got) != config.SchemaVersion {
+			t.Errorf("schema_version = %v, want %d (unchanged by push)", got, config.SchemaVersion)
+		}
+		if _, ok := m["enforced"].(map[string]any); !ok {
+			t.Errorf("enforced block missing/altered when push is set: %v", m["enforced"])
+		}
+	})
+
+	t.Run("only watcher set", func(t *testing.T) {
+		cfg := base()
+		cfg.PushWatcherOnion = watcherOnion
+		m := roundTrip(t, cfg)
+		push, ok := m["push"].(map[string]any)
+		if !ok {
+			t.Fatalf("push block should be present when only the watcher onion is set: %v", m["push"])
+		}
+		if push["watcher"] != watcherOnion {
+			t.Errorf("push.watcher = %v, want %q", push["watcher"], watcherOnion)
+		}
+		if push["ntfy"] != "" {
+			t.Errorf("push.ntfy = %v, want \"\" (ntfy onion unset)", push["ntfy"])
+		}
+	})
+
+	t.Run("only ntfy set", func(t *testing.T) {
+		cfg := base()
+		cfg.PushNtfyOnion = ntfyOnion
+		m := roundTrip(t, cfg)
+		push, ok := m["push"].(map[string]any)
+		if !ok {
+			t.Fatalf("push block should be present when only the ntfy onion is set: %v", m["push"])
+		}
+		if push["ntfy"] != ntfyOnion {
+			t.Errorf("push.ntfy = %v, want %q", push["ntfy"], ntfyOnion)
+		}
+		if push["watcher"] != "" {
+			t.Errorf("push.watcher = %v, want \"\" (watcher onion unset)", push["watcher"])
+		}
+	})
+
+	t.Run("absent when both empty", func(t *testing.T) {
+		m := roundTrip(t, base())
+		if _, ok := m["push"]; ok {
+			t.Errorf("push block must be omitted when both onions are empty, got %v", m["push"])
+		}
+	})
 }
 
 // makeCredentialForToken mirrors relay_integration_test.go's makeCredential but blind-signs a

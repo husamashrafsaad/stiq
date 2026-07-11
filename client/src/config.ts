@@ -40,6 +40,104 @@ export const AUTO_LOCK_MS = 5 * 60_000; // 5 minutes
 export const NEGENTROPY_SYNC = true as boolean;
 
 /**
+ * Timing-correlation defense (T15). DEFAULT-ON, invisible: adds a small bounded random delay to
+ * the NETWORK delivery of every outbound write (posts/votes/comments/DM gift wraps/reconnect
+ * resends) and randomizes the background-sync cadence, so an adversary observing Tor traffic
+ * timing cannot align a wire send with the user action that produced it. It never touches the
+ * optimistic UI render (that already happened in `AppRuntime.publishOptimistic`), so there is no
+ * perceived send latency. This flag is the kill-switch: set it `false as boolean` and rebuild to
+ * restore byte-identical legacy timing. Consumed by `AppRuntime.deliver` (send jitter),
+ * `App.tsx`/`syncTask` (randomized period + startup jitter), and `MirrorSet.publish`
+ * (per-secondary stagger). The pure timing modules (`timing/sendJitter.ts`,
+ * `background/syncSchedule.ts`) do NOT read this flag — callers decide.
+ */
+export const TIMING_JITTER = true as boolean;
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+// Ship-dark feature flags (STIQ implementation program, 2026-07-10). Each follows the exact
+// NEGENTROPY_SYNC `as boolean` module-const pattern (the `as boolean` defeats literal-type
+// narrowing so BOTH branches typecheck). Unless noted, default OFF = today's behavior byte-for-byte;
+// flip the const and rebuild to enable. They live together here (config.ts is the single
+// conventional home) so the flag block is the one coordinated merge point across the program.
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * T1 — Real push over Tor via UnifiedPush + self-hosted ntfy + a keyless firehose watcher. Gated
+ * ADDITIONALLY on `caps.push?.watcher` (relay advertised it), the native `StiqUnifiedPush` module,
+ * and an available distributor; any absence silently falls through to the unchanged WorkManager
+ * polling path. Clients-first: ship this true BEFORE the relay advertises the watcher.
+ */
+export const PUSH_UNIFIEDPUSH = false as boolean;
+
+/**
+ * T2 — App-guided auto-escalating transport ladder (per-network memory + hard per-rung timeouts)
+ * replacing the preset-driven connect. OFF = today's ConnectionSheet presets drive connect;
+ * true = App.tsx runs connectGuided() and the Sheet demotes presets to an Advanced escape hatch.
+ */
+export const GUIDED_AUTO_LADDER = false as boolean;
+
+/**
+ * T4 — Tor mobile dormancy: signal the embedded daemon DORMANT on background / ACTIVE on resume
+ * instead of the binary run/force-kill lifecycle. OFF = current force-kill preserved.
+ */
+export const TOR_DORMANCY = false as boolean;
+
+/**
+ * T9 — Signed in-app APK updates over Tor from an F-Droid-format repo carried in the join code.
+ * OFF = no update checks and no data unless the community actually ships a repo path.
+ */
+export const APK_UPDATES = false as boolean;
+
+/**
+ * T10 — Tor-tuned negentropy sync: higher initiator branching factor (SYNC_TOR_BUCKETS) + larger
+ * bounded outbound frames (SYNC_TOR_FRAME_BYTES) + a per-community watermark reconcile window, to
+ * cut reconciliation round-trips over Tor. OFF = buckets 16 / unlimited frame / buildFeedFilter.
+ */
+export const SYNC_TOR_TUNING = false as boolean;
+
+/**
+ * T10 — Low-bandwidth degraded sync: text-only resumable reconcile (drops voice/picture kinds) +
+ * prefetch of the active space's pinned + organizer-authored content ahead of the general reconcile.
+ * OFF = full-fidelity FEED_KINDS, no prefetch.
+ */
+export const SYNC_LOW_BANDWIDTH = false as boolean;
+
+/**
+ * T12 — Trust the relay's machine-readable reject-code table for the retryable/terminal send
+ * decision (gated ALSO on caps.rejectCodesVersion >= CAPS_REJECT_CODES_MACHINE_MIN). This ships
+ * DEFAULT-ON as a kill-switch: calm-message rendering is always on regardless, but the retry
+ * DECISION only switches to the code table once the relay advertises v3; until then it falls back
+ * to the legacy prose heuristic. Set false to force the legacy heuristic even against a v3 relay.
+ */
+export const TRUST_RELAY_REJECT_CODES = true as boolean;
+
+/**
+ * T14 — Deliver organizer-seeded WebTunnel/obfs4 bridge lines (via the join code / community
+ * config) into the transport ladder's bridge resolution. OFF = the built-in bridge set only
+ * (DEFAULT_WEBTUNNEL_BRIDGES is empty), so seeded bridges never load.
+ */
+export const COMMUNITY_SEEDED_BRIDGES = false as boolean;
+
+/**
+ * T16 — Event-store compaction v2 in SqliteEventStore: collapse superseded replaceables, expire
+ * ephemerals, and honor a mutable organizer RetentionPolicy. OFF = no compaction (today's store).
+ */
+export const COMPACTION_V2 = false as boolean;
+
+/**
+ * T17 — Route the embedded-Tor backend through the experimental Arti (pure-Rust) implementation
+ * instead of the bundled C-tor/IPtProxy. Spike-only; OFF = the shipping C-tor backend.
+ */
+export const USE_ARTI_BACKEND = false as boolean;
+
+/**
+ * T18 — Fuzzy Message Detection (FMD) EVALUATION harness. Eval-only, never flipped in a shipped
+ * APK: gates FMD flag-tag injection on DMs/mentions, the client-side detection filter, and the
+ * on-device throughput bench. OFF = no FMD anywhere.
+ */
+export const FMD_EVAL_ENABLED = false as boolean;
+
+/**
  * Newest-N bound applied to a standing live subscription (the feed REQ, and a fresh NIP-29 group's
  * chat resubscription) when the local cache is COLD — i.e. we hold no cached high-water mark for
  * that surface yet. A Nostr REQ carrying a `limit` returns the newest N events first and then

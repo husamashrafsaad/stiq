@@ -48,3 +48,32 @@ export function isCacheExempt(k: number): boolean {
     //                              community/group config, relay PostState, space-key delivery…)
   );
 }
+
+/**
+ * True when kind `k` is a REPLACEABLE or ADDRESSABLE (parameterized-replaceable) kind under Nostr
+ * semantics — the families for which only the NEWEST event per (pubkey, kind[, d-tag]) is
+ * authoritative. STRUCTURAL: decides on the kind NUMBER alone.
+ *
+ * This is DISTINCT from {@link isCacheExempt}. Exemption exists so the CURRENT state is never lost to
+ * a cache clear; this predicate instead identifies where superseded-version COLLAPSE is sound
+ * (SqliteEventStore.pruneSupersededReplaceable, COMPACTION_V2). Collapse deletes only strictly-older
+ * versions, so the newest member of an exempt replaceable/addressable range is always kept — the two
+ * predicates deliberately overlap on 10000-19999 / 30000-39999 without conflicting.
+ */
+export function isReplaceableOrAddressable(k: number): boolean {
+  return (
+    k === 0 || // profile metadata (NIP-01, replaceable)
+    k === 3 || // contact / follow list (NIP-02, replaceable)
+    (k >= 10000 && k <= 19999) || // NIP-51 replaceable lists
+    (k >= 30000 && k <= 39999) //   addressable / parameterized-replaceable
+  );
+}
+
+/**
+ * True when kind `k` is an EPHEMERAL kind (NIP-16 range 20000–29999) — events relays are not expected
+ * to persist. STRUCTURAL. Exposed alongside {@link isReplaceableOrAddressable} for the compaction
+ * engine's transient-kind handling (COMPACTION_V2).
+ */
+export function isEphemeralKind(k: number): boolean {
+  return k >= 20000 && k <= 29999;
+}

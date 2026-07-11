@@ -360,6 +360,81 @@ describe('TorManager', () => {
     });
   });
 
+  describe('getTorVersion() (warn-only PoW-readiness guard)', () => {
+    it('captures the version from a connected event carrying torVersion', async () => {
+      const backend = new ScriptedTorBackend([
+        {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}, torVersion: '0.4.8.22'},
+      ]);
+      const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000});
+
+      expect(await manager.connect()).toBe('connected');
+      expect(manager.getTorVersion()).toBe('0.4.8.22');
+    });
+
+    it('yields null and no warning when the connected event omits torVersion', async () => {
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        const backend = new ScriptedTorBackend([
+          {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
+        ]);
+        const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000});
+
+        expect(await manager.connect()).toBe('connected');
+        expect(manager.getTorVersion()).toBeNull();
+        expect(warn).not.toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('warns exactly once for a sub-0.4.8 daemon WITHOUT changing the resolved state', async () => {
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        const backend = new ScriptedTorBackend([
+          {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}, torVersion: '0.4.6.10'},
+        ]);
+        const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000});
+
+        // The guard is warn-only: connect still resolves 'connected'.
+        expect(await manager.connect()).toBe('connected');
+        expect(manager.getState()).toBe('connected');
+        expect(manager.getTorVersion()).toBe('0.4.6.10');
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(warn.mock.calls[0]?.[0]).toContain('0.4.6.10');
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('does NOT warn for the shipped 0.4.8.22 daemon', async () => {
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        const backend = new ScriptedTorBackend([
+          {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}, torVersion: '0.4.8.22'},
+        ]);
+        const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000});
+
+        await manager.connect();
+        expect(warn).not.toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('clears the captured version on disconnect so it cannot linger across reconnects', async () => {
+      const backend = new ScriptedTorBackend([
+        {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}, torVersion: '0.4.8.22'},
+      ]);
+      const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000});
+
+      await manager.connect();
+      expect(manager.getTorVersion()).toBe('0.4.8.22');
+
+      await manager.disconnect();
+      expect(manager.getTorVersion()).toBeNull();
+    });
+  });
+
   it('matches a secondary mirror credential present only in the onionAuthExtra set (P2 §1.7)', async () => {
     const primaryAuth = {onionHost: 'a'.repeat(56), privKeyBase32: 'A'.repeat(52)};
     const secondaryAuth = {onionHost: 'b'.repeat(56), privKeyBase32: 'B'.repeat(52)};

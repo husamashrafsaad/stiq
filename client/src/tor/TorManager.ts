@@ -11,6 +11,7 @@ import {ALLOW_CLEARNET_FALLBACK} from '../config';
 import type {ConnectionState} from '../connection';
 import type {TorBackend} from './backend';
 import {buildStartConfig} from './bridges';
+import {TOR_MIN_SUPPORTED_VERSION, torVersionAtLeast} from './torVersion';
 import type {BootstrapProgress, SocksProxy, TorBackendEvent, TorStartConfig, TransportType} from './types';
 
 export interface TorManagerOptions {
@@ -75,6 +76,10 @@ function eventToState(event: TorBackendEvent): ConnectionState {
 export class TorManager {
   private state: ConnectionState = 'disconnected';
   private socks: SocksProxy | null = null;
+  // Version string the embedded tor daemon reported on the connected event (GETINFO version), or
+  // null when the backend didn't report one. Surfaced via getTorVersion() for a WARN-ONLY >=0.4.8
+  // guard (onion-service PoW is solved transparently by tor >=0.4.8); it NEVER gates connect.
+  private torVersion: string | null = null;
   private readonly listeners = new Set<(state: ConnectionState) => void>();
   // Latest bootstrap progress (percent + Tor's own summary) for the current attempt, or null when
   // not bootstrapping. Surfaced so the onboarding connect screen reflects the REAL Tor progress.
@@ -135,6 +140,15 @@ export class TorManager {
   /** The active SOCKS proxy, or null. Non-null ONLY while connected. */
   getSocksProxy(): SocksProxy | null {
     return this.state === 'connected' ? this.socks : null;
+  }
+
+  /**
+   * Version string the connected tor daemon reported (e.g. "0.4.8.22"), or null when the backend
+   * didn't report one / no connection has been made. Informational only — used for the warn-only
+   * PoW-readiness guard, never to gate transport.
+   */
+  getTorVersion(): string | null {
+    return this.torVersion;
   }
 
   /**
@@ -301,6 +315,16 @@ export class TorManager {
         }
         if (event.kind === 'connected') {
           this.socks = event.socks;
+          // Capture the daemon's reported version for getTorVersion(). Warn — but do NOT block — if
+          // it's below the minimum that solves onion-service PoW transparently (T5). The shipped
+          // 0.4.8.22 daemon clears this, so the guard is inherently dark; it exists as a
+          // regression/defense-in-depth assertion, never a connect gate.
+          this.torVersion = event.torVersion ?? null;
+          if (this.torVersion && !torVersionAtLeast(this.torVersion, TOR_MIN_SUPPORTED_VERSION)) {
+            console.warn(
+              `[tor] embedded daemon ${this.torVersion} < ${TOR_MIN_SUPPORTED_VERSION}; onion-service PoW may not be solved`,
+            );
+          }
           // A live circuit is 100% by definition — pin the bar there before flipping state so the
           // connecting screen lands on a full bar, not whatever partial percent arrived last.
           this.setBootstrap({percent: 100, summary: this.bootstrap?.summary});
@@ -333,6 +357,8 @@ export class TorManager {
     // events) so a deliberate disconnect can't be undone by an attempt that was mid-flight.
     this.supersede('disconnected');
     this.socks = null;
+    // Drop the captured version too, so a stale value can't linger across reconnects.
+    this.torVersion = null;
     await this.backend.stop().catch(() => undefined);
     this.setState('disconnected');
   }

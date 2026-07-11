@@ -86,6 +86,28 @@ const (
 	kindVoiceComment = 1244
 )
 
+// Stable reject codes for the organizer content/permission path (organizer.go). Codes are
+// lowercase snake_case and MUST stay stable across releases (bump RejectCodesVersion in
+// membership.go on any change). reason() and codeTooManyTags live in membership.go/weight.go and
+// are reused directly here. Added in RejectCodesVersion 3.
+const (
+	codeConfigReserved             = "config_reserved"
+	codeVoiceDisabled              = "voice_disabled"
+	codeTagScope                   = "tag_scope"
+	codeTagNotPermitted            = "tag_not_permitted"
+	codeAuthorNoteTooLong          = "author_note_too_long"
+	codeContentTooLong             = "content_too_long"
+	codeTooMuchMedia               = "too_much_media"
+	codeArticleTooLong             = "article_too_long"
+	codeArticleTooMuchMedia        = "article_too_much_media"
+	codeNewcomerLinks              = "newcomer_links"
+	codeChannelCreateOrganizerOnly = "channel_organizer_only"
+	codeChannelCreateModsOnly      = "channel_mods_only"
+	codeNewcomerChannels           = "newcomer_channels"
+	codeModeratorDenied            = "moderator_denied"
+	codeModRateLimited             = "mod_rate_limited"
+)
+
 // Window is a per-window cap. 0 = unlimited.
 type Window struct {
 	Daily   int
@@ -337,7 +359,7 @@ func (h *ConfigHolder) RejectEvent(_ context.Context, event *nostr.Event) (rejec
 			return false, "" // some other app's data under a non-reserved d tag
 		}
 		if !h.IsOrganizer(event.PubKey) {
-			return true, "blocked: stiq config is reserved to the organizer key"
+			return true, reason(codeConfigReserved, "blocked: stiq config is reserved to the organizer key")
 		}
 		// Apply to live policy ONLY if this event is strictly newer than the last applied config for
 		// this `d` tag. A replayed older organizer-signed event (captured from relay traffic — no
@@ -381,7 +403,7 @@ func (h *ConfigHolder) RejectEvent(_ context.Context, event *nostr.Event) (rejec
 		allow := h.limits.AllowVoice
 		h.mu.RUnlock()
 		if !allow {
-			return true, "blocked: voice messages are disabled in this community"
+			return true, reason(codeVoiceDisabled, "blocked: voice messages are disabled in this community")
 		}
 	}
 	return false, ""
@@ -410,7 +432,7 @@ func (h *ConfigHolder) checkTags(event *nostr.Event) (reject bool, msg string) {
 			}
 		}
 		if count > maxTags {
-			return true, fmt.Sprintf("blocked: too many tags (%d); this community allows at most %d", count, maxTags)
+			return true, reason(codeTooManyTags, fmt.Sprintf("blocked: too many tags (%d); this community allows at most %d", count, maxTags))
 		}
 	}
 	// Per-tag post-type scope (tsc): a tag mapped to a scope may appear only on the matching post
@@ -424,7 +446,7 @@ func (h *ConfigHolder) checkTags(event *nostr.Event) (reject bool, msg string) {
 		for _, tag := range event.Tags {
 			if len(tag) >= 2 && tag[0] == "t" {
 				if sc, ok := tagScopes[tag[1]]; ok && sc != "" && sc != postType {
-					return true, fmt.Sprintf("blocked: tag %q is only allowed on %s posts", tag[1], sc)
+					return true, reason(codeTagScope, fmt.Sprintf("blocked: tag %q is only allowed on %s posts", tag[1], sc))
 				}
 			}
 		}
@@ -435,7 +457,7 @@ func (h *ConfigHolder) checkTags(event *nostr.Event) (reject bool, msg string) {
 	for _, tag := range event.Tags {
 		if len(tag) >= 2 && tag[0] == "t" {
 			if _, ok := community[tag[1]]; !ok {
-				return true, fmt.Sprintf("blocked: tag %q is not permitted in this community", tag[1])
+				return true, reason(codeTagNotPermitted, fmt.Sprintf("blocked: tag %q is not permitted in this community", tag[1]))
 			}
 		}
 	}
@@ -460,7 +482,7 @@ func (h *ConfigHolder) checkAuthorNote(event *nostr.Event) (reject bool, msg str
 		return false, ""
 	}
 	if n := len([]rune(event.Content)); n > rules.authorNoteMax {
-		return true, fmt.Sprintf("blocked: author note is %d characters; this community allows at most %d", n, rules.authorNoteMax)
+		return true, reason(codeAuthorNoteTooLong, fmt.Sprintf("blocked: author note is %d characters; this community allows at most %d", n, rules.authorNoteMax))
 	}
 	return false, ""
 }
@@ -488,20 +510,20 @@ func (h *ConfigHolder) checkPostRules(event *nostr.Event) (reject bool, msg stri
 	case kindNote:
 		if rules.noteMax > 0 {
 			if n := len([]rune(prose)); n > rules.noteMax {
-				return true, fmt.Sprintf("blocked: post is %d characters; this community allows at most %d", n, rules.noteMax)
+				return true, reason(codeContentTooLong, fmt.Sprintf("blocked: post is %d characters; this community allows at most %d", n, rules.noteMax))
 			}
 		}
 		if rules.noteMediaMax > 0 && media > rules.noteMediaMax {
-			return true, fmt.Sprintf("blocked: post has %d media items; this community allows at most %d per post", media, rules.noteMediaMax)
+			return true, reason(codeTooMuchMedia, fmt.Sprintf("blocked: post has %d media items; this community allows at most %d per post", media, rules.noteMediaMax))
 		}
 	case kindLongform:
 		if rules.articleMax > 0 {
 			if n := len(strings.Fields(prose)); n > rules.articleMax {
-				return true, fmt.Sprintf("blocked: article is %d words; this community allows at most %d", n, rules.articleMax)
+				return true, reason(codeArticleTooLong, fmt.Sprintf("blocked: article is %d words; this community allows at most %d", n, rules.articleMax))
 			}
 		}
 		if rules.articleMediaMax > 0 && media > rules.articleMediaMax {
-			return true, fmt.Sprintf("blocked: article has %d media items; this community allows at most %d", media, rules.articleMediaMax)
+			return true, reason(codeArticleTooMuchMedia, fmt.Sprintf("blocked: article has %d media items; this community allows at most %d", media, rules.articleMediaMax))
 		}
 	}
 	return false, ""
@@ -525,7 +547,7 @@ func (h *ConfigHolder) checkNewcomerLinks(event *nostr.Event) (reject bool, msg 
 		return false, ""
 	}
 	if linkRe.MatchString(event.Content) {
-		return true, "blocked: new members can't post links yet"
+		return true, reason(codeNewcomerLinks, "blocked: new members can't post links yet")
 	}
 	return false, ""
 }
@@ -544,16 +566,16 @@ func (h *ConfigHolder) checkChannelCreate(event *nostr.Event) (reject bool, msg 
 	}
 	switch gov.channelCreate {
 	case "org":
-		return true, "blocked: only the organizer can create channels in this community"
+		return true, reason(codeChannelCreateOrganizerOnly, "blocked: only the organizer can create channels in this community")
 	case "mods":
 		if !h.IsModerator(event.PubKey) {
-			return true, "blocked: only moderators can create channels in this community"
+			return true, reason(codeChannelCreateModsOnly, "blocked: only moderators can create channels in this community")
 		}
 	}
 	// Newcomer no-channels: a member inside the window can't create channels. Moderators exempt.
 	if gov.newcomerDays > 0 && gov.newcomerNoChannels && !h.IsModerator(event.PubKey) {
 		if h.isNewcomer(event.PubKey, gov.newcomerDays) {
-			return true, "blocked: new members can't create channels yet"
+			return true, reason(codeNewcomerChannels, "blocked: new members can't create channels yet")
 		}
 	}
 	return false, ""
@@ -592,7 +614,7 @@ func (h *ConfigHolder) checkModAction(event *nostr.Event) (reject bool, msg stri
 	// stiq:permissions) includes it. Checked BEFORE the rate-limit counters so a scope-denied action
 	// never consumes quota. Defaults permissive when no permissions doc is published. (T7)
 	if !h.modActionPermitted(event.PubKey, action) {
-		return true, "blocked: your moderator role does not permit this action"
+		return true, reason(codeModeratorDenied, "blocked: your moderator role does not permit this action")
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -609,10 +631,10 @@ func (h *ConfigHolder) checkModAction(event *nostr.Event) (reject bool, msg stri
 	mc.prune(today)
 	daily, weekly := mc.sums(action, today)
 	if win.Daily > 0 && daily+1 > win.Daily {
-		return true, "blocked: daily " + action + " limit reached"
+		return true, reason(codeModRateLimited, "blocked: daily "+action+" limit reached")
 	}
 	if win.Weekly > 0 && weekly+1 > win.Weekly {
-		return true, "blocked: weekly " + action + " limit reached"
+		return true, reason(codeModRateLimited, "blocked: weekly "+action+" limit reached")
 	}
 	bucket := mc.days[today]
 	if bucket == nil {

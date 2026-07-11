@@ -2,6 +2,7 @@ package ratelimit
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -350,6 +351,85 @@ func itoa(n int) string {
 		n /= 10
 	}
 	return string(b[i:])
+}
+
+// TestRetryAfterSuffix pins the machine-readable "(retry_after=60)" suffix and the stable "[code]"
+// prefix on the two fixed 60-second-window rejections (DM + mailbox) (T12-S2). A new client parses
+// both; a generic client still shows the readable prose.
+func TestRetryAfterSuffix(t *testing.T) {
+	t.Run("dm", func(t *testing.T) {
+		src := &fakeSource{limits: policy.Limits{DMGlobalPerMin: 1}}
+		l := New(src)
+		if reject, msg := l.RejectEvent(context.Background(), ev(1059, "ephemeral")); reject {
+			t.Fatalf("first DM should pass: %s", msg)
+		}
+		reject, msg := l.RejectEvent(context.Background(), ev(1059, "ephemeral"))
+		if !reject {
+			t.Fatal("2nd DM in a minute should hit the global cap")
+		}
+		if !strings.HasPrefix(msg, "[rate_limited_dm] ") {
+			t.Errorf("DM reject %q must begin with [rate_limited_dm]", msg)
+		}
+		if !strings.Contains(msg, "(retry_after=60)") {
+			t.Errorf("DM reject %q must carry the (retry_after=60) suffix", msg)
+		}
+	})
+
+	t.Run("mailbox", func(t *testing.T) {
+		src := &fakeSource{limits: policy.Limits{MailboxPerMin: 1}}
+		l := New(src)
+		if reject, msg := l.RejectEvent(context.Background(), ev(9024, "ephemeral")); reject {
+			t.Fatalf("first mailbox request should pass: %s", msg)
+		}
+		reject, msg := l.RejectEvent(context.Background(), ev(9024, "ephemeral"))
+		if !reject {
+			t.Fatal("2nd mailbox request in a minute should hit the global cap")
+		}
+		if !strings.HasPrefix(msg, "[rate_limited_mailbox] ") {
+			t.Errorf("mailbox reject %q must begin with [rate_limited_mailbox]", msg)
+		}
+		if !strings.Contains(msg, "(retry_after=60)") {
+			t.Errorf("mailbox reject %q must carry the (retry_after=60) suffix", msg)
+		}
+	})
+}
+
+// TestSecondsToNextUTCDay pins the daily retry_after math against a fixed clock: seconds to the next
+// 00:00:00 UTC boundary, clamped to [1, 86400] and never 0/negative.
+func TestSecondsToNextUTCDay(t *testing.T) {
+	cases := []struct {
+		name string
+		now  time.Time
+		want int64
+	}{
+		{"thirty-seconds-before-midnight", time.Date(2026, 7, 11, 23, 59, 30, 0, time.UTC), 30},
+		{"exactly-midnight", time.Date(2026, 7, 11, 0, 0, 0, 0, time.UTC), 86400},
+	}
+	for _, c := range cases {
+		if got := secondsToNextUTCDay(c.now); got != c.want {
+			t.Errorf("%s: secondsToNextUTCDay = %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
+// TestDailyUserLimitRetryAfter drives the per-user daily post cap and asserts the daily rejection
+// carries a machine-readable "(retry_after=" hint (the seconds-to-UTC-midnight value).
+func TestDailyUserLimitRetryAfter(t *testing.T) {
+	src := &fakeSource{limits: policy.Limits{Posts: policy.Window{Daily: 1}}}
+	l := New(src)
+	if reject, msg := l.RejectEvent(context.Background(), ev(1, "alice")); reject {
+		t.Fatalf("first post should pass: %s", msg)
+	}
+	reject, msg := l.RejectEvent(context.Background(), ev(1, "alice"))
+	if !reject {
+		t.Fatal("2nd post should hit the daily cap")
+	}
+	if !strings.HasPrefix(msg, "[rate_limited] ") {
+		t.Errorf("daily reject %q must begin with [rate_limited]", msg)
+	}
+	if !strings.Contains(msg, "(retry_after=") {
+		t.Errorf("daily reject %q must carry a (retry_after=<sec>) hint", msg)
+	}
 }
 
 func TestUncappedCategoryAndPrune(t *testing.T) {

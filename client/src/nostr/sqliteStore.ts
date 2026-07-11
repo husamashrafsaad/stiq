@@ -34,7 +34,8 @@
  */
 import type {Event} from 'nostr-tools/pure';
 import type {EventStore, FeedQuery, CacheDeleteOpts} from './store';
-import {isCacheExempt} from './cacheExempt';
+import {isCacheExempt, isReplaceableOrAddressable} from './cacheExempt';
+import {COMPACTION_V2} from '../config';
 
 // ─── Bounded retention (off-boot prune) ──────────────────────────────────────────────────────────
 // The durable cache was unbounded and unpruned, so cold start scaled with app age: warmKind() runs
@@ -50,6 +51,31 @@ export const REACTION_RETENTION = 8000;
 /** Every other prunable (non-exempt) timeline kind: posts, comments, channel/group messages, etc. */
 export const TIMELINE_RETENTION = 3000;
 
+/**
+ * Mutable retention policy read at prune time (COMPACTION_V2). The two caps replace the formerly
+ * hardcoded {@link REACTION_RETENTION}/{@link TIMELINE_RETENTION} constants; the optional age bound
+ * and the collapse toggle drive the new compaction passes. DEFAULTS reproduce today's behavior exactly
+ * (no age bound), so a store built without a policy — or with the COMPACTION_V2 flag off — prunes
+ * byte-for-byte as it does today. T16-S2 hot-updates this from an organizer stiq:storage doc.
+ */
+export interface RetentionPolicy {
+  /** Count cap for kind-7 reactions (the largest bucket). */
+  reactionCap: number;
+  /** Count cap for every other prunable (non-exempt) timeline kind. */
+  timelineCap: number;
+  /** Max age (unix-seconds) beyond which non-exempt rows are age-expired. Unset = no age bound. */
+  maxAgeSeconds?: number;
+  /** Whether superseded replaceable/addressable versions may be collapsed. */
+  collapseReplaceable: boolean;
+}
+
+/** Defaults preserve today's caps with no age bound and no collapse toggle set. */
+export const DEFAULT_RETENTION_POLICY: RetentionPolicy = {
+  reactionCap: REACTION_RETENTION,
+  timelineCap: TIMELINE_RETENTION,
+  collapseReplaceable: false,
+};
+
 /** Delay before the one-shot retention prune fires, so it never competes with first paint / warm. */
 const PRUNE_DELAY_MS = 5000;
 
@@ -59,9 +85,45 @@ const PRUNE_DELAY_MS = 5000;
 // here so existing callers/tests can keep importing the retention name.
 const isRetentionExempt = isCacheExempt;
 
-/** Retention cap for a prunable kind: reactions get the larger bucket, everything else the default. */
-function retentionCapFor(k: number): number {
-  return k === 7 ? REACTION_RETENTION : TIMELINE_RETENTION; // kind 7 = NIP-25 reaction
+/**
+ * The addressable d-tag of a row's stored `tags` JSON: the value of the first `['d', …]` tag, or ''
+ * (the empty-address bucket, which covers plain replaceable kinds like 0/3/10000 that carry no d-tag).
+ * Tolerant of malformed JSON — a row that won't parse is grouped under the empty address rather than
+ * throwing, so one bad row can't abort a whole collapse pass.
+ */
+function dTagOf(tagsJson: string): string {
+  try {
+    const tags = JSON.parse(tagsJson) as unknown[];
+    if (Array.isArray(tags)) {
+      for (const t of tags) {
+        if (Array.isArray(t) && t[0] === 'd') return typeof t[1] === 'string' ? t[1] : '';
+      }
+    }
+  } catch {
+    // fall through to the empty address
+  }
+  return '';
+}
+
+/**
+ * The NIP-40 `expiration` unix-seconds value from a row's stored `tags` JSON, or undefined when the
+ * event carries no (finite) expiration tag. Tolerant of malformed JSON.
+ */
+function expirationOf(tagsJson: string): number | undefined {
+  try {
+    const tags = JSON.parse(tagsJson) as unknown[];
+    if (Array.isArray(tags)) {
+      for (const t of tags) {
+        if (Array.isArray(t) && t[0] === 'expiration' && t[1] != null) {
+          const v = Number(t[1]);
+          if (Number.isFinite(v)) return v;
+        }
+      }
+    }
+  } catch {
+    // no usable expiration
+  }
+  return undefined;
 }
 
 // The minimal surface we need from the native SQLite driver.
@@ -100,7 +162,12 @@ export class SqliteEventStore implements EventStore {
   private _pruneTimer: ReturnType<typeof setTimeout> | undefined;
   private _closed = false;
 
-  constructor(private readonly db: SqliteDb) {
+  // Mutable retention policy (COMPACTION_V2). Defaults reproduce today's caps; read at prune time so a
+  // setRetentionPolicy() between prunes (T16-S2 org hot-update) takes effect on the NEXT run.
+  private policy: RetentionPolicy;
+
+  constructor(private readonly db: SqliteDb, policy?: Partial<RetentionPolicy>) {
+    this.policy = {...DEFAULT_RETENTION_POLICY, ...(policy ?? {})};
     this.db.execute(
       `CREATE TABLE IF NOT EXISTS events (
          id TEXT PRIMARY KEY, pubkey TEXT NOT NULL, created_at INTEGER NOT NULL,
@@ -117,6 +184,20 @@ export class SqliteEventStore implements EventStore {
       | undefined;
     this._size = row?.n ?? 0;
     this.scheduleRetentionPrune();
+  }
+
+  /**
+   * Shallow-merge `policy` into the active retention policy; the change takes effect on the NEXT
+   * pruneRetention (caps are read per-run). Used by T16-S2 to apply an organizer-published
+   * stiq:storage doc to a live per-community store without reopening it. No prune is triggered here.
+   */
+  setRetentionPolicy(policy: Partial<RetentionPolicy>): void {
+    this.policy = {...this.policy, ...policy};
+  }
+
+  /** Retention cap for a prunable kind, read from the mutable policy (reactions get the larger bucket). */
+  private retentionCapFor(k: number): number {
+    return k === 7 ? this.policy.reactionCap : this.policy.timelineCap; // kind 7 = NIP-25 reaction
   }
 
   /** Insert `event` into the in-memory mirror (id-keyed Maps dedupe). */
@@ -219,7 +300,7 @@ export class SqliteEventStore implements EventStore {
     for (const {kind, n} of counts) {
       if (this._closed) break;
       if (isRetentionExempt(kind)) continue;
-      const cap = retentionCapFor(kind);
+      const cap = this.retentionCapFor(kind);
       if (n <= cap) continue;
       const dropped = this.pruneKind(kind, cap);
       if (dropped > 0) {
@@ -227,6 +308,16 @@ export class SqliteEventStore implements EventStore {
         // Yield between kinds so a big prune can't block a touch/frame in one synchronous burst.
         await new Promise<void>(resolve => setTimeout(resolve, 0));
       }
+    }
+    // COMPACTION_V2 (ship-dark): AFTER the count-cap trim, collapse superseded replaceable/addressable
+    // versions and expire transient rows (age + NIP-40). Gated on the flag so the flag-OFF store runs
+    // exactly today's count-cap prune with no new SQL and no extra deletions. Each new pass yields once
+    // so a large collapse/expiry can't jank a frame — same discipline as the per-kind loop above.
+    if (COMPACTION_V2 && !this._closed) {
+      pruned += this.pruneSupersededReplaceable();
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+      pruned += this.expireEphemeral(Math.floor(Date.now() / 1000));
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
     }
     return pruned;
   }
@@ -258,6 +349,129 @@ export class SqliteEventStore implements EventStore {
     this._size = Math.max(0, this._size - doomed.length);
     this.bumpKind(k); // invalidate downstream feed/channel caches, exactly like save()/remove()
     return doomed.length;
+  }
+
+  /**
+   * COMPACTION_V2 pass 1 — collapse SUPERSEDED replaceable/addressable versions. Under Nostr semantics
+   * only the newest event per (pubkey, kind[, d-tag]) is authoritative, so strictly-older versions are
+   * dead weight. For each replaceable/addressable kind present ({@link isReplaceableOrAddressable}) we
+   * group its rows by pubkey + d-tag, keep the winner (max created_at; ties broken by the
+   * lexicographically-GREATER id, the Nostr replaceable tiebreak used here), and delete every OTHER id.
+   *
+   * SAFE next to {@link isRetentionExempt}: it removes ONLY strictly-older versions, so the newest
+   * member of an exempt range (10000-19999 lists, 30000-39999 config) is always kept — a lone/newest
+   * row (a group of one) is never touched. Deletes doomed ids in chunks within SQLite's bound-variable
+   * limit, mirrors the removals into byId/byKind, decrements `_size`, and bumps each touched kind's
+   * version counter EXACTLY once so downstream feed/channel caches invalidate. Returns rows removed.
+   */
+  private pruneSupersededReplaceable(): number {
+    const kinds = (this.db.execute('SELECT DISTINCT kind FROM events;').rows._array as {
+      kind: number;
+    }[])
+      .map(r => r.kind)
+      .filter(isReplaceableOrAddressable);
+    let removed = 0;
+    for (const kind of kinds) {
+      if (this._closed) break;
+      const rows = this.db.execute(
+        'SELECT id, pubkey, created_at, tags FROM events WHERE kind = ?;',
+        [kind],
+      ).rows._array as {id: string; pubkey: string; created_at: number; tags: string}[];
+      // Group each address (pubkey + d-tag) so only its newest version is retained.
+      const groups = new Map<string, {id: string; created_at: number}[]>();
+      for (const r of rows) {
+        const key = `${r.pubkey} ${dTagOf(r.tags)}`;
+        let g = groups.get(key);
+        if (!g) groups.set(key, (g = []));
+        g.push({id: r.id, created_at: r.created_at});
+      }
+      const doomed: string[] = [];
+      for (const g of groups.values()) {
+        if (g.length < 2) continue; // sole row for an address is the newest — never collapsed
+        let winner = g[0]!;
+        for (const e of g) {
+          // newest wins; a created_at tie is broken by the lexicographically-greater id
+          if (
+            e.created_at > winner.created_at ||
+            (e.created_at === winner.created_at && e.id > winner.id)
+          ) {
+            winner = e;
+          }
+        }
+        for (const e of g) if (e.id !== winner.id) doomed.push(e.id);
+      }
+      removed += this.deleteIdsForKind(kind, doomed);
+    }
+    return removed;
+  }
+
+  /**
+   * COMPACTION_V2 pass 2 — age/NIP-40 expiry of TRANSIENT rows. Two removals, both restricted to
+   * NON-exempt kinds ({@link deletableKinds}, which already drops DMs + every durable-state family):
+   *   1. If `policy.maxAgeSeconds` is set, delete every non-exempt row with created_at older than
+   *      `nowSeconds - maxAgeSeconds`, reusing {@link deleteKindOlderThan} per kind. Unset = skip (so
+   *      with no age bound this pass removes ONLY NIP-40-expired rows).
+   *   2. A single extra scan drops any non-exempt row carrying a NIP-40 `expiration` tag whose value
+   *      is already in the past (< nowSeconds), regardless of age.
+   * Every removal keeps the RAM mirror, `_size` and the per-kind version counters in lockstep. Returns
+   * the total rows removed.
+   */
+  private expireEphemeral(nowSeconds: number): number {
+    let removed = 0;
+    const kinds = this.deletableKinds(undefined); // non-exempt kinds present in the durable store
+    // 1. Age-based expiry (only when an age bound is configured).
+    if (this.policy.maxAgeSeconds != null) {
+      const cutoff = nowSeconds - this.policy.maxAgeSeconds;
+      for (const kind of kinds) {
+        if (this._closed) break;
+        removed += this.deleteKindOlderThan(kind, cutoff);
+      }
+    }
+    // 2. NIP-40 expiration — one scan; group the already-expired ids by kind for lock-step bookkeeping.
+    const scan = this.db.execute('SELECT id, kind, tags FROM events;').rows._array as {
+      id: string;
+      kind: number;
+      tags: string;
+    }[];
+    const expiredByKind = new Map<number, string[]>();
+    for (const r of scan) {
+      if (isRetentionExempt(r.kind)) continue; // never expire a DM or a durable-state event
+      const exp = expirationOf(r.tags);
+      if (exp !== undefined && exp < nowSeconds) {
+        let ids = expiredByKind.get(r.kind);
+        if (!ids) expiredByKind.set(r.kind, (ids = []));
+        ids.push(r.id);
+      }
+    }
+    for (const [kind, ids] of expiredByKind) {
+      if (this._closed) break;
+      removed += this.deleteIdsForKind(kind, ids);
+    }
+    return removed;
+  }
+
+  /**
+   * Delete `ids` (all of kind `k`) from the durable table in chunks within SQLite's bound-variable
+   * limit, then bring the RAM mirror, `_size` and the per-kind version counter back in step (exactly
+   * as pruneKind/deleteKindOlderThan do). Bumps the kind's version ONCE when anything was removed, so
+   * downstream feed/channel caches invalidate. No-op (returns 0) for an empty id list. Shared by the
+   * COMPACTION_V2 collapse + NIP-40 expiry passes.
+   */
+  private deleteIdsForKind(k: number, ids: string[]): number {
+    if (ids.length === 0) return 0;
+    for (let i = 0; i < ids.length; i += 400) {
+      const chunk = ids.slice(i, i + 400);
+      const placeholders = chunk.map(() => '?').join(',');
+      this.db.execute(`DELETE FROM events WHERE id IN (${placeholders});`, chunk);
+    }
+    const bucket = this.byKind.get(k);
+    for (const id of ids) {
+      this.byId.delete(id);
+      bucket?.delete(id);
+    }
+    this._size = Math.max(0, this._size - ids.length);
+    this.bumpKind(k);
+    return ids.length;
   }
 
   /**

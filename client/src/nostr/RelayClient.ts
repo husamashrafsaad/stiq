@@ -21,6 +21,7 @@ import {
   type ReqFilter,
 } from './protocol';
 import {Negentropy, NegentropyStorage, type Item as NegItem} from './negentropy';
+import {parseRejection, legacyRetryable} from './rejection';
 import type {RelaySocket} from './socket';
 import type {EventStore} from './store';
 import {TAG_TOKEN} from '../blind/protocol';
@@ -157,86 +158,23 @@ export interface RejectionClass {
   retryable: boolean;
 }
 
-/** Prefixes whose rejection is PERMANENT: re-sending the same signed event just earns the same "no". */
-const NON_RETRYABLE_CODES: ReadonlySet<string> = new Set([
-  'blocked', // relay policy block
-  'invalid', // malformed / invalid event
-  'auth-required', // needs NIP-42 authentication
-  'restricted', // needs membership / not permitted
-  'pow', // insufficient PoW — the SAME event carries the SAME insufficient PoW, so it re-rejects
-]);
-
 /**
- * Substrings marking a TRANSIENT refusal — the relay is momentarily saying "not now" (load / rate /
- * an event it already holds), so a later attempt or a reconnect may well land. `duplicate` means the
- * relay already stored this event, which a retry harmlessly de-dupes rather than a terminal failure.
- * `could not record` covers the relay's transient storage-hiccup prose alongside the codes below.
- */
-const TRANSIENT_SUBSTRINGS: readonly string[] = [
-  'rate-limit',
-  'too many',
-  'slow down',
-  'try again',
-  'temporarily',
-  'duplicate',
-  'could not record',
-];
-
-/**
- * Relay codes that are TRANSIENT despite not matching the substring heuristics above: a momentary
- * relay-side storage failure recording the blind token/membership row (`"[record_token_error] error:
- * could not record token"` / `"[record_membership_error] ..."`). Re-sending the exact same signed
- * event may well land once the relay's storage hiccup clears.
- */
-const RETRYABLE_CODES: ReadonlySet<string> = new Set(['record_token_error', 'record_membership_error']);
-
-/**
- * Classify a relay OK-frame rejection `message` into `{code, retryable}` (C3). Keyed off the known
- * relay prose prefixes:
- *   • `blocked:` / `invalid:` / `auth-required:` / `restricted:` / `pow:` → NON-retryable (permanent).
- *   • a known-transient class (`rate-limit`, `too many`, `slow down`, `try again`, `temporarily`,
- *     `duplicate`, `could not record`) or code (`record_token_error`, `record_membership_error`) →
- *     RETRYABLE.
- *   • DEFAULT (an unknown/unclassified reason) → NON-retryable. This preserves B1's core win: an
- *     unclassified rejection stays terminal and is never infinitely re-uploaded over Tor.
+ * Classify a relay OK-frame rejection `message` into `{code, retryable}` (C3). Delegates to the pure
+ * {@link parseRejection} / {@link legacyRetryable} substrate in `./rejection`:
+ *   • `code` is the authoritative bracket code (`[token_required] …` → `token_required`), falling
+ *     back to the legacy bare `code:` prose prefix (`blocked:`/`invalid:`/`auth-required:`/…), or
+ *     `'unknown'` when the reason carries neither. This is what lets handleSubError still detect
+ *     bracket-less `auth-required:`/`restricted:` CLOSED frames.
+ *   • `retryable` is the legacy prose heuristic — a permanent prefix (blocked/invalid/auth/restricted/
+ *     pow) → false, a known-transient class/code → true, an unclassified reason → false (the B1 win:
+ *     it stays terminal and is never infinitely re-uploaded over Tor).
  *
- * The permanent-prefix check runs FIRST, so `blocked: too many tags` classifies as a policy block
- * (non-retryable) even though its human text contains "too many" — the machine prefix wins.
- *
- * WIRE FORMAT: the relay actually formats a rejection as `"[code] human text"` (e.g. `"[token_
- * required] blocked: this community requires a posting token"`) — a bracketed machine code, not a
- * bare `code:` prefix at the string start. This strips a leading `[code]` bracket (if present) and
- * uses its contents as `code`, then ALSO still parses a bare `code:` prefix on whatever text follows
- * the bracket (or on the whole message when there is no bracket) — so e.g. `blocked:` inside the
- * human text following `[token_required]` still routes through the permanent-prefix check above, and
- * a message with no bracket at all (today's non-schema relay prose, and every existing test fixture)
- * classifies exactly as before.
- *
- * Schema-forward: at/above {@link import('./capabilities').CAPS_SCHEMA_ERROR_CODES} the relay
- * guarantees the bracketed code is a stable machine code, so the heuristic becomes authoritative
- * rather than best-effort.
+ * The retry DECISION stays on this legacy heuristic here so the outbox path is unchanged pre-flip; the
+ * machine-code-trusting decision (via {@link isRetryable}) is gated separately in AppRuntime.deliver.
+ * Parsing the `[code]` bracket for the RETURNED `code` is an unconditional correctness fix.
  */
 export function classifyRejection(message: string): RejectionClass {
-  const msg = (message ?? '').trim();
-  const lower = msg.toLowerCase();
-
-  const bracketMatch = /^\[([a-z][a-z0-9_-]*)\]\s*/.exec(lower);
-  const rest = bracketMatch ? lower.slice(bracketMatch[0].length) : lower;
-  const barePrefixMatch = /^([a-z][a-z-]*):/.exec(rest);
-  const barePrefixCode = barePrefixMatch ? barePrefixMatch[1]! : '';
-  const code = bracketMatch ? bracketMatch[1]! : barePrefixCode;
-
-  if (NON_RETRYABLE_CODES.has(code) || NON_RETRYABLE_CODES.has(barePrefixCode)) {
-    return {code, retryable: false};
-  }
-  if (
-    RETRYABLE_CODES.has(code) ||
-    RETRYABLE_CODES.has(barePrefixCode) ||
-    TRANSIENT_SUBSTRINGS.some(t => rest.includes(t))
-  ) {
-    return {code: code || 'transient', retryable: true};
-  }
-  return {code: code || 'unknown', retryable: false};
+  return {code: parseRejection(message).code || 'unknown', retryable: legacyRetryable(message)};
 }
 
 /**

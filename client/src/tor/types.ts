@@ -58,12 +58,22 @@ export interface TorStartConfig {
 /**
  * Status events emitted by the native backend as Tor boots and connects.
  * `connected` carries the SOCKS proxy the app must route ALL traffic through.
+ *
+ * The `connected` variant is the shared extension point for metadata the native daemon can
+ * report about the live circuit. It already carries `torVersion` (below); a later subtask
+ * (T2-S2) will add an optional `networkClass` field to this SAME variant — keep new circuit
+ * metadata OPTIONAL and hang it here so the wire shape stays backward-compatible.
  */
 export type TorBackendEvent =
   | { kind: 'stopped' }
   | { kind: 'starting' }
   | { kind: 'bootstrapping'; percent: number; summary?: string }
-  | { kind: 'connected'; socks: SocksProxy }
+  /**
+   * `torVersion`: version string from the daemon's GETINFO version (e.g. "0.4.8.22"). Used ONLY
+   * for a warn-only `>=0.4.8` guard (so onion-service PoW is solved transparently); never to gate
+   * or block connect. Optional — a backend that can't read it omits the field.
+   */
+  | { kind: 'connected'; socks: SocksProxy; torVersion?: string }
   | { kind: 'error'; message: string };
 
 /**

@@ -13,6 +13,20 @@ import (
 	"github.com/stiq/relay/internal/groups"
 )
 
+// Stable reject codes for the NIP-29 group path (groups.go). Lowercase snake_case, stable across
+// releases (bump RejectCodesVersion in membership.go on any change). reason() lives in
+// membership.go and is reused directly. Added in RejectCodesVersion 3.
+const (
+	codeGroupStateManaged = "group_state_managed"
+	codeGroupMissingTag   = "group_missing_tag"
+	codeUnknownGroup      = "unknown_group"
+	codeNotGroupMember    = "not_group_member"
+	codeBroadcastOnly     = "broadcast_only"
+	codeCommentsClosed    = "comments_closed"
+	codeReactionsClosed   = "reactions_closed"
+	codeGroupQueryScope   = "group_query_scope"
+)
+
 // GroupGuard enforces NIP-29 on the request path:
 //   - management events (9000-9007, 9021, 9022) are validated + applied to group state, and on
 //     acceptance the relay (re)emits the 39000-39003 replaceable state events, signed by the
@@ -76,7 +90,7 @@ func (gg *GroupGuard) RejectEvent(_ context.Context, event *nostr.Event) (reject
 	switch {
 	case groups.IsStateKind(event.Kind):
 		// Group state is relay-managed; clients may never publish it.
-		return true, "blocked: group state (39000-39005) is relay-managed"
+		return true, reason(codeGroupStateManaged, "blocked: group state (39000-39005) is relay-managed")
 
 	case groups.IsManagementKind(event.Kind):
 		reject, msg = gg.store.Apply(event)
@@ -110,13 +124,13 @@ func (gg *GroupGuard) RejectEvent(_ context.Context, event *nostr.Event) (reject
 func (gg *GroupGuard) guardGroupEvent(event *nostr.Event) (reject bool, msg string) {
 	groupID := groups.GroupID(event)
 	if groupID == "" {
-		return true, "blocked: group chat event missing h tag"
+		return true, reason(codeGroupMissingTag, "blocked: group chat event missing h tag")
 	}
 	if !gg.store.Exists(groupID) {
-		return true, "blocked: unknown group"
+		return true, reason(codeUnknownGroup, "blocked: unknown group")
 	}
 	if !gg.store.IsMember(groupID, event.PubKey) {
-		return true, "blocked: not a member of this group"
+		return true, reason(codeNotGroupMember, "blocked: not a member of this group")
 	}
 
 	isAdmin := gg.store.IsAdmin(groupID, event.PubKey)
@@ -133,19 +147,19 @@ func (gg *GroupGuard) guardGroupEvent(event *nostr.Event) (reject bool, msg stri
 	switch event.Kind {
 	case groups.KindChat, groups.KindThread:
 		// Top-level posts are admins-only in a broadcast channel.
-		return true, "blocked: broadcast channel — only admins may post"
+		return true, reason(codeBroadcastOnly, "blocked: broadcast channel — only admins may post")
 	case groups.KindThreadReply:
 		// Audience comments allowed only if the parent post has comments opened.
 		parent := groups.ETag(event)
 		if parent == "" || !gg.store.InteractionState(groupID, parent).Comments {
-			return true, "blocked: comments are closed on this post"
+			return true, reason(codeCommentsClosed, "blocked: comments are closed on this post")
 		}
 		return false, ""
 	case groups.KindReaction:
 		// Audience reactions allowed only if the target post has reactions opened.
 		target := groups.ETag(event)
 		if target == "" || !gg.store.InteractionState(groupID, target).Reactions {
-			return true, "blocked: reactions are closed on this post"
+			return true, reason(codeReactionsClosed, "blocked: reactions are closed on this post")
 		}
 		return false, ""
 	}
@@ -363,5 +377,5 @@ func RequireScopedGroupQuery(_ context.Context, filter nostr.Filter) (reject boo
 		len(filter.Tags["h"]) > 0 || len(filter.Tags["d"]) > 0 {
 		return false, ""
 	}
-	return true, "blocked: group queries must specify a group (h/d), author, or id"
+	return true, reason(codeGroupQueryScope, "blocked: group queries must specify a group (h/d), author, or id")
 }

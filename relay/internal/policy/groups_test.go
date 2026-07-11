@@ -2,6 +2,7 @@ package policy
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/nbd-wtf/go-nostr"
@@ -277,6 +278,58 @@ func TestFeedReactionWithoutHTagPassesThrough(t *testing.T) {
 	if r, _ := reject(g, &nostr.Event{Kind: groups.KindReaction, PubKey: gRando, Tags: nostr.Tags{tag("e", "somefeedpost")}}); r {
 		t.Fatal("feed reaction (no h tag) must pass through the group guard")
 	}
+}
+
+// TestGroupRejectCodes drives representative rejecting group events through GroupGuard.RejectEvent
+// and asserts each carries the stable "[code]" prefix (T12). group_missing_tag, unknown_group and
+// group_query_scope are reachable too but exercised elsewhere; this covers the 5 the plan calls out.
+func TestGroupRejectCodes(t *testing.T) {
+	assertPrefix := func(t *testing.T, code string, reject bool, msg string) {
+		t.Helper()
+		if !reject {
+			t.Fatalf("expected a rejection carrying %q, got accept", code)
+		}
+		if !strings.HasPrefix(msg, "["+code+"] ") {
+			t.Fatalf("reject reason %q must begin with [%s]", msg, code)
+		}
+	}
+
+	// [group_state_managed]: a client may never publish relay-managed state (39000-39005).
+	t.Run("group_state_managed", func(t *testing.T) {
+		g, _ := newGuard()
+		rej, msg := reject(g, &nostr.Event{Kind: groups.KindMembers, PubKey: gOwner, Tags: nostr.Tags{tag("d", "g1")}})
+		assertPrefix(t, "group_state_managed", rej, msg)
+	})
+
+	// [not_group_member]: a non-member cannot chat in an existing group.
+	t.Run("not_group_member", func(t *testing.T) {
+		g, _ := newGuard()
+		reject(g, &nostr.Event{Kind: groups.KindCreateGroup, PubKey: gOwner, Tags: nostr.Tags{tag("h", "g1"), tag("closed")}})
+		rej, msg := reject(g, &nostr.Event{Kind: groups.KindChat, PubKey: gRando, Tags: nostr.Tags{tag("h", "g1")}})
+		assertPrefix(t, "not_group_member", rej, msg)
+	})
+
+	// [broadcast_only]: audience members can't post top-level messages in a broadcast channel.
+	t.Run("broadcast_only", func(t *testing.T) {
+		g, _ := newGuard()
+		reject(g, &nostr.Event{Kind: groups.KindCreateGroup, PubKey: gOwner, Tags: nostr.Tags{tag("h", "g1"), tag("broadcast"), tag("open")}})
+		reject(g, &nostr.Event{Kind: groups.KindJoinRequest, PubKey: gMember, Tags: nostr.Tags{tag("h", "g1")}})
+		rej, msg := reject(g, &nostr.Event{Kind: groups.KindChat, PubKey: gMember, Tags: nostr.Tags{tag("h", "g1")}})
+		assertPrefix(t, "broadcast_only", rej, msg)
+	})
+
+	// [comments_closed] / [reactions_closed]: audience interactions on a closed broadcast post.
+	t.Run("comments_and_reactions_closed", func(t *testing.T) {
+		g, _ := newGuard()
+		reject(g, &nostr.Event{Kind: groups.KindCreateGroup, PubKey: gOwner, Tags: nostr.Tags{tag("h", "g1"), tag("broadcast"), tag("open")}})
+		reject(g, &nostr.Event{Kind: groups.KindJoinRequest, PubKey: gMember, Tags: nostr.Tags{tag("h", "g1")}})
+
+		rej, msg := reject(g, &nostr.Event{Kind: groups.KindThreadReply, PubKey: gMember, Tags: nostr.Tags{tag("h", "g1"), tag("e", "postA")}})
+		assertPrefix(t, "comments_closed", rej, msg)
+
+		rej, msg = reject(g, &nostr.Event{Kind: groups.KindReaction, PubKey: gMember, Tags: nostr.Tags{tag("h", "g1"), tag("e", "postA")}})
+		assertPrefix(t, "reactions_closed", rej, msg)
+	})
 }
 
 func TestRequireScopedGroupQuery(t *testing.T) {

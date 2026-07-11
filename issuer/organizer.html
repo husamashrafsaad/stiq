@@ -85,6 +85,7 @@ input.lim:focus{border-color:var(--acc)}
   <button onclick="switchTab('gov')">Governance</button>
   <button onclick="switchTab('community-cfg')">Community</button>
   <button onclick="switchTab('ranking')">Rising</button>
+  <button onclick="switchTab('storage')">Storage</button>
   <button onclick="switchTab('guide')">Guide</button>
   <button onclick="switchTab('safebrowsing')">Safe Browsing</button>
 </nav>
@@ -622,6 +623,26 @@ input.lim:focus{border-color:var(--acc)}
   </div>
   <div id="ranking-err" class="err" style="display:none"></div>
   <div id="ranking-pub" class="ok" style="display:none"></div>
+</section>
+
+<!-- STORAGE -->
+<section id="tab-storage">
+  <h2>Storage &amp; Retention</h2>
+  <p class="sub">Tune how aggressively members' phones compact their local database. Higher caps keep more history but use more storage; lower caps suit low-storage phones. Publishing signs a kind-30078 stiq:storage event applied live in every app. Leave unpublished to keep each app's built-in defaults (nothing changes).</p>
+  <label style="margin-top:0">Reaction cap <span style="color:var(--mu);font-size:11px">— max reaction/vote rows kept (200–100000, default 8000)</span></label>
+  <input type="number" id="sto-rc" min="200" max="100000" step="100" style="width:140px;height:36px;padding:0 11px;font-size:13px">
+  <label>Timeline cap <span style="color:var(--mu);font-size:11px">— max timeline/post rows kept per kind (200–100000, default 3000)</span></label>
+  <input type="number" id="sto-tc" min="200" max="100000" step="100" style="width:140px;height:36px;padding:0 11px;font-size:13px">
+  <label>Max age (days) <span style="color:var(--mu);font-size:11px">— expire transient events older than this; 0 = off (default 0)</span></label>
+  <input type="number" id="sto-ma" min="0" step="1" style="width:140px;height:36px;padding:0 11px;font-size:13px">
+  <label style="display:flex;align-items:center;gap:8px;margin-top:14px">
+    <input type="checkbox" id="sto-cr" style="width:auto;height:auto"> Collapse superseded replaceable events <span style="color:var(--mu);font-size:11px">— keep only the newest version (default on)</span>
+  </label>
+  <div class="row">
+    <button class="btn" id="pub-storage-btn" onclick="publishStorage()">⇪ Save &amp; publish storage policy</button>
+  </div>
+  <div id="storage-err" class="err" style="display:none"></div>
+  <div id="storage-pub" class="ok" style="display:none"></div>
 </section>
 
 <!-- GUIDE -->

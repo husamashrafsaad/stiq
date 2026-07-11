@@ -4,6 +4,8 @@ import {Kind} from './events';
 import {
   buildFeedFilter,
   buildLiveFeedFilter,
+  buildReconcileFilter,
+  SYNC_ROUTINE_WINDOW_SECONDS,
   createFeedAndDmPlan,
   decoyPool,
   groupChatSince,
@@ -447,5 +449,74 @@ describe('selfProfileSince', () => {
     store.save(selfProfile(meSk, 9_000));
     store.save(selfProfile(meSk, 10_000)); // newer wins
     expect(selfProfileSince(store, me, 300)).toBe(9_700);
+  });
+});
+
+describe('buildReconcileFilter (T10 watermark reconcile window)', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  it('cold empty store, no watermark → bounded by limit (no since), identical to buildFeedFilter cold', () => {
+    const store = new InMemoryEventStore();
+    const filter = buildReconcileFilter(store, {feedLimit: 500});
+    expect(filter).toEqual({kinds: FEED_KINDS, limit: 500});
+    expect(filter.since).toBeUndefined();
+    // Regression firewall: buildFeedFilter cold output is byte-unchanged for the same store state.
+    expect(buildFeedFilter(store, 300, 500)).toEqual({kinds: FEED_KINDS, limit: 500});
+  });
+
+  it('warm store, no watermark → since = highWaterSince, identical to buildFeedFilter warm', () => {
+    const store = new InMemoryEventStore();
+    store.save(postBy(generateSecretKey(), 10_000));
+    const filter = buildReconcileFilter(store, {overlapSeconds: 300});
+    expect(filter).toEqual({kinds: FEED_KINDS, since: 9_700});
+    expect(filter.limit).toBeUndefined();
+    // buildFeedFilter warm output is byte-unchanged and matches the no-watermark reconcile window.
+    expect(buildFeedFilter(store, 300)).toEqual({kinds: FEED_KINDS, since: 9_700});
+  });
+
+  it('watermark present but OLDER than the window → since clamped up to the rolling window floor', () => {
+    const store = new InMemoryEventStore();
+    const nowSec = 2_000_000_000;
+    jest.spyOn(Date, 'now').mockReturnValue(nowSec * 1000);
+    const windowFloor = nowSec - SYNC_ROUTINE_WINDOW_SECONDS;
+    // A watermark far older than the window would reach back the whole backlog without the clamp.
+    const filter = buildReconcileFilter(store, {watermarkSince: 1_000_000, overlapSeconds: 300});
+    expect(filter.since).toBe(windowFloor);
+    expect(filter.limit).toBeUndefined();
+  });
+
+  it('watermark present and RECENT (within window) → since = watermarkSince - overlap, not clamped', () => {
+    const store = new InMemoryEventStore();
+    const nowSec = 2_000_000_000;
+    jest.spyOn(Date, 'now').mockReturnValue(nowSec * 1000);
+    const watermarkSince = nowSec - 10_000; // well inside the one-week window
+    const filter = buildReconcileFilter(store, {watermarkSince, overlapSeconds: 300});
+    expect(filter.since).toBe(watermarkSince - 300);
+    expect(filter.limit).toBeUndefined();
+  });
+
+  it('never sets both since and limit across cold / warm / watermarked states', () => {
+    const cold = new InMemoryEventStore();
+    const warm = new InMemoryEventStore();
+    warm.save(postBy(generateSecretKey(), 10_000));
+    const cases = [
+      buildReconcileFilter(cold, {feedLimit: 500}),
+      buildReconcileFilter(warm, {overlapSeconds: 300}),
+      buildReconcileFilter(warm, {watermarkSince: 9_000_000, overlapSeconds: 300}),
+      buildReconcileFilter(cold, {watermarkSince: 9_000_000, overlapSeconds: 300}),
+    ];
+    for (const f of cases) {
+      expect(f.since !== undefined && f.limit !== undefined).toBe(false);
+    }
+  });
+
+  it('a watermark forces a since even on a cold store (never falls back to limit)', () => {
+    const store = new InMemoryEventStore();
+    const nowSec = 2_000_000_000;
+    jest.spyOn(Date, 'now').mockReturnValue(nowSec * 1000);
+    const watermarkSince = nowSec - 5_000;
+    const filter = buildReconcileFilter(store, {watermarkSince, overlapSeconds: 300});
+    expect(filter.since).toBe(watermarkSince - 300); // hw is undefined → falls back to 0, watermark wins
+    expect(filter.limit).toBeUndefined();
   });
 });

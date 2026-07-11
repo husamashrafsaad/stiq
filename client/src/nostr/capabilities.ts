@@ -22,6 +22,14 @@ import {GROUP_KINDS, SUBSCRIBED_KINDS} from '../contracts';
 export interface RelayCapabilities {
   /** stiq-capabilities schema version (0 when the block is absent). */
   schemaVersion: number;
+  /**
+   * Version of the relay's machine-readable OK-frame reject-code vocabulary (`reject_codes_version`;
+   * 0 when the block is absent). At/above {@link CAPS_REJECT_CODES_MACHINE_MIN} every rejection is
+   * guaranteed to carry a stable bracketed `[code]` the client can trust for its retry decision (see
+   * {@link import('./rejection').isRetryable}); below it the client falls back to the legacy prose
+   * heuristic. Distinct from {@link schemaVersion} — the two version independently.
+   */
+  rejectCodesVersion: number;
   /** NIP-13 PoW bits the relay requires on an enroll (kind 9020) mailbox request. */
   enrollPow: number;
   /** NIP-13 PoW bits the relay requires on a DM gift wrap (kind 1059). */
@@ -119,6 +127,18 @@ export const CAPS_SCHEMA_PURPOSE_FINGERPRINTS = 2;
  */
 export const CAPS_SCHEMA_ERROR_CODES = 2;
 
+/**
+ * The `caps.rejectCodesVersion` at/above which the relay GUARANTEES every OK-frame rejection carries a
+ * stable, machine-readable bracketed `[code]` (T12) — the code the client may TRUST for its retry
+ * decision rather than the legacy prose heuristic. Consumed by AppRuntime.deliver via
+ * {@link import('./rejection').isRetryable}'s `trustCodes` gate (AND-ed with the
+ * `TRUST_RELAY_REJECT_CODES` kill-switch). Pinned at 3: the production relay currently advertises
+ * `reject_codes_version: 1`, so the trust path stays dormant — byte-identical to today's prose
+ * heuristic — until a relay that has FROZEN the v3 vocabulary ships. Calm-message RENDERING does NOT
+ * gate on this (an unknown code always falls back to raw prose); only the retry DECISION does.
+ */
+export const CAPS_REJECT_CODES_MACHINE_MIN = 3;
+
 /** Every kind the client publishes or ingests, de-duplicated — the fallback allow-list. */
 const CLIENT_KINDS: number[] = Array.from(new Set([...SUBSCRIBED_KINDS, ...GROUP_KINDS]));
 
@@ -131,6 +151,7 @@ const CLIENT_KINDS: number[] = Array.from(new Set([...SUBSCRIBED_KINDS, ...GROUP
 export function defaultRelayCapabilities(): RelayCapabilities {
   return {
     schemaVersion: 0,
+    rejectCodesVersion: 0,
     enrollPow: ENROLL_POW_DIFFICULTY,
     dmPow: DM_POW_DIFFICULTY,
     enforcedFlags: {
@@ -246,6 +267,7 @@ export function parseRelayCapabilities(doc: unknown): RelayCapabilities {
   const stiq = doc['stiq-capabilities'] ?? doc['stiq_capabilities'];
   if (isObject(stiq)) {
     caps.schemaVersion = numOr(stiq.schema_version, caps.schemaVersion);
+    caps.rejectCodesVersion = numOr(stiq.reject_codes_version, caps.rejectCodesVersion);
     // PoW: the live relay advertises a nested `pow: {enroll, dm}` object; older/synthetic docs use the
     // flat `enroll_pow`/`dm_pow` spelling. Prefer nested, fall back to flat, then the build constant.
     const pow = isObject(stiq.pow) ? stiq.pow : undefined;
