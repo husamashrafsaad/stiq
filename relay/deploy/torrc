@@ -57,13 +57,15 @@ CookieAuthentication 1
 # instead of a cold restart; for true HA put OnionBalance v3 in front of N backends sharing
 # this onion key. See: https://blog.torproject.org/cooking-onions-reclaiming-onionbalance/
 
-# Optional, strongest gate: v3 client authorization. With this enabled, only clients
-# holding an authorized key can even resolve/reach the onion — useful against "a
-# government actor who discovers the .onion address". It complicates onboarding (each
-# user needs an auth keypair distributed out of band), so it is left commented until the
-# onboarding flow (Step 6) decides whether to adopt it.
-#   ClientOnionAuthDir is set on the CLIENT; on the service side you place authorized
-#   public keys in /var/lib/tor/stiq-relay/authorized_clients/*.auth
+# Strongest gate: v3 client authorization — ON BY DEFAULT, provisioned by the installer.
+# Only clients holding the shared community auth key can even resolve/reach the onion
+# (defeats "a government actor who discovers the .onion address"). This needs NO torrc
+# directive: tor enforces client-auth purely from the PRESENCE of authorized_clients/*.auth
+# in the HiddenServiceDir. deploy/stiq-up.sh does it — it mints ONE shared community
+# keypair, writes /var/lib/tor/stiq-relay/authorized_clients/community.auth, and emits the
+# matching private key into the v4 community code every member holds (which the client loads
+# via ClientOnionAuthDir). Run the installer with RELAY_ONION_AUTH=0 to leave the onion
+# public instead (community.auth removed); the v4 code then carries an inert reach key.
 # See: https://community.torproject.org/onion-services/advanced/client-auth/
 
 # --- This is a service-only node, not a relay/exit/SOCKS proxy -------------------------

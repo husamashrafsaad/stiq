@@ -52,14 +52,21 @@ GO_VERSION="${STIQ_GO_VERSION:-1.24.4}" # Go to install if the relay must be bui
 DASHBOARD_ONION="${DASHBOARD_ONION:-1}"
 ORG_PASSWORD="${STIQ_ORG_PASSWORD:-}"   # dashboard login password; generated if empty when onion on
 
-# Members-only relay reach (lever 2 — npub-blind relay-reach restriction). When 1, the RELAY onion
-# is provisioned with Tor v3 client authorization: its descriptor is published encrypted to a shared
-# community auth key, so an outsider who only learns the .onion address cannot connect at all. The
-# shared auth private key is emitted into the v4 community code every member holds.
-#   ⚠ OPT-IN / SHIP DARK (default 0): enabling this LOCKS OUT any client that isn't yet carrying the
-#   auth key. Flip to 1 ONLY after the app rollout (community-code v4 + ClientOnionAuthDir) has
-#   reached your members, then reissue the join code. Rotating it re-locks removed members' reach.
-RELAY_ONION_AUTH="${RELAY_ONION_AUTH:-0}"
+# Members-only relay reach (lever 2 — npub-blind relay-reach restriction). ENFORCEMENT flag only:
+# key generation is DECOUPLED from enforcement (see the relay-reach block in step 8). The shared
+# community auth key is minted, persisted, and carried into every v4 community code UNCONDITIONALLY —
+# a code that carries a reach key which no onion enforces just behaves like a public onion, so
+# pre-distributing v4 codes never bricks anyone. This flag controls ONLY whether tor ENFORCES it:
+# when 1, the shared auth PUBLIC key is dropped into the relay onion's authorized_clients/, so tor
+# publishes the descriptor encrypted to that key and an outsider who only learns the .onion cannot
+# connect at all; when 0, no authorized_clients entry is written, the onion stays public, and the v4
+# code's reach key is simply inert.
+#   DEFAULT 1 (members-only). The app rollout (community-code v4 + ClientOnionAuthDir) has shipped,
+#   so enforcing by default is safe for a NEW community. Enforcing LOCKS OUT any client not yet
+#   carrying the auth key, so on an EXISTING community whose members predate v4, first run one deploy
+#   with RELAY_ONION_AUTH=0 to pre-distribute inert v4 codes, then flip to 1. Deleting
+#   organizer/relay_auth/community_priv.pem rotates the key and re-locks removed members' reach.
+RELAY_ONION_AUTH="${RELAY_ONION_AUTH:-1}"
 
 # Onion-service proof-of-work + full intro-point DoS defenses on every community onion (relay +
 # dashboard + every federated mirror, since a mirror is just another stiq-up.sh relay). Default ON.
@@ -124,7 +131,7 @@ PREFIX="/opt/stiq"                      # everything the organizer needs, co-loc
 ORG_DIR="${PREFIX}/organizer"           # the issuer/ tree (dashboard + keys)
 CLIENT_DIR="${PREFIX}/client"           # node_modules the organizer imports (../client/node_modules)
 AUTH_DIR="${ORG_DIR}/dashboard_auth"    # client-auth private key + password + access card (0600)
-RELAY_AUTH_DIR="${ORG_DIR}/relay_auth"  # community onion-auth private key (0600), when RELAY_ONION_AUTH=1
+RELAY_AUTH_DIR="${ORG_DIR}/relay_auth"  # shared community onion-auth private key (0600), always minted
 RELAY_ETC="/etc/stiq-relay"
 RELAY_LIB="/var/lib/stiq-relay"
 RELAY_DATA_DIR="${RELAY_LIB}/data"      # relay badger DataDir (must match the config's data_dir)
@@ -623,25 +630,34 @@ SSHBLK
 fi
 
 # --- Members-only relay reach: Tor v3 client authorization on the RELAY onion (lever 2) ----------
-# Provision a SHARED community client-auth keypair, drop its PUBLIC key into the relay HS dir's
-# authorized_clients/, and carry the PRIVATE key into the v4 community code (via the organizer env
-# below). Presence of any authorized_clients/*.auth makes tor enforce auth on the relay onion.
-RELAY_AUTH_PRIV_B32=""
+# Key generation is DECOUPLED from enforcement, in two independent steps:
+#   (a) ALWAYS mint/persist the SHARED community client-auth keypair and derive its base32 forms, so
+#       the PRIVATE key is unconditionally fed to the organizer (STIQ_ONION_AUTH_KEY below) and thus
+#       carried into every v4 community code. This is inert on its own: a code that carries a reach
+#       key which no onion enforces behaves exactly like a public onion, so v4 codes can be
+#       pre-distributed during a soak without locking anyone out.
+#   (b) ENFORCE only when RELAY_ONION_AUTH=1: drop the PUBLIC key into the relay HS dir's
+#       authorized_clients/ — the mere PRESENCE of any authorized_clients/*.auth is what makes tor
+#       publish the descriptor encrypted and enforce auth. When 0, remove that entry so the onion
+#       stays public (the v4 code's reach key stays inert). Decoupling (a) from (b) makes the flip a
+#       one-line change with zero member-facing code churn.
+say "Provisioning the shared community relay-reach key (Tor v3 client-auth material)..."
+install -d -o stiq -g stiq -m 0700 "$RELAY_AUTH_DIR"
+# Persist the community auth private key so re-runs keep the SAME key (reissuing the join code is
+# a member-facing event; don't churn it on every deploy). Delete this file to rotate reach.
+RELAY_AUTH_KEY="${RELAY_AUTH_DIR}/community_priv.pem"
+if [[ ! -f "$RELAY_AUTH_KEY" ]]; then
+  openssl genpkey -algorithm x25519 -out "$RELAY_AUTH_KEY" 2>/dev/null
+  chown stiq:stiq "$RELAY_AUTH_KEY"; chmod 600 "$RELAY_AUTH_KEY"
+fi
+# Raw 32-byte keys are the tail of the DER encodings; Tor wants unpadded uppercase base32 (52 ch).
+RELAY_AUTH_PRIV_B32="$(openssl pkey -in "$RELAY_AUTH_KEY" -outform DER 2>/dev/null        | tail -c 32 | base32 | tr -d '=')"
+RELAY_AUTH_PUB_B32="$(openssl pkey -in "$RELAY_AUTH_KEY" -pubout -outform DER 2>/dev/null | tail -c 32 | base32 | tr -d '=')"
+[[ "${#RELAY_AUTH_PRIV_B32}" -eq 52 && "${#RELAY_AUTH_PUB_B32}" -eq 52 ]] \
+  || die "relay client-auth key derivation produced wrong length (priv=${#RELAY_AUTH_PRIV_B32} pub=${#RELAY_AUTH_PUB_B32}, expected 52)."
+
 if [[ "$RELAY_ONION_AUTH" == "1" ]]; then
-  say "Provisioning members-only relay reach (Tor v3 client-auth on the relay onion)..."
-  install -d -o stiq -g stiq -m 0700 "$RELAY_AUTH_DIR"
-  # Persist the community auth private key so re-runs keep the SAME key (reissuing the join code is
-  # a member-facing event; don't churn it on every deploy). Delete this file to rotate reach.
-  RELAY_AUTH_KEY="${RELAY_AUTH_DIR}/community_priv.pem"
-  if [[ ! -f "$RELAY_AUTH_KEY" ]]; then
-    openssl genpkey -algorithm x25519 -out "$RELAY_AUTH_KEY" 2>/dev/null
-    chown stiq:stiq "$RELAY_AUTH_KEY"; chmod 600 "$RELAY_AUTH_KEY"
-  fi
-  # Raw 32-byte keys are the tail of the DER encodings; Tor wants unpadded uppercase base32 (52 ch).
-  RELAY_AUTH_PRIV_B32="$(openssl pkey -in "$RELAY_AUTH_KEY" -outform DER 2>/dev/null        | tail -c 32 | base32 | tr -d '=')"
-  RELAY_AUTH_PUB_B32="$(openssl pkey -in "$RELAY_AUTH_KEY" -pubout -outform DER 2>/dev/null | tail -c 32 | base32 | tr -d '=')"
-  [[ "${#RELAY_AUTH_PRIV_B32}" -eq 52 && "${#RELAY_AUTH_PUB_B32}" -eq 52 ]] \
-    || die "relay client-auth key derivation produced wrong length (priv=${#RELAY_AUTH_PRIV_B32} pub=${#RELAY_AUTH_PUB_B32}, expected 52)."
+  say "Enforcing members-only relay reach (dropping the shared auth pubkey into authorized_clients/)..."
   # Pre-create the authorized_clients entry. Tor generates/keeps the onion keys in this dir and
   # enforces auth from authorized_clients/*.auth. (One shared entry → npub-blind collective reach.)
   mkdir -p "${TOR_HS_DIR}/authorized_clients"
@@ -649,9 +665,10 @@ if [[ "$RELAY_ONION_AUTH" == "1" ]]; then
   chmod 600 "${TOR_HS_DIR}/authorized_clients/community.auth"
   say "  relay reach is now members-only — reissue the v4 join code to your members."
 else
-  # Opt-out (default): make sure no stale authorized_clients entry keeps the onion locked after a
-  # deliberate rollback to a public onion.
+  # Enforcement OFF: remove any stale authorized_clients entry so the onion stays public after a
+  # deliberate rollback. The v4 code still carries the (now inert) reach key — this is the soak state.
   rm -f "${TOR_HS_DIR}/authorized_clients/community.auth" 2>/dev/null || true
+  say "  relay onion stays PUBLIC (RELAY_ONION_AUTH=0); v4 codes carry an inert reach key (prestage/soak)."
 fi
 
 # Assert the relay HS dir is tor-owned and 0700 (tor refuses to load a HiddenServiceDir that is
