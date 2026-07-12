@@ -27,6 +27,13 @@ target 'stiq' do
   #   Tor       — Tor.framework (iCepa), tor 0.4.9.x. Builds tor/openssl/libevent from source.
   #   IPtProxy  — obfs4/webtunnel/snowflake pluggable transports (Lyrebird). 5.5.0 matches the
   #               Android build (IPtProxy 5.5.0), same Controller API.
+  # RE-VERIFY BY 2027-01-12: on 2026-07-10 the community's onions went dark for ~5 days because a
+  # still-widely-deployed tor 0.4.6.10 hit its network EOL and stopped receiving a valid consensus
+  # (see the stiq-tor-eol-consensus-outage handoff). This pin (iCepa's "409.10" encodes tor 0.4.9.x)
+  # and client/src/tor/torVersion.ts's TOR_MIN_SUPPORTED_VERSION (today only enforced as an
+  # Android-side warn-only guard; iOS has no runtime version check) MUST be bumped TOGETHER whenever
+  # either moves — a newer bundled daemon with a stale floor (or vice versa) silently reintroduces
+  # that same outage risk. client/src/tor/torVersionPin.test.ts loosely checks this pin.
   pod 'Tor', '~> 409.10'
   pod 'IPtProxy', '~> 5.5'
 

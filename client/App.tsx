@@ -33,7 +33,7 @@ import {
 } from './src/tor';
 // Not yet re-exported from './src/tor' (P2 multi-mirror onion-auth, synthesis §1.7/§1.9) — imported
 // straight from the module, matching this file's existing direct-module imports (e.g. './src/tor/bridges').
-import {getActiveOnionAuthExtra} from './src/tor/onionAuth';
+import {getActiveOnionAuthExtra, preserveDisplacedActivePrimary} from './src/tor/onionAuth';
 import type {ConnectionState} from './src/connection';
 import {AppShell} from './src/app';
 import {StiqAlertHost} from './src/ui/StiqAlert';
@@ -86,6 +86,7 @@ import {
   runCredentialExchange,
   type ExchangeResult,
   type PreparedCredentialExchange,
+  type CircuitHooks,
 } from './src/onboarding/exchange';
 import {RealBlindRsa} from './src/onboarding/realBlindRsa';
 import type {Community} from './src/onboarding/community';
@@ -330,7 +331,12 @@ function App(): React.JSX.Element {
   const enrolledRef = useRef(false);
   /** Set during setup() once the Tor manager exists — runs the automated enroll exchange. */
   const exchangeFnRef = useRef<
-    ((community: Community, inviteCode: string) => Promise<ExchangeResult>) | null
+    | ((
+        community: Community,
+        inviteCode: string,
+        hooks?: CircuitHooks,
+      ) => Promise<ExchangeResult>)
+    | null
   >(null);
   // Releases the temporary join-code onion credential after enrollment completes, or restores the
   // active community's credential when an additive join is cancelled.
@@ -462,7 +468,16 @@ function App(): React.JSX.Element {
       // Secondary-mirror reach credentials (P2 §1.7/§1.9 multi-relay client transport). Inert
       // until a joined community actually carries a distinct-key secondary mirror — the active
       // community's onion-auth set is empty otherwise, so a single-mirror build is unaffected.
-      resolveOnionAuthExtra: () => getActiveOnionAuthExtra(),
+      // Also folds in the ACTIVE community's primary credential when a pending join's
+      // onboardingOnionAuth override has displaced it from the native "primary" slot (A3: multi-
+      // community onion-auth clobber) — see preserveDisplacedActivePrimary.
+      resolveOnionAuthExtra: () =>
+        preserveDisplacedActivePrimary(
+          getActiveOnionAuthExtra(),
+          getActiveOnionAuth(),
+          onboardingOnionAuth !== undefined,
+          onboardingOnionAuth ?? null,
+        ),
     });
     // Expose the manager to the render body for the signed-update fetches (T9). Cleared on unmount
     // (below) so a stale manager can't be dialed after teardown.
@@ -1619,12 +1634,16 @@ function App(): React.JSX.Element {
       let pendingEnrollment: PendingEnrollment | null = null;
       let exchangeFlight: {key: string; promise: Promise<ExchangeResult>} | null = null;
       let completedEnrollment: {key: string; result: Extract<ExchangeResult, {ok: true}>} | null = null;
+      // Latches the key of the exchange whose transport circuit has opened. A second caller that
+      // attaches to an already-in-flight exchange (below) replays onCircuitOpen synchronously from
+      // this instead of missing the event, mirroring torSocket.ts's late-subscriber onOpen replay.
+      let circuitOpenedForKey: string | null = null;
 
       // Open a dedicated socket to the community's OWN relay (from the join code, which may differ
       // from the active feed relay). Calls for the same invite are single-flight: a Tor state blip
       // can remount the exchange phase, but it must attach to the existing round-trip instead of
       // launching a second request while the first may already have consumed the invite.
-      exchangeFnRef.current = (community, inviteCode): Promise<ExchangeResult> => {
+      exchangeFnRef.current = (community, inviteCode, hooks): Promise<ExchangeResult> => {
         const key = `${community.relayUrl}\u0000${community.organizerPubkey ?? ''}\u0000${inviteCode}`;
         // The screen intentionally leaves the exchange phase when Tor reports a drop. A response can
         // still win that race just before the socket closes; retain it so the remounted phase consumes
@@ -1633,6 +1652,9 @@ function App(): React.JSX.Element {
           return Promise.resolve(completedEnrollment.result);
         }
         if (exchangeFlight?.key === key) {
+          if (circuitOpenedForKey === key) {
+            hooks?.onCircuitOpen?.();
+          }
           return exchangeFlight.promise;
         }
 
@@ -1738,6 +1760,11 @@ function App(): React.JSX.Element {
             // A new WebSocket can otherwise reuse the same failed onion rendezvous circuit.
             // Rotate before attempts 2/3; runCredentialExchange's backoff gives NEWNYM time to land.
             onRetry: () => requestNewTorCircuit(),
+            onCircuitOpen: () => {
+              circuitOpenedForKey = key;
+              hooks?.onCircuitOpen?.();
+            },
+            onCircuitFailed: reason => hooks?.onCircuitFailed?.(reason),
           });
           if (result.ok && pendingEnrollment === entry) {
             pendingEnrollment = null;
@@ -2686,8 +2713,8 @@ function App(): React.JSX.Element {
       onSetNotificationPrefs={(p: NotificationPrefs) => { void runtimeRef.current?.setNotificationPrefs(p); }}
       onMarkNotificationRead={(id: string) => { void runtimeRef.current?.markNotificationRead(id); }}
       onMarkAllNotificationsRead={() => { void runtimeRef.current?.markAllNotificationsRead(); }}
-      onAutoExchange={(community, inviteCode) =>
-        exchangeFnRef.current?.(community, inviteCode) ??
+      onAutoExchange={(community, inviteCode, hooks) =>
+        exchangeFnRef.current?.(community, inviteCode, hooks) ??
         Promise.resolve({ok: false, error: 'Tor is not ready yet — try again in a moment'})
       }
       onEnroll={async (session, pin, duressPin, gradient, handle) => {

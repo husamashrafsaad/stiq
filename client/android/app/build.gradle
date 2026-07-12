@@ -174,6 +174,12 @@ dependencies {
 
     // Bundled Tor daemon — info.guardianproject:tor-android from gpmaven (PLAN.md §3.2)
     // STIQ invariant: bundled tor must be >= 0.4.8 for onion-service PoW puzzle solving (see client/src/tor/torVersion.ts).
+    // RE-VERIFY BY 2027-01-12: on 2026-07-10 the community's onions went dark for ~5 days because a
+    // still-widely-deployed tor 0.4.6.10 hit its network EOL and stopped receiving a valid consensus
+    // (see the stiq-tor-eol-consensus-outage handoff). This pin and TOR_MIN_SUPPORTED_VERSION
+    // (client/src/tor/torVersion.ts) MUST be bumped TOGETHER whenever either moves — a newer bundled
+    // daemon with a stale floor (or vice versa) silently reintroduces that same outage risk.
+    // client/src/tor/torVersionPin.test.ts enforces this pin stays >= TOR_MIN_SUPPORTED_VERSION.
     implementation("info.guardianproject:tor-android:0.4.8.22")
 
     // Pluggable transports: obfs4 + Snowflake via Controller API (Maven Central, no exec binary)

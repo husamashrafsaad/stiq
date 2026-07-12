@@ -81,6 +81,7 @@ export interface AppShellProps {
   onAutoExchange?: (
     community: import('../onboarding/community').Community,
     inviteCode: string,
+    hooks?: import('../onboarding/exchange').CircuitHooks,
   ) => Promise<import('../onboarding/exchange').ExchangeResult>;
   onEnroll?: (
     session: Session,

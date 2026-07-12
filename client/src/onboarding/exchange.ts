@@ -45,6 +45,18 @@ export type ExchangeResult =
   | {ok: true; session: Session}
   | {ok: false; error: string; timedOut?: boolean};
 
+/**
+ * Callbacks a caller can thread through {@link ExchangeOptions} to observe the transport-level
+ * proof-of-connectivity separately from the exchange's ultimate ok/error result. Reused verbatim by
+ * App.tsx's single-flight wrapper and OnboardingScreen's connecting step so the shape stays in sync.
+ */
+export interface CircuitHooks {
+  /** The onion circuit to the community relay is open (see {@link ExchangeOptions.onCircuitOpen}). */
+  onCircuitOpen?: () => void;
+  /** The onion circuit never opened before the socket died (see {@link ExchangeOptions.onCircuitFailed}). */
+  onCircuitFailed?: (reason: string) => void;
+}
+
 export interface ExchangeOptions {
   /**
    * A single dedicated socket. Kept for tests/manual callers; production should pass `connect` so
@@ -67,6 +79,18 @@ export interface ExchangeOptions {
   backoffMs?: number;
   /** Best-effort transport recovery before opening the next socket (production requests NEWNYM). */
   onRetry?: (nextAttempt: number, error: string) => void | Promise<void>;
+  /**
+   * Fires the first time an attempt's socket reaches `onOpen`, just before the request is sent —
+   * a complete proof that the authenticated, encrypted onion circuit to the community relay is
+   * open (SOCKS stream + descriptor resolution + rendezvous + WS upgrade all succeeded). Callers
+   * should latch this true and never toggle it back.
+   */
+  onCircuitOpen?: () => void;
+  /**
+   * Fires when an attempt's socket closes/errors BEFORE ever reaching `onOpen` — i.e. the onion
+   * rendezvous to the relay itself failed, as opposed to a later protocol-level rejection.
+   */
+  onCircuitFailed?: (reason: string) => void;
   /**
    * Reuse a previously prepared enrollment after a UI/Tor retry. The posting key, blinded token,
    * request event, and reply mailbox stay identical, so an already-stored response remains useful.
@@ -176,9 +200,12 @@ function runOneAttempt(
   prepared: PreparedCredentialExchange,
   socket: RelaySocket,
   timeoutMs: number,
+  onCircuitOpen?: () => void,
+  onCircuitFailed?: (reason: string) => void,
 ): Promise<AttemptOutcome> {
   return new Promise<AttemptOutcome>(resolve => {
     let settled = false;
+    let opened = false;
     const subId = `enroll:${prepared.replyPubkey.slice(0, 16)}`;
 
     const finish = (outcome: AttemptOutcome): void => {
@@ -279,6 +306,9 @@ function runOneAttempt(
     });
 
     socket.onClose(() => {
+      if (!opened) {
+        onCircuitFailed?.('the Tor circuit to your community relay could not be opened');
+      }
       finish({
         kind: 'retry',
         error: 'the Tor relay connection closed before enrollment completed',
@@ -286,6 +316,8 @@ function runOneAttempt(
     });
 
     socket.onOpen(() => {
+      opened = true;
+      onCircuitOpen?.();
       try {
         // Subscribe first. WebSocket frame ordering installs the response filter before the request.
         socket.send(
@@ -352,7 +384,13 @@ export async function runCredentialExchange(opts: ExchangeOptions): Promise<Exch
 
     let outcome: AttemptOutcome;
     try {
-      outcome = await runOneAttempt(prepared, socket, timeoutMs);
+      outcome = await runOneAttempt(
+        prepared,
+        socket,
+        timeoutMs,
+        opts.onCircuitOpen,
+        opts.onCircuitFailed,
+      );
     } finally {
       if (opts.connect) {
         try {

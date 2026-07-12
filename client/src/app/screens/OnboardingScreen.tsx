@@ -31,7 +31,7 @@ import {
 } from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {parseJoinCode} from '../../onboarding/join';
-import type {ExchangeResult} from '../../onboarding/exchange';
+import type {ExchangeResult, CircuitHooks} from '../../onboarding/exchange';
 import type {Session} from '../../onboarding/enrollment';
 import type {Community} from '../../onboarding/community';
 import type {ConnectionState} from '../../connection';
@@ -129,7 +129,11 @@ export interface OnboardingScreenProps {
     handle?: string,
   ) => Promise<void>;
   /** Run the automated credential exchange over Tor (absent on builds without Tor). */
-  onAutoExchange?: (community: Community, inviteCode: string) => Promise<ExchangeResult>;
+  onAutoExchange?: (
+    community: Community,
+    inviteCode: string,
+    hooks?: CircuitHooks,
+  ) => Promise<ExchangeResult>;
   /** Join code received via deep link (stiq://join?c=…), prefilled into the code field. */
   incomingJoinCode?: string | null;
   onJoinCodeConsumed?: () => void;
@@ -444,6 +448,23 @@ function previewRelays(c: Community): string[] {
 }
 
 /**
+ * Whether the relay at `index` (matching {@link previewRelays}'s ordering) carries a Tor v3
+ * onion-auth reach credential — i.e. is "members-only" (a non-member who merely learns the
+ * address cannot even open a connection) rather than "public" (reachable by anyone, though they
+ * still can't read or post without a valid invite — content stays gated by the relay's own
+ * permission checks). Reads the per-mirror key when the join code carried a mirror list (v2 `rs`),
+ * else falls back to the community's single top-level `onionAuthKey` for index 0 (v1 code, or a v2
+ * code that fell back to `r`/`oa` — see ./join `resolveV2Relays`), matching how `previewRelays`
+ * itself picks its source.
+ */
+function relayAuthGated(c: Community, index: number): boolean {
+  if (c.relays && c.relays.length > 0) {
+    return !!c.relays[index]?.onionAuthKey;
+  }
+  return index === 0 && !!c.onionAuthKey;
+}
+
+/**
  * True only when the join code carries a PAST advisory expiry (`x`, unix seconds). This is a UX
  * nudge, NEVER authoritative — the real enforcement point is the organizer's server-side expiry
  * check (feature 4, issueInviteCredential); a code with no `x` (or one still in the future) shows
@@ -512,8 +533,19 @@ function CodeStep({
               <Text style={s.joinPreviewMeta}>Invited by {preview.organizerLabel}</Text>
             ) : null}
             {previewRelays(preview).map((url, i) => (
-              <Text key={url + i} style={s.joinPreviewRelay}>🧅 {shortOnion(url)}</Text>
+              <View key={url + i} style={s.joinPreviewRelayRow}>
+                <Text style={s.joinPreviewRelay}>🧅 {shortOnion(url)}</Text>
+                <Text style={relayAuthGated(preview, i) ? s.joinPreviewRelayGated : s.joinPreviewRelayPublic}>
+                  {relayAuthGated(preview, i) ? '🔒 members-only' : '🌐 public'}
+                </Text>
+              </View>
             ))}
+            {previewRelays(preview).every((_, i) => !relayAuthGated(preview, i)) && (
+              <Text style={s.joinPreviewExpiry}>
+                ⚠ This community's relay address is public — anyone who learns it can attempt to
+                connect, though they still can't read or post without your invite.
+              </Text>
+            )}
             {isPastAdvisoryExpiry(preview) && (
               <Text style={s.joinPreviewExpiry}>
                 ⚠ This invite may have expired — try connecting anyway or ask for a new code.
@@ -540,7 +572,60 @@ function CodeStep({
 
 type ConnectPhase = 'tor' | 'exchange';
 
-function ConnectingStep({
+/**
+ * The connecting step's failure state. 'unsupported' is a pre-flight check (no automatic path or no
+ * organizer mailbox at all) that never even attempted an exchange, so it carries its own verbatim
+ * message rather than an {@link ExchangeResult} to classify. 'exchange' is a real, completed attempt
+ * — its `result` is fed to {@link classifyExchangeFailure} at render time (using the freshest
+ * `circuitOpen`) to decide which retry affordances make sense.
+ */
+type ConnectFailure =
+  | {kind: 'unsupported'; message: string}
+  | {kind: 'exchange'; result: Extract<ExchangeResult, {ok: false}>};
+
+/** {@link classifyExchangeFailure}'s three buckets. */
+export type ExchangeFailureKind = 'tor' | 'relay' | 'auth';
+
+/**
+ * Turns a failed automated exchange into a plain-language message and a bucket that decides which
+ * retry affordances the connecting step offers:
+ *  - 'relay' — the circuit never reached the community's OWN relay (or some other transport-level
+ *              error): a Tor restart / different connection mode might actually help.
+ *  - 'auth'  — the circuit opened and the relay was reached, but the invite itself was rejected
+ *              (already used, revoked, or otherwise not accepted): no transport retry can fix that,
+ *              so the connecting step hides the transport-retry actions for this bucket.
+ *  - 'tor'   — reserved for Tor-network bootstrap failures; this function never returns it because
+ *              those never reach the exchange phase's failure card (the `phase === 'tor'` view
+ *              handles Tor failures separately, with its own retry affordances) — kept in the union
+ *              so any future caller can share one taxonomy instead of inventing a second one.
+ */
+export function classifyExchangeFailure(
+  result: Extract<ExchangeResult, {ok: false}>,
+  circuitEverOpened: boolean,
+): {kind: ExchangeFailureKind; message: string} {
+  if (!circuitEverOpened) {
+    return {
+      kind: 'relay',
+      message:
+        "We connected to Tor, but couldn't reach your community's relay. It may be offline, or " +
+        "this invite's address may be out of date.",
+    };
+  }
+  if (/rejected|could not verify the organizer|invite may be stale|not accepted/i.test(result.error)) {
+    return {
+      kind: 'auth',
+      message: "This code wasn't accepted by your community. It may have already been used or is no longer valid.",
+    };
+  }
+  return {
+    kind: 'relay',
+    message: result.timedOut
+      ? "We couldn't reach your community over Tor in time."
+      : `Connection failed: ${result.error}`,
+  };
+}
+
+export function ConnectingStep({
   community, inviteCode, connection, torBootstrap, torPhase, onRetryTor, onAutoExchange, onSession,
   onBackToCode, onGetConnectionPrefs, onApplyConnectionPrefs,
 }: {
@@ -550,7 +635,11 @@ function ConnectingStep({
   torBootstrap?: BootstrapProgress | null;
   torPhase?: ConnectionPhase | null;
   onRetryTor?: () => void;
-  onAutoExchange?: (community: Community, inviteCode: string) => Promise<ExchangeResult>;
+  onAutoExchange?: (
+    community: Community,
+    inviteCode: string,
+    hooks?: CircuitHooks,
+  ) => Promise<ExchangeResult>;
   onSession: (session: Session) => void;
   onBackToCode: () => void;
   onGetConnectionPrefs?: () => TorConnectionPrefs;
@@ -563,7 +652,12 @@ function ConnectingStep({
   // in 'exchange'.
   const [phase, setPhase] = useState<ConnectPhase>(connection === 'connected' ? 'exchange' : 'tor');
   const [success, setSuccess] = useState(false);
-  const [failed, setFailed] = useState<string | null>(null);
+  const [failed, setFailed] = useState<ConnectFailure | null>(null);
+  // The exchange sub-phase's own proof-of-connectivity: true only once the credential socket's
+  // onOpen has actually fired for THIS attempt (see exchange.ts's onCircuitOpen) — i.e. the onion
+  // rendezvous to the community relay itself succeeded, not just Tor's generic bootstrap. Latches
+  // true; reset to false only when a fresh exchange attempt starts (below).
+  const [circuitOpen, setCircuitOpen] = useState(false);
   const [attempt, setAttempt] = useState(0);        // exchange retries
   const [torAttempt, setTorAttempt] = useState(0);  // resets the "slow" hint on a manual Tor restart
   const [slow, setSlow] = useState(false);
@@ -617,18 +711,27 @@ function ConnectingStep({
     let doneTimer: ReturnType<typeof setTimeout> | undefined;
     setFailed(null);
     setSuccess(false);
+    setCircuitOpen(false);
     void (async () => {
       // No automatic path (no Tor build) or no organizer key → the blinded mailbox exchange can't
-      // run; surface it as a retryable failure rather than hanging.
+      // run; surface it as a retryable failure rather than hanging. Not an exchange RESULT, so it
+      // bypasses classifyExchangeFailure — the fix here is a different code, not a transport retry.
       if (!onAutoExchange || !community.organizerPubkey) {
         if (!cancelled) {
-          setFailed('This code can’t be used for an automatic connection. Check it and try again.');
+          setFailed({
+            kind: 'unsupported',
+            message: 'This code can’t be used for an automatic connection. Check it and try again.',
+          });
         }
         return;
       }
       let result: ExchangeResult;
       try {
-        result = await onAutoExchange(community, inviteCode);
+        result = await onAutoExchange(community, inviteCode, {
+          // Fires once the credential socket's onOpen has actually landed — a real proof the onion
+          // circuit to the community relay is open, not just that Tor's generic bootstrap hit 100%.
+          onCircuitOpen: () => { if (!cancelled) setCircuitOpen(true); },
+        });
       } catch (e) {
         result = {ok: false, error: e instanceof Error ? e.message : 'exchange failed'};
       }
@@ -637,11 +740,7 @@ function ConnectingStep({
         setSuccess(true);
         doneTimer = setTimeout(() => { if (!cancelled) onSession(result.session); }, 900);
       } else {
-        setFailed(
-          result.timedOut
-            ? "We couldn't reach your community over Tor in time."
-            : `Connection failed: ${result.error}`,
-        );
+        setFailed({kind: 'exchange', result});
       }
     })();
     return () => { cancelled = true; if (doneTimer) clearTimeout(doneTimer); };
@@ -684,16 +783,25 @@ function ConnectingStep({
   // Exchange failure (real: bad code / relay unreachable / no organizer key). Tor failures don't
   // land here — the cascade keeps retrying Tor, so the Tor phase just shows live progress + options.
   if (failed) {
+    // The 'unsupported' case (no automatic path at all) isn't an exchange RESULT, so it bypasses
+    // classification and shows its own message verbatim — a transport retry can't fix a missing
+    // organizer key any more than it can fix a rejected invite.
+    const classified = failed.kind === 'exchange'
+      ? classifyExchangeFailure(failed.result, circuitOpen)
+      : {kind: 'relay' as const, message: failed.message};
+    // A rejected/used-up invite can't be fixed by retrying the transport — hide the transport
+    // affordances and leave only "use a different code".
+    const hideTransportRetry = classified.kind === 'auth';
     return (
       <View style={s.connectWrap}>
         <View style={s.orbBox}>
           <View style={s.orbFailed}><Text style={s.orbGlyph}>!</Text></View>
         </View>
         <Text style={s.connectTitle}>Couldn't connect</Text>
-        <Text style={[s.body, s.center, s.maxw280]}>{failed}</Text>
+        <Text style={[s.body, s.center, s.maxw280]}>{classified.message}</Text>
         <View style={s.connectActions}>
           <PrimaryButton label="Try again" onPress={() => setAttempt(a => a + 1)} />
-          {onApplyConnectionPrefs && (
+          {!hideTransportRetry && onApplyConnectionPrefs && (
             <Pressable style={s.textBtn} onPress={() => setOptionsOpen(true)}>
               <Text style={s.textBtnLink}>Change how you connect</Text>
             </Pressable>
@@ -718,19 +826,27 @@ function ConnectingStep({
     : Math.max(connection === 'starting-tor' ? 4 : 0, livePercent);
   const bar = phase === 'tor' ? Math.round(torPct * 0.8) : success ? 100 : 92;
 
-  // Completed beats in the 4-step checklist (tor: 0–1, exchange: 2–3).
+  // Completed beats in the 4-step checklist (tor: 0–1, exchange: 2–3). Item 1 ("Building an
+  // encrypted circuit") only goes green once `circuitOpen` is real — the credential socket's onOpen
+  // actually landed against the community relay — NOT the instant Tor's generic bootstrap hits 100%
+  // (that only proves a circuit to *some* onion, not this community's). While the exchange phase is
+  // still waiting on that proof, completed stays at 1 (item 1 active/spinning, not checked off).
   const completed = phase === 'tor'
-    ? (connection === 'connected' ? 2 : torPct > 0 && connection !== 'starting-tor' ? 1 : 0)
-    : (success ? 4 : 2);
+    ? (torPct > 0 && connection !== 'starting-tor' ? 1 : 0)
+    : (success ? 4 : circuitOpen ? 2 : 1);
 
   const title = success
     ? "You're in"
-    : phase === 'exchange' ? 'Verifying your request code…' : 'Connecting to Tor…';
+    : phase === 'exchange'
+      ? (circuitOpen ? 'Verifying your request code…' : 'Connecting to your community…')
+      : 'Connecting to Tor…';
 
   const liveLine = success
     ? 'Approved — welcome in'
     : phase === 'exchange'
-      ? 'Getting your code approved over Tor…'
+      ? (circuitOpen
+          ? 'Getting your code approved over Tor…'
+          : 'Opening a private circuit to your community…')
       // Guided ladder: always a stiq-authored plain-language line for the active rung / ceiling
       // event — Tor's raw summary is intentionally never shown here.
       : guided
@@ -1108,6 +1224,9 @@ const s = StyleSheet.create({
   joinPreviewName: {fontSize: 15, fontWeight: weight.bold, color: colors.textPrimary},
   joinPreviewMeta: {fontSize: 13, color: colors.textSecondary},
   joinPreviewRelay: {fontSize: 12, color: colors.textMuted, fontFamily: fonts.mono, marginTop: 2},
+  joinPreviewRelayRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 2},
+  joinPreviewRelayGated: {fontSize: 11, color: colors.success, fontWeight: weight.bold},
+  joinPreviewRelayPublic: {fontSize: 11, color: colors.textMuted},
   joinPreviewExpiry: {fontSize: 12, color: colors.warning, marginTop: 6, lineHeight: 17},
 
   // Connecting

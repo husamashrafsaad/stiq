@@ -286,6 +286,62 @@ describe('runCredentialExchange', () => {
     await expect(resultP).resolves.toMatchObject({ok: true});
   });
 
+  it('fires onCircuitOpen exactly once, before the request is sent', async () => {
+    const org = organizer();
+    const socket = new FakeRelaySocket();
+    socket.simulateOpen(); // fast onion handshake wins the race with Enrollment.begin/PoW
+    let requestAlreadySentWhenOpened: boolean | undefined;
+    const onCircuitOpen = jest.fn(() => {
+      requestAlreadySentWhenOpened = readSent(socket).request !== undefined;
+    });
+    const onCircuitFailed = jest.fn();
+
+    const pending = runCredentialExchange({
+      socket,
+      community: community(org.pub),
+      inviteCode: 'STIQ-ABCD-2345-MNPQ',
+      blindRsa: new MockBlindRsa(),
+      powDifficulty: 0,
+      timeoutMs: 30,
+      onCircuitOpen,
+      onCircuitFailed,
+    });
+    await tick();
+    await tick();
+
+    expect(onCircuitOpen).toHaveBeenCalledTimes(1);
+    expect(requestAlreadySentWhenOpened).toBe(false); // proof the request wasn't sent yet
+    expect(readSent(socket).request).toBeDefined(); // ...but is sent by the time we check now
+    expect(onCircuitFailed).not.toHaveBeenCalled();
+    await pending;
+  });
+
+  it('fires onCircuitFailed (never onCircuitOpen) when the socket closes before it ever opened', async () => {
+    const org = organizer();
+    const socket = new FakeRelaySocket();
+    socket.close(); // dies before handlers were registered — mirrors a failed onion rendezvous
+    const onCircuitOpen = jest.fn();
+    const onCircuitFailed = jest.fn();
+
+    const result = await runCredentialExchange({
+      socket,
+      community: community(org.pub),
+      inviteCode: 'STIQ-ABCD-2345-MNPQ',
+      blindRsa: new MockBlindRsa(),
+      powDifficulty: 0,
+      timeoutMs: 5_000,
+      onCircuitOpen,
+      onCircuitFailed,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(onCircuitOpen).not.toHaveBeenCalled();
+    expect(onCircuitFailed).toHaveBeenCalledTimes(1);
+    expect(onCircuitFailed).toHaveBeenCalledWith(
+      'the Tor circuit to your community relay could not be opened',
+    );
+  });
+
   it('fails explicitly instead of timing out when an authenticated response cannot be unblinded', async () => {
     const org = organizer();
     const socket = new FakeRelaySocket();

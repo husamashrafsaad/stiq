@@ -7,6 +7,7 @@ import {
   setActiveOnionAuthExtra,
   getActiveOnionAuthExtra,
   sameOnionAuthSet,
+  preserveDisplacedActivePrimary,
 } from './onionAuth';
 
 const HOST = 'a'.repeat(56); // stand-in v3 onion host (56 base32 chars)
@@ -101,6 +102,40 @@ describe('onionAuth', () => {
       expect(sameOnionAuthSet([a], [a, b])).toBe(false); // grew (new auth-gated mirror)
       expect(sameOnionAuthSet([a, b], [a])).toBe(false); // shrank
       expect(sameOnionAuthSet([a], [{onionHost: HOST, privKeyBase32: KEY2}])).toBe(false); // rekeyed
+    });
+  });
+
+  describe('preserveDisplacedActivePrimary (A3: multi-community onion-auth clobber)', () => {
+    const activePrimary = {onionHost: HOST, privKeyBase32: KEY};
+    const otherAuth = {onionHost: HOST2, privKeyBase32: KEY2};
+
+    it('is a no-op when no onboarding override is in effect', () => {
+      expect(preserveDisplacedActivePrimary([], activePrimary, false, null)).toEqual([]);
+      expect(preserveDisplacedActivePrimary([otherAuth], activePrimary, false, otherAuth)).toEqual([otherAuth]);
+    });
+
+    it('is a no-op when there is no active primary to preserve', () => {
+      expect(preserveDisplacedActivePrimary([], null, true, otherAuth)).toEqual([]);
+      expect(preserveDisplacedActivePrimary([otherAuth], null, true, null)).toEqual([otherAuth]);
+    });
+
+    it('is a no-op when the override targets the SAME onion host as the active primary (nothing displaced)', () => {
+      const sameHostOverride = {onionHost: HOST, privKeyBase32: 'C'.repeat(52)};
+      expect(preserveDisplacedActivePrimary([], activePrimary, true, sameHostOverride)).toEqual([]);
+    });
+
+    it('is a no-op when extras already carry the active primary\'s host (no duplicate write)', () => {
+      expect(preserveDisplacedActivePrimary([activePrimary], activePrimary, true, otherAuth)).toEqual([activePrimary]);
+    });
+
+    it('prepends the displaced active primary on a normal displacement (including a deliberate public-onion override)', () => {
+      expect(preserveDisplacedActivePrimary([otherAuth], activePrimary, true, otherAuth)).toEqual([
+        activePrimary,
+        otherAuth,
+      ]);
+      // override === null means the onboarding flow deliberately selected a public onion — the
+      // active community's primary credential must still be preserved so its relay stays reachable.
+      expect(preserveDisplacedActivePrimary([], activePrimary, true, null)).toEqual([activePrimary]);
     });
   });
 });

@@ -973,6 +973,29 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         dormancy: Boolean,
     ): String = buildString {
         appendLine("DataDirectory $dataDir")
+        // CookieAuthentication (A5/A7 hardening): require any control connection to prove it can
+        // read this process's own control_auth_cookie file before it may issue commands, instead of
+        // relying on an implicit/NULL-auth default. startControlSocketMonitor()/sendControlSignal()
+        // already try NULL auth first and fall back to reading control_auth_cookie from this same
+        // DataDirectory — unchanged by this line — so this is belt-and-suspenders: pinned
+        // explicitly, like IsolateSOCKSAuth below, rather than left to whatever the bundled
+        // tor-android AAR happens to force on its own invocation today (see the ControlSocket note
+        // just below — decompiling that AAR shows it does force some options this way).
+        appendLine("CookieAuthentication 1")
+        // ControlSocket is DELIBERATELY NOT pinned here — TODO: re-verify on-device if the bundled
+        // info.guardianproject:tor-android version ever changes. Decompiling the current AAR
+        // (tor-android-0.4.8.22.aar → org/torproject/jni/TorService.class / TorService$3.class)
+        // shows its own tor invocation carries a forced `--ControlSocket <getControlSocket()>`
+        // command-line argument (alongside forced `--DataDirectory`/`--CookieAuthentication`/
+        // `--CacheDirectory`/etc.), built AFTER the `-f <torrc>` file argument in the same argv —
+        // so an explicit `ControlSocket <path>` directive written INTO this torrc would be a real
+        // duplicate directive that the AAR's own forced arg overrides anyway (last value wins for
+        // a singleton option like this), not a merely hypothetical conflict. isTorControlAlive()/
+        // startControlSocketMonitor() below hardcode `<dataDir>/ControlSocket`, matching this
+        // file's header comment ("confirmed from logcat") — re-verify that still holds (dump
+        // app_TorService/torrc + the running :tor process's /proc/<pid>/cmdline) before ever adding
+        // an explicit ControlSocket line here; until then, leaving it unset and trusting the AAR's
+        // forced arg is the lower-risk choice.
         // v3 onion client authorization (lever 2): point Tor at the dir holding the community's
         // <host>.auth_private credential so it can resolve the members-only relay's auth-gated
         // descriptor. Absent → a public onion, unchanged. See src/tor/onionAuth.ts.
@@ -993,6 +1016,13 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         // every session onto one shared identity circuit — so we state it here rather than rely on
         // an implicit default.
         appendLine("SOCKSPort auto IsolateSOCKSAuth")
+        // SafeSocks (A5/A7 hardening): reject SOCKS4 and locally-pre-resolved-IP SOCKS5 requests on
+        // this port. Defense-in-depth, not a behavior change today: every dial through this app
+        // (StiqSocketModule, the relay WebSocket) targets an onion HOSTNAME over SOCKS5 with
+        // Tor-side (remote) resolution — the one request shape SafeSocks always permits — so
+        // today's connect behavior is byte-identical; this only forecloses a future accidental
+        // local-DNS/IP dial from silently working over the SOCKS port instead of failing loudly.
+        appendLine("SafeSocks 1")
         appendLine("HTTPTunnelPort auto")
         if (transport != "direct") {
             // TRANSPORT STRINGS MUST MATCH client/src/tor/types.ts TransportType: direct|webtunnel|obfs4|snowflake.

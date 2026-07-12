@@ -145,6 +145,34 @@ export function sameOnionAuthSet(a: readonly OnionAuth[], b: readonly OnionAuth[
   return true;
 }
 
+/**
+ * Guard against the multi-community onion-auth clobber: while a fresh/additive join targets a
+ * different onion (`overrideActive` — see App.tsx's `onboardingOnionAuth`), the native "primary"
+ * onionAuth slot temporarily reports the PENDING join's credential (or explicitly `null`, for a
+ * deliberately public onion) instead of the currently-ACTIVE community's. Left alone, the active
+ * community's primary reach credential then lands in NEITHER the primary slot (displaced by the
+ * override) NOR the extra/secondary slot (untouched) — so its `<host>.auth_private` file stops
+ * being written while the join is pending, and the already-joined community's own relay can go
+ * unreachable mid-join.
+ *
+ * Folds the displaced active-community primary into the extra set so its auth_private file keeps
+ * being written alongside the pending join's. No-op (returns `extras.slice()`) when: there is no
+ * override in effect, there is no active primary to preserve, the override targets the SAME onion
+ * host as the active primary (nothing was actually displaced), or `extras` already carries the
+ * active primary's host (would just duplicate the write). Pure.
+ */
+export function preserveDisplacedActivePrimary(
+  extras: readonly OnionAuth[],
+  activePrimary: OnionAuth | null,
+  overrideActive: boolean,
+  override: OnionAuth | null,
+): OnionAuth[] {
+  if (!overrideActive || !activePrimary) return extras.slice();
+  if (override && override.onionHost === activePrimary.onionHost) return extras.slice();
+  if (extras.some(a => a.onionHost === activePrimary.onionHost)) return extras.slice();
+  return [activePrimary, ...extras];
+}
+
 /** The client-auth filename Tor expects inside ClientOnionAuthDir for this onion host. */
 export function authPrivateFileName(onionHost: string): string {
   return `${onionHost}.auth_private`;
