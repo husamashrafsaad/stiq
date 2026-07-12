@@ -49,6 +49,7 @@ import {createEncryptedEventStore} from './src/nostr/sqliteFactory';
 import {createSecureStorage} from './src/keys';
 import type {SecureStorage} from './src/keys/keystore';
 import type {RelayClientOptions} from './src/nostr/RelayClient';
+import {createEventVerifier} from './src/nostr/nativeVerify';
 import {MirrorSet} from './src/nostr/MirrorSet';
 import type {ReqFilter} from './src/nostr/protocol';
 import {relayBackoffMs, shouldRotateCircuit} from './src/nostr/reconnectBackoff';
@@ -1210,6 +1211,8 @@ function App(): React.JSX.Element {
     let backgroundGraceTimer: ReturnType<typeof setTimeout> | undefined;
     const appStateSub = AppState.addEventListener('change', nextState => {
       if (nextState === 'active') {
+        // Un-park relay-driven deferred emits FIRST so the snapshot the resumed UI renders is fresh.
+        runtimeRef.current?.setAppBackgrounded(false);
         if (backgroundGraceTimer !== undefined) {
           clearTimeout(backgroundGraceTimer);
           backgroundGraceTimer = undefined;
@@ -1262,6 +1265,10 @@ function App(): React.JSX.Element {
           }
         }
       } else if (nextState === 'background') {
+        // Park relay-driven deferred emits while nothing is on screen (a full snapshot build + tree
+        // render per burst is wasted battery in the background); foreground flushes one coalesced
+        // emit. Set BEFORE the pre-enrollment early-return so onboarding backgrounds park too.
+        runtimeRef.current?.setAppBackgrounded(true);
         // During onboarding (not yet enrolled) the user routinely backgrounds to copy the join code
         // from another app (Telegram/email) or to read the notifications-permission dialog. Keep Tor
         // connected so they return to a LIVE circuit — tearing it down here forces a reconnect churn
@@ -2057,6 +2064,9 @@ function App(): React.JSX.Element {
             // per macrotask so taps/navigation can run while a first-sync backlog is being verified.
             inboundBatchSize: 4,
             inboundTimeSliceMs: 8,
+            // Ingest signature verify: native BIP-340 (StiqSchnorr) when NATIVE_SCHNORR_VERIFY is
+            // on, else the pure-JS verifyEvent RelayClient defaults to anyway — flag-off identical.
+            verify: createEventVerifier(),
             // C6 allow-list lockstep: warn (never reject) on drift from the relay's advertised kinds.
             // A live getter — caps are negotiated per (re)connect, after this client is built.
             getAllowedKinds: () => runtime.relayCapabilities().allowedKinds,
@@ -2172,6 +2182,10 @@ function App(): React.JSX.Element {
             onMirrorObservedGood: spec => runtime.recordKnownGoodMirror(spec),
           });
           relayRef.current = relay;
+          // Initial-sync window opens now: widen the runtime's deferred-emit throttle until the
+          // backlog EOSEs (onSynced below clears it; a 60s cap inside the runtime backstops any
+          // missed clear), so burst ingest + 4 Hz full feed rebuilds don't stack on the JS thread.
+          runtime.setRelaySyncing(true);
           // T10-S6 (ship-dark behind SYNC_LOW_BANDWIDTH): pull the organizer's most recent
           // announcements AHEAD of the general reconcile so the highest-value content lands first over
           // a metered circuit. Pure orchestration over the relay's existing chunked fetchByFilter —
@@ -2198,6 +2212,7 @@ function App(): React.JSX.Element {
           };
           relay.onSynced(() => {
             markRelayAlive();
+            runtime.setRelaySyncing(false); // backlog drained — restore the normal emit throttle
             // T4-S4: emit cold/resume-to-usable timing on the FIRST onSynced after each (re)connect.
             // Gated on the T4_METRIC config flag (committed default OFF) rather than __DEV__ — the
             // bundleInDebug=true debug APK bundles with --dev false, so __DEV__ is false on device.
@@ -2259,6 +2274,7 @@ function App(): React.JSX.Element {
       const enter = (): void => {
         dormant = true;
         torDormant(); // native SIGNAL DORMANT — daemon + control socket stay alive, circuits idle
+        runtime.setRelaySyncing(false); // relay is closing — never park on the widened throttle
         suppressReconnect = true;
         try { relay?.close(); } catch { /* ignore */ }
         relay = null;

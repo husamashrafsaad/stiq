@@ -477,6 +477,14 @@ export class SwappableEventStore implements EventStore {
   deleteCachedEvents(opts?: CacheDeleteOpts): number {
     return this.inner.deleteCachedEvents?.(opts) ?? 0;
   }
+  /**
+   * Chunked, yielding bucket warm (SqliteEventStore.warmKindChunked) — resolves immediately for a
+   * backing store without one (in-memory/jest, where every bucket is already RAM).
+   */
+  warmKindChunked(kind: number, chunkRows?: number): Promise<void> {
+    const inner = this.inner as {warmKindChunked?: (k: number, c?: number) => Promise<void>};
+    return inner.warmKindChunked?.(kind, chunkRows) ?? Promise.resolve();
+  }
   cachedEventCount(opts?: CacheDeleteOpts): number {
     return this.inner.cachedEventCount?.(opts) ?? 0;
   }

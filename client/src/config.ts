@@ -100,6 +100,17 @@ export const T4_METRIC = false as boolean;
 export const APK_UPDATES = false as boolean;
 
 /**
+ * Native BIP-340 schnorr signature verification for relay-event ingest (StiqSchnorr module, backed
+ * by bitcoin-core libsecp256k1 via secp256k1-kmp). Pure-JS verifyEvent measures several ms per event
+ * on Hermes — the per-tick cost floor of the paced inbound drain during a relay burst; native cuts
+ * it to well under a millisecond. OFF = nostr-tools verifyEvent, byte-identical to today. Even when
+ * ON, a missing/incompilable native module or ANY throw falls back to the pure-JS path automatically
+ * (nostr/nativeVerify.ts), so flipping this can never brick ingest — but it must NOT be flipped
+ * until the native module has passed on-device validation (accept/reject parity vs verifyEvent).
+ */
+export const NATIVE_SCHNORR_VERIFY = false as boolean;
+
+/**
  * T10 — Tor-tuned negentropy sync: higher initiator branching factor (SYNC_TOR_BUCKETS) + larger
  * bounded outbound frames (SYNC_TOR_FRAME_BYTES) + a per-community watermark reconcile window, to
  * cut reconciliation round-trips over Tor. OFF = buckets 16 / unlimited frame / buildFeedFilter.

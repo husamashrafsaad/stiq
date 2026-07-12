@@ -1061,9 +1061,9 @@ export class AppRuntime {
   /**
    * Structural feed buckets to pre-warm while the app sits LOCKED (see schedulePrewarmWhileLocked) —
    * everything the first post-unlock buildFeed reads EXCEPT kind-7 reactions. Reactions are the
-   * largest bucket and are skipped by the posts-first build anyway (the lazy score pass warms them
-   * after unlock), so pre-warming them would spend the most JS-thread time for the least first-paint
-   * benefit.
+   * largest bucket and are skipped by the posts-first build anyway; they are chunk-warmed LAST
+   * (warmReactionBucketChunked) so their one-shot parse never lands during PIN entry, yet the
+   * post-unlock scored pass still finds them in RAM.
    */
   private static readonly PREWARM_KINDS: readonly number[] = FEED_STORE_READ_KINDS.filter(
     k => k !== Kind.Reaction,
@@ -1338,8 +1338,10 @@ export class AppRuntime {
    * the SAME at-rest event category that ingest — which is NOT lock-gated — already reads/writes
    * against the already-open, already-keyed SQLCipher DB. It builds NO FeedItems, decrypts NO DM gift
    * wraps, and emits NOTHING, so it cannot lift the lock's render gate (getSnapshot stays lock-gated,
-   * returning the idle snapshot) and reveals nothing on screen. kind-7 is intentionally excluded (see
-   * PREWARM_KINDS). A duress wipe's store.clear() already purges these warmed buckets (it clears the
+   * returning the idle snapshot) and reveals nothing on screen. kind-7 is excluded from the sync
+   * per-kind loop (see PREWARM_KINDS) but is chunk-warmed LAST via warmReactionBucketChunked, so even
+   * the largest bucket is ready by unlock without ever parsing in one macrotask. A duress wipe's
+   * store.clear() already purges these warmed buckets (it clears the
    * _warm set), so no duress-specific handling is needed — the pre-warm is also PIN-agnostic (it runs
    * before any PIN is entered), so it adds no real-vs-duress timing tell.
    */
@@ -1350,7 +1352,16 @@ export class AppRuntime {
     let i = 0;
     const warmNext = (): void => {
       // Bail the moment the user unlocks — the real build then warms whatever's left (no regression).
-      if (this.autolock.getState() !== 'locked' || i >= kinds.length) return;
+      if (this.autolock.getState() !== 'locked') return;
+      if (i >= kinds.length) {
+        // Structural buckets done — LAST (lowest priority), chunk-warm the kind-7 reaction bucket
+        // too, so the post-unlock scored pass finds it already in RAM instead of paying its parse
+        // then. Chunked + yielding (never one macrotask), and it coalesces with the scored pass's
+        // own warm if the user unlocks mid-warm. Excluded from PREWARM_KINDS on purpose: the sync
+        // per-kind warm above must never pay the largest bucket's one-shot parse during PIN entry.
+        void this.warmReactionBucketChunked();
+        return;
+      }
       const k = kinds[i++]!;
       try {
         this.deps.store.query({kinds: [k]});
@@ -3038,13 +3049,39 @@ export class AppRuntime {
     this._scorePassScheduled = true;
     this._scorePassTimer = setTimeout(() => {
       this._scorePassTimer = undefined;
-      this._scorePassScheduled = false;
-      this._feedScored = true;
-      this._feedCache = undefined; // force a scored rebuild on the next getSnapshot
-      this.emit();
+      // Chunk-warm the kind-7 reaction bucket BEFORE flipping to the scored build. Without this, the
+      // scored rebuild's store.query({kinds:[7]}) fell through to the sync warmKind — a single
+      // macrotask SELECT + JSON.parse of up to REACTION_RETENTION rows landing one tick after first
+      // feed paint, the largest measured JS-thread block of the whole unlock path. The chunked warm
+      // parses ~WARM_CHUNK_ROWS per macrotask and yields between chunks, so taps keep running; the
+      // scored emit then finds the bucket already in RAM. Best-effort: on any failure (or a store
+      // without warmKindChunked) the finally still runs the pass and the sync warm pays as before.
+      void this.warmReactionBucketChunked().finally(() => {
+        this._scorePassScheduled = false;
+        this._feedScored = true;
+        this._feedCache = undefined; // force a scored rebuild on the next getSnapshot
+        this.emit();
+      });
     }, 0);
     // Don't let the off-critical-path scored pass keep the process alive (mirrors scheduleRetentionPrune).
     (this._scorePassTimer as unknown as {unref?: () => void}).unref?.();
+  }
+
+  /**
+   * Chunked, yielding warm of the kind-7 reaction bucket (SqliteEventStore.warmKindChunked, via the
+   * SwappableEventStore passthrough). Resolves immediately when the backing store has no chunked warm
+   * (in-memory/jest) and NEVER rejects — both the scored pass and the lock-screen pre-warm treat it
+   * as best-effort. Coalesces at the store layer, so the pre-warm and the scored pass share one pass.
+   */
+  private async warmReactionBucketChunked(): Promise<void> {
+    try {
+      const store = this.deps.store as EventStore & {
+        warmKindChunked?: (kind: number, chunkRows?: number) => Promise<void>;
+      };
+      await store.warmKindChunked?.(Kind.Reaction);
+    } catch {
+      // best-effort — the scored build's own sync warm still produces a correct bucket
+    }
   }
 
   /** Visible thread for a root, with community-moderator hides removed and the viewer's locally
@@ -7074,12 +7111,70 @@ export class AppRuntime {
   // 100ms. 250ms cuts the burst render load ~2.5× (feed still updates 4×/s — imperceptible for
   // reading) while leaving idle windows for touch. User actions call emit() directly (instant).
   private static readonly RELAY_EMIT_THROTTLE_MS = 250;
+  /**
+   * Widened throttle while the relay is mid-initial-sync (pre-EOSE backlog). During that burst the
+   * paced ingest drain, the per-event verifies, and the O(total-cache) feed rebuild all contend for
+   * the ONE JS thread; rebuilding 4×/s on top of that measurably starves touch. 1 Hz still shows the
+   * backlog filling in live, and the moment sync completes (setRelaySyncing(false)) the throttle
+   * snaps back to the normal 250 ms. User actions call emit() directly and are never throttled.
+   */
+  private static readonly RELAY_EMIT_THROTTLE_SYNCING_MS = 1000;
+  /**
+   * Stale-flag cap: a syncing window older than this is treated as over even if no setRelaySyncing
+   * (false) arrived (e.g. the relay dropped mid-sync and no onSynced ever fired), so a missed clear
+   * can never leave the app permanently on the widened throttle.
+   */
+  private static readonly RELAY_SYNCING_MAX_MS = 60_000;
+  /** Date.now() when the current relay sync round started; undefined = not syncing. */
+  private _relaySyncingSince: number | undefined;
+  /** App is backgrounded (no UI visible) — deferred emits park until foreground. */
+  private _appBackgrounded = false;
+  /** A deferred emit arrived while backgrounded; flush one emitDeferred on foreground. */
+  private _emitPendingWhileBackgrounded = false;
+
+  /**
+   * Relay sync-in-progress signal (App.tsx: set true when the relay (re)connects and opens its
+   * subscriptions, false on onSynced / relay teardown). Only widens the DEFERRED emit throttle —
+   * urgent user-action emits are untouched. Self-expires after RELAY_SYNCING_MAX_MS as a backstop.
+   */
+  setRelaySyncing(syncing: boolean): void {
+    this._relaySyncingSince = syncing ? Date.now() : undefined;
+  }
+
+  private relaySyncing(): boolean {
+    return (
+      this._relaySyncingSince !== undefined &&
+      Date.now() - this._relaySyncingSince < AppRuntime.RELAY_SYNCING_MAX_MS
+    );
+  }
+
+  /**
+   * Backgrounded signal (App.tsx AppState handler). While backgrounded, relay-driven DEFERRED emits
+   * park (nothing is on screen — a full snapshot build + tree render is pure wasted battery); the
+   * first foreground transition flushes at most ONE coalesced deferred emit so the UI catches up.
+   * Urgent emits (user actions) still run — they can't happen while backgrounded anyway.
+   */
+  setAppBackgrounded(backgrounded: boolean): void {
+    this._appBackgrounded = backgrounded;
+    if (!backgrounded && this._emitPendingWhileBackgrounded) {
+      this._emitPendingWhileBackgrounded = false;
+      this.emitDeferred();
+    }
+  }
+
   private emitDeferred(): void {
+    if (this._appBackgrounded) {
+      this._emitPendingWhileBackgrounded = true; // park — flushed by setAppBackgrounded(false)
+      return;
+    }
     if (this._deferredTimer !== undefined) return;
+    const throttleMs = this.relaySyncing()
+      ? AppRuntime.RELAY_EMIT_THROTTLE_SYNCING_MS
+      : AppRuntime.RELAY_EMIT_THROTTLE_MS;
     this._deferredTimer = setTimeout(() => {
       this._deferredTimer = undefined;
       this.emit(false); // relay firehose — non-urgent
-    }, AppRuntime.RELAY_EMIT_THROTTLE_MS);
+    }, throttleMs);
   }
 
   private emit(urgent = true): void {

@@ -206,4 +206,13 @@ dependencies {
     // BiometricPrompt for the password-vault unlock (StiqBiometric); BIOMETRIC_STRONG |
     // DEVICE_CREDENTIAL gives biometric with the OS PIN/pattern as the built-in fallback.
     implementation("androidx.biometric:biometric:1.1.0")
+
+    // Native BIP-340 schnorr verify for relay-event ingest (StiqSchnorrModule): bitcoin-core
+    // libsecp256k1 via ACINQ's vetted JNI bindings — NOT hand-rolled curve math. Consumed only when
+    // the client flips NATIVE_SCHNORR_VERIFY (src/config.ts); the JS side (nostr/nativeVerify.ts)
+    // auto-falls back to pure-JS verifyEvent when the module is absent, so builds without it stay
+    // fully functional. Pinned 0.15.0: built with Kotlin 1.9.x metadata, readable by this project's
+    // Kotlin 1.9.24 compiler (newer 0.16+ moves to Kotlin 2.x metadata — same trap as the
+    // unifiedpush connector pin above). Revisit alongside a project Kotlin bump.
+    implementation("fr.acinq.secp256k1:secp256k1-kmp-jni-android:0.15.0")
 }

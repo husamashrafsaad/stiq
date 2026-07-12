@@ -48,6 +48,12 @@ import {COMPACTION_V2} from '../config';
 
 /** Reactions (NIP-25 kind 7) accumulate fastest — one per vote — so they get the largest bucket. */
 export const REACTION_RETENTION = 8000;
+/**
+ * Rows parsed per macrotask by {@link SqliteEventStore.warmKindChunked}: small enough that one chunk
+ * (SELECT + JSON.parse) stays well under a frame budget on a mid-range device, large enough that the
+ * biggest bucket (REACTION_RETENTION) drains in a handful of yields.
+ */
+export const WARM_CHUNK_ROWS = 500;
 /** Every other prunable (non-exempt) timeline kind: posts, comments, channel/group messages, etc. */
 export const TIMELINE_RETENTION = 3000;
 
@@ -162,6 +168,12 @@ export class SqliteEventStore implements EventStore {
   private _pruneTimer: ReturnType<typeof setTimeout> | undefined;
   private _closed = false;
 
+  // In-flight chunked warms (warmKindChunked), one per kind, so concurrent callers coalesce on the
+  // same pass instead of double-parsing the bucket. `_clearGen` is bumped by clear(): a wholesale
+  // wipe mid-warm must ABORT the pass (never mark the kind warm over a half-indexed mirror).
+  private readonly _chunkWarms = new Map<number, Promise<void>>();
+  private _clearGen = 0;
+
   // Mutable retention policy (COMPACTION_V2). Defaults reproduce today's caps; read at prune time so a
   // setRetentionPolicy() between prunes (T16-S2 org hot-update) takes effect on the NEXT run.
   private policy: RetentionPolicy;
@@ -241,6 +253,51 @@ export class SqliteEventStore implements EventStore {
     }[];
     for (const r of rows) this.index(JSON.parse(r.raw) as Event);
     this._warm.add(k);
+  }
+
+  /**
+   * Warm kind `k`'s bucket like {@link warmKind}, but in bounded row chunks with a yield between
+   * chunks, so a huge bucket (kind-7 reactions can hold up to {@link REACTION_RETENTION} rows) never
+   * SELECTs + JSON.parses in ONE macrotask — the single biggest measured JS-thread block of the
+   * post-unlock scored feed pass. Chunks paginate on the table's implicit `rowid` (stable across
+   * mid-warm DELETEs, unlike LIMIT/OFFSET, which would skip or re-read rows as earlier ones vanish).
+   *
+   * DELETE-RACE GUARD: every targeted delete path (remove / pruneKind / deleteIdsForKind /
+   * deleteKindOlderThan) removes ids from the durable table AND the RAM mirror in the same
+   * synchronous block, so a row this warm already indexed that is deleted between chunks is scrubbed
+   * from the mirror by that same delete, and a row deleted before its chunk is SELECTed simply never
+   * appears — no resurrection either way. Rows saved mid-warm get higher rowids and may be re-read by
+   * a later chunk; the id-keyed Map dedupes them (same property the sync warm relies on). The only
+   * WHOLESALE mutations are clear() (duress wipe) and close(): `_clearGen`/_closed abort the pass
+   * without marking the kind warm, so a later read re-warms from the (now-empty or reopened) truth.
+   *
+   * Coalesces: concurrent calls for the same kind share one in-flight pass. A sync warmKind() racing
+   * ahead of this simply completes the bucket first — the pass sees `_warm` and stops re-indexing.
+   */
+  warmKindChunked(k: number, chunkRows = WARM_CHUNK_ROWS): Promise<void> {
+    if (this._warm.has(k) || this._closed) return Promise.resolve();
+    const inFlight = this._chunkWarms.get(k);
+    if (inFlight) return inFlight;
+    const rows = Math.max(1, Math.trunc(chunkRows));
+    const run = (async (): Promise<void> => {
+      const gen = this._clearGen;
+      let afterRowid = -1;
+      for (;;) {
+        if (this._closed || this._clearGen !== gen) return; // wiped/closed mid-warm — never mark warm
+        if (this._warm.has(k)) return; // a sync warmKind() completed the bucket while we yielded
+        const chunk = this.db.execute(
+          'SELECT rowid AS r, raw FROM events WHERE kind = ? AND rowid > ? ORDER BY rowid LIMIT ?;',
+          [k, afterRowid, rows],
+        ).rows._array as {r: number; raw: string}[];
+        for (const row of chunk) this.index(JSON.parse(row.raw) as Event);
+        if (chunk.length < rows) break; // short chunk = bucket drained
+        afterRowid = chunk[chunk.length - 1]!.r;
+        await new Promise<void>(resolve => setTimeout(resolve, 0)); // let touch/render run
+      }
+      if (!this._closed && this._clearGen === gen) this._warm.add(k);
+    })().finally(() => this._chunkWarms.delete(k));
+    this._chunkWarms.set(k, run);
+    return run;
   }
 
   /** Increment the per-kind + global counters for `kind`. O(1). */
@@ -746,6 +803,7 @@ export class SqliteEventStore implements EventStore {
     this.byKind.clear();
     this.byId.clear();
     this._warm.clear();
+    this._clearGen++; // abort any in-flight chunked warm — it must never mark a wiped kind warm
     this._size = 0;
     this._kindVersions.clear();
     this._globalVersion++; // signal observers that the store changed
