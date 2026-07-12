@@ -12,6 +12,8 @@ import type {CommentNode} from '../thread';
 import {colors} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {RichText} from './RichText';
+import {SendProgress} from './SendProgress';
+import type {SendStatus} from '../../nostr/outbox';
 import {Icon} from '../../ui/icons';
 import {decodeNameHeader} from '../../profile/displayName';
 import {paragraphAlign} from '../../ui/textDirection';
@@ -57,6 +59,15 @@ export interface CommentItemProps {
   onReportComment?: () => void;
   /** Whether this comment is currently saved (drives the Save row's ✅/🔖). */
   isSaved?: boolean;
+  /** Optimistic delivery status for this comment (drives the send indicator). */
+  status?: SendStatus;
+  /** Relay's rejection reason (when status is 'rejected') — shown next to "failed". */
+  reason?: string;
+  /** True when `status === 'sending'` is a pre-connect queue (relay/Tor not up yet) rather than an
+   *  active in-flight publish — renders "Queued — connecting…" instead of "Sending…" (M7). */
+  queuedOffline?: boolean;
+  onRetry?: () => void;
+  onCancel?: () => void;
 }
 
 export const CommentItem = React.memo(function CommentItem({
@@ -81,6 +92,11 @@ export const CommentItem = React.memo(function CommentItem({
   onMuteAuthor,
   onReportComment,
   isSaved,
+  status,
+  reason,
+  queuedOffline,
+  onRetry,
+  onCancel,
 }: CommentItemProps): React.JSX.Element {
   const [menuOpen, setMenuOpen] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -141,6 +157,7 @@ export const CommentItem = React.memo(function CommentItem({
             <Text style={styles.replyAct}>Reply</Text>
           </Pressable>
           <View style={styles.spacer} />
+          <SendProgress status={status} reason={reason} queuedOffline={queuedOffline} onRetry={onRetry} onCancel={onCancel} />
           {replyCount > 0 ? (
             <Pressable accessibilityLabel="toggle-replies" onPress={onToggle} hitSlop={6} style={styles.toggle}>
               <Text style={styles.caret}>{collapsed ? '▸' : '▾'}</Text>
@@ -232,6 +249,9 @@ export const CommentItem = React.memo(function CommentItem({
     prev.liked === next.liked &&
     prev.isModerator === next.isModerator &&
     prev.isSaved === next.isSaved &&
+    prev.status === next.status &&
+    prev.reason === next.reason &&
+    prev.queuedOffline === next.queuedOffline &&
     gradSame
   );
 });

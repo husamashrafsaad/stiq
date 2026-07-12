@@ -23,6 +23,8 @@ import {BackButton} from '../../ui/BackButton';
 import {decodeNameHeader} from '../../profile/displayName';
 import {colors} from '../../ui/theme';
 import {CommentComposer} from '../../feed/components/CommentComposer';
+import {SendProgress} from '../../feed/components/SendProgress';
+import type {SendStatus} from '../../nostr/outbox';
 import type {PictureRules} from '../../feed/pictureRules';
 import {MessageBody, ReactionChips, npubFor, shortNpub} from './primitives';
 import {relTime} from '../../ui/relTime';
@@ -65,6 +67,17 @@ export interface ChannelPostViewProps {
   /** Tap an embedded reference card (a `nostr:`/`stiq:space:` ref inside the post body or a
    * comment) → open that target. Omitted, every card here renders non-interactive. */
   onOpenRef?: (id: string) => void;
+  /** Per-comment optimistic delivery status, keyed by comment event id (drives the send indicator). */
+  sendStatus?: ReadonlyMap<string, SendStatus>;
+  /** Per-comment relay rejection reason (only rejected ids) — shown next to "failed". */
+  sendReasons?: ReadonlyMap<string, string>;
+  /** Comment ids whose 'sending' status is a pre-connect queue (relay/Tor not up yet) rather than an
+   *  active in-flight publish — drives "Queued — connecting…" vs "Sending…" (M7). */
+  sendQueuedOffline?: ReadonlySet<string>;
+  /** Retry a failed comment send. */
+  onRetryComment?: (id: string) => void;
+  /** Cancel / dismiss a failed comment send. */
+  onCancelComment?: (id: string) => void;
 }
 
 // ── One comment (and, when expanded, its nested replies) ─────────────────────
@@ -80,6 +93,22 @@ interface CommentItemProps {
   onModerate?: (id: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
   getAuthorName?: (pubkey: string) => string | undefined;
   getAuthorGradient?: (pubkey: string) => GradientSpec | undefined;
+  /** Optimistic delivery status for this comment (drives the send indicator). */
+  status?: SendStatus;
+  /** Relay's rejection reason (when status is 'rejected') — shown next to "failed". */
+  reason?: string;
+  /** True when `status === 'sending'` is a pre-connect queue rather than an active in-flight
+   *  publish — renders "Queued — connecting…" instead of "Sending…" (M7). */
+  queuedOffline?: boolean;
+  onRetry?: () => void;
+  onCancel?: () => void;
+  /** Raw per-comment status maps, threaded through purely so a recursively-rendered reply can look
+   *  up its OWN status/reason/onRetry/onCancel the same way the top-level render site does. */
+  sendStatus?: ReadonlyMap<string, SendStatus>;
+  sendReasons?: ReadonlyMap<string, string>;
+  sendQueuedOffline?: ReadonlySet<string>;
+  onRetryComment?: (id: string) => void;
+  onCancelComment?: (id: string) => void;
 }
 
 function Comment({
@@ -92,6 +121,16 @@ function Comment({
   onModerate,
   getAuthorName,
   getAuthorGradient,
+  status,
+  reason,
+  queuedOffline,
+  onRetry,
+  onCancel,
+  sendStatus,
+  sendReasons,
+  sendQueuedOffline,
+  onRetryComment,
+  onCancelComment,
 }: CommentItemProps): React.JSX.Element {
   const [expanded, setExpanded] = useState(false);
   // A comment may be a blind post (throwaway-signed) — resolve its real author before deriving the
@@ -147,6 +186,7 @@ function Comment({
               </Pressable>
             )}
             <View style={s.controlsSpacer} />
+            <SendProgress status={status} reason={reason} queuedOffline={queuedOffline} onRetry={onRetry} onCancel={onCancel} />
             <Pressable onPress={onMenu} hitSlop={6} accessibilityLabel="comment-more">
               <Text style={s.controlMore}>⋯</Text>
             </Pressable>
@@ -165,6 +205,16 @@ function Comment({
                   onModerate={onModerate}
                   getAuthorName={getAuthorName}
                   getAuthorGradient={getAuthorGradient}
+                  status={sendStatus?.get(child.event.id)}
+                  reason={sendReasons?.get(child.event.id)}
+                  queuedOffline={sendQueuedOffline?.has(child.event.id)}
+                  onRetry={onRetryComment ? () => onRetryComment(child.event.id) : undefined}
+                  onCancel={onCancelComment ? () => onCancelComment(child.event.id) : undefined}
+                  sendStatus={sendStatus}
+                  sendReasons={sendReasons}
+                  sendQueuedOffline={sendQueuedOffline}
+                  onRetryComment={onRetryComment}
+                  onCancelComment={onCancelComment}
                 />
               ))}
             </View>
@@ -197,6 +247,11 @@ export function ChannelPostView({
   getAuthorGradient,
   onGetEvent,
   onOpenRef,
+  sendStatus,
+  sendReasons,
+  sendQueuedOffline,
+  onRetryComment,
+  onCancelComment,
 }: ChannelPostViewProps): React.JSX.Element {
   const npub = npubFor(message.pubkey);
   const name = getAuthorName?.(message.pubkey)?.trim();
@@ -255,6 +310,16 @@ export function ChannelPostView({
                   onModerate={onModerate}
                   getAuthorName={getAuthorName}
                   getAuthorGradient={getAuthorGradient}
+                  status={sendStatus?.get(node.event.id)}
+                  reason={sendReasons?.get(node.event.id)}
+                  queuedOffline={sendQueuedOffline?.has(node.event.id)}
+                  onRetry={onRetryComment ? () => onRetryComment(node.event.id) : undefined}
+                  onCancel={onCancelComment ? () => onCancelComment(node.event.id) : undefined}
+                  sendStatus={sendStatus}
+                  sendReasons={sendReasons}
+                  sendQueuedOffline={sendQueuedOffline}
+                  onRetryComment={onRetryComment}
+                  onCancelComment={onCancelComment}
                 />
               ))
             ) : (

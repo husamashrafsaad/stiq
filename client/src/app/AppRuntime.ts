@@ -620,19 +620,51 @@ export interface AppSnapshot {
  * placeholder rather than duplicating it. `cid`/`slotId` capture the ACTIVE (community, account) at
  * compose time for the silo guard. Persisted per-account (JSON-serializable — no functions/Events).
  */
-interface PendingCompose {
+/** Fields shared by every durably-recoverable optimistic write (see pendingPosts / signPendingWrite). */
+interface PendingWriteBase {
   /** The optimistic placeholder's temp `local-…` id (also its store event id + persisted key). */
   id: string;
   content: string;
-  tags: string[];
-  title?: string;
-  label?: PostLabel;
-  contentWarning?: string;
   /** The active community id at compose time (undefined = un-enrolled/legacy, matched as-is). */
   cid: string | undefined;
   /** The active account/identity slot at compose time (undefined = pre-silo legacy identity). */
   slotId: string | undefined;
 }
+
+/** A durably-recoverable feed POST (kind-1 note or kind-30023 article). `type` is OPTIONAL so a queue
+ *  persisted before this union existed rehydrates as a post — back-compat with the old shape. */
+interface PendingPostWrite extends PendingWriteBase {
+  type?: 'post';
+  tags: string[];
+  title?: string;
+  label?: PostLabel;
+  contentWarning?: string;
+}
+
+/** A durably-recoverable feed COMMENT (NIP-22 kind-1111 / hybrid kind-1), addressed by root + parent. */
+interface PendingCommentWrite extends PendingWriteBase {
+  type: 'comment';
+  root: EventRef;
+  parent: EventRef;
+}
+
+/** A durably-recoverable author PINNED comment on one of the user's own posts. */
+interface PendingPinnedWrite extends PendingWriteBase {
+  type: 'pinned';
+  postRef: EventRef;
+}
+
+/**
+ * A BLIND-signed feed write held for durable recovery: rendered as an optimistic placeholder, then
+ * draw+signed; on a token drought it stays 'failed' (Retry) + persisted per-account and is re-signed
+ * by drainPendingPosts on reconnect / draw / pull-refresh — so it survives an app restart and is never
+ * lost. Only the blind writes (post / comment / pinned) queue here; locally-signed channel/group writes
+ * can't exhaust tokens, so their durability is the outbox (persist + auto-retry) instead.
+ */
+type PendingWrite = PendingPostWrite | PendingCommentWrite | PendingPinnedWrite;
+
+/** Back-compat alias — existing references read `PendingCompose`; the type is now the PendingWrite union. */
+type PendingCompose = PendingWrite;
 
 export class AppRuntime {
   /**
@@ -702,10 +734,11 @@ export class AppRuntime {
    *  neither has changed (P2-2 / C2: restores React.memo on feed cells by keeping the snapshot's
    *  object identity stable across emits that touch neither the outbox nor a compose placeholder). */
   private _awaitingSignVersion = 0;
-  /** Durable recovery queue of token-exhausted POST compose intents (see post() / signPostPlaceholder).
-   *  Each entry carries its placeholder `id` + the raw compose params + the ACTIVE (cid, slotId) at
-   *  compose time. drainPendingPosts() re-signs ONLY intents whose captured pair still matches the
-   *  active pair and DROPS the rest — so a post composed in community/account A can never be re-signed
+  /** Durable recovery queue of token-exhausted BLIND-write compose intents — posts, comments AND
+   *  pinned comments (see post() / comment() / setPinnedComment() / signPendingWrite). Each entry
+   *  carries its placeholder `id` + the params needed to rebuild+re-sign it + the ACTIVE (cid, slotId)
+   *  at compose time. drainPendingPosts() re-signs ONLY intents whose captured pair still matches the
+   *  active pair and DROPS the rest — so a write composed in community/account A can never be re-signed
    *  with B's feedSigner and published into B (wrong attribution / a cross-silo identity link).
    *
    *  PERSISTED per-ACCOUNT (persistPendingCompose → pendingComposeKey(slot); the body is sensitive, so
@@ -2726,29 +2759,29 @@ export class AppRuntime {
 
   /**
    * Manually retry a failed / rejected / still-in-flight optimistic write. A 'failed' compose
-   * PLACEHOLDER (a post whose blind draw+sign exhausted) is re-signed from its queued intent — NOT
-   * re-delivered (it has no valid signature). Everything else is looked up by id (not via unsent(),
-   * which excludes the terminal 'rejected' state) so a user-initiated Retry still works on a relay-
-   * rejected send — the automatic reconnect resend is what we stopped, not this.
+   * PLACEHOLDER (a blind post / comment / pinned comment whose draw+sign exhausted) is re-signed from
+   * its queued intent — NOT re-delivered (it has no valid signature). Everything else is looked up by
+   * id (not via unsent(), which excludes the terminal 'rejected' state) so a user-initiated Retry still
+   * works on a relay-rejected send — the automatic reconnect resend is what we stopped, not this.
    */
   async retry(eventId: string): Promise<void> {
     if (this.awaitingSign.has(eventId)) {
       const intent = this.pendingPosts.find(p => p.id === eventId);
-      if (!intent) return; // a comment/vote placeholder (no recovery) — nothing to re-sign
+      if (!intent) return; // a vote placeholder (no recovery queue) — nothing to re-sign
       // Splice the intent OUT of pendingPosts BEFORE the (seconds-long) draw+sign, mirroring
-      // drainPendingPosts's splice-before-await contract. Without this, signPostPlaceholder's internal
+      // drainPendingPosts's splice-before-await contract. Without this, signPendingWrite's internal
       // BlindTokensExhausted→drawNow()→drawTokens fires `void drainPendingPosts()`, which finds this
-      // intent STILL queued, splices it, and signs it a SECOND time — publishing the post twice and
-      // burning two tokens from one Retry tap. signPostPlaceholder's catch re-queues the intent on a
+      // intent STILL queued, splices it, and signs it a SECOND time — publishing the write twice and
+      // burning two tokens from one Retry tap. signPendingWrite's catch re-queues the intent on a
       // fresh exhaustion, so removing-first stays durable-on-failure. (hardening: retry double-post)
       this.removeRecoveryIntent(eventId);
       this.awaitingSign.set(eventId, 'sending');
       this._awaitingSignVersion++;
       this.emit();
       try {
-        await this.signPostPlaceholder(intent);
+        await this.signPendingWrite(intent);
       } catch {
-        // Re-exhausted → signPostPlaceholder already flipped it back to 'failed' + re-queued.
+        // Re-exhausted → signPendingWrite already flipped it back to 'failed' + re-queued.
       }
       return;
     }
@@ -5864,7 +5897,7 @@ export class AppRuntime {
     // its in-memory recovery queue: a switch discards them exactly as a restart would. The PERSISTED
     // per-account recovery queue is LEFT on disk (rehydrated when that account is next active). This is
     // the PRIMARY guard against re-publishing A's content into B; the per-intent (cid, slotId) filter
-    // in signPostPlaceholder/drainPendingPosts is defense-in-depth for a drain racing this clear.
+    // in signPendingWrite/drainPendingPosts is defense-in-depth for a drain racing this clear.
     this.clearComposePlaceholders();
     this.requestedNaddrs.clear();
     this.sentByPeer.clear();
@@ -7062,21 +7095,63 @@ export class AppRuntime {
       if (!raw) return;
       const arr = JSON.parse(raw) as unknown;
       if (!Array.isArray(arr)) return;
-      for (const it of arr as PendingCompose[]) {
-        if (!it || typeof it.id !== 'string' || typeof it.content !== 'string') continue;
+      for (const raw2 of arr as unknown[]) {
+        const it = this.coercePendingWrite(raw2);
+        if (!it) continue;
         this.pendingPosts.push(it);
         try {
-          const unsigned = it.title
-            ? buildArticle(it.title, this.withMyName(it.content), it.tags ?? [], undefined, it.label)
-            : buildPost(this.withMyName(it.content), it.tags ?? [], this.mediaForContent(it.content), it.contentWarning, it.label);
-          this.renderPlaceholder(it.id, unsigned, 'failed'); // store.save dedupes if it's already cached
+          // Re-render the failed placeholder from the SAME per-type builder the live path uses
+          // (unsignedForPending) so a recovered comment/pinned rehydrates as itself, not as a post.
+          this.renderPlaceholder(it.id, this.unsignedForPending(it), 'failed'); // store.save dedupes if already cached
         } catch {
-          // an unbuildable (e.g. empty) legacy intent just isn't re-rendered — harmless
+          // an unbuildable (e.g. empty / malformed) intent just isn't re-rendered — harmless
         }
       }
     } catch {
       // ignore a corrupt/absent queue
     }
+  }
+
+  /**
+   * Validate + normalize one persisted recovery-queue entry into a typed PendingWrite, or null if it's
+   * malformed. Defends the drain/rehydrate path against a corrupt blob: a `comment` intent must carry
+   * valid root + parent refs, a `pinned` intent a valid postRef; anything else (including a legacy
+   * entry with no `type`) is treated as a post. Never throws.
+   */
+  private coercePendingWrite(raw: unknown): PendingWrite | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const it = raw as Record<string, unknown>;
+    if (typeof it.id !== 'string' || typeof it.content !== 'string') return null;
+    const base = {
+      id: it.id,
+      content: it.content,
+      cid: typeof it.cid === 'string' ? it.cid : undefined,
+      slotId: typeof it.slotId === 'string' ? it.slotId : undefined,
+    };
+    const asRef = (v: unknown): EventRef | null => {
+      if (!v || typeof v !== 'object') return null;
+      const r = v as Record<string, unknown>;
+      return typeof r.id === 'string' && typeof r.pubkey === 'string' && typeof r.kind === 'number'
+        ? {id: r.id, pubkey: r.pubkey, kind: r.kind}
+        : null;
+    };
+    if (it.type === 'comment') {
+      const root = asRef(it.root);
+      const parent = asRef(it.parent);
+      return root && parent ? {...base, type: 'comment', root, parent} : null;
+    }
+    if (it.type === 'pinned') {
+      const postRef = asRef(it.postRef);
+      return postRef ? {...base, type: 'pinned', postRef} : null;
+    }
+    return {
+      ...base,
+      type: 'post',
+      tags: Array.isArray(it.tags) ? (it.tags as string[]) : [],
+      title: typeof it.title === 'string' ? it.title : undefined,
+      label: it.label as PostLabel | undefined,
+      contentWarning: typeof it.contentWarning === 'string' ? it.contentWarning : undefined,
+    };
   }
 
   async post(content: string, tags: string[] = [], title?: string, label?: PostLabel, contentWarning?: string): Promise<void> {
@@ -7091,14 +7166,15 @@ export class AppRuntime {
     //   2) render a durable placeholder + 'sending' ring INSTANTLY,
     //   3) draw+sign AFTER (awaited in this async body — onSubmit calls post() fire-and-forget, so the
     //      foreground await never blocks the UI), then swap the placeholder for the real signed event
-    //      or fail durably (see signPostPlaceholder). The (cid, slotId) captured here is the silo
+    //      or fail durably (see signPendingWrite). The (cid, slotId) captured here is the silo
     //      guard: a switch during the draw drops the write instead of leaking A's post into B.
     const body = this.withMyName(content);
     // A title makes it a NIP-23 long-form article (kind 30023); otherwise a plain kind-1 note.
     const unsigned = title
       ? buildArticle(title, body, tags, undefined, label)
       : buildPost(body, tags, this.mediaForContent(content), contentWarning, label);
-    const intent: PendingCompose = {
+    const intent: PendingPostWrite = {
+      type: 'post',
       id: this.localComposeId(),
       content,
       tags,
@@ -7113,28 +7189,28 @@ export class AppRuntime {
     // bucket-fuzzed wire created_at. Local-only; see recordOwnPostOrder / _ownPostOrder.
     this.recordOwnPostOrder(intent.id);
     this.renderPlaceholder(intent.id, unsigned);
-    await this.signPostPlaceholder(intent);
+    await this.signPendingWrite(intent);
   }
 
   /**
-   * Draw+sign the POST placeholder `intent.id` (the blind draw over Tor happens HERE, after the
-   * optimistic render), then SWAP it for the real signed event — or, on a final token exhaustion,
-   * leave it 'failed' (Retry) and keep its intent queued for auto-recovery. feedSigner (its getter)
-   * already draws-and-retries once internally; a BlindTokensExhausted here means that draw failed too
-   * (offline / per-epoch cap hit). RE-THROWS on final exhaustion — the composer's one-shot Alert
-   * (App.tsx) + the blindSilo.regression.test.ts contract both depend on post() rejecting.
+   * Draw+sign a queued blind write's placeholder `intent.id` (the blind draw over Tor happens HERE,
+   * after the optimistic render), then SWAP it for the real signed event — or, on a final token
+   * exhaustion, leave it 'failed' (Retry) and keep its intent queued for auto-recovery. Handles all
+   * three blind-write types (post / comment / pinned); ONLY the sign step differs per type (see
+   * signPendingEvent), everything else — silo guard, swap, publish, durable-on-failure — is shared.
+   * feedSigner (its getter) already draws-and-retries once internally; a BlindTokensExhausted here
+   * means that draw failed too (offline / per-epoch cap hit). RE-THROWS on final exhaustion — the
+   * composer's one-shot Alert (App.tsx) + the blindSilo.regression.test.ts contract depend on the
+   * caller (post/comment/setPinnedComment) rejecting.
    *
    * MANDATORY SILO GUARD: `intent.cid`/`intent.slotId` were captured BEFORE the (seconds-long) draw.
    * If the active pair changed (a community/account switch happened mid-draw), DROP: never deliver
-   * A's post into B (wrong attribution + a cross-silo identity link). This is the same invariant
+   * A's write into B (wrong attribution + a cross-silo identity link). This is the same invariant
    * drainPendingPosts enforces; without it the reorder would REINTRODUCE a cross-account leak.
    */
-  private async signPostPlaceholder(intent: PendingCompose): Promise<void> {
-    const body = this.withMyName(intent.content);
+  private async signPendingWrite(intent: PendingWrite): Promise<void> {
     try {
-      const event = intent.title
-        ? await publishArticle(this.feedSigner, intent.title, body, intent.tags, undefined, intent.label)
-        : await publishPost(this.feedSigner, body, intent.tags, this.mediaForContent(intent.content), intent.contentWarning, intent.label);
+      const event = await this.signPendingEvent(intent);
       // Silo guard — re-check the captured (community, account) is still active after the draw.
       if (intent.cid !== this.activeCid || intent.slotId !== this.activeSlotId) {
         // Switched away mid-draw: drop the write. clearComposePlaceholders already purged the
@@ -7164,8 +7240,8 @@ export class AppRuntime {
     } catch (e) {
       if (e instanceof BlindTokensExhausted) {
         // Durable: keep the placeholder rendered as 'failed' (Retry) and queue the intent for auto-
-        // recovery (drainPendingPosts, called on reconnect / drawTokens / pull-to-refresh). The post
-        // is NEVER lost — it's rendered, has a Retry, and its raw body is persisted per-account.
+        // recovery (drainPendingPosts, called on reconnect / drawTokens / pull-to-refresh). The write
+        // is NEVER lost — it's rendered, has a Retry, and its raw params are persisted per-account.
         this.awaitingSign.set(intent.id, 'failed');
         this._awaitingSignVersion++;
         if (!this.pendingPosts.some(p => p.id === intent.id)) this.pendingPosts.push(intent);
@@ -7184,13 +7260,50 @@ export class AppRuntime {
   }
 
   /**
-   * Re-attempt every post that failed to SIGN at compose time because the blind wallet was still
-   * exhausted after feedSigner's internal draw-and-retry (see signPostPlaceholder). Called from
-   * onRelayConnected (a (re)connect is exactly when a proactive top-up lands), drawTokens() right
-   * after a successful draw, AND refreshFeed() (pull-to-refresh actively recovers a queued post). The
-   * recovery queue is PERSISTED per-account, so a post survives an app restart too. Each intent is
-   * drained before re-attempting so a persistent drought can't grow the queue unboundedly; a still-
-   * exhausted intent lands right back on it via signPostPlaceholder's catch.
+   * Draw+sign the real event for a queued blind write, per its type. A POST goes through the blind
+   * publish assembly (throwaway-attributed, fuzzed created_at); a COMMENT / PINNED comment is
+   * attributable and signed via feedSigner over the same unsigned template the placeholder was built
+   * from (see unsignedForPending). This is the ONLY per-type branch in the pending-write pipeline.
+   */
+  private signPendingEvent(intent: PendingWrite): Promise<Event> {
+    if (intent.type === 'comment') {
+      return this.feedSigner.sign(buildPostComment(this.withMyName(intent.content), intent.root, intent.parent));
+    }
+    if (intent.type === 'pinned') {
+      return this.feedSigner.sign(buildPinnedComment(intent.content, intent.postRef));
+    }
+    const body = this.withMyName(intent.content);
+    return intent.title
+      ? publishArticle(this.feedSigner, intent.title, body, intent.tags, undefined, intent.label)
+      : publishPost(this.feedSigner, body, intent.tags, this.mediaForContent(intent.content), intent.contentWarning, intent.label);
+  }
+
+  /**
+   * Build the UNSIGNED template used for a pending write's optimistic placeholder AND its restart
+   * rehydration (loadPendingCompose). For a POST this is the plain note/article shape (the real event
+   * is blind-assembled at sign time in signPendingEvent); for a COMMENT / PINNED it is the exact
+   * unsigned that will be signed. Single source of truth so the placeholder always matches its type.
+   */
+  private unsignedForPending(intent: PendingWrite): UnsignedEvent {
+    if (intent.type === 'comment') {
+      return buildPostComment(this.withMyName(intent.content), intent.root, intent.parent);
+    }
+    if (intent.type === 'pinned') {
+      return buildPinnedComment(intent.content, intent.postRef);
+    }
+    return intent.title
+      ? buildArticle(intent.title, this.withMyName(intent.content), intent.tags ?? [], undefined, intent.label)
+      : buildPost(this.withMyName(intent.content), intent.tags ?? [], this.mediaForContent(intent.content), intent.contentWarning, intent.label);
+  }
+
+  /**
+   * Re-attempt every blind write (post / comment / pinned comment) that failed to SIGN at compose time
+   * because the blind wallet was still exhausted after feedSigner's internal draw-and-retry (see
+   * signPendingWrite). Called from onRelayConnected (a (re)connect is exactly when a proactive top-up
+   * lands), drawTokens() right after a successful draw, AND refreshFeed() (pull-to-refresh actively
+   * recovers a queued write). The recovery queue is PERSISTED per-account, so a write survives an app
+   * restart too. Each intent is drained before re-attempting so a persistent drought can't grow the
+   * queue unboundedly; a still-exhausted intent lands right back on it via signPendingWrite's catch.
    *
    * SILO SAFETY: only re-sign an intent whose captured (community, account) still equals the ACTIVE
    * pair; DROP any that don't (drop its placeholder, do not re-sign). An intent composed in
@@ -7211,9 +7324,9 @@ export class AppRuntime {
       this._awaitingSignVersion++;
       this.emit();
       try {
-        await this.signPostPlaceholder(intent);
+        await this.signPendingWrite(intent);
       } catch {
-        // Still exhausted (signPostPlaceholder re-queued + re-failed + persisted) — swallow in the
+        // Still exhausted (signPendingWrite re-queued + re-failed + persisted) — swallow in the
         // background drain; never throw into its caller (onRelayConnected / drawTokens / refreshFeed).
       }
     }
@@ -7221,15 +7334,16 @@ export class AppRuntime {
   }
 
   /**
-   * Optimistically render an unsigned feed write (comment / vote / pinned-comment / promote) INSTANTLY,
-   * then draw+sign AFTER and swap the placeholder for the real signed event — or, on failure, drop the
-   * placeholder and propagate. Enforces the (cid, slotId) SILO GUARD across the seconds-long draw: a
-   * switch mid-draw DROPS the write (never delivered into the other account) rather than leaking it.
-   * Unlike post(), these writes are not queued for durable recovery (a re-tap / re-comment is cheap);
-   * the win here is the instant render + the silo guard. `sign` is invoked once to produce the real
-   * signed event. Returns the delivered event, or null when the silo guard dropped it — callers with a
-   * dependent follow-up write (promoteChannelPost's source-message edit) chain off that return value;
-   * callers that don't need it (vote/comment) simply await and ignore it.
+   * Optimistically render an unsigned feed write (vote / promote) INSTANTLY, then draw+sign AFTER and
+   * swap the placeholder for the real signed event — or, on failure, drop the placeholder and propagate.
+   * Enforces the (cid, slotId) SILO GUARD across the seconds-long draw: a switch mid-draw DROPS the
+   * write (never delivered into the other account) rather than leaking it. Unlike post/comment/pinned
+   * (see signPendingWrite), these writes are NOT queued for durable recovery: a vote is a cheap
+   * idempotent re-tap, and promote's main feed post recovery is handled by its own durable path — so
+   * the win here is just the instant render + the silo guard. `sign` is invoked once to produce the
+   * real signed event. Returns the delivered event, or null when the silo guard dropped it — callers
+   * with a dependent follow-up write (promoteChannelPost's source-message edit) chain off that return
+   * value; callers that don't need it (vote) simply await and ignore it.
    */
   private async signOptimisticWrite(unsigned: UnsignedEvent, sign: () => Promise<Event>): Promise<Event | null> {
     const cid = this.activeCid;
@@ -7326,13 +7440,23 @@ export class AppRuntime {
   }
 
   /** Publish or update the pinned/accompanying comment on one of the author's own posts. Rendered
-   *  optimistically BEFORE the blind draw+sign (which can await a Tor token draw for seconds), same as
-   *  vote/comment — see signOptimisticWrite. */
+   *  optimistically BEFORE the blind draw+sign, then durably recovered on a token drought exactly like
+   *  a post: on final exhaustion it stays 'failed' (Retry) + persisted per-account, and is re-signed by
+   *  drainPendingPosts on reconnect / draw / pull-refresh — never lost. See signPendingWrite. */
   async setPinnedComment(postId: string, postAuthorPubkey: string, postKind: number, content: string): Promise<void> {
     if (!this.identity) return;
     const postRef: EventRef = {id: postId, pubkey: postAuthorPubkey, kind: postKind};
-    const unsigned = buildPinnedComment(content, postRef);
-    await this.signOptimisticWrite(unsigned, () => this.feedSigner.sign(unsigned));
+    const intent: PendingPinnedWrite = {
+      type: 'pinned',
+      id: this.localComposeId(),
+      content,
+      postRef,
+      cid: this.activeCid,
+      slotId: this.activeSlotId,
+    };
+    this.recordOwnPostOrder(intent.id);
+    this.renderPlaceholder(intent.id, this.unsignedForPending(intent));
+    await this.signPendingWrite(intent);
   }
 
   /**
@@ -7340,15 +7464,28 @@ export class AppRuntime {
    * a comment on a kind-1 note is published as a kind-1 NIP-10 reply tagged 'stiq-comment';
    * comments on other roots (articles, polls, channel messages) stay kind-1111.
    * Signed (not anonymous) so content owners can moderate/block specific commenters.
+   *
+   * Rendered optimistically BEFORE the blind draw+sign, and — like a post — DURABLY recovered: a token
+   * drought leaves the comment 'failed' (Retry) + persisted per-account (survives an app restart) and
+   * re-signed by drainPendingPosts on reconnect / draw / pull-refresh, instead of discarding the typed
+   * content. See signPendingWrite. The (cid, slotId) silo guard is captured on the intent.
    */
   async comment(content: string, root: EventRef, parent: EventRef): Promise<void> {
     if (!this.identity) {
       return;
     }
-    // Render the comment optimistically BEFORE the blind draw+sign (which can await a Tor token draw
-    // for seconds), with the same (cid, slotId) silo guard as post/vote.
-    const unsigned = buildPostComment(this.withMyName(content), root, parent);
-    await this.signOptimisticWrite(unsigned, () => this.feedSigner.sign(unsigned));
+    const intent: PendingCommentWrite = {
+      type: 'comment',
+      id: this.localComposeId(),
+      content,
+      root,
+      parent,
+      cid: this.activeCid,
+      slotId: this.activeSlotId,
+    };
+    this.recordOwnPostOrder(intent.id);
+    this.renderPlaceholder(intent.id, this.unsignedForPending(intent));
+    await this.signPendingWrite(intent);
     this.accountPictures(content);
   }
 

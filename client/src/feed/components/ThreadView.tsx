@@ -10,6 +10,7 @@ import {visibleNodes} from '../collapse';
 import {CommentItem} from './CommentItem';
 import {colors, space, type as typeScale} from '../../ui/theme';
 import {resolveAuthorPubkey} from '../../blind/identity';
+import type {SendStatus} from '../../nostr/outbox';
 export interface ThreadViewProps {
   nodes: CommentNode[];
   onReply?: (node: CommentNode) => void;
@@ -41,6 +42,18 @@ export interface ThreadViewProps {
   onLookupEvent?: (id: string) => import('../../ui/NostrLinkPreview').NostrEventSummary | null;
   /** Open a referenced post/comment when its embed is tapped. */
   onOpenNostrPost?: (id: string) => void;
+  /** Per-comment optimistic delivery status, keyed by comment event id (drives the send indicator). */
+  sendStatus?: ReadonlyMap<string, SendStatus>;
+  /** Per-comment relay rejection reason (only rejected ids) — shown next to "failed". */
+  sendReasons?: ReadonlyMap<string, string>;
+  /** Comment ids whose 'sending' status is a pre-connect queue (relay/Tor not up yet) rather than an
+   *  active in-flight publish — drives "Queued — connecting…" vs "Sending…" on a comment's send
+   *  indicator (M7). */
+  sendQueuedOffline?: ReadonlySet<string>;
+  /** Retry a failed comment send. */
+  onRetryComment?: (id: string) => void;
+  /** Cancel / dismiss a failed comment send. */
+  onCancelComment?: (id: string) => void;
 }
 
 export function ThreadView({
@@ -63,6 +76,11 @@ export function ThreadView({
   onLike,
   onLookupEvent,
   onOpenNostrPost,
+  sendStatus,
+  sendReasons,
+  sendQueuedOffline,
+  onRetryComment,
+  onCancelComment,
 }: ThreadViewProps): React.JSX.Element {
   // Every node that has replies starts collapsed (walk the WHOLE tree, not just roots) so that
   // expanding a node reveals only its DIRECT children — deeper descendants stay collapsed until
@@ -117,9 +135,14 @@ export function ThreadView({
         onMuteAuthor={onMuteAuthor ? () => onMuteAuthor(item.event) : undefined}
         onReportComment={onReportComment ? () => onReportComment(item.event) : undefined}
         isSaved={getCommentSaved ? getCommentSaved(item.event.id) : undefined}
+        status={sendStatus?.get(item.event.id)}
+        reason={sendReasons?.get(item.event.id)}
+        queuedOffline={sendQueuedOffline?.has(item.event.id)}
+        onRetry={onRetryComment ? () => onRetryComment(item.event.id) : undefined}
+        onCancel={onCancelComment ? () => onCancelComment(item.event.id) : undefined}
       />
     );
-  }, [visible, collapsed, toggle, onReply, getAuthorName, getAuthorGradient, onAuthorPress, opPubkey, getScore, onLike, onLookupEvent, onOpenNostrPost, isModerator, onModeratorHide, onModeratorHideUser, onSaveComment, onMuteAuthor, onReportComment, getCommentSaved]);
+  }, [visible, collapsed, toggle, onReply, getAuthorName, getAuthorGradient, onAuthorPress, opPubkey, getScore, onLike, onLookupEvent, onOpenNostrPost, isModerator, onModeratorHide, onModeratorHideUser, onSaveComment, onMuteAuthor, onReportComment, getCommentSaved, sendStatus, sendReasons, sendQueuedOffline, onRetryComment, onCancelComment]);
   return (
     <FlatList
       ref={listRef}

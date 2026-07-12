@@ -1956,6 +1956,11 @@ export function MainScreen({
             nodes={threadNodes}
             listRef={threadListRef}
             opPubkey={openPost.authorPubkey}
+            sendStatus={sendStatus}
+            sendReasons={sendReasons}
+            sendQueuedOffline={sendQueuedOffline}
+            onRetryComment={onRetry}
+            onCancelComment={onCancelSend}
             getScore={onGetEventScore}
             onLike={ev => onVote(ev.id, resolveAuthorPubkey(ev), 'up')}
             onLookupEvent={onGetEvent}
@@ -2627,6 +2632,11 @@ export function MainScreen({
               onReact={onReactToChannelMessage ? emoji => onReactToChannelMessage(post.id, post.pubkey, emoji) : undefined}
               thread={onGetChannelThread?.(post.id) ?? []}
               onPostComment={onPostChannelComment ? content => onPostChannelComment(post.id, post.pubkey, post.kind, content) : undefined}
+              sendStatus={sendStatus}
+              sendReasons={sendReasons}
+              sendQueuedOffline={sendQueuedOffline}
+              onRetryComment={onRetry}
+              onCancelComment={onCancelSend}
               allowVoice={allowVoice}
               pictureRules={pictureRules}
               picturesSpentBytes={picturesSpentBytes}

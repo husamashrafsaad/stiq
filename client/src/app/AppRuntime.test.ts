@@ -2290,6 +2290,63 @@ describe('AppRuntime publish durability — token-exhaustion compose recovery (F
 
     runtime.dispose();
   });
+
+  it('queues a COMMENT whose sign throws BlindTokensExhausted instead of discarding the typed content — renders it durably in the thread, persists it per-account (survives restart), and auto-publishes it once a draw succeeds', async () => {
+    const secure = new InMemorySecureStorage();
+    const published: Event[] = [];
+    let drawNowCalls = 0;
+    const runtime = new AppRuntime({
+      secureStorage: secure,
+      store: new InMemoryEventStore(),
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async (e: Event) => { published.push(e); return {accepted: true, message: 'ok'}; },
+      // feedSigner's on-demand draw-and-retry also fails — the comment genuinely can't sign right now.
+      drawTokensNow: async () => { drawNowCalls++; return false; },
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await blindSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    published.length = 0; // drop the enrollment binding-event publish
+
+    // A reply on some feed post, composed while the wallet is empty + the draw-and-retry fails. Before
+    // this fix, comment() went through signOptimisticWrite, which DISCARDED the placeholder on failure —
+    // the typed content was lost. It now takes the same durable path as post().
+    const root = {id: 'a'.repeat(64), pubkey: 'c'.repeat(64), kind: Kind.Post};
+    await expect(runtime.comment('durable reply', root, root)).rejects.toThrow(BlindTokensExhausted);
+    expect(drawNowCalls).toBe(1);
+    expect(published.length).toBe(0);
+
+    // NOT lost: rendered durably in the thread as a 'failed' placeholder (with Retry) + queued.
+    const placeholder = runtime.getThread(root.id).find(n => n.event.content.includes('durable reply'));
+    expect(placeholder).toBeDefined();
+    expect(runtime.getSnapshot().sendStatus.get(placeholder!.event.id)).toBe('failed');
+    const queued = (runtime as unknown as {pendingPosts: Array<{type?: string}>}).pendingPosts;
+    expect(queued.length).toBe(1);
+    expect(queued[0]!.type).toBe('comment'); // typed intent, not coerced to a post
+
+    // Persistence contract (survives an app restart): the intent is written to the per-account recovery
+    // blob carrying its type + root/parent refs, so loadPendingCompose can rebuild the EXACT comment.
+    const persisted = [...(secure as unknown as {map: Map<string, string>}).map.entries()]
+      .find(([k]) => k.includes('pending.compose'));
+    expect(persisted).toBeDefined();
+    const parsed = JSON.parse(persisted![1]) as Array<{type?: string; content: string; root?: {id: string}; parent?: {id: string}}>;
+    expect(parsed.some(p => p.type === 'comment' && p.content.includes('durable reply') && p.root?.id === root.id && p.parent?.id === root.id)).toBe(true);
+
+    // A later successful draw drains the queue and auto-publishes the comment — no user action, no
+    // re-typing — and it lands as a real reply on the SAME root, spending the freshly-drawn token.
+    jest.spyOn(drawExchange, 'runTokenDraw').mockResolvedValue({ok: true, tokens: [makeToken()]});
+    const draw = await runtime.drawTokens(() => ({}) as never);
+    expect(draw.ok).toBe(true);
+    await jest.advanceTimersByTimeAsync(0); // flush the fire-and-forget drainPendingPosts()
+
+    const delivered = published.find(e => e.content.includes('durable reply'));
+    expect(delivered).toBeDefined();
+    expect(runtime.getThread(root.id).some(n => n.event.id === delivered!.id)).toBe(true);
+    expect(await runtime.walletBalance()).toBe(0);
+
+    runtime.dispose();
+  });
 });
 
 /**
