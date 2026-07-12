@@ -75,6 +75,9 @@ async function genJoin() {
     var expiresAt = computeExpiresAt('join-exp', 'join-exp-custom');
     var r = await fetch('/api/join', {
       method: 'POST',
+      // Bypass the browser HTTP cache: a mint MUST reach the server so every Generate yields a fresh
+      // code, even when the request body (expiry) is unchanged. Server also sends Cache-Control: no-store.
+      cache: 'no-store',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({expiresAt: expiresAt}),
     });
@@ -101,6 +104,8 @@ async function genInvite() {
     var expiresAt = computeExpiresAt('inv-exp', 'inv-exp-custom');
     var r = await fetch('/api/invite', {
       method: 'POST',
+      // Bypass the browser HTTP cache so every Generate mints a fresh code (see genJoin).
+      cache: 'no-store',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({expiresAt: expiresAt}),
     });

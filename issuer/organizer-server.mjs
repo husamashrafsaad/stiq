@@ -995,7 +995,12 @@ async function drawTokensForMember(payload) {
 // ── HTTP helpers ──────────────────────────────────────────────────────────────
 
 function json(res, data, status = 200) {
-  res.writeHead(status, {'Content-Type': 'application/json'});
+  // no-store on EVERY /api/* response (every other response path — serveFile, HTML, QR, archive —
+  // already sets it). Without it a browser/intermediary may cache a mint response (POST /api/join,
+  // /api/invite) and re-serve it for a byte-identical request, so repeated "Generate" with an
+  // unchanged expiry hands back the SAME code — it only looked fresh when the expiry (request body)
+  // changed the cache key.
+  res.writeHead(status, {'Content-Type': 'application/json', 'Cache-Control': 'no-store'});
   res.end(JSON.stringify(data));
 }
 
