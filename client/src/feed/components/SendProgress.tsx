@@ -28,9 +28,16 @@ export interface SendProgressProps {
   onCancel?: () => void;
   /** Nominal scale; the bar width derives from it (kept for call-site compatibility). */
   size?: number;
+  /**
+   * True when a 'sending' status is a pre-connect QUEUE (relay/Tor not up yet) rather than an active
+   * in-flight publish (see AppSnapshot.sendQueuedOffline). Only changes the label text next to the
+   * indeterminate bar — "Queued — connecting…" instead of "Sending…" — so the deliberate wait during
+   * a sync/reconnect reads as intentional, not stuck (M7). Ignored for any other status.
+   */
+  queuedOffline?: boolean;
 }
 
-export function SendProgress({status, reason, onRetry, onCancel, size = 16}: SendProgressProps): React.JSX.Element | null {
+export function SendProgress({status, reason, onRetry, onCancel, size = 16, queuedOffline}: SendProgressProps): React.JSX.Element | null {
   const trackWidth = Math.round(size * 2.6);
   const segWidth = Math.round(trackWidth * 0.4);
   const slide = useRef(new Animated.Value(0)).current;
@@ -113,19 +120,27 @@ export function SendProgress({status, reason, onRetry, onCancel, size = 16}: Sen
     return <Animated.Text style={[s.check, {opacity: fade}]}>✓</Animated.Text>;
   }
 
-  // In flight: thin indeterminate bar.
+  // In flight: a quiet label + thin indeterminate bar. 'sending' while queued offline (relay/Tor not
+  // up yet) reads "Queued — connecting…" instead of "Sending…" (M7) — a render-only distinction; the
+  // delivery/retry logic behind it is unchanged.
   const translateX = slide.interpolate({
     inputRange: [0, 1],
     outputRange: [-segWidth, trackWidth],
   });
+  const inFlightLabel = status === 'sending' && queuedOffline ? 'Queued — connecting…' : 'Sending…';
   return (
-    <View style={[s.track, {width: trackWidth}]} accessibilityLabel="sending">
-      <Animated.View style={[s.segment, {width: segWidth, transform: [{translateX}]}]} />
+    <View style={s.inFlightWrap}>
+      <Text style={s.inFlightLabel} numberOfLines={1}>{inFlightLabel}</Text>
+      <View style={[s.track, {width: trackWidth}]} accessibilityLabel="sending">
+        <Animated.View style={[s.segment, {width: segWidth, transform: [{translateX}]}]} />
+      </View>
     </View>
   );
 }
 
 const s = StyleSheet.create({
+  inFlightWrap: {flexDirection: 'row', alignItems: 'center', gap: 6},
+  inFlightLabel: {fontSize: typeScale.micro, color: colors.textMuted, fontWeight: weight.regular},
   track: {
     height: 3,
     borderRadius: 1.5,

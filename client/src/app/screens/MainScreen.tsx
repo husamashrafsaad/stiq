@@ -141,6 +141,12 @@ export interface MainScreenProps {
   sendStatus: ReadonlyMap<string, SendStatus>;
   /** Per-event relay rejection reason (only rejected ids) — shown next to "failed". */
   sendReasons?: ReadonlyMap<string, string>;
+  /** Ids whose 'sending' status is a pre-connect queue (relay/Tor not up yet) rather than an active
+   *  in-flight publish — drives "Queued — connecting…" vs "Sending…" on a post's send indicator (M7). */
+  sendQueuedOffline?: ReadonlySet<string>;
+  /** True while a relay sync round is in progress — shows a quiet "Syncing…" pill by the wordmark,
+   *  so the widened 1 Hz emit cadence during a backlog reads as intentional, not laggy (M7). */
+  syncing?: boolean;
   connection: ConnectionState;
   /** Live Tor bootstrap progress (real percent), so the offline banner can show forward progress. */
   torBootstrap?: import('../../tor/types').BootstrapProgress | null;
@@ -152,6 +158,9 @@ export interface MainScreenProps {
    */
   torPhase?: ConnectionPhase | null;
   onUserActivity?: () => void;
+  /** M5: feed list drag/fling start-stop (AppRuntime.setScrolling) — parks deferred relay-driven
+   *  re-renders for the duration so a sync burst can't jump the list under the user's finger. */
+  onSetScrolling?: (scrolling: boolean) => void;
   onRetry?: (eventId: string) => void;
   onCancelSend?: (eventId: string) => void;
   onSubmit: (content: string, tags: string[], title?: string, label?: PostLabel, contentWarning?: string) => void;
@@ -419,8 +428,11 @@ export function MainScreen({
   onCheckModLimit,
   sendStatus,
   sendReasons,
+  sendQueuedOffline,
+  syncing,
   connection,
   onUserActivity,
+  onSetScrolling,
   onRetry,
   onCancelSend,
   onSubmit,
@@ -1580,11 +1592,22 @@ export function MainScreen({
             )
           ) : (
             <>
-              <Pressable onPress={() => setSettingsOpen(true)} hitSlop={8}>
-                <Text style={styles.stiqTitle}>
-                  Stiq<Text style={styles.stiqDot}>.</Text>
-                </Text>
-              </Pressable>
+              <View style={styles.headerLeft}>
+                <Pressable onPress={() => setSettingsOpen(true)} hitSlop={8}>
+                  <Text style={styles.stiqTitle}>
+                    Stiq<Text style={styles.stiqDot}>.</Text>
+                  </Text>
+                </Pressable>
+                {/* M7: quiet "background sync" legibility — present only while a relay sync round is
+                    actually running, so the widened 1 Hz emit cadence during a backlog reads as
+                    intentional rather than the app being laggy. No icon libs: a plain muted dot. */}
+                {tab === 'feed' && syncing && (
+                  <View style={styles.syncPill} accessibilityLabel="Syncing">
+                    <Text style={styles.syncDot}>●</Text>
+                    <Text style={styles.syncPillText}>Syncing…</Text>
+                  </View>
+                )}
+              </View>
               <View style={styles.headerActions}>
                 {searchAvailable && (
                   <Pressable
@@ -1832,7 +1855,10 @@ export function MainScreen({
             onRefresh={onRefreshFeed ? handleRefresh : undefined}
             sendStatus={sendStatus}
             sendReasons={sendReasons}
+            sendQueuedOffline={sendQueuedOffline}
             onScroll={feedScroll.onScroll}
+            onScrollBeginDrag={() => onSetScrolling?.(true)}
+            onScrollSettle={() => onSetScrolling?.(false)}
             onVote={onVote}
             onLookupEvent={onGetEvent}
             onOpenNostrPost={openEmbedTarget}
@@ -3122,6 +3148,16 @@ const styles = StyleSheet.create({
   loadMoreBtn: {alignItems: 'center', paddingVertical: 12, paddingHorizontal: space.md},
   loadMoreText: {color: colors.textMuted, fontSize: 12.5, fontWeight: '500'},
   header: {paddingTop: 2, paddingHorizontal: 16, paddingBottom: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
+  headerLeft: {flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 1},
+  // M7: quiet background-sync pill — deliberately muted (surfaceAlt/textMuted, no accent) so it reads
+  // as ambient status, not an alert. accessibilityLabel dupes the visible text.
+  syncPill: {
+    flexDirection: 'row', alignItems: 'center', gap: 5,
+    backgroundColor: colors.surfaceAlt, borderRadius: radius.pill,
+    paddingHorizontal: 8, paddingVertical: 3,
+  },
+  syncDot: {fontSize: 7, color: colors.textMuted, lineHeight: 8},
+  syncPillText: {fontSize: typeScale.micro, color: colors.textMuted, fontWeight: weight.medium},
   stiqTitle: {
     // Platform serif (fonts.serif) needs an explicit weight — it carries no bundled bold.
     fontFamily: fontSerif,

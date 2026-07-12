@@ -550,6 +550,12 @@ export interface AppSnapshot {
   sendStatus: ReadonlyMap<string, SendStatus>;
   /** Per-event relay rejection reason (only ids the relay rejected) — shown next to "failed". */
   sendReasons: ReadonlyMap<string, string>;
+  /**
+   * Ids whose 'sending' sendStatus is a pre-connect QUEUE (relay/Tor not up yet) rather than an
+   * active in-flight publish — see Outbox.queuedOfflineIds(). Render-only distinction so the feed can
+   * show "Queued — connecting…" instead of "Sending…" (M7).
+   */
+  sendQueuedOffline: ReadonlySet<string>;
   /** Active community's tag policy (organizer-defined). */
   tagPolicy: TagPolicy;
   /** Organizer-defined post labels (drives composer + feed chips). */
@@ -593,6 +599,14 @@ export interface AppSnapshot {
   };
   /** Count of unread derived notifications — the number on the bell's badge (0 = no badge). */
   notifUnreadCount: number;
+  /**
+   * True while a relay sync round is in progress (see setRelaySyncing/relaySyncing — the same signal
+   * that widens the deferred-emit throttle). Cheap primitive read, not store-derived: never gates or
+   * forces a feed rebuild. Drives a quiet "Syncing…" indicator (M7) so the widened 1 Hz cadence during
+   * a backlog reads as intentional rather than laggy. Always false on the idle/locked snapshot — no
+   * sync UI is on screen behind the lock gate.
+   */
+  syncing: boolean;
 }
 
 /**
@@ -1679,10 +1693,11 @@ export class AppRuntime {
    *
    *  Wrapped so that an empty wallet NEVER blocks or surfaces to the user: if the blind signer throws
    *  BlindTokensExhausted, we transparently draw a fresh batch (host-provided drawTokensNow) and retry
-   *  once. Drawing is normally proactive (on connect/foreground), so this on-demand path is a rare
-   *  safety net — but it's what makes the anti-spam token an invisible background detail rather than a
-   *  "draw tokens" prompt. If no draw capability is wired or the draw fails, the original error
-   *  propagates (tests / offline). */
+   *  once. Drawing is normally proactive (on connect/foreground) PLUS a low-water refill fired after
+   *  every successful spend (see maybeRefillWallet below), so this on-demand path is a rare safety net
+   *  — but it's what makes the anti-spam token an invisible background detail rather than a "draw
+   *  tokens" prompt. If no draw capability is wired or the draw fails, the original error propagates
+   *  (tests / offline). */
   private get feedSigner(): Signer {
     const inner = (this.contentSigner ?? this.identity)!;
     const drawNow = this.deps.drawTokensNow;
@@ -1699,17 +1714,53 @@ export class AppRuntime {
     return {
       sign: async unsigned => {
         try {
-          return await inner.sign(unsigned);
+          const event = await inner.sign(unsigned);
+          this.maybeRefillWallet(drawNow); // fire-and-forget low-water top-up; never blocks the write
+          return event;
         } catch (e) {
           if (!(e instanceof BlindTokensExhausted)) throw e;
           // Top up behind the scenes, then retry exactly once. A second exhaustion (draw yielded
-          // nothing — offline, or the organizer's per-epoch cap is genuinely hit) propagates.
+          // nothing — offline, or the organizer's per-epoch cap is genuinely hit) propagates. No
+          // maybeRefillWallet here — drawNow() just topped the wallet up as part of handling the
+          // exhaustion itself, so an immediate low-water re-check would be redundant.
           const drew = await drawNow();
           if (!drew) throw e;
           return inner.sign(unsigned);
         }
       },
     };
+  }
+
+  /** Below this many unspent tokens, a successful spend (see feedSigner above) fires a background
+   *  refill so the wallet restocks long before it can hit zero and force the RARE on-demand
+   *  draw-and-retry to actually engage. Well under DRAW_BATCH so one top-up lasts a good while. */
+  private static readonly LOW_WATER_REFILL_THRESHOLD = 15;
+
+  /** Guards the low-water refill so a burst of spends landing in the same tick (post + vote + comment
+   *  all completing together) fires at most ONE drawTokensNow() rather than stacking draws. Set
+   *  SYNCHRONOUSLY (before the async wallet-count check) so two back-to-back calls can't both slip
+   *  past the guard while the first is still awaiting; cleared in the draw's finally regardless of
+   *  outcome, so a later spend can try again. */
+  private _lowWaterRefillInFlight = false;
+
+  /** Fire-and-forget: never awaited on a write path (see feedSigner). Checks the wallet AFTER a
+   *  successful spend and, if it dropped below LOW_WATER_REFILL_THRESHOLD, draws a fresh batch in the
+   *  background via the same host-provided drawTokensNow used for the on-demand safety net. */
+  private maybeRefillWallet(drawNow: () => Promise<boolean>): void {
+    if (this._lowWaterRefillInFlight || !this.wallet) return;
+    this._lowWaterRefillInFlight = true;
+    void (async () => {
+      try {
+        const wallet = this.wallet; // snapshot — a switch mid-check must not query/refill the wrong account
+        if (wallet && (await wallet.count()) < AppRuntime.LOW_WATER_REFILL_THRESHOLD) {
+          await drawNow();
+        }
+      } catch {
+        // best-effort background top-up — a later spend retries
+      } finally {
+        this._lowWaterRefillInFlight = false;
+      }
+    })();
   }
 
   /**
@@ -2509,7 +2560,7 @@ export class AppRuntime {
         // queued ("sending") so it shows a quiet progress bar, not a red "failed" badge, and let
         // onRelayConnected() re-deliver it automatically once the relay (re)connects. Marking it
         // failed here is exactly what made a post composed during "Connecting…" look broken.
-        await this.outbox.markSending(event.id);
+        await this.outbox.markSending(event.id, true); // queued offline — see queuedOfflineIds()
         await this.syncDmEcho(event, 'sending');
         // Also self-drive a bounded local retry (see scheduleResend) rather than relying SOLELY on
         // the next reconnect — a single blind post's dedicated Tor circuit can fail transiently
@@ -2893,6 +2944,7 @@ export class AppRuntime {
           : [],
       sendStatus: this.sendStatusSnapshot(), // outbox + optimistic compose placeholders
       sendReasons: this.outbox.reasons(),
+      sendQueuedOffline: this.outbox.queuedOfflineIds(),
       tagPolicy: this.tagPolicy,
       labels: this.labels,
       postRules: this.postRules,
@@ -2911,6 +2963,7 @@ export class AppRuntime {
         identity: this._identityVersion,
       },
       notifUnreadCount: this.enrolled ? this.deriveNotifications().reduce((n, it) => n + (it.read ? 0 : 1), 0) : 0,
+      syncing: this.relaySyncing(),
     };
     this._lastSnapshot = snapshot;
     return snapshot;
@@ -2939,6 +2992,7 @@ export class AppRuntime {
       modScopes: EMPTY_SCOPES,
       sendStatus: this.sendStatusSnapshot(), // outbox + optimistic compose placeholders
       sendReasons: this.outbox.reasons(),
+      sendQueuedOffline: this.outbox.queuedOfflineIds(),
       tagPolicy: this.tagPolicy,
       labels: this.labels,
       postRules: this.postRules,
@@ -2962,6 +3016,10 @@ export class AppRuntime {
       // Cheap idle snapshot: skip the store-touching derive entirely (matches isModerator/feed/etc.
       // above) — the real build on unlock/deferred-heavy-lift recomputes the true value immediately.
       notifUnreadCount: 0,
+      // Nothing sync-related renders behind the lock gate / off the splash critical path — always
+      // false here regardless of the live relaySyncing() flag; the real build (unlock/deferred-heavy
+      // lift) picks up the true value immediately.
+      syncing: false,
     };
   }
 
@@ -6942,14 +7000,17 @@ export class AppRuntime {
   }
 
   /**
-   * Optimistically render an unsigned feed write (comment / vote) INSTANTLY, then draw+sign AFTER and
-   * swap the placeholder for the real signed event — or, on failure, drop the placeholder and
-   * propagate. Enforces the (cid, slotId) SILO GUARD across the seconds-long draw: a switch mid-draw
-   * DROPS the write (never delivered into the other account) rather than leaking it. Unlike post(),
-   * comment/vote are not queued for durable recovery (a re-tap / re-comment is cheap); the win here is
-   * the instant render + the silo guard. `sign` is invoked once to produce the real signed event.
+   * Optimistically render an unsigned feed write (comment / vote / pinned-comment / promote) INSTANTLY,
+   * then draw+sign AFTER and swap the placeholder for the real signed event — or, on failure, drop the
+   * placeholder and propagate. Enforces the (cid, slotId) SILO GUARD across the seconds-long draw: a
+   * switch mid-draw DROPS the write (never delivered into the other account) rather than leaking it.
+   * Unlike post(), these writes are not queued for durable recovery (a re-tap / re-comment is cheap);
+   * the win here is the instant render + the silo guard. `sign` is invoked once to produce the real
+   * signed event. Returns the delivered event, or null when the silo guard dropped it — callers with a
+   * dependent follow-up write (promoteChannelPost's source-message edit) chain off that return value;
+   * callers that don't need it (vote/comment) simply await and ignore it.
    */
-  private async signOptimisticWrite(unsigned: UnsignedEvent, sign: () => Promise<Event>): Promise<void> {
+  private async signOptimisticWrite(unsigned: UnsignedEvent, sign: () => Promise<Event>): Promise<Event | null> {
     const cid = this.activeCid;
     const slotId = this.activeSlotId;
     const id = this.localComposeId();
@@ -6959,10 +7020,11 @@ export class AppRuntime {
       if (cid !== this.activeCid || slotId !== this.activeSlotId) {
         this.discardPlaceholder(id); // switched away mid-draw — never deliver into the other account
         this.emit();
-        return;
+        return null;
       }
       this.discardPlaceholder(id);
       await this.publishOptimistic(event);
+      return event;
     } catch (e) {
       this.discardPlaceholder(id);
       this.emit();
@@ -6995,11 +7057,14 @@ export class AppRuntime {
       if (sourceGid && (this.isPrivateSpace(sourceGid) || isEncryptedSpace(sourceGid))) return;
     }
     const body = this.withMyName(content);
-    // 1) Publish the canonical feed thread (article if titled, else a plain note).
-    const feedEvent = title
-      ? await publishArticle(this.feedSigner, title, body, tags, undefined, label)
-      : await publishPost(this.feedSigner, body, tags, this.mediaForContent(content), contentWarning);
-    await this.publishOptimistic(feedEvent);
+    // 1) Publish the canonical feed thread (article if titled, else a plain note). Build the UNSIGNED
+    // template FIRST and render it optimistically via signOptimisticWrite — mirrors post()'s
+    // publish-durability fix (#3/#5): promoting must not block on a Tor blind-token draw.
+    const unsigned = title
+      ? buildArticle(title, body, tags, undefined, label)
+      : buildPost(body, tags, this.mediaForContent(content), contentWarning);
+    const feedEvent = await this.signOptimisticWrite(unsigned, () => this.feedSigner.sign(unsigned));
+    if (!feedEvent) return; // silo guard dropped it (switched community/account mid-draw)
     // 2) Edit the source channel/group message in place: final text + the promoted marker.
     let editTemplate: ReturnType<typeof buildChannelMessageEdit> | null = null;
     if (message.kind === Kind.LiveChat) {
@@ -7042,13 +7107,14 @@ export class AppRuntime {
     await this.signOptimisticWrite(unsigned, () => this.feedSigner.sign(unsigned));
   }
 
-  /** Publish or update the pinned/accompanying comment on one of the author's own posts. */
+  /** Publish or update the pinned/accompanying comment on one of the author's own posts. Rendered
+   *  optimistically BEFORE the blind draw+sign (which can await a Tor token draw for seconds), same as
+   *  vote/comment — see signOptimisticWrite. */
   async setPinnedComment(postId: string, postAuthorPubkey: string, postKind: number, content: string): Promise<void> {
     if (!this.identity) return;
     const postRef: EventRef = {id: postId, pubkey: postAuthorPubkey, kind: postKind};
     const unsigned = buildPinnedComment(content, postRef);
-    const event = await this.feedSigner.sign(unsigned);
-    await this.publishOptimistic(event);
+    await this.signOptimisticWrite(unsigned, () => this.feedSigner.sign(unsigned));
   }
 
   /**
@@ -7094,6 +7160,10 @@ export class AppRuntime {
       clearTimeout(this._refreshInboxTimer);
       this._refreshInboxTimer = undefined;
     }
+    if (this._scrollExpiryTimer !== undefined) {
+      clearTimeout(this._scrollExpiryTimer);
+      this._scrollExpiryTimer = undefined;
+    }
     // Flush any pending debounced persists so nothing is lost on shutdown.
     void this.flushSentMessages();
     void this.flushFailedWraps();
@@ -7125,12 +7195,24 @@ export class AppRuntime {
    * can never leave the app permanently on the widened throttle.
    */
   private static readonly RELAY_SYNCING_MAX_MS = 60_000;
+  /**
+   * Stale-flag cap for the scroll park below (same backstop role as RELAY_SYNCING_MAX_MS): a scroll
+   * that never reports settling (a missed onScrollEndDrag/onMomentumScrollEnd) can't wedge deferred
+   * emits forever — auto-clears and flushes after this many ms of continuous _scrolling.
+   */
+  private static readonly RELAY_SCROLL_MAX_MS = 1_200;
   /** Date.now() when the current relay sync round started; undefined = not syncing. */
   private _relaySyncingSince: number | undefined;
   /** App is backgrounded (no UI visible) — deferred emits park until foreground. */
   private _appBackgrounded = false;
   /** A deferred emit arrived while backgrounded; flush one emitDeferred on foreground. */
   private _emitPendingWhileBackgrounded = false;
+  /** Feed list is mid-drag/fling (MainScreen onScrollBeginDrag..settle) — deferred emits park. */
+  private _scrolling = false;
+  /** A deferred emit arrived while scrolling; flush one emitDeferred on settle. */
+  private _emitPendingWhileScrolling = false;
+  /** RELAY_SCROLL_MAX_MS backstop timer; cleared on any explicit setScrolling call. */
+  private _scrollExpiryTimer: ReturnType<typeof setTimeout> | undefined;
 
   /**
    * Relay sync-in-progress signal (App.tsx: set true when the relay (re)connects and opens its
@@ -7162,9 +7244,41 @@ export class AppRuntime {
     }
   }
 
+  /**
+   * Scroll signal (MainScreen FeedList: true on onScrollBeginDrag, false on onScrollEndDrag /
+   * onMomentumScrollEnd — both firing is fine, this is idempotent). While scrolling, relay-driven
+   * DEFERRED emits park: a full snapshot build + whole-tree render mid-drag is exactly what makes the
+   * list jump under the user's finger during a sync burst. Settling flushes at most ONE coalesced
+   * deferred emit so the feed catches up. Self-expires after RELAY_SCROLL_MAX_MS so a missed
+   * scroll-end callback can never wedge emits permanently. Urgent emits (the user's own optimistic
+   * post/vote/comment) are untouched — see emit().
+   */
+  setScrolling(scrolling: boolean): void {
+    this._scrolling = scrolling;
+    if (this._scrollExpiryTimer !== undefined) {
+      clearTimeout(this._scrollExpiryTimer);
+      this._scrollExpiryTimer = undefined;
+    }
+    if (scrolling) {
+      this._scrollExpiryTimer = setTimeout(() => {
+        this._scrollExpiryTimer = undefined;
+        this.setScrolling(false); // liveness backstop — no scroll-end callback ever arrived
+      }, AppRuntime.RELAY_SCROLL_MAX_MS);
+      return;
+    }
+    if (this._emitPendingWhileScrolling) {
+      this._emitPendingWhileScrolling = false;
+      this.emitDeferred();
+    }
+  }
+
   private emitDeferred(): void {
     if (this._appBackgrounded) {
       this._emitPendingWhileBackgrounded = true; // park — flushed by setAppBackgrounded(false)
+      return;
+    }
+    if (this._scrolling) {
+      this._emitPendingWhileScrolling = true; // park — flushed by setScrolling(false) or self-expiry
       return;
     }
     if (this._deferredTimer !== undefined) return;
@@ -7178,6 +7292,9 @@ export class AppRuntime {
   }
 
   private emit(urgent = true): void {
+    // Urgent (user-action) emits are never parked, and this fresh snapshot already reflects whatever
+    // a concurrent scroll had parked — clear the flag so settle doesn't fire a redundant catch-up.
+    if (urgent) this._emitPendingWhileScrolling = false;
     const snapshot = this.getSnapshot();
     for (const listener of this.listeners) {
       listener(snapshot, urgent);

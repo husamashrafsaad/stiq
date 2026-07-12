@@ -203,6 +203,7 @@ const INITIAL: AppSnapshot = {
   modScopes: [],
   sendStatus: new Map(),
   sendReasons: new Map(),
+  sendQueuedOffline: new Set(),
   tagPolicy: DEFAULT_TAG_POLICY,
   labels: DEFAULT_LABELS,
   postRules: DEFAULT_POST_RULES,
@@ -215,6 +216,7 @@ const INITIAL: AppSnapshot = {
   lockedPostIds: [],
   pinnedPostIds: [],
   storeVersions: {channels: 0, groups: 0, identity: 0},
+  syncing: false,
 };
 
 /**
@@ -2703,6 +2705,8 @@ function App(): React.JSX.Element {
       onCheckModLimit={action => runtimeRef.current?.checkModLimit(action) ?? null}
       sendStatus={snapshot.sendStatus}
       sendReasons={snapshot.sendReasons}
+      sendQueuedOffline={snapshot.sendQueuedOffline}
+      syncing={snapshot.syncing}
       incomingJoinCode={incomingJoinCode}
       onJoinCodeConsumed={() => setIncomingJoinCode(null)}
       pendingNav={pendingNav}
@@ -2739,6 +2743,7 @@ function App(): React.JSX.Element {
       onVerifyPin={async pin => (await runtimeRef.current?.verifyPin(pin)) ?? false}
       onWipe={() => { void runtimeRef.current?.wipeAllData(); }}
       onUserActivity={() => runtimeRef.current?.touch()}
+      onSetScrolling={scrolling => runtimeRef.current?.setScrolling(scrolling)}
       onSubmitPin={async pin =>
         (await runtimeRef.current?.submitPin(pin)) ?? 'rejected'
       }

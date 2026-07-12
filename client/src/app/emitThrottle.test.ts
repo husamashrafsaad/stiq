@@ -8,7 +8,12 @@
  *     back on setRelaySyncing(false) and self-expiring after 60 s as a stale-flag backstop;
  *   • backgrounded (setAppBackgrounded(true)): deferred emits PARK (nothing is on screen), and the
  *     first foreground transition flushes exactly one coalesced emit.
- * Urgent user-action emits bypass emitDeferred entirely and are not affected (not covered here).
+ *   • scrolling (setScrolling(true), i.e. the feed FlatList is mid-drag/fling): deferred emits PARK
+ *     so a sync burst can't jump the list under the user's finger; settle (setScrolling(false))
+ *     flushes exactly one coalesced emit, self-expiring after RELAY_SCROLL_MAX_MS (1200 ms) if no
+ *     scroll-end callback ever arrives. Urgent emits still fire immediately while scrolling and clear
+ *     any parked flush (the fresh snapshot already reflects it — see AppRuntime.emit).
+ * Urgent user-action emits bypass emitDeferred entirely and are not throttled/backgrounded-parked.
  */
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'),
@@ -44,6 +49,16 @@ function countEmits(runtime: AppRuntime): {count: () => number; unsub: () => voi
     n++;
   });
   return {count: () => n, unsub};
+}
+
+/**
+ * Fire a plain urgent emit (default `emit()`, e.g. the user's own optimistic post/vote/comment).
+ * There's no lightweight public action on the minimal test runtime (no PIN/community enrolled) that
+ * reaches emit(true) without dragging in unrelated setup, so this reaches the private method
+ * directly — it's exactly the contract this suite pins (urgent bypasses parking; see AppRuntime.emit).
+ */
+function emitUrgent(runtime: AppRuntime): void {
+  (runtime as unknown as {emit: (urgent?: boolean) => void}).emit(true);
 }
 
 describe('AppRuntime deferred-emit throttle', () => {
@@ -142,6 +157,71 @@ describe('AppRuntime deferred-emit throttle', () => {
     runtime.setAppBackgrounded(false);
     jest.advanceTimersByTime(2_000);
     expect(count()).toBe(0);
+    unsub();
+  });
+
+  it('parks deferred emits while scrolling and flushes ONE on settle', async () => {
+    const runtime = await makeRuntime();
+    jest.useFakeTimers();
+    const {count, unsub} = countEmits(runtime);
+
+    runtime.setScrolling(true);
+    runtime.notifyStoreChanged();
+    runtime.notifyStoreChanged();
+    runtime.notifyStoreChanged();
+    // Stay under the RELAY_SCROLL_MAX_MS (1200 ms) self-expiry ceiling — this proves the park itself,
+    // not the backstop (that's the dedicated self-expiry test below).
+    jest.advanceTimersByTime(1_000);
+    expect(count()).toBe(0); // fully parked — no whole-tree render mid-drag
+
+    runtime.setScrolling(false);
+    jest.advanceTimersByTime(250); // the flush goes through the normal deferred window
+    expect(count()).toBe(1); // exactly one coalesced catch-up emit
+    unsub();
+  });
+
+  it('settling with nothing pending emits nothing', async () => {
+    const runtime = await makeRuntime();
+    jest.useFakeTimers();
+    const {count, unsub} = countEmits(runtime);
+
+    runtime.setScrolling(true);
+    runtime.setScrolling(false);
+    jest.advanceTimersByTime(2_000);
+    expect(count()).toBe(0);
+    unsub();
+  });
+
+  it('an urgent emit while scrolling notifies immediately and skips the redundant flush', async () => {
+    const runtime = await makeRuntime();
+    jest.useFakeTimers();
+    const {count, unsub} = countEmits(runtime);
+
+    runtime.setScrolling(true);
+    runtime.notifyStoreChanged(); // parked — deferred, non-urgent
+    expect(count()).toBe(0);
+
+    emitUrgent(runtime); // e.g. the user's own optimistic post/vote/comment
+    expect(count()).toBe(1); // urgent emits are never parked, even mid-scroll
+
+    runtime.setScrolling(false);
+    jest.advanceTimersByTime(250);
+    expect(count()).toBe(1); // the urgent emit's snapshot already reflected the parked change
+    unsub();
+  });
+
+  it('a scroll that never settles self-expires after RELAY_SCROLL_MAX_MS (1200 ms) and flushes', async () => {
+    const runtime = await makeRuntime();
+    jest.useFakeTimers();
+    const {count, unsub} = countEmits(runtime);
+
+    runtime.setScrolling(true); // no onScrollEndDrag/onMomentumScrollEnd ever arrives
+    runtime.notifyStoreChanged();
+    jest.advanceTimersByTime(1_199);
+    expect(count()).toBe(0); // still under the ceiling — still parked
+    jest.advanceTimersByTime(1); // 1200 ms — self-expiry fires setScrolling(false)
+    jest.advanceTimersByTime(250); // the resulting flush goes through the normal deferred window
+    expect(count()).toBe(1);
     unsub();
   });
 });

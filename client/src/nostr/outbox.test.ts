@@ -75,4 +75,27 @@ describe('Outbox', () => {
     expect(reloaded.reasons().get('b')).toBe('pow: difficulty 20 required');
     expect(reloaded.unsent().map(e => e.id)).toEqual(['a']); // rejected 'b' not re-sent; 'a' still is
   });
+
+  // M7: render-only "queued offline" hint (distinguishes "Queued — connecting…" from "Sending…").
+  it('queuedOfflineIds() tracks the offline hint on markSending, independent of status transitions', async () => {
+    const box = new Outbox();
+    await box.add(evt('a')); // fresh send — actively in flight, not queued
+    expect(box.statuses().get('a')).toBe('sending');
+    expect(box.queuedOfflineIds().has('a')).toBe(false);
+
+    // deliver() found the relay offline: still 'sending', but now a pre-connect queue.
+    await box.markSending('a', true);
+    expect(box.statuses().get('a')).toBe('sending'); // status unchanged
+    expect(box.queuedOfflineIds().has('a')).toBe(true);
+
+    // A later resend attempt without offline reverts the hint (still just a render hint).
+    await box.markSending('a', false);
+    expect(box.queuedOfflineIds().has('a')).toBe(false);
+
+    // Leaving 'sending' entirely (e.g. accepted) drops it out of the offline set regardless of the
+    // last-recorded flag.
+    await box.markSending('a', true);
+    await box.markAccepted('a');
+    expect(box.queuedOfflineIds().has('a')).toBe(false);
+  });
 });

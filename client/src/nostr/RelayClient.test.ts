@@ -8,6 +8,7 @@ import {
 } from './RelayClient';
 import {InMemoryEventStore} from './store';
 import {FakeRelaySocket} from './socket.fake';
+import {sharedInboundBudget} from './inboundBudget';
 import {Negentropy, NegentropyStorage} from './negentropy';
 import {defaultRelayCapabilities} from './capabilities';
 import {SUBSCRIBED_KINDS} from '../contracts';
@@ -532,6 +533,73 @@ describe('RelayClient', () => {
       expect(store.size()).toBe(4);
       jest.runOnlyPendingTimers();
       expect(store.size()).toBe(5);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('still drains one event per tick when the shared inbound budget is already exhausted (I3 no-starvation)', () => {
+    jest.useFakeTimers();
+    try {
+      // `sharedInboundBudget` is a MODULE-LEVEL singleton, so it can carry a window opened by an
+      // earlier test in this file. Jump the fake clock comfortably ahead of "real now" (rather
+      // than pin it to some small fixed constant) so this always lands in a BRAND NEW window no
+      // matter what an earlier test left behind — real wall-clock time only moves forward across
+      // sequential test execution, so this is always further ahead than any prior window's start.
+      const now = Date.now() + 60_000;
+      jest.setSystemTime(now);
+      // Simulate the shared cross-client pool already spent this window — e.g. by another live
+      // mirror secondary's own drain tick moments earlier (I3).
+      sharedInboundBudget.remaining(now); // opens/rolls the window at `now`
+      sharedInboundBudget.charge(1_000); // far more than one window ever allows
+
+      const socket = new FakeRelaySocket();
+      const store = new InMemoryEventStore();
+      new RelayClient(socket, store, {inboundBatchSize: 5});
+      socket.simulateOpen();
+      const posts = Array.from({length: 3}, (_, i) => makePost(`starve-${i}`, i + 1));
+      posts.forEach(post => socket.emitEvent('feed', post));
+
+      expect(store.size()).toBe(0);
+      // Forward-progress guarantee: even with the shared pool fully spent, EVERY tick still
+      // processes exactly one event rather than wedging this client's queue.
+      jest.runOnlyPendingTimers();
+      expect(store.size()).toBe(1);
+      jest.runOnlyPendingTimers();
+      expect(store.size()).toBe(2);
+      jest.runOnlyPendingTimers();
+      expect(store.size()).toBe(3);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('ends a drain tick early once cumulative frame bytes cross the byte cap (I6)', () => {
+    jest.useFakeTimers();
+    try {
+      // Jump the fake clock well past "real now" — and past the no-starvation test's own window
+      // above — so the shared budget rolls over to a fresh, fully-refilled window here; this
+      // test's result then depends ONLY on the byte cap, never on shared-budget window overlap.
+      jest.setSystemTime(Date.now() + 120_000);
+
+      const socket = new FakeRelaySocket();
+      const store = new InMemoryEventStore();
+      // Generous batch size so the byte cap — not the event-count cap — is what ends the tick.
+      new RelayClient(socket, store, {inboundBatchSize: 10});
+      socket.simulateOpen();
+
+      // Each frame's raw JSON is ~150KB (content dominates frame length): two of them already
+      // cross the 256KB per-tick cap, so the 3rd/4th must roll to a later tick even though
+      // inboundBatchSize (10) has plenty of headroom left.
+      const big = 'x'.repeat(150 * 1_024);
+      const posts = Array.from({length: 4}, (_, i) => makePost(big, i + 1));
+      posts.forEach(post => socket.emitEvent('feed', post));
+
+      expect(store.size()).toBe(0);
+      jest.runOnlyPendingTimers();
+      expect(store.size()).toBe(2); // byte cap crossed after the 2nd frame
+      jest.runOnlyPendingTimers();
+      expect(store.size()).toBe(4);
     } finally {
       jest.useRealTimers();
     }
@@ -1368,6 +1436,23 @@ describe('RelayClient requestOlder (shared scroll-back pagination primitive, bug
   });
 });
 
+/**
+ * An EventStore whose save() throws for one specific event id — simulates a store-layer failure
+ * (e.g. a mid-batch SQL error surfaced by saveNewBatch, or its per-event fallback) so a test can
+ * exercise a throwing STORE step, distinct from a throwing verify().
+ */
+class ThrowingOnIdEventStore extends InMemoryEventStore {
+  constructor(private readonly throwingId: string) {
+    super();
+  }
+  override save(event: Event): boolean {
+    if (event.id === this.throwingId) {
+      throw new Error('store write exploded');
+    }
+    return super.save(event);
+  }
+}
+
 describe('RelayClient ingest trust boundary (malformed/throwing frames never kill the session)', () => {
   it('drops a raw frame with tags-not-an-array without throwing, and still ingests later valid frames', () => {
     const socket = new FakeRelaySocket();
@@ -1488,6 +1573,53 @@ describe('RelayClient ingest trust boundary (malformed/throwing frames never kil
       expect(store.has(boom.id)).toBe(false);
       expect(store.has(after.id)).toBe(true); // drain continued past the throwing frame
       expect(client.droppedFrameCount()).toBe(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('keeps draining the batched inbound queue past a throwing STORE write in the middle, and stays re-armed', () => {
+    jest.useFakeTimers();
+    try {
+      const socket = new FakeRelaySocket();
+      const before = makePost('before', 1);
+      const boom = makePost('boom', 2);
+      const after = makePost('after', 3);
+      // The throw comes from the STORE step this time (flushPendingIngest's saveNewBatch/save
+      // path), not from verify() — exercising Bug 1 (a throwing store write must not stall the
+      // drain loop or drop the rest of the tick).
+      const store = new ThrowingOnIdEventStore(boom.id);
+      const client = new RelayClient(socket, store, {
+        inboundBatchSize: 10,
+        inboundTimeSliceMs: 1_000,
+      });
+      socket.simulateOpen();
+
+      const notified: string[] = [];
+      client.onEvent(event => notified.push(event.content));
+
+      socket.emitEvent('feed', before);
+      socket.emitEvent('feed', boom);
+      socket.emitEvent('feed', after);
+
+      expect(store.size()).toBe(0); // batched — only enqueued so far
+      jest.runOnlyPendingTimers();
+
+      // The throwing store write is dropped and counted, but the OTHER events in the same tick
+      // are still stored and still notify listeners — one bad event doesn't drop the whole tick.
+      expect(store.has(before.id)).toBe(true);
+      expect(store.has(boom.id)).toBe(false);
+      expect(store.has(after.id)).toBe(true);
+      expect(notified).toEqual(['before', 'after']);
+      expect(client.droppedFrameCount()).toBe(1);
+
+      // The drain loop is NOT stalled: scheduleInboundDrain's re-arm still ran, so a later
+      // message drains normally instead of sitting stuck in the queue forever.
+      const later = makePost('later', 4);
+      socket.emitEvent('feed', later);
+      jest.runOnlyPendingTimers();
+      expect(store.has(later.id)).toBe(true);
+      expect(notified).toEqual(['before', 'after', 'later']);
     } finally {
       jest.useRealTimers();
     }

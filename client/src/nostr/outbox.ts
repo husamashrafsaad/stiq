@@ -37,6 +37,14 @@ interface OutboxEntry {
   status: SendStatus;
   /** Relay's rejection reason (only set alongside status 'rejected'), surfaced next to "failed". */
   reason?: string;
+  /**
+   * Only meaningful while status is 'sending': true when this entry is queued because the relay
+   * isn't connected yet (deliver()'s `result.offline` branch — Tor still building the circuit, or
+   * the socket dropped), as opposed to actively in flight over an open publish() call. Render-only
+   * distinction (M7 — legible sync): "Queued — connecting…" vs "Sending…". Never changes retry/resend
+   * behavior — unsent()/deliver() are untouched.
+   */
+  offline?: boolean;
 }
 
 export class Outbox {
@@ -86,7 +94,8 @@ export class Outbox {
     await this.storage.setItem(this.key, JSON.stringify([...this.entries.values()]));
   }
 
-  /** Record a freshly published event as in-flight (2/5). */
+  /** Record a freshly published event as in-flight (2/5). `offline` starts unset (falsy) — this is
+   *  the original send, actively attempting the network, not a queued-offline re-send. */
   async add(event: Event): Promise<void> {
     this.entries.set(event.id, {event, status: 'sending'});
     await this.persist();
@@ -104,9 +113,21 @@ export class Outbox {
    * Re-queue an entry as still in flight. Used when a publish attempt finds the relay offline
    * (Tor not connected yet / connection dropped): the write isn't a failure, it's waiting for a
    * relay, so it keeps the quiet "sending" indicator and is retried on the next reconnect.
+   *
+   * `offline` records WHY it's still 'sending' — true when this call is deliver()'s offline branch
+   * (queued, waiting for a relay), false/omitted for the initial in-flight send (add()'s implicit
+   * 'sending'). Purely descriptive for the UI (queuedOfflineIds()); doesn't change status semantics
+   * or retry behavior. setStatus()'s own no-op guard only checks `status`, so this sets both fields
+   * directly to make sure a changed `offline` flag still persists even when status was already
+   * 'sending'.
    */
-  async markSending(id: string): Promise<void> {
-    await this.setStatus(id, 'sending');
+  async markSending(id: string, offline = false): Promise<void> {
+    const entry = this.entries.get(id);
+    if (entry && (entry.status !== 'sending' || entry.offline !== offline)) {
+      entry.status = 'sending';
+      entry.offline = offline;
+      await this.persist();
+    }
   }
 
   /** Relay returned OK (4/5) — keep the entry until the event is echoed back to us. */
@@ -172,6 +193,20 @@ export class Outbox {
     const out = new Map<string, string>();
     for (const [id, entry] of this.entries) {
       if (entry.reason !== undefined) out.set(id, entry.reason);
+    }
+    return out;
+  }
+
+  /**
+   * Ids currently 'sending' because they're queued offline (deliver()'s `result.offline` branch —
+   * relay/Tor not connected yet), rather than actively in flight over an open publish() call. Render
+   * hint only (M7): distinguishes "Queued — connecting…" from "Sending…" in the UI. An id leaves this
+   * set the instant it moves to any other status (accepted/confirmed/failed/rejected).
+   */
+  queuedOfflineIds(): ReadonlySet<string> {
+    const out = new Set<string>();
+    for (const [id, entry] of this.entries) {
+      if (entry.status === 'sending' && entry.offline) out.add(id);
     }
     return out;
   }

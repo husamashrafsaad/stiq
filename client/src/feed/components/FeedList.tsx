@@ -18,12 +18,21 @@ export interface FeedListProps {
   sendStatus?: ReadonlyMap<string, SendStatus>;
   /** Per-event relay rejection reason (only rejected ids) — shown next to "failed". */
   sendReasons?: ReadonlyMap<string, string>;
+  /** Ids whose 'sending' status is a pre-connect queue (relay/Tor not up yet) rather than an active
+   *  in-flight publish — drives "Queued — connecting…" vs "Sending…" on a card's send indicator (M7). */
+  sendQueuedOffline?: ReadonlySet<string>;
   onVote?: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   onItemPress?: (item: FeedItem) => void;
   onRetry?: (eventId: string) => void;
   onCancel?: (eventId: string) => void;
   onAuthorPress?: (authorPubkey: string) => void;
   onScroll?: (e: NativeSyntheticEvent<NativeScrollEvent>) => void;
+  /** M5: drag started (park deferred relay-driven re-renders so the list doesn't jump under a sync
+   *  burst mid-scroll) — see AppRuntime.setScrolling. */
+  onScrollBeginDrag?: () => void;
+  /** M5: drag/fling settled — flush the parked deferred emit. Fired from BOTH onScrollEndDrag and
+   *  onMomentumScrollEnd (idempotent), same as the existing onScroll settle-evaluation below. */
+  onScrollSettle?: () => void;
   /** Auto-pagination: fired as the user nears the end so more items load without a manual tap. */
   onEndReached?: () => void;
   onLookupEvent?: (id: string) => import('../../ui/NostrLinkPreview').NostrEventSummary | null;
@@ -80,7 +89,7 @@ function FeedSkeleton(): React.JSX.Element {
 }
 
 export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function FeedList(
-  {items, labels = DEFAULT_LABELS, sendStatus, sendReasons, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onEndReached, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, onMuteAuthor, onUnlockContent, header, footer, refreshing, onRefresh, connection},
+  {items, labels = DEFAULT_LABELS, sendStatus, sendReasons, sendQueuedOffline, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onScrollBeginDrag, onScrollSettle, onEndReached, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, onMuteAuthor, onUnlockContent, header, footer, refreshing, onRefresh, connection},
   ref,
 ): React.JSX.Element {
   const bookmarkedSet = useMemo(() => new Set(bookmarkedPostIds), [bookmarkedPostIds]);
@@ -90,6 +99,7 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       labels={labels}
       status={sendStatus?.get(item.id)}
       statusReason={sendReasons?.get(item.id)}
+      queuedOffline={sendQueuedOffline?.has(item.id)}
       onVote={onVote ? dir => onVote(item.id, item.authorPubkey, dir) : undefined}
       onPress={onItemPress ? () => onItemPress(item) : undefined}
       onRetry={onRetry ? () => onRetry(item.id) : undefined}
@@ -120,7 +130,7 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
           : undefined
       }
     />
-  ), [bookmarkedSet, labels, sendStatus, sendReasons, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, onToggleBookmark, onReportPost, onMuteAuthor, onUnlockContent]);
+  ), [bookmarkedSet, labels, sendStatus, sendReasons, sendQueuedOffline, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, onToggleBookmark, onReportPost, onMuteAuthor, onUnlockContent]);
 
   return (
     <FlatList
@@ -130,11 +140,15 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       data={items}
       keyExtractor={item => item.id}
       onScroll={onScroll}
+      // M5: park deferred relay-driven emits for the duration of a drag/fling (AppRuntime.setScrolling)
+      // so a sync burst can't yank the list mid-touch.
+      onScrollBeginDrag={onScrollBeginDrag}
       // Also evaluate on settle: a throttled onScroll drops the final resting frame when a fling
       // stops between windows, which would otherwise leave the jump-to-top button stuck visible at
-      // the very top. Momentum/drag end always report the true final offset.
-      onMomentumScrollEnd={onScroll}
-      onScrollEndDrag={onScroll}
+      // the very top. Momentum/drag end always report the true final offset. Both also flush the
+      // scroll park above — firing from either/both is harmless (setScrolling(false) is idempotent).
+      onMomentumScrollEnd={e => { onScroll?.(e); onScrollSettle?.(); }}
+      onScrollEndDrag={e => { onScroll?.(e); onScrollSettle?.(); }}
       onEndReached={onEndReached}
       onEndReachedThreshold={0.6}
       scrollEventThrottle={16}

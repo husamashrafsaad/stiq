@@ -44,6 +44,9 @@ export interface PostCardProps {
   status?: SendStatus;
   /** Relay's rejection reason (when status is 'rejected') — shown next to "failed". */
   statusReason?: string;
+  /** True when `status === 'sending'` is a pre-connect queue (relay/Tor not up yet) rather than an
+   *  active in-flight publish — renders "Queued — connecting…" instead of "Sending…" (M7). */
+  queuedOffline?: boolean;
   /** Cast / retract the viewer's vote on this post. */
   onVote?: (direction: VoteDirection) => void;
   onPress?: () => void;
@@ -80,6 +83,7 @@ export const PostCard = React.memo(function PostCard({
   labels = DEFAULT_LABELS,
   status,
   statusReason,
+  queuedOffline,
   onVote,
   onPress,
   onRetry,
@@ -215,7 +219,7 @@ export const PostCard = React.memo(function PostCard({
               </View>
               {tagsTopics}
               <View style={s.spacer} />
-              <SendProgress status={status} reason={statusReason} onRetry={onRetry} onCancel={onCancel} />
+              <SendProgress status={status} reason={statusReason} queuedOffline={queuedOffline} onRetry={onRetry} onCancel={onCancel} />
               <Text style={s.when}>{relTimeShort(item.createdAt)}</Text>
               {moreBtn}
             </View>
@@ -255,7 +259,7 @@ export const PostCard = React.memo(function PostCard({
             <Text style={s.replies}>{`${ideasN} ${ideasN === 1 ? 'idea' : 'ideas'}`}</Text>
           </View>
           <View style={s.spacer} />
-          <SendProgress status={status} reason={statusReason} onRetry={onRetry} onCancel={onCancel} />
+          <SendProgress status={status} reason={statusReason} queuedOffline={queuedOffline} onRetry={onRetry} onCancel={onCancel} />
           {labelChip}
           <Text style={s.when}>{relTimeShort(item.createdAt)}</Text>
           {moreBtn}
@@ -363,6 +367,7 @@ export const PostCard = React.memo(function PostCard({
   prev.item === next.item &&
   prev.status === next.status &&
   prev.statusReason === next.statusReason &&
+  prev.queuedOffline === next.queuedOffline &&
   (prev.moderator != null) === (next.moderator != null) &&
   prev.moderator?.hidden === next.moderator?.hidden &&
   prev.moderator?.locked === next.moderator?.locked &&

@@ -20,6 +20,13 @@ import {isReplaceableOrAddressable, isEphemeralKind} from './cacheExempt';
  */
 class FakeSqliteDb implements SqliteDb {
   private rows = new Map<string, Event>();
+  /**
+   * Pending inserts buffered between `BEGIN IMMEDIATE;` and `COMMIT;`/`ROLLBACK;`, so a real
+   * mid-transaction failure test (saveNewBatch throwing partway through) is faithful: an insert
+   * that ran before the throw must not be visible to has()/getById unless COMMIT actually applies
+   * it — matching real SQLite instead of writing straight through regardless of the transaction.
+   */
+  private txBuffer: Map<string, Event> | null = null;
   /** Every SQL string passed to execute(), oldest first. Tests assert on this. */
   readonly log: string[] = [];
   closed = false;
@@ -28,13 +35,32 @@ class FakeSqliteDb implements SqliteDb {
     this.log.push(sql);
     const none = {rows: {_array: [] as unknown[]}, rowsAffected: 0};
 
+    if (sql === 'BEGIN IMMEDIATE;') {
+      this.txBuffer = new Map();
+      return none;
+    }
+    if (sql === 'COMMIT;') {
+      if (this.txBuffer) {
+        for (const [id, e] of this.txBuffer) this.rows.set(id, e);
+        this.txBuffer = null;
+      }
+      return none;
+    }
+    if (sql === 'ROLLBACK;') {
+      this.txBuffer = null; // discard whatever was buffered — never applied to `rows`
+      return none;
+    }
+
     if (sql.includes('INSERT OR IGNORE')) {
       const id = params[0] as string;
-      const isNew = !this.rows.has(id);
+      const isNew = !this.rows.has(id) && !this.txBuffer?.has(id);
       // Store the row even when the fake reports rowsAffected 0 (the device failure mode): the store's
       // has()-based dedupe must still see it. insertRowsAffected lets a subclass simulate a driver that
       // never reports affected rows for an INSERT.
-      if (isNew) this.rows.set(id, JSON.parse(params[7] as string) as Event); // params[7] = raw event JSON
+      if (isNew) {
+        const event = JSON.parse(params[7] as string) as Event; // params[7] = raw event JSON
+        (this.txBuffer ?? this.rows).set(id, event);
+      }
       return {rows: {_array: []}, rowsAffected: this.insertRowsAffected(isNew)};
     }
     // ── Retention-prune statements (checked before the generic COUNT/kind/DELETE branches) ──────
@@ -192,6 +218,31 @@ class RowsAffectedZeroSqliteDb extends FakeSqliteDb {
   }
 }
 
+/**
+ * A driver that throws on the Nth `INSERT OR IGNORE` it sees (1-indexed) — simulates a mid-batch SQL
+ * failure so a test can assert saveNewBatch's rollback leaves the RAM mirror in lockstep with the
+ * (unwound) durable table, instead of ahead of it.
+ */
+class ThrowingOnNthInsertSqliteDb extends FakeSqliteDb {
+  private insertCount = 0;
+  constructor(private readonly throwOnNth: number) {
+    super();
+  }
+
+  override execute(
+    sql: string,
+    params: unknown[] = [],
+  ): {rows: {_array: unknown[]}; rowsAffected: number} {
+    if (sql.includes('INSERT OR IGNORE')) {
+      this.insertCount++;
+      if (this.insertCount === this.throwOnNth) {
+        throw new Error('simulated mid-batch insert failure');
+      }
+    }
+    return super.execute(sql, params);
+  }
+}
+
 const ev = (id: string, kind: number, created_at = 1): Event => ({
   id,
   pubkey: 'p',
@@ -227,6 +278,78 @@ describe('SqliteEventStore version counters (feed-cache invalidation)', () => {
     expect(db.log.filter(sql => sql.includes('SELECT 1 FROM events WHERE id'))).toHaveLength(0);
     expect(db.log.filter(sql => sql.includes('INSERT OR IGNORE'))).toHaveLength(1);
     expect(store.getById('known-new')).toEqual(ev('known-new', 1));
+  });
+
+  it('saveNewBatch stores N new events in one transaction, identically to N saveNew calls', () => {
+    const events = [ev('batch-a', 1), ev('batch-b', 1), ev('batch-c', 7)];
+
+    const viaSaveNew = new SqliteEventStore(new FakeSqliteDb());
+    for (const e of events) viaSaveNew.saveNew(e);
+
+    const db = new FakeSqliteDb();
+    const viaBatch = new SqliteEventStore(db);
+    db.log.length = 0; // ignore schema/count bootstrap
+    const stored = viaBatch.saveNewBatch(events);
+
+    expect(stored).toEqual(events); // every event was new → all reported stored, same order
+    expect(viaBatch.size()).toBe(viaSaveNew.size());
+    expect(viaBatch.versionOf([1])).toBe(viaSaveNew.versionOf([1]));
+    expect(viaBatch.versionOf([7])).toBe(viaSaveNew.versionOf([7]));
+    for (const e of events) expect(viaBatch.getById(e.id)).toEqual(viaSaveNew.getById(e.id));
+
+    // ONE transaction wraps all three inserts — not one BEGIN/COMMIT per event.
+    expect(db.log.filter(sql => sql === 'BEGIN IMMEDIATE;')).toHaveLength(1);
+    expect(db.log.filter(sql => sql === 'COMMIT;')).toHaveLength(1);
+    expect(db.log.filter(sql => sql.includes('INSERT OR IGNORE'))).toHaveLength(3);
+  });
+
+  it('skips an already-present event in the batch — no double-insert, no double-bump', () => {
+    const db = new FakeSqliteDb();
+    const store = new SqliteEventStore(db);
+    store.save(ev('existing', 1)); // already durable before the batch runs
+    const v = store.versionOf([1]);
+
+    db.log.length = 0;
+    const stored = store.saveNewBatch([ev('existing', 1), ev('fresh', 1)]);
+
+    expect(stored).toEqual([ev('fresh', 1)]); // the duplicate is silently skipped, in place
+    expect(store.versionOf([1])).toBe(v + 1); // one bump, not two
+    expect(store.getById('fresh')).toEqual(ev('fresh', 1));
+    // No INSERT is even attempted for the duplicate — the has() gate runs BEFORE insert.
+    expect(db.log.filter(sql => sql.includes('INSERT OR IGNORE'))).toHaveLength(1);
+  });
+
+  it('saveNewBatch is a no-op for an empty array — no transaction opened', () => {
+    const db = new FakeSqliteDb();
+    const store = new SqliteEventStore(db);
+    db.log.length = 0;
+    expect(store.saveNewBatch([])).toEqual([]);
+    expect(db.log).toHaveLength(0);
+  });
+
+  it('rolls back the RAM mirror in lockstep with the DB on a mid-batch insert failure', () => {
+    // Fail on the 3rd INSERT so the batch's first two events would (pre-fix) already have their
+    // RAM-mirror mutations applied inline before the throw — exactly the split state under test.
+    const db = new ThrowingOnNthInsertSqliteDb(3);
+    const store = new SqliteEventStore(db);
+    const events = [ev('rb-a', 1), ev('rb-b', 1), ev('rb-c', 7)];
+    const sizeBefore = store.size();
+    const v1Before = store.versionOf([1]);
+    const v7Before = store.versionOf([7]);
+
+    expect(() => store.saveNewBatch(events)).toThrow('simulated mid-batch insert failure');
+
+    // NONE of the batch is considered stored afterward — not even the events whose INSERT ran
+    // before the throw — so has()/getById/size/versionOf never run ahead of the rolled-back DB.
+    for (const e of events) {
+      expect(store.has(e.id)).toBe(false);
+      expect(store.getById(e.id)).toBeUndefined();
+    }
+    expect(store.size()).toBe(sizeBefore);
+    expect(store.versionOf([1])).toBe(v1Before);
+    expect(store.versionOf([7])).toBe(v7Before);
+    expect(db.log.filter(sql => sql === 'ROLLBACK;')).toHaveLength(1);
+    expect(db.log.filter(sql => sql === 'COMMIT;')).toHaveLength(0);
   });
 
   it('bumps versionOf on a new save so upstream caches recompute', () => {

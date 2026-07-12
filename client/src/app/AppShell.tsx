@@ -70,6 +70,12 @@ export interface AppShellProps {
   sendStatus: ReadonlyMap<string, SendStatus>;
   /** Per-event relay rejection reason (only rejected ids) — shown next to "failed". */
   sendReasons?: ReadonlyMap<string, string>;
+  /** Ids whose 'sending' status is a pre-connect queue (relay/Tor not up yet) rather than an active
+   *  in-flight publish — see AppSnapshot.sendQueuedOffline / Outbox.queuedOfflineIds(). Drives
+   *  "Queued — connecting…" vs "Sending…" in the feed (M7). */
+  sendQueuedOffline?: ReadonlySet<string>;
+  /** True while a relay sync round is in progress — drives the quiet "Syncing…" header pill (M7). */
+  syncing?: boolean;
   /** Retry a failed optimistic write. */
   onRetry?: (eventId: string) => void;
   /** Cancel an unsent write (stop retrying + drop the local copy). */
@@ -104,6 +110,9 @@ export interface AppShellProps {
   onSubmitPin?: (pin: string) => Promise<UnlockOutcome>;
   /** Called on any user interaction; resets the auto-lock inactivity timer. */
   onUserActivity?: () => void;
+  /** M5: feed list drag/fling start-stop (AppRuntime.setScrolling) — parks deferred relay-driven
+   *  re-renders for the duration so a sync burst can't jump the list under the user's finger. */
+  onSetScrolling?: (scrolling: boolean) => void;
   onSubmit: (content: string, tags: string[], title?: string, label?: import('../feed/labels').PostLabel, contentWarning?: string) => void;
   /** No.5: promote a channel post into a feed thread (publishes a feed post + marks the channel message). */
   onPromoteChannelPost?: (message: import('nostr-tools/pure').Event, content: string, tags: string[], title?: string, label?: import('../feed/labels').PostLabel, contentWarning?: string) => void;
@@ -369,10 +378,13 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onCheckModLimit={props.onCheckModLimit}
           sendStatus={props.sendStatus}
           sendReasons={props.sendReasons}
+          sendQueuedOffline={props.sendQueuedOffline}
+          syncing={props.syncing}
           connection={props.connection}
           torBootstrap={props.torBootstrap}
           torPhase={props.torPhase}
           onUserActivity={props.onUserActivity}
+          onSetScrolling={props.onSetScrolling}
           onRetry={props.onRetry}
           onCancelSend={props.onCancelSend}
           onSubmit={props.onSubmit}

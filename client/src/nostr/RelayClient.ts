@@ -27,6 +27,7 @@ import type {EventStore} from './store';
 import {TAG_TOKEN} from '../blind/protocol';
 import {log} from '../util/log';
 import {OLDER_PAGE_LIMIT} from '../config';
+import {sharedInboundBudget} from './inboundBudget';
 
 /**
  * NIP-77 set-reconciliation for the feed, run as a SUPPLEMENTAL gap-repair pass on a warm cache
@@ -144,7 +145,13 @@ export interface RelayClientOptions {
    * synchronous behaviour for tests; production enables it so touch handling can run during sync.
    */
   inboundBatchSize?: number;
-  /** Stop an inbound batch after this much JS time even if `inboundBatchSize` was not reached. */
+  /**
+   * @deprecated No longer read by `drainInboundQueue`, which now caps its per-tick JS time against
+   * the cross-client `sharedInboundBudget` (I3) instead of a fixed slice per client — the previous
+   * mechanism this option configured let N simultaneously-live RelayClients (primary + mirrors)
+   * each spend a full slice in the same wall-clock window. Still accepted (and clamped) for
+   * call-site/back-compat; has no effect on drain pacing.
+   */
   inboundTimeSliceMs?: number;
   /**
    * The relay's advertised allow-list (`caps.allowedKinds`). A GETTER because caps are negotiated
@@ -259,6 +266,15 @@ const FETCH_CHUNK_SIZE = 25;
 /** Briefly yield between missing-id chunks so rendering and touch dispatch get a turn. */
 const FETCH_NEXT_CHUNK_DELAY_MS = 25;
 const DEFAULT_INBOUND_TIME_SLICE_MS = 8;
+/**
+ * Cap on cumulative raw-frame bytes processed in a single drainInboundQueue tick (I6). A handful
+ * of large media events (each already ~200KB of base64, whose parse+verify+encrypted-INSERT alone
+ * can run 30-50ms) must not all land in the same tick just because inboundBatchSize/the shared time
+ * budget hadn't yet caught up — this ends the tick early once their combined size crosses the cap,
+ * same as the existing `processed < inboundBatchSize` count cap, and composes with it (whichever
+ * limit is hit first wins).
+ */
+const INBOUND_BYTE_CAP = 256 * 1_024;
 const MAX_PAGINATION_PAGE_SIZE = 500;
 
 interface PagedBackfillState {
@@ -276,6 +292,19 @@ interface PagedBackfillState {
 }
 
 type IngestResult = 'stored' | 'known' | 'rejected';
+
+/**
+ * Events accepted (deduped + verified) during ONE drainInboundQueue tick, held here instead of
+ * stored immediately so the tick can flush them with a single saveNewBatch call at the end (M6)
+ * instead of one autocommitting INSERT per event. `ids` lets ingestEvent recognize a duplicate id
+ * arriving twice within the SAME tick — before it's durable, so `store.has()` alone can't see it
+ * yet — and classify it as 'known' (skip verify, no double-store) exactly like an already-durable
+ * duplicate.
+ */
+interface PendingIngestBatch {
+  events: Event[];
+  ids: Set<string>;
+}
 
 /**
  * Allowed-kinds lockstep check (C6): WARN — never reject — when any of the client's `subscribed`
@@ -1113,14 +1142,31 @@ export class RelayClient {
     this.inboundTimer = undefined;
     const started = Date.now();
     let processed = 0;
+    let tickBytes = 0;
+    const pending: PendingIngestBatch = {events: [], ids: new Set()};
     while (
       this.inboundHead < this.inboundQueue.length &&
       processed < this.inboundBatchSize &&
-      (processed === 0 || Date.now() - started < this.inboundTimeSliceMs)
+      // Forward progress (I3/I6): the FIRST event of a tick always runs regardless of the shared
+      // budget or byte cap below, so an already-exhausted cross-client pool, or one oversized
+      // frame, can never wedge this client's queue — worst case ~one event per client per window,
+      // never zero.
+      (processed === 0 ||
+        (sharedInboundBudget.remaining(Date.now()) > 0 && tickBytes < INBOUND_BYTE_CAP))
     ) {
-      this.handleMessage(this.inboundQueue[this.inboundHead++]!);
+      const frame = this.inboundQueue[this.inboundHead++]!;
+      this.handleMessage(frame, pending);
       processed++;
+      // Raw frame length is the cheap proxy for the byte cap — it's already a plain string, so
+      // this avoids re-stringifying the parsed event just to estimate cost.
+      tickBytes += frame.length;
     }
+    this.flushPendingIngest(pending);
+    // Shared budget (I3): charge the pool for this tick's actual JS time — whatever ended the loop
+    // above (batch size, the byte cap, or the budget itself) — so every RelayClient's drain loop on
+    // the JS thread draws from the SAME bounded total instead of each capping only against its own
+    // wall clock.
+    sharedInboundBudget.charge(Date.now() - started);
     if (this.inboundHead === this.inboundQueue.length) {
       this.inboundQueue.length = 0;
       this.inboundHead = 0;
@@ -1237,19 +1283,22 @@ export class RelayClient {
    * failure on ONE frame must never kill the socket/session or abort the batched drain loop, so
    * every frame is processed inside this per-frame try/catch. A frame that throws is simply
    * dropped (counted, not re-thrown) and the next frame is unaffected.
+   *
+   * `ingestBatch`, when supplied (only by `drainInboundQueue`), collects newly-accepted EVENT
+   * frames instead of storing them immediately — see {@link flushPendingIngest}.
    */
-  private handleMessage(data: string): void {
+  private handleMessage(data: string, ingestBatch?: PendingIngestBatch): void {
     try {
-      this.handleMessageUnsafe(data);
+      this.handleMessageUnsafe(data, ingestBatch);
     } catch {
       this.droppedFrames++;
     }
   }
 
-  private handleMessageUnsafe(data: string): void {
+  private handleMessageUnsafe(data: string, ingestBatch?: PendingIngestBatch): void {
     const msg = parseRelayMessage(data);
     if (msg.type === 'EVENT' && this.knownSubIds.has(msg.subId)) {
-      const result = this.ingestEvent(msg.event);
+      const result = this.ingestEvent(msg.event, ingestBatch);
       this.recordPagedEvent(msg.subId, msg.event, result);
     } else if (msg.type === 'EOSE' && this.pendingSubs.has(msg.subId)) {
       if (!this.handlePagedEose(msg.subId)) {
@@ -1292,7 +1341,7 @@ export class RelayClient {
     return this.ingestEvent(event) === 'stored';
   }
 
-  private ingestEvent(event: Event): IngestResult {
+  private ingestEvent(event: Event, ingestBatch?: PendingIngestBatch): IngestResult {
     // Accept the firehose kinds plus NIP-29 group kinds (which only arrive on an explicitly
     // opened, group-scoped subscription — never the firehose).
     if (!this.kinds.includes(event.kind) && !GROUP_KINDS.includes(event.kind)) {
@@ -1316,7 +1365,12 @@ export class RelayClient {
     // store or hand an unverified event to a store-changing listener. Known ids still fire the
     // "seen" listeners so echo-confirmation and liveness keep working; they never re-save or reach
     // the `eventListeners`, matching the store.save()-dedupe behaviour they had before.
-    if (this.store.has(event.id)) {
+    //
+    // A batched drain tick also checks `ingestBatch.ids`: an event collected earlier THIS tick isn't
+    // durable yet (its saveNewBatch hasn't run), so store.has() alone can't see it — without this it
+    // would be misjudged brand-new and re-verified/re-queued instead of recognized as the same-tick
+    // duplicate it is.
+    if (this.store.has(event.id) || ingestBatch?.ids.has(event.id)) {
       for (const listener of this.seenListeners) {
         listener(event);
       }
@@ -1334,6 +1388,15 @@ export class RelayClient {
     for (const listener of this.seenListeners) {
       listener(event);
     }
+    if (ingestBatch) {
+      // Only the STORE step batches: this event is verified + deduped now, exactly as above; the
+      // durable write and the store-changing listeners are deferred to flushPendingIngest() at the
+      // end of THIS SAME drain tick (M6), so a sync burst costs one transaction instead of one
+      // autocommitting INSERT per event.
+      ingestBatch.ids.add(event.id);
+      ingestBatch.events.push(event);
+      return 'stored';
+    }
     const stored = this.store.saveNew?.(event) ?? this.store.save(event);
     if (!stored) {
       this.onIngestEvent?.(event);
@@ -1344,6 +1407,62 @@ export class RelayClient {
     }
     this.onIngestEvent?.(event);
     return 'stored';
+  }
+
+  /**
+   * End-of-tick flush for `drainInboundQueue`'s batched ingest (M6): stores every event collected
+   * this tick with ONE saveNewBatch call, then fires the SAME per-event notifications ingestEvent's
+   * immediate path would have fired (`eventListeners` + `onIngestEvent`), in collection order — so
+   * batching is invisible to listeners except for landing together at tick-end instead of
+   * interleaved with parsing. Falls back to per-event saveNew/save (via storeIndividually) when the
+   * store doesn't implement saveNewBatch (e.g. the in-memory test double).
+   *
+   * This step must NEVER throw out of drainInboundQueue: a throwing saveNewBatch (Bug-2's rollback
+   * contract guarantees a clean, untouched state on any such throw) is caught here and retried
+   * per-event via storeIndividually, each write in its OWN try/catch, so one bad event doesn't drop
+   * the rest of the tick's events — matching handleMessage's per-frame isolation guarantee.
+   *
+   * Each event's notification runs in its own try/catch, matching handleMessage's per-frame
+   * isolation guarantee: a listener throwing for one event must not stop the rest of the batch from
+   * being notified. Notifications fire only for events actually stored.
+   */
+  private flushPendingIngest(batch: PendingIngestBatch): void {
+    if (batch.events.length === 0) return;
+    let stored: Event[];
+    try {
+      stored = this.store.saveNewBatch?.(batch.events) ?? this.storeIndividually(batch.events);
+    } catch {
+      stored = this.storeIndividually(batch.events);
+    }
+    for (const event of stored) {
+      try {
+        for (const listener of this.eventListeners) {
+          listener(event);
+        }
+        this.onIngestEvent?.(event);
+      } catch {
+        this.droppedFrames++;
+      }
+    }
+  }
+
+  /**
+   * Per-event store fallback for flushPendingIngest: used when the store has no saveNewBatch, or
+   * when saveNewBatch threw. Each write is in its OWN try/catch, so a single bad event (a throwing
+   * saveNew/save) is dropped and counted without stopping the rest of the tick's events from being
+   * stored — the same per-frame isolation `handleMessage` gives the unbatched path. Returns the
+   * subset of `events` actually stored, same relative order.
+   */
+  private storeIndividually(events: Event[]): Event[] {
+    const stored: Event[] = [];
+    for (const event of events) {
+      try {
+        if (this.store.saveNew?.(event) ?? this.store.save(event)) stored.push(event);
+      } catch {
+        this.droppedFrames++;
+      }
+    }
+    return stored;
   }
 
   /** Fires for every newly-stored event (drives feed re-render). */

@@ -16,6 +16,7 @@
  *     raw         TEXT NOT NULL    -- full event JSON
  *   );
  *   CREATE INDEX IF NOT EXISTS idx_events_kind_created ON events(kind, created_at DESC);
+ *   CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind);
  *
  * Notes:
  *  - INSERT OR IGNORE on id provides dedupe; the boolean `save` returns is `changes > 0`.
@@ -195,6 +196,10 @@ export class SqliteEventStore implements EventStore {
     this.db.execute(
       'CREATE INDEX IF NOT EXISTS idx_events_kind_created ON events(kind, created_at DESC);',
     );
+    // Plain (kind) index: warmKindChunked paginates on `WHERE kind=? AND rowid>? ORDER BY rowid`,
+    // which the composite (kind, created_at DESC) index above doesn't serve well (rowid isn't its
+    // trailing column). IF NOT EXISTS makes this self-apply to existing DBs — no migration needed.
+    this.db.execute('CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind);');
     // Bootstrap the durable row count once so size() is correct even for a reopened file that
     // already holds rows. Maintained incrementally by save()/clear() thereafter.
     const row = this.db.execute('SELECT COUNT(*) AS n FROM events;').rows._array[0] as
@@ -682,6 +687,53 @@ export class SqliteEventStore implements EventStore {
     this.index(event);
     this.bumpKind(event.kind);
     return true;
+  }
+
+  /**
+   * Batch fast path for RelayClient's inbound drain: store multiple events with only ONE durable
+   * round-trip (`BEGIN IMMEDIATE; ... COMMIT;`) instead of one autocommitting INSERT per event —
+   * during a sync burst that was one fsync per row. Rolls back (and rethrows) on error, so a batch
+   * either commits in full or leaves the durable table untouched.
+   *
+   * Unlike saveNew() (which trusts the caller's just-taken has() check), each event here is re-gated
+   * on has() before it's queued for insert: a burst can legitimately contain an id already durable
+   * from an earlier tick, or — rarer — the same id twice within one tick. The has() gate alone can't
+   * catch that second case, though: none of this batch is durable yet while the list is being built,
+   * so a local `seen` set of ids queued so far in THIS batch does the intra-batch half of the dedupe.
+   *
+   * Atomicity covers BOTH the durable table and the RAM mirror, not just the former: the transaction
+   * contains ONLY the raw INSERTs, and `_size`/`index`/`bumpKind` are applied in a second pass AFTER
+   * COMMIT succeeds. If any INSERT throws, ROLLBACK undoes the SQL and the RAM mirror was never
+   * touched in the first place — so a mid-batch failure can never leave byId/byKind/_size/version
+   * counters describing rows the durable table doesn't actually have. Returns the subset of `events`
+   * that were newly stored (same relative order), so a caller that fires per-event listeners knows
+   * exactly which ones actually changed the store.
+   */
+  saveNewBatch(events: Event[]): Event[] {
+    const toInsert: Event[] = [];
+    const seen = new Set<string>();
+    for (const event of events) {
+      if (this.has(event.id) || seen.has(event.id)) continue; // already durable, or dup within this batch
+      seen.add(event.id);
+      toInsert.push(event);
+    }
+    if (toInsert.length === 0) return [];
+    this.db.execute('BEGIN IMMEDIATE;');
+    try {
+      for (const event of toInsert) {
+        this.insert(event);
+      }
+      this.db.execute('COMMIT;');
+    } catch (err) {
+      this.db.execute('ROLLBACK;');
+      throw err; // durable table AND RAM mirror both untouched — no split between them
+    }
+    for (const event of toInsert) {
+      this._size++;
+      this.index(event);
+      this.bumpKind(event.kind);
+    }
+    return toInsert;
   }
 
   /**

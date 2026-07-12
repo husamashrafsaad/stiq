@@ -36,6 +36,14 @@ export interface EventStore {
    * Implementations may skip their own duplicate lookup; semantics otherwise match save().
    */
   saveNew?(event: Event): boolean;
+  /**
+   * Optional batch fast path for a caller that already applied saveNew's has()-gate to each event
+   * this tick: store multiple events with one durable round-trip instead of one per event. An
+   * implementation still re-gates each event on has() (a batch can legitimately contain a duplicate
+   * of an id already durable, or repeated within the same batch); returns the subset of `events` that
+   * were newly stored, in the same relative order, so the caller knows exactly which to notify.
+   */
+  saveNewBatch?(events: Event[]): Event[];
   has(id: string): boolean;
   getById(id: string): Event | undefined;
   /** Matching events, newest first. */
@@ -452,6 +460,10 @@ export class SwappableEventStore implements EventStore {
   }
   saveNew(event: Event): boolean {
     return this.inner.saveNew?.(event) ?? this.inner.save(event);
+  }
+  saveNewBatch(events: Event[]): Event[] {
+    if (this.inner.saveNewBatch) return this.inner.saveNewBatch(events);
+    return events.filter(event => this.inner.saveNew?.(event) ?? this.inner.save(event));
   }
   has(id: string): boolean {
     return this.inner.has(id);

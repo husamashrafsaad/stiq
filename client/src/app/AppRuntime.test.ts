@@ -174,6 +174,33 @@ describe('AppRuntime lifecycle', () => {
     runtime.dispose();
   });
 
+  // ── M7: legible background sync — snapshot.syncing mirrors the live relay-sync flag, forced false
+  //    on the cheap idle/locked path (nothing sync-related renders behind the lock gate) ────────────
+  it('exposes a live syncing flag on the snapshot, forced false while locked/idle', async () => {
+    const runtime = newRuntime();
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    // Real (unlocked) build: reflects the live relaySyncing() flag one-to-one.
+    expect(runtime.getSnapshot().syncing).toBe(false); // no relay sync in progress yet
+    runtime.setRelaySyncing(true);
+    expect(runtime.getSnapshot().syncing).toBe(true);
+
+    // Locking routes getSnapshot through the cheap idle path (buildIdleSnapshot, A1) — syncing must
+    // read false there even though the underlying flag is still set, since no sync UI is on screen.
+    runtime.lock();
+    await jest.runOnlyPendingTimersAsync();
+    expect(resolveScreen(runtime.getSnapshot())).toBe('lock');
+    expect(runtime.getSnapshot().syncing).toBe(false);
+
+    // Unlocking returns to the real build, which picks the live flag straight back up.
+    expect(await runtime.submitPin('1234')).toBe('unlocked');
+    expect(runtime.getSnapshot().syncing).toBe(true);
+
+    runtime.setRelaySyncing(false);
+    expect(runtime.getSnapshot().syncing).toBe(false);
+    runtime.dispose();
+  });
+
   it('unlocking lifts the gate and the very next emit builds the full (cached) feed', async () => {
     const store = new InMemoryEventStore();
     const runtime = new AppRuntime({
@@ -1674,12 +1701,17 @@ describe('AppRuntime publish durability — local backoff resend for a still-"se
     await jest.advanceTimersByTimeAsync(120_000);
     expect(callCount).toBe(5);
     expect(runtime.getSnapshot().sendStatus.get(item.id)).toBe('sending'); // still queued, not lost
+    // M7: the render-only offline hint stays set while every attempt keeps coming back offline — the
+    // feed should read this as "Queued — connecting…", not "Sending…".
+    expect(runtime.getSnapshot().sendQueuedOffline.has(item.id)).toBe(true);
 
     // A genuine relay reconnect still delivers it — the pre-existing retry path is unchanged.
     acceptNow = true;
     await runtime.onRelayConnected();
     await jest.advanceTimersByTimeAsync(0);
     expect(runtime.getSnapshot().sendStatus.get(item.id)).toBe('confirmed');
+    // Once delivered, the id is no longer "queued offline" (it isn't 'sending' at all anymore).
+    expect(runtime.getSnapshot().sendQueuedOffline.has(item.id)).toBe(false);
 
     runtime.dispose();
   });
@@ -2044,6 +2076,213 @@ describe('AppRuntime publish durability — a queued post never crosses communit
     await jest.advanceTimersByTimeAsync(0);
     expect(published.some(e => e.content?.includes('secret-from-A-again'))).toBe(false);
     expect((runtime as unknown as {pendingPosts: unknown[]}).pendingPosts.length).toBe(0);
+
+    runtime.dispose();
+  });
+});
+
+/**
+ * M1 — the last two "sign-before-render" gaps (setPinnedComment, promoteChannelPost) now route
+ * through signOptimisticWrite exactly like vote()/comment(): the placeholder renders INSTANTLY, and
+ * the (potentially seconds-long, Tor-bound) blind draw+sign happens AFTER, in the background — an
+ * empty wallet's on-demand draw-and-retry must never block the UI. These tests gate drawTokensNow on
+ * an externally-resolved promise to freeze the draw exactly where a real Tor round-trip would stall,
+ * then assert the placeholder is already visible (and nothing published yet) before releasing it.
+ */
+describe('AppRuntime M1 — setPinnedComment/promoteChannelPost render before the blind sign', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  const CK = Buffer.from(new Uint8Array(32).fill(7)).toString('base64');
+  const ORG_PUB = 'e'.repeat(64);
+
+  /** A v3 (blind-posting) session — same recipe as the FIX B describe's blindSession() above. */
+  async function blindSession(): Promise<Session> {
+    const {enrollment} = await Enrollment.begin(
+      {...community, communityKey: CK, organizerPubkey: ORG_PUB},
+      new MockBlindRsa(),
+      'STIQ-TEST-0001',
+    );
+    const result = await enrollment.complete('stiq:cred-resp:1;AQIDBA==');
+    if (!result.ok) throw new Error('enrollment failed in setup');
+    return result.session;
+  }
+
+  /** drawTokensNow gated on an externally-resolved promise — simulates the seconds-long Tor draw
+   *  feedSigner awaits when the wallet is empty, so the test can inspect the render before it settles. */
+  function gatedDraw() {
+    let release!: (ok: boolean) => void;
+    const gate = new Promise<boolean>(res => {
+      release = res;
+    });
+    return {drawTokensNow: () => gate, release: (ok: boolean) => release(ok)};
+  }
+
+  it('setPinnedComment renders the placeholder BEFORE the gated blind sign resolves', async () => {
+    const store = new InMemoryEventStore();
+    const published: Event[] = [];
+    const {drawTokensNow, release} = gatedDraw();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async (e: Event) => {
+        published.push(e);
+        return {accepted: true, message: 'ok'};
+      },
+      drawTokensNow,
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await blindSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    expect(await runtime.walletBalance()).toBe(0); // empty ⇒ sign() must hit the gated draw-and-retry
+    published.length = 0; // drop the kind-9011 binding-event publish from enrollment itself
+
+    const done = runtime.setPinnedComment('p'.repeat(64), 'f'.repeat(64), Kind.Post, 'pinned note');
+    await jest.advanceTimersByTimeAsync(0); // let the render + sign-until-gated run; the draw stays pending
+
+    const placeholder = store.query({kinds: [Kind.Comment]}).find(e => e.content === 'pinned note');
+    expect(placeholder).toBeDefined(); // rendered BEFORE the sign resolved — the M1 fix
+    expect(runtime.getSnapshot().sendStatus.get(placeholder!.id)).toBe('sending');
+    expect(published.length).toBe(0); // sign() is still gated — nothing published yet
+
+    release(false); // draw ultimately fails (offline / cap hit) — matches feedSigner's existing contract
+    await expect(done).rejects.toThrow(BlindTokensExhausted);
+    runtime.dispose();
+  });
+
+  it('promoteChannelPost renders the feed placeholder BEFORE the gated blind sign resolves', async () => {
+    const store = new InMemoryEventStore();
+    const published: Event[] = [];
+    const {drawTokensNow, release} = gatedDraw();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async (e: Event) => {
+        published.push(e);
+        return {accepted: true, message: 'ok'};
+      },
+      drawTokensNow,
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await blindSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    expect(await runtime.walletBalance()).toBe(0);
+    published.length = 0; // drop the kind-9011 binding-event publish from enrollment itself
+
+    // A LiveChat (channel broadcast) source message — bypasses the private-space refusal check
+    // entirely (that only applies to GroupKind.Chat), so promoteChannelPost proceeds straight into
+    // the feed-post build+render.
+    const source: Event = {
+      id: 's'.repeat(64),
+      pubkey: 'x'.repeat(64),
+      created_at: 1000,
+      kind: Kind.LiveChat,
+      tags: [['a', `30311:${'x'.repeat(64)}:chan`, '', 'root']],
+      content: 'original message',
+      sig: '',
+    };
+    const done = runtime.promoteChannelPost(source, 'promoted content');
+    await jest.advanceTimersByTimeAsync(0);
+
+    // feed.items' content is header-stripped for display (withMyName may have prefixed an auto-
+    // claimed gradient header onto the raw stored event) — match on the rendered item, like the
+    // FIX B / optimistic tests do, not the raw store event.
+    const placeholder = runtime.getSnapshot().feed.items.find(i => i.content === 'promoted content');
+    expect(placeholder).toBeDefined(); // rendered BEFORE the sign resolved
+    expect(runtime.getSnapshot().sendStatus.get(placeholder!.id)).toBe('sending');
+    expect(published.length).toBe(0); // still gated — the source edit hasn't even been reached yet
+
+    release(false);
+    await expect(done).rejects.toThrow(BlindTokensExhausted);
+    runtime.dispose();
+  });
+});
+
+/**
+ * M2 — a low-water threshold refill fired after every successful blind spend (see feedSigner /
+ * maybeRefillWallet), so the on-demand draw-and-retry safety net becomes practically unreachable in
+ * normal use. Guarded by a single in-flight boolean so a burst of spends never stacks concurrent draws.
+ */
+describe('AppRuntime M2 — low-water background refill after a blind spend', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  const CK = Buffer.from(new Uint8Array(32).fill(8)).toString('base64');
+  const ORG_PUB = 'f'.repeat(64);
+
+  async function blindSession(): Promise<Session> {
+    const {enrollment} = await Enrollment.begin(
+      {...community, communityKey: CK, organizerPubkey: ORG_PUB},
+      new MockBlindRsa(),
+      'STIQ-TEST-0001',
+    );
+    const result = await enrollment.complete('stiq:cred-resp:1;AQIDBA==');
+    if (!result.ok) throw new Error('enrollment failed in setup');
+    return result.session;
+  }
+
+  it('a spend that drops the wallet below 15 fires exactly one background refill, even racing a second spend', async () => {
+    let drawNowCalls = 0;
+    let releaseRefill!: (ok: boolean) => void;
+    const refillGate = (): Promise<boolean> =>
+      new Promise(res => {
+        releaseRefill = res;
+      });
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store: new InMemoryEventStore(),
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async (e: Event) => ({accepted: true, message: 'ok'}),
+      drawTokensNow: () => {
+        drawNowCalls++;
+        return refillGate();
+      },
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await blindSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+
+    // Seed exactly 15 tokens via the real proactive draw path (bound to the runtime's own wallet +
+    // key fingerprint) — mirrors the FIX B describe's seeding pattern above.
+    jest.spyOn(drawExchange, 'runTokenDraw').mockResolvedValue({
+      ok: true,
+      tokens: Array.from({length: 15}, () => makeToken()),
+    });
+    const draw = await runtime.drawTokens(() => ({}) as never);
+    expect(draw.drawn).toBe(15);
+    expect(await runtime.walletBalance()).toBe(15);
+
+    // First spend: 15 → 14, below LOW_WATER_REFILL_THRESHOLD (15) ⇒ fires the ONE background refill.
+    // drawTokensNow is gated, so the refill stays "in flight" through the second spend below.
+    await runtime.vote('1'.repeat(64), 'a'.repeat(64), 'up');
+    await jest.advanceTimersByTimeAsync(0); // let the fire-and-forget refill reach drawTokensNow()
+    expect(await runtime.walletBalance()).toBe(14);
+    expect(drawNowCalls).toBe(1);
+
+    // Second spend while the first refill is still in flight: 14 → 13, still below threshold — the
+    // in-flight guard must suppress a second, concurrent draw.
+    await runtime.vote('2'.repeat(64), 'a'.repeat(64), 'up');
+    await jest.advanceTimersByTimeAsync(0);
+    expect(await runtime.walletBalance()).toBe(13);
+    expect(drawNowCalls).toBe(1); // NOT stacked
+
+    // Once the in-flight refill settles, the guard clears — a LATER spend can trigger another one.
+    releaseRefill(true);
+    await jest.advanceTimersByTimeAsync(0);
+    await runtime.vote('3'.repeat(64), 'a'.repeat(64), 'up');
+    await jest.advanceTimersByTimeAsync(0);
+    expect(drawNowCalls).toBe(2);
 
     runtime.dispose();
   });
