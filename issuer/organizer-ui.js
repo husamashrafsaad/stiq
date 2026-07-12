@@ -73,10 +73,13 @@ async function genJoin() {
   errEl.style.display = 'none';
   try {
     var expiresAt = computeExpiresAt('join-exp', 'join-exp-custom');
-    var r = await fetch('/api/join', {
+    // Unique per-click URL so NO cache (browser, proxy, onion front) can ever replay a prior mint —
+    // a cache cannot serve a URL it has never seen. This is the guarantee; cache:'no-store' + the
+    // server's Cache-Control:no-store are belt-and-suspenders. Without it, an unchanged expiry (same
+    // request body) let an aggressive cache hand back the SAME code — it only looked fresh when the
+    // expiry changed the request. The server ignores the _ param.
+    var r = await fetch('/api/join?_=' + Date.now() + '_' + Math.random().toString(36).slice(2), {
       method: 'POST',
-      // Bypass the browser HTTP cache: a mint MUST reach the server so every Generate yields a fresh
-      // code, even when the request body (expiry) is unchanged. Server also sends Cache-Control: no-store.
       cache: 'no-store',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({expiresAt: expiresAt}),
@@ -102,9 +105,9 @@ async function genInvite() {
   errEl.style.display = 'none';
   try {
     var expiresAt = computeExpiresAt('inv-exp', 'inv-exp-custom');
-    var r = await fetch('/api/invite', {
+    // Unique per-click URL so no cache can ever replay a prior mint (see genJoin). Server ignores _.
+    var r = await fetch('/api/invite?_=' + Date.now() + '_' + Math.random().toString(36).slice(2), {
       method: 'POST',
-      // Bypass the browser HTTP cache so every Generate mints a fresh code (see genJoin).
       cache: 'no-store',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({expiresAt: expiresAt}),
