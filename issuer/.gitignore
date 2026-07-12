@@ -1,6 +1,8 @@
 # issuer_private.pem stays ignored (absent here). organizer_nostr.json + limits.json ARE
 # committed for the shared TEST setup so the organizer key + community code stay consistent
-# across machines. NOTE: organizer_nostr.json holds the organizer SECRET key — testing only.
+# across machines. NOTE: organizer_nostr.json holds a BURNT test key (derived from a documented
+# public seed — see its "_seed"/"_notice" fields; anyone can recompute it) — testing only. A REAL
+# deployment's organizer_nostr.json must NEVER be committed; see the root .gitignore rule for it.
 issuer_private.pem
 issuer_public.pem
 relay_onion.txt

@@ -1,3 +1,6 @@
+# HISTORICAL / BREAK-GLASS ONLY: written for this box's PRE-hardened state (root
+# login over password SSH, open firewall). The box is now key-auth-only +
+# firewalled, so most of these scripts can no longer connect — kept for reference.
 """Final state check: relay + Tor + onion reachability."""
 import paramiko, sys, io, time
 

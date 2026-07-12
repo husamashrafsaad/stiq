@@ -1,3 +1,6 @@
+# HISTORICAL / BREAK-GLASS ONLY: written for this box's PRE-hardened state (root
+# login over password SSH, open firewall). The box is now key-auth-only +
+# firewalled, so most of these scripts can no longer connect — kept for reference.
 """One-shot deploy: SCP relay binary + setup script + public key, then run setup."""
 import paramiko
 import os
@@ -14,6 +17,7 @@ FILES = [
     (os.path.join(RELAY_ROOT, "stiq-relay-linux"), "/tmp/stiq-relay-bin"),
     (os.path.join(RELAY_DIR, "server-setup.sh"),   "/tmp/server-setup.sh"),
     (os.path.join(RELAY_ROOT, "issuer_public.pem"), "/tmp/issuer_public.pem"),
+    (os.path.join(RELAY_DIR, "stiq-relay.service"), "/tmp/stiq-relay.service"),
 ]
 
 print(f"Connecting to {HOST}...")
@@ -23,7 +27,7 @@ client.connect(HOST, username=USER, password=PASSWORD, timeout=30)
 print("Connected.")
 
 # Clean up any stale files from previous attempts
-_, stdout, _ = client.exec_command("rm -f /tmp/stiq-relay-bin /tmp/server-setup.sh /tmp/issuer_public.pem")
+_, stdout, _ = client.exec_command("rm -f /tmp/stiq-relay-bin /tmp/server-setup.sh /tmp/issuer_public.pem /tmp/stiq-relay.service")
 stdout.channel.recv_exit_status()
 
 sftp = client.open_sftp()

@@ -1,3 +1,6 @@
+# HISTORICAL / BREAK-GLASS ONLY: written for an earlier state of the box's firewall/reboot
+# handling. Verify the box's CURRENT nftables ruleset and boot persistence before re-running —
+# a stale ruleset here could reopen or misconfigure the firewall rather than fix it.
 """
 Apply nftables firewall atomically using nft -f (safe: all rules in one transaction).
 Loopback + established rules are in the ruleset BEFORE the drop policy takes effect.

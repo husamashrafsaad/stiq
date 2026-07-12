@@ -70,6 +70,17 @@ RELAY_ONION_AUTH="${RELAY_ONION_AUTH:-0}"
 #   STIQ_RELAY_POW_DEFENSE=0 to force IntroDoS-only (deliberate rollback).
 RELAY_POW_DEFENSE="${STIQ_RELAY_POW_DEFENSE:-1}"
 
+# Optional vanguards addon (layer-3 guard selection + Rendguard/Bandguards on top of tor's
+# built-in vanguards-lite). When 1, the installer pip3-installs the `vanguards` package and
+# enables relay/deploy/stiq-vanguards.service against tor's UNIX control socket (torrc already
+# carries ControlPort unix:/var/run/tor/control + CookieAuthentication 1, always-on). HSLayer2/
+# 3Nodes stay UNSET on purpose (static pinning is a deanonymisation risk) — the addon manages
+# guard selection dynamically instead.
+#   ⚠ OPT-IN / SHIP DARK (default 0): a normal run installs nothing extra and tor keeps running
+#   with just its built-in vanguards-lite. Flip to 1 to add layer-3 guard hardening; failures are
+#   WARN-only (a broken pip/network never blocks the rest of the deploy).
+STIQ_VANGUARDS="${STIQ_VANGUARDS:-0}"
+
 # Token domain separation (posting/read tokens signed under DEDICATED keys, not the enrollment
 # issuer key — closes the Sybil/ban-evasion hole where a plentiful posting token also verifies as a
 # scarce membership-binding credential). OFF by default: byte-identical to today's single-key setup.
@@ -101,6 +112,14 @@ PUSH_WATCHER="${PUSH_WATCHER:-0}"
 #   onion — reissue join codes. Stop services first (systemctl stop stiq.target) for a clean restore.
 RESTORE_ARCHIVE="${RESTORE_ARCHIVE:-}"
 
+# Onion-key disaster-recovery export/import (B4) — set only via the `--export-onion-key <out>` /
+# `--import-onion-key <in>` flags below (no env-var form: these are one-shot, standalone actions,
+# not part of the normal provisioning run). See issuer/export-onion-key.mjs for the container format
+# (distinct STIQOKEY1 magic — deliberately NOT the same blob as a --restore community archive, which
+# never carries the onion key by design).
+EXPORT_ONION_KEY_OUT=""
+IMPORT_ONION_KEY_IN=""
+
 PREFIX="/opt/stiq"                      # everything the organizer needs, co-located here
 ORG_DIR="${PREFIX}/organizer"           # the issuer/ tree (dashboard + keys)
 CLIENT_DIR="${PREFIX}/client"           # node_modules the organizer imports (../client/node_modules)
@@ -124,9 +143,11 @@ warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
 # ---------------------------------------------------------------------------
-# CLI flags. The installer historically takes NO positional args; the only flag is `--restore`
-# (T16), which rebuilds a community from an encrypted archive before services stand up. Parsed with
-# `set -u` safety (tolerates zero args). Anything else is a hard error so a typo can't be ignored.
+# CLI flags. The installer historically takes NO positional args; flags are `--restore` (T16),
+# which rebuilds a community from an encrypted archive before services stand up, and the B4
+# onion-key disaster-recovery pair `--export-onion-key` / `--import-onion-key` (standalone actions —
+# see the "0b." block below, right after REPO is resolved). Parsed with `set -u` safety (tolerates
+# zero args). Anything else is a hard error so a typo can't be ignored.
 # ---------------------------------------------------------------------------
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -135,6 +156,16 @@ while [[ $# -gt 0 ]]; do
       RESTORE_ARCHIVE="$2"; shift 2 ;;
     --restore=*)
       RESTORE_ARCHIVE="${1#--restore=}"; shift ;;
+    --export-onion-key)
+      [[ $# -ge 2 ]] || die "--export-onion-key requires an output path: --export-onion-key <out>"
+      EXPORT_ONION_KEY_OUT="$2"; shift 2 ;;
+    --export-onion-key=*)
+      EXPORT_ONION_KEY_OUT="${1#--export-onion-key=}"; shift ;;
+    --import-onion-key)
+      [[ $# -ge 2 ]] || die "--import-onion-key requires an input path: --import-onion-key <in>"
+      IMPORT_ONION_KEY_IN="$2"; shift 2 ;;
+    --import-onion-key=*)
+      IMPORT_ONION_KEY_IN="${1#--import-onion-key=}"; shift ;;
     -h|--help)
       cat <<'USAGE'
 stiq-up.sh — stand up (or restore) a self-hosted STIQ community.
@@ -143,13 +174,23 @@ stiq-up.sh — stand up (or restore) a self-hosted STIQ community.
   sudo STIQ_ARCHIVE_PASS=... bash deploy/stiq-up.sh --restore <archive.stiqarch>
                                                      # rebuild a community from an encrypted archive
   sudo PUSH_WATCHER=1 bash deploy/stiq-up.sh         # also deploy ntfy + the keyless push watcher
+  sudo STIQ_VANGUARDS=1 bash deploy/stiq-up.sh       # also deploy the vanguards addon (layer-3 guards)
+  sudo bash deploy/stiq-up.sh --export-onion-key onion-key.stiqokey
+                                                     # (B4) back up ONLY the .onion identity, encrypted
+  sudo bash deploy/stiq-up.sh --import-onion-key onion-key.stiqokey
+                                                     # (B4) restore the .onion identity onto this box (stop tor first)
 
 Key env tunables: COMMUNITY, ORGANIZER, DASHBOARD_ONION, RELAY_ONION_AUTH, STIQ_RELAY_POW_DEFENSE,
-STIQ_TOKEN_DOMAIN_SEP, PUSH_WATCHER, RESTORE_ARCHIVE, STIQ_ARCHIVE_PASS. See the header comment block.
+STIQ_TOKEN_DOMAIN_SEP, PUSH_WATCHER, STIQ_VANGUARDS, RESTORE_ARCHIVE, STIQ_ARCHIVE_PASS. See the
+header comment block.
+
+--export-onion-key/--import-onion-key are STANDALONE actions (they run and exit immediately,
+touching nothing else) — see issuer/export-onion-key.mjs. Store an export OFFLINE, under a
+DIFFERENT passphrase than any --restore community archive.
 USAGE
       exit 0 ;;
     *)
-      die "unknown argument '$1' (supported: --restore <archive>, --help)." ;;
+      die "unknown argument '$1' (supported: --restore <archive>, --export-onion-key <out>, --import-onion-key <in>, --help)." ;;
   esac
 done
 
@@ -163,11 +204,80 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "${SCRIPT_DIR}/.." && pwd)"
 [[ -d "${REPO}/relay" && -d "${REPO}/issuer" ]] || die "run this from a stiq checkout (expected ${REPO}/relay and ${REPO}/issuer)."
 
+# ---------------------------------------------------------------------------
+# 0b. Onion-key disaster-recovery export/import (B4) — STANDALONE actions: each runs and exits
+#     immediately, before any package install / key generation / service change below. Mutually
+#     exclusive with each other and with --restore: a community archive NEVER carries the onion key
+#     by design (--restore always mints a fresh .onion), and this tool carries ONLY the onion key —
+#     mixing the two flags in one invocation is almost certainly an operator mistake, so refuse it
+#     rather than silently doing just one.
+# ---------------------------------------------------------------------------
+if [[ -n "$EXPORT_ONION_KEY_OUT" && -n "$IMPORT_ONION_KEY_IN" ]]; then
+  die "--export-onion-key and --import-onion-key are mutually exclusive."
+fi
+if [[ ( -n "$EXPORT_ONION_KEY_OUT" || -n "$IMPORT_ONION_KEY_IN" ) && -n "$RESTORE_ARCHIVE" ]]; then
+  die "--export-onion-key/--import-onion-key cannot be combined with --restore. A community archive never carries the onion key by design (--restore always mints a fresh .onion); run the onion-key action as its own, separate invocation."
+fi
+
+if [[ -n "$EXPORT_ONION_KEY_OUT" ]]; then
+  say "Exporting the onion service secret key (disaster recovery, B4)..."
+  command -v node >/dev/null 2>&1 || die "node is required to export the onion key (run this installer's normal flow first to install it, or apt-get install nodejs)."
+  HS_SECRET="${TOR_HS_DIR}/hs_ed25519_secret_key"
+  [[ -f "$HS_SECRET" ]] || die "no onion key found at ${HS_SECRET} — nothing to export (has this box been provisioned yet?)."
+  [[ -t 0 ]] || die "--export-onion-key needs an interactive terminal to prompt for the passphrase (stdin is not a TTY)."
+  printf 'Passphrase to encrypt the onion-key export (input hidden): ' >&2
+  IFS= read -rs EXPORT_ONION_PASS || true
+  printf '\n' >&2
+  [[ -n "$EXPORT_ONION_PASS" ]] || die "a passphrase is required — refusing to export the onion key unencrypted."
+  printf '%s' "$EXPORT_ONION_PASS" | node "${REPO}/issuer/export-onion-key.mjs" --export --hs-dir "${TOR_HS_DIR}" --out "${EXPORT_ONION_KEY_OUT}" \
+    || die "onion-key export failed (see message above)."
+  unset EXPORT_ONION_PASS
+  warn "Store ${EXPORT_ONION_KEY_OUT} OFFLINE, and use a DIFFERENT passphrase than any community (.stiqarch) archive. The two blobs protect different assets (onion identity vs. the full community trust root) — reusing a passphrase means one leaked passphrase can be tried against both."
+  say "Onion key exported to ${EXPORT_ONION_KEY_OUT}."
+  exit 0
+fi
+
+if [[ -n "$IMPORT_ONION_KEY_IN" ]]; then
+  say "Importing an onion service secret key (disaster recovery, B4)..."
+  [[ -f "$IMPORT_ONION_KEY_IN" ]] || die "onion-key file not found: ${IMPORT_ONION_KEY_IN}"
+  command -v node >/dev/null 2>&1 || die "node is required to import the onion key (run this installer's normal flow first to install it, or apt-get install nodejs)."
+  if systemctl is-active --quiet tor@default 2>/dev/null || systemctl is-active --quiet tor 2>/dev/null; then
+    die "tor is running — stop it first (systemctl stop tor@default, or 'tor' on distros without the @default unit) so the onion key can be replaced cleanly, then re-run --import-onion-key."
+  fi
+  if [[ -f "${TOR_HS_DIR}/hs_ed25519_secret_key" ]]; then
+    warn "a DIFFERENT onion key already exists at ${TOR_HS_DIR} — importing will OVERWRITE it, changing the community's .onion address to the one in ${IMPORT_ONION_KEY_IN}."
+    [[ -t 0 ]] || die "overwriting an existing onion key needs an interactive terminal to confirm (stdin is not a TTY)."
+    printf 'Type YES to overwrite the existing onion key: ' >&2
+    read -r IMPORT_ONION_CONFIRM || true
+    [[ "$IMPORT_ONION_CONFIRM" == "YES" ]] || die "import aborted (confirmation not given)."
+  fi
+  [[ -t 0 ]] || die "--import-onion-key needs an interactive terminal to prompt for the passphrase (stdin is not a TTY)."
+  printf 'Passphrase for the onion-key export (input hidden): ' >&2
+  IFS= read -rs IMPORT_ONION_PASS || true
+  printf '\n' >&2
+  [[ -n "$IMPORT_ONION_PASS" ]] || die "a passphrase is required."
+  mkdir -p "${TOR_HS_DIR}"
+  printf '%s' "$IMPORT_ONION_PASS" | node "${REPO}/issuer/export-onion-key.mjs" --import --hs-dir "${TOR_HS_DIR}" --in "${IMPORT_ONION_KEY_IN}" \
+    || die "onion-key import failed (wrong passphrase, or a corrupt/tampered file?)."
+  unset IMPORT_ONION_PASS
+  IMPORT_TOR_USER="debian-tor"; id -u "$IMPORT_TOR_USER" >/dev/null 2>&1 || IMPORT_TOR_USER="tor"
+  chown -R "${IMPORT_TOR_USER}:${IMPORT_TOR_USER}" "${TOR_HS_DIR}" 2>/dev/null || true
+  chmod 700 "${TOR_HS_DIR}"
+  say "Onion key imported into ${TOR_HS_DIR}. Start tor (systemctl start tor@default) to bring the onion back up under its restored identity."
+  exit 0
+fi
+
 # PUSH_WATCHER is a strict 0/1 gate — reject anything else early so a stray value can't half-enable
 # the push stack (and to keep the default run's behavior unambiguous).
 case "$PUSH_WATCHER" in
   0|1) ;;
   *) die "PUSH_WATCHER must be 0 or 1 (got '${PUSH_WATCHER}')." ;;
+esac
+
+# STIQ_VANGUARDS is likewise a strict 0/1 gate (same rationale as PUSH_WATCHER above).
+case "$STIQ_VANGUARDS" in
+  0|1) ;;
+  *) die "STIQ_VANGUARDS must be 0 or 1 (got '${STIQ_VANGUARDS}')." ;;
 esac
 
 # --restore preflight: the archive must exist and a passphrase must be available. We READ the
@@ -215,6 +325,7 @@ echo "    repo      : ${REPO}"
 echo "    layout    : relay → ${RELAY_BIN} + ${RELAY_ETC}; organizer → ${ORG_DIR}; onion → ${TOR_HS_DIR}"
 [[ -n "$RESTORE_ARCHIVE" ]] && echo "    restore   : ${RESTORE_ARCHIVE} (adopting archived keys; a FRESH onion will be minted)"
 [[ "$PUSH_WATCHER" == "1" ]] && echo "    push      : ntfy + keyless pushwatcher ENABLED (loopback + onion, content-free wakes)"
+[[ "$STIQ_VANGUARDS" == "1" ]] && echo "    vanguards : ENABLED (pip3 vanguards + stiq-vanguards.service on tor's ControlPort)"
 echo
 
 # ---------------------------------------------------------------------------
@@ -733,37 +844,12 @@ install -o stiq -g stiq -m 0755 "$RELAY_SRC_BIN" "$RELAY_BIN"
 chown -R stiq:stiq "${RELAY_LIB}" "${RELAY_ETC}"
 chmod 600 "${RELAY_ETC}/config.json"
 
-cat > /etc/systemd/system/stiq-relay.service <<UNIT
-[Unit]
-Description=STIQ membership-gated Nostr relay (Tor-fronted, loopback-only)
-After=network.target
-
-[Service]
-User=stiq
-Group=stiq
-Environment=STIQ_RELAY_CONFIG=${RELAY_ETC}/config.json
-ExecStart=${RELAY_BIN}
-WorkingDirectory=${RELAY_LIB}
-Restart=on-failure
-StandardOutput=null
-StandardError=null
-NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=strict
-ProtectHome=yes
-ReadWritePaths=${RELAY_LIB}
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
-RestrictAddressFamilies=AF_INET AF_INET6
-RestrictNamespaces=yes
-LockPersonality=yes
-SystemCallFilter=@system-service
-SystemCallErrorNumber=EPERM
-
-[Install]
-WantedBy=multi-user.target
-UNIT
+# Installed straight from the canonical unit file (relay/deploy/stiq-relay.service) — its
+# ExecStart/WorkingDirectory/Environment paths (/usr/local/bin/stiq-relay, /var/lib/stiq-relay,
+# /etc/stiq-relay/config.json) match RELAY_BIN/RELAY_LIB/RELAY_ETC above byte-for-byte (this
+# installer hardcodes the same values under PREFIX=/opt/stiq's sibling dirs), so there is no
+# per-deploy templating to do here. Single source of truth: don't reintroduce a second inline copy.
+install -m 0644 "${REPO}/relay/deploy/stiq-relay.service" /etc/systemd/system/stiq-relay.service
 
 # ---------------------------------------------------------------------------
 # 9c. Push stack (T1) — off-the-shelf ntfy + the keyless pushwatcher, only when PUSH_WATCHER=1.
@@ -1203,6 +1289,25 @@ if [[ "$PUSH_WATCHER" == "1" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
+# 12b. Optional vanguards addon (layer-3 guard selection + Rendguard/Bandguards), only when
+#      STIQ_VANGUARDS=1. torrc already carries ControlPort unix:/var/run/tor/control +
+#      CookieAuthentication 1 unconditionally (step 8's tor restart picked that up), so the addon
+#      only needs the `vanguards` package + its systemd unit. WARN-but-continue on every failure —
+#      this is a defense-in-depth extra on top of tor's built-in vanguards-lite, never a blocker.
+# ---------------------------------------------------------------------------
+if [[ "$STIQ_VANGUARDS" == "1" ]]; then
+  say "Installing the optional vanguards addon (STIQ_VANGUARDS=1)..."
+  if pip3 install --break-system-packages --quiet vanguards; then
+    install -m 0644 "${REPO}/relay/deploy/stiq-vanguards.service" /etc/systemd/system/stiq-vanguards.service
+    systemctl daemon-reload
+    systemctl enable --now stiq-vanguards \
+      || warn "stiq-vanguards failed to start — check: journalctl -u stiq-vanguards -n 50"
+  else
+    warn "pip3 install vanguards failed (network/package index?) — skipping the vanguards addon; tor's built-in vanguards-lite is still active."
+  fi
+fi
+
+# ---------------------------------------------------------------------------
 # 13. Summary (+ persist the dashboard access card when the onion is enabled)
 # ---------------------------------------------------------------------------
 HOSTHINT="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"; HOSTHINT="${HOSTHINT:-<this-server>}"
@@ -1289,6 +1394,17 @@ if [[ "$PUSH_WATCHER" == "1" ]]; then
 SEC
 )"
 fi
+VANGUARDS_SECTION=""
+if [[ "$STIQ_VANGUARDS" == "1" ]]; then
+  VANGUARDS_SECTION="$(cat <<SEC
+
+ ── Vanguards addon (STIQ_VANGUARDS=1) ───────────────────────────────
+   Layer-3 guard selection + Rendguard/Bandguards running against tor's
+   UNIX control socket (/var/run/tor/control), on top of the built-in
+   vanguards-lite. Status:  systemctl status stiq-vanguards
+SEC
+)"
+fi
 RESTORE_SECTION=""
 if [[ -n "$RESTORE_ARCHIVE" ]]; then
   RESTORE_SECTION="$(cat <<SEC
@@ -1315,7 +1431,7 @@ cat <<SUMMARY
    issuer key   : ${ISSUER_PEM}
    organizer key: ${ORG_DIR}/organizer_nostr.json
 
-${DASH_SECTION}${PUSH_SECTION}${RESTORE_SECTION}
+${DASH_SECTION}${PUSH_SECTION}${VANGUARDS_SECTION}${RESTORE_SECTION}
 
  ── Recommended next steps ───────────────────────────────────────────
    • Harden SSH: PermitRootLogin prohibit-password, PasswordAuthentication no

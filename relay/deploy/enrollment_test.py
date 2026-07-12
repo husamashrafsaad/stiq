@@ -165,7 +165,7 @@ def main():
             print()
             print("Relay unreachable. Check the server:")
             print("  1. Open Alibaba Cloud ECS console")
-            print("  2. Connect → VNC, login as root / STARVEtheSOUL@I2")
+            print("  2. Connect → VNC, login as root / <see ops vault for the CURRENT console password>")
             print("  3. Paste relay/deploy/console_recovery.sh")
 
 if __name__ == "__main__":

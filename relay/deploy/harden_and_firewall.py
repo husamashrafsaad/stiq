@@ -1,3 +1,6 @@
+# HISTORICAL / BREAK-GLASS ONLY: this is the ONE-TIME script that performed the box's
+# password→key-auth hardening. The box has already been hardened (key-auth + firewalled),
+# so re-running the password-based connect step below will simply fail — kept for reference.
 """
 1. Install SSH public key (key-only auth from now on)
 2. Harden sshd_config (PermitRootLogin prohibit-password, no password auth)

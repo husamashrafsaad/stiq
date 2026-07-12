@@ -9,7 +9,7 @@
 #   sudo cp stiq-relay.service /etc/systemd/system/ && sudo systemctl enable --now stiq-relay
 
 [Unit]
-Description=stiq whitelisted Nostr relay (Tor-fronted)
+Description=STIQ membership-gated Nostr relay (Tor-fronted, loopback-only)
 After=network.target
 
 [Service]

@@ -126,44 +126,17 @@ echo "    config.json written and valid."
 # ---------------------------------------------------------------------------
 echo "==> Installing stiq-relay.service..."
 
-# We write the unit inline (mirrors relay/deploy/stiq-relay.service) so this script
-# is self-contained — no need to SCP the deploy/ directory.
-cat > /etc/systemd/system/stiq-relay.service <<'UNITEOF'
-[Unit]
-Description=stiq whitelisted Nostr relay (Tor-fronted)
-After=network.target
-
-[Service]
-User=stiq
-Group=stiq
-Environment=STIQ_RELAY_CONFIG=/etc/stiq-relay/config.json
-ExecStart=/usr/local/bin/stiq-relay
-WorkingDirectory=/var/lib/stiq-relay
-Restart=on-failure
-
-# Zero logging: discard anything the process might emit
-StandardOutput=null
-StandardError=null
-
-# Sandbox hardening
-NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=strict
-ProtectHome=yes
-ReadWritePaths=/var/lib/stiq-relay
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
-RestrictAddressFamilies=AF_INET AF_INET6
-RestrictNamespaces=yes
-LockPersonality=yes
-MemoryDenyWriteExecute=yes
-SystemCallFilter=@system-service
-SystemCallErrorNumber=EPERM
-
-[Install]
-WantedBy=multi-user.target
-UNITEOF
+# Installed from the copy relay/deploy/deploy.py SCPs to /tmp/stiq-relay.service (the SAME
+# canonical unit file as relay/deploy/stiq-relay.service and deploy/stiq-up.sh use) — this
+# script is no longer self-contained; it depends on deploy.py having staged that file first.
+# NOTE: MemoryDenyWriteExecute is intentionally ABSENT from the canonical unit: newer Go
+# runtime (1.21+) uses W+X memory mappings for goroutine stacks, which this flag blocks
+# (causes SIGBUS/SIGSEGV at startup). Do not add it back here.
+if [[ ! -f /tmp/stiq-relay.service ]]; then
+  echo "ERROR: /tmp/stiq-relay.service not found — deploy.py must SCP relay/deploy/stiq-relay.service there before running this script." >&2
+  exit 1
+fi
+install -m 0644 /tmp/stiq-relay.service /etc/systemd/system/stiq-relay.service
 
 systemctl daemon-reload
 

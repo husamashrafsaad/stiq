@@ -49,8 +49,8 @@ HiddenServicePoWQueueBurst 2500
 # default since tor 0.4.7 — no config needed. For layer-3 guards + Rendguard/Bandguards, run
 # the standalone `vanguards` addon against the ControlPort below (leave HSLayer2/3Nodes UNSET;
 # static pinning is a deanonymisation risk — let the addon manage them).
-#   ControlPort unix:/var/run/tor/control
-#   CookieAuthentication 1
+ControlPort unix:/var/run/tor/control
+CookieAuthentication 1
 # See: https://github.com/mikeperry-tor/vanguards
 #
 # Zero-downtime restarts / HA: reload config with `kill -HUP` (after `tor --verify-config`)

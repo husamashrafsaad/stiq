@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Paste this ENTIRE script into the Alibaba Cloud ECS VNC/serial console after logging
-# in as root with password STARVEtheSOUL@I2.
+# in as root with password <see ops vault for the CURRENT console password>.
 #
 # What it does:
 #   1. Shows relay + Tor status (are they running?)

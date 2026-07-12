@@ -90,6 +90,36 @@ these secrets, all co-located on this one box:
 
 > **Dashboard access ≡ control of the community.**
 
+### Backing up just the onion key (B4)
+
+The `.onion` address is the one secret that a full community-archive restore (`deploy/stiq-up.sh
+--restore <archive.stiqarch>`, see `issuer/restore-archive.mjs`) does **not** carry — restoring an
+archive always mints a **fresh** onion by design, so a leaked archive can't also hand over the onion
+identity. If losing the address itself (not just the box) would be disruptive — every member's saved
+link, every already-issued join code — back it up separately:
+
+```sh
+sudo bash deploy/stiq-up.sh --export-onion-key onion-key.stiqokey   # prompts for a passphrase
+sudo bash deploy/stiq-up.sh --import-onion-key onion-key.stiqokey   # onto replacement hardware
+```
+
+- `--export-onion-key <out>` reads `hs_ed25519_secret_key` / `hs_ed25519_public_key` / `hostname`
+  from `${TOR_HS_DIR}` (`/var/lib/tor/stiq-relay`), encrypts them (AES-256-GCM + scrypt, same cost
+  parameters as a community archive) under a passphrase you type interactively, and writes the blob
+  to `<out>`.
+- `--import-onion-key <in>` requires tor to be **stopped** first (`systemctl stop tor@default`),
+  double-confirms (`type YES`) before overwriting a different key already present, then decrypts and
+  writes the three files back into `${TOR_HS_DIR}` with the right ownership/permissions. Start tor
+  again afterwards to bring the onion back up under its restored identity.
+- Both are **standalone actions** — they run and exit immediately; they never touch packages, keys,
+  or services beyond the onion identity itself, and can't be combined with `--restore` in the same
+  invocation.
+- ⚠️ **Store the export OFFLINE, and use a DIFFERENT passphrase than any community (`.stiqarch`)
+  archive.** The two blobs protect different assets (onion identity vs. the full community trust
+  root, respectively) — reusing a passphrase means one leaked passphrase could be tried against both.
+  See `issuer/export-onion-key.mjs` for the container format (a distinct `STIQOKEY1` magic keeps the
+  two kinds of blob from ever being cross-imported into the wrong tool).
+
 So there is **deliberately no remote, "read-only", or delegated admin surface** that could
 lull you into sharing it. We refuse to ship a thing that *looks* safe to hand out but
 quietly grants the keys. If you give someone the dashboard — the onion access card, or SSH
