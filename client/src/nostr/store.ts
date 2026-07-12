@@ -13,6 +13,16 @@ export interface FeedQuery {
   kinds?: number[];
   authors?: string[];
   limit?: number;
+  /**
+   * Opt OUT of the default created_at DESC sort (perf; see UI_FREEZE_DIAGNOSIS_ONDEVICE_2026-07-12.md
+   * finding C1). Every full-bucket query() pays an O(n log n) sort even when the caller discards
+   * order (builds a Map/Set, counts, or re-sorts downstream) — set `unordered: true` ONLY when the
+   * caller has verified it doesn't rely on the returned order. Default (unset/false) is UNCHANGED:
+   * results are still sorted newest-first. Must never be combined with `limit` (limit means "top-N by
+   * recency", which requires the sort) — implementations sort regardless of this flag whenever `limit`
+   * is set.
+   */
+  unordered?: boolean;
 }
 
 /**
@@ -222,7 +232,11 @@ export class InMemoryEventStore implements EventStore {
       const authors = q.authors.length > 3 ? new Set(q.authors) : null;
       events = events.filter(e => (authors ? authors.has(e.pubkey) : q.authors!.includes(e.pubkey)));
     }
-    events.sort((a, b) => b.created_at - a.created_at);
+    // Skip the sort when the caller opted out (see FeedQuery.unordered) — but `limit` means "top-N by
+    // recency", so a limited query always needs the sort even if `unordered` was set on it.
+    if (!q.unordered || q.limit != null) {
+      events.sort((a, b) => b.created_at - a.created_at);
+    }
     if (q.limit != null) {
       events = events.slice(0, q.limit);
     }

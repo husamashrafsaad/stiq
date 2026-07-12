@@ -23,6 +23,8 @@ jest.mock('@notifee/react-native', () => ({}), {virtual: true});
 import {AppRuntime} from './AppRuntime';
 import {InMemorySecureStorage} from '../keys/keystore';
 import {InMemoryEventStore} from '../nostr/store';
+import type {UnsignedEvent} from '../keys/keystore';
+import {Kind} from '../nostr/events';
 
 async function makeRuntime(): Promise<AppRuntime> {
   const runtime = new AppRuntime({
@@ -223,5 +225,70 @@ describe('AppRuntime deferred-emit throttle', () => {
     jest.advanceTimersByTime(250); // the resulting flush goes through the normal deferred window
     expect(count()).toBe(1);
     unsub();
+  });
+});
+
+/**
+ * UI-freeze A1 (P0-2): a like/vote/comment optimistic placeholder must save synchronously (so the
+ * write's data is instantly available) but must NOT run its heavy getSnapshot→buildFeed rebuild on
+ * the touch handler — that rebuild is deferred to the next macrotask so the tap never freezes on the
+ * old architecture (render + touch dispatch share one JS thread). See renderPlaceholder /
+ * scheduleOptimisticEmit.
+ */
+describe('AppRuntime optimistic-placeholder emit deferral', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  /** Reach the private renderPlaceholder (no enrolled identity on the minimal test runtime to drive
+   *  vote()/post() without dragging in unrelated blind-draw setup — this pins the exact contract). */
+  function renderPlaceholder(runtime: AppRuntime, id: string, unsigned: UnsignedEvent): void {
+    (
+      runtime as unknown as {
+        renderPlaceholder: (id: string, unsigned: UnsignedEvent, status?: 'sending' | 'failed') => void;
+      }
+    ).renderPlaceholder(id, unsigned);
+  }
+
+  const reaction = (): UnsignedEvent => ({
+    kind: Kind.Reaction,
+    created_at: 1,
+    tags: [['e', 'p'.repeat(64)]],
+    content: '+',
+  });
+
+  it('saves the placeholder synchronously but defers the rebuild emit to the next macrotask', async () => {
+    const runtime = await makeRuntime();
+    jest.useFakeTimers();
+    const {count, unsub} = countEmits(runtime);
+
+    renderPlaceholder(runtime, 'ph1', reaction());
+
+    // The write is available IMMEDIATELY (store.save + awaitingSign ran synchronously) so the UI has
+    // its instant-feedback data — but the heavy emit has NOT fired on the tap.
+    expect(runtime.getSnapshot().sendStatus.get('ph1')).toBe('sending');
+    expect(count()).toBe(0);
+
+    // It lands on the very next macrotask (one frame later), off the touch handler.
+    jest.advanceTimersByTime(1);
+    expect(count()).toBe(1);
+    unsub();
+    runtime.dispose();
+  });
+
+  it('coalesces a burst of rapid placeholders into a single deferred rebuild', async () => {
+    const runtime = await makeRuntime();
+    jest.useFakeTimers();
+    const {count, unsub} = countEmits(runtime);
+
+    renderPlaceholder(runtime, 'a', reaction());
+    renderPlaceholder(runtime, 'b', reaction());
+    renderPlaceholder(runtime, 'c', reaction());
+    expect(count()).toBe(0); // nothing synchronous on any of the taps
+
+    jest.advanceTimersByTime(1);
+    expect(count()).toBe(1); // exactly one rebuild for the whole burst
+    unsub();
+    runtime.dispose();
   });
 });

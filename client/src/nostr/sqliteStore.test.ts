@@ -505,6 +505,35 @@ describe('SqliteEventStore memory-first mirror', () => {
     expect(store.query({kinds: [1], limit: 2}).map(e => e.id)).toEqual(['new', 'mid']);
   });
 
+  it('unordered:true returns the SAME set but skips the DESC sort (P0-3/C1)', () => {
+    const store = new SqliteEventStore(new FakeSqliteDb());
+    // Saved out of created_at order, so natural (insertion) order differs from sorted DESC order —
+    // proves the sort is actually skipped, not coincidentally identical.
+    store.save(ev('old', 1, 10));
+    store.save(ev('new', 1, 30));
+    store.save(ev('mid', 1, 20));
+
+    const sorted = store.query({kinds: [1]});
+    const unordered = store.query({kinds: [1], unordered: true});
+
+    // Same set of events either way.
+    expect(new Set(unordered.map(e => e.id))).toEqual(new Set(sorted.map(e => e.id)));
+    // Default (unset) behavior is unchanged: still DESC by created_at.
+    expect(sorted.map(e => e.id)).toEqual(['new', 'mid', 'old']);
+    // unordered:true is NOT sorted — it comes back in natural (insertion/storage) order, which here
+    // differs from the DESC order, proving the sort was actually skipped.
+    expect(unordered.map(e => e.id)).toEqual(['old', 'new', 'mid']);
+  });
+
+  it('unordered:true is ignored when limit is also set (limit needs the sort)', () => {
+    const store = new SqliteEventStore(new FakeSqliteDb());
+    store.save(ev('old', 1, 10));
+    store.save(ev('new', 1, 30));
+    store.save(ev('mid', 1, 20));
+    // limit means "top-N by recency" — must still return the newest N, even if unordered was set.
+    expect(store.query({kinds: [1], unordered: true, limit: 2}).map(e => e.id)).toEqual(['new', 'mid']);
+  });
+
   it('filters by author', () => {
     const store = new SqliteEventStore(new FakeSqliteDb());
     const mine = {...ev('a', 1), pubkey: 'me'};

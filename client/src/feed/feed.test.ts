@@ -59,6 +59,33 @@ describe('feed view-model', () => {
     expect(toFeedItem(post('B', 2)).sortAt).toBeUndefined();
   });
 
+  it('buildFeed: commentCount includes hybrid kind-1 stiq-comment replies (C3 refactor — stiqComments are now split off by buildModeratedFeed\'s single combined query, not a second Post-kind query)', () => {
+    const store = new InMemoryEventStore();
+    const root = post('A', 300);
+    store.save(root);
+    // A hybrid kind-1 'stiq-comment' reply, as buildNoteComment (comments.ts) would produce it:
+    // kind-1, tagged ['e', root.id, '', 'root'] + ['t', 'stiq-comment'] — NOT a top-level feed post.
+    store.save({
+      id: 'C1',
+      pubkey: 'b'.repeat(64),
+      created_at: 310,
+      kind: 1,
+      tags: [
+        ['e', 'A', '', 'root'],
+        ['p', root.pubkey],
+        ['t', 'stiq-comment'],
+      ],
+      content: 'a reply',
+      sig: 's',
+    });
+
+    const feed = buildFeed(store);
+    // The comment itself must not appear as a top-level feed item...
+    expect(feed.items.map(i => i.id)).toEqual(['A']);
+    // ...but must still be counted against its root.
+    expect(feed.items[0]!.commentCount).toBe(1);
+  });
+
   it('buildFeed: ownOrder sets sortAt on the matching item only, leaving the events unchanged', () => {
     const store = new InMemoryEventStore();
     const a = post('A', 300);

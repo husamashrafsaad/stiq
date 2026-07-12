@@ -63,6 +63,17 @@ const DEFAULT_ATTEMPTS = 4;
 /** Pause between attempts — long enough for Tor to pick a fresh circuit, short enough to feel live. */
 const DEFAULT_BACKOFF_MS = 3_000;
 
+/**
+ * How many blinds `prepareSession` runs before yielding a macrotask (P1-2 / finding B2). A wallet
+ * refill blinds a whole batch (DRAW_BATCH=100 posting / READ_DRAW_BATCH=25 reading tokens) right
+ * after a spend or a relay reconnect — exactly when the member is interacting — and each
+ * `blindRsa.blind()` resolves via a microtask, so a plain `await`-in-a-loop never lets a queued touch
+ * dispatch. Yielding every few tokens (same idiom as dm.ts's PoW miner / inbox chunking and
+ * identity.ts's warm-up chunking: `await new Promise(r => setTimeout(r, 0))`) hands the JS thread back
+ * often enough to unblock touch without adding meaningful wall-clock to the draw.
+ */
+const BLIND_YIELD_EVERY = 6;
+
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
 /** The enrollment credential a member holds — its anonymous membership proof. */
@@ -229,6 +240,10 @@ async function prepareSession(opts: DrawOptions, organizerPubkey: string): Promi
     const {q, Q} = newTokenKeypair();
     const blinded = await blindRsa.blind(tokenIssuerKey, Q);
     items.push({...blinded, secret: q});
+    // Macrotask yield every BLIND_YIELD_EVERY tokens — see the constant's doc comment (P1-2 / B2).
+    if ((i + 1) % BLIND_YIELD_EVERY === 0 && i + 1 < count) {
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+    }
   }
 
   // Throwaway mailbox keys — never the posting npub. The reply key is reused across attempts so a

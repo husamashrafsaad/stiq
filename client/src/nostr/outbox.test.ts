@@ -98,4 +98,47 @@ describe('Outbox', () => {
     await box.markAccepted('a');
     expect(box.queuedOfflineIds().has('a')).toBe(false);
   });
+
+  // P2-2 / C2: statuses()/reasons()/queuedOfflineIds() must return the SAME object across back-to-
+  // back calls with no intervening mutation, so a consumer keying re-render on identity (FeedList's
+  // renderItem) doesn't churn on an unrelated emit — and must return a NEW object once a real
+  // mutation lands, so the UI still updates promptly.
+  it('caches statuses()/reasons()/queuedOfflineIds() by mutation version: stable identity when unchanged, fresh after a real mutation', async () => {
+    const box = new Outbox();
+    await box.add(evt('a'));
+    await box.markRejected('a', 'blocked: rejected');
+    await box.add(evt('b'));
+    await box.markSending('b', true);
+
+    const statuses1 = box.statuses();
+    const reasons1 = box.reasons();
+    const offline1 = box.queuedOfflineIds();
+    const version1 = box.version();
+
+    // Repeated calls with no mutation in between → same instances, same version.
+    expect(box.statuses()).toBe(statuses1);
+    expect(box.reasons()).toBe(reasons1);
+    expect(box.queuedOfflineIds()).toBe(offline1);
+    expect(box.version()).toBe(version1);
+
+    // A call that changes nothing (status already 'rejected' with the same reason) must NOT bump the
+    // version or invalidate the cache — mirrors the existing no-op guards on setStatus/markRejected.
+    await box.markRejected('a', 'blocked: rejected');
+    expect(box.version()).toBe(version1);
+    expect(box.statuses()).toBe(statuses1);
+
+    // A genuine mutation (new status) bumps the version and rebuilds — new instance, updated content.
+    await box.markAccepted('b');
+    expect(box.version()).not.toBe(version1);
+    const statuses2 = box.statuses();
+    expect(statuses2).not.toBe(statuses1);
+    expect(statuses2.get('b')).toBe('accepted');
+    // The offline hint changed too (accepted leaves the offline-queued set) — also a new instance.
+    const offline2 = box.queuedOfflineIds();
+    expect(offline2).not.toBe(offline1);
+    expect(offline2.has('b')).toBe(false);
+    // reasons() didn't change ('a' is still rejected with the same reason) — but the cache was built
+    // fresh anyway since the shared version counter advanced; contents must still be correct.
+    expect(box.reasons().get('a')).toBe('blocked: rejected');
+  });
 });

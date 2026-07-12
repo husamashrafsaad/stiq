@@ -56,6 +56,29 @@ describe('InMemoryEventStore', () => {
     expect(out.map(e => e.id)).toEqual(['react', 'article', 'post']);
   });
 
+  it('unordered:true returns the SAME set but skips the DESC sort (P0-3/C1)', () => {
+    const s = new InMemoryEventStore();
+    // Saved out of created_at order, so natural (insertion) order differs from sorted DESC order.
+    s.save(ev('old', 1, 100));
+    s.save(ev('new', 1, 300));
+    s.save(ev('mid', 1, 200));
+
+    const sorted = s.query({kinds: [1]});
+    const unordered = s.query({kinds: [1], unordered: true});
+
+    expect(new Set(unordered.map(e => e.id))).toEqual(new Set(sorted.map(e => e.id)));
+    expect(sorted.map(e => e.id)).toEqual(['new', 'mid', 'old']); // default unchanged: DESC
+    expect(unordered.map(e => e.id)).toEqual(['old', 'new', 'mid']); // natural (insertion) order
+  });
+
+  it('unordered:true is ignored when limit is also set (limit needs the sort)', () => {
+    const s = new InMemoryEventStore();
+    s.save(ev('old', 1, 100));
+    s.save(ev('new', 1, 300));
+    s.save(ev('mid', 1, 200));
+    expect(s.query({kinds: [1], unordered: true, limit: 2}).map(e => e.id)).toEqual(['new', 'mid']);
+  });
+
   it('returns an empty array for a kind with no events', () => {
     const s = new InMemoryEventStore();
     s.save(ev('a', 1, 100));

@@ -136,6 +136,26 @@ describe('buildModeratedFeed', () => {
     expect(visible.map(p => p.id)).toEqual(['A']);
     expect(moderationLog.map(e => e.post.id)).toEqual(['B']);
   });
+
+  it('splits hybrid kind-1 stiq-comment notes into `stiqComments`, out of `visible`/`moderationLog` (C3 refactor — one combined query instead of a separate Post-kind re-query in feed.ts)', () => {
+    const store = new InMemoryEventStore();
+    store.save(post('A', 300));
+    const comment: Event = {
+      id: 'C1',
+      pubkey: 'author2',
+      created_at: 250,
+      kind: 1,
+      tags: [['e', 'A', '', 'root'], ['t', 'stiq-comment']],
+      content: 'reply',
+      sig: 's',
+    };
+    store.save(comment);
+
+    const feed = buildModeratedFeed(store, mods);
+    expect(feed.visible.map(p => p.id)).toEqual(['A']);
+    expect(feed.moderationLog).toHaveLength(0);
+    expect(feed.stiqComments.map(c => c.id)).toEqual(['C1']);
+  });
 });
 
 describe('buildModeratedFeed — unattributable blind posts (anonymization enforcement)', () => {

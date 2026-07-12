@@ -1,7 +1,7 @@
 /**
  * FeedList — the main community feed (PLAN.md §2 / Step 12). Renders feed items as cards.
  */
-import React, {forwardRef, useCallback, useMemo} from 'react';
+import React, {forwardRef, useCallback, useMemo, useRef} from 'react';
 import {FlatList, RefreshControl, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {colors} from '../../ui/theme';
 import {isOnline, type ConnectionState} from '../../connection';
@@ -93,6 +93,60 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
   ref,
 ): React.JSX.Element {
   const bookmarkedSet = useMemo(() => new Set(bookmarkedPostIds), [bookmarkedPostIds]);
+
+  // Per-item moderator-prop cache (P2-2 / C2): PostCard is React.memo'd, but building a fresh
+  // `moderator` object (with fresh onHide/onLockThread/… closures) on every renderItem call gave
+  // every cell a changed prop reference every time — even one whose own lock/pin state and
+  // moderator callbacks hadn't changed, and even when renderItem was only recreated for a reason
+  // unrelated to that item (e.g. the outbox snapshots below regaining a stable identity still
+  // leaves genuine changes like a new `labels` object). Cache the object per item id, keyed on the
+  // fields that actually determine its contents, so an untouched cell reuses the SAME moderator
+  // object and its memo comparison can bail out.
+  const moderatorCacheRef = useRef(new Map<string, {
+    locked: boolean | undefined;
+    pinned: boolean | undefined;
+    onModeratePost: typeof onModeratePost;
+    onModeratorLock: typeof onModeratorLock;
+    onModeratorRetag: typeof onModeratorRetag;
+    onModeratorPin: typeof onModeratorPin;
+    value: NonNullable<React.ComponentProps<typeof PostCard>['moderator']>;
+  }>());
+  const moderatorFor = useCallback((item: FeedItem): React.ComponentProps<typeof PostCard>['moderator'] => {
+    if (!isModerator) return undefined;
+    const locked = lockedIds?.has(item.id);
+    const pinned = pinnedIds?.has(item.id);
+    const cached = moderatorCacheRef.current.get(item.id);
+    if (
+      cached &&
+      cached.locked === locked &&
+      cached.pinned === pinned &&
+      cached.onModeratePost === onModeratePost &&
+      cached.onModeratorLock === onModeratorLock &&
+      cached.onModeratorRetag === onModeratorRetag &&
+      cached.onModeratorPin === onModeratorPin
+    ) {
+      return cached.value;
+    }
+    const value = {
+      onHide: () => onModeratePost?.(item.id, item.authorPubkey, 'hide'),
+      onHideUser: () => onModeratePost?.(item.id, item.authorPubkey, 'hideUser'),
+      locked,
+      pinned,
+      onLockThread: () => onModeratorLock?.(item.id, item.authorPubkey, !locked),
+      onRetag: (label: PostLabel) => onModeratorRetag?.(item.id, item.authorPubkey, label),
+      onPin: () => onModeratorPin?.(item.id, item.authorPubkey, !pinned),
+    };
+    moderatorCacheRef.current.set(item.id, {locked, pinned, onModeratePost, onModeratorLock, onModeratorRetag, onModeratorPin, value});
+    // Bound the cache — a long session scrolling through many load-mores would otherwise accumulate
+    // one entry per item ever rendered for the life of the component. Evicting the oldest insertion
+    // is a cheap approximation of LRU; feedLimit keeps any single render window tiny (~50 items).
+    if (moderatorCacheRef.current.size > 1000) {
+      const oldest = moderatorCacheRef.current.keys().next().value;
+      if (oldest !== undefined) moderatorCacheRef.current.delete(oldest);
+    }
+    return value;
+  }, [isModerator, lockedIds, pinnedIds, onModeratePost, onModeratorLock, onModeratorRetag, onModeratorPin]);
+
   const renderItem = useCallback(({item}: {item: FeedItem; index: number}) => (
     <PostCard
       item={item}
@@ -107,19 +161,7 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       onAuthorPress={onAuthorPress ? () => onAuthorPress(item.authorPubkey) : undefined}
       onLookupEvent={onLookupEvent}
       onOpenNostrPost={onOpenNostrPost}
-      moderator={
-        isModerator
-          ? {
-              onHide: () => onModeratePost?.(item.id, item.authorPubkey, 'hide'),
-              onHideUser: () => onModeratePost?.(item.id, item.authorPubkey, 'hideUser'),
-              locked: lockedIds?.has(item.id),
-              pinned: pinnedIds?.has(item.id),
-              onLockThread: () => onModeratorLock?.(item.id, item.authorPubkey, !(lockedIds?.has(item.id))),
-              onRetag: (label) => onModeratorRetag?.(item.id, item.authorPubkey, label),
-              onPin: () => onModeratorPin?.(item.id, item.authorPubkey, !(pinnedIds?.has(item.id))),
-            }
-          : undefined
-      }
+      moderator={moderatorFor(item)}
       isBookmarked={bookmarkedSet.has(item.id)}
       onToggleBookmark={onToggleBookmark ? () => onToggleBookmark(item.id) : undefined}
       onReportPost={onReportPost ? () => onReportPost(item.id, item.authorPubkey) : undefined}
@@ -130,7 +172,7 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
           : undefined
       }
     />
-  ), [bookmarkedSet, labels, sendStatus, sendReasons, sendQueuedOffline, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, onToggleBookmark, onReportPost, onMuteAuthor, onUnlockContent]);
+  ), [bookmarkedSet, labels, sendStatus, sendReasons, sendQueuedOffline, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onLookupEvent, onOpenNostrPost, moderatorFor, onToggleBookmark, onReportPost, onMuteAuthor, onUnlockContent]);
 
   return (
     <FlatList

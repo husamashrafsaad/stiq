@@ -605,6 +605,63 @@ describe('RelayClient', () => {
     }
   });
 
+  it('self-terminates a tick mid-batch once per-event charging exhausts the shared budget (P2-1)', () => {
+    jest.useFakeTimers();
+    let dateNowSpy: jest.SpyInstance<number, []> | undefined;
+    let base: number | undefined;
+    try {
+      // Baseline reads the fake clock's current "now" BEFORE Date.now is scripted below, then jumps
+      // well past every other test's window (same pattern as the byte-cap test above) so this test's
+      // result depends ONLY on budget accounting, never on shared-budget window overlap.
+      base = Date.now() + 240_000;
+      sharedInboundBudget.remaining(base); // opens/rolls a fresh, fully-refilled window at `base`
+
+      // Script Date.now() so each processed event "costs" 6ms of simulated JS time: event 1 always
+      // runs (forward-progress bypass) and is charged 6ms (pool: 4ms left of the 10ms budget);
+      // event 2's pre-charge `remaining()` check still sees 4ms > 0 so it also runs, and is itself
+      // charged another 6ms (pool: spent 12ms, over budget) — event 3's `remaining()` check must
+      // then see the pool exhausted and stop the loop, all inside this FIRST tick. Every call past
+      // the scripted ones clamps to the last (base + 12) so the following tick's own bookkeeping
+      // stays inert. This is only possible because charging now happens per-event, inside the loop,
+      // instead of once at tick end (B4) — under tick-end-only charging every event here would still
+      // run in the same tick.
+      const schedule = [base, base + 6, base + 6, base + 12, base + 12, base + 12];
+      let call = 0;
+      dateNowSpy = jest.spyOn(Date, 'now').mockImplementation(() => {
+        const value = schedule[Math.min(call, schedule.length - 1)]!;
+        call++;
+        return value;
+      });
+
+      const socket = new FakeRelaySocket();
+      const store = new InMemoryEventStore();
+      // Generous batch size so it's the shared budget — not inboundBatchSize — that ends the tick.
+      new RelayClient(socket, store, {inboundBatchSize: 5});
+      socket.simulateOpen();
+      const posts = Array.from({length: 3}, (_, i) => makePost(`budget-${i}`, i + 1));
+      posts.forEach(post => socket.emitEvent('feed', post));
+
+      expect(store.size()).toBe(0);
+      jest.runOnlyPendingTimers();
+      // Mid-batch self-termination: only 2 of the 3 queued events land in this tick even though
+      // inboundBatchSize (5) has plenty of headroom — the shared budget, charged per-event as it's
+      // spent, stopped the loop before the 3rd.
+      expect(store.size()).toBe(2);
+      jest.runOnlyPendingTimers();
+      // Forward-progress guarantee still holds: the deferred 3rd event lands on the very next tick
+      // regardless of the (still-exhausted) pool.
+      expect(store.size()).toBe(3);
+    } finally {
+      dateNowSpy?.mockRestore();
+      // `sharedInboundBudget` is a MODULE-LEVEL singleton (see the no-starvation test above) — leaving
+      // it deliberately exhausted at `base` would otherwise wedge every later test in this file that
+      // doesn't itself roll the window (their un-mocked Date.now() never reaches `base` again within
+      // a real-time test run), so roll it forward past `base` to a fresh, fully-refilled window here.
+      if (base !== undefined) sharedInboundBudget.remaining(base + 32);
+      jest.useRealTimers();
+    }
+  });
+
   it('fires onIngestEvent once per event that passes ingest, from within the SAME paced drain', () => {
     jest.useFakeTimers();
     try {

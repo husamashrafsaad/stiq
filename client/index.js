@@ -12,6 +12,7 @@ import {runBackgroundSync} from './src/background/syncTask';
 import {installTextDefaults} from './src/ui/typography';
 import {installStiqAlert} from './src/ui/StiqAlert';
 import {log} from './src/util/log';
+import {installLongTaskWatchdog} from './src/dev/longTaskWatchdog';
 
 // Pin Inter + kill Android's includeFontPadding on every <Text>/<TextInput> before any UI
 // renders, so vertical rhythm matches the design's CSS line-box model app-wide.
@@ -20,6 +21,11 @@ installTextDefaults();
 // Reroute every Alert.alert(...) through the STIQ-themed dialog (StiqAlertHost) instead of the
 // bare native OS box, app-wide, before any alert can fire. Zero per-call-site changes needed.
 installStiqAlert();
+
+// P2-4 diagnostic aid (UI_FREEZE_DIAGNOSIS_ONDEVICE_2026-07-12.md): opt-in JS-thread stall
+// watchdog. A complete no-op — no timer started — while LONGTASK_WATCHDOG_MS (config.ts) is 0,
+// which is the default. Only costs anything when a developer flips the flag for an on-device pass.
+installLongTaskWatchdog();
 
 // Local-only crash/rejection breadcrumbs: record into the in-memory ring buffer (log.ts) so a
 // future "copy diagnostics" screen has something to show, then fall through to whatever handler

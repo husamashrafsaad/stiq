@@ -40,6 +40,17 @@ export interface ModeratedFeed {
   moderationLog: ModerationEntry[];
 }
 
+/**
+ * `buildModeratedFeed`'s result, additionally exposing the hybrid kind-1 'stiq-comment' notes it
+ * split off from `visible`/`moderationLog` while querying the SAME combined
+ * Post/Article/Poll/Voice bucket. `feed.ts`'s `prepareFeedItems` needs exactly this set to count
+ * comments; returning it here lets it reuse this pass instead of re-querying + re-sorting the
+ * whole Post-kind bucket a second time (C3 — redundant build-path sort).
+ */
+export interface ModeratedFeedWithComments extends ModeratedFeed {
+  stiqComments: Event[];
+}
+
 // Memoize the decoded moderator hex set on the roster identity (its joined string), so the common
 // case — the same roster re-passed across many reports and across successive feed rebuilds — decodes
 // each npub via nip19 exactly once instead of once per report (audit finding #42). One-entry cache:
@@ -219,17 +230,26 @@ export function buildModeratedFeed(
   store: EventStore,
   npubs?: readonly string[],
   autoCfg?: AutoModConfig,
-): ModeratedFeed {
-  // Exclude hybrid kind-1 'stiq-comment' notes — they are comments, not feed posts.
-  const raw = store
-    .query({kinds: [Kind.Post, Kind.Article, Kind.Poll, KIND_VOICE_MESSAGE]})
-    .filter(ev => !isStiqComment(ev));
+): ModeratedFeedWithComments {
+  // Single combined query across Post/Article/Poll/Voice, split in ONE pass into the feed's posts
+  // and the hybrid kind-1 'stiq-comment' notes (they are comments, not feed posts). The comments
+  // are captured (not discarded) and returned as `stiqComments` so feed.ts's comment-count pass
+  // can reuse them instead of re-querying + re-sorting the Post-kind bucket a second time.
+  // unordered: filterFeed (below) unconditionally re-sorts `visible`/`moderationLog` itself
+  // (created_at DESC) regardless of input order; latestArticle keeps the newest per coordinate by
+  // created_at COMPARISON; detectDoubleSpends is documented pure/order-independent. Nothing here
+  // depends on this query's own order, so the up-to-~3000-row combined bucket skips the sort
+  // (P0-3/C1) on every feed build.
+  const raw = store.query({kinds: [Kind.Post, Kind.Article, Kind.Poll, KIND_VOICE_MESSAGE], unordered: true});
   // NIP-23 articles are addressable (replaceable by author+d): keep only the latest per
   // coordinate so an edited article doesn't appear twice.
   const latestArticle = new Map<string, Event>();
   const posts: Event[] = [];
+  const stiqComments: Event[] = [];
   for (const ev of raw) {
-    if (ev.kind === Kind.Article) {
+    if (isStiqComment(ev)) {
+      stiqComments.push(ev);
+    } else if (ev.kind === Kind.Article) {
       const d = ev.tags.find(t => t[0] === 'd')?.[1] ?? '';
       const coord = `${ev.pubkey}:${d}`;
       const prev = latestArticle.get(coord);
@@ -272,5 +292,5 @@ export function buildModeratedFeed(
   // separate filtering path (moderatedThread/modlog) and are a documented follow-up.
   const ds = detectDoubleSpends(posts);
   if (ds.loserIds.size > 0) feed.visible = feed.visible.filter(p => !ds.loserIds.has(p.id));
-  return feed;
+  return {...feed, stiqComments};
 }

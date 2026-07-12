@@ -15,7 +15,7 @@ import type {ModerationOverlay} from '../moderation/modActions';
 import {postIdentifier} from './identifier';
 import {Kind} from '../nostr/events';
 import {imageMetaFromEvent, type ImageMeta} from '../nostr/imeta';
-import {commentRootId, isStiqComment} from './comments';
+import {commentRootId} from './comments';
 import {isPinnedComment} from './pinned';
 import {decodeGradientHeader, decodeNameHeader, type DisplayNameStore} from '../profile/displayName';
 import type {GradientStore} from '../profile/gradientIdentity';
@@ -217,37 +217,23 @@ export function toFeedItem(
   };
 }
 
-/** Build the renderable feed (main list + moderation log) from the cache, with vote scores. */
-export function buildFeed(
+/**
+ * Shared per-build setup: resolves the visible posts + moderation log, learns every author's
+ * embedded name/gradient, buckets reactions by target post (skipped under `skipScores`,
+ * POSTS-FIRST), and counts comments per root. Extracted so `buildFeed`'s own per-item loop and the
+ * chunked scored-item pre-warm (`warmScoredItemsChunked`, B3 fix) run the EXACT same setup once —
+ * a warmed `_itemCache` entry and a live rebuild's entry are then guaranteed byte-identical.
+ */
+function prepareFeedItems(
   store: EventStore,
-  npubs?: readonly string[],
-  viewerPubkey?: string,
-  names?: DisplayNameStore,
-  grads?: GradientStore,
-  /** Live moderator overlay: re-tag label overrides applied per item. (Pin-to-top ordering is
-   *  applied at the display layer after the hot/new sort, not here.) */
-  modOverlay?: ModerationOverlay,
-  /** Organizer rule config; when present, posts the rules auto-hide are dropped from the feed. */
-  autoCfg?: AutoModConfig,
-  /**
-   * POSTS-FIRST: when `skipScores` is set, the (largest) kind-7 reaction bucket is NOT queried at
-   * all, so the structural feed (posts/comments/articles) builds without warming + parsing every
-   * cached reaction. Every item's `score` defaults to 0, `myVote` to null, and `voteTimestamps` to
-   * empty until a follow-up scored pass (skipScores off) recomputes and re-emits. The item shape is
-   * identical either way; only the derived vote values differ.
-   */
-  opts?: {skipScores?: boolean},
-  /**
-   * LOCAL-ONLY map of the viewer's own post id → true local publish instant (ms). Populates each own
-   * post's `FeedItem.sortAt` so the feed renders your own rapid posts in the order you actually made
-   * them, despite the wire `created_at` being bucket-fuzzed (audit #48). Never touches the event; any
-   * id absent from the map (every other author, and your own posts from a prior session) falls back
-   * to `createdAt`. See AppRuntime._ownPostOrder.
-   */
-  ownOrder?: ReadonlyMap<string, number>,
-): Feed {
-  const skipScores = opts?.skipScores === true;
-  const {visible, moderationLog} = buildModeratedFeed(store, npubs, autoCfg);
+  npubs: readonly string[] | undefined,
+  viewerPubkey: string | undefined,
+  names: DisplayNameStore | undefined,
+  grads: GradientStore | undefined,
+  autoCfg: AutoModConfig | undefined,
+  skipScores: boolean,
+) {
+  const {visible, moderationLog, stiqComments} = buildModeratedFeed(store, npubs, autoCfg);
 
   // Pass 1: learn every author's embedded display name + gradient (claim time = event created_at)
   // BEFORE resolving any item, so longest-held-wins (names) and first-claim-wins (gradients)
@@ -282,7 +268,10 @@ export function buildFeed(
   // path; a follow-up scored pass fills the scores in and re-emits.
   const reactionsByPost = new Map<string, Event[]>();
   if (!skipScores) {
-    for (const r of store.query({kinds: [Kind.Reaction]})) {
+    // unordered: bucketed by target below; scoreReactions/myVoteFor pick latest-per-voter by
+    // created_at COMPARISON, not array position (P0-3/C1) — this is the largest bucket
+    // (REACTION_RETENTION=8000), read on every un-skipped feed build.
+    for (const r of store.query({kinds: [Kind.Reaction], unordered: true})) {
       const target = reactionTarget(r);
       if (!target) continue;
       const bucket = reactionsByPost.get(target);
@@ -292,17 +281,13 @@ export function buildFeed(
   }
 
   // Build a post→commentCount map across BOTH comment forms: kind-1111 and hybrid
-  // kind-1 'stiq-comment' notes (NIP-22 conflict resolution).
-  // Query the Post bucket ONCE and partition into real posts (for the feed) and stiq-comments
-  // (for counting) in a single pass, avoiding a redundant full-bucket scan.
-  const kind1Posts = store.query({kinds: [Kind.Post]});
-  const stiqComments: typeof kind1Posts = [];
-  for (const ev of kind1Posts) {
-    if (isStiqComment(ev)) stiqComments.push(ev);
-  }
+  // kind-1 'stiq-comment' notes (NIP-22 conflict resolution). The stiq-comments are already
+  // split off by buildModeratedFeed's own combined Post/Article/Poll/Voice query above (C3 fix) —
+  // reusing them here avoids a second full Post-kind query+sort of the same bucket.
   // Author's-note pins are not comments — keep them out of the "N ideas" count.
+  // unordered: only feeds the commutative countMap++ below (order can't affect a count).
   const allComments = [
-    ...store.query({kinds: [Kind.Comment]}).filter(c => !isPinnedComment(c)),
+    ...store.query({kinds: [Kind.Comment], unordered: true}).filter(c => !isPinnedComment(c)),
     ...stiqComments,
   ];
   const countMap = new Map<string, number>();
@@ -313,46 +298,150 @@ export function buildFeed(
     }
   }
 
-  const items = visible.map(post => {
-      const reactions = reactionsByPost.get(post.id) ?? [];
-      const scored = scoreReactions(reactions);
-      const commentCount = countMap.get(post.id);
-      const myVote = viewerPubkey ? myVoteFor(reactions, viewerPubkey) : undefined;
-      const authorPk = resolveAuthorPubkey(post);
-      const name = resolveName(authorPk);
-      const gradient = resolveGradient(authorPk);
+  return {visible, moderationLog, reactionsByPost, countMap, resolveName, resolveGradient};
+}
 
-      // Identity key: everything that affects how this (immutable) post renders. On a match we
-      // return the cached object so its reference is stable and React.memo skips the PostCard.
-      // A moderator re-tag overrides the post's own type label. Part of the cache key so a
-      // re-tag (or its reversal back to the author's label) re-renders this card.
-      const modLabel = modOverlay?.modLabels.get(post.id);
+type FeedBuildContext = ReturnType<typeof prepareFeedItems>;
 
-      // Local-only publish-order key for the viewer's own posts (immutable per id). Undefined for
-      // every other author → the item sorts by createdAt as before.
-      const ownMs = ownOrder?.get(post.id);
+/**
+ * Score one post and return its (possibly cached) `FeedItem`, writing a fresh entry into
+ * `_itemCache` on a miss — the exact per-item body `buildFeed`'s own loop ran inline before this
+ * was extracted so `warmScoredItemsChunked` (B3 fix) could call it too. A cache hit/miss/write here
+ * behaves identically regardless of caller.
+ */
+function scoreFeedItem(
+  post: Event,
+  ctx: FeedBuildContext,
+  viewerPubkey: string | undefined,
+  modOverlay: ModerationOverlay | undefined,
+  skipScores: boolean,
+  ownOrder: ReadonlyMap<string, number> | undefined,
+): FeedItem {
+  const reactions = ctx.reactionsByPost.get(post.id) ?? [];
+  const scored = scoreReactions(reactions);
+  const commentCount = ctx.countMap.get(post.id);
+  const myVote = viewerPubkey ? myVoteFor(reactions, viewerPubkey) : undefined;
+  const authorPk = resolveAuthorPubkey(post);
+  const name = ctx.resolveName(authorPk);
+  const gradient = ctx.resolveGradient(authorPk);
 
-      const gradKey = gradient ? `${gradient.type}${gradient.angle}${gradient.stops.join('')}` : '';
-      // Lock state is part of the key so unlocking a sealed post's epoch (L→u) rebuilds its card.
-      // The `skipScores` marker guarantees the scored follow-up pass rebuilds every item — even the
-      // equal-up/down edge where `score` stays 0 but `voteTimestamps` must fill in for Rising sort.
-      // `ownMs` is in the key so an own placeholder's key transfers cleanly onto the real event.
-      const key = `${scored.score}|${commentCount ?? ''}|${myVote ?? ''}|${name ?? ''}|${gradKey}|${modLabel ?? ''}|${contentLockState(post)}${skipScores ? '|ns' : ''}|${ownMs ?? ''}`;
-      const cached = _itemCache.get(post.id);
-      if (cached && cached.key === key) {
-        return cached.item;
-      }
+  // Identity key: everything that affects how this (immutable) post renders. On a match we
+  // return the cached object so its reference is stable and React.memo skips the PostCard.
+  // A moderator re-tag overrides the post's own type label. Part of the cache key so a
+  // re-tag (or its reversal back to the author's label) re-renders this card.
+  const modLabel = modOverlay?.modLabels.get(post.id);
 
-      const item = toFeedItem(post, scored.score, commentCount, myVote, scored.voteTimestamps, name, gradient, ownMs);
-      if (modLabel) item.label = modLabel;
-      _itemCache.set(post.id, {key, item});
-      return item;
-    });
+  // Local-only publish-order key for the viewer's own posts (immutable per id). Undefined for
+  // every other author → the item sorts by createdAt as before.
+  const ownMs = ownOrder?.get(post.id);
+
+  const gradKey = gradient ? `${gradient.type}${gradient.angle}${gradient.stops.join('')}` : '';
+  // Lock state is part of the key so unlocking a sealed post's epoch (L→u) rebuilds its card.
+  // The `skipScores` marker guarantees the scored follow-up pass rebuilds every item — even the
+  // equal-up/down edge where `score` stays 0 but `voteTimestamps` must fill in for Rising sort.
+  // `ownMs` is in the key so an own placeholder's key transfers cleanly onto the real event.
+  const key = `${scored.score}|${commentCount ?? ''}|${myVote ?? ''}|${name ?? ''}|${gradKey}|${modLabel ?? ''}|${contentLockState(post)}${skipScores ? '|ns' : ''}|${ownMs ?? ''}`;
+  const cached = _itemCache.get(post.id);
+  if (cached && cached.key === key) {
+    return cached.item;
+  }
+
+  const item = toFeedItem(post, scored.score, commentCount, myVote, scored.voteTimestamps, name, gradient, ownMs);
+  if (modLabel) item.label = modLabel;
+  _itemCache.set(post.id, {key, item});
+  return item;
+}
+
+/**
+ * Rows of the visible feed scored per macrotask by {@link warmScoredItemsChunked}: small enough
+ * that one chunk's `toFeedItem()` work (regex content scan, name decode, image/voice meta, tag
+ * scans) stays well under a frame budget, large enough that a large community's feed drains in a
+ * handful of yields. `toFeedItem` is heavier per-row than sqliteStore's raw SELECT+JSON.parse warm
+ * (WARM_CHUNK_ROWS, sqliteStore.ts, 500 rows), so this chunk is smaller.
+ */
+export const ITEM_WARM_CHUNK_ROWS = 60;
+
+/**
+ * Chunked, yielding pre-warm of the SCORED `_itemCache` entry for every currently visible post
+ * (B3 fix — the scored follow-up pass used to rebuild every visible item in one synchronous shot).
+ * `AppRuntime.scheduleScorePass()` calls this AFTER the reaction bucket itself is chunk-warmed and
+ * BEFORE flipping `_feedScored`/emitting, so the eventual single scored `buildFeed()` finds every
+ * item's cache entry already computed and just returns it — instead of running `toFeedItem()` for
+ * the WHOLE feed in one uninterrupted block. Uses the exact same setup (`prepareFeedItems`) and
+ * per-item scoring (`scoreFeedItem`) `buildFeed` itself uses, so a warmed entry and the live
+ * rebuild's entry key identically: this only SPREADS the same work across more macrotasks, it never
+ * changes it, and the final feed is byte-identical to an unchunked build.
+ *
+ * `shouldContinue` is checked before every chunk (and once up front) so a stale pass — superseded
+ * by a community switch or teardown — stops before touching a workspace it no longer owns.
+ */
+export async function warmScoredItemsChunked(
+  store: EventStore,
+  npubs: readonly string[] | undefined,
+  viewerPubkey: string | undefined,
+  names: DisplayNameStore | undefined,
+  grads: GradientStore | undefined,
+  modOverlay: ModerationOverlay | undefined,
+  autoCfg: AutoModConfig | undefined,
+  ownOrder: ReadonlyMap<string, number> | undefined,
+  shouldContinue: () => boolean,
+  chunkRows = ITEM_WARM_CHUNK_ROWS,
+): Promise<void> {
+  if (!shouldContinue()) return;
+  const ctx = prepareFeedItems(store, npubs, viewerPubkey, names, grads, autoCfg, /* skipScores */ false);
+  const rows = Math.max(1, Math.trunc(chunkRows));
+  for (let i = 0; i < ctx.visible.length; i += rows) {
+    if (!shouldContinue()) return;
+    const end = Math.min(i + rows, ctx.visible.length);
+    for (const post of ctx.visible.slice(i, end)) {
+      scoreFeedItem(post, ctx, viewerPubkey, modOverlay, /* skipScores */ false, ownOrder);
+    }
+    if (end < ctx.visible.length) {
+      // Real macrotask yield — same idiom as SqliteEventStore.warmKindChunked — so queued touch
+      // dispatch on the old-arch bridge gets to run before the next chunk.
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+    }
+  }
+}
+
+/** Build the renderable feed (main list + moderation log) from the cache, with vote scores. */
+export function buildFeed(
+  store: EventStore,
+  npubs?: readonly string[],
+  viewerPubkey?: string,
+  names?: DisplayNameStore,
+  grads?: GradientStore,
+  /** Live moderator overlay: re-tag label overrides applied per item. (Pin-to-top ordering is
+   *  applied at the display layer after the hot/new sort, not here.) */
+  modOverlay?: ModerationOverlay,
+  /** Organizer rule config; when present, posts the rules auto-hide are dropped from the feed. */
+  autoCfg?: AutoModConfig,
+  /**
+   * POSTS-FIRST: when `skipScores` is set, the (largest) kind-7 reaction bucket is NOT queried at
+   * all, so the structural feed (posts/comments/articles) builds without warming + parsing every
+   * cached reaction. Every item's `score` defaults to 0, `myVote` to null, and `voteTimestamps` to
+   * empty until a follow-up scored pass (skipScores off) recomputes and re-emits. The item shape is
+   * identical either way; only the derived vote values differ.
+   */
+  opts?: {skipScores?: boolean},
+  /**
+   * LOCAL-ONLY map of the viewer's own post id → true local publish instant (ms). Populates each own
+   * post's `FeedItem.sortAt` so the feed renders your own rapid posts in the order you actually made
+   * them, despite the wire `created_at` being bucket-fuzzed (audit #48). Never touches the event; any
+   * id absent from the map (every other author, and your own posts from a prior session) falls back
+   * to `createdAt`. See AppRuntime._ownPostOrder.
+   */
+  ownOrder?: ReadonlyMap<string, number>,
+): Feed {
+  const skipScores = opts?.skipScores === true;
+  const ctx = prepareFeedItems(store, npubs, viewerPubkey, names, grads, autoCfg, skipScores);
+
+  const items = ctx.visible.map(post => scoreFeedItem(post, ctx, viewerPubkey, modOverlay, skipScores, ownOrder));
 
   // Prune cache entries for posts no longer visible so it can't grow without bound across a long
   // session (moderated/expired posts, etc.). Only when it has drifted well past the live set.
-  if (_itemCache.size > visible.length * 2 + 64) {
-    const live = new Set(visible.map(p => p.id));
+  if (_itemCache.size > ctx.visible.length * 2 + 64) {
+    const live = new Set(ctx.visible.map(p => p.id));
     for (const id of _itemCache.keys()) {
       if (!live.has(id)) _itemCache.delete(id);
     }
@@ -360,15 +449,15 @@ export function buildFeed(
 
   return {
     items,
-    log: moderationLog.map(entry => ({
+    log: ctx.moderationLog.map(entry => ({
       item: toFeedItem(
         entry.post,
         0,
         undefined,
         undefined,
         undefined,
-        resolveName(resolveAuthorPubkey(entry.post)),
-        resolveGradient(resolveAuthorPubkey(entry.post)),
+        ctx.resolveName(resolveAuthorPubkey(entry.post)),
+        ctx.resolveGradient(resolveAuthorPubkey(entry.post)),
       ),
       moderatorNpub: entry.moderatorNpub,
     })),

@@ -53,8 +53,28 @@ export class Outbox {
    *  a sibling account in the same community must never adopt and republish them. */
   private key: string;
 
+  /**
+   * Monotonic mutation counter — bumped every time `entries` actually changes (add / a real status
+   * or reason or offline-flag change / remove / reload / load). statuses()/reasons()/
+   * queuedOfflineIds() cache their built Map/Set against this counter so back-to-back calls with no
+   * intervening mutation return the SAME object identity — otherwise every call (including from
+   * emits unrelated to the outbox) allocated a fresh Map/Set, which defeated `React.memo` on every
+   * mounted feed cell (P2-2 / C2: AppRuntime.sendStatusSnapshot + FeedList's renderItem both depend
+   * on these snapshots).
+   */
+  private mutationVersion = 0;
+  private statusesCache: {version: number; value: Map<string, SendStatus>} | null = null;
+  private reasonsCache: {version: number; value: Map<string, string>} | null = null;
+  private queuedOfflineCache: {version: number; value: ReadonlySet<string>} | null = null;
+
   constructor(private readonly storage: SecureStorage | null = null, slotId?: string) {
     this.key = slotId ? outboxKey(slotId) : LEGACY_OUTBOX;
+  }
+
+  /** Current mutation counter — lets a caller (AppRuntime.sendStatusSnapshot) cache its own derived
+   *  snapshot alongside this one and skip a rebuild when neither has changed. */
+  version(): number {
+    return this.mutationVersion;
   }
 
   /**
@@ -64,6 +84,7 @@ export class Outbox {
    */
   async reload(slotId?: string): Promise<void> {
     this.entries = new Map();
+    this.mutationVersion++;
     this.key = slotId ? outboxKey(slotId) : LEGACY_OUTBOX;
     await this.load();
   }
@@ -80,6 +101,7 @@ export class Outbox {
       }
       const arr = JSON.parse(json) as OutboxEntry[];
       this.entries = new Map(arr.map(entry => [entry.event.id, entry]));
+      this.mutationVersion++;
     } catch {
       // A missing, corrupt, or unreadable queue must never break startup — start clean. The
       // encrypted blob can fail to decrypt (e.g. a partial write), and getItem rejects then;
@@ -98,6 +120,7 @@ export class Outbox {
    *  the original send, actively attempting the network, not a queued-offline re-send. */
   async add(event: Event): Promise<void> {
     this.entries.set(event.id, {event, status: 'sending'});
+    this.mutationVersion++;
     await this.persist();
   }
 
@@ -105,6 +128,7 @@ export class Outbox {
     const entry = this.entries.get(id);
     if (entry && entry.status !== status) {
       entry.status = status;
+      this.mutationVersion++;
       await this.persist();
     }
   }
@@ -126,6 +150,7 @@ export class Outbox {
     if (entry && (entry.status !== 'sending' || entry.offline !== offline)) {
       entry.status = 'sending';
       entry.offline = offline;
+      this.mutationVersion++;
       await this.persist();
     }
   }
@@ -156,6 +181,7 @@ export class Outbox {
     if (entry && (entry.status !== 'rejected' || entry.reason !== reason)) {
       entry.status = 'rejected';
       entry.reason = reason;
+      this.mutationVersion++;
       await this.persist();
     }
   }
@@ -163,6 +189,7 @@ export class Outbox {
   /** Drop an entry entirely (confirmed cleanup, or a user-cancelled send). */
   async remove(id: string): Promise<void> {
     if (this.entries.delete(id)) {
+      this.mutationVersion++;
       await this.persist();
     }
   }
@@ -183,17 +210,30 @@ export class Outbox {
     return this.entries.get(id)?.event;
   }
 
-  /** Per-id status snapshot for the UI (sending/failed/rejected indicators). */
+  /** Per-id status snapshot for the UI (sending/failed/rejected indicators). Version-cached (see
+   *  `mutationVersion`): repeated calls with no intervening mutation return the SAME Map instance, so
+   *  a consumer keying re-render on object identity (FeedList's renderItem) doesn't churn on an
+   *  unrelated emit. Callers only ever read the returned Map — never mutate the cached instance. */
   statuses(): Map<string, SendStatus> {
-    return new Map([...this.entries.entries()].map(([id, entry]) => [id, entry.status]));
+    if (this.statusesCache && this.statusesCache.version === this.mutationVersion) {
+      return this.statusesCache.value;
+    }
+    const value = new Map([...this.entries.entries()].map(([id, entry]) => [id, entry.status]));
+    this.statusesCache = {version: this.mutationVersion, value};
+    return value;
   }
 
-  /** Per-id rejection reasons for the UI (only entries the relay rejected with a reason). */
+  /** Per-id rejection reasons for the UI (only entries the relay rejected with a reason).
+   *  Version-cached the same way as statuses(). */
   reasons(): Map<string, string> {
+    if (this.reasonsCache && this.reasonsCache.version === this.mutationVersion) {
+      return this.reasonsCache.value;
+    }
     const out = new Map<string, string>();
     for (const [id, entry] of this.entries) {
       if (entry.reason !== undefined) out.set(id, entry.reason);
     }
+    this.reasonsCache = {version: this.mutationVersion, value: out};
     return out;
   }
 
@@ -202,12 +242,17 @@ export class Outbox {
    * relay/Tor not connected yet), rather than actively in flight over an open publish() call. Render
    * hint only (M7): distinguishes "Queued — connecting…" from "Sending…" in the UI. An id leaves this
    * set the instant it moves to any other status (accepted/confirmed/failed/rejected).
+   * Version-cached the same way as statuses().
    */
   queuedOfflineIds(): ReadonlySet<string> {
+    if (this.queuedOfflineCache && this.queuedOfflineCache.version === this.mutationVersion) {
+      return this.queuedOfflineCache.value;
+    }
     const out = new Set<string>();
     for (const [id, entry] of this.entries) {
       if (entry.status === 'sending' && entry.offline) out.add(id);
     }
+    this.queuedOfflineCache = {version: this.mutationVersion, value: out};
     return out;
   }
 

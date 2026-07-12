@@ -71,6 +71,18 @@ function visibleModalContaining(tree: renderer.ReactTestRenderer, text: string):
   return candidates[0]!;
 }
 
+// P1-1 (UI-freeze A2) made the thread view's `threadNodes` fill via a deferred
+// InteractionManager.runAfterInteractions(setThreadNodes) instead of a synchronous useMemo. Any test
+// that opens a feed post leaves that task pending; if it fires AFTER the test/module has torn down it
+// re-renders MainScreen into useScrollChrome with react-native's Animated already gone and crashes
+// the jest worker. Flush pending interactions inside act() after each test so the deferred update
+// runs while the module is still alive (a harmless no-op when nothing is pending).
+afterEach(async () => {
+  await act(async () => {
+    await new Promise<void>(resolve => setImmediate(resolve));
+  });
+});
+
 describe('openEmbedTarget — stiq:space: public channel token', () => {
   it('opens the channel when its coordinate is already followed', () => {
     const owner = OWNER;

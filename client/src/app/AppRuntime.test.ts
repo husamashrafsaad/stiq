@@ -50,6 +50,7 @@ class TrackingSecureStorage extends InMemorySecureStorage {
   }
 }
 import {InMemoryEventStore, SwappableEventStore, type EventStore} from '../nostr/store';
+import {SqliteEventStore, WARM_CHUNK_ROWS, type SqliteDb} from '../nostr/sqliteStore';
 import {
   putRenderedMedia,
   renderedMediaSize,
@@ -62,6 +63,7 @@ import {resolveScreen} from './route';
 import type {Session} from '../onboarding/enrollment';
 import {Kind} from '../nostr/events';
 import {GroupKind} from '../channels/groups';
+import {ITEM_WARM_CHUNK_ROWS} from '../feed/feed';
 import {encodeGradient} from '../media/gradient';
 import {encodeIdentityHeader, decodeGradientHeader} from '../profile/displayName';
 import {buildIdentityBeacon, encodeProfilePayload, D_IDENTITY_BEACON, D_IDENTITY_PROFILE} from '../profile/identityDoc';
@@ -794,6 +796,35 @@ describe('AppRuntime getSnapshot() version-keyed derived caches', () => {
     runtime.dispose();
   });
 
+  it('moderatorHides is version-cached: a repeated getThread does NOT re-scan reports/mutes, a new report does', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    const authorSK = generateSecretKey();
+    const post = finalizeEvent({kind: Kind.Post, created_at: 900, tags: [], content: 'root'}, authorSK);
+    store.save(post);
+    runtime.getThread(post.id); // warm the version-keyed moderatorHides cache
+
+    // Count only the report(1984)/mute-list(10000) scans moderatorHides performs — buildThread's own
+    // comment(1111)/post(1) queries are intentionally uncached and run every call.
+    const modScans = (spy: jest.SpyInstance) =>
+      spy.mock.calls.filter(([q]) =>
+        (q as {kinds?: number[]})?.kinds?.some(k => k === Kind.Report || k === Kind.MuteList),
+      ).length;
+
+    const spy = jest.spyOn(store, 'query');
+    runtime.getThread(post.id); // same report/mute version → served from cache
+    expect(modScans(spy)).toBe(0);
+    spy.mockRestore();
+
+    // A new moderator report bumps versionOf([Report]) → the cache must invalidate and re-scan.
+    store.save(modAction(post.id, 'hide', 1000));
+    const spy2 = jest.spyOn(store, 'query');
+    runtime.getThread(post.id);
+    expect(modScans(spy2)).toBeGreaterThan(0);
+    spy2.mockRestore();
+    runtime.dispose();
+  });
+
   it('a new kind-30078 roster invalidates the moderator roster (isModerator reflects it)', async () => {
     const store = new InMemoryEventStore();
     const runtime = await enrolledRuntime(store);
@@ -880,6 +911,51 @@ describe('AppRuntime getSnapshot() version-keyed derived caches', () => {
     runtime.dispose();
   });
 
+  // ── B3/P1-4: the scored follow-up pass chunk-warms every visible item's cache entry across
+  //    multiple macrotasks (instead of rebuilding the whole feed in one synchronous shot) ─────────
+  it('chunks the scored item-cache warm across macrotasks and lands an identical, fully-scored feed', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+
+    // More than one item-warm chunk of posts, each with a single upvote, so the scored pass must
+    // span ≥2 chunks and yield a real setTimeout(0) macrotask between them.
+    const authorSK = generateSecretKey();
+    const postCount = ITEM_WARM_CHUNK_ROWS * 2 + 10;
+    const posts = Array.from({length: postCount}, (_, i) =>
+      finalizeEvent({kind: Kind.Post, created_at: 900 + i, tags: [], content: `chunked-post-${i}`}, authorSK),
+    );
+    posts.forEach(p => store.save(p));
+    posts.forEach(p =>
+      store.save(finalizeEvent({kind: Kind.Reaction, created_at: 2000, tags: [['e', p.id]], content: '+'}, generateSecretKey())),
+    );
+
+    // Posts-first: the structural feed lands with every post present but still unscored.
+    const before = runtime.getSnapshot();
+    const beforeIds = before.feed.items.map(i => i.id).sort();
+    expect(beforeIds.length).toBe(postCount);
+    expect(before.feed.items.every(i => i.score === 0)).toBe(true);
+
+    // The scored pass must yield MORE than once (the initial scheduleScorePass timer PLUS at least
+    // one item-warm chunk boundary) to finish a feed this size — proving the item-cache warm is
+    // itself spread across macrotasks, not done in one synchronous shot. Drain in bounded waves of
+    // `runOnlyPendingTimersAsync` (NOT `runAllTimersAsync`, which would also advance the fake clock
+    // far enough to fire the 60s autolock timer and blank the snapshot) — each wave fires only the
+    // macrotasks already due, so a multi-chunk warm needs several waves, one per chunk boundary.
+    const setTimeoutSpy = jest.spyOn(global, 'setTimeout');
+    for (let wave = 0; wave < 10; wave++) {
+      await jest.runOnlyPendingTimersAsync();
+    }
+    expect(setTimeoutSpy.mock.calls.length).toBeGreaterThan(1);
+    setTimeoutSpy.mockRestore();
+
+    // The final feed is byte-identical to what an unchunked build would have produced: same posts,
+    // every one fully scored — the chunking only spread the SAME work across more macrotasks.
+    const after = runtime.getSnapshot();
+    expect(after.feed.items.map(i => i.id).sort()).toEqual(beforeIds);
+    expect(after.feed.items.every(i => i.score === 1)).toBe(true);
+    runtime.dispose();
+  });
+
   // ── #6: scoped invalidation signals — snapshot.storeVersions ─────────────────────────────────────
   // MainScreen's channel/group memos can't key on `feed` (the feed's own version deliberately
   // EXCLUDES LiveChat/LiveActivity/GroupChat — see FEED_STORE_READ_KINDS' doc comment), so these
@@ -938,6 +1014,25 @@ describe('AppRuntime getSnapshot() version-keyed derived caches', () => {
     runtime.handleIncomingEvent(chat2);
     const after2 = runtime.getSnapshot();
     expect(after2.storeVersions.identity).toBe(after.storeVersions.identity);
+    runtime.dispose();
+  });
+
+  it('storeVersions.thread bumps on a new comment (open thread refreshes) but NOT on an unrelated reaction', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    const before = runtime.getSnapshot();
+
+    // A background like (kind-7) is exactly the churn A2 wants an open thread to ignore — the thread
+    // signal MUST stay steady so MainScreen's threadNodes memo does not rebuild on every emit.
+    store.save(finalizeEvent({kind: Kind.Reaction, created_at: 900, tags: [['e', 'x']], content: '+'}, generateSecretKey()));
+    const afterLike = runtime.getSnapshot();
+    expect(afterLike.storeVersions.thread).toBe(before.storeVersions.thread);
+
+    // A new kind-1111 comment IS thread content — the signal must bump so a genuinely new comment on
+    // the open thread still refreshes it.
+    store.save(finalizeEvent({kind: Kind.Comment, created_at: 950, tags: [['E', 'root']], content: 'reply'}, generateSecretKey()));
+    const afterComment = runtime.getSnapshot();
+    expect(afterComment.storeVersions.thread).not.toBe(afterLike.storeVersions.thread);
     runtime.dispose();
   });
 });
@@ -1569,6 +1664,264 @@ describe('AppRuntime.getProfile — memoized per pubkey (render-hot-path cost)',
     await runtime.switchCommunity(communityId(RELAY_A));
     expect(runtime.getProfile(authorPk).posts.map(p => p.content)).toContain('in-A');
     runtime.dispose();
+  });
+});
+
+// ── P1-3/A3: community-switch structural warm (activateWorkspace → warmSwitchKindsChunked) ────────
+// A3 found that switching community/account cold-warmed Post/Comment/Report/MuteList via the
+// UN-chunked warmKind() — one synchronous SELECT + JSON.parse of up to TIMELINE_RETENTION rows PER
+// KIND, landing inside the switch's own emit(). warmSwitchKindsChunked spreads that same work across
+// the SqliteEventStore.warmKindChunked's existing yielding chunks (no new yield idiom), and
+// activateWorkspace now awaits it BEFORE emitting. These two tests cover: (1) a large bucket really
+// does span multiple macrotasks and still lands a correct feed, and (2) a superseding dispose()
+// (mirroring a removeCommunity/removeIdentity teardown) stops the pass BETWEEN kinds instead of
+// warming/emitting against a workspace the runtime no longer owns.
+describe('AppRuntime P1-3/A3 — community-switch structural warm (warmSwitchKindsChunked)', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  /**
+   * Minimal SqliteDb fake covering exactly the SQL surface a cold community-switch warm exercises:
+   * INSERT (seeding), the chunked-warm SELECT (paginated by rowid — same idiom as
+   * sqliteStore.warmChunked.test.ts's ChunkFakeDb), the sync warmKind SELECT, a cold getById
+   * id-lookup, has()'s existence check, and the bootstrap COUNT(*). Everything else (retention-prune
+   * scans, DELETE) falls through to an empty result — this test's fake clock never advances the
+   * retention prune's PRUNE_DELAY_MS=5000, so those statements are never actually hit.
+   */
+  class PrewarmFakeDb implements SqliteDb {
+    private rows = new Map<string, {rowid: number; event: Event}>();
+    private nextRowid = 1;
+    /** One entry (the kind) per chunked-warm SELECT that ran — the chunk-boundary signal below. */
+    chunkSelects: number[] = [];
+
+    execute(sql: string, params: unknown[] = []): {rows: {_array: unknown[]}; rowsAffected: number} {
+      const none = {rows: {_array: [] as unknown[]}, rowsAffected: 0};
+      if (sql.includes('INSERT OR IGNORE')) {
+        const id = params[0] as string;
+        if (!this.rows.has(id)) {
+          this.rows.set(id, {rowid: this.nextRowid++, event: JSON.parse(params[7] as string) as Event});
+        }
+        return {rows: {_array: []}, rowsAffected: 1};
+      }
+      if (sql.includes('SELECT rowid AS r, raw FROM events')) {
+        const [kind, after, limit] = params as [number, number, number];
+        this.chunkSelects.push(kind);
+        const matches = [...this.rows.values()]
+          .filter(r => r.event.kind === kind && r.rowid > after)
+          .sort((a, b) => a.rowid - b.rowid)
+          .slice(0, limit)
+          .map(r => ({r: r.rowid, raw: JSON.stringify(r.event)}));
+        return {rows: {_array: matches}, rowsAffected: 0};
+      }
+      if (sql.includes('SELECT raw FROM events WHERE kind')) {
+        const kind = params[0] as number;
+        const matches = [...this.rows.values()]
+          .filter(r => r.event.kind === kind)
+          .map(r => ({raw: JSON.stringify(r.event)}));
+        return {rows: {_array: matches}, rowsAffected: 0};
+      }
+      if (sql.includes('SELECT raw FROM events WHERE id')) {
+        const row = this.rows.get(params[0] as string);
+        return {rows: {_array: row ? [{raw: JSON.stringify(row.event)}] : []}, rowsAffected: 0};
+      }
+      if (sql.includes('COUNT(*)')) {
+        return {rows: {_array: [{n: this.rows.size}]}, rowsAffected: 0};
+      }
+      if (sql.includes('SELECT 1 FROM events WHERE id')) {
+        return {rows: {_array: this.rows.has(params[0] as string) ? [{}] : []}, rowsAffected: 0};
+      }
+      if (sql.includes('SELECT kind FROM events WHERE id')) {
+        const row = this.rows.get(params[0] as string);
+        return {rows: {_array: row ? [{kind: row.event.kind}] : []}, rowsAffected: 0};
+      }
+      if (sql.startsWith('DELETE FROM events WHERE id')) {
+        const removed = this.rows.delete(params[0] as string);
+        return {rows: {_array: []}, rowsAffected: removed ? 1 : 0};
+      }
+      if (sql.startsWith('DELETE FROM events')) {
+        this.rows.clear();
+        return none;
+      }
+      if (sql.includes('DISTINCT kind')) {
+        const kinds = [...new Set([...this.rows.values()].map(r => r.event.kind))];
+        return {rows: {_array: kinds.map(kind => ({kind}))}, rowsAffected: 0};
+      }
+      return none; // CREATE TABLE/INDEX, retention-prune scans, MAX(created_at), etc.
+    }
+  }
+
+  /** A real enrollment Session bound to `relayUrl` (→ a distinct community id), mirroring the
+   *  multicommunity.test.ts / getProfile-memo helper above. */
+  async function sessionFor(relayUrl: string): Promise<Session> {
+    const {enrollment} = await Enrollment.begin({relayUrl, issuerPublicKey: 'aXNz'}, new MockBlindRsa(), 'STIQ-TEST-0001');
+    const result = await enrollment.complete('stiq:cred-resp:1;AQIDBA==');
+    if (!result.ok) throw new Error('enrollment failed in setup');
+    return result.session;
+  }
+
+  it('spans real macrotasks warming a large Post bucket on a switch, and still lands a correct feed', async () => {
+    const secure = new InMemorySecureStorage();
+    const dbs = new Map<string, PrewarmFakeDb>();
+    const dbFor = (cid: string | null): PrewarmFakeDb => {
+      const key = cid ?? '__none__';
+      let db = dbs.get(key);
+      if (!db) {
+        db = new PrewarmFakeDb();
+        dbs.set(key, db);
+      }
+      return db;
+    };
+    // Every switch opens a FRESH SqliteEventStore over the persisted db (a cold in-RAM mirror, same
+    // as reopening op-sqlite) — never the SAME store instance reused, so switching back to B for real
+    // exercises the cold warm against whatever was seeded into its db in the meantime.
+    const makeStore = async (cid: string | null): Promise<EventStore> => new SqliteEventStore(dbFor(cid));
+    const store = new SwappableEventStore(new SqliteEventStore(dbFor(null)));
+    const runtime = new AppRuntime({
+      secureStorage: secure,
+      store,
+      createStore: makeStore,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+
+    const RELAY_A = `ws://${'f'.repeat(56)}.onion`;
+    const RELAY_B = `ws://${'9'.repeat(56)}.onion`;
+    await runtime.completeEnrollment(await sessionFor(RELAY_A), '1234', '9999');
+    await runtime.submitPin('1234');
+    await runtime.completeEnrollment(await sessionFor(RELAY_B), '1234', ''); // joins B (additive)
+    await runtime.submitPin('1234');
+
+    // Seed B's durable db with a Post bucket spanning multiple WARM_CHUNK_ROWS chunks — the switch's
+    // cold warm must span the SAME chunk boundaries sqliteStore.warmKindChunked itself yields on.
+    const cidB = communityId(RELAY_B);
+    const dbB = dbFor(cidB);
+    const seedStore = new SqliteEventStore(dbB);
+    const postCount = WARM_CHUNK_ROWS * 2 + 5;
+    // Cheap fake posts (no real schnorr signing): the local store write + chunked warm + feed build
+    // exercised here never verify signatures, so signing WARM_CHUNK_ROWS*2+5 events with
+    // finalizeEvent would only add ~seconds of pointless crypto to a work-spreading test. A unique id
+    // and a placeholder sig are all the warm/feed path reads.
+    const authorPk = 'a'.repeat(64);
+    for (let i = 0; i < postCount; i++) {
+      seedStore.save({
+        id: `post-b-${i.toString().padStart(5, '0')}`,
+        pubkey: authorPk,
+        created_at: 900 + i,
+        kind: Kind.Post,
+        tags: [],
+        content: `chunked-b-${i}`,
+        sig: '0'.repeat(128),
+      } as Event);
+    }
+
+    await runtime.switchCommunity(communityId(RELAY_A)); // away from B first
+
+    let settled = false;
+    const switchPromise = runtime.switchCommunity(cidB).finally(() => {
+      settled = true;
+    });
+    // Drain in bounded waves of a precise 1ms advance (NOT `runOnlyPendingTimersAsync`, which
+    // exhausts the ENTIRE currently-pending timer queue regardless of a timer's delay — it would
+    // also fire the far-future 60s autolock timer armed by unlock() and blank the snapshot; a plain
+    // `advanceTimersByTimeAsync(0)` doesn't reliably re-arm for a chain that reschedules its OWN next
+    // 0ms timer from inside the callback it just ran). A small, bounded, non-zero advance per wave
+    // drains exactly the switch's own chunk-boundary `setTimeout(0)`s one at a time, and 30 waves of
+    // 1ms each stays microseconds away from the 60_000ms autolock timer.
+    for (let wave = 0; wave < 30 && !settled; wave++) {
+      await jest.advanceTimersByTimeAsync(1);
+    }
+    await switchPromise;
+
+    // The seeded Post bucket needed MORE than one chunked-warm SELECT — proving the switch's
+    // structural warm actually spanned multiple yielding macrotasks, not one synchronous shot.
+    const postChunkSelects = dbB.chunkSelects.filter(k => k === Kind.Post);
+    expect(postChunkSelects.length).toBeGreaterThan(1);
+
+    // The switch still lands a correct, fully-populated feed once the chunked warm completes — this
+    // is work-spreading, not a logic change.
+    const after = runtime.getSnapshot();
+    expect(after.feed.items.some(i => i.content === `chunked-b-${postCount - 1}`)).toBe(true);
+    runtime.dispose();
+    // Heavier integration test (two real enrollments + a multi-chunk warm drain) — give it headroom
+    // over jest's 5s default so full-suite CPU contention can't flake it.
+  }, 20000);
+
+  it('a superseding dispose() cancels an in-flight structural warm before it reaches a later kind', async () => {
+    const secure = new InMemorySecureStorage();
+    const dbs = new Map<string, EventStore>();
+    const warmCalls: number[] = [];
+    const gates = new Map<number, () => void>();
+    /** Wrap `inner` so warmKindChunked never auto-resolves — it records the kind it was asked to
+     *  warm and parks a resolver the test controls, so a switch can be frozen mid-loop to prove the
+     *  generation guard stops it before it reaches a LATER PREWARM_KINDS entry. */
+    const pausable = (inner: EventStore): EventStore => {
+      const target = inner as unknown as Record<string, unknown>;
+      return new Proxy(target, {
+        get(obj, prop, receiver) {
+          if (prop === 'warmKindChunked') {
+            return (kind: number) =>
+              new Promise<void>(resolve => {
+                warmCalls.push(kind);
+                gates.set(kind, resolve);
+              });
+          }
+          const v = Reflect.get(obj, prop, receiver);
+          return typeof v === 'function' ? v.bind(obj) : v;
+        },
+      }) as unknown as EventStore;
+    };
+
+    const RELAY_A = `ws://${'1'.repeat(56)}.onion`;
+    const RELAY_B = `ws://${'2'.repeat(56)}.onion`;
+    const cidB = communityId(RELAY_B);
+    // Only B's store is pausable — A's stays plain (immediate no-op warm), so the SETUP switches
+    // (enroll A, join B, switch back to A) complete normally and only the switch INTO B under test
+    // gets stuck.
+    const makeStore = async (cid: string | null): Promise<EventStore> => {
+      const key = cid ?? '__none__';
+      let s = dbs.get(key);
+      if (!s) {
+        s = key === cidB ? pausable(new InMemoryEventStore()) : new InMemoryEventStore();
+        dbs.set(key, s);
+      }
+      return s;
+    };
+    const store = new SwappableEventStore(new InMemoryEventStore());
+    const runtime = new AppRuntime({
+      secureStorage: secure,
+      store,
+      createStore: makeStore,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await sessionFor(RELAY_A), '1234', '9999');
+    await runtime.submitPin('1234');
+    await runtime.completeEnrollment(await sessionFor(RELAY_B), '1234', '');
+    await runtime.submitPin('1234');
+    await runtime.switchCommunity(communityId(RELAY_A));
+    warmCalls.length = 0; // ignore anything warmed by the setup switches above
+
+    const switchPromise = runtime.switchCommunity(cidB);
+    // Let the switch progress up to its first warmKindChunked call — a plain microtask chain (no
+    // timer is scheduled until warmKindChunked itself would yield one, which this fake never does).
+    for (let i = 0; i < 500 && warmCalls.length === 0; i++) await Promise.resolve();
+    expect(warmCalls.length).toBe(1); // exactly the FIRST PREWARM_KINDS entry — stuck there, unresolved
+
+    // Supersede mid-warm: dispose() bumps `_switchWarmGen`, exactly like a
+    // removeCommunity/removeIdentity teardown's direct clearSwitchCaches()+emit branch would.
+    runtime.dispose();
+    // Let the "in-flight SQL call" resolve AFTER the supersede (mirrors a real query already
+    // dispatched to op-sqlite completing after the JS-side generation has already moved on).
+    gates.get(warmCalls[0]!)?.();
+    for (let i = 0; i < 500; i++) await Promise.resolve();
+    await switchPromise.catch(() => {});
+
+    // The loop must have stopped BETWEEN kinds: it never asked to warm a second PREWARM_KINDS entry.
+    expect(warmCalls.length).toBe(1);
   });
 });
 
@@ -2243,7 +2596,7 @@ describe('AppRuntime M2 — low-water background refill after a blind spend', ()
       store: new InMemoryEventStore(),
       hash: identityHash,
       autoLockMs: 60_000,
-      publish: async (e: Event) => ({accepted: true, message: 'ok'}),
+      publish: async () => ({accepted: true, message: 'ok'}),
       drawTokensNow: () => {
         drawNowCalls++;
         return refillGate();

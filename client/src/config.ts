@@ -108,7 +108,7 @@ export const APK_UPDATES = false as boolean;
  * (nostr/nativeVerify.ts), so flipping this can never brick ingest — but it must NOT be flipped
  * until the native module has passed on-device validation (accept/reject parity vs verifyEvent).
  */
-export const NATIVE_SCHNORR_VERIFY = false as boolean;
+export const NATIVE_SCHNORR_VERIFY = true as boolean;
 
 /**
  * T10 — Tor-tuned negentropy sync: higher initiator branching factor (SYNC_TOR_BUCKETS) + larger
@@ -194,6 +194,18 @@ export const OLDER_PAGE_LIMIT = 50;
  * set it false and only offer open NIP-53 channels.
  */
 export const RELAY_SUPPORTS_NIP29 = true as boolean;
+
+/**
+ * P2-4 — dev/diagnostic long-task watchdog threshold, in ms (UI_FREEZE_DIAGNOSIS_ONDEVICE_
+ * 2026-07-12.md §4/§6). `0` = OFF: `installLongTaskWatchdog()` (`dev/longTaskWatchdog.ts`) reads
+ * this flag and returns without starting a timer, so a shipped build pays nothing. Any positive
+ * value is the blocked-ms threshold above which a JS-thread stall gets logged via
+ * `global.nativeLoggingHook` (falls back to `console.warn`) with a `[STIQ-LONGTASK]` marker — set
+ * it to e.g. 120 on-device to catch >120ms stalls and name which of A1/A2/A3/B1/B2/B3 (see the
+ * diagnosis doc) actually dominates before committing to the larger P1 refactors. Flip back to 0
+ * before shipping.
+ */
+export const LONGTASK_WATCHDOG_MS = 0 as number;
 
 /**
  * Hard invariant: the client never opens a clearnet connection to the relay.

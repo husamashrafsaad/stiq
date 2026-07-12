@@ -112,7 +112,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 
 /** Narrow interface used to detect whether a store supports per-kind version counters. */
 type StoreWithVersion = {versionOf(kinds: readonly number[]): number};
-import {buildFeed, clearItemCache, toFeedItem, type Feed, type FeedItem} from '../feed/feed';
+import {buildFeed, clearItemCache, toFeedItem, warmScoredItemsChunked, type Feed, type FeedItem} from '../feed/feed';
 import {publishPost, publishArticle, buildPost, buildArticle, type Signer} from '../feed/compose';
 import {MediaSettingsStore} from '../media/mediaSettings';
 import {TorSettingsStore, type TorConnectionPrefs} from '../tor/torSettings';
@@ -342,7 +342,7 @@ import {
 } from '../moderation/advisory';
 import {bannedAuthors, bannedMembers, type BannedMember} from '../moderation/bans';
 import {pendingReports, type PendingReport} from '../moderation/queue';
-import {moderatorHides, isModeratorHidden, moderatorMutedAuthors} from '../moderation/filter';
+import {moderatorHides, isModeratorHidden, moderatorMutedAuthors, type ModeratorHides} from '../moderation/filter';
 import {buildModLog, type ModLogEntry, type SpaceAutoContext} from '../moderation/modlog';
 import {moderationOverlay, type ModerationOverlay} from '../moderation/modActions';
 import {buildMuteList, blockedPubkeys, ownerReportedIds, channelOwnerOf} from '../moderation/ownerComments';
@@ -596,6 +596,11 @@ export interface AppSnapshot {
     /** Bumps on any learned identity change — own (name/gradient edits, cross-device adoption) or
      *  a peer's (post/DM/beacon-learned name or gradient). */
     identity: number;
+    /** Bumps on anything the open post/thread view reads (comments/posts + moderation reports/mutes)
+     *  or a local device-only author mute — the scoped signal MainScreen's threadNodes memo keys on
+     *  instead of `feed`, so an open thread rebuilds only on a real thread change (A2). Optional so a
+     *  static fallback snapshot (App.tsx's pre-init default) needn't supply it; the runtime always does. */
+    thread?: number;
   };
   /** Count of unread derived notifications — the number on the bell's badge (0 = no badge). */
   notifUnreadCount: number;
@@ -692,6 +697,11 @@ export class AppRuntime {
    * `pendingPosts` for auto-recovery. In-memory only: rebuilt from `pendingPosts` on cold load /
    * switch-back; cleared on a workspace switch (clearSwitchCaches) + dispose. */
   private readonly awaitingSign = new Map<string, 'sending' | 'failed'>();
+  /** Monotonic counter bumped on every `awaitingSign` mutation (set/delete/clear) — lets
+   *  sendStatusSnapshot() cache its merged Map alongside outbox.version() and skip a rebuild when
+   *  neither has changed (P2-2 / C2: restores React.memo on feed cells by keeping the snapshot's
+   *  object identity stable across emits that touch neither the outbox nor a compose placeholder). */
+  private _awaitingSignVersion = 0;
   /** Durable recovery queue of token-exhausted POST compose intents (see post() / signPostPlaceholder).
    *  Each entry carries its placeholder `id` + the raw compose params + the ACTIVE (cid, slotId) at
    *  compose time. drainPendingPosts() re-signs ONLY intents whose captured pair still matches the
@@ -956,6 +966,26 @@ export class AppRuntime {
   private _feedScored = false;
   private _scorePassScheduled = false;
   private _scorePassTimer: ReturnType<typeof setTimeout> | undefined;
+  /**
+   * Generation counter for the score pass (P1-4/B3). Captured by scheduleScorePass() when a pass
+   * starts; bumped by clearSwitchCaches() and dispose() so an in-flight reaction-bucket warm or
+   * chunked item-cache warm (warmScoredFeedChunked) notices it's been superseded — by a community
+   * switch or teardown — and stops before flipping `_feedScored`/emitting against a workspace it no
+   * longer owns.
+   */
+  private _scorePassGen = 0;
+
+  /**
+   * Generation counter for the community-switch structural warm (P1-3/A3). Captured by
+   * activateWorkspace() right after it calls clearSwitchCaches() (which bumps this, same as
+   * `_scorePassGen`); checked by warmSwitchKindsChunked() before every kind AND by activateWorkspace
+   * itself before its final emit, so a superseding community switch or a removeCommunity/
+   * removeIdentity teardown (whose "nothing left" branch calls clearSwitchCaches() directly,
+   * bypassing activateWorkspace's `switching` re-entrancy guard) stops an in-flight PREWARM_KINDS
+   * chunk-warm before it touches or emits against a workspace it no longer owns. Bumped alongside
+   * `_scorePassGen` at both its choke points (clearSwitchCaches(), dispose()) for the same reason.
+   */
+  private _switchWarmGen = 0;
 
   // ── Snapshot-scoped derived-value caches (findings #10/#11/#12/#13) ────────────────────────────
   // getSnapshot() ran ~6-8 full-bucket store scans per emit (moderator roster, overlay, banned set,
@@ -969,6 +999,11 @@ export class AppRuntime {
   private _rosterCache: {ver: number; org: string | undefined; npubs: readonly string[]} | undefined;
   /** moderationOverlay() — keyed on versionOf([Report]) + roster identity. */
   private _overlayCache: {ver: number; modKey: string; overlay: ModerationOverlay} | undefined;
+  /** moderatorHides() — the roster-global hide context (kind-1984 reports + kind-10000 mutes),
+   *  keyed on versionOf([Report, MuteList]) + roster identity. Mirrors _overlayCache; the thread
+   *  view rebuilds each open, so this collapses the two full report/mute scans to a hit whenever no
+   *  new report/mute-list event has arrived. */
+  private _hidesCache: {ver: number; modKey: string; hides: ModeratorHides} | undefined;
   /** Locked/pinned id arrays derived from the overlay — stable identity while the overlay is unchanged. */
   private _overlayIdCache: {overlay: ModerationOverlay | undefined; locked: string[]; pinned: string[]} | undefined;
   /** bannedAuthors() key-set — keyed on versionOf([Report]) + roster identity. */
@@ -1124,6 +1159,22 @@ export class AppRuntime {
     Kind.Report,
     Kind.MuteList,
     Kind.AppData,
+  ];
+
+  /**
+   * Kinds the open post/thread view depends on (#6): the comment representations buildThread reads
+   * — kind-1111 comments and kind-1 hybrid 'stiq-comment' notes (Post bucket) — PLUS the moderation
+   * kinds moderatedThread hides on (report/mute-list). Shared with the snapshot's
+   * storeVersions.thread so MainScreen's threadNodes memo keys on the EXACT signal the thread build
+   * actually reads, instead of `feed` (which churns on every reaction/DM/read-state emit — A2). A
+   * post/comment/report/mute-list write on the open thread bumps it; unrelated firehose churn (likes,
+   * DMs, read-state, profiles) does not, so an open thread stops rebuilding on every background emit.
+   */
+  private static readonly THREAD_VIEW_KINDS: readonly number[] = [
+    Kind.Post,
+    Kind.Comment,
+    Kind.Report,
+    Kind.MuteList,
   ];
 
   /**
@@ -2692,6 +2743,7 @@ export class AppRuntime {
       // fresh exhaustion, so removing-first stays durable-on-failure. (hardening: retry double-post)
       this.removeRecoveryIntent(eventId);
       this.awaitingSign.set(eventId, 'sending');
+      this._awaitingSignVersion++;
       this.emit();
       try {
         await this.signPostPlaceholder(intent);
@@ -2778,6 +2830,21 @@ export class AppRuntime {
     const overlay = moderationOverlay(this.deps.store, moderators);
     if (ver !== undefined) this._overlayCache = {ver, modKey, overlay};
     return overlay;
+  }
+
+  /** Version-cached moderator-global hide context (kind-1984 reports + kind-10000 mute lists).
+   * Keyed on versionOf([Report, MuteList]) + roster identity (the roster gates which reports and
+   * mute lists count) — exactly mirroring cachedOverlay. moderatorHides runs two full store scans
+   * (reports + mute lists), so caching it keeps the open thread from re-scanning on every rebuild;
+   * a genuinely new report or mute-list event bumps the version and invalidates it. */
+  private cachedModeratorHides(moderators: readonly string[]): ModeratorHides {
+    const ver = this.storeVersionOf([Kind.Report, Kind.MuteList]);
+    const modKey = this.moderatorsKeyOf(moderators);
+    const c = this._hidesCache;
+    if (ver !== undefined && c && c.ver === ver && c.modKey === modKey) return c.hides;
+    const hides = moderatorHides(this.deps.store, moderators);
+    if (ver !== undefined) this._hidesCache = {ver, modKey, hides};
+    return hides;
   }
 
   /** Version-cached banned-author key set (kind-1984 ban/unban). Keyed on versionOf([Report]) +
@@ -2961,6 +3028,7 @@ export class AppRuntime {
         channels: this.storeVersionOf(AppRuntime.CHANNEL_VIEW_KINDS) ?? 0,
         groups: this.storeVersionOf(AppRuntime.GROUP_VIEW_KINDS) ?? 0,
         identity: this._identityVersion,
+        thread: (this.storeVersionOf(AppRuntime.THREAD_VIEW_KINDS) ?? 0) + this._mutedVersion,
       },
       notifUnreadCount: this.enrolled ? this.deriveNotifications().reduce((n, it) => n + (it.read ? 0 : 1), 0) : 0,
       syncing: this.relaySyncing(),
@@ -3012,6 +3080,7 @@ export class AppRuntime {
         channels: this.storeVersionOf(AppRuntime.CHANNEL_VIEW_KINDS) ?? 0,
         groups: this.storeVersionOf(AppRuntime.GROUP_VIEW_KINDS) ?? 0,
         identity: this._identityVersion,
+        thread: (this.storeVersionOf(AppRuntime.THREAD_VIEW_KINDS) ?? 0) + this._mutedVersion,
       },
       // Cheap idle snapshot: skip the store-touching derive entirely (matches isModerator/feed/etc.
       // above) — the real build on unlock/deferred-heavy-lift recomputes the true value immediately.
@@ -3096,15 +3165,18 @@ export class AppRuntime {
   }
 
   /**
-   * Queue the posts-first scored follow-up (A2): on the next macrotask, mark scoring live, drop the
-   * unscored feed cache, and re-emit so the next getSnapshot rebuilds the feed WITH kind-7 reaction
-   * scores. Idempotent while pending; after it fires every build is fully scored. If it fires while
-   * the app is locked/deferred, the emit yields a cheap idle snapshot (harmless) and the eventual
+   * Queue the posts-first scored follow-up (A2): on the next macrotask, chunk-warm the reaction
+   * bucket AND every visible item's SCORED `_itemCache` entry (B3/P1-4), THEN mark scoring live,
+   * drop the unscored feed cache, and re-emit so the next getSnapshot rebuilds the feed WITH kind-7
+   * reaction scores — cheaply, since every item's cache entry is already warm. Idempotent while
+   * pending; after it fires every build is fully scored. If it fires while the app is
+   * locked/deferred, the emit yields a cheap idle snapshot (harmless) and the eventual
    * unlock/defer-lift build is fully scored — no unscored feed is ever shown to the user.
    */
   private scheduleScorePass(): void {
     if (this._scorePassScheduled) return;
     this._scorePassScheduled = true;
+    const gen = this._scorePassGen;
     this._scorePassTimer = setTimeout(() => {
       this._scorePassTimer = undefined;
       // Chunk-warm the kind-7 reaction bucket BEFORE flipping to the scored build. Without this, the
@@ -3114,15 +3186,54 @@ export class AppRuntime {
       // parses ~WARM_CHUNK_ROWS per macrotask and yields between chunks, so taps keep running; the
       // scored emit then finds the bucket already in RAM. Best-effort: on any failure (or a store
       // without warmKindChunked) the finally still runs the pass and the sync warm pays as before.
-      void this.warmReactionBucketChunked().finally(() => {
-        this._scorePassScheduled = false;
-        this._feedScored = true;
-        this._feedCache = undefined; // force a scored rebuild on the next getSnapshot
-        this.emit();
-      });
+      void this.warmReactionBucketChunked()
+        // B3/P1-4: the SQL warm above was chunked but the CONSUMING rebuild wasn't — the scored
+        // emit's buildFeed() still ran toFeedItem() for every visible post in one synchronous shot.
+        // Chunk-warm the scored `_itemCache` entries too (same setTimeout(0) yield idiom), so by the
+        // time we flip _feedScored/emit below, the real rebuild is all cache hits.
+        .then(() => this.warmScoredFeedChunked(gen))
+        .finally(() => {
+          this._scorePassScheduled = false;
+          if (this._scorePassGen !== gen) return; // superseded by a switch/dispose mid-warm
+          this._feedScored = true;
+          this._feedCache = undefined; // force a scored rebuild on the next getSnapshot
+          this.emit();
+        });
     }, 0);
     // Don't let the off-critical-path scored pass keep the process alive (mirrors scheduleRetentionPrune).
     (this._scorePassTimer as unknown as {unref?: () => void}).unref?.();
+  }
+
+  /**
+   * B3/P1-4: pre-warm the SCORED `_itemCache` entry for every currently visible post in chunks
+   * across multiple macrotasks, using the SAME moderators/overlay/autoCfg the eventual scored
+   * `buildFeed()` will use (moderatorNpubs/cachedOverlay/autoModKeyFor — the same helpers the public
+   * feed build path already calls), so a warmed entry and the live rebuild's entry key identically.
+   * This is pure work-spreading: it changes nothing about the eventual feed, only WHEN each item's
+   * `toFeedItem()` cost is paid. Best-effort — any failure just means the following scored build
+   * pays for whatever wasn't warmed, exactly as before this fix. `gen` is the `_scorePassGen`
+   * scheduleScorePass() captured when this pass started; passed through as the chunk loop's
+   * continue-guard so a mid-warm community switch or dispose() stops it early.
+   */
+  private async warmScoredFeedChunked(gen: number): Promise<void> {
+    try {
+      const moderators = this.moderatorNpubs();
+      const overlay = this.cachedOverlay(moderators);
+      const {autoCfg} = this.autoModKeyFor(moderators);
+      await warmScoredItemsChunked(
+        this.deps.store,
+        moderators,
+        this.myPubkey,
+        this.displayNames,
+        this.gradients,
+        overlay,
+        autoCfg,
+        this._ownPostOrder,
+        () => this._scorePassGen === gen,
+      );
+    } catch {
+      // best-effort — the scored build's own per-item cache-miss path still produces correct items
+    }
   }
 
   /**
@@ -3139,6 +3250,43 @@ export class AppRuntime {
       await store.warmKindChunked?.(Kind.Reaction);
     } catch {
       // best-effort — the scored build's own sync warm still produces a correct bucket
+    }
+  }
+
+  /**
+   * P1-3/A3: chunk-warm every PREWARM_KINDS bucket (Post/Comment/Report/MuteList/… — everything the
+   * switch's first, posts-first `buildFeed()` cold-warms) on the JUST-SWAPPED-IN store, so
+   * activateWorkspace's REBUILD phase never pays the un-chunked `warmKind()`'s single-macrotask
+   * SELECT + JSON.parse of up to TIMELINE_RETENTION rows PER KIND inside its final emit(). Reuses
+   * the exact SqliteEventStore.warmKindChunked (via the SwappableEventStore passthrough) that
+   * already chunk-warms the reaction bucket for the scored pass (warmReactionBucketChunked) — this
+   * just calls it once per structural kind, sequentially. No extra yield is inserted BETWEEN kinds
+   * (that would be a new idiom): warmKindChunked already yields a real `setTimeout(0)` macrotask
+   * between every {@link WARM_CHUNK_ROWS} chunk WITHIN a kind, which is where the real cost lives —
+   * a kind small enough to resolve in one chunk is cheap enough that skipping straight to the next
+   * kind costs nothing. Best-effort and side-effect-free on failure: kind-7 reactions are
+   * deliberately excluded (PREWARM_KINDS), same as the locked-screen pre-warm — the posts-first
+   * build never touches that bucket, so warming it here would be wasted work.
+   *
+   * `gen` is the `_switchWarmGen` activateWorkspace captured right after clearSwitchCaches() (which
+   * bumps it). Checked before every kind so a superseding community switch or a
+   * removeCommunity/removeIdentity teardown aborts this pass before it touches a store — or, back
+   * in activateWorkspace, emits — a workspace it no longer owns. On a store without warmKindChunked
+   * (in-memory/jest, or a plain non-swappable EventStore) each call resolves immediately (same as
+   * warmReactionBucketChunked), so this whole pass is a same-microtask no-op — it never inserts a
+   * macrotask delay into a switch that has nothing to chunk-warm.
+   */
+  private async warmSwitchKindsChunked(gen: number): Promise<void> {
+    const store = this.deps.store as EventStore & {
+      warmKindChunked?: (kind: number, chunkRows?: number) => Promise<void>;
+    };
+    for (const k of AppRuntime.PREWARM_KINDS) {
+      if (this._switchWarmGen !== gen) return; // superseded — never touch a store we no longer own
+      try {
+        await store.warmKindChunked?.(k);
+      } catch {
+        // best-effort — the eventual build's own sync warmKind still produces a correct bucket
+      }
     }
   }
 
@@ -3526,7 +3674,7 @@ export class AppRuntime {
    */
   private moderatedThread(rootId: string): {visible: CommentNode[]; hidden: CommentNode[]} {
     const tree = buildThread(this.deps.store, rootId);
-    const modHides = moderatorHides(this.deps.store, this.moderatorNpubs());
+    const modHides = this.cachedModeratorHides(this.moderatorNpubs());
     return partitionThread(tree, ev => isModeratorHidden(ev, modHides) || isUnattributedBlindPost(ev));
   }
 
@@ -3909,7 +4057,10 @@ export class AppRuntime {
     const c = this._scoreCache;
     if (ver !== undefined && c && c.ver === ver) return c.byTarget;
     const byTarget = new Map<string, Event[]>();
-    for (const r of this.deps.store.query({kinds: [Kind.Reaction]})) {
+    // unordered: bucketed into a target→reactions Map below; scoreReactions/myVoteFor pick the
+    // latest per voter by created_at COMPARISON, not by array position (P0-3/C1), so this bucket
+    // — up to REACTION_RETENTION=8000 — never needs the O(n log n) DESC sort.
+    for (const r of this.deps.store.query({kinds: [Kind.Reaction], unordered: true})) {
       const target = reactionTarget(r);
       if (!target) continue;
       const bucket = byTarget.get(target);
@@ -4052,10 +4203,11 @@ export class AppRuntime {
    */
   private ideaCountFor(pubkey: string): number {
     let count = 0;
-    for (const c of this.deps.store.query({kinds: [Kind.Comment]})) {
+    // unordered: a plain commutative count++ over both buckets — result can't depend on scan order.
+    for (const c of this.deps.store.query({kinds: [Kind.Comment], unordered: true})) {
       if (resolveAuthorPubkey(c) === pubkey) count++;
     }
-    for (const p of this.deps.store.query({kinds: [Kind.Post]})) {
+    for (const p of this.deps.store.query({kinds: [Kind.Post], unordered: true})) {
       if (isStiqComment(p) && resolveAuthorPubkey(p) === pubkey) count++;
     }
     return count;
@@ -5607,6 +5759,9 @@ export class AppRuntime {
   private async activateWorkspace(cid: string, slotId: string | undefined): Promise<void> {
     if (this.switching) return; // ignore re-entrant switches (e.g. a double-tap in the switcher)
     this.switching = true;
+    // Captured right after clearSwitchCaches() bumps `_switchWarmGen` below — see its doc comment.
+    // Declared outside the try so the post-try emit guard (bottom of this method) can still read it.
+    let switchWarmGen = this._switchWarmGen;
     try {
       // 1. FREEZE — close the live relay first, then FLUSH the outgoing DM echoes/reactions + negative
       // cache (force the debounced writes out before we swap the active-slot storage keys underneath).
@@ -5631,6 +5786,7 @@ export class AppRuntime {
       this.activeCid = cid;
       this.rebuildIdentity();
       this.clearSwitchCaches();
+      switchWarmGen = this._switchWarmGen; // the bump clearSwitchCaches() just made
       await this.swapActiveStore();
 
       // 3. REBUILD — hydrate the new workspace exactly as a cold start would, then rebuild the inbox.
@@ -5641,10 +5797,18 @@ export class AppRuntime {
         this._inboxReady = this.refreshInbox();
         void this._inboxReady;
       }
+      // P1-3/A3: chunk-warm the new store's structural buckets (PREWARM_KINDS) BEFORE the switch's
+      // first emit, spread across yielding macrotasks (warmSwitchKindsChunked). Without this, the
+      // first post-switch getSnapshot() → buildFeed() cold-warmed Post/Comment/Report/MuteList via
+      // the un-chunked warmKind(): a single synchronous SELECT + JSON.parse of up to
+      // TIMELINE_RETENTION rows PER KIND, landing inside the emit() below.
+      await this.warmSwitchKindsChunked(switchWarmGen);
     } finally {
       this.switching = false;
     }
-    this.emit();
+    // Skip the emit if a newer switch or a teardown superseded us mid-warm (see _switchWarmGen) —
+    // that supersedeing path already emitted its own, more current state; ours would be stale.
+    if (this._switchWarmGen === switchWarmGen) this.emit();
   }
 
   /**
@@ -5666,11 +5830,19 @@ export class AppRuntime {
       clearTimeout(this._scorePassTimer);
       this._scorePassTimer = undefined;
     }
+    // Bump the generation so an in-flight reaction-bucket warm or chunked item-cache warm
+    // (warmScoredFeedChunked) from the OUTGOING community notices it's stale on its next continue
+    // check and stops — it must never flip _feedScored/emit against the store just swapped in above.
+    this._scorePassGen++;
+    // P1-3/A3: same bump, same reason — stop an in-flight community-switch structural warm
+    // (warmSwitchKindsChunked) from an OUTGOING switch too; see _switchWarmGen's doc comment.
+    this._switchWarmGen++;
     // Snapshot-scoped derived-value caches (findings #10/#11/#12/#13). The SwappableEventStore's
     // version base advances on swap so version keys can never collide across communities, but we drop
     // these anyway so no stale object survives the switch (matching _feedCache/_channelsCache).
     this._rosterCache = undefined;
     this._overlayCache = undefined;
+    this._hidesCache = undefined;
     this._overlayIdCache = undefined;
     this._bannedCache = undefined;
     this._limitsCache = undefined;
@@ -6777,13 +6949,43 @@ export class AppRuntime {
     const placeholder: Event = {...unsigned, id, pubkey: this.myPubkey ?? '', sig: ''};
     this.deps.store.save(placeholder);
     this.awaitingSign.set(id, status);
-    this.emit();
+    this._awaitingSignVersion++;
+    // Save + awaitingSign ran synchronously, so getSnapshot() ALREADY reflects the write — but the
+    // getSnapshot→buildFeed rebuild that an emit triggers is heavy (full reaction/post/comment scan +
+    // per-post work across the whole feed). On the old architecture render shares the JS thread with
+    // touch dispatch, so running it synchronously here freezes the tap (UI-freeze A1). Defer it to the
+    // next macrotask instead: the tap returns immediately and the optimistic highlight lands one frame
+    // later. See scheduleOptimisticEmit.
+    this.scheduleOptimisticEmit();
+  }
+
+  /** Pending next-macrotask emit for the optimistic-write placeholder path; cleared on dispose. */
+  private _placeholderEmitTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /**
+   * Emit on the NEXT macrotask instead of synchronously — used by renderPlaceholder so a user's
+   * optimistic write (vote/comment/post) never runs its full feed rebuild on the touch handler
+   * (UI-freeze A1). Uses the same setTimeout(0) yield idiom as scheduleScorePass/warmKindChunked
+   * (AppRuntime does not import react-native, so InteractionManager isn't available here). This is
+   * NOT the throttled/scroll-parked relay path (emitDeferred): a user's own write must always land
+   * promptly, so it is a plain one-tick coalesce — a burst of rapid placeholders folds into one
+   * rebuild. Idempotent while a flush is already pending.
+   */
+  private scheduleOptimisticEmit(): void {
+    if (this._placeholderEmitTimer !== undefined) return;
+    this._placeholderEmitTimer = setTimeout(() => {
+      this._placeholderEmitTimer = undefined;
+      this.emit();
+    }, 0);
+    // Don't let this off-tap emit keep the process alive (mirrors scheduleScorePass).
+    (this._placeholderEmitTimer as unknown as {unref?: () => void}).unref?.();
   }
 
   /** Drop an optimistic placeholder: remove the rendered event + its send indicator (caller emits). */
   private discardPlaceholder(id: string): void {
     this.deps.store.remove?.(id);
     this.awaitingSign.delete(id);
+    this._awaitingSignVersion++;
   }
 
   /** Remove a post recovery intent from the in-memory queue by placeholder id (no persist). */
@@ -6802,14 +7004,31 @@ export class AppRuntime {
   private clearComposePlaceholders(): void {
     for (const id of this.awaitingSign.keys()) this.deps.store.remove?.(id);
     this.awaitingSign.clear();
+    this._awaitingSignVersion++;
     this.pendingPosts.length = 0;
   }
 
-  /** Outbox send statuses merged with the optimistic compose placeholders' (see awaitingSign), for
-   *  the snapshot's `sendStatus`. outbox.statuses() returns a fresh map, so mutating it is safe. */
+  /** Cached merge of the last sendStatusSnapshot() build, keyed on the (outbox, awaitingSign)
+   *  mutation-version pair it was built from — see sendStatusSnapshot(). */
+  private _sendStatusCache: {outboxVersion: number; awaitingSignVersion: number; value: Map<string, SendStatus>} | undefined;
+
+  /**
+   * Outbox send statuses merged with the optimistic compose placeholders' (see awaitingSign), for
+   * the snapshot's `sendStatus`. outbox.statuses() is now version-cached and SHARED (P2-2 / C2), so
+   * it must never be mutated here; this builds its own copy, but ONLY when either the outbox or
+   * awaitingSign has actually mutated since the last call — otherwise it returns the same Map
+   * instance as last time, so an unrelated emit doesn't change `sendStatus`'s identity and defeat
+   * FeedList's `React.memo`'d cells.
+   */
   private sendStatusSnapshot(): Map<string, SendStatus> {
-    const statuses = this.outbox.statuses();
+    const outboxVersion = this.outbox.version();
+    const cached = this._sendStatusCache;
+    if (cached && cached.outboxVersion === outboxVersion && cached.awaitingSignVersion === this._awaitingSignVersion) {
+      return cached.value;
+    }
+    const statuses = new Map(this.outbox.statuses());
     for (const [id, st] of this.awaitingSign) statuses.set(id, st);
+    this._sendStatusCache = {outboxVersion, awaitingSignVersion: this._awaitingSignVersion, value: statuses};
     return statuses;
   }
 
@@ -6948,6 +7167,7 @@ export class AppRuntime {
         // recovery (drainPendingPosts, called on reconnect / drawTokens / pull-to-refresh). The post
         // is NEVER lost — it's rendered, has a Retry, and its raw body is persisted per-account.
         this.awaitingSign.set(intent.id, 'failed');
+        this._awaitingSignVersion++;
         if (!this.pendingPosts.some(p => p.id === intent.id)) this.pendingPosts.push(intent);
         this.emit();
         await this.persistPendingCompose();
@@ -6988,6 +7208,7 @@ export class AppRuntime {
         continue;
       }
       this.awaitingSign.set(intent.id, 'sending'); // flip the failed placeholder back to 'sending'
+      this._awaitingSignVersion++;
       this.emit();
       try {
         await this.signPostPlaceholder(intent);
@@ -7083,20 +7304,17 @@ export class AppRuntime {
     if (!this.identity) {
       return;
     }
-    // Tapping the same direction again retracts the vote (NIP-25 latest-reaction-wins).
-    // Narrow the reaction bucket to only reactions targeting this post so we scan the minimum
-    // number of events. We cannot filter by author in the query (no author-indexed path for
-    // Kind.Reaction in the EventStore interface), but filtering by reactionTarget first reduces
-    // the myVoteFor scan from O(all reactions) to O(reactions on this post) — typically O(1-10).
-    // We keep the full correctness guarantee: myVoteFor sees all reactions on the post (not just
-    // those from myPubkey), which is required for the latest-reaction-wins NIP-25 logic.
+    // Tapping the same direction again retracts the vote (NIP-25 latest-reaction-wins). Read the
+    // viewer's current vote from the version-cached target→reactions map (reactionTally) — an O(1)
+    // lookup of just this post's reactions — instead of store.query({kinds:[Reaction]}).filter(...),
+    // which copied+sorted the ENTIRE kind-7 bucket (up to REACTION_RETENTION=8000) on every single
+    // tap before the filter narrowed it (UI-freeze A1). The map is bucketed once per kind-7 version
+    // and shared with getEventScore/getReactionsByTarget, so repeated votes are free; a new reaction
+    // (the placeholder we save just below) bumps the version and rebuilds it. Semantics are identical:
+    // myVoteFor still sees ALL reactions on the post (not just myPubkey's), as the latest-wins logic
+    // requires, and the map does not need to be sorted (myVoteFor picks the max created_at itself).
     const current = this.myPubkey
-      ? myVoteFor(
-          this.deps.store
-            .query({kinds: [Kind.Reaction]})
-            .filter(r => reactionTarget(r) === postId),
-          this.myPubkey,
-        )
+      ? myVoteFor(this.reactionTally().get(postId) ?? [], this.myPubkey)
       : null;
     // Build the unsigned reaction/retraction ONCE and reuse it for BOTH the optimistic placeholder
     // and the real sign, so the arrow highlights INSTANTLY instead of blocking on a token draw.
@@ -7143,6 +7361,7 @@ export class AppRuntime {
     // Drop any in-flight/failed optimistic compose placeholders + the in-memory recovery queue on
     // teardown (the persisted per-account queue stays for the next launch).
     this.awaitingSign.clear();
+    this._awaitingSignVersion++;
     this.pendingPosts.length = 0;
     if (this._deferredTimer !== undefined) {
       clearTimeout(this._deferredTimer);
@@ -7155,6 +7374,16 @@ export class AppRuntime {
     if (this._scorePassTimer !== undefined) {
       clearTimeout(this._scorePassTimer);
       this._scorePassTimer = undefined;
+    }
+    // Bump the generation so an in-flight reaction-bucket/item-cache score-pass warm can't flip
+    // _feedScored or emit() after this runtime is torn down (mirrors the switch guard above).
+    this._scorePassGen++;
+    // P1-3/A3: mirrors the bump above — stop an in-flight community-switch structural warm
+    // (warmSwitchKindsChunked) from emitting against a torn-down runtime too.
+    this._switchWarmGen++;
+    if (this._placeholderEmitTimer !== undefined) {
+      clearTimeout(this._placeholderEmitTimer);
+      this._placeholderEmitTimer = undefined;
     }
     if (this._refreshInboxTimer !== undefined) {
       clearTimeout(this._refreshInboxTimer);

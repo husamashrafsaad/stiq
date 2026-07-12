@@ -1143,6 +1143,10 @@ export class RelayClient {
     const started = Date.now();
     let processed = 0;
     let tickBytes = 0;
+    // Running per-event charge cursor (P2-1): tracks the wall-clock point up to which the shared
+    // pool has already been charged, so each event charges only ITS OWN slice below rather than
+    // the loop's cumulative time being charged in one lump at tick end.
+    let lastCharged = started;
     const pending: PendingIngestBatch = {events: [], ids: new Set()};
     while (
       this.inboundHead < this.inboundQueue.length &&
@@ -1160,13 +1164,23 @@ export class RelayClient {
       // Raw frame length is the cheap proxy for the byte cap — it's already a plain string, so
       // this avoids re-stringifying the parsed event just to estimate cost.
       tickBytes += frame.length;
+      // Shared budget (P2-1/B4): charge THIS event's own JS time the moment it's processed, rather
+      // than only once at tick end — so the `remaining()` check above sees THIS tick's own spend
+      // while the loop is still running. A tick now self-terminates mid-batch the instant the
+      // shared cross-client pool it draws from is exhausted, instead of always running the full
+      // inboundBatchSize before the budget "notices". The remainder of the tick's cost (the flush
+      // below) is still charged once the loop exits, so the TOTAL charged per tick is unchanged —
+      // only WHEN it lands within the tick moves earlier.
+      const chargePoint = Date.now();
+      sharedInboundBudget.charge(chargePoint - lastCharged);
+      lastCharged = chargePoint;
     }
     this.flushPendingIngest(pending);
-    // Shared budget (I3): charge the pool for this tick's actual JS time — whatever ended the loop
-    // above (batch size, the byte cap, or the budget itself) — so every RelayClient's drain loop on
-    // the JS thread draws from the SAME bounded total instead of each capping only against its own
-    // wall clock.
-    sharedInboundBudget.charge(Date.now() - started);
+    // Shared budget (I3): charge the pool for whatever's left of this tick's JS time not already
+    // charged per-event above — the flush call plus any loop-exit overhead — so every RelayClient's
+    // drain loop on the JS thread still draws from the SAME bounded total across the FULL tick, not
+    // just the per-event portion.
+    sharedInboundBudget.charge(Date.now() - lastCharged);
     if (this.inboundHead === this.inboundQueue.length) {
       this.inboundQueue.length = 0;
       this.inboundHead = 0;

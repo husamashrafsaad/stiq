@@ -815,7 +815,11 @@ export class SqliteEventStore implements EventStore {
       const authors = q.authors.length > 3 ? new Set(q.authors) : null;
       events = events.filter(e => (authors ? authors.has(e.pubkey) : q.authors!.includes(e.pubkey)));
     }
-    events.sort((a, b) => b.created_at - a.created_at); // preserve created_at DESC ordering
+    // Skip the sort when the caller opted out (see FeedQuery.unordered) — but `limit` means "top-N by
+    // recency", so a limited query always needs the sort even if `unordered` was set on it.
+    if (!q.unordered || q.limit != null) {
+      events.sort((a, b) => b.created_at - a.created_at); // preserve created_at DESC ordering
+    }
     if (q.limit != null) {
       events = events.slice(0, Math.trunc(q.limit));
     }

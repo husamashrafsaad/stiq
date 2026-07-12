@@ -115,7 +115,7 @@ export interface MainScreenProps {
    * channel/group-only writes (LiveChat/LiveActivity/GroupChat are excluded from the feed cache), so
    * memos that read channel/group/identity data key on these instead. See AppSnapshot.storeVersions.
    */
-  storeVersions?: {channels: number; groups: number; identity: number};
+  storeVersions?: {channels: number; groups: number; identity: number; thread?: number};
   inbox: Conversation[];
   channels: Channel[];
   currentUserPubkey: string | null;
@@ -412,7 +412,7 @@ export function MainScreen({
   torBootstrap,
   torPhase,
   feed,
-  storeVersions = {channels: 0, groups: 0, identity: 0},
+  storeVersions = {channels: 0, groups: 0, identity: 0, thread: 0},
   inbox,
   channels,
   currentUserPubkey,
@@ -720,6 +720,12 @@ export function MainScreen({
 
   // Feed: open post for thread view
   const [openPost, setOpenPost] = useState<FeedItem | null>(null);
+  // Thread comments for the open post. Computed OFF the opening tap (A2): buildThread runs two full
+  // sorted store queries + a moderation scan — far too heavy to run synchronously inside render on
+  // the tap that opens the overlay. Held in state and filled by a deferred InteractionManager pass
+  // (see below), mirroring openNotifications. Cleared in the same commit as a post switch/close (the
+  // prev-id reset block) so a different post never briefly shows the previous post's thread.
+  const [threadNodes, setThreadNodes] = useState<CommentNode[]>([]);
   // Author's-note edit-history dialog (scrollable list of every prior version).
   const [historyModalOpen, setHistoryModalOpen] = useState(false);
   // Post detail: inline author's-note editor, the ⋯ action sheet, and the Comments/Post jump.
@@ -749,6 +755,10 @@ export function MainScreen({
     setHistoryModalOpen(false);
     detailHeaderHeightRef.current = 0;
     detailScrollYRef.current = 0;
+    // Drop the previous post's thread in the SAME commit as the new/closed post — the deferred
+    // compute below refills it for the new post; this prevents the old thread flashing under the
+    // new header (and empties it on close). A stale deferred pass is guarded off by openPost.id.
+    setThreadNodes([]);
   }
   // Profile: open from tapped author
   const [openProfile, setOpenProfile] = useState<Profile | null>(null);
@@ -1168,10 +1178,27 @@ export function MainScreen({
       .then(added => Alert.alert(added ? 'Saved to embed later' : 'Already saved'))
       .catch(() => Alert.alert('Could not save', 'Please try again.'));
   }, [openChannel, openGroupId, openGroupState, currentUserPubkey]);
-  const threadNodes: CommentNode[] = useMemo(
-    () => (openPost ? onGetThread(openPost.id) : []),
-    [openPost, feed],
-  );
+  // Defer the heavy thread build off the opening tap and refresh it only on a REAL thread change.
+  // Open the overlay first (setOpenPost, already committed) so the tap returns immediately; compute
+  // threadNodes after the touch/animation settles — exactly the openNotifications pattern. Key the
+  // recompute on storeVersions.thread (this thread's comment/post/report/mute + local-mute signal),
+  // NOT `feed`, so unrelated background churn (likes, DMs, read-state) never rebuilds the open thread
+  // while a genuinely new comment on it still does. Guarded against close (openPost null) and against
+  // opening a different post before the deferred pass lands (cancel flag + id capture + handle.cancel).
+  useEffect(() => {
+    if (!openPost) return;
+    const postId = openPost.id;
+    let cancelled = false;
+    const handle = InteractionManager.runAfterInteractions(() => {
+      if (cancelled) return;
+      setThreadNodes(onGetThread(postId));
+    });
+    return () => {
+      cancelled = true;
+      handle.cancel();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openPost, storeVersions.thread]);
   const pinnedHistory = useMemo(
     () => (openPost && onGetPinnedHistory ? onGetPinnedHistory(openPost.id, openPost.authorPubkey) : null),
     [openPost, feed],
