@@ -34,6 +34,15 @@ export function buildInviteLink(spaceId: string): string {
 }
 
 /**
+ * Matches a `stiq://channel/<id>` invite link inside a longer message body — the token every link
+ * detector (RichText EMBED_RE, MessageBody CONTENT_RE) splices in so a pasted/DM'd invite renders
+ * as a tappable card instead of dead text (bug #12 lesson: every detector must recognize the token,
+ * and they must never drift). `\S+` intentionally swallows any trailing legacy `#k=…&e=…` fragment —
+ * `parseInviteLink` splits the fragment itself, so the whole matched substring is passed through.
+ */
+export const INVITE_LINK_RE = /stiq:\/\/channel\/\S+/g;
+
+/**
  * Parse an invite link into its space id and (if a legacy private-space fragment is present) the
  * E2E key + epoch. Robust to malformed input: a missing/garbled fragment simply yields no key (the
  * link still opens the space, just without decryption material). Returns null only when there is no

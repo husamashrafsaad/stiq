@@ -280,6 +280,8 @@ export interface AppShellProps {
   relaySupportsNip29?: boolean;
   onCreateGroup?: (meta: ChannelMetadata, closed?: boolean, isPrivate?: boolean, broadcast?: boolean) => Promise<string | null> | void;
   onJoinGroup?: (groupId: string) => void;
+  /** Accept a `stiq://channel/<id>` invite link tapped as a card in a message body (in-app join). */
+  onAcceptInviteLink?: (url: string) => void;
   onLeaveGroup?: (groupId: string) => void;
   onKickGroupMember?: (groupId: string, pubkey: string) => void;
   onAddGroupMember?: (groupId: string, pubkey: string, asAdmin: boolean) => void;
@@ -485,6 +487,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           relaySupportsNip29={props.relaySupportsNip29}
           onCreateGroup={props.onCreateGroup}
           onJoinGroup={props.onJoinGroup}
+          onAcceptInviteLink={props.onAcceptInviteLink}
           onLeaveGroup={props.onLeaveGroup}
           onKickGroupMember={props.onKickGroupMember}
           onAddGroupMember={props.onAddGroupMember}

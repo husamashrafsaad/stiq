@@ -202,6 +202,21 @@ it('copies a nostr:-prefixed link from a plain group-chat bubble\'s ⋯ menu (B1
   expect(Clipboard.setString).toHaveBeenCalledWith(expect.stringMatching(/^nostr:/));
 });
 
+it('copies a stiq://channel/ invite link from the INVITE A MEMBER card', () => {
+  const props = {...base(), isPrivate: true, onInviteMember: jest.fn()};
+  const tree = render(props);
+  act(() => {
+    tree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
+  });
+  act(() => {
+    tree.root.findAll(n => n.props.accessibilityLabel === 'copy-invite-link')[0]!.props.onPress();
+  });
+  expect(Clipboard.setString).toHaveBeenCalledWith(expect.stringMatching(/^stiq:\/\/channel\/g1$/));
+  // The button schedules a 2s "Copied ✓" reset timer; unmount so it can't fire against a torn-down
+  // tree once this test is done (a leaked real timer otherwise crashes the runner — see PostCard.test.tsx).
+  act(() => { tree.unmount(); });
+});
+
 it('group chats no longer expose an inline reply affordance', () => {
   // The kind-12 inline reply was removed from group chats (private/broadcast channels get the
   // channel comment section instead). A plain group-chat message shows no reply control.
@@ -235,6 +250,54 @@ it('the Add member button is shown inside the member panel for admins', () => {
     tree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
   });
   expect(tree.root.findAll(n => n.props.accessibilityLabel === 'add-member').length).toBeGreaterThan(0);
+});
+
+describe('add-member contact picker (phone book)', () => {
+  // Open the group-info sheet, then the Add-member modal.
+  function openAddMember(tree: renderer.ReactTestRenderer): void {
+    act(() => {
+      tree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
+    });
+    act(() => {
+      tree.root.findAll(n => n.props.accessibilityLabel === 'add-member')[0]!.props.onPress();
+    });
+  }
+  // The npub TextInput (distinguished from the picker's search box by its placeholder).
+  const npubInput = (tree: renderer.ReactTestRenderer) =>
+    tree.root.findAll(n => n.props.placeholder === 'Hex pubkey or npub…')[0]!;
+
+  it('shows no ✏️ pick-contact button when onGetPhonebook is not provided', () => {
+    const tree = render(base());
+    openAddMember(tree);
+    expect(tree.root.findAll(n => n.props.accessibilityLabel === 'pick-contact')).toHaveLength(0);
+  });
+
+  it('picking a contact fills the npub field with its hex, excludes existing members, and does NOT auto-add', () => {
+    // Phone book offers CAROL (not a member) and BOB (already a member → must be excluded).
+    const onGetPhonebook = jest.fn(() => [
+      {pubkey: CAROL, npub: 'npub1carol', name: 'Carol', gradient: null},
+      {pubkey: BOB, npub: 'npub1bob', name: 'Bob', gradient: null},
+    ]);
+    const props = {...base(), onGetPhonebook}; // members: [ME, BOB]
+    const tree = render(props);
+    openAddMember(tree);
+
+    // Open the picker — the phone book is fetched on-demand, exactly once.
+    act(() => {
+      tree.root.findAll(n => n.props.accessibilityLabel === 'pick-contact')[0]!.props.onPress();
+    });
+    expect(onGetPhonebook).toHaveBeenCalledTimes(1);
+
+    // BOB (already a member) is filtered out; CAROL is offered.
+    expect(tree.root.findAll(n => n.props.accessibilityLabel === `pick-contact-${BOB}`)).toHaveLength(0);
+    act(() => {
+      tree.root.findAll(n => n.props.accessibilityLabel === `pick-contact-${CAROL}`)[0]!.props.onPress();
+    });
+
+    // The npub field now holds CAROL's 64-char lowercase hex; nothing was added (fill-only).
+    expect(npubInput(tree).props.value).toBe(CAROL);
+    expect(props.onAddMember).not.toHaveBeenCalled();
+  });
 });
 
 // B6: status-pill parity — a broadcast/private-channel message renders BroadcastCard, which owns

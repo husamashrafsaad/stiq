@@ -67,6 +67,10 @@
             <category android:name="android.intent.category.DEFAULT" />
             <category android:name="android.intent.category.BROWSABLE" />
             <data android:scheme="stiq" android:host="join" />
+            <!-- stiq://channel/<id> : a space invite link. handleDeepLink routes the `channel`
+                 host to acceptInviteLink (in-app join). Without this an externally-tapped invite
+                 link (QR, browser, another app) never reached the app. -->
+            <data android:scheme="stiq" android:host="channel" />
         </intent-filter>
       </activity>
       <!-- TorService from tor-android: bundled Tor daemon.

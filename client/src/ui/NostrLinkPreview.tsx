@@ -7,8 +7,9 @@
  */
 import React from 'react';
 import * as nip19 from 'nostr-tools/nip19';
-import {RefEmbed, embedFromSummary, embedFromSpaceRef} from '../feed/components/RefEmbed';
+import {RefEmbed, embedFromSummary, embedFromSpaceRef, embedFromInviteLink} from '../feed/components/RefEmbed';
 import {SPACE_EMBED_PREFIX, parseSpaceEmbed} from '../channels/spaceEmbed';
+import {parseInviteLink} from '../channels/invite';
 
 export interface NostrEventSummary {
   /** Resolved hex event id of the referenced event (for navigation). */
@@ -28,10 +29,15 @@ export interface NostrEventSummary {
   rootId?: string;
 }
 
+/** Prefix of a `stiq://channel/<id>` navigate-only invite link. */
+const INVITE_LINK_PREFIX = 'stiq://channel/';
+
 export interface NostrLinkPreviewProps {
   uri: string;
   onLookup?: (id: string) => NostrEventSummary | null;
   onOpen?: (id: string) => void;
+  /** Tap a `stiq://channel/<id>` invite card → run the in-app accept-invite flow with the RAW url. */
+  onOpenInvite?: (url: string) => void;
 }
 
 export function decodeNostrUri(uri: string): string | null {
@@ -53,7 +59,17 @@ export function decodeNostrUri(uri: string): string | null {
   }
 }
 
-export function NostrLinkPreview({uri, onLookup, onOpen}: NostrLinkPreviewProps): React.JSX.Element {
+export function NostrLinkPreview({uri, onLookup, onOpen, onOpenInvite}: NostrLinkPreviewProps): React.JSX.Element {
+  // A `stiq://channel/<id>` invite link renders as a tappable card whose tap runs the IN-APP
+  // accept-invite flow (never the external-link dialog). The bare link carries no name — resolve a
+  // richer card from onLookup when the space's metadata happens to be cached, else fall back to the
+  // id-shape label. The RAW url is handed to onOpenInvite so parseInviteLink can split the fragment.
+  if (uri.startsWith(INVITE_LINK_PREFIX)) {
+    const parsed = parseInviteLink(uri);
+    if (!parsed) return <></>;
+    const summary = onLookup ? onLookup(parsed.spaceId) : null;
+    return <RefEmbed view={embedFromInviteLink(parsed, summary)} onPress={() => onOpenInvite?.(uri)} />;
+  }
   // A `stiq:space:…` token is SELF-CONTAINED (name + gradient carried in the token) — render it
   // fully offline, no onLookupEvent round-trip. Per the tap contract, the FULL raw token (not a
   // decoded id/coordinate) is handed to onOpen so the handler can read the carried name for the

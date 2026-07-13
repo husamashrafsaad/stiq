@@ -20,6 +20,7 @@ import {
   View,
 } from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
+import {buildInviteLink} from '../invite';
 import type {Event} from 'nostr-tools/pure';
 import * as nip19 from 'nostr-tools/nip19';
 import type {GroupMeta} from '../groups';
@@ -32,8 +33,9 @@ import {JumpButton} from '../../ui/JumpButton';
 import {useReturnToLatest} from '../../ui/useReturnToLatest';
 import {Icon} from '../../ui/icons';
 import {isSourceMuted, toggleMute} from '../../notifications/notifications';
-import {SpaceHeader, SpaceBackButton, StatusPill, ChatBubble, ChannelComposer, QuotedReply, SwipeToReply, npubFor, referencedLabel} from './primitives';
+import {SpaceHeader, SpaceBackButton, StatusPill, ChatBubble, ChannelComposer, QuotedReply, SwipeToReply, npubFor, shortNpub, referencedLabel} from './primitives';
 import {shortenNpub} from '../../util/npub';
+import type {Contact} from './NewMessageScreen';
 import {BroadcastCard} from './BroadcastCard';
 import {ChannelEditorModal, type ChannelEditorEmbed} from './ChannelEditorModal';
 import {EditChannelModal} from './EditChannelModal';
@@ -152,6 +154,10 @@ export interface GroupViewProps {
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   /** Tap a REFERENCED card → open that event. */
   onOpenRef?: (id: string) => void;
+  /** Tap a `stiq://channel/<id>` invite card in a message body → run the in-app accept-invite flow. */
+  onOpenInviteLink?: (url: string) => void;
+  /** Resolve the phone book (contacts) for the "add member" ✏️ picker; omit to hide the picker. */
+  onGetPhonebook?: () => Contact[];
   /** Persists the in-progress message so an unsent draft is restored on reopen (No.7). */
   draftStore?: DraftStoreApi;
   /** Scroll-back pagination: fetch older messages (fires near the top/oldest end of the list). */
@@ -168,45 +174,166 @@ function AddMemberModal({
   visible,
   onClose,
   onAdd,
+  onGetPhonebook,
+  existingMembers,
 }: {
   visible: boolean;
   onClose: () => void;
   onAdd: (pubkey: string, asAdmin: boolean) => void;
+  /** Resolve the phone book (contacts) for the pick-from-contacts picker; omit to hide the ✏️ button. */
+  onGetPhonebook?: () => Contact[];
+  /** Pubkeys already in the group — excluded from the picker (you're already excluded by the source). */
+  existingMembers?: string[];
 }): React.JSX.Element {
   const [pubkey, setPubkey] = useState('');
   const [asAdmin, setAsAdmin] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const submit = (): void => {
-    const pk = pubkey.trim();
-    if (pk.length < 10) return;
-    onAdd(pk, asAdmin);
+    const raw = pubkey.trim();
+    if (!raw) return;
+    let hex: string | null = null;
+    try {
+      if (raw.startsWith('npub1')) { const d = nip19.decode(raw); if (d.type === 'npub') hex = d.data; }
+      else if (/^[0-9a-f]{64}$/i.test(raw)) hex = raw.toLowerCase();
+    } catch { /* invalid encoding */ }
+    if (!hex) { Alert.alert('Enter a valid npub'); return; }
+    onAdd(hex, asAdmin);
     setPubkey('');
     setAsAdmin(false);
     onClose();
   };
   return (
+    <>
+      <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+        <Pressable style={s.overlay} onPress={onClose}>
+          <Pressable style={s.sheet} onPress={e => e.stopPropagation()}>
+            <Text style={s.sheetTitle}>Add member</Text>
+            {/* npub field + optional ✏️ "pick from contacts" button (right end). Manual paste is
+                unchanged — the picker only fills this field; the user still confirms with Add. */}
+            <View style={s.sheetInputRow}>
+              <TextInput
+                style={[s.sheetInput, s.sheetInputFlex]}
+                value={pubkey}
+                onChangeText={setPubkey}
+                placeholder="Hex pubkey or npub…"
+                placeholderTextColor={colors.textMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+              />
+              {onGetPhonebook && (
+                <Pressable
+                  style={s.pickBtn}
+                  onPress={() => setPickerOpen(true)}
+                  hitSlop={8}
+                  accessibilityLabel="pick-contact">
+                  <Icon name="✏️" size={18} />
+                </Pressable>
+              )}
+            </View>
+            <View style={s.switchRow}>
+              <Text style={s.switchLabel}>Promote to admin</Text>
+              <Switch value={asAdmin} onValueChange={setAsAdmin} />
+            </View>
+            <View style={s.sheetBtns}>
+              <Pressable style={s.sheetCancel} onPress={onClose}>
+                <Text style={s.sheetCancelText}>Cancel</Text>
+              </Pressable>
+              <Pressable style={s.sheetConfirm} onPress={submit}>
+                <Text style={s.sheetConfirmText}>Add</Text>
+              </Pressable>
+            </View>
+          </Pressable>
+        </Pressable>
+      </Modal>
+      {onGetPhonebook && (
+        <ContactPickerSheet
+          visible={pickerOpen}
+          onClose={() => setPickerOpen(false)}
+          onGetPhonebook={onGetPhonebook}
+          existingMembers={existingMembers}
+          onPick={hex => { setPubkey(hex); setPickerOpen(false); }}
+        />
+      )}
+    </>
+  );
+}
+
+// ── Contact picker (phone book) — opened from AddMemberModal's ✏️ button ───────────────────────
+// Reuses the modal/sheet chrome + the GradientAvatar/name/short-npub row idiom from
+// NewMessageScreen. Selecting a contact FILLS the npub field (64-char lowercase hex) and closes —
+// it never auto-adds; the user confirms with the existing Add button + admin toggle.
+function ContactPickerSheet({
+  visible,
+  onClose,
+  onGetPhonebook,
+  existingMembers,
+  onPick,
+}: {
+  visible: boolean;
+  onClose: () => void;
+  onGetPhonebook: () => Contact[];
+  existingMembers?: string[];
+  onPick: (hex: string) => void;
+}): React.JSX.Element {
+  const [query, setQuery] = useState('');
+  const [contacts, setContacts] = useState<Contact[]>([]);
+  // Load the phone book ONLY when the picker actually opens (on-demand — never on every render).
+  // Contacts already in the group are excluded here; self is already excluded by the source data.
+  useEffect(() => {
+    if (!visible) return;
+    const exclude = new Set(existingMembers ?? []);
+    setContacts(onGetPhonebook().filter(c => !exclude.has(c.pubkey)));
+    setQuery('');
+    // Intentionally keyed on `visible` only — we snapshot the book once per open.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible]);
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return contacts;
+    return contacts.filter(
+      c => (c.name?.toLowerCase().includes(q) ?? false) || c.npub.toLowerCase().includes(q),
+    );
+  }, [contacts, query]);
+  return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <Pressable style={s.overlay} onPress={onClose}>
         <Pressable style={s.sheet} onPress={e => e.stopPropagation()}>
-          <Text style={s.sheetTitle}>Add member</Text>
-          <TextInput
-            style={s.sheetInput}
-            value={pubkey}
-            onChangeText={setPubkey}
-            placeholder="Hex pubkey or npub…"
-            placeholderTextColor={colors.textMuted}
-            autoCapitalize="none"
-            autoCorrect={false}
-          />
-          <View style={s.switchRow}>
-            <Text style={s.switchLabel}>Promote to admin</Text>
-            <Switch value={asAdmin} onValueChange={setAsAdmin} />
+          <Text style={s.sheetTitle}>Add from contacts</Text>
+          <View style={s.pickSearch}>
+            <Text style={s.pickSearchIcon}>🔍</Text>
+            <TextInput
+              style={s.pickSearchInput}
+              value={query}
+              onChangeText={setQuery}
+              placeholder="Search names or npubs…"
+              placeholderTextColor={colors.textMuted}
+              autoCapitalize="none"
+              autoCorrect={false}
+              accessibilityLabel="contact-picker-search"
+            />
           </View>
+          <FlatList
+            style={s.pickList}
+            data={filtered}
+            keyExtractor={c => c.pubkey}
+            keyboardShouldPersistTaps="handled"
+            ListEmptyComponent={<Text style={s.pickEmpty}>No contacts to add.</Text>}
+            renderItem={({item}) => (
+              <Pressable
+                style={s.pickRow}
+                onPress={() => onPick(item.pubkey)}
+                accessibilityLabel={`pick-contact-${item.pubkey}`}>
+                <GradientAvatar gradient={item.gradient} seed={item.npub} size={34} shape="circle" />
+                <View style={s.pickRowBody}>
+                  <Text style={s.pickName} numberOfLines={1}>{item.name?.trim() || shortNpub(item.npub)}</Text>
+                  <Text style={s.pickNpub} numberOfLines={1}>{shortNpub(item.npub)}</Text>
+                </View>
+              </Pressable>
+            )}
+          />
           <View style={s.sheetBtns}>
             <Pressable style={s.sheetCancel} onPress={onClose}>
               <Text style={s.sheetCancelText}>Cancel</Text>
-            </Pressable>
-            <Pressable style={s.sheetConfirm} onPress={submit}>
-              <Text style={s.sheetConfirmText}>Add</Text>
             </Pressable>
           </View>
         </Pressable>
@@ -240,6 +367,7 @@ const MessageItem = React.memo(function MessageItem({
   getAuthorGradient,
   onLookupEvent,
   onOpenRef,
+  onOpenInviteLink,
   onStartEdit,
   canEdit,
   quote,
@@ -283,6 +411,8 @@ const MessageItem = React.memo(function MessageItem({
   getAuthorGradient?: (pubkey: string) => GradientSpec | undefined;
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   onOpenRef?: (id: string) => void;
+  /** Tap a `stiq://channel/<id>` invite card in a message body → run the in-app accept-invite flow. */
+  onOpenInviteLink?: (url: string) => void;
   onStartEdit?: (id: string, content: string) => void;
   canEdit?: boolean;
   /** Author (No.5): promote this post into a feed thread ("enable replies"). */
@@ -346,6 +476,7 @@ const MessageItem = React.memo(function MessageItem({
           getCommentAuthorGradient={getAuthorGradient}
           onLookupEvent={onLookupEvent}
           onOpenRef={onOpenRef}
+          onOpenInviteLink={onOpenInviteLink}
           isMine={isMine}
           edited={item.tags.some(t => t[0] === 'edited')}
           onEdit={canEdit && onStartEdit ? () => onStartEdit(item.id, decodeNameHeader(item.content).text) : undefined}
@@ -383,6 +514,7 @@ const MessageItem = React.memo(function MessageItem({
         onShowReactors={onShowReactors}
         onLookupEvent={onLookupEvent}
         onOpenNostrPost={onOpenRef}
+        onOpenInviteLink={onOpenInviteLink}
       />
       <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
         <Pressable style={s.actionBackdrop} onPress={() => setMenuOpen(false)} />
@@ -447,6 +579,7 @@ const MessageItem = React.memo(function MessageItem({
     prev.onPostComment === next.onPostComment &&
     prev.onLookupEvent === next.onLookupEvent &&
     prev.onOpenRef === next.onOpenRef &&
+    prev.onOpenInviteLink === next.onOpenInviteLink &&
     prev.onOpenPromoted === next.onOpenPromoted &&
     sameTallies(prev.reactions, next.reactions) &&
     sameTallies(prev.bubbleReactions ?? EMPTY_TALLIES, next.bubbleReactions ?? EMPTY_TALLIES)
@@ -462,9 +595,9 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     onPostChat, getMessageInteractions, onSetMessageInteractions, onBack,
     onOpenMember, onGetDisplayName,
     onGetChannelThread, onPostChannelComment, onGetReactionsByTarget, onReactWithEmoji,
-    getAuthorGradient, onEditGroupMessage, onLookupEvent, onOpenRef, onEnableReplies, onOpenPromoted,
+    getAuthorGradient, onEditGroupMessage, onLookupEvent, onOpenRef, onOpenInviteLink, onEnableReplies, onOpenPromoted,
     getFeedReplyCount, allowVoice, pictureRules, picturesSpentBytes, pinnedMessageId, onSetPinned, onSaveReactions,
-    sendStatus, sendReasons, onRetry, onCancel, draftStore, onLoadOlder,
+    sendStatus, sendReasons, onRetry, onCancel, draftStore, onLoadOlder, onGetPhonebook,
   } = props;
   // Type is fixed at creation. Derive the human label, avatar shape, and join model from the flags:
   //   private + broadcast  = Private channel (members read, admins post; join by invite OR request)
@@ -567,6 +700,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   const [pinnedExpanded, setPinnedExpanded] = useState(false);
   const [reactorsSheet, setReactorsSheet] = useState<EmojiTally[] | null>(null);
   const [inviteNpub, setInviteNpub] = useState('');
+  const [inviteLinkCopied, setInviteLinkCopied] = useState(false);
   const [addMemberOpen, setAddMemberOpen] = useState(false);
   const sendInvite = (): void => {
     const raw = inviteNpub.trim();
@@ -836,6 +970,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
           getAuthorGradient={getAuthorGradient}
           onLookupEvent={onLookupEvent}
           onOpenRef={onOpenRef}
+          onOpenInviteLink={onOpenInviteLink}
           onStartEdit={stableStartEdit}
           canEdit={!!currentUserPubkey && item.pubkey === currentUserPubkey && !!onEditGroupMessage}
           quote={quote}
@@ -1020,6 +1155,16 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
                     <Text style={s.inviteBtnText}>Send invite</Text>
                   </Pressable>
                 </View>
+                <Pressable
+                  style={s.copyInviteBtn}
+                  onPress={() => {
+                    Clipboard.setString(buildInviteLink(groupId));
+                    setInviteLinkCopied(true);
+                    setTimeout(() => setInviteLinkCopied(false), 2000);
+                  }}
+                  accessibilityLabel="copy-invite-link">
+                  <Text style={s.copyInviteText}>{inviteLinkCopied ? 'Copied ✓' : '🔗 Copy invite link'}</Text>
+                </Pressable>
               </View>
             )}
 
@@ -1137,7 +1282,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
       )}
 
       {/* Modals */}
-      <AddMemberModal visible={addMemberOpen} onClose={() => setAddMemberOpen(false)} onAdd={(pk, a) => onAddMember?.(pk, a)} />
+      <AddMemberModal visible={addMemberOpen} onClose={() => setAddMemberOpen(false)} onAdd={(pk, a) => onAddMember?.(pk, a)} onGetPhonebook={onGetPhonebook} existingMembers={members} />
       {onEditGroup && (
         <EditChannelModal
           visible={editOpen}
@@ -1300,6 +1445,8 @@ const s = StyleSheet.create({
   inviteInput: {flex: 1, minWidth: 0, backgroundColor: colors.surfaceAlt, borderWidth: 1, borderColor: colors.borderLight, borderRadius: 9, paddingHorizontal: 12, paddingVertical: 9, color: colors.textPrimary, fontSize: 14, fontFamily: 'monospace'},
   inviteBtn: {backgroundColor: colors.accent, borderRadius: 9, paddingHorizontal: 14, paddingVertical: 10, flexShrink: 0},
   inviteBtnText: {color: colors.onAccent, fontSize: 13, fontWeight: weight.bold},
+  copyInviteBtn: {marginTop: 10, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.surfaceAlt, borderWidth: 1, borderColor: colors.borderLight, borderRadius: 9, paddingVertical: 10},
+  copyInviteText: {color: colors.textPrimary, fontSize: 13, fontWeight: weight.semibold},
   memberRow2: {flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 8},
   memberText: {flex: 1, minWidth: 0},
   memberName: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.semibold},
@@ -1351,6 +1498,19 @@ const s = StyleSheet.create({
   sheet: {backgroundColor: colors.surface, borderRadius: radius.lg, padding: space.lg, width: '88%'},
   sheetTitle: {color: colors.textPrimary, fontSize: typeScale.subheading, fontWeight: weight.bold, marginBottom: space.md},
   sheetInput: {color: colors.textPrimary, backgroundColor: colors.surfaceHover, borderRadius: radius.md, paddingHorizontal: space.md, paddingVertical: space.sm, fontSize: typeScale.body},
+  sheetInputRow: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
+  sheetInputFlex: {flex: 1},
+  pickBtn: {padding: space.sm, borderRadius: radius.md, backgroundColor: colors.surfaceHover, alignItems: 'center', justifyContent: 'center'},
+  // Contact-picker sheet (phone book) — mirrors NewMessageScreen's search + avatar/name/npub rows.
+  pickSearch: {flexDirection: 'row', alignItems: 'center', gap: space.sm, backgroundColor: colors.surfaceHover, borderRadius: radius.md, paddingHorizontal: space.md, paddingVertical: space.sm, marginTop: space.md},
+  pickSearchIcon: {fontSize: 13, opacity: 0.7},
+  pickSearchInput: {flex: 1, color: colors.textPrimary, fontSize: typeScale.body, padding: 0},
+  pickList: {maxHeight: 320, marginTop: space.sm},
+  pickRow: {flexDirection: 'row', alignItems: 'center', gap: space.md, paddingVertical: space.sm},
+  pickRowBody: {flex: 1, minWidth: 0},
+  pickName: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.semibold},
+  pickNpub: {color: colors.link, fontSize: typeScale.micro, fontFamily: 'monospace', marginTop: 1},
+  pickEmpty: {color: colors.textMuted, fontSize: typeScale.label, textAlign: 'center', paddingVertical: space.lg},
   switchRow: {flexDirection: 'row', alignItems: 'center', marginTop: space.md, gap: space.sm},
   switchLabel: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.semibold},
   switchHint: {color: colors.textMuted, fontSize: typeScale.caption, marginTop: 2},

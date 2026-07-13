@@ -17,6 +17,7 @@ import {paragraphAlign} from '../../ui/textDirection';
 import type {NostrEventSummary} from '../../ui/NostrLinkPreview';
 import type {SpaceRef} from '../../channels/spaceEmbed';
 import {spaceEmbedLabel} from '../../channels/savedEmbeds';
+import type {ParsedInvite} from '../../channels/invite';
 
 /** The display fields a reference embed renders. */
 export interface RefEmbedView {
@@ -138,6 +139,33 @@ export function embedFromSpaceRef(ref: SpaceRef): RefEmbedView {
     seed: ref.coordinate,
     shape: SPACE_SHAPE[ref.kind],
     owner: ref.owner,
+  };
+}
+
+// A `stiq://channel/<id>` invite link's id is EITHER a public-channel addressable coordinate
+// (`30311:<64-hex owner>:<identifier>`) or a bare NIP-29 private-group id. The bare link carries no
+// name/gradient (unlike a self-contained `stiq:space:` token), so the shape of the id is all we have
+// to label the card offline. A short, elided id fills the title so a viewer sees WHICH space.
+const CHANNEL_COORD_RE = /^30311:[0-9a-f]{64}:/i;
+
+/**
+ * Map a parsed `stiq://channel/<id>` invite link into the embed's display fields — offline, from the
+ * id shape alone (a bare invite link carries no name/gradient). A caller MAY pass a `summary`
+ * resolved via onLookup (e.g. a public channel whose 30311 metadata is cached locally); when present
+ * its richer fields (real name + gradient) win. The action hint is "Join" — tapping runs the in-app
+ * accept-invite flow (never the external-link dialog).
+ */
+export function embedFromInviteLink(parsed: ParsedInvite, summary?: NostrEventSummary | null): RefEmbedView {
+  const resolved = embedFromSummary(summary ?? null);
+  if (resolved) return {...resolved, name: 'Join'};
+  const isChannel = CHANNEL_COORD_RE.test(parsed.spaceId);
+  const shortId = parsed.spaceId.length > 24 ? `${parsed.spaceId.slice(0, 23)}…` : parsed.spaceId;
+  return {
+    kind: isChannel ? 'Channel invite' : 'Private group invite',
+    title: shortId,
+    name: 'Join',
+    shape: isChannel ? 'square' : 'hexagon',
+    seed: parsed.spaceId,
   };
 }
 

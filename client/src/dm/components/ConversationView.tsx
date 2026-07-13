@@ -67,6 +67,8 @@ export interface ConversationViewProps {
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   /** Open a quoted post embedded inline in a message body. Threaded to ChatBubble/RichText verbatim. */
   onOpenNostrPost?: (id: string) => void;
+  /** Tap a `stiq://channel/<id>` invite card in a message body → run the in-app accept-invite flow. */
+  onOpenInviteLink?: (url: string) => void;
   /**
    * The blocked state. Production passes the EFFECTIVE block (the local device-only decision layered
    * over any moderator removal, computed in AppRuntime). When omitted, ConversationView falls back to
@@ -108,6 +110,7 @@ export function ConversationView({
   onOpenProfile,
   onLookupEvent,
   onOpenNostrPost,
+  onOpenInviteLink,
   blocked: blockedProp,
   onBlock: onBlockProp,
   onUnblock: onUnblockProp,
@@ -358,6 +361,7 @@ export function ConversationView({
               onShowReactors={showReactors}
               onLookupEvent={lookupEvent}
               onOpenNostrPost={onOpenNostrPost}
+              onOpenInviteLink={onOpenInviteLink}
               peerGradient={peerGradient}
               peerSeed={npub}
             />
@@ -550,6 +554,7 @@ const DmRow = React.memo(function DmRow({
   onShowReactors,
   onLookupEvent,
   onOpenNostrPost,
+  onOpenInviteLink,
   peerGradient,
   peerSeed,
 }: {
@@ -565,6 +570,7 @@ const DmRow = React.memo(function DmRow({
   /** #12 — resolve/open a nostr: embed referenced inline in the message body. Same names as RichText. */
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   onOpenNostrPost?: (id: string) => void;
+  onOpenInviteLink?: (url: string) => void;
   /** The peer's real (often claimed) gradient — SAME value the header/detail-sheet avatar uses. */
   peerGradient?: GradientSpec;
   /** Stable seed (peer npub) for the gradient fallback when no claimed gradient is known yet. */
@@ -588,6 +594,7 @@ const DmRow = React.memo(function DmRow({
       onShowReactors={onShowReactors && item.reactions?.length ? () => onShowReactors(item) : undefined}
       onLookupEvent={onLookupEvent}
       onOpenNostrPost={onOpenNostrPost}
+      onOpenInviteLink={onOpenInviteLink}
       peerGradient={peerGradient}
       peerSeed={peerSeed}
     />
@@ -614,6 +621,7 @@ const DmBubble = React.memo(function DmBubble({
   onShowReactors,
   onLookupEvent,
   onOpenNostrPost,
+  onOpenInviteLink,
   peerGradient,
   peerSeed,
 }: {
@@ -626,6 +634,7 @@ const DmBubble = React.memo(function DmBubble({
   onShowReactors?: () => void;
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   onOpenNostrPost?: (id: string) => void;
+  onOpenInviteLink?: (url: string) => void;
   peerGradient?: GradientSpec;
   peerSeed?: string;
 }): React.JSX.Element {
@@ -646,6 +655,7 @@ const DmBubble = React.memo(function DmBubble({
           onShowReactors={onShowReactors}
           onLookupEvent={onLookupEvent}
           onOpenNostrPost={onOpenNostrPost}
+          onOpenInviteLink={onOpenInviteLink}
           senderGradient={mine ? undefined : peerGradient}
           senderSeed={mine ? undefined : peerSeed}
         />

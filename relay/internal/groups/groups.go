@@ -339,6 +339,9 @@ func (s *Store) Apply(event *nostr.Event) (reject bool, msg string) {
 		if target == "" {
 			return true, "blocked: add-user event missing p tag"
 		}
+		if !isHexPubkey(target) {
+			return true, "blocked: add-user target is not a valid pubkey"
+		}
 		// Ownership transfer: only the current owner may hand off, via the "owner" role. The new
 		// owner becomes owner+admin+member; the previous owner stays an admin+member.
 		if hasRole(roles, RoleOwner) {
@@ -372,6 +375,13 @@ func (s *Store) Apply(event *nostr.Event) (reject bool, msg string) {
 		if target == "" {
 			return true, "blocked: remove-user event missing p tag"
 		}
+		// Deliberately NOT validated with isHexPubkey (unlike AddUser above). A prior client
+		// bug wrote non-hex strings (e.g. a 63-char "npub1..." instead of the 64-char hex
+		// pubkey) into some groups' Members/Admins rosters. The only way for an admin to
+		// purge such an already-corrupted entry is a RemoveUser whose p tag IS that garbage
+		// string — rejecting non-hex targets here would make the corruption permanent and
+		// unremovable. AddUser still validates, so this path can only ever delete, never
+		// (re)introduce a malformed entry.
 		if target == g.Owner {
 			return true, "blocked: cannot remove the group owner"
 		}
@@ -648,6 +658,21 @@ func tagValue(event *nostr.Event, name string) string {
 		}
 	}
 	return ""
+}
+
+// isHexPubkey reports whether s is a canonical Nostr pubkey: exactly 64 lowercase hex digits.
+// This is the exact form of event.PubKey, so a malformed target (e.g. a bech32 "npub1..."
+// string) is rejected here rather than being written into the roster.
+func isHexPubkey(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 // pTagWithRoles returns the first `p` tag's pubkey and any role labels after it.

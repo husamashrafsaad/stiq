@@ -13,19 +13,26 @@ import {paragraphAlign} from '../../../ui/textDirection';
 import {colors, ctType} from '../../tokens';
 import {ReferencedCard} from './ReferencedCard';
 import {SPACE_EMBED_PREFIX, SPACE_EMBED_RE} from '../../spaceEmbed';
+import {INVITE_LINK_RE} from '../../invite';
+
+/** Prefix of a `stiq://channel/<id>` navigate-only invite link. */
+const INVITE_LINK_PREFIX = 'stiq://channel/';
 
 // Nostr refs + http links, PLUS a self-contained `stiq:space:…` channel/group card token (see
-// spaceEmbed.ts) — built from SPACE_EMBED_RE's own source so there's exactly one definition of the
-// token pattern (bug #12 lesson: every detector must recognize it, and never drift from each other).
+// spaceEmbed.ts) AND a `stiq://channel/<id>` invite link (see invite.ts) — each built from its own
+// RE's source so there's exactly one definition of each token pattern (bug #12 lesson: every detector
+// must recognize it, and never drift from each other). The invite alternative precedes the http one
+// so a `stiq://` link never falls into the external-link chip.
 const CONTENT_RE = new RegExp(
-  `nostr:(?:nevent1|note1|naddr1|nprofile1|npub1)[a-z0-9]+|${SPACE_EMBED_RE.source}|https?://[^\\s]+`,
+  `nostr:(?:nevent1|note1|naddr1|nprofile1|npub1)[a-z0-9]+|${SPACE_EMBED_RE.source}|${INVITE_LINK_RE.source}|https?://[^\\s]+`,
   'g',
 );
 
 type ContentPart =
   | {type: 'text'; value: string}
   | {type: 'link'; url: string}
-  | {type: 'nostr'; uri: string};
+  | {type: 'nostr'; uri: string}
+  | {type: 'invite'; url: string};
 
 function splitContent(text: string): ContentPart[] {
   const parts: ContentPart[] = [];
@@ -34,8 +41,11 @@ function splitContent(text: string): ContentPart[] {
     if (match.index! > last) parts.push({type: 'text', value: text.slice(last, match.index)});
     const m = match[0];
     // A stiq:space token routes through the same 'nostr' bucket as nostr: refs — ReferencedCard
-    // detects the SPACE_EMBED_PREFIX itself and renders the offline channel/group card.
-    if (m.startsWith('nostr:') || m.startsWith(SPACE_EMBED_PREFIX)) parts.push({type: 'nostr', uri: m});
+    // detects the SPACE_EMBED_PREFIX itself and renders the offline channel/group card. A
+    // `stiq://channel/<id>` invite link is its OWN bucket — a tappable card whose tap runs the
+    // in-app accept-invite flow, never the external-link chip.
+    if (m.startsWith(INVITE_LINK_PREFIX)) parts.push({type: 'invite', url: m});
+    else if (m.startsWith('nostr:') || m.startsWith(SPACE_EMBED_PREFIX)) parts.push({type: 'nostr', uri: m});
     else parts.push({type: 'link', url: m});
     last = match.index! + m.length;
   }
@@ -47,16 +57,20 @@ export function MessageBody({
   content,
   onLookupEvent,
   onOpenRef,
+  onOpenInviteLink,
 }: {
   content: string;
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   /** Tap a REFERENCED card → open that event. */
   onOpenRef?: (id: string) => void;
+  /** Tap a `stiq://channel/<id>` invite card → run the in-app accept-invite flow with the RAW url. */
+  onOpenInviteLink?: (url: string) => void;
 }): React.JSX.Element {
   const parts = splitContent(decodeNameHeader(content).text);
   const textOnly = parts.filter(p => p.type === 'text').map(p => (p.type === 'text' ? p.value : '')).join('');
   const httpLinks = parts.filter(p => p.type === 'link');
   const nostrLinks = parts.filter(p => p.type === 'nostr');
+  const inviteLinks = parts.filter(p => p.type === 'invite');
 
   return (
     <View>
@@ -67,6 +81,11 @@ export function MessageBody({
       {nostrLinks.map((p, i) =>
         p.type === 'nostr' ? (
           <ReferencedCard key={i} uri={p.uri} onLookup={onLookupEvent} onOpenRef={onOpenRef} />
+        ) : null,
+      )}
+      {inviteLinks.map((p, i) =>
+        p.type === 'invite' ? (
+          <ReferencedCard key={`inv-${i}`} uri={p.url} onLookup={onLookupEvent} onOpenInvite={onOpenInviteLink} />
         ) : null,
       )}
     </View>

@@ -24,6 +24,7 @@ import {decodeNameHeader} from '../../profile/displayName';
 import {dirAlign, firstStrongDir} from '../../ui/textDirection';
 import type {ImageMeta} from '../../nostr/imeta';
 import {SPACE_EMBED_RE} from '../../channels/spaceEmbed';
+import {INVITE_LINK_RE} from '../../channels/invite';
 
 /** NIP-21/27: a nostr:npub…/nprofile… mention → a short @handle for the chip. */
 function mentionHandle(token: string): string {
@@ -49,6 +50,8 @@ export interface RichTextProps {
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   /** Open a quoted post when its embed card is tapped. */
   onOpenNostrPost?: (id: string) => void;
+  /** Tap a `stiq://channel/<id>` invite card → run the in-app accept-invite flow with the RAW url. */
+  onOpenInviteLink?: (url: string) => void;
   /** Structured image metadata (NIP-94 `imeta`). Bare image URLs in the body are merged in. */
   imageMetas?: ImageMeta[];
   /** Vertical gap between paragraphs (design article body = 15). Ignored when clamped. */
@@ -70,9 +73,13 @@ const IMAGE_EXT = /\.(?:jpg|jpeg|png|gif|webp)(?:[?#]\S*)?$/i;
 // Markdown link or bare URL.
 const LINK_RE = /\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)|(https?:\/\/[^\s]+)/g;
 // Quoted-post refs, PLUS a self-contained `stiq:space:…` channel/group card token (see spaceEmbed.ts)
-// — built from SPACE_EMBED_RE's own source so the pattern has exactly one definition (bug #12
-// lesson: every detector must recognize the token, and they must never drift from each other).
-const EMBED_RE = new RegExp(`nostr:(?:nevent1|note1|naddr1)[a-z0-9]+|${SPACE_EMBED_RE.source}`, 'g');
+// AND a `stiq://channel/<id>` invite link (see invite.ts) — each built from its own RE's source so a
+// pattern has exactly one definition (bug #12 lesson: every detector must recognize the token, and
+// they must never drift from each other). All three render as trailing embed cards.
+const EMBED_RE = new RegExp(
+  `nostr:(?:nevent1|note1|naddr1)[a-z0-9]+|${SPACE_EMBED_RE.source}|${INVITE_LINK_RE.source}`,
+  'g',
+);
 
 /** Apply bold/italic/underline/code/mention styling to a plain run of text. */
 function renderStyled(text: string, keyBase: string): React.ReactNode[] {
@@ -329,6 +336,7 @@ export function RichText({
   numberOfLines,
   onLookupEvent,
   onOpenNostrPost,
+  onOpenInviteLink,
   imageMetas,
   paragraphSpacing,
   flow,
@@ -439,7 +447,7 @@ export function RichText({
         <ImagePlaceholderCard key={`img-${i}`} meta={m} />
       ))}
       {embeds.map((uri, i) => (
-        <NostrLinkPreview key={`em-${i}`} uri={uri} onLookup={onLookupEvent} onOpen={onOpenNostrPost} />
+        <NostrLinkPreview key={`em-${i}`} uri={uri} onLookup={onLookupEvent} onOpen={onOpenNostrPost} onOpenInvite={onOpenInviteLink} />
       ))}
 
       {/* External-link dialog (design .dlg) */}

@@ -2822,6 +2822,7 @@ function App(): React.JSX.Element {
       onCreateGroup={(meta, closed, isPrivate, broadcast) =>
         runtimeRef.current?.createGroup({name: meta.name, about: meta.about, gradient: meta.gradient, reactions: meta.reactions, closed, private: isPrivate, broadcast}) ?? Promise.resolve(null)}
       onJoinGroup={groupId => { void runtimeRef.current?.joinGroup(groupId); }}
+      onAcceptInviteLink={url => { void runtimeRef.current?.acceptInviteLink(url); }}
       onLeaveGroup={groupId => { void runtimeRef.current?.leaveGroup(groupId); }}
       onKickGroupMember={(groupId, pubkey) => { void runtimeRef.current?.kickGroupMember(groupId, pubkey); }}
       onAddGroupMember={(groupId, pubkey, asAdmin) => { void runtimeRef.current?.addGroupMember(groupId, pubkey, asAdmin); }}

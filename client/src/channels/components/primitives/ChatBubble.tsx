@@ -40,6 +40,8 @@ export function ChatBubble({
   onLookupEvent,
   /** Open a quoted post when its embed card is tapped. */
   onOpenNostrPost,
+  /** Tap a `stiq://channel/<id>` invite card → run the in-app accept-invite flow with the RAW url. */
+  onOpenInviteLink,
 }: {
   mine: boolean;
   content: string;
@@ -54,6 +56,7 @@ export function ChatBubble({
   onShowReactors?: () => void;
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   onOpenNostrPost?: (id: string) => void;
+  onOpenInviteLink?: (url: string) => void;
 }): React.JSX.Element {
   const more = onMenu ? (
     <Pressable style={s.more} hitSlop={6} onPress={onMenu} accessibilityLabel="message actions">
@@ -96,6 +99,7 @@ export function ChatBubble({
               style={[s.textMine, bodyAlign]}
               onLookupEvent={onLookupEvent}
               onOpenNostrPost={onOpenNostrPost}
+              onOpenInviteLink={onOpenInviteLink}
             />
           </View>
           {chips}
@@ -119,6 +123,7 @@ export function ChatBubble({
             style={[s.text, bodyAlign]}
             onLookupEvent={onLookupEvent}
             onOpenNostrPost={onOpenNostrPost}
+            onOpenInviteLink={onOpenInviteLink}
           />
         </View>
         {chips}

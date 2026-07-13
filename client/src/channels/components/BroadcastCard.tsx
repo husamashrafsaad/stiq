@@ -66,6 +66,8 @@ export interface BroadcastCardProps {
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   /** Tap a REFERENCED card → open that event. */
   onOpenRef?: (id: string) => void;
+  /** Tap a `stiq://channel/<id>` invite card in the body → run the in-app accept-invite flow. */
+  onOpenInviteLink?: (url: string) => void;
   /** Open this message full-screen (single-post view). */
   onOpenMessage?: () => void;
   // ── ⋯ action-sheet actions (each row shows only when its handler is provided) ──
@@ -105,6 +107,7 @@ export const BroadcastCard = React.memo(function BroadcastCard({
   onModerate,
   onLookupEvent,
   onOpenRef,
+  onOpenInviteLink,
   onOpenMessage,
   isMine,
   edited,
@@ -167,7 +170,7 @@ export const BroadcastCard = React.memo(function BroadcastCard({
            feed thread (openTarget). Tags/label live on the feed post itself. */
         <Text style={s.promotedEyebrow}>✦ On the feed</Text>
       )}
-      <MessageBody content={event.content} onLookupEvent={onLookupEvent} onOpenRef={onOpenRef} />
+      <MessageBody content={event.content} onLookupEvent={onLookupEvent} onOpenRef={onOpenRef} onOpenInviteLink={onOpenInviteLink} />
       <MessageFooter
         /* §4: once a post is ON THE FEED, engagement moves there — the card drops its in-channel
            reaction chips (for EVERYONE, author and viewers alike, since this is the one shared card)

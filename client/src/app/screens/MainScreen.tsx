@@ -319,6 +319,8 @@ export interface MainScreenProps {
   /** Create a NIP-29 group/private channel; returns its group id for optimistic navigation. */
   onCreateGroup?: (meta: ChannelMetadata, closed?: boolean, isPrivate?: boolean, broadcast?: boolean) => Promise<string | null> | void;
   onJoinGroup?: (groupId: string) => void;
+  /** Accept a `stiq://channel/<id>` invite link tapped as an embed card in a message body (in-app join). */
+  onAcceptInviteLink?: (url: string) => void;
   onLeaveGroup?: (groupId: string) => void;
   onKickGroupMember?: (groupId: string, pubkey: string) => void;
   /** Admin action: add a user by pubkey, or promote an existing member (asAdmin=true). */
@@ -521,6 +523,7 @@ export function MainScreen({
   relaySupportsNip29 = false,
   onCreateGroup,
   onJoinGroup,
+  onAcceptInviteLink,
   onLeaveGroup,
   onKickGroupMember,
   onAddGroupMember,
@@ -1280,13 +1283,11 @@ export function MainScreen({
             })),
     [composerOpen, feed, bookmarkedPostIds],
   );
-  // NewMessageScreen contact/channel lists (finding #5): bech32 encode + profile store scan per
-  // contact and a group-member store scan per group — previously rebuilt inline on every render while
-  // the modal was open. Compute only when it's open, once per snapshot.
-  const newMessageContacts = useMemo<Contact[]>(() => {
-    if (!showNewMessage) return [];
-    // Phone book = everyone you can recognise: people you DM, channel owners, and group members —
-    // deduped by pubkey, you excluded.
+  // Phone book = everyone you can recognise: people you DM, channel owners, and group members —
+  // deduped by pubkey, you excluded (bech32 encode + profile store scan per contact + a group-member
+  // store scan per group). Extracted so it feeds BOTH the NewMessageScreen memo (below) and the
+  // GroupView "add member" contact picker (via onGetPhonebook) without duplicating the dedupe/resolve.
+  const buildPhonebookContacts = (): Contact[] => {
     const map = new Map<string, Contact>();
     const add = (pk?: string | null): void => {
       if (!pk || pk === currentUserPubkey || map.has(pk)) return;
@@ -1301,7 +1302,13 @@ export function MainScreen({
     channels.forEach(c => add(c.owner));
     groups.forEach(g => onGetGroupMembers?.(g.id)?.forEach(add));
     return [...map.values()];
-  }, [showNewMessage, feed, inbox, channels, groups, currentUserPubkey]);
+  };
+  // NewMessageScreen contact list (finding #5): previously rebuilt inline on every render while the
+  // modal was open. Compute only when it's open, once per snapshot.
+  const newMessageContacts = useMemo<Contact[]>(
+    () => (showNewMessage ? buildPhonebookContacts() : []),
+    [showNewMessage, feed, inbox, channels, groups, currentUserPubkey],
+  );
   const newMessageChannels = useMemo(
     () =>
       !showNewMessage
@@ -1341,6 +1348,7 @@ export function MainScreen({
         onOpenProfile={onGetProfile ? () => setOpenProfile(onGetProfile(openConversation.peer)) : undefined}
         onLookupEvent={onGetEvent}
         onOpenNostrPost={openEmbedTarget}
+        onOpenInviteLink={onAcceptInviteLink}
         blocked={peerBlocked}
         onBlock={onBlockUser ? () => onBlockUser(openConversation.peer) : undefined}
         onUnblock={onUnblockUser ? () => onUnblockUser(openConversation.peer) : undefined}
@@ -2416,6 +2424,7 @@ export function MainScreen({
           pictureRules={pictureRules}
           picturesSpentBytes={picturesSpentBytes}
           draftStore={draftStore}
+          onGetPhonebook={buildPhonebookContacts}
           name={openGroupState?.name ?? groups.find(g => g.id === openGroupId)?.name ?? 'group'}
           about={openGroupState?.about}
           closed={openGroupState?.closed}
@@ -2479,6 +2488,7 @@ export function MainScreen({
           // openChannelPostId directly, which nothing renders while a GROUP (not a channel) is
           // open — a dead tap.
           onOpenRef={openEmbedTarget}
+          onOpenInviteLink={onAcceptInviteLink}
           onOpenMember={onGetProfile ? pubkey => { setOpenGroupId(null); setOpenProfile(onGetProfile(pubkey)); } : undefined}
           onGetDisplayName={onGetProfile ? p => onGetProfile(p)?.name : undefined}
           sendStatus={sendStatus}

@@ -10,10 +10,14 @@ import type {NostrEventSummary} from '../../../ui/NostrLinkPreview';
 import {GradientAvatar} from '../../../ui/GradientAvatar';
 import {safeNpubEncode, shortenNpub} from '../../../util/npub';
 import {paragraphAlign} from '../../../ui/textDirection';
-import {embedFromSummary, embedFromSpaceRef} from '../../../feed/components/RefEmbed';
+import {embedFromSummary, embedFromSpaceRef, embedFromInviteLink} from '../../../feed/components/RefEmbed';
 import {colors, ctType, ctTracking, ctWeight, ctRadius, ctAvatar, ctSpace} from '../../tokens';
 import {npubFor, shortNpub} from './format';
 import {SPACE_EMBED_PREFIX, parseSpaceEmbed} from '../../spaceEmbed';
+import {parseInviteLink} from '../../invite';
+
+/** Prefix of a `stiq://channel/<id>` navigate-only invite link. */
+const INVITE_LINK_PREFIX = 'stiq://channel/';
 
 /** Decode any nostr: reference into the bits we can render (id for lookup, author, kind). */
 function decodeRef(uri: string): {id?: string; pubkey?: string; kind?: number} {
@@ -34,12 +38,48 @@ export function ReferencedCard({
   uri,
   onLookup,
   onOpenRef,
+  onOpenInvite,
 }: {
   uri: string;
   onLookup?: (id: string) => NostrEventSummary | null;
   /** Tap the card → open the referenced event. Omit to render a non-interactive card. */
   onOpenRef?: (id: string) => void;
+  /** Tap a `stiq://channel/<id>` invite card → run the in-app accept-invite flow with the RAW url. */
+  onOpenInvite?: (url: string) => void;
 }): React.JSX.Element | null {
+  // A `stiq://channel/<id>` invite link renders as a tappable card whose tap runs the IN-APP
+  // accept-invite flow (never the external-link path). The bare link carries no name — resolve a
+  // richer card from onLookup when the space's metadata happens to be cached, else the id-shape
+  // label. Per the tap contract, the FULL raw url (not a decoded id) is handed to onOpenInvite so
+  // the runtime's parseInviteLink can split any legacy fragment itself.
+  if (uri.startsWith(INVITE_LINK_PREFIX)) {
+    const parsed = parseInviteLink(uri);
+    if (!parsed) return null;
+    const summary = onLookup ? onLookup(parsed.spaceId) : null;
+    const view = embedFromInviteLink(parsed, summary);
+    const tappable = !!onOpenInvite;
+    return (
+      <Pressable
+        style={s.card}
+        disabled={!tappable}
+        onPress={tappable ? () => onOpenInvite!(uri) : undefined}
+        accessibilityLabel={tappable ? 'accept channel invite' : undefined}>
+        <Text style={s.label}>{view.kind}</Text>
+        <Text style={[s.title, paragraphAlign(view.title)]} numberOfLines={2}>{view.title}</Text>
+        {view.owner ? (
+          <Text style={s.owner} numberOfLines={1}>
+            {`by ${shortenNpub(safeNpubEncode(view.owner), {lead: 10, tail: 4})}`}
+          </Text>
+        ) : null}
+        {view.name ? (
+          <View style={s.authorRow}>
+            <GradientAvatar gradient={view.gradient} seed={view.seed} size={ctAvatar.refAuthor} shape={view.shape} />
+            <Text style={s.author} numberOfLines={1}>{view.name}</Text>
+          </View>
+        ) : null}
+      </Pressable>
+    );
+  }
   // A `stiq:space:…` token is SELF-CONTAINED (name + gradient carried in the token) — render it
   // fully offline, no onLookup round-trip. Per the tap contract, the FULL raw token (not a decoded
   // id) is handed to onOpenRef. A malformed token (parseSpaceEmbed returns null) renders nothing.

@@ -11,11 +11,11 @@
  * different filter. This module stays scoped to metadata + channels, which ARE correctly
  * raw-key-scoped (channels are real-key signed, never blind).
  */
-import * as nip19 from 'nostr-tools/nip19';
 import {Kind} from '../nostr/events';
 import type {EventStore} from '../nostr/store';
 import type {FeedItem} from '../feed/feed';
 import {parseChannel} from '../channels/channels';
+import {safeNpubEncode} from '../util/npub';
 
 export interface ChannelSummary {
   id: string; // channel-create (kind 40) event id
@@ -69,7 +69,7 @@ export function buildProfile(store: EventStore, pubkey: string): Profile {
 
   return {
     pubkey,
-    npub: nip19.npubEncode(pubkey),
+    npub: safeNpubEncode(pubkey),
     name: str(meta.name),
     about: str(meta.about),
     picture: str(meta.picture),
