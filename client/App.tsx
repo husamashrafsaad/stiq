@@ -2708,7 +2708,8 @@ function App(): React.JSX.Element {
         });
       }
 
-      void runCascade();
+      // Tor's cold start is deliberately GATED ON HYDRATION — see startColdCascade below. It used to
+      // fire here, before runtime.init(), and that was the single biggest cold-start bug in the app.
       // init() sets the real enrolled state (keystore read) and emits before it resolves; flip
       // `hydrated` once it settles so the splash hands off straight to the correct screen. A failed
       // init still flips `hydrated` (so the UI leaves the splash), and the failure is recorded in the
@@ -2732,6 +2733,35 @@ function App(): React.JSX.Element {
       // promise) — so if this Retry's runtime.init() call lands while the original is still pending,
       // both attempts settle off the SAME underlying run, and only the current one's handler below
       // acts on it.
+      // Start the cold Tor cascade exactly once, and NOT before runtime.init() has hydrated.
+      //
+      // THE BUG THIS FIXES (device-proven 2026-07-15, logcat + torrc): Tor reads client auth only at
+      // startup, from the ClientOnionAuthDir named in its torrc. That line is written only when
+      // manager.connect() can resolve a credential — and resolveOnionAuth() reads getActiveOnionAuth(),
+      // an IN-MEMORY value that only exists after init() hydrates the active community
+      // (AppRuntime → setActiveOnionAuth). Starting the cascade before init() therefore wrote a torrc
+      // with NO ClientOnionAuthDir at all, so the daemon had no key for the members-only onion and
+      // every dial failed `0xF4 MISSING client authorization` — a fatal error no retry can fix.
+      //
+      // The app only ever recovered by ACCIDENT: four failures tripped the transport escalation, which
+      // restarts Tor — and by then the credential had hydrated, so the new torrc carried it. The ladder
+      // walk to obfs4/snowflake was never about censorship; it was an expensive way to restart the
+      // daemon. That is the whole "4m16s to usable when direct Tor was up in 4.3s".
+      //
+      // Waiting costs the init() duration (a keystore read + SQLCipher open, ~sub-second) and buys a
+      // first dial that can actually succeed. The timeout path still starts Tor, so a hung init()
+      // degrades to today's behaviour instead of never connecting. Un-enrolled first launch is
+      // unaffected: no community means no credential to wait for, and onboarding drives its own
+      // restart once a join code supplies one (see isOnionAuthActive above).
+      let coldCascadeStarted = false;
+      const startColdCascade = (): void => {
+        if (coldCascadeStarted || disposed) {
+          return;
+        }
+        coldCascadeStarted = true;
+        void runCascade();
+      };
+
       const attemptInit = (): void => {
         const attempt = ++initAttempt;
         // Captured locally (not just the shared `currentInitTimer`) so THIS attempt's finally handler
@@ -2741,6 +2771,10 @@ function App(): React.JSX.Element {
           if (!isCurrentInitAttempt(attempt, initAttempt, disposed)) return;
           setInitTimedOut(true);
           setHydrated(true);
+          // init() is stuck, so the onion-auth credential may never arrive. Start Tor anyway rather
+          // than wait forever: without a credential this is exactly today's behaviour, and the
+          // recovery screen still needs a network path for a Retry to get anywhere.
+          startColdCascade();
         }, INIT_TIMEOUT_MS);
         currentInitTimer = myTimer;
 
@@ -2753,6 +2787,10 @@ function App(): React.JSX.Element {
             // The runtime is genuinely ready now — replay any deep link that arrived while it
             // wasn't (bug 2; see deliverDeepLink above).
             initComplete = true;
+            // Hydration done ⇒ getActiveOnionAuth() now returns the active community's reach
+            // credential, so the daemon's very first torrc carries its ClientOnionAuthDir. This is
+            // the call that must not happen any earlier (see startColdCascade).
+            startColdCascade();
             if (pendingDeepLink) {
               const url = pendingDeepLink;
               pendingDeepLink = null;
