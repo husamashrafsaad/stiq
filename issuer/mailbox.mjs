@@ -162,6 +162,15 @@ export function clampHighWater(createdAt, nowSec) {
   return createdAt > nowSec + HIGHWATER_SKEW_SECONDS ? nowSec : createdAt;
 }
 
+// Route .onion through Tor's SOCKS proxy; reach a direct ws (e.g. an SSH tunnel to the relay's
+// localhost port) without it, so a Tor-less dashboard host can still service the mailbox. The
+// transport is chosen purely from the URL — pure + exported so the branch (previously inline and
+// untested — 0% coverage per the hardening audit) has a direct unit test independent of a real
+// WebSocket/SOCKS connection.
+export function isOnionRelayUrl(url) {
+  return /\.onion(?::\d+)?(?:\/|$)/i.test(String(url ?? ''));
+}
+
 /** Count leading zero bits of a hex event id (NIP-13 difficulty). */
 function leadingZeroBits(idHex) {
   let count = 0;
@@ -384,8 +393,8 @@ export async function startMailbox(o) {
     if (stopped) return;
     // Route .onion through Tor's SOCKS proxy; reach a direct ws (e.g. an SSH tunnel to the
     // relay's localhost port) without it, so a Tor-less dashboard host can still service the
-    // mailbox. The transport is chosen purely from the URL.
-    const isOnion = /\.onion(?::\d+)?(?:\/|$)/i.test(o.relayUrl);
+    // mailbox. The transport is chosen purely from the URL (isOnionRelayUrl, exported above).
+    const isOnion = isOnionRelayUrl(o.relayUrl);
     const wsOpts = isOnion ? {agent: new SocksProxyAgent(socks)} : {};
     const socket = new WebSocket(o.relayUrl, wsOpts);
     ws = socket;
