@@ -129,7 +129,28 @@ One Sonnet code-reviewer pass over the full branch diff. Verdict was FIX-FIRST; 
 4. **On-device measurement** (plan §2 targets): background 5min→foreground **<1s**; swipe-away→reopen **<3s**; post RTT **−30–50%** (after the server flip); deep-sleep survival with exemption granted.
 5. **Cherry-pick the coordination doc to master** so parallel sessions see the file claims: from the main checkout, `git cherry-pick b772e25` (or just copy `TOR_WORKSTREAM_COORDINATION.md`).
 
-**Rollback levers:** `TOR_DORMANCY=false` (config.ts) for background behavior · `TOR_REATTACH=false` (StiqTorModule.kt) for daemon adoption · delete `stiq-base.conf` + `systemctl reload tor` for single-onion (address unchanged, zero data loss).
+**Rollback levers — and their real limits (corrected, finding X2):**
+
+| Lever | Reverts | Does NOT revert |
+|---|---|---|
+| `TOR_DORMANCY=false` (`config.ts`) | background dormancy policy | — |
+| `TOR_REATTACH=false` (`StiqTorModule.kt`) | daemon adoption on `startTor()` | — |
+| `stiq-up.sh --no-single-onion` | server single-onion (`.onion` unchanged, zero data loss) | — |
+
+**The flags are NOT a full rollback, and the previous wording implied they were.** Neither flag
+gates the **S0/W2 manifest changes** — `stopWithTask=false` and the persistent `IMPORTANCE_MIN`
+foreground-service notification ship regardless of both. They are compiled into the APK, so
+reverting them requires a **code change and a rebuild**, not a flag flip. Anyone reaching for
+"just turn the flags off" during an incident needs to know that before they reach.
+
+Single-onion rollback specifics (corrected):
+- Use **`restart`, not `reload`** — a reload does not reliably un-apply `SocksPort` /
+  `HiddenServiceSingleHopMode`, so you can believe you rolled back while tor is still single-hop.
+- **Release `9050` first** if `tor@stiq-client` is running, or tor cannot rebind its default
+  SocksPort and the box wedges with every onion down. `stiq-up.sh --no-single-onion` now does this
+  in the right order for you; the by-hand path does not. See `RUNBOOK_SINGLE_ONION.md` Part (c).
+- The choice is now **remembered** (`/var/lib/stiq/single_onion.choice`) — a later routine re-run
+  will not silently re-flip it back on.
 
 ---
 
