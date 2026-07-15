@@ -5,8 +5,12 @@ jest.mock('@react-native-async-storage/async-storage', () =>
 );
 jest.mock('@notifee/react-native', () => ({}), {virtual: true});
 
-// SCOPED_CHANNEL_SYNC forced ON — the flag ships default OFF (bug 8 is dark), so this is the only
-// place the runtime's channel open/close plumbing is exercised. TIMING_JITTER off for the same reason
+// SCOPED_CHANNEL_SYNC forced ON. The flag shipped dark and was flipped ON on 2026-07-15, so this now
+// AGREES with the committed value rather than overriding it — kept explicit anyway, because this file
+// tests plumbing that only exists in the ON state (openChannel/closeChannel are no-ops when the flag
+// is off), so it should state the precondition it needs instead of inheriting it and silently
+// becoming vacuous if the flag is ever rolled back. The committed value itself is pinned, unmocked,
+// in nostr/subscriptionPlan.channels.on.test.ts. TIMING_JITTER off for the same reason
 // AppRuntime.groups.test.ts disables it: these assertions run against synchronous flushes.
 jest.mock('../config', () => ({
   ...jest.requireActual('../config'),

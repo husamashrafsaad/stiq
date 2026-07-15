@@ -219,8 +219,10 @@ describe('splitMediaBlobs — publish-side', () => {
   });
 });
 
-describe('splitMediaBlobsIfEnabled — the ship-dark gate', () => {
-  it('flag OFF is a byte-identical no-op: media keeps riding inline, exactly as today', () => {
+describe('splitMediaBlobsIfEnabled — the LAZY_MEDIA_BLOBS gate', () => {
+  // `enabled` is an explicit parameter here, so both branches are exercised directly whatever the
+  // committed const says — no config mock needed, and the OFF branch stays covered now that ON ships.
+  it('flag OFF is a byte-identical no-op: media keeps riding inline, as it did before the split', () => {
     const body = `hi ${picToken('cat')}`;
     const {blobs, body: out} = splitMediaBlobsIfEnabled(body, signer(), false);
     expect(blobs).toEqual([]);
@@ -239,12 +241,32 @@ describe('splitMediaBlobsIfEnabled — the ship-dark gate', () => {
     expect(body).toContain('STIQBLOB');
   });
 
-  it('defaults to the committed flag value (currently OFF — pending the relay allow-listing 30351)', () => {
-    // Pins the shipped default. When the relay ships and LAZY_MEDIA_BLOBS flips true, this flips to
-    // expecting a split — a deliberate, visible edit rather than a silent behaviour change.
-    const {blobs, body: out} = splitMediaBlobsIfEnabled(picToken('cat'), signer());
-    expect(blobs).toEqual([]);
-    expect(out).toBe(picToken('cat'));
+  /**
+   * THE TRIPWIRE ON AN ACCIDENTAL FLIP — now pointing the other way.
+   *
+   * `enabled` defaults to the LAZY_MEDIA_BLOBS const, and this file does not mock the config, so
+   * this is the one assertion here that reads what a real build does. It shipped OFF, pending the
+   * relay allow-listing kind 30351 on BOTH its gates; the relay was redeployed and verified on
+   * 2026-07-15 and the flag was flipped ON, so the expectation moved with it — a deliberate, visible
+   * edit, which is exactly what the previous version of this test demanded and got.
+   *
+   * Flipping it back OFF is a LEGITIMATE ROLLBACK, not a bug: the read path is unconditional, so
+   * bodies published while it was on keep working forever, and the OFF write path is still fully
+   * covered (the two tests above, plus mediaBlobPublish.off.test.ts end-to-end). It must simply be
+   * CONSCIOUS — because OFF silently puts every composed picture's ≤48KB (and voice's ≤267KB) of
+   * base64 back inside the post body, streamed to every member on the feed REQ whether or not they
+   * ever tap it. That is bug 2, and nothing else in the suite would notice its return.
+   */
+  it('defaults to the committed flag value — currently ON (the relay admits 30351 as of 2026-07-15)', () => {
+    const token = picToken('cat');
+    const {blobs, body: out} = splitMediaBlobsIfEnabled(token, signer());
+    expect(blobs).toHaveLength(1);
+    expect(out).not.toBe(token);
+    expect(out).toContain('STIQBLOB');
+    // The bytes moved rather than vanished — the default must be the real split, not a rewrite.
+    expect(readMediaBlobPayload(blobs[0]!)).toBe(
+      (extractInlinePictures(token)[0]!.source as {payloadBase64: string}).payloadBase64,
+    );
   });
 });
 

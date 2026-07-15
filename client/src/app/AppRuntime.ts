@@ -7631,11 +7631,11 @@ export class AppRuntime {
    * because minting draws tokens over Tor too, and A's picture bytes must no more land in B's store
    * than A's post must land in B's feed.
    *
-   * LAZY MEDIA BLOBS (ship-dark): the body's inline media is split out into its own blob events
+   * LAZY MEDIA BLOBS (ON since 2026-07-15): the body's inline media is split out into its own blob events
    * first (mintMediaBlobs), and the post is then published with a DELIVERY DEPENDENCY on them
    * (publishOptimistic's `dependsOn` → deliver()'s gate), so a post is never sent to the relay ahead
    * of the picture it shows. Flag off ⇒ mintMediaBlobs is a no-op and `dependsOn` is empty, so this
-   * method behaves byte-identically to before it existed.
+   * method behaves byte-identically to pre-2026-07-15 (the supported rollback).
    */
   private async signPendingWrite(intent: PendingWrite): Promise<void> {
     try {
@@ -7758,7 +7758,7 @@ export class AppRuntime {
       : publishPost(this.feedSigner, body, intent.tags, this.mediaForContent(intent.content), intent.contentWarning, intent.label);
   }
 
-  // ── lazy media blobs: publish-side split (ship-dark behind LAZY_MEDIA_BLOBS) ───────────────────
+  // ── lazy media blobs: publish-side split (gated on LAZY_MEDIA_BLOBS; ON since 2026-07-15) ──────
 
   /**
    * The payloads {@link mintMediaBlobs} would move out of `content`, in body order — a DRY RUN that
@@ -7815,7 +7815,7 @@ export class AppRuntime {
    * pipeline (persistPendingCompose → loadPendingCompose → unsignedForPending → drainPendingPosts)
    * carries the split forward with no extra bookkeeping and re-entry is a no-op.
    *
-   * NO-OP, byte-identical to today, when LAZY_MEDIA_BLOBS is off, when the body carries no inline
+   * NO-OP, byte-identical to pre-2026-07-15, when LAZY_MEDIA_BLOBS is off, when the body carries no inline
    * media, or when the body was already split (a re-queued intent) — in every one of those cases
    * `intent` is returned untouched and not a single blob is signed.
    *

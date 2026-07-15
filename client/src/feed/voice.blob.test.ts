@@ -7,8 +7,12 @@
  *      base64 INLINE — either inside a `[[voice:…]]` body token or as a standalone kind-1222 event
  *      whose whole content is a `data:` URI. Every user's local SQLite cache is full of both. They
  *      must keep parsing and playing forever, with no fetch and no migration. This is not a
- *      transitional concern: the write path ships dark (LAZY_MEDIA_BLOBS=false), so inline is what
- *      this client still composes TODAY.
+ *      transitional concern, and it did not stop being one when LAZY_MEDIA_BLOBS flipped ON
+ *      (2026-07-15). It got MORE permanent, for three reasons that have no end date: every clip
+ *      composed by every build shipped before the flip is inline and immutable on the relay; a
+ *      member on an older APK keeps composing inline into the same community feed; and the OFF
+ *      rollback (still supported, still tested) composes inline again. A blob-only reader would go
+ *      deaf on all three.
  *   2. The new blob-reference form parses through the same path to the same shape, so the player
  *      cannot tell the two apart.
  */

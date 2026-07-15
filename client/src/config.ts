@@ -306,8 +306,16 @@ export const AUTHOR_NOTE_ENABLED = false as boolean;
  * PUBLISH inline media (pictures, and later voice) as separate, lazily-fetched blob events rather
  * than as base64 inside the post body — see feed/mediaBlob.ts.
  *
- * OFF = byte-identical to today: a composed picture keeps riding inline in the body, exactly as
- * every picture in the wild already does.
+ * ON — the committed value since 2026-07-15, once the relay precondition below was met and verified:
+ * a composed picture's (and voice clip's) bytes go out as their own kind-30351 event and the body
+ * carries a 72-char reference, so the feed REQ stops streaming every picture in the community to
+ * every member whether or not they ever tap it. That is bug 2.
+ *
+ * OFF is the supported ROLLBACK, and is byte-identical to before the split existed: a composed
+ * picture keeps riding inline in the body, exactly as every picture already in the wild does. It
+ * remains fully covered (app/mediaBlobPublish.off.test.ts, app/mediaBlobPublish.channel.off.test.ts,
+ * feed/mediaBlob.test.ts's explicit-`false` cases) — deliberately, because a rollback is only ever
+ * reached in an incident, and one that half-works is worse than none.
  *
  * This gates the WRITE path ONLY. The read path is unconditional and always has been safe to ship:
  * a body carrying a blob reference renders and fetches correctly regardless of this flag, and a body
@@ -315,7 +323,14 @@ export const AUTHOR_NOTE_ENABLED = false as boolean;
  * device composes next, and flipping it back off never strands content — bodies published while it
  * was on keep working forever.
  *
- * ⚠️ DO NOT FLIP UNTIL THE RELAY SHIPS. TWO relay-side changes are required, not one — a blob is a
+ * ✅ RELAY PRECONDITION MET — DEPLOYED + VERIFIED 2026-07-15 (binary 62ef1ab1…, NRestarts=0, no errors).
+ * Both gates below now admit 30351 on the live relay, via TWO DIFFERENT mechanisms — and the first one
+ * is a trap worth recording: a deployed `config.json` that carries its own `allowed_kinds` array
+ * OVERRIDES `DefaultAllowedKinds` entirely (config.go's `len(c.AllowedKinds)==0` fallback). It DID
+ * (42 kinds, no 30351), so the Go change alone was silently inert and the file had to be patched on the
+ * box too (now 43). The history below is kept because it explains why this flag exists at all:
+ *
+ * ⚠️ (historical — the precondition that had to be met first) TWO relay-side changes are required, not one — a blob is a
  * blind, token-bearing event (AppRuntime.mintMediaBlobs signs it through the same feedSigner as a
  * post, because that signer is what mints the fresh throwaway key each blob must have), so it is
  * gated twice on the way in:
@@ -337,7 +352,7 @@ export const AUTHOR_NOTE_ENABLED = false as boolean;
  * well-formedness check passes) and the chip then fails to decode. Turning this on together with
  * content encryption needs readMediaBlobPayload to route through `resolveContent` first.
  */
-export const LAZY_MEDIA_BLOBS = false as boolean;
+export const LAZY_MEDIA_BLOBS = true as boolean;
 
 /**
  * PIN lock triggers (bug round 2026-07-15, user decision — see BUGROUND_COORDINATION.md). Before
@@ -422,13 +437,15 @@ export const PIN_LOCK_UI = false as boolean;
  * reading from the relay is messy and it's heavy … only what the user is expected to click on is
  * requested/loaded … e.g. only the channels they are a part of"*).
  *
- * OFF (default) is BYTE-IDENTICAL to today: NIP-53 LiveChat (1311) stays inside the firehose kind
+ * OFF is the supported ROLLBACK — it was the committed default while this shipped dark, and is
+ * BYTE-IDENTICAL to master before bug 8: NIP-53 LiveChat (1311) stays inside the firehose kind
  * set, no `channels` subscription is emitted, `AppRuntime.openChannel/closeChannel` are no-ops (the
  * App.tsx deps they call are not wired), and every derived list (TEXT_ONLY_FEED_KINDS, the
  * negentropy reconcile universe, the feed scroll-back filter) resolves to exactly the arrays it
- * resolves to on master.
+ * resolved to before this round. Still fully covered, in nostr/subscriptionPlan.channels.off.test.ts.
  *
- * ON, kind 1311 leaves the unscoped firehose and arrives ONLY through membership-scoped REQs:
+ * ON — the committed value since 2026-07-15 — kind 1311 leaves the unscoped firehose and arrives
+ * ONLY through membership-scoped REQs:
  *   1. A standing `channels` sub — `{kinds:[1311], '#a': <cover set>, limit}` — carrying the
  *      channel coordinates the member is actually in, MIXED with `MIN_DECOY_POOL`-gated decoy
  *      coordinates drawn from the same frozen, `me`-keyed, Math.random-free machinery the DM /
@@ -461,4 +478,4 @@ export const PIN_LOCK_UI = false as boolean;
  * notification list and the live push to the member's own channel set, so a decoy can never surface
  * as a notification.
  */
-export const SCOPED_CHANNEL_SYNC = false as boolean;
+export const SCOPED_CHANNEL_SYNC = true as boolean;

@@ -12,6 +12,7 @@ import {
   highWaterSince,
   selfProfileSince,
   FEED_KINDS,
+  FIREHOSE_FEED_KINDS,
   TEXT_ONLY_FEED_KINDS,
 } from './subscriptionPlan';
 import {
@@ -49,6 +50,24 @@ function selfProfile(sk: Uint8Array, createdAt: number): Event {
 /** Deterministic sampler: take the first n elements (preserves order for assertions). */
 const takeFirst = <T,>(arr: readonly T[], n: number): T[] => arr.slice(0, n);
 
+/**
+ * WHY THE FILTER ASSERTIONS BELOW NAME `FIREHOSE_FEED_KINDS`, NOT `FEED_KINDS`.
+ *
+ * These are flag-agnostic tests: they pin the SHAPE of the wire filters (limit vs since, cold vs
+ * warm, the watermark clamp) and the decoy machinery — never which kinds the firehose happens to
+ * want. They named `FEED_KINDS` only because the two were the same array until SCOPED_CHANNEL_SYNC
+ * shipped; with the flag ON they diverge (1311 moved to the scoped `channels` sub), and the naming
+ * became an accident that failed 12 of these tests for a reason none of them is about.
+ *
+ * `FIREHOSE_FEED_KINDS` is the module's own name for "what the unscoped firehose asks for", which is
+ * what these filters are supposed to carry in EITHER flag state — so this file now passes on both,
+ * and keeps testing what it was written to test. It is not a weaker assertion: it is still an exact
+ * `toEqual` against a named export, so a filter that carried the wrong universe still fails here.
+ * WHAT that export contains per flag state is pinned separately and deliberately, in
+ * subscriptionPlan.channels.on.test.ts (committed config) and .channels.off.test.ts (mocked OFF) —
+ * one fact, one home, asserted against both states rather than whichever one happens to ship.
+ */
+
 describe('highWaterSince', () => {
   it('is undefined for a cold cache and high-water minus overlap when warm', () => {
     const store = new InMemoryEventStore();
@@ -72,13 +91,13 @@ describe('highWaterSince', () => {
     expect(highWaterSince(quiet, [Kind.Post], 300)).toBe(9_700);
   });
 
-  it('buildFeedFilter honors the snapshotHighWater floor on a cache blanked for FEED_KINDS', () => {
+  it('buildFeedFilter honors the snapshotHighWater floor on a cache blanked for the firehose kinds', () => {
     const store = new InMemoryEventStore();
     // Cold store (no rows) → normally a cold `limit` filter; the snapshot floor turns it into a
     // bounded `since` window instead so the blanked kind isn't re-fetched from the cold horizon.
-    expect(buildFeedFilter(store, 300, 50)).toEqual({kinds: FEED_KINDS, limit: 50});
+    expect(buildFeedFilter(store, 300, 50)).toEqual({kinds: FIREHOSE_FEED_KINDS, limit: 50});
     expect(buildFeedFilter(store, 300, 50, {[Kind.Post]: 100_000})).toEqual({
-      kinds: FEED_KINDS,
+      kinds: FIREHOSE_FEED_KINDS,
       since: 99_700,
     });
   });
@@ -156,7 +175,12 @@ describe('TEXT_ONLY_FEED_KINDS (T10-S6 low-bandwidth degraded reconcile)', () =>
     expect(TEXT_ONLY_FEED_KINDS).not.toContain(KIND_MEDIA_BLOB); // 30351
   });
 
-  it('keeps the text feed kinds: post, reaction, comment, report, article, polls, channels', () => {
+  // LiveChat (1311) is deliberately NOT in this list: whether it belongs to the text-only set is a
+  // function of SCOPED_CHANNEL_SYNC (ON, it is not on the firehose at all, so it cannot be part of a
+  // firehose reconcile's universe), and that fact is pinned per-state in
+  // subscriptionPlan.channels.on.test.ts / .channels.off.test.ts. What belongs HERE is the part that
+  // holds in both states: the low-bandwidth degradation drops MEDIA, never ordinary text content.
+  it('keeps the text feed kinds: post, reaction, comment, report, article, polls, channel defs', () => {
     expect(TEXT_ONLY_FEED_KINDS).toEqual(
       expect.arrayContaining([
         Kind.Post,
@@ -166,17 +190,19 @@ describe('TEXT_ONLY_FEED_KINDS (T10-S6 low-bandwidth degraded reconcile)', () =>
         Kind.Article,
         Kind.Poll,
         Kind.PollResponse,
-        Kind.LiveChat,
         Kind.LiveActivity,
       ]),
     );
   });
 
-  it('is exactly FEED_KINDS minus the excluded media kinds (a strict, derived subset)', () => {
+  it('is exactly the firehose kinds minus the excluded media kinds (a strict, derived subset)', () => {
+    // Derived from FIREHOSE_FEED_KINDS, not FEED_KINDS: SYNC_LOW_BANDWIDTH and SCOPED_CHANNEL_SYNC
+    // are independent, and this is what makes them COMPOSE — a low-bandwidth reconcile must still
+    // respect channel scoping instead of quietly re-pulling 1311 unscoped through the back door.
     const excluded = new Set([KIND_VOICE_MESSAGE, KIND_VOICE_COMMENT, KIND_MEDIA_BLOB]);
-    expect(TEXT_ONLY_FEED_KINDS).toEqual(FEED_KINDS.filter(k => !excluded.has(k)));
-    // Every text kind is drawn from FEED_KINDS — nothing new is invented.
-    TEXT_ONLY_FEED_KINDS.forEach(k => expect(FEED_KINDS).toContain(k));
+    expect(TEXT_ONLY_FEED_KINDS).toEqual(FIREHOSE_FEED_KINDS.filter(k => !excluded.has(k)));
+    // Every text kind is drawn from the firehose set — nothing new is invented.
+    TEXT_ONLY_FEED_KINDS.forEach(k => expect(FIREHOSE_FEED_KINDS).toContain(k));
   });
 
   it('leaves FEED_KINDS itself UNCHANGED (still carries the voice kinds)', () => {
@@ -231,7 +257,7 @@ describe('createFeedAndDmPlan', () => {
     const store = new InMemoryEventStore();
     const plan = createFeedAndDmPlan({store, getMyPubkey: () => undefined, feedLimit: 500});
     const subs = plan();
-    expect(subs).toEqual([{subId: 'feed', filter: {kinds: FEED_KINDS, limit: 500}}]);
+    expect(subs).toEqual([{subId: 'feed', filter: {kinds: FIREHOSE_FEED_KINDS, limit: 500}}]);
   });
 
   it('cold cache: the feed sub is ALWAYS present (never omitted) and defaults to COLD_FEED_LIMIT (50)', () => {
@@ -239,7 +265,7 @@ describe('createFeedAndDmPlan', () => {
     const plan = createFeedAndDmPlan({store, getMyPubkey: () => undefined});
     const subs = plan();
     // Bug #3/#4: no `omitFeed` escape hatch exists anymore — the standing live REQ always runs.
-    expect(subs).toEqual([{subId: 'feed', filter: {kinds: FEED_KINDS, limit: 50}}]);
+    expect(subs).toEqual([{subId: 'feed', filter: {kinds: FIREHOSE_FEED_KINDS, limit: 50}}]);
   });
 
   it('warm cache: feed sub stays limit-only, never `since`-bounded, even with a recent high-water mark', () => {
@@ -250,7 +276,7 @@ describe('createFeedAndDmPlan', () => {
     // The standing live REQ must never carry a `since`: khatru applies it to live-broadcast
     // events too, so a since-bounded live tail would silently drop back-dated blind posts,
     // delayed/resent posts, or clock-skewed events whose created_at falls below it.
-    expect(feed.filter).toEqual({kinds: FEED_KINDS, limit: 50});
+    expect(feed.filter).toEqual({kinds: FIREHOSE_FEED_KINDS, limit: 50});
   });
 
   it('feed sub is limit-only regardless of how high the cached high-water mark is', () => {
@@ -260,7 +286,7 @@ describe('createFeedAndDmPlan', () => {
     store.save(postBy(generateSecretKey(), 9_999_999));
     const plan = createFeedAndDmPlan({store, getMyPubkey: () => undefined, overlapSeconds: 1});
     const feed = plan().find(s => s.subId === 'feed')!;
-    expect(feed.filter).toEqual({kinds: FEED_KINDS, limit: 50});
+    expect(feed.filter).toEqual({kinds: FIREHOSE_FEED_KINDS, limit: 50});
     expect(feed.filter.since).toBeUndefined();
   });
 
@@ -270,7 +296,7 @@ describe('createFeedAndDmPlan', () => {
     // recent-delta window (App.tsx) — those queries terminate, so a `since` is safe there.
     const store = new InMemoryEventStore();
     store.save(postBy(generateSecretKey(), 10_000));
-    expect(buildFeedFilter(store, 300)).toEqual({kinds: FEED_KINDS, since: 9_700});
+    expect(buildFeedFilter(store, 300)).toEqual({kinds: FIREHOSE_FEED_KINDS, since: 9_700});
   });
 
   it('enrolled but too few members: DM history stays private and is delivered in bounded pages', () => {
@@ -490,12 +516,12 @@ describe('createFeedAndDmPlan', () => {
 
 describe('buildLiveFeedFilter', () => {
   it('is always limit-only, defaulting to COLD_FEED_LIMIT (50)', () => {
-    expect(buildLiveFeedFilter()).toEqual({kinds: FEED_KINDS, limit: 50});
+    expect(buildLiveFeedFilter()).toEqual({kinds: FIREHOSE_FEED_KINDS, limit: 50});
   });
 
   it('honors a custom feedLimit and never adds a since', () => {
     const filter = buildLiveFeedFilter(500);
-    expect(filter).toEqual({kinds: FEED_KINDS, limit: 500});
+    expect(filter).toEqual({kinds: FIREHOSE_FEED_KINDS, limit: 500});
     expect(filter.since).toBeUndefined();
   });
 });
@@ -526,20 +552,20 @@ describe('buildReconcileFilter (T10 watermark reconcile window)', () => {
   it('cold empty store, no watermark → bounded by limit (no since), identical to buildFeedFilter cold', () => {
     const store = new InMemoryEventStore();
     const filter = buildReconcileFilter(store, {feedLimit: 500});
-    expect(filter).toEqual({kinds: FEED_KINDS, limit: 500});
+    expect(filter).toEqual({kinds: FIREHOSE_FEED_KINDS, limit: 500});
     expect(filter.since).toBeUndefined();
     // Regression firewall: buildFeedFilter cold output is byte-unchanged for the same store state.
-    expect(buildFeedFilter(store, 300, 500)).toEqual({kinds: FEED_KINDS, limit: 500});
+    expect(buildFeedFilter(store, 300, 500)).toEqual({kinds: FIREHOSE_FEED_KINDS, limit: 500});
   });
 
   it('warm store, no watermark → since = highWaterSince, identical to buildFeedFilter warm', () => {
     const store = new InMemoryEventStore();
     store.save(postBy(generateSecretKey(), 10_000));
     const filter = buildReconcileFilter(store, {overlapSeconds: 300});
-    expect(filter).toEqual({kinds: FEED_KINDS, since: 9_700});
+    expect(filter).toEqual({kinds: FIREHOSE_FEED_KINDS, since: 9_700});
     expect(filter.limit).toBeUndefined();
     // buildFeedFilter warm output is byte-unchanged and matches the no-watermark reconcile window.
-    expect(buildFeedFilter(store, 300)).toEqual({kinds: FEED_KINDS, since: 9_700});
+    expect(buildFeedFilter(store, 300)).toEqual({kinds: FIREHOSE_FEED_KINDS, since: 9_700});
   });
 
   it('watermark present but OLDER than the window → since clamped up to the rolling window floor', () => {
@@ -590,10 +616,10 @@ describe('buildReconcileFilter (T10 watermark reconcile window)', () => {
 
   // ── T10-S6 kinds override: the low-bandwidth path passes TEXT_ONLY_FEED_KINDS so the wire filter
   //    and getItems agree on the identical kind universe. ──
-  it('kinds override → the filter carries EXACTLY the passed kind set (default stays FEED_KINDS)', () => {
+  it('kinds override → the filter carries EXACTLY the passed kind set (default stays the firehose set)', () => {
     const store = new InMemoryEventStore();
     const cold = buildReconcileFilter(store, {feedLimit: 50});
-    expect(cold.kinds).toEqual(FEED_KINDS); // default is unchanged
+    expect(cold.kinds).toEqual(FIREHOSE_FEED_KINDS); // default is unchanged
 
     const textOnly = buildReconcileFilter(store, {feedLimit: 50, kinds: TEXT_ONLY_FEED_KINDS});
     expect(textOnly.kinds).toEqual(TEXT_ONLY_FEED_KINDS);

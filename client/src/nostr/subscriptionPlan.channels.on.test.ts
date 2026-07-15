@@ -1,13 +1,18 @@
-// SCOPED_CHANNEL_SYNC (config.ts) — ship-dark for bug 8 (membership-scoped channel sync). jest.mock
-// hoists above the imports, the same pattern MainScreen.authorNote.on.test.tsx uses for
-// AUTHOR_NOTE_ENABLED. The flag ships default OFF, so this file is the ONLY place the scoped
-// behaviour is exercised; the OFF side (byte-identical-to-today) is pinned in
-// subscriptionPlan.channels.off.test.ts.
+// SCOPED_CHANNEL_SYNC (config.ts) — bug 8 (membership-scoped channel sync), ON.
 //
-// A separate file, not jest.resetModules() inside one: subscriptionPlan derives module-level
+// ⚠️ THIS FILE DELIBERATELY DOES NOT MOCK THE CONFIG. The flag shipped dark and was flipped ON on
+// 2026-07-15 once the relay precondition was verified, so ON is now the COMMITTED default and this
+// file reads it straight from config.ts. That is the point: every assertion below runs against the
+// kind sets and subscriptions a real build actually emits, not against a mock's idea of them. The
+// tripwire in the first describe block is what makes that explicit and catches an accidental flip.
+// The OFF path (the supported rollback) is still covered — it moved to a mock in
+// subscriptionPlan.channels.off.test.ts, the exact mirror image of the arrangement that held while
+// the flag was dark.
+//
+// Separate files rather than jest.resetModules() inside one: subscriptionPlan derives module-level
 // constants (FIREHOSE_FEED_KINDS, TEXT_ONLY_FEED_KINDS) from the flag at import time, so the flag
-// must be settled before the module is first evaluated.
-jest.mock('../config', () => ({...jest.requireActual('../config'), SCOPED_CHANNEL_SYNC: true}));
+// must be settled before the module is first evaluated. (resetModules + dynamic require also
+// desyncs module instances — see BUGROUND_STATE, Slot E.)
 
 /**
  * Bug 8 — kind 1311 (NIP-53 channel messages) off the unscoped firehose and onto a membership-scoped
@@ -37,6 +42,7 @@ import {
   TEXT_ONLY_FEED_KINDS,
   FEED_KINDS,
 } from './subscriptionPlan';
+import {SCOPED_CHANNEL_SYNC} from '../config';
 import {InMemoryEventStore} from './store';
 import {Kind} from './events';
 
@@ -104,6 +110,28 @@ function freshFrozenStore(): {load: (k: string) => readonly string[] | undefined
   const frozen = new Map<string, readonly string[]>();
   return {load: k => frozen.get(k), save: (k, d) => { frozen.set(k, d); }};
 }
+
+describe('SCOPED_CHANNEL_SYNC — the committed flag value', () => {
+  /**
+   * THE TRIPWIRE ON AN ACCIDENTAL FLIP — now pointing the other way.
+   *
+   * This flag shipped `false` (dark) and was flipped `true` on 2026-07-15, after the relay was
+   * redeployed and verified. Everything below this test asserts the ON behaviour against the REAL
+   * config, so this one line is what stops the whole file from quietly becoming a no-op: flip the
+   * const back and this fails first and by name, instead of the suite silently re-testing the
+   * firehose it was written to prove we had left.
+   *
+   * Turning it OFF again is a LEGITIMATE ROLLBACK — the OFF path is fully supported, still covered
+   * (subscriptionPlan.channels.off.test.ts), and costs only bandwidth. It must simply be a
+   * CONSCIOUS act: flipping the const means owning that every channel's messages go back to
+   * streaming to every member, whether or not they joined. This test is the acknowledgement, not a
+   * veto — a real rollback re-points this line and its twin in the .off. suite, and that edit is
+   * exactly the visible record the change deserves.
+   */
+  it('is committed ON (this is the tripwire on an accidental flip back to the firehose)', () => {
+    expect(SCOPED_CHANNEL_SYNC).toBe(true);
+  });
+});
 
 describe('SCOPED_CHANNEL_SYNC — the firehose kind set', () => {
   it('drops the channel-MESSAGE kind (1311) — the actual weight', () => {

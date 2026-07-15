@@ -1,6 +1,8 @@
 /**
- * CHANNEL broadcasts with LAZY_MEDIA_BLOBS OFF — the committed default, and the state this build
- * actually ships in until the relay allow-lists kind 30351 on BOTH its gates (see config.ts).
+ * CHANNEL broadcasts with LAZY_MEDIA_BLOBS OFF — the SUPPORTED ROLLBACK, not the shipped state. This
+ * was the committed default while the flag was dark, waiting on the relay to allow-list kind 30351 on
+ * BOTH its gates; the relay was redeployed and verified on 2026-07-15 and the flag flipped ON, so
+ * this file now mocks the value it used to inherit. The ON side is mediaBlobPublish.channel.test.ts.
  *
  * postToChannel grew a second path for broadcasts whose media gets split out. The contract for the
  * flag-off build is not "mostly the same": a broadcast must take the ORIGINAL path, byte for byte —

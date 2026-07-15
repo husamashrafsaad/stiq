@@ -73,7 +73,9 @@ export {FEED_KINDS};
  * The kind set the UNSCOPED firehose actually asks for — the ONE place the SCOPED_CHANNEL_SYNC
  * decision is made, so every wire filter downstream inherits it and none of them can drift apart.
  *
- * Flag OFF → the `FEED_KINDS` array itself (identity, not a copy): byte-identical to today.
+ * Flag ON is the committed default as of 2026-07-15.
+ * Flag OFF → the `FEED_KINDS` array itself (identity, not a copy): byte-identical to pre-bug-8, and
+ * still a supported rollback (covered by nostr/subscriptionPlan.channels.off.test.ts via a config mock).
  * Flag ON  → `FEED_KINDS_SCOPED_CHANNELS` — FEED_KINDS minus the channel-message kinds, which move
  * to the membership-scoped `channels` sub built in {@link createFeedAndDmPlan}.
  *

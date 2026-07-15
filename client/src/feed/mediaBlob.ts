@@ -277,13 +277,20 @@ export function splitMediaBlobs(body: string, signBlob: (blob: UnsignedMediaBlob
 
 /**
  * THE PUBLISH ENTRY POINT — the one call a publisher makes. {@link splitMediaBlobs}, gated on the
- * ship-dark {@link LAZY_MEDIA_BLOBS} flag.
+ * {@link LAZY_MEDIA_BLOBS} flag.
  *
- * Flag OFF (today's committed default) is a byte-identical no-op: the body is returned untouched and
- * no blob is created, so media keeps riding inline exactly as it does now. That default is NOT
- * timidity — the blob kind is not yet in the deployed relay's allow-list, so publishing one would be
- * rejected, and because blobs go out FIRST the post would never follow. See the flag's doc in
- * config.ts for the ordered relay-then-client rollout this is waiting on.
+ * Flag ON is the committed default as of 2026-07-15: composed media is split into blob events and the
+ * body carries references. The relay precondition that gated this is MET — kind 30351 was admitted on
+ * both relay gates (`allowed_kinds` in the deployed config.json, which overrides the Go default, AND
+ * the compiled-in `policy.blindContentKinds`) and the relay was redeployed and verified.
+ *
+ * Flag OFF remains fully supported and byte-identical to pre-2026-07-15: the body is returned untouched
+ * and no blob is created, so media rides inline exactly as every picture already in the wild does. It is
+ * the ROLLBACK, and it is not vestigial — it is also what a community with no shared key gets, because
+ * the npub fallback cannot give each blob a distinct key (see splitMediaBlobs' own doc: a tagless
+ * addressable blob signed by a shared key would silently ReplaceEvent its siblings). Both paths are
+ * covered: ON against the committed config (app/inlineMediaPost.repro.test.ts), OFF via a config mock
+ * (app/mediaBlobPublish.off.test.ts).
  *
  * `enabled` overrides the flag; it exists so both branches are directly testable without module
  * mocking (the `as boolean` cast on the flag keeps both branches type-checked either way).

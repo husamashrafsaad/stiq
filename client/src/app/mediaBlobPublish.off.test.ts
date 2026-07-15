@@ -1,6 +1,14 @@
 /**
- * LAZY_MEDIA_BLOBS OFF — the committed default, and the state this build actually ships in until the
- * relay allow-lists kind 30351 on BOTH its gates (see the flag's doc in config.ts).
+ * LAZY_MEDIA_BLOBS OFF — the SUPPORTED ROLLBACK. This was the committed default while the flag was
+ * dark, waiting on the relay to allow-list kind 30351 on BOTH its gates; the relay was redeployed and
+ * verified on 2026-07-15 and the flag flipped ON, so this file mocks the value it used to inherit
+ * (the flag's committed value is now pinned in inlineMediaPost.repro.test.ts and feed/mediaBlob.test.ts,
+ * neither of which mocks the config).
+ *
+ * OFF is not dead — it is the one-const revert if the split ever has to be backed out (a relay that
+ * stops accepting 30351, a community on an npub-fallback signer, a bug in the fetch path), and a
+ * rollback that half-works is worse than no rollback because it is only ever reached in an incident.
+ * So its contract still has to hold exactly as written.
  *
  * The contract is not "mostly the same": it is BYTE-IDENTICAL to before the blob split existed. A
  * picture keeps riding inline in the body, no blob event is ever signed or published, no delivery is
