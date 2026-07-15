@@ -1170,13 +1170,31 @@ async function loadSafeBrowsing() {
       msg = '⚠ Relay config not found at ' + d.relayConfig + ' — set STIQ_RELAY_CONFIG.';
     } else if (d.configured) {
       msg = '✓ Active — key ' + d.hint + (d.writable ? '' : ' (⚠ config read-only here — can’t change it)');
+      // F5: the toggle looks live the instant the key is saved (the relay hot-reloads config.json
+      // within ~10s), but under single-onion mode (the default) the relay's outbound Tor SOCKS use
+      // is only satisfied by a SEPARATE tor@stiq-client instance that deploy/stiq-up.sh provisions —
+      // and only when re-run over SSH. With no SSH habit an organizer would otherwise never learn
+      // lookups are 503ing closed. Only shown when the probe actually found the port unreachable —
+      // never fires when everything is fine.
+      if (d.socksReachable === false) {
+        msg += ' ⚠ Tor SOCKS proxy unreachable at ' + d.socksAddr + ' — link checks are failing closed ' +
+          '(single-onion mode disables the relay’s outbound Tor use unless a second tor instance is ' +
+          'provisioned). Fix: run `sudo bash deploy/stiq-up.sh` over SSH (provisions tor@stiq-client), ' +
+          'or set `SAFE_BROWSING_TOR=1` if this box can’t see the key in config.json.';
+      }
     } else {
       msg = 'Off — no key set.' + (d.writable ? '' : ' ⚠ Config read-only here — can’t set it.');
     }
     statusEl.textContent = msg;
+    // Reuse the .live/.expired text-color classes the health pill already uses for the same
+    // ok/problem distinction (F5) — not new CSS: green when active and (as far as this probe can
+    // tell) working, red when active but the SOCKS dependency is confirmed missing, muted default
+    // otherwise (off, or config unreadable).
+    statusEl.className = 'sub' + (d.configured ? (d.socksReachable === false ? ' expired' : ' live') : '');
     document.getElementById('sb-clear-btn').style.display = d.configured ? '' : 'none';
   } catch (e) {
     statusEl.textContent = 'Error: ' + e.message;
+    statusEl.className = 'sub expired';
   }
 }
 
