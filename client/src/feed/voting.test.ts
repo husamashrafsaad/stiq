@@ -54,6 +54,20 @@ describe('voting', () => {
     expect(scoreReactions(reactions)).toMatchObject({up: 1, down: 2, score: -1});
   });
 
+  it('a downvote never becomes Rising velocity', () => {
+    // voteTimestamps is read by the Rising sort as APPROVAL velocity (feed/sort.ts). Pushing a '-'
+    // here made disliking a post promote it. Stiq has no downvote affordance at all, so a '-' can
+    // only come from a patched client — it must contribute no engagement whatsoever.
+    const reactions = [
+      reaction('alice', 'p', '+', 100),
+      reaction('bob', 'p', '-', 200),
+      reaction('carol', 'p', '-', 300),
+    ];
+    const scored = scoreReactions(reactions);
+    expect(scored.voteTimestamps).toEqual([100]); // only alice's upvote
+    expect(scored).toMatchObject({up: 1, down: 2, score: -1}); // '-' still counts against score
+  });
+
   it('reactionValue ignores custom-emoji reactions', () => {
     expect(reactionValue(reaction('a', 'p', '🔥'))).toBe(0);
     expect(reactionValue(reaction('a', 'p', ''))).toBe(1);

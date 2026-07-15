@@ -144,7 +144,11 @@ export function scoreReactions(reactions: Event[]): Score {
       voteTimestamps.push(reaction.created_at);
     } else if (value < 0) {
       down += 1;
-      voteTimestamps.push(reaction.created_at);
+      // Deliberately NOT pushed. `voteTimestamps` is read by the Rising sort as *approval*
+      // velocity (feed/sort.ts), so pushing a '-' here made hostility PROMOTE a post: the more a
+      // post was disliked, the faster it rose. Stiq has no downvote affordance at all — every
+      // onVote call site passes 'up' — so a '-' can only arrive from a patched or hostile client
+      // and must never read as engagement. It still counts against `score` below.
     }
   }
   return {up, down, score: up - down, voteTimestamps};

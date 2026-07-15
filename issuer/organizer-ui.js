@@ -1015,20 +1015,145 @@ function publishCommunity() {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 // ── Rising ranking ──────────────────────────────────────────────────────────────
+// The server re-sanitizes every field (sanitizeRanking) and GET /api/ranking already returns the
+// effective values with defaults filled in, so the loader seeds the inputs straight from it and the
+// publisher posts the raw values. Keys are the compact wire — see DEFAULT_RANKING_CFG.
+
+var RANK_FIELDS = [
+  ['rank-tw', 'tw', 1, false], ['rank-thl', 'thl', 6, true],
+  ['rank-vw', 'vw', 1, false], ['rank-hl', 'hl', 3.85, true],
+  ['rank-cw', 'cw', 0, false], ['rank-chl', 'chl', 6, true],
+  ['rank-sw', 'sw', 0.1, false],
+  ['rank-lw', 'lw', 0, false],
+  ['rank-ty-n', 'ty.n', 1, false], ['rank-ty-a', 'ty.a', 1, false],
+];
 
 async function loadRanking() {
   var r = await fetch('/api/ranking');
   var d = await r.json();
   var rk = d.ranking || {};
-  document.getElementById('rank-hl').value = rk.hl != null ? rk.hl : 3.85;
-  document.getElementById('rank-sw').value = rk.sw != null ? rk.sw : 0.1;
+  var ty = rk.ty || {};
+  for (var i = 0; i < RANK_FIELDS.length; i++) {
+    var f = RANK_FIELDS[i];
+    var v = f[1] === 'ty.n' ? ty.n : f[1] === 'ty.a' ? ty.a : rk[f[1]];
+    document.getElementById(f[0]).value = v != null ? v : f[2];
+  }
+  renderRankPreview();
+}
+
+/** Read a weight input; blank/garbage/negative falls back to `dflt`. Server re-checks regardless. */
+function rankVal(id, dflt, positiveOnly) {
+  var n = parseFloat(document.getElementById(id).value);
+  if (isNaN(n) || n < 0 || (positiveOnly && n <= 0)) return dflt;
+  return n;
+}
+
+/** The current form state, in the exact compact wire shape the client parses. */
+function rankBody() {
+  var b = {};
+  for (var i = 0; i < RANK_FIELDS.length; i++) {
+    var f = RANK_FIELDS[i];
+    var v = rankVal(f[0], f[2], f[3]);
+    if (f[1] === 'ty.n') { b.ty = b.ty || {}; b.ty.n = v; }
+    else if (f[1] === 'ty.a') { b.ty = b.ty || {}; b.ty.a = v; }
+    else b[f[1]] = v;
+  }
+  return b;
 }
 
 function publishRanking() {
-  var hl = parseFloat(document.getElementById('rank-hl').value);
-  var sw = parseFloat(document.getElementById('rank-sw').value);
-  var body = {hl: isNaN(hl) || hl <= 0 ? 3.85 : hl, sw: isNaN(sw) || sw < 0 ? 0.1 : sw};
-  return publishConfig('/api/ranking', body, 'pub-ranking-btn', 'ranking-pub', 'ranking-err');
+  return publishConfig('/api/ranking', rankBody(), 'pub-ranking-btn', 'ranking-pub', 'ranking-err');
+}
+
+// ── Live preview ────────────────────────────────────────────────────────────────
+// MIRROR of risingScore() in client/src/feed/sort.ts — kept deliberately literal so the two read
+// the same. It exists because nine weights are untunable blind: the organizer needs to SEE that
+// (say) doubling cw reorders the feed. Preview-only; if it ever drifts, the preview misleads but
+// the feed is unaffected (the client is the only thing that actually ranks). Pinned by
+// issuer/ranking_preview_test.mjs against values taken from the TS model.
+
+var HOUR = 3600;
+function rankDecay(deltaSec, halfLifeHours) {   // symmetric: future decays like past
+  return Math.exp((-Math.LN2 / (halfLifeHours * HOUR)) * Math.abs(deltaSec));
+}
+function rankVelocity(ages, halfLifeHours) {    // ages = seconds-ago per event
+  var s = 0;
+  for (var i = 0; i < ages.length; i++) s += rankDecay(ages[i], halfLifeHours);
+  return s;
+}
+
+/**
+ * Representative posts, described the way an organizer thinks about them. `ageH` = hours old,
+ * `voteAgesH`/`commenterAgesH` = hours since each upvote / each distinct commenter's last comment.
+ */
+var RANK_SAMPLES = [
+  {name: 'Brand-new note, no votes yet', kind: 'n', ageH: 0.05, words: 20, score: 0, voteAgesH: [], commenterAgesH: []},
+  {name: 'Note picking up votes right now', kind: 'n', ageH: 1, words: 30, score: 8, voteAgesH: [0.2, 0.3, 0.5, 0.6, 0.9, 1, 1, 1], commenterAgesH: []},
+  {name: 'Note everyone is arguing about', kind: 'n', ageH: 3, words: 25, score: 6, voteAgesH: [1, 2, 2, 3, 3, 3], commenterAgesH: [0.1, 0.2, 0.4, 0.8, 1.5, 2, 2.5]},
+  {name: 'Brand-new long article, no votes', kind: 'a', ageH: 0.05, words: 900, score: 0, voteAgesH: [], commenterAgesH: []},
+  {name: 'Article with a real discussion', kind: 'a', ageH: 5, words: 1200, score: 12, voteAgesH: [1, 2, 3, 4, 4, 5, 5, 5, 5, 5, 5, 5], commenterAgesH: [0.5, 1, 2, 3, 4]},
+  {name: "Yesterday's biggest note (dead now)", kind: 'n', ageH: 26, words: 40, score: 80, voteAgesH: new Array(80).fill(25), commenterAgesH: new Array(20).fill(25)},
+];
+
+/** Per-signal contributions for one sample under weights `c`. Mirrors sort.ts risingScore. */
+function rankScore(s, c) {
+  var time = c.tw * rankDecay(s.ageH * HOUR, c.thl);
+  var votes = c.vw * Math.log(1 + rankVelocity(s.voteAgesH.map(h => h * HOUR), c.hl));
+  var comments = c.cw * Math.log(1 + rankVelocity(s.commenterAgesH.map(h => h * HOUR), c.chl));
+  var score = c.sw * Math.log(1 + Math.max(0, s.score));
+  var engagement = time + votes + comments + score;
+  var typeW = s.kind === 'a' ? c.ty.a : c.ty.n;
+  var lengthBoost = c.lw === 0 ? 1 : 1 + c.lw * Math.log(1 + s.words);
+  return {
+    time: time, votes: votes, comments: comments, score: score,
+    total: engagement * typeW * lengthBoost,
+    mult: typeW * lengthBoost,
+  };
+}
+
+var RANK_BARS = [
+  ['time', '#4a90d9', 'Time'], ['votes', '#59a14f', 'Votes'],
+  ['comments', '#e8a33d', 'Comments'], ['score', '#9b6bcc', 'Score'],
+];
+
+function renderRankPreview() {
+  var el = document.getElementById('rank-preview');
+  if (!el) return;
+  var c = rankBody();
+  var rows = RANK_SAMPLES.map(function (s) { return {s: s, r: rankScore(s, c)}; });
+  rows.sort(function (a, b) { return b.r.total - a.r.total; });
+  var max = rows.length ? rows[0].r.total : 0;
+  var html = '';
+  for (var i = 0; i < rows.length; i++) {
+    var s = rows[i].s, r = rows[i].r;
+    var pct = max > 0 ? (r.total / max) * 100 : 0;
+    // Stacked bar: each signal's share of THIS post's engagement, scaled by its total vs the winner.
+    var seg = '';
+    for (var j = 0; j < RANK_BARS.length; j++) {
+      var key = RANK_BARS[j][0];
+      var share = r.total > 0 ? (r[key] * r.mult / max) * 100 : 0;
+      if (share > 0.15) seg += '<span style="display:inline-block;height:100%;width:' + share.toFixed(2) + '%;background:' + RANK_BARS[j][1] + '"></span>';
+    }
+    html += '<div style="margin-bottom:9px">'
+      + '<div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px">'
+      + '<span style="color:var(--tx)">' + (i + 1) + '. ' + s.name + (s.kind === 'a' ? ' <span style="color:var(--mu);font-size:10px">ARTICLE</span>' : '') + '</span>'
+      + '<span style="color:var(--mu);font-family:var(--mono);font-size:11px">' + r.total.toFixed(2) + '</span></div>'
+      + '<div style="height:9px;background:var(--bg);border-radius:2px;overflow:hidden;white-space:nowrap;width:' + Math.max(pct, 0.5).toFixed(2) + '%">' + seg + '</div>'
+      + '</div>';
+  }
+  var legend = '';
+  for (var k = 0; k < RANK_BARS.length; k++) {
+    legend += '<span style="margin-right:12px"><span style="display:inline-block;width:8px;height:8px;background:' + RANK_BARS[k][1] + ';border-radius:2px;margin-right:4px"></span>' + RANK_BARS[k][2] + '</span>';
+  }
+  el.innerHTML = html + '<div style="margin-top:10px;font-size:11px;color:var(--mu)">' + legend + '</div>';
+}
+
+/** Re-render the preview as the organizer types, before anything is published. */
+function wireRankPreview() {
+  for (var i = 0; i < RANK_FIELDS.length; i++) {
+    var input = document.getElementById(RANK_FIELDS[i][0]);
+    if (input) input.addEventListener('input', renderRankPreview);
+  }
 }
 
 // ── Storage / retention (SQLite compaction caps) ─────────────────────────────────
@@ -1154,6 +1279,7 @@ loadModLimits();
 loadGov();
 loadCommunity();
 loadRanking();
+wireRankPreview();
 loadStorage();
 loadGuide();
 loadSafeBrowsing();

@@ -62,6 +62,12 @@ export interface FeedItem {
   myVote?: VoteDirection | null;
   /** Number of threaded replies (kind 1111). Omitted when not computed. */
   commentCount?: number;
+  /**
+   * One Unix timestamp (seconds) per DISTINCT commenter — their latest comment — used for the
+   * Rising sort's discussion velocity. Deliberately not a timestamp per comment: that would let a
+   * single author's comment spree read as a crowd. See prepareFeedItems.
+   */
+  commentTimestamps?: number[];
   /** First embedded image URL extracted from content or `imeta` tags. */
   imageUrl?: string;
   /** Structured NIP-94 `imeta` images on the event (BlurHash + sha256 for secure preview/fetch). */
@@ -162,6 +168,8 @@ export function toFeedItem(
   authorGradient?: GradientSpec,
   /** Local-only publish-order key for one of the viewer's own posts (see FeedItem.sortAt). */
   sortAt?: number,
+  /** One timestamp per distinct commenter (see FeedItem.commentTimestamps). */
+  commentTimestamps?: number[],
 ): FeedItem {
   // For a blind post the real author lives in the encrypted attribution, not event.pubkey (the
   // throwaway signer). resolveAuthorPubkey returns the real npub for a decrypted blind post and
@@ -204,6 +212,7 @@ export function toFeedItem(
     ...(sortAt !== undefined ? {sortAt} : {}),
     score,
     commentCount,
+    commentTimestamps,
     myVote,
     // Withhold media on a locked post — imeta/URLs would otherwise leak from the plaintext tags.
     imageUrl: locked ? undefined : extractImageUrl(viewEvent),
@@ -285,20 +294,43 @@ function prepareFeedItems(
   // split off by buildModeratedFeed's own combined Post/Article/Poll/Voice query above (C3 fix) —
   // reusing them here avoids a second full Post-kind query+sort of the same bucket.
   // Author's-note pins are not comments — keep them out of the "N ideas" count.
-  // unordered: only feeds the commutative countMap++ below (order can't affect a count).
+  // unordered: only feeds the commutative countMap++ / per-author max below (neither can be
+  // affected by input order).
   const allComments = [
     ...store.query({kinds: [Kind.Comment], unordered: true}).filter(c => !isPinnedComment(c)),
     ...stiqComments,
   ];
   const countMap = new Map<string, number>();
+  // Distinct COMMENTERS per post → each one's latest comment time, which is what the Rising sort
+  // reads as discussion velocity. Mirrors scoreReactions' one-vote-per-real-voter dedup, including
+  // `resolveAuthorPubkey` (it recovers a blind comment's real author from the encrypted
+  // attribution, not the throwaway signer). Without this, one person's 50 comments read as 50×
+  // the engagement of one person's 1 — a ranking lever anyone can pull on their own post.
+  // `countMap` stays the RAW total: the card shows "N ideas", which counts comments, not people.
+  const commenterLatest = new Map<string, Map<string, number>>();
   for (const c of allComments) {
     const root = commentRootId(c);
-    if (root) {
-      countMap.set(root, (countMap.get(root) ?? 0) + 1);
+    if (!root) {
+      continue;
+    }
+    countMap.set(root, (countMap.get(root) ?? 0) + 1);
+    let byAuthor = commenterLatest.get(root);
+    if (!byAuthor) {
+      byAuthor = new Map<string, number>();
+      commenterLatest.set(root, byAuthor);
+    }
+    const author = resolveAuthorPubkey(c);
+    const prev = byAuthor.get(author);
+    if (prev === undefined || c.created_at > prev) {
+      byAuthor.set(author, c.created_at);
     }
   }
+  const commentTsMap = new Map<string, number[]>();
+  for (const [root, byAuthor] of commenterLatest) {
+    commentTsMap.set(root, [...byAuthor.values()]);
+  }
 
-  return {visible, moderationLog, reactionsByPost, countMap, resolveName, resolveGradient};
+  return {visible, moderationLog, reactionsByPost, countMap, commentTsMap, resolveName, resolveGradient};
 }
 
 type FeedBuildContext = ReturnType<typeof prepareFeedItems>;
@@ -320,6 +352,7 @@ function scoreFeedItem(
   const reactions = ctx.reactionsByPost.get(post.id) ?? [];
   const scored = scoreReactions(reactions);
   const commentCount = ctx.countMap.get(post.id);
+  const commentTimestamps = ctx.commentTsMap.get(post.id);
   const myVote = viewerPubkey ? myVoteFor(reactions, viewerPubkey) : undefined;
   const authorPk = resolveAuthorPubkey(post);
   const name = ctx.resolveName(authorPk);
@@ -336,17 +369,23 @@ function scoreFeedItem(
   const ownMs = ownOrder?.get(post.id);
 
   const gradKey = gradient ? `${gradient.type}${gradient.angle}${gradient.stops.join('')}` : '';
+  // Distinct-commenter count + newest comment time. `commentCount` alone can't stand in for these:
+  // one commenter replying twice leaves the count at 2 while the Rising velocity this drives moves,
+  // and a delete+reply keeps the count identical while the timing shifts. Cheap (one pass over the
+  // distinct commenters, not the comments) and only ever grows the key.
+  const cTs = commentTimestamps;
+  const commentKey = cTs ? `${cTs.length}:${cTs.reduce((m, t) => (t > m ? t : m), 0)}` : '';
   // Lock state is part of the key so unlocking a sealed post's epoch (L→u) rebuilds its card.
   // The `skipScores` marker guarantees the scored follow-up pass rebuilds every item — even the
   // equal-up/down edge where `score` stays 0 but `voteTimestamps` must fill in for Rising sort.
   // `ownMs` is in the key so an own placeholder's key transfers cleanly onto the real event.
-  const key = `${scored.score}|${commentCount ?? ''}|${myVote ?? ''}|${name ?? ''}|${gradKey}|${modLabel ?? ''}|${contentLockState(post)}${skipScores ? '|ns' : ''}|${ownMs ?? ''}`;
+  const key = `${scored.score}|${commentCount ?? ''}|${commentKey}|${myVote ?? ''}|${name ?? ''}|${gradKey}|${modLabel ?? ''}|${contentLockState(post)}${skipScores ? '|ns' : ''}|${ownMs ?? ''}`;
   const cached = _itemCache.get(post.id);
   if (cached && cached.key === key) {
     return cached.item;
   }
 
-  const item = toFeedItem(post, scored.score, commentCount, myVote, scored.voteTimestamps, name, gradient, ownMs);
+  const item = toFeedItem(post, scored.score, commentCount, myVote, scored.voteTimestamps, name, gradient, ownMs, commentTimestamps);
   if (modLabel) item.label = modLabel;
   _itemCache.set(post.id, {key, item});
   return item;
