@@ -890,17 +890,7 @@ export function MainScreen({
   const pagedItems = useMemo(() => arranged.slice(0, feedLimit), [arranged, feedLimit]);
   const hasMoreFeed = onFeedTab && arranged.length > feedLimit;
 
-  // Return-to-reading: remember which post the user opened (by id, not index — the live feed can
-  // re-sort while the thread is open) so Back re-centres THAT post in the viewport. The feed list
-  // stays mounted (laid out under the thread overlay), so this is a pure scroll — no list re-render.
-  const lastReadIdRef = useRef<string | null>(null);
-  const prevOpenPostRef = useRef<FeedItem | null>(null);
-  // Latest paged items in a ref so the Back effect resolves the post's CURRENT index without
-  // re-subscribing on every snapshot.
-  const pagedItemsRef = useRef(pagedItems);
-  pagedItemsRef.current = pagedItems;
   const openPostFromFeed = useCallback((item: FeedItem) => {
-    lastReadIdRef.current = item.id;
     setOpenPost(item);
   }, []);
   // Tapping a reference embed navigates to its target. A post opens directly; a referenced
@@ -1053,30 +1043,23 @@ export function MainScreen({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [feed],
   );
-  useEffect(() => {
-    const wasOpen = prevOpenPostRef.current;
-    prevOpenPostRef.current = openPost;
-    if (wasOpen && !openPost && lastReadIdRef.current) {
-      const id = lastReadIdRef.current;
-      lastReadIdRef.current = null;
-      const index = pagedItemsRef.current.findIndex(p => p.id === id);
-      if (index < 0) return; // opened from a profile/embed, or scrolled out of the paged window
-      // Centre the just-read post in the viewport. animated:false is deterministic — an animated
-      // scroll can be cancelled by the ~250ms relay re-render mid-flight. Retry across a few frames
-      // because the list needs a tick to re-settle after the thread overlay unmounts.
-      const centre = (): void => {
-        try {
-          feedListRef.current?.scrollToIndex({index, viewPosition: 0.5, animated: false});
-        } catch {
-          // FeedList's onScrollToIndexFailed handles the rare not-yet-measured index.
-        }
-      };
-      requestAnimationFrame(centre);
-      const t1 = setTimeout(centre, 150);
-      const t2 = setTimeout(centre, 400);
-      return () => { clearTimeout(t1); clearTimeout(t2); };
-    }
-  }, [openPost]);
+  // BACK RESTORES THE SCROLL POSITION BY DOING NOTHING. There is deliberately no effect here.
+  //
+  // There used to be one: on Back it looked up the just-read post and called
+  // `scrollToIndex({viewPosition: 0.5})`, re-centring that post, with rAF + 150ms + 400ms retries to
+  // fight the relay re-render. It worked — and that was the bug. The feed is never unmounted while a
+  // post is open (see the thread overlay below: FeedList stays mounted and laid out underneath it,
+  // precisely so the native scroll offset survives), so the list is ALREADY at the exact offset the
+  // reader left. Re-centring threw that away and moved them somewhere they had never been.
+  //
+  // Restoring the offset is also the only thing that can work reliably here: FeedList is virtualized
+  // with variable item heights and no getItemLayout, so an index-based scroll has to guess an offset
+  // and retry (FeedList's onScrollToIndexFailed). The native offset needs no guess and cannot be
+  // invalidated by the feed changing underneath it — which is the requirement: leave the feed, come
+  // back to the same place, under any circumstances.
+  //
+  // If a "return to the post you read" affordance is ever wanted again, it must be a visible control
+  // the reader chooses, not a scroll that happens to them on Back.
   // ── Search helpers, shared across feed / channels / groups / DMs ──
   // The header search icon toggles `searchActive` in ANY context; each surface renders this same bar
   // and filters its own content by the query. Message bodies carry a name header, so we match on the
@@ -1890,8 +1873,9 @@ export function MainScreen({
       <>
         {/* Feed list stays fully mounted AND laid out while a thread is open (the thread renders as
             an absolute overlay below). On Android `display:none` resets a FlatList's scroll offset,
-            so we must NOT hide it — keeping it laid out preserves the native scroll position and lets
-            scrollToIndex re-centre the just-read post on Back. */}
+            so we must NOT hide it — keeping it laid out is what preserves the native scroll position,
+            and that position IS the restore: Back re-reveals the list exactly where the reader left
+            it, with no scrolling of our own. See the note by openPostFromFeed. */}
         <View style={styles.flex}>
           {/* The search bar itself lives in the header row while active (expanding search). */}
 

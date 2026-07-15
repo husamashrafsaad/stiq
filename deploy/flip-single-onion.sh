@@ -101,6 +101,49 @@ if [[ "$VERIFY_ONLY" == "1" ]]; then stop_clients; say "--verify-only: done, not
 # ---------------------------------------------------------------- (b.2) the flip
 say "===== (b.2) FLIP ====="
 mkdir -p /root/flip-backup && cp -a /etc/tor/torrc.d "/root/flip-backup/torrc.d.$(date +%s)" 2>/dev/null || true
+
+# An EXPLICIT nonzero SocksPort anywhere tor reads is fatal to this flip, and not obviously so:
+# single-onion REQUIRES `SocksPort 0`, and tor refuses to start when both are specified
+# ("You specified a nonzero SocksPort along with 'SocksPort 0' in the same configuration" ->
+# "Invalid SocksPort configuration"). It is not last-wins; it is a hard error.
+#
+# This is not hypothetical: the production box shipped `SocksPort 9050` at /etc/tor/torrc:4 (there
+# for Safe-Browsing) and the flip aborted on it. The compat gate never saw it because the throwaway
+# box had no explicit SocksPort line at all — a clean-box test cannot find a dirty-box bug.
+#
+# Commenting it out is SAFE for the Safe-Browsing case this exists for: dropping the line does not
+# leave the box without SOCKS, because step 8c below provisions tor@${TOR_CLIENT_INSTANCE} to serve
+# 9050 instead. Removing the line also does NOT silently re-enable tor's compiled-in 9050 default —
+# our drop-in's explicit `SocksPort 0` wins once it is the only SocksPort in the config.
+# Tracks "<backup>|<original>" pairs so an abort can put the box back exactly as it was found. The
+# abort path MUST restore these: leaving the line commented while also removing our drop-in would
+# lean on tor's implicit compiled-in 9050 default to keep SOCKS alive — true today, invisible to
+# the next reader, and not something an aborted run should be quietly depending on.
+SOCKSPORT_EDITS=()
+neutralize_socksport() {
+  local f bak found=0
+  for f in /etc/tor/torrc /etc/tor/torrc.d/*.conf; do
+    [[ -f "$f" ]] || continue
+    [[ "$f" == /etc/tor/torrc.d/stiq-base.conf ]] && continue   # ours; it is the SocksPort 0 line
+    grep -qE '^[[:space:]]*SocksPort[[:space:]]+[^0[:space:]]' "$f" 2>/dev/null || continue
+    bak="/root/flip-backup/$(basename "$f").before.$(date +%s)"
+    cp -a "$f" "$bak"
+    SOCKSPORT_EDITS+=("${bak}|${f}")
+    sed -i -E 's|^([[:space:]]*SocksPort[[:space:]]+[^0[:space:]].*)$|# \1  # disabled by flip-single-onion.sh: single-onion needs SocksPort 0; 9050 is served by tor@'"${TOR_CLIENT_INSTANCE}"'|' "$f"
+    say "  neutralized an explicit SocksPort in $f (backed up: $bak)"
+    found=1
+  done
+  [[ "$found" == "1" ]] || say "  no explicit nonzero SocksPort to clear"
+}
+restore_socksport() {
+  local pair
+  for pair in "${SOCKSPORT_EDITS[@]:-}"; do
+    [[ -n "$pair" ]] || continue
+    cp -a "${pair%%|*}" "${pair##*|}" && say "  restored ${pair##*|}"
+  done
+}
+neutralize_socksport
+
 cat > /etc/tor/torrc.d/stiq-base.conf <<'BASECONF'
 # stiq single-onion base — managed by deploy/stiq-up.sh (RELAY_SINGLE_ONION=1, the default)
 SocksPort 0
@@ -110,8 +153,9 @@ BASECONF
 chown "${TOR_USER}:${TOR_USER}" /etc/tor/torrc.d/stiq-base.conf
 
 if ! tor_verify_config; then
-  warn "tor REJECTS single-onion here — removing the drop-in and aborting. Client-auth/reach wins over a latency optimisation."
+  warn "tor REJECTS single-onion here — reverting and aborting. Client-auth/reach wins over a latency optimisation."
   rm -f /etc/tor/torrc.d/stiq-base.conf
+  restore_socksport
   tor_verify_config || die "config is broken even WITHOUT the drop-in — NOT restarting; tor keeps running its current config. Inspect: runuser -u ${TOR_USER} -- tor --verify-config"
   stop_clients; die "ABORTED cleanly. Nothing restarted, nothing changed."
 fi

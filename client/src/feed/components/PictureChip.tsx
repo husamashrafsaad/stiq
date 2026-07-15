@@ -5,9 +5,14 @@
  * Idle: a quiet chip "🖼️ Label · tap to load" — no size, no specs. Tapping EXPANDS that chip into the
  * preview card: the card grows from the chip's own footprint to a square (.38s cubic-bezier) while the
  * chip's face cross-fades away and the loading ring fades up in its place, and the picture paints into
- * the same frame the moment the bytes land. Once loaded, a ⤢ button appears and a "double-tap to open"
- * hint flashes; double-tapping the picture (or ⤢) opens the fullscreen viewer — the only place Save
- * PNG lives, so saving is intentional too.
+ * the same frame the moment the bytes land. Once loaded, a "double-tap to open" hint flashes;
+ * double-tapping the picture opens the fullscreen viewer — the only place Save PNG lives, so saving
+ * is intentional too.
+ *
+ * Double-tap is the ONLY route into the viewer. There used to be a redundant ⤢ button in the stage's
+ * bottom-right doing exactly the same thing; it was removed as clutter. That makes the double-tap
+ * detector (markTap) load-bearing rather than a convenience — if it stops registering, the viewer
+ * becomes unreachable. It is timed from onPressIn for that reason; see the note there.
  *
  * ## THE FRAME IS NEVER ABSENT (bug 3 — read this before restructuring the tree)
  *
@@ -39,7 +44,7 @@
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Animated, Easing, Image, Modal, Pressable, StyleSheet, Text, View} from 'react-native';
-import {colors, radius, weight as fweight} from '../../ui/theme';
+import {colors, radius, space, weight as fweight} from '../../ui/theme';
 import {Icon} from '../../ui/icons';
 import {getMediaService} from '../../media/mediaService';
 import {getMediaBlobService} from '../../media/mediaBlobService';
@@ -109,6 +114,10 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
   const [resizing, setResizing] = useState(false);
   // Whether THIS load is genuinely crossing Tor (see `crossesTor`). Latched at the tap.
   const [overTor, setOverTor] = useState(false);
+  // Busy state for savePng. Mirrored in a ref because the guard has to hold WITHIN one tick — the
+  // encode blocks long enough to tap through, and setState wouldn't have committed yet.
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
 
   const stageH = useRef(new Animated.Value(0)).current;
   const chipOpacity = useRef(new Animated.Value(1)).current;
@@ -266,9 +275,19 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
     [open, decoded],
   );
 
-  const tryOpen = (): void => {
+  // Double-tap, timed from touch-DOWN rather than release. onPress fires on release, so the old
+  // version charged each tap's press-and-hold dwell — plus the bridge hop, this app being on the old
+  // architecture — against the window before JS ever read the clock. A genuinely quick double-tap
+  // could still measure >300ms apart and be ignored. onPressIn is the earliest signal available, and
+  // the wider window buys back what a slow device eats.
+  const DOUBLE_TAP_MS = 400;
+  const markTap = (): void => {
     const now = Date.now();
-    if (now - lastTap.current < 300) setOpen(true); // double-tap
+    if (now - lastTap.current < DOUBLE_TAP_MS) {
+      setOpen(true);
+      lastTap.current = 0; // consumed — a 3rd tap must not re-open off this one
+      return;
+    }
     lastTap.current = now;
   };
 
@@ -279,18 +298,36 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
   };
 
   const savePng = async (): Promise<void> => {
-    if (!decoded) return;
+    if (!decoded || savingRef.current) return; // re-entrancy: the encode is long enough to double-tap through
     const svc = getMediaService();
     if (!svc) {
       flashToast('Saving is unavailable');
       return;
     }
+    savingRef.current = true;
+    setSaving(true);
     try {
+      // YIELD BEFORE ENCODING, and this is the whole fix for "the buttons are dead".
+      //
+      // indexedPngDataUri is synchronous and expensive: it builds an RGB buffer up to ~1024*1024*3
+      // (~3.1MB) and pushes it through zlibStored a BYTE AT A TIME, then chunk() spreads the whole
+      // buffer into an array literal again (media/png.ts:58-82). On the old architecture that blocks
+      // the JS thread outright, which stalls ALL touch dispatch — that is why the ✕ appeared broken
+      // too. It was never broken; it just couldn't be heard over this.
+      //
+      // The yield lets React commit the `saving` state and paint the spinner FIRST, so the freeze is
+      // at least announced. It does NOT make the encode fast — the real fix is writing into a
+      // pre-sized Uint8Array instead of Array.push+spread in png.ts, which is a job for the encoder,
+      // not for this component.
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
       const uri = indexedPngDataUri(decoded.indices, decoded.palette, decoded.res, scaleFor(decoded.res, 1024));
       await svc.savePng(uri.slice(uri.indexOf(',') + 1), label);
       flashToast('Saved to Photos');
     } catch {
       flashToast('Could not save');
+    } finally {
+      savingRef.current = false;
+      if (mounted.current) setSaving(false); // the encode outlives a fast close; honour the file's mounted guard
     }
   };
 
@@ -312,7 +349,10 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
           accessibilityElementsHidden={chipInert}
           importantForAccessibility={chipInert ? 'no-hide-descendants' : 'auto'}>
           <Pressable
-            style={s.chip}
+            // Function form, not a bare style object: without a pressed state this had NO feedback
+            // between touch-down and release. The load itself can take a Tor round-trip, and the
+            // expand tween only starts on release, so the tap read as ignored until it wasn't.
+            style={({pressed}) => [s.chip, pressed && !dead && s.chipPressed]}
             onPress={dead ? undefined : load}
             onLayout={e => {
               const {width: w, height: h} = e.nativeEvent.layout;
@@ -347,7 +387,7 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
             pointerEvents={state === 'loaded' ? 'auto' : 'none'}
             accessibilityLabel="picture-stage">
             {state === 'loaded' && thumbUri && (
-              <Pressable style={s.stageFill} onPress={tryOpen}>
+              <Pressable style={s.stageFill} onPressIn={markTap}>
                 <Image source={{uri: thumbUri}} style={s.stageImg} resizeMode="cover" accessibilityLabel="picture-image" />
               </Pressable>
             )}
@@ -363,14 +403,9 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
               </View>
             )}
             {state === 'loaded' && (
-              <>
-                <Pressable style={s.openBtn} onPress={() => setOpen(true)} hitSlop={8}>
-                  <Text style={s.openIcon}>⤢</Text>
-                </Pressable>
-                <Animated.View style={[s.hint, {opacity: hintOpacity}]} pointerEvents="none">
-                  <Text style={s.hintText}>double-tap to open</Text>
-                </Animated.View>
-              </>
+              <Animated.View style={[s.hint, {opacity: hintOpacity}]} pointerEvents="none">
+                <Text style={s.hintText}>double-tap to open</Text>
+              </Animated.View>
             )}
           </Animated.View>
         )}
@@ -388,7 +423,12 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
       <Modal visible={open} transparent animationType="fade" onRequestClose={() => setOpen(false)}>
         <View style={s.viewer}>
           <View style={s.viewerTop}>
-            <Pressable style={s.viewerX} onPress={() => setOpen(false)} hitSlop={10}>
+            <Pressable
+              style={({pressed}) => [s.viewerX, pressed && s.viewerXPressed]}
+              onPress={() => setOpen(false)}
+              hitSlop={10}
+              accessibilityRole="button"
+              accessibilityLabel="Close picture">
               <Text style={s.viewerXIcon}>✕</Text>
             </Pressable>
             <Text style={s.viewerTitle} numberOfLines={1}>{label}</Text>
@@ -407,8 +447,14 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
               </Text>
             )}
             <View style={s.viewerActs}>
-              <Pressable style={s.saveBtn} onPress={savePng}>
-                <Text style={s.saveText}>⤓ Save PNG</Text>
+              <Pressable
+                style={({pressed}) => [s.saveBtn, pressed && s.saveBtnPressed, saving && s.saveBtnBusy]}
+                onPress={savePng}
+                disabled={saving}
+                accessibilityRole="button"
+                accessibilityState={{busy: saving, disabled: saving}}
+                accessibilityLabel="Save picture as PNG">
+                <Text style={s.saveText}>{saving ? '⤓ Saving…' : '⤓ Save PNG'}</Text>
               </Pressable>
               {onReport && (
                 <Pressable
@@ -463,7 +509,10 @@ function Spinner(): React.JSX.Element {
 }
 
 const s = StyleSheet.create({
-  wrap: {marginTop: 4},
+  // marginVERTICAL, not just top: inline media sits in a flat list of text/media siblings
+  // (RichText's segment map) where nothing else contributes spacing, so a top-only margin left text
+  // butting flush against the bottom of a picture and made the line under it easy to skip.
+  wrap: {marginVertical: space.sm},
 
   // The frame at rest: a transparent, height-auto container. It exists so there is ONE node whose
   // height the tap can drive; it draws nothing of its own, so an idle chip looks exactly as it did
@@ -489,6 +538,9 @@ const s = StyleSheet.create({
     paddingVertical: 11,
     paddingHorizontal: 13,
   },
+  // Pressed acknowledgement for the tap-to-load chip. Same surface the embed card uses for its own
+  // pressed state, so a tap here reads the same as a tap anywhere else in a post body.
+  chipPressed: {backgroundColor: colors.surfaceHover},
   tile: {width: 30, height: 30, borderRadius: 8, backgroundColor: colors.accentSoft, alignItems: 'center', justifyContent: 'center'},
   // A picture that can never load goes quiet rather than sitting there in accent colour inviting a
   // tap that is refused (VoicePlayer's `playBtnDead`, same idea, same trigger).
@@ -504,20 +556,6 @@ const s = StyleSheet.create({
   loadOverlay: {...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center', gap: 10},
   spinner: {width: 32, height: 32, borderRadius: 16, borderWidth: 3, borderColor: 'rgba(255,255,255,0.25)', borderTopColor: '#fff'},
   loadCap: {color: 'rgba(255,255,255,0.8)', fontSize: 11.5, fontWeight: fweight.semibold},
-  openBtn: {
-    position: 'absolute',
-    right: 9,
-    bottom: 9,
-    width: 34,
-    height: 34,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.18)',
-    backgroundColor: 'rgba(0,0,0,0.42)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  openIcon: {color: '#fff', fontSize: 15},
   hint: {
     position: 'absolute',
     bottom: 11,
@@ -533,7 +571,12 @@ const s = StyleSheet.create({
   viewer: {flex: 1, backgroundColor: '#000'},
   viewerTop: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 14, paddingTop: 52, paddingBottom: 10},
   viewerX: {width: 38, height: 38, borderRadius: 19, backgroundColor: 'rgba(255,255,255,0.1)', alignItems: 'center', justifyContent: 'center'},
-  viewerXIcon: {color: '#fff', fontSize: 16},
+  viewerXPressed: {backgroundColor: 'rgba(255,255,255,0.28)'},
+  // lineHeight pinned to the button's own height + explicit centring: the parent centres the Text
+  // NODE, but the ✕ glyph's ink sits off-centre inside its line box, because that box comes from the
+  // font's asymmetric ascent/descent (plus Android's includeFontPadding). Same fix, same glyph, as
+  // SafeWebView's closeText.
+  viewerXIcon: {color: '#fff', fontSize: 16, lineHeight: 38, textAlign: 'center', textAlignVertical: 'center'},
   viewerTitle: {flex: 1, textAlign: 'center', color: '#fff', fontSize: 15, fontWeight: fweight.semibold},
   viewerMid: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 18},
   viewerImg: {width: '100%', height: '100%'},
@@ -541,6 +584,10 @@ const s = StyleSheet.create({
   viewerMeta: {color: 'rgba(255,255,255,0.55)', fontSize: 11.5, textAlign: 'center', letterSpacing: 0.2},
   viewerActs: {flexDirection: 'row', gap: 10},
   saveBtn: {flex: 1, backgroundColor: '#fff', borderRadius: 13, paddingVertical: 14, alignItems: 'center'},
+  // On a white button, dim rather than tint — a surface colour would read as a different button.
+  saveBtnPressed: {opacity: 0.65},
+  // Held while the PNG encode blocks the thread, so the button is visibly busy rather than ignored.
+  saveBtnBusy: {opacity: 0.5},
   saveText: {color: '#111', fontSize: 14.5, fontWeight: fweight.semibold},
   reportBtn: {
     borderWidth: 1,
