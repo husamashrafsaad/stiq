@@ -1,7 +1,19 @@
 // TIMING_JITTER (T15) ships default-ON but delays only the background wire send; these delivery-timing
 // assertions run against a synchronous flush(), so disable the jitter here (jest.mock hoists above the
 // imports). Every other config value keeps its real value via requireActual.
-jest.mock('../config', () => ({...jest.requireActual('../config'), TIMING_JITTER: false}));
+//
+// PIN_LOCK_UI (bugs 5+6) ships default-OFF: the PIN UI is dark, so `loadPinEnabled()` reports the
+// effective preference `false` and resolveScreen never names 'lock' — which would make this file's
+// lock/duress/pre-warm scenarios unreachable rather than broken. Force it ON so they keep exercising
+// the PIN machinery end-to-end, exactly as they did before the flag existed. That every one of them
+// passes UNCHANGED under this single override IS the ship-dark contract's proof: nothing about the
+// lock feature was deleted or rewritten, only gated. (The dark side is pinned separately, by
+// pinLockDark.test.ts / route.test.ts / AppShell.test.tsx and the Settings + onboarding mirrors.)
+jest.mock('../config', () => ({
+  ...jest.requireActual('../config'),
+  TIMING_JITTER: false,
+  PIN_LOCK_UI: true,
+}));
 
 import {finalizeEvent, generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
 import {nip19} from 'nostr-tools';
@@ -2610,6 +2622,52 @@ describe('AppRuntime M1 — setPinnedComment/promoteChannelPost render before th
     expect(published.length).toBe(0); // still gated — the source edit hasn't even been reached yet
 
     release(false);
+    await expect(done).rejects.toThrow(BlindTokensExhausted);
+    runtime.dispose();
+  });
+
+  // "Publish tap hangs for seconds" fix (defect 1b, 2026-07-15): App.tsx's onSubmit now calls
+  // runtime.post() fire-and-forget — it does NOT await this promise before letting the composer
+  // close, only attaching a `.catch` for the one-shot Alert (see App.tsx). That rewiring is only
+  // correct because post() is GUARANTEED to render its durable placeholder before the (seconds-long)
+  // blind draw+sign even starts, exactly like setPinnedComment/promoteChannelPost above. This test
+  // pins that invariant directly against `post()` — if a future change moved renderPlaceholder to
+  // after an await, App.tsx's fire-and-forget wiring would silently start racing an empty feed.
+  it('post renders the placeholder BEFORE the gated blind sign resolves — safe for a caller to stop awaiting it once called', async () => {
+    const store = new InMemoryEventStore();
+    const published: Event[] = [];
+    const {drawTokensNow, release} = gatedDraw();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async (e: Event) => {
+        published.push(e);
+        return {accepted: true, message: 'ok'};
+      },
+      drawTokensNow,
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await blindSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    expect(await runtime.walletBalance()).toBe(0); // empty ⇒ sign() must hit the gated draw-and-retry
+    published.length = 0; // drop the kind-9011 binding-event publish from enrollment itself
+
+    const done = runtime.post('should render before the draw settles');
+    await jest.advanceTimersByTimeAsync(0); // let the render + sign-until-gated run; the draw stays pending
+
+    // feed.items' content is header-stripped for display (withMyName may have prefixed an auto-
+    // claimed gradient header onto the raw stored event) — match on the rendered item, like the
+    // setPinnedComment/promoteChannelPost tests above.
+    const placeholder = runtime.getSnapshot().feed.items.find(i => i.content === 'should render before the draw settles');
+    expect(placeholder).toBeDefined(); // rendered BEFORE the sign resolved
+    expect(runtime.getSnapshot().sendStatus.get(placeholder!.id)).toBe('sending');
+    expect(published.length).toBe(0); // sign() is still gated — nothing published yet
+
+    release(false); // draw ultimately fails (offline / cap hit)
+    // post()'s OWN returned promise still carries the rejection unchanged — App.tsx just no longer
+    // `await`s it from the composer; it routes this via a `.catch` (postFailureAlert) instead.
     await expect(done).rejects.toThrow(BlindTokensExhausted);
     runtime.dispose();
   });

@@ -20,7 +20,14 @@ export const DM_POW_DIFFICULTY = 20;
  */
 export const ENROLL_POW_DIFFICULTY = 12;
 
-/** Auto-lock threshold in milliseconds (PLAN.md §3.5). */
+/**
+ * Auto-lock inactivity-timeout duration in milliseconds (PLAN.md §3.5) — the duration AutoLock's
+ * idle timer uses WHEN it is armed with a real value. As of the 2026-07-15 bug round, production
+ * (App.tsx) no longer arms it with this value by default (it wires `Infinity` instead — "no idle
+ * lock" — see IDLE_LOCK_ENABLED near the bottom of this file). Left as-is rather than removed, so
+ * turning idle-lock back on is a one-flag revert: flip IDLE_LOCK_ENABLED true and App.tsx wires
+ * this duration back in, byte-identical to the pre-round behavior.
+ */
 export const AUTO_LOCK_MS = 5 * 60_000; // 5 minutes
 
 /**
@@ -276,3 +283,178 @@ export const ALLOW_FULL_PAGE_WEBVIEW = true as const;
 
 /** Max redirect hops followed (over Tor) when resolving a link's final destination. */
 export const LINK_MAX_REDIRECTS = 3;
+
+/**
+ * Author's-note UI (the pinned kind-1111 comment an author can attach to their own post,
+ * rendered in the post-detail view — MainScreen.tsx, under `// ── Author's note ──`). OFF hides
+ * every surface: an existing post's note text, the author's "Edit"/"Add note" affordance, the
+ * live length counter, and the "view prior edits" entry point + its history dialog all disappear
+ * — the detail view renders as if the block were never there, no gap/divider left behind. Nothing
+ * underneath changes: `feed/pinned.ts` (buildPinnedComment/loadPinnedHistory),
+ * `AppRuntime.setPinnedComment`, the durable `PendingPinnedWrite` recovery path (drainPendingPosts
+ * keeps draining any already-queued note write regardless of this flag), `postRules.authorNoteMax`,
+ * and the relay's length enforcement all keep running exactly as before. Flipping this back to
+ * `true` restores today's author's-note UI byte-identical.
+ */
+export const AUTHOR_NOTE_ENABLED = false as boolean;
+
+/**
+ * PUBLISH inline media (pictures, and later voice) as separate, lazily-fetched blob events rather
+ * than as base64 inside the post body — see feed/mediaBlob.ts.
+ *
+ * OFF = byte-identical to today: a composed picture keeps riding inline in the body, exactly as
+ * every picture in the wild already does.
+ *
+ * This gates the WRITE path ONLY. The read path is unconditional and always has been safe to ship:
+ * a body carrying a blob reference renders and fetches correctly regardless of this flag, and a body
+ * carrying inline base64 renders exactly as before. So flipping this on affects only what THIS
+ * device composes next, and flipping it back off never strands content — bodies published while it
+ * was on keep working forever.
+ *
+ * ⚠️ DO NOT FLIP UNTIL THE RELAY SHIPS. TWO relay-side changes are required, not one — a blob is a
+ * blind, token-bearing event (AppRuntime.mintMediaBlobs signs it through the same feedSigner as a
+ * post, because that signer is what mints the fresh throwaway key each blob must have), so it is
+ * gated twice on the way in:
+ *   1. `DefaultAllowedKinds` (relay/internal/config/config.go) — the plain kind allow-list.
+ *   2. `blindContentKinds` (relay/internal/policy/membership.go) — handleBlindPost REJECTS any
+ *      token-bearing event whose kind is not in this set ("not permitted on the blind-post token
+ *      path"), a deliberate anti-evasion guard. 30351 is absent today, so allow-listing alone is
+ *      NOT enough: every blob would still be refused.
+ * Either miss is silent-ish but total: the refusal is a non-retryable `blocked:`, and since a post is
+ * not sent until its blobs land (deliver()'s gate), pictures would stop posting entirely rather than
+ * degrade. The ordered rollout is: 1+2 relay-side, redeploy, THEN flip this true in a later build.
+ * The blob split cannot be delivered client-only; that is a property of the wire format chosen, not
+ * of this implementation.
+ *
+ * ⚠️ NOT COMPATIBLE WITH CONTENT SEALING YET (both dark today, so this is a future trap, not a live
+ * bug): BlindSigner seals an event's content under the write content-epoch key when one is
+ * provisioned (C7). A blob signed through it inherits that seal, so its payload lands as NIP-44
+ * ciphertext — which `readMediaBlobPayload` hands back verbatim (ciphertext is base64, so its
+ * well-formedness check passes) and the chip then fails to decode. Turning this on together with
+ * content encryption needs readMediaBlobPayload to route through `resolveContent` first.
+ */
+export const LAZY_MEDIA_BLOBS = false as boolean;
+
+/**
+ * PIN lock triggers (bug round 2026-07-15, user decision — see BUGROUND_COORDINATION.md). Before
+ * this round the app locked on TWO triggers: (a) immediately whenever it backgrounded (App.tsx's
+ * AppState 'background' handler, "security finding #22"), and (b) after AUTO_LOCK_MS of
+ * foreground inactivity (AutoLock's own idle timer, armed by unlock()/touch()). (a) broke the
+ * picture picker: launching the OS image library backgrounds the app as its own foreground
+ * Activity, so AppState fires 'background' the instant the user taps the library button — the app
+ * locked before a photo was even chosen, and unlocking then remounted a brand-new MainScreen
+ * straight to the feed, silently discarding the whole in-progress composer and the picked photo.
+ * The user decided the PIN should re-lock ONLY on a genuine cold start (a fresh process — e.g.
+ * swiped out of recents) — never on backgrounding, never on an idle timer.
+ *
+ * LOCK_ON_BACKGROUND false (default): App.tsx's AppState 'background' handler no longer calls
+ * runtime.lock(). This alone subsumes the picker bug — the OS picker's background/foreground
+ * bounce is now a no-op for the lock screen, same as any other quick background/foreground bounce
+ * (nothing else in the app calls runtime.lock() unconditionally on a live process). true restores
+ * the pre-round immediate-lock-on-background behavior byte-identical (including the picker bug) —
+ * the call site and its explanatory comment are unchanged in App.tsx, just gated behind this flag.
+ *
+ * IDLE_LOCK_ENABLED false (default): App.tsx wires AutoLock's timeoutMs to `Infinity` instead of
+ * AUTO_LOCK_MS, so AutoLock.arm() (lock/autolock.ts) never schedules a timer — touch() and the
+ * onUserActivity wiring keep firing exactly as before, they just refresh a timer that is never
+ * running, so nothing dead-ends silently. true restores the AUTO_LOCK_MS-based idle lock
+ * byte-identical to before this round. Both flags are independent, one-line reverts —
+ * AutoLock's arm/disarm/timer mechanics were never touched, only what App.tsx wires into them.
+ *
+ * Cold-start locking is unaffected by either flag: a fresh `AutoLock` instance always constructs
+ * with `state = 'locked'` (lock/autolock.ts), and that state lives only in JS memory — never
+ * persisted — so a genuine process restart (the only thing "swipe out of recents" produces) always
+ * lands on a brand-new, locked AutoLock regardless of these flags.
+ */
+export const LOCK_ON_BACKGROUND = false as boolean;
+export const IDLE_LOCK_ENABLED = false as boolean;
+
+/**
+ * The PIN-lock USER INTERFACE (bug round 2026-07-15, bugs 5+6 — user decision: *"keep the PIN
+ * FEATURE IN THE code, but delete every trace of it in the UI/UX, make it return-able upon my
+ * request"*). This is a ship-dark flag, NOT a deletion: every line of PIN/lock logic — `lock/`
+ * (pin.ts's dual-PIN vault, controller.ts, duress.ts, attemptLimiter.ts, autolock.ts, nativeKdf.ts),
+ * `app/screens/LockScreen.tsx`, `ui/PinKeypad.tsx` — is untouched, still compiled, and still covered
+ * by its own unchanged test suites. Flipping this const back to `true` and rebuilding restores
+ * today's PIN experience byte-identically, including the onboarding PIN step's POSITION in the
+ * wizard (the step is skipped by a conditional transition, never removed from the flow).
+ *
+ * OFF (default) hides exactly four surfaces and nothing else:
+ *   1. SettingsScreen's entire `SECURITY` section (its `PIN lock` Switch is its only row, so the
+ *      section header goes with it — no empty header, no orphaned divider, no dead gap) and the
+ *      "Confirm your PIN" dialog that the toggle opened to disable the lock.
+ *   2. OnboardingScreen's PIN step: identity → done goes straight through (the exact transition
+ *      "add mode" — joining a SECOND community — has always taken), and the step-dot chrome shows
+ *      3 dots (code · connect · identity) instead of 4. `PinStep` itself is untouched and still
+ *      unit-tested.
+ *   3. `app/route.ts`'s `resolveScreen`, which can no longer return `'lock'` — so `LockScreen` is
+ *      unreachable. This is load-bearing, not cosmetic: see the trap note below.
+ *   4. `lock/pinPrefs.ts`'s `loadPinEnabled()`, which reports the EFFECTIVE preference `false`.
+ *
+ * ⚠️ WHY (4) IS MANDATORY — the "trapped existing user" trap. `stiq.lock.pinEnabled` (AsyncStorage,
+ * default TRUE) is persisted, so members who are on a PIN today would still read back `true` after
+ * this flag lands. Two things in AppRuntime key off `pinEnabled` and would have stranded them:
+ *   · `getSnapshot()` skips the ENTIRE heavy build when `lock === 'locked' && this.pinEnabled` —
+ *     and a cold start always constructs `AutoLock` in `'locked'`. `autolock.unlock()` is only ever
+ *     reached from `lock/controller.ts` (i.e. the LockScreen) or from enrollment, so with the lock
+ *     screen unreachable NOTHING would ever clear that state: the member would land on a real feed
+ *     screen that is **permanently empty**.
+ *   · `lock()` / `schedulePrewarmWhileLocked()` read the same field.
+ * Reporting the effective preference as `false` puts those members into the `pinEnabled === false`
+ * configuration that has ALREADY shipped and is already tested (it is exactly what a member who
+ * turned the Settings toggle off has been living in all along) — no new code path is introduced.
+ * `savePinEnabled()` is deliberately NOT gated, and with the toggle hidden nothing ever calls it, so
+ * each member's real persisted choice survives untouched and comes straight back when this flips on.
+ *
+ * NOT changed by this flag: the vault's KDF/sealing, duress classification, the brute-force limiter,
+ * `LockController`, or `AutoLock`'s mechanics. Note that while the UI is dark the duress panic-wipe
+ * is unreachable *in practice* (its only trigger is a PIN typed into the LockScreen) — the code path
+ * is intact and tested, but the coercion defence is inert for as long as this flag is off.
+ */
+export const PIN_LOCK_UI = false as boolean;
+
+/**
+ * MEMBERSHIP-SCOPED CHANNEL SYNC (bug round 2026-07-15, bug 8 — user: *"the syncing/requesting/
+ * reading from the relay is messy and it's heavy … only what the user is expected to click on is
+ * requested/loaded … e.g. only the channels they are a part of"*).
+ *
+ * OFF (default) is BYTE-IDENTICAL to today: NIP-53 LiveChat (1311) stays inside the firehose kind
+ * set, no `channels` subscription is emitted, `AppRuntime.openChannel/closeChannel` are no-ops (the
+ * App.tsx deps they call are not wired), and every derived list (TEXT_ONLY_FEED_KINDS, the
+ * negentropy reconcile universe, the feed scroll-back filter) resolves to exactly the arrays it
+ * resolves to on master.
+ *
+ * ON, kind 1311 leaves the unscoped firehose and arrives ONLY through membership-scoped REQs:
+ *   1. A standing `channels` sub — `{kinds:[1311], '#a': <cover set>, limit}` — carrying the
+ *      channel coordinates the member is actually in, MIXED with `MIN_DECOY_POOL`-gated decoy
+ *      coordinates drawn from the same frozen, `me`-keyed, Math.random-free machinery the DM /
+ *      self-list / space-key subs already use (see nostr/subscriptionPlan.ts). LIMIT-ONLY, never
+ *      `since`-bounded — it is a standing REQ, so the buildLiveFeedFilter rule applies to it in full.
+ *   2. A per-channel `channel:<coord>` sub opened while a channel view is on screen and closed when
+ *      it leaves — the exact mirror of `subscribeGroup`/`unsubscribeGroup` for NIP-29 groups. This
+ *      is what keeps DISCOVERY working: a channel reached from a profile, a space embed or a deep
+ *      link is not in the cover set, and without this its view would open empty.
+ * Below the decoy floor (fewer than MIN_DECOY_POOL non-joined channels known) the standing sub
+ * degrades to an UNSCOPED `{kinds:[1311], limit}` firehose — never a bare `#a: [<my channels>]`,
+ * which would hand the relay the member's exact channel membership. The member is never pinned alone.
+ *
+ * Kind 30311 (LiveActivity — the channel DEFINITIONS) deliberately STAYS on the firehose in both
+ * states. It is one small, addressable event per channel (the relay returns only the latest per
+ * coordinate), and it is what every discovery surface reads from the cache: the channel directory,
+ * a member's owned channels on their ProfileScreen, and the notification screen's per-channel
+ * toggles. Scoping it would save almost nothing and would break discovery outright.
+ *
+ * KNOWN, ACCEPTED LEAK (ON): the standing sub's `#a` array is `|joined| + decoyCount` entries, so a
+ * relay that knows `decoyCount` learns HOW MANY channels the member is in — never WHICH, since it
+ * cannot tell a real coordinate from a decoy. A member in zero channels emits no `channels` sub at
+ * all (there is nothing to fetch), which reveals the same "in no channels" fact the array size would.
+ * This is strictly less than today, where the relay serves every channel's traffic to everyone.
+ *
+ * BEHAVIOUR CHANGE (ON), deliberate and matching the ask: the notification centre no longer raises
+ * rows for channels the member has NOT joined (their messages no longer stream). Channels they ARE
+ * in still badge and notify exactly as before — that is precisely why the standing cover sub exists
+ * rather than open/close alone. Decoy channels are INERT: AppRuntime scopes both the derived
+ * notification list and the live push to the member's own channel set, so a decoy can never surface
+ * as a notification.
+ */
+export const SCOPED_CHANNEL_SYNC = false as boolean;

@@ -6,7 +6,10 @@
  *   2. Drafts      — view/resume saved drafts
  *   3. Appearance  — dark / light mode toggle
  *   4. Storage     — delete rendered media, clear old cache
- *   5. Security    — disable PIN lock, kill switch
+ *   5. Security    — the PIN-lock toggle. Its ONLY row, so the whole section (header included) is
+ *                    gated on PIN_LOCK_UI (config.ts) and is ABSENT from today's builds — see bugs
+ *                    5+6. The emergency kill switch this line used to also claim lives in the danger
+ *                    footer (Sign out / Leave <community>), not here, and is unaffected.
  */
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
@@ -30,7 +33,7 @@ import {validateEndpoint} from '../../media/mediaSettings';
 import {isTorBrowserId, type InstalledBrowser} from '../../browser/browserData';
 import {describeConnection, type ConnectionState} from '../../connection';
 import type {ConnectionPhase} from '../../tor/ladder';
-import {GUIDED_AUTO_LADDER} from '../../config';
+import {GUIDED_AUTO_LADDER, PIN_LOCK_UI} from '../../config';
 import {DEFAULT_TOR_PREFS, type TorConnectionPrefs} from '../../tor/torSettings';
 import type {UpdateInfo} from '../../update/updater';
 import {ConnectionSheet, MODE_LABEL} from './ConnectionSheet';
@@ -715,8 +718,14 @@ export function SettingsScreen({
             </>
           )}
 
-          {/* ── Security ────────────────────────────────── */}
-          {onSetPinEnabled !== undefined && (
+          {/* ── Security ──────────────────────────────────
+              The PIN-lock switch is this section's ONLY row, so PIN_LOCK_UI (config.ts, ship-dark —
+              bugs 5+6) gates the SECTION HEADER with it: hiding just the row would leave a bare
+              "SECURITY" heading over nothing. Sections here are plain ScrollView children with no
+              separators of their own, so the whole block conditionally rendering away leaves no
+              divider, gap or dead spacing — the danger footer simply follows Diagnostics, exactly as
+              if the section had never been written. Flip PIN_LOCK_UI true to restore it verbatim. */}
+          {PIN_LOCK_UI && onSetPinEnabled !== undefined && (
             <>
               <SectionHeader label="SECURITY" color={c.textMuted} />
               <View style={[s.row, {backgroundColor: c.surfaceAlt}]}>
@@ -893,7 +902,11 @@ export function SettingsScreen({
         <SyncDebugScreen visible={syncDebugOpen} onClose={() => setSyncDebugOpen(false)} c={c} />
       )}
 
-      {/* PIN verification dialog — shown when disabling PIN lock */}
+      {/* PIN verification dialog — shown when disabling PIN lock. Gated on PIN_LOCK_UI as
+          defense-in-depth: its only trigger is the (now hidden) Security toggle's handlePinToggle,
+          so it is already unreachable, but an always-mounted Modal is exactly the kind of stale
+          surface that survives a "hide the row" edit. Restored verbatim with the flag. */}
+      {PIN_LOCK_UI && (
       <Modal visible={pinDialogVisible} transparent animationType="fade" onRequestClose={() => setPinDialogVisible(false)}>
         <Pressable style={s.pinOverlay} onPress={() => setPinDialogVisible(false)}>
           <Pressable style={[s.pinDialog, {backgroundColor: c.surface}]}>
@@ -927,6 +940,7 @@ export function SettingsScreen({
           </Pressable>
         </Pressable>
       </Modal>
+      )}
     </Modal>
   );
 }

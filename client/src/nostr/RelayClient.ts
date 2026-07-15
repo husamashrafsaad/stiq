@@ -8,7 +8,7 @@
  * factory only builds Tor-routed sockets (see torSocket.ts).
  */
 import {verifyEvent, type Event} from 'nostr-tools/pure';
-import {SUBSCRIBED_KINDS, GROUP_KINDS} from './events';
+import {SUBSCRIBED_KINDS, GROUP_KINDS, FETCH_ONLY_KINDS} from './events';
 import {
   parseRelayMessage,
   reqMessage,
@@ -265,6 +265,14 @@ const DEFAULT_OVERLAP_SECONDS = 300;
 const FETCH_CHUNK_SIZE = 25;
 /** Briefly yield between missing-id chunks so rendering and touch dispatch get a turn. */
 const FETCH_NEXT_CHUNK_DELAY_MS = 25;
+/**
+ * How long a one-shot fetch REQ (by id / by filter / older-page) waits for the relay before it
+ * self-closes. This is the codebase's ONE on-demand-fetch deadline over Tor; a caller awaiting the
+ * ARRIVAL of a fetched event (media/mediaBlobService.ts) must not give up before the REQ itself does,
+ * or it would report a failure while the bytes were still in flight — so it is exported rather than
+ * duplicated as a second, silently-drifting magic number.
+ */
+export const FETCH_TIMEOUT_MS = 12_000;
 const DEFAULT_INBOUND_TIME_SLICE_MS = 8;
 /**
  * Cap on cumulative raw-frame bytes processed in a single drainInboundQueue tick (I6). A handful
@@ -714,7 +722,7 @@ export class RelayClient {
       }
     };
     this.fetchSubs.set(subId, cleanup);
-    const timer = setTimeout(cleanup, 12_000);
+    const timer = setTimeout(cleanup, FETCH_TIMEOUT_MS);
     (timer as {unref?: () => void}).unref?.();
     try {
       this.socket.send(reqMessage(subId, [{ids: want}]));
@@ -742,7 +750,7 @@ export class RelayClient {
       try { this.socket.send(closeMessage(subId)); } catch { /* socket gone */ }
     };
     this.fetchSubs.set(subId, cleanup);
-    setTimeout(cleanup, 12_000);
+    setTimeout(cleanup, FETCH_TIMEOUT_MS);
     try {
       this.socket.send(reqMessage(subId, filters));
     } catch {
@@ -779,7 +787,7 @@ export class RelayClient {
       try { this.socket.send(closeMessage(subId)); } catch { /* socket gone */ }
     };
     this.fetchSubs.set(subId, cleanup);
-    const timer = setTimeout(cleanup, 12_000);
+    const timer = setTimeout(cleanup, FETCH_TIMEOUT_MS);
     (timer as {unref?: () => void}).unref?.();
     try {
       this.socket.send(reqMessage(subId, [{...opts.filter, until: opts.until, limit}]));
@@ -1356,9 +1364,17 @@ export class RelayClient {
   }
 
   private ingestEvent(event: Event, ingestBatch?: PendingIngestBatch): IngestResult {
-    // Accept the firehose kinds plus NIP-29 group kinds (which only arrive on an explicitly
-    // opened, group-scoped subscription — never the firehose).
-    if (!this.kinds.includes(event.kind) && !GROUP_KINDS.includes(event.kind)) {
+    // Accept the firehose kinds, plus two allow-lists of kinds that NEVER ride the firehose and only
+    // ever arrive on an explicitly-opened, narrowly-scoped subscription:
+    //   • GROUP_KINDS      — a NIP-29 group sub (the relay demands a group-scoped query).
+    //   • FETCH_ONLY_KINDS — a media blob, pulled by id alone when a viewer taps a chip. Accepting it
+    //     here is what lets the tap's fetchById REQ land in the store; it is deliberately absent from
+    //     `this.kinds` (SUBSCRIBED_KINDS), so no REQ this client ever issues will ask for it in bulk.
+    if (
+      !this.kinds.includes(event.kind) &&
+      !GROUP_KINDS.includes(event.kind) &&
+      !FETCH_ONLY_KINDS.includes(event.kind)
+    ) {
       return 'rejected';
     }
     // C6 allow-list lockstep: this kind IS accepted by the client — warn (never reject) if the relay's

@@ -45,6 +45,24 @@ interface OutboxEntry {
    * behavior — unsent()/deliver() are untouched.
    */
   offline?: boolean;
+  /**
+   * Ids of OTHER outbox events that must land at the relay before this one may be sent — today, the
+   * media blobs a post's body references (AppRuntime.signPendingWrite / feed/mediaBlob.ts).
+   *
+   * A two-event write can half-land, and one direction is unfixable after the fact: a post that
+   * ships while its blob does not is a permanently broken picture for every reader. Ordering the
+   * SIGN step (blob first, so a body can never reference a blob that failed to sign) closes only
+   * half of it — DELIVERY is a separate, later, retrying concern, and the relay can accept the post
+   * while the blob's own Tor round-trip is still failing. Recording the dependency HERE, on the
+   * queue entry, is what makes the order durable: the outbox is already persisted per-account and
+   * reloaded on restart/switch, so a crash mid-publish rehydrates the blobs, the post, AND the fact
+   * that one waits on the others — with no parallel bookkeeping to drift out of sync.
+   *
+   * Read by AppRuntime.deliver()'s gate. Absent on every other write (and on any entry persisted
+   * before this field existed), which is exactly "no dependencies — send immediately", so nothing
+   * else in the outbox changes behaviour.
+   */
+  dependsOn?: string[];
 }
 
 export class Outbox {
@@ -117,11 +135,34 @@ export class Outbox {
   }
 
   /** Record a freshly published event as in-flight (2/5). `offline` starts unset (falsy) — this is
-   *  the original send, actively attempting the network, not a queued-offline re-send. */
-  async add(event: Event): Promise<void> {
-    this.entries.set(event.id, {event, status: 'sending'});
+   *  the original send, actively attempting the network, not a queued-offline re-send.
+   *
+   *  `dependsOn` names outbox events that must land BEFORE this one is sent (see
+   *  {@link OutboxEntry.dependsOn}); omitted — the case for every write but a blob-carrying post —
+   *  leaves the entry byte-identical to before this parameter existed. */
+  async add(event: Event, dependsOn?: readonly string[]): Promise<void> {
+    this.entries.set(event.id, {
+      event,
+      status: 'sending',
+      ...(dependsOn && dependsOn.length > 0 ? {dependsOn: [...dependsOn]} : {}),
+    });
     this.mutationVersion++;
     await this.persist();
+  }
+
+  /** The ids `id` must see land before it may be sent — empty for every ordinary write. */
+  dependenciesOf(id: string): readonly string[] {
+    return this.entries.get(id)?.dependsOn ?? [];
+  }
+
+  /** The still-queued events that are waiting on `id` to land (the inverse of {@link dependenciesOf}).
+   *  Linear over the queue, which holds only unacknowledged writes — a handful at most. */
+  dependentsOf(id: string): Event[] {
+    const out: Event[] = [];
+    for (const entry of this.entries.values()) {
+      if (entry.dependsOn?.includes(id)) out.push(entry.event);
+    }
+    return out;
   }
 
   private async setStatus(id: string, status: SendStatus): Promise<void> {

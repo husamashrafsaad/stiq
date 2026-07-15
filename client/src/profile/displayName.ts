@@ -12,7 +12,12 @@
  * claimant renders as bare npub only. Every device converges on the same owner because the claim
  * timestamp is the authored event's `created_at`, not local receipt time.
  *
- * Your OWN name always renders for yourself (getMyName), regardless of clashes.
+ * Your OWN name always renders for yourself (getMyName), regardless of clashes — which is exactly
+ * why losing the arbitration used to be invisible to the one person it affects: the community sees
+ * your npub while your own screens still say your name. {@link DisplayNameStore.nameConflict}
+ * detects that state so a UI can say so (ProfileScreen's banner), and it is deliberately the ONLY
+ * uniqueness question this module will answer — "is this name taken?" is unanswerable in a
+ * relay-blind client (no registry exists, by design) and must never be faked.
  */
 import type {SecureStorage} from '../keys/keystore';
 import {
@@ -116,6 +121,20 @@ export function decodeNameHeader(body: string): {name?: string; text: string} {
 interface Claim {
   name: string;
   at: number; // seconds (authored event created_at)
+}
+
+/**
+ * A name the viewer has definitively LOST: some other pubkey holds an older claim, so every device
+ * in the community — including this one, for everyone but the viewer — awards them the name and
+ * renders the viewer as a bare npub. See {@link DisplayNameStore.nameConflict}.
+ */
+export interface NameConflict {
+  /** The contested name (exactly as the loser claims it). */
+  name: string;
+  /** The pubkey that wins the arbitration — the earlier claimant. */
+  owner: string;
+  /** The winning claim's timestamp (seconds, authored created_at). Earlier than the loser's. */
+  ownerSince: number;
 }
 
 /**
@@ -224,6 +243,57 @@ export class DisplayNameStore {
       }
     }
     return owner;
+  }
+
+  /**
+   * Whether `pubkey` claiming `name` LOSES the longest-held-wins arbitration to someone else —
+   * i.e. the community renders them as a bare npub while they themselves still see their own name
+   * (getMyName always renders for its owner, and feed.ts short-circuits self to it). That gap is
+   * the silent failure this exists to surface: today a member can be invisible under their chosen
+   * name to every other person in the community and never be told.
+   *
+   * `name` defaults to the viewer's own; returns undefined when there is no conflict.
+   *
+   * The arbitration run here is EXACTLY {@link ownerOf}'s, with one addition: `pubkey`'s own claim
+   * is included even when the phonebook has never seen it. That matters, because a claim only
+   * enters the phonebook once content carrying it has been authored and observed. Without this,
+   * asking about a name you have chosen but not yet posted under would report a conflict against
+   * ANY existing claimant — including one you would actually beat. So the claim time used is:
+   *
+   *   - the timestamp already learned for `pubkey` under this exact name, when there is one
+   *     (authored content of theirs has round-tripped — this is the number every other device
+   *     will arbitrate on), else
+   *   - `now`, because a name not yet published can only be claimed from this moment forward, and
+   *     therefore loses to every existing claimant. That is not pessimism, it is the truth: peers
+   *     cannot award you a name on the strength of content they have never seen.
+   *
+   * **This is only ever as truthful as what has synced.** It answers "given what I know, have I
+   * definitively lost this name?" — never "is this name free?", which no relay-blind client can
+   * know (there is no registry, by design). A `undefined` return is therefore NOT a promise of
+   * uniqueness and must never be rendered as one.
+   */
+  nameConflict(pubkey: string, name?: string, now?: number): NameConflict | undefined {
+    const contested = sanitizeName(name ?? this.myName);
+    if (!contested || !pubkey) return undefined;
+    const claimants = this.claimants.get(contested);
+    if (!claimants || claimants.size === 0) return undefined;
+
+    const mine = this.byPubkey.get(pubkey);
+    const myAt =
+      mine && mine.name === contested ? mine.at : now ?? Math.floor(Date.now() / 1000);
+
+    // Same comparison as ownerOf (earliest wins; ties broken by hex order), seeded with our own
+    // claim so the winner is decided among ALL claimants including us.
+    let owner = pubkey;
+    let bestAt = myAt;
+    for (const [claimant, at] of claimants) {
+      if (claimant === pubkey) continue;
+      if (at < bestAt || (at === bestAt && claimant < owner)) {
+        bestAt = at;
+        owner = claimant;
+      }
+    }
+    return owner === pubkey ? undefined : {name: contested, owner, ownerSince: bestAt};
   }
 
   /**

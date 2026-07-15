@@ -272,6 +272,15 @@ export async function runBackgroundSync(): Promise<void> {
 
       try {
         const socket = createTorRelaySocket(manager, relayUrl);
+        // No channel getters (getJoinedChannelIds/getKnownChannelIds) and no subscribeGroup — so
+        // under config's SCOPED_CHANNEL_SYNC this plan emits no `channels` sub and a wake syncs the
+        // feed + the DM inbox only. That is deliberate, and it matches what background sync has
+        // always done for NIP-29 groups: scoped spaces are a foreground concern, warmed on the next
+        // connect. Nothing is lost that a wake could act on — deriveHeadlessNotifications explicitly
+        // does NOT derive from kind 1311 (see headlessNotify's GROUP_CHANNEL_KINDS: it has no channel
+        // roster to resolve an `a`-coordinate against), so the channel traffic this task used to pull
+        // over Tor as part of FEED_KINDS could never raise a notification anyway — it only warmed the
+        // cache, at full unscoped cost, for every channel in the community.
         relayRef.current = new RelayClient(socket, store, {
           plan: createFeedAndDmPlan({store, getMyPubkey: () => myPubkey}),
         });

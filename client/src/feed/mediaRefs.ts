@@ -90,6 +90,20 @@ export class MediaRefs {
   hasUnresolvedRef(body: string): boolean {
     return DANGLING_RE.test(body);
   }
+
+  /**
+   * The REAL (post-{@link reassemble}) base64 tail for one already-registered ref, or `null` if
+   * `ref` isn't a known ref (e.g. it's already a real payload that never went through
+   * {@link toPlaceholder}). Lets a caller read a placeholder's true payload weight straight off this
+   * map — without reassembling the surrounding body — for hot paths (e.g. a live byte total
+   * recomputed on every keystroke) where rebuilding a multi-KB body per call would be too slow.
+   */
+  realTailFor(ref: string): string | null {
+    const full = this.byRef.get(ref);
+    if (!full) return null;
+    const parts = splitToken(full);
+    return parts ? parts.tail : null;
+  }
 }
 
 /** A media token whose payload tail is a placeholder ref (unresolved after reassemble). */

@@ -47,14 +47,16 @@ import type {ReqFilter} from './protocol';
 import {Kind} from './events';
 import {
   FEED_KINDS,
+  FEED_KINDS_SCOPED_CHANNELS,
+  CHANNEL_CHAT_KINDS,
   SUBSCRIBED_KINDS,
   KIND_VOICE_MESSAGE,
   KIND_VOICE_COMMENT,
-  KIND_PICTURE,
+  KIND_MEDIA_BLOB,
 } from '../contracts';
 import {KIND_TAG_POLICY} from '../feed/tagPolicy';
 import {D_IDENTITY_PROFILE} from '../profile/identityDoc';
-import {COLD_FEED_LIMIT} from '../config';
+import {COLD_FEED_LIMIT, SCOPED_CHANNEL_SYNC} from '../config';
 
 /**
  * Feed content kinds pulled incrementally on the main subscription (DMs handled separately). This
@@ -68,30 +70,51 @@ import {COLD_FEED_LIMIT} from '../config';
 export {FEED_KINDS};
 
 /**
+ * The kind set the UNSCOPED firehose actually asks for — the ONE place the SCOPED_CHANNEL_SYNC
+ * decision is made, so every wire filter downstream inherits it and none of them can drift apart.
+ *
+ * Flag OFF → the `FEED_KINDS` array itself (identity, not a copy): byte-identical to today.
+ * Flag ON  → `FEED_KINDS_SCOPED_CHANNELS` — FEED_KINDS minus the channel-message kinds, which move
+ * to the membership-scoped `channels` sub built in {@link createFeedAndDmPlan}.
+ *
+ * Every REQ that names the firehose universe MUST source it here, and so must every store-side
+ * snapshot paired with one (notably the negentropy reconcile's getItems — see
+ * {@link buildReconcileFilter}: a bound mismatch makes the two sides fingerprint different universes
+ * and corrupts the round). The call sites are buildLiveFeedFilter / buildFeedFilter /
+ * buildReconcileFilter here, plus App.tsx's `reconcileKinds`, `feedIsWarm` and `requestOlderFeed`.
+ */
+export const FIREHOSE_FEED_KINDS: number[] = SCOPED_CHANNEL_SYNC
+  ? FEED_KINDS_SCOPED_CHANNELS
+  : FEED_KINDS;
+
+/**
  * The MEDIA-heavy feed kinds excluded from the low-bandwidth text-only reconcile: NIP-A0 voice note
- * (1222) / voice reply (1244) and the Stiq Pictures pixel-art kind (30351). Derived from the contract
- * constants (never bare literals). 30351 is not currently in FEED_KINDS, so filtering it is a defensive
- * no-op that stays correct if a dedicated picture event is later added to the feed.
+ * (1222) / voice reply (1244) and the generic media-blob carrier (30351). Derived from the contract
+ * constants (never bare literals). 30351 is deliberately never in FEED_KINDS — it is fetch-on-tap
+ * only (contracts' FETCH_ONLY_KINDS) — so filtering it is a defensive no-op that stays correct if a
+ * media kind is ever added to the feed.
  */
 const TEXT_ONLY_EXCLUDED_KINDS: readonly number[] = [
   KIND_VOICE_MESSAGE,
   KIND_VOICE_COMMENT,
-  KIND_PICTURE,
+  KIND_MEDIA_BLOB,
 ];
 
 /**
- * FEED_KINDS with the media-heavy kinds removed — the kind set the LOW-BANDWIDTH degraded reconcile
- * uses (gated behind SYNC_LOW_BANDWIDTH at the App.tsx call site) so a metered / slow Tor circuit
- * fetches text posts/comments/reactions/reports/articles/polls/channel-messages FIRST and defers the
- * large voice/picture events. Kept text: Post(1)/Reaction(7)/Comment(1111)/Report(1984)/spend-witness
- * (1986)/Article(30023)/Poll(1068)/PollResponse(1018)/LiveChat(1311)/LiveActivity(30311).
+ * The firehose kinds with the media-heavy kinds removed — the kind set the LOW-BANDWIDTH degraded
+ * reconcile uses (gated behind SYNC_LOW_BANDWIDTH at the App.tsx call site) so a metered / slow Tor
+ * circuit fetches text posts/comments/reactions/reports/articles/polls FIRST and defers the large
+ * voice events. Kept text: Post(1)/Reaction(7)/Comment(1111)/Report(1984)/spend-witness(1986)/
+ * Article(30023)/Poll(1068)/PollResponse(1018)/LiveActivity(30311), plus LiveChat(1311) only while
+ * SCOPED_CHANNEL_SYNC is OFF (with it ON, 1311 is not on the firehose at all, so it cannot be part
+ * of a firehose reconcile's universe).
  *
- * FEED_KINDS itself is UNCHANGED — this is a DERIVED subset. Both the wire reconcile filter and the
- * getItems snapshot must use this identical set in lockstep (see {@link buildReconcileFilter}'s `kinds`
- * override) or the two sides fingerprint different universes. NEW and currently UNUSED until App.tsx
- * wiring flips SYNC_LOW_BANDWIDTH (a later subtask), so introducing it changes no runtime behavior.
+ * Derived from {@link FIREHOSE_FEED_KINDS}, NOT from FEED_KINDS — the two flags are independent and
+ * a low-bandwidth reconcile must still respect channel scoping. Both the wire reconcile filter and
+ * the getItems snapshot must use this identical set in lockstep (see {@link buildReconcileFilter}'s
+ * `kinds` override) or the two sides fingerprint different universes.
  */
-export const TEXT_ONLY_FEED_KINDS: number[] = FEED_KINDS.filter(
+export const TEXT_ONLY_FEED_KINDS: number[] = FIREHOSE_FEED_KINDS.filter(
   k => !TEXT_ONLY_EXCLUDED_KINDS.includes(k),
 );
 
@@ -126,8 +149,19 @@ const FROZEN_DECOY_POOL_MAX = 32;
  * in module scope so the snapshot outlives the fresh plan closure App.tsx builds on every RelayClient
  * reconnect (each reconnect calls createFeedAndDmPlan anew). Callers can pass `frozenDecoyStore` to
  * extend stability across app restarts via secure/local storage.
+ *
+ * Keys are NAMESPACED because two different decoy universes are frozen per identity: the npub pool
+ * (key `me`) covering the DM / self-list / space-key subs, and the channel-coordinate pool (key
+ * {@link channelPoolKey}(me)) covering the scoped `channels` sub. Sharing one key would let a pool of
+ * pubkeys be handed back as "channel coordinates" (and vice versa) — the freeze is first-write-wins,
+ * so whichever sub ran first would silently poison the other.
  */
 const frozenDecoyPools = new Map<string, readonly string[]>();
+
+/** Namespaced frozen-pool key for the channel-coordinate decoy universe — see {@link frozenDecoyPools}. */
+function channelPoolKey(me: string): string {
+  return `chan:${me}`;
+}
 
 export interface FeedAndDmPlanOptions {
   store: EventStore;
@@ -135,6 +169,30 @@ export interface FeedAndDmPlanOptions {
   getMyPubkey: () => string | undefined;
   /** Organizer Nostr pubkey; when set, subscribes to kind-30078 for live tag policy updates. */
   getOrganizerPubkey?: () => string | undefined;
+  /**
+   * The channel coordinates (`30311:<owner>:<d>`) the member is actually IN — followed via their
+   * NIP-51 kind-10009 list, owned, or administered (AppRuntime.channelSyncIds). These are the REAL
+   * values the `channels` sub's cover set hides. A GETTER because membership changes while the app
+   * runs; the plan re-reads it on every (re)connect.
+   *
+   * Omitted → NO `channels` sub is emitted at all and kind 1311 is simply not synced on this
+   * connection. That is the correct default for a caller with no channel UI: background/syncTask.ts
+   * passes neither this nor {@link getKnownChannelIds}, exactly as it wires no `subscribeGroup` for
+   * NIP-29 groups. Inert unless config's SCOPED_CHANNEL_SYNC is ON.
+   */
+  getJoinedChannelIds?: () => readonly string[];
+  /**
+   * Every channel coordinate this device knows exists (AppRuntime.knownChannelIds, derived from the
+   * cached kind-30311 definitions, which stay on the firehose). The DECOY CANDIDATE universe for the
+   * `channels` sub: a decoy must be a channel the relay can plausibly believe we read, and a
+   * coordinate we've never seen a definition for is not that.
+   *
+   * Passed in as a getter rather than scanned from the store here on purpose — deriving a coordinate
+   * needs channels/channels.ts's `parseChannel`, and importing it into this module would both risk an
+   * import cycle and duplicate the delete-aware (kind-5) channel-list rules AppRuntime already owns.
+   * Same shape as getMyPubkey/getOrganizerPubkey, and it keeps this module pure + socket-free.
+   */
+  getKnownChannelIds?: () => readonly string[];
   /** Cold-sync bound applied to the feed when the cache is empty. */
   feedLimit?: number;
   /** Cold-sync bound applied to the self identity-enc firehose when no decoy cover is available. */
@@ -263,6 +321,35 @@ export function groupChatSince(
 }
 
 /**
+ * Incremental `since` for a single channel's chat resubscription: the newest cached kind-1311
+ * message carrying this channel's `#a` coordinate, minus `overlapSeconds`, or undefined when we hold
+ * none for it yet (an unjoined channel opened from a profile / space embed / deep link must still
+ * receive history). The channel twin of {@link groupChatSince}, and per-channel for the same reason
+ * it is per-group: a global kind-1311 high-water would let a busy channel's newer HWM suppress a
+ * quiet channel's entire backlog.
+ *
+ * Used ONLY by the per-channel `channel:<coord>` sub opened while a channel view is on screen — the
+ * paging/history sub, exactly like `subscribeGroup`'s chatFilter. The STANDING `channels` sub is
+ * limit-only and never carries a `since` (see {@link buildChannelChatFilter}).
+ */
+export function channelChatSince(
+  store: EventStore,
+  channelId: string,
+  overlapSeconds: number,
+): number | undefined {
+  let latest: number | undefined;
+  for (const kind of CHANNEL_CHAT_KINDS) {
+    for (const ev of store.query({kinds: [kind]})) {
+      // `a` scopes the message to its channel coordinate; skip chat belonging to other channels.
+      if (ev.tags.some(t => t[0] === 'a' && t[1] === channelId)) {
+        if (latest === undefined || ev.created_at > latest) latest = ev.created_at;
+      }
+    }
+  }
+  return latest === undefined ? undefined : Math.max(0, latest - overlapSeconds);
+}
+
+/**
  * Incremental `since` for the self identity-enc profile resubscription: the newest cached
  * kind-30078 `d="identity-enc"` event authored by `me`, minus `overlapSeconds`, or undefined when
  * we hold none yet (a fresh device must still pull the full profile). Scoped to `me` — NOT a global
@@ -315,8 +402,8 @@ export function buildFeedFilter(
   feedLimit = DEFAULT_FEED_LIMIT,
   snapshotHighWater?: Record<number, number>,
 ): ReqFilter {
-  const filter: ReqFilter = {kinds: FEED_KINDS};
-  const since = highWaterSince(store, FEED_KINDS, overlapSeconds, snapshotHighWater);
+  const filter: ReqFilter = {kinds: FIREHOSE_FEED_KINDS};
+  const since = highWaterSince(store, FIREHOSE_FEED_KINDS, overlapSeconds, snapshotHighWater);
   if (since !== undefined) {
     filter.since = since;
   } else {
@@ -375,7 +462,7 @@ export function buildReconcileFilter(
   const overlap = opts.overlapSeconds ?? DEFAULT_OVERLAP_SECONDS;
   const feedLimit = opts.feedLimit ?? DEFAULT_FEED_LIMIT;
   const windowSeconds = opts.windowSeconds ?? SYNC_ROUTINE_WINDOW_SECONDS;
-  const kinds = opts.kinds ?? FEED_KINDS;
+  const kinds = opts.kinds ?? FIREHOSE_FEED_KINDS;
 
   const filter: ReqFilter = {kinds};
   const hw = highWaterSince(store, kinds, overlap, opts.snapshotHighWater);
@@ -419,7 +506,33 @@ export function buildReconcileFilter(
  * queries, not a subscription kept open for future events). See {@link buildFeedFilter} for that.
  */
 export function buildLiveFeedFilter(feedLimit = DEFAULT_FEED_LIMIT): ReqFilter {
-  return {kinds: FEED_KINDS, limit: feedLimit};
+  return {kinds: FIREHOSE_FEED_KINDS, limit: feedLimit};
+}
+
+/**
+ * The standing MEMBERSHIP-SCOPED channel-chat REQ filter (SCOPED_CHANNEL_SYNC) — `cover` is the
+ * `#a` cover set of channel coordinates, or null below the decoy floor.
+ *
+ * LIMIT-ONLY, never `since`-bounded, for exactly the reason {@link buildLiveFeedFilter} spells out:
+ * this is a STANDING sub that khatru keeps open and streams live matches on, and khatru applies a
+ * REQ's `since` to every live-broadcast event rather than only the backlog page. A `since` here
+ * would silently drop a channel message posted by a member whose clock runs behind ours. Channel
+ * messages are signed with the member's bound npub rather than blind-posted (blind/protocol.ts), so
+ * they are not deliberately back-dated the way blind feed posts are — but resends and ordinary clock
+ * skew are more than enough, and today these events ride the limit-only `feed` REQ and are never
+ * dropped. Scoping WHO we ask about must not quietly change WHETHER we get told.
+ *
+ * (The per-channel `channel:<coord>` sub opened on channel-open is a different animal and does carry
+ * an incremental `since` — see AppRuntime.openChannel — exactly as `subscribeGroup` does for a
+ * group's chat. That one exists to page in an opened channel's history; this one is the live tail.)
+ */
+export function buildChannelChatFilter(
+  cover: readonly string[] | null,
+  feedLimit = DEFAULT_FEED_LIMIT,
+): ReqFilter {
+  const filter: ReqFilter = {kinds: CHANNEL_CHAT_KINDS, limit: feedLimit};
+  if (cover) filter['#a'] = [...cover];
+  return filter;
 }
 
 /**
@@ -462,15 +575,50 @@ export function buildCoverSet(
   count: number,
   sample?: <T>(arr: readonly T[], n: number) => T[],
 ): string[] {
+  return buildCoverSetFor(me, [me], pool, count, sample);
+}
+
+/**
+ * The GENERAL form of {@link buildCoverSet}: hide `mine` — one OR MORE real values — inside `mine`
+ * plus `count` decoys drawn from `pool`, ranked and ordered by a key derived from `key`.
+ *
+ * {@link buildCoverSet} is the `mine = [me]` case and delegates straight here, so there is exactly
+ * ONE decoy mechanism in this file (one fnv1a ranking, one ordering rule, one frozen-pool concept)
+ * rather than a second one grown alongside it — this repo has a recorded history of the same element
+ * being re-implemented divergently, and a cover set that drifts from its sibling is a privacy bug,
+ * not a style problem.
+ *
+ * The generalization exists for the membership-scoped `channels` sub, whose secret is not a single
+ * npub but a SET of channel coordinates: `mine` = the coordinates the member is actually in, `pool`
+ * = the other channels the community is known to have, and `key` stays the member's own pubkey so
+ * the decoy choice is per-identity, stable across reconnects, and not reproducible by a relay that
+ * does not know `me`. The relay sees `|mine| + count` coordinates and cannot tell which are real.
+ *
+ * `key` and `mine` are separate parameters ON PURPOSE: for the DM/self-list/space-key subs they
+ * coincide (`key === me === mine[0]`), but the channel sub's secret has no single canonical element
+ * to rank by, and ranking by (say) mine[0] would make the emitted set depend on which channel the
+ * member happened to join first.
+ */
+export function buildCoverSetFor(
+  key: string,
+  mine: readonly string[],
+  pool: readonly string[],
+  count: number,
+  sample?: <T>(arr: readonly T[], n: number) => T[],
+): string[] {
   const k = Math.max(1, count);
+  // A value in `mine` must never also be offered as a decoy — it would waste a cover slot and, worse,
+  // a duplicate entry in the emitted array marks that value as real to anyone reading the REQ.
+  const real = new Set(mine);
+  const candidates = pool.filter(p => !real.has(p));
   if (sample) {
-    const decoys = sample(pool, k);
-    return sample([me, ...decoys], decoys.length + 1);
+    const decoys = sample(candidates, k);
+    return sample([...mine, ...decoys], decoys.length + mine.length);
   }
   const byKey = (sep: string) => (a: string, b: string) =>
-    fnv1a(me + sep + a) - fnv1a(me + sep + b) || (a < b ? -1 : a > b ? 1 : 0);
-  const decoys = [...pool].sort(byKey(':')).slice(0, Math.min(k, pool.length));
-  return [me, ...decoys].sort(byKey('|'));
+    fnv1a(key + sep + a) - fnv1a(key + sep + b) || (a < b ? -1 : a > b ? 1 : 0);
+  const decoys = [...candidates].sort(byKey(':')).slice(0, Math.min(k, candidates.length));
+  return [...mine, ...decoys].sort(byKey('|'));
 }
 
 /**
@@ -524,12 +672,14 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
     ((me: string, decoys: readonly string[]) => {
       frozenDecoyPools.set(me, decoys);
     });
-  const frozenCandidatePool = (me: string, live: readonly string[]): readonly string[] => {
-    const existing = loadFrozenDecoys(me);
+  // `key` is the NAMESPACED frozen-pool key, not always the bare pubkey: `me` for the npub universe,
+  // channelPoolKey(me) for the channel-coordinate universe (see frozenDecoyPools).
+  const frozenCandidatePool = (key: string, live: readonly string[]): readonly string[] => {
+    const existing = loadFrozenDecoys(key);
     if (existing && existing.length > 0) return existing;
-    // First eligibility: snapshot the first N distinct live authors once and freeze them.
+    // First eligibility: snapshot the first N distinct live candidates once and freeze them.
     const snapshot = live.slice(0, FROZEN_DECOY_POOL_MAX);
-    saveFrozenDecoys(me, snapshot);
+    saveFrozenDecoys(key, snapshot);
     return snapshot;
   };
 
@@ -658,6 +808,50 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
         profileFilter.limit = selfProfileLimit;
       }
       subs.push({subId: 'self-profile', filter: profileFilter});
+
+      // 3d. Channel chat (kind 1311), MEMBERSHIP-SCOPED — the standing live tail for the channels
+      //     this member is actually in (bug 8; SCOPED_CHANNEL_SYNC). Until now 1311 sat in
+      //     FEED_KINDS, so the single unscoped `feed` REQ pulled EVERY channel's messages from every
+      //     channel in the community, joined or not, over Tor. That is the weight the user hit.
+      //
+      //     Shaped exactly like the DM sub above, for the same reason and with the same machinery:
+      //       • WARM (>= MIN_DECOY_POOL other channels known): `#a` carries the member's real
+      //         coordinates mixed with `me`-keyed decoys drawn from a FROZEN candidate snapshot, so
+      //         the emitted array is identical on every reconnect (no intersection attack, S6/#19)
+      //         and uses no Math.random (nothing to reconstruct and replay, #25). The relay sees
+      //         |joined| + decoyCount coordinates and cannot tell a real one from a decoy.
+      //       • BELOW THE FLOOR (a community with almost no channels — nowhere to hide): degrade to
+      //         the UNSCOPED `{kinds:[1311], limit}` firehose, which is what ships today and leaks
+      //         nothing about this member. NEVER a bare `#a: [<my channels>]`, which would hand the
+      //         relay exact membership — the same rule that keeps the DM sub off a bare `#p: [me]`.
+      //
+      //     Kind 30311 (channel DEFINITIONS) stays on the firehose in both branches: it is what the
+      //     directory / profile / notification-toggle surfaces read for channels the member has NOT
+      //     joined, so scoping it would break discovery (see contracts' CHANNEL_CHAT_KINDS).
+      //
+      //     Omitted entirely when the member is in NO channels: there is nothing to fetch, and the
+      //     `#a` array's LENGTH would reveal "in zero channels" regardless. Also omitted when the
+      //     host wires no channel getters (background/syncTask.ts) — see getJoinedChannelIds.
+      const joinedChannels = SCOPED_CHANNEL_SYNC ? opts.getJoinedChannelIds?.() ?? [] : [];
+      if (joinedChannels.length > 0) {
+        // Decoy candidates are the channels we know exist but are NOT in. buildCoverSetFor also
+        // filters `mine` out of the pool, but doing it here keeps the FROZEN snapshot itself free of
+        // our own coordinates — otherwise joining a channel later would silently shrink the frozen
+        // pool's usable size.
+        const joinedSet = new Set(joinedChannels);
+        const liveChannelPool = (opts.getKnownChannelIds?.() ?? []).filter(id => !joinedSet.has(id));
+        const channelCover =
+          liveChannelPool.length >= MIN_DECOY_POOL && decoyCount > 0
+            ? buildCoverSetFor(
+                me,
+                joinedChannels,
+                frozenCandidatePool(channelPoolKey(me), liveChannelPool),
+                decoyCount,
+                opts.sample,
+              )
+            : null;
+        subs.push({subId: 'channels', filter: buildChannelChatFilter(channelCover, feedLimit)});
+      }
     }
 
     // 4. Organizer config: fetch the organizer's kind-30078 events for live updates. The

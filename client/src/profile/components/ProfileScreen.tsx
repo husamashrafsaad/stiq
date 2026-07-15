@@ -61,6 +61,34 @@ type ListItem =
   | {_type: 'post-section'}
   | {_type: 'post'; item: FeedItem};
 
+/**
+ * The name-clash warning, shown ONLY on the viewer's own profile and ONLY once the clash is a
+ * settled fact (`profile.nameConflict` — see displayName.ts `nameConflict`).
+ *
+ * Why here, and not at onboarding: at onboarding the phonebook is empty (nothing has synced yet),
+ * so any "this name is taken / available" check there would be vacuous — and the "available" answer
+ * would be an outright false guarantee. This is the first moment the answer is actually knowable,
+ * and it is also where the fix lives: "Pick a different name" opens the same name editor the
+ * Edit-profile button does, one tap away.
+ *
+ * The copy deliberately states the OBSERVABLE consequence ("shown as your npub") rather than a
+ * scolding, and never claims a new name would be free — nothing local can know that.
+ */
+function NameConflictBanner({onRename}: {onRename: () => void}): React.JSX.Element {
+  return (
+    <View style={s.conflictCard}>
+      <Text style={s.conflictTitle}>⚠  Someone claimed this name first</Text>
+      <Text style={s.conflictBody}>
+        Another member was already using this name before you, so to everyone else in the community
+        you're shown as your npub, not your name. Picking a different one fixes it.
+      </Text>
+      <Pressable style={s.conflictBtn} onPress={onRename}>
+        <Text style={s.conflictBtnText}>Pick a different name</Text>
+      </Pressable>
+    </View>
+  );
+}
+
 export function ProfileScreen({
   profile,
   onOpenChannel,
@@ -82,6 +110,10 @@ export function ProfileScreen({
   // never overridden by the longest-held-wins reconcile). See the sync effect below for reopen.
   const [savedName, setSavedName] = useState(profile.name ?? '');
   const [savedGradient, setSavedGradient] = useState<GradientSpec | undefined>(profile.gradient);
+  // The name clash, echoed locally for the same stale-snapshot reason as savedName: the parent
+  // doesn't re-pass `profile` after a save, so without this a member who had just renamed away from
+  // the clash would keep staring at a warning about a name they no longer use.
+  const [conflict, setConflict] = useState(profile.nameConflict);
   // The working copy being edited in the maker.
   const [gradDraft, setGradDraft] = useState<GradientSpec>(
     () => profile.gradient ?? gradientFromSeed(profile.npub),
@@ -94,12 +126,18 @@ export function ProfileScreen({
   useEffect(() => {
     setSavedName(profile.name ?? '');
     setSavedGradient(profile.gradient);
-  }, [profile.pubkey, profile.npub, profile.name, profile.gradient]);
+    setConflict(profile.nameConflict);
+  }, [profile.pubkey, profile.npub, profile.name, profile.gradient, profile.nameConflict]);
 
   const saveName = (): void => {
     const next = nameDraft.trim();
     onSaveName?.(next);
     setSavedName(next); // reflect immediately; the captured `profile` prop won't refresh on its own
+    // Any clash we were warning about was against the OLD name. Whether the NEW one also clashes is
+    // a question only the runtime can re-answer (it compares every claim we've synced) — so clear
+    // the warning rather than assert either way; the next fresh snapshot restores it if it still
+    // applies. Deliberately NOT replaced with a "name is free!" confirmation: nothing local knows.
+    setConflict(undefined);
     setEditing(false);
   };
 
@@ -174,6 +212,15 @@ export function ProfileScreen({
 
                 {/* npub */}
                 <NpubChip npub={profile.npub} />
+
+                {/* Name clash (own profile only, and only once it's a settled fact). Sits right
+                    under the npub chip the warning refers to; hidden while the editor is open,
+                    since the fix is already on screen at that point. */}
+                {editable && conflict && !editing && (
+                  <NameConflictBanner
+                    onRename={() => { setNameDraft(savedName); setEditing(true); }}
+                  />
+                )}
 
                 {/* Bio */}
                 {profile.about ? <Text style={s.about}>{profile.about}</Text> : null}
@@ -367,6 +414,30 @@ const s = StyleSheet.create({
   npubCopyIcon: {fontSize: 13, color: colors.accent},
 
   about: {fontSize: typeScale.body, color: colors.textSecondary, textAlign: 'center', lineHeight: 22},
+
+  // Name-clash warning (own profile only)
+  conflictCard: {
+    alignSelf: 'stretch',
+    backgroundColor: colors.warningBg,
+    borderWidth: 1,
+    borderColor: colors.warning,
+    borderRadius: radius.md,
+    paddingHorizontal: space.md,
+    paddingVertical: space.md,
+    gap: 8,
+  },
+  conflictTitle: {fontSize: typeScale.label, fontWeight: weight.bold, color: colors.warning},
+  conflictBody: {fontSize: typeScale.caption, color: colors.textSecondary, lineHeight: 19},
+  conflictBtn: {
+    alignSelf: 'flex-start',
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.pill,
+    paddingHorizontal: space.md,
+    paddingVertical: 7,
+  },
+  conflictBtnText: {fontSize: typeScale.label, fontWeight: weight.semibold, color: colors.textPrimary},
 
   // Stats row
   statsCard: {

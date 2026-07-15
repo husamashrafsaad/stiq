@@ -17,7 +17,7 @@
  * getter (see `fetchRelayCapabilities`); the anonymity-critical fetch lives at that call site.
  */
 import {DM_POW_DIFFICULTY, ENROLL_POW_DIFFICULTY, RELAY_SUPPORTS_NIP29} from '../config';
-import {GROUP_KINDS, SUBSCRIBED_KINDS} from '../contracts';
+import {FETCH_ONLY_KINDS, GROUP_KINDS, SUBSCRIBED_KINDS} from '../contracts';
 
 export interface RelayCapabilities {
   /** stiq-capabilities schema version (0 when the block is absent). */
@@ -148,8 +148,16 @@ export const CAPS_SCHEMA_ERROR_CODES = 2;
  */
 export const CAPS_REJECT_CODES_MACHINE_MIN = 3;
 
-/** Every kind the client publishes or ingests, de-duplicated — the fallback allow-list. */
-const CLIENT_KINDS: number[] = Array.from(new Set([...SUBSCRIBED_KINDS, ...GROUP_KINDS]));
+/**
+ * Every kind the client publishes or ingests, de-duplicated — the fallback allow-list.
+ *
+ * Includes the off-firehose allow-lists, because this set is about what the client will ACCEPT or
+ * PUBLISH, not about what it puts in a REQ: NIP-29 group kinds arrive on a group-scoped sub, and
+ * FETCH_ONLY_KINDS (media blobs) arrive on an id-scoped fetch. Omitting the latter would make this
+ * const's own claim false and would have `warnKindDrift` report a spurious drift for every blob
+ * ingested against a caps-fallback relay.
+ */
+const CLIENT_KINDS: number[] = Array.from(new Set([...SUBSCRIBED_KINDS, ...GROUP_KINDS, ...FETCH_ONLY_KINDS]));
 
 /**
  * RelayCapabilities built purely from this build's constants — the fallback returned when the relay
