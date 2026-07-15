@@ -267,6 +267,11 @@ const recoveryStyles = StyleSheet.create({
 
 function App(): React.JSX.Element {
   const [connection, setConnection] = useState<ConnectionState>('disconnected');
+  // Whether the relay has synced at least once this process. Set on the first relay onSynced, which
+  // is a STRICTLY stronger signal than Tor 'connected': it means an onion rendezvous completed and
+  // the feed drained, i.e. we are past the fragile window rather than merely holding a circuit.
+  // Only consumer today is the reliability nudge, which must not steal focus mid-rendezvous.
+  const [relayEverSynced, setRelayEverSynced] = useState(false);
   // Live Tor bootstrap progress (real percent + Tor's own summary), surfaced so the onboarding
   // connect step shows the actual circuit coming up instead of a faked timer. Null when not
   // bootstrapping (disconnected / offline / pre-start).
@@ -459,9 +464,17 @@ function App(): React.JSX.Element {
   // when the exemption is already granted, since an aggressive-but-exempt device gets its
   // OEM-specific step list from the Settings → Reliability pill rather than a redundant dialog; and
   // dismissal is recorded only after actually asking, so a later-revoked exemption re-nudges.
+  //
+  // ALSO GATED ON relayEverSynced, and that is not cosmetic. Enrolled-only, this fired ~6s into a
+  // cold start — mid onion-rendezvous — and the system dialog stole focus, which bounces AppState
+  // through background→'active' and drives the whole dormancy-resume path (SIGNAL ACTIVE + an
+  // immediate relay dial) straight into the connection it was trying to establish. On device that
+  // burned one of the four failures that trigger transport escalation. A nudge about background
+  // reliability has no reason to race the foreground connection: wait until the relay has actually
+  // synced, which proves a rendezvous completed and the fragile window is over.
   const reliabilityNudgedRef = useRef(false);
   useEffect(() => {
-    if (!snapshot.enrolled || reliabilityNudgedRef.current) {
+    if (!snapshot.enrolled || !relayEverSynced || reliabilityNudgedRef.current) {
       return;
     }
     reliabilityNudgedRef.current = true;
@@ -471,7 +484,7 @@ function App(): React.JSX.Element {
       requestIgnoreBatteryOptimizations();
       void setReliabilityPromptDismissed(true);
     })();
-  }, [snapshot.enrolled]);
+  }, [snapshot.enrolled, relayEverSynced]);
 
   useEffect(() => {
     let disposed = false;
@@ -570,6 +583,14 @@ function App(): React.JSX.Element {
     // bridge — so a still-censored network pays only this brief check, not the full 60s ceiling.
     const DIRECT_REPROBE_TIMEOUT_MS = 20_000;
 
+    // How long a transport must have been connected before onion-rendezvous failures are allowed to
+    // condemn it. Paired with the failure-streak count in onRelayDown: rendezvous failures come back
+    // in ~1-2s, so a count-only fuse can burn 4 failures in ~16s and throw away a healthy transport
+    // over a momentarily-unlucky onion. 90s matches RELAY_DATA_TIMEOUT_MS and is roughly what the
+    // 5/10/20/40s reconnect backoff takes to reach a streak of 4 anyway — so in the normal case this
+    // gate is redundant, and it only bites when something dials faster than the backoff intends.
+    const ESCALATE_MIN_SETTLED_MS = 90_000;
+
     // Per-transport cold bootstrap deadline. WebTunnel/obfs4 load the consensus over a bridge in
     // ~60-90s; Snowflake's WebRTC rendezvous is slower to provision, so it gets a longer ceiling
     // before we give up on a tier and escalate.
@@ -636,6 +657,10 @@ function App(): React.JSX.Element {
     // session so we never flap back to a path that already proved dead for the onion.
     let bridgeStartTier = -1;
     let activeTier = -1;
+    // Wall-clock of when the CURRENT transport reached 'connected' (0 = not connected). Read only by
+    // the escalation gate, to distinguish "this transport has been failing the onion for a while"
+    // from "we got a fast burst of failures seconds after connecting".
+    let transportConnectedAt = 0;
     /** Ladder index of a transport (-1 for direct, which sits above the ladder). */
     const tierOf = (transport: TransportType): number =>
       transport === 'direct' ? -1 : BRIDGE_LADDER.indexOf(transport);
@@ -1667,6 +1692,15 @@ function App(): React.JSX.Element {
       // just getState() === 'connected', which can stale-report true for up to ~10s into a blocking
       // native disconnect), so a spurious nudge is harmless.
       const netChangeSub = DeviceEventEmitter.addListener('StiqTorNetworkChange', () => {
+        // DE-ESCALATE: bridgeStartTier is otherwise a one-way ratchet for the whole session — once a
+        // transport is condemned, every later cascade skips it until the app is relaunched. But the
+        // thing it recorded is "direct doesn't work ON THIS NETWORK", and the network just changed,
+        // so that verdict no longer describes reality: a user who walked from a censored café onto
+        // home WiFi stayed pinned to snowflake for the rest of the session. Clearing it only affects
+        // the NEXT cascade (this handler bounces the relay, it doesn't rebuild the transport), so a
+        // working connection is never disturbed — and if direct really is still blocked, the cascade
+        // re-condemns it at the cost of one probe.
+        bridgeStartTier = -1;
         // T4: while dormant, DON'T wake the relay — stay idle and just remember that the network
         // changed, so the next exit() (foreground return) forces exactly one relay bounce onto the
         // new network. `dormant` is always false when TOR_DORMANCY is off, so this latch never fires
@@ -2032,6 +2066,35 @@ function App(): React.JSX.Element {
       // escalate DOWN the transport ladder to a more-evasive transport that can get usable
       // onion circuits where the current one can't on this network.
       let relayFailureStreak = 0;
+      // Wall-clock floor for the next relay dial, and the single pending deferred retry.
+      //
+      // The backoff at the bottom of onRelayDown only governs the retry IT schedules. Every other
+      // caller of startRelay() dialled immediately, so anything that re-runs the resume path —
+      // pulling the notification shade, a dialog stealing focus, an app switch — injected an
+      // un-backed-off onion dial straight into an active failure streak, no matter how many times
+      // in a row. That both hammers the onion and accelerates transport escalation, since each
+      // wasted dial increments the streak toward the escalation threshold.
+      //
+      // The floor is stored as a DEADLINE rather than recomputed per check because relayBackoffMs()
+      // is jittered: recomputing would compare against a different value each time and could defer a
+      // dial repeatedly. Late/duplicate callers now coalesce onto one pending retry.
+      let nextRelayAttemptAt = 0;
+      let relayRetryTimer: ReturnType<typeof setTimeout> | undefined;
+      const scheduleRelay = (delayMs: number): void => {
+        if (relayRetryTimer !== undefined) {
+          return; // a retry is already pending — never stack them
+        }
+        relayRetryTimer = setTimeout(() => {
+          relayRetryTimer = undefined;
+          startRelay();
+        }, delayMs);
+      };
+      cleanups.push(() => {
+        if (relayRetryTimer !== undefined) {
+          clearTimeout(relayRetryTimer);
+          relayRetryTimer = undefined;
+        }
+      });
       // How long a relay WS may stay open without delivering a single frame before we treat it as
       // a dead onion circuit. Generous (90s): an onion rendezvous over a throttled bridge can take
       // well over a minute to carry its first frame, and giving up too early just churns circuits
@@ -2040,6 +2103,18 @@ function App(): React.JSX.Element {
       const startRelay = (): void => {
         if (relay !== null || !manager.isLive()) {
           return;
+        }
+        // Honour the backoff floor, but ONLY while a failure streak is live. Every path that resets
+        // the streak to 0 (a successful sync via markRelayAlive, a community switch, a transport
+        // escalation) therefore keeps its immediate first dial with no extra bookkeeping — the floor
+        // exists to stop repeat dialling into a failing onion, not to slow down a fresh start.
+        // Defer rather than drop: the caller wanted a connection and must still get one.
+        if (relayFailureStreak > 0) {
+          const waitMs = nextRelayAttemptAt - Date.now();
+          if (waitMs > 0) {
+            scheduleRelay(waitMs);
+            return;
+          }
         }
         // No community joined yet (un-enrolled app): there is no relay to talk to. The onboarding
         // credential exchange uses its own socket against the join code's relay, so the feed relay
@@ -2094,9 +2169,24 @@ function App(): React.JSX.Element {
             // the ladder to the next, more-evasive transport (direct → webtunnel → obfs4 →
             // snowflake) and reconnect there. At the bottom (snowflake) we stop escalating and
             // keep rotating circuits, since there is nothing slower-but-more-reachable to try.
+            //
+            // TIME-GATED, not just count-gated. Onion rendezvous failures return in ~1-2s, so a bare
+            // "4 failures" fuse could burn down in 16 SECONDS of wall clock — and it did on device:
+            // a direct transport that had bootstrapped in 4.3s was torn down and walked to snowflake,
+            // turning a 4-second connection into 4m16s. Transport health ("can I reach the Tor
+            // network") and onion reachability ("can I rendezvous with THIS service") are different
+            // signals and must not share a 16s fuse. Escalation is still right when a network really
+            // does allow Tor but throttle rendezvous — that just cannot be concluded in 16 seconds.
+            //
+            // Both gates must hold, and they check different things: the streak proves repeated
+            // failure, the window proves it persisted. Neither alone is sufficient — the streak alone
+            // is what misfired, and time alone would escalate on a single unlucky failure.
             const nextTier = Math.max(0, activeTier + 1);
+            const transportSettledMs =
+              transportConnectedAt === 0 ? 0 : Date.now() - transportConnectedAt;
             if (
               relayFailureStreak >= 4 &&
+              transportSettledMs >= ESCALATE_MIN_SETTLED_MS &&
               nextTier < BRIDGE_LADDER.length &&
               nextTier > bridgeStartTier &&
               manager.getState() === 'connected'
@@ -2115,7 +2205,11 @@ function App(): React.JSX.Element {
             // Capped exponential backoff (5s→60s) keyed on the failure streak, so a persistent
             // outage stops hammering the relay/circuits and settles into an infrequent poll. A
             // successful connect resets the streak (markRelayAlive), restoring a fast first retry.
-            setTimeout(startRelay, relayBackoffMs(relayFailureStreak));
+            // Publish the deadline before scheduling so an unrelated caller (a resume, a focus
+            // bounce) that races this retry defers to the same instant instead of dialling early.
+            const backoffMs = relayBackoffMs(relayFailureStreak);
+            nextRelayAttemptAt = Date.now() + backoffMs;
+            scheduleRelay(backoffMs);
           };
 
           // A WS that opens but never carries a single frame must count as a failure, or we'd
@@ -2332,6 +2426,7 @@ function App(): React.JSX.Element {
           };
           relay.onSynced(() => {
             markRelayAlive();
+            setRelayEverSynced(true); // gates the reliability nudge; no-op re-render after the first
             runtime.setRelaySyncing(false); // backlog drained — restore the normal emit throttle
             // T4-S4: emit cold/resume-to-usable timing on the FIRST onSynced after each (re)connect.
             // Gated on the T4_METRIC config flag (committed default OFF) rather than __DEV__ — the
@@ -2463,9 +2558,19 @@ function App(): React.JSX.Element {
       // exit(): wake the daemon ACTIVE (BEFORE any liveness check), drop the adoptable handle so the
       // background sync stops trying to adopt it, then resume the relay via resumeFromDormant().
       const exit = (): void => {
+        // Only signal ACTIVE if we actually signalled DORMANT. AppState fires 'active' for every
+        // focus return — a dialog, the notification shade, an app switch — and most of those never
+        // entered dormancy (enter() runs after the background grace period). Signalling a daemon
+        // that was never dormant is a pointless control-port round trip that muddies the logs at the
+        // exact moment we are trying to read them. The rest of the resume still runs unconditionally:
+        // it is also what recovers an OS-killed daemon, which can happen in ANY background window,
+        // dormant or not.
+        const wasDormant = dormant;
         dormant = false;
         setDormantDaemon(null); // foreground is reclaiming Tor — no longer adoptable by a sync
-        torActive(); // native SIGNAL ACTIVE
+        if (wasDormant) {
+          torActive(); // native SIGNAL ACTIVE
+        }
         suppressReconnect = false;
         const bounce = networkChangedWhileDormant;
         networkChangedWhileDormant = false;
@@ -2496,6 +2601,15 @@ function App(): React.JSX.Element {
         // Step 5: when Tor finishes bootstrapping, open the relay WebSocket through it.
         if (state === 'connected' && relay === null) {
           startRelay();
+        }
+        // Stamp when THIS transport became usable, so the escalation gate can require a real
+        // window of failure rather than a burst of fast ones (see transportSettledMs below).
+        if (state === 'connected') {
+          if (transportConnectedAt === 0) {
+            transportConnectedAt = Date.now();
+          }
+        } else {
+          transportConnectedAt = 0;
         }
 
         // Clear the bootstrap bar when there's no live attempt to report on, so the connect

@@ -3,6 +3,7 @@ import {
   shouldRotateCircuit,
   RELAY_BACKOFF_BASE_MS,
   RELAY_BACKOFF_MAX_MS,
+  RELAY_NEWNYM_EVERY,
 } from './reconnectBackoff';
 
 describe('relayBackoffMs', () => {
@@ -93,15 +94,34 @@ describe('relayBackoffMs', () => {
 });
 
 describe('shouldRotateCircuit (NEWNYM every Nth failure)', () => {
-  it('rotates on the 1st failure then every other one, not on every failure', () => {
-    // streak is incremented before the check, so: 1 yes, 2 no, 3 yes, 4 no, …
-    expect([1, 2, 3, 4, 5, 6].map(shouldRotateCircuit)).toEqual([
-      true,
+  it('does NOT rotate on the early failures — NEWNYM drops the descriptor cache', () => {
+    // The regression this locks: rotating at streak 1 threw away the hidden-service descriptor the
+    // next dial needed, making each retry slower instead of fresher.
+    expect(shouldRotateCircuit(1)).toBe(false);
+    expect(shouldRotateCircuit(2)).toBe(false);
+  });
+
+  it('rotates from the 3rd failure, then every other one', () => {
+    // streak is incremented before the check, so: 1 no, 2 no, 3 yes, 4 no, 5 yes, …
+    expect([1, 2, 3, 4, 5, 6, 7].map(shouldRotateCircuit)).toEqual([
+      false,
       false,
       true,
       false,
       true,
       false,
+      true,
     ]);
+  });
+
+  it('never rotates twice in a row, so tor never rate-limits a rotation we counted on', () => {
+    const rotations = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].filter(shouldRotateCircuit);
+    let previous: number | undefined;
+    for (const streak of rotations) {
+      if (previous !== undefined) {
+        expect(streak - previous).toBeGreaterThanOrEqual(RELAY_NEWNYM_EVERY);
+      }
+      previous = streak;
+    }
   });
 });

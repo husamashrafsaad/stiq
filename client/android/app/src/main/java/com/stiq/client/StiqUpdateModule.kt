@@ -409,7 +409,7 @@ class StiqUpdateModule(reactContext: ReactApplicationContext) :
         output.write(req); output.flush()
 
         val rep = readFully(input, 4)
-        if (rep[1].toInt() != 0x00) throw Exception("SOCKS connect failed rep=${rep[1].toInt()}")
+        if (rep[1].toInt() != 0x00) throw Exception(SocksReply.failure(rep[1]))
         when (rep[3].toInt()) {
             0x01 -> readFully(input, 6)
             0x04 -> readFully(input, 18)
