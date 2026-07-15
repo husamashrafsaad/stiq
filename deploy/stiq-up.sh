@@ -913,6 +913,25 @@ else
   TOR_UNIT="tor"
 fi
 systemctl enable "$TOR_UNIT" >/dev/null 2>&1 || true
+# `tor --verify-config` MUST run as the tor user, never as root.
+#
+# This installer runs as root, and tor validates HiddenServiceDir ownership against the *invoking*
+# user — so as root it reports, on every box this script has ever provisioned:
+#     /var/lib/tor/stiq-dashboard/ is not owned by this user (root, 0) but by debian-tor (115)
+#     Failed to parse/validate config: Failed to configure rendezvous options.
+# ...and exits non-zero, while the SAME config validates cleanly as debian-tor ("Configuration was
+# valid") and the daemon runs it happily. Root was simply asking the wrong question: the daemon runs
+# as debian-tor, so debian-tor's verdict is the only one that means anything.
+#
+# Verified on the live box (tor 0.4.9.11): as root exit 1, as debian-tor exit 0, same config.
+#
+# This was ALREADY biting before the ladder existed: the old warn-only branch fired on literally
+# every run, so it stripped the HiddenServicePoW* DoS defenses it had just written, re-verified
+# (failed again, as it always would), warned, and restarted anyway — silently shipping onions with
+# no PoW defense. Getting the user right fixes that too. And it is load-bearing for the ladder
+# below: `die` on a verdict that is always non-zero would abort every deploy on every box.
+tor_verify_config() { runuser -u "$TOR_USER" -- tor --verify-config >/dev/null 2>&1; }
+
 # --- Fail-safe ladder BEFORE the restart ---------------------------------------------------------
 # The restart below used to run UNCONDITIONALLY — even when the check right above had just proven
 # the config invalid, which only ever emitted a warn. Under `set -euo pipefail` that turns a bad
@@ -939,19 +958,19 @@ systemctl enable "$TOR_UNIT" >/dev/null 2>&1 || true
 # Degrading mutates RELAY_SINGLE_ONION itself (rather than setting some new flag) so that all of
 # its downstream consumers — step 8c's Safe-Browsing instance, step 12b's vanguards, the summary
 # and the epilogue — compose for free and stay consistent with what tor is actually running.
-if ! tor --verify-config >/dev/null 2>&1; then
+if ! tor_verify_config; then
   warn "tor --verify-config failed after writing onion defenses; stripping HiddenServicePoW* lines and re-verifying so the onion still comes up."
   sed -i '/^HiddenServicePoW/d' /etc/tor/torrc.d/stiq-relay.conf /etc/tor/torrc.d/stiq-dashboard.conf 2>/dev/null || true
 fi
 
-if ! tor --verify-config >/dev/null 2>&1 \
+if ! tor_verify_config \
    && [[ "$RELAY_SINGLE_ONION" == "1" && -f /etc/tor/torrc.d/stiq-base.conf ]]; then
   # Probe path is deliberately OUTSIDE /etc/tor/torrc.d — torrc's `%include torrc.d/*.conf` would
   # otherwise still pick the file up and the probe would prove nothing.
   SINGLE_ONION_PROBE="/etc/tor/stiq-base.conf.probe"
   warn "tor --verify-config still failing with single-onion enabled — testing whether stiq-base.conf is the cause."
   mv -f /etc/tor/torrc.d/stiq-base.conf "$SINGLE_ONION_PROBE"
-  if tor --verify-config >/dev/null 2>&1; then
+  if tor_verify_config; then
     rm -f "$SINGLE_ONION_PROBE"
     RELAY_SINGLE_ONION=0
     warn "AUTO-DEGRADED to standard-onion mode: this tor rejects the single-onion config, and client-auth/onion reach wins over a latency optimisation. The .onion address is UNCHANGED (this never touches hs_ed25519_secret_key). Verify with: bash relay/deploy/tor_defense_check.sh — and see deploy/RUNBOOK_SINGLE_ONION.md before retrying with --single-onion."
@@ -968,8 +987,8 @@ if ! tor --verify-config >/dev/null 2>&1 \
   fi
 fi
 
-tor --verify-config >/dev/null 2>&1 \
-  || die "tor --verify-config still fails — REFUSING to restart ${TOR_UNIT}, because restarting on a config tor rejects would take every onion on this box down (relay + dashboard + SSH-recovery) while leaving you no way back in. Tor is still running its previous, working config. Inspect: tor --verify-config; ls /etc/tor/torrc.d"
+tor_verify_config \
+  || die "tor --verify-config still fails — REFUSING to restart ${TOR_UNIT}, because restarting on a config tor rejects would take every onion on this box down (relay + dashboard + SSH-recovery) while leaving you no way back in. Tor is still running its previous, working config. Inspect with the SAME user the daemon uses (as root it always fails on HiddenServiceDir ownership and tells you nothing): runuser -u ${TOR_USER} -- tor --verify-config; ls /etc/tor/torrc.d"
 
 # --- Release 127.0.0.1:9050 BEFORE the restart ---------------------------------------------------
 # Ordering rule: acquire-after-release (flipping single-onion ON) is safe; release-after-acquire

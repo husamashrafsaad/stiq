@@ -18,8 +18,15 @@
 #   5. single-onion OFF while tor@stiq-client holds 9050 -> release the port BEFORE the restart.
 #      The rule: acquire-after-release (flip ON) is safe; release-after-acquire (flip OFF) wedges
 #      the box, and it sits on the documented rollback path.
+#   7. verify-config runs as the TOR USER, not root. This one is not hypothetical: as root, tor
+#      validates HiddenServiceDir ownership against the invoking user and fails on EVERY box
+#      ("not owned by this user (root, 0) but by debian-tor"), while the same config is valid as
+#      debian-tor. Get this wrong and `die` aborts every deploy everywhere — an earlier revision of
+#      this ladder did exactly that, and only a live run caught it.
 SRC="$1"
-START=$(grep -n 'Fail-safe ladder BEFORE the restart' "$SRC" | cut -d: -f1)
+# Start the extraction at the tor_verify_config helper so the REAL helper is under test too — the
+# ladder is meaningless without it.
+START=$(grep -n 'tor_verify_config() {' "$SRC" | cut -d: -f1)
 END=$(grep -n 'restarted but is not active' "$SRC" | cut -d: -f1)
 [ -z "$START" ] || [ -z "$END" ] && { echo "FATAL: could not locate ladder"; exit 1; }
 END=$((END + 1))
@@ -63,7 +70,15 @@ case "\$1" in
 esac
 exit 0
 STUB
-  chmod +x "$T/bin/tor" "$T/bin/systemctl"
+  # stub runuser: records WHICH user each verify ran as, then execs the real (stubbed) command.
+  # `runuser -u <user> -- tor --verify-config`
+  cat > "$T/bin/runuser" <<STUB
+#!/bin/bash
+echo "\$2" >> "$T/runuser.users"
+shift 3
+exec "\$@"
+STUB
+  chmod +x "$T/bin/tor" "$T/bin/systemctl" "$T/bin/runuser"
 
   # extract the real ladder, sandbox the paths
   sed -n "${START},${END}p" "$SRC" | sed "s#/etc/tor#$T/etc/tor#g" > "$T/ladder.sh"
@@ -78,6 +93,7 @@ RELAY_SINGLE_ONION=$so
 STIQ_VANGUARDS=$vg
 TOR_UNIT=tor@default
 TOR_CLIENT_INSTANCE=stiq-client
+TOR_USER=debian-tor
 source "$T/ladder.sh"
 echo "FINAL_SINGLE_ONION=\$RELAY_SINGLE_ONION"
 echo "FINAL_VANGUARDS=\$STIQ_VANGUARDS"
@@ -87,6 +103,11 @@ RUNNER
   echo "--- case: $name (rc=$RC)"
   RESULT_OUT="$OUT"; RESULT_RC=$RC; RESULT_T="$T"
 }
+
+echo "=== 0. verify-config runs as the TOR USER, never root (regression: root always fails) ==="
+run_case healthy good 1 0 0
+check "verify ran at least once"  "yes" "$([ -s $RESULT_T/runuser.users ] && echo yes || echo no)"
+check "every verify ran as debian-tor" 0 "$(grep -cv '^debian-tor$' $RESULT_T/runuser.users || true)"
 
 echo "=== 1. healthy config: restarts, no degrade ==="
 run_case healthy good 1 0 0
