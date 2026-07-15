@@ -15,7 +15,7 @@
 #   4. tor rejects the config for some OTHER reason -> DIE BEFORE THE RESTART, and leave
 #      stiq-base.conf byte-identical (never "fix" an unrelated failure by silently disabling a
 #      feature the operator asked for)
-#   5. single-onion OFF while tor@stiq-client holds 9050 -> release the port BEFORE the restart.
+#   5. single-onion OFF while tor@stiqclient holds 9050 -> release the port BEFORE the restart.
 #      The rule: acquire-after-release (flip ON) is safe; release-after-acquire (flip OFF) wedges
 #      the box, and it sits on the documented rollback path.
 #   7. verify-config runs as the TOR USER, not root. This one is not hypothetical: as root, tor
@@ -64,7 +64,7 @@ echo "\$*" >> "$T/systemctl.calls"
 case "\$1" in
   is-active)
     for a in "\$@"; do case "\$a" in
-      tor@stiq-client) [ "\$CLIENT_ACTIVE" = "1" ] && exit 0 || exit 1 ;;
+      tor@stiqclient) [ "\$CLIENT_ACTIVE" = "1" ] && exit 0 || exit 1 ;;
       tor@default|tor) [ "\$UNIT_ACTIVE" = "1" ] && exit 0 || exit 1 ;;
     esac; done; exit 1 ;;
 esac
@@ -92,7 +92,7 @@ die()  { echo "DIE: \$*"; exit 1; }
 RELAY_SINGLE_ONION=$so
 STIQ_VANGUARDS=$vg
 TOR_UNIT=tor@default
-TOR_CLIENT_INSTANCE=stiq-client
+TOR_CLIENT_INSTANCE=stiqclient
 TOR_USER=debian-tor
 source "$T/ladder.sh"
 echo "FINAL_SINGLE_ONION=\$RELAY_SINGLE_ONION"
@@ -145,15 +145,15 @@ check "not degraded"          1 "$(echo "$RESULT_OUT" | grep -c 'REFUSING to res
 echo "=== 5. THE 9050 WEDGE: single-onion off + client holds 9050 -> released BEFORE restart ==="
 run_case wedge good 0 0 1
 check "exit 0"                0 "$RESULT_RC"
-check "stopped tor@stiq-client" 1 "$(grep -c '^stop tor@stiq-client' $RESULT_T/systemctl.calls)"
-STOP_LINE=$(grep -n '^stop tor@stiq-client' $RESULT_T/systemctl.calls | cut -d: -f1)
+check "stopped tor@stiqclient" 1 "$(grep -c '^stop tor@stiqclient' $RESULT_T/systemctl.calls)"
+STOP_LINE=$(grep -n '^stop tor@stiqclient' $RESULT_T/systemctl.calls | cut -d: -f1)
 RESTART_LINE=$(grep -n '^restart tor@default' $RESULT_T/systemctl.calls | cut -d: -f1)
 check "release ORDERED BEFORE restart" "yes" "$([ "$STOP_LINE" -lt "$RESTART_LINE" ] && echo yes || echo no)"
 
 echo "=== 6. single-onion off, no client instance: no needless stop ==="
 run_case noclient good 0 0 0
 check "exit 0"                0 "$RESULT_RC"
-check "no stop issued"        0 "$(grep -c '^stop tor@stiq-client' $RESULT_T/systemctl.calls 2>/dev/null || true)"
+check "no stop issued"        0 "$(grep -c '^stop tor@stiqclient' $RESULT_T/systemctl.calls 2>/dev/null || true)"
 
 echo ""
 echo "===== $PASS passed, $FAIL failed ====="

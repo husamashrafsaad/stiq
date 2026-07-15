@@ -166,7 +166,7 @@ Environment variables understood by the installer (all optional):
 | `STIQ_POW_DIFFICULTY` | `20` | NIP-13 difficulty for DMs |
 | `STIQ_DASH_PORT` | `7799` | Dashboard loopback port |
 | `RELAY_SINGLE_ONION` | `1` | `1` = whole-instance single-onion (faster rendezvous); `0` (or `--no-single-onion`) = standard hidden service |
-| `SAFE_BROWSING_TOR` | `0` | Force-provision the client-only `tor@stiq-client` SOCKS instance even when `safe_browsing_api_key` isn't visible in `config.json` |
+| `SAFE_BROWSING_TOR` | `0` | Force-provision the client-only `tor@stiqclient` SOCKS instance even when `safe_browsing_api_key` isn't visible in `config.json` |
 
 ## Files
 
