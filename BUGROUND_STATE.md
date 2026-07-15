@@ -286,6 +286,15 @@ re-enable MUST first handle `isConfigured() === false` members** (force `pinEnab
 through a set-PIN flow). Also note: the **duress panic-wipe is inert while dark** — its only trigger is a PIN
 typed into the LockScreen. Code intact and tested; the coercion defence simply has no reachable trigger.
 
+**ALSO on this checklist (Slot M, added after the merge):** the new **"✓ Posted" toast would render OVER a
+future LockScreen** — effectively announcing *"this device just posted"* to whoever is holding the phone.
+Unreachable today (`PIN_LOCK_UI` dark ⇒ no lock screen renders). **The obvious guard is a TRAP:** a bare
+`lock === 'locked'` check would **silently disable the toast entirely and forever**, because `AutoLock`
+starts `'locked'` on every cold start and, with the PIN dark, nothing ever unlocks it. The correct predicate
+is `lock === 'locked' && pinEnabled` — which is exactly `route.ts`'s existing decision: **REUSE it, do not
+duplicate it into App.tsx** (this repo's documented divergence trap). M deliberately shipped no guard rather
+than a wrong one, and put it here instead.
+
 **Slot D — bug 8 (final bug).** Kind **1311** (channel *messages*) leaves the unscoped firehose for a
 membership-scoped `channels` sub with a decoy cover set; kind **30311** (channel *definitions*) **stays on
 the firehose**. Ship-dark behind `SCOPED_CHANNEL_SYNC = false as boolean`.
