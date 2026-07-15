@@ -92,6 +92,20 @@ android {
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1
         versionName "1.0"
+
+        /* RN developer support (red box, dev menu, HMR, and the Metro dev-server websocket).
+         *
+         * MainApplication used to tie this to BuildConfig.DEBUG, but our debug APK is a FIELD build:
+         * `bundleInDebug=true` embeds the JS bundle, so there is no Metro dev server to talk to and
+         * the dev client just retries localhost:8081 every 2s forever, burning CPU and battery on
+         * the phones we actually test on.
+         *
+         * Default: the inverse of bundleInDebug — an embedded bundle means no dev server, so no dev
+         * support. A dev running Metro (bundleInDebug=false) still gets the full dev experience with
+         * no flags. Override either way with -PdevSupport=true|false. */
+        def devSupportDefault = !((findProperty('bundleInDebug') ?: 'false').toBoolean())
+        def devSupport = (findProperty('devSupport') ?: devSupportDefault.toString()).toBoolean()
+        buildConfigField "boolean", "DEV_SUPPORT", devSupport.toString()
     }
     signingConfigs {
         debug {

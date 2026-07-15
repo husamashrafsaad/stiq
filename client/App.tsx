@@ -442,6 +442,37 @@ function App(): React.JSX.Element {
     enrolledRef.current = snapshot.enrolled;
   }, [snapshot.enrolled]);
 
+  // One-time reliability nudge (Tor stability+speed, contract C3): on devices whose OS/OEM is prone
+  // to freezing or killing the backgrounded Tor daemon, fire the battery-optimization exemption
+  // request once.
+  //
+  // Driven off the enrolled false→true TRANSITION, not a one-shot read of the post-init snapshot
+  // (the original X3 call site, in runtime.init().finally()). That read happens before a first-time
+  // user has joined anything, so someone who enrolled DURING this session — precisely when the
+  // background daemon starts mattering — was never nudged and had to relaunch the app before the
+  // prompt could ever appear. The transition covers both cases from one call site: an
+  // already-enrolled cold start flips false→true at hydration (what X3 caught), and a fresh
+  // enrollment flips it when onboarding completes (what X3 missed).
+  //
+  // The ref keeps it once-per-process. maybePromptReliability() still owns the policy (OEM
+  // aggressiveness + prior dismissal, which persists across launches); we skip the system dialog
+  // when the exemption is already granted, since an aggressive-but-exempt device gets its
+  // OEM-specific step list from the Settings → Reliability pill rather than a redundant dialog; and
+  // dismissal is recorded only after actually asking, so a later-revoked exemption re-nudges.
+  const reliabilityNudgedRef = useRef(false);
+  useEffect(() => {
+    if (!snapshot.enrolled || reliabilityNudgedRef.current) {
+      return;
+    }
+    reliabilityNudgedRef.current = true;
+    void (async () => {
+      if (!(await maybePromptReliability())) return;
+      if (await isIgnoringBatteryOptimizations()) return;
+      requestIgnoreBatteryOptimizations();
+      void setReliabilityPromptDismissed(true);
+    })();
+  }, [snapshot.enrolled]);
+
   useEffect(() => {
     let disposed = false;
     const cleanups: Array<() => void> = [];
@@ -2629,30 +2660,10 @@ function App(): React.JSX.Element {
             }
             setInitTimedOut(false);
             setHydrated(true);
-
-            // One-time reliability nudge (Tor stability+speed, contract C3): on devices whose OS/OEM
-            // is prone to freezing or killing the backgrounded Tor daemon, fire the
-            // battery-optimization exemption request once — same fire-and-forget, non-blocking shape
-            // as the notification prompt above. Gated on the REAL post-init enrolled state (X3):
-            // firing this at mount time (before runtime.init() has read the keystore) meant it could
-            // ask an un-enrolled user — who hasn't joined a community yet — for battery permissions
-            // with zero context, stacked right behind the notification-permission dialog. Reusing
-            // runtime.getSnapshot().enrolled here (the same signal AppScreen/enrolledRef read
-            // elsewhere) instead of a new signal means the nudge now only ever fires once a community
-            // is actually active. maybePromptReliability() still gates on OEM aggressiveness + prior
-            // dismissal (dismissal persists across cold launches — that part already worked and is
-            // untouched); we skip the system dialog when the exemption is already granted (an
-            // aggressive-but-exempt device still gets its OEM-specific step list via the
-            // Settings → Reliability pill, not a redundant dialog), and record the dismissal only
-            // after actually asking so a later-revoked exemption re-nudges.
-            if (runtime.getSnapshot().enrolled) {
-              void (async () => {
-                if (!(await maybePromptReliability())) return;
-                if (await isIgnoringBatteryOptimizations()) return;
-                requestIgnoreBatteryOptimizations();
-                void setReliabilityPromptDismissed(true);
-              })();
-            }
+            // The reliability nudge (contract C3) used to fire here, gated on
+            // runtime.getSnapshot().enrolled. It now lives in an effect on the enrolled transition
+            // (see reliabilityNudgedRef above) so that enrolling during THIS session nudges too,
+            // instead of only on a later launch.
           });
       };
       retryInitRef.current = attemptInit;

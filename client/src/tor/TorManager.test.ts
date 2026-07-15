@@ -236,6 +236,58 @@ describe('TorManager', () => {
     expect(stopSpy).not.toHaveBeenCalled();
   });
 
+  it('does not re-stop a backend the bootstrap timeout already stopped', async () => {
+    // Regression (observed on-device as stopTor() x3 back-to-back before the obfs4 start): the
+    // connect cascade in App.tsx stops the backend three times to escalate one rung. connect()'s
+    // own timeout handler stops it; connectBest() then calls disconnect() right after; then
+    // coldConnect() walks to a tier with no bridges to dial and disconnect()s again without ever
+    // starting anything. Each stop serializes on the native lifecycle executor and can block ~10s,
+    // so the two redundant ones delayed the next transport by up to 20s for no reason.
+    jest.useFakeTimers();
+    try {
+      const backend = new ScriptedTorBackend([
+        {kind: 'starting'},
+        {kind: 'bootstrapping', percent: 10},
+      ]);
+      const stopSpy = jest.spyOn(backend, 'stop');
+      const manager = new TorManager(backend, {bootstrapTimeoutMs: 5000});
+
+      const pending = manager.connect({transport: 'direct'});
+      jest.advanceTimersByTime(5000 + FIRST_PROGRESS_GRACE_MS);
+      expect(await pending).toBe('offline');
+      expect(stopSpy).toHaveBeenCalledTimes(1); // the timeout's own stop
+
+      // What the cascade does next: disconnect(), then a no-bridge tier disconnect()s again.
+      await manager.disconnect();
+      await manager.disconnect();
+      expect(stopSpy).toHaveBeenCalledTimes(1); // still 1 — nothing was running to stop
+      expect(manager.getState()).toBe('disconnected');
+
+      // A real start re-arms the teardown: the next disconnect MUST reach the backend again.
+      backend.emit({kind: 'connected', socks: {host: '127.0.0.1', port: 9050}});
+      const second = manager.connect({transport: 'obfs4'});
+      backend.emit({kind: 'connected', socks: {host: '127.0.0.1', port: 9050}});
+      expect(await second).toBe('connected');
+      await manager.disconnect();
+      expect(stopSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('always stops on the FIRST disconnect, since a daemon may outlive the process that started it', async () => {
+    // A dormant daemon from a previous process (or one orphaned by a crash) is alive but was never
+    // started by THIS manager, so "we have not started anything" must not be read as "nothing is
+    // running". The very first stop is the safety hammer and always reaches the backend.
+    const backend = new ScriptedTorBackend([]);
+    const stopSpy = jest.spyOn(backend, 'stop');
+    const manager = new TorManager(backend);
+
+    await manager.disconnect();
+
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+  });
+
   it('distinguishes a bootstrapped Tor daemon from one configured for the requested onion auth', async () => {
     const auth = {
       onionHost: 'a'.repeat(56),
