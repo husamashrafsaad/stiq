@@ -1,9 +1,11 @@
 import {
   relayBackoffMs,
   shouldRotateCircuit,
+  isTransportCondemned,
   RELAY_BACKOFF_BASE_MS,
   RELAY_BACKOFF_MAX_MS,
   RELAY_NEWNYM_EVERY,
+  ESCALATE_MIN_SETTLED_MS,
 } from './reconnectBackoff';
 
 describe('relayBackoffMs', () => {
@@ -123,5 +125,46 @@ describe('shouldRotateCircuit (NEWNYM every Nth failure)', () => {
       }
       previous = streak;
     }
+  });
+});
+
+describe('isTransportCondemned (blame the transport for onion failures?)', () => {
+  const settled = {streak: 4, transportSettledMs: ESCALATE_MIN_SETTLED_MS, torConnected: true};
+
+  it('condemns a transport that has failed repeatedly over a real window', () => {
+    expect(isTransportCondemned(settled)).toBe(true);
+  });
+
+  it('THE DEVICE REGRESSION: does not condemn a transport over a fast burst of failures', () => {
+    // Verbatim from the logcat this fix exists for: direct Tor bootstrapped in 4.26s, then four
+    // rendezvous failures landed within 16.4s and tore it down, walking the ladder to snowflake —
+    // 4m16s to usable. The streak alone said "escalate"; the elapsed window is what says "wait".
+    expect(isTransportCondemned({streak: 4, transportSettledMs: 16_400, torConnected: true})).toBe(
+      false,
+    );
+  });
+
+  it('requires BOTH the streak and the window — neither alone condemns', () => {
+    expect(isTransportCondemned({...settled, streak: 3})).toBe(false);
+    expect(isTransportCondemned({...settled, transportSettledMs: ESCALATE_MIN_SETTLED_MS - 1})).toBe(
+      false,
+    );
+  });
+
+  it('never condemns the transport when Tor itself has dropped', () => {
+    // Relay failures are fully explained by Tor being down; the reconnect cascade owns that case,
+    // and escalating here would blame the transport for someone else's outage.
+    expect(isTransportCondemned({...settled, torConnected: false})).toBe(false);
+    expect(
+      isTransportCondemned({streak: 99, transportSettledMs: 600_000, torConnected: false}),
+    ).toBe(false);
+  });
+
+  it('still condemns a genuinely rendezvous-throttled network, just not in 16 seconds', () => {
+    // The escalation mechanism is not being defanged: a network that allows Tor but throttles onion
+    // rendezvous must still fall back to a more evasive transport. It just has to prove it first.
+    expect(
+      isTransportCondemned({streak: 8, transportSettledMs: 300_000, torConnected: true}),
+    ).toBe(true);
   });
 });

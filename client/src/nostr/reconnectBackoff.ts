@@ -60,3 +60,51 @@ export function shouldRotateCircuit(streak: number): boolean {
   }
   return (streak - RELAY_NEWNYM_AFTER) % RELAY_NEWNYM_EVERY === 1;
 }
+
+/** Consecutive failed relay connections before a transport may be condemned. */
+export const ESCALATE_MIN_STREAK = 4;
+
+/**
+ * How long a transport must have been connected before onion-rendezvous failures may condemn it.
+ *
+ * 90s. Onion rendezvous failures come back in ~1-2s, so a streak of 4 can accumulate in ~16s of
+ * wall clock — which is what let a direct transport that had bootstrapped in 4.3s be torn down and
+ * walked to snowflake, turning a 4-second connection into 4m16s. Roughly what the 5/10/20/40s
+ * backoff takes to reach a streak of 4 anyway, so in the normal case this gate is redundant and it
+ * only bites when something dials faster than the backoff intends.
+ */
+export const ESCALATE_MIN_SETTLED_MS = 90_000;
+
+export interface TransportCondemnedInput {
+  /** Consecutive relay connections that died without delivering data. */
+  streak: number;
+  /** How long the current transport has been 'connected' (0 if it isn't). */
+  transportSettledMs: number;
+  /** Whether Tor itself still reports connected — i.e. the TRANSPORT is fine. */
+  torConnected: boolean;
+}
+
+/**
+ * Whether repeated onion-rendezvous failure is now strong enough evidence to blame the TRANSPORT
+ * and fall back to a more evasive one.
+ *
+ * Transport health ("can I reach the Tor network") and onion reachability ("can I rendezvous with
+ * THIS service") are different signals, and the bug this encodes against was letting them share one
+ * 16-second fuse. Escalating is still correct when a network genuinely allows Tor but throttles
+ * rendezvous — that just cannot be concluded in 16 seconds.
+ *
+ * Both gates are required because they prove different things: the streak proves repeated failure,
+ * the window proves it persisted. The streak alone is exactly what misfired on device; the window
+ * alone would condemn a transport on a single unlucky failure.
+ *
+ * `torConnected` is what makes this a RENDEZVOUS verdict rather than a transport one: if Tor itself
+ * has dropped, the relay failures are explained by that and escalating would be blaming the wrong
+ * layer — the reconnect cascade handles it instead.
+ */
+export function isTransportCondemned(input: TransportCondemnedInput): boolean {
+  return (
+    input.torConnected &&
+    input.streak >= ESCALATE_MIN_STREAK &&
+    input.transportSettledMs >= ESCALATE_MIN_SETTLED_MS
+  );
+}

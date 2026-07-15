@@ -52,7 +52,11 @@ import type {RelayClientOptions} from './src/nostr/RelayClient';
 import {createEventVerifier} from './src/nostr/nativeVerify';
 import {MirrorSet} from './src/nostr/MirrorSet';
 import type {ReqFilter} from './src/nostr/protocol';
-import {relayBackoffMs, shouldRotateCircuit} from './src/nostr/reconnectBackoff';
+import {
+  relayBackoffMs,
+  shouldRotateCircuit,
+  isTransportCondemned,
+} from './src/nostr/reconnectBackoff';
 import {createFeedAndDmPlan, buildFeedFilter, buildReconcileFilter, SYNC_ROUTINE_WINDOW_SECONDS, TEXT_ONLY_FEED_KINDS, highWaterSince, FEED_KINDS, groupChatSince} from './src/nostr/subscriptionPlan';
 import {loadWatermark, saveWatermark, setWatermarkRuntime, getWatermarkRuntime} from './src/nostr/syncWatermark';
 import {recordSyncStat} from './src/nostr/syncStats';
@@ -582,14 +586,6 @@ function App(): React.JSX.Element {
     // within this; if it doesn't, we conclude direct is still blocked here and use the cached
     // bridge — so a still-censored network pays only this brief check, not the full 60s ceiling.
     const DIRECT_REPROBE_TIMEOUT_MS = 20_000;
-
-    // How long a transport must have been connected before onion-rendezvous failures are allowed to
-    // condemn it. Paired with the failure-streak count in onRelayDown: rendezvous failures come back
-    // in ~1-2s, so a count-only fuse can burn 4 failures in ~16s and throw away a healthy transport
-    // over a momentarily-unlucky onion. 90s matches RELAY_DATA_TIMEOUT_MS and is roughly what the
-    // 5/10/20/40s reconnect backoff takes to reach a streak of 4 anyway — so in the normal case this
-    // gate is redundant, and it only bites when something dials faster than the backoff intends.
-    const ESCALATE_MIN_SETTLED_MS = 90_000;
 
     // Per-transport cold bootstrap deadline. WebTunnel/obfs4 load the consensus over a bridge in
     // ~60-90s; Snowflake's WebRTC rendezvous is slower to provision, so it gets a longer ceiling
@@ -2170,26 +2166,21 @@ function App(): React.JSX.Element {
             // snowflake) and reconnect there. At the bottom (snowflake) we stop escalating and
             // keep rotating circuits, since there is nothing slower-but-more-reachable to try.
             //
-            // TIME-GATED, not just count-gated. Onion rendezvous failures return in ~1-2s, so a bare
-            // "4 failures" fuse could burn down in 16 SECONDS of wall clock — and it did on device:
-            // a direct transport that had bootstrapped in 4.3s was torn down and walked to snowflake,
-            // turning a 4-second connection into 4m16s. Transport health ("can I reach the Tor
-            // network") and onion reachability ("can I rendezvous with THIS service") are different
-            // signals and must not share a 16s fuse. Escalation is still right when a network really
-            // does allow Tor but throttle rendezvous — that just cannot be concluded in 16 seconds.
-            //
-            // Both gates must hold, and they check different things: the streak proves repeated
-            // failure, the window proves it persisted. Neither alone is sufficient — the streak alone
-            // is what misfired, and time alone would escalate on a single unlucky failure.
+            // The "is this transport to blame" verdict is isTransportCondemned() — a pure policy in
+            // reconnectBackoff.ts, where the failure-count and elapsed-window thresholds live and are
+            // unit-tested (a bare count fuse is what tore down a healthy transport in 16s). What stays
+            // here is the ladder question it can't answer: whether there's anywhere worse-but-more-
+            // evasive left to go, and whether we've already been there this session.
             const nextTier = Math.max(0, activeTier + 1);
-            const transportSettledMs =
-              transportConnectedAt === 0 ? 0 : Date.now() - transportConnectedAt;
             if (
-              relayFailureStreak >= 4 &&
-              transportSettledMs >= ESCALATE_MIN_SETTLED_MS &&
+              isTransportCondemned({
+                streak: relayFailureStreak,
+                transportSettledMs:
+                  transportConnectedAt === 0 ? 0 : Date.now() - transportConnectedAt,
+                torConnected: manager.getState() === 'connected',
+              }) &&
               nextTier < BRIDGE_LADDER.length &&
-              nextTier > bridgeStartTier &&
-              manager.getState() === 'connected'
+              nextTier > bridgeStartTier
             ) {
               bridgeStartTier = nextTier;
               relayFailureStreak = 0;
