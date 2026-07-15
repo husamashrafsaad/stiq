@@ -68,6 +68,35 @@ ORG_PASSWORD="${STIQ_ORG_PASSWORD:-}"   # dashboard login password; generated if
 #   organizer/relay_auth/community_priv.pem rotates the key and re-locks removed members' reach.
 RELAY_ONION_AUTH="${RELAY_ONION_AUTH:-1}"
 
+# Whole-instance single-onion mode (Tor stability+speed W4). Ordinarily a v3 hidden service's own
+# path to its rendezvous point is a normal, anonymous 3-hop Tor circuit — protecting the SERVER's
+# location from the rendezvous point too. This box's location/operator is never actually hidden
+# (it's rented, SSH-reachable hosting with a billing trail); only MEMBERS' connections need
+# anonymity, and single-onion mode does not touch that side at all — from a client's perspective
+# this stays a completely normal v3 .onion, reached the completely normal (3-hop, anonymous) way.
+# Dropping the SERVER's own 3-hop leg (HiddenServiceNonAnonymousMode 1 + HiddenServiceSingleHopMode
+# 1 — Tor's official "single onion service" mode) removes one full circuit build from the
+# rendezvous path, which is where a meaningful slice of onion connect latency/jitter comes from.
+# This is WHOLE-INSTANCE: tor requires SocksPort 0 process-wide the moment ANY HiddenService on the
+# instance runs single-hop, so it applies to every onion this tor process fronts (relay + dashboard
+# + the optional SSH-recovery onion) — see the stiq-base.conf drop-in in step 8.
+#   DEFAULT 1 (on). Set --no-single-onion (or RELAY_SINGLE_ONION=0) to keep the standard,
+#   fully-anonymous-both-ways hidden service instead (also required to use the vanguards addon —
+#   see STIQ_VANGUARDS below). Flipping this on an EXISTING community that relies on
+#   RELAY_ONION_AUTH client-auth has NOT been verified in this repo to be compatible — read and run
+#   deploy/RUNBOOK_SINGLE_ONION.md's compat gate on the box BEFORE relying on this default in
+#   production; client-auth wins if the two are ever found to conflict.
+RELAY_SINGLE_ONION="${RELAY_SINGLE_ONION:-1}"
+
+# Force-provision a separate, client-only tor instance for Safe-Browsing's own outbound SOCKS use
+# (STIQ_TOR_SOCKS, relay/main.go) even when this script cannot see that Safe-Browsing is configured
+# — e.g. the API key was supplied purely via the relay's SAFE_BROWSING_API_KEY environment variable,
+# which never touches config.json. The installer already auto-detects a non-empty
+# safe_browsing_api_key already present in ${RELAY_ETC}/config.json (set by the dashboard on a prior
+# run) and provisions the instance without needing this flag — see step 8c. Only matters when
+# RELAY_SINGLE_ONION=1 (that mode is what sets SocksPort 0 on the main instance in the first place).
+SAFE_BROWSING_TOR="${SAFE_BROWSING_TOR:-0}"
+
 # Onion-service proof-of-work + full intro-point DoS defenses on every community onion (relay +
 # dashboard + every federated mirror, since a mirror is just another stiq-up.sh relay). Default ON.
 #   ⚠ SHIP DARK / AUTO-DEGRADE: HiddenServicePoWDefensesEnabled needs a tor built with the equix
@@ -78,14 +107,24 @@ RELAY_ONION_AUTH="${RELAY_ONION_AUTH:-1}"
 RELAY_POW_DEFENSE="${STIQ_RELAY_POW_DEFENSE:-1}"
 
 # Optional vanguards addon (layer-3 guard selection + Rendguard/Bandguards on top of tor's
-# built-in vanguards-lite). When 1, the installer pip3-installs the `vanguards` package and
-# enables relay/deploy/stiq-vanguards.service against tor's UNIX control socket (torrc already
-# carries ControlPort unix:/var/run/tor/control + CookieAuthentication 1, always-on). HSLayer2/
-# 3Nodes stay UNSET on purpose (static pinning is a deanonymisation risk) — the addon manages
-# guard selection dynamically instead.
+# built-in vanguards-lite). When 1 — AND ONLY when RELAY_SINGLE_ONION is 0 — the installer emits a
+# ControlPort unix:/var/run/tor/control + CookieAuthentication 1 drop-in (stiq-controlport.conf,
+# step 8), pip3-installs the `vanguards` package, and enables relay/deploy/stiq-vanguards.service
+# against that control socket. HSLayer2/3Nodes stay UNSET on purpose (static pinning is a
+# deanonymisation risk) — the addon manages guard selection dynamically instead.
+#   NOTE: ControlPort is NOT "always-on" — earlier versions of this comment (and of
+#   relay/deploy/torrc and stiq-vanguards.service's own header) claimed torrc always carried it,
+#   which was never true of the live torrc.d drop-ins actually written by this script (only the
+#   unused relay/deploy/torrc reference file had it), so vanguards silently had no control socket
+#   to attach to. Fixed: the installer now writes ControlPort only when it is actually needed.
+#   NOTE: vanguards defends the hidden service's OWN 3-hop path to its rendezvous point (guard
+#   discovery / Rendguard / Bandguards). RELAY_SINGLE_ONION=1 (the default) removes that path
+#   entirely — HiddenServiceSingleHopMode skips it — so there is nothing left for vanguards to
+#   protect on this instance; step 12b skips installing it (WARN, not an error) whenever
+#   RELAY_SINGLE_ONION=1, regardless of this flag. Pass --no-single-onion to use vanguards.
 #   ⚠ OPT-IN / SHIP DARK (default 0): a normal run installs nothing extra and tor keeps running
-#   with just its built-in vanguards-lite. Flip to 1 to add layer-3 guard hardening; failures are
-#   WARN-only (a broken pip/network never blocks the rest of the deploy).
+#   with just its built-in vanguards-lite. Flip to 1 (with --no-single-onion) to add layer-3 guard
+#   hardening; failures are WARN-only (a broken pip/network never blocks the rest of the deploy).
 STIQ_VANGUARDS="${STIQ_VANGUARDS:-0}"
 
 # Token domain separation (posting/read tokens signed under DEDICATED keys, not the enrollment
@@ -151,10 +190,12 @@ die()  { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
 # ---------------------------------------------------------------------------
 # CLI flags. The installer historically takes NO positional args; flags are `--restore` (T16),
-# which rebuilds a community from an encrypted archive before services stand up, and the B4
+# which rebuilds a community from an encrypted archive before services stand up, the B4
 # onion-key disaster-recovery pair `--export-onion-key` / `--import-onion-key` (standalone actions —
-# see the "0b." block below, right after REPO is resolved). Parsed with `set -u` safety (tolerates
-# zero args). Anything else is a hard error so a typo can't be ignored.
+# see the "0b." block below, right after REPO is resolved), and `--no-single-onion`, an escape
+# hatch for RELAY_SINGLE_ONION (default-on — see the tunable's own comment above) so a one-off
+# `--no-single-onion` run doesn't require remembering/exporting the env var. Parsed with `set -u`
+# safety (tolerates zero args). Anything else is a hard error so a typo can't be ignored.
 # ---------------------------------------------------------------------------
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -163,6 +204,8 @@ while [[ $# -gt 0 ]]; do
       RESTORE_ARCHIVE="$2"; shift 2 ;;
     --restore=*)
       RESTORE_ARCHIVE="${1#--restore=}"; shift ;;
+    --no-single-onion)
+      RELAY_SINGLE_ONION=0; shift ;;
     --export-onion-key)
       [[ $# -ge 2 ]] || die "--export-onion-key requires an output path: --export-onion-key <out>"
       EXPORT_ONION_KEY_OUT="$2"; shift 2 ;;
@@ -181,15 +224,19 @@ stiq-up.sh — stand up (or restore) a self-hosted STIQ community.
   sudo STIQ_ARCHIVE_PASS=... bash deploy/stiq-up.sh --restore <archive.stiqarch>
                                                      # rebuild a community from an encrypted archive
   sudo PUSH_WATCHER=1 bash deploy/stiq-up.sh         # also deploy ntfy + the keyless push watcher
-  sudo STIQ_VANGUARDS=1 bash deploy/stiq-up.sh       # also deploy the vanguards addon (layer-3 guards)
+  sudo STIQ_VANGUARDS=1 bash deploy/stiq-up.sh --no-single-onion
+                                                     # deploy the vanguards addon (needs single-onion OFF)
+  sudo bash deploy/stiq-up.sh --no-single-onion      # standard, fully-anonymous-both-ways onion(s)
+  sudo SAFE_BROWSING_TOR=1 bash deploy/stiq-up.sh    # force the Safe-Browsing client-only tor instance
   sudo bash deploy/stiq-up.sh --export-onion-key onion-key.stiqokey
                                                      # (B4) back up ONLY the .onion identity, encrypted
   sudo bash deploy/stiq-up.sh --import-onion-key onion-key.stiqokey
                                                      # (B4) restore the .onion identity onto this box (stop tor first)
 
-Key env tunables: COMMUNITY, ORGANIZER, DASHBOARD_ONION, RELAY_ONION_AUTH, STIQ_RELAY_POW_DEFENSE,
-STIQ_TOKEN_DOMAIN_SEP, PUSH_WATCHER, STIQ_VANGUARDS, RESTORE_ARCHIVE, STIQ_ARCHIVE_PASS. See the
-header comment block.
+Key env tunables: COMMUNITY, ORGANIZER, DASHBOARD_ONION, RELAY_ONION_AUTH, RELAY_SINGLE_ONION,
+SAFE_BROWSING_TOR, STIQ_RELAY_POW_DEFENSE, STIQ_TOKEN_DOMAIN_SEP, PUSH_WATCHER, STIQ_VANGUARDS,
+RESTORE_ARCHIVE, STIQ_ARCHIVE_PASS. See the header comment block. See deploy/RUNBOOK_SINGLE_ONION.md
+before flipping RELAY_SINGLE_ONION on an EXISTING community that relies on client-auth.
 
 --export-onion-key/--import-onion-key are STANDALONE actions (they run and exit immediately,
 touching nothing else) — see issuer/export-onion-key.mjs. Store an export OFFLINE, under a
@@ -287,6 +334,16 @@ case "$STIQ_VANGUARDS" in
   *) die "STIQ_VANGUARDS must be 0 or 1 (got '${STIQ_VANGUARDS}')." ;;
 esac
 
+# RELAY_SINGLE_ONION and SAFE_BROWSING_TOR are likewise strict 0/1 gates.
+case "$RELAY_SINGLE_ONION" in
+  0|1) ;;
+  *) die "RELAY_SINGLE_ONION must be 0 or 1 (got '${RELAY_SINGLE_ONION}')." ;;
+esac
+case "$SAFE_BROWSING_TOR" in
+  0|1) ;;
+  *) die "SAFE_BROWSING_TOR must be 0 or 1 (got '${SAFE_BROWSING_TOR}')." ;;
+esac
+
 # --restore preflight: the archive must exist and a passphrase must be available. We READ the
 # passphrase from STIQ_ARCHIVE_PASS (or prompt once on an interactive TTY) and NEVER echo it. Fail
 # fast here — before we touch keys or services — if either is missing.
@@ -332,7 +389,13 @@ echo "    repo      : ${REPO}"
 echo "    layout    : relay → ${RELAY_BIN} + ${RELAY_ETC}; organizer → ${ORG_DIR}; onion → ${TOR_HS_DIR}"
 [[ -n "$RESTORE_ARCHIVE" ]] && echo "    restore   : ${RESTORE_ARCHIVE} (adopting archived keys; a FRESH onion will be minted)"
 [[ "$PUSH_WATCHER" == "1" ]] && echo "    push      : ntfy + keyless pushwatcher ENABLED (loopback + onion, content-free wakes)"
-[[ "$STIQ_VANGUARDS" == "1" ]] && echo "    vanguards : ENABLED (pip3 vanguards + stiq-vanguards.service on tor's ControlPort)"
+if [[ "$RELAY_SINGLE_ONION" == "1" ]]; then
+  echo "    onion mode: SINGLE-ONION (SocksPort 0, HiddenServiceNonAnonymousMode/SingleHopMode 1) — faster rendezvous, client reach unaffected"
+else
+  echo "    onion mode: standard (fully anonymous both ways; --no-single-onion / RELAY_SINGLE_ONION=0)"
+fi
+[[ "$STIQ_VANGUARDS" == "1" && "$RELAY_SINGLE_ONION" != "1" ]] && echo "    vanguards : ENABLED (pip3 vanguards + stiq-vanguards.service on tor's ControlPort)"
+[[ "$STIQ_VANGUARDS" == "1" && "$RELAY_SINGLE_ONION" == "1" ]] && echo "    vanguards : SKIPPED (STIQ_VANGUARDS=1 but RELAY_SINGLE_ONION=1 — no guard path to protect; pass --no-single-onion to use it)"
 echo
 
 # ---------------------------------------------------------------------------
@@ -581,6 +644,66 @@ fi
 
 mkdir -p /etc/tor/torrc.d && chmod 755 /etc/tor/torrc.d
 
+# --- stiq-base.conf: whole-instance single-onion mode (RELAY_SINGLE_ONION, default 1) ------------
+# Written FIRST, before any HiddenService drop-in below: HiddenServiceNonAnonymousMode and
+# HiddenServiceSingleHopMode are process-wide options (not per-service), so their ordering relative
+# to the HiddenServiceDir blocks doesn't matter to tor — but keeping the base/topology drop-in first
+# on disk mirrors how it reads (foundation, then the services built on it) and matches the alpha
+# glob order tor's `%include torrc.d/*.conf` already uses (stiq-base < stiq-dashboard < stiq-relay).
+# Idempotent: re-running always rewrites this file to match RELAY_SINGLE_ONION, and the `else`
+# branch removes it on a deliberate --no-single-onion rollback so a stale copy can't linger.
+if [[ "$RELAY_SINGLE_ONION" == "1" ]]; then
+  say "  single-onion mode: ENABLED (SocksPort 0, HiddenServiceNonAnonymousMode 1, HiddenServiceSingleHopMode 1)."
+  cat > /etc/tor/torrc.d/stiq-base.conf <<'BASECONF'
+# stiq single-onion base — managed by deploy/stiq-up.sh (RELAY_SINGLE_ONION=1, the default)
+#
+# Tor's official "single onion service" mode: every HiddenService this tor PROCESS fronts (the
+# relay onion, the dashboard onion, and the optional SSH-recovery onion) drops its own 3-hop path
+# to the rendezvous point down to a single hop, trimming a full circuit build off first-connect —
+# a meaningful slice of onion connect latency/jitter. This affects ONLY the server's own
+# circuit-anonymity toward the rendezvous point; it is invisible to clients, who keep reaching a
+# completely normal v3 .onion the completely normal (3-hop, anonymous) way. Acceptable here because
+# this box's location/operator was never actually hidden (rented hosting, SSH access, billing
+# trail) — only members' connections are meant to stay anonymous.
+#
+# SocksPort 0 is REQUIRED process-wide the instant any HiddenService on this instance goes
+# single-hop (tor refuses NonAnonymousMode/SingleHopMode otherwise) — this is also why Safe-Browsing
+# (relay/main.go's STIQ_TOR_SOCKS, default 127.0.0.1:9050) needs a SEPARATE, client-only tor
+# instance when both single-onion and Safe-Browsing are active; see step 8c / tor@stiq-client below.
+#
+# Incompatible with the vanguards addon (STIQ_VANGUARDS=1): vanguards defends this same 3-hop path,
+# which single-hop mode removes entirely. See STIQ_VANGUARDS's comment near the top of this script.
+#
+# Rollback: `deploy/stiq-up.sh --no-single-onion` (or RELAY_SINGLE_ONION=0) removes this file and
+# reloads tor — the .onion address is UNCHANGED (this never touches hs_ed25519_secret_key).
+SocksPort 0
+HiddenServiceNonAnonymousMode 1
+HiddenServiceSingleHopMode 1
+BASECONF
+else
+  rm -f /etc/tor/torrc.d/stiq-base.conf 2>/dev/null || true
+fi
+
+# --- stiq-controlport.conf: ControlPort for the vanguards addon, ONLY when it will actually run ---
+# vanguards (STIQ_VANGUARDS=1) needs a control socket; single-onion mode (RELAY_SINGLE_ONION=1,
+# default) makes vanguards a no-op (see stiq-base.conf above and step 12b), so only emit this when
+# vanguards is both requested AND usable. Previously NOTHING emitted this drop-in at all — the
+# header comments near STIQ_VANGUARDS and stiq-vanguards.service both claimed torrc "always" carried
+# ControlPort, which was never true of the live torrc.d drop-ins (only the unused
+# relay/deploy/torrc reference file had it) — so vanguards silently had no control socket to attach
+# to. Fixed here: write it exactly when needed, remove it otherwise (idempotent both ways).
+if [[ "$STIQ_VANGUARDS" == "1" && "$RELAY_SINGLE_ONION" != "1" ]]; then
+  cat > /etc/tor/torrc.d/stiq-controlport.conf <<'CTRLCONF'
+# stiq vanguards ControlPort — managed by deploy/stiq-up.sh (STIQ_VANGUARDS=1, single-onion off)
+# UNIX control socket only (no TCP ControlPort); CookieAuthentication so only local root-group
+# processes (debian-tor, which stiq-vanguards.service runs as) can authenticate to it.
+ControlPort unix:/var/run/tor/control
+CookieAuthentication 1
+CTRLCONF
+else
+  rm -f /etc/tor/torrc.d/stiq-controlport.conf 2>/dev/null || true
+fi
+
 # The break-glass SSH-over-Tor recovery onion (relay/deploy/add_ssh_hidden_service.sh and
 # console_recovery.sh) APPENDS its block to THIS same drop-in. Re-running stiq-up.sh rewrites the
 # file, so detect and re-append the SSH block to avoid erasing the operator's recovery path.
@@ -766,6 +889,88 @@ if [[ "$DASHBOARD_ONION" == "1" ]]; then
   done
   [[ -n "$DASH_ONION" ]] || die "Tor did not produce ${DASH_HS_DIR}/hostname; check: journalctl -u ${TOR_UNIT}"
   say "  dashboard .onion: ${DASH_ONION}"
+fi
+
+# ---------------------------------------------------------------------------
+# 8c. Safe-Browsing's own Tor SOCKS proxy — a SEPARATE, client-only tor instance.
+#     relay/main.go dials STIQ_TOR_SOCKS (default 127.0.0.1:9050) to relay Google Safe-Browsing
+#     hash-prefix lookups over Tor; the feature fails closed (503s) until an API key is configured
+#     (safebrowsing.go). Before RELAY_SINGLE_ONION existed, that SOCKS port was never written by any
+#     drop-in here — it only worked because Debian's stock tor package torrc happens to enable a
+#     SocksPort by default. stiq-base.conf above now sets `SocksPort 0` on THIS instance whenever
+#     RELAY_SINGLE_ONION=1 (tor requires it process-wide the moment any HiddenService here runs
+#     single-hop), which silently kills that port wherever Safe-Browsing happens to be configured.
+#     Fix: stand up a SECOND, minimal, client-only tor instance (Debian's tor-instance-create
+#     convention) whose ONLY job is SocksPort 127.0.0.1:9050 — no HiddenService blocks, so it never
+#     touches the community onion, the onion key, or single-onion mode at all. main.go's
+#     STIQ_TOR_SOCKS default keeps resolving with ZERO Go/relay changes.
+#
+#     Detection: this script cannot always see whether Safe-Browsing is configured — the key can
+#     arrive LATE, written at runtime by the dashboard into config.json's safe_browsing_api_key
+#     (issuer/organizer-server.mjs) long after this box was first provisioned, or supplied purely
+#     via the relay's own SAFE_BROWSING_API_KEY environment (never touching config.json at all —
+#     relay/internal/config/config.go). So treat it as configured when EITHER is true:
+#       (a) ${RELAY_ETC}/config.json already has a non-empty "safe_browsing_api_key" (a re-run after
+#           the organizer turned it on via the dashboard — re-run this installer to pick it up, the
+#           same idempotent-re-run pattern as RELAY_ONION_AUTH / TOKEN_DOMAIN_SEP), OR
+#       (b) the operator forces it with SAFE_BROWSING_TOR=1 (covers the env-var-only key path, which
+#           this script has no way to see).
+#     When Safe-Browsing is NOT configured either way, this deploys NOTHING extra — the feature
+#     stays 503-closed by design whether or not a Socks proxy exists for it to use.
+# ---------------------------------------------------------------------------
+SAFE_BROWSING_CONFIGURED=0
+if [[ "$SAFE_BROWSING_TOR" == "1" ]]; then
+  SAFE_BROWSING_CONFIGURED=1
+elif [[ -f "${RELAY_ETC}/config.json" ]] && python3 -c "
+import json, sys
+try:
+    c = json.load(open('${RELAY_ETC}/config.json'))
+except Exception:
+    sys.exit(1)
+sys.exit(0 if c.get('safe_browsing_api_key') else 1)
+" 2>/dev/null; then
+  SAFE_BROWSING_CONFIGURED=1
+fi
+
+TOR_CLIENT_INSTANCE="stiq-client"
+if [[ "$RELAY_SINGLE_ONION" == "1" && "$SAFE_BROWSING_CONFIGURED" == "1" ]]; then
+  say "Provisioning a client-only tor instance for Safe-Browsing's SOCKS proxy (single-onion set SocksPort 0 on the main instance)..."
+  if [[ ! -d "/etc/tor/instances/${TOR_CLIENT_INSTANCE}" ]]; then
+    if command -v tor-instance-create >/dev/null 2>&1; then
+      tor-instance-create "$TOR_CLIENT_INSTANCE" \
+        || die "tor-instance-create ${TOR_CLIENT_INSTANCE} failed."
+    else
+      # Fallback for a tor package without the helper: replicate its layout by hand (the Debian
+      # tor-instance convention — /etc/tor/instances/<name> + /var/lib/tor-instances/<name>).
+      warn "tor-instance-create not found on PATH — creating the ${TOR_CLIENT_INSTANCE} instance layout by hand."
+      install -d -o root -g "${TOR_USER}" -m 0750 "/etc/tor/instances/${TOR_CLIENT_INSTANCE}"
+      install -d -o "${TOR_USER}" -g "${TOR_USER}" -m 0700 "/var/lib/tor-instances/${TOR_CLIENT_INSTANCE}"
+    fi
+  fi
+  cat > "/etc/tor/instances/${TOR_CLIENT_INSTANCE}/torrc" <<TORCONF
+# stiq-client — client-only tor instance, managed by deploy/stiq-up.sh (Safe-Browsing + RELAY_SINGLE_ONION=1)
+# SOLE purpose: give relay/main.go's STIQ_TOR_SOCKS (default 127.0.0.1:9050) a normal, anonymous
+# 3-hop SOCKS proxy for Safe-Browsing hash-prefix lookups over Tor. NO HiddenService blocks here —
+# this instance never fronts the community onion, never touches the onion key, and is fully
+# independent of single-onion mode (which applies only to the main stiq instance's hidden services).
+DataDirectory /var/lib/tor-instances/${TOR_CLIENT_INSTANCE}
+SocksPort 127.0.0.1:9050
+Log err file /dev/null
+SafeLogging 1
+TORCONF
+  chown "${TOR_USER}:${TOR_USER}" "/etc/tor/instances/${TOR_CLIENT_INSTANCE}/torrc"
+  chmod 640 "/etc/tor/instances/${TOR_CLIENT_INSTANCE}/torrc"
+  systemctl daemon-reload
+  systemctl enable --now "tor@${TOR_CLIENT_INSTANCE}" \
+    || warn "tor@${TOR_CLIENT_INSTANCE} failed to start — check: journalctl -u tor@${TOR_CLIENT_INSTANCE} -n 50. Safe-Browsing will 503 (fails closed) until this instance is up."
+  say "  Safe-Browsing SOCKS proxy ready on 127.0.0.1:9050 (tor@${TOR_CLIENT_INSTANCE}, client-only, no HS)."
+else
+  # Not needed: either single-onion is off (the main instance's own SocksPort is untouched by this
+  # feature, exactly as before RELAY_SINGLE_ONION existed) or Safe-Browsing isn't configured. Tear
+  # down a stray instance from a prior run whose mode has since changed, so we don't leave an idle
+  # tor process running for nothing. Non-fatal either way — this is cleanup, not provisioning.
+  systemctl disable --now "tor@${TOR_CLIENT_INSTANCE}" >/dev/null 2>&1 \
+    && say "  ${TOR_CLIENT_INSTANCE} tor instance no longer needed — stopped." || true
 fi
 
 # ---------------------------------------------------------------------------
@@ -1307,12 +1512,23 @@ fi
 
 # ---------------------------------------------------------------------------
 # 12b. Optional vanguards addon (layer-3 guard selection + Rendguard/Bandguards), only when
-#      STIQ_VANGUARDS=1. torrc already carries ControlPort unix:/var/run/tor/control +
-#      CookieAuthentication 1 unconditionally (step 8's tor restart picked that up), so the addon
-#      only needs the `vanguards` package + its systemd unit. WARN-but-continue on every failure —
-#      this is a defense-in-depth extra on top of tor's built-in vanguards-lite, never a blocker.
+#      STIQ_VANGUARDS=1 AND RELAY_SINGLE_ONION=0. Step 8 already wrote stiq-controlport.conf
+#      (ControlPort unix:/var/run/tor/control + CookieAuthentication 1) under exactly that same
+#      condition, so the addon here only needs the `vanguards` package + its systemd unit.
+#      WARN-but-continue on every failure — this is a defense-in-depth extra on top of tor's
+#      built-in vanguards-lite, never a blocker.
+#      Under RELAY_SINGLE_ONION=1 (the default), vanguards defends a 3-hop rendezvous path that
+#      single-onion mode removes entirely — there is nothing left for it to protect on this
+#      instance — so skip installing it, and stop/disable a copy a prior --no-single-onion run may
+#      have left running (idempotent either way).
 # ---------------------------------------------------------------------------
-if [[ "$STIQ_VANGUARDS" == "1" ]]; then
+if [[ "$RELAY_SINGLE_ONION" == "1" ]]; then
+  if systemctl is-enabled --quiet stiq-vanguards 2>/dev/null || systemctl is-active --quiet stiq-vanguards 2>/dev/null; then
+    systemctl disable --now stiq-vanguards >/dev/null 2>&1 \
+      && say "  vanguards addon disabled (single-onion mode removes the 3-hop guard path it defends)."
+  fi
+  [[ "$STIQ_VANGUARDS" == "1" ]] && warn "STIQ_VANGUARDS=1 is ignored under RELAY_SINGLE_ONION=1 (see step 8's stiq-base.conf comment) — pass --no-single-onion to use vanguards."
+elif [[ "$STIQ_VANGUARDS" == "1" ]]; then
   say "Installing the optional vanguards addon (STIQ_VANGUARDS=1)..."
   if pip3 install --break-system-packages --quiet vanguards; then
     install -m 0644 "${REPO}/relay/deploy/stiq-vanguards.service" /etc/systemd/system/stiq-vanguards.service
@@ -1412,13 +1628,36 @@ SEC
 )"
 fi
 VANGUARDS_SECTION=""
-if [[ "$STIQ_VANGUARDS" == "1" ]]; then
+if [[ "$STIQ_VANGUARDS" == "1" && "$RELAY_SINGLE_ONION" != "1" ]]; then
   VANGUARDS_SECTION="$(cat <<SEC
 
  ── Vanguards addon (STIQ_VANGUARDS=1) ───────────────────────────────
    Layer-3 guard selection + Rendguard/Bandguards running against tor's
    UNIX control socket (/var/run/tor/control), on top of the built-in
    vanguards-lite. Status:  systemctl status stiq-vanguards
+SEC
+)"
+elif [[ "$STIQ_VANGUARDS" == "1" ]]; then
+  VANGUARDS_SECTION="$(cat <<SEC
+
+ ── Vanguards addon (STIQ_VANGUARDS=1, SKIPPED) ──────────────────────
+   RELAY_SINGLE_ONION=1 removes the 3-hop rendezvous path vanguards
+   defends, so it was not installed. Re-run with --no-single-onion to
+   use it.
+SEC
+)"
+fi
+SINGLE_ONION_SECTION=""
+if [[ "$RELAY_SINGLE_ONION" == "1" ]]; then
+  SINGLE_ONION_SECTION="$(cat <<SEC
+
+ ── Single-onion mode (RELAY_SINGLE_ONION=1, default) ────────────────
+   Every onion on this box (relay + dashboard$( [[ "$PRESERVE_SSH" == "1" ]] && printf ' + SSH-recovery') ) runs
+   single-hop server-side (SocksPort 0, HiddenServiceNonAnonymousMode 1,
+   HiddenServiceSingleHopMode 1) for faster rendezvous. Client reach is
+   unaffected — this only trims the server's own path. Rollback:
+       sudo bash deploy/stiq-up.sh --no-single-onion
+   Safe-Browsing SOCKS: $( [[ "$SAFE_BROWSING_CONFIGURED" == "1" ]] && printf 'tor@%s (client-only, provisioned above)' "$TOR_CLIENT_INSTANCE" || printf 'not needed (Safe-Browsing not configured)' )
 SEC
 )"
 fi
@@ -1448,7 +1687,7 @@ cat <<SUMMARY
    issuer key   : ${ISSUER_PEM}
    organizer key: ${ORG_DIR}/organizer_nostr.json
 
-${DASH_SECTION}${PUSH_SECTION}${VANGUARDS_SECTION}${RESTORE_SECTION}
+${DASH_SECTION}${PUSH_SECTION}${SINGLE_ONION_SECTION}${VANGUARDS_SECTION}${RESTORE_SECTION}
 
  ── Recommended next steps ───────────────────────────────────────────
    • Harden SSH: PermitRootLogin prohibit-password, PasswordAuthentication no
