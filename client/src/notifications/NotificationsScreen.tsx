@@ -55,6 +55,8 @@ export interface NotificationsScreenProps {
 
 type Pane = 'list' | 'settings';
 type Filter = 'all' | NotifKind;
+/** Segmented tab inside the settings pane: in-app (notification-center) gates vs. OS-push gates. */
+type SettingsTab = 'inapp' | 'push';
 
 const POST_TYPE_LABEL: Record<PostType, string> = {
   note: 'Notes',
@@ -155,6 +157,7 @@ export function NotificationsScreen({
 }: NotificationsScreenProps): React.JSX.Element {
   const c: Palette = colors;
   const [pane, setPane] = useState<Pane>('list');
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('inapp');
   const [draft, setDraft] = useState<NotificationPrefs>(prefs ?? DEFAULT_PREFS);
   const [filter, setFilter] = useState<Filter>('all');
   // Optimistic read overrides layered over the snapshot's persisted flags: row taps add ids,
@@ -167,6 +170,7 @@ export function NotificationsScreen({
   useEffect(() => {
     if (!visible) return;
     setPane('list');
+    setSettingsTab('inapp');
     setDraft(prefs ?? DEFAULT_PREFS);
     setFilter('all');
     setReadIds(new Set());
@@ -343,127 +347,291 @@ export function NotificationsScreen({
             )}
           </>
         ) : (
-          <ScrollView showsVerticalScrollIndicator={false} style={s.scroll}>
-            {/* General */}
-            <SectionHeader label="GENERAL" color={c.textMuted} />
-            <ToggleRow
-              label="Hide names on lockscreen"
-              sub="Show generic titles like “New message” instead of a name"
-              value={draft.hideNamesOnLockscreen}
-              onValueChange={v => commit({...draft, hideNamesOnLockscreen: v})}
-              c={c}
-            />
-
-            {/* Direct messages */}
-            <SectionHeader label="DIRECT MESSAGES" color={c.textMuted} />
-            <ToggleRow
-              label="Message notifications"
-              value={draft.dms.enabled}
-              onValueChange={v => commit({...draft, dms: {...draft.dms, enabled: v}})}
-              c={c}
-            />
-            {(inboxPeers ?? []).length > 0 && (
-              <Text style={[s.subLabel, {color: c.textMuted}]}>PER-PERSON</Text>
-            )}
-            {(inboxPeers ?? []).map(peer => {
-              const override = dmOverrideFor(draft, peer);
-              return (
+          <>
+            {/* Segmented tab: in-app (notification-center gates, unchanged) vs. push (OS-push
+                gates, layered on top — see prefs.ts isPushAllowed). Fixed above the scroll, like
+                the list pane's filter chips, so it stays reachable while the pane scrolls. */}
+            <View style={[s.segWrap, {borderBottomColor: c.border}]}>
+              <View style={[s.segRow, {backgroundColor: c.surface}]}>
                 <Pressable
-                  key={peer}
-                  style={[s.row, {borderBottomColor: c.border}]}
-                  onPress={() => cycleDmOverride(draft, commit, peer)}
-                  android_ripple={{color: '#ffffff10'}}>
-                  <View style={s.rowBody}>
-                    <Text style={[s.rowLabel, {color: c.textPrimary}]} numberOfLines={1}>
-                      {nameFor(peer)}
-                    </Text>
-                  </View>
-                  <View style={[s.chipOutline, {borderColor: chipColor(override, c)}]}>
-                    <Text style={[s.chipOutlineText, {color: chipColor(override, c)}]}>
-                      {override === 'always' ? 'Always' : override === 'never' ? 'Never' : 'Default'}
-                    </Text>
-                  </View>
+                  accessibilityRole="button"
+                  accessibilityLabel="Settings tab In-app"
+                  onPress={() => setSettingsTab('inapp')}
+                  style={[s.segBtn, settingsTab === 'inapp' && {backgroundColor: c.accent}]}>
+                  <Text
+                    style={[
+                      s.segText,
+                      {color: settingsTab === 'inapp' ? c.onAccent : c.textSecondary},
+                    ]}>
+                    In-app
+                  </Text>
                 </Pressable>
-              );
-            })}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Settings tab Push"
+                  onPress={() => setSettingsTab('push')}
+                  style={[s.segBtn, settingsTab === 'push' && {backgroundColor: c.accent}]}>
+                  <Text
+                    style={[
+                      s.segText,
+                      {color: settingsTab === 'push' ? c.onAccent : c.textSecondary},
+                    ]}>
+                    Push
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
 
-            {/* Channels */}
-            <SectionHeader label="CHANNELS" color={c.textMuted} />
-            <ToggleRow
-              label="Channel notifications"
-              value={draft.channels.enabled}
-              onValueChange={v => commit({...draft, channels: {...draft.channels, enabled: v}})}
-              c={c}
-            />
-            {/* v1 generates notifications only for NIP-53 channel broadcasts, so only that
-                channel-type toggle is exposed. The group/broadcast pref fields remain in the model
-                (default on, no effect) for when those sources are wired — no dead toggles shown. */}
-            <ToggleRow
-              label="Channels"
-              sub="NIP-53 live activities"
-              value={draft.channels.byType.channel}
-              onValueChange={v =>
-                commit({...draft, channels: {...draft.channels, byType: {...draft.channels.byType, channel: v}}})
-              }
-              c={c}
-            />
-
-            {joinedChannels(channels, subscribedChannelIds).length > 0 && (
-              <>
-                <Text style={[s.subLabel, {color: c.textMuted}]}>JOINED</Text>
-                {joinedChannels(channels, subscribedChannelIds).map(ch => (
-                  <ToggleRow
-                    key={ch.id}
-                    label={ch.name}
-                    value={draft.channels.perChannel[ch.id] ?? true}
-                    onValueChange={() => togglePerChannel(draft, commit, ch.id)}
-                    c={c}
-                  />
-                ))}
-              </>
-            )}
-            {accessibleChannels(channels, subscribedChannelIds).length > 0 && (
-              <>
-                <Text style={[s.subLabel, {color: c.textMuted}]}>OTHER</Text>
-                {accessibleChannels(channels, subscribedChannelIds).map(ch => (
-                  <ToggleRow
-                    key={ch.id}
-                    label={ch.name}
-                    value={draft.channels.perChannel[ch.id] ?? true}
-                    onValueChange={() => togglePerChannel(draft, commit, ch.id)}
-                    c={c}
-                  />
-                ))}
-              </>
-            )}
-
-            {/* Post types */}
-            <SectionHeader label="POST TYPES" color={c.textMuted} />
-            {(Object.keys(POST_TYPE_LABEL) as PostType[]).map(pt => (
-              <ToggleRow
-                key={pt}
-                label={POST_TYPE_LABEL[pt]}
-                value={draft.postTypes[pt]}
-                onValueChange={v => commit({...draft, postTypes: {...draft.postTypes, [pt]: v}})}
-                c={c}
-              />
-            ))}
-
-            {/* Replies */}
-            <SectionHeader label="REPLIES" color={c.textMuted} />
-            <ToggleRow
-              label="Reply notifications"
-              sub="When someone replies to your post"
-              value={draft.replies}
-              onValueChange={v => commit({...draft, replies: v})}
-              c={c}
-            />
-
-            <View style={s.bottomPad} />
-          </ScrollView>
+            <ScrollView showsVerticalScrollIndicator={false} style={s.scroll}>
+              {settingsTab === 'inapp' ? (
+                <InAppSettingsTab
+                  draft={draft}
+                  commit={commit}
+                  channels={channels}
+                  subscribedChannelIds={subscribedChannelIds}
+                  inboxPeers={inboxPeers}
+                  nameFor={nameFor}
+                  c={c}
+                />
+              ) : (
+                <PushSettingsTab draft={draft} commit={commit} c={c} />
+              )}
+              <View style={s.bottomPad} />
+            </ScrollView>
+          </>
         )}
       </View>
     </Modal>
+  );
+}
+
+// ── Settings pane: In-app tab (unchanged behavior — the pre-push-split settings content) ────────
+
+function InAppSettingsTab({
+  draft,
+  commit,
+  channels,
+  subscribedChannelIds,
+  inboxPeers,
+  nameFor,
+  c,
+}: {
+  draft: NotificationPrefs;
+  commit: (next: NotificationPrefs) => void;
+  channels: Channel[];
+  subscribedChannelIds: string[];
+  inboxPeers?: string[];
+  nameFor: (peer: string) => string;
+  c: Palette;
+}): React.JSX.Element {
+  return (
+    <>
+      {/* General */}
+      <SectionHeader label="GENERAL" color={c.textMuted} />
+      <ToggleRow
+        label="Hide names on lockscreen"
+        sub="Show generic titles like “New message” instead of a name"
+        value={draft.hideNamesOnLockscreen}
+        onValueChange={v => commit({...draft, hideNamesOnLockscreen: v})}
+        c={c}
+      />
+
+      {/* Direct messages */}
+      <SectionHeader label="DIRECT MESSAGES" color={c.textMuted} />
+      <ToggleRow
+        label="Message notifications"
+        value={draft.dms.enabled}
+        onValueChange={v => commit({...draft, dms: {...draft.dms, enabled: v}})}
+        c={c}
+      />
+      {(inboxPeers ?? []).length > 0 && (
+        <Text style={[s.subLabel, {color: c.textMuted}]}>PER-PERSON</Text>
+      )}
+      {(inboxPeers ?? []).map(peer => {
+        const override = dmOverrideFor(draft, peer);
+        return (
+          <Pressable
+            key={peer}
+            style={[s.row, {borderBottomColor: c.border}]}
+            onPress={() => cycleDmOverride(draft, commit, peer)}
+            android_ripple={{color: '#ffffff10'}}>
+            <View style={s.rowBody}>
+              <Text style={[s.rowLabel, {color: c.textPrimary}]} numberOfLines={1}>
+                {nameFor(peer)}
+              </Text>
+            </View>
+            <View style={[s.chipOutline, {borderColor: chipColor(override, c)}]}>
+              <Text style={[s.chipOutlineText, {color: chipColor(override, c)}]}>
+                {override === 'always' ? 'Always' : override === 'never' ? 'Never' : 'Default'}
+              </Text>
+            </View>
+          </Pressable>
+        );
+      })}
+
+      {/* Channels */}
+      <SectionHeader label="CHANNELS" color={c.textMuted} />
+      <ToggleRow
+        label="Channel notifications"
+        value={draft.channels.enabled}
+        onValueChange={v => commit({...draft, channels: {...draft.channels, enabled: v}})}
+        c={c}
+      />
+      {/* v1 generates notifications only for NIP-53 channel broadcasts, so only that
+          channel-type toggle is exposed. The group/broadcast pref fields remain in the model
+          (default on, no effect) for when those sources are wired — no dead toggles shown. */}
+      <ToggleRow
+        label="Channels"
+        sub="NIP-53 live activities"
+        value={draft.channels.byType.channel}
+        onValueChange={v =>
+          commit({...draft, channels: {...draft.channels, byType: {...draft.channels.byType, channel: v}}})
+        }
+        c={c}
+      />
+
+      {joinedChannels(channels, subscribedChannelIds).length > 0 && (
+        <>
+          <Text style={[s.subLabel, {color: c.textMuted}]}>JOINED</Text>
+          {joinedChannels(channels, subscribedChannelIds).map(ch => (
+            <ToggleRow
+              key={ch.id}
+              label={ch.name}
+              value={draft.channels.perChannel[ch.id] ?? true}
+              onValueChange={() => togglePerChannel(draft, commit, ch.id)}
+              c={c}
+            />
+          ))}
+        </>
+      )}
+      {accessibleChannels(channels, subscribedChannelIds).length > 0 && (
+        <>
+          <Text style={[s.subLabel, {color: c.textMuted}]}>OTHER</Text>
+          {accessibleChannels(channels, subscribedChannelIds).map(ch => (
+            <ToggleRow
+              key={ch.id}
+              label={ch.name}
+              value={draft.channels.perChannel[ch.id] ?? true}
+              onValueChange={() => togglePerChannel(draft, commit, ch.id)}
+              c={c}
+            />
+          ))}
+        </>
+      )}
+
+      {/* Post types */}
+      <SectionHeader label="POST TYPES" color={c.textMuted} />
+      {(Object.keys(POST_TYPE_LABEL) as PostType[]).map(pt => (
+        <ToggleRow
+          key={pt}
+          label={POST_TYPE_LABEL[pt]}
+          value={draft.postTypes[pt]}
+          onValueChange={v => commit({...draft, postTypes: {...draft.postTypes, [pt]: v}})}
+          c={c}
+        />
+      ))}
+
+      {/* Replies */}
+      <SectionHeader label="REPLIES" color={c.textMuted} />
+      <ToggleRow
+        label="Reply notifications"
+        sub="When someone replies to your post"
+        value={draft.replies}
+        onValueChange={v => commit({...draft, replies: v})}
+        c={c}
+      />
+    </>
+  );
+}
+
+// ── Settings pane: Push tab (new — the OS-push gate layered atop the In-app tab's gates) ────────
+//
+// Each row here mirrors an In-app category and is disabled (greyed, with an explanatory `sub`)
+// whenever that in-app parent is off — push ⊆ in-app is enforced in prefs.ts's isPushAllowed, and
+// this UI makes that constraint legible rather than showing an on-but-inert control. The master
+// `push.enabled` switch is never itself disabled (it's the kill switch) but disables every row
+// below it. `channels.byType.group`/`byType.broadcast` and `channels.perChannel` are intentionally
+// NOT mirrored here for the same no-dead-toggles reason the In-app tab's Channels section omits them.
+
+function PushSettingsTab({
+  draft,
+  commit,
+  c,
+}: {
+  draft: NotificationPrefs;
+  commit: (next: NotificationPrefs) => void;
+  c: Palette;
+}): React.JSX.Element {
+  const masterOff = !draft.push.enabled;
+  // Sub-copy for a category row: explain WHY it's inert, in priority order (master kill switch
+  // first, since flipping it back on is the one action that un-greys everything at once).
+  const subFor = (inAppParentOn: boolean): string | undefined => {
+    if (masterOff) return 'Push notifications are off';
+    if (!inAppParentOn) return 'Off in In-app';
+    return undefined;
+  };
+
+  return (
+    <>
+      <SectionHeader label="PUSH" color={c.textMuted} />
+      <ToggleRow
+        label="Push notifications"
+        sub="Master switch — turn off to silence all OS notifications"
+        value={draft.push.enabled}
+        onValueChange={v => commit({...draft, push: {...draft.push, enabled: v}})}
+        c={c}
+      />
+
+      <SectionHeader label="DIRECT MESSAGES" color={c.textMuted} />
+      <ToggleRow
+        label="Message push"
+        sub={subFor(draft.dms.enabled)}
+        value={draft.push.dms}
+        disabled={masterOff || !draft.dms.enabled}
+        onValueChange={v => commit({...draft, push: {...draft.push, dms: v}})}
+        c={c}
+      />
+
+      <SectionHeader label="CHANNELS" color={c.textMuted} />
+      <ToggleRow
+        label="Channel push"
+        sub={subFor(draft.channels.enabled)}
+        value={draft.push.channels}
+        disabled={masterOff || !draft.channels.enabled}
+        onValueChange={v => commit({...draft, push: {...draft.push, channels: v}})}
+        c={c}
+      />
+
+      <SectionHeader label="POST TYPES" color={c.textMuted} />
+      {(Object.keys(POST_TYPE_LABEL) as PostType[]).map(pt => (
+        <ToggleRow
+          key={pt}
+          label={POST_TYPE_LABEL[pt]}
+          sub={subFor(draft.postTypes[pt])}
+          value={draft.push.postTypes[pt]}
+          disabled={masterOff || !draft.postTypes[pt]}
+          onValueChange={v =>
+            commit({...draft, push: {...draft.push, postTypes: {...draft.push.postTypes, [pt]: v}}})
+          }
+          c={c}
+        />
+      ))}
+
+      <SectionHeader label="REPLIES" color={c.textMuted} />
+      <ToggleRow
+        label="Reply push"
+        sub={subFor(draft.replies)}
+        value={draft.push.replies}
+        disabled={masterOff || !draft.replies}
+        onValueChange={v => commit({...draft, push: {...draft.push, replies: v}})}
+        c={c}
+      />
+
+      <Text style={[s.footerNote, {color: c.textMuted}]}>
+        Background delivery is checked periodically and may be delayed. Items always appear
+        immediately in the In-app tab.
+      </Text>
+    </>
   );
 }
 
@@ -524,15 +692,18 @@ function ToggleRow({
   value,
   onValueChange,
   c,
+  disabled,
 }: {
   label: string;
   sub?: string;
   value: boolean;
   onValueChange: (v: boolean) => void;
   c: Palette;
+  /** Greys the row and blocks the switch — used by the Push tab to show push ⊆ in-app legibly. */
+  disabled?: boolean;
 }): React.JSX.Element {
   return (
-    <View style={[s.row, {borderBottomColor: c.border}]}>
+    <View style={[s.row, {borderBottomColor: c.border}, disabled && s.rowDisabled]}>
       <View style={s.rowBody}>
         <Text style={[s.rowLabel, {color: c.textPrimary}]} numberOfLines={1}>{label}</Text>
         {sub ? <Text style={[s.rowSub, {color: c.textSecondary}]}>{sub}</Text> : null}
@@ -540,6 +711,7 @@ function ToggleRow({
       <Switch
         value={value}
         onValueChange={onValueChange}
+        disabled={disabled}
         trackColor={{false: c.border, true: c.accent}}
         thumbColor={c.onAccent}
       />
@@ -584,6 +756,12 @@ const s = StyleSheet.create({
   chipText: {fontSize: 13, fontWeight: weight.semibold},
   chipCount: {borderRadius: radius.pill, paddingVertical: 1.5, paddingHorizontal: 6},
   chipCountText: {fontSize: 10.5, fontWeight: weight.bold},
+
+  // ── Settings-pane segmented tab (In-app | Push) — a two-up pill switch, fixed above the scroll. ──
+  segWrap: {borderBottomWidth: 1, paddingHorizontal: space.lg, paddingVertical: space.md},
+  segRow: {flexDirection: 'row', borderRadius: radius.pill, padding: 3},
+  segBtn: {flex: 1, alignItems: 'center', paddingVertical: 8, borderRadius: radius.pill},
+  segText: {fontSize: 13, fontWeight: weight.semibold},
 
   scroll: {flex: 1},
 
@@ -664,9 +842,22 @@ const s = StyleSheet.create({
   rowBody: {flex: 1},
   rowLabel: {fontSize: typeScale.body},
   rowSub: {fontSize: typeScale.caption, marginTop: 2},
+  // Push tab: a row whose in-app parent (or the master push switch) is off renders inert, not just
+  // silently present — dimmed plus the `sub` explanation set by PushSettingsTab's subFor().
+  rowDisabled: {opacity: 0.45},
 
   chipOutline: {borderWidth: 1, borderRadius: radius.pill, paddingHorizontal: space.md, paddingVertical: 5},
   chipOutlineText: {fontSize: typeScale.caption, fontWeight: weight.semibold},
+
+  // Push tab footer — qualitative-only latency note (no numbers, no "Tor"; the background-delivery
+  // cadence is owned by a separate workstream and is expected to change under this copy).
+  footerNote: {
+    fontSize: typeScale.caption,
+    lineHeight: 18,
+    paddingHorizontal: space.lg,
+    paddingTop: space.xl,
+    paddingBottom: space.md,
+  },
 
   sectionLabel: {
     fontSize: 11,

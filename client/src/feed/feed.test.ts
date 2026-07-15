@@ -63,8 +63,10 @@ describe('feed view-model', () => {
     const store = new InMemoryEventStore();
     const root = post('A', 300);
     store.save(root);
-    // A hybrid kind-1 'stiq-comment' reply, as buildNoteComment (comments.ts) would produce it:
-    // kind-1, tagged ['e', root.id, '', 'root'] + ['t', 'stiq-comment'] — NOT a top-level feed post.
+    // A hybrid kind-1 'stiq-comment' reply — NOT a top-level feed post. Deliberately kept in the
+    // LEGACY pre-marker shape (unmarked 'p' tag), i.e. what is still on relays and in local stores
+    // from before buildNoteComment marked its 'p' tags: buildFeed keys comments off the 'root'-marked
+    // 'e' tag alone, so it must stay blind to the 'p'-tag format on both old and new events.
     store.save({
       id: 'C1',
       pubkey: 'b'.repeat(64),

@@ -1,6 +1,14 @@
 /**
- * Notification preferences — the single decision authority for whether any notification (push or
+ * Notification preferences — the decision authority for whether any notification (push or
  * live-derived list row) is allowed through.
+ *
+ * Two gates, one AND relationship (push ⊆ in-app):
+ *   - isNotifAllowed  — the SOLE authority for the live-derived notification-center list
+ *                        (AppRuntime.deriveNotifications). Unchanged by the push split below.
+ *   - isPushAllowed   — isNotifAllowed(...) && the `push` sub-model. The OS-push composers
+ *                        (notifyDm/notifyChannel/notifyComment in ./notifications) gate on THIS,
+ *                        so a category can list in-app while staying silent as an OS push, but
+ *                        never the reverse (push can't fire for something in-app has suppressed).
  *
  * Mirrors the readState.ts / notifications.ts idiom: an in-memory mirror loaded once from
  * AsyncStorage, read synchronously thereafter, written back on every change. Persisted at
@@ -8,8 +16,10 @@
  * per-field keys, since prefs are always edited as one settings pane and read as one object.
  *
  * `getPrefs()` is deep-merged over DEFAULT_PREFS on load/save so a persisted blob from an older
- * build (missing a key this version added) still produces a fully-populated, safely-defaulted
- * NotificationPrefs — no `undefined` ever leaks into isNotifAllowed's checks.
+ * build (missing a key this version added, e.g. the whole `push` sub-model) still produces a
+ * fully-populated, safely-defaulted NotificationPrefs — no `undefined` ever leaks into
+ * isNotifAllowed's/isPushAllowed's checks, and an upgrading install defaults every push field ON
+ * so its push behavior is unchanged from before the split.
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
@@ -29,6 +39,23 @@ export interface NotificationPrefs {
   replies: boolean;
   /** Hide the actual name/handle in the notification title. Default FALSE — names are shown. */
   hideNamesOnLockscreen: boolean;
+  /**
+   * Second, narrower gate layered ON TOP of the fields above for the OS-push surface only (see
+   * isPushAllowed). push ⊆ in-app: if the corresponding in-app field is off, push is off too,
+   * regardless of what's here. Deliberately flat (no per-peer/per-channel push overrides) — the
+   * existing dms.overrides / channels.perChannel granularity already suppresses BOTH surfaces
+   * (isNotifAllowed is the first half of the AND), so a peer/channel silenced there never reaches
+   * this gate; a second, independent per-peer push override would let push diverge from in-app for
+   * an individual peer with no product ask for that. Category-level control is all this ships with.
+   */
+  push: {
+    /** Master push kill switch. Off ⇒ nothing pushes, no matter what else is set below. */
+    enabled: boolean;
+    dms: boolean;
+    channels: boolean;
+    replies: boolean;
+    postTypes: {note: boolean; article: boolean; picture: boolean; voice: boolean; poll: boolean};
+  };
 }
 
 export const DEFAULT_PREFS: NotificationPrefs = {
@@ -37,6 +64,15 @@ export const DEFAULT_PREFS: NotificationPrefs = {
   postTypes: {note: true, article: true, picture: true, voice: true, poll: true},
   replies: true,
   hideNamesOnLockscreen: false,
+  // Every field ON by default so an upgrading install's push behavior is byte-for-byte identical to
+  // today's (before this split, "in-app allowed" WAS "push allowed" — this preserves that outcome).
+  push: {
+    enabled: true,
+    dms: true,
+    channels: true,
+    replies: true,
+    postTypes: {note: true, article: true, picture: true, voice: true, poll: true},
+  },
 };
 
 /** What isNotifAllowed judges. Built identically by the push composers and deriveNotifications. */
@@ -65,6 +101,8 @@ function mergeWithDefaults(raw: unknown): NotificationPrefs {
   const channels = (p.channels ?? {}) as Partial<NotificationPrefs['channels']>;
   const byType = (channels.byType ?? {}) as Partial<NotificationPrefs['channels']['byType']>;
   const postTypes = (p.postTypes ?? {}) as Partial<NotificationPrefs['postTypes']>;
+  const push = (p.push ?? {}) as Partial<NotificationPrefs['push']>;
+  const pushPostTypes = (push.postTypes ?? {}) as Partial<NotificationPrefs['push']['postTypes']>;
 
   return {
     dms: {
@@ -90,6 +128,21 @@ function mergeWithDefaults(raw: unknown): NotificationPrefs {
     replies: typeof p.replies === 'boolean' ? p.replies : DEFAULT_PREFS.replies,
     hideNamesOnLockscreen:
       typeof p.hideNamesOnLockscreen === 'boolean' ? p.hideNamesOnLockscreen : DEFAULT_PREFS.hideNamesOnLockscreen,
+    push: {
+      enabled: typeof push.enabled === 'boolean' ? push.enabled : DEFAULT_PREFS.push.enabled,
+      dms: typeof push.dms === 'boolean' ? push.dms : DEFAULT_PREFS.push.dms,
+      channels: typeof push.channels === 'boolean' ? push.channels : DEFAULT_PREFS.push.channels,
+      replies: typeof push.replies === 'boolean' ? push.replies : DEFAULT_PREFS.push.replies,
+      postTypes: {
+        note: typeof pushPostTypes.note === 'boolean' ? pushPostTypes.note : DEFAULT_PREFS.push.postTypes.note,
+        article:
+          typeof pushPostTypes.article === 'boolean' ? pushPostTypes.article : DEFAULT_PREFS.push.postTypes.article,
+        picture:
+          typeof pushPostTypes.picture === 'boolean' ? pushPostTypes.picture : DEFAULT_PREFS.push.postTypes.picture,
+        voice: typeof pushPostTypes.voice === 'boolean' ? pushPostTypes.voice : DEFAULT_PREFS.push.postTypes.voice,
+        poll: typeof pushPostTypes.poll === 'boolean' ? pushPostTypes.poll : DEFAULT_PREFS.push.postTypes.poll,
+      },
+    },
   };
 }
 
@@ -157,6 +210,35 @@ export function isNotifAllowed(prefs: NotificationPrefs, d: NotifDescriptor): bo
       if (d.postType && !prefs.postTypes[d.postType]) return false;
       return true;
     }
+  }
+}
+
+/**
+ * SECOND authority, layered on top of isNotifAllowed, for "should this raise an OS push?". push ⊆
+ * in-app by construction: this ALWAYS starts by requiring isNotifAllowed, so turning a category off
+ * in-app turns its push off too, regardless of the push sub-model. Used ONLY by the push composers
+ * (notifyDm/notifyChannel/notifyComment in ./notifications) — the live-derived notification-center
+ * list keeps reading isNotifAllowed alone, so an item can be push-suppressed yet still list in-app.
+ */
+export function isPushAllowed(prefs: NotificationPrefs, d: NotifDescriptor): boolean {
+  if (!isNotifAllowed(prefs, d)) return false;
+  if (!prefs.push.enabled) return false;
+  switch (d.kind) {
+    case 'dm':
+      return prefs.push.dms;
+    case 'channel':
+      if (!prefs.push.channels) return false;
+      if (d.postType && !prefs.push.postTypes[d.postType]) return false;
+      return true;
+    case 'reply':
+      if (!prefs.push.replies) return false;
+      if (d.postType && !prefs.push.postTypes[d.postType]) return false;
+      return true;
+    case 'post':
+      // No push composer exists for 'post' today (see NotifDescriptor), but the postType gate is
+      // implemented for parity/future-proofing, mirroring isNotifAllowed's own 'post' case.
+      if (d.postType && !prefs.push.postTypes[d.postType]) return false;
+      return true;
   }
 }
 

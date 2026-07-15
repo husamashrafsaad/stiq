@@ -12,6 +12,7 @@
  * The math (FNV-1a seed → HSL stops, linear/radial sampling) is ported verbatim from the design
  * mockup so a seeded gradient renders identically to the reference design.
  */
+import {randomFloat} from '../util/random';
 
 /** Gradient kinds we render. */
 export type GradientType = 'linear' | 'radial';
@@ -195,8 +196,25 @@ export function gradientFromSeed(seed: string): GradientSpec {
   };
 }
 
-/** A fresh, tasteful, free-colour gradient — used by the maker's shuffle button. */
-export function randomGradient(rand: () => number = Math.random): GradientSpec {
+/**
+ * The angle anchors {@link randomGradient} may draw (0, 15, 30 … 345). The picker's slider offers
+ * only the 8 coarse 45° detents (GradientMaker's ANGLES); those are a strict SUBSET of these 24, so
+ * a shuffled angle still renders and round-trips exactly (encodeGradient carries any integer
+ * 0–359) and the maker's numeric readout stays truthful — dragging its slider simply re-snaps to
+ * the nearer coarse detent, which is what a detented control is for. Tripling the anchors triples
+ * the visual space of a generated identity at no cost to how "designed" it looks.
+ */
+const RANDOM_ANGLE_STEPS = 24;
+
+/**
+ * A fresh, tasteful, free-colour gradient — the onboarding identity grid and the maker's shuffle.
+ *
+ * `rand` defaults to the CSPRNG (util/random `randomFloat`), NOT `Math.random`: Hermes seeds
+ * `Math.random` weakly, and this draw decides an identity a member is asked to believe is theirs
+ * alone. Callers that need determinism (tests, and any future seeded preview) keep injecting their
+ * own `rand`, exactly as before.
+ */
+export function randomGradient(rand: () => number = randomFloat): GradientSpec {
   const h0 = Math.floor(rand() * 360);
   const dir = rand() < 0.5 ? 1 : -1;
   const delta = 28 + Math.floor(rand() * 104); // 28–132°
@@ -210,8 +228,8 @@ export function randomGradient(rand: () => number = Math.random): GradientSpec {
   }
   return {
     type: rand() < 0.7 ? 'linear' : 'radial',
-    // Snap to the same 8 anchors (0,45,…,315) the picker's angle slider offers.
-    angle: Math.floor(rand() * 8) * 45,
+    // Snap to the 24 fine anchors (0,15,…,345) — see RANDOM_ANGLE_STEPS for why not the picker's 8.
+    angle: Math.min(RANDOM_ANGLE_STEPS - 1, Math.floor(rand() * RANDOM_ANGLE_STEPS)) * (360 / RANDOM_ANGLE_STEPS),
     stops,
   };
 }

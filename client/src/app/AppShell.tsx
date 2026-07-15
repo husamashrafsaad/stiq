@@ -315,6 +315,8 @@ export interface AppShellProps {
   onGetGroupReplies?: (groupId: string) => Map<string, Event[]>;
   onOpenGroup?: (groupId: string) => void;
   onCloseGroup?: (groupId: string) => void;
+  onOpenChannel?: (channelId: string) => void;
+  onCloseChannel?: (channelId: string) => void;
 
   // ── Notifications (bell + live-derived center + tap-to-navigate) ──
   /** Pending post-tap navigation target from a notification (foreground/background tap or
@@ -513,6 +515,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetGroupReplies={props.onGetGroupReplies}
           onOpenGroup={props.onOpenGroup}
           onCloseGroup={props.onCloseGroup}
+          onOpenChannel={props.onOpenChannel}
+          onCloseChannel={props.onCloseChannel}
           pendingNav={props.pendingNav}
           onPendingNavHandled={props.onPendingNavHandled}
           notifUnreadCount={props.notifUnreadCount}

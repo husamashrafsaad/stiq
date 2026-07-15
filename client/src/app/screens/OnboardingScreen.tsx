@@ -7,13 +7,14 @@
  *   2 Connecting — automatic Tor + blind-approval exchange, narrated as a five-line bootstrap log.
  *   3 Identity   — create the gradient + handle (no real names).
  *   4 PIN        — choose then confirm a device-local unlock PIN (custom keypad, shake on mismatch).
+ *                  SKIPPED (five steps, not six) while the PIN UI ships dark — PIN_LOCK_UI,
+ *                  config.ts, bugs 5+6. See {@link stepAfterIdentity} / {@link DOT_COUNT}.
  *   5 Done       — "You're in. 🎉", identity card, "Enter the community →".
  *
  * The visuals are the new design; the data layer is the real one. The "request code" is the join
  * code (parseJoinCode); "Connecting" runs the real credential exchange over Tor (onAutoExchange),
  * which waits for a live circuit and gets the code blind-approved with no manual key exchange — on
- * failure it retries in place. The duress PIN is opt-in from Settings, so onboarding sets only the
- * unlock PIN. The member's key is generated on-device; the organizer never sees it.
+ * failure it retries in place. The member's key is generated on-device; the organizer never sees it.
  */
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
@@ -37,9 +38,10 @@ import type {Community} from '../../onboarding/community';
 import type {ConnectionState} from '../../connection';
 import type {BootstrapProgress} from '../../tor/types';
 import type {ConnectionPhase} from '../../tor/ladder';
-import {GUIDED_AUTO_LADDER} from '../../config';
+import {GUIDED_AUTO_LADDER, PIN_LOCK_UI} from '../../config';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {randomGradient, type GradientSpec} from '../../media/gradient';
+import {randomHandle} from '../../profile/handleWords';
 import {colors, radius, weight} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
 import {ConnectionSheet} from './ConnectionSheet';
@@ -49,7 +51,17 @@ import {useSubmitGuard} from '../../ui/useSubmitGuard';
 
 // ── Static design data ─────────────────────────────────────────────────────────
 
-/** The eight preset identity gradients from the design (ported verbatim). */
+/**
+ * The eight gradients from the design (ported verbatim) — the Welcome step's decorative avatar
+ * cluster and bullet dots ONLY.
+ *
+ * These are design furniture, not identity. They used to double as the identity step's option grid,
+ * which is what made "the random gradient generator isn't random": every member on every phone was
+ * offered the same eight, with `PRESET_GRADIENTS[0]` pre-selected — so every member who didn't
+ * think to tap Shuffle shipped the *byte-identical* gradient as their identity. The grid is now
+ * generated per device ({@link makeGradientOptions}); these stay frozen because the Welcome art is
+ * a pixel-exact port of the mockup.
+ */
 const PRESET_GRADIENTS: GradientSpec[] = [
   {type: 'linear', angle: 120, stops: ['#7cb2ff', '#b89aff']},
   {type: 'linear', angle: 135, stops: ['#34d399', '#3b82f6']},
@@ -61,11 +73,20 @@ const PRESET_GRADIENTS: GradientSpec[] = [
   {type: 'linear', angle: 135, stops: ['#7cb2ff', '#4f8eec']},
 ];
 
-/** Calm, non-identifying two-word handle suggestions. */
-const HANDLE_SUGGESTIONS = [
-  'Quiet River', 'Night Heron', 'Maple Ward', 'Pale Fox', 'Slate Wren',
-  'Amber Vale', 'Cedar Lark', 'Dusk Otter', 'Still Marsh', 'Grey Tern',
-];
+/** How many gradients the identity step offers at once (a 4×2 grid — see `swatchCell`: 25% wide). */
+const GRADIENT_OPTION_COUNT = 8;
+
+/**
+ * A fresh set of identity gradients, drawn from the CSPRNG (randomGradient's default `rand`).
+ * Generated per device rather than served from a frozen preset list, so two members are not handed
+ * the same eight options — and, crucially, so the pre-selected default at index 0 is not the same
+ * constant for everybody.
+ *
+ * Exported for focused unit tests (OnboardingScreen.identity.test.tsx), like PinStep/DoneStep below.
+ */
+export function makeGradientOptions(): GradientSpec[] {
+  return Array.from({length: GRADIENT_OPTION_COUNT}, () => randomGradient());
+}
 
 /**
  * The connect checklist, split across the two REAL phases of the connecting step:
@@ -97,7 +118,7 @@ type Step =
   | {kind: 'pin'; session: Session}
   | {kind: 'done'; session: Session};
 
-/** Map a step to its position in the 4-dot chrome indicator (code · connect · identity · pin). */
+/** Map a step to its position in the chrome dot indicator (code · connect · identity [· pin]). */
 function dotIndex(step: Step): number {
   switch (step.kind) {
     case 'code': return 0;
@@ -106,6 +127,33 @@ function dotIndex(step: Step): number {
     case 'pin': return 3;
     default: return -1; // welcome / done — no chrome bar
   }
+}
+
+/**
+ * How many dots the chrome indicator draws: 4 (code · connect · identity · pin) normally, 3 while
+ * the PIN step is skipped (PIN_LOCK_UI off — config.ts, bugs 5+6). Derived from the flag rather than
+ * hardcoded so the indicator can never disagree with the flow it is indicating: a member who never
+ * sees a PIN step must not be shown a fourth dot that never lights, and flipping PIN_LOCK_UI true
+ * brings the dot back in its original position with no second edit. `dotIndex` above is deliberately
+ * left whole — 'pin' keeps its index 3 — so the PIN step slots back in exactly where it was.
+ */
+const DOT_COUNT = PIN_LOCK_UI ? 4 : 3;
+
+/**
+ * The step that follows Identity. Normally the PIN step; Done when there is no PIN to set —
+ * i.e. when the PIN UI ships dark (PIN_LOCK_UI, config.ts — bugs 5+6), or in "add mode", which has
+ * always skipped it because the device already has a PIN. The two reasons converge on the exact same
+ * transition, so the dark build takes a path that has been in production all along rather than a new
+ * one. Gating the TRANSITION (rather than dropping 'pin' from the Step union or from a step array)
+ * is what keeps the flag a one-line, position-preserving revert.
+ *
+ * Consequence for enrollment, deliberate: skipping the step leaves `pinRef` at '' and
+ * `AppRuntime.completeEnrollment` is handed an empty PIN, which it now reads as "no PIN chosen" and
+ * seals nothing (see its `!isAddMode && standardPin` guard). Enrollment otherwise completes exactly
+ * as before — the member lands enrolled and unlocked in the feed.
+ */
+function stepAfterIdentity(session: Session, addMode: boolean): Step {
+  return addMode || !PIN_LOCK_UI ? {kind: 'done', session} : {kind: 'pin', session};
 }
 
 export interface OnboardingScreenProps {
@@ -175,9 +223,11 @@ export function OnboardingScreen({
   const [code, setCode] = useState('');
   const [error, setError] = useState('');
 
-  // Identity
-  const [gradient, setGradient] = useState<GradientSpec>(PRESET_GRADIENTS[0]!);
-  const [gradOptions, setGradOptions] = useState<GradientSpec[]>(PRESET_GRADIENTS);
+  // Identity. The option grid is generated once per mount (lazy useState initialiser — NOT on every
+  // render, which would reshuffle the swatches under the member's finger) and the first option is
+  // pre-selected, as the design intends.
+  const [gradOptions, setGradOptions] = useState<GradientSpec[]>(makeGradientOptions);
+  const [gradient, setGradient] = useState<GradientSpec>(() => gradOptions[0]!);
   const [handle, setHandle] = useState('');
 
   // The chosen unlock PIN, held only in a ref between the PIN step and the Done step's "Enter"
@@ -232,8 +282,13 @@ export function OnboardingScreen({
     setStep({kind: 'connecting', community: result.join.community, inviteCode: result.join.inviteCode});
   }
 
-  // ── PIN step → enrollment ──────────────────────────────────────────────────────
+  // ── Done step → enrollment ─────────────────────────────────────────────────────
 
+  /**
+   * `unlockPin` is whatever the PIN step put in `pinRef` — and '' when there was no PIN step to run
+   * (add mode, or the PIN UI shipped dark; see stepAfterIdentity). AppRuntime.completeEnrollment
+   * reads '' as "no PIN chosen" and seals nothing rather than sealing an empty PIN.
+   */
   async function enterCommunity(session: Session, unlockPin: string): Promise<void> {
     if (!onEnroll) {
       setError('Secure storage is unavailable on this build, so enrollment can’t be saved.');
@@ -245,7 +300,9 @@ export function OnboardingScreen({
       setError('');
       setEntering(true);
       try {
-        // Duress PIN is intentionally empty here — it is opt-in from Settings.
+        // The duress PIN is always '' — onboarding has never offered to set one, and no other
+        // screen in the app does either, so the vault's duress slot is left unconfigured. (An
+        // earlier comment here claimed it was "opt-in from Settings"; there is no such setting.)
         await onEnroll(session, unlockPin, '', gradient, handle.trim());
         // First-run: enrollment now lands UNLOCKED straight into the feed (bug #4) and this
         // component unmounts. Add mode: the app is already enrolled (no route change), so explicitly
@@ -286,7 +343,7 @@ export function OnboardingScreen({
             )}
           </View>
           <View style={s.dots}>
-            {[0, 1, 2, 3].map(i => (
+            {Array.from({length: DOT_COUNT}, (_, i) => (
               <View key={i} style={[s.dot, i === di && s.dotActive, i < di && s.dotDone]} />
             ))}
           </View>
@@ -331,16 +388,14 @@ export function OnboardingScreen({
           handle={handle}
           onPickGradient={setGradient}
           onShuffle={() => {
-            const opts = Array.from({length: 8}, () => randomGradient());
+            const opts = makeGradientOptions();
             setGradOptions(opts);
             setGradient(opts[0]!);
           }}
           onHandle={setHandle}
-          onSuggest={() => setHandle(HANDLE_SUGGESTIONS[Math.floor(Math.random() * HANDLE_SUGGESTIONS.length)]!)}
-          // Add mode skips the device-PIN step (the user already has one) and goes straight to Done.
-          onContinue={() =>
-            setStep(addMode ? {kind: 'done', session: step.session} : {kind: 'pin', session: step.session})
-          }
+          onSuggest={() => setHandle(randomHandle())}
+          // → PIN step, or straight to Done when there is no PIN to set (add mode / PIN UI dark).
+          onContinue={() => setStep(stepAfterIdentity(step.session, addMode))}
         />
       )}
 
@@ -920,7 +975,8 @@ export function ConnectingStep({
 
 // ── Step 3 · Identity ────────────────────────────────────────────────────────────
 
-function IdentityStep({
+/** Exported for focused unit tests (OnboardingScreen.identity.test.tsx) — not used outside this file. */
+export function IdentityStep({
   gradient, gradOptions, handle, onPickGradient, onShuffle, onHandle, onSuggest, onContinue,
 }: {
   gradient: GradientSpec;
@@ -938,9 +994,15 @@ function IdentityStep({
       <ScrollView contentContainerStyle={s.scrollPad} keyboardShouldPersistTaps="handled">
         <Text style={s.eyebrow}>YOUR IDENTITY</Text>
         <Text style={s.title}>Make yourself recognizable</Text>
+        {/* "…and only you can change it" was here, and it wasn't true of the handle: names aren't
+            reserved, and an earlier claimant silently wins one (displayName.ts). Nothing on this
+            step can check that — the phonebook is empty until content syncs — so the copy simply
+            stops promising exclusivity instead of faking an availability check. The real clash, if
+            it ever happens, is surfaced on the member's own profile where it's both knowable and
+            fixable (ProfileScreen's NameConflictBanner). */}
         <Text style={s.body}>
-          No real names here. Pick a gradient and a handle — it's how the community knows you, and
-          only you can change it.
+          No real names here. Pick a gradient and a handle — it's how the community knows you.
+          Nothing's locked in; you can change either one later.
         </Text>
 
         <View style={s.identityCenter}>
@@ -987,6 +1049,11 @@ function IdentityStep({
 }
 
 // ── Step 4 · PIN ─────────────────────────────────────────────────────────────────
+//
+// Rendered only when PIN_LOCK_UI is on (config.ts — bugs 5+6): the step is skipped, not deleted, so
+// everything below is live, compiled and still directly unit-tested (OnboardingScreen.pinDone.test
+// .tsx), and flipping the flag restores it in place. Nothing here reads the flag — the decision is
+// made once, at the identity→next transition (stepAfterIdentity).
 
 /** Exported for focused unit tests (OnboardingScreen.pinDone.test.tsx) — not used outside this file. */
 export function PinStep({onDone}: {onDone: (pin: string) => void}): React.JSX.Element {
@@ -1024,7 +1091,11 @@ export function PinStep({onDone}: {onDone: (pin: string) => void}): React.JSX.El
       length={PIN_LENGTH}
       onComplete={handleComplete}
       shakeSignal={shakeSignal}
-      footnote="Stored only on this phone. You can add a duress PIN later in Settings."
+      // No "…you can add a duress PIN later in Settings" here: that promise was FALSE — no
+      // change-PIN or duress-PIN screen has ever existed anywhere in the app (the duress slot is
+      // real, but only ever settable through this call site, which passes ''). Dropped rather than
+      // kept-and-dark so that flipping PIN_LOCK_UI back on restores a step that tells the truth.
+      footnote="Stored only on this phone."
     />
   );
 }

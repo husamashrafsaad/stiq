@@ -89,11 +89,34 @@ export const KIND_VOICE_MESSAGE = 1222;
 export const KIND_VOICE_COMMENT = 1244;
 
 /**
- * Stiq Pictures pixel-art kind (v2 pixel format). Documented here for the shared source of truth;
- * the client itself renders pictures as inline base64 tokens inside kind-1 posts, so this number is
- * currently referenced only relay/organizer-side and by any future dedicated picture event.
+ * MEDIA BLOB (kind 30351) — the standalone carrier for ONE lazily-fetched inline-media payload.
+ *
+ * A body no longer has to carry its media inline: a `[[pic:…]]` / `[[voice:…]]` token may instead
+ * end in a blob REFERENCE tail (`STIQBLOB<64-hex event id>`; see feed/mediaBlob.ts), and the bytes
+ * live in a kind-30351 event fetched BY ID only when the viewer actually taps the chip. Everything
+ * needed to draw the idle chip (res/colours/label; mime/duration/waveform) stays in the token, so a
+ * feed render still costs nothing.
+ *
+ * ONE GENERIC KIND, NOT ONE PER MODALITY — deliberate, on two grounds:
+ *   • Engineering: pictures and voice differ ONLY in how their payload is interpreted, which is the
+ *     token's job, not the carrier's. A per-modality kind would fork the transport and invite the
+ *     divergent re-implementation this repo has repeatedly suffered.
+ *   • Relay-blindness: the relay already learns that a post carries *some* media (it can see the
+ *     reference); a shared kind means it cannot also learn WHICH modality. A `KIND_PICTURE` /
+ *     `KIND_VOICE` split would hand it that distinction for free, permanently.
+ * A blob therefore carries NO modality tag and NO reference back to its post — the post points at
+ * the blob, never the reverse, so the relay cannot join them from the blob side alone.
+ *
+ * NOTE (30351 repurposed): this number was reserved as a Stiq-Pictures-specific "pixel-art kind"
+ * that nothing ever published. It is now the generic blob carrier. A deprecated `KIND_PICTURE`
+ * alias briefly survived here for subscriptionPlan's sake; that importer has since moved to this
+ * name and the alias is GONE, so 30351 has exactly one name again.
+ *
+ * NEVER add this to FEED_KINDS / SUBSCRIBED_KINDS — see {@link FETCH_ONLY_KINDS}. Putting a blob
+ * kind on the firehose would stream every picture and voice clip in the community to every phone
+ * whether or not anyone taps: precisely the bug the blob split exists to fix.
  */
-export const KIND_PICTURE = 30351;
+export const KIND_MEDIA_BLOB = 30351;
 
 /** Double-spend witness (kind 1986): a self-verifying conflict proof naming two DISTINCT events
  *  that each validly spend the SAME holder-bound token (P4). Advisory + VERIFY-NEVER-TRUST — a
@@ -161,12 +184,19 @@ export const KIND_ATTESTATION = 27_555;
  *
  * NOTE — three lists, three jobs (do not collapse into one):
  *   • FEED_KINDS       — what the feed REQ asks for (this list).
- *   • SUBSCRIBED_KINDS — the firehose INGEST gate = FEED_KINDS + the firehose-only kinds (DMs,
- *                        organizer config, space-key deliveries) that arrive on the same connection.
+ *   • SUBSCRIBED_KINDS — the INGEST gate for the main connection = FEED_KINDS + the kinds other
+ *                        plan subs request on that same connection (DMs, organizer config,
+ *                        space-key deliveries).
  *   • AppRuntime.FEED_KINDS — the STORE-READ set buildFeed scans; it additionally reads MuteList and
  *                        omits LiveChat/LiveActivity/voice-reply and the double-spend witness (1986).
  *                        It is a superset in one dimension and subset in another, so it can't be the
  *                        same array without changing behavior.
+ *
+ * This array is the UNSCOPED baseline and never varies at runtime — nothing here reads a config
+ * flag, so this module stays the dependency-free LEAF its header promises. The membership-scoped
+ * channel path (config's SCOPED_CHANNEL_SYNC) does not mutate it; it selects
+ * {@link FEED_KINDS_SCOPED_CHANNELS} instead, and that choice is made one layer up in
+ * nostr/subscriptionPlan.ts, which already depends on config.
  */
 export const FEED_KINDS: number[] = [
   Kind.Post, //           1     — notes + stiq-comment hybrid
@@ -179,9 +209,48 @@ export const FEED_KINDS: number[] = [
   Kind.PollResponse, //   1018  — NIP-88 poll votes
   KIND_VOICE_MESSAGE, //  1222  — NIP-A0 voice note
   KIND_VOICE_COMMENT, //  1244  — NIP-A0 voice reply
-  Kind.LiveChat, //       1311  — NIP-53 channel messages
+  Kind.LiveChat, //       1311  — NIP-53 channel messages (see FEED_KINDS_SCOPED_CHANNELS)
   Kind.LiveActivity, //   30311 — NIP-53 channel definitions (open/visible by design)
 ];
+
+/**
+ * The NIP-53 channel-MESSAGE kinds — the ones that carry a channel's actual traffic, as opposed to
+ * its definition. Named as a list (not a bare `Kind.LiveChat`) so the scoped-channel path has one
+ * home to grow if NIP-53 ever adds a second message kind, exactly like {@link GROUP_KINDS} covers
+ * a group's 9/11/12.
+ *
+ * The 1311 / 30311 asymmetry is the whole point of the scoped-channel design, so it is worth
+ * stating once, here:
+ *   • 30311 (LiveActivity) is a channel's DEFINITION — one small addressable event per channel, of
+ *     which the relay returns only the latest per coordinate. Every discovery surface reads it from
+ *     the cache (the directory, a member's owned channels on their profile, the per-channel
+ *     notification toggles), so it must arrive for channels the member has NOT joined. It stays on
+ *     the firehose, always. Scoping it would break discovery to save almost nothing.
+ *   • 1311 (LiveChat) is a channel's MESSAGES — unbounded, and today every member downloads every
+ *     channel's messages over Tor whether or not they are in that channel. That is the weight.
+ */
+export const CHANNEL_CHAT_KINDS: number[] = [
+  Kind.LiveChat, //       1311  — NIP-53 channel messages
+];
+
+/**
+ * FEED_KINDS with the channel-message kinds removed — the firehose set when config's
+ * SCOPED_CHANNEL_SYNC is ON. A DERIVED subset (never a hand-maintained second literal), so a kind
+ * added to FEED_KINDS can never silently miss this list.
+ *
+ * 1311 is NOT dropped from {@link SUBSCRIBED_KINDS}, and that is deliberate rather than an
+ * oversight. SUBSCRIBED_KINDS is the INGEST gate for the whole connection, not the feed REQ's kind
+ * list — RelayClient checks every arriving event against it regardless of which subId delivered it.
+ * Under scoped sync 1311 still arrives on that connection, just on the plan's `channels` sub (and on
+ * the per-channel `channel:<coord>` subs) instead of the `feed` sub — precisely the relationship
+ * GiftWrap/AppData/SpaceKeyDelivery already have with their own plan subs. So it belongs in the
+ * ingest gate either way, and needs no GROUP_KINDS-style side list. Dropping it from
+ * SUBSCRIBED_KINDS would instead make RelayClient REJECT every channel message the new scoped subs
+ * fetch — silently, since a rejected event merely never reaches the store.
+ */
+export const FEED_KINDS_SCOPED_CHANNELS: number[] = FEED_KINDS.filter(
+  k => !CHANNEL_CHAT_KINDS.includes(k),
+);
 
 /**
  * Store-READ kind set that AppRuntime.buildFeed (+ buildModeratedFeed) scans from the local cache.
@@ -209,11 +278,18 @@ export const FEED_STORE_READ_KINDS: number[] = [
 ];
 
 /**
- * Kinds the client accepts on the FIREHOSE feed (one broad, unscoped REQ) — the ingest gate. This
- * is FEED_KINDS plus the kinds that ALSO arrive on that connection but are not feed content:
+ * Kinds the client accepts on the MAIN CONNECTION — the ingest gate. This is FEED_KINDS plus the
+ * kinds that ALSO arrive on that connection but are not feed content:
  *   • GiftWrap (1059)         — DM inbox (Step 16/17) over the same connection.
  *   • AppData (30078)         — organizer moderation config (roster + limits).
  *   • SpaceKeyDelivery (30079)— private-space E2E key delivery, addressed by `#p == me`.
+ *
+ * "Main connection", NOT "the firehose REQ": RelayClient checks every arriving event against this
+ * set whatever subId delivered it, and several of these kinds have always come from their own
+ * scoped plan subs (`dm`, `org-config`, `space-keys`) rather than the broad `feed` sub. Under
+ * config's SCOPED_CHANNEL_SYNC, LiveChat (1311) joins them — requested by the plan's `channels` sub
+ * instead of `feed` — which is why it stays in this list even though it leaves
+ * {@link FEED_KINDS_SCOPED_CHANNELS}.
  *
  * Channels (NIP-28 kinds 40/41/42) and profiles (kind 0) are deliberately EXCLUDED: the relay's
  * RequireScopedDiscovery (§3.8) rejects any subscription touching those kinds unless scoped by
@@ -232,6 +308,21 @@ export const SUBSCRIBED_KINDS: number[] = [
 export function isSubscribedKind(kind: number): boolean {
   return SUBSCRIBED_KINDS.includes(kind);
 }
+
+/**
+ * Kinds accepted on INGEST but never requested by the firehose — fetched only by explicit id, on
+ * demand. The same shape as {@link GROUP_KINDS} (an ingest allow-list that is never a REQ target),
+ * for the opposite reason: a group kind is off-firehose because the relay demands a scoped query; a
+ * media blob is off-firehose because pulling it eagerly is the entire bug (a 48KB picture / 200KB
+ * voice clip arriving over Tor for every post in the feed, tapped or not).
+ *
+ * The ONLY path that may bring one of these in is RelayClient.fetchById — a short, id-scoped REQ
+ * issued when a viewer taps a media chip (media/mediaBlobService.ts). It is deliberately absent from
+ * FEED_KINDS, FEED_STORE_READ_KINDS and SUBSCRIBED_KINDS; `contracts.firehose.test.ts` pins that.
+ */
+export const FETCH_ONLY_KINDS: number[] = [
+  KIND_MEDIA_BLOB, // 30351 — lazily-fetched picture/voice payload (feed/mediaBlob.ts)
+];
 
 /**
  * NIP-29 group kinds (chat + relay-generated state). These are NEVER on the feed firehose — the

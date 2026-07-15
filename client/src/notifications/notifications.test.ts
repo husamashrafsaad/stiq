@@ -36,6 +36,9 @@ jest.mock('./prefs', () => ({
   ensurePrefsLoaded: jest.fn().mockResolvedValue(undefined),
   getPrefs: jest.fn(() => ({})),
   isNotifAllowed: jest.fn(() => true),
+  // The push composers gate on isPushAllowed (isNotifAllowed AND the push sub-model, see prefs.ts).
+  // Mocked independently so tests can flip push-suppression without touching isNotifAllowed at all.
+  isPushAllowed: jest.fn(() => true),
   isNameHidden: jest.fn(() => false),
 }));
 
@@ -115,6 +118,7 @@ describe('composer titles + NavTarget + prefs gating', () => {
     prefs.ensurePrefsLoaded.mockResolvedValue(undefined);
     prefs.getPrefs.mockReturnValue({});
     prefs.isNotifAllowed.mockReturnValue(true);
+    prefs.isPushAllowed.mockReturnValue(true);
     prefs.isNameHidden.mockReturnValue(false);
   });
 
@@ -159,7 +163,7 @@ describe('composer titles + NavTarget + prefs gating', () => {
       'channel',
       {kind: 'channel', channelId: 'chan1', channelType: 'public'},
     );
-    expect(prefs.isNotifAllowed).toHaveBeenCalledWith(
+    expect(prefs.isPushAllowed).toHaveBeenCalledWith(
       expect.anything(),
       {kind: 'channel', channelId: 'chan1', channelType: 'channel'},
     );
@@ -176,7 +180,7 @@ describe('composer titles + NavTarget + prefs gating', () => {
       'channel',
       {kind: 'channel', channelId: 'chan2', channelType: 'group'},
     );
-    expect(prefs.isNotifAllowed).toHaveBeenCalledWith(
+    expect(prefs.isPushAllowed).toHaveBeenCalledWith(
       expect.anything(),
       {kind: 'channel', channelId: 'chan2', channelType: 'group'},
     );
@@ -221,15 +225,28 @@ describe('composer titles + NavTarget + prefs gating', () => {
     }
   });
 
-  it('isNotifAllowed()===false suppresses the provider for all three composers', async () => {
+  it('isPushAllowed()===false suppresses the provider for all three composers', async () => {
     const notif = require('./notifications');
     const prefs = require('./prefs');
-    prefs.isNotifAllowed.mockReturnValue(false);
+    prefs.isPushAllowed.mockReturnValue(false);
     const provider = makeProvider();
     notif.setNotificationProvider(provider);
     await notif.notifyDm('peerD', 'Eve', NOW + 100);
     await notif.notifyChannel('chan3', 'x', 'public', NOW + 100);
     await notif.notifyComment('root4', 'Eve', 'note', NOW + 100);
+    expect(provider).not.toHaveBeenCalled();
+  });
+
+  it('isNotifAllowed()===true alone is NOT sufficient — the push composers still gate on isPushAllowed', async () => {
+    // This is the push ⊆ in-app split's whole point: isNotifAllowed staying true (as it would for
+    // the in-app notification-center list) must not be enough to raise an OS push on its own.
+    const notif = require('./notifications');
+    const prefs = require('./prefs');
+    prefs.isNotifAllowed.mockReturnValue(true);
+    prefs.isPushAllowed.mockReturnValue(false);
+    const provider = makeProvider();
+    notif.setNotificationProvider(provider);
+    await notif.notifyDm('peerD2', 'Eve', NOW + 100);
     expect(provider).not.toHaveBeenCalled();
   });
 

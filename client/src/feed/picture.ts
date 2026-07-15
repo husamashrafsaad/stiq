@@ -13,11 +13,28 @@
  * self-delimited `[[pic:res;colours;l=label;base64]]` token; `[[ ]]` never occurs in base64 or
  * markdown, so it is collision-free.
  *
- * IMPORTANT (relay-blindness): a picture is NOT its own event kind and carries NO distinguishing
- * tag — it rides inside an ordinary note/comment/channel/DM body. The blind relay sees only opaque
- * bytes bounded by its content-neutral size cap; it never learns an event contains a picture.
+ * ## Two token forms, one reference type
+ *
+ * Those bytes may ride in the token (`;<base64>`) or in a separate blob event (`;w=<n>;STIQBLOB<id>`
+ * — see feed/mediaBlob.ts). Both parse to the SAME {@link InlinePicture}, differing only in its
+ * {@link InlinePicture.source}; the renderer resolves that source and cannot tell which form the body
+ * used. Inline is the LEGACY form and is not going away: every post already in the wild and every
+ * row in every user's local cache carries it, so it stays first-class forever.
+ *
+ * ## Relay-blindness: what the blob split costs (accepted, deliberate)
+ *
+ * This module used to guarantee: "a picture is NOT its own event kind and carries NO distinguishing
+ * tag … the blind relay sees only opaque bytes; it never learns an event contains a picture." For a
+ * blob-backed picture that is NO LONGER TRUE, and pretending otherwise would be worse than the leak:
+ * the relay sees a post reference a blob, and sees the tap that fetches it. The trade was made
+ * knowingly — inline bytes meant every picture in the community was pushed to every phone over Tor
+ * whether or not anyone looked, which is what made the app unusable to browse. What is preserved:
+ * the blob kind is GENERIC (media, not "picture" — the relay never learns the modality), the blob
+ * carries no tag pointing back at its post, and the fetch takes an id ARRAY so decoy cover can be
+ * layered on. An inline picture retains the original property in full.
  */
 import {bytesToBase64, base64ToBytes} from '../util/base64';
+import {parseMediaSource, payloadWeightBytes, type MediaSource} from './mediaBlob';
 import {bitsPerIndex, DITHERS, type Dither, type PixelResult} from './pixelEngine';
 
 /** 7-byte header magic (version 1). */
@@ -31,19 +48,28 @@ const MAGIC = 0x50; // 'P'
 export const MAX_PICTURE_BYTES = 64 * 1024;
 
 /**
- * A lightweight reference to an inline picture, as pulled from a body during render. It carries only
- * the chip metadata (res/colours/label) + the still-encoded base64 payload — the expensive
- * base64→unpack→paint work is deferred to `decodePicture`, which the chip runs only when tapped.
- * This keeps every feed/message render cheap: a picture is a quiet chip until you choose to load it.
+ * A lightweight reference to a picture in a body, as pulled out during render. It carries only the
+ * chip metadata (res/colours/label) + a {@link MediaSource} saying where the bytes are — never the
+ * decoded image. Everything expensive (fetch, base64→unpack→paint) is deferred to the tap.
+ *
+ * This is why a feed render is cheap: a picture is a quiet chip until you choose to load it, whether
+ * its bytes are already inline or still sitting on the relay.
  */
 export interface InlinePicture {
   res: number;
   colours: number;
   /** Optional short caption shown on the chip before it loads. */
   label?: string;
-  /** The still-encoded base64 payload; decoded on tap via `decodePicture`. */
-  payloadBase64: string;
-  /** Length of the base64 token payload (≈ wire bytes) — what the allowance is measured against. */
+  /**
+   * Where the bytes live: inline in the token (legacy) or in a blob event to fetch on tap. Resolve
+   * it with `loadMediaSource` (media/mediaBlobService.ts), then {@link decodePicturePayload}.
+   */
+  source: MediaSource;
+  /**
+   * Length of the base64 payload (≈ wire bytes) — what the organizer's allowance is measured
+   * against. Read from the token's `w=` field for a blob-backed picture, or the payload's own length
+   * for an inline one, so the figure means the same thing in both forms (see `payloadWeightBytes`).
+   */
   weightBytes: number;
 }
 
@@ -129,10 +155,17 @@ export function unpackPicture(raw: Uint8Array): {res: number; colours: number; d
 }
 
 // ── inline body token ───────────────────────────────────────────────────────────────────────────
-// `[[pic:<res>;<colours>;l=<url-encoded label>;<base64>]]`. res/colours ride in the text prefix so a
-// renderer can label the chip without decoding; the label is URL-encoded so it can never contain the
-// `;` / `]` delimiters (or a `://` / `nostr:` sequence that other body tokenizers would mangle).
-const INLINE_PIC_RE = /\[\[pic:(\d+);(\d+)(?:;l=([^;\]]*))?;([A-Za-z0-9+/=]+)\]\]/g;
+// `[[pic:<res>;<colours>;l=<url-encoded label>;[w=<bytes>;]<tail>]]`. res/colours ride in the text
+// prefix so a renderer can label the chip without decoding; the label is URL-encoded so it can never
+// contain the `;` / `]` delimiters (or a `://` / `nostr:` sequence that other body tokenizers would
+// mangle).
+//
+// `<tail>` is EITHER the base64 payload (legacy, inline) or a `STIQBLOB<id>` reference to a blob
+// event (feed/mediaBlob.ts) — one alphabet, so this single regex matches both and old bodies parse
+// byte-identically. `w=` is the payload's real size, written only on a blob reference so the
+// allowance keeps metering the bytes rather than the 72-char pointer; both groups are optional, so a
+// legacy token still matches exactly as it did before blobs existed.
+const INLINE_PIC_RE = /\[\[pic:(\d+);(\d+)(?:;l=([^;\]]*))?(?:;w=(\d+))?;([A-Za-z0-9+/=]+)\]\]/g;
 
 /** Approximate decoded byte length of a base64 string (without allocating it). */
 export function base64ByteLength(b64: string): number {
@@ -150,15 +183,19 @@ export function encodeInlinePicture(result: PixelResult, dither: Dither, label?:
 }
 
 /**
- * Extract every inline picture reference from a body, in document order. Cheap: only the regex +
- * a size-cap check run here (no base64 decode) — oversized/garbage tokens are skipped. The chip
- * calls `decodePicture` on tap to actually paint it.
+ * Extract every picture reference from a body, in document order. Cheap: only the regex + a size-cap
+ * check run here (no base64 decode, no fetch) — oversized/garbage tokens are skipped. The chip
+ * resolves the source and calls `decodePicturePayload` on tap to actually paint it.
  */
 export function extractInlinePictures(body: string): InlinePicture[] {
   const out: InlinePicture[] = [];
   for (const m of body.matchAll(INLINE_PIC_RE)) {
-    const b64 = m[4]!;
-    if (!b64 || base64ByteLength(b64) > MAX_PICTURE_BYTES) continue;
+    const tail = m[5]!;
+    if (!tail) continue;
+    const source = parseMediaSource(tail);
+    // The size cap bounds a hostile INLINE token (a blob reference is 72 chars by construction, and
+    // its payload is bounded by the relay's own per-event cap when it is fetched).
+    if (source.kind === 'inline' && base64ByteLength(source.payloadBase64) > MAX_PICTURE_BYTES) continue;
     const res = parseInt(m[1]!, 10);
     const colours = parseInt(m[2]!, 10);
     if (!(res > 0) || !(colours > 0)) continue;
@@ -170,20 +207,29 @@ export function extractInlinePictures(body: string): InlinePicture[] {
         label = m[3];
       }
     }
-    out.push({res, colours, ...(label ? {label} : {}), payloadBase64: b64, weightBytes: b64.length});
+    out.push({res, colours, ...(label ? {label} : {}), source, weightBytes: payloadWeightBytes(m[4], tail)});
   }
   return out;
 }
 
-/** Fully decode an inline picture reference into palette + indices (run on tap). Null if malformed. */
-export function decodePicture(pic: InlinePicture): DecodedPicture | null {
+/** Decode a picture's base64 payload into palette + indices. Null if malformed. Run on tap. */
+export function decodePicturePayload(payloadBase64: string): DecodedPicture | null {
   let raw: Uint8Array;
   try {
-    raw = base64ToBytes(pic.payloadBase64);
+    raw = base64ToBytes(payloadBase64);
   } catch {
     return null;
   }
   return unpackPicture(raw);
+}
+
+/**
+ * Decode a picture whose bytes are already in hand (an inline token). Returns null for a blob-backed
+ * picture — those must be resolved through `loadMediaSource` first, then handed to
+ * {@link decodePicturePayload}. Kept for the inline path and its existing callers/tests.
+ */
+export function decodePicture(pic: InlinePicture): DecodedPicture | null {
+  return pic.source.kind === 'inline' ? decodePicturePayload(pic.source.payloadBase64) : null;
 }
 
 /** Remove inline picture tokens from a body (so the raw token never renders as text). */

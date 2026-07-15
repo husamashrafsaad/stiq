@@ -1,16 +1,27 @@
 /**
- * ComposerScreen publish-overlay durability (problems #5/#7 — "stuck on Posting to the community").
+ * ComposerScreen publish flow — closes on publish, and NEVER claims an outcome it doesn't wait for.
  *
- * doPublish gates the "Posted" recap on the ACTUAL onSubmit result (not a fixed timer) so it never
- * lies about success/failure. This file proves the three outcomes:
- *  1. onSubmit resolves promptly → the spinner clears to the "Posted" recap.
- *  2. onSubmit REJECTS (token exhausted / offline / limit / key mismatch) → the overlay dismisses to
- *     idle so the feed's durable 'failed' placeholder + Retry (and App.tsx's Alert) stand alone —
- *     never a false "Posted".
- *  3. onSubmit NEVER SETTLES (the real-world bug: an upstream stall — e.g. a blind-token draw over a
- *     stalled Tor circuit, or any other unforeseen hang) → the spinner must NOT hang forever. The hard
- *     PUBLISH_CEILING_MS ceiling fires, closes the composer, and hands off to the feed's own durable
- *     sendStatus indicator instead of blocking the user indefinitely or ever claiming a false "Posted".
+ * The composer used to hold a blocking "Posting to the community…" overlay for the whole write and
+ * then reveal a "Posted ✓ — Your post is live in the community feed" recap. Both were wrong:
+ *  - the write includes a blind-token draw over Tor (PoW + round-trips, many seconds), so the tap
+ *    hung while the post already sat durably in the feed BEHIND the overlay — the user-reported
+ *    "clicking publish lags" bug; and
+ *  - once the composer stops waiting for the write (it must, to stop hanging), it has no outcome to
+ *    report — so a success recap would announce "live in the community feed" for posts that go on to
+ *    FAIL, immediately before App.tsx's "Couldn't post right now" Alert contradicts it.
+ *
+ * So: publishing closes the composer as soon as the write is UNDER WAY and says nothing. The honest
+ * feedback comes from the surfaces that outlive this screen and therefore know the real answer — the
+ * feed's durable send indicator ('sending' ring → 'failed' + Retry), and App.tsx's root "✓ Posted"
+ * Toast once the relay has actually taken the post (AppSnapshot.postsDelivered; pinned in
+ * src/app/postConfirmation.test.ts and src/ui/Toast.test.tsx). That confirmation is deliberately NOT
+ * reachable from here: a screen that doesn't wait for the outcome must not be the one announcing it.
+ * These tests pin the composer's half of that contract — no success claim, no spinner, always closes
+ * — plus the two cases where closing would be wrong or impossible:
+ *  - REFUSED before the write started (onSubmit rejects — App.tsx's synchronous rate-limit gate):
+ *    nothing was published, so the composer keeps its text AND draft and re-arms Publish.
+ *  - a contract-violating onSubmit that never settles: PUBLISH_CEILING_MS closes anyway, so the
+ *    composer can never be hung open by re-wiring onSubmit back to the write's promise.
  */
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'),
@@ -62,6 +73,28 @@ function hasText(tree: renderer.ReactTestRenderer, needle: string): boolean {
   );
 }
 
+/** Assert the composer is making no claim about the post's fate, in any wording. */
+function expectNoOutcomeClaim(tree: renderer.ReactTestRenderer): void {
+  expect(hasText(tree, 'Posted')).toBe(false);
+  expect(hasText(tree, 'live in the community feed')).toBe(false);
+  expect(hasText(tree, 'Posting to the community')).toBe(false);
+}
+
+/** A draft store that records deletes, so we can prove a refused write never discards the post. */
+function recordingDraftStore() {
+  const deleted: string[] = [];
+  const saved: {id: string; content: string}[] = [];
+  return {
+    deleted,
+    saved,
+    store: {
+      all: () => Promise.resolve([]),
+      save: (d: {id: string; content: string}) => { saved.push({id: d.id, content: d.content}); return Promise.resolve(); },
+      delete: (id: string) => { deleted.push(id); return Promise.resolve(); },
+    },
+  };
+}
+
 function baseProps(onSubmit: (...args: unknown[]) => void | Promise<unknown>, onClose: jest.Mock) {
   return {
     visible: true,
@@ -71,88 +104,118 @@ function baseProps(onSubmit: (...args: unknown[]) => void | Promise<unknown>, on
   };
 }
 
-/** Drive the composer from step 1 through to a submitted Publish tap. */
+/** Drive the composer from step 1 through to a submitted Publish tap (incl. the editor flush). */
 function submit(tree: renderer.ReactTestRenderer): void {
   press(tree, 'Next');
   press(tree, 'Publish');
   act(() => { rich.flushCb!('hello world'); });
 }
 
-describe('ComposerScreen publish overlay — never lies, never hangs forever', () => {
-  it('resolves to the "Posted" recap once onSubmit settles', async () => {
+// NOTE: fake timers are installed INSIDE each test that needs them, never in a beforeEach. Jest arms
+// its own 5s per-test timeout on a real timer around the whole test (hooks included); installing the
+// fakes before that point lets advanceTimersByTime() run the fake clock straight through jest's
+// timeout and fail the test spuriously. Installing them inside the test body avoids that.
+describe('ComposerScreen publish — closes immediately, claims nothing', () => {
+  it('closes on publish without ever claiming success — even though the write is still in flight', async () => {
     jest.useFakeTimers();
     try {
       const onClose = jest.fn();
-      const onSubmit = jest.fn(() => Promise.resolve());
+      // The real wiring (App.tsx): fire the write off and return — the promise, and therefore the
+      // outcome, is deliberately NOT handed back to the composer.
+      const onSubmit = jest.fn();
+      const {deleted, store} = recordingDraftStore();
       let tree!: renderer.ReactTestRenderer;
-      act(() => { tree = renderer.create(<ComposerScreen {...baseProps(onSubmit, onClose)} />); });
+      act(() => {
+        tree = renderer.create(<ComposerScreen {...baseProps(onSubmit, onClose)} draftStore={store as never} />);
+      });
 
       submit(tree);
-      expect(hasText(tree, 'Posting to the community')).toBe(true);
+      await act(async () => { await Promise.resolve(); });
 
-      // onSubmit already resolved; the floor (POST_DELAY_MS) is the only thing left to elapse.
-      await act(async () => { await Promise.resolve(); await Promise.resolve(); jest.advanceTimersByTime(1000); });
+      expect(onSubmit).toHaveBeenCalledTimes(1);
+      expect(onClose).toHaveBeenCalledTimes(1); // handed off to the feed's durable send indicator
+      expect(deleted).toContain('d1'); // the write is under way, so the draft is retired
+      expectNoOutcomeClaim(tree);
 
-      expect(hasText(tree, 'Posted')).toBe(true);
-      expect(onClose).not.toHaveBeenCalled();
+      // And no recap appears on a delay either: the old flow revealed "Posted ✓" only after a
+      // POST_DELAY_MS (900ms) floor once onSubmit settled — which is exactly how a post that later
+      // FAILED still got announced as "live in the community feed". Past that floor: still nothing.
+      await act(async () => { jest.advanceTimersByTime(3_000); });
+      expectNoOutcomeClaim(tree);
       act(() => { tree.unmount(); });
     } finally {
       jest.useRealTimers();
     }
   });
 
-  it('dismisses to idle (never a false "Posted") when onSubmit rejects', async () => {
-    jest.useFakeTimers();
-    try {
-      const onClose = jest.fn();
-      const onSubmit = jest.fn(() => Promise.reject(new Error('offline')));
-      let tree!: renderer.ReactTestRenderer;
-      act(() => { tree = renderer.create(<ComposerScreen {...baseProps(onSubmit, onClose)} />); });
+  it('keeps the composer, its text and its draft when the write is REFUSED before it starts', async () => {
+    const onClose = jest.fn();
+    // App.tsx's synchronous rate-limit gate: it alerts ("Limit reached") and rejects WITHOUT starting
+    // the write. Nothing was published, so closing here would silently throw the post away.
+    const onSubmit = jest.fn(() => Promise.reject(new Error('Limit reached')));
+    const {deleted, store} = recordingDraftStore();
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(<ComposerScreen {...baseProps(onSubmit, onClose)} draftStore={store as never} />);
+    });
 
-      submit(tree);
-      expect(hasText(tree, 'Posting to the community')).toBe(true);
+    submit(tree);
+    await act(async () => { await Promise.resolve(); });
 
-      await act(async () => { await Promise.resolve(); await Promise.resolve(); jest.advanceTimersByTime(1000); });
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled(); // stays open — the post is not lost
+    expect(deleted).not.toContain('d1'); // and neither is its draft
+    expectNoOutcomeClaim(tree);
 
-      expect(hasText(tree, 'Posted')).toBe(false);
-      expect(hasText(tree, 'Posting to the community')).toBe(false);
-      // Rejection dismisses the OVERLAY but leaves the composer itself open (App.tsx's Alert + the
-      // feed's durable 'failed' placeholder/Retry stand alone) — it must not also close the editor.
-      expect(onClose).not.toHaveBeenCalled();
-      act(() => { tree.unmount(); });
-    } finally {
-      jest.useRealTimers();
-    }
+    // Publish is re-armed, so the user can simply try again once the limit passes.
+    press(tree, 'Publish');
+    act(() => { rich.flushCb!('hello world'); });
+    await act(async () => { await Promise.resolve(); });
+    expect(onSubmit).toHaveBeenCalledTimes(2);
+    act(() => { tree.unmount(); });
   });
 
-  it('never hangs forever: a permanently-unsettled onSubmit hits the hard ceiling and hands off to the feed', async () => {
+  it('never hangs open: an onSubmit that never settles hits the ceiling, closes, and still claims nothing', async () => {
     jest.useFakeTimers();
     try {
       const onClose = jest.fn();
-      // Simulates the real bug: onSubmit's promise NEVER resolves or rejects (an upstream stall).
+      // A contract violation — e.g. onSubmit re-wired to return AppRuntime.post()'s promise, which
+      // awaits the multi-second Tor blind draw. That is the original "publish tap hangs" bug; the
+      // ceiling is what stops it from ever hanging the composer open again.
       const onSubmit = jest.fn(() => new Promise(() => {}));
       let tree!: renderer.ReactTestRenderer;
       act(() => { tree = renderer.create(<ComposerScreen {...baseProps(onSubmit, onClose)} />); });
 
       submit(tree);
-      expect(hasText(tree, 'Posting to the community')).toBe(true);
+      await act(async () => { await Promise.resolve(); });
+      expect(onClose).not.toHaveBeenCalled(); // still waiting on the refusal verdict
 
-      // Well past the floor but still short of the ceiling: still spinning, NOT a false "Posted".
-      await act(async () => { jest.advanceTimersByTime(5_000); });
-      expect(hasText(tree, 'Posting to the community')).toBe(true);
-      expect(hasText(tree, 'Posted')).toBe(false);
-      expect(onClose).not.toHaveBeenCalled();
-
-      // Past the ceiling: the overlay must be gone (never claims success) and the composer hands off
-      // to the feed's durable sendStatus indicator by closing.
-      await act(async () => { jest.advanceTimersByTime(20_000); });
-      expect(hasText(tree, 'Posted')).toBe(false);
-      expect(hasText(tree, 'Posting to the community')).toBe(false);
-      expect(onClose).toHaveBeenCalledTimes(1);
-
+      await act(async () => { jest.advanceTimersByTime(2_000); }); // PUBLISH_CEILING_MS
+      expect(onClose).toHaveBeenCalledTimes(1); // closed rather than hung
+      expectNoOutcomeClaim(tree); // and the fallback is a close, never a fabricated success
       act(() => { tree.unmount(); });
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  it('a second Publish tap during the editor flush cannot start a second publish', async () => {
+    const onClose = jest.fn();
+    const onSubmit = jest.fn();
+    let tree!: renderer.ReactTestRenderer;
+    act(() => { tree = renderer.create(<ComposerScreen {...baseProps(onSubmit, onClose)} />); });
+
+    // The flush is an async round-trip to the RichEditor WebView. Publishing no longer raises a
+    // blocking overlay over that window, so the in-flight latch is the only thing preventing a
+    // double-tap from publishing the post twice.
+    press(tree, 'Next');
+    press(tree, 'Publish');
+    press(tree, 'Publish');
+    act(() => { rich.flushCb!('hello world'); });
+    await act(async () => { await Promise.resolve(); });
+
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    act(() => { tree.unmount(); });
   });
 });

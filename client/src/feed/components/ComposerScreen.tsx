@@ -60,7 +60,8 @@ import {VoiceComposer} from './VoiceComposer';
 import {encodeInlineVoice} from '../voice';
 import {PictureComposer} from './PictureComposer';
 import {DEFAULT_PICTURE_RULES, type PictureRules} from '../pictureRules';
-import {extractInlinePictures} from '../picture';
+import {extractInlinePictures, base64ByteLength, MAX_PICTURE_BYTES} from '../picture';
+import {mediaSourceTail} from '../mediaBlob';
 import {bodyForMeasure, countInlineMedia} from '../inlineMedia';
 import {MediaRefs} from '../mediaRefs';
 import {Icon} from '../../ui/icons';
@@ -69,10 +70,16 @@ export interface ComposerScreenProps {
   visible: boolean;
   onClose: () => void;
   /**
-   * Publish the composed post. MAY return a promise that resolves when the write is confirmed (signed
-   * + queued for delivery) and REJECTS when it fails (token exhausted / offline / limit / key
-   * mismatch). The composer gates its "Posted ✓" recap on that result rather than a fixed timer, so it
-   * never claims success for a post that actually failed. A void return is treated as success.
+   * Publish the composed post. This MUST start the write and return promptly — it must NOT return a
+   * promise tied to the write's completion (relay/Tor work). The wiring behind it renders the post
+   * durably into the feed (with a 'sending' ring) before its first await and finishes the rest in the
+   * background; the composer closes as soon as the write is UNDER WAY and never waits for, or claims,
+   * an outcome (see doPublish). PUBLISH_CEILING_MS enforces this rather than trusting it.
+   *
+   * MAY return a promise that REJECTS to mean **the write never started** — a synchronous gate
+   * declined it (App.tsx's rate limit) and has already told the user why. The composer then stays
+   * open with its text and draft intact, since nothing was published. Anything else — a void return
+   * or a resolving promise — means the write is under way and the composer closes.
    */
   onSubmit: (content: string, tags: string[], title?: string, label?: PostLabel, contentWarning?: string) => void | Promise<unknown>;
   draftStore?: DraftStoreApi;
@@ -104,25 +111,58 @@ export interface ComposerScreenProps {
 
 const AUTOSAVE_DEBOUNCE_MS = 800;
 const SLIDE_MS = 260;
-const POST_DELAY_MS = 900;
 /**
- * Hard ceiling on the "Posting to the community…" spinner (problems #5/#7 — a stuck-forever overlay).
- * `onSubmit` (→ AppRuntime.post) already resolves as soon as the event is SIGNED + optimistically
- * committed to the local store + enqueued in the outbox — it does NOT wait for a relay round-trip, so
- * the common case settles in well under a second. But an upstream stall is still possible (e.g. an
- * empty blind-token wallet forces an on-demand top-up over a stalled/slow Tor circuit, which is bounded
- * but can legitimately take tens of seconds — see AppRuntime.drawTokens/runTokenDraw), and nothing
- * upstream of this file can promise the composer's caller will ALWAYS settle quickly. Rather than block
- * the user on that indefinitely, give up waiting at this ceiling and hand off to the feed's own durable
- * sendStatus indicator (sending/failed/Retry), which reflects the TRUE outcome once onSubmit's promise
- * settles in the background — never blocked on, never cancelled. This can never show a false "Posted":
- * on ceiling we close the composer instead of claiming success (see doPublish).
+ * Hard ceiling on the ONLY thing publishing still waits for: onSubmit's refusal verdict (see the
+ * `onSubmit` prop doc + doPublish). It does NOT bound the write — the composer stopped waiting on
+ * that entirely, which is what killed the "publish tap hangs for seconds" bug.
+ *
+ * A conforming onSubmit answers within a microtask (it either starts the write and returns, or
+ * rejects synchronously from a gate), so this never fires in practice and is generous at 2s. It is
+ * here as ENFORCEMENT, not decoration: an onSubmit re-wired to return a promise tied to the write
+ * (e.g. AppRuntime.post()'s, which awaits a multi-second Tor blind-token draw) would otherwise hang
+ * the composer open — reintroducing the exact bug this flow was rewritten to kill. Trusting that
+ * contract in a comment is how it broke last time; this is the part that can't be ignored.
+ *
+ * On ceiling we CLOSE, which is the correct fallback rather than a guess: the post is already
+ * rendered durably in the feed, and its send indicator ('sending' → 'failed' + Retry) reports the
+ * true outcome. Closing still cannot show a false "Posted": the app's only success confirmation is
+ * App.tsx's Toast, which fires off a relay-confirmed delivery (AppSnapshot.postsDelivered) and is
+ * unreachable from this screen — there is no success claim here for a ceiling to trip.
  */
-const PUBLISH_CEILING_MS = 20_000;
+const PUBLISH_CEILING_MS = 2_000;
 
 /** True when the body carries an inserted reference/voice embed (so an embed-only body isn't "empty"). */
 function bodyHasEmbed(md: string): boolean {
   return /nostr:(?:nevent1|note1|naddr1)[a-z0-9]+/i.test(md) || /\[\[voice:[^\]]+\]\]/.test(md);
+}
+
+/**
+ * Sum of the REAL base64 payload weight (`InlinePicture.weightBytes`) of every picture currently in
+ * a compact, PLACEHOLDER-bearing body — computed WITHOUT reassembling the body's full (≤48 KB/picture)
+ * base64. `body` holds `MediaRefs` placeholders (see mediaRefs.ts); `extractInlinePictures` already
+ * finds each `[[pic:…]]` token cheaply from the short placeholder tail alone (a few bytes), so this
+ * only pays for a regex scan of the compact body, not a reconstruction of the real one. Each token's
+ * REAL tail is then read straight off `media`'s ref map (O(1) lookup) rather than rebuilt.
+ *
+ * Exactly matches `extractInlinePictures(media.reassemble(body)).reduce((n, p) => n + p.weightBytes,
+ * 0)` — including the same oversized-token exclusion — for every body `media` produced via
+ * `toPlaceholder`/`ingest`: a token whose tail isn't a known ref (already real, e.g. a token that
+ * never went through the placeholder map) falls back to its own tail, identical to what `reassemble`
+ * would have left it as. Self-corrects when a picture is deleted from `body` — a removed placeholder
+ * is simply no longer found by the scan.
+ */
+export function pendingPictureBytes(body: string, media: MediaRefs): number {
+  let total = 0;
+  for (const p of extractInlinePictures(body)) {
+    // `mediaSourceTail` is just "the token's tail, whichever form it took" — the composer only ever
+    // holds inline/placeholder tails (a body is split into blobs at PUBLISH, not while typing), so
+    // this is the same string this line always read; only the accessor moved onto MediaSource.
+    const tail = mediaSourceTail(p.source);
+    const realTail = media.realTailFor(tail) ?? tail;
+    if (base64ByteLength(realTail) > MAX_PICTURE_BYTES) { continue; } // mirrors extractInlinePictures' own cap
+    total += realTail.length;
+  }
+  return total;
 }
 
 /** A light plain-text reduction of the markdown body for the Details preview snippet. */
@@ -191,13 +231,15 @@ export function ComposerScreen({
   // Content warning (NIP-36): when enabled, adds a content-warning tag and the reason text.
   const [cwMode, setCwMode] = useState(Boolean(initialDraft?.contentWarning));
   const [cwText, setCwText] = useState(initialDraft?.contentWarning ?? '');
-  // Publish overlay phase: idle (hidden) → posting (spinner) → done (recap card).
-  const [publishPhase, setPublishPhase] = useState<'idle' | 'posting' | 'done'>('idle');
+  // A publish is in flight: from the Publish tap until the composer closes (or the write is refused
+  // and we re-arm). Disables the Publish pill and guards a double-tap across the async editor flush.
+  // There is no publish OVERLAY any more — publishing closes the composer instead of narrating an
+  // outcome it doesn't wait for (see doPublish).
+  const [publishing, setPublishing] = useState(false);
 
   const edRef = useRef<RichEditorHandle>(null);
   const draftId = useRef(initialDraft?.id ?? newDraftId());
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const postTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ceilingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const W = Dimensions.get('window').width;
@@ -215,7 +257,7 @@ export function ComposerScreen({
     if (!visible) return;
     setStep(1);
     slide.setValue(0);
-    setPublishPhase('idle');
+    setPublishing(false);
     // Cancel any autosave still pending from a previous session BEFORE swapping the media map, so a
     // stale debounced save can't fire against the fresh (empty) map and persist a dangling placeholder.
     if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
@@ -246,7 +288,6 @@ export function ComposerScreen({
   useEffect(
     () => () => {
       if (saveTimer.current) clearTimeout(saveTimer.current);
-      if (postTimer.current) clearTimeout(postTimer.current);
       if (ceilingTimer.current) clearTimeout(ceilingTimer.current);
     },
     [],
@@ -333,9 +374,11 @@ export function ComposerScreen({
   );
   // Picture bytes already in THIS unsent body — added to the member's period spend so the allowance
   // gate accounts for pictures already dropped into the post (and self-corrects if one is deleted).
-  // Reassemble first so the REAL base64 weight is counted, not the compact placeholder's.
+  // `content` holds compact placeholders (MediaRefs), so this is a cheap scan of the SHORT refs —
+  // each real weight is read off the media map rather than reassembling the full (≤48 KB/picture)
+  // body on every keystroke (see `pendingPictureBytes`).
   const pendingPicBytes = useMemo(
-    () => extractInlinePictures(mediaRefs.current.reassemble(content)).reduce((n, p) => n + p.weightBytes, 0),
+    () => pendingPictureBytes(content, mediaRefs.current),
     [content],
   );
   const write = useMemo(() => validateWrite(postKind, stats, limits), [postKind, stats, limits]);
@@ -457,72 +500,88 @@ export function ComposerScreen({
   };
 
   // ── publish ─────────────────────────────────────────────────────────────────
+  /**
+   * Hand the finished body to onSubmit and CLOSE. There is deliberately no "Posting…" spinner and no
+   * "Posted ✓" recap HERE — the confirmation exists, but it cannot live in this screen.
+   *
+   * The composer does not wait for the write to land: the wiring behind onSubmit renders the post
+   * durably into the feed — with its 'sending' ring — before its first await, then draws+signs a
+   * blind token over Tor, which can take many seconds. Waiting on that is what made the publish tap
+   * hang for seconds while the post already sat in the feed behind the overlay. And a composer that
+   * has stopped waiting has no honest way to report an outcome: a success card shown on a write
+   * still in flight would claim "live in the community feed" for posts that go on to FAIL. So this
+   * screen claims nothing and gets out of the way. Closing instantly is also what the tap should
+   * feel like.
+   *
+   * The user is still TOLD, by the two surfaces that outlive this screen and therefore know the real
+   * answer: the feed's durable send indicator ('sending' ring → 'failed' + Retry), and — once the
+   * relay has actually taken the post, seconds later — App.tsx's root-level "✓ Posted" Toast, driven
+   * off AppSnapshot.postsDelivered. A failure additionally raises App.tsx's one-shot Alert
+   * (postFailureAlert). Note what stayed true: nothing in the publish path may re-introduce a
+   * foreground wait to fetch that outcome, and no confirmation may be spoken by anything that
+   * doesn't have it.
+   *
+   * The one verdict we DO wait for is a REFUSAL — onSubmit rejects when the write never started
+   * (App.tsx's synchronous rate-limit gate, which has already alerted). Nothing was published, so we
+   * keep the composer open with its text AND its draft intact and re-arm Publish; closing would
+   * silently discard the post. That is why the draft is deleted on the closing path only, never up
+   * front. PUBLISH_CEILING_MS bounds this wait.
+   */
   const doPublish = (rawBody: string): void => {
     // Reassemble the editor's placeholders back into real base64 media tokens for the published event.
     const body = mediaRefs.current.reassemble(rawBody);
-    if (!body.trim() && !title.trim()) return;
-    void draftStore?.delete(draftId.current);
+    if (!body.trim() && !title.trim()) { setPublishing(false); return; } // nothing to publish — re-arm
     // The editor's flush ('flushed') fires onChange BEFORE this runs, which re-arms the debounced
-    // autosave — cancel it now so the just-published (and just-deleted) draft can't be resurrected,
-    // and a stale save can't later fire against a swapped media map and persist a dangling placeholder.
+    // autosave — cancel it now so a stale save can't later fire against a swapped media map and
+    // persist a dangling placeholder (nor resurrect the draft deleted on the closing path below).
     if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
-    setPublishPhase('posting');
-    // Gate the success recap on the ACTUAL publish result (onSubmit → runtime.post), not a fixed
-    // timer. POST_DELAY_MS is now only a MINIMUM spinner time so a fast (wallet-funded) post doesn't
-    // flash; a slow blind draw keeps the spinner until it truly settles. On rejection (token
-    // exhausted / offline / limit / key mismatch) we dismiss the overlay so the feed's durable
-    // 'failed' placeholder + Retry — and App.tsx's framed Alert — stand alone, instead of the old bug
-    // where "Posted ✓ — live in the community feed" showed even when the write failed.
-    const floor = new Promise<void>(resolve => {
-      postTimer.current = setTimeout(resolve, POST_DELAY_MS);
-    });
-    // Hard ceiling (see PUBLISH_CEILING_MS): whichever of {onSubmit settling, the ceiling firing} comes
-    // first "wins" — the `settled` latch (mirroring the same pattern in handlePublish below) makes sure
-    // only one of them ever touches publishPhase. On ceiling we do NOT reject/cancel the in-flight
-    // onSubmit — it keeps running and its eventual result lands durably in the feed (outbox sendStatus)
-    // — we just stop the UI from waiting on it, and close the composer so the durable placeholder +
-    // Retry stand alone, exactly as a genuine rejection already does today.
+    // Exactly one of {under way, refused, ceiling} may act (the same latch pattern as handlePublish).
     let settled = false;
-    ceilingTimer.current = setTimeout(() => {
+    const clearCeiling = (): void => {
+      if (ceilingTimer.current) { clearTimeout(ceilingTimer.current); ceilingTimer.current = null; }
+    };
+    const closeUnderWay = (): void => {
       if (settled) return;
       settled = true;
-      setPublishPhase('idle');
+      clearCeiling();
+      // Only now is the write actually under way — a refusal must keep the draft (see above).
+      void draftStore?.delete(draftId.current);
       onClose();
-    }, PUBLISH_CEILING_MS);
-    void (async () => {
-      try {
-        await Promise.resolve(
-          onSubmit(
-            body,
-            tags,
-            title.trim() || undefined,
-            label,
-            cwMode && cwText.trim() ? cwText.trim() : undefined,
-          ),
-        );
-        await floor;
-        if (settled) return; // the ceiling already fired and closed the composer — don't fight it
-        settled = true;
-        if (ceilingTimer.current) { clearTimeout(ceilingTimer.current); ceilingTimer.current = null; }
-        setPublishPhase('done');
-      } catch {
-        if (settled) return;
-        settled = true;
-        if (ceilingTimer.current) { clearTimeout(ceilingTimer.current); ceilingTimer.current = null; }
-        setPublishPhase('idle');
-      }
-    })();
+    };
+    ceilingTimer.current = setTimeout(closeUnderWay, PUBLISH_CEILING_MS);
+    void Promise.resolve(
+      onSubmit(
+        body,
+        tags,
+        title.trim() || undefined,
+        label,
+        cwMode && cwText.trim() ? cwText.trim() : undefined,
+      ),
+    ).then(closeUnderWay, () => {
+      // Refused before the write started; the caller already told the user why (e.g. "Limit
+      // reached"). Keep everything and let them retry.
+      if (settled) return;
+      settled = true;
+      clearCeiling();
+      setPublishing(false);
+    });
   };
 
   const handlePublish = (): void => {
     // Guard against double-publish: if a publish is already in flight, return immediately.
-    if (publishPhase !== 'idle') return;
+    if (publishing) return;
 
     if (!details.ok) {
       if (!details.tagsOk) shake(tagsShake);
       if (details.labelNeeded && !details.labelOk) shake(labelShake);
       return;
     }
+    // Latch BEFORE the flush below, not in doPublish: the flush is an async round-trip, so a second
+    // tap inside that window would otherwise pass this guard and start a SECOND publish (each call
+    // owns its own `settled` latch, so neither would stop the other). Publishing used to raise a
+    // blocking overlay here, which hid that window; closing on publish means nothing else covers it.
+    // doPublish re-arms this if the body turns out empty or the write is refused.
+    setPublishing(true);
     if (saveTimer.current) clearTimeout(saveTimer.current);
     // The flush round-trips to the RichEditor WebView, which can (a) call back with an EMPTY body
     // if the bridge is mid-race, or (b) never call back at all. Either would silently drop the post
@@ -544,22 +603,6 @@ export function ComposerScreen({
     } else {
       finish(content);
     }
-  };
-
-  const resetToFresh = (): void => {
-    // Cancel any pending autosave before swapping the map (else it reassembles against an empty map).
-    if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
-    mediaRefs.current = new MediaRefs(); // drop the previous post's media map
-    setTitle('');
-    setContent('');
-    setTags([]);
-    setTagDraft('');
-    setLabel(undefined);
-    setCwMode(false);
-    setCwText('');
-    setPublishPhase('idle');
-    draftId.current = newDraftId();
-    goToStep(1);
   };
 
   const saveDraftNow = (): void => {
@@ -598,7 +641,7 @@ export function ComposerScreen({
   };
 
   const titleDir = paragraphAlign(title);
-  const rightEnabled = step === 1 ? write.ok && media.ok : details.ok && publishPhase === 'idle';
+  const rightEnabled = step === 1 ? write.ok && media.ok : details.ok && !publishing;
 
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={step === 1 ? handleCancel : handleBack}>
@@ -901,36 +944,10 @@ export function ComposerScreen({
           </Animated.View>
         </View>
 
-        {/* ── Publish result overlay: Posting… → Posted ── */}
-        {publishPhase !== 'idle' && (
-          <View style={s.resultOverlay}>
-            {publishPhase === 'posting' ? (
-              <View style={s.resultCard}>
-                <Text style={s.resultSpinner}>◌</Text>
-                <Text style={s.resultPosting}>Posting to the community…</Text>
-              </View>
-            ) : (
-              <View style={s.resultCard}>
-                <Text style={s.resultCheck}>✓</Text>
-                <Text style={s.resultDone}>Posted</Text>
-                <Text style={s.resultSub}>Your post is live in the community feed.</Text>
-                <View style={s.recap}>
-                  <Text style={s.recapKind}>{postKind === 'article' ? 'ARTICLE' : 'NOTE'}</Text>
-                  {postKind === 'article' && !!title.trim() && (
-                    <Text style={s.recapTitle} numberOfLines={1}>{title.trim()}</Text>
-                  )}
-                  <Text style={s.recapSnippet} numberOfLines={2}>{previewText(content)}</Text>
-                </View>
-                <Pressable style={s.resultPrimary} onPress={onClose}>
-                  <Text style={s.resultPrimaryText}>View in feed</Text>
-                </Pressable>
-                <Pressable style={s.resultSecondary} onPress={resetToFresh}>
-                  <Text style={s.resultSecondaryText}>Write another</Text>
-                </Pressable>
-              </View>
-            )}
-          </View>
-        )}
+        {/* No publish overlay: publishing closes this screen immediately and the feed's durable send
+            indicator reports the real outcome. A "Posting…" spinner would only re-block the tap, and
+            a "Posted ✓" recap HERE would be a claim we can't back up — this screen never learns the
+            outcome. The confirmation is App.tsx's Toast, which does. See doPublish. */}
 
         {/* ── Inline voice recorder — the sent clip embeds as an atomic chip in the body. ── */}
         {allowVoice && (
@@ -1215,54 +1232,6 @@ const s = StyleSheet.create({
     fontSize: 14,
   },
 
-  // Publish result overlay
-  resultOverlay: {
-    ...StyleSheet.absoluteFillObject,
-    backgroundColor: 'rgba(10,10,11,0.92)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 24,
-  },
-  resultCard: {width: '100%', maxWidth: 340, alignItems: 'center'},
-  resultSpinner: {fontSize: 40, color: colors.accent},
-  resultPosting: {fontSize: 16, fontWeight: '600', color: colors.textPrimary, marginTop: 14},
-  resultCheck: {
-    fontSize: 30,
-    fontWeight: '700',
-    color: colors.onAccent,
-    width: 60,
-    height: 60,
-    lineHeight: 60,
-    textAlign: 'center',
-    borderRadius: 30,
-    overflow: 'hidden',
-    backgroundColor: colors.success,
-  },
-  resultDone: {fontSize: 22, fontWeight: '700', color: colors.textPrimary, marginTop: 16},
-  resultSub: {fontSize: 13.5, color: colors.textMuted, marginTop: 6, textAlign: 'center'},
-  recap: {
-    alignSelf: 'stretch',
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radius.lg,
-    backgroundColor: colors.surfaceAlt,
-    padding: 14,
-    marginTop: 20,
-    marginBottom: 20,
-  },
-  recapKind: {fontSize: 10, fontWeight: '800', letterSpacing: 0.9, color: colors.textMuted},
-  recapTitle: {fontSize: 15, fontWeight: '700', color: colors.textPrimary, marginTop: 5},
-  recapSnippet: {fontSize: 13, color: colors.textSecondary, marginTop: 4, lineHeight: 18},
-  resultPrimary: {
-    alignSelf: 'stretch',
-    backgroundColor: colors.accent,
-    borderRadius: radius.pill,
-    paddingVertical: 13,
-    alignItems: 'center',
-  },
-  resultPrimaryText: {fontSize: 15, fontWeight: '600', color: colors.onAccent},
-  resultSecondary: {alignSelf: 'stretch', paddingVertical: 13, alignItems: 'center', marginTop: 4},
-  resultSecondaryText: {fontSize: 15, fontWeight: '600', color: colors.accent},
 
   // Embed picker
   savedBack: {flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end'},

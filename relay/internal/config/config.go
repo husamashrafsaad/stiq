@@ -54,6 +54,18 @@ var DefaultAllowedKinds = []int{
 	// 9026 (read-meter unlock request) / 9027 (organizer-signed unlock response): the encrypted-content
 	// read-token mailbox pair, store-and-forward like the enroll/draw mailbox and PoW-gated in policy.
 	9026, 9027,
+	// 30351 (media blob): the base64 payload of ONE inline picture or voice clip, split out of the
+	// post body so it is fetched by id ON TAP instead of riding the feed firehose (bug round
+	// 2026-07-15 — inline media forced every member to download every picture/voice clip over Tor,
+	// tapped or not). Deliberately ONE generic kind, never picture/voice-specific: the relay learns
+	// "some media", never which. The blob carries NO tags — no back-reference to its post, no
+	// modality marker — and is signed by its own throwaway key, so (kind, pubkey, d="") is unique
+	// per blob and the addressable range's ReplaceEvent semantics can never collapse two blobs into
+	// one. It is intentionally NOT in the client's firehose kind set (contracts/index.ts's
+	// FETCH_ONLY_KINDS); a REQ by id is the only way it is ever served. Bytes are unchanged in
+	// aggregate — they merely moved out of the kind-1 body — so max_event_bytes (512KB, set by
+	// deploy/stiq-up.sh to clear a ~267KB voice note) already covers the largest blob.
+	30351,
 	9, 11, 12,
 	9000, 9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9009, 9021, 9022,
 	39000, 39001, 39002, 39003, 39004, 39005,

@@ -22,6 +22,7 @@ import {BlindSigner, BlindTokensExhausted} from '../blind/blindSigner';
 import {
   setActiveCommunityKey,
   decodeCommunityKey,
+  getActiveCommunityKey,
 } from '../blind/communityKey';
 import {
   clearStoredContentKeys,
@@ -44,7 +45,7 @@ import {setBytesPerToken} from '../blind/tokenCost';
 import {currentEpoch} from '../blind/protocol';
 import {detectDoubleSpends} from '../blind/doubleSpend';
 import {buildSpendWitness, parseSpendWitness, verifySpendWitness} from '../blind/spendWitness';
-import {FEED_STORE_READ_KINDS, FEED_KINDS, KIND_SPEND_WITNESS, KIND_VOICE_MESSAGE} from '../contracts';
+import {FEED_STORE_READ_KINDS, FEED_KINDS, KIND_SPEND_WITNESS, KIND_VOICE_MESSAGE, KIND_MEDIA_BLOB} from '../contracts';
 import {RealBlindRsa} from '../onboarding/blindrsaReal';
 import type {RelaySocket} from '../nostr/socket';
 import {
@@ -59,6 +60,7 @@ import {
   TRUST_RELAY_REJECT_CODES,
   COMPACTION_V2,
   COMMUNITY_SEEDED_BRIDGES,
+  SCOPED_CHANNEL_SYNC,
 } from '../config';
 import {sendJitterMs} from '../timing/sendJitter';
 import {parseRejection, isRetryable} from '../nostr/rejection';
@@ -135,8 +137,8 @@ import {BrowserSessionStore} from '../browser/browserSession';
 import type {ImageMeta} from '../nostr/imeta';
 import type {PostLabel} from '../feed/labels';
 import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
-import {buildChannelComment, buildPostComment, commentRootId, isStiqComment} from '../feed/comments';
-import {buildSubscriptionList, subscribedChannelIds} from '../channels/subscriptions';
+import {buildChannelComment, buildPostComment, commentParentAuthor, commentParentId, commentRootAuthor, commentRootId, isStiqComment} from '../feed/comments';
+import {buildSubscriptionList, subscribedChannelIds, channelSyncIds} from '../channels/subscriptions';
 import {buildBookmarkList, bookmarkedPostIds} from '../feed/bookmarks';
 import {DraftStore} from '../feed/drafts';
 import {
@@ -161,6 +163,7 @@ import {type EventRef} from '../feed/comments';
 import {
   createChannel as signChannelCreate,
   broadcastToChannel as signChannelMessage,
+  buildChannelMessage,
   buildChannelMessageEdit,
   buildChannelEdit,
   channelCoord,
@@ -305,6 +308,11 @@ import {
 } from '../feed/pictureRules';
 import {PictureAllowanceStore, picturesSpentThisPeriod, setPicturePeriodHours} from '../media/pictureAllowance';
 import {extractInlinePictures} from '../feed/picture';
+import {
+  buildMediaBlobEvent,
+  splitMediaBlobsIfEnabled,
+  type UnsignedMediaBlob,
+} from '../feed/mediaBlob';
 import {
   REASONS_D_TAG,
   DEFAULT_REASONS,
@@ -475,6 +483,18 @@ export interface AppRuntimeDeps {
   /** Close a group-scoped subscription opened by subscribeGroup. */
   unsubscribeGroup?: (groupId: string) => void;
   /**
+   * Open a CHANNEL-scoped relay subscription (NIP-53 kind-1311 chat, `#a` = the coordinate) while a
+   * channel view is active — the channel twin of {@link subscribeGroup}. Named `…ChannelChat`, not
+   * `subscribeChannel`, because this class already has a `subscribeChannel(channelId)` that means
+   * something entirely different: publish a NIP-51 Follow. This one touches the wire, not the list.
+   *
+   * Absent (the default, and always while config's SCOPED_CHANNEL_SYNC is OFF) → openChannel /
+   * closeChannel are no-ops, exactly as today: 1311 rides the firehose and needs no per-view sub.
+   */
+  subscribeChannelChat?: (channelId: string) => void;
+  /** Close a channel-scoped subscription opened by {@link subscribeChannelChat}. */
+  unsubscribeChannelChat?: (channelId: string) => void;
+  /**
    * Manual pull-to-refresh: re-run the relay's feed reconciliation now. Resolves when the round
    * completes (NIP-77 negentropy or the legacy feed REQ). Absent / disconnected → no-op.
    */
@@ -556,6 +576,19 @@ export interface AppSnapshot {
    * show "Queued — connecting…" instead of "Sending…" (M7).
    */
   sendQueuedOffline: ReadonlySet<string>;
+  /**
+   * Monotonic count of the user's own FEED POSTS the relay has CONFIRMED taking, this runtime
+   * instance. Increments in exactly one place — AppRuntime.confirmDelivery, on a genuine landing —
+   * and never for a 'failed'/'rejected'/still-in-flight write, never on a timer, never for any other
+   * kind of write (see AppRuntime.announceOnConfirm for why posts and nothing else).
+   *
+   * It exists so the UI can say "Posted" honestly. The composer cannot: it closes on the publish tap
+   * and deliberately does not wait for the write (waiting was the "publish tap hangs for seconds"
+   * bug), so the outcome arrives seconds later with the composer long gone. A CHANGE in this number
+   * is the only thing that fires App.tsx's Toast — which is why it must be a count of landings and
+   * nothing else.
+   */
+  postsDelivered: number;
   /** Active community's tag policy (organizer-defined). */
   tagPolicy: TagPolicy;
   /** Organizer-defined post labels (drives composer + feed chips). */
@@ -629,6 +662,20 @@ interface PendingWriteBase {
   cid: string | undefined;
   /** The active account/identity slot at compose time (undefined = pre-silo legacy identity). */
   slotId: string | undefined;
+  /**
+   * Ids of the media-blob events (kind 30351, feed/mediaBlob.ts) this write's body references, in
+   * body order — set by {@link AppRuntime.mintMediaBlobs} once `content` has been rewritten from
+   * inline base64 to blob references. Empty/absent for every write composed with LAZY_MEDIA_BLOBS off
+   * or carrying no media, which is what makes the whole blob path a no-op when the flag is off.
+   *
+   * IDS, not the blob Events themselves, keeping this queue JSON-clean (no Events) exactly as it was.
+   * The bytes live in the local event store, which is the right home and a safe one: a blob's kind
+   * falls in the addressable 30000-39999 range, so `isCacheExempt` already forbids BOTH the retention
+   * prune and the user-driven cache clear from touching it (nostr/cacheExempt.ts). So the pair
+   * (persisted intent, exempt store rows) rehydrates a token-exhausted picture post intact across a
+   * restart, and the two can't drift: a switch swaps the store and clears this queue together.
+   */
+  blobIds?: string[];
 }
 
 /** A durably-recoverable feed POST (kind-1 note or kind-30023 article). `type` is OPTIONAL so a queue
@@ -655,16 +702,60 @@ interface PendingPinnedWrite extends PendingWriteBase {
 }
 
 /**
- * A BLIND-signed feed write held for durable recovery: rendered as an optimistic placeholder, then
- * draw+signed; on a token drought it stays 'failed' (Retry) + persisted per-account and is re-signed
- * by drainPendingPosts on reconnect / draw / pull-refresh — so it survives an app restart and is never
- * lost. Only the blind writes (post / comment / pinned) queue here; locally-signed channel/group writes
- * can't exhaust tokens, so their durability is the outbox (persist + auto-retry) instead.
+ * A durably-recoverable CHANNEL broadcast (NIP-53 kind-1311 into `channelId`).
+ *
+ * The odd one out, deliberately: every other member of this union is BLIND-signed, while a broadcast
+ * is signed by the BOUND NPUB (see postToChannel) — the relay's GroupGuard gates 1311 on the author's
+ * role, so `blindContentKinds` excludes it on purpose. It queues here anyway because of its MEDIA:
+ * a broadcast's pictures/voice are minted into blind blob events (mintMediaBlobs), and that mint can
+ * draw tokens over Tor and exhaust the wallet even though the broadcast's own signature never can.
+ * So a broadcast needs exactly what a post needs — an instant placeholder in front of the draw, a
+ * 'failed' + Retry on a drought, and re-signing by drainPendingPosts — and gets it from the same
+ * pipeline rather than a second copy of it.
+ *
+ * Only reachable with LAZY_MEDIA_BLOBS on AND media in the body AND a blind community; a broadcast
+ * that mints nothing never queues here and takes postToChannel's original instant local sign+publish.
  */
-type PendingWrite = PendingPostWrite | PendingCommentWrite | PendingPinnedWrite;
+interface PendingChannelWrite extends PendingWriteBase {
+  type: 'channel';
+  /** The 30311 channel coordinate this broadcast is addressed to (`a` tag, root marker). */
+  channelId: string;
+}
+
+/**
+ * A write held for durable recovery: rendered as an optimistic placeholder, then signed; on a token
+ * drought it stays 'failed' (Retry) + persisted per-account and is re-signed by drainPendingPosts on
+ * reconnect / draw / pull-refresh — so it survives an app restart and is never lost.
+ *
+ * The BLIND writes (post / comment / pinned) queue here because their own signature spends a token.
+ * A CHANNEL broadcast queues here too, despite being bound-npub signed and therefore unable to
+ * exhaust tokens by itself: once LAZY_MEDIA_BLOBS is on its media rides blind blobs, so its MEDIA can
+ * (see PendingChannelWrite). Group writes and DMs still can't — neither mints blobs (see
+ * postToChannel's comment for why not) — so their durability remains the outbox (persist +
+ * auto-retry), exactly as before.
+ */
+type PendingWrite = PendingPostWrite | PendingCommentWrite | PendingPinnedWrite | PendingChannelWrite;
 
 /** Back-compat alias — existing references read `PendingCompose`; the type is now the PendingWrite union. */
 type PendingCompose = PendingWrite;
+
+/**
+ * Stand-in returned by mintMediaBlobs' DRY-RUN split pass, whose only job is to satisfy
+ * `splitMediaBlobs`' synchronous `signBlob` seam while we collect the payloads it hands us. The body
+ * that pass produces — the only thing this value can reach — is discarded; the real, individually
+ * signed blobs are written in a second pass. `id` is 64 hex purely so `encodeBlobTail`'s validation
+ * accepts it (it rejects a non-id, which would corrupt a body). Never stored, never signed, never
+ * published: its `sig` is empty and it is unreachable from any other code path.
+ */
+const MINT_PROBE_BLOB: Event = {
+  id: '0'.repeat(64),
+  pubkey: '',
+  sig: '',
+  kind: KIND_MEDIA_BLOB,
+  tags: [],
+  content: '',
+  created_at: 0,
+};
 
 export class AppRuntime {
   /**
@@ -717,6 +808,27 @@ export class AppRuntime {
    *  local resend timer and onRelayConnected's reconnect flush both re-publishing the same
    *  still-unsent event concurrently (see deliver()). */
   private readonly inFlightDeliveries = new Set<string>();
+  /**
+   * Event ids of the user's own FEED POSTS that are in flight and, IF THEY LAND, warrant an explicit
+   * "Posted" confirmation. Registered by signPendingWrite the moment a post's real event is
+   * published; consumed exactly once, by confirmDelivery. Registering is inert on its own — an id
+   * sitting here announces nothing; only a real confirmation acts on it.
+   *
+   * Only feed POSTS are registered, and that line is deliberate rather than incidental. A post is the
+   * one write whose composing surface is DESTROYED by publishing: ComposerScreen closes on the tap
+   * and never learns the outcome, and the resulting card can be scrolled or navigated away from long
+   * before the Tor blind draw settles. Every other write leaves the user looking at the thing they
+   * wrote with its own SendProgress attached — a comment in its thread, a broadcast on its
+   * BroadcastCard, a DM in its conversation — so a floating confirmation would only repeat, over the
+   * top of the user's own screen, what the card beside their thumb already says.
+   *
+   * Media BLOBS are never registered either, and must not be: a post's blobs land BEFORE the post
+   * does (deliver()'s dependsOn gate), so announcing a blob would announce a post that has not been
+   * sent yet — the precise "claims an outcome it doesn't have" failure this surface exists to avoid.
+   */
+  private readonly announceOnConfirm = new Set<string>();
+  /** Backing counter for AppSnapshot.postsDelivered. confirmDelivery is its ONLY writer. */
+  private _postsDelivered = 0;
   /**
    * Send status for the OPTIMISTIC compose PLACEHOLDER a post/comment/vote renders BEFORE the
    * (possibly seconds-long, Tor-bound) blind draw+sign resolves — keyed by the placeholder's temp
@@ -838,6 +950,19 @@ export class AppRuntime {
    * what makes a created/joined group appear and survive a restart. Loaded in init().
    */
   private joinedGroups = new Set<string>();
+  /**
+   * Channel coordinates whose view is CURRENTLY on screen and therefore holds a scoped kind-1311
+   * subscription (config's SCOPED_CHANNEL_SYNC). Deliberately NOT persisted and not a membership
+   * list — unlike {@link joinedGroups} this is pure view state, so it is rebuilt from scratch each
+   * run by openChannel/closeChannel.
+   *
+   * It exists for one reason: RelayClient.sendSubscribe() RESETS knownSubIds to the plan's subs on
+   * every (re)connect, dropping every scoped sub. Joined channels survive that automatically (the
+   * plan re-emits the standing `channels` sub), but an OPEN UNJOINED channel — the discovery case —
+   * would lose its subscription mid-read and never get it back. resubscribeChannels() re-opens it,
+   * exactly as resubscribeGroups() does for groups.
+   */
+  private openChannels = new Set<string>();
   /**
    * In-memory private-space E2E key cache for SYNCHRONOUS decrypt-on-read (the SecureStorage is
    * async, but getGroupMessages/getChannelMessages must return decrypted Events synchronously
@@ -2471,6 +2596,11 @@ export class AppRuntime {
     //    so without this the relay never re-streams our groups' 39002 member lists and they
     //    vanish from the UI after a reconnect/restart.
     this.resubscribeGroups();
+    // 3b. Re-open the scoped subscription for any channel view currently on screen. The plan's
+    //     standing `channels` sub already covers channels we're IN, but sendSubscribe() drops every
+    //     scoped sub on reconnect — so an open UNJOINED channel (opened from a profile / embed /
+    //     deep link) would go silent mid-read without this. No-op with SCOPED_CHANNEL_SYNC off.
+    this.resubscribeChannels();
 
     // 4. Negotiate the relay's advertised capabilities (NIP-11 + stiq-capabilities) ONCE per
     //    connect, so cross-process invariants (today the NIP-29 gate; later PoW/domain-sep/kinds)
@@ -2518,6 +2648,18 @@ export class AppRuntime {
   }
 
   /**
+   * Re-open the scoped kind-1311 subscription for every channel view currently on screen
+   * (idempotent). The channel mirror of {@link resubscribeGroups} — see {@link openChannels} for why
+   * the standing `channels` sub does not make this redundant. No-op when the dep isn't wired
+   * (SCOPED_CHANNEL_SYNC off).
+   */
+  private resubscribeChannels(): void {
+    for (const channelId of this.openChannels) {
+      this.deps.subscribeChannelChat?.(channelId);
+    }
+  }
+
+  /**
    * Remember a group and immediately open its scoped subscription, so its relay-emitted state
    * (39000-39003) flows into the cache and it appears in the group list right away. Persisted so
    * the subscription is re-opened on the next connect/restart.
@@ -2550,12 +2692,78 @@ export class AppRuntime {
    * relay in the background. The caller does not await relay delivery, so the UI never blocks
    * on Tor. Delivery status is tracked in the outbox for the "sending…/failed" indicator and
    * for retry on reconnect.
+   *
+   * `dependsOn` names outbox events that must LAND before this one is sent — today, the media blobs
+   * a post's body references (signPendingWrite). It changes only the WIRE order: the event is still
+   * stored and re-rendered here, instantly, so the optimistic UI is identical either way. Omitted (or
+   * empty) — every other write in this class — is byte-identical to before it existed.
    */
-  private async publishOptimistic(event: Event): Promise<void> {
+  private async publishOptimistic(event: Event, dependsOn?: readonly string[]): Promise<void> {
     this.deps.store.save(event); // optimistic; dedupes if the relay echoes it back
-    await this.outbox.add(event);
+    await this.outbox.add(event, dependsOn);
     this.emit();
     void this.deliver(event);
+  }
+
+  /**
+   * The events `eventId` is still waiting on before it may be sent (see OutboxEntry.dependsOn) —
+   * empty for every write that has none, which is every write but a blob-carrying post.
+   *
+   * An id the outbox no longer knows counts as LANDED, not as missing: the only way an entry leaves
+   * the queue is confirmDelivery's post-linger sweep (i.e. the relay took it) or an explicit
+   * cancel/removal, and dependencies are always added to the outbox BEFORE the event that names them
+   * — so "gone" here means "delivered and swept", never "never queued".
+   */
+  private blobsBlocking(eventId: string): Event[] {
+    const deps = this.outbox.dependenciesOf(eventId);
+    if (deps.length === 0) return [];
+    const statuses = this.outbox.statuses();
+    const out: Event[] = [];
+    for (const id of deps) {
+      const status = statuses.get(id);
+      // 'accepted' counts as landed: the relay's OK IS delivery (see deliver()), and 'confirmed'
+      // follows it immediately — waiting for the echo as well would strand the post whenever a
+      // back-dated blind post's echo never arrives, which is the exact bug confirmDelivery fixed.
+      if (status === undefined || status === 'accepted' || status === 'confirmed') continue;
+      const blob = this.outbox.eventFor(id);
+      if (blob) out.push(blob);
+    }
+    return out;
+  }
+
+  /**
+   * A dependency of some queued write just finished a delivery attempt — decide what that means for
+   * the writes waiting on it. Called at the end of every deliver(), so it sees the freshly-written
+   * status. No-op for the overwhelming majority of events, which nothing depends on.
+   *
+   * This is where "blob fails ⇒ post never sent, user retries" is actually enforced, and where the
+   * user is TOLD. A blob has no card of its own — it is an implementation detail of its post — so its
+   * outcome is reported ON the post, through the send indicator that is already there:
+   *   • every blob landed  → send the post now (the ring carries on to accepted/confirmed);
+   *   • blob 'rejected'    → the relay will never take it, so the post must never go: mark the POST
+   *                          rejected, carrying the relay's own reason, giving the user the normal
+   *                          red "couldn't send" + Retry/Cancel (Retry re-drives blob then post);
+   *   • blob 'failed'      → ambiguous/timed out: mark the post failed too, so it shows Retry AND is
+   *                          re-driven with its blob by the next reconnect (unsent() covers both);
+   *   • blob queued offline→ mirror "Queued — connecting…" onto the post, which is the literal truth.
+   * A post whose blob is merely still in flight keeps the plain 'sending' ring it already had.
+   */
+  private async advanceBlobDependents(dependencyId: string): Promise<void> {
+    const dependents = this.outbox.dependentsOf(dependencyId);
+    if (dependents.length === 0) return;
+    const status = this.outbox.statuses().get(dependencyId);
+    for (const dependent of dependents) {
+      if (status === 'rejected') {
+        await this.outbox.markRejected(dependent.id, this.outbox.reasons().get(dependencyId));
+      } else if (status === 'failed') {
+        await this.outbox.markFailed(dependent.id);
+      } else if (this.blobsBlocking(dependent.id).length === 0) {
+        void this.deliver(dependent);
+      } else if (this.outbox.queuedOfflineIds().has(dependencyId)) {
+        await this.outbox.markSending(dependent.id, true);
+      }
+    }
+    this.emit();
   }
 
   /**
@@ -2619,6 +2827,24 @@ export class AppRuntime {
     // clobbered outbox status from whichever call's result lands second). Whichever call gets
     // here first "owns" this delivery; the other is a harmless no-op.
     if (this.inFlightDeliveries.has(event.id)) return;
+    // Blob-before-post ordering gate. A post whose body references media blobs must not be SENT until
+    // every one of those blobs has landed at the relay — otherwise a half-fail leaves readers with a
+    // post whose picture does not exist, permanently and unfixably. Ordering the SIGN step closed the
+    // other direction (a body can never reference a blob that failed to sign, see mediaBlob.ts);
+    // delivery is the separate, retrying half, and this is where it is closed.
+    //
+    // Returning here is not a failure and loses nothing: the post stays queued in the outbox exactly
+    // as it was ('sending' — which is the truth: it has not been sent), and it is re-driven the moment
+    // its last blob lands (advanceBlobDependents) or by the next reconnect flush. We kick the blobs on
+    // the way out so a post arriving here first — a reconnect flush walks unsent() in queue order —
+    // still gets its blobs moving rather than waiting on a timer. No dependencies (every write but a
+    // blob-carrying post, and every write at all with LAZY_MEDIA_BLOBS off) ⇒ this is a Map lookup
+    // returning empty, and deliver() proceeds byte-identically to before.
+    const blocking = this.blobsBlocking(event.id);
+    if (blocking.length > 0) {
+      for (const blob of blocking) void this.deliver(blob);
+      return;
+    }
     this.inFlightDeliveries.add(event.id);
     try {
       // Timing-correlation defense (T15): defer only the wire send by a small bounded random delay;
@@ -2691,13 +2917,29 @@ export class AppRuntime {
     } finally {
       this.inFlightDeliveries.delete(event.id);
     }
+    // This attempt's outcome may be what a blob-carrying post has been waiting on (or the news that
+    // it will never land). No-op unless something actually depends on this event.
+    await this.advanceBlobDependents(event.id);
     this.emit();
   }
 
-  /** Mark an event fully delivered (5/5), then remove it so the ring fills and disappears. */
+  /**
+   * Mark an event fully delivered (5/5), then remove it so the ring fills and disappears. Reached
+   * from exactly two places, both of which mean the relay HAS the event: deliver()'s `accepted` OK
+   * branch, and markEchoed() (the relay handed the event back to us). A 'failed' or 'rejected' write
+   * never arrives here — which is what makes this the right, and only, place to count a landing.
+   */
   private async confirmDelivery(eventId: string): Promise<void> {
     this.clearResendTimer(eventId); // delivered — no need to wait for the pending resend to no-op
     await this.outbox.markConfirmed(eventId);
+    // The ONLY writer of postsDelivered, i.e. the only origin of a "Posted" confirmation anywhere in
+    // the app. Gated on the outbox ACTUALLY recording this id as confirmed rather than merely on
+    // reaching this line: markConfirmed is a silent no-op for an id the outbox no longer holds, which
+    // is exactly what a community/account switch mid-delivery produces (reload() drops the queue).
+    // Announcing there would tell the user a post landed in a community they have already left.
+    if (this.outbox.statuses().get(eventId) === 'confirmed' && this.announceOnConfirm.delete(eventId)) {
+      this._postsDelivered++;
+    }
     this.emit();
     const timer = setTimeout(() => {
       this.confirmTimers.delete(timer);
@@ -2744,6 +2986,11 @@ export class AppRuntime {
   /** Cancel a still-unsent (e.g. failed) write: stop retrying it and drop the local copy. */
   async cancelSend(eventId: string): Promise<void> {
     this.clearResendTimer(eventId); // stop any pending local backoff resend for the cancelled send
+    // Give up the pending "Posted" confirmation too: the user has said they don't want this post, so
+    // a late in-flight ack must not congratulate them on it. (confirmDelivery's outbox guard already
+    // covers the removal below; this makes the intent explicit and keeps the set from accumulating
+    // ids that can never be consumed.)
+    this.announceOnConfirm.delete(eventId);
     if (this.awaitingSign.has(eventId)) {
       // A compose PLACEHOLDER (never signed / never in the outbox): drop it + its recovery-queue entry.
       this.discardPlaceholder(eventId);
@@ -3045,6 +3292,7 @@ export class AppRuntime {
       sendStatus: this.sendStatusSnapshot(), // outbox + optimistic compose placeholders
       sendReasons: this.outbox.reasons(),
       sendQueuedOffline: this.outbox.queuedOfflineIds(),
+      postsDelivered: this._postsDelivered,
       tagPolicy: this.tagPolicy,
       labels: this.labels,
       postRules: this.postRules,
@@ -3094,6 +3342,7 @@ export class AppRuntime {
       sendStatus: this.sendStatusSnapshot(), // outbox + optimistic compose placeholders
       sendReasons: this.outbox.reasons(),
       sendQueuedOffline: this.outbox.queuedOfflineIds(),
+      postsDelivered: this._postsDelivered,
       tagPolicy: this.tagPolicy,
       labels: this.labels,
       postRules: this.postRules,
@@ -3486,6 +3735,13 @@ export class AppRuntime {
       Kind.Comment, Kind.GiftWrap, Kind.LiveChat, Kind.LiveActivity,
       // Posts source: the feed post kinds + reports (moderation drops a hidden post's row).
       Kind.Post, Kind.Article, Kind.Poll, KIND_VOICE_MESSAGE, Kind.Report,
+      // SCOPED_CHANNEL_SYNC only: the channel rows below are scoped by channelSyncSet(), which reads
+      // the member's NIP-51 kind-10009 follow list — so following/unfollowing a channel now CHANGES
+      // this list's contents. Without 10009 in the key the cache would keep serving the pre-Follow
+      // rows until some unrelated kind happened to bump. Added conditionally because with the flag
+      // off the derivation does not read 10009 at all, and widening the key would invalidate this
+      // cache on every Follow for no change in output.
+      ...(SCOPED_CHANNEL_SYNC ? [Kind.ChannelSubscriptions] : []),
     ]);
     const identityVersion = this._identityVersion;
     const prefsVersion = this._prefsVersion;
@@ -3516,26 +3772,41 @@ export class AppRuntime {
 
     const items: NotifItem[] = [];
 
-    // Replies to my posts. NIP-22 uppercase 'P' tag = root event's author pubkey (mirrors the
-    // gate in handleIncomingEvent's live notifyComment call). Honor the legacy all-comments mute the
-    // push path checks (allCommentsMuteId) so a muted source doesn't keep listing + lighting the bell.
+    // Replies to my posts — BOTH comment representations (NIP-22 conflict resolution, see
+    // feed/comments.ts): kind-1111 comments (any non-note root) and hybrid kind-1 'stiq-comment'
+    // notes (root is a plain post — the majority case). Mirrors thread.ts's buildThread union: query
+    // the Post bucket once and partition in a single pass instead of a separate .filter call.
+    // The "is this for me" gate mirrors handleIncomingEvent's live notifyComment call: notify when I
+    // authored the thread ROOT (someone replied to my post) OR the immediate PARENT (someone replied
+    // to MY comment, even inside someone else's thread). A single event is visited once in this loop,
+    // so root===me && parent===me (a reply to my comment on my own post) still yields exactly one row.
+    // Honor the legacy all-comments mute the push path checks (allCommentsMuteId) so a muted source
+    // doesn't keep listing + lighting the bell.
     const commentsMuted = isSourceMutedSync(allCommentsMuteId);
-    for (const ev of this.deps.store.query({kinds: [Kind.Comment]})) {
+    const kind1Posts = this.deps.store.query({kinds: [Kind.Post]});
+    const stiqComments: Event[] = [];
+    for (const ev of kind1Posts) {
+      if (isStiqComment(ev)) stiqComments.push(ev);
+    }
+    const replyEvents = [...this.deps.store.query({kinds: [Kind.Comment]}), ...stiqComments];
+    for (const ev of replyEvents) {
       if (commentsMuted) break;
-      const rootAuthorPubkey = ev.tags.find(t => t[0] === 'P')?.[1];
-      if (rootAuthorPubkey !== this.myPubkey) continue;
-      if (ev.pubkey === this.myPubkey) continue; // my own reply to my own post — never notify me
+      const rootAuthorPubkey = commentRootAuthor(ev);
+      const parentAuthorPubkey = commentParentAuthor(ev);
+      if (rootAuthorPubkey !== this.myPubkey && parentAuthorPubkey !== this.myPubkey) continue;
+      if (ev.pubkey === this.myPubkey) continue; // my own reply to my own comment/post — never notify me
 
-      const rootId = ev.tags.find(t => t[0] === 'E')?.[1];
+      const rootId = commentRootId(ev);
       if (!rootId) continue;
       const rootItem = this.feedItemFor(rootId);
       const postType = rootItem ? this.postTypeOfFeedItem(rootItem) : undefined;
       const desc: NotifDescriptor = {kind: 'reply', postType};
       if (!isNotifAllowed(prefs, desc)) continue;
       const name = this.displayNames.nameFor(ev.pubkey);
-      // NIP-22 lowercase 'e' = immediate parent. When that parent is my own comment, the reply
-      // targets my comment, not the post itself — phrase it per the design's copy table.
-      const parentId = ev.tags.find(t => t[0] === 'e')?.[1];
+      // Immediate parent, across both forms (commentParentId handles NIP-22 lowercase 'e' and the
+      // hybrid form's reply/root markers). When that parent is my own comment, the reply targets my
+      // comment, not the post itself — phrase it per the design's copy table.
+      const parentId = commentParentId(ev);
       const parent = parentId && parentId !== rootId ? this.deps.store.getById(parentId) : null;
       const action =
         parent && parent.pubkey === this.myPubkey ? 'replied to your comment on' : 'commented on your post';
@@ -3578,12 +3849,29 @@ export class AppRuntime {
       });
     }
 
-    // Channel broadcasts — latest per known channel (joined AND merely-accessible; NIP-53 channels
-    // are open per the firehose design, so "accessible" already means "in listChannels()"). One
-    // pass over Kind.LiveChat, bucketed by the channel's `a` coordinate, mirrors _buildChannels()'s
-    // latest-by-coordinate style rather than re-querying the store once per channel.
+    // Channel broadcasts — the latest per channel. One pass over Kind.LiveChat, bucketed by the
+    // channel's `a` coordinate, mirrors _buildChannels()'s latest-by-coordinate style rather than
+    // re-querying the store once per channel.
+    //
+    // SCOPED_CHANNEL_SYNC narrows this from "every known channel" to "channels the member is a part
+    // of", and BOTH halves of that are load-bearing:
+    //   • Non-joined channels stop raising rows. Their messages no longer stream (that is the whole
+    //     point of the scoping), so leaving the loop broad would just mean rows that silently stop
+    //     appearing. This is the intended behaviour and matches the ask — a channel you never joined
+    //     should not be notifying you. Channels you ARE in still badge and notify exactly as before,
+    //     because the plan's standing `channels` sub keeps their messages arriving whether or not you
+    //     open them.
+    //   • DECOY channels must stay INERT. The scoped sub deliberately fetches a few channels the
+    //     member is NOT in, as cover traffic. Without this scoping those decoys would surface as real
+    //     notifications — the user would be pinged by a handful of arbitrary channels they never
+    //     joined, which is both nonsense UX and a tell. Cover traffic must be invisible above the
+    //     wire, exactly like the DM sub's decoy gift wraps (which simply fail to decrypt) and the
+    //     self-list sub's decoy lists (which every consumer reads back filtered to `authors:[me]`).
+    // Flag off: channelSyncSet() is unused and the loop stays over every known channel, as today.
     const channels = this.listChannels();
-    const channelIds = new Set(channels.map(ch => ch.id));
+    const channelIds = new Set(
+      SCOPED_CHANNEL_SYNC ? this.channelSyncSet() : channels.map(ch => ch.id),
+    );
     const latestByChannel = new Map<string, Event>();
     for (const ev of this.deps.store.query({kinds: [Kind.LiveChat]})) {
       const cid = ev.tags.find(t => t[0] === 'a')?.[1];
@@ -4301,6 +4589,13 @@ export class AppRuntime {
     // Never sourced from the relay.
     const localName = pubkey === myPubkey ? this.displayNames.getMyName() : this.displayNames.nameFor(pubkey);
     const gradient = this.gradientFor(pubkey);
+    // Self only: has our own name definitively lost the longest-held-wins arbitration? getMyName
+    // (above) renders our name to US unconditionally, so without this the ONE person affected is
+    // the only one who can't see it. Everyone else needs no such flag — nameFor() already withholds
+    // a name its holder doesn't own, so a losing claimant simply renders as a bare npub. Recomputed
+    // whenever `identityVersion` bumps (learnNameFromContent / setMyDisplayName), which is exactly
+    // when the phonebook could have changed the answer — so the memo key above already covers it.
+    const nameConflict = pubkey === myPubkey ? this.displayNames.nameConflict(pubkey) : undefined;
     // Posts + idea count (#8): resolved from the feed, not buildProfile's raw store query — a blind
     // post's real author lives in its encrypted attribution, not event.pubkey. Reuses the SAME
     // moderation path every other view renders through (visibleFeed), not a second, subtly
@@ -4311,7 +4606,8 @@ export class AppRuntime {
     );
     const ideaCount = this.ideaCountFor(pubkey);
     const overlaid = {...profile, posts, ideaCount, ...(localName ? {name: localName} : {})};
-    const result = gradient ? {...overlaid, gradient} : overlaid;
+    const withGradient = gradient ? {...overlaid, gradient} : overlaid;
+    const result = nameConflict ? {...withGradient, nameConflict} : withGradient;
 
     if (feedVer !== undefined) {
       this._profileCache.set(pubkey, {feedVer, moderatorsKey, myPubkey, autoKey, identityVersion, mutedVer, profile: result});
@@ -4624,12 +4920,20 @@ export class AppRuntime {
     return this.subscribedChannelSet().includes(channelId);
   }
 
-  /** Subscribe to a channel: republish the NIP-51 list with the channel added. */
+  /**
+   * Subscribe to a channel: republish the NIP-51 list with the channel added.
+   *
+   * Also opens the channel's scoped kind-1311 subscription right away (SCOPED_CHANNEL_SYNC; a no-op
+   * with the flag off). The plan's standing `channels` sub is only rebuilt on the next relay
+   * (re)connect, so without this a member who follows a channel would see nothing new in it until
+   * they reconnected. Same reasoning as trackGroup's immediate subscribeGroup for NIP-29.
+   */
   async subscribeChannel(channelId: string): Promise<void> {
     if (!this.identity) return;
     const current = new Set(subscribedChannelIds(this.deps.store, this.myPubkey));
     if (current.has(channelId)) return;
     current.add(channelId);
+    this.deps.subscribeChannelChat?.(channelId);
     const event = await this.identity.sign(buildSubscriptionList([...current]));
     await this.publishOptimistic(event);
   }
@@ -4688,15 +4992,64 @@ export class AppRuntime {
     return d ? channelCoord(event.pubkey, d) : null;
   }
 
-  /** Broadcast a message into a channel you own. */
+  /**
+   * Broadcast a message into a channel you own.
+   *
+   * ## Why this has two paths (LAZY_MEDIA_BLOBS)
+   *
+   * A broadcast is signed by the BOUND NPUB — locally, in microseconds, no network — so it has always
+   * been able to sign-then-publish inline and appear instantly. That is the path below, and it is
+   * still the path for every broadcast that carries no media to split (which, with the flag off, is
+   * every broadcast that has ever existed): byte-identical, not a wrapper around something new.
+   *
+   * A broadcast whose media WILL be blobbed is a different animal. Minting draws blind tokens over
+   * Tor, which takes seconds, so signing first would leave the channel visibly empty after the send —
+   * the draft is already cleared (ChannelView.sendText clears it synchronously, without awaiting this
+   * promise), so the message would look lost rather than slow. That case therefore routes through the
+   * shared durable pipeline — placeholder first, then mint + sign + publish-with-dependsOn — which is
+   * the same code the feed post path runs, not a copy of it.
+   *
+   * The split itself is decided in ONE place (mintMediaBlobs); `mintsMediaBlobs` only asks it, up
+   * front, which of these two shapes this send has.
+   */
   async postToChannel(channelId: string, content: string): Promise<void> {
     if (!this.identity) {
       return;
+    }
+    if (this.mintsMediaBlobs(content)) {
+      return this.postToChannelWithBlobs(channelId, content);
     }
     // Carry the broadcaster's relay-blind identity (name + gradient) inside the message, like posts.
     const event = await signChannelMessage(this.identity, channelId, this.withMyName(content));
     await this.publishOptimistic(event);
     this.accountPictures(content);
+  }
+
+  /**
+   * postToChannel's durable path, for a broadcast whose media is being split out into blob events.
+   *
+   * Everything here is deliberately delegation: the placeholder makes the broadcast appear instantly
+   * (the send tap returns at the first await inside signPendingWrite), and signPendingWrite then does
+   * the whole job — mint the blobs off the foreground, silo-guard the (community, account) across the
+   * draw, sign the 1311 with the bound npub, queue the blobs BEFORE the broadcast and gate the
+   * broadcast's delivery on theirs, meter the picture allowance off the rewritten body, and keep the
+   * write durable + retryable if the wallet is dry. A broadcast gets each of those for the same reason
+   * a post does, which is precisely why it should not have its own version of any of them.
+   */
+  private async postToChannelWithBlobs(channelId: string, content: string): Promise<void> {
+    const intent: PendingChannelWrite = {
+      type: 'channel',
+      id: this.localComposeId(),
+      channelId,
+      content,
+      cid: this.activeCid,
+      slotId: this.activeSlotId,
+    };
+    // NO recordOwnPostOrder: that key only feeds buildFeed's sortAt, to undo the bucket-fuzzed
+    // created_at a BLIND post gets. A broadcast's created_at is unfuzzed and channelMessages sorts on
+    // it directly, so a broadcast has nothing to correct for.
+    this.renderPlaceholder(intent.id, this.unsignedForPending(intent));
+    await this.signPendingWrite(intent);
   }
 
   /** Author edit of one of your broadcasts — position-preserving (folds over the original). */
@@ -5335,6 +5688,50 @@ export class AppRuntime {
   /** Close a group's scoped subscription. */
   closeGroup(groupId: string): void {
     this.deps.unsubscribeGroup?.(groupId);
+  }
+
+  /**
+   * Open a channel's scoped kind-1311 subscription while its view is on screen — the channel mirror
+   * of {@link openGroup} (bug 8; config's SCOPED_CHANNEL_SYNC gates the dep, so this is a no-op with
+   * the flag off).
+   *
+   * This is what keeps DISCOVERY working once 1311 leaves the firehose. The standing `channels` sub
+   * only carries channels the member is already IN, so a channel reached from a member's profile, a
+   * `stiq:space:` embed, or a deep link is not covered by it — without this its view would open
+   * permanently empty and the Follow button would sit above a blank page. It also gives an opened
+   * channel a proper history page rather than whatever slice of the standing sub's shared `limit`
+   * happened to land on it.
+   */
+  openChannel(channelId: string): void {
+    this.openChannels.add(channelId);
+    this.deps.subscribeChannelChat?.(channelId);
+  }
+
+  /** Close a channel's scoped subscription. Mirror of {@link closeGroup}. */
+  closeChannel(channelId: string): void {
+    this.openChannels.delete(channelId);
+    this.deps.unsubscribeChannelChat?.(channelId);
+  }
+
+  /**
+   * The channel coordinates the member is a part of — followed, owned, or administered. The REAL
+   * values the plan's scoped `channels` sub hides inside its decoy cover set; wired into
+   * createFeedAndDmPlan as `getJoinedChannelIds` (App.tsx).
+   *
+   * NOT {@link subscribedChannelSet}: that answers "does the UI show Following?" and must not treat
+   * an admin as a follower. See channels/subscriptions.ts's channelSyncIds for the full split.
+   */
+  channelSyncSet(): string[] {
+    return channelSyncIds(this.deps.store, this.myPubkey, this.listChannels());
+  }
+
+  /**
+   * Every channel coordinate this device knows exists (from the cached kind-30311 definitions, which
+   * stay on the firehose). The DECOY CANDIDATE universe for the scoped `channels` sub; wired into
+   * createFeedAndDmPlan as `getKnownChannelIds` (App.tsx).
+   */
+  knownChannelIds(): string[] {
+    return this.listChannels().map(ch => ch.id);
   }
 
   /**
@@ -6190,7 +6587,24 @@ export class AppRuntime {
     await this.loadWorkspaceState();
     // The unlock PIN is device-wide, not per-community. Only set it on the FIRST enrollment;
     // joining an ADDITIONAL community (add mode) must never reset the PIN the user already has.
-    if (!isAddMode) {
+    //
+    // `standardPin &&` guards the case where NO PIN was ever chosen. That is unreachable through the
+    // pre-2026-07-15 UI (the onboarding PIN step is mandatory on a first run, and add mode — the one
+    // caller that passes '' — is excluded by isAddMode), but it IS the normal first run once the PIN
+    // UI ships dark (PIN_LOCK_UI false, config.ts): onboarding skips the PIN step, so `standardPin`
+    // arrives ''. Without this guard `setPins('')` would seal the EMPTY STRING into the hardware
+    // keystore as this device's real unlock PIN — a credential the member never chose, which
+    // `verify('')` would then classify as 'standard'. Sealing nothing is both the truthful state and
+    // the recoverable one: `pins.isConfigured()` stays false, which is the signal a future
+    // re-enablement needs to tell "never had a PIN" (→ prompt to set one) from "has a PIN".
+    // Byte-identical when PIN_LOCK_UI is on: `standardPin` is then always a real 4-digit PIN.
+    //
+    // Knock-on, flag-off only: with no PIN sealed, `isAddMode` (derived from isConfigured() above)
+    // stays false, so a later join of a SECOND community also takes the `!isAddMode` branch below
+    // and calls autolock.unlock(). That is inert — with the PIN UI dark, pinEnabled is false and
+    // AutoLock's state gates nothing (see PIN_LOCK_UI). setPins stays skipped there either way,
+    // since add mode passes '' too.
+    if (!isAddMode && standardPin) {
       await this.pins.setPins(standardPin, duressPin);
     }
     // Persist the identity gradient chosen during onboarding (editable later from the profile). A
@@ -6830,7 +7244,13 @@ export class AppRuntime {
       const channelId = event.tags.find(t => t[0] === 'a')?.[1];
       if (channelId) {
         const ch = this.listChannels().find(c => c.id === channelId);
-        if (ch) {
+        // SCOPED_CHANNEL_SYNC: only a channel the member is actually a part of may raise a live push
+        // — the same rule deriveNotifications applies to the notification centre, and for the same
+        // two reasons. The sharper one here: under scoped sync this call site now ALSO sees the
+        // scoped sub's DECOY channels, so without this gate cover traffic would fire real system
+        // notifications for channels the member never joined. Flag off: unchanged, every known
+        // channel notifies.
+        if (ch && (!SCOPED_CHANNEL_SYNC || this.channelSyncSet().includes(channelId))) {
           // NIP-53 Live Activities are the only channels this call site sees — always 'public'.
           void notifyChannel(channelId, ch.name, 'public', event.created_at);
         }
@@ -6838,12 +7258,21 @@ export class AppRuntime {
       return;
     }
 
-    if (event.kind === Kind.Comment && this.myPubkey) {
-      // NIP-22 uppercase 'P' tag = root event's author pubkey. Exclude my own reply to my own post
-      // (event.pubkey === me) — a self-reply must never notify me.
-      const rootAuthorPubkey = event.tags.find(t => t[0] === 'P')?.[1];
-      if (rootAuthorPubkey === this.myPubkey && event.pubkey !== this.myPubkey) {
-        const rootId = event.tags.find(t => t[0] === 'E')?.[1];
+    // Both comment representations (NIP-22 conflict resolution, see feed/comments.ts): kind-1111
+    // comments (any non-note root) and hybrid kind-1 'stiq-comment' notes (root is a plain post —
+    // the majority case, since ordinary user posts are Kind.Post). Hybrid comments do NOT carry
+    // NIP-22 uppercase 'E'/'P' root tags — commentRootId()/commentRootAuthor() resolve the
+    // root id/author across both shapes instead of reading an 'E'/'P' tag directly.
+    // Notify when I authored the thread ROOT (reply to my post) OR the immediate PARENT (reply to my
+    // comment, even inside someone else's thread) — mirrors deriveNotifications' widened gate. A
+    // single `if` fires at most once per event, so root===me && parent===me still notifies exactly once.
+    if ((event.kind === Kind.Comment || (event.kind === Kind.Post && isStiqComment(event))) && this.myPubkey) {
+      // Exclude my own reply to my own post/comment (event.pubkey === me) — a self-reply must never notify me.
+      const rootAuthorPubkey = commentRootAuthor(event);
+      const parentAuthorPubkey = commentParentAuthor(event);
+      const isForMe = rootAuthorPubkey === this.myPubkey || parentAuthorPubkey === this.myPubkey;
+      if (isForMe && event.pubkey !== this.myPubkey) {
+        const rootId = commentRootId(event);
         if (rootId) {
           const rootItem = this.feedItemFor(rootId);
           const postType = rootItem ? this.postTypeOfFeedItem(rootItem) : undefined;
@@ -7115,18 +7544,31 @@ export class AppRuntime {
   /**
    * Validate + normalize one persisted recovery-queue entry into a typed PendingWrite, or null if it's
    * malformed. Defends the drain/rehydrate path against a corrupt blob: a `comment` intent must carry
-   * valid root + parent refs, a `pinned` intent a valid postRef; anything else (including a legacy
-   * entry with no `type`) is treated as a post. Never throws.
+   * valid root + parent refs, a `pinned` intent a valid postRef, a `channel` intent a channelId;
+   * anything else (including a legacy entry with no `type`) is treated as a post. Never throws.
+   *
+   * The post FALLTHROUGH is why every type needs its own branch here, and why a missing one would be
+   * worse than a crash: an unrecognised `type` is not rejected, it is silently rebuilt as a kind-1
+   * note. A `channel` intent with no branch would therefore recover from a restart by publishing the
+   * broadcast into the PUBLIC FEED — right body, right author, wrong surface, no error anywhere.
    */
   private coercePendingWrite(raw: unknown): PendingWrite | null {
     if (!raw || typeof raw !== 'object') return null;
     const it = raw as Record<string, unknown>;
     if (typeof it.id !== 'string' || typeof it.content !== 'string') return null;
+    // `blobIds` must survive a restart intact or a recovered picture post could publish while its
+    // blobs stay behind — so a non-array, or an array with a non-string in it, is rejected wholesale
+    // rather than silently narrowed to the entries that happened to parse.
+    const blobIds =
+      Array.isArray(it.blobIds) && it.blobIds.every(v => typeof v === 'string')
+        ? (it.blobIds as string[])
+        : undefined;
     const base = {
       id: it.id,
       content: it.content,
       cid: typeof it.cid === 'string' ? it.cid : undefined,
       slotId: typeof it.slotId === 'string' ? it.slotId : undefined,
+      ...(blobIds && blobIds.length > 0 ? {blobIds} : {}),
     };
     const asRef = (v: unknown): EventRef | null => {
       if (!v || typeof v !== 'object') return null;
@@ -7143,6 +7585,13 @@ export class AppRuntime {
     if (it.type === 'pinned') {
       const postRef = asRef(it.postRef);
       return postRef ? {...base, type: 'pinned', postRef} : null;
+    }
+    if (it.type === 'channel') {
+      // No channelId ⇒ unaddressable: reject rather than fall through to the post branch below,
+      // which would republish a broadcast as a feed post (see this method's doc).
+      return typeof it.channelId === 'string' && it.channelId
+        ? {...base, type: 'channel', channelId: it.channelId}
+        : null;
     }
     return {
       ...base,
@@ -7164,10 +7613,29 @@ export class AppRuntime {
     // failure/pull-refresh mid-draw lost the post (it lived only in an in-memory queue). Now:
     //   1) build the unsigned template (throws on empty content — reject before rendering anything),
     //   2) render a durable placeholder + 'sending' ring INSTANTLY,
-    //   3) draw+sign AFTER (awaited in this async body — onSubmit calls post() fire-and-forget, so the
-    //      foreground await never blocks the UI), then swap the placeholder for the real signed event
-    //      or fail durably (see signPendingWrite). The (cid, slotId) captured here is the silo
-    //      guard: a switch during the draw drops the write instead of leaking A's post into B.
+    //   3) draw+sign AFTER (awaited in this async body). This method's OWN returned promise therefore
+    //      still only settles once the whole draw settles — callers that want the true outcome (tests,
+    //      comment()/setPinnedComment()'s own callers) can still await it. The COMPOSER, however, does
+    //      NOT await this promise: App.tsx's onSubmit wrapper calls post() fire-and-forget (attaches
+    //      only a `.catch` for the Alert, per postFailureAlert) precisely so the multi-second draw
+    //      below never blocks the composer's "Posting…" overlay — the durable placeholder rendered
+    //      just below is already enough for the composer to close. (A prior version of this comment
+    //      claimed that fire-and-forget wiring existed here already, in App.tsx — it did not; App.tsx
+    //      used to `await` this promise and hold the composer hostage to the whole draw. That was the
+    //      "publish tap hangs for seconds" bug; the fix lives in App.tsx's onSubmit, not here.) The
+    //      (cid, slotId) captured here is the silo guard: a switch during the draw drops the write
+    //      instead of leaking A's post into B.
+    //
+    // `content` arrives fully reassembled (ComposerScreen.doPublish resolves its mediaRefs
+    // placeholders back to real base64 before calling onSubmit), so any inline picture/voice bytes
+    // are in hand HERE. Splitting them out into blob events (LAZY_MEDIA_BLOBS) nevertheless happens
+    // one level down, in signPendingWrite → mintMediaBlobs, and deliberately so: (a) it must run
+    // AFTER the placeholder below, or the author would wait on a Tor token draw to see their own
+    // post — the exact stall this round removed; and (b) signPendingWrite is also the RECOVERY entry
+    // point (drainPendingPosts), so putting it there means a post recovered after a restart splits
+    // by the same code as a fresh one instead of a second, drifting copy. The placeholder therefore
+    // renders from the INLINE body (instant, bytes already local) while the wire event references
+    // blobs — which is invisible to the author, whose blobs are saved locally at mint time.
     const body = this.withMyName(content);
     // A title makes it a NIP-23 long-form article (kind 30023); otherwise a plain kind-1 note.
     const unsigned = title
@@ -7193,26 +7661,58 @@ export class AppRuntime {
   }
 
   /**
-   * Draw+sign a queued blind write's placeholder `intent.id` (the blind draw over Tor happens HERE,
-   * after the optimistic render), then SWAP it for the real signed event — or, on a final token
-   * exhaustion, leave it 'failed' (Retry) and keep its intent queued for auto-recovery. Handles all
-   * three blind-write types (post / comment / pinned); ONLY the sign step differs per type (see
+   * Draw+sign a queued write's placeholder `intent.id` (the Tor-bound draw happens HERE, after the
+   * optimistic render), then SWAP it for the real signed event — or, on a final token exhaustion,
+   * leave it 'failed' (Retry) and keep its intent queued for auto-recovery. Handles all four write
+   * types (post / comment / pinned / channel broadcast); ONLY the sign step differs per type (see
    * signPendingEvent), everything else — silo guard, swap, publish, durable-on-failure — is shared.
+   * For a CHANNEL broadcast the draw is its media blobs' rather than its own (its 1311 is signed
+   * locally by the bound npub), so it reaches token exhaustion only through mintMediaBlobs — but from
+   * here on down that difference doesn't matter, which is the point of it queueing here.
    * feedSigner (its getter) already draws-and-retries once internally; a BlindTokensExhausted here
    * means that draw failed too (offline / per-epoch cap hit). RE-THROWS on final exhaustion — the
-   * composer's one-shot Alert (App.tsx) + the blindSilo.regression.test.ts contract depend on the
-   * caller (post/comment/setPinnedComment) rejecting.
+   * blindSilo.regression.test.ts contract depends on the caller (post/comment/setPinnedComment)
+   * rejecting. post()'s OWN promise still carries that rejection (unchanged) — what changed is that
+   * the COMPOSER stopped awaiting post()'s promise (see post()'s comment + App.tsx's onSubmit, which
+   * now calls post() fire-and-forget and routes a rejection to the one-shot Alert itself via
+   * postFailureAlert, instead of relying on the composer's `await` to surface it).
    *
    * MANDATORY SILO GUARD: `intent.cid`/`intent.slotId` were captured BEFORE the (seconds-long) draw.
    * If the active pair changed (a community/account switch happened mid-draw), DROP: never deliver
    * A's write into B (wrong attribution + a cross-silo identity link). This is the same invariant
-   * drainPendingPosts enforces; without it the reorder would REINTRODUCE a cross-account leak.
+   * drainPendingPosts enforces; without it the reorder would REINTRODUCE a cross-account leak. It is
+   * checked TWICE — once after minting this write's media blobs and once after signing the event —
+   * because minting draws tokens over Tor too, and A's picture bytes must no more land in B's store
+   * than A's post must land in B's feed.
+   *
+   * LAZY MEDIA BLOBS (ON since 2026-07-15): the body's inline media is split out into its own blob events
+   * first (mintMediaBlobs), and the post is then published with a DELIVERY DEPENDENCY on them
+   * (publishOptimistic's `dependsOn` → deliver()'s gate), so a post is never sent to the relay ahead
+   * of the picture it shows. Flag off ⇒ mintMediaBlobs is a no-op and `dependsOn` is empty, so this
+   * method behaves byte-identically to pre-2026-07-15 (the supported rollback).
    */
   private async signPendingWrite(intent: PendingWrite): Promise<void> {
     try {
+      // Split this body's inline media out into their own blob events BEFORE signing the post, so
+      // the post's body can reference blobs that provably exist. Byte-identical no-op with
+      // LAZY_MEDIA_BLOBS off (or no media in the body): `intent` is not touched and no blob is
+      // signed, so everything below runs on exactly the content it always did.
+      await this.mintMediaBlobs(intent);
+      // Silo guard, first of two — minting can DRAW blind tokens over Tor, which takes seconds, so a
+      // switch can land here just as easily as during the post's own draw below. Bail before signing
+      // the post rather than spending B's identity on A's write; the same guard body runs below.
+      if (intent.cid !== this.activeCid || intent.slotId !== this.activeSlotId) {
+        this.dropMintedBlobs(intent);
+        this.discardPlaceholder(intent.id);
+        this.removeRecoveryIntent(intent.id);
+        this.emit();
+        await this.persistPendingCompose();
+        return;
+      }
       const event = await this.signPendingEvent(intent);
       // Silo guard — re-check the captured (community, account) is still active after the draw.
       if (intent.cid !== this.activeCid || intent.slotId !== this.activeSlotId) {
+        this.dropMintedBlobs(intent); // never leave A's media bytes sitting in B's store
         // Switched away mid-draw: drop the write. clearComposePlaceholders already purged the
         // placeholder from A's (swapped-away) store; this remove is a no-op on the new store (belt-
         // and-braces). Never deliver `event` into the now-active account.
@@ -7222,6 +7722,10 @@ export class AppRuntime {
         await this.persistPendingCompose();
         return;
       }
+      // Resolve this write's blobs BEFORE anything is swapped or published, so the strict check
+      // inside mintedBlobs can still fail the write cleanly (nothing published, placeholder intact
+      // for the catch to drop). Empty for every write with no blobs — i.e. every write, flag off.
+      const mediaBlobs = this.mintedBlobs(intent);
       // Swap: drop the placeholder, then publish the REAL signed event (→ outbox + deliver). Keeping
       // publishOptimistic the LAST await preserves the deliver()-before-caller-continuation microtask
       // ordering the optimistic tests rely on.
@@ -7234,7 +7738,35 @@ export class AppRuntime {
         this._ownPostOrder.set(event.id, seq);
         this._ownPostOrder.delete(intent.id);
       }
-      await this.publishOptimistic(event);
+      // Queue this write's media blobs FIRST and make the post's delivery DEPEND on theirs (see
+      // publishOptimistic's `dependsOn` + deliver()'s gate): the post is not sent to the relay until
+      // every blob it references has landed there, so a reader can never meet a post whose picture
+      // does not exist. Both rounds are optimistic — the blobs are already in the local store, so the
+      // author's own picture renders instantly off `peek()` with no fetch — and both ride the SAME
+      // durable outbox, so a crash between them recovers exactly as a plain post does.
+      // No-op with LAZY_MEDIA_BLOBS off: `blobIds` is empty, `mintedBlobs` is [], and
+      // `publishOptimistic(event, [])` is byte-identical to `publishOptimistic(event)`.
+      for (const blob of mediaBlobs) {
+        await this.publishOptimistic(blob);
+      }
+      // Mark this post as worth confirming out loud if it lands (see announceOnConfirm). The blob
+      // loop above deliberately registers NOTHING — a blob is not the post, and it lands first.
+      //
+      // Registered BEFORE publishing rather than after — deliberately, though not observably.
+      // publishOptimistic fires deliver() off unawaited and confirmDelivery only announces ids it
+      // already knows, so a confirmation arriving before this line would be dropped in silence. That
+      // cannot happen today: deliver() yields twice (applySendJitter, then the publish itself) before
+      // it can confirm, so this function always resumes first — a mutant swapping these two lines
+      // passes the whole suite. But that is an accident of the call graph, not a contract anything
+      // defends, and it would change silently. Registering first costs nothing and doesn't rely on it.
+      if ((intent.type ?? 'post') === 'post') this.announceOnConfirm.add(event.id);
+      // Every blob is now IN the outbox, which is what makes deliver()'s "an id the outbox no longer
+      // knows was delivered and swept" rule sound for this post's dependencies.
+      await this.publishOptimistic(event, intent.blobIds);
+      // Meter the picture allowance off the (possibly blob-rewritten) body. Unchanged either way:
+      // a blob reference carries its payload's real size in the token's `w=` field, so
+      // extractInlinePictures' weightBytes reports the SAME bytes it reported when they rode inline
+      // (see feed/mediaBlob.ts payloadWeightBytes — the whole reason `w=` exists).
       this.accountPictures(intent.content);
       await this.persistPendingCompose();
     } catch (e) {
@@ -7249,7 +7781,9 @@ export class AppRuntime {
         await this.persistPendingCompose();
       } else {
         // Any OTHER error (empty content, community-key mismatch, …) is not a token issue: drop the
-        // optimistic placeholder and propagate exactly as before.
+        // optimistic placeholder and propagate exactly as before. Any blob minted before the throw
+        // goes with it — nothing will ever reference it now, and none of them were published.
+        this.dropMintedBlobs(intent);
         this.discardPlaceholder(intent.id);
         this.removeRecoveryIntent(intent.id);
         this.emit();
@@ -7260,10 +7794,18 @@ export class AppRuntime {
   }
 
   /**
-   * Draw+sign the real event for a queued blind write, per its type. A POST goes through the blind
-   * publish assembly (throwaway-attributed, fuzzed created_at); a COMMENT / PINNED comment is
-   * attributable and signed via feedSigner over the same unsigned template the placeholder was built
-   * from (see unsignedForPending). This is the ONLY per-type branch in the pending-write pipeline.
+   * Draw+sign the real event for a queued write, per its type. A POST goes through the blind publish
+   * assembly (throwaway-attributed, fuzzed created_at); a COMMENT / PINNED comment is attributable and
+   * signed via feedSigner over the same unsigned template the placeholder was built from (see
+   * unsignedForPending). This is the ONLY per-type branch in the pending-write pipeline.
+   *
+   * A CHANNEL broadcast is the one member signed by the BOUND NPUB rather than feedSigner, and that is
+   * not an oversight to tidy up later: the relay's GroupGuard authorises a 1311 by its author's role in
+   * the channel, and handleBlindPost REJECTS a token-bearing 1311 outright ("not permitted on the
+   * blind-post token path") precisely so nobody can launder a broadcast past those role checks behind a
+   * throwaway key. Signing it blind would make every broadcast unpublishable. Its MEDIA still splits
+   * into blind blobs — those are kind-30351 events with their own signer, decided in mintMediaBlobs and
+   * wholly independent of what signs the body that references them.
    */
   private signPendingEvent(intent: PendingWrite): Promise<Event> {
     if (intent.type === 'comment') {
@@ -7272,17 +7814,213 @@ export class AppRuntime {
     if (intent.type === 'pinned') {
       return this.feedSigner.sign(buildPinnedComment(intent.content, intent.postRef));
     }
+    if (intent.type === 'channel') {
+      return this.identity!.sign(this.unsignedForPending(intent));
+    }
     const body = this.withMyName(intent.content);
     return intent.title
       ? publishArticle(this.feedSigner, intent.title, body, intent.tags, undefined, intent.label)
       : publishPost(this.feedSigner, body, intent.tags, this.mediaForContent(intent.content), intent.contentWarning, intent.label);
   }
 
+  // ── lazy media blobs: publish-side split (gated on LAZY_MEDIA_BLOBS; ON since 2026-07-15) ──────
+
+  /**
+   * The payloads {@link mintMediaBlobs} would move out of `content`, in body order — a DRY RUN that
+   * signs, stores and publishes nothing.
+   *
+   * It collects them through mediaBlob's ONE token grammar: re-deriving that grammar here with a
+   * second regex is exactly the divergent re-implementation this codebase keeps re-learning, so
+   * instead we run the real splitter with a throwaway signer and discard the body it produces. Cheap
+   * next to the Tor draw the real mint then does, and it is what lets the split stay ASYNC (the blind
+   * draw is) behind splitMediaBlobs' synchronous `signBlob` seam.
+   *
+   * Empty — without even running the regex — whenever LAZY_MEDIA_BLOBS is off, since
+   * splitMediaBlobsIfEnabled short-circuits before touching the body. That is what keeps this free on
+   * the send tap for every caller in the flag-off build.
+   */
+  private blobPayloadsFor(content: string): string[] {
+    const payloads: string[] = [];
+    splitMediaBlobsIfEnabled(content, (blob: UnsignedMediaBlob) => {
+      payloads.push(blob.content);
+      return MINT_PROBE_BLOB;
+    });
+    return payloads;
+  }
+
+  /**
+   * Whether this community can mint blobs AT ALL — i.e. whether the blind signer is live. Only it
+   * mints the fresh throwaway key per event that an addressable, tagless kind-30351 blob must have to
+   * avoid silently replacing its siblings; see {@link mintMediaBlobs}. False ⇒ media stays inline.
+   */
+  private get canMintMediaBlobs(): boolean {
+    return !!this.contentSigner && !!getActiveCommunityKey();
+  }
+
+  /**
+   * Whether {@link mintMediaBlobs} would ACTUALLY mint blobs for `content` — the same two conditions
+   * the mint itself checks, in the same order, read from the same helpers.
+   *
+   * This exists so a caller can know, BEFORE it commits to a code path, whether this write is about to
+   * go to Tor. postToChannel is the one caller: a broadcast that mints nothing is signed locally in
+   * microseconds and needs no placeholder, while one that mints must render a placeholder first or the
+   * message would simply be absent from the channel for the length of a token draw. Sharing the
+   * predicate (rather than re-testing "does the body look like it has a picture?") is what keeps that
+   * decision from ever disagreeing with what the mint then does — a disagreement would strand a
+   * broadcast behind a placeholder that never resolves, or stall the send tap with no placeholder.
+   */
+  private mintsMediaBlobs(content: string): boolean {
+    return this.blobPayloadsFor(content).length > 0 && this.canMintMediaBlobs;
+  }
+
+  /**
+   * Move every inline media payload in `intent.content` out into its OWN blob event (kind 30351,
+   * feed/mediaBlob.ts), rewriting the body to reference them. Mutates `intent` in place — `content`
+   * becomes the referencing body and `blobIds` records the blobs, so the whole durable recovery
+   * pipeline (persistPendingCompose → loadPendingCompose → unsignedForPending → drainPendingPosts)
+   * carries the split forward with no extra bookkeeping and re-entry is a no-op.
+   *
+   * NO-OP, byte-identical to pre-2026-07-15, when LAZY_MEDIA_BLOBS is off, when the body carries no inline
+   * media, or when the body was already split (a re-queued intent) — in every one of those cases
+   * `intent` is returned untouched and not a single blob is signed.
+   *
+   * ## Every blob gets its OWN throwaway key. This is not a nicety.
+   *
+   * Kind 30351 sits in NIP-01's ADDRESSABLE range (30000-39999), where a relay keeps only the newest
+   * event per (kind, pubkey, d-tag) — and a blob is deliberately TAGLESS, so its d-tag is ''. Two
+   * blobs signed by the SAME key are therefore the same address: the second SILENTLY DELETES the
+   * first, and a two-picture post loses a picture with nothing anywhere reporting an error. The
+   * client's own store agrees (`isReplaceableOrAddressable` covers the same range, so COMPACTION_V2's
+   * pruneSupersededReplaceable would collapse them locally too). Distinct keys are what make a
+   * multi-picture post possible at all.
+   *
+   * The blind signer gives that for free and is the ONLY signer here that does: a blind event is
+   * signed by its spent token's own secret, so `event.pubkey === hex(token0.token)` (blindPost.ts
+   * assembleBlindEvent), and a token is spent exactly once — one fresh key per blob, by construction.
+   * The npub FALLBACK does not: with no community key loaded, BlindSigner delegates to plain identity
+   * signing and every blob this device ever made would share the one real npub. So an un-blind
+   * community keeps its media INLINE (today's behaviour, first-class forever on the read path) rather
+   * than publishing blobs that eat each other — see the guard below. Distinctness is then ASSERTED,
+   * not assumed: the check in the sign loop is the invariant; this comment is only its explanation.
+   *
+   * ## The blob's signer is NOT the referencing event's signer
+   *
+   * This method signs every blob with `feedSigner`, whatever `intent` is. That is why a CHANNEL
+   * broadcast can split its media even though the broadcast itself is signed by the bound npub
+   * (signPendingEvent): a blob is a SEPARATE kind-30351 event, and the relay gates it on ITS OWN kind,
+   * not on the kind of whatever references it. So the unique-key property survives the mix intact —
+   * the 1311 keeps its bound npub and GroupGuard's role check, the blobs keep their per-token
+   * throwaway keys, and neither constrains the other. "This surface is bound-npub, therefore its media
+   * can't have unique keys" is a category error: it conflates the two events.
+   *
+   * What DOES follow from the mix is a real cost worth naming: a broadcast's pictures now spend blind
+   * tokens, where inline ones spent none. That is the same budget a feed picture already spends, and a
+   * drought degrades identically (placeholder → 'failed' → Retry → drainPendingPosts), because
+   * PendingChannelWrite routes broadcasts through exactly that machinery.
+   *
+   * Relay note (must be true before LAZY_MEDIA_BLOBS is flipped): blobs ride the blind-token path, so
+   * the relay needs 30351 in BOTH its allow-list AND `blindContentKinds` — see config.ts's flag doc.
+   * Channels need NOTHING further: 1311 must stay OUT of `blindContentKinds` (it is excluded on
+   * purpose, and this split does not tokenize it), so the anti-evasion guard is untouched here.
+   */
+  private async mintMediaBlobs(intent: PendingWrite): Promise<void> {
+    // Pass 1 — DRY RUN. See blobPayloadsFor.
+    const payloads = this.blobPayloadsFor(intent.content);
+    if (payloads.length === 0) return; // flag off / no media / already split — nothing to do
+
+    // The blind signer is the only signer that mints a fresh throwaway key per event (see above).
+    // Without a community key we would sign every blob with the one real npub, so they would delete
+    // each other on the relay AND deanonymize this device's media. Keep the bytes inline instead —
+    // the read path renders an inline token exactly as it always has, so this costs nothing but the
+    // lazy fetch, and it is the only fallback that cannot lose a picture.
+    if (!this.canMintMediaBlobs) {
+      log.warn('media', 'lazy media blobs: community is not blind — keeping media inline this post');
+      return;
+    }
+
+    // Pass 2 — sign. Each payload becomes its own blob, signed with its own throwaway key, and is
+    // saved LOCALLY straight away: that is what makes the author's own picture render instantly from
+    // `peek()` with no fetch, and what lets a token-exhausted post rehydrate its placeholder with the
+    // picture intact after a restart (a blob's kind is cache-exempt, so the store keeps it).
+    const signed: Event[] = [];
+    const keys = new Set<string>();
+    for (const payload of payloads) {
+      const blob = await this.feedSigner.sign(buildMediaBlobEvent(payload));
+      if (keys.has(blob.pubkey)) {
+        // Unreachable (a spent token is spent once) — but this is the invariant the addressable-kind
+        // collision turns on, so it is CHECKED rather than trusted. Abandon the split and let the
+        // media ride inline: publishing these would silently drop a picture, and throwing would lose
+        // the user's whole post over a signer bug. Blobs already signed are dropped unpublished; the
+        // tokens they spent are the cost of finding out.
+        log.warn('media', 'lazy media blobs: signer reused a key — keeping media inline this post');
+        for (const s of signed) this.deps.store.remove?.(s.id);
+        return;
+      }
+      keys.add(blob.pubkey);
+      signed.push(blob);
+      this.deps.store.save(blob);
+    }
+
+    // Pass 3 — rewrite the body against the pre-signed blobs, consuming them in the same body order
+    // pass 1 collected them (same function, same input, deterministic). splitMediaBlobs writes each
+    // blob's id into its token's tail, so the body now provably references blobs that exist.
+    let next = 0;
+    const {blobs, body} = splitMediaBlobsIfEnabled(intent.content, () => signed[next++]!);
+    /* istanbul ignore next — same splitter, same input as pass 1, so this cannot disagree */
+    if (blobs.length !== signed.length) {
+      log.warn('media', 'lazy media blobs: split pass disagreed — keeping media inline this post');
+      for (const s of signed) this.deps.store.remove?.(s.id);
+      return;
+    }
+    intent.content = body;
+    intent.blobIds = blobs.map(b => b.id);
+  }
+
+  /**
+   * The already-signed blob events `intent.blobIds` names, read back from the local store — where
+   * mintMediaBlobs saved them, and where they stay: a blob's kind is cache-exempt, so neither the
+   * retention prune nor a user cache-clear can drop one (nostr/cacheExempt.ts).
+   *
+   * THROWS if any id fails to resolve, and that is load-bearing rather than defensive noise. The
+   * delivery gate reads "this dependency is no longer in the outbox" as "it was delivered and swept"
+   * (blobsBlocking) — sound ONLY because a blob is always queued before the post naming it. Returning
+   * a short list here would break exactly that premise: the missing blob would never be queued, the
+   * gate would score it landed, and the post would ship referencing bytes that exist nowhere — the
+   * one outcome this whole design exists to prevent. So this fails the write instead.
+   *
+   * Unreachable in practice (same session: just saved; after a restart: exempt from every deletion
+   * path). If it ever does fire, the picture bytes are already gone, so the post could not have been
+   * published intact anyway — and losing the text with a visible "couldn't post" beats publishing a
+   * permanently broken picture to everyone, silently.
+   */
+  private mintedBlobs(intent: PendingWrite): Event[] {
+    const out: Event[] = [];
+    for (const id of intent.blobIds ?? []) {
+      const blob = this.deps.store.getById(id);
+      if (!blob || blob.kind !== KIND_MEDIA_BLOB) {
+        throw new Error(`media blob ${id.slice(0, 8)}… is missing — refusing to publish the write that references it`);
+      }
+      out.push(blob);
+    }
+    return out;
+  }
+
+  /** Drop an intent's minted-but-unpublished blobs from the local store (silo guard / hard failure).
+   *  Safe unconditionally: this only ever runs on a path that also discards the write, and a blob is
+   *  only added to the outbox AFTER both it and its post have signed — so nothing here was ever
+   *  published, and no other body can reference it. */
+  private dropMintedBlobs(intent: PendingWrite): void {
+    for (const id of intent.blobIds ?? []) this.deps.store.remove?.(id);
+    intent.blobIds = undefined;
+  }
+
   /**
    * Build the UNSIGNED template used for a pending write's optimistic placeholder AND its restart
    * rehydration (loadPendingCompose). For a POST this is the plain note/article shape (the real event
-   * is blind-assembled at sign time in signPendingEvent); for a COMMENT / PINNED it is the exact
-   * unsigned that will be signed. Single source of truth so the placeholder always matches its type.
+   * is blind-assembled at sign time in signPendingEvent); for a COMMENT / PINNED / CHANNEL it is the
+   * exact unsigned that will be signed. Single source of truth so the placeholder always matches its
+   * type — a channel placeholder carries the same `a` root tag as the real broadcast, which is what
+   * makes it show up in its own channel (channelMessages filters on that tag) and nowhere else.
    */
   private unsignedForPending(intent: PendingWrite): UnsignedEvent {
     if (intent.type === 'comment') {
@@ -7291,15 +8029,20 @@ export class AppRuntime {
     if (intent.type === 'pinned') {
       return buildPinnedComment(intent.content, intent.postRef);
     }
+    if (intent.type === 'channel') {
+      return buildChannelMessage(intent.channelId, this.withMyName(intent.content));
+    }
     return intent.title
       ? buildArticle(intent.title, this.withMyName(intent.content), intent.tags ?? [], undefined, intent.label)
       : buildPost(this.withMyName(intent.content), intent.tags ?? [], this.mediaForContent(intent.content), intent.contentWarning, intent.label);
   }
 
   /**
-   * Re-attempt every blind write (post / comment / pinned comment) that failed to SIGN at compose time
-   * because the blind wallet was still exhausted after feedSigner's internal draw-and-retry (see
-   * signPendingWrite). Called from onRelayConnected (a (re)connect is exactly when a proactive top-up
+   * Re-attempt every write (post / comment / pinned comment / channel broadcast) that failed at compose
+   * time because the blind wallet was still exhausted after feedSigner's internal draw-and-retry (see
+   * signPendingWrite) — for a broadcast, that means its MEDIA BLOBS couldn't be minted; its own
+   * bound-npub signature never spends a token. Called from onRelayConnected (a (re)connect is exactly
+   * when a proactive top-up
    * lands), drawTokens() right after a successful draw, AND refreshFeed() (pull-to-refresh actively
    * recovers a queued write). The recovery queue is PERSISTED per-account, so a write survives an app
    * restart too. Each intent is drained before re-attempting so a persistent drought can't grow the

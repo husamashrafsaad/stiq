@@ -13,7 +13,7 @@ import renderer, {act} from 'react-test-renderer';
 
 import {NotificationsScreen} from './NotificationsScreen';
 import type {NotifItem} from './notifications';
-import {DEFAULT_PREFS} from './prefs';
+import {DEFAULT_PREFS, type NotificationPrefs} from './prefs';
 
 jest.setTimeout(20000);
 
@@ -92,6 +92,7 @@ function render(over: Partial<React.ComponentProps<typeof NotificationsScreen>> 
   const onSelect = jest.fn();
   const onMarkRead = jest.fn();
   const onMarkAllRead = jest.fn();
+  const onSetPrefs = jest.fn();
   let tree!: renderer.ReactTestRenderer;
   act(() => {
     tree = renderer.create(
@@ -100,7 +101,7 @@ function render(over: Partial<React.ComponentProps<typeof NotificationsScreen>> 
         onClose={jest.fn()}
         items={ITEMS}
         prefs={DEFAULT_PREFS}
-        onSetPrefs={jest.fn()}
+        onSetPrefs={onSetPrefs}
         onSelect={onSelect}
         onMarkRead={onMarkRead}
         onMarkAllRead={onMarkAllRead}
@@ -110,7 +111,24 @@ function render(over: Partial<React.ComponentProps<typeof NotificationsScreen>> 
       />,
     );
   });
-  return {tree, onSelect, onMarkRead, onMarkAllRead};
+  return {tree, onSelect, onMarkRead, onMarkAllRead, onSetPrefs};
+}
+
+/**
+ * Finds a ToggleRow's Switch by its row label. Matches nodes by the Switch prop signature (value +
+ * onValueChange), same "find by props, not by type identity" style as pressByLabel/rowPressable
+ * above, then disambiguates duplicates (composite vs. host instances both carry those props) by
+ * requiring the immediate JSX parent's rendered text to start with the label — ToggleRow always
+ * renders <View row><View rowBody><Text label/>{sub}</View><Switch/></View>, so only the true
+ * top-level <Switch/> instance's direct parent is that row and starts with the label text.
+ */
+function switchForLabel(tree: renderer.ReactTestRenderer, label: string): renderer.ReactTestInstance {
+  const candidates = tree.root.findAll(
+    n => typeof n.props?.onValueChange === 'function' && typeof n.props?.value === 'boolean',
+  );
+  const match = candidates.find(sw => sw.parent && textOf(sw.parent).startsWith(label));
+  if (!match) throw new Error(`no Switch found for row "${label}"`);
+  return match;
 }
 
 describe('NotificationsScreen (redesigned center)', () => {
@@ -232,5 +250,89 @@ describe('NotificationsScreen (redesigned center)', () => {
       modal.props.onRequestClose();
     });
     expect(onClose).toHaveBeenCalled(); // list → close
+  });
+});
+
+describe('Notification settings — In-app / Push tabs (push ⊆ in-app split)', () => {
+  it('the settings pane opens on the In-app tab by default', () => {
+    const {tree} = render();
+    pressByLabel(tree, 'Notification settings');
+    const all = textOf(tree.root);
+    expect(all).toContain('GENERAL');
+    expect(all).not.toContain('Push notifications');
+  });
+
+  it('the Push tab shows push category rows plus a qualitative, non-alarming footer note', () => {
+    const {tree} = render();
+    pressByLabel(tree, 'Notification settings');
+    pressByLabel(tree, 'Settings tab Push');
+    const all = textOf(tree.root);
+    expect(all).toContain('Push notifications');
+    expect(all).toContain('Message push');
+    expect(all).toContain('Channel push');
+    expect(all).toContain('Reply push');
+    expect(all).toContain('Background delivery is checked periodically and may be delayed.');
+    // Naming-policy + honesty constraints on the footer copy (a separate Tor workstream owns
+    // cadence/naming and is actively changing it — the copy must not hardcode either).
+    expect(all).not.toMatch(/tor/i);
+    expect(all).not.toMatch(/\d+\s*(sec|min)/i);
+    expect(all).not.toMatch(/won'?t arrive|doesn'?t work when/i);
+  });
+
+  it('a push row whose in-app parent is off renders disabled with "Off in In-app"', () => {
+    const prefs: NotificationPrefs = {...DEFAULT_PREFS, dms: {...DEFAULT_PREFS.dms, enabled: false}};
+    const {tree} = render({prefs});
+    pressByLabel(tree, 'Notification settings');
+    pressByLabel(tree, 'Settings tab Push');
+    expect(textOf(tree.root)).toContain('Off in In-app');
+    const sw = switchForLabel(tree, 'Message push');
+    expect(sw.props.disabled).toBe(true);
+  });
+
+  it('an in-app-enabled category push row stays enabled and reflects push.dms', () => {
+    const {tree} = render();
+    pressByLabel(tree, 'Notification settings');
+    pressByLabel(tree, 'Settings tab Push');
+    const sw = switchForLabel(tree, 'Message push');
+    expect(sw.props.disabled).toBeFalsy();
+    expect(sw.props.value).toBe(true); // DEFAULT_PREFS.push.dms
+  });
+
+  it('the master push.enabled switch off disables every category row underneath it', () => {
+    const prefs: NotificationPrefs = {...DEFAULT_PREFS, push: {...DEFAULT_PREFS.push, enabled: false}};
+    const {tree} = render({prefs});
+    pressByLabel(tree, 'Notification settings');
+    pressByLabel(tree, 'Settings tab Push');
+    expect(textOf(tree.root)).toContain('Push notifications are off');
+    for (const label of ['Message push', 'Channel push', 'Reply push']) {
+      expect(switchForLabel(tree, label).props.disabled).toBe(true);
+    }
+    // The master switch itself is never disabled — it's the one control that recovers everything.
+    expect(switchForLabel(tree, 'Push notifications').props.disabled).toBeFalsy();
+  });
+
+  it('toggling a push row commits via onSetPrefs without touching the in-app fields', () => {
+    const {tree, onSetPrefs} = render();
+    pressByLabel(tree, 'Notification settings');
+    pressByLabel(tree, 'Settings tab Push');
+    act(() => {
+      switchForLabel(tree, 'Message push').props.onValueChange(false);
+    });
+    expect(onSetPrefs).toHaveBeenCalledWith(
+      expect.objectContaining({
+        push: expect.objectContaining({dms: false}),
+        dms: DEFAULT_PREFS.dms, // in-app field untouched
+      }),
+    );
+  });
+
+  it('switching back to the In-app tab shows the unchanged legacy toggles', () => {
+    const {tree} = render();
+    pressByLabel(tree, 'Notification settings');
+    pressByLabel(tree, 'Settings tab Push');
+    pressByLabel(tree, 'Settings tab In-app');
+    const all = textOf(tree.root);
+    expect(all).toContain('Message notifications');
+    expect(all).not.toContain('Message push');
   });
 });
