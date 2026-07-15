@@ -91,8 +91,14 @@
            app) and real (non-Local) broadcasts — never a LocalBinder cast, which would break
            cross-process. IPtProxy's pluggable-transport SOCKS listener stays in the main process;
            127.0.0.1 sockets are not process-scoped on Android, so tor in :tor still reaches it. -->
+      <!-- StiqTorService (W2 change 4) subclasses org.torproject.jni.TorService purely to promote the
+           daemon to a FOREGROUND service with a NEUTRAL IMPORTANCE_MIN notification (no "Tor" wording)
+           and to let it survive backgrounding. The bundled AAR's TorService ships no res/ and never
+           calls startForeground, so a resource/notification override is impossible — subclassing is
+           the sanctioned fallback. Still runs in the :tor process (isolates the tor_run_main abort),
+           still not exported, still stopWithTask=false + dataSync FGS type (preserved from Phase A). -->
       <service
-        android:name="org.torproject.jni.TorService"
+        android:name=".StiqTorService"
         android:exported="false"
         android:process=":tor"
         android:stopWithTask="false"
