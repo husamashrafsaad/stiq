@@ -2,7 +2,44 @@
 
 **Purpose:** everything needed to resume this round from zero context. If the conversation compacts, READ
 THIS FIRST, then `BUGROUND_COORDINATION.md` (the agent-facing rules + file lanes).
-**Last updated:** 2026-07-15, after slots A/B/E landed; C + G in flight.
+**Last updated:** 2026-07-15 — **ROUND COMPLETE.** (An earlier version of this line said "after slots A/B/E
+landed; C + G in flight" and survived into the merge commit — a stale doc asserting a state that had long
+since changed. That is the exact species of artefact this round spent itself fighting; fixed here.)
+
+## ⏹ FINAL STATUS — read this before anything below
+
+**All 9 bugs + the voice requirement are DONE, merged, and live-relay-enabled. 13 slots ran (A,B,C,D,E,F,G,
+H,I,J,K,L,M).** The per-slot sections below are the durable record of *how* and *why*; this block is *where
+it ended up*. Where they disagree, this block wins.
+
+| | |
+|---|---|
+| **master** | `c0b0274` — **NOT PUSHED.** 33 commits ahead of origin, because master also carries the Tor stability+speed and comment-notifications workstreams unpushed. **Pushing publishes all three — needs explicit user OK.** |
+| **Round commits** | `4081a29` client · `f6492e1` relay (both gates) · `0343ed2` merge · `1340504` flag flip + test re-point · `c0b0274` honest "✓ Posted" toast |
+| **Verified (serial, quiet tree)** | typecheck clean · jest **275 suites / 2960 passed / 0 failures** · lint = the 2 known pre-existing baseline errors only (`OnboardingScreen.test.tsx:20`, `research/fmd/prototype.test.ts:67`) |
+| **Relay** | **REDEPLOYED + VERIFIED** 2026-07-15 20:16 box time. Binary `62ef1ab16d2d2098`; `allowed_kinds` 43 incl. **30351**; `blind_required: true`; `max_content_length` 524288; NRestarts=0; no error-level entries. Backups: `/etc/stiq-relay/config.json.bak-20260715-201619`, `/usr/local/bin/stiq-relay.bak-20260715-201619` |
+| **Flags now ON** | `LAZY_MEDIA_BLOBS` · `SCOPED_CHANNEL_SYNC` |
+| **Flags deliberately OFF** | `PIN_LOCK_UI` · `AUTHOR_NOTE_ENABLED` · `LOCK_ON_BACKGROUND` · `IDLE_LOCK_ENABLED` (bugs 4/5/6/7 — these are the *feature*, not a pending rollout) |
+| **APK** | `D:\stiq\stiq-9bug-round-c0b0274-arm64.apk` (93.7 MB). Bundle verified: `✓ Posted` + `STIQBLOB` present; `"Your post is live in the community feed."` and the false duress promise **absent in both ASCII and UTF-16**. (Hermes stores non-ASCII strings UTF-16 — an ASCII grep for `Fetching over Tor…` gives a FALSE NEGATIVE.) |
+| **ONLY THING LEFT** | **On-device smoke.** No device was attached. Bugs 1/3/4 + media are UI-thread/animation/Tor behaviours **jest structurally cannot see**. Highest-risk signal to watch for: **a picture failing to post** = a relay gate still refusing 30351. |
+
+**Two late slots are NOT described in the per-slot sections below** (they ran after the merge; full detail is
+in the memory entry `stiq-9bug-round-2026-07-15.md`):
+- **Slot L — re-pointed the ship-dark tripwires after the flag flip.** The flip broke 19 tests in 4 suites
+  and they were **RIGHT** to break: they were deliberate tripwires ("is committed OFF — the tripwire on an
+  accidental flip"). Mirrored the arrangement (ON suites read the committed config + carry the tripwires;
+  OFF suites moved to `jest.mock` and still assert the rollback — OFF is not vestigial, it is what a
+  community with no shared key gets). Closed TWO real coverage gaps: the ON publish path had **no
+  committed-config proof** (the mocked tests assert their own mock back to themselves), and the repro's
+  VOICE/MIXED tests **passed after the flip while asserting nothing about it**. Mutation 7/7.
+- **Slot M — the honest "✓ Posted" toast** (`src/ui/Toast.tsx`, declarative: one `nonce`, no `toast()` fn a
+  call site could misuse; `AppSnapshot.postsDelivered` increments ONLY in `confirmDelivery`). Feed posts
+  only. Mutation 13/13. **⚠️ The lead's brief was WRONG A THIRD TIME:** it claimed "there is no confirmation
+  anywhere" — but `SendProgress.tsx:119-121` **already renders a card `✓`** on `confirmed`;
+  `if (!status) return null` is what happens AFTER the confirm-linger sweep, not instead of one. The lead
+  read ONE LINE and concluded. The toast is still correct, for a better reason: bug 1's own fix means the
+  outcome lands SECONDS later, after the composer closed and the user scrolled away — a card signal cannot
+  reach someone who isn't looking at the card.
 
 ## Mission
 
