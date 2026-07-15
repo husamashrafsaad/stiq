@@ -293,6 +293,44 @@ describe('runBackgroundSync', () => {
       // Ownership is still released properly even though we never actually connected.
       expect(mockState.backgroundOwnsTorCalls).toEqual([true, false]);
     });
+
+    // TS-2: the claim used to sit at the very top of the function, before either of these two exits —
+    // an un-enrolled device's early `return` and a throwing createEncryptedEventStore — so both leaked
+    // ownership forever (backgroundSyncActive stuck true for the process lifetime). The claim now sits
+    // immediately before the try/finally that releases it, so neither exit should ever claim it at all.
+    it('never claims ownership when there is no relay to sync (un-enrolled device, TS-2)', async () => {
+      // No enroll() call: activeRelayUrl() falls back to RELAY_ONION_WS, which is '' in this build, so
+      // the task must bail at `if (!relayUrl) return;` before ever touching Tor ownership.
+      await runBackgroundSync();
+      expect(createEncryptedEventStore).not.toHaveBeenCalled();
+      expect(mockState.backgroundOwnsTorCalls).toEqual([]);
+    });
+
+    it('never claims ownership when opening the encrypted store throws (TS-2)', async () => {
+      await enroll(RELAY_URL);
+      createEncryptedEventStore.mockReset();
+      createEncryptedEventStore.mockImplementation(() => Promise.reject(new Error('store boom')));
+      await expect(runBackgroundSync()).rejects.toThrow('store boom');
+      expect(mockState.backgroundOwnsTorCalls).toEqual([]);
+    });
+  });
+
+  describe('EOSE-drain abort checkpoint (TS-1)', () => {
+    it('unblocks the drain once the foreground requests an abort mid-drain, without waiting for onSynced', async () => {
+      await enroll(RELAY_URL);
+      const p = runBackgroundSync();
+      // Let the task run past connect and reach the drain (RelayClient constructed, onSynced
+      // registered) before the foreground asks it to abort — mirrors App.tsx's exit() calling
+      // requestBackgroundSyncAbort() while this task is mid-drain.
+      await new Promise(r => setImmediate(r));
+      expect(mockState.triggerSynced).toBeDefined();
+      mockState.abortRequested = true;
+      // The task's own 500ms abort-poll checkpoint must resolve this without ever firing onSynced —
+      // if the poll were missing, this would hang until the ~85s wall-clock timeout and the test
+      // would time out.
+      await p;
+      expect(mockState.backgroundOwnsTorCalls).toEqual([true, false]);
+    });
   });
 
   describe('dormant-daemon adoption (T4)', () => {
@@ -322,14 +360,17 @@ describe('runBackgroundSync', () => {
     it('leaves the adopted daemon ACTIVE (no re-DORMANT) when the foreground resumes mid-sync', async () => {
       const adopted = makeAdopted();
       mockState.adoptedDaemon = adopted;
-      // false at the entry guard + the pre-drain ownership check, then true by the finally — i.e. the
-      // app returned to the foreground while the drain was in flight, reclaiming the daemon.
-      mockForegroundOwnsTorNow
-        .mockReturnValueOnce(false)
-        .mockReturnValueOnce(false)
-        .mockReturnValue(true);
       await enroll(RELAY_URL);
-      await runAndSync();
+      const p = runBackgroundSync();
+      // Let the task run past the entry-point clearBackgroundSyncAbort() and reach the drain (onSynced
+      // registered) before simulating the foreground's resume — in production this is App.tsx's exit()
+      // calling requestBackgroundSyncAbort() via resumeFromDormant() while the drain is in flight. The
+      // re-dormant guard is keyed off that abort request (TS-1 hardening), not foregroundOwnsTorNow()
+      // — see syncTask.ts's finally comment — and the abort also doubles as what unblocks the drain
+      // itself (no onSynced ever fires in this test).
+      await new Promise(r => setImmediate(r));
+      mockState.abortRequested = true;
+      await p;
 
       expect(mockState.torActiveCalls).toBe(1); // still woke it to run the sync
       // The foreground now owns Tor, so the daemon must be LEFT ACTIVE for it — never re-idled …

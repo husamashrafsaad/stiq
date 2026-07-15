@@ -70,6 +70,15 @@ try {
 
 const HARD_TIMEOUT_MS = 85_000;
 const WARM_TIMEOUT_MS = 45_000;
+// TS-1 fix: poll interval for checking a mid-drain foreground abort request
+// (requestBackgroundSyncAbort()) during the EOSE wait below. Without this, the drain resolves only on
+// onSynced / socket-close / the wall-clock timeout (up to `remaining() - 2_000`, i.e. up to ~83s), so
+// once the drain's own `await new Promise` begins there is no checkpoint left at all — a resume
+// landing mid-drain silently drops whatever events hadn't arrived yet (the incremental `since` derives
+// from what actually landed) and leaves the relay dead for up to 10s (waitForBackgroundSyncRelease)
+// while `finally` is still mid-drain. 0 disables the poll entirely, reverting the drain to the pre-fix
+// behavior byte-for-byte — see the `if (ABORT_POLL_MS > 0)` guard at the drain below.
+const ABORT_POLL_MS = 500;
 
 function trySecureStorage() {
   try {
@@ -91,10 +100,6 @@ export async function runBackgroundSync(): Promise<void> {
   // A request left over from a PRIOR run this task aborted for (the app resumed mid-sync last
   // time) must not block this fresh run.
   clearBackgroundSyncAbort();
-  // Mark that we're now driving Tor, so App.tsx's foreground-resume handler can see it and wait
-  // for us to release instead of racing a second concurrent startTor(). Cleared in the finally
-  // below no matter how this task exits.
-  setBackgroundSyncOwnsTor(true);
   // Re-checked immediately before every native Tor start below (the entry check above is sampled
   // only once, but the app can resume — or ask us to abort — at any point during this task's many
   // awaits).
@@ -201,6 +206,18 @@ export async function runBackgroundSync(): Promise<void> {
   // daemon there). (Belt-and-suspenders with the foregroundOwnsTor guard above.)
   let connected = false;
 
+  // TS-2 fix: claim ownership here — immediately before the try/finally that releases it below — so
+  // EVERY exit past this line (including a throw) is guaranteed to release it in the finally. Marks
+  // that we're now driving Tor, so App.tsx's foreground-resume handler can see it and wait for us to
+  // release instead of racing a second concurrent startTor(). Nothing above this line touches Tor or
+  // needs the cross-driver guard (community/identity/store resolution are all local reads/awaits —
+  // see foregroundLock.ts for the contract this maintains). Claiming any earlier (as this task used to,
+  // at function entry) leaked ownership forever on either of the two exits above it — the early
+  // `return` when there's no relay to sync, or `createEncryptedEventStore` throwing — leaving
+  // `backgroundSyncActive` stuck true for the process lifetime, so every later foreground resume ate
+  // the full `waitForBackgroundSyncRelease(10_000)` stall.
+  setBackgroundSyncOwnsTor(true);
+
   // Adopting the foreground's dormant daemon (T4): wake it (SIGNAL ACTIVE) so its idle circuits come
   // back before we open the relay socket over it. It is re-idled (or left ACTIVE for a resumed
   // foreground) in the finally — never disconnected, since the daemon belongs to the foreground.
@@ -294,8 +311,35 @@ export async function runBackgroundSync(): Promise<void> {
     }
 
     // ── Open relay and drain to EOSE ──────────────────────────────────────────────
+    // TS-1 fix: every exit funnels through the single idempotent `done()` below, which now includes a
+    // periodic abort checkpoint (ABORT_POLL_MS) alongside the pre-existing onSynced / socket-close /
+    // wall-clock exits — previously there was no checkpoint at all once this Promise started, so a
+    // resume landing mid-drain silently dropped whatever hadn't arrived yet and left the relay dead for
+    // up to 10s. Not gated on TOR_DORMANCY: this race predates dormancy (it exists on the cold-start
+    // path too), so gating it here would leave the flag-off path unfixed.
     await new Promise<void>(resolve => {
-      const t = setTimeout(resolve, remaining() - 2_000);
+      let settled = false;
+      let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+      let pollTimer: ReturnType<typeof setInterval> | null = null;
+      const done = (): void => {
+        if (settled) { return; }
+        settled = true;
+        if (deadlineTimer) { clearTimeout(deadlineTimer); }
+        if (pollTimer) { clearInterval(pollTimer); }
+        resolve();
+      };
+
+      deadlineTimer = setTimeout(done, remaining() - 2_000);
+
+      // ABORT_POLL_MS === 0 skips this block entirely, so the drain reverts to byte-identical pre-fix
+      // behavior (only onSynced / socket-close / the wall-clock timeout above can resolve it).
+      if (ABORT_POLL_MS > 0) {
+        pollTimer = setInterval(() => {
+          if (shouldBackgroundSyncAbort()) {
+            done();
+          }
+        }, ABORT_POLL_MS);
+      }
 
       try {
         const socket = createTorRelaySocket(manager, relayUrl);
@@ -303,17 +347,10 @@ export async function runBackgroundSync(): Promise<void> {
           plan: createFeedAndDmPlan({store, getMyPubkey: () => myPubkey}),
         });
         relayRef.current.onEvent(e => collected.push(e));
-        relayRef.current.onSynced(() => {
-          clearTimeout(t);
-          resolve();
-        });
-        socket.onClose(() => {
-          clearTimeout(t);
-          resolve();
-        });
+        relayRef.current.onSynced(done);
+        socket.onClose(done);
       } catch {
-        clearTimeout(t);
-        resolve();
+        done();
       }
     });
 
@@ -334,11 +371,16 @@ export async function runBackgroundSync(): Promise<void> {
     // Release the native SQLite handle so the task leaves no open DB file behind.
     (store as Partial<SqliteEventStore>).close?.();
     if (adopted) {
-      // Adopt path (T4): re-idle the daemon we woke (SIGNAL DORMANT) — UNLESS the foreground reclaimed
-      // it mid-sync (the app resumed): then leave it ACTIVE for the foreground, which has already
-      // signalled ACTIVE and is bringing its own relay back up. NEVER disconnect — the daemon is the
-      // foreground's, so tearing it down here would crash tor's in-process restart under it.
-      if (!foregroundOwnsTorNow()) {
+      // Adopt path (T4): re-idle the daemon we woke (SIGNAL DORMANT) — UNLESS the foreground asked us
+      // to abort (TS-1 hardening): exit()'s resumeFromDormant() ALWAYS calls
+      // requestBackgroundSyncAbort() when it reclaims Tor from a background sync that still owns it
+      // (App.tsx), so that abort flag is the unambiguous "foreground is taking this daemon back"
+      // signal. Deliberately NOT foregroundOwnsTorNow() here: that flips off App.tsx's live AppState
+      // listener, which can fire before exit() itself runs — an undocumented ordering this guard must
+      // not depend on. When aborted, leave the daemon ACTIVE for the foreground, which is bringing its
+      // own relay back up. NEVER disconnect either way — the daemon is the foreground's, so tearing it
+      // down here would crash tor's in-process restart under it.
+      if (!shouldBackgroundSyncAbort()) {
         torDormant();
       }
     } else if (connected) {
